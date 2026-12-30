@@ -23,7 +23,7 @@
 
 使用两份隔离的工作区快照，基线将下列 13 个文件还原为 `2855eedf7`，其余依赖和题单相同。当前版包含共享工作区同时进行的工具说明、按需参数投影、符号读取等改动。结果反映这组改动的整体效果。后续工作区继续变化，复测时数字可能不同。
 
-- `plugins/tool_runtime` 下的 `execution/explicit_reads.py`、`toolkit/capability_index.py`、`toolkit/capability_semantics.py`
+- `plugins/tool_backend` 下的 `execution/explicit_reads.py`、`toolkit/capability_index.py`、`toolkit/capability_semantics.py`
 - `plugins/assistant_hub/tools` 下的 `tool_search_tools.py`、`schema_filter.py`
 - `plugins/system-core/tools` 下的 `file_tools.py`、`_file_read_v2.py`、`_file_edit_v2.py`、`terminal_tools.py`
 - `system-ptc`、`system-question`、`system-web`、`system-interact` 的 `tools` 下依次为 `programmatic.py`、`question_tools.py`、`web_tools.py`、`interaction_tools.py`

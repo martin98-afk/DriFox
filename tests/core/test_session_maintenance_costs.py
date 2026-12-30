@@ -8,8 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.session_storage.store import session_repository
-from plugins.session_storage.store.subagent_log_repository import SubAgentLogRepository
+from plugins.storage_backend.store import session_repository
+from plugins.storage_backend.store.subagent_log_repository import SubAgentLogRepository
 from tests.core.test_session_store_subagent import store as store_fixture
 
 

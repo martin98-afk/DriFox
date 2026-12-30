@@ -58,7 +58,7 @@ class LLMAPIService:
     复用 UI 对话逻辑的完整实现，包括：
     - ChatEngine（对话引擎）
     - SessionManager（会话管理）
-    - ToolExecutor（工具执行）
+    - ToolResources（工具执行）
     - AgentManager（Agent 管理）
     """
 

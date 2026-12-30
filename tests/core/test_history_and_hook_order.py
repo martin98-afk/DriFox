@@ -2,8 +2,8 @@
 
 from types import SimpleNamespace
 
-from plugins.conversation_engine.core.conversation.message_content import get_user_round_ranges, truncate_messages_at
-from plugins.conversation_engine.core.hooks.hook_manager import HookManager
+from plugins.session_backend.core.conversation.message_content import get_user_round_ranges, truncate_messages_at
+from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
 
 
 def test_reload_with_deleted_and_new_entries(monkeypatch):

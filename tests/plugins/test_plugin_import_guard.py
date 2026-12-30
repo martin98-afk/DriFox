@@ -13,7 +13,7 @@ def test_allowed_and_denied():
     assert classify("plugins.extension_host.managers.plugin_config_store") is False
     assert classify("plugins.qt_frontend.utils.design_tokens") is False
     assert classify("plugins.qt_frontend.main_widget") is False
-    assert classify("plugins.conversation_engine.core.conversation.backend") is False
+    assert classify("plugins.session_backend.core.conversation.backend") is False
     assert classify("os.path") is True  # 非 app.* 不属本守卫范围
 
 

@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from plugins.integrations.mcp_oauth.provider import probe_authorized
-from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager, MCPServerConnection, MCPState
+from plugins.tool_backend.toolkit.mcp_tools import MCPClientManager, MCPServerConnection, MCPState
 
 # ═══════════════════════════════════════════════════════════
 # 0. 造桩

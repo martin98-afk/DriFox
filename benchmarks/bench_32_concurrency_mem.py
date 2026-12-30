@@ -7,7 +7,7 @@
   legacy    32 个 ChatBackend（老架构：每窗口/标签一份后端，各 1 个会话 + 1 个 UIEngine）
 
 每个场景在 gc 后采样 Windows GetProcessMemoryInfo 的 PrivateUsage / WorkingSetSize，
-并统计关键组件实例数（ChatBackend / UIEngine / HookManager / ToolExecutor / SessionManager …）。
+并统计关键组件实例数（ChatBackend / UIEngine / HookManager / ToolResources / SessionManager …）。
 
 运行
 ----
@@ -40,7 +40,7 @@ _WATCH = (
     "ChatBackend",
     "UIEngine",
     "HookManager",
-    "ToolExecutor",
+    "ToolResources",
     "SessionManager",
     "BoundSessionManager",
     "SessionRunner",
@@ -123,8 +123,8 @@ def _run_scene(mode: str, out_path: str) -> None:
         app = QApplication([])
 
     # 导入段（所有场景一致，算进基线）
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend  # noqa: F401
-    from plugins.conversation_engine.core.conversation.service import ConversationService  # noqa: F401
+    from plugins.session_backend.core.conversation.backend import ChatBackend# noqa: F401
+    from plugins.session_backend.core.conversation.service import ConversationService# noqa: F401
     from plugins.extension_host.loaders.runtime_component_loader import ensure_engine_watcher
 
     ensure_engine_watcher()

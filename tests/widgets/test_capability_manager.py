@@ -58,7 +58,7 @@ def test_group_keeps_item_preferences(qapp, tmp_path, tab, folder):
         patch.object(page, "plugin_catalog", pm),
         patch.object(page.CapabilityPage, "_component_switches", return_value=pm),
         patch("plugins.extension_host.host.PluginHostService.get_instance"),
-        patch("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded"),
+        patch("plugins.tool_backend.toolkit._ensure_plugin_tools_loaded"),
     ):
         panel = page.CapabilityPage()
         panel._view = None
@@ -88,7 +88,7 @@ def test_overview_reads_declared_host_services(qtbot, monkeypatch):
     monkeypatch.setattr(PluginManager, "get_mcp_servers", lambda self: [{"name": "demo"}])
     monkeypatch.setattr(page.CapabilityPage, "_create_view", lambda self: setattr(self, "_view", None))
     monkeypatch.setattr(page.CapabilityPage, "load", lambda self: None)
-    with patch("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded"):
+    with patch("plugins.tool_backend.toolkit._ensure_plugin_tools_loaded"):
         panel = page.CapabilityPage()
         qtbot.addWidget(panel)
         overview = panel.payload("overview")
@@ -182,7 +182,7 @@ def test_hook_form_save_and_reopen_roundtrip(qapp, tmp_path, monkeypatch):
         encoding="utf-8",
     )
 
-    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
+    from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
 
     hm = HookManager()
     hm.reload_global_hooks(str(hm_file))
@@ -253,10 +253,10 @@ def test_hook_form_save_and_reopen_roundtrip(qapp, tmp_path, monkeypatch):
 
 def test_hook_matcher_tools_use_claude_style_and_skip_mcp(monkeypatch):
     """匹配条件多选候选：Claude 风格工具名（与 hook 上下文 tool_name 一致），MCP 工具不进候选"""
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
-    from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
+    from plugins.tool_backend.toolkit.registry import ToolRegistration, ToolRegistry
+    from plugins.tool_backend.toolkit.tool_name_mapper import ToolNameMapper
 
-    fake_regs = [SimpleNamespace(name=n) for n in ("bash", "multi_edit", "mcp__fs__read")]
+    fake_regs = [ToolRegistration(name=n, schema={}) for n in ("bash", "multi_edit", "mcp__fs__read")]
     fake_registry = SimpleNamespace(list=lambda: fake_regs)
     monkeypatch.setattr(ToolRegistry, "get_instance", classmethod(lambda cls: fake_registry))
     claude_names = {"bash": "Bash", "multi_edit": "MultiEdit"}
@@ -296,7 +296,7 @@ def test_loading_and_pin_preferences_do_not_enable_plugins(monkeypatch):
     catalog = MagicMock()
     monkeypatch.setattr(page, "plugin_catalog", catalog)
     registry = SimpleNamespace(has=lambda name: name == "wiki")
-    monkeypatch.setattr("plugins.tool_runtime.toolkit.registry.ToolRegistry.get_instance", lambda: registry)
+    monkeypatch.setattr("plugins.tool_backend.toolkit.registry.ToolRegistry.get_instance", lambda: registry)
     update = page.CapabilityPage.write_value
     update(panel, "tool_loading", "false")
     assert cfg.tool_loading.value == "full"
@@ -327,8 +327,8 @@ def test_hide_runtime_plugins_without_tools(tmp_path, monkeypatch):
         for name in ("python-runtime", "node-runtime", "real")
     ]
     pm.disabled_items.side_effect = lambda name, tab: ["docs"] if name == "real" else []
-    monkeypatch.setattr("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded", lambda: None)
-    monkeypatch.setattr("plugins.tool_runtime.toolkit.registry.ToolRegistry.get_instance", MagicMock())
+    monkeypatch.setattr("plugins.tool_backend.toolkit._ensure_plugin_tools_loaded", lambda: None)
+    monkeypatch.setattr("plugins.tool_backend.toolkit.registry.ToolRegistry.get_instance", MagicMock())
     from plugins.foundation.utils.config import Settings
 
     monkeypatch.setattr(page, "plugin_catalog", pm)

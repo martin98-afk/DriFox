@@ -7,8 +7,8 @@ from weakref import ref
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import executor
-from plugins.conversation_engine.core.conversation.config import ConversationConfig, PermissionStrategy
+from plugins.session_backend.core.conversation import execution as executor
+from plugins.session_backend.core.conversation.config import ConversationConfig, PermissionStrategy
 
 
 @pytest.fixture
@@ -60,7 +60,7 @@ def _worker():
 
 
 def test_interactive_cleanup_returns_before_exit_and_retires_timer(clock):
-    run = executor.ConversationExecutor(Mock(), ConversationConfig(PermissionStrategy.INTERACTIVE), None, None)
+    run = executor.SessionExecution(Mock(), ConversationConfig(PermissionStrategy.INTERACTIVE), None, None)
     worker = run._current_worker = _worker()
     run.cleanup()
     worker.wait.assert_not_called()
@@ -79,7 +79,7 @@ def test_interactive_cleanup_returns_before_exit_and_retires_timer(clock):
 
 
 def test_watchdog_rearms_interrupts_once_and_reaps_silent_exit(clock):
-    run = executor.ConversationExecutor(Mock(), ConversationConfig(), None, None)
+    run = executor.SessionExecution(Mock(), ConversationConfig(), None, None)
     busy, silent = _worker(), _worker()
     for worker in (busy, busy, silent):
         run._schedule_deferred_cleanup(worker)
@@ -101,7 +101,7 @@ def test_watchdog_rearms_interrupts_once_and_reaps_silent_exit(clock):
 
 
 def test_cancelled_timer_cannot_steal_next_worker(clock):
-    run = executor.ConversationExecutor(Mock(), ConversationConfig(), None, None)
+    run = executor.SessionExecution(Mock(), ConversationConfig(), None, None)
     old, new = _worker(), _worker()
     run._schedule_deferred_cleanup(old)
     old.isRunning.return_value = False
@@ -115,7 +115,7 @@ def test_cancelled_timer_cannot_steal_next_worker(clock):
 
 
 def test_noninteractive_cleanup_preserves_wait_budget(clock):
-    run = executor.ConversationExecutor(Mock(), ConversationConfig(), None, None)
+    run = executor.SessionExecution(Mock(), ConversationConfig(), None, None)
     worker = run._current_worker = _worker()
 
     def exit_after_wait(timeout):
@@ -152,8 +152,8 @@ def test_queued_signals_do_not_retain_finished_worker(clock, deferred, monkeypat
 
     core = Mock()
     session = core.session_manager.get_current_session.return_value
-    monkeypatch.setattr("plugins.conversation_engine.core.conversation.runtime_connection.RuntimeConnection", Worker)
-    run = executor.ConversationExecutor(core, ConversationConfig(), None, None)
+    monkeypatch.setattr("plugins.runtime_bridge.connection.RuntimeConnection", Worker)
+    run = executor.SessionExecution(core, ConversationConfig(), None, None)
     assert run.execute([], {}, [])
     worker = run.get_current_worker()
     assert worker is not None

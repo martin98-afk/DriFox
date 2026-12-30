@@ -67,7 +67,7 @@ def test_event_lifecycle():
 
 @pytest.mark.parametrize("size", [0, 16384])
 def test_merge_tool_history(size):
-    from plugins.conversation_engine.core.conversation.message_merge import merge_worker_messages
+    from plugins.session_backend.core.conversation.message_merge import merge_worker_messages
 
     incoming = []
     current = []

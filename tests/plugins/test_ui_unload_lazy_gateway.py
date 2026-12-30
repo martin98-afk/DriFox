@@ -1,7 +1,7 @@
 """卸载普通 UI 不启动 MCP 服务，已有网关只清理当前插件。"""
 
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
-from plugins.tool_runtime.runtime import local_mcp_gateway
+from plugins.tool_backend.runtime import local_mcp_gateway
 
 
 def test_unloading_plain_ui_does_not_create_gateway(monkeypatch, qapp):

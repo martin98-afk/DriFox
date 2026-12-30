@@ -6,8 +6,8 @@ from unittest.mock import MagicMock
 
 from PyQt5.QtWidgets import QWidget
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.conversation.executor import ConversationExecutor
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.execution import SessionExecution
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
@@ -70,7 +70,7 @@ def test_two_stops_claim_their_own_worker_and_ignore_late_snapshot(qtbot, local_
     widget._is_destroyed = widget._session_switched = widget._pending_send_after_truncation = False
     widget._persist_stop_elapsed = widget._update_node_preview = MagicMock()
     widget._save_current_session_to_history = MagicMock()
-    executor = ConversationExecutor(None, None, None, None)
+    executor = SessionExecution(None, None, None, None)
     widget.backend, backend = local_session_client
     monkeypatch.setattr(backend, "_chat_engine", SimpleNamespace(is_streaming=False, conversation_executor=executor))
     delivered = []

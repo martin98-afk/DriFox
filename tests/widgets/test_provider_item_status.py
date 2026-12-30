@@ -14,7 +14,7 @@ import pytest
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QApplication, QLabel
 
-from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:

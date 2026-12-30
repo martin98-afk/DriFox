@@ -6,7 +6,7 @@ import re
 from importlib import import_module
 from types import SimpleNamespace
 
-from plugins.conversation_engine.core.context.view import ContextView
+from plugins.context_pipeline.core.context.view import ContextView
 
 normalize = import_module("plugins.system-context.context_tiers.tool_normalize")
 shape = import_module("plugins.system-context.context_tiers.tool_shape")

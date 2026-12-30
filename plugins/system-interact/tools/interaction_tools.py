@@ -313,7 +313,7 @@ _MCP_MANAGE_SCHEMA = {
     },
 }
 
-# 与 plugins/tool_runtime/toolkit/mcp_tools.py 的 MCPState 常量一致；插件侧用字面量，
+# 与 plugins/tool_backend/toolkit/mcp_tools.py 的 MCPState 常量一致；插件侧用字面量，
 # 避免顶层导入主程序内部模块（plugins 加载到 app 重依赖是历史坑）。
 _MCP_STATE_CN = {
     "connecting": "启动中",

@@ -19,7 +19,7 @@ def prepare(project, root):
     mark = '        _smark("first_chat_window", level="info")'
     assert source.count(mark) == 1
     write(desktop, source.replace(mark, mark + "\n        chat_window._probe_built_at = time.perf_counter()"))
-    loader = root / "plugins/tool_runtime/loaders/plugin_tool_loader.py"
+    loader = root / "plugins/tool_backend/loaders/plugin_tool_loader.py"
     source = loader.read_text(encoding="utf-8")
     mark = "                new_tools = _run_register(registry, plugin_name, py_path, Path(root), root_tracker)"
     assert source.count(mark) == 1
@@ -37,7 +37,7 @@ def prepare(project, root):
         + "\n_probe_costs = []\n",
     )
     # 仅验证副本加速空闲时钟。两组均运行相同的调用和等待。
-    demand = root / "plugins/tool_runtime/loaders/_deferred_tools.py"
+    demand = root / "plugins/tool_backend/loaders/_deferred_tools.py"
     if demand.exists():
         source = demand.read_text(encoding="utf-8")
         write(demand, source.replace("_IDLE_SECONDS = 60.0", "_IDLE_SECONDS = 0.3"))
@@ -52,8 +52,8 @@ def drive(app, root):
     from PyQt5.QtCore import QTimer, Qt
     from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
     from plugins.extension_host.host import PluginHostService
-    from plugins.tool_runtime.execution.workspace import executor_for
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.execution.workspace import executor_for
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
     from tools.eol_guard import write_text_keep_eol as write
 
     start = float((root / "start").read_text())
@@ -97,13 +97,13 @@ def drive(app, root):
     metrics["ready_ms"] = round((clock() - start) * 1000, 2)
     yield 500
     memory("idle")
-    executor = executor_for(chat.backend.tool_executor.scope_id)
+    executor = executor_for(chat.backend.tool_resources.scope_id)
     assert executor
     sid = chat.backend.selected_session_id
 
     def invoke(tool, **args):
         t = clock()
-        result = executor._execute_registered_tool(registry.get(tool), args, sid)()
+        result = executor.bind_python(registry.get(tool), args, sid)()
         assert result.success, (tool, result.error)
         return round((clock() - t) * 1000, 3)
 
@@ -122,7 +122,7 @@ def drive(app, root):
         for reg in registry.list()
         if "__drifox_demand__" in getattr(reg.impl, "__globals__", {})
     }
-    from plugins.tool_runtime.loaders import plugin_tool_loader
+    from plugins.tool_backend.loaders import plugin_tool_loader
 
     entries = getattr(plugin_tool_loader, "_probe_costs")
     costs = [cost for _, cost in entries]
@@ -211,7 +211,7 @@ def drive(app, root):
             metrics["reactivation_ms"] = task.result()
         assert sum(d.snapshot()[1] for d in deferred) > 0
     if metrics["scoped"]:
-        report = executor._execute_registered_tool(
+        report = executor.bind_python(
             registry.get("plugin_inspect"), {"action": "detail", "plugin": "system-core"}, sid
         )()
         assert report.success, report.error
@@ -235,13 +235,13 @@ def drive(app, root):
         metrics["first_gap_ms"] = round(1000 * max(b - a for a, b in zip(pulses, pulses[1:])), 2)
         metrics["mcp_after"] = "mcp" in sys.modules
         metrics["activated_modules"] = sum(d.module_state()[1] for d in modules)
-        from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+        from plugins.tool_backend.toolkit.capability_index import CapabilityIndex
 
         metrics["search_cache"] = CapabilityIndex.local.cache_info().currsize
     yield 2000
     memory("late")
     if metrics["scoped"]:
-        from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+        from plugins.tool_backend.toolkit.capability_index import CapabilityIndex
 
         metrics["search_after_idle"] = CapabilityIndex.local.cache_info().currsize
         metrics["modules_after_idle"] = sum(d.module_state()[1] for d in modules)

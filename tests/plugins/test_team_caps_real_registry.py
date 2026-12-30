@@ -22,7 +22,7 @@ import pytest
 
 @pytest.fixture()
 def caps_env(monkeypatch, tmp_path):
-    from plugins.tool_runtime.team import team_manager as tmm
+    from plugins.tool_backend.team import team_manager as tmm
 
     monkeypatch.setattr(tmm.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
     tmm.TeamManager.reset_instance()
@@ -63,7 +63,7 @@ def test_team_spawn_value_style_dict_structured_reject(caps_env):
 
 def test_team_spawn_uses_immediate_handler_when_registered(caps_env):
     """注册了 team_spawn 实时处理器时，spawn_members 走实时路径（不入队）。"""
-    from plugins.conversation_engine.core.conversation.action_queue import (
+    from plugins.session_backend.core.conversation.action_queue import (
         get_action_queue,
         register_immediate_handler,
         unregister_immediate_handler,
@@ -105,8 +105,8 @@ def test_team_facets_factory_style_readonly_facade(caps_env):
 
 
 def test_background_team_actions_keep_caller_identity(caps_env, monkeypatch):
-    from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
-    from plugins.tool_runtime.execution.execution_context import activate_tool_context, reset_tool_context
+    from plugins.session_backend.core.conversation.action_queue import get_action_queue
+    from plugins.tool_backend.execution.execution_context import activate_tool_context, reset_tool_context
 
     backend = SimpleNamespace(_window_id="team-host", get_current_session=lambda: SimpleNamespace(session_id="front"))
     host = SimpleNamespace(_backend=backend)
@@ -115,7 +115,7 @@ def test_background_team_actions_keep_caller_identity(caps_env, monkeypatch):
 
     monkeypatch.setattr(resolve, "active_main_widget", lambda: SimpleNamespace(backend=backend))
     queue = get_action_queue()
-    token = activate_tool_context({"tool_executor": host, "session_id": "origin"})
+    token = activate_tool_context({"tool_resources": host, "session_id": "origin"})
     try:
         assert resolve._resolve_host("system-team", "ui") is not host
         spawn = caps_for("team.spawn", plugin="system-team", surface="tool")

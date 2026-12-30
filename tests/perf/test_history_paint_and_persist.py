@@ -21,7 +21,7 @@ def _measure(label, action):
 
 @pytest.mark.parametrize("nested", [False, True])
 def test_enqueue_history(nested):
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.backend import ChatBackend
 
     messages = []
     for i in range(2000):

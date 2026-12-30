@@ -6,7 +6,7 @@ import pytest
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtGui import QInputMethodEvent
 
-from plugins.conversation_engine.contracts.stream_sink import StreamEvent
+from plugins.model_backend.contracts.stream_sink import StreamEvent
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from tests.plugins.test_system_bot import ROOT, evaluate, wait_web
 

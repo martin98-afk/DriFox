@@ -1,6 +1,6 @@
 # 对话引擎（UIEngine）插件开发指南
 
-桌面渲染、卡片和信号接线由 `engines` 负责。只需更换主对话循环时，注册
+先读[四层插件架构](backend-layers.md)。桌面渲染、卡片和信号接线由 `engines` 负责。只需更换主对话循环时，注册
 `agent_runtimes` 即可保留原有界面、工具、审批和会话。
 
 ## 切换主 Agent 运行时
@@ -18,7 +18,7 @@
 
 ### 注册会话运行时
 
-在清单中声明 `"components": {"agent_runtimes": true}`，在 `agent_runtimes/driver.py` 注册提供者。提供者可以同时服务多个会话，每次发送创建独立的执行实例。公开契约见 `drifox_zero.sdk` 的 `SessionRuntimeProvider`、`RuntimeSession` 和 `RuntimeServices`。
+在清单中声明 `"components": {"agent_runtimes": true}` 和 `"capabilities": ["runtime.register"]`，在 `agent_runtimes/driver.py` 注册提供者。提供者可以同时服务多个会话，每次发送创建独立的执行实例。公开契约见 `drifox_zero.sdk` 的 `SessionRuntimeProvider`、`RuntimeSession` 和 `RuntimeServices`。
 
 ```python
 class Example:
@@ -32,14 +32,14 @@ class Example:
         return Session(config, services)
 
 
-def register(registry):
-    registry.register(Example())
+def register(pool):
+    pool["runtime.register"](Example())
 ```
 
 实现 `Session.start()`、`interrupt()` 和 `dispose()`。启动必须迅速返回，插件管理线程、进程或异步任务，负责模型请求顺序、工具批次、重试、Hook 和停止。中断时终止正在执行的操作，释放时清理资源。结束时在 finally 调用一次 `services.close(error)`，成功传空串。执行开始后不切换内核重跑。
 
 - 配置包含 `session_id`、`turn_id`、`cwd`、`messages`、`tools`、`native`、`temporary` 和会话私有的 `state`。工具定义采用函数名、描述和参数 schema。延迟工具名由主会话的 `deferred` 提供。只可使用本次授权的工具，不能缓存跨轮次的 services。
-- 运行时可以使用自己的模型服务，也可以调用 `services.complete(messages, tools)` 获得单次推理结果。返回 retry 时由插件决定是否继续。调用 `services.model_info()` 获取模型标识、上下文预算和输出上限。模型服务直接发送实时增量，运行时只需提交一次完整 assistant 事件。
+- Fox 和 Pi 都调用 `services.complete(messages, tools)` 获得单次推理结果。返回 retry 时由插件决定是否继续。调用 `services.model_info()` 获取模型标识、上下文预算和输出上限。模型服务直接发送实时增量，运行时只需提交一次完整 assistant 事件。
 - 通过 `services.emit(event)` 上报 thinking、reasoning、delta、assistant 和 result。流式文本放在 text 中。assistant 的 calls 按顺序提供 id、name、arguments，每次调用必须配对一个带 id、ok 和 text 的 result，拒绝或失败也要配对。宿主负责历史、投影、事件分发和审批归属。CLI、Qt 和 Web 共用全局会话，按会话 ID 订阅并回应提问与审批。
 - 插件可实现 `prepare_input(prepare)`，安排调用 `prepare(("UserPromptSubmit", "PreUserMessage", "PostUserMessage"))`。在推理前后通过 `services.hook` 调度 PreAssistantMessage 和 PostAssistantMessage。调用工具前先报 assistant，再调用 `services.hook("PreToolUse", {"id": cid})`，尊重 blocked 和 target。只有 native 集合中的目标可以经 `services.authorize(cid, name, args)` 取得一次许可后由插件执行。其余调用通过 `services.invoke(cid, name, args)` 转给 Python、MCP 等工具提供者。执行后调用 PostToolUse，按返回内容回传结果。原生执行需要遵守沙箱、角色和工作目录限制。第三方同名工具沿用其注册实现。
 - 通过 `services.cancelled()` 检查取消，`services.pending()` 领取会话排队消息与 Hook 输出。完成或取消时由运行时触发 Stop，运行时限制续轮次数。审批、提问、取消和新输入均按会话隔离。
@@ -49,6 +49,8 @@ def register(registry):
 ### 模型服务与供应商适配
 
 运行时选择和模型选择可以分别绑定。前端提交会话选择并展示统一事件，供应商的鉴权、协议、请求序列化和流式解析由模型服务实现。使用 DriFox 模型服务时，单次推理依次使用模型适配器、序列化器、传输和流式解析器。更换供应商无需改动前端或工具注册。
+
+只有运行时显式声明 `prefetch_reads = True` 且工具参数兼容时，才可使用宿主首轮文件预读。Fox 启用预读，Pi 自行决定何时调用原生工具。
 
 Fox 和 Pi 默认共用 DriFox 单次推理服务。Pi 通过 SDK 注册自定义模型提供者，把上下文和原生工具定义传给 services.complete。流式增量直接到会话事件流，完整推理结果回到 Pi 决定工具和下一步。供应商地址和密钥留在模型适配层，无需本地 HTTP 代理。接入其他模型提供者时仍需确认工具调用、图像和推理字段支持情况。
 
@@ -61,7 +63,7 @@ Fox 和 Pi 默认共用 DriFox 单次推理服务。Pi 通过 SDK 注册自定�
 ### Fox Runtime 的四项能力
 
 选中 Fox 后四项同时启用。Fox 会话在第一次推理之前创建本轮观察器。
-宿主负责消息显示、工具注册、沙箱判定、队长审核和授权范围。进入交互审批后，会话连接使用 Fox Runtime 的 `ApprovalBroker` 等待一次决定。不同运行时沿用同一审批机制，审核超时和人工回退由对话服务协调。其它驱动不写 Fox 专属审计库。
+宿主负责消息显示、工具注册、沙箱判定、队长审核和授权范围。进入交互审批后，会话连接通过 `permission_service` 取得 `approval_backend` 提供的 `ApprovalBroker`，等待一次决定。不同运行时沿用同一审批机制，审核超时和人工回退由对话服务协调。其它驱动不写 Fox 专属审计库。
 
 每个会话连接单独持有 broker。先注册调用再通知前端，避免快速回复丢失。前端经会话层核实归属、轮次和调用编号，批准、拒绝与取消只有第一个有效。提前停止或子工具超时时撤销挂起请求，拒绝原因只随本次结果返回。原始参数留在宿主内存，不进入审计服务。提问继续使用独立的问答通道，前端可以通过 [session.interaction](capabilities.md) 统一读取并回应两类请求。
 
@@ -205,7 +207,7 @@ my-engine/
 
 ## 2. `EngineFactory` 契约
 
-`plugins/conversation_engine/contracts/dialogue_engine.py` 定义：
+`plugins/session_backend/contracts/dialogue_engine.py` 定义：
 
 ```python
 @runtime_checkable
@@ -216,7 +218,7 @@ class EngineFactory(Protocol):
 
 | 槽位常量 | 值 | 说明 |
 |---|---|---|
-| `ENGINE_SLOT_UI` | `"ui"` | 主程序 `ChatEngine`（plugins/conversation_engine/core/engines/ui/engine.py） |
+| `ENGINE_SLOT_UI` | `"ui"` | 主程序 `ChatEngine`（plugins/session_backend/core/engines/ui/engine.py） |
 | `ENGINE_SLOT_GATEWAY` | `"gateway"` | 仅保留旧常量。IM 通过 `session.background` 复用宿主会话 |
 
 UI 引擎处理用户发送时，将 `send_message` 收到的 `_turn_id` 透传给 `ChatSession.add_user_message`。该字段随用户消息保存，供历史刻度、撤销和文件更改统计定位提问。没有传入标识时，会话会为新提问分配 UUID。旧消息和书签继续使用原有定位方式。
@@ -262,12 +264,11 @@ class MyEngine(ChatEngine):
             yield chunk
 
 
-def register(registry):
-    registry.register(ClassEngineFactory(ENGINE_SLOT_UI, MyEngine))
+def register(pool):
+    pool["session.engine.register"](ClassEngineFactory(ENGINE_SLOT_UI, MyEngine))
 ```
 
-启动期一次性扫描：插件目录命中 → `register(registry)` 经 `_RegistryProxy`
-强制 `source="plugin:<name>"` 入表。`ChatBackend._deferred_create_engines` 与
+加载器通过 `session.engine.register` 登记实现，来源固定为 `plugin:<name>`。`ChatBackend._deferred_create_engines` 与
 `IsolatedContext.create_chat_engine` 通过 `create_engine_for_slot("ui", ChatEngine, ...)`
 拿到实例 —— 无插件时直接 `ChatEngine(...)`，行为不变。
 
@@ -277,7 +278,7 @@ def register(registry):
 
 引擎 / 长任务插件拿到 `ctx["services"]` 后，可以（且推荐）经
 `services["conversation_stack"]()` 拿到对话执行栈工厂，按契约产 `ConversationCore`
-/ `ConversationExecutor`，不再 `from plugins.conversation_engine.core.conversation import ...` 做模块级
+/ `SessionExecution`，不再 `from plugins.session_backend.core.conversation import ...` 做模块级
 deep import：
 
 ```python
@@ -287,17 +288,17 @@ core = stack.create_core(policy=..., tools=..., config=...)
 executor = stack.create_executor(core=core, permission=...)
 ```
 
-契约声明见 `plugins/conversation_engine/contracts/conversation_stack.py`（`ConversationStackFactory`
+契约声明见 `plugins/session_backend/contracts/conversation_stack.py`（`ConversationStackFactory`
 Protocol，`create_core` / `create_executor` 签名），`tests/plugins/test_conversation_stack_contract.py`
-防签名漂移。`EngineHost` Protocol（`plugins/conversation_engine/contracts/engine_host.py`）的
+防签名漂移。`EngineHost` Protocol（`plugins/session_backend/contracts/engine_host.py`）的
 `conversation_stack()` 方法已声明，插件作者以 Protocol 为准做静态类型检查。
 
-**为什么走 services**：避免插件 `import plugins.conversation_engine.core.conversation.*` 把主程序内部
+**为什么走 services**：避免插件 `import plugins.session_backend.core.conversation.*` 把主程序内部
 模块绑死——主程序对话栈重构 / 内部类迁移时插件不必跟改；同时便于主程序统一
 注入（如未来按窗口 / SessionLease 限定栈实例）。
 
 **autoloop 已消费**：详见 `drifox-plugins2/plugins/autoloop/autoloop_core/worker.py`
-与 `adapter.py`，撤掉了 `ConversationCore` / `ConversationExecutor` 两类模块级
+与 `adapter.py`，撤掉了 `ConversationCore` / `SessionExecution` 两类模块级
 import，改为栈工厂调用。
 
 ---
@@ -356,8 +357,8 @@ class MyFactory:
         return ChatEngine(**kwargs, _extra_marker="my-engine")
 
 
-def register(registry):
-    registry.register(MyFactory())
+def register(pool):
+    pool["session.engine.register"](MyFactory())
 ```
 
 ### 5.2 多槽位
@@ -367,7 +368,7 @@ def register(registry):
 
 | 槽位 | 创建入口 | fallback 内置类 |
 |---|---|---|
-| `ui` | `ChatBackend._deferred_create_engines` / `IsolatedContext.create_chat_engine` | `plugins.conversation_engine.core.engines.ui.ChatEngine` |
+| `ui` | `ChatBackend._deferred_create_engines` / `IsolatedContext.create_chat_engine` | `plugins.session_backend.core.engines.ui.ChatEngine` |
 未来新增槽位（如独立流式引擎）会在 `dialogue_engine.py` 加新常量 +
 `engine_registry.create_engine_for_slot` 多分支，插件按需切换 `factory.id`。
 
@@ -394,7 +395,7 @@ def register(registry):
 |---|---|---|
 | `session_manager` | `ChatBackend` / `IsolatedContext` | 会话管理器（必填） |
 | `get_model_config` | 同上 | 模型配置回调 |
-| `tool_executor` | 同上 | 工具执行器（必填，400ms 批延迟创建） |
+| `tool_resources` | 同上 | 宿主绑定的会话工具资源，插件使用 `engine.stack` 时由工厂注入 |
 | `agent_manager` | 同上 | Agent 管理器 |
 | `get_chat_cards` | `ChatBackend` | 聊天卡片上下文；`IsolatedContext` 传 `None` |
 | `get_memory_context` | `IsolatedContext` | 记忆上下文；`ChatBackend` 不传 |
@@ -545,17 +546,17 @@ SQLite 引擎实现 `SessionStreamCapability.append_stream_part(session_id, fiel
 
 | 文件 | 职责 |
 |---|---|
-| `plugins/conversation_engine/contracts/dialogue_engine.py` | `EngineFactory` Protocol + `ClassEngineFactory` + `ENGINE_SLOT_UI` |
-| `plugins/conversation_engine/registries/engine_registry.py` | `EngineRegistry` + `create_engine_for_slot`（含 isinstance 安全网） |
+| `plugins/session_backend/contracts/dialogue_engine.py` | `EngineFactory` Protocol + `ClassEngineFactory` + `ENGINE_SLOT_UI` |
+| `plugins/session_backend/registries/engine_registry.py` | `EngineRegistry` + `create_engine_for_slot`（含 isinstance 安全网） |
 | `plugins/extension_host/loaders/runtime_component_loader.py` | `_make_engine_loader` + `ensure_engine_watcher`（五类运行时组件统一入口） |
 | `plugins/extension_host/builtin_reloaders.py` | `_reload_engines`（删除/更新路径） |
-| `plugins/conversation_engine/core/engines/ui/engine.py` | 内置 `ChatEngine`（替换类的基类） |
-| `plugins/conversation_engine/core/conversation/backend.py` | `ChatBackend._deferred_create_engines`（工厂化创建点之一） |
+| `plugins/session_backend/core/engines/ui/engine.py` | 内置 `ChatEngine`（替换类的基类） |
+| `plugins/session_backend/core/conversation/backend.py` | `ChatBackend._deferred_create_engines`（工厂化创建点之一） |
 | `plugins/integrations/local_service/isolated_context.py` | `IsolatedContext.create_chat_engine`（工厂化创建点之二） |
 | `plugins/foundation/utils/config.py` | 引擎槽位相关 `ConfigItem` 预留（当前无选择 UI，见 §7） |
 | `drifox-zero/drifox_zero/kernel.py` | `KNOWN_COMPONENTS` / `COMPONENT_ORDER` 含 `engines` 登记 |
-| `plugins/conversation_engine/contracts/engine_host.py` | `EngineHost` Protocol（`ctx["services"]` 19 键的语义锚点，含 `conversation_stack` / `get_provider_config`） |
-| `plugins/conversation_engine/contracts/conversation_stack.py` | `ConversationStackFactory` Protocol（`create_core` / `create_executor`） |
+| `plugins/session_backend/contracts/engine_host.py` | `EngineHost` Protocol（`ctx["services"]` 19 键的语义锚点，含 `conversation_stack` / `get_provider_config`） |
+| `plugins/session_backend/contracts/conversation_stack.py` | `ConversationStackFactory` Protocol（`create_core` / `create_executor`） |
 | `plugins/qt_frontend/main_widget.py` | `_build_ui_services()` 注入 services dict（含 `conversation_stack` 入口） |
 | `tests/plugins/test_e2e_engine_plugin.py` | 端到端测试（扫描/替换/安全网/卸载） |
 | `tests/plugins/test_engine_registry.py` | 注册表单测（register/unregister/create_engine_for_slot） |

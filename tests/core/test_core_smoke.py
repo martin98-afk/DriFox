@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Smoke tests for plugins/conversation_engine/core modules without Qt dependencies.
+Smoke tests for plugins/session_backend/core modules without Qt dependencies.
 Covers: message_content, model_capabilities, command_manager, token_estimator
 Run: pytest tests/core/test_core_smoke.py -v
 """
@@ -11,16 +11,16 @@ import pytest
 
 
 # =============================================================================
-# 1. plugins/conversation_engine/core/message_content
+# 1. plugins/session_backend/core/message_content
 # =============================================================================
 
 
 class TestMessageContent:
-    """Smoke tests for plugins/conversation_engine/core/message_content.py"""
+    """Smoke tests for plugins/session_backend/core/message_content.py"""
 
     @pytest.fixture
     def mod(self):
-        return pytest.importorskip("plugins.conversation_engine.core.conversation.message_content")
+        return pytest.importorskip("plugins.session_backend.core.conversation.message_content")
 
     def test_import(self, mod):
         assert mod is not None
@@ -64,16 +64,16 @@ class TestMessageContent:
 
 
 # =============================================================================
-# 2. plugins/conversation_engine/core/model_capabilities
+# 2. plugins/session_backend/core/model_capabilities
 # =============================================================================
 
 
 class TestModelCapabilities:
-    """Smoke tests for plugins/conversation_engine/core/model_capabilities.py"""
+    """Smoke tests for plugins/session_backend/core/model_capabilities.py"""
 
     @pytest.fixture
     def mod(self):
-        return pytest.importorskip("plugins.conversation_engine.core.modelmeta.model_capabilities")
+        return pytest.importorskip("plugins.model_backend.core.modelmeta.model_capabilities")
 
     def test_import(self, mod):
         assert mod is not None
@@ -121,16 +121,16 @@ class TestModelCapabilities:
 
 
 # =============================================================================
-# 3. plugins/conversation_engine/core/command_manager
+# 3. plugins/session_backend/core/command_manager
 # =============================================================================
 
 
 class TestCommandManager:
-    """Smoke tests for plugins/conversation_engine/core/command_manager.py"""
+    """Smoke tests for plugins/session_backend/core/command_manager.py"""
 
     @pytest.fixture
     def mod(self):
-        return pytest.importorskip("plugins.conversation_engine.core.commands.command_manager")
+        return pytest.importorskip("plugins.session_backend.core.commands.command_manager")
 
     def test_import(self, mod):
         assert mod is not None
@@ -262,12 +262,12 @@ class TestCommandManager:
 
 
 # =============================================================================
-# 4. plugins/conversation_engine/core/token_estimator
+# 4. plugins/session_backend/core/token_estimator
 # =============================================================================
 
 
 class TestTokenEstimator:
-    """Smoke tests for plugins/conversation_engine/core/token_estimator.py"""
+    """Smoke tests for plugins/session_backend/core/token_estimator.py"""
 
     @pytest.fixture
     def mod(self):
@@ -336,16 +336,16 @@ class TestTokenEstimator:
 
 
 # =============================================================================
-# 5. plugins/conversation_engine/core/chat_session
+# 5. plugins/session_backend/core/chat_session
 # =============================================================================
 
 
 class TestChatSession:
-    """Smoke tests for plugins/conversation_engine/core/chat_session.py"""
+    """Smoke tests for plugins/session_backend/core/chat_session.py"""
 
     @pytest.fixture
     def mod(self):
-        return pytest.importorskip("plugins.conversation_engine.core.conversation.chat_session")
+        return pytest.importorskip("plugins.session_backend.core.conversation.chat_session")
 
     def test_import(self, mod):
         assert mod is not None
@@ -423,16 +423,16 @@ class TestChatSession:
 
 
 # =============================================================================
-# 6. plugins/conversation_engine/core/memory_manager
+# 6. plugins/session_backend/core/memory_manager
 # =============================================================================
 
 
 class TestMemoryManagerCore:
-    """Smoke tests for plugins/conversation_engine/core/memory_manager.py"""
+    """Smoke tests for plugins/session_backend/core/memory_manager.py"""
 
     @pytest.fixture
     def mod(self):
-        return pytest.importorskip("plugins.conversation_engine.core.conversation.memory_manager")
+        return pytest.importorskip("plugins.session_backend.core.conversation.memory_manager")
 
     def test_import(self, mod):
         assert mod is not None
@@ -461,16 +461,16 @@ class TestMemoryManagerCore:
             assert callable(getattr(inst, method)), f"MemoryManagerCore.{method} not callable"
 
 # =============================================================================
-# 7. plugins/conversation_engine/core/hook_manager
+# 7. plugins/session_backend/core/hook_manager
 # =============================================================================
 
 
 class TestHookManager:
-    """Smoke tests for plugins/conversation_engine/core/hook_manager.py"""
+    """Smoke tests for plugins/session_backend/core/hook_manager.py"""
 
     @pytest.fixture
     def mod(self):
-        return pytest.importorskip("plugins.conversation_engine.core.hooks.hook_manager")
+        return pytest.importorskip("plugins.hook_dispatch.core.hooks.hook_manager")
 
     def test_import(self, mod):
         assert mod is not None

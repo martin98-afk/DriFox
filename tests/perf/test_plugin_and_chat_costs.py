@@ -9,7 +9,7 @@ from time import perf_counter_ns
 import pytest
 
 from drifox_zero.loaders import _ast_guard
-from plugins.conversation_engine.core.conversation.message_merge import merge_worker_messages
+from plugins.session_backend.core.conversation.message_merge import merge_worker_messages
 from plugins.qt_frontend.widgets.render import block_render
 from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 

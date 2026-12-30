@@ -9,8 +9,8 @@ import pytest
 
 from plugins.qt_frontend.widgets.card_render_core import _svg_stream_prefix
 from plugins.qt_frontend.widgets.stream_scan import StreamScan
-from plugins.session_storage.store import message_log
-from plugins.session_storage.store.session_repository import SessionRepository
+from plugins.storage_backend.store import message_log
+from plugins.storage_backend.store.session_repository import SessionRepository
 
 pytestmark = pytest.mark.perf
 _MIB = 1024 * 1024

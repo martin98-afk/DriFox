@@ -921,8 +921,8 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
         executor.shutdown(wait=False, cancel_futures=True)
 
 
-def register(registry):
-    registry.register(
+def register(pool):
+    pool["tool.provider.register"](
         "programmatic",
         _SCHEMA,
         impl=_impl,

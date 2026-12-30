@@ -43,7 +43,7 @@ from .proxy import get_proxy_config
 
 extensions_manager = use("service.extension_host:manager")
 extensions_plugin_management = use("service.extension_host:plugin_management")
-tools_process_registry = use("service.tool_runtime:process_registry")
+tools_process_registry = use("service.tool_service:process_registry")
 
 
 # 仅审核当前安装目标，备用下载源沿用同一授权。并行任务和前置插件互不借用确认。

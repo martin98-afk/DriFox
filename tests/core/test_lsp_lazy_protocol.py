@@ -10,9 +10,9 @@ def test_config_only_skips_protocol():
     code = """
 import asyncio
 import sys
-from plugins.tool_runtime.lsp.lsp_manager import LspManager
-from plugins.tool_runtime.lsp.lsp_client import LspClient
-from plugins.tool_runtime.lsp.lsp_config import LspServerConfig
+from plugins.tool_backend.lsp.lsp_manager import LspManager
+from plugins.tool_backend.lsp.lsp_client import LspClient
+from plugins.tool_backend.lsp.lsp_config import LspServerConfig
 
 manager = LspManager()
 cfg = LspServerConfig.from_dict('demo', {'command': 'demo'}, 'demo')
@@ -29,8 +29,8 @@ async def test_hover_returns_documentation_for_structured_and_plain_responses(mo
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from plugins.tool_runtime.lsp import lsp_client
-    from plugins.tool_runtime.lsp.lsp_config import LspServerConfig
+    from plugins.tool_backend.lsp import lsp_client
+    from plugins.tool_backend.lsp.lsp_config import LspServerConfig
 
     request = AsyncMock()
     client = lsp_client.LspClient(LspServerConfig(name="demo", command="demo"), str(tmp_path))

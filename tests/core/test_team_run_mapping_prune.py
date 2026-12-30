@@ -7,7 +7,7 @@ keep = 活跃成员 run_id ∪ 顶层 run_id ∪ 本次写入 run_id（三层缺
 set_template 紧跟 start_team_run(force=True) 时 members 尚无新 run_id）。
 被裁剪条目走读路径既有「未命中回退」降级（回退顶层字段 / 返回空串）。
 """
-from plugins.tool_runtime.team.team_manager import TeamManager
+from plugins.tool_backend.team.team_manager import TeamManager
 
 def _fill_mapping(tm, team_name: str, key: str, n: int, current: str):
     """写入 n 个 run_id 条目（r000..r{n-1}），current 用于最终写入触发裁剪"""

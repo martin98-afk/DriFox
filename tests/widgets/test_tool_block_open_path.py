@@ -67,7 +67,7 @@ class TestFoldableHeaderPath:
 class TestInlinePreviewPath:
     def test_inline_preview_path_clickable(self, monkeypatch):
         """inline 卡（read/grep/list/glob）的预览里，路径片段可点。"""
-        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_backend.toolkit.registry import ToolRegistry
 
         inst = ToolRegistry.get_instance()
         monkeypatch.setattr(inst, "get_render_mode", lambda _name: "inline")
@@ -220,7 +220,7 @@ class TestLinkifyRelativizedPath:
 
     def test_render_inline_abs_path_clickable(self, monkeypatch):
         """inline 卡（read）+ 插件相对化预览：绝对路径参数也必须可点。"""
-        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_backend.toolkit.registry import ToolRegistry
 
         inst = ToolRegistry.get_instance()
         monkeypatch.setattr(inst, "get_render_mode", lambda _name: "inline")

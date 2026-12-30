@@ -14,7 +14,7 @@ from PyQt5.QtGui import QImage
 from plugins.extension_host.loaders import _code_cache as cache
 from plugins.qt_frontend.widgets import image_gallery as gallery
 from plugins.qt_frontend.widgets.conversation.helpers import image_path_to_data_uri
-from plugins.session_storage.store import session_repository as store
+from plugins.storage_backend.store import session_repository as store
 
 pytestmark = pytest.mark.perf
 _MIB = 1024 * 1024

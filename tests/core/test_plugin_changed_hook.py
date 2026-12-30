@@ -7,7 +7,7 @@
 - PluginHostService._infer_plugin_changed_action 推断
 """
 
-from plugins.conversation_engine.core.hooks.hook_manager import HookManager, HookMatchRule
+from plugins.hook_dispatch.core.hooks.hook_manager import HookManager, HookMatchRule
 
 
 def _rule(matcher: str) -> HookMatchRule:
@@ -69,8 +69,8 @@ class TestTriggerPluginChangedHook:
 
     def test_no_backend_silent(self, monkeypatch):
         """无活跃 backend 时不抛异常（快照基线仍刷新）"""
-        from plugins.conversation_engine.core.conversation.backend import ChatBackend
-        from plugins.conversation_engine.core.hooks import hook_manager as hm
+        from plugins.session_backend.core.conversation.backend import ChatBackend
+        from plugins.hook_dispatch.core.hooks import hook_manager as hm
 
         monkeypatch.setattr(ChatBackend, "_active_instances", [])
         hm.trigger_plugin_changed_hook({"action": "mcp_added", "server_name": "x"})
@@ -79,8 +79,8 @@ class TestTriggerPluginChangedHook:
 
     def test_no_registered_hook_skips_trigger(self, monkeypatch):
         """PluginChanged 无注册 hook 时不投递线程池（基线仍刷新）"""
-        from plugins.conversation_engine.core.conversation.backend import ChatBackend
-        from plugins.conversation_engine.core.hooks import hook_manager as hm
+        from plugins.session_backend.core.conversation.backend import ChatBackend
+        from plugins.hook_dispatch.core.hooks import hook_manager as hm
 
         submitted: list = []
         monkeypatch.setattr(
@@ -98,8 +98,8 @@ class TestTriggerPluginChangedHook:
         """真实调用插件服务，确保热更同步广播、只计算一次差异，并隔离已关闭的窗口。"""
         from types import SimpleNamespace
 
-        from plugins.conversation_engine.core.conversation.backend import ChatBackend
-        from plugins.conversation_engine.core.hooks import hook_manager as hm
+        from plugins.session_backend.core.conversation.backend import ChatBackend
+        from plugins.hook_dispatch.core.hooks import hook_manager as hm
         from plugins.extension_host.host import PluginHostService
 
         events = []
@@ -183,8 +183,8 @@ def test_builtin_hooks_do_not_push_changed_tool_schemas():
 def test_snapshot_detects_nested_edits_and_mcp_changes(monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.conversation_engine import dependencies
-    from plugins.conversation_engine.core.hooks import hook_manager as hm
+    from plugins.hook_dispatch import dependencies
+    from plugins.hook_dispatch.core.hooks import hook_manager as hm
 
     params = {"properties": {"a": {"type": "string"}}, "type": "object"}
     tool = SimpleNamespace(name="edit", schema={"description": "编辑", "input_schema": params})

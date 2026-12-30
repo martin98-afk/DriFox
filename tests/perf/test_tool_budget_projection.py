@@ -7,7 +7,7 @@ from time import perf_counter_ns
 import pytest
 
 from plugins.assistant_hub.tools import schema_filter
-from plugins.tool_runtime.toolkit.tool_loading import fit_tool_budget, project_tools
+from plugins.tool_backend.toolkit.tool_loading import fit_tool_budget, project_tools
 from tests.core.tool_discovery_fixtures import lab as lab
 from tests.core.test_coding_discovery import coding as coding
 from tests.core.test_tools_schema_snapshot import _engine, _FakeAgentMgr
@@ -53,8 +53,8 @@ def test_frozen_budget_projection(coding, monkeypatch):
 def test_one_search_delivers_three_complete_definitions(coding, tmp_path):
     import re
 
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from tests.runtime_probe import runtime_port
+    from plugins.tool_backend.execution.resources import ToolResources
     from tests.core.test_coding_discovery import _dispatch
 
     (tmp_path / "source.txt").write_bytes(b"queue=42\n")
@@ -66,13 +66,13 @@ def test_one_search_delivers_three_complete_definitions(coding, tmp_path):
     )
     assert [name for name, _ in blocks] == list(wanted)
     approved = []
-    worker = ModelExchange(
+    worker = runtime_port(
         [],
         [],
         {},
         tools=[coding.reg.get(name).schema for name in ("tool_search", "tool_execute")],
         session_id="session-A",
-        tool_executor=ToolExecutor(workdir=str(tmp_path)),
+        tool_resources=ToolResources(workdir=str(tmp_path)),
         permission_check_callback=lambda name, args: approved.append(name) or "allow",
     )
     for name, text in blocks:

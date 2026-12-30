@@ -122,7 +122,7 @@ except Exception:
 # 唯一救生索是 excepthook 被显式覆盖。现提前到 import 段后立即安装，三个钩子：
 #   sys.excepthook        主线程未捕获异常
 #   sys.unraisablehook    __del__ 中的被忽略异常
-#   threading.excepthook  子线程未捕获异常（chat_worker/subagent_worker 等，
+#   threading.excepthook  子线程未捕获异常（运行时/SubAgentExecutor 等，
 #                         此前完全未兜，与本轮稳定性直接相关）
 # _deferred_startup 内不再重复定义（合并为同一函数，行为一致：打日志、不退进程）。
 import threading

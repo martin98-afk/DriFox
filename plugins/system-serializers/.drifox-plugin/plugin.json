@@ -19,6 +19,7 @@
     "serializers": true
   },
   "capabilities": [
-    "service.conversation_engine:messages"
+    "service.session_service:messages",
+    "model.serializer.register"
   ]
 }

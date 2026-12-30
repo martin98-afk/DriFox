@@ -53,7 +53,7 @@ def test_trial_unsubscribe_cost():
 
 
 def test_long_mail(qapp):
-    from plugins.conversation_engine.core.conversation.subagent_quote import extract_quote_meta, visible_reply
+    from plugins.session_backend.core.conversation.subagent_quote import extract_quote_meta, visible_reply
 
     code = "if a < b: print(a)\n" * 20000
     _measure("mail code", lambda: visible_reply(code), code)

@@ -134,15 +134,9 @@ class TestTeamRunInjectPoints:
         assert "start_team_run" in body, "_handle_team_load 未调用 start_team_run"
         assert "_spawn_team_members" in body, "_handle_team_load 未委托 _spawn_team_members"
 
-        # 成员会话 run_id 注入在 _create_team_member_session（创建链路语义所在）
-        start = text.find("    def _create_team_member_session(")
-        assert start >= 0, "缺少 _create_team_member_session 公共创建方法"
-        body_end = len(text)
-        for probe in ("\n    def ", "\n    class "):
-            idx = text.find(probe, start + 10)
-            if idx >= 0:
-                body_end = min(body_end, idx)
-        body = text[start:body_end]
+        # Qt 仅提交创建请求。约束实际创建成员的会话服务。
+        assert "return create_team_member(" in text
+        body = (src.parents[1] / "session_backend/core/conversation/team_member.py").read_text(encoding="utf-8")
         assert "set_session_team_meta(" in body, "_create_team_member_session 未给成员会话注入 team metadata"
         assert "get_team_run_id" in body, "_create_team_member_session 应复用团队 run_id（禁止 force 新 run_id）"
         assert "tm.join_team(" in body, "_create_team_member_session 未登记团队成员（成员 id = session_id）"

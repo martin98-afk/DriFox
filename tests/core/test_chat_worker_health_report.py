@@ -24,36 +24,36 @@ class _FakeStatusErr(Exception):
 
 class TestClassifyErrorForHealth:
     def test_401_auth_failed(self):
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         assert ModelExchange._classify_error_for_health(_FakeStatusErr(401)) == "auth_failed"
 
     def test_403_auth_failed(self):
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         assert ModelExchange._classify_error_for_health(_FakeStatusErr(403)) == "auth_failed"
 
     def test_402_auth_failed(self):
         """402 余额不足属凭据层 → auth_failed"""
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         assert ModelExchange._classify_error_for_health(_FakeStatusErr(402)) == "auth_failed"
 
     def test_429_skipped(self):
         """限流 = 端点通，瞬态不改状态"""
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         assert ModelExchange._classify_error_for_health(_FakeStatusErr(429)) is None
 
     def test_502_unreachable(self):
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         assert ModelExchange._classify_error_for_health(_FakeStatusErr(502)) == "unreachable"
 
     def test_timeout_unreachable(self):
         import httpx
 
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange, _get_openai_errors
+        from plugins.model_backend.inference.model_exchange import ModelExchange, _get_openai_errors
 
         err = _get_openai_errors()["timeout"](httpx.Request("POST", "http://x"))
         assert ModelExchange._classify_error_for_health(err) == "unreachable"
@@ -61,26 +61,26 @@ class TestClassifyErrorForHealth:
     def test_connection_error_unreachable(self):
         import httpx
 
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange, _get_openai_errors
+        from plugins.model_backend.inference.model_exchange import ModelExchange, _get_openai_errors
 
         err = _get_openai_errors()["api_connection"](request=httpx.Request("POST", "http://x"))
         assert ModelExchange._classify_error_for_health(err) == "unreachable"
 
     def test_plugin_code_error_skipped(self):
         """插件代码故障（AttributeError 等）与服务商无关 → 跳过"""
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         for err in (KeyError("plugin bug"), AttributeError("x"), TypeError("y")):
             assert ModelExchange._classify_error_for_health(err) is None
 
     def test_unknown_exception_skipped(self):
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         assert ModelExchange._classify_error_for_health(ValueError("unknown")) is None
 
     def test_no_status_code_attr_skipped(self):
         """无 status_code 属性且非超时/连接类 → 保守跳过"""
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         assert ModelExchange._classify_error_for_health(Exception("plain")) is None
 
@@ -88,9 +88,9 @@ class TestClassifyErrorForHealth:
 class TestReportHealth:
     def test_report_computes_config_id_and_calls_service(self, monkeypatch):
         """config_id 由 (API_URL, API_KEY) 现算，与 compute_provider_config_id 一致"""
-        from plugins.conversation_engine.core.modelmeta.model_refresh_service import ModelRefreshService
-        from plugins.conversation_engine.core.modelmeta.provider_profile import compute_provider_config_id
-        import plugins.conversation_engine.core.workers.model_exchange as cw_mod
+        from plugins.model_backend.core.modelmeta.model_refresh_service import ModelRefreshService
+        from plugins.model_backend.core.modelmeta.provider_profile import compute_provider_config_id
+        import plugins.model_backend.inference.model_exchange as cw_mod
 
         seen = {}
         svc = SimpleNamespace(report_result=lambda cid, s: seen.update(cid=cid, s=s))
@@ -102,8 +102,8 @@ class TestReportHealth:
         assert seen["s"] == "ok"
 
     def test_report_swallows_exceptions(self, monkeypatch):
-        from plugins.conversation_engine.core.modelmeta.model_refresh_service import ModelRefreshService
-        import plugins.conversation_engine.core.workers.model_exchange as cw_mod
+        from plugins.model_backend.core.modelmeta.model_refresh_service import ModelRefreshService
+        import plugins.model_backend.inference.model_exchange as cw_mod
 
         def boom(cid, s):
             raise RuntimeError("x")

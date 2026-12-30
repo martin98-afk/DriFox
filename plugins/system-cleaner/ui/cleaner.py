@@ -2,7 +2,7 @@
 """UI 组件 — 缓存行 + 风格化弹窗
 
 设计约束（闭包）：
-- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
+- 不导入 plugins.session_backend.core 或 plugins.qt_frontend.widgets 内部的任何模块
 """
 
 from typing import Optional

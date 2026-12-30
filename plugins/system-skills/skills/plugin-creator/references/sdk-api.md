@@ -223,7 +223,7 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 | 符号 | 签名 | 用途 |
 |---|---|---|
 | `EV_PLUGIN_ENTRIES_CHANGED` | — | str 常量/单例。str(object='') -> str |
-| `create_agent_manager` | `(agents_dir: str | None = None) -> plugins.conversation_engine.core.conversation…` | 创建 AgentManager 实例（agents_dir 缺省用标准 agents 目录）。 |
+| `create_agent_manager` | `(agents_dir: str | None = None) -> plugins.session_backend.core.conversation…` | 创建 AgentManager 实例（agents_dir 缺省用标准 agents 目录）。 |
 
 ---
 

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.tool_runtime.team.team_manager import TeamManager
+from plugins.tool_backend.team.team_manager import TeamManager
 from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
 

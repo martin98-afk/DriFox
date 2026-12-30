@@ -42,7 +42,7 @@ def test_listener_footprint():
 
 
 def test_stream_text(qapp):
-    from plugins.conversation_engine.core.conversation.message_content import _sanitize_rendering_string
+    from plugins.session_backend.core.conversation.message_content import _sanitize_rendering_string
     from plugins.qt_frontend.widgets.card_render_core import _sanitize_incomplete_markdown
 
     text = "    if value < limit: process(value)\n" * 20000
@@ -92,7 +92,7 @@ def test_diff_summary(qapp):
 
     from PyQt5.QtWidgets import QLabel
 
-    from plugins.conversation_engine.core.conversation.activity_feed import tool_summary
+    from plugins.session_events.activity_feed import tool_summary
     from plugins.qt_frontend.widgets.markdown_block_viewer import ToolCardWidget
 
     block = {"diff": "--- a/file\n+++ b/file\n" + "+new line\n-old line\n context\n" * 8000}

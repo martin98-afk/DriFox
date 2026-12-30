@@ -960,8 +960,8 @@ def test_history_edit_diff_keeps_scrollbar_interactive(ui_app, qtbot, monkeypatc
 
     from PyQt5.QtCore import QEvent, Qt
 
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
     from tools.eol_guard import write_text_keep_eol
 
     mw = ui_app["chat_window"]

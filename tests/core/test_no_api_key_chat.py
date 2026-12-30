@@ -42,7 +42,7 @@ def _get_app():
 
 
 def _make_worker(llm_config):
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
     return ModelExchange(
         messages=[],

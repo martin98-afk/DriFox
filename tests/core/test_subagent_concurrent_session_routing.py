@@ -23,7 +23,7 @@ SubAgentManager = _mod.SubAgentManager
 
 
 def _make_manager(current_session_id="sess-B"):
-    mgr = SubAgentManager(agent_manager=None, tool_executor=None, get_llm_config=lambda: {})
+    mgr = SubAgentManager(agent_manager=None, tool_resources=None, get_llm_config=lambda: {})
     mgr._current_session_id = current_session_id
     mgr._current_session = lambda: SimpleNamespace(session_id=current_session_id)
     return mgr
@@ -90,8 +90,8 @@ def test_executor_finished_injects_background_session_result():
 
 
 def _make_backend():
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
-    from plugins.conversation_engine.core.conversation.chat_session import SessionManager
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.chat_session import SessionManager
 
     b = ChatBackend(window_id="w-conc")
     sm = SessionManager()
@@ -104,7 +104,7 @@ def _make_backend():
 
 
 def test_mail_reuses_bound_ui_session_channel():
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     backend, current, other = _make_backend()
     sid = current.session_id

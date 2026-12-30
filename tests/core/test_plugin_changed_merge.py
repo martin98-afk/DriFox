@@ -16,7 +16,7 @@ import queue
 
 import pytest
 
-from plugins.conversation_engine.core.hooks.hook_manager import (
+from plugins.hook_dispatch.core.hooks.hook_manager import (
     Hook,
     HookManager,
     HookMatchRule,
@@ -158,15 +158,15 @@ class TestWorkerConsumesFiltered:
 
     @staticmethod
     def _make_worker(q: queue.Queue):
-        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
+        worker_cls = pytest.importorskip("plugins.model_backend.inference.model_exchange").ModelExchange
         w = worker_cls.__new__(worker_cls)  # 绕过 __init__：仅注入本方法依赖的状态
 
         class _Backend:
             def __init__(self) -> None:
-                self.tool_executor = None
+                self.tool_resources = None
                 self._hook_message_queue = q
 
-        w.tool_executor = type("T", (), {"_backend": _Backend()})()
+        w.tool_resources = type("T", (), {"_backend": _Backend()})()
         w._appended: list = []
         w._append_to_api_cache = lambda msgs, _w=w: _w._appended.extend(msgs)
         w._current_session_messages = []

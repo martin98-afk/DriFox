@@ -5,8 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
-from plugins.conversation_engine.registries import agent_runtime_registry as runtimes
+from plugins.model_backend.inference.model_exchange import ModelExchange
+from plugins.runtime_service.registries import agent_runtime_registry as runtimes
 from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
 from plugins.foundation.utils.config import Settings
 from tools.eol_guard import write_text_keep_eol
@@ -40,7 +40,7 @@ def test_runtime_refresh_rollback_and_unload(tmp_path, plugin_enabled):
     entry.parent.mkdir(parents=True)
     source = (
         "class Driver:\n    id='probe'\n    label='first'\n    def create_session(self, config, services): pass\n"
-        "def register(registry): registry.register(Driver())\n"
+        "def register(pool): pool['runtime.register'](Driver())\n"
     )
     try:
         write_text_keep_eol(entry, source)
@@ -59,7 +59,7 @@ def test_runtime_refresh_rollback_and_unload(tmp_path, plugin_enabled):
 
 
 def test_duplicate_call_and_argument_change_rejected(monkeypatch):
-    from plugins.conversation_engine.core.conversation import runtime_connection as port
+    from plugins.runtime_bridge import connection as port
 
     entry = object()
     monkeypatch.setattr(port, "tools_registry", lambda: {"test": entry})
@@ -72,18 +72,18 @@ def test_duplicate_call_and_argument_change_rejected(monkeypatch):
         session_id="test",
         permission_cache=None,
         permission_check_callback=None,
-        tool_executor=None,
+        tool_resources=None,
         tool_start_callback=Mock(),
     )
     conn._entries["test"] = entry
     conn._session_events = SimpleNamespace(allowed_tools=None, turn_id="round")
     conn._calls["id"] = ("test", {"a": 1})
     conn._host_permission = Mock(return_value=True)
-    conn._execute_tool = Mock(return_value=(None, "ok", True))
+    conn._call_external = Mock(return_value=(None, "ok", True))
     assert not conn._invoke("id", "test", {"a": 2})["ok"]
     assert conn._invoke("id", "test", {"a": 1})["ok"]
     assert not conn._invoke("id", "test", {"a": 1})["ok"]
-    conn._execute_tool.assert_called_once()
+    conn._call_external.assert_called_once()
 
 
 def test_default_and_plugin_absence_preserve_user_choice(drivers, monkeypatch):
@@ -113,7 +113,7 @@ def test_default_and_plugin_absence_preserve_user_choice(drivers, monkeypatch):
     ],
 )
 def test_isolated_plugin_session_respects_policy(drivers, monkeypatch, global_id, override, expected):
-    from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
+    from plugins.session_backend.core.conversation.engine_session import EngineSessionImpl
 
     monkeypatch.setattr(Settings.get_instance().llm_agent_runtime, "value", global_id)
     session = EngineSessionImpl(
@@ -127,15 +127,15 @@ def test_isolated_plugin_session_respects_policy(drivers, monkeypatch, global_id
                 worker._owner.agent_runtime.id,
                 worker.runtime_temporary,
                 worker.runtime_isolated,
-                worker._hook_policy_id,
-                worker.permission_check_callback("write", {}),
+                worker._owner._hook_policy_id,
+                worker._owner.permission_check_callback("write", {}),
             )
         )
         worker._response_chunks.append("完成")
         worker._response_content_blocks.append({"type": "text", "text": "完成"})
         return False, False
 
-    from plugins.conversation_engine.core.conversation.model_service import SessionModel
+    from plugins.model_backend.inference.session import SessionModel
 
     monkeypatch.setattr(SessionModel, "_make_api_call", reply)
     try:
@@ -147,7 +147,7 @@ def test_isolated_plugin_session_respects_policy(drivers, monkeypatch, global_id
 
 
 def test_missing_default_reports_error_without_inference(monkeypatch):
-    from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
+    from plugins.session_backend.core.conversation.engine_session import EngineSessionImpl
 
     monkeypatch.setattr(runtimes, "_available", lambda: {})
     infer = Mock()
@@ -183,7 +183,7 @@ def test_selection_and_unloaded_plugin_share_resolution(monkeypatch):
 @pytest.mark.parametrize("blocked", [True, False])
 def test_fox_native_hook_and_approval_order(tmp_path, drivers, blocked):
     from threading import Event
-    from plugins.conversation_engine.contracts.agent_runtime import RuntimeServices
+    from plugins.runtime_service.contracts.agent_runtime import RuntimeServices
 
     (tmp_path / "proof.txt").write_bytes(b"native-result")
     calls = []

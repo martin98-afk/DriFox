@@ -45,7 +45,7 @@ def test_bus_same_callback_has_two_independent_owners(reg, monkeypatch):
 
 
 def test_activity_listener_disposes_queued_notifications_and_detaches_once(reg, monkeypatch):
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     listeners, pending, received = [], [], []
     service = SimpleNamespace(add_activity_listener=listeners.append, remove_activity_listener=listeners.remove)

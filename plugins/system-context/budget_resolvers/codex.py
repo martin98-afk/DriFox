@@ -65,4 +65,4 @@ class CodexBudgetResolver:
 
 
 def register(registry):
-    registry.register(CodexBudgetResolver())
+    registry["context.budget.register"](CodexBudgetResolver())

@@ -7,7 +7,7 @@ from time import perf_counter
 import pytest
 from loguru import logger
 
-from plugins.conversation_engine.core.hooks.hook_manager import HookManager
+from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
 from tools.eol_guard import write_text_keep_eol
 
 

@@ -9,14 +9,14 @@ import httpx
 import openai
 import pytest
 
-from plugins.conversation_engine.core.context.request import collect_summary
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
-from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
-from plugins.conversation_engine.contracts.context_policy import SummaryRequest
-from plugins.conversation_engine.contracts.request_control import RequestControl, RequestDeadline, UploadTimeout
-from plugins.conversation_engine.contracts.stream_sink import StreamInterruptedError
-from plugins.conversation_engine.registries.stream_sink_registry import StreamSinkRegistry
-from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+from plugins.model_backend.inference.request import collect_summary
+from plugins.model_backend.inference.model_exchange import ModelExchange
+from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
+from plugins.context_pipeline.contracts.context_policy import SummaryRequest
+from plugins.model_backend.contracts.request_control import RequestControl, RequestDeadline, UploadTimeout
+from plugins.model_backend.contracts.stream_sink import StreamInterruptedError
+from plugins.model_backend.registries.stream_sink_registry import StreamSinkRegistry
+from plugins.model_backend.registries.transport_registry import TransportRegistry
 
 PROTOCOLS = ("anthropic_messages", "openai_chat", "openai_responses")
 MESSAGES = [{"role": "user", "content": "问题"}]
@@ -39,8 +39,8 @@ def protocols(monkeypatch, qapp):
     monkeypatch.setattr(TransportRegistry, "get_instance", staticmethod(lambda: transports))
     monkeypatch.setattr(StreamSinkRegistry, "get_instance", staticmethod(lambda: sinks))
     for name in PROTOCOLS:
-        import_module("plugins.system-transports.transports." + name).register(transports)
-    import_module("plugins.system-stream-sinks.stream_sinks.openai_chat").register(sinks)
+        import_module("plugins.system-transports.transports." + name).register({"model.transport.register": transports.register})
+    import_module("plugins.system-stream-sinks.stream_sinks.openai_chat").register({"model.stream.register": sinks.register})
     return transports
 
 
@@ -252,7 +252,7 @@ def test_cancel_before_headers_interrupts_socket_without_replay(protocols, monke
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.capabilities.ui_core import _model_complete
+    from plugins.session_backend.capabilities.ui_core import _model_complete
 
     closed = threading.Event()
     cancelled = threading.Event()
@@ -368,7 +368,7 @@ def test_cache_fallback_is_kept_on_transport_retry(protocols, monkeypatch, failu
 
 @pytest.mark.parametrize("exc", [UploadTimeout("请求体 413.0 KiB"), httpx.WriteTimeout(""), httpx.ReadTimeout("")])
 def test_timeout_classification_ignores_request_size(exc):
-    from plugins.conversation_engine.core.workers.error_handler.error_classifier import FailoverReason, get_error_classifier
+    from plugins.model_backend.inference.error_handler.error_classifier import FailoverReason, get_error_classifier
 
     result = get_error_classifier().classify(exc)
     assert result.reason == FailoverReason.timeout
@@ -377,9 +377,9 @@ def test_timeout_classification_ignores_request_size(exc):
 
 
 def test_truncated_error_body_retains_status_and_delay(protocols, monkeypatch):
-    from plugins.conversation_engine.core.workers.error_handler.error_classifier import FailoverReason, get_error_classifier
-    from plugins.conversation_engine.core.workers.error_handler.retry_helper import get_retry_delay
-    from plugins.conversation_engine.contracts.request_control import TransportHTTPError
+    from plugins.model_backend.inference.error_handler.error_classifier import FailoverReason, get_error_classifier
+    from plugins.model_backend.inference.error_handler.retry_helper import get_retry_delay
+    from plugins.model_backend.contracts.request_control import TransportHTTPError
 
     class Truncated(httpx.SyncByteStream):
         def __iter__(self):
@@ -401,8 +401,8 @@ def test_truncated_error_body_retains_status_and_delay(protocols, monkeypatch):
 @pytest.mark.parametrize("caller", ["approval", "plugin"])
 def test_background_text_must_finish_before_return(monkeypatch, caller, finish):
     from types import SimpleNamespace
-    from plugins.conversation_engine.core.workers.approval_review import ApprovalReviewTask
-    from plugins.conversation_engine.capabilities.ui_core import _model_complete
+    from plugins.approval_backend.interaction.approval_review import ApprovalReviewTask
+    from plugins.session_backend.capabilities.ui_core import _model_complete
 
     cfg = config("openai_chat")
     decision = {"decision": "allow", "reason": "ok"}
@@ -444,7 +444,7 @@ def test_transport_reload_with_previous_sdk_exports(monkeypatch):
     from pathlib import Path
 
     from drifox_zero import sdk
-    from plugins.conversation_engine.contracts import stream_sink
+    from plugins.model_backend.contracts import stream_sink
 
     monkeypatch.delitem(vars(sdk), "build_model_http_client", raising=False)
     monkeypatch.delitem(sdk._SYMBOLS, "build_model_http_client", raising=False)
@@ -453,7 +453,7 @@ def test_transport_reload_with_previous_sdk_exports(monkeypatch):
     directory = Path(__file__).resolve().parents[2] / "plugins" / "system-transports" / "transports"
     for protocol in PROTOCOLS:
         module = runpy.run_path(str(directory / (protocol + ".py")))
-        module["register"](registry)
+        module["register"]({"model.transport.register": registry.register})
         assert registry.resolve(protocol).id == protocol
 
 
@@ -461,7 +461,7 @@ def test_follow_up_uses_native_messages_with_session_auth(protocols, monkeypatch
     """主对话走 Messages 时，追问也必须使用同一协议、会话头和服务商动态鉴权。"""
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.capabilities.ui_core import _model_complete
+    from plugins.session_backend.capabilities.ui_core import _model_complete
 
     cfg = {
         "模型名称": "k3.2-flash",
@@ -487,7 +487,7 @@ def test_follow_up_uses_native_messages_with_session_auth(protocols, monkeypatch
     def headers(config, sid):
         return {"Authorization": "Bearer test-access", "x-api-key": "test-access", "x-session": sid}
 
-    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.provider_profile.resolve_extra_headers", headers)
+    monkeypatch.setattr("plugins.model_backend.core.modelmeta.provider_profile.resolve_extra_headers", headers)
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
     host = SimpleNamespace(_get_current_model_config=lambda: cfg)
     out = _model_complete(host)("对话", system="下一句", max_tokens=256, temperature=0.2, session_id="s", timeout=5)
@@ -505,7 +505,7 @@ def test_follow_up_uses_native_messages_with_session_auth(protocols, monkeypatch
 def test_follow_up_explicit_responses_model_uses_its_own_endpoint(protocols, monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.capabilities.ui_core import _model_complete
+    from plugins.session_backend.capabilities.ui_core import _model_complete
 
     requests = []
 
@@ -538,7 +538,7 @@ def test_follow_up_explicit_responses_model_uses_its_own_endpoint(protocols, mon
 def test_prediction_retries_only_transient_connection_errors(protocols, monkeypatch, protocol, failure):
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.capabilities.ui_core import _model_complete
+    from plugins.session_backend.capabilities.ui_core import _model_complete
 
     requests = []
 

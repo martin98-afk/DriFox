@@ -9,16 +9,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.engines.ui.engine import UIEngine
 from plugins.foundation.infra.token_estimator import count_messages_tokens, count_tools_tokens
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
-from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy, load_plugin_tools
-from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
-from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
-from plugins.conversation_engine.registries.stream_sink_registry import StreamSinkRegistry
-from plugins.conversation_engine.registries.transport_registry import TransportRegistry
-from plugins.tool_runtime.toolkit import compact_tool_schemas
+from plugins.model_backend.inference.model_exchange import ModelExchange
+from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy, load_plugin_tools
+from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
+from plugins.model_backend.registries.serializer_registry import SerializerRegistry
+from plugins.model_backend.registries.stream_sink_registry import StreamSinkRegistry
+from plugins.model_backend.registries.transport_registry import TransportRegistry
+from plugins.tool_backend.toolkit import compact_tool_schemas
 from plugins.foundation.utils.config import Settings
 from tests.core.tool_discovery_fixtures import lab as lab
 from tests.core.test_codex_context import settings as context_settings  # noqa: F401
@@ -30,7 +30,7 @@ _TODOS = {"todowrite", "todoread"}
 
 
 @pytest.fixture
-def project(lab, context_settings, tmp_path, monkeypatch, qapp):
+def project(lab, context_settings, tmp_path, monkeypatch, qapp):  # noqa: F811
     root = tmp_path / "project"
     root.mkdir()
     lab.ex._workdir = lab.ex._builtin_tools.workdir = str(root)
@@ -60,11 +60,11 @@ def project(lab, context_settings, tmp_path, monkeypatch, qapp):
         (ModelAdapterRegistry, "system-model-adapters.model_adapters.openai_family"),
     ]:
         instance = cls()
-        import_module("plugins." + module).register(instance)
+        import_module("plugins." + module).register({"model.serializer.register": instance.register, "model.adapter.register": instance.register})
         monkeypatch.setattr(cls, "get_instance", staticmethod(lambda reg=instance: reg))
     engine = UIEngine.__new__(UIEngine)
     engine._current_agent = "build"
-    engine._tool_executor = None
+    engine._tool_resources = None
     engine._aggregate_tools = lambda sid: (lab.reg.schemas(), {})
     session = ChatSession()
     lab.ex.set_session_context(session.session_id)
@@ -249,7 +249,6 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
             events.close()
 
     monkeypatch.setattr(transport, "create_stream", observe)
-    monkeypatch.setattr(ModelExchange, "_trigger_worker_hook", lambda *a, **kw: None)
     rows = []
     prefix = None
     for i, (task, expected) in enumerate(turns):
@@ -274,7 +273,7 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
             session_messages=messages,
             session_id=session.session_id,
             initial_compaction_cache=session.compaction_cache,
-            tool_executor=lab.ex,
+            tool_resources=lab.ex,
             tools=tools,
             llm_config=config,
             permission_check_callback=lambda name, args: "allow" if name in allow else "deny",
@@ -438,7 +437,7 @@ def test_read_back_never_writes_again(project, forwarded, mixed):
     from tests.runtime_probe import model_probe, drive
 
     model = model_probe(session.messages, session.messages, {"模型名称":"gpt-4"}, tools=lab.reg.schemas(),
-        session_id=session.session_id, tool_executor=lab.ex)
+        session_id=session.session_id, tool_resources=lab.ex)
     name = "todowrite"
     args = {"todos":[{"content":"unauthorized"}]}
     if forwarded:
@@ -492,7 +491,7 @@ def test_system_catalog_real_tools_isolated(project, monkeypatch):
 
 
 def test_followup_with_explicit_edits_replaces_readback(project):
-    from plugins.conversation_engine.session_events import TurnEvents
+    from plugins.session_events.session_events import TurnEvents
 
     session, lab = project.session, project.lab
     session.add_user_message("请查看待办列表。")
@@ -502,7 +501,7 @@ def test_followup_with_explicit_edits_replaces_readback(project):
         {"模型名称": "gpt-4"},
         tools=lab.reg.schemas(),
         session_id=session.session_id,
-        tool_executor=lab.ex,
+        tool_resources=lab.ex,
     )
     events = TurnEvents(session.session_id)
     events.before_request(worker, [])

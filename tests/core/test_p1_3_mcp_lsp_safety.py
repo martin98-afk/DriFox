@@ -9,8 +9,8 @@ monkeypatch 拦 subprocess 语义：本组用例只测门禁判定函数（gate_
 import pytest
 from loguru import logger
 
-from plugins.tool_runtime.execution import mcp_lsp_safety
-from plugins.tool_runtime.execution.mcp_lsp_safety import (
+from plugins.tool_backend.execution import mcp_lsp_safety
+from plugins.tool_backend.execution.mcp_lsp_safety import (
     _SYSTEM_PLUGIN_ROOT,
     config_hash,
     confirm_by_key,
@@ -231,8 +231,8 @@ def test_lsp_gate_key_uses_args_attribute(monkeypatch):
     """
     from unittest.mock import Mock
 
-    from plugins.tool_runtime.lsp.lsp_config import LspServerConfig
-    from plugins.tool_runtime.lsp.lsp_manager import LspManager
+    from plugins.tool_backend.lsp.lsp_config import LspServerConfig
+    from plugins.tool_backend.lsp.lsp_manager import LspManager
 
     cfg = LspServerConfig(command="pyright-langserver", args=["--stdio"], plugin_name="my-lsp-plug", name="pyright")
     manager = LspManager()

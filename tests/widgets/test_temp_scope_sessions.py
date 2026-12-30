@@ -27,7 +27,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.chat_session import ChatSession
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
@@ -330,11 +330,11 @@ class TestTempPageWorkdir:
     @pytest.fixture
     def temp_window(self, tmp_path, monkeypatch):
         monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
-        tool_executor = MagicMock()
-        tool_executor.get_workdir.return_value = ""  # 前后一致 → 不触发欢迎卡重渲染
+        tool_resources = MagicMock()
+        tool_resources.get_workdir.return_value = ""  # 前后一致 → 不触发欢迎卡重渲染
         backend = MagicMock()
         backend.memory_manager = MagicMock()
-        backend.tool_executor = tool_executor
+        backend.tool_resources = tool_resources
         win = _make_bare_window(
             _is_destroyed=False,
             _is_temp_scope=True,
@@ -347,7 +347,7 @@ class TestTempPageWorkdir:
         # 裸实例补齐 UI 副作用方法（真实实现依赖完整窗口，此处只关心 workdir 语义）
         for m in ("_rerender_welcome_card", "_update_branch", "_push_workbench_project", "_publish_project_changed"):
             setattr(win, m, MagicMock())
-        return win, tool_executor
+        return win, tool_resources
 
     def test_sync_working_directory_returns_tmp_dir(self, temp_window):
         """temp 页 _sync_working_directory 固定指向整页 tmp 目录
@@ -355,9 +355,9 @@ class TestTempPageWorkdir:
         _ensure_temp_page_workdir 内部与公共尾部各调一次 set_workdir（幂等），
         两次参数必须一致且均为 tmp 目录。
         """
-        win, tool_executor = temp_window
+        win, tool_resources = temp_window
         win._sync_working_directory()
-        calls = tool_executor.set_workdir.call_args_list
+        calls = tool_resources.set_workdir.call_args_list
         assert len(calls) >= 1
         paths = {str(c[0][0]) for c in calls}
         assert len(paths) == 1, f"重复调用应幂等：{paths}"
@@ -376,13 +376,13 @@ class TestTempPageWorkdir:
 
     def test_workdir_kept_across_session_switch(self, temp_window):
         """页内切换会话（再次同步）目录保留：同一 tmp 路径、不入实例缓存"""
-        win, tool_executor = temp_window
+        win, tool_resources = temp_window
         win._sync_working_directory()
-        first = tool_executor.set_workdir.call_args[0][0]
+        first = tool_resources.set_workdir.call_args[0][0]
         # 模拟页内切换会话/项目后再同步（showEvent 重入路径）
         win._current_project = "另一个项目"
         win._sync_working_directory()
-        second = tool_executor.set_workdir.call_args[0][0]
+        second = tool_resources.set_workdir.call_args[0][0]
         assert first == second, "临时页工作目录应跨会话/项目保留"
         assert win._current_workdir == {}, "tmp 目录不得写入实例缓存"
         win.backend.memory_manager.get_working_directory.assert_not_called()
@@ -419,7 +419,7 @@ class TestChatSessionIsTempRoundTrip:
 class TestHookCwdFallback:
     @pytest.fixture
     def hook_mgr(self):
-        from plugins.conversation_engine.core.hooks.hook_manager import HookManager
+        from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
 
         hm = HookManager.__new__(HookManager)
         hm._cwd_resolve_cache = {}
@@ -428,7 +428,7 @@ class TestHookCwdFallback:
 
     def test_no_script_falls_back_to_project_root(self, hook_mgr):
         """无脚本 hook 命令：cwd 回退 context.project_root（temp 页即 tmp 目录）"""
-        from plugins.conversation_engine.core.hooks.hook_manager import Hook
+        from plugins.hook_dispatch.core.hooks.hook_manager import Hook
 
         hook = Hook(id="t", type="command", command="echo hi")
         cwd = hook_mgr._resolve_command_cwd(hook, {"project_root": "X:/tmp/tmp-sessions/win_77"})
@@ -436,14 +436,14 @@ class TestHookCwdFallback:
 
     def test_no_project_root_returns_none(self, hook_mgr):
         """context 无 project_root（异常路径）：维持旧行为返回 None（子进程继承进程 cwd）"""
-        from plugins.conversation_engine.core.hooks.hook_manager import Hook
+        from plugins.hook_dispatch.core.hooks.hook_manager import Hook
 
         hook = Hook(id="t", type="command", command="echo hi")
         assert hook_mgr._resolve_command_cwd(hook, {}) is None
 
     def test_explicit_cwd_still_wins(self, hook_mgr):
         """显式配置的 hook.cwd 优先级不变"""
-        from plugins.conversation_engine.core.hooks.hook_manager import Hook
+        from plugins.hook_dispatch.core.hooks.hook_manager import Hook
 
         hook = Hook(id="t", type="command", command="echo hi", cwd="X:/explicit")
         cwd = hook_mgr._resolve_command_cwd(hook, {"project_root": "X:/tmp"})
@@ -455,11 +455,11 @@ class TestHookCwdFallback:
 # ═══════════════════════════════════════════════════════════════
 class TestResolveProjectWorkdirTempShortCircuit:
     def test_temp_page_skips_db_chain(self):
-        """temp 页直接返回 tool_executor 工作目录，不落 DB 查询（防错拿源项目目录）"""
-        tool_executor = MagicMock()
-        tool_executor.get_workdir.return_value = "X:/appdata/tmp-sessions/win_77"
+        """temp 页直接返回 tool_resources 工作目录，不落 DB 查询（防错拿源项目目录）"""
+        tool_resources = MagicMock()
+        tool_resources.get_workdir.return_value = "X:/appdata/tmp-sessions/win_77"
         backend = MagicMock()
-        backend.tool_executor = tool_executor
+        backend.tool_resources = tool_resources
         backend.memory_manager = MagicMock()
         win = _make_bare_window(
             _is_temp_scope=True,
@@ -666,10 +666,10 @@ class TestTempScopeWorkdirShortCircuit:
     """临时态下工作目录 / 工作树探测都不得回落到项目缓存。"""
 
     def test_get_current_workdir_uses_executor_workdir(self):
-        tool_executor = MagicMock()
-        tool_executor.get_workdir.return_value = "/data/tmp-sessions/win_77"
+        tool_resources = MagicMock()
+        tool_resources.get_workdir.return_value = "/data/tmp-sessions/win_77"
         backend = MagicMock()
-        backend.tool_executor = tool_executor
+        backend.tool_resources = tool_resources
         win = _make_bare_window(
             _is_temp_scope=True,
             _current_project="源项目",
@@ -679,10 +679,10 @@ class TestTempScopeWorkdirShortCircuit:
         assert win._get_current_workdir() == "/data/tmp-sessions/win_77"
 
     def test_normal_scope_keeps_cache_priority(self):
-        tool_executor = MagicMock()
-        tool_executor.get_workdir.return_value = "X:/other"
+        tool_resources = MagicMock()
+        tool_resources.get_workdir.return_value = "X:/other"
         backend = MagicMock()
-        backend.tool_executor = tool_executor
+        backend.tool_resources = tool_resources
         win = _make_bare_window(
             _is_temp_scope=False,
             _current_project="项目A",
@@ -711,15 +711,15 @@ class TestTempScopeWorkdirShortCircuit:
         monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: Path(".drifox"))
         monkeypatch.setattr(mw, "_live_temp_window_ids", set())
         monkeypatch.setattr(mw, "_self_create_time", 123.0)
-        tool_executor = MagicMock()
+        tool_resources = MagicMock()
         backend = MagicMock()
-        backend.tool_executor = tool_executor
+        backend.tool_resources = tool_resources
         win = _make_bare_window(_window_id="win_abs", backend=backend)
         temp_dir = win._ensure_temp_page_workdir()
         assert os.path.isabs(temp_dir)
         assert temp_dir.endswith(os.path.join(".drifox", "tmp-sessions", "win_abs"))
         assert os.path.isdir(temp_dir)
-        tool_executor.set_workdir.assert_called_once_with(temp_dir)
+        tool_resources.set_workdir.assert_called_once_with(temp_dir)
 
 
 # ═══════════════════════════════════════════════════════════════

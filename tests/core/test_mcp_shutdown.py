@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 import psutil
 import pytest
 
-from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
+from plugins.tool_backend.toolkit.mcp_tools import MCPClientManager
 from tools.eol_guard import write_text_keep_eol as wr_code
 
 

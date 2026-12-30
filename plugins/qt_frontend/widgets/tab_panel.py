@@ -3816,7 +3816,7 @@ class TabPanel(QWidget):
             if handle_file_drag(obj, event, self.projectFoldersDropped.emit, project=True):
                 return True
         # 行内按钮共用一个悬浮提示，横向移入按钮时切换文案。
-        if obj is self._history_search_btn:
+        if obj is getattr(self, "_history_search_btn", None):
             if event.type() == QEvent.Enter:
                 self._new_chat_row.setToolTip(obj.accessibleName())
             elif event.type() in (QEvent.Leave, QEvent.Hide):

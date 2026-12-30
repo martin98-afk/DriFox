@@ -5,8 +5,8 @@ import json
 
 import pytest
 
-from plugins.conversation_engine.contracts import context_policy as policy
-from plugins.conversation_engine.core.context.view import ContextView, _msg_fingerprint
+from plugins.context_pipeline.contracts import context_policy as policy
+from plugins.context_pipeline.core.context.view import ContextView, _msg_fingerprint
 from plugins.foundation.infra.token_estimator import count_messages_tokens
 
 
@@ -58,7 +58,7 @@ def test_parameter_fingerprint_keeps_parts_and_tracks_in_place_edits():
 
 
 def test_chunked_tool_arguments_are_normalized_before_encoding():
-    from plugins.conversation_engine.core.conversation.message_content import normalize_tool_call
+    from plugins.session_backend.core.conversation.message_content import normalize_tool_call
 
     call = {"id": "42", "function": {"name": " file ", "arguments": {"text": "换行\n🦊" * 17000}}}
     row = ("assistant", "", None, [normalize_tool_call(call), None], None, None, "")

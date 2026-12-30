@@ -22,7 +22,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 
 def _make_worker():
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
     return ModelExchange(
         messages=[],
@@ -70,7 +70,7 @@ def test_phase5_orphan_tool_result_uses_call_map():
 
 def test_phase5_serialized_declaration_matches_result_id():
     """Phase 5 产物经消息序列化后，assistant 声明 id 与 tool 结果 id 一致。"""
-    from plugins.conversation_engine.core.conversation.message_content import normalize_message
+    from plugins.session_backend.core.conversation.message_content import normalize_message
 
     worker = _make_worker()
     worker._response_content_blocks = []
@@ -171,7 +171,7 @@ def test_fix_mixed_orphan_and_paired():
 
 def test_clean_orphan_tool_calls_removes_reverse_orphans():
     """持久化前应同步清理反向孤儿（结果无声明）。"""
-    from plugins.session_storage.utils.history_manager import _clean_orphan_tool_calls
+    from plugins.storage_backend.utils.history_manager import _clean_orphan_tool_calls
 
     messages = [
         {"role": "user", "content": "hi"},
@@ -186,7 +186,7 @@ def test_clean_orphan_tool_calls_removes_reverse_orphans():
 
 def test_clean_orphan_tool_calls_keeps_paired():
     """守门员不应误删正常配对。"""
-    from plugins.session_storage.utils.history_manager import _clean_orphan_tool_calls
+    from plugins.storage_backend.utils.history_manager import _clean_orphan_tool_calls
 
     messages = [
         {"role": "user", "content": "hi"},
@@ -215,7 +215,7 @@ def test_tool_result_dict_as_declaration_survives_normalize():
     normalize_message 不丢弃该消息，但 id 为空 → 服务端 2013。
     该测试固化 normalize 行为，说明脏数据即使入库也会被修复函数拦下。
     """
-    from plugins.conversation_engine.core.conversation.message_content import normalize_message
+    from plugins.session_backend.core.conversation.message_content import normalize_message
 
     dirty_asst = {
         "role": "assistant",

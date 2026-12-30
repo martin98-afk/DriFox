@@ -38,7 +38,7 @@ def test_long_markdown_stream_retained_heap(qapp):
 
 
 def test_save_distinct_image_blocks_peak(tmp_path):
-    from plugins.session_storage.store.session_repository import _persist_vision_image_blocks_impl
+    from plugins.storage_backend.store.session_repository import _persist_vision_image_blocks_impl
 
     messages = []
     for index in range(24):

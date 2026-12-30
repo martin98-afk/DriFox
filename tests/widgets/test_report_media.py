@@ -41,7 +41,7 @@ def test_local_media_renderers(media):
 def test_verified_media_survive_history_and_gallery(media):
     from importlib import import_module
 
-    from plugins.conversation_engine.core.conversation.message_content import normalize_message
+    from plugins.session_backend.core.conversation.message_content import normalize_message
     from plugins.qt_frontend.widgets.image_gallery import _images_from_text
 
     picture, video = media

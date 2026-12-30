@@ -137,7 +137,7 @@ def test_session_manage_select_targets_active_window(reg, monkeypatch):
     """history-manager 的 _caps("session.manage").select 必须加载进活跃窗口。"""
     from plugins.extension_host.capabilities import resolve
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
-    from plugins.session_storage.utils.history_manager import HistoryManager
+    from plugins.storage_backend.utils.history_manager import HistoryManager
 
     _fake_pm(monkeypatch, ["session.manage"])
     real_reg = UIPluginRegistry.get_instance()
@@ -170,7 +170,7 @@ def test_session_manage_select_streaming_spawns_tab(reg, monkeypatch):
     import plugins.qt_frontend.widgets.tab_manager_window as tm_mod
     from plugins.extension_host.capabilities import resolve
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
-    from plugins.session_storage.utils.history_manager import HistoryManager
+    from plugins.storage_backend.utils.history_manager import HistoryManager
 
     _fake_pm(monkeypatch, ["session.manage"])
     real_reg = UIPluginRegistry.get_instance()

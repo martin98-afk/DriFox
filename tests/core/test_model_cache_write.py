@@ -3,7 +3,7 @@
 import json
 import math
 
-from plugins.conversation_engine.core.modelmeta import models_dev_sync as sync
+from plugins.model_backend.core.modelmeta import models_dev_sync as sync
 
 
 def test_cache_published_only_after_encoding(tmp_path):

@@ -9,7 +9,7 @@ import pytest
 
 from plugins.qt_frontend import dependencies
 from plugins.qt_frontend.widgets import render_helpers as renderer
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture
@@ -71,8 +71,8 @@ def test_lazy_custom_renderer_receives_full_result(registry):
 
 
 def test_first_lookup_loads_inline_registration_before_checking_mode(registry, monkeypatch):
-    from plugins.tool_runtime import toolkit
-    from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
+    from plugins.tool_backend import toolkit
+    from plugins.tool_backend.toolkit.tool_name_mapper import ToolNameMapper
 
     def ensure_loaded():
         if not registry.get("probe"):

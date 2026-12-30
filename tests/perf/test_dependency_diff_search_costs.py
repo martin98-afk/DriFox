@@ -60,7 +60,7 @@ def test_diff_rows(qapp):
 
 
 def test_broad_rank(monkeypatch):
-    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+    from plugins.tool_backend.toolkit.capability_index import CapabilityIndex
 
     monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
     local = CapabilityIndex(("tool", f"ticket_{i}", (), "client", f"查询工单状态 记录 {i % 80}") for i in range(12000))

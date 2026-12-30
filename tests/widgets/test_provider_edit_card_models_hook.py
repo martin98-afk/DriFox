@@ -20,7 +20,7 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
-from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -184,7 +184,7 @@ def test_codebuddy_hook_signature_accepts_config():
         pytest.skip("codebuddy provider 插件未安装")
     spec = importlib.util.spec_from_file_location("_cb_sig_check", path)
     src = path.read_text(encoding="utf-8").replace(
-        "from plugins.conversation_engine.registries.provider_registry import ProviderDef", "ProviderDef = None"
+        "from plugins.model_backend.registries.provider_registry import ProviderDef", "ProviderDef = None"
     )
     module = importlib.util.module_from_spec(spec)
     exec(compile(src, str(path), "exec"), module.__dict__)  # noqa: S102

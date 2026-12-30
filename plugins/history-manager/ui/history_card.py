@@ -3,7 +3,7 @@
 
 归属 ``history-manager`` 插件（原 ``plugins/qt_frontend/widgets/cards/settings/history_card.py``）。
 通用辅助 ``format_relative_time`` / ``get_message_preview`` 已上移到
-``plugins.session_storage.utils.session_preview``（消息卡片等非历史模块也复用），此处仅转引，
+``plugins.storage_backend.utils.session_preview``（消息卡片等非历史模块也复用），此处仅转引，
 保持 ``from .history_card import get_message_preview`` 的旧导入路径可用。
 """
 

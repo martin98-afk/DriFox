@@ -29,4 +29,4 @@ class MetaFamilyAdapter:
 
 def register(registry):
     """系统插件注册入口 — 由 runtime_component_loader.scan_roots 调用。"""
-    registry.register(MetaFamilyAdapter())
+    registry["model.adapter.register"](MetaFamilyAdapter())

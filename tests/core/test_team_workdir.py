@@ -11,7 +11,7 @@
 广播层（main_widget._broadcast_team_workdir）：
 - B4: 广播仅发给同团队（同 run_id）成员；非成员/他团队不受影响；发送方不自发
 - B5: 发送方不自发应用（防循环）；接收方不转发（静态校验 + mock）
-- B6: _apply_team_workdir 值相等跳过；不同值同步 _current_workdir/tool_executor/
+- B6: _apply_team_workdir 值相等跳过；不同值同步 _current_workdir/tool_resources/
   记忆卡片分支；空值回退临时工作目录
 - B7: 注入点：_on_working_dir_changed / _switch_to_worktree / _restore_main_repo
   应广播；成员创建/加入路径（_spawn_team_member_window / _do_join_team /
@@ -197,7 +197,7 @@ class TestTeamWorkdirBroadcast:
 
     def test_broadcast_does_not_forward(self, fresh_tm, tmp_path):
         """B4: 广播仅发送方触发一次，接收方不转发（无递归调用）。"""
-        from plugins.tool_runtime.team.team_manager import TeamManager
+        from plugins.tool_backend.team.team_manager import TeamManager
         wd = str(tmp_path / "wd")
         sender = self._make_win(agent_name="build", run_id="run_1", window_id="win_01")
         member1 = self._make_win(agent_name="plan", run_id="run_1", window_id="win_02")
@@ -229,39 +229,39 @@ class TestTeamWorkdirApply:
         win._window_id = "win_t"
         win._current_project = project
         win._current_workdir = {}
-        win.backend = SimpleNamespace(tool_executor=Mock())
+        win.backend = SimpleNamespace(tool_resources=Mock())
         win._memory_card_popup = None
         win._ensure_temp_workdir = Mock(return_value="")
         win._update_branch = Mock()
         return win
 
     def test_apply_same_value_short_circuits(self):
-        """B5: 相同值短路——不重写 tool_executor，不刷新 UI。"""
+        """B5: 相同值短路——不重写 tool_resources，不刷新 UI。"""
         win = self._make_target()
         win._current_workdir["P0"] = "/x"
         win._apply_team_workdir("/x")
 
-        win.backend.tool_executor.set_workdir.assert_not_called()
+        win.backend.tool_resources.set_workdir.assert_not_called()
         win._update_branch.assert_not_called()
 
     def test_apply_different_value_syncs_state(self):
-        """B5(反面): 不同值同步 _current_workdir/tool_executor/memory_card/分支。"""
+        """B5(反面): 不同值同步 _current_workdir/tool_resources/memory_card/分支。"""
         win = self._make_target()
         win._apply_team_workdir("/x")
 
         assert win._current_workdir["P0"] == "/x", "实例缓存应更新"
-        win.backend.tool_executor.set_workdir.assert_called_once_with("/x")
+        win.backend.tool_resources.set_workdir.assert_called_once_with("/x")
         win._update_branch.assert_called_once()
 
     def test_apply_empty_workdir_falls_back_to_temp(self):
-        """B6: 空 workdir -> 回退临时工作区；tool_executor 收到兜底路径。"""
+        """B6: 空 workdir -> 回退临时工作区；tool_resources 收到兜底路径。"""
         win = self._make_target()
         win._ensure_temp_workdir.return_value = "/tmp/ws"
         win._apply_team_workdir("")
 
         assert "P0" not in win._current_workdir, "空值应清除实例缓存"
         win._ensure_temp_workdir.assert_called_once()
-        win.backend.tool_executor.set_workdir.assert_called_once_with("/tmp/ws")
+        win.backend.tool_resources.set_workdir.assert_called_once_with("/tmp/ws")
         win._update_branch.assert_called_once()
 
     def test_apply_no_local_broadcast(self):
@@ -302,10 +302,10 @@ class TestTeamWorkdirInjectPoints:
             svc_body = _method_body(svc_text, method)
             assert '_cap("workdir.write", mw)' in svc_body, f"WorktreeService.{method} 未使用工作目录写能力"
 
-        from plugins.tool_runtime.capabilities.ui_core import _workdir_write
+        from plugins.tool_backend.capabilities.ui_core import _workdir_write
 
         host = SimpleNamespace(
-            _current_project="P", _current_workdir={}, backend=SimpleNamespace(tool_executor=Mock()),
+            _current_project="P", _current_workdir={}, backend=SimpleNamespace(tool_resources=Mock()),
             _broadcast_team_workdir=Mock(), _sync_working_directory=Mock(),
         )
         switch = _workdir_write(host)
@@ -313,7 +313,7 @@ class TestTeamWorkdirInjectPoints:
         switch("/session", broadcast=False)
         host._broadcast_team_workdir.assert_called_once_with("/team")
         assert host._current_workdir["P"] == "/session"
-        host.backend.tool_executor.set_workdir.assert_called_with("/session")
+        host.backend.tool_resources.set_workdir.assert_called_with("/session")
 
     def test_team_join_applies_team_workdir(self):
         """B7: 团队成员加入/创建路径应读取并应用团队级 workdir（会话化）。

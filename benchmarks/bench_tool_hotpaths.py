@@ -31,7 +31,7 @@ def main():
 
     configure(ROOT)
     from loguru import logger
-    from plugins.tool_runtime.execution.tool_executor import _brief_args
+    from plugins.tool_backend.execution.binding import _brief_args
     from tools.eol_guard import write_text_keep_eol as save
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -130,8 +130,8 @@ def main():
         assert target.read_bytes() == before.replace(b"original", b"changed")
         log_args = {"edits": [{"oldString": "A" * 1000, "newString": "B" * 1000} for _ in range(500)]}
         oldexec = old / "oldexec.py"
-        save(oldexec, source(baseline, Path("plugins/tool_runtime/execution/tool_executor.py")).decode())
-        a = load(oldexec, "plugins.tool_runtime.execution._bench_old")._brief_args
+        save(oldexec, source(baseline, Path("plugins/tool_backend/execution/binding.py")).decode())
+        a = load(oldexec, "plugins.tool_backend.execution._bench_old")._brief_args
         b = _brief_args
         bench("batch_log_preview_500", lambda f: f(log_args), 101)
 

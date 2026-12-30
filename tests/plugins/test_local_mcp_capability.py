@@ -6,7 +6,7 @@ Run: pytest tests/plugins/test_local_mcp_capability.py -v
 from unittest.mock import MagicMock
 
 from drifox_zero.capabilities import catalog
-from plugins.tool_runtime.capabilities import mcp_core
+from plugins.tool_service.capabilities import ui_core
 from drifox_zero.contracts.capabilities import PoolContext
 
 
@@ -19,9 +19,7 @@ def test_catalog_has_mcp_register():
 
 def test_provider_returns_register_closure_and_records_plugin():
     reg = MagicMock()
-    mcp_core.register(reg)
-    assert reg.register.call_count == 1
-    assert reg.register.call_args.args[0] == "mcp.register"
-    provider = reg.register.call_args.args[1]
+    ui_core.register(reg)
+    (provider,) = [call.args[1] for call in reg.register.call_args_list if call.args[0] == "mcp.register"]
     closure = provider(None, PoolContext("browser", "ui", reg))
     assert closure("browser", lambda req: {"text": "x"}, tools=[]) is True

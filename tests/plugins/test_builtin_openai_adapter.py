@@ -7,7 +7,7 @@ openai-family（兜底）/ gemini-family / deepseek-family。
 
 import pytest
 
-from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
+from plugins.model_backend.contracts.model_adapter import ProtocolFlags
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -20,7 +20,7 @@ def _warmup_runtime():
 
 def _worker_flags(llm_config: dict):
     """直接调用旧 worker 方法（__new__ 免启动），作为等价性基准"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
+    worker_cls = pytest.importorskip("plugins.model_backend.inference.model_exchange").ModelExchange
     w = worker_cls.__new__(worker_cls)
     w.llm_config = llm_config
     responses = w._use_responses_api()
@@ -53,7 +53,7 @@ def test_flags_equivalent_to_legacy(llm_config):
     """
     from dataclasses import replace
 
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
     adapter = ModelAdapterRegistry.get_instance().resolve(llm_config)
     assert adapter is not None, f"无家族命中: {llm_config}"
@@ -78,7 +78,7 @@ def test_family_adapters_always_positive():
 def test_system_plugin_registers_families(monkeypatch):
     """warmup_runtime_components() 后注册表含三家族（替代旧的 ensure_idempotent 断言）"""
     from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
     # 隔离全局单例：fresh registry + 替换 get_instance
     reg = ModelAdapterRegistry()

@@ -139,7 +139,7 @@ def test_debounced_manifest_and_sentinel_collapse_by_real_name(plugin_reload_hos
 def test_process_retirement_only_terminates_the_previous_generation(monkeypatch):
     import threading
 
-    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_backend.capabilities.process_registry import ProcessRegistry
 
     reg = ProcessRegistry()
     calls, jobs = [], []

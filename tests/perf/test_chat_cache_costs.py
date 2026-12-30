@@ -10,7 +10,7 @@ pytestmark = pytest.mark.perf
 
 
 def test_chat_cache_costs(tmp_path, monkeypatch):
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.runtime_bridge.execution.call_history import CallHistory
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
     from plugins.qt_frontend.widgets.card_viewers import _fence_assets_for_skeleton
 
@@ -29,10 +29,10 @@ def test_chat_cache_costs(tmp_path, monkeypatch):
         messages.append({"role": "assistant", "tool_calls": [call]})
 
     def detect():
-        return ModelExchange._detect_repetitive_tool_loop(messages)
+        return CallHistory._detect_repetitive_tool_loop(messages)
 
     assert detect() is None
-    original = ModelExchange._compute_tool_call_signature
+    original = CallHistory._compute_tool_call_signature
     calls = []
 
     def spy(items):
@@ -40,11 +40,11 @@ def test_chat_cache_costs(tmp_path, monkeypatch):
         return original(items)
 
     with monkeypatch.context() as patch:
-        patch.setattr(ModelExchange, "_compute_tool_call_signature", staticmethod(spy))
+        patch.setattr(CallHistory, "_compute_tool_call_signature", staticmethod(spy))
         assert detect() is None
         assert len(calls) == 2
         calls.clear()
-        assert ModelExchange._detect_repetitive_tool_loop(messages[:2]) is None
+        assert CallHistory._detect_repetitive_tool_loop(messages[:2]) is None
         assert not calls
     for func in (_fence_assets_for_skeleton, detect):
         samples = repeat(func, number=200, repeat=7)

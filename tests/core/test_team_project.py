@@ -7,7 +7,7 @@
   "project"；值相同不触发写盘（幂等短路）
 - A2: 旧 team.json（无 project 字段）兼容 → get_team_project 返回 "" 不抛异常
 - A4: 防循环广播（广播仅发送方触发，接收方不转发）——静态校验 + 多窗口 mock
-- A5: 值相等跳过（_apply_team_project 相同值短路，不重写 backend/tool_executor）
+- A5: 值相等跳过（_apply_team_project 相同值短路，不重写 backend/tool_resources）
 - A6: 不同团队隔离（team1 广播不影响 team2）
 - A7: 非团队成员窗口不受影响
 - A9: 接收方不触发 _create_new_session
@@ -236,7 +236,7 @@ class TestTeamProjectApply:
         win._current_workdir = {}
         win.backend = SimpleNamespace(
             current_project=project,
-            tool_executor=Mock(),
+            tool_resources=Mock(),
             memory_manager=None,
         )
         win._project_label = Mock()
@@ -253,24 +253,24 @@ class TestTeamProjectApply:
         return win
 
     def test_apply_same_value_short_circuits(self):
-        """A5: 相同值短路——不重写 backend/tool_executor，不刷新任何 UI。"""
+        """A5: 相同值短路——不重写 backend/tool_resources，不刷新任何 UI。"""
         win = self._make_target(project="P0")
         win._apply_team_project("P0")  # 与当前值相同
 
         assert win.backend.current_project == "P0", "backend 不应被重写"
-        win.backend.tool_executor.set_current_project.assert_not_called()
+        win.backend.tool_resources.set_current_project.assert_not_called()
         win._project_label.setText.assert_not_called()
         win._refresh_project_branch_style.assert_not_called()
         win._create_new_session.assert_not_called()
 
     def test_apply_different_value_syncs_state(self):
-        """A5(反面): 不同值正常同步 _current_project/backend/tool_executor/UI。"""
+        """A5(反面): 不同值正常同步 _current_project/backend/tool_resources/UI。"""
         win = self._make_target(project="P0")
         win._apply_team_project("P1")
 
         assert win._current_project == "P1"
         assert win.backend.current_project == "P1"
-        win.backend.tool_executor.set_current_project.assert_called_once_with("P1")
+        win.backend.tool_resources.set_current_project.assert_called_once_with("P1")
         win._project_label.setText.assert_called_once_with("P1")
         win._refresh_project_branch_style.assert_called_once()
         win._update_branch.assert_called_once()
@@ -284,7 +284,7 @@ class TestTeamProjectApply:
     def test_apply_syncs_workdir_without_memory_card(self):
         """Bug 回归：记忆卡片未构建（_memory_card_popup 为 None）时仍须同步 workdir。
 
-        tool_executor.get_workdir() 是 PreUserMessage hook（githook）project_root
+        tool_resources.get_workdir() 是 PreUserMessage hook（githook）project_root
         的数据源；若 _sync_working_directory 挂在卡片惰性构建状态上，接收方窗口
         切换项目后 hook 仍注入旧项目根目录 + Git 状态（残留）。
         """
@@ -317,6 +317,8 @@ class TestTeamProjectInjectPoints:
         """
         text = _MAIN_WIDGET.read_text(encoding="utf-8")
         create_body = _method_body(text, "_create_team_member_session")
+        assert "return create_team_member(" in create_body
+        create_body = (_MAIN_WIDGET.parents[1] / "session_backend/core/conversation/team_member.py").read_text(encoding="utf-8")
         assert "get_project_for_run_id" in create_body, "_create_team_member_session 未读取团队 project"
         assert "originating_project" in create_body, "_create_team_member_session 未写入会话项目归属"
         join_body = _method_body(text, "_do_join_team")

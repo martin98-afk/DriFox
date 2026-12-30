@@ -146,7 +146,7 @@ def _make_min_stub():
     inst._current_project = "默认项目"
     inst._is_destroyed = False
 
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     session = ChatSession()
     session.messages = [{"role": "user", "content": "hi"}]

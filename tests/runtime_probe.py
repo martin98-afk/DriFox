@@ -3,18 +3,18 @@
 import json
 from threading import Event
 
-from plugins.conversation_engine.core.conversation.config import PermissionCache
-from plugins.conversation_engine.core.conversation.model_service import SessionModel
-from plugins.conversation_engine.core.conversation.runtime_connection import RuntimeConnection
-from plugins.conversation_engine.registries.agent_runtime_registry import resolve_runtime
+from plugins.session_backend.core.conversation.config import PermissionCache
+from plugins.model_backend.inference.session import SessionModel
+from plugins.runtime_bridge.connection import RuntimeConnection
+from plugins.runtime_service.registries.agent_runtime_registry import resolve_runtime
 
 
-def model_probe(messages, session_messages, llm_config, tools=None, session_id="", agent_runtime=None, **kwargs):
-    kwargs.setdefault("tool_executor", None)
+def runtime_port(messages, session_messages, llm_config, tools=None, session_id="", agent_runtime=None, **kwargs):
+    kwargs.setdefault("tool_resources", None)
     kwargs.setdefault("permission_check_callback", None)
     kwargs.setdefault("permission_cache", PermissionCache())
     kwargs.setdefault("tool_start_callback", None)
-    from plugins.conversation_engine.dependencies import tools_registry
+    from plugins.session_backend.dependencies import tools_registry
 
     kwargs.setdefault("deferred_tools", tools_registry().names())
     runtime = agent_runtime or resolve_runtime(None, override="fox-runtime")
@@ -29,6 +29,11 @@ def model_probe(messages, session_messages, llm_config, tools=None, session_id="
     )
     conn.runtime_temporary = not bool(session_id)
     conn.runtime_isolated = False
+    return conn
+
+
+def model_probe(messages, session_messages, llm_config, tools=None, session_id="", agent_runtime=None, **kwargs):
+    conn = runtime_port(messages,session_messages,llm_config,tools,session_id,agent_runtime,**kwargs)
     client = SessionModel(conn)
     conn._client = client
     client.messages = messages
@@ -52,7 +57,7 @@ def invoke_external(port, name, args, cid="p"):
     deny = []
     if not port._check_permission(name, args, cid, "round", deny) or deny:
         return deny[0]
-    result, text, ok = port._execute_tool(name, args, cid)
+    result, text, ok = port._call_external(name, args, cid)
     port.tool_result_received.emit(cid, name, args, result)
     return dict(tool_call_id=cid, content=text, success=ok, artifacts=getattr(result, "artifacts", None))
 
@@ -64,7 +69,7 @@ def call_payload(port):
 
 def dispatch_calls(port):
     """以一次模型返回驱动实际插件，保留入队时的工具快照和预读约束。"""
-    from plugins.conversation_engine.dependencies import tools_registry
+    from plugins.session_backend.dependencies import tools_registry
 
     calls = dict(port._current_tool_calls)
     tools = port.tools or [r.schema for n in tools_registry().names() if (r := tools_registry().get(n))]
@@ -74,7 +79,7 @@ def dispatch_calls(port):
         {},
         tools,
         session_id=port.session_id,
-        tool_executor=port.tool_executor,
+        tool_resources=port.tool_resources,
         permission_check_callback=port.permission_check_callback,
     )
     owner = model._owner
@@ -86,7 +91,7 @@ def dispatch_calls(port):
     batch = getattr(port, "_read_batch", None)
 
     def complete(messages, **kwargs):
-        if model._loop_round_count == 1:
+        if model._owner._loop_round_count == 1:
             owner._read_batch = model._read_batch = batch
             model._current_tool_calls.update(calls)
             return True, False

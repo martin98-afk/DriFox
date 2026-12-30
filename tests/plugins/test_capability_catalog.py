@@ -9,7 +9,7 @@ import pytest
 def test_catalog_size_and_ids():
     from drifox_zero.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 137
+    assert len(catalog.CATALOG) == 159
     assert catalog.CATALOG["project.workspace_dialog"].surfaces == {"ui"}
     assert catalog.CATALOG["project.workspace_dialog"].level.value == "medium"
     assert catalog.CATALOG["ui.card.show"].surfaces == {"ui", "tool"}
@@ -54,7 +54,10 @@ def test_every_surface_valid():
 
     for cid, spec in catalog.CATALOG.items():
         assert spec.surfaces, cid
-        assert spec.surfaces <= {"ui", "tool"}, cid
+        if cid in catalog.FLAGS["entry_only"]:
+            assert spec.surfaces == {"runtime"} and cid not in catalog.expand(["*"])
+        else:
+            assert spec.surfaces <= {"ui", "tool"}, cid
 
 
 def test_high_level_set_is_stable():
@@ -64,6 +67,30 @@ def test_high_level_set_is_stable():
 
     high = {cid for cid, s in catalog.CATALOG.items() if s.level is CapabilityLevel.HIGH}
     assert high == {
+        "context.budget.register",
+        "context.tier.register",
+        "gateway.register",
+        "hook.policy.register",
+        "model.adapter.register",
+        "model.provider.register",
+        "model.serializer.register",
+        "model.stream.register",
+        "model.transport.register",
+        "runtime.policy.register",
+        "runtime.register",
+        "session.engine.register",
+        "storage.register",
+        "context.implementation.register",
+        "model.implementation.register",
+        "permission.implementation.register",
+        "session.implementation.register",
+        "hook.implementation.register",
+        "runtime.implementation.register",
+        "tool.implementation.register",
+        "event.implementation.register",
+        "storage.implementation.register",
+
+        "tool.provider.register",
         "model.config",
         "session.manage",
         "app.restart",
@@ -71,7 +98,6 @@ def test_high_level_set_is_stable():
         "ui.provider.connect_local",
         "permission.control",
         "tool.inject",
-        "tool.execute",
         "subagent.run",
         "engine.session",
         "engine.session.resume",
@@ -137,7 +163,6 @@ def test_legacy_map_covers_engine_host_keys():
     from drifox_zero.capabilities import catalog
 
     expected = {
-        "get_tool_executor",
         "get_agent_manager",
         "get_agent_prompt",
         "set_workdir",
@@ -163,11 +188,10 @@ def test_expand_wildcards_and_aliases():
     assert catalog.expand(["tool.*"]) == {
         "tool.read",
         "tool.inject",
-        "tool.execute",
         "tool.register",
         "tool.unregister",
     }
-    assert catalog.expand(["*"]) == set(catalog.CATALOG)
+    assert catalog.expand(["*"]) == set(catalog.CATALOG) - catalog.FLAGS["entry_only"]
     # A3 时代扁平名别名已退役：不再自动展开，原样保留（池构建时不可用）
     assert catalog.expand(["lsp"]) == {"lsp"}
     assert catalog.expand([]) == frozenset()

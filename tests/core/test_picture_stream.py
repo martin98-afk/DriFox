@@ -1,6 +1,7 @@
 """大图保存与预览的兼容性，覆盖跨块、旧值和文件消失。"""
 
 import base64
+import binascii
 import hashlib
 from collections import OrderedDict
 from types import SimpleNamespace
@@ -9,8 +10,8 @@ import pytest
 from PyQt5.QtGui import QImage
 
 from plugins.qt_frontend.widgets import image_gallery as gallery
-from plugins.session_storage.store import session_repository as store
-from plugins.session_storage.utils import image_utils as images
+from plugins.storage_backend.store import session_repository as store
+from plugins.storage_backend.utils import image_utils as images
 
 
 @pytest.mark.parametrize("cut", [0, 3, 7, 8, 15, 17, 26])
@@ -20,7 +21,15 @@ def test_decode_across_legacy_delimiters(monkeypatch, cut):
     encoded = base64.b64encode(raw).decode("ascii")
     encoded = encoded[:cut] + "\n \t!?*" + encoded[cut:]
     assert b"".join(images.iter_decoded_image("data:," + encoded, 6)) == raw
-    assert b"".join(images.iter_decoded_image(encoded + "AQID", 0)) == base64.b64decode(encoded + "AQID")
+    # 尾部填充后仍有字符时，分块解码须与当前解释器的整串解码行为一致。
+    malformed = encoded + "AQID"
+    try:
+        expected = base64.b64decode(malformed)
+    except binascii.Error:
+        with pytest.raises(binascii.Error):
+            b"".join(images.iter_decoded_image(malformed, 0))
+    else:
+        assert b"".join(images.iter_decoded_image(malformed, 0)) == expected
 
 
 def test_save_reuses_only_published_files(tmp_path, monkeypatch):

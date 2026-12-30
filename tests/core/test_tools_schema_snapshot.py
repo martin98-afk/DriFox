@@ -31,13 +31,13 @@ def _tool(name: str, desc: str = "d") -> dict:
 
 
 def _engine(mgr):
-    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+    from plugins.session_backend.core.engines.ui.engine import UIEngine
 
     engine = UIEngine.__new__(UIEngine)
     engine._agent_manager = mgr
     engine._get_agent_manager = lambda: mgr
     engine._current_agent = "build"
-    engine._tool_executor = None
+    engine._tool_resources = None
     engine._tools_snapshot = None
     engine._tools_snapshot_lock = threading.Lock()
     return engine
@@ -109,10 +109,10 @@ def test_plugin_tool_changes_never_rotate_snapshot(monkeypatch):
     """插件工具增删改一律不换代：tools 前缀永远稳定
 
     新工具由 tool_search 按需查询定义 + tool_execute 中转调用；
-    移除工具调用时由 ToolExecutor 返 Unknown tool。
+    移除工具调用时由 ToolResources 返 Unknown tool。
     """
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
-    from plugins.conversation_engine.core.hooks import hook_manager
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+    from plugins.hook_dispatch.core.hooks import hook_manager
 
     mgr = _FakeAgentMgr([_tool("bash")])
     engine = _engine(mgr)
@@ -137,7 +137,7 @@ def test_presend_worker_uses_tools_provider():
     """发送路径：InputPreparation 优先走注入的快照提供方，跳过自身聚合"""
     from unittest.mock import MagicMock
 
-    from plugins.conversation_engine.core.engines.ui.engine import InputPreparation
+    from plugins.session_backend.core.engines.ui.engine import InputPreparation
 
     session = MagicMock(session_id="s1")
     calls = []
@@ -145,7 +145,7 @@ def test_presend_worker_uses_tools_provider():
         hook_mgr=None, session=session, user_text="hi", content_to_store="hi",
         user_prompt_ctx=None, pre_user_ctx=None, post_user_ctx=None, llm_config={},
         adapter=MagicMock(), current_agent="build", window_workdir=".", agent_manager=MagicMock(),
-        tool_executor=MagicMock(), tools_provider=lambda sid: calls.append(sid) or [{"sentinel": True}],
+        tool_resources=MagicMock(), tools_provider=lambda sid: calls.append(sid) or [{"sentinel": True}],
     )
     worker.run()
 
@@ -157,7 +157,7 @@ def test_presend_worker_uses_tools_provider():
 def test_restart_restores_order_but_never_restores_a_stale_tool():
     import json
     from types import SimpleNamespace
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     def request(session, tools, agent="build"):
         engine = _engine(_FakeAgentMgr(tools))
@@ -181,7 +181,7 @@ def test_restart_restores_order_but_never_restores_a_stale_tool():
 
 
 def test_budget_projection_reuses_only_same_frozen_catalog_and_effective_limit(monkeypatch):
-    from plugins.tool_runtime.toolkit import tool_loading
+    from plugins.tool_backend.toolkit import tool_loading
 
     tools = [_tool("tool_search"), _tool("tool_execute"), _tool("read"), _tool("bash", "word " * 4000)]
     engine = _engine(_FakeAgentMgr(tools))

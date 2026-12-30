@@ -31,7 +31,7 @@ def local_model(monkeypatch):
 
 
 def test_discovery_uses_local_server(local_model):
-    from plugins.conversation_engine.core.modelmeta.provider_models import fetch_provider_models
+    from plugins.model_backend.core.modelmeta.provider_models import fetch_provider_models
 
     assert fetch_provider_models(local_model, "", "local", "none") == (["local-demo"], [], "ok")
 
@@ -52,7 +52,7 @@ def test_openai_transport_uses_local_server(local_model, key):
 
 
 def test_invalid_local_url_is_reported_as_unreachable():
-    from plugins.conversation_engine.core.modelmeta.provider_models import fetch_provider_models
+    from plugins.model_backend.core.modelmeta.provider_models import fetch_provider_models
 
     assert fetch_provider_models("http://[::1", "", "local", "none") == ([], [], "unreachable")
 
@@ -60,7 +60,7 @@ def test_invalid_local_url_is_reported_as_unreachable():
 def test_discovery_preserves_proxy_defaults_for_remote_host(monkeypatch):
     from unittest.mock import Mock
 
-    from plugins.conversation_engine.core.modelmeta import provider_models
+    from plugins.model_backend.core.modelmeta import provider_models
 
     request = Mock(return_value=Mock(status_code=200, json=lambda: ["demo"]))
     monkeypatch.setattr(provider_models.requests, "get", request)

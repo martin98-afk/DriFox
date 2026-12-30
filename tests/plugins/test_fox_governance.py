@@ -12,9 +12,9 @@ import pytest
 
 from fox_runtime import EngineEvent, EventType
 from fox_runtime.governance import BoundAudit, RunJournal, projection, reference
-from plugins.conversation_engine.core.workers import runtime_audit
+from plugins.runtime_bridge.execution import runtime_audit
 from tests.plugins.fox_session_probe import make_turn, run_session
-from plugins.conversation_engine.registries.agent_runtime_registry import runtime_options, AgentRuntimeRegistry
+from plugins.runtime_service.registries.agent_runtime_registry import runtime_options, AgentRuntimeRegistry
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -94,7 +94,7 @@ def test_binding_tracks_symlink_target_and_workspace(tmp_path):
     except OSError:
         pytest.skip("当前环境不支持创建符号链接")
     w = SimpleNamespace(
-        session_id="test", tool_executor=SimpleNamespace(runtime_target=lambda sid, name: ("role", str(tmp_path), name))
+        session_id="test", tool_resources=SimpleNamespace(runtime_target=lambda sid, name: ("role", str(tmp_path), name))
     )
     args = {"path": "link", "content": "new"}
     target = runtime_audit.scope(w, args)
@@ -168,16 +168,16 @@ def test_fox_journal_reload_temporary_and_read_only_failure(tmp_path, monkeypatc
 
 
 def test_worker_approval_binds_before_effects_and_rejects_retarget(tmp_path):
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from tests.runtime_probe import runtime_port
 
     executor = SimpleNamespace(_backend=None, runtime_target=lambda sid, name: ("role", str(tmp_path), name))
-    w = ModelExchange([], [], {"模型名称": "local-test"}, session_id="s", tool_executor=executor)
+    w = runtime_port([], [], {"模型名称": "local-test"}, session_id="s", tool_resources=executor)
     w._host_permission = Mock(return_value=True)
     w._backup_delete_targets = Mock()
     w._audit = start()
     assert w._check_permission("edit", {"path": "a"}, "id", "round", [])
     with pytest.raises(PermissionError):
-        w._execute_tool("edit", {"path": "b"}, "id")
+        w._call_external("edit", {"path": "b"}, "id")
     w._backup_delete_targets.assert_not_called()
 
 
@@ -207,7 +207,7 @@ def test_legacy_and_compact_record_queries_match(tmp_path):
 def test_runtime_target_resolves_alias_and_preserves_role(tmp_path):
     worker = SimpleNamespace(
         session_id="test",
-        tool_executor=SimpleNamespace(
+        tool_resources=SimpleNamespace(
             runtime_target=lambda sid, name: (
                 "review",
                 str(tmp_path),
@@ -219,5 +219,5 @@ def test_runtime_target_resolves_alias_and_preserves_role(tmp_path):
     stamp = runtime_audit.scope(worker, args, "search")
     assert runtime_audit.scope(worker, args, "mcp__test__search") == stamp
     assert runtime_audit.scope(worker, args, "mcp__other__search") != stamp
-    worker.tool_executor.runtime_target = lambda sid, name: ("changed", str(tmp_path), "mcp__test__search")
+    worker.tool_resources.runtime_target = lambda sid, name: ("changed", str(tmp_path), "mcp__test__search")
     assert runtime_audit.scope(worker, args, "search") != stamp

@@ -15,7 +15,7 @@ cache 内容与 vision 标志严格同步，拿不准回退拷贝，绝不把 im
 import copy
 from unittest.mock import MagicMock
 
-from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
 
 def _build_executor() -> SubAgentExecutor:
@@ -26,7 +26,7 @@ def _build_executor() -> SubAgentExecutor:
         task_description="test",
         llm_config={"API_KEY": "sk-test", "模型名称": "gpt-4o", "API_URL": "https://api.openai.com/v1"},
         agent_manager=None,
-        tool_executor=None,
+        tool_resources=None,
     )
 
 

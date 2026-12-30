@@ -12,10 +12,8 @@ import queue
 import time
 from types import MethodType, SimpleNamespace
 
-import pytest
 
-from plugins.tool_runtime.team import team_manager as tm_mod
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.model_backend.inference.model_exchange import ModelExchange
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
@@ -123,15 +121,14 @@ class TestCancelDrainsHookQueue:
         q.put({"_hook_event": "TeamMail", "content": "📨 邮件"})
         q.put({"_hook_event": "SubAgentFinished", "content": "完成"})
         backend = SimpleNamespace(_hook_message_queue=q)
-        tool_executor = SimpleNamespace(_backend=backend)
+        tool_resources = SimpleNamespace(_backend=backend)
 
-        worker = SimpleNamespace(tool_executor=tool_executor)
+        worker = SimpleNamespace(tool_resources=tool_resources)
         worker._hook_message_for_other_session = MethodType(ModelExchange._hook_message_for_other_session, worker)
         worker._reclaim_pending_interjects_on_exit = MethodType(
             ModelExchange._reclaim_pending_interjects_on_exit, worker
         )
         worker._build_response_message_sequence = lambda: []  # partial 为空也执行排空
-        worker._trigger_worker_hook = lambda *a, **k: None
         worker._emit_with_callback = lambda *a, **k: None
 
         worker._reclaim_pending_interjects_on_exit()
@@ -146,15 +143,14 @@ class TestCancelDrainsHookQueue:
         """用例3b：队列为空时排空逻辑不抛异常"""
         q = queue.Queue()
         backend = SimpleNamespace(_hook_message_queue=q)
-        tool_executor = SimpleNamespace(_backend=backend)
+        tool_resources = SimpleNamespace(_backend=backend)
 
-        worker = SimpleNamespace(tool_executor=tool_executor)
+        worker = SimpleNamespace(tool_resources=tool_resources)
         worker._hook_message_for_other_session = MethodType(ModelExchange._hook_message_for_other_session, worker)
         worker._reclaim_pending_interjects_on_exit = MethodType(
             ModelExchange._reclaim_pending_interjects_on_exit, worker
         )
         worker._build_response_message_sequence = lambda: []
-        worker._trigger_worker_hook = lambda *a, **k: None
         worker._emit_with_callback = lambda *a, **k: None
 
         worker._reclaim_pending_interjects_on_exit()  # 不应抛异常

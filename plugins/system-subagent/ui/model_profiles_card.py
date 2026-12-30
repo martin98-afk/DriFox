@@ -33,7 +33,7 @@ from drifox_zero.sdk import bind_theme_qss, caps_for, font_size_css, get_icon, r
 from drifox_zero.sdk import get_font_family_css
 
 _PLUGIN_NAME = "system-subagent"
-# 与 plugins.conversation_engine.contracts.subagent._PROFILE_ID_RE 同口径：小写字母开头，最长 48
+# 与 plugins.runtime_bridge.contracts.subagent._PROFILE_ID_RE 同口径：小写字母开头，最长 48
 _ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
 _FOLLOW_UNIFIED = "跟随统一模型"
 _MODEL_MIN_W = 140

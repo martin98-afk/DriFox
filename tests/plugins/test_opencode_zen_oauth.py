@@ -65,7 +65,7 @@ def test_four_providers_registered_api_key_versions_untouched(plugin):
 def test_oauth_uses_independent_family_and_group(plugin, monkeypatch):
     """独立 family 防串味；不声明 list_group 才会落到 OAuth 自动判据。"""
     from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import _group_of
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     reg = _Registry()
     plugin.register(reg)
@@ -100,7 +100,7 @@ def test_coding_plan_fetcher_only_on_go_variants(plugin, monkeypatch):
     coding_plan_fetcher，仍归 OAuth 组而非 Coding Plan。
     """
     from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import _group_of
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     reg = _Registry()
     plugin.register(reg)
@@ -406,8 +406,8 @@ def test_resolve_extra_headers_oauth_vs_api_key_isolation(plugin, monkeypatch, t
     OAuth 配置 → 动态 Authorization + org + session 头；
     API Key 版 Zen → 只有 session 头，绝不带动态 Authorization（独立 family 的意义）。
     """
-    from plugins.conversation_engine.core.modelmeta.provider_profile import resolve_extra_headers
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.core.modelmeta.provider_profile import resolve_extra_headers
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     reg = ProviderRegistry()
     plugin.register(reg)
@@ -471,8 +471,8 @@ def test_org_header_omitted_for_go_endpoint_and_missing_workspace(plugin):
 
 def test_resolve_extra_headers_omits_none_valued_header(plugin, monkeypatch, tmp_path):
     """callable 返回 None → 该头不出现（而非空串）：Go OAuth 端到端回归。"""
-    from plugins.conversation_engine.core.modelmeta.provider_profile import resolve_extra_headers
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.core.modelmeta.provider_profile import resolve_extra_headers
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     reg = ProviderRegistry()
     plugin.register(reg)
@@ -594,8 +594,8 @@ def test_auth_error_hook_registered_on_both_oauth_variants(plugin):
 
 def test_resolve_auth_error_hook_reads_registry(plugin, monkeypatch):
     """通用解析入口：OAuth family 有钩子，API Key family 无。"""
-    from plugins.conversation_engine.core.modelmeta.provider_profile import resolve_auth_error_hook
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.core.modelmeta.provider_profile import resolve_auth_error_hook
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     reg = ProviderRegistry()
     plugin.register(reg)

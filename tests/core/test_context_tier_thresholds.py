@@ -4,7 +4,7 @@ import json
 from importlib import import_module
 from types import SimpleNamespace
 
-from plugins.conversation_engine.core.context.view import ContextView
+from plugins.context_pipeline.core.context.view import ContextView
 
 
 def test_json_shape_only_offloads_long_string_values(tmp_path, monkeypatch):

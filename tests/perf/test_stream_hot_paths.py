@@ -46,7 +46,7 @@ def test_listener_snapshot():
 
 
 def test_large_tool_arguments():
-    from plugins.conversation_engine.core.conversation.message_content import content_to_markdown
+    from plugins.session_backend.core.conversation.message_content import content_to_markdown
 
     def render(size):
         payload = ["可见", "🦊" * size]

@@ -11,8 +11,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
-from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+from tests.runtime_probe import runtime_port
+from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
 
 @pytest.fixture
@@ -134,11 +134,11 @@ def test_acting_leader_can_review_new_requests_after_handover(team):
 
 def worker_for(session, backend, permission="ask", verdict="allow"):
     executor = SimpleNamespace(_backend=backend)
-    worker = ModelExchange(
+    worker = runtime_port(
         messages=[],
         session_messages=[],
         session_id=session,
-        tool_executor=executor,
+        tool_resources=executor,
         llm_config={"模型名称": "fake"},
         permission_check_callback=lambda name, args: permission,
     )
@@ -225,7 +225,7 @@ def test_child_of_team_member_uses_the_bound_session(team):
     backend.deliver_internal_message.side_effect = deliver
     worker = SubAgentExecutor("turn", "build", "检查", {}, agent_manager=None)
     worker._task_session_id = "build-two"
-    worker.tool_executor = SimpleNamespace(_backend=backend)
+    worker.tool_resources = SimpleNamespace(_backend=backend)
     prompted = Mock()
     worker.permission_requested.connect(prompted)
     assert worker._ask_permission("read", {"path": "sample"}, 1)
@@ -234,8 +234,8 @@ def test_child_of_team_member_uses_the_bound_session(team):
 
 @pytest.mark.parametrize("change", ["arguments", "workdir", "same"])
 def test_member_approval_binds_to_exact_call_and_public_view(team, change):
-    from plugins.conversation_engine.core.conversation.message_content import extract_team_quote_meta
-    from plugins.conversation_engine.core.workers.team_review import review_member_tool
+    from plugins.session_backend.core.conversation.message_content import extract_team_quote_meta
+    from plugins.runtime_bridge.execution.team_review import review_member_tool
 
     backend = Mock()
     backend.get_session_workdir.return_value = "/project"
@@ -285,7 +285,7 @@ def test_member_cannot_reuse_human_approval_after_join(team, scope):
 
 
 def test_delayed_dispatch_cannot_post_to_replaced_leader(team, monkeypatch):
-    from plugins.conversation_engine import dependencies
+    from plugins.runtime_bridge import dependencies
 
     def post(callback):
         assert len(team.permissions._pending) == 1
@@ -308,10 +308,10 @@ def test_delayed_dispatch_cannot_post_to_replaced_leader(team, monkeypatch):
 @pytest.mark.parametrize("event", ["run_finished", "run_stopped", "expired", "consumed"])
 def test_review_between_last_drain_and_leader_finish(team, isolated_conversation_service, monkeypatch, event):
     """最后一次排空之后才到的申请，到达空闲边界应续一次，停止或过期则移除。"""
-    from plugins.conversation_engine import dependencies
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-    from plugins.conversation_engine.core.workers.team_review import review_member_tool
+    from plugins.runtime_bridge import dependencies
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.runtime_bridge.execution.team_review import review_member_tool
 
     sid = "leader-one"
     session = ChatSession()

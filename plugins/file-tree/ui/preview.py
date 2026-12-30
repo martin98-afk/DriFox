@@ -8,7 +8,7 @@
 - 限流：超大文本只显示前 N 行，超大图片按长边缩放载入，超标文件拒绝预览
 
 设计约束（闭包）：
-- 不导入 plugins.conversation_engine.core / plugins.qt_frontend.widgets 内部的任何模块（与 cards.py / tree_widget.py 同规则）
+- 不导入 plugins.session_backend.core / plugins.qt_frontend.widgets 内部的任何模块（与 cards.py / tree_widget.py 同规则）
 - 纯 PyQt5 + 插件 SDK，文件读写走 stdlib
 """
 

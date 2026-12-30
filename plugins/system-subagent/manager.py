@@ -17,10 +17,10 @@ from loguru import logger
 from drifox_zero.sdk import MainTimer, ServiceEvent, is_main_thread
 
 databases = use("service.session_storage:databases")
-subagent_executor_registry = use("service.conversation_engine:subagent_executor_registry")
-tools_registry = use("service.tool_runtime:registry")
+subagent_executor_registry = use("service.runtime_service:subagent_executor_registry")
+tools_registry = use("service.tool_service:registry")
 
-SubAgentExecutor = use("service.conversation_engine:subagent_worker").SubAgentExecutor
+SubAgentExecutor = use("service.runtime_service:delegation").SubAgentExecutor
 
 # [H5-2] 归档内存 result 上限：DB（storage.db）优先存全文，UI 读取走 DB；
 # 内存归档仅作 DB 写失败时的回退与近期查询缓存。32KB 上限防 200 条
@@ -435,12 +435,12 @@ class SubAgentManager:
     # 失败类终态：引擎空闲时不主动开新轮（流式中仍静默注入上下文）。
     FAILED_TERMINALS = frozenset({"error", "cancelled", "stalled", "interrupted"})
 
-    def __init__(self, agent_manager, tool_executor, get_llm_config: Callable):
+    def __init__(self, agent_manager, tool_resources, get_llm_config: Callable):
         super().__init__()
         self._dispatch_requested.connect(self._run_dispatch, mode="queued")
         self._parent_session = None
         self._agent_manager = agent_manager
-        self._tool_executor = tool_executor
+        self._tool_resources = tool_resources
         self._get_llm_config = get_llm_config
         self._running_tasks: Dict[str, SubAgentExecutor] = {}
         self.task_finished.connect(self._archive_task)
@@ -504,15 +504,15 @@ class SubAgentManager:
         sid = str(session_id or "")
         if self._parent_session is not None:
             return self._parent_session.get_session_workdir(sid)
-        backend = getattr(self._tool_executor, "_backend", None) if self._tool_executor else None
+        backend = getattr(self._tool_resources, "_backend", None) if self._tool_resources else None
         getter = getattr(backend, "get_session_workdir", None)
         if sid and callable(getter):
             try:
                 return str(getter(sid) or "")
             except Exception:  # noqa: BLE001 - 解析失败退回 executor 当前目录
                 pass
-        if self._tool_executor is not None and hasattr(self._tool_executor, "get_workdir"):
-            return str(self._tool_executor.get_workdir() or "")
+        if self._tool_resources is not None and hasattr(self._tool_resources, "get_workdir"):
+            return str(self._tool_resources.get_workdir() or "")
         return ""
 
     def set_current_session_id(self, session_id: str):
@@ -1343,7 +1343,7 @@ class SubAgentManager:
                 ),
                 llm_config=llm_config,
                 agent_manager=self._agent_manager,
-                tool_executor=self._tool_executor,
+                tool_resources=self._tool_resources,
                 parent_context=full_context,
                 is_subagent_call=True,  # 标记为被主智能体调用
                 max_iterations=max_iterations,  # 传递最大迭代次数限制
@@ -1455,8 +1455,8 @@ class SubAgentManager:
             self.respond_permission(task_id, False)
             return
         window_id = self._parent_session.scope_id if self._parent_session else ""
-        if not window_id and executor is not None and executor.tool_executor is not None:
-            backend = getattr(executor.tool_executor, "_backend", None)
+        if not window_id and executor is not None and executor.tool_resources is not None:
+            backend = getattr(executor.tool_resources, "_backend", None)
             if backend is not None:
                 window_id = getattr(backend, "_window_id", "") or ""
         self.permission_requested.emit(window_id, task_id, tool_name, arguments)
@@ -2351,7 +2351,7 @@ def create_manager(backend: Any = None, caps: Any = None, *, parent=None) -> Sub
 
     manager = SubAgentManager(
         agent_manager=getattr(backend, "agent_manager", None),
-        tool_executor=getattr(backend, "tool_executor", None),
+        tool_resources=getattr(backend, "tool_resources", None),
         get_llm_config=_get_llm_config,
     )
     if caps is not None and "plugin.config.read" in caps:

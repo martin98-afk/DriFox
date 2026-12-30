@@ -104,7 +104,7 @@ def _build_blocks(n_chars: int):
 
 
 def main() -> None:
-    from plugins.conversation_engine.core.conversation.message_content import content_to_markdown
+    from plugins.session_backend.core.conversation.message_content import content_to_markdown
 
     n_chars = int(os.environ.get("BENCH_CHARS", "30000"))
     n_batches = int(os.environ.get("BENCH_BATCHES", "300"))

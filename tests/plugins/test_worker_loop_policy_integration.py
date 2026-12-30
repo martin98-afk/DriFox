@@ -11,7 +11,7 @@ import pytest
 @pytest.fixture()
 def fresh_loop_registry(monkeypatch):
     from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     warmup_runtime_components()
     reg = LoopPolicyRegistry.get_instance()
@@ -20,8 +20,8 @@ def fresh_loop_registry(monkeypatch):
 
 
 def test_loop_policy_helper_uses_active(fresh_loop_registry, monkeypatch):
-    from plugins.conversation_engine.contracts.loop_policy import LoopDecision, LoopPolicy, LoopState
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.contracts.loop_policy import LoopDecision
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     class _NoToolPolicy:
         id = "no-tool"
@@ -35,7 +35,7 @@ def test_loop_policy_helper_uses_active(fresh_loop_registry, monkeypatch):
     LoopPolicyRegistry.get_instance().register(_NoToolPolicy(), source="plugin:test")
     try:
         assert LoopPolicyRegistry.get_instance().set_active("no-tool")
-        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
+        worker_cls = pytest.importorskip("plugins.runtime_bridge.execution.rounds").RuntimeRounds
         w = worker_cls.__new__(worker_cls)
         w._loop_policy_obj = None
         assert w._loop_policy().id == "no-tool"
@@ -45,7 +45,7 @@ def test_loop_policy_helper_uses_active(fresh_loop_registry, monkeypatch):
 
 
 def test_default_policy_unlimited(fresh_loop_registry):
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
+    worker_cls = pytest.importorskip("plugins.runtime_bridge.execution.rounds").RuntimeRounds
     w = worker_cls.__new__(worker_cls)
     w._loop_policy_obj = None
     assert w._loop_policy().id == "default"
@@ -54,8 +54,8 @@ def test_default_policy_unlimited(fresh_loop_registry):
 
 def test_strategy_exception_falls_back(fresh_loop_registry, monkeypatch):
     """策略拖异常时 _check_loop_round_limit 应回退默认行为（不限）不炸。"""
-    from plugins.conversation_engine.contracts.loop_policy import LoopDecision, LoopState
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.contracts.loop_policy import LoopState
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     class _BoomPolicy:
         """max_rounds 与 should_continue 均抛 RuntimeError，用于验证兜底逻辑"""
@@ -71,7 +71,7 @@ def test_strategy_exception_falls_back(fresh_loop_registry, monkeypatch):
     LoopPolicyRegistry.get_instance().register(_BoomPolicy(), source="plugin:test-boom")
     try:
         assert LoopPolicyRegistry.get_instance().set_active("boom")
-        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
+        worker_cls = pytest.importorskip("plugins.runtime_bridge.execution.rounds").RuntimeRounds
         w = worker_cls.__new__(worker_cls)
         w._loop_policy_obj = None
         # 验证 _check_loop_round_limit 不炸、回退 False（不限）
@@ -105,7 +105,7 @@ def test_strategy_exception_falls_back(fresh_loop_registry, monkeypatch):
 
 
 def _register_plugin_policy(policy_id="plugin-single-turn", source="plugin:test-engine-scope", max_rounds=1):
-    from plugins.conversation_engine.contracts.loop_policy import LoopDecision
+    from plugins.runtime_bridge.contracts.loop_policy import LoopDecision
 
     class _PluginSingleTurnPolicy:
         id = policy_id
@@ -116,7 +116,7 @@ def _register_plugin_policy(policy_id="plugin-single-turn", source="plugin:test-
         def max_rounds(self, llm_config):
             return max_rounds
 
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     LoopPolicyRegistry.get_instance().register(_PluginSingleTurnPolicy(), source=source)
     return source
@@ -124,11 +124,11 @@ def _register_plugin_policy(policy_id="plugin-single-turn", source="plugin:test-
 
 def test_worker_resolves_engine_loop_policy_id_without_touching_active(fresh_loop_registry):
     """引擎声明 loop_policy_id → worker 按 id 取策略，主对话激活槽仍为 default。"""
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     source = _register_plugin_policy()
     try:
-        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
+        worker_cls = pytest.importorskip("plugins.runtime_bridge.execution.rounds").RuntimeRounds
         w = worker_cls.__new__(worker_cls)
         w._loop_policy_obj = None
         w._loop_policy_id = "plugin-single-turn"
@@ -143,7 +143,7 @@ def test_worker_resolves_engine_loop_policy_id_without_touching_active(fresh_loo
 
 def test_worker_falls_back_to_active_when_id_unknown(fresh_loop_registry):
     """id 不存在（插件未加载/已卸载）→ 回落全局激活策略，不炸。"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
+    worker_cls = pytest.importorskip("plugins.runtime_bridge.execution.rounds").RuntimeRounds
     w = worker_cls.__new__(worker_cls)
     w._loop_policy_obj = None
     w._loop_policy_id = "does-not-exist"
@@ -152,7 +152,7 @@ def test_worker_falls_back_to_active_when_id_unknown(fresh_loop_registry):
 
 def test_worker_without_id_uses_active(fresh_loop_registry):
     """未声明 id（主对话路径）→ 行为零变化，走全局激活策略。"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
+    worker_cls = pytest.importorskip("plugins.runtime_bridge.execution.rounds").RuntimeRounds
     w = worker_cls.__new__(worker_cls)
     w._loop_policy_obj = None
     # _loop_policy_id 为类级默认 None（__new__ 构造也不触发 RuntimeError）
@@ -161,8 +161,8 @@ def test_worker_without_id_uses_active(fresh_loop_registry):
 
 
 def test_executor_forwards_loop_policy_id_to_worker(monkeypatch):
-    """ConversationExecutor 把 config.loop_policy_id 透传给 worker。"""
-    from plugins.conversation_engine.core.conversation.config import ConversationConfig
+    """SessionExecution 把 config.loop_policy_id 透传给 worker。"""
+    from plugins.session_backend.core.conversation.config import ConversationConfig
 
     captured = {}
 
@@ -200,13 +200,13 @@ def test_executor_forwards_loop_policy_id_to_worker(monkeypatch):
         permission_cache = None
         compactor = None
 
-    from plugins.conversation_engine.core.conversation.executor import ConversationExecutor
+    from plugins.session_backend.core.conversation.execution import SessionExecution
 
-    monkeypatch.setattr("plugins.conversation_engine.core.conversation.runtime_connection.RuntimeConnection", _FakeWorker)
-    ex = ConversationExecutor(
+    monkeypatch.setattr("plugins.runtime_bridge.connection.RuntimeConnection", _FakeWorker)
+    ex = SessionExecution(
         core=_FakeCore(),
         config=ConversationConfig(loop_policy_id="plugin-single-turn"),
-        tool_executor=None,
+        tool_resources=None,
         agent_manager=None,
     )
     assert ex.execute(messages=[], llm_config={}, tools=[]) is True
@@ -216,6 +216,6 @@ def test_executor_forwards_loop_policy_id_to_worker(monkeypatch):
 
 def test_conversation_config_defaults_loop_policy_id_none():
     """默认未声明 → 主对话引擎零行为变化。"""
-    from plugins.conversation_engine.core.conversation.config import ConversationConfig
+    from plugins.session_backend.core.conversation.config import ConversationConfig
 
     assert ConversationConfig().loop_policy_id is None

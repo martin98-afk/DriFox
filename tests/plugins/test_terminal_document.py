@@ -57,8 +57,8 @@ def test_terminal_source_reload_preserves_tasks_and_retires_them_on_unload(plugi
     from types import SimpleNamespace
 
     from plugins.extension_host.loaders import legacy_sdk
-    from plugins.tool_runtime.loaders import plugin_tool_loader
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.loaders import plugin_tool_loader
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
     from tools.eol_guard import write_text_keep_eol
 
     pm, host = plugin_reload_host

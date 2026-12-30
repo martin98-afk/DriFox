@@ -7,8 +7,8 @@ from unittest.mock import Mock
 
 from plugins.foundation.infra.dispatch import Worker
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
-from plugins.conversation_engine.core.conversation.backend import _put_hook_message
+from plugins.model_backend.inference.model_exchange import ModelExchange
+from plugins.session_backend.core.conversation.backend import _put_hook_message
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
@@ -31,7 +31,7 @@ def _make_widget(target_sid="session-A"):
 def _make_worker(session_id, hook_queue):
     worker = ModelExchange.__new__(ModelExchange)
     Worker.__init__(worker)
-    worker.tool_executor = NS(_backend=NS(_hook_message_queue=hook_queue))
+    worker.tool_resources = NS(_backend=NS(_hook_message_queue=hook_queue))
     worker.session_id = session_id
     worker._live_messages = []
     worker._append_to_api_cache = Mock()

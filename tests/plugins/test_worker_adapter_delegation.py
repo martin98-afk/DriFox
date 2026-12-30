@@ -5,10 +5,10 @@ import pytest
 
 
 def test_plugin_adapter_overrides_worker_detection(monkeypatch):
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
+    worker_cls = pytest.importorskip("plugins.model_backend.inference.model_exchange").ModelExchange
     from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
-    from plugins.conversation_engine.contracts.model_adapter import ModelAdapter, ProtocolFlags
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.contracts.model_adapter import ModelAdapter, ProtocolFlags
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
     warmup_runtime_components()
 
@@ -35,7 +35,7 @@ def test_plugin_adapter_overrides_worker_detection(monkeypatch):
 
 def test_worker_defaults_to_builtin(monkeypatch):
     """无插件覆盖时走系统插件 openai adapter，判定与旧逻辑一致"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
+    worker_cls = pytest.importorskip("plugins.model_backend.inference.model_exchange").ModelExchange
     from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
 
     warmup_runtime_components()
@@ -48,7 +48,7 @@ def test_worker_defaults_to_builtin(monkeypatch):
 
 def test_subagent_worker_delegates():
     """subagent_worker 版的检测方法不依赖 self.llm_config，传参走 adapter registry"""
-    executor_cls = pytest.importorskip("plugins.conversation_engine.core.workers.subagent_worker").SubAgentExecutor
+    executor_cls = pytest.importorskip("plugins.runtime_bridge.execution.delegation").SubAgentExecutor
     from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
 
     warmup_runtime_components()

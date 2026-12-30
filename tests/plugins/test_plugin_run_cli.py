@@ -151,7 +151,7 @@ def test_init_with_card_uses_a_sibling_and_prevents_overwrites(tmp_path):
     assert report["card"] == str(card)
     assert (path / "services/actions.mjs").is_file() and (card / "ui/__init__.py").is_file()
     info = json.loads((card / ".drifox-plugin/plugin.json").read_bytes())
-    assert info["capabilities"] == ["task.background", "service.demo-node:ping"]
+    assert info["capabilities"] == ["ui.slots", "task.background", "service.demo-node:ping"]
     path.rename(tmp_path / "old")
     with pytest.raises(ValueError):
         plugin_dev._execute(args)

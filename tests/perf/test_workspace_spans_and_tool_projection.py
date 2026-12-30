@@ -61,7 +61,7 @@ def test_scroll_across_projects(qapp, qtbot):
 
 
 def test_plugin_tool_projection():
-    from plugins.tool_runtime.toolkit.tool_loading import project_tools
+    from plugins.tool_backend.toolkit.tool_loading import project_tools
     from tests.core.test_tool_loading import _config, _schemas
 
     schemas = _schemas("tool_search", "tool_execute", "mcp_manage", *(f"extra{i:05}" for i in range(4000)))
@@ -74,7 +74,7 @@ def test_plugin_tool_projection():
 
 
 def test_pinned_tools_over_budget():
-    from plugins.tool_runtime.toolkit.tool_loading import _fit_tools
+    from plugins.tool_backend.toolkit.tool_loading import _fit_tools
     from tests.core.test_tool_loading import _schemas
 
     tools = _schemas("read", "tool_search", "tool_execute", "pinned", *(f"lookup_{i}" for i in range(600)))
@@ -88,7 +88,7 @@ def test_pinned_tools_over_budget():
 def test_large_file_list():
     import tracemalloc
 
-    from plugins.conversation_engine.core.context.tool_prune import prune_tool_result
+    from plugins.context_pipeline.core.context.tool_prune import prune_tool_result
 
     text = "目录: /demo\n" + "".join(f"  src/modules/module_{i:06}.py  4.2K\n" for i in range(60000))
 

@@ -24,8 +24,8 @@ import sys
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.conversation.message_content import normalize_message
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.message_content import normalize_message
 from plugins.qt_frontend.widgets.message_card import extract_image_data_uris, plan_image_attachment_sources
 
 
@@ -71,7 +71,7 @@ def test_write_to_render_roundtrip():
     钉死"历史加载"路径的取值点 _render_message_to_card 中
     batch[0].get("_image_attachments")。
     """
-    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
+    from plugins.session_backend.core.conversation.message_content import group_messages_for_display
 
     s = ChatSession(name="t")
     s.add_user_message("看图", _image_attachments=["D:/a.png"])

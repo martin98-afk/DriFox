@@ -80,7 +80,7 @@ def test_recovery_button_authorizes_or_opens_configured_page(qapp, qtbot, monkey
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    from plugins.tool_runtime.toolkit.mcp_tools import _connection_feedback
+    from plugins.tool_backend.toolkit.mcp_tools import _connection_feedback
     from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _McpListBridge
 
     config = {"name": "docs", "_source": "/plugins/demo/.mcp.json", "type": "http",
@@ -109,7 +109,7 @@ def test_recovery_button_authorizes_or_opens_configured_page(qapp, qtbot, monkey
     opened = Mock()
     monkeypatch.setattr("webbrowser.open", opened)
     saved = Mock(return_value=True)
-    monkeypatch.setattr("plugins.tool_runtime.toolkit.mcp_tools.set_credential", saved)
+    monkeypatch.setattr("plugins.tool_backend.toolkit.mcp_tools.set_credential", saved)
     oauth = Mock()
     oauth.authorize.return_value = SimpleNamespace(status="cancelled" if flow=="cancelled" else "done", error="")
     monkeypatch.setattr("plugins.integrations.mcp_oauth.McpOAuthManager.get_instance", lambda: oauth)

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.contracts.stream_sink import StreamEvent
+from plugins.model_backend.contracts.stream_sink import StreamEvent
 from tests.plugins.test_system_bot import bot  # noqa: F401
 from tools.eol_guard import write_text_keep_eol
 
@@ -75,12 +75,14 @@ def test_bot_tool_arguments(bot):
     events.extend(StreamEvent(type="tool_args_delta", text=raw[i : i + 12], index=2) for i in range(0, len(raw), 12))
 
     def receive(_):
-        calls = bot.model.Calls()
-        for event in events:
-            calls.add(event)
-        return calls.rows["a"]["function"]
+        response = bot.model.requests.ToolStream().complete([], lambda _: events, lambda _: None, lambda _: None)
+        return response["calls"]
 
-    assert _measure("Bot tool arguments", receive, 5) == {"name": "create_file", "arguments": raw}
+    import json
+
+    assert _measure("Bot tool arguments", receive, 5) == [
+        {"id": "a", "name": "create_file", "arguments": json.loads(raw)}
+    ]
 
 
 def test_bot_chat_pump(bot):

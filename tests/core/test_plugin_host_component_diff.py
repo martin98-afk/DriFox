@@ -93,7 +93,7 @@ class _FakeToolRegistryEntry:
 
 
 def _tool_watcher(loaded, registry_entries):
-    from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
+    from plugins.tool_backend.loaders.plugin_tool_loader import PluginToolWatcher
 
     registry = type("R", (), {"list": staticmethod(lambda: registry_entries)})()
     watcher = PluginToolWatcher(registry, roots=[])
@@ -103,7 +103,7 @@ def _tool_watcher(loaded, registry_entries):
 
 class TestComponentRegistered:
     def test_tools_registered_via_loaded_memory(self, monkeypatch):
-        import plugins.tool_runtime.loaders.plugin_tool_loader as ptl
+        import plugins.tool_backend.loaders.plugin_tool_loader as ptl
 
         monkeypatch.setattr(ptl, "ensure_plugin_tool_watcher", lambda: _tool_watcher({"p1": {"t1"}}, []))
         host = _make_host()
@@ -111,7 +111,7 @@ class TestComponentRegistered:
 
     def test_tools_unregistered_falls_back_to_registry(self, monkeypatch):
         """_loaded 记忆失真（空）时以注册表实际内容兜底"""
-        import plugins.tool_runtime.loaders.plugin_tool_loader as ptl
+        import plugins.tool_backend.loaders.plugin_tool_loader as ptl
 
         entries = [_FakeToolRegistryEntry("plugin:p1"), _FakeToolRegistryEntry("builtin:x")]
         monkeypatch.setattr(ptl, "ensure_plugin_tool_watcher", lambda: _tool_watcher({}, entries))
@@ -120,7 +120,7 @@ class TestComponentRegistered:
         assert host._component_registered("p2", "tools") is False
 
     def test_providers_via_registry_sources(self, monkeypatch):
-        import plugins.conversation_engine.loaders.provider_loader as pl
+        import plugins.model_backend.loaders.provider_loader as pl
 
         registry = type("R", (), {"provider_sources": staticmethod(lambda: {"plugin:p9"})})()
         watcher = pl.ProviderWatcher(registry, roots=[])
@@ -145,7 +145,7 @@ class TestComponentRegistered:
         assert host._component_registered("any", "storages") is None
 
     def test_watcher_missing_returns_none(self, monkeypatch):
-        import plugins.tool_runtime.loaders.plugin_tool_loader as ptl
+        import plugins.tool_backend.loaders.plugin_tool_loader as ptl
 
         monkeypatch.setattr(ptl, "ensure_plugin_tool_watcher", lambda: None)
         host = _make_host()

@@ -16,8 +16,8 @@ from __future__ import annotations
 import pytest
 
 from plugins.integrations.local_service.session_handler import APIHistoryManager, APISessionHandler
-from plugins.session_storage.store.session_store import SessionStore
-from plugins.session_storage.utils.db_manager import DatabaseManager
+from plugins.storage_backend.store.session_store import SessionStore
+from plugins.storage_backend.utils.db_manager import DatabaseManager
 
 
 @pytest.fixture()

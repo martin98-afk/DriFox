@@ -70,7 +70,6 @@
 - `LoopState`
 - `LoopTimer`
 - `MODEL_TIERS`
-- `MODES`
 - `MainTimer`
 - `MaskDialogBase`
 - `McpListBridge`
@@ -221,7 +220,6 @@
 - `smart_decode`
 - `stable_text_hue`
 - `style_if_changed`
-- `title_job`
 - `trace_enabled`
 - `usage_field_value`
 - `user_text`

@@ -22,7 +22,7 @@ def _measure(label, action):
 
 
 def test_catalog_build(monkeypatch):
-    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+    from plugins.tool_backend.toolkit.capability_index import CapabilityIndex
 
     monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
     rows = [

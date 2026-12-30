@@ -5,7 +5,7 @@
 1. 5 个内置策略 should_trigger 的事件级判定（all / tool_only / none /
    subagent_default / team_member）
 2. HookPolicyRegistry 按 scope 分域激活（main / subagent / team_member）
-3. ChatWorker._hook_policy_obj_resolve 修复：
+3. RuntimeConnection._hook_policy_obj_resolve 修复：
    - 未指定 id → 尊重当前主域激活（用户切换 NONE/TOOL_EVENTS_ONLY 生效）
    - 指定 id（team_member）→ 按 id 直接定位策略对象，不污染 main scope 激活
 4. 消费方触发点：团队成员窗口用 team_member 策略跳过 Pre/PostAssistant，
@@ -13,7 +13,7 @@
 5. 团队窗口注入链路：backend 创建引擎时按 is_team_member 透传 hook_policy_id
 """
 
-from plugins.conversation_engine.contracts.hook_policy import (
+from plugins.hook_dispatch.contracts.hook_policy import (
     HookDecision,
     PostAssistantMessageEvent,
     PostToolUseEvent,
@@ -30,7 +30,7 @@ def _register_system_policies():
     import importlib.util
     from pathlib import Path
 
-    from plugins.conversation_engine.registries.hook_policy_registry import HookPolicyRegistry
+    from plugins.hook_dispatch.registries.hook_policy_registry import HookPolicyRegistry
 
     reg = HookPolicyRegistry.get_instance()
     base = Path(__file__).resolve().parents[2] / "plugins" / "system-hook-policies" / "hook_policies"
@@ -38,7 +38,7 @@ def _register_system_policies():
         spec = importlib.util.spec_from_file_location(f"_hp_{name}", base / f"{name}.py")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        mod.register(reg)
+        mod.register({"hook.policy.register": reg.register})
 
 
 # ============================================================
@@ -129,12 +129,12 @@ def test_team_member_policy_skips_pre_post_assistant():
 
 def test_registry_activates_by_scope():
     _register_system_policies()
-    from plugins.conversation_engine.contracts.hook_policy import (
+    from plugins.hook_dispatch.contracts.hook_policy import (
         SCOPE_MAIN,
         SCOPE_SUBAGENT,
         SCOPE_TEAM_MEMBER,
     )
-    from plugins.conversation_engine.registries.hook_policy_registry import HookPolicyRegistry
+    from plugins.hook_dispatch.registries.hook_policy_registry import HookPolicyRegistry
 
     reg = HookPolicyRegistry.get_instance()
     # 默认激活映射
@@ -147,14 +147,14 @@ def test_registry_activates_by_scope():
 
 
 # ============================================================
-# 3. ChatWorker resolve 修复（不污染 main scope）
+# 3. RuntimeConnection resolve 修复（不污染 main scope）
 # ============================================================
 
 
 def _make_worker(hook_policy_id=None, hook_policy=None):
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from tests.runtime_probe import runtime_port
 
-    return ModelExchange(
+    return runtime_port(
         messages=[{"role": "user", "content": "hi"}],
         session_messages=[],
         llm_config={},
@@ -177,8 +177,8 @@ def test_chat_worker_resolve_returns_registered_object_by_id():
 def test_chat_worker_resolve_no_main_scope_pollution():
     """团队窗口指定 id 经 resolve 不污染 main scope 的激活状态。"""
     _register_system_policies()
-    from plugins.conversation_engine.contracts.hook_policy import SCOPE_MAIN
-    from plugins.conversation_engine.registries.hook_policy_registry import HookPolicyRegistry
+    from plugins.hook_dispatch.contracts.hook_policy import SCOPE_MAIN
+    from plugins.hook_dispatch.registries.hook_policy_registry import HookPolicyRegistry
 
     reg = HookPolicyRegistry.get_instance()
     assert reg.get_active(SCOPE_MAIN).id == "all"  # 基线
@@ -195,8 +195,8 @@ def test_chat_worker_resolve_no_main_scope_pollution():
 def test_chat_worker_resolve_respects_active_when_no_id():
     """未指定 id：尊重当前主域激活（模拟用户切换 NONE）。"""
     _register_system_policies()
-    from plugins.conversation_engine.contracts.hook_policy import SCOPE_MAIN
-    from plugins.conversation_engine.registries.hook_policy_registry import HookPolicyRegistry
+    from plugins.hook_dispatch.contracts.hook_policy import SCOPE_MAIN
+    from plugins.hook_dispatch.registries.hook_policy_registry import HookPolicyRegistry
 
     reg = HookPolicyRegistry.get_instance()
     reg.set_active("none", SCOPE_MAIN)
@@ -224,14 +224,14 @@ def test_backend_injects_team_member_policy(monkeypatch):
     """backend 创建 UI 引擎时，按 is_team_member 透传 hook_policy_id。"""
     from unittest.mock import MagicMock
 
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.backend import ChatBackend
 
     backend = ChatBackend(window_id="win_team_1")
 
     # 桩 TeamManager：本窗口是团队成员
     tm = MagicMock()
     tm.is_team_member.return_value = True
-    monkeypatch.setattr("plugins.tool_runtime.team.team_manager.TeamManager", MagicMock(get_instance=lambda: tm))
+    monkeypatch.setattr("plugins.tool_backend.team.team_manager.TeamManager", MagicMock(get_instance=lambda: tm))
 
     captured = {}
 
@@ -240,12 +240,12 @@ def test_backend_injects_team_member_policy(monkeypatch):
         return MagicMock()
 
     monkeypatch.setattr(
-        "plugins.conversation_engine.registries.engine_registry.create_engine_for_slot",
+        "plugins.session_backend.registries.engine_registry.create_engine_for_slot",
         fake_create_engine_for_slot,
     )
     # 避免延迟创建触发真实子系统
     monkeypatch.setattr(backend, "_flush_pending_engine_callbacks", lambda: None)
-    backend._tool_executor = MagicMock()
+    backend._tool_resources = MagicMock()
     backend._session_manager = MagicMock()
     backend._agent_manager = MagicMock()
     backend._get_model_config = lambda: {}
@@ -258,13 +258,13 @@ def test_backend_no_policy_for_non_team(monkeypatch):
     """非团队成员窗口不注入 hook_policy_id（走主域默认激活）。"""
     from unittest.mock import MagicMock
 
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.backend import ChatBackend
 
     backend = ChatBackend(window_id="win_main_1")
 
     tm = MagicMock()
     tm.is_team_member.return_value = False
-    monkeypatch.setattr("plugins.tool_runtime.team.team_manager.TeamManager", MagicMock(get_instance=lambda: tm))
+    monkeypatch.setattr("plugins.tool_backend.team.team_manager.TeamManager", MagicMock(get_instance=lambda: tm))
 
     captured = {}
 
@@ -273,11 +273,11 @@ def test_backend_no_policy_for_non_team(monkeypatch):
         return MagicMock()
 
     monkeypatch.setattr(
-        "plugins.conversation_engine.registries.engine_registry.create_engine_for_slot",
+        "plugins.session_backend.registries.engine_registry.create_engine_for_slot",
         fake_create_engine_for_slot,
     )
     monkeypatch.setattr(backend, "_flush_pending_engine_callbacks", lambda: None)
-    backend._tool_executor = MagicMock()
+    backend._tool_resources = MagicMock()
     backend._session_manager = MagicMock()
     backend._agent_manager = MagicMock()
     backend._get_model_config = lambda: {}

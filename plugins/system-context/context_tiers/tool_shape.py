@@ -29,7 +29,7 @@ from drifox_zero.sdk import (
     use,
 )
 
-tool_result_persister = use("service.tool_runtime:tool_result_persister")
+tool_result_persister = use("service.tool_service:tool_result_persister")
 
 # JSON 内部字符串超过此长度时才触发本层。
 # 容器总长度不参与触发，包含大量短字段的 JSON 交给后续工具结果层处理。
@@ -343,4 +343,4 @@ class ToolResultShapeTier:
 
 def register(registry):
     """系统插件注册入口 — 被 runtime_component_loader.scan_roots 调用。"""
-    registry.register(ToolResultShapeTier())
+    registry["context.tier.register"](ToolResultShapeTier())

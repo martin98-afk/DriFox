@@ -6,7 +6,7 @@ from pathlib import Path
 from drifox_zero.sdk import normalize_lines, use
 from loguru import logger
 
-tools_registry = use("service.tool_runtime:registry")
+tools_registry = use("service.tool_service:catalog")
 
 
 versions = use("service.foundation:file_operation_recorder")

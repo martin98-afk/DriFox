@@ -2,7 +2,7 @@
 """会话标题生成控制器：订阅 title.request，纯生成并提交。
 
 宿主已判完「该不该生成」，本模块只负责生成什么标题。从
-plugins/conversation_engine/core/workers/topic_summary.py 迁入两套 prompt、JSON 提取、失败回退。
+plugins/model_backend/inference/topic_summary.py 迁入两套 prompt、JSON 提取、失败回退。
 提交前用 session.read 比对 session_id 实现取消（切会话 / 关页丢弃结果）。
 """
 from __future__ import annotations

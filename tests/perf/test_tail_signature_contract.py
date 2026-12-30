@@ -36,9 +36,9 @@ def test_stream_tail(qapp):
 
 
 def test_tool_signatures():
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.runtime_bridge.execution.call_history import CallHistory
 
-    signature = ModelExchange._compute_tool_call_signature
+    signature = CallHistory._compute_tool_call_signature
 
     def call(i, size):
         return {"function": {"name": "read", "arguments": '{"i":%d,"text":"%s"}' % (i, "中" * size)}}
@@ -89,13 +89,13 @@ def test_tail_cache_budget_and_syntax(qapp):
 def test_signature_compatibility_and_eviction():
     from hashlib import sha256
 
-    from plugins.conversation_engine.core.workers.model_exchange import (
-        ModelExchange,
+    from plugins.runtime_bridge.execution.call_history import (
+        CallHistory,
         _cached_tool_part,
         _normalize_json_whitespace,
     )
 
-    signature = ModelExchange._compute_tool_call_signature
+    signature = CallHistory._compute_tool_call_signature
     calls = []
     parts = []
     _cached_tool_part.cache_clear()

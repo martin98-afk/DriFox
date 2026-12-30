@@ -9,7 +9,7 @@ import pytest
 
 from plugins.qt_frontend import dependencies
 from plugins.qt_frontend.widgets import render_helpers as renderer
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture

@@ -306,8 +306,8 @@ def test_browser_mcp_discovery_and_tool_execution(browser, qtbot, monkeypatch):
     from types import SimpleNamespace
 
     from plugins.extension_host.managers.plugin_manager import PluginManager
-    from plugins.tool_runtime.toolkit import get_builtin_tools_schema
-    from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
+    from plugins.tool_backend.toolkit import get_builtin_tools_schema
+    from plugins.tool_backend.toolkit.mcp_tools import MCPClientManager
 
     card, _ = browser
     root = Path(__file__).resolve().parents[2] / "plugins/system-browser"

@@ -177,7 +177,7 @@ def test_fullscreen_survives_tab_switch(tm_window, add_chat, qtbot):
     tm_window.set_workbench_fullscreen(True)
     assert tm_window._splitter.sizes()[1] <= 1
 
-    from plugins.conversation_engine.core.conversation.activity import ActivityRow, ActivityState
+    from plugins.session_events.activity import ActivityRow, ActivityState
 
     tab = tm_window.workbench_panel._chat_tab
     assert "新对话" in tab.toolTip()

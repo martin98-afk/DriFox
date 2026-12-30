@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import events as ev
-from plugins.conversation_engine.core.conversation.activity import ActivityState
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.session_events import events as ev
+from plugins.session_events.activity import ActivityState
+from plugins.session_backend.core.conversation.backend import ChatBackend
+from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
 
 
 class _FakeEngine:
@@ -255,7 +255,7 @@ def test_set_current_session_tracks_ui_binding_without_creating_engines(qapp):
     backend.set_current_session(sb)
 
     assert backend._ui_session_id == "sess-b"
-    assert backend._chat_engine is None  # 未就绪（无 tool_executor）：等延迟批/发送兜底
+    assert backend._chat_engine is None  # 未就绪（无 tool_resources）：等延迟批/发送兜底
     assert engine_a.is_streaming  # 不停止切走会话的 run
     assert len(engines) == 1
 
@@ -314,7 +314,7 @@ def test_default_session_engine_factory_does_not_reenter_ensure_deferred():
     """默认引擎工厂兜底只补组件：重入 ensure_deferred_components 会递归并多建孤儿引擎。"""
     import inspect
 
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.backend import ChatBackend
 
     src = inspect.getsource(ChatBackend._default_session_engine_factory)
     assert "ensure_deferred_components()" not in src

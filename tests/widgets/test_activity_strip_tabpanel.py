@@ -6,7 +6,7 @@ set_active_index；本文件确保这些调用在真实控件上生效（不只�
 """
 from __future__ import annotations
 
-from plugins.conversation_engine.core.conversation.activity import ActivityRow, ActivityState
+from plugins.session_events.activity import ActivityRow, ActivityState
 from plugins.qt_frontend.widgets.activity_strip import ActivityStrip
 
 
@@ -49,7 +49,7 @@ def test_hover_payload_project_follows_activity_row(qapp, monkeypatch):
     """
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.core.conversation import service as service_mod
+    from plugins.session_backend.core.conversation import service as service_mod
     from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
@@ -80,7 +80,7 @@ def test_hover_payload_syncs_history_summary_and_worktree(qapp, monkeypatch, tmp
     """折叠侧栏悬停卡与展开历史列表共用摘要、触发时间和工作树口径。"""
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.core.conversation import service as service_mod
+    from plugins.session_backend.core.conversation import service as service_mod
     from plugins.qt_frontend import dependencies
     from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
@@ -110,7 +110,7 @@ def test_hover_payload_syncs_history_summary_and_worktree(qapp, monkeypatch, tmp
     fake_history = SimpleNamespace(peek_session_record=lambda sid: record if sid == "s1" else None)
     monkeypatch.setattr(dependencies, "shared_history", lambda: fake_history)
     monkeypatch.setattr(
-        "plugins.session_storage.utils.session_preview.format_relative_time",
+        "plugins.storage_backend.utils.session_preview.format_relative_time",
         lambda value: "3 周前" if value == "2026-12-20 03:00:00" else f"时间:{value}",
     )
 

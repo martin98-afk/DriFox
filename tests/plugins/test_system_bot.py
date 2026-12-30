@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from plugins.conversation_engine.contracts.stream_sink import StreamEvent
+from plugins.model_backend.contracts.stream_sink import StreamEvent
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
@@ -416,8 +416,8 @@ def test_schedule_and_template(bot, qtbot, monkeypatch):
 
 
 def test_openai_sse(bot, qtbot, monkeypatch, tmp_path):
-    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
-    from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+    from plugins.model_backend.registries.serializer_registry import SerializerRegistry
+    from plugins.model_backend.registries.transport_registry import TransportRegistry
 
     requests = []
     release = threading.Event()
@@ -451,7 +451,7 @@ def test_openai_sse(bot, qtbot, monkeypatch, tmp_path):
         (SerializerRegistry, "plugins.system-serializers.serializers.openai"),
     ):
         instance = reg()
-        importlib.import_module(mod).register(instance)
+        importlib.import_module(mod).register({"model.transport.register": instance.register, "model.serializer.register": instance.register})
         monkeypatch.setattr(reg, "get_instance", staticmethod(lambda i=instance: i))
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -1041,7 +1041,7 @@ def test_tool_permission_rechecked_during_approval(bot, qtbot, monkeypatch, tmp_
         tool_permission_policy=SimpleNamespace(value={}),
         tool_off_behavior=SimpleNamespace(value="deny"),
     )
-    monkeypatch.setattr(bot.api.hosttools, "base_settings", lambda: settings)
+    monkeypatch.setattr("plugins.tool_backend.execution.scoped.base_settings", lambda: settings)
     history = []
 
     def stream(config, messages, *rest):
@@ -1270,7 +1270,10 @@ def test_fetch_local_preview(bot, qtbot, monkeypatch, fmt):
         monkeypatch.setattr(bot.model, "stream", stream)
         monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
         monkeypatch.setenv("no_proxy", "")
-        entry = bot.api.hosttools.available("preview")["webfetch"][1]
+        from plugins.tool_backend.toolkit.registry import ToolRegistry
+
+        assert not hasattr(bot.api.hosttools.available("preview")["webfetch"][1], "impl")
+        entry = ToolRegistry.get_instance().get("webfetch")
         monkeypatch.setitem(entry.impl.__globals__, "_tinyfish_fetch", lambda *a: pytest.fail("本机链接不应提交给远端"))
         try:
             assert c.start(b, "查看本机预览")
@@ -2085,7 +2088,8 @@ def test_terminal_buttons_and_disabled_batch(bot, qtbot, monkeypatch, tmp_path):
 def test_terminal_policy_rechecked_for_each_command(bot, qtbot, monkeypatch, tmp_path):
     from types import SimpleNamespace
 
-    ht = bot.api.hosttools
+    from plugins.tool_backend.execution import scoped as ht
+
     c = bot.controller()
     b = c.current
     b.update(workDir=str(tmp_path), hostTools=["bash"])
@@ -2158,7 +2162,8 @@ def test_terminal_denial_survives_new_description_and_grant(bot, qtbot, monkeypa
 def test_read_grant_bounds(bot, tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    ht = bot.api.hosttools
+    from plugins.tool_backend.execution import scoped as ht
+
     settings = SimpleNamespace(tool_toggles=SimpleNamespace(value={}))
     monkeypatch.setattr(ht, "base_settings", lambda: settings)
     work = tmp_path / "work"

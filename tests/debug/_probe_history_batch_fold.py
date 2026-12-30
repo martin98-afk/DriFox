@@ -46,8 +46,8 @@ def spin(seconds: float) -> None:
 
 
 def pick_batches():
-    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
-    from plugins.session_storage.store.serde import deserialize
+    from plugins.session_backend.core.conversation.message_content import group_messages_for_display
+    from plugins.storage_backend.store.serde import deserialize
 
     con = sqlite3.connect(f"{DB.as_uri()}?mode=ro", uri=True)
     cur = con.cursor()

@@ -8,8 +8,8 @@ from collections import OrderedDict
 import pytest
 from PIL import Image
 
-from plugins.session_storage.store import session_repository as store
-from plugins.session_storage.utils import image_utils as images
+from plugins.storage_backend.store import session_repository as store
+from plugins.storage_backend.utils import image_utils as images
 
 
 @pytest.mark.perf

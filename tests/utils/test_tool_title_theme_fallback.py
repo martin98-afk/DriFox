@@ -6,6 +6,8 @@ TOOL_TITLE_SUBAGENT #9C27B0 在深色主题底上仅 2.2~3.3。系统主题 YAML
 tool_title 键，全部落在类默认值上。
 """
 
+from pathlib import Path
+
 import pytest
 
 from plugins.qt_frontend.utils import design_tokens
@@ -67,7 +69,11 @@ def test_switch_light_to_dark_restores_defaults(patch_refresh):
 
 def test_all_system_themes_meet_contrast_floor(monkeypatch):
     """系统主题逐个过一遍：浅色主题橙/青、深色主题紫都不低于 4.5:1。"""
-    theme_manager._ensure_loaded()
+    # 只读取随包主题，避免先前测试的临时插件目录和用户同名主题污染样本。
+    roots = [Path(__file__).resolve().parents[2] / "plugins/system-themes/themes"]
+    catalog = theme_manager._read_catalog(roots, force=True)
+    monkeypatch.setattr(theme_manager, "_themes", catalog.themes)
+    monkeypatch.setattr(theme_manager, "_themes_loaded", True)
 
     def _lum(hex_color):
         h = hex_color.lstrip("#")

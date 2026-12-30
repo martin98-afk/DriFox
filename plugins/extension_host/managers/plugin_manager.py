@@ -46,12 +46,13 @@ from collections.abc import Generator
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
 
 # 组件探测规则表（单一事实源在 kernel.KNOWN_COMPONENTS，此处只定义物理探测谓词）
 from drifox_zero.kernel import KNOWN_COMPONENTS, plugin_inactive
+from drifox_zero.loaders.registration import registrations
 from drifox_zero.loaders._source_file import read_entry_text, read_manifest_bytes as _manifest_bytes
 
 # 插件平台声明与 deps 统一加载（设计：docs/superpowers/specs/2026-08-27-plugin-platform-deps-design.md）
@@ -232,20 +233,11 @@ _COMPONENT_PROBES: Dict[str, Callable[[Path], bool]] = {
     "tools": lambda d: _has_tool_register(d / "tools"),
     "providers": lambda d: (d / "providers").exists() and any((d / "providers").glob("*.py")),
     "team_templates": lambda d: (d / "team_templates").exists() and any((d / "team_templates").glob("*.yaml")),
-    "model_adapters": lambda d: (d / "model_adapters").exists() and any((d / "model_adapters").glob("*.py")),
-    "loop_policies": lambda d: (d / "loop_policies").exists() and any((d / "loop_policies").glob("*.py")),
-    "hook_policies": lambda d: (d / "hook_policies").exists() and any((d / "hook_policies").glob("*.py")),
-    "storages": lambda d: (d / "storages").exists() and any((d / "storages").glob("*.py")),
-    "serializers": lambda d: (d / "serializers").exists() and any((d / "serializers").glob("*.py")),
-    "gateways": lambda d: (d / "gateways").exists() and any((d / "gateways").glob("*.py")),
-    "transports": lambda d: (d / "transports").exists() and any((d / "transports").glob("*.py")),
-    "stream_sinks": lambda d: (d / "stream_sinks").exists() and any((d / "stream_sinks").glob("*.py")),
-    "agent_runtimes": lambda d: any((d / "agent_runtimes").glob("*.py")),
-    "engines": lambda d: (d / "engines").exists() and any((d / "engines").glob("*.py")),
-    "context_tiers": lambda d: (d / "context_tiers").exists() and any((d / "context_tiers").glob("*.py")),
-    "budget_resolvers": lambda d: (
-        (d / "budget_resolvers").exists() and any((d / "budget_resolvers").glob("*.py"))
-    ),
+    **{
+        component: lambda d, key=component: any((d / key).glob("*.py"))
+        for component, (_, spec) in registrations().items()
+        if "registry" in spec
+    },
 }
 
 

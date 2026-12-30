@@ -49,7 +49,7 @@ def test_plugin_events():
 
 
 def test_json_output(monkeypatch):
-    from plugins.conversation_engine.core.context.view import ContextView
+    from plugins.context_pipeline.core.context.view import ContextView
 
     shape = import_module("plugins.system-context.context_tiers.tool_shape")
     tier = shape.ToolResultShapeTier()

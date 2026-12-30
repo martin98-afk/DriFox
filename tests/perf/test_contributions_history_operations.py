@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from plugins.extension_host.registries.contribution_registry import ContributionRegistry
-from plugins.session_storage.store.file_operation_repository import FileOperationRepository
+from plugins.storage_backend.store.file_operation_repository import FileOperationRepository
 from tests.widgets.test_history_pinned_split import _load_module
 
 pytestmark = pytest.mark.perf

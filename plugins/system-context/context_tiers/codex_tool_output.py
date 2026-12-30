@@ -21,7 +21,7 @@ from drifox_zero.sdk import (
     use,
 )
 
-tool_result_persister = use("service.tool_runtime:tool_result_persister")
+tool_result_persister = use("service.tool_service:tool_result_persister")
 
 
 _DEFAULT_TOOL_TOKENS = 10_000
@@ -226,4 +226,4 @@ class CodexToolOutputTier:
 
 
 def register(registry):
-    registry.register(CodexToolOutputTier())
+    registry["context.tier.register"](CodexToolOutputTier())

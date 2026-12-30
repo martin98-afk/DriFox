@@ -37,8 +37,8 @@ assert ensure_deps_on_path(plugin)
 assert "httpx" in sys.modules
 assert not Path(sys.modules["httpx"].__file__).is_relative_to(plugin)
 assert "openai" not in sys.modules
-from plugins.tool_runtime.toolkit.mcp_tools import discover_and_merge
-import plugins.tool_runtime.toolkit.mcp_tools as tools
+from plugins.tool_backend.toolkit.mcp_tools import discover_and_merge
+import plugins.tool_backend.toolkit.mcp_tools as tools
 
 assert callable(discover_and_merge)
 assert not hasattr(tools, "__path__")
@@ -47,7 +47,7 @@ assert "mcp" not in sys.modules
 from importlib.util import find_spec
 
 if find_spec("mcp") is not None:
-    from plugins.tool_runtime.toolkit.mcp_tools import ClientSession
+    from plugins.tool_backend.toolkit.mcp_tools import ClientSession
     from mcp.client.session import ClientSession as Session
 
     assert ClientSession is Session
@@ -64,9 +64,9 @@ def test_plugin_imports_warm_mcp_only_for_loadable_external_plugins(monkeypatch,
     from plugins.extension_host.managers import plugin_manager as pm
 
     ready, start = MagicMock(), MagicMock()
-    monkeypatch.setattr("plugins.tool_runtime.runtime.mcp_sdk_bootstrap.mark_deps_ready", ready)
-    monkeypatch.setattr("plugins.tool_runtime.runtime.mcp_sdk_bootstrap.mcp_sdk_available", lambda: True)
-    monkeypatch.setattr("plugins.tool_runtime.runtime.mcp_sdk_bootstrap.start_warmup", start)
+    monkeypatch.setattr("plugins.tool_backend.runtime.mcp_sdk_bootstrap.mark_deps_ready", ready)
+    monkeypatch.setattr("plugins.tool_backend.runtime.mcp_sdk_bootstrap.mcp_sdk_available", lambda: True)
+    monkeypatch.setattr("plugins.tool_backend.runtime.mcp_sdk_bootstrap.start_warmup", start)
     manager = pm.PluginManager()
     manager._plugins = {
         "builtin": pm.PluginInfo("builtin", {}, tmp_path, plugin_type="system"),

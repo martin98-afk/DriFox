@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-import plugins.tool_runtime.toolkit.sandbox as sandbox_mod
-from plugins.tool_runtime.toolkit.sandbox import (
+import plugins.tool_backend.toolkit.sandbox as sandbox_mod
+from plugins.tool_backend.toolkit.sandbox import (
     SandboxConfig,
     _seatbelt_profile_text,
     restricted_level,
@@ -30,7 +30,7 @@ def test_default_config_has_os_sandbox():
 
 
 def test_unavailable_backend_never_starts_shell(os_sb_enabled, monkeypatch, tmp_path):
-    from plugins.tool_runtime.toolkit.command_safety import run_with_shell
+    from plugins.tool_backend.toolkit.command_safety import run_with_shell
 
     monkeypatch.setattr(sandbox_mod.sys, "platform", "darwin")
     monkeypatch.setattr(sandbox_mod, "sandbox_backend", lambda: None)
@@ -90,7 +90,7 @@ def os_sb_enabled(monkeypatch):
 def _run(command: str, cwd: Path, shell: bool = False):
     import subprocess
 
-    from plugins.tool_runtime.toolkit.command_safety import run_safe, run_with_shell
+    from plugins.tool_backend.toolkit.command_safety import run_safe, run_with_shell
 
     fn = run_with_shell if shell else run_safe
     proc = fn(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=str(cwd))

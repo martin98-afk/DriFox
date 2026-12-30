@@ -100,4 +100,4 @@ class ToolNormalizeTier:
 
 def register(registry):
     """系统插件注册入口 — 被 runtime_component_loader.scan_roots 调用。"""
-    registry.register(ToolNormalizeTier())
+    registry["context.tier.register"](ToolNormalizeTier())

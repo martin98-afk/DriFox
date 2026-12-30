@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 
 @pytest.fixture
 def page(qtbot, monkeypatch):
     monkeypatch.setattr(
-        "plugins.conversation_engine.core.modelmeta.model_capabilities.resolve_capabilities_for_model",
+        "plugins.model_backend.core.modelmeta.model_capabilities.resolve_capabilities_for_model",
         lambda *args: {"supports_vision": True},
     )
     monkeypatch.setattr(Animations, "motion_enabled", lambda: False)

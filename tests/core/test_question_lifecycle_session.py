@@ -7,10 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import events as ev
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
-from plugins.conversation_engine.core.conversation.service import ConversationService
+from plugins.session_events import events as ev
+from plugins.session_backend.core.conversation.backend import ChatBackend
+from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.session_backend.core.conversation.service import ConversationService
 
 
 class _FakeEngine:

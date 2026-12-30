@@ -7,7 +7,7 @@ import pytest
 from PyQt5.QtCore import QEventLoop, QTimer
 
 from plugins.extension_host.loaders import runtime_component_loader as runtime
-from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -19,7 +19,7 @@ def test_runtime_one_user_policy(plugin_reload_host, monkeypatch):
     registry = LoopPolicyRegistry()
     loader = runtime.RuntimeComponentLoader("loop_policies", registry)
     watcher = runtime._RuntimeWatcher(loader, "loop_policies")
-    monkeypatch.setattr(runtime, "ensure_loop_policy_watcher", lambda: watcher)
+    monkeypatch.setattr(runtime, "ensure_runtime_watcher", lambda component: watcher)
 
     def plugin(root, name, key):
         directory = root / name

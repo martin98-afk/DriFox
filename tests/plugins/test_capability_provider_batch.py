@@ -92,7 +92,7 @@ def test_unrelated_changes_and_no_ops_do_not_rebuild_effects(reg):
 
 
 def test_bootstrap_publishes_all_or_none_and_allows_reentrant_setup(monkeypatch, reg):
-    from plugins.conversation_engine.capabilities import tool_core
+    from plugins.session_service.capabilities import tool_core
 
     monkeypatch.setattr(CapabilityRegistry, "_instance", reg)
     monkeypatch.setattr(bootstrap, "_READY", {"ui": False, "tool": False})

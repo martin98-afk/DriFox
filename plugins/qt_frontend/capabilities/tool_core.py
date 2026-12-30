@@ -6,7 +6,7 @@ from typing import Any
 
 
 def _artifacts_show(host: Any):
-    """tool surface 的成果推送：host 是 ToolExecutor，无窗口引用。
+    """tool surface 的成果推送：host 是 ToolResources，无窗口引用。
 
     经 UIPluginRegistry 解析活跃 MainWidget 后复用 ui_core 同名实现；
     取不到窗口返回恒 0 的空实现（后台工具无窗口是正常状态，非错误）。

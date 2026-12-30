@@ -2,7 +2,7 @@
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import message_merge as merge
+from plugins.session_backend.core.conversation import message_merge as merge
 
 
 def test_merge_keeps_duplicate_order_and_skips_tool_payloads(monkeypatch):

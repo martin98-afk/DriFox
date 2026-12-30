@@ -100,7 +100,7 @@ def paired(rows):
 
 def loop_cost(drivers, count):
     from threading import Event
-    from plugins.conversation_engine.contracts.agent_runtime import RuntimeServices
+    from plugins.runtime_service.contracts.agent_runtime import RuntimeServices
 
     result = {}
     for rounds in (1, 6, 33):
@@ -161,7 +161,7 @@ def compare(base, repeats, long_steps, faults):
     from PyQt5.QtWidgets import QApplication
 
     from plugins.cli.cli_oneshot import run_oneshot
-    from plugins.conversation_engine.registries.agent_runtime_registry import AgentRuntimeRegistry, runtime_options
+    from plugins.runtime_service.registries.agent_runtime_registry import AgentRuntimeRegistry, runtime_options
     from plugins.foundation.infra import dispatch
     from plugins.foundation.utils.config import Settings
 

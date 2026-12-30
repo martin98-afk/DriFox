@@ -26,9 +26,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import plugins.tool_runtime.toolkit as tools_mod
-from plugins.tool_runtime.toolkit import compact_tool_schemas, get_builtin_tools_schema
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+import plugins.tool_backend.toolkit as tools_mod
+from plugins.tool_backend.toolkit import compact_tool_schemas, get_builtin_tools_schema
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture(autouse=True)
@@ -161,7 +161,7 @@ class TestTeamOnlyFilter:
 
     def _make_agent_manager(self, monkeypatch):
         """构造最小 AgentManager（__new__ 绕过）+ 注入 fake agent"""
-        from plugins.conversation_engine.core.conversation.agent import AgentManager
+        from plugins.session_backend.core.conversation.agent import AgentManager
 
         am = AgentManager.__new__(AgentManager)
         am._agents = {}
@@ -213,7 +213,7 @@ class TestAgentDimensionIsolation:
     @pytest.fixture(autouse=True)
     def _load_system_plugins(self):
         """此组用例显式加载系统工具以取得真实的 subagent 描述"""
-        from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+        from plugins.tool_backend.loaders.plugin_tool_loader import load_plugin_tools
 
         load_plugin_tools()
         yield
@@ -227,7 +227,7 @@ class TestAgentDimensionIsolation:
 
     def test_agent_dimension_isolated(self):
         """A（有子智能体）与 B（无）交替调用 → 各自稳定，且缓存按 agent 归属重建"""
-        import plugins.tool_runtime.toolkit as at
+        import plugins.tool_backend.toolkit as at
 
         am_a = self._FakeAgentManager(["agent-alpha"])
         am_b = self._FakeAgentManager([])  # 无子智能体

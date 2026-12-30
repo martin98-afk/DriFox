@@ -2,8 +2,8 @@
 
 import pytest
 
-from plugins.conversation_engine.core.modelmeta import model_capabilities as caps
-from plugins.conversation_engine.core.modelmeta import models_dev_sync
+from plugins.model_backend.core.modelmeta import model_capabilities as caps
+from plugins.model_backend.core.modelmeta import models_dev_sync
 
 
 def test_partition_alias_precedence_and_refresh(monkeypatch):
@@ -34,9 +34,9 @@ def test_partition_alias_precedence_and_refresh(monkeypatch):
 def test_provider_def_and_override_reads_expire_after_display(monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.conversation_engine import dependencies
-    from plugins.conversation_engine.core.modelmeta.model_declarations import override_key
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend import dependencies
+    from plugins.model_backend.core.modelmeta.model_declarations import override_key
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     calls = []
     values = {"网关": SimpleNamespace(model_capabilities={"demo": {"context_limit": 4096}})}

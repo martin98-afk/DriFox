@@ -6,14 +6,14 @@ from dataclasses import replace
 import pytest
 
 from drifox_zero import turns
-from plugins.conversation_engine.core.conversation import events as ev
-from plugins.conversation_engine.core.conversation.service import ConversationService
+from plugins.session_events import events as ev
+from plugins.session_backend.core.conversation.service import ConversationService
 from plugins.extension_host.managers.plugin_manager import (
     _assert_writable_plugin_target,
     _resolve_system_plugin_dir,
     _standalone_ui,
 )
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 
@@ -154,7 +154,7 @@ def test_live_stream_shared_commit_and_rollback(monkeypatch):
 
     from drifox_zero import live
     from drifox_zero.loaders.live_source import ReloadTransaction
-    from plugins.conversation_engine.core.conversation.runtime import SessionStream
+    from plugins.session_backend.core.conversation.runtime import SessionStream
 
     monkeypatch.setattr(live, "_handles", WeakSet())
     service = ConversationService(dispatcher=lambda *_: None)
@@ -199,7 +199,7 @@ def test_stream_writer_waits_for_failed_publication(monkeypatch):
 
     from drifox_zero import live
     from drifox_zero.loaders.live_source import ReloadTransaction
-    from plugins.conversation_engine.core.conversation.runtime import SessionStream
+    from plugins.session_backend.core.conversation.runtime import SessionStream
 
     class Updated(SessionStream):
         LIVE_SCHEMA = 2
@@ -225,8 +225,8 @@ def test_stream_writer_waits_for_failed_publication(monkeypatch):
 
 
 def test_provider_and_agent_versions_respect_revocation(monkeypatch):
-    from plugins.conversation_engine.core.conversation.agent import AgentManager
-    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.session_backend.core.conversation.agent import AgentManager
+    from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
     monkeypatch.setattr(AgentManager, "_load_agents", lambda _: None)
     agents = AgentManager()

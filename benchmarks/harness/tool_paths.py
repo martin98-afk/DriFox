@@ -7,8 +7,8 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
-from plugins.tool_runtime.toolkit import compact_tool_schemas
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit import compact_tool_schemas
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol
 
 

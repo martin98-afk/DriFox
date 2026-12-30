@@ -4,7 +4,9 @@
     "dark": "icon_dark.svg"
   },
   "name": "fox-runtime",
-  "display_name": {"zh": "Fox Runtime"},
+  "display_name": {
+    "zh": "Fox Runtime"
+  },
   "description": "用 Fox AgentEngine 驱动主对话、团队成员与原生子代理，向插件提供只读运行记录和 Hook 订阅。",
   "version": "0.5.0",
   "capabilities": [
@@ -19,9 +21,13 @@
     "service.fox-runtime:evidence",
     "service.fox-runtime:strategy",
     "service.fox-runtime:hooks",
-    "service.fox-runtime:subscribe"
+    "service.fox-runtime:subscribe",
+    "runtime.register"
   ],
   "type": "system",
   "api_version": 2,
-  "components": {"agent_runtimes": true, "services": true}
+  "components": {
+    "agent_runtimes": true,
+    "services": true
+  }
 }

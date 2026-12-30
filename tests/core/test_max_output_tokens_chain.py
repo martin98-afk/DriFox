@@ -9,7 +9,7 @@
    200000（窗口）会被真的当输出上限发出去。
 
 修法：
-- `_cap_max_output_tokens`（model_exchange / subagent_worker 同源同改）前置 L0 caps 层：
+- `_cap_max_output_tokens`（主会话和子任务共用模型服务）前置 L0 caps 层：
   命中 → `min(用户值, caps 上限)`；用户未设（<=0）→ caps 上限。
 - 绝对上限兜底改为 `profile.absolute_limit or ABSOLUTE_FALLBACK_CEILING`（65536），
   只在插件与 family 两链都缺失时生效。
@@ -29,7 +29,7 @@ from unittest.mock import patch
 import pytest
 
 from plugins.foundation.constants import PARAM_SCHEMA
-from plugins.conversation_engine.core.modelmeta import model_capabilities as mc
+from plugins.model_backend.core.modelmeta import model_capabilities as mc
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -40,8 +40,8 @@ from plugins.conversation_engine.core.modelmeta import model_capabilities as mc
 class TestN1CapsNotTruncated:
     def test_caps_524288_not_capped_by_fallback_ceiling(self):
         """caps=524288（space-bunny 真实值）→ 不被 65536 兜底截断"""
-        with patch("plugins.conversation_engine.core.workers.model_exchange.get_caps_max_output_tokens", return_value=524288):
-            from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        with patch("plugins.model_backend.inference.model_exchange.get_caps_max_output_tokens", return_value=524288):
+            from plugins.model_backend.inference.model_exchange import ModelExchange
 
             worker = ModelExchange.__new__(ModelExchange)
             worker.llm_config = {"provider_name": "某服务商", "模型名称": "space-bunny"}
@@ -57,8 +57,8 @@ class TestN1CapsNotTruncated:
 
     def test_caps_512000_minimax_m3(self):
         """MiniMax-M3 512000：折损修复的典型（原被 65536 覆盖）"""
-        with patch("plugins.conversation_engine.core.workers.model_exchange.get_caps_max_output_tokens", return_value=512000):
-            from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        with patch("plugins.model_backend.inference.model_exchange.get_caps_max_output_tokens", return_value=512000):
+            from plugins.model_backend.inference.model_exchange import ModelExchange
 
             worker = ModelExchange.__new__(ModelExchange)
             worker.llm_config = {"provider_name": "MiniMax", "模型名称": "MiniMax-M3"}
@@ -73,63 +73,53 @@ class TestN1CapsNotTruncated:
 class TestN2AbsoluteLimitFallback:
     def test_fallback_ceiling_when_no_caps_and_no_declaration(self):
         """caps 未命中 + family 无 absolute_limit → 兜底 65536"""
-        with patch("plugins.conversation_engine.core.workers.model_exchange.get_caps_max_output_tokens", return_value=None):
-            from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        with patch("plugins.model_backend.inference.model_exchange.get_caps_max_output_tokens", return_value=None):
+            from plugins.model_backend.inference.model_exchange import ModelExchange
 
             worker = ModelExchange.__new__(ModelExchange)
             worker.llm_config = {"provider_name": "无声明服务商", "模型名称": "m"}
-            with patch("plugins.conversation_engine.core.workers.model_exchange.get_provider_profile", return_value={"family": "custom"}):
+            with patch("plugins.model_backend.inference.model_exchange.get_provider_profile", return_value={"family": "custom"}):
                 assert worker._cap_max_output_tokens("m", 99999999) == mc.ABSOLUTE_FALLBACK_CEILING
 
     def test_plugin_absolute_limit_takes_precedence(self):
         """插件声明 absolute_limit=200000 → 优先于兜底 65536"""
-        with patch("plugins.conversation_engine.core.workers.model_exchange.get_caps_max_output_tokens", return_value=None):
-            from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        with patch("plugins.model_backend.inference.model_exchange.get_caps_max_output_tokens", return_value=None):
+            from plugins.model_backend.inference.model_exchange import ModelExchange
 
             worker = ModelExchange.__new__(ModelExchange)
             worker.llm_config = {"provider_name": "插件服务商", "模型名称": "m"}
             with patch(
-                "plugins.conversation_engine.core.workers.model_exchange.get_provider_profile",
+                "plugins.model_backend.inference.model_exchange.get_provider_profile",
                 return_value={"family": "custom", "absolute_limit": 200000},
             ):
                 assert worker._cap_max_output_tokens("m", 99999999) == 200000
 
     def test_zero_absolute_limit_falls_back_to_ceiling(self):
         """插件 absolute_limit=0（非法/缺省）→ `or` 语义落到兜底常量"""
-        with patch("plugins.conversation_engine.core.workers.model_exchange.get_caps_max_output_tokens", return_value=None):
-            from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        with patch("plugins.model_backend.inference.model_exchange.get_caps_max_output_tokens", return_value=None):
+            from plugins.model_backend.inference.model_exchange import ModelExchange
 
             worker = ModelExchange.__new__(ModelExchange)
             worker.llm_config = {"provider_name": "X", "模型名称": "m"}
             with patch(
-                "plugins.conversation_engine.core.workers.model_exchange.get_provider_profile",
+                "plugins.model_backend.inference.model_exchange.get_provider_profile",
                 return_value={"family": "custom", "absolute_limit": 0},
             ):
                 assert worker._cap_max_output_tokens("m", 99999999) == mc.ABSOLUTE_FALLBACK_CEILING
 
-    def test_subagent_worker_same_behavior(self):
-        """⚠ 同源同改：subagent_worker 的 caps 层与兜底语义必须与 model_exchange 一致
+    def test_tool_request_same_behavior(self):
+        from plugins.model_backend.inference.tool_request import ToolRequest
 
-        两处是复制粘贴实现，漏改一处 = 主对话与子智能体输出上限分叉。
-        """
-        with patch("plugins.conversation_engine.core.workers.subagent_worker.get_caps_max_output_tokens", return_value=524288):
-            from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
-
-            worker = SubAgentExecutor.__new__(SubAgentExecutor)
-            worker.llm_config = {"provider_name": "P", "模型名称": "m"}
-            assert worker._cap_max_output_tokens("m", 0, None) == 524288
-            assert worker._cap_max_output_tokens("m", 999999, None) == 524288
-
-        with patch("plugins.conversation_engine.core.workers.subagent_worker.get_caps_max_output_tokens", return_value=None):
-            from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
-
-            worker = SubAgentExecutor.__new__(SubAgentExecutor)
-            worker.llm_config = {"provider_name": "P", "模型名称": "m"}
-            with patch(
-                "plugins.conversation_engine.core.workers.subagent_worker.get_provider_profile",
-                return_value={"family": "custom"},
-            ):
-                assert worker._cap_max_output_tokens("m", 99999999, None) == mc.ABSOLUTE_FALLBACK_CEILING
+        channel = ToolRequest()
+        channel.config = {"provider_name": "P", "模型名称": "m"}
+        with patch("plugins.model_backend.inference.model_exchange.get_caps_max_output_tokens", return_value=524288):
+            assert channel._cap("m", 0) == 524288
+            assert channel._cap("m", 999999) == 524288
+        with (
+            patch("plugins.model_backend.inference.model_exchange.get_caps_max_output_tokens", return_value=None),
+            patch("plugins.model_backend.inference.model_exchange.get_provider_profile", return_value={"family": "custom"}),
+        ):
+            assert channel._cap("m", 99999999) == mc.ABSOLUTE_FALLBACK_CEILING
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -160,8 +150,8 @@ class TestN3ResolveChain:
 
     def test_context_budget_gets_caps_value(self):
         """N3：resolve_context_budget 经 resolve 链拿到 caps 值（预留随之变化）"""
-        from plugins.conversation_engine.core.context import budget
-        from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+        from plugins.context_pipeline.core.context import budget
+        from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
 
         policy = ContextPolicyRegistry.get_instance()
         config = {"模型名称": "space-bunny", "最大Token": 1000000}
@@ -177,8 +167,8 @@ class TestN3ResolveChain:
     def test_active_projection_plugin_supplies_the_budget(self):
         from importlib import import_module
 
-        from plugins.conversation_engine.core.context.budget import resolve_context_budget
-        from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+        from plugins.context_pipeline.core.context.budget import resolve_context_budget
+        from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
 
         plugin = import_module("plugins.system-context.budget_resolvers.codex")
         resolver = plugin.CodexBudgetResolver()
@@ -200,36 +190,22 @@ class TestN3ResolveChain:
 
 class TestN4NewKeyLocks:
     def test_schema_api_param_is_max_tokens(self):
-        """锁一：schema 里「最大输出」的 api_param 必须为 max_tokens
-
-        发送链（subagent 通配分支 :1024）按 api_param 收集请求参数——若该值写错，
-        新键会静默失效（参数根本不进 req_kwargs）。
-        """
         meta = PARAM_SCHEMA.get("最大输出")
         assert meta is not None, "「最大输出」必须存在于 PARAM_SCHEMA"
         assert meta.get("api_param") == "max_tokens", "api_param 必须是 max_tokens（发送链识别依据）"
         assert meta.get("order") == 101, "order 应紧邻「最大Token」(100)"
 
-    def test_subagent_wildcard_path_collects_new_key(self):
-        """锁二：subagent 通配分支按 api_param 收集 → 「最大输出」进 req_kwargs 并被钳制"""
-        from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+    def test_tool_request_caps_new_key(self):
+        from importlib import import_module
 
-        collected = {}
-        # 复刻 :1012-1027 的收集逻辑（api_param 命中 max_tokens → 进 req_kwargs）
-        for cn_key, value in {"最大输出": 999999}.items():
-            meta = PARAM_SCHEMA.get(cn_key, {})
-            en_key = meta.get("api_param")
-            assert en_key == "max_tokens", "通配分支依赖 api_param"
-            if en_key in ["temperature", "max_tokens", "top_p"]:
-                collected[en_key] = value
+        from plugins.model_backend.inference.tool_request import ToolRequest
 
-        assert "max_tokens" in collected, "新键必须走通配分支进 req_kwargs"
-
-        with patch("plugins.conversation_engine.core.workers.subagent_worker.get_caps_max_output_tokens", return_value=524288):
-            worker = SubAgentExecutor.__new__(SubAgentExecutor)
-            worker.llm_config = {"provider_name": "P", "模型名称": "m"}
-            capped = worker._cap_max_output_tokens("m", collected["max_tokens"], None)
-            assert capped == 524288, "经 :1027 钳制后应为 caps 上限"
+        transport = import_module("plugins.system-transports.transports.openai_chat").OpenAIChatTransport()
+        channel = ToolRequest()
+        channel.config = {"provider_name": "P", "模型名称": "m", "最大输出": 999999}
+        with patch("plugins.model_backend.inference.model_exchange.get_caps_max_output_tokens", return_value=524288):
+            params = transport.build_request_kwargs(channel.config, cap_max_tokens=channel._cap)
+            assert params["extra_body"]["max_tokens"] == 524288
 
     def test_missing_api_param_new_key_silently_drops(self):
         """锁三（负例）：新键若不带 api_param → 通配分支静默丢弃（这正是必须写测试的原因）"""
@@ -262,67 +238,28 @@ class TestN4NewKeyLocks:
 
 
 class TestAliasCollisionGuard:
-    """别名收尾：四个键共享 api_param="max_tokens" 时只让「最大输出」胜出
+    """直接检查子代理共用的真实传输器，不复制参数过滤算法。"""
 
-    通配分支按 dict 迭代序赋值 → 后迭代者覆盖先者。窗口键（最大Token / 上下文长度）
-    若参与，会把输出值顶掉（用户填了「最大输出」却不生效）。
-    """
+    @staticmethod
+    def body(config):
+        from importlib import import_module
+
+        transport = import_module("plugins.system-transports.transports.openai_chat").OpenAIChatTransport()
+        params = transport.build_request_kwargs({"模型名称": "local", **config})
+        return {**params["extra_body"], **params["top_level"]}
 
     def test_window_keys_excluded_from_wildcard(self):
-        """复刻通配分支收集逻辑：窗口键被跳过，「最大输出」进 req_kwargs"""
-        from plugins.conversation_engine.core.workers.subagent_worker import _CONTEXT_WINDOW_ONLY_KEYS
-
-        # 两键同填（窗口值在字典序上更靠后，未修时它会覆盖输出值）
-        config = {"最大输出": 8192, "最大Token": 200000, "上下文长度": 200000}
-        req_kwargs = {}
-        for cn_key, value in config.items():
-            meta = PARAM_SCHEMA.get(cn_key, {})
-            en_key = meta.get("api_param")
-            if not en_key:
-                continue
-            if cn_key in _CONTEXT_WINDOW_ONLY_KEYS:
-                continue
-            if en_key in ["temperature", "max_tokens", "top_p"]:
-                req_kwargs[en_key] = value
-
-        assert req_kwargs["max_tokens"] == 8192, f"应取「最大输出」，实际 {req_kwargs['max_tokens']}"
+        config = {"最大输出": 8192, "最大Token": 200000, "上下文长度": 200000, "max_new_tokens": 1024}
+        assert self.body(config)["max_tokens"] == 8192
+        assert self.body(dict(reversed(config.items())))["max_tokens"] == 8192
 
     def test_only_window_keys_filled_sends_nothing(self):
-        """只填了窗口键 → 不发 max_tokens（不再被当输出上限）"""
-        from plugins.conversation_engine.core.workers.subagent_worker import _CONTEXT_WINDOW_ONLY_KEYS
-
-        config = {"最大Token": 200000}
-        req_kwargs = {}
-        for cn_key, value in config.items():
-            meta = PARAM_SCHEMA.get(cn_key, {})
-            en_key = meta.get("api_param")
-            if not en_key or cn_key in _CONTEXT_WINDOW_ONLY_KEYS:
-                continue
-            if en_key in ["temperature", "max_tokens", "top_p"]:
-                req_kwargs[en_key] = value
-
-        assert "max_tokens" not in req_kwargs, "窗口值不得被当输出上限发出"
+        assert "max_tokens" not in self.body({"最大Token": 200000, "上下文长度": 200000})
 
     def test_max_new_tokens_still_allowed(self):
-        """英文同义键 max_new_tokens 仍进 max_tokens（不在跳过名单）"""
-        from plugins.conversation_engine.core.workers.subagent_worker import _CONTEXT_WINDOW_ONLY_KEYS
-
-        assert "max_new_tokens" not in _CONTEXT_WINDOW_ONLY_KEYS
-        config = {"max_new_tokens": 4096}
-        req_kwargs = {}
-        for cn_key, value in config.items():
-            meta = PARAM_SCHEMA.get(cn_key, {})
-            en_key = meta.get("api_param")
-            if not en_key or cn_key in _CONTEXT_WINDOW_ONLY_KEYS:
-                continue
-            if en_key in ["temperature", "max_tokens", "top_p"]:
-                req_kwargs[en_key] = value
-        assert req_kwargs["max_tokens"] == 4096
+        assert self.body({"max_new_tokens": 4096})["max_tokens"] == 4096
 
     def test_skip_list_definition_matches_schema(self):
-        """跳过名单的两个键在 schema 里确实共享 max_tokens（防名单写错键名）"""
-        from plugins.conversation_engine.core.workers.subagent_worker import _CONTEXT_WINDOW_ONLY_KEYS
-
-        assert _CONTEXT_WINDOW_ONLY_KEYS == frozenset({"最大Token", "上下文长度"})
-        for key in _CONTEXT_WINDOW_ONLY_KEYS:
-            assert PARAM_SCHEMA.get(key, {}).get("api_param") == "max_tokens", f"{key} 应共享 max_tokens"
+        for key in ("最大Token", "上下文长度"):
+            assert PARAM_SCHEMA[key]["api_param"] == "max_tokens"
+            assert "max_tokens" not in self.body({key: 12345})

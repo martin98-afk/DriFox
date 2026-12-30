@@ -1,6 +1,6 @@
 """会话流的内存收敛与跨代码代快照。"""
 
-from plugins.conversation_engine.core.conversation.runtime import SessionStream
+from plugins.session_backend.core.conversation.runtime import SessionStream
 
 
 def test_stream_boundary_handoff_and_reuse():

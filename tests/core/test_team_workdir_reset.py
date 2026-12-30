@@ -130,7 +130,7 @@ class TestTeamWorkdirResetOnLoad:
             return d
 
         with (
-            patch("plugins.tool_runtime.team.template_manager.TemplateManager", fake_tm),
+            patch("plugins.tool_backend.team.template_manager.TemplateManager", fake_tm),
             patch("plugins.qt_frontend.widgets.common_dialogs.ConfirmDialog", fake_confirm),
         ):
             win.backend = SimpleNamespace(agent_manager=Mock(list_agents=Mock(return_value=[])))

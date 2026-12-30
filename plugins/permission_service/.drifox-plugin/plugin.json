@@ -1,0 +1,66 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "permission_service",
+  "display_name": {
+    "zh": "权限与审批管理"
+  },
+  "description": "权限判断、审批请求与回答",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [],
+  "system_services": {
+    "turn_bound": true,
+    "uses": [
+      "permission.rules",
+      "permission.approval_api",
+      "permission.approval_review",
+      "permission.broker_api",
+      "permission.ui_session_interaction",
+      "permission.session_interaction_api"
+    ],
+    "provides": {
+      "session.interaction": {
+        "level": "high",
+        "summary": "按客户端、会话、轮次和调用读取或回应待处理的提问与人工审批",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ],
+        "contract": {
+          "version": 1,
+          "signature": "(action, *, window_id, session_id, request_id='', call_id='', decision='', text='')",
+          "actions": [
+            "pending",
+            "respond"
+          ],
+          "example": "pool['session.interaction']('pending', window_id=scope, session_id=sid)"
+        }
+      },
+      "permission.implementation.register": {
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      }
+    },
+    "registration_port": "permission.implementation.register"
+  },
+  "reload_paths": {
+    "bindings.py": [
+      "services"
+    ]
+  }
+}

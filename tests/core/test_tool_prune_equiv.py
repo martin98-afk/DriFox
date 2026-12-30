@@ -14,7 +14,7 @@ import hashlib
 
 import pytest
 
-from plugins.conversation_engine.core.context.tool_prune import (
+from plugins.context_pipeline.core.context.tool_prune import (
     TOOL_RESULT_HEAD_KEEP,
     TOOL_RESULT_TAIL_KEEP,
     _is_line_indexed_result,
@@ -64,7 +64,7 @@ def _ref_prune(content: str, max_len: int, head_keep: int, tail_keep: int) -> st
         return content
     # 产品侧另有 PRUNE_SKIP_TOOLS / llm_config 分支；本组语料 tool_name 为空
     # 且显式传 max_len，故此处等价。
-    from plugins.conversation_engine.core.context.tool_prune import (
+    from plugins.context_pipeline.core.context.tool_prune import (
         _prune_generic,
         _prune_line_indexed,
         _prune_read_result,

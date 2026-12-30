@@ -26,7 +26,7 @@ from .store import next_due
 from .store import now as _now
 from .store import uid as _id
 
-mcp_clients = use("service.tool_runtime:mcp_clients")
+mcp_clients = use("service.tool_service:mcp_clients")
 
 PLUGIN_NAME = "system-bot"
 

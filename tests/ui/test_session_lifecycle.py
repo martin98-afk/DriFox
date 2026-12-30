@@ -45,7 +45,7 @@ def test_session_lifecycle(flow, mode, monkeypatch):
     if mode in ("close", "dismiss"):
         mw._enqueue_pending_message("queued-A", [], None, None)
     if mode == "stash":
-        from plugins.conversation_engine.core.conversation.backend import _put_hook_message
+        from plugins.session_backend.core.conversation.backend import _put_hook_message
 
         _put_hook_message(
             be._hook_message_queue,
@@ -155,7 +155,7 @@ def test_session_lifecycle(flow, mode, monkeypatch):
                     "临时文本已进入普通历史",
                 )
         if mode == "handoff":
-            from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
+            from plugins.session_backend.core.conversation.action_queue import get_action_queue
 
             q = get_action_queue()
             wid = mw._window_id
@@ -189,9 +189,9 @@ def test_session_lifecycle(flow, mode, monkeypatch):
 
 def test_handoff_tool_targets_only_created_session(flow, monkeypatch, tmp_path):
     from types import SimpleNamespace
-    from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
-    from plugins.tool_runtime.execution.execution_context import activate_tool_context, reset_tool_context
-    from plugins.conversation_engine.capabilities import tool_core
+    from plugins.session_backend.core.conversation.action_queue import get_action_queue
+    from plugins.tool_backend.execution.execution_context import activate_tool_context, reset_tool_context
+    from plugins.session_service.capabilities import tool_core
     from tests.plugins.test_handoff_plugin_hooks import _load_hook
     from tests.plugins.test_handoff_plugin_tool import _load_tool
     from tests.ui.test_unified_session_flow import _seed_session
@@ -224,7 +224,7 @@ def test_handoff_tool_targets_only_created_session(flow, monkeypatch, tmp_path):
     submit = providers["session.handoff"](host)
     ctx = {
         "session_id": a,
-        "tool_executor": host,
+        "tool_resources": host,
         "workdir": str(tmp_path),
         "capabilities": {"session.handoff": submit, "session.read": lambda: {"name": "title"}},
     }

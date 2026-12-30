@@ -14,8 +14,8 @@ from drifox_zero.loaders import live_source
 from plugins.extension_host.loaders import source_preflight
 from tools.eol_guard import write_text_keep_eol as write
 
-ENGINE = "conversation_engine"
-COMMAND = "service.conversation_engine:session_command"
+ENGINE = "session_service"
+COMMAND = "service.session_service:session_command"
 BACKGROUND = "session.background"
 
 
@@ -49,7 +49,7 @@ def system_entry(tmp_path, monkeypatch):
     [
         ('        services.provide("session_command", _command)', COMMAND),
         ('        services.register("session.background", background_session)', BACKGROUND),
-        ('        services.provide("session_reader", _session_reader)', "service.conversation_engine:session_reader"),
+        ('        services.provide("session_reader", _session_reader)', "service.session_service:session_reader"),
     ],
 )
 def test_incomplete_registration_retains_all_surfaces(system_entry, original, missing):
@@ -216,8 +216,8 @@ def test_turn_bound_release_and_reentrant_dispatch(monkeypatch):
     from weakref import WeakKeyDictionary
 
     from drifox_zero import turns
-    from plugins.conversation_engine.core.conversation import events
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_events import events
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     monkeypatch.setattr(turns, "_active", WeakKeyDictionary())
     calls = []
@@ -264,6 +264,6 @@ def test_entry_extension_pins_old_bindings_and_blocks_replacement(system_entry):
         assert live_source.during_turn(ENGINE, [entry])
         assert live_source.refresh(ENGINE, folder, [entry])
         assert reg._entries[COMMAND, "runtime"] is prior
-        assert reg.has("service.conversation_engine:demo", "runtime")
+        assert reg.has("service.session_service:demo", "runtime")
     finally:
         turns.release(reg, "request")

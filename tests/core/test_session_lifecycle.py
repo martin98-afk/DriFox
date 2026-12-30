@@ -4,7 +4,7 @@ import importlib.util
 
 
 def test_action_queue():
-    from plugins.conversation_engine.core.conversation.action_queue import WindowActionQueue
+    from plugins.session_backend.core.conversation.action_queue import WindowActionQueue
 
     queue = WindowActionQueue()
     assert queue.enqueue("win", "send", {"expected_session_id": "B", "text": "B-only"})
@@ -35,8 +35,8 @@ def test_handoff_file(tmp_path, monkeypatch):
 
 def test_queued_runner():
     from types import SimpleNamespace
-    from plugins.conversation_engine.core.conversation import events
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_events import events
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = ConversationService()
     started = []
@@ -51,8 +51,8 @@ def test_queued_runner():
 
 
 def test_pending_interaction():
-    from plugins.conversation_engine.core.conversation import events
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_events import events
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = ConversationService()
     service.send("A", "first")
@@ -64,8 +64,8 @@ def test_pending_interaction():
 
 
 def test_queue_order():
-    from plugins.conversation_engine.core.conversation import events
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_events import events
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = ConversationService()
     service.policy.max_parallel_runs = 1
@@ -79,7 +79,7 @@ def test_queue_order():
 
 
 def test_failed_action_preserves_other_sessions():
-    from plugins.conversation_engine.core.conversation.action_queue import WindowActionQueue
+    from plugins.session_backend.core.conversation.action_queue import WindowActionQueue
 
     q = WindowActionQueue()
     q.enqueue("w", "new", {"expected_session_id": "a"})
@@ -95,8 +95,8 @@ def test_failed_action_preserves_other_sessions():
 
 
 def test_empty_queue_reclaimed_and_seq_survives_until_removal():
-    from plugins.conversation_engine.core.conversation import events
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_events import events
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = ConversationService()
     for i in range(100):
@@ -110,8 +110,8 @@ def test_empty_queue_reclaimed_and_seq_survives_until_removal():
 
 
 def test_duplicate_active_request_does_not_leave_empty_queue():
-    from plugins.conversation_engine.core.conversation import events
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_events import events
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = ConversationService()
     rid = service.send("a", "once")
@@ -121,8 +121,8 @@ def test_duplicate_active_request_does_not_leave_empty_queue():
 
 
 def test_removal_revokes_subscriptions_and_owned_messages(qapp):
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = ConversationService()
     backend = ChatBackend(window_id="forget")
@@ -141,7 +141,7 @@ def test_removal_revokes_subscriptions_and_owned_messages(qapp):
 
 
 def test_backend_submission_requires_live_runner():
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = ConversationService()
     service.send("missing", "must fail", require_runner=True)
@@ -151,7 +151,7 @@ def test_backend_submission_requires_live_runner():
 
 
 def test_handoff_waits_for_matching_success_and_drops_cancelled_content():
-    from plugins.conversation_engine.core.conversation.action_queue import WindowActionQueue
+    from plugins.session_backend.core.conversation.action_queue import WindowActionQueue
 
     q = WindowActionQueue()
     for sid in ("a", "b"):

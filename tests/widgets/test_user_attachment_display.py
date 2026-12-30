@@ -6,8 +6,8 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage, QTextCursor
 from PyQt5.QtWidgets import QApplication, QScrollArea, QWidget
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.conversation.message_content import normalize_message
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.message_content import normalize_message
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow as Window
 from plugins.qt_frontend.widgets.bottom_input_area import (
     _FILE_MENTION_PATH_PROP,

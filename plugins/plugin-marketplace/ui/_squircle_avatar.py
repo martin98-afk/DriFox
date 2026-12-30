@@ -9,7 +9,7 @@
 （最低 20px）。字号变化时调用 set_font_size() 实时更新。
 
 闭包约束（来自 plugin-manager 注释）：
-- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets
+- 不导入 plugins.session_backend.core 或 plugins.qt_frontend.widgets
 - 不导入 plugins.foundation.utils.utils（避免与 Settings 单例耦合）
 - 仅依赖 PyQt5 + stdlib
 

@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""tool 侧 provider 的 host 兼容：工具 impl 传 ToolExecutor，hook 传 MainWidget"""
+"""tool 侧 provider 的 host 兼容：工具 impl 传 ToolResources，hook 传 MainWidget"""
 
-from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
-from plugins.conversation_engine.capabilities import tool_core
+from plugins.session_backend.core.conversation.action_queue import get_action_queue
+from plugins.session_service.capabilities import tool_core
 from plugins.foundation.capabilities import tool_core as state
 
 
@@ -14,7 +14,7 @@ class _Registry:
         self.providers.setdefault(cap_id, provider)
 
 
-class _ToolExecutor:
+class _ToolResources:
     def __init__(self, window_id: str):
         self._window_id = window_id
         self._state = {}
@@ -32,7 +32,7 @@ class _ToolExecutor:
 class _Backend:
     def __init__(self, window_id: str):
         self._window_id = window_id
-        self.tool_executor = _ToolExecutor(window_id)
+        self.tool_resources = _ToolResources(window_id)
 
     def get_current_session(self):
         return None
@@ -52,8 +52,8 @@ def _providers():
     return reg.providers
 
 
-def test_kv_works_with_tool_executor_host():
-    te = _ToolExecutor("w-tool")
+def test_kv_works_with_tool_resources_host():
+    te = _ToolResources("w-tool")
     kv = _providers()["state.kv"](te)
     assert kv is not None
     kv["set"]("k", 1)
@@ -65,7 +65,7 @@ def test_kv_works_with_main_widget_host():
     kv = _providers()["state.kv"](window)
     assert kv is not None
     kv["set"]("handoff_active", {"ts": 1})
-    assert window.backend.tool_executor.window_state_get("handoff_active") == {"ts": 1}
+    assert window.backend.tool_resources.window_state_get("handoff_active") == {"ts": 1}
 
 
 def test_session_control_works_with_main_widget_host():

@@ -12,7 +12,7 @@ import pytest
 
 from tests.runtime_probe import drive, model_probe
 from drifox_zero import sdk
-from plugins.conversation_engine.session_events import TurnEvents
+from plugins.session_events.session_events import TurnEvents
 from tests.core.tool_discovery_fixtures import lab as lab
 from tests.perf.test_deferred_live import _prepare, send_model as send_model
 
@@ -90,7 +90,7 @@ def _exercise(case, lab, monkeypatch, tmp_path, send):
         messages=prepared,
         session_messages=session.get_context_messages(),
         session_id=session.session_id,
-        tool_executor=lab.ex,
+        tool_resources=lab.ex,
         tools=tools,
         llm_config=fallback,
     )
@@ -185,7 +185,6 @@ def _exercise(case, lab, monkeypatch, tmp_path, send):
 
     monkeypatch.setattr(worker, "_make_api_call", model)
     monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
-    monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
     worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
     worker._owner.error_occurred.connect(errors.append, mode="direct")
     start = time.monotonic()
@@ -258,7 +257,7 @@ def test_autonomy_local(case, lab, monkeypatch, tmp_path, qapp):
 def test_stable_prefix_with_no_injected_context(lab, qapp, tmp_path):
     """扩大目录并逐轮检查初始前缀和额外消息数。"""
     from plugins.foundation.infra.token_estimator import count_tools_tokens
-    from plugins.tool_runtime.toolkit.tool_loading import fit_tool_budget
+    from plugins.tool_backend.toolkit.tool_loading import fit_tool_budget
 
     lab.ex._workdir = str(tmp_path)
     lab.setting.value = False
@@ -278,7 +277,7 @@ def test_stable_prefix_with_no_injected_context(lab, qapp, tmp_path):
         assert count_tools_tokens(tools) < 1024
         events = TurnEvents(session.session_id)
         worker = SimpleNamespace(
-            tools=tools, tool_executor=lab.ex, session_messages=[], _append_to_api_cache=lambda messages: None
+            tools=tools, tool_resources=lab.ex, session_messages=[], _append_to_api_cache=lambda messages: None
         )
         extra = []
         for turn in range(100):

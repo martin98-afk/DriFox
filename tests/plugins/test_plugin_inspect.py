@@ -57,12 +57,12 @@ def test_live_dispatch_event_on_existing_object(env):
     import types
 
     from drifox_zero.loaders.live_source import Change, ReloadTransaction, _replace
-    from plugins.conversation_engine.dependencies import dispatch
+    from plugins.session_backend.dependencies import dispatch
 
     class Publisher:
         ready = dispatch.Event()
 
-    module = types.ModuleType("plugins.conversation_engine.example")
+    module = types.ModuleType("plugins.session_backend.example")
     vars(module)["dispatch"] = dispatch
     instance = Publisher()
     old = instance.ready
@@ -227,8 +227,8 @@ def test_capability_catalog_is_metadata_only_and_surface_specific(env):
 
 
 def test_real_tool_uses_only_injected_capability_and_structured_data(env):
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _load_module, _PluginRegistryProxy
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.loaders.plugin_tool_loader import _load_module, _PluginRegistryProxy
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     pm, reg = env
     _query(reg)
@@ -260,10 +260,11 @@ def test_worker_executor_resolves_only_the_inspection_service(env, tmp_path, mon
     from concurrent.futures import ThreadPoolExecutor
     from types import SimpleNamespace
 
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _load_module, _PluginRegistryProxy
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
-    from plugins.tool_runtime.toolkit.tool_loading import can_discover
+    from plugins.tool_backend.execution.python_provider import bind_python
+    from plugins.tool_backend.execution.resources import ToolResources
+    from plugins.tool_backend.loaders.plugin_tool_loader import _load_module, _PluginRegistryProxy
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.tool_loading import can_discover
 
     pm, reg = env
     registry = ToolRegistry()
@@ -276,14 +277,14 @@ def test_worker_executor_resolves_only_the_inspection_service(env, tmp_path, mon
     assert not can_discover("plugin_inspect", "monitor", {"plugin_inspect"})
     entry = registry.get("plugin_inspect")
     assert entry is not None and entry.metadata["legacy_services"] == ()
-    executor = ToolExecutor.__new__(ToolExecutor)
+    executor = ToolResources.__new__(ToolResources)
     executor._builtin_tools = None
     executor._backend = SimpleNamespace(_window_id="test-inspection")
     executor._workdir = str(tmp_path)
     executor._call_id = "inspect-call"
 
     def run():
-        return executor._execute_registered_tool(entry, {"action": "overview", "issues_only": True}, "monitor")()
+        return bind_python(executor, entry, {"action": "overview", "issues_only": True}, "monitor")()
 
     with ThreadPoolExecutor(max_workers=1) as worker:
         result = worker.submit(run).result(timeout=5)

@@ -14,8 +14,8 @@ from drifox_zero.loaders import service_loader
 from fox_runtime.adaptive import AdaptiveAudit, DelegatedLease
 from fox_runtime.observations import SECTIONS, RuntimeViews
 from tests.plugins.fox_session_probe import make_turn, run_session
-from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
-from plugins.conversation_engine.registries import agent_runtime_registry as runtimes
+from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
+from plugins.runtime_service.registries import agent_runtime_registry as runtimes
 from plugins.qt_frontend.main_widget import _mw_team_runtime
 
 PREFIX = "service.fox-runtime:"
@@ -213,7 +213,7 @@ def test_explicit_parent_choice_for_members_and_children(runtime, services, monk
     team.get_leader_window_id = lambda run_id: "leader"
     assert _mw_team_runtime(team, backend, "run", "parent") == NAME
     assert _mw_team_runtime(team, backend, "run") == ""
-    child = SubAgentExecutor("t", "role", "task", {}, None, tool_executor=NS(_backend=backend))
+    child = SubAgentExecutor("t", "role", "task", {}, None, tool_resources=NS(_backend=backend))
     child._task_session_id = "parent"
     child._runtime_grant = child._delegate([])
     monkeypatch.setattr(child, "_serialize_for_api", lambda *a: NS(messages=[]))
@@ -271,7 +271,7 @@ def test_host_denial_never_enters_tool_execution(services, monkeypatch, tmp_path
         runtime_target=lambda sid, name: ("role", str(tmp_path), name),
         execute=Mock(),
     )
-    child = SubAgentExecutor("task", "role", "work", {}, None, tool_executor=executor)
+    child = SubAgentExecutor("task", "role", "work", {}, None, tool_resources=executor)
     child._task_session_id = "s"
     child._runtime_grant = child._delegate([{"function": {"name": "read"}}])
     monkeypatch.setattr(child, "_check_ui_tool_permission", lambda *a: "deny")

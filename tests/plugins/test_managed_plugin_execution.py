@@ -283,9 +283,9 @@ def test_component_errors_and_timing_are_attributed(reg):
 def test_real_sdk_schedules_only_published_versions(plugin_reload_host, monkeypatch, component, qtbot):
     import json
 
-    from plugins.tool_runtime.loaders import plugin_tool_loader as tools
+    from plugins.tool_backend.loaders import plugin_tool_loader as tools
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
     from plugins.qt_frontend.dispatch import install_dispatcher
     from tools.eol_guard import write_text_keep_eol as write
 

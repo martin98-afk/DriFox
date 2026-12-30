@@ -8,12 +8,12 @@ from importlib import import_module
 
 import pytest
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from tests.runtime_probe import drive, model_probe
 from drifox_zero import sdk
-from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
-from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.model_backend.registries.transport_registry import TransportRegistry
 from tests.core.tool_discovery_fixtures import lab as lab
-from tests.core.test_codex_context import settings as context_settings
+from tests.core.test_codex_context import settings as context_settings  # noqa: F401
 from tests.perf.test_plugin_discovery_context import project as project
 from tools.eol_guard import write_text_keep_eol as write
 
@@ -59,7 +59,7 @@ def free_transport(project, monkeypatch):
         "最大输出": 4096,
     }
     monkeypatch.delenv("DRIFOX_FREE_TOKEN")
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     providers = ProviderRegistry()
     monkeypatch.setattr(ProviderRegistry, "get_instance", staticmethod(lambda: providers))
@@ -68,7 +68,7 @@ def free_transport(project, monkeypatch):
     monkeypatch.setitem(provider._EXTRA_HEADERS, "Authorization", lambda cfg: "Bearer " + cfg["API_KEY"])
     provider.register(providers)
     transport_registry = TransportRegistry.get_instance()
-    import_module("plugins.system-transports.transports.openai_chat").register(transport_registry)
+    import_module("plugins.system-transports.transports.openai_chat").register({"model.transport.register": transport_registry.register})
     transport = transport_registry.resolve("openai_chat")
     return cfg, transport
 
@@ -196,14 +196,13 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
 
     monkeypatch.setattr(transport, "create_stream", stream)
     monkeypatch.setattr(lab.ex, "execute", execute)
-    monkeypatch.setattr(ModelExchange, "_trigger_worker_hook", lambda *a, **kw: None)
     session.add_user_message(task)
     messages = session.get_context_messages()
-    worker = ModelExchange(
+    worker = model_probe(
         messages=[{"role": "system", "content": "请根据真实操作结果完成用户任务。仅使用所给工具。"}, *messages],
         session_messages=messages,
         session_id=session.session_id,
-        tool_executor=lab.ex,
+        tool_resources=lab.ex,
         tools=lab.reg.schemas(),
         llm_config=cfg,
         permission_check_callback=permission,
@@ -248,12 +247,12 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
         monkeypatch.setattr(worker, "_make_api_call", inject)
 
     final, errors, streamed = [], [], []
-    worker.content_received.connect(streamed.append)
-    worker.error_occurred.connect(errors.append)
-    worker.finished_with_messages.connect(session.set_messages)
-    worker.finished_with_content.connect(final.append)
+    worker._owner.content_received.connect(streamed.append, mode="direct")
+    worker._owner.error_occurred.connect(errors.append, mode="direct")
+    worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+    worker._owner.finished_with_content.connect(final.append, mode="direct")
     start = time.monotonic()
-    worker.run()
+    drive(worker)
 
     def equals(name):
         return (root / name).is_file() and (root / name).read_text().strip() == key
@@ -385,7 +384,11 @@ def test_free_retest(case, project, monkeypatch, free_transport):
         ("system-core", "terminal_tools"),
         ("system-ptc", "programmatic"),
     ]:
-        import_module(f"plugins.{plugin}.tools.{module}").register(_PluginRegistryProxy(lab.reg, plugin))
+        from drifox_zero.capabilities.scope import PluginScope
+        from drifox_zero.loaders.registration import contribute
+
+        proxy = _PluginRegistryProxy(lab.reg, plugin)
+        contribute("tools", PluginScope(plugin), import_module(f"plugins.{plugin}.tools.{module}").register, proxy.register)
     for name in set(lab.reg.names()) - {"bash", "programmatic", "grep", "write"}:
         lab.reg.unregister(name)
     write(root / "test_drag.py", "from pathlib import Path\ndef test_drag():\n    assert Path('fixed').exists()\n")
@@ -436,7 +439,6 @@ def test_free_retest(case, project, monkeypatch, free_transport):
 
     monkeypatch.setattr(transport, "create_stream", measured)
     monkeypatch.setattr(lab.ex, "execute", limited)
-    monkeypatch.setattr(ModelExchange, "_trigger_worker_hook", lambda *a, **kw: None)
     session.add_user_message(
         "四个预定步骤结束后直接总结，不要再调用工具。"
         + (
@@ -447,11 +449,11 @@ def test_free_retest(case, project, monkeypatch, free_transport):
         )
     )
     messages = session.get_context_messages()
-    worker = ModelExchange(
+    worker = model_probe(
         messages=messages,
         session_messages=messages,
         session_id=session.session_id,
-        tool_executor=lab.ex,
+        tool_resources=lab.ex,
         tools=lab.reg.schemas(),
         llm_config=cfg,
         permission_check_callback=lambda *_: "allow",
@@ -471,11 +473,11 @@ def test_free_retest(case, project, monkeypatch, free_transport):
 
     monkeypatch.setattr(worker, "_make_api_call", inject)
     outputs, errors, streamed = [], [], []
-    worker.finished_with_content.connect(outputs.append)
-    worker.finished_with_messages.connect(session.set_messages)
-    worker.error_occurred.connect(errors.append)
-    worker.content_received.connect(streamed.append)
-    worker.run()
+    worker._owner.finished_with_content.connect(outputs.append, mode="direct")
+    worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+    worker._owner.error_occurred.connect(errors.append, mode="direct")
+    worker._owner.content_received.connect(streamed.append, mode="direct")
+    drive(worker)
     answer = outputs[-1].strip() if outputs else ""
     activity = session.messages[-1].get("_context_activity", [])
     print(

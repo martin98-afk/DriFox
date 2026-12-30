@@ -13,7 +13,7 @@
 
 import pytest
 
-from plugins.session_storage.store.session_store import SessionStore
+from plugins.storage_backend.store.session_store import SessionStore
 
 
 @pytest.fixture
@@ -28,7 +28,7 @@ def store(tmp_path):
     except Exception:
         pass
     SessionStore._instance = None
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     try:
         DatabaseManager._instance = None
@@ -39,9 +39,9 @@ def store(tmp_path):
 @pytest.fixture
 def hm(store, tmp_path, monkeypatch):
     """构造 HistoryManager，归档目录重定向到临时目录避免污染真实数据。"""
-    from plugins.session_storage.utils.history_manager import HistoryManager
+    from plugins.storage_backend.utils.history_manager import HistoryManager
 
-    monkeypatch.setattr("plugins.conversation_engine.core.conversation.backend.get_session_storage", lambda: store)
+    monkeypatch.setattr("plugins.session_backend.core.conversation.backend.get_session_storage", lambda: store)
     manager = HistoryManager()
     manager.archive_dir = tmp_path / "archived"
     manager.archive_dir.mkdir(parents=True, exist_ok=True)
@@ -129,7 +129,7 @@ class TestAddUserMessageHookEvent:
 
     def test_with_hook_event_writes_field(self):
         """传 _hook_event="TeamMail" → 消息带 _hook_event 字段。"""
-        from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+        from plugins.session_backend.core.conversation.chat_session import ChatSession
 
         s = ChatSession()
         s.add_user_message("你好", _hook_event="TeamMail")
@@ -139,7 +139,7 @@ class TestAddUserMessageHookEvent:
 
     def test_without_hook_event_no_field(self):
         """不传 _hook_event → 消息不带该字段（历史行为不变）。"""
-        from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+        from plugins.session_backend.core.conversation.chat_session import ChatSession
 
         s = ChatSession()
         s.add_user_message("你好")
@@ -147,7 +147,7 @@ class TestAddUserMessageHookEvent:
 
     def test_with_params_and_hook_event(self):
         """params 与 _hook_event 可共存，互不影响。"""
-        from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+        from plugins.session_backend.core.conversation.chat_session import ChatSession
 
         s = ChatSession()
         s.add_user_message("你好", params={"a": 1}, _hook_event="TeamMail")
@@ -437,13 +437,13 @@ class TestPreSendWorkerHookEventPassthrough:
     def _make_worker(hook_event):
         from unittest.mock import MagicMock
 
-        from plugins.conversation_engine.core.engines.ui.engine import InputPreparation
+        from plugins.session_backend.core.engines.ui.engine import InputPreparation
 
         return InputPreparation(
             hook_mgr=None, session=MagicMock(), user_text="你好", content_to_store="你好",
             user_prompt_ctx=None, pre_user_ctx=None, post_user_ctx=None, llm_config={},
             adapter=MagicMock(), current_agent=None, window_workdir=".", agent_manager=MagicMock(),
-            tool_executor=MagicMock(), hook_event=hook_event,
+            tool_resources=MagicMock(), hook_event=hook_event,
         )
 
     def test_run_passes_hook_event_to_add_user_message(self):
@@ -451,7 +451,7 @@ class TestPreSendWorkerHookEventPassthrough:
         from unittest.mock import patch
 
         worker = self._make_worker("TeamMail")
-        with patch("plugins.tool_runtime.toolkit.get_builtin_tools_schema", return_value=[]):
+        with patch("plugins.tool_backend.toolkit.get_builtin_tools_schema", return_value=[]):
             worker.run()
         worker._session.add_user_message.assert_called_once_with(content="你好", _hook_event="TeamMail")
 
@@ -460,6 +460,6 @@ class TestPreSendWorkerHookEventPassthrough:
         from unittest.mock import patch
 
         worker = self._make_worker(None)
-        with patch("plugins.tool_runtime.toolkit.get_builtin_tools_schema", return_value=[]):
+        with patch("plugins.tool_backend.toolkit.get_builtin_tools_schema", return_value=[]):
             worker.run()
         worker._session.add_user_message.assert_called_once_with(content="你好")

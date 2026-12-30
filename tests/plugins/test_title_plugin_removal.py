@@ -33,7 +33,7 @@ def test_title_request_event_contract():
 
 
 def test_topic_summary_module_removed():
-    assert not (ROOT / "plugins/conversation_engine/core/workers/topic_summary.py").exists()
+    assert not (ROOT / "plugins/model_backend/inference/topic_summary.py").exists()
 
 
 def test_main_widget_no_legacy_title_symbols():

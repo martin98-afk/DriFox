@@ -24,13 +24,13 @@ if str(_REPO_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.loaders.plugin_tool_loader import load_plugin_tools
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture(scope="session")
 def glob_impl():
-    """加载系统插件，返回 glob 工具 impl（直接调用，不创建 ToolExecutor → 不启动后台线程）"""
+    """加载系统插件，返回 glob 工具 impl（直接调用，不创建 ToolResources → 不启动后台线程）"""
     ToolRegistry.reset_instance()
     load_plugin_tools()
     reg = ToolRegistry.get_instance().get("glob")

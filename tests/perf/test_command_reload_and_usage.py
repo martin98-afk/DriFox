@@ -25,8 +25,8 @@ def _measure(label, action, *, settle=lambda: None, rounds=9):
 
 
 def test_plugin_command_edit(tmp_path, monkeypatch):
-    from plugins.conversation_engine.core.commands import builtin_commands as commands
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands import builtin_commands as commands
+    from plugins.session_backend.core.commands.command_manager import CommandManager
     from plugins.extension_host.managers.plugin_manager import PluginManager
 
     manager = CommandManager()
@@ -63,7 +63,7 @@ def test_shared_window_replay(qapp, qtbot, monkeypatch):
     from PyQt5.QtCore import QCoreApplication, QEvent
     from PyQt5.QtWidgets import QMainWindow, QShortcut, QWidget
 
-    from plugins.conversation_engine.core.commands import command_manager
+    from plugins.session_backend.core.commands import command_manager
     from plugins.qt_frontend import dependencies, session_events, tray_manager, ui_plugin_registry, window_registry
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
@@ -125,7 +125,7 @@ def test_shared_window_replay(qapp, qtbot, monkeypatch):
 
 
 def test_usage_aggregation():
-    from plugins.session_storage.utils import token_usage_stats as stats
+    from plugins.storage_backend.utils import token_usage_stats as stats
 
     messages = [
         {
@@ -149,7 +149,7 @@ def test_usage_aggregation():
 def test_command_catalog(qapp, qtbot, monkeypatch):
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandType
+    from plugins.session_backend.core.commands.command_manager import CommandManager, CommandType
     from plugins.qt_frontend.widgets.cards.floating import command_card as cards
 
     manager = CommandManager()

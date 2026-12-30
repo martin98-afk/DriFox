@@ -5,8 +5,8 @@ import gzip
 import httpx
 import pytest
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.modelmeta import models_dev_sync as sync
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.model_backend.core.modelmeta import models_dev_sync as sync
 
 
 @pytest.mark.parametrize("status", [200, 503])

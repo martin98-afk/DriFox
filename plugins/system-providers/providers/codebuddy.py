@@ -3,11 +3,11 @@
 
 伪装 CodeBuddyIDE 客户端接入：身份标识（X-Domain / X-Product / X-Product-Code /
 User-Agent）经 capabilities["extra_headers"] 注入每个 LLM 请求，主程序
-（chat_worker._provider_extra_headers）通用消费，无需感知具体服务商。
+（ModelExchange._provider_extra_headers）通用消费，无需感知具体服务商。
 
 多账号模型：一条服务商配置 = 一个号。
     API Key 字段存该号的 refresh_token（长效不变 → config_id 稳定、原生加密链）。
-    Authorization 头为可调用值：chat_worker 每次请求传入 llm_config，按
+    Authorization 头为可调用值：运行时 每次请求传入 llm_config，按
     refresh_token 从本地缓存取 access_token（临期自动刷新）——各配置各号，
     余额各显，没余额用户自行切换配置。
 自动签到：守护线程遍历缓存内全部号，临期刷新 + 每日自动签到（status 幂等）。
@@ -250,7 +250,7 @@ def _auth_header(llm_config: dict) -> str:
 
 
 # 伪装身份头（真机校准 2026-09；值取自 CodeBuddyIDE 1.106.1）。
-# Authorization 为可调用值：chat_worker 每次请求传入 llm_config，按配置各号取 token。
+# Authorization 为可调用值：运行时 每次请求传入 llm_config，按配置各号取 token。
 _EXTRA_HEADERS = {
     "X-Domain": "copilot.tencent.com",
     "X-Product": "SaaS",

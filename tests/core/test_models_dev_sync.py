@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from plugins.conversation_engine.core.modelmeta import models_dev_sync as sync
+from plugins.model_backend.core.modelmeta import models_dev_sync as sync
 
 
 # ============================================================
@@ -384,7 +384,7 @@ def test_get_model_capabilities_dynamic_false_overrides_hardcode(monkeypatch):
     如 MiniMax-M2.7：硬编码标 supports_thinking=True，但 models.dev 无
     reasoning_options → 动态 False → 最终 False（思考开关不显示）。
     """
-    from plugins.conversation_engine.core.modelmeta import model_capabilities as mc
+    from plugins.model_backend.core.modelmeta import model_capabilities as mc
 
     dynamic = sync.DynamicModelsResult(
         provider_models={},
@@ -400,7 +400,7 @@ def test_get_model_capabilities_dynamic_false_overrides_hardcode(monkeypatch):
 
 def test_get_model_capabilities_dynamic_false_when_no_hardcode(monkeypatch):
     """硬编码无记录 + 动态 False → False。"""
-    from plugins.conversation_engine.core.modelmeta import model_capabilities as mc
+    from plugins.model_backend.core.modelmeta import model_capabilities as mc
 
     dynamic = sync.DynamicModelsResult(
         provider_models={},
@@ -416,7 +416,7 @@ def test_get_model_capabilities_dynamic_false_when_no_hardcode(monkeypatch):
 
 def test_get_model_capabilities_dynamic_missing_uses_hardcode(monkeypatch):
     """models.dev 查不到该模型（动态 None）→ 硬编码兜底生效。"""
-    from plugins.conversation_engine.core.modelmeta import model_capabilities as mc
+    from plugins.model_backend.core.modelmeta import model_capabilities as mc
 
     dynamic = sync.DynamicModelsResult(provider_models={}, model_capabilities={}, from_cache=False, fetched_at=None)
     monkeypatch.setattr(sync, "get_dynamic_models", lambda: dynamic)
@@ -427,7 +427,7 @@ def test_get_model_capabilities_dynamic_missing_uses_hardcode(monkeypatch):
 
 def test_get_model_capabilities_dynamic_thinking_fields_replace_hardcode(monkeypatch):
     """动态有思考字段时，硬编码的 thinking_param 残留不混入（思考字段整体以动态为准）。"""
-    from plugins.conversation_engine.core.modelmeta import model_capabilities as mc
+    from plugins.model_backend.core.modelmeta import model_capabilities as mc
 
     dynamic = sync.DynamicModelsResult(
         provider_models={},
@@ -445,7 +445,7 @@ def test_get_model_capabilities_dynamic_thinking_fields_replace_hardcode(monkeyp
 
 def test_get_model_capabilities_effort_values_from_dynamic(monkeypatch):
     """动态能力里的 reasoning_effort_values 应透传到 get_model_capabilities 结果。"""
-    from plugins.conversation_engine.core.modelmeta import model_capabilities as mc
+    from plugins.model_backend.core.modelmeta import model_capabilities as mc
 
     dynamic = sync.DynamicModelsResult(
         provider_models={},
@@ -467,7 +467,7 @@ def test_get_model_capabilities_effort_values_from_dynamic(monkeypatch):
 
 def test_apply_model_defaults_effort_values_first_as_default(monkeypatch):
     """思考等级默认值：模型有 effort values → 取第一个；无 → 回退 medium。"""
-    from plugins.conversation_engine.core.modelmeta import model_capabilities as mc
+    from plugins.model_backend.core.modelmeta import model_capabilities as mc
 
     def _fake_dynamic(model_caps):
         return sync.DynamicModelsResult(
@@ -636,14 +636,14 @@ def test_load_dynamic_models_refetches_when_content_stale(monkeypatch, tmp_path:
 # normalize_reasoning_effort（等级校验：无效回退中间值）
 # ============================================================
 def test_normalize_reasoning_effort_valid_kept():
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import normalize_reasoning_effort
+    from plugins.model_backend.core.modelmeta.model_capabilities import normalize_reasoning_effort
 
     assert normalize_reasoning_effort("high", ["low", "medium", "high"]) == "high"
     assert normalize_reasoning_effort("MAX", ["high", "max"]) == "max"  # 大小写不敏感，保留 values 原大小写
 
 
 def test_normalize_reasoning_effort_invalid_fallback_middle():
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import normalize_reasoning_effort
+    from plugins.model_backend.core.modelmeta.model_capabilities import normalize_reasoning_effort
 
     # 保存值不在可选值中 → 回退 values 中间配置（models.dev 顺序即强度升序）
     assert normalize_reasoning_effort("high", ["low", "medium"]) == "low"
@@ -654,7 +654,7 @@ def test_normalize_reasoning_effort_invalid_fallback_middle():
 
 
 def test_normalize_reasoning_effort_no_values_passthrough():
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import normalize_reasoning_effort
+    from plugins.model_backend.core.modelmeta.model_capabilities import normalize_reasoning_effort
 
     # 模型无 reasoning_effort_values 数据 → 不拦截，保持原值/默认
     assert normalize_reasoning_effort("high", None) == "high"
@@ -762,7 +762,7 @@ def test_get_merged_provider_models_deduplicates_and_keeps_static_first(monkeypa
     )
     monkeypatch.setattr(sync, "get_dynamic_models", lambda: dynamic)
     from plugins.foundation.constants import get_merged_provider_models
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     # 静态模型来自 providers 插件（DeepSeek 插件注册表）
     static_models = ProviderRegistry.get_instance().provider_models()["DeepSeek"]
@@ -786,7 +786,7 @@ def test_get_merged_provider_models_fallback_on_sync_exception(monkeypatch):
 
     monkeypatch.setattr(sync, "get_dynamic_models", _raise)
     from plugins.foundation.constants import get_merged_provider_models
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     merged = get_merged_provider_models()
     # 回退到 providers 插件声明的模型（不再有常量 PROVIDER_MODELS）
@@ -927,7 +927,7 @@ def test_models_dev_map_ensures_loaded():
 
     与同注册表 get/names/all/family_capabilities 等读路径行为保持一致。
     """
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     mapping = ProviderRegistry.get_instance().models_dev_map()
     assert len(mapping) > 0, "ensure_loaded 兜底后映射不应为空"

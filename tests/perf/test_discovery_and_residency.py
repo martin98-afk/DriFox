@@ -7,9 +7,9 @@ from timeit import repeat
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
 from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx, render_message
-from plugins.session_storage.utils.history_manager import HistoryManager
+from plugins.storage_backend.utils.history_manager import HistoryManager
 from tests.plugins.test_plugin_discovery_cache import _Env, _make_plugin, _make_pm
 
 pytestmark = pytest.mark.perf

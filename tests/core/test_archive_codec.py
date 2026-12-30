@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from plugins.session_storage.store.archive_codec import (
+from plugins.storage_backend.store.archive_codec import (
     ARCHIVE_SCHEMA,
     ARCHIVE_SUFFIX,
     archive_paths,

@@ -3,15 +3,15 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from plugins.conversation_engine.core.conversation.chat_session import SessionManager
-from plugins.conversation_engine.core.engines.ui import engine
-from plugins.conversation_engine.registries import agent_runtime_registry as runtimes
+from plugins.session_backend.core.conversation.chat_session import SessionManager
+from plugins.session_backend.core.engines.ui import engine
+from plugins.runtime_service.registries import agent_runtime_registry as runtimes
 
 
 def _engine():
     manager = SessionManager()
     manager.create_new_session()
-    return engine.UIEngine(manager, lambda: {"模型名称": "local"}, tool_executor=SimpleNamespace(get_workdir=lambda: ""))
+    return engine.UIEngine(manager, lambda: {"模型名称": "local"}, tool_resources=SimpleNamespace(get_workdir=lambda: ""))
 
 
 def test_new_engine_can_rebuild_with_previous_config(monkeypatch, qapp):

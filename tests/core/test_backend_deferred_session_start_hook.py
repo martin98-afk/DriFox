@@ -13,8 +13,8 @@
 
 from unittest.mock import MagicMock, patch
 
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
-from plugins.conversation_engine.core.conversation import backend as backend_mod
+from plugins.session_backend.core.conversation.backend import ChatBackend
+from plugins.session_backend.core.conversation import backend as backend_mod
 
 def _bare_backend(hook_manager=None):
     """Mock 宿主：以 MagicMock 为 self 调用真方法（逻辑真实执行，协作属性 mock）"""

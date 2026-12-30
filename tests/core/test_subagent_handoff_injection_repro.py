@@ -46,7 +46,7 @@ class _BusyBackend(_IdleBackend):
     chat_engine = _Engine()
 
 
-class _ToolExecutor:
+class _ToolResources:
     def __init__(self, backend):
         self._backend = backend
 
@@ -81,7 +81,7 @@ class _FakeExecutor:
 def _make_manager(backend):
     return SubAgentManager(
         agent_manager=None,
-        tool_executor=_ToolExecutor(backend),
+        tool_resources=_ToolResources(backend),
         get_llm_config=lambda: {},
     )
 

@@ -24,8 +24,8 @@ import threading
 import types
 from types import SimpleNamespace
 
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.session_backend.core.conversation.backend import ChatBackend
+from plugins.model_backend.inference.model_exchange import ModelExchange
 
 # ============ 桩工具 ============
 
@@ -148,7 +148,7 @@ def test_reclaim_pending_interjects_empty_queue_noop():
 def _make_worker_with_queue(q):
     worker = ModelExchange.__new__(ModelExchange)
     worker.session_id = "test-session"
-    worker.tool_executor = SimpleNamespace(_backend=_make_backend(q))
+    worker.tool_resources = SimpleNamespace(_backend=_make_backend(q))
     worker._is_cancelled = True
     return worker
 
@@ -161,7 +161,7 @@ def test_worker_exit_reclaims_interjects():
 
     worker._reclaim_pending_interjects_on_exit()
 
-    backend = worker.tool_executor._backend
+    backend = worker.tool_resources._backend
     assert [m.get("_interject_text") for m in backend.take_recovered_interjects()] == ["卡在工具执行时入队"]
     assert q.qsize() == 0
 
@@ -171,12 +171,12 @@ def test_runtime_close_reclaims_on_cancel():
     q=queue.Queue()
     q.put(_interject("interrupt"))
     port=_make_worker_with_queue(q)
-    owner=model_probe([],[],{},tool_executor=port.tool_executor)._owner
+    owner=model_probe([],[],{},tool_resources=port.tool_resources)._owner
     owner.cancel()
     owner._close()
     owner._close()
     assert q.empty()
-    assert len(port.tool_executor._backend.take_recovered_interjects())==1
+    assert len(port.tool_resources._backend.take_recovered_interjects())==1
 
 
 # ============ 端到端：撤回后下一个 worker 不再消费 ============
@@ -189,7 +189,7 @@ def _make_consume_worker(backend):
     的 C++ 属性会抛 RuntimeError（super-class __init__ never called），__dict__ 优先命中。
     """
     worker = ModelExchange.__new__(ModelExchange)
-    worker.tool_executor = SimpleNamespace(_backend=backend)
+    worker.tool_resources = SimpleNamespace(_backend=backend)
     worker._current_session_messages = []
     worker._api_messages_cache = []
     worker.session_id = "test-session"
@@ -239,7 +239,7 @@ def test_worker_exit_reclaims_only_own_session_interjects():
 
     worker._reclaim_pending_interjects_on_exit()
 
-    backend = worker.tool_executor._backend
+    backend = worker.tool_resources._backend
     assert [m.get("_interject_text") for m in backend.take_recovered_interjects()] == ["我的插话"]
     assert [m.get("content") for m in _drain(q)] == ["别人的插话", "邮件"]
 

@@ -22,7 +22,7 @@
         "ui.slots",
         "capability.manage",
         "config.read",
-        "service.conversation_engine:hook_events",
+        "service.hook_service:hook_events",
         "service.extension_host:component_items",
         "service.extension_host:host_service",
         "service.extension_host:mcp_sources",
@@ -30,11 +30,10 @@
         "service.foundation:settings",
         "service.qt_frontend:global_card_controller",
         "service.qt_frontend:registry",
-        "service.tool_runtime:capability_experience",
-        "service.tool_runtime:capability_management",
-        "service.tool_runtime:registry",
-        "service.tool_runtime:schemas",
-        "service.tool_runtime:tool_loading",
-        "service.tool_runtime:tool_selection"
+        "service.tool_service:capability_experience",
+        "service.tool_service:capability_management",
+        "service.tool_service:catalog",
+        "service.tool_service:schemas",
+        "service.tool_service:tool_loading"
     ]
 }

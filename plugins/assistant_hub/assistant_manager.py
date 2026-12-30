@@ -116,7 +116,7 @@ class Assistant:
     memory_tone_ratio: int = 30
     # 对用户的称呼（{{userName}} 模板变量覆盖）：空 = 跟随系统用户名
     user_addressing: str = ""
-    # ── 子代理实体字段（与 plugins.conversation_engine.core.conversation.agent.Agent 同名同义）──
+    # ── 子代理实体字段（与 plugins.session_backend.core.conversation.agent.Agent 同名同义）──
     # 角色：primary（只能做主助手）/ subagent（只能被派发）/ all（两者皆可）
     mode: str = "primary"
     # 工具权限：与 Agent.permission 同结构（{"write": "deny", "*": "allow"}）

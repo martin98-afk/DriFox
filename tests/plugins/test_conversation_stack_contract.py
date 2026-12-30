@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""ConversationStack 契约：声明 ConversationCore.create + ConversationExecutor 构建面"""
+"""ConversationStack 契约：声明 ConversationCore.create + SessionExecution 构建面"""
 
 
 def test_contract_importable():
-    from plugins.conversation_engine.contracts.conversation_stack import ConversationStackFactory
+    from plugins.session_backend.contracts.conversation_stack import ConversationStackFactory
 
     assert ConversationStackFactory is not None
 
@@ -12,8 +12,8 @@ def test_real_conversation_core_satisfies_factory_signature():
     """真实 ConversationCore.create 的参数集 ⊆ 契约声明（签名漂移守卫）"""
     import inspect
 
-    from plugins.conversation_engine.core.conversation.core import ConversationCore
-    from plugins.conversation_engine.contracts.conversation_stack import ConversationStackFactory
+    from plugins.session_backend.core.conversation.core import ConversationCore
+    from plugins.session_backend.contracts.conversation_stack import ConversationStackFactory
 
     real_params = set(inspect.signature(ConversationCore.create).parameters)
     contract_params = set(inspect.signature(ConversationStackFactory.create_core).parameters)
@@ -23,8 +23,8 @@ def test_real_conversation_core_satisfies_factory_signature():
 
 def test_plugin_stack_runtime_isolated_and_policy_preserved(monkeypatch):
     import pytest
-    from plugins.conversation_engine.core.conversation.stack_factory import ConversationStackImpl
-    from plugins.conversation_engine.core.conversation.runtime_connection import RuntimeConnection
+    from plugins.session_backend.core.conversation.stack_factory import ConversationStackImpl
+    from plugins.runtime_bridge.connection import RuntimeConnection
     from plugins.foundation.utils.config import Settings
 
     stack = ConversationStackImpl()
@@ -48,3 +48,14 @@ def test_plugin_stack_runtime_isolated_and_policy_preserved(monkeypatch):
         assert not session.metadata.get("agent_runtime")
     finally:
         executor.cleanup()
+
+
+def test_stack_binds_resources_without_exposing_provider_override():
+    import inspect
+
+    from plugins.session_backend.contracts.conversation_stack import ConversationStackFactory
+    from plugins.session_backend.core.conversation.stack_factory import ConversationStackImpl
+
+    for factory in (ConversationStackImpl, ConversationStackFactory):
+        params = inspect.signature(factory.create_executor).parameters
+        assert set(params) == {"self", "core", "config", "agent_manager"}

@@ -287,7 +287,7 @@
 
 ### 🔄 其他变更 · 重新发布 #6 追加
 - **消息卡 footer 与标签管理** (`plugins/qt_frontend/widgets/message_card.py` · `widgets/tab_manager_window.py` · `widgets/workbench_panel.py` · `b21509578`): 消息卡 footer 统计改用弱引用防内存泄漏，footer 插件动作注册与派发修复；会话切换时批量更新工作台标签页。
-- **附件与媒体处理重构** (`plugins/qt_frontend/widgets/attachment_media.py` · `attachment_preview.py` · `widgets/message_card.py` · `plugins/session_storage/store/input_history_repo.py` · `ca3d86f5a`): 空文本与空附件同时为空才跳过提交；消息卡正确展示视频附件并避免多余图片预览；输入历史允许纯媒体消息；媒体布局调整不影响草稿。
+- **附件与媒体处理重构** (`plugins/qt_frontend/widgets/attachment_media.py` · `attachment_preview.py` · `widgets/message_card.py` · `plugins/storage_backend/store/input_history_repo.py` · `ca3d86f5a`): 空文本与空附件同时为空才跳过提交；消息卡正确展示视频附件并避免多余图片预览；输入历史允许纯媒体消息；媒体布局调整不影响草稿。
 - **滚动与弹层行为重构** (`plugins/qt_frontend/widgets/conversation/scroll_follow_mixin.py` · `widgets/servo_controls.py` · `widgets/servo_view.py` · `1899b2224`): 手动停止后底部停靠与最小高度处理优化，贴底判定改用绝对距离；服务控件管理非模态选择弹层定位与关闭；补滚动收敛与收缩保持测试。
 
 ## [v0.8.0b3] - 2026-12-21

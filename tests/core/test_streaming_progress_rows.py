@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from plugins.tool_runtime.execution.tool_arg_lines import StreamingLineCounter, _changed_lines
+from plugins.tool_backend.execution.tool_arg_lines import StreamingLineCounter, _changed_lines
 
 
 class _Preview:

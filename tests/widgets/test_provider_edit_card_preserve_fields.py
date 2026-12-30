@@ -32,14 +32,14 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from plugins.conversation_engine.core.modelmeta.provider_profile import apply_provider_save, compute_provider_config_id
-from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.model_backend.core.modelmeta.provider_profile import apply_provider_save, compute_provider_config_id
+from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 @pytest.fixture()
 def registry(monkeypatch):
     """隔离注册表：注册一个带 extra_quota_field 的测试服务商（有编辑器）"""
-    from plugins.conversation_engine.registries.provider_registry import QuotaField
+    from plugins.model_backend.registries.provider_registry import QuotaField
 
     reg = ProviderRegistry()
     reg.register(

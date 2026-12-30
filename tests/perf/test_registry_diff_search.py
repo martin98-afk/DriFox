@@ -23,7 +23,7 @@ def _measure(label, fn, repeat=1):
 
 def test_plugin_registration_reads():
     from drifox_zero import turns
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     registry = ToolRegistry()
     names = [f"entry_{i}" for i in range(2000)]
@@ -78,7 +78,7 @@ def test_diff_changes(qapp):
 
 
 def test_session_lookup():
-    from plugins.session_storage.store.session_search import make_hit
+    from plugins.storage_backend.store.session_search import make_hit
 
     log = "事件 编号 1024，build successful. " * 12000
     for label, content in (("early", "Straße" + log), ("late", log + "Straße"), ("miss", log)):

@@ -272,7 +272,7 @@ def summarize(path, seed, *, stress=True):
     log = path / "all.log"
     data["blocked"] = (
         re.findall(
-            r"\[ToolExecutor\] PreToolUse hook BLOCK: ([a-zA-Z0-9_]+), output=本次仅允许读样本",
+            r"\[ToolResources\] PreToolUse hook BLOCK: ([a-zA-Z0-9_]+), output=本次仅允许读样本",
             log.read_text(encoding="utf-8", errors="replace"),
         )
         if log.is_file()

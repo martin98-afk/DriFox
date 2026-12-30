@@ -297,7 +297,7 @@ class TestRerenderWelcomeCard:
     """_rerender_welcome_card：workdir 延迟同步完成后强制重渲染看板 tab
 
     修复背景（2026-08-13）：project-dashboard 看板依赖 project_root，
-    软件启动/项目切换瞬间 workdir 尚未同步到 tool_executor，UI provider
+    软件启动/项目切换瞬间 workdir 尚未同步到 tool_resources，UI provider
     返回空 project_root（此前是 os.getcwd() 兜底 → 误显示软件启动目录的
     git 信息）。_sync_working_directory 延迟同步完成后必须强制重渲染
     欢迎卡片，否则看板停留在"未检测到 git 项目"。

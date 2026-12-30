@@ -92,7 +92,7 @@ def test_five_oauth_providers_registered_with_independent_family():
 
 
 def test_oauth_providers_grouped_as_oauth(monkeypatch):
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
     from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import _group_of
 
     live = ProviderRegistry()
@@ -342,7 +342,7 @@ def test_auth_error_hook_only_on_refreshable_providers():
 
 
 def test_codex_adapter_forces_responses_protocol():
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
     spec = importlib.util.spec_from_file_location(
         "_test_codex_adapter", _ADAPTERS_DIR / "codex_oauth_family.py"
@@ -351,7 +351,7 @@ def test_codex_adapter_forces_responses_protocol():
     spec.loader.exec_module(mod)
 
     reg = ModelAdapterRegistry()
-    mod.register(reg)
+    mod.register({"model.adapter.register": reg.register})
     adapter = reg.resolve({"provider_name": "OpenAI Codex (OAuth)"})
     assert adapter is not None and adapter.id == "codex-oauth-family"
     flags = adapter.protocol_flags({"provider_name": "OpenAI Codex (OAuth)"})

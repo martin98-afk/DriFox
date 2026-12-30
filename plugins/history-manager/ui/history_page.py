@@ -357,7 +357,7 @@ class _ProjectSelectorHeader(QFrame):
 def _history_api():
     """历史会话只读面（``session.history`` 能力）；未授权/未就绪时返回 None。
 
-    原实现直连 ``plugins.session_storage.utils.history_manager.HistoryManager`` 单例，绕过了能力
+    原实现直连 ``plugins.storage_backend.utils.history_manager.HistoryManager`` 单例，绕过了能力
     声明与审计：插件能拿到多少历史数据，审核侧完全看不见。
     """
     return _caps("session.history")

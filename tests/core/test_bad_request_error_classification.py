@@ -11,7 +11,7 @@
 import httpx
 import pytest
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.model_backend.inference.model_exchange import ModelExchange
 
 
 class _SignalStub:

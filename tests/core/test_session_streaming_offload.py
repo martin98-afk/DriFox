@@ -15,9 +15,9 @@ if str(_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from plugins.session_storage.store.session_repository import merge_extras_into  # noqa: E402
-from plugins.session_storage.store.session_store import SessionStore  # noqa: E402
-from plugins.session_storage.utils.db_manager import DatabaseManager  # noqa: E402
+from plugins.storage_backend.store.session_repository import merge_extras_into  # noqa: E402
+from plugins.storage_backend.store.session_store import SessionStore  # noqa: E402
+from plugins.storage_backend.utils.db_manager import DatabaseManager  # noqa: E402
 
 OFFLOAD_KEYS = ("reasoning_content", "arguments", "diff")
 

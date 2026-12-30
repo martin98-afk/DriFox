@@ -12,7 +12,7 @@ import pytest
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QLabel
 
-from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 @pytest.fixture()
@@ -201,7 +201,7 @@ def test_capability_group_appears_for_declared_type(monkeypatch):
             return _FakeRegistry()
 
     # provider_setting_card 模块级已 import ProviderRegistry，patch 模块属性
-    monkeypatch.setattr("plugins.conversation_engine.registries.provider_registry.ProviderRegistry", _Holder)
+    monkeypatch.setattr("plugins.model_backend.registries.provider_registry.ProviderRegistry", _Holder)
     assert mod.capability_sections_for_wall() == [("image_generation", "图像生成")]
 
 

@@ -17,7 +17,7 @@ from drifox_zero.sdk import (
     use,
 )
 
-tool_result_persister = use("service.tool_runtime:tool_result_persister")
+tool_result_persister = use("service.tool_service:tool_result_persister")
 
 _ERROR = re.compile(r"\b(?:error|exception|failed|fatal|traceback|panic|failure)\b|错误|失败|异常", re.I)
 _WARN = re.compile(r"\bwarn(?:ing)?\b|警告", re.I)
@@ -135,4 +135,4 @@ class ExcerptTier:
 
 
 def register(registry):
-    registry.register(ExcerptTier())
+    registry["context.tier.register"](ExcerptTier())

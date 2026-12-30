@@ -15,7 +15,7 @@ import pytest
 from PyQt5.QtCore import QObject
 
 from plugins.extension_host.host import PluginHostService
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.session_backend.core.conversation.backend import ChatBackend
 from plugins.extension_host.managers.plugin_manager import PluginManager
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 

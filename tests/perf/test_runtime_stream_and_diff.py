@@ -25,7 +25,7 @@ def _measure(label, action):
 
 
 def test_runtime_scans(plugin_reload_host, monkeypatch):
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
     from plugins.extension_host.loaders import runtime_component_loader as runtime
 
     pm, _ = plugin_reload_host
@@ -93,7 +93,7 @@ def test_long_text_after_tool():
 
 
 def test_stream_events():
-    from plugins.conversation_engine.core.workers.stream_sink_context import StreamSinkContext
+    from plugins.model_backend.inference.stream_sink_context import StreamSinkContext
 
     mod = import_module("plugins.system-stream-sinks.stream_sinks.openai_chat")
     sink = mod.OpenAIChatStreamSink()

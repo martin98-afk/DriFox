@@ -6,9 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.message_content import normalize_artifact_items
+from plugins.session_backend.core.conversation.message_content import normalize_artifact_items
 from plugins.qt_frontend.widgets.long_message import LongMessageEdit
-from plugins.session_storage.utils.history_manager import HistoryManager
+from plugins.storage_backend.utils.history_manager import HistoryManager
 
 
 @pytest.mark.perf

@@ -22,9 +22,9 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 import plugins.qt_frontend.main_widget as mw
-from plugins.conversation_engine.core.context.builder import ContextBudgetAllocator
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
-from plugins.conversation_engine.core.conversation.message_content import consolidate_messages
+from plugins.context_pipeline.core.context.builder import ContextBudgetAllocator
+from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.session_backend.core.conversation.message_content import consolidate_messages
 
 
 def _make_widget(initial_messages: list, *, is_streaming: bool = True, is_temp: bool = False):

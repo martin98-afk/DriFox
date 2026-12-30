@@ -18,7 +18,7 @@ import time
 
 import pytest
 
-from plugins.tool_runtime.team import team_manager as tm_mod
+from plugins.tool_backend.team import team_manager as tm_mod
 
 
 @pytest.fixture

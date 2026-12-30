@@ -54,7 +54,7 @@ from .overlays import _dialog_btn
 from .sections import _btn_style
 from .sections import _host_window as _dialog_parent
 
-subagent_executor_registry = use("service.conversation_engine:subagent_executor_registry")
+subagent_executor_registry = use("service.runtime_service:subagent_executor_registry")
 
 _MANAGER_MODULE_NAME = "assistant_hub_manager"
 

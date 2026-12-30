@@ -13,10 +13,10 @@ from pathlib import Path
 
 import pytest
 
-from plugins.tool_runtime.team import team_manager as tm_mod
+from plugins.tool_backend.team import team_manager as tm_mod
 
 try:
-    from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+    from plugins.tool_backend.loaders.plugin_tool_loader import load_plugin_tools
 except Exception:  # pragma: no cover
     load_plugin_tools = None
 

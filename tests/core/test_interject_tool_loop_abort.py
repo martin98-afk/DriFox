@@ -14,7 +14,7 @@ def test_interject_skips_pending_tool_calls_with_protocol_results():
     model._has_pending_interject = lambda: True
 
     def reply(messages, **kwargs):
-        if model._loop_round_count == 1:
+        if model._owner._loop_round_count == 1:
             for i, tool in enumerate(tools, 1):
                 cid = f"call-{i}"
                 model._current_tool_calls[cid] = dict(id=cid, function=dict(**tool["function"], arguments="{}"))

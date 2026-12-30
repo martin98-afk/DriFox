@@ -9,10 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.tool_runtime.runtime.capability_delivery import bind_review
-from plugins.tool_runtime.runtime.delivery_evidence import TurnEvidence, delivery_state
+from plugins.tool_backend.runtime.capability_delivery import bind_review
+from plugins.tool_backend.runtime.delivery_evidence import TurnEvidence, delivery_state
 from drifox_zero import sdk
-from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
 from tests.core.tool_discovery_fixtures import direct as direct
 from tests.core.test_capability_delivery import run as run
 from tests.core.tool_discovery_fixtures import _worker
@@ -174,7 +174,7 @@ def test_hidden_discovery_and_opaque_alternatives(host):
     ],
 )
 def test_command_entry_is_not_a_text_search(command, expected):
-    from plugins.tool_runtime.runtime.capability_acceptance import is_test_command
+    from plugins.tool_backend.runtime.capability_acceptance import is_test_command
 
     assert is_test_command(command) is expected
 
@@ -276,7 +276,7 @@ def _run_test(state, command, status, *, workdir="/workspace", timeout=22, count
 
 def _script_trace(state, lab, *, success=False, extra=None, **changes):
     ptc = import_module("plugins.system-ptc.tools.programmatic")
-    ptc.register(_PluginRegistryProxy(lab.reg, "system-ptc"))
+    ptc.register({"tool.provider.register": _PluginRegistryProxy(lab.reg, "system-ptc").register})
     totals = {"grep": {"calls": 2, "failures": 2}, "read": {"calls": 2, "failures": 0}}
     if extra:
         totals.update(extra)
@@ -510,7 +510,7 @@ def test_script_uncertainty_does_not_mask_real_failed_receipt(host, lab):
 
 
 def test_delivery_activity_sanitized_and_separate_from_json(lab, run):
-    from plugins.conversation_engine.core.context.activity import clean_activity
+    from plugins.context_pipeline.core.context.activity import clean_activity
     from plugins.qt_frontend.widgets.render.context_activity import render_activity
 
     lab.add("submit", "提交", lambda: sdk.ToolResult(True, "ok", data=job("failed")))

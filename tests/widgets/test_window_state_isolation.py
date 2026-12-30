@@ -4,7 +4,7 @@ window_state 通用窗口级状态容器测试（插件化 M5+：services["windo
 
 覆盖：
 1. window_state_set/get/delete 基本存取 + 默认值 + 覆盖 + 删除返回值
-2. 两个 ToolExecutor 实例互不干扰（窗口隔离核心断言）
+2. 两个 ToolResources 实例互不干扰（窗口隔离核心断言）
 3. services["window_state"] 注入 → todowrite/todoread 按会话键走窗口状态（ToolResult.todos 回传）
 4. 同窗口不同会话的待办互不覆盖/互不清空（键 todo:<session_id>）
 5. 无 services 时降级 task_tools 模块级
@@ -28,7 +28,7 @@ from PyQt5.QtWidgets import QApplication
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
 
-from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+from plugins.tool_backend.execution.resources import ToolResources
 
 # 加载 task_tools 插件模块（plugins/ 非 Python 包，_load_module 模式）
 _PLUGIN_TOOLS = PROJECT_ROOT / "plugins" / "system-core" / "tools"
@@ -52,15 +52,15 @@ def qt_app():
 
 
 def _new_executor():
-    """轻量构造 ToolExecutor（__new__ 绕过 __init__，仅初始化 window_state 容器）。"""
-    ex = ToolExecutor.__new__(ToolExecutor)
+    """轻量构造 ToolResources（__new__ 绕过 __init__，仅初始化 window_state 容器）。"""
+    ex = ToolResources.__new__(ToolResources)
     ex._window_state = {}
     ex._window_state_lock = threading.Lock()
     return ex
 
 
 def _ws_services(ex):
-    """构造 services["window_state"] 注入字典（与 tool_executor 注入逻辑一致）。"""
+    """构造 services["window_state"] 注入字典（与 tool_resources 注入逻辑一致）。"""
     return {
         "window_state": {
             "get": ex.window_state_get,
@@ -129,7 +129,7 @@ class TestWindowStateBasic:
 
 
 class TestWindowIsolation:
-    """两个 ToolExecutor 实例（两个窗口）状态互不干扰"""
+    """两个 ToolResources 实例（两个窗口）状态互不干扰"""
 
     def test_same_key_different_instances_isolated(self):
         ex1 = _new_executor()

@@ -129,13 +129,13 @@ def _wait_idle_init(mw, qtbot) -> None:
 
 @pytest.fixture()
 def flow(ui_app, qtbot):
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     tm = ui_app["tm"]
     mw = ui_app["chat_window"]
     _wait_idle_init(mw, qtbot)
     # 只有测试在引擎内部替换假执行器。Qt 客户端没有后端对象访问入口。
-    from plugins.conversation_engine.services.clients import by_scope
+    from plugins.session_backend.services.clients import by_scope
 
     backend = by_scope(mw._window_id).backend
     assert backend is not mw.backend
@@ -223,9 +223,9 @@ def flow(ui_app, qtbot):
 
 def _seed_session(mw, sid: str, title: str, messages: list) -> None:
     """把会话写入隔离历史库 + SessionManager，供 _switch_to_session_by_id 读取。"""
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
-    from plugins.conversation_engine.services.clients import by_scope
+    from plugins.session_backend.services.clients import by_scope
 
     sm = by_scope(mw._window_id).session_manager
     sess = ChatSession(name=title)
@@ -306,7 +306,7 @@ def test_first_send_preserves_draft_workbench(flow, monkeypatch, entry):
 
 
 def test_switch_away_keeps_background_stream_and_switch_back_restores_ui(flow):
-    from plugins.conversation_engine.core.conversation.activity import ActivityState
+    from plugins.session_events.activity import ActivityState
 
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
@@ -477,7 +477,7 @@ def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
 
 def test_background_and_foreground_streams_run_concurrently(flow):
     """并发对话：A 后台流与 B 前台流同时运行、事件互相隔离、先完成后切回。"""
-    from plugins.conversation_engine.core.conversation.activity import ActivityState
+    from plugins.session_events.activity import ActivityState
 
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
@@ -543,7 +543,7 @@ def test_background_and_foreground_streams_run_concurrently(flow):
 
 def test_parallel_limit_queues_and_auto_dispatches(flow):
     """并行槽满：前台 B 发送排队；A 结束后服务自动派发 B（stream_started 驱动 UI 进流式）。"""
-    from plugins.conversation_engine.core.conversation.activity import ActivityState
+    from plugins.session_events.activity import ActivityState
 
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
@@ -631,7 +631,7 @@ def test_project_switch_from_conversation_has_immediate_home(flow, monkeypatch, 
 def test_new_chat_while_streaming_keeps_stream_uninterrupted(flow):
     """流式中点「新建会话」（真实入口 tm.enter_new_chat）：旧会话转后台继续流，
     不得 stop_streaming 打断；新会话绑定 UI 且窗口状态复位为空闲。"""
-    from plugins.conversation_engine.core.conversation.activity import ActivityState
+    from plugins.session_events.activity import ActivityState
 
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
@@ -680,7 +680,7 @@ def test_new_chat_while_streaming_keeps_stream_uninterrupted(flow):
 def test_history_panel_switch_keeps_stream_and_row_has_project_icon(flow):
     """历史面板点另一个会话（_load_session_from_record）：旧会话不停流；
     活动行带会话项目 → 条上项目 icon 有值（折叠态窄条不再空白）。"""
-    from plugins.conversation_engine.core.conversation.activity import ActivityState
+    from plugins.session_events.activity import ActivityState
 
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
@@ -796,7 +796,7 @@ def test_handoff_action_bundle_continues_in_new_session(flow, monkeypatch):
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
     )
-    from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
+    from plugins.session_backend.core.conversation.action_queue import get_action_queue
 
     sa = mw.session_manager.get_current_session()
     sid_a = sa.session_id
@@ -852,7 +852,7 @@ def test_handoff_action_bundle_from_background_session_continues_in_new_session(
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
     )
-    from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
+    from plugins.session_backend.core.conversation.action_queue import get_action_queue
 
     # 源会话 A：当前会话，发消息进入流式
     sa = mw.session_manager.get_current_session()
@@ -916,7 +916,7 @@ def test_handoff_action_from_background_session_keeps_current_view(flow, monkeyp
     )
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
+    from plugins.session_backend.core.conversation.action_queue import get_action_queue
     from tests.plugins.test_handoff_plugin_hooks import _load_hook
 
     sa = mw.session_manager.get_current_session()
@@ -1001,7 +1001,7 @@ def test_handoff_action_from_current_session_switches_to_new_session(flow, monke
     )
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
+    from plugins.session_backend.core.conversation.action_queue import get_action_queue
     from tests.plugins.test_handoff_plugin_hooks import _load_hook
 
     sa = mw.session_manager.get_current_session()
@@ -1062,7 +1062,7 @@ def test_handoff_action_from_current_session_switches_to_new_session(flow, monke
 
 def test_pending_queue_is_per_session_and_background_finish_continues(flow):
     """排队消息按会话归属：切会话不丢；旧会话后台流结束自动定向续发到它自己的会话。"""
-    from plugins.conversation_engine.core.conversation.activity import ActivityState
+    from plugins.session_events.activity import ActivityState
 
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
@@ -1376,7 +1376,7 @@ def test_switch_to_session_syncs_project_workdir(flow, tmp_path):
     """跨项目切会话（_switch_to_session_by_id）：工作目录必须跟随会话所属项目。
 
     回归：该路径缺 _sync_working_directory —— 窗口 _current_project 已切到会话
-    项目，但 tool_executor._workdir 仍停在上一个会话项目的目录；前台会话
+    项目，但 tool_resources._workdir 仍停在上一个会话项目的目录；前台会话
     get_session_workdir 直接取 executor._workdir，导致上下文 project_root /
     工具 cwd 串到旧项目，发消息时 metadata["workdir"] 也被写成旧项目目录。
     """
@@ -1385,7 +1385,7 @@ def test_switch_to_session_syncs_project_workdir(flow, tmp_path):
     )
     import os
 
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     dir_a = tmp_path / "proj_a"
     dir_b = tmp_path / "proj_b"
@@ -1396,7 +1396,7 @@ def test_switch_to_session_syncs_project_workdir(flow, tmp_path):
     old_project = mw._current_project
     old_workdirs = dict(mw._current_workdir)
     old_key = getattr(mw, "_last_synced_wd_key", None)
-    old_wd = backend.tool_executor.get_workdir()
+    old_wd = backend.tool_resources.get_workdir()
     try:
         mm.set_working_directory(proj_a, str(dir_a))
         mm.set_working_directory(proj_b, str(dir_b))
@@ -1406,7 +1406,7 @@ def test_switch_to_session_syncs_project_workdir(flow, tmp_path):
         mw._current_workdir[proj_a] = str(dir_a)
         mw._last_synced_wd_key = None
         mw._sync_working_directory()
-        assert backend.tool_executor.get_workdir() == str(dir_a)
+        assert backend.tool_resources.get_workdir() == str(dir_a)
 
         # 项目 B 的历史会话
         sid_b = "ui-flow-proj-b"
@@ -1428,7 +1428,7 @@ def test_switch_to_session_syncs_project_workdir(flow, tmp_path):
             return os.path.normcase(os.path.normpath(str(p)))
 
         assert mw._current_project == proj_b
-        assert _norm(backend.tool_executor.get_workdir()) == _norm(dir_b), (
+        assert _norm(backend.tool_resources.get_workdir()) == _norm(dir_b), (
             "切会话后 executor workdir 必须跟随会话项目"
         )
         assert _norm(backend.get_session_workdir(sid_b)) == _norm(dir_b)
@@ -1443,7 +1443,7 @@ def test_switch_to_session_syncs_project_workdir(flow, tmp_path):
         mw._current_workdir.update(old_workdirs)
         mw._last_synced_wd_key = old_key
         try:
-            backend.tool_executor.set_workdir(old_wd)
+            backend.tool_resources.set_workdir(old_wd)
         except Exception:
             pass
         try:

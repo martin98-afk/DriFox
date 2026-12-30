@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.context.request import RequestContext
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.model_backend.inference.request import RequestContext
+from plugins.session_backend.core.conversation.chat_session import ChatSession
 from plugins.foundation.infra.token_estimator import count_messages_tokens
 from tests.core.test_codex_context import CONFIG, SYSTEM, group, reply, settings as settings, user, wire
 from tests.core.test_capability_delivery import EXEC, SEARCH, TARGET, run as run
@@ -152,7 +152,7 @@ def test_oversized_turn_keeps_recent_complete_groups_across_compactions(settings
     assert count_messages_tokens(result) == ctx.estimated_tokens
 
 def test_plugin_may_restrict_and_stop_without_steering(monkeypatch, lab):
-    from plugins.conversation_engine import session_events
+    from plugins.session_events import session_events
     from tests.core.tool_discovery_fixtures import _worker
 
     def callback(event, ctx):

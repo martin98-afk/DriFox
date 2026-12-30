@@ -5,8 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import approval
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.approval_backend import review as approval
+from plugins.session_backend.core.conversation.backend import ChatBackend
 
 
 @pytest.fixture

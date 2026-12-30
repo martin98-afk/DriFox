@@ -91,7 +91,7 @@ $devScripts = 'plugins/system-skills/skills/drifox-dev/scripts'
 | 工作目录 | 当前 DriFox 仓库根目录（示例命令从这里执行） |
 | 关键文档 | `AGENTS.md`、`README.md`、`CHANGELOG.md`、`CONTRIBUTING.md` |
 
-文件行数、版本和工作区状态会随开发变化。查看当前源码或 Git；需要跨会话追踪时记录到快照。大型窗口组件已有 `plugins/qt_frontend/widgets/modules/` 和 `plugins/conversation_engine/core/` 协作模块，可先检索现有职责归属。
+文件行数、版本和工作区状态会随开发变化。查看当前源码或 Git；需要跨会话追踪时记录到快照。大型窗口组件已有 `plugins/qt_frontend/widgets/modules/` 和 `plugins/session_backend/core/` 协作模块，可先检索现有职责归属。
 
 ---
 

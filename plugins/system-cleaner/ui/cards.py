@@ -2,7 +2,7 @@
 """SystemCleanerCard 浮动卡片 — 一键清理 DriFox 缓存垃圾，释放磁盘空间与内存
 
 设计约束（闭包）：
-- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
+- 不导入 plugins.session_backend.core 或 plugins.qt_frontend.widgets 内部的任何模块
 - 所有文件操作通过 os/shutil/stdlib 完成
 - 内存读取通过 psutil 完成
 """

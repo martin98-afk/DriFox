@@ -28,14 +28,14 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from plugins.qt_frontend.widgets.render_helpers import render_tool_block
 
 
 @pytest.fixture(autouse=True)
 def fresh_registry_with_plugins(isolated_tools):
     """重置 registry 并加载系统插件（edit/write 的 render 闭包来自插件）"""
-    from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+    from plugins.tool_backend.loaders.plugin_tool_loader import load_plugin_tools
 
     load_plugin_tools()
 

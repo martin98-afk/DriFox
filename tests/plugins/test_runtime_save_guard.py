@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 from plugins.extension_host.loaders import runtime_component_loader as runtime
 from plugins.extension_host.loaders import tool_preflight
 from tools.eol_guard import write_text_keep_eol as write
@@ -36,7 +36,7 @@ def loaded(plugin_reload_host, monkeypatch):
     loader = runtime.RuntimeComponentLoader(_COMPONENT, registry)
     watcher = runtime._RuntimeWatcher(loader, _COMPONENT)
     monkeypatch.setattr(runtime, "_plugin_roots", lambda: [pm._SYSTEM_PLUGIN_DIR])
-    monkeypatch.setattr(runtime, "ensure_loop_policy_watcher", lambda: watcher)
+    monkeypatch.setattr(runtime, "ensure_runtime_watcher", lambda component: watcher)
     monkeypatch.setattr(tool_preflight, "_pending", {})
     monkeypatch.setattr(runtime, "_recent_code", runtime.OrderedDict())
     assert host._do_single_reload(_NAME, _COMPONENT)[_COMPONENT]

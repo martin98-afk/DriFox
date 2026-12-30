@@ -15,9 +15,10 @@
 | `drifox-zero/drifox_zero/` | 发现、依赖排序、能力池、作用域、事件、撤销、更新事务 |
 | `plugins/foundation/` | 配置、应用路径、日志、状态、线程和事件调度 |
 | `plugins/extension_host/` | 应用插件目录、配置和授权、组件加载器、文件监听、已安装扩展兼容 |
-| `plugins/conversation_engine/` | 对话、会话、模型、上下文、生成任务和相关契约 |
-| `plugins/session_storage/` | 会话存储、历史查询、序列化落盘相关服务 |
-| `plugins/tool_runtime/` | 工具发现和执行、MCP、任务及协作 |
+| `plugins/session_service/`、`plugins/event_service/`、`plugins/permission_service/` | 全局会话、统一事件、权限与审批 |
+| `plugins/runtime_service/`、`plugins/model_service/`、`plugins/context_service/`、`plugins/hook_service/` | 运行时选择、统一模型、上下文与 Hook 管理 |
+| `plugins/session_storage/` | 存储契约、引擎选择和数据库授权，历史与落盘由 `storage_backend` 等实现插件提交 |
+| `plugins/tool_service/` | 工具登记、发现、资源生命周期和单次调用绑定，编排由智能体运行时负责 |
 | `plugins/integrations/` | 外部平台契约、认证、同步和集成 |
 | `plugins/qt_frontend/` | Qt 进程入口、单实例、事件循环适配、窗口与控件、主题、页面、布局、前端服务和现场刷新 |
 | `plugins/cli/` | 命令行入口、单次执行和无窗口服务进程 |
@@ -84,7 +85,7 @@
 
 ### 会话如何到达 IM
 
-1. `conversation_engine/services/__init__.py` 发布 `session.background`。窗口切换、聚焦和 `session.lifecycle` 由 `qt_frontend` 提供。后台会话可以独立于所有窗口运行。
+1. `session_service/services/__init__.py` 发布 `session.background`。窗口切换、聚焦和 `session.lifecycle` 由 `qt_frontend` 提供。后台会话可以独立于所有窗口运行。
 2. `system-im/services/__init__.py` 用 `pool.inject` 等待 `session.background`、`ui.events` 和 `plugin.config.read`，就绪后由网关管理平台连接。设置卡的重新挂载不需要重建连接。
 3. 平台插件声明所需的 `service.system-im:register_platform` 或 `service.system-im:send` 等具体操作。只有实际使用的操作才需要出现在清单里。
 4. 上游停用时，下游绑定先释放。依赖恢复后使用新一代服务。仅修改 Qt 外观时不重新发布会话和 IM 服务。
@@ -115,7 +116,7 @@ def apply(ctx):
 
 ### 社区插件接入 0.8.0
 
-新插件从 `drifox_zero.sdk` 导入公开类型，直接使用当前回调注入的 `ctx["capabilities"]`。没有回调上下文时，使用 `caps_for` 或 `pool_for` 指明调用入口。能力池中的 `agent.read` 是智能体管理器，`tool.execute` 是取得当前窗口执行器的工厂。
+新插件从 `drifox_zero.sdk` 导入公开类型，直接使用当前回调注入的 `ctx["capabilities"]`。没有回调上下文时，使用 `caps_for` 或 `pool_for` 指明调用入口。能力池中的 `agent.read` 是智能体管理器。使用 `engine.stack` 创建会话时由宿主绑定工具资源，插件不接触执行器。
 
 | 能力 | 入口 | 约束 |
 | --- | --- | --- |
@@ -161,7 +162,7 @@ python cli.py plugin unlink ~/work/echo-demo
 
 ```bash
 python cli.py plugin capabilities session --surface ui
-python cli.py plugin capabilities --owner conversation_engine --json
+python cli.py plugin capabilities --owner session_service --json
 python cli.py plugin inspect session.command
 python cli.py plugin inspect service.frontend-gateway:serve --json
 python cli.py plugin types --lang python > plugin_types.py

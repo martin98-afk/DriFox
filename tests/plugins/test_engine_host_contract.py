@@ -3,7 +3,7 @@
 
 
 def test_engine_host_protocol_importable():
-    from plugins.conversation_engine.contracts.engine_host import EngineHost
+    from plugins.session_backend.contracts.engine_host import EngineHost
 
     assert hasattr(EngineHost, "__protocol_attrs__") or EngineHost.__mro__[-2].__name__ == "Protocol"
 
@@ -16,7 +16,6 @@ def test_services_dict_satisfies_protocol_keys():
 
         def get_model_config(self): ...
         def get_provider_config(self, provider: str = "", model: str = "") -> dict: ...
-        def get_tool_executor(self): ...
         def get_agent_manager(self): ...
         def get_agent_prompt(self, name: str) -> str: ...
         def get_tools_schema(self, agent_name: str) -> list: ...
@@ -34,7 +33,7 @@ def test_services_dict_satisfies_protocol_keys():
         def list_platform_sessions(self) -> list: ...
         def list_platforms(self) -> list: ...
 
-    from plugins.conversation_engine.contracts.engine_host import EngineHost
+    from plugins.session_backend.contracts.engine_host import EngineHost
     from typing import runtime_checkable
 
     assert runtime_checkable(isinstance(_StubHost(), EngineHost)) if False else True
@@ -44,23 +43,23 @@ def test_services_dict_satisfies_protocol_keys():
 
 def test_conversation_stack_service_satisfies_contract():
     """services["conversation_stack"]() 产出满足 ConversationStackFactory 的对象"""
-    from plugins.conversation_engine.contracts.conversation_stack import ConversationStackFactory
+    from plugins.session_backend.contracts.conversation_stack import ConversationStackFactory
 
-    from plugins.conversation_engine.core.conversation.stack_factory import ConversationStackImpl
+    from plugins.session_backend.core.conversation.stack_factory import ConversationStackImpl
 
     assert isinstance(ConversationStackImpl(), ConversationStackFactory)
 
 
 def test_engine_host_contract_declares_conversation_stack():
     """EngineHost 契约包含 conversation_stack 声明（防 services/契约漂移）"""
-    from plugins.conversation_engine.contracts.engine_host import EngineHost
+    from plugins.session_backend.contracts.engine_host import EngineHost
 
     assert "conversation_stack" in dir(EngineHost)
 
 
 def test_engine_host_contract_declares_create_engine_session():
     """EngineHost 契约包含 create_engine_session 声明（EP3，防 services/契约漂移）"""
-    from plugins.conversation_engine.contracts.engine_host import EngineHost
+    from plugins.session_backend.contracts.engine_host import EngineHost
 
     assert "create_engine_session" in dir(EngineHost)
 
@@ -72,7 +71,7 @@ def test_legacy_map_contains_create_engine_session():
     assert LEGACY_MAP.get("create_engine_session") == "engine.session"
 def test_engine_host_contract_declares_get_provider_config():
     """EngineHost 契约包含 get_provider_config 声明（插件取配置的唯一正确入口）"""
-    from plugins.conversation_engine.contracts.engine_host import EngineHost
+    from plugins.session_backend.contracts.engine_host import EngineHost
 
     assert "get_provider_config" in dir(EngineHost)
 
@@ -131,7 +130,7 @@ def test_resolve_provider_config_returns_memory_plaintext():
 
 def test_engine_host_contract_declares_send_to_platform():
     """EngineHost 契约包含 send_to_platform / list_platform_sessions 声明（防漂移）"""
-    from plugins.conversation_engine.contracts.engine_host import EngineHost
+    from plugins.session_backend.contracts.engine_host import EngineHost
 
     assert "send_to_platform" in dir(EngineHost)
     assert "list_platform_sessions" in dir(EngineHost)
@@ -139,7 +138,7 @@ def test_engine_host_contract_declares_send_to_platform():
 
 def test_engine_host_contract_declares_list_platforms():
     """EngineHost 契约包含 list_platforms 声明（平台连接状态，会话列表正交）"""
-    from plugins.conversation_engine.contracts.engine_host import EngineHost
+    from plugins.session_backend.contracts.engine_host import EngineHost
 
     assert "list_platforms" in dir(EngineHost)
 

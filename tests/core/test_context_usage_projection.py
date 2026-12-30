@@ -9,8 +9,8 @@
 """
 import pytest
 
-from plugins.conversation_engine.core.context.builder import TOOL_RESULT_MAX_LEN, prune_tool_result
-from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+from plugins.context_pipeline.core.context.builder import TOOL_RESULT_MAX_LEN, prune_tool_result
+from plugins.session_backend.core.engines.ui.engine import UIEngine
 from plugins.foundation.infra.token_estimator import per_message_tokens
 
 
@@ -38,7 +38,7 @@ def _engine(session, model="gpt-4o"):
     engine._get_model_config = lambda: {"model": model, "max_tokens": 8000}
     engine._current_agent = "build"
     engine._get_agent_manager = lambda: _FakeAgentMgr()
-    engine._tool_executor = type("TE", (), {"_builtin_tools": None})()
+    engine._tool_resources = type("TE", (), {"_builtin_tools": None})()
     engine._backend = None
     engine._callbacks = {}
     engine._api_mode = False

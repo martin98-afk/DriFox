@@ -15,7 +15,7 @@ def test_tool_disclosure(ui_app, qtbot, ui_capture, monkeypatch):
     chat = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
     # 其他插件测试可能已卸载全部工具。为此组提供独立的固定数据。
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     registry = ToolRegistry.get_instance()
     names = [f"panel_motion_{i}" for i in range(4)]

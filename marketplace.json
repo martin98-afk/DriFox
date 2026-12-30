@@ -117,8 +117,8 @@
             }
         },
         {
-            "name": "conversation_engine",
-            "description": "负责会话、后台运行、对话引擎、上下文、模型与智能体服务",
+            "name": "session_service",
+            "description": "客户端、会话状态、生命周期与历史",
             "version": "1.0.0",
             "author": "unknown",
             "license": "GPL-3.0-or-later",
@@ -126,14 +126,326 @@
             "source": {
                 "type": "git-subdir",
                 "url": "https://github.com/martin98-afk/DriFox",
-                "path": "plugins/conversation_engine",
+                "path": "plugins/session_service",
                 "ref": "master"
             },
             "components": {
                 "services": true
             },
             "display_name": {
-                "zh": "对话引擎"
+                "zh": "全局会话管理"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "session_backend",
+            "description": "客户端、会话状态、生命周期与历史",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/session_backend",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "全局会话实现"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "runtime_service",
+            "description": "选择内核、创建执行会话与派发子任务",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/runtime_service",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "智能体运行时管理"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "runtime_bridge",
+            "description": "选择内核、创建执行会话与派发子任务",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/runtime_bridge",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "智能体运行时实现"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "model_service",
+            "description": "供应商、模型协议、传输与流式响应",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/model_service",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "统一模型管理"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "model_backend",
+            "description": "供应商、模型协议、传输与流式响应",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/model_backend",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "统一模型实现"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "context_service",
+            "description": "预算、分层策略与上下文投影",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/context_service",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "上下文管理"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "context_pipeline",
+            "description": "预算、分层策略与上下文投影",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/context_pipeline",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "上下文实现"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "hook_service",
+            "description": "钩子注册、策略与分发",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/hook_service",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "钩子管理"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "hook_dispatch",
+            "description": "钩子注册、策略与分发",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/hook_dispatch",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "钩子实现"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "permission_service",
+            "description": "权限判断、审批请求与回答",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/permission_service",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "权限与审批管理"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "approval_backend",
+            "description": "权限判断、审批请求与回答",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/approval_backend",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "权限与审批实现"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "event_service",
+            "description": "会话事件、活动状态与订阅",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/event_service",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "统一事件流管理"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "session_events",
+            "description": "会话事件、活动状态与订阅",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/session_events",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "统一事件流实现"
             },
             "icon": {
                 "light": "icon.svg",
@@ -1541,8 +1853,8 @@
             }
         },
         {
-            "name": "tool_runtime",
-            "description": "负责工具调度、团队、能力学习、执行策略、LSP 与 MCP 服务",
+            "name": "tool_service",
+            "description": "工具注册与执行、MCP、团队和工作区",
             "version": "1.0.0",
             "author": "unknown",
             "license": "GPL-3.0-or-later",
@@ -1550,14 +1862,38 @@
             "source": {
                 "type": "git-subdir",
                 "url": "https://github.com/martin98-afk/DriFox",
-                "path": "plugins/tool_runtime",
+                "path": "plugins/tool_service",
                 "ref": "master"
             },
             "components": {
                 "services": true
             },
             "display_name": {
-                "zh": "工具运行时"
+                "zh": "外部工具管理"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
+            "name": "tool_backend",
+            "description": "工具注册与执行、MCP、团队和工作区",
+            "version": "1.0.0",
+            "author": "unknown",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/tool_backend",
+                "ref": "master"
+            },
+            "components": {
+                "services": true
+            },
+            "display_name": {
+                "zh": "外部工具实现"
             },
             "icon": {
                 "light": "icon.svg",

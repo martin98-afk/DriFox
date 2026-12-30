@@ -168,8 +168,8 @@ def test_example_in_host(tmp_path, example, qapp, monkeypatch):
     assert manifest["api_version"] == 2 and not catalog.unknown_declared(manifest["capabilities"])
     if info.has_component("tools"):
         from plugins.qt_frontend.contracts.tool_result_view import prepare_result_view
-        from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
-        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_backend.loaders.plugin_tool_loader import _run_register
+        from plugins.tool_backend.toolkit.registry import ToolRegistry
 
         registry = ToolRegistry()
         monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)

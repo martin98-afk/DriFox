@@ -8,12 +8,13 @@ tool_name.startswith("mcp__") 必进 → 未配置 MCP 环境（property 守卫�
 """
 from types import SimpleNamespace
 
-from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+from plugins.tool_backend.execution.resources import ToolResources
+from plugins.tool_backend.execution.mcp_provider import call_mcp
 
 
 def _make_executor_with_unconfigured_mcp():
-    """未配置 MCP 环境的 ToolExecutor 桩：property 语义 = None。"""
-    ex = ToolExecutor.__new__(ToolExecutor)
+    """未配置 MCP 环境的 ToolResources 桩：property 语义 = None。"""
+    ex = ToolResources.__new__(ToolResources)
     ex._builtin_tools = SimpleNamespace(mcp_manager=None)  # property 守卫的等价语义
     ex.is_valid = lambda: True
     return ex
@@ -23,7 +24,7 @@ class TestHallucinatedMcpDispatch:
     def test_unconfigured_mcp_returns_friendly_result(self):
         """未配置 MCP + mcp__ 前缀名 → 友好 ToolResult，非 AttributeError。"""
         ex = _make_executor_with_unconfigured_mcp()
-        result = ex._execute_mcp_tool("mcp__hallucinated_server__phantom_tool", {})
+        result = call_mcp(ex, "mcp__hallucinated_server__phantom_tool", {})
         assert result is not None
         assert result.success is False
         assert "未连接" in result.error and "请先配置" in result.error
@@ -33,7 +34,7 @@ class TestHallucinatedMcpDispatch:
         ex = _make_executor_with_unconfigured_mcp()
         # 修复前：None.is_connected 抛 AttributeError（无 isinstance/str 语义）
         try:
-            result = ex._execute_mcp_tool("mcp__x__y", {})
+            result = call_mcp(ex, "mcp__x__y", {})
         except AttributeError:
             pytest_fail = True
         else:
@@ -43,10 +44,10 @@ class TestHallucinatedMcpDispatch:
 
     def test_configured_but_disconnected_also_friendly(self):
         """已配置但未连接（manager 非 None、is_connected=False）→ 同样友好错误。"""
-        ex = ToolExecutor.__new__(ToolExecutor)
+        ex = ToolResources.__new__(ToolResources)
         manager = SimpleNamespace(is_connected=False)
         ex._builtin_tools = SimpleNamespace(mcp_manager=manager)
         ex.is_valid = lambda: True
-        result = ex._execute_mcp_tool("mcp__s__t", {})
+        result = call_mcp(ex, "mcp__s__t", {})
         assert result.success is False
         assert "未连接" in result.error

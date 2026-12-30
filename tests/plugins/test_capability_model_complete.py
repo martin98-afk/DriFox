@@ -7,7 +7,7 @@ x-opencode-session 直接 400 MissingSessionID（system-question 代答实测）
 """
 import pytest
 
-from plugins.conversation_engine.capabilities import ui_core
+from plugins.session_backend.capabilities import ui_core
 
 
 class _Session:
@@ -68,7 +68,7 @@ def test_complete_follows_current_model_and_injects_session_header(calls, monkey
         seen["session_id"] = session_id
         return {"x-opencode-session": session_id or "none"}
 
-    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.provider_profile.resolve_extra_headers", fake_headers)
+    monkeypatch.setattr("plugins.model_backend.core.modelmeta.provider_profile.resolve_extra_headers", fake_headers)
     host = _Host(cfg={"模型名称": "deepseek-v4.1-flash", "API_URL": "https://opencode.ai/x", "API_KEY": "k"})
 
     out = ui_core._model_complete(host)("hi", system="SYS")
@@ -84,7 +84,7 @@ def test_complete_follows_current_model_and_injects_session_header(calls, monkey
 
 
 def test_complete_with_model_query_uses_resolver(calls, monkeypatch):
-    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.provider_profile.resolve_extra_headers", lambda *a, **k: {})
+    monkeypatch.setattr("plugins.model_backend.core.modelmeta.provider_profile.resolve_extra_headers", lambda *a, **k: {})
     host = _Host(
         cfg={"模型名称": "cur-model", "API_URL": "https://a"},
         resolved={"模型名称": "glm-5", "API_URL": "https://b"},
@@ -109,7 +109,7 @@ def test_complete_returns_empty_without_host(calls, monkeypatch):
 
 
 def test_complete_swallows_call_error(calls, monkeypatch):
-    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.provider_profile.resolve_extra_headers", lambda *a, **k: {})
+    monkeypatch.setattr("plugins.model_backend.core.modelmeta.provider_profile.resolve_extra_headers", lambda *a, **k: {})
 
     def text_boom(*args, **kwargs):
         raise RuntimeError("400 MissingSessionID")
@@ -122,7 +122,7 @@ def test_complete_swallows_call_error(calls, monkeypatch):
 
 def test_complete_passes_content_blocks_through(calls, monkeypatch):
     """多模态：content blocks 列表原样透传，不被 str() 拍平成字面量。"""
-    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.provider_profile.resolve_extra_headers", lambda *a, **k: {})
+    monkeypatch.setattr("plugins.model_backend.core.modelmeta.provider_profile.resolve_extra_headers", lambda *a, **k: {})
     host = _Host(cfg={"模型名称": "vision-model", "API_URL": "https://x"})
     blocks = [
         {"type": "text", "text": "这张图里是什么"},

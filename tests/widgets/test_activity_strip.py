@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from plugins.conversation_engine.core.conversation.activity import ActivityRow, ActivityState
+from plugins.session_events.activity import ActivityRow, ActivityState
 from plugins.qt_frontend.widgets.activity_strip import ActivityStrip
 
 

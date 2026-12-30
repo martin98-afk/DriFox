@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.session_backend.core.conversation.backend import ChatBackend
 from plugins.qt_frontend.dependencies import model_selection, project_transfer, security_settings
 
 

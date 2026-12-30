@@ -168,7 +168,7 @@ def test_stream_chart_scan(qapp):
 
 
 def test_command_value_filter(qapp, qtbot):
-    from plugins.conversation_engine.core.commands.command_manager import CommandParameter
+    from plugins.session_backend.core.commands.command_manager import CommandParameter
 
     card = CommandCard()
     qtbot.addWidget(card)

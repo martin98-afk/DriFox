@@ -9,8 +9,8 @@ import pytest
 
 from drifox_zero.capabilities.injection import BoundResource
 from drifox_zero.capabilities.registry import CapabilityRegistry
-from plugins.conversation_engine.core.conversation import events as ev
-from plugins.conversation_engine.core.conversation.service import ConversationService
+from plugins.session_events import events as ev
+from plugins.session_backend.core.conversation.service import ConversationService
 from plugins.qt_frontend.widgets.activity_strip import ActivityStrip
 
 pytestmark = pytest.mark.perf

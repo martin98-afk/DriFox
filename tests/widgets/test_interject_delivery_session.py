@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.service import ConversationService
+from plugins.session_backend.core.conversation.service import ConversationService
 
 
 @pytest.fixture(autouse=True)

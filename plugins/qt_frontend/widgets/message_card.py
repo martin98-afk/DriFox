@@ -7013,7 +7013,7 @@ class MessageCard(SimpleCardWidget):
                 # 参数尚未到达或全是 _ 占位键
                 # 用 _args_len 获取缓冲区实际接收长度作为字符数进度
                 args_len = partial_args.get("_args_len", 0)
-                # 缓冲区提前提取的 _path（chat_worker regex 提取），用于预览带真实文件名
+                # 缓冲区提前提取的 _path（运行时 regex 提取），用于预览带真实文件名
                 _path = partial_args.get("_path", "")
                 preview_args = {"path": _path} if _path else {}
                 natural = _format_natural_preview(tool_name, preview_args)

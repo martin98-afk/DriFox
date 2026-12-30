@@ -89,7 +89,7 @@ class _TrialState(local):
 
 
 class _Entry:
-    __slots__ = ("provider", "owner", "experimental", "publication", "resolve_service", "direct")
+    __slots__ = ("provider", "owner", "experimental", "publication", "resolve_service", "direct", "turn_action")
 
     def __init__(self, provider: CapabilityProvider, owner: str, experimental: bool):
         self.provider = provider
@@ -97,6 +97,7 @@ class _Entry:
         self.experimental = experimental
         self.publication: ReferenceType | None = None
         self.resolve_service: Callable | None = None
+        self.turn_action: Callable | None = None
         self.direct = False
 
 
@@ -769,7 +770,9 @@ class CapabilityRegistry:
             self._ensure_open()
             if scope.closed or not plugin or plugin != scope.plugin:
                 raise PermissionError("运行时组件已卸载或来源不符")
-            if scope not in self._runtime_scopes:
+            # 工具的常驻和试载作用域已由插件生命周期托管，不能再次作为独立入口登记。
+            if (self._scopes.get((plugin, scope.surface)) is not scope
+                    and scope not in self._trials and scope not in self._runtime_scopes):
                 self._runtime_scopes.add(scope)
                 self._index_scope(scope)
             allowed = self.resolve_declared(plugin) if declared is _UNSET else declared

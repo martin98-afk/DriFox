@@ -90,6 +90,36 @@
           "ui"
         ]
       },
+      "context.budget.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 budget_resolvers 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "context.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "context.tier.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 context_tiers 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
       "conversation.activity": {
         "flags": [
           "guard"
@@ -128,6 +158,16 @@
           "ui"
         ]
       },
+      "event.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ]
+      },
       "file.history": {
         "level": "low",
         "summary": "为当前文件工具提交登记可校验的前后版本",
@@ -144,6 +184,36 @@
         "summary": "打开本地文件与查询接管顺序，接管项通过 ui.slots 的 file:opener 注册",
         "surfaces": [
           "ui"
+        ]
+      },
+      "gateway.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 gateways 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "hook.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "hook.policy.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 hook_policies 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
         ]
       },
       "host.raw": {
@@ -230,6 +300,16 @@
           "ui"
         ]
       },
+      "model.adapter.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 model_adapters 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
       "model.complete": {
         "flags": [
           "guard"
@@ -265,12 +345,32 @@
           "ui"
         ]
       },
+      "model.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ]
+      },
       "model.metadata": {
         "level": "low",
         "summary": "当前模型的 provider/名称/上下文长度/能力元数据",
         "surfaces": [
           "tool",
           "ui"
+        ]
+      },
+      "model.provider.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 providers 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
         ]
       },
       "model.schema": {
@@ -281,11 +381,41 @@
           "ui"
         ]
       },
+      "model.serializer.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 serializers 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
       "model.set": {
         "level": "high",
         "summary": "设置供应商与模型（可按 window_id 和 session_id 指定会话，不写全局默认）",
         "surfaces": [
           "ui"
+        ]
+      },
+      "model.stream.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 stream_sinks 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "model.transport.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 transports 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
         ]
       },
       "net.http": {
@@ -302,6 +432,16 @@
         "summary": "读取并提交指定窗口当前工具授权决定",
         "surfaces": [
           "ui"
+        ]
+      },
+      "permission.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
         ]
       },
       "platform.control": {
@@ -541,6 +681,36 @@
           "ui"
         ]
       },
+      "runtime.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "runtime.policy.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 loop_policies 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "runtime.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 agent_runtimes 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
       "secret.read": {
         "flags": [
           "guard"
@@ -666,6 +836,16 @@
           "ui"
         ]
       },
+      "session.engine.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 engines 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
       "session.events": {
         "contract": {
           "example": "unsubscribe = pool[\"session.events\"](session_id, on_event)",
@@ -715,6 +895,16 @@
         "summary": "改写持久化历史（置顶/移动项目/归档/恢复/删除/导入，破坏性）",
         "surfaces": [
           "ui"
+        ]
+      },
+      "session.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
         ]
       },
       "session.interaction": {
@@ -929,6 +1119,26 @@
           "ui"
         ]
       },
+      "storage.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交存储服务",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "storage.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 storages 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
       "stream.errors": {
         "flags": [
           "guard"
@@ -1049,16 +1259,14 @@
           "ui"
         ]
       },
-      "tool.execute": {
-        "legacy": [
-          "get_tool_executor"
+      "tool.implementation.register": {
+        "flags": [
+          "entry_only"
         ],
         "level": "high",
-        "style": "value",
-        "summary": "执行任意工具",
+        "summary": "随包实现按契约提交当前领域的服务",
         "surfaces": [
-          "tool",
-          "ui"
+          "runtime"
         ]
       },
       "tool.inject": {
@@ -1070,6 +1278,16 @@
         "surfaces": [
           "tool",
           "ui"
+        ]
+      },
+      "tool.provider.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 tools 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
         ]
       },
       "tool.read": {

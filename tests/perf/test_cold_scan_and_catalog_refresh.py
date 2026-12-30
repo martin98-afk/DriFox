@@ -8,7 +8,7 @@ from statistics import median
 import pytest
 from markdown import Markdown
 
-from plugins.conversation_engine.core.modelmeta import models_dev_sync as sync
+from plugins.model_backend.core.modelmeta import models_dev_sync as sync
 from plugins.qt_frontend.widgets.card_markdown import new_card_markdown
 from tests.plugins.test_plugin_discovery_cache import _Env, _make_plugin, _make_pm
 from tools.eol_guard import write_text_keep_eol

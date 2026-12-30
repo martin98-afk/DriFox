@@ -23,8 +23,8 @@ def _median_ms(callback):
 
 
 def test_save_light_history(tmp_path, monkeypatch):
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     monkeypatch.setattr(DatabaseManager, "_instance", None)
@@ -141,7 +141,7 @@ def test_markdown_cache_heap(qapp):
 
 
 def test_large_tool_previews(qapp):
-    from plugins.conversation_engine.core.conversation.message_content import content_to_markdown
+    from plugins.session_backend.core.conversation.message_content import content_to_markdown
     from plugins.qt_frontend.widgets.render_helpers import _render_diff_preview, _summarize_diff
 
     result = "<body>日志片段</body>\n" * 64000
@@ -168,8 +168,8 @@ def test_large_tool_previews(qapp):
 
 
 def test_release_idle_session(qapp, monkeypatch):
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-    from plugins.conversation_engine.core.conversation.message_content import _get_consolidate_cache
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.message_content import _get_consolidate_cache
     from plugins.foundation.infra.token_estimator import clear_session_token_caches, count_messages_tokens
 
     # 避免可选编码器下载或初始化字典影响堆采样，只测消息引用的释放。
@@ -199,7 +199,7 @@ def test_release_idle_session(qapp, monkeypatch):
 
 
 def test_repeated_consolidate_after_replacement():
-    from plugins.conversation_engine.core.conversation.message_content import consolidate_messages, invalidate_consolidate_cache
+    from plugins.session_backend.core.conversation.message_content import consolidate_messages, invalidate_consolidate_cache
 
     messages = [{"role": "user", "content": str(i)} for i in range(1600)]
     invalidate_consolidate_cache(messages)

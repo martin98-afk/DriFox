@@ -10,7 +10,7 @@
 
 import pytest
 
-from plugins.conversation_engine.core.context.builder import (
+from plugins.context_pipeline.core.context.builder import (
     TOOL_RESULT_HEAD_KEEP,
     TOOL_RESULT_MAX_LEN,
     TOOL_RESULT_TAIL_KEEP,

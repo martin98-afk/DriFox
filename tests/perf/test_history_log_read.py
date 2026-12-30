@@ -5,7 +5,7 @@ from time import perf_counter
 
 import pytest
 
-from plugins.session_storage.store import message_log
+from plugins.storage_backend.store import message_log
 from tests.core.test_message_log import store  # noqa: F401
 
 

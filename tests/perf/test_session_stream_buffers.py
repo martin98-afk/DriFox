@@ -6,7 +6,7 @@ from time import perf_counter
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.runtime import SessionStream
+from plugins.session_backend.core.conversation.runtime import SessionStream
 
 
 @pytest.mark.perf

@@ -57,7 +57,7 @@ def _active(scope, session):
     if tm is None or chat is None or tm.get_current_window() is not chat:
         raise RuntimeError("没有活动的对话窗口")
     backend = chat.backend
-    if not scope or scope != backend.tool_executor.scope_id or session != (backend.selected_session_id or ""):
+    if not scope or scope != backend.tool_resources.scope_id or session != (backend.selected_session_id or ""):
         raise PermissionError("仅允许操作调用工具的当前会话")
     return tm, chat
 

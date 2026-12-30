@@ -18,7 +18,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from plugins.conversation_engine.core.conversation.message_content import messages_to_api, to_api_message
+from plugins.session_backend.core.conversation.message_content import messages_to_api, to_api_message
 
 
 def _opencode_deepseek_config() -> dict:
@@ -65,7 +65,7 @@ def _tool_call_assistant_msg(reasoning_content=None):
 
 def test_opencode_deepseek_requires_reasoning_content():
     """opencode.ai 中转的 deepseek-v4 模型，思考模式开启时必须要求 reasoning_content"""
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
     worker = ModelExchange(
         messages=[],
@@ -79,7 +79,7 @@ def test_opencode_deepseek_requires_reasoning_content():
 
 def test_official_deepseek_requires_reasoning_content():
     """官方 deepseek.com 模型，思考模式开启时必须要求 reasoning_content"""
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
     worker = ModelExchange(
         messages=[],
@@ -91,7 +91,7 @@ def test_official_deepseek_requires_reasoning_content():
 
 def test_opencode_non_deepseek_does_not_require():
     """opencode.ai 中转非 deepseek 模型（如 kimi），不要求 reasoning_content"""
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
     worker = ModelExchange(
         messages=[],
@@ -107,7 +107,7 @@ def test_opencode_non_deepseek_does_not_require():
 
 def test_thinking_off_does_not_require():
     """思考模式关闭时不要求 reasoning_content"""
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
     cfg = _opencode_deepseek_config()
     cfg["思考模式"] = False
@@ -120,7 +120,7 @@ def test_thinking_off_does_not_require():
 
 def test_opencode_deepseek_tool_call_gets_empty_reasoning():
     """opencode 中转 deepseek 模型：tool_calls assistant 消息必须补 reasoning_content 空串"""
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
     worker = ModelExchange(
         messages=[_tool_call_assistant_msg()],
@@ -152,7 +152,7 @@ def test_existing_reasoning_is_preserved():
 
 def test_official_deepseek_tool_call_gets_empty_reasoning():
     """官方 deepseek 模型：tool_calls assistant 消息必须补 reasoning_content 空串"""
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
     worker = ModelExchange(
         messages=[_tool_call_assistant_msg()],
@@ -173,7 +173,7 @@ def test_official_deepseek_tool_call_gets_empty_reasoning():
 
 def test_subagent_worker_requires_reasoning_content():
     """subagent_worker 对 opencode 中转 deepseek 模型同样要求 reasoning_content"""
-    from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+    from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
     # 静态逻辑与 model_exchange 一致，通过对象方法验证
     executor = SubAgentExecutor.__new__(SubAgentExecutor)

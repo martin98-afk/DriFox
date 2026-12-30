@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """OpenAI Responses API 协议传输器 — 系统插件实现（id="openai_responses"）。
 
-职责边界（与 openai_chat 同一层契约，2026-11-07 Phase 3 从 chat_worker 搬出）：
+职责边界（与 openai_chat 同一层契约，2026-11-07 Phase 3 从 运行时 搬出）：
 - 请求组装：input / instructions / tools / reasoning（effort + summary）/
   max_output_tokens / 认证头
 - 请求发出：OpenAI SDK ``responses.create(stream=True)``
@@ -40,7 +40,7 @@ from drifox_zero.sdk import (
     use,
 )
 
-model_adapter_registry = use("service.conversation_engine:model_adapter_registry")
+model_adapter_registry = use("service.model_service:model_adapter_registry")
 
 # 各网关的思考增量事件名（官方 + 中转兼容）
 _SUMMARY_EVENTS = (
@@ -472,4 +472,4 @@ class OpenAIResponsesTransport:
 
 def register(registry):
     """插件注册入口（transports 组件，runtime_component_loader 扫描调用）"""
-    registry.register(OpenAIResponsesTransport())
+    registry["model.transport.register"](OpenAIResponsesTransport())

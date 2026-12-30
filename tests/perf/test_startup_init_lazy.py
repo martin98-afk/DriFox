@@ -10,7 +10,7 @@
     不实例化任何 GUI 对象。
 
     [T22] 扫描目标变更：`_init_plugin_system` / `reload_agents` 已从
-    plugins/conversation_engine/core/backend.py 迁移到 plugins/extension_host/host.py
+    plugins/session_backend/core/backend.py 迁移到 plugins/extension_host/host.py
     （PluginHostService，应用级单例；backend.py 已无这两个符号）。
 
 (c) 环境要求：pytest>=7 / Python3 / 对 app/ 源码有读权限 / 无需显示器 /
@@ -23,7 +23,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_MAIN = REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
-# [T22] 原 plugins/conversation_engine/core/backend.py 中已无 _init_plugin_system / reload_agents，
+# [T22] 原 plugins/session_backend/core/backend.py 中已无 _init_plugin_system / reload_agents，
 # 二者现位于应用级服务 PluginHostService。
 SRC_BACKEND = REPO_ROOT / "plugins" / "extension_host" / "host.py"
 

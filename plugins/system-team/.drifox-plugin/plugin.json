@@ -50,6 +50,6 @@
     "team.spawn",
     "conversation.activity",
     "action.queue",
-    "service.conversation_engine:action_queue"
+    "service.session_service:action_queue"
   ]
 }

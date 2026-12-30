@@ -669,19 +669,19 @@ class TestManagerSingleton:
 
 class TestMcpToolsWiring:
     def test_plugin_name_from_source(self):
-        from plugins.tool_runtime.toolkit.mcp_tools import _plugin_name_from_source
+        from plugins.tool_backend.toolkit.mcp_tools import _plugin_name_from_source
 
         cfg = {"_source": r"D:\plugins\my-plugin\.mcp.json"}
         assert _plugin_name_from_source(cfg) == "my-plugin"
 
     def test_plugin_name_from_source_missing(self):
-        from plugins.tool_runtime.toolkit.mcp_tools import _plugin_name_from_source
+        from plugins.tool_backend.toolkit.mcp_tools import _plugin_name_from_source
 
         assert _plugin_name_from_source({}) == ""
         assert _plugin_name_from_source({"_source": "claude_desktop"}) == ""
 
     def test_get_oauth_provider_none_for_non_oauth(self):
-        from plugins.tool_runtime.toolkit.mcp_tools import _get_oauth_provider
+        from plugins.tool_backend.toolkit.mcp_tools import _get_oauth_provider
 
         assert _get_oauth_provider({}) is None
         assert _get_oauth_provider({"auth": {}}) is None
@@ -689,13 +689,13 @@ class TestMcpToolsWiring:
         assert _get_oauth_provider({"auth": "oauth"}) is None
 
     def test_get_oauth_provider_requires_plugin_source(self):
-        from plugins.tool_runtime.toolkit.mcp_tools import _get_oauth_provider
+        from plugins.tool_backend.toolkit.mcp_tools import _get_oauth_provider
 
         with pytest.raises(ValueError, match="必须来自插件"):
             _get_oauth_provider({"auth": {"type": "oauth"}, "url": "https://x/mcp"})
 
     def test_get_oauth_provider_builds_provider(self, isolated_data_dir):
-        from plugins.tool_runtime.toolkit.mcp_tools import _get_oauth_provider
+        from plugins.tool_backend.toolkit.mcp_tools import _get_oauth_provider
 
         cfg = {
             "name": "notion",

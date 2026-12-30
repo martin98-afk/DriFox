@@ -4,7 +4,7 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandParameter, CommandType
+from plugins.session_backend.core.commands.command_manager import CommandManager, CommandParameter, CommandType
 from plugins.qt_frontend.utils.design_tokens import Animations
 from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 from plugins.qt_frontend.widgets.cards.floating.command_card import ITEM_HEIGHT, CommandCard, ValueItemWidget

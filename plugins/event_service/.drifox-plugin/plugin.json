@@ -1,0 +1,49 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "event_service",
+  "display_name": {
+    "zh": "统一事件流管理"
+  },
+  "description": "会话事件、活动状态与订阅",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [],
+  "system_services": {
+    "turn_bound": true,
+    "uses": [
+      "event.activity_feed",
+      "event.activity_feed_api",
+      "event.activity_table",
+      "event.conversation_activity",
+      "event.event_types",
+      "event.run_events",
+      "event.session_events",
+      "event.session_events_api"
+    ],
+    "registration_port": "event.implementation.register",
+    "provides": {
+      "event.implementation.register": {
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      }
+    }
+  },
+  "reload_paths": {
+    "bindings.py": [
+      "services"
+    ]
+  }
+}

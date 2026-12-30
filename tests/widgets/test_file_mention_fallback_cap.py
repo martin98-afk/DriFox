@@ -74,7 +74,7 @@ def _make_card():
 
 
 def _patch_storage(monkeypatch, engine):
-    from plugins.conversation_engine.core.conversation import backend as backend_mod
+    from plugins.session_backend.core.conversation import backend as backend_mod
 
     monkeypatch.setattr(backend_mod, "get_session_storage", lambda: engine)
 

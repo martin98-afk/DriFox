@@ -187,8 +187,8 @@ def test_run_with_plugin_calls_only_target_and_preflights_every_source(tmp_path,
 
 
 def test_generated_local_tool_and_sync_card_work_without_external_services(tmp_path, capsys):
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.loaders.plugin_tool_loader import _run_register
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     tool = tmp_path / "word-count"
     cli(capsys, "init", tool, "--template", "tool")

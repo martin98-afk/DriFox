@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from plugins.extension_host.loaders import tool_preflight as prep
-from plugins.session_storage.store import message_log
+from plugins.storage_backend.store import message_log
 
 pytestmark = pytest.mark.perf
 

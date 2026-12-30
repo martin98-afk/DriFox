@@ -35,7 +35,7 @@ def _make_stub(session_messages):
     inst.backend = MagicMock()
     runner = MagicMock()
     runner.busy = True
-    from plugins.conversation_engine.core.conversation.projection import current_round
+    from plugins.session_backend.core.conversation.projection import current_round
 
     def snapshot(*_, details="round"):
         worker = runner.engine.get_current_worker()

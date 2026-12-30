@@ -2,11 +2,11 @@
 """tool surface 能力补齐：catalog 标 _BOTH 的能力在工具侧必须取得到。
 
 背景：tool_core 原先只注册 9 条，catalog 里 12 条 _BOTH 能力（model.* /
-session.* / agent.read / workdir.read / tool.execute /
+session.* / agent.read / workdir.read /
 plugin.log）在工具侧一律 CapabilityDenied——插件声明了不报错，取用才炸。
 本测试锁死「登记即实现」，并按 surface 分别断言各 surface 的 provider 集合。
 
-host 形状：tool surface 的 host 是 ToolExecutor（不是 MainWidget），
+host 形状：tool surface 的 host 是 ToolResources（不是 MainWidget），
 数据来源是 _backend / _builtin_tools / 自身，故用最小桩复刻这三条路径。
 """
 import threading
@@ -58,9 +58,9 @@ class _FakeBackend:
 
 
 def _make_executor():
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.tool_backend.execution.resources import ToolResources
 
-    ex = ToolExecutor.__new__(ToolExecutor)
+    ex = ToolResources.__new__(ToolResources)
     ex._builtin_tools = _FakeBT()
     ex._builtin_tools._agent_manager = _FakeAgentManager()
     ex._builtin_tools._get_llm_config = lambda: {
@@ -158,10 +158,10 @@ def test_model_config_returns_getter_value():
 
 def test_model_schema_filters_denied_tools(monkeypatch):
     """schema 按 agent.permission 过滤 deny 的工具。"""
-    from plugins.tool_runtime.toolkit import get_builtin_tools_schema
+    from plugins.tool_backend.toolkit import get_builtin_tools_schema
 
     monkeypatch.setattr(
-        "plugins.tool_runtime.toolkit.get_builtin_tools_schema",
+        "plugins.tool_backend.toolkit.get_builtin_tools_schema",
         lambda **kw: [
             {"function": {"name": "allowed_tool"}},
             {"function": {"name": "denied_tool"}},
@@ -251,8 +251,8 @@ def test_workdir_read():
 # ──────────────── tool.execute / plugin.log ────────────────
 
 
-def test_tool_execute_returns_host_executor():
-    """工具侧 host 即执行器，返回自身（走同一条 _execute_registered_tool）。"""
+def test_tool_cannot_obtain_host_or_invoke_unbound_tools():
+    """工具不能借用另一工具的身份或执行环境。"""
     ex = _make_executor()
     from drifox_zero.capabilities.bootstrap import ensure_registered
     from drifox_zero.capabilities.registry import CapabilityRegistry
@@ -261,7 +261,7 @@ def test_tool_execute_returns_host_executor():
     pool = CapabilityRegistry.get_instance().build_pool(
         surface="tool", host=ex, plugin="demo", declared={"tool.execute"}
     )
-    assert pool["tool.execute"] is ex
+    assert "tool.execute" not in pool
 
 
 def test_plugin_log_binds_plugin_name():
@@ -301,6 +301,5 @@ def test_undeclared_compat_grants_all_tool_caps():
         "session.read",
         "session.write",
         "workdir.read",
-        "tool.execute",
         "plugin.log",
     } <= set(pool.names())

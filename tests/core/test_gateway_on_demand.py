@@ -7,21 +7,21 @@ from unittest.mock import MagicMock
 import pytest
 
 import im_services.gateway as im
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
-from plugins.conversation_engine.core.conversation.chat_session import SessionManager
-from plugins.conversation_engine.core.conversation.service import ConversationService
+from plugins.session_backend.core.conversation.backend import ChatBackend
+from plugins.session_backend.core.conversation.chat_session import SessionManager
+from plugins.session_backend.core.conversation.service import ConversationService
 from plugins.integrations.gateway.base import MessageEvent
 from drifox_zero.capabilities.bootstrap import ensure_registered
 from drifox_zero.capabilities.registry import CapabilityRegistry
-from plugins.session_storage.utils.history_manager import HistoryManager
+from plugins.storage_backend.utils.history_manager import HistoryManager
 from im_services.core.commands import resolve
 from im_services.core.session_manager import GatewaySessionManager
 
 
 @pytest.fixture
 def env(qapp, tmp_path, monkeypatch):
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
     from plugins.qt_frontend.capabilities import history_core
     from plugins.qt_frontend.capabilities import session_lifecycle
     from drifox_zero.sdk import pool_for
@@ -30,7 +30,7 @@ def env(qapp, tmp_path, monkeypatch):
     monkeypatch.setattr(SessionStore, "_instance", None)
     monkeypatch.setattr(DatabaseManager, "_instance", None)
     store = SessionStore(str(tmp_path / "db"))
-    monkeypatch.setattr("plugins.conversation_engine.core.conversation.backend.get_session_storage", lambda: store)
+    monkeypatch.setattr("plugins.session_backend.core.conversation.backend.get_session_storage", lambda: store)
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     history = HistoryManager()
     monkeypatch.setattr(history, "get_project_list", lambda: ["默认项目", "项目 A"])
@@ -96,7 +96,7 @@ def test_startup_has_no_conversation_components(monkeypatch, qapp):
     svc.ensure_started()
     svc.ensure_started()
     fake.start_all_async.assert_called_once()
-    assert not any(hasattr(svc, k) for k in ("_engine", "_tool_executor", "_agent_manager", "_components_lock"))
+    assert not any(hasattr(svc, k) for k in ("_engine", "_tool_resources", "_agent_manager", "_components_lock"))
     svc.shutdown()
     fake.shutdown.assert_called_once()
 
@@ -259,18 +259,19 @@ async def test_platform_message_reaches_host_and_returns_once(env, streaming):
 
 
 def test_real_ui_engine_applies_background_request_options(env, monkeypatch):
-    from plugins.conversation_engine.core.conversation.adapters.ui import UIConversationAdapter
-    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+    from plugins.session_backend.core.conversation.adapters.ui import UIConversationAdapter
+    from plugins.session_backend.core.engines.ui.engine import UIEngine
 
     e = env
     e.backend._session_engine_factory = None
-    e.backend._tool_executor = SimpleNamespace(_builtin_tools=None)
+    e.backend._tool_resources = SimpleNamespace(_builtin_tools=None)
     captured = []
     tools = [{"type":"function","function":{"name":n}} for n in ("read", "todowrite")]
     monkeypatch.setattr(UIEngine, "_model_tools_snapshot", lambda *_: tools)
     monkeypatch.setattr(UIConversationAdapter, "build_messages",
                         lambda self, session, *a, **kw: [{"role":"system","content":"base"}, *session.messages])
-    def capture(engine, messages, config, schemas):
+    def capture(engine, messages, config, schemas, *, runtime):
+        assert callable(runtime.create_session)
         captured.append((engine, messages, config, schemas))
         return True
     monkeypatch.setattr(UIEngine, "_start_worker", capture)

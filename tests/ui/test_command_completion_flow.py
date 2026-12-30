@@ -9,7 +9,7 @@ from PyQt5.QtCore import Qt
 @pytest.mark.ui
 @pytest.mark.parametrize("immediate", [True, False])
 def test_command_parameter_confirmation_uses_latest_filter(ui_app, qtbot, monkeypatch, immediate):
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandParameter, CommandType
+    from plugins.session_backend.core.commands.command_manager import CommandManager, CommandParameter, CommandType
     from plugins.qt_frontend.widgets.cards.floating.command_card import VIRTUAL_POOL_SIZE
 
     host = ui_app["chat_window"]

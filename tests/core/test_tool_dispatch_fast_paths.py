@@ -8,9 +8,9 @@ from types import SimpleNamespace
 import pytest
 
 from plugins.assistant_hub.tools import tool_search_tools as search
-from plugins.tool_runtime.execution.tool_executor import _accepts_tool_context
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
-from plugins.tool_runtime.toolkit.result import ToolResult
+from plugins.tool_backend.execution.python_provider import _accepts_tool_context
+from plugins.tool_backend.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.result import ToolResult
 from tests.core.test_executor_mcp_dispatch import _FakeMcpConn, _FakeMcpManager, _new_executor
 from tests.core.test_mcp_ephemeral import _FakeTool, _conn, mgr as mgr
 from tests.core.tool_discovery_fixtures import lab as lab
@@ -73,10 +73,10 @@ def test_registered_tool_cannot_be_shadowed_by_connected_mcp():
         danger="safe",
         source="plugin:test",
     )
-    assert ex.execute("local_lookup", {}).content == "local"
-    assert ex.execute("mcp__docs__local_lookup", {}).content == "remote"
+    assert ex.bind("local_lookup")({}).content == "local"
+    assert ex.bind("mcp__docs__local_lookup")({}).content == "remote"
     reg.unregister("local_lookup")
-    assert ex.execute("local_lookup", {}).content == "remote"
+    assert ex.bind("local_lookup")({}).content == "remote"
 
 
 def test_named_mcp_only_materializes_matches_and_rechecks_connection(mgr, monkeypatch):

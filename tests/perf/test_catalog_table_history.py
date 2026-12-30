@@ -53,7 +53,7 @@ def test_native_table_append(qapp, qtbot):
 def test_usage_backfill(history):
     import tracemalloc
 
-    from plugins.session_storage.utils import token_usage_stats as stats
+    from plugins.storage_backend.utils import token_usage_stats as stats
     from tests.core.test_storage_engine_fast_paths import put
 
     engine = history._session_store

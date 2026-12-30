@@ -8,13 +8,13 @@
 
 import pytest
 
-from plugins.conversation_engine.contracts.message_serializer import SerializeContext, SerializeResult
-from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
+from plugins.model_backend.contracts.message_serializer import SerializeContext, SerializeResult
+from plugins.model_backend.contracts.model_adapter import ProtocolFlags
 
 
 @pytest.fixture()
 def fresh_adapter_registry(monkeypatch):
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
     reg = ModelAdapterRegistry()
     monkeypatch.setattr(ModelAdapterRegistry, "get_instance", staticmethod(lambda: reg))
@@ -23,7 +23,7 @@ def fresh_adapter_registry(monkeypatch):
 
 @pytest.fixture()
 def fresh_serializer_registry(monkeypatch):
-    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
+    from plugins.model_backend.registries.serializer_registry import SerializerRegistry
 
     reg = SerializerRegistry()
     monkeypatch.setattr(SerializerRegistry, "get_instance", staticmethod(lambda: reg))
@@ -46,7 +46,7 @@ def fresh_storage_registry(monkeypatch):
 def test_family_override_e2e(fresh_adapter_registry, fresh_serializer_registry, fresh_storage_registry):
     """user 根覆盖 deepseek-family → deepseek 配置走自定义家族；gemini/其他不受影响"""
     from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
     warmup_runtime_components()
     reg = ModelAdapterRegistry.get_instance()
@@ -112,15 +112,15 @@ def test_serializer_id_flow_e2e(fresh_adapter_registry, fresh_serializer_registr
         def protocol_flags(self, llm_config):
             return ProtocolFlags(serializer_id="demo")
 
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
-    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.registries.serializer_registry import SerializerRegistry
 
     ad_reg = ModelAdapterRegistry.get_instance()
     ser_reg = SerializerRegistry.get_instance()
     ad_reg.register(_DemoAdapter(), source="plugin:demo")
     ser_reg.register(_DemoSerializer(), source="plugin:demo")
 
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
     worker = ModelExchange(
         messages=[{"role": "user", "content": "hi"}],
@@ -145,8 +145,8 @@ def test_serializer_id_flow_e2e(fresh_adapter_registry, fresh_serializer_registr
 
 def test_cold_start_worker_e2e(fresh_adapter_registry, fresh_serializer_registry, fresh_storage_registry):
     """不跑 warmup 直接构造 worker：单入口 + 家族解析均不抛异常（幂等加载防御）"""
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
-    from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+    from plugins.model_backend.inference.model_exchange import ModelExchange
+    from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
     # model_exchange：家族解析 + 单入口构建
     worker = ModelExchange(

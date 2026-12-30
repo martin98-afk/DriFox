@@ -437,7 +437,7 @@ def register(registry):
         render_mode="inline",
         preview=_make_file_preview("read"),
         summarize=_make_file_summarize("read"),
-        # provides_image：读取图片时返回 image_data（协议 B），供 chat_worker 视觉模型注入
+        # provides_image：读取图片时返回 image_data（协议 B），供 运行时 视觉模型注入
         result_view=_read_result_view,
         metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "provides_image": True, "ptc_parallel": True, "discovery_intent": "file_read"},
     )

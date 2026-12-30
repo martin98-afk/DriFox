@@ -13,10 +13,10 @@ import time
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import events as ev
-from plugins.conversation_engine.core.conversation.activity import ActivityState
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.session_events import events as ev
+from plugins.session_events.activity import ActivityState
+from plugins.session_backend.core.conversation.backend import ChatBackend
+from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
 
 
 class _FakeEngine:
@@ -447,12 +447,12 @@ def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qa
     from pathlib import Path
     from shutil import copyfile
 
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.tool_backend.execution.resources import ToolResources
     from drifox_zero.capabilities.registry import CapabilityRegistry
-    from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
+    from plugins.tool_backend.loaders.plugin_tool_loader import PluginToolWatcher
     from plugins.extension_host.managers.plugin_manager import PluginManager
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
-    from plugins.session_storage.utils.history_manager import HistoryManager
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
+    from plugins.storage_backend.utils.history_manager import HistoryManager
 
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
@@ -484,17 +484,12 @@ def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qa
     watcher = PluginToolWatcher(registry, roots=[root])
     assert watcher.reload_plugin(plugin_name)
     assert {tool.name for tool in registry.list()} == {"create_thread", "read_thread", "wait_threads"}
-    executor = ToolExecutor(workdir=str(tmp_path), backend=backend)
+    executor = ToolResources(workdir=str(tmp_path), backend=backend)
 
     def invoke(name, owner=source, **kwargs):
         tool = registry.get(name)
         assert tool is not None and tool.group == "子代理"
-        return executor.execute(
-            name,
-            kwargs,
-            trigger_hooks=False,
-            hook_context={"session_id": owner.session_id, "_expected_entry": tool, "_cancelled": lambda: False},
-        )
+        return executor.bind(name, context={"session_id": owner.session_id, "_expected_entry": tool, "_cancelled": lambda: False})(kwargs)
 
     created = invoke("create_thread", title="独立验证", prompt="检查日志")
     assert created.success
@@ -573,7 +568,7 @@ def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qa
 def test_independent_worktree_uses_source_head_and_leaves_source_changes(tmp_path):
     import subprocess
 
-    from plugins.conversation_engine.core.conversation.delegated_threads import _create_worktree
+    from plugins.session_backend.core.conversation.delegated_threads import _create_worktree
 
     def git(*args):
         return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()

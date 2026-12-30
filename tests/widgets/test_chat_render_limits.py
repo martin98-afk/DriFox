@@ -6,7 +6,7 @@ from threading import Event
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.message_content import _sanitize_result, _tool_result_preview
+from plugins.session_backend.core.conversation.message_content import _sanitize_result, _tool_result_preview
 from plugins.qt_frontend.utils.render_cache import render_cache
 from plugins.qt_frontend.widgets.render_helpers import _diff_preview_lines, _summarize_diff
 
@@ -106,7 +106,7 @@ def test_diff_highlight_rebuilds_after_releasing_caches():
 
 
 def test_large_tool_text_removes_only_original_markers():
-    from plugins.conversation_engine.core.conversation.message_content import _sanitize_rendering_string
+    from plugins.session_backend.core.conversation.message_content import _sanitize_rendering_string
 
     source = "if a < b: pass\n" * 200
     assert _sanitize_rendering_string(source + "<to```ol>") == source + "<tool>"

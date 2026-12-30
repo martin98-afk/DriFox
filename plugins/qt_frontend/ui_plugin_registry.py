@@ -103,7 +103,7 @@ def project_services(pool, surface: str = "ui") -> dict:
     keys = _UI_LEGACY_PROJECTION.get(surface)
     if keys is None:
         # 首次遇到该 surface 时冻结键表；同 surface 后续调用直接复用，
-        # 消除每次调用的重复静态过滤。键表口径与 tool_executor 同源。
+        # 消除每次调用的重复静态过滤。键表口径与 tool_resources 同源。
         keys = tuple(
             (old, cap)
             for old, cap in LEGACY_MAP.items()

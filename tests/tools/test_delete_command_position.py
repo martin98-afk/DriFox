@@ -16,7 +16,7 @@ git 子命令位）才成立；引号内容只有作为壳命令载荷时才当�
 
 import pytest
 
-from plugins.tool_runtime.toolkit.sandbox import (
+from plugins.tool_backend.toolkit.sandbox import (
     _command_positions,
     _head_of,
     delete_targets,
@@ -351,7 +351,7 @@ def test_git_clean_still_gated_by_command_safety():
     2026-10-25 回归：宽松判据接入 is_delete_command 后，`git clean -fdx` 走了
     「删除命令 → 门控」分支，delete_protection 关闭时被静默降为 allow。
     """
-    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
+    from plugins.tool_backend.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
     cfg = SandboxConfig(config_path=":memory:")
     cfg.set("sandbox_enabled", True)
@@ -363,7 +363,7 @@ def test_git_clean_still_gated_by_command_safety():
 
 def test_delete_gate_still_lifts_plain_rm():
     """普通 rm 仍受 delete_protection 门控（开关关闭时不弹审批）"""
-    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
+    from plugins.tool_backend.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
     off = SandboxConfig(config_path=":memory:")
     off.set("sandbox_enabled", True)

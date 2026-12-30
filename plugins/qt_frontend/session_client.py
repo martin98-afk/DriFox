@@ -92,7 +92,7 @@ class SessionClient(QObject):
     error_occurred = pyqtSignal(str)
     conversation_error = pyqtSignal(dict)
     context_updated = pyqtSignal(int, int)
-    tool_executor_ready = pyqtSignal()
+    tool_resources_ready = pyqtSignal()
     hook_status_changed = pyqtSignal(str, str, bool)
 
     def __init__(self, window_id, parent):
@@ -127,7 +127,7 @@ class SessionClient(QObject):
 
         try:
             for name in (
-                "ui_session_event", "session_run_finished", "background_session_created", "service_question_event", "session_created", "session_changed", "session_event", "session_deleted", "messages_updated", "model_input_captured", "stream_started", "stream_chunk", "stream_finished", "reasoning_content", "tool_call_started", "tool_result_received", "background_tool_result", "permission_requested", "error_occurred", "conversation_error", "context_updated", "tool_executor_ready", "hook_status_changed",
+                "ui_session_event", "session_run_finished", "background_session_created", "service_question_event", "session_created", "session_changed", "session_event", "session_deleted", "messages_updated", "model_input_captured", "stream_started", "stream_chunk", "stream_finished", "reasoning_content", "tool_call_started", "tool_result_received", "background_tool_result", "permission_requested", "error_occurred", "conversation_error", "context_updated", "tool_resources_ready", "hook_status_changed",
             ):
                 self._listen(name, relay(name))
         except BaseException:
@@ -178,7 +178,7 @@ class SessionClient(QObject):
     memory_manager = property(lambda self: engine_memory() if self._read("memory_ready") else None)
     history_manager = property(lambda self: shared_history())
     session_store = property(lambda self: active_storage())
-    tool_executor = property(lambda self: self._workspace if self._read("tools_ready") else None)
+    tool_resources = property(lambda self: self._workspace if self._read("tools_ready") else None)
     file_recorder = property(lambda self: self._workspace if self._read("recorder_ready") else None)
     hook_manager = property(lambda self: self if self._read("hooks_ready") else None)
 

@@ -7,7 +7,7 @@ from threading import Event
 import pytest
 
 from tests.plugins.fox_session_probe import make_turn, run_session
-from plugins.conversation_engine.registries.agent_runtime_registry import AgentRuntimeRegistry, runtime_options
+from plugins.runtime_service.registries.agent_runtime_registry import AgentRuntimeRegistry, runtime_options
 
 
 @pytest.fixture

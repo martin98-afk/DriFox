@@ -133,7 +133,7 @@ def _migration_env(monkeypatch, *, plugin_value="", legacy_value=""):
     pool["config.write"] = _config_write
 
     monkeypatch.setattr(
-        "plugins.extension_host.capabilities.resolve.pool_for", lambda *a, **k: pool
+        "drifox_zero.sdk.pool_for", lambda *a, **k: pool
     )
     return handler, state
 
@@ -172,7 +172,7 @@ def test_tier_fields_save_and_reopen(qapp, tmp_path, monkeypatch):
     import json
 
     from plugins.extension_host.contracts.plugin_config import parse_config_schema
-    from plugins.conversation_engine.contracts.subagent import MODEL_TIERS
+    from plugins.runtime_bridge.contracts.subagent import MODEL_TIERS
     from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
     from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
     from plugins.qt_frontend.widgets.cards.settings.plugin_config_form import PluginConfigForm
@@ -281,7 +281,7 @@ def test_list_model_profiles_hides_models_and_respects_toggle():
     import json
 
     module = _load_manager_module()
-    manager = module.SubAgentManager(agent_manager=None, tool_executor=None, get_llm_config=lambda: {})
+    manager = module.SubAgentManager(agent_manager=None, tool_resources=None, get_llm_config=lambda: {})
     raw = json.dumps(
         [{"id": "coding", "label": "编码", "description": "前端实现", "model": "Provider:secret-model"}]
     )

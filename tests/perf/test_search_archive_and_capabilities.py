@@ -16,7 +16,7 @@ from drifox_zero.capabilities.registry import CapabilityRegistry
 from plugins.foundation.utils.utils import serialize_for_json
 from plugins.qt_frontend.utils import preheat
 from plugins.qt_frontend.widgets.message_search import MessageSearchIndex, searchable_message_text
-from plugins.session_storage.store.archive_codec import read_session_archive
+from plugins.storage_backend.store.archive_codec import read_session_archive
 from tools.eol_guard import write_text_keep_eol
 
 pytestmark = pytest.mark.perf

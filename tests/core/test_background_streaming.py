@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """BackgroundWorkerManager 单例和基本单元测试
 
-⚠️ 遗留测试：引用的 plugins.conversation_engine.core.workers.background_worker_manager 模块
+⚠️ 遗留测试：引用的 plugins.model_backend.inference.background_worker_manager 模块
 从未存在于代码库（git 全历史无该模块文件，现有 9 个 worker 模块
 model_exchange/subagent_worker/auto_loop_worker 等均无对应 API）。
 T4-prep 已将其列为既有遗留 collection 错误（88F 基线之一）。
@@ -10,9 +10,9 @@ T4-prep 已将其列为既有遗留 collection 错误（88F 基线之一）。
 
 import pytest
 
-pytest.importorskip("plugins.conversation_engine.core.workers.background_worker_manager")
+pytest.importorskip("plugins.model_backend.inference.background_worker_manager")
 
-from plugins.conversation_engine.core.workers.background_worker_manager import (  # noqa: E402,F401
+from plugins.model_backend.inference.background_worker_manager import (  # noqa: E402,F401
     BackgroundWorkerManager,
     BackgroundWorkerRecord,
 )

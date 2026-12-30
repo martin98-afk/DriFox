@@ -277,7 +277,7 @@ def test_finish_deferred_send_opens_fresh_draft_after_success():
     host._send_epoch = 0
     host._owns_deferred_send = lambda a, u: True
     host._get_session_model_config.return_value = None
-    host.backend.tool_executor = None
+    host.backend.tool_resources = None
     host.backend.engine_state.is_streaming = False
     host.backend.send_message_to_engine.return_value = True
     host.backend.session_snapshot.return_value = {}

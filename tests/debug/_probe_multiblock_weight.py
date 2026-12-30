@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from plugins.session_storage.store.serde import deserialize  # noqa: E402
+from plugins.storage_backend.store.serde import deserialize  # noqa: E402
 from plugins.qt_frontend.widgets.render import RenderCtx, render_message  # noqa: E402
 
 DB = _ROOT / ".drifox" / "sessions.db"

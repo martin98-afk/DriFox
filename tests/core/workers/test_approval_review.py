@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """ApprovalReviewTask：prompt 构建 / 结果解析白名单"""
 
-from plugins.conversation_engine.core.workers.approval_review import build_review_prompt, parse_review
+from plugins.approval_backend.interaction.approval_review import build_review_prompt, parse_review
 
 
 def test_parse_review_allow():
@@ -116,7 +116,7 @@ def test_build_review_prompt_context_bad_type_ignored():
 
 def test_format_context_ignores_malformed_steps():
     """轨迹条目缺 tool 名或超上限时安全降级（不抛异常）"""
-    from plugins.conversation_engine.core.workers.approval_review import _format_context
+    from plugins.approval_backend.interaction.approval_review import _format_context
 
     out = _format_context({"user_goal": "g", "round_steps": [{}, {"tool": ""}, "bad", {"tool": "read"}]})
     assert "g" in out
@@ -127,7 +127,7 @@ def test_format_context_ignores_malformed_steps():
 
 def _run_review_with_fake_client(monkeypatch, session_id):
     """跑一次 ApprovalReviewTask.run，返回传给 build_openai_client 的 extra_headers"""
-    from plugins.conversation_engine.core.workers import approval_review as ar
+    from plugins.approval_backend.interaction import approval_review as ar
 
     captured = {}
 
@@ -144,7 +144,7 @@ def _run_review_with_fake_client(monkeypatch, session_id):
     monkeypatch.setattr("plugins.foundation.utils.http_client.build_openai_client", fake_build)
     monkeypatch.setattr("plugins.foundation.utils.http_client.chat_completion_text", fake_chat)
     monkeypatch.setattr(
-        "plugins.conversation_engine.core.modelmeta.provider_profile.get_provider_profile",
+        "plugins.model_backend.core.modelmeta.provider_profile.get_provider_profile",
         lambda cfg: {"family": "opencode", "session_header": "x-opencode-session"},
     )
 

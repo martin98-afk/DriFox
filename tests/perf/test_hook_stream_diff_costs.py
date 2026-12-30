@@ -23,10 +23,10 @@ def _measure(label, run):
 
 
 def test_plugin_tool_matchers(monkeypatch):
-    from plugins.conversation_engine.core.hooks.hook_manager import HookManager, HookMatchRule
-    from plugins.tool_runtime import toolkit
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
-    from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
+    from plugins.hook_dispatch.core.hooks.hook_manager import HookManager, HookMatchRule
+    from plugins.tool_backend import toolkit
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.tool_name_mapper import ToolNameMapper
 
     monkeypatch.setattr(toolkit, "_ensure_plugin_tools_loaded", lambda: None)
     monkeypatch.setattr(ToolRegistry, "_instance", ToolRegistry())
@@ -44,7 +44,7 @@ def test_plugin_tool_matchers(monkeypatch):
 
 
 def test_subagent_args():
-    from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+    from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
     worker = SubAgentExecutor("perf", "explore", "inspect", {}, agent_manager=None)
     piece = "结果内容🦊abc"

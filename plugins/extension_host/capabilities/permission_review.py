@@ -122,40 +122,53 @@ def footprint(manifest: dict) -> dict:
     return result
 
 
-def grant_issue(path, name, manifest):
+def _grant_diff(path, name, manifest):
     """仅市场受管包有收据。无收据的旧插件和开发链接沿用原有授权路径。"""
     import json
     from pathlib import Path
 
     path = Path(path)
     if path.parent.name not in ("plugins", "plugins-disabled") or path.is_symlink():
-        return ""
+        return "", []
     record = path.parent.parent / "plugin_grants" / (path.name + ".json")
     try:
         with record.open("rb") as stream:
             approval = json.loads(stream.read(512 * 1024))
         if approval["name"] != name or approval["schema"] != 1:
-            return "插件身份已变化，需要重新确认权限"
+            return "插件身份已变化，需要重新确认权限", []
         allowed = approval["scope"]
         if not isinstance(allowed, dict):
-            return "无法读取插件权限记录，请重新确认"
+            return "无法读取插件权限记录，请重新确认", []
         actual = footprint(manifest)
         # 旧收据没有 stdio。新增、撤掉或更换运行时及入口均须重新审查。
         if ("stdio" in allowed) != ("stdio" in actual) or allowed.get("stdio") != actual.get("stdio"):
-            return "插件外部运行时或入口发生变化，请重新确认"
+            return "插件外部运行时或入口发生变化，请重新确认", []
         if set(allowed["isolation"]) - set(actual["isolation"]):
-            return "插件进程隔离范围发生变化，请重新确认"
+            return "插件进程隔离范围发生变化，请重新确认", []
         additions = set(actual["capabilities"]) - set(allowed["capabilities"])
         if additions:
             additions.difference_update(catalog.expand(allowed["capabilities"]))
         if allowed["compatibility"]:
             additions = {cap for cap in additions if cap.startswith("service.")}
         elif actual["compatibility"]:
-            return "插件请求恢复兼容权限，请重新确认"
+            return "插件请求恢复兼容权限，请重新确认", []
         if additions:
-            return "插件新增未确认的权限 " + "、".join(sorted(additions)[:5])
+            return "", sorted(additions)
     except FileNotFoundError:
-        return ""
+        return "", []
     except OSError, ValueError, TypeError, KeyError, RecursionError:
-        return "无法读取插件权限记录，请重新确认"
-    return ""
+        return "无法读取插件权限记录，请重新确认", []
+    return "", []
+
+
+def grant_changes(path, name, manifest):
+    """市场预览与落位复用同一授权上限，完整返回待确认项。"""
+    issue, additions = _grant_diff(path, name, manifest)
+    return [issue] if issue else additions
+
+
+def grant_issue(path, name, manifest):
+    issue, additions = _grant_diff(path, name, manifest)
+    if additions:
+        return "插件新增未确认的权限 " + "、".join(additions[:5])
+    return issue

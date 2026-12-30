@@ -49,7 +49,7 @@ def _make_page(web, current_id="s0"):
 
 
 def _temp_chat(name="临时对话", content="你好"):
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     session = ChatSession(name=name)
     session.is_temp = True

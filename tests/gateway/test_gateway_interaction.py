@@ -230,7 +230,7 @@ def test_stale_timer_ignored(service):
 
 def test_gateway_tools_keep_question_block_others():
     """Gateway 必须把 question 工具留给模型，同时挡住子智能体/待办工具。"""
-    from plugins.conversation_engine.core.conversation.config import INTERACTIVE_ONLY_TOOLS
+    from plugins.session_backend.core.conversation.config import INTERACTIVE_ONLY_TOOLS
 
     blocked = INTERACTIVE_ONLY_TOOLS - {"question"}
     names = ["question", "subagent_para", "subagent_status", "todowrite", "read", "bash"]

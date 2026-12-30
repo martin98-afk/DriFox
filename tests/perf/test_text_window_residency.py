@@ -10,7 +10,7 @@ from PyQt5.QtGui import QTextCursor
 
 from plugins.qt_frontend.widgets import message_search
 from plugins.qt_frontend.widgets.long_message import LongMessageEdit
-from plugins.session_storage.store import message_log
+from plugins.storage_backend.store import message_log
 from tests.core.test_message_log import store  # noqa: F401
 
 pytestmark = pytest.mark.perf

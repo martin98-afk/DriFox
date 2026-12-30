@@ -1,4 +1,4 @@
-from plugins.conversation_engine.core.conversation.message_content import normalize_message
+from plugins.session_backend.core.conversation.message_content import normalize_message
 
 
 def test_hook_migration_with_ordinary_markup_before_hook():

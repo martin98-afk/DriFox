@@ -2,7 +2,7 @@
 """数据层 — 缓存目录扫描 + 大小计算 + 异步 Workers
 
 设计约束（闭包）：
-- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
+- 不导入 plugins.session_backend.core 或 plugins.qt_frontend.widgets 内部的任何模块
 - 所有文件操作通过 os/shutil/stdlib 完成
 """
 

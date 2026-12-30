@@ -4,7 +4,7 @@
 行为零变化原则：serialize_messages 与 message_content.messages_to_api 逐点等价
 （含 to_api_message 的 system/user+multimodal/assistant+tool_calls+reasoning/tool
 全部分支），serialize_responses 与 messages_to_responses_input 逐点等价。
-辅助函数保持 import 复用 plugins.conversation_engine.core.conversation.message_content（不搬动），仅组合逻辑落在此处。
+辅助函数保持 import 复用 plugins.session_backend.core.conversation.message_content（不搬动），仅组合逻辑落在此处。
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from drifox_zero.sdk import SerializeContext, use, user_text
 from drifox_zero.sdk import trace_enabled as _diag_trace_enabled
 from loguru import logger
 
-engine_messages = use("service.conversation_engine:messages")
+engine_messages = use("service.session_service:messages")
 
 
 def _text(content: Any) -> str:
@@ -254,4 +254,4 @@ def register(registry):
     source 由 loader 的 _RegistryProxy 强制为 "plugin:system"，
     本函数不显式传入，保持与 tools/providers 插件约定一致。
     """
-    registry.register(OpenAIChatSerializer())
+    registry["model.serializer.register"](OpenAIChatSerializer())

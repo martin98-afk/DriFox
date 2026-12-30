@@ -47,7 +47,7 @@ class _DummyBridge:
 
 
 def _provider_card(monkeypatch, provider_info=None):
-    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
     from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
     reg = ProviderRegistry()
@@ -271,7 +271,7 @@ def test_model_batch_actions_refresh_candidates_only_when_membership_changes(qtb
 def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
     """页内编辑表单复用统一 Web 页，不创建独立 SettingsWebPage / Qt 页。"""
     from plugins.foundation.utils.config import Settings
-    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
     from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
     reg = ProviderRegistry()
@@ -459,7 +459,7 @@ def test_settings_card_web_views_switch_in_same_document(qapp):
 
 
 def test_settings_card_provider_schema_has_wall_and_catalog(qapp, monkeypatch):
-    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
     from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     reg = ProviderRegistry()
@@ -497,7 +497,7 @@ def test_settings_card_provider_schema_has_wall_and_catalog(qapp, monkeypatch):
 
 
 def test_model_catalog_payload_and_manual_refresh(qapp, monkeypatch):
-    from plugins.conversation_engine.core.modelmeta import models_dev_sync as mds
+    from plugins.model_backend.core.modelmeta import models_dev_sync as mds
     from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     class _Host(QObject):
@@ -1117,7 +1117,7 @@ def test_model_selector_card_jumps_to_unified_provider_page(monkeypatch, qapp):
 
 def test_provider_url_field_offers_preset_endpoint_combo(qapp, monkeypatch):
     """添加预置供应商：API URL 不再锁死，多端点走下拉切换，单端点仍是普通输入框。"""
-    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
     from plugins.foundation.utils.config import Settings
     from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
@@ -1209,7 +1209,7 @@ def test_login_status_and_save_wait_for_desktop_confirmation(qtbot, monkeypatch)
 
 
 def test_reauth_only_commits_interactive_login_on_explicit_save(qtbot, monkeypatch):
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
     from plugins.qt_frontend.qt.info_bar import InfoBar
 
     monkeypatch.setattr(InfoBar, "success", lambda *a, **k: None)

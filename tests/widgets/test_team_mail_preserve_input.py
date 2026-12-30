@@ -23,7 +23,7 @@ import pytest
 
 
 _PATCHES = [
-    "plugins.conversation_engine.core.commands.command_manager.CommandManager.get_instance",
+    "plugins.session_backend.core.commands.command_manager.CommandManager.get_instance",
     "plugins.qt_frontend.main_widget.get_model_capabilities",
     "PyQt5.QtCore.QTimer.singleShot",  # _on_send_clicked / _process_team_task 内部 from PyQt5.QtCore import QTimer
 ]
@@ -71,7 +71,7 @@ def _make_main_widget_instance():
 def _patch_send_dependencies():
     """patch _on_send_clicked 内部依赖：命令管理器 / 模型能力 / 延迟发送定时器"""
     stack = ExitStack()
-    stack.enter_context(patch("plugins.conversation_engine.core.commands.command_manager.CommandManager.get_instance", return_value=MagicMock()))
+    stack.enter_context(patch("plugins.session_backend.core.commands.command_manager.CommandManager.get_instance", return_value=MagicMock()))
     stack.enter_context(patch("plugins.qt_frontend.main_widget.get_model_capabilities", return_value={}))
     # _on_send_clicked / _process_team_task 内部 from PyQt5.QtCore import QTimer
     stack.enter_context(patch("PyQt5.QtCore.QTimer.singleShot"))
@@ -141,8 +141,8 @@ def test_on_send_clicked_preserve_input_keeps_input_area(qapp):
 
 @pytest.mark.parametrize("event", ["SessionSend", "SubAgentFinished", "PluginReminder"])
 def test_idle_plugin_send_has_navigable_turn_after_reload(qapp, event):
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-    from plugins.conversation_engine.core.conversation.message_content import find_turn_index, get_user_round_ranges, group_messages_for_display
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.message_content import find_turn_index, get_user_round_ranges, group_messages_for_display
     from plugins.qt_frontend.widgets.question_edge_navigator import locate_question_batch, question_previews
 
     inst = _make_main_widget_instance()
@@ -156,13 +156,13 @@ def test_idle_plugin_send_has_navigable_turn_after_reload(qapp, event):
     assert turn_id and inst._append_assistant_message.return_value._turn_id == turn_id
 
     # 走后台预处理的真实会话写入路径，替代外部模型请求。
-    from plugins.conversation_engine.core.engines.ui.engine import InputPreparation
+    from plugins.session_backend.core.engines.ui.engine import InputPreparation
 
     def send(text, **kwargs):
         worker = InputPreparation(
             hook_mgr=None, session=session, user_text=text, content_to_store=text, user_prompt_ctx=None,
             pre_user_ctx=None, post_user_ctx=None, llm_config={}, adapter=MagicMock(), current_agent=None,
-            window_workdir=".", agent_manager=None, tool_executor=None, tools_provider=lambda _: [],
+            window_workdir=".", agent_manager=None, tool_resources=None, tools_provider=lambda _: [],
             turn_id=kwargs["_turn_id"], hook_event=kwargs["_hook_event"],
         )
         worker.run()
@@ -248,7 +248,7 @@ def test_first_send_on_new_tab_keeps_event_loop_responsive(qtbot, cancel):
             inst._deferred_send_pending = 0
         ready.set()
 
-    with patch("plugins.conversation_engine.core.commands.command_manager.CommandManager.get_instance") as commands:
+    with patch("plugins.session_backend.core.commands.command_manager.CommandManager.get_instance") as commands:
         commands.return_value.execute.return_value = None
         inst._on_send_clicked("第一条消息", preserve_input=True)
     assert inst._deferred_send_pending == 1 and not ready.is_set()

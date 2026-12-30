@@ -16,7 +16,7 @@ pytestmark = pytest.mark.ui
 
 @pytest.fixture()
 def suggestions(flow, monkeypatch, request, tmp_path):
-    from plugins.conversation_engine.services.clients import by_scope
+    from plugins.session_backend.services.clients import by_scope
     from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
@@ -262,7 +262,7 @@ def test_catch_up_restores_cached_prediction_and_remembers_escape(flow, suggesti
 def test_switch_during_prediction_keeps_request_and_restores_cache(flow, suggestions, qtbot, monkeypatch):
     import json
 
-    from plugins.conversation_engine.contracts.request_control import current_request
+    from plugins.model_backend.contracts.request_control import current_request
 
     area, calls, release, _, reply = suggestions
     controls = []

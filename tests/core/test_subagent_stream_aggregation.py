@@ -26,7 +26,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
 
 def _chunk(content=None, reasoning=None, tool_calls=None, usage=None, finish_reason=None):
@@ -61,7 +61,7 @@ def _build_executor(**cfg) -> SubAgentExecutor:
         task_description="test",
         llm_config=llm_config,
         agent_manager=None,
-        tool_executor=None,
+        tool_resources=None,
     )
 
 
@@ -112,7 +112,7 @@ def test_provider_extra_headers_injected(capture_create, monkeypatch):
     _ensure_plugins_loaded()
     capture_create["stream"] = iter([_chunk(content="hi", finish_reason="stop")])
     monkeypatch.setattr(
-        "plugins.conversation_engine.core.workers.subagent_worker.resolve_extra_headers",
+        "plugins.model_backend.inference.tool_request.resolve_extra_headers",
         lambda cfg, session_id="": {
             "User-Agent": "CodeBuddyIDE/1.106.1",
             "X-Product-Code": "codebuddy",
@@ -188,7 +188,7 @@ def test_vendor_reasoning_aggregated(capture_create, delta_fields, expected):
 
 # ---------- 协议入口：subagent 与主链路共用同一映射（protocol_dispatch） ----------
 def _transport_target(ex, **overrides):
-    from plugins.conversation_engine.core.workers.protocol_dispatch import resolve_transport_target
+    from plugins.model_backend.inference.protocol_dispatch import resolve_transport_target
 
     config = dict(ex.llm_config)
     config.update(overrides)

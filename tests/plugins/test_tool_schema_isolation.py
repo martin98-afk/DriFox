@@ -1,6 +1,6 @@
 """注册和首次会话快照均须隔离可变参数，保留插件自定义的复制协议。"""
 
-from plugins.tool_runtime import toolkit
+from plugins.tool_backend import toolkit
 
 
 def _register(schema):

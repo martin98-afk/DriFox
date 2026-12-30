@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.chat_session import ChatSession
 from plugins.qt_frontend import main_widget
 from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 

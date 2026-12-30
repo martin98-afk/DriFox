@@ -9,8 +9,8 @@ from time import perf_counter
 import pytest
 
 from plugins.assistant_hub.tools import tool_search_tools as search
-from plugins.tool_runtime.toolkit import compact_tool_schemas
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit import compact_tool_schemas
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from tests.core.tool_discovery_fixtures import lab as lab
 from tests.plugins.test_local_ptc import invoke, worker as worker
 

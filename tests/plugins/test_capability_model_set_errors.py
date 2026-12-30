@@ -148,7 +148,7 @@ def _two_windows(monkeypatch):
 
     host_a = _Host(target=("cfg-a", "model-a"), window_id="w-a")
     win_b = _Host(target=("cfg-b", "model-b"), window_id="w-b")
-    from plugins.conversation_engine.services import clients
+    from plugins.session_backend.services import clients
 
     tm = _Tm([host_a, win_b])
     monkeypatch.setattr(clients, "by_scope", {"w-a": host_a, "w-b": win_b}.get)
@@ -176,7 +176,7 @@ def test_model_set_unknown_window(qapp, monkeypatch):
 
 
 def test_session_send_redirects_to_window_id(qapp, monkeypatch):
-    import plugins.conversation_engine.core.conversation.action_queue as aq
+    import plugins.session_backend.core.conversation.action_queue as aq
 
     host_a, win_b = _two_windows(monkeypatch)
     q = _Queue()

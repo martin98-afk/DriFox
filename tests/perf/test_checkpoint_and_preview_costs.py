@@ -9,8 +9,8 @@ from timeit import repeat
 
 import pytest
 
-from plugins.conversation_engine.contracts.context_policy import prefix_digest, user_text
-from plugins.conversation_engine.core.context.view import _msg_fingerprint
+from plugins.context_pipeline.contracts.context_policy import prefix_digest, user_text
+from plugins.context_pipeline.core.context.view import _msg_fingerprint
 from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsWebPage
 
 pytestmark = pytest.mark.perf

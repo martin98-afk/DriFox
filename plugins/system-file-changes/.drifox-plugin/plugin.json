@@ -21,7 +21,7 @@
     "subagent.run",
     "ui.events",
     "service.foundation:file_operation_recorder",
-    "service.tool_runtime:registry"
+    "service.tool_service:catalog"
   ],
   "components": {
     "ui": true

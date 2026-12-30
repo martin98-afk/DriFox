@@ -4,7 +4,7 @@
 写入 state.json 的 auto_snapshot 字段。AI 不必再手抄这些会过期的事实。
 
 扫描内容：
-- 关键文件行数（plugins/qt_frontend/main_widget.py, plugins/conversation_engine/core/conversation/backend.py 等）
+- 关键文件行数（plugins/qt_frontend/main_widget.py, plugins/session_backend/core/conversation/backend.py 等）
 - 最近 N 个 git commit（hash + 短消息 + 日期）
 - 当前未提交变更（git status --porcelain）
 - GitHub 远程仓库 open issues（公开仓库，无需 token）
@@ -35,13 +35,13 @@ KEY_FILES = [
     "plugins/qt_frontend/widgets/message_card.py",
     "plugins/qt_frontend/widgets/tab_manager_window.py",
     "plugins/qt_frontend/widgets/webview_pool.py",
-    "plugins/conversation_engine/core/conversation/backend.py",
-    "plugins/conversation_engine/core/conversation/runtime_connection.py",
-    "plugins/conversation_engine/core/hooks/hook_manager.py",
-    "plugins/conversation_engine/core/conversation/executor.py",
+    "plugins/session_backend/core/conversation/backend.py",
+    "plugins/runtime_bridge/connection.py",
+    "plugins/hook_dispatch/core/hooks/hook_manager.py",
+    "plugins/session_backend/core/conversation/execution.py",
     "drifox-zero/drifox_zero/kernel.py",
     "plugins/qt_frontend/ui_plugin_registry.py",
-    "plugins/tool_runtime/toolkit/registry.py",
+    "plugins/tool_backend/toolkit/registry.py",
     "plugins/assistant_hub/assistant_manager.py",
 ]
 

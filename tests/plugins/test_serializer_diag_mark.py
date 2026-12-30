@@ -17,8 +17,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from plugins.conversation_engine.contracts.message_serializer import SerializeContext  # noqa: E402
-from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags  # noqa: E402
+from plugins.model_backend.contracts.message_serializer import SerializeContext# noqa: E402
+from plugins.model_backend.contracts.model_adapter import ProtocolFlags# noqa: E402
 
 @pytest.fixture()
 def serializer():

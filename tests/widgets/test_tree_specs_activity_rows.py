@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.activity import ActivityRow, ActivityState
+from plugins.session_events.activity import ActivityRow, ActivityState
 from plugins.qt_frontend.widgets.activity_strip import ActivityStrip
 from plugins.qt_frontend.widgets.tab_panel import PANEL_MODE_LIST, TabPanel
 from plugins.qt_frontend.widgets.workspace_tree import KIND_PROJECT, KIND_SESSION, KIND_WIDGET
@@ -55,7 +55,7 @@ def _host(history, current_sid="s2"):
 
 
 def _patch_activity(monkeypatch, rows):
-    from plugins.conversation_engine.core.conversation import service as service_mod
+    from plugins.session_backend.core.conversation import service as service_mod
 
     monkeypatch.setattr(
         service_mod.ConversationService,

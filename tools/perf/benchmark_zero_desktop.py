@@ -73,7 +73,7 @@ def drive(app, root):
     from plugins.extension_host.host import PluginHostService
     from plugins.extension_host.managers.plugin_manager import PluginManager
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     host = PluginHostService.get_instance()
     while not host._plugin_watcher_started or host._watcher_suppressed():

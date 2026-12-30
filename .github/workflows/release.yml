@@ -59,7 +59,7 @@ jobs:
         run: uv sync --locked --group dev
 
       - name: Lint check (ruff)
-        run: uv run ruff check main.py build.py drifox-zero/drifox_zero plugins/foundation plugins/qt_frontend plugins/conversation_engine plugins/extension_host plugins/tool_runtime plugins/session_storage plugins/integrations
+        run: uv run ruff check main.py build.py drifox-zero/drifox_zero plugins/foundation plugins/qt_frontend plugins/approval_backend plugins/context_pipeline plugins/context_service plugins/event_service plugins/extension_host plugins/hook_dispatch plugins/hook_service plugins/model_backend plugins/model_service plugins/permission_service plugins/runtime_bridge plugins/runtime_service plugins/session_backend plugins/session_events plugins/session_service plugins/tool_backend plugins/tool_service plugins/session_storage plugins/storage_backend plugins/integrations
 
       - name: Syntax check
         run: |

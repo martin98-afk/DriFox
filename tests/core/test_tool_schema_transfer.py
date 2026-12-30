@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.engines.ui import engine
+from plugins.session_backend.core.engines.ui import engine
 
 
 @pytest.mark.parametrize("size", [0, 1, 32, 33, 64, 65, 512])
@@ -53,20 +53,20 @@ from tests._desktop_isolation import isolate_desktop
 isolate_desktop()
 from drifox_zero import configure
 configure(Path.cwd())
-from plugins.conversation_engine.core.conversation import executor
-from plugins.conversation_engine.core.engines.ui.engine import InputPreparation
-name = "plugins.conversation_engine.core.workers.model_exchange"
-executor.ConversationExecutor(None, None, None, None)
+from plugins.session_backend.core.conversation import execution as executor
+from plugins.session_backend.core.engines.ui.engine import InputPreparation
+name = "plugins.model_backend.inference.model_exchange"
+executor.SessionExecution(None, None, None, None)
 assert name not in sys.modules
 worker = InputPreparation(
     hook_mgr=None, session=None, user_text="", content_to_store=None,
     user_prompt_ctx=None, pre_user_ctx=None, post_user_ctx=None, llm_config={},
-    adapter=None, current_agent=None, window_workdir="", agent_manager=None, tool_executor=None,
+    adapter=None, current_agent=None, window_workdir="", agent_manager=None, tool_resources=None,
 )
 worker._do_hooks_and_build = lambda: None
 worker.run()
 assert not worker._error and name not in sys.modules
-from plugins.conversation_engine.core.conversation import model_service
+from plugins.model_backend.inference import session as model_service
 assert issubclass(model_service.SessionModel, sys.modules[name].ModelExchange)
 assert not hasattr(model_service.SessionModel,"run")
 """

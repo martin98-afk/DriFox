@@ -20,8 +20,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import plugins.session_storage.utils.history_manager as history_module
-from plugins.session_storage.utils.history_manager import HistoryManager
+import plugins.storage_backend.utils.history_manager as history_module
+from plugins.storage_backend.utils.history_manager import HistoryManager
 
 _SHARED_MODEL = "deepseek-v4.1-flash"
 _CFG_SHARED = {
@@ -51,8 +51,8 @@ def _mk_session(sid: str, **kw):
 
 @pytest.fixture
 def store(tmp_path):
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     SessionStore._instance = None
     DatabaseManager._instance = None
@@ -81,8 +81,8 @@ def test_store_migration_adds_metadata_to_old_db(tmp_path):
     """老库（无 metadata 列）启动时 ALTER 补齐且默认空 dict。"""
     import sqlite3
 
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     db_path = tmp_path / "sessions.db"
     conn = sqlite3.connect(str(db_path))
@@ -413,7 +413,7 @@ def test_switch_ambiguous_model_without_evidence_rejected():
 
 
 def test_worker_attaches_model_metadata_triplet():
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
     worker = ModelExchange.__new__(ModelExchange)
     worker._cached_model_name = _SHARED_MODEL
@@ -449,7 +449,7 @@ def test_resolve_model_config_for_carries_config_id():
     def _fake_apply_defaults(config, model_name, declared=None, provider=""):
         return config
 
-    from plugins.conversation_engine.core.modelmeta import model_capabilities
+    from plugins.model_backend.core.modelmeta import model_capabilities
 
     old = model_capabilities.apply_model_defaults
     model_capabilities.apply_model_defaults = _fake_apply_defaults

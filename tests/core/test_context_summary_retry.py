@@ -2,8 +2,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.context.request import collect_summary
-from plugins.conversation_engine.contracts.context_policy import SummaryRequest
+from plugins.model_backend.inference.request import collect_summary
+from plugins.context_pipeline.contracts.context_policy import SummaryRequest
 from tests.core.test_codex_context import CONFIG, settings as settings, summary_route as summary_route
 
 
@@ -22,7 +22,7 @@ class _Stream:
 
 
 def test_summary_retries_transient_stream_failure(monkeypatch):
-    from plugins.conversation_engine.core.workers.error_handler import retry_helper
+    from plugins.model_backend.inference.error_handler import retry_helper
 
     monkeypatch.setattr(retry_helper, "is_retriable_error", lambda error: isinstance(error, OSError))
     streams = iter(
@@ -63,7 +63,7 @@ def test_summary_returns_empty_when_cancelled_before_call():
 
 
 def test_summary_failure_reason_uses_closed_retry_categories():
-    from plugins.conversation_engine.core.context.request import summary_failure_reason
+    from plugins.model_backend.inference.request import summary_failure_reason
 
     assert summary_failure_reason(OSError("read failed")) == "transport"
     assert summary_failure_reason(ValueError("bad summary event")) == "invalid_response"
@@ -71,7 +71,7 @@ def test_summary_failure_reason_uses_closed_retry_categories():
 
 
 def test_summary_truncation_is_terminal_and_closes_only_stream(monkeypatch):
-    from plugins.conversation_engine.core.workers.error_handler import retry_helper
+    from plugins.model_backend.inference.error_handler import retry_helper
 
     streams = []
 
@@ -97,7 +97,7 @@ def test_truncated_summary_falls_through_once_per_model(summary_route, settings,
     import orjson
     from openai import OpenAI
 
-    from plugins.conversation_engine.core.context.activity import checkpoint_activity, clean_activity
+    from plugins.context_pipeline.core.context.activity import checkpoint_activity, clean_activity
     from plugins.qt_frontend.widgets.render.context_activity import render_activity
 
     ctx, raw, models, _ = summary_route
@@ -142,7 +142,7 @@ def test_truncated_summary_falls_through_once_per_model(summary_route, settings,
 
 @pytest.mark.parametrize("thinking,extra,expected", [(True, 4096, 6144), (True, 0, 2048), (False, 4096, 2048)])
 def test_reasoning_allowance_only_changes_generation(settings, thinking, extra, expected):
-    from plugins.conversation_engine.core.context.request import RequestContext
+    from plugins.model_backend.inference.request import RequestContext
     from plugins.foundation.infra.token_estimator import count_messages_tokens
     from tests.core.test_codex_context import reply, user
 

@@ -11,7 +11,7 @@ from PyQt5.QtWidgets import QStackedWidget, QWidget
 
 from plugins.qt_frontend.widgets.workspace_page_host import WorkspacePageHost
 
-from plugins.tool_runtime.team.team_manager import TeamManager
+from plugins.tool_backend.team.team_manager import TeamManager
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 
@@ -847,14 +847,14 @@ def test_reassignment_ledger_and_duplicate_completion(qtbot, tmp_path, monkeypat
 
 def test_team_tool_batch_numbers_follow_call_order(tmp_path, monkeypatch):
     from tests.runtime_probe import dispatch_calls
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
     tm = TeamManager()
     tm.join_team("lead", "lead", run_id="one")
     api = import_module("plugins.system-team.tools.team_tools")
     reg = ToolRegistry()
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
 
     with monkeypatch.context() as config:
         config.setattr("drifox_zero.sdk.caps_for", lambda name, **kwargs: {"enabled": True}.get)
@@ -862,13 +862,13 @@ def test_team_tool_batch_numbers_follow_call_order(tmp_path, monkeypatch):
     assert reg.has("team_task")
     monkeypatch.setattr(ToolRegistry, "get_instance", classmethod(lambda cls: reg))
     # 临时表只需要显式注册的团队工具，避免在这张表上预热后让真实注册表误以为已加载。
-    monkeypatch.setattr("plugins.tool_runtime.toolkit._plugin_tools_loaded", True)
+    monkeypatch.setattr("plugins.tool_backend.toolkit._plugin_tools_loaded", True)
     monkeypatch.setattr(api, "_get_team_manage", lambda: tm)
 
     def invoke(cid,name,args):
         return dict(ok=True,content=api._team_task_impl({"team_window_id":"lead"},**args).content)
     worker = SimpleNamespace(
-        tool_executor=None, tools=[reg.get("team_task").schema], session_id="",
+        tool_resources=None, tools=[reg.get("team_task").schema], session_id="",
         permission_check_callback=None, test_invoke=invoke,
         _current_tool_calls={
             n: {"id":n,"function": {"name": "team_task", "arguments": {"action": "create", "title": n}}}

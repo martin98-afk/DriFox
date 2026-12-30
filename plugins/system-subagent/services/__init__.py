@@ -9,7 +9,7 @@ from loguru import logger
 from .manager_module import load_manager_module
 from .thread_store import AgentThreadStore
 
-child_session = use("service.tool_runtime:child_session")
+child_session = use("service.tool_service:child_session")
 
 
 class Managers:

@@ -20,9 +20,9 @@ import pytest
 @pytest.fixture
 def core_tools(isolated_tools, monkeypatch):
     # 名称归一化依赖真实注册项，不能依赖上一测试是否预热了全局工具。
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
+    from plugins.tool_backend.loaders.plugin_tool_loader import _run_register
 
-    monkeypatch.setattr("plugins.tool_runtime.toolkit._plugin_tools_loaded", True)
+    monkeypatch.setattr("plugins.tool_backend.toolkit._plugin_tools_loaded", True)
     root = Path(__file__).resolve().parents[2] / "plugins"
     for filename in ("file_tools.py", "terminal_tools.py"):
         assert _run_register(isolated_tools, "system-core", root / "system-core" / "tools" / filename, root, {})
@@ -31,7 +31,7 @@ def core_tools(isolated_tools, monkeypatch):
 @pytest.fixture
 def gen():
     """返回 _generate_tool_restriction_text 函数（私有函数直接导入测试）。"""
-    mod = pytest.importorskip("plugins.conversation_engine.core.commands.builtin_commands")
+    mod = pytest.importorskip("plugins.session_backend.core.commands.builtin_commands")
     return mod._generate_tool_restriction_text
 
 
@@ -117,7 +117,7 @@ def test_semantics_match_permission_resolver():
     - compaction.md 型：全部工具 deny
     - explore.md 型：deny 列表禁用，其余 allow
     """
-    from plugins.conversation_engine.core.conversation.agent import PermissionResolver
+    from plugins.approval_backend.rules import PermissionResolver
 
     leader = PermissionResolver(
         {"question": "allow", "team_manage": "allow", "team_send_message": "allow", "*": "deny"}

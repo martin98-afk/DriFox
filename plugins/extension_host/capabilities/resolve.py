@@ -169,7 +169,7 @@ def _resolve_host(plugin: str, surface: str) -> Any:
         # 后台工具也会经 SDK 取能力，应与 tool_ctx 注入的池绑定同一执行器。
         from ..dependencies import invocations
 
-        executor = invocations.get_active_tool_context().get("tool_executor")
+        executor = invocations.get_active_tool_context().get("tool_resources")
         if executor is not None:
             return executor
     host = _plugin_hosts.get(plugin)

@@ -2,8 +2,8 @@
 
 import pytest
 
-from plugins.conversation_engine.core.context.tool_prune import _prune_line_indexed
-from plugins.tool_runtime.toolkit import tool_loading
+from plugins.context_pipeline.core.context.tool_prune import _prune_line_indexed
+from plugins.tool_backend.toolkit import tool_loading
 from tests.core.test_tool_loading import _config, _schemas
 
 
@@ -30,9 +30,10 @@ def test_full_mode_and_multiline_catalog():
     raw = "\n   " + "长" * 23 + "  abc\n第二行"
     tools[-1]["function"]["description"] = raw
     projected = tool_loading.project_tools(tools, _config())
-    assert projected[0]["function"]["description"].endswith("probe（" + "长" * 23 + "）")
+    # 按需工具只能通过显式检索披露，目录与原始描述不能混入请求。
+    assert projected == tools[:-1]
+    assert all("probe" not in row["function"]["description"] for row in projected)
     assert tools[-1]["function"]["description"] == raw
     full = tool_loading.project_tools(tools, _config("full"))
     assert full == tools and full is not tools
-    full = tool_loading.project_tools(tools, _config("full"), servers=["wiki"])
-    assert "wiki" in full[0]["function"]["description"] and full[1:] == tools[1:]
+    assert full[-1]["function"]["description"] == raw

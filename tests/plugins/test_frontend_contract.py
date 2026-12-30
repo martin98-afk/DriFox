@@ -63,7 +63,7 @@ def test_backend_has_no_qt_imports_or_named_frontend_services():
     forbidden = ("PyQt", "PySide", "qtpy", "qframelesswindow", "qfluentwidgets", "plugins.qt_frontend")
     assert not (ROOT / "app").is_dir()
     violations = []
-    directories = ("cli", "conversation_engine", "foundation", "extension_host", "integrations", "tool_runtime",
+    directories = ("cli", "session_service", "foundation", "extension_host", "integrations", "tool_service",
                    "session_storage", "system-im/services", "frontend-gateway/services")
     for folder in directories:
         plugin = ROOT / "plugins" / folder
@@ -90,7 +90,7 @@ def test_local_session_adapter_cannot_retrieve_execution_objects(local_session_c
     client, backend = local_session_client
     for name in ("backend", "engine", "runner", "worker", "window"):
         assert not hasattr(client, name)
-    for name in ("backend", "tool_executor", "window"):
+    for name in ("backend", "tool_resources", "window"):
         with pytest.raises(ValueError):
             client._read(name)
     # 引擎、运行器、worker 可读取数据快照，不能从状态接口取得对象或其方法。
@@ -98,7 +98,7 @@ def test_local_session_adapter_cannot_retrieve_execution_objects(local_session_c
         snapshot = client._read(name, *args)
         assert snapshot is None or isinstance(snapshot, dict)
         json.dumps(snapshot)
-    assert client.tool_executor is None or client.tool_executor is not backend.tool_executor
+    assert client.tool_resources is None or client.tool_resources is not backend.tool_resources
 
 
 def test_local_frontend_reads_subagent_data_via_message_service():
@@ -114,7 +114,7 @@ def test_local_frontend_reads_subagent_data_via_message_service():
 
 
 def test_save_pending_blocks_mutation_after_run_finished(monkeypatch):
-    from plugins.conversation_engine.capabilities.session import Frontend
+    from plugins.session_backend.capabilities.session import Frontend
 
     protocol = import_module("plugins.frontend-gateway.services.protocol")
     monkeypatch.setattr(protocol, "post_to_main", lambda fn: (fn(), True)[1])
@@ -168,7 +168,7 @@ def test_event_replay_covers_reconnect_and_both_limits():
 
 
 def test_session_ownership_requires_explicit_personal_access():
-    from plugins.conversation_engine.capabilities.session import Frontend, public_data
+    from plugins.session_backend.capabilities.session import Frontend, public_data
     frontend = Frontend(SimpleNamespace(bind_service=lambda: None), "alpha")
     def record(owner=None, **extra):
         metadata = {} if owner is None else {"background_owner": owner}

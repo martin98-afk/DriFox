@@ -84,10 +84,10 @@ def test_shortcuts_refresh(qtbot, monkeypatch):
 
 def test_tool_refresh(qtbot, monkeypatch):
     from plugins.qt_frontend.widgets.cards.settings.tool_control_card import ToolControlCardContent
-    from plugins.tool_runtime.execution.tool_permission_controller import ToolPermissionController
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.execution.tool_permission_controller import ToolPermissionController
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
-    from plugins.tool_runtime import toolkit
+    from plugins.tool_backend import toolkit
 
     monkeypatch.setattr(toolkit, "_plugin_tools_loaded", True)
     registry = ToolRegistry()

@@ -8,6 +8,12 @@
 
 能力池负责授权、审计和生命周期管理。进程内插件有 Python 代码执行权限，运行不可信代码需要独立的进程隔离。
 
+### 注册与执行权限
+
+领域管理插件公开注册入口。随包实现通过 `register_system(pool)` 提交契约，组件插件通过 `register(pool)` 提交实例。注册权限只在当前加载事务内有效，不包含工具执行权。领域与能力的对应关系见[后端分层](backend-layers.md)。
+
+自动化插件使用 `engine.stack` 绑定会话和运行时，无需自行注入工具执行器。旧的 `tool.execute` 能力已删除。需要向模型开放一个操作时，通过 `tool.provider.register` 提交 schema、实现和危险级别，由本轮运行时决定是否调用。
+
 ### 开发时查能力
 
 `drifox_zero.sdk.capability_help("session.command")` 和制作工具的 `describe` 从同一份公开清单查找操作。已取得能力池时还能看到当前插件的授权状态。
@@ -567,7 +573,7 @@ handle["close"]()
 > `project.write.switch` 内含「切项目 + 同步工作目录 + 新建会话 + 团队广播 + 收起面板」，插件不需要知道其中任何一步。要单独新建会话（不切项目）用 `session.manage.new()`。
 
 > `workdir.write` 与 `project.workdir` 不是一回事：前者只改会话内状态（实例缓存 +
-> tool_executor + 团队广播 + UI 同步），进程重启即失效；后者把改动落进记忆库
+> tool_resources + 团队广播 + UI 同步），进程重启即失效；后者把改动落进记忆库
 > （关键文档登记 + 工作目录持久化 + 根目录标记恢复）。worktree 切换两者都要调：
 > 先 `project.workdir["switch"](project, path)` 再 `workdir.write(path)`。
 
@@ -585,7 +591,6 @@ handle["close"]()
 | `tool.register` | **high** | 运行时注册插件工具（source 强制 `plugin:<name>`，卸载时按来源清理） |
 | `tool.unregister` | medium | 注销本插件注册的工具（仅限 source 为自己的） |
 | `tool.inject` | **high** | UI 和工具入口均可登记、撤销本插件的工具 schema 过滤器，影响模型看到的工具列表 |
-| `tool.execute` | **high** | 执行任意工具 |
 
 `caps["tool.inject"]()` 提供 `register_schema_filter(owner, fn)`、`unregister_schema_filter(owner)` 和 `apply_schema_filters(schemas, ctx)`。前两项的 `owner` 必须与插件清单名相同。同一插件只保留一个过滤器。工具重载试运行失败时保留旧过滤器，成功后再切换。UI 经 `tool_registry_api("inject")` 注册的过滤器随 UI 卸载。宿主清理旧回调时核对对象身份，避免误删同名新版本。
 
@@ -1140,10 +1145,10 @@ def register_ui(registry):
 
 | 服务 | 负责的操作 |
 | --- | --- |
-| `service.conversation_engine:agent_runtimes` | 运行时枚举、会话选择与继承 |
-| `service.conversation_engine:model_selection` | 配置解析、服务商和模型匹配、历史模型定位 |
-| `service.conversation_engine:approval_review` | 审核任务、来源、风险和影响预览。交互决定由 `session.interaction` 提交 |
-| `service.tool_runtime:security_settings` | 执行模式、审批策略、快照统计与清理 |
+| `service.runtime_service:agent_runtimes` | 运行时枚举、会话选择与继承 |
+| `service.model_service:model_selection` | 配置解析、服务商和模型匹配、历史模型定位 |
+| `service.permission_service:approval_review` | 审核任务、来源、风险和影响预览。交互决定由 `session.interaction` 提交 |
+| `service.tool_service:security_settings` | 执行模式、审批策略、快照统计与清理 |
 | `service.session_storage:project_transfer` | 项目下载、恢复位置选择和文件恢复 |
 
 前端负责展示、收集用户输入和安排界面刷新。替换前端时可以沿用这些服务，按使用范围在清单中精确声明。
@@ -1154,7 +1159,7 @@ def register_ui(registry):
 
 `session.focus(window_id, session_id)` 校验身份后激活原标签。显式传入 `reopen=True` 时会按会话 ID 查找其现有窗口，或在新标签中打开已保存的会话。UI 版 `session.send(text, window_id=..., expected_session_id=..., attachments=[...])` 在入队及消费时核对会话，附件使用宿主原有的文件及图片处理链。`session.new` 和 `session.interrupt` 接受同一对定向参数。定向停止会立即触发用户停止操作。
 
-`session.interaction` 是由 `conversation_engine` 提供的高权限能力。已获授权的前端可以按客户端和会话读取提问与人工审批，无需显示原生卡片或切换桌面。参数 `window_id` 沿用已有名称，表示承载目标会话的客户端作用域。
+`session.interaction` 是由 `session_service` 提供的高权限能力。已获授权的前端可以按客户端和会话读取提问与人工审批，无需显示原生卡片或切换桌面。参数 `window_id` 沿用已有名称，表示承载目标会话的客户端作用域。
 
 ```python
 control = pool["session.interaction"]

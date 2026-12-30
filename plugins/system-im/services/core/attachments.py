@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""出站内容与平台入参的解析工具（自 ``plugins/conversation_engine/core/conversation/backend.py`` 迁入）。
+"""出站内容与平台入参的解析工具（自 ``plugins/session_backend/core/conversation/backend.py`` 迁入）。
 
 - ``_extract_markdown_images`` / ``_extract_markdown_files``：从模型回复的
   Markdown 里摘出本地图片/附件路径并清掉标记，交给平台适配器原生发送；

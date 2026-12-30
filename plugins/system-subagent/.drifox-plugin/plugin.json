@@ -50,16 +50,17 @@
         "ui.events",
         "ui.notify",
         "ui.card.show",
-        "service.conversation_engine:subagent_executor_registry",
-        "service.conversation_engine:subagent_worker",
+        "service.runtime_service:subagent_executor_registry",
+        "service.runtime_service:delegation",
         "service.extension_host:capabilities",
         "service.qt_frontend:registry",
         "service.qt_frontend:window_services",
         "service.session_storage:databases",
-        "service.tool_runtime:registry",
+        "service.tool_service:catalog",
+        "service.tool_service:registry",
         "service.system-subagent:runtime",
         "service.fox-runtime:hooks",
-        "service.tool_runtime:child_session"
+        "service.tool_service:child_session"
     ],
     "config_schema": {
         "title": "子代理模型",

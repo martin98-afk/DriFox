@@ -3213,7 +3213,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """工作树页内工作目录变更 → 转发给当前活跃窗口
 
         右侧工作台是全局单例，workingDirChanged 来自共享的 MemoryCardContent；
-        工作目录是窗口级状态（实例缓存/tool_executor/团队广播），由活跃窗口消费。
+        工作目录是窗口级状态（实例缓存/tool_resources/团队广播），由活跃窗口消费。
         """
         win = self.get_current_window()
         if win is not None and hasattr(win, "_on_working_dir_changed"):
@@ -7783,7 +7783,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             backend = getattr(view, "backend", None)
             if backend is not None:
                 backend.current_project = proj
-                te = getattr(backend, "tool_executor", None)
+                te = getattr(backend, "tool_resources", None)
                 if te is not None:
                     te.set_current_project(proj)
             label = getattr(view, "_project_label", None)

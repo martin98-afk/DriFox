@@ -9,15 +9,15 @@ from types import SimpleNamespace
 import pytest
 from tests.runtime_probe import dispatch_calls, drive, model_probe
 
-from plugins.conversation_engine.core.context.budget import resolve_context_budget
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.context_pipeline.core.context.budget import resolve_context_budget
+from plugins.session_backend.core.conversation.chat_session import ChatSession
 from plugins.foundation.infra.token_estimator import count_tools_tokens
-from plugins.tool_runtime.execution.tool_executor import ToolExecutor
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.tool_backend.execution.resources import ToolResources
+from tests.runtime_probe import runtime_port
 from drifox_zero import sdk
-from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
-from plugins.tool_runtime.toolkit import compact_tool_schemas
-from plugins.tool_runtime.toolkit.tool_loading import project_tools, fit_tool_budget
+from plugins.tool_backend.loaders.plugin_tool_loader import load_plugin_tools
+from plugins.tool_backend.toolkit import compact_tool_schemas
+from plugins.tool_backend.toolkit.tool_loading import project_tools, fit_tool_budget
 from plugins.assistant_hub.tools import schema_filter
 from tests.core.tool_discovery_fixtures import lab as lab
 
@@ -194,7 +194,7 @@ for _tool, _queries in {
 
 @pytest.fixture
 def coding(lab, monkeypatch, tmp_path):
-    from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
+    from plugins.tool_backend.toolkit.tool_name_mapper import ToolNameMapper
 
     monkeypatch.setattr(ToolNameMapper, "_alias_snapshot", None)
     monkeypatch.setattr(sdk, "get_local_skills", lambda project_dir: [])
@@ -303,13 +303,13 @@ def test_readonly_search_and_execution_agree(coding, tmp_path, monkeypatch):
     assert "[工具] background_task " not in coding.search("启动本地开发服务器")
     assert "[工具] lsp " in coding.search("查找符号引用")
     small = [coding.reg.get(n).schema for n in ("tool_search", "tool_execute")]
-    worker = ModelExchange(
+    worker = runtime_port(
         [],
         [],
         {},
         tools=small,
         session_id="session-A",
-        tool_executor=coding.ex,
+        tool_resources=coding.ex,
         permission_check_callback=lambda *_: "allow",
     )
     result = _dispatch(worker, "write", {"path": "blocked.txt", "description": "测试", "content": "x"})
@@ -349,13 +349,13 @@ def test_only_search_and_forward_exposed_real_red_green(coding, tmp_path, monkey
 
     tools = [coding.reg.get(n).schema for n in ("tool_search", "tool_execute")]
     approvals = []
-    worker = ModelExchange(
+    worker = runtime_port(
         [],
         [],
         {},
         tools=tools,
         session_id="session-A",
-        tool_executor=ToolExecutor(workdir=str(tmp_path)),
+        tool_resources=ToolResources(workdir=str(tmp_path)),
         permission_check_callback=lambda name, args: approvals.append(name) or "allow",
     )
     source = "def add(a,b):\n    return a-b\nassert add(1,2)==3\n"
@@ -407,24 +407,25 @@ def test_real_or_invalid_checks_are_not_discarded(coding, checks):
 
 def test_forwarded_local_png_reaches_visual_context(coding, tmp_path, monkeypatch):
     import base64
-    from plugins.session_storage.store.session_repository import revive_vision_image_refs
+    from plugins.storage_backend.store.session_repository import revive_vision_image_refs
 
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     source = Path(__file__).resolve().parents[2] / "images" / "drifoxlogo.png"
     (tmp_path / "demo.png").write_bytes(source.read_bytes())
-    worker = ModelExchange(
+    worker = runtime_port(
         [],
         [],
         {"模型名称": "gpt-4o", "声明_支持图像": True},
         tools=[coding.reg.get(n).schema for n in ("tool_search", "tool_execute")],
         session_id="session-A",
-        tool_executor=ToolExecutor(workdir=str(tmp_path)),
+        tool_resources=ToolResources(workdir=str(tmp_path)),
         permission_check_callback=lambda *_: "allow",
     )
     result = _dispatch(worker, "read", {"path": "demo.png"})
     assert result["success"] and result["image_data"]["mime"] == "image/png"
     messages = [{"role": "user", "content": "查看本地图片"}, result]
-    assert worker._try_inject_vision_content([result], messages)
+    from plugins.model_backend.inference.session import SessionModel
+    assert SessionModel(worker)._try_inject_vision_content([result], messages)
     assert messages[-1]["_hook_event"] == "vision_inject"
     assert messages[-1]["content"][-1]["type"] == "image_ref"
     revived = revive_vision_image_refs(messages, root_dir=tmp_path)
@@ -434,7 +435,7 @@ def test_forwarded_local_png_reaches_visual_context(coding, tmp_path, monkeypatc
 
 
 def test_small_ui_snapshot_reads_png_without_search(coding, tmp_path, monkeypatch, qapp):
-    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+    from plugins.session_backend.core.engines.ui.engine import UIEngine
     from plugins.foundation.utils.config import Settings
 
     config = {"模型名称": "gpt-4o", "声明_支持图像": True, "context_limit": 4096}
@@ -458,7 +459,7 @@ def test_small_ui_snapshot_reads_png_without_search(coding, tmp_path, monkeypatc
         session_messages=session.get_context_messages(),
         session_id=session.session_id,
         tools=engine.get_session_tools_schema(session.session_id, config),
-        tool_executor=ToolExecutor(workdir=str(tmp_path)),
+        tool_resources=ToolResources(workdir=str(tmp_path)),
         llm_config=config,
         permission_check_callback=lambda name, args: approvals.append(name) or "allow",
     )
@@ -478,7 +479,6 @@ def test_small_ui_snapshot_reads_png_without_search(coding, tmp_path, monkeypatc
 
     monkeypatch.setattr(worker, "_make_api_call", model)
     monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
-    monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
     worker._owner.error_occurred.connect(errors.append,mode='direct')
     drive(worker)
     assert not errors

@@ -15,11 +15,11 @@
     "services": true
   },
   "capabilities": [
-    "service.conversation_engine:chat_session",
-    "service.conversation_engine:provider_registry",
-    "service.conversation_engine:session_command",
-    "service.conversation_engine:session_state",
-    "service.conversation_engine:session_subscribe",
+    "service.session_service:chat_session",
+    "service.model_service:provider_registry",
+    "service.session_service:session_command",
+    "service.session_service:session_state",
+    "service.session_service:session_subscribe",
     "service.extension_host:components",
     "service.extension_host:host_service",
     "service.extension_host:manager",
@@ -30,9 +30,9 @@
     "service.frontend-gateway:serve",
     "service.session_storage:active",
     "service.session_storage:storage",
-    "service.tool_runtime:registry",
-    "service.tool_runtime:turn_snapshot",
-    "service.tool_runtime:workspace"
+    "service.tool_service:catalog",
+    "service.tool_service:turn_snapshot",
+    "service.tool_service:workspace"
   ],
   "system_services": {
     "entries": {

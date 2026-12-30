@@ -10,7 +10,7 @@
 
 import pytest
 
-from plugins.conversation_engine.core.context.view import ContextView, _msg_fingerprint
+from plugins.context_pipeline.core.context.view import ContextView, _msg_fingerprint
 from plugins.foundation.infra.token_estimator import count_messages_tokens
 
 def _base_messages(n=20):

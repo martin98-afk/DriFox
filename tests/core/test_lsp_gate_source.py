@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from plugins.tool_runtime.execution.mcp_lsp_safety import gate_server_launch
+from plugins.tool_backend.execution.mcp_lsp_safety import gate_server_launch
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _SYS_PLUGIN_LSP = _REPO_ROOT / "plugins" / "system-interact" / ".lsp.json"
@@ -56,8 +56,8 @@ def test_lsp_client_passes_source_from_config(monkeypatch):
     monkeypatch 门禁记录调用参数（在 mcp_lsp_safety 模块上打桩，
     因为 lsp_client 是函数内 import）。
     """
-    import plugins.tool_runtime.lsp.lsp_client as lc_mod
-    import plugins.tool_runtime.execution.mcp_lsp_safety as safety_mod
+    import plugins.tool_backend.lsp.lsp_client as lc_mod
+    import plugins.tool_backend.execution.mcp_lsp_safety as safety_mod
 
     calls = []
 
@@ -68,7 +68,7 @@ def test_lsp_client_passes_source_from_config(monkeypatch):
 
     monkeypatch.setattr(safety_mod, "gate_server_launch", _fake_gate)
 
-    from plugins.tool_runtime.lsp.lsp_config import LspServerConfig
+    from plugins.tool_backend.lsp.lsp_config import LspServerConfig
 
     cfg = LspServerConfig.from_dict(
         "pyright",
@@ -90,8 +90,8 @@ def test_lsp_client_passes_source_from_config(monkeypatch):
 
 def test_lsp_client_source_is_empty_when_not_provided(monkeypatch):
     """未提供 source_path 时传到门禁的是空串（→ 门禁判非内置，行为不变）"""
-    import plugins.tool_runtime.lsp.lsp_client as lc_mod
-    import plugins.tool_runtime.execution.mcp_lsp_safety as safety_mod
+    import plugins.tool_backend.lsp.lsp_client as lc_mod
+    import plugins.tool_backend.execution.mcp_lsp_safety as safety_mod
 
     calls = []
     monkeypatch.setattr(
@@ -100,7 +100,7 @@ def test_lsp_client_source_is_empty_when_not_provided(monkeypatch):
         lambda kind, plugin, server, args, source=None, *, command=None: calls.append((source, command)) or "need_confirm",
     )
 
-    from plugins.tool_runtime.lsp.lsp_config import LspServerConfig
+    from plugins.tool_backend.lsp.lsp_config import LspServerConfig
 
     cfg = LspServerConfig.from_dict("x", {"command": "x"}, "p")
     client = lc_mod.LspClient(cfg, str(_REPO_ROOT))
@@ -116,7 +116,7 @@ def test_lsp_client_source_is_empty_when_not_provided(monkeypatch):
 
 def test_lsp_config_carries_source_path():
     """LspServerConfig 新增 source_path 字段并可由 from_dict 填充"""
-    from plugins.tool_runtime.lsp.lsp_config import LspServerConfig
+    from plugins.tool_backend.lsp.lsp_config import LspServerConfig
 
     cfg = LspServerConfig.from_dict("n", {"command": "c"}, "plug", source_path="/x/.lsp.json")
     assert cfg.source_path == "/x/.lsp.json"
@@ -126,8 +126,8 @@ def test_lsp_config_carries_source_path():
 
 def test_lsp_manager_passes_source_to_from_dict(monkeypatch):
     """LspManager.initialize 必须把 entry["source"] 传给 from_dict"""
-    from plugins.tool_runtime.lsp import lsp_config as cfg_mod
-    from plugins.tool_runtime.lsp import lsp_manager as mgr_mod
+    from plugins.tool_backend.lsp import lsp_config as cfg_mod
+    from plugins.tool_backend.lsp import lsp_manager as mgr_mod
 
     captured = []
     orig = cfg_mod.LspServerConfig.from_dict
@@ -154,8 +154,8 @@ def test_lsp_manager_passes_source_to_from_dict(monkeypatch):
 
 def test_lsp_manager_add_plugin_servers_passes_source(monkeypatch):
     """增量路径 add_plugin_servers 同样透传 source（热重载场景）"""
-    from plugins.tool_runtime.lsp import lsp_config as cfg_mod
-    from plugins.tool_runtime.lsp import lsp_manager as mgr_mod
+    from plugins.tool_backend.lsp import lsp_config as cfg_mod
+    from plugins.tool_backend.lsp import lsp_manager as mgr_mod
 
     captured = []
     orig = cfg_mod.LspServerConfig.from_dict
@@ -196,7 +196,7 @@ def test_plugin_manager_source_fields_present():
 
 def test_cli_fallback_passes_source():
     """源码级：CLI fallback 三处门禁调用都必须带 source=source_path"""
-    src = (_REPO_ROOT / "plugins" / "tool_runtime" / "lsp" / "lsp_manager.py").read_text(encoding="utf-8")
+    src = (_REPO_ROOT / "plugins" / "tool_backend" / "lsp" / "lsp_manager.py").read_text(encoding="utf-8")
     assert src.count("source=source_path") >= 3, "CLI fallback 三处都应透传 source"
     assert 'source_path: str = ""' in src, "CLI 函数应带 source_path 参数"
 

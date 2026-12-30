@@ -16,7 +16,8 @@ from .presets import fixed_steps
 from .store import line, now, uid
 from .teamwork import PLAN, SUMMARY, execute_steps, plan_from
 
-pipeline = use("service.conversation_engine:pipeline")
+run_scoped = use("service.runtime_service:run_scoped")
+pipeline = use("service.context_service:pipeline")
 
 MAX_TOOL_ROUNDS = 10
 CHAT_ONLY_NOTICE = "用户已转为仅对话，本轮不再调用工具"
@@ -179,7 +180,7 @@ class Turn:
         return request.get("answer")
 
     def complete(self, bot, history, task="", kind="reply"):
-        with hosttools.Session() as runtime:
+        with hosttools.scoped.Session() as runtime:
             return self._complete(bot, history, task, kind, runtime)
 
     def _complete(self, bot, history, task, kind, runtime):
@@ -233,50 +234,64 @@ class Turn:
         rid = row["id"]
         self.send("begin", row)
         began = time.monotonic()
+        exchange = model.requests.ToolStream()
         answer = ""
-        granted_root = None  # 仅当前成员的本次执行，结束或停止即失效。
-        refused = set()
         last_failures = set()
         closing = ""
-        for round_index in range(MAX_TOOL_ROUNDS + 1):
+        failures = set()
+        succeeded = False
+
+        def complete(current, request_no):
+            nonlocal tools, closing, answer, failures, last_failures, succeeded
+            self.token.check()
+            if runtime.terminal_mode == "off":
+                tools = [tool for tool in tools if tool["function"]["name"] != "bash"]
+            if request_no > 1:
+                if self.token.tools_off.is_set():
+                    closing = CHAT_ONLY_NOTICE
+                elif not succeeded and failures and failures <= last_failures:
+                    closing = "相同工具请求连续失败，已停止重试"
+                elif request_no > MAX_TOOL_ROUNDS:
+                    closing = f"已完成 {MAX_TOOL_ROUNDS} 轮工具请求"
+                if closing:
+                    self.send("tool_stop", rid, "已转为仅对话" if closing == CHAT_ONLY_NOTICE else closing)
+                last_failures = set() if succeeded else failures
+                failures = set()
+                succeeded = False
             if tools and self.token.tools_off.is_set():
                 closing = CHAT_ONLY_NOTICE
             if closing:
                 # 最后一轮只允许交付已有成果，保留完整且成对的工具请求与返回。
                 tools = []
-                history[0] = dict(
+                current[0] = dict(
                     role="system",
                     content=system
                     + "\n"
                     + closing
                     + "。现在不能调用工具或分派。根据已有结果交付，说明缺口，不能声称未完成的操作已成功。",
                 )
-            calls = model.Calls()
-            raw = ""
-            reasoning = ""
-            usage = {}
             started = time.monotonic()
-            last = ""
-            for event in model.stream(config, history, tools, session, self.token):
+            last = plan = ""
+
+            def text(delta):
+                nonlocal plan, last
                 self.token.check()
-                if event.type == "content_delta":
-                    raw += event.text
-                    if kind == "plan":
-                        shown = visible_plan(raw)
-                        if shown and shown != last:
-                            self.send("replace", rid, shown)
-                            last = shown
-                    else:
-                        self.send("delta", rid, event.text)
-                elif event.type == "reasoning_delta":
-                    reasoning += event.text
-                    self.send("thinking", rid, event.text)
-                elif event.type == "usage":
-                    usage = event.usage
-                elif event.type.startswith("tool_"):
-                    calls.add(event)
-                elif event.type == "finish" and event.finish_reason in ("length", "content_filter", "incomplete"):
-                    raise ValueError("回复被服务商截断或过滤")
+                if kind == "plan":
+                    plan += delta
+                    shown = visible_plan(plan)
+                    if shown and shown != last:
+                        self.send("replace", rid, shown)
+                        last = shown
+                else:
+                    self.send("delta", rid, delta)
+
+            response = exchange.complete(
+                current,
+                lambda messages: model.stream(config, messages, tools, session, self.token),
+                text,
+                lambda delta: self.send("thinking", rid, delta),
+            )
+            raw, usage = response["text"], response["usage"]
             self.send(
                 "usage",
                 dict(
@@ -295,102 +310,74 @@ class Turn:
                 ),
             )
             answer = raw if kind == "plan" else answer + raw
-            if not calls.rows:
+            if not response["calls"]:
                 if not raw.strip():
                     raise ValueError(f"{bot['name']} 没有返回正文")
                 if closing and kind == "plan":
                     reply, _ = plan_from(answer, [])
                     answer = json.dumps(dict(reply=reply, assignments=[]), ensure_ascii=False)
-                self.send("settled", rid, int((time.monotonic() - began) * 1000))
-                return answer, rid
-            if not tools:
+            elif not tools:
                 raise ValueError(closing or "模型请求了未启用的工具")
-            history.append(
-                dict(role="assistant", content=raw, tool_calls=list(calls.rows.values()), reasoning_content=reasoning)
-            )
-            failures = set()
-            succeeded = False
-            for call in calls.rows.values():
-                self.token.check()
-                func = call["function"]
-                self.send("tool", rid, func["name"])
-                cancelled = False
-                signature = (func["name"], func["arguments"])
-                try:
-                    # 同一批下一个调用也要检查。之前允许的终端或只读范围立即失效。
-                    self.token.check_tool()
-                    args = json.loads(func["arguments"] or "{}")
-                    if not isinstance(args, dict):
-                        raise ValueError("工具参数必须为对象")
+            return response
 
-                    name = func["name"]
-                    # 改写用途说明或超时不能重新申请已拒绝的同一条命令。
-                    identity = args.get("command") if name == "bash" and name in host else args
-                    signature = (name, json.dumps(identity, sort_keys=True, ensure_ascii=False))
-                    if signature in refused:
-                        raise ValueError("用户本轮已拒绝此操作，已跳过重复请求")
-
-                    def ask(name, detail, *, terminal=None):
-                        nonlocal granted_root
-                        scope = hosttools.read_scope(name, args, workspace, host)
-                        if scope is not None and scope == granted_root:
-                            return True
-                        label = host[name][1].display_cn_name if name in host else name
-                        decision = self.ask(bot, name, detail, scope, label, terminal)
-                        self.token.check_tool()
-                        if decision is False:
-                            refused.add(signature)
-                        if scope is not None and decision == "read-task":
-                            granted_root = scope
-                            return True
-                        return decision
-
-                    if name in host:
-                        output = runtime.execute(
-                            name,
-                            args,
-                            workspace,
-                            session,
-                            call["id"],
-                            host[name][1],
-                            ask,
-                            self.token,
-                            bot.get("skillFolders"),
-                        )
-                    else:
-                        output = model.execute(name, args, tools, folder, ask, self.token)
-                except model.ToolsDisabled as exc:
-                    cancelled = True
-                    output = model.ToolFailure(str(exc))
-                except (ValueError, KeyError, OSError, TypeError) as exc:
-                    output = model.ToolFailure(f"工具无法执行：{exc}")
-                failed = isinstance(output, model.ToolFailure)
-                if failed:
-                    failures.add(signature)
-                else:
-                    succeeded = True
-                result = dict(role="tool", tool_call_id=call["id"], content=str(output))
-                ingested = pipeline.ContextPipeline().ingest_tool_results([result], config, session)
-                history.extend(ingested)
-                record = dict(
-                    status="cancelled" if cancelled else "failed" if failed else "completed",
-                    detail=str(output) if failed else f"返回 {len(output):,} 个字符",
+        def invoke(cid, name, args):
+            nonlocal succeeded
+            self.token.check()
+            self.send("tool", rid, name)
+            cancelled = False
+            signature = (name, "")
+            try:
+                output, signature = runtime.invoke(
+                    cid,
+                    name,
+                    args,
+                    host=host,
+                    tools=tools,
+                    workspace=workspace,
+                    folder=folder,
+                    session=session,
+                    token=self.token,
+                    prompt=lambda *args: self.ask(bot, *args),
+                    check_skill=lambda params, cwd: hosttools.skills.check_request(
+                        params, cwd, bot.get("skillFolders") or {}
+                    ),
                 )
-                if not failed and ingested and isinstance(preview := ingested[0].get("content"), str):
-                    record["preview"] = preview
-                self.send("tool_end", rid, record)
-            if runtime.terminal_mode == "off":
-                tools = [tool for tool in tools if tool["function"]["name"] != "bash"]
-            if self.token.tools_off.is_set():
-                closing = CHAT_ONLY_NOTICE
-            elif not succeeded and failures and failures <= last_failures:
-                closing = "相同工具请求连续失败，已停止重试"
-            elif round_index + 1 == MAX_TOOL_ROUNDS:
-                closing = f"已完成 {MAX_TOOL_ROUNDS} 轮工具请求"
-            if closing:
-                self.send("tool_stop", rid, "已转为仅对话" if closing == CHAT_ONLY_NOTICE else closing)
-            last_failures = set() if succeeded else failures
-        raise ValueError("工具调用未能正常结束")
+            except model.ToolsDisabled as exc:
+                cancelled = True
+                output = hosttools.scoped.ToolFailure(str(exc))
+            except (ValueError, KeyError, OSError, TypeError) as exc:
+                output = hosttools.scoped.ToolFailure(f"工具无法执行：{exc}")
+            failed = isinstance(output, hosttools.scoped.ToolFailure)
+            if failed:
+                failures.add(signature)
+            else:
+                succeeded = True
+            result = dict(role="tool", tool_call_id=cid, content=str(output))
+            ingested = pipeline.ContextPipeline().ingest_tool_results([result], config, session)
+            record = dict(
+                status="cancelled" if cancelled else "failed" if failed else "completed",
+                detail=str(output) if failed else f"返回 {len(output):,} 个字符",
+            )
+            if not failed and ingested and isinstance(preview := ingested[0].get("content"), str):
+                record["preview"] = preview
+            self.send("tool_end", rid, record)
+            content = ingested[0]["content"] if ingested else str(output)
+            return dict(ok=not failed, content=content)
+
+        run_scoped(
+            session,
+            history,
+            tools,
+            config=config,
+            complete=complete,
+            invoke=invoke,
+            cancelled=self.token.stopped.is_set,
+            max_requests=MAX_TOOL_ROUNDS + 1,
+            agent_runtime=bot.get("agent_runtime") or "",
+        )
+        self.token.check()
+        self.send("settled", rid, int((time.monotonic() - began) * 1000))
+        return answer, rid
 
     def dispatch(self):
         lead = next(

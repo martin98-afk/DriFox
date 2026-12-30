@@ -121,8 +121,8 @@ class TestMergeCacheEquivalence:
 
     def test_mirror_matches_sqlite_evolution(self, tmp_path):
         """同一操作序列：真库 add+get_all 演化 == 内存镜像演化。"""
-        from plugins.session_storage.store.session_store import SessionStore
-        from plugins.session_storage.utils.db_manager import DatabaseManager
+        from plugins.storage_backend.store.session_store import SessionStore
+        from plugins.storage_backend.utils.db_manager import DatabaseManager
 
         SessionStore._instance = None
         DatabaseManager._instance = None

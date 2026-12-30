@@ -26,7 +26,7 @@ def _qapp(_app_keepalive):
 @pytest.fixture
 def isolated_cfg(tmp_path, monkeypatch):
     """隔离 SandboxConfig：单例指向 tmp_path 配置文件（沙箱默认显式开启）"""
-    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig
+    from plugins.tool_backend.toolkit.sandbox import SandboxConfig
 
     SandboxConfig.reset_instance()
     cfg = SandboxConfig(config_path=str(tmp_path / "sandbox_config.json"))
@@ -161,7 +161,7 @@ def test_job_limits_change_persists_without_restart(isolated_cfg):
     """改动即时落盘：create_quota_job 下次读取即可见（无需重启）"""
     card = _make_card()
     card.job_spins["memory_mb"].setValue(512)
-    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig
+    from plugins.tool_backend.toolkit.sandbox import SandboxConfig
 
     assert SandboxConfig.get_instance().get("job_limits.memory_mb") == 512
 
@@ -509,7 +509,7 @@ def test_open_backup_dir_reuses_cross_platform_helper(isolated_cfg):
 
 def test_approval_group_defaults(isolated_cfg):
     """默认人工审批持续等待，设置正数超时后默认拒绝，模型跟随主模型。"""
-    from plugins.tool_runtime.toolkit.sandbox import read_approval_policy
+    from plugins.tool_backend.toolkit.sandbox import read_approval_policy
 
     card = _make_card()
     assert card.approval_mode_combo.currentData() == "manual"
@@ -684,7 +684,7 @@ def test_checks_gate_rules_independently_of_execution_settings(isolated_cfg):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 文件工具权限")
 def test_windows_execution_controls_persist_without_os_sandbox(isolated_cfg):
-    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig
+    from plugins.tool_backend.toolkit.sandbox import SandboxConfig
 
     card = _make_card()
     combo = card.file_access_combo
@@ -699,7 +699,7 @@ def test_windows_execution_controls_persist_without_os_sandbox(isolated_cfg):
 
 def test_web_and_native_approval_policy_round_trip(isolated_cfg):
     from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
-    from plugins.tool_runtime.toolkit.sandbox import read_approval_policy
+    from plugins.tool_backend.toolkit.sandbox import read_approval_policy
 
     card = LLMSettingsCard.__new__(LLMSettingsCard)
     isolated_cfg.set("approval", {"ai_model": "local|model:7b", "timeout_sec": 0})

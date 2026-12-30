@@ -7,14 +7,14 @@ from importlib import import_module
 
 import pytest
 
-from plugins.tool_runtime.toolkit.result import ToolResult
+from plugins.tool_backend.toolkit.result import ToolResult
 
 _panel_mod = import_module("plugins.artifacts-manager.ui.artifact_panel")
 InlineArtifactPanel = _panel_mod.InlineArtifactPanel
 
 
 
-from plugins.tool_runtime.toolkit.result import ToolResult
+from plugins.tool_backend.toolkit.result import ToolResult
 
 
 # ── ToolResult.artifacts 透传 ──
@@ -926,7 +926,7 @@ def test_panel_make_drag_missing_file_returns_none(panel, tmp_path):
 # ── 落库归一化与历史恢复 ──
 
 def test_normalize_message_keeps_artifacts():
-    from plugins.conversation_engine.core.conversation.message_content import normalize_message
+    from plugins.session_backend.core.conversation.message_content import normalize_message
 
     out = normalize_message(
         {
@@ -959,14 +959,14 @@ def test_normalize_message_keeps_artifacts():
     assert "bad" not in art["meta"], "非标量 meta 丢弃"
 
 def test_normalize_artifacts_capped():
-    from plugins.conversation_engine.core.conversation.message_content import normalize_artifact_items
+    from plugins.session_backend.core.conversation.message_content import normalize_artifact_items
 
     items = [{"path": f"/tmp/{i}.png"} for i in range(80)]
     assert len(normalize_artifact_items(items)) == 50
 
 
 def test_normalize_artifacts_description_truncated():
-    from plugins.conversation_engine.core.conversation.message_content import normalize_artifact_items
+    from plugins.session_backend.core.conversation.message_content import normalize_artifact_items
 
     out = normalize_artifact_items([{"path": "/tmp/a.png", "description": "说" * 500}])
     assert len(out[0]["description"]) == 300

@@ -31,7 +31,7 @@ if str(_REPO_ROOT) not in sys.path:
 def test_compact_process_heap_uses_throttled_governor(monkeypatch):
     """cleanup 路径必须调 memory_governor 的节流版，不得裸调 gc.collect(2)。"""
     import plugins.foundation.infra.memory_governor as mg
-    from plugins.conversation_engine.core.workers import model_exchange as cw
+    from plugins.model_backend.inference import model_exchange as cw
 
     calls = []
     monkeypatch.setattr(mg, "_compact_process_heap_after_cleanup", lambda *a, **k: calls.append(1))
@@ -60,7 +60,7 @@ def test_repeated_cleanup_never_forces_full_gc(monkeypatch):
 def test_compact_process_heap_skips_under_pytest(monkeypatch):
     """pytest 环境仍跳过（守卫语义不变，避免拖慢测试套件）。"""
     import plugins.foundation.infra.memory_governor as mg
-    from plugins.conversation_engine.core.workers import model_exchange as cw
+    from plugins.model_backend.inference import model_exchange as cw
 
     calls = []
     monkeypatch.setattr(mg, "_compact_process_heap_after_cleanup", lambda *a, **k: calls.append(1))
@@ -84,7 +84,7 @@ class _FakeClient:
 
 
 def _bare_worker():
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
     w = ModelExchange.__new__(ModelExchange)
     w._stream_lock = threading.RLock()
@@ -141,7 +141,7 @@ class _FakeStore:
 
 
 def _bare_history_manager():
-    from plugins.session_storage.utils.history_manager import HistoryManager
+    from plugins.storage_backend.utils.history_manager import HistoryManager
 
     m = HistoryManager.__new__(HistoryManager)
     m._use_sqlite = True

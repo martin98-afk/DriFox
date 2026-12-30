@@ -5,8 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.tool_runtime.toolkit import BuiltinTools, ToolRegistry, _session_schemas
-from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
+from plugins.tool_backend.toolkit import BuiltinTools, ToolRegistry, _session_schemas
+from plugins.tool_backend.toolkit.mcp_tools import MCPClientManager
 
 
 @pytest.fixture
@@ -60,7 +60,7 @@ def test_first_async_operation_starts_one_loop_and_shutdown_is_final(monkeypatch
     import asyncio
     from concurrent.futures import ThreadPoolExecutor
 
-    from plugins.tool_runtime.runtime import mcp_sdk_bootstrap
+    from plugins.tool_backend.runtime import mcp_sdk_bootstrap
 
     warmup = Mock()
     monkeypatch.setattr(mcp_sdk_bootstrap, "ensure_warmup", warmup)

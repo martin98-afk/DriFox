@@ -6,7 +6,7 @@ from threading import Barrier, Event
 
 import pytest
 
-from plugins.tool_runtime.loaders import _deferred_tools as lazy
+from plugins.tool_backend.loaders import _deferred_tools as lazy
 
 
 def test_cold_calls_build_one_resource_per_version(monkeypatch):

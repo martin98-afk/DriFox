@@ -566,7 +566,7 @@ def test_release_activity_subscriptions_calls_handles():
 
 
 def test_subscribe_returns_unsubscribe_handle():
-    from plugins.conversation_engine.core.conversation import activity_feed
+    from plugins.session_events import activity_feed
     from plugins.qt_frontend.capabilities import conversation as ui_core
 
     from drifox_zero.capabilities.registry import CapabilityRegistry

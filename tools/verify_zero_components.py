@@ -21,10 +21,10 @@ def invoke_tool(chat, name, args, *, session=None):
     """经实际工具注册表、工作线程和能力池回到 Qt 线程。"""
     from concurrent.futures import ThreadPoolExecutor
 
-    from plugins.tool_runtime.execution.workspace import executor_for
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.execution.workspace import executor_for
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
-    executor = executor_for(chat.backend.tool_executor.scope_id)
+    executor = executor_for(chat.backend.tool_resources.scope_id)
     entry = ToolRegistry.get_instance().get(name)
     assert executor is not None and entry is not None, name
     owner = "plugin:desktop-studio" if name == "qt_design" else "plugin:system-diagnostics"
@@ -32,11 +32,8 @@ def invoke_tool(chat, name, args, *, session=None):
     sid = chat.backend.selected_session_id if session is None else session
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(
-            executor.execute,
-            name,
+            executor.bind(name, context={"session_id": sid}),
             args,
-            hook_context={"session_id": sid},
-            trigger_hooks=False,
         )
         while not future.done():
             yield 20

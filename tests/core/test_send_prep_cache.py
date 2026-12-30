@@ -28,8 +28,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession  # noqa: E402
-from plugins.conversation_engine.core.context.builder import ContextBudgetAllocator  # noqa: E402
+from plugins.session_backend.core.conversation.chat_session import ChatSession# noqa: E402
+from plugins.context_pipeline.core.context.builder import ContextBudgetAllocator# noqa: E402
 
 
 class _CountingCompactor:
@@ -73,9 +73,9 @@ def _allocator(compactor):
     为让本测试继续锁定「_send_prep_cache 缓存失效契约」，把假 compactor
     包成单 tier —— compact_calls 计数语义保持不变。
     """
-    from plugins.conversation_engine.core.context.pipeline import ContextPipeline
-    from plugins.conversation_engine.contracts.context_policy import CACHE_NONE, STAGE_SEND, TierOutcome
-    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.context_pipeline.core.context.pipeline import ContextPipeline
+    from plugins.context_pipeline.contracts.context_policy import CACHE_NONE, STAGE_SEND, TierOutcome
+    from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
 
     class _CompactorTier:
         id = "compactor_tier"
@@ -192,7 +192,7 @@ class TestInvalidationOnHookInjection:
     """hook 注入（backend._inject_hook_to_session）必须 miss"""
 
     def test_inject_hook_to_session_misses(self):
-        from plugins.conversation_engine.core.conversation.backend import _inject_hook_to_session
+        from plugins.session_backend.core.conversation.backend import _inject_hook_to_session
 
         compactor = _CountingCompactor()
         alloc = _allocator(compactor)
@@ -341,7 +341,7 @@ def test_same_session_rebuilds_prompt_on_workdir_change(tmp_path):
     calls = []
     alloc = _allocator(_CountingCompactor())
     alloc._agent_manager = ProjectPrompt()
-    alloc.backend = SimpleNamespace(tool_executor=SimpleNamespace(get_workdir=lambda: cwd), current_project="")
+    alloc.backend = SimpleNamespace(tool_resources=SimpleNamespace(get_workdir=lambda: cwd), current_project="")
     session = _session_with(_history())
     config = {"model": "m1", "max_tokens": 8000}
     for _ in range(2):

@@ -5,7 +5,7 @@
 口径
 ----
 全部直接调用**真实工具实现**（plugins/system-core/tools/file_tools.py、
-terminal_tools.py，结果落盘走 plugins/tool_runtime/execution/tool_result_persister.py），
+terminal_tools.py，结果落盘走 plugins/tool_backend/execution/tool_result_persister.py），
 不复制算法、不改业务代码；测量设施只负责计时与汇总。
 
 - 无 GUI、无 DriFox 主进程依赖，可直接 python 运行。
@@ -267,8 +267,8 @@ def bench_persist(rounds: int, keep_data: bool = False) -> dict:
     data_dir = Path(tempfile.mkdtemp(prefix="drifox-toolbench-"))
     os.environ["DRIFOX_DATA_DIR"] = str(data_dir)
     try:
-        from plugins.tool_runtime.execution.tool_result_persister import ToolResultPersister
-        from plugins.tool_runtime.toolkit.result import ToolResult
+        from plugins.tool_backend.execution.tool_result_persister import ToolResultPersister
+        from plugins.tool_backend.toolkit.result import ToolResult
 
         try:
             from loguru import logger

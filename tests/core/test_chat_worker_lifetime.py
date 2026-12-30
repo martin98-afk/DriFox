@@ -29,7 +29,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 
 def _make_worker():
     """__new__ 桩：绕过 __init__，仅初始化运行状态。"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
+    worker_cls = pytest.importorskip("plugins.model_backend.inference.model_exchange").ModelExchange
     w = worker_cls.__new__(worker_cls)
     Worker.__init__(w)
     return w
@@ -178,14 +178,14 @@ def test_default_constants():
     寿命默认关闭的原因：墙钟截断会切断正常的多小时重构任务（用户实测被切断）。
     防挂死由 MAX_CONTINUATIONS 独立承担：正常对话到不了 8 次续命。
     """
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
+    worker_cls = pytest.importorskip("plugins.model_backend.inference.model_exchange").ModelExchange
     assert worker_cls.MAX_WORKER_LIFETIME_S == 0.0
     assert worker_cls.DEFAULT_WORKER_LIFETIME_S == 0.0
     assert worker_cls.MAX_CONTINUATIONS == 8
 
 def test_env_override_and_invalid_fallback(monkeypatch):
     """环境变量覆盖生效；非法值回退默认（import 不得崩溃）。"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange")
+    worker_cls = pytest.importorskip("plugins.model_backend.inference.model_exchange")
     monkeypatch.setenv("DRIFOX_WORKER_MAX_LIFETIME_S", "120")
     monkeypatch.setenv("DRIFOX_WORKER_MAX_CONTINUATIONS", "2")
     assert worker_cls._env_float("DRIFOX_WORKER_MAX_LIFETIME_S", 0.0) == 120.0
@@ -201,7 +201,7 @@ def test_env_float_zero_means_disabled_negative_falls_back(monkeypatch):
     若误用 ``val <= 0`` 判非法，用户显式设 0 关闭会被静默改回默认——
     本用例钉死 ``0`` 必须原样通过。
     """
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange")
+    worker_cls = pytest.importorskip("plugins.model_backend.inference.model_exchange")
     monkeypatch.setenv("DRIFOX_WORKER_MAX_LIFETIME_S", "0")
     assert worker_cls._env_float("DRIFOX_WORKER_MAX_LIFETIME_S", 0.0) == 0.0
     monkeypatch.setenv("DRIFOX_WORKER_MAX_LIFETIME_S", "-5")
@@ -210,14 +210,14 @@ def test_env_float_zero_means_disabled_negative_falls_back(monkeypatch):
 def test_env_float_rejects_non_finite(monkeypatch):
     """nan/inf 能被 float() 接受但会让守卫静默失效（elapsed > nan 恒 False）
     → 必须回退 default。"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange")
+    worker_cls = pytest.importorskip("plugins.model_backend.inference.model_exchange")
     for bad in ("nan", "inf", "-inf"):
         monkeypatch.setenv("DRIFOX_WORKER_MAX_LIFETIME_S", bad)
         assert worker_cls._env_float("DRIFOX_WORKER_MAX_LIFETIME_S", 3600.0) == 3600.0, bad
 
 def test_env_int_zero_means_disabled_negative_and_garbage_fall_back(monkeypatch):
     """_env_int：0 → 0（关闭）；nan/inf/1.5/abc/-2 → 回退 default。"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange")
+    worker_cls = pytest.importorskip("plugins.model_backend.inference.model_exchange")
     monkeypatch.setenv("DRIFOX_WORKER_MAX_CONTINUATIONS", "0")
     assert worker_cls._env_int("DRIFOX_WORKER_MAX_CONTINUATIONS", 8) == 0
     for bad in ("nan", "inf", "1.5", "abc", "-2"):
@@ -236,7 +236,7 @@ def test_runtime_limits_are_per_session():
 
 
 def test_lifetime_failure_reports_error_and_preserves_messages():
-    cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
+    cls = pytest.importorskip("plugins.model_backend.inference.model_exchange").ModelExchange
     w = cls(messages=[], session_messages=[], llm_config={"模型名称": "local-test"})
     w.MAX_WORKER_LIFETIME_S = 1
     w._run_started_at = time.monotonic() - 2
@@ -256,7 +256,7 @@ def test_continuation_limit_blocks_inference():
     model.MAX_CONTINUATIONS = 1
     model._continuation_count = 2
     with pytest.raises(TimeoutError):
-        model.complete([], [])
+        model._owner._complete([], [])
 
 
 def test_question_rejects_expired_deadline():

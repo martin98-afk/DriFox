@@ -8,7 +8,7 @@ model.config_for：宿主解析器透传、缺失返回 None、异常吞成 None
 import pytest
 
 from plugins.foundation.capabilities.ui_core import _config_write
-from plugins.conversation_engine.capabilities.ui_core import _model_config_for
+from plugins.session_backend.capabilities.ui_core import _model_config_for
 
 
 class _Item:

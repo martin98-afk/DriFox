@@ -166,7 +166,7 @@ def test_required_publication_and_statically_checked_tools(tmp_path):
 
 
 def test_contract_matches_provider_and_types_do_not_treat_declarations_as_registration(tmp_path):
-    from plugins.conversation_engine.capabilities.session import session_state
+    from plugins.session_backend.capabilities.session import session_state
 
     cid = "service.frontend-gateway:serve"
     plugin(tmp_path / "data/plugins/reader", "raise RuntimeError()", capabilities=[cid])
@@ -293,8 +293,8 @@ def test_generated_tool_activates_service_only_on_first_call(plugin_reload_host,
     from concurrent.futures import ThreadPoolExecutor
 
     from drifox_zero.capabilities.registry import CapabilityRegistry
-    from plugins.tool_runtime.loaders import plugin_tool_loader as tools
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.loaders import plugin_tool_loader as tools
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     pm, host = plugin_reload_host
     root = pm._app_data_dir / "plugins"

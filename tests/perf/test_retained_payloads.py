@@ -9,7 +9,7 @@ from types import CodeType
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.chat_session import ChatSession
 from plugins.extension_host.loaders import tool_preflight as prep
 
 pytestmark = pytest.mark.perf

@@ -22,7 +22,7 @@ class IsolatedChatContext:
         self._main_widget = main_widget
         self._model_config = model_config
         self._session_manager = self._create_session_manager(target_session)
-        self._tool_executor = self._create_tool_executor()
+        self._tool_resources = self._create_tool_resources()
         self._agent_manager = self._create_agent_manager()
         self._context_provider = None
         self._lock = threading.Lock()
@@ -47,13 +47,13 @@ class IsolatedChatContext:
             manager.create_new_session()
         return manager
 
-    def _create_tool_executor(self):
-        from ..dependencies import executors
-        ui_tool_executor = getattr(self._main_widget, '_tool_executor', None)
+    def _create_tool_resources(self):
+        from ..dependencies import tool_resources
+        ui_tool_resources = getattr(self._main_widget, '_tool_resources', None)
         homepage = getattr(self._main_widget, 'homepage', None)
-        executor = executors.ToolExecutor(homepage=homepage)
-        if ui_tool_executor and ui_tool_executor._builtin_tools:
-            executor._builtin_tools = ui_tool_executor._builtin_tools
+        executor = tool_resources.open_resources(homepage=homepage)
+        if ui_tool_resources and ui_tool_resources._builtin_tools:
+            executor._builtin_tools = ui_tool_resources._builtin_tools
         current_session = self._session_manager.get_current_session()
         session_id = current_session.session_id if current_session else str(uuid.uuid4())
         executor.set_session_context(session_id, call_id=None)
@@ -83,8 +83,8 @@ class IsolatedChatContext:
 
     def set_call_id(self, call_id: str) -> None:
         with self._lock:
-            if self._tool_executor:
-                self._tool_executor.set_call_id(call_id)
+            if self._tool_resources:
+                self._tool_resources.set_call_id(call_id)
 
 
     def create_chat_engine(self, worker_callbacks=None, api_mode=True):
@@ -97,7 +97,7 @@ class IsolatedChatContext:
             session_manager=self._session_manager,
             get_model_config=self._get_model_config,
             get_context_provider=self._get_context_provider,
-            tool_executor=self._tool_executor,
+            tool_resources=self._tool_resources,
             agent_manager=self._agent_manager,
             get_chat_cards=None,
             get_memory_context=getattr(self._main_widget, '_build_memory_context_for_engine', None),
@@ -113,13 +113,13 @@ class IsolatedChatContext:
 
     def cleanup(self) -> None:
         with self._lock:
-            if self._tool_executor:
-                self._tool_executor._session_id = None
-                self._tool_executor._call_id = None
+            if self._tool_resources:
+                self._tool_resources._session_id = None
+                self._tool_resources._call_id = None
                 # 隔离上下文销毁：清空本上下文的窗口级工具状态（含插件按会话写入的待办）
                 try:
-                    with self._tool_executor._window_state_lock:
-                        self._tool_executor._window_state.clear()
+                    with self._tool_resources._window_state_lock:
+                        self._tool_resources._window_state.clear()
                 except Exception:  # noqa: BLE001 - 测试桩可能不带锁/容器
                     pass
             logger.debug(f"[GatewayLocal] 上下文已清理: {self.context_id}")

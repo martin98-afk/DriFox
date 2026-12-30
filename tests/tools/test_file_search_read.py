@@ -158,7 +158,7 @@ def test_read_default_page_reports_real_eof(tmp_path, count):
 
 
 def test_paginated_read_retains_line_recovery_after_pruning(tmp_path):
-    from plugins.conversation_engine.core.context.tool_prune import prune_tool_result
+    from plugins.context_pipeline.core.context.tool_prune import prune_tool_result
 
     ctx = {"workdir": str(tmp_path)}
     (tmp_path / "a").write_bytes((b"x" * 60 + b"\n") * 600)

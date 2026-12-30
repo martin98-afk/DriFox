@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 def _make_backend():
     """最小 ChatBackend（绕过 __init__，只注入 _chat_engine）。"""
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.backend import ChatBackend
 
     backend = ChatBackend.__new__(ChatBackend)
     engine = SimpleNamespace(finalize_stop=MagicMock(return_value=[]))
@@ -49,7 +49,7 @@ def test_backend_explicit_value_passthrough():
 
 def test_base_engine_default_and_none():
     """BaseEngine：默认 400 / 显式 None，均透传 conversation_executor。"""
-    from plugins.conversation_engine.core.engines.base import BaseEngine
+    from plugins.session_backend.core.engines.base import BaseEngine
 
     executor = SimpleNamespace(finalize_stop=MagicMock(return_value=[]))
     engine = BaseEngine(conversation_core=None, conversation_executor=executor)

@@ -15,7 +15,7 @@
 
 import pytest
 
-from plugins.session_storage.store.session_store import SessionStore
+from plugins.storage_backend.store.session_store import SessionStore
 
 
 @pytest.fixture
@@ -30,7 +30,7 @@ def store(tmp_path):
     except Exception:
         pass
     SessionStore._instance = None
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     try:
         DatabaseManager._instance = None
@@ -41,10 +41,10 @@ def store(tmp_path):
 @pytest.fixture
 def hm(store, tmp_path, monkeypatch):
     """构造 HistoryManager，归档目录重定向到临时目录避免污染真实数据。"""
-    from plugins.session_storage.utils.history_manager import HistoryManager
+    from plugins.storage_backend.utils.history_manager import HistoryManager
 
     # 使用本用例的临时库，避免注册表仍引用上一用例已关闭的 SQLite 实例。
-    monkeypatch.setattr("plugins.conversation_engine.core.conversation.backend.get_session_storage", lambda: store)
+    monkeypatch.setattr("plugins.session_backend.core.conversation.backend.get_session_storage", lambda: store)
     manager = HistoryManager()
     manager.archive_dir = tmp_path / "archived"
     manager.archive_dir.mkdir(parents=True, exist_ok=True)
@@ -173,7 +173,7 @@ def test_merge_team_single_entry(hm):
 
 def test_merge_team_title_uses_team_task_title(hm, monkeypatch):
     """merge_team=True：团队条目 title 用 run 级任务名，无任务名才回退团队名。"""
-    from plugins.tool_runtime.team.team_manager import TeamManager
+    from plugins.tool_backend.team.team_manager import TeamManager
 
     _seed(
         hm,
@@ -858,7 +858,7 @@ def test_first_question_skips_leader_mail_injection(hm):
 
 
 def test_team_snapshots_merge_once_per_distinct_version(hm, monkeypatch):
-    from plugins.session_storage.utils import history_manager
+    from plugins.storage_backend.utils import history_manager
 
     first = '["plan", {"agent_name":"build","window_id":"w1"}, "plan"]'
     second = '[{"agent_name":"build","window_id":"w1"},{"agent_name":"build","window_id":"w2"},"test"]'

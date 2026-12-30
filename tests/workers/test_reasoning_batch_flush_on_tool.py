@@ -4,7 +4,7 @@ from importlib import import_module
 
 import pytest
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.model_backend.inference.model_exchange import ModelExchange
 
 
 @pytest.mark.parametrize("boundary", ["tool_call_begin", "tool_args_delta", "tool_call_done", "content_delta"])

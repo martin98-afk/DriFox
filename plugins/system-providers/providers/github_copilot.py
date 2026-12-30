@@ -3,7 +3,7 @@
 
 接入形态对齐 CodeBuddy 先例：
     API Key 字段存 GitHub access token（gho_，长效数月 → config_id 稳定、原生加密链）。
-    Authorization 头为可调用值：chat_worker 每次请求传入 llm_config，按 gho 从
+    Authorization 头为可调用值：运行时 每次请求传入 llm_config，按 gho 从
     本地缓存取短效 Copilot token（约 30 分钟，临期 5 分钟自动刷新）。
 
 登录：OAuth Device Flow（copilot_auth.login）——弹浏览器打开 github.com/login/device，
@@ -76,7 +76,7 @@ def _auth_header(llm_config: dict) -> str:
 
 
 # 伪装头（社区实现必备：缺 Copilot-Integration-Id 网关 403）。
-# Authorization 为可调用值：chat_worker 每次请求传入 llm_config 按配置各号取 token。
+# Authorization 为可调用值：运行时 每次请求传入 llm_config 按配置各号取 token。
 _EXTRA_HEADERS = {
     "Authorization": _auth_header,
     "Copilot-Integration-Id": "vscode-chat",

@@ -30,7 +30,6 @@ def test_declared_list(reg, monkeypatch, tmp_path):
         "session.read",
         "tool.read",
         "tool.inject",
-        "tool.execute",
         "tool.register",
         "tool.unregister",
     }

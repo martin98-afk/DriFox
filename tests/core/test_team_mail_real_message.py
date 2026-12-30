@@ -142,7 +142,7 @@ class TestHistoryQuestionsPopupContainsMail:
 
     def test_mail_in_questions_list(self):
         """mail-only 会话：1 个 TeamMail → questions 含该邮件"""
-        from plugins.conversation_engine.core import content_to_text
+        from plugins.session_backend.core import content_to_text
 
         messages = [_mail_msg()]
         questions = []
@@ -161,7 +161,7 @@ class TestHistoryQuestionsPopupContainsMail:
 
     def test_non_mail_hook_still_skipped(self):
         """非 TeamMail hook 仍跳过（SessionStart 等不进 questions）"""
-        from plugins.conversation_engine.core import content_to_text
+        from plugins.session_backend.core import content_to_text
 
         messages = [
             _user_msg(content="系统消息", hook_event="SessionStart"),
@@ -183,7 +183,7 @@ class TestHistoryQuestionsPopupContainsMail:
 
     def test_mail_mixed_with_real_question(self):
         """邮件 + 真实问题：两者都进 questions"""
-        from plugins.conversation_engine.core import content_to_text
+        from plugins.session_backend.core import content_to_text
 
         messages = [
             _mail_msg(),

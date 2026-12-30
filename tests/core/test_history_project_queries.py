@@ -2,7 +2,7 @@
 import sqlite3
 from contextlib import closing
 
-from plugins.session_storage.store.session_repository import SessionRepository
+from plugins.storage_backend.store.session_repository import SessionRepository
 
 
 class _Db:

@@ -11,7 +11,7 @@ pytestmark = pytest.mark.ui
 
 def test_usage_retry_and_account_actions(ui_app, qtbot, monkeypatch, ui_capture):
     from plugins.qt_frontend.widgets.cards.settings.personal_info_page import PersonalInfoPage
-    from plugins.session_storage.utils import token_usage_stats
+    from plugins.storage_backend.utils import token_usage_stats
 
     calls = []
     release = Event()

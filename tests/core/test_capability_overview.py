@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
-from plugins.tool_runtime.toolkit.tool_loading import conversation_tools
+from plugins.tool_backend.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.tool_loading import conversation_tools
 from tests.core.test_schema_role_prune import _agent_manager, _register, fresh_state as fresh_state
 from tests.core.test_tool_loading import _config, _schemas
 from tests.core.test_tools_schema_snapshot import _engine, _FakeAgentMgr
@@ -22,7 +22,7 @@ def test_profile_never_preloads_catalog(monkeypatch, mode):
 
     cfg = _config("auto" if mode == "full" else "full")
     monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: cfg)
-    monkeypatch.setattr("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded", lambda: None)
+    monkeypatch.setattr("plugins.tool_backend.toolkit._ensure_plugin_tools_loaded", lambda: None)
     monkeypatch.setattr(schema_filter, "_get_manager", lambda: SimpleNamespace(tool_access_for=lambda sid: mode))
     reg = ToolRegistry.get_instance()
     reg.register_schema_filter("test", schema_filter.filter_tools_schema)
@@ -66,8 +66,8 @@ def test_snapshot_frozen_across_hot_reload_and_mode_change(monkeypatch):
 
 
 def test_ui_and_send_use_identical_unchanged_prompt():
-    from plugins.conversation_engine.core.context.builder import ContextBudgetAllocator
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.context_pipeline.core.context.builder import ContextBudgetAllocator
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
     from plugins.foundation.infra.token_estimator import per_message_tokens
     from tests.core.test_engine_snapshot_optimization import _make_engine_with_session
 
@@ -91,7 +91,7 @@ def test_ui_and_send_use_identical_unchanged_prompt():
 
 
 def test_dynamic_mcp_denial_does_not_depend_on_registered_servers():
-    from plugins.conversation_engine.core.conversation.agent import resolve_denied_tools
+    from plugins.approval_backend.rules import resolve_denied_tools
 
     manager = _agent_manager({"build": SimpleNamespace(permission={}, tools={})})
     name = "mcp__test__only"

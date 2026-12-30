@@ -12,7 +12,7 @@ from drifox_zero.distribution import bundled, root
 from drifox_zero.loaders._source_snapshot import pack_source, unpack_source
 from markdown import Markdown
 
-from plugins.conversation_engine.core.modelmeta import models_dev_sync
+from plugins.model_backend.core.modelmeta import models_dev_sync
 from plugins.qt_frontend.widgets.card_markdown import new_card_markdown
 
 pytestmark = pytest.mark.perf

@@ -65,7 +65,7 @@ def test_real_worker_injects_idle_plugin_changed(fake_plugins):
     )
 
     backend_stub = type("B", (), {"_hook_message_queue": hook_q, "_window_id": None})()
-    tool_executor = type("T", (), {"_backend": backend_stub})()
+    tool_resources = type("T", (), {"_backend": backend_stub})()
 
     worker = model_probe(
         messages=[{"role": "user", "content": "你好"}],
@@ -77,7 +77,7 @@ def test_real_worker_injects_idle_plugin_changed(fake_plugins):
             "provider_name": "",
         },
         tools=[],
-        tool_executor=tool_executor,
+        tool_resources=tool_resources,
         session_id="sess_idle_inject",
     )
 

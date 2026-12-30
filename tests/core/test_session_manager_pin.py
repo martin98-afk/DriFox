@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-from plugins.conversation_engine.core.conversation.chat_session import (
+from plugins.session_backend.core.conversation.chat_session import (
     DEFAULT_MAX_CACHED_SESSIONS,
     SessionManager,
 )
@@ -53,7 +53,7 @@ def test_pinned_session_messages_not_released():
 
 
 def test_backend_is_session_pinned_follows_runner_busy():
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.backend import ChatBackend
 
     b = ChatBackend(window_id="pin-test")
 

@@ -279,7 +279,7 @@ def test_relay_keeps_string_system_with_tools(transport, monkeypatch):
 
 @pytest.mark.parametrize("official", [False, True])
 def test_followup_reuses_complete_tool_history(transport, monkeypatch, official):
-    from plugins.conversation_engine.core.workers import prompt_prefix
+    from plugins.model_backend.inference import prompt_prefix
     from tests.core.test_codex_context import group, reply, wire
 
     prior = [*_CACHE_MESSAGES, *group(0, 10)]
@@ -434,7 +434,7 @@ def test_write_timeout_retry_budget_survives_cache_fallback(transport, monkeypat
 
 
 def test_worker_reports_write_timeout_without_outer_replays(transport, monkeypatch, qapp):
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
     calls = _capture_post(monkeypatch, [_write_timeout(), _write_timeout()])
     cfg = {**_CACHE_CFG, "协议入口": "transport:anthropic_messages", "API_URL": "https://example.invalid"}
@@ -468,9 +468,9 @@ def test_header_timeout_never_replays_delivered_request(transport, monkeypatch):
     ],
 )
 def test_normalized_anthropic_writes_are_not_double_counted(mod, extra, expected):
-    from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
-    from plugins.conversation_engine.core.workers.model_exchange import _build_token_usage
-    from plugins.session_storage.utils.token_usage_stats import _cache_totals
+    from plugins.model_backend.inference.cache_tracker import CacheHitRateTracker
+    from plugins.model_backend.inference.model_exchange import _build_token_usage
+    from plugins.storage_backend.utils.token_usage_stats import _cache_totals
 
     raw = {"input_tokens": 1000, "output_tokens": 200, "cache_read_input_tokens": 8000, **extra}
     normalized = mod._usage_from_anthropic(raw)
@@ -499,7 +499,7 @@ def test_null_delta_preserves_initial_usage(transport, monkeypatch):
 
 
 def test_anthropic_missing_cache_read_is_not_reported_zero(mod):
-    from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
+    from plugins.model_backend.inference.cache_tracker import CacheHitRateTracker
 
     tracker = CacheHitRateTracker()
     missing = tracker.record_usage_dict(mod._usage_from_anthropic({"input_tokens": 99}))

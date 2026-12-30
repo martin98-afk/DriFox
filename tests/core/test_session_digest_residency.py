@@ -6,7 +6,7 @@ from contextlib import closing
 import orjson
 import pytest
 
-from plugins.session_storage.store import message_log, session_repository
+from plugins.storage_backend.store import message_log, session_repository
 from tests.core.test_message_log import store as store_fixture
 
 

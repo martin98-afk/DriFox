@@ -12,8 +12,8 @@ signal.emit；全仓无生产代码订阅 WorkerEventBus，而 bus.emit 即使�
 本测试用 __new__ 桩装配（不启动线程、不发请求）。
 """
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
-from plugins.conversation_engine.core.workers.worker_event_bus import WorkerEvent, WorkerEventBus
+from plugins.model_backend.inference.model_exchange import ModelExchange
+from plugins.model_backend.inference.request_events import WorkerEvent, WorkerEventBus
 
 def _make_worker_with_bus():
     w = ModelExchange.__new__(ModelExchange)

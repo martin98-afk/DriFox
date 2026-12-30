@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
-"""运行时组件加载器 — 扫描 plugins/*/{model_adapters,loop_policies,storages,serializers}/*.py
-的 register(registry) 入口（与 tools/providers 插件完全对称的约定）。
+"""按领域管理插件声明发现组件。register(pool) 仅能取用本领域的登记操作。
 
 插件注册代理强制 source="plugin:<name>"（热重载清理依赖）；
 user 根可覆盖 system 根同名实现（user > system，对齐 provider_loader）。
@@ -20,19 +19,18 @@ from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import CodeType
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 from weakref import ReferenceType, ref
 
 from loguru import logger
 
 from drifox_zero.capabilities.scope import PluginScope
-from drifox_zero.loaders._entrypoint import call_entry, execute_entry
+from drifox_zero.loaders._entrypoint import execute_entry
+from drifox_zero.loaders.registration import contribute, registrations
 from drifox_zero.loaders._source_file import read_source
-from .. import dependencies
 from . import tool_preflight
 from ._roots import (
     _ROOT_KIND_PRIORITY,
-    _ROOT_KIND_SYSTEM,
     _ROOT_KIND_USER,
     _is_selected_plugin_dir,
     _plugin_roots,
@@ -172,7 +170,7 @@ class _Offer(NamedTuple):
 class _RegistryProxy:
     """注册代理 — 强制 source + 跨根覆盖规则（user > system，对齐 provider_loader）
 
-    插件代码的 `register(registry)` 收到的是本代理而非裸 registry：
+    临时注册能力只绑定本代理的 register，插件不持有注册表。
     - source 强制为 `plugin:<plugin_name>`（热重载清理依赖）
     - 跨根覆盖规则（root_kind 优先级）：
         * 同 kind：已被同根其他插件占用时跳过（先注册者优先）
@@ -200,13 +198,6 @@ class _RegistryProxy:
         # 释放 _occupied 条目（否则低等级根恢复扫描会被残留占用挡住）
         object.__setattr__(self, "_occupied_items", set())
         object.__setattr__(self, "_offered_items", {})
-
-    def __getattr__(self, name: str) -> Any:
-        if (self._component, name) in {
-            ("context_tiers", "register_tier"), ("budget_resolvers", "register_budget_resolver"),
-        }:
-            return self.register
-        return getattr(self._registry, name)
 
     def register(self, item, source: str = "") -> None:
         item_id = getattr(item, "id", None)
@@ -283,10 +274,8 @@ class RuntimeComponentLoader:
         self._comp_dir = comp_dir
         self._registry = registry
         self._register_attr = register_attr
-        self._unregister_attr = unregister_attr or {
-            "context_tiers": "unregister_tiers",
-            "budget_resolvers": "unregister_resolvers",
-        }.get(comp_dir, "unregister_source")
+        spec = registrations().get(comp_dir, (None, {}))[1]
+        self._unregister_attr = unregister_attr or spec.get("remove", "unregister_source")
         self._occupied: Dict[str, str] = {}
         self._sources: Set[str] = set()
         self._lock = threading.Lock()
@@ -742,7 +731,7 @@ class RuntimeComponentLoader:
             before, target = _copy_registry(self._registry) if trial else (None, self._registry)
             occupied = self._occupied.copy() if trial else self._occupied
             proxy = _RegistryProxy(target, plugin_name, kind, occupied, self._lock, component=self._comp_dir)
-            call_entry(register, proxy)
+            contribute(self._comp_dir, scope, register, proxy.register)
             if scope.closed or sys.modules.get(mod_name) is not mod:
                 raise RuntimeError("入口已在注册期间卸载或被替换")
             if trial:
@@ -878,17 +867,6 @@ class _RuntimeWatcher:
         return
 
 
-_adapters_loader: Optional[RuntimeComponentLoader] = None
-_loop_loader: Optional[RuntimeComponentLoader] = None
-_hook_loader: Optional[RuntimeComponentLoader] = None
-_storage_loader: Optional[RuntimeComponentLoader] = None
-_serializer_loader: Optional[RuntimeComponentLoader] = None
-_gateway_loader: Optional[RuntimeComponentLoader] = None
-_transport_loader: Optional[RuntimeComponentLoader] = None
-_stream_sink_loader: Optional[RuntimeComponentLoader] = None
-_engine_loader: Optional[RuntimeComponentLoader] = None
-_context_tier_loader: Optional[RuntimeComponentLoader] = None
-_budget_resolver_loader: Optional[RuntimeComponentLoader] = None
 # warmup 幂等守卫：4 个调用点（插件宿主延迟队列 + 三处冷启动防御）都会进来，
 # 首轮之后是 11 次全量 scan_roots 的纯浪费（实测每轮 ~460ms）。
 # 锁内置位、锁外执行——scan_roots 自带 _scan_lock，持本锁调用会与
@@ -899,78 +877,30 @@ _warmup_component_stamps: Dict[str, ReferenceType[RuntimeComponentLoader]] = {} 
 # 可能后台扫描未完成、registry 还是空的，主线程拿空 registry 继续跑
 _warmup_component_done: Dict[str, threading.Event] = {}
 _warmup_once_lock = threading.Lock()
-_adapters_watcher: Optional[_RuntimeWatcher] = None
-_loop_watcher: Optional[_RuntimeWatcher] = None
-_hook_watcher: Optional[_RuntimeWatcher] = None
-_storage_watcher: Optional[_RuntimeWatcher] = None
-_serializer_watcher: Optional[_RuntimeWatcher] = None
-_gateway_watcher: Optional[_RuntimeWatcher] = None
-_transport_watcher: Optional[_RuntimeWatcher] = None
-_stream_sink_watcher: Optional[_RuntimeWatcher] = None
-_engine_watcher: Optional[_RuntimeWatcher] = None
-_context_watcher: Optional[_RuntimeWatcher] = None
+_watchers: dict[str, _RuntimeWatcher] = {}
+_loaders: dict[str, RuntimeComponentLoader] = {}
 _watchers_lock = threading.Lock()
 
 
-# 注册表由提供插件发布。单例被替换后，下次扫描必须重新绑定，不能沿用旧账本。
-_LOADER_SPECS: dict[str, tuple[str, Callable[[], Any]]] = {
-    "model_adapters": ("_adapters_loader", lambda: dependencies.model_adapter_registry.ModelAdapterRegistry.get_instance()),
-    "loop_policies": ("_loop_loader", lambda: dependencies.loop_policy_registry.LoopPolicyRegistry.get_instance()),
-    "hook_policies": ("_hook_loader", lambda: dependencies.hook_policy_registry.HookPolicyRegistry.get_instance()),
-    "storages": ("_storage_loader", lambda: dependencies.storage_storage_registry.StorageRegistry.get_instance()),
-    "serializers": ("_serializer_loader", lambda: dependencies.serializer_registry.SerializerRegistry.get_instance()),
-    "transports": ("_transport_loader", lambda: dependencies.transport_registry.TransportRegistry.get_instance()),
-    "stream_sinks": ("_stream_sink_loader", lambda: dependencies.stream_sink_registry.StreamSinkRegistry.get_instance()),
-    "gateways": ("_gateway_loader", lambda: dependencies.gateway_platform_registry.GatewayPlatformRegistry.get_instance()),
-    "agent_runtimes": ("_agent_runtime_loader", lambda: dependencies.agent_runtimes.AgentRuntimeRegistry.get_instance()),
-    "engines": ("_engine_loader", lambda: dependencies.engine_registry.EngineRegistry.get_instance()),
-    "context_tiers": ("_context_tier_loader", lambda: dependencies.context_policy_registry.ContextPolicyRegistry.get_instance()),
-    "budget_resolvers": ("_budget_resolver_loader", lambda: dependencies.context_policy_registry.ContextPolicyRegistry.get_instance()),
+def _registry_resolver(owner, target):
+    from drifox_zero.application import link
+
+    interface, member = target.split(".")
+    contract = link(f"service.{owner}:{interface}")
+    return lambda: getattr(contract, member).get_instance()
+
+
+# 管理插件声明注册表契约。加载器只拥有扫描、试载和提交事务。
+_LOADER_SPECS = {
+    key: _registry_resolver(owner, spec["registry"])
+    for key, (owner, spec) in registrations().items()
+    if "registry" in spec
 }
 
 
-def _make_adapters_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("model_adapters", _LOADER_SPECS["model_adapters"][1]())
-
-
-def _make_loop_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("loop_policies", _LOADER_SPECS["loop_policies"][1]())
-
-
-def _make_hook_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("hook_policies", _LOADER_SPECS["hook_policies"][1]())
-
-
-def _make_storage_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("storages", _LOADER_SPECS["storages"][1]())
-
-
-def _make_serializer_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("serializers", _LOADER_SPECS["serializers"][1]())
-
-
-def _make_transport_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("transports", _LOADER_SPECS["transports"][1]())
-
-
-def _make_stream_sink_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("stream_sinks", _LOADER_SPECS["stream_sinks"][1]())
-
-
-def _make_gateway_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("gateways", _LOADER_SPECS["gateways"][1]())
-
-
-def _make_engine_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("engines", _LOADER_SPECS["engines"][1]())
-
-
-def _make_context_tier_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("context_tiers", _LOADER_SPECS["context_tiers"][1]())
-
-
-def _make_budget_resolver_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("budget_resolvers", _LOADER_SPECS["budget_resolvers"][1]())
+def _make_loader(component: str) -> RuntimeComponentLoader:
+    """按管理插件声明创建独立扫描器。宿主日常运行使用持久化扫描器。"""
+    return RuntimeComponentLoader(component, _LOADER_SPECS[component]())
 
 
 # _persistent_loader 的 check-then-act 互斥锁（#29 问题 1）：
@@ -984,70 +914,28 @@ _persistent_loader_lock = threading.Lock()
 def _persistent_loader(comp_dir: str) -> "RuntimeComponentLoader":
     """取（或惰性造）某组件的模块级持久 loader，registry 单例被替换时自动重建。
 
-    与 ``_make_X_loader() or 缓存`` 的差别仅在「registry identity 变了就丢弃旧 loader」：
     旧 loader 的 _occupied/_sources 记录属于废弃 registry，继续复用会让新单例扫出空表。
     """
-    attr, get_registry = _LOADER_SPECS[comp_dir]
-    current = get_registry()
+    current = _LOADER_SPECS[comp_dir]()
     with _persistent_loader_lock:
-        existing = globals().get(attr)
+        existing = _loaders.get(comp_dir)
         if existing is not None and existing._registry is current:
             return existing
         loader = RuntimeComponentLoader(comp_dir, current)
-        globals()[attr] = loader
+        _loaders[comp_dir] = loader
         return loader
 
 
-def _ensure_runtime_watcher(component: str, watcher_attr: str) -> _RuntimeWatcher:
+def ensure_runtime_watcher(component: str) -> _RuntimeWatcher:
     with _watchers_lock:
         loader = _persistent_loader(component)
-        watcher = globals()[watcher_attr]
+        watcher = _watchers.get(component)
         if watcher is None or watcher._loader is not loader:
             watcher = _RuntimeWatcher(loader, component)
             if loader._scan_roots_cache is None:
                 watcher.scan_now()
-            globals()[watcher_attr] = watcher
+            _watchers[component] = watcher
         return watcher
-
-
-def ensure_model_adapter_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("model_adapters", "_adapters_watcher")
-
-
-def ensure_loop_policy_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("loop_policies", "_loop_watcher")
-
-
-def ensure_hook_policy_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("hook_policies", "_hook_watcher")
-
-
-def ensure_storage_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("storages", "_storage_watcher")
-
-
-def ensure_serializer_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("serializers", "_serializer_watcher")
-
-
-def ensure_transport_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("transports", "_transport_watcher")
-
-
-def ensure_stream_sink_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("stream_sinks", "_stream_sink_watcher")
-
-
-def ensure_gateway_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("gateways", "_gateway_watcher")
-
-
-def ensure_engine_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("engines", "_engine_watcher")
-
-
-def ensure_context_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("context_tiers", "_context_watcher")
 
 
 def warmup_component(
@@ -1130,7 +1018,7 @@ def warmup_runtime_components() -> Dict[str, Set[str]]:
     的默认实现现已迁入系统插件（plugins/system-model-adapters/model_adapters/ 等（拆分前为 plugins/system/），
     serializers,gateways}/），不再需要 builtin 层兜底。registry 完全由插件目录扫描结果填充。
 
-    [PERF 2026-10-24] loader 复用模块级持久实例（原实现每次 ``_make_X_loader()``
+    扫描与热更新复用同一持久实例（独立构造时
     造临时实例）：临时实例与 ``ensure_*_watcher`` 的持久实例各持一份 _occupied /
     _sources / _source_kind 状态，同一 registry 被两套 loader 交替 scan，热重载时
     互相看不见对方占用的 item id（跨根覆盖判定失真），且多造 11 个 loader 对象。

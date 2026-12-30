@@ -362,11 +362,11 @@ def tab_env():
 
 
 def test_workdir_ready_without_fixed_delay(tab_env):
-    """新建标签页后工作目录应在 tool_executor 就绪事件驱动下早期同步。
+    """新建标签页后工作目录应在 tool_resources 就绪事件驱动下早期同步。
 
     修复前：showEvent 硬注册 QTimer.singleShot(500, _sync_working_directory)，
     workdir 就绪恒 ≥500ms → 本用例失败（RED）。
-    修复后：tool_executor 就绪信号驱动，≈300ms 内完成（GREEN）。
+    修复后：tool_resources 就绪信号驱动，≈300ms 内完成（GREEN）。
     注：循环采样仅为测量就绪时刻，业务链路仍是事件驱动非轮询。
     """
     tm, w0 = tab_env["tm"], tab_env["w0"]
@@ -378,7 +378,7 @@ def test_workdir_ready_without_fixed_delay(tab_env):
     # 事件驱动：信号后经 singleShot(0) 即同步；若固定 500ms 定时器回归，
     # 间隔 ≈500ms - 就绪时刻 ≈300ms+，必被抓到。墙钟仅作 2s 防悬挂上限。
     ready_at = []
-    win.backend.tool_executor_ready.connect(lambda: ready_at.append(time.perf_counter()))
+    win.backend.tool_resources_ready.connect(lambda: ready_at.append(time.perf_counter()))
 
     t0 = time.perf_counter()
     elapsed = None
@@ -387,8 +387,8 @@ def test_workdir_ready_without_fixed_delay(tab_env):
         if _stage(win, "_sync_working_directory") is not None:
             elapsed = (time.perf_counter() - t0) * 1000
             break
-    assert elapsed is not None, "2s 内 workdir_sync 未执行（tool_executor 就绪链断裂）"
-    assert win.backend.tool_executor is not None, "sync 已执行但 executor 为空（状态矛盾）"
+    assert elapsed is not None, "2s 内 workdir_sync 未执行（tool_resources 就绪链断裂）"
+    assert win.backend.tool_resources is not None, "sync 已执行但 executor 为空（状态矛盾）"
     if ready_at:
         # 用 sync 真实执行打点（非轮询发现时刻），剔除采样粒度与事件循环拥塞
         gap_ms = (_sync_done_at[id(win)] - ready_at[-1]) * 1000

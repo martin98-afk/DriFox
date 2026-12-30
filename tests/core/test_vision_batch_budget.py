@@ -5,8 +5,8 @@ from collections import OrderedDict
 
 import pytest
 
-from plugins.conversation_engine.core.workers import model_exchange
-from plugins.session_storage.utils import image_utils
+from plugins.model_backend.inference import model_exchange
+from plugins.storage_backend.utils import image_utils
 
 
 @pytest.fixture

@@ -54,13 +54,13 @@ def env(monkeypatch):
         "plugins.extension_host.capabilities.resolve.active_main_widget", lambda: host
     )
     monkeypatch.setattr(
-        "plugins.extension_host.capabilities.resolve.pool_for", lambda *a, **k: pool
+        "drifox_zero.sdk.pool_for", lambda *a, **k: pool
     )
     return state, pool
 
 
 def test_create_branch_degrades(env):
-    from plugins.conversation_engine.core.commands.command_manager import CommandNeedDegrade
+    from plugins.session_backend.core.commands.command_manager import CommandNeedDegrade
 
     with pytest.raises(CommandNeedDegrade) as exc:
         _handler.handle_command("--create=写一个审查智能体")

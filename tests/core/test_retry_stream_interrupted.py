@@ -12,8 +12,8 @@
 
 import pytest
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
-from plugins.conversation_engine.contracts.stream_sink import StreamInterruptedError
+from plugins.model_backend.inference.model_exchange import ModelExchange
+from plugins.model_backend.contracts.stream_sink import StreamInterruptedError
 from tests.core.protocol_test_helpers import FakeStreamSink
 
 class _SignalStub:
@@ -60,7 +60,7 @@ def _make_worker(transport, monkeypatch):
     worker._chat_transport = transport
     worker._stream_sink_override = FakeStreamSink(result=(True, True))
     # 加速：重试等待不真睡（真实逻辑中每 0.5s 检查一次取消标志）
-    monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange.time.sleep", lambda s: None)
+    monkeypatch.setattr("plugins.model_backend.inference.model_exchange.time.sleep", lambda s: None)
     return worker
 
 
@@ -87,7 +87,7 @@ def test_worker_snapshot_tracks_retry_until_connection_recovers(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    from plugins.conversation_engine.services.clients import _worker_state
+    from plugins.session_backend.services.clients import _worker_state
 
     transport = _InterruptingTransport(StreamInterruptedError("temporary error", retryable=True))
     worker = _make_worker(transport, monkeypatch)

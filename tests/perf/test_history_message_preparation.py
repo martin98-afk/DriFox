@@ -5,8 +5,8 @@ from time import perf_counter_ns
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.message_content import group_messages_for_display
 from plugins.qt_frontend.widgets.question_edge_navigator import question_previews
 
 

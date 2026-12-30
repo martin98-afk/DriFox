@@ -142,8 +142,8 @@ async def test_sensitive_async_function_rechecks_on_await():
 
 
 def test_tool_trial_publishes_only_on_success_and_retires_outside_lock(plugin_reload_host, monkeypatch):
-    from plugins.tool_runtime.loaders import plugin_tool_loader as tools
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.loaders import plugin_tool_loader as tools
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
     from tools.eol_guard import write_text_keep_eol
 
     pm, svc = plugin_reload_host
@@ -236,7 +236,7 @@ def test_tool_trial_observes_concurrent_unload_or_revocation(monkeypatch, releas
 
 
 def test_tool_publish_detects_concurrent_removal():
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     reg = ToolRegistry()
     reg.register(
@@ -250,7 +250,7 @@ def test_tool_publish_detects_concurrent_removal():
 
 @pytest.mark.parametrize("target", [None, "ab", (123, {}), ("mcp__test__demo", "invalid")])
 def test_bad_tool_forwarding_result_stays_with_its_entry(target):
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     reg = ToolRegistry()
     reg.register(

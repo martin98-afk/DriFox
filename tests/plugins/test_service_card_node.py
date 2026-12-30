@@ -13,7 +13,7 @@ from drifox_zero.capabilities.registry import CapabilityRegistry
 from plugins.cli.plugin_dev import _create
 from plugins.qt_frontend.dispatch import install_dispatcher
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry, _capabilities_for
-from plugins.tool_runtime.runtime import local_mcp_gateway
+from plugins.tool_backend.runtime import local_mcp_gateway
 from tools.eol_guard import write_text_keep_eol as write
 
 

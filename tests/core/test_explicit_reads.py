@@ -6,10 +6,10 @@ from types import SimpleNamespace
 import pytest
 from tests.runtime_probe import dispatch_calls, drive, model_probe
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.tool_runtime.execution.explicit_reads import queue_reads, requested_paths
-from plugins.conversation_engine.session_events import TurnEvents
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.runtime_bridge.execution.explicit_reads import queue_reads, requested_paths
+from plugins.session_events.session_events import TurnEvents
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from tests.plugins.test_local_ptc import worker as worker
 
 
@@ -117,13 +117,15 @@ def test_no_guesses(text):
 @pytest.fixture
 def ready(worker, tmp_path, monkeypatch):
     worker.session_id = "session-a"
-    worker.tool_executor.set_workdir(str(tmp_path))
+    worker.tool_resources.set_workdir(str(tmp_path))
     worker.llm_config = {"模型名称": "local-test", "context_limit": 128000}
     worker._session_events = TurnEvents(worker.session_id)
     policy = SimpleNamespace(id="default", max_rounds=lambda _: None)
     monkeypatch.setattr(worker, "_loop_policy", lambda: policy)
     flags = SimpleNamespace(is_gemini=False, requires_reasoning_content=False)
-    monkeypatch.setattr(worker, "_adapter_flags", lambda: flags)
+    worker._adapter_flags = lambda: flags
+    worker._has_pending_interject = lambda: False
+    worker._response_content_blocks = []
     session = ChatSession()
     session.add_user_message("读取 a.py")
     worker.session_messages = session.messages
@@ -289,9 +291,9 @@ def test_failed_grouped_read_does_not_expose_partial_content(ready, tmp_path, re
 
 def _probe(ready):
     model = model_probe(ready.messages,ready.session_messages,ready.llm_config,ready.tools,
-        session_id=ready.session_id,tool_executor=ready.tool_executor)
+        session_id=ready.session_id,tool_resources=ready.tool_resources)
     model.session_messages = ready.session_messages
-    model._loop_policy=ready._loop_policy
+    model._owner._loop_policy=ready._loop_policy
     model._adapter_flags=ready._adapter_flags
     return model
 
@@ -308,7 +310,6 @@ def test_real_worker_first_request_contains_both_results(ready, monkeypatch):
 
     monkeypatch.setattr(w, "_make_api_call", request)
     monkeypatch.setattr(w, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
-    monkeypatch.setattr(w, "_trigger_worker_hook", lambda *a, **kw: None)
     w.permission_check_callback = lambda name, args: calls.append((name, args["path"])) or "allow"
     w._owner.error_occurred.connect(errors.append,mode="direct")
     w._owner.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)),mode="direct")
@@ -334,7 +335,7 @@ def test_real_worker_first_request_contains_both_results(ready, monkeypatch):
 def test_fallback_leaves_worker_untouched(ready, reason, monkeypatch):
     w = ready
     if reason == "denied":
-        monkeypatch.setattr(w.tool_executor, "_denied_tools_for_call", lambda *a: {"read"})
+        monkeypatch.setattr(w.tool_resources, "_denied_tools_for_call", lambda *a: {"read"})
     elif reason == "unlisted":
         w.tools = [t for t in w.tools if t["function"]["name"] != "read"]
     elif reason == "filtered":
@@ -352,7 +353,7 @@ def test_fallback_leaves_worker_untouched(ready, reason, monkeypatch):
     elif reason == "signature":
         w._adapter_flags().is_gemini = True
     elif reason == "root":
-        w.tool_executor.set_workdir(None)
+        w.tool_resources.set_workdir(None)
     assert queue_reads(w, w.messages) is None
     assert not w._current_tool_calls and not w._response_content_blocks
 
@@ -383,7 +384,7 @@ def test_dispatch_rechecks_approval_and_binding(ready, tmp_path, monkeypatch, re
     elif reason == "sandbox":
         monkeypatch.setattr(w, "_sandbox_verdict", lambda *a: "deny")
     elif reason == "hook":
-        from plugins.conversation_engine.core.hooks.hook_manager import HookDecision
+        from plugins.hook_dispatch.core.hooks.hook_manager import HookDecision
 
         def block(event, context, **kwargs):
             if event == "PreToolUse":
@@ -394,7 +395,7 @@ def test_dispatch_rechecks_approval_and_binding(ready, tmp_path, monkeypatch, re
 
         hooks = SimpleNamespace(trigger_event=block)
         backend = SimpleNamespace(hook_manager=hooks, session_manager=None)
-        monkeypatch.setattr(w.tool_executor, "_backend", backend)
+        monkeypatch.setattr(w.tool_resources, "_backend", backend)
         monkeypatch.setattr(w, "_should_run_hook", lambda event: True)
     elif reason == "replace":
         ToolRegistry.get_instance().unregister("read")
@@ -453,7 +454,7 @@ def test_single_file_literal_search_dispatches_only_matching_lines(ready, text):
     ],
 )
 def test_single_file_literal_search_falls_back_on_ambiguity(text):
-    from plugins.tool_runtime.execution.explicit_reads import requested_search
+    from plugins.runtime_bridge.execution.explicit_reads import requested_search
 
     assert not requested_search(text)
 
@@ -462,7 +463,7 @@ def test_single_file_literal_search_falls_back_on_ambiguity(text):
 def test_single_file_literal_search_rechecks_tool_and_path(ready, monkeypatch, tmp_path, reason):
     ready.messages[-1]["content"] = "在 a.py 中搜索 hello"
     if reason == "denied":
-        monkeypatch.setattr(ready.tool_executor, "_denied_tools_for_call", lambda *a: {"grep"})
+        monkeypatch.setattr(ready.tool_resources, "_denied_tools_for_call", lambda *a: {"grep"})
     elif reason == "unlisted":
         ready.tools = [t for t in ready.tools if t["function"]["name"] != "grep"]
     elif reason == "large":
@@ -474,7 +475,7 @@ def test_single_file_literal_search_rechecks_tool_and_path(ready, monkeypatch, t
             call = next(iter(ready._current_tool_calls.values()))
             call["function"]["arguments"] = '{"path":"a.py","pattern":"private","max_matches":12}'
         else:
-            monkeypatch.setattr(ready.tool_executor, "_denied_tools_for_call", lambda *a: {"grep"})
+            monkeypatch.setattr(ready.tool_resources, "_denied_tools_for_call", lambda *a: {"grep"})
         result = dispatch_calls(ready)
         assert len(result) == 1 and not result[0].get("success")
         assert "private-body" not in str(result) and "def hello" not in str(result)
@@ -600,7 +601,7 @@ def test_bad_optional_prefetch_data_falls_back_to_model(ready, monkeypatch, erro
     def invalid(*_args):
         raise error
 
-    monkeypatch.setattr("plugins.tool_runtime.execution.explicit_reads.prepare_reads", invalid)
+    monkeypatch.setattr("plugins.runtime_bridge.execution.explicit_reads.prepare_reads", invalid)
     assert queue_reads(ready, ready.messages) is None
     assert not ready._current_tool_calls and not ready._response_content_blocks
 
@@ -654,7 +655,6 @@ def test_prefetched_edit_checks_acknowledgement_once(ready, tmp_path, monkeypatc
 
     monkeypatch.setattr(w, "_make_api_call", request)
     monkeypatch.setattr(w, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
-    monkeypatch.setattr(w, "_trigger_worker_hook", lambda *a, **kw: None)
     w.permission_check_callback = approve
     w._owner.content_received.connect(streamed.append,mode="direct")
     w._owner.error_occurred.connect(errors.append,mode="direct")

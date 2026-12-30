@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.workers.runtime_strategy import Strategy
+from fox_runtime.inference import Strategy
 
 
 def response(*ids):

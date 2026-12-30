@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.message_content import normalize_message
+from plugins.session_backend.core.conversation.message_content import normalize_message
 
 
 @pytest.mark.parametrize("role", ["user", "assistant", " user "])

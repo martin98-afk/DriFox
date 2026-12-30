@@ -2,7 +2,7 @@
 
 import sqlite3
 
-from plugins.session_storage.utils.db_manager import DatabaseManager
+from plugins.storage_backend.utils.db_manager import DatabaseManager
 
 
 def test_only_open_transactions_schedule_commit(tmp_path, monkeypatch):

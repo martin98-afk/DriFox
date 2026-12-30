@@ -23,7 +23,7 @@ def _measure(label, run):
 
 
 def test_plugin_registration():
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     schemas = {}
     for i in range(500):

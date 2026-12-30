@@ -15,11 +15,11 @@
     "services": true
   },
   "capabilities": [
-    "service.conversation_engine:context_policy",
-    "service.conversation_engine:provider_profiles",
-    "service.conversation_engine:provider_registry",
-    "service.conversation_engine:request_control",
-    "service.conversation_engine:stream_sink",
+    "service.context_service:context_policy",
+    "service.model_service:provider_profiles",
+    "service.model_service:provider_registry",
+    "service.model_service:request_control",
+    "service.model_service:stream_sink",
     "service.extension_host:contribution_registry",
     "service.extension_host:host",
     "service.extension_host:host_service",
@@ -32,7 +32,7 @@
     "service.integrations:provider_vault",
     "service.integrations:repository",
     "service.session_storage:session_records",
-    "service.tool_runtime:registry"
+    "service.tool_service:registry"
   ],
   "system_services": {
     "live_service_descriptors": ["dispatch.Event"],

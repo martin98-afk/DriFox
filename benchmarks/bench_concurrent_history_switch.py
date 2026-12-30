@@ -25,9 +25,9 @@ def measure(ctx):
     from tests.ui.test_scroll_stability import _wheel as wheel
 
     from benchmarks.bench_scene_fluency import _ensure_visible, _pump, _seed
-    from plugins.conversation_engine.core.conversation.activity import ActivityState
-    from plugins.conversation_engine.core.conversation.service import ConversationService
-    from plugins.conversation_engine.services.clients import by_scope
+    from plugins.session_events.activity import ActivityState
+    from plugins.session_backend.core.conversation.service import ConversationService
+    from plugins.session_backend.services.clients import by_scope
     from plugins.qt_frontend.capabilities.history_core import _session_manage
     from plugins.qt_frontend.main_widget import _CtxUsageSnapshotTask
     from plugins.qt_frontend.widgets.history_first_paint import (

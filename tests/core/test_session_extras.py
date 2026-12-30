@@ -16,7 +16,7 @@ import pytest
 
 
 def _fresh_store(tmp_path):
-    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.storage_backend.store.session_store import SessionStore
 
     SessionStore._instance = None
     store = SessionStore(str(tmp_path))
@@ -32,8 +32,8 @@ def store(tmp_path):
         s.close()
     except Exception:
         pass
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     SessionStore._instance = None
     DatabaseManager._instance = None
@@ -162,7 +162,7 @@ def test_legacy_blob_fields_tolerated(store):
     messages = [_msg("assistant", f"a{i}", reasoning_content=f"legacy-{i}") for i in range(6)]
     store.save_session(_session("s4", messages))
     # 手动还原旧形态：主 blob 塞回带字段版本
-    from plugins.session_storage.store.serde import serialize
+    from plugins.storage_backend.store.serde import serialize
 
     store._db.execute_sql("UPDATE sessions SET messages=? WHERE session_id='s4'", (serialize(messages),))
     loaded = store.get_session("s4")
@@ -234,8 +234,8 @@ def test_force_cleanup_project_survives_legacy_restart(tmp_path):
     的行回灌进 project_workdir → 0 会话空壳项目重新出现在列表。
     force_cleanup_project 必须连 key_documents 的工作目录行一起清掉。
     """
-    from plugins.session_storage.store.project_workdir_repository import ProjectWorkdirRepository
-    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.storage_backend.store.project_workdir_repository import ProjectWorkdirRepository
+    from plugins.storage_backend.store.session_store import SessionStore
 
     db_dir = str(tmp_path / "db")
     os.makedirs(db_dir, exist_ok=True)
@@ -298,7 +298,7 @@ def test_force_cleanup_project_survives_legacy_restart(tmp_path):
 
 def test_force_cleanup_project_keeps_non_workdir_documents(tmp_path):
     """只清工作目录行，不动关键文档行（表还承担项目文件关联职责）"""
-    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.storage_backend.store.session_store import SessionStore
 
     db_dir = str(tmp_path / "db")
     os.makedirs(db_dir, exist_ok=True)
@@ -338,7 +338,7 @@ def test_force_cleanup_project_keeps_non_workdir_documents(tmp_path):
 
 def test_force_cleanup_project_without_key_documents(store):
     """极老库没有 key_documents 表：清理照常成功，不因缺表整体失败"""
-    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.storage_backend.store.session_store import SessionStore
 
     store._db.execute_sql("DROP TABLE IF EXISTS key_documents")
     s = _session("s13", [_msg("user", "hi")])
@@ -387,7 +387,7 @@ def test_reload_then_group_preserves_tool_args_for_render(store):
     预览参数全空。修复后 normalize_message 必须透传 _x_idx，渲染端才能
     按 extras 补回 arguments。
     """
-    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
+    from plugins.session_backend.core.conversation.message_content import group_messages_for_display
     from plugins.qt_frontend.widgets.ui_helpers import materialize_batch_with_extras
 
     messages = []
@@ -437,7 +437,7 @@ def test_reload_then_append_save_preserves_tool_args(store, source):
     修复：加载路径必须返回全量消息（主 blob + extras 合并），使内存会话
     始终持有完整数据，后续保存的剥离-写回循环自洽。
     """
-    from plugins.session_storage.utils.history_manager import HistoryManager, merge_session_messages
+    from plugins.storage_backend.utils.history_manager import HistoryManager, merge_session_messages
 
     messages = [_msg("user", "q0")]
     for i in range(4):
@@ -500,7 +500,7 @@ def test_normalize_message_does_not_fake_empty_arguments():
     伪造的 arguments={} 会让 extract_offload_fields 误判「无剥离字段」，
     掩盖轻量消息泄漏进保存链的事实，是 2026-09-12 数据丢失链的放大器。
     """
-    from plugins.conversation_engine.core.conversation.message_content import normalize_message
+    from plugins.session_backend.core.conversation.message_content import normalize_message
 
     light = {
         "role": "tool",

@@ -468,7 +468,7 @@ _bash_installed = False
 def _resolve_terminal_tools_class():
     """从工具注册表反查 bash 实现的 TerminalTools 类。
 
-    宿主自 v0.6 起把终端工具整体迁入 system-tools 插件，``plugins.tool_runtime.toolkit.terminal_tools``
+    宿主自 v0.6 起把终端工具整体迁入 system-tools 插件，``plugins.tool_backend.toolkit.terminal_tools``
     已随死代码清理删除。改走注册表拿 ``bash`` 工具的 impl，再从它的模块 globals
     取类，既避开已删模块，也不必硬编码别的插件的加载路径。
     """

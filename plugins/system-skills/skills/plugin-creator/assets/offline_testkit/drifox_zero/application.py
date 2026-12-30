@@ -226,6 +226,32 @@ class _Contract(_Link):
         return callback(*args, **kwargs)
 
 
+def operations():
+    """为受信管理插件绑定清单中声明的下游契约。实现始终在调用时解析。"""
+    owner = _consumer(sys._getframe(1))
+    roles = bundled()[owner]["system_services"].get("uses", ())
+    targets = {role: _Contract(role, owner) for role in roles}
+
+    def operation(role):
+        target = targets[role]
+
+        def invoke(*args, **kwargs):
+            return target(*args, **kwargs)
+
+        return invoke
+
+    @lru_cache(maxsize=None)
+    def factory(role):
+        target = targets[role]
+
+        def provide(host, ctx=None):
+            return target(host, ctx)
+
+        return provide
+
+    return operation, factory
+
+
 def optional(role: str):
     """绑定清单 uses 中声明的可选契约。实现缺席时布尔值为假，不能绕过调用方的停用。"""
     return _Contract(role, _consumer(sys._getframe(1)))

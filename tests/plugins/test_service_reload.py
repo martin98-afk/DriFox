@@ -6,9 +6,9 @@ import pytest
 
 from drifox_zero.capabilities.pool import CapabilityDenied
 from drifox_zero.capabilities.registry import CapabilityRegistry
-from plugins.tool_runtime.loaders import plugin_tool_loader as tools
+from plugins.tool_backend.loaders import plugin_tool_loader as tools
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 SERVICE = "service.data-store:read"

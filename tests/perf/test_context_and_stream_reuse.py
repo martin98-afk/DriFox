@@ -5,7 +5,7 @@ from time import perf_counter_ns
 
 import pytest
 
-from plugins.conversation_engine.core.context.view import ContextView
+from plugins.context_pipeline.core.context.view import ContextView
 from plugins.foundation.infra.token_estimator import per_message_tokens
 from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx, render_message
 from tests.core.test_engine_snapshot_optimization import _make_engine_with_session

@@ -99,7 +99,7 @@ from .utils.appearance import get_font_family_css, get_icon
 
 # ── App Widget 导入 ──
 # Note: 保留模块级导入而非方法内导入，因为 widget 类型在 100+ 方法中通过 isinstance 引用，
-# 方法级导入无法跨方法共享。仅将重型导入 plugins.tool_runtime.toolkit.tool_classifier 移入方法。
+# 方法级导入无法跨方法共享。仅将重型导入 plugins.tool_backend.toolkit.tool_classifier 移入方法。
 from .widgets.bottom_input_area import (
     AttachmentChip,
     AttachmentOverflowChip,
@@ -1568,7 +1568,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             delay_ms=0,
         )
         q.register(
-            "create_tool_executor",
+            "create_tool_resources",
             lambda: self._safe_timer_call(self.backend.prepare_tools),
             priority="critical",
             delay_ms=200,
@@ -1600,18 +1600,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             delay_ms=0,
         )
         # N21：executor 就绪后 workdir 再同步（非复制/复制窗共用；O9）。
-        # T7 的 tool_executor_ready 信号兜底保留（双通道，showEvent 处连接）。
+        # T7 的 tool_resources_ready 信号兜底保留（双通道，showEvent 处连接）。
         q.register(
             "resync_workdir_after_executor",
             lambda: self._safe_timer_call(self._sync_working_directory),
             priority="critical",
             delay_ms=0,
         )
-        q.add_order_constraint("create_memory_manager", "create_tool_executor")  # O2
-        q.add_order_constraint("create_tool_executor", "create_engines")  # O3
+        q.add_order_constraint("create_memory_manager", "create_tool_resources")  # O2
+        q.add_order_constraint("create_tool_resources", "create_engines")  # O3
         q.add_order_constraint("create_engines", "apply_pending_agent")  # O8
-        q.add_order_constraint("create_tool_executor", "resync_workdir_after_executor")  # O9
-        q.add_order_constraint("prewarm_import_lsp", "create_tool_executor")  # a1：预热先于 N17
+        q.add_order_constraint("create_tool_resources", "resync_workdir_after_executor")  # O9
+        q.add_order_constraint("prewarm_import_lsp", "create_tool_resources")  # a1：预热先于 N17
         # [T7 H1] 插件工具全量注册移出 preheat（启动关键路径热态 -300~700ms），
         # 改在首窗延迟泵内执行：idle 优先级天然排在 critical 链之后，另加约束
         # 排 create_new_session（含 openai 包 import ~1.9s 重活，T2 画像）之后，
@@ -1641,9 +1641,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 注册工具热重载风险通知监听（进程级一次）
         self._register_tool_reload_notice()
         self.backend.current_project = self._current_project
-        # 同步项目到 tool_executor，确保 BuiltinTools 使用正确项目名
-        if self.backend.tool_executor:
-            self.backend.tool_executor.set_current_project(self._current_project)
+        # 同步项目到 tool_resources，确保 BuiltinTools 使用正确项目名
+        if self.backend.tool_resources:
+            self.backend.tool_resources.set_current_project(self._current_project)
         # 从后端获取组件（前端只负责 UI 逻辑）
         self.history_manager = self.backend.history_manager
         # 子代理/团队 mailbox 消息必须在确认写库后才算投递成功。
@@ -2028,7 +2028,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             ).start()
 
         # 设置文件操作记录的会话上下文
-        if self.backend.tool_executor:
+        if self.backend.tool_resources:
             self.backend.set_session_context(self._current_session_id)
 
         # 自动检查更新（启动时静默检查，全局仅首次窗口触发）
@@ -2786,7 +2786,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 delay_ms=0,
             )
             # 信号兜底（批4 附言：与 N21 双通道，sync 幂等无害）
-            self.backend.tool_executor_ready.connect(self._on_tool_executor_ready_for_sync)
+            self.backend.tool_resources_ready.connect(self._on_tool_resources_ready_for_sync)
 
         # 如果有分支数据，延迟调用分支会话处理，避免与 _restore_latest_or_create_session 冲突
         # 注：_load_agent_list 由 _create_new_session / _apply_branch_or_create_session 内部调用，此处不需要重复触发
@@ -2833,14 +2833,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 delay_ms=0,
             )
             # 【按项目定义】复制窗口 workdir 同步：
-            # _duplicate_window 不再复制源窗口 workdir（tool_executor 延迟创建
-            # 时 set_workdir 也会被跳过），需等 tool_executor 就绪后由
+            # _duplicate_window 不再复制源窗口 workdir（tool_resources 延迟创建
+            # 时 set_workdir 也会被跳过），需等 tool_resources 就绪后由
             # _sync_working_directory 按当前项目从 DB 读取项目定义的工作目录
             # （_current_workdir 为空 → get_working_directory 兜底 → 临时目录），
             # 保证 project_root 与项目一致，且复制链不传播错误路径。
             # 批4 N6：复制窗 workdir 同步由 N21（resync_workdir_after_executor，
             # O9 保证 executor 已就绪）承担，不再有独立定时注册；T7 信号兜底保留。
-            self.backend.tool_executor_ready.connect(self._on_tool_executor_ready_for_sync)
+            self.backend.tool_resources_ready.connect(self._on_tool_resources_ready_for_sync)
         else:
             # [PERF] 延迟非关键初始化到窗口首帧绘制之后，让用户先看到可交互的 UI
             # _load_model_configs 遍历所有服务商配置（50-200ms），
@@ -2880,8 +2880,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._connect_opacity_signal()
         super().showEvent(event)
 
-    def _on_tool_executor_ready_for_sync(self):
-        """tool_executor 延迟创建完成后：执行复制窗口的 workdir 同步。
+    def _on_tool_resources_ready_for_sync(self):
+        """tool_resources 延迟创建完成后：执行复制窗口的 workdir 同步。
 
         原 QTimer(500) 固定等待的事件驱动替代。singleShot(0) 排到下一轮事件
         循环，让创建批收尾（set_llm_config_getter 等后续装配）先行完成。
@@ -3081,7 +3081,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if not ids:
                 return
             try:
-                if owner.backend.tool_executor and owner.backend.file_recorder:
+                if owner.backend.tool_resources and owner.backend.file_recorder:
                     for sid in ids:
                         owner.backend.file_recorder.clear_session(sid)
             except Exception:
@@ -3442,9 +3442,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._current_project = resolved_project
         base_state.set("current_project", resolved_project)
         self.backend.current_project = resolved_project
-        if self.backend.tool_executor:
+        if self.backend.tool_resources:
             try:
-                self.backend.tool_executor.set_current_project(resolved_project)
+                self.backend.tool_resources.set_current_project(resolved_project)
             except Exception:
                 pass
         # 🛡️ 同步标题栏项目显示（与 _load_history_session_from_popup 一致），
@@ -4850,7 +4850,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                             已迁能力池 model.config / model.schema）
         """
         # ── 工作目录取值优先级 ──
-        # 1. tool_executor.get_workdir() — 用户显式设置的项目根目录（最优先）
+        # 1. tool_resources.get_workdir() — 用户显式设置的项目根目录（最优先）
         # 2. _current_workdir 实例缓存 — 本窗口最后一次设置的工作目录
         # 3. 空串 — 未设置时返回空，绝不回退 os.getcwd()。
         #    【修复】os.getcwd() 是软件启动目录（源码根/exe 目录），若恰好是 git
@@ -4860,8 +4860,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         workdir = ""
         try:
-            if self.backend and self.backend.tool_executor:
-                workdir = self.backend.tool_executor.get_workdir() or ""
+            if self.backend and self.backend.tool_resources:
+                workdir = self.backend.tool_resources.get_workdir() or ""
         except Exception as e:
             logger.warning(f"[_build_ui_context] get_workdir failed: {e}")
 
@@ -4872,7 +4872,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 logger.debug(f"[_build_ui_context] workdir from _current_workdir cache: {workdir}")
             elif project and self.backend and self.backend.memory_manager:
                 # 启动早期（首帧渲染早于 singleShot(0) 的 _sync_working_directory）
-                # 实例缓存与 tool_executor 尚未同步，从项目 DB 兜底恢复，
+                # 实例缓存与 tool_resources 尚未同步，从项目 DB 兜底恢复，
                 # 与 _resolve_project_workdir 的三级取值链一致。
                 try:
                     workdir = self.backend.memory_manager.get_working_directory(project) or ""
@@ -6036,37 +6036,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             target = self._resolve_model_selection_query(model_str) if model_str else None
             if target:
                 return target
-        cid = str(getattr(self, "_current_provider_name", "") or "")
-        model = str(getattr(self, "_current_model_name", "") or "")
-        valid = getattr(self, "_valid_configs", None) or {}
+        cid = str(self.__dict__.get("_current_provider_name", "") or "")
+        model = str(self.__dict__.get("_current_model_name", "") or "")
+        valid = self.__dict__.get("_valid_configs") or {}
         if cid and not model and isinstance(valid, dict):
             model = str((valid.get(cid) or {}).get("模型名称", "") or "")
         if cid and model:
             return (cid, model)
         return None
-
-    def _store_team_member_model_selection(self, session, model_profile: str = "") -> None:
-        """把成员会话的独立模型选择写入 session.metadata["model"]。
-
-        成员会话共享窗口级模型选择时，切换成员会互相沿用上一个成员的模型；
-        建成员时落定自己的 metadata["model"] 后，切成员/切回普通会话各自恢复。
-        """
-        target = self._team_member_model_selection(model_profile)
-        if not target or session is None:
-            return
-        cid, model_name = target
-        valid = getattr(self, "_valid_configs", None) or {}
-        info = valid.get(cid) if isinstance(valid, dict) else {}
-        provider_name = str((info or {}).get("provider_name", "") or "")
-        meta = getattr(session, "metadata", None)
-        if not isinstance(meta, dict):
-            meta = {}
-            session.metadata = meta
-        meta["model"] = {
-            "config_id": cid,
-            "model_name": model_name,
-            "provider_name": provider_name,
-        }
 
     def _store_window_model_for_session(self, session) -> None:
         """把窗口当前模型选择写入会话 metadata["model"]（已有则保留）。
@@ -6331,139 +6308,25 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         project: str = "",
         trigger_hook: bool = True,
     ):
-        """为团队新建一个成员会话（团队会话化：成员 = 会话，身份 = session_id）。
+        """提交界面当前选择。创建、入队、Hook 和持久化由会话服务统一执行。"""
+        from .dependencies import create_team_member
 
-        不再新建窗口：在 backend 上创建一个不进 UI 会话槽的会话，写 team metadata
-        （run_id/name/agent），落库（历史可见/可切回/可恢复），登记 TeamManager
-        成员（成员 id = session_id），并触发 SessionStart hook 注入团队上下文。
-        """
+        if not isinstance(model_selection, dict) or not model_selection.get("model_name"):
+            target = self._team_member_model_selection(model_profile) if hasattr(self, "_team_member_model_selection") else None
+            if target:
+                cid, name = target
+                info = (getattr(self, "_valid_configs", None) or {}).get(cid) or {}
+                model_selection = dict(config_id=cid, model_name=name, provider_name=info.get("provider_name"))
         try:
-            from .dependencies import tools_team_members
-
-            backend = getattr(self, "backend", None)
-            if backend is None:
-                return None
-            tm = self._get_team_manager()
-            run_id = str(run_id or "") or tm.get_team_run_id()
-            team_label = str(team_label or team_name or "").strip()
-            if hasattr(backend, "create_detached_session"):
-                session = backend.create_detached_session()
-            else:  # 测试桩/stub 兼容
-                session = backend.create_session(trigger_hook=False)
-            if session is None:
-                return None
-            sid = str(getattr(session, "session_id", "") or "")
-            tools_team_members.set_session_team_meta(session, run_id=run_id, name=team_label, agent=agent_name)
-            if agent_runtime is None:
-                agent_runtime = _mw_team_runtime(tm, backend, run_id)
-            from .dependencies import agent_runtimes
-            agent_runtimes.inherit(getattr(session, "metadata", None), agent_runtime)
-            if model_profile:
-                try:
-                    session.metadata["team_model_profile"] = str(model_profile)
-                except Exception:
-                    pass
-            # 独立模型选择：成员会话各自记住自己的模型（切换成员/切回普通会话
-            # 时按 metadata["model"] 恢复，不再共享窗口当前模型）
-            try:
-                if isinstance(model_selection, dict) and model_selection.get("model_name"):
-                    meta = getattr(session, "metadata", None)
-                    if not isinstance(meta, dict):
-                        meta = {}
-                        session.metadata = meta
-                    meta["model"] = {
-                        "config_id": str(model_selection.get("config_id") or ""),
-                        "model_name": str(model_selection.get("model_name") or ""),
-                        "provider_name": str(model_selection.get("provider_name") or ""),
-                    }
-                else:
-                    self._store_team_member_model_selection(session, model_profile)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug(f"[team] 成员模型选择写入失败 {agent_name}: {exc}")
-            # 团队级工作目录/项目：写进会话 metadata/归属，切回该会话时按会话解析
-            try:
-                team_wd = tm.get_team_workdir(run_id) if run_id else ""
-                if team_wd:
-                    session.metadata["workdir"] = team_wd
-            except Exception:  # noqa: BLE001
-                pass
-            if not project:
-                try:
-                    project = tm.get_project_for_run_id(run_id) if run_id else ""
-                except Exception:  # noqa: BLE001
-                    project = ""
-            project = project or (self.__dict__.get("_current_project") or "默认项目")
-            try:
-                session.originating_project = project
-            except Exception:
-                pass
-            if initial_messages:
-                try:
-                    session.set_messages(list(initial_messages), preserve_compaction=True)
-                except Exception:
-                    logger.warning(f"[_create_team_member_session] 写入初始消息失败: {agent_name}")
-            if title:
-                try:
-                    session.topic_summary = title
-                except Exception:
-                    pass
-                try:
-                    session.name = title
-                except Exception:
-                    pass
-            try:
-                tm.join_team(
-                    window_id=sid,
-                    agent_name=agent_name,
-                    run_id=run_id,
-                    team_label=team_label,
-                    model_profile=model_profile,
-                )
-            except Exception:
-                backend.forget_session(sid)
-                raise
-            if is_leader:
-                try:
-                    tm.set_leader_window_id(sid)
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(f"[_create_team_member_session] leader 登记失败: {e}")
-            # 先触发 SessionStart hook（团队 #team_member 三条在此注入 session.messages），
-            # 再落库——否则 hook 注入消息只留在稍后被历史加载替换的临时对象里，
-            # 绑定会话从 SQLite 重载时团队上下文全部丢失。
-            if trigger_hook:
-                try:
-                    backend.trigger_session_start_hook(session)
-                except Exception:  # noqa: BLE001
-                    logger.exception(f"[_create_team_member_session] SessionStart hook 失败: {agent_name}")
-            # 落库（含 team_members 快照）：切换/恢复路径按 session_id 从历史读取团队字段
-            try:
-                if self.history_manager is not None and not getattr(session, "is_temp", False):
-                    import json as _json
-
-                    snapshot_json = ""
-                    try:
-                        snapshot_json = _json.dumps(
-                            tm.get_team_member_snapshot(run_id=run_id), ensure_ascii=False
-                        )
-                    except Exception:  # noqa: BLE001
-                        snapshot_json = ""
-                    self.history_manager.save_session(
-                        list(getattr(session, "messages", None) or []),
-                        title=title or str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or ""),
-                        session_id=sid,
-                        project=project,
-                        team_run_id=run_id,
-                        team_name=team_label,
-                        agent_name=agent_name,
-                        team_members=snapshot_json,
-                        metadata=self._persistable_session_metadata(session),
-                        allow_empty=True,
-                    )
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[_create_team_member_session] 成员会话落库失败 {agent_name}: {e}")
-            return session
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"[_create_team_member_session] 创建成员会话失败 {agent_name}: {e}")
+            return create_team_member(
+                self.backend, agent_name, run_id=run_id, team_label=team_label or team_name,
+                model_profile=model_profile, model_selection=model_selection, agent_runtime=agent_runtime,
+                is_leader=is_leader, initial_messages=initial_messages, title=title, project=project,
+                default_project=self.__dict__.get("_current_project") or "默认项目",
+                trigger_hook=trigger_hook, manager=self._get_team_manager(), history=self.history_manager,
+            )
+        except Exception:
+            logger.exception("[team] 创建成员会话失败 {}", agent_name)
             return None
 
     def _spawn_team_members(
@@ -7359,7 +7222,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         覆盖两条注入路径：
         1. _inject_team_mail_as_hook → 按会话记录的跟踪列表
-        2. chat_worker 直接注入的 "running" 邮件（tm.get_running_tasks）
+        2. 运行时 直接注入的 "running" 邮件（tm.get_running_tasks）
 
         **注入 ≠ 处理**：按 _mail_was_responded 判断：有响应→done；无响应→回滚
         pending 并立即重新拉起（_check_and_process_pending）。
@@ -7934,7 +7797,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 实例缓存，直接读缓存会拿到项目目录 → metadata.workdir / @ 文件列表错位）
         if self.__dict__.get("_is_temp_scope", False):
             try:
-                workdir = self.backend.tool_executor.get_workdir()
+                workdir = self.backend.tool_resources.get_workdir()
                 if workdir:
                     return str(workdir)
             except Exception:
@@ -7945,9 +7808,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if project and hasattr(self, "_current_workdir") and self._current_workdir:
             if project in self._current_workdir:
                 return self._current_workdir[project]
-        # 降级：尝试从 tool_executor 获取
+        # 降级：尝试从 tool_resources 获取
         try:
-            workdir = self.backend.tool_executor.get_workdir()
+            workdir = self.backend.tool_resources.get_workdir()
             if workdir:
                 return workdir
         except Exception:
@@ -16249,8 +16112,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 )
                 return
 
-            # 从 ToolExecutor 获取当前会话的文件操作记录
-            if not self.backend.tool_executor:
+            # 从 ToolResources 获取当前会话的文件操作记录
+            if not self.backend.tool_resources:
                 InfoBar.warning(
                     "提示",
                     "工具执行器未初始化",
@@ -18881,7 +18744,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     parent=TabManagerWindow.get_instance() or self.window(),
                 )
                 return
-            if self.backend.tool_executor and self.backend.file_recorder:
+            if self.backend.tool_resources and self.backend.file_recorder:
                 self.backend.file_recorder.clear_session(session_id)
                 logger.info(f"[FileRecorder] 已清理归档会话的文件操作记录: {session_id}")
             self._drop_session_workspace_states(archived_ids)
@@ -19530,9 +19393,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.backend.current_project = session_project
         self._project_label.setText(session_project)
         self._refresh_project_branch_style()
-        # 同步当前项目到 tool_executor
-        if self.backend and self.backend.tool_executor:
-            self.backend.tool_executor.set_current_project(session_project)
+        # 同步当前项目到 tool_resources
+        if self.backend and self.backend.tool_resources:
+            self.backend.tool_resources.set_current_project(session_project)
         # 🐛 修复（跨项目会话加载后 workdir 不跟随）：按会话所属项目同步工作
         # 目录（实例缓存 → DB → 临时目录），同时刷新分支标签并推送工作台
         # 项目/工作树数据。否则加载其他项目的历史会话后，工作树页仍指向
@@ -21798,7 +21661,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if pending is not None:
                 pending.close_review()
             call_ids = self._get_all_tool_call_ids_from_round(round_index)
-            if call_ids and self.backend.tool_executor and self.backend.file_recorder:
+            if call_ids and self.backend.tool_resources and self.backend.file_recorder:
                 operations = collect_operations_for_round(self.backend.file_recorder, session.session_id, call_ids)
                 if operations:
                     from .widgets.file_undo_review import FileUndoReview
@@ -22012,8 +21875,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if not target.is_absolute():
                 workdir = ""
                 try:
-                    if self.backend is not None and self.backend.tool_executor is not None:
-                        workdir = self.backend.tool_executor.get_workdir() or ""
+                    if self.backend is not None and self.backend.tool_resources is not None:
+                        workdir = self.backend.tool_resources.get_workdir() or ""
                 except Exception:
                     workdir = ""
                 target = (Path(workdir) if workdir else Path.cwd()) / target
@@ -22082,7 +21945,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             import difflib
 
-            if not (self.backend and self.backend.tool_executor and self.backend.file_recorder):
+            if not (self.backend and self.backend.tool_resources and self.backend.file_recorder):
                 return ""
             operations = self.backend.file_recorder.get_operations_for_preview(
                 session_id=session.session_id, call_id=tool_call_id
@@ -23025,11 +22888,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             base_state.set("current_project", session_project)
             self.backend.current_project = session_project
             self._project_label.setText(session_project)
-            # 同步当前项目到 tool_executor
-            if self.backend and self.backend.tool_executor:
-                self.backend.tool_executor.set_current_project(session_project)
+            # 同步当前项目到 tool_resources
+            if self.backend and self.backend.tool_resources:
+                self.backend.tool_resources.set_current_project(session_project)
             # 🐛 修复（跨项目会话加载后 workdir 不跟随）：按会话所属项目同步
-            # 工作目录（实例缓存 → DB → 临时目录）。缺这一步时 tool_executor
+            # 工作目录（实例缓存 → DB → 临时目录）。缺这一步时 tool_resources
             # 仍停在上一个会话项目的目录，前台会话 get_session_workdir 直接取
             # executor._workdir → 上下文 project_root/工具 cwd 串到旧项目，
             # 且发消息时 metadata["workdir"] 被写成旧项目目录（对齐
@@ -24357,7 +24220,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
             return
 
-        if session and self.backend.tool_executor:
+        if session and self.backend.tool_resources:
             self.backend.set_session_context(session.session_id)
 
         # 图片附件路径透传给引擎：session 消息打 _image_attachments 标记，
@@ -25121,7 +24984,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._refresh_queue_card()
                 logger.info("[BusySend] 续发撞上已启动 worker，条目回队首等本轮结束")
                 return
-            if session and self.backend.tool_executor:
+            if session and self.backend.tool_resources:
                 self.backend.set_session_context(session.session_id)
             engine_kwargs = {**(entry.get("input_meta") or {})}
             if turn_id:
@@ -25279,7 +25142,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # [PERF] 流式密集型渲染保护：单次事件循环中积累的多个 content_piece
         # 合并为一次 update_content 调用。重复调用仅保留最后一段，避免
         # MessageCard.append_chunk → _schedule_render → setHtml 高频链式触发。
-        # 刷新时机：下一次 content_received 信号（由 chat_worker 批处理阈值 80ms 保障），
+        # 刷新时机：下一次 content_received 信号（由 运行时 批处理阈值 80ms 保障），
         # 或 MessageCard._SAFETY_RENDER_INTERVAL (2000ms) 安全兜底触发。
         if self._current_assistant_card:
             self._update_assistant_message(self._current_assistant_card, content_piece)
@@ -25374,7 +25237,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self._exclusive_ui_modes:
             return
 
-        # 交互式工具（metadata["interactive"]=True）：由 chat_worker 的 question_asked
+        # 交互式工具（metadata["interactive"]=True）：由 运行时 的 question_asked
         # 信号 → _on_question_asked 统一处理（含规范化后的数据）
         # 这里只需记录 ID，不做显示避免竞态
         try:
@@ -25485,7 +25348,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         #    str(dict) 产生 Python repr（单引号 + 真实换行），会被 _render_tool_block_content
         #    的行锚定字段解析（^success:|^diff:|^echarts:|^tool_call_id:）误判边界，
         #    并导致 _parse_subagent_task_ids 的 json.loads 失败。
-        #    与 tool_executor.py:459 的 hook 路径保持一致。
+        #    与 hook_dispatch/tool_hooks.py 的 hook 路径保持一致。
         if isinstance(result, dict):
             success = result.get("success", True)
             error_msg = result.get("error", "") or ""
@@ -28243,20 +28106,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             svc.restore_main_repo(self)
 
     def _resolve_project_workdir(self) -> Optional[str]:
-        """解析当前项目的工作目录（多窗口隔离：实例缓存 → DB → tool_executor）"""
+        """解析当前项目的工作目录（多窗口隔离：实例缓存 → DB → tool_resources）"""
         # 临时对话页：tmp 目录不入实例缓存/DB，三级链会在 DB 层错拿源项目目录，
-        # 直接返回 tool_executor 当前工作目录（= tmp-sessions/{window_id}）
+        # 直接返回 tool_resources 当前工作目录（= tmp-sessions/{window_id}）
         if self.__dict__.get("_is_temp_scope", False):
-            if self.backend and self.backend.tool_executor:
-                wd = self.backend.tool_executor.get_workdir()
+            if self.backend and self.backend.tool_resources:
+                wd = self.backend.tool_resources.get_workdir()
                 if wd:
                     return str(wd)
             return None
         workdir = self._current_workdir.get(self._current_project)
         if not workdir and self.backend and self.backend.memory_manager:
             workdir = self.backend.memory_manager.get_working_directory(self._current_project)
-        if not workdir and self.backend and self.backend.tool_executor:
-            workdir = self.backend.tool_executor.get_workdir()
+        if not workdir and self.backend and self.backend.tool_resources:
+            workdir = self.backend.tool_resources.get_workdir()
         return str(workdir) if workdir else None
 
     def _open_project_selector_panel(self):
@@ -28350,7 +28213,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """团队级项目同步接收方：应用同团队其他成员广播的项目切换
 
         复用 _on_project_selected 的公共段（_current_project / backend /
-        tool_executor / _project_label / 分支样式 / 记忆卡片 / 历史面板 /
+        tool_resources / _project_label / 分支样式 / 记忆卡片 / 历史面板 /
         Tab 图标），但跳过：
         - _create_new_session()（避免连环新建会话）
         - cfg.current_project 全局写入（全局默认项目仅由发送方写，现写 app_state）
@@ -28363,8 +28226,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._current_project = project
         if self.backend:
             self.backend.current_project = project
-            if self.backend.tool_executor:
-                self.backend.tool_executor.set_current_project(project)
+            if self.backend.tool_resources:
+                self.backend.tool_resources.set_current_project(project)
         if getattr(self, "_project_label", None):
             self._project_label.setText(project)
         self._refresh_project_branch_style()
@@ -28455,7 +28318,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _apply_team_workdir(self, workdir: str):
         """团队级统一工作目录/工作树接收方：应用同团队其他成员广播的 workdir 切换
 
-        与 _apply_team_project 同语义：只同步「实例缓存 + tool_executor +
+        与 _apply_team_project 同语义：只同步「实例缓存 + tool_resources +
         记忆卡片实例缓存 + 分支标签」，不写 DB（DB 由发送方负责）、不触发
         新广播（防循环）、值相等直接跳过（幂等）。
         workdir 为空 = 发送方清除了工作目录，本地回退临时工作目录兜底。
@@ -28474,8 +28337,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         else:
             self._current_workdir.pop(project, None)
             resolved = self._ensure_temp_workdir(project) or None
-        if self.backend and self.backend.tool_executor:
-            self.backend.tool_executor.set_workdir(resolved or None)
+        if self.backend and self.backend.tool_resources:
+            self.backend.tool_resources.set_workdir(resolved or None)
         self._update_branch()
         logger.info(f"[TeamWorkdir] 窗口 {self._window_id} 已应用团队工作目录: {resolved or 'cleared'}")
 
@@ -28548,9 +28411,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 工作目录变更会通知插件，先摘除仍持有旧项目内容的页面。
         if not self._can_keep_project_home():
             self._invalidate_welcome_card()
-        # 更新 tool_executor 的当前项目
-        if self.backend and self.backend.tool_executor:
-            self.backend.tool_executor.set_current_project(project)
+        # 更新 tool_resources 的当前项目
+        if self.backend and self.backend.tool_resources:
+            self.backend.tool_resources.set_current_project(project)
         self._sync_working_directory()
         # 刷新历史面板（切换项目过滤）
         self._current_history_project = project
@@ -28616,7 +28479,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.set_temp_scope(False)
         # 🆕 流式保护：当前标签页流式输出时，新建项目改开新标签页
         # （新项目·新会话），不污染当前流式对话的项目归属、不强行停流。
-        # 项目上下文（_current_project / backend / tool_executor / 工作目录）
+        # 项目上下文（_current_project / backend / tool_resources / 工作目录）
         # 只落到新窗口，当前流式窗口保持旧项目（对齐 _on_project_selected 的
         # 流式保护写法；修复前此处直接改 self 项目，新建项目会把原 tab 的
         # 项目偷偷切走，流式输出的项目归属与工具写入全部错位）。
@@ -28649,13 +28512,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._project_label.setText(project)
         self._refresh_project_branch_style()
         self._update_branch()
-        # 同步当前项目到 tool_executor
-        if self.backend and self.backend.tool_executor:
-            self.backend.tool_executor.set_current_project(project)
+        # 同步当前项目到 tool_resources
+        if self.backend and self.backend.tool_resources:
+            self.backend.tool_resources.set_current_project(project)
         # 保存上次状态
         base_state.set("current_project", project)
         # 🐛 修复：切换项目时无条件同步工作目录，
-        # 否则 tool_executor.get_workdir() 残留旧项目 → PreUserMessage hook 的
+        # 否则 tool_resources.get_workdir() 残留旧项目 → PreUserMessage hook 的
         # 项目上下文显示旧项目根目录。
         # 指定了项目根目录：先预置实例缓存 + 写 DB，_sync_working_directory 直接
         # 使用该路径，不再走 _ensure_temp_workdir 创建默认项目文件夹；
@@ -28724,8 +28587,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             win._current_project = new_name
             if backend:
                 backend.current_project = new_name
-                if backend.tool_executor:
-                    backend.tool_executor.set_current_project(new_name)
+                if backend.tool_resources:
+                    backend.tool_resources.set_current_project(new_name)
             label = getattr(win, "_project_label", None)
             if label is not None:
                 label.setText(new_name)
@@ -28803,9 +28666,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._refresh_project_branch_style()
                 self._update_branch()
                 base_state.set("current_project", default_project)
-                # 同步当前项目到 tool_executor
-                if self.backend and self.backend.tool_executor:
-                    self.backend.tool_executor.set_current_project(default_project)
+                # 同步当前项目到 tool_resources
+                if self.backend and self.backend.tool_resources:
+                    self.backend.tool_resources.set_current_project(default_project)
                 # 归档后项目卡片保持展开（用户常在卡片内连续归档/切换）：只切
                 # 项目+新建会话，不再隐藏历史卡（真切换让位仅限用户显式动作）。
                 if self._current_session_id in project_ids:
@@ -28930,8 +28793,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._refresh_project_branch_style()
             self._update_branch()
             base_state.set("current_project", default_project)
-            if self.backend and self.backend.tool_executor:
-                self.backend.tool_executor.set_current_project(default_project)
+            if self.backend and self.backend.tool_resources:
+                self.backend.tool_resources.set_current_project(default_project)
             if self._current_session_id in project_ids:
                 self._reset_after_chat_removal()
             else:
@@ -29439,8 +29302,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 清除根目录时自动创建临时工作目录兜底
             resolved_path = self._ensure_temp_workdir(self._current_project) or None
         # 同步到工具执行器
-        if self.backend and self.backend.tool_executor:
-            self.backend.tool_executor.set_workdir(resolved_path or None)
+        if self.backend and self.backend.tool_resources:
+            self.backend.tool_resources.set_workdir(resolved_path or None)
             logger.info(f"[MainWidget] Working directory synced to tool executor: {resolved_path or 'cleared'}")
         # 工作目录变更后刷新分支标签
         self._update_branch()
@@ -29591,7 +29454,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         if getattr(self, "_is_destroyed", False):
             return
-        if not self.backend or not self.backend.tool_executor:
+        if not self.backend or not self.backend.tool_resources:
             return
         project = self._current_project
         # 临时对话页：工作目录固定指向整页临时目录（不入 DB、不进实例缓存），
@@ -29628,9 +29491,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         self._last_synced_wd_key = sync_key
 
-        prev_wd = self.backend.tool_executor.get_workdir()
-        self.backend.tool_executor.set_workdir(target_wd)
-        new_wd = self.backend.tool_executor.get_workdir()
+        prev_wd = self.backend.tool_resources.get_workdir()
+        self.backend.tool_resources.set_workdir(target_wd)
+        new_wd = self.backend.tool_resources.get_workdir()
         if new_wd != prev_wd:
             self._rerender_welcome_card()
 
@@ -29756,8 +29619,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             temp_dir = os.path.abspath(str(base_paths.get_app_data_dir() / "tmp-sessions" / window_id))
             os.makedirs(temp_dir, exist_ok=True)
             self._write_temp_owner(window_id)
-            if self.backend and self.backend.tool_executor:
-                self.backend.tool_executor.set_workdir(temp_dir)
+            if self.backend and self.backend.tool_resources:
+                self.backend.tool_resources.set_workdir(temp_dir)
             return temp_dir
         except Exception as e:
             logger.warning(f"[MainWidget] 创建临时页工作目录失败: {e}")
@@ -30808,7 +30671,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
            则丢弃 worker 的过期快照，避免覆盖新状态。
 
         Args:
-            interrupted_messages: ChatWorker.get_interrupted_messages() 返回的快照。
+            interrupted_messages: 运行时.get_interrupted_messages() 返回的快照。
 
         Returns:
             True = 已应用到 session；False = 未应用（原因通常是：session 不存在、
@@ -30999,7 +30862,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _build_ui_services(self) -> Dict[str, Any]:
         """UI 插件服务门面 —— 由能力池按 LEGACY_MAP 投影渲染。
 
-        键集契约见 plugins/conversation_engine/contracts/engine_host.py（EngineHost Protocol）。
+        键集契约见 plugins/session_backend/contracts/engine_host.py（EngineHost Protocol）。
         实现唯一真相在 drifox-zero/drifox_zero/capabilities/providers/；本方法只做投影，
         不得再写服务实现（新增能力去 catalog 登记 + provider 注册）。
 

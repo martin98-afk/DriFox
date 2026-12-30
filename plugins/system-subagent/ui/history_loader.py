@@ -22,7 +22,7 @@ from drifox_zero.sdk import use
 from loguru import logger
 
 extensions_capabilities = use("service.extension_host:capabilities")
-tools_registry = use("service.tool_runtime:registry")
+tools_registry = use("service.tool_service:catalog")
 ui_window_services = use("service.qt_frontend:window_services")
 
 # subagent_para 结果里的任务 id 形态：uuid4（含历史 f"agent_xxxxxxxx" 形式）

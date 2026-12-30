@@ -10,7 +10,7 @@ from types import ModuleType
 
 from drifox_zero.capabilities import catalog
 from drifox_zero.capabilities.registry import CapabilityRegistry, _ProviderBatch
-from drifox_zero.distribution import bundled, read_system, root, surfaces
+from drifox_zero.distribution import bundled, read_system, root, runtime_contracts, surfaces
 from drifox_zero.loaders._entrypoint import call_entry, check_health, execute_entry
 from drifox_zero.loaders._source_file import read_source
 
@@ -66,7 +66,22 @@ class SystemServices:
             raise ValueError(f"非法运行时服务 {cid}")
         if (cid, self.surface) in self.batch.entries:
             raise ValueError(f"重复的运行时服务 {cid}")
-        self.batch.register(cid, lambda _: callback, surface=self.surface, owner=self.plugin)
+        declaration = bundled().get(self.plugin, {}).get("system_services", {})
+        if declaration.get("contract_only"):
+            if action not in declaration.get("implements", {}).values():
+                raise ValueError(f"{cid} 需要声明实现契约")
+
+            def bind(_host, ctx):
+                consumer = bundled().get(ctx.plugin, {})
+                if cid not in runtime_contracts(ctx.plugin, consumer):
+                    raise PermissionError(f"{ctx.plugin} 无权直连 {cid}")
+                return callback
+
+            self.batch.register(cid, bind, surface=self.surface, owner=self.plugin)
+        else:
+            self.batch.register(cid, lambda _: callback, surface=self.surface, owner=self.plugin)
+        # 只保留声明过的服务操作。注册工厂需要临时事务，不能在提交后用空宿主调用。
+        self.batch.entries[cid, self.surface].turn_action = callback
 
 
 class ServiceContractError(ValueError):
@@ -142,9 +157,21 @@ def _entry(name: str, candidate=None) -> ModuleType:
     return module
 
 
-def _prepare(module, name, surface):
+def _prepare(module, name, surface, batches=None):
     context = SystemServices(name, surface)
-    call_entry(module.register_system, context)
+    spec = bundled().get(name, {}).get("system_services", {})
+    if spec.get("contract_only"):
+        from .contributions import contribute
+
+        contribute(module, context, batches or {}, CapabilityRegistry.get_instance())
+    else:
+        call_entry(module.register_system, context)
+        if (
+            surface == "runtime"
+            and (port := spec.get("registration_port"))
+            and (port, surface) not in context.batch.entries
+        ):
+            raise ServiceContractError(surface, port)
     return context.batch
 
 
@@ -157,12 +184,14 @@ def _ensure(surface: str) -> None:
         if _READY.get(surface) is generation:
             return
         modules, updates = {}, {}
-        for name in bundled() if surface != "default" else ():
+        # 同一候选事务先装配管理插件，再把未公开的注册能力交给实现插件。
+        manifests = bundled() if surface != "default" else {}
+        for name in sorted(manifests, key=lambda p: bool(manifests[p]["system_services"].get("contract_only"))):
             if name in registry._service_disabled:
                 continue
             module = registry._service_modules.get(name) or _entry(name)
             modules[name] = module
-            updates[name, surface] = _prepare(module, name, surface)
+            updates[name, surface] = _prepare(module, name, surface, updates)
         registry.replace_services(updates, generation=generation, cleanup=cleanup)
         registry._service_modules.update(modules)
         _READY[surface] = generation
@@ -257,8 +286,8 @@ def reload_system(name: str, *, enabled: bool = True, _candidate=None, _entry_on
                     current = registry._entries.get(key)
                     if current is None:
                         turns.invalidate(entry)
-                    elif current is not entry:
-                        turns.advance(entry, current, entry.provider(None))
+                    elif current is not entry and entry.turn_action is not None:
+                        turns.advance(entry, current, entry.turn_action)
     return True
 
 

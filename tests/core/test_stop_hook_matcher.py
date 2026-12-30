@@ -11,7 +11,7 @@
 
 import pytest
 
-from plugins.conversation_engine.core.hooks.hook_manager import HookMatchRule
+from plugins.hook_dispatch.core.hooks.hook_manager import HookMatchRule
 
 
 def _ctx(event: str, reason: str = "", is_team_member: bool = False) -> dict:

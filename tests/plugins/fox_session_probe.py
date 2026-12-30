@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from threading import Event
 
-from plugins.conversation_engine.contracts.agent_runtime import RuntimeServices
+from plugins.runtime_service.contracts.agent_runtime import RuntimeServices
 
 
 def make_turn(sid="private-session", *, task="", infer=None, temporary=False):

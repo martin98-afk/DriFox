@@ -60,7 +60,7 @@ def test_omissions_follow_original_depth_first_order():
 
 
 def test_persisted_bytes_and_multibyte_preview(tmp_path):
-    from plugins.tool_runtime.execution.tool_result_persister import PREVIEW_BYTES, ToolResultPersister
+    from plugins.tool_backend.execution.tool_result_persister import PREVIEW_BYTES, ToolResultPersister
 
     store = ToolResultPersister("history", app_data_root=tmp_path)
     msg = {"tool_call_id": "read-1", "name": "read"}
@@ -83,7 +83,7 @@ def test_persisted_bytes_and_multibyte_preview(tmp_path):
     ids=["boundary", "next", "unicode", "surrogate", "crlf", "json"],
 )
 def test_chunked_tool_output_keeps_bytes_path_and_metadata(tmp_path, unit, count, original, monkeypatch):
-    from plugins.tool_runtime.execution.tool_result_persister import ToolResultPersister
+    from plugins.tool_backend.execution.tool_result_persister import ToolResultPersister
 
     text = ' {"payload":"' + "🦊" * count + '"}' if unit == "json" else unit * count
     store = ToolResultPersister("preview", app_data_root=tmp_path)
@@ -102,7 +102,7 @@ def test_chunked_tool_output_keeps_bytes_path_and_metadata(tmp_path, unit, count
 
 
 def test_failure_preview_matches_full_splitlines():
-    from plugins.tool_runtime.execution.tool_result_persister import _command_failure_preview
+    from plugins.tool_backend.execution.tool_result_persister import _command_failure_preview
 
     rng = random.Random(516)
     diagnostic = re.compile(

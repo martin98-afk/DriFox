@@ -55,7 +55,7 @@ def test_failure_marker_on_all_render_branches():
 
 def test_failure_marker_on_inline_render_mode(monkeypatch):
     """render_mode="inline" 的紧凑单行卡也要带标记。"""
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
     from plugins.qt_frontend.widgets.render_helpers import render_tool_block
 
     monkeypatch.setattr(ToolRegistry.get_instance(), "get_render_mode", lambda _n: "inline")

@@ -452,7 +452,7 @@ def _init_headless_backend(
                 "provider_name": cfg.get("provider_name", "openai"),
                 "模型名称": final_model,
                 "API_KEY": api_key,
-                # NOTE: chat_worker 读取的是 "API_URL" 而非 "APIBase"
+                # NOTE: 运行时 读取的是 "API_URL" 而非 "APIBase"
                 "API_URL": base_url,
                 # 窗口缺省时交由模型能力解析器决定，max_tokens 只约束输出。
                 **{key: cfg[key] for key in (

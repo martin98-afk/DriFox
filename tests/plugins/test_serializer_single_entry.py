@@ -9,9 +9,9 @@
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import message_content as mc
-from plugins.conversation_engine.contracts.message_serializer import SerializeContext, SerializeResult
-from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
+from plugins.session_backend.core.conversation import message_content as mc
+from plugins.model_backend.contracts.message_serializer import SerializeContext, SerializeResult
+from plugins.model_backend.contracts.model_adapter import ProtocolFlags
 from importlib import import_module
 OpenAIChatSerializer = import_module("plugins.system-serializers.serializers.openai").OpenAIChatSerializer
 
@@ -63,7 +63,7 @@ class TestSingleEntryEquivalence:
 class TestWorkerSingleEntry:
     @pytest.fixture()
     def fresh_serializer_registry(self, monkeypatch):
-        from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
+        from plugins.model_backend.registries.serializer_registry import SerializerRegistry
 
         reg = SerializerRegistry()
         monkeypatch.setattr(SerializerRegistry, "get_instance", staticmethod(lambda: reg))
@@ -71,7 +71,7 @@ class TestWorkerSingleEntry:
 
     @pytest.fixture()
     def fresh_adapter_registry(self, monkeypatch):
-        from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+        from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
         reg = ModelAdapterRegistry()
         monkeypatch.setattr(ModelAdapterRegistry, "get_instance", staticmethod(lambda: reg))
@@ -97,7 +97,7 @@ class TestWorkerSingleEntry:
 
         fresh_serializer_registry.register(_DemoSerializer(), source="plugin:demo")
         fresh_adapter_registry.register(_DemoAdapter(), source="plugin:demo")
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         worker = ModelExchange(
             messages=[{"role": "user", "content": "hi"}],
@@ -111,7 +111,7 @@ class TestWorkerSingleEntry:
         """使用真实 Responses 通道验证发给客户端的 input 和 instructions。"""
         from unittest.mock import MagicMock
 
-        from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+        from plugins.model_backend.registries.transport_registry import TransportRegistry
 
         flags = ProtocolFlags(serializer_id="demo", protocol="responses")
         transport = import_module("plugins.system-transports.transports.openai_responses").OpenAIResponsesTransport()
@@ -136,7 +136,7 @@ class TestWorkerSingleEntry:
 
         fresh_serializer_registry.register(_DemoSerializer(), source="plugin:demo")
         fresh_adapter_registry.register(_DemoAdapter(), source="plugin:demo")
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         worker = ModelExchange(
             messages=[{"role": "user", "content": "hi"}],
@@ -159,7 +159,7 @@ class TestWorkerSingleEntry:
         from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
 
         warmup_runtime_components()
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         worker = ModelExchange(
             messages=[{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}],

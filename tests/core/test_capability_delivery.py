@@ -7,13 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.tool_runtime.runtime.capability_delivery import DeliveryReview, action_request
-from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
-from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.tool_backend.runtime.capability_delivery import DeliveryReview, action_request
+from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
+from plugins.model_backend.registries.serializer_registry import SerializerRegistry
 from drifox_zero import sdk
-from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
-from plugins.conversation_engine.session_events import TurnEvents
+from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.session_events.session_events import TurnEvents
 from tests.core.tool_discovery_fixtures import _ssh, _worker
 from tests.core.tool_discovery_fixtures import lab as lab
 
@@ -30,7 +30,7 @@ def run(lab, monkeypatch, tmp_path, qapp):
         (ModelAdapterRegistry, "system-model-adapters.model_adapters.openai_family"),
     ):
         registry = cls()
-        import_module("plugins." + module).register(registry)
+        import_module("plugins." + module).register({"model.serializer.register": registry.register, "model.adapter.register": registry.register})
         monkeypatch.setattr(cls, "get_instance", staticmethod(lambda reg=registry: reg))
     lab.ex._workdir = str(tmp_path)
     for i in range(60):
@@ -50,7 +50,7 @@ def run(lab, monkeypatch, tmp_path, qapp):
             messages=session.get_context_messages(),
             session_messages=session.get_context_messages(),
             session_id=session.session_id,
-            tool_executor=lab.ex,
+            tool_resources=lab.ex,
             tools=prepared.tools,
             llm_config={"模型名称": "gpt-4", "context_limit": 8192},
         )
@@ -78,7 +78,6 @@ def run(lab, monkeypatch, tmp_path, qapp):
             return True, False
 
         monkeypatch.setattr(worker, "_make_api_call", model)
-        monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
         activity = []
         worker._owner.context_activity.connect(activity.append, mode="direct")
         worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")

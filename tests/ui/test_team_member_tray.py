@@ -52,7 +52,7 @@ def drawer_plugins(ui_app, loaded_team_plugins):
 
 def test_team_setting_live_registration(ui_app, qtbot, loaded_team_plugins):
     from plugins.qt_frontend.widgets.cards.settings.plugin_config_form import PluginConfigForm
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     view = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not view._initialization_in_progress, timeout=25000)
@@ -162,7 +162,7 @@ def test_first_use_completion_and_model_panels(ui_app, qtbot, monkeypatch, tmp_p
 
 @pytest.fixture
 def team_manager(ui_app, tmp_path, monkeypatch):
-    from plugins.tool_runtime.team.team_manager import TeamManager
+    from plugins.tool_backend.team.team_manager import TeamManager
 
     # 主窗口已分配过 ID，隔离团队数据时沿用同一个编号器，避免覆盖发起会话的卡片。
     allocate = TeamManager.get_instance().generate_window_id
@@ -349,7 +349,7 @@ def test_history_member_entry_refreshes_team_titlebar_tab(ui_app, qtbot, drawer_
             except Exception:
                 pass
             try:
-                from plugins.conversation_engine.services.clients import by_scope
+                from plugins.session_backend.services.clients import by_scope
 
                 manager = by_scope(source._window_id).session_manager
                 manager.sessions = [

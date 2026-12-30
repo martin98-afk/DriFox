@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.model_backend.inference.model_exchange import ModelExchange
 
 
 def worker():
@@ -33,7 +33,7 @@ def test_deadline_is_opt_in():
 
 
 def test_stall_requires_same_result_for_each_call():
-    from plugins.conversation_engine.core.workers.tool_progress import ToolProgress
+    from plugins.runtime_bridge.execution.tool_progress import ToolProgress
 
     tracker = ToolProgress()
 
@@ -56,7 +56,7 @@ def test_stall_requires_same_result_for_each_call():
 def test_default_policy_stall_limit(monkeypatch):
     from importlib import import_module
 
-    from plugins.conversation_engine.contracts.loop_policy import LoopDecision, LoopState
+    from plugins.runtime_bridge.contracts.loop_policy import LoopDecision, LoopState
 
     policy = import_module("plugins.system-loop-policies.loop_policies.default").DefaultLoopPolicy()
     state = LoopState(repetitive_loop_detected=True, unchanged_tool_rounds=8)
@@ -78,7 +78,7 @@ def run_repeated_tools(monkeypatch, paths, *, limit=8, changing=False):
     from tests.runtime_probe import model_probe,drive
     messages=[{"role":"user","content":"check"}]
     w=model_probe(messages,messages,{"模型名称":"local-test"},[{"function":{"name":"read"}}])
-    w._loop_policy_obj = import_module("plugins.system-loop-policies.loop_policies.default").DefaultLoopPolicy()
+    w._owner._loop_policy_obj = import_module("plugins.system-loop-policies.loop_policies.default").DefaultLoopPolicy()
     executed, requests, saved, errors, answers = [], [], [], [], []
     w._owner.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)),mode="direct")
     w._owner.error_occurred.connect(errors.append,mode="direct")
@@ -157,7 +157,7 @@ def test_post_tool_hook_uses_current_request_not_stale_ui():
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.hook_dispatch.tool_hooks import ToolHooks
 
     captured = []
     hooks = SimpleNamespace(trigger_event=lambda event, **kw: captured.append(kw["context"]))
@@ -167,7 +167,7 @@ def test_post_tool_hook_uses_current_request_not_stale_ui():
         _get_context_usage_info=lambda sid: (99, 100),
     )
     for usage in [(30, 100), None]:
-        ToolExecutor._trigger_post_tool_use(
+        ToolHooks._trigger_post_tool_use(
             executor, "read", {}, session_id="s1", current_message_text="", projected_usage=usage
         )
     assert [entry["token_ratio"] for entry in captured] == [0.30, 0.99]

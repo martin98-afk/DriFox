@@ -266,7 +266,7 @@ def test_profile_choices_uses_declared_service_and_survives_reload(plugin_reload
 
 def test_subagent_editor_round_trips_external_profile(tmp_path, monkeypatch):
     from plugins.extension_host.registries.contribution_registry import ContributionRegistry
-    from plugins.conversation_engine.registries.subagent_executor_registry import SubAgentExecutorRegistry
+    from plugins.runtime_bridge.registries.subagent_executor_registry import SubAgentExecutorRegistry
 
     page = _load("subagent_page", "subagent_page.py")
     monkeypatch.setattr(page, "_persona_choices", lambda: {"none": "纯净助手"})

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.model_backend.inference.model_exchange import ModelExchange
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
@@ -29,7 +29,7 @@ def make_worker(session="background"):
         messages=[],
         session_messages=[],
         session_id=session,
-        tool_executor=SimpleNamespace(_backend=backend),
+        tool_resources=SimpleNamespace(_backend=backend),
         llm_config={"模型名称": "fake"},
     )
 

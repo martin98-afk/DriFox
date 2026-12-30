@@ -1,18 +1,6 @@
 """持久化历史、项目和插件数据库。"""
 
 
-def _store():
-    from ..store.session_store import SessionStore
-
-    return SessionStore.get_instance()
-
-
-def _history():
-    from ..utils.history_manager import shared_history
-
-    return shared_history()
-
-
 def get_session_storage():
     """全局存储门面：返回 StorageRegistry 活跃引擎（非 UI 消费方统一入口）。
 
@@ -41,13 +29,32 @@ def get_session_storage():
 
 
 def register_system(services):
+    from drifox_zero.loaders.registration import publish
+
+    from drifox_zero.capabilities.contributions import publish_contracts
+
+    publish_contracts(services, "storage.implementation.register")
+    publish(services)
     if services.surface == "runtime":
         from .api import register as register_api
 
         register_api(services)
-        services.provide("store", _store)
+        from ..bindings import operation
+
+        services.provide("image_utils", operation("storage.image_utils"))
+        services.provide("databases", operation("storage.databases"))
+        services.provide("history_manager", operation("storage.history_manager"))
+        services.provide("repositories", operation("storage.repositories"))
+        services.provide("session_auto_archive", operation("storage.session_auto_archive"))
+        services.provide("session_files", operation("storage.session_files"))
+        services.provide("project_transfer", operation("storage.project_transfer"))
+        services.provide("session_preview", operation("storage.session_preview"))
+        services.provide("session_records", operation("storage.session_records"))
+        services.provide("token_usage_stats", operation("storage.token_usage_stats"))
+        services.provide("store", operation("storage.store"))
+        services.provide("history", operation("storage.history"))
+
         services.provide("active", get_session_storage)
-        services.provide("history", _history)
         return
 
     if services.surface == "ui":

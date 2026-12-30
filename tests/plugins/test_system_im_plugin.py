@@ -190,7 +190,7 @@ def test_session_provider_controls_platform_services_independently_of_settings(q
         manager.rebuild_plugin_platforms.assert_called_once_with("sample", restart_if_running=True)
         ui.register_ui({"ui.slots": slots})
         assert calls == ["start"]
-        assert reload_system("conversation_engine", enabled=False)
+        assert reload_system("session_service", enabled=False)
         assert calls == ["start", "shutdown"]
         manager.remove_adapters.assert_called_once_with(["sample"], wait=True)
         assert get_platform_manager() is None
@@ -198,7 +198,7 @@ def test_session_provider_controls_platform_services_independently_of_settings(q
         assert handle.snapshot()["status"] == "waiting"
         with pytest.raises(PermissionError):
             old("test-adapter", None)
-        assert reload_system("conversation_engine")
+        assert reload_system("session_service")
         assert platforms.get("sample")
         manager.activate_platform.assert_called_once_with("sample")
         handle()

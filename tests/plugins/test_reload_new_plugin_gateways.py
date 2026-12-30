@@ -36,7 +36,7 @@ class _FakePlugin:
 
 def _build_backend():
     """最小 ChatBackend 实例（不跑 __init__ 全链）"""
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.backend import ChatBackend
 
     backend = _make_host()
     backend._agent_manager = None
@@ -64,8 +64,8 @@ def gateway_reload_spies(monkeypatch, bind_im_manager):
 
     watcher = MagicMock()
     monkeypatch.setattr(
-        "plugins.extension_host.loaders.runtime_component_loader.ensure_gateway_watcher",
-        lambda: watcher,
+        "plugins.extension_host.loaders.runtime_component_loader.ensure_runtime_watcher",
+        lambda component: watcher,
     )
     return mgr, watcher
 
@@ -91,8 +91,8 @@ def test_reload_new_plugin_dispatches_storages_and_serializers(monkeypatch):
 
     storage_watcher = MagicMock()
     serializer_watcher = MagicMock()
-    monkeypatch.setattr(rcl, "ensure_storage_watcher", lambda: storage_watcher)
-    monkeypatch.setattr(rcl, "ensure_serializer_watcher", lambda: serializer_watcher)
+    watchers = {"storages": storage_watcher, "serializers": serializer_watcher}
+    monkeypatch.setattr(rcl, "ensure_runtime_watcher", watchers.__getitem__)
     _install_pm(monkeypatch, {"storages": True, "serializers": True}, "runtime-demo")
     backend = _build_backend()
 

@@ -286,7 +286,7 @@ def test_context_invalid_line_no(lq, fake_logs):
 def test_triage_detects_error_and_loop(lq):
     """triage 必须命中 ERROR 行 + 工具调用循环（独立构造数据）。"""
     log_dir = lq._logs_dir()
-    lines = ["2026-08-28 10:00:00 | INFO | core.x | [ToolExecutor] Executing tool: evolution_journal"] * 10 + [
+    lines = ["2026-08-28 10:00:00 | INFO | core.x | [ToolResources] Executing tool: evolution_journal"] * 10 + [
         "2026-08-28 10:01:00 | ERROR | core.x | boom"
     ]
     _write_log(log_dir, "all.log", lines)
@@ -322,7 +322,7 @@ def test_impl_returns_for_each_op(lq):
     _write_log(
         log_dir,
         "all.log",
-        ["2026-08-28 10:00:00 | INFO | x | [ToolExecutor] Executing tool: demo"] * 9
+        ["2026-08-28 10:00:00 | INFO | x | [ToolResources] Executing tool: demo"] * 9
         + ["2026-08-28 10:01:00 | ERROR | x | boom"],
     )
     for op in ("list", "query", "context", "triage"):

@@ -29,6 +29,8 @@ from typing import Dict, List, Optional, Tuple
 
 from loguru import logger
 
+from drifox_zero.loaders.registration import registrations
+
 
 @dataclass(frozen=True)
 class ComponentItem:
@@ -46,21 +48,7 @@ class ComponentItem:
 # 细项来源分类：同一类目录结构共用一套枚举策略
 _MD_SUBDIRS = frozenset({"commands", "agents", "skills", "themes"})
 _YAML_SUBDIRS = frozenset({"team_templates"})
-_PY_SUBDIRS = frozenset(
-    {
-        "providers",
-        "model_adapters",
-        "loop_policies",
-        "hook_policies",
-        "storages",
-        "serializers",
-        "gateways",
-        "engines",
-        "agent_runtimes",
-        "context_tiers",
-        "budget_resolvers",
-    }
-)
+_PY_SUBDIRS = frozenset(registrations()) - {"tools"}
 # 整体开关、不支持细分的组件（ui 是插件的一个 __init__ 入口，内部槽位
 # 由插件自己 register_* 决定，切分没有稳定 id）
 _ATOMIC_COMPONENTS = frozenset({"ui"})

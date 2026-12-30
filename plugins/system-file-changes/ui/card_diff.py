@@ -197,7 +197,7 @@ def _on_card_diff_requested(host, round_index: int, message_index: int = -1):
     )
 
     # 检查是否有 file_recorder
-    if not host.backend.tool_executor or not host.backend.file_recorder:
+    if not host.backend.tool_resources or not host.backend.file_recorder:
         logger.warning("[LLMChatter] file_recorder 未初始化")
         return
 
@@ -222,7 +222,7 @@ def _on_card_diff_requested(host, round_index: int, message_index: int = -1):
         if not all_operations:
             # 🆕 方案 A：file_recorder 按 (session_id, call_id) 精确查询匹配不到
             # （团队/subagent 场景 call_id 漂移）→ 回退到 round 范围内消息内嵌
-            # diff 字段（subagent_worker 写回的 tool 消息 / 直接工具调用消息都带 diff）。
+            # diff 字段（SubAgentExecutor 写回的 tool 消息 / 直接工具调用消息都带 diff）。
             if _show_diff_from_messages_in_round(host, session, round_index, all_call_ids):
                 return
             # 🆕 方案 C：兜底引导——不再单纯误报"没有差异"。

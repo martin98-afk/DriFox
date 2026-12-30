@@ -57,14 +57,14 @@ def test_plugin_host_imports_only_sdk_capabilities_and_settings_controls():
 
 
 def test_dynamic_summaries(qapp, monkeypatch):
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
     import importlib.util
     sandbox = ToolRegistry()
     monkeypatch.setattr(ToolRegistry, 'get_instance', lambda: sandbox)
     spec = importlib.util.spec_from_file_location('summary_test_files', PATH.parent / 'system-core/tools/file_tools.py')
     files = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(files)
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
     files.register(_PluginRegistryProxy(sandbox, 'system-core'))
     from plugins.qt_frontend.contracts.message_layout import summary_items
 
@@ -77,7 +77,7 @@ def test_dynamic_summaries(qapp, monkeypatch):
                            arguments={'path': p, 'token': 'secret'}, result='private result') for n, p in zip(names, paths)]
             return summary_items(['tool'] * len(blocks), blocks)
         mixed = items(['grep', 'read', 'read', 'list', 'read', 'glob'], ['dir', 'a', 'b', 'dir', 'c', 'dir'])
-        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_backend.toolkit.registry import ToolRegistry
         tools = ToolRegistry.get_instance()
         tools.register('dfx_test_archive', {}, cn_name='归档', source='plugin:test-summary', danger='safe')
         try:

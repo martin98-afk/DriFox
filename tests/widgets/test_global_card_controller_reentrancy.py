@@ -59,7 +59,7 @@ def _make_controller(monkeypatch, fake_llm_cls):
     container = _FakeContainer()
 
     monkeypatch.setattr("plugins.qt_frontend.widgets.cards.settings.llm_settings_card.LLMSettingsCard", fake_llm_cls)
-    monkeypatch.setattr("plugins.conversation_engine.core.hooks.hook_manager.HookManager", object)
+    monkeypatch.setattr("plugins.hook_dispatch.core.hooks.hook_manager.HookManager", object)
 
     ctrl = gcc.GlobalCardController(fake_tab, container)
     mgr = CardManager.get_instance()

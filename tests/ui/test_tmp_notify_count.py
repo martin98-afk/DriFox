@@ -142,7 +142,7 @@ def notification_sessions(ui_app, qtbot, monkeypatch):
     sb = backend.create_detached_session()
     try:
         with monkeypatch.context() as patch:
-            from plugins.conversation_engine.services.clients import by_scope
+            from plugins.session_backend.services.clients import by_scope
 
             patch.setattr(by_scope(mw._window_id).backend, "_session_engine_factory", factory)
             yield mw, sa, sb, engines
@@ -155,8 +155,8 @@ def notification_sessions(ui_app, qtbot, monkeypatch):
 
 
 def test_notification_counts(notification_sessions, qtbot, monkeypatch):
-    from plugins.conversation_engine.core.conversation import events as ev
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_events import events as ev
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     mw, sa, sb, engines = notification_sessions
     backend = mw.backend

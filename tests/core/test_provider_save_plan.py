@@ -9,7 +9,7 @@
 - 模型列表空串（显式清空）
 """
 
-from plugins.conversation_engine.core.modelmeta.provider_save_plan import (
+from plugins.model_backend.core.modelmeta.provider_save_plan import (
     FORM_KEYS,
     build_provider_save_plan,
     collect_extra_fields,

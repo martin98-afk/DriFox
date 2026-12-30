@@ -517,7 +517,7 @@ class TestScrollAndFlashRegression:
             def get_all(self, limit=100):
                 return []
 
-        import plugins.conversation_engine.core.conversation.backend as backend_mod
+        import plugins.session_backend.core.conversation.backend as backend_mod
 
         monkeypatch.setattr(backend_mod, "get_session_storage", lambda: FakeStorage())
 
@@ -593,7 +593,7 @@ class TestSessionCacheAsyncRefresh:
             def get_all(self, limit=100):
                 return []
 
-        import plugins.conversation_engine.core.conversation.backend as backend_mod
+        import plugins.session_backend.core.conversation.backend as backend_mod
 
         monkeypatch.setattr(backend_mod, "get_session_storage", lambda: FakeStorage())
 
@@ -630,7 +630,7 @@ class TestSessionCacheAsyncRefresh:
             def get_all(self, limit=100):
                 return []
 
-        import plugins.conversation_engine.core.conversation.backend as backend_mod
+        import plugins.session_backend.core.conversation.backend as backend_mod
 
         monkeypatch.setattr(backend_mod, "get_session_storage", lambda: FakeStorage())
 

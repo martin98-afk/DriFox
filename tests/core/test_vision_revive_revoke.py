@@ -19,15 +19,15 @@ import json
 
 import pytest
 
-from plugins.session_storage.utils import image_utils
-from plugins.session_storage.utils.image_utils import (
+from plugins.storage_backend.utils import image_utils
+from plugins.storage_backend.utils.image_utils import (
     _COMPRESS_CACHE,
     compress_data_uri,
     revoke_vision_blocks,
 )
 
 # persist/revive 从 session_repository 导入（persist 为私有 impl，测试同仓库可用）
-from plugins.session_storage.store.session_repository import (
+from plugins.storage_backend.store.session_repository import (
     _persist_vision_image_blocks_impl,
     revive_vision_image_refs,
 )
@@ -244,7 +244,7 @@ class TestReviveCrossCallCache:
 
     def test_second_revive_hits_cache(self, vision_env, monkeypatch):
         """同一落盘图第二次 revive 不再读盘（mtime+size 键命中）。"""
-        import plugins.session_storage.store.session_repository as repo
+        import plugins.storage_backend.store.session_repository as repo
 
         repo._REVIVE_CACHE.clear()
         try:
@@ -265,7 +265,7 @@ class TestReviveCrossCallCache:
         """落盘文件 size/mtime 变化 → 缓存键 miss，重新读盘编码。"""
         from pathlib import Path
 
-        import plugins.session_storage.store.session_repository as repo
+        import plugins.storage_backend.store.session_repository as repo
 
         repo._REVIVE_CACHE.clear()
         try:
@@ -291,7 +291,7 @@ class TestReviveCrossCallCache:
 
 class TestChatWorkerMaterialize:
     def _stub_worker(self, cache_msgs):
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         w = ModelExchange.__new__(ModelExchange)  # 测试桩先例：model_exchange.py:182
         w.session_id = SESSION_ID
@@ -324,7 +324,7 @@ class TestChatWorkerMaterialize:
 class TestSubagentSymmetry:
     def test_revoke_after_send_uses_shared_impl(self, vision_env, monkeypatch):
         """subagent._revoke_vision_after_send 走共享 revoke_vision_blocks（对称断言）。"""
-        from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+        from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
         persisted = _persist_vision_image_blocks_impl(_make_messages(1), "parent_session", str(vision_env))
         revived = revive_vision_image_refs(persisted)
@@ -345,7 +345,7 @@ class TestSubagentSymmetry:
 
     def test_collect_vision_session_ids(self):
         """继承历史的 image_ref.session_id 收集（revive 前调用）。"""
-        from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+        from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
         msgs = [
             {
@@ -385,7 +385,7 @@ class TestReviveTotalBudget:
     """发送侧跨图总量预算（413 修复）：超预算时仅保留最新图片，旧图降级占位。"""
 
     def test_budget_omits_older_images_keeps_newest(self, vision_env):
-        from plugins.session_storage.store.session_repository import SEND_IMAGE_TOTAL_BUDGET_BYTES
+        from plugins.storage_backend.store.session_repository import SEND_IMAGE_TOTAL_BUDGET_BYTES
 
         msgs = _big_ref_messages(3, payload_bytes=6000)
         persisted = _persist_vision_image_blocks_impl(json.loads(json.dumps(msgs)), SESSION_ID, str(vision_env))
@@ -415,7 +415,7 @@ class TestReviveTotalBudget:
         assert len(_data_uri_blocks(out2)) == 2
 
     def test_budget_does_not_pollute_source_cache(self, vision_env):
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         msgs = _big_ref_messages(3, payload_bytes=6000)
         persisted = _persist_vision_image_blocks_impl(json.loads(json.dumps(msgs)), SESSION_ID, str(vision_env))
@@ -439,7 +439,7 @@ class TestPayloadTooLargeHandling:
     def _status_error_413(message: str):
         import httpx
 
-        from plugins.conversation_engine.core.workers.model_exchange import _get_openai_errors
+        from plugins.model_backend.inference.model_exchange import _get_openai_errors
 
         _OE = _get_openai_errors()
         return _OE["api"](
@@ -449,7 +449,7 @@ class TestPayloadTooLargeHandling:
         )
 
     def test_shrink_payload_images_drops_old_keeps_newest(self):
-        from plugins.conversation_engine.core.workers.model_exchange import _shrink_payload_images
+        from plugins.model_backend.inference.model_exchange import _shrink_payload_images
 
         msgs = _big_ref_messages(3, payload_bytes=6000)
         dropped = _shrink_payload_images(msgs, 12000)
@@ -459,21 +459,21 @@ class TestPayloadTooLargeHandling:
         assert "图片已省略" in msgs[0]["content"][0]["text"]
 
     def test_shrink_single_image_returns_zero(self):
-        from plugins.conversation_engine.core.workers.model_exchange import _shrink_payload_images
+        from plugins.model_backend.inference.model_exchange import _shrink_payload_images
 
         msgs = _big_ref_messages(1, payload_bytes=6000)
         assert _shrink_payload_images(msgs, 1) == 0
         assert msgs[0]["content"][0]["type"] == "image_url"
 
     def test_payload_too_large_error_detection(self):
-        from plugins.conversation_engine.core.workers.model_exchange import _is_payload_too_large_error
+        from plugins.model_backend.inference.model_exchange import _is_payload_too_large_error
 
         assert _is_payload_too_large_error("413 - Request bodies must be at most 64 MiB")
         assert _is_payload_too_large_error("Error code: 413 - payload too large")
         assert not _is_payload_too_large_error("prompt is too long: 200001 tokens > 200000 maximum")
 
     def test_413_reports_request_body_too_large(self, monkeypatch):
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         class _Signal:
             def __init__(self):
@@ -493,7 +493,7 @@ class TestPayloadTooLargeHandling:
         assert msg.startswith("[请求体过大]"), msg
 
     def test_413_not_marked_unreachable(self):
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         class _E(Exception):
             status_code = 413
@@ -505,7 +505,7 @@ class TestPayloadTooLargeHandling:
 
         import httpx
 
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange, _get_openai_errors
+        from plugins.model_backend.inference.model_exchange import ModelExchange, _get_openai_errors
         from tests.core.protocol_test_helpers import FakeStreamSink
 
         sent = []
@@ -549,11 +549,11 @@ class TestPayloadTooLargeHandling:
             lambda messages, supports_vision=True, **kw: SimpleNamespace(messages=list(messages)),
         )
         monkeypatch.setattr(worker, "_get_stream_sink", lambda transport=None: FakeStreamSink(result=(False, False)))
-        monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange.time.sleep", lambda s: None)
+        monkeypatch.setattr("plugins.model_backend.inference.model_exchange.time.sleep", lambda s: None)
         return worker, sent
 
     def test_413_retries_without_old_image(self, monkeypatch):
-        monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange._RETRY_IMAGE_TOTAL_BUDGET_BYTES", 12000)
+        monkeypatch.setattr("plugins.model_backend.inference.model_exchange._RETRY_IMAGE_TOTAL_BUDGET_BYTES", 12000)
         worker, sent = self._make_worker_for_413(monkeypatch, fail_times=1)
         msgs = _big_ref_messages(2, payload_bytes=6000)
         worker._has_pending_interject = lambda: False
@@ -571,7 +571,7 @@ class TestPayloadTooLargeHandling:
         assert sent[1][0]["content"][0]["type"] == "text"
 
     def test_413_only_retries_once(self, monkeypatch):
-        monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange._RETRY_IMAGE_TOTAL_BUDGET_BYTES", 12000)
+        monkeypatch.setattr("plugins.model_backend.inference.model_exchange._RETRY_IMAGE_TOTAL_BUDGET_BYTES", 12000)
         worker, sent = self._make_worker_for_413(monkeypatch, fail_times=5)
         msgs = _big_ref_messages(2, payload_bytes=6000)
         worker._has_pending_interject = lambda: False

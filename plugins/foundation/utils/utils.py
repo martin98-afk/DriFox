@@ -797,7 +797,7 @@ class AsyncUpdateChecker(Worker):
 
 
 def resolve_path(workdir, path: str) -> Path:
-    """解析相对路径为绝对路径（从 plugins/tool_runtime/toolkit/file_tools.py 迁移，工具插件化后主程序内部使用）
+    """解析相对路径为绝对路径（从 plugins/tool_backend/toolkit/file_tools.py 迁移，工具插件化后主程序内部使用）
 
     Args:
         workdir: 工作目录（Path）

@@ -19,8 +19,8 @@ import time
 
 import pytest
 
-from plugins.session_storage.store.serde import deserialize, serialize
-from plugins.session_storage.store.session_repository import (
+from plugins.storage_backend.store.serde import deserialize, serialize
+from plugins.storage_backend.store.session_repository import (
     SessionRepository,
     _persist_vision_image_blocks_impl,
 )
@@ -51,8 +51,8 @@ def vision_env(tmp_path, monkeypatch):
 @pytest.fixture()
 def repo(tmp_path):
     """临时 SQLite 的 SessionRepository（复用 test_store_t2f 的构建范式）。"""
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     SessionStore._instance = None
     DatabaseManager._instance = None

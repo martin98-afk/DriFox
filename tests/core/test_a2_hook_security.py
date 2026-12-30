@@ -11,7 +11,7 @@
 import pytest
 from loguru import logger
 
-from plugins.conversation_engine.core.hooks.hook_manager import (
+from plugins.hook_dispatch.core.hooks.hook_manager import (
     Hook,
     HookManager,
     HookWorker,
@@ -56,7 +56,7 @@ def test_python_standard_path_rejects_os_system(tmp_path, log_capture):
 def test_external_hook_modules_can_be_allowed_without_exposing_other_plugins(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.conversation_engine import dependencies
+    from plugins.hook_dispatch import dependencies
     from tools.eol_guard import write_text_keep_eol
 
     modules = ["zero_external_hook", "plugins", "app", "drifox_zero"]
@@ -140,7 +140,7 @@ def test_command_single_line_passes(tmp_path, log_capture):
     out, ok, rc = HookWorker._run_command_sync(hook.command)
     assert ok is True and out.strip() == "hello"
     # 执行审计（插件名+事件+命令摘要）在调用侧产生
-    from plugins.conversation_engine.core.hooks.hook_manager import _audit_command
+    from plugins.hook_dispatch.core.hooks.hook_manager import _audit_command
 
     _audit_command(hook, "test-event", hook.command)
     audits = [r for r in log_capture if "[HookCommandAudit]" in r]

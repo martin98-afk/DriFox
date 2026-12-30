@@ -5,12 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.modelmeta import models_dev_sync
-from plugins.conversation_engine.core.modelmeta.model_catalog import clean_provider_lists, recent_models
-from plugins.conversation_engine.core.modelmeta.provider_save_plan import build_provider_save_plan
-from plugins.conversation_engine.core.modelmeta.selection import provider_models
-from plugins.conversation_engine.core.modelmeta.selector_data import build_selector_provider_data
-from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.model_backend.core.modelmeta import models_dev_sync
+from plugins.model_backend.core.modelmeta.model_catalog import clean_provider_lists, recent_models
+from plugins.model_backend.core.modelmeta.provider_save_plan import build_provider_save_plan
+from plugins.model_backend.core.modelmeta.selection import provider_models
+from plugins.model_backend.core.modelmeta.selector_data import build_selector_provider_data
+from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 from plugins.foundation.utils.config import ProviderListValidator
 
 

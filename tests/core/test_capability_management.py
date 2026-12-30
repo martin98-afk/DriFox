@@ -7,10 +7,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.tool_runtime.runtime import capability_management as service
-from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
-from plugins.tool_runtime.toolkit.tool_loading import project_tools
+from plugins.tool_backend.runtime import capability_management as service
+from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.tool_backend.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.tool_loading import project_tools
 
 
 @pytest.fixture
@@ -101,13 +101,13 @@ def test_only_ai_paused_tools_can_be_restored(env, monkeypatch):
 
 
 def test_prompt_hook_create_edit_disable_and_reload(env, monkeypatch):
-    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
+    from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
 
     cfg, _, pm = env
     path = pm.get_global_hooks_file()
     hm = HookManager()
     backend = SimpleNamespace(hook_manager=hm)
-    monkeypatch.setattr("plugins.conversation_engine.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,))
+    monkeypatch.setattr("plugins.session_backend.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,))
     assert invoke(env, "save", "hook", "tests", body="完成后运行测试").success
     assert invoke(env, "save", "hook", "tests", event="PostToolUse", matcher="Edit", body="检查变更").success
     hooks = json.loads(path.read_text(encoding="utf-8"))["hooks"]
@@ -147,7 +147,7 @@ def test_corrupt_config_is_never_overwritten(env):
 def test_switch_removes_registration_search_alias_and_forwarding(monkeypatch, qapp):
     from pathlib import Path
 
-    from plugins.tool_runtime.loaders import plugin_tool_loader as loader
+    from plugins.tool_backend.loaders import plugin_tool_loader as loader
     from drifox_zero.capabilities.bootstrap import ensure_registered
     from drifox_zero.capabilities.registry import CapabilityRegistry
 
@@ -241,36 +241,33 @@ def test_manual_hook_edit_on_disk_revokes_ownership(env, monkeypatch):
 def test_end_reminder_from_empty_list_to_worker_injection(env, monkeypatch):
     from pathlib import Path
 
-    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
-    from plugins.conversation_engine.core.workers import model_exchange
-    from tests.core.test_tool_executor_plugin_dispatch import _new_executor
+    from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
+    from tests.runtime_probe import runtime_port
+    from tests.core.test_tool_resources_plugin_dispatch import _new_resources
 
     path = Path(__file__).resolve().parents[2] / "plugins/capability-manager/.drifox-plugin/plugin.json"
     env[2].get_plugin.return_value = SimpleNamespace(manifest=json.loads(path.read_text(encoding="utf-8")))
     env[2].get_global_hooks_file.return_value = env[2].get_global_hooks_file().parent / "user-custom/hooks/hooks.json"
-    executor = _new_executor()
+    executor = _new_resources()
 
     hm = HookManager()
-    backend = SimpleNamespace(hook_manager=hm, tool_executor=None)
+    backend = SimpleNamespace(hook_manager=hm, tool_resources=None)
     monkeypatch.setattr(
-        "plugins.conversation_engine.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,)
+        "plugins.session_backend.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,)
     )
-    monkeypatch.setattr(model_exchange, "_check_team_member", lambda *args: False)
-    listing = json.loads(executor.execute("manage_capabilities", {"action": "list", "kind": "hook"}).content)
+    listing = json.loads(executor.bind("manage_capabilities")({"action": "list", "kind": "hook"}).content)
     assert listing["自定义钩子"] == [] and "常用技能" not in listing
     request = listing["保存示例"]
     assert request["event"] == "Stop"
-    result = executor.execute("manage_capabilities", request)
+    result = executor.bind("manage_capabilities")(request)
     assert result.success and "已保存" in result.content and "completed" in result.content
-    worker = model_exchange.ModelExchange.__new__(model_exchange.ModelExchange)
-    worker.tool_executor = SimpleNamespace(_backend=backend)
-    worker._append_to_api_cache = lambda msgs: None
-    worker._current_session_messages = []
+    worker = runtime_port([], [], {}, tool_resources=SimpleNamespace(_backend=backend))
     for reason in ("cancelled", "error", "completed"):
-        messages = []
+        worker._hook_output.clear()
         check = invoke(env, "check", "hook", request["name"], sample=reason)
         assert json.loads(check.content)["would_run"] == (reason == "completed")
-        worker._trigger_worker_hook("Stop", messages, [], extra_context={"reason": reason})
+        worker._hook("Stop", {"reason": reason})
+        messages = worker._hook_output
         assert len(messages) == int(reason == "completed")
         if messages:
             assert "写日记" in str(messages[0]["content"])

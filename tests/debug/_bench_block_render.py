@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from plugins.conversation_engine.core.conversation.message_content import content_to_markdown, ensure_content_blocks  # noqa: E402
+from plugins.session_backend.core.conversation.message_content import content_to_markdown, ensure_content_blocks# noqa: E402
 from plugins.qt_frontend.widgets.card_render_core import _render_markdown_to_html_cached_impl  # noqa: E402
 
 _raw_render = _render_markdown_to_html_cached_impl.__wrapped__
@@ -39,7 +39,7 @@ def load_long_message(min_len=600):
     真实库里绝大多数消息是单块纯文本，多块消息才是 block 管线的目标场景，
     因此优先按块数排序，同块数再比 markdown 长度。
     """
-    from plugins.session_storage.store.serde import deserialize
+    from plugins.storage_backend.store.serde import deserialize
 
     con = sqlite3.connect(f"{DB.as_uri()}?mode=ro", uri=True)
     cur = con.cursor()

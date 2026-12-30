@@ -5,8 +5,8 @@ from unittest.mock import MagicMock
 
 import queue as _queue
 
-from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
-from plugins.conversation_engine.capabilities.ui_core import _session_control
+from plugins.session_backend.core.conversation.action_queue import get_action_queue
+from plugins.session_backend.capabilities.ui_core import _session_control
 
 
 def _ui_window(wid: str):
@@ -180,7 +180,7 @@ def test_missing_backend_safe_fallback():
 def test_session_metadata_and_runtime_do_not_read_history(monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.capabilities import ui_core
+    from plugins.session_backend.capabilities import ui_core
 
     class Session:
         session_id = "a"
@@ -221,7 +221,7 @@ def test_session_metadata_and_runtime_do_not_read_history(monkeypatch):
 
 
 def test_session_interjection_requires_live_request(monkeypatch):
-    from plugins.conversation_engine.capabilities import ui_core
+    from plugins.session_backend.capabilities import ui_core
 
     w, backend = _busy_window("w", True)
     monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: w)
@@ -243,8 +243,8 @@ def test_session_interaction_without_window_or_card(monkeypatch):
     from types import SimpleNamespace
     import time
 
-    from plugins.conversation_engine import dependencies
-    from plugins.conversation_engine.capabilities import ui_core
+    from plugins.session_backend import dependencies
+    from plugins.session_backend.capabilities import ui_core
 
     policy = {"mode": "manual", "timeout_sec": 30}
     monkeypatch.setattr(dependencies, "sandbox", SimpleNamespace(read_approval_policy=lambda: policy))

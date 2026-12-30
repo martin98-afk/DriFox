@@ -28,7 +28,7 @@ def _measure(name, run):
 
 
 def test_diff_stats():
-    from plugins.conversation_engine.core.conversation.activity_feed import tool_summary
+    from plugins.session_events.activity_feed import tool_summary
     from plugins.qt_frontend.widgets.markdown_block_viewer import ToolCardWidget
 
     diff = "--- a/x\n+++ b/x\n" + "+新增文本\n-旧文本\n 上下文\n" * 10000
@@ -43,7 +43,7 @@ def test_diff_stats():
 
 
 def test_hook_turnover(monkeypatch):
-    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
+    from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
 
     manager = HookManager.__new__(HookManager)
     monkeypatch.setattr(HookManager, "_shared_restore_snapshots", {})
@@ -76,7 +76,7 @@ def test_diff_refresh(qapp, qtbot):
 
 
 def test_history_projection():
-    from plugins.conversation_engine.core.conversation.message_content import (
+    from plugins.session_backend.core.conversation.message_content import (
         get_user_round_ranges,
         truncate_messages_at,
     )

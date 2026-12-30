@@ -96,11 +96,13 @@ def test_registered_command(monkeypatch):
     monkeypatch.setattr(commands, "_notify", Mock())
     request = Mock(return_value={"status": "passed", "summary": "完成"})
     monkeypatch.setattr(service, "request", request)
-    registry = Mock()
+    slot = Mock()
+    registry = {"ui.slots": slot}
     commands.register_commands(None, registry)
-    assert registry.register_ui_command.call_args.args[0] == "selftest"
-    assert registry.register_ui_command.call_args.kwargs["owner"] == "system-core"
-    command = registry.register_ui_command.call_args.args[2]
+    assert slot.call_args.args == ("register",)
+    assert slot.call_args.kwargs["slot"] == "command"
+    assert slot.call_args.kwargs["entry_id"] == "selftest"
+    command = slot.call_args.kwargs["handler"]
     command("history")
     request.assert_called_once_with("start", "history")
     command("")
@@ -111,7 +113,7 @@ def test_registered_command(monkeypatch):
     request.assert_called_with("stop")
     monkeypatch.setenv("DRIFOX_SELFTEST_OUTPUT", "child")
     commands.register_commands(None, registry)
-    registry.register_ui_command.assert_called_once()
+    slot.assert_called_once()
     command("history")
     assert request.call_count == 4
     commands._notify.assert_called_once()

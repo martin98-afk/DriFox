@@ -164,7 +164,7 @@ _BIZ_OBJECT_NAMES = (
     "ConversationExecutor",
     "UIConversationAdapter",
     "HookManager",
-    "ToolExecutor",
+    "ToolResources",
     "AgentManager",
     "SubAgentManager",
     "HistoryManager",

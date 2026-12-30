@@ -12,13 +12,13 @@ from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtGui import QTextCursor
 from PyQt5.QtWidgets import QApplication, QDialog, QMessageBox, QWidget
 
-from plugins.conversation_engine.core.context.session_reference import reference_ids
-from plugins.conversation_engine.core.conversation import backend
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.conversation.message_content import normalize_message, to_api_message
-from plugins.conversation_engine.core.engines.ui.engine import InputPreparation
-from plugins.conversation_engine.core.hooks.hook_manager import HookManager
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.context_pipeline.core.context.session_reference import reference_ids
+from plugins.session_backend.core.conversation import backend
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.message_content import normalize_message, to_api_message
+from plugins.session_backend.core.engines.ui.engine import InputPreparation
+from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
+from plugins.model_backend.inference.model_exchange import ModelExchange
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow as Window
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry, WorkbenchTabInfo
 from plugins.qt_frontend.widgets.bottom_input_area import FileMentionObject, SendableTextEdit, SessionLink
@@ -60,7 +60,7 @@ def _send(hooks, raw, refs):
     worker = InputPreparation(
         hook_mgr=hooks, session=session, user_text=raw, content_to_store=raw, user_prompt_ctx=None,
         pre_user_ctx={"pending_session_refs": reference_ids(refs)}, post_user_ctx=None, llm_config={},
-        adapter=Mock(), current_agent=None, window_workdir=".", agent_manager=None, tool_executor=None,
+        adapter=Mock(), current_agent=None, window_workdir=".", agent_manager=None, tool_resources=None,
         tools_provider=lambda _: [], raw_input_text=raw, session_refs=refs, turn_id="turn",
     )
     worker._do_hooks_and_build()
@@ -175,8 +175,8 @@ def test_multiple_titles_restore_offsets_and_mixed_copy(qtbot, monkeypatch):
 
 
 def test_actual_hook_save_reload_and_source_removed(qtbot, hooks, records, tmp_path, monkeypatch):
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     data, storage = records
     host, edit = _editor(qtbot)
@@ -367,15 +367,16 @@ def test_interject_snapshot_updates_prewritten_turn(qapp, records, hooks):
     refs = [{"start": 0, "session_id": "a", "title": "同名"}]
     worker = ModelExchange.__new__(ModelExchange)
     worker.session_id = "owner"
-    worker.tool_executor = SimpleNamespace(_backend=SimpleNamespace(
-        hook_manager=hooks, tool_executor=SimpleNamespace(get_workdir=lambda: "."),
+    worker.tool_resources = SimpleNamespace(_backend=SimpleNamespace(
+        hook_manager=hooks, tool_resources=SimpleNamespace(get_workdir=lambda: "."),
         _build_worktree_context_dict=lambda _: {},
     ))
     worker._append_to_api_cache = Mock()
     msg = dict(role="user", content="@同名", _session_refs=refs, _turn_id="turn")
     existing = dict(msg, _interject_pending=True)
     worker._current_session_messages = [existing]
-    injected = worker._trigger_interject_user_hooks(msg)
+    from plugins.hook_dispatch.conversation_hooks import interject
+    injected = interject(msg, worker.tool_resources, worker.session_id)
     worker._append_injected_messages_transactional(injected, worker._current_session_messages)
     assert not existing.get("_interject_pending")
     assert "第一份" in existing["_session_snapshots"]["a"]

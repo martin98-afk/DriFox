@@ -65,8 +65,8 @@ class TemporaryChannel:
     """注册假实现并在退出时还原（防止污染其他测试）"""
 
     def __init__(self, transport, sink=None) -> None:
-        from plugins.conversation_engine.registries.stream_sink_registry import StreamSinkRegistry
-        from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+        from plugins.model_backend.registries.stream_sink_registry import StreamSinkRegistry
+        from plugins.model_backend.registries.transport_registry import TransportRegistry
 
         # unregister_source 只能删除测试源，同 ID 被覆盖的系统通道不会自动回来。
         with ExitStack() as temporary:

@@ -12,7 +12,7 @@
 | --- | ---: | ---: |
 | qt_frontend/widgets/card_render_core.py | 28 | 12.36 |
 | qt_frontend/main_widget.py | 6 | 24.52 |
-| conversation_engine/core/workers/chat_worker.py | 6 | 1.34 |
+| session_service/core/workers/chat_worker.py | 6 | 1.34 |
 | session_storage/store/session_repository.py | 3 | 1.65 |
 | extension_host/loaders/_code_cache.py | 4 | 1.36 |
 | qt_frontend/widgets/render_helpers.py | 3 | 1.51 |

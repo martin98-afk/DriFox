@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.conversation_engine.core.modelmeta.provider_profile import compute_provider_config_id
+from plugins.model_backend.core.modelmeta.provider_profile import compute_provider_config_id
 from plugins.foundation.utils.secret_store import decrypt_secret, encrypt_secret
 from plugins.integrations.sync.provider_vault import VAULT, ProviderVault
 from plugins.integrations.sync.repository import SyncError, encode, preferences, restore_providers, transfer
@@ -108,7 +108,7 @@ def test_another_endpoint_or_account_name_is_not_a_relogin():
 @pytest.mark.parametrize("name", ["CodeBuddy", "CodeBuddy International", "GitHub Copilot"])
 def test_login_is_preserved_before_provider_warmup(tmp_path, monkeypatch, name):
     from drifox_zero.sdk import OAuthCache
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(ProviderRegistry, "peek", lambda *_: None)

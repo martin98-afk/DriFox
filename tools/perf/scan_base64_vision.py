@@ -8,7 +8,7 @@
 
 判定方式：对每行每列的值做 `data:image` 子串检测。
 - TEXT 列直接查
-- BLOB 列按 `plugins.session_storage.store.serde` 的格式解析（`ZSTD\x01` + zstd frame /
+- BLOB 列按 `plugins.storage_backend.store.serde` 的格式解析（`ZSTD\x01` + zstd frame /
   `JSON\x01` + json / 无头旧 JSON），失败再当原始 bytes 查。
   ⚠️ 不能把整个 BLOB 直接交给 zstd 解压：serde 头是 5 字节前缀，
   直接解必然失败（旧实现因此在有图库上永远报 0）。

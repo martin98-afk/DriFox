@@ -414,7 +414,7 @@ class TestTeamRestoreLogic:
         from types import SimpleNamespace
         from unittest.mock import MagicMock
 
-        from plugins.tool_runtime.team.team_manager import set_session_team_meta
+        from plugins.tool_backend.team.team_manager import set_session_team_meta
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
@@ -463,7 +463,7 @@ class TestTeamRestoreLogic:
         win._is_streaming = False
         win.backend = MagicMock()
         win.backend.engine_state = MagicMock()
-        win.backend.tool_executor = MagicMock()
+        win.backend.tool_resources = MagicMock()
         win._cache_current_session_cards = MagicMock()
         win._batch_cards = []
         win._message_batch = []
@@ -490,7 +490,7 @@ class TestTeamRestoreLogic:
         # project 透传生效：metadata + 窗口 + backend 同步
         assert win.backend.create_session.return_value.metadata["project"] == "proj-x"
         assert win._current_project == "proj-x"
-        win.backend.tool_executor.set_current_project.assert_called_once_with("proj-x")
+        win.backend.tool_resources.set_current_project.assert_called_once_with("proj-x")
 
         # 无 project（空串）→ 回落当前项目（重置 _current_project 模拟新窗口）
         win._current_project = "旧项目"
@@ -514,7 +514,7 @@ class TestTeamRestoreLogic:
             win._session_dirty = False
             win.backend = MagicMock()
             win.backend.engine_state = MagicMock()
-            win.backend.tool_executor = MagicMock()
+            win.backend.tool_resources = MagicMock()
             win._cache_current_session_cards = MagicMock()
             win._batch_cards = []
             win._message_batch = []

@@ -9,7 +9,7 @@ import pytest
 
 from drifox_zero import Context
 from drifox_zero.capabilities.pool import _ServiceView
-from plugins.session_storage.store import message_log
+from plugins.storage_backend.store import message_log
 from tests.core.test_message_log import store  # noqa: F401
 
 pytestmark = pytest.mark.perf

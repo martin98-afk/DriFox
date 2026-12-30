@@ -120,7 +120,7 @@ def run(directory, seconds, count, output):
 
 if __name__ == "__main__":
     if sys.argv[1] == "verify":
-        from plugins.session_storage.store.session_store import SessionStore
+        from plugins.storage_backend.store.session_store import SessionStore
 
         store = SessionStore(os.environ["DRIFOX_DATA_DIR"])
         try:

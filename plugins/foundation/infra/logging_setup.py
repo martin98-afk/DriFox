@@ -21,7 +21,7 @@ from loguru import logger
 LOG_FORMAT = "{time:YYYY-MM-DD HH:mm:ss} | {level} | {message}"
 
 # 分文件路由表：(文件名, 包含的模块名前缀, 排除的模块名前缀)。
-# 排除优先于包含（例：plugins.tool_runtime.toolkit 命中 tools.log，但 plugins.tool_runtime.toolkit.mcp_tools 归 mcp.log）。
+# 排除优先于包含（例：plugins.tool_backend.toolkit 命中 tools.log，但 plugins.tool_backend.toolkit.mcp_tools 归 mcp.log）。
 # 排查场景见各条目注释；后续增删子系统只需调整本表。
 LOG_ROUTES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
     # 平台消息收发（QQ/微信/钉钉等网关）
@@ -38,24 +38,24 @@ LOG_ROUTES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
         (),
     ),
     # MCP 连接与工具调用
-    ("mcp.log", ("plugins.tool_runtime.toolkit.mcp_tools",), ()),
+    ("mcp.log", ("plugins.tool_backend.toolkit.mcp_tools",), ()),
     # 语言服务（LSP）
-    ("lsp.log", ("plugins.tool_runtime.lsp",), ()),
+    ("lsp.log", ("plugins.tool_backend.lsp",), ()),
     # 团队协作与子智能体
-    ("team.log", ("plugins.tool_runtime.team", "plugins.tool_runtime.team.team_manager", "plugins.conversation_engine.core.conversation.agent"), ()),
+    ("team.log", ("plugins.tool_backend.team", "plugins.tool_backend.team.team_manager", "plugins.session_backend.core.conversation.agent"), ()),
     # 会话/记忆/用量存储
-    ("store.log", ("plugins.session_storage.store", "plugins.foundation.infra.usage_service"), ()),
+    ("store.log", ("plugins.storage_backend.store", "plugins.foundation.infra.usage_service"), ()),
     # 工具框架与执行（mcp_tools 除外）
     (
         "tools.log",
         (
-            "plugins.tool_runtime.toolkit",
-            "plugins.tool_runtime.execution.tool_executor",
-            "plugins.tool_runtime.execution.tool_permission_controller",
-            "plugins.tool_runtime.execution.tool_result_persister",
-            "plugins.tool_runtime.execution.tool_call_parser",
+            "plugins.tool_backend.toolkit",
+            "plugins.tool_backend.execution.resources",
+            "plugins.tool_backend.execution.tool_permission_controller",
+            "plugins.tool_backend.execution.tool_result_persister",
+            "plugins.tool_backend.execution.tool_call_parser",
         ),
-        ("plugins.tool_runtime.toolkit.mcp_tools",),
+        ("plugins.tool_backend.toolkit.mcp_tools",),
     ),
     # 插件加载/热更/插件宿主/系统插件代码 + 用户插件的运行时模块
     # 后两个前缀是用户插件被 import 后的真实模块名（loader 拼的）：
@@ -93,22 +93,22 @@ LOG_ROUTES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
     (
         "llm.log",
         (
-            "plugins.conversation_engine.core.conversation.backend",
-            "plugins.conversation_engine.core.conversation.chat_session",
-            "plugins.conversation_engine.core.workers",
-            "plugins.conversation_engine.core.conversation",
-            "plugins.conversation_engine.core.engines",
-            "plugins.conversation_engine.core.context.builder",
-            "plugins.conversation_engine.core.context.usage",
-            "plugins.conversation_engine.core.hooks.hook_manager",
-            "plugins.conversation_engine.core.conversation.memory_manager",
+            "plugins.session_backend.core.conversation.backend",
+            "plugins.session_backend.core.conversation.chat_session",
+            "plugins.model_backend.inference",
+            "plugins.session_backend.core.conversation",
+            "plugins.session_backend.core.engines",
+            "plugins.context_pipeline.core.context.builder",
+            "plugins.context_pipeline.core.context.usage",
+            "plugins.hook_dispatch.core.hooks.hook_manager",
+            "plugins.session_backend.core.conversation.memory_manager",
             "plugins.foundation.infra.token_estimator",
-            "plugins.conversation_engine.core.modelmeta.models_dev_sync",
-            "plugins.conversation_engine.core.conversation.message_content",
-            "plugins.conversation_engine.core.modelmeta.model_capabilities",
-            "plugins.conversation_engine.core.modelmeta.provider_profile",
-            "plugins.conversation_engine.core.commands.builtin_commands",
-            "plugins.conversation_engine.core.commands.command_manager",
+            "plugins.model_backend.core.modelmeta.models_dev_sync",
+            "plugins.session_backend.core.conversation.message_content",
+            "plugins.model_backend.core.modelmeta.model_capabilities",
+            "plugins.model_backend.core.modelmeta.provider_profile",
+            "plugins.session_backend.core.commands.builtin_commands",
+            "plugins.session_backend.core.commands.command_manager",
         ),
         (),
     ),
@@ -118,7 +118,7 @@ LOG_ROUTES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
 def _match_prefix(name: str, prefixes: tuple[str, ...]) -> bool:
     """按路径段匹配模块名前缀：精确相等，或以 ``prefix + "."`` 开头。
 
-    避免子串误匹配（如 ``plugins.tool_runtime.runtime.gateway_service`` 不应命中 ``plugins.conversation_engine.core.gateway``）。
+    避免子串误匹配（如 ``plugins.tool_backend.runtime.gateway_service`` 不应命中 ``plugins.session_backend.core.gateway``）。
 
     例外：以 ``_`` 结尾的前缀视为字面前缀（用于插件运行时模块名，如
     ``drifox_rt_gateways_``——插件模块名用下划线拼接，点号分段匹配不到）。
@@ -163,7 +163,7 @@ def _install_stdlib_logging_bridge() -> None:
 
     做法：把 root logger 的 handler 换成转发器，逐条转投 loguru。
     - 保留 ``record.name`` 作 loguru 的 ``name`` → 命中 LOG_ROUTES 分文件路由
-      （如 ``plugins.tool_runtime.toolkit.mcp_tools`` 仍进 mcp.log）；不命中任何前缀的第三方库
+      （如 ``plugins.tool_backend.toolkit.mcp_tools`` 仍进 mcp.log）；不命中任何前缀的第三方库
       日志落 all.log，符合本模块「无遗漏」设计目标。
     - 保留原始 levelname 与调用点（filename/lineno），便于溯源。
     - ``logging`` 侧不设级别上限（level=0 / setLevel(NOTSET)），由 loguru sink
@@ -187,7 +187,7 @@ def _install_stdlib_logging_bridge() -> None:
                 if level not in ("TRACE", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
                     level = "INFO"
                 # 用 patch 显式把原 logger 名写进 loguru 记录的 name 字段：
-                # 这样 LOG_ROUTES 的前缀匹配（plugins.tool_runtime.toolkit / plugins 等）对插件与
+                # 这样 LOG_ROUTES 的前缀匹配（plugins.tool_backend.toolkit / plugins 等）对插件与
                 # 第三方库同样生效；不命中任何前缀的记录落 all.log（本模块
                 # 「无遗漏」设计目标）。若不 patch，name 会是本模块名。
                 logger.patch(lambda r: r.update(name=record.name)).opt(exception=record.exc_info).log(

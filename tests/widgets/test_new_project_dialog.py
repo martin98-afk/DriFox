@@ -231,7 +231,7 @@ class TestNewProjectEntry:
             OpenAIChatToolWindow._on_project_created_from_dialog(host, "demo", paths)
         host.backend.memory_manager.set_project_workspaces.assert_called_once_with("demo", paths)
         host._on_new_project_created.assert_called_once_with("demo", root_dir=paths[0])
-        host.backend.tool_executor.set_workdir.assert_not_called()
+        host.backend.tool_resources.set_workdir.assert_not_called()
 
     def test_edit_workspace_only_and_cancel(self):
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow

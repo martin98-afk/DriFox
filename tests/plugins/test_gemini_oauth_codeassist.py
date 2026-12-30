@@ -44,8 +44,8 @@ def adapter_module():
 
 
 def _serialize(serializer, messages):
-    from plugins.conversation_engine.contracts.message_serializer import SerializeContext
-    from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
+    from plugins.model_backend.contracts.message_serializer import SerializeContext
+    from plugins.model_backend.contracts.model_adapter import ProtocolFlags
 
     return serializer.serialize(messages, SerializeContext(supports_vision=True, flags=ProtocolFlags()))
 
@@ -284,7 +284,7 @@ def test_adapter_flags_extra_carries_project_and_transport(adapter, adapter_modu
     flags = adapter.protocol_flags({"API_KEY": "rt-abc"})
     assert flags.extra["project"] == "proj-1"
     # transport 随 flags 携带（worker 分派唯一依据），且满足 ProtocolTransport 契约
-    from plugins.conversation_engine.contracts.protocol_transport import ProtocolTransport
+    from plugins.session_backend.contracts.protocol_transport import ProtocolTransport
 
     transport = flags.extra["transport"]
     assert isinstance(transport, ProtocolTransport)
@@ -502,7 +502,7 @@ def test_callback_handler_state_mismatch_rejected():
 @pytest.fixture(scope="module")
 def registered_serializer(serializer):
     """transport.build_request 内部经 registry resolve serializer——预先注册，结束后清理"""
-    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
+    from plugins.model_backend.registries.serializer_registry import SerializerRegistry
 
     registry = SerializerRegistry.get_instance()
     registry.register(serializer)

@@ -35,16 +35,16 @@ from .importers import (
     ui_registry,
 ) = use(
     "service.foundation:settings",
-    "service.tool_runtime:capability_management",
+    "service.tool_service:capability_management",
     "service.extension_host:component_items",
     "service.qt_frontend:global_card_controller",
-    "service.conversation_engine:hook_events",
+    "service.hook_service:hook_events",
     "service.extension_host:host_service",
     "service.extension_host:mcp_sources",
     "service.extension_host:ui_catalog",
-    "service.tool_runtime:schemas",
-    "service.tool_runtime:tool_loading",
-    "service.tool_runtime:registry",
+    "service.tool_service:schemas",
+    "service.tool_service:tool_loading",
+    "service.tool_service:catalog",
     "service.qt_frontend:registry",
 )
 

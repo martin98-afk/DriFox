@@ -191,7 +191,7 @@ def test_budget_resolver_builtin_has_label_and_description():
 
 def test_template_sources_honor_component_switch(pm_memory, monkeypatch, tmp_path):
     """回归：system / user 源此前绕过 PluginManager，关掉 team_templates 仍会列出"""
-    from plugins.tool_runtime.team.template_manager import TemplateManager
+    from plugins.tool_backend.team.template_manager import TemplateManager
 
     pm, _store = pm_memory
     # 让真实的目录枚举、组件开关与归属判断都参与测试，不依赖用户的启用配置。
@@ -219,7 +219,7 @@ def test_template_sources_honor_component_switch(pm_memory, monkeypatch, tmp_pat
 
 def test_template_source_carries_plugin_name(pm_memory):
     """细项过滤靠 plugin_name 拼 key，三路来源都必须带上归属插件名"""
-    from plugins.tool_runtime.team.template_manager import TemplateManager
+    from plugins.tool_backend.team.template_manager import TemplateManager
 
     tm = TemplateManager.get_instance()
     for _d, src, plugin in tm._template_sources():

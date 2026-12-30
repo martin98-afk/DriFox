@@ -7,8 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import message_content as content
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation import message_content as content
+from plugins.session_backend.core.conversation.chat_session import ChatSession
 from plugins.foundation.infra import token_estimator as tokens
 
 

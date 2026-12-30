@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from plugins.conversation_engine.core.engines.ui.engine import _copy_tools, _tools_schema_hash
+from plugins.session_backend.core.engines.ui.engine import _copy_tools, _tools_schema_hash
 from plugins.qt_frontend.widgets.ui_helpers import build_node_preview_data, collect_tool_call_ids
 
 pytestmark = pytest.mark.perf

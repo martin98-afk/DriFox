@@ -10,7 +10,7 @@
 import httpx
 import pytest
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.model_backend.inference.model_exchange import ModelExchange
 from tests.core.protocol_test_helpers import FakeChatTransport, FakeStreamSink
 
 
@@ -85,7 +85,7 @@ def _make_worker(fake_client, monkeypatch):
         "_get_stream_sink",
         lambda transport=None: FakeStreamSink(result=(True, True)),
     )
-    monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange.time.sleep", lambda s: None)
+    monkeypatch.setattr("plugins.model_backend.inference.model_exchange.time.sleep", lambda s: None)
     return worker, fake_transport
 
 
@@ -97,7 +97,7 @@ def _patch_hook(monkeypatch, result: bool, counter: dict):
         return result
 
     monkeypatch.setattr(
-        "plugins.conversation_engine.core.modelmeta.provider_profile.resolve_auth_error_hook",
+        "plugins.model_backend.core.modelmeta.provider_profile.resolve_auth_error_hook",
         lambda llm_config: _hook,
     )
 
@@ -148,7 +148,7 @@ def test_no_hook_provider_does_not_retry(monkeypatch):
     client = _FakeClient([_make_401()])
     worker, _ = _make_worker(client, monkeypatch)
     monkeypatch.setattr(
-        "plugins.conversation_engine.core.modelmeta.provider_profile.resolve_auth_error_hook",
+        "plugins.model_backend.core.modelmeta.provider_profile.resolve_auth_error_hook",
         lambda llm_config: None,
     )
 

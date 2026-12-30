@@ -5,7 +5,7 @@ import ssl
 import pytest
 from openai import APIConnectionError
 
-from plugins.conversation_engine.core.workers.error_handler.error_classifier import FailoverReason, get_error_classifier
+from plugins.model_backend.inference.error_handler.error_classifier import FailoverReason, get_error_classifier
 
 
 def _classify(cause, **kwargs):

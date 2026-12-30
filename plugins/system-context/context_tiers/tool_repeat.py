@@ -77,4 +77,4 @@ class RepeatTier:
 
 
 def register(registry):
-    registry.register(RepeatTier())
+    registry["context.tier.register"](RepeatTier())

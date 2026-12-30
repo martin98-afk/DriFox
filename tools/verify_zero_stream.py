@@ -384,7 +384,7 @@ def drive_stream(app, root):
     # 保持 Python 语法和注册函数合法，只漏掉已声明的会话命令，验证跨入口原子拒绝。
     from drifox_zero.loaders.live_source import reload_status
 
-    engine = "conversation_engine"
+    engine = "session_service"
     entry = root / "plugins" / engine / "services/__init__.py"
     original = entry.read_text(encoding="utf-8")
     incomplete = original.replace('        services.provide("session_command", _command)', "")
@@ -412,7 +412,7 @@ def drive_stream(app, root):
     yield from wait(lambda: reload_status(engine).get("error_type") == "ServiceContractError", "partial entry rejected")
     assert registry._service_modules[engine] is previous and chat._is_streaming
     assert reload_status(engine)["generation"] == generation
-    assert reload_status(engine)["symbol"] == "service.conversation_engine:session_command"
+    assert reload_status(engine)["symbol"] == "service.session_service:session_command"
     write(
         entry,
         original.replace(
@@ -425,17 +425,19 @@ def drive_stream(app, root):
     receipt = reload_status(engine)
     assert receipt["services"] and receipt["prepared"] and registry._service_modules[engine] is not previous
     assert registry._entries["session.background", "ui"] is background
-    assert registry.has("service.conversation_engine:stream_probe", "runtime")
+    assert registry.has("service.session_service:stream_probe", "runtime")
     assert chat._is_streaming and chat._current_assistant_card is card and not (data / "delivered").exists()
-    business = root / "plugins" / engine / "core/conversation/runtime_connection.py"
-    live = sys.modules["plugins.conversation_engine.core.conversation.runtime_connection"]
+    bridge = "runtime_bridge"
+    bridge_generation = reload_status(bridge).get("generation", 0)
+    business = root / "plugins" / bridge / "connection.py"
+    live = sys.modules["plugins.runtime_bridge.connection"]
     assert business in _sources
     business_body = business.read_text(encoding="utf-8")
     live.VERSION_PROOF = set()
     marker = "    def _close(self, error=\"\"):"
     assert marker in business_body
     write(business, business_body.replace(marker, marker + "\n        VERSION_PROOF.add(self.session_id)"))
-    yield from wait(lambda: reload_status(engine).get("generation", 0) > receipt["generation"], "business changed")
+    yield from wait(lambda: reload_status(bridge).get("generation", 0) > bridge_generation, "business changed")
     if frozen:
         import multiprocessing
 
@@ -445,8 +447,8 @@ def drive_stream(app, root):
     if frozen and os.getenv("DRIFOX_PROBE_MIGRATE"):
         from drifox_zero import live as managed
 
-        runtime = sys.modules["plugins.conversation_engine.core.conversation.runtime"]
-        stream_path = root / "plugins" / engine / "core/conversation/runtime.py"
+        runtime = sys.modules["plugins.session_backend.core.conversation.runtime"]
+        stream_path = root / "plugins/session_backend/core/conversation/runtime.py"
         assert stream_path in _sources
         streams = [h for h in list(managed._handles) if type(h._value) is runtime.SessionStream]
         pinned = [(h, h.invoke("snapshot")) for h in streams]

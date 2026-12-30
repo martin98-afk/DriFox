@@ -7,7 +7,7 @@ from time import perf_counter
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.chat_session import ChatSession
 from plugins.foundation.infra import token_estimator
 
 pytestmark = pytest.mark.perf
@@ -50,7 +50,7 @@ def test_release_before_worker_reuse(monkeypatch):
 def test_long_session_finish_metadata():
     from statistics import median
 
-    from plugins.conversation_engine.core.conversation import message_content as content
+    from plugins.session_backend.core.conversation import message_content as content
 
     session = ChatSession()
     messages: list[dict] = session.messages

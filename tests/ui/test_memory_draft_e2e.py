@@ -7,21 +7,21 @@ import pytest
 pytestmark = pytest.mark.ui
 
 
-def test_memory_draft_through_desktop_tool_executor(ui_app, qtbot, tmp_path):
+def test_memory_draft_through_desktop_tool_resources(ui_app, qtbot, tmp_path):
     window = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
-    from plugins.conversation_engine.services.clients import by_scope
+    from plugins.session_backend.services.clients import by_scope
 
-    workspace = window.backend.tool_executor
+    workspace = window.backend.tool_resources
     assert workspace is not None
-    executor = by_scope(workspace.scope_id).backend.tool_executor
+    executor = by_scope(workspace.scope_id).backend.tool_resources
     assert executor is not None
     session_id = window._current_session_id
     assert session_id
     executor.set_workdir(str(tmp_path))
 
     def call(tool, **args):
-        return executor.execute(tool, args, hook_context={"session_id": session_id})
+        return executor.bind(tool, context={"session_id": session_id})(args)
 
     original = call("memory_read", scope="global")
     assert original.success, original.error

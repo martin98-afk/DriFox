@@ -20,6 +20,7 @@
     "providers": true
   },
   "capabilities": [
+    "model.provider.register",
     "ui.notify",
     "service.extension_host:plugin_config_store",
     "service.foundation:configuration",

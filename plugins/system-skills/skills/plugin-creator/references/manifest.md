@@ -233,6 +233,29 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 
 | 能力 ID | 说明 | surfaces |
 |---|---|---|
+| `runtime.register` | runtime_service 在 agent_runtimes 入口提供的临时注册方法 | runtime |
+| `context.budget.register` | context_service 在 budget_resolvers 入口提供的临时注册方法 | runtime |
+| `context.tier.register` | context_service 在 context_tiers 入口提供的临时注册方法 | runtime |
+| `session.engine.register` | session_service 在 engines 入口提供的临时注册方法 | runtime |
+| `gateway.register` | integrations 在 gateways 入口提供的临时注册方法 | runtime |
+| `session.implementation.register` | session_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `runtime.implementation.register` | runtime_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `model.implementation.register` | model_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `tool.implementation.register` | tool_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `hook.implementation.register` | hook_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `context.implementation.register` | context_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `event.implementation.register` | event_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `permission.implementation.register` | permission_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `storage.implementation.register` | session_storage 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `hook.policy.register` | hook_service 在 hook_policies 入口提供的临时注册方法 | runtime |
+| `runtime.policy.register` | runtime_service 在 loop_policies 入口提供的临时注册方法 | runtime |
+| `model.adapter.register` | model_service 在 model_adapters 入口提供的临时注册方法 | runtime |
+| `model.provider.register` | model_service 在 providers 入口提供的临时注册方法 | runtime |
+| `model.serializer.register` | model_service 在 serializers 入口提供的临时注册方法 | runtime |
+| `storage.register` | session_storage 在 storages 入口提供的临时注册方法 | runtime |
+| `model.stream.register` | model_service 在 stream_sinks 入口提供的临时注册方法 | runtime |
+| `tool.provider.register` | tool_service 在 tools 入口提供的临时注册方法 | runtime |
+| `model.transport.register` | model_service 在 transports 入口提供的临时注册方法 | runtime |
 | `model.metadata` | 当前模型 provider/名称/上下文/能力元数据 | ui, tool |
 | `model.schema` | 指定 agent 视角的工具 schema | ui, tool |
 | `model.config` | **完整模型配置（含已解密明文 API key）** | ui, tool |
@@ -270,7 +293,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `project.workdir` | **写库式**切换项目工作目录（关键文档登记 + 持久化 + 根目录标记恢复）；与 `workdir.write`（会话内）互补 | ui |
 | `branch.refresh` | 失效分支检测缓存并刷新标题栏分支标签 | ui |
 | `theme.read` | 主题 id/名称/配色/字体/字号 | ui |
-| `tool.read` / `tool.execute` | 工具元信息 / 执行任意工具 | ui, tool |
+| `tool.read` | 工具元信息 | ui, tool |
 | `tool.register` / `tool.unregister` | **运行时**注册/注销插件工具（`source` 强制 `plugin:<name>`、`danger` 必填；卸载/重载时宿主按 source 兜底清理） | ui, tool |
 | `tool.inject` | 为本插件登记或移除工具 schema 过滤器，owner 应与清单名相同 | ui / tool |
 | `file.history` | 为当前文件工具提交登记可校验的修改前后版本 | tool |

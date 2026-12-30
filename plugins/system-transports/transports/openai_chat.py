@@ -2,7 +2,7 @@
 """OpenAI chat/completions 协议传输器 — 系统插件实现（id="openai_chat"）。
 
 职责边界（两层契约的第一层）：
-- 请求组装：从 chat_worker._build_api_request_kwargs 原地搬迁（extra_body / 思考参数
+- 请求组装：从 ModelExchange._build_api_request_kwargs 原地搬迁（extra_body / 思考参数
   映射 / bce 认证 / 服务商伪装头 / max_tokens 钳制），行为逐点等价
 - 请求发出：OpenAI SDK chat.completions.create（httpx 客户端由 worker 注入）
 - 响应归一：SDK chunk → StreamEvent（纯形状转换，零 worker 状态）
@@ -158,7 +158,7 @@ _CONFIG_ONLY_KEYS = {
     "capability_type",
 }
 
-# 采样参数：走 SDK 顶层参数（与 subagent_worker 行为对齐），不进 extra_body；
+# 采样参数：走 SDK 顶层参数（与 SubAgentExecutor 行为对齐），不进 extra_body；
 # o1/o3 的 chat/completions 不接受采样参数，直接丢弃（详见 supports_streaming_for）
 _SAMPLING_PARAMS = frozenset({"temperature", "top_p", "presence_penalty", "frequency_penalty"})
 
@@ -228,7 +228,7 @@ class OpenAIChatTransport:
     def build_request_kwargs(self, llm_config: Dict[str, Any], cap_max_tokens=None) -> Dict[str, Any]:
         """llm_config → (model, extra_body, top_level)。采样参数走 SDK 顶层参数。
 
-        与 chat_worker._build_api_request_kwargs 逐点等价（含思考模式三分支、
+        与 ModelExchange._build_api_request_kwargs 逐点等价（含思考模式三分支、
         bce Basic 认证、服务商伪装头合并）；`cap_max_tokens` 为 per-request 传入的
         token 上限钳制函数（签名 (model, requested) -> int），缺省不做钳制。
         """
@@ -271,6 +271,8 @@ class OpenAIChatTransport:
         max_output = llm_config.get("最大输出")
         # 空串是未填写的存量值（参数页曾以 "" 落盘），视为未设置：发出会被网关 422
         # （max_tokens 期望 u32 收到 ""）。口径与 resolve_max_output_tokens 一致。
+        if max_output in (None, ""):
+            max_output = llm_config.get("max_new_tokens")
         if max_output not in (None, ""):
             capped = cap_max_tokens(model, max_output) if callable(cap_max_tokens) else max_output
             extra_body[_max_tokens_param_key(model)] = capped
@@ -606,4 +608,4 @@ class _EventStream:
 
 def register(registry):
     """插件注册入口（transports 组件，runtime_component_loader 扫描调用）"""
-    registry.register(OpenAIChatTransport())
+    registry["model.transport.register"](OpenAIChatTransport())

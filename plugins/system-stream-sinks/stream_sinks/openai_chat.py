@@ -118,10 +118,10 @@ class OpenAIChatStreamSink:
     id = "openai_chat"
 
     def consume(self, events: Iterable[Any], ctx: "SinkContext") -> Tuple[bool, bool]:
-        """消费 StreamEvent 序列，行为等价于原 chat_worker._process_response。
+        """消费 StreamEvent 序列，行为等价于原 ModelExchange._process_response。
 
         返回 (tool_calls_found, tool_args_pending)：给 worker 决定后续工具执行流。
-        ctx 满足 plugins.conversation_engine.contracts.stream_sink.SinkContext 协议。
+        ctx 满足 plugins.model_backend.contracts.stream_sink.SinkContext 协议。
         """
         batch = _ContentBatch()
         arguments = _ToolArguments()
@@ -673,4 +673,4 @@ class OpenAIChatStreamSink:
 
 def register(registry):
     """插件注册入口（stream_sinks 组件，runtime_component_loader 扫描调用）"""
-    registry.register(OpenAIChatStreamSink())
+    registry["model.stream.register"](OpenAIChatStreamSink())

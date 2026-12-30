@@ -128,7 +128,7 @@ def test_tool_log(line):
 
 
 def test_persisted_preview(tmp_path):
-    from plugins.tool_runtime.execution.tool_result_persister import ToolResultPersister
+    from plugins.tool_backend.execution.tool_result_persister import ToolResultPersister
 
     store = ToolResultPersister("preview", app_data_root=tmp_path)
     source = "    工作日志 一二三四五六七八九十\n" * 100000

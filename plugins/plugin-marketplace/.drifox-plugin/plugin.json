@@ -29,7 +29,7 @@
         "service.extension_host:manager",
         "service.extension_host:permission_review",
         "service.extension_host:plugin_management",
-        "service.tool_runtime:process_registry"
+        "service.tool_service:process_registry"
     ],
     "components": {
         "ui": true,

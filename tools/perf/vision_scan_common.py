@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """vision 扫描/迁移共用的 blob 解析与块级统计。
 
-格式定义只在 `plugins.session_storage.store.serde` 一处：serde 写出的 BLOB 是
+格式定义只在 `plugins.storage_backend.store.serde` 一处：serde 写出的 BLOB 是
 `ZSTD\\x01` + zstd frame（或 `JSON\\x01` + json），旧数据是无头 JSON。
 **不能把整个 BLOB 直接交给 zstd 解压**——5 字节头会让解压必然失败。
 
@@ -22,7 +22,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from plugins.session_storage.store.serde import deserialize  # noqa: E402
+from plugins.storage_backend.store.serde import deserialize  # noqa: E402
 
 _ZSTD_FRAME_MAGIC = b"\x28\xb5\x2f\xfd"
 

@@ -7,7 +7,7 @@ import threading
 import pytest
 
 from drifox_zero.contracts.manifest_schema import validate_manifest
-from plugins.tool_runtime.loaders import plugin_tool_loader
+from plugins.tool_backend.loaders import plugin_tool_loader
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -127,7 +127,7 @@ def test_prepared_tool_rechecks_runtime_ownership(plugin_reload_host, monkeypatc
 
 
 def test_shared_change_refreshes_a_registered_tool(plugin_reload_host, monkeypatch):
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     pm, svc = plugin_reload_host
     root = _setup(plugin_reload_host)
@@ -231,7 +231,7 @@ def test_bundled_python_sources_are_routed_to_services(plugin_reload_host, monke
         groups, unknown = reload_events.partition(events, reload_events.PathIndex([plugin], None))
         assert not unknown
         assert set(groups[name].get("services", [])) == set(events), name
-        if name == "tool_runtime":
+        if name == "tool_backend":
             config = (2, str(folder / ".lsp.json"))
             source = (2, str(folder / "lsp/lsp_client.py"))
             groups, _ = reload_events.partition([config, source], {folder: name})

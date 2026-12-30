@@ -21,7 +21,14 @@ class ReferenceLoop:
 
 
 class ReferenceSession:
+    from fox_runtime.inference import project
+
+    project_messages = staticmethod(project)
+
     def __init__(self, config, services):
+        from fox_runtime.inference import InferencePolicy
+
+        self.inference_policy = InferencePolicy()
         from threading import Event
 
         self.config, self.services = config, services
@@ -96,8 +103,8 @@ class ReferenceSession:
             port.close(error)
 
 
-def register(registry):
-    registry.register(ReferenceLoop())
+def register(pool):
+    pool["runtime.register"](ReferenceLoop())
 
 
 def install_reference(data):

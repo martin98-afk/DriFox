@@ -7,8 +7,8 @@ from unittest.mock import Mock
 import pytest
 from PyQt5.QtCore import QObject, Qt, pyqtSignal
 
-from plugins.conversation_engine.core.engines.ui import engine as engine_module
-from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+from plugins.session_backend.core.engines.ui import engine as engine_module
+from plugins.session_backend.core.engines.ui.engine import UIEngine
 
 
 class _Signals(QObject):
@@ -25,7 +25,7 @@ def engine(monkeypatch):
     session = Mock(session_id="first", metadata={})
     manager = Mock()
     manager.get_current_session.return_value = session
-    result = UIEngine(manager, lambda: {"model": "test"}, backend=Mock(tool_executor=None))
+    result = UIEngine(manager, lambda: {"model": "test"}, backend=Mock(tool_resources=None))
     result._backend.hook_manager.trigger_event.return_value = []
     result._backend._build_worktree_context_dict.return_value = {}
     monkeypatch.setattr(result._adapter, "build_messages", lambda session, *a, **kw: [session.session_id])
@@ -118,7 +118,7 @@ def test_queued_old_worker_callbacks_do_not_reach_new_reply(engine, monkeypatch,
 def test_error_hook_keeps_originating_session_and_user_text(engine, monkeypatch):
     from tests.runtime_probe import model_probe,drive
     messages=[{"role":"user","content":"original"}]
-    model=model_probe(messages,messages,{},session_id="first",tool_executor=SimpleNamespace(_backend=engine._backend))
+    model=model_probe(messages,messages,{},session_id="first",tool_resources=SimpleNamespace(_backend=engine._backend))
     model._owner._hook_context_usage=lambda *_:(0,0)
     model._owner._should_run_hook=lambda *_:True
     def failure(*args,**kwargs):
@@ -155,13 +155,13 @@ def test_late_usage_cannot_overwrite_new_session_ring(engine):
 
 
 def test_cancelled_worker_cannot_replace_new_checkpoint(engine, monkeypatch):
-    from plugins.conversation_engine.core.conversation.executor import ConversationExecutor
+    from plugins.session_backend.core.conversation.execution import SessionExecution
 
     executor = engine.conversation_executor
     session = engine.get_current_session()
     worker = Mock()
-    monkeypatch.setattr("plugins.conversation_engine.core.conversation.runtime_connection.RuntimeConnection", lambda **kwargs: worker)
-    assert ConversationExecutor.execute(executor, [], {"model": "test"}, [])
+    monkeypatch.setattr("plugins.runtime_bridge.connection.RuntimeConnection", lambda **kwargs: worker)
+    assert SessionExecution.execute(executor, [], {"model": "test"}, [])
     deliver = worker.context_checkpoint.connect.call_args.args[0]
     deliver({"active": True})
     executor.cancel_worker()

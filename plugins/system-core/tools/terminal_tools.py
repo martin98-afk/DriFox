@@ -2,15 +2,15 @@
 """
 系统工具插件 — 前台命令执行（bash）
 
-从主程序 plugins/tool_runtime/toolkit/terminal_tools.py 整体迁移（工具插件化）：
+从主程序 plugins/tool_backend/toolkit/terminal_tools.py 整体迁移（工具插件化）：
 - TerminalTools 类（命令执行）
 - 命令安全拦截（command_safety）、进程树（process_job）为主程序共享基础设施
 - 输出压缩走同目录 _shell_compressor.py
 - 单例模式保留（跨窗口共享），workdir 由 tool_ctx 注入
 
-依赖（主程序共享基础设施，保留在 plugins/tool_runtime/toolkit/）：
-  plugins.tool_runtime.toolkit.command_safety — 命令安全分类/执行
-  plugins.tool_runtime.toolkit.process_job    — Windows Job Object 进程树
+依赖（主程序共享基础设施，保留在 plugins/tool_backend/toolkit/）：
+  plugins.tool_backend.toolkit.command_safety — 命令安全分类/执行
+  plugins.tool_backend.toolkit.process_job    — Windows Job Object 进程树
 """
 
 import os

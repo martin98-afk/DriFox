@@ -15,8 +15,8 @@ from drifox_zero.distribution import primary_surface
 from drifox_zero.loaders import service_loader
 from fox_runtime.adaptive import AdaptiveAudit
 from tests.plugins.fox_session_probe import make_turn, run_session
-from plugins.conversation_engine.core.conversation.stack_factory import ConversationStackImpl
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.session_backend.core.conversation.stack_factory import ConversationStackImpl
+from plugins.model_backend.inference.model_exchange import ModelExchange
 from plugins.foundation.utils.config import Settings
 from tests.plugins.test_fox_services import NAME, PATH, PREFIX, services as services
 
@@ -137,17 +137,16 @@ def test_market_workers(community_plugins, monkeypatch, qtbot):
 
     schema = [{"type": "function", "function": {"name": n}} for n in ("read", "question")]
     worker = auto.AutoLoopWorker()
-    worker.configure(auto.AutoLoopConfig(), model, None, schema, lambda n: "", conversation_stack=stack)
+    worker.configure(auto.AutoLoopConfig(), model, schema, lambda n: "", conversation_stack=stack)
     assert worker._configure_tools_for_phase(schema) == [schema[0]]
     task = tasks.TaskWorker()
-    from plugins.conversation_engine.core.conversation.agent import AgentManager
+    from plugins.session_backend.core.conversation.agent import AgentManager
 
     caps = {
         "model.config": model,
         "engine.stack": lambda: stack,
         "agent.read": AgentManager.get_instance(),
         "model.schema": lambda name: schema,
-        "tool.execute": lambda: None,
     }
     manifest = json.loads((community_plugins / "taskboard/.drifox-plugin/plugin.json").read_bytes())
     assert caps.keys() <= set(manifest["capabilities"])
@@ -156,7 +155,7 @@ def test_market_workers(community_plugins, monkeypatch, qtbot):
     seen = []
 
     def reply(w, messages, use_cache):
-        seen.append((w._owner.agent_runtime.id, w.runtime_isolated, w.runtime_temporary, w._hook_policy_id))
+        seen.append((w._owner.agent_runtime.id, w.runtime_isolated, w.runtime_temporary, w._owner._hook_policy_id))
         w._response_chunks.append("ok")
         w._response_content_blocks.append({"type": "text", "text": "ok"})
         return False, False

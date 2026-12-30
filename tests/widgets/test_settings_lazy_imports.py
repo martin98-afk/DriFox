@@ -2,7 +2,7 @@
 """设置首开 import 下沉回归（#31：mcp SDK / PersonalInfoPage 两链懒化）
 
 plan #29 实测：点设置同步 import 主卡 909ms，大头 = mcp_setting_card 顶部
-import plugins.tool_runtime.toolkit.mcp_tools（mcp SDK 全家桶 cum 598.9ms）+ PersonalInfoPage 链
+import plugins.tool_backend.toolkit.mcp_tools（mcp SDK 全家桶 cum 598.9ms）+ PersonalInfoPage 链
 （gateway.auth + requests ~155ms）。下沉后：
 - PersonalInfoPage：import 下沉到 _setup_content（主卡构造期才拉链）
 - mcp_setting_card 整模块下沉：MCP 页懒构造（_ensure_page_ready），进页才拉
@@ -34,7 +34,7 @@ from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSett
 
 # 快照 1：仅导入主卡，尚未构造实例
 at_import = {
-    "mcp_tools": "plugins.tool_runtime.toolkit.mcp_tools" in sys.modules,
+    "mcp_tools": "plugins.tool_backend.toolkit.mcp_tools" in sys.modules,
     "personal_info_page": "plugins.qt_frontend.widgets.cards.settings.personal_info_page" in sys.modules,
     "requests": "requests" in sys.modules,
     "gateway": any(m.startswith("plugins.integrations.gateway") for m in sys.modules),
@@ -64,7 +64,7 @@ with patch.object(Page, '_create_view'), patch.object(Page, 'load'), patch('plug
     assert panel.mcpListCard is None
     panel.payload('mcp')
 after_page = {
-    "mcp_tools": "plugins.tool_runtime.toolkit.mcp_tools" in sys.modules,
+    "mcp_tools": "plugins.tool_backend.toolkit.mcp_tools" in sys.modules,
     "mcp_list_card_built": panel.mcpListCard is not None,
     "in_list_cards": panel.mcpListCard in card._list_cards,
 }

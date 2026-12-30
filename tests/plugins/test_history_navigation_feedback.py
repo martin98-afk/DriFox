@@ -125,10 +125,14 @@ def test_history_reuses_search_rows_and_updates_click_target(qtbot, monkeypatch)
         input('乙');
         fitAll(host);
         search.input.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowDown'}));
-        const active = host.querySelector('.key-active');
         const nextButtons = Array.from(host.querySelectorAll('.pick'));
+        return nextButtons.filter(row => buttons.has(row)).length >= buttons.size - 1;
+    })()""")
+    # 标题高亮在下一绘制帧随宽度计算更新。
+    qtbot.waitUntil(lambda: js("!!host.querySelector('.key-active mark')"))
+    assert js("""(() => {
+        const active = host.querySelector('.key-active');
         const snapshot = [
-            nextButtons.filter(row => buttons.has(row)).length >= buttons.size - 1,
             host.querySelectorAll('.key-active').length, !host.querySelector('.current'),
             active.querySelector('.pick').getAttribute('aria-label'),
             active.querySelector('mark').textContent, active.querySelector('.result-detail').textContent,
@@ -136,5 +140,5 @@ def test_history_reuses_search_rows_and_updates_click_target(qtbot, monkeypatch)
         ];
         active.querySelector('.pick').click();
         return snapshot;
-    })()""") == [True, 1, True, "乙 61", "乙", "DriFox · 摘要 61", "2 / 60", True]
+    })()""") == [1, True, "乙 61", "乙", "DriFox · 摘要 61", "2 / 60", True]
     qtbot.waitUntil(lambda: requests == ["s61"])

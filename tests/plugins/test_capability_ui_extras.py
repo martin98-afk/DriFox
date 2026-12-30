@@ -285,6 +285,7 @@ def test_plugin_control_watcher_and_reload(monkeypatch):
         "resume_watcher",
         "reload",
         "unload_ui",
+        "reload_ui",
         "stop_gateways",
         "dependencies",
         "runtime",
@@ -292,7 +293,7 @@ def test_plugin_control_watcher_and_reload(monkeypatch):
     assert api["runtime"]("missing-plugin")["scopes"] == []
     graph = api["dependencies"]()
     assert graph["bindings"] == []
-    assert {"id": "session.background", "plugin": "conversation_engine", "surface": "ui"} in graph["services"]
+    assert {"id": "session.background", "plugin": "session_service", "surface": "ui"} in graph["services"]
     assert {"id": "input.read", "plugin": "qt_frontend", "surface": "ui"} in graph["services"]
     api["suppress_watcher"]()
     api["resume_watcher"]()

@@ -11,7 +11,7 @@ import sys
 import pytest
 from PyQt5.QtWidgets import QApplication
 
-from plugins.tool_runtime.toolkit.mcp_tools import MCPState
+from plugins.tool_backend.toolkit.mcp_tools import MCPState
 from plugins.qt_frontend.widgets.cards.settings import mcp_setting_card as mod
 
 

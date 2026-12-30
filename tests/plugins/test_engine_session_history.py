@@ -27,7 +27,7 @@ _current_session_messages 起点是隔离 session 的 get_context_messages()=空
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
+from plugins.session_backend.core.conversation.engine_session import EngineSessionImpl
 
 _TOTAL_ROUNDS = 10  # 含首轮
 

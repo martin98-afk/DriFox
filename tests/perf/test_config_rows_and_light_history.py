@@ -9,8 +9,8 @@ import pytest
 from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
 from plugins.qt_frontend.widgets.card_render_core import _render_inline_tail_uncached
 from plugins.qt_frontend.widgets.render.live_rows import render_rows
-from plugins.session_storage.store.session_store import SessionStore
-from plugins.session_storage.utils.db_manager import DatabaseManager
+from plugins.storage_backend.store.session_store import SessionStore
+from plugins.storage_backend.utils.db_manager import DatabaseManager
 
 pytestmark = pytest.mark.perf
 

@@ -27,7 +27,7 @@ def editor(qapp, monkeypatch):
     CommandManager.has_command / get_skill_by_name，patch 类级方法后
     两条判定路径同时被固定，无需单独 mock。
     """
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands.command_manager import CommandManager
     import plugins.foundation.utils.utils as utils_mod
 
     ed = SendableTextEdit()

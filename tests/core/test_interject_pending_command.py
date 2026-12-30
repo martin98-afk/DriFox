@@ -18,7 +18,7 @@ import queue
 from types import SimpleNamespace
 
 import plugins.qt_frontend.main_widget as mw
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.model_backend.inference.model_exchange import ModelExchange
 
 
 class _FakeHookManager:
@@ -42,7 +42,7 @@ def _make_backend(hook_mgr, session=None):
     session = session or SimpleNamespace(session_id="sess-1", is_temp=False, metadata={})
     return SimpleNamespace(
         hook_manager=hook_mgr,
-        tool_executor=SimpleNamespace(get_workdir=lambda: "/tmp/proj"),
+        tool_resources=SimpleNamespace(get_workdir=lambda: "/tmp/proj"),
         get_current_session=lambda: session,
         _build_worktree_context_dict=lambda: {"worktree_hint": "w"},
     )
@@ -52,7 +52,7 @@ def _make_worker(backend):
     worker = ModelExchange.__new__(ModelExchange)
     worker.session_id = None
     worker._current_session_messages = []
-    worker.tool_executor = SimpleNamespace(_backend=backend)
+    worker.tool_resources = SimpleNamespace(_backend=backend)
     worker.appended = []
     worker._append_to_api_cache = lambda msgs: worker.appended.extend(msgs)
     worker._emit_with_callback = lambda *a, **k: None

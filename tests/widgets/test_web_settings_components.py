@@ -500,8 +500,8 @@ def test_context_preview_keeps_distinct_tool_ids_separate():
 
 
 def test_context_stage_and_step_use_actual_pipeline_outputs(tmp_path):
-    from plugins.conversation_engine.contracts.context_policy import TierOutcome
-    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.context_pipeline.contracts.context_policy import TierOutcome
+    from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
     from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     class Step:
@@ -559,8 +559,8 @@ def test_context_stage_and_step_use_actual_pipeline_outputs(tmp_path):
 
 
 def test_custom_send_tier_is_previewed_from_its_registered_output():
-    from plugins.conversation_engine.contracts.context_policy import TierOutcome
-    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.context_pipeline.contracts.context_policy import TierOutcome
+    from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
     from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     class CustomRewriteTier:
@@ -606,7 +606,7 @@ def test_custom_send_tier_is_previewed_from_its_registered_output():
 
 
 def test_context_reorder_defers_preview_refresh_until_animation_finishes():
-    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
     from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     class Tier:

@@ -22,7 +22,7 @@ def qapp():
 
 
 def _make_worker(qapp, api_key):
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
     return ModelExchange(
         messages=[{"role": "user", "content": "hi"}],

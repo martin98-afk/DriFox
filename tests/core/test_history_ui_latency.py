@@ -4,7 +4,7 @@ from threading import Event, get_ident
 
 import pytest
 
-from plugins.session_storage.store import message_log
+from plugins.storage_backend.store import message_log
 from tests.core.test_storage_engine_fast_paths import history as history
 from tests.core.test_storage_engine_fast_paths import msg, put
 

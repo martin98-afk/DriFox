@@ -14,15 +14,15 @@ def _mk(root: Path, plugin: str, ptype: str = "user"):
 
 def test_user_plugin_strict():
     assert classify("plugins.foundation.utils.config") is False
-    assert classify("plugins.session_storage.store.session_store") is False
+    assert classify("plugins.storage_backend.store.session_store") is False
     assert classify("plugins.qt_frontend.main_widget") is False
     assert classify("drifox_zero.sdk") is True
 
 
 def test_system_plugin_cannot_import_private_implementations():
-    assert classify("plugins.session_storage.store.session_store", is_system=True) is False
-    assert classify("plugins.conversation_engine.core.conversation", is_system=True) is False
-    assert classify("plugins.conversation_engine.core.modelmeta.provider_profile", is_system=True) is False
+    assert classify("plugins.storage_backend.store.session_store", is_system=True) is False
+    assert classify("plugins.session_backend.core.conversation", is_system=True) is False
+    assert classify("plugins.model_backend.core.modelmeta.provider_profile", is_system=True) is False
     assert classify("plugins.qt_frontend.main_widget", is_system=True) is False
     assert classify("plugins.qt_frontend.main_widget.sub", is_system=True) is False
 
@@ -45,16 +45,16 @@ def test_scan_separates_system_usages(tmp_path):
     _mk(tmp_path, "sys-plug", "system")
     _mk(tmp_path, "usr-plug", "user")
     (tmp_path / "plugins" / "sys-plug" / "a.py").write_text(
-        "from plugins.session_storage.store.session_store import SessionStore\n", encoding="utf-8"
+        "from plugins.storage_backend.store.session_store import SessionStore\n", encoding="utf-8"
     )
     (tmp_path / "plugins" / "usr-plug" / "b.py").write_text(
         "from plugins.foundation.utils.config import Settings\n", encoding="utf-8"
     )
     report = scan(tmp_path)
-    assert report.violations == {"plugins.foundation.utils.config": 1, "plugins.session_storage.store.session_store": 1}
+    assert report.violations == {"plugins.foundation.utils.config": 1, "plugins.storage_backend.store.session_store": 1}
     assert report.by_plugin == {
         "usr-plug": {"plugins.foundation.utils.config": 1},
-        "sys-plug": {"plugins.session_storage.store.session_store": 1},
+        "sys-plug": {"plugins.storage_backend.store.session_store": 1},
     }
 
 

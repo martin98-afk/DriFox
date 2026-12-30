@@ -11,7 +11,7 @@
 - 主题色跟随主程序
 
 设计约束（闭包）：
-- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
+- 不导入 plugins.session_backend.core 或 plugins.qt_frontend.widgets 内部的任何模块
 """
 
 import hashlib
@@ -3143,7 +3143,7 @@ class FileTreeCard(QWidget):
         """推进「待定位路径」：逐层展开未加载的祖先目录，就绪后定位选中
 
         首次打开工作台时页面刚构建、根扫描尚未落地，树里连目标节点都还没有；
-        深层文件（``plugins/session_storage/store/x.py``）更要逐层扫描才能建出节点。所以定位
+        深层文件（``plugins/storage_backend/store/x.py``）更要逐层扫描才能建出节点。所以定位
         是异步的：这里只推进一层（请求扫描最深未加载的祖先目录），由扫描回调
         ``_on_lazy_scan_done`` 再次推进，直到 ``_reveal_in_tree`` 命中。
 

@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.tool_runtime.toolkit.tool_loading import conversation_tools, project_tools
+from plugins.tool_backend.toolkit.tool_loading import conversation_tools, project_tools
 
 
 def _schemas(*names):
@@ -61,7 +61,7 @@ def test_snapshot_never_looks_up_lazy_servers(monkeypatch):
 
 
 def test_cache_follows_registry_replacement_at_equal_version(monkeypatch):
-    import plugins.tool_runtime.toolkit as tools
+    import plugins.tool_backend.toolkit as tools
 
     monkeypatch.setattr(tools, "_ensure_plugin_tools_loaded", lambda: None)
     for key in ("_CACHE_RESULT", "_CACHE_TIMESTAMP", "_CACHE_VERSION", "_CACHE_AGENT_REF", "_CACHE_REGISTRY_REF"):
@@ -80,7 +80,7 @@ def test_cache_follows_registry_replacement_at_equal_version(monkeypatch):
 
 
 def test_cached_registry_does_not_freeze_mcp_across_sessions(monkeypatch):
-    import plugins.tool_runtime.toolkit as tools
+    import plugins.tool_backend.toolkit as tools
 
     reg = Mock()
     reg.schemas.return_value = _schemas("read")
@@ -98,7 +98,7 @@ def test_cached_registry_does_not_freeze_mcp_across_sessions(monkeypatch):
 
 
 def test_ui_snapshot_keeps_mode_until_new_session(monkeypatch):
-    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+    from plugins.session_backend.core.engines.ui.engine import UIEngine
 
     cfg = _config()
     monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: cfg)
@@ -134,7 +134,7 @@ def test_large_catalog_keeps_the_same_initial_snapshot():
 
 
 def test_budget_uses_frozen_settings_and_recovers_on_a_larger_model(monkeypatch):
-    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+    from plugins.session_backend.core.engines.ui.engine import UIEngine
     from plugins.foundation.infra.token_estimator import count_tools_tokens
 
     cfg = _config(pins=["calendar"])
@@ -160,7 +160,7 @@ def test_budget_uses_frozen_settings_and_recovers_on_a_larger_model(monkeypatch)
 
 
 def test_budget_does_not_drop_tools_if_discovery_is_unavailable():
-    from plugins.tool_runtime.toolkit.tool_loading import fit_tool_budget
+    from plugins.tool_backend.toolkit.tool_loading import fit_tool_budget
 
     schemas = _schemas("read", "tool_search", "bash")
     assert fit_tool_budget(schemas, {"context_limit": 500}, set()) == schemas

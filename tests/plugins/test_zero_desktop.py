@@ -159,7 +159,7 @@ assert [owner for owner, _ in implementations("frontend.desktop")] == ["qt_front
 assert [owner for owner, _ in implementations("desktop.runtime")] == ["extension_host"]
 assert find_missing((), set(), None) == {}
 assert "PyQt5" not in sys.modules
-assert "plugins.conversation_engine.core.conversation.backend" not in sys.modules
+assert "plugins.session_backend.core.conversation.backend" not in sys.modules
 assert "plugins.qt_frontend.main_widget" not in sys.modules
 """
     subprocess.run(
@@ -321,12 +321,12 @@ def test_qt_only_declares_scoped_desktop_queries_and_actions():
             "service.extension_host:host",
             "service.extension_host:host_service",
             "service.extension_host:plugin_config_registry",
-            "service.conversation_engine:provider_registry",
-            "service.conversation_engine:context_policy_registry",
-            "service.conversation_engine:pipeline",
-            "service.conversation_engine:transport_registry",
-            "service.conversation_engine:subagent_executor_registry",
-            "service.tool_runtime:lsp_manager",
+            "service.model_service:provider_registry",
+            "service.context_service:context_policy_registry",
+            "service.context_service:pipeline",
+            "service.model_service:transport_registry",
+            "service.runtime_service:subagent_executor_registry",
+            "service.tool_service:lsp_manager",
         }
     )
     assert {
@@ -335,12 +335,12 @@ def test_qt_only_declares_scoped_desktop_queries_and_actions():
         "service.extension_host:component_switches",
         "service.extension_host:config_schemas",
         "service.extension_host:mcp_sources",
-        "service.conversation_engine:provider_catalog",
-        "service.conversation_engine:context_editor",
-        "service.conversation_engine:transport_choices",
-        "service.conversation_engine:register_executor",
-        "service.conversation_engine:remove_executors",
-        "service.tool_runtime:lsp_settings",
+        "service.model_service:provider_catalog",
+        "service.context_service:context_editor",
+        "service.model_service:transport_choices",
+        "service.runtime_service:register_executor",
+        "service.runtime_service:remove_executors",
+        "service.tool_service:lsp_settings",
     } <= grants
 
 
@@ -384,8 +384,8 @@ def test_desktop_item_filter_uses_one_snapshot_until_next_refresh(monkeypatch):
 
 
 def test_registry_interfaces_follow_replacement_and_do_not_allow_writes(monkeypatch):
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
-    from plugins.conversation_engine.services.api import _provider_catalog
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.services.api import _provider_catalog
     from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
     from plugins.extension_host.services.api import _config_schemas
 

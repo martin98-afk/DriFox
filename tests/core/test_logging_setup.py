@@ -20,25 +20,25 @@ def test_match_prefix_submodule():
 
 def test_match_prefix_no_substring_false_positive():
     """子串不误命中：gateway_service 不是 gateway 子模块。"""
-    assert not _match_prefix("system_im_service", ("plugins.conversation_engine.core.gateway",))
+    assert not _match_prefix("system_im_service", ("plugins.session_backend.core.gateway",))
 
 
 def test_match_prefix_multiple_prefixes():
     """任一前缀命中即通过。"""
-    assert _match_prefix("plugins.tool_runtime.lsp.client", ("plugins.tool_runtime.team", "plugins.tool_runtime.lsp"))
+    assert _match_prefix("plugins.tool_backend.lsp.client", ("plugins.tool_backend.team", "plugins.tool_backend.lsp"))
 
 
 def test_route_filter_include_exclude():
-    """tools.log 命中 plugins.tool_runtime.toolkit 但排除 plugins.tool_runtime.toolkit.mcp_tools。"""
-    f = make_module_filter(("plugins.tool_runtime.toolkit",), ("plugins.tool_runtime.toolkit.mcp_tools",))
-    assert f({"name": "plugins.tool_runtime.toolkit.registry"})
-    assert not f({"name": "plugins.tool_runtime.toolkit.mcp_tools"})
+    """tools.log 命中 plugins.tool_backend.toolkit 但排除 plugins.tool_backend.toolkit.mcp_tools。"""
+    f = make_module_filter(("plugins.tool_backend.toolkit",), ("plugins.tool_backend.toolkit.mcp_tools",))
+    assert f({"name": "plugins.tool_backend.toolkit.registry"})
+    assert not f({"name": "plugins.tool_backend.toolkit.mcp_tools"})
 
 
 def test_route_filter_exclude_wins_over_include():
     """排除优先于包含：排除前缀同时出现在包含列表时仍被拒绝。"""
-    f = make_module_filter(("plugins.tool_runtime.toolkit", "plugins.tool_runtime.toolkit.mcp_tools"), ("plugins.tool_runtime.toolkit.mcp_tools",))
-    assert not f({"name": "plugins.tool_runtime.toolkit.mcp_tools"})
+    f = make_module_filter(("plugins.tool_backend.toolkit", "plugins.tool_backend.toolkit.mcp_tools"), ("plugins.tool_backend.toolkit.mcp_tools",))
+    assert not f({"name": "plugins.tool_backend.toolkit.mcp_tools"})
 
 
 def test_mcp_prefix_excluded_from_tools():
@@ -66,15 +66,15 @@ def test_routes_structure_valid():
 def test_key_modules_routed():
     """关键子系统模块均应命中对应分文件。"""
     expectations = {
-        "plugins.conversation_engine.core.conversation.backend": "llm.log",
+        "plugins.session_backend.core.conversation.backend": "llm.log",
         "system_im_core.manager": "gateway.log",
-        "plugins.tool_runtime.toolkit.mcp_tools": "mcp.log",
-        "plugins.tool_runtime.lsp.lsp_client": "lsp.log",
-        "plugins.tool_runtime.execution.tool_executor": "tools.log",
+        "plugins.tool_backend.toolkit.mcp_tools": "mcp.log",
+        "plugins.tool_backend.lsp.lsp_client": "lsp.log",
+        "plugins.tool_backend.execution.resources": "tools.log",
         "plugins.system-core.tools.terminal_tools": "plugins.log",
         "plugins.qt_frontend.main_widget": "ui.log",
-        "plugins.tool_runtime.team.team_manager": "team.log",
-        "plugins.session_storage.store.session_store": "store.log",
+        "plugins.tool_backend.team.team_manager": "team.log",
+        "plugins.storage_backend.store.session_store": "store.log",
     }
     for module_name, expected_file in expectations.items():
         routed = [

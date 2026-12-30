@@ -12,7 +12,7 @@ import pytest
 
 @pytest.fixture
 def gateway():
-    from plugins.tool_runtime.runtime.local_mcp_gateway import LocalMcpGateway
+    from plugins.tool_backend.runtime.local_mcp_gateway import LocalMcpGateway
 
     gw = LocalMcpGateway()
     gw.start()
@@ -107,7 +107,7 @@ def test_registration_skips_reverse_dns_and_retries_thread_failure(monkeypatch):
     import socket
     import threading
 
-    from plugins.tool_runtime.runtime import local_mcp_gateway as module
+    from plugins.tool_backend.runtime import local_mcp_gateway as module
 
     monkeypatch.setattr(module, "_gateway", None)
     monkeypatch.setattr(socket, "getfqdn", lambda *args: pytest.fail("回环地址无需反向 DNS"))
@@ -133,7 +133,7 @@ def test_simultaneous_first_access_publishes_only_started_gateway(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    from plugins.tool_runtime.runtime import local_mcp_gateway as module
+    from plugins.tool_backend.runtime import local_mcp_gateway as module
 
     entered, release = Event(), Event()
     starts = []

@@ -98,7 +98,7 @@ def test_template_navigation(qapp):
 
 
 def test_large_outputs(tmp_path):
-    from plugins.tool_runtime.execution.tool_result_persister import ToolResultPersister, _command_failure_preview
+    from plugins.tool_backend.execution.tool_result_persister import ToolResultPersister, _command_failure_preview
 
     norm = import_module("plugins.system-context.context_tiers.tool_normalize")
     plain = "completed 1234567\r\n" * 65000

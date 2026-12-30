@@ -45,7 +45,7 @@ def run(rounds: int, msgs_per_round: int) -> dict:
 
     app = QApplication(sys.argv)
 
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.backend import ChatBackend
 
     backend = ChatBackend(window_id="bench-sessleak")
     backend.initialize(get_model_config=make_model_config, workdir=str(tmp))

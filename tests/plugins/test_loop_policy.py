@@ -3,12 +3,12 @@
 
 import pytest
 
-from plugins.conversation_engine.contracts.loop_policy import LoopDecision, LoopState
+from plugins.runtime_bridge.contracts.loop_policy import LoopDecision, LoopState
 
 
 @pytest.fixture()
 def fresh_loop_policy(monkeypatch):
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
     from importlib import import_module
     DefaultLoopPolicy = import_module("plugins.system-loop-policies.loop_policies.default").DefaultLoopPolicy
 

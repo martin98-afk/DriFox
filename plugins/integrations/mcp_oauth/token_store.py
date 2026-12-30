@@ -34,7 +34,7 @@ class PluginMcpTokenStore(TokenStorage):
 
     def __init__(self, plugin_name: str, server_name: str):
         # 延迟导入：PluginConfigStore 位于 drifox_zero.managers，
-        # 而本模块被 plugins.tool_runtime.toolkit.mcp_tools 引用，避免顶层循环依赖。
+        # 而本模块被 plugins.tool_backend.toolkit.mcp_tools 引用，避免顶层循环依赖。
         from ..dependencies import plugin_config_store
 
         self._plugin_name = plugin_name

@@ -12,7 +12,7 @@
 
 另有一行「接口入口」：模型级协议路由（自动 / 已注册协议插件，
 Responses API 由 system-transports 插件枚举，不在 UI 层内置），
-与六键同表落盘（``LLM.ModelOverrides`` 同条目），发送链 chat_worker 单点消费。
+与六键同表落盘（``LLM.ModelOverrides`` 同条目），发送链 运行时 单点消费。
 模型参数卡不渲染该键（PARAM_SCHEMA.hide_in_card），这里是唯一编辑入口。
 
 弹窗只负责编辑与校验，落盘由调用方（模型列表编辑器）写 ``LLM.ModelOverrides``。
@@ -220,7 +220,7 @@ class ModelCapabilityEditDialog(MaskDialogBase):
         declared = self._load_declared()
 
         # 接口入口：模型级协议路由（自动 / Responses API / 已注册协议插件）。
-        # 与六键同表落盘，chat_worker._resolve_use_responses 单点消费。
+        # 与六键同表落盘，ModelExchange._resolve_use_responses 单点消费。
         _saved_protocol = self._load_protocol_entry()
         sec = layout
         self.protocol_combo = self._add_choice_row(

@@ -162,7 +162,7 @@ def test_first_activation_only_renders_filtered_list_once(qtbot, monkeypatch):
 
 
 def _model_choices(qtbot):
-    from plugins.conversation_engine.core.commands.command_manager import CommandParameter
+    from plugins.session_backend.core.commands.command_manager import CommandParameter
 
     card = CommandCard()
     qtbot.addWidget(card)
@@ -273,7 +273,7 @@ def test_command_hint_loads_only_requested_options_once(qtbot, monkeypatch):
     from typing import cast
     from unittest.mock import Mock
 
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandParameter, CommandType
+    from plugins.session_backend.core.commands.command_manager import CommandManager, CommandParameter, CommandType
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     edit, card, _ = _commands(qtbot)

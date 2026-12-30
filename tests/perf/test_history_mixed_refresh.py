@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.session_storage import dependencies
+from plugins.storage_backend import dependencies
 from tests.perf.test_history_refresh_pipeline import _pipeline
 
 

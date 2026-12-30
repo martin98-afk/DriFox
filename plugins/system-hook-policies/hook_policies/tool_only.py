@@ -30,4 +30,4 @@ class ToolOnlyHookPolicy:
 
 
 def register(registry):
-    registry.register(ToolOnlyHookPolicy())
+    registry["hook.policy.register"](ToolOnlyHookPolicy())

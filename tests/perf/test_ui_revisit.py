@@ -40,7 +40,7 @@ def test_history_middle_edit_to_visible_tail(qtbot, qapp):
 
 @pytest.mark.parametrize("per_provider", [160, 1500])
 def test_model_catalog_reselection(qtbot, per_provider):
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
     from plugins.foundation.utils.config import Settings
     from plugins.qt_frontend.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
 

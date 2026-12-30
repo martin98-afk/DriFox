@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """窗口级动作队列：入队顺序、去重、失败中止、窗口隔离"""
 
-from plugins.conversation_engine.core.conversation.action_queue import WindowActionQueue
+from plugins.session_backend.core.conversation.action_queue import WindowActionQueue
 
 
 def test_enqueue_and_drain_in_order():
@@ -113,7 +113,7 @@ def test_enqueue_rejected_while_draining():
 
 def test_submit_immediate_routes_by_window_id():
     """实时动作：多窗口各注册处理器，只有匹配 window_id 的处理器消费。"""
-    from plugins.conversation_engine.core.conversation.action_queue import (
+    from plugins.session_backend.core.conversation.action_queue import (
         register_immediate_handler,
         submit_immediate,
         unregister_immediate_handler,

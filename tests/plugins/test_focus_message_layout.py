@@ -32,8 +32,8 @@ def test_streaming_plan(focus):
 
 
 def test_live_phase_boundaries_match_reopened_history(focus, qtbot):
-    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display, to_api_message
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.session_backend.core.conversation.message_content import group_messages_for_display, to_api_message
+    from plugins.model_backend.inference.model_exchange import ModelExchange
     from plugins.qt_frontend.widgets.message_card import MessageCard
     from plugins.qt_frontend.widgets.ui_helpers import render_batch_to_assistant_card
 
@@ -74,7 +74,7 @@ def test_live_phase_boundaries_match_reopened_history(focus, qtbot):
 
 def test_legacy_history_without_phase_folds_process(focus, qtbot):
     """v0.8.0 前落库的会话没有 _output_phase：过程说明仍要折叠，最终答复保留。"""
-    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
+    from plugins.session_backend.core.conversation.message_content import group_messages_for_display
     from plugins.qt_frontend.widgets.message_card import MessageCard
     from plugins.qt_frontend.widgets.ui_helpers import render_batch_to_assistant_card
 
@@ -208,7 +208,7 @@ def test_stop_hook_live_phases_match_session_messages(qapp):
 
 
 def test_context_activity_live_replay_and_render(focus, qtbot):
-    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display, to_api_message
+    from plugins.session_backend.core.conversation.message_content import group_messages_for_display, to_api_message
     from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
     from plugins.qt_frontend.widgets.message_card import MessageCard
     from plugins.qt_frontend.widgets.render.blocks import RenderCtx

@@ -71,7 +71,7 @@ def test_meta_oauth_registered_with_hooks():
 
 
 def test_meta_oauth_grouped_as_oauth(monkeypatch):
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
     from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import _group_of
 
     plugin = _load("meta_oauth")
@@ -168,7 +168,7 @@ def test_meta_models_hook(tmp_path, monkeypatch):
 
 
 def test_meta_adapter_forces_responses_protocol():
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
     spec = importlib.util.spec_from_file_location(
         "_test_meta_adapter", _ADAPTERS_DIR / "meta_family.py"
@@ -177,7 +177,7 @@ def test_meta_adapter_forces_responses_protocol():
     spec.loader.exec_module(mod)
 
     reg = ModelAdapterRegistry()
-    mod.register(reg)
+    mod.register({"model.adapter.register": reg.register})
     for cfg in (
         {"provider_name": "Meta"},
         {"provider_name": "Meta (OAuth)"},

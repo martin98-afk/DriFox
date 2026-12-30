@@ -21,9 +21,9 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
-import plugins.session_storage.utils.history_manager as history_module
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
-from plugins.session_storage.utils.history_manager import HistoryManager
+import plugins.storage_backend.utils.history_manager as history_module
+from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.storage_backend.utils.history_manager import HistoryManager
 
 
 def _make_manager(monkeypatch, tmp_path: Path) -> HistoryManager:

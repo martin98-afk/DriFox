@@ -17,9 +17,9 @@ from pathlib import Path
 
 import pytest
 
-import plugins.conversation_engine.core.modelmeta.model_capabilities as mc
+import plugins.model_backend.core.modelmeta.model_capabilities as mc
 from plugins.foundation.constants import PARAM_SCHEMA
-from plugins.conversation_engine.core.modelmeta.model_capabilities import (
+from plugins.model_backend.core.modelmeta.model_capabilities import (
     get_model_capability_sources,
     resolve_model_capabilities,
 )
@@ -344,7 +344,7 @@ def test_openai_chat_transport_drops_declaration_keys():
 
 def test_subagent_worker_pattern_blocks_chinese():
     """subagent_worker 同款第二挡：中文键正则不匹配（与 openai_chat 同一 pattern 源）"""
-    from plugins.conversation_engine.core.workers.subagent_worker import _VALID_IDENTIFIER_PATTERN as sub_pattern
+    from plugins.runtime_bridge.execution.delegation import _VALID_IDENTIFIER_PATTERN as sub_pattern
 
     transport_pattern = _load_transport_module()._VALID_IDENTIFIER_PATTERN
 
@@ -429,7 +429,7 @@ def test_resolve_vision_declared_true_forces_visual(monkeypatch):
 
 def test_responses_branch_effort_via_declared_values(monkeypatch):
     """responses 分支：effort 经声明 values normalize（_build_responses_kwargs 同源逻辑）"""
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import normalize_reasoning_effort as norm
+    from plugins.model_backend.core.modelmeta.model_capabilities import normalize_reasoning_effort as norm
 
     monkeypatch.setattr(mc, "get_model_capabilities", _caps_stub({}))
     llm_config = {
@@ -477,7 +477,7 @@ def test_effort_values_list_element_slash_split():
     弹窗回显用 / 连接（_fmt_effort），用户原样保存会塌成单元素；
     解析层必须与 str 分支同口径拆分隔符，否则下拉/胶囊只剩一个非法档。
     """
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import _parse_declared_value
+    from plugins.model_backend.core.modelmeta.model_capabilities import _parse_declared_value
 
     assert _parse_declared_value("reasoning_effort_values", ["low/ultra/max"]) == ["low", "ultra", "max"]
     assert _parse_declared_value("reasoning_effort_values", ["low", "ultra"]) == ["low", "ultra"]

@@ -331,7 +331,7 @@ def _content_sig(messages: list, model: str = "") -> tuple:
     """内容敏感签名：消息数 + 末条消息对象身份 + 末条内容指纹（与
     usage.py:_snapshot_sig 同法）。
 
-    is 身份缓存的正确性补丁：同列表对象 in-place 累积（chat_worker 的
+    is 身份缓存的正确性补丁：同列表对象 in-place 累积（运行时 的
     current_messages 跨工具迭代 extend）时对象身份不变、内容已变，仅靠 `is`
     判定会恒命中首轮旧值 → 圆环/token_usage 全程旧值（2026-11-17 诊断证实）。
     [B4] 第三维末条 raw：原地改写（流式更新同对象同 id，len 也不变）
@@ -387,7 +387,7 @@ def _lookup_token_cache(messages: list, model: str, tools_sig: int, ratio: float
 
 
 # ========== [B4] 前缀游标增量估算（无 usage 供应商场景）==========
-# 现状（T3-C）：chat_worker 每轮 extend 后 content_sig 必 MISS → 每轮 O(全部
+# 现状（T3-C）：运行时 每轮 extend 后 content_sig 必 MISS → 每轮 O(全部
 # 消息) 重分词，已算前缀无增量复用（MiniMax 类不返 usage 的供应商每轮付出）。
 # 方案（T4f）：按「已计前缀 id 列表 + raw 累计」记游标，新请求前缀一致时仅对
 # 新增段增量分词；缩短/前缀位变化/末条被原地改写（id 不变内容变——流式更新
@@ -397,7 +397,7 @@ def _lookup_token_cache(messages: list, model: str, tools_sig: int, ratio: float
 # tools tokens 每次重算（有 P1 指纹缓存，廉价）。
 # 已知边界：非末条的原地改写检测不到（append-only 场景不存在该形态，
 # T4g 定论接受）；游标挂 estimator 内部 thread-local，对调用方透明，
-# chat_worker / subagent_worker 的全量估算调用点自动受益。
+# 运行时 / SubAgentExecutor 的全量估算调用点自动受益。
 _PREFIX_CURSOR_MAX_ENTRIES = 4  # 活跃 messages 列表数少，与 is 缓存同级
 
 

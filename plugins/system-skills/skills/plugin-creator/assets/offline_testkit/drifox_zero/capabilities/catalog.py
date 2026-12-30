@@ -96,9 +96,9 @@ def expand(ids: Iterable[str]) -> FrozenSet[str]:
         if not token:
             continue
         if token == "*":
-            out.update(CATALOG)
+            out.update(CATALOG.keys() - FLAGS.get("entry_only", set()))
         elif token.endswith(".*"):
-            out.update(in_group(token[:-2]))
+            out.update(in_group(token[:-2]) - FLAGS.get("entry_only", set()))
         else:
             out.add(token)
     return frozenset(out)

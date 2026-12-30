@@ -276,7 +276,7 @@ def test_previous_failure_does_not_survive_explicit_component_reenable(plugin_re
 
 
 def test_host_observes_already_warmed_components_without_rescanning(plugin_reload_host, monkeypatch):
-    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
     from plugins.extension_host.loaders import runtime_component_loader as runtime
 
     pm, host = plugin_reload_host

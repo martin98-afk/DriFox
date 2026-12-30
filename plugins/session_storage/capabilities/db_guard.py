@@ -74,7 +74,8 @@ class PluginDBProxy:
             return False, reason
         if self._check_access is not None:
             self._check_access()
-        from ..utils.db_manager import DatabaseManager
+        from ..bindings import operation
+        DatabaseManager = operation("storage.databases")("DatabaseManager")
 
         return DatabaseManager().execute_sql(sql, tuple(params or ()))
 
@@ -85,7 +86,8 @@ class PluginDBProxy:
             return False, reason
         if self._check_access is not None:
             self._check_access()
-        from ..utils.db_manager import DatabaseManager
+        from ..bindings import operation
+        DatabaseManager = operation("storage.databases")("DatabaseManager")
 
         return DatabaseManager().execute_sql_immediate(sql, tuple(params or ()))
 
@@ -98,7 +100,8 @@ class PluginDBProxy:
                 return False, reason
         if self._check_access is not None:
             self._check_access()
-        from ..utils.db_manager import DatabaseManager
+        from ..bindings import operation
+        DatabaseManager = operation("storage.databases")("DatabaseManager")
 
         return DatabaseManager().execute_sql_batch_immediate(normalized)
 
@@ -118,7 +121,8 @@ class PluginDBProxy:
                 return False, reason
         if self._check_access is not None:
             self._check_access()
-        from ..utils.db_manager import DatabaseManager
+        from ..bindings import operation
+        DatabaseManager = operation("storage.databases")("DatabaseManager")
 
         try:
             with DatabaseManager().atomic_write() as conn:

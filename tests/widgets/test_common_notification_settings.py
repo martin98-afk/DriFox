@@ -297,7 +297,7 @@ def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch):
 
 
 def test_visual_preference_persists_and_refreshes_open_sessions(cfg, monkeypatch):
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.backend import ChatBackend
 
     sessions = {key: SimpleNamespace(system_prompt="old", _system_prompt_agent="build") for key in ("a", "b")}
     backend = SimpleNamespace(session_manager=SimpleNamespace(sessions=sessions))
@@ -418,7 +418,7 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
     qtbot.waitUntil(
         lambda: js("""return document.querySelector('[data-key="agent_runtime"] .select').textContent""") == "Fox Runtime"
     )
-    from plugins.conversation_engine.registries import agent_runtime_registry as runtimes
+    from plugins.runtime_service.registries import agent_runtime_registry as runtimes
 
     drivers = runtimes._available()
     drivers["third"] = SimpleNamespace(id="third", label="Third")

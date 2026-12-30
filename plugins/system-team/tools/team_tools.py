@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional
 from drifox_zero.sdk import ToolResult, use
 from loguru import logger
 
-action_queue = use("service.conversation_engine:action_queue")
+action_queue = use("service.session_service:action_queue")
 
 GROUP_TEAM = "团队协作"
 

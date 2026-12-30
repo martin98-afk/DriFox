@@ -28,8 +28,8 @@ from pathlib import Path
 
 import pytest
 
-from plugins.tool_runtime.team.template_manager import TemplateManager
-from plugins.tool_runtime.team.template_schema import (
+from plugins.tool_backend.team.template_manager import TemplateManager
+from plugins.tool_backend.team.template_schema import (
     SUPPORTED_SCHEMA_VERSIONS,
     Template,
     TemplateAgent,
@@ -567,7 +567,7 @@ class TestBundledDefaultTemplate:
 
     def test_default_team_template_loads(self):
         """默认模板必须可加载，且 schema_version 在支持列表中。"""
-        from plugins.tool_runtime.team.template_manager import TemplateManager as RealTM
+        from plugins.tool_backend.team.template_manager import TemplateManager as RealTM
 
         # 用真实单例（指向项目内目录）
         RealTM._instance = None
@@ -603,7 +603,7 @@ class TestJoinTeamPreservesMailbox:
         set_active_window_ids() 同步活跃集合，已 join 窗口不会被误判为 stale。
         """
         # 重定向 TeamManager 的数据目录到 tmp_path（不污染真实 ~/.drifox/）
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
         tm_mod.TeamManager._instance = None
@@ -643,7 +643,7 @@ class TestStaleCleanupSafety:
 
     @staticmethod
     def _fresh_tm(tmp_path, monkeypatch):
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
         tm_mod.TeamManager._instance = None
@@ -887,7 +887,7 @@ class TestInjectTeamContext:
         assert hook("SessionStart", {"is_team_member": False}) == ""
 
     def test_no_template_returns_empty(self, tmp_path, monkeypatch):
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -902,7 +902,7 @@ class TestInjectTeamContext:
 
     def test_meaningless_description_not_injected(self, tmp_path, monkeypatch):
         """用户自建模板的自动生成描述（由 N 个活跃窗口保存...）不注入。"""
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -911,7 +911,7 @@ class TestInjectTeamContext:
             def get_members(self):
                 return []
 
-        import plugins.tool_runtime.team.team_manager as tm_module
+        import plugins.tool_backend.team.team_manager as tm_module
 
         # 必须用 monkeypatch：直接赋值会永久污染 TeamManager，导致同一 pytest
         # 会话中后续用例（如 main_widget smoke）拿到 _FakeTM 而报 AttributeError。
@@ -921,7 +921,7 @@ class TestInjectTeamContext:
 
     def test_injects_template_desc_only_for_member_without_role_desc(self, tmp_path, monkeypatch):
         """成员无角色描述（旧模板）时只注入模板描述，不追加角色段落。"""
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -934,7 +934,7 @@ class TestInjectTeamContext:
             def get_members(self):
                 return [{"window_id": "win_01", "agent_name": "build"}]
 
-        import plugins.tool_runtime.team.team_manager as tm_module
+        import plugins.tool_backend.team.team_manager as tm_module
 
         monkeypatch.setattr(tm_module.TeamManager, "get_instance", staticmethod(lambda: _FakeTM()))
         hook = self._load_hook()
@@ -945,7 +945,7 @@ class TestInjectTeamContext:
 
     def test_injects_template_desc_plus_own_role_desc(self, tmp_path, monkeypatch):
         """成员应收到模板描述 + 自己角色的描述（按成员各自注入）。"""
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -964,7 +964,7 @@ class TestInjectTeamContext:
                     {"window_id": "win_02", "agent_name": "build"},
                 ]
 
-        import plugins.tool_runtime.team.team_manager as tm_module
+        import plugins.tool_backend.team.team_manager as tm_module
 
         monkeypatch.setattr(tm_module.TeamManager, "get_instance", staticmethod(lambda: _FakeTM()))
         hook = self._load_hook()
@@ -983,7 +983,7 @@ class TestInjectTeamContext:
 
     def test_member_not_found_returns_empty(self, tmp_path, monkeypatch):
         """window_id 在成员列表中找不到时（不应发生）返回空，不崩溃。"""
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -992,7 +992,7 @@ class TestInjectTeamContext:
             def get_members(self):
                 return [{"window_id": "win_01", "agent_name": "build"}]
 
-        import plugins.tool_runtime.team.team_manager as tm_module
+        import plugins.tool_backend.team.team_manager as tm_module
 
         monkeypatch.setattr(tm_module.TeamManager, "get_instance", staticmethod(lambda: _FakeTM()))
         hook = self._load_hook()
@@ -1003,7 +1003,7 @@ class TestInjectTeamContext:
 
     def test_legacy_string_agents_supported(self, monkeypatch):
         """旧模板 agents 为纯字符串列表时兼容：不崩溃、角色描述为空。"""
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -1036,7 +1036,7 @@ class TestTeamListMembersRoleDesc:
         return {"team_window_id": window_id, "team_agent_name": agent_name}
 
     def _make_tm(self, monkeypatch, template=None, members=None):
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         class _FakeTM:
             def __init__(self, template, members):
@@ -1190,10 +1190,10 @@ class TestLoadMissingDegradation:
         assert "加载中止" not in func_src, "_handle_team_load 不应再出现「加载中止」报错文案（已降级到 prompt 补全）"
 
     def test_command_need_degrade_exception_exists(self):
-        """`plugins/conversation_engine/core/commands/command_manager.py` 必须定义 `CommandNeedDegrade` 异常类。"""
+        """`plugins/session_backend/core/commands/command_manager.py` 必须定义 `CommandNeedDegrade` 异常类。"""
         import ast as _ast
 
-        src_path = Path(__file__).resolve().parent.parent.parent / "plugins" / "conversation_engine" / "core" / "commands" / "command_manager.py"
+        src_path = Path(__file__).resolve().parent.parent.parent / "plugins" / "session_backend" / "core" / "commands" / "command_manager.py"
         _tree = _ast.parse(src_path.read_text(encoding="utf-8"))
 
         found = False
@@ -1431,8 +1431,8 @@ class TestLoadMissingDegradation:
         )
 
         # 🆕 select_prompt 过滤后公共规范始终保留（与命令报错回退兜底联动）
-        from plugins.conversation_engine.core.commands.builtin_commands import _load_command_file
-        from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandType
+        from plugins.session_backend.core.commands.builtin_commands import _load_command_file
+        from plugins.session_backend.core.commands.command_manager import CommandManager, CommandType
 
         _loaded = _load_command_file(team_md_path)
         _cm = CommandManager.get_instance()
@@ -1559,7 +1559,7 @@ class TestHistorySessionRestoreRegistersTeamMember:
         """隔离 TeamManager 数据目录 + Settings 单例依赖。"""
         from types import SimpleNamespace
 
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         def _real_get_instance(cls):
             if cls._instance is None:
@@ -1701,7 +1701,7 @@ class TestTeamMailSenderRoleGuard:
     1. _join_new_window_for_template（300ms 回调）→ _on_agent_changed 有
        `not self.backend.chat_engine` 守卫，而 ChatEngine 是 400ms 延迟创建，
        回调时必然未就绪 → 提前 return → switch_agent/set_team_context 未写入正确角色；
-    2. _deferred_create_tool_executor 默认 agent = list_agents()[0]（恰为 build）；
+    2. _deferred_create_tool_resources 默认 agent = list_agents()[0]（恰为 build）；
     3. _load_agent_list 无按钮组分支用默认 _current_agent（"build"）二次覆盖。
     修复：① join 轮询补查 chat_engine；② _load_agent_list 团队窗口优先取
     _team_agent_name（AST 静态校验防回退，与文件既有风格一致）。
@@ -1716,7 +1716,7 @@ class TestTeamMailSenderRoleGuard:
         import ast
 
         backend_src = (
-            Path(__file__).resolve().parent.parent.parent / "plugins" / "conversation_engine" / "core" / "conversation" / "backend.py"
+            Path(__file__).resolve().parent.parent.parent / "plugins" / "session_backend" / "core" / "conversation" / "backend.py"
         ).read_text(encoding="utf-8")
         tree = ast.parse(backend_src)
         target = None

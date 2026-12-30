@@ -25,7 +25,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from plugins.conversation_engine.core.modelmeta.provider_profile import compute_provider_config_id
+from plugins.model_backend.core.modelmeta.provider_profile import compute_provider_config_id
 
 API_URL = "https://api.test.example"
 OLD_KEY = "sk-old"

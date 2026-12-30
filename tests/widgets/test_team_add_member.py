@@ -1034,7 +1034,7 @@ def test_follow_session_meta_model_restores_each_member_model(qapp):
     """切换成员按各自 metadata["model"] 恢复窗口模型（互不覆盖）。"""
     from unittest.mock import MagicMock
 
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     inst = _make_main_widget_instance()
     _make_builder_with_model(inst)
@@ -1082,7 +1082,7 @@ def test_clear_session_team_identity_persists_without_session_object(qapp):
 def test_leaving_team_labels_only_an_untitled_member(qapp):
     from unittest.mock import MagicMock
 
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     inst = _make_main_widget_instance()
     inst._get_team_manager = MagicMock()
@@ -1107,7 +1107,7 @@ def test_leaving_team_labels_only_an_untitled_member(qapp):
 
 def test_store_window_model_for_session_keeps_existing(qapp):
     """普通会话建立时记录窗口当前模型；已有选择不覆盖。"""
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     inst = _make_main_widget_instance()
     _make_builder_with_model(inst)

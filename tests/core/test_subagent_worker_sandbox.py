@@ -11,7 +11,7 @@
 （不能弹审批卡），无人值守下不能"等用户点允许"。沙箱关闭（默认）时零行为变化。
 
 ## 测试方式说明
-`_execute_tools` 依赖大量实例状态（tool_executor / 信号 / 事件循环），
+`_call_child_tool` 依赖大量实例状态（tool_resources / 信号 / 事件循环），
 完整构造代价高且易受环境干扰。此处采用**两层验证**：
 1. 源码级断言：确认沙箱判定块存在、位置正确、且用显式 workdir
 2. 逻辑级断言：直接验证 `sandbox_check_tool` 的 workdir 参数语义（该函数是判定真源）
@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SUBAGENT_SRC = _REPO_ROOT / "plugins" / "conversation_engine" / "core" / "workers" / "subagent_worker.py"
+_SUBAGENT_SRC = _REPO_ROOT / "plugins" / "runtime_bridge" / "execution" / "delegation.py"
 
 
 def _src() -> str:
@@ -47,7 +47,7 @@ def test_subagent_blocks_on_confirm_and_deny():
 def test_subagent_passes_explicit_workdir(monkeypatch):
     """必须显式传 workdir（消除 _current_workdir() 的全局串味）"""
     from types import SimpleNamespace
-    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, executor_sandbox_verdict
+    from plugins.tool_backend.toolkit.sandbox import SandboxConfig, executor_sandbox_verdict
 
     cfg = SandboxConfig(":memory:")
     executor = SimpleNamespace(get_workdir=lambda: None)
@@ -84,8 +84,8 @@ def test_sandbox_check_runs_before_ui_permission():
 
 def test_sandbox_check_tool_workdir_parameter_effective(tmp_path, monkeypatch):
     """显式 workdir 生效（G1 依赖此参数消除串味）"""
-    from plugins.tool_runtime.toolkit import sandbox
-    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
+    from plugins.tool_backend.toolkit import sandbox
+    from plugins.tool_backend.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
     monkeypatch.setattr(
         sandbox,
@@ -111,7 +111,7 @@ def test_sandbox_check_tool_workdir_parameter_effective(tmp_path, monkeypatch):
 
 def test_sandbox_disabled_returns_allow_so_subagent_unaffected():
     """沙箱关闭（默认）→ ALLOW → 子智能体零行为变化"""
-    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
+    from plugins.tool_backend.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
     cfg = SandboxConfig(config_path=":memory:")
     cfg.set("sandbox_enabled", False)

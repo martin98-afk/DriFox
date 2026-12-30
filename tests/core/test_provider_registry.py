@@ -8,8 +8,8 @@
 - providers 插件加载（system 46 家）
 """
 
-from plugins.conversation_engine.loaders.provider_loader import load_providers
-from plugins.conversation_engine.registries.provider_registry import (
+from plugins.model_backend.loaders.provider_loader import load_providers
+from plugins.model_backend.registries.provider_registry import (
     ProviderDef,
     ProviderRegistry,
     QuotaField,

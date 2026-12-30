@@ -5,7 +5,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from plugins.tool_runtime.loaders import plugin_tool_loader as loader
+from plugins.tool_backend.loaders import plugin_tool_loader as loader
 from plugins.extension_host.loaders import tool_preflight as prep
 from tools.eol_guard import write_text_keep_eol as write
 
@@ -468,7 +468,7 @@ def test_ui_startup_prefers_entries_and_bounds_children(tmp_path, monkeypatch):
 def test_multi_entry_gate_rechecks_settings_after_registration(plugin_reload_host, monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.tool_runtime import dependencies
+    from plugins.tool_backend import dependencies
 
     pm, _ = plugin_reload_host
     root = pm._SYSTEM_PLUGIN_DIR / "gate-tools"
@@ -477,7 +477,7 @@ def test_multi_entry_gate_rechecks_settings_after_registration(plugin_reload_hos
     write(manifest, '{"name":"gate-tools","capabilities":[],"tool_reload":"independent"}')
     (root / "tools").mkdir()
     watcher = loader.PluginToolWatcher(loader.ToolRegistry(), roots=[pm._SYSTEM_PLUGIN_DIR])
-    original = loader.call_entry
+    original = loader.contribute
     settings = SimpleNamespace(disabled_plugin_components=SimpleNamespace(value=[]))
     calls = []
 
@@ -503,7 +503,7 @@ def test_multi_entry_gate_rechecks_settings_after_registration(plugin_reload_hos
         assert watcher.reload_plugin(root.name)
         previous = watcher._registry.get("item_0")
         monkeypatch.setattr(dependencies, "base_settings", config)
-        monkeypatch.setattr(loader, "call_entry", disable_after_register)
+        monkeypatch.setattr(loader, "contribute", disable_after_register)
         write(path, path.read_text().replace("lambda: 1", "lambda: 2"))
         assert not watcher.reload_plugin(root.name, incremental=True)
         assert watcher._registry.get("item_0") is previous and previous is not None

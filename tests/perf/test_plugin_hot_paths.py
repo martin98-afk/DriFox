@@ -8,10 +8,10 @@ from time import perf_counter
 import pytest
 from PyQt5.QtCore import QEventLoop, QTimer
 
-from plugins.tool_runtime.loaders import plugin_tool_loader
-from plugins.conversation_engine.loaders import provider_loader
-from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.loaders import plugin_tool_loader
+from plugins.model_backend.loaders import provider_loader
+from plugins.model_backend.registries.provider_registry import ProviderRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -39,7 +39,7 @@ def test_hot_dispatch(plugin_reload_host, monkeypatch, component):
         watcher = provider_loader.ProviderWatcher(reg, roots=[root.parent])
         monkeypatch.setattr(provider_loader, "ensure_provider_watcher", lambda: watcher)
         code = (
-            "from plugins.conversation_engine.registries.provider_registry import ProviderDef\n"
+            "from plugins.model_backend.registries.provider_registry import ProviderDef\n"
             "def register(registry):\n"
             "    registry.register(ProviderDef(name='hot', default_model=str(VERSION)))\n"
         )

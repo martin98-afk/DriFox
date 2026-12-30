@@ -86,7 +86,14 @@ def _save(audit, journal, status):
 class FoxSession:
     """插件拥有执行任务和智能体，宿主仅提供单次推理、外部工具和交互端口。"""
 
+    from fox_runtime.inference import project
+
+    project_messages = staticmethod(project)
+
     def __init__(self, config, services):
+        from fox_runtime.inference import InferencePolicy
+
+        self.inference_policy = InferencePolicy()
         self.config = config
         self.services = services
         self._loop = self._session = None
@@ -368,4 +375,4 @@ class FoxRuntime:
 
 
 def register(registry):
-    registry.register(FoxRuntime())
+    registry["runtime.register"](FoxRuntime())

@@ -106,7 +106,7 @@ def test_no_direct_history_manager_singleton(plugin_dir, manifest):
     bad = []
     for path, src in _plugin_sources(plugin_dir):
         # 存储服务的实现文件拥有唯一实例。其余任何入口（包括该插件的其他组件）都受约束。
-        if path.relative_to(plugin_dir.parent).as_posix() == "session_storage/utils/history_manager.py":
+        if path.relative_to(plugin_dir.parent).as_posix() == "storage_backend/utils/history_manager.py":
             continue
         if "HistoryManager.get_instance" in src or "history_manager import HistoryManager" in src:
             bad.append(path.relative_to(plugin_dir).as_posix())

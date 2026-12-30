@@ -11,8 +11,8 @@ import time
 
 import pytest
 
-import plugins.session_storage.utils.history_manager as history_module
-from plugins.session_storage.utils.history_manager import HistoryManager
+import plugins.storage_backend.utils.history_manager as history_module
+from plugins.storage_backend.utils.history_manager import HistoryManager
 
 
 def _make_manager(monkeypatch, tmp_path) -> HistoryManager:

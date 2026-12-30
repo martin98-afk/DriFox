@@ -8,10 +8,10 @@
 
 | 需求 | 常用入口 |
 | --- | --- |
-| 对话、会话、工具调用循环 | `plugins/conversation_engine/core/conversation/` |
-| 上下文和工作线程 | `plugins/conversation_engine/core/context/`、`core/workers/` |
+| 对话、会话、工具调用循环 | `plugins/session_backend/core/conversation/` |
+| 上下文和工作线程 | `plugins/context_pipeline/core/context/`、`core/workers/` |
 | 配置和全局状态 | `plugins/foundation/utils/`、`infra/` |
-| 数据持久化 | `plugins/session_storage/store/` |
+| 数据持久化 | `plugins/storage_backend/store/` |
 | 网关和认证 | `plugins/system-im/services/`、`plugins/integrations/` |
 | UI 变更 | `plugins/qt_frontend/main_widget.py`、`widgets/`、`live_ui.py` |
 | 组件发现与文件变更分派 | `plugins/extension_host/managers/plugin_manager.py`、`host.py` |
@@ -22,7 +22,7 @@
 
 ## 四、工具执行
 
-`plugins/tool_runtime/` 下的 `toolkit/` 包含工具注册、名称映射和可复用接口，`execution/` 负责执行，`runtime/` 提供运行时服务。具体工具实现位于各插件的 `tools/` 目录。工具 schema、别名和风险等级仍在注册时统一提供。
+`plugins/tool_backend/` 下的 `toolkit/` 包含工具注册、名称映射和可复用接口，`execution/` 负责执行，`runtime/` 提供运行时服务。具体工具实现位于各插件的 `tools/` 目录。工具 schema、别名和风险等级仍在注册时统一提供。
 
 ## 五、`plugins/qt_frontend/widgets/`（UI 层）
 
@@ -60,7 +60,7 @@
 | `system-mcp` | `.mcp.json` |
 | `system-cleaner` | `ui/`（缓存清理） |
 
-> 标题面能力 `session.title.commit` 的 provider 在 `plugins/conversation_engine/capabilities/title_core.py`；`title.request` 事件由宿主 `_publish_title_request()` 发布。
+> 标题面能力 `session.title.commit` 的 provider 在 `plugins/session_backend/capabilities/title_core.py`；`title.request` 事件由宿主 `_publish_title_request()` 发布。
 | `assistant_hub` | 人格 / 记忆 / Dream 编译（独立大插件） |
 | `context-usage-stats` `file-tree` `plugin-marketplace` `share-history` `shortcut-manager` `welcome_changelog` | 功能插件 |
 

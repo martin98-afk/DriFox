@@ -62,7 +62,7 @@ def test_picker_reveal_tracks_edge_and_reverses(qtbot, monkeypatch, below):
 
 
 def test_catalog_reuses_unchanged_rows_but_reloads_prices(qtbot, monkeypatch):
-    from plugins.conversation_engine.core.modelmeta import model_capabilities as caps
+    from plugins.model_backend.core.modelmeta import model_capabilities as caps
 
     prices = {}
     monkeypatch.setattr(caps, "resolve_capabilities_for_model", lambda m, p: {"cost": prices.get(m, {})})

@@ -6,9 +6,9 @@ from types import SimpleNamespace
 
 import psutil
 
-from plugins.tool_runtime.lsp import lsp_client, lsp_manager
-from plugins.tool_runtime.lsp.lsp_config import LspServerConfig
-from plugins.tool_runtime.toolkit.child_process import launch_options
+from plugins.tool_backend.lsp import lsp_client, lsp_manager
+from plugins.tool_backend.lsp.lsp_config import LspServerConfig
+from plugins.tool_backend.toolkit.child_process import launch_options
 
 
 async def test_stop_all_reaps_stalled_and_initializing_servers(monkeypatch, tmp_path):

@@ -2,7 +2,7 @@
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.activity_feed import tool_summary
+from plugins.session_events.activity_feed import tool_summary
 from plugins.qt_frontend.widgets import markdown_block_viewer as viewer
 
 

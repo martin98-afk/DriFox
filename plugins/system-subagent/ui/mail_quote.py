@@ -32,7 +32,7 @@ def _clean_meta(data: Any) -> Dict[str, str]:
     if "<think" in body.lower():
         from drifox_zero.sdk import use
 
-        body = use("service.conversation_engine:subagent_worker").visible_reply(body) or "无执行结果"
+        body = use("service.runtime_service:delegation").visible_reply(body) or "无执行结果"
     thread_id = str(data.get("thread_id") or "").strip()
     turn_id = str(data.get("turn_id") or "").strip()
     event_id = str(data.get("event_id") or "").strip()

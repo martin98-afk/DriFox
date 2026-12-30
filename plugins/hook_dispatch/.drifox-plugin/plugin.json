@@ -1,0 +1,63 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "hook_dispatch",
+  "display_name": {
+    "zh": "钩子实现"
+  },
+  "description": "钩子注册、策略与分发",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "hook.implementation.register",
+    "service.context_service:session_reference_api",
+    "service.context_service:usage",
+    "service.context_service:usage_api",
+    "service.extension_host:manager",
+    "service.foundation:dispatch",
+    "service.foundation:paths",
+    "service.foundation:settings",
+    "service.session_service:message_content_api",
+    "service.session_service:messages",
+    "service.session_service:session_hooks",
+    "service.session_service:session_io",
+    "service.tool_service:registry",
+    "service.tool_service:results",
+    "service.tool_service:team_members",
+    "service.tool_service:teams",
+    "service.tool_service:tool_names"
+  ],
+  "system_services": {
+    "contract_only": true,
+    "turn_bound": true,
+    "implements": {
+      "hook.tool_hooks": "tool_hooks",
+      "hook.conversation_hooks": "conversation_hooks",
+      "hook.hook_events": "hook_events",
+      "hook.hook_policy": "hook_policy",
+      "hook.hook_policy_registry": "hook_policy_registry",
+      "hook.hook_manager_api": "hook_manager_api",
+      "hook.hook_policy_api": "hook_policy_api"
+    }
+  },
+  "reload_paths": {
+    "contracts": [
+      "services"
+    ],
+    "core": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ],
+    "registries": [
+      "services"
+    ]
+  }
+}

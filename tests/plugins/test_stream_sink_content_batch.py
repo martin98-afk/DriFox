@@ -301,9 +301,9 @@ def test_snapshot_progress_matches_real_tool_diff(mod, tmp_path, monkeypatch, na
     from importlib import import_module
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.core.workers.stream_sink_context import StreamSinkContext
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.model_backend.inference.stream_sink_context import StreamSinkContext
+    from plugins.tool_backend.execution.resources import ToolResources
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     ft = import_module("plugins.system-core.tools.file_tools")
     registry = ToolRegistry()
@@ -314,11 +314,11 @@ def test_snapshot_progress_matches_real_tool_diff(mod, tmp_path, monkeypatch, na
 
     ft.register(Register())
     monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
-    executor = ToolExecutor.__new__(ToolExecutor)
+    executor = ToolResources.__new__(ToolResources)
     executor._backend = SimpleNamespace(_window_id="w", get_session_workdir=lambda sid: str(tmp_path))
     executor._window_state = {}
     executor._window_state_lock = threading.Lock()
-    worker = SimpleNamespace(tool_executor=executor, session_id="s")
+    worker = SimpleNamespace(tool_resources=executor, session_id="s")
     ctx = _Ctx()
     ctx.make_line_counter = StreamSinkContext(worker).make_line_counter
     tool_ctx = {

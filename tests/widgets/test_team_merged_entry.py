@@ -291,7 +291,7 @@ class TestTeamArchiveChain:
         win.session_manager = MagicMock()
         win.backend = MagicMock()
         win.backend.chat_engine = MagicMock()
-        win.backend.tool_executor = MagicMock()
+        win.backend.tool_resources = MagicMock()
         win.backend.file_recorder = MagicMock()
         win._clear_chat_area = MagicMock()
         win._show_initial_welcome = MagicMock()
@@ -371,7 +371,7 @@ class TestTeamMemberEnter:
         win._is_streaming = False
         win.backend = MagicMock()
         win.backend.chat_engine = MagicMock()
-        win.backend.tool_executor = MagicMock()
+        win.backend.tool_resources = MagicMock()
         win.history_manager = MagicMock()
         win.history_manager.get_session_messages.return_value = [{"role": "user", "content": "hi"}]
         record = {"session_id": "s1", "title": "t1", "project": "proj-x"}

@@ -183,8 +183,8 @@ def test_missing_key_never_selects_replacement_at_same_row(qapp):
 
 
 def test_same_text_turn_survives_reload_and_previous_turn_removal():
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-    from plugins.conversation_engine.core.conversation.message_content import find_turn_index, group_messages_for_display, to_api_message
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.message_content import find_turn_index, group_messages_for_display, to_api_message
     from plugins.qt_frontend.widgets.question_edge_navigator import locate_question_batch, question_previews
 
     session = ChatSession()

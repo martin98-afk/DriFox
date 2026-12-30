@@ -335,9 +335,9 @@ class APISessionHandler:
         return self._get_api_history_manager()
 
     @property
-    def tool_executor(self):
+    def tool_resources(self):
         raise RuntimeError(
-            "APISessionHandler.tool_executor 已废弃，请使用 IsolatedChatContext._tool_executor"
+            "APISessionHandler.tool_resources 已废弃，请使用 IsolatedChatContext._tool_resources"
         )
 
     @property

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """子智能体循环策略 — 系统插件实现（id="subagent"，scope="subagent"）。
 
-从 subagent_worker 硬编码逻辑拆出（行为等价迁移）：
+从 SubAgentExecutor 硬编码逻辑拆出（行为等价迁移）：
 - 轮数限制：max_rounds 默认 30（配置键「子智能体最大轮数」可调；
   per-agent steps 声明在 worker 层优先，本策略为无声明时的兜底）
 - 最后总结机制：达到轮数上限时注入 final_summary_prompt()，
@@ -57,4 +57,4 @@ class SubagentLoopPolicy:
 
 def register(registry):
     """系统插件注册入口 — 被 runtime_component_loader.scan_roots 调用。"""
-    registry.register(SubagentLoopPolicy())
+    registry["runtime.policy.register"](SubagentLoopPolicy())

@@ -26,7 +26,7 @@ PARAMS = {
 }
 
 def stub_server(mgr, monkeypatch, local, content, is_error=False):
-    monkeypatch.setattr("plugins.tool_runtime.toolkit.mcp_tools._mcp_enabled", lambda: True)
+    monkeypatch.setattr("plugins.tool_backend.toolkit.mcp_tools._mcp_enabled", lambda: True)
     conn = SimpleNamespace(name="blender", enabled=False, config={}, tools=[_FakeTool(local, inputSchema=PARAMS)])
     conn.session = SimpleNamespace(
         call_tool=AsyncMock(return_value=SimpleNamespace(isError=is_error, content=[{"type": "text", "text": content}]))
@@ -57,9 +57,9 @@ async def test_mcp_error_envelope_only_for_status(mgr, monkeypatch, local, conte
 
 def test_worker_goes_from_enable_to_real_mcp_dispatch_without_shell(direct, mgr, monkeypatch, qapp):
     import json
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
-    from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from plugins.tool_backend.toolkit.mcp_tools import MCPClientManager
 
     conn = stub_server(mgr, monkeypatch, "get_addon_status", ERROR)
     monkeypatch.setattr(MCPClientManager, "get_instance", lambda: mgr)
@@ -81,7 +81,7 @@ def test_worker_goes_from_enable_to_real_mcp_dispatch_without_shell(direct, mgr,
         messages=session.get_context_messages(),
         session_messages=session.get_context_messages(),
         session_id=session.session_id,
-        tool_executor=direct.ex,
+        tool_resources=direct.ex,
         tools=prepared.tools,
         llm_config={"模型名称": "gpt-4", "context_limit": 8192},
     )
@@ -110,7 +110,6 @@ def test_worker_goes_from_enable_to_real_mcp_dispatch_without_shell(direct, mgr,
 
     monkeypatch.setattr(worker, "_make_api_call", model)
     monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
-    monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
     worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
     worker._owner.error_occurred.connect(errors.append, mode="direct")
     drive(worker)

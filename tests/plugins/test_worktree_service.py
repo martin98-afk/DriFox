@@ -280,7 +280,7 @@ class TestCrossProjectSwitch:
 
     回归：switch_to_worktree 原先固定用 mw._current_project —— 后台会话（项目 B）
     的 manage_worktree 请求投递到主线程时窗口当前是项目 A，结果 A 的
-    project_workdir / 实例缓存 / tool_executor 全被设成 B 的工作树。
+    project_workdir / 实例缓存 / tool_resources 全被设成 B 的工作树。
     """
 
     def _stub_caps(self, monkeypatch):

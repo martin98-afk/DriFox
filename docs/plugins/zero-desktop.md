@@ -16,7 +16,7 @@
 
 1. `main.py` 在第一次插件发现之前选定分发模式。`--zero-preview` 和 `--zero-desktop` 共用 `zero-desktop` 模式。引擎用 `system_services.entries` 找到 `zero_desktop`。
 2. 装配插件仅在 `system_services.uses` 声明 `frontend.desktop`、`desktop.runtime`。它不导入 Qt、模型、存储或宿主单例。任一契约没有实现都会在构造窗口前报错。原入口和新入口共用同一套实现，原入口继续由 Qt 启动。
-3. `qt_frontend` 实现 `frontend.desktop`，持有事件循环、真实主窗口、分帧调度和回收。首个会话直接绑定标签管理器。工具重载提醒只需 `service.tool_runtime:subscribe_reloads`。
+3. `qt_frontend` 实现 `frontend.desktop`，持有事件循环、真实主窗口、分帧调度和回收。首个会话直接绑定标签管理器。工具重载提醒只需 `service.tool_service:subscribe_reloads`。
 4. `extension_host` 实现 `desktop.runtime`，只提供分步启动、重载空闲时长和索引准备。首个会话需要的智能体和钩子同步加载，失败才入队重试。服务商及上下文策略在宿主预热，Qt 不再发起第二套扫描。
 5. `service.extension_host:ui_startup` 负责启动计划、加载前复核、错开后台导入和作用域预览。挂载结束与窗口销毁共用幂等释放函数。`ui_sources` 管理动画来源、草稿校验和内置制作资源。启动动画的子进程会复查来源和清单。主题来源也由宿主提供。重载时主题列表暂时为空，Qt 直接取自己的初始颜色，主题就绪后继续使用实际配色。插件市场的启停通过 `apply_component_state` 在宿主完成清理和广播。
 6. 工具和模型插件各自持有 watcher。宿主只取来源集合、对齐结果和装卸结果。每轮组件差异探测只读取一次启用集合、禁用键和对应注册来源，不跨轮缓存。探测异常按未知处理。工具等待按当前回合所见的注册项判断是否取消，不会因其他会话仍持有旧版本而一直占用订阅。
@@ -30,10 +30,10 @@
 | `extension_host:ui_catalog`、`config_schemas` | 查询清单、运行状态、配置声明。列表每次刷新批量取快照，搜索只复用本轮的公开展示文字。 |
 | `extension_host:ui_control` | 订阅变更、重试、定向重载、暂停文件监听。窗口销毁只释放自己的订阅，暂停和恢复按次配对。 |
 | `extension_host:component_switches`、`mcp_sources` | 读写组件和细项开关、管理 MCP 源。一次展开复用本次细项开关快照，修改后重读。 |
-| `conversation_engine:provider_catalog` | 读取服务商资料、余额支持和就绪状态，注册就绪通知。 |
-| `conversation_engine:context_editor` | 读取和应用布局、发送前复核、试跑声明可预览的策略。入库试跑必须使用专用临时目录。 |
-| `conversation_engine:transport_choices`、`register_executor`、`remove_executors` | 只读取协议名称与标识，按插件登记和清理子代理执行器。 |
-| `tool_runtime:lsp_settings` | 查询语言服务器状态和安装提示，确认仍待批准的同一启动配置，退出时停止服务。客户端、授权判断和异步循环由工具插件管理。 |
+| `session_service:provider_catalog` | 读取服务商资料、余额支持和就绪状态，注册就绪通知。 |
+| `session_service:context_editor` | 读取和应用布局、发送前复核、试跑声明可预览的策略。入库试跑必须使用专用临时目录。 |
+| `session_service:transport_choices`、`register_executor`、`remove_executors` | 只读取协议名称与标识，按插件登记和清理子代理执行器。 |
+| `tool_service:lsp_settings` | 查询语言服务器状态和安装提示，确认仍待批准的同一启动配置，退出时停止服务。客户端、授权判断和异步循环由工具插件管理。 |
 
 表中省略了能力 ID 的 `service.` 前缀。Qt 在清单中声明这些依赖，通过 `dependencies.py` 的 Zero 链接取操作。其他仍在使用旧接口的插件可独立迁移。窗口内的查询结果不应当作长期授权，重载或执行操作时要重新进入服务。
 

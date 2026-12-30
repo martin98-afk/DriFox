@@ -5,7 +5,7 @@ import pytest
 
 
 def _fresh_store(tmp_path):
-    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.storage_backend.store.session_store import SessionStore
 
     SessionStore._instance = None
     store = SessionStore(str(tmp_path))
@@ -21,8 +21,8 @@ def store(tmp_path):
         s.close()
     except Exception:
         pass
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     SessionStore._instance = None
     DatabaseManager._instance = None
@@ -49,8 +49,8 @@ def test_migration_adds_pinned_to_old_db(tmp_path):
     """老库（无 pinned 列）启动时 ALTER 补齐且不丢数据。"""
     import sqlite3
 
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     db_path = tmp_path / "sessions.db"
     conn = sqlite3.connect(str(db_path))

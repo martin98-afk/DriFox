@@ -13,7 +13,7 @@ from tests.runtime_probe import drive, model_probe
 
 
 def test_model_descriptor_excludes_provider_configuration():
-    from plugins.conversation_engine.core.conversation.model_service import model_info
+    from plugins.model_backend.inference.session import model_info
 
     cfg = config("anthropic_messages")
     cfg.update(headers={"X-Private": "private"}, max_tokens=1024)
@@ -72,6 +72,12 @@ def test_shared_streaming_model_service(protocols, monkeypatch, protocol, path, 
         return httpx.Response(200, stream=Response(), headers={"content-type": "text/event-stream"})
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+    # 共享模型传输时，只有明确支持宿主工具参数的运行时才能使用首轮文件预读。
+    prefetch = []
+    monkeypatch.setattr(
+        "plugins.runtime_bridge.execution.explicit_reads.queue_reads",
+        lambda *args, **kwargs: prefetch.append(True),
+    )
     model = model_probe(messages, messages, cfg, agent_runtime=runtime)
     owner = model._owner
     owner.content_received.connect(deltas.append, mode="direct")
@@ -79,9 +85,81 @@ def test_shared_streaming_model_service(protocols, monkeypatch, protocol, path, 
     owner.error_occurred.connect(errors.append, mode="direct")
     drive(model)
     assert errors == []
+    assert bool(prefetch) == (provider == "fox")
     assert len(requests) == 1
     assert requests[0].url.path.endswith(path)
     assert json.loads(requests[0].content)["model"] == cfg["模型名称"]
     assert final == ["".join(parts)]
     assert deltas == parts
-    assert len([m for m in owner._current_session_messages if m.get("role") == "assistant"]) == 1
+    (message,) = [m for m in owner._current_session_messages if m.get("role") == "assistant"]
+    assert message["elapsed_ms"] > 0
+    assert 0 <= message.get("ttft_ms", 0) <= message["elapsed_ms"]
+
+
+def test_pi_pending_messages_survive_tool_rounds_and_stop_once(tmp_path):
+    """真实 Pi SDK，覆盖中途插话、工具续轮和 Stop 的再次 prompt。"""
+    from threading import Event
+    from types import SimpleNamespace
+
+    root = os.getenv("DRIFOX_TEST_PI_PLUGIN")
+    if not root:
+        pytest.skip("Set DRIFOX_TEST_PI_PLUGIN to a trusted local Pi runtime plugin directory")
+    provider = runpy.run_path(str(Path(root) / "agent_runtimes/pi.py"))["PiRuntime"]()
+    requests, pending, errors = [], [], []
+    done = Event()
+
+    def hook(event, data):
+        if event == "PreAssistantMessage" and len(requests) == 1:
+            pending.extend([{"role": "user", "content": "中途插话一"}, {"role": "user", "content": "中途插话二"}])
+        if event == "Stop":
+            pending.append({"role": "user", "content": "收尾检查"})
+        return {}
+
+    def fetch():
+        result = pending.copy()
+        pending.clear()
+        return result
+
+    def complete(messages, tools):
+        requests.append(messages)
+        calls = []
+        if len(requests) <= 2:
+            calls.append(dict(id=f"tool-{len(requests)}", name="probe", arguments={}))
+        return dict(text="" if calls else "done", calls=calls, usage={})
+
+    services = SimpleNamespace(
+        hook=hook,
+        pending=fetch,
+        complete=complete,
+        emit=lambda event: None,
+        model_info=lambda: dict(id="probe", context_window=100000, max_tokens=4096),
+        cancelled=lambda: False,
+        close=lambda error: (errors.append(error), done.set()),
+        invoke=lambda cid, *_: dict(ok=True, content=cid),
+    )
+    session = provider.create_session(
+        dict(
+            session_id="test",
+            cwd=str(tmp_path),
+            temporary=True,
+            messages=[{"role": "user", "content": "开始"}],
+            native=[],
+            tools=[dict(name="probe", parameters=dict(type="object", properties={}))],
+        ),
+        services,
+    )
+    session.start()
+    try:
+        assert done.wait(timeout=20)
+    finally:
+        session.dispose()
+    assert errors == [""], errors
+    assert len(requests) == 4
+    for i, rows in enumerate(requests):
+        expected = ["开始"]
+        if i >= 1:
+            expected += ["中途插话一", "中途插话二"]
+        if i == 3:
+            expected.append("收尾检查")
+        assert [row["content"] for row in rows if row["role"] == "user"] == expected
+        assert [row["content"] for row in rows if row["role"] == "tool"] == ["tool-1", "tool-2"][:i]

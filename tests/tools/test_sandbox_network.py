@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """check_network：URL 抽取 / 域名黑名单 / 外传形态 / 开关"""
-from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, check_network
+from plugins.tool_backend.toolkit.sandbox import SandboxConfig, check_network
 
 
 def _cfg(enabled=True, domains=None):

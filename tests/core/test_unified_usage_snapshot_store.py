@@ -15,9 +15,9 @@
 
 import pytest
 
-from plugins.conversation_engine.core.context import usage as usage_mod
-from plugins.conversation_engine.core.context.usage import snapshot_usage_for_hooks
-from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+from plugins.context_pipeline.core.context import usage as usage_mod
+from plugins.context_pipeline.core.context.usage import snapshot_usage_for_hooks
+from plugins.session_backend.core.engines.ui.engine import UIEngine
 
 
 class _FakeCore:
@@ -55,7 +55,7 @@ def _make_engine(session):
     engine._get_model_config = lambda: {"model": "gpt-4o", "max_tokens": 8000}
     engine._current_agent = "build"
     engine._get_agent_manager = lambda: _FakeAgentMgr()
-    engine._tool_executor = type("TE", (), {"_builtin_tools": None})()
+    engine._tool_resources = type("TE", (), {"_builtin_tools": None})()
     engine._backend = None
     engine._callbacks = {}
     engine._api_mode = False
@@ -118,8 +118,8 @@ def test_dual_consumers_single_projection(clean_store):
     llm = {"model": "gpt-4o", "max_tokens": 8000}
     # 消费方 1（hooks 侧）：worker 线程口径
     used, budget = snapshot_usage_for_hooks(backend, session=session, llm_config=llm)
-    from plugins.conversation_engine.core.context.budget import resolve_context_budget
-    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.context_pipeline.core.context.budget import resolve_context_budget
+    from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
 
     expected = resolve_context_budget(llm) if ContextPolicyRegistry.get_instance().projects_requests() else 200000
     assert used > 0 and budget == expected

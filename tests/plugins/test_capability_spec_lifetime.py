@@ -97,7 +97,7 @@ def test_weak_index_does_not_retain_old_providers():
 
 def test_bootstrap_readiness_is_local_to_registry_and_generation(monkeypatch):
     from drifox_zero.capabilities import bootstrap
-    from plugins.conversation_engine.capabilities import tool_core
+    from plugins.session_service.capabilities import tool_core
 
     monkeypatch.setattr(bootstrap, "_READY", {})
     monkeypatch.setattr(CapabilityRegistry, "_instance", None)

@@ -2,11 +2,11 @@
 """存量 vision base64 迁移器：sessions.messages 内嵌 data:image → CAS 文件引用。
 
 格式完全复用生产链（不另写一套）：
-- 解析/序列化：``plugins.session_storage.store.serde``（zstd + 5 字节 magic，兼容旧 JSON）
-- 落盘 + 改写：``plugins.session_storage.store.session_repository._persist_vision_image_blocks_impl``
+- 解析/序列化：``plugins.storage_backend.store.serde``（zstd + 5 字节 magic，兼容旧 JSON）
+- 落盘 + 改写：``plugins.storage_backend.store.session_repository._persist_vision_image_blocks_impl``
   → ``<cas-dir>/screenshots/persisted/<session_id>/<sha1(raw)[:16]><ext>``
   → 块替换为 ``{"type": "image_ref", "image_ref": {"file", "meta", "session_id"}}``
-- 备份：``plugins.session_storage.utils.db_manager.DatabaseManager.backup_to()``
+- 备份：``plugins.storage_backend.utils.db_manager.DatabaseManager.backup_to()``
 
 安全约束：
 - ``--db`` 必需；指向真实数据目录（app data / 路径含 .drifox）时必须显式
@@ -42,8 +42,8 @@ if str(_PERF_DIR) not in sys.path:
 
 from vision_scan_common import count_image_refs, inline_image_stats  # noqa: E402
 
-from plugins.session_storage.store.serde import deserialize, serialize  # noqa: E402
-from plugins.session_storage.store.session_repository import (  # noqa: E402
+from plugins.storage_backend.store.serde import deserialize, serialize  # noqa: E402
+from plugins.storage_backend.store.session_repository import (  # noqa: E402
     _persist_vision_image_blocks_impl,
     revive_vision_image_refs,
 )

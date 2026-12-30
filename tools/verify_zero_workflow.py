@@ -113,13 +113,13 @@ class BottomToolbarModule(""",
 
 def _exercise_showcase(root, chat, host, wait):
     """社区工具的旧调用仍在执行时换代，核对注册信息、执行输出和失败恢复。"""
-    from plugins.tool_runtime.execution.workspace import executor_for
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.execution.workspace import executor_for
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     path = root / "data/plugins/showcase/tools/showcase.py"
     source = path.read_text("utf-8")
     registry = ToolRegistry.get_instance()
-    executor = executor_for(chat.backend.tool_executor.scope_id)
+    executor = executor_for(chat.backend.tool_resources.scope_id)
     entry = registry.get("showcase")
     assert executor and entry and entry.source == "plugin:showcase", entry
     fixture = root / "开发报告.md"
@@ -137,11 +137,8 @@ def _exercise_showcase(root, chat, host, wait):
 
     def submit(pool, title):
         return pool.submit(
-            executor.execute,
-            "showcase",
+            executor.bind("showcase", context={"session_id": chat.backend.selected_session_id}),
             {"paths": [str(fixture)], "caption": title},
-            hook_context={"session_id": chat.backend.selected_session_id},
-            trigger_hooks=False,
         )
 
     def verify_call(task, label):

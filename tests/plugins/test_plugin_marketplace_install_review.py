@@ -733,3 +733,33 @@ def test_zero_capability_with_capable_dependency_prompts(monkeypatch):
     monkeypatch.setattr(ctl_ok, "_async_install", lambda meta, **kw: queued.append(kw["plan"]))
     assert ctl_ok.install("demo") == {"ok": True}
     assert [p["name"] for p in queued[0]] == ["base"]
+
+
+def test_update_checks_receipt_even_if_installed_manifest_already_changed(tmp_path, monkeypatch):
+    from ui import review
+
+    name = "vision-proxy"
+    old = {**_meta(name, "0.2.8"), "capabilities": ["session.read", "ui.slots"]}
+    packages = {name: old}
+    ctl, instance, queue, unloads = _local_market(tmp_path, monkeypatch, packages)
+    ctl._all_plugins = [old]
+    assert ctl.confirm_install(name, ctl.install(name)["review"]["ticket"])["ok"]
+    assert queue.pop()()
+    target = instance._plugins_dir / name
+    review.record_grants(target, {**old, "capabilities": ["session.read"]})
+    packages[name] = {**old, "version": "0.2.9"}
+    ctl._all_plugins = [packages[name]]
+    ctl._version_map = instance.get_installed_map()
+    ctl._installed_set = {name}
+    batch = ctl.update_all()["review"]
+    assert batch["changes"][0]["added"] == ["ui.slots"]
+    assert ctl.confirm_update_all(batch["ticket"], cancel=True)["ok"]
+    assert not instance.update(packages[name])
+    assert not queue and not unloads
+    check = ctl.update(name)["review"]
+    assert check["added"] == ["ui.slots"]
+    assert "ui.slots" in review.permissions.grant_issue(target, name, old)
+    assert ctl.confirm_install(name, check["ticket"])["ok"]
+    assert queue.pop()() and unloads == [name]
+    assert not review.permissions.grant_issue(target, name, packages[name])
+    assert instance._read_manifest_at(target) == packages[name]

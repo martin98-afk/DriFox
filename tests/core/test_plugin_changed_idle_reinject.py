@@ -18,7 +18,7 @@ from tests.runtime_probe import drive,model_probe
 def _make_worker(hook_queue):
     executor=SimpleNamespace(_backend=SimpleNamespace(_hook_message_queue=hook_queue))
     msgs=[{"role":"user","content":"你好"}]
-    w=model_probe(msgs,msgs,{"模型名称":"gpt-4o"},session_id="sess_test",tool_executor=executor)
+    w=model_probe(msgs,msgs,{"模型名称":"gpt-4o"},session_id="sess_test",tool_resources=executor)
     def model(messages,**kwargs):
         w._seen_api_messages=list(w._api_messages_cache)
         w._response_chunks.append("好的")

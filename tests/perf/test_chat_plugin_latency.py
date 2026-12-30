@@ -174,7 +174,7 @@ def test_switch_with_plugin_tabs(qapp, qtbot, monkeypatch):
 
 def test_trace_after_worker_snapshot(qapp, trace_collector_class):
     TraceCollector = trace_collector_class
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     session = ChatSession(name="trace-perf")
     history = []

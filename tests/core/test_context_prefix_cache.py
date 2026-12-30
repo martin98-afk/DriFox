@@ -6,27 +6,27 @@ from threading import Barrier
 import orjson
 import pytest
 
-from plugins.conversation_engine.core.context.budget import check_request_budget
-from plugins.conversation_engine.core.context.pipeline import ContextPipeline
-from plugins.conversation_engine.core.conversation.message_content import consolidate_messages
-from plugins.tool_runtime.execution import tool_result_persister
-from plugins.conversation_engine.contracts.context_policy import CACHE_INVALIDATE, STAGE_SEND, TierOutcome
-from plugins.conversation_engine.contracts.message_serializer import SerializeContext
-from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
-from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+from plugins.context_pipeline.core.context.budget import check_request_budget
+from plugins.context_pipeline.core.context.pipeline import ContextPipeline
+from plugins.session_backend.core.conversation.message_content import consolidate_messages
+from plugins.tool_backend.execution import tool_result_persister
+from plugins.context_pipeline.contracts.context_policy import CACHE_INVALIDATE, STAGE_SEND, TierOutcome
+from plugins.model_backend.contracts.message_serializer import SerializeContext
+from plugins.model_backend.contracts.model_adapter import ProtocolFlags
+from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
 
 
 @pytest.fixture
 def pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     registry = ContextPolicyRegistry()
-    from plugins.conversation_engine.registries.context_policy_registry import PipelineLayout
+    from plugins.context_pipeline.registries.context_policy_registry import PipelineLayout
 
     # 长结果整条落盘是可选步骤，本组用例显式启用。
     registry._layout = PipelineLayout(order=("tool_normalize", "tool_offload", "tool_result_shape", "codex_tool_output"))
     for tier in ("tool_normalize", "tool_offload", "tool_shape", "codex_tool_output"):
         module = import_module(f"plugins.system-context.context_tiers.{tier}")
-        module.register(registry)
+        module.register({"context.tier.register": registry.register, "context.budget.register": registry.register})
     return ContextPipeline(registry)
 
 
@@ -89,7 +89,7 @@ def test_appending_after_reload_preserves_wire_prefix(pipeline, monkeypatch, res
 
 
 def test_budget_check_counts_tools_and_leaves_payload_intact(monkeypatch):
-    from plugins.conversation_engine.core.context import budget
+    from plugins.context_pipeline.core.context import budget
 
     warnings = []
     # 独立于插件能力审计的日志，仍验证预算模块自身的全部警告。

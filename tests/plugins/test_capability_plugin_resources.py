@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.tool_runtime.capabilities import ui_core as tool_providers
+from plugins.tool_backend.capabilities import ui_core as tool_providers
 from plugins.foundation.capabilities import ui_core
 
 CTX = SimpleNamespace(plugin="demo")
@@ -273,7 +273,7 @@ _SCHEMA = {"type": "function", "function": {"name": "demo_tool", "description": 
 
 @pytest.fixture()
 def tool_registry(monkeypatch):
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     registry = ToolRegistry()
     monkeypatch.setattr(ToolRegistry, "_instance", registry)

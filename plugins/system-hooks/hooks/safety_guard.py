@@ -8,7 +8,7 @@ PreToolUse Hook 函数 — 危险操作拦截（命令/写文件/读敏感文件
 - 拦截消息用 `{"decision": "block", "output": "..."}` 阻断工具执行，
   工具结果回填给 LLM，强制让 AI 重新设计命令 / 改用安全替代。
 
-`add_output_to_context: true` 配合 BLOCK 决策：tool_executor 拿不到正常结果，
+`add_output_to_context: true` 配合 BLOCK 决策：tool_resources 拿不到正常结果，
 LLM 看到的是 hook 拦截消息，AI 必须调整行为。
 """
 
@@ -19,7 +19,7 @@ import re
 from pathlib import PurePosixPath
 from typing import Any
 
-# ── 受关注的工具名（PascalCase，匹配 tool_executor 传入的 tool_name）───
+# ── 受关注的工具名（PascalCase，匹配 tool_resources 传入的 tool_name）───
 _GUARDED_TOOLS = frozenset({"Bash", "Edit", "Write", "MultiEdit", "Read"})
 
 # ════════════════════════════════════════════════════════════════════════
@@ -271,7 +271,7 @@ def hook(event: str, context: dict) -> str:
 
     Args:
         event: 事件名（PreToolUse）
-        context: 由 tool_executor 构建的上下文，含：
+        context: 由 tool_resources 构建的上下文，含：
             - tool_name: str PascalCase 工具名
             - tool_input / args: dict 工具参数
             - file: str（可选）文件路径

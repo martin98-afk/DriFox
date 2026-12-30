@@ -7,7 +7,7 @@ from time import perf_counter_ns
 import pytest
 
 from plugins.qt_frontend.widgets import servo_view
-from plugins.session_storage.store import message_log, session_repository
+from plugins.storage_backend.store import message_log, session_repository
 
 pytestmark = pytest.mark.perf
 
@@ -109,8 +109,8 @@ def test_large_snapshot_costs(monkeypatch, light):
 
 def test_subagent_cold_schema_cost(tmp_path, monkeypatch):
     from plugins.session_storage.capabilities.db_guard import PluginDBProxy
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
     from tests.plugins.test_subagent_threads import AgentThreadStore
 
     monkeypatch.setattr(DatabaseManager, "_instance", None)

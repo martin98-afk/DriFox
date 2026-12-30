@@ -335,11 +335,11 @@ def test_host_registry_to_hook_message(tmp_path, monkeypatch):
     import sys
     from pathlib import Path
 
-    from plugins.conversation_engine.core.conversation.backend import _inject_hook_to_session
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-    from plugins.conversation_engine.core.hooks.hook_manager import Hook, HookWorker
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.session_backend.core.conversation.backend import _inject_hook_to_session
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.hook_dispatch.core.hooks.hook_manager import Hook, HookWorker
+    from plugins.tool_backend.loaders.plugin_tool_loader import _run_register
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     # HookWorker 与插件工具按路径各自加载。交给实际桥接模块创建共享 manager。
     monkeypatch.delitem(sys.modules, "assistant_hub_manager", raising=False)

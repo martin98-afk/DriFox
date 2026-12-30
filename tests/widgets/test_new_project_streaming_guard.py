@@ -3,7 +3,7 @@
 
 背景：流式输出中新建项目（标题栏输入 / 项目选择卡片 / 导入文件夹三入口都走
 _on_new_project_created）。修复前该方法直接改当前窗口的 _current_project /
-backend._current_project / tool_executor / 工作目录，然后 _create_new_session
+backend._current_project / tool_resources / 工作目录，然后 _create_new_session
 内部检测到流式才 spawn_tab 新标签页——新标签页拿到了新项目，但原流式窗口的
 项目也被一起切走，流式对话的项目归属与工具写入全部错位。
 

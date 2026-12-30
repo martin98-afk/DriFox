@@ -23,7 +23,7 @@ def operation(path, backup, old, new):
 
 @pytest.fixture
 def rows(tmp_path, monkeypatch):
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     monkeypatch.setattr(ToolRegistry, "tools_in_group", lambda *args: ["edit"])
     ops = [operation(tmp_path / "a.py", tmp_path / "one.bak", "old\n", "middle\n")]

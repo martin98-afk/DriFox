@@ -68,7 +68,7 @@ def test_executor_released_after_run(qtbot, monkeypatch, fail):
     import gc
     import weakref
 
-    from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+    from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
     from plugins.foundation.infra.dispatch import Worker
 
     if not fail:

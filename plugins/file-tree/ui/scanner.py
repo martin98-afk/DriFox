@@ -2,7 +2,7 @@
 """目录扫描 — 异步扫描 + 过滤规则 + 数据结构
 
 设计约束（闭包）：
-- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
+- 不导入 plugins.session_backend.core 或 plugins.qt_frontend.widgets 内部的任何模块
 - 所有文件操作直接通过 stdlib 完成
 """
 

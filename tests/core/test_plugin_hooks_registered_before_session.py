@@ -74,8 +74,8 @@ class _FakePluginManager:
 @pytest.fixture()
 def manager(monkeypatch):
     """裸 AgentManager + 独立 HookManager（不触真实插件目录）。"""
-    from plugins.conversation_engine.core.conversation.agent import AgentManager
-    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
+    from plugins.session_backend.core.conversation.agent import AgentManager
+    from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
 
     # 隔离类级共享注册表，避免污染其他用例
     monkeypatch.setattr(HookManager, "_shared_hooks", {})

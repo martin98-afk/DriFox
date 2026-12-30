@@ -3,8 +3,8 @@
 import orjson
 import pytest
 
-from plugins.conversation_engine import dependencies
-from plugins.conversation_engine.core.conversation import message_content as messages
+from plugins.session_backend import dependencies
+from plugins.session_backend.core.conversation import message_content as messages
 
 
 @pytest.mark.parametrize("text", ["a", "汉", "🦊", '🦊汉"\\\n'])
@@ -38,7 +38,7 @@ def test_render_mode_follows_live_registry_without_retaining_it(monkeypatch):
     import gc
     import weakref
 
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     registry = ToolRegistry()
     ref = weakref.ref(registry)

@@ -146,7 +146,7 @@ EXPAND = """
 
 
 def main() -> None:
-    from plugins.conversation_engine.core.conversation.message_content import content_to_markdown
+    from plugins.session_backend.core.conversation.message_content import content_to_markdown
     from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
     from plugins.qt_frontend.widgets.message_card import MessageCard
 

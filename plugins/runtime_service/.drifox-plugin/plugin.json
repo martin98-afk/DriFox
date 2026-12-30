@@ -1,0 +1,111 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "runtime_service",
+  "display_name": {
+    "zh": "智能体运行时管理"
+  },
+  "description": "选择内核、创建执行会话与派发子任务",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "service.extension_host:components",
+    "service.foundation:settings"
+  ],
+  "system_services": {
+    "turn_bound": true,
+    "uses": [
+      "runtime.run_scoped",
+      "runtime.connection",
+      "runtime.loop_policy",
+      "runtime.loop_policy_registry",
+      "runtime.register_executor",
+      "runtime.remove_executors",
+      "runtime.runtime_audit_api",
+      "runtime.subagent",
+      "runtime.subagent_executor_registry",
+      "runtime.delegation",
+      "runtime.team_review_api"
+    ],
+    "sdk": {
+      "AgentRuntime": "agent_runtime.AgentRuntime",
+      "RuntimeServices": "agent_runtime.RuntimeServices",
+      "RuntimeSession": "agent_runtime.RuntimeSession",
+      "SessionRuntimeProvider": "agent_runtime.SessionRuntimeProvider",
+      "ExternalSubAgentExecutor": "delegation.ExternalSubAgentExecutor",
+      "LoopDecision": "loop_policy.LoopDecision",
+      "LoopState": "loop_policy.LoopState",
+      "MODEL_TIERS": "subagent.MODEL_TIERS",
+      "model_profile_parameter": "subagent.model_profile_parameter",
+      "model_tier_parameter": "subagent.model_tier_parameter",
+      "normalize_model_profiles": "subagent.normalize_model_profiles"
+    },
+    "components": {
+      "loop_policies": 140,
+      "agent_runtimes": 215
+    },
+    "provides": {
+      "runtime.policy.register": {
+        "level": "high",
+        "summary": "仅在 loop_policies 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "runtime.register": {
+        "level": "high",
+        "summary": "仅在 agent_runtimes 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "runtime.implementation.register": {
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      }
+    },
+    "registrations": {
+      "loop_policies": {
+        "capability": "runtime.policy.register",
+        "registry": "loop_policy_registry.LoopPolicyRegistry"
+      },
+      "agent_runtimes": {
+        "capability": "runtime.register",
+        "registry": "runtime_registry.AgentRuntimeRegistry"
+      }
+    },
+    "registration_port": "runtime.implementation.register"
+  },
+  "reload_paths": {
+    "bindings.py": [
+      "services"
+    ],
+    "contracts": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ],
+    "registries": [
+      "services"
+    ]
+  }
+}

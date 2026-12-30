@@ -1,0 +1,163 @@
+"""单次推理能力。复用 DriFox 供应商、序列化和传输适配，不启动线程，不执行工具。"""
+
+import time
+
+from .model_exchange import ModelExchange, resolve_context_budget
+
+
+def model_info(config):
+    """只公开模型标识和预算。供应商密钥和请求头由模型适配层持有。"""
+    name = str(config.get("模型名称") or config.get("model") or "").strip()
+    if not name:
+        raise ValueError("还未选择模型")
+    window = resolve_context_budget(config)
+    try:
+        cap = int(config.get("max_tokens") or 8192)
+    except TypeError, ValueError:
+        cap = 8192
+    return dict(id=name, context_window=window, max_tokens=min(window, cap if cap > 0 else 8192))
+
+
+class SessionModel(ModelExchange):
+    def __init__(self, owner):
+        self._owner = owner
+        super().__init__(
+            messages=[],
+            session_messages=owner._current_session_messages,
+            llm_config=owner._llm_config,
+            tool_resources=owner.tool_resources,
+            session_id=owner.session_id,
+            initial_compaction_cache=owner.options.get("initial_compaction_cache"),
+        )
+        self.runtime_temporary = owner.runtime_temporary
+        self.runtime_isolated = owner.runtime_isolated
+        self._session_events = owner._session_events
+        self._run_started_at = time.monotonic()
+        self._continuation_count = 0
+        self._feedback = []
+        self._steering = []
+        self._live_session_messages = owner._current_session_messages
+        self._current_session_messages = self._live_session_messages
+        self.content_received.connect(lambda text: owner._emit(dict(type="delta", text=text)), mode="direct")
+        for name in (
+            "reasoning_content_received",
+            "context_updated",
+            "context_activity",
+            "context_checkpoint",
+            "queued_user_injected",
+            "retry_status",
+            "retry_resolved",
+            "tool_args_updated",
+        ):
+            getattr(self, name).connect(getattr(owner, name).emit, mode="direct")
+
+    def _runtime_audit(self):
+        return self._owner._runtime_audit()
+
+    def mark_active(self):
+        self._owner.last_active = time.monotonic()
+
+    def requestInterruption(self):
+        self._is_cancelled = True
+
+    def isInterruptionRequested(self):
+        return self._owner._cancelled()
+
+    def attach_response_metadata(self, message):
+        self._attach_model_meta(message)
+        if self._last_llm_elapsed_ms > 0:
+            message["elapsed_ms"] = max(0.1, round(self._last_llm_elapsed_ms, 1))
+            if self._last_ttft_ms > 0:
+                message["ttft_ms"] = self._last_ttft_ms
+        self._last_llm_elapsed_ms = self._last_ttft_ms = 0.0
+
+    def observe_results(self, rows):
+        if any(row.get("image_data") or isinstance(row.get("raw_content"), dict) for row in rows):
+            history = self._owner._current_session_messages
+            injected = list(history)
+            if self._try_inject_vision_content(rows, injected, history):
+                self._feedback.append(injected[-1])
+
+    def prepare(self, messages, tools, *, review=False):
+        self._session_events = self._owner._session_events
+        if self.isInterruptionRequested():
+            raise InterruptedError("会话已结束")
+        if self._worker_lifetime_reason():
+            raise TimeoutError("已达到会话运行预算")
+        self._clear_pending_response_state()
+        messages = [
+            dict(self._owner.tool_messages.get(m.get("tool_call_id"), m)) if m.get("role") == "tool" else m
+            for m in messages
+        ]
+        self.messages = self._live_messages = messages
+        self.tools = [{"type": "function", "function": fn} if "function" not in fn else fn for fn in tools]
+        self._last_usage = None
+        self._last_llm_elapsed_ms = self._last_ttft_ms = 0.0
+        if self._feedback:
+            self._steering.append(
+                (
+                    len(messages) + sum(len(n) for _, n in self._steering),
+                    [dict(n, _turn_steering=True) for n in self._feedback],
+                )
+            )
+            self._feedback = []
+        self._read_batch = None
+        for offset, notes in self._steering:
+            messages[offset:offset] = notes
+        boundary = len(messages)
+        self._set_api_messages_cache(self._serialize_for_api(messages).messages)
+        self._api_messages_built = False
+        if self._session_events.before_request(self, messages, review=review):
+            raise InterruptedError("请求已中止")
+        if boundary < len(messages):
+            self._steering.append((boundary, messages[boundary:]))
+        return messages
+
+    def complete(self, messages, *, hold=False):
+        self._hold_delivery = hold
+        try:
+            if self._read_batch:
+                found = True
+            else:
+                self._llm_req_t0 = time.monotonic()
+                found, _ = self._make_api_call(messages, use_cache=True)
+                # 传输重试会重设请求起点，首字耗时与总耗时始终来自同一次推理。
+                self._last_llm_elapsed_ms = (time.monotonic() - self._llm_req_t0) * 1000
+        finally:
+            self._hold_delivery = False
+        if found is None or self.isInterruptionRequested():
+            raise InterruptedError("模型调用中止")
+        usage = self._last_usage or {}
+        measured = int(usage.get("prompt_tokens") or 0)
+        if ctx := self.__dict__.get("_request_context"):
+            if measured:
+                ctx.prompt_tokens = measured
+                if not found and ctx.cache.get("active"):
+                    self.context_checkpoint.emit(ctx.measured_checkpoint(messages))
+            elif not found and "prompt_usage" in ctx.cache:
+                self.context_checkpoint.emit({k: v for k, v in ctx.cache.items() if k != "prompt_usage"})
+        budget = resolve_context_budget(self.llm_config)
+        self._projected_usage = (measured, budget) if measured and budget else None
+        calls = []
+        for call in self._current_tool_calls.values():
+            fn = call["function"]
+            from ..dependencies import tool_call_parser
+
+            args = fn.get("arguments", "{}")
+            if isinstance(args, str):
+                args = tool_call_parser.smart_parse_arguments(args, fn["name"])
+            if not isinstance(args, dict):
+                self._owner._invalid[call["id"]] = "工具参数不是有效对象，未执行"
+                self._owner._blocked.add(call["id"])
+                args = {}
+            calls.append(dict(id=call["id"], name=fn["name"], arguments=args))
+        answer = "".join(self._response_chunks)
+        activity = self.__dict__.pop("_pending_context_activity", [])
+        return dict(
+            text=answer,
+            activity=activity,
+            calls=calls,
+            usage=usage,
+            limit=budget,
+            reasoning=self._get_reasoning_content(),
+        )

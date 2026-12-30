@@ -77,8 +77,8 @@ def test_set_primary_clears_identity_cache(tmp_path, monkeypatch):
 
 def test_get_agent_tools_schema_passes_session_id(monkeypatch):
     """engine 的 agent 分支调用必须把 session_id 带到 get_builtin_tools_schema。"""
-    from plugins.conversation_engine.core.conversation import agent as agent_mod
-    from plugins.tool_runtime import toolkit
+    from plugins.session_backend.core.conversation import agent as agent_mod
+    from plugins.tool_backend import toolkit
     captured = {}
 
     def _fake_gbs(agent_manager, builtin_tools=None, session_id="", *, projection=None):

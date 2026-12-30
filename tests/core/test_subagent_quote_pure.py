@@ -2,7 +2,7 @@
 """投递幂等落 session + 实时引用段块落当前卡的纯函数测试（TDD）。"""
 from types import SimpleNamespace
 
-from plugins.conversation_engine.core.conversation.subagent_quote import apply_delivery_to_session
+from plugins.session_backend.core.conversation.subagent_quote import apply_delivery_to_session
 from plugins.qt_frontend.widgets.subagent_mail import append_mail_custom_block
 
 

@@ -8,7 +8,7 @@ from time import perf_counter_ns
 import orjson
 import pytest
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.chat_session import ChatSession
 
 
 @pytest.mark.perf

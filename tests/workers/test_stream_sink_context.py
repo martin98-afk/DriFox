@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.workers.stream_sink_context import StreamSinkContext
+from plugins.model_backend.inference.stream_sink_context import StreamSinkContext
 
 
 def test_stream_context_reads_current_worker_state():

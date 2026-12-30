@@ -13,7 +13,7 @@ import pytest
 @pytest.fixture()
 def fresh_adapter_registry(monkeypatch):
     """每用例独立 registry（绕过单例状态污染，对齐 test_model_adapter_registry）"""
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
     reg = ModelAdapterRegistry()
     monkeypatch.setattr(ModelAdapterRegistry, "get_instance", staticmethod(lambda: reg))
@@ -39,14 +39,14 @@ def _plain_config() -> dict:
 class TestChatWorkerColdStart:
     def test_deepseek_resolves_after_cold_start(self, fresh_adapter_registry):
         """冷启动（注册表空）→ deepseek 配置判定 requires_reasoning_content=True 且不抛错"""
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         worker = ModelExchange(messages=[], session_messages=[], llm_config=_opencode_deepseek_config())
         assert worker._requires_reasoning_content() is True
 
     def test_plain_model_defaults_false(self, fresh_adapter_registry):
         """冷启动 → 普通模型协议开关全 False（openai 默认语义）"""
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         worker = ModelExchange(messages=[], session_messages=[], llm_config=_plain_config())
         flags = worker._adapter_flags()
@@ -56,7 +56,7 @@ class TestChatWorkerColdStart:
 
     def test_registered_adapter_wins_without_rescan(self, fresh_adapter_registry, monkeypatch):
         """注册表已有适配器时不触发 warmup 重扫（幂等防御：adapters() 非空即跳过）"""
-        from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
+        from plugins.model_backend.contracts.model_adapter import ProtocolFlags
 
         class _FakeAdapter:
             id = "fake"
@@ -77,7 +77,7 @@ class TestChatWorkerColdStart:
             return {}
 
         monkeypatch.setattr(loader_mod, "warmup_runtime_components", _spy)
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
         worker = ModelExchange(messages=[], session_messages=[], llm_config=_plain_config())
         assert worker._requires_reasoning_content() is True
@@ -87,21 +87,21 @@ class TestChatWorkerColdStart:
 class TestSubAgentWorkerColdStart:
     def test_deepseek_resolves_after_cold_start(self, fresh_adapter_registry):
         """冷启动 → subagent_worker 对 deepseek 配置判定 True 且不抛错"""
-        from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+        from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
         executor = SubAgentExecutor.__new__(SubAgentExecutor)
         assert executor._requires_reasoning_content(_opencode_deepseek_config()) is True
 
     def test_plain_model_defaults_false(self, fresh_adapter_registry):
         """冷启动 → subagent_worker 普通模型判定 False"""
-        from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+        from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
         executor = SubAgentExecutor.__new__(SubAgentExecutor)
         assert executor._requires_reasoning_content(_plain_config()) is False
 
     def test_llm_config_none_safe(self, fresh_adapter_registry):
         """llm_config 为 None 时防御（不抛 TypeError）"""
-        from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+        from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
         executor = SubAgentExecutor.__new__(SubAgentExecutor)
         assert executor._requires_reasoning_content(None) is False

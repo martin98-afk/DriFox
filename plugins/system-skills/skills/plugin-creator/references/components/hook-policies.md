@@ -46,7 +46,7 @@ def register(registry):
 | 事件 | 判定位置 |
 |------|---------|
 | SessionStart / BuildSystemPrompt / PreUserMessage / PostUserMessage | EngineSession（插件引擎链路；主对话走 backend/agent.py） |
-| PreToolUse / PostToolUse / Stop / Pre(Actively)AssistantMessage | ChatWorker（`_should_run_hook`）+ tool_executor |
+| PreToolUse / PostToolUse / Stop / Pre(Actively)AssistantMessage | ChatWorker（`_should_run_hook`）+ tool_resources |
 | PluginChanged / TeamMail | 进程级/团队级事件，不受会话策略控制 |
 
 ### 激活方式

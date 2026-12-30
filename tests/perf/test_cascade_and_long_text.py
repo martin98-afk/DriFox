@@ -29,7 +29,7 @@ def _measure(label, run, expected):
 
 def test_large_messages(qapp):
     from plugins.qt_frontend.widgets.card_render_core import _normalize_table_blocks
-    from plugins.session_storage.utils.session_preview import get_reply_preview
+    from plugins.storage_backend.utils.session_preview import get_reply_preview
 
     source = "```sh\n" + "cat input | grep -v pattern\n" * 20000 + "```"
     _measure("table", lambda: _normalize_table_blocks(source), source)

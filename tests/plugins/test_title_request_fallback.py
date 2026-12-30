@@ -216,7 +216,7 @@ def test_placeholder_title_still_publishes(monkeypatch):
     旧守卫用「topic_summary 非空」判已有标题 → 每个新会话都直接 return，
     title.request 永不发布，标题永远不刷新。
     """
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     session = ChatSession()
     session.messages.append(
@@ -230,14 +230,14 @@ def test_placeholder_title_still_publishes(monkeypatch):
 
 @pytest.mark.parametrize("title", ["", "对话 11-12 22:30"])
 def test_is_default_title_true(title):
-    from plugins.conversation_engine.core.conversation.chat_session import is_default_title
+    from plugins.session_backend.core.conversation.chat_session import is_default_title
 
     assert is_default_title(title) is True
 
 
 @pytest.mark.parametrize("title", ["排查登录接口 500", "对话历史整理方案", "对话"])
 def test_is_default_title_false(title):
-    from plugins.conversation_engine.core.conversation.chat_session import is_default_title
+    from plugins.session_backend.core.conversation.chat_session import is_default_title
 
     assert is_default_title(title) is False
 

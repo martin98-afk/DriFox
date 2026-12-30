@@ -7,7 +7,7 @@
 
 关闭：顶栏返回按钮 / Esc / 点击遮罩空白。
 
-约束同 cards.py 与 preview.py：不导入 plugins.conversation_engine.core / plugins.qt_frontend.widgets。
+约束同 cards.py 与 preview.py：不导入 plugins.session_backend.core / plugins.qt_frontend.widgets。
 """
 
 from typing import Optional

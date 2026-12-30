@@ -307,7 +307,7 @@ def test_subagent_edit_conflicts_and_atomic_save(tmp_path, monkeypatch):
 
 
 def test_create_tool_publishes_difficulty_for_dispatch(tmp_path, monkeypatch):
-    from plugins.conversation_engine.core.conversation.agent import AgentManager
+    from plugins.session_backend.core.conversation.agent import AgentManager
     from plugins.extension_host.registries.contribution_registry import ContributionRegistry
 
     contributions = ContributionRegistry()

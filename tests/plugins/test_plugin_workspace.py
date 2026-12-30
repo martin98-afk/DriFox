@@ -96,8 +96,8 @@ else:
 def test_workspace_real_tool_without_shell(deployed, tmp_path, monkeypatch):
     from drifox_zero import sdk
 
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.loaders.plugin_tool_loader import _run_register
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     registry = ToolRegistry()
     monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)

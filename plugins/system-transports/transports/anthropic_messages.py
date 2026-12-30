@@ -5,7 +5,7 @@
 api.anthropic.com 与按模型硬分流的中转站（典型 OAIPro：gpt 系只认
 chat/completions，claude 系只认 /v1/messages，打错端点报 403）。
 
-分层（对齐 plugins.conversation_engine.contracts.protocol_transport）：
+分层（对齐 plugins.session_backend.contracts.protocol_transport）：
 - 请求组装：OpenAI 形态 api_messages → Anthropic Messages 形态（含角色合并、
   tool_calls ↔ tool_use、tool role ↔ tool_result、多模态 image_url → image）
 - 请求发出：httpx POST + SSE 行读
@@ -857,4 +857,4 @@ class AnthropicMessagesTransport:
 
 
 def register(registry):
-    registry.register(AnthropicMessagesTransport())
+    registry["model.transport.register"](AnthropicMessagesTransport())

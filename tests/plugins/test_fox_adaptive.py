@@ -9,25 +9,26 @@ import pytest
 
 from fox_runtime.adaptive import AdaptiveAudit, DelegatedLease, select_plan
 from fox_runtime.governance import RunJournal
-from plugins.conversation_engine.core.workers.runtime_strategy import Strategy, project
-from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
-from plugins.tool_runtime.execution.explicit_reads import compound_paths
-from plugins.tool_runtime.toolkit import ToolResult
+from fox_runtime.inference import Strategy, project
+from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
+from plugins.runtime_bridge.execution.explicit_reads import compound_paths
+from plugins.tool_backend.toolkit import ToolResult
 from tools.eol_guard import write_text_keep_eol
 
 
 def start(journal=None, run="run"):
     audit = AdaptiveAudit("session", "turn", journal=journal)
     audit.run_id, audit.agent_id, audit.step = run, "fox", 1
-    return Strategy(audit)
+    from plugins.runtime_bridge.execution import explicit_reads
+
+    return Strategy(audit, explicit_reads)
 
 
 def task(text, root="/isolated", model="model"):
     return NS(
-        session_messages=[dict(role="user", content=text)],
-        llm_config={"模型名称": model},
-        session_id="session",
-        tool_executor=NS(runtime_target=lambda sid, name: ("build", root, name)),
+        last_message=dict(role="user", content=text),
+        model={"模型名称": model},
+        read_target=lambda: ("build", root),
     )
 
 
@@ -68,7 +69,7 @@ def test_non_action_cannot_trigger_repair(text):
     s = start()
     assert not s.begin(task(text), eligible=True)
     assert not s.needs_check()
-    assert s.check(NS(), "已完成") == "已完成"
+    assert s.check("已完成") == "已完成"
     assert not s.audit.corrected
 
 
@@ -157,7 +158,7 @@ def test_unchanged_literal_does_not_invalidate_real_verified_edit(tmp_path):
     assert not s.audit.gaps()
     assert not change("noop-after", "x=0", "x=0").success
     assert not s.audit.gaps()
-    assert s.check(NS(), "7") == "7"
+    assert s.check("7") == "7"
     assert file.read_text() == "x=0\ny=7\n"
     assert not change("invalid", "", "y=3").success
     assert "write" in s.audit.gaps()
@@ -181,7 +182,7 @@ def test_context_uses_only_unmodified_visible_results():
 
 
 def test_followup_restores_only_intact_tool_projections_and_original_batches():
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
     from tests.core.test_codex_context import wire
     from tests.plugins.test_fox_parallel import response
 
@@ -229,14 +230,13 @@ def test_deterministic_failure_is_corrected_without_replaying_edit():
 def test_acceptance_rejects_stale_tests_then_uses_fresh_receipt():
     s = start()
     s.begin(task("修改 sample.py 并运行测试。"), eligible=False)
-    events = NS()
     passed = ToolResult(True, data={"exit_code": 0, "test_summary": "passed"})
     s.capture("old", "bash", {"command": "pytest"}, passed)
     s.capture("write", "edit", {"path": "sample.py"}, ToolResult(True, data={"write_verified": True}))
-    assert s.needs_check() and "尚未核实" in s.check(events, "测试全部通过")
-    assert not hasattr(events, "steering") and "test" in s.audit.gaps()
+    assert s.needs_check() and "尚未核实" in s.check("测试全部通过")
+    assert s.audit.corrected and "test" in s.audit.gaps()
     s.capture("new", "bash", {"command": "pytest"}, passed)
-    assert s.check(events, "测试全部通过") == "测试全部通过"
+    assert s.check("测试全部通过") == "测试全部通过"
     assert not s.audit.gaps()
 
 
@@ -248,20 +248,18 @@ def test_failed_attempt_does_not_veto_detailed_summary(draft):
     s.capture("edit", "edit", {"path": "layout.py"}, ToolResult(True, data={"write_verified": True}))
     passed = ToolResult(True, data={"exit_code": 0, "test_summary": "passed"})
     s.capture("new", "bash", {"command": "pytest -k sidebar --show-capture=no"}, passed)
-    events = NS()
-    assert s.check(events, draft) == draft
-    assert not hasattr(events, "steering") and not s.audit.corrected
+    assert s.check(draft) == draft
+    assert not s.audit.corrected
     assert s.audit.gaps() == ["test"]  # 保留未结清的回执，不能当作学习成功。
-    assert "未确认复测通过" in s.check(events, "测试全部通过。")
-    assert s.check(events, draft) == draft
+    assert "未确认复测通过" in s.check("测试全部通过。")
+    assert s.check(draft) == draft
 
 
 def test_unverified_answer_is_not_published_or_retried_forever():
     s = start()
     s.begin(task("修改 sample.py 并运行测试。"), eligible=False)
-    events = NS()
-    assert "尚未核实" in (s.check(events, "已完成") or "")
-    assert s.check(events, "尚未执行测试") == "尚未执行测试"
+    assert "尚未核实" in (s.check("已完成") or "")
+    assert s.check("尚未执行测试") == "尚未执行测试"
     s.invalidate()
     assert not s.needs_check()
 
@@ -292,12 +290,12 @@ def test_feedback_survives_reopen_and_uses_actual_next_choice(tmp_path):
     run(4, True, True)
     db = RunJournal(path)
     try:
-        alternate_provider = task(worker.session_messages[0]["content"])
-        alternate_provider.llm_config["provider_name"] = "elsewhere"
+        alternate_provider = task(worker.last_message["content"])
+        alternate_provider.model["provider_name"] = "elsewhere"
         for alt in (
             alternate_provider,
-            task(worker.session_messages[0]["content"], model="new"),
-            task(worker.session_messages[0]["content"], root="/other"),
+            task(worker.last_message["content"], model="new"),
+            task(worker.last_message["content"], root="/other"),
         ):
             s = start(db)
             assert s.begin(alt, eligible=True)
@@ -377,8 +375,8 @@ def test_delegation_denies_unlisted_and_swapped_targets(monkeypatch, tmp_path):
         assert not check(name, dict(args, path="other"))
         return ToolResult(True, content="allowed")
 
-    executor.execute = Mock(side_effect=execute)
-    child = SubAgentExecutor("child", "inspect", "look", {}, None, tool_executor=executor)
+    executor.bind = Mock(side_effect=lambda name,context,**kw: lambda args: execute(name,args,hook_context=context))
+    child = SubAgentExecutor("child", "inspect", "look", {}, None, tool_resources=executor)
     child._task_session_id = "session"
     child._runtime_grant = DelegatedLease("session", "child", "inspect", {"read"})
     monkeypatch.setattr(child, "_check_ui_tool_permission", lambda *a: "allow")
@@ -386,12 +384,12 @@ def test_delegation_denies_unlisted_and_swapped_targets(monkeypatch, tmp_path):
     def call(name):
         return dict(id="id-" + name, function=dict(name=name, arguments={"path": "x"}))
 
-    rows, _ = child._execute_tools([call("write"), call("read")])
+    rows = [child._call_child_tool(call(name)) for name in ("write","read")]
     assert [r["success"] for r in rows] == [False, True]
     child.agent_name = "other"
-    rows, _ = child._execute_tools([call("read")])
+    rows = [child._call_child_tool(call("read"))]
     assert not rows[0]["success"]
-    assert executor.execute.call_count == 1
+    assert executor.bind.call_count == 1
     child._runtime_grant.close()
     assert not child._runtime_grant.begin(("session", "child", "inspect"), "new", "read", "target")
 
@@ -446,7 +444,7 @@ def test_repair_cannot_replay_effects_or_run_arbitrary_commands():
     s = start()
     s.begin(task("修改 sample.py 并运行测试。"), eligible=False)
     s.capture("ok", "edit", {"path": "sample.py"}, ToolResult(True, data={"write_verified": True}))
-    assert "尚未核实" in s.check(NS(), "已完成")
+    assert "尚未核实" in s.check("已完成")
     entry = NS(source="plugin:system-core", metadata={"_plugin_root_kind": "system"}, danger="safe")
     assert s.correction_allowed("read", {"path": "sample.py"}, entry)
     assert not s.correction_allowed("write", {"path": "sample.py"}, entry)
@@ -458,7 +456,7 @@ def test_repair_cannot_replay_effects_or_run_arbitrary_commands():
 
 
 def _run_delivery(monkeypatch, task_text, replies):
-    from plugins.conversation_engine.registries.agent_runtime_registry import runtime_options, AgentRuntimeRegistry
+    from plugins.runtime_service.registries.agent_runtime_registry import runtime_options, AgentRuntimeRegistry
 
     runtime_options()
     driver = AgentRuntimeRegistry.get_instance().drivers()["fox-runtime"]
@@ -470,10 +468,9 @@ def _run_delivery(monkeypatch, task_text, replies):
         {"模型名称": "local-test"},
         session_id="target",
         agent_runtime=driver,
-        tool_executor=NS(_backend=None),
+        tool_resources=NS(_backend=None),
     )
     worker.runtime_temporary = True
-    worker._trigger_worker_hook = lambda *a, **kw: None
     seen, delivered, errors, saved = [], [], [], []
     worker._owner.finished_with_messages.connect(saved.append, mode="direct")
     worker._owner.content_received.connect(delivered.append, mode="direct")
@@ -500,26 +497,27 @@ def test_worker_rejects_unverified_claim_before_delivery(monkeypatch):
 
 
 def test_worker_preserves_summary_and_stores_failed_attempt_separately(monkeypatch):
-    from plugins.tool_runtime.runtime.delivery_evidence import TurnEvidence
+    from plugins.tool_backend.runtime.delivery_evidence import TurnEvidence
 
     task_text = "全屏折叠侧栏时对话区会露出来"
     draft = "已修复全屏折叠侧栏时对话区露出的问题。复测 76 passed, 2 skipped。"
-    begin = Strategy.begin
+    from plugins.session_events.session_events import TurnEvents
 
-    def with_receipts(strategy, worker, **kwargs):
-        begin(strategy, worker, **kwargs)
-        evidence = worker._session_events.evidence = TurnEvidence()
+    before = TurnEvents.before_request
+
+    def with_receipts(events, *args, **kwargs):
+        reason = before(events, *args, **kwargs)
+        evidence = events.evidence = TurnEvidence()
         entry = NS(source="plugin:system-core", name="bash")
         for cid, ok in [("red", False), ("green", True)]:
             args = {"command": "pytest -k sidebar" + (" --show-capture=no" if ok else "")}
             data = {"exit_code": int(not ok), "test_summary": "passed" if ok else "failed"}
             result = ToolResult(ok, data=data)
-            strategy.capture(cid, "bash", args, result)
             evidence.capture(cid, entry, args, result, "/workspace")
             evidence.observe([dict(name="bash", tool_call_id=cid, success=ok)])
-        return False
+        return reason
 
-    monkeypatch.setattr(Strategy, "begin", with_receipts)
+    monkeypatch.setattr(TurnEvents, "before_request", with_receipts)
     seen, delivered, final = _run_delivery(monkeypatch, task_text, [draft, draft])
     assert delivered == [draft] and len(seen) == 1
     assert final["content"] == draft

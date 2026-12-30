@@ -18,7 +18,7 @@ from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QLabel, QWidget
 
-from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -296,7 +296,7 @@ class TestProviderCardNav:
         """构建最小可用的 GlobalCardController（CardManager/注册表打桩）"""
         from unittest.mock import MagicMock
 
-        from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+        from plugins.model_backend.registries.provider_registry import ProviderRegistry
         from plugins.qt_frontend.widgets.cards.card_manager import GLOBAL_WINDOW_ID  # noqa: F401 （供断言引用）
         from plugins.qt_frontend.widgets.cards.global_card_controller import GlobalCardController
 

@@ -52,7 +52,7 @@ def test_preheat_idempotent_and_warms_targets(qapp, tmp_path, monkeypatch):
 def test_preheat_session_store_roundtrip(qapp, tmp_path, monkeypatch):
     """SessionStore 冒烟：preheat 后单例可用、库文件存在、同对象幂等"""
     import plugins.qt_frontend.utils.preheat as preheat
-    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.storage_backend.store.session_store import SessionStore
 
     monkeypatch.setattr(preheat, "_done", False, raising=False)
     preheat.preheat_process_level()
@@ -71,8 +71,8 @@ def test_plugin_tools_load_chain_nonempty(qapp):
     排 create_new_session 之后）。此处用独立 registry 实例直接驱动加载链，
     与进程级单例/加载标志的测试间状态解耦（合跑防污染）。
     """
-    from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.loaders.plugin_tool_loader import load_plugin_tools
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     fresh = ToolRegistry()
     loaded = load_plugin_tools(registry=fresh)

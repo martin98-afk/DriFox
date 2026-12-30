@@ -60,7 +60,7 @@ def _components():
 
     return exports(
         runtime_component_loader,
-        "ensure_engine_watcher",
+        "ensure_runtime_watcher",
         "warmup_component",
         "warmup_runtime_components",
         is_item_enabled="_is_item_enabled",
@@ -83,7 +83,7 @@ def _host():
 def _permission_review():
     from ..capabilities import permission_review
 
-    return exports(permission_review, "review_manifest_permissions", "footprint", "grant_issue")
+    return exports(permission_review, "review_manifest_permissions", "footprint", "grant_issue", "grant_changes")
 
 
 def _plugin_config():

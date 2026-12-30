@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.session_storage import dependencies
-from plugins.session_storage.utils.history_manager import HistoryManager
+from plugins.storage_backend import dependencies
+from plugins.storage_backend.utils.history_manager import HistoryManager
 
 
 @pytest.mark.perf

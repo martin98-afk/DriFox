@@ -28,7 +28,7 @@ NAME = "sample.py"
 
 def history(database):
     """只读当前可见的消息序列，绝不导出参数、路径、标识或对话原文。"""
-    from plugins.session_storage.store.message_log import read_messages, revision
+    from plugins.storage_backend.store.message_log import read_messages, revision
 
     totals = Counter()
     categories = {

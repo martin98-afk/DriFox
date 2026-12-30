@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """对拍脚本：候选 6 — _compute_tool_call_signature（等价验证）
 
-reference = 改前实现（2026-11-14 从 plugins/conversation_engine/core/workers/model_exchange.py:1843-1868
+reference = 改前实现（2026-11-14 从 plugins/model_backend/inference/model_exchange.py:1843-1868
 逐字复制，注意函数体内 `import json` 是标准库（遮蔽模块级 orjson as json），
 reference 保留同样结构以维持序列化语义）。被测 = 当前产品实现（真导入）。
 
@@ -59,9 +59,9 @@ def reference_compute_tool_call_signature(tool_calls: List[Dict]) -> str:
 
 # ── 被测：当前产品实现 ──────────────────────────────────────────────────────
 def load_current():
-    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    from plugins.runtime_bridge.execution.call_history import CallHistory
 
-    return ModelExchange._compute_tool_call_signature
+    return CallHistory._compute_tool_call_signature
 
 
 # ── fuzz 语料生成（覆盖 #10 用例 6 边界）────────────────────────────────────
@@ -118,15 +118,15 @@ def _run_one(fn, tcs):
 
 def main() -> int:
     print("=" * 64)
-    print("[对拍] 候选 6 — ModelExchange._compute_tool_call_signature")
-    print("reference: plugins/conversation_engine/core/workers/model_exchange.py:1843 (改前实现内嵌)")
+    print("[对拍] 候选 6 — CallHistory._compute_tool_call_signature")
+    print("reference: plugins/model_backend/inference/model_exchange.py:1843 (改前实现内嵌)")
     try:
         current = load_current()
     except Exception:
         print("[SKIP] 被测导入失败，不判定：")
         traceback.print_exc()
         return 2
-    print("被测    : plugins.conversation_engine.core.workers.model_exchange.ModelExchange._compute_tool_call_signature (真导入)")
+    print("被测    : plugins.runtime_bridge.execution.call_history.CallHistory._compute_tool_call_signature (真导入)")
 
     rng = random.Random(20261114)
     total, passed = 1000, 0

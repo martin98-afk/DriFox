@@ -18,8 +18,7 @@ register_settings_card(..., make_card_class(plugin_name))，插件零 UI 代码�
 from __future__ import annotations
 
 import base64
-import re
-from typing import Any, Dict, Optional
+from typing import Optional
 
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QIcon, QPixmap
@@ -175,119 +174,25 @@ class _ToolActionWorker(QThread):
     result_ready = pyqtSignal(object)  # ToolResult（每轮：初始/轮询各发一次）
     finished_state = pyqtSignal(str, str)  # (终态, 说明)：done/error/stopped
 
-    def __init__(self, tool: str, args: Dict[str, Any], poll, parent=None):
+    def __init__(self, plugin_name: str, spec, parent=None):
+        from threading import Event
+
         super().__init__(parent)
-        self._tool = tool
-        self._args = dict(args or {})
-        self._poll = poll  # ToolActionPoll | None
-        self._cancelled = False
+        self._plugin = plugin_name
+        self._spec = spec
+        self._cancelled = Event()
 
-    def cancel(self) -> None:
-        self._cancelled = True
+    def cancel(self):
+        self._cancelled.set()
 
-    # ── 工具调用 ──
+    def run(self):
+        from ....dependencies import settings_action
 
-    def _call_impl(self, kwargs: Dict[str, Any]) -> Any:
-        """直接调注册工具 impl（设置卡无会话上下文，构造最小 tool_ctx）"""
-        import inspect
-
-        from ....dependencies import tools_registry
-        from ....dependencies import tools_results
-
-        reg = tools_registry().get(self._tool)
-        if reg is None:
-            return tools_results.ToolResult(False, error=f"工具未注册: {self._tool}")
-        ctx = {"workdir": "", "session_id": "", "call_id": "", "env": {}, "services": {}}
         try:
-            has_ctx = "tool_ctx" in inspect.signature(reg.impl).parameters
-        except (TypeError, ValueError):
-            has_ctx = True
-        result = reg.impl(tool_ctx=ctx, **kwargs) if has_ctx else reg.impl(**kwargs)
-        return result if isinstance(result, tools_results.ToolResult) else tools_results.ToolResult(True, content=str(result))
-
-    # ── 模板与终止条件（通用） ──
-
-    @staticmethod
-    def _resolve_templates(value: Any, last_data: Dict[str, Any]) -> Any:
-        """字符串值中 {data.<key>} 占位符 → 上次结果 data 字段值；未命中保留原样"""
-        if not isinstance(value, str) or "{" not in value:
-            return value
-
-        def _sub(m: "re.Match") -> str:
-            path = m.group(1)
-            if path.startswith("data.") and path[5:] in last_data:
-                return str(last_data[path[5:]])
-            return m.group(0)
-
-        return re.sub(r"\{([a-zA-Z0-9_.]+)\}", _sub, value)
-
-    @staticmethod
-    def _match_stop(stop_when: Dict[str, Any], result) -> Optional[str]:
-        """终止条件命中检查：路径 data.<key> / error；返回命中描述或 None"""
-        rd = getattr(result, "data", None) or {}
-        for path, hits in (stop_when or {}).items():
-            hit_set = {str(h) for h in hits}
-            if path == "error":
-                if not result.success and result.error:
-                    return f"error={result.error[:120]}"
-            elif path.startswith("data.") and path[5:] in rd:
-                if str(rd[path[5:]]) in hit_set:
-                    return f"{path}={rd[path[5:]]}"
-        return None
-
-    # ── 主循环 ──
-
-    def run(self) -> None:  # noqa: C901
-        import time
-
-        from ....dependencies import tools_results
-
-        last_data: Dict[str, Any] = {}
-        result = self._call_impl(self._args)
-        self.result_ready.emit(result)
-        if not isinstance(result, tools_results.ToolResult):
-            self.finished_state.emit("error", "工具返回非法结果")
-            return
-        if not result.success:
-            self.finished_state.emit("error", str(result.error or "调用失败"))
-            return
-        last_data = result.data or {}
-
-        if self._poll is None:
-            self.finished_state.emit("done", "执行完成")
-            return
-
-        for _ in range(self._poll.max_rounds):
-            if self._cancelled:
-                self.finished_state.emit("stopped", "已取消")
-                return
-            time.sleep(self._poll.interval_ms / 1000.0)
-            if self._cancelled:
-                self.finished_state.emit("stopped", "已取消")
-                return
-
-            kwargs = {
-                k: self._resolve_templates(v, last_data)
-                for k, v in (self._poll.args or {}).items()
-            }
-            result = self._call_impl(kwargs)
-            if not isinstance(result, tools_results.ToolResult):
-                self.finished_state.emit("error", "工具返回非法结果")
-                return
-            self.result_ready.emit(result)
-            last_data = result.data or last_data if result.success else last_data
-
-            hit = self._match_stop(self._poll.stop_when, result)
-            if hit:
-                self.finished_state.emit(
-                    "done" if result.success else "error",
-                    f"终止: {hit}" + ("" if result.success else f" | {str(result.error or '')[:120]}"),
-                )
-                return
-            # 未命中终止条件：单轮失败（网络抖动/长轮询超时）不终止，继续下一轮；
-            # 仅连续失败达 max_rounds 才止，保证扫码确认这类长等待不丢
-
-        self.finished_state.emit("stopped", f"达最大轮次 {self._poll.max_rounds}")
+            state, message = settings_action(self._plugin, self._spec, self._cancelled, self.result_ready.emit)
+        except Exception as exc:
+            state, message = "error", str(exc)
+        self.finished_state.emit(state, message)
 
 
 class ToolActionDialog(QDialog):
@@ -337,7 +242,7 @@ class ToolActionDialog(QDialog):
         layout.addLayout(btn_row)
 
         # 启动 worker
-        self._worker = _ToolActionWorker(spec.tool, spec.args, spec.poll, self)
+        self._worker = _ToolActionWorker(plugin_name, spec, self)
         self._worker.result_ready.connect(self._on_result)
         self._worker.finished_state.connect(self._on_finished)
         self._worker.start()

@@ -1498,17 +1498,24 @@ class MarketplaceController(QObject):
         return None
 
     @staticmethod
-    def _installed_grant(name):
+    def _grant_target(name):
         from drifox_zero.plugin_deps import PLUGIN_NAME_RE
 
         if not PLUGIN_NAME_RE.fullmatch(name) or ".." in name:
             return None
         installer = get_installer()
-        for root in (installer._plugins_dir, installer._disabled_dir):
-            path = root / name
-            if path.is_symlink() or not path.is_dir() or not grants.record_path(path).is_file():
+        for attr in ("_plugins_dir", "_disabled_dir"):
+            if (root := getattr(installer, attr, None)) is None:
                 continue
-            manifest = installer._read_manifest_at(path)
+            path = root / name
+            if not path.is_symlink() and path.is_dir() and grants.record_path(path).is_file():
+                return path
+        return None
+
+    @classmethod
+    def _installed_grant(cls, name):
+        if (path := cls._grant_target(name)) is not None:
+            manifest = get_installer()._read_manifest_at(path)
             if isinstance(manifest, dict) and manifest.get("name", name) == name:
                 return path, manifest
         return None
@@ -1643,14 +1650,22 @@ class MarketplaceController(QObject):
         manifest = self._preview_manifest(meta)
         return grants.summarize(manifest) if manifest is not None else _unknown_permission_review()
 
+    @classmethod
+    def _update_changes(cls, name, local, manifest, current):
+        # 本地文件可能已被开发工具修改。它不能替代安装时用户确认的授权记录。
+        changes = set(grants.additions(grants.summarize(local), current))
+        if manifest is not None and (target := cls._grant_target(name)) is not None:
+            changes.update(grants.permissions.grant_changes(target, name, manifest))
+        return sorted(changes)
+
     def _build_review(self, name, review):
         review["operation"] = self._review_operations[name]
         review["ticket"] = secrets.token_hex(16)
         if review["operation"] == "update":
             local = get_installer().get_manifest_map().get(name)
             if local:
-                previous = grants.summarize(local)
-                review["added"] = grants.additions(previous, review)
+                manifest = self._preview_manifest(self._find_plugin(name))
+                review["added"] = self._update_changes(name, local, manifest, review)
                 review["previous_version"] = local.get("version")
         dependencies = []
         for meta in self._review_plans[name]:
@@ -1880,7 +1895,7 @@ class MarketplaceController(QObject):
         local = get_installer().get_manifest_map().get(name)
         manifest = meta.get("manifest") if isinstance(meta.get("manifest"), dict) else meta
         declared = self._review_manifest_for(name, meta, manifest)
-        if not local or declared is None or grants.additions(grants.summarize(local), grants.summarize(declared)):
+        if not local or declared is None or self._update_changes(name, local, declared, grants.summarize(declared)):
             return self._request_review(name, "update")
         self._async_update(deepcopy(meta))
         return {"ok": True}
@@ -2131,7 +2146,7 @@ class MarketplaceController(QObject):
                 skipped.append(name)
                 continue
             current = grants.summarize(manifest)
-            added = grants.additions(grants.summarize(local), current)
+            added = self._update_changes(name, local, manifest, current)
             batch.checks[name] = current if added else None
             if added:
                 changes.append({

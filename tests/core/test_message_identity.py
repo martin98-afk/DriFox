@@ -4,7 +4,7 @@
 import pytest
 
 from plugins.foundation.infra import message_identity as mi
-from plugins.conversation_engine.core.conversation.message_content import messages_to_api, normalize_message
+from plugins.session_backend.core.conversation.message_content import messages_to_api, normalize_message
 
 
 @pytest.fixture(autouse=True)

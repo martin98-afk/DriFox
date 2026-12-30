@@ -9,9 +9,9 @@ import pytest
 
 from drifox_zero.capabilities.pool import CapabilityDenied
 from drifox_zero.capabilities.registry import CapabilityRegistry
-from plugins.tool_runtime.loaders import plugin_tool_loader as tools
+from plugins.tool_backend.loaders import plugin_tool_loader as tools
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 _NAME = "generation-probe"
@@ -456,7 +456,7 @@ def test_tool_trial_rejects_changes_during_registration(bound, monkeypatch, chan
     assert svc._do_single_reload(_NAME, "tools")["tools"]
     previous = watcher._registry.get("trial_probe")
     write(entry, code + "VERSION = 2\n")
-    call = tools.call_entry
+    call = tools.contribute
     listing = os.listdir
 
     def unreadable(path):
@@ -483,7 +483,7 @@ def test_tool_trial_rejects_changes_during_registration(bound, monkeypatch, chan
         return result
 
     with monkeypatch.context() as patch:
-        patch.setattr(tools, "call_entry", intercept)
+        patch.setattr(tools, "contribute", intercept)
         assert not watcher.reload_plugin(_NAME)
     assert watcher._registry.get("trial_probe") is previous and previous.impl() == 1
     write(entry, code + "VERSION = 4\n")

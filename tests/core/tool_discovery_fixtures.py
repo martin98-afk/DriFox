@@ -6,16 +6,16 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-import plugins.tool_runtime.toolkit
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+import plugins.tool_backend.toolkit
 from drifox_zero import sdk
-from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from plugins.foundation.utils.config import Settings
 from plugins.assistant_hub.tools import tool_search_tools as search
-from tests.core.test_tool_executor_plugin_dispatch import _new_executor
-from plugins.conversation_engine.session_events import TurnEvents
-from plugins.tool_runtime.toolkit.tool_loading import project_tools
+from tests.core.test_tool_resources_plugin_dispatch import _new_resources
+from plugins.session_events.session_events import TurnEvents
+from plugins.tool_backend.toolkit.tool_loading import project_tools
 
 
 @pytest.fixture
@@ -23,14 +23,14 @@ def lab(tmp_path, monkeypatch):
     cfg = SimpleNamespace(ai_capability_management=SimpleNamespace(value=True))
     monkeypatch.setattr(Settings, "get_instance", lambda: cfg)
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
-    monkeypatch.setattr(plugins.tool_runtime.toolkit, "_plugin_tools_loaded", True)
+    monkeypatch.setattr(plugins.tool_backend.toolkit, "_plugin_tools_loaded", True)
     reg = ToolRegistry()
     monkeypatch.setattr(ToolRegistry, "_instance", reg)
     monkeypatch.setattr(search, "ToolRegistry", ToolRegistry, raising=False)
     monkeypatch.setattr(search, "normalize_tool_name", lambda s: s)
     search.register(_PluginRegistryProxy(reg, "assistant_hub"))
     state = SimpleNamespace(reg=reg, setting=cfg.ai_capability_management, failed=set(), calls=[], denied=set())
-    state.ex = _new_executor()
+    state.ex = _new_resources()
     state.ex._denied_tools_for_call = lambda *a: state.denied
 
     def add(name, desc, impl=None):
@@ -56,7 +56,7 @@ def lab(tmp_path, monkeypatch):
         }
 
     def call(tool, **args):
-        return state.ex.execute(tool, args, hook_context=state.ctx)
+        return state.ex.bind(tool, context=state.ctx)(args)
 
     def discover(*queries, **kw):
         result = call("tool_search", mode="discover", queries=list(queries), **kw)
@@ -91,7 +91,7 @@ def _worker(lab, text="帮我找到上周应该报销的那张票", sid="sid"):
     cfg = SimpleNamespace(tool_loading=SimpleNamespace(value="auto"), pinned_tools=SimpleNamespace(value=[]))
     worker = SimpleNamespace(
         session_messages=session.messages,
-        tool_executor=lab.ex,
+        tool_resources=lab.ex,
         tools=project_tools(lab.reg.schemas(), cfg),
         _append_to_api_cache=Mock(),
     )
@@ -112,7 +112,7 @@ def direct(lab, tmp_path):
         lab.session.add_user_message(text, _turn_id="turn")
         lab.worker = SimpleNamespace(
             session_messages=lab.session.messages,
-            tool_executor=lab.ex,
+            tool_resources=lab.ex,
             tools=lab.reg.schemas(),
             _append_to_api_cache=Mock(),
         )
@@ -121,7 +121,7 @@ def direct(lab, tmp_path):
 
     def invoke(tool, **args):
         cid = f"private-call-{len(lab.session.messages)}"
-        result = lab.ex.execute(tool, args, call_id=cid, hook_context=lab.ctx)
+        result = lab.ex.bind(tool, call_id=cid, context=lab.ctx)(args)
         lab.session.messages.append({"role": "tool", "tool_call_id": cid, "name": tool, "content": "private-result"})
         lab.events.before_request(lab.worker, lab.notes)
         return result

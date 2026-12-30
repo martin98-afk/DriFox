@@ -62,10 +62,10 @@ def test_repeated_image_key():
 
 
 def test_batch_and_screenshot(monkeypatch, tmp_path):
-    from plugins.conversation_engine.core.workers import model_exchange
-    from plugins.session_storage.store import session_repository
-    from plugins.session_storage.utils import image_utils
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.model_backend.inference import model_exchange
+    from plugins.storage_backend.store import session_repository
+    from plugins.storage_backend.utils import image_utils
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     monkeypatch.setattr(model_exchange, "resolve_model_capabilities", lambda cfg: {"supports_vision": True})
     monkeypatch.setattr(image_utils, "_COMPRESS_CACHE", OrderedDict())

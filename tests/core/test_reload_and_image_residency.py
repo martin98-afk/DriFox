@@ -7,8 +7,8 @@ import weakref
 from collections import OrderedDict
 from sys import getsizeof
 
-from plugins.conversation_engine.core.hooks.hook_manager import HookWorker
-from plugins.session_storage.store import session_repository as repo
+from plugins.hook_dispatch.core.hooks.hook_manager import HookWorker
+from plugins.storage_backend.store import session_repository as repo
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -36,7 +36,7 @@ def test_unload_during_import_does_not_restore_handler(tmp_path, monkeypatch):
     config = str(tmp_path / "hooks.json")
     write_text_keep_eol(
         tmp_path / "handler.py",
-        "from plugins.conversation_engine.core.hooks.hook_manager import HookWorker\n"
+        "from plugins.hook_dispatch.core.hooks.hook_manager import HookWorker\n"
         "HookWorker._clear_relative_func_cache()\ndef run(): return 42\n",
     )
     run = HookWorker._import_relative_function(".handler:run", config)
@@ -76,7 +76,7 @@ def test_revive_budget_keeps_response_and_isolates_sources(tmp_path, monkeypatch
 
 
 def test_omitted_images_release_payloads_and_keep_scanning(tmp_path, monkeypatch):
-    from plugins.session_storage.utils import image_utils
+    from plugins.storage_backend.utils import image_utils
 
     class Payload(str):
         pass

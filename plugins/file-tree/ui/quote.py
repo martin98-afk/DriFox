@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """引用到输入框 —— 文件胶囊 / 选区引用
 
-两条通路（都走能力池，不 import plugins.conversation_engine.core / plugins.qt_frontend.widgets）：
+两条通路（都走能力池，不 import plugins.session_backend.core / plugins.qt_frontend.widgets）：
 
 1. ``window.host`` → 宿主窗口 → ``input_area.insert_file_mention()``：
    插原生 @ 文件胶囊（与用户手打 @ 的呈现完全一致）

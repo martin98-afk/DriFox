@@ -347,7 +347,7 @@ def test_provider_wall_ready_before_first_display(qtbot, monkeypatch):
 def test_open_wall_while_registry_is_loading(leave, qtbot, monkeypatch):
     from threading import Event, get_ident
 
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     card = LLMSettingsCard()
     qtbot.addWidget(card)

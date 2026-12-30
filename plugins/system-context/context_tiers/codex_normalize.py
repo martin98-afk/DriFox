@@ -109,4 +109,4 @@ class CodexNormalizeTier:
 
 
 def register(registry):
-    registry.register(CodexNormalizeTier())
+    registry["context.tier.register"](CodexNormalizeTier())

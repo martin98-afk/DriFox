@@ -29,8 +29,8 @@ if str(PROJECT_ROOT) not in sys.path:
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from plugins.extension_host.managers.plugin_manager import PluginManager
-from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.loaders.plugin_tool_loader import PluginToolWatcher
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 # 临时插件名：需在 enabled_plugins 白名单，否则被加载过滤跳过
 _TEST_PLUGIN = "enable-link-test"
@@ -72,7 +72,7 @@ def _make_plugin_dir(tmp_path: Path, name: str) -> Path:
     tools_dir = plugin_dir / "tools"
     tools_dir.mkdir(parents=True)
     (tools_dir / "link_tool.py").write_text(
-        "from plugins.tool_runtime.toolkit.registry import DANGER_SAFE\n"
+        "from plugins.tool_backend.toolkit.registry import DANGER_SAFE\n"
         "def register(registry):\n"
         "    registry.register('link_tool', {'type': 'function', 'function': {'name': 'link_tool'}},\n"
         "                impl=lambda **kw: 'ok', danger=DANGER_SAFE)\n",
@@ -109,7 +109,7 @@ class TestEnableDisableToolLinkage:
 
         watcher = _make_watcher(tmp_path)
         monkeypatch.setattr(
-            "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
+            "plugins.tool_backend.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
         )
 
         # 禁用状态 → 工具未注册
@@ -130,7 +130,7 @@ class TestEnableDisableToolLinkage:
 
         watcher = _make_watcher(tmp_path)
         monkeypatch.setattr(
-            "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
+            "plugins.tool_backend.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
         )
 
         # 先启用 → 工具注册
@@ -149,7 +149,7 @@ class TestEnableDisableToolLinkage:
 
         watcher = _make_watcher(tmp_path)
         monkeypatch.setattr(
-            "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
+            "plugins.tool_backend.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
         )
 
         pm.enable_plugin(_TEST_PLUGIN)
@@ -167,7 +167,7 @@ class TestEnableDisableToolLinkage:
 
         watcher = _make_watcher(tmp_path)
         monkeypatch.setattr(
-            "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
+            "plugins.tool_backend.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
         )
 
         pm.enable_plugin(_TEST_PLUGIN)
@@ -204,7 +204,7 @@ class TestPersistAcrossRestart:
 
         watcher = _make_watcher(tmp_path)
         monkeypatch.setattr(
-            "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
+            "plugins.tool_backend.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
         )
 
         # 先确保启用（工具注册），再禁用
@@ -240,7 +240,7 @@ class TestPersistAcrossRestart:
 
         watcher = _make_watcher(tmp_path)
         monkeypatch.setattr(
-            "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
+            "plugins.tool_backend.loaders.plugin_tool_loader.ensure_plugin_tool_watcher", lambda: watcher
         )
 
         # disable → enable 恢复

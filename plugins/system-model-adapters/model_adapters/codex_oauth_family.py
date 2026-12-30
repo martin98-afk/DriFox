@@ -35,4 +35,4 @@ class CodexOAuthFamilyAdapter:
 
 def register(registry):
     """系统插件注册入口 — 由 runtime_component_loader.scan_roots 调用。"""
-    registry.register(CodexOAuthFamilyAdapter())
+    registry["model.adapter.register"](CodexOAuthFamilyAdapter())

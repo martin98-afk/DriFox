@@ -99,16 +99,16 @@ def drive_services(root, chat, registry, report):
         results[key] = value
         return value
 
-    from plugins.tool_runtime.execution.workspace import executor_for
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.execution.workspace import executor_for
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
-    executor = executor_for(chat.backend.tool_executor.scope_id)
+    executor = executor_for(chat.backend.tool_resources.scope_id)
     assert executor is not None
     entry = ToolRegistry.get_instance().get("plugin_inspect")
     assert entry is not None and entry.source == "plugin:system-diagnostics"
 
     def inspect_consumer(plugin="zero-consumer"):
-        run = executor._execute_registered_tool(
+        run = executor.bind_python(
             entry, {"action": "detail", "plugin": plugin}, chat.backend.selected_session_id
         )
         result = run()

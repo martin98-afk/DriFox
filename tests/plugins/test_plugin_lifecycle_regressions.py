@@ -46,7 +46,7 @@ def test_theme_reload_drops_disabled_plugin(tmp_path, monkeypatch):
 
 
 def test_template_sources_respect_disabled_plugin(tmp_path, monkeypatch):
-    from plugins.tool_runtime.team.template_manager import TemplateManager
+    from plugins.tool_backend.team.template_manager import TemplateManager
     from plugins.extension_host.managers.plugin_manager import PluginManager
     from plugins.foundation.utils import app_paths as utils
 
@@ -62,7 +62,7 @@ def test_template_sources_respect_disabled_plugin(tmp_path, monkeypatch):
 
 
 def test_cleared_hotkey_stays_unbound(monkeypatch):
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands.command_manager import CommandManager
     from plugins.qt_frontend.tray_manager import TrayManager
 
     monkeypatch.setattr(CommandManager, "get_instance", lambda: SimpleNamespace(

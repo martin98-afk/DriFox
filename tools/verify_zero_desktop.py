@@ -109,14 +109,14 @@ def drive(app, root):
     from drifox_zero.capabilities.registry import CapabilityRegistry
     from drifox_zero.distribution import bundled
 
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
     from plugins.extension_host.host import PluginHostService
     from plugins.extension_host.managers.plugin_manager import PluginManager
     from plugins.foundation.utils.app_paths import get_app_data_dir
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
     from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
     from tools.eol_guard import write_text_keep_eol
 
     host = PluginHostService.get_instance()

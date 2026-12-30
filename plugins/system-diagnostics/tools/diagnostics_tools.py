@@ -2,7 +2,7 @@
 """
 系统工具插件 — 诊断（get_diagnostics 完整实现）
 
-从主程序 plugins/tool_runtime/toolkit/diagnostics_tools.py 整体迁移（工具插件化）：
+从主程序 plugins/tool_backend/toolkit/diagnostics_tools.py 整体迁移（工具插件化）：
 - DiagnosticsTools 类：LSP CLI 诊断（pyright/mypy/flake8/tsc/eslint/shellcheck）
 - impl 通过 tool_ctx["workdir"] 驱动，不依赖主程序 services
 """

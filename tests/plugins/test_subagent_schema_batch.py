@@ -2,7 +2,7 @@
 
 import pytest
 
-from plugins.session_storage.utils.db_manager import DatabaseManager
+from plugins.storage_backend.utils.db_manager import DatabaseManager
 from tests.plugins.test_subagent_threads import AgentThreadStore, store as thread_store
 
 

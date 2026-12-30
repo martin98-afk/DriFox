@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-import plugins.tool_runtime.toolkit as tools_pkg
+import plugins.tool_backend.toolkit as tools_pkg
 
 
 @pytest.fixture()
@@ -19,11 +19,11 @@ def _reset_flags(monkeypatch):
     monkeypatch.setattr(tools_pkg, "_plugin_tools_last_fail_ts", 0.0)
     calls = {"load": 0, "watcher": 0}
     monkeypatch.setattr(
-        "plugins.tool_runtime.loaders.plugin_tool_loader.load_plugin_tools",
+        "plugins.tool_backend.loaders.plugin_tool_loader.load_plugin_tools",
         lambda: calls.__setitem__("load", calls["load"] + 1) or {"p": {"t"}},
     )
     monkeypatch.setattr(
-        "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher",
+        "plugins.tool_backend.loaders.plugin_tool_loader.ensure_plugin_tool_watcher",
         lambda: calls.__setitem__("watcher", calls["watcher"] + 1),
     )
     return calls
@@ -47,7 +47,7 @@ def test_failure_keeps_flag_unset_and_throttles_retry(_reset_flags, monkeypatch)
     def _boom():
         raise RuntimeError("plugin file locked")
 
-    monkeypatch.setattr("plugins.tool_runtime.loaders.plugin_tool_loader.load_plugin_tools", _boom)
+    monkeypatch.setattr("plugins.tool_backend.loaders.plugin_tool_loader.load_plugin_tools", _boom)
     monkeypatch.setattr(tools_pkg.time, "monotonic", lambda: 1000.0)
 
     tools_pkg._ensure_plugin_tools_loaded()
@@ -56,7 +56,7 @@ def test_failure_keeps_flag_unset_and_throttles_retry(_reset_flags, monkeypatch)
 
     # 60s 内：节流直接返回，加载链不再被触发
     monkeypatch.setattr(tools_pkg.time, "monotonic", lambda: 1030.0)
-    monkeypatch.setattr("plugins.tool_runtime.loaders.plugin_tool_loader.load_plugin_tools", lambda: calls.__setitem__("load", calls["load"] + 1) or {})
+    monkeypatch.setattr("plugins.tool_backend.loaders.plugin_tool_loader.load_plugin_tools", lambda: calls.__setitem__("load", calls["load"] + 1) or {})
     tools_pkg._ensure_plugin_tools_loaded()
     assert calls["load"] == 0, "节流窗口内不得重试加载"
 
@@ -68,13 +68,13 @@ def test_retry_allowed_after_throttle_window(_reset_flags, monkeypatch):
     def _boom():
         raise RuntimeError("transient")
 
-    monkeypatch.setattr("plugins.tool_runtime.loaders.plugin_tool_loader.load_plugin_tools", _boom)
+    monkeypatch.setattr("plugins.tool_backend.loaders.plugin_tool_loader.load_plugin_tools", _boom)
     monkeypatch.setattr(tools_pkg.time, "monotonic", lambda: 1000.0)
     tools_pkg._ensure_plugin_tools_loaded()
     assert tools_pkg._plugin_tools_loaded is False
 
     # 61s 后 + 加载链恢复 → 重试成功置位
-    monkeypatch.setattr("plugins.tool_runtime.loaders.plugin_tool_loader.load_plugin_tools", lambda: calls.__setitem__("load", calls["load"] + 1) or {})
+    monkeypatch.setattr("plugins.tool_backend.loaders.plugin_tool_loader.load_plugin_tools", lambda: calls.__setitem__("load", calls["load"] + 1) or {})
     monkeypatch.setattr(tools_pkg.time, "monotonic", lambda: 1061.0)
     tools_pkg._ensure_plugin_tools_loaded()
     assert tools_pkg._plugin_tools_loaded is True, "节流窗过后重试应放行并置位"
@@ -85,11 +85,11 @@ def test_success_after_failure_stops_retry(_reset_flags, monkeypatch):
     """失败→恢复→成功置位后不再重试（失败时间戳不再影响）。"""
     calls = _reset_flags
 
-    monkeypatch.setattr("plugins.tool_runtime.loaders.plugin_tool_loader.load_plugin_tools", lambda: (_ for _ in ()).throw(RuntimeError("x")))
+    monkeypatch.setattr("plugins.tool_backend.loaders.plugin_tool_loader.load_plugin_tools", lambda: (_ for _ in ()).throw(RuntimeError("x")))
     monkeypatch.setattr(tools_pkg.time, "monotonic", lambda: 1000.0)
     tools_pkg._ensure_plugin_tools_loaded()
 
-    monkeypatch.setattr("plugins.tool_runtime.loaders.plugin_tool_loader.load_plugin_tools", lambda: calls.__setitem__("load", calls["load"] + 1) or {})
+    monkeypatch.setattr("plugins.tool_backend.loaders.plugin_tool_loader.load_plugin_tools", lambda: calls.__setitem__("load", calls["load"] + 1) or {})
     monkeypatch.setattr(tools_pkg.time, "monotonic", lambda: 2000.0)
     tools_pkg._ensure_plugin_tools_loaded()
     assert tools_pkg._plugin_tools_loaded is True

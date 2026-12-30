@@ -13,7 +13,7 @@
 import httpx
 import pytest
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.model_backend.inference.model_exchange import ModelExchange
 from tests.core.protocol_test_helpers import FakeChatTransport, FakeStreamSink
 
 
@@ -80,7 +80,7 @@ def _make_worker(fake_client, monkeypatch):
         lambda transport=None: FakeStreamSink(result=(True, True)),
     )
     # 加速：任何退避等待不真睡
-    monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange.time.sleep", lambda s: None)
+    monkeypatch.setattr("plugins.model_backend.inference.model_exchange.time.sleep", lambda s: None)
     return worker, fake_transport
 
 
@@ -184,7 +184,7 @@ def test_handle_error_uses_lazy_registry(monkeypatch):
 
 def test_sdk_initialization_failure_still_notifies_session(monkeypatch):
     """SDK 连异常类也无法导入时，独立会话必须收到一次结束通知。"""
-    from plugins.conversation_engine.core.workers import model_exchange
+    from plugins.model_backend.inference import model_exchange
 
     def broken_sdk():
         raise ValueError("private diagnostic")

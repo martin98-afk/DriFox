@@ -159,8 +159,8 @@ def test_narrow_terminal_help_and_resize(qtbot, tmp_path):
 
 
 def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
-    from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.loaders.plugin_tool_loader import load_plugin_tools
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
     from tools.eol_guard import write_text_keep_eol
 
     plugins = Path(__file__).resolve().parents[2] / "plugins"

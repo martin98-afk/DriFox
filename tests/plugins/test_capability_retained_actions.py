@@ -7,14 +7,14 @@ import pytest
 
 from drifox_zero.capabilities import bootstrap
 from plugins.extension_host.capabilities import resolve
-from plugins.tool_runtime.capabilities.facets import FACETS
+from plugins.tool_backend.capabilities.facets import FACETS
 from drifox_zero.capabilities.facets import ReadOnlyFacade
 from drifox_zero.capabilities.pool import CapabilityDenied
 from plugins.foundation.capabilities import ui_core
 from plugins.session_storage.capabilities.db_guard import PluginDBProxy
 from drifox_zero.capabilities.registry import CapabilityRegistry
 from plugins.extension_host.managers.plugin_manager import PluginManager
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture
@@ -190,7 +190,7 @@ def test_ui_filter_registered_via_sdk_is_released_with_ui(env, plugin_reload_hos
 
 
 def test_filter_only_tool_trial_failure_and_replacement_use_real_sdk(env, plugin_reload_host, monkeypatch):
-    from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
+    from plugins.tool_backend.loaders.plugin_tool_loader import PluginToolWatcher
     from tools.eol_guard import write_text_keep_eol as write
 
     _, tools = env

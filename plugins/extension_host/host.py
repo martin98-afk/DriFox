@@ -17,6 +17,7 @@ from .dependencies import dispatch
 
 from . import reload_events
 from drifox_zero.kernel import COMPONENT_ORDER, plugin_inactive
+from drifox_zero.loaders.registration import registrations
 
 # 读取期过滤型组件：细项开关在**读取/执行链路上**判定，改配置即生效，
 # 不需要重载 registry（见 PluginHostService.on_plugin_item_toggled）。
@@ -695,7 +696,7 @@ class PluginHostService:
         """后台预热 HTTP 栈（httpx 及其依赖）。
 
         httpx 首次导入实测 1.6s（连带 click/pygments/urllib.request/http.client）。
-        它最终一定要导入（chat_worker 发请求、config_sync），放在启动同步段会
+        它最终一定要导入（运行时 发请求、config_sync），放在启动同步段会
         直接冻结 UI；放后台线程则与插件装载并行。失败不影响功能（各调用点仍
         会自行惰性导入）。
         """
@@ -2615,10 +2616,7 @@ class PluginHostService:
                 if enabled and not work.is_new_plugin and self._wait_for_service(work):
                     continue
             bound = enabled and (
-                comp in {
-                    "model_adapters", "loop_policies", "storages", "serializers", "tools",
-                    "stream_sinks", "transports", "hook_policies", "engines", "agent_runtimes", "context_tiers", "budget_resolvers",
-                }
+                (comp in registrations() and registrations()[comp][1].get("turn_bound", True))
                 or (comp == "services" and bundled().get(work.name, {}).get("system_services", {}).get("turn_bound"))
             )
             # 共享服务使用会话分派，组件使用写时快照。只串行化提交，不等待其它回合结束。

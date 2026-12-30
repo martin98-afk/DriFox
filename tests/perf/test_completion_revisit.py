@@ -5,7 +5,7 @@ from itertools import cycle
 import pytest
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from plugins.conversation_engine.core.commands.command_manager import CommandParameter
+from plugins.session_backend.core.commands.command_manager import CommandParameter
 from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 from plugins.qt_frontend.widgets.cards.floating.file_mention_card import FileMentionCard
 from tests.perf.test_ui_interactions import _sample

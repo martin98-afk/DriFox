@@ -12,7 +12,7 @@ from tests.ui.test_history_first_paint import _reset_to_empty_session, _seed_his
 def test_visual_delivery(ui_app, qtbot, ui_capture, tmp_path, request):
     from plugins.extension_host.managers.plugin_manager import PluginManager
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     mw, tm = ui_app["chat_window"], ui_app["tm"]
     qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
@@ -73,7 +73,7 @@ def test_visual_delivery(ui_app, qtbot, ui_capture, tmp_path, request):
 def test_streaming_artifacts_and_explicit_markdown(ui_app, qtbot, ui_capture, monkeypatch, request):
     from plugins.extension_host.managers.plugin_manager import PluginManager
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
-    from plugins.tool_runtime.toolkit.result import ToolResult
+    from plugins.tool_backend.toolkit.result import ToolResult
 
     mw = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)

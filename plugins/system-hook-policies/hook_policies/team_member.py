@@ -44,4 +44,4 @@ class TeamMemberHookPolicy:
 
 
 def register(registry):
-    registry.register(TeamMemberHookPolicy())
+    registry["hook.policy.register"](TeamMemberHookPolicy())

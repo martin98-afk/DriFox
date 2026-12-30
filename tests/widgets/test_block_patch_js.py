@@ -224,7 +224,9 @@ def _extract_patch_js() -> str:
     j = src.find("// ===== B1 差量渲染：未闭合尾部行内渲染")
     seg = src[i:j]
     # f-string 双花括号还原成 JS 单花括号
-    return seg.replace("{{", "{").replace("}}", "}")
+    from plugins.qt_frontend.utils.motion import Animations
+
+    return seg.replace("{Animations.HOVER_MS}", str(Animations.HOVER_MS)).replace("{{", "{").replace("}}", "}")
 
 
 def _node_available() -> str | None:

@@ -340,8 +340,8 @@ def test_real_load_registers_timer_tool(plugin_enabled, monkeypatch):
 
     验证 manifest components/门禁/loader/register 全链路，"timer" 真实进注册表。
     """
-    from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.loaders.plugin_tool_loader import load_plugin_tools
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     # 隔离真实目录扫描，退出时还原上一份已经预热过的注册表。
     monkeypatch.setattr(ToolRegistry, "_instance", None)

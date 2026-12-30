@@ -117,7 +117,7 @@ def test_slow_reader_does_not_republish_old_title(manager, monkeypatch):
 def test_mixed_projection_reuses_ordinary_rows_and_refreshes_team_details(manager, monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.session_storage import dependencies
+    from plugins.storage_backend import dependencies
 
     info = {"title": "旧标题", "preview": "旧首问"}
     monkeypatch.setattr(

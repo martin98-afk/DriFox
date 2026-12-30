@@ -17,7 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl  # noqa: E402
+from plugins.session_backend.core.conversation.engine_session import EngineSessionImpl# noqa: E402
 
 @pytest.fixture()
 def build_session():
@@ -25,7 +25,7 @@ def build_session():
     sess = EngineSessionImpl(
         engine_name="test-prompt-cache",
         get_model_config=lambda: {"模型名称": "m"},
-        tool_executor=None,
+        tool_resources=None,
         agent_manager=None,
         backend=None,
     )

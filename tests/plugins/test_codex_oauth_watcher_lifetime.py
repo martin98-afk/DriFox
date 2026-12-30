@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from drifox_zero import sdk
-from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+from plugins.model_backend.registries.provider_registry import ProviderRegistry
 from tests.plugins.test_codex_oauth_reset_notify import _load
 from tests.plugins.test_provider_entry_lifetime import env as provider_env
 from tools.eol_guard import write_text_keep_eol

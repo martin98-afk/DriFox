@@ -1,4 +1,4 @@
-"""真实插件加载、Worker 审批、ToolExecutor、QuickJS 进程与结果隔离。"""
+"""真实插件加载、Worker 审批、ToolResources、QuickJS 进程与结果隔离。"""
 
 import json
 import multiprocessing
@@ -8,18 +8,18 @@ from pathlib import Path
 
 import pytest
 
-from plugins.tool_runtime.execution.tool_executor import ToolExecutor
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.tool_backend.execution.resources import ToolResources
+from tests.runtime_probe import runtime_port
 from tests.runtime_probe import call_payload
-from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.loaders.plugin_tool_loader import _run_register
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture
 def worker(tmp_path, monkeypatch):
     # 本夹具只装两组真实工具，不让别名查询启动全局 watcher 并污染后续测试。
-    monkeypatch.setattr("plugins.tool_runtime.toolkit._plugin_tools_loaded", True)
-    from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
+    monkeypatch.setattr("plugins.tool_backend.toolkit._plugin_tools_loaded", True)
+    from plugins.tool_backend.toolkit.tool_name_mapper import ToolNameMapper
 
     monkeypatch.setattr(ToolNameMapper, "_alias_snapshot", None)
     reg = ToolRegistry()
@@ -29,11 +29,11 @@ def worker(tmp_path, monkeypatch):
         assert _run_register(reg, plugin, root / plugin / "tools" / f"{filename}.py", root, {})
     (tmp_path / "a.py").write_bytes(b"# private-body\ndef hello(): pass\n")
     (tmp_path / "b.py").write_bytes(b"x = 42\n")
-    executor = ToolExecutor(workdir=str(tmp_path))
+    executor = ToolResources(workdir=str(tmp_path))
     tools = [reg.get(name).schema for name in ("programmatic", "glob", "list", "read", "grep")]
     cleanup = reg.get("programmatic").impl.__globals__["_close_launcher"]
-    yield ModelExchange(
-        [], [], {}, tools=tools, tool_executor=executor, permission_check_callback=lambda *_: "allow"
+    yield runtime_port(
+        [], [], {}, tools=tools, tool_resources=executor, permission_check_callback=lambda *_: "allow"
     )
     cleanup()
 
@@ -65,9 +65,9 @@ def test_search_then_read_without_parsing_display_text(worker):
 def test_pipeline(worker, monkeypatch):
     seen = []
     worker.permission_check_callback = lambda name, args: seen.append(name) or "allow"
-    original = worker.tool_executor._try_recover_mcp_prefix
+    original = worker.tool_resources._try_recover_mcp_prefix
     monkeypatch.setattr(
-        worker.tool_executor,
+        worker.tool_resources,
         "_try_recover_mcp_prefix",
         lambda name: "mcp__other__read" if name == "read" else original(name),
     )
@@ -100,7 +100,7 @@ def test_denied(worker, monkeypatch, block):
     elif block == "toggle":
         worker.permission_check_callback = lambda name, args: "deny" if name == "read" else "allow"
     elif block == "role":
-        monkeypatch.setattr(worker.tool_executor, "_denied_tools_for_call", lambda *_: {"read"})
+        monkeypatch.setattr(worker.tool_resources, "_denied_tools_for_call", lambda *_: {"read"})
     elif block == "hidden":
         worker.tools = worker.tools[:1]
     else:
@@ -181,7 +181,7 @@ def test_post_hook_replaces_structured_data(worker, monkeypatch):
         return []
 
     backend = SimpleNamespace(hook_manager=SimpleNamespace(trigger_event=on_event), session_manager=None)
-    monkeypatch.setattr(worker.tool_executor, "_backend", backend)
+    monkeypatch.setattr(worker.tool_resources, "_backend", backend)
     monkeypatch.setattr(worker, "_should_run_hook", lambda event: True)
     output = invoke(worker, "emit(tools.read({path:'a.py'}).text)")
     assert ("PreToolUse", "read") in events and ("PostToolUse", "read") in events
@@ -191,7 +191,7 @@ def test_post_hook_replaces_structured_data(worker, monkeypatch):
 def test_hook_block_is_recoverable(worker, monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.core.hooks.hook_manager import HookDecision
+    from plugins.hook_dispatch.core.hooks.hook_manager import HookDecision
 
     def block(event, context, **kwargs):
         if event == "PreToolUse" and context["tool_name_native"] == "read":
@@ -201,7 +201,7 @@ def test_hook_block_is_recoverable(worker, monkeypatch):
         return []
 
     backend = SimpleNamespace(hook_manager=SimpleNamespace(trigger_event=block), session_manager=None)
-    monkeypatch.setattr(worker.tool_executor, "_backend", backend)
+    monkeypatch.setattr(worker.tool_resources, "_backend", backend)
     monkeypatch.setattr(worker, "_should_run_hook", lambda event: True)
     output = invoke(
         worker,
@@ -251,9 +251,9 @@ def test_edit_parameters_are_required_before_dispatch_and_empty_means_delete(wor
     assert "edits" not in short["properties"]
     assert set(batch.schema["function"]["parameters"]["required"]) == {"path", "edits", "description"}
     args = {"path": "b.py", "description": "修订"}
-    result = worker.tool_executor.execute("edit", args)
+    result = worker.tool_resources.bind("edit")(args)
     assert not result.success and "oldString" in result.error and "newString" in result.error
-    result = worker.tool_executor.execute("edit", dict(args, oldString="missing", newString=""))
+    result = worker.tool_resources.bind("edit")(dict(args, oldString="missing", newString=""))
     assert not result.success and "newString" not in result.error
     output = invoke(
         worker,
@@ -315,7 +315,7 @@ def test_dynamic_write_edit_read(worker, tmp_path):
 
 
 def test_forwarded_plugin(worker):
-    from plugins.tool_runtime.toolkit.result import ToolResult
+    from plugins.tool_backend.toolkit.result import ToolResult
 
     load_tools("assistant_hub", "tool_search_tools")
     expose(worker, "tool_execute")
@@ -385,7 +385,7 @@ def test_mcp_nested(worker, monkeypatch, mode):
     import threading
     from types import SimpleNamespace
     from concurrent.futures import Future
-    from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
+    from plugins.tool_backend.toolkit.mcp_tools import MCPClientManager
 
     calls = []
 
@@ -414,11 +414,11 @@ def test_mcp_nested(worker, monkeypatch, mode):
         name="demo", tools=[tool], session=SimpleNamespace(call_tool=call_tool), enabled=False, submit_call=submit
     )
     mgr._connections = {"demo": conn}
-    monkeypatch.setattr(worker.tool_executor._builtin_tools, "_mcp_manager", mgr)
+    monkeypatch.setattr(worker.tool_resources._builtin_tools, "_mcp_manager", mgr)
     load_tools("assistant_hub", "tool_search_tools")
     expose(worker, "tool_execute")
     if mode == "deny":
-        monkeypatch.setattr(worker.tool_executor, "_denied_tools_for_call", lambda *_: {"mcp"})
+        monkeypatch.setattr(worker.tool_resources, "_denied_tools_for_call", lambda *_: {"mcp"})
     if mode == "offline":
         mgr._ephemeral.clear()
 
@@ -837,8 +837,8 @@ def test_defer_todos_and_artifact_alias(worker):
         """,
     )
     assert json.loads(output) == [[], [], False], output
-    todo_keys = [k for k in worker.tool_executor._window_state if str(k).startswith("todo")]
-    assert all(not worker.tool_executor.window_state_get(k) for k in todo_keys)
+    todo_keys = [k for k in worker.tool_resources._window_state if str(k).startswith("todo")]
+    assert all(not worker.tool_resources.window_state_get(k) for k in todo_keys)
     assert results[-1].to_dict()["todos"] == []
     assert [item["description"] for item in results[-1].artifacts] == ["源码", "示例"]
 
@@ -1066,14 +1066,14 @@ def test_script_rejects_oversize_before_decoding(worker, tmp_path):
 
 
 def test_nested_team_check_uses_calling_session(worker, monkeypatch):
-    from plugins.tool_runtime.execution.nested_calls import NestedCalls
+    from plugins.runtime_bridge.execution.nested_calls import NestedCalls
 
     registry = ToolRegistry.get_instance()
     parent = registry.get("programmatic")
     child = registry.get("read")
     monkeypatch.setattr(child, "team_only", True)
     monkeypatch.setattr(worker, "session_id", "background")
-    monkeypatch.setattr(worker.tool_executor, "_check_team_member", lambda sid: sid == "background")
+    monkeypatch.setattr(worker.tool_resources, "_check_team_member", lambda sid: sid == "background")
     calls = NestedCalls(worker, "p", parent)
     assert calls._allowed("read", child, {"read"}, set())
     assert not calls._allowed("read", child, set(), set())

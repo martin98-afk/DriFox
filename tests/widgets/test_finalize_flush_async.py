@@ -79,7 +79,7 @@ class TestInflightWaitTimeout:
 
     def test_default_timeout_at_most_2s(self):
         sys.path.insert(0, str(_REPO_ROOT))
-        from plugins.session_storage.utils.history_manager import HistoryManager
+        from plugins.storage_backend.utils.history_manager import HistoryManager
 
         sig = inspect.signature(HistoryManager._wait_inflight_saves)
         default = sig.parameters["timeout"].default

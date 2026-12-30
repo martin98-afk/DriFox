@@ -27,7 +27,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 import plugins.qt_frontend.main_widget as mw
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
 
 
 def _make_widget(initial_messages: list) -> mw.OpenAIChatToolWindow:
@@ -112,7 +112,7 @@ def test_undo_interrupted_replayed_turn_and_restore(qapp):
 
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-    from plugins.conversation_engine.core.conversation.message_content import find_turn_index, group_messages_for_display
+    from plugins.session_backend.core.conversation.message_content import find_turn_index, group_messages_for_display
 
     earlier = {"role": "user", "content": "继续", "_turn_id": "earlier"}
     hook = {"role": "user", "content": "本轮上下文", "_hook_event": "PreUserMessage"}
@@ -140,7 +140,7 @@ def test_undo_interrupted_replayed_turn_and_restore(qapp):
     widget._message_batch = group_messages_for_display(session.messages)
     widget._batch_cards = [[before], [card], [reply]]
     widget._is_streaming = False
-    widget.backend = SimpleNamespace(tool_executor=None)
+    widget.backend = SimpleNamespace(tool_resources=None)
     widget._finalize_local_session_mutation = MagicMock()
     widget._show_undo_delete_card = MagicMock()
     widget._restore_input_after_undo = MagicMock()
@@ -191,9 +191,9 @@ def test_last_question_cleanup_retries_and_cannot_be_saved_by_late_finalize():
 
 
 def test_clear_removes_sqlite_history_and_restore_reuses_session_id(tmp_path, monkeypatch, qapp):
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils import history_manager
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils import history_manager
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     monkeypatch.setattr(DatabaseManager, "_instance", None)

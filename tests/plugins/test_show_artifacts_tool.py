@@ -108,7 +108,7 @@ def test_empty_paths_fails(tmp_path):
 def test_primary_visual_delivery_guide(monkeypatch):
     import json
 
-    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
+    from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
     from plugins.foundation.utils.config import Settings
 
     root = _REPO_ROOT / "plugins/artifacts-manager"
@@ -146,7 +146,7 @@ def test_primary_visual_delivery_guide(monkeypatch):
     assert "绝对路径" in hint and "board.webp" not in hint
     assert not delivered("first")
     assert delivered("second") == hint
-    # ToolExecutor 传给 matcher 的是注册表首个别名，钩子上下文还保留原生名。
+    # ToolResources 传给 matcher 的是注册表首个别名，钩子上下文还保留原生名。
     for alias in ("present_files", "show_files", "Show_artifacts"):
         assert not delivered(alias, alias, "show_artifacts", "已放入成果栏：index.html")
         assert delivered(alias, alias, "show_artifacts", "已放入成果栏：![预览](/demo.png)") == hint
@@ -235,7 +235,7 @@ def test_visual_hint_for_write_uses_target_and_ignores_file_body():
 
 
 def test_media_references_in_both_protocols(tmp_path):
-    from plugins.conversation_engine.core.conversation.message_content import (
+    from plugins.session_backend.core.conversation.message_content import (
         messages_to_api,
         messages_to_responses_input,
     )

@@ -23,7 +23,7 @@
 本测试使用真实构造器装配状态和模型元数据（不启动线程、不发请求）。
 """
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.model_backend.inference.model_exchange import ModelExchange
 
 _TOOL_CALL_ASSISTANT = {
     "role": "assistant",

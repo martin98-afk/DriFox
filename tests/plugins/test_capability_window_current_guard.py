@@ -6,7 +6,7 @@
    dict），但 9 个调用点做方法调用 → `AttributeError: 'dict' object has no
    attribute '_on_history_session_selected'`，历史会话切换失效。
 2. 2026-10-29：能力池全量收敛。插件原先
-   - 直连 `plugins.session_storage.utils.history_manager.HistoryManager` 单例取历史数据
+   - 直连 `plugins.storage_backend.utils.history_manager.HistoryManager` 单例取历史数据
    - 用 `_call_window("_on_xxx", ...)` 反射宿主窗口 17 个私有方法
    - 用 `getattr(win, "_current_project"/"_current_session_id"/"_window_id")`
      读宿主私有字段

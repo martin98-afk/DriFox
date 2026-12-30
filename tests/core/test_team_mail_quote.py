@@ -5,9 +5,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import message_content as messages
-from plugins.conversation_engine.core.conversation.backend import _format_hook_output
-from plugins.conversation_engine.core.conversation.projection import current_round
+from plugins.session_backend.core.conversation import message_content as messages
+from plugins.session_backend.core.conversation.backend import _format_hook_output
+from plugins.session_backend.core.conversation.projection import current_round
 
 SENDER = "sender-membership-0001"
 RECEIVER = "receiver-membership-0002"

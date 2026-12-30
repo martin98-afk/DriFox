@@ -16,8 +16,8 @@ import pytest
 
 from plugins.extension_host.loaders import tool_preflight as prep
 from plugins.extension_host.loaders._tool_split import split
-from plugins.tool_runtime.loaders import plugin_tool_loader as loader
-from plugins.tool_runtime.loaders import _deferred_tools as lazy
+from plugins.tool_backend.loaders import plugin_tool_loader as loader
+from plugins.tool_backend.loaders import _deferred_tools as lazy
 from tools.eol_guard import write_text_keep_eol as write
 
 SOURCE = """
@@ -328,8 +328,8 @@ def test_prepared_private_helper_is_single_use_and_rechecked(entry, monkeypatch)
 
 
 def test_idle_business_resource_in_use_and_invalidated_during_load(monkeypatch):
-    from plugins.tool_runtime.toolkit import capability_embeddings as vectors
-    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+    from plugins.tool_backend.toolkit import capability_embeddings as vectors
+    from plugins.tool_backend.toolkit.capability_index import CapabilityIndex
 
     class Encoder:
         def __init__(self, path):

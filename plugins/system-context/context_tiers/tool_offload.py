@@ -28,7 +28,7 @@ from typing import Any, Dict, List
 from drifox_zero.sdk import CACHE_NONE, STAGE_INGEST, TierOutcome, cfg_int, offload_skip_tools, tool_registry_api, use
 from loguru import logger
 
-tool_result_persister = use("service.tool_runtime:tool_result_persister")
+tool_result_persister = use("service.tool_service:tool_result_persister")
 
 _CHARS_PER_TOKEN = 4  # 节省字符 → token 的粗算口径（仅用于 stats 统计）
 
@@ -148,4 +148,4 @@ class ToolOffloadTier:
 
 def register(registry):
     """系统插件注册入口 — 被 runtime_component_loader.scan_roots 调用。"""
-    registry.register(ToolOffloadTier())
+    registry["context.tier.register"](ToolOffloadTier())

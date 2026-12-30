@@ -87,7 +87,7 @@ def test_codex_transport_thinking_on_keeps_summary(transport):
 
 def test_codex_by_provider_name_without_api_url_or_registry(transport, monkeypatch):
     """不传 API_URL 且 adapter 注册表未初始化时，按 provider_name 仍能识别 Codex backend"""
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
     empty_reg = ModelAdapterRegistry()
     monkeypatch.setattr(ModelAdapterRegistry, "get_instance", staticmethod(lambda: empty_reg))
@@ -109,7 +109,7 @@ def test_generic_openai_responses_unaffected(transport):
 
 
 def test_create_stream_applies_store_false_via_process_flags(transport, codex_adapter):
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
     captured = {}
 

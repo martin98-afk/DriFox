@@ -17,7 +17,7 @@ import pytest
 
 def _make_engine(messages=None, system_prompt="sys", budget_fn=None):
     """最小 UIEngine 装配（绕过 Qt/Backend 初始化，只留快照计算所需依赖）"""
-    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+    from plugins.session_backend.core.engines.ui.engine import UIEngine
 
     session = SimpleNamespace()
     session.messages = messages or [{"role": "user", "content": "你好"}]
@@ -39,7 +39,7 @@ def _make_engine(messages=None, system_prompt="sys", budget_fn=None):
     # 工具快照冻结：键与 _tools_snapshot_key("s1") 一致，避免触达 agent_manager
     engine._tools_snapshot = {"key": ("s1", "build", False), "tools": [], "hash": "empty"}
     engine._tools_schema_cache = {"key": None, "timestamp": 0.0, "tokens": None}
-    engine._tool_executor = None
+    engine._tool_resources = None
     engine._backend = None
     return engine, session
 
@@ -56,7 +56,7 @@ def _cfg(context_limit):
 @pytest.fixture()
 def budget_from_config():
     """预算按 llm_config 实际算（走真实 resolve_context_budget）"""
-    from plugins.conversation_engine.core.context.budget import resolve_context_budget
+    from plugins.context_pipeline.core.context.budget import resolve_context_budget
 
     return resolve_context_budget
 
@@ -122,7 +122,7 @@ def test_resolve_context_limit_reads_declaration():
     resolve_context_limit——两者口径不一致时，用户在弹窗里填的值只改标签
     不改实际预算。
     """
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_context_limit
+    from plugins.model_backend.core.modelmeta.model_capabilities import resolve_context_limit
 
     cfg = {"模型名称": "custom-model", "provider_name": "Custom", "声明_上下文长度": 500000}
     assert resolve_context_limit(cfg) == 500000
@@ -130,7 +130,7 @@ def test_resolve_context_limit_reads_declaration():
 
 def test_declaration_beats_explicit_saved_value():
     """声明层高于 saved_providers 的「上下文长度」（用户在弹窗显式声明的意图更强）"""
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_context_limit
+    from plugins.model_backend.core.modelmeta.model_capabilities import resolve_context_limit
 
     cfg = {
         "模型名称": "custom-model",
@@ -144,7 +144,7 @@ def test_declaration_beats_explicit_saved_value():
 
 def test_invalid_declaration_falls_through():
     """声明值非法（非数字/非正）→ 跳过该层，不抛错，回落到普通链"""
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_context_limit
+    from plugins.model_backend.core.modelmeta.model_capabilities import resolve_context_limit
 
     for bad in ("abc", 0, -1):
         cfg = {"模型名称": "custom-model", "provider_name": "Custom", "上下文长度": 128000, "声明_上下文长度": bad}
@@ -153,7 +153,7 @@ def test_invalid_declaration_falls_through():
 
 def test_declaration_flows_into_budget():
     """声明经预算链落到 budget_tokens（端到端，与圆环同源）"""
-    from plugins.conversation_engine.core.context.budget import resolve_context_budget
+    from plugins.context_pipeline.core.context.budget import resolve_context_budget
 
     budget = resolve_context_budget(
         {"模型名称": "custom-model", "provider_name": "Custom", "声明_上下文长度": 500000}
@@ -265,7 +265,7 @@ def test_overrides_callback_skips_destroyed_window():
 
 @pytest.mark.parametrize("change", ["usage", "checkpoint", "history", "session", "force"])
 def test_ring_rejects_obsolete_snapshot(change, monkeypatch):
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, QTimer
 
     window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
@@ -348,7 +348,7 @@ def test_new_session_resets_cache_and_keeps_initial_snapshot(qtbot, budget_from_
 
 
 def test_local_usage_waits_for_calibrated_snapshot(monkeypatch):
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, QTimer
 
     session = ChatSession()
@@ -368,7 +368,7 @@ def test_local_usage_waits_for_calibrated_snapshot(monkeypatch):
 
 def test_empty_snapshot_does_not_paint_zero_and_retries(monkeypatch):
     """切到被回收的会话：engine 未就绪返回空快照 → 不得画 0%，补刷等引擎就绪。"""
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, QTimer
 
     window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
@@ -400,7 +400,7 @@ def test_empty_snapshot_does_not_paint_zero_and_retries(monkeypatch):
 
 def test_empty_snapshot_retry_is_bounded(monkeypatch):
     """engine 始终不就绪时空快照补刷必须限次，防无限 singleShot 循环。"""
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, QTimer
 
     window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)

@@ -9,7 +9,7 @@ from collections import OrderedDict
 import pytest
 from markdown import Markdown
 
-from plugins.conversation_engine.core.workers import prompt_prefix
+from plugins.model_backend.inference import prompt_prefix
 from plugins.qt_frontend.widgets.card_markdown import new_card_markdown
 
 pytestmark = pytest.mark.perf

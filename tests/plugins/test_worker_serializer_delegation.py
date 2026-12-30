@@ -9,9 +9,9 @@ messages_to_responses_input 经 SerializerRegistry 委托，调用点零改动�
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import message_content as mc
-from plugins.conversation_engine.contracts.message_serializer import SerializeContext, SerializeResult
-from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
+from plugins.session_backend.core.conversation import message_content as mc
+from plugins.model_backend.contracts.message_serializer import SerializeContext, SerializeResult
+from plugins.model_backend.contracts.model_adapter import ProtocolFlags
 
 
 class _MockSerializer:
@@ -40,7 +40,7 @@ class _MockSerializer:
 @pytest.fixture()
 def fresh_serializer_registry(monkeypatch):
     """每用例独立 registry（绕过单例状态污染）"""
-    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
+    from plugins.model_backend.registries.serializer_registry import SerializerRegistry
 
     reg = SerializerRegistry()
     monkeypatch.setattr(SerializerRegistry, "get_instance", staticmethod(lambda: reg))

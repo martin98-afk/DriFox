@@ -24,7 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from plugins.tool_runtime.toolkit.registry import DANGER_SAFE, ToolRegistry
+from plugins.tool_backend.toolkit.registry import DANGER_SAFE, ToolRegistry
 
 
 pytestmark = pytest.mark.usefixtures("isolated_tools")
@@ -40,7 +40,7 @@ class TestDuplicateRegistration:
 
     def _proxy(self, registry, plugin_name, root=None):
         """构造插件注册代理（与 loader 注入一致：source 强制 plugin:<name>）"""
-        from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+        from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
 
         return _PluginRegistryProxy(registry, plugin_name, root=root, root_tracker={})
 

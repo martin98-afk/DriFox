@@ -272,7 +272,7 @@ uv run python main.py
 <details>
 <summary><strong>命令行、离屏自测与开发文档</strong></summary>
 
-桌面界面位于 `plugins/qt_frontend/`，对话和会话由 `plugins/conversation_engine/` 提供。参见[插件架构与 Qt 热重载](docs/plugins/drifox-zero.md)。
+桌面界面位于 `plugins/qt_frontend/`，会话入口由 `plugins/session_service/` 发布。后端分层见[四层插件架构](docs/plugins/backend-layers.md)。参见[插件架构与 Qt 热重载](docs/plugins/drifox-zero.md)。
 
 只运行对话和已启用的 IM 时，可用 `uv run --no-default-groups python cli.py serve`。Electron 主进程可以用标准输入输出接入，移动客户端可以通过受保护的本机 HTTP 接口接入。两者共用会话命令、状态和事件，详见[接入其它前端](docs/plugins/frontend.md)。
 

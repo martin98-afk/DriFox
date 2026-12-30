@@ -1,0 +1,124 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "model_backend",
+  "display_name": {
+    "zh": "统一模型实现"
+  },
+  "description": "供应商、模型协议、传输与流式响应",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "model.implementation.register",
+    "service.context_service:activity_api",
+    "service.context_service:budget_api",
+    "service.context_service:context_policy_api",
+    "service.context_service:context_policy_registry_api",
+    "service.context_service:pipeline",
+    "service.event_service:session_events_api",
+    "service.extension_host:bind_imports",
+    "service.extension_host:components",
+    "service.extension_host:manager",
+    "service.extension_host:roots",
+    "service.extension_host:tool_preflight",
+    "service.foundation:configuration",
+    "service.foundation:constants",
+    "service.foundation:dispatch",
+    "service.foundation:event_bus",
+    "service.foundation:http_client",
+    "service.foundation:memory_governor",
+    "service.foundation:model_http",
+    "service.foundation:paths",
+    "service.foundation:perf_jsonl",
+    "service.foundation:settings",
+    "service.foundation:tokens",
+    "service.hook_service:conversation_hooks",
+    "service.hook_service:hook_manager_api",
+    "service.runtime_service:loop_policy",
+    "service.runtime_service:runtime_audit_api",
+    "service.session_service:clients_api",
+    "service.session_service:message_content_api",
+    "service.session_service:session_io",
+    "service.session_storage:image_utils",
+    "service.session_storage:session_files",
+    "service.tool_service:invocations",
+    "service.tool_service:registry",
+    "service.tool_service:results",
+    "service.tool_service:teams",
+    "service.tool_service:tool_call_parser",
+    "service.tool_service:tool_result_persister"
+  ],
+  "system_services": {
+    "contract_only": true,
+    "turn_bound": true,
+    "implements": {
+      "model.provider_catalog": "provider_catalog",
+      "model.model_selection": "model_selection",
+      "model.provider_models": "provider_models",
+      "model.model_refresh": "model_refresh",
+      "model.cache_usage": "cache_usage",
+      "model.completion": "completion",
+      "model.transport_choices": "transport_choices",
+      "model.message_serializer": "message_serializer",
+      "model.model_adapter": "model_adapter",
+      "model.model_adapter_registry": "model_adapter_registry",
+      "model.model_catalog": "model_catalog",
+      "model.model_declarations": "model_declarations",
+      "model.model_discovery": "model_discovery",
+      "model.model_meta": "model_meta",
+      "model.model_metadata": "model_metadata",
+      "model.protocol_dispatch": "protocol_dispatch",
+      "model.provider_loader": "provider_loader",
+      "model.provider_profiles": "provider_profiles",
+      "model.provider_registry": "provider_registry",
+      "model.provider_save_plan": "provider_save_plan",
+      "model.request_control": "request_control",
+      "model.selector_data": "selector_data",
+      "model.serializer_registry": "serializer_registry",
+      "model.stream_sink": "stream_sink",
+      "model.stream_sink_registry": "stream_sink_registry",
+      "model.stream_validation": "stream_validation",
+      "model.transport_registry": "transport_registry",
+      "model.selection_api": "selection_api",
+      "model.request_control_api": "request_control_api",
+      "model.tool_requests": "tool_requests",
+      "model.requests": "requests",
+      "model.provider_profile_api": "provider_profile_api",
+      "model.retry_helper_api": "retry_helper_api",
+      "model.model_capabilities_api": "model_capabilities_api",
+      "model.inference": "inference",
+      "model.model_exchange_api": "model_exchange_api",
+      "model.error_handler_api": "error_handler_api",
+      "model.protocol_dispatch_api": "protocol_dispatch_api"
+    }
+  },
+  "reload_paths": {
+    "capabilities": [
+      "services"
+    ],
+    "contracts": [
+      "services"
+    ],
+    "core": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ],
+    "inference": [
+      "services"
+    ],
+    "loaders": [
+      "services"
+    ],
+    "registries": [
+      "services"
+    ]
+  }
+}

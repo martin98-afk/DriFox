@@ -39,4 +39,4 @@ class SubagentDefaultHookPolicy:
 
 
 def register(registry):
-    registry.register(SubagentDefaultHookPolicy())
+    registry["hook.policy.register"](SubagentDefaultHookPolicy())

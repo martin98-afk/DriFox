@@ -7,10 +7,10 @@ from contextlib import closing
 import pytest
 from PyQt5.QtCore import QEventLoop, QObject, QTimer
 
-from plugins.session_storage.store import serde
-from plugins.session_storage.store.session_store import SessionStore
+from plugins.storage_backend.store import serde
+from plugins.storage_backend.store.session_store import SessionStore
 from plugins.qt_frontend.utils import preheat
-from plugins.session_storage.utils.db_manager import DatabaseManager
+from plugins.storage_backend.utils.db_manager import DatabaseManager
 
 
 @pytest.fixture

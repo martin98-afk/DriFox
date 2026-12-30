@@ -8,11 +8,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.context.builder import ContextBudgetAllocator
-from plugins.conversation_engine.core.conversation.adapters.ui import UIConversationAdapter
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.engines.ui.engine import UIEngine, InputPreparation
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from plugins.context_pipeline.core.context.builder import ContextBudgetAllocator
+from plugins.session_backend.core.conversation.adapters.ui import UIConversationAdapter
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.engines.ui.engine import UIEngine, InputPreparation
+from plugins.model_backend.inference.model_exchange import ModelExchange
 from drifox_zero import sdk
 from plugins.foundation.utils.config import Settings
 from tests.core.tool_discovery_fixtures import lab as lab
@@ -33,7 +33,7 @@ def _prepare(lab, task):
     cfg.mcp_enabled = SimpleNamespace(value=False)
     engine = UIEngine.__new__(UIEngine)
     engine._current_agent = "build"
-    engine._tool_executor = None
+    engine._tool_resources = None
     engine._aggregate_tools = lambda sid: (lab.reg.schemas(), {})
     adapter = UIConversationAdapter(SimpleNamespace(context_builder=ContextBudgetAllocator(None)), None)
 
@@ -53,7 +53,7 @@ def _prepare(lab, task):
         current_agent="build",
         window_workdir=".",
         agent_manager=None,
-        tool_executor=lab.ex,
+        tool_resources=lab.ex,
         tools_provider=provide,
     )
     prep.run()
@@ -113,7 +113,7 @@ def _run(lab, monkeypatch, tmp_path, size, request, *, case="normal"):
         messages=prepared,
         session_messages=session.get_context_messages(),
         session_id=session.session_id,
-        tool_executor=lab.ex,
+        tool_resources=lab.ex,
         tools=tools,
         llm_config=config,
     )
@@ -176,7 +176,6 @@ def _run(lab, monkeypatch, tmp_path, size, request, *, case="normal"):
 
     monkeypatch.setattr(worker, "_make_api_call", model)
     monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
-    monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
     worker.finished_with_messages.connect(session.set_messages)
     worker.error_occurred.connect(errors.append)
     worker.run()

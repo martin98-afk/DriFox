@@ -19,13 +19,13 @@ import httpx
 
 from openai import APIError
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
-from plugins.conversation_engine.core.workers.error_handler.error_classifier import (
+from plugins.model_backend.inference.model_exchange import ModelExchange
+from plugins.model_backend.inference.error_handler.error_classifier import (
     ErrorClassifier,
     FailoverReason,
     get_error_classifier,
 )
-from plugins.conversation_engine.core.workers.error_handler.retry_helper import is_retriable_error
+from plugins.model_backend.inference.error_handler.retry_helper import is_retriable_error
 
 
 # ============================================================================
@@ -86,7 +86,7 @@ def _make_worker(fake_client, monkeypatch):
     worker._chat_transport = FakeChatTransport(fake_client)
     worker._stream_sink_override = FakeStreamSink(result=(True, True))
     # 加速：重试等待不真睡（真实逻辑中每 0.5s 检查一次取消标志）
-    monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange.time.sleep", lambda s: None)
+    monkeypatch.setattr("plugins.model_backend.inference.model_exchange.time.sleep", lambda s: None)
     return worker
 
 

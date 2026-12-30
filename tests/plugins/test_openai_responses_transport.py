@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.contracts.stream_sink import StreamInterruptedError
+from plugins.model_backend.contracts.stream_sink import StreamInterruptedError
 
 _PLUGIN = Path(__file__).resolve().parent.parent.parent / "plugins" / "system-transports"
 _MODULE_PATH = _PLUGIN / "transports" / "openai_responses.py"
@@ -250,7 +250,7 @@ def test_create_stream_headers_timeout(transport):
     ],
 )
 def test_responses_cache_usage_is_already_in_input(transport, extra, expected):
-    from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
+    from plugins.model_backend.inference.cache_tracker import CacheHitRateTracker
 
     usage = SimpleNamespace(input_tokens=4096, output_tokens=20, **extra)
     event = next(iter(transport.to_events([_ev("response.completed", response=SimpleNamespace(usage=usage))])))
@@ -297,7 +297,7 @@ def test_responses_instruction_prefix(transport, model, url, prefix):
 
 
 def test_codex_tool_round_preserves_prefix_and_observed_body(transport):
-    from plugins.conversation_engine.core.workers.prompt_prefix import snapshot
+    from plugins.model_backend.inference.prompt_prefix import snapshot
 
     config = _cfg(模型名称="gpt-6.2-sol", API_URL="https://chatgpt.com/backend-api/codex")
     messages = [{"role": "system", "content": "规则"}, {"role": "user", "content": "question"}]

@@ -78,7 +78,7 @@ def test_plugin_list_refresh(qapp, qtbot, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("tools", [False, True])
 def test_checkpoint(tools):
-    from plugins.conversation_engine.contracts.context_policy import prefix_digest
+    from plugins.context_pipeline.contracts.context_policy import prefix_digest
 
     history = []
     for i in range(800):

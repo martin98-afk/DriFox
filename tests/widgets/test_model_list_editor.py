@@ -17,7 +17,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QApplication
 
-from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -190,7 +190,7 @@ class TestEditorConstruction:
         崩溃史：星标退役后残留 setDefaultModel 调用（预置分支），用户点开
         编辑既有服务商即 AttributeError。本例锁死全部分支。
         """
-        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
         from plugins.qt_frontend.widgets.cards.settings.provider_edit_card import ProviderEditCard
 
         reg = ProviderRegistry()
@@ -226,7 +226,7 @@ class TestEditorConstruction:
 
     def test_provider_edit_card_constructs_with_preset(self, qapp, monkeypatch):
         """用户实测路径：编辑卡 + preset_provider 构造不崩（P1 崩溃点）"""
-        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
         reg = ProviderRegistry()
         reg.register(
@@ -243,7 +243,7 @@ class TestEditorConstruction:
 
     def test_provider_edit_card_constructs_edit_mode(self, qapp, monkeypatch):
         """编辑态构造同样不崩（另一条构造分支）"""
-        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
         reg = ProviderRegistry()
         reg.register(ProviderDef(name="DeepSeek", api_url="https://api.deepseek.com"), source="plugin:test")

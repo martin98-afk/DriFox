@@ -44,7 +44,7 @@ def _items(combo):
 @pytest.fixture()
 def transports():
     """注册 fake transport 插件（含 openai_responses），测后按 source 清理"""
-    from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+    from plugins.model_backend.registries.transport_registry import TransportRegistry
 
     class _FakeTransport:
         def __init__(self, tid, display_name):

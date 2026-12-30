@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from plugins.extension_host.loaders import runtime_component_loader as runtime
-from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
-from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
+from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from tools.eol_guard import write_text_keep_eol
 
@@ -37,7 +37,7 @@ def isolated_policies(plugin_reload_host, monkeypatch):
     loader = runtime.RuntimeComponentLoader("loop_policies", registry)
     loader.scan_roots(roots)
     watcher = runtime._RuntimeWatcher(loader, "loop_policies")
-    monkeypatch.setattr(runtime, "ensure_loop_policy_watcher", lambda: watcher)
+    monkeypatch.setattr(runtime, "ensure_runtime_watcher", lambda component: watcher)
     yield roots, registry, svc
     loader.unload_plugin("reload-example")
 
@@ -112,8 +112,8 @@ def test_context_component_manifest_and_removal(plugin_reload_host, monkeypatch)
     monkeypatch.setattr(ContextPolicyRegistry, "get_instance", lambda: registry)
     monkeypatch.setattr(runtime, "_plugin_roots", lambda: [pm._SYSTEM_PLUGIN_DIR])
     # 还原模块级持久 loader 和会话 fixture 已加载的内置模块。
-    for attr in ("_context_tier_loader", "_budget_resolver_loader"):
-        monkeypatch.setattr(runtime, attr, None)
+    for component in ("context_tiers", "budget_resolvers"):
+        monkeypatch.delitem(runtime._loaders, component, raising=False)
     for key, module in sys.modules.copy().items():
         if key.startswith(("drifox_rt_context_tiers_system-context_", "drifox_rt_budget_resolvers_system-context_")):
             monkeypatch.setitem(sys.modules, key, module)

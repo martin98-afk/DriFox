@@ -690,7 +690,7 @@ def test_lazy_card_keeps_detached_blocks_and_renders_only_on_mount(qapp, monkeyp
     card = mc.MessageCard(role="assistant")
     card._lazy_rendered = False
     render = Mock(wraps=mc.engine_messages.content_to_markdown)
-    monkeypatch.setattr("plugins.conversation_engine.core.conversation.message_content.content_to_markdown", render)
+    monkeypatch.setattr("plugins.session_backend.core.conversation.message_content.content_to_markdown", render)
     source = [{"type": "tool_result", "name": "bulk", "arguments": {"rows": ["<tool>visible"]}}]
     card.set_content(source)
     source[0]["arguments"]["rows"][0] = "caller mutation"

@@ -7,7 +7,7 @@
 重度工具会话下 hook 估算可达圆环 2~3 倍 → 圆环显示 50% 时 hook 已判 80%+，
 自动压缩提前触发。
 
-修复：tool_executor._get_context_usage_info / model_exchange PreAssistantMessage
+修复：tool_resources._get_context_usage_info / Hook 插件 PreAssistantMessage
 注入统一改走 backend.get_context_usage_snapshot（与圆环同源）。
 """
 
@@ -16,12 +16,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+from plugins.hook_dispatch.tool_hooks import ToolHooks
 
 
-def _make_executor(backend) -> ToolExecutor:
-    """轻量构造 ToolExecutor（__new__ 绕过 __init__，仅初始化本路径依赖）"""
-    ex = ToolExecutor.__new__(ToolExecutor)
+def _make_executor(backend) -> ToolHooks:
+    """轻量构造 ToolHooks（__new__ 绕过 __init__，仅初始化本路径依赖）"""
+    ex = ToolHooks.__new__(ToolHooks)
     ex._backend = backend
     return ex
 
@@ -138,7 +138,7 @@ class TestHookRatioMatchesRing:
 
         # 圆环（engine 快照）在无 API 值时的 used = est_total（含截断投影）
         # 这里不构建完整 engine，用同一截断函数构造快照返回值模拟圆环口径
-        from plugins.conversation_engine.core.context.builder import prune_tool_result
+        from plugins.context_pipeline.core.context.builder import prune_tool_result
 
         approx = []
         for m in messages:
@@ -162,17 +162,17 @@ class TestHookRatioMatchesRing:
 
 
 class TestChatWorkerHookInjectionAlignment:
-    """model_exchange PreAssistantMessage 注入同样走快照口径"""
+    """Hook 插件 PreAssistantMessage 注入同样走快照口径"""
 
     def test_injection_uses_snapshot(self):
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.hook_dispatch.conversation_hooks import ConversationHooks
 
         session = _make_session([{"role": "user", "content": "hi"}], api_tokens=777, api_count=1, from_api=True)
         backend = _make_backend(session, snapshot_ret={"used_tokens": 777, "budget_tokens": 1000})
-        worker = ModelExchange.__new__(ModelExchange)
+        worker = ConversationHooks.__new__(ConversationHooks)
         worker.llm_config = {"模型名称": "test-model"}
 
-        count, limit = ModelExchange._hook_context_usage(worker, backend)
+        count, limit = ConversationHooks._hook_context_usage(worker, backend)
 
         assert (count, limit) == (777, 1000)
         _, kwargs = backend.get_context_usage_snapshot.call_args
@@ -180,14 +180,14 @@ class TestChatWorkerHookInjectionAlignment:
         assert kwargs.get("from_api") is True
 
     def test_injection_fallback(self):
-        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+        from plugins.hook_dispatch.conversation_hooks import ConversationHooks
 
         session = _make_session([{"role": "user", "content": "x" * 500}])
         backend = _make_backend(session, snapshot_ret={})
-        worker = ModelExchange.__new__(ModelExchange)
+        worker = ConversationHooks.__new__(ConversationHooks)
         worker.llm_config = {"模型名称": "test-model"}
 
-        count, limit = ModelExchange._hook_context_usage(worker, backend)
+        count, limit = ConversationHooks._hook_context_usage(worker, backend)
 
         assert count > 0 and limit > 0
 

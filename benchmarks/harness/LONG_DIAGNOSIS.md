@@ -70,12 +70,12 @@ Fox 在 SQL、邮件和排程中都在第 2 次模型请求发出了 write。此
 
 ### 本地账本会漏计回传推理
 
-[发送序列化器](../../plugins/system-serializers/serializers/openai.py)会为工具调用保留 `reasoning_content`。[宿主审计](../../plugins/conversation_engine/core/workers/runtime_audit.py)的 `segments()` 在快照 `256aa7e4c` 中对这类消息只统计正文、工具调用和函数定义。固定一个 read 调用，仅把合成推理字段从空字符串换成 40,000 个 ASCII 字符，两次估计都是 18。新实测中也观察到非零回传长度。
+[发送序列化器](../../plugins/system-serializers/serializers/openai.py)会为工具调用保留 `reasoning_content`。[宿主审计](../../plugins/runtime_bridge/execution/runtime_audit.py)的 `segments()` 在快照 `256aa7e4c` 中对这类消息只统计正文、工具调用和函数定义。固定一个 read 调用，仅把合成推理字段从空字符串换成 40,000 个 ASCII 字符，两次估计都是 18。新实测中也观察到非零回传长度。
 
 应给发送阶段单独记录回传推理的字节数和估计量，避免保存原文，最终计量继续使用提供方 usage。这个差异只影响本地归因。原始榜单直接读上游回执。跨轮推理回传涉及模型协议，不能直接删掉来降低统计数字。下面的最小复现只构造占位字符，不读取用户会话。
 
 ```python
-from plugins.conversation_engine.core.workers.runtime_audit import segments
+from plugins.runtime_bridge.execution.runtime_audit import segments
 
 call = {"id": "call_1", "function": {"name": "read", "arguments": "{}"}}
 msg = {"role": "assistant", "content": "", "tool_calls": [call]}

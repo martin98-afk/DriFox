@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from drifox_zero import sdk
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from plugins.assistant_hub.tools import tool_search_tools as search
 
 
@@ -205,12 +205,12 @@ def test_discovery_to_forwarded_execution(monkeypatch, catalog):
     import json
     import re
 
-    import plugins.tool_runtime.toolkit
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
-    from tests.core.test_tool_executor_plugin_dispatch import _new_executor
+    import plugins.tool_backend.toolkit
+    from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from tests.core.test_tool_resources_plugin_dispatch import _new_resources
 
     monkeypatch.setattr(ToolRegistry, "_instance", catalog.reg)
-    monkeypatch.setattr(plugins.tool_runtime.toolkit, "_plugin_tools_loaded", True)
+    monkeypatch.setattr(plugins.tool_backend.toolkit, "_plugin_tools_loaded", True)
     search.register(_PluginRegistryProxy(catalog.reg, "assistant_hub"))
     calls = []
 
@@ -229,10 +229,8 @@ def test_discovery_to_forwarded_execution(monkeypatch, catalog):
         definition = schema(name, description)
         definition["function"]["parameters"] = {"type": "object", "properties": properties}
         assert catalog.reg.register(name, definition, impl=impl, danger="safe", source="plugin:test")
-    executor = _new_executor()
-    result = executor.execute(
-        "tool_search", {"mode": "discover", "queries": ["查询销售额，然后生成销售报告"], "top_k": 2}
-    )
+    executor = _new_resources()
+    result = executor.bind("tool_search")({"mode": "discover", "queries": ["查询销售额，然后生成销售报告"], "top_k": 2})
     assert result.success, result.error
     names = re.findall(r"\[工具\] (\w+)", result.content)
     assert names == ["find_sales", "sales_report"]
@@ -250,7 +248,7 @@ def test_discovery_to_forwarded_execution(monkeypatch, catalog):
                 }
             }
         )["function"]
-        output = executor.execute(target["name"], json.loads(target["arguments"]))
+        output = executor.bind(target["name"])(json.loads(target["arguments"]))
         assert output.success, output.error
         arguments = {"amount": output.content}
     assert calls == ["fetch", "render"]
@@ -346,7 +344,7 @@ def test_discovery_reserves_room_for_all_steps_and_rejects_broken_parameters():
 
 
 def test_catalog_weights_do_not_leak_between_similar_tools(monkeypatch):
-    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex, _tokens
+    from plugins.tool_backend.toolkit.capability_index import CapabilityIndex, _tokens
 
     monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
     assert list(_tokens("getID2Code_v3 THE test-Repo / doIt")) == ["get", "id2", "code", "v3", "test", "repo", "do"]
@@ -368,7 +366,7 @@ def test_catalog_weights_do_not_leak_between_similar_tools(monkeypatch):
 
 @pytest.mark.parametrize("strict", [True, False])
 def test_direct_scoring_preserves_scores_and_order(monkeypatch, strict):
-    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+    from plugins.tool_backend.toolkit.capability_index import CapabilityIndex
 
     monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
     rows = [("tool", f"desk_{i}", (), "alpha", "gamma beta" if i % 2 else "gamma") for i in range(600)]
@@ -388,7 +386,7 @@ def test_direct_scoring_preserves_scores_and_order(monkeypatch, strict):
 
 
 def test_repeated_keys_use_best_score_within_each_concept(monkeypatch):
-    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+    from plugins.tool_backend.toolkit.capability_index import CapabilityIndex
 
     monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
     row = ("tool", "desk", (), "", "alpha beta")

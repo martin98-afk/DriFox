@@ -10,7 +10,7 @@ from time import perf_counter
 import msgspec
 import pytest
 
-from plugins.conversation_engine.core.modelmeta import models_dev_sync as sync
+from plugins.model_backend.core.modelmeta import models_dev_sync as sync
 from plugins.qt_frontend.widgets import markdown_block_viewer as viewer
 from plugins.qt_frontend.widgets._bounded_caches import _MAX_TOOL_MD_BYTES, _BoundedToolMdCache, remember_tool_markdown
 

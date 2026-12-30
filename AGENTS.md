@@ -55,10 +55,14 @@ pytest tests/ui -m ui                  # A 档全链 UI 测试（默认收集已
 | `drifox-zero/drifox_zero/` | 仅标准库的独立插件引擎。发现、服务注入、依赖、能力池、生命周期、事件和更新事务 |
 | `plugins/extension_host/` | 应用插件发现、安装、授权、组件加载器、配置和文件监听 |
 | `plugins/foundation/` | 应用路径、配置、日志、状态和单实例服务 |
-| `plugins/conversation_engine/` | 对话、会话、模型、上下文、工作线程、相关契约和注册表 |
-| `plugins/session_storage/` | 会话存储、历史、归档、存储契约和注册表 |
+| `plugins/session_service/`、`plugins/event_service/`、`plugins/permission_service/` | 全局会话、统一事件、权限与审批 |
+| `plugins/runtime_service/`、`plugins/model_service/`、`plugins/context_service/`、`plugins/hook_service/` | 运行时选择、统一模型、上下文与 Hook 管理 |
+| `plugins/session_storage/` | 存储契约、引擎选择与数据库授权 |
+| `plugins/storage_backend/`、`plugins/session_backend/`、`plugins/session_events/` | 存储与历史、会话和事件实现 |
+| `plugins/runtime_bridge/`、`plugins/model_backend/`、`plugins/context_pipeline/` | 运行时端口、模型推理与上下文实现 |
+| `plugins/approval_backend/`、`plugins/hook_dispatch/`、`plugins/tool_backend/` | 权限规则和审批、Hook 投递和单次工具绑定 |
 | `plugins/integrations/`、`plugins/system-im/` | 平台适配、认证、同步和 IM 网关 |
-| `plugins/tool_runtime/` | 工具框架、执行器、团队、LSP 与 MCP |
+| `plugins/tool_service/` | 工具登记、发现和资源管理。工具调用编排归所选运行时 |
 | `plugins/qt_frontend/` | 桌面入口、窗口、组件、设置卡、布局模块和 Qt 热更新 |
 | `plugins/cli/` | 命令行入口和单次执行 |
 | `plugins/system-*` | 工具、模型适配、存储、上下文、钩子、技能、主题、命令等内置扩展 |
@@ -68,15 +72,15 @@ pytest tests/ui -m ui                  # A 档全链 UI 测试（默认收集已
 
 ## 4. 插件化硬约束
 
-同一插件内部用相对导入。跨插件通过能力池和清单声明的服务协作，公开类型来自 `drifox_zero.sdk`。应用专属契约、注册表、Qt 与文件监听留在各自插件。参见 [drifox-zero 接入](docs/plugins/drifox-zero.md)。独立引擎测试运行 `pytest drifox-zero/tests`，Qt 热重载验证运行 `python tools/verify_zero_reload.py`。
+同一插件内部用相对导入。跨插件通过能力池和清单声明的服务协作，公开类型来自 `drifox_zero.sdk`。应用专属契约、注册表、Qt 与文件监听留在各自插件。管理插件发布注册能力，随包实现插件通过 `register_system(pool)` 提交契约，组件在 `register(pool)` 中取用对应操作。边界回归运行 `pytest tests/plugins/test_backend_management.py`。参见 [四层架构](docs/plugins/backend-layers.md) 与 [drifox-zero 接入](docs/plugins/drifox-zero.md)。独立引擎测试运行 `pytest drifox-zero/tests`，Qt 热重载验证运行 `python tools/verify_zero_reload.py`。
 
-**工具注册**：`plugins/<name>/tools/<模块>.py` 用 `register(registry)` 注册（schema+impl+danger+icon+cn_name+group+description+aliases）。registry 为单一数据源（驱动 LLM schema/图标/分组/ToolNameMapper 别名）；增删改热生效。
+**工具注册**：`plugins/<name>/tools/<模块>.py` 用 `pool["tool.provider.register"]` 注册（schema+impl+danger+icon+cn_name+group+description+aliases）。registry 为单一数据源（驱动 LLM schema/图标/分组/ToolNameMapper 别名）；增删改热生效。
 
 **配置契约 E1**：`.drifox-plugin/plugin.json` 声明 `config_schema`（title+fields[{key,label,type,default,env,placeholder,description}]）。type：`text/password/bool/select/number/textarea`。主程序自动渲染设置卡 + 存储 `<app_data_dir>/plugins/<plugin>/config.json`。三级链：环境变量→存储→默认。
 
-**运行时组件**：`model_adapters/*.py`、`loop_policies/*.py`、`storages/*.py`、`serializers/*.py` 各自 `register(registry)`。user 根覆盖 system 根。激活 `LoopPolicyRegistry.get_instance().set_active(<id>)`。序列化单入口 `MessageSerializer.serialize(messages, ctx)`，按 `ctx.flags.use_responses_api` 路由。
+**运行时组件**：`model_adapters/*.py`、`loop_policies/*.py`、`storages/*.py`、`serializers/*.py` 各自通过 `register(pool)` 取用对应注册能力。user 根覆盖 system 根。激活 `LoopPolicyRegistry.get_instance().set_active(<id>)`。序列化单入口 `MessageSerializer.serialize(messages, ctx)`，按 `ctx.flags.use_responses_api` 路由。
 
-**上下文策略**（插件 `context_tiers/*.py` 与 `budget_resolvers/*.py` 各自 `register(registry)`）：契约见 `plugins/conversation_engine/contracts/context_policy.py`。tier cascade 分由轻到重 4 层（order 12-20，见 `plugins/system-context/context_tiers/`：tool_normalize 无损规范化 12 / tool_offload 长结果落盘 15 / tool_result_shape JSON 骨架化 18 / tool_prune 工具截断 20），三个 stage `ingest`（允许落盘副作用）/`send`／`ui`（禁止副作用）共用同一链。tier 只产出新 messages 列表、不得修改 view 输入、阈值一律走 config_schema（`system-context` 插件）；同 order 后注册覆盖先注册，默认 tier 不可删。入口统一为 `ContextPipeline`（`ingest_tool_results` / `project_for_send` / `project_for_ui`），禁止在调用点手工重复截断。
+**上下文策略**（插件 `context_tiers/*.py` 与 `budget_resolvers/*.py` 各自通过 `register(pool)` 取用对应注册能力）：契约见 `plugins/context_pipeline/contracts/context_policy.py`。tier cascade 分由轻到重 4 层（order 12-20，见 `plugins/system-context/context_tiers/`：tool_normalize 无损规范化 12 / tool_offload 长结果落盘 15 / tool_result_shape JSON 骨架化 18 / tool_prune 工具截断 20），三个 stage `ingest`（允许落盘副作用）/`send`／`ui`（禁止副作用）共用同一链。tier 只产出新 messages 列表、不得修改 view 输入、阈值一律走 config_schema（`system-context` 插件）；同 order 后注册覆盖先注册，默认 tier 不可删。入口统一为 `ContextPipeline`（`ingest_tool_results` / `project_for_send` / `project_for_ui`），禁止在调用点手工重复截断。
 
 **Gateway**：插件在 `gateways/<platform>.py` 注册 `GatewayPlatformDef`；主程序查 `GatewayPlatformRegistry.get_instance()`，零平台 if。SDK vendor 到 `<插件>/deps/`，顶层 `sys.path.insert(0,_deps)` 优先，本体函数内延迟导入（教训：dingtalk_stream 顶层导入致 gateway 包加载失败）。仓库内暂无实装平台（无插件携带 `gateways/`），机制就绪。
 

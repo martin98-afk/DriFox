@@ -7,7 +7,7 @@
   "display_name": {
     "zh": "会话存储"
   },
-  "description": "负责会话存储、历史、归档与项目服务",
+  "description": "存储引擎注册、选择、存储契约与数据库权限",
   "version": "1.0.0",
   "type": "system",
   "api_version": 2,
@@ -15,15 +15,7 @@
     "services": true
   },
   "capabilities": [
-    "service.conversation_engine:builtin_fallback",
-    "service.conversation_engine:messages",
-    "service.conversation_engine:session_hooks",
-    "service.extension_host:components",
-    "service.foundation:dispatch",
-    "service.foundation:paths",
-    "service.foundation:resources",
-    "service.foundation:tokens",
-    "service.tool_runtime:teams"
+    "service.extension_host:components"
   ],
   "system_services": {
     "turn_bound": true,
@@ -39,6 +31,26 @@
           "tool",
           "ui"
         ]
+      },
+      "storage.register": {
+        "level": "high",
+        "summary": "仅在 storages 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "storage.implementation.register": {
+        "level": "high",
+        "summary": "随包实现按契约提交存储服务",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
       }
     },
     "components": {
@@ -47,16 +59,32 @@
     "stable": [
       "format_relative_time",
       "get_message_preview"
+    ],
+    "registrations": {
+      "storages": {
+        "capability": "storage.register",
+        "registry": "storage_registry.StorageRegistry"
+      }
+    },
+    "registration_port": "storage.implementation.register",
+    "uses": [
+      "storage.image_utils",
+      "storage.databases",
+      "storage.history_manager",
+      "storage.repositories",
+      "storage.session_auto_archive",
+      "storage.session_files",
+      "storage.project_transfer",
+      "storage.session_preview",
+      "storage.session_records",
+      "storage.token_usage_stats",
+      "storage.store",
+      "storage.history",
+      "storage.unavailable"
     ]
   },
   "reload_paths": {
     "capabilities": [
-      "services"
-    ],
-    "store": [
-      "services"
-    ],
-    "utils": [
       "services"
     ],
     "dependencies.py": [
@@ -66,6 +94,9 @@
       "services"
     ],
     "registries": [
+      "services"
+    ],
+    "bindings.py": [
       "services"
     ]
   }

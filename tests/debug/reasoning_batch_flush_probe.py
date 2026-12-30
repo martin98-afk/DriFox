@@ -76,7 +76,7 @@ class DelayTailIter:
 def main():
     from PyQt5.QtCore import QThread
 
-    from plugins.conversation_engine.core.workers import model_exchange as cw
+    from plugins.model_backend.inference import model_exchange as cw
 
     WorkerCls = cw.ModelExchange
     worker = WorkerCls.__new__(WorkerCls)

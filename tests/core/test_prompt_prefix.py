@@ -4,10 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.workers import prompt_prefix
-from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange, _build_token_usage
-from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+from plugins.model_backend.inference import prompt_prefix
+from plugins.model_backend.inference.cache_tracker import CacheHitRateTracker
+from plugins.model_backend.inference.model_exchange import ModelExchange, _build_token_usage
+from plugins.model_backend.registries.transport_registry import TransportRegistry
 
 
 @pytest.fixture(autouse=True)

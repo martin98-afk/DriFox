@@ -3,7 +3,7 @@
 系统工具插件 — 任务与待办（自包含实现）
 
 todowrite / todoread：待办状态**会话级**（通用 services["window_state"]，
-键按 session_id 隔离：todo:<session_id>）；有窗口时状态在 ToolExecutor 的
+键按 session_id 隔离：todo:<session_id>）；有窗口时状态在 ToolResources 的
 窗口容器里，插件热重载不丢；无窗口上下文（测试等）回退本模块模块级兜底。
 ToolResult 携带 todos 字段回传 UI（UI 从工具结果/窗口容器投影）。
 """

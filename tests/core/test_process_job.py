@@ -13,8 +13,8 @@ import time
 
 import pytest
 
-from plugins.tool_runtime.toolkit.command_safety import run_safe, run_with_shell
-from plugins.tool_runtime.toolkit.process_job import ProcessJob
+from plugins.tool_backend.toolkit.command_safety import run_safe, run_with_shell
+from plugins.tool_backend.toolkit.process_job import ProcessJob
 
 
 def _alive(pid: int) -> bool:

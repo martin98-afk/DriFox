@@ -22,7 +22,7 @@ from plugins.extension_host.registries.plugin_config_registry import PluginConfi
 def cfg_env(tmp_path, monkeypatch):
     """隔离 app_data_dir + 注册 system-context 测试 schema + 清模块缓存。"""
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: str(tmp_path))
-    import plugins.conversation_engine.core.context.config as cfg_mod
+    import plugins.context_pipeline.core.context.config as cfg_mod
     import plugins.extension_host.managers.plugin_config_store as pcs
 
     pcs._read_cache.clear()
@@ -42,8 +42,8 @@ def cfg_env(tmp_path, monkeypatch):
 
 def test_cfg_uses_shared_store_instance(cfg_env):
     """cfg() 连续调用复用同一 store 实例（不再每次 new）。"""
-    import plugins.conversation_engine.core.context.config as cfg_mod
-    from plugins.conversation_engine.core.context.config import cfg
+    import plugins.context_pipeline.core.context.config as cfg_mod
+    from plugins.context_pipeline.core.context.config import cfg
 
     cfg("key0")
     s1 = cfg_mod._cfg_store
@@ -62,7 +62,7 @@ def test_cfg_read_count_before_after(tmp_path, monkeypatch):
     import json as json_mod
 
     import plugins.extension_host.managers.plugin_config_store as pcs
-    from plugins.conversation_engine.core.context.config import cfg
+    from plugins.context_pipeline.core.context.config import cfg
 
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: str(tmp_path))
     reg = PluginConfigRegistry.get_instance()

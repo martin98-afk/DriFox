@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """任务列表面板的会话投影桥（system-core 插件）
 
-待办状态由 ``tools/task_tools.py`` 按会话写入 ``ToolExecutor.window_state``
+待办状态由 ``tools/task_tools.py`` 按会话写入 ``ToolResources.window_state``
 （键 ``todo:<session_id>``）。本模块只负责把「当前会话」的待办投影到该会话
 最新 assistant 卡片的内嵌面板上，并保证会话隔离：
 
@@ -60,7 +60,7 @@ def read_todos(host: Any, session_id: Optional[str]) -> list:
     """读该会话当前待办（窗口内存态；失败按无待办处理）"""
     try:
         backend = getattr(host, "backend", None)
-        executor = getattr(backend, "tool_executor", None)
+        executor = getattr(backend, "tool_resources", None)
         if executor is None:
             return []
         todos = executor.window_state_get(todo_key(session_id), []) or []

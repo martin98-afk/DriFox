@@ -2,7 +2,7 @@
 """artifacts-manager — 成果展示工具（show_artifacts）
 
 把已存在的文件放入当前助手消息卡片的成果栏。只做路径校验与条目拼装，
-UI 与落库全走宿主通用链路：``ToolResult.artifacts`` → chat_worker 落库 tool
+UI 与落库全走宿主通用链路：``ToolResult.artifacts`` → 运行时 落库 tool
 消息 → 宿主投递到本插件的成果栏面板 → 重开会话由 history_loader 重建。
 
 每个成果可带一句 ``description``（这个文件是干什么的、用户拿它能做什么），

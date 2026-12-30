@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""通知正文预览清洗（plugins.session_storage.utils.session_preview.get_reply_preview）单元测试。
+"""通知正文预览清洗（plugins.storage_backend.utils.session_preview.get_reply_preview）单元测试。
 
 回归锚点：回复以 ``<plan>`` 开头时，通知 toast 曾把「目标/路径/风险」当正文展示。
 """
 
-from plugins.session_storage.utils import session_preview
+from plugins.storage_backend.utils import session_preview
 
 PLAN_LEAD = """<plan>
 目标：收尾检查

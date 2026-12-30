@@ -10,7 +10,7 @@ import pytest
 from PIL import Image
 
 from plugins.qt_frontend.widgets.conversation.helpers import image_path_to_data_uri
-from plugins.session_storage.utils import image_utils as images
+from plugins.storage_backend.utils import image_utils as images
 
 
 @pytest.fixture(autouse=True)

@@ -32,7 +32,7 @@ Claude Opus、Sonnet、Haiku 各自计算。版本按数字比较，原始请求
 供应商只提供旧型号时仍保留可选项。私有命名空间、未知系列和已选模型不参与淘汰。
 自动刷新时，如果接口漏列私有部署或无法识别的型号，会将这些本地条目保留在列表末尾。
 
-目录逻辑在 `plugins/conversation_engine/core/modelmeta/model_catalog.py`。
+目录逻辑在 `plugins/model_backend/core/modelmeta/model_catalog.py`。
 自动刷新、手动获取、加载配置和云端回填共用规则。保留历史模型的能力元数据，
 避免旧对话丢失上下文和费用信息。插件请声明当前可用的 `default_model` 与离线候选，
 并让 `models_hook` 继续返回账号真实可用的原始型号。

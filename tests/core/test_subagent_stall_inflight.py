@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
 _MANAGER_PATH = Path(__file__).resolve().parents[2] / "plugins" / "system-subagent" / "manager.py"
 _spec = importlib.util.spec_from_file_location("test_stall_inflight_manager", _MANAGER_PATH)
@@ -73,7 +73,7 @@ class _StallExecutor:
 def _make_manager(monkeypatch):
     mgr = SubAgentManager(
         agent_manager=None,
-        tool_executor=SimpleNamespace(_backend=None),
+        tool_resources=SimpleNamespace(_backend=None),
         get_llm_config=lambda: {},
     )
     # 只验 cancel 判定，隔离完成链与 DB 写入
@@ -160,7 +160,7 @@ def _build_executor():
         task_description="任务",
         llm_config={},
         agent_manager=_FakeAgentManager(),
-        tool_executor=None,
+        tool_resources=None,
     )
 
 
@@ -181,9 +181,9 @@ def test_inflight_phase_tracks_duration_and_touches_activity():
 
 
 def test_api_and_tool_methods_are_inflight_wrapped():
-    """_make_api_call / _execute_tools 必须挂在途包络（functools.wraps 留 __wrapped__）。"""
+    """_make_api_call / _call_child_tool 必须挂在途包络（functools.wraps 留 __wrapped__）。"""
     assert hasattr(SubAgentExecutor._make_api_call, "__wrapped__"), "API 调用未纳入在途"
-    assert hasattr(SubAgentExecutor._execute_tools, "__wrapped__"), "工具执行未纳入在途"
+    assert hasattr(SubAgentExecutor._call_child_tool, "__wrapped__"), "工具执行未纳入在途"
 
 
 def test_cancel_default_reason_backward_compatible(monkeypatch):

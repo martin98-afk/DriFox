@@ -118,7 +118,6 @@ def test_known_value_caps_are_marked():
     """确证的两段式误用受害者在 catalog 中必须标 value（单一真相源抽检）。"""
     catalog = _catalog()
     assert catalog["team.spawn"].value_style == "value"
-    assert catalog["tool.execute"].value_style == "value"
     for cap_id in ("team.read", "team.send", "team.manage", "action.queue"):
         assert catalog[cap_id].value_style == "factory", cap_id
 

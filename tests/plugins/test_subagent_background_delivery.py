@@ -62,7 +62,7 @@ class _Store:
 
 
 def _make_manager(store):
-    mgr = SubAgentManager(agent_manager=None, tool_executor=None, get_llm_config=lambda: {})
+    mgr = SubAgentManager(agent_manager=None, tool_resources=None, get_llm_config=lambda: {})
     mgr._current_session = lambda: SimpleNamespace(session_id="sess-cur", messages=[])
     mgr._session_storage = lambda: {}
     mgr._engine_busy_getter = lambda sid="": False

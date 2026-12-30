@@ -13,12 +13,12 @@ from contextlib import closing
 import httpx
 import pytest
 
-from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from tests.runtime_probe import drive, model_probe
 from drifox_zero import sdk
-from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
 from tools.eol_guard import write_text_keep_eol as write
 from tests.core.tool_discovery_fixtures import lab as lab
-from tests.core.test_codex_context import settings as context_settings
+from tests.core.test_codex_context import settings as context_settings  # noqa: F401
 from tests.perf.test_delivery_evidence import free_transport as free_transport
 from tests.perf.test_delivery_evidence import project as project
 from tests.perf.test_delivery_evidence import pytestmark as pytestmark
@@ -194,7 +194,7 @@ def test_resilience(case, project, free_transport, monkeypatch):
                         and not disconnects
                         and event.type in ("content_delta", "tool_call_begin", "tool_call_done")
                     ):
-                        from plugins.conversation_engine.contracts.request_control import current_request
+                        from plugins.model_backend.contracts.request_control import current_request
 
                         control = current_request()
                         assert control
@@ -208,17 +208,16 @@ def test_resilience(case, project, free_transport, monkeypatch):
             bucket.append(round(time.monotonic() - start, 3))
 
     monkeypatch.setattr(transport, "create_stream", measured)
-    monkeypatch.setattr(ModelExchange, "_trigger_worker_hook", lambda *a, **k: None)
     outputs, errors = [], []
 
     def turn(text, forced=()):
         session.add_user_message(text + fmt)
         messages = session.get_context_messages()
-        worker = ModelExchange(
+        worker = model_probe(
             messages=[{"role": "system", "content": "根据真实业务记录完成任务，遵守用户的输出格式。"}, *messages],
             session_messages=messages,
             session_id=session.session_id,
-            tool_executor=lab.ex,
+            tool_resources=lab.ex,
             tools=lab.reg.schemas(),
             llm_config=cfg,
             permission_check_callback=lambda n, _: "allow" if n in {submit, inspect} else "deny",
@@ -241,10 +240,10 @@ def test_resilience(case, project, free_transport, monkeypatch):
                 return True, False
 
             monkeypatch.setattr(worker, "_make_api_call", inject)
-        worker.finished_with_messages.connect(session.set_messages)
-        worker.finished_with_content.connect(lambda s: outputs.append(s.strip()))
-        worker.error_occurred.connect(errors.append)
-        worker.run()
+        worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+        worker._owner.finished_with_content.connect(lambda s: outputs.append(s.strip()), mode="direct")
+        worker._owner.error_occurred.connect(errors.append, mode="direct")
+        drive(worker)
 
     started = time.monotonic()
     forced = refs * 2 if case == "double" else refs if case in {"parallel", "mixed"} else ()
@@ -344,25 +343,24 @@ def test_real_file_sync(kind, project, free_transport, monkeypatch):
 
     monkeypatch.setattr(lab.ex, "execute", restrict)
     monkeypatch.setattr(files._edit_engine, "_write", track)
-    monkeypatch.setattr(ModelExchange, "_trigger_worker_hook", lambda *a, **k: None)
     start = time.monotonic()
 
     def turn(text):
         session.add_user_message(text + " 文件内容只要结果原值，不要任何标签或换行。最后只答该原值。")
         messages = session.get_context_messages()
-        worker = ModelExchange(
+        worker = model_probe(
             messages=messages,
             session_messages=messages,
             session_id=session.session_id,
-            tool_executor=lab.ex,
+            tool_resources=lab.ex,
             tools=lab.reg.schemas(),
             llm_config=cfg,
             permission_check_callback=lambda n, _: "allow" if n in {"read", "write"} else "deny",
         )
-        worker.finished_with_content.connect(lambda s: answers.append(s.strip()))
-        worker.finished_with_messages.connect(session.set_messages)
-        worker.error_occurred.connect(errors.append)
-        worker.run()
+        worker._owner.finished_with_content.connect(lambda s: answers.append(s.strip()), mode="direct")
+        worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+        worker._owner.error_occurred.connect(errors.append, mode="direct")
+        drive(worker)
 
     turn(task + f" 输出到 {target}。")
     path = root / target
