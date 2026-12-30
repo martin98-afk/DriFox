@@ -747,9 +747,6 @@ class _ChatServoProcess(_ServoProcess):
         self._idle_close = QTimer(self)
         self._idle_close.setSingleShot(True)
         self._idle_close.timeout.connect(self.close_view)
-        self._handoff = QTimer(self)
-        self._handoff.setSingleShot(True)
-        self._handoff.timeout.connect(self._publish_handoff)
         self._publishing = False
         self.started.connect(self._start_views)
         self.readyReadStandardOutput.connect(self._route_packets)
@@ -899,11 +896,6 @@ class _ChatServoProcess(_ServoProcess):
                 )
             )
 
-    def schedule_handoff(self):
-        # 多张卡的交接合并到同一个事件。当前调用栈可能还在搬移控件和释放帧映射。
-        if not self.retiring and not self._handoff.isActive():
-            self._handoff.start(0)
-
     def _publish_handoff(self):
         if self._publishing or self.retiring or self.state() != QProcess.Running:
             return
@@ -951,6 +943,11 @@ class _ChatServoProcess(_ServoProcess):
             view._finished(code, status)
 
     def _route_packets(self, *, finishing=False):
+        # 零等待写入时 Qt 也可能同步通知可读。交接栈仍在搬移控件与映射，
+        # 此时只预约一次读取。进程退出时仍同步排空最后一批消息。
+        if self.__dict__.get("_publishing") and not finishing:
+            _defer_packets(self, self._route_packets)
+            return
         if (timer := self.__dict__.get("_packet_timer")) is not None and timer.isActive():
             return
         self.buffer.extend(self.readAllStandardOutput())
@@ -1261,7 +1258,7 @@ class ServoView(QWidget):
         if scripts := self.__dict__.pop("_history_scripts", None):
             self._send("evaluate_batch", scripts=scripts)
             if self.__dict__.get("_retained_frontier") and self._view_id and not self._closed:
-                self._process.schedule_handoff()
+                self._process._publish_handoff()
 
     def _finish_history_transfer(self):
         self._flush_history_scripts()
@@ -2371,6 +2368,10 @@ class ServoView(QWidget):
             follow_screen = self._remote or self.__dict__.get("_composite_band", False)
             hz = screen.refreshRate() if follow_screen else 0.0
             hz = hz if math.isfinite(hz) else 0.0
+            if follow_screen and self.__dict__.get("_stream_rows") and 50 <= hz < 90:
+                # 离屏文字逐帧交给 Qt 合成，给脚本和跨进程提交预留时间。
+                # 停止流式或换为复杂内容时恢复屏幕本身的节奏。
+                hz = 90.0
             # 文字揭示和指针移动都会触发绘制带检查。窗口未动时复用物理像素坐标。
             metrics = (rect, full, available, scale, hz)
             if self._last_screen is None or metrics != self.__dict__.get("_screen_metrics"):

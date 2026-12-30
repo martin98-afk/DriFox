@@ -11437,7 +11437,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     if fast and replayed:
                         self._restore_placeholders_in_viewport(ahead=direction)
                     self._history_continued = motion
-                    continue_input(self, direction, motion)
+                    continue_input(self, direction, motion, fast=fast)
         elif scan["ph_near"]:
             if (
                 top != previous
@@ -11446,30 +11446,37 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 and not self._pending_lazy_cards
             ):
                 direction = 1 if top > previous else -1
-                if (
-                    body.__dict__.get("_scene_replay") and self.__dict__.get("_history_motion")
-                    and self._history_lookahead(self.chat_scroll_area.viewport().height(), direction)
-                    > 2 * self.chat_scroll_area.viewport().height()
-                ):
+                motion = self.__dict__.get("_history_motion")
+                height = self.chat_scroll_area.viewport().height()
+                fast = bool(motion and self._history_lookahead(height, direction) > 2 * height)
+                if fast and body.__dict__.get("_scene_replay"):
                     from .widgets.history_scene import reserve_mixed_rows
 
                     reserve_mixed_rows(self, scan["rng"])
-                restored = self._restore_placeholders_in_viewport(ahead=direction)
-                motion = self.__dict__.get("_history_motion")
-                if (
-                    restored and motion and self.__dict__.get("_history_continued") is not motion
-                    and self._history_lookahead(self.chat_scroll_area.viewport().height(), direction)
-                    > 2 * self.chat_scroll_area.viewport().height()
-                ):
-                    from .widgets.history_prefetch import continue_input
+                paired = fast and bool(body.__dict__.get("_retained_handoff"))
+                # 两张连续冷页共用一次布局提交，插回时仍逐张检查索引和槽位。
+                with _defer_placeholder_layout(self) if paired else contextlib.nullcontext():
+                    restored = self._restore_placeholders_in_viewport(ahead=direction)
+                    if restored and fast and self.__dict__.get("_history_continued") is not motion:
+                        from .widgets.history_prefetch import continue_input
 
-                    self._history_continued = motion
-                    continue_input(self, direction, motion)
+                        self._history_continued = motion
+                        continue_input(self, direction, motion, fast=paired)
             self._virtual_scroll_timer.start()
 
-        # 拍结束：快照失效。拍外的 `_viewport_batch_range` 消费方（占位重建
-        # 的 timer 路径、`_resolve_viewport_range` 回收链）一律实时遍历。
+        # 扫描结果只覆盖替换前的卡片。借用旧网页前必须重查最新布局。
         self._last_layout_scan = None
+        # 同一轮布局后尽早发出正文，避免先重绘一次还未提交的卡片。
+        if (
+            body.__dict__.get("_retained_handoff") and self._pending_lazy_cards
+            and top != previous and self._has_recent_user_scroll_input()
+            and not self.__dict__.get("_thumb_dragging") and not self._is_jump_in_flight()
+            and (timer := self.__dict__.get("_lazy_batch_timer")) is not None
+            and timer.isActive() and timer.interval() == 0
+            and self._is_lazy_render_page_active() and not self._loading_session
+        ):
+            timer.stop()
+            self._process_next_lazy_batch()
 
     def _restore_card_now(self, card):
         """把卡片从恢复队列摘除并就地退出 preview（滚动即时命中路径）。
@@ -18607,6 +18614,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 已经有进展时尽快续建；全部因隐藏而推迟时保留退避。
             delay = 12 if scrolling else 16
             progressed = len(self._pending_lazy_cards) < pending_this_tick
+            if progressed and scrolling and getattr(self.__dict__.get("chat_container"), "_retained_handoff", False):
+                delay = 0
             _schedule_lazy_batch(self, delay if progressed or retry_history else 80)
         else:
             finished_initial_load = self._loading_session

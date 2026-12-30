@@ -139,7 +139,8 @@ class RowEncoder:
 
     def compress(self, strip):
         if self.encoder is None:
-            self.encoder = codec.ZstdCompressor(level=1)
+            # 滚动时优先缩短同步交接。快速档仍是独立无损帧，按压缩后的实际大小计费。
+            self.encoder = codec.ZstdCompressor(level=-3)
         try:
             return self.encoder.compress(strip, self.encoder.FLUSH_FRAME)
         except Exception:

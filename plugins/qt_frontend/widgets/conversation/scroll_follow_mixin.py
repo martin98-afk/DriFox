@@ -64,6 +64,19 @@ def _schedule_bottom_recheck(host, delay_ms, retries=None):
 
 class ScrollFollowMixin:
 
+    def _flush_queued_history(self):
+        self._history_queued = False
+        timer = self._scroll_sync_timer
+        if (
+            timer.isActive() and timer.interval() == 0
+            and (motion := self.__dict__.get("_history_motion")) is not None
+            and self.__dict__.get("_scheduled_motion") is motion
+            and not self.__dict__.get("_thumb_dragging") and not self._is_jump_in_flight()
+            and self._is_lazy_render_page_active()
+        ):
+            timer.stop()
+            self._sync_visible_cards_on_scroll()
+
     def _history_fast_input(self, height):
         # 主线程繁忙时，两次回调之间的时间还包含排版与合成等待。连续四次
         # 同向且每步至少八分之一屏时，按实际位移预取，不能把掉帧误判为慢滚。
@@ -183,6 +196,11 @@ class ScrollFollowMixin:
             if self.__dict__.get("_scheduled_motion") is not motion:
                 self._scheduled_motion = motion
                 self._scroll_sync_timer.start(0)
+                if self.chat_container.__dict__.get("_retained_handoff") and not self.__dict__.get("_history_queued"):
+                    # 低优先级的整窗更新可能早于零毫秒定时器。先合并同一轮输入，
+                    # 在首轮绘制前替换等高槽位，避免同一位置连续重画两次。
+                    self._history_queued = True
+                    QTimer.singleShot(0, self._flush_queued_history)
                 if (idle := self.chat_container.__dict__.get("_scene_idle")) is not None and idle.isActive():
                     idle.start()
         else:

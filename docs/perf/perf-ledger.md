@@ -11,6 +11,45 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-30 · Servo 快滚正文与流式文字
+
+2026-12-30，macOS arm64，Qt offscreen，2×。引擎 `e0310d23b`，宿主源码 `f4f8148`。保留现有共享表面、会话行、页面配额和按原尺寸验收的约束。上游 16 项移植及原始试验结果见引擎仓库的 `docs/components/rendering-stage22.md` 和同名 JSON。
+
+#### 调度变化
+
+- 快速同向滚动时，当前页与相邻页共用一次布局提交。已启用原图交接、最近一次位移超过整屏且队列仍有余量时，再尝试准备一张。遇到换会话、切方向、跳转、拖动滑块或隐藏时取消。低速和旧宿主保留原来的排队方式。
+- 合并同一轮坐标变更，尽量在 Qt 重绘前处理零延时的可见区同步和正文提交。仅推进已排队的管道写入，每次最多 12 次零超时尝试。交接栈内收到可读通知时延后读取，避免在映射交接中途分发新帧。
+- 会话行的独立 Zstd 无损帧改用快速档 -3。字节预算仍按实际数据计算。样本中去重后条带从 442,565 增至 524,534 字节，同样预算下高熵内容可能更早淘汰。
+- 共享画布普通文字流在 50 至不足 90 Hz 的屏幕上临时请求 90 Hz 宿主调度，留出跨进程提交时间。保留未知、低刷新率和高速屏幕的原有值。切到复杂内容或结束后恢复。共享画布按活动页中最高的频率调度。这里统计的是 Qt 收帧间隔，不代表显示器的实际刷新率。
+
+#### 复测
+
+完整主窗口切入 50 对非等高问答，首屏放行后不额外等待。滚轮每步 640 逻辑像素，先上行 120 步再返回 135 步，每步包含测试驱动的 16 ms 等待。流式追加 80 次。计时、抓图验收和脚本跟踪分别启动进程。运行时用源码目录下的本机宿主，保留已经打开的窗口。
+
+```bash
+export QT_QPA_PLATFORM=offscreen QT_SCALE_FACTOR=2 PYTHONPATH="$PWD/drifox-zero:$PWD"
+export DRIFOX_CANVAS_SESSION=1 DRIFOX_CANVAS_MIX=1 DRIFOX_CANVAS_WHEEL=640
+export DRIFOX_CANVAS_PAINT_CLOCK=1 DRIFOX_CANVAS_SETTLE_MS=0
+export DRIFOX_ASSERT_COMPACT_LINES=1 DRIFOX_ASSERT_SESSION_ROWS=1
+unset DRIFOX_HISTORY_PRECOMPRESS DRIFOX_STAGE21 DRIFOX_SERVO_HOST DRIFOX_CANVAS_ALTERNATE
+unset DRIFOX_CANVAS_INK DRIFOX_CANVAS_STRICT DRIFOX_SESSION_SCENE
+DRIFOX_MEASURE_IDLE=1 .venv/bin/python -m pytest -qs -m ui tests/ui/test_servo_canvas_session.py
+export DRIFOX_CANVAS_INK=all DRIFOX_CANVAS_STRICT=1 DRIFOX_SESSION_SCENE=1
+.venv/bin/python -m pytest -qs -m ui tests/ui/test_servo_canvas_session.py
+.venv/bin/python -m pytest -q tests/widgets/test_stage22_canvas.py
+.venv/bin/python -m pytest -q -m perf tests/perf/test_servo_stream_cadence.py tests/perf/test_servo_stream_plan.py
+```
+
+多档验收分别设 `DRIFOX_CANVAS_WHEEL` 为 160、320、640、960。四轮往返使用 640 和 `DRIFOX_CANVAS_ALTERNATE=1`。160 档在固定步数内覆盖的总距离更短。完整主窗口按进程文件和实际能力握手做断言。未做桌面原生触控板或跨平台验证。
+
+#### 实测
+
+主窗口和独立宿主用相同问答及滚动输入交错各跑三次，对照为客户端 `12881a76e` 及原本机宿主。各项分别取中位。首程步间 P95 从 26.34 降至 22.96 ms，返程从 18.07 至 18.09 ms。滚动阶段 Qt / Servo 的 CPU 时间从 2,055 / 411 降至 1,898 / 395 ms。双进程物理占用采样峰值从 582.91 升到 588.63 MiB。首程最后一次网页绘制返回 P95 从 16.83 增至 19.59 ms，该指标只统计当步已经发生的绘制，不能判断文字是否可见。未达到首程 20 ms、两进程滚动 CPU 各 1,200 / 250 ms、峰值 450 MiB 的目标。
+
+单独严格检查中，同批旧版首程有 25 步空白。640 档三次合计 224 个占位样本、1,360 个正文样本和 129 次会话原图比对均通过，1,378 次稳定锚点采样的最大位移为零。160、320、960 档和四轮往返也通过。另行跟踪的 42 张回复均提前 2 至 4 步提交，首次可见采样时均已收到同代验收帧。提交到验收中位 9.65 ms。
+
+短流的帧间隔 P95 从 20.49 降至 14.04 ms，帧数从 175 增至 256，代价是流式阶段 Qt / Servo 的 CPU 时间从 491 / 414 增至 536 / 543 ms。80 Hz 独立三次计时中位 16.77 ms，有一次达到 17.13 ms。90 Hz 三次均低于 15 ms，采用这一档。不同阶段的 CPU 和空闲回落分开统计。
+
 ### 2026-12-30 · 流式图表、会话快照与插件生命周期
 
 [同机对照和回归入口](streaming-storage-and-plugin-loading.md) 记录了增量 SVG 扫描、SQLite 会话保存、插件检查与热重载、后台线程和运行日志释放。合成图表连续更新 300 次的分块耗时从 340.5 ms 降至 6.4 ms，4,096 条轻量消息保存后新增的 Python 常驻分配从 16.31 MiB 降至 0.87 MiB。文中也列出普通文本和嵌套工具参数的额外开销。

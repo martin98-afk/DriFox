@@ -211,8 +211,8 @@ def seed_history(chat):
         body._servo_seed_ready = start
 
 
-def continue_input(chat, direction, motion):
-    """每次输入最多补一张网页。新输入、换向、换会话或隐藏都会取消。"""
+def continue_input(chat, direction, motion, *, fast=False):
+    """通常补一张网页，单次跨越整屏时至多补两张。换向、换会话或隐藏时取消。"""
     owner = ref(chat)
     body = ref(chat.chat_container)
 
@@ -231,11 +231,29 @@ def continue_input(chat, direction, motion):
             or not window._has_recent_user_scroll_input()
         ):
             return
-        if window._pending_lazy_cards:
+        if window._pending_lazy_cards and not urgent:
             # 等真实队列清空后再续取。只有当前输入可以保留一个回调，不轮询、不积压。
             if window.chat_container.__dict__.get("_retained_handoff"):
                 window._after_history_drain = advance
             return
-        window._restore_placeholders_in_viewport(ahead=direction)
+        restored = window._restore_placeholders_in_viewport(ahead=direction)
+        # 触控板单次移动超过一屏时，两张短回复可能在同一拍离开视口。
+        # 仅在刚刚向前推进、且仍有队列余量时再补一个槽，复用原有页面配额。
+        travel = window.__dict__.get("_history_travel")
+        if (
+            urgent and restored and travel and travel[-1] > window.chat_scroll_area.viewport().height()
+            and len(window._pending_lazy_cards) <= 2 and window.__dict__.get("_history_motion") is motion
+            and window.chat_container is body()
+        ):
+            window._restore_placeholders_in_viewport(ahead=direction)
 
-    QTimer.singleShot(0, advance)
+    # 快速同向输入时上一张还在排队。将相邻回复合到这一拍，一起交给懒队列，
+    # 避免排空回调还未执行就被下一次输入取消。
+    urgent = (
+        fast and chat.chat_container.__dict__.get("_retained_handoff")
+        and motion[1] * direction < 0 and len(chat._pending_lazy_cards) <= 2
+    )
+    if urgent:
+        advance()
+    else:
+        QTimer.singleShot(0, advance)
