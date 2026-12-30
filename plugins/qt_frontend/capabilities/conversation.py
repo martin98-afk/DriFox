@@ -87,6 +87,7 @@ def _conversation_activity(host: Any, ctx: Any):
                         "session_id": session.session_id,
                         "title": session.name,
                         "state": win._ai_state,
+                        "initializing": bool(getattr(win, "_initialization_in_progress", False)),
                         "question_id": win._question_tool_call_id or "",
                         "permission_id": win.__dict__.get("_manual_permission_id") or "",
                     }
@@ -183,14 +184,20 @@ def _model_set(host: Any):
 
     解析复用宿主 ``_resolve_history_model_target``（config_id 直查 → provider
     反查 → 模型名唯一匹配；多匹配不明确返回 None），该函数是纯解析，复用安全。
-    成功后刷新模型按钮与上下文用量；不置 ``_user_manually_selected_model``
-    （插件选择不视为手动选择）、不写 ``cfg.llm_selected_model``。
+    指定前台会话时标为手动选择，避免被延迟初始化覆盖；后台会话只写自己的元数据。
+    旧式只指定窗口的调用不改变手动选择标记。
     流式中调用允许：本轮 worker 已持有 llm_config，下一轮生效。
     """
 
-    def set_model(model: str = "", provider: str = "", config_id: str = "", window_id: str = "") -> dict:
+    def set_model(
+        model: str = "", provider: str = "", config_id: str = "", window_id: str = "", *, session_id: str = ""
+    ) -> dict:
         target_host = host
-        if str(window_id or "").strip():
+        if session_id:
+            target_host = ui_core._live_session(window_id, session_id)
+            if target_host is None or not target_host.backend.owns_session(session_id):
+                return {"ok": False, "error": "session_not_found"}
+        elif str(window_id or "").strip():
             target_host = ui_core._resolve_window_by_id(str(window_id))
             if target_host is None:
                 return {"ok": False, "error": "window_not_found", "detail": f"窗口不存在: {window_id}"}
@@ -205,6 +212,27 @@ def _model_set(host: Any):
         if not target:
             return {"ok": False, "error": "not_found", "detail": "无法解析到唯一的供应商/模型组合"}
         resolved_cid, resolved_model = target
+        if session_id:
+            # 新调用方精确指定会话。后台会话只写自己的模型，不能改动前台的模型按钮。
+            if config_id and resolved_cid != config_id:
+                return {"ok": False, "error": "not_found"}
+            session = target_host.backend.session_by_id(session_id)
+            if session is None and target_host.backend.ensure_session_runner(session_id):
+                session = target_host.backend.session_by_id(session_id)
+            if session is None:
+                return {"ok": False, "error": "session_not_found"}
+            info = target_host._valid_configs.get(resolved_cid) or {}
+            if not isinstance(session.metadata, dict):
+                session.metadata = {}
+            session.metadata["model"] = {
+                "config_id": resolved_cid,
+                "model_name": resolved_model,
+                "provider_name": str(info.get("provider_name") or ""),
+            }
+            if target_host.session_manager.get_current_session() is not session:
+                return {"ok": True, "config_id": resolved_cid, "model": resolved_model}
+            target_host._user_manually_selected_model = True
+            target_host._session_dirty = True
         target_host._current_provider_name = resolved_cid
         target_host._current_model_name = resolved_model
         refresh_btn = getattr(target_host, "_update_model_selector_btn", None)

@@ -17,19 +17,11 @@ const head = el('div', 'tree-head');
 head.setAttribute('data-drifox-titlebar', '');
 const host = el('div', 'tree-body');
 const foot = el('div', 'tree-foot');
-const state = {tab:'history', rows:[], projects:[], preferences:{}};
-const expanded = new Map();
-const teams = new Set();
-const teamKey = row => JSON.stringify([row.project, row.team]);
-let prefs = {};
-let pendingPrefs = {};
 let prefSeq = 0;
 // 后台异步归档中的行：先从本地列表隐藏，完成后由 data 事件确认/清掉，
 // 超时（失败或丢通知）自动回滚显示。
-const archiving = new Set();
 let archivingTimer = 0;
 // 每个分区和项目都有自己的进度。相反方向从已显示的进度开始，所有行共享一拍。
-const folds = new Map();
 let foldFrame = 0;
 // 「已归档 / 全部聊天」切换后下一轮 draw 对整个列表做一次高度裁切展开。
 let pendingTabExpand = false;
@@ -43,14 +35,11 @@ let contentSearchTimer = 0;
 let appliedQuery = null;
 let visualRevision = 0;
 let scrollTimer = null;
-let stateRowById = new Map();
 let stateMemberById = new Map();
 let selectedRow = null;
 const memberOwners = new Map();
 const projected = {history:new Map(), member:new Map(), project:new Map()};
 let searchIndexPending = false;
-const limitedProjects = new Map();
-let projectCounts = new Map();
 // 状态补丁先到、对应行还没进 state.rows（新会话 / 切 tab 瞬间）时暂存，
 // 下一次 apply(data) 重建索引后重放，避免 patch 静默丢失。
 const pendingState = {rows:{}, members:{}, unreadRows:{}, unreadMembers:{}};
@@ -443,43 +432,6 @@ function stateBadge(state) {
 }
 
 // 运行状态归类：question→等待回答，error→出错，其他非空（streaming/thinking）→运行中
-function stateKind(state) {
-    if (!state || state === 'idle') return '';
-    if (state === 'question') return 'waiting';
-    if (state === 'error') return 'error';
-    return 'running';
-}
-
-// 项目行状态摘要：按项目聚合其下会话的运行状态计数（state.rows 原始数据）。
-// 团队行按成员各自状态计（成员是独立会话窗口），无成员时退回团队行自身状态；
-// 置顶会话也算入所属项目，正在归档的（archiving）不计。
-function addRowCounts(bucket, row, delta) {
-    // 团队成员优先，全部空闲时才采用团队自身状态，避免重复计数。
-    let counted = false;
-    if (row.team) {
-        for (const member of row.members || []) {
-            const kind = stateKind(member.state);
-            if (kind) { bucket[kind] += delta; counted = true; }
-        }
-    }
-    const kind = !counted && stateKind(row.state);
-    if (kind) bucket[kind] += delta;
-}
-
-function projectStateCounts() {
-    const out = new Map();
-    for (const row of state.rows || []) {
-        if (row.temp || archiving.has(row.id)) continue;
-        let bucket = out.get(row.project);
-        if (!bucket) {
-            bucket = {running:0, waiting:0, error:0};
-            out.set(row.project, bucket);
-        }
-        addRowCounts(bucket, row, 1);
-    }
-    return out;
-}
-
 function stateCountsTitle(item) {
     const parts = [];
     if (item.runCount > 0) parts.push(item.runCount + ' 运行中');
@@ -716,11 +668,6 @@ function filterProject(value) {
     drifox.rpc('filter_project', {value}).then(apply).catch(report);
 }
 
-function readPreferences() {
-    prefs = {pinned:[], folded:[], hidden:[], aliases:{}, sort:'recent', layout:'group', order:[], collapsed:[],
-        pinSort:'recent', pinOrder:[], sections:[], sectionOrder:[], orders:{}, ...state.preferences, ...pendingPrefs};
-}
-
 function change(values) {
     Object.assign(prefs, values);
     Object.assign(pendingPrefs, values);
@@ -748,10 +695,6 @@ function toggle(key, value) {
     const items = new Set(prefs[key]);
     if (!items.delete(value)) items.add(value);
     change({[key]:Array.from(items)});
-}
-
-function nameOf(project) {
-    return Object.hasOwn(prefs.aliases, project) ? prefs.aliases[project] : project;
 }
 
 // 摘要中定位命中文字、合并空白和生成项目路径，只对实际挂载的结果做。
@@ -865,220 +808,6 @@ function emptyResult() {
     const short = query && query.length < 3 && state.tab !== 'archived';
     const message = short ? '输入至少 3 个字符可搜索正文' : '没有匹配的会话';
     return {id:'empty', kind:'empty', title:contentStatus || message};
-}
-
-function pushChatRows(result, rows, flat = false, zone = '') {
-    for (const row of rows) {
-        const opened = !!row.team && teams.has(teamKey(row));
-        const item = {...row, kind:'history', unread:!!row.unread, opened, selected:row.selected && !opened};
-        if (flat) item.flat = true;
-        if (zone) item.zone = zone;
-        result.push(item);
-        if (!opened) continue;
-        for (const member of row.members) {
-            result.push({...member, kind:'member', project:row.project, desc:member.title, title:member.name,
-                state:member.state || '', unread:!!member.unread, zone});
-        }
-    }
-}
-
-const RECENT_LIMIT = 10;  // 最近分组默认显示条数
-const RECENT_STEP = 10;  // 每次「展开更多」追加条数
-let recentLimit = RECENT_LIMIT;
-
-function sectionLabel(id, title, folded, extra) {
-    return {id, kind:'label', title, section:true, folded, ...extra};
-}
-
-// 最近分组：按最后用户发言时间倒序（state.rows 顺序）取前 N 条，方便追踪刚聊过的会话；
-// 临时会话（不落盘、不属于任何项目）排最前，只进本分组。默认显示 10 条，
-// 超出部分由「展开更多」逐页追加。
-function recentChatRows(rows) {
-    const out = [];
-    // 置顶区已展示的会话不再占用最近名额；折叠置顶区时仍可从最近进入。
-    if (!prefs.collapsed.includes('pins')) rows = rows.filter(row => !row.pinned);
-    const total = rows.length;
-    const limit = Math.max(RECENT_LIMIT, recentLimit);
-    const visible = rows.slice(0, limit);
-    pushChatRows(out, visible, true, 'recent');
-    if (total > RECENT_LIMIT) {
-        out.push({id:'recent', zone:'recent', kind:'more', full: visible.length >= total, remaining:total-visible.length,
-                  count: visible.length, step: RECENT_STEP});
-    }
-    return out;
-}
-
-// 会话沿用旧版 pinOrder 的稳定 ID。项目是整体，子行顺序另存，折叠和分页不改变插入位置。
-const projectKey = name => 'project:' + name;
-const entryKey = item => item.kind === 'project' ? projectKey(item.id) : item.id;
-const isProjectKey = key => key.startsWith('project:');
-const customSection = id => prefs.sections.find(section => section.id === id);
-const containerKeys = new Map();
-const placements = new Map();
-
-function sectionIds(sections = prefs.sections) {
-    const ids = ['pins', ...sections.map(s => s.id), 'recent', 'projects'];
-    return [...new Set([...prefs.sectionOrder.filter(id => ids.includes(id)), ...ids])];
-}
-
-function orderedKeys(keys, order, missing = -1) {
-    if (!order?.length) return keys;
-    const rank = new Map(order.map((key, index) => [key, index]));
-    return keys.sort((a,b) => (rank.get(a) ?? missing) - (rank.get(b) ?? missing));
-}
-
-// 折叠、分页和结束动画只改变可见行。复用同一批、相同原始顺序的标题排序，
-// 各行仍引用当前模型，状态和选中变化无需重新排序。
-const titleOrders = new Map();
-
-function sortedChats(rows, container) {
-    const order = prefs.orders[container];
-    if (order) {
-        const rank = new Map(order.map((key, index) => [key, index]));
-        rows.sort((a,b) => (rank.get(a.id) ?? -1) - (rank.get(b.id) ?? -1));
-    } else if (container !== 'recent' && !Object.hasOwn(prefs.orders, container)) {
-        if (prefs.sort === 'oldest') rows.reverse();
-        if (prefs.sort === 'title' && rows.length > 1) {
-            const cached = titleOrders.get(container);
-            if (cached && rows.length === cached.input.length && rows.every((row, i) => row === cached.input[i])) {
-                rows = cached.sorted;
-            } else {
-                const input = rows.slice();
-                rows.sort((a,b) => a.title.localeCompare(b.title,'zh'));
-                titleOrders.set(container, {input, sorted:rows});
-            }
-        }
-    }
-    containerKeys.set(container, rows.map(row => row.id));
-    return rows;
-}
-
-function treeRows() {
-    const filtered = state.filter !== state.filterAll;
-    const merged = prefs.layout === 'merged';
-    const folded = id => prefs.collapsed.includes(id);
-    const projects = filtered ? [state.filter] : state.projects.filter(p => !prefs.hidden.includes(p));
-    orderedKeys(projects, prefs.order, Infinity);
-    const groups = new Map(projects.map(name => [name, []]));
-    const countsByProject = projectStateCounts();
-    projectCounts = countsByProject;
-    placements.clear();
-    containerKeys.clear();
-    for (const section of prefs.sections) {
-        for (const key of section.items) placements.set(key, section.id);
-    }
-    for (const name of prefs.pinned) placements.set(projectKey(name), 'pins');
-    const mixed = new Map(['pins', ...prefs.sections.map(s => s.id)].map(id => [id, []]));
-    if (prefs.sort !== 'title') titleOrders.clear();
-    const recent = [], temp = [];
-    let rest = [];
-    for (const row of state.rows) {
-        if (archiving.has(row.id)) continue;
-        if (row.temp) {
-            if (!filtered) temp.push(row);
-            continue;
-        }
-        if (row.pinned) placements.set(row.id, 'pins');
-        if (!groups.has(row.project)) continue;
-        const section = placements.get(row.id);
-        if (section) {
-            mixed.get(section).push(row.id);
-            if (section === 'pins' && folded('pins')) recent.push(row);
-            continue;
-        }
-        groups.get(row.project).push(row);
-        recent.push(row);
-        if (!placements.has(projectKey(row.project))) rest.push(row);
-    }
-    const home = [];
-    for (const name of projects) {
-        const key = projectKey(name);
-        groups.set(name, sortedChats(groups.get(name), key));
-        const section = placements.get(key);
-        if (section) mixed.get(section).push(key);
-        else home.push(key);
-    }
-    const result = [];
-    const recentRows = recentChatRows([...temp, ...sortedChats(recent, 'recent')]);
-    const continuing = merged && !folded('recent') && prefs.sort === 'recent';
-    const recentIds = new Set(recentRows.filter(row => row.kind === 'history').map(row => row.id));
-    if (merged) rest = sortedChats(rest, 'merged');
-    containerKeys.set('projects', home);
-
-    function addSection(id, title, rows, extra) {
-        result.push(sectionLabel(id, title, folded(id), extra));
-        const visible = folded(id) && !folds.has('section:' + id) ? [] : rows;
-        for (const row of visible) {
-            row.sectionId = id;
-            result.push(row);
-        }
-    }
-    function addProject(rows, key) {
-        const project = key.slice(8);
-        const start = rows.length;
-        pushProjectRows(rows, project, groups.get(project), countsByProject.get(project));
-        for (let i = start + 1; i < rows.length; i++) rows[i].foldProject = key;
-    }
-    for (const id of sectionIds()) {
-        const rows = [];
-        if (id === 'recent') {
-            addSection(id, '最近', recentRows);
-        } else if (id === 'projects') {
-            if (folded(id) && !folds.has('section:' + id)) {
-                addSection(id, !merged ? '项目' : continuing ? '更早' : '全部会话', rows, {filter:state.filter});
-                continue;
-            }
-            if (merged) {
-                const remaining = continuing ? rest.filter(row => !recentIds.has(row.id)) : rest;
-                pushChatRows(rows, remaining, true);
-                if (continuing && !remaining.length && recentRows.length) {
-                    rows.push({id:'end', kind:'empty', title:'没有更早的会话'});
-                }
-            } else {
-                for (const key of home) addProject(rows, key);
-            }
-            addSection(id, !merged ? '项目' : continuing ? '更早' : '全部会话', rows, {filter:state.filter});
-        } else {
-            const pins = id === 'pins';
-            const section = customSection(id);
-            const keys = mixed.get(id);
-            if ((pins ? prefs.pinSort : section.sort) === 'manual') {
-                orderedKeys(keys, pins ? prefs.pinOrder : section.items);
-            }
-            containerKeys.set(id, keys);
-            for (const key of keys) {
-                if (isProjectKey(key)) addProject(rows, key);
-                else pushChatRows(rows, [stateRowById.get(key)], true, id);
-            }
-            if (!rows.length) {
-                if (pins) continue;
-                rows.push({kind:'empty', id, title:'将会话或项目拖到这里'});
-            }
-            addSection(id, pins ? '置顶' : section.name, rows, {canSort:keys.length > 1});
-        }
-    }
-    if (!projects.length && !temp.length && !prefs.sections.length) {
-        result.push({id:'empty', kind:'empty', title:'通过筛选恢复项目，或选择「新建对话」'});
-    }
-    return result;
-}
-
-function pushProjectRows(result, project, rows, counts) {
-    const folded = prefs.folded.includes(project);
-    // 置顶或移入分区的会话不在 rows 中，但仍有项目计数桶。
-    result.push({id:project, kind:'project', folded, empty:!counts, title:nameOf(project), pinned:prefs.pinned.includes(project),
-        runCount: counts ? counts.running : 0, waitCount: counts ? counts.waiting : 0,
-        errCount: counts ? counts.error : 0});
-    if (!rows.length || (folded && !folds.has(projectKey(project)))) return;
-    const limit = Math.max(4, expanded.get(project) || 4);
-    const full = limit >= rows.length;
-    const visible = rows.slice(0, limit);
-    if (!full) limitedProjects.set(project, new Set(visible.map(r => r.id)));
-    const current = rows.find(r => r.selected);
-    if (current && !visible.includes(current)) visible[visible.length - 1] = current;
-    pushChatRows(result, visible);
-    if (rows.length > 4) result.push({id:project, kind:'more', full, count:visible.length,
-        remaining:rows.length-visible.length});
 }
 
 let rowHeightRevision = -1;

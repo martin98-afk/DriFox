@@ -1575,6 +1575,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.backend.initialize(
             get_model_config=self._get_current_model_config,
             get_session_model_config=self._get_session_model_config,
+            prepare_attachments=self._prepare_background_attachments,
             workdir=initial_workdir,
         )
         # ── 批4：backend 延迟创建迁移至队列（N16-N19）+ 前置保护任务（4-0a/N21）──
@@ -26314,6 +26315,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
         )
 
+    def _prepare_background_attachments(self, sid, text, paths):
+        config = self._get_session_model_config(sid) or {}
+        vision = bool(model_metadata.resolve_model_capabilities(config).get("supports_vision"))
+        extra = {"_raw_input_text": text, "_input_attachments": list(paths)}
+        text, media = self._prepare_attachments(text, paths, vision)
+        if media:
+            extra["_image_attachments"] = media
+            extra["_user_content"] = self._encode_image_attachments_to_multimodal(
+                user_text=text, image_paths=media, model_name=config.get("模型名称", ""), session_id=sid
+            )
+        return text, extra
+
     def _handle_action_send(self, payload):
         if payload.get("event_id"):
             # 可靠内部通知即使早先已经进入 action_queue，也必须改走
@@ -26353,11 +26366,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         if hook_event:
                             # engine.send_message 只认 _hook_event；不转换会丢标记
                             send_kwargs["_hook_event"] = hook_event
-                        sender(
-                            expected,
-                            str(payload.get("text") or ""),
-                            **send_kwargs,
-                        )
+                        text = str(payload.get("text") or "")
+                        if paths := payload.get("attachments"):
+                            text, extra = self._prepare_background_attachments(expected, text, paths)
+                            send_kwargs.update(extra)
+                        sender(expected, text, **send_kwargs)
                     except Exception:  # noqa: BLE001 - 定向派发失败不得静默转给当前会话
                         logger.exception(f"[ActionQueue] 后台会话定向发送失败 {expected[:8]}")
             return

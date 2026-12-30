@@ -1,0 +1,985 @@
+"""远程对话的 HTTP 与宿主契约回归。"""
+
+import base64
+import json
+import importlib
+import threading
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import pytest
+
+_CORE = "plugins.mobile-remote.ui.core"
+auth = importlib.import_module(_CORE + ".auth")
+bridge = importlib.import_module(_CORE + ".bridge")
+service = importlib.import_module(_CORE + ".service")
+build_server = importlib.import_module(_CORE + ".httpd").build_server
+
+
+@pytest.fixture
+def remote(monkeypatch, tmp_path):
+    # 回环请求必须直连测试服务器，与机器上配置的代理隔离。
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setattr(auth, "_cap", lambda cap: None)
+    svc = service.RemoteService()
+    monkeypatch.setattr(svc.auth, "data_dir", lambda: tmp_path)
+    server = build_server("127.0.0.1", 0, svc)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    token = svc.auth.pair(svc.auth.pair_code())["token"]
+
+    def request(path, data=None):
+        body = json.dumps(data).encode() if data is not None else None
+        req = Request(
+            f"http://127.0.0.1:{server.server_port}{path}",
+            data=body,
+            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+        )
+        try:
+            response = urlopen(req, timeout=3)
+        except HTTPError as exc:
+            response = exc
+        with response:
+            return json.load(response)
+
+    yield svc, request
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+def test_new_session_targets_current_session(remote, monkeypatch):
+    caps = {
+        "conversation.activity": {"sessions": lambda: [dict(window_id="window", session_id="current")]},
+        "session.thread": {"open": lambda wid, **kw: dict(window_id=wid, session_id="separate")},
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    assert remote[1]("/api/session/new", {"window_id": "window", "session_id": "current"})["ok"]
+    assert not remote[1]("/api/session/new", {"window_id": "window", "session_id": "stale"})["ok"]
+
+
+def test_closed_window_falls_back_to_live_window(remote, monkeypatch):
+    row = dict(window_id="live", session_id="session", permission_id="", question_id="")
+    monkeypatch.setattr(service, "list_windows", lambda: [row])
+    monkeypatch.setattr(service, "current_window", lambda: {"window_id": "closed"})
+    monkeypatch.setattr(service, "read_snapshot", lambda wid: {"session_id": row["session_id"]})
+    assert remote[1]("/api/state?window_id=closed")["window_id"] == "live"
+
+
+def test_credential_revocation_and_invite_replay(remote):
+    svc, request = remote
+    code = svc.auth.pair_code(renew=True)
+    assert svc.auth.pair(code, "第二台手机")
+    assert svc.auth.pair(code) is None
+    assert request("/api/unpair", {})["ok"]
+    assert not request("/api/state")["ok"]
+    assert len(svc.auth.devices()) == 1
+
+
+def route_fixture(monkeypatch, on_ready=None):
+    from unittest.mock import MagicMock
+
+    tunnel = importlib.import_module(_CORE + ".tunnel")
+    client = MagicMock()
+    client.connect.return_value = ({}, "mobile-test.example.ts.net")
+    client.publish.return_value = "https://mobile-test.example.ts.net/"
+    client.share.poll.return_value = None
+    monkeypatch.setattr(tunnel, "Client", lambda *a: client)
+    monkeypatch.setattr(tunnel, "public_probe", lambda *a: (True, ""))
+    return tunnel, tunnel.RemoteRoutes(lambda: None, on_ready), client
+
+
+def test_fixed_url_and_tunnel_lifecycle(monkeypatch):
+    probe = importlib.import_module(_CORE + ".probe")
+    assert probe.https_origin(" https://chat.example.org:8443 ") == "https://chat.example.org:8443/"
+    for value in ("http://host", "https://user@host", "https://host/path", "https://host/#pair=code"):
+        with pytest.raises(ValueError):
+            probe.https_origin(value)
+    ready = threading.Event()
+    _, routes, client = route_fixture(monkeypatch, ready.set)
+    routes.start(8766, "funnel")
+    routes.start(8766, "funnel")
+    assert ready.wait(2)
+    assert routes.snapshot()[1] == "https://mobile-test.example.ts.net/"
+    client.publish.assert_called_once_with("funnel", "mobile-test.example.ts.net", 8766)
+    routes.stop()
+    assert routes.snapshot()[:2] == (False, "")
+    assert client.close.called
+
+
+def test_route_selection_avoids_relays_and_protects_existing_shares():
+    ts = importlib.import_module(_CORE + ".tailscale")
+    data = {"Peer": {"relay": {"Online": True}, "other": {"Online": False, "OS": "ios"}}}
+    assert ts.choose_route("auto", data) == "funnel"
+    assert ts.choose_route("serve", data) == "serve"
+    data["Peer"]["other"]["Online"] = True
+    assert ts.choose_route("auto", data) == "serve"
+    assert ts.choose_route("funnel", data) == "funnel"
+    config = {"Foreground": {"user": {"TCP": {"443": {}}}}, "Web": {"other:8443": {}}}
+    assert ts.available_port(config) == 10000
+    config["AllowFunnel"] = {"other:10000": True}
+    with pytest.raises(ts.RouteError):
+        ts.available_port(config)
+    assert not ts.login_url("https://login.tailscale.com.example.org/a/x")
+    assert ts.login_url("open https://login.tailscale.com/a/test") == "https://login.tailscale.com/a/test"
+
+
+def test_private_failure_never_enables_public(monkeypatch):
+    ts = importlib.import_module(_CORE + ".tailscale")
+    _, routes, client = route_fixture(monkeypatch)
+    closed = threading.Event()
+    client.close.side_effect = closed.set
+    client.connect.return_value = ({"Peer": {"pc": {"Online": True, "OS": "linux"}}}, "my.example.ts.net")
+    client.publish.side_effect = ts.RouteError("未授权", ts.DOWNLOAD)
+    routes.start(8766, "auto")
+    assert closed.wait(2)
+    client.publish.assert_called_once_with("serve", "my.example.ts.net", 8766)
+    assert routes.action_url == ts.DOWNLOAD and routes.snapshot()[2] == "未授权"
+    routes.stop()
+    assert routes.action_url == ""
+
+
+def test_qt_dispatches_http_worker_to_ui_thread():
+    import time
+
+    qt = pytest.importorskip("PyQt5.QtCore")
+    module = importlib.import_module("plugins.mobile-remote.ui.dispatch")
+    app = qt.QCoreApplication.instance() or importlib.import_module("PyQt5.QtWidgets").QApplication([])
+    dispatcher = module.HostDispatcher()
+    seen = []
+    worker = threading.Thread(target=lambda: seen.append(dispatcher.call(threading.get_ident)))
+    worker.start()
+    deadline = time.monotonic() + 3
+    while worker.is_alive() and time.monotonic() < deadline:
+        app.processEvents()
+        worker.join(0.005)
+    assert seen == [threading.get_ident()]
+
+
+def test_revoking_device_closes_existing_event_stream(monkeypatch, tmp_path):
+    monkeypatch.setattr(auth, "_cap", lambda cap: None)
+    monkeypatch.setattr(service, "subscribe_activity", lambda callback: False)
+    monkeypatch.setattr(service, "list_windows", lambda: [])
+    monkeypatch.setattr(service, "active_window_id", lambda: "")
+    svc = service.RemoteService()
+    monkeypatch.setattr(svc.auth, "data_dir", lambda: tmp_path)
+    assert svc.start(port=0)[0]
+    try:
+        device = svc.auth.pair(svc.auth.pair_code())
+        req = Request(f"http://127.0.0.1:{svc.port}/api/events", headers={"Authorization": "Bearer " + device["token"]})
+        with urlopen(req, timeout=3) as response:
+            assert b'"hello"' in response.readline()
+            response.readline()
+            assert svc.auth.revoke(device["device_id"])
+            svc.hub.publish({"type": "message", "content": "吊销后内容"})
+            assert b"message" not in response.read()
+        assert svc.hub.subscriber_count() == 0
+    finally:
+        svc.stop()
+
+
+def test_library_search_pages_within_project(remote, monkeypatch):
+    caps = {
+        "projects": lambda: ["已有项目", "空项目"],
+        "list": lambda project: (
+            [{"session_id": str(i), "project": project, "title": f"Draft {i}"} for i in range(33)]
+            if project == "已有项目"
+            else []
+        ),
+    }
+    monkeypatch.setattr(bridge, "_cap", lambda cap: caps)
+    from urllib.parse import urlencode
+
+    request = remote[1]
+    assert request("/api/projects")["projects"] == ["已有项目", "空项目"]
+    path = "/api/history?" + urlencode({"project": "已有项目", "q": "draft"})
+    first = request(path)
+    assert first["more"] and len(first["sessions"]) == 30
+    second = request(path + "&offset=30")
+    assert not second["more"] and second["sessions"][0]["session_id"] == "30"
+    assert not request(path + "&offset=-1")["ok"]
+
+
+def test_new_session_in_existing_project_checks_target(remote, monkeypatch):
+    changes = []
+    caps = {
+        "session.history": {"projects": lambda: ["甲", "乙"]},
+        "window.current": lambda: {"window_id": "w"},
+        "conversation.activity": {"sessions": lambda: [{"window_id": "w", "session_id": "s"}]},
+        "session.thread": {"open": lambda wid, **kw: changes.append(kw["project"]) or {"session_id": "new"}},
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+
+    def create(**data):
+        return remote[1]("/api/session/new", dict(window_id="w", **data))["ok"]
+
+    assert create(session_id="s", project="乙")
+    assert not create(session_id="old", project="甲")
+    assert not create(session_id="s", project="不存在")
+    assert changes == ["乙"]
+
+
+def test_older_messages_keep_indices_and_reject_changed_session(remote, monkeypatch):
+    def read(wid):
+        return {"session_id": "s", "messages": [{"content": str(i)} for i in range(135)]}
+
+    monkeypatch.setattr(bridge, "_cap", lambda cap: read)
+    request = remote[1]
+    page = request("/api/messages?window_id=w&session_id=s&before=75")
+    assert [m["index"] for m in page["messages"]] == list(range(15, 75))
+    assert not request("/api/messages?window_id=w&session_id=old&before=75")["ok"]
+
+
+def test_hook_filter_uses_visible_indices_for_live_and_history(monkeypatch):
+    rows = [
+        {"role": "user", "_hook_event": "SessionStart", "content": "内部通知"},
+        {"role": "user", "_hook_event": "TeamMail", "content": "普通任务邮件"},
+        {"role": "user", "_hook_event": "TeamMail", "content": "<team-mail-hook>内部邮件</team-mail-hook>"},
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "<system-reminder><old-hook>旧通知</old-hook></system-reminder>"}],
+        },
+        {"role": "user", "_turn_id": "turn", "_hook_event": "SessionSend", "content": "独立提问"},
+        {"role": "assistant", "content": "讨论 hook 的回复"},
+    ]
+    record = {"session_id": "s", "messages": rows}
+    caps = {
+        "session.read": lambda w: record,
+        "session.history": {"session": lambda sid: record},
+        "conversation.activity": {"sessions": lambda: [{"window_id": "w", "session_id": "s"}]},
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    for read in (lambda w: record, lambda w: {}):
+        caps["session.read"] = read
+        snap = bridge.snapshot("w", tail=2)
+        assert (snap["offset"], snap["total"]) == (1, 3)
+        assert [m["content"] for m in snap["messages"]] == ["独立提问", "讨论 hook 的回复"]
+        page = bridge.snapshot("w", before=1)["messages"]
+        assert [(m["index"], m["content"]) for m in page] == [(0, "普通任务邮件")]
+
+
+def test_model_switch_binds_session_and_provider(remote, monkeypatch):
+    calls = []
+
+    def apply(**args):
+        calls.append(args)
+        return {"ok": True, "model": args["model"]}
+
+    caps = {
+        "window.current": lambda: {"window_id": "w1"},
+        "conversation.activity": {"sessions": lambda: [{"window_id": "w2", "session_id": "front"}]},
+        "session.list": lambda **kw: [dict(session_id="s2", config_id="", model="")],
+        "provider.list": lambda: [
+            {"id": "copy", "display_name": "实例", "is_current": True},
+            {"id": "image", "capability_type": "image_generation"},
+        ],
+        "model.enumerate": lambda provider: [{"name": "chat", "is_current": True}],
+        "model.set": apply,
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    request = remote[1]
+    target = dict(window_id="w2", session_id="s2", provider="copy", model="chat")
+    choices = request("/api/models?window_id=w2&session_id=s2")
+    assert choices["current"] == "" and choices["providers"] == [{"id": "copy", "label": "实例"}]
+    for override in ({"session_id": "stale"}, {"provider": "image"}, {"model": "removed"}):
+        assert not request("/api/model", {**target, **override})["ok"]
+    assert request("/api/model", target)["ok"]
+    assert calls == [{"model": "chat", "config_id": "copy", "window_id": "w2", "session_id": "s2"}]
+
+
+def test_project_belongs_to_viewed_session(remote, monkeypatch):
+    rows = [{"window_id": f"w{i}", "session_id": f"s{i}"} for i in range(3)]
+    current = {"window_id": "w0", "session_id": "s0", "project": "桌面项目"}
+    reads = []
+
+    def metadata(project):
+        reads.append(project)
+        return [{"session_id": "s1", "project": "历史项目"}]
+
+    caps = {
+        "window.current": lambda: current,
+        "conversation.activity": {"sessions": lambda: rows},
+        "session.read": lambda wid: {"session_id": "s" + wid[1:]},
+        "session.history": {"list": metadata},
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    request = remote[1]
+    assert request("/api/state")["snapshot"]["project"] == "桌面项目"
+    current["project"] = "新项目"
+    assert request("/api/state")["snapshot"]["project"] == "新项目"
+    assert request("/api/state?window_id=w1")["snapshot"]["project"] == "历史项目"
+    assert request("/api/state?window_id=w2")["snapshot"]["project"] == ""
+    assert reads == [None]
+
+
+def test_upload_sends_bytes_only_to_target_session(remote, monkeypatch, tmp_path):
+    captured = []
+
+    def enqueue(text, *, mode, window_id, expected_session_id, attachments, direct_background):
+        assert direct_background
+        assert mode == "queue"
+        if (window_id, expected_session_id) != ("w", "s"):
+            return False
+        captured.append((text, [Path(path) for path in attachments]))
+        return True
+
+    monkeypatch.setattr(bridge, "_cap", lambda key: enqueue if key == "session.send" else None)
+    blobs = [b"\x00\xff\x89", "第二份".encode()]
+    files = [{"name": "手机照片.png", "data": base64.b64encode(blob).decode()} for blob in blobs]
+    body = {"window_id": "w", "session_id": "s", "files": files}
+    _, request = remote
+    for text in ("", "请看附件"):
+        assert request("/api/send-files", dict(body, text=text))["ok"]
+        actual, paths = captured[-1]
+        assert text == actual and all(p.is_relative_to(tmp_path / "uploads") for p in paths)
+        assert [p.read_bytes() for p in paths] == blobs
+        assert [p.name for p in paths] == ["手机照片.png"] * 2
+    batches = set((tmp_path / "uploads").iterdir())
+    for overrides in (
+        {"session_id": "stale"},
+        {"files": [{"name": "bad", "data": "!invalid"}]},
+        {"files": files + [{"name": "../outside", "data": ""}]},
+        {"files": files * 5},
+        {"files": [], "attachments": [str(tmp_path)]},
+    ):
+        assert not request("/api/send-files", {**body, **overrides})["ok"]
+        assert set((tmp_path / "uploads").iterdir()) == batches
+    uploads = importlib.import_module(_CORE + ".uploads")
+    monkeypatch.setattr(uploads, "MAX_BYTES", len(blobs[0]))
+    assert not request("/api/send-files", body)["ok"]
+    assert set((tmp_path / "uploads").iterdir()) == batches
+    assert request("/api/unpair", {})["ok"]
+    assert not request("/api/send-files", body)["ok"]
+    assert len(captured) == 2
+
+
+def test_single_window_lists_background_and_idle_sessions(remote, monkeypatch):
+    """单窗口并发会话：sessions() 只列当前会话，后台与空闲会话由活动表与 session.list 补齐。"""
+    rows = [
+        {
+            "window_id": "w",
+            "session_id": "cur",
+            "title": "当前",
+            "state": "idle",
+            "question_id": "",
+            "permission_id": "",
+        }
+    ]
+    caps = {
+        "window.current": lambda: {"window_id": "w", "session_id": "cur"},
+        "conversation.activity": {
+            "sessions": lambda: rows,
+            "states": lambda: {"bg": "streaming"},
+        },
+        "session.list": lambda: [
+            {"session_id": "cur", "title": "当前"},
+            {"session_id": "bg", "title": "后台任务"},
+            {"session_id": "idle", "title": "空闲会话"},
+        ],
+        "session.read": lambda wid, sid="": {"session_id": sid, "messages": [{"content": sid}]},
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    data = remote[1]("/api/state?session_id=bg")
+    assert data["session_id"] == "bg" and data["window_id"] == "w"
+    assert [w["session_id"] for w in data["windows"]] == ["cur", "bg", "idle"]
+    assert data["windows"][1]["state"] == "streaming"
+    assert data["snapshot"]["messages"][0]["content"] == "bg"
+
+
+def test_fixed_pairing_persists_rotates_and_never_uses_an_invite(remote, tmp_path, monkeypatch):
+    import secrets
+
+    svc, request = remote
+    store = svc.auth
+    invite = store.pair_code(renew=True)
+    for invalid in (invite[:5], invite + "0", "a" + invite[1:], "１" + invite[1:], secrets.token_urlsafe(24)):
+        with pytest.raises(ValueError):
+            store.set_fixed_code(invalid)
+    assert store.pairing_mode() == "once"
+    secret = f"0{secrets.randbelow(100000):05d}"
+    store.set_fixed_code(secret)
+    assert not store.devices() and not store.pair_code(renew=True)
+    assert not request("/api/state")["ok"]
+    mode = request("/api/pairing")
+    assert set(mode) == {"ok", "mode", "instance", "pin_digits"}
+    assert mode["mode"] == "fixed" and mode["pin_digits"] == 6
+    assert not request("/api/pair", {"code": invite})["ok"]
+    first = request("/api/pair", {"code": secret, "mode": "fixed"})
+    assert first["ok"] and store.verify(first["token"])
+    saved = (tmp_path / "devices.json").read_text()
+    assert json.dumps(secret) not in saved and first["token"] not in saved
+    fresh = auth.AuthStore()
+    monkeypatch.setattr(fresh, "data_dir", lambda: tmp_path)
+    assert fresh.pairing_mode() == "fixed" and fresh.verify(first["token"])
+    assert fresh.pair(secret, mode="fixed")
+    assert fresh.pairing_info() == {"mode": "fixed", "pin_digits": 6}
+    fresh.set_fixed_code("1" + secret[1:])
+    assert not fresh.verify(first["token"]) and not fresh.pair(secret, mode="fixed")
+    fresh.set_fixed_code(None)
+    assert fresh.pairing_mode() == "once" and fresh.pair_code()
+    assert "fixed_v1" not in json.loads((tmp_path / "devices.json").read_text())
+
+
+def test_previous_fixed_passphrases_remain_usable(remote, tmp_path, monkeypatch):
+    import secrets
+
+    svc, request = remote
+    old_password = secrets.token_urlsafe(24)
+    salt = secrets.token_bytes(16)
+    record = {"salt": salt.hex(), "digest": auth._derive(old_password, salt).hex()}
+    path = tmp_path / "devices.json"
+    path.write_text(json.dumps({"fixed_v1": record}))
+    svc.auth = auth.AuthStore()
+    monkeypatch.setattr(svc.auth, "data_dir", lambda: tmp_path)
+    mode = request("/api/pairing")
+    assert mode["mode"] == "fixed" and "pin_digits" not in mode
+    assert request("/api/pair", {"code": old_password, "mode": "fixed"})["ok"]
+    assert json.loads(path.read_text())["fixed_v1"] == record
+
+
+def test_lan_invite_cannot_replace_fixed_login(remote, monkeypatch):
+    import secrets
+
+    svc, request = remote
+    pin = f"{secrets.randbelow(1000000):06d}"
+    svc.auth.set_fixed_code(pin)
+    svc.host = "0.0.0.0"
+    invitation = svc.auth.pair_code(renew=True, lan=True)
+    assert len(invitation) == 6 and not svc.auth.pair_code()
+    assert request("/api/pairing")["mode"] == "fixed"
+    assert not request("/api/pair", {"code": invitation, "mode": "once"})["ok"]
+    public = request("/api/pair", {"code": pin, "mode": "fixed"})
+    assert public["ok"] and svc.auth.current_invite()[0] == invitation
+    handler = importlib.import_module(_CORE + ".httpd")._Handler
+    original = handler.handle
+
+    def lan_peer(self):
+        self.client_address = ("192.168.1.23", self.client_address[1])
+        original(self)
+
+    monkeypatch.setattr(handler, "handle", lan_peer)
+    mode = request("/api/pairing")
+    assert mode["mode"] == "once" and "pin_digits" not in mode
+    assert not request("/api/pair", {"code": pin, "mode": "fixed"})["ok"]
+    assert request("/api/pair", {"code": invitation, "mode": "once"})["ok"]
+    assert not request("/api/pair", {"code": invitation, "mode": "once"})["ok"]
+    assert svc.auth.verify(public["token"]) and svc.auth.pairing_mode() == "fixed"
+
+
+def test_fixed_corrupt_record_and_failed_save_do_not_weaken_pairing(remote, tmp_path, monkeypatch):
+    import secrets
+
+    store = remote[0].auth
+    original = store.devices()
+    with monkeypatch.context() as patch:
+
+        def fail(*args):
+            raise OSError("写入失败")
+
+        patch.setattr(store, "_persist", fail)
+        with pytest.raises(OSError):
+            store.set_fixed_code(f"{secrets.randbelow(1000000):06d}")
+    assert store.devices() == original and store.pairing_mode() == "once"
+    (tmp_path / "devices.json").write_text('{"fixed_v1":{}}')
+    fresh = auth.AuthStore()
+    monkeypatch.setattr(fresh, "data_dir", lambda: tmp_path)
+    assert fresh.pairing_mode() == fresh.pairing_mode(lan=True) == "locked"
+    assert not fresh.pair_code(renew=True, lan=True)
+    assert not fresh.pair_code(renew=True)
+    fresh.set_fixed_code(None)
+    assert fresh.pair_code()
+
+
+def test_fixed_rate_limit_and_rotation_during_check(remote, monkeypatch):
+    import secrets
+
+    svc, request = remote
+    secret = f"0{secrets.randbelow(100000):05d}"
+    svc.auth.set_fixed_code(secret)
+    payload = {"mode": "fixed", "code": ""}
+    for _ in range(auth.PAIR_MAX_FAILS):
+        invitation = svc.auth.pair_code(renew=True, lan=True)
+        result = request("/api/pair", payload)
+    assert svc.auth.pair(invitation, lan=True)
+    assert 0 < result["retry_after"] <= auth.LOCK_SECONDS
+    assert not svc.auth.pair(secret, mode="fixed")
+    monkeypatch.setattr(svc.auth, "_blocked_until", 0)
+    original = auth._derive
+
+    def change_mode(code, salt):
+        svc.auth.set_fixed_code(None)
+        return original(code, salt)
+
+    monkeypatch.setattr(auth, "_derive", change_mode)
+    assert not svc.auth.pair(secret, mode="fixed")
+    assert not svc.auth.devices()
+
+
+def test_live_reconnect_rewrite_unicode_rotation_and_stop(remote):
+    svc, request = remote
+    sid = "a"
+    assert not request("/api/live?session_id=a")["ok"]
+    svc.live.track(sid)
+    svc.live.update(sid, "r1", "进度🎉")
+    first = request("/api/live?session_id=a")
+    assert first["text"] == "进度🎉" and first["offset"] == 3
+    path = f"/api/live?session_id=a&cursor={first['cursor']}&offset={first['offset']}"
+    svc.live.update(sid, "r1", "进度🎉完成")
+    part = request(path)
+    assert part["append"] and part["text"] == "完成"
+    assert request("/api/live?session_id=a")["text"] == "进度🎉完成"
+    svc.live.update(sid, "r1", "进度🎉改写")
+    edited = request(path)
+    assert not edited["append"] and edited["text"] == "进度🎉改写"
+    svc.live.update(sid, "r2", "进度🎉新一轮")
+    assert not request(path)["append"]
+    assert not request("/api/live?session_id=b")["ok"]
+    svc.live.update(sid, "", "")
+    assert not request(path)["running"] and not svc.live.targets()
+    svc.live.close()
+    assert not request(path)["ok"]
+
+
+def test_long_poll_exits_on_revocation(remote):
+    svc, request = remote
+    svc.live.track("a")
+    waiting = threading.Event()
+    result = []
+    check = svc.auth.is_valid
+
+    def verify(token):
+        waiting.set()
+        return check(token)
+
+    svc.auth.is_valid = verify
+    thread = threading.Thread(target=lambda: result.append(request("/api/live?session_id=a")))
+    thread.start()
+    assert waiting.wait(1)
+    svc.auth.revoke_all()
+    svc.live.update("a", "run", "不可送达")
+    thread.join(2)
+    assert result and not result[0]["ok"] and "text" not in result[0]
+
+
+def test_authorized_state_etag_checked_only_after_auth(remote, monkeypatch):
+    from urllib.request import build_opener, ProxyHandler
+
+    svc, _ = remote
+    monkeypatch.setattr(service, "list_windows", lambda: [])
+    monkeypatch.setattr(service, "current_window", lambda: {})
+    server = build_server("127.0.0.1", 0, svc)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        device = svc.auth.pair(svc.auth.pair_code(renew=True))
+        req = Request(
+            f"http://127.0.0.1:{server.server_port}/api/state", headers={"Authorization": "Bearer " + device["token"]}
+        )
+        client = build_opener(ProxyHandler({}))
+        with client.open(req, timeout=2) as res:
+            req.add_header("If-None-Match", res.headers["ETag"])
+            assert res.headers["Cache-Control"] == "no-store"
+        with pytest.raises(HTTPError) as err:
+            client.open(req, timeout=2)
+        assert err.value.code == 304 and err.value.read() == b""
+        # 旧页面仍用条件请求。隧道转发时须给它完整状态，避免空 304 被转为 520。
+        req.add_header("X-Forwarded-Proto", "https")
+        with client.open(req, timeout=2) as res:
+            assert res.status == 200 and "snapshot" in json.load(res)
+        assert err.value.headers.get("Content-Length") is None
+        req.remove_header("If-none-match")
+        req.add_header("X-DriFox-State", "initial")
+        with client.open(req, timeout=2) as res:
+            stamp = res.headers["X-DriFox-State"]
+            assert stamp and json.load(res)["ok"]
+        req.add_header("X-DriFox-State", stamp)
+        for _ in range(3):
+            with client.open(req, timeout=2) as res:
+                assert res.status == 200 and res.headers["Cache-Control"] == "no-store"
+                assert json.load(res) == {"ok": True, "unchanged": True}
+        monkeypatch.setattr(service, "current_window", lambda: {"window_id": "changed"})
+        with client.open(req, timeout=2) as res:
+            assert res.headers["X-DriFox-State"] != stamp
+            assert json.load(res)["active_window_id"] == "changed"
+        svc.auth.revoke(device["device_id"])
+        with pytest.raises(HTTPError) as err:
+            client.open(req, timeout=2)
+        assert err.value.code == 401
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_session_client_stream_and_steering_are_targeted(remote, monkeypatch):
+    sent = []
+    view = dict(session_id="a", request_id="r", running=True, text="生成中", reasoning="私有")
+    caps = {
+        "conversation.activity": {
+            "sessions": lambda: [dict(window_id="w", session_id="desk", state="idle")],
+            "states": lambda: {"a": "streaming"},
+        },
+        "session.list": lambda **kw: [dict(session_id="a")],
+        "session.read": lambda w, s, runtime_only=False: view if runtime_only else dict(session_id=s, messages=[]),
+        "stream.subscribe": lambda *args: None,
+        "session.send": lambda text, **kw: sent.append((text, kw)) or True,
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    svc, request = remote
+    assert request("/api/state?session_id=a")["live"]
+    part = request("/api/live?session_id=a")
+    assert part["text"] == "生成中" and "私有" not in str(part)
+    assert not bridge.live_text(["b"])
+    assert not request("/api/steer", dict(window_id="w", session_id="b", text="不要串话"))["ok"]
+    args = dict(window_id="w", session_id="a", text="针对当前会话")
+    assert request("/api/steer", args)["ok"]
+    assert request("/api/send", args)["ok"]
+    assert sent[0][1]["mode"] == "hook" and sent[0][1]["event_id"]
+    assert sent[0][1]["expected_session_id"] == "a" and sent[1][1]["mode"] == "queue"
+    caps.pop("stream.subscribe")
+    assert not request("/api/state?session_id=a")["live"]
+
+
+@pytest.mark.parametrize("kind", ["permission", "question"])
+def test_background_request_requires_matching_session_run_and_call(kind, remote, monkeypatch):
+    seen = []
+    pending = {"type": kind + "_requested", "call_id": "call"}
+
+    def read(w, sid, runtime_only=False):
+        if runtime_only:
+            return dict(session_id=sid, request_id="run", running=True, pending=pending if sid == "b" else None)
+        return dict(session_id=sid, messages=[])
+
+    caps = {
+        "conversation.activity": {
+            "sessions": lambda: [dict(window_id="w", session_id="a", state="idle")],
+            "states": lambda: {"b": "question"},
+        },
+        "window.current": lambda: dict(window_id="w", session_id="a"),
+        "session.list": lambda **kw: [{"session_id": "b"}],
+        "session.read": read,
+        "permission.control": {"snapshot": lambda *args: {}, "answer": lambda *args: seen.append(args) or True},
+        "question.control": {
+            "snapshot": lambda *args: dict(tool_call_id="call", questions=[{"question": "发布吗"}]),
+            "answer": lambda text, **kw: seen.append((text, kw)) or True,
+        },
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    request = remote[1]
+    result = request("/api/state?session_id=b")
+    assert result["windows"][1][kind + "_id"] == "call"
+    if kind == "permission":
+        assert result["pending"]["unavailable"] == "focus"
+        caps["permission.control"]["snapshot"] = lambda *args: {"tool_name": "edit"}
+        assert request("/api/state?session_id=b")["pending"]["permission"]["tool_name"] == "edit"
+    else:
+        assert result["pending"]["question"]["questions"]
+    path = "/api/" + kind
+    target = dict(window_id="w", session_id="b", call_id="call", request_id="run", decision="deny", text="稍后")
+    for field in ("call_id", "request_id", "session_id"):
+        assert not request(path, dict(target, **{field: "expired"}))["ok"]
+    assert not seen
+    assert request(path, target)["ok"]
+    assert seen == (
+        [("w", "b", "call", "deny")]
+        if kind == "permission"
+        else [("稍后", {"window_id": "w", "session_id": "b", "call_id": "call"})]
+    )
+
+
+def test_tunnel_stop_discards_late_probe(monkeypatch):
+    entered, release, ready, closed = (threading.Event() for _ in range(4))
+    tunnel, routes, client = route_fixture(monkeypatch, ready.set)
+
+    def delayed(url, instance):
+        entered.set()
+        release.wait(2)
+        return True, ""
+
+    monkeypatch.setattr(tunnel, "public_probe", delayed)
+    run = routes._run
+
+    def tracked(*args):
+        run(*args)
+        closed.set()
+
+    monkeypatch.setattr(routes, "_run", tracked)
+    routes.start(8766, "funnel")
+    assert entered.wait(1)
+    routes.stop()
+    release.set()
+    assert closed.wait(1) and not ready.is_set()
+    client.close.assert_called_once()
+    assert routes.snapshot() == (False, "", "")
+
+
+def test_lifecycle_releases_activity_subscription_and_live_readers(monkeypatch, tmp_path):
+    svc = service.RemoteService()
+    monkeypatch.setattr(svc.auth, "data_dir", lambda: tmp_path)
+    closed = []
+    monkeypatch.setattr(service, "subscribe_activity", lambda callback: lambda: closed.append(callback))
+    for _ in range(2):
+        assert svc.start(port=0)[0]
+        live = svc.live
+        live.track("viewed")
+        svc.stop()
+        assert not live.targets() and live.read("viewed", "", 0, lambda: True) is None
+    assert closed == [svc._on_activity] * 2
+
+
+def test_restart_closes_old_proxy_keepalive_connection(tmp_path, monkeypatch):
+    """代理复用的旧连接不得继续访问卸载前的接口或设备表。"""
+    import http.client
+
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setattr(auth, "_cap", lambda cap: None)
+    monkeypatch.setattr(service, "subscribe_activity", lambda callback: False)
+    svc = service.RemoteService()
+    monkeypatch.setattr(svc.auth, "data_dir", lambda: tmp_path)
+    assert svc.start(port=0)[0]
+    port = svc.port
+    client = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        client.request("GET", "/api/pairing")
+        assert json.load(client.getresponse())["mode"] == "once"
+        old_socket = client.sock
+        assert old_socket is not None
+        svc.stop()
+        assert svc.start(port=port)[0]
+        old_socket.settimeout(0.6)
+        assert old_socket.recv(1) == b""
+        with urlopen(f"http://127.0.0.1:{port}/api/pairing", timeout=2) as res:
+            assert json.load(res)["ok"]
+    finally:
+        client.close()
+        svc.stop()
+
+
+def test_tunnel_probe_uses_system_proxy_without_credentials_or_redirect(monkeypatch):
+    from unittest.mock import MagicMock
+
+    tunnel = importlib.import_module(_CORE + ".probe")
+    req = tunnel.request
+    monkeypatch.setattr(req, "getproxies", lambda: {"no": "localhost"})
+    monkeypatch.setattr(req, "getproxies_macosx_sysconf", lambda: {"https": "http://localhost:9000"}, raising=False)
+    proxy = MagicMock()
+    monkeypatch.setattr(req, "ProxyHandler", proxy)
+    build = MagicMock()
+    monkeypatch.setattr(req, "build_opener", build)
+    response = build.return_value.open.return_value.__enter__.return_value
+    response.status = 200
+    response.read.return_value = b'{"instance":"local-test"}'
+    base = "https://mobile-test.example.ts.net/"
+    assert tunnel._reachable(base, "local-test")
+    assert proxy.call_args.args[0]["https"] == "http://localhost:9000"
+    probe = build.return_value.open.call_args.args[0]
+    assert probe.full_url == base + "api/pairing"
+    assert not probe.has_header("Authorization")
+    assert build.call_args.args[1].redirect_request(None, None, 302, "", {}, "https://example.org") is None
+    assert not tunnel._reachable(base, "other")
+    response.status = 302
+    assert not tunnel._reachable(base, "local-test")
+    assert not tunnel._reachable("https://example.org/", "local-test")
+
+
+def test_public_probe_checks_alternate_ingress_but_skips_local_addresses(monkeypatch):
+    from unittest.mock import MagicMock
+
+    probe = importlib.import_module(_CORE + ".probe")
+    base = "https://mobile-test.example.ts.net:8443/"
+    opener = MagicMock()
+    monkeypatch.setattr(probe, "_opener", lambda: opener)
+    monkeypatch.setattr(probe, "_reachable", lambda *a: False)
+    response = opener.open.return_value.__enter__.return_value
+    response.read.return_value = json.dumps(
+        {
+            "Answer": [
+                {"type": 1, "data": a}
+                for a in ("127.0.0.1", "100.64.0.3", "192.168.3.8", "8.8.8.8", "8.8.4.4", "8.8.4.4")
+            ]
+        }
+    ).encode()
+    endpoints = []
+    barrier = threading.Barrier(2)
+
+    def connect(target, timeout):
+        endpoints.append(target)
+        barrier.wait(1)
+        if target[0] == "8.8.8.8":
+            raise TimeoutError
+        return target
+
+    monkeypatch.setattr(probe.socket, "create_connection", connect)
+    monkeypatch.setattr(probe, "_check_socket", lambda sock, url, instance: url == base and instance == "expected")
+    assert not probe.public_probe("https://example.org/", "expected")[0]
+    opener.open.assert_not_called()
+    assert probe.public_probe(base, "expected")[0]
+    assert sorted(endpoints) == [("8.8.4.4", 8443), ("8.8.8.8", 8443)]
+    assert not probe.public_probe(base, "other")[0]
+
+
+def test_tunnel_timeout_stops_unverified_process_and_preserves_ready(monkeypatch):
+    import time
+
+    ready = threading.Event()
+    tunnel, routes, client = route_fixture(monkeypatch, ready.set)
+    monkeypatch.setattr(tunnel, "_START_TIMEOUT", 0.05)
+    release = threading.Event()
+    closed = threading.Event()
+    client.close.side_effect = closed.set
+    monkeypatch.setattr(tunnel, "public_probe", lambda *args: (release.wait(3), ""))
+    routes.start(8766, "funnel")
+    deadline = time.monotonic() + 2
+    while routes.snapshot()[0] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert closed.wait(1) and "超时" in routes.snapshot()[2] and not ready.is_set()
+    release.set()
+    client.close.assert_called_once()
+    client.close.reset_mock()
+    monkeypatch.setattr(tunnel, "public_probe", lambda *args: (True, ""))
+    routes.start(8766, "funnel")
+    assert ready.wait(1)
+    time.sleep(0.1)
+    assert routes.snapshot()[:2] == (True, "https://mobile-test.example.ts.net/")
+    client.close.assert_not_called()
+    routes.stop()
+
+
+def test_fixed_wifi_start_creates_only_one_lan_invitation(monkeypatch, tmp_path):
+    import secrets
+
+    svc = service.RemoteService()
+    monkeypatch.setattr(svc.auth, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(auth, "_cap", lambda cap: None)
+    monkeypatch.setattr(service, "subscribe_activity", lambda callback: False)
+    svc.auth.set_fixed_code(f"{secrets.randbelow(1000000):06d}")
+    try:
+        assert svc.start(port=0, lan=True)[0]
+        invitation, ttl = svc.auth.current_invite()
+        assert len(invitation) == 6 and 0 < ttl <= auth.PAIR_CODE_TTL
+        assert not svc.auth.pair(invitation)
+        assert svc.auth.pair(invitation, lan=True)
+        assert not svc.auth.current_invite()[0]
+        assert svc.auth.pairing_mode() == "fixed"
+    finally:
+        svc.dispose()
+
+
+def test_parallel_session_streams_and_selection(remote, monkeypatch):
+    current = dict(window_id="w", session_id="a", project="项目")
+    streams = {"a": "第一段", "b": "第二段"}
+    actions = []
+
+    def read(w, sid, runtime_only=False):
+        if runtime_only:
+            return dict(session_id=sid, running=sid in streams, request_id="run-" + sid, text=streams.get(sid, ""))
+        return dict(session_id=sid, messages=[dict(role="user", content=sid)])
+
+    caps = {
+        "window.current": lambda: current,
+        "conversation.activity": {
+            "sessions": lambda: [current],
+            "states": lambda: {"a": "streaming", "b": "streaming", "other-client": "streaming"},
+        },
+        "session.list": lambda **kw: [dict(session_id=k, config_id="p", model="chat") for k in streams],
+        "session.read": read,
+        "session.thread": {"open": lambda wid, **kw: dict(window_id=wid, session_id="c")},
+        "session.new": lambda *a, **kw: pytest.fail("新建不能走交接队列"),
+        "stream.subscribe": lambda *a: None,
+        "session.interrupt": lambda **kw: actions.append(kw) or True,
+        "model.set": lambda **kw: actions.append(kw) or dict(ok=True, model=kw["model"]),
+        "provider.list": lambda: [dict(id="p")],
+        "model.enumerate": lambda p: [dict(name="chat"), dict(name="next")],
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    svc, request = remote
+    for sid in ("a", "b"):
+        data = request("/api/state?view=chat&session_id=" + sid)
+        assert data["live"] and data["session_id"] == sid and data["active_session_id"] == "a"
+        assert {r["session_id"] for r in data["windows"]} == {"a", "b"}
+    streams["a"] += "更新"
+    svc._sample(svc.live, svc.live.targets())
+    for sid, text in streams.items():
+        assert request("/api/live?session_id=" + sid)["text"] == text
+    target = dict(window_id="w", session_id="b")
+    assert request("/api/models?window_id=w&session_id=b")["current"] == "chat"
+    assert request("/api/model", dict(target, provider="p", model="next"))["ok"]
+    assert request("/api/interrupt", dict(target, request_id="run-b"))["ok"]
+    assert actions == [
+        dict(target, config_id="p", model="next"),
+        dict(window_id="w", expected_session_id="b", request_id="run-b"),
+    ]
+    assert request("/api/session/new", target)["session_id"] == "c"
+    assert current["session_id"] == "a"
+    assert request("/api/model", dict(target, session_id="a", provider="p", model="chat"))["ok"]
+    assert request("/api/interrupt", dict(target, session_id="a", request_id="run-a"))["ok"]
+    assert not request("/api/session/new", dict(target, session_id="stale"))["ok"]
+
+
+def test_chat_pages_ignore_tools_and_keep_work_accessible(remote, monkeypatch):
+    rows = [dict(role="user", content=str(i)) for i in range(61)]
+    rows.append(dict(role="assistant", content="先核对", tool_calls=[dict(name="edit", arguments="参数")]))
+    rows.extend([dict(role="tool", content="大段输出")] * 90)
+    rows.extend(
+        [dict(role="assistant", content="", tool_calls=[dict(name="read")]), dict(role="assistant", content="最终正文")]
+    )
+    caps = {
+        "conversation.activity": {"sessions": lambda: [dict(window_id="w", session_id="a")]},
+        "session.read": lambda w, sid: dict(session_id=sid, messages=rows),
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    request = remote[1]
+    snap = request("/api/state?view=chat")["snapshot"]
+    assert snap["total"] == 63 and snap["offset"] == 3
+    assert [m["content"] for m in snap["messages"][-3:]] == ["60", "先核对", "最终正文"]
+    assert "大段输出" not in str(snap) and "参数" not in str(snap)
+    path = "/api/messages?window_id=w&session_id=a&before="
+    assert [m["index"] for m in request(path + "3&view=chat")["messages"]] == [0, 1, 2]
+    assert "大段输出" in str(request("/api/messages?window_id=w&session_id=a&view=work"))
+
+
+def test_new_chat_only_needs_body_stream(remote):
+    hub = remote[0].hub
+    chat = hub.subscribe(chat=True)
+    assert not hub.needs_messages()
+    legacy = hub.subscribe()
+    assert hub.needs_messages()
+    hub.unsubscribe(legacy)
+    assert not hub.needs_messages()
+    hub.unsubscribe(chat)
+    assert hub.subscriber_count() == 0
+
+
+def test_chat_text_excludes_embedded_tool_and_reasoning_blocks():
+    content = [
+        {"type": "text", "text": "开头"},
+        {"type": "tool_result", "content": "调用结果"},
+        {"type": "reasoning", "text": "内部过程"},
+        {"type": "output_text", "text": "结尾"},
+    ]
+    assert bridge._chat_text(content) == "开头\n结尾"
+
+
+def test_sidebar_uses_host_projection_and_never_activates_on_select(remote, monkeypatch):
+    _, request = remote
+    calls = []
+    data = {
+        "rows": [dict(id="b", title="固定", pinned=True, project="demo")],
+        "preferences": {"sectionOrder": ["projects", "pins"], "aliases": {"demo": "演示"}},
+        "projects": ["demo"],
+    }
+    caps = {
+        "service.history-manager:history": lambda op: calls.append(op) or data,
+        "conversation.activity": {"sessions": lambda: [dict(window_id="w", session_id="a")]},
+        "session.list": lambda **kw: [dict(session_id="b")],
+        "session.focus": lambda wid, sid: calls.append((wid, sid)) or True,
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    assert request("/api/sidebar") == {"ok": True, **data}
+    target = dict(window_id="w", session_id="b")
+    assert request("/api/session/select", target)["ok"]
+    assert not request("/api/session/focus", dict(target, window_id="stale"))["ok"]
+    assert calls == ["sidebar_data"]
+    assert request("/api/session/focus", target)["ok"]
+    assert calls[-1] == ("w", "b")

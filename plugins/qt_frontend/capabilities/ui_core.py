@@ -142,6 +142,10 @@ def _live_session(window_id, session_id):
         win = next((w for w in alive_window_instances() if w._window_id == window_id), None)
     if win is None or getattr(win, "_is_destroyed", False):
         return None
+    # 独立线程不会进入 SessionManager 的前台槽位。
+    owns = getattr(getattr(win, "backend", None), "owns_session", None)
+    if callable(owns) and owns(session_id):
+        return win
     # [统一会话] 单窗口多活跃会话：目标会话可以是窗口内任意会话（含后台运行会话），
     # 不再只认窗口当前会话；会话存在（SessionManager 持有）即解析成功。
     try:
@@ -189,6 +193,8 @@ def _permission_control(host: Any):
         if (
             not win
             or not call_id
+            # 人工审批卡属于当前显示的会话。不同会话可以有相同的调用编号。
+            or getattr(win.session_manager.get_current_session(), "session_id", None) != session_id
             or win._pending_permission_id != call_id
             or win.__dict__.get("_manual_permission_id") != call_id
         ):
@@ -539,10 +545,10 @@ def _question_control(host: Any, ctx: Any):
             return False
         payload = str(text or "")
         card_id = str(getattr(target, "_question_tool_call_id", "") or "")
-        if call_id and card_id and card_id == call_id:
+        sid = str(session_id or "")
+        if call_id and card_id == call_id and (not sid or _window_session_id(target) == sid):
             return bool(target.question_control_answer(payload))
         # 后台会话（或当前会话未弹卡）：按服务挂起载荷校验身份后按会话提交
-        sid = str(session_id or "")
         if sid:
             pending = _pending_question(target, sid)
             if pending and call_id and str(pending.get("call_id") or "") == call_id:

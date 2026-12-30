@@ -140,7 +140,9 @@ class SessionClient(QObject):
             old()
         self._bindings[name] = session_subscribe(self._key, name, callback)
 
-    def initialize(self, *, get_model_config, get_session_model_config, workdir):
+    def initialize(self, *, get_model_config, get_session_model_config, workdir, prepare_attachments=None):
+        if prepare_attachments:
+            self._listen("prepare_attachments", _slot(prepare_attachments))
         self._listen("model", _slot(get_model_config))
         self._listen("session_model", _slot(get_session_model_config))
         self._send("initialize", workdir=workdir)

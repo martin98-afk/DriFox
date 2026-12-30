@@ -65,6 +65,17 @@ class HistoryService:
             return self._page
         return live[0] if live else None
 
+    @staticmethod
+    def sidebar_script() -> str:
+        """无会话数据的共享树脚本。"""
+        from pathlib import Path
+
+        return Path(__file__).with_name("tree.js").read_text(encoding="utf-8")
+
+    def sidebar_data(self) -> dict | None:
+        page = self.visible_page() or self.page
+        return page.sidebar_data() if page is not None else None
+
     def pages(self) -> list:
         """全部存活页面（侧栏嵌入页 / 浮动卡页）。"""
         return self._live_pages()
@@ -162,8 +173,16 @@ def register_ui(registry) -> None:
             pool_for(surface="ui"),
             service,
             methods=(
-                "create_page", "pages", "visible_page", "refresh", "set_opacity",
-                "open_project_selector", "collapse_project_selector", "refresh_project_selector_data",
+                "sidebar_data",
+                "sidebar_script",
+                "create_page",
+                "pages",
+                "visible_page",
+                "refresh",
+                "set_opacity",
+                "open_project_selector",
+                "collapse_project_selector",
+                "refresh_project_selector_data",
             ),
             properties=("page", "card"),
         )

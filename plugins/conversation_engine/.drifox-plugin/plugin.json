@@ -226,7 +226,7 @@
       },
       "session.read": {
         "level": "medium",
-        "summary": "当前 session_id 与消息列表（可按 window_id 定向到指定窗口）",
+        "summary": "会话消息与状态（UI 可按 window_id 和 session_id 只读运行状态与实时正文）",
         "surfaces": [
           "tool",
           "ui"
@@ -248,7 +248,7 @@
       },
       "session.list": {
         "level": "medium",
-        "summary": "历史会话列表与元数据",
+        "summary": "会话列表与元数据，支持按窗口仅读取打开会话的标题、项目与模型",
         "surfaces": [
           "ui"
         ]
@@ -308,8 +308,9 @@
       },
       "session.thread": {
         "level": "high",
-        "summary": "创建后台普通会话，读取本会话派发目标的状态与正文并订阅状态变化",
+        "summary": "创建独立后台会话，工具端读取委派结果，UI 端可在后台恢复个人会话",
         "surfaces": [
+          "ui",
           "tool"
         ],
         "style": "value"

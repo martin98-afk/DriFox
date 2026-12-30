@@ -50,6 +50,25 @@ def _create_worktree(workdir: str, session_id: str) -> str:
 def create(backend: Any, source_id: str, *, prompt: str, title: str, isolated_worktree: bool = False) -> dict:
     if not prompt.strip() or not title.strip():
         raise ValueError("首条任务和标题不能为空")
+    session = prepare(backend, source_id, title=title, isolated_worktree=isolated_worktree)
+    sid = session.session_id
+    project = session.originating_project
+    workdir = session.metadata["workdir"]
+    request_id = uuid4().hex
+    backend.submit_background_session(session, prompt, request_id)
+    backend.background_session_created.emit()
+    return {
+        "thread_id": sid,
+        "request_id": request_id,
+        "title": session.topic_summary,
+        "project": project,
+        "workdir": workdir,
+        "status": "submitted",
+    }
+
+
+def prepare(backend, source_id, *, title, project="", isolated_worktree=False, draft=False):
+    """工具和前端共用独立会话准备过程，不切换 UI 绑定。"""
     history = backend.history_manager
     if history is None:
         raise RuntimeError("会话历史不可用")
@@ -57,8 +76,11 @@ def create(backend: Any, source_id: str, *, prompt: str, title: str, isolated_wo
     source = backend.get_current_session(source_id)
     if source is None:
         raise RuntimeError("来源会话已关闭")
-    project = backend.get_session_project(source_id)
-    workdir = backend.get_session_workdir(source_id)
+    origin = backend.get_session_project(source_id)
+    if project and project != origin and project not in history.get_project_list():
+        raise ValueError("项目不存在")
+    project = project or origin
+    workdir = backend.get_session_workdir(source_id) if project == origin else ""
     session = backend.create_detached_session()
     sid = session.session_id
     worktree_path = ""
@@ -69,7 +91,8 @@ def create(backend: Any, source_id: str, *, prompt: str, title: str, isolated_wo
             worktree_path = workdir
         session.originating_project = project
         session.set_topic_summary(title)
-        session.set_user_edited_title()
+        if title:
+            session.set_user_edited_title()
         session.metadata.update(
             {_SOURCE_KEY: source_id, "project": project, "workdir": workdir, "worktree_path": worktree_path}
         )
@@ -77,6 +100,11 @@ def create(backend: Any, source_id: str, *, prompt: str, title: str, isolated_wo
         if isinstance(model, dict) and model.get("model_name"):
             session.metadata["model"] = dict(model)
 
+        if draft:
+            # 网页空草稿没有委派父子关系，也不把空记录塞进桌面历史。
+            session.metadata.pop(_SOURCE_KEY)
+            session.metadata["_thread_draft"] = True
+            return session
         history.save_session(
             [],
             title=session.topic_summary,
@@ -90,18 +118,7 @@ def create(backend: Any, source_id: str, *, prompt: str, title: str, isolated_wo
         backend.forget_session(sid)
         suffix = f"（工作树已创建：{worktree_path}）" if isolated_worktree and worktree_path else ""
         raise RuntimeError(f"新会话创建失败：{exc}{suffix}") from exc
-
-    request_id = uuid4().hex
-    backend.submit_background_session(session, prompt, request_id)
-    backend.background_session_created.emit()
-    return {
-        "thread_id": sid,
-        "request_id": request_id,
-        "title": session.topic_summary,
-        "project": project,
-        "workdir": workdir,
-        "status": "submitted",
-    }
+    return session
 
 
 def _target(backend: Any, source_id: str, thread_id: str) -> dict:

@@ -102,6 +102,7 @@ class Client:
         self.backend = ChatBackend(window_id=scope_id)
         self._window_id = scope_id
         self.listeners = {}
+        self.open_threads = {}  # 仅保留后台会话索引，正文随 runner 释放。
         self.disconnect = []
 
     @property
@@ -159,7 +160,7 @@ class Client:
                 raise TypeError("需要回调表")
             backend.set_all_callbacks(callback)
             release = partial(backend.set_all_callbacks, {})
-        elif event in ("model", "session_model"):
+        elif event in ("model", "session_model", "prepare_attachments"):
             self.listeners[event] = callback
             release = partial(self.listeners.pop, event, None)
         elif event == "terminal":

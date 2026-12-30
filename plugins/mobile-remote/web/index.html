@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#fcfbf9">
+  <meta name="referrer" content="no-referrer">
+  <title>DriFox · 远程对话</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/fox.png">
+  <link rel="stylesheet" href="/chat.css?v=093">
+  <script defer src="/pair.js?v=093"></script>
+  <script defer src="/work.js?v=093"></script>
+  <script defer src="/tree.js"></script>
+  <script defer src="/chat.js?v=093"></script>
+</head>
+<body>
+  <main id="pair">
+    <div class="pair-hero">
+      <div class="brand">DriFox</div>
+      <div class="orbit"><img src="/fox.png" alt=""></div>
+      <h1>远程对话</h1>
+    </div>
+    <form id="pairForm" novalidate>
+      <p id="pairHint" role="status">正在确认电脑的连接方式…</p>
+      <label for="pairCode"><span id="pairLabel">连接验证</span><small id="pairCount"></small></label>
+      <div class="code-field">
+        <input id="pairCode" type="password" disabled required autocapitalize="off" spellcheck="false" autocorrect="off" aria-describedby="pairMsg pairHint">
+        <button id="showCode" type="button" aria-pressed="false" hidden>显示</button>
+      </div>
+      <details class="device">
+        <summary>设备名称 <span id="deviceLabel">我的设备</span></summary>
+        <input id="pairName" aria-label="设备名称" maxlength="40" placeholder="我的设备" autocomplete="off">
+      </details>
+      <div id="pairMsg" role="status"></div>
+      <button class="primary" id="pairBtn" disabled>连接 DriFox</button>
+      <button type="button" id="pairRetry" hidden>重新检查连接</button>
+      <details>
+        <summary id="pairHelp">如何连接？</summary>
+        <p id="pairGuide">在电脑上打开「设置 → 远程对话」。</p>
+      </details>
+    </form>
+  </main>
+  <main id="app" hidden>
+  <dialog id="sheet" aria-labelledby="sheetTitle">
+    <div class="sheet-head"><img src="/fox.png" width="32" height="32" alt="DriFox"><div><h2 id="sheetTitle">会话</h2></div><button id="refreshBtn" aria-label="刷新" data-icon="refresh"></button><button id="closeBtn" aria-label="关闭会话列表" data-icon="close"></button></div>
+    <div class="tools">
+      <label class="find" data-icon="search"><input type="search" id="historySearch" aria-label="搜索会话标题" placeholder="搜索会话" autocomplete="off"></label>
+      <button id="newSessionBtn" class="primary" data-icon="plus"><span>新建</span></button>
+    </div>
+    <button id="projectSel" data-icon="folder" value=""><span>全部项目</span><i data-icon="right"></i></button>
+    <div id="sheetStatus" role="status" hidden></div>
+    <nav id="sessions" class="scroll-list" aria-label="全局会话列表"></nav>
+    <div class="device-tools">
+      <button id="followBtn" data-icon="screen" aria-pressed="false"><span>跟随电脑</span></button>
+      <button id="themeBtn" data-icon="sun"><span>外观</span></button>
+      <button id="logoutBtn" data-icon="logout">断开</button>
+    </div>
+  </dialog>
+    <div id="chatPane">
+    <header>
+      <button id="menuBtn" aria-controls="sheet" aria-expanded="false" class="head-btn" aria-haspopup="dialog" aria-label="切换项目与会话">
+        <svg class="hamburger" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h14M3 18h18"/></svg>
+        <span class="brand-text"><strong id="currentTitle">正在读取…</strong>
+          <small class="status"><i id="dot"></i><span id="activity" role="status">连接中…</span><span id="origin" hidden></span><span id="currentProject"></span></small>
+        </span>
+      </button>
+      <div class="head-right">
+        <button id="quickNew" aria-label="新建会话" title="新建会话">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-7M17.5 3.5a2.1 2.1 0 0 1 3 3l-9 9-4 1 1-4Z"/></svg>
+        </button>
+        <button id="workBtn" aria-haspopup="dialog" aria-label="查看工作记录" title="工作记录">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4h12M8 12h12M8 20h12M3 4h.3M3 12h.3M3 20h.3"/></svg><span>工作记录</span>
+        </button>
+      </div>
+    </header>
+    <div id="toast" role="status" hidden></div>
+    <aside id="offline" hidden><span id="offlineText" role="status">正在重连，草稿会保留</span><button id="retryBtn">立即重试</button></aside>
+    <button id="attentionBtn" hidden></button>
+    <div class="timeline">
+    <section id="messages" aria-label="对话内容">
+      <button id="earlierBtn" hidden>查看更早消息</button>
+      <div id="messageRows"></div>
+      <article id="live" class="msg assistant" hidden><div class="role">DriFox</div><div id="liveText" class="message-body"></div></article>
+    </section>
+    <button id="jumpBtn" hidden>↓ 回到最新</button>
+    </div>
+    <section id="pending" aria-label="待处理请求" hidden></section>
+    <footer id="composer">
+      <div id="running" hidden><span id="runText">正在生成</span><button id="steerBtn" type="button">补充本轮</button><button id="stopBtn" type="button">停止</button></div>
+      <ul id="fileList" aria-label="待发送附件" hidden></ul>
+      <input id="files" type="file" multiple hidden>
+      <div class="input-line">
+        <label class="sr" for="input">消息</label>
+        <textarea id="input" rows="1" maxlength="30000" enterkeyhint="send" autocomplete="off" autocapitalize="sentences" spellcheck="false" placeholder="发消息…"></textarea>
+      </div>
+      <div class="composer-tools">
+        <button id="attachBtn" type="button" class="tool-btn" aria-label="添加附件" title="添加附件"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m20 11-8.6 8.6a5.6 5.6 0 0 1-8-8L13 2.4a3.8 3.8 0 0 1 5.4 5.4L9.2 17a2 2 0 0 1-2.8-2.8L15 5.7"/></svg></button>
+        <button id="modelBtn" type="button" class="tool-btn model-chip" aria-haspopup="dialog" title="切换当前会话模型"><span class="model-prefix">模型</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+        <span class="composer-spacer"></span>
+        <button id="newlineBtn" type="button" class="tool-btn newline-btn" aria-label="换行" title="换行"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v8a2 2 0 0 1-2 2H4m5 5-5-5 5-5"/></svg></button>
+        <button class="primary" id="sendBtn" type="button"><span>发送</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+      </div>
+    </footer>
+    </div>
+  </main>
+  <dialog id="workSheet" aria-labelledby="workTitle">
+    <div class="sheet-head"><i data-icon="work"></i><div><h2 id="workTitle">工作记录</h2><small id="workScope"></small></div><button id="workClose" aria-label="关闭" data-icon="close"></button></div>
+    <div class="tabs"><button id="allWork" aria-pressed="true">工具输出</button><button id="diffWork" aria-pressed="false">差异片段</button></div>
+    <p id="workHint"></p>
+    <div id="workList" class="scroll-list"></div>
+    <button id="olderWork" hidden>更早的记录</button>
+  </dialog>
+  <dialog id="modelSheet" aria-labelledby="modelTitle">
+    <div class="sheet-head"><i data-icon="layers"></i><div><h2 id="modelTitle">选择模型</h2><small id="modelScope"></small></div><button id="modelClose" aria-label="关闭" data-icon="close"></button></div>
+    <label class="find" data-icon="search"><input id="modelSearch" type="search" placeholder="搜索模型或服务商" aria-label="搜索模型或服务商" autocomplete="off"></label>
+    <div id="providers" class="filter-row" aria-label="服务商"></div>
+    <div id="modelList" class="scroll-list"></div>
+    <div class="panel-foot"><p id="modelStatus" role="status"></p><button class="primary" id="modelApply" disabled>应用到此会话</button></div>
+  </dialog>
+  <dialog id="projectSheet" aria-labelledby="projectTitle">
+    <div class="sheet-head"><i data-icon="folder"></i><h2 id="projectTitle">筛选项目</h2><button aria-label="关闭" data-icon="close"></button></div>
+    <label class="find" data-icon="search"><input id="projectSearch" type="search" placeholder="搜索项目" aria-label="搜索项目"></label>
+    <div class="scroll-list" id="projectList"></div>
+  </dialog>
+  <dialog id="themeSheet" aria-labelledby="themeTitle">
+    <div class="sheet-head"><i data-icon="sun"></i><h2 id="themeTitle">外观</h2><button aria-label="关闭" data-icon="close"></button></div>
+    <div id="themes"></div>
+  </dialog>
+  <dialog id="logoutSheet" aria-labelledby="logoutTitle">
+    <div class="sheet-head"><i data-icon="logout"></i><h2 id="logoutTitle">断开此设备？</h2><button aria-label="关闭" data-icon="close"></button></div>
+    <p>此设备上的对话草稿会被清除。再次连接需要重新配对，电脑上的会话会保留。</p>
+    <div class="actions"><button id="logoutCancel">取消</button><button id="logoutConfirm">断开连接</button></div>
+  </dialog>
+</body>
+</html>

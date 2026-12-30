@@ -186,3 +186,16 @@ def test_host_forwards_user_focus_event_with_session_id():
         ("focus", {"session_id": "sess-a", "active": True, "window_id": "w1"}),
         ("focus", {"session_id": "sess-a", "active": False, "window_id": "w1"}),
     ]
+
+
+def test_repeated_call_id_cannot_act_on_another_sessions_card(monkeypatch):
+    pending = {"type": "question_requested", "call_id": "same"}
+    pool, win = _make_pool(monkeypatch, pending=pending, card_id="same")
+    assert pool["question.control"]["answer"]("回复", window_id="w1", session_id="sess-bg", call_id="same")
+    win.question_control_answer.assert_called_once_with("回复", session_id="sess-bg")
+    win._manual_permission_id = win._pending_permission_id = "same"
+    win._pending_permission_tool = {"tool_name": "demo"}
+    permissions = ui_core._permission_control(win)
+    assert permissions["snapshot"]("w1", "sess-a", "same")
+    assert not permissions["snapshot"]("w1", "sess-bg", "same")
+    assert not permissions["answer"]("w1", "sess-bg", "same", "allow")

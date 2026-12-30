@@ -369,6 +369,22 @@ class HistoryPage(WebUIPage):
 
     closed = pyqtSignal()
 
+    def _page_script(self) -> str:
+        if self._script_cache is None:
+            self._script_cache = self._read_asset("tree.js", "") + "\n" + self._read_asset("view.js", self.script)
+        return self._script_cache
+
+    def sidebar_data(self) -> dict:
+        """复用已绑定页面的全局行缓存。不要更改筛选、选中、未读或保存分区草稿。"""
+        rows = self._history_rows()
+        projects = set(self._project_names())
+        projects.update(row["project"] for row in rows if row.get("project") and not row.get("temp"))
+        return {
+            "rows": [dict(row, members=[dict(m) for m in row["members"]]) for row in rows],
+            "projects": sorted(projects),
+            "preferences": copy.deepcopy(self._preferences),
+        }
+
     def __init__(self, parent=None, context: dict | None = None):
         self.context = context or {}
         self._session_preview = None

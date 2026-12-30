@@ -647,7 +647,7 @@ class AttachmentInputMixin:
         return user_text
 
     def _encode_image_attachments_to_multimodal(
-        self, user_text: str, image_paths: list, model_name: str
+        self, user_text: str, image_paths: list, model_name: str, *, session_id: str = ""
     ) -> list | None:
         """把图片附件编码为 OpenAI multimodal 格式的 user content
 
@@ -658,7 +658,7 @@ class AttachmentInputMixin:
             multimodal content 列表（[text, image_url|image_ref, ...]），
             或 None（编码失败/无图片）。
         """
-        sid = getattr(self, "_current_session_id", "") or ""
+        sid = session_id or getattr(self, "_current_session_id", "") or ""
         image_blocks = []
         from ..attachment_media import extra_media_uris, is_video
         from ...dependencies import constants

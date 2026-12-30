@@ -11,7 +11,7 @@ def _read(name: str) -> str:
 
 
 def test_project_state_counts_wired_from_rows_to_project_item():
-    js = _read("view.js")
+    js = _read("tree.js")
     assert "function projectStateCounts()" in js
     assert "const countsByProject = projectStateCounts();" in js
     assert "pushProjectRows(rows, project, groups.get(project), countsByProject.get(project));" in js

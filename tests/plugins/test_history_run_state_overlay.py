@@ -277,6 +277,7 @@ def test_recent_section_default_limit_and_expand_more():
     """「最近」默认显示 10 条，超出部分由「展开更多」逐页追加（可收起）。"""
     ui_dir = Path(__file__).resolve().parents[2] / "plugins" / "history-manager" / "ui"
     js = (ui_dir / "view.js").read_text(encoding="utf-8")
+    js += (ui_dir / "tree.js").read_text(encoding="utf-8")
     assert "const RECENT_LIMIT = 10;" in js
     assert "const RECENT_STEP = 10;" in js
     assert "let recentLimit = RECENT_LIMIT;" in js

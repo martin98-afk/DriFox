@@ -748,7 +748,7 @@
       },
       "model.set": {
         "level": "high",
-        "summary": "设置窗口的供应商与模型（只改窗口实例态，不写全局默认；可按 window_id 定向指定窗口）",
+        "summary": "设置供应商与模型（可按 window_id 和 session_id 指定会话，不写全局默认）",
         "surfaces": [
           "ui"
         ]
