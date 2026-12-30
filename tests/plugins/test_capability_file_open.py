@@ -3,7 +3,7 @@
 
 覆盖三层：
 1. catalog 登记（medium、value_style=value、ui 面）
-2. provider 门面（register_opener / unregister_opener / openers / open）
+2. ui.slots 挂载与撤销，file.open 查询与打开
 3. 宿主注册表的声明门控（register_file_opener 要求 manifest 声明 file.open）
 """
 
@@ -26,6 +26,7 @@ def _fresh():
     saved = dict(reg._file_openers)
     reg._file_openers.clear()
     yield
+    CapabilityRegistry.get_instance().clear()
     reg._file_openers.clear()
     reg._file_openers.update(saved)
     CapabilityRegistry.reset_instance()
@@ -42,9 +43,17 @@ def _api(monkeypatch, plugin="demo", declared=None):
         surface="ui",
         host=SimpleNamespace(_window_id="w1"),
         plugin=plugin,
-        declared={"file.open"} if declared is None else declared,
+        declared={"file.open", "ui.slots"} if declared is None else declared,
     )
     return pool["file.open"]
+
+
+def _slots():
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    return CapabilityRegistry.get_instance().build_pool(
+        surface="ui", host=None, plugin="demo", declared={"ui.slots", "file.open"}
+    )["ui.slots"]
 
 
 def _opener(calls, accept=True):
@@ -79,7 +88,7 @@ def test_catalog_registered():
 
 def test_facade_keys(monkeypatch):
     api = _api(monkeypatch)
-    assert set(api) == {"open", "register_opener", "unregister_opener", "openers"}
+    assert set(api) == {"open", "openers"}
     assert all(callable(fn) for fn in api.values())
 
 
@@ -87,7 +96,10 @@ def test_register_and_list(monkeypatch):
     api = _api(monkeypatch)
     calls = []
     can_open, open_file = _opener(calls)
-    assert api["register_opener"]("preview", can_open, open_file, priority=7) is True
+    assert (
+        _slots()("register", slot="file:opener", entry_id="preview", can_open=can_open, open_file=open_file, priority=7)
+        is True
+    )
 
     listed = api["openers"]()
     assert len(listed) == 1
@@ -96,8 +108,10 @@ def test_register_and_list(monkeypatch):
 
 def test_register_rejects_bad_args(monkeypatch):
     api = _api(monkeypatch)
-    assert api["register_opener"]("", lambda p: True, lambda p: True) is False
-    assert api["register_opener"]("x", None, lambda p: True) is False
+    with pytest.raises(ValueError):
+        _slots()("register", slot="file:opener", entry_id="", can_open=bool, open_file=bool)
+    with pytest.raises(TypeError):
+        _slots()("register", slot="file:opener", entry_id="x", can_open=None, open_file=bool)
     assert api["openers"]() == []
 
 
@@ -109,7 +123,8 @@ def test_register_denied_without_declaration(monkeypatch):
     api = _api(monkeypatch, declared={"file.open"})
     calls = []
     can_open, open_file = _opener(calls)
-    assert api["register_opener"]("preview", can_open, open_file) is False
+    with pytest.raises(PermissionError):
+        _slots()("register", slot="file:opener", entry_id="preview", can_open=can_open, open_file=open_file)
     assert api["openers"]() == []
 
 
@@ -118,19 +133,19 @@ def test_register_allowed_for_legacy_plugin(monkeypatch):
     from drifox_zero.capabilities.registry import CapabilityRegistry
 
     monkeypatch.setattr(CapabilityRegistry, "resolve_declared", lambda self, plugin: None)
-    api = _api(monkeypatch)
+    _api(monkeypatch)
     calls = []
     can_open, open_file = _opener(calls)
-    assert api["register_opener"]("preview", can_open, open_file) is True
+    assert _slots()("register", slot="file:opener", entry_id="preview", can_open=can_open, open_file=open_file) is True
 
 
 def test_unregister_opener(monkeypatch):
     api = _api(monkeypatch)
     calls = []
     can_open, open_file = _opener(calls)
-    api["register_opener"]("preview", can_open, open_file)
-    assert api["unregister_opener"]("preview") is True
-    assert api["unregister_opener"]("preview") is False
+    _slots()("register", slot="file:opener", entry_id="preview", can_open=can_open, open_file=open_file)
+    assert _slots()("unregister", slot="file:opener", entry_id="preview") is True
+    assert _slots()("unregister", slot="file:opener", entry_id="preview") is False
     assert api["openers"]() == []
 
 
@@ -141,7 +156,7 @@ def test_open_hits_opener_chain(monkeypatch):
     api = _api(monkeypatch)
     calls = []
     can_open, open_file = _opener(calls)
-    api["register_opener"]("preview", can_open, open_file)
+    _slots()("register", slot="file:opener", entry_id="preview", can_open=can_open, open_file=open_file)
 
     assert api["open"]("/tmp/a.md") is True
     assert calls == [("can", "/tmp/a.md"), ("open", "/tmp/a.md")]
@@ -161,8 +176,10 @@ def test_open_prefers_high_priority(monkeypatch):
 
         return can_open, open_file
 
-    api["register_opener"]("low", *make("low"), priority=1)
-    api["register_opener"]("high", *make("high"), priority=10)
+    can_open, open_file = make("low")
+    _slots()("register", slot="file:opener", entry_id="low", can_open=can_open, open_file=open_file, priority=1)
+    can_open, open_file = make("high")
+    _slots()("register", slot="file:opener", entry_id="high", can_open=can_open, open_file=open_file, priority=10)
     assert api["open"]("/tmp/a.md") is True
     assert order == ["high"]
 

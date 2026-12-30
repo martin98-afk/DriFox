@@ -14,11 +14,11 @@ from drifox_zero.capabilities.catalog import expand
 from drifox_zero.distribution import primary_surface
 from drifox_zero.loaders import service_loader
 from fox_runtime.adaptive import AdaptiveAudit
-from plugins.conversation_engine.contracts.agent_runtime import AgentStep
+from tests.plugins.fox_session_probe import make_turn, run_session
 from plugins.conversation_engine.core.conversation.stack_factory import ConversationStackImpl
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from plugins.foundation.utils.config import Settings
-from tests.plugins.test_fox_services import NAME, PATH, PREFIX, make_turn, services as services
+from tests.plugins.test_fox_services import NAME, PATH, PREFIX, services as services
 
 pytestmark = pytest.mark.ui
 
@@ -67,7 +67,7 @@ def test_local_clients(services, community_plugins, monkeypatch, qtbot, tmp_path
 
     monkeypatch.setitem(vars(sdk), "caps_for", caps_for)
     monkeypatch.setitem(
-        driver.run.__func__.__globals__,
+        driver.create_session.__init__.__globals__,
         "caps_for",
         lambda cap, **_: get_pool("fox-runtime")[cap] if cap.startswith(PREFIX) else None,
     )
@@ -77,10 +77,10 @@ def test_local_clients(services, community_plugins, monkeypatch, qtbot, tmp_path
         turn.audit.project("send", [], [("user", "", "private", 127)], [], policy="private")
         turn.audit.reused("c1")
         turn.audit.observe("c1", "write", "secret", "secret", True, True, "")
-        return AgentStep("answer")
+        return {}
 
     turn = make_turn("s", infer=infer)
-    driver.run(turn)
+    run_session(driver, turn)
     mod = importlib.import_module("context-insight.ui.panel")
     analyzer = importlib.import_module("context-insight.ui.analyzer")
     importlib.import_module("context-insight.ui.plugin_config").set_data_root(tmp_path)
@@ -156,12 +156,12 @@ def test_market_workers(community_plugins, monkeypatch, qtbot):
     seen = []
 
     def reply(w, messages, use_cache):
-        seen.append((w.agent_runtime.id, w.runtime_isolated, w.runtime_temporary, w._hook_policy_id))
+        seen.append((w._owner.agent_runtime.id, w.runtime_isolated, w.runtime_temporary, w._hook_policy_id))
         w._response_chunks.append("ok")
         w._response_content_blocks.append({"type": "text", "text": "ok"})
         return False, False
 
-    monkeypatch.setattr(OpenAIChatWorker, "_make_api_call", reply)
+    monkeypatch.setattr(ModelExchange, "_make_api_call", reply)
     for selected in ("fox-runtime", "builtin"):
         monkeypatch.setattr(Settings.get_instance().llm_agent_runtime, "value", selected)
         for instance, hook in [(worker, None), (task, "taskboard_skip_stop")]:

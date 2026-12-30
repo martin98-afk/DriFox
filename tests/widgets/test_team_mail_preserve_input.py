@@ -156,10 +156,10 @@ def test_idle_plugin_send_has_navigable_turn_after_reload(qapp, event):
     assert turn_id and inst._append_assistant_message.return_value._turn_id == turn_id
 
     # 走后台预处理的真实会话写入路径，替代外部模型请求。
-    from plugins.conversation_engine.core.engines.ui.engine import _PreSendWorker
+    from plugins.conversation_engine.core.engines.ui.engine import InputPreparation
 
     def send(text, **kwargs):
-        worker = _PreSendWorker(
+        worker = InputPreparation(
             hook_mgr=None, session=session, user_text=text, content_to_store=text, user_prompt_ctx=None,
             pre_user_ctx=None, post_user_ctx=None, llm_config={}, adapter=MagicMock(), current_agent=None,
             window_workdir=".", agent_manager=None, tool_executor=None, tools_provider=lambda _: [],

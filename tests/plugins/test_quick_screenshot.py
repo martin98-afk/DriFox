@@ -7,6 +7,7 @@ quick-screenshot 已从本仓库系统插件目录迁移到插件市场仓库发
 """
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from PyQt5.QtGui import QColor, QMouseEvent, QPixmap
 from PyQt5.QtWidgets import QApplication
 
 # plugins/ 非 Python 包，用 _load_module 模式加载（复用 test_rewrite_inline_script.py 做法）
-_PLUGIN_UI = Path(__file__).resolve().parents[2] / "plugins" / "quick-screenshot" / "ui"
+_PLUGIN_UI = Path(os.environ.get("DRIFOX_TEST_PLUGINS", Path(__file__).resolve().parents[2] / "plugins")) / "quick-screenshot" / "ui"
 
 # 本地未挂载插件时跳过整套测试（已迁移到市场版）
 pytestmark = pytest.mark.skipif(
@@ -119,13 +120,16 @@ def test_reverse_drag_normalizes(overlay, qtbot):
 
 def test_register_ui_registers_input_button(fresh_registry):
     ui = _load_module("qs_ui_test", _PLUGIN_UI / "__init__.py")
-    ui.register_ui(fresh_registry)
+    from plugins.qt_frontend.capabilities.ui_entry import UIEntry
+
+    ui.register_ui(UIEntry(fresh_registry, "quick-screenshot"))
     buttons = fresh_registry.get_input_buttons()
     assert len(buttons) == 1
     info = buttons[0]
     assert info.plugin_name == "quick-screenshot"
     assert info.button_id == "quick-screenshot"
-    assert info.tooltip == "选区截图（复制到剪贴板）"
+    assert info.tooltip == ui._TOOLTIP
+    assert info.on_right_click is ui._on_screenshot_hidden_clicked
     assert info.icon_path.endswith("screenshot.svg")
     assert info.icon_light_path.endswith("screenshot_light.svg")
     assert callable(info.on_click)

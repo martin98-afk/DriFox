@@ -9,7 +9,7 @@ subagent 出口回收（_serialize_for_api revoke_after=True）把 api_messages 
 
 ## 修复
 _make_api_call 在序列化后、传 transport 前做浅拷贝骨架 + revive 物化
-（对称 chat_worker._materialize_for_send），messages 与 api_messages 两路
+（对称 model_exchange._materialize_for_send），messages 与 api_messages 两路
 统一改传物化副本。
 
 ## 断言

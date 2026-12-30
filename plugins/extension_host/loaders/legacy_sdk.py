@@ -127,12 +127,9 @@ def _member(owner, path, key):
         return _select(deps.tools_registry, "get")
     if path == "plugins.registries.ui_plugin_registry" and key == "UIPluginRegistry":
         return _select(
-            deps.ui_entries.UIPluginRegistry.get_instance,
+            deps.ui_entries.view_controls,
             "toggle_floating_card",
             "get_floating_card_widget",
-            "_resolve_active_window_provider",
-            "_context_providers",
-            "_window_main_widgets",
             aliases={"get_card_widget": "get_floating_card_widget"},
         )
     if path == "plugins.registries.provider_registry" and key == "ProviderRegistry":

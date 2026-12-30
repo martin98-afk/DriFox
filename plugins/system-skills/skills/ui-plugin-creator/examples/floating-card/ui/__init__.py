@@ -5,7 +5,7 @@
 
 要点：
 - 入口函数固定为 register_ui(registry)，由 UIPluginRegistry 加载钩子调用
-- register_floating_card 注册浮动卡后会自动注册同名命令（/floating-card-example）
+- card:floating 槽位 注册浮动卡后会自动注册同名命令（/floating-card-example）
 - 热重载惯用法：先清理 sys.modules 中本插件残留的子模块缓存，
   否则 Python 用旧 __pycache__ 缓存，改代码后可能 NameError / 行为不更新
 """
@@ -27,11 +27,12 @@ def register_ui(registry):
 
     from .example_card import ExampleCard
 
-    registry.register_floating_card(
-        plugin_name="floating-card-example",  # [改名] 与 plugin.json name 一致
-        card_id="floating-card-example",      # [改名] 卡片唯一 id
-        widget_class=ExampleCard,             # 卡片类（见 example_card.py）
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="floating-card-example",
+        widget_class=ExampleCard,
         container="left",
         title="示例卡片",
-        default_visible=False,                # 默认不自动弹出
+        default_visible=False,
     )

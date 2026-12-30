@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ChatWorker 状态管理 - 使用 dataclass 统一定义所有状态
+ModelExchange 状态管理 - 使用 dataclass 统一定义所有状态
 
 将分散的私有字段封装为统一的结构，便于：
 1. 状态生命周期管理
@@ -91,9 +91,9 @@ class SessionState:
 
 
 @dataclass
-class ChatWorkerState:
+class ExchangeState:
     """
-    ChatWorker 所有状态的容器
+    ModelExchange 所有状态的容器
     
     使用 dataclass 统一定义，便于：
     - 初始化：传入原始参数，构建完整状态
@@ -138,7 +138,7 @@ class ChatWorkerState:
         event_bus: Any,
         tool_executor: Any,
         initial_compaction_cache: Dict,
-    ) -> "ChatWorkerState":
+    ) -> "ExchangeState":
         """从构造函数参数构建状态"""
         return cls(
             initial_messages=messages,

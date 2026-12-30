@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""独立弹窗示例 — 内容页（register_window 的 widget_class）
+"""独立弹窗示例 — 内容页（window 槽位 的 widget_class）
 
 窗口壳（无边框/标题栏/拖动缩放/最小化/关闭/主题/生命周期）全由主程序提供，
 本页只写客户区内容。三个约定接口（强烈建议全实现）：
@@ -42,7 +42,7 @@ class ExampleWindowPage(QWidget):
         lay.addWidget(self._title)
 
         self._desc = QLabel(
-            "本内容页由 register_window 挂载：窗口壳由主程序提供，\n"
+            "本内容页由 window 槽位 挂载：窗口壳由主程序提供，\n"
             "左侧插件栏点击开/关，右键菜单「弹出」重新打开。", self)
         self._desc.setWordWrap(True)
         lay.addWidget(self._desc)

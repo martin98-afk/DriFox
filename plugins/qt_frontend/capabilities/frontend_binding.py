@@ -267,4 +267,6 @@ def register_chat_frontend(
         if not opened:
             handle = pool.inject(needs, setup)
 
-    registry.register_ui_command(command, name, toggle, owner=name, override_external=False)
+    registry["ui.slots"](
+        "register", slot="command", entry_id=command, description=name, handler=toggle, override_external=False
+    )

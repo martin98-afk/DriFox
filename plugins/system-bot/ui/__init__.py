@@ -25,9 +25,24 @@ def controller():
 def register_ui(registry):
     from .webview import Chat, Sidebar
 
-    registry.register_floating_card(NAME, NAME, Chat, "full", title="Bot", metadata={"hide_sidebar": True})
-    registry.register_titlebar_list(
-        NAME, NAME, "Bot", Sidebar, card_id=NAME, priority=30, metadata={"hide_plugin_bar": True}
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id=NAME,
+        widget_class=Chat,
+        container="full",
+        title="Bot",
+        metadata={"hide_sidebar": True},
+    )
+    registry["ui.slots"](
+        "register",
+        slot="titlebar:list",
+        entry_id=NAME,
+        label="Bot",
+        widget_factory=Sidebar,
+        card_id=NAME,
+        priority=30,
+        metadata={"hide_plugin_bar": True},
     )
 
 

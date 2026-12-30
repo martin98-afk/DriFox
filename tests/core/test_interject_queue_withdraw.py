@@ -7,7 +7,7 @@
 根因链：
 1. 插话入队即出用户卡（`_interject_entry`），此刻 session 无对应消息
 2. 中止时 worker 卡在工具执行，`cancel()` 后主循环因 `while not self._is_cancelled`
-   直接退出，不经过循环内 `_cancel_with_stop_hook` 的队列排空
+   直接退出，旧实现未在退出时排空队列
 3. 撤回/删除只删 UI 卡（`_remove_interject_ghost_card`），队列里的 `_interject`
    条目仍在
 4. 下一个 worker 首轮 `_inject_pending_hook_messages` 把它当新插话消费
@@ -16,17 +16,16 @@
 修复契约：
 - `ChatBackend.withdraw_interject(text)`：撤回/删除时从队列摘除对应条目
 - `ChatBackend.reclaim_pending_interjects()`：停止链路立即把队列插话转入 stash
-- `ChatWorker._reclaim_pending_interjects_on_exit()`：取消退出的最后兜底
+- `ModelExchange._reclaim_pending_interjects_on_exit()`：取消退出的最后兜底
 """
 
-import inspect
 import queue
 import threading
 import types
 from types import SimpleNamespace
 
 from plugins.conversation_engine.core.conversation.backend import ChatBackend
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
 # ============ 桩工具 ============
 
@@ -147,7 +146,7 @@ def test_reclaim_pending_interjects_empty_queue_noop():
 
 
 def _make_worker_with_queue(q):
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     worker.session_id = "test-session"
     worker.tool_executor = SimpleNamespace(_backend=_make_backend(q))
     worker._is_cancelled = True
@@ -167,22 +166,17 @@ def test_worker_exit_reclaims_interjects():
     assert q.qsize() == 0
 
 
-def test_run_finally_calls_reclaim_on_cancel():
-    """源码契约：run() 退出路径（finally）必须兜底回收，且以 _is_cancelled 守卫
-
-    主循环 `while not self._is_cancelled` 直接退出时不会经过
-    `_cancel_with_stop_hook`，这是 2026-10-29 残留插话复活的直接路径。
-    """
-    src = inspect.getsource(OpenAIChatWorker.run)
-    assert "_reclaim_pending_interjects_on_exit" in src, (
-        "run() 退出时必须兜底回收 hook 队列中的插话（取消退出不经过 _cancel_with_stop_hook）"
-    )
-    finally_pos = src.rfind("finally:")
-    assert finally_pos != -1, "run() 应有 finally 收尾块"
-    assert src.find("_reclaim_pending_interjects_on_exit", finally_pos) != -1, (
-        "兜底回收必须放在 finally 块内，覆盖所有退出路径"
-    )
-    assert "_is_cancelled" in src[finally_pos:], "只在取消退出时回收（正常完成路径的队列收尾已有独立语义）"
+def test_runtime_close_reclaims_on_cancel():
+    from tests.runtime_probe import model_probe
+    q=queue.Queue()
+    q.put(_interject("interrupt"))
+    port=_make_worker_with_queue(q)
+    owner=model_probe([],[],{},tool_executor=port.tool_executor)._owner
+    owner.cancel()
+    owner._close()
+    owner._close()
+    assert q.empty()
+    assert len(port.tool_executor._backend.take_recovered_interjects())==1
 
 
 # ============ 端到端：撤回后下一个 worker 不再消费 ============
@@ -194,7 +188,7 @@ def _make_consume_worker(backend):
     queued_user_injected 信号写进实例 __dict__：__new__ 构造的 PyQt 对象读未初始化
     的 C++ 属性会抛 RuntimeError（super-class __init__ never called），__dict__ 优先命中。
     """
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     worker.tool_executor = SimpleNamespace(_backend=backend)
     worker._current_session_messages = []
     worker._api_messages_cache = []

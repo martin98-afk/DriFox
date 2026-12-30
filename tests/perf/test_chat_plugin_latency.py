@@ -226,7 +226,7 @@ def test_reload_with_workbench_pages(qapp, qtbot, monkeypatch, tmp_path):
         "from PyQt5.QtWidgets import QWidget\n"
         "def register_ui(reg):\n"
         "    for i in range(12):\n"
-        "        reg.register_workbench_tab('perf-workbench', f'page-{i}', f'页面 {i}', QWidget)\n",
+        "        reg['ui.slots']('register', slot='workbench:page', entry_id=f'page-{i}', label=f'页面 {i}', widget_class=QWidget)\n",
     )
     for i in range(40):
         key = f"other-{i}"
@@ -274,7 +274,7 @@ def test_ui_child_startup(qapp, tmp_path, monkeypatch):
                         entry,
                         "from . import part0, part1, part2, part3\n"
                         "def register_ui(reg):\n"
-                        f"    reg.register_input_button('{name}', 'item', tooltip=str(part3.value1(2)))\n",
+                        "    reg['ui.slots']('register', slot='toolbar:input', entry_id='item', tooltip=str(part3.value1(2)))\n",
                     )
                     if mode == "prepared":
                         start = perf_counter()

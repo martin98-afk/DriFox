@@ -155,10 +155,8 @@ def test_session_provider_controls_platform_services_independently_of_settings(q
     monkeypatch.setattr(svc, "shutdown", lambda: calls.append("shutdown"))
     reg.register("plugin.config.read", lambda _: lambda k, default: default, surface="ui", owner="core:ui")
 
-    class Registry:
-        def register_settings_card(self, *args, **kwargs):
-            assert args[:2] == ("system-im", "im_gateway")
-            assert kwargs["section"] == "plugins"
+    def slots(action, *, slot, entry_id, **kwargs):
+        assert (action, slot, entry_id) == ("register", "settings:plugins", "im_gateway")
 
     cid = "service.system-im:register_platform"
     consumer = reg.build_pool(plugin="test-adapter", surface="ui", host=None, declared={cid})
@@ -169,7 +167,7 @@ def test_session_provider_controls_platform_services_independently_of_settings(q
     handle = consumer.inject(cid, attach)
     try:
         assert handle.snapshot()["status"] == "waiting"
-        ui.register_ui(Registry())
+        ui.register_ui({"ui.slots": slots})
         assert calls == []
         register_services(caps)
         assert calls == ["start"]
@@ -190,7 +188,7 @@ def test_session_provider_controls_platform_services_independently_of_settings(q
         assert not hasattr(controls, "get_adapter")
         controls.rebuild_plugin_platforms("sample", restart_if_running=True)
         manager.rebuild_plugin_platforms.assert_called_once_with("sample", restart_if_running=True)
-        ui.register_ui(Registry())
+        ui.register_ui({"ui.slots": slots})
         assert calls == ["start"]
         assert reload_system("conversation_engine", enabled=False)
         assert calls == ["start", "shutdown"]

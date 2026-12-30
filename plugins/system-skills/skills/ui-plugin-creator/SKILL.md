@@ -12,6 +12,8 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 
 > 快速、规范地把用户意图转化为可工作的 UI 插件代码。本文件是路由面，细节按需加载 `references/`。
 
+清单需要声明 `"ui.slots"`。在 `register_ui(registry)` 内获取 `slots = registry["ui.slots"]`。按 `slots("list")` 返回的参数使用 `slots("register", slot=..., entry_id=..., **options)`。插件身份由能力池提供，卸载自动回收。不要导入宿主注册表或调用其控件构造方法。
+
 ## 0. 何时用我 / 何时交回对方
 
 | 需求 | 归属 |
@@ -96,7 +98,7 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 | 3 入口动作 | `templates-entries.md` | 输入框按钮/标题栏 tab/标题栏配套列表 |
 | 3 声明式配置 | plugin-config.md | 设置项/config_schema/API Key 存储（服务商/模型选择统一范式见 pitfalls.md §39） |
 | 3 工作台页 | templates-workbench.md | 右侧工作台页 |
-| 3 独立弹窗 | templates-window.md | 独立顶级窗口（register_window） |
+| 3 独立弹窗 | templates-window.md | 独立顶级窗口（window） |
 | 3 Web 页面应用 | templates-webui.md、webview-performance.md | HTML/CSS/JS 界面，复制 `assets/webui/` 统一美学基线（透明底/字号/间距/圆角，§3.0）与性能 |
 | 3 卡片槽位 | templates-card-slots.md | 消息卡内嵌面板、页脚按钮与统计 |
 | 3 插件级骨架 | templates-plugins.md | register_ui/plugin.json/_vendor |

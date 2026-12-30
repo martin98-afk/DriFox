@@ -110,7 +110,7 @@ def register_system(services):
         services.provide("video_poster", _video_poster)
         services.provide("refresh_views", _refresh_views)
         services.provide("modules", _modules)
-        services.provide("registry", _registry)
+        services.provide("registry", frontend.view_controls)
         return
 
     if services.surface == "ui":

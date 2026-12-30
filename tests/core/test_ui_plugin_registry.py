@@ -254,10 +254,7 @@ def test_load_plugin_invokes_register_ui(tmp_path):
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 def register_ui(registry: UIPluginRegistry):
-    registry.register_content_renderer(
-        plugin_name='plug-x', type_name='t1',
-        render_func=lambda d, c: 'ok', priority=0
-    )
+    registry["ui.slots"]("register", slot="message:content", entry_id='t1', render_func=lambda d, c: 'ok', priority=0)
 """,
         encoding="utf-8",
     )
@@ -884,9 +881,10 @@ def greet() -> str:
 from .cards import VERSION, greet
 
 def register_ui(registry):
-    registry.register_content_renderer(
-        plugin_name='hotreload-test',
-        type_name='hotreload-test-t1',
+    registry["ui.slots"](
+        "register",
+        slot="message:content",
+        entry_id='hotreload-test-t1',
         render_func=lambda d, ctx: f"greet()={greet()}, VERSION={VERSION}",
         priority=0,
     )
@@ -974,7 +972,7 @@ def test_reload_plugin_keeps_other_plugins_intact(tmp_path):
     (plugin_a_dir / "ui" / "__init__.py").write_text(
         """
 def register_ui(registry):
-    registry.register_content_renderer('plug-a', 't1', lambda d, c: 'A', priority=0)
+    registry["ui.slots"]("register", slot="message:content", entry_id='t1', render_func=lambda d, c: 'A', priority=0)
 """,
         encoding="utf-8",
     )
@@ -991,7 +989,13 @@ VERSION = "B-v1"
         """
 from .cards import VERSION
 def register_ui(registry):
-    registry.register_content_renderer('plug-b', 't1', lambda d, c: VERSION, priority=0)
+    registry["ui.slots"](
+        "register",
+        slot="message:content",
+        entry_id='other',
+        render_func=lambda d, c: VERSION,
+        priority=0,
+    )
 """,
         encoding="utf-8",
     )
@@ -1008,7 +1012,13 @@ def register_ui(registry):
     (plugin_a_dir / "ui" / "__init__.py").write_text(
         """
 def register_ui(registry):
-    registry.register_content_renderer('plug-a', 't1', lambda d, c: 'A-v2', priority=0)
+    registry["ui.slots"](
+        "register",
+        slot="message:content",
+        entry_id='t1',
+        render_func=lambda d, c: 'A-v2',
+        priority=0,
+    )
 """,
         encoding="utf-8",
     )
@@ -1016,10 +1026,7 @@ def register_ui(registry):
 
     # ── plug-b 的 renderer 应保持不变 ──
     info = reg.get_content_renderer("t1")
-    # 两个插件都注册了 type_name="t1"，render_func 不同，靠 priority 决定哪个生效
-    # plug-a priority=0, plug-b priority=0 → 后注册覆盖
-    # 所以这里无法简单判断，换个验证方式：
-
+    assert reg.get_content_renderer("other").render_func(None, None) == "B-v1"
     # 验证 plug-b 的 cards 子模块仍然在 sys.modules 中
     # （我们的清理只针对被重载插件的前缀）
     b_cards_after = [k for k in sys.modules if "plug_b" in k and k.endswith(".cards")]
@@ -1087,7 +1094,7 @@ def test_load_plugin_only_refreshes_welcome_cards_for_welcome_tab_plugins(tmp_pa
     (plain_ui / "__init__.py").write_text(
         """
 def register_ui(registry):
-    registry.register_content_renderer('plain-plug', 't1', lambda d, c: 'ok', priority=0)
+    registry["ui.slots"]("register", slot="message:content", entry_id='t1', render_func=lambda d, c: 'ok', priority=0)
 """,
         encoding="utf-8",
     )
@@ -1101,9 +1108,13 @@ def register_ui(registry):
     (welcome_ui / "__init__.py").write_text(
         """
 def register_ui(registry):
-    registry.register_welcome_tab(
-        plugin_name='welcome-plug', mode_key='my-welcome', label='My Welcome',
-        render_func=lambda ctx: '<p>hi</p>', priority=0,
+    registry["ui.slots"](
+        "register",
+        slot="welcome:tab",
+        entry_id='my-welcome',
+        label='My Welcome',
+        render_func=lambda ctx: '<p>hi</p>',
+        priority=0,
     )
 """,
         encoding="utf-8",
@@ -1153,7 +1164,7 @@ def test_reload_plugin_ignores_stale_pycache_without_mutating_it(tmp_path):
         ui_dir / "__init__.py",
         "from .cards import VERSION\n"
         "def register_ui(registry):\n"
-        '    registry.register_content_renderer("pycache-test", "t1", lambda d, c: VERSION, 0)\n',
+        '    registry["ui.slots"]("register", slot="message:content", entry_id="t1", render_func=lambda d, c: VERSION)\n',
     )
     pyc = Path(py_compile.compile(str(source), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP))
     original = pyc.read_bytes()

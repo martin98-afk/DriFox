@@ -22,9 +22,9 @@ if str(_REPO_ROOT) not in sys.path:
 
 
 def _make_worker():
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    return OpenAIChatWorker(
+    return ModelExchange(
         messages=[],
         session_messages=[],
         llm_config={"模型名称": "gpt-4"},

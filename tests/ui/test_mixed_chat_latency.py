@@ -32,10 +32,10 @@ def _write_plugin(folder, version, large):
         ui / "__init__.py",
         imports + "from PyQt5.QtWidgets import QWidget\n"
         "def register_ui(reg):\n"
-        f"    reg.register_sidebar_item('{name}', '{name}', '测试{version}')\n"
-        f"    reg.register_input_button('{name}', '{name}', tooltip='第{version}版')\n"
+        f"    reg['ui.slots']('register', slot='sidebar', entry_id='{name}', label='测试{version}')\n"
+        f"    reg['ui.slots']('register', slot='toolbar:input', entry_id='{name}', tooltip='第{version}版')\n"
         "    for i in range(4):\n"
-        f"        reg.register_workbench_tab('{name}', f'{name}-{{i}}', str(i), QWidget)\n",
+        f"        reg['ui.slots']('register', slot='workbench:page', entry_id=f'{name}-{{i}}', label=str(i), widget_class=QWidget)\n",
     )
 
 

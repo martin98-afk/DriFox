@@ -41,12 +41,12 @@ the selection at the start of each turn and falls back to the built-in driver
 if the selected plugin is unavailable. Isolated plugin sessions follow the
 same selection with in-memory auditing and their own tool and hook policies.
 
-Each selected turn runs `AgentEngine.run` with a `BoundTurnPort`. Fox drives
-model steps, retries, tool batches and continuations. DriFox retains the live
-conversation, model transport, streaming callbacks, context projection, tool
-arguments, permissions and durable history. The same worker thread serves
-synchronous host calls outside the Fox event loop. This allows tools to start
-their own event loops. Both drivers obey DriFox's step and time budgets.
+The DriFox plugin creates a session for each turn. The session owns execution,
+cancellation, model steps, hooks and tool dispatch. DriFox supplies history,
+streaming events, approvals and scoped model and external tool services.
+Standalone clients can call `create_coding_tools(workspace, names=("read", "edit"))`
+and register the resulting specs with `ToolRegistry`. Only enable trusted tools
+and apply the appropriate permission policy before executing commands.
 
 Bound mode enables run lineage, context ledgers, single-use capability leases
 and an evidence graph for each selected turn. DriFox keeps the transcript and

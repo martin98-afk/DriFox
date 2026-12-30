@@ -3,7 +3,7 @@
 resolve 空注册表不应抛 RuntimeError，而应幂等加载系统插件后正确判定协议。
 
 回归背景：Phase A 删除 builtin_runtime 兜底后，注册表为空时
-chat_worker._adapter_flags / subagent_worker._requires_reasoning_content
+model_exchange._adapter_flags / subagent_worker._requires_reasoning_content
 直接抛 RuntimeError（tests/test_reasoning_content_required.py 7 failed）。
 """
 
@@ -39,16 +39,16 @@ def _plain_config() -> dict:
 class TestChatWorkerColdStart:
     def test_deepseek_resolves_after_cold_start(self, fresh_adapter_registry):
         """冷启动（注册表空）→ deepseek 配置判定 requires_reasoning_content=True 且不抛错"""
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-        worker = OpenAIChatWorker(messages=[], session_messages=[], llm_config=_opencode_deepseek_config())
+        worker = ModelExchange(messages=[], session_messages=[], llm_config=_opencode_deepseek_config())
         assert worker._requires_reasoning_content() is True
 
     def test_plain_model_defaults_false(self, fresh_adapter_registry):
         """冷启动 → 普通模型协议开关全 False（openai 默认语义）"""
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-        worker = OpenAIChatWorker(messages=[], session_messages=[], llm_config=_plain_config())
+        worker = ModelExchange(messages=[], session_messages=[], llm_config=_plain_config())
         flags = worker._adapter_flags()
         assert flags.is_gemini is False
         assert flags.requires_reasoning_content is False
@@ -77,9 +77,9 @@ class TestChatWorkerColdStart:
             return {}
 
         monkeypatch.setattr(loader_mod, "warmup_runtime_components", _spy)
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-        worker = OpenAIChatWorker(messages=[], session_messages=[], llm_config=_plain_config())
+        worker = ModelExchange(messages=[], session_messages=[], llm_config=_plain_config())
         assert worker._requires_reasoning_content() is True
         assert called == [], "注册表非空时不应触发 warmup 重扫"
 

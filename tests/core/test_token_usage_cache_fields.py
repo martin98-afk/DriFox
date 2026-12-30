@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
-from plugins.conversation_engine.core.workers.chat_worker import _build_token_usage
+from plugins.conversation_engine.core.workers.model_exchange import _build_token_usage
 
 OPENAI_USAGE = {
     "prompt_tokens": 10_000,

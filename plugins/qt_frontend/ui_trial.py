@@ -75,53 +75,44 @@ def _materialize(files: dict[Path, bytes], dest: Path) -> None:
 class _Entries:
     """按正式签名绑定参数，仅收集本次试用的页面工厂。"""
 
-    _keys = {
-        "register_floating_card": "card_id",
-        "register_window": "window_id",
-        "register_workbench_tab": "page_id",
-        "register_workspace_page": "page_id",
-    }
+    _keys = ("card:floating", "window", "workbench:page", "workspace:page")
 
     def __init__(self, name: str):
         self.name = name
         self.pages: dict[str, type] = {}
         self.details: dict[str, tuple[str, str]] = {}
 
-    def __getattr__(self, method: str):
-        if not method.startswith("register_") or not hasattr(UIPluginRegistry, method):
-            raise AttributeError(method)
+    def __getitem__(self, key):
+        if key != "ui.slots":
+            raise KeyError(key)
+        return self.slots
 
-        def collect(*args, **kwargs):
-            bound = inspect.signature(getattr(UIPluginRegistry, method)).bind(self, *args, **kwargs).arguments
-            if bound.get("plugin_name") != self.name:
-                raise ValueError("register_ui 中的 plugin_name 与清单不一致")
-            if method in self._keys:
-                key = bound[self._keys[method]]
-                if not isinstance(key, str) or not key or key in self.pages:
-                    raise ValueError(f"无效或重复的试用入口 {key}")
-                live = UIPluginRegistry.get_instance()
-                if method == "register_floating_card":
-                    if bound["container"] not in ("top", "bottom", "left", "right", "full", "completion"):
-                        raise ValueError(f"入口 {key} 的显示位置无效")
-                    if bound["container"] == "completion" and key in {"command", "file_mention"}:
-                        raise ValueError(f"入口 {key} 为系统保留名称")
-                    current = live.get_floating_cards().get(key)
-                elif method == "register_window":
-                    current = live.get_window_info(key)
-                else:
-                    pages = (
-                        live.get_workbench_tabs() if method == "register_workbench_tab" else live.get_workspace_pages()
-                    )
-                    current = next((p for p in pages if p.page_id == key), None)
-                if current is not None and current.plugin_name != self.name:
-                    raise ValueError(f"入口 {key} 已由 {current.plugin_name} 使用，请另取标识")
-                self.pages[key] = bound["widget_class"]
-                self.details[key] = (
-                    str(bound.get("title") or self.name),
-                    str(bound.get("container") or method.removeprefix("register_")),
-                )
+    def slots(self, action, *, slot="", entry_id="", **options):
+        from .capabilities.slots import _catalog, _describe
 
-        return collect
+        live = UIPluginRegistry.get_instance()
+        bindings = _catalog(live, self.name)
+        if action == "list":
+            return [_describe(key, bindings[key]) for key in self._keys]
+        if action != "register" or slot not in bindings:
+            raise ValueError("不支持的试用槽位")
+        binding = bindings[slot]
+        inspect.signature(binding.register).bind(self.name, entry_id, **dict(binding.fixed), **options)
+        if slot not in self._keys:
+            return False
+        if not isinstance(entry_id, str) or not entry_id or entry_id in self.pages:
+            raise ValueError(f"无效或重复的试用入口 {entry_id}")
+        if slot == "card:floating":
+            if options["container"] not in ("top", "bottom", "left", "right", "full", "completion"):
+                raise ValueError(f"入口 {entry_id} 的显示位置无效")
+            if options["container"] == "completion" and entry_id in {"command", "file_mention"}:
+                raise ValueError(f"入口 {entry_id} 为系统保留名称")
+        current = binding.index.get(entry_id)
+        if current is not None and current.plugin_name != self.name:
+            raise ValueError(f"入口 {entry_id} 已由 {current.plugin_name} 使用，请另取标识")
+        self.pages[entry_id] = options["widget_class"]
+        self.details[entry_id] = (str(options.get("title") or self.name), str(options.get("container") or slot))
+        return True
 
 
 _CHOICE = Path("ui/studio-choice.json")
@@ -239,8 +230,8 @@ def _studio_api() -> str:
     rows = [
         "# 当前 DriFox 的 UI 插件公开接口",
         "",
-        "在 ui/__init__.py 里定义 register_ui(registry)。注册方法的第一个参数由宿主绑定。",
-        "浮动卡通过 container 选择 left、right、bottom、full、completion。独立窗口使用 register_window。",
+        "在 ui/__init__.py 里定义 register_ui(registry)。清单申请 ui.slots，使用 registry['ui.slots']('register', slot=槽位, entry_id=标识, widget_class=页面类, ...) 。",
+        "浮动卡通过 container 选择 left、right、bottom、full、completion。浮动卡使用 card:floating，独立窗口使用 window。",
         "页面为 PyQt5 QWidget，接受 parent=None。保留生成入口、closed 信号、show_card、set_context_provider 和主题刷新。",
         "主题颜色从上下文 colors 或 theme_manager.get_current_colors() 取，使用 theme_manager.is_light_theme() 判断主题。",
         "Web 页面保留生成的 webui 桥。页面 build 用 self.emit 发送状态，JS 用 drifox.on 接收，drifox.rpc 调用 rpc_ 方法。",
@@ -249,10 +240,12 @@ def _studio_api() -> str:
         "复用行的事件从当前节点读取 ID，测试快滚后点击、离屏行更新和切回。旧插件先核对自带 webui 的方法。",
         "",
     ]
-    for method in _Entries._keys:
-        signature = inspect.signature(getattr(UIPluginRegistry, method))
-        bound = signature.replace(parameters=list(signature.parameters.values())[1:])
-        rows.append(f"- registry.{method}{bound}")
+    from .capabilities.slots import _catalog, _describe
+
+    bindings = _catalog(UIPluginRegistry.get_instance(), "")
+    for key in _Entries._keys:
+        desc = _describe(key, bindings[key])
+        rows.append(f"- {key} 必填 {desc['required']}，选填 {desc['optional']}")
     rows.extend(
         [
             "",
@@ -859,6 +852,8 @@ class UITrial:
             bind_ui_webview_imports(module, path.parent)
             module.__drifox_webview_imports__.trial = True
             exec(code, module.__dict__)
+            if "ui.slots" not in catalog.expand(revision.capabilities):
+                raise ValueError("试用页面需要声明 ui.slots")
             registry = _Entries(self.plugin)
             module.register_ui(registry)
             if not revision.entry and len(registry.pages) == 1:

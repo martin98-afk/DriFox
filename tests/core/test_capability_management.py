@@ -242,7 +242,7 @@ def test_end_reminder_from_empty_list_to_worker_injection(env, monkeypatch):
     from pathlib import Path
 
     from plugins.conversation_engine.core.hooks.hook_manager import HookManager
-    from plugins.conversation_engine.core.workers import chat_worker
+    from plugins.conversation_engine.core.workers import model_exchange
     from tests.core.test_tool_executor_plugin_dispatch import _new_executor
 
     path = Path(__file__).resolve().parents[2] / "plugins/capability-manager/.drifox-plugin/plugin.json"
@@ -255,14 +255,14 @@ def test_end_reminder_from_empty_list_to_worker_injection(env, monkeypatch):
     monkeypatch.setattr(
         "plugins.conversation_engine.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,)
     )
-    monkeypatch.setattr(chat_worker, "_check_team_member", lambda *args: False)
+    monkeypatch.setattr(model_exchange, "_check_team_member", lambda *args: False)
     listing = json.loads(executor.execute("manage_capabilities", {"action": "list", "kind": "hook"}).content)
     assert listing["自定义钩子"] == [] and "常用技能" not in listing
     request = listing["保存示例"]
     assert request["event"] == "Stop"
     result = executor.execute("manage_capabilities", request)
     assert result.success and "已保存" in result.content and "completed" in result.content
-    worker = chat_worker.OpenAIChatWorker.__new__(chat_worker.OpenAIChatWorker)
+    worker = model_exchange.ModelExchange.__new__(model_exchange.ModelExchange)
     worker.tool_executor = SimpleNamespace(_backend=backend)
     worker._append_to_api_cache = lambda msgs: None
     worker._current_session_messages = []

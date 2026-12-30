@@ -128,7 +128,7 @@ def test_worker_signature_probe_detects_new_and_old_impls():
     探测用签名而非 hasattr：兼容期实现可能同时保留 set_* 方法，
     hasattr 无法区分「支持新入参」与「只支持旧注入」。
     """
-    from plugins.conversation_engine.core.workers.chat_worker import _accepts_per_request_client
+    from plugins.conversation_engine.core.workers.model_exchange import _accepts_per_request_client
 
     class NewImpl:
         def create_stream(

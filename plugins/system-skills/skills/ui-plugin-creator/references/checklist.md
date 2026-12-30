@@ -13,7 +13,7 @@
   - 1.1 代码质量 — L54–L58
   - 1.2 插件清单 — L59–L64
   - 1.3 注册入口 — L65–L70
-  - 1.4 浮动卡片（如果用了 `register_floating_card`） — L71–L80
+  - 1.4 浮动卡片（如果用了 `card:floating`） — L71–L80
   - 1.5 插件闭包 — L81–L86
   - 1.6 异步操作（如果用了 worker） — L87–L97
 - **2. 主题色验证** — L98–L165
@@ -44,7 +44,7 @@
 - **9. 跨环境验证** — L277–L286
 - **10. 提交前最终检查** — L287–L308
 - **11. 故障排查速查** — L309–L327
-- **12. 欢迎卡片插件 tab 验证（如果用了 `register_welcome_tab`）** — L330–L388
+- **12. 欢迎卡片插件 tab 验证（如果用了 `welcome:tab`）** — L330–L388
   - 12.1 注册与渲染 — L332–L338
   - 12.2 HTML 注入约束（核心 ⚠️） — L339–L347
   - 12.3 主题适配（核心 ⚠️） — L348–L357
@@ -75,7 +75,7 @@
 - [ ] 热重载兼容：清理了 `sys.modules` 中 `ui_plugin_<safe_name>.` 前缀的子模块
 - [ ] 没主动删除 `__pycache__/`（让 Python 自己判断）
 
-### 1.4 浮动卡片（如果用了 `register_floating_card`）
+### 1.4 浮动卡片（如果用了 `card:floating`）
 
 - [ ] 实现了 `closed` 信号
 - [ ] 没有 `setMinimumHeight(400)` 之类的固定高度
@@ -366,7 +366,7 @@ git commit -m "feat(<plugin-name>): <功能描述>"
 
 ---
 
-## 12. 欢迎卡片插件 tab 验证（如果用了 `register_welcome_tab`）
+## 12. 欢迎卡片插件 tab 验证（如果用了 `welcome:tab`）
 
 ### 12.1 注册与渲染
 
@@ -437,7 +437,7 @@ git commit -m "feat(<plugin-name>): <功能描述>"
 
 ---
 
-## 13. 输入框按钮 / 剪贴板 / 覆盖窗验证（如果用了 `register_input_button`）
+## 13. 输入框按钮 / 剪贴板 / 覆盖窗验证（如果用了 `toolbar:input`）
 
 ### 13.1 按钮与提示
 
@@ -468,12 +468,12 @@ git commit -m "feat(<plugin-name>): <功能描述>"
 
 ---
 
-## 14. 标题栏常驻 tab / 右侧工作台页验证（如果用了 `register_titlebar_tab` / `register_workbench_tab`）
+## 14. 标题栏常驻 tab / 右侧工作台页验证（如果用了 `titlebar:tab` / `workbench:page`）
 
 ### 14.1 标题栏常驻 tab（参考：team-board）
 
 - [ ] tab 出现在标题栏，label 正确，点击唤出对应卡片
-- [ ] **推荐 `primary_entry` 声明式**：`register_floating_card(metadata={"primary_entry":
+- [ ] **推荐 `primary_entry` 声明式**：`card:floating(metadata={"primary_entry":
       {"kind": "titlebar", ...}})`，框架生成回调（懒创建 + 宿主解析 + 可见性检查单点承载）；
       手写 `on_click` 仅作兼容路径，写时必须走 `toggle_floating_card`，
       不能用 `card_manager.show_card`（懒创建实例，show_card 首次点击静默失败）
@@ -494,7 +494,7 @@ git commit -m "feat(<plugin-name>): <功能描述>"
 
 ### 14.2 右侧工作台页（参考：system/ui/_worktree_page.py、_artifacts_page.py）
 
-- [ ] `register_workbench_tab(plugin_name, page_id, label, widget_class, priority, metadata)`
+- [ ] `workbench:page · entry_id, label, widget_class, priority, metadata`
       同 page_id 高优先级覆盖；`worktree` / `artifacts` 是保留槽位 id
 - [ ] widget_class 是 QWidget 子类，懒实例化；构造期别做重 IO（数据读取放 show 后/异步）
 - [ ] 宿主上下文经 `context["backend"]`、`context["working_dir_changed_callback"]` 注入
@@ -502,26 +502,26 @@ git commit -m "feat(<plugin-name>): <功能描述>"
 - [ ] 卸载后槽位显示占位页，无崩溃
 - [ ] 页面根布局 `setContentsMargins(1, 0, 1, 1)`：外框 1px 描边在页面左右下三边仍可见
       （外框 `_ThemedPanel.paintEvent` 自绘、外框布局零边距，铺满即被盖，见 pitfalls.md §40）
-- [ ] 区分 `register_workspace_page`（Phase G 工作区面板页面槽，order_hint 升序，
+- [ ] 区分 `workspace:page`（Phase G 工作区面板页面槽，order_hint 升序，
       icon 深浅两套）——两者是不同扩展点，按目标面板选对
 
 ### 14.3 其他扩展点速查（按需查公开 SDK 契约）
 
 | 扩展点 | 一句话 | 参考实现 |
 |--------|--------|----------|
-| `register_sidebar_item` | 侧边栏插件项（与 floating card 解耦） | UIPluginRegistry:724 |
-| `register_context_menu_action` | 消息卡/tab 右键菜单项 | UIPluginRegistry:933 |
-| `register_settings_card` | 设置面板插件卡片（priority 覆盖 E1 自动卡） | prompt-enhancer |
-| `register_tag_renderer` | 消息内标签卡渲染（persona tag 等） | assistant_hub |
-| `register_welcome_action` / `register_mention_provider` | 欢迎页动作 / @提及提供者 | UIPluginRegistry:557/603 |
-| `register_window` | 插件独立弹窗（模板见 `templates-window.md`） | `plugins/ui-slots-demo/` |
-| `register_footer_action` / `register_footer_stat` | 消息卡片按钮 / 页脚信息项（模板见 `templates-card-slots.md`） | `plugins/ui-slots-demo/`、agent_trace |
+| `sidebar` | 侧边栏插件项（与 floating card 解耦） | UIPluginRegistry:724 |
+| `menu:<target>` | 消息卡/tab 右键菜单项 | UIPluginRegistry:933 |
+| `settings:<section>` | 设置面板插件卡片（priority 覆盖 E1 自动卡） | prompt-enhancer |
+| `message:tag` | 消息内标签卡渲染（persona tag 等） | assistant_hub |
+| `welcome:action` / `input:mention` | 欢迎页动作 / @提及提供者 | UIPluginRegistry:557/603 |
+| `window` | 插件独立弹窗（模板见 `templates-window.md`） | `plugins/ui-slots-demo/` |
+| `footer:action` / `footer:stat` | 消息卡片按钮 / 页脚信息项（模板见 `templates-card-slots.md`） | `plugins/ui-slots-demo/`、agent_trace |
 
 > 标题栏 tab 模板见 `templates-entries.md`；工作台页模板见 `templates-workbench.md`。
 
 ---
 
-## 15. 独立弹窗 / 消息卡片槽位验证（用了 `register_window` / `footer_action` / `footer_stat` 时）
+## 15. 独立弹窗 / 消息卡片槽位验证（用了 `window` / `footer_action` / `footer_stat` 时）
 
 ### 15.1 独立弹窗（参考：plugins/ui-slots-demo）
 

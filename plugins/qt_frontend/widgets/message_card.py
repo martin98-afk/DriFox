@@ -4542,7 +4542,7 @@ class MessageCard(SimpleCardWidget):
     def hideEvent(self, event):
         self.__dict__.pop("_preview_target", None)
         self._stop_existing_timer("_anim_timer")
-        if self.role == "user" and self._user_action_btns is not None:
+        if getattr(self, "role", None) == "user" and getattr(self, "_user_action_btns", None) is not None:
             self._user_action_btns.hide()
         super().hideEvent(event)
 

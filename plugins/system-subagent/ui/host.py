@@ -105,7 +105,7 @@ class SubAgentHost(QObject):
     # ── 窗口发现 ──
 
     def _iter_windows(self):
-        windows = getattr(self._registry, "_window_main_widgets", None) or {}
+        windows = self._registry.chat_window_snapshot()
         for window_id, mw in list(windows.items()):
             if _alive(mw):
                 yield window_id, mw

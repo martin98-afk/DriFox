@@ -2,7 +2,7 @@
 """回归测试：用户插话打断 API 自动重试
 
 背景：
-- chat_worker._make_api_call 内部有 15 次退避重试（5/10/15…s，累计最长 600s）。
+- model_exchange._make_api_call 内部有 15 次退避重试（5/10/15…s，累计最长 600s）。
 - 修复前：重试期间 worker 阻塞在该函数内，_hook_message_queue 只在每轮 API 调用
   前由 _inject_pending_hook_messages 消费 → 插话要等重试全部结束才生效，
   表现为「发了消息 AI 长时间无响应」。
@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import httpx
 from openai import APIError
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
 
 class _SignalStub:
@@ -59,7 +59,7 @@ class _FakeClient:
 
 def _make_worker(fake_client, hook_queue, monkeypatch):
     """构造最小可用的 ChatWorker（绕过 __init__），驱动 _make_api_call 重试路径。"""
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     worker.llm_config = {
         "API_KEY": "test-key",
         "API_URL": "https://api.openai.com/v1",
@@ -88,7 +88,7 @@ def _make_worker(fake_client, hook_queue, monkeypatch):
     worker._chat_transport = FakeChatTransport(fake_client)
     worker._stream_sink_override = FakeStreamSink(result=(True, True))
     # 加速：重试退避不真睡（真实逻辑每 0.5s 检查一次取消/插话标志）
-    monkeypatch.setattr("plugins.conversation_engine.core.workers.chat_worker.time.sleep", lambda s: None)
+    monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange.time.sleep", lambda s: None)
     return worker
 
 

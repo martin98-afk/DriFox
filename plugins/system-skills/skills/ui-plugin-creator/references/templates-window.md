@@ -1,11 +1,11 @@
-﻿# UI 插件代码模板 — 独立弹窗（register_window）
+﻿# UI 插件代码模板 — 独立弹窗（window）
 
 > 何时读：插件要一个**可脱离主窗的独立顶级窗口**（工具窗、监控面板、独立编辑器等），
 > 或需要"消息卡片按钮 → 打开一个窗口"类联动时。
 > 前置依赖：architecture.md（UI 架构总览）。
-> 产出：`register_window` 注册 + 窗口内容页 widget。
+> 产出：`window` 注册 + 窗口内容页 widget。
 
-## 十五、独立弹窗模板（register_window）
+## 十五、独立弹窗模板（window）
 
 > 参考实现：`plugins/ui-slots-demo/`（仓库内置示例插件，2026-09-17 实战沉淀）。
 > 最小骨架示例：本技能包 `examples/plugin-window/`（可直接复制改名使用）。
@@ -15,9 +15,9 @@
 
 | 载体 | 形态 | 何时用 |
 |------|------|--------|
-| 浮动卡片（`register_floating_card`） | 主窗口内的面板（上下左右/full 容器、工作台 tab） | 默认首选：内容跟对话一起用、不需要离开主窗 |
-| 工作台页（`register_workbench_tab`） | 右侧工作台常驻页 | 常驻内容页、跟对话区并列浏览 |
-| **独立弹窗（`register_window`）** | **顶级窗口（无边框壳 + 自定义标题栏），可拖到主窗外** | 需要**离开主窗**独立摆放/并排/多屏；工具型界面 |
+| 浮动卡片（`card:floating`） | 主窗口内的面板（上下左右/full 容器、工作台 tab） | 默认首选：内容跟对话一起用、不需要离开主窗 |
+| 工作台页（`workbench:page`） | 右侧工作台常驻页 | 常驻内容页、跟对话区并列浏览 |
+| **独立弹窗（`window`）** | **顶级窗口（无边框壳 + 自定义标题栏），可拖到主窗外** | 需要**离开主窗**独立摆放/并排/多屏；工具型界面 |
 
 > ⚠️ 三个载体可复用同一个 widget_class（内容页实现好三约定接口后，
 > 浮动卡与弹窗都能装），但注册是两套。
@@ -25,17 +25,19 @@
 ### 15.2 注册 API
 
 ```python
-registry.register_window(
-    plugin_name=PLUGIN_NAME,
-    window_id="my-plugin:tool",        # 唯一 ID（open_window/命令联动键，建议带插件前缀）
-    widget_class=MyToolPage,           # QWidget 子类（客户区内容）
-    title="我的工具窗",                 # 标题栏文本 + 任务栏标题
-    icon_path="",                      # 标题栏图标路径，缺省用 DriFox 图标
-    width=560, height=430,             # 默认几何
-    min_width=380, min_height=300,     # 最小尺寸（0=不限制）
-    context_provider=_ctx_provider,    # 可选：上下文拉模型（见 15.4）
-    group="",                          # 左侧栏分组覆盖：""（跟随插件归属）| "system" 常驻区 | "custom" 自定义折叠区
-                                       #   ※ 用户可在条目右键「固定到常驻区」手动置顶（用户级，优先于本参数）
+registry["ui.slots"](
+    "register",
+    slot="window",
+    entry_id="my-plugin:tool",
+    widget_class=MyToolPage,
+    title="我的工具窗",
+    icon_path="",
+    width=560,
+    height=430,
+    min_width=380,
+    min_height=300,
+    context_provider=_ctx_provider,
+    group="",
     metadata={},
 )
 ```
@@ -90,7 +92,7 @@ def _ctx_colors(ctx) -> dict:
 
 - 浮动卡槽位的 ctx 由主程序注入（含 `colors`/`is_dark`/`font_family`/`font_size`/
   `project_root`/`session_id` 等，见 architecture.md §四）
-- **独立窗口的 provider 由插件自己在 `register_window(context_provider=...)` 提供**，
+- **独立窗口的 provider 由插件自己在 `window · context_provider=...` 提供**，
   推荐直接读主程序主题 token（见 15.5 的 `_ctx_provider`），或返回业务上下文
 - 取色永远**先读 ctx、缺了再 fallback**——纯硬编码在深浅主题切换时会失配
 
@@ -143,9 +145,10 @@ def _open_tool_window(registry):
 def register_ui(registry) -> None:
     from .tool_page import MyToolPage
 
-    registry.register_window(
-        plugin_name=_PLUGIN,
-        window_id=_WINDOW_ID,
+    registry["ui.slots"](
+        "register",
+        slot="window",
+        entry_id=_WINDOW_ID,
         widget_class=MyToolPage,
         title="我的工具",
         width=560,
@@ -177,7 +180,7 @@ on_click = lambda ctx: _on_card_button(ctx, registry)
 #    —— 会把卡片的 widget_class + 完整上下文 provider 合成一个临时窗口
 ```
 
-窗口 API 速查（`UIPluginRegistry`）：
+前端门面提供的窗口操作：
 
 | 方法 | 语义 |
 |------|------|

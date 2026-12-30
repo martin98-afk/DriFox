@@ -12,11 +12,11 @@ signal.emit；全仓无生产代码订阅 WorkerEventBus，而 bus.emit 即使�
 本测试用 __new__ 桩装配（不启动线程、不发请求）。
 """
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from plugins.conversation_engine.core.workers.worker_event_bus import WorkerEvent, WorkerEventBus
 
 def _make_worker_with_bus():
-    w = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    w = ModelExchange.__new__(ModelExchange)
     w._event_bus = WorkerEventBus()
     return w
 

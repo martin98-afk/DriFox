@@ -425,9 +425,9 @@ def test_render_batch_positions_mail_block_between_tool_result_and_text():
 
 def test_worker_pre_written_delivery_consumed_by_model_with_no_session_duplicate():
     """投递已预写进会话消息：worker 消费队列扔给模型 API，但不在会话列表里重复 append。"""
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     q = Queue()
     payload = {
         "role": "user",

@@ -7,7 +7,7 @@ from typing import ClassVar
 from drifox_zero import turns
 from loguru import logger
 
-from ..contracts.agent_runtime import AgentRuntime
+from ..contracts.agent_runtime import SessionRuntimeProvider
 from ..dependencies import base_settings, extensions_components
 
 
@@ -21,7 +21,7 @@ class AgentRuntimeRegistry:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._drivers: dict[str, tuple[AgentRuntime, str]] = {}
+        self._drivers: dict[str, tuple[SessionRuntimeProvider, str]] = {}
 
     @classmethod
     def get_instance(cls) -> "AgentRuntimeRegistry":
@@ -30,11 +30,13 @@ class AgentRuntimeRegistry:
                 cls._instance = cls()
             return cls._instance
 
-    def register(self, runtime: AgentRuntime, source: str = "") -> None:
+    def register(self, runtime: SessionRuntimeProvider, source: str = "") -> None:
         if runtime.id == "builtin" or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", runtime.id):
             raise ValueError(f"非法或保留的运行时标识 {runtime.id!r}")
-        if not callable(runtime.run) or not isinstance(runtime.label, str) or not runtime.label.strip():
-            raise ValueError("运行时必须声明 label 和 run(turn)")
+        if not callable(getattr(runtime, "create_session", None)) or not (
+            isinstance(runtime.label, str) and runtime.label.strip()
+        ):
+            raise ValueError("运行时必须声明 label 和 create_session(config, services)")
         with self._lock:
             self._drivers[runtime.id] = (runtime, source)
 
@@ -43,12 +45,12 @@ class AgentRuntimeRegistry:
             self._drivers = {k: v for k, v in self._drivers.items() if v[1] != source}
 
     @turns.reader
-    def drivers(self) -> dict[str, AgentRuntime]:
+    def drivers(self) -> dict[str, SessionRuntimeProvider]:
         with self._lock:
             return {k: v[0] for k, v in self._drivers.items()}
 
 
-def _available() -> dict[str, AgentRuntime]:
+def _available() -> dict[str, SessionRuntimeProvider]:
     try:
         extensions_components.warmup_component("agent_runtimes", wait_done=True)
     except KeyError as exc:
@@ -127,7 +129,7 @@ def team_choice(manager, backend, run_id: str, origin: str = "") -> str:
         return ""
 
 
-def resolve_runtime(session, *, override: str = "") -> AgentRuntime:
+def resolve_runtime(session, *, override: str = "") -> SessionRuntimeProvider:
     selected = normalize_id(override) or session_choice(getattr(session, "metadata", None)) or _global_choice()
     drivers = _available()
     if selected in drivers:

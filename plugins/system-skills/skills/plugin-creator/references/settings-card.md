@@ -19,18 +19,18 @@
 ## 2. 注册契约
 
 ```python
-registry.register_settings_card(
-    PLUGIN_NAME,                  # 插件名
-    f"{PLUGIN_NAME}-config",      # card_id
-    "卡片标题",                    # title
-    _MyConfigCard,                # widget_class，构造签名必须是 (parent=None)
-    section="plugins",
-    priority=1,                   # >0 覆盖同 card_id 的 E1 自动卡
+registry["ui.slots"](
+    "register",
+    slot="settings:plugins",
+    entry_id=f"{PLUGIN_NAME}-config",
+    title="卡片标题",
+    widget_class=_MyConfigCard,
+    priority=1,
 )
 ```
 
 - 放在 `ui/__init__.py` 的 `register_ui` 里**延迟导入**卡片类（`from .config_card import _MyConfigCard`），避免热重载时的半初始化模块
-- 外面包 `try/except` + `logger.warning`：旧宿主没有该方法时静默降级回 E1 自动卡
+- 当前前端没有 `settings:plugins` 时保留 E1 自动卡
 - `config_schema` 要保留：它是降级路径，也是能力/字段的唯一声明
 
 > **覆盖即接管**：`priority > 0` 会盖掉自动卡，`config_schema` 里的 `link` / `action` 字段随之消失。自绘卡必须把这些入口补回来（行尾外链 / 按钮），否则用户丢功能。

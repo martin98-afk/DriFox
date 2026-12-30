@@ -33,7 +33,7 @@ def test_custom_renderer_refreshes_existing_servo_card(qtbot, monkeypatch, tmp_p
         write(
             entry,
             "def register_ui(reg):\n"
-            f"    reg.register_content_renderer('test-render', 'sample', lambda data, ctx: '<b>{label}</b>')\n",
+            f"    reg['ui.slots']('register', slot='message:content', entry_id='sample', render_func=lambda data, ctx: '<b>{label}</b>')\n",
         )
         assert reg.reload_plugin("test-render", tmp_path)
 

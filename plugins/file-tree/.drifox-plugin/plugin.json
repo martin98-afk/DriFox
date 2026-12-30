@@ -20,6 +20,7 @@
     },
     "api_version": 2,
     "capabilities": [
+        "ui.slots",
         "ui.icons",
         "file.open",
         "service.qt_frontend:video_poster",

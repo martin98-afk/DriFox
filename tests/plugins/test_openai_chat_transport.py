@@ -742,7 +742,7 @@ def test_capability_type_not_leaked_into_extra_body(transport):
 )
 def test_cache_stream_and_non_stream_agree(transport, fields, expected):
     from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
-    from plugins.conversation_engine.core.workers.chat_worker import _build_token_usage
+    from plugins.conversation_engine.core.workers.model_exchange import _build_token_usage
 
     original = SimpleNamespace(prompt_tokens=10000, completion_tokens=40, total_tokens=10040, **fields)
     event = transport._usage_event(original)

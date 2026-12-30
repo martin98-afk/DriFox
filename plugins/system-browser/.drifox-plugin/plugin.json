@@ -17,6 +17,7 @@
     "api_version": 2,
     "min_host_version": "0.7.9",
     "capabilities": [
+        "ui.slots",
         "tool.read",
         "ui.notify",
         "ui.card.show",

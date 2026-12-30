@@ -2,9 +2,9 @@
 """
 Workers 模块 - 包含各种执行器和任务类
 
-[PERF] PEP 562 懒加载：chat_worker 顶层拉 openai 全家（~500ms），若在包 __init__ 顶层 from-import，则导入 workers 下任何
+[PERF] PEP 562 懒加载：model_exchange 顶层拉 openai 全家（~500ms），若在包 __init__ 顶层 from-import，则导入 workers 下任何
 子模块都会连带加载全部兄弟模块。改为 __getattr__ 按需导入后：
-- `from plugins.conversation_engine.core.workers.chat_worker import X` 只加载 chat_worker 本身
+- `from plugins.conversation_engine.core.workers.model_exchange import X` 只加载 model_exchange 本身
 - `from plugins.conversation_engine.core.workers import X` 首次访问时才加载对应子模块
 行为与原顶层 from-import 完全等价（同一模块对象、同一符号）。
 """
@@ -18,7 +18,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, tuple[str, ...]]] = {
         ".cache_tracker",
         ("AggregatedCacheStats", "CacheHitRateTracker", "CacheStats"),
     ),
-    "chat_worker": (".chat_worker", ("OpenAIChatWorker",)),
     "subagent_worker": (".subagent_worker", ("SubAgentExecutor",)),
 }
 
@@ -30,14 +29,13 @@ for _mod, _names in _LAZY_IMPORTS.values():
 
 
 def __getattr__(name: str) -> _typing.Any:
-    # 子模块直取（import plugins.conversation_engine.core.workers.chat_worker / from ... import chat_worker）
+    # 子模块直取（import plugins.conversation_engine.core.workers.model_exchange / from ... import model_exchange）
     if name in _LAZY_IMPORTS:
         import importlib as _importlib
 
         module = _importlib.import_module(_LAZY_IMPORTS[name][0], __name__)
         globals()[name] = module
         return module
-    # 符号直取（from plugins.conversation_engine.core.workers import OpenAIChatWorker 等）
     if name in _SYMBOL_IMPORTS:
         module_path, attr = _SYMBOL_IMPORTS[name]
         import importlib as _importlib
@@ -54,7 +52,6 @@ def __dir__() -> list[str]:
 
 __all__ = [
     # Workers
-    "OpenAIChatWorker",
     "SubAgentExecutor",
     # Cache Tracker
     "CacheHitRateTracker",

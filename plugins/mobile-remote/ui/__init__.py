@@ -78,11 +78,12 @@ def register_ui(registry):
 
     _stop_previous()
     unload_ui()
-    registry.register_settings_tab(
-        PLUGIN_NAME,
-        "remote",
-        "远程对话",
-        MobileRemoteSettingsPage,
+    registry["ui.slots"](
+        "register",
+        slot="settings-tab",
+        entry_id="remote",
+        title="远程对话",
+        widget_class=MobileRemoteSettingsPage,
         icon=AppIcon.CONNECT,
         priority=35,
         metadata={"fill_height": True, "description": "手机与电脑连接、验证方式与配对设备"},

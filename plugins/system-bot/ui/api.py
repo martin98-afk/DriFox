@@ -227,10 +227,11 @@ class Api(Services):
                 or parsed.username
             ):
                 raise ValueError("请输入有效的 HTTP 或 HTTPS 网页地址")
-            command = ui_registry().get_ui_commands().get("browser-new")
-            if not command or command[2] != "system-browser":
-                raise ValueError("请先在 DriFox 中启用浏览器插件")
-            if command[1](url) is None:
+            try:
+                opened = ui_registry().invoke_view_command("browser-new", url, owner="system-browser")
+            except LookupError as exc:
+                raise ValueError("请先在 DriFox 中启用浏览器插件") from exc
+            if opened is None:
                 raise ValueError("浏览器标签页未能打开")
             return dict(opened=True)
         if ch == "team.presets":

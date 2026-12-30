@@ -7,7 +7,7 @@
    （key = ``subagent``），任务管理器随父连接存活，工具直接消费服务。
 2. **运行区**：``register_card_inline_panel`` 注册消息卡内嵌运行面板，由
    ``SubAgentRunBridge`` 把该窗口管理器的事件投影到最新 assistant 卡片上（迁卡语义同任务看板）。
-3. **会话卡**：``register_floating_card(container="right")`` 注册子智能体会话面板，
+3. **会话卡**：``card:floating (container="right")`` 注册子智能体会话面板，
    数据经 ``SubAgentSessionService`` 灌入（主程序只调服务，不持有卡片实例）。
 
 模块级 ``_host`` / ``_bridge`` 必须活到插件卸载：它们持有视图订阅。
@@ -35,13 +35,13 @@ def register_ui(registry) -> None:
     """窗口宿主 + 内嵌运行面板 + 会话卡浮动卡 + 会话服务。"""
     global _host, _bridge
     try:
-        registry.register_card_inline_panel(
-            _PLUGIN_NAME,
-            PANEL_ID,
-            SubAgentRunPanel,
+        registry["ui.slots"](
+            "register",
+            slot="message:inline",
+            entry_id=PANEL_ID,
+            widget_class=SubAgentRunPanel,
             order=110,
             metadata={"title": "子代理", "role": "assistant"},
-            # 会话重载：从落库 tool 消息的 task_ids 重建已完成行（运行态由 run_bridge 投影）
             history_loader=load_history_items,
         )
     except Exception as e:  # noqa: BLE001 - 注册失败不拖垮宿主
@@ -53,16 +53,18 @@ def register_ui(registry) -> None:
         register_mail_quote_renderer(registry)
         from .turn_divider import render_input, render_turn
 
-        registry.register_content_renderer(
-            plugin_name=_PLUGIN_NAME,
-            type_name="subagent_turn",
+        registry["ui.slots"](
+            "register",
+            slot="message:content",
+            entry_id="subagent_turn",
             render_func=render_turn,
             priority=20,
             metadata={"description": "子代理任务轮次、说明和执行状态"},
         )
-        registry.register_content_renderer(
-            plugin_name=_PLUGIN_NAME,
-            type_name="subagent_input",
+        registry["ui.slots"](
+            "register",
+            slot="message:content",
+            entry_id="subagent_input",
             render_func=render_input,
             priority=20,
             metadata={"description": "子代理执行中补充的任务说明"},
@@ -70,14 +72,14 @@ def register_ui(registry) -> None:
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[system-subagent] 子代理消息引用段渲染器注册失败: {e}")
     try:
-        registry.register_floating_card(
-            plugin_name=_PLUGIN_NAME,
-            card_id=CARD_ID,
+        registry["ui.slots"](
+            "register",
+            slot="card:floating",
+            entry_id=CARD_ID,
             widget_class=SubAgentSessionCard,
             container="right",
             title="子代理会话",
             default_visible=False,
-            # 不进左侧边栏：点击消息卡内的子代理行或使用 /subagents 命令唤出
             metadata={"hide_sidebar": True},
         )
     except Exception as e:  # noqa: BLE001
@@ -113,12 +115,12 @@ def register_ui(registry) -> None:
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[system-subagent] 档案选项服务注册失败: {e}")
     try:
-        registry.register_settings_card(
-            _PLUGIN_NAME,
-            "model_profiles",
-            "模型档案",
-            ModelProfilesCard,
-            section="plugins",
+        registry["ui.slots"](
+            "register",
+            slot="settings:plugins",
+            entry_id="model_profiles",
+            title="模型档案",
+            widget_class=ModelProfilesCard,
             priority=30,
             metadata={
                 "description": "管理子代理和团队成员使用的模型档案",

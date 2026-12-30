@@ -5,10 +5,10 @@
 - MiniMax 等服务端在 SSE 流内返回错误事件（如 "Streaming response failed:
   [503] The request queue is full."），openai SDK 将其包装为通用 APIError
   （无 status_code 属性），而非 InternalServerError（HTTP 5xx 才有）。
-- 修复前：chat_worker._make_api_call 的 is_server_overload 只匹配 "2064"/
+- 修复前：model_exchange._make_api_call 的 is_server_overload 只匹配 "2064"/
   "overload"，该错误直接 raise，不重试，UI 显示 "[API错误] ..."。
 - 修复后：
-  1. chat_worker：消息含 5xx 状态码或队列满/流式失败信号 → 按 ServerOverload 重试
+  1. model_exchange：消息含 5xx 状态码或队列满/流式失败信号 → 按 ServerOverload 重试
   2. ErrorClassifier：无状态码可提取时，按 OVERLOADED_PATTERNS 分类为 overloaded（可重试）
 """
 
@@ -19,7 +19,7 @@ import httpx
 
 from openai import APIError
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from plugins.conversation_engine.core.workers.error_handler.error_classifier import (
     ErrorClassifier,
     FailoverReason,
@@ -29,7 +29,7 @@ from plugins.conversation_engine.core.workers.error_handler.retry_helper import 
 
 
 # ============================================================================
-# chat_worker._make_api_call 真实驱动测试
+# model_exchange._make_api_call 真实驱动测试
 # ============================================================================
 
 
@@ -74,7 +74,7 @@ def _make_api_error(message: str) -> APIError:
 def _make_worker(fake_client, monkeypatch):
     """构造最小可用的 ChatWorker，驱动 _make_api_call 重试路径。"""
     cfg = {"API_KEY": "test-key", "API_URL": "https://example.invalid/v1", "模型名称": "gpt-4o"}
-    worker = OpenAIChatWorker(messages=[], session_messages=[], llm_config=cfg)
+    worker = ModelExchange(messages=[], session_messages=[], llm_config=cfg)
     worker.retry_resolved = _SignalStub()
     worker.retry_status = _SignalStub()
     worker._http_client = None
@@ -86,7 +86,7 @@ def _make_worker(fake_client, monkeypatch):
     worker._chat_transport = FakeChatTransport(fake_client)
     worker._stream_sink_override = FakeStreamSink(result=(True, True))
     # 加速：重试等待不真睡（真实逻辑中每 0.5s 检查一次取消标志）
-    monkeypatch.setattr("plugins.conversation_engine.core.workers.chat_worker.time.sleep", lambda s: None)
+    monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange.time.sleep", lambda s: None)
     return worker
 
 

@@ -1025,24 +1025,28 @@ def test_derived_border_lifts_true_black(panel, monkeypatch):
     assert derived != "#2A2A2A", "不达标时不得原值返回"
     assert _panel_mod._contrast_ratio(QColor(derived), surface) >= 1.5
 
-def test_plugin_registers_inline_panel(qapp):
+def test_plugin_registers_inline_panel(qapp, fresh_registry):
     """插件把成果栏注册到卡片内嵌面板槽位"""
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     ui_mod = import_module("plugins.artifacts-manager.ui")
-    ui_mod.register_ui(UIPluginRegistry.get_instance())
+    from plugins.qt_frontend.capabilities.ui_entry import UIEntry
+
+    ui_mod.register_ui(UIEntry(UIPluginRegistry.get_instance(), "artifacts-manager"))
     info = UIPluginRegistry.get_instance().get_card_inline_panel("artifacts")
     assert info is not None
     assert info.widget_class is InlineArtifactPanel
 
 
-def test_card_push_inline_items_delivers_to_panel(qapp):
+def test_card_push_inline_items_delivers_to_panel(qapp, fresh_registry):
     """宿主通用投递：ensure_inline_panel + update_items 落到插件面板"""
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
     from plugins.qt_frontend.widgets.message_card import MessageCard
 
     ui_mod = import_module("plugins.artifacts-manager.ui")
-    ui_mod.register_ui(UIPluginRegistry.get_instance())
+    from plugins.qt_frontend.capabilities.ui_entry import UIEntry
+
+    ui_mod.register_ui(UIEntry(UIPluginRegistry.get_instance(), "artifacts-manager"))
     card = MessageCard(role="assistant")
     try:
         n = card.push_inline_items("artifacts", [{"path": "/tmp/a.png"}])
@@ -1056,14 +1060,16 @@ def test_card_push_inline_items_delivers_to_panel(qapp):
         card.deleteLater()
 
 
-def test_card_gallery_height_handoff(qapp, monkeypatch):
+def test_card_gallery_height_handoff(qapp, monkeypatch, fresh_registry):
     from PyQt5.QtTest import QTest
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
     from plugins.qt_frontend.widgets.message_card import MessageCard
 
     monkeypatch.setattr(_panel_mod.Animations, "motion_enabled", staticmethod(lambda: True))
-    import_module("plugins.artifacts-manager.ui").register_ui(UIPluginRegistry.get_instance())
+    from plugins.qt_frontend.capabilities.ui_entry import UIEntry
+
+    import_module("plugins.artifacts-manager.ui").register_ui(UIEntry(UIPluginRegistry.get_instance(), "artifacts-manager"))
     host = QWidget()
     layout = QVBoxLayout(host)
     card = MessageCard(role="assistant")

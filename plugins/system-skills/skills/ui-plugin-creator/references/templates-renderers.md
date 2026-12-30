@@ -2,7 +2,7 @@
 
 > 何时读：在聊天消息流中渲染自定义 HTML 内容、接管特定消息结构，或按阶段折叠现有消息块时。
 > 前置依赖：architecture.md（渲染链路）；渲染器只做展示，交互走 data 属性桥接。
-> 产出：register_content_renderer / register_message_factory / register_output_mode 注册代码。
+> 产出：message:content / message:factory / message:output 注册代码。
 
 ## 二、内容块渲染器模板
 
@@ -21,9 +21,10 @@ def register_ui(registry):
 
     from .renderers import render_my_content
 
-    registry.register_content_renderer(
-        plugin_name="<plugin-name>",
-        type_name="<custom_type>",       # content 中 custom_type 字段
+    registry["ui.slots"](
+        "register",
+        slot="message:content",
+        entry_id="<custom_type>",
         render_func=render_my_content,
         priority=10,
         metadata={"description": "自定义内容渲染"},
@@ -89,9 +90,10 @@ def render_my_content(data: Dict[str, Any], context) -> str:
 def register_ui(registry):
     from .factories import my_message_condition, my_message_factory
 
-    registry.register_message_factory(
-        plugin_name="<plugin-name>",
-        name="my_custom_message",
+    registry["ui.slots"](
+        "register",
+        slot="message:factory",
+        entry_id="my_custom_message",
         condition_func=my_message_condition,
         factory_func=my_message_factory,
         priority=10,
@@ -124,16 +126,18 @@ def my_message_factory(message: dict, parent) -> QWidget:
 ### 4.1 注册签名
 
 ```python
-registry.register_output_mode(
-    mode_id, name, description,
-    *,
-    groups=None,             # (kinds, *, streaming) -> Iterable[(start, stop, opened)]
-    css="",                  # 摘要按钮外观
-    summary=None,            # (items) -> str
-    plan=None,               # (items, *, streaming) -> Iterable[(start, stop, opened)]
-    view_factory=None,       # (parent) -> QWidget（须实现 render_message(snapshot)）
-    streaming_layout=None,   # 流式期复用的另一种已注册方式 id
-    plugin_name,             # 必填，卸载时按此清理
+registry["ui.slots"](
+    "register",
+    slot="message:output",
+    entry_id=mode_id,
+    name=name,
+    description=description,
+    groups=None,
+    css="",
+    summary=None,
+    plan=None,
+    view_factory=None,
+    streaming_layout=None,
 )
 ```
 
@@ -170,9 +174,13 @@ def group_progress(items, *, streaming):
 
 
 def register_ui(registry):
-    registry.register_output_mode(
-        "fold-progress", "折叠过程说明", "把工具轮的过程正文逐段收起。",
-        plan=group_progress, plugin_name="fold-progress",
+    registry["ui.slots"](
+        "register",
+        slot="message:output",
+        entry_id="fold-progress",
+        name="折叠过程说明",
+        description="把工具轮的过程正文逐段收起。",
+        plan=group_progress,
     )
 ```
 
@@ -207,11 +215,16 @@ def execution_label(items):
 ### 4.4 流式期复用别的方式：`streaming_layout`
 
 ```python
-registry.register_output_mode(
-    "focus-summary", "聚焦总结", "生成时与简洁模式一致，结束后收起过程。",
-    streaming_layout="compact",     # 流式期用 compact 的分组和摘要
-    plan=execution_groups,          # 结束后和历史回放用这个
-    css=CSS, summary=execution_label, plugin_name=NAME,
+registry["ui.slots"](
+    "register",
+    slot="message:output",
+    entry_id="focus-summary",
+    name="聚焦总结",
+    description="生成时与简洁模式一致，结束后收起过程。",
+    streaming_layout="compact",
+    plan=execution_groups,
+    css=CSS,
+    summary=execution_label,
 )
 ```
 
@@ -247,9 +260,13 @@ class FileSummary(QLabel):
 
 
 def register_ui(registry):
-    registry.register_output_mode(
-        "file-summary", "按文件汇总", "按文件列出工具调用并保留答复。",
-        view_factory=FileSummary, plugin_name="file-summary",
+    registry["ui.slots"](
+        "register",
+        slot="message:output",
+        entry_id="file-summary",
+        name="按文件汇总",
+        description="按文件列出工具调用并保留答复。",
+        view_factory=FileSummary,
     )
 ```
 
@@ -307,8 +324,8 @@ def register_ui(registry):
         read = caps_for("plugin.config.read")
         return (read("mode_id") if read else None) or "original"
 
-    registry.register_ui_module("message_output_selection", current, plugin_name=NAME)
-    registry.register_output_mode(...)
+    registry["ui.slots"]("register", slot="module", entry_id="message_output_selection", factory=current)
+    registry["ui.slots"]("register", slot="message:output", entry_id=...)
 ```
 
 `selected_mode()`（`message_layout.py:177`）读 `message_output_selection` 槽拿 mode_id，取不到或为 `"original"` 时回退内置原始展示。参考实现见 `plugins/system-message-output/ui/__init__.py` 的 `current` / `choose` / `SettingsCard` 三件套。

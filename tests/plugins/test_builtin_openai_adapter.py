@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""协议家族适配器与 chat_worker 旧协议检测方法行为逐点等价。
+"""协议家族适配器与 model_exchange 旧协议检测方法行为逐点等价。
 
 实现已从旧单适配器迁入系统插件三家族 plugins/system-model-adapters/model_adapters/：
 openai-family（兜底）/ gemini-family / deepseek-family。
@@ -20,7 +20,7 @@ def _warmup_runtime():
 
 def _worker_flags(llm_config: dict):
     """直接调用旧 worker 方法（__new__ 免启动），作为等价性基准"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
     w = worker_cls.__new__(worker_cls)
     w.llm_config = llm_config
     responses = w._use_responses_api()

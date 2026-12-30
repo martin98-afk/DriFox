@@ -274,8 +274,10 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `tool.register` / `tool.unregister` | **运行时**注册/注销插件工具（`source` 强制 `plugin:<name>`、`danger` 必填；卸载/重载时宿主按 source 兜底清理） | ui, tool |
 | `tool.inject` | 为本插件登记或移除工具 schema 过滤器，owner 应与清单名相同 | ui / tool |
 | `file.history` | 为当前文件工具提交登记可校验的修改前后版本 | tool |
-| `file.open` | 打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序。`value_style=value` | ui |
+| `file.open` | 打开本地文件与查询接管顺序，接管项通过 ui.slots 的 file:opener 注册。`value_style=value` | ui |
 | `capability.manage` | 经用户授权管理常用工具、技能和钩子，高权限 | tool |
+| `session.interaction` | 按会话读取提问和审批，按请求与调用标识提交答复 | ui |
+| `ui.slots` | 查询前端插槽与参数，按插件作用域注册、撤销界面条目 | ui |
 | `ui.panels` | 查询设置与插件面板，新建独立视图嵌入前端容器 | ui |
 | `ui.diff.review` | UI 线程取得准备函数，后台准备补丁，回 UI 线程展示。会话失效取消 | ui |
 | `ui.session_preview` | 传入页面对象创建会话预览卡，随页面销毁，可锚定到列表行 | ui |
@@ -348,7 +350,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | 有 `ctx`（浮动卡 / 工作台页 / 输入按钮回调） | `ctx["capabilities"][cap_id]`，或 `ctx["services"][legacy_key]` |
 | **无 ctx（独立弹窗 / 浮动卡壳 / 桥 / 后台线程 / 模块级）** | `from drifox_zero.sdk import caps_for; caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")` |
 
-⚠ **独立弹窗（`register_window`）拿不到 `ctx["services"]`**：`PluginWindow` 只
+⚠ **独立弹窗（`window`）拿不到 `ctx["services"]`**：`PluginWindow` 只
 注入 `context_provider`，不注入 `services` / `capabilities`。弹窗内一律走
 `caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")`（显式传参，别依赖调用栈推断；
 host 由宿主解析：插件绑定窗口 → 活跃窗口）。实测 `caps_for("input.write")` 在弹窗内可取到。
@@ -491,7 +493,7 @@ saved = write is not None and write({"endpoint": endpoint, "api_secret": secret}
 
 ### 什么时候不要用 E1 自动卡
 
-需要可编辑下拉、运行时选项、字段联动、行尾外链或「测试连接」按钮时，写自绘卡并注册 `register_settings_card(..., priority=1)` 覆盖自动卡。布局口径、控件选型、折叠高度、连通性测试范式与审查清单见 [settings-card.md](settings-card.md)。
+需要可编辑下拉、运行时选项、字段联动、行尾外链或「测试连接」按钮时，写自绘卡并注册 `settings:<section> · ..., priority=1` 覆盖自动卡。布局口径、控件选型、折叠高度、连通性测试范式与审查清单见 [settings-card.md](settings-card.md)。
 
 > 覆盖后 `config_schema` 里的 `link` / `action` 字段不再显示，自绘卡必须自己补回这些入口。
 

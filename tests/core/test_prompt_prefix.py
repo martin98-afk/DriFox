@@ -6,7 +6,7 @@ import pytest
 
 from plugins.conversation_engine.core.workers import prompt_prefix
 from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker, _build_token_usage
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange, _build_token_usage
 from plugins.conversation_engine.registries.transport_registry import TransportRegistry
 
 
@@ -81,7 +81,7 @@ def test_observer_works_without_debug_window(monkeypatch):
         _get_http_client=lambda: None,
         _cap_max_output_tokens=None,
     )
-    bound = OpenAIChatWorker._get_chat_transport(worker, "openai_chat")
+    bound = ModelExchange._get_chat_transport(worker, "openai_chat")
     for n, change in [(1, "first"), (2, "append")]:
         bound.create_stream({}, [{"role": "user", "content": "x"}] * n)
         assert worker._cache_tracker.record_usage_dict({"prompt_tokens": 10}).prefix["change"] == change

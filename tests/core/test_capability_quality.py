@@ -213,22 +213,22 @@ def test_model_cannot_supply_a_verdict(lab, bad):
 
 def test_capability_manager_does_not_register_feedback_actions(qapp):
     registry = Mock()
-    import_module("plugins.capability-manager.ui").register_ui(registry)
-    registry.register_floating_card.assert_called_once()
-    registry.register_context_menu_action.assert_not_called()
+    import_module("plugins.capability-manager.ui").register_ui({"ui.slots": registry})
+    registry.assert_called_once()
+    assert registry.call_args.kwargs["slot"] == "card:floating"
 
 
 def test_worker_repairs_and_delivers_without_persisting_steering(lab, monkeypatch, tmp_path, qapp):
     """仅替换模型请求，走真实 worker 循环、注册表、调用、会话和交付。"""
     import json
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     lab.ex._workdir = str(tmp_path)
     lab.add("incomplete", QUERIES[0], lambda: sdk.ToolResult(True, content="missing"))
     lab.add("corrected", QUERIES[0])
     session = ChatSession()
     session.add_user_message(QUERIES[0], _turn_id="turn")
-    worker = OpenAIChatWorker(
+    from tests.runtime_probe import drive, model_probe
+    worker = model_probe(
         messages=session.get_context_messages(),
         session_messages=session.get_context_messages(),
         session_id=session.session_id,
@@ -264,9 +264,9 @@ def test_worker_repairs_and_delivers_without_persisting_steering(lab, monkeypatc
     monkeypatch.setattr(worker, "_make_api_call", model)
     monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
     monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
-    worker.finished_with_messages.connect(session.set_messages)
-    worker.error_occurred.connect(errors.append)
-    worker.run()
+    worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+    worker._owner.error_occurred.connect(errors.append, mode="direct")
+    drive(worker)
     assert not errors
     assert len(requests) == 4, [(m.get("role"), str(m.get("content"))[:130]) for m in session.messages]
     assert "各步预设条件已通过" in str(requests[-1])

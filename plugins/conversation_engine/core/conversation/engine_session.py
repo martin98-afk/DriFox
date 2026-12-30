@@ -165,7 +165,6 @@ class EngineSessionImpl:
             loop_policy_id=loop_policy_id,
         )
         # 与主对话一样兼容热更新前的 dataclass 构造函数。插件会话不进入用户学习库。
-        config.primary_runtime = True
         config.isolated_runtime = True
         config.agent_runtime = agent_runtime
         self._executor = ConversationExecutor(
@@ -282,7 +281,7 @@ class EngineSessionImpl:
             direct_signals=True,  # 本方法运行在调用方线程（常为插件后台线程），必须直连才能收到完成信号
         )
         if not started:
-            return ChatResult(error="worker 启动失败（可能上轮仍在运行）")
+            return ChatResult(error=self._adapter._error or "运行时启动失败（可能上轮仍在运行）")
 
         done = self._adapter.wait(timeout)
         if not done:

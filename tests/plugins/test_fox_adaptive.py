@@ -460,13 +460,13 @@ def test_repair_cannot_replay_effects_or_run_arbitrary_commands():
 
 
 def _run_delivery(monkeypatch, task_text, replies):
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
     from plugins.conversation_engine.registries.agent_runtime_registry import runtime_options, AgentRuntimeRegistry
 
     runtime_options()
     driver = AgentRuntimeRegistry.get_instance().drivers()["fox-runtime"]
     messages = [{"role": "user", "content": task_text}]
-    worker = OpenAIChatWorker(
+    from tests.runtime_probe import drive, model_probe
+    worker = model_probe(
         messages,
         messages,
         {"模型名称": "local-test"},
@@ -477,8 +477,8 @@ def _run_delivery(monkeypatch, task_text, replies):
     worker.runtime_temporary = True
     worker._trigger_worker_hook = lambda *a, **kw: None
     seen, delivered, errors, saved = [], [], [], []
-    worker.finished_with_messages.connect(saved.append)
-    worker.content_received.connect(delivered.append)
+    worker._owner.finished_with_messages.connect(saved.append, mode="direct")
+    worker._owner.content_received.connect(delivered.append, mode="direct")
     worker.error_occurred.connect(lambda *args: errors.append(str(args)))
 
     def reply(messages, use_cache):
@@ -490,7 +490,7 @@ def _run_delivery(monkeypatch, task_text, replies):
         return False, False
 
     monkeypatch.setattr(worker, "_make_api_call", reply)
-    worker.run()
+    drive(worker)
     assert not errors
     return seen, delivered, saved[-1][-1]
 

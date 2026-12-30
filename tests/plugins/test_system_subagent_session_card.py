@@ -228,16 +228,18 @@ def test_session_card_registered_as_workbench_tab():
 
     tree = ast.parse(src)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "register_floating_card":
+        if isinstance(node, ast.Call) and any(
+            k.arg == "slot" and getattr(k.value, "value", None) == "card:floating" for k in node.keywords
+        ):
             kw = {
                 k.arg: getattr(k.value, "id", None) or getattr(k.value, "value", None)
                 for k in node.keywords
-                if k.arg in ("card_id", "container")
+                if k.arg in ("entry_id", "container")
             }
-            assert kw.get("card_id") in (CARD_ID, "CARD_ID")
+            assert kw.get("entry_id") in (CARD_ID, "CARD_ID")
             assert kw.get("container") == "right"
             return
-    pytest.fail("未找到 register_floating_card 声明")
+    pytest.fail("未找到 card:floating 声明")
 
 
 class _FakeFacade:

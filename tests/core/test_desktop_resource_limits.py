@@ -150,8 +150,6 @@ def test_icon_cache_skips_registry_and_rechecks_file(tmp_path, monkeypatch):
 
 
 def test_file_tree_registration_defers_widgets_until_use(monkeypatch):
-    from drifox_zero import sdk
-
     root = Path(__file__).resolve().parents[2] / "plugins/file-tree/ui"
     name = "_test_deferred_file_tree"
     spec = importlib.util.spec_from_file_location(name, root / "__init__.py")
@@ -159,11 +157,12 @@ def test_file_tree_registration_defers_widgets_until_use(monkeypatch):
     plugin = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, name, plugin)
     spec.loader.exec_module(plugin)
-    registry = Mock()
-    monkeypatch.setattr(sdk, "caps_for", lambda *args, **kwargs: None)
-    plugin.register_ui(registry)
+    registry = Mock(return_value=[{"id": "workbench:page"}, {"id": "file:opener"}])
+    plugin.register_ui({"ui.slots": registry})
     assert f"{name}.cards" not in sys.modules and f"{name}.preview" not in sys.modules
-    create = registry.register_workbench_tab.call_args.kwargs["widget_class"]
+    entries = {call.kwargs["slot"]: call.kwargs for call in registry.call_args_list if call.args == ("register",)}
+    assert set(entries) == {"workbench:page", "file:opener"}
+    create = entries["workbench:page"]["widget_class"]
     card = Mock()
     monkeypatch.setitem(sys.modules, f"{name}.cards", SimpleNamespace(FileTreeCard=card))
     assert create(1, context=2) is card.return_value

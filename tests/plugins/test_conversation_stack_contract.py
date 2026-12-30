@@ -24,7 +24,7 @@ def test_real_conversation_core_satisfies_factory_signature():
 def test_plugin_stack_runtime_isolated_and_policy_preserved(monkeypatch):
     import pytest
     from plugins.conversation_engine.core.conversation.stack_factory import ConversationStackImpl
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.conversation.runtime_connection import RuntimeConnection
     from plugins.foundation.utils.config import Settings
 
     stack = ConversationStackImpl()
@@ -37,7 +37,7 @@ def test_plugin_stack_runtime_isolated_and_policy_preserved(monkeypatch):
     session = core.session_manager.create_new_session()
     executor = stack.create_executor(core, config)
     monkeypatch.setattr(Settings.get_instance().llm_agent_runtime, "value", "fox-runtime")
-    monkeypatch.setattr(OpenAIChatWorker, "start", lambda self: None)
+    monkeypatch.setattr(RuntimeConnection, "start", lambda self: None)
     try:
         assert executor.execute(messages=[{"role": "user", "content": "hi"}], llm_config={}, tools=[])
         worker = executor.get_current_worker()

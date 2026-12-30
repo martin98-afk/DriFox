@@ -16,6 +16,7 @@
   "api_version": 2,
   "license": "GPL-3.0-or-later",
   "capabilities": [
+    "ui.slots",
     "service.fox-runtime:receipts",
     "subagent.run",
     "ui.events",

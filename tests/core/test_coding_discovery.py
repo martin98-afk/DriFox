@@ -8,12 +8,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from tests.runtime_probe import dispatch_calls, drive, model_probe
 
 from plugins.conversation_engine.core.context.budget import resolve_context_budget
 from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 from plugins.foundation.infra.token_estimator import count_tools_tokens
 from plugins.tool_runtime.execution.tool_executor import ToolExecutor
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from drifox_zero import sdk
 from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
 from plugins.conversation_engine.session_events import TurnEvents
@@ -357,7 +358,7 @@ def test_readonly_search_hint_and_execution_agree(coding, tmp_path, monkeypatch)
     assert "[工具] write " not in coding.search("创建文件")
     assert "background_task" not in _hint(coding, "启动本地开发服务器", small)
     assert "lsp" in _hint(coding, "查找符号引用", small)
-    worker = OpenAIChatWorker(
+    worker = ModelExchange(
         [],
         [],
         {},
@@ -385,7 +386,7 @@ def _dispatch(worker, tool, args):
             "function": {"name": "tool_execute", "arguments": json.dumps(payload)},
         }
     }
-    rows = worker._execute_all_tools()
+    rows = dispatch_calls(worker)
     assert len(rows) == 1 and rows[0]["tool_call_id"] == "call-" + tool
     return rows[0]
 
@@ -403,7 +404,7 @@ def test_only_search_and_forward_exposed_real_red_green(coding, tmp_path, monkey
 
     tools = [coding.reg.get(n).schema for n in ("tool_search", "tool_execute")]
     approvals = []
-    worker = OpenAIChatWorker(
+    worker = ModelExchange(
         [],
         [],
         {},
@@ -466,7 +467,7 @@ def test_forwarded_local_png_reaches_visual_context(coding, tmp_path, monkeypatc
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     source = Path(__file__).resolve().parents[2] / "images" / "drifoxlogo.png"
     (tmp_path / "demo.png").write_bytes(source.read_bytes())
-    worker = OpenAIChatWorker(
+    worker = ModelExchange(
         [],
         [],
         {"模型名称": "gpt-4o", "声明_支持图像": True},
@@ -507,7 +508,7 @@ def test_small_ui_snapshot_reads_png_without_search(coding, tmp_path, monkeypatc
     seen = []
     errors = []
     approvals = []
-    worker = OpenAIChatWorker(
+    worker = model_probe(
         messages=session.get_context_messages(),
         session_messages=session.get_context_messages(),
         session_id=session.session_id,
@@ -533,8 +534,8 @@ def test_small_ui_snapshot_reads_png_without_search(coding, tmp_path, monkeypatc
     monkeypatch.setattr(worker, "_make_api_call", model)
     monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
     monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
-    worker.error_occurred.connect(errors.append)
-    worker.run()
+    worker._owner.error_occurred.connect(errors.append,mode='direct')
+    drive(worker)
     assert not errors
     assert "read" in [s["function"]["name"] for s in worker.tools]
     assert len(seen) == 2 and "capability-discovery" not in str(seen[0])

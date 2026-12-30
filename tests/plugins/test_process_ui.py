@@ -23,8 +23,8 @@ class Button(QPushButton):
     def click_proof(self):
         {effect}
 def register_ui(registry):
-    registry.register_window("test-remote", "example", Button)
-    registry.register_floating_card("test-remote", "side", Button, "right")
+    registry["ui.slots"]("register", slot="window", entry_id="example", widget_class=Button)
+    registry["ui.slots"]("register", slot="card:floating", entry_id="side", widget_class=Button, container="right")
 """
 
 
@@ -69,7 +69,7 @@ class Card(QWidget):
         button.clicked.connect(lambda: Path({str(marker)!r}).touch())
 
 def register_ui(registry):
-    registry.register_floating_card("test-remote", "side", Card)
+    registry["ui.slots"]("register", slot="card:floating", entry_id="side", widget_class=Card, container="right")
 """,
     )
     widget = None
@@ -193,7 +193,7 @@ class Input(QLineEdit):
     def wheelEvent(self, event):
         Path({str(receipt)!r}).write_bytes((self.text() + str(event.angleDelta().y())).encode())
 def register_ui(registry):
-    registry.register_window("remote-input", "input", Input)
+    registry["ui.slots"]("register", slot="window", entry_id="input", widget_class=Input)
 """,
     )
     widget = None
@@ -253,7 +253,7 @@ def render(ctx):
     assert set(ctx) == {{"is_dark"}}
     return str(ctx["is_dark"]) + str(os.getpid())
 def register_ui(registry):
-    registry.register_welcome_tab("{name}", "{name}", "tab", render)
+    registry["ui.slots"]("register", slot="welcome:tab", entry_id="{name}", label="tab", render_func=render)
 """,
     )
     assert not registry.load_plugin(name, tmp_path)
@@ -294,7 +294,7 @@ class Counter(QPushButton):
     def validate_live(self):
         return self.text() == '43'
 def register_ui(registry):
-    registry.register_floating_card('test-state', 'test-state', Counter)
+    registry["ui.slots"]("register", slot="card:floating", entry_id='test-state', widget_class=Counter)
 """
     write(entry, code)
     try:

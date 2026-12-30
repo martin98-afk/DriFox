@@ -17,6 +17,7 @@
         "ui": true
     },
     "capabilities": [
+        "ui.slots",
         "ui.events",
         "sync.register",
         "session.history.write",

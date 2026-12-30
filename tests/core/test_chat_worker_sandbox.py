@@ -62,7 +62,7 @@ def test_command_tool_network_escalates():
 def test_worker_denies_on_registry_failure(monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
     from plugins.tool_runtime.toolkit import registry as registry_mod
 
     def _boom():
@@ -71,16 +71,16 @@ def test_worker_denies_on_registry_failure(monkeypatch):
     monkeypatch.setattr(registry_mod.ToolRegistry, "get_instance", staticmethod(_boom))
     monkeypatch.setattr(SandboxConfig, "_instance", _cfg())
     worker = SimpleNamespace(tool_executor=SimpleNamespace(get_workdir=lambda: "."))
-    assert OpenAIChatWorker._sandbox_verdict(worker, "write", {"path": "x"}) == "deny"
+    assert ModelExchange._sandbox_verdict(worker, "write", {"path": "x"}) == "deny"
 
 
 # ── 删除垃圾箱钩子（_backup_delete_targets：只看垃圾桶开关，与沙箱/删除审批无关）──
 
 
 def _call_backup(tool_name, arguments):
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    return OpenAIChatWorker._backup_delete_targets(object(), arguments)
+    return ModelExchange._backup_delete_targets(object(), arguments)
 
 
 def _make_cfg(tmp_path, trash_enabled, sandbox=False, delete_approval=False):

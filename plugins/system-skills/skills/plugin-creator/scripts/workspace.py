@@ -83,10 +83,11 @@ def _create(dest: Path, keys: list[str], title: str, position: str, ui: str) -> 
             "version": "0.1.0",
             "api_version": 2,
             "components": dict.fromkeys(keys, True),
-            "capabilities": [],
+            "capabilities": ["ui.slots"] if "ui" in keys and ui not in _FULL_WINDOW else [],
         }
         if ui == "web-frontend":
             manifest["capabilities"] = [
+                "ui.slots",
                 "service.desktop-studio:layout",
                 "session.command",
                 "session.state",
@@ -135,7 +136,7 @@ def _check(dest: Path, ui: str, *, web=False) -> list[str]:
             for filename in ("index.html", "connection.js"):
                 if not (dest / "ui" / filename).is_file():
                     raise ValueError(f"Web 前端需要 ui/{filename}")
-        required = {"service.desktop-studio:layout", "session.command", "session.state", "session.events"}
+        required = {"ui.slots", "service.desktop-studio:layout", "session.command", "session.state", "session.events"}
         missing = required.difference(manifest["capabilities"])
         if missing:
             raise ValueError("独立对话前端清单缺少能力声明：" + "、".join(sorted(missing)))

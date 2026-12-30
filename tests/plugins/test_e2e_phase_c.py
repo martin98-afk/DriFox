@@ -120,9 +120,9 @@ def test_serializer_id_flow_e2e(fresh_adapter_registry, fresh_serializer_registr
     ad_reg.register(_DemoAdapter(), source="plugin:demo")
     ser_reg.register(_DemoSerializer(), source="plugin:demo")
 
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    worker = OpenAIChatWorker(
+    worker = ModelExchange(
         messages=[{"role": "user", "content": "hi"}],
         session_messages=[],
         llm_config={"API_URL": "https://api.openai.com/v1", "模型名称": "gpt-4o"},
@@ -132,7 +132,7 @@ def test_serializer_id_flow_e2e(fresh_adapter_registry, fresh_serializer_registr
     # 卸载 → 回退系统默认（openai serializer）
     ad_reg.unregister_source("plugin:demo")
     ser_reg.unregister_source("plugin:demo")
-    worker2 = OpenAIChatWorker(
+    worker2 = ModelExchange(
         messages=[{"role": "user", "content": "hi"}],
         session_messages=[],
         llm_config={"API_URL": "https://api.openai.com/v1", "模型名称": "gpt-4o"},
@@ -145,11 +145,11 @@ def test_serializer_id_flow_e2e(fresh_adapter_registry, fresh_serializer_registr
 
 def test_cold_start_worker_e2e(fresh_adapter_registry, fresh_serializer_registry, fresh_storage_registry):
     """不跑 warmup 直接构造 worker：单入口 + 家族解析均不抛异常（幂等加载防御）"""
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
     from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
-    # chat_worker：家族解析 + 单入口构建
-    worker = OpenAIChatWorker(
+    # model_exchange：家族解析 + 单入口构建
+    worker = ModelExchange(
         messages=[{"role": "user", "content": "hi"}],
         session_messages=[],
         llm_config={"API_URL": "https://api.openai.com/v1", "模型名称": "gpt-4o"},

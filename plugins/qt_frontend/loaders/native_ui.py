@@ -35,7 +35,7 @@ class ViewPort(QObject):
 
     def __init__(self, group, widget):
         super().__init__(widget)
-        self.group = group
+        self.__group = group
         self.view = ref(widget)
         self.supervisor = _Process(group)
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="view-worker")
@@ -94,7 +94,7 @@ class ViewPort(QObject):
                 raise result
             callback(result)
         except (Exception, SystemExit) as exc:
-            logger.exception("插件 {} 的业务调用或原生视图回调失败", self.group.plugin.name)
+            logger.exception("插件 {} 的业务调用或原生视图回调失败", self.__group.plugin.name)
             self._fail(type(exc).__name__)
         finally:
             self.active = None
@@ -126,9 +126,9 @@ class ViewPort(QObject):
         self.active = None
         if not sip.isdeleted(self.watch):
             self.watch.stop()
-        self.group.ports.discard(self)
+        self.__group.ports.discard(self)
         if self.error:
-            self.group.failure = self.error
+            self.__group.failure = self.error
         self.supervisor.close()
         self.executor.shutdown(wait=False, cancel_futures=True)
 
@@ -158,7 +158,7 @@ class NativeViews:
         self.plugin = SimpleNamespace(
             name=owner, path=path, manifest={"service_process": {"health_interval_ms": 2000, **config}}, runtime=runtime
         )
-        self.registry = registry
+        self.__registry = registry
         self.ports = set()
         self.failure = ""
         self.states = {}
@@ -177,9 +177,9 @@ class NativeViews:
         """按窗口、卡片保存最近一次已经显示的状态，绝不等待在途请求。"""
         from drifox_zero.loaders._service_worker import encode
 
-        for window_id, cards in self.registry._card_widget_instances.items():
+        for window_id, cards in self.__registry._card_widget_instances.items():
             for key, view in cards.items():
-                info = self.registry._floating_cards.get(key)
+                info = self.__registry._floating_cards.get(key)
                 if info is None or info.plugin_name != self.plugin.name or sip.isdeleted(view):
                     continue
                 if callable(dump := getattr(view, "dump_live", None)):
@@ -194,7 +194,7 @@ class NativeViews:
             raise RuntimeError("原生插件视图未接受状态")
 
     def _bind(self, name, key, widget_class):
-        tables = self.registry._floating_cards, self.registry._windows, self.registry._sidebar_items
+        tables = self.__registry._floating_cards, self.__registry._windows, self.__registry._sidebar_items
         if not isinstance(key, str) or not key or any(key in table for table in tables):
             raise ValueError("插件视图标识为空或已被占用")
         if name != self.plugin.name or not issubclass(widget_class, QWidget):
@@ -219,17 +219,6 @@ class NativeViews:
                     raise RuntimeError("业务绑定失败") from exc
 
         return NativeView
-
-    def register_floating_card(self, plugin_name, card_id, widget_class, container, title="", **kwargs):
-        self.registry.register_floating_card(
-            plugin_name, card_id, self._bind(plugin_name, card_id, widget_class), container, title, **kwargs
-        )
-        self.registry.register_sidebar_item(plugin_name, card_id, title or card_id, card_id=card_id)
-
-    def register_window(self, plugin_name, window_id, widget_class, *args, **kwargs):
-        self.registry.register_window(
-            plugin_name, window_id, self._bind(plugin_name, window_id, widget_class), *args, **kwargs
-        )
 
     def activate(self):
         self.closed = False

@@ -131,7 +131,7 @@ def loopback(
         (native / ".drifox-plugin").mkdir(parents=True)
         (native / "ui").mkdir()
         write(native / ".drifox-plugin/plugin.json", json.dumps(dict(
-            name="native-probe", version="1.0.0", components=dict(ui=True),
+            name="native-probe", version="1.0.0", components=dict(ui=True), capabilities=["ui.slots"],
             ui_worker={"actions": ["probe"], "timeout_ms": 1500},
         )))
         write(native / "ui/__init__.py", """from PyQt5.QtWidgets import QWidget
@@ -143,7 +143,7 @@ class Probe(QWidget):
         self.pid = os.getpid()
         port.submit("probe", "ready", self.received.append)
 def register_ui(registry):
-    registry.register_floating_card("native-probe", "native-probe", Probe, "bottom")
+    registry["ui.slots"]("register", slot="card:floating", entry_id="native-probe", widget_class=Probe, container="bottom")
 """)
         write(native / "ui/worker.py", """import os, time
 def probe(action):
@@ -427,12 +427,12 @@ def drive_stream(app, root):
     assert registry._entries["session.background", "ui"] is background
     assert registry.has("service.conversation_engine:stream_probe", "runtime")
     assert chat._is_streaming and chat._current_assistant_card is card and not (data / "delivered").exists()
-    business = root / "plugins" / engine / "core/workers/chat_worker.py"
-    live = sys.modules["plugins.conversation_engine.core.workers.chat_worker"]
+    business = root / "plugins" / engine / "core/conversation/runtime_connection.py"
+    live = sys.modules["plugins.conversation_engine.core.conversation.runtime_connection"]
     assert business in _sources
     business_body = business.read_text(encoding="utf-8")
     live.VERSION_PROOF = set()
-    marker = "    def _finish_turn_snapshot(self):"
+    marker = "    def _close(self, error=\"\"):"
     assert marker in business_body
     write(business, business_body.replace(marker, marker + "\n        VERSION_PROOF.add(self.session_id)"))
     yield from wait(lambda: reload_status(engine).get("generation", 0) > receipt["generation"], "business changed")

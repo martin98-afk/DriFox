@@ -238,7 +238,7 @@ class Studio(QObject):
     def stage(self, token, previous, steps, *, widgets=None, health=None):
         """宿主内部试载；不向插件开放一个可遗漏提交/回滚的半成品事务。"""
         self._check_thread()
-        if token is None or token is not self.registry.__dict__.get("_atomic_layout_token"):
+        if not self.registry.accepts_layout_token(token):
             raise PermissionError("仅允许 UI 试载入口准备事务布局")
         restore = None
         layer = self._leases.get(previous)
@@ -360,7 +360,7 @@ def register_ui(registry):
     pool = pool_for(surface="ui")
     _controller = Studio(registry, pool)
     hook = SimpleNamespace(suspend=_controller.suspend, fault=_controller.fault)
-    registry.register_ui_module("desktop_customization", lambda: hook, plugin_name=NAME)
+    registry["ui.slots"]("register", slot="module", entry_id="desktop_customization", factory=lambda: hook)
     registry.publish_service(SERVICE, pool, _controller, methods=("submit",))
 
 

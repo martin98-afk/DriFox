@@ -88,7 +88,7 @@ def test_packaged_watch_root_and_read_only_guard_use_real_path(tmp_path, monkeyp
 def test_simple_windows_are_identified_without_import(tmp_path):
     entry = tmp_path / "ui/__init__.py"
     entry.parent.mkdir()
-    source = 'raise RuntimeError()\ndef register_ui(r):\n    r.register_window("x","view",Window,title="Hello")\n'
+    source = 'raise RuntimeError()\ndef register_ui(r):\n    r["ui.slots"]("register",slot="window",entry_id="view",widget_class=Window,title="Hello")\n'
     write(entry, source)
     assert _standalone_ui(tmp_path, "x") == {"windows": [{"id": "view", "title": "Hello"}]}
     write(entry, source + '    r.register_message_factory("x","view",factory)\n')

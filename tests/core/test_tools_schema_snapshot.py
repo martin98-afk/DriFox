@@ -134,14 +134,14 @@ def test_plugin_tool_changes_never_rotate_snapshot(monkeypatch):
 
 
 def test_presend_worker_uses_tools_provider():
-    """发送路径：_PreSendWorker 优先走注入的快照提供方，跳过自身聚合"""
+    """发送路径：InputPreparation 优先走注入的快照提供方，跳过自身聚合"""
     from unittest.mock import MagicMock
 
-    from plugins.conversation_engine.core.engines.ui.engine import _PreSendWorker
+    from plugins.conversation_engine.core.engines.ui.engine import InputPreparation
 
     session = MagicMock(session_id="s1")
     calls = []
-    worker = _PreSendWorker(
+    worker = InputPreparation(
         hook_mgr=None, session=session, user_text="hi", content_to_store="hi",
         user_prompt_ctx=None, pre_user_ctx=None, post_user_ctx=None, llm_config={},
         adapter=MagicMock(), current_agent="build", window_workdir=".", agent_manager=MagicMock(),

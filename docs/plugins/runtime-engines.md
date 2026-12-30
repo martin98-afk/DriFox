@@ -5,68 +5,65 @@
 
 ## 切换主 Agent 运行时
 
-- 全局从「设置 → 通用 → 消息与输入 → 主智能体运行时」选择。配置项是 `LLM.AgentRuntime`，初始值为 `fox-runtime`。已有设置会保留，包括显式选定的 `builtin`。
-- 单个会话从底部模型选择器打开「模型参数 → 当前会话 → 主智能体运行时」，选「跟随全局」、DriFox 内置或 Fox Runtime。会话覆盖保存在 `metadata.agent_runtime`，跟随全局时删除此键。临时对话仍不落库。
-- 主对话在创建工作线程时绑定一次选择。切换、卸载或热更新对下一次发送生效。已选插件不可用时，本轮使用内置并保留原选择。执行中出错按原有错误路径保存部分回复，禁止回退重跑。
+- 全局从「设置 → 通用 → 消息与输入 → 主智能体运行时」选择。配置项是 `LLM.AgentRuntime`，初始值为 `fox-runtime`。旧配置中的 `builtin` 兼容解析为 Fox，不再加载内置驱动。
+- 单个会话从底部模型选择器打开「模型参数 → 当前会话 → 主智能体运行时」，选「跟随全局」、Fox Runtime 或当前已注册的运行时插件。会话覆盖保存在 `metadata.agent_runtime`，跟随全局时删除此键。临时对话仍不落库。
+- 主对话在准备输入时绑定一次选择。切换、卸载或热更新对下一次发送生效。已选插件不可用时，本轮临时使用 Fox 并保留原选择。没有可用驱动时报告错误并结束该轮。执行中出错按原有错误路径保存部分回复，禁止回退重跑。
 - 桌面和 CLI 主对话共用选择逻辑。团队成员按自己的会话选择运行时。原生子代理按所属会话在任务启动时绑定驱动，保留子代理的轮数策略。外部执行器继续使用其自有循环。
 
 前台和后台交接时，目标会话只继承源会话显式设置的运行时。源会话跟随全局时，目标会话也跟随全局。交接文本不能指定运行时或传递审批。
 
-插件通过 `engine.session` 和 `engine.session.resume` 创建的工作线程按调用参数 `agent_runtime`、会话元数据、全局配置依次选择驱动。工具列表、超时、权限和 Hook 仍由调用方设置。独立任务使用本轮内存审计，不向其他插件广播运行数据，不读写主对话学习库，也不会触发 Fox 的额外预读和纠正请求。
+插件通过 `engine.session` 和 `engine.session.resume` 创建的会话按调用参数 `agent_runtime`、会话元数据、全局配置依次选择驱动。工具列表、超时、权限和 Hook 仍由调用方设置。独立任务使用本轮内存审计，不向其他插件广播运行数据，不读写主对话学习库，也不会触发 Fox 的额外预读和纠正请求。
 
-通过 `engine.stack` 自建执行栈的插件，可以用 `stack.create_config(permission_strategy="auto_deny", hook_policy_id="none")` 创建同样隔离的配置。传入 `agent_runtime="builtin"` 可指定内置驱动。传入无效权限策略会报错，省略整个执行器配置时默认拒绝工具。可用 `stack.filter_tools(tools, permission_strategy="auto_allow")` 过滤非交互任务不支持的工具。原有自定义配置保留原选择。
+通过 `engine.stack` 自建执行栈的插件，可以用 `stack.create_config(permission_strategy="auto_deny", hook_policy_id="none")` 创建同样隔离的配置。传入 `agent_runtime="fox-runtime"` 可指定 Fox。传入无效权限策略会报错，省略整个执行器配置时默认拒绝工具。可用 `stack.filter_tools(tools, permission_strategy="auto_allow")` 过滤非交互任务不支持的工具。原有自定义配置保留原选择。
 
-### 注册主循环
+### 注册会话运行时
 
-在 `.drifox-plugin/plugin.json` 中声明 `"components": {"agent_runtimes": true}`。
-在 `agent_runtimes/driver.py` 中注册无状态实例。实例可能同时服务多个会话，每轮状态必须留在 `run` 内。
+在清单中声明 `"components": {"agent_runtimes": true}`，在 `agent_runtimes/driver.py` 注册提供者。提供者可以同时服务多个会话，每次发送创建独立的执行实例。公开契约见 `drifox_zero.sdk` 的 `SessionRuntimeProvider`、`RuntimeSession` 和 `RuntimeServices`。
 
 ```python
-from drifox_zero.sdk import AgentTurn
-
-
 class Example:
     id = "example"
     label = "示例运行时"
+    native_tools = ()
 
-    def run(self, turn: AgentTurn) -> None:
-        while not turn.cancelled:
-            step = turn.infer()
-            if step is None:
-                return
-            if step.kind == "tools" and not turn.execute_tools():
-                return
-            if step.kind == "answer" and not turn.finish():
-                return
-            # retry 表示待补参数或重试，直接进入下一次推理。
+    def create_session(self, config, services):
+        from .session import Session
+
+        return Session(config, services)
 
 
 def register(registry):
     registry.register(Example())
 ```
 
-`builtin` 是保留标识。公开类型 `AgentRuntime`、`AgentTurn` 和 `AgentStep` 均由
-`drifox_zero.sdk` 导出。每轮只能在原工作线程同步驱动。每次推理只允许提交一次对应的工具批次或回复。
-`AgentStep` 提供调用 ID、名称、数字用量和上下文计数。原始工具参数、权限决策、发送协议、
-消息历史及流式回调都留在宿主。工具和回复操作返回真表示有后续步骤，包含 Stop 钩子与排队消息。
-宿主沿用原有轮数、寿命限制和取消策略。
+实现 `Session.start()`、`interrupt()` 和 `dispose()`。启动必须迅速返回，插件管理线程、进程或异步任务，负责模型请求顺序、工具批次、重试、Hook 和停止。中断时终止正在执行的操作，释放时清理资源。结束时在 finally 调用一次 `services.close(error)`，成功传空串。执行开始后不切换内核重跑。
 
-[Fox 插件](../../plugins/fox-runtime/agent_runtimes/fox.py) 使用本地 `fox-runtime` 包。
-从源码更新时用项目的 `uv sync` 同步依赖。每回合由 `AgentEngine.run` 驱动，借助 `BoundTurnPort`
-提交一次宿主操作后再取下一步。对话历史仍由 DriFox 会话库存储。发送投影和工具执行都由宿主完成，Fox 通过运行时观察器给出选择。
+- 配置包含 `session_id`、`turn_id`、`cwd`、`messages`、`tools`、`native`、`temporary` 和会话私有的 `state`。工具定义采用函数名、描述和参数 schema。延迟工具名由主会话的 `deferred` 提供。只可使用本次授权的工具，不能缓存跨轮次的 services。
+- 运行时可以使用自己的模型服务，也可以调用 `services.complete(messages, tools)` 获得单次推理结果。返回 retry 时由插件决定是否继续。需要 SDK 直连时使用 `with services.model() as endpoint` 获取临时模型端点，不记录或跨轮复用凭据。
+- 通过 `services.emit(event)` 上报 thinking、reasoning、delta、assistant 和 result。流式文本放在 text 中。assistant 的 calls 按顺序提供 id、name、arguments，每次调用必须配对一个带 id、ok 和 text 的 result，拒绝或失败也要配对。宿主负责历史、投影、事件分发和审批归属。CLI、Qt 和 Web 共用全局会话，按会话 ID 订阅并回应提问与审批。
+- 插件可实现 `prepare_input(prepare)`，安排调用 `prepare(("UserPromptSubmit", "PreUserMessage", "PostUserMessage"))`。在推理前后通过 `services.hook` 调度 PreAssistantMessage 和 PostAssistantMessage。调用工具前先报 assistant，再调用 `services.hook("PreToolUse", {"id": cid})`，尊重 blocked 和 target。只有 native 集合中的目标可以经 `services.authorize(cid, name, args)` 取得一次许可后由插件执行。其余调用通过 `services.invoke(cid, name, args)` 转给 Python、MCP 等工具提供者。执行后调用 PostToolUse，按返回内容回传结果。原生执行需要遵守沙箱、角色和工作目录限制。第三方同名工具沿用其注册实现。
+- 通过 `services.cancelled()` 检查取消，`services.pending()` 领取会话排队消息与 Hook 输出。完成或取消时由运行时触发 Stop，运行时限制续轮次数。审批、提问、取消和新输入均按会话隔离。
+
+[Fox 插件](../../plugins/fox-runtime/agent_runtimes/fox.py) 使用本地 fox-runtime 包的 AgentEngine、HookRegistry 和 create_coding_tools。源码环境用 `uv sync` 同步依赖。可通过[独立回放插件](../../benchmarks/harness/reference_driver.py)对照最小实现。联调至少覆盖交错的两个会话、流式输出、工具失败、审批拒绝、停止与释放。
+
+### 模型服务与供应商适配
+
+运行时选择和模型选择可以分别绑定。前端提交会话选择并展示统一事件，供应商的鉴权、协议、请求序列化和流式解析由模型服务实现。使用 DriFox 模型服务时，单次推理依次使用模型适配器、序列化器、传输和流式解析器。更换供应商无需改动前端或工具注册。
+
+Pi 插件用自己的 SDK 处理推理。当前本地模型端点只转发选定模型的 OpenAI 兼容 Chat Completions 和 Responses 请求，要求 Bearer 认证。它限制请求路径、模型和轮次，不能自动转换其他供应商的专有协议。其他插件也可以接入自有模型提供者，统一返回会话事件。
 
 ### 团队和原生子代理
 
 模板组队和工具组队都继承发起会话的显式选择。后续加人优先读队长的会话选择。未指定时仍跟随全局，成员可以在自己的会话中单独切换。团队开启新任务时保留各成员的选择。成员身份、队长审批、沙箱、工作目录校验与消息路由继续使用 DriFox 的既有机制。
 
-原生子代理在宿主的工作线程上调用运行时可选的 `delegate(session_id, task_id, role, allowed)` 和 `run_child(turn, grant)`。Fox 为每个子任务运行独立的 `AgentEngine.run`，主任务的许可无法沿用。模型调用、暂停与取消、消息检查点、追问、工具执行与最终回传仍经原端口。子任务仅在内存留存本轮观察数据，不占用主会话的持久化记录和策略样本。第三方自建执行器未实现这些端口时继续自行执行。
+子任务使用同一 create_session 契约，配置增加 role 和可选的 grant。宿主按角色筛选工具并保存检查点。提供者可以实现 delegate(session_id, task_id, role, allowed) 创建委派授权，主任务许可不能沿用。Fox 为子任务创建独立引擎。子任务工具通过受委派的调用端口执行。
 
 ### Fox Runtime 的四项能力
 
-选中 Fox 后四项同时启用。插件在第一次推理之前用 `AgentTurn.bind_audit` 绑定本轮观察器。
-宿主负责消息显示、工具注册、沙箱判定、队长审核和授权范围。进入交互审批后，主对话的工作线程使用 Fox Runtime 的 `ApprovalBroker` 等待一次决定。内置和 Fox 对话循环共用这个机制，内置运行时不写 Fox 审计库。
+选中 Fox 后四项同时启用。Fox 会话在第一次推理之前创建本轮观察器。
+宿主负责消息显示、工具注册、沙箱判定、队长审核和授权范围。进入交互审批后，会话连接使用 Fox Runtime 的 `ApprovalBroker` 等待一次决定。不同运行时沿用同一审批机制，审核超时和人工回退由对话服务协调。其它驱动不写 Fox 专属审计库。
 
-每个工作线程单独持有 broker。先注册调用再通知前端，避免快速回复丢失。前端经会话层核实归属、轮次和调用编号，批准、拒绝与取消只有第一个有效。提前停止或子工具超时时撤销挂起请求，拒绝原因只随本次结果返回。原始参数留在宿主内存，不进入审计服务。提问继续使用独立的问答通道，前端可以通过 [session.interaction](capabilities.md) 统一读取并回应两类请求。
+每个会话连接单独持有 broker。先注册调用再通知前端，避免快速回复丢失。前端经会话层核实归属、轮次和调用编号，批准、拒绝与取消只有第一个有效。提前停止或子工具超时时撤销挂起请求，拒绝原因只随本次结果返回。原始参数留在宿主内存，不进入审计服务。提问继续使用独立的问答通道，前端可以通过 [session.interaction](capabilities.md) 统一读取并回应两类请求。
 
 | 能力 | 可检查的记录和执行规则 |
 | --- | --- |
@@ -96,7 +93,7 @@ def register(registry):
 
 ### Fox 可选服务与 Hook
 
-从 0.4.0 起，Fox 通过能力池发布下列服务。消费方在自己的清单里逐个声明用到的 ID，前缀统一为 `service.fox-runtime:`。服务可用与当前会话是否选用 Fox 是两件事。读到的是这个会话最近一轮 Fox 的记录，切回内置不会生成新记录。缺少授权、未加载、临时对话、尚未运行或没有匹配任务时，消费方保留原功能。
+从 0.4.0 起，Fox 通过能力池发布下列服务。消费方在自己的清单里逐个声明用到的 ID，前缀统一为 `service.fox-runtime:`。服务可用与当前会话是否选用 Fox 是两件事。读到的是这个会话最近一轮 Fox 的记录，切至其他运行时不会生成新的 Fox 记录。缺少授权、未加载、临时对话、尚未运行或没有匹配任务时，消费方保留原功能。
 
 | 名称 | 用途 |
 | --- | --- |
@@ -147,7 +144,7 @@ DRIFOX_COMMUNITY_SOURCE=/path/to/DriFoxPlugins QT_QPA_PLATFORM=offscreen \
 
 ### 选中 Fox 后自动启用的六项策略
 
-Fox 0.5.0 沿用宿主的会话、模型、审批、工具卡和历史消息。以下行为只在选择了 Fox 的会话内生效。切换回内置后，新回合不读取或写入 Fox 的学习记录。
+Fox 0.5.0 沿用宿主的会话、模型、审批、工具卡和历史消息。以下行为只在选择了 Fox 的会话内生效。切换至其他运行时后，新回合不读取或写入 Fox 的学习记录。
 
 | 方向 | 何时生效 | 边界 |
 | --- | --- | --- |

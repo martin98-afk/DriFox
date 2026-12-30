@@ -151,14 +151,14 @@ def register_ui(registry) -> None:
     service.bind_page_factory(lambda parent=None, context=None: _BoundHistoryPage(parent, context))
 
     try:
-        registry.register_floating_card(
-            plugin_name=_PLUGIN_NAME,
-            card_id="history-manager",
+        registry["ui.slots"](
+            "register",
+            slot="card:floating",
+            entry_id="history-manager",
             widget_class=_BoundHistoryPage,
             container="left",
             title="历史会话",
-            default_visible=True,  # 左侧停靠区常驻显示
-            # 侧栏列表区已由历史页常驻承载，插件行不再重复显示「历史会话」入口
+            default_visible=True,
             metadata={"hide_sidebar": True},
         )
         logger.info("[history-manager] 已注册左侧浮动卡: history-manager（历史会话）")

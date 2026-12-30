@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from plugins.tool_runtime.runtime import capability_hint
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from drifox_zero import sdk
 from plugins.conversation_engine.session_events import TurnEvents
 from plugins.foundation.utils.config import Settings
@@ -92,7 +92,7 @@ def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
     session, prepared, tools, fallback = _prepare(lab, task, "after")
     assert not any(name in str(tools) for name in names)
     Settings.get_instance().tool_selection = SimpleNamespace(value="auto")
-    worker = OpenAIChatWorker(
+    worker = ModelExchange(
         messages=prepared,
         session_messages=session.get_context_messages(),
         session_id=session.session_id,

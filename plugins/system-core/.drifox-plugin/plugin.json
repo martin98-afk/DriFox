@@ -28,6 +28,7 @@
     "terminal_tools": ["process.start", "workdir.read"]
   },
   "capabilities": [
+    "ui.slots",
     "file.history",
     "lsp.query",
     "process.start",

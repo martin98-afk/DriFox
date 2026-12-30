@@ -17,7 +17,7 @@
 1. build_openai_client 空 key → 构造 client 不崩，且注入剥离 Auth 头的 transport
 2. build_openai_client 有 key → 不注入剥离 transport（正常带 key 请求）
 3. _StripAuthTransport 实际剥掉 authorization 头（行为级）
-4. OpenAIChatWorker._get_http_client 空 key 不崩（走 build_openai_client）
+4. ModelExchange._get_http_client 空 key 不崩（走 build_openai_client）
 5. _build_api_request_kwargs 空 key 正常组装
 6. main_widget 新拦截语义：仅"完全无模型配置"才拦截（纯函数模拟，UI 层无轻量 seam）
 """
@@ -42,9 +42,9 @@ def _get_app():
 
 
 def _make_worker(llm_config):
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    return OpenAIChatWorker(
+    return ModelExchange(
         messages=[],
         session_messages=[],
         llm_config=llm_config,
@@ -118,7 +118,7 @@ def test_strip_auth_transport_removes_authorization_header():
 
 
 def test_chat_worker_empty_key_client_ok():
-    """OpenAIChatWorker._get_http_client 空 key 不崩，走免 key 剥头 client"""
+    """ModelExchange._get_http_client 空 key 不崩，走免 key 剥头 client"""
     _get_app()
     worker = _make_worker(
         {

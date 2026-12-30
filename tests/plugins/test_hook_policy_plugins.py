@@ -152,9 +152,9 @@ def test_registry_activates_by_scope():
 
 
 def _make_worker(hook_policy_id=None, hook_policy=None):
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    return OpenAIChatWorker(
+    return ModelExchange(
         messages=[{"role": "user", "content": "hi"}],
         session_messages=[],
         llm_config={},

@@ -257,7 +257,7 @@ def test_idle_retry_respects_explicit_stop_until_next_send(monkeypatch, reason):
     from unittest.mock import Mock
 
     from plugins.conversation_engine.contracts.loop_policy import LoopDecision
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
     from plugins.foundation.infra.dispatch import Worker
 
     b, sess, q = _mk_backend()
@@ -267,7 +267,7 @@ def test_idle_retry_respects_explicit_stop_until_next_send(monkeypatch, reason):
     assert deliver()
     foreign = {"_delivery_id": "e2", "_delivery_session_id": "s2", "_subagent_mail": {"kind": "report"}}
     q.put(dict(foreign))
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     Worker.__init__(worker)
     worker.tool_executor = SimpleNamespace(_backend=b)
     worker.session_id = "s1"

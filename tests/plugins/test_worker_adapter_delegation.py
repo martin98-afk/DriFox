@@ -5,7 +5,7 @@ import pytest
 
 
 def test_plugin_adapter_overrides_worker_detection(monkeypatch):
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
     from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
     from plugins.conversation_engine.contracts.model_adapter import ModelAdapter, ProtocolFlags
     from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
@@ -35,7 +35,7 @@ def test_plugin_adapter_overrides_worker_detection(monkeypatch):
 
 def test_worker_defaults_to_builtin(monkeypatch):
     """无插件覆盖时走系统插件 openai adapter，判定与旧逻辑一致"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
     from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
 
     warmup_runtime_components()

@@ -60,6 +60,10 @@ def test_review_button_dispatches_once_to_own_session(qtbot, rows, tmp_path, mon
     assert panel.files.itemAtPosition(3, 0) is not None
     panel.more.click()
     assert panel.files.itemAtPosition(2, 0) and panel.files.itemAtPosition(3, 0) is None
+    # 后台回调会校验当前窗口。独立面板测试显式绑定到自己的宿主。
+    active = QWidget(host)
+    active.get_current_window = lambda: host
+    monkeypatch.setattr(panel_module.TabManagerWindow, "get_instance", lambda: active)
     viewer = Mock()
     monkeypatch.setattr("plugins.qt_frontend.widgets.ui_helpers.show_diff_viewer", viewer)
     panel.diff.click()
@@ -91,7 +95,9 @@ def test_plugin_events_coalesce_and_unload(qtbot, rows, monkeypatch, tmp_path):
     monkeypatch.setattr(UIPluginRegistry, "get_instance", lambda: registry)
     bus = UIEventBus()
     monkeypatch.setattr(UIEventBus, "get_instance", lambda: bus)
-    ui.register_ui(registry)
+    from plugins.qt_frontend.capabilities.ui_entry import UIEntry
+
+    ui.register_ui(UIEntry(registry, "system-file-changes"))
     host = QWidget()
     qtbot.addWidget(host)
     host._get_current_workdir = lambda: tmp_path
@@ -225,6 +231,10 @@ def test_row_click_opens_single_file_diff(qtbot, rows, tmp_path, monkeypatch):
     host._current_session_id_for_extras = lambda: "s"
     panel = ui.FileChangesPanel(host)
     panel.set_changes(rows, host, "s")
+    # 后台回调会校验当前窗口。独立面板测试显式绑定到自己的宿主。
+    active = QWidget(host)
+    active.get_current_window = lambda: host
+    monkeypatch.setattr(panel_module.TabManagerWindow, "get_instance", lambda: active)
     viewer = Mock()
     monkeypatch.setattr("plugins.qt_frontend.widgets.ui_helpers.show_diff_viewer", viewer)
 

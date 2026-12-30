@@ -25,21 +25,14 @@ PARAM_SCHEMA = constants.PARAM_SCHEMA
 PROVIDER_MANAGED_KEYS = constants.PROVIDER_MANAGED_KEYS
 QUOTA_EXCLUDE_KEYS = constants.provider_quota_exclude_keys
 from ..context.budget import check_request_budget
-from ..conversation.message_content import extract_reasoning_delta
 from ..conversation.subagent_quote import visible_reply
 from ...dependencies import startup_probe
 from ..modelmeta.model_capabilities import (
     ABSOLUTE_FALLBACK_CEILING,
     get_caps_max_output_tokens,
-    normalize_reasoning_effort,
-    resolve_context_limit,
-    resolve_max_output_tokens,
-    resolve_model_capabilities,
 )
 from ..modelmeta.provider_profile import get_provider_profile, resolve_extra_headers
-from ..modelmeta.selection import ContextWindow
 from ...dependencies import tool_call_parser
-from ...contracts.loop_policy import LoopDecision, LoopState
 from ...contracts.request_control import MAX_SENDS, RequestControl
 from ...dependencies import tools_results
 
@@ -153,10 +146,12 @@ def _process_token() -> str:
     return f"{os.getpid()}@{started:.3f}"
 
 
-class SubAgentExecutor(dispatch.Worker):
+class SubAgentExecutor:
     """子智能体执行器 - 独立线程运行子智能体任务"""
 
     process_id = _process_token()  # 同一进程的窗口和插件重载共用恢复标识
+    started = dispatch.Event()
+    finished = dispatch.Event()
     finished_with_result = dispatch.Event()  # task_id, result
     error_occurred = dispatch.Event()  # task_id, error
     progress_updated = dispatch.Event()  # task_id, message
@@ -190,7 +185,8 @@ class SubAgentExecutor(dispatch.Worker):
             str
         ] = None,  # 子智能体域 hook 策略插件 id（plugins/system-hook-policies/hook_policies/）
     ):
-        super().__init__()
+        self._supervision = None
+        self._interrupted = threading.Event()
         self.task_id = task_id
         self.agent_name = agent_name
         self.display_name = agent_name
@@ -524,6 +520,45 @@ class SubAgentExecutor(dispatch.Worker):
             "total_tokens": self._peak_total_tokens,
         }
 
+    def start(self):
+        """任务池只负责父子消息和检查点。每个子任务通过插件创建自己的运行时会话。"""
+        from types import SimpleNamespace
+
+        if self._supervision is not None:
+            return
+        self._supervision = threading.Event()
+        try:
+            dispatch.tasks.start(SimpleNamespace(run=self._supervise))
+        except BaseException:
+            self._supervision = None
+            raise
+
+    def _supervise(self):
+        try:
+            self.started.emit()
+            self.run()
+        finally:
+            self._supervision.set()
+            self.finished.emit()
+
+    def wait(self, timeout_ms=None):
+        return self._supervision is None or self._supervision.wait(None if timeout_ms is None else timeout_ms / 1000)
+
+    def isRunning(self):
+        return self._supervision is not None and not self._supervision.is_set()
+
+    def isFinished(self):
+        return self._supervision is not None and self._supervision.is_set()
+
+    def isInterruptionRequested(self):
+        return self._interrupted.is_set()
+
+    def requestInterruption(self):
+        self._interrupted.set()
+        self.cancel("Task interrupted")
+
+    quit = requestInterruption
+
     def run(self):
         import time
 
@@ -798,212 +833,9 @@ class SubAgentExecutor(dispatch.Worker):
         return pending
 
     def _execute_agent_loop(self, messages: List[Dict], tools: List[Dict], llm_config: Dict) -> str:
-        """执行子智能体对话循环"""
-        current_messages = messages.copy()
-        # [方案 A] 继承历史的 image_ref 块携带真实落盘 session_id（revive 后丢失），
-        # 在首次 serialize 前收集作为 revoke 的候选目录
-        self._vision_session_ids = self._collect_vision_session_ids(current_messages)
-        # [B1] loop 基线：一次性全量建缓存（此后写点增量 append；写点挂钩
-        # 依赖 cache 已建，首轮 _make_api_call 即命中，后续轮免全量 serialize）。
-        store = getattr(self, "thread_store", None)
-        if store is not None:
-            store.checkpoint(self.task_id, current_messages)
-        self._set_api_messages_cache(self._serialize_for_api(current_messages).messages)
-        response_content = ""
-        iteration_count = 0
-        # 工具「本轮收尾」请求（ToolResult.end_turn），每次任务重置
-        self._end_turn_requested = False
-        # LoopPolicy：轮数上限（per-agent steps 优先，激活策略兜底，默认 30）
-        round_limit = self._resolve_round_limit()
-        window = ContextWindow(llm_config)
+        from .runtime_child import run_child
 
-        from ...contracts.agent_runtime import AgentStep, AgentTurn
-        from ...registries.agent_runtime_registry import resolve_runtime
-        from . import runtime_audit
-
-        tool_calls = []
-
-        def infer():
-            nonlocal response_content, iteration_count, llm_config, tool_calls
-            if not self._wait_if_paused():
-                response_content = ""
-                return None
-            if store is not None:
-                pending = self._consume_thread_input(current_messages)
-                if pending:
-                    self._append_to_api_cache(pending)
-
-            llm_config = window.refresh(llm_config)
-            self.llm_config = llm_config
-            # 每次迭代开始前刷新活跃时间（即将调 API，算作活跃）
-            self._last_activity_time = time.time()
-
-            # LoopPolicy：轮数上限判定 + 策略门控（默认 subagent 策略到限即停，
-            # 插件策略可改判 CONTINUE 放行进入正常轮次）
-            iteration_count += 1
-            if round_limit is not None and iteration_count > round_limit:
-                _lp_state = LoopState(round_count=iteration_count)
-                if self._loop_policy().should_continue(_lp_state) is not LoopDecision.CONTINUE:
-                    self._add_log("progress", f"已达到最大迭代次数 ({round_limit})，强制结束并总结")
-                    final_summary_prompt = self._final_summary_prompt()
-                    current_messages.append({"role": "user", "content": final_summary_prompt})
-                    self._append_to_api_cache([current_messages[-1]])
-                    # 强制续命前也触发 PreAssistantMessage（与正常轮次一致）
-                    self._trigger_hook_sync("PreAssistantMessage", current_messages)
-                    response_content, _, _ = self._make_api_call(current_messages, None, llm_config)
-                    # [方案 A] 强制总结轮收尾：迭代间回收 data URI，下轮 serialize 幂等读回
-                    self._revoke_vision_after_send(current_messages)
-                    if store is not None:
-                        store.checkpoint(self.task_id, [*current_messages, {"role": "assistant", "content": response_content}])
-                    response_content = self._filter_thinking_content(response_content)
-                    return AgentStep("answer")
-
-            # ====== PreAssistantMessage hook：每次 API 调用前触发 ======
-            # 同步触发，hook 输出追加到 current_messages，让 LLM 在下一轮请求中看到
-            self._trigger_hook_sync("PreAssistantMessage", current_messages)
-
-            response_content, tool_calls, reasoning_content = self._make_api_call(current_messages, tools, llm_config)
-            # [方案 A] 每轮发送收尾：回收 data URI（迭代间不驻留），下轮 revive 幂等读回
-            self._revoke_vision_after_send(current_messages)
-            current_reasoning = reasoning_content
-
-            # ====== PostAssistantMessage hook：assistant 响应后触发 ======
-            # 注入 response_content（_make_api_call 拿到的纯文本）作为上下文，
-            # 让 hook 能基于最近一次回复做检查（如敏感词、协议格式等）
-            self._trigger_hook_sync(
-                "PostAssistantMessage",
-                current_messages,
-                extra_context={"assistant_response": response_content or ""},
-            )
-
-            # 记录大模型生成内容（thinking + ai_response），排除工具调用结果
-            if current_reasoning:
-                self._add_log("thinking", current_reasoning)
-                # 实时推送到 UI（浮动卡片可即时显示思考内容）
-                self.thinking_received.emit(self.task_id, current_reasoning)
-            if response_content:
-                self._add_log("ai_response", response_content)
-
-            if self._is_cancelled:
-                response_content = ""
-                return None
-
-            # 没有工具调用，直接返回结果（提前有结果了）
-            if not tool_calls:
-                if store is not None:
-                    reply = {"role": "assistant", "content": response_content}
-                    if current_reasoning:
-                        reply["reasoning_content"] = current_reasoning
-                    store.checkpoint(self.task_id, [*current_messages, reply])
-                # 思考已单独记入本轮日志和检查点。收件箱、任务摘要和父模型只接收正文。
-                return AgentStep("answer")
-
-            # DeepSeek V4 thinking mode: 需要传递 reasoning_content
-            assistant_msg = {
-                "role": "assistant",
-                "content": response_content,
-                "tool_calls": tool_calls,
-            }
-            if current_reasoning:
-                assistant_msg["reasoning_content"] = current_reasoning
-            elif self._requires_reasoning_content(llm_config):
-                # 上游要求 thinking mode 下 tool_calls assistant 必须带 reasoning_content 字段（可为空串）
-                assistant_msg["reasoning_content"] = ""
-            current_messages.append(assistant_msg)
-            self._append_to_api_cache([assistant_msg])
-
-            calls = tuple((tc.get("id", ""), (tc.get("function") or {}).get("name", "")) for tc in tool_calls)
-            return AgentStep("tools", calls)
-
-        def execute_tools():
-            nonlocal response_content
-            tool_results, hook_messages = self._execute_tools(tool_calls)
-
-            if tool_results is None:
-                while self._pending_answer is None and not self._is_cancelled:
-                    time.sleep(0.1)
-
-                if self._is_cancelled:
-                    response_content = ""
-                    return False
-
-                tool_results = [{
-                    "role": "tool",
-                    "tool_call_id": self._question_pending["tool_call_id"],
-                    "content": self._pending_answer,
-                }]
-                self._pending_answer = None
-
-            if tool_results:
-                from ..context.pipeline import ContextPipeline
-
-                if turn.audit:
-                    for row in tool_results:
-                        runtime_audit.result(
-                            turn.audit,
-                            row.get("tool_call_id", ""),
-                            row.get("name", ""),
-                            row.get("success", False),
-                            row.get("content", ""),
-                        )
-
-                try:
-                    tool_results = ContextPipeline().ingest_tool_results(
-                        tool_results, llm_config, session_id=f"subagent-{self.task_id}"
-                    )
-                except Exception:
-                    logger.exception("[SubAgent] 工具结果入库失败，保留原结果")
-
-            # 先 extend tool_results（纯 role="tool" 消息，紧跟在 assistant(tool_calls) 之后），
-            # 再 extend hook_messages（role="user" 消息，避免插入 tool_calls 和 tool 之间导致 2013 错误）
-            current_messages.extend(tool_results)
-            current_messages.extend(hook_messages)
-            if store is not None:
-                store.checkpoint(self.task_id, current_messages)
-            if tool_results:
-                self._append_to_api_cache(tool_results)
-            if hook_messages:
-                self._append_to_api_cache(hook_messages)
-
-            if self._parent_questions:
-                self._await_parent_answers(current_messages)
-                if self._is_cancelled:
-                    response_content = ""
-                    return False
-                # 答复要交给下一轮模型处理。
-                self._end_turn_requested = False
-
-            # 工具请求本轮收尾（ToolResult.end_turn）：不再发起下一轮 API 调用
-            if getattr(self, "_end_turn_requested", False):
-                self._add_log("progress", "工具要求本轮收尾，提前结束子代理循环")
-                return False
-            return True
-
-        def finish():
-            if turn.audit:
-                turn.audit.answer(runtime_audit.fingerprint(response_content))
-            return False
-
-        turn = AgentTurn(
-            str(getattr(self, "_task_session_id", "") or ""), infer, execute_tools, finish, lambda: self._is_cancelled,
-            temporary=getattr(self, "_runtime_temporary", True), turn_id=self.task_id,
-        )
-        driver = getattr(self, "_runtime_driver", None) or resolve_runtime(None)
-        drive = getattr(driver, "run_child", None)
-        grant = getattr(self, "_runtime_grant", None)
-        # 子任务要隔离父线程可能传下来的观察器。
-        token = runtime_audit.active_turn.set(turn)
-        try:
-            if drive and grant:
-                drive(turn, grant)
-            else:
-                driver.run(turn)
-            if not turn.done and not turn.cancelled:
-                raise RuntimeError("子代理运行时提前退出")
-            return response_content
-        finally:
-            runtime_audit.active_turn.reset(token)
-            turn.close()
+        return run_child(self, messages, tools, llm_config)
 
     # ===== LoopPolicy 接入（scope="subagent"）=====
 
@@ -2118,6 +1950,7 @@ class SubAgentExecutor(dispatch.Worker):
                     tool_name,
                     arguments,
                     hook_messages=hook_messages,
+                    trigger_hooks=False,
                     hook_context={
                         **extra,
                         "parent_messenger": self.send_parent,

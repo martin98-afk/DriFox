@@ -104,8 +104,8 @@ with patch("plugins.qt_frontend.tray_manager.platform.system", return_value="Dar
 assert "keyboard" not in sys.modules
 assert _format_cost_number(3.0) == "3"
 registry = Mock()
-import_module("plugins.capability-manager.ui").register_ui(registry)
-registry.register_floating_card.assert_called_once()
+import_module("plugins.capability-manager.ui").register_ui({"ui.slots": registry})
+registry.assert_called_once()
 for name in ("web_pages", "provider_edit_web_card", "plugin_settings_page", "context_pipeline_page", "secret_mode_card"):
     assert "plugins.qt_frontend.widgets.cards.settings." + name not in sys.modules, name
 from plugins.qt_frontend.widgets.cards.settings.web_pages import build_document_parts, model_selector

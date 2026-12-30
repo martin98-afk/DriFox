@@ -49,6 +49,15 @@ def _plugin_control(host: Any, ctx: Any = None):
                 timeout=timeout,
             )
 
+        def reload_ui(name: str, *, timeout=15.0) -> bool:
+            from ..dependencies import extensions_manager, frontend_plugins
+
+            def apply():
+                plugin = extensions_manager().get_plugin(name)
+                return bool(plugin and plugin.has_component("ui") and frontend_plugins.reload(name, plugin.path))
+
+            return bool(frontend_plugins) and plugin_host.dispatch_control(ctx, apply, wait=True, timeout=timeout)
+
         def unload_ui(name: str, *, timeout=15.0) -> bool:
             from ..dependencies import frontend_plugins
 
@@ -71,6 +80,7 @@ def _plugin_control(host: Any, ctx: Any = None):
             ),
             "resume_watcher": lambda: extensions_host.resume_plugin_watcher(scope=scope),
             "reload": reload,
+            "reload_ui": reload_ui,
             "unload_ui": unload_ui,
             "stop_gateways": stop_gateways,
             "dependencies": lambda plugin="": ctx.registry.dependency_snapshot(plugin),

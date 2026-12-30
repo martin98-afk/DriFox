@@ -413,9 +413,9 @@ def test_switch_ambiguous_model_without_evidence_rejected():
 
 
 def test_worker_attaches_model_metadata_triplet():
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     worker._cached_model_name = _SHARED_MODEL
     worker._cached_config_id = "cid-1"
     worker._cached_provider_name = "P1"

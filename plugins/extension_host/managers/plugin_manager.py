@@ -123,19 +123,22 @@ def _standalone_ui(path, name):
             if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
                 return None
             call = node.value
-            if (not isinstance(call.func, ast.Attribute) or not isinstance(call.func.value, ast.Name)
-                    or call.func.value.id != function.args.args[0].arg):
+            if (not isinstance(call.func, ast.Subscript) or not isinstance(call.func.value, ast.Name)
+                    or call.func.value.id != function.args.args[0].arg
+                    or ast.literal_eval(call.func.slice) != "ui.slots"
+                    or len(call.args) != 1 or ast.literal_eval(call.args[0]) != "register"):
                 return None
-            kind = {"register_window": "windows", "register_floating_card": "cards"}.get(call.func.attr)
-            if not kind or len(call.args) != 3 or ast.literal_eval(call.args[0]) != name:
+            args = {kw.arg: kw.value for kw in call.keywords}
+            if not {"slot", "entry_id", "widget_class"} <= args.keys() or len(args) != len(call.keywords):
                 return None
-            if not isinstance(call.args[2], ast.Name):
+            kind = {"window": "windows", "card:floating": "cards"}.get(ast.literal_eval(args.pop("slot")))
+            if not kind or not isinstance(args.pop("widget_class"), ast.Name):
                 return None
-            item = {"id": ast.literal_eval(call.args[1])}
-            for kw in call.keywords:
-                if kw.arg is None or kw.arg not in (("title", "container") if kind == "cards" else ("title",)):
+            item = {"id": ast.literal_eval(args.pop("entry_id"))}
+            for field, value in args.items():
+                if field not in (("title", "container") if kind == "cards" else ("title",)):
                     return None
-                item[kw.arg] = ast.literal_eval(kw.value)
+                item[field] = ast.literal_eval(value)
             if not all(isinstance(value, str) for value in item.values()):
                 return None
             layout.setdefault(kind, []).append(item)
@@ -2343,7 +2346,7 @@ class PluginManager:
             else:
                 manifest["components"] = _detect_components(plugin_dir)
             if (os.environ.get("DRIFOX_REQUIRE_ISOLATED_UI") == "1"
-                    and plugin_type == "user" and not manifest.get("capabilities")
+                    and plugin_type == "user" and manifest.get("capabilities") == ["ui.slots"]
                     and not {"ui_process", "service_process", "ui_worker"}.intersection(manifest)
                     and {key for key, present in manifest["components"].items() if present} == {"ui"}):
                 if layout := _standalone_ui(plugin_dir, plugin_name):

@@ -7,8 +7,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Awaitable, Callable, Mapping, Protocol, runtime_checkable
 
-from .models import AssistantResponse, JsonObject, Message, ModelRequest, ToolCall, ToolResult
-from .context_audit import ContextProjection
+from .models import AssistantResponse, JsonObject, Message, ModelRequest
 
 
 MaybeAwaitable = Any | Awaitable[Any]
@@ -24,20 +23,6 @@ async def resolve(value: MaybeAwaitable) -> Any:
 @runtime_checkable
 class ModelPort(Protocol):
     async def complete(self, request: ModelRequest, *, cancel_event: Any) -> AssistantResponse: ...
-
-
-class BoundTurnPort(ModelPort, Protocol):
-    """The host binds one request, its approved tool batch and its durable conversation."""
-
-    @property
-    def cancelled(self) -> bool: ...
-
-    @property
-    def failure(self) -> str: ...
-
-    def execute_tools(self) -> MaybeAwaitable: ...
-
-    def finish(self) -> MaybeAwaitable: ...
 
 
 class PermissionDecision(StrEnum):

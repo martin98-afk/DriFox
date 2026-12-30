@@ -5,7 +5,7 @@
 - 正常发送路径 PreSendWorker（engine.py）依次触发 UserPromptSubmit →
   PreUserMessage → PostUserMessage；插话经 _hook_message_queue 直通车绕过
   该链路，hook（长期记忆/系统时间/关键文档注入、正则匹配）对插话全部失效。
-- 修复：chat_worker._inject_pending_hook_messages 消费 _interject 条目时调用
+- 修复：model_exchange._inject_pending_hook_messages 消费 _interject 条目时调用
   _trigger_interject_user_hooks 补触发三事件，hook 输出注入插话消息之前
   （对齐正常路径顺序），PostUserMessage 仅感知不注入。
 """
@@ -13,7 +13,7 @@
 import queue
 from types import SimpleNamespace
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
 
 class _FakeHookManager:
@@ -43,7 +43,7 @@ def _make_backend(hook_mgr):
 
 
 def _make_worker(backend):
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     worker.session_id = "sess-1"
     worker._current_session_messages = []
     worker.tool_executor = SimpleNamespace(_backend=backend)

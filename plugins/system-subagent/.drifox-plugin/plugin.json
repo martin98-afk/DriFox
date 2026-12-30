@@ -29,6 +29,7 @@
         "subagent_tools": ["subagent.run"]
     },
     "capabilities": [
+        "ui.slots",
         "service.system-subagent:subagent_session",
         "ui.icons",
         "config.read",

@@ -4,7 +4,7 @@
 
 口径
 ----
-全部走**真实链路**：ToolRegistry 真实插件注册 → ToolExecutor → OpenAIChatWorker
+全部走**真实链路**：ToolRegistry 真实插件注册 → ToolExecutor → ModelExchange
 审批回调 → programmatic 的 隔离 QuickJS 子进程→ 子工具真实实现。
 不复制算法、不 mock 工具，测量设施只负责发调用、计时、汇总。
 
@@ -49,7 +49,7 @@ if HEAVY_MAIN:
     try:
         from plugins.qt_frontend.qt import setFontFamilies  # noqa: F401
 
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker  # noqa: F401
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange  # noqa: F401
     except Exception as exc:  # 装不上 GUI 栈时降级为轻宿主，并在 meta 里标出来
         HEAVY_MAIN = f"failed: {type(exc).__name__}"
 
@@ -97,7 +97,7 @@ def build_worker():
     tools_pkg._plugin_tools_loaded = True
 
     from plugins.tool_runtime.execution.tool_executor import ToolExecutor
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
     from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
     from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
@@ -115,7 +115,7 @@ def build_worker():
         assert _run_register(reg, plugin, root / plugin / "tools" / f"{filename}.py", root, {}), plugin
     executor = ToolExecutor(workdir=str(PROJECT_ROOT))
     names = ("programmatic", "glob", "list", "read", "grep", "write")
-    worker = OpenAIChatWorker(
+    worker = ModelExchange(
         [],
         [],
         {},
@@ -127,7 +127,7 @@ def build_worker():
 
 
 def run_turn(worker, calls: list[tuple[str, dict]]) -> tuple[float, list[dict]]:
-    """一次 Worker 回合：派发 calls，返回 (毫秒, 结果行)。"""
+    """一次 Fox 会话回合：派发 calls，返回 (毫秒, 结果行)。"""
     worker._current_tool_calls = {
         f"c{i}": {
             "id": f"c{i}",
@@ -137,7 +137,8 @@ def run_turn(worker, calls: list[tuple[str, dict]]) -> tuple[float, list[dict]]:
         for i, (name, args) in enumerate(calls)
     }
     t0 = time.perf_counter()
-    rows = worker._execute_all_tools()
+    from tests.runtime_probe import dispatch_calls
+    rows = dispatch_calls(worker)
     return (time.perf_counter() - t0) * 1000.0, rows
 
 

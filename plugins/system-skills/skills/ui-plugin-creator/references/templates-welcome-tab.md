@@ -2,7 +2,7 @@
 
 > 何时读：在欢迎卡片新增 tab、注入 HTML 或 echarts 图表（近 N 天趋势等）时。
 > 前置依赖：patterns.md；echarts 走 ` ```echarts ` 代码块，勿用 QPainter 自绘。
-> 产出：register_welcome_tab + render_func(ctx) -> HTML/echarts 代码块。
+> 产出：welcome:tab + render_func(ctx) -> HTML/echarts 代码块。
 
 ## 八、欢迎卡片插件 tab（HTML/echarts 注入会话初始卡片）
 
@@ -28,12 +28,13 @@
 ### 8.2 注册 API
 
 ```python
-registry.register_welcome_tab(
-    plugin_name="<plugin-name>",
-    mode_key="<unique-mode>",   # tab 唯一标识，同时用作 welcome mode 值
-    label="📅 日历",             # SegmentedWidget 上显示的文本
-    render_func=lambda ctx: _render_html(),  # (context: dict) -> str(HTML 片段)
-    priority=0,                 # 同 mode_key 时高者覆盖低者
+registry["ui.slots"](
+    "register",
+    slot="welcome:tab",
+    entry_id="<unique-mode>",
+    label="📅 日历",
+    render_func=lambda ctx: _render_html(),
+    priority=0,
 )
 ```
 
@@ -49,7 +50,7 @@ registry.register_welcome_tab(
 # -*- coding: utf-8 -*-
 """<plugin-name> UI 组件入口 — 欢迎卡片 <名称> tab
 
-通过 register_welcome_tab 注册为欢迎卡片的新 tab（mode_key="<mode>"）。
+通过 welcome:tab 注册为欢迎卡片的新 tab（mode_key="<mode>"）。
 render_func 返回独立 HTML 片段（内联样式 + 预渲染内容 + onclick 切换），
 经欢迎卡片 markdown→CodeWebViewer(WebView) 管线渲染。
 
@@ -111,9 +112,10 @@ def register_ui(registry):
     for k in stale:
         del sys.modules[k]
 
-    registry.register_welcome_tab(
-        plugin_name="<plugin-name>",
-        mode_key="<mode>",
+    registry["ui.slots"](
+        "register",
+        slot="welcome:tab",
+        entry_id="<mode>",
         label="<label>",
         render_func=lambda ctx: _render_html(ctx),
     )

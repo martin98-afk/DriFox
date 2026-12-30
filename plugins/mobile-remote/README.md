@@ -125,7 +125,7 @@ Tailscale 设备登录独立于 DriFox 的模型、同步及 MCP OAuth。浏览�
 1. 监听 `GET /api/events?view=chat`，收到活动或会话变化后重新读取 `GET /api/state?view=chat&session_id=...`。事件只用于通知，断线重连后也要重新读取。
 2. 从响应的 `windows` 找到目标 `session_id` 对应的行。用该行的 `window_id`、`session_id`、`request_id` 定位本轮。查看后台会话无需调用 `/api/session/focus`。
 3. 有 `pending.question` 时展示题目及选项，向 `POST /api/question` 发送上述三个字段、`call_id`（该行的 `question_id`）及非空 `text`。多题可按题目和答案逐行提交。
-4. 有非空 `pending.permission` 时展示工具名、工作目录和参数。用户确认后，向 `POST /api/permission` 发送上述三个字段、`call_id`（该行的 `permission_id`）及 `decision`（`allow` 或 `deny`）。仅有待处理标记时不要展示可用的授权按钮。
+4. 若 `pending.permission.reviewing` 为真，只显示审核中。收到人工审批请求后显示工具名、工作目录、参数和可选的 `review_note`。用户确认后，向 `POST /api/permission` 发送上述三个字段、`call_id`（该行的 `permission_id`）及 `decision`（`allow` 或 `deny`）。仅有待处理标记时不要展示可用的授权按钮。
 5. 提交后刷新状态。收到 HTTP 409 或未收到确认时，重新核对挂起请求，不能自动重发上一次决定。
 
 ## 许可证

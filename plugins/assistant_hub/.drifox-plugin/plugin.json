@@ -39,6 +39,7 @@
     },
     "api_version": 2,
     "capabilities": [
+        "ui.slots",
         "mcp.call",
         "input.read",
         "input.write",

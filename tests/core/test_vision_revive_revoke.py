@@ -6,7 +6,7 @@
 2. revoke 后再 revive 数据完整
 3. compress LRU 命中与驱逐
 4. 压缩图 revoke 保留 data URI；反推失败（文件缺失）安全降级
-5. chat_worker._materialize_for_send：cache 不被污染、物化副本含 data URI
+5. model_exchange._materialize_for_send：cache 不被污染、物化副本含 data URI
 6. subagent 对称断言：_revoke_vision_after_send 走共享实现
 
 无 QApplication 依赖（纯函数层 + __new__ 桩；压缩实际执行路径由
@@ -291,9 +291,9 @@ class TestReviveCrossCallCache:
 
 class TestChatWorkerMaterialize:
     def _stub_worker(self, cache_msgs):
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-        w = OpenAIChatWorker.__new__(OpenAIChatWorker)  # 测试桩先例：chat_worker.py:182
+        w = ModelExchange.__new__(ModelExchange)  # 测试桩先例：model_exchange.py:182
         w.session_id = SESSION_ID
         w.messages = []
         w._api_messages_cache = cache_msgs
@@ -415,12 +415,12 @@ class TestReviveTotalBudget:
         assert len(_data_uri_blocks(out2)) == 2
 
     def test_budget_does_not_pollute_source_cache(self, vision_env):
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
         msgs = _big_ref_messages(3, payload_bytes=6000)
         persisted = _persist_vision_image_blocks_impl(json.loads(json.dumps(msgs)), SESSION_ID, str(vision_env))
         cache = json.loads(json.dumps(persisted))
-        w = OpenAIChatWorker.__new__(OpenAIChatWorker)
+        w = ModelExchange.__new__(ModelExchange)
         w.session_id = SESSION_ID
         w.messages = []
         w._api_messages_cache = cache
@@ -439,7 +439,7 @@ class TestPayloadTooLargeHandling:
     def _status_error_413(message: str):
         import httpx
 
-        from plugins.conversation_engine.core.workers.chat_worker import _get_openai_errors
+        from plugins.conversation_engine.core.workers.model_exchange import _get_openai_errors
 
         _OE = _get_openai_errors()
         return _OE["api"](
@@ -449,7 +449,7 @@ class TestPayloadTooLargeHandling:
         )
 
     def test_shrink_payload_images_drops_old_keeps_newest(self):
-        from plugins.conversation_engine.core.workers.chat_worker import _shrink_payload_images
+        from plugins.conversation_engine.core.workers.model_exchange import _shrink_payload_images
 
         msgs = _big_ref_messages(3, payload_bytes=6000)
         dropped = _shrink_payload_images(msgs, 12000)
@@ -459,21 +459,21 @@ class TestPayloadTooLargeHandling:
         assert "图片已省略" in msgs[0]["content"][0]["text"]
 
     def test_shrink_single_image_returns_zero(self):
-        from plugins.conversation_engine.core.workers.chat_worker import _shrink_payload_images
+        from plugins.conversation_engine.core.workers.model_exchange import _shrink_payload_images
 
         msgs = _big_ref_messages(1, payload_bytes=6000)
         assert _shrink_payload_images(msgs, 1) == 0
         assert msgs[0]["content"][0]["type"] == "image_url"
 
     def test_payload_too_large_error_detection(self):
-        from plugins.conversation_engine.core.workers.chat_worker import _is_payload_too_large_error
+        from plugins.conversation_engine.core.workers.model_exchange import _is_payload_too_large_error
 
         assert _is_payload_too_large_error("413 - Request bodies must be at most 64 MiB")
         assert _is_payload_too_large_error("Error code: 413 - payload too large")
         assert not _is_payload_too_large_error("prompt is too long: 200001 tokens > 200000 maximum")
 
     def test_413_reports_request_body_too_large(self, monkeypatch):
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
         class _Signal:
             def __init__(self):
@@ -482,7 +482,7 @@ class TestPayloadTooLargeHandling:
             def emit(self, *a, **k):
                 self.emitted.append(a)
 
-        worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+        worker = ModelExchange.__new__(ModelExchange)
         worker.error_occurred = _Signal()
         worker._emit_with_callback = lambda _n, sig, msg: sig.emit(msg)
         monkeypatch.setattr(worker, "_classify_error_for_health", lambda e: None, raising=False)
@@ -493,19 +493,19 @@ class TestPayloadTooLargeHandling:
         assert msg.startswith("[请求体过大]"), msg
 
     def test_413_not_marked_unreachable(self):
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
         class _E(Exception):
             status_code = 413
 
-        assert OpenAIChatWorker._classify_error_for_health(_E("too large")) is None
+        assert ModelExchange._classify_error_for_health(_E("too large")) is None
 
     def _make_worker_for_413(self, monkeypatch, fail_times=1):
         from types import SimpleNamespace
 
         import httpx
 
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker, _get_openai_errors
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange, _get_openai_errors
         from tests.core.protocol_test_helpers import FakeStreamSink
 
         sent = []
@@ -527,7 +527,7 @@ class TestPayloadTooLargeHandling:
 
         transport = _Transport()
         cfg = {"API_KEY": "k", "API_URL": "https://api.example/v1", "模型名称": "gpt-4o"}
-        worker = OpenAIChatWorker(messages=[], session_messages=[], llm_config=cfg)
+        worker = ModelExchange(messages=[], session_messages=[], llm_config=cfg)
         worker._supports_vision = False
         worker.retry_resolved = _SignalStub()
         worker.retry_status = _SignalStub()
@@ -549,11 +549,11 @@ class TestPayloadTooLargeHandling:
             lambda messages, supports_vision=True, **kw: SimpleNamespace(messages=list(messages)),
         )
         monkeypatch.setattr(worker, "_get_stream_sink", lambda transport=None: FakeStreamSink(result=(False, False)))
-        monkeypatch.setattr("plugins.conversation_engine.core.workers.chat_worker.time.sleep", lambda s: None)
+        monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange.time.sleep", lambda s: None)
         return worker, sent
 
     def test_413_retries_without_old_image(self, monkeypatch):
-        monkeypatch.setattr("plugins.conversation_engine.core.workers.chat_worker._RETRY_IMAGE_TOTAL_BUDGET_BYTES", 12000)
+        monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange._RETRY_IMAGE_TOTAL_BUDGET_BYTES", 12000)
         worker, sent = self._make_worker_for_413(monkeypatch, fail_times=1)
         msgs = _big_ref_messages(2, payload_bytes=6000)
         worker._has_pending_interject = lambda: False
@@ -571,7 +571,7 @@ class TestPayloadTooLargeHandling:
         assert sent[1][0]["content"][0]["type"] == "text"
 
     def test_413_only_retries_once(self, monkeypatch):
-        monkeypatch.setattr("plugins.conversation_engine.core.workers.chat_worker._RETRY_IMAGE_TOTAL_BUDGET_BYTES", 12000)
+        monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange._RETRY_IMAGE_TOTAL_BUDGET_BYTES", 12000)
         worker, sent = self._make_worker_for_413(monkeypatch, fail_times=5)
         msgs = _big_ref_messages(2, payload_bytes=6000)
         worker._has_pending_interject = lambda: False

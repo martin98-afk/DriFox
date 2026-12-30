@@ -247,7 +247,7 @@ def test_registered_pages_batch_load_rollback_and_unload(qtbot, monkeypatch, tmp
         "from PyQt5.QtWidgets import QWidget\n"
         "def register_ui(reg):\n"
         "    for i in range(8):\n"
-        "        reg.register_workbench_tab('multi', f'item-{i}', str(i), QWidget)\n"
+        "        reg['ui.slots']('register', slot='workbench:page', entry_id=f'item-{i}', label=str(i), widget_class=QWidget)\n"
     )
     write_text_keep_eol(entry, source)
     pages = tuple(f"item-{i}" for i in range(8))

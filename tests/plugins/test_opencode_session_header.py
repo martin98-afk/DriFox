@@ -4,7 +4,7 @@
 背景：OpenCode Zen/Go 网关自 2026-09-06 起要求每个 LLM 请求携带
 x-opencode-session（稳定会话 ID），缺失报 400 MissingSessionID。
 头名由 providers 插件 opencode.py 按 family 声明（capabilities["session_header"]），
-chat_worker._provider_extra_headers 通用注入，值=当前会话 ID。
+model_exchange._provider_extra_headers 通用注入，值=当前会话 ID。
 capabilities["extra_headers"] 为静态自定义头（伪装 UA 等），声明即注入，不依赖会话。
 """
 
@@ -49,7 +49,7 @@ def test_provider_profile_exposes_session_header(fresh_provider_registry):
 
 # ── worker 注入侧 ───────────────────────────────────────
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker as ChatWorker  # noqa: E402
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange as ChatWorker  # noqa: E402
 
 
 class _StubWorker:
@@ -64,7 +64,7 @@ class _StubWorker:
 
 @pytest.fixture()
 def patched_profile(monkeypatch):
-    """替换 chat_worker 模块内的 resolve_extra_headers 引用，隔离全局 registry"""
+    """替换 model_exchange 模块内的 resolve_extra_headers 引用，隔离全局 registry"""
 
     def _install(profile):
         def _resolve(cfg, session_id=""):
@@ -77,7 +77,7 @@ def patched_profile(monkeypatch):
                 headers[str(profile["session_header"])] = session_id
             return headers
 
-        monkeypatch.setattr("plugins.conversation_engine.core.workers.chat_worker.resolve_extra_headers", _resolve)
+        monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange.resolve_extra_headers", _resolve)
         return _StubWorker
 
     return _install
@@ -136,6 +136,6 @@ def test_profile_exception_safe(monkeypatch):
     def _boom(cfg, session_id=""):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr("plugins.conversation_engine.core.workers.chat_worker.resolve_extra_headers", _boom)
+    monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange.resolve_extra_headers", _boom)
     stub = _StubWorker({"API_URL": "https://opencode.ai/zen/go/v1"}, "sess-abc")
     assert stub._provider_extra_headers() is None

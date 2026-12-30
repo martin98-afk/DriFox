@@ -13,7 +13,7 @@ import pytest
 from fox_runtime import EngineEvent, EventType
 from fox_runtime.governance import BoundAudit, RunJournal, projection, reference
 from plugins.conversation_engine.core.workers import runtime_audit
-from plugins.conversation_engine.contracts.agent_runtime import AgentTurn, AgentStep
+from tests.plugins.fox_session_probe import make_turn, run_session
 from plugins.conversation_engine.registries.agent_runtime_registry import runtime_options, AgentRuntimeRegistry
 from tools.eol_guard import write_text_keep_eol
 
@@ -139,20 +139,13 @@ def test_evidence_graph_nested_children_visibility_and_privacy(tmp_path):
 def test_fox_journal_reload_temporary_and_read_only_failure(tmp_path, monkeypatch):
     runtime_options()
     driver = AgentRuntimeRegistry.get_instance().drivers()["fox-runtime"]
-    mod = driver.run.__func__.__globals__
+    mod = driver.create_session.__init__.__globals__
     root = Mock(return_value=tmp_path)
     monkeypatch.setitem(mod, "caps_for", lambda *a, **kw: root)
 
     def run(temp=False):
-        turn = AgentTurn(
-            "saved",
-            lambda: AgentStep("answer", usage={"prompt_tokens": 12}),
-            lambda: False,
-            lambda: False,
-            lambda: False,
-            temporary=temp,
-        )
-        driver.run(turn)
+        turn = make_turn("saved", infer=lambda: {"prompt_tokens": 12}, temporary=temp)
+        run_session(driver, turn)
         audit = turn.audit
         assert turn.done and isinstance(audit, BoundAudit) and audit.closed
         return audit.run_id
@@ -175,14 +168,13 @@ def test_fox_journal_reload_temporary_and_read_only_failure(tmp_path, monkeypatc
 
 
 def test_worker_approval_binds_before_effects_and_rejects_retarget(tmp_path):
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
     executor = SimpleNamespace(_backend=None, runtime_target=lambda sid, name: ("role", str(tmp_path), name))
-    w = OpenAIChatWorker([], [], {"模型名称": "local-test"}, session_id="s", tool_executor=executor)
+    w = ModelExchange([], [], {"模型名称": "local-test"}, session_id="s", tool_executor=executor)
     w._host_permission = Mock(return_value=True)
     w._backup_delete_targets = Mock()
-    w._agent_turn = AgentTurn("s", lambda: None, lambda: False, lambda: False, lambda: False)
-    w._agent_turn.bind_audit(start())
+    w._audit = start()
     assert w._check_permission("edit", {"path": "a"}, "id", "round", [])
     with pytest.raises(PermissionError):
         w._execute_tool("edit", {"path": "b"}, "id")

@@ -8,7 +8,7 @@
 welcome-tab/
 ├── .drifox-plugin/plugin.json            # components: { "ui": true }
 └── ui/
-    ├── __init__.py        # register_ui(registry)：register_welcome_tab
+    ├── __init__.py        # register_ui(registry)：welcome:tab
     ├── _render.py         # render_example(ctx) -> 完整 HTML 片段（只读缓存）
     └── _fetcher.py        # 后台采集 + GUI 线程桥接 + 单次通知（异步回填）
 ```
@@ -16,7 +16,7 @@ welcome-tab/
 ## 何时参照
 
 - 想在**欢迎卡片**上展示自己的内容（公告 / 统计 / 快捷入口）
-- 忘记 `register_welcome_tab` 参数（plugin_name / mode_key / label / render_func / priority）
+- 忘记 `welcome:tab` 参数（plugin_name / mode_key / label / render_func / priority）
 - 不确定 `render_func` 的签名与返回值约定：`(ctx: dict) -> str(HTML)`
 - 内容需要后台拉数据 → 照 `_fetcher.py` 的分层：worker 线程只做 IO，
   结果经 GUI 线程 `_Bridge`（显式 `Qt.QueuedConnection`）单次通知，

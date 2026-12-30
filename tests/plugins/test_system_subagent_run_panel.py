@@ -693,7 +693,9 @@ def test_bridge_still_migrates_within_same_session(bridge_env, qapp):
 def test_register_ui_registers_panel_slot(fresh_registry):
     pkg = sys.modules[_PKG]
 
-    pkg.register_ui(fresh_registry)
+    from plugins.qt_frontend.capabilities.ui_entry import UIEntry
+
+    pkg.register_ui(UIEntry(fresh_registry, "system-subagent"))
     try:
         info = fresh_registry.get_card_inline_panel(PANEL_ID)
         assert info is not None

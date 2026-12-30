@@ -25,7 +25,7 @@ def test_changed_child_with_large_entry(qapp, tmp_path):
     source = "from .child import version\n" + "".join(f"def label{i}(v): return str(v + {i})\n" for i in range(500))
     source += (
         "def register_ui(registry):\n"
-        "    registry.register_input_button('large-entry', 'live', tooltip=label0(version))\n"
+        "    registry['ui.slots']('register', slot='toolbar:input', entry_id='live', tooltip=label0(version))\n"
     )
     write_text_keep_eol(ui / "__init__.py", source)
     timings, waits = [], []
@@ -94,12 +94,12 @@ def test_changed_large_ui_entry(plugin_reload_host, monkeypatch, qtbot, target):
     root = pm._SYSTEM_PLUGIN_DIR / name
     manifest = root / ".drifox-plugin/plugin.json"
     manifest.parent.mkdir(parents=True)
-    write_text_keep_eol(manifest, '{"name":"large-ui","capabilities":[]}')
+    write_text_keep_eol(manifest, '{"name":"large-ui","capabilities":["ui.slots"]}')
     entry = root / "ui" / "__init__.py"
     entry.parent.mkdir()
     source = "".join(f"def label{i}(v): return str(v + {i})\n" for i in range(500))
     registration = (
-        "def register_ui(registry):\n    registry.register_input_button('large-ui','live',tooltip=label0(version))\n"
+        "def register_ui(registry):\n    registry['ui.slots']('register', slot='toolbar:input', entry_id='live', tooltip=label0(version))\n"
     )
     if target == "child":
         write_text_keep_eol(entry, "from .child import label0, version\n" + registration)

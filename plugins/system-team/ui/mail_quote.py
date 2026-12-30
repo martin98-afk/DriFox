@@ -116,8 +116,8 @@ def handle_open_session(content, ctx=None):
         pool["ui.notify"]("无法打开成员会话", "发件人的会话已不可用，或旧信中的成员标识不唯一。", kind="warning")
 
 
-def register_team_mail(registry):
-    registry.register_content_renderer(
-        plugin_name="system-team", type_name=KIND, render_func=render_team_mail_quote, priority=20
-    )
-    registry.register_welcome_action(plugin_name="system-team", action=ACTION, handler=handle_open_session)
+def register_team_mail(slots, available):
+    if "message:content" in available:
+        slots("register", slot="message:content", entry_id=KIND, render_func=render_team_mail_quote, priority=20)
+    if "welcome:action" in available:
+        slots("register", slot="welcome:action", entry_id=ACTION, handler=handle_open_session)

@@ -4,12 +4,12 @@ import time
 
 import pytest
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
 
 def worker():
     msgs = [{"role": "user", "content": "check"}]
-    return OpenAIChatWorker(messages=msgs, session_messages=msgs.copy(), llm_config={"模型名称": "local-test"})
+    return ModelExchange(messages=msgs, session_messages=msgs.copy(), llm_config={"模型名称": "local-test"})
 
 
 @pytest.mark.parametrize("reason", ["timeout", "budget_exhausted", "loop_stalled"])
@@ -75,12 +75,14 @@ def run_repeated_tools(monkeypatch, paths, *, limit=8, changing=False):
     from importlib import import_module
 
     monkeypatch.setenv("DRIFOX_MAX_STALLED_ROUNDS", str(limit))
-    w = worker()
+    from tests.runtime_probe import model_probe,drive
+    messages=[{"role":"user","content":"check"}]
+    w=model_probe(messages,messages,{"模型名称":"local-test"},[{"function":{"name":"read"}}])
     w._loop_policy_obj = import_module("plugins.system-loop-policies.loop_policies.default").DefaultLoopPolicy()
     executed, requests, saved, errors, answers = [], [], [], [], []
-    w.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)))
-    w.error_occurred.connect(errors.append)
-    w.finished_with_content.connect(answers.append)
+    w._owner.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)),mode="direct")
+    w._owner.error_occurred.connect(errors.append,mode="direct")
+    w._owner.finished_with_content.connect(answers.append, mode="direct")
 
     def model(messages, **kwargs):
         n = len(requests)
@@ -97,16 +99,14 @@ def run_repeated_tools(monkeypatch, paths, *, limit=8, changing=False):
         w._response_content_blocks.append({"type": "tool_call_marker", "tool_call_id": cid})
         return True, False
 
-    def execute():
-        (call,) = w._current_tool_calls.values()
-        args = json.loads(call["function"]["arguments"])
+    def execute(cid,name,args):
         executed.append(args["path"])
-        return [{"role": "tool", "name": "read", "arguments": args, "tool_call_id": call["id"],
-                 "success": False, "content": f"error {len(executed)}" if changing else "error"}]
+        return dict(ok=False,content=f"error {len(executed)}" if changing else "error")
 
-    w._make_api_call = model
-    w._execute_all_tools = execute
-    w.run()
+    w._make_api_call=model
+    w._owner._tool_target=lambda *_:{}
+    w._owner._invoke=execute
+    drive(w)
     return executed, requests, saved[-1], errors, answers
 
 

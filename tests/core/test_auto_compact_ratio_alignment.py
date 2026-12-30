@@ -7,7 +7,7 @@
 重度工具会话下 hook 估算可达圆环 2~3 倍 → 圆环显示 50% 时 hook 已判 80%+，
 自动压缩提前触发。
 
-修复：tool_executor._get_context_usage_info / chat_worker PreAssistantMessage
+修复：tool_executor._get_context_usage_info / model_exchange PreAssistantMessage
 注入统一改走 backend.get_context_usage_snapshot（与圆环同源）。
 """
 
@@ -162,17 +162,17 @@ class TestHookRatioMatchesRing:
 
 
 class TestChatWorkerHookInjectionAlignment:
-    """chat_worker PreAssistantMessage 注入同样走快照口径"""
+    """model_exchange PreAssistantMessage 注入同样走快照口径"""
 
     def test_injection_uses_snapshot(self):
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
         session = _make_session([{"role": "user", "content": "hi"}], api_tokens=777, api_count=1, from_api=True)
         backend = _make_backend(session, snapshot_ret={"used_tokens": 777, "budget_tokens": 1000})
-        worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+        worker = ModelExchange.__new__(ModelExchange)
         worker.llm_config = {"模型名称": "test-model"}
 
-        count, limit = OpenAIChatWorker._hook_context_usage(worker, backend)
+        count, limit = ModelExchange._hook_context_usage(worker, backend)
 
         assert (count, limit) == (777, 1000)
         _, kwargs = backend.get_context_usage_snapshot.call_args
@@ -180,14 +180,14 @@ class TestChatWorkerHookInjectionAlignment:
         assert kwargs.get("from_api") is True
 
     def test_injection_fallback(self):
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
         session = _make_session([{"role": "user", "content": "x" * 500}])
         backend = _make_backend(session, snapshot_ret={})
-        worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+        worker = ModelExchange.__new__(ModelExchange)
         worker.llm_config = {"模型名称": "test-model"}
 
-        count, limit = OpenAIChatWorker._hook_context_usage(worker, backend)
+        count, limit = ModelExchange._hook_context_usage(worker, backend)
 
         assert count > 0 and limit > 0
 

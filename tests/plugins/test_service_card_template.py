@@ -4,7 +4,6 @@ import asyncio
 import json
 import runpy
 import threading
-from types import SimpleNamespace
 
 import pytest
 from PyQt5 import sip
@@ -30,7 +29,7 @@ def test_card_requires_exact_external_service(cid):
 def page(qtbot, tmp_path):
     install_dispatcher()
     manifest, files, key = service_card_template(NAME, CID)
-    assert key == NAME and manifest["capabilities"] == ["task.background", CID]
+    assert key == NAME and manifest["capabilities"] == ["ui.slots", "task.background", CID]
     assert manifest["dependencies"] == {"plugins": {"backend": "*"}}
     path = tmp_path / NAME
     entry = path / "ui/__init__.py"
@@ -41,7 +40,8 @@ def page(qtbot, tmp_path):
     report = check_plugin(path, {})
     assert report["ok"] and not report["warnings"], report
     registered = {}
-    runpy.run_path(str(entry))["register_ui"](SimpleNamespace(register_floating_card=registered.update))
+    runpy.run_path(str(entry))["register_ui"]({"ui.slots": lambda op, **kw: registered.update(kw)})
+    assert registered["slot"] == "card:floating"
     reg = CapabilityRegistry()
     reg.register("task.background", ui_core._task_background, surface="ui")
     pool = reg.build_pool(plugin=NAME, surface="ui", host=None, declared=manifest["capabilities"])

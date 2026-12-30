@@ -29,7 +29,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 
 def _make_worker():
     """__new__ 桩：绕过 __init__，仅初始化运行状态。"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
     w = worker_cls.__new__(worker_cls)
     Worker.__init__(w)
     return w
@@ -178,14 +178,14 @@ def test_default_constants():
     寿命默认关闭的原因：墙钟截断会切断正常的多小时重构任务（用户实测被切断）。
     防挂死由 MAX_CONTINUATIONS 独立承担：正常对话到不了 8 次续命。
     """
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
     assert worker_cls.MAX_WORKER_LIFETIME_S == 0.0
     assert worker_cls.DEFAULT_WORKER_LIFETIME_S == 0.0
     assert worker_cls.MAX_CONTINUATIONS == 8
 
 def test_env_override_and_invalid_fallback(monkeypatch):
     """环境变量覆盖生效；非法值回退默认（import 不得崩溃）。"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker")
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange")
     monkeypatch.setenv("DRIFOX_WORKER_MAX_LIFETIME_S", "120")
     monkeypatch.setenv("DRIFOX_WORKER_MAX_CONTINUATIONS", "2")
     assert worker_cls._env_float("DRIFOX_WORKER_MAX_LIFETIME_S", 0.0) == 120.0
@@ -201,7 +201,7 @@ def test_env_float_zero_means_disabled_negative_falls_back(monkeypatch):
     若误用 ``val <= 0`` 判非法，用户显式设 0 关闭会被静默改回默认——
     本用例钉死 ``0`` 必须原样通过。
     """
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker")
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange")
     monkeypatch.setenv("DRIFOX_WORKER_MAX_LIFETIME_S", "0")
     assert worker_cls._env_float("DRIFOX_WORKER_MAX_LIFETIME_S", 0.0) == 0.0
     monkeypatch.setenv("DRIFOX_WORKER_MAX_LIFETIME_S", "-5")
@@ -210,14 +210,14 @@ def test_env_float_zero_means_disabled_negative_falls_back(monkeypatch):
 def test_env_float_rejects_non_finite(monkeypatch):
     """nan/inf 能被 float() 接受但会让守卫静默失效（elapsed > nan 恒 False）
     → 必须回退 default。"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker")
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange")
     for bad in ("nan", "inf", "-inf"):
         monkeypatch.setenv("DRIFOX_WORKER_MAX_LIFETIME_S", bad)
         assert worker_cls._env_float("DRIFOX_WORKER_MAX_LIFETIME_S", 3600.0) == 3600.0, bad
 
 def test_env_int_zero_means_disabled_negative_and_garbage_fall_back(monkeypatch):
     """_env_int：0 → 0（关闭）；nan/inf/1.5/abc/-2 → 回退 default。"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker")
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange")
     monkeypatch.setenv("DRIFOX_WORKER_MAX_CONTINUATIONS", "0")
     assert worker_cls._env_int("DRIFOX_WORKER_MAX_CONTINUATIONS", 8) == 0
     for bad in ("nan", "inf", "1.5", "abc", "-2"):
@@ -226,19 +226,17 @@ def test_env_int_zero_means_disabled_negative_and_garbage_fall_back(monkeypatch)
 
 # ── 接线源码级（守卫必须在标定位置，超限必须走完成序列）──────────────
 
-def _source() -> str:
-    return (_ROOT / "plugins" / "conversation_engine" / "core" / "workers" / "chat_worker.py").read_text(encoding="utf-8")
+def test_runtime_limits_are_per_session():
+    from tests.runtime_probe import model_probe
 
-def test_wiring_run_entry_records_lifetime_start():
-    """run() 入口初始化 _run_started_at 与 _continuation_count（与 _loop_round_count 同点）。"""
-    src = _source()
-    anchor = src.index("self._loop_round_count = 0")
-    block = src[anchor : anchor + 400]
-    assert "self._run_started_at = time.monotonic()" in block
-    assert "self._continuation_count = 0" in block
+    a, b = [model_probe([], [], {}) for _ in range(2)]
+    a._continuation_count += 1
+    assert b._continuation_count == 0
+    assert a._run_started_at <= b._run_started_at <= time.monotonic()
+
 
 def test_lifetime_failure_reports_error_and_preserves_messages():
-    cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
     w = cls(messages=[], session_messages=[], llm_config={"模型名称": "local-test"})
     w.MAX_WORKER_LIFETIME_S = 1
     w._run_started_at = time.monotonic() - 2
@@ -251,28 +249,20 @@ def test_lifetime_failure_reports_error_and_preserves_messages():
     assert len(trace) == 2 and trace[0] == messages and trace[1].startswith("[timeout] ")
 
 
-def test_wiring_stop_hook_continue_counts_continuation():
-    """Stop hook CONTINUE 分支必须累加 _continuation_count（续命计数入口之一）。"""
-    src = _source()
-    anchor = src.index("if _lp_decision is LoopDecision.CONTINUE:")
-    block = src[anchor : anchor + 300]
-    assert "_continuation_count" in block
-    assert 'getattr(self, "_continuation_count", 0) + 1' in block
+def test_continuation_limit_blocks_inference():
+    from tests.runtime_probe import model_probe
 
-def test_wiring_drain_guard_rejects_when_exceeded():
-    src = _source()
-    anchor = src.index("if self._drain_pending_hooks_before_exit(current_session_messages):")
-    block = src[anchor : anchor + 600]
-    assert block.index("_stop_if_over_limit") < block.index("return True")
+    model = model_probe([], [], {})
+    model.MAX_CONTINUATIONS = 1
+    model._continuation_count = 2
+    with pytest.raises(TimeoutError):
+        model.complete([], [])
 
 
-def test_wiring_question_and_permission_event_waits():
-    """两处等待默认按事件唤醒，显式寿命守卫和子工具截止时间均有效。"""
-    src = _source()
-    question = src.split("while self._pending_answer is None and not self._is_cancelled:")[1][:600]
-    permission = src.split("def _wait_frontend_permission(")[1].split("def _sandbox_verdict(")[0]
-    assert "_answer_event.wait(timeout=1.0)" in question
-    assert "future.result(timeout=wait_s)" in permission
-    assert "future.cancel()" in permission
-    assert "deadline is None" in permission
-    assert "_lifetime_expired()" in question and "_lifetime_expired()" in permission
+def test_question_rejects_expired_deadline():
+    from tests.runtime_probe import model_probe
+
+    conn = model_probe([], [], {})._owner
+    with pytest.raises(TimeoutError):
+        conn._nested_question("cid", {"questions": [{"question": "继续？"}]}, time.monotonic() - 1)
+    assert conn._question_pending is None

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """EU-G23：`delete_protection` 真正控制删除类审批（正解 A）
 
-背景：`delete_protection` 此前**只门控快照**（`chat_worker._sandbox_after_approve`），
+背景：`delete_protection` 此前**只门控快照**（`model_exchange._sandbox_after_approve`），
 不门控审批本身 —— 用户关闭该开关后，删除类命令**仍会弹审批**，开关名与行为不符。
 
 正解 A（采纳 plan 勘察）：`delete_protection` 关闭时，**仅取消「因 is_delete_command

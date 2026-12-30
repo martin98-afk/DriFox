@@ -118,7 +118,9 @@ def test_embedded_history_owns_expanded_sidebar(panel, fresh_registry, qtbot, mo
     monkeypatch.setattr(web, "_api", apis.get)
     monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(dict))
     monkeypatch.setattr(web.HistoryPage, "_relative_time", staticmethod(str))
-    import_module("plugins.history-manager.ui").register_ui(fresh_registry)
+    from plugins.qt_frontend.capabilities.ui_entry import UIEntry
+
+    import_module("plugins.history-manager.ui").register_ui(UIEntry(fresh_registry, "history-manager"))
     # 真实服务的生命周期挂在能力池，测试结束也要注销。
     request.addfinalizer(lambda: fresh_registry.unload_plugin("history-manager"))
     panel.resize(310, 560)

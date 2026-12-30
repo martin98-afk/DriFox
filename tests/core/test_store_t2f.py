@@ -442,10 +442,10 @@ def test_vision_persist_no_tmp_leftover(repo, tmp_path):
 
 
 def test_image_utils_compress_data_uri_shared_by_worker(repo):
-    """compress_data_uri 收敛到 plugins.session_storage.utils.image_utils，chat_worker 同源转发。"""
-    from plugins.conversation_engine.core.workers.chat_worker import compress_data_uri as worker_impl
+    """compress_data_uri 收敛到 plugins.session_storage.utils.image_utils，model_exchange 同源转发。"""
+    from plugins.conversation_engine.core.workers.model_exchange import compress_data_uri as worker_impl
     from plugins.session_storage.utils.image_utils import compress_data_uri as util_impl
 
     tiny = "data:image/png;base64," + base64.b64encode(_png_bytes(8)).decode("ascii")
     assert util_impl(tiny) == tiny, "未超限应原样返回"
-    assert worker_impl(tiny) == tiny, "chat_worker 转发行为应一致"
+    assert worker_impl(tiny) == tiny, "model_exchange 转发行为应一致"

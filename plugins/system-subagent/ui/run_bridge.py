@@ -136,7 +136,7 @@ class SubAgentRunBridge(QObject):
 
     def _iter_windows(self):
         """遍历存活窗口：优先用注册表的窗口表（system-timer 同款先例）。"""
-        windows = getattr(self._registry, "_window_main_widgets", None) or {}
+        windows = self._registry.chat_window_snapshot()
         for window_id, mw in list(windows.items()):
             if _alive(mw):
                 yield window_id, mw

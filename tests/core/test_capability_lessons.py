@@ -153,7 +153,6 @@ def test_invalid_mode_cannot_change_existing_lesson(direct, mode):
 def test_worker_uses_learned_deferred_plugin_and_verifies_new_value(direct, monkeypatch, qapp):
     from types import SimpleNamespace
     from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
     from tests.core.test_capability_hint import _worker
 
     task = "返回 JSON 字段 total 的原值"
@@ -171,7 +170,8 @@ def test_worker_uses_learned_deferred_plugin_and_verifies_new_value(direct, monk
     prepared, _ = _worker(direct, task)
     assert "totals" not in [s["function"]["name"] for s in prepared.tools]
     session = ChatSession(messages=prepared.session_messages)
-    worker = OpenAIChatWorker(
+    from tests.runtime_probe import drive, model_probe
+    worker = model_probe(
         messages=session.get_context_messages(),
         session_messages=session.get_context_messages(),
         session_id=session.session_id,
@@ -200,9 +200,9 @@ def test_worker_uses_learned_deferred_plugin_and_verifies_new_value(direct, monk
     monkeypatch.setattr(worker, "_make_api_call", model)
     monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
     monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
-    worker.finished_with_messages.connect(session.set_messages)
-    worker.error_occurred.connect(errors.append)
-    worker.run()
+    worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+    worker._owner.error_occurred.connect(errors.append, mode="direct")
+    drive(worker)
     assert not errors
     assert len(requests) == 2 and len(requests[0]) == 1 and "tool_execute" in str(requests[0])
     assert len(str(requests[0])) < 220 and "8991" not in str(requests[0]) and "8992" not in str(requests[0])

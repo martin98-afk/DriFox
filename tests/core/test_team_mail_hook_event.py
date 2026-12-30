@@ -426,7 +426,7 @@ class TestBuildSessionRecordTitleSkipsMail:
 
 
 class TestPreSendWorkerHookEventPassthrough:
-    """S-3：engine 透传链路 —— _PreSendWorker 打标写入 session。
+    """S-3：engine 透传链路 —— InputPreparation 打标写入 session。
 
     验证 worker 内部 `if self._hook_event:` 分支：
     - hook_event='TeamMail' → session.add_user_message 收到 _hook_event
@@ -437,9 +437,9 @@ class TestPreSendWorkerHookEventPassthrough:
     def _make_worker(hook_event):
         from unittest.mock import MagicMock
 
-        from plugins.conversation_engine.core.engines.ui.engine import _PreSendWorker
+        from plugins.conversation_engine.core.engines.ui.engine import InputPreparation
 
-        return _PreSendWorker(
+        return InputPreparation(
             hook_mgr=None, session=MagicMock(), user_text="你好", content_to_store="你好",
             user_prompt_ctx=None, pre_user_ctx=None, post_user_ctx=None, llm_config={},
             adapter=MagicMock(), current_agent=None, window_workdir=".", agent_manager=MagicMock(),

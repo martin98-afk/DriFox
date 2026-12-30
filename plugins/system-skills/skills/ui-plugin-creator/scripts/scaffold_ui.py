@@ -12,13 +12,9 @@ POSITIONS = ("left", "right", "bottom", "full", "completion", "window")
 
 
 def registration(name: str, title: str, position: str) -> str:
-    call = (
-        "registry.register_window(plugin_name=NAME, window_id=NAME, widget_class=PluginPage, title=TITLE)"
-        if position == "window"
-        else f"""registry.register_floating_card(
-        plugin_name=NAME, card_id=NAME, widget_class=PluginPage, title=TITLE, container="{position}"
-    )"""
-    )
+    slot = "window" if position == "window" else "card:floating"
+    container = "" if position == "window" else f', container="{position}"'
+    call = f'registry["ui.slots"]("register", slot="{slot}", entry_id=NAME, widget_class=PluginPage, title=TITLE{container})'
     return f"""NAME = {name!r}
 TITLE = {title!r}
 
@@ -67,7 +63,7 @@ def scaffold(root: Path, title: str, position: str, ui: str) -> None:
         "version": "0.1.0",
         "components": {"ui": True},
         "api_version": 2,
-        "capabilities": [],
+        "capabilities": ["ui.slots"],
     }
     # 最后写清单，避免监视器加载一半的代码。
     path = root / ".drifox-plugin" / "plugin.json"

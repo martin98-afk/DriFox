@@ -153,14 +153,14 @@ def _real_socketpair():
 
 def test_find_stream_socket_walks_real_sdk_chain():
     """P0 核心：沿 openai→httpx→httpcore 的真实链能挖到 socket。"""
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
     sock_a, sock_b = _real_socketpair()
     try:
         event_stream = FakeEventStream([], _sdk_like_response(sock_a))
         # 生产调用点是 getattr(response, "response", response)：_EventStream 无
         # .response 时回退自身，故这里同样传 event_stream 本身
-        found = OpenAIChatWorker._find_stream_socket(getattr(event_stream, "response", event_stream))
+        found = ModelExchange._find_stream_socket(getattr(event_stream, "response", event_stream))
         assert found is sock_a, (
             "socket 挖掘必须能穿过 _EventStream._response → Stream.response → httpx .stream "
             "→ _httpcore_stream → _network_stream 这 8 层，否则取消时无法 shutdown"
@@ -180,21 +180,21 @@ def test_find_stream_socket_handles_cycle_without_hanging():
     a, b = Node(), Node()
     a._stream, b._stream = b, a
 
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
     t0 = time.monotonic()
-    assert OpenAIChatWorker._find_stream_socket(a) is None
+    assert ModelExchange._find_stream_socket(a) is None
     assert time.monotonic() - t0 < 1.0, "成环输入必须在毫秒级返回，不能指数级遍历"
 
 
 def test_shutdown_stream_socket_reaches_socket():
     """_shutdown_stream_socket 走同一条链，必须真的让对端读到 EOF。"""
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
     sock_a, sock_b = _real_socketpair()
     try:
         event_stream = FakeEventStream([], _sdk_like_response(sock_a))
-        assert OpenAIChatWorker._shutdown_stream_socket(event_stream) is True
+        assert ModelExchange._shutdown_stream_socket(event_stream) is True
         # shutdown 生效的硬证据：对端 recv 立刻返回空（而不是阻塞到超时）
         sock_b.settimeout(2.0)
         assert sock_b.recv(1) == b"", "shutdown 后对端应读到 EOF"
@@ -208,9 +208,9 @@ def test_shutdown_stream_socket_reaches_socket():
 
 def _make_worker_stub(first: float, streaming: float):
     """最小 worker 桩：__new__ 构造，只装本次需要的状态（不跑 __init__ 的 Qt 初始化）。"""
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    w = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    w = ModelExchange.__new__(ModelExchange)
     w._is_cancelled = False
     w._stream_abort_pending = False
     w._stream_lock = threading.RLock()
@@ -378,7 +378,7 @@ def test_idle_watchdog_does_not_fire_for_cancelled_stream():
 
 def test_idle_timeout_message_mentions_limit():
     """异常文本要带阈值，便于用户/日志辨识这是空闲断开而非 SDK 读超时。"""
-    from plugins.conversation_engine.core.workers.chat_worker import _make_stream_idle_timeout
+    from plugins.conversation_engine.core.workers.model_exchange import _make_stream_idle_timeout
 
     err = _make_stream_idle_timeout(90.0)
     assert "90" in str(err)
@@ -388,9 +388,9 @@ def test_idle_timeout_message_mentions_limit():
 @pytest.mark.parametrize("saw_output,expected", [(False, 180.0), (True, 90.0)])
 def test_stream_idle_seconds_picks_tier(saw_output, expected):
     """两档阈值选择：未输出用首字前档，已输出用流式档。"""
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     worker._stream_saw_output = saw_output
     assert worker._stream_idle_seconds() == expected
 
@@ -414,11 +414,11 @@ def test_idle_timeout_retry_backs_up_partial_content(monkeypatch):
     否则重试成功的新内容会拼到旧内容后面，用户看到重复段落。
     对齐协议错误路径的既有处理（is_retryable_protocol 分支）。
     """
-    from plugins.conversation_engine.core.workers import chat_worker as cw
+    from plugins.conversation_engine.core.workers import model_exchange as cw
 
     monkeypatch.setattr(cw.time, "sleep", lambda s: None)
 
-    worker = cw.OpenAIChatWorker(
+    worker = cw.ModelExchange(
         messages=[],
         session_messages=[],
         llm_config={

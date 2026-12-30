@@ -1045,59 +1045,11 @@ def _ui_dialog(host: Any):
 
 
 def _file_open(host: Any, ctx: Any):
-    """本地文件打开面：注册接管项 + 把路径交给接管链。
-    接口（value_style="value"，pool 值为 dict，直接下标记取）::
-
-        api = caps_for("file.open")
-        api["register_opener"]("preview", can_open, open_file, priority=10)
-        api["open"](path)                    # 接管链 → 无人接管降级系统程序
-        api["open"](path, fallback=False)    # 只走接管链，返回 False 表示无人接管
-
-    接管项存于 UIPluginRegistry（注册面单一真相：宿主调用点、卸载清理、
-    优先级链都在那边），本 provider 只做三件事：把 plugin_name 强制归因成
-    ``ctx.plugin``（插件不能替别人注册）、后台线程派回主线程、把「无人接管」
-    的降级显式化。授权判定（是否声明 file.open）由注册表侧门控。
-    """
-    plugin_name = str(ctx.plugin or "")
-
+    """打开文件或查询接管顺序。接管项统一由 ui.slots 的 file:opener 注册。"""
     def _reg():
         from ..ui_plugin_registry import UIPluginRegistry
 
         return UIPluginRegistry.get_instance()
-
-    def register_opener(
-        opener_id: str,
-        can_open: Any,
-        open_file: Any,
-        priority: int = 0,
-        accepts_meta: bool = False,
-    ) -> bool:
-        if not plugin_name or not str(opener_id or "").strip() or not callable(can_open) or not callable(open_file):
-            logger.warning(f"[Capability] file.open 注册参数不合法（plugin={plugin_name!r} opener={opener_id!r}）")
-            return False
-        try:
-            return bool(
-                _reg().register_file_opener(
-                    plugin_name=plugin_name,
-                    opener_id=str(opener_id),
-                    can_open=can_open,
-                    open_file=open_file,
-                    priority=int(priority),
-                    accepts_meta=bool(accepts_meta),
-                )
-            )
-        except Exception as e:
-            logger.warning(f"[Capability] file.open 注册接管项失败 {opener_id}（{plugin_name}）: {e}")
-            return False
-
-    def unregister_opener(opener_id: str) -> bool:
-        if not plugin_name or not opener_id:
-            return False
-        try:
-            return bool(_reg().unregister_file_opener(plugin_name, str(opener_id)))
-        except Exception as e:
-            logger.warning(f"[Capability] file.open 注销接管项失败 {opener_id}（{plugin_name}）: {e}")
-            return False
 
     def openers() -> list:
         """当前全部接管项（plugin / opener_id / priority），排查「为什么没接管」用。"""
@@ -1139,8 +1091,6 @@ def _file_open(host: Any, ctx: Any):
 
     return {
         "open": open_path,
-        "register_opener": register_opener,
-        "unregister_opener": unregister_opener,
         "openers": openers,
     }
 
@@ -1771,9 +1721,15 @@ def register(registry) -> None:
     registry.register("window.focus_main", _window_focus_main, surface="ui", owner="qt_frontend")
     from .active_session import active_session, session_approval
     from .frontend_panels import panels, preferences
+    from drifox_zero.capabilities import catalog
+
+    from .slots import slots
 
     registry.register("plugin.preferences", preferences, surface="ui", owner="qt_frontend")
 
+    # 旧进程在启动时冻结能力目录，新槽位随下次启动发布，不阻断其它服务的热更新。
+    if catalog.get("ui.slots") is not None:
+        registry.register("ui.slots", slots, surface="ui", owner="qt_frontend")
     registry.register("ui.panels", panels, surface="ui", owner="qt_frontend")
     registry.register("session.approval", session_approval, surface="ui", owner="qt_frontend")
 

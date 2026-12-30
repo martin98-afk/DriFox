@@ -52,7 +52,7 @@ def test_frozen_budget_projection(coding, monkeypatch):
 def test_one_search_delivers_three_complete_definitions(coding, tmp_path):
     import re
 
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
     from plugins.tool_runtime.execution.tool_executor import ToolExecutor
     from tests.core.test_coding_discovery import _dispatch
 
@@ -65,7 +65,7 @@ def test_one_search_delivers_three_complete_definitions(coding, tmp_path):
     )
     assert [name for name, _ in blocks] == list(wanted)
     approved = []
-    worker = OpenAIChatWorker(
+    worker = ModelExchange(
         [],
         [],
         {},

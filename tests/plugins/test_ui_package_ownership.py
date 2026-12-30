@@ -16,6 +16,9 @@ from tools.eol_guard import write_text_keep_eol as write
 def ui(qapp, monkeypatch):
     reg = UIPluginRegistry()
     reg.timeline = []
+    observer = ModuleType("_test_ui_timeline")
+    observer.timeline = reg.timeline
+    monkeypatch.setitem(sys.modules, observer.__name__, observer)
     caps = CapabilityRegistry()
     monkeypatch.setattr(CapabilityRegistry, "_instance", caps)
     yield reg, caps
@@ -31,8 +34,8 @@ def make(root, label):
     write(
         ui / "__init__.py",
         "from .nested.detail import label\n"
-        "def register_ui(reg): reg.timeline.append((__name__, label))\n"
-        "def unload_ui(reg): reg.timeline.append((__name__, 'stop-' + label))\n",
+        "from _test_ui_timeline import timeline\ndef register_ui(reg): timeline.append((__name__, label))\n"
+        "def unload_ui(reg): timeline.append((__name__, 'stop-' + label))\n",
     )
     return root
 
@@ -70,7 +73,7 @@ def test_new_entry_can_retire_invalid_dependency(tmp_path, ui):
     assert reg.load_plugin("ownership-new-entry", root)
     package = reg.timeline[0][0]
     write(root / "ui/nested/detail.py", "def unfinished(")
-    write(root / "ui/__init__.py", "def register_ui(reg): reg.timeline.append((__name__, 'new'))")
+    write(root / "ui/__init__.py", "from _test_ui_timeline import timeline\ndef register_ui(reg): timeline.append((__name__, 'new'))")
     assert reg.reload_plugin("ownership-new-entry", root)
     assert reg.timeline[-1] == (package, "new")
     assert package + ".nested.detail" not in sys.modules

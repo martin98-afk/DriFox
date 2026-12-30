@@ -3,7 +3,7 @@
 
 注册组件：
 
-1. **full 容器浮动卡**（``register_floating_card``）
+1. **full 容器浮动卡**（``card:floating``）
    - card_id = ``assistant_hub``
    - container = ``full``
    - widget_class = ``AssistantCardWidget``（左列表 + 右 Tab 编辑器）
@@ -136,9 +136,10 @@ def _on_mention_selected(entry: dict, ctx: dict) -> None:
 
 def _register_mention_provider(registry) -> None:
     try:
-        registry.register_mention_provider(
-            plugin_name="assistant_hub",
-            provider_id=_MENTION_PROVIDER_ID,
+        registry["ui.slots"](
+            "register",
+            slot="input:mention",
+            entry_id=_MENTION_PROVIDER_ID,
             list_func=_mention_list_func,
             on_selected=_on_mention_selected,
         )
@@ -209,15 +210,17 @@ def _identity_avatar(ctx: dict) -> str:
 
 def _register_identity_providers(registry) -> None:
     try:
-        registry.register_identity_name_provider(
-            plugin_name="assistant_hub",
-            provider_id=_IDENTITY_PROVIDER_ID,
+        registry["ui.slots"](
+            "register",
+            slot="identity:name",
+            entry_id=_IDENTITY_PROVIDER_ID,
             resolve_func=_identity_name,
             priority=100,
         )
-        registry.register_identity_avatar_provider(
-            plugin_name="assistant_hub",
-            provider_id=_IDENTITY_PROVIDER_ID,
+        registry["ui.slots"](
+            "register",
+            slot="identity:avatar",
+            entry_id=_IDENTITY_PROVIDER_ID,
             resolve_func=_identity_avatar,
             priority=100,
         )
@@ -456,9 +459,10 @@ def _register_welcome_tab(reg) -> None:
         logger.warning("[assistant_hub] 欢迎卡片面板模块不可用，跳过 tab 注册")
         return
     try:
-        reg.register_welcome_tab(
-            plugin_name="assistant_hub",
-            mode_key=_WELCOME_TAB_MODE,
+        reg["ui.slots"](
+            "register",
+            slot="welcome:tab",
+            entry_id=_WELCOME_TAB_MODE,
             label="🤖 助手",
             render_func=_render_assistants_welcome,
             priority=10,
@@ -474,11 +478,7 @@ def _register_welcome_tab(reg) -> None:
             (mod.ACTION_PRIMARY, _on_welcome_primary),
         )
         for action, handler in actions:
-            reg.register_welcome_action(
-                plugin_name="assistant_hub",
-                action=action,
-                handler=handler,
-            )
+            reg["ui.slots"]("register", slot="welcome:action", entry_id=action, handler=handler)
         logger.debug(
             "[assistant_hub] 已注册欢迎卡片「助手」tab + 动作: "
             + ", ".join(a for a, _ in actions)
@@ -702,9 +702,10 @@ def refresh_persona_tag_renderers() -> None:
         for tag in _persona_block_tags():
             if tag in registered:
                 continue
-            reg.register_tag_renderer(
-                plugin_name="assistant_hub",
-                tag_name=tag,
+            reg["ui.slots"](
+                "register",
+                slot="message:tag",
+                entry_id=tag,
                 render_func=_make_tag_renderer(tag),
                 priority=10,
             )
@@ -740,9 +741,10 @@ def register_ui(registry) -> None:
     icon_light = str(Path(icons_dir) / "icon_light.svg")
 
     # ── full 容器浮动卡 ──
-    registry.register_floating_card(
-        plugin_name="assistant_hub",
-        card_id=CARD_ID,
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id=CARD_ID,
         widget_class=_create_page,
         container="full",
         title="助手中心",

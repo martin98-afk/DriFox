@@ -20,6 +20,7 @@
         "_plugin_marketplace_ui"
     ],
     "capabilities": [
+        "ui.slots",
         "ui.icons",
         "config.read",
         "input.write",

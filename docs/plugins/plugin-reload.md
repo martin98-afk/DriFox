@@ -251,7 +251,7 @@ def __drifox_health__():
 
 适用于可信任的卡片和窗口。清单声明 `"components": {"ui": true}` 及 `"ui_worker": {"actions": ["calculate"], "timeout_ms": 3000}`。与 `ui_process`、`service_process` 互斥。先升级宿主，再切换清单，切换隔离方式需要重新启动宿主。严格隔离模式会在导入第三方原生入口前拒绝它。
 
-- `ui/__init__.py` 通过 `register_ui(registry)` 注册本插件的 `register_floating_card` 或 `register_window`。原生 QWidget 在主线程接收 Qt 的布局、字体、主题、鼠标、键盘和输入法事件。不要在视图中导入业务模块、等待计算或执行阻塞 I/O。
+- `ui/__init__.py` 通过 `register_ui(registry)` 注册本插件的 `card:floating` 或 `window`。原生 QWidget 在主线程接收 Qt 的布局、字体、主题、鼠标、键盘和输入法事件。不要在视图中导入业务模块、等待计算或执行阻塞 I/O。
 - 控件初始化后，宿主调用 `bind_worker(self, port)`。在此保存端口并请求首份数据。调用 `port.submit("calculate", payload, self.render)` 提交一个 JSON 参数，立即返回是否受理。业务结果经队列回到原生视图线程，`render(result)` 只做短小的显示更新。
 - 每个视图实例惰性创建独立进程。子进程从快照装载 `ui/worker.py` 中同名的 `def calculate(payload)`，允许使用相对导入。入口不会执行视图的注册代码。只发送 JSON 数据，消息上限 4 MiB，保留 `health`、`dump`、`restore` 三个协议名称。工作进程不收宿主对象、Qt 事件或画面。
 - 同一视图一次只执行一个请求，另有 32 个等待位置。只有可替换的连续状态才使用 `replace=True`，仅合并队尾同名且同为可替换的请求。鼠标按下、释放、键盘、命令等离散操作保留原顺序。界面先处理鼠标跟随和拖影，再异步提交落点。
@@ -292,13 +292,19 @@ class Counter(QPushButton):
 
 
 def register_ui(registry):
-    registry.register_window("example-view", "example-main", Counter)
-    registry.register_floating_card("example-view", "example-side", Counter, container="right")
+    registry["ui.slots"]("register", slot="window", entry_id="example-main", widget_class=Counter)
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="example-side",
+        widget_class=Counter,
+        container="right",
+    )
 ```
 
 默认情况下，普通窗口与卡片走原生注册路径。只有在严格隔离模式下才会尝试静态识别无能力、无依赖目录、仅含简单字面量注册的旧插件并转为隔离视图。显式声明 `ui_process` 的旧插件继续在子进程执行，不会自动提升到宿主执行。欢迎页返回 HTML 片段，由宿主渲染，不经过卡片截图通道。
 
-`ui_process.lazy` 可设为 `true`，初次显示才启动。独立欢迎页可声明 `"tabs": [{"id": "calendar", "title": "日历"}]`，使用 `register_welcome_tab` 注册，子进程仅接收 `is_dark`。HTML 片段上限 512 KiB，渲染完成按 mode_key 通知宿主。进程隔离不校验 HTML 的安全性。启动前指定 `DRIFOX_REQUIRE_ISOLATED_UI=1` 可以在 UI 入口导入前拒绝未隔离的第三方 UI，默认保留旧版兼容行为。此开关不隔离其他组件。
+`ui_process.lazy` 可设为 `true`，初次显示才启动。独立欢迎页可声明 `"tabs": [{"id": "calendar", "title": "日历"}]`，使用 `welcome:tab` 注册，子进程仅接收 `is_dark`。HTML 片段上限 512 KiB，渲染完成按 mode_key 通知宿主。进程隔离不校验 HTML 的安全性。启动前指定 `DRIFOX_REQUIRE_ISOLATED_UI=1` 可以在 UI 入口导入前拒绝未隔离的第三方 UI，默认保留旧版兼容行为。此开关不隔离其他组件。
 
 独立窗口和卡片可在 QWidget 上实现 `LIVE_SCHEMA`、`dump_live()` 和 `restore_live(version, data)`，后者在新控件上原地恢复并明确返回 `True`。可再用 `validate_live()` 检查结果。数据通过受限 JSON 消息传输，不能携带对象引用。候选未确认恢复时保留旧进程。有状态视图在新进程处理成功请求后不再回退到过时的旧状态。无迁移协议的控件仍按重建处理。
 

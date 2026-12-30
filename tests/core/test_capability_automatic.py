@@ -241,13 +241,13 @@ def test_test_command_after_setup_empty_and_spoofed_summary(direct, tmp_path):
 
 
 def test_worker_repairs_pinned_plugin_without_search_or_checks(direct, monkeypatch, qapp):
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     replies = iter(["{}", '{"total":42}'])
     direct.add("totals", "查询销售总额", lambda: sdk.ToolResult(True, content=next(replies)))
     session = ChatSession()
     session.add_user_message("返回 JSON 字段 total 的原值", _turn_id="turn")
-    worker = OpenAIChatWorker(
+    from tests.runtime_probe import drive, model_probe
+    worker = model_probe(
         messages=session.get_context_messages(),
         session_messages=session.get_context_messages(),
         session_id=session.session_id,
@@ -275,9 +275,9 @@ def test_worker_repairs_pinned_plugin_without_search_or_checks(direct, monkeypat
     monkeypatch.setattr(worker, "_make_api_call", model)
     monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
     monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
-    worker.finished_with_messages.connect(session.set_messages)
-    worker.error_occurred.connect(errors.append)
-    worker.run()
+    worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+    worker._owner.error_occurred.connect(errors.append, mode="direct")
+    drive(worker)
     assert not errors
     assert len(requests) == 3 and "按原样给出" in str(requests[-1])
     assert "capability-quality" not in str(session.messages)

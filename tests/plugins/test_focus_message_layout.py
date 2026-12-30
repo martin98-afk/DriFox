@@ -33,7 +33,7 @@ def test_streaming_plan(focus):
 
 def test_live_phase_boundaries_match_reopened_history(focus, qtbot):
     from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display, to_api_message
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
     from plugins.qt_frontend.widgets.message_card import MessageCard
     from plugins.qt_frontend.widgets.ui_helpers import render_batch_to_assistant_card
 
@@ -50,7 +50,7 @@ def test_live_phase_boundaries_match_reopened_history(focus, qtbot):
         live.append_text(body[2:])
         live.finish_output_phase(phase)
         original = [{"role": "assistant", "content": body}]
-        tagged = OpenAIChatWorker._display_sequence(original, phase)
+        tagged = ModelExchange._display_sequence(original, phase)
         assert original == [{"role": "assistant", "content": body}]
         assert "_output_phase" not in to_api_message(tagged[0])
         history.extend(tagged)
@@ -179,13 +179,13 @@ def test_stop_hook_live_phases_match_session_messages(qapp):
 
     worker = _make_worker(queue.Queue())
     phases = []
-    worker.output_phase_finished.connect(phases.append)
+    from tests.runtime_probe import drive
+    worker._owner.output_phase_finished.connect(phases.append,mode="direct")
 
-    def inject(event, messages, session_messages, **kwargs):
+    def inject(event, messages, session_messages, data):
         if event == "Stop":
             hook = {"role": "user", "_hook_event": "Stop", "content": "继续核实"}
             messages.append(hook)
-            session_messages.append(hook)
 
     replies = iter([("先检查", True), ("总结", False), ("续轮核实", True), ("续轮答复", False)])
 
@@ -193,15 +193,17 @@ def test_stop_hook_live_phases_match_session_messages(qapp):
         body, uses_tool = next(replies)
         assert all("_output_phase" not in message for message in messages)
         worker._response_chunks = [body]
+        if uses_tool:
+            worker._current_tool_calls[body]=dict(id=body,function=dict(name="sample",arguments="{}"))
         return uses_tool, False
 
     worker._make_api_call = model_call
-    worker._build_response_message_sequence = lambda *args: [{"role": "assistant", "content": worker._response_chunks[0]}]
-    worker._execute_all_tools = lambda: []
-    worker._trigger_worker_hook = inject
-    worker.run()
+    worker._owner._tools=[{"function":{"name":"sample"}}]
+    worker._owner._invoke=lambda *_: dict(ok=True,content="done")
+    worker._owner._assistant_hook = inject
+    drive(worker)
     assert phases == ["process", "final", "stop_continuation", "stop_continuation"]
-    saved = worker.finished_with_messages.emitted[-1][0]
+    saved = worker._owner._current_session_messages
     assert [msg["_output_phase"] for msg in saved if msg["role"] == "assistant"] == phases
 
 

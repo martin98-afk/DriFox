@@ -30,10 +30,10 @@ def test_conversation_config_default_hook_policy_all():
 def test_chat_worker_normalizes_hook_policy():
     """ChatWorker 构造：None/非法值归一化为 ALL（兼容旧调用方）"""
     from plugins.conversation_engine.core.conversation.config import HookPolicy
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
     def make(policy):
-        return OpenAIChatWorker(
+        return ModelExchange(
             messages=[{"role": "user", "content": "hi"}],
             session_messages=[],
             llm_config={},
@@ -48,9 +48,9 @@ def test_chat_worker_normalizes_hook_policy():
 def test_worker_hook_blocked_by_policy():
     """消息级拦截：policy != ALL 时 _trigger_worker_hook 直接返回 None（不触发任何全局 hook）"""
     from plugins.conversation_engine.core.conversation.config import HookPolicy
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    worker = OpenAIChatWorker(
+    worker = ModelExchange(
         messages=[{"role": "user", "content": "hi"}],
         session_messages=[],
         llm_config={},
@@ -78,7 +78,7 @@ def test_worker_hook_blocked_by_policy():
     assert _Sentinel.triggered is False
 
 
-def test_executor_passes_hook_policy_to_worker():
+def test_executor_passes_hook_policy_to_worker(monkeypatch):
     """ConversationExecutor 把 config.hook_policy 传进 worker_kwargs"""
     from unittest.mock import MagicMock
 
@@ -101,12 +101,12 @@ def test_executor_passes_hook_policy_to_worker():
     session.get_context_messages.return_value = []
     core.session_manager.get_current_session.return_value = session
 
+    monkeypatch.setattr("plugins.conversation_engine.core.conversation.runtime_connection.RuntimeConnection", factory)
     ex = ConversationExecutor(
         core=core,
         config=ConversationConfig(hook_policy=HookPolicy.NONE),
         tool_executor=None,
         agent_manager=None,
-        worker_factory=factory,
     )
     ex.execute(messages=[], llm_config={}, tools=[])
     assert captured.get("hook_policy") == HookPolicy.NONE

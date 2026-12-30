@@ -431,6 +431,135 @@ class ToolExecutor:
                 llm_config = None
         return engine_usage.snapshot_usage_for_hooks(self._backend, session=session, llm_config=llm_config)
 
+    def _trigger_pre_tool_use(self, tool_name, args, local_session_id, trigger_hooks, hook_context, hook_messages, expected):
+        # Trigger PreToolUse hook（同步执行，支持跳过和输出回填）
+        # trigger_hooks=False 时整体跳过（引擎 HookPolicy.NONE）。
+        # 仅有 PostToolUse 时，由它自行提取最近用户消息。
+        current_message_text = None
+        if trigger_hooks and self._backend and _has_tool_hooks(self._backend.hook_manager, "PreToolUse"):
+            _normalized_input = _hook_tool_input(args, pre=True)
+
+            # 调用方 hook context 覆盖（如 subagent 传入 current_role="subagent"）
+            _hook_ctx = hook_context or {}
+
+            context = {
+                "project_root": self._resolve_session_workdir(local_session_id) or os.getcwd(),
+                # Claude Code 风格工具名（PascalCase），使第三方插件能通过
+                # 'Edit|Write|MultiEdit' 等大小写敏感匹配识别工具
+                "tool_name": ToolNameMapper.to_claude_style(tool_name),
+                # 保留 DriFoxx 原生小写名（向后兼容）
+                "tool_name_native": tool_name,
+                # Claude Code 兼容字段（字段名已标准化）
+                "tool_input": _normalized_input,
+                "session_id": local_session_id,
+                # 默认角色：主智能体。调用方可通过 hook_context 覆盖
+                "current_role": _hook_ctx.get("current_role", "primary"),
+                "is_subagent_call": _hook_ctx.get("is_subagent_call", False),
+                "is_team_member": (
+                    _hook_ctx["is_team_member"]
+                    if "is_team_member" in _hook_ctx
+                    else self._check_team_member(local_session_id)
+                ),
+            }
+            file_path = args.get("path") or args.get("file")
+            if file_path:
+                context["file"] = file_path
+            # 将工具参数注入 context，供 hook 脚本通过 stdin JSON 读取
+            # webfetch 需要 url，websearch 需要 query，bash 需要 command
+            if "url" in args:
+                context["url"] = args["url"]
+            if "query" in args:
+                context["query"] = args["query"]
+            if "command" in args:
+                context["command"] = args["command"]
+            if "format" in args:
+                context["format"] = args["format"]
+            # 完整的 args（DriFoxx 自有格式，向后兼容）
+            context["args"] = args
+            current_message_text = ""
+            if self._backend.session_manager:
+                session = self._backend.get_current_session(local_session_id or None)
+                if session and hasattr(session, "messages"):
+                    for msg in reversed(session.messages):
+                        if msg.get("role") == "user":
+                            current_message_text = engine_messages.content_to_text(msg.get("content", ""))
+                            break
+
+            # 同步执行 PreToolUse hooks
+            results = self._backend.hook_manager.trigger_event(
+                "PreToolUse",
+                context=context,
+                current_message=current_message_text,
+                trigger_async=False,  # 关键：同步执行，才能检测 BLOCK 决策
+                skip_finished_callback=hook_messages is not None,
+            )
+
+            # 检查是否有 hook 要求跳过工具执行（exit 2 或 JSON {"decision":"block"}）
+            for result in results:
+                if result.decision == hook_events.HookDecision.BLOCK:
+                    # Hook 要求跳过工具执行，将 hook 输出作为工具结果回填
+                    logger.info(
+                        f"[ToolExecutor] PreToolUse hook BLOCK: {tool_name}, output={result.output[:100] if result.output else 'empty'}"
+                    )
+
+                    # 🔧 Claude Code 语义对齐：BLOCK 时 hook 输出只通过 result.content 传递，
+                    # 不同时走队列。避免 _inject_pending_pretool_messages() 和
+                    # _build_response_message_sequence(tool_results) 双重注入。
+                    # 清空队列中本应属于此 BLOCK hook 的输出（如果 add_output_to_context=True）。
+                    _q = getattr(self._backend, "_pre_tool_message_queue", None)
+                    if hook_messages is None and _q is not None:
+                        import queue as _queue
+
+                        while True:
+                            try:
+                                _q.get_nowait()
+                                _q.task_done()
+                            except _queue.Empty:
+                                break
+
+                    if expected is not None:
+                        return current_message_text, ToolResult(False, error=result.output or "调用被 PreToolUse 阻止")
+                    # 返回 hook 输出作为工具结果（单来源：result.content）
+                    return current_message_text, ToolResult(
+                        True,
+                        content=result.output
+                        or f"Tool '{tool_name}' was blocked by PreToolUse hook (exit code 2 / decision:block).",
+                    )
+
+            if hook_messages is not None:
+                from ..dependencies import session_hooks
+
+                for r in results:
+                    if r.success and r.add_to_context and r.output and r.output.strip():
+                        hook_messages.append({
+                            "role": "user", "_hook_event": "PreToolUse",
+                            "content": session_hooks.format_hook_output("PreToolUse", r.output, r.status_message),
+                        })
+
+        return current_message_text, None
+
+    @staticmethod
+    def guard_native_tool(name, args):
+        from ..toolkit.self_guard import guard_tool_call
+
+        if reason := guard_tool_call(name, args):
+            raise PermissionError(reason)
+
+    def runtime_hook(self, event, name, args, session_id, output, messages, *, context=None, usage=None):
+        """只处理运行时指定的一次钩子，不执行工具。返回阻止原因或替换后的正文。"""
+        if event == "PreToolUse":
+            _, block = self._trigger_pre_tool_use(name, args, session_id, True, context, messages, True)
+            return {"blocked": block.error} if block is not None else {}
+        if event != "PostToolUse":
+            raise ValueError(event)
+        ok = output.get("ok", False)
+        text = output.get("content", "")
+        result = ToolResult(ok, content=text, error=None if ok else text)
+        self._trigger_post_tool_use(
+            name, args, result, session_id=session_id, hook_messages=messages, projected_usage=usage
+        )
+        return {"content": result.content} if result.content != text else {}
+
     def _trigger_post_tool_use(
         self,
         tool_name: str,
@@ -928,109 +1057,11 @@ class ToolExecutor:
             )
             return ToolResult(False, error=_self_kill_reason)
 
-        # Trigger PreToolUse hook（同步执行，支持跳过和输出回填）
-        # trigger_hooks=False 时整体跳过（引擎 HookPolicy.NONE）。
-        # 仅有 PostToolUse 时，由它自行提取最近用户消息。
-        current_message_text = None
-        if trigger_hooks and self._backend and _has_tool_hooks(self._backend.hook_manager, "PreToolUse"):
-            _normalized_input = _hook_tool_input(args, pre=True)
-
-            # 调用方 hook context 覆盖（如 subagent 传入 current_role="subagent"）
-            _hook_ctx = hook_context or {}
-
-            context = {
-                "project_root": self._resolve_session_workdir(local_session_id) or os.getcwd(),
-                # Claude Code 风格工具名（PascalCase），使第三方插件能通过
-                # 'Edit|Write|MultiEdit' 等大小写敏感匹配识别工具
-                "tool_name": ToolNameMapper.to_claude_style(tool_name),
-                # 保留 DriFoxx 原生小写名（向后兼容）
-                "tool_name_native": tool_name,
-                # Claude Code 兼容字段（字段名已标准化）
-                "tool_input": _normalized_input,
-                "session_id": local_session_id,
-                # 默认角色：主智能体。调用方可通过 hook_context 覆盖
-                "current_role": _hook_ctx.get("current_role", "primary"),
-                "is_subagent_call": _hook_ctx.get("is_subagent_call", False),
-                "is_team_member": (
-                    _hook_ctx["is_team_member"]
-                    if "is_team_member" in _hook_ctx
-                    else self._check_team_member(local_session_id)
-                ),
-            }
-            file_path = args.get("path") or args.get("file")
-            if file_path:
-                context["file"] = file_path
-            # 将工具参数注入 context，供 hook 脚本通过 stdin JSON 读取
-            # webfetch 需要 url，websearch 需要 query，bash 需要 command
-            if "url" in args:
-                context["url"] = args["url"]
-            if "query" in args:
-                context["query"] = args["query"]
-            if "command" in args:
-                context["command"] = args["command"]
-            if "format" in args:
-                context["format"] = args["format"]
-            # 完整的 args（DriFoxx 自有格式，向后兼容）
-            context["args"] = args
-            current_message_text = ""
-            if self._backend.session_manager:
-                session = self._backend.get_current_session(local_session_id or None)
-                if session and hasattr(session, "messages"):
-                    for msg in reversed(session.messages):
-                        if msg.get("role") == "user":
-                            current_message_text = engine_messages.content_to_text(msg.get("content", ""))
-                            break
-
-            # 同步执行 PreToolUse hooks
-            results = self._backend.hook_manager.trigger_event(
-                "PreToolUse",
-                context=context,
-                current_message=current_message_text,
-                trigger_async=False,  # 关键：同步执行，才能检测 BLOCK 决策
-                skip_finished_callback=hook_messages is not None,
-            )
-
-            # 检查是否有 hook 要求跳过工具执行（exit 2 或 JSON {"decision":"block"}）
-            for result in results:
-                if result.decision == hook_events.HookDecision.BLOCK:
-                    # Hook 要求跳过工具执行，将 hook 输出作为工具结果回填
-                    logger.info(
-                        f"[ToolExecutor] PreToolUse hook BLOCK: {tool_name}, output={result.output[:100] if result.output else 'empty'}"
-                    )
-
-                    # 🔧 Claude Code 语义对齐：BLOCK 时 hook 输出只通过 result.content 传递，
-                    # 不同时走队列。避免 _inject_pending_pretool_messages() 和
-                    # _build_response_message_sequence(tool_results) 双重注入。
-                    # 清空队列中本应属于此 BLOCK hook 的输出（如果 add_output_to_context=True）。
-                    _q = getattr(self._backend, "_pre_tool_message_queue", None)
-                    if hook_messages is None and _q is not None:
-                        import queue as _queue
-
-                        while True:
-                            try:
-                                _q.get_nowait()
-                                _q.task_done()
-                            except _queue.Empty:
-                                break
-
-                    if expected is not None:
-                        return ToolResult(False, error=result.output or "调用被 PreToolUse 阻止")
-                    # 返回 hook 输出作为工具结果（单来源：result.content）
-                    return ToolResult(
-                        True,
-                        content=result.output
-                        or f"Tool '{tool_name}' was blocked by PreToolUse hook (exit code 2 / decision:block).",
-                    )
-
-            if hook_messages is not None:
-                from ..dependencies import session_hooks
-
-                for r in results:
-                    if r.success and r.add_to_context and r.output and r.output.strip():
-                        hook_messages.append({
-                            "role": "user", "_hook_event": "PreToolUse",
-                            "content": session_hooks.format_hook_output("PreToolUse", r.output, r.status_message),
-                        })
+        current_message_text, blocked = self._trigger_pre_tool_use(
+            tool_name, args, local_session_id, trigger_hooks, hook_context, hook_messages, expected
+        )
+        if blocked is not None:
+            return blocked
 
         # 必填字段需区分缺失与合法的 false、0 和清空列表。保留对空字符串的原有保护。
         missing = [key for key in self.required_for_call(tool_name, args) if not args.get(key)]

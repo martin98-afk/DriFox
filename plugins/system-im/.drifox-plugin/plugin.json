@@ -22,6 +22,7 @@
     },
     "config_keys": ["service_enabled"],
     "capabilities": [
+        "ui.slots",
         "service.system-im:register_platform",
         "service.system-im:send",
         "service.system-im:platforms",

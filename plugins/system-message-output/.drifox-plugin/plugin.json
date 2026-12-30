@@ -6,7 +6,7 @@
   "version": "0.3.0",
   "type": "system",
   "api_version": 2,
-  "capabilities": ["plugin.config.read", "plugin.config.write", "config.read", "tool.read"],
+  "capabilities": ["ui.slots", "plugin.config.read", "plugin.config.write", "config.read", "tool.read"],
   "config_schema": {"title": "流式输出方式", "fields": [
     {"key": "mode_id", "type": "text", "label": "输出方式", "default": ""}
   ]},

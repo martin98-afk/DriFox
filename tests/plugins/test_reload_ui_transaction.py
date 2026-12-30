@@ -13,21 +13,23 @@ NAME = "transaction-view"
 MODULE = "ui_plugin_transaction_view"
 ENTRY = """
 from .nested.value import version
+from _test_ui_reload import updates
 def register_ui(registry):
-    registry.updates.append(version)
+    updates.append(version)
 def unload_ui(registry):
-    registry.updates.append("unloaded")
+    updates.append("unloaded")
 """
 
 
 @pytest.fixture
-def loaded(tmp_path, qapp):
+def loaded(tmp_path, qapp, monkeypatch):
     ui = tmp_path / "ui"
     (ui / "nested").mkdir(parents=True)
     write_text_keep_eol(ui / "__init__.py", ENTRY)
     write_text_keep_eol(ui / "nested/value.py", "version = 1")
     registry = UIPluginRegistry()
     registry.updates = []
+    monkeypatch.setitem(sys.modules, "_test_ui_reload", SimpleNamespace(updates=registry.updates))
     try:
         assert registry.load_plugin(NAME, tmp_path)
         assert registry.updates == [1]

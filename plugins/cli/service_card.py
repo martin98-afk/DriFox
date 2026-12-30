@@ -16,7 +16,7 @@ def service_card_template(name, cid, *, data=False):
         "api_version": 2,
         "version": "0.1.0",
         "components": {"ui": True},
-        "capabilities": ["task.background", cid],
+        "capabilities": ["ui.slots", "task.background", cid],
         "dependencies": {"plugins": {owner: "*"}},
     }
     source = _CARD.replace("{plugin}", repr(name)).replace("{service}", repr(cid))
@@ -186,9 +186,8 @@ class ServiceCard(QWidget):
 
 
 def register_ui(registry):
-    registry.register_floating_card(
-        plugin_name=NAME,
-        card_id=NAME,
+    registry["ui.slots"](
+        "register", slot="card:floating", entry_id=NAME,
         widget_class=ServiceCard,
         title=NAME,
         container="right",

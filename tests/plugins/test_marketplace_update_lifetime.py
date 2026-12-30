@@ -31,7 +31,8 @@ def test_deferred_controller_receives_current_registry(registered):
     page = registry.get_floating_cards()[NAME].widget_class()
     try:
         assert page._ctl is not None
-        assert ui.controller.ui_registry is registry
+        assert ui.controller.ui_registry is ui.ui_registry
+        assert not hasattr(ui.controller.ui_registry, "_registry")
     finally:
         page.deleteLater()
 

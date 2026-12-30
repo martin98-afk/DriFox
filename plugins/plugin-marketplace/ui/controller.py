@@ -83,16 +83,19 @@ _EXPLORE_GROUP_SIZE = 6
 _PAGE_SIZE = 24
 
 _UI_KIND_LABELS = {
-    "register_floating_card": "浮动卡片",
-    "register_settings_card": "设置卡片",
-    "register_sidebar_item": "侧边栏项",
-    "register_input_button": "输入框按钮",
-    "register_context_menu_action": "右键菜单",
-    "register_content_renderer": "内容渲染器",
-    "register_message_factory": "消息工厂",
-    "register_welcome_tab": "欢迎页签",
-    "register_workspace_page": "工作区页面",
-    "register_slot_entry": "插槽入口",
+    "window": "独立窗口",
+    "card:floating": "浮动卡片",
+    "settings": "设置卡片",
+    "settings-tab": "设置页",
+    "sidebar": "侧边栏项",
+    "toolbar:input": "输入框按钮",
+    "menu": "右键菜单",
+    "message:content": "内容渲染器",
+    "message:factory": "消息工厂",
+    "welcome:tab": "欢迎页签",
+    "workspace:page": "工作区页面",
+    "workbench:page": "工作台页面",
+    "titlebar:list": "标题栏列表",
 }
 
 _PROXY_MODES = (
@@ -274,10 +277,16 @@ def collect_plugin_contents(plugin_dir: Optional[Path]) -> dict:
         ui_list: list = []
         for call in _ast_calls(ui_init):
             func = call.func
-            if not getattr(func, "attr", "").startswith("register_"):
+            if not call.args or not isinstance(call.args[0], ast.Constant) or call.args[0].value != "register":
                 continue
-            kind = _UI_KIND_LABELS.get(func.attr, func.attr)
-            label = _kw_str(call, "title", "card_id", "type_name")
+            if not ((isinstance(func, ast.Subscript) and isinstance(func.slice, ast.Constant)
+                     and func.slice.value == "ui.slots") or (isinstance(func, ast.Name) and func.id == "slots")):
+                continue
+            slot = _kw_str(call, "slot")
+            if not slot:
+                continue
+            kind = _UI_KIND_LABELS.get(slot, _UI_KIND_LABELS.get(slot.partition(":")[0], slot))
+            label = _kw_str(call, "title", "label", "entry_id")
             ui_list.append(f"{label}（{kind}）" if label else kind)
         if ui_list:
             contents["ui"] = ui_list
@@ -1977,13 +1986,13 @@ class MarketplaceController(QObject):
 
     def _reload_plugin_ui_on_gui(self, name: str) -> None:
         try:
-
+            from .installer import plugin_control
 
             pm = extensions_manager()
             pm.rescan_plugin(name)
             plugin = pm.get_plugin(name)
-            if plugin is not None and plugin.has_component("ui") and ui_registry is not None:
-                ui_registry.load_plugin(name, plugin.path)
+            if plugin is not None and plugin.has_component("ui"):
+                plugin_control()["reload_ui"](name)
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[Marketplace] 更新后重载插件 UI({name}) 失败（忽略）: {e}")
 

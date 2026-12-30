@@ -223,9 +223,9 @@ def _elided_label():
 
 
 def _entries():
-    from .. import ui_plugin_registry
+    from .. import frontend
 
-    return exports(ui_plugin_registry, "UIPluginRegistry", "load_ui_command_shortcuts", "save_ui_command_shortcut")
+    return exports(frontend, "view_controls")
 
 
 def _file_undo_review():

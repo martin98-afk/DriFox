@@ -12,15 +12,21 @@ _controller = None
 
 def register_ui(registry):
     global _controller
-    registry.register_card_inline_panel(
-        plugin_name=_PLUGIN, panel_id="file-changes", widget_class=FileChangesPanel, order=30, title="更改", icon="差异对比"
+    registry["ui.slots"](
+        "register",
+        slot="message:inline",
+        entry_id="file-changes",
+        widget_class=FileChangesPanel,
+        order=30,
+        title="更改",
+        icon="差异对比",
     )
-    registry.register_context_menu_action(
-        _PLUGIN,
-        "view-changes",
-        "message_card",
-        "查看差异",
-        open_card_diff,
+    registry["ui.slots"](
+        "register",
+        slot="menu:message_card",
+        entry_id="view-changes",
+        label="查看差异",
+        action_func=open_card_diff,
         enabled_func=lambda ctx: getattr(ctx.get("card"), "role", None) == "assistant",
     )
     _controller = ChangesController()

@@ -9,7 +9,6 @@ import pytest
 
 from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 from plugins.tool_runtime.runtime.capability_delivery import DeliveryReview, action_request
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 from drifox_zero import sdk
 from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
 from plugins.conversation_engine.session_events import TurnEvents
@@ -33,7 +32,8 @@ def run(lab, monkeypatch, tmp_path, qapp):
     def execute(sequence, task=TASK):
         prepared, _ = _worker(lab, task)
         session = ChatSession(messages=prepared.session_messages)
-        worker = OpenAIChatWorker(
+        from tests.runtime_probe import drive, model_probe
+        worker = model_probe(
             messages=session.get_context_messages(),
             session_messages=session.get_context_messages(),
             session_id=session.session_id,
@@ -67,12 +67,12 @@ def run(lab, monkeypatch, tmp_path, qapp):
         monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
         monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
         activity = []
-        worker.context_activity.connect(activity.append)
-        worker.finished_with_messages.connect(session.set_messages)
-        worker.finished_with_content.connect(final.append)
-        worker.content_received.connect(streamed.append)
-        worker.error_occurred.connect(errors.append)
-        worker.run()
+        worker._owner.context_activity.connect(activity.append, mode="direct")
+        worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+        worker._owner.finished_with_content.connect(final.append, mode="direct")
+        worker._owner.content_received.connect(streamed.append, mode="direct")
+        worker._owner.error_occurred.connect(errors.append, mode="direct")
+        drive(worker)
         assert not errors and len(final) == 1
         assert "".join(streamed) == session.messages[-1]["content"] == final[0]
         assert "capability-delivery" not in str(session.messages)

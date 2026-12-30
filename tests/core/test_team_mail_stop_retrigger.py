@@ -4,7 +4,7 @@
 对应 T1 诊断报告修复方案 P0-1 / P0-2 / P1-3：
 - P0-1：_on_team_mailbox_changed / _rearm_team_watcher 只对新邮件 id 响应，
   状态写回（mark_mail_running/pending/done 改写同一文件）不回流重触发；
-- P0-2：_cancel_with_stop_hook 排空 _hook_message_queue 中的 TeamMail 残留；
+- P0-2：_reclaim_pending_interjects_on_exit 排空 _hook_message_queue 中的 TeamMail 残留；
 - P1-3：_check_and_process_pending 停止后 1s 冷却期内不自动拉起 pending 邮件。
 """
 
@@ -15,7 +15,7 @@ from types import MethodType, SimpleNamespace
 import pytest
 
 from plugins.tool_runtime.team import team_manager as tm_mod
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
@@ -126,16 +126,15 @@ class TestCancelDrainsHookQueue:
         tool_executor = SimpleNamespace(_backend=backend)
 
         worker = SimpleNamespace(tool_executor=tool_executor)
-        worker._hook_message_for_other_session = MethodType(OpenAIChatWorker._hook_message_for_other_session, worker)
-        worker._cancel_with_stop_hook = MethodType(OpenAIChatWorker._cancel_with_stop_hook, worker)
+        worker._hook_message_for_other_session = MethodType(ModelExchange._hook_message_for_other_session, worker)
         worker._reclaim_pending_interjects_on_exit = MethodType(
-            OpenAIChatWorker._reclaim_pending_interjects_on_exit, worker
+            ModelExchange._reclaim_pending_interjects_on_exit, worker
         )
         worker._build_response_message_sequence = lambda: []  # partial 为空也执行排空
         worker._trigger_worker_hook = lambda *a, **k: None
         worker._emit_with_callback = lambda *a, **k: None
 
-        worker._cancel_with_stop_hook([], [])
+        worker._reclaim_pending_interjects_on_exit()
 
         rest = []
         while not q.empty():
@@ -150,16 +149,15 @@ class TestCancelDrainsHookQueue:
         tool_executor = SimpleNamespace(_backend=backend)
 
         worker = SimpleNamespace(tool_executor=tool_executor)
-        worker._hook_message_for_other_session = MethodType(OpenAIChatWorker._hook_message_for_other_session, worker)
-        worker._cancel_with_stop_hook = MethodType(OpenAIChatWorker._cancel_with_stop_hook, worker)
+        worker._hook_message_for_other_session = MethodType(ModelExchange._hook_message_for_other_session, worker)
         worker._reclaim_pending_interjects_on_exit = MethodType(
-            OpenAIChatWorker._reclaim_pending_interjects_on_exit, worker
+            ModelExchange._reclaim_pending_interjects_on_exit, worker
         )
         worker._build_response_message_sequence = lambda: []
         worker._trigger_worker_hook = lambda *a, **k: None
         worker._emit_with_callback = lambda *a, **k: None
 
-        worker._cancel_with_stop_hook([], [])  # 不应抛异常
+        worker._reclaim_pending_interjects_on_exit()  # 不应抛异常
         assert q.empty()
 
 

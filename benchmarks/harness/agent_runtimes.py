@@ -99,20 +99,55 @@ def paired(rows):
 
 
 def loop_cost(drivers, count):
-    from plugins.conversation_engine.contracts.agent_runtime import AgentStep, AgentTurn
+    from threading import Event
+    from plugins.conversation_engine.contracts.agent_runtime import RuntimeServices
 
     result = {}
     for rounds in (1, 6, 33):
         times = {key: [] for key in DRIVERS}
         for i in range(count + 10):
             for key in DRIVERS[:: (-1 if i % 2 else 1)]:
-                step = AgentStep("tools", (("t", "read"),))
-                seq = iter([step] * (rounds - 1) + [AgentStep("answer")])
-                turn = AgentTurn("bench", seq.__next__, lambda: True, lambda: False, lambda: False, temporary=True)
+                done = Event()
+                errors = []
+                seen = []
+
+                def reply(messages, tools):
+                    seen.append(1)
+                    calls = [] if len(seen) == rounds else [dict(id=str(len(seen)), name="read", arguments={})]
+                    return dict(text="" if calls else "ok", calls=calls, usage={})
+
+                def close(error=""):
+                    errors.append(error)
+                    done.set()
+
+                services = RuntimeServices(
+                    lambda _: None,
+                    lambda *_: dict(ok=True, content="ok"),
+                    None,
+                    lambda: False,
+                    None,
+                    reply,
+                    list,
+                    close,
+                    lambda *_: {},
+                )
+                config = dict(
+                    session_id="bench",
+                    turn_id=str(i),
+                    temporary=True,
+                    messages=[dict(role="user", content="run")],
+                    tools=[dict(name="read")],
+                    native=[],
+                    state={},
+                )
                 start = time.perf_counter_ns()
-                drivers[key].run(turn)
+                session = drivers[key].create_session(config, services)
+                session.start()
+                try:
+                    require(done.wait(10) and errors == [""] and len(seen) == rounds, f"执行轮数不符 {errors}")
+                finally:
+                    session.dispose()
                 elapsed = time.perf_counter_ns() - start
-                require(turn.done and turn.steps == rounds, "执行轮数不符")
                 if i >= 10:
                     times[key].append(elapsed / 1000)
         result[str(rounds)] = {key: summary(values) for key, values in times.items()}

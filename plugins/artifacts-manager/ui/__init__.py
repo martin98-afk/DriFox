@@ -37,9 +37,10 @@ def register_ui(registry) -> None:
     try:
         from .artifact_panel import InlineArtifactPanel
 
-        registry.register_card_inline_panel(
-            plugin_name=_PLUGIN_NAME,
-            panel_id="artifacts",
+        registry["ui.slots"](
+            "register",
+            slot="message:inline",
+            entry_id="artifacts",
             widget_class=InlineArtifactPanel,
             order=20,
             metadata={"source": "system"},

@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 
 from plugins.tool_runtime.execution.tool_executor import ToolExecutor
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+from tests.runtime_probe import call_payload
 from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
 from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
@@ -31,7 +32,7 @@ def worker(tmp_path, monkeypatch):
     executor = ToolExecutor(workdir=str(tmp_path))
     tools = [reg.get(name).schema for name in ("programmatic", "glob", "list", "read", "grep")]
     cleanup = reg.get("programmatic").impl.__globals__["_close_launcher"]
-    yield OpenAIChatWorker(
+    yield ModelExchange(
         [], [], {}, tools=tools, tool_executor=executor, permission_check_callback=lambda *_: "allow"
     )
     cleanup()
@@ -42,7 +43,7 @@ def invoke(worker, code, timeout=10):
     worker._current_tool_calls = {
         "p": {"id": "p", "type": "function", "function": {"name": "programmatic", "arguments": json.dumps(args)}}
     }
-    rows = worker._execute_all_tools()
+    rows = [call_payload(worker)]
     assert len(rows) == 1 and rows[0]["tool_call_id"] == "p", rows
     return rows[0]["content"]
 
@@ -250,9 +251,10 @@ def test_edit_parameters_are_required_before_dispatch_and_empty_means_delete(wor
     assert "edits" not in short["properties"]
     assert set(batch.schema["function"]["parameters"]["required"]) == {"path", "edits", "description"}
     args = {"path": "b.py", "description": "修订"}
-    result = worker._check_required_args("edit", args, "test", "test-round")
-    assert result and "oldString" in result["content"] and "newString" in result["content"]
-    assert worker._check_required_args("edit", dict(args, oldString="42", newString=""), "t", "r") is None
+    result = worker.tool_executor.execute("edit", args)
+    assert not result.success and "oldString" in result.error and "newString" in result.error
+    result = worker.tool_executor.execute("edit", dict(args, oldString="missing", newString=""))
+    assert not result.success and "newString" not in result.error
     output = invoke(
         worker,
         """
@@ -665,7 +667,7 @@ def _invoke_programmatic(worker, payload):
     worker._current_tool_calls = {
         "p": {"id": "p", "type": "function", "function": {"name": "programmatic", "arguments": json.dumps(payload)}}
     }
-    rows = worker._execute_all_tools()
+    rows = [call_payload(worker)]
     assert len(rows) == 1 and rows[0]["tool_call_id"] == "p", rows
     return rows[0]["content"]
 
@@ -747,7 +749,7 @@ def test_artifact_and_output_budget(worker, tmp_path):
             },
         }
     }
-    rows = worker._execute_all_tools()
+    rows = [call_payload(worker)]
     assert len(rows) == 1 and json.loads(rows[0]["content"]) == 1, rows
     artifacts = rows[0]["artifacts"]
     assert len(artifacts) == 1 and artifacts[0]["path"].endswith("deliver.txt"), artifacts

@@ -4,8 +4,6 @@
 
 - `Action`
 - `AgentRuntime`
-- `AgentStep`
-- `AgentTurn`
 - `AppIcon`
 - `BaseSettingsCard`
 - `BodyLabel`
@@ -100,6 +98,8 @@
 - `RenderCtx`
 - `ResponseTimeout`
 - `RotatingIcon`
+- `RuntimeServices`
+- `RuntimeSession`
 - `STAGE_INGEST`
 - `STAGE_SEND`
 - `STAGE_UI`
@@ -111,6 +111,7 @@
 - `SerializeResult`
 - `ServiceEvent`
 - `ServoView`
+- `SessionRuntimeProvider`
 - `SessionStartEvent`
 - `SettingsWebPage`
 - `SimpleCardWidget`

@@ -4,7 +4,7 @@ from importlib import import_module
 
 import pytest
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
 
 @pytest.mark.parametrize("boundary", ["tool_call_begin", "tool_args_delta", "tool_call_done", "content_delta"])
@@ -12,7 +12,7 @@ def test_reasoning_batch_flushed_before_next_event(qapp, boundary):
     """同步生成器只在前一条事件已被消费后才继续，不依赖 sleep 或机器快慢。"""
     transport = import_module("plugins.system-transports.transports.openai_responses").OpenAIResponsesTransport()
     sink = import_module("plugins.system-stream-sinks.stream_sinks.openai_chat").OpenAIChatStreamSink()
-    worker = OpenAIChatWorker(messages=[], session_messages=[], llm_config={"模型名称": "gpt-6.2-sol"})
+    worker = ModelExchange(messages=[], session_messages=[], llm_config={"模型名称": "gpt-6.2-sol"})
     worker._guarded_stream_iter = iter
     worker._get_stream_sink = lambda _: sink
     signals = []

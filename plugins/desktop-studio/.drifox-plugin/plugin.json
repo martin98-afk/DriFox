@@ -26,6 +26,7 @@
     }
   },
   "capabilities": [
+    "ui.slots",
     "window.host",
     "window.active",
     "window.current",

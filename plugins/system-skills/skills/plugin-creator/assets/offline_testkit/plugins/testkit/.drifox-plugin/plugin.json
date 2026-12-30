@@ -141,7 +141,7 @@
         ],
         "level": "medium",
         "style": "value",
-        "summary": "打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序",
+        "summary": "打开本地文件与查询接管顺序，接管项通过 ui.slots 的 file:opener 注册",
         "surfaces": [
           "ui"
         ]
@@ -717,6 +717,25 @@
           "ui"
         ]
       },
+      "session.interaction": {
+        "contract": {
+          "actions": [
+            "pending",
+            "respond"
+          ],
+          "example": "pool['session.interaction']('pending', window_id=scope, session_id=sid)",
+          "signature": "(action, *, window_id, session_id, request_id='', call_id='', decision='', text='')",
+          "version": 1
+        },
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "按客户端、会话、轮次和调用读取或回应待处理的提问与人工审批",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "session.interrupt": {
         "flags": [
           "guard"
@@ -1244,6 +1263,28 @@
         ],
         "level": "low",
         "summary": "打开本插件的独立设置页或插件设置详情页签",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "ui.slots": {
+        "contract": {
+          "actions": [
+            "list",
+            "register",
+            "update",
+            "unregister"
+          ],
+          "example": "pool['ui.slots']('list')",
+          "signature": "(action, *, slot='', entry_id='', **options)",
+          "version": 1
+        },
+        "flags": [
+          "guard",
+          "factory"
+        ],
+        "level": "high",
+        "summary": "发现当前前端的界面槽位，登记或撤回本插件的界面条目",
         "surfaces": [
           "ui"
         ]

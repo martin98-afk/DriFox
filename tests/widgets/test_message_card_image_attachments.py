@@ -184,7 +184,7 @@ def test_deferred_send_passes_image_attachments_to_engine():
     历史加载的会话用户气泡图片预览条永不显示。
 
     _finish_deferred_send 必须把 _image_attachments 放进 engine_kwargs，
-    engine 侧（_PreSendWorker）才能写入 session.add_user_message。
+    engine 侧（InputPreparation）才能写入 session.add_user_message。
     （2026-11-10：赋值自 _do_deferred_send 迁入 _finish_deferred_send
     （提交 71d29a1eb），断言锚点随迁。）
     """

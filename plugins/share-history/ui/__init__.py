@@ -18,9 +18,10 @@ def _create_page(parent=None, context=None):
 def register_ui(registry):
     from . import sync
 
-    registry.register_workbench_tab(
-        plugin_name="share-history",
-        page_id="share-history",
+    registry["ui.slots"](
+        "register",
+        slot="workbench:page",
+        entry_id="share-history",
         label="分享记录",
         widget_class=_create_page,
         metadata={"order_hint": 20},

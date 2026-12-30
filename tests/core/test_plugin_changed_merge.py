@@ -154,11 +154,11 @@ class TestCallbackDiffPropagation:
 
 
 class TestWorkerConsumesFiltered:
-    """消费端集成：chat_worker 排空队列时净零批次不入 API 缓存"""
+    """消费端集成：model_exchange 排空队列时净零批次不入 API 缓存"""
 
     @staticmethod
     def _make_worker(q: queue.Queue):
-        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
         w = worker_cls.__new__(worker_cls)  # 绕过 __init__：仅注入本方法依赖的状态
 
         class _Backend:

@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
 
@@ -134,7 +134,7 @@ def test_acting_leader_can_review_new_requests_after_handover(team):
 
 def worker_for(session, backend, permission="ask", verdict="allow"):
     executor = SimpleNamespace(_backend=backend)
-    worker = OpenAIChatWorker(
+    worker = ModelExchange(
         messages=[],
         session_messages=[],
         session_id=session,

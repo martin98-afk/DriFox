@@ -26,7 +26,7 @@ sample = pool.example("session.command", "send")
 |---|---|---|
 | **能力型**（要宿主运行时状态、有副作用） | `ctx["capabilities"]` | `session.write`、`platform.send`、`stream.subscribe` |
 | **静态型**（无宿主依赖，import 期就要用） | `drifox_zero.sdk` | `Colors`、`ToolResult`、`ElidedLabel`、`GitWorktreeDetector` |
-| **注册型**（加载期向宿主登记扩展点） | 能挂到能力池的走能力池，纯 UI 扩展点走 `register_*` | 能力池：`file.open`、`tool.register`、`sync.register`；`register_*`：`register_content_renderer`、`register_floating_card`、欢迎页 tab |
+| **注册型**（加载期登记扩展点） | UI 插件从入口获取 `registry["ui.slots"]` | 消息渲染、浮动卡、独立窗口、工作台 |
 
 判定：需要窗口 / 会话 / 配置实例才成立的 → 能力型；不需要 → 静态型；是"告诉宿主我有这个东西" → 注册型（有对应能力时优先走能力池：授权与被裁剪、卸载清理都走同一套）。
 
@@ -85,11 +85,7 @@ sample = pool.example("session.command", "send")
 
 ```python
 def register_ui(registry):
-    registry.register_input_button(
-        button_id="my-btn",
-        icon_path="icons/a.svg",
-        on_click=_on_click,
-    )
+    registry["ui.slots"]("register", slot="toolbar:input", entry_id="my-btn", icon_path="icons/a.svg", on_click=_on_click)
 
 
 def _on_click(ctx):
@@ -540,9 +536,9 @@ handle["close"]()
 
 | ID | level | 说明 |
 |---|---|---|
-| `file.open` | medium | 打开本地文件：`open(path, fallback=True)` 走插件接管链（无人接管降级系统程序）；`register_opener(id, can_open, open_file, priority)` 注册接管项；`unregister_opener(id)`；`openers()` 查当前接管项 |
+| `file.open` | medium | `open(path, fallback=True)` 按优先级请求打开本地文件。`openers()` 查询接管顺序。注册时还需 `ui.slots` |
 
-> **注册型能力**（`file.open` / `tool.register` / `sync.register` / `mcp.register`）：加载期向宿主登记扩展点，也要走能力池，不要直接 import 宿主注册表。登记后由宿主统一调用与清理（插件卸载自动注销）。
+> **注册型能力**（`ui.slots` / `tool.register` / `sync.register` / `mcp.register`）：加载期向宿主登记扩展点，也要走能力池，不要直接 import 宿主注册表。登记后由宿主统一调用与清理（插件卸载自动注销）。
 >
 > `file.open` 的接管项要求插件在 manifest 声明本能力：宿主打开本地文件前按 `priority` 降序问 `can_open`，命中即调 `open_file`；返回 False 视为放弃、继续问下一家。消息卡片里点工具参数文件、成果栏双击/右键「打开文件」走的是同一条链。
 >
@@ -551,7 +547,8 @@ handle["close"]()
 >
 > api = caps_for("file.open")
 > if api:
->     api["register_opener"]("preview", can_open, open_file, priority=10)
+>     registry["ui.slots"]("register", slot="file:opener", entry_id="preview",
+>                          can_open=can_open, open_file=open_file, priority=10)
 >     api["open"](path)            # 应用内预览优先，没人接就交系统程序
 >     api["open"](path, fallback=False)  # 只问接管链，没人接返回 False
 > ```
@@ -719,7 +716,7 @@ UI 和工具入口共享同一插件的额度，多个插件按轮次调度。�
 
 ```python
 jump = ctx["capabilities"]["ui.settings.open"]
-jump(tab="workshop")      # register_settings_tab 注册的局部 ID
+jump(tab="workshop")      # settings-tab 注册的局部 ID
 jump(section="config")    # 插件设置 → 本插件 → 配置
 jump(section="perms")     # 权限
 jump(section="about")     # 关于
@@ -758,19 +755,12 @@ def attach_history_rail(ctx, list_widget):
 
 书签默认保存在控件实例中。插件可用 `set_bookmarks(keys)` 恢复已保存的 key，并监听 `bookmarkToggled(key, checked)` 写回自己的存储。主题或字号变化时，可在插件的样式刷新回调中调用 `rail.refresh_style()`。
 
-页签徽标（任意元素挂到工作台页签，走 slot region 而非能力池）：
+页签徽标（任意元素挂到工作台页签，通过 ui.slots 注册）：
 
 ```python
 # 宿主已声明 region "workbench:tab"（kind=badge），插件挂载条目：
-UIPluginRegistry.get_instance().register_slot_entry(
-    "workbench:tab",
-    "my-badge",                       # entry_id：region 内唯一
-    "my-plugin",
-    priority=0,
-    payload="3",                      # 三形态：str 文本 / QWidget 实例 / 无参工厂
-    metadata={"tab_id": "git-panel", "tooltip": "3 条未读"},
-)
-# tab_id 必填 = register_workbench_tab 的 page_id；同 tab 多条目 priority 高者生效；
+registry["ui.slots"]("register", slot='workbench:tab', entry_id='my-badge', priority=0, payload='3', metadata={'tab_id': 'git-panel', 'tooltip': '3 条未读'})
+# tab_id 必填 = workbench:page 的 page_id；同 tab 多条目 priority 高者生效；
 # 插件卸载时条目自动清理并通知面板重挂
 ```
 
@@ -853,7 +843,7 @@ stop = caps.inject(["stream.subscribe"], bind_stream)
 | ID | level | 说明 |
 |---|---|---|
 | `plugin.read` | low | 已安装插件列表 / 元数据 |
-| `plugin.entries` | low | 侧栏插件条目快照（已按常驻区 / 插件扩展弹窗分组，含 `pinned` 标记和卡片当前方位 `container`）、按条目激活、卡片方位迁移（仅 `card` 类）、`popout(kind, key)` 弹出卡片或前置独立窗口（`card` / `window`，成功返回 `True`）、读插件主题图标、固定标记读写。分组口径与主程序侧栏同源，插件不得自行重算 `is_system`。接管内置入口：在 `register_sidebar_item` 的 `metadata["replaces_builtin_entry"]="custom_plugins"` 即可替换写死的「插件扩展」行（位置与样式仍由宿主维护，条目不进常驻/自定义分组） |
+| `plugin.entries` | low | 侧栏插件条目快照（已按常驻区 / 插件扩展弹窗分组，含 `pinned` 标记和卡片当前方位 `container`）、按条目激活、卡片方位迁移（仅 `card` 类）、`popout(kind, key)` 弹出卡片或前置独立窗口（`card` / `window`，成功返回 `True`）、读插件主题图标、固定标记读写。分组口径与主程序侧栏同源，插件不得自行重算 `is_system`。接管内置入口：在 `sidebar` 的 `metadata["replaces_builtin_entry"]="custom_plugins"` 即可替换写死的「插件扩展」行（位置与样式仍由宿主维护，条目不进常驻/自定义分组） |
 | `plugin.config.read` | low | 读本插件自己的配置（env → 存储值 → `config_schema` 默认） |
 | `plugin.config.write` | medium | 写本插件 `config_schema` 字段或 `config_keys` 声明的自管键 |
 | `plugin.deps` | low | 查询本插件依赖安装状态（缺失清单 / 环境问题；安装仍由市场流程负责） |
@@ -1106,6 +1096,58 @@ plugin.json）、已声明但从未使用（可从清单删）、用到声明外
 
 普通扩展可以使用 `drifox_zero.sdk`、当前入口的注册 API 和声明过的能力。插件内实现采用相对导入。
 
+## 前端插槽（ui.slots）
+
+在清单 `capabilities` 中声明 `"ui.slots"`。这是 UI 入口的高权限能力。前端决定提供哪些槽位、如何显示和回收控件。插件在 `register_ui` 中获取能力，按本次查询结果挂载。SDK 的 `caps_for("ui.slots", surface="ui")` 也解析到同一能力。
+
+```python
+def register_ui(registry):
+    slots = registry["ui.slots"]
+    available = {row["id"]: row for row in slots("list")}
+    if "footer:stat" in available:
+        slots("register", slot="footer:stat", entry_id="my-plugin:status",
+              provider=lambda ctx: {"text": "生成中"} if ctx.get("streaming") else None)
+```
+
+- `list` 返回各槽位的 `id`、`kind`、`description`、必填参数 `required` 和选填参数 `optional`。不返回其他插件的回调和控件。不同前端提供的集合可以不同。
+- `register` 接受槽位、条目 ID 和该槽位声明的参数。身份来自能力池，不能传 `plugin_name`。同一槽位中已占用的条目不可抢占。同一插件可用更高优先级的设置卡替换自动配置卡，撤销后恢复。菜单的目标位置和设置卡的分区由槽位确定。
+- `slots("unregister", slot="footer:stat", entry_id="my-plugin:status")` 仅撤销同一作用域的注册，撤销成功返回真。卸载、重新加载、子作用域关闭时自动清理。新建视图会使用最新注册，已构建的设置页等静态视图在下次构建时更新。
+- Qt 要求在主线程注册和撤销。入口不会提供旧的逐控件注册方法。使用 Python 回调和控件工厂的插槽适用于原生 UI 插件，不直接暴露给网页脚本。
+
+| Qt 槽位 | 主要参数 |
+| --- | --- |
+| `sidebar`、`toolbar:input` | 侧栏用 `label`，按钮可指定 `tooltip`、`position`。交互回调用 `on_click` |
+| `toolbar:composer_tray`、`drawer:composer` | `payload` 分别为控件工厂、抽屉控制器工厂 |
+| `menu:message_card`、`menu:tab`、`menu:input_area` | `label`、`action_func` |
+| `settings:plugins`、`settings:llm`、`settings:common`、`settings:appearance`、`settings:update`、`settings-tab` | `title`、`widget_class` |
+| `workbench:tab` | 徽标内容 `payload` 和目标页签 `metadata["tab_id"]` |
+| `welcome:tab`、`welcome:action` | 标签用 `label`、`render_func`，动作用 `handler` |
+| `message:content`、`message:inline`、`input:mention` | 分别用 `render_func`、`widget_class`、`list_func` |
+| `footer:stat`、`footer:action` | 统计用 `provider`，操作可传 `on_click` 和 `role` |
+| `workspace:page`、`titlebar:widget` | 页面用 `title`、`widget_class`，标题栏用 `widget_factory` |
+| `window`、`card:floating` | `widget_class` 创建内容，浮动卡还需要 `container`。可通过卡片的 `metadata.primary_entry` 派生侧栏或标题栏入口 |
+| `workbench:page` | `label`、`widget_class` 创建工作台页面。已有标签的徽标用 `workbench:tab` |
+| `titlebar:tab`、`titlebar:list` | 常驻页签和配套列表，可关联卡片 |
+| `message:tag`、`message:fence`、`message:factory` | 内联标签、代码块和消息控件工厂 |
+| `identity:name`、`identity:avatar` | 消息显示名和头像 |
+| `command`、`module`、`message:output`、`file:opener` | 命令、界面模块、输出模式和文件打开方式。文件接管还需要 `file.open` |
+
+`slots("update", slot="card:floating", entry_id=card_id, metadata=metadata)` 原地替换卡片元数据，可用于更新角标。保留原来的 `primary_entry`，避免改变入口。其他槽位需要重建时先撤销原条目。
+
+前端可通过 `declare_region` 增加通用区域并消费 `get_region_entries`。插件通过同一个入口传入 `payload`。界面注册由作用域统一回收，服务发布仍走服务契约。旧宿主需要重启以加载新能力目录。
+
+## 可绑定的后端服务
+
+| 服务 | 负责的操作 |
+| --- | --- |
+| `service.conversation_engine:agent_runtimes` | 运行时枚举、会话选择与继承 |
+| `service.conversation_engine:model_selection` | 配置解析、服务商和模型匹配、历史模型定位 |
+| `service.conversation_engine:approval_review` | 审核任务、来源、风险和影响预览。交互决定由 `session.interaction` 提交 |
+| `service.tool_runtime:security_settings` | 执行模式、审批策略、快照统计与清理 |
+| `service.session_storage:project_transfer` | 项目下载、恢复位置选择和文件恢复 |
+
+前端负责展示、收集用户输入和安排界面刷新。替换前端时可以沿用这些服务，按使用范围在清单中精确声明。
+
 ## 跨窗口桌面会话（UI）
 
 `conversation.activity` 提供 `subscribe(callback)`、`snapshot(limit)`、`sessions()`、`states()` 和 `subscribe_states(callback)`。最近 200 个活动只存在进程内。活动携带 event_id、window_id、session_id、title、timestamp、event_type、summary、call_id。按窗口和会话聚合，按 event_id 去重。sessions 返回当前存活的来源及等待中的请求 ID；states 返回活动表的 `session_id → 运行状态`（streaming/question/error，含切走后仍在后台运行的会话），subscribe_states 在活动表状态变化时通知 `{session_id, state}`。订阅随插件卸载断开。
@@ -1130,7 +1172,7 @@ elif pending.get("type") == "permission_requested":
                          call_id=pending["call_id"], decision=decision)
 ```
 
-示例中的两个询问函数由前端实现。只有 `accepted` 为真才代表已接收决定。未找到挂起请求时返回空对象，`handled_by=host` 表示宿主自行审核。前端不能替用户自动放行或把过期决定重发给下一轮。独立客户端自己打开的会话仍可使用 `session.command` 的 `answer` 和 `permission` 操作。
+示例中的两个询问函数由前端实现。只有 `accepted` 为真才代表已接收决定。未找到挂起请求时返回空对象。`handled_by=review` 表示正在审核，此时只显示审核状态。转交人工后显示 `review_note` 和决策按钮。`handled_by=host` 兼容由旧宿主接管的审核。前端不能替用户自动放行或把过期决定重发给下一轮。独立客户端自己打开的会话仍可使用 `session.command` 的 `answer` 和 `permission` 操作。
 
 `question.control.subscribe(callback)` 按会话广播提问生命周期（`asked` / `page` / `closed` / `focus`，payload 带 `session_id` 与提问发生时刻的 `asked_at`），后台会话（未弹提问卡）同样通知；`focus` 的 `active`（bool）表示用户焦点进入/离开当前提问卡（宿主自动聚焦不计，插件可据此暂停/恢复倒计时）；`snapshot(session_id=...)` 读取该会话挂起提问，`answer(text, window_id=..., session_id=..., call_id=...)` 按会话提交答案（后台会话需 `call_id` 与服务挂起载荷一致）；`countdown(seconds, session_id=...)` 只驱动当前窗口正在显示该会话的提问卡倒计时。`permission.control` 是高权限 UI 能力，`snapshot(window_id, session_id, call_id)` 返回当前人工请求，`answer(window_id, session_id, call_id, decision)` 提交一次 allow 或 deny。原审批卡与伙伴共用同一决策入口。
 

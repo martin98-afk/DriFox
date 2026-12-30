@@ -20,28 +20,13 @@ def _worker_reference(worker):
         return lambda: worker
 
 
-def _default_worker():
-    # 保留运行期替换入口，构造执行器时不加载网络工作线程。
-    if "OpenAIChatWorker" in globals():
-        return globals()["OpenAIChatWorker"]
-    from ..workers.chat_worker import OpenAIChatWorker
-
-    return OpenAIChatWorker
-
-
-def __getattr__(name: str):
-    if name == "OpenAIChatWorker":
-        return _default_worker()
-    raise AttributeError(name)
-
-
 class ConversationExecutor:
     """统一对话执行器
 
     职责：
     1. 根据 ConversationConfig 的权限策略生成权限检查闭包
-    2. 根据可注入的 worker_factory 创建 Worker 并连接回调
-    3. 管理 Worker 生命周期（启动/停止/清理）
+    2. 选择运行时并连接会话回调
+    3. 管理会话连接的生命周期
     """
 
     def __init__(
@@ -50,15 +35,14 @@ class ConversationExecutor:
         config: ConversationConfig,
         tool_executor: Any,
         agent_manager: Any,
-        worker_factory: Optional[Callable[..., Any]] = None,
     ):
         self._core = core
         self._config = config
         self._tool_executor = tool_executor
         self._agent_manager = agent_manager
-        self._worker_factory = worker_factory
+        self._runtime_states = {}
 
-        self._current_worker: Optional[Any] = None  # 不再硬编码 OpenAIChatWorker
+        self._current_worker: Optional[Any] = None
         self._is_streaming = False
         self._finalize_worker: Optional[Any] = None  # 两阶段停止：保存 worker 供 finalize_stop() 使用
         self._stop_lock = threading.Lock()  # 🛡️ 防止 cancel_worker/finalize_stop 多线程并发
@@ -86,6 +70,8 @@ class ConversationExecutor:
         callbacks: Optional[Dict[str, Callable]] = None,
         direct_signals: bool = False,
         session_ticket=None,
+        deferred_tools=(),
+        runtime=None,
     ) -> bool:
         """创建 Worker 并启动
 
@@ -144,24 +130,23 @@ class ConversationExecutor:
             # 可选：LoopPolicy 插件 id（引擎级声明，不改全局激活槽）
             "loop_policy_id": getattr(self._config, "loop_policy_id", None),
         }
-        factory = self._worker_factory or _default_worker()
-        worker = factory(**worker_kwargs)
-        # 分批更新时仍可能拿到旧版工作线程。只给支持运行时的内置线程绑定本轮选择。
-        if (
-            getattr(self._config, "primary_runtime", False)
-            and hasattr(worker, "agent_runtime")
-            and factory is _default_worker()
-        ):
-            from ...registries.agent_runtime_registry import resolve_runtime
+        from ...registries.agent_runtime_registry import resolve_runtime
+        from .runtime_connection import RuntimeConnection
 
-            selected = getattr(self._config, "agent_runtime", "")
-            try:
-                worker.agent_runtime = resolve_runtime(session, override=selected) if selected else resolve_runtime(session)
-            except RuntimeError as exc:
-                # 让工作线程走正常的错误终态，避免在创建 worker 时中断会话的清理流程。
-                worker._runtime_start_error = str(exc)
-            worker.runtime_isolated = bool(getattr(self._config, "isolated_runtime", False))
-            worker.runtime_temporary = worker.runtime_isolated or bool(getattr(session, "is_temp", False))
+        selected = getattr(self._config, "agent_runtime", "")
+        try:
+            runtime = runtime or (resolve_runtime(session, override=selected) if selected else resolve_runtime(session))
+        except RuntimeError as exc:
+            on_error = callbacks.get("error")
+            if on_error:
+                on_error(str(exc))
+            return False
+        key = (session_id, runtime.id)
+        state = self._runtime_states.get(key, {})
+        self._runtime_states = {key: state}
+        worker = RuntimeConnection(runtime=runtime, runtime_state=state, deferred_tools=deferred_tools, **worker_kwargs)
+        worker.runtime_isolated = bool(getattr(self._config, "isolated_runtime", False))
+        worker.runtime_temporary = worker.runtime_isolated or bool(getattr(session, "is_temp", False))
         self._current_worker = worker
         owner = _worker_reference(worker)
         if session_ticket:

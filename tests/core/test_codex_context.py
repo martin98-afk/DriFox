@@ -430,13 +430,13 @@ def test_new_large_group_alone_never_rewrites_short_cached_prefix(responses):
 
 
 def test_builtin_retry_never_sends_system_only():
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
-    worker=OpenAIChatWorker.__new__(OpenAIChatWorker)
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
+    worker=ModelExchange.__new__(ModelExchange)
     worker.llm_config=CONFIG
     worker.tools=None
     raw=[SYSTEM,user("task"),*group(0,9000)]
     before=deepcopy(raw)
-    assert OpenAIChatWorker._trim_messages_for_context(worker,raw,"9029 tokens > 8192") is None
+    assert ModelExchange._trim_messages_for_context(worker,raw,"9029 tokens > 8192") is None
     assert raw==before
 
 
@@ -612,7 +612,6 @@ def test_worker_passes_measured_checkpoint_to_next_turn(settings, monkeypatch):
 
     from plugins.conversation_engine.core.context.builder import ContextBudgetAllocator
     from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     settings.update(codex_effective_percent=61, codex_auto_compact_limit=36)
     session = ChatSession(messages=[user("old"), reply(" foo" * 3600), user("task"), *group(0, 3000)])
@@ -630,7 +629,8 @@ def test_worker_passes_measured_checkpoint_to_next_turn(settings, monkeypatch):
         return iter([])
 
     def send(with_usage=True):
-        worker = OpenAIChatWorker(
+        from tests.runtime_probe import drive, model_probe
+        worker = model_probe(
             messages=builder.build_messages(session, CONFIG),
             session_messages=session.get_context_messages(),
             initial_compaction_cache=session.compaction_cache,
@@ -647,11 +647,11 @@ def test_worker_passes_measured_checkpoint_to_next_turn(settings, monkeypatch):
         monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *args, **kwargs: None)
         monkeypatch.setattr(worker, "_consume_stream_via_sink", consume)
         monkeypatch.setattr(worker, "_chat_transport", SimpleNamespace(create_stream=stream), raising=False)
-        worker.context_checkpoint.connect(session.install_context_checkpoint)
-        worker.context_activity.connect(activity.append)
-        worker.finished_with_messages.connect(session.set_messages)
-        worker.error_occurred.connect(errors.append)
-        worker.run()
+        worker._owner.context_checkpoint.connect(session.install_context_checkpoint, mode="direct")
+        worker._owner.context_activity.connect(activity.append, mode="direct")
+        worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+        worker._owner.error_occurred.connect(errors.append, mode="direct")
+        drive(worker)
         assert not errors
 
     send()

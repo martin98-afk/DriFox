@@ -31,10 +31,28 @@ class CardInlinePanelInfo:
 
 
 class PanelRegistry:
-    def __init__(self):
+    def __init__(self, plugin='demo'):
+        self.plugin = plugin
         self._card_inline_panels = {}
 
-    def register_card_inline_panel(
+    def __getitem__(self, key):
+        if key != 'ui.slots':
+            raise KeyError(key)
+        return self._slots
+
+    def _slots(self, action, *, slot='', entry_id='', **kwargs):
+        if action == 'list':
+            return [{'id': 'message:inline', 'required': ['widget_class']}]
+        if slot != 'message:inline' or not entry_id:
+            raise ValueError(slot)
+        if action == 'unregister':
+            return self._card_inline_panels.pop(entry_id, None) is not None
+        if action != 'register' or entry_id in self._card_inline_panels:
+            raise ValueError(entry_id)
+        self._add(self.plugin, entry_id, **kwargs)
+        return True
+
+    def _add(
         self,
         plugin_name: str,
         panel_id: str,

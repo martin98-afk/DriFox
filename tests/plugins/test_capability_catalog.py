@@ -9,7 +9,7 @@ import pytest
 def test_catalog_size_and_ids():
     from drifox_zero.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 136
+    assert len(catalog.CATALOG) == 137
     assert catalog.CATALOG["project.workspace_dialog"].surfaces == {"ui"}
     assert catalog.CATALOG["project.workspace_dialog"].level.value == "medium"
     assert catalog.CATALOG["ui.card.show"].surfaces == {"ui", "tool"}
@@ -28,7 +28,7 @@ def test_catalog_size_and_ids():
     assert catalog.CATALOG["team.member.open"].surfaces == {"ui"}
     assert catalog.CATALOG["team.member.open"].level.value == "medium"
     assert catalog.CATALOG["ui.session_preview"].surfaces == {"ui"}
-    for cid in ("session.active", "session.approval", "plugin.preferences", "ui.panels"):
+    for cid in ("session.active", "session.approval", "plugin.preferences", "ui.panels", "ui.slots"):
         assert catalog.CATALOG[cid].surfaces == {"ui"}
     assert catalog.CATALOG["input.suggest"].surfaces == {"ui"}
     assert catalog.CATALOG["input.suggest"].level.value == "medium"
@@ -81,6 +81,7 @@ def test_high_level_set_is_stable():
         "session.interaction",
         "plugin.preferences",
         "ui.panels",
+        "ui.slots",
         "session.command",
         "session.state",
         "session.events",

@@ -23,7 +23,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "AgentManager":            (".conversation.agent", "AgentManager"),
     "create_agent_manager":    (".conversation.agent", "create_agent_manager"),
     # Worker
-    "OpenAIChatWorker":        (".workers", "OpenAIChatWorker"),
     "SubAgentExecutor":        (".workers", "SubAgentExecutor"),
     # Store
     # 消息处理
@@ -95,7 +94,6 @@ __all__ = [
     "AgentManager",
     "create_agent_manager",
     # Worker
-    "OpenAIChatWorker",
     "SubAgentExecutor",
     # Store
     "SessionStore",

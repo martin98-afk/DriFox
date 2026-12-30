@@ -22,19 +22,19 @@
 ### 决策树：何时用哪一层
 
 ```
-需要往侧边栏/输入区/菜单加一条？           → 条目级（register_sidebar_item 等）
-需要替换某区域（消息卡片/输入区）整套实现？ → 模块级（register_ui_module）
-需要提供完整的非对话主页面（看板/仪表盘）？  → 页面级（register_workspace_page）✓ 本期
+需要往侧边栏/输入区/菜单加一条？           → 条目级（sidebar 等）
+需要替换某区域（消息卡片/输入区）整套实现？ → 模块级（module）
+需要提供完整的非对话主页面（看板/仪表盘）？  → 页面级（workspace:page）✓ 本期
 ```
 
 | 场景 | 推荐层级 | 说明 |
 |---|---|---|
-| 加一个浮动设置卡片 | 条目级 | `register_floating_card` |
-| 在侧边栏加一个图标入口 | 条目级 | `register_sidebar_item` |
-| 给消息卡片加自定义按钮 | 条目级 | `register_input_button` |
-| 替换整个消息渲染逻辑 | 模块级 | `register_ui_module("message_card", ...)` |
-| 做一个独立的"看板"页面 | **页面级** | `register_workspace_page` |
-| 做一个"数据库浏览器"主页面 | **页面级** | `register_workspace_page` |
+| 加一个浮动设置卡片 | 条目级 | `card:floating` |
+| 在侧边栏加一个图标入口 | 条目级 | `sidebar` |
+| 给消息卡片加自定义按钮 | 条目级 | `toolbar:input` |
+| 替换整个消息渲染逻辑 | 模块级 | `module · "message_card", ...` |
+| 做一个独立的"看板"页面 | **页面级** | `workspace:page` |
+| 做一个"数据库浏览器"主页面 | **页面级** | `workspace:page` |
 
 ---
 
@@ -44,7 +44,7 @@
 
 按住窗口顶行的空白处或会话标题可拖动窗口，双击可在最大化与还原之间切换。在会话标题行右端的「⋯」中选择「重命名会话」可打开行内编辑框。有消息的会话在中栏顶部显示项目和可编辑的会话标题。Windows 上，工作台开关和最小化、最大化、关闭按钮沿用左栏折叠开关的主题图标与圆角悬停样式，整个按钮区域都可以点击。工作台收起时，「⋯」位于工作台开关左侧。展开工作台后，「⋯」随会话标题留在中栏右端，右栏在窗口按钮下方显示工作台页签和内容。工作台展开和收起时，消息都可以滚过会话标题，在渐变下方透出。左右拖动左侧分隔条时，左栏页签随可用宽度切换图标和文字，会话标题和渐变同步贴合中栏边缘。
 
-插件沿用 `register_titlebar_tab` 或 `primary_entry.kind="titlebar"` 注册入口。页签优先采用入口的 `icon_path`，缺省时使用插件清单中的当前主题图标。
+插件沿用 `titlebar:tab` 或 `primary_entry.kind="titlebar"` 注册入口。页签优先采用入口的 `icon_path`，缺省时使用插件清单中的当前主题图标。
 
 Windows 上，内置左侧卡片的标题行可按住拖动主窗口，双击切换最大化和还原。标题栏按钮仍支持单击，拖动超过系统阈值时会取消按钮点击。
 
@@ -132,7 +132,7 @@ Qt 标注记录控件类型、层级、同级序号、对象名和范围，可�
 
 在「插件扩展」里，悬停或点击卡片下方的「位置」即可展开选项。指向选项时会预览布局，点击才会移动。也可以右键选择位置，或长按卡片直接拖到目标位置。布丁这类独立窗口能移入主窗，选择「弹出」可回到原窗口。浏览器入口每次创建新标签页，拖动入口只指定新页的位置，要移动已经打开的网页，请拖网页顶部的抓手。
 
-侧栏项通过 `register_sidebar_item(..., card_id=...)` 绑定同一插件的卡片。可以同时传 `on_click`，单击运行自定义回调，拖动直接定位卡片。启动器通过 `metadata.launcher_command` 注册同插件命令，拖放时该命令同步创建的第一个前台工作台页签会停靠到目标位置。没有绑定页面的操作入口显示「点击执行」，拖动不会触发操作。
+侧栏项通过 `sidebar · ..., card_id=...` 绑定同一插件的卡片。可以同时传 `on_click`，单击运行自定义回调，拖动直接定位卡片。启动器通过 `metadata.launcher_command` 注册同插件命令，拖放时该命令同步创建的第一个前台工作台页签会停靠到目标位置。没有绑定页面的操作入口显示「点击执行」，拖动不会触发操作。
 
 普通插件也能拖到「输入框上方」，与输入框下方的底部停靠区分开。普通插件沿用原实例，按会话记住是否显示。原本注册在输入框上方的插件仍按会话分别保留编辑内容。来自独立窗口的插件可拖到顶部「关闭」右侧的「独立窗口」按钮返回。独立窗口和原生输入框插件也可按 Home 返回原位。内置的 `/` 命令、`@` 文件提示和嵌在消息里的控件跟随原界面。
 
@@ -148,11 +148,14 @@ Qt 标注记录控件类型、层级、同级序号、对象名和范围，可�
 
 ```python
 def register_ui(registry):
-    registry.register_floating_card(
-        "my-plugin", "file-tree", FileTreeWidget,
-        container=ContainerType.LEFT,  # 仅 LEFT/RIGHT 生效
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="file-tree",
+        widget_class=FileTreeWidget,
+        container=ContainerType.LEFT,
         title="文件树",
-        metadata={"stack": True},      # ← 关键：声明停靠区堆叠
+        metadata={"stack": True},
     )
 ```
 
@@ -195,15 +198,16 @@ def register_ui(registry):
 from drifox_zero.sdk import WorkspacePageInfo
 
 def register_ui(registry):
-    registry.register_workspace_page(
-        plugin_name="my-plugin",
-        page_id="kanban",            # 唯一 ID（同时作为命令名）
-        title="看板",                 # 侧边栏入口文本
-        widget_class=KanbanPage,     # 页面 widget 类
-        icon_path="icons/kanban.svg", # 深色主题图标（可选）
-        icon_light_path="icons/kanban-light.svg",  # 浅色主题图标（可选）
-        order_hint=500,              # 排序权重（小者在前；系统 <100，插件默认 500）
-        metadata={"hide_sidebar": False},  # True 时不进入侧边栏入口
+    registry["ui.slots"](
+        "register",
+        slot="workspace:page",
+        entry_id="kanban",
+        title="看板",
+        widget_class=KanbanPage,
+        icon_path="icons/kanban.svg",
+        icon_light_path="icons/kanban-light.svg",
+        order_hint=500,
+        metadata={"hide_sidebar": False},
     )
 ```
 
@@ -234,9 +238,30 @@ class KanbanPage(QWidget):
 `order_hint` 升序 → 同 `order_hint` 按注册顺序。例如：
 
 ```python
-registry.register_workspace_page("system", "chat", "对话", ChatPage, order_hint=10)
-registry.register_workspace_page("plugin-a", "kanban", "看板", KanbanPage, order_hint=500)
-registry.register_workspace_page("plugin-b", "docs", "文档", DocsPage, order_hint=500)
+registry["ui.slots"](
+    "register",
+    slot="workspace:page",
+    entry_id="chat",
+    title="对话",
+    widget_class=ChatPage,
+    order_hint=10,
+)
+registry["ui.slots"](
+    "register",
+    slot="workspace:page",
+    entry_id="kanban",
+    title="看板",
+    widget_class=KanbanPage,
+    order_hint=500,
+)
+registry["ui.slots"](
+    "register",
+    slot="workspace:page",
+    entry_id="docs",
+    title="文档",
+    widget_class=DocsPage,
+    order_hint=500,
+)
 ```
 
 输出顺序：`chat, kanban, docs`（系统在前，插件按注册序 tiebreak）。
@@ -283,8 +308,14 @@ class KanbanPage(QWidget):
 
 
 def register_ui(registry):
-    registry.register_workspace_page(
-        "workspace-demo", "kanban", "看板", KanbanPage, order_hint=10, icon_path=""
+    registry["ui.slots"](
+        "register",
+        slot="workspace:page",
+        entry_id="kanban",
+        title="看板",
+        widget_class=KanbanPage,
+        order_hint=10,
+        icon_path="",
     )
 ```
 
@@ -300,7 +331,7 @@ def register_ui(registry):
 
 ## 5. FAQ
 
-### 何时用 `register_floating_card` vs `register_workspace_page`？
+### 何时用 `card:floating` vs `workspace:page`？
 
 | 场景 | 用 | 理由 |
 |---|---|---|
@@ -326,7 +357,7 @@ def register_ui(registry):
 不能（设计约束）。系统卡互斥逻辑零改动是三期强约束（`docs/superpowers/plans/2026-08-23-ui-dock-workspace-phase3.md` Global Constraints 第一条）。如需多卡堆叠在 TOP/BOTTOM，改用 LEFT/RIGHT 容器。
 ## 差异审阅临时标签
 
-插件调用 `register_card_inline_panel` 时传入 `title` 和可选的主题图标名 `icon`，宿主会创建统一标题、右对齐摘要、折叠箭头和高度动画。内容控件可以是普通 Qt 控件，挂载接口返回插件自己的内容控件，历史数据也回填到这个控件。省略 `title` 的已有插件继续使用原布局。
+插件调用 `message:inline` 时传入 `title` 和可选的主题图标名 `icon`，宿主会创建统一标题、右对齐摘要、折叠箭头和高度动画。内容控件可以是普通 Qt 控件，挂载接口返回插件自己的内容控件，历史数据也回填到这个控件。省略 `title` 的已有插件继续使用原布局。
 
 ```python
 from PyQt5.QtCore import pyqtSignal
@@ -343,7 +374,14 @@ class ReportPanel(QLabel):
         self.setText(text)
         self.summaryChanged.emit()
 
-registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title="报告", icon="Search")
+registry["ui.slots"](
+    "register",
+    slot="message:inline",
+    entry_id="my-report",
+    widget_class=ReportPanel,
+    title="报告",
+    icon="Search",
+)
 ```
 
 宿主在挂载、主题刷新及收到 `summaryChanged()` 时读取可选的 `panel_summary()`。可返回纯文本，或返回含 `html` 和无障碍纯文本 `description` 的字典。富文本中的动态文本由插件转义。历史加载器首次创建的标准面板默认收起，后续数据刷新保留用户的展开状态。

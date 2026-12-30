@@ -26,7 +26,6 @@
     "service.conversation_engine:approval_review",
     "service.conversation_engine:builtin_commands",
     "service.conversation_engine:chat_session",
-    "service.conversation_engine:chat_worker",
     "service.conversation_engine:command_parser",
     "service.conversation_engine:commands",
     "service.conversation_engine:context_activity",
@@ -353,7 +352,7 @@
       },
       "file.open": {
         "level": "medium",
-        "summary": "打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序",
+        "summary": "打开本地文件与查询接管顺序，接管项通过 ui.slots 的 file:opener 注册",
         "surfaces": [
           "ui"
         ],
@@ -609,6 +608,18 @@
           "signature": "(action, *, plugin, key='', expected=None, value=None)",
           "actions": ["list", "set"],
           "example": "pool['plugin.preferences']('list', plugin='system-context')"
+        }
+      },
+      "ui.slots": {
+        "level": "high",
+        "summary": "发现当前前端的界面槽位，登记或撤回本插件的界面条目",
+        "surfaces": ["ui"],
+        "flags": ["guard", "factory"],
+        "contract": {
+          "version": 1,
+          "signature": "(action, *, slot='', entry_id='', **options)",
+          "actions": ["list", "register", "update", "unregister"],
+          "example": "pool['ui.slots']('list')"
         }
       },
       "ui.panels": {

@@ -108,12 +108,6 @@ def _chat_session():
     return exports(chat_session, "ChatSession", "SessionManager", "is_default_title")
 
 
-def _chat_worker():
-    from ..core.workers import chat_worker
-
-    return exports(chat_worker, "compress_data_uri")
-
-
 def _command_parser():
     from ..core.commands import command_manager
 
@@ -214,7 +208,9 @@ def _dialogue_engine():
 def _agent_runtime():
     from ..contracts import agent_runtime
 
-    return exports(agent_runtime, "AgentRuntime", "AgentStep", "AgentTurn")
+    return exports(
+        agent_runtime, "AgentRuntime", "RuntimeServices", "RuntimeSession", "SessionRuntimeProvider"
+    )
 
 
 def _agent_runtimes():
@@ -638,7 +634,6 @@ def register(services):
     services.interface("cache_usage", _cache_usage)
     services.interface("chat_engine", _chat_engine)
     services.interface("chat_session", _chat_session)
-    services.interface("chat_worker", _chat_worker)
     services.interface("command_parser", _command_parser)
     services.interface("completion", _completion)
     services.interface("context", _context)

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
@@ -25,7 +25,7 @@ def send(manager, member, text):
 
 def make_worker(session="background"):
     backend = SimpleNamespace(_window_id="window", _hook_message_queue=Queue())
-    return OpenAIChatWorker(
+    return ModelExchange(
         messages=[],
         session_messages=[],
         session_id=session,

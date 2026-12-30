@@ -12,7 +12,7 @@ import pytest
 from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 from plugins.conversation_engine.core.engines.ui.engine import UIEngine
 from plugins.foundation.infra.token_estimator import count_messages_tokens, count_tools_tokens
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy, load_plugin_tools
 from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
 from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
@@ -22,7 +22,7 @@ from plugins.tool_runtime.toolkit import compact_tool_schemas
 from plugins.tool_runtime.toolkit.tool_loading import discovery_rule
 from plugins.foundation.utils.config import Settings
 from tests.core.test_capability_learning import lab as lab
-from tests.core.test_codex_context import settings as context_settings
+from tests.core.test_codex_context import settings as context_settings  # noqa: F401
 from tools.eol_guard import write_text_keep_eol as write
 
 pytestmark = pytest.mark.perf
@@ -251,7 +251,7 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
             events.close()
 
     monkeypatch.setattr(transport, "create_stream", observe)
-    monkeypatch.setattr(OpenAIChatWorker, "_trigger_worker_hook", lambda *a, **kw: None)
+    monkeypatch.setattr(ModelExchange, "_trigger_worker_hook", lambda *a, **kw: None)
     rows = []
     prefix = None
     for i, (task, expected) in enumerate(turns):
@@ -270,7 +270,8 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
         direct = [t["function"]["name"] for t in tools]
         assert "scan_repo" not in direct and "tool_execute" in direct
         messages = session.get_context_messages()
-        worker = OpenAIChatWorker(
+        from tests.runtime_probe import drive, model_probe
+        worker = model_probe(
             messages=[system, *messages],
             session_messages=messages,
             session_id=session.session_id,
@@ -281,13 +282,13 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
             permission_check_callback=lambda name, args: "allow" if name in allow else "deny",
         )
         errors = []
-        worker.context_checkpoint.connect(session.install_context_checkpoint)
-        worker.finished_with_messages.connect(session.set_messages)
-        worker.error_occurred.connect(errors.append)
+        worker._owner.context_checkpoint.connect(session.install_context_checkpoint, mode="direct")
+        worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+        worker._owner.error_occurred.connect(errors.append, mode="direct")
         start = len(requests)
         checkpoints = []
         worker.context_checkpoint.connect(lambda cache: checkpoints.append(cache))
-        worker.run()
+        drive(worker)
         updates = session.messages[before:]
         results = [m for m in updates if m.get("role") == "tool"]
         answer = updates[-1].get("content", "").strip() if updates else ""
@@ -437,27 +438,25 @@ def test_read_back_never_writes_again(project, forwarded, mixed):
 
     session, lab = project.session, project.lab
     session.add_user_message("重新读取当前待办，按实际内容只回复其回执原值。")
-    worker = OpenAIChatWorker(
-        [],
-        session.messages,
-        {"模型名称": "gpt-4"},
-        tools=lab.reg.schemas(),
-        session_id=session.session_id,
-        tool_executor=lab.ex,
-    )
-    events = worker._session_events = TurnEvents(session.session_id)
-    events.before_request(worker, [])
-    args = {"todos": [{"content": "unauthorized"}]}
+    from tests.runtime_probe import model_probe, drive
+
+    model = model_probe(session.messages, session.messages, {"模型名称":"gpt-4"}, tools=lab.reg.schemas(),
+        session_id=session.session_id, tool_executor=lab.ex)
     name = "todowrite"
+    args = {"todos":[{"content":"unauthorized"}]}
     if forwarded:
         name, args = "tool_execute", {"tool_name": "todowrite", "arguments": args}
-    worker._current_tool_calls = {
-        "id": {"id": "again", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
-    }
-    if mixed:
-        safe = {"id": "before", "type": "function", "function": {"name": "todoread", "arguments": "{}"}}
-        worker._current_tool_calls = {"before": safe, **worker._current_tool_calls}
-    result = worker._execute_all_tools()
+    def reply(messages, use_cache):
+        if any(m.get("role")=="tool" for m in messages):
+            model._response_chunks.append("未执行")
+            return False, False
+        if mixed:
+            model._current_tool_calls["before"] = {"id":"before","type":"function","function":{"name":"todoread","arguments":"{}"}}
+        model._current_tool_calls["id"] = {"id":"again","type":"function","function":{"name":name,"arguments":json.dumps(args)}}
+        return True, False
+    model._make_api_call = reply
+    drive(model)
+    result = [m for m in model._owner.get_interrupted_messages() if m.get("role")=="tool"]
     assert [r["tool_call_id"] for r in result] == (["before", "again"] if mixed else ["again"])
     assert all(r["success"] is False and "只读" in r["content"] for r in result)
     assert not lab.ex.window_state_get("todo:" + session.session_id, [])
@@ -500,7 +499,7 @@ def test_followup_with_explicit_edits_replaces_readback(project):
 
     session, lab = project.session, project.lab
     session.add_user_message("请查看待办列表。")
-    worker = OpenAIChatWorker(
+    worker = ModelExchange(
         [],
         session.messages,
         {"模型名称": "gpt-4"},

@@ -3,7 +3,7 @@
 > 何时读：要在**消息卡片上加按钮**（助手页脚 or 用户气泡底部操作行），
 > 在助手回复底部添加折叠区，或在页脚**注入一行信息**（字数/耗时/状态统计等）时。
 > 前置依赖：architecture.md（UI 架构总览）。
-> 产出：`register_card_inline_panel` / `register_footer_action` / `register_footer_stat` 注册。
+> 产出：`message:inline` / `footer:action` / `footer:stat` 注册。
 
 ## 十六、消息卡片槽位模板（footer_action / footer_stat）
 
@@ -15,22 +15,23 @@
 
 | 扩展点 | 位置 | 形态 |
 |--------|------|------|
-| `register_footer_action` | 助手卡片页脚按钮组 与/或 用户气泡底部操作行 | 20px（助手）/ 26px（用户）hover 按钮，与内置按钮同排同风格 |
-| `register_footer_stat` | 助手卡片页脚左区（耗时右侧，`·` 分隔） | 一行纯文本信息项（可带颜色与 tooltip） |
+| `footer:action` | 助手卡片页脚按钮组 与/或 用户气泡底部操作行 | 20px（助手）/ 26px（用户）hover 按钮，与内置按钮同排同风格 |
+| `footer:stat` | 助手卡片页脚左区（耗时右侧，`·` 分隔） | 一行纯文本信息项（可带颜色与 tooltip） |
 
 > ⚠️ 只作用于 **assistant**（stat）或按 role 分流（action）；user 卡片页脚无 stat 槽位。
 
-### 16.2 register_footer_action（按钮）
+### 16.2 footer:action（按钮）
 
 ```python
-registry.register_footer_action(
-    plugin_name=PLUGIN_NAME,
-    action_id=f"{PLUGIN_NAME}:quote",   # 唯一 ID
-    icon_path=_ICON_DARK,                # 深色主题图标
-    icon_light_path=_ICON_LIGHT,         # 浅色主题图标（主题切换主程序自动刷新）
+registry["ui.slots"](
+    "register",
+    slot="footer:action",
+    entry_id=f"{PLUGIN_NAME}:quote",
+    icon_path=_ICON_DARK,
+    icon_light_path=_ICON_LIGHT,
     tooltip="引用到工具窗",
-    role="user",                         # "assistant"（默认）| "user" | "both"
-    on_click=_on_click,                  # callback(ctx)
+    role="user",
+    on_click=_on_click,
     priority=0,
 )
 ```
@@ -51,13 +52,14 @@ def _on_click(ctx):
     ...
 ```
 
-### 16.3 register_footer_stat（信息项）
+### 16.3 footer:stat（信息项）
 
 ```python
-registry.register_footer_stat(
-    plugin_name=PLUGIN_NAME,
-    stat_id=f"{PLUGIN_NAME}:char-count",
-    provider=_stat_provider,   # callback(ctx) -> Optional[{"text", "color", "tooltip"}]
+registry["ui.slots"](
+    "register",
+    slot="footer:stat",
+    entry_id=f"{PLUGIN_NAME}:char-count",
+    provider=_stat_provider,
     priority=0,
 )
 
@@ -82,13 +84,13 @@ def _stat_provider(ctx):
 ### 16.4 联动示例（按钮 → 独立弹窗）
 
 ```python
-def _on_user_button(ctx):
+def _on_user_button(registry, ctx):
     """用户气泡按钮：把消息内容送到独立弹窗展示"""
     text = ""
     card = ctx.get("card")
     if card is not None:
         text = card.get_plain_text() or ""
-    win = UIPluginRegistry.get_instance().open_window(f"{PLUGIN_NAME}:tool")
+    win = registry.open_window(f"{PLUGIN_NAME}:tool")
     page = getattr(win, "_content", None) if win is not None else None
     if page is not None and hasattr(page, "set_last_message"):
         page.set_last_message(text)
@@ -100,9 +102,8 @@ def _on_user_button(ctx):
 
 - 卸载幂等：`unload_plugin` 按 `plugin_name` 自动清理两类注册，无需插件侧额外处理
 - 已构建的卡片**不感知注册变化**（构建时快照）：热重载后需新消息/重渲染才看到新按钮
-- 旧主程序兼容：`role` 参数是 2026-09-17 新增，旧版本不接受该 kwarg——
-  用 `inspect.signature(registry.register_footer_action).parameters` 检测降级
-  （与 `register_input_button` 的 on_right_click 兼容模式同款）
+- 从 `registry["ui.slots"]("list")` 中查找 `footer:action`，按其 `optional` 列表判断是否支持 `role`。
+
 
 ### 16.6 验证清单
 
@@ -129,8 +130,13 @@ class ReportPanel(QLabel):
 
 
 def register_ui(registry):
-    registry.register_card_inline_panel(
-        "report-plugin", "report", ReportPanel, title="报告", icon="Search",
+    registry["ui.slots"](
+        "register",
+        slot="message:inline",
+        entry_id="report",
+        widget_class=ReportPanel,
+        title="报告",
+        icon="Search",
     )
 ```
 

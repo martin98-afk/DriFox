@@ -6,7 +6,7 @@ from io import StringIO
 
 import pytest
 
-ft = import_module("plugins.system-core.tools.file_tools")
+ft = import_module("plugins.system-core.tools.file_tools")._ops
 
 
 def test_directory_order_and_breadth_first_paths(tmp_path):

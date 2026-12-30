@@ -9,7 +9,7 @@ from plugins.foundation.infra.dispatch import Worker
 
 
 def _worker():
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
     worker = worker_cls.__new__(worker_cls)
     Worker.__init__(worker)
     backend = SimpleNamespace(_hook_message_queue=queue.Queue(), _pre_tool_message_queue=queue.Queue(), _window_id=None)
@@ -99,14 +99,14 @@ def test_late_user_message_without_id_is_kept_during_worker_merge():
 
 
 def test_reliable_delivery_skips_user_hooks():
-    from plugins.conversation_engine.core.engines.ui.engine import _PreSendWorker
+    from plugins.conversation_engine.core.engines.ui.engine import InputPreparation
 
     hook_manager = MagicMock()
     session = MagicMock()
     session.session_id = "session-1"
     adapter = MagicMock()
     adapter.build_messages.return_value = []
-    worker = _PreSendWorker(
+    worker = InputPreparation(
         hook_mgr=hook_manager,
         session=session,
         user_text="子代理结果",

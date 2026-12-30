@@ -15,6 +15,12 @@ def _registry():
     return UIPluginRegistry.get_instance()
 
 
+def view_controls():
+    from .capabilities.ui_entry import UIEntry
+
+    return UIEntry(_registry())
+
+
 def load(plugin, path):
     return available() and _registry().ensure_plugin_loaded(plugin, path)
 

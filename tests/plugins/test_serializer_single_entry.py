@@ -97,9 +97,9 @@ class TestWorkerSingleEntry:
 
         fresh_serializer_registry.register(_DemoSerializer(), source="plugin:demo")
         fresh_adapter_registry.register(_DemoAdapter(), source="plugin:demo")
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-        worker = OpenAIChatWorker(
+        worker = ModelExchange(
             messages=[{"role": "user", "content": "hi"}],
             session_messages=[],
             llm_config={"API_URL": "https://api.openai.com/v1", "模型名称": "gpt-4o"},
@@ -136,9 +136,9 @@ class TestWorkerSingleEntry:
 
         fresh_serializer_registry.register(_DemoSerializer(), source="plugin:demo")
         fresh_adapter_registry.register(_DemoAdapter(), source="plugin:demo")
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-        worker = OpenAIChatWorker(
+        worker = ModelExchange(
             messages=[{"role": "user", "content": "hi"}],
             session_messages=[],
             llm_config={"API_URL": "https://api.openai.com/v1", "模型名称": "gpt-5.6-luna"},
@@ -159,9 +159,9 @@ class TestWorkerSingleEntry:
         from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
 
         warmup_runtime_components()
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-        worker = OpenAIChatWorker(
+        worker = ModelExchange(
             messages=[{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}],
             session_messages=[],
             llm_config={"API_URL": "https://api.openai.com/v1", "模型名称": "gpt-4o"},

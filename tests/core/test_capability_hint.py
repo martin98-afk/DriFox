@@ -139,13 +139,13 @@ def test_late_title_cannot_target_another_turn_or_bypass_visibility(lab, case, m
 
 
 def test_worker_discovers_then_forwards_saved_connection_without_shell(lab, tmp_path, monkeypatch, qapp):
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
 
     _ssh(lab)
     lab.ex._workdir = str(tmp_path)
     prepared, _ = _worker(lab, "连接下110服务器")
     session = ChatSession(messages=prepared.session_messages)
-    worker = OpenAIChatWorker(
+    from tests.runtime_probe import drive, model_probe
+    worker = model_probe(
         messages=session.get_context_messages(),
         session_messages=session.get_context_messages(),
         session_id=session.session_id,
@@ -177,9 +177,9 @@ def test_worker_discovers_then_forwards_saved_connection_without_shell(lab, tmp_
     monkeypatch.setattr(worker, "_make_api_call", model)
     monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
     monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
-    worker.finished_with_messages.connect(session.set_messages)
-    worker.error_occurred.connect(errors.append)
-    worker.run()
+    worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+    worker._owner.error_occurred.connect(errors.append, mode="direct")
+    drive(worker)
     assert not errors
     assert len(requests) == 3 and all(len(r) == 1 for r in requests)
     assert [m["content"] for m in session.messages if m["role"] == "tool"] == ["110", "已连接 110"]

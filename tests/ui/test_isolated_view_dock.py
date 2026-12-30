@@ -17,7 +17,6 @@ def _native_card(root, name, card, controller, request):
     """只从另行指定的受信任测试副本创建原生对照。隔离入口从不自行导入插件。"""
     import importlib.util
     import sys
-    from types import SimpleNamespace
 
     prefix = f"_trusted_qt_reference_{name}"
     spec = importlib.util.spec_from_file_location(prefix, Path(root) / name / "ui/__init__.py")
@@ -33,10 +32,11 @@ def _native_card(root, name, card, controller, request):
     spec.loader.exec_module(module)
     factories = {}
 
-    def register(plugin_name, card_id, widget_class, **kwargs):
-        factories[card_id] = widget_class
+    def register(action, *, slot, entry_id, widget_class, **kwargs):
+        assert (action, slot) == ("register", "card:floating")
+        factories[entry_id] = widget_class
 
-    module.register_ui(SimpleNamespace(register_floating_card=register))
+    module.register_ui({"ui.slots": register})
     native = factories[name](parent=card.parentWidget())
     native.hide()
     if hasattr(native, "set_context_provider"):

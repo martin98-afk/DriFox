@@ -54,7 +54,7 @@ def prepare(project, root):
     reader = root / "data/plugins/layout-reader"
     (reader / ".drifox-plugin").mkdir(parents=True)
     (reader / "ui").mkdir()
-    write(reader / ".drifox-plugin/plugin.json", json.dumps(dict(manifest, name="layout-reader", capabilities=["task.background"])))
+    write(reader / ".drifox-plugin/plugin.json", json.dumps(dict(manifest, name="layout-reader", capabilities=["ui.slots", "task.background"])))
     write(
         reader / "ui/__init__.py",
         """from drifox_zero.sdk import pool_for
@@ -63,9 +63,9 @@ def register_ui(registry):
     pool = pool_for(surface="ui")
     def check():
         cap = "service.desktop-studio:layout"
-        return cap not in pool and registry.get_service(cap) is None
-    registry.register_ui_module("probe_permission", check, plugin_name="layout-reader")
-    registry.register_ui_module("probe_job", lambda: pool["task.background"], plugin_name="layout-reader")
+        return cap not in pool and not hasattr(registry, "get_service")
+    registry["ui.slots"]("register", slot="module", entry_id="probe_permission", factory=check)
+    registry["ui.slots"]("register", slot="module", entry_id="probe_job", factory=lambda: pool["task.background"])
 """,
     )
     shutil.copy2(Path(__file__), root / "tools/verify_zero_scenario.py")

@@ -47,7 +47,6 @@ class ConversationStackImpl:
         return ConversationConfig(
             permission_strategy=PermissionStrategy(permission_strategy),
             hook_policy_id=hook_policy_id,
-            primary_runtime=True,
             isolated_runtime=True,
             agent_runtime=agent_runtime,
         )

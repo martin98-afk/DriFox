@@ -11,8 +11,8 @@ import pytest
 from plugins.conversation_engine.core.context.builder import ContextBudgetAllocator
 from plugins.conversation_engine.core.conversation.adapters.ui import UIConversationAdapter
 from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.engines.ui.engine import UIEngine, _PreSendWorker
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.engines.ui.engine import UIEngine, InputPreparation
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from drifox_zero import sdk
 from plugins.tool_runtime.toolkit.capability_overview import DISCOVERY_RULE, OVERVIEW_PREFIX
 from plugins.tool_runtime.toolkit.tool_loading import project_tools
@@ -54,7 +54,7 @@ def _prepare(lab, task, arm):
             return project_tools(schemas, cfg)
         return engine._model_tools_snapshot(sid, config)
 
-    prep = _PreSendWorker(
+    prep = InputPreparation(
         hook_mgr=None,
         session=session,
         user_text=task,
@@ -147,7 +147,7 @@ def _run(lab, monkeypatch, tmp_path, size, request, *, case="normal", arm="after
         dict(name=fn["name"], description=fn["description"], input_schema=fn["parameters"])
         for fn in (t["function"] for t in tools)
     ]
-    worker = OpenAIChatWorker(
+    worker = ModelExchange(
         messages=prepared,
         session_messages=session.get_context_messages(),
         session_id=session.session_id,

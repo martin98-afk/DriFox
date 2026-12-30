@@ -74,7 +74,7 @@ def make_request(
     elif position == "auto" and not target and not revising:
         location = "按我的描述选择显示位置，没指定时按用途自动选择，不需要我先选位置。"
     elif position in PLACEMENTS:
-        registration = "register_window" if position == "window" else f'register_floating_card(container="{position}")'
+        registration = "ui.slots 的 window" if position == "window" else f'ui.slots 的 card:floating，container="{position}"'
         location = f"默认位置为{PLACEMENTS[position]}，使用 {registration}。"
         if position == "completion":
             location += "它跟随输入草稿，按会话隔离。未经用户操作不要覆盖原文。"

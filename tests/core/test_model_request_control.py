@@ -12,7 +12,7 @@ import pytest
 
 from plugins.conversation_engine.core.context.request import collect_summary
 from plugins.tool_runtime.runtime import tool_selection
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 from plugins.conversation_engine.contracts.context_policy import SummaryRequest
 from plugins.conversation_engine.contracts.request_control import RequestControl, RequestDeadline, UploadTimeout
@@ -47,7 +47,7 @@ def protocols(monkeypatch, qapp):
 
 
 def worker_for(cfg):
-    return OpenAIChatWorker(messages=[], session_messages=[], llm_config=cfg)
+    return ModelExchange(messages=[], session_messages=[], llm_config=cfg)
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)

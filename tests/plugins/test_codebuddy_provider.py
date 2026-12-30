@@ -5,7 +5,7 @@
 1. 插件声明侧 —— ProviderDef 注册、伪装身份头四件套（capabilities["extra_headers"]）
 2. family 探测 —— copilot.tencent.com 必须判为 codebuddy（其模型池含
    glm-*/deepseek-* 系，按模型名前缀会误判成 zhipu/deepseek 族，回归点）
-3. worker 注入侧 —— chat_worker._provider_extra_headers 端到端注入静态头
+3. worker 注入侧 —— model_exchange._provider_extra_headers 端到端注入静态头
 """
 
 import importlib.util
@@ -111,7 +111,7 @@ def test_profile_aggregates_extra_headers(fresh_provider_registry):
 
 # ── worker 注入侧 ───────────────────────────────────────
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker as ChatWorker  # noqa: E402
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange as ChatWorker  # noqa: E402
 
 
 def _headers_from_profile(profile: dict, session_id: str = "") -> dict:
@@ -142,7 +142,7 @@ def patched_profile(monkeypatch):
 
     def _install(profile):
         monkeypatch.setattr(
-            "plugins.conversation_engine.core.workers.chat_worker.resolve_extra_headers",
+            "plugins.conversation_engine.core.workers.model_exchange.resolve_extra_headers",
             lambda cfg, session_id="": _headers_from_profile(profile, session_id),
         )
         return _StubWorker

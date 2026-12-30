@@ -36,7 +36,7 @@ KEY_FILES = [
     "plugins/qt_frontend/widgets/tab_manager_window.py",
     "plugins/qt_frontend/widgets/webview_pool.py",
     "plugins/conversation_engine/core/conversation/backend.py",
-    "plugins/conversation_engine/core/workers/chat_worker.py",
+    "plugins/conversation_engine/core/conversation/runtime_connection.py",
     "plugins/conversation_engine/core/hooks/hook_manager.py",
     "plugins/conversation_engine/core/conversation/executor.py",
     "drifox-zero/drifox_zero/kernel.py",

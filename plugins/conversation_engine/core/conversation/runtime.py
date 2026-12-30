@@ -139,7 +139,7 @@ class SessionRuntime:
         self.created_at = now
         self.last_active_at = now
         self.idle_since: Optional[float] = now
-        # 引擎绑定（P2：ChatEngine / OpenAIChatWorker 等）；P1 阶段可为 None
+        # 引擎绑定（P2：ChatEngine / RuntimeSession 等）；P1 阶段可为 None
         self.runner: object | None = None
         self.version = None
 

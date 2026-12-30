@@ -4,8 +4,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from tests.runtime_probe import dispatch_calls
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 from plugins.tool_runtime.execution import tool_executor
 from plugins.tool_runtime.execution.tool_call_parser import smart_parse_arguments
@@ -63,10 +64,10 @@ def test_bad_calls_never_execute_or_displace_siblings(serial):
     register(metadata={"ordered_calls": serial})
     executor = _new_executor()
     approve = Mock(return_value="allow")
-    worker = OpenAIChatWorker([], [], {}, tool_executor=executor, permission_check_callback=approve)
+    worker = ModelExchange([], [], {}, tool_executor=executor, permission_check_callback=approve)
     raw = ['{"key":"one"}', "null", {}, [], '{"key":"no-echo', '{"key":"two",}']
     worker._current_tool_calls = {str(i): call(i, arg) for i, arg in enumerate(raw)}
-    rows = worker._execute_all_tools()
+    rows = dispatch_calls(worker)
     assert [r["tool_call_id"] for r in rows] == list(worker._current_tool_calls)
     assert [r["success"] for r in rows] == [True, False, False, False, False, True]
     assert [r["content"] for r in rows if r["success"]] == ["one", "two"]
@@ -149,21 +150,19 @@ def test_parallel_failure_and_forwarded_denial_keep_original_order(monkeypatch):
     register("hidden")
     ex = _new_executor()
     monkeypatch.setattr(ex, "_denied_tools_for_call", lambda *args: {"hidden"})
-    worker = OpenAIChatWorker([], [], {}, tool_executor=ex, permission_check_callback=lambda *_: "allow")
-    original = worker._execute_one_tool_parallel
-
-    def execute(name, call_id, *rest):
-        if call_id == "3":
+    worker = ModelExchange([], [], {}, tool_executor=ex, permission_check_callback=lambda *_: "allow")
+    original = ex.execute
+    def execute(name,args,**kwargs):
+        if kwargs["call_id"]=="3":
             raise RuntimeError("thread failure")
-        return original(name, call_id, *rest)
-
-    monkeypatch.setattr(worker, "_execute_one_tool_parallel", execute)
+        return original(name,args,**kwargs)
+    monkeypatch.setattr(ex, "execute", execute)
     calls = [call(1, {"key": "ok"}), call(2, {}, "forward"), call(3, {"key": "unknown"}), call(4, {})]
     worker._current_tool_calls = {c["id"]: c for c in calls}
-    rows = worker._execute_all_tools()
+    rows = dispatch_calls(worker)
     assert [r["tool_call_id"] for r in rows] == ["1", "2", "3", "4"]
     assert [r["success"] for r in rows] == [True, False, False, False]
-    assert rows[1]["name"] == "hidden" and "未知" in rows[2]["content"]
+    assert rows[1]["name"] == "hidden" and "thread failure" in rows[2]["content"]
 
 
 def test_nested_filter_substitution_cannot_grant_access():

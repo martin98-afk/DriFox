@@ -341,7 +341,7 @@ def test_scaffold_registers_at_requested_location(qapp, tmp_path, position, mode
     assert check.returncode == 0 and "静态检查" in check.stdout, check.stderr
     info = PluginManager.get_instance()._scan_one_plugin_dir(root, "user", activate=False)
     assert info and not info.load_blocked and not info.manifest_warnings
-    assert info.manifest["capabilities"] == []
+    assert info.manifest["capabilities"] == ["ui.slots"]
     registry = UIPluginRegistry()
     try:
         assert registry.load_plugin(name, root)

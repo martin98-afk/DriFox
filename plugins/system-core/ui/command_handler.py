@@ -53,11 +53,12 @@ def register_commands(bridge, registry) -> None:
     FunctionCommandHandlers.register(COMMAND_NAME, handle_command)
     if not getattr(sys, "frozen", False) and not os.environ.get("DRIFOX_SELFTEST_OUTPUT"):
         # 命令面板和输入框共用同一条注册记录。插件卸载时由宿主按 owner 清理。
-        registry.register_ui_command(
-            "selftest",
-            "后台自测 · status 查看进度 · stop 停止 · report 打开报告",
-            handle_selftest,
-            owner=_PLUGIN_NAME,
+        registry["ui.slots"](
+            "register",
+            slot="command",
+            entry_id="selftest",
+            description="后台自测 · status 查看进度 · stop 停止 · report 打开报告",
+            handler=handle_selftest,
             override_external=False,
         )
 

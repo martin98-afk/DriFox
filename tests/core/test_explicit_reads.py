@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from tests.runtime_probe import dispatch_calls, drive, model_probe
 
 from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 from plugins.tool_runtime.execution.explicit_reads import queue_reads, requested_paths
@@ -147,7 +148,7 @@ def test_fix_prefetch_only_reads_the_requested_source(ready, tmp_path, text):
     seen = []
     ready.permission_check_callback = lambda name, args: seen.append((name, args.copy())) or "allow"
     original = (tmp_path / "a.py").read_bytes()
-    result = ready._execute_all_tools()
+    result = dispatch_calls(ready)
     assert seen == [("read", {"path": "a.py"})]
     assert len(result) == 1 and "def hello" in result[0]["content"]
     assert ready.session_messages[-1]["content"] == text
@@ -168,7 +169,7 @@ def test_compare_reads_only_named_files(ready, text):
     calls = []
     ready.permission_check_callback = lambda name, args: calls.append((name, args["path"])) or "allow"
     assert ready._read_batch
-    rows = ready._execute_all_tools()
+    rows = dispatch_calls(ready)
     assert sorted(calls) == [("read", "a.py"), ("read", "b.py")]
     assert len(rows) == 2 and all(r["success"] for r in rows)
 
@@ -219,7 +220,7 @@ def test_symbol_read_checks_visible_span_before_editing(ready, tmp_path, reason)
         fn["arguments"] = json.dumps(dict(path="a.py", mode="symbols", symbols=["Service"]))
     seen = []
     ready.permission_check_callback = lambda name, args: seen.append((name, args)) or "allow"
-    rows = ready._execute_all_tools()
+    rows = dispatch_calls(ready)
     assert len(rows) == len(seen) == 1
     row = rows[0]
     assert "# outside" not in str(row)
@@ -257,7 +258,7 @@ def test_grouped_definitions_are_one_scoped_call(ready, tmp_path, text, expected
         return
     seen = []
     ready.permission_check_callback = lambda name, args: seen.append((name, args)) or "allow"
-    rows = ready._execute_all_tools()
+    rows = dispatch_calls(ready)
     assert seen == [("read", {"path": "a.py", "mode": "symbols", "symbols": expected})]
     assert len(rows) == 1 and rows[0]["success"]
     body = rows[0]["content"]
@@ -285,13 +286,21 @@ def test_failed_grouped_read_does_not_expose_partial_content(ready, tmp_path, re
     ready.messages[-1]["content"] = "读取 a.py 中的 alpha 和 beta 两个函数。"
     ready._read_batch = queue_reads(ready, ready.messages)
     assert ready._read_batch
-    (row,) = ready._execute_all_tools()
+    (row,) = dispatch_calls(ready)
     assert not row["success"]
     assert all(term not in str(row) for term in ("return 117", "Other.beta", "[ref="))
 
 
+def _probe(ready):
+    model = model_probe(ready.messages,ready.session_messages,ready.llm_config,ready.tools,
+        session_id=ready.session_id,tool_executor=ready.tool_executor)
+    model.session_messages = ready.session_messages
+    model._loop_policy=ready._loop_policy
+    model._adapter_flags=ready._adapter_flags
+    return model
+
 def test_real_worker_first_request_contains_both_results(ready, monkeypatch):
-    w = ready
+    w = _probe(ready)
     w.messages[-1]["content"] = "读取 a.py 和 b.py，计算总行数"
     calls, requests, errors, saved = [], [], [], []
 
@@ -305,9 +314,10 @@ def test_real_worker_first_request_contains_both_results(ready, monkeypatch):
     monkeypatch.setattr(w, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
     monkeypatch.setattr(w, "_trigger_worker_hook", lambda *a, **kw: None)
     w.permission_check_callback = lambda name, args: calls.append((name, args["path"])) or "allow"
-    w.error_occurred.connect(errors.append)
-    w.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)))
-    w.run()
+    w._owner.error_occurred.connect(errors.append,mode="direct")
+    w._owner.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)),mode="direct")
+    w._owner.permission_check_callback=w.permission_check_callback
+    drive(w)
     assert not errors, errors
     assert len(requests) == 1
     assert sorted(calls) == [("read", "a.py"), ("read", "b.py")]
@@ -396,7 +406,7 @@ def test_dispatch_rechecks_approval_and_binding(ready, tmp_path, monkeypatch, re
         next(iter(w._current_tool_calls.values()))["function"]["arguments"] = '{"path":"b.py"}'
     else:
         (tmp_path / "a.py").write_bytes(b"changed")
-    result = w._execute_all_tools()
+    result = dispatch_calls(w)
     assert len(result) == 1 and not result[0].get("success")
     assert "private-body" not in str(result) and "x = 42" not in str(result)
 
@@ -423,7 +433,7 @@ def test_single_file_literal_search_dispatches_only_matching_lines(ready, text):
     assert ready._read_batch
     seen = []
     ready.permission_check_callback = lambda name, args: seen.append((name, args.copy())) or "allow"
-    result = ready._execute_all_tools()
+    result = dispatch_calls(ready)
     assert seen == [("grep", {"pattern": "hello", "path": "a.py", "max_matches": 12})]
     assert len(result) == 1 and "def hello" in result[0]["content"]
     assert "private-body" not in result[0]["content"]
@@ -469,7 +479,7 @@ def test_single_file_literal_search_rechecks_tool_and_path(ready, monkeypatch, t
             call["function"]["arguments"] = '{"path":"a.py","pattern":"private","max_matches":12}'
         else:
             monkeypatch.setattr(ready.tool_executor, "_denied_tools_for_call", lambda *a: {"grep"})
-        result = ready._execute_all_tools()
+        result = dispatch_calls(ready)
         assert len(result) == 1 and not result[0].get("success")
         assert "private-body" not in str(result) and "def hello" not in str(result)
     else:
@@ -488,7 +498,7 @@ def test_config_lookup_dispatches_nonrecursive_grep(ready, tmp_path):
     assert ready._read_batch
     seen = []
     ready.permission_check_callback = lambda name, args: seen.append((name, args.copy())) or "allow"
-    result = ready._execute_all_tools()
+    result = dispatch_calls(ready)
     assert len(seen) == 1 and seen[0][0] == "grep"
     assert seen[0][1]["recursive"] is False
     assert "workers=6" in result[0]["content"]
@@ -522,7 +532,7 @@ def test_explicit_glob_lists_only_matching_filenames(ready, tmp_path):
     assert ready._read_batch
     seen = []
     ready.permission_check_callback = lambda name, args: seen.append((name, args.copy())) or "allow"
-    result = ready._execute_all_tools()
+    result = dispatch_calls(ready)
     assert len(seen) == 1 and seen[0][0] == "glob"
     assert seen[0][1]["pattern"] == "*.ts"
     assert "demo.ts" in result[0]["content"]
@@ -549,7 +559,7 @@ def test_scoped_lookup_uses_only_top_level_sources(ready, tmp_path, text):
     assert ready._read_batch
     seen = []
     ready.permission_check_callback = lambda name, args: seen.append((name, args.copy())) or "allow"
-    result = ready._execute_all_tools()
+    result = dispatch_calls(ready)
     assert seen == [
         (
             "grep",
@@ -577,7 +587,7 @@ def test_scoped_lookup_rechecks_directory(ready, tmp_path, name, after_queue):
         assert ready._read_batch
     (tmp_path / name).write_bytes(b"hello" + b"x" * (262144 if name == "oversize.py" else 0))
     if after_queue:
-        result = ready._execute_all_tools()
+        result = dispatch_calls(ready)
         assert len(result) == 1 and not result[0].get("success")
         assert "def hello" not in str(result)
     else:
@@ -610,7 +620,7 @@ def test_scoped_lookup_rechecks_session_and_visibility(ready, reason):
         ready.session_id = "session-b"
     else:
         ToolRegistry.get_instance().register_schema_filter("hide-after-queue", lambda items, ctx: [])
-    rows = ready._execute_all_tools()
+    rows = dispatch_calls(ready)
     assert len(rows) == 1 and not rows[0].get("success")
     assert "def hello" not in str(rows)
 
@@ -623,7 +633,7 @@ def test_prefetched_edit_checks_acknowledgement_once(ready, tmp_path, monkeypatc
     manager = PluginManager()
     monkeypatch.setattr(PluginManager, "get_instance", classmethod(lambda cls: manager))
     assert manager._discover_and_register("system-core") is not None
-    w = ready
+    w = _probe(ready)
     w.messages[-1]["content"] = "修复 a.py 中 hello 函数，让它返回 42。完成后只回复 OK。"
     calls, requests, errors, saved, streamed = [], [], [], [], []
 
@@ -654,10 +664,11 @@ def test_prefetched_edit_checks_acknowledgement_once(ready, tmp_path, monkeypatc
     monkeypatch.setattr(w, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
     monkeypatch.setattr(w, "_trigger_worker_hook", lambda *a, **kw: None)
     w.permission_check_callback = approve
-    w.content_received.connect(streamed.append)
-    w.error_occurred.connect(errors.append)
-    w.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)))
-    w.run()
+    w._owner.content_received.connect(streamed.append,mode="direct")
+    w._owner.error_occurred.connect(errors.append,mode="direct")
+    w._owner.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)),mode="direct")
+    w._owner.permission_check_callback=w.permission_check_callback
+    drive(w)
     assert not errors, errors
     assert len(requests) == {"fixed": 3, "already_called": 2, "ignored": 2, "denied": 3, "blocked": 1}[outcome]
     assert calls == (["read"] if outcome in ("ignored", "blocked") else ["read", "edit"])

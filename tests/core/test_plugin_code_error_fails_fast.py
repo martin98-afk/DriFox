@@ -13,7 +13,7 @@
 import httpx
 import pytest
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from tests.core.protocol_test_helpers import FakeChatTransport, FakeStreamSink
 
 
@@ -52,7 +52,7 @@ def _make_worker(fake_client, monkeypatch):
     from types import SimpleNamespace
 
     cfg = {"API_KEY": "k", "API_URL": "https://api.example/v1", "模型名称": "gpt-4o"}
-    worker = OpenAIChatWorker(messages=[], session_messages=[], llm_config=cfg)
+    worker = ModelExchange(messages=[], session_messages=[], llm_config=cfg)
     worker.retry_resolved = _SignalStub()
     worker.retry_status = _SignalStub()
     worker._http_client = None
@@ -80,7 +80,7 @@ def _make_worker(fake_client, monkeypatch):
         lambda transport=None: FakeStreamSink(result=(True, True)),
     )
     # 加速：任何退避等待不真睡
-    monkeypatch.setattr("plugins.conversation_engine.core.workers.chat_worker.time.sleep", lambda s: None)
+    monkeypatch.setattr("plugins.conversation_engine.core.workers.model_exchange.time.sleep", lambda s: None)
     return worker, fake_transport
 
 
@@ -184,13 +184,13 @@ def test_handle_error_uses_lazy_registry(monkeypatch):
 
 def test_sdk_initialization_failure_still_notifies_session(monkeypatch):
     """SDK 连异常类也无法导入时，独立会话必须收到一次结束通知。"""
-    from plugins.conversation_engine.core.workers import chat_worker
+    from plugins.conversation_engine.core.workers import model_exchange
 
     def broken_sdk():
         raise ValueError("private diagnostic")
 
     worker, _ = _make_worker(_FakeClient([]), monkeypatch)
-    monkeypatch.setattr(chat_worker, "_get_openai_errors", broken_sdk)
+    monkeypatch.setattr(model_exchange, "_get_openai_errors", broken_sdk)
     notices = []
     worker._emit_with_callback = lambda name, signal, message: notices.append((name, message))
     worker._handle_error(ValueError("private diagnostic"))

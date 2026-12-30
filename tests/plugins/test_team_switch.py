@@ -32,24 +32,41 @@ def test_team_registration(monkeypatch, enabled):
     callbacks = {}
     reload_plugin = Mock()
     capabilities = {
+        "ui.slots": Mock(
+            return_value=[{"id": k} for k in ("message:content", "welcome:action", "toolbar:input", "drawer:composer")]
+        ),
         "plugin.config.read": lambda key, default: {"enabled": enabled}.get(key, default),
         "ui.events": lambda: {"subscribe": callbacks.__setitem__},
         "plugin.control": lambda: {"reload": reload_plugin},
     }
     monkeypatch.setattr(sdk, "caps_for", lambda name, **kwargs: capabilities.get(name))
-    tools, ui = Mock(), Mock()
+    tools = Mock()
     import_module("plugins.system-team.tools.team_tools").register(tools)
-    import_module("plugins.system-team.ui").register_ui(ui)
+    import_module("plugins.system-team.ui").register_ui(capabilities)
     assert {call.args[0] for call in tools.register.call_args_list} == (TOOLS if enabled else set())
-    assert ui.register_input_button.call_count == int(enabled)
-    assert ui.register_slot_entry.call_count == int(enabled)
-    ui.register_content_renderer.assert_called_once()
+    expected = ["message:content", "welcome:action"]
+    if enabled:
+        expected += ["toolbar:input", "drawer:composer"]
+    actions = capabilities["ui.slots"].call_args_list
+    assert actions[0].args == ("list",)
+    assert [call.kwargs["slot"] for call in actions[1:]] == expected
     change = callbacks["plugin.config.changed"]
     change({"plugin_name": "other", "key": "enabled"})
     change({"plugin_name": "system-team", "key": "other"})
     reload_plugin.assert_not_called()
     change({"plugin_name": "system-team", "key": "enabled"})
     reload_plugin.assert_called_once_with("system-team")
+
+
+def test_team_partial_frontend(monkeypatch):
+    import drifox_zero.sdk as sdk
+
+    slots = Mock(return_value=[{"id": "message:content"}, {"id": "toolbar:input"}])
+    caps = {"ui.slots": slots, "plugin.config.read": lambda *_: True}
+    monkeypatch.setattr(sdk, "caps_for", lambda name, **_: caps.get(name))
+    import_module("plugins.system-team.ui").register_ui(caps)
+    # 没有抽屉时不能生成点了打不开的按钮，仍可显示历史来信。
+    assert [call.kwargs.get("slot") for call in slots.call_args_list] == [None, "message:content"]
 
 
 def test_team_prompt_follows_switch(monkeypatch):
@@ -61,7 +78,7 @@ def test_team_prompt_follows_switch(monkeypatch):
     config = {}
     monkeypatch.setattr(sdk, "caps_for", lambda cap, **kwargs: config.get)
     for event, matcher in (("BuildSystemPrompt", "primary"), ("SessionStart", "#team_member")):
-        group, = hooks[event]
+        (group,) = hooks[event]
         assert group["matcher"] == matcher
         module, name = group["hooks"][0]["function"].split(":")
         hook = getattr(import_module(module, "plugins.system-team.hooks"), name)

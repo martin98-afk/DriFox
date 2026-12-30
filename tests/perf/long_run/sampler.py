@@ -159,7 +159,7 @@ _BIZ_OBJECT_NAMES = (
     "ChatSession",
     "SessionManager",
     "ChatBackend",
-    "OpenAIChatWorker",
+    "ModelExchange",
     "UIEngine",
     "ConversationExecutor",
     "UIConversationAdapter",

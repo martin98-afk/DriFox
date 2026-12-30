@@ -133,7 +133,7 @@ def test_subagent_delivery_is_quoted_without_creating_a_user_turn(monkeypatch):
 def test_chat_worker_hook_context_carries_window_id(monkeypatch):
     """_trigger_worker_hook 的 ctx 必须带 backend 的 window_id（hook 定向依据）"""
     from plugins.conversation_engine.core.hooks.hook_manager import HookManager
-    from plugins.conversation_engine.core.workers import chat_worker as cw
+    from plugins.conversation_engine.core.workers import model_exchange as cw
 
     captured = {}
 
@@ -152,7 +152,7 @@ def test_chat_worker_hook_context_carries_window_id(monkeypatch):
         def get_current_session(self):
             return SimpleNamespace(session_id="s-1")
 
-    worker = cw.OpenAIChatWorker.__new__(cw.OpenAIChatWorker)
+    worker = cw.ModelExchange.__new__(cw.ModelExchange)
     worker.tool_executor = SimpleNamespace(_backend=_Backend(), get_workdir=lambda: ".")
     worker._should_run_hook = lambda event: True
     worker._append_to_api_cache = lambda msgs: None

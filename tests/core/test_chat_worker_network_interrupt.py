@@ -49,9 +49,9 @@ class FakeClient:
 
 
 def _make_worker():
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    w = OpenAIChatWorker(
+    w = ModelExchange(
         messages=[],
         session_messages=[],
         llm_config={
@@ -71,7 +71,7 @@ def test_network_read_error_retries_instead_of_silent_return(monkeypatch):
     非用户取消的 ReadError：应触发重试（第二次 create 成功返回执行结果），
     而不是静默返回 (False, False) 导致主循环误判「正常完成」。
     """
-    from plugins.conversation_engine.core.workers import chat_worker as cw
+    from plugins.conversation_engine.core.workers import model_exchange as cw
 
     # 屏蔽重试等待，加速测试
     monkeypatch.setattr(cw.time, "sleep", lambda s: None)
@@ -99,7 +99,7 @@ def test_network_read_error_raises_when_retries_exhausted(monkeypatch):
     非取消 ReadError 且重试全部失败：应向上抛出（由 run() 的 _handle_error 弹窗），
     而不是静默返回 (False, False)。
     """
-    from plugins.conversation_engine.core.workers import chat_worker as cw
+    from plugins.conversation_engine.core.workers import model_exchange as cw
 
     monkeypatch.setattr(cw.time, "sleep", lambda s: None)
 
@@ -128,7 +128,7 @@ def test_cancelled_read_error_returns_silently(monkeypatch):
     用户主动取消（cancel() 关闭连接）导致的 ReadError：保持静默返回 (False, False)，
     由 run() 的取消路径处理，不弹错误弹窗。
     """
-    from plugins.conversation_engine.core.workers import chat_worker as cw
+    from plugins.conversation_engine.core.workers import model_exchange as cw
 
     monkeypatch.setattr(cw.time, "sleep", lambda s: None)
 

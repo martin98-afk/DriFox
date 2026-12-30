@@ -2,8 +2,8 @@
 
 用于需要替换 DriFox 全部可见区域、保留原输入框的独立原生 UI 插件。按用户的主题自行设计画面和交互。整窗接管使用界面工坊公开的布局服务。`position="full"` 的工作台页和浮动卡片只占工作区。
 
-1. 通过 `plugin_workspace` 的 `create`，传 `components=["ui"]` 和 `ui="desktop"`。生成的是独立草稿和空的 ui 目录。自己写 `.drifox-plugin/plugin.json` 和 `ui/__init__.py`，不改主程序。清单必需 name（与目录同名）、version、type 为 user、api_version 为整数 2、components 为 {"ui":true}，capabilities 精确声明 ["service.desktop-studio:layout"]。只用 PyQt5、标准库和 drifox_zero.sdk。进程内 UI 代码需使用者信任。
-2. 入口 `register_ui(registry)` 在 Qt 主线程调用。在入口内通过 `from drifox_zero.sdk import pool_for` 取得 `pool_for(surface="ui")`。通过 `registry.register_ui_command(命令名不含斜线, 描述, handler, owner=清单名, override_external=False)` 注册，handler 接收一个字符串参数。仅收到开启命令时调用 `stop = pool.inject(服务ID, setup)`。退出按钮、再次调用命令或卸载时调用并清空 stop。服务上线后 setup(ready) 被调用，它应返回布局服务给出的撤回函数。
+1. 通过 `plugin_workspace` 的 `create`，传 `components=["ui"]` 和 `ui="desktop"`。生成的是独立草稿和空的 ui 目录。自己写 `.drifox-plugin/plugin.json` 和 `ui/__init__.py`，不改主程序。清单必需 name（与目录同名）、version、type 为 user、api_version 为整数 2、components 为 {"ui":true}，capabilities 声明 ["ui.slots", "service.desktop-studio:layout"]。只用 PyQt5、标准库和 drifox_zero.sdk。进程内 UI 代码需使用者信任。
+2. 入口 `register_ui(registry)` 在 Qt 主线程调用。在入口内通过 `from drifox_zero.sdk import pool_for` 取得 `pool_for(surface="ui")`。通过 `registry["ui.slots"]("register", slot="command", entry_id="summon", description="打开布局", handler=handler, override_external=False)` 注册，handler 接收一个字符串参数。仅收到开启命令时调用 `stop = pool.inject(服务ID, setup)`。退出按钮、再次调用命令或卸载时调用并清空 stop。服务上线后 setup(ready) 被调用，它应返回布局服务给出的撤回函数。
 3. 在 setup 内取 `layout = ready["service.desktop-studio:layout"]`。`layout("mount", steps, widgets={"自定义种类": 工厂函数})` 返回撤回函数。steps 是依次执行的字典列表，操作失败整批撤回。每次挂载独立，控件 id 用简短英文标识符。整窗结构有三步。
    - 添加竖排根容器。op=add，kind=column，target=desktop，place=cover，id 自定，style.background 为 #RRGGBB 不透明背景。
    - 添加自己实现的原生视图。op=add，kind 对应 widgets 字典中的键（必须是 Python 标识符，可用下划线，不能含连字符），target 为根容器 id，id 自定，stretch 为整数 1。工厂接收 (parent, options)，必须返回直接以 parent 为父对象的新 QWidget。布局和控件逻辑全部写在这个 QWidget 中。

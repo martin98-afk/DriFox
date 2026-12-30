@@ -94,9 +94,9 @@ from music_studio_core.store import Store      # 不是 from ..core.store
 
 | 形态 | 注册方法 | 落位 | 自动获得 |
 |------|---------|------|---------|
-| 工作台浮动卡 | `register_floating_card(container="right")` | 工作台动态 tab | `/<card_id>` 命令、侧栏项（默认进侧栏，`metadata["sidebar_group"]="custom"` 收进「插件扩展」弹窗）、`show_card()` 调用 |
-| 工作台页签 | `register_workbench_tab(page_id=...)` | 工作台常驻页 | `/<page_id>` 命令、`metadata["order_hint"]` 排序 |
-| 独立弹窗 | `register_window(...)` | 顶级窗口 | 左侧插件栏开关、右键「弹出」 |
+| 工作台浮动卡 | `card:floating · container="right"` | 工作台动态 tab | `/<card_id>` 命令、侧栏项（默认进侧栏，`metadata["sidebar_group"]="custom"` 收进「插件扩展」弹窗）、`show_card()` 调用 |
+| 工作台页签 | `workbench:page · page_id=...` | 工作台常驻页 | `/<page_id>` 命令、`metadata["order_hint"]` 排序 |
+| 独立弹窗 | `window · ...` | 顶级窗口 | 左侧插件栏开关、右键「弹出」 |
 
 两者都能承载 WebEngine，差别在生命周期语义：浮动卡实例由 registry 按 `window_id + card_id` 缓存，关 tab 只摘不销毁；工作台页签由面板 reconcile，热重载时按 `force_plugin` 精准重建。
 
@@ -571,7 +571,7 @@ web/vendor/
 
 | | music-studio | terminal |
 |---|---|---|
-| 扩展点 | `register_floating_card(container="right")` | `register_workbench_tab` |
+| 扩展点 | `card:floating · container="right"` | `workbench:page` |
 | 壳文件 | `ui/card.py`（470 行） | `ui/page.py`（486 行，壳+桥同文件） |
 | 桥 | `ui/bridge.py`（700+ 行，30+ 槽） | `TerminalBridge` / `TaskBridge`（各 4 槽） |
 | 业务包 | `music_studio_core/`（6 音源 + 存储 + 流代理） | `drifox_terminal/`（PTY + 任务表） |

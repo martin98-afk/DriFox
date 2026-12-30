@@ -173,16 +173,18 @@ def handle_open_session(content: str, ctx: Optional[Dict[str, Any]] = None) -> N
 
 def register_mail_quote_renderer(registry: Any, get_host: Optional[Callable[[], Any]] = None) -> None:
     """在 system-subagent 的 register_ui 中调用：注册引用段渲染器与点击查看动作。"""
-    registry.register_content_renderer(
-        plugin_name="system-subagent",
-        type_name=CUSTOM_TYPE,
+    registry["ui.slots"](
+        "register",
+        slot="message:content",
+        entry_id=CUSTOM_TYPE,
         render_func=render_subagent_mail_quote,
         priority=20,
         metadata={"description": "子代理发给主智能体消息的内联引用段"},
     )
-    registry.register_welcome_action(
-        plugin_name="system-subagent",
-        action=ACTION_NAME,
+    registry["ui.slots"](
+        "register",
+        slot="welcome:action",
+        entry_id=ACTION_NAME,
         handler=handle_open_session,
         metadata={"description": "子代理消息面引用段「查看子会话」"},
     )

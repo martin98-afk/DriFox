@@ -35,7 +35,7 @@ def test_loop_policy_helper_uses_active(fresh_loop_registry, monkeypatch):
     LoopPolicyRegistry.get_instance().register(_NoToolPolicy(), source="plugin:test")
     try:
         assert LoopPolicyRegistry.get_instance().set_active("no-tool")
-        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
         w = worker_cls.__new__(worker_cls)
         w._loop_policy_obj = None
         assert w._loop_policy().id == "no-tool"
@@ -45,7 +45,7 @@ def test_loop_policy_helper_uses_active(fresh_loop_registry, monkeypatch):
 
 
 def test_default_policy_unlimited(fresh_loop_registry):
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
     w = worker_cls.__new__(worker_cls)
     w._loop_policy_obj = None
     assert w._loop_policy().id == "default"
@@ -71,7 +71,7 @@ def test_strategy_exception_falls_back(fresh_loop_registry, monkeypatch):
     LoopPolicyRegistry.get_instance().register(_BoomPolicy(), source="plugin:test-boom")
     try:
         assert LoopPolicyRegistry.get_instance().set_active("boom")
-        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
         w = worker_cls.__new__(worker_cls)
         w._loop_policy_obj = None
         # 验证 _check_loop_round_limit 不炸、回退 False（不限）
@@ -128,7 +128,7 @@ def test_worker_resolves_engine_loop_policy_id_without_touching_active(fresh_loo
 
     source = _register_plugin_policy()
     try:
-        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
         w = worker_cls.__new__(worker_cls)
         w._loop_policy_obj = None
         w._loop_policy_id = "plugin-single-turn"
@@ -143,7 +143,7 @@ def test_worker_resolves_engine_loop_policy_id_without_touching_active(fresh_loo
 
 def test_worker_falls_back_to_active_when_id_unknown(fresh_loop_registry):
     """id 不存在（插件未加载/已卸载）→ 回落全局激活策略，不炸。"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
     w = worker_cls.__new__(worker_cls)
     w._loop_policy_obj = None
     w._loop_policy_id = "does-not-exist"
@@ -152,7 +152,7 @@ def test_worker_falls_back_to_active_when_id_unknown(fresh_loop_registry):
 
 def test_worker_without_id_uses_active(fresh_loop_registry):
     """未声明 id（主对话路径）→ 行为零变化，走全局激活策略。"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
     w = worker_cls.__new__(worker_cls)
     w._loop_policy_obj = None
     # _loop_policy_id 为类级默认 None（__new__ 构造也不触发 RuntimeError）
@@ -160,7 +160,7 @@ def test_worker_without_id_uses_active(fresh_loop_registry):
     assert w._loop_policy().id == "default"
 
 
-def test_executor_forwards_loop_policy_id_to_worker():
+def test_executor_forwards_loop_policy_id_to_worker(monkeypatch):
     """ConversationExecutor 把 config.loop_policy_id 透传给 worker。"""
     from plugins.conversation_engine.core.conversation.config import ConversationConfig
 
@@ -202,12 +202,12 @@ def test_executor_forwards_loop_policy_id_to_worker():
 
     from plugins.conversation_engine.core.conversation.executor import ConversationExecutor
 
+    monkeypatch.setattr("plugins.conversation_engine.core.conversation.runtime_connection.RuntimeConnection", _FakeWorker)
     ex = ConversationExecutor(
         core=_FakeCore(),
         config=ConversationConfig(loop_policy_id="plugin-single-turn"),
         tool_executor=None,
         agent_manager=None,
-        worker_factory=_FakeWorker,
     )
     assert ex.execute(messages=[], llm_config={}, tools=[]) is True
     assert captured["loop_policy_id"] == "plugin-single-turn"

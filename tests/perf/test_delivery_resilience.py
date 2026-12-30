@@ -13,7 +13,7 @@ from contextlib import closing
 import httpx
 import pytest
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from drifox_zero import sdk
 from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
 from tools.eol_guard import write_text_keep_eol as write
@@ -227,13 +227,13 @@ def test_resilience(case, project, free_transport, monkeypatch):
             bucket.append(round(time.monotonic() - start, 3))
 
     monkeypatch.setattr(transport, "create_stream", measured)
-    monkeypatch.setattr(OpenAIChatWorker, "_trigger_worker_hook", lambda *a, **k: None)
+    monkeypatch.setattr(ModelExchange, "_trigger_worker_hook", lambda *a, **k: None)
     outputs, errors = [], []
 
     def turn(text, forced=()):
         session.add_user_message(text + fmt)
         messages = session.get_context_messages()
-        worker = OpenAIChatWorker(
+        worker = ModelExchange(
             messages=[{"role": "system", "content": "根据真实业务记录完成任务，遵守用户的输出格式。"}, *messages],
             session_messages=messages,
             session_id=session.session_id,
@@ -363,13 +363,13 @@ def test_real_file_sync(kind, project, free_transport, monkeypatch):
 
     monkeypatch.setattr(lab.ex, "execute", restrict)
     monkeypatch.setattr(files._edit_engine, "_write", track)
-    monkeypatch.setattr(OpenAIChatWorker, "_trigger_worker_hook", lambda *a, **k: None)
+    monkeypatch.setattr(ModelExchange, "_trigger_worker_hook", lambda *a, **k: None)
     start = time.monotonic()
 
     def turn(text):
         session.add_user_message(text + " 文件内容只要结果原值，不要任何标签或换行。最后只答该原值。")
         messages = session.get_context_messages()
-        worker = OpenAIChatWorker(
+        worker = ModelExchange(
             messages=messages,
             session_messages=messages,
             session_id=session.session_id,

@@ -218,7 +218,6 @@ def test_discovery_avoids_picking_only_well_used_tools_under_repeated_turns(lab)
 def test_worker_goes_from_enable_to_real_mcp_dispatch_without_shell(direct, mgr, monkeypatch, qapp):
     import json
     from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
     from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
     from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
 
@@ -230,7 +229,8 @@ def test_worker_goes_from_enable_to_real_mcp_dispatch_without_shell(direct, mgr,
     interaction.register(_PluginRegistryProxy(direct.reg, "system-interact"))
     prepared, _ = _worker(direct, "打开blender给我建一个狮子的模型")
     session = ChatSession(messages=prepared.session_messages)
-    worker = OpenAIChatWorker(
+    from tests.runtime_probe import drive, model_probe
+    worker = model_probe(
         messages=session.get_context_messages(),
         session_messages=session.get_context_messages(),
         session_id=session.session_id,
@@ -262,9 +262,9 @@ def test_worker_goes_from_enable_to_real_mcp_dispatch_without_shell(direct, mgr,
     monkeypatch.setattr(worker, "_make_api_call", model)
     monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
     monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
-    worker.finished_with_messages.connect(session.set_messages)
-    worker.error_occurred.connect(errors.append)
-    worker.run()
+    worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+    worker._owner.error_occurred.connect(errors.append, mode="direct")
+    drive(worker)
     assert not errors
     results = [m for m in session.messages if m.get("role") == "tool"]
     assert [m["name"] for m in results] == ["mcp_manage", PROBE], str(results)[:600]

@@ -378,7 +378,7 @@ key = data["LLM"]["SavedProviders"]["xxx"]["API_KEY"]   # enc:v2:… 或 ""
 
 ## 20. 独立窗口拖动和标题栏
 
-由 `register_window` 接管窗口外壳与标题栏。内容页只构造自身 QWidget、设置布局和响应主题切换。迁移自建窗口时移除旧的无边框窗口依赖、手工标题栏及拖动事件过滤器，核对原有最小尺寸、快捷键与关闭动作。
+由 `window` 接管窗口外壳与标题栏。内容页只构造自身 QWidget、设置布局和响应主题切换。迁移自建窗口时移除旧的无边框窗口依赖、手工标题栏及拖动事件过滤器，核对原有最小尺寸、快捷键与关闭动作。
 
 ## 21. CSS 模板用双花括号 + `.replace()` 填充 → 整份样式表静默失效
 
@@ -973,7 +973,7 @@ return provider, model
 
 **原因**：工作台外框 `_WorkbenchFrame(_ThemedPanel)` 用 `paintEvent` 自绘圆角底 + **1px 边框**（`plugins/qt_frontend/widgets/tab_manager_window.py` 的 `_ThemedPanel.paintEvent`，`QRectF(bounds).adjusted(0.5, 0.5, -0.5, -0.5)`），而外框布局是 `setContentsMargins(0, 0, 0, 0)`（用户要求内容无缝填充）。描边因此落在窗格最外那一列像素上；父 `paintEvent` 先执行、子控件后绘制，页面根布局留 0 边距就会把描边盖掉。`WebView` 走原生 / 独立合成层，不是「可能盖」，是必然盖。
 
-**修法**：工作台页（含 `register_floating_card(container="right")` 被挂成工作台动态 tab 的卡片）根布局留 **左右下各 1px**，上边不用留（页签条在 stack 之外，macOS 另有 header spacer）。宿主内置终端页就是这个写法。
+**修法**：工作台页（含 `card:floating · container="right"` 被挂成工作台动态 tab 的卡片）根布局留 **左右下各 1px**，上边不用留（页签条在 stack 之外，macOS 另有 header spacer）。宿主内置终端页就是这个写法。
 
 ```python
 class MyPage(QWidget):

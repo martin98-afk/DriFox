@@ -131,7 +131,9 @@ def test_mobile_settings_tab_one_click_and_pairing(ui, monkeypatch):
     monkeypatch.setattr(package, "apply_config", apply)
     registry = UIPluginRegistry()
     monkeypatch.setattr(package, "RemoteService", lambda *args: service)
-    package.register_ui(registry)
+    from plugins.qt_frontend.capabilities.ui_entry import UIEntry
+
+    package.register_ui(UIEntry(registry, "mobile-remote"))
     package.unload_ui(registry)
     service.dispose.assert_called_once()
     assert booted.wait(2)

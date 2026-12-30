@@ -19,7 +19,7 @@ from plugins.foundation.infra.dispatch import Worker
 
 def _make_worker(policy):
     """构造最小可用 worker：__new__ 绕过 __init__，仅注入本方法依赖的状态。"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
     w = worker_cls.__new__(worker_cls)
     Worker.__init__(w)
     w.tool_executor = SimpleNamespace(_backend=SimpleNamespace(_hook_message_queue=queue.Queue()))
@@ -195,7 +195,7 @@ def test_not_cancelled_still_continues_round():
 
 def test_missing_backend_takes_finish_path():
     """tool_executor/backend/队列缺失 → 完成路径不炸（防御风格一致）"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
     w = worker_cls.__new__(worker_cls)
     Worker.__init__(w)
     w.tool_executor = SimpleNamespace(_backend=None)

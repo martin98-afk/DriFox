@@ -106,7 +106,7 @@ class QuestionTimeoutController(QObject):
             registry = ui_registry()
             if registry is None:
                 return {}
-            return dict(getattr(registry, "_window_main_widgets", {}) or {})
+            return registry.chat_window_snapshot()
         except Exception as e:  # noqa: BLE001 - 窗口表不可用时跳过本轮
             logger.debug(f"[system-question] 窗口表不可用: {e}")
             return {}

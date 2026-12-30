@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """图像编解码工具（与对话/工作线程解耦，供 store 层复用）。
 
-从 ``plugins.conversation_engine.core.workers.chat_worker`` 抽出：``revive_vision_image_refs``（store 层）
+会话图片投影：``revive_vision_image_refs``（store 层）
 需要压缩超大 data URI，直接反向 import workers 会形成 store → workers 的反向依赖。
 """
 

@@ -188,6 +188,7 @@ def verify(bundle, output, *, profile=False, migrate=False, community=None, chun
             json.dumps(
                 dict(
                     name="pack-ui",
+                    capabilities=["ui.slots"],
                     version="1.0.0",
                     api_version=2,
                     components=dict(ui=True),
@@ -204,7 +205,7 @@ class Probe(QPushButton):
         super().__init__('UI')
         self.clicked.connect(lambda: os._exit(38))
 def register_ui(registry):
-    registry.register_window('pack-ui','probe-remote',Probe)
+    registry["ui.slots"]("register", slot="window", entry_id="probe-remote", widget_class=Probe)
 """,
         )
         write(root / "probe_chunks", str(chunks))

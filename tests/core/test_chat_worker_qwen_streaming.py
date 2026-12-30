@@ -86,7 +86,7 @@ def make_qwen_tool_call_chunk(
 
 def simulate_aggregate_logic(chunks):
     """
-    模拟修复后的聚合逻辑（与 chat_worker._process_response 同步）。
+    模拟修复后的聚合逻辑（与 model_exchange._process_response 同步）。
 
     Returns:
         (tool_calls_buffer, current_tool_calls, index_to_id)

@@ -10,29 +10,8 @@ from .external_open import install_redirect, uninstall_redirect
 from .mcp_handler import MCP_TOOLS, mcp_handle
 
 
-def _release_legacy_cards(registry):
-    """清除从 1.9 升级时已挂到工作台、但在 setPage 阶段初始化失败的控件。"""
-    from PyQt5.QtCore import Qt
-    from PyQt5.QtWidgets import QWidget
-
-    panel = registry._workbench_panel()
-    if panel is None:
-        return
-    for widget in panel.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
-        cls = type(widget)
-        if (cls.__module__, cls.__name__) != (BrowserWindowCard.__module__, BrowserWindowCard.__name__):
-            continue
-        if not hasattr(cls, "_apply_tab_limits") or any(
-            widget is instances.get("browser") for instances in registry._card_widget_instances.values()
-        ):
-            continue
-        widget.hide()
-        widget.setParent(None)
-        QWidget.deleteLater(widget)
-
-
 def register_ui(registry):
-    _release_legacy_cards(registry)
+    registry.discard_orphaned_cards("browser", BrowserWindowCard)
     for name, description, handler in (
         ("browser", "打开浏览器，可指定网址", BrowserWindowCard.handle_browser_command),
         ("browser-new", "新建浏览器标签页", BrowserWindowCard.handle_browser_new),
@@ -40,10 +19,11 @@ def register_ui(registry):
         ("browser-passwords", "管理已保存密码", BrowserWindowCard.handle_browser_passwords),
         ("browser-incognito", "打开隐身窗口", BrowserWindowCard.handle_browser_incognito),
     ):
-        registry.register_ui_command(name, description, handler, owner="system-browser")
-    registry.register_floating_card(
-        plugin_name="system-browser",
-        card_id="browser",
+        registry["ui.slots"]("register", slot="command", entry_id=name, description=description, handler=handler)
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="browser",
         widget_class=BrowserWindowCard,
         container="right",
         title="浏览器",

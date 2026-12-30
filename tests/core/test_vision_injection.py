@@ -41,10 +41,10 @@ def _stub_tool_registry(monkeypatch):
 
 
 def _make_vision_worker(model: str):
-    """轻量构造 OpenAIChatWorker（__new__ 绕过 __init__，仅初始化视觉注入路径依赖）。"""
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    """轻量构造 ModelExchange（__new__ 绕过 __init__，仅初始化视觉注入路径依赖）。"""
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    w = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    w = ModelExchange.__new__(ModelExchange)
     w.llm_config = {"模型名称": model}
     w._current_session_messages = []
     w._api_messages_cache = None
@@ -135,7 +135,7 @@ class TestRegistryExceptionFallback:
 
     def test_fallback_set_still_injects(self, monkeypatch):
         """registry 异常 → 保守回退生效 → read image_data 仍注入"""
-        from plugins.conversation_engine.core.workers import chat_worker as cw_mod
+        from plugins.conversation_engine.core.workers import model_exchange as cw_mod
 
         def _boom():
             raise RuntimeError("registry down")
@@ -270,9 +270,9 @@ class TestVisionNoticeSuppression:
 
     @staticmethod
     def _make_worker(model: str):
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-        w = OpenAIChatWorker.__new__(OpenAIChatWorker)
+        w = ModelExchange.__new__(ModelExchange)
         w.llm_config = {"模型名称": model}
         w._take_tool_phases = lambda call_id: {}
         return w
@@ -403,9 +403,9 @@ class TestMcpImageInjection:
         """_build_result_dict 对非白名单 MCP 工具的图片结果也追加 Vision Notice。"""
         from plugins.tool_runtime.toolkit.result import ToolResult
 
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-        w = OpenAIChatWorker.__new__(OpenAIChatWorker)
+        w = ModelExchange.__new__(ModelExchange)
         w.llm_config = {"模型名称": "gpt-4o"}
         w._take_tool_phases = lambda call_id: {}
         monkeypatch.setattr(
@@ -425,7 +425,7 @@ class TestVisionTotalBudget:
     """多图总量超 8MB 时压缩后丢末尾，文本写明省略数。"""
 
     def test_budget_drops_tail_and_annotates(self, monkeypatch):
-        import plugins.conversation_engine.core.workers.chat_worker as cw
+        import plugins.conversation_engine.core.workers.model_exchange as cw
 
         # 压缩体返回原 URI（模拟压不动），触发丢末尾分支
         monkeypatch.setattr(cw, "compress_data_uri", lambda du: du)
@@ -506,7 +506,7 @@ class TestVisionPersistToImageRef:
     def test_budget_omitted_images_not_persisted(self, monkeypatch, tmp_path):
         """T17 minor-3：8MB 预算省略的图不落盘（守护「预算判定先于 persist」时序契约）"""
         monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
-        import plugins.conversation_engine.core.workers.chat_worker as cw
+        import plugins.conversation_engine.core.workers.model_exchange as cw
         # 压缩恒等（模拟压不动），132B + 5MB 虽 <8MB 预算不省略；改用两张 5MB
         monkeypatch.setattr(cw, "compress_data_uri", lambda du: du)
         w = _make_vision_worker("gpt-4o")

@@ -54,21 +54,20 @@ isolate_desktop()
 from drifox_zero import configure
 configure(Path.cwd())
 from plugins.conversation_engine.core.conversation import executor
-from plugins.conversation_engine.core.engines.ui.engine import _PreSendWorker
-name = "plugins.conversation_engine.core.workers.chat_worker"
+from plugins.conversation_engine.core.engines.ui.engine import InputPreparation
+name = "plugins.conversation_engine.core.workers.model_exchange"
 executor.ConversationExecutor(None, None, None, None)
 assert name not in sys.modules
-worker = _PreSendWorker(
+worker = InputPreparation(
     hook_mgr=None, session=None, user_text="", content_to_store=None,
     user_prompt_ctx=None, pre_user_ctx=None, post_user_ctx=None, llm_config={},
     adapter=None, current_agent=None, window_workdir="", agent_manager=None, tool_executor=None,
 )
-worker._do_hooks_and_build = worker.requestInterruption
-worker.start()
-assert worker.wait(10000) and not worker._error and name not in sys.modules
 worker._do_hooks_and_build = lambda: None
-worker.start()
-assert worker.wait(10000) and not worker._error and name in sys.modules
-assert executor.OpenAIChatWorker is sys.modules[name].OpenAIChatWorker
+worker.run()
+assert not worker._error and name not in sys.modules
+from plugins.conversation_engine.core.conversation import model_service
+assert issubclass(model_service.SessionModel, sys.modules[name].ModelExchange)
+assert not hasattr(model_service.SessionModel,"run")
 """
     subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2], timeout=30, check=True)

@@ -846,7 +846,7 @@ def test_reassignment_ledger_and_duplicate_completion(qtbot, tmp_path, monkeypat
 
 
 def test_team_tool_batch_numbers_follow_call_order(tmp_path, monkeypatch):
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from tests.runtime_probe import dispatch_calls
     from plugins.tool_runtime.toolkit.registry import ToolRegistry
 
     monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
@@ -865,23 +865,17 @@ def test_team_tool_batch_numbers_follow_call_order(tmp_path, monkeypatch):
     monkeypatch.setattr("plugins.tool_runtime.toolkit._plugin_tools_loaded", True)
     monkeypatch.setattr(api, "_get_team_manage", lambda: tm)
 
-    def execute(calls):
-        return [
-            json.loads(api._team_task_impl({"team_window_id": "lead"}, **tc["function"]["arguments"]).content)
-            for tc in calls
-        ]
-
+    def invoke(cid,name,args):
+        return dict(ok=True,content=api._team_task_impl({"team_window_id":"lead"},**args).content)
     worker = SimpleNamespace(
-        tool_executor=True,
-        _is_cancelled=False,
+        tool_executor=None, tools=[reg.get("team_task").schema], session_id="",
+        permission_check_callback=None, test_invoke=invoke,
         _current_tool_calls={
-            n: {"function": {"name": "team_task", "arguments": {"action": "create", "title": n}}}
+            n: {"id":n,"function": {"name": "team_task", "arguments": {"action": "create", "title": n}}}
             for n in ("甲", "乙", "丙", "丁")
         },
-        _execute_tools_sequential=execute,
-        _execute_tools_parallel=lambda _: pytest.fail("并发派号会乱序"),
     )
-    result = OpenAIChatWorker._execute_all_tools(worker)
+    result = [json.loads(row["content"]) for row in dispatch_calls(worker)]
     assert [(t["title"], t["id"]) for t in result] == [
         ("甲", "T-001"),
         ("乙", "T-002"),

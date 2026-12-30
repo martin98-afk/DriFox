@@ -5,15 +5,15 @@ from collections import OrderedDict
 
 import pytest
 
-from plugins.conversation_engine.core.workers import chat_worker
+from plugins.conversation_engine.core.workers import model_exchange
 from plugins.session_storage.utils import image_utils
 
 
 @pytest.fixture
 def batch(monkeypatch):
-    monkeypatch.setattr(chat_worker._VisionBatch, "_IMAGE_LIMIT", 8)
-    monkeypatch.setattr(chat_worker._VisionBatch, "_TOTAL_LIMIT", 12)
-    return chat_worker._VisionBatch()
+    monkeypatch.setattr(model_exchange._VisionBatch, "_IMAGE_LIMIT", 8)
+    monkeypatch.setattr(model_exchange._VisionBatch, "_TOTAL_LIMIT", 12)
+    return model_exchange._VisionBatch()
 
 
 def test_exact_limit_uses_compressed_size_and_keeps_order(batch, monkeypatch, tmp_path):

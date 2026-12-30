@@ -25,6 +25,7 @@
     "dark": "icon_dark.svg"
   },
   "capabilities": [
+    "ui.slots",
     "session.list",
     "session.read",
     "session.send",

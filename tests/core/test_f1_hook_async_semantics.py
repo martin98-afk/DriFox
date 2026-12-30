@@ -33,12 +33,12 @@ def test_engine_post_assistant_message_trigger_async_false():
     回归来源：W1 给 trigger_event 默认 trigger_async=True 后，engine.py:803
     未显式传参 → command hook 走后台异步 → 完成回调 `__async__:PostAssistantMessage`
     → on_hook_finished 不匹配 _PRE_DIALOG_EVENTS → 入 _hook_message_queue
-    → chat_worker._inject_pending_hook_messages 无事件名过滤 → 注入 LLM。
+    → model_exchange._inject_pending_hook_messages 无事件名过滤 → 注入 LLM。
     旧行为：同步执行、输出只在返回值（engine 不消费）→ 不注入。
     """
-    src = _read_src("core/engines/ui/engine.py")
+    src = _read_src("core/workers/worker_interaction.py")
     # 直接检查原始源码（比 ast.unparse 更可靠，避免引号规范化干扰）
-    method_src = src[src.index("def _trigger_post_assistant_message") :]
+    method_src = src[src.index("def _assistant_hook") :]
     # 截取到方法体结束（下一个顶层 def 或类）
     end = method_src.find("\n    def ", 10)
     if end > 0:

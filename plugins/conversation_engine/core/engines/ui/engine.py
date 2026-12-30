@@ -6,7 +6,6 @@ UI 对话引擎 — 处理桌面 LLM 对话的核心逻辑
 保留 ChatEngine 别名在 __init__.py 中提供向后兼容。
 """
 
-import copy
 import hashlib
 import json
 import os
@@ -27,19 +26,13 @@ from ...conversation.config import ConversationConfig, PermissionStrategy
 from ...context.budget import empty_compaction_state
 from ...conversation.core import ConversationCore
 from ..base import BaseEngine
-from ...conversation.message_content import content_to_text, unanswered_team_mail
+from ...conversation.input_preparation import InputPreparation, _copy_tools
 from ....dependencies import base_tokens
 from ...modelmeta.provider_profile import resolve_token_ratio
 from ....dependencies import schemas as _schemas_service
 
 
 _PRESEND_TIMEOUT_MS = 30_000
-
-
-def _copy_tools(tools: List[Dict]) -> List[Dict]:
-    # 热更新时旧服务仍可能在处理前一轮，保留原深拷贝路径。
-    clone = getattr(_schemas_service, "copy_tool_schemas", copy.deepcopy)
-    return clone(tools)
 
 
 def _tools_schema_hash(tools: List[Dict]) -> str:
@@ -121,7 +114,7 @@ class UIEngine(BaseEngine):
         self._callbacks: Dict[str, Callable] = {}
         self._current_agent: Optional[str] = "build"
         self._presend = None
-        self._presend_workers: set[dispatch.Worker] = set()
+        self._presend_workers: set[InputPreparation] = set()
         self._callback_token = None
 
         # API 模式专用：直接回调（使用同步事件，避免跨线程事件循环问题）
@@ -144,8 +137,6 @@ class UIEngine(BaseEngine):
             interactive_check_callback=self._check_tool_permission,
             hook_policy_id=hook_policy_id,
         )
-        # 热更新不会重新生成旧 dataclass 的 __init__，在实例上标记主对话。
-        config.primary_runtime = True
         self._conversation_executor = ConversationExecutor(
             core=self._conversation_core,
             config=config,
@@ -627,7 +618,8 @@ class UIEngine(BaseEngine):
             if manager is not None and session_id:
                 session = manager.get_current_session()
                 tools = _restore_tool_order(session, key, tools, pins)
-            snap = {"key": key, "tools": tools, "hash": _tools_schema_hash(tools), "pins": pins}
+            snap = {"key": key, "tools": tools, "hash": _tools_schema_hash(tools), "pins": pins,
+                    "available_names": tuple(s["function"]["name"] for s in schemas if s.get("function", {}).get("name"))}
             self._tools_snapshot = snap
             logger.info(
                 f"[ToolsSchema] 快照建立 snap={snap['hash']} tools={len(tools)} "
@@ -762,7 +754,7 @@ class UIEngine(BaseEngine):
             post_user_ctx["user_content"] = _user_content
 
         # ---- 启动后台 Worker：hooks + build_messages ----
-        worker = _PreSendWorker(
+        worker = InputPreparation(
             hook_mgr=hook_mgr,
             session=session,
             user_text="" if internal else user_text,
@@ -807,7 +799,15 @@ class UIEngine(BaseEngine):
 
         worker.finished.connect(release_worker)
         try:
-            worker.start()
+            from ....registries.agent_runtime_registry import resolve_runtime
+
+            try:
+                runtime = resolve_runtime(session)
+                worker.start(runtime)
+            except Exception as exc:
+                release_worker()
+                self._emit("error", str(exc))
+                return False
             if dispatch.is_owner_thread():
                 completed = dispatch.wait_for(done.is_set, _PRESEND_TIMEOUT_MS)
             else:
@@ -816,11 +816,11 @@ class UIEngine(BaseEngine):
                 return False
             if not completed and worker.isRunning():
                 worker.requestInterruption()
-                logger.error(f"[ChatEngine] PreSendWorker timeout after {_PRESEND_TIMEOUT_MS}ms, aborting send")
+                logger.error(f"[ChatEngine] InputPreparation timeout after {_PRESEND_TIMEOUT_MS}ms, aborting send")
                 self._emit("error", f"消息预处理超时（{_PRESEND_TIMEOUT_MS // 1000}s），已中止本次发送")
                 return False
             if worker._error:
-                logger.error(f"[ChatEngine] PreSendWorker failed: {worker._error}")
+                logger.error(f"[ChatEngine] InputPreparation failed: {worker._error}")
                 self._emit("error", f"消息预处理失败: {worker._error}")
                 return False
 
@@ -836,7 +836,7 @@ class UIEngine(BaseEngine):
                 if not valid(ticket, _session_id):
                     return False
                 worker._messages.extend(fragments)
-                return self._start_worker(worker._messages, llm_config, worker._available_tools, ticket=ticket)
+                return self._start_worker(worker._messages, llm_config, worker._available_tools, ticket=ticket, runtime=runtime)
             if self._excluded_tools:
                 blocked = self._excluded_tools
                 worker._available_tools = [
@@ -850,7 +850,7 @@ class UIEngine(BaseEngine):
                     messages[0] = {**messages[0], "content": (messages[0].get("content") or "") + "\n\n" + guidance}
                 else:
                     messages.insert(0, {"role": "system", "content": guidance})
-            return self._start_worker(worker._messages, llm_config, worker._available_tools)
+            return self._start_worker(worker._messages, llm_config, worker._available_tools, runtime=runtime)
         finally:
             if self._presend is pending:
                 self._presend = None
@@ -1251,6 +1251,7 @@ class UIEngine(BaseEngine):
         llm_config: Dict,
         tools: List[Dict],
         ticket=None,
+        runtime=None,
     ):
         """启动 Worker（委托 ConversationExecutor + UIConversationAdapter）"""
         token = self._callback_token = object()
@@ -1281,7 +1282,15 @@ class UIEngine(BaseEngine):
         # adapter 回调 → 本类 _emit → 各消费者）。这里**不能再补发一次**：
         # 2026-05 重构后两处各发一次 → 双信号 → agent_trace 每轮多出 2 条
         # 「正在生成」尾巴 + 流 timing 表错位（end=0 僵尸流 → 时长异常）。
+        snapshot = getattr(self, "_tools_snapshot", None) or {}
+        # 仅当前角色已授权但按预算延迟展示的工具。不得从全局注册表补全权限。
+        deferred = ()
+        if (snapshot.get("key") or (None,))[0] == getattr(origin, "session_id", "") and not ticket:
+            blocked = getattr(self, "_excluded_tools", ()) or ()
+            deferred = tuple(name for name in snapshot.get("available_names", ()) if name not in blocked)
         return self._conversation_executor.execute(
+            **({"runtime": runtime} if runtime else {}),
+            **({"deferred_tools": deferred} if deferred else {}),
             messages=messages,
             llm_config=llm_config,
             tools=tools,
@@ -1364,51 +1373,6 @@ class UIEngine(BaseEngine):
         except Exception:
             return ""
 
-    def _trigger_post_assistant_message(self, error: str):
-        """在错误发起的会话中触发 PostAssistantMessage hook。"""
-        # 多窗口隔离：使用当前窗口 Backend 的 HookManager
-        hook_mgr = getattr(self._backend, "hook_manager", None) if self._backend else None
-        if not hook_mgr:
-            return
-
-        session = self._session_manager.get_current_session()
-        last_user_msg = ""
-        session_id = ""
-        if session:
-            session_id = session.session_id or ""
-            if hasattr(session, "messages"):
-                for msg in reversed(session.messages):
-                    if msg.get("role") == "user":
-                        last_user_msg = content_to_text(msg.get("content", ""))
-                        break
-
-        # 多窗口隔离：使用当前窗口的工作目录
-        get_session_workdir = getattr(self._backend, "get_session_workdir", None) if self._backend else None
-        project_root = (
-            get_session_workdir(session_id)
-            if session_id and callable(get_session_workdir)
-            else (self._backend.tool_executor.get_workdir() if self._backend and self._backend.tool_executor else None)
-        )
-        if not project_root:
-            project_root = os.getcwd()
-        context = {
-            "project_root": project_root,
-            "session_id": session_id,  # Claude Code 兼容字段
-            # 【新增】让 hook 能识别当前执行角色（与 subagent_worker._build_hook_context 对齐）
-            "current_role": "primary",
-            "is_subagent_call": False,
-            "error": error,
-        }
-
-        # 启动后台任务之前捕获会话、消息和工作目录，切换窗口后仍属于原请求。
-        threading.Thread(
-            target=hook_mgr.trigger_event,
-            args=("PostAssistantMessage",),
-            kwargs=dict(context=context, current_message=last_user_msg, trigger_async=False),
-            daemon=True,
-            name="post-assistant-error-hook",
-        ).start()
-
     def _on_error(self, error: str):
         # 错误结束不经过 _on_worker_finished：worker 被清理前先落一次缓存统计，
         # 否则报错/中止时本轮 usage 丢失。
@@ -1416,10 +1380,6 @@ class UIEngine(BaseEngine):
             self._save_cache_stats()
         except Exception:
             logger.debug("[ChatEngine] 错误路径缓存统计保存失败")
-        try:
-            self._trigger_post_assistant_message(error)
-        except Exception:
-            logger.exception("[ChatEngine] 无法调度错误回复 hook")
         self._emit("error", error)
 
     def _on_retry_status(self, error_type: str, attempt: int, max_retries: int, wait_time: float):
@@ -1441,237 +1401,3 @@ class UIEngine(BaseEngine):
     def get_current_worker(self):
         """获取当前 Worker 实例（供外部获取缓存统计等）"""
         return getattr(self._conversation_executor, "_current_worker", None)
-
-
-# ============================================================
-# _PreSendWorker — 后台线程执行 hooks + build_messages
-# ============================================================
-
-
-class _PreSendWorker(dispatch.Worker):
-    """在后台线程执行消息预处理的 Worker。
-
-    负责：hook 触发、session 注入、工具快照获取和请求消息构建。
-    所有操作不涉及 GUI，可以在非主线程安全执行。
-
-    主线程等待期间继续处理回调和定时任务，非主线程直接等待完成通知。
-    """
-
-    user_added = dispatch.Event()
-
-    def __init__(
-        self,
-        *,
-        hook_mgr,
-        session,
-        user_text: str,
-        content_to_store,
-        user_prompt_ctx: dict | None,
-        pre_user_ctx: dict | None,
-        post_user_ctx: dict | None,
-        llm_config: dict,
-        adapter,
-        current_agent: str | None,
-        window_workdir: str,
-        agent_manager,
-        tool_executor,
-        tools_provider=None,
-        hook_event: str | None = None,
-        team_mail: dict | None = None,
-        image_attachments: list | None = None,
-        input_attachments: list | None = None,
-        turn_id: str | None = None,
-        delivery_id: str | None = None,
-        hook_injected: bool = False,
-        raw_input_text: str | None = None,
-        session_refs: list | None = None,
-        ephemeral: bool = False,
-    ):
-        super().__init__()
-        self._hook_mgr = hook_mgr
-        self._session = session
-        self._user_text = user_text
-        self._content_to_store = content_to_store
-        self._user_prompt_ctx = user_prompt_ctx
-        self._pre_user_ctx = pre_user_ctx
-        self._post_user_ctx = post_user_ctx
-        self._llm_config = llm_config
-        self._adapter = adapter
-        self._current_agent = current_agent
-        self._window_workdir = window_workdir
-        self._agent_manager = agent_manager
-        self._tool_executor = tool_executor
-        # 工具 schema 提供方：优先走引擎的会话级快照（会话内冻结，
-        # 插件热重载不换代）；未传时回退到自聚合（子智能体等旧调用点）。
-        self._tools_provider = tools_provider
-        self._hook_event = hook_event
-        self._team_mail = team_mail
-        self._image_attachments = image_attachments
-        self._input_attachments = input_attachments
-        self._turn_id = turn_id
-        self._delivery_id = delivery_id
-        self._hook_injected = hook_injected
-        self._raw_input_text = raw_input_text
-        self._session_refs = session_refs
-        self._ephemeral = ephemeral
-
-        # 结果
-        self._messages: list = []
-        self._available_tools: list = []
-        self._error: str | None = None
-
-        # 线程安全锁（保护 _session.messages 写入）
-        self._lock = threading.Lock()
-
-    def run(self):
-        """在后台线程执行所有预处理工作。"""
-        # [T15/M6] 退出期中断检查：atexit 收敛时本线程若未启动/刚启动，
-        # 直接返回避免进入 hook 链拖住 wait(500)
-        if self.isInterruptionRequested():
-            return
-        try:
-            self._do_hooks_and_build()
-            if not self._error and not self.isInterruptionRequested():
-                # 第一次发送时在已有的预处理线程完成导入，主线程只负责构造和接线。
-                from ...workers import chat_worker  # noqa: F401
-        except Exception as e:
-            logger.exception(f"[PreSendWorker] Unexpected error: {e}")
-            self._error = str(e)
-
-    def _do_hooks_and_build(self):
-        """执行 hooks → 注入 session → build_messages → tools"""
-        from ...context.session_reference import ReferencedContext
-        from ...conversation.backend import _inject_hook_to_session
-
-        snapshots = {}
-        hook_mgr = self._hook_mgr
-        session = self._session
-        user_text = self._user_text
-        window_workdir = self._window_workdir
-
-        # ---- 辅助：触发 hook 并注入 session ----
-        def _trigger_and_inject(event_name, extra_context, inject_to_session):
-            if hook_mgr is None or inject_to_session is None:
-                return
-            ctx = {
-                "project_root": window_workdir,
-                "current_role": "primary",
-                "is_subagent_call": False,
-            }
-            if extra_context:
-                ctx.update(extra_context)
-            results = hook_mgr.trigger_event(
-                event_name,
-                context=ctx,
-                current_message=user_text,
-                trigger_async=False,
-            )
-            with self._lock:
-                if self.isInterruptionRequested():
-                    return
-                for r in results:
-                    if r.success and r.output:
-                        _inject_hook_to_session(inject_to_session, event_name, r.output, r.status_message)
-                        if event_name == "PreUserMessage" and isinstance(r.output, ReferencedContext):
-                            snapshots.update(r.output.snapshots)
-
-        # 可靠内部投递（子代理完成/进展、其它 session.send hook）已经由
-        # 生产端完成上下文分类。它不能再次触发用户输入 hooks，否则会把
-        # 系统通知当成用户发言，产生额外 hook 消息甚至再次注入子代理。
-        # 同一封独立来信重试时复用原输入和提交钩子，避免上下文和历史多出一轮。
-        retry_mail = (
-            self._hook_event == "TeamMail"
-            and not self._hook_injected
-            and unanswered_team_mail(session.messages, self._team_mail) is not None
-        )
-        if not self._hook_injected and not retry_mail:
-            # ---- 1. UserPromptSubmit hooks ----
-            _trigger_and_inject("UserPromptSubmit", self._user_prompt_ctx, session)
-
-            # ---- 2. PreUserMessage hooks ----
-            if self.isInterruptionRequested():
-                return
-            _trigger_and_inject("PreUserMessage", self._pre_user_ctx, session)
-
-        # ---- 3. 添加用户消息 ----
-        with self._lock:
-            if self.isInterruptionRequested():
-                return
-            _add_kwargs = {}
-            if self._turn_id:
-                _add_kwargs["_turn_id"] = self._turn_id
-            if self._hook_event:
-                _add_kwargs["_hook_event"] = self._hook_event
-                if self._hook_event == "TeamMail" and self._team_mail:
-                    _add_kwargs["_team_mail"] = self._team_mail
-            if isinstance(self._delivery_id, str) and self._delivery_id:
-                _add_kwargs["_delivery_id"] = self._delivery_id
-            if self._hook_injected:
-                _add_kwargs["_hook_injected"] = True
-            if self._image_attachments:
-                _add_kwargs["_image_attachments"] = self._image_attachments
-            if self._input_attachments:
-                _add_kwargs["_input_attachments"] = self._input_attachments
-            if self._session_refs:
-                _add_kwargs["_session_refs"] = self._session_refs
-                _add_kwargs["_session_snapshots"] = snapshots
-            if self._raw_input_text is not None:
-                _add_kwargs["_raw_input_text"] = self._raw_input_text
-            duplicate_delivery = retry_mail
-            if self._hook_injected and isinstance(self._delivery_id, str) and self._delivery_id:
-                duplicate_delivery = any(
-                    isinstance(message, dict)
-                    and message.get("_delivery_id") == self._delivery_id
-                    and message.get("_hook_injected") is True
-                    for message in session.messages
-                )
-            if not self._ephemeral and not duplicate_delivery:
-                # 交接自动继续等系统触发：消息只进本轮请求，不写 session（不渲染、不进历史）
-                session.add_user_message(content=self._content_to_store, **_add_kwargs)
-                self.user_added.emit()
-
-        # ---- 4. PostUserMessage hooks ----
-        if not self._hook_injected and not retry_mail:
-            _trigger_and_inject("PostUserMessage", self._post_user_ctx, session)
-
-        # ---- 5. 获取 tool schema ----
-        session_id = str(getattr(self._session, "session_id", "") or "")
-        # 防御式取值：__new__ 构造的测试桩不经过 __init__
-        _tools_provider = getattr(self, "_tools_provider", None)
-        rule = ""
-        if _tools_provider is not None:
-            # 引擎会话级快照：会话内冻结，保证 tools 前缀稳定（不随热重载漂移）
-            snapshot = _tools_provider(session_id)
-            if isinstance(snapshot, dict):
-                from ....dependencies import tool_loading
-
-                rule = tool_loading.discovery_rule(snapshot)
-                self._available_tools = _copy_tools(snapshot["tools"])
-            else:
-                self._available_tools = snapshot
-        elif self._current_agent:
-            self._available_tools = self._agent_manager.get_agent_tools_schema(
-                self._current_agent,
-                builtin_tools=self._tool_executor._builtin_tools if self._tool_executor else None,
-                session_id=session_id,
-            )
-        else:
-            schemas = _schemas_service.get_builtin_tools_schema(
-                self._agent_manager,
-                builtin_tools=self._tool_executor._builtin_tools if self._tool_executor else None,
-                session_id=session_id,
-            )
-            self._available_tools = _schemas_service.compact_tool_schemas(schemas)
-
-        # ---- 6. build_messages ----
-        if self.isInterruptionRequested():
-            return
-        self._messages = self._adapter.build_messages(
-            self._session,  # 使用捕获的 session，避免 loop.exec() 期间会话切换导致不一致
-            self._llm_config,
-            current_agent=self._current_agent,
-            **({"tool_guidance": rule} if rule else {}),
-        )
-        if self._ephemeral and self._user_text:
-            # session 里没有这条消息（未写盘），但本轮请求需要一条 user 消息驱动生成
-            self._messages.append({"role": "user", "content": self._user_text})

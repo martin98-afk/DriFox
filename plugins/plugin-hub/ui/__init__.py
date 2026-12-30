@@ -33,9 +33,10 @@ def register_ui(registry):
         del sys.modules[key]
 
     try:
-        registry.register_floating_card(
-            plugin_name=_PLUGIN_NAME,
-            card_id="plugin-hub",
+        registry["ui.slots"](
+            "register",
+            slot="card:floating",
+            entry_id="plugin-hub",
             widget_class=_create_page,
             container="left",
             title="插件扩展",
@@ -46,9 +47,10 @@ def register_ui(registry):
         logger.warning(f"[plugin-hub] 注册浮动卡失败（入口将缺失）: {e}")
 
     try:
-        registry.register_sidebar_item(
-            plugin_name=_PLUGIN_NAME,
-            item_id="plugin-hub",
+        registry["ui.slots"](
+            "register",
+            slot="sidebar",
+            entry_id="plugin-hub",
             label="插件扩展",
             group="system",
             card_id="plugin-hub",

@@ -8,7 +8,7 @@ from importlib import import_module
 
 import pytest
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from drifox_zero import sdk
 from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
 from plugins.conversation_engine.registries.transport_registry import TransportRegistry
@@ -196,10 +196,10 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
 
     monkeypatch.setattr(transport, "create_stream", stream)
     monkeypatch.setattr(lab.ex, "execute", execute)
-    monkeypatch.setattr(OpenAIChatWorker, "_trigger_worker_hook", lambda *a, **kw: None)
+    monkeypatch.setattr(ModelExchange, "_trigger_worker_hook", lambda *a, **kw: None)
     session.add_user_message(task)
     messages = session.get_context_messages()
-    worker = OpenAIChatWorker(
+    worker = ModelExchange(
         messages=[{"role": "system", "content": "请根据真实操作结果完成用户任务。仅使用所给工具。"}, *messages],
         session_messages=messages,
         session_id=session.session_id,
@@ -443,7 +443,7 @@ def test_free_retest(case, project, monkeypatch, free_transport):
 
     monkeypatch.setattr(transport, "create_stream", measured)
     monkeypatch.setattr(lab.ex, "execute", limited)
-    monkeypatch.setattr(OpenAIChatWorker, "_trigger_worker_hook", lambda *a, **kw: None)
+    monkeypatch.setattr(ModelExchange, "_trigger_worker_hook", lambda *a, **kw: None)
     session.add_user_message(
         "四个预定步骤结束后直接总结，不要再调用工具。"
         + (
@@ -454,7 +454,7 @@ def test_free_retest(case, project, monkeypatch, free_transport):
         )
     )
     messages = session.get_context_messages()
-    worker = OpenAIChatWorker(
+    worker = ModelExchange(
         messages=messages,
         session_messages=messages,
         session_id=session.session_id,

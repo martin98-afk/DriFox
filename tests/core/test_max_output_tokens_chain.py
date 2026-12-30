@@ -9,7 +9,7 @@
    200000（窗口）会被真的当输出上限发出去。
 
 修法：
-- `_cap_max_output_tokens`（chat_worker / subagent_worker 同源同改）前置 L0 caps 层：
+- `_cap_max_output_tokens`（model_exchange / subagent_worker 同源同改）前置 L0 caps 层：
   命中 → `min(用户值, caps 上限)`；用户未设（<=0）→ caps 上限。
 - 绝对上限兜底改为 `profile.absolute_limit or ABSOLUTE_FALLBACK_CEILING`（65536），
   只在插件与 family 两链都缺失时生效。
@@ -40,10 +40,10 @@ from plugins.conversation_engine.core.modelmeta import model_capabilities as mc
 class TestN1CapsNotTruncated:
     def test_caps_524288_not_capped_by_fallback_ceiling(self):
         """caps=524288（space-bunny 真实值）→ 不被 65536 兜底截断"""
-        with patch("plugins.conversation_engine.core.workers.chat_worker.get_caps_max_output_tokens", return_value=524288):
-            from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        with patch("plugins.conversation_engine.core.workers.model_exchange.get_caps_max_output_tokens", return_value=524288):
+            from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-            worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+            worker = ModelExchange.__new__(ModelExchange)
             worker.llm_config = {"provider_name": "某服务商", "模型名称": "space-bunny"}
 
             # 用户设 200000 < caps → 用户值
@@ -57,10 +57,10 @@ class TestN1CapsNotTruncated:
 
     def test_caps_512000_minimax_m3(self):
         """MiniMax-M3 512000：折损修复的典型（原被 65536 覆盖）"""
-        with patch("plugins.conversation_engine.core.workers.chat_worker.get_caps_max_output_tokens", return_value=512000):
-            from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        with patch("plugins.conversation_engine.core.workers.model_exchange.get_caps_max_output_tokens", return_value=512000):
+            from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-            worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+            worker = ModelExchange.__new__(ModelExchange)
             worker.llm_config = {"provider_name": "MiniMax", "模型名称": "MiniMax-M3"}
             assert worker._cap_max_output_tokens("MiniMax-M3", 0) == 512000
 
@@ -73,42 +73,42 @@ class TestN1CapsNotTruncated:
 class TestN2AbsoluteLimitFallback:
     def test_fallback_ceiling_when_no_caps_and_no_declaration(self):
         """caps 未命中 + family 无 absolute_limit → 兜底 65536"""
-        with patch("plugins.conversation_engine.core.workers.chat_worker.get_caps_max_output_tokens", return_value=None):
-            from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        with patch("plugins.conversation_engine.core.workers.model_exchange.get_caps_max_output_tokens", return_value=None):
+            from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-            worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+            worker = ModelExchange.__new__(ModelExchange)
             worker.llm_config = {"provider_name": "无声明服务商", "模型名称": "m"}
-            with patch("plugins.conversation_engine.core.workers.chat_worker.get_provider_profile", return_value={"family": "custom"}):
+            with patch("plugins.conversation_engine.core.workers.model_exchange.get_provider_profile", return_value={"family": "custom"}):
                 assert worker._cap_max_output_tokens("m", 99999999) == mc.ABSOLUTE_FALLBACK_CEILING
 
     def test_plugin_absolute_limit_takes_precedence(self):
         """插件声明 absolute_limit=200000 → 优先于兜底 65536"""
-        with patch("plugins.conversation_engine.core.workers.chat_worker.get_caps_max_output_tokens", return_value=None):
-            from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        with patch("plugins.conversation_engine.core.workers.model_exchange.get_caps_max_output_tokens", return_value=None):
+            from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-            worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+            worker = ModelExchange.__new__(ModelExchange)
             worker.llm_config = {"provider_name": "插件服务商", "模型名称": "m"}
             with patch(
-                "plugins.conversation_engine.core.workers.chat_worker.get_provider_profile",
+                "plugins.conversation_engine.core.workers.model_exchange.get_provider_profile",
                 return_value={"family": "custom", "absolute_limit": 200000},
             ):
                 assert worker._cap_max_output_tokens("m", 99999999) == 200000
 
     def test_zero_absolute_limit_falls_back_to_ceiling(self):
         """插件 absolute_limit=0（非法/缺省）→ `or` 语义落到兜底常量"""
-        with patch("plugins.conversation_engine.core.workers.chat_worker.get_caps_max_output_tokens", return_value=None):
-            from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        with patch("plugins.conversation_engine.core.workers.model_exchange.get_caps_max_output_tokens", return_value=None):
+            from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-            worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+            worker = ModelExchange.__new__(ModelExchange)
             worker.llm_config = {"provider_name": "X", "模型名称": "m"}
             with patch(
-                "plugins.conversation_engine.core.workers.chat_worker.get_provider_profile",
+                "plugins.conversation_engine.core.workers.model_exchange.get_provider_profile",
                 return_value={"family": "custom", "absolute_limit": 0},
             ):
                 assert worker._cap_max_output_tokens("m", 99999999) == mc.ABSOLUTE_FALLBACK_CEILING
 
     def test_subagent_worker_same_behavior(self):
-        """⚠ 同源同改：subagent_worker 的 caps 层与兜底语义必须与 chat_worker 一致
+        """⚠ 同源同改：subagent_worker 的 caps 层与兜底语义必须与 model_exchange 一致
 
         两处是复制粘贴实现，漏改一处 = 主对话与子智能体输出上限分叉。
         """

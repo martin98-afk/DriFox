@@ -6,7 +6,7 @@
   session.metadata["_pending_command"/"_pending_skill"]，再由 PreUserMessage
   的 inject_command_prompt hook 读取并注入（engine.py PreSendWorker 负责 pop）。
 - 繁忙插话经 _hook_message_queue 直通车，不经过 PreSendWorker：
-  chat_worker._trigger_interject_user_hooks 的 pre_ctx 从未读取 pending，
+  model_exchange._trigger_interject_user_hooks 的 pre_ctx 从未读取 pending，
   于是 hook 输出为空（命令提示词不注入），且 metadata 里的 pending 残留下来，
   污染下一轮正常发送（把上一条命令的提示词注进无关提问）。
 - 修复：_interject_entry 在主线程 pop pending 并随消息带 _interject_pending_ctx，
@@ -18,7 +18,7 @@ import queue
 from types import SimpleNamespace
 
 import plugins.qt_frontend.main_widget as mw
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
 
 class _FakeHookManager:
@@ -49,7 +49,7 @@ def _make_backend(hook_mgr, session=None):
 
 
 def _make_worker(backend):
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     worker.session_id = None
     worker._current_session_messages = []
     worker.tool_executor = SimpleNamespace(_backend=backend)

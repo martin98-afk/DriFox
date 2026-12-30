@@ -4,7 +4,7 @@
 
 | 需要 | 选用的公开接口 |
 |---|---|
-| 简单字段、开关、密码 | 清单 `config_schema` 生成设置卡，复杂联动才用 `register_settings_card` |
+| 简单字段、开关、密码 | 清单 `config_schema` 生成设置卡，复杂联动才用 `settings:<section>` |
 | 表单、确认和遮罩 | `FormDialog`，内容加到 `viewLayout`，按钮为 `yesButton` 和 `cancelButton` |
 | 菜单与动作 | `CheckableMenu(parent)`、`Action(text, menu)`，按需 `setCheckable(True)` |
 | 输入与选择 | `LineEdit`、`PasswordLineEdit`、`ComboBox`、`EditableComboBox`、`SwitchButton` |
@@ -56,8 +56,14 @@ class AliasCard(ExpandSettingCard):
 def register_ui(registry):
     from .settings import AliasCard
 
-    registry.register_settings_card("alias-example", "alias-example-config", "显示名称", AliasCard,
-                                    section="plugins", priority=1)
+    registry["ui.slots"](
+        "register",
+        slot="settings:plugins",
+        entry_id="alias-example-config",
+        title="显示名称",
+        widget_class=AliasCard,
+        priority=1,
+    )
 ```
 
 ## 验收

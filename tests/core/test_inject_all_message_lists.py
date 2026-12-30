@@ -38,7 +38,7 @@ class _AlwaysContinuePolicy:
 
 
 def _make_worker():
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
     w = worker_cls.__new__(worker_cls)
     Worker.__init__(w)
     backend = SimpleNamespace(

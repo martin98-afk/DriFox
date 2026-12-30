@@ -19,6 +19,7 @@
     },
     "api_version": 2,
     "capabilities": [
+        "ui.slots",
         "capability.manage",
         "config.read",
         "service.conversation_engine:hook_events",

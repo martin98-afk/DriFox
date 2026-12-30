@@ -130,7 +130,7 @@ def test_noninteractive_cleanup_preserves_wait_budget(clock):
 
 
 @pytest.mark.parametrize("deferred", [False, True])
-def test_queued_signals_do_not_retain_finished_worker(clock, deferred):
+def test_queued_signals_do_not_retain_finished_worker(clock, deferred, monkeypatch):
     """模拟排队中的通知仍然持有回调。收尾后它们不应保留工作线程或污染下一轮。"""
     from plugins.foundation.infra.dispatch import Event
 
@@ -152,7 +152,8 @@ def test_queued_signals_do_not_retain_finished_worker(clock, deferred):
 
     core = Mock()
     session = core.session_manager.get_current_session.return_value
-    run = executor.ConversationExecutor(core, ConversationConfig(), None, None, worker_factory=Worker)
+    monkeypatch.setattr("plugins.conversation_engine.core.conversation.runtime_connection.RuntimeConnection", Worker)
+    run = executor.ConversationExecutor(core, ConversationConfig(), None, None)
     assert run.execute([], {}, [])
     worker = run.get_current_worker()
     assert worker is not None

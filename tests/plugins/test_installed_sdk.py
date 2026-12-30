@@ -58,7 +58,13 @@ def register_ui(registry):
     assert runtime.caps_for is sdk.caps_for
     assert example_core.ToolResult is ToolResult is sdk.ToolResult
     assert theme_manager is sdk.theme_manager
-    registry.register_welcome_tab("old-example", "example", "Example", lambda *args: None)
+    registry["ui.slots"](
+        "register",
+        slot="welcome:tab",
+        entry_id="example",
+        label="Example",
+        render_func=lambda *args: None,
+    )
 """,
     )
     monkeypatch.syspath_prepend(str(installed))
@@ -93,7 +99,10 @@ def test_old_paths_cannot_access_unknown_modules_or_manage_another_plugin(instal
         module.PluginConfigStore().get_all("other")
     with pytest.raises(PermissionError):
         module.PluginManager.get_instance().set_component_enabled("other", "ui", False)
-    assert not hasattr(module.UIPluginRegistry.get_instance(), "unload_plugin")
+    controls = module.UIPluginRegistry.get_instance()
+    assert not hasattr(controls, "unload_plugin")
+    assert not hasattr(controls, "_window_main_widgets")
+    assert not hasattr(controls.toggle_floating_card, "__self__")
     with pytest.raises(ImportError):
         exec("from app.core.conversation.backend import ChatBackend", vars(module))
     with pytest.raises(ImportError):
@@ -215,7 +224,7 @@ def test_installed_package_edit_reaches_only_consumers_and_survives_bad_save(
     write(facade / "__init__.py", "from example_core import version")
     write(
         installed / "ui/__init__.py",
-        "from example_facade import version\ndef register_ui(registry): registry.versions.append(version)",
+        "from example_facade import version\nfrom _test_ui_versions import versions\ndef register_ui(registry): versions.append(version)",
     )
     monkeypatch.syspath_prepend(str(installed))
 
@@ -223,6 +232,8 @@ def test_installed_package_edit_reaches_only_consumers_and_survives_bad_save(
         versions: list[int] = []
 
     registry = Registry()
+    from types import SimpleNamespace
+    monkeypatch.setitem(sys.modules, "_test_ui_versions", SimpleNamespace(versions=registry.versions))
     monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
     assert pm.rescan_plugin(installed.name)
     seen = []

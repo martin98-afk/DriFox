@@ -30,25 +30,8 @@ def sync_sidebar_badge_count(n: int) -> None:
         reg = ui_registry
         if reg is None:
             return
-        info = reg.get_floating_cards().get("plugin-marketplace")
-        if info is None:
-            return
         badge = str(n) if n > 0 else ""
-        metadata = dict(info.metadata or {})
-        if str(metadata.get("sidebar_badge") or "") == badge:
-            return
-        metadata["sidebar_badge"] = badge
-
-        reg.register_floating_card(
-            plugin_name="plugin-marketplace",
-            card_id="plugin-marketplace",
-            widget_class=info.widget_class,
-            container="full",
-            title="插件市场",
-            default_visible=False,
-            metadata=metadata,
-        )
-        reg.refresh_sidebar_launcher()
+        reg["ui.slots"]("update", slot="card:floating", entry_id="plugin-marketplace", metadata={"sidebar_badge": badge})
     except Exception as e:  # noqa: BLE001
         logger.debug(f"[Marketplace] 侧栏计数刷新失败: {e}")
 
@@ -86,9 +69,10 @@ def register_ui(registry):
 
     # 注册浮动卡片（自动注册对应命令 /plugin-marketplace）
     # container="full"：完整覆盖对话区（与系统配置卡片一致，走覆盖层）
-    registry.register_floating_card(
-        plugin_name="plugin-marketplace",
-        card_id="plugin-marketplace",
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="plugin-marketplace",
         widget_class=_create_page,
         container="full",
         title="插件市场",

@@ -18,7 +18,7 @@ from plugins.foundation.infra.dispatch import Worker
 
 def _make_worker(result_obj):
     """最小可用 worker：__new__ 绕过 __init__，仅注入 _execute_tool 依赖的状态。"""
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
     w = worker_cls.__new__(worker_cls)
     Worker.__init__(w)
     w._backup_delete_targets = lambda arguments: None

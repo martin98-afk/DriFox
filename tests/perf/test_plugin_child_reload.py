@@ -23,14 +23,14 @@ def test_changed_large_ui_child(plugin_reload_host, monkeypatch, qtbot):
     root = pm._SYSTEM_PLUGIN_DIR / name
     manifest = root / ".drifox-plugin/plugin.json"
     manifest.parent.mkdir(parents=True)
-    write(manifest, '{"name":"child-edit","api_version":2,"capabilities":[]}')
+    write(manifest, '{"name":"child-edit","api_version":2,"capabilities":["ui.slots"]}')
     child = root / "ui/widgets/button.py"
     child.parent.mkdir(parents=True)
     write(
         root / "ui/__init__.py",
         "from .widgets.button import title\n"
         "def register_ui(registry):\n"
-        "    registry.register_input_button('child-edit', 'version', tooltip=title)\n",
+        "    registry['ui.slots']('register', slot='toolbar:input', entry_id='version', tooltip=title)\n",
     )
     body = "".join(f"def label{i}(v): return str(v + {i})\n" for i in range(1200))
     write(child, body + "title = label0(0)\n")

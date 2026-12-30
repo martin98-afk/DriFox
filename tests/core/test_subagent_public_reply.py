@@ -18,7 +18,7 @@ def test_child_reasoning_stays_in_its_log_and_checkpoint(monkeypatch, end_tool):
     manager = Mock()
     manager.get_agent.return_value = SimpleNamespace(inherit_history=False)
     manager.get_agent_system_prompt.return_value = "检查目录"
-    manager.get_agent_tools_schema.return_value = []
+    manager.get_agent_tools_schema.return_value = [{"function": {"name": "finish"}}] if end_tool else []
     worker = SubAgentExecutor("turn", "build", "复核", {}, agent_manager=manager)
     store = worker.thread_store = Mock()
     store.pending.return_value = ([], 0)

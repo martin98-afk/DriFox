@@ -832,7 +832,7 @@ def test_invalid_qpainter_call_reports_line_and_recovers(studio, qtbot):
     root = track.session.work / "firefly"
     (root / "ui").mkdir(parents=True)
     (root / ".drifox-plugin").mkdir()
-    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": []}
+    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": ["ui.slots"]}
     write(root / ".drifox-plugin/plugin.json", json.dumps(manifest))
     path = root / "ui/__init__.py"
     source = """from PyQt5.QtCore import QRectF
@@ -856,7 +856,7 @@ class Page(QWidget):
         self.jar = Jar(self)
 
 def register_ui(registry):
-    registry.register_floating_card("firefly", "jar", Page, "right")
+    registry["ui.slots"]("register", slot="card:floating", entry_id="jar", widget_class=Page, container="right")
 """
     write(path, source)
     assert page.rpc_trial(track.folder.name)["ok"]
@@ -882,7 +882,7 @@ def test_inline_trial_failure_retry_and_edit_in_place(studio, qtbot):
     root = track.session.work / "draft-ui"
     (root / ".drifox-plugin").mkdir(parents=True)
     (root / "ui").mkdir()
-    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": []}
+    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": ["ui.slots"]}
     write(root / ".drifox-plugin/plugin.json", json.dumps(manifest))
     path = root / "ui/__init__.py"
     write(path, "def register_ui(registry):\n    raise ValueError('登记失败')\n")
@@ -895,7 +895,7 @@ def test_inline_trial_failure_retry_and_edit_in_place(studio, qtbot):
         """from PyQt5.QtWidgets import QLineEdit
 
 def register_ui(registry):
-    registry.register_floating_card("draft-ui", "quick", QLineEdit, "left")
+    registry["ui.slots"]("register", slot="card:floating", entry_id="quick", widget_class=QLineEdit, container="left")
 """,
     )
     page.trial.retry.click()
@@ -1131,7 +1131,7 @@ def test_stage_reports_current_render_result_and_hides_premature_trial(studio, q
     root = track.session.work / "stage-check"
     (root / "ui").mkdir(parents=True)
     (root / ".drifox-plugin").mkdir()
-    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": []}
+    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": ["ui.slots"]}
     write(root / ".drifox-plugin/plugin.json", json.dumps(manifest))
     path = root / "ui/__init__.py"
     write(path, "def register_ui(registry):\n    raise ValueError('无法读取便签')\n")
@@ -1156,7 +1156,14 @@ def test_stage_reports_current_render_result_and_hides_premature_trial(studio, q
         """from PyQt5.QtWidgets import QLineEdit
 
 def register_ui(registry):
-    registry.register_floating_card("stage-check", "notes", Editor, "right", title="工作便签")
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="notes",
+        widget_class=Editor,
+        container="right",
+        title="工作便签",
+    )
 
 class Editor(QLineEdit):
     def __init__(self, parent=None):
@@ -1350,7 +1357,7 @@ def test_installed_plugin_annotate_copy_and_continue_after_install(studio, qtbot
     (root / ".drifox-plugin").mkdir()
     write(root / "config.json", '{"private":"retained"}')
     write(root / ".drifox-plugin/plugin.json", json.dumps({
-        "name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": [],
+        "name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": ["ui.slots"],
     }))
     original = """from PyQt5.QtWidgets import QPushButton, QVBoxLayout, QWidget
 
@@ -1362,8 +1369,15 @@ class Editor(QWidget):
         QVBoxLayout(self).addWidget(self.button)
 
 def register_ui(registry):
-    registry.register_floating_card("test-card", "other", QWidget, "right")
-    registry.register_floating_card("test-card", "same", Editor, "left", title="小猫")
+    registry["ui.slots"]("register", slot="card:floating", entry_id="other", widget_class=QWidget, container="right")
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="same",
+        widget_class=Editor,
+        container="left",
+        title="小猫",
+    )
 """
     write(root / "ui/__init__.py", original)
     sender = Mock()

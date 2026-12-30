@@ -15,7 +15,14 @@ ENTRY = """from PyQt5.QtWidgets import QLineEdit
 from drifox_zero.sdk import caps_for
 
 def register_ui(registry):
-    registry.register_floating_card("studio-scratchpad", "studio-scratchpad", Editor, "right", title="试用输入框")
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="studio-scratchpad",
+        widget_class=Editor,
+        container="right",
+        title="试用输入框",
+    )
 
 class Editor(QLineEdit):
     def __init__(self, parent=None):
@@ -41,7 +48,7 @@ def project(tmp_path, monkeypatch, fresh_registry, qtbot):
         root / ".drifox-plugin/plugin.json",
         (
             '{"name":"studio-scratchpad","api_version":2,"version":"0.1.0",'
-            '"components":{"ui":true},"capabilities":["input.write"]}'
+            '"components":{"ui":true},"capabilities":["ui.slots","input.write"]}'
         ),
     )
     write(root / "ui/__init__.py", ENTRY)

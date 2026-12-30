@@ -5,7 +5,7 @@ from typing import Optional
 
 from loguru import logger
 
-# 本插件接管的是哪个工作台页（也是 register_workbench_tab 的 page_id）
+# 本插件接管的是哪个工作台页（也是 workbench:page 的 entry_id）
 _PAGE_ID = "file-tree"
 
 # 宿主在 register_ui 里传进来的注册表实例。仅作能力面的兜底通路：
@@ -29,28 +29,23 @@ def register_ui(registry):
     # 注册工作台页签（右侧边栏常驻；自动注册对应命令 /file-tree）
     # order_hint=15 只决定页签排列位置（排在最后）；default_landing=True 才是
     # “初次打开工作台默认展示本页”的声明（消费点见 WorkbenchPanel.sync_plugin_pages）。
-    registry.register_workbench_tab(
-        plugin_name="file-tree",
-        page_id=_PAGE_ID,
+    registry["ui.slots"](
+        "register",
+        slot="workbench:page",
+        entry_id=_PAGE_ID,
         label="文件树",
         widget_class=_create_page,
         priority=10,
         metadata={"source": "system", "order_hint": 15, "default_landing": True},
     )
-    # 文件打开接管项走能力池 file.open（授权按 manifest 声明裁剪，与宿主调用链
-    # 同一口径）。能力不可用时只跳过接管，其余 UI 组件照常注册。
-    try:
-        from drifox_zero.sdk import caps_for
-
-        api = caps_for("file.open", plugin="file-tree", surface="ui")
-        if api is None:
-            logger.warning("[file-tree] file.open 能力不可用（未声明或未注册），文件打开接管未登记")
-        elif api["register_opener"]("preview", _can_open, _open_file, priority=10, accepts_meta=True):
-            logger.info("[file-tree] 已注册本地文件打开接管项: preview（接受差异元信息）")
-        else:
-            logger.warning("[file-tree] 文件打开接管项注册失败（能力调用返回 False）")
-    except Exception as e:
-        logger.warning(f"[file-tree] 文件打开接管项注册异常: {e}")
+    # 可选接管项仍需要 file.open 授权，不影响工作台页面的挂载。
+    slots = registry["ui.slots"]
+    if any(row["id"] == "file:opener" for row in slots("list")):
+        try:
+            slots("register", slot="file:opener", entry_id="preview", can_open=_can_open,
+                  open_file=_open_file, priority=10, accepts_meta=True)
+        except PermissionError as exc:
+            logger.warning(f"[file-tree] 接管本地预览需要 file.open 授权: {exc}")
     logger.info("[file-tree] UI components registered")
 
 

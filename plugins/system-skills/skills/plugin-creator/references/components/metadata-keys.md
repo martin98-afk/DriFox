@@ -10,7 +10,7 @@ description: metadata 键总表——register_* 各扩展点支持的附加元�
 
 ---
 
-## 1. 浮动卡片（`register_floating_card`）
+## 1. 浮动卡片（`card:floating`）
 
 | 键 | 类型 | 消费位置 | 语义 |
 |---|---|---|---|
@@ -27,7 +27,7 @@ description: metadata 键总表——register_* 各扩展点支持的附加元�
 
 ---
 
-## 2. 工作区页面（`register_workspace_page`）
+## 2. 工作区页面（`workspace:page`）
 
 | 键 | 类型 | 消费位置 | 语义 |
 |---|---|---|---|
@@ -72,9 +72,9 @@ metadata={"protect": True, "ui_managed": True, "no_offload": True}
 
 | 扩展点 | 键 | 语义 |
 |---|---|---|
-| `register_window` | `group`（方法参数，非 metadata） | `"system"` / `"custom"` / 空（跟随插件归属） |
-| `register_sidebar_item` | `group`（方法参数） | 同上 |
-| `register_footer_stat` | `label` | 统计项显示名 |
+| `window` | `group`（方法参数，非 metadata） | `"system"` / `"custom"` / 空（跟随插件归属） |
+| `sidebar` | `group`（方法参数） | 同上 |
+| `footer:stat` | `label` | 统计项显示名 |
 | 会话对象 `session.metadata` | `_pending_session_refs` | **内部键，插件不要读写**。宿主用它暂存待注入的会话引用（`main_widget.py:7689`、`engine.py:527`） |
 
 ---

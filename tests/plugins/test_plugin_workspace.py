@@ -135,7 +135,7 @@ def test_workspace_real_tool_without_shell(deployed, tmp_path, monkeypatch):
     missing = call(**check_chat)
     assert not missing.success and "session.command" in missing.error
     assert call(action="check", name="custom-chat").success
-    manifest["capabilities"] = ["service.desktop-studio:layout", "session.command", "session.state", "session.events"]
+    manifest["capabilities"] = ["ui.slots", "service.desktop-studio:layout", "session.command", "session.state", "session.events"]
     write(draft / ".drifox-plugin/plugin.json", json.dumps(manifest))
     assert call(**check_chat).success
     assert not call(action="create", ui="frontend", name="no-chat", components=["tools"]).success

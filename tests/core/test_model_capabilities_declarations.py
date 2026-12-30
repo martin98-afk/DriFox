@@ -429,7 +429,7 @@ def test_resolve_vision_declared_true_forces_visual(monkeypatch):
 
 def test_responses_branch_effort_via_declared_values(monkeypatch):
     """responses 分支：effort 经声明 values normalize（_build_responses_kwargs 同源逻辑）"""
-    from plugins.conversation_engine.core.workers.chat_worker import normalize_reasoning_effort as norm
+    from plugins.conversation_engine.core.modelmeta.model_capabilities import normalize_reasoning_effort as norm
 
     monkeypatch.setattr(mc, "get_model_capabilities", _caps_stub({}))
     llm_config = {

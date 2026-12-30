@@ -16,9 +16,9 @@ from plugins.conversation_engine.core.context.session_reference import reference
 from plugins.conversation_engine.core.conversation import backend
 from plugins.conversation_engine.core.conversation.chat_session import ChatSession
 from plugins.conversation_engine.core.conversation.message_content import normalize_message, to_api_message
-from plugins.conversation_engine.core.engines.ui.engine import _PreSendWorker
+from plugins.conversation_engine.core.engines.ui.engine import InputPreparation
 from plugins.conversation_engine.core.hooks.hook_manager import HookManager
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow as Window
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry, WorkbenchTabInfo
 from plugins.qt_frontend.widgets.bottom_input_area import FileMentionObject, SendableTextEdit, SessionLink
@@ -57,7 +57,7 @@ def hooks(monkeypatch):
 
 def _send(hooks, raw, refs):
     session = ChatSession()
-    worker = _PreSendWorker(
+    worker = InputPreparation(
         hook_mgr=hooks, session=session, user_text=raw, content_to_store=raw, user_prompt_ctx=None,
         pre_user_ctx={"pending_session_refs": reference_ids(refs)}, post_user_ctx=None, llm_config={},
         adapter=Mock(), current_agent=None, window_workdir=".", agent_manager=None, tool_executor=None,
@@ -365,7 +365,7 @@ def test_missing_preview_plugin_is_not_a_dialog_or_a_read(qtbot, monkeypatch, re
 
 def test_interject_snapshot_updates_prewritten_turn(qapp, records, hooks):
     refs = [{"start": 0, "session_id": "a", "title": "同名"}]
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     worker.session_id = "owner"
     worker.tool_executor = SimpleNamespace(_backend=SimpleNamespace(
         hook_manager=hooks, tool_executor=SimpleNamespace(get_workdir=lambda: "."),

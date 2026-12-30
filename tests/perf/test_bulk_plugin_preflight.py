@@ -32,7 +32,7 @@ def test_bulk_ui_save(plugin_reload_host, monkeypatch, qtbot, policy, expected):
         root = pm._SYSTEM_PLUGIN_DIR / name
         manifest = root / ".drifox-plugin/plugin.json"
         manifest.parent.mkdir(parents=True)
-        write(manifest, '{"name":"' + name + '","api_version":2,"capabilities":[]}')
+        write(manifest, '{"name":"' + name + '","api_version":2,"capabilities":["ui.slots"]}')
         entry = root / "ui/__init__.py"
         entry.parent.mkdir()
         write(entry, "def register_ui(registry): pass\n")
@@ -87,7 +87,7 @@ def test_bulk_ui_save(plugin_reload_host, monkeypatch, qtbot, policy, expected):
                 write(
                     path,
                     body + "def register_ui(registry):\n"
-                    f"    registry.register_input_button('{name}', '{name}', tooltip=helper_0({version}))\n",
+                    f"    registry['ui.slots']('register', slot='toolbar:input', entry_id='{name}', tooltip=helper_0({version}))\n",
                 )
             seen.clear()
             ticks[:] = [perf_counter()]

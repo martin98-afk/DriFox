@@ -319,8 +319,11 @@ def mount(registry, name, path, manifest, info):
         group = registry._isolated_ui[name] = Views(name, path, spec, info)
         try:
             widget = type("StdioCard", (Card,), {"group": group})
-            registry.register_floating_card(
-                name, name, widget, "right", spec.title, metadata={"primary_entry": "sidebar"}
+            from ..capabilities.slots import mount_proxy
+
+            mount_proxy(
+                registry, name, "card:floating", name, widget_class=widget, container="right",
+                title=spec.title, metadata={"primary_entry": "sidebar"},
             )
             registry._loaded_plugins.add(name)
             registry._plugin_paths[name] = str(path)

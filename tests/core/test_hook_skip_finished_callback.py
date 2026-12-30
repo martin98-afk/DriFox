@@ -2,7 +2,7 @@
 """skip_finished_callback 回归测试（2026-09-13 根因修复）
 
 背景：
-chat_worker._trigger_worker_hook 旧实现按「队列长度差 + FIFO 头取」排出 hook
+model_exchange._trigger_worker_hook 旧实现按「队列长度差 + FIFO 头取」排出 hook
 自身入队的同步输出（prompt 类型 hook 的完成回调会入队，而其输出已由 results
 直接注入消息列表，属重复投递）。该排出无法区分 hook 自身入队与同期到达的外部
 消息：用户插话（_interject_entry）、TeamMail 等排在 hook 消息之前时会被
@@ -100,12 +100,12 @@ class TestExternalQueueItemsSurvive:
 
 
 class TestWorkerTriggerHookKeepsInterject:
-    """真实调用链回归：chat_worker._trigger_worker_hook 触发 Stop hook 后，
+    """真实调用链回归：model_exchange._trigger_worker_hook 触发 Stop hook 后，
     队列中的用户插话必须原样保留（旧实现按长度差排出并吞掉插话）"""
 
     @staticmethod
     def _make_worker(hm: HookManager, q: queue.Queue):
-        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.model_exchange").ModelExchange
         w = worker_cls.__new__(worker_cls)  # 绕过 __init__：仅注入本方法依赖的状态
 
         class _Backend:
@@ -141,7 +141,7 @@ class TestWorkerTriggerHookKeepsInterject:
         assert snapshots == [event] and len(history) == 1
 
     def test_stop_hook_no_longer_swallows_interject(self, hm, monkeypatch):
-        from plugins.conversation_engine.core.workers import chat_worker as cw
+        from plugins.conversation_engine.core.workers import model_exchange as cw
 
         monkeypatch.setattr(cw, "_check_team_member", lambda backend: False)
         _add_prompt_hook(hm, "Stop", "收尾检查")

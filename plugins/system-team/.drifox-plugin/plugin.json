@@ -37,6 +37,7 @@
   "capabilities": [
     "plugin.config.read",
     "ui.events",
+    "ui.slots",
     "plugin.control",
     "agent.read",
     "team.read",

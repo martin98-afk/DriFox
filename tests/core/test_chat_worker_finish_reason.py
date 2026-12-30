@@ -107,9 +107,9 @@ class FakeClient:
 
 
 def _make_worker():
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    w = OpenAIChatWorker(
+    w = ModelExchange(
         messages=[],
         session_messages=[],
         llm_config={
@@ -143,7 +143,7 @@ def pytest_raises(exc):
 
 def test_length_truncation_raises(monkeypatch):
     """finish_reason='length'（max_tokens 截断）→ 必须抛 StreamInterruptedError"""
-    from plugins.conversation_engine.core.workers.chat_worker import StreamInterruptedError
+    from plugins.conversation_engine.core.workers.model_exchange import StreamInterruptedError
 
     resp = FakeResp(
         [
@@ -166,7 +166,7 @@ def test_length_truncation_raises(monkeypatch):
 
 def test_content_filter_raises(monkeypatch):
     """finish_reason='content_filter' → 必须抛 StreamInterruptedError"""
-    from plugins.conversation_engine.core.workers.chat_worker import StreamInterruptedError
+    from plugins.conversation_engine.core.workers.model_exchange import StreamInterruptedError
 
     resp = FakeResp(
         [
@@ -188,7 +188,7 @@ def test_content_filter_raises(monkeypatch):
 
 def test_empty_response_raises(monkeypatch):
     """空响应（stop 但无内容/reasoning/tool_calls）→ 必须抛 StreamInterruptedError"""
-    from plugins.conversation_engine.core.workers.chat_worker import StreamInterruptedError
+    from plugins.conversation_engine.core.workers.model_exchange import StreamInterruptedError
 
     resp = FakeResp(
         [
@@ -270,7 +270,7 @@ def test_tool_calls_finish_ok(monkeypatch):
 
 def test_usage_only_response_raises(monkeypatch):
     """仅 usage chunk（choices 为空且无内容）→ 空响应，必须抛 StreamInterruptedError"""
-    from plugins.conversation_engine.core.workers.chat_worker import StreamInterruptedError
+    from plugins.conversation_engine.core.workers.model_exchange import StreamInterruptedError
 
     resp = FakeResp(
         [

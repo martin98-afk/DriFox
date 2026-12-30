@@ -673,7 +673,7 @@ def test_multi_wait_report_question_and_targeted_answer(store, manager, monkeypa
 
 def test_busy_delivery_checks_session_and_deduplicates_on_consume(monkeypatch):
     from queue import Queue
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
     from plugins.conversation_engine.capabilities import ui_core
 
     backend = SimpleNamespace(chat_engine=SimpleNamespace(is_streaming=True), _hook_message_queue=Queue())
@@ -689,11 +689,11 @@ def test_busy_delivery_checks_session_and_deduplicates_on_consume(monkeypatch):
     worker = SimpleNamespace(
         session_id="B", messages=visible, _live_session_messages=visible, _append_to_api_cache=lambda msgs: None
     )
-    OpenAIChatWorker._append_injected_messages(worker, messages)
+    ModelExchange._append_injected_messages(worker, messages)
     assert not visible
     worker.session_id = "A"
-    OpenAIChatWorker._append_injected_messages(worker, messages)
-    OpenAIChatWorker._append_injected_messages(worker, messages)
+    ModelExchange._append_injected_messages(worker, messages)
+    ModelExchange._append_injected_messages(worker, messages)
     assert visible == [
         {"role": "user", "_delivery_id": "report-1", "_hook_event": "SubAgentMessage",
          "_hook_injected": True, "content": "progress"}

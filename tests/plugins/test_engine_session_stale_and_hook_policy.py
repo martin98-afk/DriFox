@@ -25,7 +25,7 @@ class _FakeWorker:
 
     def isRunning(self):
         if self._destroyed:
-            raise RuntimeError("wrapped C/C++ object of type OpenAIChatWorker has been deleted")
+            raise RuntimeError("wrapped C/C++ object of type ModelExchange has been deleted")
         return self._running
 
 

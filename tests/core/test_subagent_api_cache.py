@@ -3,7 +3,7 @@
 
 ## 背景
 subagent 每轮 _make_api_call 对完整 current_messages 全量 revive+serialize+revoke
-（O(全历史)）。B1 对齐 chat_worker 模式引入 _api_messages_cache：
+（O(全历史)）。B1 对齐 model_exchange 模式引入 _api_messages_cache：
 - loop 基线一次性 set，写点（续命/assistant/pending/tool+hook/hook 注入）增量 append
 - _make_api_call 命中直接用 cache，跳过每轮全量序列化
 - _materialize_for_send P4 直通：标志明确无图时返回原引用零拷贝

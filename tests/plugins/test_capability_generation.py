@@ -1,7 +1,9 @@
 """真实 SDK 入口和失效模块之间的隔离，覆盖同名更新与回滚。"""
 
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import current_thread, main_thread
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,6 +41,8 @@ def bound(plugin_reload_host, monkeypatch):
     watcher = tools.PluginToolWatcher(ToolRegistry(), roots=[root.parent])
     monkeypatch.setattr(tools, "ensure_plugin_tool_watcher", lambda: watcher)
     ui = UIPluginRegistry()
+    ui.test_state = SimpleNamespace(callbacks={})
+    monkeypatch.setitem(sys.modules, "_test_ui_generation", ui.test_state)
     monkeypatch.setattr(UIPluginRegistry, "_instance", ui)
     try:
         yield root, svc, ui, watcher, caps
@@ -52,21 +56,21 @@ def test_loaded_ui_child_cannot_reopen_after_replacement_or_removal(bound):
     root, svc, ui, _, _ = bound
     (root / "ui").mkdir()
     entry = root / "ui/__init__.py"
-    source = "from .child import probe\ndef register_ui(registry):\n    registry.probe = probe\n"
+    source = "from .child import probe\nimport _test_ui_generation as state\ndef register_ui(registry):\n    state.callbacks['probe'] = probe\n"
     write(root / "ui/child.py", _PROBE)
     write(entry, source)
     assert svc._do_single_reload(_NAME, "ui")["ui"]
-    old = ui.probe
+    old = ui.test_state.callbacks["probe"]
     assert old() == ("ui", None, ["session.read"])
     write(entry, source + "    raise RuntimeError('broken')\n")
     assert not svc._do_single_reload(_NAME, "ui")["ui"]
-    assert ui.probe is old and old() == ("ui", None, ["session.read"])
+    assert ui.test_state.callbacks["probe"] is old and old() == ("ui", None, ["session.read"])
     write(entry, source)
     assert svc._do_single_reload(_NAME, "ui")["ui"]
     assert old() == (None, None, None)
-    assert ui.probe() == ("ui", None, ["session.read"])
+    assert ui.test_state.callbacks["probe"]() == ("ui", None, ["session.read"])
     ui.unload_plugin(_NAME)
-    assert ui.probe() == (None, None, None)
+    assert ui.test_state.callbacks["probe"]() == (None, None, None)
 
 
 def test_tool_caller_is_bound_through_trial_commit_failure_and_unload(bound, monkeypatch):
@@ -228,28 +232,28 @@ def test_disappeared_ui_is_reported_once_and_its_injection_released(bound, event
     write(
         entry,
         "from drifox_zero.sdk import pool_for\n"
-        "def register_ui(registry):\n"
+        "import _test_ui_generation as state\ndef register_ui(registry):\n"
         "    def start(values):\n"
-        "        registry.lifecycle.append(values['session.read'])\n"
-        "        return lambda: registry.lifecycle.append('stop')\n"
+        "        state.lifecycle.append(values['session.read'])\n"
+        "        return lambda: state.lifecycle.append('stop')\n"
         "    pool_for().inject(['session.read'], start)\n",
     )
-    ui.lifecycle = []
+    ui.test_state.lifecycle = []
     assert svc._do_single_reload(_NAME, "__manifest__")["ui"]
-    assert ui.lifecycle == ["ui"]
+    assert ui.test_state.lifecycle == ["ui"]
     entry.unlink()
     result = svc._do_single_reload(_NAME, event)
     assert result["skills"] and result["ui"]
-    assert ui.lifecycle == ["ui", "stop"] and not reg._effects and not ui.is_loaded(_NAME)
+    assert ui.test_state.lifecycle == ["ui", "stop"] and not reg._effects and not ui.is_loaded(_NAME)
     assert not svc._do_single_reload(_NAME, "skills")["ui"]
-    assert ui.lifecycle == ["ui", "stop"]
+    assert ui.test_state.lifecycle == ["ui", "stop"]
 
 
 def test_ui_injection_runs_after_registration_and_skips_failed_candidates(bound):
     root, svc, ui, _, reg = bound
     (root / "ui").mkdir()
     entry = root / "ui/__init__.py"
-    ui.events = []
+    ui.test_state.events = []
 
     def unlocked():
         if not ui._load_lock.acquire(blocking=False):
@@ -261,48 +265,48 @@ def test_ui_injection_runs_after_registration_and_skips_failed_candidates(bound)
         with ThreadPoolExecutor(1) as worker:
             return ui.is_loaded(name) and worker.submit(unlocked).result(timeout=2)
 
-    ui.ready = check_registered
+    ui.test_state.ready = check_registered
 
     def source(label):
         return (
             "from drifox_zero.sdk import pool_for\n"
-            "def register_ui(registry):\n"
+            "import _test_ui_generation as state\ndef register_ui(registry):\n"
             "    def start(values):\n"
-            f"        registry.events.append(('start-{label}', registry.ready('{_NAME}')))\n"
-            f"        return lambda: registry.events.append('stop-{label}')\n"
+            f"        state.events.append(('start-{label}', state.ready('{_NAME}')))\n"
+            f"        return lambda: state.events.append('stop-{label}')\n"
             "    pool_for().inject(['session.read'], start)\n"
         )
 
     write(entry, source("failed") + "    raise RuntimeError('reject')\n")
     assert not svc._do_single_reload(_NAME, "ui")["ui"]
-    assert ui.events == [] and not reg._effects
+    assert ui.test_state.events == [] and not reg._effects
     write(entry, source("first"))
     assert svc._do_single_reload(_NAME, "ui")["ui"]
-    assert ui.events == [("start-first", True)]
+    assert ui.test_state.events == [("start-first", True)]
     write(entry, source("failed") + "    raise RuntimeError('reject')\n")
     assert not svc._do_single_reload(_NAME, "ui")["ui"]
-    assert ui.events == [("start-first", True), "stop-first", ("start-first", True)]
+    assert ui.test_state.events == [("start-first", True), "stop-first", ("start-first", True)]
     ui.unload_plugin(_NAME)
-    assert ui.events[-1] == "stop-first" and not reg._effects
+    assert ui.test_state.events[-1] == "stop-first" and not reg._effects
 
 
 def test_no_ui_effect_after_both_candidate_and_restore_fail(bound):
     root, svc, ui, _, reg = bound
     (root / "ui").mkdir()
     entry = root / "ui/__init__.py"
-    ui.events = []
-    ui.broken = False
+    ui.test_state.events = []
+    ui.test_state.broken = False
     write(
         entry,
         "from drifox_zero.sdk import pool_for\n"
-        "def register_ui(registry):\n"
-        "    pool_for().inject(['session.read'], lambda _: registry.events.append('started'))\n"
-        "    if registry.broken: raise RuntimeError('broken')\n",
+        "import _test_ui_generation as state\ndef register_ui(registry):\n"
+        "    pool_for().inject(['session.read'], lambda _: state.events.append('started'))\n"
+        "    if state.broken: raise RuntimeError('broken')\n",
     )
     assert svc._do_single_reload(_NAME, "ui")["ui"]
-    ui.broken = True
+    ui.test_state.broken = True
     assert not svc._do_single_reload(_NAME, "ui")["ui"]
-    assert ui.events == ["started"] and not reg._effects
+    assert ui.test_state.events == ["started"] and not reg._effects
 
 
 def test_alignment_switches_root_even_when_plugin_and_tool_names_match(bound, monkeypatch):
@@ -351,7 +355,7 @@ def test_explicit_surface_keeps_original_module_lifetime(bound, origin, surface)
     entry.parent.mkdir()
     source = f"from drifox_zero.sdk import pool_for\ndef probe(): return pool_for(surface='{surface}')\n"
     if origin == "ui":
-        source += "def register_ui(registry): registry.probe = probe\n"
+        source += "import _test_ui_generation as state\ndef register_ui(registry): state.callbacks['probe'] = probe\n"
     else:
         source += (
             "def register(registry):\n"
@@ -361,7 +365,7 @@ def test_explicit_surface_keeps_original_module_lifetime(bound, origin, surface)
     write(entry, source)
     assert svc._do_single_reload(_NAME, origin)[origin]
     resident = reg.build_pool(plugin=_NAME, surface=surface, host=None)
-    probe = ui.probe if origin == "ui" else watcher._registry.get("cross_probe").impl
+    probe = ui.test_state.callbacks["probe"] if origin == "ui" else watcher._registry.get("cross_probe").impl
     crossing = probe()
     released = []
     crossing.on_dispose(lambda: released.append("retired"))
@@ -384,12 +388,12 @@ def test_ui_requesting_tool_api_retires_with_ui_not_tools(bound):
     write(
         root / "ui/__init__.py",
         "from drifox_zero.sdk import pool_for\n"
-        "def register_ui(registry):\n"
-        "    registry.cross = pool_for(surface='tool')\n",
+        "import _test_ui_generation as state\ndef register_ui(registry):\n"
+        "    state.callbacks['cross'] = pool_for(surface='tool')\n",
     )
     assert svc._do_single_reload(_NAME, "ui")["ui"]
     own = reg.build_pool(surface="tool", host=None, plugin=_NAME)
-    pool = ui.cross
+    pool = ui.test_state.callbacks["cross"]
     calls = []
     pool.on_dispose(lambda: calls.append("closed"))
     saved = pool["process.start"]
@@ -400,7 +404,7 @@ def test_ui_requesting_tool_api_retires_with_ui_not_tools(bound):
     assert calls == ["closed"] and not pool
     with pytest.raises(CapabilityDenied, match="卸载"):
         saved()
-    assert ui.cross["process.start"]() == "live"
+    assert ui.test_state.callbacks["cross"]["process.start"]() == "live"
 
 
 def test_tool_trial_requesting_ui_cannot_publish_early_or_leak(bound):

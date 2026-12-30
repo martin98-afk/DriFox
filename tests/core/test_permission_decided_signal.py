@@ -137,9 +137,9 @@ def _wait_for_reply(decide):
     """同步回调模拟前端在请求通知到达时立即回答，必须先完成 broker 登记。"""
     import time
 
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    w = OpenAIChatWorker(
+    w = ModelExchange(
         messages=[],
         session_messages=[],
         llm_config={"模型名称": "gpt-4", "API_KEY": "k", "API_URL": "https://x/v1", "温度": 0},
@@ -185,14 +185,14 @@ def test_cancel_pending_approval():
 
 def test_deny_reason_produces_feedback_text():
     """拒绝理由写进 tool 结果文案（模型可见）——直测生产实现"""
-    from plugins.conversation_engine.core.workers.chat_worker import _build_deny_message
+    from plugins.conversation_engine.core.workers.model_exchange import _build_deny_message
 
     assert _build_deny_message("别删这个目录") == "Error: Permission denied by user. User feedback: 别删这个目录"
 
 
 def test_deny_without_reason_text_unchanged():
     """无 reason → 结果文案与改造前逐字一致（向后兼容）"""
-    from plugins.conversation_engine.core.workers.chat_worker import _build_deny_message
+    from plugins.conversation_engine.core.workers.model_exchange import _build_deny_message
 
     assert _build_deny_message("") == "Error: Permission denied by user"
 

@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Chat Worker - OpenAI 对话执行器
+模型请求的协议、上下文、传输和重试。没有会话线程或智能体循环。
 """
 
-from collections import Counter
 from functools import lru_cache
 
 import concurrent.futures
@@ -29,9 +28,8 @@ except ImportError:
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
-import orjson as json
 from loguru import logger
-from ...dependencies import dispatch
+from .worker_interaction import _check_team_leader, SessionInteraction, _check_team_member, _build_deny_message as _build_deny_message
 
 from ...dependencies import constants
 PARAM_SCHEMA = constants.PARAM_SCHEMA
@@ -47,7 +45,6 @@ from ...contracts.request_control import (
     network_cause,
 )
 from ...contracts.stream_sink import StreamInterruptedError  # noqa: F401  契约层定义，此处兼容 re-export
-from .tool_progress import ToolProgress
 
 # 插件编程错误类型集（G3）：transport/sink 抛出这些异常 = 插件代码 bug，
 # 快速失败不重试（使用点：_make_api_call 异常分类、_handle_error 文案分支）
@@ -154,7 +151,6 @@ from ..conversation.message_content import append_text_block, consolidate_messag
 from ..modelmeta.model_capabilities import (
     ABSOLUTE_FALLBACK_CEILING,
     get_caps_max_output_tokens,
-    normalize_reasoning_effort,
     resolve_model_capabilities,
 )
 from ..modelmeta.model_refresh_service import (
@@ -163,12 +159,11 @@ from ..modelmeta.model_refresh_service import (
     STATUS_UNREACHABLE,
 )
 from ..modelmeta.provider_profile import get_provider_profile, resolve_extra_headers
-from ..modelmeta.selection import ContextWindow
-from ...dependencies import tool_call_parser, tool_result_persister
+from ...dependencies import tool_result_persister
 from ...dependencies import perf_jsonl
 from ...dependencies import base_tokens
 from .cache_tracker import AggregatedCacheStats, CacheHitRateTracker
-from .chat_worker_state import ChatWorkerState
+from .exchange_state import ExchangeState
 from .worker_event_bus import WorkerEvent, WorkerEventBus
 
 # ========== 模块级共享线程池 ==========
@@ -312,37 +307,6 @@ def _copy_messages_with_content(messages: List[Dict[str, Any]]) -> List[Dict[str
     return out
 
 
-def _check_team_member(backend, session_id: str = "") -> bool:
-    """有执行会话时只按该会话判断团队身份。"""
-    from ...dependencies import tools_team_members
-
-    return tools_team_members.check_team_member(session_id or backend)
-
-
-def _check_team_leader(backend, session_id: str = "") -> bool:
-    """检查当前会话/窗口是否是团队 leader（与 _check_team_member 同口径：默认团队）
-
-    Stop hook 用它跳过「回报告」指令：leader 的职责是收成员报告并汇总，
-    再要求它 team_send_message 回报告只会自己发给自己。
-    """
-    try:
-        from ...dependencies import teams
-
-        tm = teams()
-        sid = str(session_id or "")
-        if sid:
-            if not tm.is_team_member(sid):
-                return False
-            run_id = tm.get_member_run_id(sid)
-            return tm.get_leader_window_id(run_id=run_id or None) == sid
-        window_id = getattr(backend, "_window_id", None)
-        if not window_id:
-            return False
-        return bool(tm.is_team_member(window_id)) and tm.get_leader_window_id() == window_id
-    except Exception:
-        return False
-
-
 def compress_data_uri(data_uri: str, max_bytes: int = 5 * 1024 * 1024) -> str:
     """压缩 data URI 图片，确保 base64 数据不超过 max_bytes。
 
@@ -427,19 +391,6 @@ class _VisionBatch:
             self.uris.append(f"data:{mime};base64," + base64.b64encode(raw).decode("ascii"))
 
 
-def _build_deny_message(reason: str) -> str:
-    """构造工具被拒绝时的结果文案（模型侧可见）
-
-    reason 为空 → 与改造前逐字一致；非空 → 追加用户反馈，让模型知道该怎么改。
-    抽成模块级函数以便测试直测真实实现（`_check_permission` 内含串行锁 + 0.1s
-    轮询等待，无法在单测中同步调用）。
-    """
-    msg = "Error: Permission denied by user"
-    if reason:
-        msg += f". User feedback: {reason}"
-    return msg
-
-
 def _normalize_json_whitespace(s: str) -> str:
     """标准化 tool_call arguments 的装饰性空白（模块级私有辅助）。
 
@@ -511,26 +462,7 @@ def _take_session_hooks(q: queue.Queue, session_id: str, *, cancelling: bool = F
     return taken
 
 
-class OpenAIChatWorker(dispatch.Worker):
-    content_received = dispatch.Event()
-    reasoning_content_received = dispatch.Event()  # DeepSeek thinking mode
-    output_phase_finished = dispatch.Event()  # 本次模型调用输出已定型
-    thinking_started = dispatch.Event()  # 新一轮思考开始（多轮工具迭代时每轮触发）
-    error_occurred = dispatch.Event()
-    finished_with_content = dispatch.Event()
-    finished_with_messages = dispatch.Event()
-    queued_user_injected = dispatch.Event()  # 本轮消费到 N 条用户插话（繁忙时插话发送）
-    compaction_status_changed = dispatch.Event()
-    context_checkpoint = dispatch.Event()
-    context_activity = dispatch.Event()
-    tool_call_started = dispatch.Event()
-    tool_args_updated = dispatch.Event()  # 工具参数流式更新 (tool_call_id, tool_name, partial_args)
-    tool_result_received = dispatch.Event()
-    question_asked = dispatch.Event()  # id, questions, extra
-    permission_approval_requested = dispatch.Event()
-    retry_status = dispatch.Event()  # error_type, attempt, max_retries, wait_time
-    retry_resolved = dispatch.Event()  # 重试成功，恢复正常状态
-    context_updated = dispatch.Event()  # token_count, limit, from_api，每轮 API 调用后实时更新
+class ModelExchange(SessionInteraction):
     _DEFERRED_PREVIEW_TOOLS = {"question", "subagent", "subagent_para", "todowrite", "todoread"}
 
     # ========== Worker 硬性寿命守卫（防 Stop hook / hook 队列注入无限续命）==========
@@ -603,8 +535,6 @@ class OpenAIChatWorker(dispatch.Worker):
         hook_policy=None,
         hook_policy_id: Optional[str] = None,
         loop_policy_id: Optional[str] = None,
-        *,
-        agent_runtime=None,
     ):
         super().__init__()
         self.messages = messages
@@ -628,18 +558,13 @@ class OpenAIChatWorker(dispatch.Worker):
         self._hook_policy_obj = None  # 懒解析缓存（首查时从 registry 取策略对象）
         # 可选：LoopPolicy 插件 id（引擎级声明，优先级高于全局激活策略）
         self._loop_policy_id = loop_policy_id
-        # 旧进程尚未导入新契约，定义热更新时不能依赖模块级新绑定。
-        from ...contracts.agent_runtime import AgentRuntime, AgentTurn
-
-        self.agent_runtime: AgentRuntime | None = agent_runtime
-        self._agent_turn: AgentTurn | None = None
         if self.session_id:
-            logger.debug(f"[ChatWorker] session_id={self.session_id[:12]}...")
+            logger.debug(f"[ModelExchange] session_id={self.session_id[:12]}...")
         else:
-            logger.debug("[ChatWorker] session_id=EMPTY")
+            logger.debug("[ModelExchange] session_id=EMPTY")
 
-        # ========== 使用 ChatWorkerState 统一管理所有可变状态 ==========
-        self._state = ChatWorkerState.from_constructor_args(
+        # ========== 使用 ExchangeState 统一管理所有可变状态 ==========
+        self._state = ExchangeState.from_constructor_args(
             messages=messages,
             session_messages=session_messages or [],
             llm_config=llm_config,
@@ -665,7 +590,7 @@ class OpenAIChatWorker(dispatch.Worker):
         # ============================================================
 
         # ========== 性能优化：HTTP 客户端和参数缓存 ==========
-        # 连接池归实例独占：ChatWorkerState.http.client 没有写入方，若在此从
+        # 连接池归实例独占：ExchangeState.http.client 没有写入方，若在此从
         # state 读回（_sync_state_from_state），每次 _clear_pending_response_state
         # 都会把它清成 None → 每轮工具迭代重建连接池、旧 client 不 close 只等 gc。
         self._http_client: Optional[Any] = None
@@ -737,16 +662,6 @@ class OpenAIChatWorker(dispatch.Worker):
         # tracemalloc 深度追踪（DRIFOX_MEM_TRACE=1 时启用，用于定位单步大分配）
         self._mem_trace_enabled = perf_jsonl.env_flag("DRIFOX_MEM_TRACE")
         self._mem_trace_snapshot = None
-
-        # ========== Stop hook 强制续命（Claude Code 兼容）==========
-        # 状态机：
-        #   False = 正常 turn 结束，Stop hook 可 block 强制续命
-        #   True  = 上一轮被 Stop hook 强制续命过，当前 turn 结束时的
-        #           Stop 触发后应立即放行（不再 block），避免无限循环
-        # 详见 docs/stop_hook_block.md 设计说明
-        self._stop_hook_active: bool = False
-        # Stop hook 续命时保存上轮的完整响应文本，避免续命后第二轮覆盖丢失
-        self._prev_stophook_response: Optional[str] = None
 
     def _get_persister(self) -> Optional["tool_result_persister.ToolResultPersister"]:
         """
@@ -1642,7 +1557,7 @@ class OpenAIChatWorker(dispatch.Worker):
         # take_recovered_interjects 统一回填输入框 + 删幽灵卡），其余条目放回
         # 队列供下一对话消费；TeamMail 丢弃（F1 P0-2：取消上下文的邮件残留
         # 会被下一对话 _inject_pending_hook_messages 重复消费），与
-        # _cancel_with_stop_hook 尾部排空同语义。
+        # RuntimeConnection._close 尾部排空同语义。
         if getattr(self, "_is_cancelled", False) and hook_q is not None and not hook_q.empty():
             self._reclaim_pending_interjects_on_exit()
             return False
@@ -1724,302 +1639,16 @@ class OpenAIChatWorker(dispatch.Worker):
                 _requeue_hook_messages(q, msgs)
             logger.exception(f"[HookManager] PreToolUse 注入失败，消息保留待重试: {e}")
 
-    def _trigger_worker_hook(
-        self,
-        event_name: str,
-        current_messages: List[Dict],
-        current_session_messages: List[Dict],
-        extra_context: Dict = None,
-    ) -> Optional[str]:
-        """在 worker 线程中同步触发 hook 并将输出追加到消息流（只追加不删除）
+    def _trigger_worker_hook(self, event_name, current_messages, current_session_messages, extra_context=None):
+        def append(msg):
+            current_session_messages.append(msg)
+            self._current_session_messages.append(msg)
+            self._append_to_api_cache([msg])
 
-        Args:
-            event_name: hook 事件名（PreAssistantMessage/PostAssistantMessage/Stop 等）
-            current_messages: 正在构建的 API 消息列表（in-place 追加）
-            current_session_messages: 会话消息列表（in-place 追加）
-            extra_context: 注入到 hook context 的额外字段
-
-        Returns:
-            block_reason: 如果 hook 决策为 BLOCK，返回提取出的 block 内容
-                （来自 hookify 风格 JSON 的 reason/stopReason 字段，或 raw output）；
-                否则返回 None。Stop hook 用此实现"强制续命"机制。
-        """
-        from ..conversation.backend import _make_hook_message
-
-        # Hook 参与级别拦截：消息级事件（PreAssistantMessage/PostAssistantMessage/Stop）
-        # 由 hook policy 插件决定（plugins/system-hook-policies/hook_policies/）。
-        # 默认 AllHookPolicy 触发所有事件（兼容原 HookPolicy.ALL）；
-        # 插件自建引擎可传 hook_policy=NONE 或 hook_policy_id="none"。
-        from ...contracts.hook_policy import (
-            PostAssistantMessageEvent,
-            PreAssistantMessageEvent,
-            StopEvent,
+        return self._assistant_hook(
+            event_name, current_messages, current_session_messages, extra_context,
+            append=append, member=_check_team_member, leader=_check_team_leader,
         )
-
-        try:
-            worker_session_id = str(getattr(self, "session_id", "") or "")
-        except RuntimeError:
-            worker_session_id = ""
-        backend_for_team = getattr(self.tool_executor, "_backend", None)
-
-        def _team_check(checker, backend, session_id):
-            try:
-                return checker(backend, session_id) if session_id else checker(backend)
-            except TypeError:
-                # 兼容旧的测试替身和第三方 worker checker，它们只接收 backend。
-                return checker(backend)
-
-        is_team = _team_check(_check_team_member, backend_for_team, worker_session_id)
-
-        # 提前计算 current_message_text：事件构造与后续 trigger_event 都依赖它，
-        # 必须在事件构造（PreAssistantMessageEvent/PostAssistantMessageEvent）之前赋值，
-        # 否则会因延迟绑定触发 UnboundLocalError。
-        current_message_text = ""
-        if event_name in ("PreAssistantMessage", "PostAssistantMessage"):
-            for msg in reversed(current_session_messages):
-                if msg.get("role") == "user":
-                    from ..conversation.message_content import content_to_text
-
-                    current_message_text = content_to_text(msg.get("content", ""))
-                    break
-
-        if event_name == "PreAssistantMessage":
-            ev = PreAssistantMessageEvent(message=current_message_text or "", is_team_member=is_team)
-        elif event_name == "PostAssistantMessage":
-            ev = PostAssistantMessageEvent(message=current_message_text or "", is_team_member=is_team)
-        elif event_name == "Stop":
-            ev = StopEvent(
-                reason=extra_context.get("reason", "completed") if extra_context else "completed",
-                is_team_member=is_team,
-            )
-        else:
-            ev = None
-        if ev is not None and not self._should_run_hook(ev):
-            return None
-
-        try:
-            backend = getattr(self.tool_executor, "_backend", None)
-            if not backend or not backend.hook_manager:
-                return None
-
-            # 普通工具循环每步都会触发这两个事件。没有订阅时无需计算整份会话的用量快照。
-            if event_name in ("PreAssistantMessage", "PostAssistantMessage"):
-                has_rules = getattr(backend.hook_manager, "has_event_rules", None)
-                if callable(has_rules) and has_rules(event_name) is False:
-                    return None
-
-            # 获取 session_id：优先本 worker 所属会话（并发下窗口当前会话可能是别的）
-            _session_id = worker_session_id
-            workdir = None
-            get_workdir = getattr(backend, "get_session_workdir", None)
-            if _session_id and callable(get_workdir):
-                try:
-                    workdir = get_workdir(_session_id)
-                except Exception:
-                    workdir = None
-            if not _session_id:
-                try:
-                    _session = backend.get_current_session() if hasattr(backend, "get_current_session") else None
-                    if _session:
-                        _session_id = _session.session_id or ""
-                except Exception:
-                    pass
-            if not workdir and not (_session_id and callable(get_workdir)) and backend.tool_executor:
-                workdir = backend.tool_executor.get_workdir()
-            if not workdir:
-                import os as _os
-
-                workdir = _os.getcwd()
-
-            ctx = {
-                "project_root": workdir,
-                "session_id": _session_id,  # Claude Code 兼容字段
-                # 本 worker 所属窗口：hook 内的 caps_for 无 ctx 时按活跃窗口解析
-                # host，多窗口下会串窗（交接补写提示被发到用户正看着的那个窗口）。
-                # hook 用该字段把 session.send 定向回自己。
-                "window_id": str(getattr(backend, "_window_id", "") or ""),
-                # 【新增】让 hook 能识别当前执行角色（与 subagent_worker._build_hook_context 对齐）
-                "current_role": "primary",
-                "is_subagent_call": False,
-                # 团队上下文：当前会话（回退窗口）是否是团队成员
-                "is_team_member": _team_check(_check_team_member, backend, _session_id),
-                # 团队 leader 标记：Stop hook 据此跳过「回报告」指令（leader 只汇总）
-                "is_team_leader": _team_check(_check_team_leader, backend, _session_id),
-            }
-
-            # PreAssistantMessage / PostAssistantMessage：注入上下文使用量信息
-            # 让 hook（如 system-handoff 的 auto_compact_trigger）能检测当前 token 占比
-            # 与圆环同源（engine 快照口径），保证 hook 触发占比与显示一致
-            if event_name in ("PreAssistantMessage", "PostAssistantMessage"):
-                token_count, token_limit = self._hook_context_usage(backend, _session_id)
-                ctx["token_count"] = token_count
-                ctx["token_limit"] = token_limit
-                if token_count > 0 and token_limit > 0:
-                    ctx["token_ratio"] = token_count / token_limit
-                else:
-                    ctx["token_ratio"] = 0.0
-
-            if extra_context:
-                ctx.update(extra_context)
-
-            # 🛡️ skip_finished_callback=True：本函数的 hook 输出已由下方 results
-            # 循环直接注入消息列表（current_messages / current_session_messages），
-            # 完成回调再经 backend.on_hook_finished 入队属于重复投递。
-            # 旧实现改为事后按「队列长度差 + FIFO 头取」排出，无法区分 hook 自身
-            # 入队与同期到达的外部消息：用户插话（_interject_entry）、TeamMail 等
-            # 排在 hook 消息之前时被 get_nowait() 当作 hook 输出丢弃 → 消息进了 UI
-            # 但 AI 永不响应（"stophook 执行期间发消息无反应"的根因）。
-            # 现在从源头不再入队，无需任何事后排出。
-            before_hook_count = len(current_messages)
-            results = backend.hook_manager.trigger_event(
-                event_name,
-                context=ctx,
-                current_message=current_message_text,
-                trigger_async=False,
-                skip_finished_callback=True,
-            )
-
-            # 收集所有 hook 结果中的 block reason（按 hook 顺序，最后一个覆盖前面的）
-            block_reason: Optional[str] = None
-            for r in results:
-                # 只有标记为 add_to_context 的 hook 输出才注入消息列表
-                # Stop 事件也使用正常的 hook 消息注入（不再依赖 block 决策来决定续命），
-                # 通过检测是否有消息被注入到消息列表来决定是否继续工具迭代。
-                if r.success and r.output and r.add_to_context:
-                    msg = _make_hook_message(event_name, r.output, r.status_message)
-                    current_messages.append(msg)
-                    current_session_messages.append(msg)
-                    self._current_session_messages.append(msg)
-                    # 追加到 API 缓存
-                    self._append_to_api_cache([msg])
-
-                    logger.debug(
-                        f"[HookManager] Worker hook injected: {event_name}, message: {msg.get('content', '')[:100]}..."
-                    )
-
-                # 检查 BLOCK 决策（Claude Code Stop hook 强制续命机制）
-                # HookDecision.BLOCK 来自 hook_manager.py，对应：
-                #   - command hook exit code 2
-                #   - JSON 输出 {"decision": "block", ...}
-                # 仅 Stop 事件实际消费该决策；其他事件也透传，由调用方决定
-                try:
-                    from ..hooks.hook_manager import HookDecision
-
-                    if r.decision == HookDecision.BLOCK:
-                        reason = self._extract_block_reason(r.output)
-                        if reason:
-                            block_reason = reason
-                            logger.info(f"[HookManager] Worker hook BLOCK: {event_name} reason_len={len(reason)}")
-                except ImportError:
-                    pass
-
-            if event_name == "Stop":
-                logger.debug(
-                    f"[HookManager] Stop session={_session_id[:8]} reason={ctx.get('reason', 'completed')} "
-                    f"results={len(results)} injected={len(current_messages) - before_hook_count}"
-                )
-            return block_reason
-
-        except Exception as e:
-            logger.error(f"[HookManager] Worker hook exception: {event_name} - {e}")
-            return None
-
-    def _hook_context_usage(self, backend, session_id: str = "") -> tuple:
-        """按 worker 会话计算 hook 用量（与圆环同源）。"""
-        from ..context.usage import snapshot_usage_for_hooks
-
-        session = backend.get_current_session(session_id or None) if backend else None
-        return snapshot_usage_for_hooks(
-            backend,
-            session=session,
-            llm_config=getattr(self, "llm_config", None),
-        )
-
-    @staticmethod
-    def _extract_block_reason(output: str) -> Optional[str]:
-        """从 hook 输出中提取 block reason（用于 Stop hook 强制续命）
-
-        优先级（hookify 实际用法 → Claude Code 官方规范 → 兜底）：
-        1. JSON `reason` 字段（hookify 默认）
-        2. JSON `stopReason` 字段（Claude Code 官方）
-        3. JSON `additionalContext` 字段
-        4. raw output 兜底
-
-        Args:
-            output: hook 原始输出字符串
-
-        Returns:
-            提取出的 block reason，None 表示无可用内容
-        """
-        if not output or not output.strip():
-            return None
-
-        # 尝试解析 JSON
-        try:
-            data = json.loads(output)
-            if isinstance(data, dict):
-                # 优先级 1: hookify 风格
-                if data.get("reason"):
-                    return str(data["reason"])
-                # 优先级 2: Claude Code 官方
-                if data.get("stopReason"):
-                    return str(data["stopReason"])
-                # 优先级 3: additionalContext
-                if data.get("additionalContext"):
-                    return str(data["additionalContext"])
-        except (json.JSONDecodeError, TypeError, ValueError):
-            pass
-
-        # 优先级 4: raw output 兜底
-        return output
-
-    def _cancel_with_stop_hook(self, current_messages: List[Dict], current_session_messages: List[Dict]) -> None:
-        """取消时保存 partial 响应并触发 Stop hook 后发射 finished 信号
-
-        统一处理 3 处取消路径的重复逻辑：
-        保存 partial → 触发 Stop hook → 发射 finished_with_messages
-
-        注意：取消路径**不消费 Stop hook 注入的消息**。理由：
-        - 用户主动取消时不应被 hook 强制续命
-        - 但仍触发 Stop hook，让 hook 知道 assistant 被取消了
-        - 重置 _stop_hook_active 状态，避免影响下一轮对话
-        """
-        partial_sequence = self._build_response_message_sequence()
-        if partial_sequence:
-            current_messages.extend(partial_sequence)
-            current_session_messages.extend(partial_sequence)
-            # 🛡️ 清理 orphaned tool_calls：取消时 partial assistant 消息含 tool_calls
-            # 但无对应 tool 结果，在持久化前清理，避免下次 API 调用触发 2013 错误
-            # 和重复的自动修复开销
-            current_messages, _ = self._fix_tool_result_order(current_messages)
-            if current_session_messages is not current_messages:
-                current_session_messages, _ = self._fix_tool_result_order(current_session_messages)
-            self._current_session_messages = list(current_session_messages)
-            self.full_response = "".join(self._response_chunks)
-            # ====== Stop hook：取消退出前触发 ======
-            # 取消时传递 reason="cancelled"，让 hook 能感知取消场景
-            self._trigger_worker_hook(
-                "Stop",
-                current_messages,
-                current_session_messages,
-                extra_context={
-                    "stop_hook_active": self._stop_hook_active,
-                    "last_assistant_message": self.full_response,
-                    "reason": "cancelled",
-                },
-            )
-            # 取消路径：丢弃 block_reason，不强制续命
-            self._stop_hook_active = False
-            # 虽然信号可能已被断开，但事件总线仍可能接收
-            self._emit_with_callback("finished_with_messages", self.finished_with_messages, current_session_messages)
-
-        # 🛡️ 取消路径排空 _hook_message_queue 中的 TeamMail 残留（F1 P0-2）：
-        # _inject_team_mail_as_hook 推送的邮件 hook 若在取消前未被 worker 消费
-        # （worker 正阻塞在 API 调用中），会残留到下一个对话被 _inject_pending_hook_messages
-        # 重复消费 → "停止后立即触发相同对话"的次链路。取消 = 用户主动中止，
-        # 残留的 TeamMail hook 属于被取消的上下文，直接丢弃；非 TeamMail 条目
-        # （SubAgentFinished 等通知）保留放回，供下一对话正常消费（通知语义不变）。
-        self._reclaim_pending_interjects_on_exit()
 
     def _defer_unread_mail(self) -> None:
         """停止或超限后，收件箱重试不得把同一批未读通知当作新一轮输入。"""
@@ -2039,11 +1668,6 @@ class OpenAIChatWorker(dispatch.Worker):
         取消 = 用户主动中止：残留插话回收供 UI 停止链路回填输入框，既不丢也不
         复活。TeamMail 属被取消上下文直接丢弃；非 TeamMail 条目
         （SubAgentFinished 等通知）放回队列供下一对话正常消费。
-
-        两条调用路径：
-        - _cancel_with_stop_hook（取消检查点命中）
-        - run() 的 finally（主循环 `while not self._is_cancelled` 直接退出、
-          question 等待中取消 return 等，从不经过检查点）
 
         Returns:
             回收的插话条数
@@ -2155,7 +1779,6 @@ class OpenAIChatWorker(dispatch.Worker):
             if signal_name == "content_received" and self.__dict__.get("_hold_delivery"):
                 return
             if signal_name in ("finished_with_content", "error_occurred"):
-                self._finish_turn_snapshot()
                 events = self.__dict__.get("_session_events")
                 if events and not getattr(self, "_is_cancelled", False):
                     events.emit(
@@ -2207,6 +1830,15 @@ class OpenAIChatWorker(dispatch.Worker):
     def _signal_name_to_event(self, signal_name: str) -> Optional[WorkerEvent]:
         """将 signal name 映射到 WorkerEvent（使用类变量缓存）"""
         return self._SIGNAL_NAME_MAP.get(signal_name)
+
+    def mark_active(self):
+        self.last_active = time.monotonic()
+
+    def requestInterruption(self):
+        self._is_cancelled = True
+
+    def isInterruptionRequested(self):
+        return self._is_cancelled
 
     def cancel(self):
         self._state.is_cancelled = True
@@ -2265,10 +1897,10 @@ class OpenAIChatWorker(dispatch.Worker):
         """
         stack: list[tuple[Any, int]] = [(obj, depth)]
         seen: set[int] = set()
-        budget = OpenAIChatWorker._SOCKET_MAX_NODES
+        budget = ModelExchange._SOCKET_MAX_NODES
         while stack and budget > 0:
             node, node_depth = stack.pop()
-            if node is None or node_depth > OpenAIChatWorker._SOCKET_MAX_DEPTH:
+            if node is None or node_depth > ModelExchange._SOCKET_MAX_DEPTH:
                 continue
             marker = id(node)
             if marker in seen:
@@ -2285,7 +1917,7 @@ class OpenAIChatWorker(dispatch.Worker):
                     found = None
                 if isinstance(found, socket.socket):
                     return found
-            for attr in OpenAIChatWorker._SOCKET_ATTRS:
+            for attr in ModelExchange._SOCKET_ATTRS:
                 try:
                     nxt = getattr(node, attr, None)
                 except Exception:
@@ -2305,7 +1937,7 @@ class OpenAIChatWorker(dispatch.Worker):
         立刻返回错误，对象释放仍交给读线程自己完成。
         """
         try:
-            sock = OpenAIChatWorker._find_stream_socket(getattr(response, "response", response))
+            sock = ModelExchange._find_stream_socket(getattr(response, "response", response))
             if sock is None:
                 return False
             try:
@@ -2518,10 +2150,10 @@ class OpenAIChatWorker(dispatch.Worker):
         清理单轮对话结束后的中间状态。
         在每次 API 调用前和工具执行完成后调用，释放内存。
         """
-        # 使用 ChatWorkerState 清理
+        # 使用 ExchangeState 清理
         self._state.reset_pending_response_state()
         self._sync_state_from_state()
-        # [T28 L4] deque 已被换成新空 deque（见 ChatWorkerState.reset_pending_response_state）
+        # [T28 L4] deque 已被换成新空 deque（见 ExchangeState.reset_pending_response_state）
         self._chunks_total_len = 0
 
     def _restore_partial_content_backup(self):
@@ -2635,7 +2267,7 @@ class OpenAIChatWorker(dispatch.Worker):
             Dict 表示检测到循环，含 {"rounds": int, "signature": str,
                                        "tool_calls": List[Dict]} 用于构造友好提示。
         """
-        threshold = OpenAIChatWorker._TOOL_LOOP_THRESHOLD
+        threshold = ModelExchange._TOOL_LOOP_THRESHOLD
 
         # 从后往前扫，收集最近的 assistant 消息（含 tool_calls 的）
         recent_assistants: List[Dict] = []
@@ -2655,9 +2287,9 @@ class OpenAIChatWorker(dispatch.Worker):
 
         # 保留轮数不足时零计算的路径，出现不同签名即可排除循环。
         tool_calls = recent_assistants[0]["tool_calls"]
-        signature = OpenAIChatWorker._compute_tool_call_signature(tool_calls)
+        signature = ModelExchange._compute_tool_call_signature(tool_calls)
         for msg in recent_assistants[1:]:
-            if OpenAIChatWorker._compute_tool_call_signature(msg["tool_calls"]) != signature:
+            if ModelExchange._compute_tool_call_signature(msg["tool_calls"]) != signature:
                 return None
         return {"rounds": threshold, "signature": signature, "tool_calls": tool_calls}
 
@@ -2722,7 +2354,7 @@ class OpenAIChatWorker(dispatch.Worker):
         self._current_api_messages = []
         self._current_system_prompt = ""
 
-        # 使用 ChatWorkerState 清理所有状态
+        # 使用 ExchangeState 清理所有状态
         self._state.full_cleanup()
         self._sync_state_from_state()
         # [T28 L4] 与 full_cleanup 换新 deque 对齐
@@ -2776,7 +2408,7 @@ class OpenAIChatWorker(dispatch.Worker):
         try:
             client.close()
         except Exception as e:  # noqa: BLE001 — 关闭失败不影响收尾
-            logger.debug(f"[ChatWorker] 关闭 HTTP 客户端失败: {e}")
+            logger.debug(f"[ModelExchange] 关闭 HTTP 客户端失败: {e}")
 
     # ========== 缓存追踪方法 ==========
 
@@ -3051,1003 +2683,6 @@ class OpenAIChatWorker(dispatch.Worker):
         )
         return sink.consume(self._guarded_stream_iter(response), ctx)
 
-
-    def provide_answer(self, answer: str):
-        self._pending_answer = answer
-        self._answer_event.set()
-
-    def set_session_permission_cache(self, tool_name: str, allowed: bool = True):
-        """设置会话级权限缓存（本次会话允许）"""
-        if allowed:
-            self._permission_cache.allow_session(tool_name)
-        else:
-            self._permission_cache.deny(tool_name)
-
-    @property
-    def _permission_pending(self):
-        requests = self._approval_broker.pending()
-        if not requests:
-            return None
-        request = requests[0]
-        return {"tool_call_id": request.request_id, "tool_name": request.tool_name, "arguments": request.arguments}
-
-    def approve_permission(self, tool_call_id: str, auto_allow: bool = False, session_allow: bool = False):
-        remember = "session" if session_allow else "round" if auto_allow else ""
-        return self._approval_broker.resolve(tool_call_id, "allow", remember=remember)
-
-    def deny_permission(self, tool_call_id: str, reason: str = ""):
-        return self._approval_broker.resolve(tool_call_id, "deny", reason=reason or "")
-
-    def _agent_step(self, has_tools: bool, context_tokens: int):
-        """只投影调用标识和用量数字，避免把可变的供应商详情或原始工具参数交给插件。"""
-        from ...contracts.agent_runtime import AgentStep
-
-        usage = {k: v for k, v in (self._last_usage or {}).items() if isinstance(v, (int, float))}
-        if not has_tools:
-            return AgentStep("answer", usage=usage, context_tokens=context_tokens)
-        calls = tuple(
-            (str(call.get("id") or key), str((call.get("function") or {}).get("name") or ""))
-            for key, call in (self._current_tool_calls or {}).items()
-        )
-        return AgentStep("tools", calls, usage, context_tokens)
-
-    def _drive_agent_runtime(self, turn) -> None:
-        """插件只拥有本轮驱动权。中途异常交给 run 保存部分回复，绝不重试整个回合。"""
-        from ...registries.agent_runtime_registry import DEFAULT_RUNTIME, resolve_runtime
-
-        if getattr(self, "_agent_turn", None) is not None:
-            raise RuntimeError("同一工作线程已有运行中的主对话")
-        runtime = getattr(self, "agent_runtime", None) or resolve_runtime(None, override=DEFAULT_RUNTIME)
-        self._agent_turn = turn
-        self._runtime_strategy = None
-        from .runtime_audit import active_turn
-
-        token = active_turn.set(turn)
-        try:
-            logger.info(f"[AgentRuntime] start driver={runtime.id} session={turn.session_id[:12]}")
-            runtime.run(turn)
-            logger.info(f"[AgentRuntime] exit driver={runtime.id} session={turn.session_id[:12]} steps={turn.steps}")
-            if not turn.done and not turn.cancelled:
-                raise RuntimeError(f"运行时 {runtime.id} 在回合结束前退出")
-        except Exception:
-            if not turn.done:
-                raise
-            # 完成回调已发出。插件退出时的错误不能再次落库或触发第二个终态。
-            logger.exception(f"[AgentRuntime] {runtime.id} 在回合结算后退出异常")
-        finally:
-            active_turn.reset(token)
-            self._agent_turn = None
-            self._runtime_strategy = None
-            turn.close()
-
-    def run(self):
-        from ...contracts.agent_runtime import AgentStep, AgentTurn
-        from ..context.activity import handoff_content_from_message
-        from ...dependencies import turn_snapshot
-        from ...session_events import TurnEvents
-
-        ticket = getattr(self, "_session_ticket", None)
-        self._session_events = TurnEvents(getattr(self, "session_id", None), ticket=ticket)
-        get_workdir = getattr(getattr(self, "tool_executor", None), "get_workdir", None)
-        self._turn_snapshot = turn_snapshot.TurnSnapshots.start(get_workdir()) if callable(get_workdir) else None
-        try:
-            if self._session_events.rejected:
-                self._emit_with_callback("finished_with_content", self.finished_with_content, "")
-                return
-            if error := getattr(self, "_runtime_start_error", ""):
-                raise RuntimeError(error)
-            current_messages = self.messages.copy()
-            current_session_messages = list(self.session_messages)
-            self._current_session_messages = list(current_session_messages)
-            self._emit_compaction_status(self._last_compaction_state)
-            for msg in reversed(current_session_messages):
-                if msg.get("role") == "assistant":
-                    break
-                if msg.get("_handoff_received") and msg.get("_hook_event") == "SessionStart":
-                    event = {"kind": "handoff"}
-                    handoff_content = handoff_content_from_message(msg)
-                    if handoff_content:
-                        event["content"] = handoff_content
-                    self._publish_context_activity(event)
-                    break
-            self.full_response = ""
-            self._prev_stophook_response = None
-            self._reasoning_content = ""
-            # 工具的「本轮收尾」请求（update_handoff switch=true 的 handoff_switch 标记）
-            self._end_turn_requested = False
-            # 开始新对话时，清理所有中间状态
-            self._clear_pending_response_state()
-            # 🛡️ 防御性清理：移除可能来自上次取消/中断的 orphaned tool_calls
-            # （assistant 有 tool_calls 但无对应 tool result）。整次请求投影的插件在副本上自行配对。
-            from ...registries.context_policy_registry import ContextPolicyRegistry
-
-            if not ContextPolicyRegistry.get_instance().projects_requests():
-                current_messages, _ = self._fix_tool_result_order(current_messages)
-                if current_session_messages is not current_messages:
-                    current_session_messages, _ = self._fix_tool_result_order(current_session_messages)
-            self._current_session_messages = list(current_session_messages)
-            # 🔗 注入落点绑定：注入必须写进本轮真正送 API 的列表（responses 通道
-            # 只用 messages 重新序列化，不读 chat 形态 api cache），而各注入调用点
-            # 手里的列表各不相同，靠调用点自己传必漏。在此绑定一次，注入出口统一写。
-            from .prompt_feedback import remember_feedback, restore_feedback
-
-            try:
-                current_messages = restore_feedback(self, current_messages)
-            except Exception as exc:
-                logger.debug(f"[PromptCache] 跳过历史工具反馈: {type(exc).__name__}")
-            self._live_messages = current_messages
-            self._live_session_messages = current_session_messages
-
-            # 用当前消息初始化 API 缓存（使 _inject_pending_hook_messages 能正确追加）
-            # state 同步由 _set_api_messages_cache 统一负责（唯一写入口）
-            self._set_api_messages_cache(self._serialize_for_api(current_messages).messages)
-            self._api_messages_built = False
-            self._accumulated_tokens = 0  # 重置 token 累加，每个新的对话从零开始
-
-            # 开始新对话时，清理 round 缓存，但保留 session 缓存
-            self._permission_cache.clear_round()
-            window = ContextWindow(self.llm_config)
-
-            # [MEM] 启动快照
-            self._mem_snapshot("start", msg_count=len(current_messages), session_count=len(current_session_messages))
-
-            # LoopPolicy：每轮循环计数（默认策略不限轮数 → 零行为变化）
-            self._loop_round_count = 0
-            # [WorkerLifetime] 总寿命起点与续轮计数（守卫见 _worker_lifetime_reason）
-            self._run_started_at = time.monotonic()
-            self._continuation_count = 0
-            progress = ToolProgress()
-            blocked_signature = None
-            blocked_replays = 0
-
-            # 仅闭包持有会话、原始参数和已审批目标。运行时只决定下一步，不能替换待执行的调用。
-            phase = ""
-            interject_tool_results = review = evidence = events = None
-
-            def infer() -> AgentStep | None:
-                nonlocal phase, interject_tool_results, review, evidence, events, blocked_signature
-                # [ThreadGuard] 每轮开头打活动点：主循环推进 = 线程在干活（不是卡死），
-                # 不能拿 WorkerLifetime 的 `_run_started_at` 当活动判据（它只在起点写一次）。
-                self.mark_active()
-                if self._is_cancelled:
-                    return
-                if self.isInterruptionRequested():
-                    return
-
-                # LoopPolicy：轮数上限（默认策略不限 → 零行为变化）
-                if self._check_loop_round_limit():
-                    self._fail_limit(current_session_messages, "budget_exhausted", "已达到最大循环轮数")
-                    return
-
-                if self._stop_if_over_limit(current_session_messages):
-                    return
-
-                # 每次 API 调用前：1. 清理中间状态  2. 检查压缩
-                self._clear_pending_response_state()
-
-                # [MEM] API 调用前
-                self._mem_snapshot(
-                    "before_api_call",
-                    msg_count=len(current_messages),
-                    api_cache=len(self._api_messages_cache) if self._api_messages_cache else 0,
-                    session_count=len(current_session_messages),
-                )
-
-                # 保留完整历史；只在当前请求提示模型。显式 STOP 仍立即生效。
-                loop_hint = ""
-                loop_detected = OpenAIChatWorker._detect_repetitive_tool_loop(current_messages)
-                if loop_detected:
-                    from ...contracts.loop_policy import LoopDecision, LoopState
-
-                    try:
-                        _lp_decision = self._loop_policy().should_continue(
-                            LoopState(
-                                round_count=self._loop_round_count,
-                                repetitive_loop_detected=True,
-                                unchanged_tool_rounds=progress.rounds,
-                            )
-                        )
-                    except Exception as exc:
-                        # 异常安全：策略 should_continue 拖异常时回退 CONTINUE 维持现状
-                        logger.warning(f"[LoopPolicy] should_continue 调用异常（重复循环门控），回退 CONTINUE: {exc!r}")
-                        _lp_decision = LoopDecision.CONTINUE
-                    if _lp_decision is LoopDecision.STOP:
-                        self._fail_limit(current_session_messages, "loop_stalled", "循环策略已停止重复工具调用")
-                        return
-                    if _lp_decision is LoopDecision.WARN:
-                        advice = "请检查上次结果，避免原样重试。" if progress.rounds == 3 else "请分析原因，改用其他参数或方法。"
-                        loop_hint = f"连续 {progress.rounds} 轮工具调用和结果相同。{advice}"
-                    elif _lp_decision is LoopDecision.REDIRECT and not blocked_signature:
-                        blocked_signature = loop_detected["signature"]
-                        loop_hint = (
-                            f"连续 {progress.rounds} 轮工具调用和结果相同，原样重试将被拦截。"
-                            "请换方案继续；若无法推进，说明已完成的工作和阻碍。"
-                        )
-
-                # 消费队列中的 PostToolUse 等 hook 消息（来自 tool_executor）
-                boundary = len(current_session_messages)
-                self._inject_pending_hook_messages(session_messages_target=current_session_messages)
-                if any(
-                    m.get("_subagent_mail") or m.get("_hook_event") == "TeamMail"
-                    for m in current_session_messages[boundary:]
-                ):
-                    # 先提交工具之后、下一段输出之前的准确位置。跨线程回调不能引用后续仍在增长的列表。
-                    self._emit_with_callback(
-                        "finished_with_messages", self.finished_with_messages, list(current_session_messages)
-                    )
-
-                # 工具返回时设置可能已变动。投影和发送前校验共用新窗口。
-                self.llm_config = window.refresh(self.llm_config)
-                # ====== PreAssistantMessage hook：每次 API 调用前触发 ======
-                self._trigger_worker_hook(
-                    "PreAssistantMessage",
-                    current_messages,
-                    current_session_messages,
-                )
-
-                # 使用 API 消息缓存（首次会重建，后续复用）
-                # usage 必须按 API 调用隔离，避免当前轮缺失 usage 时误用上一轮结果。
-                if self._session_events.before_request(self, current_messages):
-                    self._emit_with_callback("finished_with_content", self.finished_with_content, self.full_response)
-                    return
-                if loop_hint:
-                    from ...session_events import context_messages
-
-                    notes = [dict(m, _turn_steering=True) for m in context_messages("loop-policy", loop_hint)]
-                    current_messages.extend(notes)
-                    self._append_to_api_cache(notes)
-                self._last_usage = None
-                self._state.session.last_usage = None
-                self._last_context_token_count = 0
-                self._projected_usage = None
-                # 单次 LLM 调用计时（含重试与流式处理）。先清零：若本次未走
-                # API 调用就构建消息，不会误用上一轮的耗时。
-                self._last_llm_elapsed_ms = 0.0
-                self._last_ttft_ms = 0.0
-                # 明确的文本读取或符号查找可直接进入工具循环。只省去模型选工具的一次往返，
-                # 仍走权限、插话、Hook、结果投影和持久化。该轮没有模型用量或首字计时。
-                self._read_batch = None
-                if (
-                    self._loop_round_count == 1
-                    and not self._stop_hook_active
-                    and resolve_context_budget(self.llm_config) >= 16384
-                ):
-                    from ...dependencies import explicit_reads
-
-                    self._read_batch = explicit_reads.queue_reads(self, current_messages)
-                strategy = self._runtime_strategy
-                # 插件自建请求只使用执行驱动、租约与本轮审计，不从历史提示推导补写或额外请求。
-                if (
-                    strategy is None
-                    and not getattr(self, "runtime_isolated", False)
-                    and hasattr(self._runtime_audit(), "plan")
-                ):
-                    from .runtime_strategy import Strategy
-
-                    strategy = self._runtime_strategy = Strategy(self._runtime_audit())
-                    strategy.restore_batches(current_messages)
-                    eligible = (
-                        not self._read_batch and self._loop_round_count == 1 and not self._stop_hook_active
-                        and resolve_context_budget(self.llm_config) >= 16384
-                    )
-                    if strategy.begin(self, eligible=eligible) and eligible:
-                        from ...dependencies import explicit_reads
-
-                        self._read_batch = explicit_reads.queue_reads(self, current_messages, compound=True)
-                        if not self._read_batch:
-                            strategy.fallback()
-                if strategy and (self._has_pending_interject() or self._stop_hook_active):
-                    strategy.invalidate()
-                review = getattr(self._session_events, "review", None)
-                evidence = getattr(self._session_events, "evidence", None)
-                if self._read_batch:
-                    held = False
-                    tool_calls_found, tool_args_pending = True, False
-                else:
-                    _llm_t0 = time.monotonic()
-                    held = not self._stop_hook_active and bool(
-                        (strategy and strategy.needs_check())
-                        or (review and review.needs_proof(self._session_events))
-                        or (evidence and evidence.needs_check(self._session_events, self))
-                    )
-                    self._hold_delivery = held
-                    try:
-                        tool_calls_found, tool_args_pending = self._make_api_call(current_messages, use_cache=True)
-                    finally:
-                        self._hold_delivery = False
-                    self._last_llm_elapsed_ms = round((time.monotonic() - _llm_t0) * 1000, 1)
-                if self._is_cancelled:
-                    self._cancel_with_stop_hook(current_messages, current_session_messages)
-                    return
-                # 请求返回时再次核对预算，过期后不再启动有副作用的工具。
-                if self._stop_if_over_limit(current_session_messages):
-                    return
-                # 请求进行期间用户可能插话。当前响应即便返回了工具调用，也不再
-                # 启动新一轮工具执行，而是补齐取消结果后由下一轮请求响应插话。
-                interject_tool_results = None
-                events = self._session_events
-                events.had_tools |= bool(tool_calls_found)
-                reason = ""
-                if events.state and not self._read_batch:
-                    reason = events.emit("usage", usage=self._last_usage, stats=self._cache_tracker.get_last_stats(),
-                                         has_tools=bool(tool_calls_found))
-                if tool_calls_found and evidence and evidence.readback and not self._stop_hook_active:
-                    from ...dependencies import explicit_reads
-
-                    self._read_batch = explicit_reads.verified_readback(self, evidence.readback)
-                    evidence.readback = ""
-                if (
-                    tool_calls_found and not self._stop_hook_active and not self._has_pending_interject()
-                    and (
-                        (evidence and evidence.repair and not self._read_batch)
-                        or (review and (review.rewrite or (review.resume and review.unsafe_retry)))
-                    )
-                ):
-                    # 抄录纠正或补步受阻后只允许改答复，模型再次发起调用也不能重放操作。
-                    self._skip_tool_calls_for_interject("仅核对已有结果，跳过重复调用")
-                    self._clear_pending_response_state()
-                    notice = (evidence and evidence.repair) or (
-                        "补步受阻，无法确认任务完成，已停止后续调用。"
-                        if review and review.resume else "未能核实指定字段的原值，本次没有重复执行操作。"
-                    )
-                    self._response_chunks.append(notice)
-                    self._response_content_blocks.append({"type": "text", "text": notice})
-                    tool_calls_found = tool_args_pending = False
-                if tool_calls_found and events.allowed_tools is not None and not events.steering:
-                    if all(tc["function"]["name"] in events.allowed_tools for tc in self._current_tool_calls.values()):
-                        reason = ""
-                    else:
-                        reason = "会话扩展已限制可用工具"
-                if tool_calls_found and events.steering:
-                    interject_tool_results = self._skip_tool_calls_for_interject("会话上下文已更新")
-                    tool_args_pending = False
-                elif tool_calls_found and reason:
-                    interject_tool_results = self._skip_tool_calls_for_interject(reason)
-                    self._end_turn_requested = True
-                    tool_args_pending = False
-                elif tool_calls_found and self._has_pending_interject():
-                    logger.info("[Interject] 收到用户插话，跳过当前响应请求的工具执行")
-                    if strategy:
-                        strategy.invalidate()
-                    interject_tool_results = self._skip_tool_calls_for_interject()
-                    tool_args_pending = False
-                # ====== 实时上下文占用更新（每轮 API 调用后）======
-                # 优先用 API 返回的精确 prompt_tokens，没有则估算
-                from_api = False
-                if self._last_usage and self._last_usage.get("prompt_tokens", 0) > 0:
-                    ctx_count = self._last_usage["prompt_tokens"]
-                    from_api = True
-                    if request_context := self.__dict__.get("_request_context"):
-                        request_context.prompt_tokens = ctx_count
-                        # 工具循环内由 RequestContext 自身续算，收尾才为下一轮保存计量边界。
-                        if not tool_calls_found and request_context.cache.get("active"):
-                            self.context_checkpoint.emit(request_context.measured_checkpoint(current_messages))
-                elif request_context := self.__dict__.get("_request_context"):
-                    ctx_count = request_context.estimated_tokens
-                    if not tool_calls_found and "prompt_usage" in request_context.cache:
-                        # 本轮服务商未返回计量，下一轮不能误用更早请求的计量边界。
-                        checkpoint = {k: v for k, v in request_context.cache.items() if k != "prompt_usage"}
-                        self.context_checkpoint.emit(checkpoint)
-                else:
-                    try:
-                        model_name = str(self.llm_config.get("model", "") or "gpt-4")
-                        # 传入 tools=self.tools，与上下文圆环快照的口径一致
-                        # （快照走 count_messages_tokens(..., tools=available_tools)，会含工具定义 tokens；
-                        #  这里漏传 tools 会让卡片底部的 fallback 估值缺掉工具定义，与圆环对不上）
-                        # ratio：本地估算校正系数（服务商能力 > app.config 覆盖 > 模型名兜底），
-                        # 修正 MiniMax 等不返 usage 厂商的本地估算比真实值高约 2 倍的问题。
-                        from ..modelmeta.provider_profile import resolve_token_ratio
-
-                        ctx_count = base_tokens.count_messages_tokens(
-                            current_messages,
-                            model=model_name,
-                            tools=self.tools,
-                            ratio=resolve_token_ratio(self.llm_config, model_name),
-                        )
-                    except (ValueError, TypeError, RuntimeError):
-                        ctx_count = 0
-                # 请求发出后用户也可能调整窗口，避免旧分母覆盖界面并传给本轮工具。
-                self.llm_config = window.refresh(self.llm_config)
-                budget = resolve_context_budget(self.llm_config)
-                self._last_context_token_count = ctx_count
-                self._projected_usage = (ctx_count, budget) if ctx_count > 0 and budget > 0 else None
-                if ctx_count > 0 and budget > 0:
-                    self.context_updated.emit(ctx_count, budget, from_api)
-                # ==============================================
-                if tool_calls_found and tool_args_pending:
-                    # 🛡️ continue 之前检查取消状态，否则 while 循环直接退出绕过保存
-                    if self._is_cancelled:
-                        self._cancel_with_stop_hook(current_messages, current_session_messages)
-                        return
-                    return AgentStep("retry")
-                if self._is_cancelled:
-                    self._cancel_with_stop_hook(current_messages, current_session_messages)
-                    return
-
-                # [MEM] API 返回后
-                self._mem_snapshot(
-                    "after_api_call",
-                    tool_calls_found=tool_calls_found,
-                    tool_args_pending=tool_args_pending,
-                    resp_chunks=len(self._response_chunks),
-                    resp_blocks=len(self._response_content_blocks),
-                    msg_count=len(current_messages),
-                )
-
-                if held:
-                    draft = "".join(self._response_chunks)
-                    answer = draft
-                    if (
-                        not tool_calls_found
-                        and not self._has_pending_interject()
-                        and not events.steering
-                        and events.allowed_tools is None
-                        and not reason
-                        and not events.closed
-                    ):
-                        if evidence:
-                            answer = evidence.check(events, self, draft)
-                        elif review:
-                            answer = review.check(events, draft)
-                        if strategy and answer is not None and answer == draft and not events.steering:
-                            answer = strategy.check(events, answer)
-                        if self._is_cancelled:
-                            self._cancel_with_stop_hook(current_messages, current_session_messages)
-                            return
-                        if self._stop_if_over_limit(current_session_messages):
-                            return
-                        if answer is None:
-                            # 不把被拒草稿拼入 API 缓存、会话或 Stop hook。下轮仍走正常预算和审批。
-                            self._continuation_count = getattr(self, "_continuation_count", 0) + 1
-                            return AgentStep("retry")
-                        if evidence and evidence.activity:
-                            self._publish_context_activity(evidence.activity)
-                        if answer != draft:
-                            self._response_chunks.clear()
-                            self._response_chunks.append(answer)
-                            self._response_content_blocks.clear()
-                            self._response_content_blocks.append({"type": "text", "text": answer})
-                            self._chunks_total_len = len(answer)
-                    if answer:
-                        self._emit_with_callback("content_received", self.content_received, answer)
-
-                phase = "process" if tool_calls_found else "final"
-                if self._stop_hook_active:
-                    phase = "stop_continuation"
-                self.output_phase_finished.emit(phase)
-
-                return self._agent_step(tool_calls_found, ctx_count)
-
-            def finish() -> bool | None:
-                nonlocal blocked_signature, blocked_replays
-                blocked_signature, blocked_replays = None, 0
-                progress.record([])
-                response_sequence = self._build_response_message_sequence()
-                current_messages.extend(response_sequence)
-                current_session_messages.extend(self._context_display_sequence(response_sequence, phase))
-                self._current_session_messages = list(current_session_messages)
-                # 更新 API 消息缓存：追加响应消息
-                self._append_to_api_cache(response_sequence)
-                # 性能优化：在发送前才合成完整响应字符串
-                self.full_response = "".join(self._response_chunks)
-                # 🔧 Stop hook 续命恢复：prepend 上次保存的响应文本
-                # 当 Stop hook 注入消息导致续命时（_stop_hook_active=True），
-                # _prev_stophook_response 保存了上一轮（续命前）的完整响应文本。
-                # 在此 prepend 到本轮新生成的响应之前，避免内容丢失。
-                if self._stop_hook_active:
-                    prev_resp = getattr(self, "_prev_stophook_response", None)
-                    if prev_resp:
-                        self.full_response = prev_resp + self.full_response
-                        self._prev_stophook_response = None
-
-                # ====== PostAssistantMessage hook：assistant 响应后触发 ======
-                self._trigger_worker_hook(
-                    "PostAssistantMessage",
-                    current_messages,
-                    current_session_messages,
-                    extra_context={"assistant_response": self.full_response},
-                )
-
-                # ====== Stop hook：正常完成退出循环前触发 ======
-                # Stop hook 通过正常的 hook 消息注入（add_to_context=True）来决定
-                # 是否继续工具迭代，不再依赖 block 决策：
-                #   - 第一次 Stop 触发时 _stop_hook_active=False
-                #   - 如果 Stop hook 向消息列表注入了内容，_stop_hook_active 翻转为 True，
-                #     继续一轮让 LLM 看到注入的消息并响应
-                #   - 重跑出来的 Stop 时 _stop_hook_active=True，直接跳过 hook 执行、
-                #     放行退出，避免重复注入消息
-                # 这限制了续命最多 1 次，避免无限循环。
-                if not self._stop_hook_active:
-                    # 第一次 Stop：正常触发 hook
-                    stop_extra_ctx = {
-                        "stop_hook_active": self._stop_hook_active,
-                        "last_assistant_message": self.full_response,
-                        "reason": "completed",
-                    }
-                    # 记录 Stop hook 触发前的消息数，用于检测是否有 hook 消息注入
-                    before_stop_count = len(current_messages)
-                    self._trigger_worker_hook(
-                        "Stop",
-                        current_messages,
-                        current_session_messages,
-                        extra_context=stop_extra_ctx,
-                    )
-
-                    # 检查 Stop hook 是否有消息注入到消息列表（通过正常的 add_to_context 机制）
-                    # 如果有注入且未触发过续命（_stop_hook_active=False），则继续一轮工具迭代
-                    stop_injected = len(current_messages) - before_stop_count
-                    if stop_injected > 0:
-                        # LoopPolicy 门控：策略拒绝续命则直接走完成路径（默认策略恒 CONTINUE → 零行为变化）
-                        from ...contracts.loop_policy import LoopDecision, LoopState
-
-                        try:
-                            _lp_decision = self._loop_policy().should_continue(
-                                LoopState(round_count=self._loop_round_count, stop_hook_injected=True)
-                            )
-                        except Exception as exc:
-                            # 异常安全：策略 should_continue 拖异常时回退 CONTINUE 维持现状
-                            logger.warning(
-                                f"[LoopPolicy] should_continue 调用异常（Stop hook 门控），回退 CONTINUE: {exc!r}"
-                            )
-                            _lp_decision = LoopDecision.CONTINUE
-                        if _lp_decision is LoopDecision.STOP:
-                            # 策略拒绝续命 → 直接走完成路径（默认策略恒 CONTINUE → 不进入）
-                            # 对齐正常完成路径（约 :1850-1857）的四行式信号序列
-                            logger.warning("[LoopPolicy] 策略拒绝 Stop hook 续命，走完成路径")
-                            self._emit_with_callback(
-                                "finished_with_messages",
-                                self.finished_with_messages,
-                                current_session_messages,
-                            )
-                            final_response = self.full_response
-                            self._clear_pending_response_state()
-                            self._emit_with_callback(
-                                "finished_with_content",
-                                self.finished_with_content,
-                                final_response,
-                            )
-                            return
-                        if _lp_decision is LoopDecision.CONTINUE:
-                            self._continuation_count = getattr(self, "_continuation_count", 0) + 1
-                            # 1. 翻转 _stop_hook_active：下一轮 Stop 时直接跳过 hook 执行
-                            self._stop_hook_active = True
-                            # 2. 发射 finished_with_messages 让 UI 看到注入的消息（可选）
-                            self._emit_with_callback(
-                                "finished_with_messages",
-                                self.finished_with_messages,
-                                current_session_messages,
-                            )
-                            logger.info(
-                                f"[Stop hook] {stop_injected} message(s) injected via hook, force continuation."
-                            )
-                            # 🔧 修复：保存本轮 full_response，避免 next round 被覆盖
-                            # _clear_pending_response_state 会清空 _response_chunks，
-                            # 下一轮 API 调用后 full_response 仅保留新文本，上一轮文本丢失。
-                            self._prev_stophook_response = self.full_response
-                            # 3. 清理 pending state 后回到 while 顶部重跑 API
-                            self._clear_pending_response_state()
-                            return True
-
-                # 真正结束：重置状态
-                self._stop_hook_active = False
-
-                # ★ 退出前 hook 队列收尾：非空则注入并续跑一轮，防止用户插话 /
-                # TeamMail / SubAgentFinished 等消息孤儿化（详见方法 docstring）。
-                # 返回 False（队列空或策略拒绝续轮）时方法内部已按 T23 以
-                # include_team_mail=False 兜底消费，TeamMail 保持 pending。
-                if self._drain_pending_hooks_before_exit(current_session_messages):
-                    self._continuation_count = getattr(self, "_continuation_count", 0) + 1
-                    if self._stop_if_over_limit(current_session_messages):
-                        return
-                    self._clear_pending_response_state()
-                    return True
-
-                if not self._is_cancelled and (
-                    getattr(self._session_events, "_quality_latest", None)
-                    or getattr(self._session_events, "_task_path", None)
-                ):
-                    from ...dependencies import capability_quality
-
-                    capability_quality.deliver(self._session_events, current_session_messages, self.full_response)
-                self._emit_with_callback(
-                    "finished_with_messages", self.finished_with_messages, current_session_messages
-                )
-                # 🔧 修复：先保存 full_response，再清理状态（_clear_pending_response_state
-                # 内部的 _sync_state_from_state 会用 state 中的旧值覆盖 self.full_response）
-                final_response = self.full_response
-                if audit := self._runtime_audit():
-                    from .runtime_audit import fingerprint
-
-                    audit.answer(fingerprint(final_response))
-                self._clear_pending_response_state()
-                self._emit_with_callback("finished_with_content", self.finished_with_content, final_response)
-                return
-
-            def execute_tools() -> bool | None:
-                nonlocal blocked_signature, blocked_replays, interject_tool_results
-                # 合成结果不能算作进展，也不能送去执行或消耗工具自身的失败额度。
-                if blocked_signature:
-                    calls = list(self._current_tool_calls.values())
-                    if interject_tool_results is None and self._compute_tool_call_signature(calls) == blocked_signature:
-                        blocked_replays += 1
-                        interject_tool_results = self._skip_tool_calls_for_interject(
-                            "重复调用未执行。请改用不同参数或其他方法；若无法继续，请说明阻碍。"
-                        )
-                    else:
-                        blocked_signature, blocked_replays = None, 0
-                # [MEM] 执行工具前
-                tool_count = len(self._current_tool_calls) if self._current_tool_calls else 0
-                self._mem_snapshot("before_tool_exec", tool_count=tool_count, msg_count=len(current_messages))
-
-                # [ThreadGuard] 工具组执行可能持续几十秒：前后各打一次活动点，
-                # 覆盖「工具内部长跑」与「执行完回归主循环」两端
-                self.mark_active()
-                tool_results = (
-                    interject_tool_results
-                    if interject_tool_results is not None
-                    else self._execute_all_tools()
-                )
-                self.mark_active()
-
-                # ★ 消费 PreToolUse 队列（独立于 PostToolUse 队列）
-                # PreToolUse 由 tool_executor 同步触发后入 pre_tool 队列，
-                # 此处消费确保出现在 tool result 之前，且不会误消费 PostToolUse。
-                self._inject_pending_pretool_messages(session_messages_target=current_session_messages)
-
-                if tool_results is None:
-                    progress.record([])
-                    if self._stop_if_over_limit(current_session_messages):
-                        return
-                    # 提前捕获 _question_pending，避免 cancel+cleanup 竞态导致丢失引用
-                    q = self._question_pending
-                    self._answer_event.clear()
-                    # [ThreadGuard] 等用户回答期间无活动是预期行为：置豁免，
-                    # 不在此打点（打了会把「人在思考」当活成），等完立即复位。
-                    _guard_exempt_prev = getattr(self, "_guard_exempt", False)
-                    self._guard_exempt = True
-                    try:
-                        while self._pending_answer is None and not self._is_cancelled:
-                            if self._lifetime_expired():
-                                self._question_pending = None
-                                self._stop_if_over_limit(current_session_messages)
-                                return
-                            if self._answer_event.wait(timeout=1.0):
-                                break
-                    finally:
-                        self._guard_exempt = _guard_exempt_prev
-
-                    if self._is_cancelled:
-                        return
-
-                    # 先构造 question_result，再传入 _build_response_message_sequence，
-                    # 避免 tool_results=None 被误判为"取消中断"场景而清空 tool_calls
-                    # ⚠️ arguments 必须保留原始 questions，否则渲染时折叠预览/展开表格都看不到参数
-                    question_questions = q.get("questions", [])
-                    question_args = {"questions": question_questions}
-                    question_result = {
-                        "role": "tool",
-                        "tool_call_id": q["tool_call_id"],
-                        "name": "question",
-                        "arguments": question_args,
-                        "content": self._pending_answer,
-                        "success": True,
-                    }
-                    # 发射 tool_result_received，让 UI 在助理卡片中渲染可折叠工具块
-                    result_obj = {"success": True, "content": self._pending_answer}
-                    self._emit_with_callback(
-                        "tool_result_received",
-                        self.tool_result_received,
-                        q["tool_call_id"],
-                        "question",
-                        question_args,
-                        result_obj,
-                    )
-                    if audit := self._runtime_audit():
-                        from . import runtime_audit
-
-                        runtime_audit.result(audit, question_result["tool_call_id"], "question", True, self._pending_answer)
-                        runtime_audit.project(audit, "ingest", [question_result], [question_result], policy="question")
-                    response_sequence = self._build_response_message_sequence([question_result])
-                    current_messages.extend(response_sequence)
-                    current_session_messages.extend(self._context_display_sequence(response_sequence, phase))
-                    self._current_session_messages = list(current_session_messages)
-                    # 更新 API 消息缓存
-                    self._append_to_api_cache(response_sequence)
-                    self._emit_with_callback(
-                        "finished_with_messages", self.finished_with_messages, current_session_messages
-                    )
-                    self._question_pending = None
-                    self._pending_answer = None
-                    self._answer_event.clear()
-                    return True
-
-                progress.record(tool_results if interject_tool_results is None else [])
-                # [MEM] 工具执行完成
-                result_count = len(tool_results) if tool_results else 0
-                tool_names = [r.get("name", "?") for r in (tool_results or [])[:3]]
-                tool_result_sizes = sum(len(str(r.get("content", ""))) for r in (tool_results or []))
-                self._mem_snapshot(
-                    "after_tool_exec",
-                    result_count=result_count,
-                    tool_names=",".join(tool_names),
-                    result_sizes=f"{tool_result_sizes // 1024}KB"
-                    if tool_result_sizes > 1024
-                    else f"{tool_result_sizes}B",
-                    msg_count=len(current_messages),
-                )
-
-                # ========== 工具结果持久化 (入口管控) ==========
-                # 借鉴 Claude Code: 单结果 > 50K 字符 / 消息级 > 200K 字符 -> 落盘
-                # 在 ToolExecutor 之后、消息拼接之前执行, 保护 Prompt Cache 前缀稳定
-                # 完全无 LLM API 调用, 失败时回退保留原结果
-                #
-                # 现经 ContextPipeline 的 ingest stage 执行：落盘逻辑已迁移为
-                # tool_offload tier（order 15，先于截断层：可回读优于有损截断）。
-                # ingest stage 允许副作用（写盘），send/ui 两个投影入口不会触发本层。
-                if tool_results and interject_tool_results is None:
-                    if evidence:
-                        evidence.observe(tool_results)
-                    if review:
-                        review.observe(tool_results)
-                selection = getattr(self._session_events, "selection", None)
-                if selection and tool_results and interject_tool_results is None:
-                    selection.observe(tool_results)
-                self._last_persist_stats = None
-                try:
-                    if tool_results:
-                        from ..context.pipeline import ContextPipeline
-
-                        def _stats_chars(results: list) -> int:
-                            # P3：统计只取长度。content 为 str 时直接 len（此前
-                            # str(dict/list) 会把数百 KB～MB 级工具结果完整序列化，
-                            # before/after 各一次 = 每轮两次纯浪费的全量拷贝）；
-                            # 非 str 情形罕见，用 str() 长度兜底，观测语义不变。
-                            _total = 0
-                            for _r in results:
-                                _c = _r.get("content", "") if isinstance(_r, dict) else ""
-                                if isinstance(_c, str):
-                                    _total += len(_c)
-                                elif _c:
-                                    _total += len(str(_c))
-                            return _total
-
-                        original_results = tool_results
-                        _before_chars = _stats_chars(tool_results)
-                        tool_results = ContextPipeline().ingest_tool_results(
-                            tool_results, self.llm_config or {}, session_id=self.session_id or ""
-                        )
-                        if audit := self._runtime_audit():
-                            from . import runtime_audit
-
-                            for row in original_results:
-                                if not isinstance(row, dict):
-                                    continue
-                                runtime_audit.result(
-                                    audit, row.get("tool_call_id", ""), row.get("name", ""), row.get("success", True),
-                                    row.get("content", ""), row.get("raw_content"), row.get("artifacts"),
-                                )
-                            runtime_audit.project(audit, "ingest", original_results, tool_results, policy="context.ingest")
-                        _after_chars = _stats_chars(tool_results)
-                        if _after_chars < _before_chars:
-                            self._last_persist_stats = {
-                                "persisted_count": sum(
-                                    1 for r in tool_results if "<persisted-output>" in str(r.get("content", ""))
-                                ),
-                                "saved_chars": _before_chars - _after_chars,
-                            }
-                except Exception as e:
-                    logger.exception(f"[Persist] ingest 失败, 保留原结果: {e}")
-
-                response_sequence = self._build_response_message_sequence(tool_results)
-                if strategy := self.__dict__.get("_runtime_strategy"):
-                    parallel = not self._read_batch and interject_tool_results is None
-                    strategy.record_response(response_sequence, self._current_tool_calls if parallel else None)
-                # 🔧 修复：消息序列构建完成后立即释放 _response_chunks
-                # 流式文本 chunk 已全部合并到 response_sequence 和 full_response 中，
-                # _response_chunks deque 不再需要，提前释放避免在整个工具执行期间
-                # （_execute_all_tools 可能耗时较长）持有几十 MB 的文本 chunk。
-                self._response_chunks.clear()
-                # [T28 L4] 与上方 clear 对齐（chunks 已合入 response_sequence）
-                self._chunks_total_len = 0
-                current_messages.extend(response_sequence)
-                current_session_messages.extend(self._context_display_sequence(response_sequence, phase))
-                self._current_session_messages = list(current_session_messages)
-                # 工具结果先显示，精简记录落在它之后、下一次模型回复之前。
-                if self._last_persist_stats:
-                    self._publish_context_activity({"kind": "tools", "chars": self._last_persist_stats["saved_chars"]})
-
-                # ====== PostAssistantMessage hook：assistant 响应后触发 ======
-                # 从 response_sequence 提取完整 assistant 文本作为上下文
-                _asst_text = ""
-                for _m in response_sequence:
-                    if _m.get("role") == "assistant" and _m.get("content"):
-                        _c = _m["content"]
-                        if isinstance(_c, list):
-                            # content blocks: 提取所有 text 块
-                            texts = [b.get("text", "") for b in _c if isinstance(b, dict) and b.get("type") == "text"]
-                            _asst_text = "\n".join(texts)
-                        else:
-                            _asst_text = str(_c)
-                        break
-                self._trigger_worker_hook(
-                    "PostAssistantMessage",
-                    current_messages,
-                    current_session_messages,
-                    extra_context={"assistant_response": _asst_text},
-                )
-
-                # ====== 工具要求本轮立即收尾（交接写完即换会话）======
-                # 对齐轮数上限分支的四行式信号序列自然结束本轮（不走 cancel 路径，
-                # 动作队列的 new 才能通过 worker 已停的检查）。工具结果已并入
-                # current_session_messages，落库与渲染都不受影响。
-                # 有意不触发 Stop hook：hook 注入消息会再续命一轮，与「写完即切走」相反。
-                if getattr(self, "_end_turn_requested", False):
-                    logger.info("[Handoff] 工具要求本轮收尾（交接已登记），不再发起下一轮 API 调用")
-                    self._emit_with_callback(
-                        "finished_with_messages", self.finished_with_messages, current_session_messages
-                    )
-                    final_response = self.full_response
-                    if audit := self._runtime_audit():
-                        from .runtime_audit import fingerprint
-
-                        audit.answer(fingerprint(final_response))
-                    self._clear_pending_response_state()
-                    self._emit_with_callback("finished_with_content", self.finished_with_content, final_response)
-                    return
-
-                # 已给过一次明确的拦截反馈，仍原样重放才结束。先持久化每个调用的配对结果。
-                if blocked_replays >= 2:
-                    self._fail_limit(current_session_messages, "loop_stalled", "已连续拦截两次相同调用，请换方案后继续")
-                    return
-
-                # 工具结果已配对并保留。失败走错误终态，不放行待切换的会话动作。
-                if interject_tool_results is None and (reason := progress.failure_limit(tool_results)):
-                    self._fail_limit(current_session_messages, "tool_retry_exhausted", reason)
-                    return
-
-                # ========== 视觉模型注入：截图/read图片 → base64 图片 ==========
-                vision_injected = self._try_inject_vision_content(
-                    tool_results,
-                    current_messages,
-                    session_messages=current_session_messages,
-                )
-                # =====================================================
-
-                # [MEM] 消息构建后
-                self._mem_snapshot(
-                    "after_build_msg",
-                    msg_count=len(current_messages),
-                    session_count=len(current_session_messages),
-                    api_cache=len(self._api_messages_cache) if self._api_messages_cache else 0,
-                )
-
-                # 更新 API 消息缓存
-                # 注意：如果 _try_inject_vision_content 已重建完整缓存，跳过追加避免重复
-                if not vision_injected:
-                    self._append_to_api_cache(response_sequence)
-                    if (
-                        tool_results
-                        and interject_tool_results is None
-                        and not self._stop_hook_active
-                        and not events.steering
-                        and events.allowed_tools is None
-                        and not self._has_pending_interject()
-                        and current_messages[-1].get("role") == "tool"
-                    ):
-                        from ...dependencies import capability_delivery
-                        from ...session_events import context_messages, fixed_feedback
-
-                        if note := capability_delivery.tool_feedback(tool_results, self._read_batch):
-                            # 仅追加在整批结果之后，不改变工具签名、会话历史、审批或插件回调。
-                            successful = self._read_batch and all(r.get("success") is True for r in tool_results)
-                            hints = (fixed_feedback if successful else context_messages)("tool-feedback", note)
-                            for hint in hints:
-                                hint["_turn_steering"] = True
-                            current_messages.extend(hints)
-                            self._append_to_api_cache(hints)
-                self._emit_with_callback(
-                    "finished_with_messages", self.finished_with_messages, current_session_messages
-                )
-
-                # ========== 迭代结束：内存快照 ==========
-                self._mem_diag_iter_count += 1
-                self._mem_snapshot(
-                    "end_iter",
-                    msg_count=len(current_messages),
-                    session_count=len(current_session_messages),
-                    api_cache=len(self._api_messages_cache) if self._api_messages_cache else 0,
-                )
-                # 每 3 轮触发一次 GC，帮助回收循环引用
-                # 🔧 修复：仅在 MEM_DIAG 启用时才执行 gc.collect()，避免 stop-the-world GC 阻塞 UI
-                if self._mem_diag_enabled and self._mem_diag_iter_count % 3 == 0:
-                    before_gc = len(gc.get_objects())
-                    gc.collect()
-                    after_gc = len(gc.get_objects())
-                    freed = before_gc - after_gc
-                    if freed > 1000:
-                        logger.debug(f"[MEM] GC后释放 {freed} 个对象")
-                return True
-
-            self._drive_agent_runtime(
-                AgentTurn(
-                    self.session_id, infer, execute_tools, finish, lambda: self._is_cancelled,
-                    temporary=getattr(self, "runtime_temporary", True),
-                    turn_id=next((str(m["_turn_id"]) for m in reversed(current_session_messages)
-                                  if m.get("role") == "user" and m.get("_turn_id")), ""),
-                )
-            )
-            if not self._is_cancelled and self._session_events.allowed_tools is None:
-                try:
-                    remember_feedback(self, current_messages)
-                except Exception as exc:
-                    logger.debug(f"[PromptCache] 跳过本轮工具反馈记录: {type(exc).__name__}")
-
-        except Exception as e:
-            logger.exception("请求失败!")
-            # 🔧 异常时保存已生成的部分消息到会话
-            try:
-                # ====== Stop hook：异常退出前触发 ======
-                # 异常路径：消费 block_reason 但不强制续命（与 cancel 路径一致）
-                # 理由：API 已异常，继续调用大概率再次失败，无意义
-                _cur_msgs = current_messages if "current_messages" in locals() else self.messages
-                _cur_session = (
-                    current_session_messages if "current_session_messages" in locals() else list(self.session_messages)
-                )
-                self._trigger_worker_hook(
-                    "Stop",
-                    _cur_msgs,
-                    _cur_session,
-                    extra_context={
-                        "stop_hook_active": self._stop_hook_active,
-                        "last_assistant_message": self.full_response,
-                        "reason": "error",
-                    },
-                )
-                # 异常路径：重置状态，不强制续命
-                self._stop_hook_active = False
-
-                # 🛡️ 兜底恢复协议错误重试的备份内容（如果 _make_api_call 的 raise 前恢复未生效）
-                # 确保 _build_response_message_sequence 能使用已接收的流式内容构建 partial 消息
-                self._restore_partial_content_backup()
-
-                partial_sequence = self._build_response_message_sequence()
-                if partial_sequence:
-                    current_session_messages.extend(partial_sequence)
-                self._current_session_messages = list(current_session_messages)
-                # 只发射 finished_with_messages（保存消息到会话），不发射 finished_with_content
-                # （避免 UI 将其视为正常完成）
-                self._emit_with_callback(
-                    "finished_with_messages", self.finished_with_messages, current_session_messages
-                )
-            except Exception as save_err:
-                logger.warning(f"[ChatWorker] Failed to save partial messages on error: {save_err}")
-            self._handle_error(e)
-        finally:
-            # HTTP 客户端在本线程关闭（放最前：后面步骤若抛异常，finally 中断
-            # 就再没有机会把连接池交给本线程释放，只能等主线程 gc 析构）
-            self._session_events.emit("abort", reason="interrupted" if self._is_cancelled else "replaced")
-            self._close_http_client()
-            self._finish_turn_snapshot()
-            # 工具执行完成后，清理 round 缓存（为下一轮 API 调用做准备）
-            self._permission_cache.clear_round()
-            # 🛡️ 取消退出兜底：主循环 `while not self._is_cancelled` 直接退出时
-            # 不经过循环内的 _cancel_with_stop_hook → hook 队列里的插话残留，
-            # 被下一个 worker 当新插话消费（2026-10-29 已撤回插话复活 + 双卡片）
-            if self._is_cancelled:
-                self._reclaim_pending_interjects_on_exit()
-            # 注入落点只在本轮有效：清空防跨轮悬挂已失效的列表对象
-            self._live_messages = None
-            self._live_session_messages = None
-
-    def _finish_turn_snapshot(self):
-        snapshot = self.__dict__.get("_turn_snapshot")
-        if snapshot:
-            self._turn_snapshot = None
-            store, before = snapshot
-            try:
-                store.finish(before, self.session_id)
-            except Exception as exc:
-                logger.warning(f"回合快照保存失败：{exc}")
 
     def _attach_model_meta(self, msg):
         """给 assistant 消息补全模型元数据（model_name / config_id / provider_name）。"""
@@ -4362,6 +2997,105 @@ class OpenAIChatWorker(dispatch.Worker):
         self._emit_with_callback("compaction_status_changed", self.compaction_status_changed, dict(normalized))
 
     # ========== 视觉模型图片注入 ==========
+
+    @staticmethod
+    def _result_has_image(content, raw_content=None, image_data=None) -> bool:
+        """工具结果本次是否实际产出图像（协议 B image_data / 协议 A 图片路径 dict）。
+
+        read 声明 provides_image 但读普通文件时无图像载荷，不能只按工具名判定，
+        否则 read 文本结果也会被追加视觉提示。
+        """
+        if tools_results.as_image_list(image_data):
+            return True
+        for c in (content, raw_content):
+            if isinstance(c, dict) and (c.get("absolute_path") or c.get("path")):
+                return True
+        return False
+
+    def _build_result_dict(self, tool_call_id, tool_name, arguments, result_content, success, round_id, result_obj):
+        """构建标准的结果字典
+
+        content: 字符串形式（兼容下游 consumers）
+        raw_content: ToolResult.content 原始值（dict/list 等），
+                     供 _try_inject_vision_content 等需要结构化数据的场景使用
+        """
+        raw_content = getattr(result_obj, "content", None) if result_obj else None
+
+        # ---- 根据模型能力为视觉工具结果追加提示 ----
+        # 目的：防止 LLM 反复截图/读图。程序侧知道模型是否支持视觉，而 LLM 不知道。
+        # - 视觉模型：告知图片已自动以图片形式注入上下文，无需重复截图
+        # - 非视觉模型：告知本模型无法看到图像内容，只能获得文件路径
+        # T11-2：工具集合由 registry 声明驱动（metadata["provides_image"]）
+        try:
+            from ...dependencies import tools_registry
+
+            _provides_image = tools_registry().provides_image_tools()
+        except Exception:
+            # T4d：registry 异常时保守回退，保持旧工具名兜底
+            _provides_image = frozenset({"screenshot", "read"})
+        _has_b = bool(tools_results.as_image_list(getattr(result_obj, "image_data", None) if result_obj else None))
+        _has_a = tool_name in _provides_image and self._result_has_image(
+            getattr(result_obj, "content", None) if result_obj else None,
+        )
+        if success and (_has_b or _has_a):
+            try:
+                from ..modelmeta.model_capabilities import resolve_model_capabilities
+
+                # effective：声明_支持图像非空时以声明为准（P1-9 批 d）
+                _caps = resolve_model_capabilities(self.llm_config)
+                if _caps.get("supports_vision"):
+                    result_content = str(result_content) + (
+                        "\n\n[Vision Notice] 截图已自动以图片形式注入你的视觉上下文，"
+                        "你现在已经能看到屏幕内容了，不需要再次截图。"
+                    )
+                else:
+                    result_content = str(result_content) + (
+                        "\n\n[Notice] 本模型不支持视觉识别，你无法从截图中看到图像内容，只能获得文件路径。"
+                    )
+            except Exception:
+                pass  # 降级：不加额外提示
+
+        result = {
+            "role": "tool",
+            "tool_call_id": tool_call_id,
+            "name": tool_name,
+            "arguments": arguments or {},
+            "content": result_content,
+            "success": success,
+            "round_id": round_id,
+            # 毫秒级时间戳（工具结果返回时刻）—— 与 ts_ms(assistant/user/hook)
+            # 配套，供轨迹面板排序与计算间隔。
+            "ts_ms": int(time.time() * 1000),
+            # 分阶段耗时 {perm, exec, other, total}（毫秒）。perm 含权限弹窗里
+            # 用户点确认的等待 —— 这段原本完全不可见。消费方：agent_trace 插件。
+            "trace_phases": self._take_tool_phases(tool_call_id),
+            "ptc_trace": (
+                dict(result_obj.data)
+                if tool_name == "programmatic" and result_obj and isinstance(getattr(result_obj, "data", None), dict)
+                else None
+            ),
+            "diff": getattr(result_obj, "diff", None) if result_obj else None,
+            "anchors": getattr(result_obj, "anchors", None) if result_obj else None,
+            "echarts": getattr(result_obj, "echarts", None) if result_obj else None,
+            "image_data": getattr(result_obj, "image_data", None) if result_obj else None,
+            # LSP 诊断文本：to_api_message 会拼接到 content 末尾供 LLM 当前轮次查看，
+            # normalize_message 不保留此字段，session 历史消息不含诊断文本
+            "lsp_diagnostic": getattr(result_obj, "lsp_diagnostic", None) if result_obj else None,
+        }
+        artifacts = (
+            result_obj.get("artifacts") if isinstance(result_obj, dict) else getattr(result_obj, "artifacts", None)
+        )
+        if artifacts:
+            # 成果条目随 tool 消息一起落库：重开会话时卡片成果栏据此重建
+            # （旧行为只在内存里挂栏，切会话/重启后成果不可追溯）
+            from ..conversation.message_content import normalize_artifact_items
+
+            clean_artifacts = normalize_artifact_items(artifacts)
+            if clean_artifacts:
+                result["artifacts"] = clean_artifacts
+        if isinstance(raw_content,(dict,list)):
+            result["raw_content"] = raw_content
+        return result
 
     def _try_inject_vision_content(
         self, tool_results, current_messages, session_messages: Optional[List[Dict]] = None
@@ -4814,7 +3548,7 @@ class OpenAIChatWorker(dispatch.Worker):
         try:
             headers = resolve_extra_headers(self.llm_config or {}, self.session_id)
         except Exception as e:
-            logger.debug(f"[ChatWorker] 能力头解析失败: {e}")
+            logger.debug(f"[ModelExchange] 能力头解析失败: {e}")
             return None
         return headers or None
 
@@ -4852,7 +3586,7 @@ class OpenAIChatWorker(dispatch.Worker):
 
             extensions_components.persistent_loader("model_adapters").scan_roots()
         except Exception as e:
-            logger.warning(f"[ChatWorker] 冷启动 ModelAdapter 加载失败: {e}")
+            logger.warning(f"[ModelExchange] 冷启动 ModelAdapter 加载失败: {e}")
             return None
         return registry.resolve(self.llm_config or {})
 
@@ -4877,55 +3611,6 @@ class OpenAIChatWorker(dispatch.Worker):
             self._loop_policy_obj = policy if policy is not None else registry.get_active()
         return self._loop_policy_obj
 
-    def _hook_policy_obj_resolve(self):
-        """当前激活的 hook 触发策略对象（按 _hook_policy_id / _hook_policy 枚举解析）
-
-        优先级：_hook_policy_id 显式 id > _hook_policy 枚举回落（ALL→"all" /
-        TOOL_EVENTS_ONLY→"tool_only" / NONE→"none"）。Registry 未加载时回退到
-        内置 AllHookPolicy（保持主对话 UI 行为零变化）。
-        """
-        if self._hook_policy_obj is not None:
-            return self._hook_policy_obj
-        try:
-            from ...registries.hook_policy_registry import HookPolicyRegistry
-            from ...contracts.hook_policy import (
-                SCOPE_MAIN,
-                HookDecision,
-                HookEvent,
-            )
-
-            registry = HookPolicyRegistry.get_instance()
-            policy_id = self._hook_policy_id
-            if policy_id is None:
-                # 未指定 id：尊重当前主域激活（向后兼容用户切换策略）
-                self._hook_policy_obj = registry.get_active(SCOPE_MAIN)
-                return self._hook_policy_obj
-            # 指定 id（如团队成员窗口 "team_member"）：按 id 直接定位策略对象，
-            # 不调用 set_active —— 避免污染其他 scope（main）的激活状态。
-            item = registry.policies().get(policy_id)
-            self._hook_policy_obj = item if item is not None else registry.get_active(SCOPE_MAIN)
-        except Exception as exc:
-            logger.warning(f"[HookPolicy] resolve 异常，回退 AllHookPolicy: {exc!r}")
-            from ...contracts.hook_policy import HookDecision, HookEvent
-
-            class _FallbackAll:
-                id = "all"
-                scope = "main"
-
-                def should_trigger(self, event: HookEvent) -> HookDecision:
-                    return HookDecision.TRIGGER
-
-            self._hook_policy_obj = _FallbackAll()
-        return self._hook_policy_obj
-
-    def _should_run_hook(self, event) -> bool:
-        """按 _hook_policy_obj 判定给定事件是否触发"""
-        try:
-            policy = self._hook_policy_obj_resolve()
-            return policy.should_trigger(event).value == "trigger"
-        except Exception:
-            return True  # 异常保守放行
-
     def _check_loop_round_limit(self) -> bool:
         """轮数上限检查（返回 True=超限应结束）。默认策略 None=不限，零行为变化。
 
@@ -4945,8 +3630,6 @@ class OpenAIChatWorker(dispatch.Worker):
     def _fail_limit(self, messages: list, code: str, reason: str) -> None:
         """保留已完成的工具结果，错误终态同时驱动引擎收尾与 CLI 非零退出。"""
         self._defer_unread_mail()
-        if turn := getattr(self, "_agent_turn", None):
-            turn.failure = code
         logger.warning(f"[WorkerLimit] {code} {reason}")
         self._emit_with_callback("finished_with_messages", self.finished_with_messages, messages)
         self._clear_pending_response_state()
@@ -5625,7 +4308,7 @@ class OpenAIChatWorker(dispatch.Worker):
                         if self._is_cancelled or self._lifetime_expired():
                             logger.info("[API] 重试等待已终止")
                             # 🛡️ 恢复备份：协议错误重试清空了 _response_content_blocks，
-                            # 取消路径后续会通过 _cancel_with_stop_hook 调用
+                            # 取消路径后续会通过 RuntimeConnection._close 调用
                             # _build_response_message_sequence 构建 partial 消息，
                             # 必须在此恢复备份让内容能被保存到会话。
                             self._restore_partial_content_backup()
@@ -5728,1114 +4411,12 @@ class OpenAIChatWorker(dispatch.Worker):
         sig = google.get("thought_signature")
         return sig if sig else None
 
-    # ========== 并行工具执行 ==========
-    # 用户交互类工具的串行化锁：确保同一时间只有一个工具等待用户响应（权限审批、提问）
-    # 取消哨兵：与普通 None 返回值区分
-    _TOOL_CANCELLED = object()
-
-    def _execute_all_tools(self):
-        """
-        调度工具执行：根据调用情况选择串行或并行路径。
-
-        - 如果所有工具都是非交互式的（无 question 工具），⏩ 并行执行
-        - 如果包含 question 工具，需要用户交互，回退到串行执行
-        """
-        if not self._current_tool_calls or not self.tool_executor:
-            return []
-
-        # 重置工具执行取消标志，开始新的执行周期
-        self._tool_execution_cancelled = False
-
-        tool_calls = list(self._current_tool_calls.values())
-
-        # 快速取消检查
-        if self._is_cancelled or self._tool_execution_cancelled:
-            for tc in tool_calls:
-                self._emit_cancelled_tool_result(tc)
-            return []
-
-        # 检查是否有交互式工具（需要用户交互，不能并行）
-        # T11-3a：registry.is_interactive() 驱动（插件注册 metadata["interactive"] 声明，
-        # 如 question），主程序不写死工具名
-        from ...dependencies import tools_registry
-
-        registry = tools_registry()
-        approved_calls = []
-        denied = []
-        review = getattr(getattr(self, "_session_events", None), "review", None)
-        resuming = review and review.resume and not self._stop_hook_active
-        readback = getattr(review, "readback", False) and not self._stop_hook_active
-        for call in tool_calls:
-            resolved = registry.resolve_forwarded_call(call)
-            strategy = self.__dict__.get("_runtime_strategy")
-            if strategy and strategy.active and strategy.audit.corrected:
-                fn = resolved["function"]
-                params = fn.get("arguments", {})
-                if isinstance(params, str):
-                    try:
-                        params = json.loads(params)
-                    except ValueError:
-                        params = None
-                if not isinstance(params, dict) or not strategy.correction_allowed(
-                    fn["name"], params, registry.get(fn["name"])
-                ):
-                    return self._skip_tool_calls_for_interject("验收阶段只允许补齐未执行的目标，已跳过额外操作。")
-            if resolved is not call or resuming or readback:
-                from ...dependencies import tool_loading
-                from ...dependencies import tool_names as _tool_names_service
-
-                target = _tool_names_service.ToolNameMapper.to_native(resolved["function"]["name"])
-                # 单项回读不能沿用历史写入授权。展开中转后、任何实际派发前检查整批。
-                if readback:
-                    entry = registry.get(target)
-                    if not entry or entry.danger != "safe" or entry.metadata.get("nested_tools"):
-                        return self._skip_tool_calls_for_interject("本轮只读，已跳过额外操作。请按当前要求核对已有结果。")
-                # 限定补步目标后，仍走原有的角色、可见性检查和审批。
-                if resuming and (len(tool_calls) != 1 or not review.allow_resume(target, registry)):
-                    return self._skip_tool_calls_for_interject("补步仅允许查询定义或按顺序调用尚未执行的目标。")
-                sid = getattr(self, "session_id", "")
-                blocked = self.tool_executor._denied_tools_for_call(None, sid)
-                if not tool_loading.can_discover(target, sid, blocked):
-                    denied.append({
-                        "role": "tool", "tool_call_id": call["id"], "name": target, "success": False,
-                        "content": "当前角色或助手档位不允许调用该工具。", "round_id": f"round_{id(call)}",
-                    })
-                    continue
-            if resolved is not call:
-                fn = call["function"]
-                args = fn["arguments"]
-                if isinstance(args, str):
-                    args = json.loads(args)
-                if not self._check_permission(fn["name"], args, call["id"], f"round_{id(call)}", denied):
-                    return None
-                if denied and denied[-1].get("tool_call_id") == call["id"]:
-                    continue
-            approved_calls.append(resolved)
-        if not approved_calls:
-            return denied
-        order = {call["id"]: i for i, call in enumerate(tool_calls)} if denied else {}
-        tool_calls = approved_calls
-        names = [tc["function"]["name"] for tc in tool_calls]
-        try:
-            # 单个普通工具没有并发收益，直接走串行路径，避免线程池提交、
-            # Future 等待和跨线程信号调度。多个独立工具仍走并行路径。
-            serial = len(tool_calls) == 1 or any(
-                registry.is_interactive(name)
-                or (
-                    (reg := registry.get(name)) is not None
-                    and (reg.metadata.get("nested_tools") or (count > 1 and reg.metadata.get("ordered_calls")))
-                )
-                for name, count in Counter(names).items()
-            )
-        except Exception:
-            serial = len(tool_calls) == 1 or "question" in names
-        results = self._execute_tools_sequential(tool_calls) if serial else self._execute_tools_parallel(tool_calls)
-        if not denied or results is None:
-            return results
-        # 中转被拒和已执行的结果交错时，仍与模型原始请求逐项对齐。
-        return sorted(denied + results, key=lambda row: order[row["tool_call_id"]])
-
-    def _skip_tool_calls_for_interject(self, reason="用户插话，已跳过本次工具调用") -> List[Dict]:
-        """为插话到达后尚未执行的工具调用生成配对结果，保证 API 轨迹合法。"""
-        results = []
-        for tool_call in (self._current_tool_calls or {}).values():
-            tool_call_id = tool_call.get("id")
-            function = tool_call.get("function") or {}
-            tool_name = function.get("name") or "tool"
-            raw_arguments = function.get("arguments", "{}")
-            try:
-                arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
-            except (json.JSONDecodeError, TypeError):
-                arguments = {}
-            if not tool_call_id:
-                continue
-            round_id = f"round_{id(tool_call)}"
-            result_obj = type("ToolResult", (), {"success": False, "content": reason, "error": reason})()
-            self._emit_with_callback(
-                "tool_result_received",
-                self.tool_result_received,
-                tool_call_id,
-                tool_name,
-                arguments if isinstance(arguments, dict) else {},
-                result_obj,
-            )
-            results.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call_id,
-                    "name": tool_name,
-                    "arguments": arguments if isinstance(arguments, dict) else {},
-                    "content": reason,
-                    "success": False,
-                    "round_id": round_id,
-                    "ts_ms": int(time.time() * 1000),
-                }
-            )
-        return results
-
-    def _emit_cancelled_tool_result(self, tc):
-        """发射单个工具被取消的结果信号"""
-        tool_name = tc["function"]["name"]
-        tool_call_id = tc["id"]
-        try:
-            args = json.loads(tc["function"]["arguments"])
-        except Exception:
-            args = {}
-        self._emit_with_callback(
-            "tool_result_received",
-            self.tool_result_received,
-            tool_call_id,
-            tool_name,
-            args,
-            type("ToolResult", (), {"success": False, "content": None, "error": "用户中止"})(),
-        )
-
-    def _execute_tools_sequential(self, tool_calls):
-        """
-        串行执行工具调用（保留原有逻辑，用于包含 question 的场景）
-
-        当工具列表中有 question 工具时使用此路径，
-        因为 question 需要阻塞等待用户输入。
-        """
-        results = []
-        for tc in tool_calls:
-            if self._is_cancelled or self._tool_execution_cancelled:
-                self._emit_cancelled_tool_result(tc)
-                return []
-
-            tool_name = tc["function"]["name"]
-            tool_call_id = tc["id"]
-            round_id = f"round_{id(tc)}"
-            arguments, result = self._prepare_tool_arguments(tc, round_id)
-            if result is not None:
-                results.append(result)
-                continue
-
-            # ====== 发射 tool_call_started ======
-            self._emit_tool_started(tool_call_id, tool_name, arguments, round_id)
-
-            # ====== 权限检查（统一检查所有工具，包括 question）======
-            should_continue = self._check_permission(tool_name, arguments, tool_call_id, round_id, results)
-            self._mark_tool_phase(tool_call_id, "perm")
-            if not should_continue:
-                return None  # 取消
-            if results and results[-1] and results[-1].get("tool_call_id") == tool_call_id:
-                continue  # 权限拒绝，跳过执行
-
-            # ====== 处理 question 工具 ======
-            if tool_name == "question":
-                return self._handle_question_tool(tool_call_id, arguments)
-
-            # ====== 执行工具 ======
-            result_obj, result_content, success = self._execute_tool(tool_name, arguments, tool_call_id)
-            self._mark_tool_phase(tool_call_id, "exec")
-            if result_obj is self._TOOL_CANCELLED:
-                return None
-
-            # ====== 发射结果 ======
-            self._emit_with_callback(
-                "tool_result_received", self.tool_result_received, tool_call_id, tool_name, arguments, result_obj
-            )
-            results.append(
-                self._build_result_dict(
-                    tool_call_id, tool_name, arguments, result_content, success, round_id, result_obj
-                )
-            )
-
-        return results
-
-    def _execute_tools_parallel(self, tool_calls):
-        """
-        ⏩ 并行执行所有工具调用（使用线程池）
-
-        分两阶段：
-        1. 预处理：JSON 解析 + 参数校验（串行执行，快速失败）
-        2. 执行：将有效工具提交到 ThreadPoolExecutor 并行执行
-        """
-        # ====== Phase 1: 预处理（串行） ======
-        tasks = []  # [(index, tool_name, call_id, args, round_id), ...]
-        # 原始下标就是结果槽位，参数错误、拒绝及乱序完成的任务使用同一顺序。
-        slots = [None] * len(tool_calls)
-
-        for idx, tc in enumerate(tool_calls):
-            if self._is_cancelled or self._tool_execution_cancelled:
-                self._emit_cancelled_tool_result(tc)
-                return [row for row in slots if row is not None]
-
-            tool_name = tc["function"]["name"]
-            tool_call_id = tc["id"]
-            round_id = f"round_{id(tc)}"
-            arguments, result = self._prepare_tool_arguments(tc, round_id)
-            if result is not None:
-                slots[idx] = result
-                continue
-
-            tasks.append((idx, tool_name, tool_call_id, arguments, round_id))
-
-        if not tasks:
-            return slots
-
-        # ====== Phase 2: 并行执行 ======
-        # 使用模块级共享线程池 —— 避免每次调用都创建/销毁 ThreadPoolExecutor 的开销
-        # 共享池 max_workers=8（上限），lazy 创建线程，空闲时不消耗 OS 线程资源
-        executor = _SHARED_TOOL_POOL
-
-        from contextvars import copy_context
-
-        future_map = {}
-        for idx, tool_name, tool_call_id, arguments, round_id in tasks:
-            future = executor.submit(
-                copy_context().run, self._execute_one_tool_parallel,
-                tool_name,
-                tool_call_id,
-                arguments,
-                round_id,
-                idx,
-            )
-            future_map[future] = idx
-
-        # 🛡️ 支持取消：用 wait() 循环替代 as_completed()，每 0.5s 检测取消标志
-        # 避免 as_completed() 在工具线程完成前无限阻塞，导致 cancel() 无法生效
-        pending = set(future_map.keys())
-        while pending:
-            if self._is_cancelled or self._tool_execution_cancelled:
-                for f in pending:
-                    f.cancel()  # 取消尚未启动的任务
-                break
-            done, pending = concurrent.futures.wait(
-                pending,
-                timeout=0.5,
-                return_when=concurrent.futures.FIRST_COMPLETED,
-            )
-            for future in done:
-                original_idx = future_map[future]
-                try:
-                    slots[original_idx] = future.result()
-                except concurrent.futures.CancelledError:
-                    pass  # 被取消的任务，忽略
-                except Exception as e:
-                    logger.error(f"[ToolCall] 并行工具执行异常: {e}")
-                    tc = tool_calls[original_idx]
-                    slots[original_idx] = {
-                        "role": "tool",
-                        "tool_call_id": tc["id"],
-                        "name": tc["function"]["name"],
-                        "success": False,
-                        "content": "工具执行状态未知，请核对实际结果，勿直接重复操作。",
-                        "round_id": f"round_{id(tc)}",
-                    }
-
-        return [row for row in slots if row is not None]
-
-    def _prepare_tool_arguments(self, tc, round_id):
-        """串行、并行共用。非对象和无法完整解析的调用也必须按原 ID 返回失败。"""
-        fn = tc["function"]
-        tool_name, tool_call_id = fn["name"], tc["id"]
-        raw = arguments = fn["arguments"]
-        reason = "参数必须是 JSON 对象"
-        if isinstance(raw, str):
-            try:
-                arguments = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                arguments = tool_call_parser.smart_parse_arguments(raw, tool_name)
-                if arguments is not None:
-                    # 历史序列化只接受标准 JSON，保留实际执行参数，避免下一轮看到空对象。
-                    fn["arguments"] = json.dumps(arguments).decode()
-                reason = f"{exc}。请重新提交完整参数"
-        if not isinstance(arguments, dict):
-            preview = raw if isinstance(raw, str) else type(raw).__name__
-            return None, self._build_json_parse_error(tool_name, preview, tool_call_id, round_id, reason)
-        return arguments, self._check_required_args(tool_name, arguments, tool_call_id, round_id)
-
-    def _build_json_parse_error(self, tool_name, raw_args, tool_call_id, round_id, error_msg):
-        """构建 JSON 解析失败的错误结果并发射信号"""
-        logger.warning(f"[ToolCall] 参数解析失败，tool={tool_name}, error={error_msg}")
-        preview_args = {"_raw_args": raw_args[:500], "_status": "parse_failed"}
-        self._emit_tool_started(tool_call_id, tool_name, preview_args, round_id)
-        from ...dependencies import usage_hint
-
-        message = f"[参数错误] {tool_name} 未执行。{error_msg}"
-        hint = usage_hint.build_usage_hint(tool_name)
-        if hint:
-            message = f"{message}\n\n{hint}"
-        error_result = {
-            "success": False,
-            "content": None,
-            "error": message,
-        }
-        self._emit_with_callback(
-            "tool_result_received", self.tool_result_received, tool_call_id, tool_name, preview_args, error_result
-        )
-        return {
-            "role": "tool",
-            "tool_call_id": tool_call_id,
-            "name": tool_name,
-            "arguments": {"_raw_args": raw_args[:500]},
-            "trace_phases": self._take_tool_phases(tool_call_id),
-            "content": error_result["error"],
-            "success": False,
-            "round_id": round_id,
-        }
-
-    def _check_required_args(self, tool_name, arguments, tool_call_id, round_id):
-        """检查必需参数，缺失则返回错误结果，否则返回 None"""
-        required_for_call: Callable[[str, dict], list] | None = getattr(self.tool_executor, "required_for_call", None)
-        required_args = (
-            required_for_call(tool_name, arguments) if callable(required_for_call)
-            else self.tool_executor._get_required_args(tool_name) or []
-        )
-        missing_args = [p for p in required_args if p not in arguments]
-        if missing_args:
-            logger.warning(f"[ToolCall] ⚠️ 缺少必需参数: tool={tool_name}, missing={missing_args}")
-            from ...dependencies import usage_hint
-
-            hint = usage_hint.build_usage_hint(tool_name, missing_args)
-            content = f"Error: Missing required arguments: {missing_args}"
-            if hint:
-                content = f"{content}\n\n{hint}"
-            error_result = {
-                "success": False,
-                "content": None,
-                "error": content,
-            }
-            self._emit_tool_started(tool_call_id, tool_name, arguments, round_id)
-            self._emit_with_callback(
-                "tool_result_received", self.tool_result_received, tool_call_id, tool_name, arguments, error_result
-            )
-            return {
-                "role": "tool",
-                "tool_call_id": tool_call_id,
-                "name": tool_name,
-                "arguments": arguments,
-                "trace_phases": self._take_tool_phases(tool_call_id),
-                "success": False,
-                "content": content,
-                "round_id": round_id,
-            }
-        return None
-
-    def _emit_tool_started(self, tool_call_id, tool_name, arguments, round_id):
-        """发射 tool_call_started 信号
-
-        ⚠️ 这是顺序 / 并行两条执行路径的公共起点，分阶段计时的 t0 打在这里。
-        """
-        self._mark_tool_start(tool_call_id)
-        if self.tool_start_callback:
-            self.tool_start_callback(tool_call_id, tool_name, arguments, round_id)
-        else:
-            self._emit_with_callback(
-                "tool_call_started", self.tool_call_started, tool_call_id, tool_name, arguments, round_id
-            )
-
-    def _handle_question_tool(self, tool_call_id, arguments):
-        """处理 question 工具调用（阻塞等待用户回答）"""
-        if audit := self._runtime_audit():
-            from .runtime_audit import scope
-
-            audit.consume(tool_call_id, "question", scope(self, arguments, "question"))
-        questions = arguments.get("questions", [])
-        if not questions and "question" in arguments:
-            questions = [
-                {
-                    "question": arguments["question"],
-                    "options": arguments.get("options", []),
-                    "multiple": arguments.get("multiple", False),
-                }
-            ]
-        # 规范化选项格式
-        for q in questions:
-            opts = q.get("options", [])
-            normalized = []
-            for opt in opts:
-                if isinstance(opt, str):
-                    normalized.append({"label": opt, "description": ""})
-                elif isinstance(opt, dict):
-                    desc = opt.get("description", "")
-                    label = opt.get("label")
-                    if not label:
-                        for key in ("name", "text", "value", "title"):
-                            label = opt.get(key)
-                            if label:
-                                break
-                    if not label:
-                        if desc and len(opt) <= 1:
-                            label = desc
-                            desc = ""
-                        else:
-                            for v in opt.values():
-                                if isinstance(v, str):
-                                    label = v
-                                    break
-                            if not label:
-                                label = str(opt)
-                    normalized.append({"label": label, "description": desc})
-                else:
-                    normalized.append({"label": str(opt), "description": ""})
-            q["options"] = normalized
-        extra = {"tool_call_id": tool_call_id}
-        # 同步订阅者可以在收到事件的调用栈内立即作答。
-        self._question_pending = {"tool_call_id": tool_call_id, "questions": questions}
-        self._emit_with_callback("question_asked", self.question_asked, tool_call_id, questions, extra)
-        return None  # 通知 run() 等待用户回答
-
-    # 审核上下文字段上限（字符）：审批是阻塞链，prompt 越长 worker 等待越久
-    _APPROVAL_CTX_USER_LIMIT = 1000
-    _APPROVAL_CTX_ARGS_LIMIT = 200
-
-    def _build_approval_context(self, tool_name: str, tool_call_id: str) -> Optional[Dict[str, Any]]:
-        """构造 AI 审核用的任务上下文（B 档：用户目标 + 本轮轨迹摘要）
-
-        背景：审核 prompt 原先只有 tool_name/arguments/workdir，模型无从判断
-        操作与本次任务目标的关系，只能按操作类型清单枚举对照（见
-        approval_review._PROMPT_TEMPLATE）。这里补齐两样它缺的信息：
-        最近一条用户消息（目标）+ 本轮已发起的工具调用（轨迹，不含结果体）。
-
-        - 数据全部取自 worker 线程本地（_current_session_messages /
-          _current_tool_calls），不跨线程取，避免与主线程竞态。
-        - 排除当前 tool_call_id：并行路径下 _current_tool_calls 含全部待执行
-          工具，不排除会把「正在审的这个工具自己」写进轨迹，纯噪声。
-        - 取不到任何一项时返回 None，prompt 退回无上下文形态（新增信息而非
-          新增依赖，缺失不得阻断审核链）。
-        """
-        from ..conversation.message_content import content_to_text
-
-        user_goal = ""
-        try:
-            for msg in reversed(self._current_session_messages or []):
-                if isinstance(msg, dict) and msg.get("role") == "user":
-                    # 占位符关闭：user_goal 是「用户目标文本」，[图片] 占位属于
-                    # 导出视图语义，混进目标串污染审批弹窗与测试断言（C2-3）
-                    user_goal = content_to_text(
-                        msg.get("content", ""), include_image_placeholder=False
-                    )
-                    break
-        except Exception as e:  # noqa: BLE001 - 上下文是增强项，失败不得阻断
-            logger.debug(f"[Permission] 审核上下文用户目标提取失败: {e}")
-            user_goal = ""
-
-        steps = []
-        try:
-            for tc in (self._current_tool_calls or {}).values():
-                if not isinstance(tc, dict):
-                    continue
-                if tc.get("id") == tool_call_id:
-                    continue
-                func = tc.get("function") or {}
-                name = str(func.get("name") or "")
-                if not name:
-                    continue
-                raw_args = func.get("arguments", "{}")
-                if not isinstance(raw_args, str):
-                    try:
-                        # orjson 无 ensure_ascii 参数（输出恒为 UTF-8 原文）
-                        raw_args = json.dumps(raw_args).decode("utf-8")
-                    except Exception:  # noqa: BLE001
-                        raw_args = str(raw_args)
-                if len(raw_args) > self._APPROVAL_CTX_ARGS_LIMIT:
-                    raw_args = raw_args[: self._APPROVAL_CTX_ARGS_LIMIT] + "…"
-                steps.append({"tool": name, "args": raw_args})
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[Permission] 审核上下文轨迹提取失败: {e}")
-            steps = []
-
-        if not user_goal and not steps:
-            return None
-        ctx: Dict[str, Any] = {"current_tool": tool_name}
-        if user_goal:
-            ctx["user_goal"] = user_goal[: self._APPROVAL_CTX_USER_LIMIT]
-        if steps:
-            ctx["round_steps"] = steps
-        return ctx
-
-    def _runtime_audit(self):
-        return getattr(self.__dict__.get("_agent_turn"), "audit", None)
-
-    def _check_permission(self, tool_name, arguments, tool_call_id, round_id, results, *, nested=False, deadline=None):
-        audit = self._runtime_audit()
-        target = ""
-        if audit:
-            from .runtime_audit import scope, targets
-
-            target = scope(self, arguments, tool_name)
-            audit.request(tool_call_id, tool_name, target, parent=round_id if nested else "", resources=targets(arguments))
-        previous = len(results)
-        allowed = self._host_permission(
-            tool_name, arguments, tool_call_id, round_id, results, nested=nested, deadline=deadline
-        )
-        if audit:
-            state = "cancelled" if not allowed else "denied" if len(results) != previous else "approved"
-            audit.decide(tool_call_id, tool_name, target, state, deadline=deadline)
-        return allowed
-
-    def _reuse_human_approval(self, tool_name):
-        if not self._permission_cache.is_allowed(tool_name):
-            return False
-        session = str(getattr(self, "session_id", "") or "")
-        if not session:
-            return True
-        from ...dependencies import teams
-
-        try:
-            return teams().permissions.allows_cached_approval(session)
-        except Exception:
-            # 查不到归属时仍须重新走策略判定。
-            return False
-
-    def _host_permission(self, tool_name, arguments, tool_call_id, round_id, results, *, nested=False, deadline=None):
-        """
-        权限检查。返回 False 表示取消/已处理（调用方应 return None），
-        True 表示继续执行。
-        当权限被拒绝时，自动追加错误结果到 results。
-        """
-        # 团队工具：无条件放行（schema 层已按团队成员身份过滤，执行层不再拦截）
-        from ...dependencies import tools_registry
-
-        if tool_name in tools_registry().team_only_tools():
-            return True
-
-        # 沙箱检查（L1）：deny 直接拒；confirm 强制走本次审批（绕过工具名缓存）
-        sandbox_verdict = self._sandbox_verdict(tool_name, arguments)
-        if sandbox_verdict == "deny":
-            logger.info(f"[Sandbox] tool={tool_name} 被沙箱拦截")
-            self._emit_with_callback(
-                "tool_result_received",
-                self.tool_result_received,
-                tool_call_id,
-                tool_name,
-                arguments,
-                type("ToolResult", (), {"success": False, "error": f"命令被安全中心拦截: {arguments}"})(),
-            )
-            results.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call_id,
-                    "name": tool_name,
-                    "success": False,
-                    "content": f"Error: blocked by security center (sandbox): {arguments}",
-                    "round_id": round_id,
-                }
-            )
-            return True
-
-        if (nested or sandbox_verdict == "confirm") and self.permission_check_callback:
-            # 沙箱要求确认也不能绕过工具本身的显式拒绝。
-            permission_result = self.permission_check_callback(tool_name, arguments)
-            if permission_result not in ("allow", "ask"):
-                permission_result = "deny"
-            elif sandbox_verdict == "confirm":
-                permission_result = "ask"
-        elif sandbox_verdict == "confirm":
-            permission_result = "ask"
-        elif not self.permission_check_callback:
-            return True
-        elif self._reuse_human_approval(tool_name):
-            logger.info(f"[Permission] 使用缓存: tool={tool_name}")
-            return True
-        else:
-            permission_result = self.permission_check_callback(tool_name, arguments)
-
-        if permission_result == "deny":
-            # 🛡️ 工具被关闭/禁用：直接拒绝执行，追加错误结果，通知 UI
-            logger.info(f"[Permission] tool={tool_name} 被拒绝（工具开关关闭）")
-            self._emit_with_callback(
-                "tool_result_received",
-                self.tool_result_received,
-                tool_call_id,
-                tool_name,
-                arguments,
-                type("ToolResult", (), {"success": False, "error": f"Tool '{tool_name}' is disabled by tool toggle"})(),
-            )
-            results.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call_id,
-                    "name": tool_name,
-                    "success": False,
-                    "content": f"Error: Tool '{tool_name}' is disabled (set tool_toggles to enable)",
-                    "round_id": round_id,
-                }
-            )
-            return True  # 已处理，继续对话（工具不会真正执行）
-
-        if permission_result == "ask":
-            # 同一会话串行请求审批，避免并发调用覆盖审批上下文
-            with self._permission_serializer:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError("等待子工具审批超时")
-                # 再次检查缓存（可能已被其他线程处理）
-                if not nested and sandbox_verdict != "confirm" and self._reuse_human_approval(tool_name):
-                    return True
-                # 审核上下文（供 AI 审批 prompt 使用）：构造放在 emit 前、锁内，
-                # 保证宿主读到的上下文与本次请求匹配；失败不阻断（返回 None）
-                self._approval_context = self._build_approval_context(tool_name, tool_call_id)
-                from .team_review import review_member_tool
-
-                _guard_exempt_prev = getattr(self, "_guard_exempt", False)
-                self._guard_exempt = True
-                try:
-                    review = review_member_tool(
-                        self.tool_executor,
-                        str(getattr(self, "session_id", "") or ""),
-                        tool_name,
-                        arguments,
-                        cancelled=lambda: self._is_cancelled or self._tool_execution_cancelled or self._lifetime_expired(),
-                        deadline=deadline,
-                        context=self._approval_context,
-                    )
-                    if review is None:
-                        human = self._wait_frontend_permission(tool_call_id, tool_name, arguments, deadline)
-                        if human is None:
-                            return False
-                    elif self._lifetime_expired():
-                        return False
-                    elif deadline is not None and time.monotonic() >= deadline:
-                        raise TimeoutError(f"等待子工具 {tool_name} 审批超时")
-                finally:
-                    self._guard_exempt = _guard_exempt_prev
-
-                if self._is_cancelled or self._tool_execution_cancelled:
-                    self._emit_cancelled_tool_result(
-                        {"id": tool_call_id, "function": {"name": tool_name, "arguments": "{}"}}
-                    )
-                    return False
-
-                approved, deny_reason = review if review is not None else human
-                if not approved:
-                    deny_msg = (
-                        f"Error: Team Leader 未批准本次工具调用。{deny_reason}"
-                        if review is not None else _build_deny_message(deny_reason)
-                    )
-                    self._emit_with_callback(
-                        "tool_result_received",
-                        self.tool_result_received,
-                        tool_call_id,
-                        tool_name,
-                        arguments,
-                        type("ToolResult", (), {"success": False, "error": deny_msg})(),
-                    )
-                    results.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tool_call_id,
-                            "name": tool_name,
-                            "success": False,
-                            "content": deny_msg,
-                            "round_id": round_id,
-                        }
-                    )
-                    return True  # 已处理，继续（但不会执行工具）
-
-        return True  # 允许执行
-
-    def _wait_frontend_permission(self, tool_call_id, tool_name, arguments, deadline):
-        # 每个 worker 持有独立的 broker，工具审批在 _permission_serializer 内串行。
-        # 参数只保存在本地会话，运行时插件和审计端口仍只收到脱敏摘要。
-        from fox_runtime.approval import ApprovalRequest
-        from fox_runtime.ports import PermissionDecision
-
-        future = self._approval_broker.begin(ApprovalRequest(tool_call_id, tool_name, arguments, {}))
-        try:
-            if self._is_cancelled or self._tool_execution_cancelled:
-                return None
-            self._emit_with_callback(
-                "permission_approval_requested", self.permission_approval_requested, tool_call_id, tool_name, arguments
-            )
-            while not self._is_cancelled and not self._tool_execution_cancelled:
-                if self._lifetime_expired():
-                    return None
-                wait_s = 1.0 if deadline is None else min(1.0, deadline - time.monotonic())
-                if wait_s <= 0:
-                    raise TimeoutError(f"等待子工具 {tool_name} 审批超时")
-                try:
-                    reply = future.result(timeout=wait_s)
-                except concurrent.futures.CancelledError:
-                    return None
-                except TimeoutError:
-                    continue
-                if self._is_cancelled or self._tool_execution_cancelled:
-                    return None
-                if reply.decision is not PermissionDecision.ALLOW:
-                    return False, reply.reason
-                if reply.remember == "round":
-                    self._permission_cache.allow_round(tool_name)
-                elif reply.remember == "session":
-                    self._permission_cache.allow_session(tool_name)
-                return True, ""
-            return None
-        finally:
-            future.cancel()
-
-    def _sandbox_verdict(self, tool_name, arguments):
-        """沙箱判定；检查异常时拒绝本次调用。
-
-        显式传本执行器的 workdir：`_current_workdir()` 回退源是全局单例，
-        多窗口并发时会拿到"最后一次调用者"的 workdir（串味）。
-        """
-        try:
-            from ...dependencies import sandbox
-
-            return sandbox.executor_sandbox_verdict(self.tool_executor, tool_name, arguments)
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[Sandbox] 检查失败，已拒绝工具 {tool_name}: {e}")
-            return "deny"
-
-    def _backup_delete_targets(self, arguments):
-        """删除类命令执行前，垃圾桶开启时把目标移入垃圾箱（软删除，可找回）
-
-        保留与否只由垃圾桶开关（delete.trash_enabled）控制：
-        开 → 目标 move 进垃圾箱目录，原命令不再实际删除；关 → 不保留，删除即真删。
-        与沙箱/删除审批开关无关（2026-10-21 修复：原为审批通过后钩子，且被
-        sandbox_enabled && delete_protection 双门绑死——垃圾桶开了但删除保护
-        没开时永不生效，即「垃圾箱不工作」的根因）。
-
-        挂在 `_execute_tool`：只有真正会执行的命令才会到这里（deny 已拒、
-        审批被拒均不进），不会对未执行的命令产生垃圾箱残留。
-        显式传 workdir（同 `_sandbox_verdict`）：相对路径目标按工作目录解析，
-        否则按进程 cwd 解析会静默漏移（2026-10-13 同款问题）。
-        """
-        try:
-            command = str(dict(arguments or {}).get("command") or "")
-            if not command:
-                return
-            from pathlib import Path
-
-            from ...dependencies import sandbox_config, sandbox
-
-            # 用严格判据（垃圾桶口径）而非审批宽松判据：宽松判据把
-            # find -delete / git clean -fdx / 解释器删除 都算作删除命令，
-            # 但那些命令的目标无法静态定位，进垃圾桶只会搬错东西。
-            if not sandbox.is_trash_delete_command(command):
-                return
-            cfg = sandbox_config()
-            if not cfg.get("delete.trash_enabled") or sandbox.os_sandbox_requested(cfg):
-                # 受限命令由沙箱内的进程操作文件，宿主不能预先移动目标。
-                return
-            wd = None
-            try:
-                backend = getattr(self.tool_executor, "_backend", None)
-                session_id = str(getattr(self, "session_id", "") or "")
-                get_workdir = getattr(backend, "get_session_workdir", None)
-                if session_id and callable(get_workdir):
-                    wd = get_workdir(session_id)
-                else:
-                    wd = self.tool_executor.get_workdir()
-            except Exception:  # noqa: BLE001 - 取不到基准时回退内部默认
-                wd = None
-            workdir = Path(wd) if wd else None
-            # 删除豁免路径内的目标不保留（豁免语义 = 完全不干预，与审批口径一致）
-            if sandbox.delete_exempt(command, cfg, workdir=workdir):
-                return
-            from ...dependencies import base_paths
-
-            trash_root = base_paths.get_app_data_dir() / "backups" / "deletes"
-            sandbox.stash_delete_targets_to_trash(command, trash_root, workdir=workdir)
-        except Exception as e:  # noqa: BLE001 - 垃圾箱失败不阻断执行
-            logger.warning(f"[Sandbox] 删除垃圾箱异常: {e}")
-
-    def _nested_question(self, call_id, args, deadline):
-        """主会话按原生提问信号等待，只把答案交回调用方。"""
-        if self._question_pending or not args.get("questions"):
-            raise ValueError("有待答问题或问题列表为空")
-        self._answer_event.clear()
-        self._pending_answer = None
-        previous = getattr(self, "_guard_exempt", False)
-        self._guard_exempt = True
-        try:
-            self._handle_question_tool(call_id, args)
-            while self._pending_answer is None:
-                if self._is_cancelled or self._tool_execution_cancelled:
-                    raise InterruptedError("提问已取消")
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("等待用户回答超时")
-                self._answer_event.wait(0.25)
-            if audit := self._runtime_audit():
-                from . import runtime_audit
-
-                runtime_audit.result(audit, call_id, "question", True, self._pending_answer)
-            return self._pending_answer
-        finally:
-            self._question_pending = self._pending_answer = None
-            self._answer_event.clear()
-            self._guard_exempt = previous
-
-    def _execute_tool(self, tool_name, arguments, tool_call_id, *, expected=None, deadline=None):
-        """执行单个工具调用。"""
-        audit = self._runtime_audit()
-        extra = {}
-        if audit:
-            from .runtime_audit import scope
-
-            granted = audit.consume(tool_call_id, tool_name, scope(self, arguments, tool_name))
-
-            # PreToolUse 返回后、真正执行前再次核验。仅在当前调用栈中持有许可。
-            def valid_target(target_name, params):
-                return audit.validate(granted, tool_name, scope(self, params, target_name))
-
-            extra["_runtime_target"] = valid_target
-            if (strategy := self.__dict__.get("_runtime_strategy")) and expected is None:
-                extra["_runtime_strategy"] = strategy
-        # 删除类命令执行前一律备份（独立于沙箱/删除保护开关，见方法 docstring）
-        self._backup_delete_targets(arguments)
-
-        from ...contracts.hook_policy import PreToolUseEvent
-
-        is_team = _check_team_member(
-            getattr(self.tool_executor, "_backend", None), str(getattr(self, "session_id", "") or "")
-        )
-        # Hook 参与级别：按 hook policy 插件判定 PreToolUse / PostToolUse 是否触发。
-        # 默认 AllHookPolicy 触发全部（兼容原 HookPolicy.ALL）；
-        # NONE / tool_only 插件可声明更精细的过滤。
-        pre_ev = PreToolUseEvent(
-            tool_name=tool_name,
-            tool_args=arguments if isinstance(arguments, dict) else {},
-            tool_call_id=tool_call_id,
-            current_role="primary",
-            is_subagent_call=False,
-            is_team_member=is_team,
-        )
-        trigger_hooks = self._should_run_hook(pre_ev)
-        from ...dependencies import tools_registry
-
-        batch = self.__dict__.get("_read_batch")
-        if batch and tool_call_id in batch.calls:
-            extra["_explicit_read"] = batch
-        if expected is not None:
-            extra["_expected_entry"] = expected
-            extra["_nested_deadline"] = deadline
-        elif (entry := tools_registry().get(tool_name)) and entry.metadata.get("nested_tools"):
-            extra["_expected_entry"] = entry
-            from ...dependencies import nested_calls
-
-            extra["_nested_dispatch"] = nested_calls.NestedCalls(self, tool_call_id, entry)
-        try:
-            result = self.tool_executor.execute(
-                tool_name,
-                arguments,
-                call_id=tool_call_id,
-                # Hook 参与级别（hook policy 插件）：判定 PreToolUse/PostToolUse 是否触发
-                trigger_hooks=trigger_hooks,
-                hook_context={
-                    **extra,
-                    "_projected_usage": self.__dict__.get("_projected_usage"),
-                    "_session_events": getattr(self, "_session_events", None),
-                    "_cancelled": lambda: self._is_cancelled or self._tool_execution_cancelled,
-                    "current_role": "primary",
-                    "is_subagent_call": False,
-                    "is_team_member": is_team,
-                    # [并发] 调用方会话归属：共享 ToolExecutor 的实例级 _session_id 由
-                    # UI 切会话驱动，并发会话下会指向窗口当前会话（文件记录/hook 串台）。
-                    "session_id": str(getattr(self, "session_id", "") or ""),
-                },
-            )
-        except Exception as e:
-            logger.exception(f"[Tool] Tool '{tool_name}' execution failed: {e}")
-            return None, f"Tool execution error: {str(e)}", False
-
-        if self._is_cancelled or self._tool_execution_cancelled:
-            self._emit_with_callback(
-                "tool_result_received",
-                self.tool_result_received,
-                tool_call_id,
-                tool_name,
-                arguments,
-                {"success": False, "content": None, "error": "用户中止"},
-            )
-            return self._TOOL_CANCELLED, None, None
-
-        result_content = str(result) if result else ""
-        success = bool(getattr(result, "success", True)) if result else False
-        if audit and expected is not None:
-            from . import runtime_audit
-
-            runtime_audit.result(
-                audit, tool_call_id, tool_name, success, result_content, getattr(result, "content", None),
-                getattr(result, "artifacts", None),
-            )
-        events = getattr(self, "_session_events", None)
-        if events:
-            events.emit("tool", name=tool_name, success=success,
-                        handler_failed=result is None)
-        # 工具显式要求本轮收尾（插件通用契约 ToolResult.end_turn）：模型常会在此类
-        # 工具返回后继续调工具/继续输出，本轮不结束 → 需要本轮结束才生效的后续动作
-        # （交接的动作队列：停流→新建→发继续指令）永远等不到 drain。
-        try:
-            if getattr(result, "end_turn", False):
-                self._end_turn_requested = True
-        except Exception:
-            pass
-        return result, result_content, success
-
-    @staticmethod
-    def _result_has_image(content, raw_content=None, image_data=None) -> bool:
-        """工具结果本次是否实际产出图像（协议 B image_data / 协议 A 图片路径 dict）。
-
-        read 声明 provides_image 但读普通文件时无图像载荷，不能只按工具名判定，
-        否则 read 文本结果也会被追加视觉提示。
-        """
-        if tools_results.as_image_list(image_data):
-            return True
-        for c in (content, raw_content):
-            if isinstance(c, dict) and (c.get("absolute_path") or c.get("path")):
-                return True
-        return False
-
-    def _build_result_dict(self, tool_call_id, tool_name, arguments, result_content, success, round_id, result_obj):
-        """构建标准的结果字典
-
-        content: 字符串形式（兼容下游 consumers）
-        raw_content: ToolResult.content 原始值（dict/list 等），
-                     供 _try_inject_vision_content 等需要结构化数据的场景使用
-        """
-        raw_content = getattr(result_obj, "content", None) if result_obj else None
-
-        # ---- 根据模型能力为视觉工具结果追加提示 ----
-        # 目的：防止 LLM 反复截图/读图。程序侧知道模型是否支持视觉，而 LLM 不知道。
-        # - 视觉模型：告知图片已自动以图片形式注入上下文，无需重复截图
-        # - 非视觉模型：告知本模型无法看到图像内容，只能获得文件路径
-        # T11-2：工具集合由 registry 声明驱动（metadata["provides_image"]）
-        try:
-            from ...dependencies import tools_registry
-
-            _provides_image = tools_registry().provides_image_tools()
-        except Exception:
-            # T4d：registry 异常时保守回退，保持旧工具名兜底
-            _provides_image = frozenset({"screenshot", "read"})
-        _has_b = bool(tools_results.as_image_list(getattr(result_obj, "image_data", None) if result_obj else None))
-        _has_a = tool_name in _provides_image and self._result_has_image(
-            getattr(result_obj, "content", None) if result_obj else None,
-        )
-        if success and (_has_b or _has_a):
-            try:
-                from ..modelmeta.model_capabilities import resolve_model_capabilities
-
-                # effective：声明_支持图像非空时以声明为准（P1-9 批 d）
-                _caps = resolve_model_capabilities(self.llm_config)
-                if _caps.get("supports_vision"):
-                    result_content = str(result_content) + (
-                        "\n\n[Vision Notice] 截图已自动以图片形式注入你的视觉上下文，"
-                        "你现在已经能看到屏幕内容了，不需要再次截图。"
-                    )
-                else:
-                    result_content = str(result_content) + (
-                        "\n\n[Notice] 本模型不支持视觉识别，你无法从截图中看到图像内容，只能获得文件路径。"
-                    )
-            except Exception:
-                pass  # 降级：不加额外提示
-
-        result = {
-            "role": "tool",
-            "tool_call_id": tool_call_id,
-            "name": tool_name,
-            "arguments": arguments or {},
-            "content": result_content,
-            "success": success,
-            "round_id": round_id,
-            # 毫秒级时间戳（工具结果返回时刻）—— 与 ts_ms(assistant/user/hook)
-            # 配套，供轨迹面板排序与计算间隔。
-            "ts_ms": int(time.time() * 1000),
-            # 分阶段耗时 {perm, exec, other, total}（毫秒）。perm 含权限弹窗里
-            # 用户点确认的等待 —— 这段原本完全不可见。消费方：agent_trace 插件。
-            "trace_phases": self._take_tool_phases(tool_call_id),
-            "ptc_trace": (
-                dict(result_obj.data)
-                if tool_name == "programmatic" and result_obj and isinstance(getattr(result_obj, "data", None), dict)
-                else None
-            ),
-            "diff": getattr(result_obj, "diff", None) if result_obj else None,
-            "anchors": getattr(result_obj, "anchors", None) if result_obj else None,
-            "echarts": getattr(result_obj, "echarts", None) if result_obj else None,
-            "image_data": getattr(result_obj, "image_data", None) if result_obj else None,
-            # LSP 诊断文本：to_api_message 会拼接到 content 末尾供 LLM 当前轮次查看，
-            # normalize_message 不保留此字段，session 历史消息不含诊断文本
-            "lsp_diagnostic": getattr(result_obj, "lsp_diagnostic", None) if result_obj else None,
-        }
-        artifacts = (
-            result_obj.get("artifacts") if isinstance(result_obj, dict) else getattr(result_obj, "artifacts", None)
-        )
-        if artifacts:
-            # 成果条目随 tool 消息一起落库：重开会话时卡片成果栏据此重建
-            # （旧行为只在内存里挂栏，切会话/重启后成果不可追溯）
-            from ..conversation.message_content import normalize_artifact_items
-
-            clean_artifacts = normalize_artifact_items(artifacts)
-            if clean_artifacts:
-                result["artifacts"] = clean_artifacts
-        if raw_content is not None:
-            result["raw_content"] = raw_content
-        return result
-
-    def _execute_one_tool_parallel(self, tool_name, tool_call_id, arguments, round_id, idx):
-        """
-        在 ThreadPoolExecutor 线程中执行单个工具调用（并行路径）。
-
-        Args:
-            tool_name: 工具名称
-            tool_call_id: 工具调用 ID
-            arguments: 已解析的参数 dict
-            round_id: 轮次 ID
-            idx: 原始索引（用于排序）
-
-        Returns:
-            dict: 工具结果，或 None（取消）
-        """
-        try:
-            # ====== 发射 tool_call_started（非关键，失败不阻断） ======
-            try:
-                self._emit_tool_started(tool_call_id, tool_name, arguments, round_id)
-            except Exception as e:
-                logger.warning(f"[ToolCall] 发射 tool_call_started 失败: {e}")
-
-            # ====== 权限检查 ======
-            results_placeholder = []
-            try:
-                should_continue = self._check_permission(
-                    tool_name, arguments, tool_call_id, round_id, results_placeholder
-                )
-            except Exception as e:
-                logger.warning(f"[ToolCall] 权限检查失败: {e}")
-                return {
-                    "role": "tool", "tool_call_id": tool_call_id, "name": tool_name, "success": False,
-                    "content": "权限检查失败，本次调用已停止", "round_id": round_id,
-                }
-            finally:
-                # ⚠️ finally：权限检查抛异常也要记下这一段的耗时
-                self._mark_tool_phase(tool_call_id, "perm")
-
-            if not should_continue:
-                return None  # 取消
-            if results_placeholder:
-                return results_placeholder[0]  # 权限拒绝的结果
-
-            # ====== 执行工具 ======
-            result_obj, result_content, success = self._execute_tool(tool_name, arguments, tool_call_id)
-            self._mark_tool_phase(tool_call_id, "exec")
-            if result_obj is self._TOOL_CANCELLED:
-                return None
-
-            # ====== 发射结果信号（非关键，失败不阻断） ======
-            try:
-                self._emit_with_callback(
-                    "tool_result_received", self.tool_result_received, tool_call_id, tool_name, arguments, result_obj
-                )
-            except Exception as e:
-                logger.warning(f"[ToolCall] 发射 tool_result_received 失败: {e}")
-
-            return self._build_result_dict(
-                tool_call_id, tool_name, arguments, result_content, success, round_id, result_obj
-            )
-
-        except Exception as e:
-            logger.error(f"[ToolCall] 并行工具执行异常: tool={tool_name}, error={e}")
-            return self._build_result_dict(
-                tool_call_id, tool_name, arguments, f"Tool execution error: {str(e)}", False, round_id, None
-            )
-
     def _handle_error(self, error):
         # SDK 本身可能在构建类型时失败。此时不能依赖它分派异常，否则独立会话会等到超时。
         try:
             _OE = _get_openai_errors()
         except Exception as exc:
-            logger.warning(f"[ChatWorker] 模型客户端异常类型加载失败: {type(exc).__name__}")
+            logger.warning(f"[ModelExchange] 模型客户端异常类型加载失败: {type(exc).__name__}")
             self._emit_with_callback(
                 "error_occurred",
                 self.error_occurred,

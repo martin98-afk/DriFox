@@ -3,7 +3,7 @@
 
 背景：gpt-5.6-luna 等 GPT-5.x 模型的思考只在 Responses API
 （/v1/responses）的 reasoning_summary_text 事件返回，chat/completions
-流式 delta 无 reasoning 字段 → chat_worker 走 _process_responses_stream
+流式 delta 无 reasoning 字段 → model_exchange 走 _process_responses_stream
 解析事件并复用既有信号（reasoning_content_received / content_received /
 tool_call_started 等）。
 """
@@ -13,7 +13,7 @@ import json
 import pytest
 
 from plugins.conversation_engine.core.conversation.message_content import messages_to_responses_input
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 
 
@@ -93,7 +93,7 @@ class FakeEvent:
             setattr(self, k, v)
 
 
-# ---------- 协议入口单点裁决（chat_worker._resolve_use_responses） ----------
+# ---------- 协议入口单点裁决（model_exchange._resolve_use_responses） ----------
 
 _DISPATCH_CASES = [
     # (协议入口, 使用ResponsesAPI, 期望 use_responses)；基线模型 gpt-4o 自动=False
@@ -107,9 +107,9 @@ _DISPATCH_CASES = [
 
 @pytest.mark.parametrize("entry,legacy,expect", _DISPATCH_CASES)
 def test_entry_dispatch_matrix(qapp, entry, legacy, expect):
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    w = OpenAIChatWorker(
+    w = ModelExchange(
         messages=[{"role": "user", "content": "hi"}],
         session_messages=[],
         llm_config={"模型名称": "gpt-4o", "API_URL": "http://fake", "API_KEY": ""},
@@ -123,9 +123,9 @@ def test_entry_dispatch_matrix(qapp, entry, legacy, expect):
 
 def test_entry_dispatch_gpt6_auto(qapp):
     """自动模式下 gpt-6 走 responses（detector 修复经 flags 生效）"""
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    w = OpenAIChatWorker(
+    w = ModelExchange(
         messages=[{"role": "user", "content": "hi"}],
         session_messages=[],
         llm_config={"模型名称": "gpt-6-luna", "API_URL": "http://fake", "API_KEY": ""},
@@ -135,12 +135,12 @@ def test_entry_dispatch_gpt6_auto(qapp):
 
 def test_get_chat_transport_accepts_id(qapp):
     """手选 id 经注册表解析且返回 worker 包装实例（连接池竞态修复不被绕过）"""
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
     from plugins.conversation_engine.core.workers.stream_sink_context import StreamSinkContext  # noqa: F401 触发插件 warmup 前置
     from tests.core.test_subagent_stream_aggregation import _ensure_plugins_loaded
 
     _ensure_plugins_loaded()
-    w = OpenAIChatWorker(
+    w = ModelExchange(
         messages=[{"role": "user", "content": "hi"}],
         session_messages=[],
         llm_config={"模型名称": "gpt-4o", "API_URL": "http://fake", "API_KEY": ""},
@@ -180,9 +180,9 @@ _DISPATCH_ID_CASES = [
 
 @pytest.mark.parametrize("entry,legacy,expect", _DISPATCH_ID_CASES)
 def test_resolve_transport_id_matrix(qapp, entry, legacy, expect):
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    w = OpenAIChatWorker(
+    w = ModelExchange(
         messages=[{"role": "user", "content": "hi"}],
         session_messages=[],
         llm_config={"模型名称": "gpt-4o", "API_URL": "http://fake", "API_KEY": ""},
@@ -197,9 +197,9 @@ def test_resolve_transport_id_matrix(qapp, entry, legacy, expect):
 
 def test_resolve_transport_id_gpt6_auto(qapp):
     """gpt-6 自动判定 → 映射到 openai_responses 插件"""
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 
-    w = OpenAIChatWorker(
+    w = ModelExchange(
         messages=[{"role": "user", "content": "hi"}],
         session_messages=[],
         llm_config={"模型名称": "gpt-6-luna", "API_URL": "http://fake", "API_KEY": ""},
