@@ -211,6 +211,7 @@ class QuestionEdgeNavigator(EdgeNavigator):
 
     questionClicked = pyqtSignal(int)
     refreshRequested = pyqtSignal()
+    _keep_open_on_mouse_activation = True
 
     def __init__(self, viewport, scroll_area=None):
         self.scroll_area = scroll_area

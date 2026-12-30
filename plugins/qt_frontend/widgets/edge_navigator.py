@@ -179,7 +179,7 @@ class _Rail(_Surface):
             )
             # 消费点击：默认实现 ignore 会把事件继续冒泡给主窗口
             event.accept()
-            self.nav.choose(row)
+            self.nav.choose(row, mouse=True)
             return
         super().mousePressEvent(event)
 
@@ -449,7 +449,7 @@ class _Preview(_Surface):
                 self._scrubbing = True
                 self._scrub(event.x())
             else:
-                self.nav.choose(self.nav.current)
+                self.nav.choose(self.nav.current, mouse=True)
 
     def mouseMoveEvent(self, event):
         if self._scrubbing and self.scrub_rect.isValid() and self.nav.opened:
@@ -470,6 +470,7 @@ class EdgeNavigator(QWidget):
 
     itemActivated = pyqtSignal(int)
     bookmarkToggled = pyqtSignal(str, bool)
+    _keep_open_on_mouse_activation = False
 
     def __init__(self, viewport, *, native_overlay=False, item_unit="项", accessible_name="条目刻度"):
         super().__init__(viewport)
@@ -963,10 +964,11 @@ class EdgeNavigator(QWidget):
         if not self._pointer_over_layers():
             self.collapse()
 
-    def choose(self, idx):
+    def choose(self, idx, *, mouse=False):
         if 0 <= idx < len(self.rows):
             logger.debug(f"[EdgeNavigator] choose row={idx} rows={len(self.rows)}")
-            self.collapse()
+            if not (mouse and self._keep_open_on_mouse_activation):
+                self.collapse()
             cast(pyqtBoundSignal, self.itemActivated).emit(idx)
         else:
             logger.warning(f"[EdgeNavigator] choose ignored row={idx} rows={len(self.rows)}")
