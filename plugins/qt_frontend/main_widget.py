@@ -15663,10 +15663,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         frame = HistoryFrame.capture(cards, self._message_batch[batch_idx])
         if frame is not None:
             frame.store(self._batch_placeholders[batch_idx])
-            if self.chat_container.__dict__.get("_session_replay"):
-                from .widgets.session_scene import capture_card, remember_card
+        if self.chat_container.__dict__.get("_session_replay"):
+            from .widgets.session_scene import capture_card, remember_card
 
-                remember_card(self, batch_idx, capture_card(self, batch_idx, cards, frame))
+            remember_card(self, batch_idx, capture_card(self, batch_idx, cards, frame))
 
     def _unload_batch(self, batch_idx: int, force: bool = False) -> int:
         """卸载一个批次的 UI（释放 WebEngine renderer），保留 _message_batch 数据。
@@ -15751,7 +15751,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
             frame = HistoryFrame.capture(alive_cards, self._message_batch[batch_idx])
         scene_item = None
-        if frame is not None and self.chat_container.__dict__.get("_session_replay"):
+        if settled and getattr(self.__dict__.get("chat_container"), "_session_replay", False):
             from .widgets.session_scene import capture_card, remember_card
 
             scene_item = capture_card(self, batch_idx, alive_cards, frame)
@@ -15765,8 +15765,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 🐛 等高占位优先：总高度不变 → 调用方无需补偿，也就不会与
             # _ensure_at_bottom 的重试链相互拉扯。失败则回退旧的补偿行为。
             placeholder_ok = self._install_batch_placeholder(batch_idx, removed_h, first_index, overhead)
-            if placeholder_ok and frame is not None:
-                frame.store(self._batch_placeholders[batch_idx])
+            if placeholder_ok:
+                if frame is not None:
+                    frame.store(self._batch_placeholders[batch_idx])
                 if scene_item is not None:
                     remember_card(self, batch_idx, scene_item)
         # 估算占位比实测高：仅当批次在视口**上方**时补 value（否则下方内容
@@ -18223,6 +18224,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                             from .widgets.history_frame import HistoryFrame
 
                             frame = HistoryFrame.take(placeholder, batch[0])
+                            if frame is None and (scene := self.chat_container.__dict__.get("_session_scene")):
+                                original = self._message_batch[global_batch_index]
+                                if len(original) == 1 and original[0].get("content") == batch[0].get("content"):
+                                    frame = scene.retained_body(placeholder, original[0])
                             if frame is not None:
                                 assistant_card._history_cover.retain(frame)
                     # 使用辅助函数渲染消息
@@ -18418,7 +18423,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         if not pool.enabled or _qt_renderer_enabled() or card.role != "assistant":
             return
-        if pool.size() and pool.can_reuse_chat(chat_servo_owner(card)):
+        from .widgets.history_scene import raster_history
+
+        allow_raster = raster_history(card)
+        if pool.size() and pool.can_reuse_chat(chat_servo_owner(card), allow_raster=allow_raster):
             return
         viewport = self._viewport_batch_range()
         idx = getattr(card, "_message_index", None)
@@ -18480,6 +18488,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 and self._batch_fully_rendered(cards)
             ):
                 view = candidate.viewer
+                if view.__dict__.get("_raster_canvas") and not allow_raster:
+                    continue
                 cover = card.__dict__.get("_history_cover")
                 if cover is not None and view.__dict__.get("_scene_replay") and not view._frames_paused:
                     cover.prepare_transfer(candidate, card)
@@ -18492,6 +18502,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         sparse = view.__dict__.get("_sparse_canvas")
                         with _defer_placeholder_layout(self) if sparse else contextlib.nullcontext():
                             self._unload_batch(source)
+                            if fast and self.chat_container.__dict__.get("_session_replay"):
+                                self._park_previous_question(source, direction, top, height)
                     except BaseException:
                         if batched:
                             view._finish_history_transfer()
@@ -18507,6 +18519,26 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             gap = max(card.y() - top - height, top - card.y() - card.height())
             if gap > height and self._rendered_card_count >= min(8, self._effective_max_rendered_cards()):
                 return False
+
+    def _park_previous_question(self, source, direction, top, height):
+        """转交网页时一并回收后方相邻问题，避免短文本编辑器一直堆到停滚。"""
+        index = source - 1
+        if index < 0 or self._batch_must_stay_loaded(index):
+            return
+        cards = self._batch_cards[index]
+        if not cards or len(cards) != 1 or cards[0].role != "user":
+            return
+        card = cards[0]
+        if not self._is_widget_alive(card):
+            return
+        behind = card.y() >= top + height if direction < 0 else card.y() + card.height() <= top
+        if not behind:
+            return
+        from .widgets.session_scene import StaticQuestion
+
+        messages = self._message_batch[index]
+        if len(messages) == 1 and StaticQuestion.eligible(messages[0]) and StaticQuestion.can_capture(card):
+            self._unload_batch(index)
 
     def _process_next_lazy_batch(self):
         """滚动期间给输入与绘制留出时间，首屏加载沿用较大的渲染预算。"""

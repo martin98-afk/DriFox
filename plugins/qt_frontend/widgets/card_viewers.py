@@ -889,6 +889,9 @@ class CodeWebViewer(ServoView):
             not self._compact_canvas and self._canvas_candidate and parent.__dict__.get("_separate_stream")
         )
         self._paired_canvas = not self._compact_canvas and not self._separate_stream
+        from .history_scene import raster_history
+
+        self._raster_canvas = self._paired_canvas and self._canvas_candidate and raster_history(parent)
         # 紧凑小卡可与第二个脚本组共享物理画布。只改变预绘带，不改变网页逻辑高度。
         # 已连接的宽屏若可能让预绘带短于可见区，沿用八页组。
         self._dense_canvas = self._compact_canvas and all(
@@ -2184,6 +2187,23 @@ class CodeWebViewer(ServoView):
         return True
 
     def paintEvent(self, event):
+        # 复用页可能先收到旧文档的空帧。独立曝光、导出视口与上层遮罩在身份
+        # 像素确认前统一沿用这条消息的已验收原图，不能据此签收新页面。
+        if (
+            self.__dict__.get("_history_frame_verified") is False
+            and (page := self.__dict__.get("_page")) is not None
+            and (cover := page.__dict__.get("_history_cover")) is not None
+            and (frame := cover.__dict__.get("_frame")) is not None
+            and not self._streaming and not self._error and not self._paint_y
+            and not self.__dict__.get("_exporting_image") and frame.matches(self)
+        ):
+            from .history_scene import RasterScene
+
+            if isinstance(frame.data, RasterScene):
+                painter = QPainter(self)
+                frame.data.paint(painter, event.rect(), frame.size.width(), frame.ratio)
+                painter.end()
+                return
         if self._image.isNull() and (control := self.__dict__.get("_canvas_visibility")) is not None:
             control.thaw(self)
         # 已签收的短页保持原样绘制。只有暂停时的同一份未改图像可以省去绘制带探测。

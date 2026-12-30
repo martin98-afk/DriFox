@@ -289,6 +289,21 @@ def can_reserve(message, *, text_limit=2048):
     )
 
 
+def raster_history(card):
+    """只给本地已落定的短正文申请独立软件画布，流式输出和富媒体保留原生上下文。"""
+    import os
+    import sys
+
+    if (
+        sys.platform != "darwin" or os.getenv("DRIFOX_SERVO_HOST")
+        or os.getenv("DRIFOX_SWGL") == "0" or os.getenv("DRIFOX_CANVAS_GL_READ") == "1"
+        or card is None or card.__dict__.get("_streaming") or card.__dict__.get("_separate_stream")
+    ):
+        return False
+    source = card.__dict__.get("_source_message")
+    return isinstance(source, dict) and can_reserve(source)
+
+
 def mixed_rows(batches):
     lengths = [len(batch[0]["content"]) for batch in batches if len(batch) == 1 and can_reserve(batch[0])]
     return bool(lengths and max(lengths) - min(lengths) > 2)

@@ -324,3 +324,19 @@ def test_windows_prefetch_waits_for_nearby_pages_and_yields_to_input(scene_data,
     chat._has_recent_user_scroll_input = lambda: True
     pending.pop()()
     assert restored == [0] and not pending
+
+
+def test_replay_can_return_verified_rows_after_frame_eviction(scene_data):
+    data = scene_data
+    scene = SessionScene(data.chat)
+    item = data.capture()
+    scene.remember(data.slot, item)
+    assert scene.retained_body(data.slot, data.message) is data.frame
+    assert scene.retained_body(data.slot, dict(data.message)) is None
+    data.slot.resize(200, 230)
+    assert scene.retained_body(data.slot, data.message) is None
+    data.slot.resize(370, 230)
+    data.message["content"] = "已更新"
+    assert scene.retained_body(data.slot, data.message) is None
+    scene.store.drop(id(data.slot))
+    assert scene.retained_body(data.slot, data.message) is None

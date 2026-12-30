@@ -59,11 +59,10 @@ class SceneStore:
             self.drop(next(iter(self.items)))
 
 
-class StaticCard:
-    def __init__(self, image, message, card, rect, frame, *, workspace=None):
-        self.rect = rect
-        self.body = frame.data
-        self.width = frame.size.width()
+class _Replay:
+    """原图共享的定位、资源记账和局部绘制。"""
+
+    def _bind(self, card, message, image=None):
         self.x = card.x()
         self.body_width = card.parentWidget().width()
         self.style = _style()
@@ -71,6 +70,44 @@ class StaticCard:
         self.size = card.size() * self.ratio if image is None else image.size()
         self.identity = id(message)
         self.text = message["content"]
+
+    def resources(self):
+        for _, scene, _ in self.layers:
+            for _, _, resource in scene.commands:
+                yield resource
+
+    def paint(self, painter, clip, cache=None):
+        for area, scene, width in self.layers:
+            exposed = clip.intersected(area)
+            if exposed.isEmpty():
+                continue
+            origin = area.topLeft()
+            painter.translate(origin)
+            scene.paint(painter, exposed.translated(-origin), width, self.ratio, cache)
+            painter.translate(-origin)
+
+    def matches(self, slot, message):
+        return (
+            id(message) == self.identity and message.get("content") == self.text and self.eligible(message)
+            and self.style == _style()
+            and slot.devicePixelRatioF() == self.ratio
+            and slot.parentWidget() is not None and slot.parentWidget().width() == self.body_width
+            and slot.x() <= self.x and self.x + self.size.width() / self.ratio <= slot.x() + slot.width()
+            and round(slot.height() * self.ratio) == self.size.height()
+        )
+
+
+class StaticCard(_Replay):
+    eligible = staticmethod(can_reserve)
+
+    def __init__(self, image, message, card, rect, frame, *, workspace=None):
+        self.rect = rect
+        # 原图池按单帧计费，回放池按去重条带计费。只留同一帧的元数据，
+        # 前者提前淘汰时仍可把回放池里的像素交回原卡。
+        self.frame = frame
+        self.body = frame.data
+        self.width = frame.size.width()
+        self._bind(card, message, image)
         # 正文由独立的原尺寸行带覆盖。外框不再编码和反复解开整个透明内区。
         areas = [card.rect()]
         if history_frames_enabled() and self.ratio.is_integer():
@@ -99,30 +136,55 @@ class StaticCard:
             self.cost += 128 * (1 + len(scene.commands))
         self.layers.append((self.rect, self.body, self.width))
 
-    def resources(self):
-        for _, scene, _ in self.layers:
-            for _, _, resource in scene.commands:
-                yield resource
 
-    def paint(self, painter, clip, cache=None):
-        for area, scene, width in self.layers:
-            exposed = clip.intersected(area)
-            if exposed.isEmpty():
-                continue
-            origin = area.topLeft()
-            painter.translate(origin)
-            scene.paint(painter, exposed.translated(-origin), width, self.ratio, cache)
-            painter.translate(-origin)
+class StaticQuestion(_Replay):
+    """短问题没有网页正文，仅在滚动期间原尺寸复用已完成布局的气泡。"""
+
+    def __init__(self, card, message):
+        self._bind(card, message)
+        self.timestamp = message.get("timestamp")
+        self.rect = card.rect()
+        image = QImage(self.size, QImage.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(self.ratio)
+        image.fill(Qt.transparent)
+        card.render(image, QPoint(), QRegion(self.rect), QWidget.DrawChildren)
+        pixels = image.constBits()
+        pixels.setsize(image.sizeInBytes())
+        self.width = image.width()
+        self.body = RasterScene(
+            memoryview(pixels), self.width, image.height(), image.format(), incremental=True,
+        )
+        self.layers = [(self.rect, self.body, self.width)]
+        self.cost = 512 + 4 * len(self.text) + 128 * len(self.body.commands)
+
+    @staticmethod
+    def eligible(message):
+        return (
+            message.get("role") == "user" and isinstance(message.get("content"), str)
+            and 0 < len(message["content"]) <= 512
+            and message.keys() <= {"role", "content", "timestamp", "params"}
+        )
+
+    @staticmethod
+    def can_capture(card):
+        view = card.viewer
+        scale = card.devicePixelRatioF()
+        focus = QApplication.focusWidget()
+        if (
+            view is None or card._user_quote or card.error or card._streaming
+            or card._user_action_btns or card._inline_panels or card._interactive_options
+            or card._attachment_text or card._image_strip or card._file_chips
+            or card.underMouse() or card.hasFocus() or (focus is not None and card.isAncestorOf(focus))
+            or not card.isVisible() or not card.visibleRegion().isEmpty()
+            or not scale.is_integer() or not 0 < card.height() * card.width() * scale**2 <= 256 * 1024
+            or not card.is_layout_height_settled()
+            or (view.text_edit is not None and view.text_edit.textCursor().hasSelection())
+        ):
+            return False
+        return True
 
     def matches(self, slot, message):
-        return (
-            id(message) == self.identity and message.get("content") == self.text and can_reserve(message)
-            and self.style == _style()
-            and slot.devicePixelRatioF() == self.ratio
-            and slot.parentWidget() is not None and slot.parentWidget().width() == self.body_width
-            and slot.x() <= self.x and self.x + self.size.width() / self.ratio <= slot.x() + slot.width()
-            and round(slot.height() * self.ratio) == self.size.height()
-        )
+        return self.timestamp == message.get("timestamp") and super().matches(slot, message)
 
 
 def capture_card(chat, index, cards, frame):
@@ -130,6 +192,8 @@ def capture_card(chat, index, cards, frame):
         return None
     message = chat._message_batch[index][0]
     card = cards[0]
+    if card.role == "user" and frame is None and StaticQuestion.eligible(message):
+        return StaticQuestion(card, message) if StaticQuestion.can_capture(card) else None
     if (
         card.role != "assistant" or frame is None or not isinstance(frame.data, RasterScene)
         or not can_reserve(message)
@@ -224,6 +288,15 @@ class SessionScene(QObject):
     def remember(self, slot, item):
         self.store.put(slot, item)
         self.saved += 1
+
+    def retained_body(self, slot, message):
+        item = self.store.items.get(id(slot))
+        if (
+            isinstance(item, StaticCard) and item.slot() is slot and not sip.isdeleted(slot)
+            and slot.parentWidget() is self.parent() and item.matches(slot, message)
+        ):
+            return item.frame
+        return None
 
     def can_stay_parked(self, chat, index, slot):
         """停滚后的邻域补建可沿用已验收原图。任何可见或待交互的卡片都要恢复。"""

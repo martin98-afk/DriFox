@@ -2940,7 +2940,13 @@ class MessageCard(SimpleCardWidget):
                 watch = control._scroll
                 if (
                     viewer.__dict__.get("_scene_rows") and viewer.__dict__.get("_paired_surface")
-                    and os.getenv("DRIFOX_STREAM_LOAN") == "1"
+                    # 同画布已有已验收原图时，流式期间暂借其分区。交互、换尺寸、
+                    # 换代和流式结束都会归还，外部宿主仍由启动者显式选择。
+                    and os.getenv(
+                        "DRIFOX_STREAM_LOAN",
+                        "1" if sys.platform == "darwin" and viewer.__dict__.get("_compact_lines")
+                        and not os.getenv("DRIFOX_SERVO_HOST") else "0",
+                    ) == "1"
                     and watch is not None and not sip.isdeleted(watch)
                 ):
                     from weakref import ref
@@ -4966,7 +4972,11 @@ class MessageCard(SimpleCardWidget):
             # 显式分离实验仍强制独立新建。独立表面不归还历史池。
             pooled = None
             if not self.__dict__.get("_separate_stream") or os.getenv("DRIFOX_SEPARATE_STREAM") != "1":
-                pooled = WebViewPool.get_instance().acquire(light=is_welcome, chat_owner=owner)
+                from .history_scene import raster_history
+
+                pooled = WebViewPool.get_instance().acquire(
+                    light=is_welcome, chat_owner=owner, allow_raster=raster_history(self)
+                )
             if pooled is not None:
                 try:
                     pooled._output_mode = self._output_mode

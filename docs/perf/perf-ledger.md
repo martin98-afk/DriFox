@@ -11,6 +11,24 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-30 · 第 23 阶段，Qt 会话合成和 WebRender 物理表面
+
+引擎 `3d8ba138b`、宿主 `bef1342`，客户端对照基线 `78dafc57d`。引擎仓库 `docs/components/rendering-stage23.md` 和同名 JSON 记录逐次结果。使用本机源码入口，未修改发布版本。
+
+- macOS 对话面板只在静态壁纸、实色底、整数倍率、直角面板且画布不超过 12 MiB 时合成背景。移动、缩放、隐藏、换图或切主题时失效。回放期间把停稳且无交互的短问题和回复一并转为可复用的原尺寸行，受会话缓存预算约束。未签收的新帧不能覆盖同一条消息的有效旧图。
+- 仅内置 macOS 宿主的虚拟列表对能确认内容的短文本回复申请 `raster_canvas`。原生组容量仍为 4，软件目标一页一份，复杂页和流式新页不从池里取软件页。用 `DRIFOX_SWGL=0` 关闭。外部宿主和 `DRIFOX_CANVAS_GL_READ=1` 不自动请求。
+- macOS 已启用 `compact_lines` 的短文字流在 50 至 90 Hz 范围内采用屏幕频率与 84 Hz 的较大值。低于 50 或至少 90 Hz 保持原值。结束或换为复杂内容时复原。内置配对页可暂借有验收图像的静态区域，`DRIFOX_STREAM_LOAN=0` 关闭。实测新流式页单独分配，未触发借用。
+- 按下节相同整窗负载交错各测三轮，滚动首程 P95 中位从 21.24 到 18.66 ms，返程从 18.15 到 18.17 ms。Qt / Servo CPU 从 1514 / 301 到 1162 / 237 ms，双进程滚动采样峰值从 587.16 到 421.90 MiB。
+- 追加阶段 CPU 从 1066 到 904 ms，收帧间隔 P95 从 14.39 到 15.26 ms，收帧数从 256 到 239。新页建立中位耗时从 73.16 增到 94.28 ms。把创建、追加、收尾的 CPU 在每次运行内相加再取中位，从 1124 到 1044 ms。短流末的双进程占用为 532.46 MiB，空闲三秒后为 366.27 MiB。滚动峰值不涵盖流式阶段。
+- 在下节导出基础环境后、启用抓图前，单独运行以下命令。交接探针按视图和几何代次统计验收回调及首次可见状态。严格组另按下节开启抓图，测试步长 160、320、640、960 和 `DRIFOX_CANVAS_ALTERNATE=1` 四轮往返。
+
+```bash
+unset DRIFOX_SWGL DRIFOX_STREAM_LOAN DRIFOX_CANVAS_GL_READ DRIFOX_CANVAS_HANDOFF
+DRIFOX_CANVAS_HANDOFF=1 .venv/bin/python -m pytest -qs -m ui tests/ui/test_servo_canvas_session.py
+DRIFOX_CANVAS_CARDS=1 DRIFOX_CANVAS_VERIFY_READ=1 .venv/bin/python -m pytest -qs -m perf tests/perf/test_servo_shared_canvas.py -k 'mixed_raster_canvas or compact_canvas_wrap_and_recycle'
+.venv/bin/python -m pytest -q tests/widgets/test_stage23_canvas.py tests/widgets/test_session_scene.py
+```
+
 ### 2026-12-30 · Servo 快滚正文与流式文字
 
 2026-12-30，macOS arm64，Qt offscreen，2×。引擎 `e0310d23b`，宿主源码 `f4f8148`。保留现有共享表面、会话行、页面配额和按原尺寸验收的约束。上游 16 项移植及原始试验结果见引擎仓库的 `docs/components/rendering-stage22.md` 和同名 JSON。

@@ -1421,6 +1421,8 @@ class ServoView(QWidget):
                     self._quad_canvas = True
         elif canvas and getattr(self, "_paired_canvas", False):
             options["paired_canvas"] = True
+            if getattr(self, "_raster_canvas", False):
+                options["raster_canvas"] = True
         from .servo_features import scene_rows_enabled
 
         self._frame_notice_requested = canvas and scene_rows_enabled()
@@ -2369,9 +2371,10 @@ class ServoView(QWidget):
             hz = screen.refreshRate() if follow_screen else 0.0
             hz = hz if math.isfinite(hz) else 0.0
             if follow_screen and self.__dict__.get("_stream_rows") and 50 <= hz < 90:
-                # 离屏文字逐帧交给 Qt 合成，给脚本和跨进程提交预留时间。
-                # 停止流式或换为复杂内容时恢复屏幕本身的节奏。
-                hz = 90.0
+                # macOS 已隔离静态区域时每帧留约 12 ms，减少文字揭示的重复合成。
+                # 不降低高刷屏本身的频率，结束或换为复杂内容时恢复系统时钟。
+                cadence = 84.0 if sys.platform == "darwin" and self.__dict__.get("_compact_lines") else 90.0
+                hz = max(hz, cadence)
             # 文字揭示和指针移动都会触发绘制带检查。窗口未动时复用物理像素坐标。
             metrics = (rect, full, available, scale, hz)
             if self._last_screen is None or metrics != self.__dict__.get("_screen_metrics"):

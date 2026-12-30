@@ -914,19 +914,23 @@ class _ThemedPanel(QFrame):
         self.update()
 
     def paintEvent(self, event):  # noqa: N802 (Qt 命名)
+        from PyQt5.QtGui import QPainter
+
+        self._paint_panel(QPainter(self), event.rect())
+
+    def _paint_panel(self, painter, exposed):
         from PyQt5.QtCore import QRectF
         from PyQt5.QtGui import QPainter, QPen
 
         from ..utils.design_tokens import Colors, _rgba_to_qcolor
 
-        painter = QPainter(self)
         bounds = self.rect()
         radii = self._panel_corner_radii
         sides = self._panel_border_sides
         # 只保留当前几何的矢量路径。滚动、悬停和流式更新不改变外框，换肤仍实时取色。
         background = _rgba_to_qcolor(Colors.CARD_BG.format(alpha=self._panel_bg_alpha))
         inset = max(radii) + 2
-        if bounds.adjusted(2, inset, -2, -inset).contains(event.rect()):
+        if bounds.adjusted(2, inset, -2, -inset).contains(exposed):
             painter.fillRect(bounds, background)
             return
         painter.setRenderHint(QPainter.Antialiasing, True)
@@ -957,6 +961,109 @@ class _ThemedPanel(QFrame):
             painter.setPen(QPen(_rgba_to_qcolor(Colors.BORDER), 1))
             painter.setBrush(Qt.NoBrush)
             painter.drawPath(self._panel_outline)
+
+
+class _ChatPanel(_ThemedPanel):
+    """缓存静态窗口底色、壁纸及面板色。场景、视频和消息仍由子控件逐帧绘制。"""
+
+    _backdrop = None
+    _cache_key = None
+
+    def __init__(self, parent):
+        super().__init__(parent, radius=0, border=False)
+        self._settle = QTimer(self)
+        self._settle.setSingleShot(True)
+        self._settle.timeout.connect(self._compose)
+
+    def invalidate_background(self):
+        if self._backdrop is not None:
+            self._backdrop = self._cache_key = None
+            self.setAttribute(Qt.WA_OpaquePaintEvent, False)
+            self.update()
+        if self.isVisible():
+            self._settle.start(70)
+
+    def refresh_style(self):
+        self.invalidate_background()
+        super().refresh_style()
+
+    def hideEvent(self, event):  # noqa: N802
+        self.invalidate_background()
+        self._settle.stop()
+        super().hideEvent(event)
+
+    def moveEvent(self, event):  # noqa: N802
+        self.invalidate_background()
+        super().moveEvent(event)
+
+    def resizeEvent(self, event):  # noqa: N802
+        self.invalidate_background()
+        super().resizeEvent(event)
+
+    def _background_key(self):
+        from ..utils.design_tokens import Colors
+
+        window = self.window()
+        label = window.__dict__.get("_window_bg_label")
+        if (
+            label is None or _sip.isdeleted(label) or not label.isVisible()
+            or window.__dict__.get("_window_anim_layer") is not None
+            or label.geometry() != window.rect() or any(self._panel_corner_radii)
+        ):
+            return None
+        image = label.pixmap()
+        if image is None or image.isNull():
+            return None
+        rect = QRect(self.mapTo(window, QPoint()), self.size())
+        scale = self.devicePixelRatioF()
+        if (
+            not scale.is_integer() or not window.rect().contains(rect)
+            or not 0 < rect.width() * rect.height() * scale**2 <= 3 * 1024 * 1024
+        ):
+            return None
+        return (rect, scale, id(label), image.cacheKey(), label.size(), Colors.CONTENT_BG, Colors.CARD_BG)
+
+    def _compose(self):
+        from PyQt5.QtGui import QPainter, QPixmap
+
+        from ..utils.design_tokens import _rgba_to_qcolor
+
+        if not self.isVisible() or (key := self._background_key()) is None:
+            return
+        rect, scale = key[:2]
+        color = _rgba_to_qcolor(key[-2])
+        if color.alpha() != 255:
+            return
+        pix = QPixmap(self.size() * scale)
+        if pix.isNull():
+            return
+        pix.setDevicePixelRatio(scale)
+        pix.fill(color)
+        painter = QPainter(pix)
+        try:
+            # QLabel 原生缩放与透明混合，不能让 render 另铺一层调色板背景。
+            self.window()._window_bg_label.render(painter, QPoint(), QRegion(rect), QWidget.RenderFlags())
+            self._paint_panel(painter, self.rect())
+        finally:
+            painter.end()
+        if self._background_key() == key:
+            self._backdrop = pix
+            self._cache_key = key
+            self.setAttribute(Qt.WA_OpaquePaintEvent)
+            self.update()
+
+    def paintEvent(self, event):  # noqa: N802
+        from PyQt5.QtGui import QPainter
+
+        key = self._background_key()
+        if self._backdrop is not None:
+            if key == self._cache_key:
+                QPainter(self).drawPixmap(0, 0, self._backdrop)
+                return
+            self.invalidate_background()
+        if key is not None and not self._settle.isActive():
+            self._settle.start(70)
+        super().paintEvent(event)
 
 
 class _WindowBaseLayer(QWidget):
@@ -3518,6 +3625,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception as e:
             logger.warning(f"[TabManagerWindow] 应用主题背景失败: {e}")
         finally:
+            if isinstance(panel := getattr(self, "_chat_frame", None), _ChatPanel):
+                panel.invalidate_background()
             # 动画源回收（保险丝）：正常回收走 AnimationSource 引用计数 ——
             # SceneLayer 换源/销毁时 release，计数归零立即 stop_prefetch + 摘除。
             # 此处只兜计数漏减的异常路径。必须在 finally：原实现挂在 try 尾部，
@@ -4046,7 +4155,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             ResizeOrchestrator.get_instance().register_stack(self._content_area)
 
         # ── 右侧对话区域圆角矩形包裹框架 ──
-        self._chat_frame = _ThemedPanel(content_widget, radius=0 if _IS_MAC else 8, border=not _IS_MAC)
+        self._chat_frame = _ChatPanel(content_widget) if _IS_MAC else _ThemedPanel(content_widget)
         self._chat_frame.setObjectName("chatFrame")
         # 中间窗格下限锁 1px：QSplitter 在 minimumSize 有效 (w,h>0) 时直接采用，
         # 不再回落 minimumSizeHint → 页面内容的最小宽（会话页 320 / 插件页动辄
@@ -9629,6 +9738,15 @@ class _AutoGeometryLabel(QLabel):
             parent.installEventFilter(self)
         except Exception:
             pass
+
+    def setPixmap(self, image):  # noqa: N802
+        # 延迟解码也可能在静态面板已经合成之后完成。
+        window = self.parentWidget()
+        if window is not None and window.__dict__.get("_window_bg_label") is self:
+            panel = window.__dict__.get("_chat_frame")
+            if isinstance(panel, _ChatPanel) and not _sip.isdeleted(panel):
+                panel.invalidate_background()
+        super().setPixmap(image)
 
     def eventFilter(self, watched, event) -> bool:
         if event.type() == QEvent.Resize and watched is self.parent():

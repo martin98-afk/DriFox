@@ -167,15 +167,16 @@ class WebViewPool:
         process = getattr(chat_owner, "_chat_servo_process", None)
         return process is not None and getattr(viewer, "_process", None) is process
 
-    def can_reuse_chat(self, chat_owner):
+    def can_reuse_chat(self, chat_owner, *, allow_raster=False):
         return any(
-            self._matches_owner(viewer, chat_owner) and self._is_usable(viewer)
+            (allow_raster or not viewer.__dict__.get("_raster_canvas"))
+            and self._matches_owner(viewer, chat_owner) and self._is_usable(viewer)
             for viewer in self._bucket("chat", False)
         )
 
     # ── 借出 / 归还 ─────────────────────────────────────────────────
 
-    def acquire(self, light: bool = False, *, chat_owner=None, kind: str = "chat"):
+    def acquire(self, light: bool = False, *, chat_owner=None, kind: str = "chat", allow_raster=False):
         """从池里取一个可复用的 viewer；没有则返回 None（调用方新建）。"""
         if not self.enabled:
             return None
@@ -183,6 +184,8 @@ class WebViewPool:
         self._stats["acquire"] += 1
         bucket = self._bucket(kind, light)
         for viewer in list(bucket):
+            if not allow_raster and viewer.__dict__.get("_raster_canvas"):
+                continue
             if not self._matches_owner(viewer, chat_owner):
                 continue
             bucket.remove(viewer)
