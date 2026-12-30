@@ -127,7 +127,7 @@ def preview(tm, chat, target, image=True):
 
 
 def for_executor(host):
-    scope = getattr(getattr(host, "_backend", None), "_window_id", "")
+    scope = getattr(host, "_window_id", "") or getattr(getattr(host, "_backend", None), "_window_id", "")
 
     def invoke(*, session, target, image=True):
         return _on_main(lambda: preview(*_active(scope, session), target, image))
@@ -136,7 +136,7 @@ def for_executor(host):
 
 
 def rebuild_for_executor(host):
-    scope = getattr(getattr(host, "_backend", None), "_window_id", "")
+    scope = getattr(host, "_window_id", "") or getattr(getattr(host, "_backend", None), "_window_id", "")
 
     def invoke(*, session, target, generation, frontend_generation):
         from .live_frontend import rebuild

@@ -305,4 +305,10 @@ def launch(mode: str, *args, **kwargs):
     for name, info in bundled().items():
         if info["system_services"].get("initialize"):
             _resolve(f"service.{name}:initialize")()
-    return _resolve(entries[0])(*args, **kwargs)
+    from contextlib import ExitStack
+
+    with ExitStack() as lifetime:
+        for name, info in bundled().items():
+            if start := info["system_services"].get("launch_scopes", {}).get(mode):
+                lifetime.enter_context(_resolve(f"service.{name}:{start}")())
+        return _resolve(entries[0])(*args, **kwargs)

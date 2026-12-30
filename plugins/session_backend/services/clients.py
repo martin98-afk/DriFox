@@ -380,4 +380,11 @@ def activity(name):
     """每次绑定查询当前服务，避免重置会话服务后读取上一代的活动表。"""
     if name not in _ACTIVITY:
         raise KeyError(name)
-    return getattr(ConversationService.get_instance(), name)
+    service = ConversationService.get_instance()
+    if name == "add_activity_listener":
+        def listen(callback):
+            service.add_activity_listener(callback)
+            return partial(service.remove_activity_listener, callback)
+
+        return listen
+    return getattr(service, name)

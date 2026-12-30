@@ -8,14 +8,7 @@ def _run_desktop(*, runtime, instance="Drifox"):
     start_watchdog()
     from ..desktop import main
 
-    from ..dependencies import backend_desktop
-    from ..frontend import handle_remote
-
-    release = backend_desktop(handle_remote)
-    try:
-        return main(runtime=runtime, instance=instance)
-    finally:
-        release()
+    return main(runtime=runtime, instance=instance)
 
 
 def _launch():

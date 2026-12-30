@@ -2,7 +2,6 @@
 
 import os
 from pathlib import Path
-import socket
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -13,9 +12,9 @@ import pytest
 @pytest.mark.parametrize("kind", ["sdk", "legacy", "dict"])
 @pytest.mark.parametrize("success", [True, False])
 def test_result_notice(kind, success):
-    from drifox_zero.loaders._service_worker import receive
-    from plugins.backend_host.dependencies import results
-    from plugins.backend_host.server import Server
+    from drifox_zero.loaders._service_worker import encode
+    from drifox_zero.sdk import ToolResult
+    from plugins.session_backend.services.view import _event
 
     fields = dict(
         success=success, content={"body": "正文"}, error="" if success else "失败",
@@ -26,16 +25,16 @@ def test_result_notice(kind, success):
     if kind == "legacy":
         value = SimpleNamespace(**fields, controller=object())
     elif kind == "sdk":
-        value = results.ToolResult(**fields)
-    left, right = socket.socketpair()
-    with left, right:
-        server = Server(left)
-        for event, member in (("turn", "tool_result_received"), ("background_tool_result", "")):
-            server._notify("window", event, member, "id", "tool", {}, value)
-            frame = receive(right)
-            result = frame["data"]["args"][3]
-            assert all(result[key] == expected for key, expected in fields.items())
-            assert "controller" not in result
+        value = ToolResult(**fields)
+    else:
+        value["controller"] = object()
+    for name in ("tool_result_received", "background_tool_result"):
+        received = []
+        _event(lambda values, *_: received.append(values), name, "id", "tool", {}, value)
+        result = received[0][3]
+        assert all(result[key] == expected for key, expected in fields.items() if key != "controller")
+        assert "controller" not in result
+        assert encode(result)
 
 
 def test_desktop_two_windows_one_process(tmp_path):
@@ -47,9 +46,12 @@ from drifox_zero import configure
 configure(Path.cwd(), mode="desktop")
 from plugins.qt_frontend.dependencies import backend_connect
 
+from drifox_zero.process_pool import start_process
+from plugins.qt_frontend.dependencies import dispatch
+hub = start_process(entry="main.py",flag="--backend-worker",post=dispatch.post)
 desktop = backend_connect()
 assert desktop is backend_connect()
-assert desktop.process.pid != os.getpid()
+assert hub.process.pid != os.getpid()
 try:
     keys = [desktop.command("", "attach", scope_id=scope) for scope in ("A", "B")]
     for key in keys:
@@ -66,8 +68,8 @@ try:
     assert desktop.state(second, "selected") == session.session_id
     desktop.command(second, "detach")
 finally:
-    desktop.close()
-assert desktop.process.returncode == 0
+    hub.close()
+assert hub.process.returncode == 0
 """
     run = subprocess.run(
         [sys.executable, "-c", script], cwd=root,

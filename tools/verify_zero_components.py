@@ -21,7 +21,8 @@ def install_backend_probe():
     """只在临时验收副本装配，正式应用不对外提供绕过审批的工具执行入口。"""
     from concurrent.futures import ThreadPoolExecutor
 
-    from plugins.backend_host.server import Server, dispatch
+    from drifox_zero.process_pool import ProcessPool as Server
+    from plugins.backend_host.dependencies import dispatch
 
     original = Server.receive
 
@@ -40,7 +41,7 @@ def install_backend_probe():
         from plugins.tool_backend.toolkit.registry import ToolRegistry
 
         name = data["name"]
-        executor = executor_for(self.windows[data["token"]])
+        executor = executor_for(data["scope"])
         entry = ToolRegistry.get_instance().get(name)
         assert executor is not None and entry is not None, name
         owner = "plugin:desktop-studio" if name == "qt_design" else "plugin:system-diagnostics"
@@ -59,11 +60,12 @@ def invoke_tool(chat, name, args, *, session=None):
     from concurrent.futures import ThreadPoolExecutor
     from drifox_zero.sdk import ToolResult
 
-    desktop = chat.backend._transport
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    desktop = CapabilityRegistry.get_instance().process_pool
     sid = chat.backend.selected_session_id if session is None else session
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(
-            desktop.channel.call, "verify_tool", token=chat.backend._key, name=name, params=args, session=sid,
+            desktop.channel.call, "verify_tool", scope=chat.backend.tool_resources.scope_id, name=name, params=args, session=sid,
         )
         while not future.done():
             yield 20

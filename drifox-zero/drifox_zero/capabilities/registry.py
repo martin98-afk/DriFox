@@ -181,6 +181,7 @@ class CapabilityRegistry:
     def __init__(self) -> None:
         # 同步发布 provider、规格和作用域。provider、清理回调及 订阅断连均在锁外执行。
         self._lock = RLock()
+        self.process_pool = None
         self._clearing = False
         self._realms = WeakValueDictionary()
         self._listeners: dict[str, dict[object, Any]] = {}
@@ -436,6 +437,8 @@ class CapabilityRegistry:
                 for key in tuple(self._direct_calls):
                     if key[1] in full:
                         revoke(self._direct_calls.pop(key, None))
+        if self.process_pool is not None:
+            self.process_pool.changed(changed)
         self._entries_version += 1
         for surface, ids in changed.items():
             if not ids.isdisjoint(self.UNGATED):

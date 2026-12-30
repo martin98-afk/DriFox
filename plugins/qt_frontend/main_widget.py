@@ -19579,30 +19579,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             parent=self.window(),
         )
 
-    def _persist_internal_delivery(self, session) -> bool:
-        """同步保存 mailbox 内部消息，供子代理/团队通知确认投递。"""
-        if session is None or getattr(session, "is_temp", False):
-            return False
-        if getattr(self, "_is_destroyed", False):
-            return False
-        current = self.session_manager.get_current_session() if self.session_manager else None
-        if current is not session:
-            return False
-        history = getattr(self, "history_manager", None)
-        if history is None:
-            return False
-        self._session_dirty = True
-        try:
-            written = self._write_session_history(session)
-            # JSON/旧存储仍有延迟保存路径，mailbox 确认必须穿透到磁盘。
-            if getattr(history, "writes_message_log", False) is not True:
-                history.flush()
-            return bool(written)
-        except Exception as exc:  # noqa: BLE001 - backend 会回滚并保留收件箱
-            self._session_dirty = True
-            logger.warning(f"[Mailbox] 内部消息同步保存失败: {exc}")
-            return False
-
     def _commit_message_change(self):
         self._session_dirty = True
         if getattr(getattr(self, "history_manager", None), "writes_message_log", False) is True:

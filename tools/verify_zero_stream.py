@@ -429,9 +429,9 @@ def drive_stream(app, root):
     assert chat._is_streaming and chat._current_assistant_card is card and not (data / "delivered").exists()
     bridge = "runtime_bridge"
     def bridge_status():
-        return backend._transport.channel.call("verify_bridge")
+        return registry.process_pool.channel.call("verify_bridge")
 
-    assert backend._transport.process.pid != os.getpid()
+    assert registry.process_pool.process.pid != os.getpid()
     bridge_generation = bridge_status()["version"]
     business = root / "plugins" / bridge / "connection.py"
     business_body = business.read_text(encoding="utf-8")

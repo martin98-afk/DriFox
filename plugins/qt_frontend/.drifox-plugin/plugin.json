@@ -23,7 +23,7 @@
     "provider.list",
     "session.invalidate",
     "service.session_service:action_queue",
-    "service.backend_host:activity",
+    "service.session_service:client_activity",
     "service.event_service:activity_feed",
     "service.session_service:agents",
     "service.runtime_service:agent_runtimes",
@@ -53,8 +53,7 @@
     "service.model_service:provider_save_plan",
     "service.event_service:run_events",
     "service.model_service:selector_data",
-    "service.backend_host:connect",
-    "service.backend_host:desktop",
+    "service.session_service:connect",
     "service.event_service:session_events",
     "service.session_service:session_hooks",
     "service.model_service:transport_choices",
@@ -145,7 +144,7 @@
     "service.tool_service:schemas",
     "service.tool_service:security_settings",
     "service.tool_service:team_members",
-    "service.backend_host:teams",
+    "service.tool_service:teams",
     "service.tool_service:template_manager",
     "service.tool_service:template_types",
     "service.tool_service:templates",
@@ -161,6 +160,16 @@
     "session.title.commit"
   ],
   "system_services": {
+    "process_pool": {
+      "exports": {
+        "host": {
+          "tool": [
+            "service.qt_frontend:live_preview",
+            "service.qt_frontend:live_rebuild"
+          ]
+        }
+      }
+    },
     "modes": ["desktop", "ui-preview", "zero-desktop"],
     "sdk": {
       "register_chat_frontend": "frontend_binding.register_chat_frontend",

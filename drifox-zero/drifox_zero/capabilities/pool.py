@@ -342,7 +342,14 @@ class CapabilityPool(Mapping):
             or ((spec := catalog.get(cap_id)) and spec.level is CapabilityLevel.HIGH)
         ):
             check = self._access_check(legacy, cap_id, binding)
-        value = None if provider is None else self._call(provider, check)
+        network = self._registry.process_pool if self._registry is not None else None
+        if not legacy and network is not None and network.imports(cap_id, self._surface):
+            if not self._plugin or self._scope is None:
+                raise CapabilityDenied(self._plugin, cap_id, self._declared, reason="restricted")
+            check = check or self._access_check(legacy, cap_id, binding)
+            value = network.bind(self._plugin, self._surface, cap_id, self._host, check)
+        else:
+            value = None if provider is None else self._call(provider, check)
         if self._surface == "runtime" and not legacy and self._registry is not None and _function(value):
             from drifox_zero.turns import route
 

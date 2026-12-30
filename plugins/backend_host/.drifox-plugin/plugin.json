@@ -12,52 +12,78 @@
   },
   "capabilities": [
     "interaction.entry.register",
-    "browser.register",
-    "browser.open",
-    "document.preview",
-    "document.preview.register",
     "service.extension_host:host_service",
     "service.foundation:dispatch",
-    "service.foundation:event_bus",
-    "service.session_service:action_queue",
-    "service.tool_service:teams",
-    "service.tool_service:results",
-    "service.session_service:agent_policy",
-    "service.frontend-gateway:serve",
-    "service.session_service:activity",
-    "service.session_service:chat_session",
-    "service.session_service:session_command",
-    "service.session_service:session_state",
-    "service.session_service:session_subscribe",
-    "service.tool_service:workspace",
-    "service.tool_service:tool_permission_controller",
-    "service.foundation:settings"
+    "service.frontend-gateway:serve"
   ],
   "system_services": {
     "implements": {
       "interaction.entries": "register_entries"
+    },
+    "launch_scopes": {
+      "desktop": "desktop",
+      "zero-desktop": "desktop"
+    },
+    "process_pool": {
+      "services": {
+        "system-im": "host"
+      },
+      "components": {
+        "system-subagent": {
+          "location": "worker",
+          "exports": {
+            "service.system-subagent:runtime": {
+              "methods": [
+                "subscribe_task",
+                "running_snapshot",
+                "get_tasks_status_with_details",
+                "list_model_profiles",
+                "inherited_turn",
+                "latest_task_for_session",
+                "list_profiles",
+                "received",
+                "task_snapshot",
+                "list_active_tasks",
+                "task_failed",
+                "get_all_active_tasks_with_details",
+                "control_thread",
+                "stop_task",
+                "cancel_task",
+                "send_result",
+                "get_running_tasks",
+                "get_finished_tasks",
+                "get_task_logs",
+                "execute_task",
+                "respond_permission"
+              ],
+              "signals": [
+                "batch_finished",
+                "permission_requested",
+                "task_started",
+                "task_finished",
+                "delivery_status"
+              ],
+              "children": {
+                "thread_store": [
+                  "find_turn",
+                  "history",
+                  "log_headers",
+                  "log_page",
+                  "thread_for_turn",
+                  "turn_headers"
+                ]
+              }
+            }
+          }
+        }
+      }
     }
   },
   "reload_paths": {
     "serve.py": [
       "services"
     ],
-    "client.py": [
-      "services"
-    ],
-    "server.py": [
-      "services"
-    ],
-    "channel.py": [
-      "services"
-    ],
     "dependencies.py": [
-      "services"
-    ],
-    "ports.py": [
-      "services"
-    ],
-    "routes.py": [
       "services"
     ]
   }

@@ -14,8 +14,32 @@
   "components": {
     "services": true
   },
-  "capabilities": ["service.backend_host:session_route"],
+  "capabilities": ["service.session_service:observe_members", "service.session_service:set_preference", "service.session_service:open_client", "service.session_service:chat_session", "service.session_service:agent_policy", "service.session_service:action_queue", "service.session_service:activity", "service.foundation:settings", "service.foundation:event_bus", "service.tool_service:workspace"],
   "system_services": {
+    "process_pool": {
+      "exports": {
+        "worker": {
+          "ui": [
+            "session.background",
+            "session.command",
+            "session.events",
+            "session.interrupt",
+            "session.library",
+            "session.list",
+            "session.new",
+            "session.read",
+            "session.send",
+            "session.state",
+            "session.thread",
+            "session.write"
+          ],
+          "runtime": [
+            "service.session_service:observe_members", "service.session_service:set_preference", "service.session_service:open_client",
+            "service.session_service:activity"
+          ]
+        }
+      }
+    },
     "turn_bound": true,
     "uses": [
       "session.session_directory",
@@ -39,6 +63,7 @@
       "session.message_merge",
       "session.messages",
       "session.session_command",
+      "session.observe_members", "session.set_preference", "session.open_client",
       "session.session_hooks",
       "session.session_io",
       "session.session_options",

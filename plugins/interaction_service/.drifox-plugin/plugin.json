@@ -12,6 +12,19 @@
   },
   "capabilities": [],
   "system_services": {
+    "process_pool": {
+      "exports": {
+        "host": {
+          "ui": [
+            "browser.open",
+            "document.preview"
+          ],
+          "tool": [
+            "browser.open"
+          ]
+        }
+      }
+    },
     "uses": [
       "interaction.entries"
     ],

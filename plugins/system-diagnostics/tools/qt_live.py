@@ -7,7 +7,7 @@ from drifox_zero.sdk import ToolResult, make_summarize_from_preview
 
 def _preview(tool_ctx, *, target="frontend", image=True):
     pool = tool_ctx.get("capabilities")
-    key = "service.qt_frontend:live_preview" if pool and "service.qt_frontend:live_preview" in pool else "service.backend_host:live_preview"
+    key = "service.qt_frontend:live_preview"
     if pool is None or key not in pool:
         return ToolResult(False, error="当前进程未提供或未授权 Qt 预览")
     try:
@@ -25,7 +25,7 @@ def _title(args):
 
 def _rebuild(tool_ctx, *, target, generation, frontend_generation):
     pool = tool_ctx.get("capabilities")
-    key = "service.qt_frontend:live_rebuild" if pool and "service.qt_frontend:live_rebuild" in pool else "service.backend_host:live_rebuild"
+    key = "service.qt_frontend:live_rebuild"
     if pool is None or key not in pool:
         return ToolResult(False, error="当前进程未提供或未授权 Qt 重建")
     try:

@@ -14,8 +14,17 @@
   "components": {
     "services": true
   },
-  "capabilities": ["service.backend_host:session_route"],
+  "capabilities": [],
   "system_services": {
+    "process_pool": {
+      "exports": {
+        "worker": {
+          "ui": [
+            "session.interaction"
+          ]
+        }
+      }
+    },
     "turn_bound": true,
     "uses": [
       "permission.rules",

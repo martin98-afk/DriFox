@@ -427,6 +427,8 @@ def reload_services(name: str, plugin, *, manager=None, source_paths: tuple[Path
         return True
     manager = manager or get_manager()
     reg = CapabilityRegistry.get_instance()
+    if reg.process_pool is not None and not reg.process_pool.owns_services(name):
+        return True
     enabled = (
         plugin is not None
         and not plugin_inactive(plugin)

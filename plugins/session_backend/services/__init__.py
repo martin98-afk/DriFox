@@ -1,3 +1,21 @@
+def _update_setting(*args, **kwargs):
+    from .view import update_setting
+
+    return update_setting(*args, **kwargs)
+
+
+def _observe(*args, **kwargs):
+    from .view import observe
+
+    return observe(*args, **kwargs)
+
+
+def _open_client(*args, **kwargs):
+    from .view import open_client
+
+    return open_client(*args, **kwargs)
+
+
 def _command(*args, **kwargs):
     from .clients import command
 
@@ -43,6 +61,9 @@ def _register(services):
     from ..capabilities.background_session import background_session
 
     register(services)
+    services.provide("open_client", _open_client)
+    services.provide("observe_members", _observe)
+    services.provide("set_preference", _update_setting)
     services.provide("session_command", _command)
     services.provide("session_state", _state)
     services.provide("session_subscribe", _subscribe)
