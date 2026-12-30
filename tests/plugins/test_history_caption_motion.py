@@ -95,11 +95,40 @@ def test_history_title_reserves_space_only_while_hovered(qtbot, monkeypatch):
     """)
     assert js("titleRow.querySelector('.time') === null") is True
     assert js("titleRow.querySelector('.caption-text').textContent") == title
-    assert js("getComputedStyle(titleBox, '::before').backgroundImage.includes('linear-gradient')") is True
     assert js("actionBox.getBoundingClientRect().width") == 0
     full_width = js("titleBox.clientWidth")
-    js("titleRow.classList.add('pointer-hover')")
+    assert js("titleBox.firstElementChild.scrollWidth > titleBox.clientWidth") is True
+    no_title_background = """(() => {
+        const overlay = getComputedStyle(titleBox, '::before').backgroundImage;
+        return getComputedStyle(titleBox).backgroundColor === 'rgba(0, 0, 0, 0)' &&
+            (overlay === '' || overlay === 'none');
+    })()"""
+    assert js(no_title_background) is True
+    fade_levels = "[...titleBox.querySelectorAll('.caption-fade')].map(n => Number(getComputedStyle(n).opacity))"
+    qtbot.waitUntil(lambda: len(js(fade_levels)) >= 2)
+    levels = js(fade_levels)
+    assert levels == sorted(set(levels), reverse=True)
+    assert 0 < min(levels) < max(levels) < 1
+    assert js("titleBox.textContent") == title
+    js("titleBox.dataset.slide = ''")
+    assert all(level == 1 for level in js(fade_levels))
+    js("titleBox.removeAttribute('data-slide')")
+    assert js(fade_levels) == levels
+    initial_faded = js("titleBox.querySelector('.caption-fade').textContent")
+    js("titleRow.classList.add('pointer-hover', 'current')")
     assert js("actionBox.getBoundingClientRect().width") > 0
     assert js("titleBox.clientWidth") < full_width
-    js("titleRow.classList.remove('pointer-hover')")
+    assert js(no_title_background) is True
+    faded_text = "titleBox.querySelector('.caption-fade')?.textContent || ''"
+    qtbot.waitUntil(lambda: js(faded_text) not in ('', initial_faded))
+    js("titleRow.classList.remove('pointer-hover', 'current')")
     assert js("titleBox.clientWidth") == full_width
+    qtbot.waitUntil(lambda: js(faded_text) == initial_faded)
+    page.resize(700, 360)
+    qtbot.waitUntil(lambda: js(fade_levels) == [])
+    page.resize(300, 360)
+    qtbot.waitUntil(lambda: js(faded_text) == initial_faded)
+    js("updateRow(titleRow, {...titleRow._item, title: '短标题'})")
+    assert js("titleBox.firstElementChild.scrollWidth < titleBox.clientWidth") is True
+    assert js(fade_levels) == []
+    assert js(no_title_background) is True

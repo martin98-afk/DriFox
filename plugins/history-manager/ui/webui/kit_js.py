@@ -114,25 +114,29 @@ function refreshIcons(root) {
 
 /* ── 文本省略与高亮 ───────────────────────────────── */
 /* Servo 不实现 text-overflow/line-clamp：按实际宽度二分截断，尾部补省略号 */
-function highlightInto(node, text, query) {
+function highlightInto(node, text, query, append = null) {
     const q = (query || '').trim();
     const lower = text.toLowerCase();
     const lq = q.toLowerCase();
     let idx = q ? lower.indexOf(lq) : -1;
     // 仅标题命中时，摘要通常没有变化，保留原来的文本节点和排版。
-    if (idx < 0) {
+    if (idx < 0 && !append) {
         if (node.firstElementChild || node.textContent !== text) node.textContent = text;
         return;
     }
+    append ||= (start, end, marked) => {
+        const part = text.slice(start, end);
+        node.appendChild(marked ? el('mark', 'hl', part) : document.createTextNode(part));
+    };
     node.textContent = '';
     let pos = 0;
     while (idx >= 0) {
-        if (idx > pos) node.appendChild(document.createTextNode(text.slice(pos, idx)));
-        node.appendChild(el('mark', 'hl', text.slice(idx, idx + q.length)));
+        if (idx > pos) append(pos, idx, false);
+        append(idx, idx + q.length, true);
         pos = idx + q.length;
         idx = lower.indexOf(lq, pos);
     }
-    if (pos < text.length) node.appendChild(document.createTextNode(text.slice(pos)));
+    if (pos < text.length) append(pos, text.length, false);
 }
 // 同一批摘要使用相同字体。只在离屏画布量候选字符串，不用每个前缀都改一次真实行。
 let summaryContext;

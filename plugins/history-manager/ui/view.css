@@ -405,36 +405,14 @@ html.run-state-overlay #root .tree-body:not(.run-state-scrolling):not(.run-state
     -webkit-mask-image: none;
     mask-image: none;
 }
-/* 会话标题吃满剩余宽度。用真实底色渐变覆盖末端，Servo 不依赖 mask-image。 */
-.tree-body .history .caption, .tree-body .archived .caption {
-    flex: 1;
-    position: relative;
-}
-.tree-body :is(.history, .archived) .caption::before {
-    content: "";
-    position: absolute;
-    z-index: 1;
-    inset: 0 0 0 auto;
-    width: 24px;
-    background:
-        linear-gradient(to right, transparent, var(--caption-hover, transparent)),
-        linear-gradient(to right, transparent, var(--caption-edge, var(--panel-solid)));
-    pointer-events: none;
-}
-.tree-body :is(.history, .archived):is(:hover, .pointer-hover) {
-    --caption-hover: var(--hover);
-}
-#root .tree-body :is(.history, .archived).current {
-    --caption-edge: color-mix(in srgb, var(--text) 7%, var(--panel-solid));
-}
-#root .tree-body :is(.history, .archived).key-active {
-    --caption-edge: color-mix(in srgb, var(--accent) 11%, var(--panel-solid));
-}
-#root .tree-body :is(.history, .archived).opening {
-    --caption-edge: color-mix(in srgb, var(--accent) 10%, var(--panel-solid));
-}
-.tree-body :is(.history, .archived) .caption[data-slide]::before { display: none; }
+/* 会话标题占满剩余宽度，只降低右缘文字透明度，不覆盖侧栏底色。 */
+.tree-body .history .caption, .tree-body .archived .caption { flex: 1; text-overflow: clip; }
 .tree-body .caption-text { display: inline-block; }
+.tree-body .caption-fade-0 { opacity: .84; }
+.tree-body .caption-fade-1 { opacity: .62; }
+.tree-body .caption-fade-2 { opacity: .39; }
+.tree-body .caption-fade-3 { opacity: .16; }
+.tree-body .caption[data-slide] .caption-fade { opacity: 1; }
 #root .tree-body .pick.branch-caption::after {
     content: "分支";
     flex: none;

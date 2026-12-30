@@ -288,6 +288,7 @@ const list = kit.list(host, {
     virtualThreshold: () => searchTop !== null ? 0 : treeWasVirtual ? 80 : 100,
     // 虚拟列表/尺寸变化自己 rAF 重排行（不经过 draw）→ 行重排后再同步覆盖层坐标
     onRender: () => {
+        syncCaptionFades();
         scheduleResizeColumns();
         scheduleRunStateOverlay();
         if (marked.size) paintSelection();
@@ -346,6 +347,117 @@ function fit(text, cls, fade) {
     if (fade) span.dataset.fade = '';
     return span;
 }
+
+// 只量已经挂载的会话标题；尺寸观察覆盖右侧按钮/徽标显隐，不在滚动或动效中轮询。
+const captionFadeWidth = 24;
+const captionSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
+const observedCaptions = new Set();
+const pendingCaptions = new Set();
+const captionObserver = window.ResizeObserver && new ResizeObserver(entries => {
+    for (const {target} of entries) queueCaptionFade(target);
+});
+let captionFadeFrame = 0;
+let captionMeasureContext;
+function syncCaptionFades() {
+    const mounted = new Set(host.querySelectorAll(':is(.history, .archived) .caption'));
+    for (const box of observedCaptions) {
+        if (!mounted.has(box)) {
+            captionObserver?.unobserve(box);
+            observedCaptions.delete(box);
+        }
+    }
+    for (const box of mounted) {
+        if (!observedCaptions.has(box)) {
+            observedCaptions.add(box);
+            captionObserver?.observe(box);
+        }
+        queueCaptionFade(box);
+    }
+}
+function queueCaptionFade(box) {
+    pendingCaptions.add(box);
+    if (captionFadeFrame) return;
+    captionFadeFrame = requestAnimationFrame(() => {
+        captionFadeFrame = 0;
+        // 先读所有尺寸，再更新文字节点，避免逐行触发同步布局。
+        const updates = [];
+        for (const caption of pendingCaptions) {
+            if (!host.contains(caption)) continue;
+            const change = measureCaptionFade(caption);
+            if (change) updates.push(change);
+        }
+        pendingCaptions.clear();
+        for (const update of updates) update();
+    });
+}
+function measureCaptionFade(box) {
+    const text = box.firstElementChild;
+    const full = text.textContent;
+    const width = box.clientWidth;
+    if (!width || box.hasAttribute('data-slide')) return;
+    const natural = text.scrollWidth;
+    const sig = JSON.stringify([full, width, query, visualRevision]);
+    if (text._captionFadeSig === sig) return;
+    const steps = [];
+    if (natural > width) {
+        const ends = captionSegmenter ? Array.from(captionSegmenter.segment(full),
+            part => part.index + part.segment.length) : Array.from(full, ch => ch.length);
+        if (!captionSegmenter) for (let i = 1; i < ends.length; i++) ends[i] += ends[i - 1];
+        // Servo 的 Range 返回整个文本节点的框；用同字体 Canvas 量前缀，并对齐 DOM 总宽。
+        const ctx = captionMeasureContext ||= document.createElement('canvas').getContext('2d');
+        if (ctx) {
+            ctx.font = getComputedStyle(text).font;
+            const printable = value => value.replace(/[\t\n\r\f ]+/g, ' ').trimStart();
+            const total = ctx.measureText(printable(full).trimEnd()).width;
+            if (total > 0) {
+                const advance = end => ctx.measureText(printable(full.slice(0, end))).width * natural / total;
+                const fadeWidth = Math.min(width, captionFadeWidth);
+                const start = width - fadeWidth;
+                let lo = 0, hi = ends.length;
+                while (lo < hi) {
+                    const mid = (lo + hi) >> 1;
+                    if (advance(ends[mid]) <= start) lo = mid + 1;
+                    else hi = mid;
+                }
+                // 按可见部分的中心取透明度，只切分右缘附近，不拆整行文字。
+                let left = lo ? advance(ends[lo - 1]) : 0;
+                for (let i = lo; i < ends.length && left < width; i++) {
+                    const right = advance(ends[i]);
+                    const center = (Math.max(start, left) + Math.min(width, right)) / 2;
+                    const level = Math.min(3, Math.floor(4 * (center - start) / fadeWidth));
+                    steps.push([ends[i - 1] || 0, ends[i], level]);
+                    left = right;
+                }
+            }
+        }
+    }
+    const paint = JSON.stringify([full, query, steps]);
+    return () => {
+        text._captionFadeSig = sig;
+        if (text._captionFadePaint === paint) return;
+        text._captionFadePaint = paint;
+        if (!steps.length) return highlightInto(text, full, query);
+        highlightInto(text, full, query, (start, end, marked) => {
+            const parent = marked ? el('mark', 'hl') : text;
+            function append(from, to, level) {
+                if (to <= from) return;
+                const value = full.slice(from, to);
+                parent.append(level == null ? document.createTextNode(value) :
+                    el('span', 'caption-fade caption-fade-' + level, value));
+            }
+            for (const [from, to, level] of steps) {
+                if (from >= end) break;
+                if (to <= start) continue;
+                append(start, from);
+                append(Math.max(start, from), Math.min(end, to), level);
+                start = Math.min(end, to);
+            }
+            append(start, end);
+            if (marked) text.append(parent);
+        });
+    };
+}
+window.addEventListener('resize', syncCaptionFades);
 
 // 会话/项目标题 hover 滑动：溢出时按超出量平移内层文本展示全文。
 // Servo 每次平移都可能重绘页面。按实际经过时间插值，单程最多 36 步，迟到的帧直接跳过。
@@ -409,6 +521,7 @@ function stopCaptionSlide(row) {
         slide.box.style.removeProperty('--read-position');
     }
     if (slide.text) slide.text.style.transform = '';
+    if (slide.box && observedCaptions.has(slide.box)) queueCaptionFade(slide.box);
     row._slide = null;
 }
 
@@ -1262,8 +1375,9 @@ function updateRow(node, item) {
         parts.title = item.title;
         const title = chatCaption(b, item);
         parts.captionText.textContent = title;
-        parts.captionText.dataset.full = title;
-        parts.captionText._fitSig = '';
+        parts.captionText._captionFadePaint = null;
+        parts.captionText._captionFadeSig = null;
+        queueCaptionFade(parts.caption);
         if (node._slide) stopCaptionSlide(node);
     }
     if (node._item.desc !== item.desc) b.setAttribute('aria-description', item.desc || '');
@@ -1714,7 +1828,7 @@ function renderChat(node,item) {
     b.removeAttribute('title');
     b.setAttribute('aria-description', item.desc || '');
     const caption = el('span', 'caption');
-    const captionText = fit(chatCaption(b, item), 'caption-text', true);
+    const captionText = el('span', 'caption-text', chatCaption(b, item));
     caption.append(captionText);
     let detail = null;
     if (item.zone === 'search') {
