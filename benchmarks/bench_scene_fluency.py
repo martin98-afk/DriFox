@@ -1161,6 +1161,9 @@ def main() -> int:
     if render_settings.get("share_gl_contexts", True):
         QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication.instance() or QApplication(["scene-probe"])
+    from plugins.qt_frontend.dispatch import install_dispatcher
+
+    install_dispatcher()
     platform_name = QApplication.platformName()
     print(f"[platform] platformName={platform_name}", flush=True)
     native_platform = "cocoa" if sys.platform == "darwin" else "windows"
