@@ -10,7 +10,7 @@ from contextlib import ExitStack, redirect_stdout
 from .dependencies import dispatch, plugin_host
 
 
-def run(args):
+def run(*, port=None, stdio=False):
     from drifox_zero.sdk import pool_for
     from loguru import logger
 
@@ -28,12 +28,12 @@ def run(args):
         stack.callback(host.stop)
         host.start_runtime()
         ready = {"type": "ready", "version": 1}
-        if args.port is not None or args.stdio:
-            pool = pool_for(plugin="cli", surface="ui")
+        if port is not None or stdio:
+            pool = pool_for(plugin="backend_host", surface="ui")
             name = "service.frontend-gateway:serve"
             if pool is None or name not in pool:
                 raise RuntimeError("未找到可用的前端网关服务")
-            bridge = pool[name](port=args.port, stdio=args.stdio, output=output, stopped=stopped, token=token)
+            bridge = pool[name](port=port, stdio=stdio, output=output, stopped=stopped, token=token)
             stack.callback(bridge["close"])
             ready.update(bridge["address"])
         print(json.dumps(ready), file=output, flush=True)

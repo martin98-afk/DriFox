@@ -64,6 +64,16 @@ def main():
     from pathlib import Path
     from drifox_zero import configure
 
+    if "--backend-worker" in sys.argv[1:]:
+        import socket
+
+        with socket.socket(fileno=int(os.environ.pop("DRIFOX_BACKEND_FD"))) as channel:
+            channel.set_inheritable(False)
+            configure(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent, mode="cli")
+            from drifox_zero.application import launch
+
+            return launch("backend", channel)
+
     # 分发根选定后不可切换。预览使用自己的配置、历史、插件与单实例锁。
     preview = "--zero-preview" in sys.argv[1:]
     mode = "zero-desktop" if preview or "--zero-desktop" in sys.argv[1:] else "desktop"

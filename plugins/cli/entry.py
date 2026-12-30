@@ -250,12 +250,12 @@ def main():
         if code := run(args):
             parser.exit(code)
     elif subcommand == "serve":
-        from .serve import run
+        from .dependencies import backend_serve
 
         if args.port is not None and (args.stdio or not 0 <= args.port <= 65535):
             parser.error("--port 需要 0 到 65535 之间的整数，不能与 --stdio 同用")
         try:
-            run(args)
+            backend_serve(port=args.port, stdio=args.stdio)
         except (RuntimeError, ValueError, OSError) as exc:
             parser.exit(1, f"{exc}\n")
     elif subcommand == "turns":

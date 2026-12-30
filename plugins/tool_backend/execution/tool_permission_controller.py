@@ -624,6 +624,29 @@ class ToolPermissionController:
     #  状态复制(用于窗口复制/分支)
     # ===================================================================
 
+    def snapshot(self):
+        """仅传输本窗口的权限选择，不导出监听器和配置对象。"""
+        return {
+            "user": self._user_tool_toggles,
+            "behavior": self._user_tool_off_behavior,
+            "policies": self._user_tool_policies,
+            "active": self._active_tool_toggles,
+            "active_behavior": self._active_tool_off_behavior,
+            "active_policies": self._active_tool_policies,
+            "agent": self._active_agent_name,
+            "modified": sorted(self._user_modified),
+        }
+
+    def restore_snapshot(self, data):
+        self._user_tool_toggles = dict(data["user"])
+        self._user_tool_off_behavior = data["behavior"]
+        self._user_tool_policies = dict(data["policies"])
+        self._active_tool_toggles = dict(data["active"])
+        self._active_tool_off_behavior = data["active_behavior"]
+        self._active_tool_policies = dict(data["active_policies"])
+        self._active_agent_name = data["agent"]
+        self._user_modified = set(data["modified"])
+
     def copy_state_from(self, other: "ToolPermissionController"):
         """从另一个 controller 复制完整状态(用于窗口复制/分支)"""
         self._user_tool_toggles = dict(other._user_tool_toggles)

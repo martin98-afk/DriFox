@@ -285,12 +285,12 @@ def local_session_client(qapp):
     """经实际能力池连接桌面适配器与引擎。测试可在引擎侧单独替换模型或执行器。"""
     from uuid import uuid4
 
-    from plugins.session_backend.services.clients import by_scope
+    from plugins.session_backend.services import clients
     from plugins.qt_frontend.session_client import SessionClient
 
     scope = uuid4().hex
-    client = SessionClient(scope, None)
-    backend = by_scope(scope).backend
+    client = SessionClient(scope, None, transport=clients)
+    backend = clients.by_scope(scope).backend
     try:
         yield client, backend
     finally:

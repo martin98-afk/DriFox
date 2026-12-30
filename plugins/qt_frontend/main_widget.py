@@ -1539,12 +1539,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             initial_workdir = None
         else:
             initial_workdir = str(Path(__file__).resolve().parents[2])
-        self.backend.initialize(
-            get_model_config=self._get_current_model_config,
-            get_session_model_config=self._get_session_model_config,
-            prepare_attachments=self._prepare_background_attachments,
-            workdir=initial_workdir,
-        )
+        self.backend.initialize(workdir=initial_workdir)
         # ── 批4：backend 延迟创建迁移至队列（N16-N19）+ 前置保护任务（4-0a/N21）──
         q = self._deferred_queue
         q.register(
@@ -1632,9 +1627,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.backend.tool_resources.set_current_project(self._current_project)
         # 从后端获取组件（前端只负责 UI 逻辑）
         self.history_manager = self.backend.history_manager
-        # 子代理/团队 mailbox 消息必须在确认写库后才算投递成功。
-        # 这条回调绕过普通用户发送链，不创建用户轮次。
-        self.backend.set_internal_delivery_persistor(self._persist_internal_delivery)
         self.session_store = self.backend.session_store
         self.session_manager = self.backend.session_manager
         # 会话卡片缓存只保存轻量状态快照，不再保存整组 QWidget / QWebEngineView 对象

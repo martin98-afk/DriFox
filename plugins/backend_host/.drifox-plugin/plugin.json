@@ -1,0 +1,52 @@
+{
+  "name": "backend_host",
+  "display_name": {
+    "zh": "独立后端"
+  },
+  "description": "管理无窗口服务进程、桌面会话连接与反向交互",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "interaction.entry.register",
+    "browser.register",
+    "browser.open",
+    "document.preview",
+    "document.preview.register",
+    "service.extension_host:host_service",
+    "service.foundation:dispatch",
+    "service.frontend-gateway:serve",
+    "service.session_service:activity",
+    "service.session_service:chat_session",
+    "service.session_service:session_command",
+    "service.session_service:session_state",
+    "service.session_service:session_subscribe",
+    "service.tool_service:workspace",
+    "service.tool_service:tool_permission_controller"
+  ],
+  "system_services": {
+    "implements": {
+      "interaction.entries": "register_entries"
+    }
+  },
+  "reload_paths": {
+    "serve.py": [
+      "services"
+    ],
+    "client.py": [
+      "services"
+    ],
+    "server.py": [
+      "services"
+    ],
+    "channel.py": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ]
+  }
+}

@@ -28,7 +28,7 @@
     "service.foundation:http_client",
     "service.foundation:paths",
     "service.foundation:settings",
-    "service.frontend-gateway:serve",
+    "service.backend_host:serve",
     "service.session_storage:active",
     "service.session_storage:storage",
     "service.tool_service:catalog",
@@ -58,9 +58,6 @@
       "services"
     ],
     "plugin_contracts.py": [
-      "services"
-    ],
-    "serve.py": [
       "services"
     ],
     "session_client.py": [
