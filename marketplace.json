@@ -90,7 +90,7 @@
         },
         {
             "name": "backend_host",
-            "description": "管理无窗口服务进程、桌面会话连接与反向交互",
+            "description": "声明桌面执行进程与无窗口服务入口",
             "version": "1.0.0",
             "author": "unknown",
             "license": "GPL-3.0-or-later",
