@@ -17,7 +17,7 @@ def run_scoped(*args, agent_runtime="", **kwargs):
     return version.run(_run, driver, *args, **kwargs)
 
 
-def _run(driver, session_id, messages, tools, *, config, complete, invoke, cancelled, max_requests):
+def _run(driver, session_id, messages, tools, *, config, complete, invoke, cancelled, max_requests, plan_batch=None):
     schemas = deepcopy([tool.get("function", tool) for tool in tools])
     allowed = {schema["name"] for schema in schemas}
     pending = {}
@@ -50,6 +50,8 @@ def _run(driver, session_id, messages, tools, *, config, complete, invoke, cance
                     if not cid or cid in pending:
                         raise ValueError("工具调用标识缺失或重复")
                     pending[cid] = (call["name"], deepcopy(call["arguments"]))
+                if pending and plan_batch is not None and getattr(driver, "parallel_tool_calls", False) is True:
+                    plan_batch(response["calls"])
                 settled = not pending
                 return response
             except Exception as exc:

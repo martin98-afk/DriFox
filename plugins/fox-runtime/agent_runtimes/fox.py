@@ -387,6 +387,7 @@ class FoxRuntime:
         Thread(target=copy_context().run, args=(prepare, events), daemon=True, name="RuntimeInput").start()
 
     create_session = staticmethod(FoxSession)
+    parallel_tool_calls = True
     id = "fox-runtime"
     label = "Fox Runtime"
     description = "主对话、工具租约、证据验收与本地执行策略学习"

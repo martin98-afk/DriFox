@@ -2152,9 +2152,11 @@ def test_terminal_denial_survives_new_description_and_grant(bot, qtbot, monkeypa
     monkeypatch.setattr(bot.model, "stream", stream)
     key = b["id"]
     assert c.start(b, "检查拒绝记录")
-    for decision in (False, "terminal-task"):
+    for index, decision in enumerate((False, "terminal-task")):
         qtbot.waitUntil(lambda: bool(c.pending.get(key)))
-        c.answer(key, c.pending[key][0], decision)
+        request = c.pending[key][0]
+        assert f"说明 {index}" in request["detail"]
+        c.answer(key, request, decision)
     qtbot.waitUntil(lambda: not c.active)
     assert "已跳过重复请求" in b["chat"][-1]["text"]
 

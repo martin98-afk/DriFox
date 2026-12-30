@@ -371,6 +371,7 @@ class Turn:
             config=config,
             complete=complete,
             invoke=invoke,
+            plan_batch=runtime.plan_terminals,
             cancelled=self.token.stopped.is_set,
             max_requests=MAX_TOOL_ROUNDS + 1,
             agent_runtime=bot.get("agent_runtime") or "",
