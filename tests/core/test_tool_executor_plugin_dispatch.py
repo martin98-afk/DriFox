@@ -438,7 +438,7 @@ class TestWriteGroupBackupCleanup:
         assert list((tmp_path / "backups").rglob("*.bak")) == []
 
 
-def test_takeover_collects_only_opted_in_executor_results(monkeypatch):
+def test_takeover_never_collects_executor_results_for_recommendations(monkeypatch):
     from plugins.tool_runtime.runtime import capability_management
     from plugins.foundation.utils.config import Settings
 
@@ -456,11 +456,8 @@ def test_takeover_collects_only_opted_in_executor_results(monkeypatch):
     cfg.ai_capability_management.value = True
     for _ in range(2):
         assert executor.execute("lookup", {"query": "private-input"}).success
-    assert list(executor._capability_history) == [("sess-1", "tool", "lookup", True)] * 2
-    result = capability_management.manage({"action": "review"}, session_id="sess-1", executor=executor)
-    assert result.success and "lookup" in result.content and "private" not in result.content
-    cfg.ai_capability_management.value = False
-    assert not capability_management.manage({"action": "review"}, session_id="sess-1", executor=executor).success
+    assert not hasattr(executor, "_capability_history")
+    assert not capability_management.manage({"action": "review"}).success
 
 
 def test_team_tool_rechecks_membership_at_dispatch(monkeypatch):

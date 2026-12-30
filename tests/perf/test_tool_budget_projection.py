@@ -8,7 +8,7 @@ import pytest
 
 from plugins.assistant_hub.tools import schema_filter
 from plugins.tool_runtime.toolkit.tool_loading import fit_tool_budget, project_tools
-from tests.core.test_capability_learning import lab as lab
+from tests.core.tool_discovery_fixtures import lab as lab
 from tests.core.test_coding_discovery import coding as coding
 from tests.core.test_tools_schema_snapshot import _engine, _FakeAgentMgr
 
@@ -18,15 +18,16 @@ def test_frozen_budget_projection(coding, monkeypatch):
     team_only = coding.reg.team_only_tools()
     available = [s for s in coding.schemas if s["function"]["name"] not in team_only]
     schemas = schema_filter.filter_tools_schema(available, {"ai_capability_management": False})
-    tools = project_tools(schemas, coding.cfg, summarize=True)
-    full = project_tools(available, coding.cfg, summarize=True)
+    tools = project_tools(schemas, coding.cfg)
+    full = project_tools(available, coding.cfg)
 
     def chars(items):
         return len(json.dumps(items, ensure_ascii=False, separators=(",", ":")))
 
     assert [s["function"]["name"] for s in tools] == [s["function"]["name"] for s in full]
-    assert chars(tools) < chars(full)
-    print(f"tools={len(tools)} full_chars={chars(full)} projected_chars={chars(tools)}")
+    assert tools == full  # 查询协议不再随接管开关增删参数。
+    assert chars(tools) < chars(available)
+    print(f"tools={len(tools)} full_chars={chars(available)} projected_chars={chars(tools)}")
     engine = _engine(_FakeAgentMgr(tools))
     snap = dict(tools=tools, pins=set(), hash="frozen")
     monkeypatch.setattr(engine, "_get_tools_snapshot", lambda sid: snap)

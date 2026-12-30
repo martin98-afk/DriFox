@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
@@ -51,88 +51,6 @@ def summary_failure_reason(error: Exception) -> str:
             return "summary_request_too_large"
         return "provider_error"
     return "unknown"
-
-
-def _split_steering(history: list[dict]) -> tuple[list[dict], list[tuple[int, dict]]]:
-    """按宿主标记分离临时提示，索引指向去掉提示后的下一条消息。"""
-    notes = []
-    stable = []
-    start = 0
-    for index, item in enumerate(history):
-        if item.get("_turn_steering") is True and item.get("role") == "user":
-            # 只复制提示之间的连续区间，不再逐条复查整份历史。
-            if start == 0:
-                stable = history[:index]
-            elif start < index:
-                stable.extend(history[start:index])
-            notes.append((len(stable), item))
-            start = index + 1
-    if not notes:
-        return history, notes
-    if start < len(history):
-        stable.extend(history[start:])
-    return stable, notes
-
-
-def _steering_calls(projected: list[dict], missing: Iterable[dict]) -> dict[str, int]:
-    """只为投影后无法按对象定位的后继查调用 ID，重复 ID 取最后一次。"""
-    wanted = {
-        call["id"]
-        for msg in missing
-        for call in msg.get("tool_calls") or ()
-        if isinstance(call, dict) and call.get("id")
-    }
-    calls = {}
-    if wanted:
-        for i in range(len(projected) - 1, -1, -1):
-            for call in projected[i].get("tool_calls") or ():
-                if isinstance(call, dict) and (call_id := call.get("id")) in wanted:
-                    calls[call_id] = i
-                    wanted.remove(call_id)
-            if not wanted:
-                break
-    return calls
-
-
-def _restore_steering(projected: list[dict], history: list[dict], notes: list[tuple[int, dict]]) -> list[dict]:
-    """按后继消息定位，不在调用和结果之间插入提示。已被摘要取代的旧调用不再要求重做。"""
-    # 尾部提示不需要定位。中间提示只查其后继，逆序扫描保留同一对象的最后位置。
-    pending = {id(history[offset]): history[offset] for offset, _ in notes if offset != len(history)}
-    restored = list(projected)
-    if not pending:
-        restored.extend(note for _, note in notes)
-        return restored
-    positions = {}
-    for i in range(len(projected) - 1, -1, -1):
-        key = id(projected[i])
-        if key in pending:
-            positions[key] = i
-            del pending[key]
-            if not pending:
-                break
-    calls = _steering_calls(projected, pending.values()) if pending else {}
-    for offset, note in reversed(notes):
-        if offset == len(history):
-            restored.insert(len(projected), note)
-            continue
-        anchor = history[offset]
-        index = positions.get(id(anchor))
-        if index is None and calls:
-            for call in anchor.get("tool_calls") or ():
-                if isinstance(call, dict) and call.get("id") in calls:
-                    index = calls[call["id"]]
-                    break
-        if note.get("_historical") and (
-            not index
-            or not offset
-            or projected[index - 1] != history[offset - 1]
-            or projected[index] != anchor
-        ):
-            # 已压缩或替换的工具组不能把旧提示带到别的调用前。
-            continue
-        if index is not None and projected[index].get("role") != "tool":
-            restored.insert(index, note)
-    return restored
 
 
 def request_history(messages: list[dict]) -> list[dict]:
@@ -414,10 +332,7 @@ class RequestContext:
         self._tools_tokens = tools_tokens
         first = messages[0] if messages else {}
         system = first.get("role") == "system" and not first.get("_hook_event")
-        raw_history = messages[1:] if system else messages
-        history, notes = _split_steering(raw_history)
-        # 仍为临时提示预留完整输入预算。检查点的原文索引只针对可持久化的历史。
-        reserved = tools_tokens + base_tokens.count_messages_tokens([note for _, note in notes], model=model)
+        history = messages[1:] if system else messages
         pipeline = ContextPipeline()
 
         def project(summary: str = ""):
@@ -426,12 +341,12 @@ class RequestContext:
                 config,
                 system_content=str(first.get("content") or "") if system else "",
                 cache=self.cache,
-                tools_tokens=reserved,
+                tools_tokens=tools_tokens,
                 reported_tokens=reported,
                 summary_text=summary,
             )
 
-        overhead = reserved + (base_tokens.count_messages_tokens([first], model=model) if system else 0)
+        overhead = tools_tokens + (base_tokens.count_messages_tokens([first], model=model) if system else 0)
         if overhead >= resolve_context_budget(config):
             raise ContextBudgetError("[上下文超限] 系统指令与工具定义已占满输入预算，请减少工具或输出预留。")
         view = project()
@@ -494,6 +409,5 @@ class RequestContext:
         if view.messages == history:
             result = messages
         else:
-            projected = _restore_steering(view.messages, history, notes) if notes else view.messages
-            result = [first, *projected] if system else projected
+            result = [first, *view.messages] if system else view.messages
         return pipeline.filter_request(result, config, projected=True)

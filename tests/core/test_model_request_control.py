@@ -3,7 +3,6 @@
 import json
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 
 import httpx
@@ -11,7 +10,6 @@ import openai
 import pytest
 
 from plugins.conversation_engine.core.context.request import collect_summary
-from plugins.tool_runtime.runtime import tool_selection
 from plugins.conversation_engine.core.workers.model_exchange import ModelExchange
 from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
 from plugins.conversation_engine.contracts.context_policy import SummaryRequest
@@ -51,7 +49,7 @@ def worker_for(cfg):
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
-@pytest.mark.parametrize("caller", ("main", "subagent", "summary", "selection"))
+@pytest.mark.parametrize("caller", ("main", "subagent", "summary"))
 def test_write_timeouts_share_one_budget(protocols, monkeypatch, protocol, caller):
     requests = []
     cfg = config(protocol)
@@ -86,12 +84,9 @@ def test_write_timeouts_share_one_budget(protocols, monkeypatch, protocol, calle
         finally:
             if agent._api_client:
                 agent._api_client.close()
-    elif caller == "summary":
-        assert collect_summary(SummaryRequest(MESSAGES, 128), cfg, protocols.resolve(protocol), lambda: False) == ""
     else:
-        assert tool_selection._complete(cfg, "s", MESSAGES, lambda: False, 3.0) == ""
-        assert max(requests[0].extensions["timeout"].values()) <= 3.0
-    assert len(requests) == (1 if caller == "selection" else 2)
+        assert collect_summary(SummaryRequest(MESSAGES, 128), cfg, protocols.resolve(protocol), lambda: False) == ""
+    assert len(requests) == 2
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
@@ -233,33 +228,6 @@ def test_quota_exhausted_429_fails_fast_with_error_card(protocols, monkeypatch, 
         assert messages == ["[配额不足] 模型用量已达上限（HTTP 429），请稍后再试或切换模型。"]
     finally:
         worker._close_http_client()
-
-
-def test_expired_selection_releases_slots_and_discards_late_output(monkeypatch):
-    release = threading.Event()
-    entered = threading.Barrier(5)
-    monkeypatch.setattr(tool_selection, "_SLOTS", threading.BoundedSemaphore(4))
-    monkeypatch.setattr(tool_selection, "_THREADS", threading.BoundedSemaphore(8))
-
-    def slow(_config, sid, messages, cancelled, timeout):
-        if sid == "new":
-            return "accepted"
-        entered.wait(timeout=3)
-        release.wait(5)
-        return "late"
-
-    def run(sid):
-        return tool_selection._bounded_call({}, sid, MESSAGES, lambda: False, time.monotonic() + 0.3)
-
-    monkeypatch.setattr(tool_selection, "_complete", slow)
-    with ThreadPoolExecutor(4) as executor:
-        try:
-            futures = [executor.submit(run, "old") for _ in range(4)]
-            entered.wait(timeout=3)
-            assert [f.result(timeout=2) for f in futures] == [""] * 4
-            assert run("new") == "accepted"
-        finally:
-            release.set()
 
 
 def test_deadline_is_shared_by_fallback_and_retry():

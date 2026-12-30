@@ -455,14 +455,6 @@ def _session_schemas(result: List[Dict], builtin_tools, session_id: str, project
         ctx: Dict[str, Any] = {"session_id": session_id}
         if projection is not None:
             ctx["tool_projection"] = projection
-            # 仅在建立主会话快照时传递接管开关，逐次权限检查不需要读取配置。
-            try:
-                from ..dependencies import base_settings
-
-                ctx["ai_capability_management"] = base_settings().ai_capability_management.value is True
-            except Exception:
-                # 配置未就绪也必须继续执行会话权限过滤。
-                pass
         result = ToolRegistry.get_instance().apply_schema_filters(result, ctx)
     except Exception as e:
         logger.warning(f"[BuiltinTools] schema 过滤失败，返回全量: {e}")

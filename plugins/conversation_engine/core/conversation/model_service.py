@@ -5,6 +5,19 @@ import time
 from ..workers.model_exchange import ModelExchange, resolve_context_budget
 
 
+def model_info(config):
+    """只公开模型标识和预算。供应商密钥和请求头由模型适配层持有。"""
+    name = str(config.get("模型名称") or config.get("model") or "").strip()
+    if not name:
+        raise ValueError("还未选择模型")
+    window = resolve_context_budget(config)
+    try:
+        cap = int(config.get("max_tokens") or 8192)
+    except TypeError, ValueError:
+        cap = 8192
+    return dict(id=name, context_window=window, max_tokens=min(window, cap if cap > 0 else 8192))
+
+
 class SessionModel(ModelExchange):
     def __init__(self, owner):
         self._owner = owner
@@ -68,12 +81,7 @@ class SessionModel(ModelExchange):
         return messages[boundary:]
 
     def observe_results(self, rows):
-        from ...dependencies import capability_delivery
-        from ...session_events import fixed_feedback
-
         self._progress.record(rows)
-        if note := capability_delivery.tool_feedback(rows, self._read_batch):
-            self._feedback.extend(fixed_feedback("tool-feedback", note))
         if any(row.get("image_data") or isinstance(row.get("raw_content"), dict) for row in rows):
             history = self._owner._current_session_messages
             injected = list(history)
@@ -87,21 +95,14 @@ class SessionModel(ModelExchange):
         if self._check_loop_round_limit() or self._worker_lifetime_reason():
             raise TimeoutError("已达到会话运行预算")
         self._clear_pending_response_state()
-        from ..workers.prompt_feedback import restore_feedback
-
-        messages = restore_feedback(
-            self,
-            [
-                dict(self._owner.tool_messages.get(m.get("tool_call_id"), m)) if m.get("role") == "tool" else m
-                for m in messages
-            ],
-        )
+        messages = [
+            dict(self._owner.tool_messages.get(m.get("tool_call_id"), m)) if m.get("role") == "tool" else m
+            for m in messages
+        ]
         self.messages = self._live_messages = messages
         self.tools = [{"type": "function", "function": fn} if "function" not in fn else fn for fn in tools]
         self._last_usage = None
         from ...contracts.loop_policy import LoopDecision, LoopState
-        from ...session_events import fixed_feedback
-
         policy = self._loop_policy()
         redirect = False
         if self._progress.rounds >= 3 and hasattr(policy, "should_continue"):
@@ -116,7 +117,9 @@ class SessionModel(ModelExchange):
                 raise RuntimeError("[loop_stalled] 循环策略已停止重复工具调用")
             if decision in (LoopDecision.REDIRECT, LoopDecision.WARN):
                 redirect = decision == LoopDecision.REDIRECT
-                self._feedback.extend(fixed_feedback("loop-policy", "工具连续多轮返回相同结果，请调整方案，避免重放。"))
+                from loguru import logger
+
+                logger.warning(f"[LoopPolicy] 连续 {self._progress.rounds} 轮工具调用和结果相同")
         if self._feedback:
             self._steering.append(
                 (
@@ -160,8 +163,8 @@ class SessionModel(ModelExchange):
         review, evidence = events.review, events.evidence
         held = bool(
             (strategy and strategy.needs_check())
-            or (review and review.needs_proof(events))
-            or (evidence and evidence.needs_check(events, self))
+            or (review and review.needs_proof())
+            or (evidence and evidence.needs_check())
         )
         self._hold_delivery = held
         try:
@@ -198,23 +201,17 @@ class SessionModel(ModelExchange):
                 args = {}
             calls.append(dict(id=call["id"], name=fn["name"], arguments=args))
         answer = draft = "".join(self._response_chunks)
-        if calls and (
-            (evidence and evidence.repair) or (review and (review.rewrite or (review.resume and review.unsafe_retry)))
-        ):
+        if calls and evidence and evidence.repair:
             calls = []
-            answer = (evidence and evidence.repair) or (
-                "补步受阻，无法确认任务完成，已停止后续调用。"
-                if review and review.resume
-                else "未能核实指定字段的原值，本次没有重复执行操作。"
-            )
+            answer = evidence.repair
             held = False
         activity = self.__dict__.pop("_pending_context_activity", [])
-        if held and not calls and not events.steering and events.allowed_tools is None and not events.closed:
+        if held and not calls and events.allowed_tools is None and not events.closed:
             if evidence:
-                answer = evidence.check(events, self, draft)
+                answer = evidence.check(events, draft)
             elif review:
-                answer = review.check(events, draft)
-            if strategy and answer is not None and answer == draft and not events.steering:
+                answer = review.check(draft)
+            if strategy and answer is not None and answer == draft:
                 answer = strategy.check(events, answer)
             if answer is None:
                 self._continuation_count += 1
@@ -222,10 +219,6 @@ class SessionModel(ModelExchange):
             if evidence and evidence.activity:
                 activity.append(evidence.activity)
                 self.context_activity.emit(evidence.activity)
-        if not calls and not events.allowed_tools:
-            from ..workers.prompt_feedback import remember_feedback
-
-            remember_feedback(self, [*messages, {"role": "assistant", "content": answer}])
         extra = {}
         if redirect:
             previous = next((msg["tool_calls"] for msg in reversed(messages) if msg.get("tool_calls")), [])

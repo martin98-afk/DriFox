@@ -302,16 +302,6 @@ class Strategy:
         if "format" in missing:
             facts.append("回复格式应为单个整数")
         note = "。".join(facts)
-        if result == "retry":
-            from ...session_events import context_messages
-
-            events.steering.extend(
-                context_messages(
-                    "runtime-check",
-                    note + "。只补充用户已授权且尚未完成的步骤，禁止重放已完成操作。无法核验时如实说明。",
-                )
-            )
-            return None
         return "尚未核实任务完成情况。" + note + "。"
 
     def cache(self, cid, key, result=None):
@@ -423,7 +413,7 @@ def project(audit, messages):
     seen = set()
     for i, msg in enumerate(messages):
         if msg.get("role") != "tool":
-            if msg.get("role") == "user" and not msg.get("_turn_steering") and not msg.get("_hook_event"):
+            if msg.get("role") == "user" and not msg.get("_hook_event"):
                 seen.clear()
             continue
         choice = msg.get("_tool_projection") or (audit and _decision(audit, msg))

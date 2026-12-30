@@ -163,23 +163,6 @@ def _terms(query: str) -> dict[str, float]:
     return weighted
 
 
-def task_features(query: str) -> dict[str, int]:
-    """反馈用稀疏向量。用途权重大于通用动作，未登录词保留，允许学习项目术语。"""
-    tokens = list(dict.fromkeys(_tokens(_FILLER.sub(" ", query))))[:32]
-    features = {"@" + axis: 5 for axis in encode(set(tokens), query)}
-    if action := remote_action(query):
-        features["@ssh-" + action] = 5
-    if purpose := coding_intent(query):
-        features["@coding-" + purpose] = 5
-    for term in tokens:
-        root = _SYNONYMS.get(term, (term,))[0]
-        if root in _SYNONYMS:
-            features[root] = 1 if root in _ACTIONS else 3
-        elif len(term) > 1 and not term.isnumeric():
-            features[term] = 1
-    return features
-
-
 class CapabilityIndex:
     """按名称、别名、分组和说明加权的 BM25。索引段可独立失效，统一计算词频和长度。"""
 
@@ -431,7 +414,7 @@ class CapabilityIndex:
                 yield postings[start]
 
     def rank(
-        self, query: str, other: CapabilityIndex, *, strict=False, feedback=None, use_dense=True, relevance=None
+        self, query: str, other: CapabilityIndex, *, strict=False, use_dense=True, relevance=None
     ) -> list[tuple[str, str]]:
         """合并两个索引段。相同分值保持目录顺序，避免分页时同分项漂移。"""
         segments = (self, other)
@@ -557,19 +540,12 @@ class CapabilityIndex:
                     scores[key] += scale * 2
         # 短关键词 AND 仅当整句就是一个操作时才能补入候选，例如 git status。
         if self.routes and (intent := coding_intent(query, complete=bool(required))):
-            # 用途证据优先于描述中的泛词，仍保留显式名称、别名和反馈的优先级。
+            # 用途证据优先于描述中的泛词，仍保留显式名称和别名的优先级。
             scale = max(scores.values(), default=1.0)
             for key in self.routes.get(intent, ()):
                 scores[key] = scores.get(key, 0.0) + scale * 2
         if relevance is not None:
             relevance.update(scores)
-        if feedback:
-            scale = max(scores.values(), default=1.0)
-            for key, adjustment in feedback.items():
-                if key in scores:
-                    scores[key] *= 1 + adjustment
-                elif not strict and adjustment > 0:
-                    scores[key] = scale * adjustment
         if _OTHER_SERVER.search(query) and "ssh" not in exact:
             scores = {key: value for key, value in scores.items() if "ssh" not in key[1].lower().split("_")}
         for segment in segments:

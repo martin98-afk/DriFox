@@ -398,31 +398,8 @@ def mark_last_message_cacheable(messages: List[Dict[str, Any]]) -> bool:
     return False
 
 
-def _mark_history_cacheable(merged: list[dict], original: list[dict]) -> bool:
-    """在本轮临时提示之前再写一个断点，否则保留上一轮 user（含工具结果）的末块。"""
-    # 序列化会丢弃 _turn_steering、过滤空消息，同角色还会并入同一条消息。
-    # 历史固定反馈已经是可重建的前缀。只为本轮第一个临时提示预留断点，
-    # 同一模板跨轮出现时跳过此前同文的 user 块。
-    users = [m for m in original or () if isinstance(m, dict) and m.get("role") == "user"]
-    for i, item in enumerate(users):
-        if item.get("_turn_steering") is not True or item.get("_historical"):
-            continue
-        note = item.get("content")
-        if not isinstance(note, str) or not note:
-            continue
-        skip = sum(prior.get("content") == note for prior in users[:i])
-        previous = None
-        for message in merged:
-            for block in message["content"]:
-                if message["role"] == "user" and block.get("text") == note:
-                    if skip:
-                        skip -= 1
-                    elif previous is not None:
-                        previous["cache_control"] = dict(CACHE_CONTROL_MARKER)
-                        return True
-                previous = block
-        break
-
+def _mark_history_cacheable(merged: list[dict]) -> bool:
+    """保留上一轮 user（含工具结果）的末块断点。"""
     # 一次追加 ≥20 个位置时，仅靠末块回看已够不到上次写入的断点。
     for message in reversed(merged):
         if message["role"] == "user" and "cache_control" not in message["content"][-1]:
@@ -838,7 +815,7 @@ class AnthropicMessagesTransport:
             if system_prompt and (official or not anth_tools):
                 body["system"] = [{"type": "text", "text": system_prompt, "cache_control": dict(CACHE_CONTROL_MARKER)}]
                 breakpoints += 1
-            if official and _mark_history_cacheable(anth_messages, messages):
+            if official and _mark_history_cacheable(anth_messages):
                 breakpoints += 1
         logger.debug(
             f"[AnthropicCache] model={model} enabled={cache_on} breaks={breakpoints} "

@@ -277,50 +277,18 @@ def test_relay_keeps_string_system_with_tools(transport, monkeypatch):
     assert calls[0]["json"]["system"] == "系统提示"
 
 
-def test_steering_removal_reuses_the_user_prefix(transport, monkeypatch):
-    from importlib import import_module
-
-    from plugins.conversation_engine.contracts.message_serializer import SerializeContext
-    from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
-    from plugins.conversation_engine.session_events import context_messages
-
-    serializer = import_module("plugins.system-serializers.serializers.openai").OpenAIChatSerializer()
-    ctx = SerializeContext(flags=ProtocolFlags())
-    notes = context_messages("capability-discovery", "本轮提示", {"name": "read"})
-    first = [*_CACHE_MESSAGES, *[{**note, "_turn_steering": True} for note in notes]]
-    second = [*_CACHE_MESSAGES, {"role": "assistant", "content": "答复"}, {"role": "user", "content": "继续"}]
-    calls = _capture_post(monkeypatch, [_FakeResp(), _FakeResp()])
-    for messages in (first, second):
-        api = serializer.serialize(messages, ctx).messages
-        transport.create_stream(_CACHE_CFG, messages, tools=_CACHE_TOOLS, api_messages=api).close()
-        assert "cache_control" not in repr((api, messages, _CACHE_TOOLS))
-    before, after = [call["json"]["messages"] for call in calls]
-    assert [b.get("cache_control") for b in before[0]["content"]] == [
-        {"type": "ephemeral"},
-        None,
-        {"type": "ephemeral"},
-    ]
-    assert after[0]["content"] == before[0]["content"][:1]
-    assert after[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
-    assert all(call["raw"].count(b'"cache_control"') == 4 and b"_turn_steering" not in call["raw"] for call in calls)
-
-
 @pytest.mark.parametrize("official", [False, True])
-def test_followup_with_same_feedback_anchors_only_the_current_turn(transport, monkeypatch, official):
+def test_followup_reuses_complete_tool_history(transport, monkeypatch, official):
     from plugins.conversation_engine.core.workers import prompt_prefix
-    from plugins.conversation_engine.session_events import fixed_feedback
     from tests.core.test_codex_context import group, reply, wire
 
-    note = dict(fixed_feedback("capability-quality", "核对结果")[0], _turn_steering=True)
     prior = [*_CACHE_MESSAGES, *group(0, 10)]
-    first = [*prior, note]
+    first = prior
     second = [
         *prior,
-        dict(note, _historical=True),
         reply("完成"),
         {"role": "user", "content": "继续"},
         *group(1, 10),
-        note,
     ]
     cfg = _CACHE_CFG if official else {**_CACHE_CFG, "模型名称": "k3.2-flash", "API_URL": "https://relay.example"}
     calls = _capture_post(monkeypatch, [_FakeResp(), _FakeResp()])
@@ -330,8 +298,8 @@ def test_followup_with_same_feedback_anchors_only_the_current_turn(transport, mo
     assert b.history[: a.length] == a.history
     assert a.breakpoints == b.breakpoints == (4 if official else 2)
     last = calls[1]["json"]["messages"][-1]["content"]
-    assert last[-2]["type"] == "tool_result" and ("cache_control" in last[-2]) == official
-    assert "cache_control" in last[-1] and b"_historical" not in calls[1]["raw"]
+    assert last[-1]["type"] == "tool_result"
+    assert "cache_control" in last[-1] and b"_turn_steering" not in calls[1]["raw"]
 
 
 def test_large_append_keeps_previous_tool_result_breakpoint(transport, monkeypatch):

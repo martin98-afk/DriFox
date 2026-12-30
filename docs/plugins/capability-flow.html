@@ -37,8 +37,6 @@ b{color:#426984;font-size:13px;margin-right:8px}
 .route .node strong{color:var(--accent)}
 .route.muted{opacity:.42}
 .tools{--accent:#176699}.hook{--accent:#157767}.mcp{--accent:#955112}
-.feedback{--accent:#625397;background:#efeefa;border:1px solid #d6d3ed;border-radius:11px;padding:17px 19px}
-.feedback strong{color:var(--accent)}
 footer{margin:14px 0 0;justify-content:center;gap:12px;text-align:center;color:#605183;font-size:14px;font-weight:550}
 @media(max-width:850px){
  main{padding:18px}.line,.gate{flex-direction:column;align-items:stretch}.route h2{flex-basis:auto}.node+.node:before{content:"↓";left:16px;top:-16px}.gate{gap:8px}.route{gap:14px}.route .node+.node{margin-top:14px}.route .node+.node:before{left:6px}.gate p{font-size:13px}button{padding:7px 10px}
@@ -49,10 +47,10 @@ footer{margin:14px 0 0;justify-content:center;gap:12px;text-align:center;color:#
 <div><small>DRIFOX　/　能力管理</small><h1>从任务到能力调用</h1></div>
 <nav aria-label="查看流程分支"><button aria-pressed="true">全流程</button><button>工具与技能</button><button>钩子</button><button>MCP</button></nav>
 </header>
-<p id="summary" aria-live="polite">新对话只带常驻定义和有限目录。按需查找详情，执行时复核权限，后续根据结果调整。</p>
+<p id="summary" aria-live="polite">新对话只带直接可用的定义。按需查询目录和参数，执行时复核权限。</p>
 <div class="line start">
 <div class="node"><strong><b>01</b>收到任务</strong><p>检查角色、用户开关和可用范围</p></div>
-<div class="node"><strong><b>02</b>读取会话快照</strong><p>复用常驻工具与按需目录</p></div>
+<div class="node"><strong><b>02</b>读取会话快照</strong><p>复用会话内冻结的工具定义</p></div>
 <div class="node"><strong><b>03</b>选择能力</strong><p>常驻直接用，按需搜索或翻页</p></div>
 <div class="node"><strong><b>04</b>请求执行</strong><p>按目标工具和参数检查审批</p></div>
 </div>
@@ -65,7 +63,7 @@ footer{margin:14px 0 0;justify-content:center;gap:12px;text-align:center;color:#
 <h2><span>分支 A</span>工具与技能</h2>
 <div class="node"><strong>按需发现</strong><p>按关键词或分组缩小范围<br>选中后读取参数或技能正文</p></div>
 <div class="node"><strong>调用并观察结果</strong><p>按需工具通过中转执行<br>接管开启后记录近期成败</p></div>
-<div class="node"><strong>调整常用项</strong><p>反复有用再收藏，新对话生效<br>保留用户手动选择</p></div>
+<div class="node"><strong>调整常用项</strong><p>按用户要求固定，新对话生效<br>保留用户手动选择</p></div>
 </section>
 <section class="route line hook">
 <h2><span>分支 B</span>提示钩子</h2>
@@ -79,14 +77,7 @@ footer{margin:14px 0 0;justify-content:center;gap:12px;text-align:center;color:#
 <div class="node"><strong>连接失败时分类处理</strong><p>临时网络错误最多重试一次<br>缺少凭据则提示授权或获取密钥</p></div>
 <div class="node"><strong>用户确认后重连</strong><p>用户点击并在本机完成授权<br>只恢复连接，不重放原操作</p></div>
 </section>
-<div class="link"><i>↓</i>接管开启时，可在任务中按需复盘</div>
-<div class="feedback line">
-<div class="node"><strong>回顾 · review</strong><p>只看本会话近期工具及技能结果</p></div>
-<div class="node"><strong>选择一项改进</strong><p>收藏、移出常用或修改自有提示</p></div>
-<div class="node"><strong>验证效果</strong><p>试匹配或观察下次真实调用</p></div>
-<div class="node"><strong>保留或回退</strong><p>无新证据就停止，等待新任务</p></div>
-</div>
-<footer>↳　下一次任务再评估　·　AI 最多常驻 4 个工具，收藏 8 个技能，启用 6 条提示共 2,400 字</footer>
+<footer>AI 最多常驻 4 个工具，收藏 8 个技能，启用 6 条提示共 2,400 字</footer>
 </main>
 <script>
 const labels = [document.querySelector('#summary').textContent,

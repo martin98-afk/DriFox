@@ -90,26 +90,3 @@ def test_session_lookup():
         hit = find()
         assert (hit["match_offset"] if hit else -1) == content.casefold().find("strasse")
         _measure(f"search long message {label}", find)
-
-
-def test_request_steering():
-    from plugins.conversation_engine.core.context.request import _restore_steering, _split_steering
-
-    history = [
-        {"role": "assistant", "tool_calls": [{"id": str(i)}]} if i % 2 else {"role": "tool", "content": str(i)}
-        for i in range(12000)
-    ]
-    projected = history[2000:]
-    note = {"role": "user", "content": "继续", "_turn_steering": True}
-    for label, raw in (
-        ("none", history),
-        ("tail", [*history, note, note]),
-        ("mixed", [*history[:-3], note, *history[-3:], note]),
-    ):
-
-        def run():
-            stable, notes = _split_steering(raw)
-            return _restore_steering(projected, stable, notes) if notes else projected
-
-        assert run() == raw[2000:]
-        _measure(f"12000 messages, steering {label}", run)

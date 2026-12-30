@@ -2,8 +2,6 @@
 
 from collections.abc import Iterable
 
-from .capability_overview import DISCOVERY_RULE, OVERVIEW_PREFIX, overview, overview_variants
-
 _DISCOVERY = {"tool_search", "tool_execute"}
 # 新会话常用入口。其余工具仍可按用途发现，显式固定和助手档位优先。
 _DIRECT = _DISCOVERY | {
@@ -53,17 +51,10 @@ def can_discover(name: str, session_id: str, denied, *, child=False) -> bool:
     return any(s.get("function", {}).get("name") == name for s in visible)
 
 
-def discovery_rule(snapshot: dict) -> str:
-    """与工具快照共用模式和权限判断，绝不重新读取运行中变化的设置。"""
-    if snapshot.get("pins") is None or not can_defer(s["function"]["name"] for s in snapshot["tools"]):
-        return ""
-    return DISCOVERY_RULE
-
-
 def project_tools(
-    schemas: list[dict], settings, *, servers: Iterable[str] = (), direct_names=None, summarize=False
+    schemas: list[dict], settings, *, direct_names=None
 ) -> list[dict]:
-    """保留常用和固定工具，在搜索说明里提供短目录。缺少任一中转工具时保留原列表。"""
+    """只保留常驻和固定工具，不把按需目录放进模型请求。缺少任一中转工具时保留原列表。"""
     if not getattr(getattr(settings, "ai_capability_management", None), "value", False):
         schemas = [s for s in schemas if s["function"]["name"] != "manage_capabilities"]
     names = [s["function"]["name"] for s in schemas]
@@ -76,56 +67,9 @@ def project_tools(
         # team_task 仅对已入队会话可见；保留整组已授权协作入口。
         if "team_task" in names:
             direct |= _TEAM
-    elif not servers or (not summarize and "mcp_manage" not in names):
-        # 全量模式没有延后项，也没有待连接服务提示，无需再逐项分类。
-        return list(schemas)
     else:
-        direct = set(names)
-    kept, catalog, connected = [], [], set()
-    local = []
-    for name, schema in zip(names, schemas):
-        if name in direct:
-            kept.append(schema)
-        elif name.startswith("mcp__"):
-            connected.add(name.split("__", 2)[1])
-        elif summarize:
-            local.append(schema["function"])
-        else:
-            description = schema["function"].get("description") or ""
-            # 只取首行的前 24 字，避免 partition 复制整段多行插件说明。
-            brief = description.lstrip()[:24].partition("\n")[0].strip()
-            catalog.append(f"{name}（{brief}）" if brief else name)
-
-    def describe(label, items, budget=240):
-        entries = sorted(items)
-        shown = []
-        for entry in entries[:40]:
-            if len(entry) > budget:
-                break
-            shown.append(entry)
-            budget -= len(entry) + 1
-        tail = '…用 tool_search(mode="list") 查看更多' if len(shown) < len(entries) else ""
-        return label + "、".join(shown) + tail
-
-    hints = []
-    if summarize and (local or connected or servers):
-        if line := overview(local, connected, servers):
-            hints.append(line)
-    if catalog:
-        hints.append(describe("按需工具（先搜索再用 tool_execute 调用）：", catalog, 480))
-    if connected and not summarize:
-        hints.append(describe("已连接的 MCP（按服务名和动作搜索）：", connected))
-    if servers and not summarize and "mcp_manage" in names:
-        hints.append(describe("按需 MCP（用 mcp_manage 的 enable 连接，用完 disable）：", servers))
-    if not hints:
-        return kept
-    for index, item in enumerate(kept):
-        fn = item["function"]
-        if fn["name"] == "tool_search":
-            desc = "\n".join([fn.get("description") or "", *hints])
-            kept[index] = {**item, "function": {**fn, "description": desc}}
-            break
-    return kept
+        return list(schemas)
+    return [s for s in schemas if s["function"]["name"] in direct]
 
 
 def fit_tool_budget(
@@ -159,50 +103,8 @@ def _fit_tools(tools: list[dict], pins: set[str], model: str, budget: int) -> li
     # read 是已授权会话的基础入口，预算收缩时仍直接提供定义。只筛选现有快照，不补回禁用工具。
     keep = _DISCOVERY | pins | {"read"}
     by_name = {s["function"]["name"]: s for s in tools}
-    # 小窗口先卸下可重建的目录预览，保留参数契约、固定项和实际调用指引。
-    search = by_name["tool_search"]
-    fn = search["function"]
-    description = fn.get("description") or ""
-    original_lines = description.splitlines()
-    lines = [
-        line
-        for line in original_lines
-        if not line.startswith(
-            (
-                OVERVIEW_PREFIX,
-                "按需工具（",
-                "可搜索的工具：",
-                "当前工具快照的 MCP 服务：",
-                "已连接的 MCP（",
-                "按需 MCP（",
-            )
-        )
-    ]
-    if len(lines) < len(original_lines):
-        by_name["tool_search"] = {**search, "function": {**fn, "description": "\n".join(lines)}}
-    preview = next((s for s in original_lines if s.startswith(OVERVIEW_PREFIX)), "")
-    variants = overview_variants(preview)
-    base = by_name["tool_search"]
-
-    def with_preview(items, extra):
-        fn = base["function"]
-        desc = (fn.get("description") or "") + "\n" + extra
-        updated = {**base, "function": {**fn, "description": desc}}
-        return [updated if s is base else s for s in items]
-
-    # 只有概览过大时先降级展示，不因此挤掉本来放得下的直调工具。
-    if len(variants) > 1:
-        direct = list(by_name.values())
-        if base_tokens.count_tools_tokens(direct, model) <= budget:
-            for shorter in variants[1:]:
-                candidate = with_preview(direct, shorter)
-                if base_tokens.count_tools_tokens(candidate, model) <= budget:
-                    return candidate
-            return direct
-
     required = [s for name, s in by_name.items() if name in keep]
-    # 给延后加载的提示留空间。若必要项已超预算，交由请求层做最终检查。
-    remaining = budget - base_tokens.count_tools_tokens(required, model) - 100
+    remaining = budget - base_tokens.count_tools_tokens(required, model)
     priority = ("grep", "bash", "edit", "skill", "mcp_manage", "manage_capabilities", "question")
     # 工具的 token 数非负。必选项已耗尽空间时，不再逐个计算可选工具的开销。
     if remaining >= 0:
@@ -213,44 +115,14 @@ def _fit_tools(tools: list[dict], pins: set[str], model: str, budget: int) -> li
             if cost <= remaining:
                 keep.add(name)
                 remaining -= cost
-    shown = []
-    available = 220
-    for name in by_name:
-        if name in keep:
-            continue
-        if len(name) > available:
-            break
-        shown.append(name)
-        available -= len(name) + 1
-    hint = "另按需搜索：" + "、".join(shown) if shown else ""
-    selected = [s for name, s in by_name.items() if name in keep]
-    # 优先同时保留目录和本次延后项，按完整请求中的工具开销复核，不截断参数定义。
-    options = ["\n".join(filter(None, (line, hint))) for line in variants]
-    for extra in dict.fromkeys([*options, hint, *variants]):
-        if not extra:
-            continue
-        candidate = with_preview(selected, extra)
-        if base_tokens.count_tools_tokens(candidate, model) <= budget:
-            return candidate
-    return selected
+    return [s for name, s in by_name.items() if name in keep]
 
 
 def conversation_tools(schemas: list[dict], *, settings=None, direct_names=None, allow_mcp=True) -> list[dict]:
-    """快照建立时只读取服务名，不建连、不启动 MCP SDK。"""
+    """会话快照只投影已获准的定义，不提前读取或公布服务目录。"""
     from ..dependencies import base_settings
 
     cfg = settings if settings is not None else base_settings()
     if not allow_mcp or not cfg.mcp_enabled.value:
         schemas = [s for s in schemas if not s["function"]["name"].startswith("mcp__")]
-    names = {s["function"]["name"] for s in schemas}
-    servers = []
-    if allow_mcp and cfg.mcp_enabled.value and "mcp_manage" in names and can_defer(names):
-        from ..dependencies import extensions_manager
-
-        manager = extensions_manager()
-        if manager.is_initialized():
-            servers = [
-                s["name"] for s in manager.get_mcp_servers() if not s.get("enabled", True) and s.get("onDemand") is True
-            ]
-    summarize = direct_names is not None or cfg.tool_loading.value == "auto"
-    return project_tools(schemas, cfg, servers=servers, direct_names=direct_names, summarize=summarize)
+    return project_tools(schemas, cfg, direct_names=direct_names)

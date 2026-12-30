@@ -17,7 +17,6 @@ from copy import deepcopy
 from contextlib import contextmanager
 from enum import Enum
 from typing import Any, Callable, List
-import uuid
 
 import orjson as json
 from loguru import logger
@@ -706,7 +705,7 @@ class Settings(config_items.QConfig):
                 return True
         return False
 
-    def _disk_cipher_backup(self) -> Dict[str, str]:
+    def _disk_cipher_backup(self) -> dict[str, str]:
         """磁盘文件里现存的密文（config_id → 密文），作为落盘时的最后兜底。
 
         内存的 ``_cipher_backup`` 只在 load 读到密文时才填充；切模式、跨设备
@@ -1163,10 +1162,6 @@ class Settings(config_items.QConfig):
 
     # 主对话工具定义的加载偏好，不改变插件开关和执行审批。
     tool_loading = config_items.OptionsConfigItem("Tools", "Loading", "auto", config_items.OptionsValidator(["auto", "full"]))
-    tool_selection = config_items.OptionsConfigItem(
-        "Tools", "Selection", "auto", config_items.OptionsValidator(["fast", "auto", "precise", "deep"])
-    )
-    tool_selection_model = config_items.ConfigItem("Tools", "SelectionModel", "")
     pinned_tools = config_items.ConfigItem("Tools", "Pinned", [])
     ai_capability_management = config_items.ConfigItem("Tools", "AIManagement", False, config_items.BoolValidator())
     ai_capability_state = config_items.ConfigItem("Tools", "AIState", {})

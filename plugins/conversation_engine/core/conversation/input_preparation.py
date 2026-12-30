@@ -223,14 +223,10 @@ class InputPreparation:
         session_id = str(getattr(self._session, "session_id", "") or "")
         # 防御式取值：__new__ 构造的测试桩不经过 __init__
         _tools_provider = getattr(self, "_tools_provider", None)
-        rule = ""
         if _tools_provider is not None:
             # 引擎会话级快照：会话内冻结，保证 tools 前缀稳定（不随热重载漂移）
             snapshot = _tools_provider(session_id)
             if isinstance(snapshot, dict):
-                from ...dependencies import tool_loading
-
-                rule = tool_loading.discovery_rule(snapshot)
                 self._available_tools = _copy_tools(snapshot["tools"])
             else:
                 self._available_tools = snapshot
@@ -255,7 +251,6 @@ class InputPreparation:
             self._session,  # 使用捕获的 session，避免 loop.exec() 期间会话切换导致不一致
             self._llm_config,
             current_agent=self._current_agent,
-            **({"tool_guidance": rule} if rule else {}),
         )
         if self._ephemeral and self._user_text:
             # session 里没有这条消息（未写盘），但本轮请求需要一条 user 消息驱动生成

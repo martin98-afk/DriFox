@@ -36,7 +36,7 @@ def _templates(*args, **kwargs):
 def _capability_delivery():
     from ..runtime import capability_delivery
 
-    return exports(capability_delivery, "DeliveryReview", "bind_review", "tool_feedback")
+    return exports(capability_delivery, "DeliveryReview", "bind_review")
 
 
 def _capability_embeddings():
@@ -45,40 +45,16 @@ def _capability_embeddings():
     return exports(capability_embeddings, "local_sentence_vectors")
 
 
-def _capability_experience():
-    from ..runtime import capability_experience
-
-    return exports(capability_experience, "records")
-
-
-def _capability_hint():
-    from ..runtime import capability_hint
-
-    return exports(capability_hint, "discard", "suggest", "title_job")
-
-
 def _capability_index():
     from ..toolkit import capability_index
 
     return exports(capability_index, "CapabilityIndex")
 
 
-def _capability_learning():
-    from ..runtime import capability_learning
-
-    return exports(capability_learning, "bind_task")
-
-
 def _capability_management():
     from ..runtime import capability_management
 
     return exports(capability_management, "manual_override", "set_management_enabled")
-
-
-def _capability_quality():
-    from ..runtime import capability_quality
-
-    return exports(capability_quality, "deliver", "take_correction")
 
 
 def _command_runtime():
@@ -113,7 +89,7 @@ def _executors():
 def _explicit_reads():
     from ..execution import explicit_reads
 
-    return exports(explicit_reads, "queue_reads", "verified_readback", "compound_paths", "test_invocation")
+    return exports(explicit_reads, "queue_reads", "compound_paths", "test_invocation")
 
 
 def _facets():
@@ -321,7 +297,6 @@ def _tool_loading():
         "can_defer",
         "can_discover",
         "conversation_tools",
-        "discovery_rule",
         "fit_tool_budget",
         "pinned_names",
         "project_tools",
@@ -358,12 +333,6 @@ def _tool_result_persister():
     )
 
 
-def _tool_selection():
-    from ..runtime import tool_selection
-
-    return exports(tool_selection, "MODES", "SelectionAgent", "bind", "model_choices")
-
-
 def _turn_snapshot():
     from ..execution import turn_snapshot
 
@@ -385,12 +354,8 @@ def register(services):
     services.provide("subscribe_reloads", _subscribe_reloads)
     services.interface("capability_delivery", _capability_delivery)
     services.interface("capability_embeddings", _capability_embeddings)
-    services.interface("capability_experience", _capability_experience)
-    services.interface("capability_hint", _capability_hint)
     services.interface("capability_index", _capability_index)
-    services.interface("capability_learning", _capability_learning)
     services.interface("capability_management", _capability_management)
-    services.interface("capability_quality", _capability_quality)
     services.interface("command_runtime", _command_runtime)
     services.interface("command_safety", _command_safety)
     services.interface("delivery_evidence", _delivery_evidence)
@@ -425,6 +390,5 @@ def register(services):
     services.interface("tool_names", _tool_names)
     services.interface("tool_permission_controller", _tool_permission_controller)
     services.interface("tool_result_persister", _tool_result_persister)
-    services.interface("tool_selection", _tool_selection)
     services.interface("turn_snapshot", _turn_snapshot)
     services.interface("usage_hint", _usage_hint)

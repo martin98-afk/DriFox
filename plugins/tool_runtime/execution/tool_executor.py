@@ -1132,9 +1132,6 @@ class ToolExecutor:
             executor = self._execute_registered_tool(_reg, args, local_session_id, hook_context, local_call_id)
 
         if executor:
-            from ..runtime import capability_learning
-
-            attempt = capability_learning.begin(tool_name, args, entry=_reg)
             try:
                 result = self._run_with_history(_reg, args, executor, local_session_id, local_call_id)
                 # ========== 工具执行后的有效性检查（防御性）==========
@@ -1160,14 +1157,12 @@ class ToolExecutor:
                 # 子调用的结构化副本只对应原文。Hook 替换正文后不得再返回旧数据。
                 if expected is not None and result.content != original_content:
                     result.data = None
-                capability_learning.finish(attempt, result)
                 return result
             except Exception as e:
                 err_result = ToolResult(False, error=f"Execution error: {str(e)}")
                 self._trigger_post_tool_use(tool_name, args, err_result, enabled=trigger_hooks,
                                             current_message_text=current_message_text, hook_messages=hook_messages,
                                             session_id=local_session_id)
-                capability_learning.finish(attempt, err_result)
                 return err_result
 
         return ToolResult(False, error=f"Unknown tool: {tool_name}")
@@ -1252,12 +1247,10 @@ class ToolExecutor:
 
             pool = CapabilityPool.empty(plugin_name, "tool", self)
 
-        management = None
         env = {"desktop_automation_enabled": True}
         try:
 
             settings = base_settings()
-            management = getattr(settings, "ai_capability_management", None)
             env["desktop_automation_enabled"] = bool(
                 getattr(settings, "llm_desktop_automation_enabled", None)
                 and settings.llm_desktop_automation_enabled.value
@@ -1351,39 +1344,6 @@ class ToolExecutor:
             child = bool((hook_context or {}).get("is_subagent_call"))
             denied = ctx["denied_tools"]
             ctx["allow_deferred"] = lambda name: can_discover(name, session_id, denied, child=child)
-        if is_search and "subagent" not in ctx["denied_tools"]:
-            supplied = hook_context or {}
-            events = supplied.get("_session_events")
-            selection = getattr(events, "selection", None)
-            if (
-                selection
-                and events.sid == session_id
-                and not events.child
-                and not supplied.get("is_subagent_call")
-                and events.allowed_tools is None
-                and supplied.get("_expected_entry") is None
-            ):
-                cancelled = supplied.get("_cancelled")
-
-                def select(steps, rows, recall, *, page, discover):
-                    def stopped():
-                        return (
-                            events.closed
-                            or events.selection is not selection
-                            or events.allowed_tools is not None
-                            or bool(cancelled and cancelled())
-                        )
-
-                    return selection.choose(steps, rows, recall, page=page, discover=discover, cancelled=stopped)
-
-                ctx["select_candidates"] = select
-        if is_search and getattr(management, "value", False) is True:
-            try:
-                from ..runtime import capability_learning
-
-                capability_learning.attach(ctx)
-            except Exception as exc:
-                logger.debug(f"[能力检索] 本轮跳过学习 {type(exc).__name__}")
 
         # 仅按需查询工作区，按发起会话定位项目，不读取前台窗口的当前项目。
         if getattr(reg, "metadata", {}).get("project_workspaces") and session_id and self._backend:
@@ -1472,13 +1432,10 @@ class ToolExecutor:
                         if "file.history" not in pool:
                             return ToolResult(False, error="文件版本库能力不可用，已停止编辑")
                         ctx["edit_history"] = pool["file.history"]
-                    if plugin_name == "system-core" and events:
-                        from .execution_context import get_active_tool_context
-
-                        proof = get_active_tool_context().get("verification")
-                        if proof in ("verify_write", "verify_tests"):
-                            ctx[proof] = True
-                        if evidence and reg.name == "bash":
+                    if plugin_name == "system-core" and evidence:
+                        if reg.name in ("edit", "write", "multi_edit"):
+                            ctx["verify_write"] = True
+                        elif reg.name == "bash":
                             from ..runtime.capability_acceptance import is_test_command
 
                             if is_test_command(str(args.get("command") or "")):
@@ -1505,10 +1462,6 @@ class ToolExecutor:
                 strategy.capture(call_id, reg.name, args, result)
             if evidence:
                 evidence.capture(call_id, reg, args, result, ctx.get("workdir") or "")
-            if getattr(management, "value", False) is True:
-                from ..runtime.capability_management import record_use
-
-                record_use(self, session_id, reg.name, args, result.success)
             return result
 
         return _run
@@ -1539,16 +1492,12 @@ class ToolExecutor:
         if not mcp_manager.is_connected:
             return ToolResult(False, error="MCP 未连接。请用 mcp_manage 的 list 查看配置，再用 enable 请求启动目标服务器。")
 
-        from ..runtime import capability_learning
-
-        attempt = capability_learning.begin(tool_name, args)
         try:
             options = {"expected": expected} if expected is not None else {}
             result = mcp_manager.call_tool_sync(tool_name, args, **options)
         except TimeoutError as e:
             logger.error(f"[ToolExecutor] MCP tool '{tool_name}' timeout: {e}")
             err_result = ToolResult(False, error="MCP 工具调用超时，请稍后重试")
-            capability_learning.finish(attempt, err_result)
             self._trigger_post_tool_use(
                 tool_name, args, err_result, enabled=trigger_hooks, current_message_text=current_message_text,
                 hook_messages=hook_messages,
@@ -1558,7 +1507,6 @@ class ToolExecutor:
         except Exception as e:
             logger.error(f"[ToolExecutor] MCP tool '{tool_name}' raised exception: {e}")
             err_result = ToolResult(False, error=f"MCP 工具执行异常: {str(e)}")
-            capability_learning.finish(attempt, err_result)
             self._trigger_post_tool_use(
                 tool_name, args, err_result, enabled=trigger_hooks, current_message_text=current_message_text,
                 hook_messages=hook_messages,
@@ -1583,7 +1531,6 @@ class ToolExecutor:
             session_id=session_id,
         )
 
-        capability_learning.finish(attempt, result)
         return result
 
     def _try_recover_mcp_prefix(self, tool_name: str) -> Optional[str]:
@@ -1635,4 +1582,3 @@ class ToolExecutor:
         if len(matches) > 1:
             logger.warning(f"[ToolExecutor] MCP 前缀恢复歧义：'{tool_name}' 命中多个候选 {matches}，放弃补全")
         return None
-

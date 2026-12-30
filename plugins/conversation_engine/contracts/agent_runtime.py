@@ -13,7 +13,7 @@ class RuntimeServices:
     invoke: Callable[[str, str, dict], dict]
     authorize: Callable[[str, str, dict], dict]
     cancelled: Callable[[], bool]
-    model: Callable
+    model_info: Callable[[], dict]
     complete: Callable[[list, list], dict]
     pending: Callable[[], list]
     close: Callable[[str], None]

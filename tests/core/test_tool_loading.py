@@ -21,7 +21,7 @@ def _config(mode="auto", pins=()):
     )
 
 
-def test_discovery_keeps_order_and_only_advertises_servers():
+def test_discovery_keeps_order_and_does_not_advertise_servers():
     schemas = _schemas(
         "read", "tool_search", "wiki", "mcp__docs__create", "calendar", "tool_execute", "mcp__docs__list"
     )
@@ -29,8 +29,7 @@ def test_discovery_keeps_order_and_only_advertises_servers():
     result = project_tools(schemas, _config(pins=["calendar", "missing"]))
     assert [s["function"]["name"] for s in result] == ["read", "tool_search", "calendar", "tool_execute"]
     description = result[1]["function"]["description"]
-    assert description.count("docs") == 1 and "wiki" in description
-    assert "missing" not in description and "create" not in description
+    assert description == "原文"
     assert schemas == before
 
 
@@ -43,7 +42,7 @@ def test_respects_filtered_tools_and_falls_back_when_discovery_unavailable(names
     assert project_tools([], _config(pins=["read"])) == []
 
 
-def test_lazy_server_hint_is_names_only_and_respects_global_switch(monkeypatch):
+def test_snapshot_never_looks_up_lazy_servers(monkeypatch):
     cfg = _config()
     pm = Mock()
     pm.get_mcp_servers.return_value = [
@@ -54,11 +53,11 @@ def test_lazy_server_hint_is_names_only_and_respects_global_switch(monkeypatch):
     monkeypatch.setattr("plugins.extension_host.managers.plugin_manager.PluginManager.get_instance", lambda: pm)
     schemas = _schemas("tool_search", "tool_execute", "mcp_manage")
     hint = conversation_tools(schemas)[0]["function"]["description"]
-    assert "wiki" in hint and "blocked" not in hint and "private-value" not in hint
+    assert hint == "原文"
     assert conversation_tools(schemas[:2]) == schemas[:2]
     cfg.mcp_enabled.value = False
     assert conversation_tools(schemas) == schemas
-    pm.get_mcp_servers.assert_called_once()
+    pm.get_mcp_servers.assert_not_called()
 
 
 def test_cache_follows_registry_replacement_at_equal_version(monkeypatch):
@@ -119,18 +118,17 @@ def test_ui_snapshot_keeps_mode_until_new_session(monkeypatch):
     assert engine.get_session_tools_schema("one") == schemas
 
 
-def test_brief_catalog_is_bounded_and_points_to_live_search():
+def test_search_schema_does_not_include_deferred_descriptions():
     schemas = _schemas("tool_search", "tool_execute", "crm", *(f"extra_{i}" for i in range(60)))
     schemas[2]["function"]["description"] = "查工单\n第二行不加载"
     desc = project_tools(schemas, _config())[0]["function"]["description"]
-    assert "crm（查工单）" in desc and "第二行" not in desc
-    assert 'mode="list"' in desc and len(desc) < 1300
+    assert desc == "原文"
 
 
 def test_large_catalog_keeps_the_same_initial_snapshot():
     def snapshot(count):
         schemas = _schemas("tool_search", "tool_execute", "mcp_manage", *(f"extra{i:06d}" for i in range(count)))
-        return project_tools(schemas, _config(), servers=[f"server{i:06d}" for i in range(count)])
+        return project_tools(schemas, _config())
 
     assert snapshot(100) == snapshot(10000)
 
@@ -152,7 +150,7 @@ def test_budget_uses_frozen_settings_and_recovers_on_a_larger_model(monkeypatch)
     reduced = engine.get_session_tools_schema("one", small)
     names = [s["function"]["name"] for s in reduced]
     assert names == ["read", "tool_search", "tool_execute", "calendar", "skill", "websearch"]
-    assert "bash" in reduced[1]["function"]["description"]
+    assert "bash" not in reduced[1]["function"]["description"]
     assert count_tools_tokens(reduced) < 2048
     cfg.tool_loading.value = "full"
     assert engine.get_session_tools_schema("one", large) == schemas

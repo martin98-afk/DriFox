@@ -226,11 +226,7 @@ def test_symbol_read_checks_visible_span_before_editing(ready, tmp_path, reason)
     assert "# outside" not in str(row)
     if reason == "ok":
         assert seen == [("read", {"path": "a.py", "mode": "symbols", "symbols": [method]})]
-        from plugins.tool_runtime.runtime.capability_delivery import tool_feedback
-
         assert row["success"] and "return 731" in row["content"] and "[ref=" in row["content"]
-        assert "限定名" in tool_feedback(rows, ready._read_batch)
-        assert not tool_feedback([{**row, "success": False}], ready._read_batch)
     else:
         assert not row.get("success") and "return 731" not in str(row)
 
@@ -328,7 +324,7 @@ def test_real_worker_first_request_contains_both_results(ready, monkeypatch):
         assert declared == [m["tool_call_id"] for m in tools]
         assert "private-body" in tools[0]["content"] and "x = 42" in tools[1]["content"]
     assert saved[-1][-1]["content"] == "3"
-    assert requests[0][-1]["_turn_steering"] and "tool-feedback" in requests[0][-1]["content"]
+    assert requests[0][-1]["role"] == "tool" and "_turn_steering" not in str(requests)
     assert "tool-feedback" not in str(saved)
 
 
@@ -487,7 +483,6 @@ def test_single_file_literal_search_rechecks_tool_and_path(ready, monkeypatch, t
 
 
 def test_config_lookup_dispatches_nonrecursive_grep(ready, tmp_path):
-    from plugins.tool_runtime.runtime.capability_delivery import tool_feedback
 
     (tmp_path / "build.ini").write_bytes(b"mode=release workers=6\nmode=debug workers=1\n")
     child = tmp_path / "child"
@@ -503,7 +498,6 @@ def test_config_lookup_dispatches_nonrecursive_grep(ready, tmp_path):
     assert seen[0][1]["recursive"] is False
     assert "workers=6" in result[0]["content"]
     assert "workers=1" not in result[0]["content"]
-    assert not tool_feedback(result, ready._read_batch)
 
 
 @pytest.mark.parametrize("reason", ["private", "large", "hidden", "metadata", "pattern", "scope", "secret"])
@@ -625,7 +619,7 @@ def test_scoped_lookup_rechecks_session_and_visibility(ready, reason):
     assert "def hello" not in str(rows)
 
 
-@pytest.mark.parametrize("outcome", ["fixed", "already_called", "ignored", "denied", "blocked"])
+@pytest.mark.parametrize("outcome", ["fixed", "ignored", "denied", "blocked"])
 def test_prefetched_edit_checks_acknowledgement_once(ready, tmp_path, monkeypatch, outcome):
     # 独立 worker 不经过桌面发现。按真实清单提供编辑工具所需的文件版本库能力。
     from plugins.extension_host.managers.plugin_manager import PluginManager
@@ -640,9 +634,7 @@ def test_prefetched_edit_checks_acknowledgement_once(ready, tmp_path, monkeypatc
     def request(messages, **kw):
         requests.append(str(messages))
         assert len(requests) <= 3
-        if (len(requests) == 1 and outcome == "already_called") or (
-            len(requests) == 2 and outcome in ("fixed", "denied")
-        ):
+        if len(requests) == 1 and outcome in ("fixed", "denied"):
             args = {"path": "a.py", "oldString": "pass", "newString": "return 42", "description": "修复返回值"}
             w._current_tool_calls["edit-step"] = {
                 "id": "edit-step",
@@ -670,16 +662,16 @@ def test_prefetched_edit_checks_acknowledgement_once(ready, tmp_path, monkeypatc
     w._owner.permission_check_callback=w.permission_check_callback
     drive(w)
     assert not errors, errors
-    assert len(requests) == {"fixed": 3, "already_called": 2, "ignored": 2, "denied": 3, "blocked": 1}[outcome]
+    assert len(requests) == (2 if outcome in ("fixed", "denied") else 1)
+    assert "tool-feedback" not in str(requests) and "_turn_steering" not in str(requests)
     assert calls == (["read"] if outcome in ("ignored", "blocked") else ["read", "edit"])
     assert "capability-delivery" not in str(saved)
     assert "tool-feedback" not in str(saved)
     if outcome == "denied":
-        assert "禁止重试" in requests[-1]
         assert any(m.get("role") == "tool" and m.get("success") is False for m in saved[-1])
     final = saved[-1][-1]["content"]
     assert "".join(streamed) == final
-    changed = outcome in ("fixed", "already_called")
+    changed = outcome == "fixed"
     assert (b"return 42" in (tmp_path / "a.py").read_bytes()) == changed
     if changed:
         assert final == "OK"

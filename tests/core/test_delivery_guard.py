@@ -17,7 +17,7 @@ from plugins.tool_runtime.runtime.delivery_evidence import TurnEvidence
 from drifox_zero import sdk
 from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
 from plugins.conversation_engine.session_events import TurnEvents
-from tests.core.test_capability_learning import lab as lab
+from tests.core.tool_discovery_fixtures import lab as lab
 
 
 @pytest.fixture
@@ -64,7 +64,7 @@ def service(lab, monkeypatch, tmp_path):
 
     def turn(sid="session-A"):
         state.events = TurnEvents(sid)
-        state.events.evidence = TurnEvidence("task")
+        state.events.evidence = TurnEvidence()
 
     def call(name="create", ref="private-ref", **kwargs):
         cid = uuid4().hex
@@ -156,9 +156,8 @@ def test_precheck_absent_is_not_pending_or_a_successful_submission(service):
     result = service.call("inspect")
     assert result.data["delivery"]["state"] == "absent"
     evidence = service.events.evidence
-    assert evidence.log == [("inspect", "absent", "")]
+    assert not evidence.needs_check()
     assert not service.attempts and not evidence.open
-    assert evidence._validate('{"verdict":"execution","claim":"done","target":""}', "done")
     assert service.call().success
     assert service.call("inspect").success and not evidence.open
     assert len(service.orders) == 1
@@ -277,7 +276,7 @@ def test_verified_original_not_negated_by_refused_replay(service):
     assert service.events.evidence.open
     service.call("inspect")
     assert not service.events.evidence.open
-    assert "原操作" in service.events.evidence.note and "private-ref" not in service.events.evidence.note
+    assert not service.events.evidence.summary() and "private-ref" not in repr(vars(service.events.evidence))
 
 
 def test_separate_interpreters_cannot_claim_same_operation(monkeypatch, tmp_path):

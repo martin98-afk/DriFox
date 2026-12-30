@@ -8,7 +8,7 @@ import time
 from ...contracts.agent_runtime import RuntimeServices
 from ...contracts.loop_policy import LoopDecision, LoopState
 from ...registries.agent_runtime_registry import resolve_runtime
-from ..conversation.model_endpoint import model_endpoint
+from ..conversation.model_service import model_info
 from ..modelmeta.selection import ContextWindow
 
 
@@ -187,7 +187,7 @@ def run_child(task, messages, tools, llm_config):
         invoke,
         lambda *_: dict(ok=False, content="子任务需要委派授权"),
         cancelled,
-        lambda: model_endpoint(llm_config),
+        lambda: model_info(llm_config),
         complete,
         pending,
         close,

@@ -15,7 +15,6 @@ from ...contracts.agent_runtime import RuntimeServices
 from ...dependencies import dispatch, sandbox, sandbox_config, tools_registry
 from ...session_events import TurnEvents
 from ..workers.worker_interaction import SessionInteraction
-from .model_endpoint import model_endpoint
 
 
 class RuntimeConnection(SessionInteraction):
@@ -64,6 +63,7 @@ class RuntimeConnection(SessionInteraction):
         self._lock = threading.RLock()
         self._calls = {}
         self._results = {}
+        self._mcp_targets = {}
         self._batch = []
         self.tool_messages = {}
         self._started = set()
@@ -138,7 +138,7 @@ class RuntimeConnection(SessionInteraction):
                 self._invoke,
                 self._authorize,
                 self._cancelled,
-                self._model,
+                self._model_info,
                 self._complete,
                 self._pending,
                 self._close,
@@ -164,19 +164,20 @@ class RuntimeConnection(SessionInteraction):
             params = json.loads(resolved["function"]["arguments"])
             self._calls[cid] = (target, copy.deepcopy(params))
         review = self._session_events.review
-        if (
-            review
-            and review.resume
-            and (len(self._current_tool_calls) != 1 or not review.allow_resume(target, registry))
-        ):
-            raise PermissionError("补步仅允许查询定义或按顺序调用尚未执行的目标。")
-        if resolved is not call or (review and (review.resume or review.readback)):
+        if resolved is not call or (review and review.readback):
             blocked = self.tool_executor._denied_tools_for_call(None, self.session_id)
             if not tool_loading.can_discover(target, self.session_id, blocked):
                 raise PermissionError("当前角色或助手档位不允许调用该工具。")
         if resolved is call:
             return {}
-        if target not in self._entries or self._entries[target] is not registry.get(target):
+        if target.startswith("mcp__") and registry.get(target) is None:
+            # 会话中途显式启用的 MCP 不在初始工具表。只绑定本次中转，审批后由执行器复核连接和工具。
+            manager = getattr(getattr(self.tool_executor, "_builtin_tools", None), "mcp_manager", None)
+            binding = manager.nested_target(target) if manager else None
+            if not binding:
+                raise PermissionError("MCP 工具未启用或已断开")
+            self._mcp_targets[cid] = binding[1]
+        elif target not in self._entries or self._entries[target] is not registry.get(target):
             raise PermissionError("中转目标未绑定或已更新")
         errors = []
         if not self._host_permission(name, args, cid, self._session_events.turn_id, errors, nested=True):
@@ -278,10 +279,12 @@ class RuntimeConnection(SessionInteraction):
             self._client = SessionModel(self)
         return messages + self._client.pending()
 
-    def _model(self):
+    def _model_info(self):
+        from .model_service import model_info
+
         if self._cancelled():
             raise InterruptedError("会话已结束")
-        return model_endpoint(self._llm_config)
+        return model_info(self._llm_config)
 
     def _emit_with_callback(self, signal_name, signal, *args):
         if signal_name != "tool_result_received" and not self._cancelled():
@@ -299,12 +302,13 @@ class RuntimeConnection(SessionInteraction):
         allowed = self._session_events.allowed_tools
         if allowed is not None and name not in allowed:
             raise PermissionError("本回合只读，禁止执行未授权工具")
-        if self._cancelled() or name not in self._entries or native != (name in self._native):
+        bound = name in self._entries or call_id in self._mcp_targets
+        if self._cancelled() or not bound or native != (name in self._native):
             raise PermissionError("工具未绑定到本会话")
         if not call_id or call_id in self._started or self._calls.get(call_id) != (name, args):
             raise PermissionError("重复调用或调用参数不匹配")
         self._started.add(call_id)
-        entry = self._entries[name]
+        entry = self._entries.get(name)
         if tools_registry().get(name) is not entry:
             raise PermissionError("工具已更新，等待下次请求重新绑定")
         if call_id in self._blocked:
@@ -323,7 +327,7 @@ class RuntimeConnection(SessionInteraction):
             if not isinstance(path, str) or not path:
                 raise PermissionError("缺少文件路径")
             sandbox.check_restricted_write(self._cwd, self._cwd / Path(os.path.expandvars(path)).expanduser())
-        if entry and hasattr(entry, "parameters_for_call"):
+        if not native and entry and hasattr(entry, "parameters_for_call"):
             missing = [k for k in entry.parameters_for_call(args).get("required", ()) if k not in args]
             if missing:
                 raise PermissionError(f"Missing required arguments: {missing}")
@@ -378,7 +382,9 @@ class RuntimeConnection(SessionInteraction):
             self._begin(call_id, name, args, False)
             if name == "question":
                 return {"ok": True, "content": self._nested_question(call_id, args, float("inf"))}
-            result, value, ok = self._execute_tool(name, args, call_id, runtime_hooks=True)
+            result, value, ok = self._execute_tool(
+                name, args, call_id, runtime_hooks=True, expected=self._mcp_targets.get(call_id)
+            )
             if result is not None:
                 self._results[call_id] = result
             return {"ok": bool(ok), "content": value or "", "end_turn": bool(getattr(result, "end_turn", False))}
@@ -441,6 +447,8 @@ class RuntimeConnection(SessionInteraction):
                 self._session_events.emit("usage", usage=usage)
             if not self._partial and text:
                 self.content_received.emit(text)
+            if self._client:
+                self._client._attach_model_meta(msg)
             self._current_session_messages.append(msg)
             if audit := self._runtime_audit():
                 from ..workers.runtime_audit import fingerprint, project
@@ -454,6 +462,7 @@ class RuntimeConnection(SessionInteraction):
         elif kind == "result":
             cid = event["id"]
             name, args = self._calls.pop(cid)
+            self._mcp_targets.pop(cid, None)
             ok = event.get("ok", False)
             raw = self._results.pop(cid, None)
             if meta := event.get("details"):
@@ -490,7 +499,7 @@ class RuntimeConnection(SessionInteraction):
             self._batch.append(self._current_session_messages[-1])
             if not self._calls:
                 events = self._session_events
-                for observer in (events.evidence, events.review, events.selection):
+                for observer in (events.evidence, events.review):
                     if observer:
                         observer.observe(self._batch)
                 from ..context.pipeline import ContextPipeline
@@ -533,13 +542,6 @@ class RuntimeConnection(SessionInteraction):
 
                 ModelExchange._reclaim_pending_interjects_on_exit(self)
             if self._session_events:
-                if not error and not self._is_cancelled and self._answer:
-                    from ...dependencies import capability_quality
-
-                    try:
-                        capability_quality.deliver(self._session_events, self._current_session_messages, self._answer)
-                    except Exception:
-                        logger.exception("交付质量统计失败")
                 self._session_events.emit("abort" if self._is_cancelled else "finish", error=error or None)
             if not self._is_cancelled:
                 self.finished_with_messages.emit(self.get_interrupted_messages())
@@ -557,6 +559,10 @@ class RuntimeConnection(SessionInteraction):
         for cid, (name, _) in self._calls.copy().items():
             messages.append(dict(role="tool", name=name, tool_call_id=cid, content="已中止", success=False))
         return messages
+
+    @property
+    def pending_delivery_chars(self):
+        return self._client.pending_delivery_chars if self._client else 0
 
     def get_cache_stats(self):
         return self._client.get_cache_stats() if self._client else {}
@@ -595,3 +601,4 @@ class RuntimeConnection(SessionInteraction):
         self._llm_config = {}
         self._messages = []
         self._entries.clear()
+        self._mcp_targets.clear()

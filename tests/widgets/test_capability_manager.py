@@ -109,13 +109,12 @@ def test_close_and_reload(qtbot, monkeypatch, tmp_path):
     with patch("plugins.extension_host.host.PluginHostService.get_instance", return_value=host):
         panel = page.CapabilityPage()
     qtbot.addWidget(panel)
-    from plugins.tool_runtime.runtime import capability_learning
     from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsPageBridge
 
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     bridge = SettingsPageBridge(panel)
-    assert '"total": 0' in bridge.detail("learning", "{}")
-    assert not capability_learning._db_path().exists()
+    assert '"total"' not in str(bridge.detail("learning", "{}"))
+    assert not list(tmp_path.rglob("*.db"))
     with qtbot.waitSignal(panel.closed, timeout=500):
         panel.run_action("capability:close")
     notify = MagicMock()
@@ -341,31 +340,15 @@ def test_hide_runtime_plugins_without_tools(tmp_path, monkeypatch):
     assert result["groups"][0]["items"][0]["checked"] is False
 
 
-def test_overview_keeps_learning_off_the_two_switches():
+def test_only_management_and_loading_controls_remain():
     script = (ROOT / "capability-manager/ui/view.js").read_text(encoding="utf-8")
-    quick = script.split("function loadingBar(info){", 1)[1].split("function openLearning()", 1)[0]
-    assert quick.index("control('AI 接管','ai_capability_management'") < quick.index("control('按需调用','tool_loading'")
-    assert all(token not in quick for token in ("ca-note", "readHistory", "info.last", "学习记录"))
-    assert "button('',openLearning,'ca-tile')" in script
-    assert "results:'学习成果',process:'学习过程',records:'执行记录'" in script
+    assert script.index("control('AI 接管','ai_capability_management'") < script.index("control('按需调用','tool_loading'")
+    assert not any(token in script for token in ("tool_selection", "openLearning", "学习成果", "学习记录", "工具选择策略"))
 
 
-def test_selection_strategy_and_model_writes_are_validated():
-    cfg = SimpleNamespace(
-        tool_selection=SimpleNamespace(value="auto"),
-        tool_selection_model=SimpleNamespace(value=""),
-        llm_saved_providers=SimpleNamespace(value={"p": {"模型名称": "small", "API_KEY": "private"}}),
-        set=lambda item, value, save: setattr(item, "value", value),
-    )
+def test_legacy_selection_settings_are_not_writable():
+    cfg = SimpleNamespace(set=MagicMock(), tool_selection=SimpleNamespace(value="old"))
     panel = SimpleNamespace(cfg=cfg, _reload=MagicMock())
-    update = page.CapabilityPage.write_value
-    for mode in ("fast", "auto", "precise", "deep"):
-        update(panel, "tool_selection", mode)
-        assert cfg.tool_selection.value == mode
-    update(panel, "tool_selection", "invalid")
-    assert cfg.tool_selection.value == "deep"
-    update(panel, "tool_selection_model", "p||small")
-    update(panel, "tool_selection_model", "other||unknown")
-    assert cfg.tool_selection_model.value == "p||small"
-    update(panel, "tool_selection_model", "")
-    assert not cfg.tool_selection_model.value
+    for key in ("tool_selection", "tool_selection_model"):
+        page.CapabilityPage.write_value(panel, key, "other")
+    cfg.set.assert_not_called()
