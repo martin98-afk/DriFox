@@ -91,7 +91,10 @@ def _turnstile_hint(text):
     if code == "200500":
         return "验证框加载失败，请检查网络能否访问 challenges.cloudflare.com。"
     if code.startswith(("300", "600")):
-        return "验证未通过，可从地址栏右侧用系统浏览器打开此页并重新验证。"
+        return (
+            "通用验证失败。Cloudflare 判定行为疑似自动化，错误码未说明具体原因。"
+            "可在内置浏览器新标签页打开官方诊断工具 https://debug.challenges.cloudflare.com/"
+        )
     return ""
 
 

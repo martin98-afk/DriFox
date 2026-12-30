@@ -21,7 +21,7 @@
 
 需要排查时，在操作前按 F12 打开「控制台」。控制台直接显示 Servo 的原生日志，不替换网页的 console 方法，也不展示内联资源的大段数据。网络面板中的「状态未知」表示没有可用的 HTTP 状态码，无法据此判断请求成败。
 
-对于可识别的 Turnstile 错误，控制台保留原始错误码并附上[官方错误码说明](https://developers.cloudflare.com/turnstile/troubleshooting/client-side-errors/error-codes/)对应的中文建议。通用失败码无法单独确定原因。报告时只需提供公开页面地址及六位错误码，请勿发送验证码、Cookie 或完整控制台记录。
+对于可识别的 Turnstile 错误，控制台保留原始错误码并附上[官方错误码说明](https://developers.cloudflare.com/turnstile/troubleshooting/client-side-errors/error-codes/)对应的中文建议。对于 `300xxx`、`600xxx`（如 `600010`），Cloudflare 将其归为疑似自动化行为导致的通用验证失败。错误码无法确定具体原因。可在内置浏览器新标签页打开[官方诊断工具](https://debug.challenges.cloudflare.com/)检查环境，诊断结果正常也不代表目标网站验证通过。控制台只显示提示，不自动访问诊断页。报告时只需提供公开页面地址及六位错误码，请勿发送验证码、Cookie 或完整控制台记录。
 
 ## 与 AI 协作
 
