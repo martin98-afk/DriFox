@@ -188,3 +188,64 @@ def test_fast_attachment_clicks_only_open_latest(qtbot, monkeypatch, tmp_path):
         host._preview_input_image(path)
     qtbot.waitUntil(lambda: bool(shown))
     assert shown == [130]
+
+
+def test_preview_gallery_switches_between_input_attachments(qapp, qtbot, monkeypatch, tmp_path):
+    image = QImage(1600, 900, QImage.Format_ARGB32)
+    image.fill(Qt.transparent)
+    paths = []
+    for name in ("一.png", "二.png"):
+        path = str(tmp_path / name)
+        assert image.save(path)
+        paths.append(path)
+    host = _DraftHost()
+    qtbot.addWidget(host)
+    host.resize(640, 480)
+    host._attachments = paths.copy()
+    host.input_area = SendableTextEdit(host)
+    host._rebuild_attachment_chips = lambda: None
+    host._input_draft_key = lambda session=None: "draft"
+    host._sync_input_draft_attachments = lambda: OpenAIChatToolWindow._sync_input_draft_attachments(host)
+    host.input_area.imageReferenceReplaced.connect(
+        lambda old, new: OpenAIChatToolWindow._replace_image_attachment(host, old, new)
+    )
+    host.input_area.attachmentsRemoved.connect(lambda names: None)
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(p) for p in paths])
+    host.input_area.insertFromMimeData(mime)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+
+    opened = []
+
+    def interact(dialog):
+        opened.append(True)
+        dialog.show()
+        qapp.processEvents()
+        assert [item.path for item in dialog.gallery] == paths
+        assert dialog.index == 0
+        assert dialog._nav_prev is not None and dialog._nav_next is not None
+        QTest.keyClick(dialog, Qt.Key_Right)
+        qtbot.waitUntil(lambda: dialog.index == 1, timeout=2000)
+        editor = dialog.annotations
+        editor.toggle.click()
+        editor.select_tool("rect")
+        start = (dialog.origin + QPointF(300, 200) * dialog.scale).toPoint()
+        end = (dialog.origin + QPointF(700, 500) * dialog.scale).toPoint()
+        QTest.mousePress(dialog, Qt.LeftButton, pos=start)
+        QTest.mouseRelease(dialog, Qt.LeftButton, pos=end)
+        assert len(editor.marks) == 1
+        with qtbot.waitSignal(dialog.accepted, timeout=5000):
+            editor.apply_button.click()
+        return dialog.result()
+
+    monkeypatch.setattr(ImageLightbox, "exec_", interact)
+    host.show()
+    host._preview_input_image(paths[0])
+    qtbot.waitUntil(lambda: bool(opened))
+    qtbot.waitUntil(lambda: host._input_preview_job is None)
+    first, edited = host._attachments
+    assert first == paths[0]
+    assert edited != paths[1]
+    annotated = QImage(edited)
+    assert any(annotated.pixelColor(x, 350) == QColor("#ff453a") for x in range(290, 315))
+    host.close()

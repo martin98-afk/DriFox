@@ -118,6 +118,29 @@ def resolve_busy_behavior(behavior: str, inverse: bool) -> str:
     return base
 
 
+def _input_image_gallery(attachments, path: str):
+    """输入框图片附件 → (画廊项, 当前序号, 对应附件路径)；不足两张返回 (None, 0, [path])。"""
+    from ..bottom_input_area import AttachmentChip
+    from ..image_gallery import image_from_source
+
+    items, sources = [], []
+    index, matched = 0, False
+    norm_path = os.path.normcase(os.path.normpath(path))
+    for attachment in attachments:
+        if not AttachmentChip.supports_image_preview(attachment):
+            continue
+        item = image_from_source(attachment)
+        if item is None or not item.path:
+            continue
+        if attachment == path or (not matched and os.path.normcase(item.path) == norm_path):
+            index, matched = len(items), True
+        items.append(item)
+        sources.append(attachment)
+    if not matched or len(items) < 2:
+        return None, 0, [path]
+    return items, index, sources
+
+
 from .window_host import ConversationHost
 
 
@@ -149,7 +172,7 @@ class ReplyMixin(ConversationHost):
     def _input_preview_loaded(self, image):
         from PyQt5.QtGui import QPixmap
 
-        from ..card_viewers import _show_image_preview
+        from ..image_lightbox import ImageLightbox
 
         job, self._input_preview_job = self._input_preview_job, None
         target, self._input_preview_target = self._input_preview_target, None
@@ -165,14 +188,23 @@ class ReplyMixin(ConversationHost):
         if image.isNull():
             InfoBar.warning(title="无法预览图片", content=job.error or "图片解码失败", parent=self.window())
             return
-        edited = _show_image_preview(
+        gallery, index, sources = _input_image_gallery(self._attachments, path)
+        dialog = ImageLightbox(
             QPixmap.fromImage(image),
             self,
             annotation_dir=(base_paths.get_app_data_dir() / "screenshots" / "annotated").resolve(),
-            inject=False,
+            gallery=gallery,
+            index=index,
         )
-        if edited and path in self._attachments and draft == self._input_draft_key():
-            self.input_area.replace_image_reference(path, os.path.normpath(edited), self._attachments)
+        try:
+            edited = dialog.annotations.output_path if dialog.exec_() and dialog.annotations is not None else None
+            edited_index = dialog.index
+        finally:
+            dialog.deleteLater()
+        # 画廊里切到别的附件再标注时，替换的是被标注的那张，不是最初点开的那张。
+        source = sources[edited_index] if gallery is not None and 0 <= edited_index < len(sources) else path
+        if edited and source in self._attachments and draft == self._input_draft_key():
+            self.input_area.replace_image_reference(source, os.path.normpath(edited), self._attachments)
             self.input_area.setFocus()
 
     def inject_image_to_input(self, path: str):
