@@ -4,15 +4,56 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Iterator
+from html import escape
 from typing import Any
 
-from drifox_zero.sdk import SerializeContext, use, user_text
+from drifox_zero.sdk import IMAGE_EXTENSIONS, SerializeContext, use, user_text
 from drifox_zero.sdk import trace_enabled as _diag_trace_enabled
 from loguru import logger
 
 engine_messages = use("service.session_service:messages")
+
+
+def _label_image_attachments(content: list, attachments: list[str]) -> list:
+    """只在发送副本上为用户图片配对本地路径，保持原始正文与历史记录不变。"""
+    extensions = IMAGE_EXTENSIONS | {".svg", ".ico"}
+    paths = [p for p in attachments if os.path.splitext(p)[1].lower() in extensions]
+    if not paths:
+        return content
+
+    # 桌面端先逐张编码图片，最后追加视频采样帧。失败、失效及超预算仍占一个槽位。
+    slots = []
+    has_video = len(paths) < len(attachments)
+    for index, block in enumerate(content):
+        if block.get("type") in ("image_ref", "image_url", "input_image", "image"):
+            slots.append(index)
+        elif block.get("type") == "text":
+            text = block.get("text", "")
+            if has_video and (text.startswith("[视频采样：") or len(slots) == len(paths)):
+                break
+            if text.startswith(("[该媒体附件解码失败", "[图片已省略：", "[图片已失效：")):
+                slots.append(index)
+    if len(slots) != len(paths):
+        # 旧消息或第三方改写导致无法确定对应关系时，不猜测文件来源。
+        return content
+
+    result = []
+    start = 0
+    for number, (index, path) in enumerate(zip(slots, paths, strict=True), 1):
+        block = content[index]
+        if block["type"] == "text":
+            continue
+        result.extend(content[start:index])
+        source = escape(os.path.abspath(path)).replace("\n", "&#10;").replace("\r", "&#13;")
+        result.append({"type": "text", "text": f'<image name=[Image #{number}] path="{source}">'})
+        result.append(block)
+        result.append({"type": "text", "text": "</image>"})
+        start = index + 1
+    result.extend(content[start:])
+    return result
 
 
 def _legacy_tool_text(content: Any, *, responses: bool) -> str:
@@ -35,7 +76,9 @@ def _legacy_tool_text(content: Any, *, responses: bool) -> str:
     return engine_messages.extract_text_content(content) if responses else str(blocks or "")
 
 
-def _project_messages(messages: list[dict[str, Any]], *, responses: bool) -> Iterator[tuple[dict[str, Any], str, Any]]:
+def _project_messages(
+    messages: list[dict[str, Any]], ctx: SerializeContext, *, responses: bool
+) -> Iterator[tuple[dict[str, Any], str, Any]]:
     """单次请求内复用服务函数，下一次请求重新取用，避免跨热重载保留旧提供者。"""
     if not messages:
         return
@@ -62,6 +105,9 @@ def _project_messages(messages: list[dict[str, Any]], *, responses: bool) -> Ite
                 and trace.get("partial_attempt") is True
             ):
                 content += "\n[本次脚本有子调用失败或返回内容不完整，已生效的操作勿重复执行。]"
+        elif role == "user" and ctx.supports_vision and isinstance(content, list):
+            if attachments := normalized.get("_image_attachments"):
+                content = _label_image_attachments(content, attachments)
         elif role != "user" and not isinstance(content, str):
             content = engine_messages.extract_text_content(content)
         yield normalized, role, content
@@ -85,7 +131,7 @@ class OpenAIChatSerializer:
         """组装 Chat 请求消息，保留图片、签名和推理字段。"""
         api_messages: list[dict[str, Any]] = []
         extract_content = build_call = None
-        for normalized, role, content in _project_messages(messages, responses=False):
+        for normalized, role, content in _project_messages(messages, ctx, responses=False):
             if role == "user":
                 if not isinstance(content, str):
                     if extract_content is None:
@@ -129,7 +175,7 @@ class OpenAIChatSerializer:
         instructions_parts: list[str] = []
 
         extract_content = None
-        for normalized, role, content in _project_messages(messages, responses=True):
+        for normalized, role, content in _project_messages(messages, ctx, responses=True):
             if role == "system":
                 if content:
                     instructions_parts.append(content)

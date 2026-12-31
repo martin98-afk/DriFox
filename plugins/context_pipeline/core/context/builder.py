@@ -180,12 +180,14 @@ class ContextBudgetAllocator:
         ]
         latest_user_message = ""
         latest_user_timestamp = ""
+        image_attachments = None
         params = {}
 
         if history_messages and history_messages[-1].get("role") == "user":
             latest = history_messages.pop()
             latest_user_message = latest.get("content", "")
             latest_user_timestamp = latest.get("timestamp", "")
+            image_attachments = latest.get("_image_attachments")
             params = latest.get("params", {})
 
         # 上下文压缩 + S1 工具截断 —— 统一交给 ContextPipeline 的 send stage，
@@ -275,6 +277,8 @@ class ContextBudgetAllocator:
         user_msg = {"role": "user", "content": latest_user_message, "params": params}
         if latest_user_timestamp:
             user_msg["timestamp"] = latest_user_timestamp
+        if image_attachments:
+            user_msg["_image_attachments"] = list(image_attachments)
         messages.append(user_msg)
 
         # 注意：所有动态上下文已迁移至 hook 体系：

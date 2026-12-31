@@ -353,8 +353,7 @@ class ChatSession:
         sm_meta = kwargs.get("_subagent_mail")
         if isinstance(sm_meta, dict) and sm_meta:
             msg["_subagent_mail"] = dict(sm_meta)
-        # 图片附件路径标记：仅记录用户主动上传/粘贴的图片，供 UI 恢复会话时
-        # 渲染气泡上方缩略图预览（消息级字段，API 序列化只取 role/content，不会泄漏）
+        # 用户主动添加的媒体路径供 UI 恢复缩略图，视觉请求序列化时也用于标注图片来源。
         atts = kwargs.get("_image_attachments")
         if isinstance(atts, list) and atts:
             msg["_image_attachments"] = [str(p) for p in atts if p]

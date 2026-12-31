@@ -600,7 +600,7 @@ class AttachmentInputMixin:
         return text, media
 
     def _prepare_attachments(self, text, paths, supports_vision):
-        """正文只展开需要按路径读取的文件，媒体原路径仅保留在本地元数据。"""
+        """正文只展开需要按路径读取的文件，视觉图片由序列化器逐张标注附件路径。"""
         from ..attachment_media import is_media
 
         media = [p for p in paths if is_media(p)] if supports_vision else []
