@@ -705,22 +705,9 @@ def _session_control(host: Any):
             target = _live_session(window_id or wid, expected_session_id)
             if not target:
                 return False
-            state = target.backend.session_snapshot(expected_session_id)
-            if not state.get("running") or state.get("request_id") != request_id or state.get("pending"):
-                return False
-            from ..core.conversation.backend import _put_hook_message
+            from ..services.session_actions import interject
 
-            return _put_hook_message(
-                target.backend._hook_message_queue,
-                {
-                    "role": "user",
-                    "content": text,
-                    "_turn_id": event_id,
-                    "_interject": True,
-                    "_interject_text": text,
-                    "_delivery_session_id": expected_session_id,
-                },
-            )
+            return interject(target.backend, expected_session_id, request_id, text, event_id)
         if event_id:
             if not expected_session_id or not str(text or "").strip():
                 return False

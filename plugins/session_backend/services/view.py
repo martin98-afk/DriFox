@@ -12,6 +12,7 @@ from ..core.conversation import action_queue
 from ..core.conversation.chat_session import ChatSession
 from ..dependencies import dispatch, event_bus, tool_permission_controller
 from . import clients
+from .session_actions import MESSAGE_WRITES
 
 _RESULT_FIELDS = (
     "success",
@@ -65,30 +66,13 @@ def _project(name, result):
     return result
 
 
-def _apply(client, edits):
-    skipped = {}
-    for sid, changes in edits.items():
-        current = client.state("session_by_id", sid)
-        if current is None:
-            skipped[sid] = list(changes)
-            continue
-        fields = current.to_dict(consolidated=False)
-        for key, value in changes.items():
-            if key not in fields or key in ("session_id", "message_count"):
-                raise ValueError("未知会话字段")
-            if key == "messages" and (client.state("runner", sid) or {}).get("busy"):
-                skipped[sid] = [key]
-                continue
-            setattr(current, key, value)
-    return skipped
-
-
 class Projection:
     """每个窗口只跟踪当前会话。切换或丢失版本时发全量，其余只发差异。"""
 
     def __init__(self, client):
         self.client = client
         self.version = 0
+        self.message_version = 0
         self.last = None
         self.stats = None
         self.lock = RLock()
@@ -123,7 +107,9 @@ class Projection:
                 # 同步命令也可能引入新的变更，先生成当前版本再判断回执是否连续。
                 self.update()
                 pending = [(v, data) for v, data in self.recent if v > version]
-                if pending and pending[0][0] == version + 1 and pending[-1][0] == self.version:
+                if len(pending) == self.version - version and all(
+                    v == i for i, (v, _) in enumerate(pending, version + 1)
+                ):
                     return {"replay": [deepcopy(packet) for _, packet in pending]}
             return self.update(full=True)
 
@@ -140,6 +126,11 @@ class Projection:
                 else (None, None)
             )
             if full or previous is None or previous.get("session_id") != sid:
+                messages_changed = (
+                    previous is None
+                    or previous.get("session_id") != sid
+                    or previous.get("messages") != data.get("messages")
+                )
                 delta = {"record": data}
                 self.last = deepcopy(data)
             else:
@@ -147,7 +138,8 @@ class Projection:
                 if not changes and self.stats == stats:
                     return None
                 delta = {"changes": changes}
-                if "messages" in changes:
+                messages_changed = "messages" in changes
+                if messages_changed:
                     items = changes.pop("messages")
                     old = previous["messages"]
                     common = next((i for i, (a, b) in enumerate(zip(old, items)) if a != b), min(len(old), len(items)))
@@ -158,7 +150,9 @@ class Projection:
                 self.stats = deepcopy(stats)
                 delta["cache"] = stats
             self.version += 1
-            packet = dict(version=self.version, sid=sid, **delta)
+            if messages_changed:
+                self.message_version = self.version
+            packet = dict(version=self.version, sid=sid, **deepcopy(delta))
             self._remember(packet)
             return packet
 
@@ -268,7 +262,16 @@ def open_client(scope, action, refresh, *, origin=None):
             return
         _event(callback, name, *args, **kwargs)
 
+    def check_live():
+        if clients.by_scope(scope) is not client:
+            raise LookupError("会话连接已关闭")
+
+    def snapshot():
+        check_live()
+        return projection.update(full=True)
+
     def subscribe(name, callback):
+        check_live()
         if name in ("notices", "turn"):
             return client.subscribe(name, {k: partial(deliver, cb, k) for k, cb in callback.items()})
         if name == "prepare_attachments":
@@ -277,27 +280,49 @@ def open_client(scope, action, refresh, *, origin=None):
 
     def permissions(snapshot):
         nonlocal controller
+        check_live()
         if controller is None:
             controller = tool_permission_controller.ToolPermissionController()
             lifetime.callback(controller.close)
             client.command("set_tool_permission_controller", controller)
         controller.restore_snapshot(snapshot)
 
-    def request(name, args, kwargs, sessions, edits=None, version=0, policy=None, *, replay=False):
-        if clients.by_scope(scope) is not client:
-            raise LookupError("会话连接已关闭")
+    def exchange(*, kind, name, args, kwargs, sessions, version, policy=None, replay=True):
+        check_live()
+        if kind not in ("command", "state") or type(version) is not int or version < 0:
+            raise ValueError("无效的会话请求")
         if name in ("replace_sessions", "set_tool_permission_controller", "attach", "detach"):
             raise ValueError("未知客户端操作")
-        if chunks and edits is not None:
+        if policy is not None and (name != "send_message_to_engine" or kind != "command"):
+            raise ValueError("无效的权限快照")
+        if chunks and kind == "command":
             flush()
-        if policy is not None:
-            permissions(policy)
-        skipped = _apply(client, edits) if edits else {}
+        args, kwargs = list(args), dict(kwargs)
         for index in sessions:
             group = args if isinstance(index, int) else kwargs
             record = group[index]
-            group[index] = client.state("session_by_id", record["session_id"]) or ChatSession.from_dict(record)
-        invoke = client.command if edits is not None else client.state
+            sid = record if isinstance(record, str) else record["session_id"]
+            session = client.state("session_by_id", sid)
+            if session is None:
+                if isinstance(record, str):
+                    raise LookupError("会话引用已失效")
+                session = ChatSession.from_dict(deepcopy(record))
+            group[index] = session
+        if name == "edit_session" and kind == "command":
+            sid, operation = args
+            if operation in MESSAGE_WRITES:
+                projection.update()
+                if (
+                    not projection.last
+                    or projection.last["session_id"] != sid
+                    or not getattr(projection, "message_version", projection.version) <= version <= projection.version
+                ):
+                    return None, {"conflict": sid}, snapshot()
+                if (client.state("runner", sid) or {}).get("busy"):
+                    return None, {"busy": sid}, snapshot()
+        if policy is not None:
+            permissions(policy)
+        invoke = client.command if kind == "command" else client.state
         submitting = name == "send_message_to_engine" and kwargs.pop("_receipt", False)
         result = invoke(name, *args, **kwargs)
         # 窗口投影只包含前台会话。后台交接必须在同一回执中带回启动钩子写入的消息，
@@ -308,8 +333,31 @@ def open_client(scope, action, refresh, *, origin=None):
             state = client.state("session_snapshot", kwargs.get("_target_session_id")) if result else {}
             result = bool(result), bool(state.get("queued") and not state.get("running"))
         # 同步命令可先于已排队的变更通知返回。用版本号保证返回时当前会话已经切换。
-        delta = projection.reply(version, replay=replay) if edits is not None else None
-        return _project(name, result), skipped, delta
+        delta = projection.reply(version, replay=replay) if kind == "command" or version < projection.version else None
+        if (
+            replay
+            and isinstance(result, ChatSession)
+            and projection.last
+            and result.session_id == projection.last["session_id"]
+        ):
+            # 同一轮回执已有带版本的投影，避免再传一次完整历史。
+            return {"session_id": result.session_id}, {}, delta
+        return _project(name, result), {}, delta
+
+    def request(name, args, kwargs, sessions, edits=None, version=0, policy=None, *, replay=False):
+        # 热更新期间仅兼容旧的调用格式，拒绝旧客户端的隐式回写。
+        if edits:
+            raise ValueError("请更新前端并使用显式会话命令")
+        return exchange(
+            kind="state" if edits is None else "command",
+            name=name,
+            args=args,
+            kwargs=kwargs,
+            sessions=sessions,
+            version=version,
+            policy=policy,
+            replay=replay,
+        )
 
     with stack:
         stack.callback(clients.command, token, "detach")
@@ -328,7 +376,8 @@ def open_client(scope, action, refresh, *, origin=None):
         token=token,
         delta_replay=True,
         context_usage_by_id=True,
-        snapshot=partial(projection.update, full=True),
+        snapshot=snapshot,
+        exchange=exchange,
         request=request,
         subscribe=subscribe,
         permissions=permissions,

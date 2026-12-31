@@ -21,17 +21,21 @@ def test_background_user_added_after_switch(flow, stage):
     assert backend.send_to_session(sid, "继续", _turn_id="next")
     engine = flow["engines"][sid]
     session = mw.backend.session_by_id(sid)
+    source = backend.session_runner(sid).session
+    assert source is not session
     if stage == "before_switch":
-        session.add_user_message("继续", _turn_id="next")
-        engine.emit("user_added", session)
+        source.add_user_message("继续", _turn_id="next")
+        engine.emit("user_added", source)
     assert flow["tm"].activate_session_window(sid)
     qtbot.waitUntil(lambda: mw._is_streaming and mw._current_assistant_card is not None)
     answer = mw._current_assistant_card
     assert session is mw.session_manager.get_current_session()
     if stage != "before_switch":
-        session.add_user_message("继续", _turn_id="next")
+        source.add_user_message("继续", _turn_id="next")
+    else:
+        assert session.messages[-1]["_turn_id"] == "next"
     if stage in ("user_added", "unanswered"):
-        engine.emit("user_added", session)
+        engine.emit("user_added", source)
     engine.emit("content_received", "第二答")
     viewport = mw.chat_scroll_area.viewport()
 
@@ -45,9 +49,9 @@ def test_background_user_added_after_switch(flow, stage):
         qtbot.waitUntil(lambda: visible() == expected, timeout=2000)
         assert mw._current_assistant_card is answer
 
-    completed = [*session.messages, {"role": "assistant", "content": "第二答"}]
+    completed = [*source.messages, {"role": "assistant", "content": "第二答"}]
     if stage == "finished":
-        session.set_messages(completed)
+        source.set_messages(completed)
     else:
         engine.emit("messages_updated", completed)
     if stage == "snapshot":
@@ -82,8 +86,9 @@ def test_first_send_switch_tabs_while_writing_user(flow, monkeypatch):
     for i in range(3):
         assert tm.activate_session_window(other)
         if i == 1:
-            session.add_user_message("第一问", _turn_id=turn)
-            engine.emit("user_added", session)
+            source = flow["backend"].session_runner(sid).session
+            source.add_user_message("第一问", _turn_id=turn)
+            engine.emit("user_added", source)
         assert tm.activate_session_window(sid)
         viewport = mw.chat_scroll_area.viewport()
         qtbot.waitUntil(

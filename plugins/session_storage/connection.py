@@ -1,5 +1,6 @@
 """会话存储的进程边界。客户端只持有受限操作和版本号，存储实现留在执行端。"""
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from functools import partial
 from os import getpid
@@ -12,29 +13,35 @@ from .dependencies import gateway
 
 
 # 白名单同时限定客户端可见操作和服务端可分派操作。禁止按任意字符串取属性。
-_HISTORY_READS = frozenset("""
+_HISTORY_READS = frozenset(
+    """
     get_history_list get_recent_lightweight get_projects get_project_list get_pin_state
     get_archived_sessions get_archived_session_count get_team_sessions_by_run_id get_team_first_question
-    peek_session_record peek_session_messages get_session_header get_session_by_session_id
+    peek_session_record peek_session_messages get_session_header get_session_by_session_id prepare_session_open
     get_session_messages get_sessions_messages_bulk get_session_message_window search_session_content
     find_index_by_session_id get_current_title get_total_storage_size is_archiving build_export_record
-""".split())
-_HISTORY_COMMANDS = frozenset("""
+""".split()
+)
+_HISTORY_COMMANDS = frozenset(
+    """
     save_session update_session_by_id save_cleared_session append_stream_part rename_session
     set_session_pinned move_to_project_by_id
     delete_history_by_id rename_project delete_project remove_project archive_session_ids_async
     archive_project_async archive_sessions_by_run_id_async auto_archive_scan scan_archives_async
     export_project_archive import_project_archive import_from_json release_messages_except
     flush flush_async flush_pending_async
-""".split())
-_ENGINE = frozenset("""
+""".split()
+)
+_ENGINE = frozenset(
+    """
     get get_by_ids get_all get_by_project get_projects get_session_counts get_session_count
     get_session get_sessions get_sessions_lightweight get_session_header get_full_session
     get_full_messages get_usage_messages get_message_window load_msg_extras search_session_content
     get_input_history add_input_history record_file_operation get_file_operations_by_call_id
     get_file_operations_for_calls remove_file_backups get_all_file_operations
-    clear_session_file_operations remove_file_operation
-""".split())
+    clear_session_file_operations remove_file_operation schedule_subagent_cleanup
+""".split()
+)
 _WORKDIRS = frozenset("get get_workspaces set set_workspaces clear delete_by_project list_all is_workdir".split())
 _PLUGIN = frozenset("execute execute_immediate execute_batch_immediate ensure_schema".split())
 _remote = False
@@ -59,17 +66,24 @@ def _request(group, name, *args, **kwargs):
     return gateway(group, getpid() if remote() else None, name, args, kwargs)
 
 
-def serve(group, origin=None, name=None, args=(), kwargs=None):
+def serve(group: str, origin=None, name: str = "", args: tuple = (), kwargs: dict | None = None):
     if group == "owner":
         return getpid()
     if origin == getpid() or _remote:
         raise ConnectionError("执行进程已断开，禁止在前端执行存储操作")
     from .services import get_session_storage
 
+    kwargs = kwargs or {}
     if group == "history":
         history = operation("storage.history")()
         if name == "watch":
             return history.watch_changes(*args)
+        if name in {"archive_project_async", "delete_project", "remove_project"}:
+            limit = 2 if name == "archive_project_async" else 1
+            if len(args) > limit or "cleanup_project" in kwargs:
+                raise PermissionError("项目清理只能由后端存储服务执行")
+        if origin is not None and name in ("update_session_by_id", "save_session"):
+            return history.save_from_frontend(name, args, kwargs)
         if name in _HISTORY_READS or name in _HISTORY_COMMANDS:
             return getattr(history, name)(*args, **kwargs)
     if group == "store":
@@ -82,13 +96,23 @@ def serve(group, origin=None, name=None, args=(), kwargs=None):
 
             today, days = args
             load = operation("storage.token_usage_stats")("load_daily_usage")
-            return load(today=date.fromisoformat(today) if today else None, **({"days": days} if days is not None else {}))
+            return load(
+                today=date.fromisoformat(today) if today else None, **({"days": days} if days is not None else {})
+            )
         if name == "legacy_tasks":
             return operation("storage.store")().legacy_tasks()
         if name in _ENGINE:
-            return getattr(get_session_storage(), name)(*args, **kwargs)
+            storage = get_session_storage()
+            if name == "schedule_subagent_cleanup" and not callable(getattr(storage, name, None)):
+                # 老存储插件只有同步清理接口，仍在存储所属进程内调用。
+                storage.clear_old_subagent_tasks(*args, **kwargs)
+                return None
+            return getattr(storage, name)(*args, **kwargs)
     if group == "workdirs" and name in _WORKDIRS:
-        return getattr(get_session_storage().project_workdir, name)(*args, **kwargs)
+        workdirs = getattr(get_session_storage(), "project_workdir", None)
+        if workdirs is None:
+            raise RuntimeError("当前存储引擎不支持项目工作目录")
+        return getattr(workdirs, name)(*args, **kwargs)
     if group == "plugin" and name in _PLUGIN:
         from .capabilities.db_guard import PluginDBProxy
 
@@ -103,7 +127,7 @@ class _Port:
         self.group = group
         self.allowed = allowed
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Callable:
         if name not in self.allowed:
             raise AttributeError(name)
         return partial(_request, self.group, name)
@@ -145,20 +169,30 @@ class _HistoryView(_Port):
         self.listeners = [ref for ref in self.listeners if ref() is not None]
         for ref in self.listeners:
             if callback := ref():
-                callback()
+                try:
+                    callback()
+                except Exception:
+                    from loguru import logger
+
+                    logger.exception("历史变更通知失败")
 
     def prepare_branch_save(self, messages):
         # 编码器的线程本地预热上下文不能跨进程，实际保存仍由后端完整编码。
         return nullcontext()
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Callable:
         invoke = super().__getattr__(name)
-        if name not in {"archive_project_async", "archive_session_ids_async", "archive_sessions_by_run_id_async",
-                        "auto_archive_scan", "scan_archives_async", "delete_project"}:
+        if name not in {
+            "archive_project_async",
+            "archive_session_ids_async",
+            "archive_sessions_by_run_id_async",
+            "auto_archive_scan",
+            "scan_archives_async",
+            "delete_project",
+        }:
             return invoke
 
         def submit(*args, **kwargs):
-            kwargs.pop("cleanup_project", None)
             for key, value in kwargs.items():
                 if key in {"on_done", "callback"} and value is not None:
                     kwargs[key] = notification(value)
@@ -202,7 +236,6 @@ class _Records:
     @staticmethod
     def get_instance():
         return engine
-
 
 
 def session_records(member):

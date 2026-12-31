@@ -46,7 +46,19 @@ def may_open(metadata, owner, *, personal=False):
     return personal
 
 
-def open_owned(backend, owner, session_id="", *, title="", project="默认项目", agent="build", model=None, catalog=None, personal=False):
+def open_owned(
+    backend,
+    owner,
+    session_id="",
+    *,
+    title="",
+    project="默认项目",
+    agent="build",
+    model=None,
+    catalog=None,
+    personal=False,
+    initial_messages=None,
+):
     history = backend.history_manager
     if history is None:
         raise RuntimeError("会话历史尚未就绪")
@@ -72,8 +84,12 @@ def open_owned(backend, owner, session_id="", *, title="", project="默认项目
         session.metadata.update(agent=agent, model=_selection(model))
         if not personal:
             session.metadata["background_owner"] = owner
+        if initial_messages:
+            from ...services.session_actions import replace_messages
+
+            replace_messages(session, initial_messages)
         history.save_session(
-            [],
+            session.messages,
             title=session.name,
             session_id=session.session_id,
             project=project,

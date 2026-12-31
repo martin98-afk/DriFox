@@ -71,14 +71,10 @@ def worker_message_key(message: Dict[str, Any]):
     return None
 
 
-def _is_internal_hook(message: Dict[str, Any]) -> bool:
-    return message.get("role") == "user" and bool(message.get("_hook_event")) and _is_hook_message(message)
-
-
 def worker_message_fingerprint(message: Dict[str, Any]):
     """为没有稳定 ID 的消息生成可比较指纹。
 
-    前台会补写助手耗时，以及助手和内部钩子的身份。切到后台后 worker
+    前台会补写助手耗时，以及用户和助手的身份。切到后台后 worker
     快照可能没有这些字段，匹配时忽略，合并时再保留会话侧的值。
     """
     try:
@@ -87,7 +83,7 @@ def worker_message_fingerprint(message: Dict[str, Any]):
         role = message.get("role")
         strip_params = role == "user" and message.get("params") == {}
         strip_elapsed = role == "assistant" and "elapsed" in message
-        strip_identity = "_identity" in message and (role == "assistant" or _is_internal_hook(message))
+        strip_identity = "_identity" in message and role in ("assistant", "user")
         if strip_params or strip_elapsed or strip_identity or type(message) is not dict:
             comparable = dict(message)
             if strip_params:
@@ -112,7 +108,7 @@ def merge_worker_messages(
     可靠内部投递和未消费插话必须保留。带 _partial 的旧流式占位仅在
     worker 没有更新到更晚 assistant 结果时保留。
 
-    匹配到同一条助手或内部钩子消息时，保留会话侧已记录的身份，补回助手缺失的
+    匹配到同一条助手或用户消息时，保留会话侧已记录的身份，补回助手缺失的
     整轮耗时，避免续轮或后台落盘覆盖历史页脚。
     """
     incoming = list(worker_messages or [])
@@ -193,7 +189,7 @@ def merge_worker_messages(
             # 没有稳定 ID 的历史消息按出现次数匹配。这样两条正文相同
             # 的独立用户消息不会因为同一个 fallback key 被吞掉。
             is_assistant = role == "assistant"
-            if is_assistant or _is_internal_hook(message):
+            if is_assistant or (role == "user" and message.get("_identity")):
                 matched = incoming[matched_index]
                 meta = {}
                 elapsed = message.get("elapsed") if is_assistant else None

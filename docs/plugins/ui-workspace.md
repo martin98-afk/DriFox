@@ -394,7 +394,7 @@ registry["ui.slots"](
 
 Fox 的原生写入、编辑和批量编辑在文件提交前保存前后快照。流式回复每收到一次工具结果，更改栏就按窗口、会话和本卡调用 ID 从后台读取记录，在界面进程的线程池中计算净变化。同一文件改回原样后不再列出。旧回复中只有工具差异的文件仍可查看和审查，增删行数按次累计，无法撤销。混合清单中的撤销操作只包含有快照的文件。
 
-插件订阅 UI 事件 `assistant_card.tool_result`（`host, card, tool_call_id, tool_name`）和 `assistant_card.restored`（`host, card, messages`），并注册卡片内嵌面板与回复右键菜单。卸载时摘除已显示的更改栏并取消订阅。
+插件订阅 UI 事件 `assistant_card.tool_result`（`host, card, tool_call_id, tool_name`）和 `assistant_card.restored`（`host, card, messages`），并注册卡片内嵌面板与回复右键菜单。切回仍在生成的会话时，`assistant_card.restored` 携带 `streaming=True` 和正文使用的本轮完整消息。更改栏按调用 ID 合并切走前、后台执行和切回后的编辑，保留已有面板的展开状态。卸载时摘除已显示的更改栏并取消订阅。
 
 输入 `/diff` 可以审阅本会话记录过的文件从首次编辑到当前磁盘内容的改动。从工具卡或回复卡打开「查看差异」，右侧工作台会展开「差异审阅」。在「工作树 → 回合改动」中选好文件后，点「在右侧审阅」可打开所选回合的快照。相同会话重复打开同一份报告会回到原标签，点标签上的 × 可关闭。
 

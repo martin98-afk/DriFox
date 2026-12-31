@@ -47,6 +47,10 @@ def _worker():
         sid = backend.get_current_session().session_id
         settings = base_settings()
         if not turns:
+            from drifox_zero.capabilities.registry import CapabilityRegistry
+
+            # 重新发现插件时，执行端不加载桌面入口，仍需保留经核对的远端消费权限。
+            CapabilityRegistry.get_instance().invalidate_declared()
             for outcome in ("failed", "cancelled", "completed"):
                 rid = svc.send(sid, "probe")
                 host = SimpleNamespace(_backend=backend)
@@ -158,7 +162,13 @@ def _desktop():
         settings.ui_theme_style.options.append("plugin-theme")
         settings.set(settings.ui_theme_style, "plugin-theme", save=True)
         settings.llm_primary_agent.value = "probe-agent"
+        from plugins.qt_frontend.dependencies import report_member_activity, teams
+
+        assert not teams().is_team_member(session.session_id)
+        report_member_activity(session.session_id, "thinking")
         first = step(1)
+        assert not teams().get_running_tasks(session.session_id)
+        report_member_activity(session.session_id, "idle")
         assert first["pid"] == hub.process.pid != os.getpid()
         dispatch.wait_for(lambda: len(events) >= 2, 500)
         pending = queue.peek("A")

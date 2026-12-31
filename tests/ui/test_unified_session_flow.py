@@ -689,7 +689,7 @@ def test_history_panel_switch_keeps_stream_and_row_has_project_icon(flow):
     sa = mw.session_manager.get_current_session()
     sid_a = sa.session_id
     flow["history_sids"].add(sid_a)
-    sa.originating_project = "DriFox"
+    mw.backend.edit_session(sa, "location", project="DriFox")
     sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
     mw.history_manager.save_session(
         messages=sa.messages, title="会话A", session_id=sid_a, project="DriFox"
@@ -921,13 +921,19 @@ def test_handoff_action_from_background_session_keeps_current_view(flow, monkeyp
     from tests.plugins.test_handoff_plugin_hooks import _load_hook
 
     sa = mw.session_manager.get_current_session()
-    sa.metadata["agent_runtime"] = "builtin"
     sid_a = sa.session_id
     flow["history_sids"].add(sid_a)
-    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
-    sa.originating_project = "UI测试项目"
-    sa.metadata["project"] = "UI测试项目"
-    sa.metadata["model"] = {"config_id": "cfg", "model_name": "ui-test-model", "provider_name": "test"}
+    mw.backend.edit_session(sa, "runtime", runtime_id="builtin")
+    mw.backend.edit_session(sa, "location", project="UI测试项目")
+    mw.backend.set_session_model(sid_a, "cfg", "ui-test-model", "test")
+    mw.backend.edit_session(
+        sa,
+        "replace_messages",
+        messages=[
+            {"role": "user", "content": "问题 A"},
+            {"role": "assistant", "content": "回答 A"},
+        ],
+    )
     mw.history_manager.save_session(
         messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目", metadata=sa.metadata
     )
@@ -1004,7 +1010,7 @@ def test_handoff_action_from_current_session_switches_to_new_session(flow, monke
     from tests.plugins.test_handoff_plugin_hooks import _load_hook
 
     sa = mw.session_manager.get_current_session()
-    sa.metadata["agent_runtime"] = "fox-runtime"
+    mw.backend.edit_session(sa, "runtime", runtime_id="fox-runtime")
     sid_a = sa.session_id
     flow["history_sids"].add(sid_a)
     sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]

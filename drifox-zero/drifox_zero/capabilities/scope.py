@@ -146,6 +146,7 @@ class PluginScope(CleanupStack):
     def __init__(self, plugin: str, surface: str = "") -> None:
         super().__init__(plugin)
         self.generation = next(_generations)
+        self.resource_identity: tuple | None = None
         self.surface = surface
         # 对应注册表的能力索引，按作用域保留一次登记顺序。只在注册表锁内修改。
         self.effects: dict[Any, None] = {}

@@ -117,7 +117,13 @@ class SessionModel(ModelExchange):
             self._steering.append((boundary, messages[boundary:]))
         return messages
 
+    def _abort_retry_for_interject(self):
+        # 旧模型接口用相同的空值表示让出请求和停止。保留原因，撤回与出队不能改变这个决定。
+        self._yield_to_interjection = True
+        return super()._abort_retry_for_interject()
+
     def complete(self, messages, *, hold=False):
+        self._yield_to_interjection = False
         self._hold_delivery = hold
         try:
             if self._read_batch:
@@ -129,7 +135,11 @@ class SessionModel(ModelExchange):
                 self._last_llm_elapsed_ms = (time.monotonic() - self._llm_req_t0) * 1000
         finally:
             self._hold_delivery = False
-        if found is None or self.isInterruptionRequested():
+        if self.isInterruptionRequested():
+            raise InterruptedError("模型调用中止")
+        if found is None:
+            if self._yield_to_interjection:
+                return dict(retry=True, interjected=True, partial="".join(self._response_chunks))
             raise InterruptedError("模型调用中止")
         usage = self._last_usage or {}
         measured = int(usage.get("prompt_tokens") or 0)

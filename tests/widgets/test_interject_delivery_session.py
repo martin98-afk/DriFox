@@ -29,8 +29,11 @@ def test_interject_entry_tags_current_session_delivery_id(local_session_client):
     w._window_id = "win-interject"
     client, backend = local_session_client
     backend._hook_message_queue = queue.Queue()
-    session = SimpleNamespace(session_id="sess-a", messages=[], metadata={})
-    session.add_user_message = lambda **kw: session.messages.append({"role": "user", **kw})
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+
+    session = ChatSession()
+    session.session_id = "sess-a"
+    backend._session_manager = SimpleNamespace(get_all_sessions=lambda: [session])
     w.backend = client
     w.session_manager = SimpleNamespace(get_current_session=lambda: session)
     w._get_session_model_config = lambda sid: {}

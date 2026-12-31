@@ -617,7 +617,7 @@ handle["close"]()
 | `mcp.call` | **high** | MCP 工具调用 |
 | `mcp.register` | medium | 注册进程内 MCP server 工具处理器（见下） |
 | `lsp.query` | medium | LSP 查询 |
-| `net.http` | **high** | 通用 HTTP(S) 请求（数据外发）。宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体上限 10MB |
+| `net.http` | **high** | 通用 HTTP(S) 请求（数据外发）。宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体上限 10 MiB。默认返回 `text`；Python 调用传 `binary=True` 时改为返回原始 `body: bytes`，同样须检查 `status` 和 `truncated`。 |
 | `task.compute` | medium | 受信任的纯 Python 计算，收发字节串。源码版使用同进程独立解释器，打包版使用工作线程 |
 | `task.background` | medium | 在宿主线程池运行任务，返回提供 `cancelled()` 和 `progress()` 的句柄。完成和异常回调派回主线程 |
 

@@ -143,3 +143,48 @@ def test_servo_visual_report(media, qtbot, streaming):
     finally:
         chat.cleanup()
         owner.close()
+
+
+def test_servo_relative_report_link_uses_owning_chat(qtbot, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend import links
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
+
+    if servo_host_path() is None:
+        pytest.skip("需要 drifox-servo-host")
+    opened = []
+    monkeypatch.setattr(links, "caps_for", lambda *a, **k: lambda url: opened.append(QUrl(url)) or True)
+    workdir = tmp_path / "临时 会话" / "win_1"
+    workdir.mkdir(parents=True)
+    report = workdir / "drifox-identity.html"
+    report.touch()
+    md = "[身份卡](drifox-identity.html?mode=1#card)"
+    host = SimpleNamespace(_get_current_workdir=lambda: str(workdir))
+    card = MessageCard(role="assistant", chat_host=host, animate_entry=False)
+    qtbot.addWidget(card)
+    card.resize(540, 200)
+    card.set_content([{"type": "text", "text": md, "_output_phase": "final"}])
+    card.ensure_rendered()
+    card.show()
+    try:
+        qtbot.waitUntil(lambda: card.viewer is not None and card.viewer._is_js_ready, timeout=15000)
+        chat = card.viewer
+        js = chat._run_js_sync
+        qtbot.waitUntil(lambda: bool(js("document.querySelector('#content-placeholder a')?.offsetWidth")))
+        qtbot.waitUntil(card.is_layout_height_settled)
+        # 等 Servo 提交链接所在帧后再点，脚本触发的 click 不应打开本地文件。
+        with qtbot.waitSignal(chat.framePresented):
+            js("document.querySelector('#content-placeholder a').style.background = '#eef6fa'")
+        js("document.querySelector('#content-placeholder a').click()")
+        center = js("""(() => {
+            const r = document.querySelector('#content-placeholder a').getBoundingClientRect();
+            return [r.x + r.width / 2, r.y + r.height / 2];
+        })()""")
+        qtbot.mouseClick(chat, Qt.MouseButton.LeftButton, pos=QPoint(*map(round, center)))
+        qtbot.waitUntil(lambda: bool(opened))
+        assert opened == [QUrl(report.as_uri() + "?mode=1#card")]
+    finally:
+        card.cleanup()
+        card.close()

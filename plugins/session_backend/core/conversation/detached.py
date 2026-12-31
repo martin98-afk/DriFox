@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from typing import Any
 from uuid import uuid4
 
 from drifox_zero.capabilities.injection import BoundResource
@@ -14,6 +15,8 @@ from .backend import ChatBackend
 
 
 class DetachedRuntime:
+    frontend: Any
+
     def __init__(self):
         self.backend = ChatBackend(window_id=uuid4().hex)
         try:
@@ -64,7 +67,8 @@ def runtime_for(ctx, capability, *, shared=None):
     if not dispatch.is_owner_thread():
         raise RuntimeError("会话操作需要交给运行时主线程")
     scope = ctx.scope or ctx.registry.scope_for(ctx.plugin, ctx.surface)
-    key = scope, shared or capability
+    identity = getattr(scope, "resource_identity", None) if shared else None
+    key = identity or scope, shared or capability
     runtime = _runtimes.get(key)
     if runtime is None:
         runtime = DetachedRuntime()

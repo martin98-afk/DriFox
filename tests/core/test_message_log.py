@@ -478,6 +478,24 @@ def test_no_changes_do_not_rewrite_session_or_metadata(store):
     assert conn.execute("SELECT messages FROM sessions").fetchone()[0] == old[0]
 
 
+def test_pending_interjection_and_withdraw_keep_stream_prefix(store):
+    repo = store.session_repo
+    question = {"role": "user", "content": "123"}
+    pending = {"role": "user", "content": "2312", "_turn_id": "t", "_interject_pending": True}
+    record = {"session_id": "live", "messages": [question]}
+    assert repo.save(record)
+    assert store.append_stream_part("live", "content", "回复开头", "", "")
+    assert repo.save(dict(record, messages=[question, pending]))
+    saved = repo.get("live")["messages"]
+    assert saved[-2]["_interject_pending"] and saved[-1]["content"] == "回复开头"
+    assert store.append_stream_part("live", "content", "后续", "", "")
+    assert repo.save(record)
+    assert repo.get("live")["messages"][-1]["content"] == "回复开头后续"
+    answer = {"role": "assistant", "content": "回复开头后续"}
+    assert repo.save(dict(record, messages=[question, answer]))
+    assert len(repo.get("live")["messages"]) == 2
+
+
 def test_new_version_prunes_superseded_stream_parts(store):
     repo = store.session_repo
     conn = store._db._conn
@@ -862,3 +880,44 @@ def test_retry_retains_only_unconfirmed_suffix(store, monkeypatch, tmp_path, rai
     assert hm._commit_pending("retry", schedule_retry=False)
     assert seen == ["0", "1", "failed", "2", "3", "4"]
     assert not hm._failed_parts
+
+
+def test_late_runner_snapshot_cannot_undo_save_delete_or_clear(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    old = [dict(role="user", content="提问")]
+    latest = old + [dict(role="assistant", content="最终回复")]
+    hm.save_session(old, session_id="s")
+
+    def late():
+        hm.update_session_by_id("s", old)
+
+    ticket = hm.reserve_snapshot("s")
+    assert hm.update_session_by_id("s", latest)
+    assert not hm.commit_snapshot("s", ticket, late)
+    assert store.get_full_messages("s")[-1]["content"] == "最终回复"
+    ticket = hm.reserve_snapshot("s")
+    assert hm.save_cleared_session("s")
+    assert not hm.commit_snapshot("s", ticket, late)
+    assert not store.get_full_messages("s")
+    ticket = hm.reserve_snapshot("s")
+    assert hm.delete_history_by_id("s")
+    assert not hm.commit_snapshot("s", ticket, lambda: hm.save_session(old, session_id="s"))
+    assert not store.get_session("s")
+
+
+def test_next_snapshot_survives_write_already_in_progress(store, monkeypatch, tmp_path):
+    hm = history(store, monkeypatch, tmp_path)
+    # 模拟热更新前已构造的实例，第一次调用是同步写入。
+    hm.__dict__.pop("_write_state", None)
+    assert hm.save_session([dict(role="user", content="热更新")], session_id="s")
+    first = hm.reserve_snapshot("s")
+    queue = []
+
+    def write_first():
+        queue.append(hm.reserve_snapshot("s"))
+        hm.save_session([dict(role="user", content="第一条")], session_id="s")
+
+    assert hm.commit_snapshot("s", first, write_first)
+    last = [dict(role="user", content="第一条"), dict(role="assistant", content="第二条")]
+    assert hm.commit_snapshot("s", queue.pop(), lambda: hm.update_session_by_id("s", last))
+    assert len(store.get_full_messages("s")) == 2

@@ -384,6 +384,23 @@ class ConsoleMonitorPage(QObject):
     def runJavaScript(self, source, callback=None):
         self.parent().runJavaScript(source, callback)
 
+    def _resolve_message_url(self, url: QUrl) -> QUrl:
+        if not url.isRelative():
+            return url
+
+        # 视图可能从池中复用，点击时从所属消息卡获取会话目录，不能缓存上一个窗口的路径。
+        node = self.parent()
+        while node is not None:
+            host = getattr(node, "_parent", None)
+            get_workdir = getattr(host, "_get_current_workdir", None)
+            if callable(get_workdir):
+                workdir = get_workdir()
+                if workdir:
+                    return QUrl.fromLocalFile(os.path.join(workdir, "")).resolved(url)
+                break
+            node = node.parent()
+        return QUrl.fromLocalFile(_PROJECT_ROOT + "/").resolved(url)
+
     def selectedText(self):
         return self._selected_text
 
@@ -616,7 +633,7 @@ class ConsoleMonitorPage(QObject):
 
                     from .attachment_media import is_video
 
-                    url = QUrl(url_str)
+                    url = self._resolve_message_url(QUrl(url_str))
                     if url.isLocalFile() and not url.host() and is_video(url.toLocalFile()):
                         # 与成果栏一致，优先使用应用内视频预览，失效文件由宿主提示。
                         _defer_emit(self, lambda: self.openFileRequested.emit(url.toLocalFile(), ""))
@@ -9111,7 +9128,11 @@ class CodeWebViewer(ServoView):
                         // 本地文件链接只响应用户点击。
                         if (link.href && link.href.startsWith('file://')) {{
                             e.preventDefault();
-                            if (e.isTrusted) console.log('pywebview_action:open_url:' + link.href);
+                            if (!e.isTrusted) return;
+                            // link.href 已按骨架资源目录展开，保留正文中原始的相对文件路径。
+                            const raw = (link.getAttribute('href') || '').trim();
+                            const relative = raw && !/^(?:[a-z][a-z0-9+.-]*:|[/?#\\\\])/i.test(raw);
+                            console.log('pywebview_action:open_url:' + (relative ? raw : link.href));
                             return;
                         }}
                         console.log('pywebview_action:link_found:' + link.href);

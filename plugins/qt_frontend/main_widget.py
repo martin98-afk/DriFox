@@ -383,6 +383,31 @@ def _chat_layout_geometry(layout, lower, upper, placeholders):
         yield widget, top, height, idx
 
 
+def _read_for_display(history, sid):
+    prepare = getattr(history, "prepare_session_open", None)
+    if callable(prepare):
+        return prepare(sid)
+    return history.get_session_by_session_id(sid, cache_messages=False)
+
+
+def _restore_for_display(backend, record, snapshot, prepared):
+    restore = getattr(backend, "restore_history", None)
+    if not callable(restore):
+        return backend.resolve_session_for_runner(snapshot)
+    ticket = record.get("_open_ticket")
+    restored = restore(snapshot.session_id, ticket=ticket) if ticket else restore(snapshot.session_id)
+    if prepared is not None:
+        prepared.rebind(restored)
+    return restored
+
+
+def _edit_session(host, session, operation, **values):
+    """有连接的窗口显式提交。离线预览只操作自己的展示对象。"""
+    submit = getattr(_mw_attr(host, "backend"), "edit_session", None)
+    if callable(submit):
+        return submit(session, operation, **values)
+
+
 def _mw_attr(widget, name, default=None):
     """安全读取 widget 实例属性（__dict__ 优先：PyQt __new__ 未初始化对象 getattr 会抛
     RuntimeError「super-class __init__() was never called」）。"""
@@ -3442,6 +3467,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 无透传（空串）回落当前项目。
         resolved_project = project or self._current_project
         session.metadata["project"] = resolved_project
+        _edit_session(self, session, "branch", messages=session.messages, title=name, project=resolved_project)
         self._current_project = resolved_project
         base_state.set("current_project", resolved_project)
         self.backend.current_project = resolved_project
@@ -6074,6 +6100,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             meta = {}
             session.metadata = meta
         meta["model"] = {"config_id": cid, "model_name": model, "provider_name": provider_name}
+        backend = _mw_attr(self, "backend")
+        if (
+            callable(getattr(backend, "set_session_model", None))
+            and self.session_manager.get_current_session() is session
+        ):
+            backend.set_session_model(session.session_id, cid, model, provider_name)
 
     # 旧接口始终投影当前会话。切换成员时不能把上一位成员的锁或正在处理的来信带过去。
     @property
@@ -6127,6 +6159,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         return _mw_team_injected_list(self, member_id)
 
     def _persist_session_team_meta(self, session, *, run_id: str, team_name: str = "", agent_name: str = ""):
+        _edit_session(self, session, "team", run_id=run_id, team_name=team_name, agent=agent_name)
         return history_edits(
             "persist_member", self.history_manager, session, self.__dict__.get("_current_project"),
             run_id=run_id, team_name=team_name, agent_name=agent_name,
@@ -6154,7 +6187,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     session = cur
             except Exception:  # noqa: BLE001
                 session = None
-        history_edits("clear_member", getattr(self, "history_manager", None), sid, session, self.__dict__.get("_current_project"))
+        history_edits(
+            "clear_member", getattr(self, "history_manager", None), sid, session, self.__dict__.get("_current_project")
+        )
+        if session is not None:
+            _edit_session(self, session, "team", run_id="")
 
     def _forget_archived_team_members(self, session_ids) -> None:
         """归档成功后把已归档会话从 TeamManager 成员表移除（归档 = 不再算团队成员）。"""
@@ -8097,6 +8134,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     ),
                 }
                 # 选择随即落库：切走会话时按 metadata["model"] 恢复
+                change = getattr(getattr(self, "backend", None), "set_session_model", None)
+                if callable(change):
+                    change(cur_session.session_id, config_id, model_name, meta["model"]["provider_name"])
                 # （仅改元数据不置脏会被切会话保存链跳过）
                 self._session_dirty = True
                 self._save_current_session_to_history()
@@ -9538,6 +9578,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             if not agent_runtimes.set_session_choice(session, session_id, runtime_id):
                 return
+            _edit_session(self, session, "runtime", runtime_id=runtime_id)
         except ValueError:
             self._show_model_params_in_picker()
             return
@@ -12879,6 +12920,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._pending_session_hook = False
         # 临时对话页：页内新建的会话标记临时（自动保存守卫链据此跳过落库）
         session.is_temp = bool(self.__dict__.get("_is_temp_scope", False))
+        if session.is_temp:
+            _edit_session(self, session, "temporary", enabled=True)
         _t3 = _time.perf_counter()
 
         # 💡 内存优化：释放旧会话在 HistoryManager 中的消息数据（可被 SQLite 恢复）
@@ -13609,6 +13652,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 不能把正在聊的普通会话标成临时（否则切走时跳过落盘直接丢失）
         if session is not None and is_session_empty(session):
             session.is_temp = enabled
+            _edit_session(self, session, "temporary", enabled=enabled)
             if enabled:
                 session.pin_on_first_save = False
                 session.sidebar_section_draft = ""
@@ -13722,6 +13766,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             new_session = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
             if new_session is not None:
                 new_session.is_temp = bool(self.__dict__.get("_is_temp_scope", False))
+                if new_session.is_temp:
+                    _edit_session(self, new_session, "temporary", enabled=True)
         self._notify_history_data_changed()
         return True
 
@@ -18268,6 +18314,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         session.set_messages(session.messages, preserve_compaction=False)
+        _edit_session(self, session, "replace_messages", messages=session.messages)
 
         if is_session_empty(session):
             # 🛡️ 空会话也必须设置截断哨兵：撤销/删除至空后，old worker 的
@@ -18282,7 +18329,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._discard_empty_session_history(session)
             return
 
-        if self.history_manager:
+        if self.history_manager and self._persist_authority(session, mode="truncate") is None:
             # 使用辅助函数保存会话
             # 🛡️ 传入 _current_project 作为兜底（仅当该会话从未在 SQLite/内存中出现过时生效）；
             # 已存在的会话以原有 project 为准，避免被默认项目兜底覆盖。
@@ -18693,6 +18740,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if target is not None:
             target.set_topic_summary(new_title)
             target.set_user_edited_title(True)
+            _edit_session(self, target, "rename", title=new_title, manual=True)
         if is_current:
             self.title_edit.setText(new_title)
             self._publish_team_title(new_title, overwrite=True)
@@ -19060,6 +19108,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return False
         if len(getattr(session, "messages", None) or []) <= before:
             return False
+        _edit_session(self, session, "replace_messages", messages=session.messages, preserve_compaction=True)
         try:
             rec = self.history_manager.get_session_by_session_id(sid, cache_messages=False) or {}
             self._merge_record_metadata_into_session(session, rec)
@@ -19161,7 +19210,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if request is not self._pending_history_load:
                 return None
             # 历史列表只持元数据；完整记录由此次打开持有，工具参数和思考一并恢复。
-            record = history.get_session_by_session_id(session_id, cache_messages=False)
+            record = _read_for_display(history, session_id)
             if request is not self._pending_history_load:
                 return None
             if record is None or (not record.get("messages") and record.get("_messages_released")):
@@ -19211,16 +19260,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _apply_loaded_history(self, session_record: Dict, restored, prepared_history=None):
         """在主线程切换会话并恢复首屏。"""
         self._loading_session_id = ""
-        if self.backend:
+        restore = getattr(self.backend, "restore_history", None)
+        if callable(restore):
+            restored = _restore_for_display(self.backend, session_record, restored, prepared_history)
+        elif self.backend:
             restored = self.backend.resolve_session_for_runner(restored)
-        self._merge_record_metadata_into_session(restored, session_record)
+        if not callable(restore):
+            self._merge_record_metadata_into_session(restored, session_record)
         session_id, title = restored.session_id, restored.name
         messages = restored.messages
 
         previous_frame = self._capture_session_frame(session_id)
         self._cancel_history_first_paint()
         # 使用辅助函数初始化
-        init_after_loading_session(self, restored, session_id, title, self.backend)
+        init_after_loading_session(self, restored, session_id, title, self.backend, bound=callable(restore))
 
         # 跟随该会话最后使用的模型（解析不到则不切，保持当前窗口选择）
         self._follow_session_model(messages)
@@ -19416,6 +19469,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 session.metadata["workdir"] = self._get_current_workdir() or ""
             except Exception:
                 pass
+            _edit_session(
+                self,
+                session,
+                "location",
+                project=session.metadata["project"],
+                workdir=session.metadata.get("workdir"),
+                worktree_path=session.metadata.get("worktree_path"),
+            )
 
         # 计算当前 user message 的 round_index
         if live:
@@ -19710,7 +19771,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         session = self.session_manager.get_current_session()
         if not session or getattr(session, "is_temp", False) or not self._session_has_history_to_save(session):
             return
-        # 仅交付新片段，避免每次拼接卡片全文并重新保存历史。
+        # 当前连接的执行端直接记录流式片段。渲染回调可能在切换后才到达，禁止重复写入。
+        if callable(getattr(type(_mw_attr(self, "backend")), "persist_session", None)):
+            return
+        # 本地独立历史适配器只交付新片段。
         model, config = self._round_model_snapshot()
         if not history.append_stream_part(session.session_id, field, piece, model or "", config or ""):
             self._report_history_write_failure()
@@ -21009,6 +21073,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         insert_at = max(0, min(entry.insert_index, len(messages)))
         messages[insert_at:insert_at] = entry.messages
         session.set_messages(messages, preserve_compaction=False)
+        _edit_session(self, session, "replace_messages", messages=messages)
         self._session_dirty = True  # 🛡️ 消息被恢复，脏标记兜底
 
         if self._current_session_id != session.session_id:
@@ -21156,10 +21221,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             if not self.history_manager:
                 return
+            created = self._persist_authority(session, mode="restore")
+            if created is None:
                 self._current_session_id, created = history_edits(
-                "restore", self.history_manager, session, self._current_session_id,
-                self._current_project, self._get_current_worktree_path(),
-            )
+                    "restore",
+                    self.history_manager,
+                    session,
+                    self._current_session_id,
+                    self._current_project,
+                    self._get_current_worktree_path(),
+                )
             if created:
                 self._notify_history_data_changed()
                 self._refresh_chat_tree()
@@ -22562,7 +22633,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         session_record = (
-            self.history_manager.get_session_by_session_id(session_id, cache_messages=False)
+            _read_for_display(self.history_manager, session_id)
             if prepared is None
             else prepared[0]
         )
@@ -22639,10 +22710,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 prepared_history = None
             else:
                 _, snapshot, prepared_history = prepared
-            restored = self.backend.resolve_session_for_runner(snapshot)
+            restore = getattr(self.backend, "restore_history", None)
+            restored = _restore_for_display(self.backend, session_record, snapshot, prepared_history)
             if (
                 prepared is None
-                and restored is snapshot
+                and (restored is snapshot or restored.messages == snapshot.messages)
                 and messages
                 and not is_short_cached_history(session_record)
                 and session_id not in self.__dict__.get("_kept_session_tabs", {})
@@ -22652,10 +22724,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 from .widgets.ui_helpers import prepare_history_display
 
                 prepared_history = prepare_history_display(restored, consolidated=True, scan_tool_args=False)
-            self._merge_record_metadata_into_session(restored, session_record)
+            if not callable(restore):
+                self._merge_record_metadata_into_session(restored, session_record)
             session_id, title = restored.session_id, restored.name
             messages = restored.messages
-            init_after_loading_session(self, restored, session_id, title, self.backend)
+            init_after_loading_session(self, restored, session_id, title, self.backend, bound=callable(restore))
             # 跟随该会话最后使用的模型（解析不到则不切，保持当前窗口选择）
             self._follow_session_model(messages)
             self._release_inactive_session_messages()
@@ -22798,7 +22871,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 )
             )
         )
-        if active_tail:
+        # worker 可能已完成工具调用，但会话还停在新提问。此时布局里的最后
+        # 一张历史回复属于上一轮，只能接回驻留的流式卡或新建回复卡。
+        awaiting_reply = (
+            isinstance(tail, dict) and tail.get("role") == "user" and not engine_messages.is_hook_message(tail)
+        )
+        if active_tail and not awaiting_reply:
             card = self._find_latest_assistant_card()
         if card is None or memory_governor._is_sip_deleted(card):
             if pending_kept is not None:
@@ -22834,7 +22912,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if card is not None:
             # 先按当前轮完整内容重建卡片，再恢复流式态（重建路径会走
             # finish_streaming(history=True) 收尾，必须在它之后重开流式动画）
-            self._hydrate_streaming_card_from_runner(runner, card, kept=pending_kept)
+            self._hydrate_streaming_card_from_round(worker_round, card, kept=pending_kept)
+            # 驻留卡差量更新与整卡重建都可能没有收到后台工具事件。
+            # 用渲染正文的同一份本轮快照补齐订阅者，不能等下一次工具返回。
+            if any(isinstance(msg, dict) and msg.get("role") == "tool" for msg in worker_round):
+                event_bus().publish(
+                    "assistant_card.restored",
+                    host=self,
+                    card=card,
+                    messages=worker_round,
+                    session_id=session_id,
+                    streaming=True,
+                )
             with contextlib.suppress(Exception):
                 card.start_streaming_anim()
             if sys.platform == "win32" and pending_kept and isinstance(card, MessageCard):
@@ -22904,7 +22993,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return False
         return False
 
-    def _hydrate_streaming_card_from_runner(self, runner, card, kept=None) -> None:
+    def _hydrate_streaming_card_from_round(self, round_messages, card, kept=None) -> None:
         """切回运行中会话：用 worker 当前轮的完整内容重建卡片。
 
         后台（无头）流式期间 worker 的 ``_response_content_blocks`` 只含当前
@@ -22916,13 +23005,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         kept 为切回命中的驻留项时：若驻留卡已渲染的尾段等于离开时快照，走
         差量追加（只补驻留期间后台新增的正文/思考/工具结果），不整卡重建。
         """
-        if card is None:
+        if card is None or not round_messages:
             return
         try:
-            worker = self.backend.worker_state(runner.session_id)
-            round_messages = worker["messages"] if worker else []
-            if not round_messages:
-                return
             has_quotes = any(m.get("_quote_meta") for m in round_messages)
             if has_quotes and round_messages[0].get("_quote_meta", {}).get("starts_reply"):
                 card._turn_id = round_messages[0]["_quote_delivery_id"]
@@ -24101,6 +24186,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._open_fresh_draft_after_send()
 
         try:
+            if session and session.session_id == _session_sid:
+                meta = session.metadata
+                turn = {
+                    key: meta[field]
+                    for key, field in (("command", "_pending_command"), ("skill", "_pending_skill"))
+                    if field in meta
+                }
+                if getattr(session, "pin_on_first_save", False) is True:
+                    turn["pin_on_first_save"] = True
+                if ephemeral:
+                    turn["ephemeral"] = True
+                if turn:
+                    engine_kwargs["_turn_context"] = turn
+                    meta.pop("_pending_command", None)
+                    meta.pop("_pending_skill", None)
             sent = self.backend.send_message_to_engine(
                 user_text, _target_session_id=_session_sid, _settled=settled, **engine_kwargs
             )
@@ -24297,41 +24397,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if _pending_ctx:
             msg["_interject_pending_ctx"] = _pending_ctx
             logger.info(f"[Interject] 携带命令/技能提示词入队: {sorted(_pending_ctx)}")
-        # 用户插话在入队时先写入会话，确保进程在 worker 消费前退出也不会丢消息。
-        # worker 注入时按 _turn_id 去重，API 请求列表仍只追加一次。
+        # 预写、入队和失败回滚都由持有队列的后端完成，回执更新当前消息投影。
         session = self.session_manager.get_current_session() if self.session_manager else None
-        persisted = False
-        if session is not None:
-            # [并发] 插话归属本会话：共享 hook 队列由所有在跑会话的 worker 轮询消费，
-            # 不带归属会被别的会话 worker 取走（插到非当前会话）。
-            msg["_delivery_session_id"] = str(session.session_id)
-            try:
-                session.add_user_message(
-                    content=msg["content"],
-                    _turn_id=msg["_turn_id"],
-                    _interject_pending=True,
-                    _image_attachments=msg.get("_interject_image_paths"),
-                    **(entry.get("input_meta") or {}),
-                )
-                self._commit_message_change()
-                persisted = True
-            except Exception:
-                logger.exception("[Interject] 用户消息预写入会话失败，拒绝进入 worker 队列")
-                return
-
+        if session is None:
+            return
+        msg["_delivery_session_id"] = session.session_id
         if not self.backend.queue_hook(msg):
-            # 插话被标记为受保护消息，正常情况下即使队列满也会接收。
-            # 极端失败时撤掉幽灵卡并保留输入，避免界面显示一条未送达消息。
             logger.error("[Interject] 用户消息未能进入 worker 队列")
-            if persisted and session is not None:
-                session.set_messages(
-                    [m for m in session.messages if m.get("_turn_id") != msg["_turn_id"]],
-                    preserve_compaction=False,
-                )
-                self._commit_message_change()
             if show_user_card:
                 self.input_area.setPlainText(user_text)
             return
+        # 使用消息日志时，后端已在入队回执前预写，不经窗口重复保存。
+        if getattr(getattr(self, "history_manager", None), "writes_message_log", False) is not True:
+            self._commit_message_change()
         logger.info(
             f"[Interject] 入队 win={getattr(self, '_window_id', '?')} "
             f"backend={id(self.backend)} text={user_text[:40]!r}"
@@ -24341,7 +24419,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 user_text, image_attachments=image_paths or None, input_meta=entry.get("input_meta"),
             )
             if card is not None:
-                # 🛡️ 标记插话卡片：此刻消息仅在 hook 队列，尚未落库。若 worker
+                # 🛡️ 标记插话卡片：此刻消息已预写，仍待 worker 消费。若 worker
                 # 取消时回收该插话（_cancel_with_stop_hook 排空队列），finalize
                 # 后可凭此标记定位并删除幽灵卡片（session 中无对应消息的卡片）。
                 card._interject_pending = True
@@ -24352,7 +24430,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _remove_interject_ghost_card(self, text: str, *, turn_id: str | None = None) -> bool:
         """删除插话被回收后遗留的幽灵用户卡片
 
-        插话消息仅在 hook 队列中（尚未落库），worker 取消时被回收回填输入框；
+        插话消息仍在 hook 队列中等待消费，worker 取消时被回收回填输入框；
         但 _interject_entry 创建的用户卡片无人清理 → session 无对应消息的
         幽灵卡片会让撤回/删除因 round_index 无法确定而静默失败。
         按 _interject_pending 标记 + 文本匹配倒序查找（同文本多次插话取最近）。
@@ -25388,8 +25466,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 先释放本轮任务邮件，再处理同轮注入的信。只有后者会拉起下一封，
         # 避免把刚启动的新邮件当成本轮未回复的旧信回滚。
-        self._on_task_stream_finished()
-        self._finalize_injected_team_mails()
+        try:
+            self._on_task_stream_finished()
+            self._finalize_injected_team_mails()
+        except (OSError, LookupError, RuntimeError) as exc:
+            logger.warning(f"[TeamMail] 回复结束时未能同步团队邮件: {exc}")
 
         self._focus_input_if_active()
 
@@ -26168,6 +26249,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if session is None or getattr(session, "user_edited_title", False):
             return
         session.set_topic_summary(clean)
+        _edit_session(self, session, "rename", title=clean)
         self.title_edit.setText(clean)
         self._sync_dialog_title()
 
@@ -26347,12 +26429,40 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             elif key not in cur:
                 cur[key] = value
 
+    def _persist_authority(self, session, *, mode="save", worktree=None):
+        backend = _mw_attr(self, "backend")
+        if not callable(getattr(type(backend), "persist_session", None)):
+            return None
+        pinned = getattr(session, "pin_on_first_save", False) is True
+        try:
+            sid, created = backend.persist_session(
+                session.session_id,
+                mode=mode,
+                project=self._current_project,
+                worktree_path=(self._get_current_worktree_path() if worktree is None else worktree) or "",
+                team_members=self._team_kwargs_for_session(session).get("team_members"),
+                pinned=pinned,
+            )
+        except (RuntimeError, LookupError) as error:
+            raise OSError(str(error)) from error
+        self._current_session_id = sid
+        if pinned:
+            session.pin_on_first_save = False
+        self._session_dirty = False
+        return created
+
     def _write_session_history(self, session):
+        if self._persist_authority(session) is not None:
+            self._update_node_preview()
+            self._notify_history_data_changed()
+            return True
         saved_messages = list(session.messages)
         written = False
         # 标记属于草稿对象，不按当前选中行猜测。首条消息与置顶位一起入库。
         pin_draft = getattr(session, "pin_on_first_save", False) is True and not getattr(session, "is_temp", False)
         initial_flags = {"pinned": True} if pin_draft else {}
+        if getattr(session, "user_edited_title", False):
+            initial_flags["user_edited_title"] = True
 
         # 团队快照包含尚未发言的成员，每次保存都按来源会话收集。
         team_kwargs = self._team_kwargs_for_session(session)
@@ -28321,6 +28431,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     session.metadata["project"] = new_name
                     if root and not session.is_temp and not session.metadata.get("worktree_path"):
                         session.metadata["workdir"] = root
+                    _edit_session(win, session, "location", project=new_name, workdir=session.metadata.get("workdir"))
 
             if getattr(win, "_current_project", None) != old_name:
                 continue
@@ -29531,19 +29642,25 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _save_edited_title(self, new_title: str):
         """保存用户编辑的标题"""
+        session = self.session_manager.get_current_session()
+        target_sid = str(getattr(session, "session_id", "") or "") or self._current_session_id
+        if self._current_session_id and target_sid and not getattr(session, "is_temp", False):
+            try:
+                if self._rename_history_session_by_id(target_sid, new_title):
+                    return
+            except Exception:
+                logger.exception("[Title] 会话改名失败")
+            self.title_edit.setText(self._get_session_display_title(session))
+            InfoBar.warning("标题未保存", "请稍后重试。", parent=self.window())
+            return
+
+        # 临时会话和还没有历史记录的草稿只更新编辑状态，首次保存时一并提交。
         self.title_edit.setText(new_title)
         self._publish_team_title(new_title, overwrite=True)
-
-        # 标记 session 的 user_edited_title = True
-        session = self.session_manager.get_current_session()
         if session:
             session.set_user_edited_title(True)
             session.set_topic_summary(new_title)
-
-        # 更新 history_manager 中的标题（以会话本体 id 为准，_current_session_id 可能滞后）
-        target_sid = str(getattr(session, "session_id", "") or "") or self._current_session_id
-        if target_sid and not getattr(session, "is_temp", False):
-            self.history_manager.rename_session(target_sid, new_title)
+            _edit_session(self, session, "rename", title=new_title, manual=True)
 
         # 同步对话框窗口标题（便于 Windows 任务栏区分各窗口）
         self._sync_dialog_title()
@@ -29657,6 +29774,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 一次性写 provider_name，保存链只需兜底旧会话/漏写消息。append-only
         # 保证游标前已扫过的消息不新增字段，从游标续扫即可；扫过的失败案例
         # （多匹配不明确）语义上永不回填，不重试。游标挂 session 对象，切会话重置。
+        if self._persist_authority(session, worktree=_mw_attr(self, "_last_known_worktree")) is not None:
+            self._notify_history_data_changed()
+            if flush_mode == "async":
+                return self.history_manager.flush_pending_async()
+            self.history_manager.flush()
+            index = self.history_manager.find_index_by_session_id(session.session_id)
+            return self.history_manager.get_current_title(index) if index is not None else None
+
         cursor = getattr(session, "_provider_backfill_upto", 0)
         if cursor > len(session.messages):
             cursor = 0  # 消息被重置/截断（防御）
@@ -29710,6 +29835,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
             self._current_session_id = _sid
 
+        draft_title = {}
+        if getattr(session, "user_edited_title", False):
+            draft_title = {"title": session.topic_summary, "user_edited_title": True}
         team_kwargs = self._team_kwargs_for_session(session)
         if self._current_session_id is not None:
             # 更新已有会话时保留其原有项目。
@@ -29732,6 +29860,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 )
                 self.history_manager.save_session(
                     session.messages,
+                    **draft_title,
                     session_id=session.session_id,
                     compaction_state=getattr(session, "compaction_state", {}),
                     compaction_cache=getattr(session, "compaction_cache", {}),
@@ -29750,6 +29879,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
             self.history_manager.save_session(
                 session.messages,
+                **draft_title,
                 session_id=session.session_id,
                 compaction_state=getattr(session, "compaction_state", {}),
                 compaction_cache=getattr(session, "compaction_cache", {}),
@@ -30238,8 +30368,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._update_node_preview()
         self._refresh_cache_stats()
 
-        # 🆕 手动停止时同步团队邮件状态
-        self._sync_team_mail_on_stop()
+        # 团队服务重载或断开时，普通会话仍须领取已取消的 worker 并保存中断消息。
+        try:
+            self._sync_team_mail_on_stop()
+        except (OSError, LookupError, RuntimeError) as exc:
+            logger.warning(f"[TeamMail] 停止时未能同步团队邮件: {exc}")
 
         if finalize_in_background:
             self._launch_background_finalize()
@@ -30420,6 +30553,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         merged_messages = self._merge_worker_messages(interrupted_messages, session.messages)
         # preserve_compaction=False：worker 送回的是未压缩消息，保留旧缓存会导致 state 不一致
         session.set_messages(merged_messages, preserve_compaction=False)
+        _edit_session(self, session, "replace_messages", messages=merged_messages)
         return True
 
     def _on_finalize_complete(self, interrupted_messages: List[Dict[str, Any]], reply_token=None):
@@ -30687,6 +30821,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 更新会话（preserve_compaction=True 避免压缩状态被破坏）
         session.set_messages(auto_loop_messages, preserve_compaction=True)
+        _edit_session(self, session, "replace_messages", messages=auto_loop_messages, preserve_compaction=True)
         self._session_dirty = True
 
         logger.info(f"[PluginSession] 保存 {len(auto_loop_messages)} 条消息到会话: {self._current_project}")

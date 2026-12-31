@@ -262,6 +262,11 @@ class SessionClient(QObject):
     reset_project_context_dedup = partialmethod(_send, "reset_project_context_dedup")
     send_to_session = partialmethod(_send, "send_to_session")
 
+    persist_session = partialmethod(_send, "persist_session")
+
+    def edit_session(self, session, operation, **values):
+        return self._send("edit_session", session.session_id, operation, **values)
+
     def send_message_to_engine(self, text, *, _settled=None, **kwargs):
         if _settled is None:
             return self._send("send_message_to_engine", text, **kwargs)
@@ -308,6 +313,10 @@ class SessionClient(QObject):
     get_session_workdir = partialmethod(_read, "get_session_workdir")
     get_context_usage_snapshot = partialmethod(_read, "get_context_usage_snapshot")
     get_last_cache_stats = partialmethod(_read, "get_last_cache_stats")
+
+    def restore_history(self, sid, *, ticket=None):
+        return self._send("restore_history", sid, ticket=ticket)
+
     resolve_session_for_runner = partialmethod(_read, "resolve_session_for_runner")
     session_by_id = partialmethod(_read, "session_by_id")
     is_session_pinned = partialmethod(_read, "is_session_pinned")

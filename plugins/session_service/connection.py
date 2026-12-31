@@ -1,8 +1,9 @@
-"""前端使用的会话视图。保持对象身份，仅提交本地修改并跟踪已接受的字段。"""
+"""前端使用的会话视图。保留显示对象身份。只有显式命令能写入后端。"""
 
 from copy import deepcopy
 from os import getpid
 from types import SimpleNamespace
+from uuid import uuid4
 from drifox_zero.application import link, notification, submit
 
 actions = link("service.session_service:action_queue")
@@ -50,6 +51,16 @@ def activity(name):
     return invoke
 
 
+def _view_value(session, key, value):
+    result = deepcopy(value)
+    if key == "metadata":
+        # 输入框已选但尚未随本轮提交的命令/技能只属于窗口。
+        for field in ("_pending_command", "_pending_skill"):
+            if field in session.metadata:
+                result[field] = session.metadata[field]
+    return result
+
+
 class SessionViews:
     def __init__(self):
         self.views = {}
@@ -84,15 +95,17 @@ class SessionViews:
         return _workspace(scope, name, *args, **kwargs)
 
     def subscribe(self, token, name, callback):
+        active = True
+
         def wrap(handler):
             @notification
             def deliver(values, options, sessions):
-                if token not in self.clients:
+                if not active or token not in self.clients:
                     return
                 for index in sessions:
                     if index == "events":
                         for event in values[1]:
-                            if token not in self.clients:
+                            if not active or token not in self.clients:
                                 break
                             handler(values[0], event)
                         return
@@ -116,7 +129,15 @@ class SessionViews:
             callback = {k: wrap(v) for k, v in callback.items()}
         elif name != "prepare_attachments":
             callback = wrap(callback)
-        return self.clients[token]["subscribe"](name, callback)
+        release = self.clients[token]["subscribe"](name, callback)
+
+        def stop():
+            nonlocal active
+            if active:
+                active = False
+                release()
+
+        return stop
 
     def _mirror(self, token, record):
         if not record:
@@ -124,7 +145,7 @@ class SessionViews:
         sid = record["session_id"]
         views = self.views[token]
         if sid not in views:
-            session = chat_session.ChatSession.from_dict(record)
+            session = chat_session.ChatSession.from_dict(deepcopy(record))
             views[sid] = session, deepcopy(session.to_dict(consolidated=False))
             return session
         session, base = views[sid]
@@ -133,44 +154,85 @@ class SessionViews:
         for key in current.keys() & record.keys():
             if key in ("session_id", "message_count"):
                 continue
-            if current[key] != base[key] and (key != "messages" or record[key] == base[key]):
-                continue
-            if current[key] != record[key]:
-                setattr(session, key, record[key])
+            if current[key] != record[key] and (key in ("messages", "metadata") or current[key] == base[key]):
+                setattr(session, key, _view_value(session, key, record[key]))
             if base[key] != record[key]:
                 base[key] = deepcopy(record[key])
         return session
 
-    def _refresh(self, token, delta):
-        if not delta or token not in self.clients:
-            return
-        if "replay" in delta:
-            # 重放逐条经过原冲突守卫；迟到的同版通知自然被忽略。
-            for packet in delta["replay"]:
-                self._refresh(token, packet)
-            return
-        version = delta["version"]
+    def _valid(self, token, packets):
+        """先检查完整重放链，不能应用一半后才发现跨会话或错误偏移。"""
         last = self.versions.get(token, 0)
-        if version <= last:
+        sid = self.current.get(token)
+        base = self.views[token][sid][1] if sid else {}
+        size = len(base.get("messages", ()))
+        if not isinstance(packets, (list, tuple)) or not packets:
+            return False
+        for packet in packets:
+            if not isinstance(packet, dict) or type(packet.get("version")) is not int:
+                return False
+            version = packet["version"]
+            if version <= last:
+                continue
+            if "sid" not in packet:
+                return False
+            if "record" in packet:
+                base = packet["record"]
+                sid = packet["sid"]
+                if not isinstance(base, dict) or (base.get("session_id") != sid) or (not sid and base):
+                    return False
+                if sid and (not isinstance(sid, str) or not isinstance(base.get("messages"), list)):
+                    return False
+                size = len(base.get("messages", ()))
+            else:
+                changes = packet.get("changes")
+                if version != last + 1 or packet["sid"] != sid or not sid or not isinstance(changes, dict):
+                    return False
+                if changes.keys() - base.keys() or changes.keys() & {"session_id", "messages", "message_count"}:
+                    return False
+                if "tail" in packet:
+                    part = packet["tail"]
+                    if not isinstance(part, (tuple, list)) or len(part) != 2:
+                        return False
+                    offset, tail = part
+                    if type(offset) is not int or not 0 <= offset <= size or not isinstance(tail, list):
+                        return False
+                    if not all(isinstance(item, dict) for item in tail):
+                        return False
+                    size = offset + len(tail)
+            last = version
+        return True
+
+    def _refresh(self, token, delta):
+        if delta is None or token not in self.clients:
             return
+        packets = delta.get("replay", [delta]) if isinstance(delta, dict) else []
+        if not self._valid(token, packets):
+            snapshot = self.clients[token]["snapshot"]()
+            if token not in self.clients:
+                return
+            if not self._valid(token, [snapshot]) or "record" not in snapshot:
+                raise ValueError("无效的会话恢复快照")
+            packets = [snapshot]
+        for packet in packets:
+            if packet["version"] > self.versions.get(token, 0):
+                self._apply_packet(token, packet)
+
+    def _apply_packet(self, token, delta):
+        version = delta["version"]
         sid = delta["sid"]
         if "record" in delta:
             self._mirror(token, delta["record"])
             self.current[token] = sid
-        elif version != last + 1 or self.current.get(token) != sid or sid not in self.views[token]:
-            self._refresh(token, self.clients[token]["snapshot"]())
-            return
+            self.stats.pop(token, None)
         else:
             session, base = self.views[token][sid]
             for key, value in delta["changes"].items():
-                if getattr(session, key) == base[key]:
-                    setattr(session, key, value)
+                if key == "metadata" or getattr(session, key) == base[key]:
+                    setattr(session, key, _view_value(session, key, value))
                 base[key] = deepcopy(value)
             if "tail" in delta:
                 offset, tail = delta["tail"]
-                if not 0 <= offset <= len(base["messages"]):
-                    self._refresh(token, self.clients[token]["snapshot"]())
-                    return
                 base["messages"][offset:] = deepcopy(tail)
                 local = session.messages
                 if local != base["messages"]:
@@ -182,10 +244,11 @@ class SessionViews:
                     else:
                         session.messages = deepcopy(base["messages"])
         if "cache" in delta:
-            self.stats[token] = delta["cache"]
+            self.stats[token] = deepcopy(delta["cache"])
         self.versions[token] = version
 
     def _request(self, op, token, name, args, kwargs, *, settled=None):
+        client = self.clients[token]
         positions = []
         args = list(args)
         for group in (args, kwargs):
@@ -193,36 +256,46 @@ class SessionViews:
                 if isinstance(group[index], chat_session.ChatSession):
                     session = group[index]
                     positions.append(index)
+                    if (
+                        client.get("exchange")
+                        and self.current.get(token) == session.session_id
+                        and name != "get_context_usage_snapshot"
+                    ):
+                        group[index] = session.session_id
+                        continue
                     group[index] = session.to_dict(consolidated=False)
                     if session.session_id not in self.views[token]:
                         self.views[token][session.session_id] = session, deepcopy(group[index])
-        edits = {}
-        if op == "command":
-            targets = {self.current.get(token), kwargs.get("_target_session_id")}
-            targets.update((args if isinstance(i, int) else kwargs)[i]["session_id"] for i in positions)
-            if args and isinstance(args[0], str):
-                targets.add(args[0])
-            for sid in targets:
-                if sid not in self.views[token]:
-                    continue
-                session, base = self.views[token][sid]
-                current = session.to_dict(consolidated=False)
-                changed = {k: v for k, v in current.items() if k != "message_count" and base[k] != v}
-                if changed:
-                    edits[sid] = changed
-        client = self.clients[token]
-        request = client["request"]
-        # 新旧进程可分别热更。旧 worker 不接受新增的可选参数。
-        options = {"replay": True} if op == "command" and client.get("delta_replay") else {}
+        # 只压缩调用者明确提交的消息替换，不探测窗口对象或隐式附带其它字段。
+        if client.get("exchange") and name == "edit_session" and args == [self.current.get(token), "replace_messages"]:
+            previous = self.views[token][args[0]][1]["messages"]
+            messages = kwargs.get("messages")
+            if isinstance(messages, list) and previous:
+                offset = next(
+                    (i for i, (a, b) in enumerate(zip(previous, messages)) if a != b), min(len(previous), len(messages))
+                )
+                if offset:
+                    args[1] = "splice_messages"
+                    kwargs["offset"] = offset
+                    kwargs["tail"] = kwargs.pop("messages")[offset:]
+        version = self.versions.get(token, 0)
         policy = kwargs.pop("_permission_snapshot", None) if name == "send_message_to_engine" else None
-        payload = name, args, kwargs, positions, edits if op == "command" else None, self.versions.get(token, 0), policy
+        if request := client.get("exchange"):
+            payload = ()
+            options = dict(
+                kind=op, name=name, args=args, kwargs=kwargs, sessions=positions, version=version, policy=policy
+            )
+        else:
+            request = client["request"]
+            options = {"replay": True} if op == "command" and client.get("delta_replay") else {}
+            payload = name, args, kwargs, positions, {} if op == "command" else None, version, policy
         if settled is not None:
 
             def complete(reply):
                 if token not in self.clients:
                     return
                 try:
-                    result = self._accept(token, name, args, edits, reply.result())
+                    result = self._accept(token, name, args, None, reply.result())
                     if not isinstance(result, tuple | list) or len(result) != 2:
                         raise ValueError("无效的会话提交回执")
                     sent, queued = result
@@ -233,16 +306,32 @@ class SessionViews:
 
             submit(request, complete, *payload, **options)
             return
-        return self._accept(token, name, args, edits, request(*payload, **options))
+        return self._accept(token, name, args, None, request(*payload, **options))
 
-    def _accept(self, token, name, args, edits, reply):
-        result, skipped, delta = reply
+    def _accept(self, token, name, args, _legacy, reply):
+        if token not in self.clients:
+            return None
+        result, error, delta = reply
         self._refresh(token, delta)
-        for sid, changes in edits.items():
-            accepted = {k: v for k, v in changes.items() if k not in skipped.get(sid, ())}
-            if sid in self.views[token]:
-                session, base = self.views[token][sid]
-                base.update(deepcopy({k: v for k, v in accepted.items() if getattr(session, k) == v}))
+        if error:
+            if "busy" in error:
+                raise BlockingIOError("生成中不能替换消息")
+            raise RuntimeError("会话已更新，请检查最新消息后重试")
+        if name == "edit_session" and args[0] == self.current.get(token) and args[1] == "rename":
+            session, base = self.views[token][args[0]]
+            for field in ("name", "topic_summary", "user_edited_title"):
+                setattr(session, field, base[field])
+        if isinstance(result, dict) and result.get("session_id") == self.current.get(token) and self.current.get(token):
+            if name == "trigger_session_start_hook":
+                return None
+            if name in (
+                "restore_history",
+                "create_session",
+                "get_current_session",
+                "resolve_session_for_runner",
+                "session_by_id",
+            ):
+                return self.views[token][self.current[token]][0]
         if name == "trigger_session_start_hook" and result:
             self._mirror(token, result)
             return None
@@ -260,6 +349,7 @@ class SessionViews:
                 for item in result
             ]
         if name in (
+            "restore_history",
             "create_session",
             "create_team_member",
             "create_detached_session",
@@ -278,7 +368,7 @@ class SessionViews:
 
     def command(self, token, name, *args, **kwargs):
         if name == "attach":
-            scope = kwargs["scope_id"]
+            scope = kwargs.get("scope_id") or uuid4().hex
             try:
                 if not self.clients:
                     self._watch()
@@ -347,10 +437,8 @@ class SessionViews:
             session = args[0]
             view = self.views[token].get(session.session_id)
             if view is not None and view[0] is session:
-                found, result = self._request(
-                    "state", token, "context_usage_by_id", (session.session_id, *args[1:]), kwargs
-                )
-                if found:
-                    return result
+                reply = self._request("state", token, "context_usage_by_id", (session.session_id, *args[1:]), kwargs)
+                if reply is not None and reply[0]:
+                    return reply[1]
                 # 后端可能刚淘汰了会话，保持原来从完整记录构造临时视图的语义。
         return self._request("state", token, name, args, kwargs)

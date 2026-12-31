@@ -9,8 +9,17 @@ engine_registry = link("service.session_service:engine_registry")
 provider_profiles = link("service.model_service:provider_profiles")
 provider_registry = link("service.model_service:provider_registry")
 session_hooks = link("service.session_service:session_hooks")
-session_command = link("service.session_service:session_command")
-session_subscribe = link("service.session_service:session_subscribe")
+_sessions = link("service.session_service:connect")
+
+
+def session_command(token, name, *args, **kwargs):
+    return _sessions().command(token, name, *args, **kwargs)
+
+
+def session_subscribe(token, name, callback):
+    return _sessions().subscribe(token, name, callback)
+
+
 extensions_host = link("service.extension_host:host")
 host_service = link("service.extension_host:host_service")
 plugin_config_store = link("service.extension_host:plugin_config_store")

@@ -211,7 +211,13 @@ class FoxSession:
             if self.services.cancelled():
                 cancel_event.set()
                 return AssistantResponse()
+            if reply.get("interjected") and (partial := reply.get("partial")):
+                self.services.emit(dict(type="assistant", text=partial, calls=[]))
+                self._session.messages.append(self._message(dict(role="assistant", content=partial)))
             self.services.hook("PreAssistantMessage", {})
+            # 用户可以在请求准备、重试退避或验收期间插话。重发前必须取新输入，
+            # 不复用上次请求的 messages，也不把让出重试当作一次模型失败。
+            self._session.messages.extend(self._message(m) for m in self.services.pending())
             reply = self.services.complete([self._wire(m) for m in self._session.messages], request.tools)
         if reply.pop("redirect", False):
             self._repeated = reply.pop("previous_calls")
@@ -370,7 +376,10 @@ class FoxSession:
                     },
                 )
             messages = self.services.pending()
-            if self._end_turn or not messages or stop_active:
+            user_input = any(
+                m.get("role") == "user" and not m.get("_hook_injected") and not m.get("_hook_event") for m in messages
+            )
+            if self._end_turn or not messages or (stop_active and not user_input):
                 return result
             stop_active = True
 

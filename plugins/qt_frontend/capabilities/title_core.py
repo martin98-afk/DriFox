@@ -56,6 +56,9 @@ def _session_title_commit(host: Any):
         # 临时对话页：不落库，只刷 UI（其它调用方的兼容分支）
         if getattr(session, "is_temp", False):
             session.set_topic_summary(clean)
+            submit = getattr(getattr(target, "backend", None), "edit_session", None)
+            if callable(submit):
+                submit(session, "rename", title=clean)
             if is_current:
                 target.title_edit.setText(clean)
                 target._sync_dialog_title()
@@ -106,6 +109,9 @@ def _session_title_commit(host: Any):
             if hm is not None and not hm.rename_session(target_id, clean, manual=False):
                 return False
         session.set_topic_summary(clean)
+        submit = getattr(getattr(target, "backend", None), "edit_session", None)
+        if callable(submit):
+            submit(session, "rename", title=clean)
 
         if is_current:
             display_title = getattr(target, "_get_session_display_title", None)

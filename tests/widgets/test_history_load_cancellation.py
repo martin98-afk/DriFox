@@ -10,7 +10,8 @@ from plugins.qt_frontend.widgets import ui_helpers
 
 
 @pytest.mark.parametrize("cancel", ["read", "restore", "display", "none"])
-def test_displaced_load_finishes_without_stale_snapshot(monkeypatch, cancel):
+@pytest.mark.parametrize("prepared_open", [True, False])
+def test_displaced_load_finishes_without_stale_snapshot(monkeypatch, cancel, prepared_open):
     window = Mock()
     callbacks = []
     calls = []
@@ -38,7 +39,9 @@ def test_displaced_load_finishes_without_stale_snapshot(monkeypatch, cancel):
         stage("display")
         return prepared
 
-    window.history_manager.get_session_by_session_id = read
+    window.history_manager = SimpleNamespace(get_session_by_session_id=read)
+    if prepared_open:
+        window.history_manager.prepare_session_open = lambda sid: read(sid, cache_messages=False)
     window._gen_thread_pool.start = lambda task, _priority: callbacks.append(task)
     storage = Mock()
     storage.get.return_value = record

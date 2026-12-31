@@ -187,6 +187,18 @@ def test_net_http_success(monkeypatch):
     assert _Client.last["json"] == {"a": 1}
 
 
+def test_net_http_binary_preserves_raw_bytes_and_limit(monkeypatch):
+    body = b"\x89PNG\xff" + b"\x00" * 1024
+    monkeypatch.setattr("httpx.Client", _Client)
+    monkeypatch.setattr(_Resp, "iter_bytes", lambda self: iter([body]))
+    request = ui_core._net_http(None, CTX)
+    full = request("https://example.com/image", binary=True)
+    assert full["body"] == body and "text" not in full
+    assert not full["truncated"]
+    limited = request("https://example.com/image", binary=True, max_bytes=1024)
+    assert limited["body"] == body[:1024] and limited["truncated"]
+
+
 def test_net_http_error_is_swallowed(monkeypatch):
     def boom(**kwargs):
         raise RuntimeError("dns fail")

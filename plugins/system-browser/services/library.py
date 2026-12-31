@@ -12,9 +12,11 @@ from .paths import data_dir
 
 # ── 路径 ────────────────────────────────────────────────
 
+
 def _db_path() -> Path:
     """数据库文件路径（延迟解析：能力池就绪与旧数据迁移都在首次使用时完成）"""
     return data_dir() / "browser.db"
+
 
 # ── 数据库初始化 ──────────────────────────────────────────
 
@@ -65,9 +67,7 @@ def _ensure_db() -> None:
             # 轻量迁移：旧库补 icon 列（收藏栏 favicon）
             cols = {row[1] for row in conn.execute("PRAGMA table_info(bookmarks)")}
             if "icon" not in cols:
-                conn.execute(
-                    "ALTER TABLE bookmarks ADD COLUMN icon TEXT NOT NULL DEFAULT ''"
-                )
+                conn.execute("ALTER TABLE bookmarks ADD COLUMN icon TEXT NOT NULL DEFAULT ''")
             conn.commit()
             conn.close()
         except Exception as e:
@@ -79,7 +79,6 @@ def _get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(str(_db_path()), timeout=5)
     conn.row_factory = sqlite3.Row
     return conn
-
 
 
 def save_password_index(identifier: str, origin: str, username: str) -> bool:
@@ -113,8 +112,7 @@ def query_saved_passwords(origin: str | None = None, limit: int = 500) -> List[d
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id, origin, username, updated_at FROM saved_passwords "
-                    "ORDER BY updated_at DESC LIMIT ?",
+                    "SELECT id, origin, username, updated_at FROM saved_passwords ORDER BY updated_at DESC LIMIT ?",
                     (limit,),
                 ).fetchall()
         return [dict(row) for row in rows]
@@ -184,9 +182,7 @@ def update_bookmark_icon(url: str, icon: str) -> None:
     _ensure_db()
     try:
         conn = _get_conn()
-        conn.execute(
-            "UPDATE bookmarks SET icon=? WHERE url=? AND icon=''", (icon, url)
-        )
+        conn.execute("UPDATE bookmarks SET icon=? WHERE url=? AND icon=''", (icon, url))
         conn.commit()
         conn.close()
     except Exception as e:
@@ -228,8 +224,11 @@ def record_history(url: str, title: str = "") -> None:
 
 
 def upsert_download(
-    url: str, path: str = "", state: str = "downloading",
-    bytes_received: int = 0, bytes_total: int = 0,
+    url: str,
+    path: str = "",
+    state: str = "downloading",
+    bytes_received: int = 0,
+    bytes_total: int = 0,
 ) -> int:
     """记录下载项，返回 id（url+path 维度 upsert）"""
     _ensure_db()
@@ -275,8 +274,7 @@ def query_history(limit: int = 200) -> List[dict]:
     try:
         conn = _get_conn()
         rows = conn.execute(
-            "SELECT url, title, visited_at, visit_count FROM history "
-            "ORDER BY visited_at DESC LIMIT ?",
+            "SELECT url, title, visited_at, visit_count FROM history ORDER BY visited_at DESC LIMIT ?",
             (limit,),
         ).fetchall()
         conn.close()
@@ -305,8 +303,7 @@ def query_bookmarks(limit: int = 500) -> List[dict]:
     try:
         conn = _get_conn()
         rows = conn.execute(
-            "SELECT url, title, folder, created_at, icon FROM bookmarks "
-            "ORDER BY created_at DESC LIMIT ?",
+            "SELECT url, title, folder, created_at, icon FROM bookmarks ORDER BY created_at DESC LIMIT ?",
             (limit,),
         ).fetchall()
         conn.close()

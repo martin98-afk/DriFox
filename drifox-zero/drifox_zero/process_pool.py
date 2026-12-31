@@ -70,6 +70,7 @@ class ProcessPool:
         self.worker = worker
         self.post = post
         self.leases = {}
+        self._peer = uuid4().hex
         self.local = {}
         self.remote = set()
         self.placements = {}
@@ -157,7 +158,15 @@ class ProcessPool:
 
         dispose = lifetime.on_dispose(release)
         try:
-            result = self.channel.call("bind", owner=owner, surface=surface, cid=cid, context=context, lease=lease)
+            result = self.channel.call(
+                "bind",
+                owner=owner,
+                surface=surface,
+                cid=cid,
+                context=context,
+                lease=lease,
+                generation=lifetime.generation,
+            )
             check()
             value = self.refs.decode(result, check)
         except BaseException:
@@ -173,7 +182,7 @@ class ProcessPool:
             self.refs.discard(check)
             pool.close()
 
-    def _export(self, owner, surface, cid, context, lease):
+    def _export(self, owner, surface, cid, context, lease, generation=None):
         if not owner or (cid, surface) not in self.local or not lease or lease in self.leases:
             raise PermissionError("未导出的能力")
         if self.registry is CapabilityRegistry.get_instance():
@@ -194,6 +203,9 @@ class ProcessPool:
         caller = reg.build_pool(surface=surface, plugin=owner, host=host, **options)
         pool = caller.branch(cid)
         try:
+            # 同一消费作用域的多个能力可以关联业务状态。每个能力仍有独立授权和撤销句柄。
+            if type(generation) is int:
+                pool._scope.resource_identity = (self._peer, owner, surface, caller._scope.generation, generation)
             value = pool[cid]
             check = pool._access_check("", cid, pool._providers[cid])
             setattr(check, "scope", pool._scope)

@@ -78,6 +78,9 @@ class RuntimeRounds:
             decision = LoopDecision.CONTINUE
         if decision is not LoopDecision.CONTINUE:
             client._defer_unread_mail()
+            if getattr(client, "_yield_to_interjection", False) is True and client._has_pending_interject():
+                # 同一个未消费的插话会再次令模型让出请求，不能无限循环。
+                raise RuntimeError("当前循环策略已停止续轮，插话未被消费")
             return False
         client._inject_pending_hook_messages(session_messages_target=messages, include_team_mail=True)
         self._emit_with_callback("finished_with_messages", self.finished_with_messages, list(messages))

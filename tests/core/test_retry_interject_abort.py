@@ -15,6 +15,7 @@ import queue
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from openai import APIError
 
 from plugins.model_backend.inference.model_exchange import ModelExchange
@@ -90,6 +91,28 @@ def _make_worker(fake_client, hook_queue, monkeypatch):
     # 加速：重试退避不真睡（真实逻辑每 0.5s 检查一次取消/插话标志）
     monkeypatch.setattr("plugins.model_backend.inference.model_exchange.time.sleep", lambda s: None)
     return worker
+
+
+def test_session_model_distinguishes_interjection_from_cancel_and_restores_partial():
+    from plugins.model_backend.inference.session import SessionModel
+
+    client = SessionModel.__new__(SessionModel)
+    client._owner = SimpleNamespace(_cancelled=lambda: False)
+    client._read_batch = None
+    client.retry_resolved = _SignalStub()
+    client._partial_content_backup = {"response_chunks": ["已经收到的片段"]}
+    client._response_content_blocks = []
+    client._response_chunks = []
+    client._make_api_call = lambda *args, **kwargs: client._abort_retry_for_interject()
+    assert client.complete([]) == dict(retry=True, interjected=True, partial="已经收到的片段")
+    # 下一次普通中止不能误用上次的插话状态。即使同时插话，主动停止仍优先。
+    client._make_api_call = lambda *args, **kwargs: (None, None)
+    with pytest.raises(InterruptedError):
+        client.complete([])
+    client._owner._cancelled = lambda: True
+    client._make_api_call = lambda *args, **kwargs: client._abort_retry_for_interject()
+    with pytest.raises(InterruptedError):
+        client.complete([])
 
 
 def test_interject_before_request_aborts_api_call(monkeypatch):

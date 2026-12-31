@@ -293,7 +293,32 @@ def append_change(
         "INSERT INTO session_message_events(session_id,revision,position,removed,refs) VALUES(?,?,?,?,?)",
         (sid, next_head, start, removed, b"".join(current[start:end])),
     )
-    # 旧版本片段已被本次提交的完整消息取代，同事务清理避免表随流式回复无限增长。
+    # 待消费插话的预写或撤回没有完成正在生成的回复。让已有片段跟随新版本，
+    # 直到 worker 提交实际回复。只在有流式片段的纯删除时反查被删的消息。
+    pending_only = (
+        not removed and end > start and all(messages[i].get("_interject_pending") is True for i in range(start, end))
+    )
+    if (
+        removed
+        and end == start
+        and conn.execute(
+            "SELECT 1 FROM session_stream_parts WHERE session_id=? AND revision=? LIMIT 1", (sid, head)
+        ).fetchone()
+    ):
+        pending_only = all(
+            (
+                row := conn.execute(
+                    "SELECT body FROM session_message_objects WHERE session_id=? AND digest=?", (sid, key)
+                ).fetchone()
+            )
+            and deserialize(row[0]).get("_interject_pending") is True
+            for key in previous[start : start + removed]
+        )
+    if pending_only:
+        conn.execute(
+            "UPDATE session_stream_parts SET revision=? WHERE session_id=? AND revision=?", (next_head, sid, head)
+        )
+    # 完整回复提交时同事务清理旧片段。
     prune_stream_parts(conn, sid, next_head)
     return next_head
 

@@ -995,6 +995,7 @@ class CapabilityRegistry:
         """
         from drifox_zero.capabilities.injection import refresh_services
         from drifox_zero.capabilities.services import detach_inactive
+        from drifox_zero.distribution import inactive_services, installed, read_system, root
 
         with self._declaration_lock():
             scopes = self._scopes_for(plugin or None)
@@ -1010,6 +1011,19 @@ class CapabilityRegistry:
                 except Exception:
                     logger.exception(f"[Capability] {name} 的运行时依赖解析失败，撤回旧授权")
                     self._runtime_policies[name] = frozenset()
+            # 对端独有的系统入口不在本机插件索引中。按跨进程绑定时的分发清单复核，
+            # 只允许当前可信清单收窄原有声明，不能因入口未加载而撤销整个连接。
+            if self.process_pool is not None:
+                for name in {s.plugin for s in scopes if s.surface == "runtime"} & inactive_services():
+                    try:
+                        current = read_system(root() / "plugins" / name).get("capabilities")
+                        initial = installed()[name].get("capabilities", ())
+                        if not isinstance(current, list) or name in self._service_disabled:
+                            current = []
+                        self._runtime_policies[name] = frozenset(initial).intersection(current)
+                    except (OSError, ValueError, TypeError):
+                        logger.exception(f"[Capability] {name} 的远端声明复核失败，撤回旧授权")
+                        self._runtime_policies[name] = frozenset()
             for scope in scopes:
                 name = scope.plugin
                 if scope.closed:

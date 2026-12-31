@@ -146,7 +146,7 @@ def project_for(history, session_id, current_project, session):
     return current_project
 
 
-def usage_for(session):
+def usage_for(session) -> dict[str, object]:
     if session is None:
         return {}
     getter = getattr(session, "api_usage_dict", None)

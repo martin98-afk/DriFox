@@ -182,3 +182,29 @@ def test_commit_dead_window_returns_false(monkeypatch):
 
     monkeypatch.setattr(title_core, "_resolve_window_by_id", lambda wid: None)
     assert title_core._session_title_commit(_CommitHost())("gone", "新标题") is False
+
+
+def test_manual_title_rejection_keeps_session_and_team_title(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.main_widget import InfoBar, OpenAIChatToolWindow
+
+    session = _CommitSession(False, False)
+    session.topic_summary = "之前的标题"
+    warning = Mock()
+    monkeypatch.setattr(InfoBar, "warning", warning)
+    host = SimpleNamespace(
+        title_edit=_TitleEdit(),
+        session_manager=SimpleNamespace(get_current_session=lambda: session),
+        _current_session_id=session.session_id,
+        _get_session_display_title=lambda target: target.topic_summary,
+        _rename_history_session_by_id=Mock(return_value=False),
+        _publish_team_title=Mock(),
+        window=lambda: None,
+    )
+    OpenAIChatToolWindow._save_edited_title(host, "写入失败")
+    assert session.topic_summary == host.title_edit.text == "之前的标题"
+    assert not session.user_edited_title
+    host._publish_team_title.assert_not_called()
+    warning.assert_called_once()

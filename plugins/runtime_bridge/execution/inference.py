@@ -74,6 +74,9 @@ def complete(owner, client, messages, tools, policy):
     hold = policy.prepare(facts, prepared)
     owner._runtime_strategy = client._runtime_strategy = getattr(policy, "strategy", None)
     result = client.complete(prepared, hold=hold)
+    if result.get("interjected"):
+        # 没有完整模型结果，不能交给验收策略或当作空回复完成。
+        return result
     feedback = SimpleNamespace(
         repair=getattr(events.evidence, "repair", None),
         verify=verify,

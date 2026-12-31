@@ -244,6 +244,24 @@ def test_worker_exit_reclaims_only_own_session_interjects():
     assert [m.get("content") for m in _drain(q)] == ["别人的插话", "邮件"]
 
 
+def test_recover_turn_removes_only_the_claimed_pending_message():
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+
+    q = queue.Queue()
+    backend = _make_backend(q)
+    session = ChatSession()
+    backend._session_by_id = lambda sid: session
+    for turn in ("sent", "reclaimed"):
+        session.add_user_message("重复", _turn_id=turn, _interject_pending=turn == "reclaimed")
+    q.put(_interject("重复", _turn_id="reclaimed", _delivery_session_id="a"))
+    assert backend.reclaim_pending_interjects("a") == 1
+    assert backend.take_recovered_interjects("b") == []
+    assert len(session.messages) == 2
+    assert backend.take_recovered_interjects("a")[0]["_turn_id"] == "reclaimed"
+    assert [m["_turn_id"] for m in session.messages] == ["sent"]
+    assert q.unfinished_tasks == 0
+
+
 def test_reclaim_pending_interjects_filters_by_session():
     """并发会话：停止链路只回收本会话插话，别会话插话放回队列"""
     q = queue.Queue()

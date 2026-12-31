@@ -23,8 +23,10 @@ def _watch_files(worker):
             key in str(args[0]) for key in ("sessions.db", "clean_shutdown.flag", "browser.db")
         ):
             events.append(event)
-            if worker and event == "sqlite3.connect" and "sessions.db" in str(args[0]):
-                (home / "writer").write_bytes(str(os.getpid()).encode())
+            if worker and event == "sqlite3.connect":
+                for filename in ("sessions.db", "browser.db"):
+                    if filename in str(args[0]):
+                        (home / (filename.split(".")[0] + ".pid")).write_bytes(str(os.getpid()).encode())
 
     sys.addaudithook(record)
     return events
@@ -42,15 +44,19 @@ def _worker():
         if not (Path.home() / "publish").exists():
             dispatch.call_later(20, publish)
             return
+        from plugins.session_backend.capabilities.ui_core import _session_persist
         from plugins.storage_backend.utils.history_manager import shared_history
 
-        from plugins.session_backend.capabilities.ui_core import _session_persist
-
-        assert _session_persist(None)({
-            "messages": [dict(role="user", content="后台创建")],
-            "name": "后台", "session_id": "remote", "originating_project": "异步",
-        })
-        assert shared_history().get_session_header("remote")["project"] == "异步"
+        assert _session_persist(None)(
+            {
+                "messages": [dict(role="user", content="后台创建")],
+                "name": "后台",
+                "session_id": "remote",
+                "originating_project": "异步",
+            }
+        )
+        header = shared_history().get_session_header("remote")
+        assert header and header["project"] == "异步"
 
     dispatch.call_later(20, publish)
     main.main()
@@ -63,7 +69,14 @@ def _desktop(restore):
     configure(Path.cwd(), mode="desktop")
     from drifox_zero.process_pool import start_process
     from plugins.qt_frontend.dependencies import (
-        session_queries, backend_connect, dispatch, engine_memory, finish_history, prepare_history, shared_history, token_usage_stats,
+        session_queries,
+        backend_connect,
+        dispatch,
+        engine_memory,
+        finish_history,
+        prepare_history,
+        shared_history,
+        token_usage_stats,
     )
     from PyQt5.QtWidgets import QApplication
     from plugins.qt_frontend.dispatch import install_dispatcher
@@ -84,12 +97,16 @@ def _desktop(restore):
     with pytest.raises(PermissionError):
         DatabaseManager().connect(str(Path.home() / "sessions.db"))
     hub = start_process(entry=__file__, flag="--backend-worker", post=dispatch.post, parallel=True)
+    worker = hub.process
+    assert worker is not None
     data = {}
     try:
         boot = []
+
         def preheat():
             _preheat_session_store()
             boot.append(True)
+
         threading.Thread(target=preheat, daemon=True).start()
         assert dispatch.wait_for(lambda: bool(boot), 12000)
         _preheat_session_storage()
@@ -101,6 +118,7 @@ def _desktop(restore):
         engine = clients[1].session_store
         assert history is clients[1].history_manager
         assert engine.is_initialized and prepare_history()
+        engine.schedule_subagent_cleanup(14)
         with pytest.raises(PermissionError):
             DatabaseManager().connect(str(Path.home() / "sessions.db"))
         assert not any(hasattr(engine, key) for key in ("_db", "store", "session_repo", "save", "execute_sql"))
@@ -138,7 +156,9 @@ def _desktop(restore):
             assert history.get_session_header("doomed") is None
             for sid in ("keep", "remove", "archive", "project"):
                 project = "整组" if sid == "project" else "初始"
-                history.save_session([dict(role="user", content="正文" + sid)], title="原名", session_id=sid, project=project)
+                history.save_session(
+                    [dict(role="user", content="正文" + sid)], title="原名", session_id=sid, project=project
+                )
             assert history.rename_session("keep", "自动标题", manual=False)
             assert history.rename_session("keep", "用户改名")
             assert not history.rename_session("keep", "过时的自动标题", manual=False)
@@ -151,13 +171,26 @@ def _desktop(restore):
             assert len(rows) == 1
             rows[0]["title"] = "不应回写"
             assert history.get_session_header("keep")["title"] == "用户改名"
+            # 窗口只拿到展示副本。即使改写同长度正文，绑定仍取后端保留的记录。
+            prepared = history.prepare_session_open("keep")
+            prepared["messages"][0]["content"] = "界面改写"
+            restored = clients[0].restore_history("keep", ticket=prepared["_open_ticket"])
+            assert restored.messages[0]["content"] == "最新内容"
+            stale = history.prepare_session_open("keep")
+            assert history.update_session_by_id("keep", [dict(role="user", content="更新内容")])
+            restored = clients[1].restore_history("keep", ticket=stale["_open_ticket"])
+            assert restored.messages[0]["content"] == "更新内容"
+            assert history.update_session_by_id("keep", [dict(role="user", content="最新内容")])
             assert history.delete_history_by_id("remove")
             for project, sid in ((False, "archive"), (True, "project")):
                 done = []
                 if project:
-                    assert history.archive_project_async(
-                        "整组", on_done=lambda ids, ok: done.append(ids if ok else None), report_status=True
-                    ) == 1
+                    assert (
+                        history.archive_project_async(
+                            "整组", on_done=lambda ids, ok: done.append(ids if ok else None), report_status=True
+                        )
+                        == 1
+                    )
                 else:
                     assert history.archive_session_ids_async([sid], on_done=done.append) == 1
                 assert dispatch.wait_for(lambda: bool(done), 8000)
@@ -168,17 +201,23 @@ def _desktop(restore):
             )
             assert dispatch.wait_for(lambda: bool(empty), 8000)
             assert empty == [([], True)]
+
             class Listener:
                 def notify(self):
-                    revisions.append(history.revision)
+                    if history.peek_session_record("remote") is not None:
+                        revisions.append(history.revision)
+
             listener = Listener()
             revisions = []
             history.subscribe(listener.notify)
             (Path.home() / "publish").touch()
-            assert dispatch.wait_for(lambda: bool(revisions) and history.peek_session_record("remote") is not None, 8000)
+            assert dispatch.wait_for(lambda: bool(revisions), 8000)
             data["revision"] = revisions[-1]
             history.flush()
-        data["origin"] = int((Path.home() / "writer").read_bytes()) == hub.process.pid != os.getpid()
+        data["origin"] = all(
+            int((Path.home() / (filename.split(".")[0] + ".pid")).read_bytes()) == worker.pid != os.getpid()
+            for filename in ("sessions.db", "browser.db")
+        )
         data["rows"] = sorted(row["session_id"] for row in history.get_history_list())
         data["project"] = memory.get_project_workspaces("测试")
         data["header"] = history.get_session_header("keep")
@@ -194,28 +233,72 @@ def _desktop(restore):
             assert finish_history()
     finally:
         hub.close()
-    assert hub.process.returncode == 0
+    assert worker.returncode == 0
     with pytest.raises((ConnectionError, PermissionError, RuntimeError, KeyError, OSError)):
         shared_history().delete_history_by_id("keep")
     with pytest.raises((ConnectionError, PermissionError, RuntimeError, KeyError, OSError)):
         session_queries().get_input_history()
+    with pytest.raises((ConnectionError, PermissionError, RuntimeError, KeyError, OSError)):
+        browser.query_history()
     data["frontend_access"] = events
     return data
+
+
+def _launch():
+    """直接走生产启动作用域和 main.py，覆盖首次存储请求之前连接就关闭的情况。"""
+    events = _watch_files(False)
+    from drifox_zero import configure
+
+    configure(Path.cwd(), mode="desktop")
+    from PyQt5.QtWidgets import QApplication
+
+    from plugins.backend_host.services import _desktop as launch
+    from plugins.qt_frontend.dependencies import shared_history
+    from plugins.qt_frontend.dispatch import install_dispatcher
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
+
+    app = QApplication([])
+    assert app.platformName() == "offscreen"
+    install_dispatcher()
+    with launch():
+        pass
+    with pytest.raises(PermissionError):
+        DatabaseManager().connect(str(Path.home() / "sessions.db"))
+    with pytest.raises((ConnectionError, PermissionError, RuntimeError, KeyError, OSError)):
+        shared_history().get_history_list()
+    return events
+
+
+def _run_desktop(home, mode):
+    root = Path(__file__).resolve().parents[2]
+    env = dict(
+        os.environ,
+        HOME=str(home),
+        USERPROFILE=str(home),
+        DRIFOX_DATA_DIR=str(home / "data"),
+        QT_QPA_PLATFORM="offscreen",
+        DRIFOX_NO_CODEBUDDY_REFRESH="1",
+        DRIFOX_SERVO_SWEEP="0",
+        PYTHONPATH=os.pathsep.join(map(str, (root, root / "drifox-zero"))),
+    )
+    proc = subprocess.run(
+        [sys.executable, __file__, mode], cwd=root, env=env, capture_output=True, timeout=60, text=True
+    )
+    assert proc.returncode == 0, proc.stderr[-3500:]
+    return json.loads(proc.stdout.splitlines()[-1])
+
+
+def test_early_shutdown_never_transfers_database_ownership(tmp_path):
+    assert _run_desktop(tmp_path, "launch") == []
 
 
 @pytest.fixture(scope="module")
 def runs(tmp_path_factory):
     home = tmp_path_factory.mktemp("db-owner")
-    root = Path(__file__).resolve().parents[2]
-    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), DRIFOX_DATA_DIR=str(home / "data"),
-               QT_QPA_PLATFORM="offscreen", DRIFOX_NO_CODEBUDDY_REFRESH="1", DRIFOX_SERVO_SWEEP="0",
-               PYTHONPATH=os.pathsep.join(map(str, (root, root / "drifox-zero"))))
     results = []
     for mode in ("first", "restart"):
         (home / "publish").unlink(missing_ok=True)
-        proc = subprocess.run([sys.executable, __file__, mode], cwd=root, env=env, capture_output=True, timeout=60, text=True)
-        assert proc.returncode == 0, proc.stderr[-3500:]
-        results.append(json.loads(proc.stdout.splitlines()[-1]))
+        results.append(_run_desktop(home, mode))
         assert (home / "data/clean_shutdown.flag").is_file()
     return home, results
 
@@ -251,5 +334,7 @@ def test_worker_changes_reach_desktop(runs):
 if __name__ == "__main__":
     if "--backend-worker" in sys.argv:
         _worker()
+    elif "launch" in sys.argv:
+        print(json.dumps(_launch()))
     else:
         print(json.dumps(_desktop("restart" in sys.argv)))

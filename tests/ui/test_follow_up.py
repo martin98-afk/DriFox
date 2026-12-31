@@ -49,11 +49,14 @@ def suggestions(flow, monkeypatch, request, tmp_path):
     mw.session_manager.set_current_session(session)
     sid = session.session_id
     flow["seeded"].add(sid)
-    session.messages = [{"role": "user", "content": "算法"}, {"role": "assistant", "content": "请继续"}]
+    messages = [{"role": "user", "content": "算法"}, {"role": "assistant", "content": "请继续"}]
+    mw.backend.edit_session(session, "replace_messages", messages=messages)
+    assert backend.get_current_session().messages == session.messages
+    assert [row["content"] for row in session.messages] == ["算法", "请继续"]
     mw.history_manager.save_session(messages=session.messages, title="模型推荐", session_id=sid, project="UI测试项目")
     mw.history_manager.flush()
     mw._display_current_session()
-    backend.bind_ui_session(sid, session)
+    mw.backend.bind_ui_session(sid, session)
     registry = UIPluginRegistry.get_instance()
     name = "system-follow-up"
     assert registry.load_plugin(name, Path(__file__).resolve().parents[2] / "plugins" / name)
@@ -65,10 +68,12 @@ def suggestions(flow, monkeypatch, request, tmp_path):
         assert backend.send_message_to_engine("对比这两种方案")
         engine = flow["engines"][sid]
         answer = "两种方案都能工作，第二种占用更少内存。"
-        session.messages.extend(
-            [{"role": "user", "content": "对比这两种方案"}, {"role": "assistant", "content": answer}]
-        )
         engine.emit("content_received", answer)
+        engine.emit(
+            "messages_updated",
+            [*session.messages, {"role": "user", "content": "对比这两种方案"}, {"role": "assistant", "content": answer}],
+        )
+        assert backend.get_current_session().messages[-1]["content"] == session.messages[-1]["content"] == answer
         engine.emit("stream_finished", answer)
         return engine, answer
 

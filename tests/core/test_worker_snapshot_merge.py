@@ -23,6 +23,15 @@ def test_merge_keeps_duplicate_order_and_skips_tool_payloads(monkeypatch):
     assert "elapsed" not in first and "_identity" not in second
 
 
+def test_user_display_identity_does_not_duplicate_a_legacy_turn():
+    plain = {"role": "user", "content": "再试一次"}
+    stamped = dict(plain, _identity={"name": "用户"})
+    answer = {"role": "assistant", "content": "完成"}
+    assert merge.merge_worker_messages([stamped, answer], [plain]) == [stamped, answer]
+    assert merge.merge_worker_messages([plain, answer], [stamped, plain]) == [stamped, answer, plain]
+    assert "_identity" not in plain
+
+
 def test_non_json_metadata_still_matches_by_repr():
     legacy = {"role": "user", "content": "导入", "params": {"raw": b"data"}}
     assert isinstance(merge.worker_message_fingerprint(legacy), str)

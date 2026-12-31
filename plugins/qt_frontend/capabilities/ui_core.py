@@ -708,10 +708,12 @@ def _input_read(host: Any):
             "attachments": list(getattr(host, "_attachments", None) or []),
         }
         if with_scope:
+            draft_key = getattr(host, "_input_draft_key", None)
             state.update(
                 available=area is not None,
                 window_id=getattr(host, "_window_id", ""),
                 session_id=getattr(host, "_current_session_id", ""),
+                draft_key=draft_key() if area is not None and callable(draft_key) else "",
             )
         return state
 
@@ -733,7 +735,7 @@ def _input_attach(host: Any):
             raise RuntimeError("输入框不支持添加附件")
         if QThread.currentThread() != area.thread():
             raise RuntimeError("添加草稿附件必须在 UI 线程执行")
-        if expected_session_id is not None and getattr(host, "_current_session_id", "") != expected_session_id:
+        if expected_session_id is not None and (getattr(host, "_current_session_id", "") or "") != expected_session_id:
             raise RuntimeError("会话已切换，未添加附件")
         if area.isReadOnly() or getattr(area, "_history_index", -1) >= 0 or getattr(host, "_restoring_input_draft", False):
             raise RuntimeError("当前输入框不可编辑，未添加附件")

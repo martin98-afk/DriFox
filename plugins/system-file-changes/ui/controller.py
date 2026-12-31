@@ -106,7 +106,8 @@ class ChangesController(QObject):
         for key in ids:
             calls.ids[key] = None
         # 排队时只更新目标。等后台空闲再取一次不可变快照，空 messages 的补回不折叠。
-        self.pending[ref(card)] = (ref(host), sid, bool(messages))
+        history = bool(messages) and not event.get("streaming", False)
+        self.pending[ref(card)] = (ref(host), sid, history)
         self._start_next()
 
     def restore_open_cards(self):

@@ -572,6 +572,17 @@ class PreparedHistory:
     previews: list
     batch_index: "QuestionBatchIndex"
 
+    def rebind(self, session):
+        # 进程边界两侧对象身份不同。只有正文和分组所用的压缩缓存都一致才可复用。
+        if (
+            self.matches(self.session)
+            and self.session.session_id == session.session_id
+            and self.session.messages == session.messages
+            and self.session.compaction_cache == session.compaction_cache
+        ):
+            self.session = session
+            self.version = session._messages_version
+
     def matches(self, session):
         return (
             session is self.session
@@ -1872,7 +1883,7 @@ def init_new_session_after_archive(
     self_widget.title_edit.setText("新对话")
 
 
-def init_after_loading_session(self_widget, session, session_id, title=None, backend=None) -> None:
+def init_after_loading_session(self_widget, session, session_id, title=None, backend=None, *, bound=False) -> None:
     """
     加载会话后初始化
 
@@ -1883,10 +1894,11 @@ def init_after_loading_session(self_widget, session, session_id, title=None, bac
         title: 会话标题
         backend: ChatBackend 实例
     """
-    if backend:
-        backend.set_current_session(session)
-    else:
-        self_widget.session_manager.set_current_session(session)
+    if not bound:
+        if backend:
+            backend.set_current_session(session)
+        else:
+            self_widget.session_manager.set_current_session(session)
     self_widget._history_preview_messages = None
     self_widget._current_session_id = session_id
     self_widget.title_edit.setText(title or "历史对话")

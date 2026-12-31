@@ -7,7 +7,7 @@ from typing import Callable
 from drifox_zero.sdk import pool_for
 from loguru import logger
 from PyQt5 import sip
-from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, pyqtSignal
+from PyQt5.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
 
 
 def library(operation, *args, **kwargs):
@@ -50,7 +50,6 @@ clear_downloads = partial(_call, "clear_downloads")
 query_suggestions = partial(_call, "query_suggestions")
 search_history = partial(_call, "search_history")
 clear_history = partial(_call, "clear_history")
-
 
 
 def load_recent_web_pages(parent: QObject, on_done: Callable) -> None:
@@ -104,7 +103,8 @@ class AsyncDataLoader(QObject):
         self._retired = threading.Event()
         self.destroyed.connect(self._retired.set)
         self._result = _QueryResult()
-        self._result.finished.connect(self._deliver, Qt.QueuedConnection)
+        # QRunnable 从工作线程发出信号，Qt 自动排队到接收对象所在的界面线程。
+        self._result.finished.connect(self._deliver)
 
     def load(self, query_name: str, on_done: Callable, *args, on_error: Callable | None = None, **kwargs):
         if self._retired.is_set():

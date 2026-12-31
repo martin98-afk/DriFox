@@ -212,6 +212,41 @@ class Client:
 
     def command(self, name, *args, **kwargs):
         backend = self.backend
+        if name == "send_message_to_engine" and "_turn_context" in kwargs:
+            from .session_actions import edit
+
+            edit(backend, kwargs["_target_session_id"], "turn", **kwargs.pop("_turn_context"))
+        if name == "persist_session":
+            from .session_actions import persist
+
+            return persist(backend, *args, **kwargs)
+        if name == "restore_history":
+            (sid,) = args
+            history = backend.history_manager
+            ticket = kwargs.get("ticket")
+            record = (
+                history.consume_session_open(sid, ticket)
+                if ticket
+                else history.get_session_by_session_id(sid, cache_messages=False)
+            )
+            restored = backend._session_from_history_record(sid, record)
+            if restored is None or restored.session_id != sid:
+                raise LookupError("找不到历史会话")
+            selected = backend.resolve_session_for_runner(restored)
+            if selected is not restored:
+                # 在途回复由 runner 持有。下一轮的模型和运行时选择仍以已保存的历史为准。
+                for key in ("agent_runtime", "model"):
+                    if key in restored.metadata:
+                        selected.metadata[key] = restored.metadata[key]
+                    elif key == "agent_runtime":
+                        selected.metadata.pop(key, None)
+                for key, value in restored.metadata.items():
+                    selected.metadata.setdefault(key, value)
+            return backend.set_current_session(selected)
+        if name == "edit_session":
+            from .session_actions import edit
+
+            return edit(backend, *args, **kwargs)
         if name in _COMMANDS:
             return _COMMANDS[name](backend, *args, **kwargs)
         if name == "create_team_member":
@@ -231,6 +266,10 @@ class Client:
         elif name == "replace_sessions":
             backend._session_manager = args[0]
         elif name == "queue_hook":
+            if args[0].get("_interject") and args[0].get("_delivery_session_id"):
+                from .session_actions import queue_interjection
+
+                return queue_interjection(backend, args[0]["_delivery_session_id"], args[0])
             return _put_hook_message(backend._hook_message_queue, args[0])
         elif name == "reload_hooks":
             return backend.hook_manager.reload_global_hooks(*args, **kwargs)

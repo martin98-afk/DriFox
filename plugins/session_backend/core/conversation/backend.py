@@ -400,6 +400,7 @@ class ChatBackend:
         # 不能用「历史里存在」推断会话属于当前窗口。
         self._owned_session_ids: set[str] = set()
         self._runner_partial_persist_at: Dict[str, float] = {}
+        self._logged_turns: set[str] = set()
         self._runner_writing_sid = ""
         self._runner_persist_condition = threading.Condition(threading.RLock())
         self._runner_persist_pending: dict[str, tuple[dict, list[str]]] = {}
@@ -1649,6 +1650,7 @@ class ChatBackend:
         self._on_service_release_runtime(sid)
         self._owned_session_ids.discard(sid)
         self._runner_partial_persist_at.pop(sid, None)
+        self.__dict__.setdefault("_logged_turns", set()).discard(sid)
         self._last_cache_stats_by_session.pop(sid, None)
         # 只清本会话尚未交给 worker 的定向消息，保留其余会话的顺序及 join 计数。
         for q in (self._hook_message_queue, self._pre_tool_message_queue):
@@ -2055,6 +2057,7 @@ class ChatBackend:
         - ``stream_finished`` / ``error``：持久化最终会话（后台回复不丢）。
         """
         if name not in (
+            "user_added",
             "stream_started",
             "content_received",
             "reasoning_content_received",
@@ -2064,14 +2067,36 @@ class ChatBackend:
         ):
             return
         foreground = self._ui_session_id == session_id and name in self._ui_callbacks_wrapped
-        # 前台也必须先更新权威消息。界面只补充展示字段并负责前台落盘。
-        if foreground and name != "messages_updated":
-            return
+        history = getattr(self, "_history_manager", None)
+        durable = getattr(history, "writes_message_log", False) is True
         runner = self._session_runners.get(session_id)
         if runner is None:
             return
         session = getattr(runner, "session", None)
         if session is None:
+            return
+        if name == "user_added":
+            if durable and not session.is_temp and session.messages:
+                # 引擎写入提问后立即建立日志基线。前端即使还没有收到通知，也能恢复本轮。
+                self._persist_runner_session(session)
+                self.__dict__.setdefault("_logged_turns", set()).add(session_id)
+            return
+        if (
+            name in ("content_received", "reasoning_content_received")
+            and durable
+            and session_id in self.__dict__.get("_logged_turns", ())
+        ):
+            piece = str(args[0] or "") if args else ""
+            if piece and not session.is_temp:
+                field = "reasoning_content" if name == "reasoning_content_received" else "content"
+                model = session.metadata.get("model") or {}
+                history.append_stream_part(
+                    session_id, field, piece, model.get("model_name", ""), model.get("config_id", "")
+                )
+            return
+        if name in ("stream_finished", "error"):
+            self.__dict__.setdefault("_logged_turns", set()).discard(session_id)
+        if foreground and name != "messages_updated":
             return
         if name == "stream_started":
             self._stamp_runner_run_start(runner)
@@ -2117,6 +2142,8 @@ class ChatBackend:
             merged = self._stamp_runner_elapsed(runner, merged)
             session.set_messages(merged, preserve_compaction=False)
             if foreground:
+                if durable:
+                    self._persist_runner_session(session, asynchronous=True)
                 return
         else:
             # [并发] stream_finished/error 可能先于最后一批 messages_updated 到达：
@@ -2239,6 +2266,7 @@ class ChatBackend:
             "system_prompt": getattr(session, "system_prompt", "") or "",
             "metadata": metadata,
             "team_meta": team_meta,
+            "pin_on_first_save": getattr(session, "pin_on_first_save", False) is True,
             "api_usage": usage if isinstance(usage, dict) else {},
             "project": self.get_session_project(sid),
             "worktree_path": (
@@ -2252,6 +2280,8 @@ class ChatBackend:
         # 摘要整份消息历史，不能在回调中同步执行。后台队列按会话合并待写快照，
         # 避免慢盘时积累过时的中间版本。非消息日志存储保留原调度语义。
         if asynchronous and getattr(hm, "writes_message_log", False) is True:
+            if callable(getattr(type(hm), "reserve_snapshot", None)):
+                snapshot["ticket"] = hm.reserve_snapshot(sid)
             snapshot["messages"] = _copy_message_data(messages, {})
             snapshot["compaction_state"] = copy.deepcopy(snapshot["compaction_state"])
             snapshot["compaction_cache"] = copy.deepcopy(snapshot["compaction_cache"])
@@ -2326,6 +2356,10 @@ class ChatBackend:
 
     def _write_runner_session_snapshot(self, hm, snapshot: dict) -> None:
         sid = snapshot["session_id"]
+        if "ticket" in snapshot:
+            ticket = snapshot.pop("ticket")
+            hm.commit_snapshot(sid, ticket, lambda: self._write_runner_session_snapshot(hm, snapshot))
+            return
         project = snapshot["project"]
         worktree_path = snapshot["worktree_path"]
         raw_meta = snapshot["metadata"]
@@ -2370,6 +2404,9 @@ class ChatBackend:
                 "allow_empty": True,
                 **snapshot.get("api_usage", {}),
             }
+            # 首问可能在切走后才由引擎写入。只在首次创建记录时设置置顶，续写尊重手动取消。
+            if snapshot.get("pin_on_first_save") and not existing:
+                save_kwargs["pinned"] = True
             if team_meta:
                 save_kwargs.update(
                     team_run_id=team_meta.get("run_id") or "",
@@ -2485,6 +2522,7 @@ class ChatBackend:
     # 需要同步进统一会话服务（ConversationService：活动表 + per-session 订阅）的引擎回调名。
     _SERVICE_BRIDGE_EVENTS: frozenset = frozenset(
         {
+            "user_added",
             "stream_started",
             "content_received",
             "reasoning_content_received",
@@ -3251,51 +3289,36 @@ class ChatBackend:
             logger.debug(f"[ChatBackend] 问答事件发布失败: {exc}")
         return True
 
-    def withdraw_interject(self, text: str, *, turn_id: str | None = None) -> int:
-        """从 hook 队列摘除尚未被 worker 消费的插话（撤回/删除幽灵插话卡）
-
-        插话入队即出用户卡片（``_interject_entry``），worker 消费前消息不在
-        session。用户在此时撤回/删除该卡，必须把队列里的条目一并摘掉：
-        queue.Queue 无法删项，只能 drain 后重建。残留条目会被下一个 worker 的
-        ``_inject_pending_hook_messages`` 当作新插话消费，已撤回消息复活并派生
-        重复用户卡片（2026-10-29 双卡片）。
-
-        同文本多次插话摘除最近入队的一条（与幽灵卡倒序定位口径一致）。
-
-        Args:
-            text: 插话纯文本（``_interject_text``）
-
-        Returns:
-            摘除条数；0 = 队列里已无该文本（worker 已消费或已回收进 stash）
-        """
+    def withdraw_interject(self, text: str, *, turn_id: str | None = None, session_id: str = "") -> int:
+        """只摘除目标会话最后一条匹配的待消费插话，避免重排其他会话的消息。"""
         if not text:
             return 0
         q = self._hook_message_queue
-        leftover: list = []
-        while True:
-            try:
-                leftover.append(q.get_nowait())
-            except queue.Empty:
+        sid = session_id or str(self.__dict__.get("_ui_session_id") or "")
+        with q.mutex:
+            for index in range(len(q.queue) - 1, -1, -1):
+                item = q.queue[index]
+                if not isinstance(item, dict) or item.get("_interject") is not True:
+                    continue
+                target = item.get("_delivery_session_id")
+                if (session_id and target != sid) or (sid and target and target != sid):
+                    continue
+                if item.get("_interject_text") != text or (turn_id is not None and item.get("_turn_id") != turn_id):
+                    continue
+                del q.queue[index]
+                q.not_full.notify()
                 break
-        sid = str(self.__dict__.get("_ui_session_id") or "")
-        removed_index = next(
-            (
-                index for index in range(len(leftover) - 1, -1, -1)
-                if isinstance(leftover[index], dict)
-                and leftover[index].get("_interject") is True
-                and (not sid or leftover[index].get("_delivery_session_id") in (None, "", sid))
-                and leftover[index].get("_interject_text") == text
-                and (turn_id is None or leftover[index].get("_turn_id") == turn_id)
-            ),
-            None,
-        )
-        removed = int(removed_index is not None)
-        kept = leftover if removed_index is None else leftover[:removed_index] + leftover[removed_index + 1:]
-        _requeue_hook_messages(q, kept)
-        _ack_hook_messages(q, removed)
-        if removed:
-            logger.info(f"[Interject] 已从队列摘除撤回插话: {text[:40]!r}")
-        return removed
+            else:
+                return 0
+        _ack_hook_messages(q, 1)
+        if sid and turn_id:
+            from ...services.session_actions import persist_pending, remove_pending
+
+            session = self._session_by_id(sid)
+            remove_pending(session, turn_id)
+            persist_pending(self, session)
+        logger.info(f"[Interject] 已从队列摘除撤回插话: {text[:40]!r}")
+        return 1
 
     def reclaim_pending_interjects(self, session_id: str = "") -> int:
         """把 hook 队列中的未消费插话全部转入回收 stash（停止链路立即调用）
@@ -3360,7 +3383,19 @@ class ChatBackend:
                 owner = item.get("_delivery_session_id")
                 (kept if session_id and owner and owner != session_id else items).append(item)
             self._recovered_interjects = kept
-            return items
+        # 只有领取成功的输入才由窗口回填。worker 在后台回收时不跨线程修改会话。
+        from ...services.session_actions import persist_pending, remove_pending
+
+        changed = {}
+        for item in items:
+            sid = item.get("_delivery_session_id") or session_id
+            if sid and (turn := item.get("_turn_id")):
+                session = self._session_by_id(sid)
+                if remove_pending(session, turn):
+                    changed[sid] = session
+        for session in changed.values():
+            persist_pending(self, session)
+        return items
 
     def send_message_to_engine(self, text: str, _target_session_id: str = "", **kwargs) -> bool:
         """发送消息到引擎，支持 _user_content（multimodal list）

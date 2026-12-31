@@ -728,6 +728,65 @@ class HistoryManager:
         if self._session_store.get_session_count() > 0:
             return
 
+    def _snapshot_state(self):
+        # 热更新保留已打开的历史管理器，不能依赖新构造函数已执行。
+        state = self.__dict__.get("_write_state")
+        if state is None:
+            state = self.__dict__.setdefault("_write_state", (threading.Lock(), {}, threading.local()))
+        return state
+
+    def reserve_snapshot(self, sid):
+        ticket = object()
+        lock, tickets, _ = self._snapshot_state()
+        with lock:
+            tickets[sid] = ticket
+        return ticket
+
+    def _invalidate_snapshot(self, sid):
+        # 保存线程已领取自己的票据，不能作废写盘期间新到的下一份快照。
+        lock, tickets, committing = self._snapshot_state()
+        if getattr(committing, "sid", None) == sid:
+            return
+        with lock:
+            tickets.pop(sid, None)
+
+    def commit_snapshot(self, sid, ticket, write):
+        # 校验和替换同属一次历史操作。后到的完整保存或删除不能被先排队的快照覆盖。
+        lock, tickets, committing = self._snapshot_state()
+        with self._history_lock:
+            with lock:
+                if tickets.get(sid) is not ticket:
+                    return False
+                del tickets[sid]
+            committing.sid = sid
+            try:
+                write()
+            finally:
+                del committing.sid
+            return True
+
+    def save_from_frontend(self, name, args, kwargs):
+        """旧的历史端口不能隐式截断。显式撤销、删除、清空由会话命令提交。"""
+        if name == "update_session_by_id":
+            sid = args[0] if args else kwargs.get("session_id")
+            messages = args[1] if len(args) > 1 else kwargs["messages"]
+            write = self.update_session_by_id
+        elif name == "save_session":
+            sid = args[2] if len(args) > 2 else kwargs.get("session_id")
+            messages = args[0] if args else kwargs["messages"]
+            write = self.save_session
+        else:
+            raise ValueError("未知历史操作")
+        self._ensure_history_loaded()
+        with self._history_lock:
+            if sid:
+                current = self._history_by_id.get(sid)
+                if current is None or current.get("_messages_released"):
+                    current = self.get_session_by_session_id(sid, cache_messages=False)
+                previous = (current or {}).get("messages") or []
+                if len(messages) < len(previous):
+                    raise OSError("拒绝用旧快照截断会话，请刷新后使用显式编辑命令")
+            return write(*args, **kwargs)
 
     def save_session(
         self,
@@ -877,6 +936,7 @@ class HistoryManager:
 
         # 更新内存缓存（结构锁内完成查找+替换，防并发插入导致误删他条记录）
         with self._history_lock:
+            self._invalidate_snapshot(new_session_id)
             existing_index = self.find_index_by_session_id(new_session_id)
 
             if existing_index is not None:
@@ -2751,6 +2811,38 @@ class HistoryManager:
         record = self.peek_session_record(session_id)
         return (record.get("messages") or None) if record is not None else None
 
+    def prepare_session_open(self, session_id: str):
+        """后台读一次。只暂存最近一次打开的原始记录，界面拿到独立副本。"""
+        with self._history_lock:
+            epoch = self._cache_epoch
+        record = self.get_session_by_session_id(session_id, cache_messages=False)
+        if not record:
+            return record
+        ticket = uuid.uuid4().hex
+        with self._history_lock:
+            if epoch != self._cache_epoch or session_id in self._streaming_ids:
+                return record
+            self._prepared_open = (ticket, session_id, epoch, record)
+
+        def expire():
+            with self._history_lock:
+                pending = self.__dict__.get("_prepared_open")
+                if pending and pending[0] == ticket:
+                    self._prepared_open = None
+
+        dispatch.call_later(15000, expire)
+        return {**copy.deepcopy(record), "_open_ticket": ticket}
+
+    def consume_session_open(self, session_id: str, ticket: str):
+        """切换只能消费同一版本的后端快照。换代、撤销、流式追加均回源。"""
+        with self._history_lock:
+            pending = self.__dict__.get("_prepared_open")
+            if pending and pending[:2] == (ticket, session_id):
+                self._prepared_open = None
+                if pending[2] == self._cache_epoch and session_id not in self._streaming_ids:
+                    return pending[3]
+        return self.get_session_by_session_id(session_id, cache_messages=False)
+
     def get_session_by_session_id(self, session_id: str, *, cache_messages: bool = True) -> Optional[Dict]:
         """内存优先读取记录。打开聊天时由调用方持有从磁盘读取的正文，列表可继续只持有元数据。"""
         if not session_id:
@@ -3324,6 +3416,9 @@ class HistoryManager:
         # 2) 锁内按 id 重新定位并替换（移动到列表头，保持与 SQLite
         #    ORDER BY updated_at DESC 一致）。期间不会有别的线程插入导致错位。
         with self._history_lock:
+            if self._history_by_id.get(session_id) is not existing:
+                raise OSError("构建快照期间会话已改变，拒绝覆盖")
+            self._invalidate_snapshot(session_id)
             index = self.find_index_by_session_id(session_id)
             if index is not None:
                 s = self._history_sessions[index]
@@ -3419,6 +3514,7 @@ class HistoryManager:
             index = self.find_index_by_session_id(session_id)
             if index is not None:
                 self._history_sessions.pop(index)
+            self._invalidate_snapshot(session_id)
             self._history_sessions.insert(0, cleared)
             self._history_by_id[session_id] = cleared
         self._mark_cache_dirty()
@@ -3458,6 +3554,7 @@ class HistoryManager:
         return self._use_sqlite and isinstance(self._session_store, SessionStreamCapability)
 
     def _forget_writes(self, session_id: str):
+        self._invalidate_snapshot(session_id)
         self._streaming_ids.discard(session_id)
         self._failed_records.pop(session_id, None)
         self._failed_parts.pop(session_id, None)

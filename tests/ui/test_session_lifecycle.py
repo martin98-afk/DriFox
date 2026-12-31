@@ -304,3 +304,22 @@ def test_history_switch_refreshes_composer_once_with_final_project(flow, monkeyp
     monkeypatch.setattr(mw._composer_tray, "notify_entries_refresh", track)
     mw._switch_to_session_by_id("tray-B")
     assert calls == [("UI测试项目", "UI测试项目")]
+
+
+def test_team_service_unavailable_does_not_interrupt_chat_cleanup(flow, monkeypatch):
+    host = flow["mw"]
+    completed = []
+
+    def unavailable():
+        raise PermissionError("团队服务正在重载")
+
+    monkeypatch.setattr(host, "_sync_team_mail_on_stop", unavailable)
+    monkeypatch.setattr(host, "_launch_background_finalize", lambda: completed.append("stop"))
+    host._is_streaming = True
+    host._on_stop_clicked()
+    assert completed == ["stop"] and not host._is_streaming
+
+    monkeypatch.setattr(host, "_finalize_injected_team_mails", unavailable)
+    monkeypatch.setattr(host, "_drain_action_queue", lambda: completed.append("finish"))
+    host._on_stream_finished("已回复")
+    assert completed == ["stop", "finish"]
