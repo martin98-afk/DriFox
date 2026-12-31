@@ -337,7 +337,7 @@
         },
         {
             "name": "fox-insights",
-            "description": "在助手消息页脚显示模型、耗时、输出速度与本轮上下文，悬停查看 Fox 运行、工具与审批记录。",
+            "description": "在助手消息页脚显示模型、耗时、生成速度与本轮输出 Token，悬停查看上下文占用、工具与审批记录。",
             "version": "0.1.0",
             "author": "unknown",
             "license": "GPL-3.0-or-later",
