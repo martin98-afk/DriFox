@@ -135,6 +135,10 @@ class InputPreparation:
         user_text = self._user_text
         window_workdir = self._window_workdir
 
+        # 在后台预处理阶段重载。失败时不能运行会修改历史的钩子，临时请求也不能丢失上下文。
+        if getattr(session, "messages_released", False) is True:
+            session.ensure_messages(required=True)
+
         # ---- 辅助：触发 hook 并注入 session ----
         def _trigger_and_inject(event_name, extra_context, inject_to_session):
             if event_name not in self._events or hook_mgr is None or inject_to_session is None:

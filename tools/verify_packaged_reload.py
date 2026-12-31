@@ -86,6 +86,17 @@ def register_services(pool):
 """
 
 
+def _prepare_backend_probe(project, root):
+    # 发行包的 main.py 已冻结。在验收副本的独立后台入口中接入版本观测，保持正式包不变。
+    entry = root / "plugins/backend_host/services/__init__.py"
+    source = entry.read_text(encoding="utf-8")
+    marker = "    from drifox_zero.process_pool import ProcessPool"
+    if source.count(marker) != 1:
+        raise RuntimeError("未找到唯一的后台进程入口，无法安装版本观测")
+    shutil.copy2(project / "tools/verify_zero_bridge.py", entry.with_name("_verify_bridge.py"))
+    write(entry, source.replace(marker, "    from ._verify_bridge import BridgePool as ProcessPool"))
+
+
 def verify(bundle, output, *, profile=False, migrate=False, community=None, chunks=40):
     project = Path(__file__).resolve().parents[1]
     output.mkdir(parents=True, exist_ok=True)
@@ -97,6 +108,7 @@ def verify(bundle, output, *, profile=False, migrate=False, community=None, chun
         else:
             root = package / "_internal"
             exe = package / ("Drifox.exe" if os.name == "nt" else "Drifox")
+        _prepare_backend_probe(project, root)
         desktop = root / "plugins/qt_frontend/desktop.py"
         source = desktop.read_text(encoding="utf-8")
         if profile:

@@ -895,12 +895,22 @@ class SessionEventsMixin(ConversationHost):
             except Exception as exc:  # noqa: BLE001 - 重建失败不拦事件循环
                 logger.debug(f"[UnifiedSession] UI 事件重建浮层失败: {exc}")
         elif etype in (run_events.PERMISSION_DECIDED, run_events.QUESTION_ANSWERED):
-            if etype == run_events.QUESTION_ANSWERED and event.get("call_id") and (
-                event["call_id"] != self._question_tool_call_id
-            ):
+            current = (
+                self._question_tool_call_id if etype == run_events.QUESTION_ANSWERED else self._pending_permission_id
+            )
+            if not current or (event.get("call_id") and event["call_id"] != current):
                 return
             try:
+                # 旧回执可能比下一张卡的引擎回调更晚到达，编号也可能复用。
+                if event.get("seq"):
+                    pending = (self.backend.session_snapshot(session_id) or {}).get("pending") or {}
+                    if pending.get("seq", 0) > event["seq"]:
+                        return
                 self._dismiss_pending_overlay_cards()
+                # 其他客户端也能回答或审批，此时本地不会再收到按钮的关闭回调。
+                if self.__dict__.get("_ai_state") == "question":
+                    self._set_ai_state("streaming")
+                    self._restore_after_question_close()
             except Exception as exc:  # noqa: BLE001 - 收卡失败不拦事件循环
                 logger.debug(f"[UnifiedSession] UI 事件收起浮层失败: {exc}")
         elif etype in (run_events.ERROR, run_events.RUN_FINISHED, run_events.RUN_STOPPED):
@@ -1258,6 +1268,9 @@ class SessionEventsMixin(ConversationHost):
             # 错误文本不再追加到正文，改由独立错误卡片展示（带重试按钮）。
             card.finish_streaming(force_dock_off=True)
             card.set_error_state(True, error_message=error)
+            if self.__dict__.get("_submitting_reply_token") is not None:
+                # 尚未确认接收时，拒绝回执可能会移除这张占位卡。保留简短的失败原因。
+                card._submission_error = str(error or "").partition("\n")[0][:160]
 
         self._is_streaming = False
         # 这里已经是最终失败，但 runner 可能要到本次事件分发结束才解除 pin。
@@ -1761,16 +1774,28 @@ class SessionEventsMixin(ConversationHost):
         # 关闭通知的监听者可以同步切换会话。先固定提问归属，通知后不能再清理新会话的卡片。
         call_id = self._question_tool_call_id
         sid = self._question_session_id()
-        if not sid or self.__dict__.get("_question_owner", (sid, call_id)) != (sid, call_id):
+        owner = self.__dict__.get("_question_owner")
+        if not sid or (owner is not None and owner != (sid, call_id)):
             return False
         if not self.backend.provide_question_answer(answer, session_id=sid, call_id=call_id):
             return False
-        if self._question_session_id() != sid or self._question_tool_call_id not in (call_id, None):
+        # 每次展示都会重新创建归属元组。即使两题编号相同，也只关闭原来的那一张。
+        new_owner = self.__dict__.get("_question_owner")
+        if (
+            self._question_session_id() != sid
+            or self._question_tool_call_id not in (call_id, None)
+            or (new_owner is not None and new_owner is not owner)
+        ):
             return True
         self._question_tool_call_id = None
         self.__dict__.pop("_question_owner", None)
-        self._set_ai_state("idle" if cancelled else "streaming")
         self._card_manager.hide_card("question", self._window_id)
+        if self.__dict__.get("_pending_permission_id"):
+            return True
+        # 回传时引擎可能已同步结束或报错。收卡不能覆盖此时的终态。
+        state = self.__dict__.get("_ai_state", "question")
+        if state == "question" or (cancelled and state == "streaming"):
+            self._set_ai_state("idle" if cancelled else "streaming")
         self._set_bottom_input_visible(True)
         self._restore_after_question_close()
         self._focus_input_if_active()
@@ -1898,8 +1923,11 @@ class SessionEventsMixin(ConversationHost):
             self._permission_floating_widget.clear()
 
     def _restore_after_permission_close(self) -> None:
-        """审批结束统一收尾：切回 streaming 态 + 恢复输入区（对齐提问卡收尾顺序）"""
-        self._set_ai_state("streaming")
+        """只在引擎尚未打开下一张交互卡时恢复输入区。"""
+        if self._pending_permission_id or self._question_tool_call_id:
+            return
+        if self.__dict__.get("_ai_state", "question") == "question":
+            self._set_ai_state("streaming")
         self._set_bottom_input_visible(True)
         self._restore_after_question_close()
         self._focus_input_if_active()

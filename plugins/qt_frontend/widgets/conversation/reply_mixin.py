@@ -1125,10 +1125,20 @@ class ReplyMixin(ConversationHost):
                 ):
                     self._discard_deferred_cards(assistant_card, user_card)
                 return
+            rejected_card = (
+                user_card if not sent and getattr(user_card, "_restore_on_rejection", False) is True else None
+            )
+            stored = (
+                rejected_card is not None
+                and session
+                and any(engine_messages.user_turn_id(msg) == turn_id for msg in session.messages)
+            )
             if not self._is_streaming:
                 if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
                     self._pending_fresh_draft_card = None
-                return
+                # 引擎可能先报错，后返回拒绝。只回收未写入的提问，正常结束和停止仍沿用原收尾。
+                if rejected_card is None or stored or getattr(assistant_card, "error", False) is not True:
+                    return
             if not sent:
                 self._is_streaming = False
                 self._toggle_send_stop(False)
@@ -1141,18 +1151,19 @@ class ReplyMixin(ConversationHost):
                 if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
                     self._pending_fresh_draft_card = None
                 self._response_start_time = None
-                if user_card is not None and getattr(user_card, "_restore_on_rejection", False) is True:
-                    # 引擎创建失败时提问尚未写入会话，屏幕上的气泡只是占位。不要覆盖发送后新写的草稿。
-                    stored = session and any(engine_messages.user_turn_id(msg) == turn_id for msg in session.messages)
+                if rejected_card is not None:
+                    # 提问尚未写入会话时，屏幕上的气泡只是占位。不要覆盖发送后新写的草稿。
                     detail = "提问已保留在当前会话中。"
                     if not stored:
-                        user_card.deleteLater()
+                        rejected_card.deleteLater()
                         if not self.input_area.toPlainText() and not self._attachments:
                             original = raw_input_text if raw_input_text is not None else user_text
-                            self._restore_input_after_undo(user_card, original, input_attachments)
+                            self._restore_input_after_undo(rejected_card, original, input_attachments)
                             detail = "已恢复输入，请稍后重试。"
                         else:
                             detail = "已保留新草稿，原提问可从输入历史找回。"
+                    if reason := getattr(assistant_card, "_submission_error", ""):
+                        detail = f"{reason}\n{detail}"
                     InfoBar.warning("对话未能启动", detail, parent=self.window(), duration=5000)
                 return
 

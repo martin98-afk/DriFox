@@ -4,6 +4,7 @@
 import asyncio
 import io
 import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -11,7 +12,8 @@ from unittest.mock import patch
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_PLUGIN = _REPO_ROOT / ".drifox" / "plugins" / "gateway-feishu"
+_SOURCE = os.environ.get("DRIFOX_COMMUNITY_SOURCE")
+_PLUGIN = (Path(_SOURCE).expanduser() if _SOURCE else _REPO_ROOT / ".drifox") / "plugins" / "gateway-feishu"
 # 新版 IM 适配器使用 services 入口，保留对旧版 gateways 目录的验证。
 _ADAPTER_FILE = _PLUGIN / "services" / "feishu.py"
 if not _ADAPTER_FILE.is_file():

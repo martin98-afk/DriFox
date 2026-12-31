@@ -109,6 +109,7 @@ class ConversationService:
         self.stopper = stopper
         self.activity_table = ActivityTable()
         self._lock = threading.RLock()
+        self._dispatch_local = threading.local()
         self._runtimes: dict[str, SessionRuntime] = {}
         self._seq: dict[str, int] = {}
         self._deliveries: dict[str, deque[Delivery]] = {}
@@ -201,7 +202,7 @@ class ConversationService:
             self._release_runtime_locked(session_id)
         self._flush_deferred_hooks()
         self._deliver_all(deliveries)
-        self._dispatch_all(dispatches)
+        self._dispatch_all(dispatches, continuation=True)
 
     # ───────────── 快照与订阅（前端视图绑定一个会话）─────────────
     def snapshot(self, session_id: str) -> dict:
@@ -585,14 +586,18 @@ class ConversationService:
             # 带轮次身份的事件必须在分配序号、写快照前验证。队列退回通知属于未运行的请求。
             want_rid = str(payload.get("request_id") or "")
             run = self._running.get(session_id)
-            # 回答可能同步唤醒引擎并发出下一题。上一题的收尾不能清除新挂起项。
-            stale_question = False
-            if event_type == ev.QUESTION_ANSWERED and payload.get("call_id"):
+            # 引擎处理答复时可能同步发出下一次交互，甚至复用同一个 call_id。
+            # 在分配事件序号前核对发起交互时的序号；中间的流式事件不影响匹配。
+            stale_reply = False
+            if event_type in (ev.QUESTION_ANSWERED, ev.PERMISSION_DECIDED):
                 pending = self._pending.get(session_id) or {}
-                stale_question = (
-                    pending.get("type") != ev.QUESTION_REQUESTED or pending.get("call_id") != payload["call_id"]
+                expected = ev.QUESTION_REQUESTED if event_type == ev.QUESTION_ANSWERED else ev.PERMISSION_REQUESTED
+                stale_reply = (
+                    pending.get("type") != expected
+                    or (payload.get("call_id") and pending.get("call_id") != payload["call_id"])
+                    or (payload.get("interaction_seq") is not None and pending.get("seq") != payload["interaction_seq"])
                 )
-            if stale_question or (not is_dropped and want_rid and (run is None or run.request_id != want_rid)):
+            if stale_reply or (not is_dropped and want_rid and (run is None or run.request_id != want_rid)):
                 return {
                     **payload,
                     "session_id": session_id,
@@ -671,7 +676,7 @@ class ConversationService:
             window_id, body, guard = handoff
             if not get_action_queue().enqueue(window_id, "handoff", body, _handoff_guard=guard):
                 logger.warning("[ConversationService] 目标窗口或会话已撤销，或已有冲突动作，交接未执行")
-        self._dispatch_all(dispatches)
+        self._dispatch_all(dispatches, continuation=True)
         return event
 
     # ───────────── 资源管控 ─────────────
@@ -758,10 +763,9 @@ class ConversationService:
         if event_type in (ev.PERMISSION_REQUESTED, ev.QUESTION_REQUESTED):
             previous = self._pending.get(session_id)
             if (
-                event_type == ev.QUESTION_REQUESTED
-                and isinstance(previous, dict)
+                isinstance(previous, dict)
                 and previous.get("type") == ev.QUESTION_REQUESTED
-                and str(previous.get("call_id") or "") != str(payload.get("call_id") or "")
+                and (event_type != ev.QUESTION_REQUESTED or previous.get("call_id") != payload.get("call_id"))
             ):
                 self._note_locked(
                     session_id,
@@ -773,7 +777,7 @@ class ConversationService:
                     },
                 )
             # since 用单调时钟：会话级提问超时以「提问发生时刻」为起点（非切回前台时刻）
-            self._pending[session_id] = {**payload, "type": event_type, "since": self._clock()}
+            self._pending[session_id] = {**payload, "type": event_type, "seq": seq, "since": self._clock()}
             if event_type == ev.QUESTION_REQUESTED:
                 self._note_locked(session_id, "asked", dict(self._pending[session_id]))
         elif not payload.get("dropped") and event_type in (
@@ -984,9 +988,28 @@ class ConversationService:
                 runtime.version = turns.Version()
             return runtime.version
 
-    def _dispatch_all(self, dispatches: list[tuple[str, PendingRequest]]) -> None:
-        if dispatches and turns.defer_start(self._dispatch_all, dispatches):
+    def _dispatch_all(self, dispatches: list[tuple[str, PendingRequest]], *, continuation: bool = False) -> None:
+        if not dispatches:
             return
+        # start 可以同步结束或拒绝请求。把腾出空位后的派发交给当前线程迭代执行，
+        # 避免递归耗尽调用栈。主动 send 仍能立即启动另一个独立会话。
+        local = getattr(self, "_dispatch_local", None)
+        if local is None:  # 热更新前创建的实例
+            local = self.__dict__.setdefault("_dispatch_local", threading.local())
+        previous = getattr(local, "pending", None)
+        if continuation and previous is not None:
+            previous.append(dispatches)
+            return
+        local.pending = pending = deque([dispatches])
+        try:
+            while pending:
+                batch = pending.popleft()
+                if not turns.defer_start(self._dispatch_all, batch):
+                    self._dispatch_batch(batch)
+        finally:
+            local.pending = previous
+
+    def _dispatch_batch(self, dispatches: list[tuple[str, PendingRequest]]) -> None:
         for session_id, req in dispatches:
             with self._lock:
                 rt = self._runtimes.get(session_id)

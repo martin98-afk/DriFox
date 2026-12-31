@@ -311,6 +311,57 @@ def test_parallel_guard_question_changed_while_answering(qapp, monkeypatch):
     assert received == ["第一题答案"] and engines["sess-b"].is_streaming
 
 
+@pytest.mark.parametrize("next_kind", ["approval", "same_id", "question", "finished"])
+def test_decision_returns_after_engine_advanced(qapp, monkeypatch, next_kind):
+    """同步回调可能在引擎返回前打开下一张卡或结束本轮。"""
+    backend, service, session, _, _ = _make_backend()
+    sid = session.session_id
+    runner = backend.bind_ui_session(sid, session)
+    assert runner is not None
+    engine = runner.engine
+    assert backend.send_message_to_engine("连续交互")
+    engine.emit("permission_approval_requested", "first", "read", {"path": "a"})
+    expected = []
+    next_id = "first" if next_kind == "same_id" else "second"
+
+    def advance(*_args):
+        if next_kind == "question":
+            engine.emit("question_asked", next_id, [{"question": "继续吗"}])
+        elif next_kind == "finished":
+            engine.emit("stream_finished", "完成")
+        else:
+            engine.emit("permission_approval_requested", next_id, "read", {"path": "b"})
+        expected.append(service.snapshot(sid))
+        return True
+
+    monkeypatch.setattr(engine, "decide_tool_permission", advance, raising=False)
+    assert backend.decide_tool_permission("first", "deny", session_id=sid)
+    assert service.snapshot(sid) == expected[0]
+    if next_kind in ("approval", "same_id"):
+        assert backend.approval_state(sid, next_id)
+    else:
+        assert not backend.approval_state(sid, "first")
+
+
+def test_question_reused_call_id_during_answer_preserves_next_question(qapp, monkeypatch):
+    backend, service, session, _, _ = _make_backend()
+    sid = session.session_id
+    runner = backend.bind_ui_session(sid, session)
+    assert runner is not None
+    engine = runner.engine
+    assert backend.send_message_to_engine("提问")
+    engine.emit("question_asked", "same", [{"question": "第一题"}])
+
+    def advance(answer):
+        engine.emit("question_asked", "same", [{"question": "第二题"}])
+
+    monkeypatch.setattr(engine, "provide_question_answer", advance, raising=False)
+    assert backend.provide_question_answer("第一题答案", session_id=sid, call_id="same")
+    assert service.snapshot(sid)["pending"]["question"] == "第二题"
+    row = service.activity(sid)
+    assert row is not None and row.state is ActivityState.WAITING_ANSWER
+
+
 def test_stop_streaming_publishes_run_stopped_to_service(qapp):
     backend, svc, sa, sb, engines = _make_backend()
     runner = backend.bind_ui_session("sess-a", sa)

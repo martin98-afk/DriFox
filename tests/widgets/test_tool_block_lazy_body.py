@@ -24,21 +24,13 @@ _RESULT = "RESULT_MARKER " + "x" * 400
 _SMALL_DIFF = "--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,3 @@\n ctx\n-old\n+new\n"
 
 
-def test_nested_completion_loads_only_requested_body(tmp_path):
+def test_nested_completion_loads_only_requested_body(tmp_path, chromium_dom):
     import base64
     import json
-    import shutil
-    import subprocess
-    from pathlib import Path
 
     from bs4 import BeautifulSoup
     from tests.widgets.test_tool_block_open_path import TestSkeletonWiring
 
-    browser = shutil.which("chromium") or shutil.which("google-chrome") or Path(
-        "C:/Program Files/Google/Chrome/Application/chrome.exe"
-    )
-    if not Path(browser).is_file():
-        pytest.skip("需无界面 Chromium")
     shells = []
     for i in range(12):
         tid = f"nested-{i}"
@@ -77,12 +69,7 @@ def test_nested_completion_loads_only_requested_body(tmp_path):
     page = tmp_path / "nested.html"
     prefix, end, suffix = TestSkeletonWiring._skeleton_html().rpartition("</body>")
     page.write_bytes((prefix + probe + end + suffix).encode())
-    run = subprocess.run(
-        [str(browser), "--headless", "--disable-gpu", "--disable-background-networking",
-         f"--user-data-dir={tmp_path / 'profile'}", "--dump-dom", page.as_uri()],
-        capture_output=True, timeout=25, check=True,
-    )
-    observed = BeautifulSoup(run.stdout, "html.parser").select_one("#observed")
+    observed = BeautifulSoup(chromium_dom(page), "html.parser").select_one("#observed")
     assert observed and json.loads(observed.get_text()) == [
         ["pywebview_action:tool_body:nested-7"], True, True, True, 12, 0, False, True,
     ]

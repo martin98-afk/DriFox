@@ -121,6 +121,15 @@ def test_invalid_optional_metadata_does_not_block_reopening_text(field, value):
     assert consolidate_messages([raw]) == [{"role": "assistant", "content": "可恢复正文"}]
 
 
+@pytest.mark.parametrize("role", ["user", "assistant"])
+@pytest.mark.parametrize("marker", [[], {"name": "unknown"}])
+def test_invalid_legacy_hook_marker_does_not_block_reopening_the_conversation(role, marker):
+    messages = [{"role": role, "content": "保留这段内容", "_hook_event": marker}, {"role": "user", "content": "下一条"}]
+    session = ChatSession(messages=messages)
+    assert [item["content"] for item in session.messages] == ["保留这段内容", "下一条"]
+    assert "_hook_event" not in session.messages[0]
+
+
 def test_withdrawal_listener_cannot_reinsert_the_same_request():
     service = ConversationService()
     seen = []

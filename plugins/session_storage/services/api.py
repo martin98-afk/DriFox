@@ -7,6 +7,7 @@ def register(services):
         "storage",
         "..contracts.storage",
         "SessionBranchSaveCapability",
+        "SessionBulkFullReadCapability",
         "SessionBulkGetCapability",
         "SessionChangeCapability",
         "SessionFullReadCapability",

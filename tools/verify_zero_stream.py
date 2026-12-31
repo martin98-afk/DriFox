@@ -101,7 +101,7 @@ def loopback(
             posts.append(self.path)
             return super().do_POST()
 
-    for name in ("fake_llm.py", "verify_zero_stream.py", "verify_zero_components.py"):
+    for name in ("fake_llm.py", "verify_zero_stream.py", "verify_zero_components.py", "verify_zero_bridge.py"):
         shutil.copy2(project / "tools" / name, root / "tools" / name)
     plugin = root / "data/plugins/zero-loopback"
     (plugin / ".drifox-plugin").mkdir(parents=True)
@@ -428,10 +428,13 @@ def drive_stream(app, root):
     assert registry.has("service.session_service:stream_probe", "runtime")
     assert chat._is_streaming and chat._current_assistant_card is card and not (data / "delivered").exists()
     bridge = "runtime_bridge"
-    def bridge_status():
-        return registry.process_pool.channel.call("verify_bridge")
+    backend_pool = registry.process_pool
+    assert backend_pool is not None and backend_pool.process is not None and backend_pool.process.pid != os.getpid()
+    channel = backend_pool.channel
 
-    assert registry.process_pool.process.pid != os.getpid()
+    def bridge_status():
+        return channel.call("verify_bridge")
+
     bridge_generation = bridge_status()["version"]
     business = root / "plugins" / bridge / "connection.py"
     business_body = business.read_text(encoding="utf-8")
@@ -446,21 +449,11 @@ def drive_stream(app, root):
     assert chat._is_streaming and not (data / "delivered").exists()
     migrated = False
     if frozen and os.getenv("DRIFOX_PROBE_MIGRATE"):
-        from drifox_zero import live as managed
-
-        runtime = sys.modules["plugins.session_backend.core.conversation.runtime"]
         stream_path = root / "plugins/session_backend/core/conversation/runtime.py"
-        assert stream_path in _sources
-        streams = [h for h in list(managed._handles) if type(h._value) is runtime.SessionStream]
-        pinned = [(h, h.invoke("snapshot")) for h in streams]
-        assert any(data.get("text") for _, data in pinned), pinned
+        yield from wait(lambda: channel.call("verify_stream_begin"), "backend stream active")
         content = stream_path.read_text(encoding="utf-8")
         write(stream_path, content.replace("LIVE_SCHEMA = 1", "LIVE_SCHEMA = 2").replace("_chunks", "_segments"))
-        yield from wait(lambda: runtime.SessionStream.LIVE_SCHEMA == 2, "stream migration")
-        for handle, fragment in pinned:
-            assert type(handle._value) is runtime.SessionStream and hasattr(handle._value, "_segments")
-            current = handle.invoke("snapshot")
-            assert all(current[key].startswith(text) for key, text in fragment.items())
+        yield from wait(lambda: channel.call("verify_stream_migrated"), "stream migration")
         migrated = True
     pool = registry.build_pool(host=chat, surface="ui", plugin="zero-loopback", declared={"session.background"})
     extra = pool["session.background"]("version-check")

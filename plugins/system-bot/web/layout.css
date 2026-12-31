@@ -473,3 +473,60 @@
 
 [data-dri=chat] #transcript .dri-chat-stamp{display:block;color:inherit;opacity:.72;font-size:11px;margin-bottom:3px}
 [data-dri=chat][data-small] #send .dri-material>span{flex-basis:100%}
+
+/* 只让实时身份转动，历史消息、静态预览与裁剪器不反复重绘。位图、矢量图和照片共用外层。 */
+.bt-mark>.dri-lids {position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.bt-mark>.dri-lids[hidden] {display:none!important}
+.pi-bot-app[data-dri] .bt-mark[data-live][data-bot-id] {
+  --dri-gesture:dri-breathe;--dri-period:4.7s;
+  transform-origin:50% 82%;
+  animation:var(--dri-gesture) var(--dri-period) ease-in-out var(--bt-delay,0s) infinite!important;
+}
+.pi-bot-app[data-dri] .bt-mark[data-live][data-bot-id] :is(.bt-b,.bt-mark-img) {
+  animation:none!important;translate:none!important;rotate:none!important;
+}
+.pi-bot-app[data-dri] .bt-mark[data-live][data-bot-id] .bt-eye {
+  animation:bt-blink-idle 5s linear var(--bt-delay,0s) infinite!important;
+}
+.pi-bot-app[data-dri] .bt-mark[data-live][data-bot-id]:not([data-state=idle]),
+.pi-bot-app[data-dri][data-activity-phase=working] :is(.dri-profile,.dri-portrait) .bt-mark[data-live] {
+  --dri-gesture:dri-nod;--dri-period:1.55s;
+}
+.pi-bot-app[data-dri] .bt-mark[data-live][data-bot-id]:is([data-state=alert],[data-state=waiting]),
+.pi-bot-app[data-dri][data-activity-phase=waiting] :is(.dri-profile,.dri-portrait) .bt-mark[data-live] {
+  --dri-gesture:dri-curious;--dri-period:2.7s;
+}
+.pi-bot-app[data-dri] .bt-mark[data-live][data-bot-id][data-state=done],
+.pi-bot-app[data-dri] .bt-mark[data-live][data-bot-id].bt-mark-poke {
+  animation:dri-cheer .6s ease-out 1!important;
+}
+.pi-bot-app[data-dri][data-bt-motion=lively] .bt-mark[data-live][data-bot-id][data-state=idle] {--dri-period:3.1s}
+.pi-bot-app[data-dri] .bt-mark[data-gaze] {
+  translate:calc(var(--bt-gx,0) * 5%) calc(var(--bt-gy,0) * 4%);
+  transition:translate .18s ease-out;
+}
+.pi-bot-app[data-dri] :is(.bt-tile,.bt-row):hover>.bt-mark[data-live] {--dri-gesture:dri-curious;--dri-period:1.8s}
+.pi-bot-app[data-dri][data-motion-paused] .bt-mark[data-live][data-bot-id],
+.pi-bot-app[data-dri][data-motion-paused] .bt-mark[data-live][data-bot-id] * {
+  animation:none!important;transition:none!important;translate:none!important;
+}
+.pi-bot-app[data-motion-paused] .bt-mark .bt-gaze {transform:none!important}
+@keyframes dri-breathe {
+  0%,100%{transform:translateY(0)}40%{transform:translateY(-5%) scale(1.015,1.04) rotate(-2.2deg)}
+  75%{transform:translateY(-1%) rotate(1.7deg)}
+}
+@keyframes dri-nod {
+  0%,100%{transform:rotate(-5deg) translateY(-4%)}50%{transform:rotate(5deg) scale(1.04,.96)}
+}
+@keyframes dri-curious {
+  0%,100%{transform:rotate(0)}35%,72%{transform:rotate(9deg) translateY(-5%)}
+}
+@keyframes dri-cheer {
+  0%,100%{transform:none}18%{transform:scale(1.07,.91)}56%{transform:translateY(-15%) rotate(-7deg)}
+  84%{transform:scale(1.03,.96)}
+}
+.pi-bot-app[data-dri]:not([data-motion-paused]) .bt-mark[data-bot-hover]:hover,
+.pi-bot-app[data-dri]:not([data-motion-paused]) button:focus-visible .bt-mark[data-bot-hover],
+.pi-bot-app[data-dri]:not([data-motion-paused]) .bt-shape:is(:hover,:focus-visible) .bt-mark {
+  animation:dri-cheer .6s ease-out 1!important;
+}

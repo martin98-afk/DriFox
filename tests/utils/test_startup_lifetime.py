@@ -22,6 +22,70 @@ class _Shell(QObject):
         return self
 
 
+@pytest.mark.parametrize("order", ["modules_first", "services_first", "close", "destroy"])
+def test_window_imports_observe_both_startup_gates(qapp, qtbot, monkeypatch, order):
+    parent = _Shell()
+    callbacks = []
+    calls = []
+
+    def queue_io(owner, work, done, failed, **kwargs):
+        assert owner is parent and work is preheat.warm_render_imports
+        callbacks.append(done)
+
+    def modules():
+        calls.append("import")
+        yield None
+        calls.append("ready")
+
+    monkeypatch.setattr(preheat, "run_startup_io", queue_io)
+    steps = preheat.prepare_window_modules(parent, modules)
+    if order == "modules_first":
+        callbacks.pop()()
+        qtbot.waitUntil(lambda: calls == ["import", "ready"])
+    preheat.run_startup_steps(parent, steps, lambda: calls.append("construct"))
+    if order != "modules_first":
+        gate = parent.findChild(preheat.StartupReady)
+        assert gate is not None
+        qtbot.waitUntil(lambda: gate.receivers(gate._released) > 0)
+        assert not calls
+        callbacks.pop()()
+        if order in ("close", "destroy"):
+            if order == "destroy":
+                sip.delete(parent)
+            else:
+                parent._opening_database = False
+            qtbot.wait(30)
+            assert not calls
+            return
+    qtbot.waitUntil(lambda: "construct" in calls)
+    assert calls == ["import", "ready", "construct"]
+
+
+@pytest.mark.parametrize("second_fails", [False, True])
+def test_early_import_retries_once_after_services(qapp, qtbot, monkeypatch, second_fails):
+    parent = _Shell()
+    attempts = []
+
+    def modules():
+        attempts.append(threading.get_ident())
+        yield None
+        if second_fails or len(attempts) == 1:
+            raise ImportError("依赖未就绪")
+
+    monkeypatch.setattr(preheat, "run_startup_io", lambda owner, work, done, failed, **kwargs: failed())
+    steps = preheat.prepare_window_modules(parent, modules)
+    gate = parent.findChild(preheat.StartupReady)
+    assert gate is not None
+    qtbot.waitUntil(gate)
+    assert attempts == [threading.get_ident()]
+    if second_fails:
+        with pytest.raises(ImportError, match="依赖未就绪"):
+            list(steps)
+    else:
+        assert list(steps) == [None]
+    assert attempts == [threading.get_ident()] * 2
+
+
 def test_preheat_can_retry_and_skip_already_confirmed_store(monkeypatch):
     store = Mock(side_effect=[OSError(), None])
     queries = Mock()

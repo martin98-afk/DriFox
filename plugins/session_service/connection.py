@@ -52,6 +52,13 @@ def activity(name):
     return invoke
 
 
+def _new_session_view(record):
+    # from_dict 规范化时已复制消息内的可变字段。只需隔离旧消息迁移会补写标记的外层字典。
+    data = deepcopy({key: value for key, value in record.items() if key != "messages"})
+    data["messages"] = [dict(row) for row in record.get("messages") or () if isinstance(row, dict)]
+    return chat_session.ChatSession.from_dict(data)
+
+
 def _view_value(session, key, value):
     result = deepcopy(value)
     if key == "metadata":
@@ -185,7 +192,7 @@ class SessionViews:
             if session is not None:
                 views[sid] = session, baselines.pop(session)
         if sid not in views:
-            session = chat_session.ChatSession.from_dict(deepcopy(record))
+            session = _new_session_view(record)
             base = session.to_dict(consolidated=False)
             # 非当前会话只收到完整记录，等切回前台再建立独立的消息基线。
             if history:

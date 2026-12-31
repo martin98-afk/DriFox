@@ -824,6 +824,51 @@ def test_new_chat_after_clear_and_resend_keeps_stream(flow, monkeypatch, action)
     qtbot.waitUntil(lambda: not mw._is_streaming)
 
 
+@pytest.mark.parametrize("stored,new_draft", [(False, False), (False, True), (True, False)])
+def test_send_error_before_receipt_keeps_unstored_draft(flow, monkeypatch, tmp_path, stored, new_draft):
+    """预处理先报告错误再返回拒绝时，只恢复尚未入库、没有被用户继续编辑的输入。"""
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    mw._create_new_session(force_in_place=True)
+    sid = mw._current_session_id
+    flow["history_sids"].add(sid)
+    engine = flow["engines"][sid]
+    sent, notices = [], []
+    from plugins.qt_frontend.main_widget import InfoBar
+
+    monkeypatch.setattr(InfoBar, "warning", lambda title, detail, **kw: notices.append(detail))
+    attachment = tmp_path / "资料.txt"
+    attachment.touch()
+    mw.input_area.setPlainText("请保留这条问题")
+    mw._on_files_dropped([str(attachment)])
+    original = mw.input_area.toPlainText()
+
+    def refuse(text, **kwargs):
+        sent.append(text)
+        if stored:
+            session = flow["backend"].session_runner(sid).session
+            session.add_user_message(text, _turn_id=kwargs["_turn_id"])
+            engine.emit("messages_updated", list(session.messages))
+        if new_draft:
+            mw.input_area.setPlainText("后续草稿")
+        engine.emit("error", "消息预处理失败，未能启动")
+        return False
+
+    monkeypatch.setattr(engine, "send_message", refuse)
+    mw._on_send_clicked()
+    qtbot.waitUntil(lambda: bool(sent) and not mw._is_streaming)
+    qtbot.waitUntil(lambda: mw.__dict__.get("_submitting_reply_token") is None)
+    qtbot.wait(80)
+    assert len(sent) == 1
+    assert mw.input_area.toPlainText() == ("后续草稿" if new_draft else "" if stored else original)
+    expected = [] if new_draft or stored else [str(attachment)]
+    assert mw._attachments == mw.input_area.inline_file_paths() == expected
+    assert mw._current_session_id == sid
+    if not stored:
+        assert mw._current_assistant_card is None
+        assert any("消息预处理失败" in text for text in notices)
+
+
 def _start_first_turn(flow, monkeypatch):
     """模拟引擎已接单、首问尚未回传的窗口期。"""
     mw = flow["mw"]

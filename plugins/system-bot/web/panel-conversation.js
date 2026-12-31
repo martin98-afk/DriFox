@@ -1314,7 +1314,7 @@ const DriBotConversation = (() => {
     document.addEventListener("pointerdown", outside);
     document.addEventListener("keydown", escape, true);
     app.addEventListener("scroll", scroll, true);
-    function chooseModel(button, models, select) {
+    function chooseModel(button, models, select, currentKey) {
       if (trigger === button) return close();
       const menu = show2(button, "选择聊天模型");
       let group = "";
@@ -1323,7 +1323,7 @@ const DriBotConversation = (() => {
           group = item.providerName;
           menu.append(el("div", group, "bt-model-group"));
         }
-        choice(menu, item.alias || item.label || item.key, false, () => select(item.key));
+        choice(menu, item.alias || item.label || item.key, currentKey === item.key, () => select(item.key));
       }
       menu.querySelector("button")?.focus();
     }
@@ -1663,7 +1663,7 @@ const DriBotConversation = (() => {
         for (const id of accepted) entries.delete(id);
       },
       lines(target) {
-        return [...entries.values()].filter((e) => e.target.kind === target?.kind && e.target.id === target?.id).map((e) => ({ id: e.id, clientMessageId: e.id, who: "User", text: e.content, attachments: e.attachments, references:e.references, noTools:e.noTools, at: e.at, delivery: e.delivery, error: e.error }));
+        return [...entries.values()].filter((e) => e.target.kind === target?.kind && e.target.id === target?.id).map((e) => ({ id: e.id, clientMessageId: e.id, who: "User", text: e.content, activityId:e.target.activityId, attachments: e.attachments, references:e.references, noTools:e.noTools, at: e.at, delivery: e.delivery, error: e.error }));
       }
     };
   }
@@ -4235,9 +4235,10 @@ const DriBotConversation = (() => {
     return /^(message_bot|stop_bot|create_bot|update_bot|create_group|update_group|delete_group|post_to_group)$/.test(name) ? "sending" : /search|fetch|browse|read|grep|glob|list|recall/i.test(name) ? "searching" : "working";
   }
   function avatarState(state, id) {
+    if (id === state.primaryId && state.primaryNeedsInput) return "alert";
     if ((state.questions || []).some((q) => q.botId === id && q.status === "pending")) return "alert";
     const jobs = (state.jobs || []).filter((j) => j.botId === id);
-    if (jobs.some((j) => j.status === "waiting")) return "alert";
+    if (jobs.some((j) => j.status === "waiting") || state.waiting?.includes(id) || jobs.at(-1)?.needsInput) return "alert";
     const job = jobs.find((j) => j.status === "running") || jobs.find((j) => j.status === "launching");
     if (job) {
       if (job.currentTool && ["running", "pending", "waiting"].includes(job.currentToolStatus)) return toolState(job.currentTool);
@@ -4247,6 +4248,7 @@ const DriBotConversation = (() => {
     return state.botActivity?.[id]?.state === "waiting_teammates" ? "waiting" : "idle";
   }
   function attachAvatarMotion(app) {
+    const stopBlinks = window.attachBotBlinks(app);
     let frame = 0, point = null;
     const previous = /* @__PURE__ */ new Map(), settled = /* @__PURE__ */ new Map();
     const reset = () => {
@@ -4268,6 +4270,7 @@ const DriBotConversation = (() => {
       }
     }
     const move = (event) => {
+      if (app.hasAttribute("data-motion-paused")) return;
       point = { x: event.clientX, y: event.clientY };
       if (!frame) frame = requestAnimationFrame(draw);
     };
@@ -4300,6 +4303,7 @@ const DriBotConversation = (() => {
       }
     }
     return { sync, dispose() {
+      stopBlinks();
       cancelAnimationFrame(frame);
       for (const timer of settled.values()) clearTimeout(timer);
       settled.clear();

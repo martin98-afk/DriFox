@@ -539,6 +539,8 @@ def test_background_read_reuses_live_view_and_releases_unheld_history(monkeypatc
     def read():
         return views.state("a", lookup)[0] if lookup == "sessions" else views.state("a", lookup, sid)
 
+    # 构造后端会话也要隔离用户参数。只统计从读取开始的额外复制。
+    copies.clear()
     item = read()
     assert item.messages == history.messages
     assert len(copies) == 1  # 仅给可编辑对象独立副本，后台会话不需要增量基线。
@@ -565,3 +567,47 @@ def test_background_read_reuses_live_view_and_releases_unheld_history(monkeypatc
     views._refresh("a", dict(version=3, sid=sid, changes={}, tail=(1, [{"role": "assistant", "content": "回复"}])))
     assert item.messages[0]["params"]["ids"] == [1]
     assert item.messages[1]["content"] == "回复"
+
+
+@pytest.mark.parametrize("background", [True, False])
+def test_new_session_view_owns_nested_fields_and_does_not_migrate_source_in_place(monkeypatch, background):
+    from copy import deepcopy
+
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_service import connection
+
+    monkeypatch.setattr(connection, "chat_session", SimpleNamespace(ChatSession=ChatSession))
+    record = {
+        "session_id": "s",
+        "metadata": {"nested": ["原始"]},
+        "messages": [
+            {"role": "user", "content": "📨 来自 team 的任务邮件"},
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "图"}}]},
+            {
+                "role": "assistant",
+                "content": "调用",
+                "token_usage": {"cache": {"hit": 5}},
+                "tool_calls": [{"id": "a", "function": {"name": "read"}, "thought_signature": {"parts": [1]}}],
+            },
+            {"role": "tool", "tool_call_id": "a", "content": "完成", "arguments": {"paths": ["文件"]}},
+        ],
+    }
+    original = deepcopy(record)
+    views = connection.SessionViews()
+    views.views["c"] = {}
+    views.clients["c"] = {}
+    session = views._mirror("c", record, history=background)
+    assert session is not None
+    assert session.messages[0]["_hook_event"] == "TeamMail"
+    session.metadata["nested"].clear()
+    session.messages[1]["content"][0]["image_url"]["url"] = "编辑"
+    session.messages[2]["token_usage"]["cache"]["hit"] = 0
+    session.messages[2]["tool_calls"][0]["thought_signature"]["parts"].clear()
+    session.messages[3]["arguments"]["paths"].append("新增")
+    assert record == original
+    base = views.views["c"]["s"][1]
+    assert base["metadata"] == original["metadata"]
+    if background:
+        assert base["messages"] == []
+    else:
+        assert base["messages"][3]["arguments"]["paths"] == ["文件"]

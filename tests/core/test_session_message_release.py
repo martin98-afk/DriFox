@@ -10,9 +10,12 @@
 单会话最大 +26.9MB；单会话重载 22-56ms。
 """
 
+from unittest.mock import Mock
+
 import pytest
 
 from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.session_backend.core.conversation.input_preparation import InputPreparation
 
 
 def _msgs(tag: str, n: int = 5):
@@ -119,6 +122,66 @@ def test_loader_unavailable_keeps_released(manager):
     # 重载器不可用：不能把消息写成空列表（空消息被 save 覆盖 SQLite 就是丢历史）
     assert s1.messages == []
     assert s1.messages_released, "重载失败必须保持已释放状态，下次访问再试"
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_failed_reload_does_not_append_to_a_placeholder_or_lose_the_append_on_retry(role):
+    session = ChatSession(messages=_msgs("原消息", 2))
+    session._messages_loader = Mock(side_effect=[None, _msgs("原消息", 2)])
+    assert session.release_messages() == 2
+    append = session.add_user_message if role == "user" else session.add_assistant_message
+
+    with pytest.raises(RuntimeError, match="会话历史"):
+        append("追加")
+    assert session.messages_released and session.message_count == 2
+    assert session._messages == []
+    append("追加")
+    assert [item["content"] for item in session.messages] == ["原消息-0", "原消息-1", "追加"]
+
+
+@pytest.mark.parametrize("ephemeral", [False, True])
+def test_preparation_does_not_run_hooks_or_deliver_without_the_original_conversation(ephemeral):
+    session = ChatSession(messages=_msgs("原消息", 2))
+    session._messages_loader = Mock(return_value=None)
+    assert session.release_messages() == 2
+    hooks, adapter, added = Mock(), Mock(), Mock()
+    hooks.trigger_event.return_value = []
+    adapter.build_messages.side_effect = lambda current, *_args, **_kw: list(current.messages)
+
+    def prepare():
+        worker = InputPreparation(
+            hook_mgr=hooks,
+            session=session,
+            user_text="待发送",
+            content_to_store="待发送",
+            user_prompt_ctx=None,
+            pre_user_ctx=None,
+            post_user_ctx=None,
+            llm_config={},
+            adapter=adapter,
+            current_agent=None,
+            window_workdir=".",
+            agent_manager=None,
+            tool_resources=None,
+            tools_provider=lambda sid: [],
+            ephemeral=ephemeral,
+        )
+        worker.user_added.connect(added, mode="direct")
+        worker.run()
+        return worker
+
+    blocked = prepare()
+    assert blocked._error and "会话历史" in blocked._error
+    assert session.messages_released and not session._messages
+    hooks.trigger_event.assert_not_called()
+    adapter.build_messages.assert_not_called()
+    added.assert_not_called()
+    session._messages_loader = lambda sid: _msgs("原消息", 2)
+    retried = prepare()
+    assert not retried._error
+    assert [item["content"] for item in retried._messages] == ["原消息-0", "原消息-1", "待发送"]
+    assert session.message_count == (2 if ephemeral else 3)
+    assert added.call_count == (0 if ephemeral else 1)
 
 
 def test_to_dict_reloads_before_export(manager):

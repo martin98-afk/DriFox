@@ -179,10 +179,12 @@ class ChatSession:
         self._messages_released = False
         self.bump_messages_version()
 
-    def ensure_messages(self) -> None:
-        """确保消息体已加载（已释放则重载），幂等。"""
+    def ensure_messages(self, *, required: bool = False) -> None:
+        """读视图可等待下次重载，写入与发送不能把释放时的空列表当成真实历史。"""
         if self._messages_released:
             self._reload_messages()
+            if required and self._messages_released:
+                raise RuntimeError("暂时无法读取会话历史，请稍后重试")
 
     def _discard_message_caches(self) -> None:
         """完整替换或释放后，旧列表的增量游标和首问判断都已失效。"""
@@ -320,6 +322,7 @@ class ChatSession:
             msg["model_name"] = model_name
         if provider_name:
             msg["provider_name"] = provider_name
+        self.ensure_messages(required=True)
         self.messages.append(msg)
         # 追加操作不走全量 consolidate，由持久化层在 save 时统一做
         self.bump_messages_version()
@@ -369,6 +372,7 @@ class ChatSession:
         raw_text = kwargs.get("_raw_input_text")
         if isinstance(raw_text, str) and (raw_text or msg.get("_input_attachments")):
             msg["_raw_input_text"] = raw_text
+        self.ensure_messages(required=True)
         self.messages.append(msg)
         # 追加操作不走全量 consolidate，由持久化层在 save 时统一做
         self.bump_messages_version()

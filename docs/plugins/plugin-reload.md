@@ -353,6 +353,16 @@ DRIFOX_TEST_CARD_ROOT=/path/to/isolated/plugins QT_QPA_PLATFORM=offscreen \
 
 [服务入口测试](../../tests/plugins/test_system_publication.py)覆盖等长保存、注册期间改写、跨入口拒绝和显式停用。[流式对话验收](../../tools/verify_zero_stream.py)同时启动桌面与本机 IM 请求，故意漏掉会话命令，修复时新增服务，再修改同一窗口的输入框，检查请求总数、完整回复、会话和草稿。故障保护依赖宿主能够识别错误。成功注册的业务代码仍可能执行出错，插件自行发起的网络或磁盘操作无法自动撤回。见[计时与对照](../perf/perf-ledger.md#system-publication-20261227)。
 
+### 在发行包副本中验证流式热更新
+
+使用 [verify_packaged_reload.py](../../tools/verify_packaged_reload.py) 的 `--migrate` 选项，在离屏窗口里同时运行桌面、本机 IM 和新建后台会话。脚本将发行包复制到临时目录，通过副本的后台入口观察运行时版本。流缓冲由独立后台进程持有，迁移检查也在该进程内完成。它保存迁移前的对象句柄和正文，换代后逐一检查原句柄是否已切换到新类型、原文是否仍是新正文的前缀。正式应用无需增加观测接口。
+
+```bash
+PYTHONPATH=. QT_QPA_PLATFORM=offscreen .venv/bin/python tools/verify_packaged_reload.py dist/Drifox.app --artifacts /tmp/drifox-pack-check --migrate --chunks 120
+```
+
+验收目录内的 `metrics.json` 记录迁移、消息交付和主线程心跳。需要分析卡顿时加 `--profile`，再检查 `stalls.json`。该测试会主动中断临时插件进程，心跳指标包含这些故障和热更新的开销。
+
 ## 普通进程内服务的源码更新
 
 保存普通插件的 `services/__init__.py` 或 Python 子模块时，监听线程优先准备改动文件。每次最多检查 8 个文件，有空位再检查上次注册时实际导入的文件。4–256 KiB 的源码可提前编译。开发环境中较大的文件可复用独立编译器，工作线程不导入目标插件。缓存最多 16 项，有效期 10 秒，按路径和解码后的完整源码匹配。未命中时仍能同步加载。

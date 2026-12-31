@@ -44,6 +44,13 @@ class SessionHeaderCapability(Protocol):
 
 
 @runtime_checkable
+class SessionBulkFullReadCapability(Protocol):
+    """批量完整读取。每条会话的正文及扩展字段需来自同一版本，缺失和失败的 ID 省略。"""
+
+    def get_full_messages_by_ids(self, session_ids: list[str]) -> dict[str, list[dict]]: ...
+
+
+@runtime_checkable
 class SessionFullReadCapability(Protocol):
     """在一次读取中返回包含扩展字段的会话。"""
 

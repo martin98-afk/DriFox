@@ -19,9 +19,33 @@ def capability(name: str) -> Callable[..., Any]:
     return value
 
 
+def _host_default():
+    with suppress(ValueError):
+        config = capability("model.config")() or {}
+        if config.get("模型名称") and config.get("API_URL"):
+            return config
+    # 首次进入 Bot 时，宿主可能还没有当前会话。只沿用当前或唯一聊天供应商。
+    providers = [p for p in (capability("provider.list")() or []) if p.get("capability_type", "chat") == "chat"]
+    preferred = [p for p in providers if p.get("is_current")] or providers
+    if len(preferred) != 1 or not (provider := preferred[0].get("id")):
+        return {}
+    models = capability("model.enumerate")(provider) or []
+    current = [m for m in models if m.get("is_current")]
+    if len(current) == 1 and (name := current[0].get("name")):
+        return capability("model.config_for")(f"{provider}:{name}") or {}
+    # 动态供应商可能只有已保存的模型名，还未同步下拉列表。
+    with suppress(ValueError):
+        saved = capability("model.config_for")(provider) or {}
+        if saved.get("模型名称") and saved.get("API_URL"):
+            return saved
+    if len(models) == 1 and (name := models[0].get("name")):
+        return capability("model.config_for")(f"{provider}:{name}") or {}
+    return {}
+
+
 def resolve(bot):
     query = bot.get("modelKey")
-    config = dict((capability("model.config_for")(query) if query else capability("model.config")()) or {})
+    config = dict((capability("model.config_for")(query) if query else _host_default()) or {})
     if not config.get("模型名称") or not config.get("API_URL"):
         raise ValueError(f"请为 {bot['name']} 选择可用的聊天模型")
     level = bot.get("thinkingLevel")

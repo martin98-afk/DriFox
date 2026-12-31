@@ -895,6 +895,10 @@ class SessionStore:
             return self._session_repo.load_extras_for_session(session_id, idxs)
         return None
 
+    def get_full_session(self, session_id: str) -> dict | None:
+        """读取完整会话，保留读取失败与空会话之间的区别。"""
+        return self._session_repo.get_full_session(session_id) if self._session_repo is not None else None
+
     def get_full_messages(self, session_id: str) -> List[Dict]:
         """主 blob + extras 合并的全量消息（导出 / 深读用）。"""
         if self._session_repo:
@@ -1145,13 +1149,16 @@ class SessionStore:
         return []
 
     def get_by_ids(self, session_ids: List[str]) -> Dict[str, Dict]:
-        """[I8] 按 session_id 批量取回会话（团队恢复循环读批量化）。
-
-        委托 SessionRepository.get_by_ids（SELECT * IN 分批查询）。返回剥离态
-        主 blob（不含 extras 合并），消费方（HistoryManager）自行补 extras。"""
+        """轻量批量读取，用于不需要工具参数等扩展字段的场景。"""
         if self._session_repo:
             return self._session_repo.get_by_ids(session_ids)
         return {}
+
+    def get_full_messages_by_ids(self, session_ids: list[str]) -> dict[str, list[dict]]:
+        if not self._session_repo:
+            return {}
+        sessions = self._session_repo.get_by_ids(session_ids, full=True)
+        return {sid: session["messages"] for sid, session in sessions.items()}
 
     def archive_sessions_by_project(self, project: str) -> int:
         """归档指定项目的所有会话"""

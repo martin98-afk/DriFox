@@ -175,13 +175,14 @@ def test_text_projection_does_not_change_unknown_cache_flag():
     assert worker._api_cache_has_vision_refs is not False
 
 
-def test_vision_feedback_shared_with_owner_is_recorded_once_and_serialized_only_at_prepare(monkeypatch):
+def test_vision_feedback_shared_with_owner_is_recorded_once_and_serialized_only_at_send(monkeypatch):
     monkeypatch.setattr(model_exchange, "resolve_model_capabilities", lambda cfg: {"supports_vision": True})
     monkeypatch.setattr(dependencies, "session_files", SimpleNamespace(persist_vision_image_blocks_impl=Mock()))
     from tests.runtime_probe import model_probe
 
     request = [{"role": "user", "content": "请看图片"}]
-    client = model_probe(request, request.copy(), {"模型名称": "gpt-4o"}, session_id="test")
+    config = {"模型名称": "gpt-4o", "API_URL": "http://127.0.0.1:0/v1"}
+    client = model_probe(request, request.copy(), config, session_id="test")
     client._owner._session_events = SimpleNamespace(before_request=Mock(return_value=""))
     history = client._owner._current_session_messages
     client._serialize_for_api = Mock(side_effect=lambda rows: SimpleNamespace(messages=rows.copy()))
@@ -191,9 +192,20 @@ def test_vision_feedback_shared_with_owner_is_recorded_once_and_serialized_only_
     assert client._feedback == [history[-1]]
     client._serialize_for_api.assert_not_called()
     prepared = client.prepare(request, [])
-    client._serialize_for_api.assert_called_once_with(prepared)
     assert prepared == [*request, dict(history[-1], _turn_steering=True)]
-    assert client._api_messages_cache == prepared
+    client._serialize_for_api.assert_not_called()
+    assert client._api_messages_cache is None
+
+    # 从投影后的完整请求按需序列化，检查实际交给传输器的内容，不预热旧缓存。
+    transport = SimpleNamespace(id="openai_chat", supports_streaming=True, create_stream=Mock(return_value=iter(())))
+    client._chat_transport = transport
+    # 注入点失效时也不能回退到真实提供商。
+    monkeypatch.setattr(TransportRegistry, "get_instance", staticmethod(TransportRegistry))
+    client._stream_sink_override = FakeStreamSink((False, False))
+    assert client._make_api_call(prepared, use_cache=False) == (False, False)
+    client._serialize_for_api.assert_called_once_with(prepared)
+    assert transport.create_stream.call_args.kwargs["api_messages"] == prepared
+    assert client._api_messages_cache is None
 
 
 def test_cleanup_releases_all_history_references_without_mutating_owner_data():

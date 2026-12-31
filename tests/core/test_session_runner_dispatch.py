@@ -77,6 +77,78 @@ def test_send_prefers_runner_over_fallback_dispatcher():
     assert row.request_id == rid
 
 
+@pytest.mark.parametrize("kind", ["runner", "dispatcher", "rejected", "detached"])
+def test_synchronous_queue_drain_does_not_reenter_or_strand_requests(kind):
+    """同步完成或拒绝会立即腾出执行槽，大量积压不能按队长消耗 Python 栈。"""
+    service = ConversationService(policy=RuntimePolicy(max_parallel_runs=1))
+    started, ended = [], []
+    depth = peak = 0
+
+    def start(request):
+        nonlocal depth, peak
+        depth += 1
+        peak = max(peak, depth)
+        try:
+            started.append(request.request_id)
+            if request.request_id == "head":
+                return True
+            if kind == "rejected":
+                return False
+            service.publish("s", ev.RUN_FINISHED, {"request_id": request.request_id})
+            return True
+        finally:
+            depth -= 1
+
+    def receive(sid, event):
+        if event["type"] == ev.RUN_FINISHED:
+            ended.append((event["request_id"], event.get("ok", True)))
+
+    if kind == "dispatcher":
+
+        def dispatch(sid, request):
+            start(request)
+
+        service.dispatcher = dispatch
+    else:
+
+        class SynchronousRunner(_FakeRunner):
+            def start(self, req):
+                return start(req)
+
+        service.attach_runner("s", SynchronousRunner())
+    service.subscribe("s", receive)
+    try:
+        service.send("s", "等待", request_id="head")
+        ids = [str(index) for index in range(600)]
+        for rid in ids:
+            service.send("s", rid, request_id=rid)
+        if kind == "detached":
+            service.detach_runner("s")
+        service.publish("s", ev.RUN_FINISHED, {"request_id": "head"})
+        assert service.pending_count("s") == 0 and not service.snapshot("s")["running"]
+        assert started == (["head"] if kind == "detached" else ["head", *ids])
+        assert ended == [("head", True), *((rid, kind in ("runner", "dispatcher")) for rid in ids)]
+        assert peak == 1
+    finally:
+        service.forget_session("s")
+
+
+def test_runner_can_start_an_independent_session_before_returning():
+    service = ConversationService()
+    order = []
+
+    def dispatch(sid, request):
+        order.append(sid)
+        if sid == "parent":
+            service.send("child", "独立会话")
+            order.append("return")
+        service.publish(sid, ev.RUN_FINISHED, {"request_id": request.request_id})
+
+    service.dispatcher = dispatch
+    service.send("parent", "主会话")
+    assert order == ["parent", "child", "return"]
+
+
 def test_runner_start_false_marks_error_and_frees_slot():
     svc, dispatched, _ = _make_service(policy=RuntimePolicy(max_parallel_runs=1))
     runner = _FakeRunner()

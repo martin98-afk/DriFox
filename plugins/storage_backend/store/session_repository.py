@@ -953,8 +953,13 @@ class SessionRepository:
                 )
         elif isinstance(msg_raw, (str, bytes)):
             try:
-                messages = deserialize(msg_raw) or []
+                decoded = deserialize(msg_raw)
+                if not isinstance(decoded, list) or (full and not all(isinstance(item, dict) for item in decoded)):
+                    raise ValueError("历史会话正文不是消息列表")
+                messages = decoded
             except Exception as e:
+                if full:
+                    raise
                 # 仍允许查看元数据；写路径严格解码，禁止用空列表覆盖损坏的历史。
                 logger.warning(f"Failed to deserialize session messages: {e}")
         elif isinstance(msg_raw, list):
@@ -1691,10 +1696,8 @@ class SessionRepository:
         raw_blob = sess.pop("_raw_messages_blob", None)
         if not message_log.revision(raw_blob):
             msgs = sess.get("messages", [])
+            # 旧格式的全部字段来自同一份正文。迁移后按当前 ID 补读会混入新版本。
             self._schedule_legacy_image_blob_migration(session_id, msgs, raw_blob)
-            extras = self.load_extras_for_session(session_id)
-            if extras is not None:
-                merge_extras_into(msgs, extras)
         return sess
 
     def get_full_messages(self, session_id: str) -> List[Dict[str, Any]]:
@@ -1941,8 +1944,8 @@ class SessionRepository:
             logger.error(f"[SessionRepository] get_session 异常: {e}")
             return None
 
-    def get_by_ids(self, session_ids: List[str]) -> Dict[str, Dict]:
-        """按 ID 批量取回会话（session_id IN 一次查询，I6 引用会话 N+1 消除）。
+    def get_by_ids(self, session_ids: List[str], *, full: bool = False) -> Dict[str, Dict]:
+        """按 ID 分批取回会话。full=True 按每条记录的版本直接解码完整消息。
 
         每个 get() 都是 SELECT * 全 blob + 解压 + 浓缩前置读，N 个引用会话
         串行执行时发送首字延迟线性叠加（session_reference 的 N+1 场景）。
@@ -1972,7 +1975,7 @@ class SessionRepository:
                     return {}
                 for row in rows:
                     try:
-                        session = self._row_to_session(row)
+                        session = self._row_to_session(row, full=True) if full else self._row_to_session(row)
                     except Exception as e:  # noqa: BLE001 — 单行坏数据不拖垮整批
                         logger.warning(f"[SessionRepository] get_by_ids 行反序列化失败: {e}")
                         continue

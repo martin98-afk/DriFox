@@ -126,6 +126,18 @@ def test_dropped_queued_request_preserves_waiting_activity(kind, extra):
         service.publish("s", ev.RUN_STOPPED, {"request_id": request})
 
 
+@pytest.mark.parametrize("event", [ev.PERMISSION_DECIDED, ev.QUESTION_ANSWERED])
+def test_stale_interaction_reply_never_changes_new_pending_or_notifies_subscribers(event):
+    service = ConversationService()
+    received = []
+    service.subscribe("s", lambda sid, event: received.append(event))
+    service.publish("s", ev.PERMISSION_REQUESTED, {"call_id": "current"})
+    before = service.snapshot("s")
+    stale = service.publish("s", event, {"call_id": "old" if event == ev.PERMISSION_DECIDED else "current"})
+    assert stale["stale"] and len(received) == 1
+    assert service.snapshot("s") == before
+
+
 def test_abort_during_usage_never_delivers_usage_after_abort(listeners):
     registry, _ = listeners
     calls = []

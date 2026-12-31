@@ -50,7 +50,8 @@ def delete(self, session_id: str) -> bool: ...
 | `SessionTitleCapability` | `update_session_title(session_id, title) -> bool` | 改标题走旧路径或失败 |
 | `SessionCountsCapability` | `get_session_counts() -> Dict[str, int]` | 项目会话数统计不可用 |
 | `InputHistoryCapability` | `get_input_history(limit) -> Optional[List]`<br>`add_input_history(content, attachments) -> bool` | 输入框历史上下键失效 |
-| `SessionBulkGetCapability` | `get_by_ids(session_ids) -> Dict[str, Dict]` | 团队恢复退化为逐个 `get()`（N+1） |
+| `SessionBulkGetCapability` | `get_by_ids(session_ids) -> Dict[str, Dict]` | 引用会话时逐条读取 |
+| `SessionBulkFullReadCapability` | `get_full_messages_by_ids(session_ids) -> dict[str, list[dict]]` | 团队恢复时逐条读取完整会话 |
 
 #### 第三层：消费方调用集（**必对齐，否则静默崩**）
 
@@ -68,9 +69,10 @@ def delete(self, session_id: str) -> bool: ...
 **批量与 extras**
 | 方法 | 行 | 语义 |
 |---|---|---|
-| `get_by_ids(session_ids)` | 52 | 批量取回，返回剥离态主 blob |
-| `load_msg_extras(session_id, idxs=None)` | 69 | message_extras 懒读（UI 渲染 / agent_trace Thinking 回看） |
-| `get_full_messages(session_id)` | 73 | 主 blob + extras 合并的全量消息（导出用） |
+| `get_by_ids(session_ids)` | 60 | 批量取回轻量正文，供会话引用使用 |
+| `get_full_messages_by_ids(session_ids)` | 64 | 按相同的会话版本读取正文与扩展字段。不可读的 ID 省略，已清空的会话返回空列表 |
+| `load_msg_extras(session_id, idxs=None)` | 79 | message_extras 懒读（UI 渲染 / agent_trace Thinking 回看） |
+| `get_full_messages(session_id)` | 113 | 主 blob + extras 合并的全量消息（导出用） |
 
 **消费方方法**
 | 方法 | 行 |
@@ -145,7 +147,7 @@ def delete(self, session_id: str) -> bool: ...
 | 改标题失败 | 没实现 `update_session_title`，非 `SessionTitleCapability` |
 | 输入框上下键没历史 | 没实现 `get_input_history` / `add_input_history` |
 | 撤销文件修改报错 | 文件操作记录那 5 个方法缺了 |
-| 团队会话恢复极慢 | 没实现 `get_by_ids`，退化为逐个 `get()` |
+| 团队会话恢复极慢 | 未提供 `get_full_messages_by_ids`，正在逐条读取完整会话 |
 | Thinking 块内容空白 | `load_msg_extras` 没实现或返回格式不对（应为 `{消息索引: extras_dict}`） |
 | 导出会话丢内容 | `get_full_messages` 只返主 blob，没合并 extras |
 | 多线程偶发数据错乱 | 引擎没做线程安全，宿主不代管 |

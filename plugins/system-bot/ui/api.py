@@ -8,7 +8,7 @@ from itertools import chain
 
 from drifox_zero.sdk import use
 
-from . import hosttools, memory, model, presets, skills
+from . import activity, chat_schedule, delivery, hosttools, memory, model, presets, skills
 from .recovery import ISSUES, receipt, resume_plan, segment
 from .services import Services, latest_matches
 from .store import line, lines, normalize, now, uid, write_json
@@ -27,6 +27,8 @@ def live_rows(target, job, pending=(), changed=None):
     result = []
     found = False
     for row in reversed(lines(target)):
+        if job.get("activityId") and row.get("runId") != job["id"]:
+            continue
         if changed is not None and row["id"] not in changed:
             if row["id"] == job["userId"]:
                 found = True
@@ -86,25 +88,61 @@ class Api(Services):
         state = view["state"]
         state["selection"] = selection(self.c.current)
         state["skipApproval"] = self.c.skip_approval
+        state["primaryId"] = self.c.primary["id"]
+        state["upcoming"] = [
+            dict(id=t["id"], activityId=t.get("activityId") or t["id"], title=t.get("title"), nextAt=t.get("nextAt"))
+            for t in self.data["schedules"]
+            if t.get("targetId") == state["primaryId"] and t.get("enabled") and t.get("nextAt")
+        ]
+        waiting = {self.c.active[k].job["id"] for k, q in self.c.pending.items() if q and k in self.c.active}
         for job in state["jobs"]:
+            if job.get("id") in waiting:
+                job["needsInput"] = True
             job["persisted"] = True
             job.setdefault("task", "")
-        state["waiting"] = [k for k, q in self.c.pending.items() if any("card" not in req for req in q)]
+        state["primaryNeedsInput"] = any(
+            job.get("needsInput") for job in activity.latest_jobs(state["jobs"], state["primaryId"])
+        )
+        state["reviewActivities"] = [
+            self.c.active[k].job["activityId"]
+            for k, q in self.c.pending.items()
+            if k in self.c.active and self.c.active[k].job.get("activityId") and any("card" not in req for req in q)
+        ]
+        state["waiting"] = list(
+            dict.fromkeys(
+                self.c.active[k].job.get("targetId", k)
+                for k, q in self.c.pending.items()
+                if k in self.c.active and any("card" not in req for req in q)
+            )
+        )
         recoverable = {j.get("id") for j in state["jobs"] if j.get("status") in ISSUES and not j.get("dismissed")}
         for target in state["bots"] + state["rooms"]:
-            turn = self.c.active.get(target["id"])
-            if turn:
-                live = live_rows(target, turn.job, self.c.pending.get(target["id"], ()))
-                if live:
-                    lines(target)[-len(live) :] = live
+            live = {}
+            for slot, turn in self.c.running(target["id"]).items():
+                live.update((r["id"], r) for r in live_rows(target, turn.job, self.c.pending.get(slot, ())))
             rows = lines(target)
             for i, row in enumerate(rows):
+                if live and row.get("id") in live:
+                    row = rows[i] = live[row["id"]]
+                assets = []
+                if target["id"] == state["primaryId"] and (
+                    row.get("attachments") or row.get("toolEvents") or "](" in row.get("text", "")
+                ):
+                    assets = delivery.files(row)
                 if borrowed:
-                    if not (row.get("recoveryId") or "suggestMemory" in row or "aside" in row or row.get("toolEvents")):
+                    if not (
+                        assets
+                        or row.get("recoveryId")
+                        or "suggestMemory" in row
+                        or "aside" in row
+                        or row.get("toolEvents")
+                    ):
                         continue
                     row = rows[i] = row.copy()
                     if row.get("toolEvents"):
                         row["toolEvents"] = [event.copy() for event in row["toolEvents"]]
+                if assets:
+                    row["deliveries"] = assets
                 if row.get("recoveryId") in recoverable and row.get("recoveryId"):
                     row["canRecover"] = True
                 if row.pop("suggestMemory", False):
@@ -120,6 +158,8 @@ class Api(Services):
         c = self.c
         if c.closed or c.fault:
             raise ValueError(c.fault or "Bot 已关闭")
+        if ch == "drifox.confirmSchedule":
+            return self.confirm_schedule(p)
         if ch == "drifox.modelSetup":
             target = c.store.get(p["id"])
             members = c.members(target) if "members" in target else [target]
@@ -138,6 +178,11 @@ class Api(Services):
                 checked.add(key)
                 try:
                     model.resolve(member)
+                    if p.get("suggestSchedule") and target is c.primary and not p.get("aside"):
+                        if plan := chat_schedule.preview(p.get("content") or ""):
+                            token = uid()
+                            self._chat_plan = (token, target["id"], p.get("activityId") or "", p["content"], plan)
+                            return {"schedule": {"token": token, "label": plan["label"], "prompt": plan["prompt"]}}
                     return None
                 except ValueError:
                     continue
@@ -175,6 +220,17 @@ class Api(Services):
             aside = ch == "team.btw.start" or bool(prefix)
             if prefix:
                 text = text[prefix.end() :].strip()
+            if ch == "team.private.send" and t is c.primary and not aside:
+                job = c.submit(
+                    t,
+                    text,
+                    p.get("attachments"),
+                    p.get("references"),
+                    client,
+                    p.get("noTools") is True,
+                    p.get("activityId") or "",
+                )
+                return dict(accepted=True, clientMessageId=client, jobId=job["id"], activityId=job["activityId"])
             if not c.start(
                 t,
                 text,
@@ -184,12 +240,15 @@ class Api(Services):
                 client_message_id=client,
                 no_tools=p.get("noTools") is True,
                 manual=ch in {"team.private.send", "team.group.send"},
+                activity_id=p.get("activityId") or "",
             ):
                 raise ValueError(c.fault or "请检查消息内容及成员，或等当前回复完成再试。")
             return dict(
                 accepted=True, clientMessageId=client, jobId=(c.sides if aside else c.active)[t["id"]].job["id"]
             )
         if ch in {"team.group.stop", "team.job.cancel"}:
+            if ch == "team.job.cancel" and c.cancel_queued(p["jobId"]):
+                return dict(stopped=True)
             for key, turn in list(c.active.items()):
                 if (ch == "team.group.stop" and p["roomId"] == key) or (
                     ch == "team.job.cancel" and p["jobId"] == turn.job["id"]
@@ -198,8 +257,8 @@ class Api(Services):
             return dict(stopped=True)
         if ch in {"team.bot.delete", "team.room.delete"}:
             t = self._room(p["roomId"]) if ch == "team.room.delete" else self._bot(p["botId"])
-            if any(
-                k == t["id"] or t["id"] in a.target.get("members", [])
+            if any(q["targetId"] == t["id"] for q, _ in c.queue) or any(
+                k == t["id"] or a.job.get("targetId") == t["id"] or t["id"] in a.target.get("members", [])
                 for k, a in [*c.active.items(), *c.sides.items(), *c.reviews.items()]
             ):
                 raise ValueError("请先停止相关对话。")
@@ -328,6 +387,34 @@ class Api(Services):
                 if not query or query in row["text"].casefold():
                     yield target, row
 
+    def confirm_schedule(self, payload):
+        """仅确认当前页面已展示的计划。二次点击或切换对象都不能新建任务。"""
+        import time
+
+        with self.lock:
+            pending = getattr(self, "_chat_plan", None)
+            target = self.c.primary
+            if (
+                not pending
+                or pending[0] != payload.get("token")
+                or target is not self.c.current
+                or target["id"] != pending[1]
+                or pending[2] != (payload.get("activityId") or "")
+            ):
+                raise ValueError("这条计划已失效，请重新发送。")
+            self._chat_plan = None
+            _, key, topic, text, plan = pending
+            parent = {}
+            if topic:
+                parent = activity.related([j for j in self.data["jobs"] if j.get("targetId") == key], text, topic)
+            if plan["when"]["kind"] == "at" and (self._schedule_next_at(plan["when"]) or 0) <= time.time() * 1000:
+                raise ValueError("计划时间已过，请修改时间后再发送。")
+            task = self._schedule_save_locked(dict(plan, targetId=key), save=False)["task"]
+            entry = chat_schedule.record(target, task, text, plan["label"], parent)
+            self.data["jobs"].append(entry)
+            self._save_locked()
+            return {"id": task["id"], "activityId": task["activityId"]}
+
     def _search_history(self, query, target_id):
         matches = latest_matches(self._history_matches(query, target_id), key=lambda pair: pair[1].get("at", ""))
         return dict(
@@ -430,7 +517,7 @@ class Api(Services):
             bot = self._bot(key)
             if key in self.c.reviews:
                 return dict(busy=True)
-            if key in self.c.active:
+            if self.c.running(key):
                 raise ValueError("请等当前回复完成再复盘")
             if any(r["botId"] == key for r in self.data["proposals"]):
                 raise ValueError("请先处理已有的经验建议")
@@ -511,7 +598,9 @@ class Api(Services):
             status = j["status"]
             if status in ISSUES:
                 category = "issues"
-            elif self.c.pending.get(t["id"]) and status == "running":
+            elif status == "running" and any(
+                turn.job is j and self.c.pending.get(slot) for slot, turn in self.c.running(t["id"]).items()
+            ):
                 category = "needs"
             elif status == "completed" and j.get("unread", False) and t.get("unread"):
                 category = "done"
@@ -572,6 +661,9 @@ class Api(Services):
         job = next(j for j in self.data["jobs"] if j["id"] == p["jobId"])
         target = self.c.store.get(job["targetId"])
         start, user, rows = segment(target, job)
+        members = self.c.members(target)
+        if job.get("autoTeam"):
+            members.extend(activity.helpers(target))
         report = receipt(job, rows, user)
         needed = "members" in target and presets.missing_material(
             job.get("task") or user["text"], user.get("attachments"), user.get("references")
@@ -586,7 +678,7 @@ class Api(Services):
         if action in ("history", "receipt", "inspect"):
             if action == "inspect" and report["canRetry"]:
                 try:
-                    plan = resume_plan(target, rows, self.c.members(target), job)
+                    plan = resume_plan(target, rows, members, job)
                     if plan and plan.get("direct"):
                         done = plan["outputs"]
                         pending = [s["name"] for s in plan["steps"] if s["botId"] not in done]
@@ -615,9 +707,11 @@ class Api(Services):
         original = log[origin]
         prompt = job["task"]
         context = log[:origin]
+        if job.get("activityId"):
+            context = activity.history(target, job, self.data["jobs"], before_user=root)
         resume = None
         if action == "continue":
-            resume = resume_plan(target, rows, self.c.members(target), job)
+            resume = resume_plan(target, rows, members, job)
             if resume and resume.get("direct") and len(resume["steps"]) == len(resume["outputs"]):
                 raise ValueError("所有成员均已回复，无需续做。")
             if not resume:
@@ -681,6 +775,10 @@ class Api(Services):
         items = self.data["avatars"]
         action = p["action"]
         if action == "add":
+            if p.get("avatar"):
+                from .avatar import for_library
+
+                p = {**p, **for_library(p["avatar"])}
             if not all(v.startswith("data:image/") and len(v) < 2000000 for v in (p["image"], p["thumbnail"])):
                 raise ValueError("头像图片无效或过大")
             items.append(dict(id=uid(), name=p["name"], image=p["image"], thumbnail=p["thumbnail"]))

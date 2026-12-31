@@ -57,12 +57,14 @@ def run(lab, monkeypatch, tmp_path, qapp):
         before = json.dumps(worker.tools)
         assert TARGET not in before
         requests, streamed, errors, final = [], [], [], []
-        last_request, cached = [], []
+        last_request, serialized = [], []
 
         def model(messages, **kwargs):
             requests.append(str(messages))
             last_request[:] = deepcopy(messages)
-            cached[:] = deepcopy(worker._api_messages_cache)
+            # 会话模型在投影完成后按本次完整消息序列化，预构建缓存可能为空或仅含插话。
+            assert kwargs["use_cache"] is False
+            serialized[:] = deepcopy(worker._serialize_for_api(messages).messages)
             item = sequence[len(requests) - 1]
             if isinstance(item, str):
                 worker._response_chunks.append(item)
@@ -94,7 +96,7 @@ def run(lab, monkeypatch, tmp_path, qapp):
         return SimpleNamespace(
             requests=requests,
             last_request=last_request,
-            cached=cached,
+            serialized=serialized,
             history=session.get_context_messages(),
             answer=final[0],
             saved=str(saved),

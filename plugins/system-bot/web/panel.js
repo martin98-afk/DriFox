@@ -789,6 +789,8 @@
   function avatar(bot, size = 36, working = false, live = true, options = {}) {
     const span = mark(lookOf(bot), size, live, { id: bot?.id || "", ...options });
     if (working) span.dataset.state = typeof working === "string" ? working : "working";
+    // 历史消息和候选列表用悬停反馈，避免同一个助手在长对话里重复播放上百个动画。
+    if (!live && bot?.id) span.dataset.botHover = "";
     return span;
   }
   var markup = [
@@ -877,21 +879,30 @@
     const memoryNotice = createMemoryNotice({ onChange: () => {
       if (!closed) render();
     } });
-    let memoryTarget = null;
-    let attachmentsDraft = [], referencesDraft = [], answerSending = false;
+    let memoryTarget = null, activity = null;
+    let attachmentsDraft = [], referencesDraft = [], answerSending = false, composerEdited = false;
     const expandedLongMessages = /* @__PURE__ */ new Set();
     const nativeQuestions = createNativeQuestions({ getState: () => state, getSelection: () => selected2, onChange: () => {
       if (!booting && !closed) render();
     } });
-    const chatQuestions = () => [...state.questions || [], ...nativeQuestions.list()].filter((q) => ["pending", "answered", "dismissed"].includes(q.status) && (selected2?.kind === "room" ? q.roomId === selected2.id : !q.roomId && q.botId === selected2?.id));
+    const chatQuestions = () => [...state.questions || [], ...nativeQuestions.list()].filter((q) =>
+      ["pending", "answered", "dismissed"].includes(q.status) && inChat(q));
+    function pendingQuestion(text) {
+      const questions = chatQuestions().filter(q => q.status === "pending");
+      if (!activity?.enabled() || selected2?.activityId) return questions[0];
+      // 不把另一项工作误交给正在提问的活动。多任务时仍可直接用卡片答复。
+      if (questions.length !== 1 || /^(?:另外|新任务|另起|顺便|another |new task)/i.test(text.trim())) return null;
+      const active = workingJobs(state, selected2);
+      return active.every(job => !job.activityId || job.activityId === questions[0].activityId) ? questions[0] : null;
+    }
     const answerChatQuestion = async (input3) => {
       if (nativeQuestions.list().some((q) => q.id === input3.id)) await nativeQuestions.answer(input3);
       else await call("team.question.answer", input3);
       await refresh();
     };
     const questionsUI = createQuestions({ app, getQuestions: chatQuestions, answer: answerChatQuestion, nameOf: (id) => bot(id)?.name || "Bot", onError: (error) => notice(error.message || String(error)) });
-    const composerDrafts = /* @__PURE__ */ new Map(), selectionKey = (value) => value ? value.kind + ":" + value.id : "";
-    const outbox = createOutbox({ send: (entry) => invoke(entry.target.kind === "room" ? "team.group.send" : "team.private.send", { [entry.target.kind === "room" ? "roomId" : "botId"]: entry.target.id, content: entry.content, attachments: entry.attachments, references: entry.references, noTools: entry.noTools, clientMessageId: entry.id }), onChange: () => {
+    const composerDrafts = /* @__PURE__ */ new Map(), selectionKey = (value) => value ? value.kind + ":" + value.id + (value.activityId ? ":" + value.activityId : "") : "";
+    const outbox = createOutbox({ send: (entry) => invoke(entry.target.kind === "room" ? "team.group.send" : "team.private.send", { [entry.target.kind === "room" ? "roomId" : "botId"]: entry.target.id, content: entry.content, activityId: entry.target.activityId, attachments: entry.attachments, references: entry.references, noTools: entry.noTools, clientMessageId: entry.id }), onChange: () => {
       if (!closed) render();
     } });
     const reactions = createReactions({ save: (input3) => invoke("team.react", input3), onChange: () => {
@@ -928,7 +939,8 @@
     let voiceView = createVoiceView({ host: app.querySelector(".conversation"), getTarget: () => selected2, getState: () => state, avatar, cluster, onPause: () => voice.pause(), onClose: () => voice.stop(), onSetup: () => features.extensions(selected2?.kind === "bot" ? selected2.id : void 0).catch(() => {
     }) });
     const learningUI = createLearning({ app, chat: $("chat"), call, refresh, notice });
-    const inChat = card => selected2?.kind === "room" ? card.roomId === selected2.id : selected2?.kind === "bot" && !card.roomId && card.botId === selected2.id;
+    const inChat = card => (!selected2?.activityId || card.activityId === selected2.activityId) &&
+      (selected2?.kind === "room" ? card.roomId === selected2.id : selected2?.kind === "bot" && !card.roomId && (card.targetId || card.botId) === selected2.id);
     const chatAsides = () => (state.asides || []).filter(card => !card.dismissed && inChat(card));
     const chatViews = () => (state.views || []).filter(inChat);
     const viewsUI = createViews({ app, getViews: chatViews, answer: async (input3) => {
@@ -993,8 +1005,11 @@
     }
     function conversationWorking(item = current()) {
       const draft = $("content").value;
+      // 运行中编辑文字或加入附件即可继续发送；切回未动过的草稿时保留“停止”动作。
+      if (activity?.enabled() && ((composerEdited && draft.trim()) || attachmentsDraft.length) &&
+          workingJobs(state, selected2).every(job => job.activityId)) return false;
       if (/^\/(?:btw|side)(?:\s|$)/i.test(draft) || (draft.trim() && !attachmentsDraft.length &&
-          !referencesDraft.length && chatQuestions().some(q => q.status === "pending"))) return false;
+          !referencesDraft.length && pendingQuestion(draft))) return false;
       return Boolean(item && (selected2?.kind === "room" ? groupWorking(item) : selected2?.kind === "bot" && (stoppingBots.has(item.id) || workingJobs(state, selected2).length)));
     }
     let chatOnly = false;
@@ -1043,7 +1058,12 @@
     }
     async function stopBotWork(item) {
       if (stoppingBots.has(item.id)) return;
-      const jobs = workingJobs(state, { kind: "bot", id: item.id });
+      const jobs = workingJobs(state, selected2);
+      if (activity?.enabled() && jobs.length > 1) {
+        activity.show(true);
+        notice("请选择要停止的任务。", 2200);
+        return;
+      }
       if (!jobs.length) return;
       stoppingBots.add(item.id);
       updateComposerAction();
@@ -1126,10 +1146,10 @@
     let detailHeaderKey = "", detailRoomKey = "", detailAvatarEditor = null;
     function closeDetailAvatar() {
       if (!detailAvatarEditor) return;
+      detailAvatarEditor.node.parentElement?.querySelector(".bt-avatar-trigger")?.setAttribute("aria-expanded", "false");
       detailAvatarEditor.dispose();
       detailAvatarEditor.node.remove();
       detailAvatarEditor = null;
-      $("detail-id").querySelector(".bt-avatar-trigger")?.setAttribute("aria-expanded", "false");
     }
     function toggleDetailAvatar(anchor, item) {
       if (detailAvatarEditor) {
@@ -1188,7 +1208,7 @@
       });
       return wrap;
     }
-    function select2(kind, id, lineId) {
+    function select2(kind, id, lineId, activityId = "") {
       if (!setupHint.hidden) pickers.close();
       setupHint.hidden = true;
       if (!window.driSide) newChat.close();
@@ -1202,15 +1222,16 @@
       renamingTarget = null;
       detailsPreview.reset();
       if (editing) closeSettings();
-      composerDrafts.set(selectionKey(selected2), { content: $("content").value, attachments: attachmentsDraft, references: referencesDraft, chatOnly });
-      selected2 = { kind, id };
-      localStorage.setItem("pi-bot.selection", JSON.stringify(selected2));
+      composerDrafts.set(selectionKey(selected2), { content: $("content").value, attachments: attachmentsDraft, references: referencesDraft, chatOnly, composerEdited });
+      selected2 = activityId ? { kind, id, activityId } : { kind, id };
+      localStorage.setItem("pi-bot.selection", JSON.stringify({kind,id}));
       chatKey = "";
       const saved = composerDrafts.get(selectionKey(selected2));
       $("content").value = saved?.content || "";
       attachmentsDraft = saved?.attachments || [];
       referencesDraft = saved?.references || [];
       chatOnly = saved?.chatOnly || false;
+      composerEdited = saved?.composerEdited || false;
       $("content").style.height = "28px";
       hideMentions();
       renderDraft();
@@ -1241,7 +1262,7 @@
       button4.type = "button";
       button4.dataset.id = item.id;
       button4.onclick = () => {
-        if (window.driSide && selected2?.id === item.id) return invoke("drifox.action", {button:"resume"});
+        if (window.driSide && selected2?.id === item.id) return invoke("drifox.action", {button:item.id === state.primaryId ? "main" : "resume"});
         select2(kind, item.id);
       };
       button4.oncontextmenu = (event) => {
@@ -1272,7 +1293,7 @@
       }) : [item.avatar, item.color, item.role]);
       if (row._faceKey !== faceKey) {
         row._faceKey = faceKey;
-        const face = kind === "room" ? cluster(item, 30) : avatar(item, 30, false, false);
+        const face = kind === "room" ? cluster(item, 30) : avatar(item, 30);
         if (kind === "bot" && item.role === "Administrator") {
           const badge = el("span", "", "bt-badge bt-badge-admin");
           badge.setAttribute("role", "img");
@@ -1299,7 +1320,7 @@
       const subtitle = row.querySelector(tile ? ".bt-chip" : ".bt-row-preview");
       const pending = state.waiting?.includes(item.id);
       row.toggleAttribute("data-review", !!pending);
-      const text = pending ? "待确认" : tile ? (workingJobs(state, {kind,id:item.id}).length ? "执行中" : "管理员")
+      const text = pending ? "待确认" : tile ? (workingJobs(state, {kind,id:item.id}).length ? "执行中" : item.id === state.primaryId ? "主对话" : "管理员")
         : preview(kind, item).replace(/\s+/g, " ").slice(0,100);
       if (subtitle.textContent !== text) subtitle.textContent = text;
       let dot = row.querySelector(".bt-unread");
@@ -1448,12 +1469,16 @@
         if (restructure || collapseChanged) listMotion.after(beforeList);
       }
       window.driSelected?.(selected2);
-      if (window.driSide) return;
+      if (window.driSide) {
+        stopAvatarMotion.sync(state);
+        return;
+      }
+      activity.update(item);
       window.driContext?.(item, state.waiting?.includes(item?.id) ? "等待确认" :
         workingJobs(state, selected2).length ? "正在处理" : "");
       const news = memoryNotice.latest(item ? [item.id] : []);
       memoryTarget = news?.id || null;
-      const titleLabel = news ? "记忆已更新，打开 " + item.name + " 的记忆" : "查看会话详情";
+      const titleLabel = activity.enabled() ? "活动、文件和自定义" : news ? "记忆已更新，打开 " + item.name + " 的记忆" : "查看会话详情";
       if ($("title").getAttribute("aria-label") !== titleLabel) $("title").setAttribute("aria-label", titleLabel);
       $("title").toggleAttribute("data-memory", Boolean(news));
       const nextTitle = JSON.stringify([news?.at, selected2, item?.name, item?.avatar, item?.color, item?.members?.map((id) => {
@@ -1464,7 +1489,7 @@
         titleKey = nextTitle;
         $("title").replaceChildren();
         if (item) {
-          $("title").append(selected2.kind === "room" ? cluster(item) : avatar(item, 24, busy(item.id)), el("span", item.name, "bt-pill-name"));
+          $("title").append(selected2.kind === "room" ? cluster(item) : avatar(item, 24, busy(item.id), true, {gaze:true}), el("span", item.name, "bt-pill-name"));
         } else $("title").textContent = "Bot";
         if (news) {
           const note = el("span", "", "pi-memory-notice");
@@ -1489,16 +1514,16 @@
       relayStrip.hidden = !(selected2?.kind === "room" && item?.pausedRelays?.length);
       relayCopy.textContent = relayStrip.hidden ? "" : "自动交接已暂停 · " + item.pausedRelays.length + " 项待继续";
       outbox.reconcile(state);
-      const lines = [...chatLines(selected2?.kind, item), ...outbox.lines(selected2)].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).map((line) => ({ ...line, text: readable(line.text), reaction: reactions.value(selected2, line) }));
+      const lines = [...chatLines(selected2?.kind, item), ...outbox.lines(selected2)].filter(activity.visible).sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).map((line) => ({ ...line, text: readable(line.text), reaction: reactions.value(selected2, line) }));
       const questions = chatQuestions(), views = chatViews(), asides = chatAsides();
       const emptyChat = !lines.length && !questions.length && !views.length && !asides.length;
       window.driStart(emptyChat, item);
       const nextChat = JSON.stringify([selected2, lines, item?.planning, questions, views, asides, state.bots.map((b) => [b.id, b.name, b.avatar, b.color])]);
       const nextShape = JSON.stringify([selected2, lines.map(({ reaction, ...l }) => l.progress ? { ...l, text: null, thinking: Boolean(l.thinking) } : l), item?.planning, questions, views, asides, state.bots.map((b) => [b.id, b.name, b.avatar, b.color])]);
-      const restoreSelection = nextChat !== chatKey && transcriptSelection === selected2?.kind + ":" + selected2?.id ? preserveTextSelection($("transcript")) : () => {
+      const restoreSelection = nextChat !== chatKey && transcriptSelection === selectionKey(selected2) ? preserveTextSelection($("transcript")) : () => {
       };
       if (nextChat !== chatKey && nextShape === streamShape) {
-        transcriptNavigation.beforeRender(selected2?.kind + ":" + selected2?.id, lines);
+        transcriptNavigation.beforeRender(selectionKey(selected2), lines);
         const rows = new Map([...$("transcript").querySelectorAll("[data-line-id]")].map((n) => [n.dataset.lineId, n]));
         for (const line of lines) {
           const wrap = rows.get(line.id), bubble = wrap?.querySelector(".bt-bubble,.bt-ububble");
@@ -1525,7 +1550,7 @@
         transcriptNavigation.afterRender();
       } else if (nextChat !== chatKey) {
         streamShape = nextShape;
-        const animationKey = selected2?.kind + ":" + selected2?.id, freshConversation = animationSelection !== animationKey;
+        const animationKey = selectionKey(selected2), freshConversation = animationSelection !== animationKey;
         if (freshConversation) {
           seenLines.clear();
           animationSelection = animationKey;
@@ -1533,7 +1558,7 @@
         const active2 = shadow.activeElement, focus = active2?.closest?.("[data-question-id],[data-view-id]"), focusState = focus && active2.matches("textarea,input") ? { id: focus.dataset.questionId, viewId: focus.dataset.viewId, name: active2.name, action: active2.dataset.viewAction, value: active2.value, start: active2.selectionStart, end: active2.selectionEnd } : null;
         const scroller = $("chat");
         chatKey = nextChat;
-        const selection = selected2?.kind + ":" + selected2?.id;
+        const selection = selectionKey(selected2);
         transcriptNavigation.beforeRender(selection, lines);
         if (transcriptSelection === selection) {
           for (const node of $("transcript").querySelectorAll("details[data-key]")) {
@@ -1552,8 +1577,12 @@
         });
         if (emptyChat) {
           const empty = el("div", "", "empty-state");
+          if (activity.enabled()) {
+            empty.append(el("h1", "今天想做什么？"), el("p", "直接告诉我，进展和结果都会发到这里。"));
+          } else {
           empty.append(item?.members ? cluster(item, 40) : avatar(item, 44), el("h1", item?.name || "Bot"));
           empty.append(el("p", item?.roleLabel || (item?.members ? "发送消息，或用 @ 指定成员" : "在下方输入消息开始对话")));
+          }
           rows.append(empty);
         }
         if (lines.length) rows.time(el("div", new Date(lines[0].at).toLocaleString("zh-CN", {year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false}), "bt-time-sep"));
@@ -1577,6 +1606,7 @@
           if (line.who === "User") {
             const wrap2 = el("div", "", "bt-urow"), bubble2 = el("div", "", "bt-ububble");
             wrap2.dataset.lineId = line.id;
+            wrap2.toggleAttribute("data-activity-message", Boolean(line.activityId));
             if (!freshConversation && !seenLines.has(line.jobId || line.id)) wrap2.dataset.btEnter = "new";
             if (line.noTools || line.switchedToChat) bubble2.append(el("small", line.switchedToChat ? "中途转为仅对话" : "仅对话", "dri-chat-stamp"));
             appendAttachments(bubble2, line);
@@ -1626,17 +1656,24 @@
           }
           const wrap = el("div", "", "bt-group-msg"), author = bot(line.botId) || state.bots.find((b) => b.name === line.who);
           wrap.dataset.lineId = line.id;
+          wrap.toggleAttribute("data-activity-message", Boolean(line.activityId));
           if (!freshConversation && !seenLines.has(line.jobId || line.id)) wrap.dataset.btEnter = "new";
           const nameLine = el("div", "", "bt-group-name");
           nameLine.style.color = inkTextOf(author);
           nameLine.append(messageAvatar(author || (selected2?.kind === "bot" ? item : null)),
             line.who + (line.kind === "summary" ? " · 汇总" : line.coordinator ? " · 管理员" : ""));
           wrap.append(nameLine);
+          if (activity.enabled()) for (const update of line.updates || []) {
+            const step = el("div", "", "dri-progress-text");
+            window.driMarkdown(step, markdown(update.text, mentionMarkup, href =>
+              call("team.file.open", {kind:"bot",id:item.id,lineId:line.id,href})));
+            wrap.append(step);
+          }
           const msg = el("div", "", "bt-msg-line");
           const bubble = el("div", "", "bt-bubble");
           bubble.append(foldMessage(line.text, () => markdown(line.text, mentionMarkup, (href2) => call("team.file.open", { kind: selected2.kind, id: selected2.id, lineId: line.id, href: href2 }).catch(() => {
           })), true, selected2?.kind === "bot" && line.who === item.name ? 2e4 : 1500));
-          const assigned = assignmentMarkup(line);
+          const assigned = line.activityId && activity.enabled() && !activity.focused() ? null : assignmentMarkup(line);
           if (assigned) bubble.append(assigned);
           msg.append(bubble);
           if (!line.progress) msg.append(messageActions(line.text, line));
@@ -1654,6 +1691,7 @@
           }
           if (line.reaction) bubble.append(reactionPill(line));
           if (line.status && !isWorkingStatus(line.status)) wrap.append(el("div", statuses[line.status] || line.status, "message-status" + (["error", "not_started", "needs_review"].includes(line.status) ? " message-error" : "")));
+          activity.decorate(line, wrap);
           rows.add(line, wrap);
         }
         rows.finish();
@@ -1956,7 +1994,7 @@
         anchor._avatarKey = key;
         const trigger = avatarTrigger(draft, () => {
           anchor.querySelector(".bt-avedit") ? closeAvatarEditor() : openAvatarEditor();
-        }, 64, false);
+        }, 64);
         trigger.querySelector(".bt-avatar-trigger").setAttribute("aria-expanded", String(Boolean(anchor.querySelector(".bt-avedit"))));
         if (old) old.replaceWith(trigger);
         else anchor.prepend(trigger);
@@ -2476,7 +2514,7 @@
         idBox.replaceChildren();
         if (selected2.kind === "room") idBox.append(cluster(item, 64));
         else {
-          const fresh = avatarTrigger(item, () => toggleDetailAvatar(savedAnchor || fresh, item), 80, false);
+          const fresh = avatarTrigger(item, () => toggleDetailAvatar(savedAnchor || fresh, item), 80);
           fresh.dataset.detailAvatar = item.id;
           if (savedAnchor) {
             savedAnchor.querySelector(".bt-avatar-trigger").replaceWith(fresh.querySelector(".bt-avatar-trigger"));
@@ -2910,6 +2948,7 @@
       drawer.set(false);
     }
     $("title").onclick = () => {
+      if (activity.enabled()) return activity.toggle();
       if (memoryTarget && current()) {
         features.memory(current(), { group: selected2?.kind === "room" }).catch((error) => notice(error.message));
         return;
@@ -3255,6 +3294,7 @@
       field5.focus();
     }
     $("content").oninput = () => {
+      composerEdited = true;
       const field5 = $("content");
       updateComposerAction();
       field5.style.height = "28px";
@@ -3358,7 +3398,7 @@
       if (!selected2 || !current() || composing || !$("content").value.trim() && !attachmentsDraft.length) return;
       const target2 = { ...selected2 }, content = $("content").value.trim() ? $("content").value : "请查看附件。", attachments = attachmentsDraft, references = referencesDraft;
       const aside = /^\/(?:btw|side)(?:\s|$)/i.test(content);
-      const question = aside ? null : chatQuestions().find((q) => q.status === "pending");
+      const question = aside ? null : pendingQuestion(content);
       if (question && !attachments.length && !references.length) {
         answerSending = true;
         try {
@@ -3382,12 +3422,33 @@
       const input = $("content").value, files = attachments.slice(), refs = references.slice(), noTools = chatOnly;
       answerSending = true;
       try {
-        const missing = await call("drifox.modelSetup", { id: target2.id, aside, content });
+        const suggestSchedule = activity?.enabled() && !aside && !noTools && !files.length && !refs.length;
+        const activityId = target2.activityId || "";
+        const missing = await call("drifox.modelSetup", { id: target2.id, aside, content, suggestSchedule, activityId });
         const unchanged = (now, before) => now.length === before.length && now.every((item, i) => item === before[i]);
-        if (closed || selectionKey(selected2) !== selectionKey(target2) || $("content").value !== input || chatOnly !== noTools ||
-            !unchanged(attachmentsDraft, files) || !unchanged(referencesDraft, refs) ||
-            composing || attachmentComposer.busy || conversationWorking()) return;
-        if (missing) {
+        const stale = () => closed || selectionKey(selected2) !== selectionKey(target2) || $("content").value !== input ||
+          chatOnly !== noTools || !unchanged(attachmentsDraft, files) || !unchanged(referencesDraft, refs) ||
+          composing || attachmentComposer.busy || conversationWorking();
+        if (stale()) return;
+        if (missing?.schedule) {
+          const action = await activity.previewSchedule(missing.schedule);
+          if (stale() || action === "cancel") return;
+          if (action === "create") {
+            await call("drifox.confirmSchedule", {token:missing.schedule.token, activityId});
+            if (stale()) return;
+            $("content").value = "";
+            $("content").style.height = "28px";
+            composerEdited = false;
+            setupHint.hidden = true;
+            renderDraft();
+            await refresh();
+            if (selectionKey(selected2) === selectionKey(target2)) {
+              transcriptNavigation.latest();
+              $("content").focus();
+            }
+            return;
+          }
+        } else if (missing) {
           showModelSetup(missing);
           return;
         }
@@ -3401,6 +3462,7 @@
       $("content").style.height = "28px";
       attachmentsDraft = [];
       referencesDraft = [];
+      composerEdited = false;
       if (!aside) chatOnly = false;
       hideMentions();
       renderDraft();
@@ -3413,6 +3475,15 @@
     }), quote: () => textQuote.quote(), focus: () => $("content").focus(), send: () => $("send").requestSubmit(), move: delta => invoke("drifox.action", {button:"navigate",delta}),
     index: index => invoke("drifox.action", {button:"navigate",index}) } });
     window.connectDriFox({ app, shadow, icon, openRowMenu, sidebarSections, closeSettings, markdown, mentionMarkup, readable, transcriptNavigation, select: select2, refresh, render, invoke, contextAction, notice, getState: () => state, getSelection: () => selected2, ready: () => !booting && !closed, features, chatSearch, newChat, drawer });
+    if (!window.driSide) {
+      activity = window.createBotActivity({
+        app, $, el, icon, avatar, invoke, refresh, notice, getSelection: () => selected2, getState: () => state,
+        select: select2, edit: editBot, memory: b => features.memory(b), schedules: b => features.schedules(void 0, b.id),
+        modelPicker: pickers.chooseModel, settings: () => features.settings("general"), recover: id => features.recovery(id),
+        find: () => chatSearch.find(), closeDetails, toggleDetailAvatar, closeDetailAvatar, avatarTrigger,
+        savePreferences: patch => preferenceSaver.choose(patch)
+      });
+    }
     bootstrap();
     let lastRefresh = Date.now();
     const timer = setInterval(() => {
@@ -3424,6 +3495,7 @@
     }, 500);
     const dispose = () => {
       sidebarSections.dispose();
+      activity?.dispose();
       workingStatus.dispose();
       messageAttachments.dispose();
       closeDetailAvatar();

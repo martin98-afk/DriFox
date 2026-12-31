@@ -22,7 +22,7 @@ def lines(target):
     return target["log" if "members" in target else "chat"]
 
 
-def line(who, text, **fields):
+def line(who, text, **fields) -> dict:
     return dict(id=uid(), who=who, text=text, at=now(), **fields)
 
 
@@ -182,7 +182,9 @@ def normalize(data):
         if card.get("status") == "answering":
             card["status"] = "cancelled"
     for job in data["jobs"]:
-        if job.get("status") == "running":
+        if job.get("status") in ("running", "queued"):
+            if job["status"] == "queued":
+                job.update(unstarted=True, error="已退出，未自动重发")
             job.update(status="interrupted", endedAt=now())
     return data
 

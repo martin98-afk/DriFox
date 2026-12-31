@@ -1,11 +1,8 @@
 """验证工作台图表页通过原生 Servo 进程加载、绘制、调整视口和回传 PNG。"""
 
 import base64
-import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
 
 from PyQt5 import sip
 from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QPointF, Qt
@@ -596,17 +593,7 @@ def test_running_tool_elapsed_updates_in_place_and_leaves_result_alone(qtbot):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
-def test_expanded_flowcharts_preserve_labels_colors_and_aspect(qtbot, tmp_path):
-    chrome = shutil.which("chromium") or shutil.which("google-chrome")
-    if not chrome:
-        candidates = [
-            Path(os.environ.get("ProgramFiles", "")) / "Google/Chrome/Application/chrome.exe",
-            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-        ]
-        chrome = next((str(p) for p in candidates if p.is_file()), None)
-    if not chrome:
-        pytest.skip("需要 headless Chromium 生成已完成布局的原始聊天图表")
-
+def test_expanded_flowcharts_preserve_labels_colors_and_aspect(qtbot, tmp_path, chromium_dom):
     mermaid = (Path(__file__).resolve().parents[2] / "plugins/qt_frontend/resources/web/vendor/mermaid.min.js").as_uri()
     page = tmp_path / "chat.html"
     write_text_keep_eol(
@@ -624,23 +611,8 @@ mermaid.render('flow', 'flowchart TD\\n A[提问] -->|检查| B{{内容有结构
 }});
 </script>""",
     )
-    output = subprocess.run(
-        [
-            chrome,
-            "--headless",
-            "--disable-gpu",
-            "--disable-extensions",
-            "--no-first-run",
-            "--user-data-dir=" + str(tmp_path / "profile"),
-            "--virtual-time-budget=7000",
-            "--dump-dom",
-            page.as_uri(),
-        ],
-        capture_output=True,
-        timeout=30,
-        check=True,
-    )
-    match = re.search(rb'<pre id="result">([A-Za-z0-9+/=]+) ([A-Za-z0-9+/=]+)</pre>', output.stdout)
+    output = chromium_dom(page, virtual_ms=7000)
+    match = re.search(rb'<pre id="result">([A-Za-z0-9+/=]+) ([A-Za-z0-9+/=]+)</pre>', output)
     assert match, "未生成两个放大预览载荷"
     card = ChartViewerCard()
     qtbot.addWidget(card)
@@ -1264,7 +1236,8 @@ def test_echarts_chart_drag_pans_datazoom_and_double_click_resets(qtbot, qapp):
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_animated_chart_scroll_keeps_heading_pixels_at_document_position(qtbot, monkeypatch):
-    from PIL import Image
+    from struct import iter_unpack
+
     from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
     from plugins.qt_frontend.widgets.message_card import MessageCard
@@ -1315,10 +1288,11 @@ def test_animated_chart_scroll_keeps_heading_pixels_at_document_position(qtbot, 
             x = round((geometry[0][0] + 2) * dpr)
             stripe = image.copy(x, 0, 1, image.height()).convertToFormat(QImage.Format_RGBA8888)
             raw = stripe.constBits().asstring(stripe.sizeInBytes())
-            column = Image.frombytes("RGBA", (1, stripe.height()), raw).convert("RGB")
+            # 每行只有一个 RGBA8888 像素，逐行取 RGB，三个图注共用同一列。
+            pixels = tuple(iter_unpack("BBBx", raw))
             for index, color in enumerate(colors):
                 top, height = geometry[index][1:]
-                for row, pixel in enumerate(column.getdata()):
+                for row, pixel in enumerate(pixels):
                     if pixel == color:
                         y = view._image_y + row / dpr
                         observations.add((view._image_y, index))

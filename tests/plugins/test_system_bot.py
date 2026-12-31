@@ -503,7 +503,8 @@ def test_schedule_and_template(bot, qtbot, monkeypatch):
     )
 
 
-def test_openai_sse(bot, qtbot, monkeypatch, tmp_path):
+@pytest.mark.parametrize("main_entry", [False, True])
+def test_openai_sse(bot, qtbot, monkeypatch, tmp_path, main_entry):
     from plugins.model_backend.registries.serializer_registry import SerializerRegistry
     from plugins.model_backend.registries.transport_registry import TransportRegistry
 
@@ -546,8 +547,12 @@ def test_openai_sse(bot, qtbot, monkeypatch, tmp_path):
             c = bot.controller()
             c.current["workDir"] = str(tmp_path)
             (tmp_path / "sse-check.txt").write_bytes(b"ok")
-            c.start(c.current, "开始")
             key = c.current["id"]
+            if main_entry:
+                c.api.invoke("team.private.send", dict(botId=key, content="开始"))
+                assert c.data["jobs"][-1]["autoTeam"] and len(c.data["bots"]) == 1
+            else:
+                c.start(c.current, "开始")
             qtbot.waitUntil(lambda: bool(c.pending.get(key)) or not c.active, timeout=8000)
             assert c.pending.get(key), c.current["chat"][-1]["text"]
             assert "openai_chat" in transports.transports()

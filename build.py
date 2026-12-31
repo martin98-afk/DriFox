@@ -152,6 +152,9 @@ _hidden_imports = [
     # 文件树以插件源码交付。Qt 原生框架不会自动带入视频输出的 Python 绑定。
     "PyQt5.QtMultimedia",
     "PyQt5.QtMultimediaWidgets",
+    # 内置 Bot 的语音对话按需使用系统朗读和内存 WAV。
+    "PyQt5.QtTextToSpeech",
+    "wave",
     *(["winpty", "winsound"] if platform.system() == "Windows" else ["pty", "termios"]),
     # 远程对话在独立设置页按需生成配对二维码。
     "segno",

@@ -79,3 +79,27 @@ def test_generic_file_does_not_replace_selected_draft(draft, tmp_path):
     assert _input_attach(draft)([str(path)]) == [str(path)]
     assert editor.toPlainText().startswith("已有草稿")
     assert editor.inline_file_paths() == [str(path)]
+    assert draft.saved == [[str(path)]]
+
+
+def test_external_batch_saves_once_after_the_same_name_mentions_are_in_place(draft, tmp_path):
+    editor = draft.input_area
+    files = [tmp_path / directory / "记录.txt" for directory in ("一", "二", "三")]
+    for path in files:
+        path.parent.mkdir()
+        path.touch()
+    first, second, third = map(str, files)
+    editor.moveCursor(QTextCursor.End)
+    attach = _input_attach(draft)
+    assert attach([first]) == [first]
+    editor.moveCursor(QTextCursor.Start)
+    draft.saved.clear()
+
+    def save():
+        draft.saved.append(editor.inline_file_paths())
+
+    draft._sync_input_draft_attachments = save
+    assert attach([second, third, second, first]) == [second, third]
+    assert draft.saved == [[second, third, first]]
+    assert attach([third, second]) == []
+    assert len(draft.saved) == 1

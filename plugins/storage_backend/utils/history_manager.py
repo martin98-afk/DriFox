@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime
 from functools import cached_property
 from pathlib import Path
@@ -40,7 +41,7 @@ from ..store.archive_codec import (
 from ..store.session_repository import SessionWriteConflict, extract_last_user_ts
 from ..dependencies import contracts
 SessionBranchSaveCapability = contracts.SessionBranchSaveCapability
-SessionBulkGetCapability = contracts.SessionBulkGetCapability
+SessionBulkFullReadCapability = contracts.SessionBulkFullReadCapability
 SessionChangeCapability = contracts.SessionChangeCapability
 SessionFullReadCapability = contracts.SessionFullReadCapability
 SessionHeaderCapability = contracts.SessionHeaderCapability
@@ -736,12 +737,48 @@ class HistoryManager:
             state = self.__dict__.setdefault("_write_state", (threading.Lock(), {}, threading.local()))
         return state
 
+    @contextmanager
+    def stage_snapshot(self, sid):
+        """先登记复制顺序，快照完整入队时才替换旧票据。复制期间不占历史锁。"""
+        lock, tickets, _ = self._snapshot_state()
+        ticket = object()
+        with lock:
+            building = self.__dict__.setdefault("_building_snapshots", {})
+            candidates = building.setdefault(sid, [])
+            candidates.append(ticket)
+
+        def activate():
+            with lock:
+                if ticket not in candidates:
+                    return None
+                # 后发先至时，较早的复制即使随后成功，也不能挤掉这份快照。
+                del candidates[: candidates.index(ticket) + 1]
+                tickets[sid] = ticket
+                return ticket
+
+        try:
+            yield activate
+        finally:
+            with lock:
+                if ticket in candidates:
+                    candidates.remove(ticket)
+                if not candidates and building.get(sid) is candidates:
+                    del building[sid]
+
     def reserve_snapshot(self, sid):
         ticket = object()
         lock, tickets, _ = self._snapshot_state()
         with lock:
+            self.__dict__.get("_building_snapshots", {}).pop(sid, []).clear()
             tickets[sid] = ticket
         return ticket
+
+    def discard_snapshot(self, sid, ticket):
+        """提交入口异常时仅释放自己尚未领取的票据，保留其间新到的写入。"""
+        lock, tickets, _ = self._snapshot_state()
+        with lock:
+            if tickets.get(sid) is ticket:
+                tickets.pop(sid, None)
 
     def _invalidate_snapshot(self, sid):
         # 保存线程已领取自己的票据，不能作废写盘期间新到的下一份快照。
@@ -749,6 +786,7 @@ class HistoryManager:
         if getattr(committing, "sid", None) == sid:
             return
         with lock:
+            self.__dict__.get("_building_snapshots", {}).pop(sid, []).clear()
             tickets.pop(sid, None)
 
     def commit_snapshot(self, sid, ticket, write):
@@ -756,14 +794,15 @@ class HistoryManager:
         lock, tickets, committing = self._snapshot_state()
         with self._history_lock:
             with lock:
-                if tickets.get(sid) is not ticket:
+                if ticket is None or tickets.get(sid) is not ticket:
                     return False
                 del tickets[sid]
+            previous = getattr(committing, "sid", None)
             committing.sid = sid
             try:
                 write()
             finally:
-                del committing.sid
+                committing.sid = previous
             return True
 
     def save_from_frontend(self, name, args, kwargs):
@@ -2558,10 +2597,9 @@ class HistoryManager:
         if not self.archive_dir.exists():
             return archived_files
 
+        # 排序复用循环中取得的 mtime，避免再次访问每个文件。
+        staged: List[Tuple[float, Dict]] = []
         try:
-            # (mtime, item) 局部收集：排序复用循环里已 stat 的 mtime，
-            # 免去排序阶段对每条再 getmtime 一次（N 次 stat → 0 次重复 stat）。
-            staged: List[Tuple[float, Dict]] = []
             for json_file in archive_paths(self.archive_dir):
                 fp_str = str(json_file)
                 try:
@@ -2626,8 +2664,9 @@ class HistoryManager:
                 session_id = session.get("session_id")
                 if session_id:
                     full_session = self.get_session_by_session_id(session_id)
-                    if full_session:
-                        session = full_session
+                    if full_session is None:
+                        return None
+                    session = full_session
             fallback_ts = (
                 session.get("last_time") or session.get("saved_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             )
@@ -2800,14 +2839,16 @@ class HistoryManager:
         record = self.peek_session_record(session_id)
         if record is not None and record.get("messages"):
             return record
+        # 轻量索引仍可通过 peek_session_record 读取。打开会话时，读不到正文不能返回空历史。
+        fallback = None if record and (record.get("_messages_released") or record.get("message_count")) else record
         store = self._session_store
         if not store or not store.is_initialized:
-            return record
+            return fallback
         complete = isinstance(store, SessionFullReadCapability)
         get_record = store.get_full_session if complete else (getattr(store, "get_session", None) or store.get)
         full = get_record(session_id)
         if not full:
-            return record
+            return fallback
         if record is None:
             if complete:
                 return full
@@ -2835,6 +2876,7 @@ class HistoryManager:
         changed = target.get("message_count", 0) != count or (messages and not target.get("preview"))
         target["messages"] = messages
         target["message_count"] = count
+        target.pop("_messages_released", None)
         if cache_messages and changed:
             self._mark_cache_dirty()
         # 轻量索引的压缩状态和摘要缓存都是空占位，真正打开时跟随完整记录。
@@ -3043,53 +3085,39 @@ class HistoryManager:
         return results
 
     def get_sessions_messages_bulk(self, session_ids: List[str]) -> Dict[str, List[Dict]]:
-        """[I8] 批量取多会话全量消息（团队恢复循环读批量化）。
-
-        引擎实现 SessionBulkGetCapability（get_by_ids）时：主 blob 1~2 次
-        IN 查询取回全部成员会话（原 N 次 SELECT * 全 blob 读），extras 仍按
-        会话 load_msg_extras 小查询补合并（行数少、走 idx_msg_extras_session，
-        非瓶颈）。引擎不支持或批量失败时回退逐会话 get_session_messages
-        （与原循环单读语义一致，第三方引擎零波及）。
-
-        Returns:
-            {session_id: 全量消息列表}；查不到/失败的 sid 不出现在结果中。
-        """
-        ids = [sid for sid in (session_ids or []) if sid]
-        if not ids:
-            return {}
-        store = self._session_store
-        if not (self._use_sqlite and store and store.is_initialized):
-            return {}
-        bulk: Dict[str, Dict] = {}
-        try:
-            if isinstance(store, SessionBulkGetCapability):
-                bulk = store.get_by_ids(ids) or {}
-        except Exception as e:
-            logger.warning(f"[HistoryManager] 批量取会话失败，回退逐会话读取: {e}")
-            bulk = {}
-        if not bulk:
-            # 能力缺失或批量失败：回退逐会话单读（原语义）
-            out: Dict[str, List[Dict]] = {}
-            for sid in ids:
-                msgs = self.get_session_messages(sid)
-                if msgs:
-                    out[sid] = msgs
-            return out
+        """按会话读取同一版本的正文和扩展字段。缺失或读失败的会话不返回。"""
         out = {}
-        for sid in ids:
-            sess = bulk.get(sid)
-            if not sess:
-                continue
-            messages = sess.get("messages", []) or []
-            try:
-                extras = store.load_msg_extras(sid)
-                if extras:
-                    from ..store.session_repository import merge_extras_into
+        ids = []
+        for sid in dict.fromkeys(sid for sid in (session_ids or []) if sid):
+            # 与单读相同，待重试的完整保存优先。流式会话的进度在库内，peek 会返回 None。
+            cached = self.peek_session_messages(sid)
+            if cached is None:
+                ids.append(sid)
+            else:
+                try:
+                    out[sid] = copy.deepcopy(cached)
+                except Exception as exc:
+                    logger.warning(f"[HistoryManager] 复制会话失败 {sid[:8]}: {exc}")
 
-                    merge_extras_into(messages, extras)
-            except Exception as e:  # noqa: BLE001 — 单会话 extras 失败降级轻量，不拖垮整批
-                logger.warning(f"[HistoryManager] 批量 extras 合并失败 {sid[:8]}: {e}")
-            out[sid] = messages
+        store = self._session_store
+        if not ids or not (self._use_sqlite and store and store.is_initialized):
+            return out
+        if isinstance(store, SessionBulkFullReadCapability):
+            try:
+                if complete := store.get_full_messages_by_ids(ids):
+                    out.update(complete)
+                    return out
+            except Exception as exc:
+                logger.warning(f"[HistoryManager] 批量取会话失败，回退逐会话读取: {exc}")
+
+        # 旧插件的 get_by_ids 可能仅含轻量消息。分两次按索引回填会拼接不同版本。
+        for sid in ids:
+            try:
+                messages = self.get_session_messages(sid)
+                if messages is not None:
+                    out[sid] = messages
+            except Exception as exc:
+                logger.warning(f"[HistoryManager] 读取完整会话失败 {sid[:8]}: {exc}")
         return out
 
     def get_team_sessions_by_run_id(self, run_id: str) -> List[Dict]:
@@ -4088,14 +4116,15 @@ class HistoryManager:
 
 
     def get_total_storage_size(self) -> int:
-        """获取总存储大小"""
-        if self._use_sqlite and self._session_store:
-            # 估算 SQLite 数据库大小
-            from ..dependencies import base_paths
-
-            db_path = base_paths.get_app_data_dir() / "sessions.db"
-            if db_path.exists():
-                return db_path.stat().st_size
+        """返回当前会话数据库主文件的字节数。内存模式或文件不可用时为零。"""
+        if not self._use_sqlite or self._session_store is None:
+            return 0
+        filename = getattr(self._session_store, "_db_path", None)
+        try:
+            db_path = Path(filename) if filename else base_paths.get_app_data_dir() / "sessions.db"
+            return db_path.stat().st_size
+        except OSError:
+            return 0
 
 
     # ============================================================

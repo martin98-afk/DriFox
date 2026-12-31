@@ -12,7 +12,7 @@ from threading import Event
 
 from drifox_zero.sdk import use
 
-from . import hosttools, model
+from . import activity, hosttools, model
 from .presets import fixed_steps
 from .store import line, now, uid
 from .teamwork import PLAN, SUMMARY, execute_steps, plan_from
@@ -175,10 +175,14 @@ class Turn:
                 if self.job.get("materialReview") and len(self.blocks[current["id"]]) != len(files):
                     raise ValueError("评审附件无法完整读取，请改用不超过 1 MB 的 UTF-8 文本或受支持的图片。")
             elif not self.job.get("scheduleId") and (self.job.get("userId") or "question" in self.job):
-                # 追问和侧问沿用上一条用户消息的附件。定时执行、技能复盘不重发旧文件。
+                # 主活动的上下文已按活动隔离，可在多轮追问中继续使用最近一次材料。
+                # 其他会话只沿用上一条用户消息。定时执行、技能复盘不重发旧文件。
                 earlier = reversed(self.history)
                 next(earlier)
-                previous = next((row for row in earlier if row.get("who") == "User"), None)
+                topic = self.job.get("activityId")
+                previous = next(
+                    (row for row in earlier if row.get("who") == "User" and (not topic or row.get("attachments"))), None
+                )
                 if previous and previous.get("attachments"):
                     for file in previous["attachments"]:
                         try:
@@ -243,7 +247,7 @@ class Turn:
         )
         folder = (self.room or {}).get("workDir") or bot.get("workDir")
         session = f"bot-{self.target['id']}-{bot['id']}"
-        if self.aside:
+        if self.aside or self.job.get("activityId"):
             session += "-" + self.job["id"]
         tools = []
         host = {}
@@ -262,8 +266,11 @@ class Turn:
         system += tool_context(tools, host, workspace)
         if not self.aside:
             system += "\n长期记忆由用户在界面确认保存。你可以遵循偏好，不要声称已将其写入长期记忆。"
+        automatic = bool(self.job.get("activityId") and not self.aside)
+        if automatic and bot["id"] == self.target["id"]:
+            system += "\n" + activity.ASSISTANT
         if kind == "plan":
-            system += "\n" + PLAN + task
+            system += "\n" + (activity.AUTO_PLAN if automatic else PLAN) + task
         elif kind == "summary":
             system += "\n" + SUMMARY
         elif not self.aside and tools:
@@ -273,6 +280,10 @@ class Turn:
             )
         history = messages_for(history, bot, system, self.blocks)
         row = line(bot["name"], "", botId=bot["id"], model=config["模型名称"], kind=kind, aside=self.aside)
+        if automatic:
+            row["fileBase"] = str(workspace)
+            if bot.get("temporary"):
+                row["temporary"] = True
         rid = row["id"]
         self.send("begin", row)
         began = time.monotonic()
@@ -315,12 +326,23 @@ class Turn:
             started = time.monotonic()
             plan = _PlanReply() if kind == "plan" else None
             first = True
+            natural = None if automatic and plan is not None else False
+            prefix = ""
 
             def text(delta):
-                nonlocal first
+                nonlocal first, natural, prefix
                 self.token.check()
-                if plan is None:
+                # 首个非空字符只判断一次。reply 往往在许多分片后才到达。
+                if natural is None:
+                    prefix += delta
+                    start = prefix.lstrip()
+                    if not start:
+                        return
+                    natural = not start.startswith("{")
+                    delta, prefix = prefix, ""
+                if plan is None or natural:
                     self.send("delta", rid, delta)
+                    first = False
                 elif shown := plan.feed(delta):
                     # 工具回合后的新计划替换旧前缀，其余分片沿用聊天的增量合并。
                     self.send("replace" if first else "delta", rid, shown)
@@ -350,11 +372,13 @@ class Turn:
                     },
                 ),
             )
+            if automatic and response["calls"] and natural and raw.strip():
+                self.send("update", rid, raw.strip())
             answer = raw if kind == "plan" else answer + raw
             if not response["calls"]:
                 if not raw.strip():
                     raise ValueError(f"{bot['name']} 没有返回正文")
-                if closing and kind == "plan":
+                if closing and kind == "plan" and (not automatic or activity.metadata(raw)):
                     reply, _ = plan_from(answer, [])
                     answer = json.dumps(dict(reply=reply, assignments=[]), ensure_ascii=False)
             elif not tools:
@@ -399,6 +423,11 @@ class Turn:
                 status="cancelled" if cancelled else "failed" if failed else "completed",
                 detail=str(output) if failed else f"返回 {len(output):,} 个字符",
             )
+            filename = args.get("path") or args.get("file_path")
+            if not failed and name in {"write", "edit", "multi_edit", "create_file"} and filename:
+                # 只索引实际成功的写入，保留执行时的目录，后续切换项目不会改变文件目标。
+                path = Path(workspace) / Path(str(filename)).expanduser()
+                record["file"] = str(path)
             if not failed and ingested and isinstance(preview := ingested[0].get("content"), str):
                 record["preview"] = preview
             self.send("tool_end", rid, dict(record, callId=cid))
@@ -454,7 +483,18 @@ class Turn:
         elif workers and lead.get("agentMode", "planner") == "planner":
             roster = [dict(id=b["id"], name=b["name"], role=b.get("roleLabel", "")) for b in workers]
             raw, plan_id = self.complete(lead, history, json.dumps(roster, ensure_ascii=False), "plan")
+            metadata = activity.metadata(raw) if self.job.get("activityId") else None
+            if self.job.get("activityId") and metadata is None:
+                self.send("replace", plan_id, raw)
+                return
             reply, steps = plan_from(raw, workers)
+            if metadata:
+                title = metadata.get("title")
+                self.send(
+                    "activity",
+                    title.strip()[:60] if isinstance(title, str) else "",
+                    not steps and metadata.get("needsInput") is True,
+                )
             reply = reply or ("已分派给 " + "、".join(s["name"] for s in steps) if steps else "请补充任务细节。")
             self.send("replace", plan_id, reply)
             if not steps:

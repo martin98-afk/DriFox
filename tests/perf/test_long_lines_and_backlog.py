@@ -35,12 +35,15 @@ def test_long_lines_and_backlog():
     assert normalize_artifact_items(items)[0]["meta"] == {str(i): i for i in range(8)}
     measure("metadata", lambda: normalize_artifact_items(items))
 
-    store = SimpleNamespace(append_stream_part=lambda *args: True)
-    manager = SimpleNamespace(_failed_records={}, _failed_parts={}, _session_store=store)
+    # 使用真实的版本状态初始化，保留内存存储替身以排除磁盘耗时。
+    manager = HistoryManager.__new__(HistoryManager)
+    manager._session_store = SimpleNamespace(append_stream_part=lambda *args: True)
+    manager._failed_records = {}
+    manager._failed_parts = {}
 
     def retry():
         manager._failed_parts["s"] = [("content", "x", "", "")] * 30000
-        assert HistoryManager._commit_pending(manager, "s")
+        assert manager._commit_pending("s", schedule_retry=False)
         assert not manager._failed_parts
 
     measure("retry", retry)

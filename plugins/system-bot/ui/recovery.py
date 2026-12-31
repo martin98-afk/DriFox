@@ -21,6 +21,8 @@ def segment(target, job):
     start = next((i for i, row in enumerate(log) if row["id"] == job.get("userId") and row["who"] == "User"), None)
     if start is None:
         raise ValueError("已找不到原始消息，不能自动恢复。")
+    if job.get("activityId"):
+        return start, log[start], [r for r in log[start + 1 :] if r.get("runId") == job["id"]]
     end = next((i for i in range(start + 1, len(log)) if log[i]["who"] == "User"), len(log))
     return start, log[start], log[start + 1 : end]
 
@@ -95,11 +97,15 @@ def resume_plan(target, rows, members, job):
         raise ValueError("找不到原分工，无法续做。")
     results = {}
     in_task = False
+    runs = set()
     for row in lines(target)[source:]:
         if row["who"] == "User":
             in_task = row["id"] == root or row.get("recoveryRootId") == root
-        elif in_task and row.get("kind") == "reply" and "durationMs" in row:
-            results[row["id"]] = row
+            if in_task and row.get("runId"):
+                runs.add(row["runId"])
+        elif row.get("kind") == "reply" and "durationMs" in row:
+            if row.get("runId") in runs if job.get("activityId") else in_task:
+                results[row["id"]] = row
     graph, outputs, steps = {}, {}, []
     if direct:
         if len(set(direct)) != len(direct) or any(key not in ids for key in direct):
