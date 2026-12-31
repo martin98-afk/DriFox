@@ -841,6 +841,12 @@ class AnthropicMessagesTransport:
                     continue
                 headers[str(key).lower()] = value
 
+        control = current_request()
+        if turn := getattr(control, "transport_session", None):
+            body["messages"] = turn.prepare_images(body["messages"], control)
+            if turn.files and turn.files.used:
+                beta = "files-api-2025-04-14"
+                headers["anthropic-beta"] = ",".join(filter(None, (headers.get("anthropic-beta"), beta)))
         owned = None if isinstance(client, httpx.Client) else build_model_http_client()
         try:
             resp = _post_messages(owned if owned is not None else client, url, headers, body, request_observer)

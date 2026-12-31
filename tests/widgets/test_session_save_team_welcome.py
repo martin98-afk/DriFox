@@ -120,10 +120,11 @@ class TestWelcomeCardTeamFilter:
 class TestLoadSessionFromRecord:
     def test_history_switch_does_not_finalize_source_session(self):
         """历史面板切换只保存旧会话，流式任务留在后台。"""
-        method = method_node("_load_session_from_record")
-        for call in ("self.backend.finalize_stop(", "self.backend.stop_streaming(", "self._on_stop_clicked("):
-            assert not _source_contains(method, call)
-        src = ast.unparse(method)
+        for name in ("_load_session_from_record", "_apply_loaded_history"):
+            method = method_node(name)
+            for call in ("self.backend.finalize_stop(", "self.backend.stop_streaming(", "self._on_stop_clicked("):
+                assert not _source_contains(method, call)
+        src = ast.unparse(method_node("_apply_loaded_history"))
         assert 0 <= src.find("self._auto_save_current_session(") < src.find("self._session_switched = True")
 
 

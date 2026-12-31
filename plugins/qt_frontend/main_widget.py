@@ -2458,9 +2458,8 @@ class OpenAIChatToolWindow(
         # 恢复；这里只复位本窗口的流式展示状态（与 _create_new_session /
         # _switch_to_session_by_id 同口径）。仅当旧流程无统一 runner（不在运行）
         # 才保留原 stop/cleanup 兜底。
-        _prev_sid = str(getattr(self, "_current_session_id", "") or "")
-        _keep_prev_stream = bool(_prev_sid and self._session_is_running(_prev_sid))
-        if _keep_prev_stream:
+        previous_sid = getattr(self.backend, "selected_session_id", None) or self._current_session_id
+        if previous_sid and self._session_is_running(previous_sid):
             self._set_ai_state("idle")
             self._is_streaming = False
             self._toggle_send_stop(False)

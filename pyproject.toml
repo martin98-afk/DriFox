@@ -29,6 +29,7 @@ dependencies = [
     "loguru>=0.7.0",
     "openai>=1.0.0",
     "httpx>=0.25.0",
+    "websockets>=15.0.1,<16",
     "cryptography>=43",
     "html2text>=2020.1.16",
     "beautifulsoup4>=4.12.0",

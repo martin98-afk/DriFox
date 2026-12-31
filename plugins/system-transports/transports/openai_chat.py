@@ -416,6 +416,8 @@ class OpenAIChatTransport:
         if tools:
             req_kwargs["tools"] = tools
         control = current_request()
+        if turn := getattr(control, "transport_session", None):
+            req_kwargs["messages"] = turn.prepare_images(req_kwargs["messages"], control)
         if control:
             control.claim()
         if req_kwargs["stream"] or control:

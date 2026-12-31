@@ -29,10 +29,14 @@ class _Upload(httpx.SyncByteStream):
 
     def __iter__(self) -> Iterator[bytes]:
         control = request_control.current_request()
+        if control:
+            control.mark("upload_start_ms")
         for start in range(0, len(self.data), _BLOCK_SIZE):
             if control:
                 control.remaining()
             yield self.data[start : start + _BLOCK_SIZE]
+        if control:
+            control.mark("upload_end_ms")
 
 
 def _prepare_request(request: httpx.Request) -> None:
@@ -45,14 +49,37 @@ def _prepare_request(request: httpx.Request) -> None:
             if name == "connect" and getattr(control, "reconnecting", False):
                 limit = min(limit, 10.0)
             request.extensions["timeout"][name] = min(value, limit) if value is not None else limit
-    if isinstance(request.stream, httpx.ByteStream) and len(request.content) > _BLOCK_SIZE:
-        request.stream = _Upload(request.content)
+    if not isinstance(request.stream, httpx.ByteStream):
+        return
+    body = request.content
+    if control and request.method == "POST" and request.headers.get("content-type", "").startswith("application/json"):
+        control.metrics.update(channel="http", full_bytes=len(body))
+        encoding = control.encoding
+        if encoding and len(body) >= 4096 and "content-encoding" not in request.headers:
+            if encoding == "zstd":
+                from compression import zstd
+
+                packed = zstd.compress(body, level=3)
+            else:
+                import gzip
+
+                packed = gzip.compress(body, compresslevel=3, mtime=0)
+            if len(packed) < len(body):
+                body = packed
+                request.headers["Content-Encoding"] = encoding
+                request.headers["Content-Length"] = str(len(body))
+                control.metrics["encoding"] = encoding
+        control.metrics["request_bytes"] = len(body)
+        request.stream = _Upload(body)
+    elif len(body) > _BLOCK_SIZE:
+        request.stream = _Upload(body)
 
 
 def _response_headers(response: httpx.Response) -> None:
     control = request_control.current_request()
     if control:
         control.response_started = response.is_success
+        control.mark("headers_ms")
 
 
 class _NetworkStream(httpcore.NetworkStream):

@@ -14,6 +14,48 @@
   "components": {
     "services": true
   },
+  "config_schema": {
+    "title": "模型传输优化",
+    "fields": [
+      {
+        "key": "responses_websocket",
+        "type": "bool",
+        "default": true,
+        "label": "Responses 增量传输",
+        "description": "OpenAI 官方 Responses 与 Codex OAuth 优先复用连接，连接不可用时回退 HTTP。"
+      },
+      {
+        "key": "websocket_hosts",
+        "type": "text",
+        "default": "",
+        "label": "支持增量 Responses 的其他主机",
+        "placeholder": "gateway.example.com",
+        "description": "仅填写确认支持 WebSocket 和 previous_response_id 的 HTTPS 主机名，逗号分隔。"
+      },
+      {
+        "key": "gzip_hosts",
+        "type": "text",
+        "default": "",
+        "label": "支持 gzip 请求的网关",
+        "placeholder": "gateway.example.com",
+        "description": "仅填写支持 Content-Encoding gzip 的 HTTPS 主机名，逗号分隔。适用于 Chat、Responses 和 Messages。"
+      },
+      {
+        "key": "image_files",
+        "type": "bool",
+        "default": false,
+        "label": "使用供应商 Files API 复用图片",
+        "description": "仅适用于支持的官方 API 密钥线路。会上传图片到供应商文件存储，可能产生费用并在会话结束后保留。关闭时只使用内联图片。"
+      },
+      {
+        "key": "image_kib",
+        "type": "number",
+        "default": 0,
+        "label": "单张请求图片压缩目标（KiB）",
+        "description": "0 保持现有图片质量。正值对超过目标的图片做有损压缩，仅改变请求副本，新任务生效。"
+      }
+    ]
+  },
   "capabilities": [
     "model.implementation.register",
     "service.context_service:activity_api",
@@ -26,6 +68,7 @@
     "service.extension_host:components",
     "service.extension_host:manager",
     "service.extension_host:roots",
+    "service.extension_host:plugin_config_store",
     "service.extension_host:tool_preflight",
     "service.foundation:configuration",
     "service.foundation:constants",

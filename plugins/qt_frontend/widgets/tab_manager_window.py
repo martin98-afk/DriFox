@@ -450,6 +450,16 @@ def _cancel_history_jump(view) -> None:
     view._pending_history_load = None
     view._loading_session_id = ""
     view.__dict__.pop("_pending_history_message_id", None)
+    view.__dict__.pop("_navigation_after_send", None)
+
+
+def _defer_navigation_for_send(view, navigate) -> bool:
+    """编码附件或等待启动钩子时，保留本轮最后一次导航，提交成功后再切换。"""
+    if not view.__dict__.get("_deferred_send_pending") or not view.__dict__.get("_is_streaming"):
+        return False
+    _cancel_history_jump(view)
+    view._navigation_after_send = (view._reply_token, navigate)
+    return True
 
 
 def _update_tab_icon(tab_idx: int, project: str):
@@ -7011,7 +7021,24 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             pending.after_bind = after_bind
             return True
         _cancel_history_jump(view)
-        if self._current_view_session_id() == session_id or session_id in view.__dict__.get("_temp_sessions", {}):
+        already_selected = self._current_view_session_id() == session_id
+        if already_selected and after_bind is None and not message_id:
+            return False
+
+        def activate_after_send():
+            if self._single_view() is not view:
+                return
+            if self.defer_session_activation(session_id, message_id, after_bind=after_bind, member=member):
+                return
+            if self._bind_session(session_id) is not None:
+                if message_id:
+                    view._jump_to_history_message(message_id)
+                if after_bind is not None:
+                    after_bind()
+
+        if _defer_navigation_for_send(view, activate_after_send):
+            return True
+        if already_selected or session_id in view.__dict__.get("_temp_sessions", {}):
             return False
         history = view.history_manager
         if not history:
@@ -7637,6 +7664,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     with self._suppress_fade_activation():
                         self._apply_active_window_switch(view, -1)
                 return view
+            if new_session and _defer_navigation_for_send(
+                view, lambda: self.enter_new_chat(temp_scope=temp_scope, project=project)
+            ):
+                return view
             # 流式中切项目同样复用唯一视图，首帧要和普通切项目一致。
             project_switch = bool(project and project != getattr(view, "_current_project", ""))
             if project:
@@ -7920,6 +7951,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             view = self._single_view()
             if view is None:
                 return None
+            if _defer_navigation_for_send(
+                view, lambda: self.enter_new_chat(temp_scope=temp_scope, project=project, worktree_path=worktree_path)
+            ):
+                return view
             # 幂等：已在空白新建页且本次目标状态未变 → 复用当前页，不再
             # _create_new_session（否则每次点「新建」会销毁并重建欢迎卡片）。
             if self._new_chat_is_noop(

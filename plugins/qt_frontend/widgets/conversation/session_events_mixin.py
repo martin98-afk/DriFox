@@ -853,12 +853,15 @@ class SessionEventsMixin(ConversationHost):
         elif etype in (run_events.ERROR, run_events.RUN_FINISHED, run_events.RUN_STOPPED):
             # 服务终态可排在 UI 回调之前。延期一轮让已排队的正常 UI 回调
             # 先完成，随后只兜底收掉切回窗口仍残留的流式状态。
-            QTimer.singleShot(
-                0,
-                lambda sid=str(session_id), kind=etype, payload=dict(event or {}): self._finish_resumed_session_stream(
-                    sid, kind, payload
-                ),
-            )
+            # 新轮已提交但尚无 request_id 时，服务快照可能仍属于上一轮。
+            token = self._reply_token
+            payload = dict(event)
+
+            def finish_if_current():
+                if token is self._reply_token:
+                    self._finish_resumed_session_stream(session_id, etype, payload)
+
+            QTimer.singleShot(0, finish_if_current)
 
     def _start_internal_reply(self, delivery_id):
         """服务发起的内部续轮只创建回复卡，保留用户草稿和前一条回复。"""

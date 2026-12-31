@@ -28,7 +28,6 @@ to_remove_common = [
     "sqlalchemy",
     "PIL",
     "ast_serialize",
-    "websockets",
     "PyQt5/Qt5/translations",
 ]
 # Linux 专用（.so 文件）
@@ -145,6 +144,8 @@ else:
     to_remove = to_remove_common + to_remove_windows
 # 需显式声明的隐藏导入（因 importlib.import_module() 动态加载而无法被 PyInstaller 自动检测）
 _hidden_imports = [
+    "websockets.sync.client",
+    "compression.zstd",
     "quickjs",  # 本地 PTC 独立进程动态加载
     # 工作台终端插件动态加载 Qt 通道和平台 PTY。
     "PyQt5.QtWebChannel",

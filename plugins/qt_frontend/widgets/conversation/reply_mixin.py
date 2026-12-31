@@ -29,6 +29,29 @@ from .session_support import _bottom_notice, _edit_session, _mw_attr
 from .team_state import _mw_team_current_session_id, _mw_team_member_id
 
 
+def _take_pending_navigation(window, token):
+    """回执只领取本轮的导航。提交失败也要释放回调和它持有的历史记录。"""
+    pending = window.__dict__.get("_navigation_after_send")
+    if pending and pending[0] is token:
+        window._navigation_after_send = None
+        return pending[1]
+    return None
+
+
+def _visible_queue_entry(window, msg_id):
+    # 排队卡片的信号可能在切页后才送达，不能从后台会话取走条目再插到前台。
+    sid = getattr(window, "_current_session_id", "") or ""
+    manager = _mw_attr(window, "session_manager")
+    if manager:
+        current = getattr(manager.get_current_session(), "session_id", None)
+        if not current or (sid and current != sid):
+            return None
+        sid = current
+    return next(
+        (e for e in window._pending_message_queue if e["id"] == msg_id and (e.get("session_id") or "") == sid), None
+    )
+
+
 def resolve_busy_behavior(behavior: str, inverse: bool) -> str:
     """繁忙时行为判定：设置项 + Ctrl+Enter 互反（模块级纯函数便于测试）
 
@@ -365,6 +388,12 @@ class ReplyMixin(ConversationHost):
         """
         if getattr(self, "_is_destroyed", False):
             return
+
+        # 撤销最后一问会移除历史记录，但重发仍使用原会话。模型选择和排队都需要它的 ID。
+        if self._current_session_id is None:
+            session = self.session_manager.get_current_session()
+            if session is not None:
+                self._current_session_id = session.session_id
 
         history = self.__dict__.get("history_manager")
         if history and getattr(history, "is_archiving", lambda _: False)(self._current_session_id) is True:
@@ -793,12 +822,14 @@ class ReplyMixin(ConversationHost):
 
     def _discard_deferred_cards(self, assistant_card, user_card):
         if self._current_assistant_card is assistant_card:
+            self.__dict__.pop("_navigation_after_send", None)
             self._current_assistant_card = None
         if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
             self._pending_fresh_draft_card = None
         for card in (assistant_card, user_card):
-            if card is not None and getattr(card, "_existing_team_turn", False) is not True:
-                with contextlib.suppress(RuntimeError):
+            # 切换时卡片可能已被 Qt 销毁，读取自定义属性也会抛 RuntimeError。
+            with contextlib.suppress(RuntimeError):
+                if card is not None and getattr(card, "_existing_team_turn", False) is not True:
                     card.deleteLater()
 
     def _finish_deferred_send(
@@ -962,6 +993,7 @@ class ReplyMixin(ConversationHost):
             nonlocal session
             if getattr(self, "_is_destroyed", False):
                 return
+            navigate = _take_pending_navigation(self, reply_token)
             if error is not None:
                 logger.warning(f"[Session] 提交失败 {_session_sid[:8]}: {error}")
             # 标题生成触发只看「用户消息已成功写入会话」：不能挂在下方 token/card/
@@ -1023,6 +1055,9 @@ class ReplyMixin(ConversationHost):
             self._update_history_questions_badge()
             if queued:
                 self._set_ai_state("queued")
+            if navigate is not None and self._reply_token is reply_token:
+                navigate()
+                return
             # 空会话 Ctrl+Enter 发送：本轮已真正启动，新建草稿页承接下一个任务
             if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
                 self._pending_fresh_draft_card = None
@@ -1243,7 +1278,7 @@ class ReplyMixin(ConversationHost):
         new_text = new_text.strip()
         if not new_text:
             return
-        entry = next((e for e in self._pending_message_queue if e["id"] == msg_id), None)
+        entry = _visible_queue_entry(self, msg_id)
         if entry is not None:
             previous = copy.deepcopy(entry)
             meta = entry.get("input_meta")
@@ -1581,7 +1616,10 @@ class ReplyMixin(ConversationHost):
         """排队队列里属于指定会话的条目（严格按 session_id 归属，不跨会话）"""
         sid = str(session_id or "")
         if not sid:
-            return list(self._pending_message_queue)
+            manager = _mw_attr(self, "session_manager")
+            if manager is None:
+                return list(self._pending_message_queue)
+            sid = getattr(manager.get_current_session(), "session_id", "")
         return [e for e in self._pending_message_queue if str(e.get("session_id") or "") == sid]
 
     def _refresh_queue_card(self):
@@ -1608,7 +1646,7 @@ class ReplyMixin(ConversationHost):
 
     def _remove_queue_entry(self, msg_id: str):
         """按 id 移出队列，返回被移条目"""
-        entry = next((e for e in self._pending_message_queue if e["id"] == msg_id), None)
+        entry = _visible_queue_entry(self, msg_id)
         if entry is not None:
             if entry.get("state") in ("submitting", "queued"):
                 try:
@@ -1885,6 +1923,7 @@ class ReplyMixin(ConversationHost):
             def settled(sent, error=None, queued=False):
                 if getattr(self, "_is_destroyed", False):
                     return
+                navigate = _take_pending_navigation(self, reply_token)
                 if error:
                     logger.warning(f"[Queue] 续发失败 {error}")
                 if not sent:
@@ -1937,6 +1976,8 @@ class ReplyMixin(ConversationHost):
                 # 标题生成（TeamMail 排队消息同口径）
                 self._publish_title_request()
                 self._update_history_questions_badge()
+                if navigate is not None and self._reply_token is reply_token:
+                    navigate()
 
             try:
                 sent = self.backend.send_message_to_engine(
@@ -1957,12 +1998,9 @@ class ReplyMixin(ConversationHost):
     def _clear_pending_message_queue(self):
         """清空当前会话的排队消息（[并发] 其它会话的排队保留，由其后台上流结束续发）。"""
         cur_sid = str(getattr(self, "_current_session_id", "") or "")
-        if cur_sid:
-            self._pending_message_queue = [
-                e for e in self._pending_message_queue if str(e.get("session_id") or "") != cur_sid
-            ]
-        else:
-            self._pending_message_queue = []
+        self._pending_message_queue = [
+            e for e in self._pending_message_queue if str(e.get("session_id") or "") != cur_sid
+        ]
         # 已撤回插话登记同为会话级内存态：旧会话登记残留会在跨会话同文本
         # + stash 迟到时序下误吞新会话本应回填的插话
         self._interject_withdrawn_texts = set()
@@ -2428,6 +2466,7 @@ class ReplyMixin(ConversationHost):
     def _on_stream_finished(self, response: str):
         if getattr(self, "_is_destroyed", False):
             return
+        finished_token = self._reply_token
         self._is_streaming = False
         self._toggle_send_stop(False)
         self._set_ai_state("idle")
@@ -2505,7 +2544,12 @@ class ReplyMixin(ConversationHost):
         # 🛡️ 延迟非UI关键操作到下一轮事件循环，让上一次 _perform_update 的
         # WebEngine layout/paint 事件有机会先被处理，避免主线程连续阻塞导致
         # UI 卡顿后「刷的更新一片」
-        QTimer.singleShot(0, self._do_post_stream_cleanup)
+        # 下一拍可能已切换会话或开始同一会话的下一轮，不能再保存新一轮的卡片。
+        def cleanup_finished_reply():
+            if finished_token is self._reply_token:
+                self._do_post_stream_cleanup()
+
+        QTimer.singleShot(0, cleanup_finished_reply)
 
         # 分支标签校准：本轮模型可能在会话里用 bash 自行 git switch/checkout，
         # 工作目录没变 → chip 的缓存键没变，不主动重检就会一直显示切走前的分支。
@@ -3380,6 +3424,7 @@ class ReplyMixin(ConversationHost):
         if not (self._is_streaming or self._worker_actually_busy() or self._deferred_send_pending):
             return
         self._studio_interruption("已停止，草稿已保留。")
+        self.__dict__.pop("_navigation_after_send", None)
         self._reply_token = object()
 
         # 🛡️ 记录手动停止时刻（F1 P1-3）：停止后 1s 冷却期内不自动拉起 pending 邮件

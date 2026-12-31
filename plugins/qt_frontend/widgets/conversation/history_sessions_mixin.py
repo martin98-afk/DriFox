@@ -25,7 +25,7 @@ from ...session_client import session_ids
 from ...utils.design_tokens import Animations
 from ..message_card import MessageCard
 from ..servo_features import history_frames_enabled
-from ..tab_manager_window import TabManagerWindow
+from ..tab_manager_window import TabManagerWindow, _defer_navigation_for_send
 from ..ui_helpers import (
     add_message_to_layout,
     count_user_cards_in_layout,
@@ -249,9 +249,9 @@ class HistorySessionMixin(ConversationHost):
         # 已物理替换发起 tab 的对话框，其他标签页不应被软件级限制阻断。
         # [统一会话] 旧会话正在流：新建会话不打断它——旧会话转后台（无头）跑完，
         # 事件照常进统一服务（活动条可选回切）；这里只复位窗口级流式展示状态。
-        _prev_sid = str(self.__dict__.get("_current_session_id") or "")
-        _keep_prev_stream = bool(_prev_sid and self._session_is_running(_prev_sid))
-        if _keep_prev_stream:
+        # 清空历史后窗口缓存可能为空。按 stop_streaming 实际作用的后端绑定判断，避免误停重发的轮次。
+        previous_sid = getattr(self.backend, "selected_session_id", None) or self._current_session_id
+        if previous_sid and self._session_is_running(previous_sid):
             self._set_ai_state("idle")
             try:
                 self._dismiss_pending_overlay_cards()
@@ -1424,53 +1424,17 @@ class HistorySessionMixin(ConversationHost):
         if not session_id:
             return
 
-        # 草稿窗口载入历史会话后不再是「新建页」：转正为标签页。
-        # 否则 _draft_window 仍指向这份已载入会话的窗口，再点「新建对话」会
-        # 复用同一份草稿（已不是空白新建页）→ 表现为点击无反应。
-        self._promote_draft_tab()
+        message_id = self.__dict__.get("_pending_history_message_id", "")
 
-        # 切到历史会话：当前临时会话先登记到窗口保留表（不落盘，切回靠它），
-        # 并退出临时态（保留的临时会话还在，不删临时目录）
-        self._remember_temp_session(
-            self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
-        )
-        self.set_temp_scope(False)
+        def open_after_send():
+            self._pending_history_message_id = message_id
+            self._load_session_from_record(session_record)
 
+        if _defer_navigation_for_send(self, open_after_send):
+            return
+        # 等目标记录可用再离开当前会话。读盘期间原会话仍接收消息、审批和停止操作。
         self._pending_history_load = None
         self._loading_session_id = session_id
-        # 异步读盘期间仍在显示原会话，保留其首屏保护，避免连点时露出半成品。
-        # 只有最后一个有效请求能进入 _apply_loaded_history，在换绑前撤罩。
-
-        # [统一会话] 切会话（历史面板 / 团队成员直选）不收流：旧会话转后台继续流，
-        # 与 _switch_to_session_by_id 同语义——只复位窗口级流式展示状态。
-        if self._is_streaming or self._ai_state != "idle":
-            self._set_ai_state("idle")
-            self._is_streaming = False
-            self._toggle_send_stop(False)
-            try:
-                self._dismiss_pending_overlay_cards()
-            except Exception as exc:  # noqa: BLE001 - 收卡失败不拦切会话
-                logger.debug(f"[UnifiedSession] 切会话收起等待浮层失败: {exc}")
-
-        try:
-            # [PERF H1] flush_mode="async"：主线程同步 flush 大会话 700ms+，
-            # 后台非 daemon 线程写盘（退出 join + aboutToQuit sync flush 兑底）。
-            self._auto_save_current_session(flush_mode="async")
-        except Exception:
-            logger.exception("Failed to auto-save current session before loading history")
-
-        # 🛡️ 标记会话切换：_on_stop_clicked 采用两阶段停止（cancel + deferred finalize），
-        # old worker 的 finished_with_messages / _on_finalize_complete 等跨线程回调
-        # 仍可能在后续事件循环中到达。若不设置哨兵，这些回调会将会话 A 的（部分）消息
-        # 通过 _on_messages_updated / _on_finalize_complete 写入刚加载的会话 B，
-        # 再被后续 save 错误持久化到会话 B 的记录中，造成"当前会话内容覆盖目标会话"的 bug。
-        # 哨兵在 _on_send_clicked 发起新 AI 请求时清零。
-        self._session_switched = True
-        # [并发] 切会话不清排队：条目按 session_id 归属，旧会话后台流结束自动续发；
-        # 新切入会话只显示属于自己的排队（卡片按当前会话过滤）
-        self._refresh_queue_card()
-
-        base_tokens.clear_session_token_caches(keep_text_estimates=True)
 
         # 通过 session_id 获取会话消息，确保即使列表顺序变化也能加载正确的会话
         # 短会话内存命中可即时显示。上千轮即使已经在内存，规范化也会阻塞输入。
@@ -1536,23 +1500,49 @@ class HistorySessionMixin(ConversationHost):
             return
         self._pending_history_load = None
         self._loading_session_id = ""
-        if request.on_ready is None:
-            if result is not None:
-                self._apply_loaded_history(*result)
-            return
         if result is None or result[1].session_id != request.session_id:
+            self.__dict__.pop("_pending_history_message_id", None)
             InfoBar.warning("无法打开会话", "请刷新历史列表后重试。", parent=self.window())
             return
-        request.on_ready(result, request)
+        if request.on_ready is None:
+            self._apply_loaded_history(*result)
+        else:
+            request.on_ready(result, request)
 
     def _apply_loaded_history(self, session_record: Dict, restored, prepared_history=None):
         """在主线程切换会话并恢复首屏。"""
         self._loading_session_id = ""
+        previous = self.session_manager.get_current_session()
+        try:
+            self._auto_save_current_session(flush_mode="async")
+        except Exception:
+            logger.exception("加载历史前保存当前会话失败")
+
         restore = getattr(self.backend, "restore_history", None)
-        if callable(restore):
-            restored = _restore_for_display(self.backend, session_record, restored, prepared_history)
-        elif self.backend:
-            restored = self.backend.resolve_session_for_runner(restored)
+        try:
+            if callable(restore):
+                restored = _restore_for_display(self.backend, session_record, restored, prepared_history)
+            elif self.backend:
+                restored = self.backend.resolve_session_for_runner(restored)
+        except (LookupError, OSError) as exc:
+            self.__dict__.pop("_pending_history_message_id", None)
+            logger.warning(f"[History] 绑定历史会话失败: {exc}")
+            InfoBar.warning("无法打开会话", "请刷新历史列表后重试。", parent=self.window())
+            return
+
+        self._promote_draft_tab()
+        self._remember_temp_session(previous)
+        self.set_temp_scope(False)
+        self._session_switched = True
+        if self._is_streaming or self._ai_state != "idle":
+            self._set_ai_state("idle")
+            self._is_streaming = False
+            self._toggle_send_stop(False)
+            try:
+                self._dismiss_pending_overlay_cards()
+            except Exception as exc:
+                logger.debug(f"[UnifiedSession] 切会话收起等待浮层失败: {exc}")
+        base_tokens.clear_session_token_caches(keep_text_estimates=True)
         if not callable(restore):
             self._merge_record_metadata_into_session(restored, session_record)
         session_id, title = restored.session_id, restored.name
@@ -2042,7 +2032,18 @@ class HistorySessionMixin(ConversationHost):
             else:
                 _, snapshot, prepared_history = prepared
             restore = getattr(self.backend, "restore_history", None)
-            restored = _restore_for_display(self.backend, session_record, snapshot, prepared_history)
+            try:
+                restored = _restore_for_display(self.backend, session_record, snapshot, prepared_history)
+            except (LookupError, OSError) as exc:
+                # 索引命中后记录仍可能被删除。旧卡已经摘下，按仍然绑定的会话恢复显示和流式回调。
+                logger.warning(f"[History] 切换会话失败，恢复当前视图: {exc}")
+                active = self.session_manager.get_current_session()
+                if active is not None:
+                    self.set_temp_scope(bool(active.is_temp))
+                    self._display_current_session()
+                    self._resume_session_stream_ui(active.session_id)
+                InfoBar.warning("无法打开会话", "请刷新历史列表后重试。", parent=self.window())
+                return
             if (
                 prepared is None
                 and (restored is snapshot or restored.messages == snapshot.messages)

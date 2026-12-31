@@ -1,0 +1,207 @@
+"""每个任务独占的 Responses 连接。仅保存请求指纹，不常驻历史图片和工具结果。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from typing import Any
+
+import orjson
+
+from ..contracts.request_control import RequestControl, ResponseTimeout
+from ..contracts.stream_sink import StreamInterruptedError
+
+
+def _digest(obj):
+    return hashlib.sha256(orjson.dumps(obj, option=orjson.OPT_SORT_KEYS)).digest()
+
+
+def _item_digest(item):
+    # 工具参数在本地可能经过解析再序列化，忽略 JSON 空白与对象键顺序。
+    if item.get("type") == "function_call" and isinstance(item.get("arguments"), str):
+        try:
+            item = dict(item, arguments=json.loads(item["arguments"]))
+        except ValueError:
+            pass
+    return _digest(item)
+
+
+def _output_items(output):
+    """匹配 OpenAI 序列化器回放的可见项。遇到未知输出时禁用本次续接。"""
+    items = []
+    for item in output:
+        kind = item.get("type")
+        if kind == "reasoning":
+            continue
+        if kind == "function_call":
+            items.append({key: item[key] for key in ("type", "call_id", "name", "arguments")})
+        elif kind == "message" and item.get("role") == "assistant":
+            parts = item["content"]
+            if not all(p.get("type") == "output_text" for p in parts):
+                return None
+            text = "".join(p["text"] for p in parts)
+            if text:
+                items.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
+        else:
+            return None
+    return items
+
+
+def _connect(url, headers, timeout):
+    from websockets.sync.client import connect
+
+    return connect(
+        url, additional_headers=headers, open_timeout=timeout, close_timeout=1, max_size=64 * 1024 * 1024,
+        compression=None, ping_interval=20, ping_timeout=30,
+    )
+
+
+class ResponsesSocket:
+    def __init__(self):
+        self.socket: Any = None
+        self.opened = self.used = self.retry_after = 0.0
+        self.baseline = ()
+        self.properties = self.response_id = None
+
+    def close(self):
+        socket, self.socket = self.socket, None
+        self.response_id = self.properties = None
+        self.baseline = ()
+        if socket is not None:
+            try:
+                socket.close()
+            except OSError:
+                pass
+
+    def _open(self, url, headers, control):
+        now = time.monotonic()
+        if now < self.retry_after:
+            return False
+        if self.socket is not None:
+            if now - self.used < 300 and now - self.opened < 2700 and self.socket.close_code is None:
+                return True
+            self.close()
+        try:
+            self.socket = _connect(url, headers, min(control.remaining(), 10))
+        except (ImportError, OSError, ValueError):
+            self.retry_after = time.monotonic() + 120
+            return False
+        except Exception as exc:
+            # HTTP 升级失败尚未发送推理请求，原 HTTP 通道负责鉴权与错误分类。
+            if not type(exc).__module__.startswith("websockets"):
+                raise
+            self.retry_after = time.monotonic() + 120
+            return False
+        self.opened = self.used = time.monotonic()
+        return True
+
+    def open_stream(self, url, headers, body, control: RequestControl, observe):
+        start = time.monotonic()
+        if not self._open(url, headers, control):
+            return None
+        connect_ms = round((time.monotonic() - start) * 1000, 1)
+        items = body["input"]
+        fingerprints = tuple(map(_item_digest, items))
+        properties = _digest({k: v for k, v in body.items() if k != "input"})
+        reason = "initial"
+        if self.response_id:
+            if properties != self.properties:
+                reason = "settings_changed"
+            elif fingerprints[:len(self.baseline)] != self.baseline:
+                reason = "prefix_changed"
+            elif len(fingerprints) > len(self.baseline):
+                reason = "delta"
+            else:
+                reason = "unchanged"
+        for _ in range(2):
+            payload = dict(body, type="response.create")
+            if reason == "delta":
+                payload.update(previous_response_id=self.response_id, input=items[len(self.baseline):])
+            request = orjson.dumps(payload)
+            control.claim()
+            if observe:
+                observe()
+            control.metrics.update(
+                channel="websocket", connect_ms=connect_ms, mode=reason, request_bytes=len(request),
+                input_items=len(payload["input"]), total_items=len(items),
+            )
+            try:
+                with control.blocking_io(self.socket.socket, None):
+                    control.mark("upload_start_ms")
+                    self.socket.send(request, text=True)
+                    control.mark("upload_end_ms")
+                first = self._recv(control)
+                control.mark("first_event_ms")
+                error = first.get("error") or (first.get("response") or {}).get("error") or first
+                code = error.get("code") if isinstance(error, dict) else None
+                if first.get("type") in ("error", "response.failed") and control.sent < control.limit:
+                    if reason == "delta" and code in ("previous_response_not_found", "previous_response_id_not_found"):
+                        self.response_id = None
+                        reason = "missing_previous"
+                        continue
+                    if code in ("websocket_connection_limit_reached", "websocket_unsupported"):
+                        self.close()
+                        self.retry_after = time.monotonic() + 120
+                        return None
+                control.response_started = True
+                return _SocketEvents(self, first, control, properties, fingerprints)
+            except BaseException:
+                self.close()
+                raise
+        raise StreamInterruptedError("无法恢复 Responses 增量请求")
+
+    def _recv(self, control):
+        from websockets.exceptions import ConnectionClosed
+
+        try:
+            with control.blocking_io(self.socket.socket, 180) as timeout:
+                event = orjson.loads(self.socket.recv(timeout=timeout, decode=False))
+            if not isinstance(event, dict):
+                raise StreamInterruptedError("Responses WebSocket 事件格式无效")
+            return event
+        except TimeoutError as exc:
+            raise ResponseTimeout("等待 WebSocket 返回超时，未重复提交请求") from exc
+        except ConnectionClosed as exc:
+            self.retry_after = time.monotonic() + 120
+            raise StreamInterruptedError("Responses WebSocket 连接中断") from exc
+
+
+class _SocketEvents:
+    def __init__(self, owner, first, control, properties, fingerprints):
+        self.owner = owner
+        self._socket = owner.socket.socket
+        self.first = first
+        self.control = control
+        self.properties = properties
+        self.fingerprints = fingerprints
+        self.finished = False
+
+    def __iter__(self):
+        event = self.first
+        while True:
+            kind = event.get("type")
+            if kind == "response.completed":
+                response = event.get("response") or {}
+                self.owner.response_id = None
+                if response.get("id") and response.get("output"):
+                    try:
+                        items = _output_items(response["output"])
+                        if items:
+                            self.owner.baseline = self.fingerprints + tuple(map(_item_digest, items))
+                            self.owner.properties = self.properties
+                            self.owner.response_id = response["id"]
+                    except (KeyError, TypeError, AttributeError, ValueError):
+                        pass
+                self.owner.used = time.monotonic()
+                self.finished = True
+                yield event
+                return
+            yield event
+            if kind in ("error", "response.failed", "response.incomplete", "response.cancelled"):
+                return
+            event = self.owner._recv(self.control)
+
+    def close(self):
+        if not self.finished or self.control.cancelled():
+            self.owner.close()

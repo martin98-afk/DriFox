@@ -431,7 +431,9 @@ class WelcomeMixin(ConversationHost):
         session = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
         # 只同步空白草稿的临时属性：非空会话的 is_temp 在创建时已定，切临时态
         # 不能把正在聊的普通会话标成临时（否则切走时跳过落盘直接丢失）
-        if session is not None and is_session_empty(session):
+        # 首问已提交但 user_added 还没回传时，空消息列表仍属于正在运行的会话。
+        in_flight = session is not None and (self._is_streaming or self._session_is_running(session.session_id))
+        if session is not None and not in_flight and is_session_empty(session):
             session.is_temp = enabled
             _edit_session(self, session, "temporary", enabled=enabled)
             if enabled:
@@ -443,7 +445,7 @@ class WelcomeMixin(ConversationHost):
             kept = bool(self.__dict__.get("_temp_sessions"))
             if not kept and session is not None and getattr(session, "is_temp", False):
                 try:
-                    kept = not is_session_empty(session)
+                    kept = in_flight or not is_session_empty(session)
                 except Exception:
                     kept = True
             if not kept:
@@ -477,7 +479,7 @@ class WelcomeMixin(ConversationHost):
         if not sid:
             return
         try:
-            if is_session_empty(session):
+            if is_session_empty(session) and not self._session_is_running(sid):
                 return
         except Exception:
             return

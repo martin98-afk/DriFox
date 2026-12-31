@@ -8,7 +8,7 @@
 == 修复 ==
 四个切换/建会话入口改异步（照抄 _do_post_stream_cleanup 的 flush_async 先例）：
 - _switch_to_session_by_id：flush() → flush_async()
-- _create_branched_session / _create_new_session / _load_session_from_record：
+- _create_branched_session / _create_new_session / _apply_loaded_history：
   _auto_save_current_session() → flush_mode="async"
 
 == 退出兜底（不得误改）==
@@ -61,7 +61,7 @@ class TestSwitchSessionFlushAsync:
 
     @pytest.mark.parametrize(
         "method_name",
-        ["_create_branched_session", "_create_new_session", "_load_session_from_record"],
+        ["_create_branched_session", "_create_new_session", "_apply_loaded_history"],
     )
     def test_session_entries_pass_async_flush_mode(self, method_name):
         method = _load_method(method_name)

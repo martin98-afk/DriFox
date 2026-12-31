@@ -162,6 +162,7 @@ def _make_stub(streaming: bool, interrupted_messages=None):
 
     # backend
     backend = MagicMock()
+    backend.selected_session_id = ""
     backend.chat_engine = MagicMock() if streaming else None
     backend.stop_streaming.return_value = interrupted_messages or []
     session = MagicMock()
@@ -213,6 +214,12 @@ def _make_stub(streaming: bool, interrupted_messages=None):
 
 class TestStreamingInterruptBehavior:
     """行为验证：streaming 中调用 _create_new_session 的行为"""
+
+    @pytest.fixture(autouse=True)
+    def _standalone_window(self):
+        # 独占式 worker 的兜底测试不能把新建操作转发到其他 UI 测试创建的主窗口。
+        with patch("plugins.qt_frontend.widgets.tab_manager_window.TabManagerWindow.get_instance", return_value=None):
+            yield
 
     @patch("PyQt5.sip.isdeleted", return_value=False)
     def test_stop_streaming_returns_applied_to_session(self, _mock_isdeleted):

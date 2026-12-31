@@ -473,10 +473,10 @@ def _has_inline_data_image_blocks(messages: List[Any]) -> bool:
 # 每轮工具循环都会重新 materialize 同一批图（运行时/subagent 的
 # _materialize_for_send），此前每次都 read_bytes+b64encode（1MB≈6ms、
 # 5MB≈30ms/张）；落盘图 persist 后不再变，mtime+size 命中即安全。
-# 容量 4（与 image_utils._COMPRESS_CACHE_MAX 同口径）：data URI 单条可达数 MB，
+# 容量 32（另设总字节上限，避免多图循环顺序遍历时全部失效）：data URI 单条可达数 MB，
 # 上限 ≈20MB，防长会话多图常驻。
 _REVIVE_CACHE: "OrderedDict[tuple, str]" = OrderedDict()
-_REVIVE_CACHE_MAX = 4
+_REVIVE_CACHE_MAX = 32
 _REVIVE_CACHE_BYTES = 20 * 1024 * 1024
 _REVIVE_CACHE_LOCK = RLock()
 # 发送前图片总量预算（data URI 字符数）：多图长会话 revive 后 base64 膨胀

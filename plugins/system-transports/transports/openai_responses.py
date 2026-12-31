@@ -237,7 +237,17 @@ class OpenAIResponsesTransport:
         if control and "reasoning.summary" in control.unsupported:
             (kwargs.get("reasoning") or {}).pop("summary", None)
 
+        turn = getattr(control, "transport_session", None)
+        if turn:
+            kwargs["input"] = turn.prepare_images(kwargs["input"], control)
+
         def send():
+            if turn:
+                response = turn.responses(
+                    kwargs, control, (lambda: request_observer(kwargs)) if request_observer is not None else None
+                )
+                if response is not None:
+                    return response
             if control:
                 control.claim()
             limit = min(180.0, control.remaining()) if control else 180.0

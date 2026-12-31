@@ -778,6 +778,263 @@ def test_new_chat_while_streaming_keeps_stream_uninterrupted(flow):
     assert mw._is_streaming is False
 
 
+@pytest.mark.parametrize("action", ["clear", "undo"])
+def test_new_chat_after_clear_and_resend_keeps_stream(flow, monkeypatch, action):
+    """原会话清空到没有历史记录后重发，新建再切回应继续同一轮。"""
+    tm, mw, qtbot = flow["tm"], flow["mw"], flow["qtbot"]
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    session = mw.session_manager.get_current_session()
+    sid = session.session_id
+    flow["history_sids"].add(sid)
+    session.messages = [{"role": "user", "content": "旧问题"}]
+    mw.history_manager.save_session(messages=session.messages, session_id=sid, title="清空前")
+    mw.history_manager.flush()
+    mw._display_current_session()
+    if action == "undo":
+        card = next(card for batch in mw._batch_cards for card in batch or [] if card.role == "user")
+        mw._undo_from_message(card)
+    else:
+        mw._on_clear_shortcut()
+    assert mw.backend.selected_session_id == sid
+    assert mw.history_manager.find_index_by_session_id(sid) is None
+
+    mw._on_send_clicked("重新提问")
+    qtbot.waitUntil(lambda: bool(flow["engines"][sid].sent))
+    engine = flow["engines"][sid]
+    session.messages.append({"role": "user", "content": "重新提问"})
+    engine.emit("messages_updated", list(session.messages))
+    assert mw._is_streaming and mw.backend.is_session_pinned(sid)
+    assert mw._current_session_id == sid
+    if action == "clear":
+        # 即使 UI 缓存过期，也必须保护后端实际绑定的运行中会话。
+        mw._current_session_id = "stale-session"
+
+    assert tm.enter_new_chat() is mw
+    flow["history_sids"].add(mw._current_session_id)
+    assert not engine.stop_calls
+    assert engine.is_streaming
+    assert mw._current_session_id != sid and not mw._is_streaming
+    mw._switch_to_session_by_id(sid)
+    assert mw._current_session_id == sid and mw._is_streaming
+    assert flow["engines"][sid] is engine
+    engine.emit("content_received", "继续输出")
+    qtbot.waitUntil(lambda: "继续输出" in mw._current_assistant_card.get_plain_text())
+    engine.emit("stream_finished", "继续输出")
+    qtbot.waitUntil(lambda: not mw._is_streaming)
+
+
+def _start_first_turn(flow, monkeypatch):
+    """模拟引擎已接单、首问尚未回传的窗口期。"""
+    mw = flow["mw"]
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    mw._create_new_session(force_in_place=True)
+    session = mw.session_manager.get_current_session()
+    sid = session.session_id
+    flow["history_sids"].add(sid)
+    mw._on_send_clicked("第一问")
+    flow["qtbot"].waitUntil(lambda: bool(flow["engines"][sid].sent))
+    assert mw._is_streaming and mw.backend.is_session_pinned(sid)
+    return session, flow["engines"][sid]
+
+
+@pytest.mark.parametrize("target", ["new", "history", "project", "cancel"])
+def test_navigation_before_dispatch_preserves_send(flow, monkeypatch, target):
+    mw, tm, qtbot = flow["mw"], flow["tm"], flow["qtbot"]
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    mw._create_new_session(force_in_place=True)
+    sid = mw._current_session_id
+    flow["history_sids"].add(sid)
+    other = "ui-dispatch-history"
+    _seed_session(mw, other, "旧会话", [{"role": "user", "content": "之前的问题"}])
+    flow["seeded"].add(other)
+    mw._on_send_clicked("先发送，再新建")
+    assert mw._deferred_send_pending
+    tm.enter_new_chat()
+    if target == "history":
+        tm._on_activity_strip_activated(other)
+    elif target == "project":
+        mw._on_project_selected("新工作区")
+    elif target == "cancel":
+        tm._on_activity_strip_activated(sid)
+    engine = flow["engines"][sid]
+    if target == "cancel":
+        qtbot.waitUntil(lambda: bool(engine.sent))
+        qtbot.wait(30)
+        assert mw._current_session_id == sid
+    else:
+        qtbot.waitUntil(lambda: mw._current_session_id != sid)
+        flow["history_sids"].add(mw._current_session_id)
+        if target == "history":
+            assert mw._current_session_id == other
+        if target == "project":
+            assert mw._current_project == "新工作区"
+    assert [text for text, _ in engine.sent] == ["先发送，再新建"]
+    assert engine.is_streaming and not engine.stop_calls
+    engine.emit("stream_finished", "第一轮结束")
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_navigation_during_image_encoding(flow, monkeypatch, tmp_path, stop):
+    from threading import Event
+
+    from PyQt5.QtGui import QImage
+
+    mw, tm, qtbot = flow["mw"], flow["tm"], flow["qtbot"]
+    mw._create_new_session(force_in_place=True)
+    sid = mw._current_session_id
+    flow["history_sids"].add(sid)
+    engine = flow["engines"][sid]
+    image = QImage(8, 8, QImage.Format_RGB32)
+    image.fill(0)
+    path = str(tmp_path / "input.png")
+    assert image.save(path)
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "gpt-4o"})
+    monkeypatch.setattr(mw, "_prepare_attachments", lambda text, paths, vision: (text, paths))
+    entered, release = Event(), Event()
+    encode = mw._encode_image_attachments_to_multimodal
+
+    def slow_encode(**kwargs):
+        entered.set()
+        release.wait(5)
+        return encode(**kwargs)
+
+    monkeypatch.setattr(mw, "_encode_image_attachments_to_multimodal", slow_encode)
+    try:
+        mw._on_send_clicked("图片问题", attachment_paths=[path])
+        qtbot.waitUntil(entered.is_set)
+        tm.enter_new_chat()
+        assert mw._current_session_id == sid and not engine.sent
+        if stop:
+            mw._on_stop_clicked()
+        with qtbot.waitSignal(mw._deferred_send_ready):
+            release.set()
+        if stop:
+            assert mw._current_session_id == sid and not engine.sent and not mw._is_streaming
+        else:
+            qtbot.waitUntil(lambda: mw._current_session_id != sid)
+            flow["history_sids"].add(mw._current_session_id)
+            assert len(engine.sent) == 1 and engine.sent[0][1]["_image_attachments"] == [path]
+            assert engine.is_streaming and not engine.stop_calls
+            engine.emit("stream_finished", "图片回复")
+    finally:
+        release.set()
+
+
+def test_navigation_cleared_view_cannot_consume_other_queue(flow, monkeypatch):
+    mw = flow["mw"]
+    other = {"id": "q-other", "session_id": "other", "text": "后台消息", "state": "queued"}
+    monkeypatch.setattr(mw, "_pending_message_queue", [other])
+    monkeypatch.setattr(mw, "_current_session_id", None)
+    changes = []
+    monkeypatch.setattr(mw.backend, "edit_queued", lambda *args: changes.append(args) or True)
+    monkeypatch.setattr(mw, "_continue_from_entry", changes.append)
+    visible = mw._pending_entries_for(mw._current_session_id)
+    mw._on_queue_edit_requested("q-other", "修改")
+    mw._on_queue_insert_requested("q-other")
+    mw._on_queue_remove_requested("q-other")
+    mw._clear_pending_message_queue()
+    assert not changes and not visible
+    assert mw._pending_message_queue == [other] and other["text"] == "后台消息"
+
+
+def test_navigation_branch_uses_bound_stream(flow, monkeypatch):
+    mw = flow["mw"]
+    session, engine = _start_first_turn(flow, monkeypatch)
+    session.messages.append({"role": "user", "content": "第一问"})
+    engine.emit("messages_updated", list(session.messages))
+    mw._current_session_id = "stale-session"
+    mw._session_dirty = False
+    mw._create_branched_session(session.messages, "新分支")
+    flow["history_sids"].add(mw._current_session_id)
+    assert mw._current_session_id != session.session_id
+    assert not engine.stop_calls and engine.is_streaming
+    engine.emit("stream_finished", "原会话完成")
+
+
+def test_navigation_vanished_history_restores_stream(flow, monkeypatch):
+    """历史索引命中后记录消失，旧会话应仍能显示下一段正文。"""
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    session, engine = _start_first_turn(flow, monkeypatch)
+    session.messages.append({"role": "user", "content": "第一问"})
+    engine.emit("messages_updated", list(session.messages))
+    other = "ui-vanished-history"
+    _seed_session(mw, other, "旧会话", [{"role": "user", "content": "之前的问题"}])
+    flow["seeded"].add(other)
+
+    def vanished(*args, **kwargs):
+        raise LookupError("找不到历史会话")
+
+    monkeypatch.setattr(mw.backend, "restore_history", vanished)
+    assert flow["tm"]._bind_session(other) is None
+    assert mw._current_session_id == session.session_id
+    assert mw._is_streaming and not mw._session_switched
+    engine.emit("content_received", "继续更新")
+    qtbot.waitUntil(lambda: "继续更新" in mw._current_assistant_card.get_plain_text())
+    engine.emit("stream_finished", "继续更新")
+
+
+def test_navigation_missing_history_keeps_current_reply(flow, monkeypatch):
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    session, engine = _start_first_turn(flow, monkeypatch)
+    card = mw._current_assistant_card
+    mw._load_session_from_record({"session_id": "missing-history-row"})
+    qtbot.waitUntil(lambda: not mw._loading_session_id)
+    assert mw.backend.selected_session_id == session.session_id
+    assert mw._is_streaming and not mw._session_switched
+    assert mw._current_assistant_card is card
+    engine.emit("content_received", "继续更新")
+    qtbot.waitUntil(lambda: "继续更新" in card.get_plain_text())
+    engine.emit("stream_finished", "继续更新")
+
+
+@pytest.mark.parametrize("temporary", [True, False])
+def test_temporary_flag_before_first_user_added(flow, monkeypatch, temporary):
+    mw = flow["mw"]
+    monkeypatch.setattr(mw, "_temp_sessions", {})
+    mw.set_temp_scope(temporary)
+    session, engine = _start_first_turn(flow, monkeypatch)
+    assert session.is_temp is temporary
+    flow["tm"].enter_new_chat(temp_scope=not temporary)
+    flow["history_sids"].add(mw._current_session_id)
+    assert mw._current_session_id != session.session_id
+    assert session.is_temp is temporary
+    assert flow["backend"].session_runner(session.session_id).session.is_temp is temporary
+    if temporary:
+        assert session.session_id in mw._temp_sessions
+    assert engine.is_streaming
+    engine.emit("stream_finished", "完成")
+    mw.set_temp_scope(False)
+
+
+def test_delayed_cleanup_does_not_save_next_reply(flow, monkeypatch):
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    _, engine = _start_first_turn(flow, monkeypatch)
+    engine.emit("stream_finished", "第一轮结束")
+    assert not mw._is_streaming
+    mw._on_send_clicked("下一轮")
+    assert mw._is_streaming
+    saved = []
+    monkeypatch.setattr(mw, "_save_current_session_to_history", lambda: saved.append(mw._current_session_id))
+    qtbot.waitUntil(lambda: len(engine.sent) == 2)
+    assert saved == []
+    engine.emit("stream_finished", "第二轮结束")
+
+
+def test_delayed_terminal_does_not_finish_next_reply(flow, monkeypatch):
+    mw = flow["mw"]
+    sid = mw._current_session_id
+    completed = []
+    monkeypatch.setattr(mw, "_on_stream_finished", completed.append)
+    monkeypatch.setattr(mw.backend, "session_snapshot", lambda sid: {"running": False})
+    mw._on_ui_service_event(sid, {"type": "run_finished", "request_id": "old"})
+    # 新轮已提交，服务尚未回传新 request_id。
+    mw._reply_token = object()
+    mw._is_streaming = True
+    mw._deferred_send_pending = 0
+    flow["qtbot"].wait(30)
+    assert not completed
+
+
 def test_history_panel_switch_keeps_stream_and_row_has_project_icon(flow):
     """历史面板点另一个会话（_load_session_from_record）：旧会话不停流；
     活动行带会话项目 → 条上项目 icon 有值（折叠态窄条不再空白）。"""

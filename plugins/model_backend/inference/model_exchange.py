@@ -832,7 +832,9 @@ class ModelExchange(session_events_api.TurnSignals):
         try:
             from ..dependencies import session_files
 
-            return session_files.revive_vision_image_refs(out, max_total_bytes=session_files.SEND_IMAGE_TOTAL_BUDGET_BYTES)
+            restored = session_files.revive_vision_image_refs(out, max_total_bytes=session_files.SEND_IMAGE_TOTAL_BUDGET_BYTES)
+            transport = self.__dict__.get("_turn_transport")
+            return transport.fit_images(restored) if transport else restored
         except Exception as e:  # noqa: BLE001 — 物化失败按原副本发送（cache 内是 image_ref 时 provider 会拒，走重试/报错链路）
             logger.warning(f"[ModelExchange] materialize revive 失败（按 cache 副本发送）: {e}")
             return out
@@ -1817,6 +1819,7 @@ class ModelExchange(session_events_api.TurnSignals):
         self._sync_state_from_state()
         self._chunks_total_len = 0
 
+        self.close_transport()
         # 清理 HTTP 客户端和流式响应引用
         with self._stream_lock:
             self._http_client = None
@@ -1826,6 +1829,10 @@ class ModelExchange(session_events_api.TurnSignals):
         # 🔧 修复：主动压缩进程堆，让 Python 分配器归还空闲 arena 给 OS
         # 防止 RSS 在多次对话间持续增长不下降
         _compact_process_heap()
+
+    def close_transport(self):
+        if transport := self.__dict__.pop("_turn_transport", None):
+            transport.close()
 
     def _close_http_client(self) -> None:
         """在 worker 线程内关闭复用的 HTTP 客户端。
@@ -2014,17 +2021,21 @@ class ModelExchange(session_events_api.TurnSignals):
                                 observe(sid, self.id, body)
 
                         options["request_observer"] = capture
+                    client = (
+                        self._worker._get_http_client(native=True)
+                        if getattr(impl, "native_http_client", False) is True
+                        else self._worker._get_http_client()
+                    )
+                    control = current_request()
+                    if control and (turn := control.transport_session):
+                        turn.bind(control, llm_config, self.id, auth_headers, client)
                     return impl.create_stream(
                         llm_config,
                         messages,
                         tools=tools,
                         auth_headers=auth_headers,
                         api_messages=api_messages,
-                        client=(
-                            self._worker._get_http_client(native=True)
-                            if getattr(impl, "native_http_client", False) is True
-                            else self._worker._get_http_client()
-                        ),
+                        client=client,
                         cap_max_tokens=self._worker._cap_max_output_tokens,
                         **options,
                     )
@@ -3064,6 +3075,17 @@ class ModelExchange(session_events_api.TurnSignals):
                 raise
             finally:
                 self._retry_snapshot = None
+                if control.metrics:
+                    metrics = dict(control.metrics, attempts=control.sent)
+                    if "upload_end_ms" in metrics:
+                        metrics["upload_ms"] = round(metrics["upload_end_ms"] - metrics["upload_start_ms"], 1)
+                    if control.file_stats["bytes"] or control.file_stats["reused"]:
+                        metrics["files"] = control.file_stats
+                    usage = getattr(self, "_last_usage", None) or {}
+                    metrics["cache_read_tokens"] = usage.get("cache_read")
+                    metrics["ttft_ms"] = getattr(self, "_last_ttft_ms", 0) or None
+                    self._last_transport_metrics = metrics
+                    logger.info("[ModelTransport] {}", metrics)
 
     def _request_with_retries(self, messages: List[Dict], use_cache: bool, control: RequestControl):
         """
@@ -3188,6 +3210,12 @@ class ModelExchange(session_events_api.TurnSignals):
         # Responses 直接从内部消息生成 input，必须物化这份副本，否则 image_ref 会被静默丢弃。
         active_transport = self._get_chat_transport(self._resolve_transport_id(self.llm_config))
         _is_responses_transport = getattr(active_transport, "id", "") == "openai_responses"
+        if getattr(active_transport, "id", "") in ("openai_responses", "openai_chat", "anthropic_messages"):
+            from .turn_transport import TurnTransport
+
+            if "_turn_transport" not in self.__dict__:
+                self._turn_transport = TurnTransport()
+            control.transport_session = self._turn_transport
         if _is_responses_transport:
             messages = self._materialize_for_send(messages)
             api_messages = None
@@ -3290,6 +3318,8 @@ class ModelExchange(session_events_api.TurnSignals):
                     return None, None
                 control.remaining()
                 may_resend = attempt < max_retries - 1 and control.can_retry(e)
+                if may_resend and control.transport_session and control.transport_session.downgrade(e, control):
+                    continue
                 # [T16-B1] 原 except BadRequestError 独立子句合并至此：BadRequestError
                 # 是 APIError 子类，原结构从不流入 Exception 子句，守卫后语义等价。
                 # 2013 顺序修复 / Missing required arguments 恢复命中即 continue 重试，
