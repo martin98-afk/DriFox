@@ -1,6 +1,6 @@
-## [v0.8.4] - 2026-12-31 (重新发布 #3)
+## [v0.8.4] - 2026-12-31 (重新发布 #4)
 
-自上一版本（v0.8.3）以来的变更 | 提交数：28 · 文件变更：943 · +98856/-121718 | 贡献者：drifox-bot, martin98-afk
+自上一版本（v0.8.3）以来的变更 | 提交数：33 · 文件变更：945 · +98891/-121721 | 贡献者：ding ma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 - **移动端远程文件传输与分享**：移动远程插件新增文件传输能力，增强文件分享功能与界面（`8c8b3ebce` · `046b7f8a5`）。
@@ -34,6 +34,17 @@
 - **模型响应传输与运行时观测** (`36073b21e`): 调整 `response_socket` / `turn_transport` / `model_exchange` / `warm_channels` 的请求响应收发与指标上报，重构 `runtime_bridge` 连接与工具进度、观测服务，补充传输与会话回归测试。
 - **前端消息卡与附件处理** (`36073b21e`): 改进 `message_card`、`card_viewers`、`markdown_block_viewer` 渲染与图片工具（`image_utils`），调整会话事件与回复流程。
 - **成果交付与测试基础设施** (`36073b21e`): 重写 `artifacts-manager` 的可视化交付钩子并移除 `capture_preview` 工具，刷新插件清单与 `marketplace.json`，新增循环延迟基准文档与 `tests/perf/test_image_tool_loop.py` 等测试。
+
+### ✨ 新功能 (New Features) · 重新发布 #4
+- **插件组件重载回执** (`899c2cf0e`): 内核与 `extension_host` 暴露结构化插件组件 reload 回执，扩展 `runtime_status` 状态接口，补充 `docs/plugins/plugin-reload.md` 与插件运行时状态测试。
+- **运行时组件预热与图标着色** (`017e60f1e`): 引擎会话启动前预热运行时组件（失败保留原有告警与回退），自定义标题栏页签图标按激活状态着色。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #4
+- **Linux 发布 ABI 与启动事件过滤** (`af4c3a3bf`): 新增 `tools/check_linux_abi.py` 与 `tests/test_linux_abi.py` 校验 Linux 发布 ABI，稳定启动事件过滤，同步调整 `release.yml`。
+- **前端 HTTP 客户端断连** (`d096c71e4`): `frontend-gateway` 传输层优雅处理预期内的客户端断开，补充前端契约测试。
+
+### 🔄 其他变更 (Other Changes) · 重新发布 #4
+- **工作台文档与页签管理** (`af4c3a3bf`): 补充 `docs/plugins/ui-workspace.md`，调整 `tab_manager_window` 行为与测试。
 
 ## [v0.8.3] - 2026-12-31
 
