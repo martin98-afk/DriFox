@@ -435,7 +435,7 @@ class TerminalGroup(QWidget):
         for task in tasks:
             if task.status == "running":
                 running += 1
-            elif task.status == "completed" and task.returncode not in (0, None):
+            elif task.status == "failed" or (task.status == "completed" and task.returncode not in (0, None)):
                 failed += 1
         done = len(tasks) - running - failed
         if running:

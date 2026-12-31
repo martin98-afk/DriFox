@@ -547,3 +547,83 @@ def test_recover_archive_with_live_id_as_copy(env):
     assert engine.get_full_messages("same")[0]["content"] == "本地版本"
     (copy,) = [row for row in manager.get_history_list() if row["session_id"] != "same"]
     assert engine.get_full_messages(copy["session_id"])[0]["content"] == "归档版本"
+
+
+def test_project_restore_existing_file_at_directory_name(tmp_path):
+    from pathlib import Path
+
+    from plugins.storage_backend.utils.project_transfer import restore_files
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "readme").write_bytes(b"new")
+    occupied = tmp_path / "demo"
+    occupied.write_bytes(b"old")
+    result = restore_files(dict(extract_dir=source, project_name="demo"), tmp_path)
+    assert result["conflict"] and occupied.read_bytes() == b"old"
+    assert (Path(result["path"]) / "readme").read_bytes() == b"new"
+
+
+def test_project_restore_copy_failure_allows_retry(tmp_path, monkeypatch):
+    from plugins.storage_backend.utils import project_transfer
+
+    source, target = tmp_path / "source", tmp_path / "demo"
+    source.mkdir()
+    target.mkdir()
+    (target / "mine").write_bytes(b"old")
+    (source / "readme").write_bytes(b"new")
+    payload = dict(extract_dir=source, project_name="demo")
+    with monkeypatch.context() as patch:
+        def fail_copy(src, dest):
+            dest.write(b"partial")
+            raise OSError("disk full")
+
+        patch.setattr(project_transfer.shutil, "copyfileobj", fail_copy)
+        with pytest.raises(OSError, match="disk full"):
+            project_transfer.restore_files(payload, tmp_path)
+    assert list(target.iterdir()) == [target / "mine"]
+    assert not project_transfer.restore_files(payload, tmp_path)["conflict"]
+    assert (target / "readme").read_bytes() == b"new"
+
+
+def test_project_export_partial_zip_member_preserves_previous_archive(env, monkeypatch):
+    import subprocess
+
+    manager, engine, root = env
+    assert engine.save_session(_session("partial", [_msg("user", "导出")]))
+    previous = root / "saved.drifox_project"
+    previous.write_bytes(b"previous")
+    (root / "note").write_bytes(b"contents")
+    monkeypatch.setattr(manager, "_collect_git_info", lambda _: {"root": str(root)})
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0, stdout="note\0"))
+
+    def broken_write(archive, path, arcname):
+        with archive.open(arcname, "w") as entry:
+            entry.write(b"par")
+            raise OSError("read interrupted")
+
+    monkeypatch.setattr(ZipFile, "write", broken_write)
+    assert manager.export_project_archive("默认项目", output_path=str(previous)) is None
+    assert previous.read_bytes() == b"previous"
+    assert not list(root.glob(".saved.*.tmp"))
+
+
+def test_incomplete_project_reports_missing_tracked_files(env):
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend.widgets.conversation import project_mixin as ui
+
+    manager, _, root = env
+    path = root / "missing-files.drifox_project"
+    with ZipFile(path, "w") as archive:
+        archive.writestr("project.json", json.dumps({"git_file_count": 2}))
+        archive.writestr("sessions/demo.json", json.dumps(_session("demo", [_msg("user", "会话")])))
+        archive.writestr("git_files/", b"")
+    view = SimpleNamespace(
+        history_manager=manager,
+        _build_project_root_dir_map=lambda _: {},
+        _default_workspaces_dir=lambda: root / "workspace",
+    )
+    summaries = []
+    assert ui.ProjectMixin._do_import_project_archive(view, str(path), summaries=summaries)
+    assert summaries[0].startswith("⚠ ") and "缺少 2 个项目文件" in summaries[0]

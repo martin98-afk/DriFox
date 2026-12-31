@@ -492,7 +492,7 @@ class OpenAIChatTransport:
             finish_reason = getattr(choice, "finish_reason", None)
 
             if delta is not None:
-                content = getattr(delta, "content", None)
+                content = getattr(delta, "content", None) or getattr(delta, "refusal", None)
                 if content:
                     yield StreamEvent(type="content_delta", text=content)
 
@@ -555,7 +555,7 @@ class OpenAIChatTransport:
         if reasoning:
             # 思考先于正文 emit，保持 UI 思考块在前
             yield StreamEvent(type="reasoning_delta", text=reasoning)
-        content = getattr(message, "content", None)
+        content = getattr(message, "content", None) or getattr(message, "refusal", None)
         if content:
             yield StreamEvent(type="content_delta", text=content)
         for tc in getattr(message, "tool_calls", None) or []:

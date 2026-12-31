@@ -642,6 +642,8 @@ class OpenAIChatStreamSink:
         # 注意：取消路径（_is_cancelled 分支 return (False, False)）不会走到这里；
         # 空迭代（无任何 chunk）保持原有行为（兼容测试 FakeEmptyResp），不误报。
         if not ctx.is_cancelled:
+            if last_finish_reason == "cancelled":
+                raise StreamInterruptedError("服务端已取消本次回复，已保留接收到的内容。")
             if last_finish_reason == "length":
                 # max_tokens 截断：回复不完整，明确提示（保留已接收 partial）
                 raise StreamInterruptedError(

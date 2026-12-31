@@ -2,6 +2,7 @@
 
 import pytest
 
+from tests.core.test_message_log import store as store
 from tests.ui.test_followup_completion_order import send_queue
 from tests.ui.test_unified_session_flow import _start_first_turn, flow as flow
 
@@ -26,3 +27,15 @@ def test_multiline_queue_preserves_indentation_and_final_newline(flow, monkeypat
     qtbot.waitUntil(lambda: len(engine.sent) == 2)
     engine.emit("stream_finished", "第二轮结束")
     assert engine.sent[1][0] == CODE
+
+
+def test_history_preserves_indentation_in_memory_and_sqlite(store):
+    from plugins.qt_frontend.widgets.conversation.attachment_input_mixin import AttachmentInputMixin
+
+    mirror = []
+    for value in (CODE, CODE, CODE.lstrip(), "  单行  ", "单行"):
+        assert store.add_input_history(value)
+        mirror = AttachmentInputMixin._merge_input_history_cache(mirror, value)
+    expected = ["单行", CODE.lstrip(), CODE]
+    assert [row["text"] for row in store.get_input_history()] == expected
+    assert [row["text"] for row in mirror] == expected

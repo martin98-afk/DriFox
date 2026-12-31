@@ -104,6 +104,14 @@ def test_incomplete_maps_to_length(transport):
     assert events[0].finish_reason == "length"
 
 
+def test_missing_error_code_does_not_add_empty_parentheses(transport):
+    event = _ev("error", error={"message": "Unsupported parameter: image"})
+    with pytest.raises(StreamInterruptedError) as exc_info:
+        list(transport.to_events([event]))
+    assert str(exc_info.value) == "模型响应失败: Unsupported parameter: image"
+    assert exc_info.value.retryable is False
+
+
 def test_failed_event_raises(transport):
     with pytest.raises(StreamInterruptedError) as exc_info:
         list(

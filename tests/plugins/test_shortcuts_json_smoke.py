@@ -90,3 +90,48 @@ def test_fresh_ui_command_registers_with_shortcut(isolated_app_data, clean_cmd_m
 
     R.save_ui_command_shortcut("fresh:cmd", "")  # 清理
     R._shortcuts_cache = None
+
+
+def test_write_retains_external_shortcut_edits(isolated_app_data, monkeypatch):
+    from plugins.qt_frontend import ui_plugin_registry as registry
+
+    monkeypatch.setattr(registry, "_shortcuts_cache", None)
+    registry.save_ui_command_shortcut("first", "F1")
+    path = registry._get_ui_shortcuts_file()
+    path.write_bytes(b'{"first":"F3","another":"F4"}')
+    registry.save_ui_command_shortcut("mine", "F2")
+    expected = {"first": "F3", "another": "F4", "mine": "F2"}
+    assert json.loads(path.read_bytes()) == expected
+    assert registry.load_ui_command_shortcuts() == expected
+
+
+@pytest.mark.parametrize("bad", [b'{"incomplete":', b'[]', b'{"a":null}'])
+def test_unreadable_shortcuts_are_not_overwritten(isolated_app_data, monkeypatch, bad):
+    from plugins.qt_frontend import ui_plugin_registry as registry
+
+    monkeypatch.setattr(registry, "_shortcuts_cache", None)
+    path = registry._get_ui_shortcuts_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bad)
+    assert registry.save_ui_command_shortcut("next", "F2") is False
+    assert path.read_bytes() == bad
+    path.write_bytes(b'{"restored":"F3"}')
+    assert registry.load_ui_command_shortcuts() == {"restored": "F3"}
+
+
+def test_migration_commit_failure_keeps_legacy_binding(isolated_app_data, monkeypatch, clean_cmd_manager):
+    from plugins.qt_frontend import ui_plugin_registry as registry
+
+    monkeypatch.setattr(registry, "_shortcuts_cache", None)
+    registry.save_ui_command_shortcut("demo:open", "F4")
+    path = registry._get_ui_shortcuts_file()
+
+    def fail(*args):
+        raise OSError("写入失败")
+
+    monkeypatch.setattr(registry.os, "replace", fail)
+    reg = registry.UIPluginRegistry.get_instance()
+    assert reg._resolve_ui_command_shortcut("open", "demo", clean_cmd_manager) == "F4"
+    assert json.loads(path.read_bytes()) == {"demo:open": "F4"}
+    assert registry.load_ui_command_shortcuts() == {"demo:open": "F4"}
+    assert list(path.parent.iterdir()) == [path]

@@ -51,19 +51,22 @@ class InputHistoryRepository:
         """
         if not isinstance(content, str) or (not content.strip() and not attachments):
             return False
+        # 多行正文按原文去重和保存，避免改变首行缩进、末尾换行及会话引用坐标。
+        if "\n" not in content or not content.strip():
+            content = content.strip()
         # 相邻去重：最新一条完全相同则跳过
         # 旧记录维持路径数组；有会话引用才写结构化载荷，绝不把 ID 当文件路径。
         payload = {"paths": attachments or [], "refs": session_refs} if session_refs else attachments or []
         attrs_json = orjson.dumps(payload).decode("utf-8")
         latest = self._get_latest()
         if latest is not None:
-            same_text = (latest.get("content") or "").strip() == content.strip()
+            same_text = (latest.get("content") or "") == content
             latest_attrs = latest.get("attachments") or "[]"
             if same_text and latest_attrs == attrs_json:
                 return True
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         success, _ = self._db.insert_data(self.TABLE_NAME, {
-            "content": content.strip(),
+            "content": content,
             "attachments": attrs_json,
             "created_at": now,
         })

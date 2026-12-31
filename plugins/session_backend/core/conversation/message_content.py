@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import codecs
 import collections
+import math
 import re
 import threading
 import weakref
@@ -118,10 +119,32 @@ def _weak_owner_ref(owner: Any) -> Optional["weakref.ReferenceType"]:
         return None
 
 
+# 只冻结会参与规范化的尾部字段。正文中的多模态块由 _BlockSnapshots 独立检查，
+# 未落库的插件对象不能进入缓存，也不应触发复制或比较。
+_TAIL_METADATA = frozenset(
+    """
+    role _turn_id _delivery_id _team_mail timestamp ts_ms _hook_event _hook_injected
+    _interject_pending _interrupted_by_user _subagent_mail model_name provider_name config_id
+    elapsed _context_ingested elapsed_ms ttft_ms token_usage _model_transport tool_calls _partial
+    _output_phase _identity reasoning_content round_id _context_activity ptc_trace trace_phases
+    _x_idx _x_ref tool_call_id name arguments success _parallel_ids _tool_projection diff anchors
+    echarts artifacts params _image_attachments _input_attachments _session_refs _session_snapshots
+    _raw_input_text _handoff_received _handoff_content
+    """.split()
+)
+
+
 def _msg_feature(msg: Any, tail: bool = False):
     """尾部直接比较不可变正文，避免等长改写漏检。首部用作字典键，不哈希长文本。"""
     if isinstance(msg, dict):
         content = msg.get("content")
+        if tail:
+            metadata = {
+                k: deepcopy(v) if isinstance(v, (dict, list, tuple)) else v
+                for k, v in msg.items()
+                if k in _TAIL_METADATA
+            }
+            return (content if isinstance(content, str) else id(content), metadata)
         reasoning = msg.get("reasoning_content")
         identity = msg.get("_identity")
         return (
@@ -147,24 +170,9 @@ def _msg_feature(msg: Any, tail: bool = False):
             msg.get("model_name", ""),
             msg.get("provider_name", ""),
             msg.get("config_id", ""),
-            msg.get("elapsed"),
+            elapsed if isinstance(elapsed := msg.get("elapsed"), (int, float, str)) else None,
             msg.get("_context_ingested", False),
-            (
-                # 流式收尾可以只补计量或工具参数。冻结可变字段，避免嵌套修改与旧缓存共用引用。
-                msg.get("elapsed_ms"),
-                msg.get("ttft_ms"),
-                deepcopy(msg["token_usage"]) if "token_usage" in msg else None,
-                deepcopy(msg["_model_transport"]) if "_model_transport" in msg else None,
-                deepcopy(msg["tool_calls"]) if "tool_calls" in msg else None,
-                bool(msg.get("_partial")),
-                phase if isinstance(phase := msg.get("_output_phase"), str) else None,
-                identity.copy() if isinstance(identity, dict) else None,
-                reasoning if isinstance(reasoning, str) else None,
-                content if isinstance(content, str) else id(content),
-                len(content) if isinstance(content, (bytes, list)) else None,
-            )
-            if tail
-            else (id(content), len(content) if isinstance(content, (list, bytes)) else None, id(reasoning), id(identity)),
+            (id(content), len(content) if isinstance(content, (list, bytes)) else None, id(reasoning), id(identity)),
         )
     return None
 
@@ -895,7 +903,9 @@ def normalize_tool_call(tool_call: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(tool_call, dict):
         return None
 
-    function = tool_call.get("function", {}) or {}
+    function = tool_call.get("function", {})
+    if not isinstance(function, dict):
+        return None
     function_name = str(function.get("name", "") or "").strip()
     function_arguments = function.get("arguments", "{}")
     if isinstance(function_arguments, dict):
@@ -1086,7 +1096,7 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         normalized["content"] = raw_content
         if role == "user":
             params = message.get("params")
-            normalized["params"] = dict(params) if isinstance(params, dict) else {}
+            normalized["params"] = deepcopy(params) if params and isinstance(params, dict) else {}
         elif (phase := message.get("_output_phase")) in _OUTPUT_PHASES:
             normalized["_output_phase"] = intern(phase) if type(phase) is str else phase
         if model := message.get("model_name"):
@@ -1099,7 +1109,7 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     # 工具执行分阶段耗时 {perm, exec, other, total}（毫秒，运行时 写入）
     ptc_trace = message.get("ptc_trace")
     if isinstance(ptc_trace, dict):
-        normalized["ptc_trace"] = ptc_trace
+        normalized["ptc_trace"] = deepcopy(ptc_trace)
 
     phases = message.get("trace_phases")
     if isinstance(phases, dict) and phases:
@@ -1126,7 +1136,7 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         if clean_identity.get("name"):
             normalized["_identity"] = clean_identity
     if isinstance(message.get("_subagent_mail"), dict) and message["_subagent_mail"]:
-        normalized["_subagent_mail"] = dict(message["_subagent_mail"])
+        normalized["_subagent_mail"] = deepcopy(message["_subagent_mail"])
     if role == "user" and message.get("_hook_event") == "TeamMail" and message.get("_team_mail"):
         normalized["_team_mail"] = team_mail_envelope(message["_team_mail"])
 
@@ -1134,7 +1144,7 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         content = content_to_text(raw_content)
         if content:
             normalized["content"] = content
-        if calls := message.get("tool_calls"):
+        if isinstance(calls := message.get("tool_calls"), (list, tuple)):
             tool_calls = [item for call in calls if (item := normalize_tool_call(call))]
             if tool_calls:
                 normalized["tool_calls"] = tool_calls
@@ -1160,8 +1170,15 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
             normalized["provider_name"] = str(message.get("provider_name"))
         if message.get("config_id"):
             normalized["config_id"] = str(message.get("config_id"))
-        if message.get("elapsed") is not None:
-            normalized["elapsed"] = float(message["elapsed"])
+        if (elapsed := message.get("elapsed")) is not None and not isinstance(elapsed, bool):
+            # 老记录可能以字符串保存秒数。无效的可选耗时不能阻止整段历史打开。
+            try:
+                seconds = float(elapsed)
+            except (TypeError, ValueError, OverflowError):
+                pass
+            else:
+                if math.isfinite(seconds):
+                    normalized["elapsed"] = seconds
         # 单次 LLM 调用耗时（毫秒，运行时 写入）—— 持久化后重新加载
         # 会话也能看到真实耗时，不再依赖只存在于内存里的实时信号。
         llm_ms = message.get("elapsed_ms")
@@ -1213,7 +1230,7 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         # _write_extras 全删全插造成历史参数数据静默丢失（2026-09-12 回归）。
         # 保留「键缺失」语义，让剥离状态穿透保存链可见。
         if "arguments" in message:
-            normalized["arguments"] = message.get("arguments")
+            normalized["arguments"] = deepcopy(message["arguments"])
         normalized["success"] = bool(message.get("success", True))
         if message.get("_context_ingested"):
             normalized["_context_ingested"] = True
@@ -1252,7 +1269,7 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
             if mail is not None:
                 normalized["_subagent_mail"] = mail
         params = message.get("params")
-        normalized["params"] = dict(params) if isinstance(params, dict) else {}
+        normalized["params"] = deepcopy(params) if params and isinstance(params, dict) else {}
         # 图片附件路径标记（UI 恢复会话时渲染缩略图预览用），同 _hook_event 一样
         # 必须显式保留，否则会被 consolidate_messages 剥掉
         atts = message.get("_image_attachments")
@@ -1264,9 +1281,9 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         if isinstance(input_atts, list) and input_atts:
             normalized["_input_attachments"] = [str(p) for p in input_atts if p]
         if isinstance(message.get("_session_refs"), list) and message["_session_refs"]:
-            normalized["_session_refs"] = message["_session_refs"]
+            normalized["_session_refs"] = deepcopy(message["_session_refs"])
             if isinstance(message.get("_session_snapshots"), dict):
-                normalized["_session_snapshots"] = message["_session_snapshots"]
+                normalized["_session_snapshots"] = deepcopy(message["_session_snapshots"])
         raw_input = message.get("_raw_input_text")
         if isinstance(raw_input, str) and (raw_input or normalized.get("_input_attachments")):
             normalized["_raw_input_text"] = raw_input

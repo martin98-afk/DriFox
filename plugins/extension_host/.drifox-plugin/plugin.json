@@ -39,6 +39,7 @@
     "service.foundation:dispatch",
     "service.foundation:event_bus",
     "service.foundation:execution",
+    "service.foundation:file_transaction",
     "service.foundation:http_client",
     "service.foundation:info_bar_guard",
     "service.foundation:log_routes",

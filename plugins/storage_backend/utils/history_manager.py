@@ -19,6 +19,7 @@ import time
 import uuid
 import zipfile
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -523,8 +524,6 @@ class HistoryManager:
         self._streaming_ids: set[str] = set()
         self._failed_records: dict[str, dict] = {}
         self._failed_parts: dict[str, list[tuple]] = {}
-        # 绑定发起回复时的正文版本。片段重试期间不能从数据库重新取最新版本。
-        self._stream_versions: dict[str, str | None] = {}
         self._retry_timer = None
         # 🛡️ 在飞写盘计数：_do_save 起线程前把自己登记进来，线程结束（含失败/早退）
         # 时注销。flush / flush_async / 关窗路径据此等待「已交给后台但还没落盘」的写，
@@ -3512,6 +3511,17 @@ class HistoryManager:
     def writes_message_log(self) -> bool:
         return self._use_sqlite and isinstance(self._session_store, SessionStreamCapability)
 
+    @cached_property
+    def _stream_versions(self) -> dict[str, str | None]:
+        # 热更新前创建的历史管理器也可能有未交付的片段。只从原内存快照恢复归属，
+        # 重试时不能绑定数据库中刚被其他写入方替换的新正文。
+        if getattr(self._session_store, "supports_stream_version", False) is not True:
+            return {}
+        return {
+            sid: (self._failed_records.get(sid) or self._history_by_id.get(sid) or {}).get("content_version")
+            for sid in self._streaming_ids
+        }
+
     def _forget_writes(self, session_id: str):
         self._invalidate_snapshot(session_id)
         self._streaming_ids.discard(session_id)
@@ -3555,7 +3565,11 @@ class HistoryManager:
                         self._mark_cache_dirty()
                 if sid not in self._failed_parts:
                     self._streaming_ids.discard(sid)
-                    self._stream_versions.pop(sid, None)
+                    if record.get("messages") == [] and "content_version" in record:
+                        # 清空与正常结算不同，迟到的旧片段不能把空会话重新写活。
+                        self._stream_versions[sid] = None
+                    else:
+                        self._stream_versions.pop(sid, None)
                 elif sid in self._stream_versions:
                     # 仅当前写入方已通过版本校验的同轮插话变更可迁移待写队列。
                     self._stream_versions[sid] = record["content_version"]
@@ -3606,6 +3620,8 @@ class HistoryManager:
     def append_stream_part(self, sid: str, field: str, piece: str, model: str, config: str, *, replace_tail=None) -> bool:
         with self._history_lock:
             if getattr(self._session_store, "supports_stream_version", False) is True:
+                if sid in self._failed_records and self._failed_records[sid].get("messages") == []:
+                    return False
                 if sid not in self._stream_versions:
                     record = self._failed_records.get(sid) or self._history_by_id.get(sid)
                     if record is None:
@@ -3879,7 +3895,11 @@ class HistoryManager:
             return {}
         with self._history_lock:
             return {
-                sid: (self._failed_records.get(sid), list(self._failed_parts.get(sid, ())), self._stream_versions.get(sid))
+                sid: (
+                    self._failed_records.get(sid),
+                    list(self._failed_parts.get(sid, ())),
+                    self._stream_versions.get(sid),
+                )
                 for sid in self._failed_records.keys() | self._failed_parts.keys()
             }
 
@@ -4319,6 +4339,7 @@ class HistoryManager:
             skipped["超过 500 个文件上限"] = len(files) - 500
         for rel_path in files[:500]:
             path = Path(git_root) / rel_path
+            before = len(zf.infolist())
             try:
                 if not path.is_file() or path.is_symlink():
                     skipped["缺失或非普通文件"] += 1
@@ -4328,6 +4349,9 @@ class HistoryManager:
                     zf.write(path, arcname=f"git_files/{rel_path}")
                     added += 1
             except OSError as exc:
+                # ZipFile.write 中途失败也可能已提交截断的成员，不能把它当作跳过并替换旧包。
+                if len(zf.infolist()) != before:
+                    raise
                 logger.warning(f"[HistoryManager] 未能导出 {rel_path}: {exc}")
                 skipped["读取失败"] += 1
         return added, dict(skipped)
@@ -4412,7 +4436,12 @@ class HistoryManager:
                         logger.warning(f"[HistoryManager] 读取 git_info.json 失败: {e}")
 
                 # ── 提取 git_files 到临时目录 ──
-                git_file_entries = [n for n in zf.namelist() if n.startswith("git_files/")]
+                git_file_entries = [
+                    n for n in zf.namelist() if n.startswith("git_files/") and not n.endswith("/")
+                ]
+                declared = meta.get("git_file_count")
+                if isinstance(declared, int):
+                    result["missing_files"] = max(0, declared - len(set(git_file_entries)))
                 if git_file_entries:
                     # 不复用同名项目的暂存目录，第二次导入不能清空上次尚未恢复的文件。
                     result["file_errors"] = []

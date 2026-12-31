@@ -13,7 +13,7 @@ from ..contracts.request_control import RequestControl, proxy_fingerprint
 from .response_socket import ResponsesSocket
 
 
-def build_client(key, base, native):
+def build_client(key, base, native, preparation=None):
     if native:
         from ..dependencies import model_http
 
@@ -21,7 +21,10 @@ def build_client(key, base, native):
     from ..dependencies import http_client
 
     return http_client.build_openai_client(
-        api_key=key, base_url=base or None, timeout=httpx.Timeout(600.0, connect=60.0)
+        api_key=key,
+        base_url=base or None,
+        timeout=httpx.Timeout(600.0, connect=60.0),
+        **({"preparation": preparation} if preparation is not None else {}),
     )
 
 
@@ -47,7 +50,7 @@ def _close(pair):
 
 
 class IdleChannels:
-    def __init__(self, limit=8, ttl=25):
+    def __init__(self, limit=8, ttl=55):
         self.lock = threading.Lock()
         self.idle = OrderedDict()
         self.limit = limit
@@ -133,7 +136,11 @@ class WarmChannels:
 
         if probe.ws_url:
             self.pending.append(_start(connect))
-        self.pending.insert(0, _start(build_client, str(config.get("API_KEY") or ""), config["API_URL"], native))
+        self.preparation = {}
+        phases = self.preparation if protocol == "openai_chat" else None
+        self.pending.insert(
+            0, _start(build_client, str(config.get("API_KEY") or ""), config["API_URL"], native, phases)
+        )
 
     def close(self):
         self.stopped.set()
@@ -161,8 +168,10 @@ class WarmChannels:
             start = time.monotonic()
             for future in self.pending:
                 while not future.done():
+                    # 请求截止异常同样继承 TimeoutError，不能被下面的轮询超时吞掉。
+                    interval = min(0.05, control.remaining())
                     try:
-                        future.result(timeout=min(0.05, control.remaining()))
+                        future.result(timeout=interval)
                     except TimeoutError:
                         continue
                     except Exception:
@@ -170,7 +179,9 @@ class WarmChannels:
                         return None
                 if future.exception():
                     return None
+            control.remaining()
             control.preparation = {"prepare_wait_ms": round((time.monotonic() - start) * 1000, 1)}
+            control.preparation.update(self.preparation)
             if len(self.pending) > 1:
                 control.preparation["preconnect_ms"] = self.connect_ms
             resources = [f.result() for f in self.pending]

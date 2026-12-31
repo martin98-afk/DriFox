@@ -252,3 +252,80 @@ def test_cleanup_legacy_shortcut_only_removes_generated_template(monkeypatch, tm
     write_text_keep_eol(path, template)
     cards._cleanup_legacy_shortcut_md("custom:widget")
     assert not path.exists()
+
+
+def test_failed_ui_save_keeps_existing_fallback(monkeypatch, tmp_path):
+    cards = _load_cards()
+    monkeypatch.setattr(cards, "_get_user_custom_cmd_dir", lambda: tmp_path)
+    monkeypatch.setattr(cards, "_ensure_user_custom_plugin", lambda: None)
+    monkeypatch.setattr(cards, "_is_ui_plugin_command", lambda name: True)
+    monkeypatch.setattr(cards, "_caps", lambda cap: lambda: {"save_shortcut": lambda *_: False})
+    path = tmp_path / "ui.md"
+    original = cards._make_minimal_cmd_file("ui", "示例", "F4").encode()
+    path.write_bytes(original)
+    assert cards.ShortcutManagerCard._save_custom_shortcut(None, "ui", "", "F8") is False
+    assert path.read_bytes() == original
+
+
+def test_invalid_command_header_cannot_claim_success(monkeypatch, tmp_path):
+    cards = _load_cards()
+    monkeypatch.setattr(cards, "_get_user_custom_cmd_dir", lambda: tmp_path)
+    monkeypatch.setattr(cards, "_ensure_user_custom_plugin", lambda: None)
+    monkeypatch.setattr(cards, "_is_ui_plugin_command", lambda name: False)
+    path = tmp_path / "note.md"
+    path.write_bytes(b"---\nunfinished: true\n")
+    assert cards.ShortcutManagerCard._save_custom_shortcut(None, "note", "", "F8") is False
+    assert path.read_bytes() == b"---\nunfinished: true\n"
+
+
+def test_conflict_reassignment_rolls_back_md_if_json_cannot_commit(monkeypatch, tmp_path):
+    cards = _load_cards()
+    monkeypatch.setattr(cards, "_get_user_custom_cmd_dir", lambda: tmp_path)
+    monkeypatch.setattr(cards, "_ensure_user_custom_plugin", lambda: None)
+    monkeypatch.setattr(cards, "_is_ui_plugin_command", lambda name: name == "ui")
+    monkeypatch.setattr(cards, "_caps", lambda cap: lambda: {"save_shortcuts": lambda *_: False})
+    path = tmp_path / "custom.md"
+    original = b"---\r\nshortcut: F4\r\n---\r\nuser text\n"
+    path.write_bytes(original)
+    assert not cards._save_bindings([("custom", "", ""), ("ui", "", "F4")])
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_confirmed_transfer_updates_markdown_and_ui_once(qtbot, monkeypatch, tmp_path):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import drifox_zero.sdk as sdk
+    from plugins.qt_frontend import ui_plugin_registry as registry
+
+    cards = _load_cards()
+    folder = tmp_path / "commands"
+    folder.mkdir()
+    path = folder / "local.md"
+    path.write_bytes(b"---\r\nshortcut: Ctrl+K\r\ntype: function\r\n---\r\nbody\n")
+    config = tmp_path / "shortcuts.json"
+    config.write_bytes(b'{"before":"Ctrl+K", "other":"F9"}')
+    monkeypatch.setattr(registry, "_shortcuts_cache", None)
+    monkeypatch.setattr(registry, "_get_ui_shortcuts_file", lambda: config)
+    monkeypatch.setattr(cards, "_get_user_custom_cmd_dir", lambda: folder)
+    monkeypatch.setattr(cards, "_ensure_user_custom_plugin", lambda: None)
+    monkeypatch.setattr(cards, "_is_ui_plugin_command", lambda name: name != "local")
+    reloaded = Mock()
+    api = {"reload": reloaded, "save_shortcuts": registry.update_ui_command_shortcuts}
+    monkeypatch.setattr(cards, "_caps", lambda cap: lambda: api)
+    dialog = SimpleNamespace(confirmed=SimpleNamespace(connect=lambda fn: fn()), exec_=lambda: None)
+    monkeypatch.setattr(sdk, "ConfirmDialog", lambda **kwargs: dialog)
+    card = cards.ShortcutManagerCard(embedded=True)
+    qtbot.addWidget(card)
+    card._all_commands = [
+        {"name": "local", "shortcut": "Ctrl+K"},
+        {"name": "before", "shortcut": "Ctrl+K"},
+        {"name": "after", "shortcut": ""},
+    ]
+    card._pending_cmd = "after"
+    card._on_key_captured("Ctrl+K")
+    reloaded.assert_called_once_with()
+    assert path.read_bytes() == b"---\r\ntype: function\r\n---\r\nbody\n"
+    assert json.loads(config.read_bytes()) == {"before": "", "other": "F9", "after": "Ctrl+K"}

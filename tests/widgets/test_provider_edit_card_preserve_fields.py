@@ -279,3 +279,14 @@ def test_apply_provider_save_empty_string_overrides():
 
     assert saved[cid]["server_id"] == "", "空串是显式值，必须覆盖旧值"
     assert saved[cid]["API_URL"] == "https://api.example.com/v1", "未提及的键保留"
+
+
+def test_provider_change_endpoint_keeps_plugin_fields():
+    row = {"API_URL": "https://old.invalid", "plugin_setting": {"level": 3}, "name": "旧"}
+    key = compute_provider_config_id(row)
+    data = {key: row}
+    draft = {"config_id": key, "API_URL": "https://new.invalid", "name": ""}
+    new = apply_provider_save(data, draft, "测试")
+    assert new != key and list(data) == [new]
+    assert data[new]["name"] == ""
+    assert data[new]["plugin_setting"] == {"level": 3}

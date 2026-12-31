@@ -120,3 +120,42 @@ def test_terminal_source_reload_preserves_tasks_and_retires_them_on_unload(plugi
         for name in tuple(sys.modules):
             if name == "drifox_terminal" or name.startswith("drifox_terminal."):
                 sys.modules.pop(name)
+
+
+def test_terminal_read_error_marks_task_failed(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from plugins.terminal.drifox_terminal import tasks
+
+    terminal = Mock(pid=42)
+    terminal.read.side_effect = OSError("PTY disconnected")
+    monkeypatch.setattr(tasks, "PlatformPty", lambda *args, **kwargs: terminal)
+    manager = tasks.BackgroundTaskManager()
+    task = tasks.TerminalTask("test", tmp_path, tmp_path, {"prepare": lambda *_: ("shell", [])}, "")
+    manager._tasks[task.task_id] = task
+    try:
+        task.run(manager._emit)
+        row = manager.snapshot()[0]
+        assert row["failed"] and row["returncode"] is None
+        assert "PTY disconnected" in row["tail"]
+        terminal.close.assert_called_once()
+    finally:
+        task.discard_record()
+
+
+def test_terminal_thread_start_failure_releases_log_and_pty(tmp_path, monkeypatch):
+    import io
+    from unittest.mock import Mock
+
+    from plugins.terminal.drifox_terminal import tasks
+
+    terminal, record = Mock(pid=42), io.BytesIO()
+    manager = tasks.BackgroundTaskManager()
+    with monkeypatch.context() as patch:
+        patch.setattr(tasks, "PlatformPty", lambda *args, **kwargs: terminal)
+        patch.setattr(tasks.tempfile, "TemporaryFile", lambda *_: record)
+        patch.setattr(tasks.threading.Thread, "start", Mock(side_effect=RuntimeError("busy")))
+        task_id, error = manager.start("test", workspace=tmp_path, policy={"prepare": lambda *_: ("shell", [])})
+    assert not task_id and "busy" in error and not manager.snapshot()
+    terminal.close.assert_called_once()
+    assert record.closed

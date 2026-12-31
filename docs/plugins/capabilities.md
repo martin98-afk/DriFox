@@ -869,6 +869,8 @@ stop = caps.inject(["stream.subscribe"], bind_stream)
 | `team.member.open` | medium | UI 从当前会话进入同队成员，或核验原信与运行归属后进入跨团队、已离队的发件人会话 |
 | `team.session` | **high** | 团队面板的状态查询、创建、返回和离开，以及历史会话恢复、归档和进入成员会话 |
 
+`command.reload` 提供单项保存和批量改绑，两者都返回保存是否成功。单项 `save_shortcut(name, "")` 恢复默认键。批量 `save_shortcuts(changes)` 以命令名为键，空字符串显式禁用原绑定，`None` 恢复默认键。批量更改一次写入 `shortcuts.json`，读取失败时保留原文件。保存成功后调用 `reload()` 刷新命令。
+
 自绘设置页可在清单顶层声明 `"config_keys": ["provider", "state"]`。这些键不生成自动配置卡。`write(key, value)` 与 `write({"provider": "one", "state": {}})` 都会先校验全部键，再合并保存一次，成功后逐键发布 `plugin.config.changed`。`read(key, default)` 读取单项，`read()` 可同时读取表单生效值和已保存的自管键。读写仍需分别声明对应的配置能力。
 
 `caps["plugin.control"]()` 的 `suppress_watcher(duration=180.0)` 接受有限的非负秒数。安装流程应在 `finally` 里配对调用 `resume_watcher()`。每次恢复只释放当前插件实例的一次暂停，不能结束其它插件的安装或宿主配置同步。实例释放时宿主清理其持有的暂停，监听器也会检查超时和撤权。

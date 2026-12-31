@@ -28,6 +28,9 @@ def test_retry_binding(store, tmp_path, monkeypatch, operation, exit_recovery):
         locker.close()
         store._db._conn.execute("PRAGMA busy_timeout=5000")
     assert hm._failed_parts[sid]
+    if operation == "replace":
+        # 模拟补写前热更新，旧实例还没有新字段。
+        hm.__dict__.pop("_stream_versions")
 
     with monkeypatch.context() as patch:
         patch.setattr(SessionStore, "_instance", None)
@@ -96,7 +99,8 @@ def test_light_fields_preserve_other_values(store, field, value, legacy):
     assert store.save_session(_session("s", light))
     assert light[0] == before
     saved = store.get_full_messages("s")
-    assert saved[:2] == [dict(original, **{field: value}), original]
+    for row, expected in zip(saved[:2], [dict(original, **{field: value}), original], strict=True):
+        assert {k: v for k, v in row.items() if k not in ("_x_idx", "_x_ref")} == expected
 
 
 @pytest.mark.parametrize("operation", ["replace", "edit", "move", "commit", "change_question"])
@@ -125,3 +129,36 @@ def test_pending_interjection_change(store, monkeypatch, tmp_path, operation, qu
     rows = store.get_full_messages("s")
     partial = [r["content"] for r in rows if r.get("_partial")]
     assert partial == ([] if operation in ("commit", "change_question") else ["开头后续"])
+
+
+def test_local_clear_rejects_late_stream_and_allows_next_question(store, tmp_path, monkeypatch):
+    hm = history(store, monkeypatch, tmp_path)
+    assert hm.save_session([_msg("user", "问题 A")], session_id="s")
+    assert hm.append_stream_part("s", "content", "回答 A", "", "")
+    assert hm.save_cleared_session("s")
+    assert not hm.append_stream_part("s", "content", "迟到的 A", "", "")
+    assert store.get_full_messages("s") == []
+    assert hm.save_session([_msg("user", "问题 B")], session_id="s")
+    assert hm.append_stream_part("s", "content", "回答 B", "", "")
+    assert [row["content"] for row in store.get_full_messages("s")] == ["问题 B", "回答 B"]
+
+
+def test_stale_exit_record_conflicts_instead_of_repeating_on_each_restart(store, tmp_path, monkeypatch):
+    hm = history(store, monkeypatch, tmp_path)
+    monkeypatch.setattr(hm, "_retry_later", lambda: None)
+    assert hm.save_session([_msg("user", "问题 A")], session_id="s")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "save_session", lambda *_: False)
+        with pytest.raises(OSError):
+            hm.update_session_by_id("s", [_msg("user", "问题 A"), _msg("assistant", "旧回答")])
+    assert store.save_session(_session("s", [_msg("user", "新问题")]))
+    store._backup_pending(hm.pending_for_exit(store))
+    store.close()
+    reopened = SessionStore(str(tmp_path))
+    try:
+        assert [row["content"] for row in reopened.get_full_messages("s")] == ["新问题"]
+        directory = tmp_path / "pending-sessions"
+        assert not list(directory.glob("*.pending"))
+        assert len(list(directory.glob("*.conflict"))) == 1
+    finally:
+        reopened.close()

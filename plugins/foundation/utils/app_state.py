@@ -35,7 +35,8 @@ def _state_file():
     return get_app_data_dir() / "cache" / "app_state.json"
 
 
-_version = None
+_UNREAD = object()
+_version = _UNREAD
 _pending: dict = {}
 _submit = None
 
@@ -53,16 +54,16 @@ def _read(path):
 def _load_locked() -> dict:
     global _cache, _version
     path = _state_file()
-    version = stamp(path)
-    if _cache is None:
-        _pending.clear()
-    elif _version == version:
-        return _cache
     try:
+        version = stamp(path)
+        if _cache is not None and _version == version:
+            return _cache
         data = _read(path)
     except (OSError, ValueError) as exc:
+        # 未能读取不意味着没有待保存内容。下次访问重试，同时保留最近一次可用的值。
+        _version = _UNREAD
         logger.warning(f"[AppState] 读取失败，保留未保存的状态: {exc}")
-        return _pending
+        return {**(_cache or {}), **_pending}
     if version is None and _submit is None:
         _migrate_from_config_locked(data)
     _cache = {**data, **_pending}
@@ -124,7 +125,8 @@ def _set(key, value, save):
     global _version
     with _lock:
         data = _load_locked()
-        if data.get(key) != value:
+        previous = data.get(key)
+        if key not in data or type(previous) is not type(value) or previous != value:
             data[key] = _pending[key] = deepcopy(value)
         if not save or not _pending:
             return
@@ -135,4 +137,5 @@ def _set(key, value, save):
         _commit(changes)
     with _lock:
         _pending.clear()
-        _version = None
+        # None 是文件确实不存在的版本，不能拿它代表刚刚写完后尚未确认的版本。
+        _version = _UNREAD

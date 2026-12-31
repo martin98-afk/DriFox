@@ -106,7 +106,7 @@ def open_folder(path: str) -> bool:
                 os.startfile(folder)  # type: ignore[attr-defined]  # noqa: S606
             else:
                 # Linux/macOS fallback：调用系统默认应用打开文件夹
-                webbrowser.open(f"file:///{folder.replace(os.sep, '/')}")
+                return webbrowser.open(Path(folder).absolute().as_uri())
             return True
     except Exception:
         pass

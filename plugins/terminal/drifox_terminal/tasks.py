@@ -97,6 +97,7 @@ class TerminalTask:
 
     def run(self, notify):
         pending = ""
+        outcome = "completed"
         try:
             while not self.stopping.is_set():
                 try:
@@ -125,8 +126,9 @@ class TerminalTask:
                 elif action is None:
                     self.stopping.wait(0.015)
         except EOFError as exc:
-            self.returncode = exc.args[0]
+            self.returncode = exc.args[0] if exc.args else None
         except Exception as exc:
+            outcome = "failed"
             self._append(f"\r\n[终端错误：{exc}]\r\n")
         finally:
             try:
@@ -134,7 +136,7 @@ class TerminalTask:
                 del self.terminal
             finally:
                 with self._lock:
-                    self.status = "stopped" if self.stopping.is_set() else "completed"
+                    self.status = "stopped" if self.stopping.is_set() else outcome
                     self.finished_at = time.monotonic()
                 notify(self.status, self, "")
 
@@ -175,7 +177,10 @@ class BackgroundTaskManager:
                     task.thread.start()
                 except RuntimeError:
                     del self._tasks[task.task_id]
-                    task.terminal.close()
+                    try:
+                        task.terminal.close()
+                    finally:
+                        task.discard_record()
                     raise
                 self._emit("started", task, command)
             self.tasks_for_window(window_id)
@@ -239,7 +244,7 @@ class BackgroundTaskManager:
                 "cwd": str(task.cwd),
                 "pid": task.pid,
                 "status": task.status,
-                "failed": task.status == "completed" and task.returncode not in (0, None),
+                "failed": task.status == "failed" or (task.status == "completed" and task.returncode not in (0, None)),
                 "returncode": task.returncode,
                 "elapsed": max(0.0, end - task.started_at),
                 "tail": task.tail(2),

@@ -264,11 +264,12 @@ def query_suggestions(limit: int = 50) -> List[Tuple[str, str]]:
 
 def search_history(keyword: str, limit: int = 100) -> List[dict]:
     """按关键词搜索历史"""
-    pattern = f"%{keyword}%"
+    literal = keyword.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    pattern = f"%{literal}%"
     return _query(
         "搜索历史",
         "SELECT url, title, visited_at, visit_count FROM history "
-        "WHERE url LIKE ? OR title LIKE ? ORDER BY visited_at DESC LIMIT ?",
+        "WHERE url LIKE ? ESCAPE '!' OR title LIKE ? ESCAPE '!' ORDER BY visited_at DESC LIMIT ?",
         (pattern, pattern, limit),
     )
 

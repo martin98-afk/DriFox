@@ -1223,6 +1223,8 @@ class ProjectMixin(ConversationHost):
                 warnings = []
                 if result.get("missing"):
                     warnings.append(f"项目包缺少 {result['missing']} 个会话文件")
+                if result.get("missing_files"):
+                    warnings.append(f"项目包缺少 {result['missing_files']} 个项目文件")
                 for key, label in (("pending", "等待重试"), ("failed", "导入失败"), ("file_errors", "文件解包失败")):
                     items = result.get(key)
                     if items:

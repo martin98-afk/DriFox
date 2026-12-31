@@ -442,12 +442,29 @@ class MarketplaceSourceManager:
         "claude-community"），而插件 _marketplace 统一用源名；合并/状态
         徽标按源名匹配，避免「旧数据不移除导致列表翻倍」。
         """
+        if not isinstance(market_data, dict) or not isinstance(market_data.get("plugins"), list):
+            raise ValueError("市场数据缺少有效的插件列表")
+        plugins = market_data["plugins"]
+        valid = [
+            p for p in plugins if isinstance(p, dict) and isinstance(p.get("name"), str) and p["name"].strip()
+        ]
+        if plugins and not valid:
+            raise ValueError("市场数据没有可识别的插件条目")
+        market_data["plugins"] = valid
         market_data.setdefault("_marketplace", name)
-        for plugin in market_data.get("plugins", []) or []:
-            if not isinstance(plugin, dict):
-                continue
+        for plugin in valid:
             plugin.setdefault("_marketplace", name)
             plugin.setdefault("_marketplace_source", src)
+
+    def _read_cache(self, path: Path, name: str, src: dict) -> dict:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self._tag_cached_plugins(data, name, src)
+        # 旧版只有条目记录来源。同名源改地址或分支后不能复用原目录。
+        if data.get("_marketplace_source", src) != src or any(
+            plugin["_marketplace_source"] != src for plugin in data["plugins"]
+        ):
+            raise ValueError("市场源已变更")
+        return data
 
     def _candidate_urls(self, url: str) -> List[str]:
         """市场清单拉取候选（按序尝试，全部失败才报错）
@@ -524,8 +541,7 @@ class MarketplaceSourceManager:
             age = time.time() - cache_file.stat().st_mtime
             if age < 3600:  # 1 小时 TTL
                 try:
-                    data = json.loads(cache_file.read_text(encoding="utf-8"))
-                    self._tag_cached_plugins(data, name, src)
+                    data = self._read_cache(cache_file, name, src)
                     self._record_status(
                         name,
                         ok=True,
@@ -559,6 +575,9 @@ class MarketplaceSourceManager:
                     "plugins": [],
                     "_error": f"Unsupported source: {src_type}",
                 }
+            # 在覆盖缓存前验证；格式异常与请求失败使用相同的回退路径。
+            self._tag_cached_plugins(market_data, name, src)
+            market_data["_marketplace_source"] = src
         except Exception as e:
             if name == "__tmp__":
                 logger.debug(f"[Marketplace] 验证拉取市场失败 (预期内): {e}")
@@ -566,8 +585,7 @@ class MarketplaceSourceManager:
                 logger.error(f"[Marketplace] 拉取市场 {name} 失败: {e}")
             if cache_file.exists():
                 try:
-                    data = json.loads(cache_file.read_text(encoding="utf-8"))
-                    self._tag_cached_plugins(data, name, src)
+                    data = self._read_cache(cache_file, name, src)
                     # 失败回退缓存：状态记失败（error 保留原因），数据仍可用
                     self._record_status(
                         name,
@@ -581,13 +599,6 @@ class MarketplaceSourceManager:
                     pass
             self._record_status(name, ok=False, error=str(e))
             return {"name": name, "description": "", "plugins": [], "_error": str(e)}
-
-        # 确保 plugins 字段存在
-        if "plugins" not in market_data:
-            market_data["plugins"] = []
-
-        # 为每个插件标记来源市场
-        self._tag_cached_plugins(market_data, name, src)
 
         # 缓存：写失败仅告警，不阻断已拉取的数据（目录可能因 cwd 变化而缺失）
         try:
@@ -654,7 +665,7 @@ class MarketplaceSourceManager:
                         cur = 0
                     existing["downloads"] = cur + dl
                 else:
-                    all_plugins[name] = plugin
+                    all_plugins[name] = dict(plugin)
 
         return list(all_plugins.values()), marketplaces, errors
 

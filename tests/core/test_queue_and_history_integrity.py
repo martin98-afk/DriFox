@@ -98,3 +98,43 @@ def test_mutable_values_do_not_rewrite_old_snapshots(field):
     after = consolidate_messages(messages)
     assert before[0][field]["a"]["name"] == "旧"
     assert after[0][field]["a"]["name"] == "新"
+
+
+@pytest.mark.parametrize("broken", ["legacy", ["old"], 42])
+def test_one_unreadable_tool_entry_does_not_hide_other_calls_or_history(repo, broken):
+    valid = {"id": "ok", "function": {"name": "read", "arguments": "{}"}}
+    messages = [
+        {"role": "user", "content": "问题"},
+        {"role": "assistant", "content": "已有正文", "tool_calls": [{"id": "bad", "function": broken}, valid]},
+        {"role": "tool", "tool_call_id": "ok", "content": "结果"},
+    ]
+    session = ChatSession(messages=messages)
+    assert repo.save(session.to_dict())
+    restored = repo.get_full_messages(session.session_id)
+    assert [row["content"] for row in restored] == ["问题", "已有正文", "结果"]
+    assert [call["id"] for call in restored[1]["tool_calls"]] == ["ok"]
+
+
+@pytest.mark.parametrize("field,value", [("tool_calls", 42), ("elapsed", "未知"), ("elapsed", {}), ("elapsed", "nan")])
+def test_invalid_optional_metadata_does_not_block_reopening_text(field, value):
+    raw = {"role": "assistant", "content": "可恢复正文", field: value}
+    assert consolidate_messages([raw]) == [{"role": "assistant", "content": "可恢复正文"}]
+
+
+def test_withdrawal_listener_cannot_reinsert_the_same_request():
+    service = ConversationService()
+    seen = []
+
+    def replay(sid, event):
+        if event.get("dropped"):
+            seen.append(service.send(sid, "不应重发", request_id=event["request_id"], followup=True))
+
+    service.subscribe("s", replay)
+    try:
+        service.send("s", "第一条", request_id="first")
+        service.send("s", "排队中", request_id="q", followup=True)
+        assert service.edit_followup("s", "q")
+        assert seen == [""]
+        assert service.pending_count("s") == 0
+    finally:
+        service.forget_session("s")

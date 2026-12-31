@@ -68,7 +68,12 @@ class _BoundListener:
 
     def __init__(self, callback, cleanup):
         self.owner_id = id(callback.__self__)
-        self.owner = weakref.ref(callback.__self__, cleanup)
+        owner = callback.__self__
+        try:
+            self.owner = weakref.ref(owner, cleanup)
+        except TypeError:
+            # 未声明 __weakref__ 的槽对象只能随显式退订或插件卸载释放。
+            self.owner = lambda: owner
         self.function = weakref.ref(callback.__func__, cleanup)
 
     def __call__(self):

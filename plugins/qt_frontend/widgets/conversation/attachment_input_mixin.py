@@ -31,6 +31,11 @@ from ..bottom_input_area import (
 from .helpers import image_path_to_data_uri as _image_path_to_data_uri, persist_original_attachment
 
 
+def _history_text(text: str) -> str:
+    """与发送入口保持一致，多行代码的首行缩进和尾部换行属于正文。"""
+    return text if "\n" in text and text.strip() else text.strip()
+
+
 def _expand_file_references(text: str, paths: list[str], embedded=(), session_refs=None) -> tuple[str, list[str]]:
     """只消费属于本次附件的标记。普通双括号、代码缩进及路径内部空白原样保留。"""
     if "[[" not in text or not (paths or embedded):
@@ -135,22 +140,22 @@ class AttachmentInputMixin:
     def _merge_input_history_cache(cache: list, text: str, attachments: Optional[list] = None, limit: int = 50) -> list:
         """[I12] 输入历史内存镜像维护（与 InputHistoryRepository 同口径纯函数）。
 
-        - 相邻去重：与镜像首条完全相同（text 去空白 + attachments JSON 序列化
+        - 相邻去重：与镜像首条完全相同（单行文本去首尾空白 + attachments JSON 序列化
           等价）跳过——与 InputHistoryRepository.add 的相邻去重语义一致
         - 最新在前 prepend、截断 limit（存储层 get_all LIMIT 50 同值）
         - 正文和附件同时为空才跳过；纯媒体也可通过历史回填。
         """
-        clean_text = (text or "").strip()
+        clean_text = _history_text(text or "")
         if not clean_text and not attachments:
             return cache
         new_attrs_json = json.dumps(attachments or []).decode("utf-8")
         if cache:
             first = cache[0]
             if isinstance(first, dict):
-                first_text = str(first.get("text") or "").strip()
+                first_text = _history_text(str(first.get("text") or ""))
                 first_attrs_json = json.dumps(first.get("attachments") or []).decode("utf-8")
             else:  # 兼容旧形态（load_history 对纯字符串同款转换）
-                first_text = str(first).strip()
+                first_text = _history_text(str(first))
                 first_attrs_json = json.dumps([]).decode("utf-8")
             if first_text == clean_text and first_attrs_json == new_attrs_json:
                 return cache
@@ -185,14 +190,15 @@ class AttachmentInputMixin:
                 self._input_history_unseeded = history is None
                 cache = list(history or [])
             refs = []
+            text = _history_text(text)
             if isinstance(getattr(self.input_area, "_session_refs", None), list):
-                refs = self.input_area.session_references(text.strip())
+                refs = self.input_area.session_references(text)
             merged = self._merge_input_history_cache(cache, text, attachments)
             if (
                 merged is cache and cache and isinstance(cache[0], dict)
                 and (cache[0].get("_session_refs") or []) != refs
             ):
-                merged = [{"text": text.strip(), "attachments": list(attachments or [])}, *cache[:49]]
+                merged = [{"text": text, "attachments": list(attachments or [])}, *cache[:49]]
             if refs:
                 merged[0]["_session_refs"] = refs
             self._input_history_cache = merged

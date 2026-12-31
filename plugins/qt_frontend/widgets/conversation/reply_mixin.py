@@ -471,7 +471,10 @@ class ReplyMixin(ConversationHost):
 
         draft_key = None
         if not user_text and attachment_paths is None:
-            user_text = self.input_area.toPlainText().strip()
+            user_text = self.input_area.toPlainText()
+            # 多行代码的首行缩进和末尾换行属于原文，空白输入仍按空消息处理。
+            if "\n" not in user_text or not user_text.strip():
+                user_text = user_text.strip()
             if not preserve_input and not hook_event and (self._is_streaming or self._deferred_send_pending > 0):
                 # 只合并同一份未派发的输入。定时任务、主动重发及重新输入的相同文字仍是独立请求。
                 draft_key = (
@@ -1384,8 +1387,9 @@ class ReplyMixin(ConversationHost):
 
     def _on_queue_edit_requested(self, msg_id: str, new_text: str):
         """排队卡片编辑保存：更新队列条目文本并刷新卡片"""
-        new_text = new_text.strip()
-        if not new_text:
+        if "\n" not in new_text:
+            new_text = new_text.strip()
+        if not new_text.strip():
             return
         entry = _visible_queue_entry(self, msg_id)
         if entry is not None:

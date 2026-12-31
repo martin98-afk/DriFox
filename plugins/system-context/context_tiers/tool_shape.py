@@ -150,7 +150,7 @@ def _load_json(text: str, string_limit: int) -> tuple[Any, bool] | None:
     if not _has_candidate_long_string(text, string_limit):
         return None
     try:
-        data = json.loads(text.strip())
+        data = tool_result_persister.load_tool_json(text)
     except Exception:
         return None
     return data, _contains_long_string(data, string_limit)

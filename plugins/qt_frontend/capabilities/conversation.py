@@ -181,7 +181,11 @@ def _command_reload(host: Any):
 
         from .. import ui_plugin_registry as ui_entries
 
-        return {"reload": reload_all, "save_shortcut": ui_entries.save_ui_command_shortcut}
+        return {
+            "reload": reload_all,
+            "save_shortcut": ui_entries.save_ui_command_shortcut,
+            "save_shortcuts": ui_entries.update_ui_command_shortcuts,
+        }
 
     return api
 

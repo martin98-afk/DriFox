@@ -648,34 +648,66 @@ class DownloadThread(Worker):
         # 应用更新代理配置（direct/prefix 强制直连，http 转发，system 跟随系统）
         update_proxy.apply_to_session(self.session)
 
+    def _cancelled(self):
+        return self.is_canceled or self.isInterruptionRequested()
+
+    def _download(self, response):
+        import tempfile
+
+        response.raise_for_status()
+        # requests 会解压响应，压缩传输的 Content-Length 不能与写盘字节数直接比较。
+        encoding = response.headers.get("content-encoding", "").lower()
+        length = response.headers.get("content-length") if encoding in ("", "identity") else None
+        total = int(length) if length is not None else None
+        expected = getattr(self, "expected_size", None)
+        target = Path(self.file_path)
+        downloaded, last = 0, -1
+        with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".part", delete_on_close=False) as stream:
+            for chunk in response.iter_content(chunk_size=128 * 1024):
+                if self._cancelled():
+                    return False
+                if not chunk:
+                    continue
+                stream.write(chunk)
+                downloaded += len(chunk)
+                if size := expected or total:
+                    progress = min(99, downloaded * 100 // size)
+                    if progress > last:
+                        self.progress_signal.emit(progress)
+                        last = progress
+            if self._cancelled():
+                return False
+            if not downloaded or any(n is not None and downloaded != n for n in (total, expected)):
+                raise OSError("安装包大小与预期不符，请重新下载")
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            if self._cancelled():
+                return False
+            os.replace(stream.name, target)
+        return True
+
     def run(self):
+        from contextlib import closing
+
         try:
-            response = self.session.get(self.url, headers=self.headers, stream=True, timeout=10)
-            response.raise_for_status()
-
-            total_size = int(response.headers.get('content-length', 0))
-            downloaded = 0
-
-            with open(self.file_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=1024):
-                    if self.is_canceled:  # 每次读取前检查取消标志
-                        f.close()
-                        os.remove(self.file_path)  # 删除不完整文件
-                        self.canceled_signal.emit()
-                        return
-                    if chunk:
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        if total_size > 0:
-                            progress = int((downloaded / total_size) * 100)
-                            self.progress_signal.emit(progress)
-
-            self.finished_signal.emit(self.file_path)
-        except Exception as e:
-            if not self.is_canceled:  # 非取消情况才触发错误信号
-                self.error_signal.emit(str(e))
+            if self._cancelled():
+                self.canceled_signal.emit()
+                return
+            with closing(self.session.get(self.url, headers=self.headers, stream=True, timeout=10)) as response:
+                downloaded = self._download(response)
+            if downloaded:
+                self.progress_signal.emit(100)
+                self.finished_signal.emit(self.file_path)
+            else:
+                self.canceled_signal.emit()
+        except Exception as exc:
+            if self._cancelled():
+                self.canceled_signal.emit()
+            else:
+                self.error_signal.emit(str(exc))
         finally:
-            self.session.close()  # 确保释放网络资源
+            self.session.close()
 
 
 class AsyncUpdateChecker(Worker):

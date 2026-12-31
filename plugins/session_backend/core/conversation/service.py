@@ -115,7 +115,7 @@ class ConversationService:
         self._queues: dict[str, deque[PendingRequest]] = {}
         self._running: dict[str, PendingRequest] = {}
         # 仅保留轮次标识、成功标记和是否续发，不持有正文、附件或执行器。
-        self._completed: OrderedDict[str, deque[tuple[str, bool, bool]]] = OrderedDict()
+        self._completed: OrderedDict[str, deque[tuple[str, bool | None, bool]]] = OrderedDict()
         self._release_hooks: list[ReleaseHook] = []
         self._deferred_hooks: list[tuple[ReleaseHook, str, turns.Version | None]] = []
         # 等待用户交互的挂起载荷（permission_requested / question_requested）
@@ -169,7 +169,7 @@ class ConversationService:
             if run is not None:
                 run.handoff = None
             self.activity_table.remove(session_id)
-            self._clear_queue_locked(session_id)
+            self._clear_queue_locked(session_id, forget=True)
             self._seq.pop(session_id, None)
             self._recent_locked().pop(session_id, None)
             pending = self._pending.pop(session_id, None)
@@ -313,8 +313,9 @@ class ConversationService:
             if any(r.request_id == rid for r in pending):
                 return rid
             completed = self._recent_locked().get(session_id, ())
-            if any(previous == rid for previous, _, _ in completed):
-                return rid
+            for previous, ok, _ in reversed(completed):
+                if previous == rid:
+                    return rid if ok is not None else ""
             if followup and parent_request_id and not self._can_follow_locked(session_id, parent_request_id):
                 return ""
             rt = self._ensure_runtime_locked(session_id, self._clock())
@@ -340,11 +341,21 @@ class ConversationService:
         self._dispatch_all(dispatches)
         return rid
 
-    def _recent_locked(self) -> OrderedDict[str, deque[tuple[str, bool, bool]]]:
+    def _recent_locked(self) -> OrderedDict[str, deque[tuple[str, bool | None, bool]]]:
         # 热重载前已存在的服务实例不再经过 __init__。
         if not hasattr(self, "_completed"):
             self._completed = OrderedDict()
         return self._completed
+
+    def _remember_locked(self, request: PendingRequest, succeeded: bool | None) -> None:
+        """None 表示运行前已撤回，阻止同 ID 重放，但不改变实际执行过的轮次顺序。"""
+        completed = self._recent_locked()
+        sid = request.session_id
+        recent = completed.setdefault(sid, deque(maxlen=128))
+        recent.append((request.request_id, succeeded, request.followup))
+        completed.move_to_end(sid)
+        if len(completed) > 256:
+            completed.popitem(last=False)
 
     def _can_follow_locked(self, sid: str, parent: str) -> bool:
         """允许跟随原请求及其连续成功的续发。遇到独立新轮、失败或停止即断开。"""
@@ -361,6 +372,10 @@ class ConversationService:
             if not current.followup:
                 return False
         for rid, ok, followup in reversed(self._recent_locked().get(sid, ())):
+            if ok is None:
+                if rid == parent:
+                    return False
+                continue
             if not ok:
                 return False
             if rid == parent:
@@ -383,6 +398,7 @@ class ConversationService:
                 request.extra = dict(extra, _turn_id=request_id)
                 return True
             queue.remove(request)
+            self._remember_locked(request, None)
             if not queue:
                 self._clear_queue_locked(sid)
         self._notify_dropped([request])
@@ -400,8 +416,11 @@ class ConversationService:
             run.handoff = (window_id, dict(expected_session_id=sid, title=title, content=content, text=text), guard)
             return True
 
-    def _clear_queue_locked(self, session_id: str) -> list[PendingRequest]:
+    def _clear_queue_locked(self, session_id: str, *, forget: bool = False) -> list[PendingRequest]:
         dropped = self._queues.pop(session_id, ())
+        if not forget:
+            for request in dropped:
+                self._remember_locked(request, None)
         rt = self._runtimes.get(session_id)
         if rt is not None:
             exclusive = getattr(rt.runner, "exclusive_request_id", "")
@@ -459,6 +478,7 @@ class ConversationService:
                 if request is None:
                     return False
                 queue.remove(request)
+                self._remember_locked(request, None)
                 if rt is not None and getattr(rt.runner, "exclusive_request_id", "") == request_id:
                     rt.runner.exclusive_request_id = ""
                 if not queue:
@@ -605,6 +625,8 @@ class ConversationService:
                     if queue:
                         dropped = [r for r in queue if r.followup]
                         if dropped:
+                            for request in dropped:
+                                self._remember_locked(request, None)
                             self._queues[session_id] = deque(r for r in queue if not r.followup)
                             if not self._queues[session_id]:
                                 self._clear_queue_locked(session_id)
@@ -886,12 +908,7 @@ class ConversationService:
     def _finish_run_locked(self, session_id: str, succeeded: bool) -> None:
         if run := self._running.pop(session_id, None):
             # 与派发共用锁，先登记完成再允许监听者重入。冷却释放后仍能去重。
-            completed = self._recent_locked()
-            recent = completed.setdefault(session_id, deque(maxlen=128))
-            recent.append((run.request_id, succeeded, run.followup))
-            completed.move_to_end(session_id)
-            if len(completed) > 256:
-                completed.popitem(last=False)
+            self._remember_locked(run, succeeded)
             turns.release(self, (session_id, run.request_id))
         rt = self._runtimes.get(session_id)
         if rt is not None:
@@ -975,7 +992,8 @@ class ConversationService:
                 rt = self._runtimes.get(session_id)
                 runner = rt.runner if rt is not None else None
                 # 锁外派发前复核：期间被 stop/forget 收掉的请求不得再打到（可能已清理的）runner
-                still_current = bool(rt is not None and rt.run_active and rt.current_request_id == req.request_id)
+                # 删除再恢复的会话可以复用两个 ID，必须核对仍是原来的请求对象。
+                still_current = rt is not None and rt.run_active and self._running.get(session_id) is req
                 version = self.session_version(session_id) if still_current else None
             if version is None:
                 continue

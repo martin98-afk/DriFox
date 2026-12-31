@@ -171,3 +171,21 @@ def test_shortcuts_json_isolated_file(isolated_app_data):
     R.save_ui_command_shortcut("x:y", "Ctrl+5")
     f = isolated_app_data / "plugins/user-custom/shortcuts.json"
     assert json.loads(f.read_text(encoding="utf-8")) == {"x:y": "Ctrl+5"}
+
+
+def test_conflict_clear_suppresses_default_until_restore(isolated_app_data, clean_cmd_manager, clean_registry):
+    from plugins.qt_frontend import ui_plugin_registry as registry
+    from plugins.session_backend.core.commands.command_manager import CommandType
+
+    clean_cmd_manager.register(
+        name="cmd", command_type=CommandType.FUNCTION, description="旧命令", shortcut="F6", source="plugin:demo"
+    )
+    assert registry.update_ui_command_shortcuts({"cmd": "", "other": "F6"})
+    registry._shortcuts_cache = None
+    clean_registry.register_ui_command(
+        name="cmd", description="同源入口", handler=lambda _: None, owner="demo", override_external=False
+    )
+    assert clean_cmd_manager.get_command("cmd").shortcut == ""
+    assert registry.load_ui_command_shortcuts() == {"cmd": "", "other": "F6"}
+    assert registry.save_ui_command_shortcut("cmd", "")
+    assert registry.load_ui_command_shortcuts() == {"other": "F6"}

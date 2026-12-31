@@ -12,6 +12,7 @@
 """
 
 import threading
+import time
 
 import httpx
 from loguru import logger
@@ -123,7 +124,14 @@ class _StripAuthTransport(httpx.HTTPTransport):
         return super().handle_request(request)
 
 
-def build_openai_client(api_key: str, base_url: str, timeout=None, extra_headers=None):
+def _preload_in_background():
+    try:
+        preload_openai_resources()
+    except Exception:
+        logger.debug("SDK 预加载失败，交给请求线程重试")
+
+
+def build_openai_client(api_key: str, base_url: str, timeout=None, extra_headers=None, *, preparation=None):
     """构造 OpenAI client。
 
     参数：
@@ -132,26 +140,61 @@ def build_openai_client(api_key: str, base_url: str, timeout=None, extra_headers
         timeout: SDK 超时（float / httpx.Timeout），None 表示不覆盖默认
         extra_headers: client 级默认请求头（如 OpenCode 的 x-opencode-session、
             服务商伪装头）；由 resolve_extra_headers 解析后传入
+        preparation: 会话首次 Chat 请求允许并行准备 HTTPS 时传入的耗时记录。
 
     返回：
         openai.OpenAI 实例。api_key 为空时不发送 Authorization 头。
     """
-    from .model_http import LOCAL_MODEL_MOUNTS, instrument_client
+    from .model_http import LOCAL_MODEL_MOUNTS, instrument_client, preconnect_https
+
+    api_key = (api_key or "").strip()
+    # 只在首次 SDK 导入有等待时并行握手，热路径使用 SDK 原生客户端。
+    raw = None
+    if (
+        preparation is not None
+        and not _OPENAI_RESOURCES_LOADED
+        and api_key
+        and base_url
+        and base_url.startswith("https://")
+        and httpx.URL(base_url).host not in {"localhost", "127.0.0.1", "::1"}
+    ):
+        if not _OPENAI_RESOURCES_LOCK.locked():
+            threading.Thread(target=_preload_in_background, name="ModelSdkColdStart", daemon=True).start()
+        # 对齐 OpenAI 默认 HTTP/1.1 客户端的连接上限、重定向及请求超时。
+        raw = instrument_client(
+            httpx.Client(
+                timeout=timeout,
+                follow_redirects=True,
+                limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100),
+            )
+        )
+        start = time.monotonic()
+        if preconnect_https(raw, base_url):
+            preparation["preconnect_ms"] = round((time.monotonic() - start) * 1000, 1)
+        else:
+            raw.close()
+            raw = None
 
     # 预加载仍在进行时，先等待同一把锁，避免两个线程按相反顺序导入 SDK。
-    preload_openai_resources()
-    from openai import OpenAI
+    try:
+        preload_openai_resources()
+        from openai import OpenAI
+    except Exception:
+        if raw is not None:
+            raw.close()
+        raise
 
     # 版本一致性自检（进程级一次）：插件 deps 带进第二份 httpx 时提前留痕
     _check_http_stack_hygiene()
 
-    api_key = (api_key or "").strip()
     kwargs: dict = {"api_key": api_key or _PLACEHOLDER_API_KEY, "base_url": base_url}
     if timeout is not None:
         kwargs["timeout"] = timeout
     if extra_headers:
         kwargs["default_headers"] = {str(k): str(v) for k, v in dict(extra_headers).items()}
-    if not api_key:
+    if raw is not None:
+        kwargs["http_client"] = raw
+    elif not api_key:
         # 免 key 调用：自定义 transport 剥离 authorization 头；
         # verify 传系统证书链 context（None 时 httpx 走默认 certifi 验证）
         kwargs["http_client"] = httpx.Client(
@@ -165,8 +208,14 @@ def build_openai_client(api_key: str, base_url: str, timeout=None, extra_headers
         kwargs["http_client"] = DefaultHttpxClient(mounts=LOCAL_MODEL_MOUNTS)
     # 发送次数归调用方管理，SDK 不再套第二层重试。
 
-    client = OpenAI(**kwargs, max_retries=0)
-    instrument_client(client._client)
+    try:
+        client = OpenAI(**kwargs, max_retries=0)
+    except Exception:
+        if raw is not None:
+            raw.close()
+        raise
+    if raw is None:
+        instrument_client(client._client)
     return client
 
 

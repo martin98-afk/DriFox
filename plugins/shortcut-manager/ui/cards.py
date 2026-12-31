@@ -19,7 +19,7 @@ from drifox_zero.sdk import (
     use,
 )
 from loguru import logger
-from PyQt5.QtCore import QEvent, QPoint, QRect, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QIODevice, QPoint, QRect, QSaveFile, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont, QFontMetrics, QKeyEvent, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractButton,
@@ -105,6 +105,7 @@ def _ensure_user_custom_plugin():
             logger.info("[ShortcutManager] user-custom 插件清单已自动创建并注册")
     except Exception as e:
         logger.warning(f"[ShortcutManager] 创建 user-custom 插件清单失败: {e}")
+        raise
 
 
 def _find_original_cmd_file(cmd_name: str) -> Optional[Path]:
@@ -209,7 +210,76 @@ def _restore_command_shortcut(cmd_name: str, path: Path) -> None:
         _, _, shortcut = _shortcut_field(default)
     restored = _upsert_frontmatter_shortcut(content, shortcut)
     if restored != content:
-        path.write_text(restored, encoding="utf-8", newline="")
+        _write_command(path, restored.encode("utf-8"))
+
+
+def _write_command(path: Path, data: bytes):
+    output = QSaveFile(str(path))
+    output.setDirectWriteFallback(False)
+    if not output.open(QIODevice.WriteOnly):
+        raise OSError(output.errorString())
+    if output.write(data) != len(data):
+        output.cancelWriting()
+        raise OSError(output.errorString())
+    if not output.commit():
+        raise OSError(output.errorString())
+
+
+def _save_bindings(bindings: list[tuple[str, str, str]]) -> bool:
+    """先准备所有命令，最后一次提交 UI 快捷键。失败时只撤回本次写入的内容。"""
+    written = []
+    try:
+        folder = _get_user_custom_cmd_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        _ensure_user_custom_plugin()
+        files, ui = {}, {}
+        for name, description, shortcut in bindings:
+            if _is_ui_plugin_command(name):
+                ui[name] = shortcut
+                continue
+            path = folder / f"{_safe_filename(name)}.md"
+            if path in files:
+                raise ValueError(f"命令覆盖文件重名: {path.name}")
+            before = path.read_bytes() if path.exists() else None
+            source = path if before is not None else _find_original_cmd_file(name)
+            if source:
+                content = (before if before is not None else source.read_bytes()).decode("utf-8")
+                if _shortcut_field(content)[1] < 0:
+                    raise ValueError(f"命令头不完整: {source.name}")
+                content = _upsert_frontmatter_shortcut(content, shortcut)
+            else:
+                content = _make_minimal_cmd_file(name, description, shortcut)
+            files[path] = before, content.encode("utf-8")
+
+        for path, (before, data) in files.items():
+            if (path.read_bytes() if path.exists() else None) != before:
+                raise OSError(f"{path.name} 已被修改")
+            _write_command(path, data)
+            written.append((path, before, data))
+        if ui:
+            api = _caps("command.reload")()
+            if len(ui) == 1 and next(iter(ui.values())):
+                ok = api["save_shortcut"](*next(iter(ui.items())))
+            else:
+                ok = api["save_shortcuts"](ui)
+            if ok is False:
+                raise OSError("无法保存 UI 快捷键")
+    except Exception as exc:
+        logger.error(f"[ShortcutManager] 快捷键保存失败: {exc}")
+        for path, before, data in reversed(written):
+            try:
+                if path.read_bytes() != data:
+                    logger.warning(f"[ShortcutManager] 已保留其他编辑: {path.name}")
+                elif before is None:
+                    path.unlink()
+                else:
+                    _write_command(path, before)
+            except OSError as error:
+                logger.error(f"[ShortcutManager] 无法恢复 {path.name}: {error}")
+        return False
+    for name in ui:
+        _cleanup_legacy_shortcut_md(name)
+    return True
 
 
 # ── 冲突 / 作用域判定 ──
@@ -947,6 +1017,7 @@ class ShortcutManagerCard(QWidget):
             self._on_edit(matches[0]._cmd_name)
 
     def _on_search(self, text: str, *, reorder=False):
+        self._edit_hint.setText("回车修改")
         # 搜索覆盖完整索引，优先构建命中项。已经生成的行仅切换可见性。
         query = _search_text(text)
         chord = _key_chord(query)
@@ -1205,74 +1276,24 @@ class ShortcutManagerCard(QWidget):
             if not confirmed:
                 return
 
-            # ── 覆盖冲突：清空被覆盖命令的快捷键 ──
-            for conflict in conflicts:
-                conflict_info = None
-                for c in self._all_commands:
-                    if c["name"] == conflict["name"]:
-                        conflict_info = c
-                        break
-                if conflict_info:
-                    self._save_custom_shortcut(
-                        cmd_name=conflict["name"],
-                        description=conflict_info.get("description", ""),
-                        shortcut="",
-                    )
-
-        success = self._save_custom_shortcut(
-            cmd_name=cmd_name,
-            description=cmd_info.get("description", ""),
-            shortcut=key_str,
-        )
-
-        # 所有文件写入完成，只重载一次（不依赖 watchfiles 异步热更新防抖）
-        _reloader = _caps("command.reload")
-        if _reloader is not None:
-            _reloader()["reload"]()
-
-        if success:
-            QTimer.singleShot(300, self._refresh)
+        if conflicts:
+            changes = [(item["name"], item.get("description", ""), "") for item in conflicts]
+            changes.append((cmd_name, cmd_info.get("description", ""), key_str))
+            saved = _save_bindings(changes)
+        else:
+            saved = self._save_custom_shortcut(cmd_name, cmd_info.get("description", ""), key_str)
+        if not saved:
+            self._edit_hint.setText("保存失败，请检查快捷键配置后重试")
+            self._edit_hint.show()
+            return
+        self._edit_hint.setText("回车修改")
+        reloader = _caps("command.reload")
+        if reloader is not None:
+            reloader()["reload"]()
+        QTimer.singleShot(300, self._refresh)
 
     def _save_custom_shortcut(self, cmd_name: str, description: str, shortcut: str) -> bool:
-        """保存自定义快捷键：基于原始命令文件完整复制，仅修改 shortcut 字段
-
-        不再使用 _make_minimal_cmd_file（会丢失 argument-hint / parameters / mutex_groups），
-        而是找到原始 .md 文件 → 复制全部内容 → 在 frontmatter 中添加/覆盖 shortcut → 保存到 user-custom。
-        """
-        try:
-            cmd_dir = _get_user_custom_cmd_dir()
-            cmd_dir.mkdir(parents=True, exist_ok=True)
-            safe_name = _safe_filename(cmd_name)
-            dest_path = cmd_dir / f"{safe_name}.md"
-
-            # 确保 user-custom 插件被 PluginManager 发现（创建清单如不存在）
-            _ensure_user_custom_plugin()
-
-            # UI 插件命令：快捷键存 shortcuts.json（名字原样，不经 md 文件名安全化），
-            # 并清理历史兜底 md，防止重启后注册出孤儿命令
-            if _is_ui_plugin_command(cmd_name):
-                _caps("command.reload")()["save_shortcut"](cmd_name, shortcut)
-                _cleanup_legacy_shortcut_md(cmd_name)
-                logger.info(f"[ShortcutManager] 已保存(UI): /{cmd_name} → {shortcut}")
-                return True
-
-            # 1. 找到原始命令文件
-            original = dest_path if dest_path.exists() else _find_original_cmd_file(cmd_name)
-            if original:
-                content = original.read_text(encoding="utf-8", newline="")
-                # 2. 修改 frontmatter 中的 shortcut
-                content = _upsert_frontmatter_shortcut(content, shortcut)
-            else:
-                # 兜底：找不到原始文件时生成最小化文件
-                logger.warning(f"[ShortcutManager] 未找到 /{cmd_name} 的原始文件，使用最小化模板")
-                content = _make_minimal_cmd_file(cmd_name, description, shortcut)
-
-            dest_path.write_text(content, encoding="utf-8", newline="")
-            logger.info(f"[ShortcutManager] 已保存: /{cmd_name} → {shortcut}")
-            return True
-        except Exception as e:
-            logger.error(f"[ShortcutManager] 保存失败: {e}")
-            return False
+        return _save_bindings([(cmd_name, description, shortcut)])
 
     # ── 恢复系统配置 ──
 
@@ -1280,7 +1301,8 @@ class ShortcutManagerCard(QWidget):
         try:
             # UI 插件命令：从 shortcuts.json 删除（并清理历史兜底 md）
             if _is_ui_plugin_command(cmd_name):
-                _caps("command.reload")()["save_shortcut"](cmd_name, "")
+                if _caps("command.reload")()["save_shortcut"](cmd_name, "") is False:
+                    raise OSError("无法恢复 UI 快捷键")
                 _cleanup_legacy_shortcut_md(cmd_name)
                 logger.info(f"[ShortcutManager] 已恢复: /{cmd_name}")
                 _reloader = _caps("command.reload")
@@ -1305,6 +1327,8 @@ class ShortcutManagerCard(QWidget):
             QTimer.singleShot(300, self._refresh)
         except Exception as e:
             logger.error(f"[ShortcutManager] 恢复失败: {e}")
+            self._edit_hint.setText("恢复失败，请检查快捷键配置后重试")
+            self._edit_hint.show()
 
     # ── 关闭 ──
 

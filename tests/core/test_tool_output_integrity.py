@@ -86,3 +86,21 @@ def test_unicode_log_with_lone_surrogate_can_be_clipped():
     clipped = module.truncate_middle(text, 100)
     assert clipped.startswith("begin?") and clipped.endswith("error ? end")
     assert "tokens truncated" in clipped
+
+
+@pytest.mark.parametrize("fields", ['"id":1234567890123456789012345', '"n":0.1234567890123456789', '"n":1,"n":2'])
+def test_json_persistence_does_not_change_fields(store, fields):
+    text = "{" + fields + ',"payload":"' + "x" * 60000 + '"}'
+    rows, stats = store.process([{"content": text}])
+    saved = Path(stats.file_paths[0]).read_text(encoding="utf-8")
+    assert fields in "".join(saved.split())
+    assert "1.2345678901234568e+24" not in rows[0]["content"]
+    assert "0.12345678901234568" not in rows[0]["content"]
+
+
+@pytest.mark.parametrize("fields", ['"n":0.1234567890123456789', '"n":1,"n":2', '"n":1e500'])
+def test_json_shape_keeps_original_if_values_would_change(fields):
+    shape = import_module("plugins.system-context.context_tiers.tool_shape")
+    text = "{" + fields + ',"payload":"' + "x" * 9000 + '"}'
+    assert shape.shape_json_text(text) == text
+    assert shape.shape_json_with_save(text, lambda _: pytest.fail("不应写入")) is None

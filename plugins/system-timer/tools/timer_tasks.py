@@ -161,21 +161,36 @@ def _parse_fire_at(value: Any) -> tuple[Optional[int], Optional[datetime], str]:
             break
         except ValueError:
             continue
-    if target is None:
+    time_only = target is None
+    if time_only:
         for fmt in ("%H:%M:%S", "%H:%M"):
             try:
                 hhmm = datetime.strptime(text, fmt)
             except ValueError:
                 continue
             target = now.replace(hour=hhmm.hour, minute=hhmm.minute, second=hhmm.second, microsecond=0)
-            if target <= now:
-                target += timedelta(days=1)
             break
     if target is None:
         return None, None, f"无法解析 fire_at：{text}，支持 'YYYY-MM-DD HH:MM[:SS]' 或 'HH:MM[:SS]'"
-    if target <= now:
-        return None, None, f"fire_at 指定的时刻 {target:%Y-%m-%d %H:%M:%S} 已过去"
-    return max(1, math.ceil((target - now).total_seconds())), target, ""
+    # 本地钟表可能跳过一小时，或在回拨时同一时刻出现两次。只向单调时钟提交实际秒差。
+    now_stamp = now.timestamp()
+    for day in range(2 if time_only else 1):
+        wall = target + timedelta(days=day)
+        valid = False
+        for fold in (0, 1):
+            candidate = wall.replace(fold=fold)
+            try:
+                stamp = candidate.timestamp()
+                if datetime.fromtimestamp(stamp) != wall:
+                    continue
+            except (OSError, OverflowError, ValueError):
+                continue
+            valid = True
+            if stamp > now_stamp:
+                return math.ceil(stamp - now_stamp), candidate, ""
+        if not valid and not (time_only and wall <= now):
+            return None, None, f"fire_at 指定的本地时刻 {wall:%Y-%m-%d %H:%M:%S} 不存在或超出系统范围"
+    return None, None, f"fire_at 指定的时刻 {target:%Y-%m-%d %H:%M:%S} 已过去"
 
 
 def _timer_impl(tool_ctx, **kwargs) -> ToolResult:

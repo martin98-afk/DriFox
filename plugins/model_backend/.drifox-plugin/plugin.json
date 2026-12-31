@@ -22,7 +22,7 @@
         "type": "bool",
         "default": true,
         "label": "提前准备和短时复用模型连接",
-        "description": "同一 HTTPS 会话的连接最多空闲 25 秒。切换模型、凭据或代理后重新建立。"
+        "description": "同一 HTTPS 会话的连接最多空闲 55 秒。切换模型、凭据或代理后重新建立。"
       },
       {
         "key": "responses_prewarm",

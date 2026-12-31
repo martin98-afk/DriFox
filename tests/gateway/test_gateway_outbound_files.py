@@ -141,3 +141,22 @@ def test_failed_native_send_does_not_publish_files(tmp_path, monkeypatch):
     assert adapter.file_calls == [str(doc)]
     assert adapter.text_calls and doc.name in adapter.text_calls[0]
     assert str(doc) not in adapter.text_calls[0] and "https://" not in adapter.text_calls[0]
+
+
+def test_split_reply_handles_parentheses_in_attachment_names(tmp_path):
+    from im_services.core.attachments import split_reply
+
+    folder = tmp_path / "导出 (1)"
+    folder.mkdir()
+    img, doc = folder / "图 (1).png", folder / "报告 (2).pdf"
+    for path in (img, doc):
+        path.write_bytes(b"test")
+    link = "[参考](https://example.invalid/a(b))"
+    assert split_reply(f"{link}\n![图]({img})\n[附件]({doc})") == (link, [str(img)], [str(doc)])
+
+
+def test_incomplete_image_marker_does_not_remove_text_before_valid_image(tmp_path):
+    image = tmp_path / "plot.png"
+    image.write_bytes(b"image")
+    prefix = "![占位] 这里是分析结论。"
+    assert _extract_markdown_images(f"{prefix}![结果]({image})") == (prefix, [str(image)])

@@ -223,13 +223,20 @@ class _OutputText:
             self.last_position = position
         yield StreamEvent(type="content_delta", text=text)
 
+    @staticmethod
+    def part_text(part: Any) -> str:
+        # 拒答也是面向用户的回复，与普通正文共用按段补齐和去重逻辑。
+        kind = _ev_get(part, "type")
+        if kind == "refusal":
+            return _ev_get(part, "refusal") or ""
+        return (_ev_get(part, "text") or "") if kind == "output_text" else ""
+
     def complete(self, item: Any, output_index: int | None) -> Iterator[StreamEvent]:
         if _ev_get(item, "type") != "message":
             return
         item_id = str(_ev_get(item, "id") or "")
         for index, part in enumerate(_ev_get(item, "content") or ()):
-            if _ev_get(part, "type") == "output_text":
-                yield from self.emit(item_id, output_index, index, _ev_get(part, "text"), snapshot=True)
+            yield from self.emit(item_id, output_index, index, self.part_text(part), snapshot=True)
 
 
 class _EventStream:
@@ -445,30 +452,36 @@ class OpenAIResponsesTransport:
     # ---------- 响应归一（纯形状转换，零 worker 状态） ----------
     def to_events(self, response: Any) -> Iterator[StreamEvent]:
         """Responses 流事件 → StreamEvent。"""
-        call_ids: Dict[str, str] = {}  # item_id → call_id（工具参数增量只带 item_id）
-        done_ids: set = set()  # 防同一 tool_call 重复发 done
+        call_ids: dict[str, str] = {}
+        calls_by_index: dict[int, str] = {}
+        done_ids: set[str] = set()
         summaries = _SummaryStream()
         body = _OutputText()
-        arguments_by_item: dict[str, str] = {}
-        names_by_item: dict[str, str] = {}
+        arguments_by_call: dict[str, str] = {}
+        names_by_call: dict[str, str] = {}
+        initial_arguments: dict[str, str] = {}
 
-        def finish_call(item):
+        def resolve_call(item_id, index):
+            # 精确 ID 优先。部分兼容端点只返回 output_index，0 也是有效序号。
+            return call_ids.get(item_id) or calls_by_index.get(index) or item_id
+
+        def finish_call(item, index=None):
             if _ev_get(item, "type") != "function_call":
                 return
-            item_id = str(_ev_get(item, "id", "") or "")
-            call_id = str(_ev_get(item, "call_id", "") or call_ids.get(item_id, item_id))
+            item_id = str(_ev_get(item, "id") or "")
+            call_id = str(_ev_get(item, "call_id") or resolve_call(item_id, index))
             if not call_id or call_id in done_ids:
                 return
-            # 依次取条目快照、参数结束快照。均缺失时由接收器保留已有增量。
-            arguments = str(_ev_get(item, "arguments", "") or arguments_by_item.get(item_id, ""))
+            # 结束条目优先，其次为参数结束事件。首包参数只在没有增量时使用。
+            arguments = _ev_get(item, "arguments") or arguments_by_call.get(call_id) or initial_arguments.get(call_id)
             if not arguments:
                 return
             done_ids.add(call_id)
             yield StreamEvent(
                 type="tool_call_done",
                 tool_call_id=call_id,
-                name=str(_ev_get(item, "name", "") or names_by_item.get(item_id, "")),
-                arguments=arguments,
+                name=str(_ev_get(item, "name") or names_by_call.get(call_id, "")),
+                arguments=str(arguments),
             )
 
         for event in response:
@@ -490,18 +503,25 @@ class OpenAIResponsesTransport:
                 yield from summaries.emit(item_id, output_index, index, text, snapshot=done)
                 continue
 
-            if etype in ("response.output_text.delta", "response.output_text.done", "response.content_part.done"):
+            if etype in (
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.refusal.delta",
+                "response.refusal.done",
+                "response.content_part.done",
+            ):
                 done = etype.endswith(".done")
-                source = event
                 if etype == "response.content_part.done":
-                    source = _ev_get(event, "part")
-                    if _ev_get(source, "type") != "output_text":
-                        continue
+                    text = body.part_text(_ev_get(event, "part"))
+                elif done:
+                    text = _ev_get(event, "refusal" if etype == "response.refusal.done" else "text")
+                else:
+                    text = _ev_get(event, "delta")
                 yield from body.emit(
                     str(_ev_get(event, "item_id") or ""),
                     _ev_get(event, "output_index"),
                     _ev_get(event, "content_index") or 0,
-                    _ev_get(source, "text" if done else "delta"),
+                    text,
                     snapshot=done,
                 )
                 continue
@@ -511,62 +531,69 @@ class OpenAIResponsesTransport:
                 if _ev_get(item, "type") == "message":
                     body.bind(str(_ev_get(item, "id") or ""), _ev_get(event, "output_index"))
                 if _ev_get(item, "type") == "function_call":
-                    item_id = str(_ev_get(item, "id", "") or "")
-                    call_id = str(_ev_get(item, "call_id", "") or item_id)
-                    name = str(_ev_get(item, "name", "") or "")
+                    item_id = str(_ev_get(item, "id") or "")
+                    call_id = str(_ev_get(item, "call_id") or item_id)
+                    name = str(_ev_get(item, "name") or "")
+                    index = _ev_get(event, "output_index")
+                    if not call_id:
+                        continue
                     if item_id:
                         call_ids[item_id] = call_id
-                        names_by_item[item_id] = name
-                    if name and call_id:
+                    if isinstance(index, int) and index >= 0:
+                        calls_by_index[index] = call_id
+                    if initial := _ev_get(item, "arguments"):
+                        initial_arguments[call_id] = str(initial)
+                    if name:
+                        names_by_call[call_id] = name
                         yield StreamEvent(
                             type="tool_call_begin",
                             tool_call_id=call_id,
                             name=name,
-                            index=int(_ev_get(event, "output_index", -1) or -1),
+                            index=index if isinstance(index, int) else -1,
                         )
                 continue
 
-            if etype == "response.function_call_arguments.delta":
-                item_id = str(_ev_get(event, "item_id", "") or "")
-                piece = _ev_get(event, "delta", "") or ""
-                call_id = call_ids.get(item_id, item_id)
-                if piece and call_id:
+            if etype in ("response.function_call_arguments.delta", "response.function_call_arguments.done"):
+                item_id = str(_ev_get(event, "item_id") or "")
+                call_id = resolve_call(item_id, _ev_get(event, "output_index"))
+                if not call_id or call_id in done_ids:
+                    continue
+                if etype.endswith(".done"):
+                    if arguments := _ev_get(event, "arguments"):
+                        arguments_by_call[call_id] = str(arguments)
+                elif piece := _ev_get(event, "delta"):
+                    initial_arguments.pop(call_id, None)
                     yield StreamEvent(type="tool_args_delta", tool_call_id=call_id, text=piece)
-                continue
-
-            if etype == "response.function_call_arguments.done":
-                item_id = str(_ev_get(event, "item_id", "") or "")
-                arguments = _ev_get(event, "arguments", "")
-                if item_id and arguments:
-                    arguments_by_item[item_id] = str(arguments)
                 continue
 
             if etype == "response.output_item.done":
                 item = _ev_get(event, "item", None) or {}
                 yield from summaries.complete(item, _ev_get(event, "output_index"))
                 yield from body.complete(item, _ev_get(event, "output_index"))
-                yield from finish_call(item)
+                yield from finish_call(item, _ev_get(event, "output_index"))
                 continue
 
-            if etype in ("response.completed", "response.incomplete"):
+            if etype in ("response.completed", "response.incomplete", "response.cancelled"):
                 resp = _ev_get(event, "response", None) or {}
                 for output_index, item in enumerate(_ev_get(resp, "output") or ()):
                     yield from summaries.complete(item, output_index)
                     yield from body.complete(item, output_index)
-                    yield from finish_call(item)
-                # 部分服务只返回参数结束事件，最终 output 不再重复工具条目。
-                for item_id in arguments_by_item:
-                    if item_id in call_ids:
-                        yield from finish_call({"type": "function_call", "id": item_id})
+                    yield from finish_call(item, output_index)
+                # 部分服务在最终 output 中不再重复工具条目。
+                for call_id in names_by_call:
+                    yield from finish_call({"type": "function_call", "call_id": call_id})
                 if turn := getattr(current_request(), "transport_session", None):
                     turn.observe_image_mode(_ev_get(_ev_get(resp, "image"), "context_compression"))
                 usage = _usage_dict(_ev_get(resp, "usage", None))
                 if usage:
                     yield StreamEvent(type="usage", usage=usage)
-                yield StreamEvent(
-                    type="finish",
-                    finish_reason="length" if etype == "response.incomplete" else "stop",
-                )
+                reason = "stop"
+                if etype == "response.cancelled":
+                    reason = "cancelled"
+                elif etype == "response.incomplete":
+                    detail = _ev_get(_ev_get(resp, "incomplete_details"), "reason")
+                    reason = "content_filter" if detail == "content_filter" else "length"
+                yield StreamEvent(type="finish", finish_reason=reason)
                 continue
 
             if etype in ("response.failed", "error"):

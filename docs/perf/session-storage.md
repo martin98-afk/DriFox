@@ -64,7 +64,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/core/test_message_
 
 ## 模型传输与缓存用量
 
-流式收尾可以补写最近 16 条消息的 `tool_calls`、`token_usage`、`ttft_ms`、`elapsed_ms` 和 `_model_transport`。即使正文和消息条数不变，下一次保存也会检查这些字段。修改嵌套的工具参数或计量明细会使旧缓存失效。更早的历史编辑仍应按会话契约替换消息列表。
+流式收尾可以补写最近 16 条消息的 `tool_calls`、`token_usage`、`ttft_ms`、`elapsed_ms` 和 `_model_transport`。即使正文和消息条数不变，下一次保存也会检查这些字段。工具成功状态、参数、差异、成果、轨迹、用户附件与会话引用也参与同一个尾部检查。嵌套的参数和引用快照不随下一次原地编辑改变。恢复历史时，格式无效的工具调用条目和耗时字段会单独跳过，保留其余可读正文和有效调用。更早的历史编辑仍应按会话契约替换消息列表。
 
 新助手消息的 `token_usage` 同步保存这次请求的缓存统计。用 `cache_reported` 区分供应商明确上报零命中和缺失用量，保留 `input_includes_cache`、读写分项和前缀变化信息。历史记录缺少这些字段时无法还原当时的命中率。
 

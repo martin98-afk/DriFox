@@ -123,6 +123,7 @@ def register(services):
         "UIEventBus",
     )
     publish_module("execution", "..capabilities.execution", "shutdown_tasks")
+    publish_module("file_transaction", "..utils.file_transaction", "exclusive", "replace_bytes")
     publish_module(
         "file_operation_recorder",
         "..utils.file_operation_recorder",

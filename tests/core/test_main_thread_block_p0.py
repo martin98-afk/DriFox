@@ -151,6 +151,8 @@ def _bare_history_manager():
     m._history_load_lock = threading.Lock()
     m._history_sessions = []
     m._history_loaded = False
+    m._cache_epoch = 0
+    m._failed_records = {}
     m._history_limit = 500
     m._deduplicate_history_sessions = lambda: None
     m._migrate_if_needed = lambda: None

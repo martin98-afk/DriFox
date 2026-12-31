@@ -68,6 +68,8 @@ def register(services):
 
 最新结果见[原生 asyncio 与磁盘换代实测](../../benchmarks/zero-speed.md)。此前的复测步骤、失败恢复及适用范围见[异步目录和重启对照](../../benchmarks/zero-next.md)及[上一轮 Cordis 4 对照](../../benchmarks/zero-cordis.md)。
 
+插件挂载、试载和退役时，受管任务不能等待自身更新、重新绑定或卸载。调用前会抛出 RuntimeError，避免等待自身退出。由宿主发起这些操作，插件可通过取消信号完成收尾。普通绑定方法由界面事件总线弱引用。对于不支持弱引用的槽对象，使用插件名登记并随插件卸载退订，或者显式调用 unsubscribe。
+
 ### DriFox 桌面实际使用的能力
 
 桌面插件监听器将服务变更交给 `extension_host.builtin_reloaders._reload_services`，由 Zero 的 `reload_services` 试载、核验契约和提交。候选未通过时保留仍获授权的旧服务。能力池负责定向撤权和依赖重绑。独立 Qt 视图和原生 Qt 搭配后台进程的模式共用进程监管器，具体绘制、输入和窗口生命周期由 [Qt 前端](plugin-reload.md) 负责。
@@ -177,6 +179,8 @@ def apply(ctx):
 插件的 `storage.db` 沿用原有授权和表名前缀检查。后端再次验证操作，前端无法取得连接或仓库对象。内置浏览器通过 `service.system-browser:library` 在后端维护独立的 `browser.db`，仅接受浏览器自己的书签、历史、下载、密码公开索引及路径请求。密码本体仍由系统钥匙串管理。
 
 运行 `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/plugins/test_storage_process.py` 验证桌面和执行进程。测试使用临时用户目录、两个窗口客户端和两次独立启动，检查前端 Python SQLite 连接、数据库文件访问、后端写入进程、版本通知、断线与重启后的数据。
+
+扩展宿主通过 service.foundation:file_transaction 合并插件配置。锁覆盖读取、合并和原子替换。不同进程修改不同键时，两边都能保留。配置迁移保留关闭的开关、零和空集合。损坏文件分别保留，写入失败时原文件保持不变。调用方修改读取结果后仍需显式提交。应用临时状态在读取失败时保留待写入项，下一次保存时重试。
 
 ### 会话同步
 

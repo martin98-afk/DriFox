@@ -1173,3 +1173,68 @@ def test_browser_file_preview_formats_and_limits(remote, monkeypatch):
     target.write_bytes(b"12345")
     assert not request("/api/files/preview", {"path": str(target)})["ok"]
     assert request("/api/files/download", {"path": str(target)}, binary=True)[2] == b"12345"
+
+
+@pytest.mark.parametrize("first", [TimeoutError(), {"messages": []}], ids=["timeout", "empty"])
+def test_final_message_retries_transient_snapshot_failure(monkeypatch, first):
+    from unittest.mock import Mock
+
+    svc = service.RemoteService()
+    svc._dirty_final.add("sid")
+    svc.hub = Mock()
+    svc.hub.subscriber_count.return_value = 1
+    svc.hub.needs_messages.return_value = True
+    monkeypatch.setattr(service, "list_windows", lambda: [])
+    monkeypatch.setattr(service, "active_window_id", lambda: "win")
+    snap = {"session_id": "sid", "messages": [{"text": "已完成"}]}
+    monkeypatch.setattr(service, "read_snapshot", Mock(side_effect=[first, snap]))
+    stop = Mock()
+    stop.is_set.side_effect = [False, False, False, True]
+    svc._watch_loop(stop)
+    messages = [c.args[0]["message"] for c in svc.hub.publish.call_args_list if c.args[0]["type"] == "message"]
+    assert messages == snap["messages"]
+    assert not svc._dirty_final
+
+
+def test_mobile_one_busy_stream_does_not_block_completed_session(monkeypatch):
+    from unittest.mock import Mock
+
+    svc = service.RemoteService()
+    svc.hub = Mock()
+    svc.hub.subscriber_count.return_value = 1
+    svc.hub.needs_messages.return_value = True
+    svc._streaming["busy"] = service.time.time()
+    svc._dirty_final.add("done")
+    monkeypatch.setattr(service, "list_windows", lambda: [])
+    monkeypatch.setattr(service, "active_window_id", lambda: "win")
+
+    def snapshot(window, count, offset, sid):
+        if sid == "busy":
+            raise TimeoutError
+        return {"session_id": sid, "messages": [{"text": "已完成"}]}
+
+    monkeypatch.setattr(service, "read_snapshot", snapshot)
+    stop = Mock()
+    stop.is_set.side_effect = [False, True]
+    svc._watch_loop(stop)
+    assert not svc._dirty_final
+    assert any(c.args[0].get("session_id") == "done" for c in svc.hub.publish.call_args_list)
+
+
+def test_missing_final_snapshot_stops_polling_and_requests_refresh(monkeypatch):
+    from unittest.mock import Mock
+
+    svc = service.RemoteService()
+    svc.hub = Mock()
+    svc.hub.subscriber_count.return_value = 1
+    svc.hub.needs_messages.return_value = True
+    svc._dirty_final.add("gone")
+    monkeypatch.setattr(service, "list_windows", lambda: [])
+    monkeypatch.setattr(service, "active_window_id", lambda: "win")
+    read = Mock(return_value={"messages": []})
+    monkeypatch.setattr(service, "read_snapshot", read)
+    stop = Mock()
+    stop.is_set.side_effect = [False] * 10 + [True]
+    svc._watch_loop(stop)
+    assert 1 < read.call_count < 10 and not svc._dirty_final
+    svc.hub.publish.assert_any_call({"type": "changed", "session_id": "gone"})

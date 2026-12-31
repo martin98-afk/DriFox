@@ -1330,6 +1330,9 @@ class SessionRepository:
             # 在 BEGIN IMMEDIATE 内检查读取时的正文版本。日志归并会复用 revision，不能用它判断覆盖。
             guarded = "_expected_content_version" in session
             if guarded and session["_expected_content_version"] != old.get("content_version"):
+                if pending is not None:
+                    # 备份前已发生冲突。转入人工核对，避免每次启动都重试同一份旧记录。
+                    return False
                 raise SessionWriteConflict(f"会话 {session_id} 已被其他写入端更改或删除，请重新打开")
             raw = old.get("messages")
             head = message_log.revision(raw)

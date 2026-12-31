@@ -14,12 +14,15 @@
 
 import base64
 import csv
+import hashlib
 import json
 import math
 import os
 import re
+import stat
 import struct
 import sys
+import tempfile
 import zipfile
 from bisect import bisect_left
 from functools import lru_cache
@@ -273,21 +276,77 @@ def _decode_bytes(raw: bytes) -> str:
     return _decode_with_encoding(raw)[0]
 
 
+def _file_version(st, raw):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, hashlib.sha256(raw).digest()
+
+
+def _disk_version(path):
+    with open(path, "rb") as stream:
+        return _file_version(os.fstat(stream.fileno()), stream.read(TEXT_MAX_BYTES + 1))
+
+
+def _commit_text(path, payload, expected):
+    # 写完临时文件再复核版本。沿用链接目标与原权限，写入失败时保留原文件。
+    target = os.path.realpath(path)
+    if not os.access(target, os.W_OK):
+        raise PermissionError("文件不可写")
+    mode = stat.S_IMODE(os.stat(target).st_mode)
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(target), delete=False) as stream:
+            pending = stream.name
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(pending, mode)
+        if os.path.realpath(path) != target or _disk_version(target) != expected:
+            raise OSError("保存期间文件再次发生变化，请核对后重试")
+        os.replace(pending, target)
+        pending = None
+    finally:
+        if pending:
+            try:
+                os.unlink(pending)
+            except OSError as exc:
+                logger.warning(f"[FilePreview] 临时文件清理失败: {exc}")
+
+
+def _restore_line_endings(source, text, eol):
+    """Qt 将段落转成同一种分隔符。仅在原文件混用行尾时按行匹配。"""
+    separators = re.findall(r"\r\n|[\n\r\u2029]", source)
+    if not separators or all(s == eol for s in separators):
+        return text.replace("\n", eol)
+    from difflib import SequenceMatcher
+
+    before = re.split(r"\r\n|[\n\r\u2029]", source)
+    after = text.split("\n")
+    endings = [eol] * len(after)
+    for op, i, j, x, y in SequenceMatcher(None, before, after).get_opcodes():
+        if op in ("equal", "replace"):
+            for offset in range(min(j - i, y - x, len(separators) - i)):
+                endings[x + offset] = separators[i + offset]
+    endings[-1] = ""
+    return "".join(line + ending for line, ending in zip(after, endings, strict=True))
+
+
 def read_text_full(path: str) -> Tuple[str, str, dict]:
     """读文本，返回 ``(内容, 限流提示, 元数据)``；二进制内容抛 ``ValueError``
 
     元数据记录写回所需信息：``encoding``（原编码）/ ``eol``（原行尾）/
     ``truncated``（内容被截断则禁止编辑）/ ``mtime_ns`` / ``size``。
     """
-    st = os.stat(path)
-    size = st.st_size
-    over_bytes = size > TEXT_MAX_BYTES
     with open(path, "rb") as f:
-        raw = f.read(TEXT_MAX_BYTES if over_bytes else size + 1)
+        st = os.fstat(f.fileno())
+        size = st.st_size
+        raw = f.read(TEXT_MAX_BYTES + 1)
+    over_bytes = len(raw) > TEXT_MAX_BYTES or len(raw) != size
+    raw = raw[:TEXT_MAX_BYTES]
     if b"\x00" in raw[:8192]:
         raise ValueError("该文件含二进制内容，无法作为文本预览")
     text, encoding = _decode_with_encoding(raw)
-    eol = "\r\n" if b"\r\n" in raw else "\n"
+    match = re.search(r"\r\n|[\n\r]", text)
+    eol = match[0] if match else "\n"
+    lossy = not over_bytes and text.encode(encoding) != raw
 
     over_lines = False
     total_lines = 0
@@ -308,7 +367,11 @@ def read_text_full(path: str) -> Tuple[str, str, dict]:
         hint = f"文件行数较多，仅显示前 {TEXT_MAX_LINES} 行{tail}"
     else:
         hint = ""
+    if lossy:
+        hint = "文件编码无法无损识别，仅可预览"
     meta = {
+        "version": _file_version(st, raw),
+        "lossy": lossy,
         "encoding": encoding,
         "eol": eol,
         "truncated": bool(over_bytes or over_lines),
@@ -3440,8 +3503,11 @@ class FilePreviewPage(QWidget):
             return
         text_like = self._kind in _TEXT_KINDS
         btn.setVisible(text_like and self._edit_allowed)
-        btn.setEnabled(text_like and self._edit_allowed and not self._text_meta.get("truncated"))
-        if self._text_meta.get("truncated"):
+        blocked = self._text_meta.get("truncated") or self._text_meta.get("lossy")
+        btn.setEnabled(bool(text_like and self._edit_allowed and not blocked))
+        if self._text_meta.get("lossy"):
+            btn.setToolTip("文件编码无法无损识别，仅可预览")
+        elif self._text_meta.get("truncated"):
             btn.setToolTip("文件过大（仅显示前部分），不可编辑")
         else:
             btn.setToolTip(f"编辑（{_EDIT_KEY_HINT}）")
@@ -3469,7 +3535,7 @@ class FilePreviewPage(QWidget):
             self._edit_btn.setChecked(False)
 
     def _enter_edit(self) -> bool:
-        if self._kind not in _TEXT_KINDS or not self._edit_allowed:
+        if self._kind not in _TEXT_KINDS or not self._edit_allowed or self._text_meta.get("lossy"):
             return False
         if self._text_meta.get("truncated"):
             self._set_hint("文件过大（仅显示前部分），不可编辑")
@@ -3585,30 +3651,36 @@ class FilePreviewPage(QWidget):
         if self._text_meta.get("truncated"):
             self._set_hint("文件过大（仅显示前部分），不可编辑")
             return False
+        path, meta = self._path, self._text_meta
+        if meta.get("lossy"):
+            return False
         try:
-            st = os.stat(self._path)
+            version = _disk_version(path)
         except OSError as e:
             self._set_hint(f"保存失败：{e}")
             return False
-        if st.st_mtime_ns != self._text_meta.get("mtime_ns"):
+        if version != meta.get("version"):
             if not self._ask_overwrite():
                 return False
-        text = self._code_view.toPlainText()
-        eol = self._text_meta.get("eol", "\n")
-        encoding = self._text_meta.get("encoding", "utf-8")
+            # 对话框的嵌套事件循环可能已切换页面或重新载入同一路径。
+            if self._text_meta is not meta or self._path != path or not self._edit_mode:
+                return False
+        plain = self._code_view.document().toRawText().replace("\u2029", "\n")
+        text = _restore_line_endings(self._code_view._source_text, plain, meta.get("eol", "\n"))
+        encoding = meta.get("encoding", "utf-8")
         try:
-            payload = text.replace("\n", eol).encode(encoding)
+            payload = text.encode(encoding)
         except (UnicodeEncodeError, LookupError) as e:
             self._set_hint(f"保存失败：无法按原编码 {encoding} 写回（{e}）")
             return False
         try:
-            with open(self._path, "wb") as f:
-                f.write(payload)
+            _commit_text(path, payload, version)
         except OSError as e:
             self._set_hint(f"保存失败：{e}")
             return False
         try:
             st = os.stat(self._path)
+            self._text_meta["version"] = _file_version(st, payload[:TEXT_MAX_BYTES + 1])
             self._text_meta["mtime_ns"] = st.st_mtime_ns
             self._text_meta["size"] = st.st_size
         except OSError:

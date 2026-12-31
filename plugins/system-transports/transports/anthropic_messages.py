@@ -487,6 +487,42 @@ class AnthropicMessagesStream:
         finally:
             self.close()
 
+    def _records(self, lines: Iterator[str]) -> Iterator[dict | None]:
+        """按 SSE 空行组合分行 JSON，兼容未插空行的单行事件。坏包不能静默跳过。"""
+        pending = []
+        for line in lines:
+            if self._closed:
+                return
+            if line.startswith("data:"):
+                payload = line[5:].removeprefix(" ")
+                if not pending:
+                    if not payload.strip():
+                        continue
+                    if payload.strip() == "[DONE]":
+                        yield None
+                        return
+                    try:
+                        data = json.loads(payload)
+                    except json.JSONDecodeError:
+                        pending.append(payload)
+                        continue
+                    if not isinstance(data, dict):
+                        raise StreamInterruptedError("Anthropic 流式事件格式异常，回复可能不完整。")
+                    yield data
+                else:
+                    pending.append(payload)
+            elif not line and pending:
+                try:
+                    data = json.loads("\n".join(pending))
+                except json.JSONDecodeError as exc:
+                    raise StreamInterruptedError("Anthropic 流式事件损坏，回复可能不完整。") from exc
+                pending.clear()
+                if not isinstance(data, dict):
+                    raise StreamInterruptedError("Anthropic 流式事件格式异常，回复可能不完整。")
+                yield data
+        if pending and not self._closed:
+            raise StreamInterruptedError("Anthropic 流式事件不完整，连接已结束。")
+
     def _parse_sse(self) -> Iterator[StreamEvent]:
         raw_usage: Dict[str, Any] = {}
         stop_reason: Optional[str] = None
@@ -495,25 +531,14 @@ class AnthropicMessagesStream:
         # block index → tool_use id 映射：input_json_delta 只带 index，不带 id
         index_to_tool_id: Dict[int, str] = {}
 
+        initial_inputs: dict[str, dict] = {}
         lines = iter(self._resp.iter_lines())
-        for line in lines:
+        for data in self._records(lines):
             if self._closed:
                 return
-            if not line.startswith("data:"):
-                # 只消费 data 行；event: 行只是类型标签，正文里已含 type
-                continue
-            payload = line[5:].strip()
-            if not payload or payload == "[DONE]":
-                if payload == "[DONE]":
-                    completed = True
-                    break
-                continue
-            try:
-                data = json.loads(payload)
-            except Exception:
-                continue
-            if not isinstance(data, dict):
-                continue
+            if data is None:  # 兼容网关的 [DONE]
+                completed = True
+                break
             etype = str(data.get("type", "") or "")
 
             if etype == "message_start":
@@ -530,6 +555,8 @@ class AnthropicMessagesStream:
                     tool_id = str(block.get("id", "") or "")
                     if index >= 0 and tool_id:
                         index_to_tool_id[index] = tool_id
+                        if isinstance(block.get("input"), dict) and block["input"]:
+                            initial_inputs[tool_id] = block["input"]
                     yield StreamEvent(
                         type="tool_call_begin",
                         tool_call_id=tool_id,
@@ -560,9 +587,11 @@ class AnthropicMessagesStream:
                     partial = str(delta.get("partial_json", "") or "")
                     if partial:
                         saw_output = True
+                        tool_id = index_to_tool_id.get(index, "")
+                        initial_inputs.pop(tool_id, None)
                         yield StreamEvent(
                             type="tool_args_delta",
-                            tool_call_id=str(index_to_tool_id.get(index, "")),
+                            tool_call_id=tool_id,
                             text=partial,
                             index=index,
                         )
@@ -593,6 +622,13 @@ class AnthropicMessagesStream:
             return
         if not completed:
             raise StreamInterruptedError("[连接中断] Anthropic 响应缺少结束标记，已收到的内容可能不完整。")
+        # 某些兼容服务只在块开始事件中给出完整输入。收到分片的调用已从此表移除。
+        for tool_id, arguments in initial_inputs.items():
+            yield StreamEvent(
+                type="tool_call_done",
+                tool_call_id=tool_id,
+                arguments=json.dumps(arguments, ensure_ascii=False, separators=(",", ":")),
+            )
         # 提前 break 会让 httpcore 丢弃尚未读到 EndOfMessage 的 TCP 连接。
         # 仅在宿主连接池能限制尾段等待时尝试复用，独立请求仍按原行为关闭。
         if self._client is None:

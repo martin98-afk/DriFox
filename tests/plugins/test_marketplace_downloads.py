@@ -284,3 +284,51 @@ def test_render_no_fetch_when_all_have_downloads(monkeypatch):
 
     assert fetched == [], "全部有 downloads 时不应发起查询"
     ctl._cleanup_fetch_worker()
+
+
+def test_marketplace_totals_do_not_change_source_counts(tmp_path):
+    mgr = _mk_mgr(tmp_path, [{"plugins": [{"name": "a", "downloads": n}]} for n in (10, 5)])
+    for _ in range(2):
+        plugins, sources, _ = mgr.fetch_all()
+        assert plugins[0]["downloads"] == 15
+        assert [s["plugins"][0]["downloads"] for s in sources] == [10, 5]
+
+
+def test_marketplace_bad_refresh_keeps_valid_cache(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    mgr = _mk_mgr(tmp_path, [{}])
+    del mgr.fetch_marketplace
+    responses = iter([{"plugins": [None, {"name": []}, {"name": "ok"}]}, {"plugins": None}, []])
+    monkeypatch.setattr(mgr, "_http_get", lambda *a, **kw: SimpleNamespace(json=lambda: next(responses)))
+    for fresh in (True, False, False):
+        plugins, _, _ = mgr.fetch_all(force=True)
+        assert [p["name"] for p in plugins] == ["ok"]
+        assert mgr.get_source_status("m0")["ok"] is fresh
+
+
+def test_marketplace_same_name_different_source_refreshes_cache(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    mgr = _mk_mgr(tmp_path, [{}])
+    del mgr.fetch_marketplace
+
+    def request(url, **kwargs):
+        if url == "offline":
+            raise OSError("offline")
+        return SimpleNamespace(json=lambda: {"plugins": [{"name": url}]})
+
+    monkeypatch.setattr(mgr, "_http_get", request)
+    for url in ("old", "new", "offline"):
+        result = mgr.fetch_marketplace({"name": "same", "source": {"source": "url", "url": url}})
+        assert [p["name"] for p in result["plugins"]] == ([] if url == "offline" else [url])
+
+
+def test_marketplace_duplicate_counts_requested_once_per_batch(monkeypatch):
+    from unittest.mock import Mock, call
+
+    fetcher = _mk_fetcher(monkeypatch, {"a": 7})
+    query = Mock(wraps=fetcher._get_one)
+    monkeypatch.setattr(fetcher, "_get_one", query)
+    assert fetcher.fetch_missing(["b", "a", "a", "b"]) == {"a": 7}
+    assert query.call_args_list == [call("b"), call("a")]

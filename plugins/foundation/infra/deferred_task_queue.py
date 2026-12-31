@@ -60,6 +60,7 @@ class DeferredTaskQueue:
         self._pump_scheduled = None
         self._delay_ms = 0
         self._pumping = False
+        self._idle_started = False
         self._paused = False
         self._held: set = set()  # 被点名挂起的任务（_ready 恒 False，依赖它们的任务也不会放行）
         self._async_task_done.connect(self._on_async_task_done)
@@ -96,7 +97,8 @@ class DeferredTaskQueue:
         if self._stopped:
             logger.warning(f"[DeferredTaskQueue] stop 后注册 {name}，忽略")
             return self
-        if name in self._tasks and self._tasks[name].ran:
+        previous = self._tasks.get(name)
+        if previous is not None and previous.ran and previous.once:
             logger.debug(f"[DeferredTaskQueue] 任务 {name} 已执行过，忽略重复注册")
             return self
         self._tasks[name] = task
@@ -212,7 +214,16 @@ class DeferredTaskQueue:
         return task.name not in self._barriers or self._all_critical_done()
 
     def _ready(self, task: _Task) -> bool:
-        return self._unblocked(task) and self._elapsed_ms() >= task.delay_ms
+        if not self._unblocked(task) or self._elapsed_ms() < task.delay_ms:
+            return False
+        if task.name in self._barriers and not getattr(self, "_idle_started", False):
+            # 先给已到期、无依赖阻塞的普通 idle 一轮。未到期或依赖屏障本身的任务不延迟启动。
+            if any(
+                other.priority == "idle" and other.name not in self._barriers and self._ready(other)
+                for other in self._tasks.values()
+            ):
+                return False
+        return True
 
     def _next_runnable(self, want_priority: str):
         for task in self._tasks.values():
@@ -253,9 +264,12 @@ class DeferredTaskQueue:
                     self._run_task(task)
                     if self._stopped or self._paused:
                         return
+                    if task.priority == "idle":
+                        return 0
                     break
 
         if task := self._next_runnable("idle"):
+            self._idle_started = True
             self._run_task(task)
             return 0  # idle 每个任务让出一轮事件循环
 
@@ -284,7 +298,7 @@ class DeferredTaskQueue:
             fn()
         except Exception:  # noqa: BLE001
             logger.exception(f"[DeferredTaskQueue] 任务 {task.name} 执行异常（继续后续任务）")
-        if task.once and self._tasks.get(task.name) is task:
+        if self._tasks.get(task.name) is task:
             self._barriers.discard(task.name)
 
     def _async_runner(self, task: _Task, fn):

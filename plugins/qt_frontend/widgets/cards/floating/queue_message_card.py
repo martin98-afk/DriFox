@@ -545,11 +545,13 @@ class QueueMessageCard(QWidget):
         """保存编辑（回车 / 失焦）"""
         if editor is not self._editor:
             return
-        new_text = editor.text().strip()
+        new_text = editor.text()
+        if "\n" not in new_text:
+            new_text = new_text.strip()
         msg_id = self._editing_id or ""
         # 先拆编辑器还原行（行控件会被 set_entries 复用），再 emit
         self._teardown_editor()
-        if new_text:
+        if new_text.strip():
             self.editRequested.emit(msg_id, new_text)
 
     def _cancel_edit(self):

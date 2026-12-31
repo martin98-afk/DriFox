@@ -106,10 +106,9 @@ def apply_provider_save(
         saved_providers[new_config_id] = {**saved_providers.get(new_config_id, {}), **provider_info}
         return new_config_id
 
-    # (URL, apikey) 变了：旧条目删掉，按新组合落新位置
-    if old_config_id in saved_providers:
-        del saved_providers[old_config_id]
-    saved_providers[new_config_id] = {**saved_providers.get(new_config_id, {}), **provider_info}
+    # 连接地址变化时迁移原配置，保留表单未管理的插件字段。
+    previous = saved_providers.pop(old_config_id, {})
+    saved_providers[new_config_id] = {**previous, **provider_info}
     return new_config_id
 
 

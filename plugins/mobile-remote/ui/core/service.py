@@ -367,27 +367,46 @@ class RemoteService:
         live = self.live
         last_windows_key = ""
         last_windows_at = 0.0
+        final_retries: dict[str, int] = {}
         while not stop.is_set():
             try:
                 targets = live.targets()
                 if targets:
-                    self.host_call(self._sample, live, targets)
+                    try:
+                        self.host_call(self._sample, live, targets)
+                    except Exception:
+                        # 增量采样延迟不能阻止其他会话的结束通知。
+                        pass
                 if not self.hub.subscriber_count():
                     stop.wait(self.poll_ms / 1000.0)
                     continue
                 now = time.time()
                 legacy = self.hub.needs_messages()
                 for key in list(self._streaming.keys()):
-                    if now - self._streaming[key] > STREAM_IDLE_S:
+                    if now - self._streaming.get(key, 0) > STREAM_IDLE_S:
                         self._streaming.pop(key, None)
                         continue
                     if legacy:
-                        self._pull_message(key)
+                        try:
+                            self._pull_message(key)
+                        except Exception:
+                            # 该会话下一轮重试，不能阻塞其他会话的最终消息。
+                            continue
                 for key in list(self._dirty_final):
                     self._dirty_final.discard(key)
+                    delivered = False
                     if legacy:
-                        self._pull_message(key, force=True)
-                    else:
+                        try:
+                            delivered = self._pull_message(key, force=True)
+                        except Exception:
+                            pass
+                        # 刚结束的会话可能尚未入库。短暂重试后通知刷新，避免已移除的会话永久轮询。
+                        if not delivered and final_retries.get(key, 0) < 3:
+                            final_retries[key] = final_retries.get(key, 0) + 1
+                            self._dirty_final.add(key)
+                            continue
+                    final_retries.pop(key, None)
+                    if not delivered:
                         self.hub.publish({"type": "changed", "session_id": key})
                 if now - last_windows_at >= WINDOW_REFRESH_S:
                     last_windows_at = now
@@ -414,21 +433,20 @@ class RemoteService:
                 self._streaming.pop(sid, None)
                 self._dirty_final.add(sid)
 
-    def _pull_message(self, session_id: str, force: bool = False) -> None:
+    def _pull_message(self, session_id: str, force: bool = False) -> bool:
         try:
             snap = self.host_call(read_snapshot, "", 3, None, session_id)
         except TypeError:
             snap = self.host_call(read_snapshot, "")
         messages = snap.get("messages") or []
         if not messages:
-            return
+            return False
         last = messages[-1]
         total = int(snap.get("total") or 0)
         # 等长修订、工具参数变化也需要立即发给手机。
         signature = (total, hash(json.dumps(last, ensure_ascii=False, default=str)))
         if not force and self._last.get(session_id) == signature:
-            return
-        self._last[session_id] = signature
+            return True
         self.hub.publish(
             {
                 "type": "message",
@@ -439,3 +457,5 @@ class RemoteService:
                 "message": last,
             }
         )
+        self._last[session_id] = signature
+        return True

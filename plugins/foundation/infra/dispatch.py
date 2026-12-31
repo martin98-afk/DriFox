@@ -68,12 +68,21 @@ class MainLoop:
             if self._adapter is not None:
                 raise RuntimeError("主线程事件处理器已安装")
             self._adapter = adapter
-            while self._ready:
-                adapter.post(self._ready.popleft())
-            while self._timers:
-                due, _, callback = heapq.heappop(self._timers)
-                if callback.active:
-                    adapter.schedule(max(0, round((due - time.monotonic()) * 1000)), callback)
+            # 部分投递后适配器也可能报错。两边保留同一个一次性句柄，重试不会重复执行。
+            try:
+                self._ready = deque(
+                    callback if isinstance(callback, Deadline) else Deadline(callback) for callback in self._ready
+                )
+                for callback in self._ready:
+                    adapter.post(callback)
+                for due, _, callback in sorted(self._timers):
+                    if callback.active:
+                        adapter.schedule(max(0, round((due - time.monotonic()) * 1000)), callback)
+            except BaseException:
+                self._adapter = None
+                raise
+            self._ready.clear()
+            self._timers.clear()
 
         def detach():
             with self._condition:
@@ -116,10 +125,12 @@ class MainLoop:
             raise RuntimeError("只有主线程能驱动事件循环")
         if ready():
             return True
-        if self._adapter is not None:
-            return self._adapter.wait(ready, timeout_ms)
         deadline = None if timeout_ms is None else time.monotonic() + timeout_ms / 1000
         while not ready():
+            # 本轮回调也可能安装桌面适配器。继续驱动接管后的队列，保留原始超时。
+            if self._adapter is not None:
+                remaining = None if deadline is None else max(0, round((deadline - time.monotonic()) * 1000))
+                return self._adapter.wait(ready, remaining)
             with self._condition:
                 now = time.monotonic()
                 if deadline is not None and deadline <= now:
@@ -355,28 +366,38 @@ class Worker:
 
     started = Event()
     finished = Event()
+    # 热重载前已创建的实例没有新字段，仍需串行化启动。
+    _worker_start_lock = threading.Lock()
 
     def __init__(self):
         self._worker_stop = threading.Event()
+        self._worker_start_lock = threading.Lock()
         self.mark_active()
         self._worker_thread = None
         self._worker_running = False
 
     def start(self):
-        if self._worker_running:
-            return
-        self._worker_stop.clear()
-        self._worker_running = True
-        version = turns.current()
-        self._worker_thread = threading.Thread(
-            target=version.run if version else self._execute, args=(self._execute,) if version else (),
-            name=type(self).__name__, daemon=True,
-        )
-        try:
-            self._worker_thread.start()
-        except BaseException:
-            self._worker_running = False
-            raise
+        with self._worker_start_lock:
+            if self._worker_running:
+                return
+            version = turns.current()
+            thread = threading.Thread(
+                target=version.run if version else self._execute,
+                args=(self._execute,) if version else (),
+                name=type(self).__name__,
+                daemon=True,
+            )
+            previous = self._worker_thread
+            self._worker_stop.clear()
+            self._worker_thread = thread
+            self._worker_running = True
+            try:
+                thread.start()
+            except BaseException:
+                # 不发布未启动的线程，否则退出路径的 wait() 会对它调用 join()。
+                self._worker_thread = previous
+                self._worker_running = False
+                raise
 
     def mark_active(self):
         self.last_active = time.monotonic()
@@ -393,7 +414,8 @@ class Worker:
         raise NotImplementedError
 
     def wait(self, timeout_ms=None):
-        thread = self._worker_thread
+        with self._worker_start_lock:
+            thread = self._worker_thread
         if thread is None:
             return True
         if thread is threading.current_thread():

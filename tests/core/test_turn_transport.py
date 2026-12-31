@@ -73,6 +73,9 @@ def socket_peer(monkeypatch):
         for raw in ws:
             req = json.loads(raw)
             requests.append(req)
+            if "image" in req:
+                ws.send(json.dumps({"type": "error", "error": {"message": "Unsupported parameter: image"}}))
+                continue
             if req.get("previous_response_id") and req["input"][-1].get("output") == "expired":
                 ws.send(json.dumps({"type": "error", "error": {"code": "previous_response_not_found"}}))
                 continue
@@ -167,7 +170,8 @@ def test_worker_loop(worker, socket_peer, scenario, monkeypatch):
         monkeypatch.setattr(response_socket, "_connect", unavailable)
         worker._make_api_call([USER, REPLY, TOOL], use_cache=False)
         assert len(sent) == 1
-        assert sent[0]["image"] == {"context_compression": "enabled"}
+        assert "image" not in sent[0]
+        assert "image_context_compression" not in worker._last_transport_metrics
         assert "previous_response_id" not in sent[0]
         assert IMAGE in json.dumps(sent[0])
         assert worker._last_transport_metrics["channel"] == "http"
@@ -181,10 +185,7 @@ def test_worker_loop(worker, socket_peer, scenario, monkeypatch):
     tool = dict(TOOL, content="expired") if scenario == "expired" else TOOL
     worker._make_api_call([first, REPLY, tool], use_cache=False)
     second = socket_peer[1]
-    if scenario == "switch":
-        assert "image" not in second
-    else:
-        assert second["image"] == {"context_compression": "enabled"}
+    assert all("image" not in request for request in socket_peer)
     if scenario in ("delta", "expired"):
         assert second["previous_response_id"] == "r1"
         assert second["input"] == [{"type": "function_call_output", "call_id": "c1", "output": tool["content"]}]
@@ -197,6 +198,19 @@ def test_worker_loop(worker, socket_peer, scenario, monkeypatch):
     assert worker._last_transport_metrics["channel"] == "websocket"
     assert worker._last_transport_metrics["request_bytes"] > 0
     assert "upload_ms" in worker._last_transport_metrics
+
+
+def test_text_tool_loop_never_echoes_image_metadata(worker, socket_peer):
+    text = {"role": "user", "content": "check"}
+    worker._make_api_call([text], use_cache=False)
+    assert worker._last_transport_metrics["image_context_compression"] == "enabled"
+    worker._clear_pending_response_state()
+    worker._make_api_call([text, REPLY, TOOL], use_cache=False)
+    assert len(socket_peer) == 2
+    assert "image" not in socket_peer[1]
+    assert socket_peer[1]["previous_response_id"] == "r1"
+    assert worker._last_transport_metrics["attempts"] == 1
+    assert "".join(worker._response_chunks) == "ok"
 
 
 @pytest.mark.parametrize("encoding", ["gzip", "zstd", ""])
@@ -535,7 +549,7 @@ def test_first_text_and_reasoning_are_independent(worker, monkeypatch, held):
         assert "".join(seen) == "首字"
 
 
-@pytest.mark.parametrize("expiry,expected", [(5.0, 30.0), (12.0, 12.0), (None, None)])
+@pytest.mark.parametrize("expiry,expected", [(5.0, 60.0), (12.0, 12.0), (None, None)])
 def test_keepalive_preserves_custom_limits(expiry, expected):
     with instrument_client(httpx.Client(trust_env=False, limits=httpx.Limits(keepalive_expiry=expiry))) as client:
         assert client._transport._pool._keepalive_expiry == expected

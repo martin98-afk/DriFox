@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -40,6 +41,19 @@ def restore_target(project_name, original, workspace, known_root=""):
     return (Path(known_root) if bound else default), bound
 
 
+def _copy_entry(item, dest, created):
+    if item.is_dir():
+        dest.mkdir()
+        created.append(dest)
+        for child in item.iterdir():
+            _copy_entry(child, dest / child.name, created)
+    else:
+        with item.open("rb") as src, dest.open("xb") as out:
+            created.append(dest)
+            shutil.copyfileobj(src, out)
+    shutil.copystat(item, dest)
+
+
 def restore_files(result, workspace, known_root=""):
     """仅恢复已解包的项目文件。冲突时整个项目保存在独立的新目录。"""
     source = Path(result["extract_dir"])
@@ -52,20 +66,31 @@ def restore_files(result, workspace, known_root=""):
         raise ValueError("暂存目录包含符号链接")
     workspace = Path(workspace)
     target, bound = restore_target(result.get("project_name"), result.get("original_root"), workspace, known_root)
-    conflict = target.is_symlink() or any(os.path.lexists(target / item.name) for item in items)
+    conflict = (
+        target.is_symlink()
+        or (target.exists() and not target.is_dir())
+        or any(os.path.lexists(target / item.name) for item in items)
+    )
+    created = []
     if conflict:
         workspace.mkdir(parents=True, exist_ok=True)
         target = Path(tempfile.mkdtemp(prefix=f"{target.name}-导入-", dir=workspace))
-    else:
-        target.mkdir(parents=True, exist_ok=True)
-    for item in items:
-        dest = target / item.name
-        if item.is_dir():
-            shutil.copytree(item, dest)
-        elif item.is_file():
-            with item.open("rb") as src, dest.open("xb") as out:
-                shutil.copyfileobj(src, out)
-            shutil.copystat(item, dest)
+        created.append(target)
+    elif not target.exists():
+        target.mkdir(parents=True)
+        created.append(target)
+    try:
+        for item in items:
+            _copy_entry(item, target / item.name, created)
+    except OSError:
+        # 只回滚本次成功创建的条目。并发新增的其他文件和非空目录保留原样。
+        for path in reversed(created):
+            with suppress(OSError):
+                if path.is_dir():
+                    path.rmdir()
+                else:
+                    path.unlink()
+        raise
     return {"path": str(target), "conflict": conflict, "original": bound and not conflict}
 
 

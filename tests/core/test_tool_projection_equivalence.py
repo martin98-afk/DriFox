@@ -42,14 +42,13 @@ def test_shape_apply_decodes_once_and_preserves_input(monkeypatch, tmp_path):
     view = ContextView([msg], stage="ingest", session_id="test", artifact_root=tmp_path)
     tier = shape.ToolResultShapeTier()
     monkeypatch.setattr(tier, "_limit", lambda: 8000)
-    loads = json.loads
+    loads = shape.tool_result_persister.load_tool_json
     calls = []
 
     def decode(text):
         calls.append(text)
         return loads(text)
 
-    monkeypatch.setattr(shape, "json", SimpleNamespace(loads=decode, dumps=json.dumps))
     saved = []
 
     def save(meta, payload):
@@ -57,11 +56,15 @@ def test_shape_apply_decodes_once_and_preserves_input(monkeypatch, tmp_path):
         return f"saved-{len(saved)}.txt"
 
     persister = SimpleNamespace(persist_original=save)
-    monkeypatch.setattr(shape, "tool_result_persister", SimpleNamespace(ToolResultPersister=lambda *a, **k: persister))
+    monkeypatch.setattr(
+        shape,
+        "tool_result_persister",
+        SimpleNamespace(load_tool_json=decode, ToolResultPersister=lambda *a, **k: persister),
+    )
     result = tier.apply(view)
     assert calls == [raw]
     assert saved == [("id#omitted-0", "甲" * 8800), ("id#omitted-1", "乙" * 8801)]
     assert msg["content"] == raw and view.messages[0]["content"] == raw
-    shaped = loads(result.messages[0]["content"])
+    shaped = json.loads(result.messages[0]["content"])
     assert "saved-1.txt" in shaped["a"][0] and "saved-2.txt" in shaped["b"]
     assert shaped["a"][1] == "短"

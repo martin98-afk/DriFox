@@ -239,6 +239,7 @@ def register(services):
         "tool_result_persister",
         "..execution.tool_result_persister",
         "ToolResultPersister",
+        "load_tool_json",
         "is_command_failure",
         "needs_persist",
         HARD_PERSIST_LIMIT="_HARD_PERSIST_LIMIT",

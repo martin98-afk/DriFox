@@ -21,11 +21,13 @@
 
 import hashlib
 import json as stdjson
+import math
 import re
 import time
 from collections import deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Dict, List, Tuple
@@ -168,6 +170,30 @@ def _clip_meta_args(value: Any, limit: int = _META_ARGS_MAX_CHARS) -> Any:
     if isinstance(value, list):
         return [_clip_meta_args(v, limit) for v in value]
     return value
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("JSON 有重复字段，保留原文")
+    return fields
+
+
+def _exact_float(token: str) -> float:
+    value = float(token)
+    try:
+        if math.isfinite(value) and Decimal(str(value)) == Decimal(token):
+            return value
+    except InvalidOperation:
+        pass
+    raise ValueError("JSON 数字无法无损往返，保留原文")
+
+
+def load_tool_json(text: str) -> Any:
+    """落盘、预览与骨架化共用。大整数由 Python 保留，无法无损重编码时交回原文。"""
+    return stdjson.loads(
+        text.strip(), object_pairs_hook=_unique_fields, parse_float=_exact_float, parse_constant=_exact_float
+    )
 
 
 def _shorten_value(val: Any, max_len: int = 120) -> str:
@@ -364,10 +390,12 @@ class ToolResultPersister:
         # 1) JSON 内容 -> prettify
         if _JSON_PREFIX.match(content):
             try:
-                parsed = orjson.loads(content.strip())
+                parsed = load_tool_json(content)
                 return orjson.dumps(parsed, option=orjson.OPT_INDENT_2).decode("utf-8")
-            except orjson.JSONDecodeError, TypeError, ValueError:
-                pass
+            except stdjson.JSONDecodeError:
+                pass  # 普通日志也可能以 [ 开头
+            except TypeError, ValueError, RecursionError:
+                return content  # 包括超过 orjson 整数范围的值，不能强制折行破坏 JSON
 
         # 2) 非 JSON 超长单行 -> 强制换行
         #    如果全文没有换行符且超长, 在 wrap_width 处插入换行
@@ -460,8 +488,8 @@ class ToolResultPersister:
             return ""
 
         try:
-            parsed = orjson.loads(content.strip())
-        except orjson.JSONDecodeError, TypeError, ValueError:
+            parsed = load_tool_json(content)
+        except TypeError, ValueError, RecursionError:
             return ""
 
         # 收集结构信息

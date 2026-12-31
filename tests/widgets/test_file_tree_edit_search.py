@@ -593,3 +593,94 @@ class TestTreeSearch:
             card._cleanup_worker()
             card.deleteLater()
             QApplication.processEvents()
+
+
+@pytest.mark.parametrize("change", ["same_timestamp", "during_confirm", "switch_page", "write_failure"])
+def test_save_only_replaces_reviewed_version(qtbot, tmp_path, monkeypatch, change):
+    path = tmp_path / "source.txt"
+    path.write_bytes(b"first")
+    page = _make_page()
+    qtbot.addWidget(page)
+    assert page.load(str(path)) and page._enter_edit()
+    _edit_view(page, " edit")
+    stamp = path.stat().st_mtime_ns
+    if change == "write_failure":
+        def fail(*args):
+            raise OSError("无法提交")
+
+        monkeypatch.setattr(preview_mod.os, "replace", fail)
+        expected = b"first"
+    else:
+        path.write_bytes(b"other")
+        expected = b"other"
+        updated = stamp if change == "same_timestamp" else stamp + 2_000_000_000
+        os.utime(path, ns=(updated, updated))
+
+        def confirm(_):
+            if change == "same_timestamp":
+                return False
+            if change == "switch_page":
+                page.load(str(second))
+            else:
+                path.write_bytes(b"third")
+            return True
+
+        second = tmp_path / "second.txt"
+        second.write_bytes(b"next")
+        if change == "during_confirm":
+            expected = b"third"
+        page.prompt_overwrite = confirm
+    assert not page.save_current()
+    assert path.read_bytes() == expected
+    if change == "switch_page":
+        assert second.read_bytes() == b"next"
+    else:
+        assert page.has_unsaved_changes()
+    if change == "write_failure":
+        assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("content", ["a\r\nb\nc\rd", "a\rb\r", "a\u00a0b\u2028c\n", "a\u2029b\n"])
+def test_edit_retains_untouched_separators(qtbot, tmp_path, content):
+    path = tmp_path / "text.txt"
+    path.write_bytes(content.encode())
+    page = _make_page()
+    qtbot.addWidget(page)
+    assert page.load(str(path)) and page._enter_edit()
+    for tail in ("!", "?"):
+        _edit_view(page, tail)
+        content += tail
+        assert page.save_current()
+        assert path.read_bytes() == content.encode()
+
+
+def test_lossy_preview_does_not_allow_destructive_save(qtbot, tmp_path):
+    path = tmp_path / "invalid.txt"
+    path.write_bytes(b"a\xffb")
+    page = _make_page()
+    qtbot.addWidget(page)
+    assert page.load(str(path))
+    assert not page._enter_edit()
+    assert not page._edit_btn.isEnabled()
+    assert path.read_bytes() == b"a\xffb"
+
+
+def test_atomic_save_preserves_link_and_executable_mode(qtbot, tmp_path):
+    import stat
+
+    path = tmp_path / "source.txt"
+    path.write_bytes(b"hello")
+    path.chmod(0o750)
+    mode = stat.S_IMODE(path.stat().st_mode)
+    link = tmp_path / "link.txt"
+    try:
+        link.symlink_to(path)
+    except OSError:
+        pytest.skip("当前系统不支持创建符号链接")
+    page = _make_page()
+    qtbot.addWidget(page)
+    assert page.load(str(link)) and page._enter_edit()
+    _edit_view(page, "!")
+    assert page.save_current()
+    assert link.is_symlink() and path.read_bytes() == b"hello!"
+    assert stat.S_IMODE(path.stat().st_mode) == mode

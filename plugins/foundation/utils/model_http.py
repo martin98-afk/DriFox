@@ -135,7 +135,7 @@ class _NetworkStream(httpcore.NetworkStream):
             for _ in range(8):
                 if next(lines, None) is None:
                     break
-        except (httpx.TransportError, httpx.DecodingError):
+        except httpx.TransportError, httpx.DecodingError:
             pass
         finally:
             _TAIL_DEADLINE.reset(token)
@@ -205,8 +205,94 @@ def instrument_client(client: httpx.Client) -> httpx.Client:
             pool._network_backend = _NetworkBackend(backend)
             # 工具返回常超过 httpx 默认的 5 秒。只扩展尚未建连的默认池，保留定制值和禁用复用设置。
             if getattr(pool, "_keepalive_expiry", None) == 5.0:
-                pool._keepalive_expiry = 30.0
+                pool._keepalive_expiry = 60.0
     return client
+
+
+class _ReadyConnection(httpcore.HTTP11Connection):
+    """仅在交接前插入新池。HTTP/1.1 的 NEW 连接默认只允许创建者首次使用。"""
+
+    fresh = True
+
+    def is_available(self):
+        return self.fresh or super().is_available()
+
+    def handle_request(self, request):
+        self.fresh = False
+        return super().handle_request(request)
+
+    def has_expired(self):
+        if self.fresh and self._network_stream.get_extra_info("is_readable"):
+            return True
+        return super().has_expired()
+
+
+def preconnect_https(client: httpx.Client, base: str) -> bool:
+    """只准备新客户端的 HTTPS 连接。无模型请求，代理只收到标准 CONNECT。"""
+    stream = None
+    try:
+        url = httpx.URL(base)
+        if url.scheme != "https" or not url.host or url.userinfo or ":" in url.host:
+            return False
+        # 复用 httpx 选好的路由、证书上下文和底层网络装饰器，未知版本/自定义池走常规请求。
+        transport = client._transport_for_url(url)
+        if type(transport) is not httpx.HTTPTransport:
+            return False
+        pool = transport._pool
+        if (
+            type(pool) not in (httpcore.ConnectionPool, httpcore.HTTPProxy)
+            or not isinstance(pool._network_backend, _NetworkBackend)
+            or pool._connections
+            or pool._requests
+            or pool._http2
+            or not pool._http1
+            or pool._uds
+            or pool._local_address
+            or pool._socket_options
+            or pool._proxy
+            or not pool._max_keepalive_connections
+            or not pool._ssl_context
+        ):
+            return False
+        origin = httpcore.Origin(b"https", url.raw_host, url.port or 443)
+        proxy = pool._proxy_url.origin if type(pool) is httpcore.HTTPProxy else None
+        if proxy and proxy.scheme != b"http":
+            return False
+        target = proxy or origin
+        deadline = time.monotonic() + 5.0
+        stream = pool._network_backend.connect_tcp(host=target.host.decode("ascii"), port=target.port, timeout=5.0)
+        if proxy:
+            authority = b"%s:%d" % (origin.host, origin.port)
+            timeout = max(0.01, deadline - time.monotonic())
+            response = httpcore.HTTP11Connection(proxy, stream).handle_request(
+                httpcore.Request(
+                    method=b"CONNECT",
+                    url=httpcore.URL(scheme=proxy.scheme, host=proxy.host, port=proxy.port, target=authority),
+                    headers=[(b"Host", authority), (b"Accept", b"*/*"), *pool._proxy_headers],
+                    extensions={"timeout": {"read": timeout, "write": timeout}},
+                )
+            )
+            if not 200 <= response.status < 300:
+                return False
+            stream = response.extensions["network_stream"]
+        pool._ssl_context.set_alpn_protocols(["http/1.1"])
+        stream = stream.start_tls(
+            ssl_context=pool._ssl_context,
+            server_hostname=origin.host.decode("ascii"),
+            timeout=max(0.01, deadline - time.monotonic()),
+        )
+        pool._connections.append(_ReadyConnection(origin, stream, keepalive_expiry=pool._keepalive_expiry))
+        stream = None
+        return True
+    except Exception as exc:
+        logger.debug("[ModelHTTP] 跳过 TLS 提前建连 {}", type(exc).__name__)
+        return False
+    finally:
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 def build_model_http_client() -> httpx.Client:
