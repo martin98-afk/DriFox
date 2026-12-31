@@ -27,8 +27,15 @@ def build_client(key, base, native):
 
 def identity(session_id, config, protocol, headers, native, proxy, settings):
     parts = (
-        session_id, config.get("API_URL"), config.get("API_KEY"), config.get("模型名称"),
-        protocol, native, proxy, sorted(httpx.Headers(headers or {}).multi_items()), sorted(settings.items()),
+        session_id,
+        config.get("API_URL"),
+        config.get("API_KEY"),
+        config.get("模型名称"),
+        protocol,
+        native,
+        proxy,
+        sorted(httpx.Headers(headers or {}).multi_items()),
+        sorted(settings.items()),
     )
     return hashlib.sha256(repr(parts).encode()).digest()
 
@@ -50,7 +57,7 @@ class IdleChannels:
         with self.lock:
             entry = self.idle.pop(key, None)
         if entry:
-            deadline, timer, pair = entry
+            deadline, timer, pair, _ = entry
             timer.cancel()
             if time.monotonic() < deadline:
                 return pair
@@ -58,22 +65,29 @@ class IdleChannels:
         return None
 
     def put(self, key, pair):
+        token = object()
+
         def expire():
             with self.lock:
-                if self.idle.get(key) is not entry:
+                current = self.idle.get(key)
+                if not current or current[3] is not token:
                     return
                 del self.idle[key]
             _close(pair)
 
         timer = threading.Timer(self.ttl, expire)
         timer.daemon = True
-        entry = (time.monotonic() + self.ttl, timer, pair)
+        entry = (time.monotonic() + self.ttl, timer, pair, token)
         with self.lock:
             old = self.idle.pop(key, None)
             self.idle[key] = entry
             if len(self.idle) > self.limit:
                 old = self.idle.popitem(last=False)[1]
-        timer.start()
+        try:
+            timer.start()
+        except RuntimeError:
+            # 进程退出或线程额度不足时立即释放，不能影响已完成的回合。
+            expire()
         if old:
             old[1].cancel()
             _close(old[2])
@@ -91,7 +105,10 @@ def _start(fn, *args):
         except Exception as exc:
             future.set_exception(exc)
 
-    threading.Thread(target=run, daemon=True, name="ModelPreconnect").start()
+    try:
+        threading.Thread(target=run, daemon=True, name="ModelPreconnect").start()
+    except RuntimeError as exc:
+        future.set_exception(exc)
     return future
 
 
@@ -105,9 +122,12 @@ class WarmChannels:
             return
 
         def connect():
+            start = time.monotonic()
             ws = ResponsesSocket()
             control = RequestControl(self.stopped.is_set, timeout=6)
-            if ws._open(probe.ws_url, probe.headers, control) and prewarm:
+            opened = ws._open(probe.ws_url, probe.headers, control)
+            self.connect_ms = round((time.monotonic() - start) * 1000, 1)
+            if opened and prewarm:
                 ws.prewarm(prewarm, control)
             return ws
 
@@ -145,7 +165,14 @@ class WarmChannels:
                         future.result(timeout=min(0.05, control.remaining()))
                     except TimeoutError:
                         continue
+                    except Exception:
+                        control.remaining()
+                        return None
+                if future.exception():
+                    return None
             control.preparation = {"prepare_wait_ms": round((time.monotonic() - start) * 1000, 1)}
+            if len(self.pending) > 1:
+                control.preparation["preconnect_ms"] = self.connect_ms
             resources = [f.result() for f in self.pending]
             self.pending.clear()
             return resources[0], resources[1] if len(resources) > 1 else ResponsesSocket()

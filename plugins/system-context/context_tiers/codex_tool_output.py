@@ -59,9 +59,11 @@ def _diagnostics(text: str, budget: int, head: int, tail: int) -> str:
         line += text.count("\n", pos, start)
         pos = start
         row = f"\n{line} │ {hit[1].strip()}"
-        size = len(row.encode("utf-8"))
+        # 与原文落盘相同，容忍外部进程输出中的孤立代理项。
+        encoded = row.encode("utf-8", "replace")
+        size = len(encoded)
         if size <= budget:
-            rows.append(row)
+            rows.append(encoded.decode("utf-8"))
             budget -= size
         if budget < _MIN_ROW_BYTES + len(str(line)):
             break
@@ -73,8 +75,8 @@ def _utf8_size(text: str) -> int:
     if text.isascii():
         return len(text)
     if len(text) <= _UTF8_CHUNK:
-        return len(text.encode("utf-8"))
-    return sum(len(text[i : i + _UTF8_CHUNK].encode("utf-8")) for i in range(0, len(text), _UTF8_CHUNK))
+        return len(text.encode("utf-8", "replace"))
+    return sum(len(text[i : i + _UTF8_CHUNK].encode("utf-8", "replace")) for i in range(0, len(text), _UTF8_CHUNK))
 
 
 def _byte_edges(text: str, half: int) -> tuple[str, str]:
@@ -83,8 +85,8 @@ def _byte_edges(text: str, half: int) -> tuple[str, str]:
     if text.isascii():
         return text[:half], text[-half:]
     # 每个字符至少占 1 字节，首尾各取 half 个字符足以覆盖预算。
-    head = text[:half].encode("utf-8")[:half].decode("utf-8", "ignore")
-    tail = text[-half:].encode("utf-8")[-half:].decode("utf-8", "ignore")
+    head = text[:half].encode("utf-8", "replace")[:half].decode("utf-8", "ignore")
+    tail = text[-half:].encode("utf-8", "replace")[-half:].decode("utf-8", "ignore")
     return head, tail
 
 
@@ -195,7 +197,10 @@ class CodexToolOutputTier:
             size = 0
             text = content
             if isinstance(content, str):
-                if len(content) <= tokens or "<persisted-output>" in content:
+                if len(content) <= tokens or (
+                    "<persisted-output>" in content
+                    and tool_result_persister.ToolResultPersister.is_persisted_output(content)
+                ):
                     result.append(msg)
                     continue
                 size = _utf8_size(content)

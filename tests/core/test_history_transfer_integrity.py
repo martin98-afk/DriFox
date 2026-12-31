@@ -501,3 +501,49 @@ def test_export_thread_delivers_skipped_file_counts(env, monkeypatch):
     worker.run()
     assert results == [(path, "", {"读取失败": 2})]
     assert "读取失败" in ui._file_export_notice(results[0][-1])
+
+
+def test_reload_during_retry_keeps_latest_local_snapshot(env, monkeypatch):
+    manager, engine, _ = env
+    assert manager.save_session([_msg("user", "问题")], session_id="pending")
+    save = engine.save_session
+    monkeypatch.setattr(manager, "_retry_later", lambda: None)
+    monkeypatch.setattr(engine, "save_session", lambda record: False)
+    with pytest.raises(OSError):
+        manager.update_session_by_id("pending", [_msg("user", "问题"), _msg("assistant", "待重试")])
+    monkeypatch.setattr(engine, "save_session", save)
+    assert save(_session("other", [_msg("user", "触发重新加载")]))
+    rows = {r["session_id"]: r for r in manager.get_history_list(sync_db=True, with_messages=True)}
+    assert "other" in rows
+    assert manager.get_session_by_session_id("pending")["messages"][-1]["content"] == "待重试"
+    manager._retry_failed_writes()
+    assert engine.get_full_messages("pending")[-1]["content"] == "待重试"
+
+
+@pytest.mark.parametrize("project", [None, "默认项目"])
+def test_background_archive_skips_uncommitted_snapshot(env, monkeypatch, project):
+    from unittest.mock import Mock
+
+    manager, engine, _ = env
+    assert engine.save_session(_session("async", [_msg("user", "问题")]))
+    monkeypatch.setattr(manager, "_archive_write_signals", Mock())
+    if project:
+        monkeypatch.setattr(engine, "cleanup_archived_project", lambda *args: False)
+    else:
+        monkeypatch.setattr(engine, "delete_archived_session", lambda *args: False)
+    manager._run_archive_task(1, [{"session_id": "async"}], project, None)
+    assert not manager.get_archived_sessions()
+    assert list(manager.archive_dir.glob("*.incomplete"))
+    assert engine.get_full_messages("async")[0]["content"] == "问题"
+
+
+def test_recover_archive_with_live_id_as_copy(env):
+    manager, engine, _ = env
+    assert manager._write_archive_file(_session("same", [_msg("user", "归档版本")]))
+    (path,) = manager.archive_dir.glob("*.jsonl.zst")
+    assert manager.save_session([_msg("user", "本地版本")], session_id="same")
+    assert restore(manager, path)
+    assert not path.exists()
+    assert engine.get_full_messages("same")[0]["content"] == "本地版本"
+    (copy,) = [row for row in manager.get_history_list() if row["session_id"] != "same"]
+    assert engine.get_full_messages(copy["session_id"])[0]["content"] == "归档版本"

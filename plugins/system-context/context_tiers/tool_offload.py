@@ -63,7 +63,7 @@ class ToolOffloadTier:
                 continue
             c = r.get("content", "")
             if not isinstance(c, str):
-                c = str(c) if c is not None else ""
+                continue  # 结构化内容由后续限额层按文本块处理，保留图片等非文本块。
             if self._skip(r.get("name", ""), skip, api):
                 # 声明 no_offload（或名单内）却输出超硬上限：属工具自身缺陷，不兜底但要留痕。
                 # 同一批消息每轮只被 should_apply 看一次；重试会重新 ingest，再告警一次是对的。
@@ -89,7 +89,9 @@ class ToolOffloadTier:
         indices = [
             i
             for i, msg in enumerate(results)
-            if needs_tool_projection(msg) and not self._skip(msg.get("name", ""), skip, api)
+            if needs_tool_projection(msg)
+            and isinstance(msg.get("content"), str)
+            and not self._skip(msg.get("name", ""), skip, api)
         ]
         if not indices:
             return TierOutcome(messages=results, saved_tokens=0, note="无超大结果")

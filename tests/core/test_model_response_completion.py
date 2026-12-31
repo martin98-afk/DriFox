@@ -2,7 +2,6 @@
 
 import json
 from importlib import import_module
-from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -21,8 +20,6 @@ def test_finish_and_usage(worker, monkeypatch, streaming, reason):
             "API_URL": "https://example.invalid/v1",
         }
     )
-    record = Mock(wraps=worker._cache_tracker.record_usage)
-    monkeypatch.setattr(worker._cache_tracker, "record_usage", record)
     calls = []
 
     def handle(_, request):
@@ -67,7 +64,7 @@ def test_finish_and_usage(worker, monkeypatch, streaming, reason):
     if reason == "no_usage":
         assert send() == (False, False)
         assert not worker._last_usage
-        record.assert_not_called()
+        assert worker._cache_tracker.get_session_stats().requests == 0
         return
     if reason == "stop":
         result = send()
@@ -78,7 +75,9 @@ def test_finish_and_usage(worker, monkeypatch, streaming, reason):
         with pytest.raises(StreamInterruptedError, match=reason):
             send()
     assert calls == [streaming]
-    record.assert_called_once()
+    # 流式响应在结束时汇总，非流式直接记账。两种路径都只应结算一次。
+    stats = worker._cache_tracker.get_session_stats()
+    assert (stats.requests, stats.prompt_tokens, stats.completion_tokens, stats.cache_read_tokens) == (1, 100, 20, 80)
     assert "".join(worker._response_chunks) == "partial"
 
 

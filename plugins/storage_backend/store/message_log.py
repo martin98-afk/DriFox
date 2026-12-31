@@ -293,27 +293,24 @@ def append_change(
         "INSERT INTO session_message_events(session_id,revision,position,removed,refs) VALUES(?,?,?,?,?)",
         (sid, next_head, start, removed, b"".join(current[start:end])),
     )
-    # 待消费插话的预写或撤回没有完成正在生成的回复。让已有片段跟随新版本，
-    # 直到 worker 提交实际回复。只在有流式片段的纯删除时反查被删的消息。
-    pending_only = (
-        not removed and end > start and all(messages[i].get("_interject_pending") is True for i in range(start, end))
-    )
-    if (
-        removed
-        and end == start
-        and conn.execute(
-            "SELECT 1 FROM session_stream_parts WHERE session_id=? AND revision=? LIMIT 1", (sid, head)
-        ).fetchone()
-    ):
-        pending_only = all(
-            (
-                row := conn.execute(
-                    "SELECT body FROM session_message_objects WHERE session_id=? AND digest=?", (sid, key)
-                ).fetchone()
-            )
-            and deserialize(row[0]).get("_interject_pending") is True
-            for key in previous[start : start + removed]
-        )
+    # 编辑、替换、移动待消费插话不结束当前回复。只比较变化区间内正式消息的有序引用。
+    pending_only = not removed and all(messages[i].get("_interject_pending") is True for i in range(start, end))
+    if removed and conn.execute(
+        "SELECT 1 FROM session_stream_parts WHERE session_id=? AND revision=? LIMIT 1", (sid, head)
+    ).fetchone():
+        kept = [current[i] for i in range(start, end) if messages[i].get("_interject_pending") is not True]
+        pos = 0
+        for key in previous[start : start + removed]:
+            if pos < len(kept) and key == kept[pos]:
+                pos += 1
+                continue
+            row = conn.execute(
+                "SELECT body FROM session_message_objects WHERE session_id=? AND digest=?", (sid, key)
+            ).fetchone()
+            if not row or deserialize(row[0]).get("_interject_pending") is not True:
+                break
+        else:
+            pending_only = pos == len(kept)
     if pending_only:
         conn.execute(
             "UPDATE session_stream_parts SET revision=? WHERE session_id=? AND revision=?", (next_head, sid, head)

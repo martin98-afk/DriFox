@@ -56,6 +56,7 @@ class PendingRequest:
     followup: bool = False
     # 交接正文仅属于本轮，不进入活动表、快照或前端队列。
     handoff: tuple[str, dict, Any] | None = field(default=None, repr=False)
+    preview_units: int = field(default=0, repr=False)
     phase_chars: dict[str, int] = field(default_factory=dict, repr=False)
     stopping: bool = field(default=False, repr=False)
     preserve_followups: bool = field(default=False, repr=False)
@@ -220,6 +221,11 @@ class ConversationService:
                 "pending_turn_ids": [r.request_id for r in self._queues.get(session_id, ()) if r.followup],
                 "pending": dict(pending) if pending is not None else None,
             }
+
+    def pending_preview_units(self, session_id, produced):
+        with self._lock:
+            run = self._running.get(session_id)
+            return max(0, produced - run.preview_units) if run and hasattr(run, "preview_units") else 0
 
     def output_phase_tail(self, session_id, request_id):
         """仅在重试时读取当前调用的原文，供持久化层核对待替换的尾段。"""
@@ -776,6 +782,9 @@ class ConversationService:
                 )
         rt = self._runtimes.get(session_id)
         if rt is not None and not event.get("dropped"):
+            if running is not None and event_type in (ev.STREAM_CHUNK, ev.REASONING, ev.OUTPUT_PHASE_FINISHED):
+                units = 1 if event_type == ev.OUTPUT_PHASE_FINISHED else len(str(payload.get("text") or ""))
+                running.preview_units = getattr(running, "preview_units", 0) + units
             if event_type in (ev.RUN_STARTED, ev.RUN_FINISHED, ev.RUN_STOPPED):
                 rt.stream.invoke("clear")
                 getattr(self, "_context_activities", {}).pop(session_id, None)

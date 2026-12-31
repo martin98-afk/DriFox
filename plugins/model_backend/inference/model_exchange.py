@@ -1853,7 +1853,6 @@ class ModelExchange(session_events_api.TurnSignals):
             or not str(self.llm_config.get("API_URL") or "").startswith("https://")
         ):
             return
-        from ..contracts.request_control import RequestControl
         from .turn_transport import TurnTransport
         from .warm_channels import WarmChannels
 
@@ -1879,7 +1878,8 @@ class ModelExchange(session_events_api.TurnSignals):
             logger.debug("[ModelTransport] 跳过预连接 {}", type(exc).__name__)
 
     def _take_channels(self, control, config, protocol, headers, native):
-        from .warm_channels import identity, proxy_fingerprint
+        from ..contracts.request_control import proxy_fingerprint
+        from .warm_channels import identity
 
         turn = control.transport_session
         proxy = proxy_fingerprint()
@@ -1923,6 +1923,8 @@ class ModelExchange(session_events_api.TurnSignals):
     def close_transport(self):
         if warming := self.__dict__.pop("_warming", None):
             warming.close()
+        if self.__dict__.get("_lease_key"):
+            self._close_http_client()
         if transport := self.__dict__.pop("_turn_transport", None):
             transport.close()
 

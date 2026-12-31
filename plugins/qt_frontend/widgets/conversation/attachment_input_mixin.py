@@ -11,7 +11,7 @@ import ntpath
 import os
 import re
 import threading
-from collections import Counter
+from collections import Counter, deque
 from typing import Optional
 
 import orjson as json
@@ -26,11 +26,12 @@ from ..bottom_input_area import (
     AttachmentChip,
     AttachmentOverflowChip,
     _mention_basename,
+    session_spans,
 )
 from .helpers import image_path_to_data_uri as _image_path_to_data_uri, persist_original_attachment
 
 
-def _expand_file_references(text: str, paths: list[str], embedded=()) -> tuple[str, list[str]]:
+def _expand_file_references(text: str, paths: list[str], embedded=(), session_refs=None) -> tuple[str, list[str]]:
     """只消费属于本次附件的标记。普通双括号、代码缩进及路径内部空白原样保留。"""
     if "[[" not in text or not (paths or embedded):
         return text, paths
@@ -50,7 +51,14 @@ def _expand_file_references(text: str, paths: list[str], embedded=()) -> tuple[s
     inline = set(embedded)
     referenced = set()
     parts, pos = [], 0
+    # 只有坐标和标题都匹配的会话引用才参与保护。标题里的 [[...]] 不消耗文件。
+    spans = session_spans(text, session_refs)
+    protected = next(spans, None)
     for match in tokens.finditer(text):
+        while protected and protected[1] <= match.start():
+            protected = next(spans, None)
+        if protected and match.end() > protected[0]:
+            continue
         queue = queues[match[0]]
         if not queue:
             continue
@@ -98,18 +106,30 @@ class AttachmentInputMixin:
         不把失败当空历史吞掉（启动瞬时故障后上下键历史为空，直至用户发消息
         才恢复）。至多重试 2 次，发送路径 _record_input_history 的重拉天然兜底。
         """
+        store = getattr(self, "session_store", None)
+        if not store or getattr(self, "_is_destroyed", False):
+            return
+        cache = getattr(self, "_input_history_cache", None)
+        if retry and cache is not None and not getattr(self, "_input_history_unseeded", False):
+            return  # 发送时已经成功补读，定时重试不能冲掉仍在等待写入的新消息。
         try:
-            if hasattr(self, "session_store") and self.session_store:
-                history = self.session_store.get_input_history()
-                if history is None:
-                    if retry < 2:
-                        QTimer.singleShot(5000, lambda: self._load_input_history(retry + 1))
-                    return
-                # [I12] 内存镜像：发送路径 _record_input_history 零 SQL 更新用
-                self._input_history_cache = list(history)
-                self.input_area.load_history(history)
-        except Exception:
-            pass
+            history = store.get_input_history()
+        except Exception as exc:
+            logger.warning(f"[InputHistory] 加载失败: {exc}")
+            history = None
+        if history is None:
+            if retry < 2:
+                QTimer.singleShot(5000, lambda: self._load_input_history(retry + 1))
+            return
+        # 首次读取失败期间仍可发送。数据库可能只写完其中较早的几条，按重叠部分拼接。
+        if cache and getattr(self, "_input_history_unseeded", False):
+            overlap = min(len(cache), len(history))
+            while overlap and cache[-overlap:] != history[:overlap]:
+                overlap -= 1
+            history = (cache + history[overlap:])[:50]
+        self._input_history_unseeded = False
+        self._input_history_cache = list(history)
+        self.input_area.load_history(history)
 
     @staticmethod
     def _merge_input_history_cache(cache: list, text: str, attachments: Optional[list] = None, limit: int = 50) -> list:
@@ -156,10 +176,14 @@ class AttachmentInputMixin:
                 # 镜像未就绪：同步查一次回填（原 _load_input_history 失败链路兜底）
                 if not store:
                     return
-                history = store.get_input_history()
-                if history is None:
-                    return
-                cache = list(history)
+                try:
+                    history = store.get_input_history()
+                except Exception as exc:
+                    logger.warning(f"[InputHistory] 暂时无法补读历史: {exc}")
+                    history = None
+                # 读取故障不能阻止新输入进入镜像及后台写队列。
+                self._input_history_unseeded = history is None
+                cache = list(history or [])
             refs = []
             if isinstance(getattr(self.input_area, "_session_refs", None), list):
                 refs = self.input_area.session_references(text.strip())
@@ -174,24 +198,34 @@ class AttachmentInputMixin:
             self._input_history_cache = merged
             self.input_area.load_history(merged)
             if store:
-                lock = getattr(self, "_input_history_write_lock", None)
-                if lock is None:
-                    lock = threading.Lock()
-                    self._input_history_write_lock = lock
+                # UI 按提交顺序入队。队首写完再移出，非空时始终只有一个线程负责消费。
+                if not hasattr(self, "_input_history_writes"):
+                    self._input_history_writes = threading.Lock(), deque()
+                lock, pending = self._input_history_writes
+                with lock:
+                    pending.append((store, text, list(attachments or []), refs))
+                    if len(pending) > 1:
+                        return
 
                 def _bg_record():
-                    try:
+                    while True:
                         with lock:
-                            if refs:
-                                store.add_input_history(text, attachments, session_refs=refs)
+                            target, content, paths, links = pending[0]
+                        try:
+                            if links:
+                                target.add_input_history(content, paths, session_refs=links)
                             else:
-                                store.add_input_history(text, attachments)
-                    except Exception as e:
-                        logger.warning(f"[InputHistory] 后台落账失败: {e}")
+                                target.add_input_history(content, paths)
+                        except Exception as exc:
+                            logger.warning(f"[InputHistory] 后台落账失败: {exc}")
+                        with lock:
+                            pending.popleft()
+                            if not pending:
+                                return
 
                 threading.Thread(target=_bg_record, daemon=True, name="input-history-save").start()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"[InputHistory] 记录输入失败: {exc}")
 
     def _on_entering_history_mode(self):
         """历史浏览模式即将进入 — 保存当前附件，退出时恢复"""
@@ -258,6 +292,8 @@ class AttachmentInputMixin:
             fresh = [p for p in self._attachments[start:] if p not in present]
             if fresh:
                 edit.insert_attachments(fresh, notify=False)
+                # 外部拖放先登记再插入，插入后才能确定同名胶囊的顺序。
+                self._sync_input_draft_attachments()
         self._rebuild_attachment_chips()
 
     def _refresh_attachment_presentation(self):
@@ -338,6 +374,21 @@ class AttachmentInputMixin:
             return
         drafts = self.__dict__.setdefault("_input_draft_attachments", {})
         paths = list(self.__dict__.get("_attachments") or [])
+        if len(paths) > 1 and input_area is not None:
+            # 纯文本展开只保留 basename。同名文件按真实胶囊的位置配对，其他附件保持原位。
+            names = Counter(map(_mention_basename, paths))
+            if any(count > 1 for count in names.values()):
+                positions = {path: i for i, path in enumerate(dict.fromkeys(input_area.inline_file_paths()))}
+                groups = {}
+                for index, path in enumerate(paths):
+                    name = _mention_basename(path)
+                    if names[name] > 1:
+                        groups.setdefault(name, []).append(index)
+                for indices in groups.values():
+                    ordered = sorted((paths[i] for i in indices), key=lambda p: positions.get(p, len(positions)))
+                    for index, path in zip(indices, ordered, strict=True):
+                        paths[index] = path
+                self._attachments[:] = paths
         if paths:
             drafts[key] = paths
         else:
@@ -605,23 +656,27 @@ class AttachmentInputMixin:
         if config and any(map(is_media, paths)) and isinstance(meta.get("_raw_input_text"), str):
             vision = bool(model_metadata.resolve_model_capabilities(config).get("supports_vision"))
             if vision != bool(media):
-                return self._prepare_attachments(meta["_raw_input_text"], paths, vision)
+                return self._prepare_attachments(
+                    meta["_raw_input_text"], paths, vision, session_refs=meta.get("_session_refs")
+                )
         return text, media
 
-    def _prepare_attachments(self, text, paths, supports_vision):
+    def _prepare_attachments(self, text, paths, supports_vision, *, session_refs=None):
         """正文只展开需要按路径读取的文件，视觉图片由序列化器逐张标注附件路径。"""
         from ..attachment_media import is_media
 
         media = [p for p in paths if is_media(p)] if supports_vision else []
         if not media:
-            return self._build_user_text_with_attachments(text, paths), []
+            return self._build_user_text_with_attachments(text, paths, session_refs=session_refs), []
         excluded = set(media)
         files = [p for p in paths if p not in excluded]
         if files or "[[" in text:
-            text = self._build_user_text_with_attachments(text, files, embedded=media)
+            text = self._build_user_text_with_attachments(text, files, embedded=media, session_refs=session_refs)
         return text, media
 
-    def _build_user_text_with_attachments(self, user_text: str, attachments=None, *, embedded=()) -> str:
+    def _build_user_text_with_attachments(
+        self, user_text: str, attachments=None, *, embedded=(), session_refs=None
+    ) -> str:
         """原位展开文件路径，未使用的路径逐行附在末尾。媒体及文本引用已有独立内容。"""
         attachments = self._attachments if attachments is None else attachments
         # 引用正文最后拼入，避免网页里的 [[...]]、代码缩进被占位符清理误改。
@@ -636,7 +691,7 @@ class AttachmentInputMixin:
             else:
                 contexts.append(context)
                 embedded_paths.append(path)
-        user_text, remaining = _expand_file_references(user_text, files, embedded_paths)
+        user_text, remaining = _expand_file_references(user_text, files, embedded_paths, session_refs)
         if remaining:
             user_text = "\n".join(([user_text] if user_text else []) + remaining)
 

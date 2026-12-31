@@ -523,3 +523,16 @@ def test_scroll_idle_fires_once_and_can_restart_from_callback(qapp, qtbot):
     qtbot.wait(50)
     assert len(fired) == 2
     timer.deleteLater()
+
+
+def test_late_viewport_event_after_python_state_cleared(flt):
+    from PyQt5.QtCore import QEvent
+
+    state = flt.__dict__.copy()
+    try:
+        # Qt 销毁视口时可能继续投递事件，Python 循环引用已先被清理。
+        flt.__dict__.clear()
+        for event in (QEvent(QEvent.Hide), QEvent(QEvent.Resize), _wheel(pixel=12)):
+            assert flt.eventFilter(None, event) is False
+    finally:
+        flt.__dict__.update(state)

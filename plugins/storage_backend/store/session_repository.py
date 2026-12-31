@@ -1030,12 +1030,16 @@ class SessionRepository:
         return result
 
     def append_stream_part(
-        self, session_id: str, field: str, piece: str, model: str, config: str, replace_tail=None
+        self, session_id: str, field: str, piece: str, model: str, config: str, replace_tail=None, expected_version=None
     ) -> bool:
         try:
             with self._db.atomic_write() as conn:
+                if expected_version is not None and not self._matches_content_version(conn, session_id, expected_version):
+                    raise SessionWriteConflict(f"会话 {session_id} 正文已变化，停止写入旧回复片段")
                 message_log.append_part(conn, session_id, field, piece, model, config, replace_tail)
             return True
+        except SessionWriteConflict:
+            raise
         except Exception as e:
             logger.error(f"[SessionRepository] 流式片段提交失败 {session_id}: {e}")
             return False
@@ -1106,7 +1110,9 @@ class SessionRepository:
                             (session_id, key),
                         ).fetchone()[0]
                         extra = deserialize(data)
-                    msg.update(extra)
+                    # 缺键才从旧对象继承，显式空值表示清除，不能被旧值覆盖。
+                    for field, value in extra.items():
+                        msg.setdefault(field, value)
                     # 已按规范化 JSON 确认正文有改动。不能再用字典相等判定复用（True == 1）。
                     reused[index] = None
         if pending:
@@ -1130,17 +1136,18 @@ class SessionRepository:
             if OFFLOAD_IDX_FIELD not in msg:
                 continue
             ref = msg.pop("_x_ref", None)
-            if any(msg.get(f) for f in OFFLOAD_FIELDS):
-                # 已含扩展字段的完整消息不需要使用轻量引用。
-                msg.pop(OFFLOAD_IDX_FIELD)
-            elif ref:
+            if ref:
                 # 撤销可能恢复已不在当前索引中的对象，优先使用不可变引用。
                 msg.pop(OFFLOAD_IDX_FIELD)
                 pending.setdefault(bytes.fromhex(ref), []).append(index)
             else:
                 legacy.append(msg)
         if legacy:
+            # 旧索引回填按完整快照读取，再覆盖本次明确提供的字段（包括空值）。
+            updates = [{key: msg.pop(key) for key in OFFLOAD_FIELDS if key in msg} for msg in legacy]
             self._backfill_legacy_messages(legacy, session_id)
+            for msg, changes in zip(legacy, updates, strict=True):
+                msg.update(changes)
         if has_blocks:
             from ..dependencies import base_paths
 
@@ -1292,6 +1299,11 @@ class SessionRepository:
             finally:
                 conn.execute("RELEASE exit_version")
 
+    @staticmethod
+    def _matches_content_version(conn, sid, expected):
+        row = conn.execute("SELECT content_version FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        return row is not None and row[0] == expected
+
     def restore_pending(self, pending: dict) -> bool:
         sid = pending["session_id"]
         with self._cache_lock:
@@ -1304,6 +1316,10 @@ class SessionRepository:
                 if self.exit_version(session_id) != pending["version"]:
                     return False
                 if not session:
+                    # 备份时正文可能已经改变，还需核对首次入队时的版本。
+                    version = pending.get("stream_version")
+                    if version is not None and not self._matches_content_version(conn, session_id, version):
+                        return False
                     for part in pending["parts"]:
                         message_log.append_part(conn, session_id, *part)
                     return True

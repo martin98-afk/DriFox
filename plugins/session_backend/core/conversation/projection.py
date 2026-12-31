@@ -1,11 +1,11 @@
 """把后台正在生成的一轮投影为可渲染的消息。"""
 
 
-def current_round(worker, session=None, *, phase_chars=None) -> list:
-    """取 worker 当前轮的完整消息：已完成工具轮次 + 当前 API 调用的 partial。"""
-    from datetime import datetime
-
-    from .message_content import _is_hook_injected_team_mail, _is_hook_message
+def _display_snapshot(worker, session):
+    """运行时桥在同一把锁内读取三类内容。兼容旧引擎时没有排队进度。"""
+    if callable(getattr(type(worker), "display_snapshot", None)):
+        base, text, reasoning, units = worker.display_snapshot()
+        return base or list(getattr(session, "messages", None) or []), text, reasoning, units
 
     # worker 线程的会话副本先于 messages_updated 队列信号更新（切回瞬间信号
     # 可能还在队列里未合并进 session.messages），优先取它才能拿到最新工具轮次。
@@ -35,8 +35,18 @@ def current_round(worker, session=None, *, phase_chars=None) -> list:
             rc = ""
         if isinstance(rc, str):
             reasoning = rc
+    return base, text, reasoning, 0
+
+
+def current_round(worker, session=None, *, phase_chars=None) -> list:
+    """取 worker 当前轮的完整消息：已完成工具轮次 + 当前 API 调用的 partial。"""
+    from datetime import datetime
+
+    from .message_content import _is_hook_injected_team_mail, _is_hook_message
+
+    base, text, reasoning, units = _display_snapshot(worker, session)
     if phase_chars is not None:
-        phase_chars.update(text=len(text), reasoning=len(reasoning))
+        phase_chars.update(text=len(text), reasoning=len(reasoning), units=units)
     if reasoning or text:
         # 去掉尾部 _partial：内容由 worker 当前 API 调用状态重建（更实时）
         while base and isinstance(base[-1], dict) and base[-1].get("_partial"):

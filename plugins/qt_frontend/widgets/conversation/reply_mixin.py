@@ -29,6 +29,16 @@ from .session_support import _bottom_notice, _edit_session, _mw_attr
 from .team_state import _mw_team_current_session_id, _mw_team_member_id
 
 
+def _consume_preview(card, units):
+    """一个回调可能合并了已显示与未显示的片段，只扣掉切回快照已包含的前缀。"""
+    pending = getattr(card, "__dict__", {}).get("_pending_preview_units", 0)
+    if not pending:
+        return 0
+    used = min(units, pending)
+    card._pending_preview_units = pending - used
+    return used
+
+
 def _take_pending_navigation(window, token):
     """回执只领取本轮的导航。提交失败也要释放回调和它持有的历史记录。"""
     pending = window.__dict__.get("_navigation_after_send")
@@ -252,6 +262,7 @@ class ReplyMixin(ConversationHost):
                 text = self.input_area.toPlainText()
             except Exception:
                 return
+        self._input_draft_owner = key
         drafts = self.__dict__.setdefault("_input_draft_texts", {})
         links = self.__dict__.setdefault("_input_draft_refs", {})
         if text and area is not None and getattr(area, "_session_refs", None):
@@ -276,6 +287,8 @@ class ReplyMixin(ConversationHost):
         if hasattr(input_area, "dismiss_suggestion"):
             input_area.dismiss_suggestion()
         draft_key = self._input_draft_key(sid)
+        previous_owner = self.__dict__.get("_input_draft_owner")
+        self._input_draft_owner = draft_key
         drafts = self.__dict__.get("_input_draft_texts") or {}
         target = drafts.get(draft_key, "")
         draft_atts = self.__dict__.get("_input_draft_attachments") or {}
@@ -289,6 +302,9 @@ class ReplyMixin(ConversationHost):
                 and current_atts == target_atts
                 and (getattr(input_area, "_session_refs", None) or []) == (target_refs or [])
             ):
+                # 文本相同也可能属于另一份草稿。复用排版，但不把撤销和重做记录带过去。
+                if previous_owner != draft_key:
+                    input_area.document().clearUndoRedoStacks()
                 return
         except Exception:
             return
@@ -491,7 +507,8 @@ class ReplyMixin(ConversationHost):
         if not preserve_input:
             if not hook_event and not ephemeral and isinstance(getattr(self.input_area, "_session_refs", None), list):
                 session_refs = self.input_area.session_references(user_text)
-            self._record_input_history(user_text, self._attachments.copy())
+            history_paths = self._attachments if attachment_paths is None else attachment_paths
+            self._record_input_history(user_text, list(history_paths))
 
         # 新的用户输入重新解析提示词。失败/取消的前一条不能污染本轮。
         if not preserve_input and not hook_event and not ephemeral:
@@ -667,7 +684,9 @@ class ReplyMixin(ConversationHost):
         if attachments:
             _raw_input_text = user_text
             _input_attachments = list(attachments)
-            user_text, _image_paths = self._prepare_attachments(user_text, attachments, _supports_vision)
+            user_text, _image_paths = self._prepare_attachments(
+                user_text, attachments, _supports_vision, **({"session_refs": session_refs} if session_refs else {})
+            )
 
         input_meta = (
             {"_input_attachments": _input_attachments, "_raw_input_text": _raw_input_text} if _input_attachments else {}
@@ -2171,8 +2190,10 @@ class ReplyMixin(ConversationHost):
         # MessageCard.append_chunk → _schedule_render → setHtml 高频链式触发。
         # 刷新时机：下一次 content_received 信号（由 运行时 批处理阈值 80ms 保障），
         # 或 MessageCard._SAFETY_RENDER_INTERVAL (2000ms) 安全兜底触发。
-        if self._current_assistant_card:
-            self._update_assistant_message(self._current_assistant_card, content_piece)
+        if card := self._current_assistant_card:
+            start = _consume_preview(card, len(content_piece))
+            if not start or start < len(content_piece):
+                self._update_assistant_message(card, content_piece[start:])
         self._persist_stream_piece("content", content_piece)
         if content_piece:
             self._schedule_live_context_usage()
@@ -2183,8 +2204,10 @@ class ReplyMixin(ConversationHost):
             return
         card = self._current_assistant_card
         if card and getattr(card, "_content_data", None) is not None:
-            card.start_streaming_anim()
-            card.append_reasoning(reasoning_piece)
+            start = _consume_preview(card, len(reasoning_piece))
+            if not start or start < len(reasoning_piece):
+                card.start_streaming_anim()
+                card.append_reasoning(reasoning_piece[start:])
         self._persist_stream_piece("reasoning_content", reasoning_piece)
         if reasoning_piece:
             self._schedule_live_context_usage()
@@ -2192,7 +2215,8 @@ class ReplyMixin(ConversationHost):
     def _on_output_phase_finished(self, phase: str):
         card = self._current_assistant_card
         if not getattr(self, "_is_destroyed", False) and hasattr(card, "finish_output_phase"):
-            card.finish_output_phase(phase)
+            if not _consume_preview(card, 1):
+                card.finish_output_phase(phase)
 
     def _on_thinking_started(self):
         """新轮次思考开始，为当前助手卡片创建新的独立思考块"""

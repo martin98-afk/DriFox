@@ -249,6 +249,9 @@ class _FastWheelFilter(QObject):
         self._frac_fine = False
 
     def eventFilter(self, a0, a1):  # noqa: N802 - Qt 回调
+        # 视口销毁时 Qt 仍可能派发隐藏或移动事件，此时 Python 对象的状态已被回收。
+        if "_elastic" not in self.__dict__:
+            return False
         if a1 is not None:
             kind = a1.type()
             if kind == QEvent.Type.Wheel:

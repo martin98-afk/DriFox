@@ -68,6 +68,7 @@ def restore_files(result, workspace, known_root=""):
             shutil.copystat(item, dest)
     return {"path": str(target), "conflict": conflict, "original": bound and not conflict}
 
+
 def _image_refs(session):
     for message in session.get("messages", []):
         content = message.get("content")

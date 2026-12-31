@@ -217,10 +217,12 @@ class SessionStore:
         from .serde import serialize
 
         directory = Path(self._db_dir) / "pending-sessions"
-        for sid, (record, parts) in failed.items():
+        for sid, (record, parts, *version) in failed.items():
             try:
                 directory.mkdir(mode=0o700, exist_ok=True)
                 payload = {"session_id": sid, "record": record, "parts": parts}
+                if version:
+                    payload["stream_version"] = version[0]
                 try:
                     payload["version"] = self._session_repo.exit_version(sid)
                 except (sqlite3.Error, ValueError, TypeError):
@@ -815,15 +817,19 @@ class SessionStore:
 
     # ==================== 会话操作（委托给 SessionRepository）====================
 
-    def append_stream_part(self, session_id: str, field: str, piece: str, model: str, config: str) -> bool:
-        if self._session_repo is None:
-            return False
-        return self._session_repo.append_stream_part(session_id, field, piece, model, config)
+    supports_stream_version = True
 
-    def replace_stream_tail(self, session_id, field, piece, model, config, tail) -> bool:
+    def append_stream_part(self, session_id, field, piece, model, config, expected_version=None) -> bool:
         if self._session_repo is None:
             return False
-        return self._session_repo.append_stream_part(session_id, field, piece, model, config, tail)
+        return self._session_repo.append_stream_part(
+            session_id, field, piece, model, config, expected_version=expected_version
+        )
+
+    def replace_stream_tail(self, session_id, field, piece, model, config, tail, expected_version=None) -> bool:
+        if self._session_repo is None:
+            return False
+        return self._session_repo.append_stream_part(session_id, field, piece, model, config, tail, expected_version)
 
     def save_session(self, session: Dict) -> bool:
         """保存会话"""

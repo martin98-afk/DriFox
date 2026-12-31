@@ -582,6 +582,13 @@ def _worker_state(backend, session_id="", *, details="round"):
     worker = get_worker() if callable(get_worker) else None
     if worker is None:
         return None
+    if session_id and getattr(worker, "session_id", "") not in (session_id, ""):
+        return None
+    # 切换或停止重发期间，引擎可能暂时仍返回上轮连接。旧引擎没有请求标识。
+    request_id = getattr(worker, "_delivery_request_id", "")
+    if session_id and details != "cache" and isinstance(request_id, str) and request_id:
+        if not backend._service_instance().is_current_request(session_id, request_id):
+            return None
     if details == "retry":
         import time
 
@@ -594,19 +601,23 @@ def _worker_state(backend, session_id="", *, details="round"):
     if details == "approval":
         return getattr(worker, "_approval_context", None)
     if details == "cache":
-        if session_id and getattr(worker, "session_id", "") not in (session_id, ""):
-            return None
         get_stats = getattr(worker, "get_cache_stats", None)
         stats = get_stats() if callable(get_stats) else None
         return dict(stats) if isinstance(stats, dict) else stats.to_dict() if stats else None
     from ..core.conversation.projection import current_round
 
     phase_chars = {}
-    messages = current_round(worker, backend.get_current_session(session_id or None), phase_chars=phase_chars)
+    session = backend.get_current_session(session_id or None)
+    messages = current_round(worker, session, phase_chars=phase_chars)
+    pending = 0
+    if count := phase_chars.pop("units", 0):
+        sid = session_id or getattr(session, "session_id", "")
+        pending = backend._service_instance().pending_preview_units(sid, count)
     return {
         "started_at": getattr(worker, "_run_started_at", None),
         "messages": messages,
         "phase_chars": phase_chars,
+        "pending_preview_units": pending,
         "message_turn_id": getattr(worker, "message_turn_id", ""),
         "model_name": getattr(worker, "model_name", ""),
         "config_id": getattr(worker, "model_config_id", ""),

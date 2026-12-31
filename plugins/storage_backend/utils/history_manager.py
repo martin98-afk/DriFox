@@ -523,6 +523,8 @@ class HistoryManager:
         self._streaming_ids: set[str] = set()
         self._failed_records: dict[str, dict] = {}
         self._failed_parts: dict[str, list[tuple]] = {}
+        # 绑定发起回复时的正文版本。片段重试期间不能从数据库重新取最新版本。
+        self._stream_versions: dict[str, str | None] = {}
         self._retry_timer = None
         # 🛡️ 在飞写盘计数：_do_save 起线程前把自己登记进来，线程结束（含失败/早退）
         # 时注销。flush / flush_async / 关窗路径据此等待「已交给后台但还没落盘」的写，
@@ -1311,14 +1313,24 @@ class HistoryManager:
 
         with self._history_load_lock:
             try:
-                sessions = self._session_store.get_sessions_lightweight(
-                    limit=self._history_limit
-                )
+                epoch = self._cache_epoch
+                sessions = self._session_store.get_sessions_lightweight(limit=self._history_limit)
                 if sessions is None:
                     # 查询失败保留内存现有数据，不得把 _history_sessions 污染成 None
                     logger.warning("[HistoryManager] 跨进程重载查询失败，保留内存现有数据")
                     return
                 with self._get_history_lock():
+                    # 查询在结构锁外完成，期间本地有新提交时让下一次读取重新核对。
+                    if self._cache_epoch != epoch:
+                        return
+                    if self._failed_records:
+                        # 重载其他会话时保留未提交的本地正文，避免打开时又读到重试前的磁盘版本。
+                        pending = [
+                            row for row in self._history_sessions if row.get("session_id") in self._failed_records
+                        ]
+                        ids = {row["session_id"] for row in pending}
+                        sessions = pending + [row for row in sessions if row.get("session_id") not in ids]
+                        sessions = sessions[: self._history_limit]
                     self._history_sessions = sessions
                 self._deduplicate_history_sessions()
                 self._migrate_if_needed()
@@ -2425,9 +2437,9 @@ class HistoryManager:
                     self._mark_cache_dirty()
                 raise
             if len(self._history_sessions) > self._history_limit:
-                for evicted in self._history_sessions[self._history_limit:]:
+                for evicted in self._history_sessions[self._history_limit :]:
                     self._index_remove(evicted.get("session_id"))
-                del self._history_sessions[self._history_limit:]
+                del self._history_sessions[self._history_limit :]
             return copied
 
     def _normalize_single_session(self, data: Dict) -> Dict:
@@ -2724,8 +2736,23 @@ class HistoryManager:
         if record is None:
             return None
         fields = (
-            "session_id", "title", "name", "project", "message_count", "last_time", "worktree_path", "metadata", "content_version",
-            "team_run_id", "team_name", "agent_name", "team_members", "pinned", "user_edited_title", "context_usage", *_API_USAGE_FIELDS,
+            "session_id",
+            "title",
+            "name",
+            "project",
+            "message_count",
+            "last_time",
+            "worktree_path",
+            "metadata",
+            "content_version",
+            "team_run_id",
+            "team_name",
+            "agent_name",
+            "team_members",
+            "pinned",
+            "user_edited_title",
+            "context_usage",
+            *_API_USAGE_FIELDS,
         )
         return {key: record[key] for key in fields if key in record}
 
@@ -3488,6 +3515,7 @@ class HistoryManager:
     def _forget_writes(self, session_id: str):
         self._invalidate_snapshot(session_id)
         self._streaming_ids.discard(session_id)
+        self._stream_versions.pop(session_id, None)
         self._failed_records.pop(session_id, None)
         self._failed_parts.pop(session_id, None)
 
@@ -3527,17 +3555,27 @@ class HistoryManager:
                         self._mark_cache_dirty()
                 if sid not in self._failed_parts:
                     self._streaming_ids.discard(sid)
+                    self._stream_versions.pop(sid, None)
+                elif sid in self._stream_versions:
+                    # 仅当前写入方已通过版本校验的同轮插话变更可迁移待写队列。
+                    self._stream_versions[sid] = record["content_version"]
                 self._refresh_db_signature()
             pieces = self._failed_parts.get(sid)
             if pieces:
                 # 成功时整队释放，部分失败只移除已确认的前缀，避免逐片搬移队列。
                 committed = 0
+                guard = ()
+                if sid in self._stream_versions:
+                    version = self._stream_versions[sid]
+                    if version is None:
+                        raise SessionWriteConflict(f"会话 {sid} 已无原始正文，停止写入旧回复片段")
+                    guard = (version,)
                 try:
                     for part in pieces:
                         append = self._session_store.append_stream_part
                         if len(part) == 5:
                             append = self._session_store.replace_stream_tail
-                        if not append(sid, *part):
+                        if not append(sid, *part, *guard):
                             raise OSError("流式片段未提交")
                         committed += 1
                 finally:
@@ -3547,7 +3585,11 @@ class HistoryManager:
             return True
         except SessionWriteConflict as exc:
             # 版本冲突不能当作磁盘故障反复重试，更不能在退出补交中重新创建已删除的记录。
+            stale_stream = sid in self._stream_versions
             self._forget_writes(sid)
+            if stale_stream:
+                # 当前 worker 可能仍在投递，直至新的正文成功提交前拒绝其后续片段。
+                self._stream_versions[sid] = None
             self._history_sessions = [row for row in self._history_sessions if row.get("session_id") != sid]
             self._db_signature_stored = None
             self._mark_cache_dirty()
@@ -3563,6 +3605,14 @@ class HistoryManager:
 
     def append_stream_part(self, sid: str, field: str, piece: str, model: str, config: str, *, replace_tail=None) -> bool:
         with self._history_lock:
+            if getattr(self._session_store, "supports_stream_version", False) is True:
+                if sid not in self._stream_versions:
+                    record = self._failed_records.get(sid) or self._history_by_id.get(sid)
+                    if record is None:
+                        record = self._session_store.get_session_header(sid)
+                    self._stream_versions[sid] = (record or {}).get("content_version")
+                if self._stream_versions[sid] is None and sid not in self._failed_records:
+                    return False
             self._streaming_ids.add(sid)
             part = (field, piece, model, config)
             if replace_tail and callable(getattr(self._session_store, "replace_stream_tail", None)):
@@ -3582,8 +3632,10 @@ class HistoryManager:
         while suffix < common - start and old[-1 - suffix] == new[-1 - suffix]:
             suffix += 1
         removed, added = old[start : len(old) - suffix], new[start : len(new) - suffix]
-        # 与 message_log 的纯增删规则一致，完整替换（含工具/回复）必须淘汰旧片段。
-        return not (removed and added) and all(m.get("_interject_pending") is True for m in removed or added)
+        # 变化区间可能同时有删除和新增。和落盘日志一样，只比较已消费的正式消息。
+        return [m for m in removed if m.get("_interject_pending") is not True] == [
+            m for m in added if m.get("_interject_pending") is not True
+        ]
 
     def _schedule_save(self, session_id: str = None, *, previous=None):
         """按会话提交当前变更。只为旧存储插件保留延迟调度。"""
@@ -3827,7 +3879,7 @@ class HistoryManager:
             return {}
         with self._history_lock:
             return {
-                sid: (self._failed_records.get(sid), list(self._failed_parts.get(sid, ())))
+                sid: (self._failed_records.get(sid), list(self._failed_parts.get(sid, ())), self._stream_versions.get(sid))
                 for sid in self._failed_records.keys() | self._failed_parts.keys()
             }
 
@@ -4125,7 +4177,10 @@ class HistoryManager:
                 # ── 写入 Git 仓库信息（如果支持） ──
                 git_info = self._collect_git_info(root_dir)
                 if git_info:
-                    zf.writestr("git_info.json", json.dumps(base_resources.serialize_for_json(git_info), option=json.OPT_INDENT_2))
+                    zf.writestr(
+                        "git_info.json",
+                        json.dumps(base_resources.serialize_for_json(git_info), option=json.OPT_INDENT_2),
+                    )
 
                     # ── 写入 Git 跟踪文件快照 ──
                     if git_info.get("root"):
@@ -4247,7 +4302,11 @@ class HistoryManager:
         try:
             result = subprocess.run(
                 ["git", "-c", "core.quotepath=false", "ls-files", "-z"],
-                cwd=git_root, capture_output=True, text=True, encoding="utf-8", timeout=30,
+                cwd=git_root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
             )
         except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
             logger.warning(f"[HistoryManager] 读取 Git 文件列表失败 {exc}")
@@ -4314,7 +4373,11 @@ class HistoryManager:
                 total = max(len(session_files), int(meta.get("session_count", 0)))
                 missing = total - len(session_files)
                 result.update(
-                    total=total, failed=[], pending=[], copies=0, missing=missing,
+                    total=total,
+                    failed=[],
+                    pending=[],
+                    copies=0,
+                    missing=missing,
                     skipped_files=meta.get("skipped_files") or {},
                 )
                 for session_file in session_files:

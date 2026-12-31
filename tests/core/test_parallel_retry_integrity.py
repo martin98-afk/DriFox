@@ -167,3 +167,29 @@ def test_retry_replacement_rollback_and_replay(store, monkeypatch, tmp_path):
     # 数据库已前进时，不能按长度裁掉其他回合。
     assert hm.append_stream_part("s", "content", "追加", "", "", replace_tail={"text": "其他"})
     assert store.get_full_messages("s")[-1]["content"] == "前一轮重试追加"
+
+
+@pytest.mark.parametrize("details", ["round", "retry"])
+@pytest.mark.parametrize("stale", ["session", "request"])
+def test_worker_snapshot_checks_owner(qapp, details, stale):
+    """模拟 UI 绑定刚变化而目标引擎暂时还在返回旧 worker。"""
+    from types import SimpleNamespace
+
+    from plugins.session_backend.services.clients import _worker_state
+
+    backend, svc, sa, sb, engines = _make_backend()
+    engine = backend.bind_ui_session("sess-a", sa).engine
+    assert backend.send_message_to_engine("A")
+    assert backend.send_to_session("sess-b", "B", session=sb)
+    owner = "sess-b" if stale == "session" else "sess-a"
+    old = SimpleNamespace(
+        session_id=owner,
+        _delivery_request_id="old" if stale == "request" else "",
+        _partial="过期内容",
+        _retry_snapshot=("Timeout", 1, 3, 5),
+    )
+    engine.get_current_worker = lambda: old
+    assert _worker_state(backend, "sess-a", details=details) is None
+    old.session_id = "sess-a"
+    old._delivery_request_id = svc.snapshot("sess-a")["request_id"]
+    assert _worker_state(backend, "sess-a", details=details)

@@ -334,6 +334,30 @@ class _ImageSave(threading.Event):
         self.path = path
 
 
+_sdk_preload_started = False
+
+
+def _preload_model_sdk():
+    """仅在用户编辑首份草稿时加载模块。工作线程不持有输入框、文本或模型配置。"""
+    global _sdk_preload_started
+    if _sdk_preload_started:
+        return
+    _sdk_preload_started = True
+
+    def load():
+        try:
+            from ..dependencies import http_client
+
+            http_client.preload_openai_resources()
+        except Exception:
+            logger.debug("模型 SDK 预加载失败，首次发送时重试", exc_info=True)
+
+    try:
+        threading.Thread(target=load, name="ModelSdkPreload", daemon=True).start()
+    except RuntimeError:
+        logger.debug("模型 SDK 预加载线程不可用")
+
+
 class SendableTextEdit(TextEdit):
     _suggestion_candidate = ""
     _suggestion_text = ""
@@ -397,6 +421,8 @@ class SendableTextEdit(TextEdit):
         self._suppress_slash_trigger = False  # 切换历史时临时阻止 / 触发
         # 文本 → 附件 反向同步（详见 _sync_placeholder_removals）
         self._last_placeholder_names: list[str] = []  # 上一次文本里的 [[...]] 快照
+        self._expanded_files = []
+        self._last_inline_files = []
         self._media_paths = []
         self._media_aliases = {}
         self._media_base = None
@@ -1144,6 +1170,7 @@ class SendableTextEdit(TextEdit):
         # 仅复用整篇纯文本回填。分隔符和空格可能被 Qt 规范化，仍按文档原样回读。
         if source is not None and not any(ch in source for ch in ("\r", "\u2028", "\u2029", "\xa0")):
             self._session_refs = []
+            self._expanded_files = []
             self._plain_snapshot = (current, current.revision(), added - 1, source, None)
             return
         if snapshot is None or not 0 < removed + added <= 256:
@@ -1230,6 +1257,7 @@ class SendableTextEdit(TextEdit):
             return snapshot[3]
         self._plain_snapshot = None
         self._session_refs = []
+        self._expanded_files = []
         if doc is None:
             return ""
         raw = doc.toRawText().replace("\ufdd0", "\u2029").replace("\ufdd1", "\u2029")
@@ -1260,6 +1288,8 @@ class SendableTextEdit(TextEdit):
                             self._session_refs.append(
                                 {"start": plain_pos, "session_id": link.session_id, "title": link.title}
                             )
+                        elif fmt.objectType() == _FILE_MENTION_TYPE:
+                            self._expanded_files.append(fmt.stringProperty(_FILE_MENTION_PATH_PROP))
                         parts.append(self._mention_text(fmt))
                     else:
                         parts.append(frag.text())
@@ -2028,6 +2058,11 @@ class SendableTextEdit(TextEdit):
         # placeholder 同步各取一次 = 3×O(n) 全量快照，粘贴大 prompt 白付 2 份拷贝）
         text = self.toPlainText()
         self._draft_has_at = "@" in text
+        if (
+            not _sdk_preload_started and text and not self._setting_history_text
+            and self.hasFocus() and self.document().isModified()
+        ):
+            _preload_model_sdk()
         if self.__dict__.get('_media_base') is not None and self._sync_attachments_enabled:
             self._restore_media_edit()
         has_text = bool((text and not text.isspace()) or self.__dict__.get("_media_paths"))
@@ -2078,6 +2113,8 @@ class SendableTextEdit(TextEdit):
             return
         current = placeholder_names(text)
         last = self._last_placeholder_names
+        # 热重载前的编辑器可能仍持有旧版纯文本快照。
+        files = self.__dict__.get("_expanded_files", ())
         snapshot = self.__dict__.get("_plain_snapshot")
         if not self._ime_composing or self._setting_history_text or self._syncing_attachments:
             self._checked_placeholder_text = text if snapshot and snapshot[3] is text else None
@@ -2085,11 +2122,15 @@ class SendableTextEdit(TextEdit):
         # 程序化改文本：只校准基线
         if self._setting_history_text or self._syncing_attachments:
             self._last_placeholder_names = current
+            self._last_inline_files = files
             return
         # IME 组合期间 preedit 未提交，文本处于不稳定中间态，等提交后再判
         if self._ime_composing:
             return
-        if current == last:
+        previous_files = self.__dict__.get("_last_inline_files", ())
+        self._last_inline_files = files
+        paths_changed = previous_files != files
+        if current == last and not paths_changed:
             return
 
         # 同名附件按出现次数消耗。整段替换时避免对每个旧引用都搜索、搬移一次列表。
@@ -2101,6 +2142,12 @@ class SendableTextEdit(TextEdit):
             else:
                 removed.append(name)
 
+        # 同名路径互换时占位符计数不变。沿用本次展开时读到的实际路径，避免重新扫描文档。
+        if paths_changed:
+            before, after = set(previous_files), set(files)
+            missing = Counter(map(_mention_basename, before - after))
+            removed.extend((missing - Counter(removed)).elements())
+            counts.update(map(_mention_basename, after - before))
         self._last_placeholder_names = current
         if removed:
             self.attachmentsRemoved.emit(removed)
@@ -2341,6 +2388,7 @@ class SendableTextEdit(TextEdit):
         self._sync_attachments_enabled = bool(enabled)
         if enabled:
             self._last_placeholder_names = placeholder_names(self.toPlainText())
+            self._last_inline_files = self.__dict__.get("_expanded_files", ())
 
     def _schedule_detail_sync(self):
         """detail 参数同步防抖调度（参考命令卡片列表刷新方式）

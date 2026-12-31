@@ -43,7 +43,8 @@ MESSAGE_TOTAL_THRESHOLD = 200_000  # 单条消息合计 > 200K -> 按大小截�
 PREVIEW_BYTES = 2_000  # 预览字节数
 # 只检查首个非空白字符或标记，避免为大段日志生成去掉首尾空白的副本。
 _JSON_PREFIX = re.compile(r"\s*+[\[{]")
-_PERSISTED_PREFIX = re.compile(r"\s*+<persisted-output>")
+_PERSISTED_PREFIX = re.compile(r"\s*+<persisted-output>\r?\n")
+_PERSISTED_FOOTER = "The full content was truncated due to size limits. Use the file path above to read it if needed."
 # meta.json 里 arguments 的单项字符串上限：write/edit 的正文可能有数百 KB，
 # 元信息只需可追溯，不需要全文（全文本来就在 .txt 结果文件里）。
 _META_ARGS_MAX_CHARS = 200
@@ -228,10 +229,16 @@ class ToolResultPersister:
         data_root = app_data_root if app_data_root is not None else base_paths.get_app_data_dir()
         self._root_dir = data_root / "projects" / folder / "tool-results"
         self._root_dir.mkdir(parents=True, exist_ok=True)
-        # 替换决策冻结表: {tool_call_id: persisted_file_path}
-        # 后续每轮 LLM 调用都用同一份预览重新注入, 保证前缀字节级稳定
-        self._frozen: Dict[str | int, str] = {}
+        # 只冻结同一调用、同一内容的替换决策。路径始终由实际写入内容确定。
+        self._frozen: set[tuple[str | int, int]] = set()
         logger.info(f"[Persist] 工具结果持久化目录: {self._root_dir}")
+
+    @staticmethod
+    def is_persisted_output(text: str) -> bool:
+        """只识别完整预览块，普通日志或源代码中的标签仍须受预算限制。"""
+        if not _PERSISTED_PREFIX.match(text):
+            return False
+        return text.rstrip().endswith(("</persisted-output>", "</persisted-output>\n\n" + _PERSISTED_FOOTER))
 
     def process(
         self,
@@ -273,7 +280,7 @@ class ToolResultPersister:
             size = len(content)
             stats.total_chars_before += size
             stats.total_chars_after += size
-            if not size or _PERSISTED_PREFIX.match(content):
+            if not size or self.is_persisted_output(content):
                 continue
 
             success = r.get("success", True)
@@ -282,7 +289,9 @@ class ToolResultPersister:
             if not forced and (r.get("name", "") in SKIP_TOOLS or (not success and not command_failure)):
                 continue
             command_error = command_failure and command_error_threshold is not None and size > command_error_threshold
-            if _freeze_key(r) in self._frozen or needs_persist(size, success, single_threshold, command_error):
+            if needs_persist(size, success, single_threshold, command_error) or (
+                self._frozen and (_freeze_key(r), hash(content)) in self._frozen
+            ):
                 self._offload(r, stats, failure=command_failure or (forced and success is False))
 
         # 仅在合计仍超预算时排序，优先保留原本就短的结果。
@@ -293,8 +302,7 @@ class ToolResultPersister:
                 if len(r.get("content", "")) >= 1000
                 and r.get("name") not in SKIP_TOOLS
                 and r.get("success", True)
-                and _freeze_key(r) not in self._frozen
-                and not _PERSISTED_PREFIX.match(r["content"])
+                and not self.is_persisted_output(r["content"])
             )
             for r in sorted(candidates, key=lambda row: len(row["content"]), reverse=True):
                 if stats.total_chars_after <= total_threshold:
@@ -310,7 +318,7 @@ class ToolResultPersister:
                 f"节省 {stats.saved_chars // 1024}KB "
                 f"({stats.total_chars_before // 1024}KB -> "
                 f"{stats.total_chars_after // 1024}KB), "
-                f"冻结 {len(self._frozen)} 个 tool_call_id"
+                f"冻结 {len(self._frozen)} 个结果"
             )
 
         return tool_results, stats
@@ -325,9 +333,8 @@ class ToolResultPersister:
             return
         call_id = _freeze_key(result)
         try:
-            # 合计预算的候选已排除冻结项。同批次重复 ID 的候选仍须按各自内容计算路径。
-            previous = None if by_budget else self._frozen.get(call_id)
-            path = previous or self._persist(result, content)
+            # 重试可能复用调用 ID，且旧文件可能已被清理。由 _persist 核对内容路径和文件。
+            path = self._persist(result, content)
         except Exception as exc:
             logger.exception(f"[Persist] 持久化失败, 保留原结果: {exc}")
             return
@@ -337,7 +344,7 @@ class ToolResultPersister:
         if by_budget and len(block) >= size:
             return
         if call_id:
-            self._frozen[call_id] = path
+            self._frozen.add((call_id, hash(content)))
         result["content"] = block
         stats.total_chars_after += len(block) - size
         stats.persisted_count += 1
@@ -411,6 +418,7 @@ class ToolResultPersister:
         meta_path = file_path.with_suffix(".meta.json")
         if file_path.exists() and meta_path.exists():
             return str(file_path.resolve())
+        self._root_dir.mkdir(parents=True, exist_ok=True)
         self._write_atomic(file_path, payload)
         del payload
         # 写元信息 (调试/审计用)
@@ -516,6 +524,5 @@ class ToolResultPersister:
             f"Full output saved to: {file_path}\n\n"
             f"Preview ({label}):\n{preview}\n"
             "</persisted-output>\n\n"
-            "The full content was truncated due to size limits. "
-            "Use the file path above to read it if needed."
+            f"{_PERSISTED_FOOTER}"
         )

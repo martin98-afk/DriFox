@@ -21,6 +21,7 @@ provider 强制估算（首次 read×30%，其余虚构为 cache_write），导�
 不应被改写；坏 provider 的数据以其自家后台为准，保持口径一致即可对账。
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional
@@ -482,26 +483,68 @@ class CacheHitRateTracker:
 
         if model:
             self._last_model = model
+        stats = usage if isinstance(usage, CacheStats) else self._usage_snapshot(usage)
+        if stats is not None:
+            self._commit_usage(stats)
+        return stats
+
+    @contextmanager
+    def stream_usage(self):
+        """每个实际响应单独归并。中断和取消也只结算已上报的这一份用量。"""
+        current = None
+
+        def update(usage):
+            nonlocal current
+            if not self._enabled:
+                return None
+            stats = self._usage_snapshot(usage)
+            if stats is None:
+                return current
+            if current is not None:
+                # 传输器会将缺失的计数补 0，分包不能冲掉之前确认的累计值。
+                if not stats.prompt_tokens and current.prompt_tokens:
+                    stats.prompt_tokens = current.prompt_tokens
+                    stats.input_includes_cache = current.input_includes_cache
+                stats.completion_tokens = stats.completion_tokens or current.completion_tokens
+                stats.cache_read_tokens = stats.cache_read_tokens or current.cache_read_tokens
+                stats.cache_reported |= current.cache_reported
+                stats.cache_creation_5m_tokens = stats.cache_creation_5m_tokens or current.cache_creation_5m_tokens
+                stats.cache_creation_1h_tokens = stats.cache_creation_1h_tokens or current.cache_creation_1h_tokens
+            current = stats
+            return stats
+
+        try:
+            yield update
+        finally:
+            if current is not None:
+                try:
+                    self.record_usage(current)
+                except Exception:
+                    # 统计故障不能掩盖原始断流异常或让已完成的响应重发。
+                    logger.exception("[CacheTracker] 流式用量结算失败")
+
+    def _usage_snapshot(self, usage):
         stats = self._apply_normalizer(usage)
         if stats is None:
             stats = self._parse_usage(usage)
             if stats and self._usage_semantics:
                 self._apply_semantics(stats)
-        if stats:
-            if self._pending_prefix is not None:
-                sid, sample = self._pending_prefix
-                self._pending_prefix = None
-                stats.prefix = prompt_prefix.compare_and_store(sid, sample)
-                if stats.prefix["change"] not in ("append", "same") or stats.hit_rate < 0.8:
-                    read = stats.cache_read_tokens if stats.cache_reported else "unknown"
-                    logger.debug(
-                        f"[PromptCache] session={sid[:8]} input={stats.total_input_tokens} "
-                        f"read={read} prefix={stats.prefix}"
-                    )
-            stats.model = self._last_model
-            self._session_stats.add(stats)
-            self._last_stats = stats
         return stats
+
+    def _commit_usage(self, stats):
+        if self._pending_prefix is not None:
+            sid, sample = self._pending_prefix
+            self._pending_prefix = None
+            stats.prefix = prompt_prefix.compare_and_store(sid, sample)
+            if stats.prefix["change"] not in ("append", "same") or stats.hit_rate < 0.8:
+                read = stats.cache_read_tokens if stats.cache_reported else "unknown"
+                logger.debug(
+                    f"[PromptCache] session={sid[:8]} input={stats.total_input_tokens} "
+                    f"read={read} prefix={stats.prefix}"
+                )
+        stats.model = self._last_model
+        self._session_stats.add(stats)
+        self._last_stats = stats
 
     def record_usage_dict(self, usage_dict: Dict, model: str = "") -> Optional[CacheStats]:
         """直接传入 usage 字典"""

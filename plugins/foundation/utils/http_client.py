@@ -93,8 +93,8 @@ def preload_openai_resources() -> None:
     多个 worker 线程（对话/子智能体/压缩/摘要）首次同时访问不同端点时，
     Python 3.14 的 import 锁会检测到循环等待并抛 deadlock。
 
-    桌面和交互终端在首次构造客户端时导入。已有输入的单次 CLI 请求可在组件发现期间
-    并发预加载，启动空窗口时不占用 SDK 常驻内存。两条路径使用同一把锁。
+    桌面首次编辑草稿、单次 CLI 发现组件期间可并发预加载。空窗口仍不导入。
+    若提前加载未完成，首次构造客户端时使用同一把锁等待。
     """
     global _OPENAI_RESOURCES_LOADED
     if _OPENAI_RESOURCES_LOADED:

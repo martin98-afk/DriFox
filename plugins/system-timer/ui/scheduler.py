@@ -62,7 +62,7 @@ class TimerScheduler:
         self._timer.timeout.connect(self._on_tick)
         self._timer.start()
         # 立即补一轮订阅（热加载时窗口已在，等 1s tick 会漏首条事件）
-        self._ensure_subscriptions()
+        self._refresh_subscriptions()
         logger.info("[system-timer] 调度器已启动（tick=1000ms）")
 
     def stop(self) -> None:
@@ -70,11 +70,14 @@ class TimerScheduler:
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
-        if self._subscription is not None:
-            self._subscription["close"]()
-            self._subscription = None
+        subscription, self._subscription = self._subscription, None
         with self._lock:
             self._tasks.clear()
+        if subscription is not None:
+            try:
+                subscription["close"]()
+            except Exception as exc:  # noqa: BLE001 - 宿主卸载时仍会兜底清理
+                logger.warning(f"[system-timer] 关闭事件订阅失败: {exc}")
 
     # ── 任务表（线程安全，worker 线程可直调） ──
 
@@ -93,7 +96,6 @@ class TimerScheduler:
         now = time.monotonic()
         if interval_minutes is not None and interval_minutes > 0:
             task: Dict[str, Any] = {
-                "id": uuid.uuid4().hex[:8],
                 "session_id": session_id,
                 "window_id": str(window_id or ""),
                 "prompt": prompt,
@@ -104,7 +106,6 @@ class TimerScheduler:
             }
         else:
             task = {
-                "id": uuid.uuid4().hex[:8],
                 "session_id": session_id,
                 "window_id": str(window_id or ""),
                 "prompt": prompt,
@@ -113,9 +114,7 @@ class TimerScheduler:
                 "fire_at": now + float(delay_seconds or 0),
             }
         task["trigger"] = "time"
-        with self._lock:
-            self._tasks[task["id"]] = task
-        return self._snapshot(task, now)
+        return self._register(task, now)
 
     def add_event_task(
         self,
@@ -137,7 +136,6 @@ class TimerScheduler:
         约束（防 messages_updated 这类连发事件打出任务风暴）。
         """
         task: Dict[str, Any] = {
-            "id": uuid.uuid4().hex[:8],
             "session_id": session_id,
             "window_id": str(window_id or ""),
             "prompt": prompt,
@@ -154,9 +152,16 @@ class TimerScheduler:
             "fires": 0,
             "last_fire_at": 0.0,
         }
+        return self._register(task, time.monotonic())
+
+    def _register(self, task: Dict[str, Any], now: float) -> Dict[str, Any]:
         with self._lock:
-            self._tasks[task["id"]] = task
-        return self._snapshot(task, time.monotonic())
+            task_id = uuid.uuid4().hex[:8]
+            while task_id in self._tasks:
+                task_id = uuid.uuid4().hex[:8]
+            task["id"] = task_id
+            self._tasks[task_id] = task
+            return self._snapshot(task, now)
 
     def list_tasks(self) -> List[Dict[str, Any]]:
         now = time.monotonic()
@@ -200,13 +205,7 @@ class TimerScheduler:
         if now is None:
             now = time.monotonic()
         if self._timer is not None:
-            # 每秒顺带补订阅新窗口（窗口可能在调度器启动后才创建）。
-            # QTimer 槽内未捕获异常默认 abort 进程（PyQt5 ≥5.5），这里必须吞掉：
-            # 窗口销毁时刷新订阅可能抛 RuntimeError。
-            try:
-                self._ensure_subscriptions()
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[system-timer] 事件订阅扫描异常（本轮跳过）: {e}")
+            self._refresh_subscriptions()
         due: List[Dict[str, Any]] = []
         with self._lock:
             for task in self._tasks.values():
@@ -214,77 +213,76 @@ class TimerScheduler:
                     continue  # 事件任务由 _on_event 驱动，不参与到期判定
                 if task.get("fire_at", float("inf")) <= now and not task.get("firing"):
                     task["firing"] = True
-                    due.append(dict(task))
+                    due.append(task)
         due.sort(key=lambda item: item["fire_at"])  # 同 tick 多任务按到期先后触发
-        for snapshot in due:
-            # queue 模式（默认）的语义是「等本轮结束再发」，所以必须等目标窗口空闲
-            # 才发：主程序 drain 是 while 循环，同批多条 send 会在第二条之后撞上
-            # engine 已流式 → 回滚 UI 并降级为 interject 插话，导致「后几条定时被
-            # 并进上一轮回答，没各自开新一轮」。忙则本轮不消耗任务（firing 复位、
-            # fire_at 保持到期），下个 tick 再看；本 tick 发出一条后窗口即转忙，
-            # 同 tick 余下任务自然被拦在同一处。skip/hook 不改语义：它们本就要求
-            # 在忙时走各自的拒绝/注入分支。
-            if snapshot.get("mode", "queue") == "queue" and self._session_busy(
-                snapshot.get("session_id", ""), str(snapshot.get("window_id") or "")
-            ):
-                with self._lock:
-                    task = self._tasks.get(snapshot["id"])
-                    if task is not None:
-                        task["firing"] = False
-                continue
-            try:
-                self._fire(snapshot)
-            except Exception as e:  # noqa: BLE001 - 单任务异常不拖垮整个 tick
-                # QTimer 槽内未捕获异常默认 abort 进程（PyQt5 ≥5.5），必须就地吞掉。
-                # firing 复位：_fire 在锁外抛异常时任务滞留「触发中」，后续 tick
-                # 会因 firing=True 静默跳过（单任务永久停摆），必须就地复位。
-                with self._lock:
-                    task = self._tasks.get(snapshot["id"])  # due 里的快照必有 id
-                    if task is not None:
-                        task["firing"] = False
-                logger.warning(f"[system-timer] 任务 {snapshot.get('id')} 触发异常（已跳过）: {e}")
+        for task in due:
+            self._dispatch(task, now)
 
-    def _fire(self, snapshot: Dict[str, Any]) -> None:
+    def _pending(self, task: Dict[str, Any]) -> bool:
+        with self._lock:
+            return self._tasks.get(task["id"]) is task
+
+    def _dispatch(self, task: Dict[str, Any], now: float, payload: Optional[Dict[str, Any]] = None) -> None:
+        """锁外调用宿主。前一项、状态查询和窗口定位都可能重入并撤销任务。"""
+        try:
+            if not self._pending(task):
+                return
+            if payload is not None:
+                self._fire_event(task, payload, now)
+                return
+            # queue 等待空闲，避免同批后续发送被并入上一轮。skip/hook 由宿主处理忙态。
+            if task["mode"] == "queue" and self._session_busy(task["session_id"], task["window_id"]):
+                return
+            self._fire(task, now)
+        except Exception as e:  # noqa: BLE001 - Qt 槽不能让单任务异常中断整批分发
+            logger.warning(f"[system-timer] 任务 {task['id']} 触发异常（已跳过）: {e}")
+        finally:
+            with self._lock:
+                task["firing"] = False
+
+    def _fire(self, task: Dict[str, Any], now: float) -> None:
         """触发一个到期任务：定位窗口 → session.send 入队 → 出表/顺延。
 
         未送达（窗口匹配不到 / 入队被拒）：一次性任务按错过（missed）终结
         出表；循环任务跳过本轮、从现在起算下一轮。
         """
-        task_id = snapshot["id"]
+        task_id = task["id"]
         delivered = False
-        window_id = self._find_window(snapshot["session_id"], str(snapshot.get("window_id") or ""))
+        window_id = self._find_window(task["session_id"], str(task.get("window_id") or ""))
         if window_id is None:
             logger.warning(
-                f"[system-timer] 任务 {task_id} 未找到目标窗口"
-                f"（session={snapshot['session_id'][:8]}，会话可能已切走/关闭）"
+                f"[system-timer] 任务 {task_id} 未找到目标窗口（session={task['session_id'][:8]}，会话可能已切走/关闭）"
             )
         else:
+            if not self._pending(task):
+                return
             delivered = self._send(
-                f"⏰ 定时任务触发：{snapshot['prompt']}",
+                f"⏰ 定时任务触发：{task['prompt']}",
                 window_id,
-                mode=snapshot.get("mode", "queue"),
-                session_id=snapshot["session_id"],
+                mode=task.get("mode", "queue"),
+                session_id=task["session_id"],
             )
             if not delivered:
                 logger.warning(f"[system-timer] 任务 {task_id} 触发消息发送被拒（窗口忙/正在关闭）")
 
         with self._lock:
-            task = self._tasks.get(task_id)
-            if task is None:
+            if self._tasks.get(task_id) is not task:
                 return  # 触发期间被 cancel：无事可做
-            task["firing"] = False
             if not delivered:
                 if task["type"] == "once":
                     # missed 终结：直接出表（无持久化，标记无处可落，靠日志留痕）
                     logger.warning(f"[system-timer] 一次性任务 {task_id} 按错过（missed）终结")
                     self._tasks.pop(task_id, None)
                 else:
-                    task["fire_at"] = time.monotonic() + task["interval_seconds"]
+                    task["fire_at"] = now + task["interval_seconds"]
                 return
             if task["type"] == "once":
                 self._tasks.pop(task_id, None)
             else:
-                task["fire_at"] += task["interval_seconds"]
+                # 忙碌或休眠跨过多个周期时只补发一次，保留原定节拍。
+                interval = task["interval_seconds"]
+                periods = int((now - task["fire_at"]) // interval) + 1
+                task["fire_at"] += periods * interval
 
     # ── 事件触发 ──
 
@@ -345,6 +343,13 @@ class TimerScheduler:
             logger.warning(f"[system-timer] 成员窗口解析失败 {ident}: {e}")
             return ""
 
+    def _refresh_subscriptions(self) -> None:
+        # 初次加载和后续 tick 都可能撞上窗口销毁，保留已有订阅并在下一轮重试。
+        try:
+            self._ensure_subscriptions()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[system-timer] 事件订阅刷新异常（下轮重试）: {exc}")
+
     def _ensure_subscriptions(self) -> None:
         if self._subscription is None:
             lifecycle = self._lifecycle()
@@ -369,19 +374,12 @@ class TimerScheduler:
                 if task.get("firing") or not self._watch_matches(task, window_id, session_id):
                     continue
                 last = float(task.get("last_fire_at") or 0.0)
-                if last and now - last < float(task.get("cooldown_seconds") or 0.0):
+                if task["fires"] and now - last < float(task.get("cooldown_seconds") or 0.0):
                     continue
                 task["firing"] = True
-                due.append(dict(task))
-        for snapshot in due:
-            try:
-                self._fire_event(snapshot, payload, now)
-            except Exception as e:  # noqa: BLE001 - 单任务异常不拖垮事件分发
-                with self._lock:
-                    task = self._tasks.get(snapshot["id"])
-                    if task is not None:
-                        task["firing"] = False
-                logger.warning(f"[system-timer] 事件任务 {snapshot.get('id')} 触发异常（已跳过）: {e}")
+                due.append(task)
+        for task in due:
+            self._dispatch(task, now, payload)
 
     @staticmethod
     def _watch_matches(task: Dict[str, Any], window_id: str, session_id: str) -> bool:
@@ -394,29 +392,27 @@ class TimerScheduler:
             return value == window_id
         return value == session_id
 
-    def _fire_event(self, snapshot: Dict[str, Any], payload: Dict[str, Any], now: float) -> None:
+    def _fire_event(self, task: Dict[str, Any], payload: Dict[str, Any], now: float) -> None:
         """触发一个命中的事件任务：渲染模板 → session.send 入队 → 计数/出表。"""
-        task_id = snapshot["id"]
+        task_id = task["id"]
         delivered = False
-        window_id = self._find_window(snapshot["session_id"], str(snapshot.get("window_id") or ""))
+        window_id = self._find_window(task["session_id"], str(task.get("window_id") or ""))
         if window_id is None:
             logger.warning(
                 f"[system-timer] 事件任务 {task_id} 未找到目标窗口"
-                f"（session={snapshot['session_id'][:8]}，会话可能已切走/关闭）"
+                f"（session={task['session_id'][:8]}，会话可能已切走/关闭）"
             )
         else:
-            text = self._render_event_message(snapshot, payload)
-            delivered = self._send(
-                text, window_id, mode=snapshot.get("mode", "queue"), session_id=snapshot["session_id"]
-            )
+            text = self._render_event_message(task, payload)
+            if not self._pending(task):
+                return
+            delivered = self._send(text, window_id, mode=task.get("mode", "queue"), session_id=task["session_id"])
             if not delivered:
                 logger.warning(f"[system-timer] 事件任务 {task_id} 触发消息发送被拒（窗口忙/正在关闭）")
 
         with self._lock:
-            task = self._tasks.get(task_id)
-            if task is None:
+            if self._tasks.get(task_id) is not task:
                 return  # 触发期间被 cancel
-            task["firing"] = False
             if not delivered:
                 if not task.get("repeat"):
                     logger.warning(f"[system-timer] 一次性事件任务 {task_id} 按错过（missed）终结")

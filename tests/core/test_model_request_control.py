@@ -829,3 +829,42 @@ def test_proxy_change_between_tool_turns_replaces_healthy_pool(qapp, monkeypatch
         assert worker._get_http_client(native=native) is new
     finally:
         worker._close_http_client()
+
+
+def test_chat_done_drains_http_tail_for_connection_reuse(protocols, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    sockets = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            sockets.append(self.connection)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            chunk = b'data: {"choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+            self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n0\r\n\r\n")
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        cfg = config("openai_chat")
+        cfg["API_URL"] = f"http://127.0.0.1:{server.server_port}/v1"
+        worker = worker_for(cfg)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        try:
+            for _ in range(2):
+                worker._clear_pending_response_state()
+                worker._make_api_call(MESSAGES, use_cache=False)
+                assert list(worker._response_chunks) == ["OK"]
+            assert len(sockets) == 2 and sockets[0] is sockets[1]
+            assert "tcp_start_ms" not in worker._last_transport_metrics
+        finally:
+            worker._close_http_client()
+            server.shutdown()
+            thread.join(1)

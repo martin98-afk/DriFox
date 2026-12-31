@@ -165,13 +165,11 @@ class TestMergeCacheEquivalence:
             DatabaseManager._instance = None
 
 
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
-
-
 @pytest.mark.parametrize("initial", ["ready", "unavailable", "raised"])
 def test_scheduled_history_keeps_submission_order_and_first_send(monkeypatch, initial):
+    from threading import Lock
     from types import SimpleNamespace
+
     from plugins.qt_frontend.widgets.conversation import attachment_input_mixin as module
 
     pending = []
@@ -189,7 +187,7 @@ def test_scheduled_history_keeps_submission_order_and_first_send(monkeypatch, in
     def thread(*, target, **kwargs):
         return SimpleNamespace(start=lambda: pending.append(target))
 
-    monkeypatch.setattr(module, "threading", SimpleNamespace(Thread=thread, Lock=__import__("threading").Lock))
+    monkeypatch.setattr(module, "threading", SimpleNamespace(Thread=thread, Lock=Lock))
     mixin = module.AttachmentInputMixin
     host = SimpleNamespace(
         session_store=SimpleNamespace(get_input_history=read, add_input_history=write),
@@ -208,3 +206,52 @@ def test_scheduled_history_keeps_submission_order_and_first_send(monkeypatch, in
     mixin._record_input_history(host, "第三条", [])
     pending.pop()()
     assert host._input_history_cache == rows
+
+
+def test_input_history_sqlite_delayed_writer_keeps_latest_fifty(tmp_path, monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend.widgets.conversation.attachment_input_mixin import AttachmentInputMixin
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
+
+    monkeypatch.setattr(SessionStore, "_instance", None)
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
+    monkeypatch.setattr(SessionStore, "_start_background_maintenance", lambda *_: None)
+    store = SessionStore(str(tmp_path))
+    started, release, completed = Event(), Event(), Event()
+    writes = []
+
+    def delayed_write(text, paths):
+        if text == "0":
+            started.set()
+            release.wait(5)
+        writes.append(store.add_input_history(text, paths))
+        if len(writes) == 60:
+            completed.set()
+        return writes[-1]
+
+    host = SimpleNamespace(
+        session_store=SimpleNamespace(get_input_history=store.get_input_history, add_input_history=delayed_write),
+        input_area=SimpleNamespace(load_history=lambda entries: None),
+        _merge_input_history_cache=AttachmentInputMixin._merge_input_history_cache,
+    )
+    try:
+        for i in range(60):
+            AttachmentInputMixin._record_input_history(host, str(i), [f"{i}.txt"])
+            if not i:
+                assert started.wait(2)
+        assert not writes
+        release.set()
+        assert completed.wait(10)
+        assert all(writes)
+        assert [x["text"] for x in host._input_history_cache] == [str(i) for i in range(59, 9, -1)]
+        assert store.get_input_history() == host._input_history_cache
+    finally:
+        release.set()
+        store.close()
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

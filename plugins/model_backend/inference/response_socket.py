@@ -13,8 +13,8 @@ from ..contracts.request_control import RequestControl, ResponseTimeout
 from ..contracts.stream_sink import StreamInterruptedError
 
 
-class _FileReferenceRejected(StreamInterruptedError):
-    """首帧确认拒绝本轮的文件引用，由 HTTP 与 WebSocket 共用的降级逻辑处理。"""
+class _OptionalFieldRejected(StreamInterruptedError):
+    """首帧确认拒绝本轮的可选字段，交给两种通道共用的降级逻辑。"""
 
     def __init__(self, status: int, detail: str):
         super().__init__(detail)
@@ -123,15 +123,22 @@ class ResponsesSocket:
                 payload = dict(options, type="response.create", generate=False, input=[])
                 with control.blocking_io(self.socket.socket, None):
                     self.socket.send(orjson.dumps(payload), text=True)
-                for _ in range(8):
+                for _ in range(24):
                     event = self._recv(control)
                     if event.get("type") == "response.completed":
                         response = event.get("response") or {}
-                        if response.get("id") and not response.get("output") and not response.get("error"):
+                        if (
+                            response.get("id") and response.get("status", "completed") == "completed"
+                            and not response.get("output") and not response.get("error")
+                        ):
                             self.properties = _digest(options)
                             self.response_id = response["id"]
                             return
-                    if event.get("type") not in ("response.created", "response.in_progress"):
+                    # 线路可在 completed 前交错发送限流、路由和计时元数据。
+                    kind = event.get("type", "")
+                    if kind == "error" or (
+                        kind.startswith("response.") and kind not in ("response.created", "response.in_progress")
+                    ):
                         break
         except Exception:
             pass
@@ -201,13 +208,13 @@ class ResponsesSocket:
                         self.response_id = None
                         reason = "missing_previous"
                         continue
-                    # 仅首帧明确拒绝文件引用时交给本轮统一降级。已开始生成的流绝不补发。
+                    # 仅首帧明确拒绝可选字段时交给本轮统一降级。已开始生成的流绝不补发。
                     status = first.get("status")
                     session = control.transport_session
                     if session and isinstance(error, dict):
                         detail = f"模型响应失败: {error.get('message', '')} ({code})"
                         if session.file_rejected(status, detail) or session.key_rejected(status, detail):
-                            raise _FileReferenceRejected(status, detail)
+                            raise _OptionalFieldRejected(status, detail)
                     if code in ("websocket_connection_limit_reached", "websocket_unsupported"):
                         self.close()
                         self.retry_after = time.monotonic() + 120

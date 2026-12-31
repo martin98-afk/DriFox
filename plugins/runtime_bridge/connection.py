@@ -145,6 +145,8 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         self._batch = {}
         self.tool_messages = {}
         self._started = set()
+        # 合并投递会改变回调次数。正文和思考按字符计，阶段结束占一个单位。
+        self._preview_units = 0
         self._reset_preview()
         self._retry_pending = False
         self.retry_status.connect(self._mark_retry, mode="direct")
@@ -424,6 +426,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             with self._lock:
                 if fragment is not None and self._current_session_messages[-1] is fragment:
                     self._current_session_messages.pop()
+                self._preview_units += 1
             self.output_phase_finished.emit("retry")
         self._emit(dict(type="thinking"))
 
@@ -575,6 +578,11 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         except Exception as exc:
             return {"ok": False, "content": str(exc)}
 
+    def display_snapshot(self):
+        """在同一个锁内取得历史、当前片段和已计入预览的输出进度，避免跨工具轮拼接。"""
+        with self._lock:
+            return list(self._current_session_messages), self._partial, self._get_reasoning_content(), self._preview_units
+
     def _reset_preview(self) -> None:
         self._preview_text = _PreviewText(self._lock)
         self._preview_reasoning = _PreviewText(self._lock)
@@ -611,14 +619,19 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             if kind != "assistant" or event.get("calls") or text != self._partial:
                 with self._lock:
                     self._reset_preview()
+                    self._preview_units += 1
                 self.output_phase_finished.emit("retry")
         if kind == "thinking":
             self.thinking_started.emit()
         elif kind == "reasoning":
-            self._preview_reasoning.append(text)
+            with self._lock:
+                self._preview_reasoning.append(text)
+                self._preview_units += len(text)
             self.reasoning_content_received.emit(text)
         elif kind == "delta":
-            self._preview_text.append(text)
+            with self._lock:
+                self._preview_text.append(text)
+                self._preview_units += len(text)
             self.content_received.emit(text)
         elif kind == "assistant":
             calls = []
@@ -673,13 +686,15 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             for key in ("estimated_input", "estimated_output"):
                 if estimate := event.get(key):
                     msg.setdefault("token_usage", {})[key] = estimate
-            if text and not self._preview_text:
+            emit_full = bool(text and not self._preview_text)
+            if emit_full:
                 self.content_received.emit(text)
             if self._client:
                 self._client.attach_response_metadata(msg)
             with self._lock:
                 self._current_session_messages.append(msg)
                 self._reset_preview()
+                self._preview_units += 1 + (len(text) if emit_full else 0)
             if audit := self._runtime_audit():
                 from .execution.runtime_audit import fingerprint, project
 

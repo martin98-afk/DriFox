@@ -539,3 +539,152 @@ def test_first_text_and_reasoning_are_independent(worker, monkeypatch, held):
 def test_keepalive_preserves_custom_limits(expiry, expected):
     with instrument_client(httpx.Client(trust_env=False, limits=httpx.Limits(keepalive_expiry=expiry))) as client:
         assert client._transport._pool._keepalive_expiry == expected
+
+
+def test_session_lease_drops_response_id_and_checks_auth(worker, socket_peer, monkeypatch):
+    from plugins.model_backend.inference import warm_channels
+
+    monkeypatch.setattr(warm_channels, "idle", warm_channels.IdleChannels())
+    monkeypatch.setattr(turn_transport, "_settings", lambda: SETTINGS.copy())
+    worker.close_transport()
+    worker.session_id = "same-session"
+    worker.prime_transport()
+    worker._make_api_call([USER], use_cache=False)
+    ws = worker._turn_transport.ws
+    client = worker._http_client
+    assert ws.response_id
+    worker.release_transport()
+    worker.close_transport()
+    assert ws.socket and ws.response_id is None and not ws.baseline
+    assert worker._http_client is None
+    other = ModelExchange(messages=[], session_messages=[], llm_config=worker.llm_config, session_id=worker.session_id)
+    try:
+        other.prime_transport()
+        other._make_api_call([USER, REPLY, TOOL], use_cache=False)
+        assert other._turn_transport.ws is ws
+        assert other._http_client is client
+        assert other._last_transport_metrics["reused_client"]
+        assert "previous_response_id" not in socket_peer[-1]
+        assert len(socket_peer[-1]["input"]) == 3
+        assert not warm_channels.idle.idle
+        other.release_transport()
+        other.close_transport()
+        other.llm_config = dict(other.llm_config, API_KEY="changed")
+        other.prime_transport()
+        other._make_api_call([USER], use_cache=False)
+        assert other._http_client is not client
+        assert other._turn_transport.ws is not ws
+    finally:
+        other.close_transport()
+        other._close_http_client()
+        for key in list(warm_channels.idle.idle):
+            old_client, old_ws = warm_channels.idle.take(key)
+            old_ws.close()
+            old_client.close()
+
+
+@pytest.mark.parametrize("reject", [False, True])
+def test_chat_cache_routing_is_stable_and_optional(worker, monkeypatch, reject):
+    worker.session_id = "private-session"
+    worker.llm_config.update({"协议入口": "transport:openai_chat", "API_URL": "https://gateway.invalid/v1"})
+    worker._turn_transport.settings["prompt_cache_hosts"] = "gateway.invalid"
+    bodies = []
+
+    def send(_transport, request):
+        body = json.loads(b"".join(request.stream))
+        bodies.append(body)
+        if reject and len(bodies) == 1:
+            return httpx.Response(400, json={"error": {"message": "Unsupported parameter: prompt_cache_key"}})
+        return _sse({"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    for _ in range(2):
+        worker._clear_pending_response_state()
+        worker._make_api_call([USER], use_cache=False)
+    assert "private-session" not in bodies[0]["prompt_cache_key"]
+    if reject:
+        assert len(bodies) == 3
+        assert all("prompt_cache_key" not in b for b in bodies[1:])
+    else:
+        assert bodies[0] == bodies[1]
+    worker.llm_config["prompt_cache_key"] = "user-key"
+    worker._make_api_call([USER], use_cache=False)
+    assert bodies[-1]["prompt_cache_key"] == "user-key"
+    assert all(b["messages"] == bodies[0]["messages"] for b in bodies)
+
+
+def test_prewarm_only_sends_empty_input_and_accepts_metadata(monkeypatch):
+    from unittest.mock import Mock
+
+    ws = response_socket.ResponsesSocket()
+    ws.socket = Mock()
+    events = iter([
+        {"type": "codex.rate_limits"},
+        {"type": "response.created"},
+        {"type": "responsesapi.websocket_timing"},
+        {"type": "response.completed", "response": {"id": "prepared", "output": []}},
+    ])
+    monkeypatch.setattr(ws, "_recv", lambda control: next(events))
+    ws.prewarm({"model": "test", "store": False}, RequestControl(lambda: False))
+    assert json.loads(ws.socket.send.call_args.args[0]) == {
+        "type": "response.create", "model": "test", "input": [], "store": False, "generate": False
+    }
+    assert ws.response_id == "prepared"
+    ws.close()
+
+
+def test_cache_routing_requires_exact_https_host():
+    turn = TurnTransport(dict(SETTINGS, prompt_cache_hosts="example.com"))
+    for base in ("http://example.com", "https://sub.example.com", "https://example.com.fake"):
+        cfg = {"API_URL": base}
+        turn.bind(RequestControl(lambda: False), cfg, "openai_responses", {}, None)
+        turn.select_cache_key("private", cfg)
+        assert turn.cache_key is None
+
+
+def test_idle_channels_exclusive_capacity_and_expiry():
+    from unittest.mock import Mock
+
+    from plugins.model_backend.inference import warm_channels
+
+    pool = warm_channels.IdleChannels(limit=1)
+    first, second = (Mock(), Mock()), (Mock(), Mock())
+    pool.put("a", first)
+    pool.put("b", second)
+    assert all(resource.close.called for resource in first)
+    assert pool.take("a") is None
+    assert pool.take("b") is second
+    assert pool.take("b") is None
+    assert not any(resource.close.called for resource in second)
+    expired = threading.Event()
+    second[1].close.side_effect = expired.set
+    pool.ttl = 0.01
+    pool.put("b", second)
+    assert expired.wait(2)
+    assert pool.take("b") is None
+
+
+def test_lease_identity_isolated_by_proxy_headers_model_and_session():
+    from plugins.model_backend.inference.warm_channels import identity
+
+    def key(session="s", model="m", header="a", proxy=1):
+        return identity(session, {"模型名称": model}, "openai_chat", {"X-Account": header}, False, proxy, SETTINGS)
+
+    assert len({key(), key(session="t"), key(model="n"), key(header="b"), key(proxy=2)}) == 5
+
+
+def test_responses_cache_key_is_stable_across_tool_calls(worker, socket_peer):
+    worker.session_id = "private-session"
+    worker._turn_transport.settings["prompt_cache_hosts"] = "chatgpt.com"
+    worker._make_api_call([USER], use_cache=False)
+    worker._clear_pending_response_state()
+    worker._make_api_call([USER, REPLY, TOOL], use_cache=False)
+    assert socket_peer[0]["prompt_cache_key"] == socket_peer[1]["prompt_cache_key"]
+    assert "private-session" not in socket_peer[0]["prompt_cache_key"]
+    assert socket_peer[1]["previous_response_id"] == "r1"
+    worker.llm_config.update(prompt_cache_key="explicit", prompt_cache_retention="24h")
+    worker._clear_pending_response_state()
+    worker._make_api_call([USER], use_cache=False)
+    assert socket_peer[-1]["prompt_cache_key"] == "explicit"
+    assert socket_peer[-1]["prompt_cache_retention"] == "24h"
+    assert "previous_response_id" not in socket_peer[-1]

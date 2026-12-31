@@ -66,6 +66,7 @@ def team_controls(host):
             raise ValueError("请选择包含队长的团队模板。")
         key = host._input_draft_key(session=source)
         text, attachments = host.input_area.toPlainText(), list(host._attachments)
+        refs = host.input_area.session_references(text) if carry_draft else []
         try:
             result = host._handle_team_load(name, confirmed_roles=tuple(roles))
         except command_parser.CommandNeedDegrade as exc:
@@ -82,7 +83,7 @@ def team_controls(host):
         if not is_session_empty(source) and not getattr(source, "is_temp", False):
             manager.link_origin(run, expected_session_id, name)
         if carry_draft and (text or attachments):
-            _move_draft(host, key, target, text, attachments)
+            _move_draft(host, key, target, text, attachments, refs)
         shell._show_conversation_view()
         shell._sync_team_tray()
         host.input_area.setFocus()
@@ -124,18 +125,26 @@ def team_controls(host):
     return {"describe": describe, "start": start, "leave": leave, "back": back}
 
 
-def _move_draft(host, source, target, text, attachments):
+def _move_draft(host, source, target, text, attachments, refs):
     """进入新建的队长会话后才移交草稿，目标恢复失败仍保留来源。"""
     drafts, files = host._input_draft_texts, host._input_draft_attachments
+    links = host.__dict__.setdefault("_input_draft_refs", {})
     if text:
         drafts[target] = text
+    if refs:
+        links[target] = refs
     if attachments:
         files[target] = attachments
     host._restore_input_draft_for_session(target)
-    if host.input_area.toPlainText() != text or list(host._attachments) != attachments:
+    if (
+        host.input_area.toPlainText() != text
+        or list(host._attachments) != attachments
+        or host.input_area.session_references(text) != refs
+    ):
         logger.warning("[team] 草稿未完整恢复，已保留原会话草稿")
         return
-    if drafts.get(source) == text:
+    # 组建期间若源草稿已变，保留整份新草稿，不分开删除文字和附件。
+    if drafts.get(source, "") == text and files.get(source, []) == attachments and links.get(source, []) == refs:
         drafts.pop(source, None)
-    if files.get(source) == attachments:
         files.pop(source, None)
+        links.pop(source, None)

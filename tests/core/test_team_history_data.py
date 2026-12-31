@@ -105,8 +105,10 @@ def _seed(hm, sessions: list, lights: list):
     """写入 SQLite 并注入内存轻量记录，_history_loaded 置 True 避免懒加载覆盖。"""
     for s in sessions:
         hm._session_store.save_session(s)
+    # 与首次加载一样，为手工注入的轻量索引记录对应的数据库版本。
+    # 写入后的刷新逻辑会保留未知签名，不能用来初始化索引。
+    hm._db_signature_stored = hm._db_signature()
     hm._history_loaded = True
-    hm._refresh_db_signature()  # 种子数据已经在索引中，避免按提交时间覆盖测试时间。
     hm._history_sessions = list(lights)
     hm._cache_dirty = True
 

@@ -1,10 +1,12 @@
 """持续切换三个活跃会话，跨过回收时限后核对流式卡片及落盘正文。"""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
 
+from tests.runtime_probe import runtime_port
 from tests.ui.test_unified_session_flow import flow as flow
 
 
@@ -29,40 +31,44 @@ def test_parallel_session_soak(flow, monkeypatch):
         questions[key] = dict(source.messages[-1])
         engine.emit("user_added", source)
         parts[key] = [f"[{key}开始]"]
-        worker = SimpleNamespace(_current_session_messages=list(source.messages), _partial=parts[key][0])
+        worker = runtime_port([], source.messages, {}, session_id=sid)
         engine.get_current_worker = lambda w=worker: w
-        engine.emit("content_received", parts[key][0])
+        for name in ("content_received", "output_phase_finished", "retry_status", "retry_resolved"):
+            getattr(worker, name).connect(engine.callbacks[name])
+        worker._emit(dict(type="delta", text=parts[key][0]))
+
+    def emit_batch(key, step):
+        worker = engines[key].get_current_worker()
+        retry = step % 13 == 0 and key == "A"
+        if retry:
+            worker._emit(dict(type="delta", text=f"[过期{step}]"))
+            worker.retry_status.emit("Timeout", 1, 3, 0.1)
+            parts[key].clear()
+        parts[key].append(f"[{key}{step}]")
+        worker._emit(dict(type="delta", text=parts[key][-1]))
+        if retry:
+            worker.retry_resolved.emit()
+
     steps = int(os.getenv("DRIFOX_SOAK_STEPS", "30"))
-    for i in range(steps):
-        current = "ABCBAC"[i % 6]
-        mw._switch_to_session_by_id(ids[current])
-        assert mw._current_session_id == ids[current] and mw._is_streaming, (i, current)
-        assert not set(svc.sweep()).intersection(ids.values())
-        for key, engine in engines.items():
-            assert not engine.cleaned and engine.is_streaming
-            worker = engine.get_current_worker()
-            if i % 13 == 0 and key == "A":
-                # 当前调用遇到断流，三个会话中只有 A 需要撤回失败的尾段。
-                stale = f"[过期{i}]"
-                worker._partial += stale
-                engine.emit("content_received", stale)
-                worker._retry_snapshot = ("Timeout", 1, 3, 0.1)
-                engine.emit("retry_status", *worker._retry_snapshot)
-                parts[key].clear()
-                worker._partial = ""
-                engine.emit("output_phase_finished", "retry")
-                worker._retry_snapshot = None
-                engine.emit("retry_resolved")
-            parts[key].append(f"[{key}{i}]")
-            engine.get_current_worker()._partial = "".join(parts[key])
-            engine.emit("content_received", parts[key][-1])
-        card = mw._current_assistant_card
-        qtbot.waitUntil(lambda: parts[current][-1] in card.get_plain_text())
-        assert "".join(parts[current]) == card.get_plain_text().strip(), (i, current)
-        if steps > 100:
-            qtbot.wait(110)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for i in range(steps):
+            current = "ABCBAC"[i % 6]
+            # 切换时交替覆盖已处理、尚未处理两种情况。
+            futures = [pool.submit(emit_batch, key, i) for key in engines]
+            for future in futures:
+                future.result(timeout=3)
+            if i % 2:
+                qtbot.wait(12)
+            mw._switch_to_session_by_id(ids[current])
+            assert mw._current_session_id == ids[current] and mw._is_streaming, (i, current)
+            assert not set(svc.sweep()).intersection(ids.values())
+            assert all(not e.cleaned and e.is_streaming for e in engines.values())
+            card = mw._current_assistant_card
+            qtbot.wait(110 if steps > 100 else 18)
+            assert "".join(parts[current]) == card.get_plain_text().strip(), (i, current)
     for key, engine in engines.items():
         text = "".join(parts[key])
+        assert svc.frontend_snapshot(ids[key])["stream"]["text"] == text
         engine.emit("messages_updated", [questions[key], {"role": "assistant", "content": text}])
         engine.emit("stream_finished", text)
     qtbot.waitUntil(lambda: not any(backend.session_removal_busy(sid) for sid in ids.values()))
@@ -103,3 +109,56 @@ def test_retry_after_switch(flow, monkeypatch):
     qtbot.waitUntil(lambda: "新答案" in card.get_plain_text())
     assert card.get_plain_text().strip() == "新答案"
     assert other_engine.is_streaming and other.session_id != sid
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("reasoning", [False, True])
+def test_queued_preview_after_switch(flow, monkeypatch, retry, reasoning):
+    """后台线程已写入预览，但主线程切回时该批回调还排在事件队列里。"""
+    from threading import Thread
+
+    from tests.ui.test_unified_session_flow import _start_first_turn
+
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    session, engine = _start_first_turn(flow, monkeypatch)
+    sid = session.session_id
+    source = flow["backend"].session_runner(sid).session
+    source.add_user_message("第一问", _turn_id=engine.sent[0][1]["_turn_id"])
+    engine.emit("user_added", source)
+    worker = runtime_port([], source.messages, {}, session_id=sid)
+    engine.get_current_worker = lambda: worker
+    for name in ("content_received", "reasoning_content_received", "output_phase_finished"):
+        getattr(worker, name).connect(engine.callbacks[name])
+    worker._emit(dict(type="delta", text="第一段"))
+    qtbot.waitUntil(lambda: mw.__dict__.get("_submitting_reply_token") is None)
+    _, other = _start_first_turn(flow, monkeypatch)
+    qtbot.waitUntil(lambda: mw.__dict__.get("_submitting_reply_token") is None)
+
+    def push():
+        if retry:
+            worker.retry_status.emit("Timeout", 1, 3, 0.1)
+        if reasoning:
+            worker._emit(dict(type="reasoning", text="推理一"))
+            worker._emit(dict(type="reasoning", text="推理二"))
+        worker._emit(dict(type="delta", text="第二段"))
+        worker._emit(dict(type="delta", text="第三段"))
+
+    thread = Thread(target=push)
+    thread.start()
+    thread.join(3)
+    assert not thread.is_alive()
+    expected = ("" if retry else "第一段") + "第二段第三段"
+    assert worker._partial == expected
+    mw._switch_to_session_by_id(sid)
+    qtbot.waitUntil(lambda: mw._current_session_id == sid and mw._is_streaming)
+    # 服务接到排队事件后，故意在合并投递结束前继续发送相同文字。
+    qtbot.waitUntil(lambda: flow["svc"].frontend_snapshot(sid)["stream"]["text"] == expected)
+    worker._emit(dict(type="delta", text="第三段"))
+    qtbot.wait(50)
+    expected += "第三段"
+    assert other.is_streaming
+    assert flow["svc"].frontend_snapshot(sid)["stream"]["text"] == expected
+    from plugins.qt_frontend.main_widget import _card_round_snapshot_texts
+
+    assert _card_round_snapshot_texts(mw._current_assistant_card) == (expected, "推理一推理二" if reasoning else "")

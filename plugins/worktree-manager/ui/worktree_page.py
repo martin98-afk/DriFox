@@ -505,6 +505,7 @@ class SystemWorktreePage(QWidget):
         if self._turn_page is None:
             return
         self._pages.setCurrentIndex(0)
+        self._turn_page.cancel_pending()
         self._pages.removeWidget(self._turn_page)
         self._turn_page.deleteLater()
         self._turn_page = None

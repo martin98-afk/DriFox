@@ -75,6 +75,7 @@ class RequestControl:
         self.encoding = ""
         self.file_stats = {"bytes": 0, "reused": 0, "upload_ms": 0.0}
         self.metrics: dict[str, Any] = {}
+        self.preparation: dict[str, Any] = {}
         self.started = time.monotonic()
         self.reconnecting = False
         # 本请求已经明确被拒的可选字段。重建请求体时保留降级结果。
@@ -115,7 +116,7 @@ class RequestControl:
         self.started = time.monotonic()
         self.metrics.clear()
         if self.sent == 1:
-            self.metrics.update(getattr(self, "preparation", {}))
+            self.metrics.update(self.preparation)
         self.response_started = False
 
     def can_retry(self, error: Exception) -> bool:

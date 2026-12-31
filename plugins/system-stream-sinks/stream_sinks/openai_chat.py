@@ -25,6 +25,7 @@ import gc
 import json
 import os
 import time
+from contextlib import nullcontext
 from io import StringIO
 from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple
 
@@ -49,13 +50,15 @@ from drifox_zero.sdk import (
 )
 
 
-def _record_usage(ctx, usage):
+def _record_usage(ctx, usage, update=None):
     get = usage.get if isinstance(usage, dict) else lambda key, default=None: getattr(usage, key, default)
     counters = {key: get(key, 0) for key in ("prompt_tokens", "completion_tokens", "total_tokens")}
     if get("cost_usd") is not None:
         counters["cost_usd"] = get("cost_usd")
     try:
-        stats = ctx.cache_tracker.record_usage(usage)
+        stats = (update or ctx.cache_tracker.record_usage)(usage)
+        if update and stats:
+            counters.update(prompt_tokens=stats.prompt_tokens, completion_tokens=stats.completion_tokens)
         if stats and (stats.cache_read_tokens or stats.cache_creation_tokens):
             counters.update(
                 cache_read=stats.cache_read_tokens,
@@ -143,15 +146,18 @@ class OpenAIChatStreamSink:
         """
         batch = _ContentBatch()
         arguments = _ToolArguments()
+        # 同一流可能多次上报累计用量。旧版第三方追踪器仍支持逐事件回调。
+        stream_usage = getattr(getattr(ctx, "cache_tracker", None), "stream_usage", None)
         try:
-            return self._consume(events, ctx, batch, arguments)
+            with stream_usage() if ctx.stream and callable(stream_usage) else nullcontext() as update:
+                return self._consume(events, ctx, batch, arguments, update)
         finally:
             arguments.flush()
             # 迭代器报错时不额外发信号，但重试、恢复仍能读到最后一批正文。
             batch.record(ctx)
 
     def _consume(
-        self, events: Iterable[Any], ctx: SinkContext, batch: _ContentBatch, arguments: _ToolArguments
+        self, events: Iterable[Any], ctx: SinkContext, batch: _ContentBatch, arguments: _ToolArguments, update
     ) -> Tuple[bool, bool]:
         # 🛡️ 保存响应引用，供 cancel() 安全中断流式等待。
         # 锁内写入：与 _abort_current_stream 的锁内读取配对，避免 cancel 抢在
@@ -280,7 +286,7 @@ class OpenAIChatStreamSink:
                 usage = ev.usage or {}
                 if usage:
                     if ctx.stream:
-                        _record_usage(ctx, usage)
+                        _record_usage(ctx, usage, update)
                     else:
                         completion_usage = usage
                 chunk_count += 1

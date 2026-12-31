@@ -437,3 +437,21 @@ def test_partial_body_survives_early_exit_exactly_once(mod, monkeypatch, exit_mo
         assert _content_batches(ctx) == (["保留"] if exit_mode == "transport_error" else [])
     assert ctx.response_content_blocks == [{"type": "text", "text": "保留🦊"}]
     assert ctx.response_chunks == ["保留", "🦊"]
+
+
+def test_sparse_text_and_reasoning_are_delivered_before_next_packet(mod, monkeypatch):
+    from types import SimpleNamespace
+
+    clock = [time.monotonic()]
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    ctx = _Ctx()
+
+    def events():
+        for kind, signal in [("reasoning_delta", "reasoning_content_received"), ("content_delta", "content_received")]:
+            for char in "甲乙丙":
+                clock[0] += 0.015
+                yield mod.StreamEvent(type=kind, text=char)
+                assert [args[0] for name, args in ctx.emitted if name == signal][-1] == char
+        yield mod.StreamEvent(type="finish", finish_reason="stop")
+
+    mod.OpenAIChatStreamSink().consume(events(), ctx)

@@ -190,3 +190,14 @@ def test_auto_defers_specialists_without_losing_pins_or_team():
         s for s in before if s["function"]["name"] != "tool_execute"
     ]
     assert tools == before
+
+
+def test_compact_auto_preserves_pins_direct_modes_and_discovery():
+    schemas = _schemas("read", "tool_search", "show_artifacts", "capture_preview", "mcp_manage", "tool_execute")
+    cfg = _config(pins=["show_artifacts"])
+    assert conversation_tools(schemas, settings=cfg, compact=True) == [*schemas[:3], schemas[-1]]
+    assert conversation_tools(schemas, settings=cfg) == schemas
+    assert conversation_tools(schemas[:-1], settings=cfg, compact=True) == schemas[:-1]
+    assert conversation_tools(schemas, settings=_config("full"), compact=True) == schemas
+    direct = {s["function"]["name"] for s in schemas}
+    assert conversation_tools(schemas, settings=cfg, direct_names=direct, compact=True) == schemas

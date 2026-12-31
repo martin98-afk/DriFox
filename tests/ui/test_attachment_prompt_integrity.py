@@ -75,3 +75,48 @@ def test_explicit_attachments_are_recorded_in_history(flow, monkeypatch, tmp_pat
     flow["qtbot"].waitUntil(lambda: bool(engine.sent))
     engine.emit("stream_finished", "完成")
     assert mw._input_history_cache[0]["attachments"] == [str(path)]
+
+
+def test_replacing_same_named_file_keeps_only_current_path_on_undo_and_redo(flow, tmp_path):
+    mw = flow["mw"]
+    mw._create_new_session(force_in_place=True)
+    flow["history_sids"].add(mw._current_session_id)
+    area = mw.input_area
+    a, b = [tmp_path / subdir / "同名.txt" for subdir in ("A", "B")]
+    for path in (a, b):
+        path.parent.mkdir()
+        path.touch()
+    area.insert_attachments([str(a)])
+    area.selectAll()
+    area.insert_attachments([str(b)])
+    snapshots = []
+    try:
+        for action in (None, area.undo, area.redo):
+            if action:
+                action()
+            snapshots.append((area.inline_file_paths(), list(mw._attachments)))
+    finally:
+        mw._clear_input_area()
+        mw._clear_attachments()
+    assert snapshots == [([str(path)], [str(path)]) for path in (b, a, b)]
+
+
+def test_session_title_cannot_consume_a_file_placeholder(flow, monkeypatch, tmp_path):
+    mw = flow["mw"]
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    mw._create_new_session(force_in_place=True)
+    sid = mw._current_session_id
+    flow["history_sids"].add(sid)
+    engine = flow["engines"][sid]
+    path = tmp_path / "记录.md"
+    path.touch()
+    area = mw.input_area
+    title = "🦊 回看 [[记录.md]]"
+    area.insert_session_mention("ref-b", title)
+    area.insertPlainText("请比较 ")
+    area.insert_attachments([str(path)])
+    mw._on_send_clicked()
+    flow["qtbot"].waitUntil(lambda: bool(engine.sent))
+    text = engine.sent[0][0]
+    engine.emit("stream_finished", "完成")
+    assert text == f"@{title} 请比较 {path}"

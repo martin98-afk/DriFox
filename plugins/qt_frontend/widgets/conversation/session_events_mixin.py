@@ -573,6 +573,7 @@ class SessionEventsMixin(ConversationHost):
             if worker and (sizes := worker.get("phase_chars")) and isinstance(card, MessageCard):
                 card._phase_text_chars = sizes["text"]
                 card._phase_reasoning_chars = sizes["reasoning"]
+                card._pending_preview_units = worker.get("pending_preview_units", 0) if worker_round else 0
             # 驻留卡差量更新与整卡重建都可能没有收到后台工具事件。
             # 用渲染正文的同一份本轮快照补齐订阅者，不能等下一次工具返回。
             if any(isinstance(msg, dict) and msg.get("role") == "tool" for msg in worker_round):

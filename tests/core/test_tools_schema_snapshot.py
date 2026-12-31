@@ -209,3 +209,33 @@ def test_budget_projection_reuses_only_same_frozen_catalog_and_effective_limit(m
     assert len(fits) == 4 and fits[-1][1] > fits[-2][1]
     snapshots["b"]["pins"].add("bash")
     assert len(engine.get_session_tools_schema("b", small)) == 4 and len(fits) == 5
+
+
+def test_only_new_auto_sessions_start_with_compact_tool_prefix(monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.session_backend import dependencies
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+
+    cfg = SimpleNamespace(
+        tool_loading=SimpleNamespace(value="auto"),
+        mcp_enabled=SimpleNamespace(value=True),
+        pinned_tools=SimpleNamespace(value=[]),
+    )
+    monkeypatch.setattr(dependencies, "base_settings", lambda: cfg)
+    catalog = [_tool(name) for name in ("tool_search", "show_artifacts", "read", "tool_execute")]
+
+    def request(session, tools):
+        engine = _engine(_FakeAgentMgr(tools))
+        engine._session_manager = SimpleNamespace(get_current_session=lambda: session)
+        return engine.get_session_tools_schema(session.session_id)
+
+    history = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "ok"}]
+    old = ChatSession(messages=history)
+    assert request(old, catalog) == catalog
+    fresh = ChatSession(messages=history[:1])
+    first = request(fresh, catalog)
+    assert first == [catalog[0], *catalog[2:]]
+    fresh.messages = history
+    resumed = ChatSession.from_dict(fresh.to_dict())
+    assert request(resumed, catalog[::-1]) == first

@@ -85,6 +85,7 @@
     "service.foundation:events",
     "service.foundation:file_operation_recorder",
     "service.foundation:git_worktree",
+    "service.foundation:http_client",
     "service.foundation:identities",
     "service.foundation:info_bar_guard",
     "service.foundation:logging_setup",

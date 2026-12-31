@@ -82,3 +82,25 @@ def test_mention_reuses_workspace_read_only_during_same_open_query():
     host._on_at_triggered("xy")
     assert card.show_card.call_args.kwargs["additional_roots"] == []
     assert load.call_count == 4
+
+
+def test_sdk_preload_once_on_first_active_edit(qtbot, monkeypatch):
+    import threading
+
+    from plugins.qt_frontend import dependencies
+    from plugins.qt_frontend.widgets import bottom_input_area as ui
+
+    calls = []
+    monkeypatch.setattr(ui, "_sdk_preload_started", False)
+    monkeypatch.setattr(dependencies, "http_client", SimpleNamespace(
+        preload_openai_resources=lambda: calls.append(threading.get_ident())
+    ))
+    editor = SendableTextEdit()
+    qtbot.addWidget(editor)
+    monkeypatch.setattr(editor, "hasFocus", lambda: False)
+    editor.setPlainText("restored")
+    assert not ui._sdk_preload_started
+    monkeypatch.setattr(editor, "hasFocus", lambda: True)
+    qtbot.keyClicks(editor, "abc")
+    qtbot.waitUntil(lambda: bool(calls))
+    assert len(calls) == 1 and calls[0] != threading.get_ident()
