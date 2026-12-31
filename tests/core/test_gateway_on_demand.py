@@ -382,3 +382,166 @@ def test_rejected_host_save_never_advances_route(env, monkeypatch):
     monkeypatch.setattr(env.history, "save_session", lambda *a, **k: False)
     assert env.dispatch("/new").result(timeout=1).startswith("❌")
     assert env.route.metadata == before
+
+
+def test_archived_route_does_not_reopen_cached_runner_or_renumber(env, tmp_path):
+    e = env
+    assert "✅" in e.dispatch("/new").result()
+    old = e.route.metadata["chat_session_id"]
+    assert e.history.rename_session(old, "桌面标题")
+    assert e.history.move_to_project_by_id(old, "项目 A")
+    assert "✅" in e.dispatch("/new").result()
+    sid = e.route.metadata["chat_session_id"]
+    assert "桌面标题" in e.dispatch("/session").result()
+    assert e.route.metadata["sessions"][old] == "项目 A"
+    e.history.flush()
+    e.history.archive_dir = tmp_path / "archives"
+    e.history.archive_dir.mkdir(exist_ok=True)
+    record = e.history.get_session_by_session_id(sid)
+    assert e.history._archive_session_record(record)
+    assert "/new" in e.dispatch("继续").result(timeout=1)
+    assert "chat_session_id" not in e.route.metadata
+    assert "/new" in e.dispatch("继续").result(timeout=1)
+    listing = e.dispatch("/session").result()
+    assert sid[:12] not in listing and f"#2 `{old[:12]}`" in listing
+    assert "❌" in e.dispatch("/session #1").result()
+    assert "项目 A" in e.dispatch("/session #2").result()
+    assert e.history.save_session([], session_id=sid, title="已恢复", metadata=record["metadata"], allow_empty=True)
+    assert "已恢复" in e.dispatch("/session").result()
+    assert "✅" in e.dispatch("/session #1").result()
+    assert e.route.metadata["chat_session_id"] == sid
+
+
+def test_foreign_binding_is_hidden_and_replay_cannot_read_other_routes(env):
+    e = env
+    other = e.pool["session.background"]("other", title="私人标题")
+    sid = other["info"]()["session_id"]
+    e.manager.bind(e.route, sid, "默认项目")
+    assert "私人标题" not in e.dispatch("/session").result()
+    assert "❌" in e.dispatch("/session #1").result()
+    assert "/new" in e.dispatch("/last").result()
+    assert "✅" in e.dispatch("/new").result()
+    assert e.route.metadata["chat_session_id"] != sid
+    group = e.manager.get_or_create_session(MessageEvent(user_id="me", platform="demo", chat_id="g", chat_type="group"))
+    for cmd in ("/last", "/pending", "/resend"):
+        assert "私聊" in e.dispatch(cmd, target=group).result()
+
+
+async def test_failed_delivery_survives_restart_without_a_second_copy_of_messages(env, tmp_path, qtbot):
+    import asyncio
+    from contextlib import closing
+    from unittest.mock import AsyncMock
+
+    from drifox_zero.sdk import SendResult
+    from im_services.core.message_handler import MessageHandler
+
+    e = env
+    body = "saved-final-body"
+    adapter = SimpleNamespace(
+        supports_streaming=lambda _: False, send=AsyncMock(return_value=SendResult(success=False))
+    )
+    e.svc._manager.get_adapter = lambda _: adapter
+    handler = MessageHandler(e.manager, e.svc._process_message, e.svc._send_message)
+
+    def event(text, mid=""):
+        return MessageEvent(text=text, platform="demo", user_id="me", chat_id="room", message_id=mid)
+
+    inbound = event("user-private-text", "unique")
+    task = asyncio.create_task(handler.handle(inbound))
+    await asyncio.sleep(0)
+    sid = e.route.metadata["chat_session_id"]
+    engine = e.engines[sid]
+    engine.callbacks["messages_updated"](
+        [
+            {"role": "user", "content": inbound.text},
+            {"role": "assistant", "content": body, "_output_phase": "final"},
+            {"role": "assistant", "content": "hidden", "_output_phase": "process"},
+        ]
+    )
+    engine.callbacks["stream_finished"](body)
+    await asyncio.wait_for(task, 2)
+    qtbot.waitUntil(lambda: not e.backend.session_removal_busy(sid))
+    assert e.backend.bind_service().release_runtime(sid)
+    e.manager.close()
+
+    with closing(GatewaySessionManager(tmp_path)) as restored:
+        e.svc._manager.session_manager = restored
+        handler = MessageHandler(restored, e.svc._process_message, e.svc._send_message)
+        adapter.send.reset_mock()
+        adapter.send.return_value = SendResult(success=True)
+        await handler.handle(inbound)
+        adapter.send.assert_not_awaited()
+
+        async def command(text):
+            await handler.handle(event(text))
+            return adapter.send.await_args.args[1]
+
+        assert "1 条正文待确认" in await command("/status")
+        pending = await command("/pending")
+        assert body not in pending and "投递失败" in pending
+        number = pending.split("/resend ")[1].split()[0]
+        assert "编号" in await command("/resend bad")
+        assert await command("/last") == body
+        assert await command("/resend " + number) == body
+        assert "没有待确认" in await command("/resend " + number)
+        engine.send_message.assert_called_once()
+        assert "✅" in await command("/clear")
+        assert "暂无完整回答" in await command("/last")
+        for part in tmp_path.glob("routes.sqlite3*"):
+            data = part.read_bytes()
+            assert body.encode() not in data and inbound.text.encode() not in data
+
+
+async def test_timeout_status_has_no_resendable_body(env):
+    import asyncio
+
+    from im_services.core.delivery import deliver
+
+    e = env
+    assert "✅" in e.dispatch("/new").result()
+    sid = e.route.metadata["chat_session_id"]
+    _, receipt = e.manager.accept(MessageEvent(user_id="me", platform="demo", chat_id="room"))
+    receipt.begin(sid)
+    queue = asyncio.Queue()
+    queue.put_nowait({"type": "stream_chunk", "text": "incomplete text"})
+    queue.put_nowait(None)
+    future = Future()
+    future.set_result({"type": "run_finished", "ok": False, "error": "Request timed out."})
+    assert "模型请求超时" in await deliver(e.svc, "demo", "room", queue, future, receipt)
+    assert "模型请求超时" in e.dispatch("/status").result()
+    assert "没有待确认" in e.dispatch("/pending").result()
+    assert "暂无完整回答" in e.dispatch("/last").result()
+    assert not e.engines
+
+
+def test_resend_selects_original_text_and_refuses_changed_attachment(env, tmp_path):
+    from tools.eol_guard import write_text_keep_eol
+
+    e = env
+    assert "✅" in e.dispatch("/new").result()
+    sid = e.route.metadata["chat_session_id"]
+    path = tmp_path / "report.txt"
+    write_text_keep_eol(path, "sensitive file")
+    original = f"旧回答 [报告]({path})"
+    assert e.history.update_session_by_id(
+        sid,
+        [
+            {"role": "assistant", "content": original, "_output_phase": "final"},
+            {"role": "assistant", "content": "新回答", "_output_phase": "final"},
+            {"role": "assistant", "content": "不完整", "_partial": True},
+        ],
+    )
+    incoming = MessageEvent(user_id="me", platform="demo", chat_id="room")
+    _, receipt = e.manager.accept(incoming)
+    receipt.begin(sid)
+    receipt.prepare(original, "旧回答")
+    receipt.finish(False)
+    assert e.dispatch("/last").result() == "新回答"
+    _, retry = e.manager.accept(incoming)
+    assert e.dispatch("/resend", receipt=retry).result() == "旧回答"
+    retry.finish(False)
+    path.unlink()
+    _, retry = e.manager.accept(incoming)
+    assert "正文或附件已变化" in e.dispatch("/resend", receipt=retry).result()
+    assert "✅" in e.dispatch("/clear").result()
+    assert "没有待确认" in e.dispatch("/pending").result()

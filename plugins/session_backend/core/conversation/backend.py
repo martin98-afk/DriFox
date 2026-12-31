@@ -3867,6 +3867,41 @@ class ChatBackend:
         if not self._ui_session_id or self._ui_session_id == session.session_id:
             self._hook_messages_updated.emit()
 
+    def ensure_team_start(self, sid: str) -> bool:
+        """成员登记后补齐启动上下文。只在后端匹配、注入并保存，恢复旧会话也幂等。"""
+        session = self.get_current_session()
+        if not sid or not session or session.session_id != sid or not self._hook_manager:
+            return False
+        team = (getattr(session, "metadata", None) or {}).get("team") or {}
+        identity = [team.get("run_id", ""), team.get("agent", "")]
+        for msg in session.messages:
+            if not isinstance(msg, dict) or msg.get("_hook_event") != "SessionStart":
+                continue
+            if msg.get("_team_start") == identity or (
+                "_team_start" not in msg and "团队协作启动指引" in str(msg.get("content", ""))
+            ):
+                return False
+        ctx = self._build_session_context("startup", sid)
+        if not ctx.get("is_team_member"):
+            return False
+        results = self._hook_manager.trigger_event(
+            "SessionStart", context=ctx, current_message="", trigger_async=False, only_matchers={"#team_member"}
+        )
+        if session is not self.get_current_session():
+            return False
+        before = len(session.messages)
+        for result in results:
+            if result.success and result.output:
+                _inject_hook_to_session(session, "SessionStart", result.output, result.status_message)
+        if len(session.messages) == before:
+            return False
+        for message in session.messages[before:]:
+            message["_team_start"] = identity
+        if not getattr(session, "is_temp", False):
+            self._persist_runner_session(session)
+        self._hook_messages_updated.emit()
+        return True
+
     def trigger_session_event(
         self, state: str, extra_context: dict = None, only_matchers: Optional[set] = None
     ):

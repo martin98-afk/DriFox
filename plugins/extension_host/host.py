@@ -365,18 +365,19 @@ class PluginHostService:
         self._init_plugin_system(eager=True)
         self._started = True
 
-    def desktop_steps(self):
+    def desktop_steps(self, ready=None):
         """仅启动壳调用。服务启动后先完成工具注册，再解析智能体中的工具别名。"""
         if getattr(self, "_started", False):
             return
         self._started = True
-        yield from self._startup_steps(desktop=True)
+        self._desktop = True
+        yield from self._startup_steps(desktop=True, ready=ready)
 
     def _init_plugin_system(self, *, eager=False):
         for _ in self._startup_steps(eager=eager):
             pass
 
-    def _startup_steps(self, *, eager=False, desktop=False):
+    def _startup_steps(self, *, eager=False, desktop=False, ready=None):
         """初始化 PluginManager，加载所有插件
 
         [PERF] 拆分为关键路径和非关键路径：
@@ -401,6 +402,14 @@ class PluginHostService:
             else:
                 tools_ready = None
                 pm.initialize(app_data_dir)
+                if eager:
+                    from .loaders.tool_preflight import prepare_startup
+
+                    roots = tuple(p.path for p in pm.get_enabled_plugins() if not p.load_blocked)
+                    try:
+                        threading.Thread(target=prepare_startup, args=(roots,), daemon=True, name="tool-preflight").start()
+                    except RuntimeError:
+                        logger.debug("工具将按需编译")
             logger.debug(f"[StartupMark] plugin_scan 耗时 {(time.perf_counter() - _scan_t0) * 1000:.0f}ms")
 
             from drifox_zero.loaders.service_loader import start_services
@@ -423,6 +432,9 @@ class PluginHostService:
                     worker.start()
                     while worker.is_alive():
                         yield 4
+                # 服务可能立即读取存储，只允许无副作用的发现和编译提前执行。
+                while ready and not ready():
+                    yield 8
                 yield from service_startup_steps(pm)
                 # 工具加载器首次解析运行时依赖时会逐项核对分发路径。
                 # 避免与上下文扫描同时争抢导入锁，并给已发布的服务一次事件派发机会。
@@ -433,20 +445,15 @@ class PluginHostService:
                 # 慢盘或编译器失败时仍由原加载器复核源码。
                 yield from _yield_for_tool_compiler(tools_ready)
 
-                def prepare_context():
-                    from .loaders.runtime_component_loader import warmup_component
-
-                    try:
-                        warmup_component("context_tiers")
-                        warmup_component("budget_resolvers")
-                    except Exception:
-                        logger.exception("[PluginHost] 上下文预热失败，保留原有按需加载路径")
-
-                # 上下文模块导入会与工具声明争用导入锁，避免两轮初始化同时占用主解释器。
                 yield from tool_steps
-                threading.Thread(target=prepare_context, daemon=True, name="startup-context").start()
             else:
                 start_services(pm)
+                if eager:
+                    from .dependencies import provider_registry
+
+                    providers = provider_registry.ProviderRegistry.get_instance()
+                    if not providers.is_ready():
+                        threading.Thread(target=providers.ensure_loaded, name="runtime-providers", daemon=True).start()
 
             # 首个会话开始前必须注册 hooks。只在同步加载失败时安排一次重试。
             self._retry_agents = False
@@ -688,7 +695,13 @@ class PluginHostService:
         try:
             from .loaders.runtime_component_loader import warmup_host_components
 
-            self._observe_warmup(warmup_host_components())
+            if getattr(self, "_desktop", False):
+                from .loaders.runtime_component_loader import warmup_component
+
+                loaded = {k: warmup_component(k) or set() for k in ("agent_runtimes", "gateways")}
+                self._observe_warmup(loaded)
+            else:
+                self._observe_warmup(warmup_host_components())
         except Exception as e:
             logger.error(f"[PluginHost] 运行时组件 warmup 失败: {e}")
 

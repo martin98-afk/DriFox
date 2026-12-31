@@ -65,6 +65,13 @@ def _extract_markdown_files(content: str) -> tuple[str, list[str]]:
     return cleaned, file_paths
 
 
+def split_reply(original: str) -> tuple[str, list[str], list[str]]:
+    """首次投递和重发必须以完全相同的方式分离正文与本地附件。"""
+    text, images = _extract_markdown_images(original)
+    text, files = _extract_markdown_files(text)
+    return (text.strip() if images or files else text), images, files
+
+
 def _gw_str_platform(platform: Any) -> str:
     """平台入参归一：一律转 str（平台 id 即 registry 键，不设闭集）。"""
     return str(platform)

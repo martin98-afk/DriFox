@@ -154,8 +154,14 @@ def test_terminal_only_uses_injected_grant(registry, tmp_path):
 
 
 @pytest.mark.parametrize("name", ["system-browser", "file-tree"])
-def test_real_ui_registration_and_unload(name, qapp, registry, fresh_registry, monkeypatch):
+def test_real_ui_registration_and_unload(name, qapp, registry, fresh_registry, monkeypatch, tmp_path):
     original = webbrowser.open
+    if name == "system-browser":
+        def library(operation):
+            assert operation == "data_dir"
+            return str(tmp_path)
+
+        registry.register("service.system-browser:library", lambda host, ctx: library, surface="ui", owner=name)
     assert fresh_registry.load_plugin(name, Path(__file__).resolve().parents[2] / "plugins" / name)
     try:
         package, modules = ui_package(name)

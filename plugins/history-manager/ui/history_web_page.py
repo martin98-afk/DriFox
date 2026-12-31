@@ -424,8 +424,7 @@ class HistoryPage(WebUIPage):
 
     def sidebar_data(self) -> dict:
         """复用已绑定页面的全局行缓存。不要更改筛选、选中、未读或保存分区草稿。"""
-        rows = self._history_rows()
-        projects = set(self._project_names())
+        rows, projects = HistoryPage._sidebar_rows(self)
         projects.update(row["project"] for row in rows if row.get("project") and not row.get("temp"))
         return {
             "rows": [dict(row, members=[dict(m) for m in row["members"]]) for row in rows],
@@ -858,12 +857,20 @@ class HistoryPage(WebUIPage):
     def _branch(path: str) -> str:
         return os.path.basename(path.rstrip("/\\\\")) if path else ""
 
-    def _history_rows(self) -> list[dict]:
+    def _sidebar_rows(self):
+        api = _api("session.history")
+        if api and callable(api.get("sidebar")):
+            records, projects = api["sidebar"]()
+            return self._history_rows(records), set(projects)
+        return self._history_rows(), set(self._project_names())
+
+    def _history_rows(self, records=None) -> list[dict]:
         api = _api("session.history")
         if not api:
             return []
         try:
-            records = api["list"](None, True) or []
+            if records is None:
+                records = api["list"](None, True) or []
         except Exception:
             return []
 
@@ -1130,8 +1137,10 @@ class HistoryPage(WebUIPage):
         return rows
 
     def _data(self) -> dict:
-        rows = self._archived_rows() if self._tab == "archived" else self._history_rows()
-        projects = set(self._project_names())
+        if self._tab == "archived":
+            rows, projects = self._archived_rows(), set(self._project_names())
+        else:
+            rows, projects = HistoryPage._sidebar_rows(self)
         if self._tab == "history" and rows:
             projects.update(self._row_projects)
         else:

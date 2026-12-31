@@ -97,7 +97,7 @@ def _run(data):
                 while not acknowledge.is_set():
                     await asyncio.sleep(0.01)
             sent.append(content)
-            return SendResult(success=True)
+            return SendResult(success=content != "IM-OK" or sent.count("IM-OK") > 1)
 
     try:
         assert hub.imports("session.background", "ui")
@@ -156,6 +156,28 @@ def _run(data):
         reopened = desktop.command(key, "restore_history", sid)
         assert reopened.messages[-1]["content"] == "IM-OK"
         assert sum(m["role"] == "tool" for m in reopened.messages) == 1
+
+        # 实际跨进程查询、补发，原任务和工具均只执行一次。
+        def command(text):
+            event = MessageEvent(text=text, platform="offline", user_id="user", chat_id="room")
+            future = asyncio.run_coroutine_threadsafe(manager._message_handler.handle(event), manager._loop)
+            assert dispatch.wait_for(future.done, 3000)
+            future.result()
+            return sent[-1]
+
+        before = store().get_full_messages(sid)
+        assert sid[:12] in command("/session")
+        assert "投递失败" in command("/pending")
+        assert command("/resend") == "IM-OK"
+        assert "没有待确认" in command("/pending")
+        assert command("/last") == "IM-OK"
+        assert roles().count("tool") == 1
+        assert store().get_full_messages(sid) == before
+        route = manager.session_manager.list_sessions()[0]
+        manager.session_manager.bind(route, "missing", "默认项目")
+        unavailable = command("继续")
+        assert "/new" in unavailable, unavailable
+        assert "chat_session_id" not in route.metadata
         desktop.command(key, "detach")
     finally:
         acknowledge.set()
@@ -175,12 +197,14 @@ def test_long_background_turn(tmp_path):
     write_text_keep_eol(data / "sample.txt", "只读测试")
 
     class Model(_Handler):
+        requests = 0
         reply = "IM-OK"
         chunks = 2
 
         def tool_request(self, request):
             import time
 
+            Model.requests += 1
             if not any(m["role"] == "tool" for m in request["messages"]):
                 return {
                     "index": 0,
@@ -232,6 +256,7 @@ def test_long_background_turn(tmp_path):
             server.shutdown()
             thread.join(3)
     assert run.returncode == 0, run.stderr[-3500:]
+    assert Model.requests == 2
 
 
 if __name__ == "__main__":

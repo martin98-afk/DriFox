@@ -23,6 +23,7 @@ classifiers = [
 # 核心运行时依赖
 dependencies = [
     "drifox-zero",
+    "drifox-coding",
     "fox-runtime",
     "Pillow>=11",
     "loguru>=0.7.0",
@@ -188,6 +189,7 @@ exclude = ["plugins.*.deps*", "plugins.*.node_modules*"]
 
 [tool.uv.sources]
 drifox-zero = { path = "drifox-zero", editable = true }
+drifox-coding = { path = "drifox_coding", editable = true }
 fox-runtime = { path = "fox-runtime", editable = true }
 
 # uv 多平台依赖解析配置

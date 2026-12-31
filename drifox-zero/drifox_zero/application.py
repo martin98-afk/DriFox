@@ -136,6 +136,21 @@ class _Link:
             raise AttributeError(f"{self._cid} 未发布 {key}") from None
 
 
+def owns_service(operation):
+    """按已安装的目录判定权威提供者，无需先调用服务或等待对端绑定。"""
+    if not isinstance(operation, _Link) or not operation._permitted():
+        raise PermissionError("未声明的服务")
+    node = CapabilityRegistry.get_instance().process_pool
+    return node is None or not node.imports(operation._cid, "runtime")
+
+
+def needs_forwarding(listener):
+    """同一事件总线内的通知已由本地订阅送达，只有跨连接的监听者需要转发。"""
+    from .capabilities.references import RemoteCall
+
+    return isinstance(listener, RemoteCall)
+
+
 def submit(operation, done, /, *args, **kwargs):
     """异步提交已绑定的操作，保持能力池的授权和调用顺序。"""
     if isinstance(operation, _Link):

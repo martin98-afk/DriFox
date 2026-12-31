@@ -6,7 +6,7 @@ from threading import Barrier, Event, Thread
 
 import pytest
 
-from fox_runtime.coding import files
+from drifox_coding import files
 from plugins.tool_backend.loaders.plugin_tool_loader import _run_register
 from tests.core.test_tool_resources_plugin_dispatch import _new_resources
 from tests.runtime_probe import dispatch_calls, runtime_port

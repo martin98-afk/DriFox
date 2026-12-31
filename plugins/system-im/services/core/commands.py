@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
+from .attachments import split_reply
+from .receipts import digest
+
 EXCLUDED_TOOLS = ("subagent_para", "subagent_list", "subagent", "subagent_create", "subagent_thread",
                   "subagent_status", "todowrite")
 
@@ -11,7 +16,8 @@ HELP = """🤖 **DriFox 网关命令**
 - /agent 查看角色，/agent 名称或编号 切换
 - /new 或 /reset 新建会话，/clear 清空当前会话
 - /session 查看本聊天的会话，/session #2 或 /session ID 切回历史会话
-- /status 查看模型、项目和上下文用量
+- /status 查看模型、项目、上下文用量与投递情况
+- 私聊发送 /last 查看最近的完整回答，/pending 查看待确认正文，/resend 编号 补发正文
 - /stop 停止当前会话及其排队消息
 - /help 查看帮助"""
 
@@ -97,7 +103,69 @@ def _agent(pool, configure, info, args):
     return f"✅ 当前会话已切换到 Agent `{args}`"
 
 
-def resolve(pool, manager, route, text):
+def _delivery_status(store, route_id, sid, busy):
+    latest = store.latest(route_id, sid)
+    if not latest:
+        return []
+    status = {
+        "processing": "处理中" if busy else "执行中断或结果未知，请核对桌面记录后再操作",
+        "timeout": "模型请求超时，未生成最终回复",
+        "execution_failed": "会话执行失败，未生成最终回复",
+        "stopped": "已停止",
+        "attachments": "只生成了附件",
+        "empty": "未生成有效正文",
+        "sending": "正文投递中或回执未知",
+        "failed": "正文投递失败",
+        "sent": "正文已提交平台",
+    }
+    when = datetime.fromtimestamp(latest["created"]).strftime("%m-%d %H:%M")
+    lines = [f"- 最近请求 {when} · {status.get(latest['state'], '结果未知')}"]
+    pending = store.pending(route_id, sid)
+    if pending:
+        lines.append(f"- {len(pending)} 条正文待确认，发送 /pending 查看。")
+    return lines
+
+
+def _recover(manager, route, api, cmd, args, receipt):
+    if route.chat_type != "dm":
+        return "为保护历史消息，请在私聊中使用此功能。"
+    if not api:
+        return "暂无当前会话，请用 /session 选择。"
+    if "final_text" not in api:
+        return "请重启 DriFox 以启用历史回复查询。"
+    sid = route.metadata["chat_session_id"]
+    target = None
+    if cmd != "/last":
+        rows = manager.receipts.pending(route.session_id, sid)
+        if not rows:
+            return "当前会话没有待确认的正文。"
+        if cmd == "/pending":
+            lines = [f"近 7 天有 {len(rows)} 条正文待确认，按时间倒序最多显示 10 条。"]
+            for row in rows[:10]:
+                when = datetime.fromtimestamp(row["created"]).strftime("%m-%d %H:%M")
+                state = "投递失败" if row["state"] == "failed" else "投递中或回执未知"
+                lines.append(f"{when} {state} · /resend {row['id'][:10]}")
+            lines.append("请先核对是否已收到。补发只发送文字，不会重新执行任务。")
+            return "\n".join(lines)
+        matches = [r for r in rows if not args or r["id"][:10] == args]
+        if len(matches) != 1 or receipt is None:
+            return "请用 /pending 查看编号，再发送 /resend 编号。"
+        target = matches[0]
+    original = api["final_text"](target["original"] if target else "")
+    if not original:
+        return "原文已不可用，无法补发。" if target else "当前会话暂无完整回答。"
+    text, _, _ = split_reply(original)
+    if not text:
+        return "这条回复只有附件，请在桌面会话查看。"
+    if target:
+        if digest(text) != target["body"]:
+            return "正文或附件已变化，请在桌面会话核对。"
+        if not receipt.claim(route.session_id, sid, target["id"]):
+            return "这条回复正在投递或已提交。若仍未收到，请在两分钟后使用 /pending 核对。"
+    return text
+
+
+def resolve(pool, manager, route, text, *, receipt=None):
     """返回 (会话操作, 命令响应)。命令响应为空时交给宿主发送。"""
     parts = text.strip().split(maxsplit=1)
     cmd = parts[0].lower() if parts else ""
@@ -115,10 +183,21 @@ def resolve(pool, manager, route, text):
         manager.bind(route, api["info"]()["session_id"], project)
         return api
 
+    headers = {}
+    if cmd == "/session" and saved:
+        headers = open_session(route.session_id, inspect_ids=list(saved))
+        manager.reconcile(route, headers)
+        sid = route.metadata.get("chat_session_id", "")
     if cmd == "/session" and not args:
         lines = ["📋 **本聊天的会话** · 发送 /session #编号 切换"]
-        for i, (key, project) in enumerate(reversed(saved.items()), 1):
-            lines.append(f"#{i} `{key[:12]}` {project}" + (" ◀ 当前" if key == sid else ""))
+        for i, key in enumerate(reversed(saved), 1):
+            if key not in headers:
+                continue
+            title = " ".join(headers[key]["title"].split())[:48]
+            project = headers[key]["project"]
+            lines.append(f"#{i} `{key[:12]}` {project} · {title}" + (" ◀ 当前" if key == sid else ""))
+        if len(headers) < len(saved):
+            lines.append("已隐藏归档或不可用的会话。可用 /new 新建，或在桌面恢复后再切换。")
         return None, "\n".join(lines) if saved else "暂无会话。"
     if cmd == "/stop" and not sid:
         return None, "当前没有正在进行的回复。"
@@ -126,9 +205,13 @@ def resolve(pool, manager, route, text):
     if sid:
         try:
             api = open_session(route.session_id, sid)
-        except KeyError:
-            if cmd not in ("/new", "/reset", "/session"):
-                return None, "当前会话已不存在，请使用 /new 新建或 /session 切换。"
+        except KeyError, PermissionError:
+            manager.reconcile(route, {})
+            sid = ""
+    if not sid and saved and cmd not in ("/new", "/reset", "/project", "/session", "/agent", "/model"):
+        return None, "当前会话已归档或不可用，请使用 /new 新建或 /session 切换。"
+    if cmd in ("/last", "/pending", "/resend"):
+        return None, _recover(manager, route, api, cmd, args, receipt)
     if cmd == "/stop":
         return None, "🛑 已停止当前会话" if api["stop"]() else "当前没有正在进行的回复。"
     if cmd not in {"/session", "/project", "/new", "/reset", "/model", "/agent", "/clear", "/status"}:
@@ -140,15 +223,15 @@ def resolve(pool, manager, route, text):
     if cmd == "/session":
         if args.startswith("#"):
             target = _number(args[1:], list(reversed(saved)))
-            matches = [target] if target else []
+            matches = [target] if target in headers else []
         else:
-            matches = [s for s in saved if s.startswith(args)]
+            matches = [s for s in headers if s.startswith(args)]
         if len(matches) != 1:
             return None, "❌ 请使用 /session 列表中的 #编号 或唯一会话 ID。"
         target = matches[0]
         try:
             target_info = open_session(route.session_id, target)["info"]()
-        except KeyError:
+        except KeyError, PermissionError:
             return None, "❌ 该历史会话已不存在。"
         manager.bind(route, target, target_info["project"])
         return None, f"✅ 已切换到 {target_info['project']} 会话 `{target[:12]}`"
@@ -192,6 +275,7 @@ def resolve(pool, manager, route, text):
         return None, _agent(pool, configure, info, args)
     if cmd == "/clear":
         api["configure"](clear=True)
+        manager.receipts.clear(route.session_id, sid)
         return None, "✅ 已清空当前会话。"
     if cmd == "/status":
         usage = info.get("usage")
@@ -199,6 +283,8 @@ def resolve(pool, manager, route, text):
         lines = [f"📊 **会话状态** `{info['session_id'][:12]}`", f"- 项目 {project}",
                  f"- 模型 {info['model_name'] or '未配置'}", f"- Agent {info['agent']}",
                  f"- {info['message_count']} 条消息，{status}，排队 {info['queued']} 条"]
+        if route.chat_type == "dm":
+            lines.extend(_delivery_status(manager.receipts, route.session_id, sid, info["running"] or info["queued"]))
         if usage:
             lines.append(f"- 上下文 ~{usage['used_tokens']} / {usage['budget_tokens']} tokens（{usage['percent']}%）")
         return None, "\n".join(lines)

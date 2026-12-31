@@ -415,9 +415,9 @@ def test_same_batch_success_is_not_a_later_retest(host, reverse):
     ],
 )
 def test_only_unambiguous_pytest_results_confirm_wider_run(text, count):
-    terminal = import_module("plugins.system-core.tools.terminal_tools")
-    assert terminal._test_summary(text) == "passed"
-    assert terminal._pytest_clean_passes(text) == count
+    from drifox_coding.bash import evidence
+
+    assert evidence(0, text, True) == {"exit_code": 0, "test_summary": "passed", "pytest_clean_passes": count}
 
 
 @pytest.mark.parametrize("reason", ["disabled", "overflow", "long"])

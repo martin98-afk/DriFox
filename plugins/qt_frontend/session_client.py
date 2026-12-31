@@ -243,7 +243,7 @@ class SessionClient(QObject):
     bind_ui_session = partialmethod(_send, "select")
     ensure_session_runner = partialmethod(_send, "ensure_runner")
     reload_global_hooks = partialmethod(_send, "reload_hooks")
-    trigger_event = partialmethod(_send, "trigger_hook")
+    ensure_team_start = partialmethod(_send, "ensure_team_start")
     tools_schema = partialmethod(_read, "schema")
     def set_tool_permission_controller(self, controller):
         self._controller = controller
@@ -327,4 +327,3 @@ class SessionClient(QObject):
     session_by_id = partialmethod(_read, "session_by_id")
     is_session_pinned = partialmethod(_read, "is_session_pinned")
     internal_delivery_is_busy = partialmethod(_read, "internal_delivery_is_busy")
-    build_session_context = partialmethod(_read, "build_session_context")

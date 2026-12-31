@@ -312,22 +312,23 @@ class GatewayService:
         future = concurrent.futures.Future()
         future.add_done_callback(lambda _: loop.call_soon_threadsafe(queue.put_nowait, None))
         payload = {
-                "text": text,
-                "session_id": session_id,
-                "chat_id": chat_id,
-                "user_id": user_id,
-                "chat_type": chat_type,
-                "message_id": message_id,
-                "platform": _pid,
-                "media_urls": list(kwargs.get("media_urls") or []),
-                "media_types": list(kwargs.get("media_types") or []),
-                "future": future,
-                "progress": lambda event: loop.call_soon_threadsafe(queue.put_nowait, event),
-            }
+            "text": text,
+            "session_id": session_id,
+            "chat_id": chat_id,
+            "user_id": user_id,
+            "chat_type": chat_type,
+            "message_id": message_id,
+            "receipt": kwargs.get("receipt"),
+            "platform": _pid,
+            "media_urls": list(kwargs.get("media_urls") or []),
+            "media_types": list(kwargs.get("media_types") or []),
+            "future": future,
+            "progress": lambda event: loop.call_soon_threadsafe(queue.put_nowait, event),
+        }
         post_to_main(lambda: self._on_gateway_input(payload))
         from .core.delivery import deliver
 
-        return await deliver(self, platform, chat_id, queue, future)
+        return await deliver(self, platform, chat_id, queue, future, payload["receipt"])
 
     async def _send_message(self, platform: Any, chat_id: str, content: str, **kwargs) -> Any:
         from drifox_zero.sdk import SendResult
@@ -337,7 +338,7 @@ class GatewayService:
             try:
                 return await adapter.send(chat_id, content)
             except Exception as e:
-                logger.error(f"[Gateway] Send failed: {e}")
+                logger.error("[Gateway] {} 发送异常 {}", platform, type(e).__name__)
                 return SendResult(success=False, error=str(e))
         logger.warning(f"[Gateway] No adapter for platform {platform}")
         return SendResult(success=False, error="No adapter")
@@ -661,7 +662,7 @@ class GatewayService:
             if stopping:
                 self._stopping_route = route.session_id
             try:
-                api, reply = resolve(pool, manager, route, text)
+                api, reply = resolve(pool, manager, route, text, receipt=data.get("receipt"))
             finally:
                 if stopping:
                     self._stopping_route = None
@@ -670,6 +671,8 @@ class GatewayService:
                     future.set_result(reply)
                 return
 
+            if data.get("receipt"):
+                data["receipt"].begin(route.metadata["chat_session_id"])
             progress = data.get("progress")
             key = self._question_key(gw_platform, chat_id)
 

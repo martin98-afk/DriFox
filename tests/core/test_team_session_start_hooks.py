@@ -105,23 +105,18 @@ def test_ensure_team_session_start_hooks_injects_once(fresh_tm):
             )
         ]
 
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+
     backend = SimpleNamespace(
         get_current_session=lambda: session,
-        hook_manager=SimpleNamespace(trigger_event=trigger_event),
-        build_session_context=lambda state, sid: {"is_team_member": True},
+        _hook_manager=SimpleNamespace(trigger_event=trigger_event),
+        _build_session_context=lambda state, sid: {"is_team_member": fresh_tm.is_team_member(sid)},
+        _persist_runner_session=lambda s: saved.append(list(s.messages)),
+        _hook_messages_updated=SimpleNamespace(emit=lambda: None),
     )
-    win = SimpleNamespace(
-        backend=backend,
-        history_manager=object(),
-        session_manager=SimpleNamespace(get_current_session=lambda: session),
-        _is_destroyed=False,
-        _team_run_id="run-fix",
-    )
-    win._write_session_history = lambda s: saved.append(list(s.messages))
-    win._ensure_team_session_start_hooks = MethodType(OpenAIChatToolWindow._ensure_team_session_start_hooks, win)
-    win._has_team_session_start_hooks = lambda msgs: OpenAIChatToolWindow._has_team_session_start_hooks(msgs)
-
-    assert win._ensure_team_session_start_hooks(session) is True
+    ensure = MethodType(ChatBackend.ensure_team_start, backend)
+    assert not ensure("other")
+    assert ensure("sess-fix")
     assert calls == [("SessionStart", {"#team_member"})]
     assert any(
         m.get("_hook_event") == "SessionStart" and "团队协作启动指引" in str(m.get("content"))
@@ -129,6 +124,6 @@ def test_ensure_team_session_start_hooks_injects_once(fresh_tm):
     )
     assert len(saved) == 1 and len(saved[0]) == 2
 
-    assert win._ensure_team_session_start_hooks(session) is False
+    assert ensure("sess-fix") is False
     assert len(calls) == 1, "已有团队 hook 注入时不得重复触发"
     assert len(saved) == 1

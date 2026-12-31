@@ -70,7 +70,6 @@ _READS = {
     "session_by_id": ChatBackend._session_by_id,
     "is_session_pinned": ChatBackend._is_session_pinned,
     "internal_delivery_is_busy": ChatBackend._internal_delivery_is_busy,
-    "build_session_context": ChatBackend._build_session_context,
 }
 _NOTICES = frozenset({
     "ui_session_event",
@@ -334,8 +333,8 @@ class Client:
             return _put_hook_message(backend._hook_message_queue, args[0])
         elif name == "reload_hooks":
             return backend.hook_manager.reload_global_hooks(*args, **kwargs)
-        elif name == "trigger_hook":
-            return backend.hook_manager.trigger_event(*args, **kwargs)
+        elif name == "ensure_team_start":
+            return backend.ensure_team_start(*args)
         elif name == "invalidate_prompt":
             if backend.chat_engine:
                 backend.chat_engine._invalidate_session_system_prompt_cache()

@@ -4,8 +4,8 @@ from . import _manager
 from .api import _host_service
 
 
-def steps():
-    return _host_service().desktop_steps()
+def steps(ready=None):
+    return _host_service().desktop_steps(ready)
 
 
 def reload_idle_ms():

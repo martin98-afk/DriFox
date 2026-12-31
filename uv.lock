@@ -257,6 +257,7 @@ source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "cryptography" },
+    { name = "drifox-coding" },
     { name = "drifox-zero" },
     { name = "fastapi" },
     { name = "fox-runtime" },
@@ -339,6 +340,7 @@ mac-build = [
 requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.12.0" },
     { name = "cryptography", specifier = ">=43" },
+    { name = "drifox-coding", editable = "drifox_coding" },
     { name = "drifox-zero", editable = "drifox-zero" },
     { name = "fastapi", specifier = ">=0.100.0" },
     { name = "fox-runtime", editable = "fox-runtime" },
@@ -410,6 +412,11 @@ mac-build = [
 ]
 
 [[package]]
+name = "drifox-coding"
+version = "0.1.0"
+source = { editable = "drifox_coding" }
+
+[[package]]
 name = "drifox-zero"
 version = "0.1.0"
 source = { editable = "drifox-zero" }
@@ -446,6 +453,12 @@ wheels = [
 name = "fox-runtime"
 version = "0.1.0"
 source = { editable = "fox-runtime" }
+dependencies = [
+    { name = "drifox-coding" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "drifox-coding", editable = "drifox_coding" }]
 
 [[package]]
 name = "h11"

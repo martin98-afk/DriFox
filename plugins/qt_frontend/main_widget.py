@@ -5598,7 +5598,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 🛡️ 团队 hook 补注入：手动 /team --join 不新建会话，SessionStart 不再
         # 触发，团队三 hook 挂在 SessionStart 的 #team_member matcher 下会缺失。
-        self.backend.trigger_session_event("startup", only_matchers={"#team_member"})
+        self._ensure_team_session_start_hooks()
 
         InfoBar.success(
             "已加入团队",
@@ -8369,7 +8369,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if target is None:
             return
         target["elapsed"] = round(float(elapsed), 1)
-        self._session_dirty = True
+        if not (callable(getattr(type(_mw_attr(self, "backend")), "persist_session", None))
+                and getattr(getattr(self, "history_manager", None), "writes_message_log", False) is True):
+            self._session_dirty = True
 
     def _round_model_snapshot(self) -> tuple:
         """本轮回复真实使用的 (model_name, config_id)。
@@ -9436,6 +9438,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         from drifox_zero.application import submit
         from .dependencies import report_member_activity
 
+        # 普通会话没有团队状态，首次绑定团队能力也不能发生在其流式路径上。
+        if "_team_run_id" in self.__dict__ and not self._team_run_id:
+            return
         member_id = _mw_team_member_id(self)
         if not member_id:
             return
@@ -19048,85 +19053,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 except Exception:  # noqa: BLE001
                     pass
 
-    @staticmethod
-    def _has_team_session_start_hooks(messages) -> bool:
-        """会话消息里是否已有 SessionStart 的团队 hook 注入（#team_member 三条之一）。"""
-        for msg in messages or []:
-            if not isinstance(msg, dict) or msg.get("_hook_event") != "SessionStart":
-                continue
-            content = msg.get("content")
-            if isinstance(content, str) and "团队协作启动指引" in content:
-                return True
-        return False
-
     def _ensure_team_session_start_hooks(self, session=None) -> bool:
-        """团队会话缺 SessionStart 团队 hook 注入时补触发并落库（旧创建时序 bug 遗留修复）。
-
-        触发范围只限 ``#team_member`` 规则组（团队协作启动指引/团队上下文/智能体身份），
-        不重放技能等普通 SessionStart hook；已注入过的会话直接跳过（幂等）。
-        """
-        if getattr(self, "_is_destroyed", False):
+        if self._is_destroyed or not self._team_run_id:
             return False
-        backend = getattr(self, "backend", None)
-        if backend is None or not getattr(self, "history_manager", None):
-            return False
-        if session is None:
-            session = self.session_manager.get_current_session() if self.session_manager else None
-        if session is None:
-            return False
-        sid = str(getattr(session, "session_id", "") or "")
-        if not sid or not str(getattr(self, "_team_run_id", "") or ""):
-            return False
-        if self._has_team_session_start_hooks(getattr(session, "messages", None)):
-            return False
-        try:
-            from .dependencies import teams
-
-            if not teams().is_team_member(sid):
-                return False
-        except Exception:
-            return False
-        try:
-            cur = backend.get_current_session() if hasattr(backend, "get_current_session") else None
-            if cur is not None and str(getattr(cur, "session_id", "") or "") != sid:
-                return False
-        except Exception:
-            return False
-        before = len(getattr(session, "messages", None) or [])
-        try:
-            hook_mgr = getattr(backend, "hook_manager", None)
-            build_ctx = getattr(backend, "build_session_context", None)
-            if hook_mgr is None or not callable(build_ctx):
-                return False
-            ctx = build_ctx("startup", sid)
-            results = hook_mgr.trigger_event(
-                "SessionStart",
-                context=ctx,
-                current_message="",
-                trigger_async=False,
-                only_matchers={"#team_member"},
-            )
-            from .dependencies import session_hooks
-
-            for r in results:
-                if r.success and r.output:
-                    session_hooks.inject_hook_to_session(session, "SessionStart", r.output, r.status_message)
-        except Exception:
-            logger.exception("[TeamHooks] 补触发团队 SessionStart hook 失败")
-            return False
-        if len(getattr(session, "messages", None) or []) <= before:
-            return False
-        _edit_session(self, session, "replace_messages", messages=session.messages, preserve_compaction=True)
-        try:
-            rec = self.history_manager.get_session_by_session_id(sid, cache_messages=False) or {}
-            self._merge_record_metadata_into_session(session, rec)
-        except Exception:
-            pass
-        try:
-            self._write_session_history(session)
-        except Exception:
-            logger.debug("[TeamHooks] 补注入团队 hook 后保存会话失败", exc_info=True)
-        return True
+        session = session or self.session_manager.get_current_session()
+        return bool(session and self.backend.ensure_team_start(session.session_id))
 
     def _load_session_from_record(self, session_record: Dict):
         """从 session_record 加载历史会话（公共逻辑，供面板 index 与成员直选复用）
@@ -19759,9 +19690,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._fix_new_card_message_index()
         self._advance_visible_batch_window()
 
+    def _accept_runner_messages(self):
+        # 执行端已经在 user_added 建立日志基线，在 messages_updated 提交版本化快照。
+        # 本地展示事件不得再次保存，更不能用迟到的 UI 状态覆盖后台写入。
+        if (callable(getattr(type(_mw_attr(self, "backend")), "persist_session", None))
+                and getattr(self.history_manager, "writes_message_log", False) is True):
+            self._session_dirty = False
+            self._update_node_preview()
+        else:
+            self._commit_message_change()
+
     def _on_user_added(self, session):
         if not getattr(self, "_is_destroyed", False) and self.session_manager.get_current_session() is session:
-            self._commit_message_change()
+            OpenAIChatToolWindow._accept_runner_messages(self)
             if isinstance(self.__dict__.get("_current_assistant_card"), MessageCard):
                 self._bind_resumed_question(sync=True)
             if getattr(session, "is_temp", False):
@@ -26270,7 +26211,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             # 新会话创建时还不是成员，团队 SessionStart 上下文未注入：补触发
             if getattr(self, "backend", None) is not None:
-                self.backend.trigger_session_event("startup", only_matchers={"#team_member"})
+                self._ensure_team_session_start_hooks()
         except Exception:  # noqa: BLE001
             logger.exception("[TeamHandoff] 补触发团队 SessionStart hook 失败")
         return True
@@ -26910,7 +26851,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         for message in reversed(received):
             self._enqueue_subagent_mail_delivery(session.session_id, message, live_inject=True)
         # 工具迭代和最终回复经所有过期回调守卫确认后立即提交。
-        self._commit_message_change()
+        OpenAIChatToolWindow._accept_runner_messages(self)
 
         # 用更新后的会话补齐回复增量。不要重画窗口上一次收到的输入用量。
         is_tool_iter = bool(messages and messages[-1].get("role") == "tool")

@@ -183,7 +183,9 @@ def bind_preview(ctx, render_snapshot, on_event):
 
 ### 后台会话与 IM 平台
 
-UI 插件显式声明高风险能力 `session.background` 后，在主线程调用 `pool["session.background"](route, session_id="", title="", project="默认项目", agent="build", model=None)`。留空 ID 会新建宿主会话，传入 ID 则核对插件名和路由后恢复。返回的字典提供 `info`、`configure`、`send`、`answer` 和 `stop`。`send(text, callback)` 只回调本次请求，返回的清理函数可单独取消该请求。`stop()` 会停止当前会话及其排队消息。模型配置由宿主解析，选择项只保存配置 ID、供应商名与模型名。
+UI 插件显式声明高风险能力 `session.background` 后，在主线程调用 `pool["session.background"](route, session_id="", title="", project="默认项目", agent="build", model=None)`。留空 ID 会新建宿主会话，传入 ID 则核对插件名和路由后恢复。返回的字典提供 `info`、`configure`、`send`、`answer`、`final_text` 和 `stop`。`send(text, callback)` 只回调本次请求，返回的清理函数可单独取消该请求。`stop()` 会停止当前会话及其排队消息。模型配置由宿主解析，选择项只保存配置 ID、供应商名与模型名。
+
+使用 `pool["session.background"](route, inspect_ids=[...])` 批量核对历史 ID，按 ID 返回属于当前插件和路由的 `title` 与 `project`。此模式不能同时指定会话或查询默认值。已归档、归档中、不可用及其他归属的项目会被忽略。已打开会话的 `final_text(fingerprint="")` 从宿主历史读取最近一条完整助手文本，传入 UTF-8 原文的 SHA-256 十六进制摘要可指定匹配内容。无法匹配时返回空字符串。查询不会发起新一轮生成。
 
 显示新会话的默认模型时可调用 `pool["session.background"](route, defaults_only=True)`。此时不能指定会话 ID，返回值仅含 `config_id` 和 `model_name`，不新建会话或写入历史。
 

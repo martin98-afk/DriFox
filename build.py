@@ -216,7 +216,7 @@ def runtime_packages():
     from drifox_zero.distribution import bundled, configure
 
     configure(base_dir)
-    return ["drifox_zero", "fox_runtime", *(f"plugins.{name}" for name in bundled())]
+    return ["drifox_zero", "drifox_coding", "fox_runtime", *(f"plugins.{name}" for name in bundled())]
 
 
 def _analysis_pathex(root=None):

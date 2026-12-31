@@ -2,11 +2,11 @@
 
 from collections.abc import Callable
 from contextlib import nullcontext
+from copy import deepcopy
 from functools import partial
-from os import getpid
 from threading import RLock
 
-from drifox_zero.application import notification
+from drifox_zero.application import notification, owns_service
 
 from .bindings import operation
 from .dependencies import gateway
@@ -103,26 +103,26 @@ _WORKDIRS = frozenset(
 )
 _PLUGIN = frozenset({"execute", "execute_immediate", "execute_batch_immediate", "ensure_schema"})
 
-_remote = False
+_client_only = False
 _lock = RLock()
 _view = None
 
 
 def bind_desktop():
-    global _remote
-    _remote = True
+    global _client_only
+    _client_only = True
 
 
-def remote():
-    global _remote
+def uses_gateway():
+    global _client_only
     # 首次跨进程绑定后即使断线也不能降级为本地写入者。
-    if not _remote and gateway("owner") != getpid():
-        _remote = True
-    return _remote
+    if not _client_only and not owns_service(gateway):
+        _client_only = True
+    return _client_only
 
 
 def _request(group, name, *args, **kwargs):
-    return gateway(group, getpid() if remote() else None, name, args, kwargs)
+    return gateway(group, name, args, kwargs)
 
 
 def _allowed(group, name):
@@ -136,10 +136,32 @@ def _allowed(group, name):
     return group == "plugin" and name in _PLUGIN
 
 
-def serve(group: str, origin=None, name: str = "", args: tuple = (), kwargs: dict | None = None):
-    if group == "owner":
-        return getpid()
-    if origin == getpid() or _remote:
+def _watch_history(history, notify):
+    """单一订阅维护侧栏。更新只发送变化行与顺序，基线不含消息正文。"""
+    previous = []
+
+    def changes():
+        rows = history.get_history_list(None, merge_team=True, sync_db=False)
+        projects = history.get_project_list()
+        start = 0
+        while start < min(len(rows), len(previous)) and previous[start] == rows[start]:
+            start += 1
+        tail = 0
+        while tail < min(len(rows), len(previous)) - start and previous[-1 - tail] == rows[-1 - tail]:
+            tail += 1
+        patch = start, len(previous) - tail, rows[start:len(rows) - tail], projects
+        previous[:] = rows
+        return patch
+
+    def publish(version):
+        notify(version, changes())
+
+    version, durable = history.watch_changes(publish)
+    return version, durable, changes()
+
+
+def serve(group: str, name: str = "", args: tuple = (), kwargs: dict | None = None):
+    if uses_gateway():
         raise ConnectionError("执行进程已断开，禁止在前端执行存储操作")
     from .services import get_session_storage
 
@@ -147,14 +169,14 @@ def serve(group: str, origin=None, name: str = "", args: tuple = (), kwargs: dic
     if group == "history":
         history = operation("storage.history")()
         if name == "watch":
-            return history.watch_changes(*args)
+            return _watch_history(history, *args)
         if not _allowed(group, name):
             raise ValueError("未知会话存储操作")
         if name in {"archive_project_async", "delete_project", "remove_project"}:
             limit = 2 if name == "archive_project_async" else 1
             if len(args) > limit or "cleanup_project" in kwargs:
                 raise PermissionError("项目清理只能由后端存储服务执行")
-        if origin is not None and name in ("update_session_by_id", "save_session"):
+        if name in ("update_session_by_id", "save_session"):
             return history.save_from_frontend(name, args, kwargs)
         return getattr(history, name)(*args, **kwargs)
     if group == "store":
@@ -224,17 +246,25 @@ class _HistoryView(_Port):
         super().__init__("history")
         self.revision = -1
         self.listeners = []
-        version, self.writes_message_log = _request("history", "watch", notification(self._changed))
-        self.revision = max(self.revision, version)
+        self._rows = []
+        self._projects = []
+        version, self.writes_message_log, initial = _request("history", "watch", notification(self._changed))
+        self._changed(version, initial)
+
+    def sidebar(self):
+        return deepcopy(self._rows), list(self._projects)
 
     def subscribe(self, callback):
         from weakref import WeakMethod
 
         self.listeners.append(WeakMethod(callback))
 
-    def _changed(self, version):
+    def _changed(self, version, patch):
         if version <= self.revision:
             return
+        start, stop, records, projects = patch
+        self._rows[start:stop] = records
+        self._projects = projects
         self.revision = version
         self.listeners = [ref for ref in self.listeners if ref() is not None]
         for ref in self.listeners:
@@ -273,7 +303,7 @@ class _HistoryView(_Port):
 
 def history():
     global _view
-    if not remote():
+    if not uses_gateway():
         return operation("storage.history")()
     with _lock:
         if _view is None:
@@ -282,7 +312,7 @@ def history():
 
 
 def require_local():
-    if remote():
+    if uses_gateway():
         raise PermissionError("会话数据库只能在存储所属进程打开")
 
 
@@ -291,13 +321,13 @@ def prepare():
 
 
 def finish():
-    if remote():
+    if uses_gateway():
         return _request("store", "flush_for_exit")
     return operation("storage.session_records")("SessionStore").mark_clean_shutdown()
 
 
 def store():
-    return engine if remote() else operation("storage.store")()
+    return engine if uses_gateway() else operation("storage.store")()
 
 
 class _Records:
@@ -309,7 +339,7 @@ class _Records:
 
 
 def session_records(member):
-    if remote() and member == "SessionStore":
+    if uses_gateway() and member == "SessionStore":
         return _Records
     return operation("storage.session_records")(member)
 
@@ -319,6 +349,6 @@ def legacy_tasks():
 
 
 def token_usage_stats(member):
-    if remote() and member == "load_daily_usage":
+    if uses_gateway() and member == "load_daily_usage":
         return lambda today=None, days=None: _request("store", "usage", today.isoformat() if today else None, days)
     return operation("storage.token_usage_stats")(member)

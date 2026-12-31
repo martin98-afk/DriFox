@@ -5,7 +5,7 @@ from time import monotonic
 
 from loguru import logger
 
-from .attachments import _extract_markdown_files, _extract_markdown_images
+from .attachments import split_reply
 
 
 # 非流式平台没有可原地更新的卡片。短请求只发一次思考提示，长任务按时间汇报。
@@ -13,7 +13,7 @@ _FIRST_PROGRESS = 20
 _PROGRESS_INTERVAL = 60
 
 
-async def deliver(service, platform, chat_id, queue, future):
+async def deliver(service, platform, chat_id, queue, future, receipt=None):
     adapter = service._manager.get_adapter(platform) if service._manager else None
     stream_key = None
     chunks = []
@@ -98,23 +98,36 @@ async def deliver(service, platform, chat_id, queue, future):
 
     result = future.result()
     if isinstance(result, str):
+        if receipt and receipt.sid:
+            receipt.end_without_body("execution_failed" if result else "stopped")
         if not stream_key:
             return result
         final = result or "已停止本次回复。"
     elif result["type"] == "run_stopped":
+        if receipt:
+            receipt.end_without_body("stopped")
         final = "已停止本次回复。"
     elif not result.get("ok"):
         error = result.get("error") or "会话执行失败"
-        if error.strip().lower().rstrip(".") == "request timed out":
+        timed_out = error.strip().lower().rstrip(".") == "request timed out"
+        if receipt:
+            receipt.end_without_body("timeout" if timed_out else "execution_failed")
+        if timed_out:
             logger.warning("[Gateway] {} 模型请求超时，已返回 {} 次工具结果", platform, completed)
             detail = f"已完成 {completed} 次工具调用，请先核对执行结果，避免重复操作。" if completed else ""
             final = f"❌ 模型请求超时，未生成最终回复。{detail}可发送 /status 查看当前模型，或用 /model 切换模型。"
         else:
             final = "❌ " + error
     else:
-        final = result.get("response") or "".join(chunks) or "抱歉，我没有生成有效回复，请重试。"
-        final, images = _extract_markdown_images(final)
-        final, files = _extract_markdown_files(final)
+        original = result.get("response") or "".join(chunks)
+        final, images, files = split_reply(original)
+        if receipt:
+            if final.strip():
+                receipt.prepare(original, final)
+            else:
+                receipt.end_without_body("attachments" if images or files else "empty")
+        if not final.strip() and not (images or files):
+            final = "抱歉，我没有生成有效回复，请重试。"
         if images or files:
             await service._deliver_attachments(platform, chat_id, images, files)
             final = final.strip() or ("附件已发送。" if stream_key else "")
@@ -122,7 +135,12 @@ async def deliver(service, platform, chat_id, queue, future):
     if stream_key:
         try:
             sent = await asyncio.wait_for(adapter.finish_stream(stream_key, final), 15)
-            if sent and sent.success:
+            if sent and (sent.success or getattr(sent, "message_id", None)):
+                # 已提交部分正文时全量回退会重复首段。保留失败记录，由用户明确补发。
+                if receipt:
+                    receipt.finish(sent.success)
+                if not sent.success:
+                    logger.warning("[Gateway] {} 正文仅部分提交，请核对后补发", platform)
                 return ""
         except Exception as exc:
             logger.warning(f"[Gateway] 流式回复收尾失败: {exc}")

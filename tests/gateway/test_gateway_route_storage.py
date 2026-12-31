@@ -109,3 +109,92 @@ def test_empty_peer_is_never_shared(tmp_path):
             with pytest.raises(ValueError):
                 manager.get_or_create_session(missing)
         assert manager.session_count == 0
+
+
+def test_inbox_is_atomic_scoped_and_expires(tmp_path, monkeypatch):
+    from im_services.core import receipts
+
+    monkeypatch.setattr(receipts, "time", lambda: 100)
+    incoming = event("u", "room", "group")
+    incoming.message_id = "same-platform-id"
+    with closing(GatewaySessionManager(tmp_path)) as manager:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            results = list(executor.map(manager.accept, [incoming] * 8))
+        active = [route for route, _ in results if route]
+        assert len(active) == 1 and active[0].message_count == 1
+        for distinct in (event("v", "room", "group"), event("u", "other", "group"), event("u", "room")):
+            distinct.message_id = incoming.message_id
+            assert manager.accept(distinct)[0]
+        assert manager.accept(event())[0]
+        assert manager.accept(event())[0]
+    with closing(GatewaySessionManager(tmp_path)) as manager:
+        assert manager.accept(incoming)[0] is None
+        # 同群另一位成员的独立消息也计入群会话。
+        assert manager.get_session(active[0].session_id).message_count == 2
+        monkeypatch.setattr(receipts, "time", lambda: 100 + 7 * 86400 + 1)
+        assert manager.accept(incoming)[0].message_count == 3
+
+
+def test_delivery_lease_and_clear_do_not_reexecute(tmp_path, monkeypatch):
+    from im_services.core import receipts
+
+    monkeypatch.setattr(receipts, "time", lambda: 1000)
+    with closing(GatewaySessionManager(tmp_path)) as manager:
+        incoming = event()
+        incoming.message_id = "first"
+        route, original = manager.accept(incoming)
+        rid = route.session_id
+        original.begin("sid")
+        original.prepare("text", "text")
+        store = manager.receipts
+        assert not store.pending(rid, "different")
+        assert not store.pending("different", "sid")
+        row = store.pending(rid, "sid")[0]
+        assert row["state"] == "sending"
+        _, retry = manager.accept(event())
+        assert not retry.claim(rid, "sid", row["id"])
+        monkeypatch.setattr(receipts, "time", lambda: 1121)
+        assert retry.claim(rid, "sid", row["id"])
+        original.finish(True)
+        assert store.pending(rid, "sid")
+        retry.finish(False)
+        assert store.pending(rid, "sid")[0]["state"] == "failed"
+        store.clear(rid, "sid")
+        assert not store.pending(rid, "sid")
+        assert not retry.claim(rid, "sid", row["id"])
+        assert manager.accept(incoming)[0] is None
+
+
+def test_receipt_insert_rolls_back_with_route_update(tmp_path):
+    with closing(GatewaySessionManager(tmp_path)) as manager:
+        incoming = event()
+        route = manager.get_or_create_session(incoming)
+        incoming.message_id = "retry-after-storage-recovery"
+        with closing(sqlite3.connect(tmp_path / "routes.sqlite3")) as db:
+            db.execute("CREATE TRIGGER reject BEFORE UPDATE ON routes BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+            with pytest.raises(RouteStorageError):
+                manager.accept(incoming)
+            db.execute("DROP TRIGGER reject")
+        assert manager.accept(incoming)[0] is route
+        assert route.message_count == 2
+
+
+async def test_error_notice_cannot_confirm_an_unsent_reply(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from drifox_zero.sdk import SendResult
+    from im_services.core.message_handler import MessageHandler
+
+    async def broken_attachment(*, receipt, **kwargs):
+        receipt.begin("sid")
+        receipt.prepare("original", "body")
+        raise OSError("private file path")
+
+    with closing(GatewaySessionManager(tmp_path)) as manager:
+        sent = AsyncMock(return_value=SendResult(success=True))
+        handler = MessageHandler(manager, broken_attachment, sent)
+        await handler.handle(event())
+        sent.assert_awaited_once()
+        assert "private file path" not in sent.await_args.kwargs["content"]
+        route = manager.list_sessions()[0]
+        assert manager.receipts.pending(route.session_id, "sid")[0]["state"] == "failed"

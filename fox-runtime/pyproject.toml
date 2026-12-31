@@ -5,6 +5,11 @@ description = "Fox Runtime, an observable and adaptive agent runtime for DriFox 
 requires-python = ">=3.14"
 license = { text = "GPL-3.0-or-later" }
 
+dependencies = ["drifox-coding"]
+
+[tool.uv.sources]
+drifox-coding = { path = "../drifox_coding", editable = true }
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"

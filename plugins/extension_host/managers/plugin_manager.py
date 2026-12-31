@@ -1185,9 +1185,16 @@ class PluginManager:
             payload = {"key": key if key is not None else self._discovery_cache_key(), "groups": groups}
             cache_file = self._discovery_cache_path()
             cache_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = cache_file.with_name(cache_file.name + ".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(cache_file)
+            from tempfile import NamedTemporaryFile
+
+            with NamedTemporaryFile(dir=cache_file.parent, delete=False) as handle:
+                tmp = Path(handle.name)
+                try:
+                    handle.write(json.dumps(payload, ensure_ascii=False).encode())
+                    handle.close()
+                    tmp.replace(cache_file)
+                finally:
+                    tmp.unlink(missing_ok=True)
             logger.debug(f"[PluginManager] 发现缓存已回写 full scan 结果（{len(self._plugins)} 个插件）")
         except Exception as e:
             logger.warning(f"[PluginManager] 发现缓存写入失败（忽略）: {e}")

@@ -5,8 +5,9 @@ from collections import deque
 from contextlib import ExitStack
 from copy import deepcopy
 from functools import partial
-from os import getpid
 from threading import RLock
+
+from drifox_zero.application import needs_forwarding
 
 from ..core.conversation import action_queue
 from ..core.conversation.chat_session import ChatSession
@@ -51,10 +52,6 @@ def _event(callback, name, *args, **kwargs):
 
 
 def _project(name, result):
-    if name == "trigger_hook" and result:
-        return [
-            dict(success=entry.success, output=entry.output, status_message=entry.status_message) for entry in result
-        ]
     if name == "get_primary_agents":
         return [agent.to_dict() for agent in result]
     if name == "get_agent" and result is not None:
@@ -157,7 +154,7 @@ class Projection:
             return packet
 
 
-def open_client(scope, action, refresh, *, origin=None):
+def open_client(scope, action, refresh):
     if not scope:
         raise ValueError("会话客户端需要作用域")
     stack = ExitStack()
@@ -390,7 +387,7 @@ def open_client(scope, action, refresh, *, origin=None):
         stack.callback(clients.command, token, "detach")
         stack.callback(flush)
         # 同进程窗口直接使用同一队列。重复转发会将动作重新送入自身。
-        if origin != getpid():
+        if needs_forwarding(action):
             action_queue.add_enqueue_observer(transfer)
             stack.callback(action_queue.remove_enqueue_observer, transfer)
             for name in ("team_spawn", "team_leave"):
@@ -413,10 +410,10 @@ def open_client(scope, action, refresh, *, origin=None):
     )
 
 
-def observe(callback, ended=None, origin=None):
+def observe(callback, ended=None):
     """每个前端进程只订阅一次。进程内连接已经共用总线，避免再次转发。"""
     stack = ExitStack()
-    if origin != getpid():
+    if needs_forwarding(callback) or needs_forwarding(ended):
         bus = event_bus()
         for name, listener in (("team.membership_changed", callback), ("session:turn_ended", ended)):
             if listener is not None:

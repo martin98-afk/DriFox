@@ -44,14 +44,13 @@ def _resolve_active_host(host):
 
 
 def _model_config(host: Any):
-    real = _resolve_active_host(host)
-
     def current(config_id: str = "", model_name: str = "") -> dict:
         """当前模型配置；传入 config_id 时按该服务商取（utility_model 场景）。
 
         两种形态共用同一能力：无参 = 本窗口当前模型；带参 = 指定
         服务商/模型（内部走 _resolve_provider_config 的五级匹配，回填空密钥）。
         """
+        real = _resolve_active_host(host)
         if real is None:
             return {}
         try:
@@ -879,10 +878,12 @@ def _model_config_for(host: Any):
 
     capability_type 由调用方按意图传入（缺省 chat）；宿主解析器据此过滤候选集。
     """
-    real = _resolve_active_host(host)
 
     def config_for(query: str, capability_type: str = "chat") -> Any:
-        if not query or real is None:
+        if not query:
+            return None
+        real = _resolve_active_host(host)
+        if real is None:
             return None
         resolver = getattr(real, "_resolve_model_config_by_query", None)
         if not callable(resolver):
@@ -911,9 +912,8 @@ def _model_complete(host: Any):
     """绑定当前会话的配置查询，补全协议和请求生命周期由模型服务管理。"""
     from ..dependencies import requests
 
-    real = _resolve_active_host(host)
-
     def resolve(model_query: str, session_id: str):
+        real = _resolve_active_host(host)
         if real is None:
             return {}, ""
         if model_query:

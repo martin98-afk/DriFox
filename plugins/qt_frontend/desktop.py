@@ -873,10 +873,18 @@ def main(*, runtime, instance="Drifox"):
         _smark("shell_visible_after_logging" if tm.isVisible() else "shell_prepared_after_logging", level="info")
         from .utils.preheat import open_session_store_async
 
+        store_ready = threading.Event()
+
+        def _database_ready():
+            if tm._opening_database:
+                _smark("session_store_ready", level="info")
+                tm.set_boot_status("正在准备会话…")
+                store_ready.set()
+
         def _open_database():
             tm._opening_database = True
             tm.set_boot_status("正在打开会话数据库…")
-            open_session_store_async(tm, lambda: _finish_startup(tm), _database_error)
+            open_session_store_async(tm, _database_ready, _database_error)
 
         def _database_error():
             from PyQt5.QtWidgets import QMessageBox
@@ -900,12 +908,7 @@ def main(*, runtime, instance="Drifox"):
 
         _open_database()
 
-    def _finish_startup(tm):
-        # 首窗和延迟任务都必须等数据库就绪。升级期间让 Qt 正常派发绘制与输入事件。
-        if not tm._opening_database:
-            return
-        _smark("session_store_ready", level="info")
-        tm.set_boot_status("正在准备会话…")
+        # 扫描与渲染准备可与存储并行。数据库重试只放行同一条启动序列。
         _smark("import_services", level="info")
         from .utils.preheat import warm_render_imports
 
@@ -915,10 +918,12 @@ def main(*, runtime, instance="Drifox"):
             worker.start()
         except RuntimeError:
             logger.debug("无法预热渲染模块，沿用同步导入", exc_info=True)
-        run_startup_steps(tm, _prepare_shell_modules(worker), lambda: _complete_shell(tm))
+        run_startup_steps(tm, _prepare_shell_modules(worker, store_ready), lambda: _complete_shell(tm))
 
-    def _prepare_shell_modules(worker):
-        yield from runtime.steps()
+    def _prepare_shell_modules(worker, store_ready):
+        yield from runtime.steps(store_ready.is_set)
+        while not store_ready.is_set():
+            yield 8
         _smark("app_services_start")
         # 慢磁盘下继续派发事件，不在 GUI 线程等待另一个线程的导入锁。
         while worker.is_alive():

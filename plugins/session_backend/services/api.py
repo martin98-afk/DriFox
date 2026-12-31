@@ -140,7 +140,6 @@ def _session_hooks():
         "get_session_storage",
         "reload_global_hooks",
         format_hook_output="_format_hook_output",
-        inject_hook_to_session="_inject_hook_to_session",
         put_hook_message="_put_hook_message",
     )
 

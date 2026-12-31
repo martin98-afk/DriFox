@@ -74,6 +74,12 @@ def _session_history(host: Any):
     def list_sessions(project: str = None, merge_team: bool = False) -> list:
         return list(_history().get_history_list(project, merge_team=merge_team) or [])
 
+    def sidebar():
+        history = _history()
+        if callable(getattr(type(history), "sidebar", None)):
+            return history.sidebar()
+        return list_sessions(None, True), list_projects()
+
     def list_archived() -> list:
         return list(_history().get_archived_sessions() or [])
 
@@ -136,6 +142,7 @@ def _session_history(host: Any):
 
     return {
         "list": list_sessions,
+        "sidebar": sidebar,
         "archived": list_archived,
         "archived_with_metadata": list_archived_with_metadata,
         "projects": list_projects,

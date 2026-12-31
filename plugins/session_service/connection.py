@@ -1,7 +1,6 @@
 """前端使用的会话视图。保留显示对象身份。只有显式命令能写入后端。"""
 
 from copy import deepcopy
-from os import getpid
 from types import SimpleNamespace
 from uuid import uuid4
 from weakref import WeakKeyDictionary, WeakValueDictionary
@@ -85,7 +84,6 @@ class SessionViews:
         stop = observe_members(
             notification(lambda payload: event_bus().publish("team.membership_changed", **payload)),
             notification(lambda payload: event_bus().publish("session:turn_ended", **payload)),
-            origin=getpid(),
         )
         self.watches.append(stop)
 
@@ -369,8 +367,6 @@ class SessionViews:
         if name == "trigger_session_start_hook" and result:
             self._mirror(token, result)
             return None
-        if name == "trigger_hook" and result:
-            return [SimpleNamespace(**entry) for entry in result]
         if name == "get_primary_agents":
             return [agent_policy.Agent.from_dict(item) for item in result]
         if name == "get_agent" and result:
@@ -420,7 +416,7 @@ class SessionViews:
                     if token in self.clients:
                         self._action(scope, **kwargs)
 
-                client = open_client(scope, notification(receive_action), notification(refresh), origin=getpid())
+                client = open_client(scope, notification(receive_action), notification(refresh))
             except BaseException:
                 if not self.clients:
                     self._unwatch()

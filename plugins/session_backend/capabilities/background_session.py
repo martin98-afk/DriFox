@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from uuid import uuid4
 
 from drifox_zero.capabilities.providers._subscriptions import listen
@@ -67,11 +68,49 @@ def _observe(ctx, service, sid, rid, callback):
     return close
 
 
+def _header(history, sid, owner):
+    from ..core.conversation.owned_session import may_open
+
+    if history is None:
+        raise RuntimeError("会话历史尚未就绪")
+    if history.is_archiving(sid):
+        return None
+    record = history.get_session_header(sid)
+    if not record or record.get("session_id") != sid or not may_open(record.get("metadata"), owner):
+        return None
+    return {"title": record.get("title") or record.get("name") or "", "project": record.get("project") or "默认项目"}
+
+
+def _final_text(messages, fingerprint):
+    """只读最终文本。旧会话允许没有阶段标识的普通助手消息。"""
+    for message in reversed(messages):
+        if message.get("role") != "assistant" or message.get("_output_phase", "final") != "final":
+            continue
+        if any(message.get(k) for k in ("tool_calls", "function_call", "_partial", "_hook_event", "error")):
+            continue
+        text = message.get("content")
+        if (
+            isinstance(text, str)
+            and text.strip()
+            and (not fingerprint or sha256(text.encode()).hexdigest() == fingerprint)
+        ):
+            return text
+    return ""
+
+
 def background_session(host, ctx):
     """返回按插件和路由限定的会话操作，在运行时主线程调用。"""
 
     def open_session(
-        route, session_id="", *, title="", project="默认项目", agent="build", model=None, defaults_only=False
+        route,
+        session_id="",
+        *,
+        title="",
+        project="默认项目",
+        agent="build",
+        model=None,
+        defaults_only=False,
+        inspect_ids=None,
     ):
         if not route or not ctx.plugin:
             raise ValueError("缺少会话归属")
@@ -79,16 +118,44 @@ def background_session(host, ctx):
         backend, catalog = _owner(host, ctx)
         from ..core.conversation.owned_session import default_model_info, open_owned
 
+        if inspect_ids is not None:
+            if session_id or defaults_only:
+                raise ValueError("查询会话列表时不能同时打开会话或查询默认值")
+            return {key: header for key in inspect_ids if (header := _header(backend.history_manager, key, owner))}
+
         if defaults_only:
             if session_id:
                 raise ValueError("查询默认值时不能指定会话")
             return default_model_info(catalog)
 
+        # 已归档的会话可能仍有缓存执行器，不能仅凭内存中的 owner 重新打开。
+        header = _header(backend.history_manager, session_id, owner) if session_id else None
+        if session_id and not header:
+            if backend.get_current_session(session_id) or backend.history_manager.get_session_header(session_id):
+                raise PermissionError("会话不属于当前通道或已归档")
+            raise KeyError(session_id)
         owned = open_owned(
             backend, owner, session_id, title=title, project=project, agent=agent, model=model, catalog=catalog
         )
         sid = owned.session.session_id
         service = backend.bind_service()
+
+        if header and not backend.session_removal_busy(sid):
+            owned.session.originating_project = header["project"]
+            if header["title"] and header["title"] != owned.session.name:
+                owned.session.set_topic_summary(header["title"])
+
+        def final_text(fingerprint=""):
+            # 从宿主历史重读，避免桌面已清空或改写时重放执行器缓存。
+            from ..core.conversation.owned_session import may_open
+
+            history = backend.history_manager
+            if history.is_archiving(sid):
+                return ""
+            record = history.get_session_by_session_id(sid, cache_messages=False)
+            if not record or record.get("session_id") != sid or not may_open(record.get("metadata"), owner):
+                return ""
+            return _final_text(record.get("messages") or (), fingerprint)
 
         def send(text, callback, *, content_builder=None, guidance="", excluded_tools=()):
             rid = uuid4().hex
@@ -104,6 +171,7 @@ def background_session(host, ctx):
 
         return {
             "info": owned.info,
+            "final_text": final_text,
             "configure": owned.configure,
             "send": send,
             "answer": owned.answer,

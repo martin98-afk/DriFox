@@ -390,7 +390,7 @@ def test_delayed_turn_cannot_reach_another_selection(monkeypatch, return_to_firs
     )
     views = connection.SessionViews()
     views.views["t"] = {}
-    wire = view.open_client("window", None, lambda delta: views._refresh("t", delta), origin=os.getpid())
+    wire = view.open_client("window", None, lambda delta: views._refresh("t", delta))
     views.clients["t"] = wire
     views._refresh("t", wire["snapshot"]())
     views.subscribe("t", "turn", {k: received.append for k in ("content_received", "stream_finished", "error")})

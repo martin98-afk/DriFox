@@ -1,64 +1,16 @@
-# -*- coding: utf-8 -*-
-"""
-系统工具插件 — 前台命令执行（bash）
+"""终端工具适配。安全策略、工作区、配额和浏览器重定向由宿主能力提供。"""
 
-从主程序 plugins/tool_backend/toolkit/terminal_tools.py 整体迁移（工具插件化）：
-- TerminalTools 类（命令执行）
-- 命令安全拦截（command_safety）、进程树（process_job）为主程序共享基础设施
-- 输出压缩走同目录 _shell_compressor.py
-- 单例模式保留（跨窗口共享），workdir 由 tool_ctx 注入
-
-依赖（主程序共享基础设施，保留在 plugins/tool_backend/toolkit/）：
-  plugins.tool_backend.toolkit.command_safety — 命令安全分类/执行
-  plugins.tool_backend.toolkit.process_job    — Windows Job Object 进程树
-"""
-
+from functools import partial
 import os
 import re
-import signal
-import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 from typing import Optional
 
+from drifox_coding import bash
 from drifox_zero.sdk import ToolResult
-
-# ============================================================
-# bash 输出压缩模块（同目录 _shell_compressor.py，下划线前缀 → loader 跳过）
-# ============================================================
-_shell_compressor_module = None
-
-
-def _get_shell_compressor():
-    """加载 bash 输出压缩函数（进程级缓存一次；缺失回退原样输出）"""
-    global _shell_compressor_module
-    if _shell_compressor_module is not None:
-        return _shell_compressor_module
-    import importlib.util
-
-    plugin_path = Path(__file__).resolve().parent / "_shell_compressor.py"
-    if not plugin_path.exists():
-        import loguru
-
-        loguru.logger.warning(f"[TerminalTools] 压缩模块缺失: {plugin_path}")
-        return lambda command, output: output
-    spec = importlib.util.spec_from_file_location("_plugin_shell_compressor", plugin_path)
-    if spec is None or spec.loader is None:
-        return lambda command, output: output
-    mod = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(mod)
-        _shell_compressor_module = lambda command, output: mod.compress(command, output, include_stats=False)
-        return _shell_compressor_module
-    except Exception as e:
-        import loguru
-
-        loguru.logger.warning(f"[TerminalTools] 压缩模块加载失败: {e}")
-        return lambda command, output: output
-
 
 # ============================================================
 # 共享 description 参数约定（同目录 _tool_desc.py，下划线前缀 → loader 跳过）
@@ -467,75 +419,15 @@ class TerminalTools:
             if cancelled and cancelled():
                 return ToolResult(False, error="脚本已取消")
             job = create_quota_job()
-            # 隔离脚本命令进程组，超时后同时回收占用管道的子命令。
-            own_group = structured and sys.platform != "win32"
-
-            if use_shell:
-                # Path B: 需要 shell 特性（管道、重定向等）
-                cmd = prepare_windows_encoding(command, self.workdir)
-                process = run_with_shell(
-                    cmd,
-                    start_new_session=own_group,
-                    job=job,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    cwd=str(self.workdir),
+            launch = run_with_shell if use_shell else run_safe
+            cmd = prepare_windows_encoding(command, self.workdir) if use_shell else command
+            try:
+                code, stdout_bytes, stderr_bytes = bash.run(
+                    cmd, self.workdir, spawn=partial(launch, job=job), timeout=timeout,
+                    deadline=deadline, cancelled=cancelled, job=job,
                 )
-            else:
-                # Path A: 安全路径 — 无 shell 注入风险
-                process = run_safe(
-                    command,
-                    start_new_session=own_group,
-                    job=job,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    cwd=str(self.workdir),
-                )
-
-            start_time = time.monotonic()
-
-            # 使用子线程执行 communicate，避免阻塞主线程
-            stdout_bytes = b""
-            stderr_bytes = b""
-            comm_error = ""
-
-            def communicate_in_thread():
-                """在子线程中执行 communicate，同时读取 stdout 和 stderr"""
-                nonlocal stdout_bytes, stderr_bytes, comm_error
-                try:
-                    stdout_bytes, stderr_bytes = process.communicate()
-                except Exception as e:
-                    comm_error = str(e)
-
-            comm_thread = threading.Thread(target=communicate_in_thread, daemon=True)
-            comm_thread.start()
-
-            stop_at = start_time + timeout
-            if deadline is not None:
-                stop_at = min(stop_at, deadline)
-            while comm_thread.is_alive():
-                left = stop_at - time.monotonic()
-                aborted = cancelled and cancelled()
-                if left > 0 and not aborted:
-                    comm_thread.join(timeout=min(left, 0.1) if cancelled else left)
-                    continue
-                try:
-                    if own_group:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    elif not (job and job.kill()):
-                        process.kill()
-                except OSError:
-                    if process.poll() is None:
-                        process.kill()
-                comm_thread.join(timeout=0.5)
-                elapsed = time.monotonic() - start_time
-                if aborted:
-                    return ToolResult(False, error="脚本已取消")
-                return ToolResult(False, error=f"Command timeout after {elapsed:.1f}s (killed)")
-
-            # 检查是否有错误
-            if comm_error:
-                return ToolResult(False, error=f"Execution error: {comm_error}")
+            except (InterruptedError, TimeoutError) as error:
+                return ToolResult(False, error=str(error))
 
             # 智能解码（自动选择 UTF-8 或 GBK）
             stdout = smart_decode(stdout_bytes, command).rstrip("\r\n")
@@ -543,28 +435,19 @@ class TerminalTools:
 
             combined = "\n".join(filter(None, [stdout, stderr]))
 
-            evidence: dict[str, int | str] = {"exit_code": process.returncode}
-            if verify_tests:
-                # 仅在本次执行内读取压缩前的摘要，避免管道或 || true 掩盖失败。
-                tail = combined[-8192:]
-                evidence["test_summary"] = _test_summary(tail)
-                if evidence["test_summary"] == "passed":
-                    evidence["pytest_clean_passes"] = _pytest_clean_passes(tail)
-
+            evidence = bash.evidence(code, combined, verify_tests)
             # 检查进程退出码
-            if process.returncode != 0:
+            if code != 0:
                 detail = combined if combined else "(no output)"
                 if sys.platform == "win32" and _CMD_MISSING_UNIX_TOOL.search(stderr):
                     detail += f"\n{_WINDOWS_TOOL_GUIDANCE}"
                 return ToolResult(
                     False,
                     content=combined if structured else None,
-                    error=f"Command exited with code {process.returncode}:\n{detail}",
+                    error=f"Command exited with code {code}:\n{detail}",
                     data=evidence,
                 )
 
-            # Shell 输出压缩（减少 token 消耗）— 压缩模块随工具插件走
-            # （plugins/system/tools/_shell_compressor.py，bash 工具实现的一部分）
             # Git porcelain 的首列空格表示暂存区状态，保留机器可读格式。
             short_status = re.match(r"^\s*git(?:\.exe)?\s+status\b", command, re.I) and re.search(
                 r"(?:--short|--porcelain|-s)\b", command
@@ -575,7 +458,9 @@ class TerminalTools:
                 # 与 _shell_compressor.compress 的短输出分支一致，避免首次执行加载全部规则。
                 compressed = combined.strip()
             else:
-                compressed = _get_shell_compressor()(command, combined)
+                from drifox_coding.compression import compress
+
+                compressed = compress(command, combined, include_stats=False)
             content = "Exit code: 0" + (f"\n{compressed}" if compressed else "")
             return ToolResult(True, content=content, data=evidence)
 
@@ -601,9 +486,6 @@ class _OwnerShim:
 def _get_terminal(workdir):
     """每次调用绑定自己的工作区；后台任务列表仍由管理器共享。"""
     return TerminalTools(_OwnerShim(workdir))
-
-
-from fox_runtime.coding.receipts import _pytest_clean_passes, _test_summary
 
 
 def _bash_impl(tool_ctx, **kwargs):

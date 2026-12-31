@@ -9,9 +9,9 @@ def get_session_storage():
     探测：registry 空则幂等触发系统插件扫描再取，确保真实环境拿到 sqlite
     引擎而非 noop（noop 不持久化，会伤用户数据）。
     """
-    from ..connection import remote, engine
+    from ..connection import uses_gateway, engine
 
-    if remote():
+    if uses_gateway():
         return engine
     from ..registries.storage_registry import StorageRegistry
 

@@ -24,6 +24,22 @@
     "service.fox-runtime:subscribe",
     "runtime.register"
   ],
+  "service_placement": {
+    "location": "worker",
+    "exports": {
+      "service.fox-runtime:describe": null,
+      "service.fox-runtime:receipts": null,
+      "service.fox-runtime:totals": null,
+      "service.fox-runtime:summary": null,
+      "service.fox-runtime:lineage": null,
+      "service.fox-runtime:context": null,
+      "service.fox-runtime:permissions": null,
+      "service.fox-runtime:evidence": null,
+      "service.fox-runtime:strategy": null,
+      "service.fox-runtime:hooks": null,
+      "service.fox-runtime:subscribe": null
+    }
+  },
   "type": "system",
   "api_version": 2,
   "components": {

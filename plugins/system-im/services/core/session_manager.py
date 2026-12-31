@@ -17,6 +17,8 @@ from loguru import logger
 
 from drifox_zero.sdk import MessageEvent, get_gateway_data_dir
 
+from . import receipts
+
 
 @dataclass
 class GatewaySession:
@@ -140,6 +142,7 @@ class GatewaySessionManager:
             self._db.execute("PRAGMA synchronous = FULL")
             self._db.execute("PRAGMA foreign_keys = ON")
             self._load(root / "sessions.json")
+            self.receipts = receipts.Receipts(self._locked_transaction)
         except Exception:
             self.close()
             raise
@@ -151,6 +154,7 @@ class GatewaySessionManager:
     def _load(self, legacy: Path) -> None:
         with self._transaction() as db:
             _initialize(db, legacy)
+            receipts.initialize(db)
             db.row_factory = sqlite3.Row
             for row in db.execute("SELECT * FROM routes"):
                 route = GatewaySession(
@@ -181,6 +185,31 @@ class GatewaySessionManager:
             logger.error("[GatewaySession] 路由索引读写失败: {}", exc)
             raise RouteStorageError("网关会话索引读写失败，请检查存储后重试") from exc
 
+    @contextmanager
+    def _locked_transaction(self):
+        with self._lock, self._transaction() as db:
+            yield db
+
+    def reconcile(self, route, headers):
+        """归档时解除当前选择，保留历史位置，恢复后能按原编号切回。"""
+        with self._lock:
+            saved = route.metadata.get("sessions", {})
+            sid = route.metadata.get("chat_session_id")
+            changes = {s: h["project"] for s, h in headers.items() if s in saved and saved[s] != h["project"]}
+            missing = sid and sid not in headers
+            if not missing and not changes:
+                return
+            with self._transaction() as db:
+                db.executemany(
+                    "UPDATE bindings SET project=? WHERE route_id=? AND sid=?",
+                    [(p, route.session_id, s) for s, p in changes.items()],
+                )
+                if missing:
+                    db.execute("UPDATE routes SET current_sid='' WHERE route_id=?", (route.session_id,))
+            route.metadata = {**route.metadata, "sessions": {**saved, **changes}}
+            if missing:
+                route.metadata.pop("chat_session_id", None)
+
     def bind(self, route: GatewaySession, session_id: str, project: str) -> None:
         with self._lock:
             if self._sessions.get(route.session_id) is not route or not session_id:
@@ -197,6 +226,15 @@ class GatewaySessionManager:
             route.metadata = {"sessions": saved, "chat_session_id": session_id}
 
     def get_or_create_session(self, event: MessageEvent) -> GatewaySession:
+        route = self._receive(event, None)
+        assert route is not None
+        return route
+
+    def accept(self, event: MessageEvent):
+        receipt = receipts.Receipt(self.receipts)
+        return self._receive(event, receipt), receipt
+
+    def _receive(self, event: MessageEvent, receipt) -> GatewaySession | None:
         platform = getattr(event.platform, "value", event.platform)
         chat_type = event.chat_type or "dm"
         key = _index_key(platform, chat_type, event.user_id, event.chat_id)
@@ -209,6 +247,8 @@ class GatewaySessionManager:
                 chat_id = event.chat_id or route.chat_id
                 name = (event.user_name or route.user_name) if chat_type == "dm" else route.user_name
                 with self._transaction() as db:
+                    if receipt and not self.receipts.accept(db, route_id, event, receipt.key):
+                        return None
                     updated = db.execute(
                         """UPDATE routes SET last_active=?, message_count=message_count+1, chat_id=?, user_name=?
                            WHERE route_id=?""",
@@ -235,6 +275,8 @@ class GatewaySessionManager:
             )
             with self._transaction() as db:
                 _insert(db, route)
+                if receipt:
+                    self.receipts.accept(db, route.session_id, event, receipt.key)
             self._sessions[route.session_id] = route
             self._session_index[key] = route.session_id
             if self._on_create_session:
