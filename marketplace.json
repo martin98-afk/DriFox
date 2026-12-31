@@ -1004,7 +1004,8 @@
             "components": {
                 "commands": false,
                 "ui": true,
-                "mcp": true
+                "mcp": true,
+                "services": true
             },
             "display_name": {
                 "zh": "内置浏览器"
