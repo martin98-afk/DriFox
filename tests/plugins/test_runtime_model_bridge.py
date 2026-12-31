@@ -12,6 +12,20 @@ from tests.core.test_model_request_control import config, protocols as protocols
 from tests.runtime_probe import drive, model_probe
 
 
+@pytest.mark.parametrize("kept", [0, 1])
+def test_runtime_cannot_silently_drop_current_attachments(kept):
+    from tests.runtime_probe import runtime_port
+
+    refs = [{"type": "image_ref", "image_ref": {"file": f"{i}.png"}} for i in range(2)]
+    history = [{"role": "user", "content": refs}, {"role": "assistant", "content": "ok"}]
+    original = [*history, {"role": "user", "content": [{"type": "text", "text": "看看"}, *refs]}]
+    port = runtime_port(original, [], {})
+    current = {"role": "user", "content": refs[:kept] if kept else "看看"}
+    with pytest.raises(RuntimeError, match=f"{kept}/2 张图片"):
+        port._complete([*history, current, {"role": "user", "content": "hook"}], [])
+    assert port._client is None
+
+
 def test_model_descriptor_excludes_provider_configuration():
     from plugins.model_backend.inference.session import model_info
 

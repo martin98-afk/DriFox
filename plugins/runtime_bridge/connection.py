@@ -65,6 +65,23 @@ class _PreviewText:
             return self._blocks[0] if self._blocks else ""
 
 
+def _turn_image_count(messages):
+    """只比较本轮用户图片数量。运行时可改变块格式或追加 Hook 消息。"""
+    count = 0
+    for message in reversed(messages):
+        if message.get("role") == "assistant":
+            break
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            count += sum(
+                isinstance(block, dict) and block.get("type") in ("image_ref", "image_url", "image", "input_image")
+                for block in content
+            )
+    return count
+
+
 class RuntimeConnection(ExternalCalls, RuntimeRounds):
     """本轮信号与审批实现随新连接绑定，执行线程由运行时提供。"""
 
@@ -371,6 +388,14 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
     def _complete(self, messages, tools):
         if self._cancelled():
             raise InterruptedError("会话已结束")
+        # 在模型投影和图片预算生效之前检查运行时交接，避免丢图后静默发送纯文本。
+        if self._loop_round_count == 0 and (expected := _turn_image_count(self._messages)):
+            received = _turn_image_count(messages)
+            if received < expected:
+                raise RuntimeError(
+                    f"运行时 {self.agent_runtime.id} 仅传回 {received}/{expected} 张图片，已停止发送。"
+                    "请更新或切换智能体运行时后重试。"
+                )
         if self._client is None:
             from .dependencies import inference
 

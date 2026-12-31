@@ -145,7 +145,7 @@ class ResponsesSocket:
         self.close()
         self.retry_after = time.monotonic() + 120
 
-    def open_stream(self, url, headers, body, control: RequestControl, observe, image_mode=None):
+    def open_stream(self, url, headers, body, control: RequestControl, observe):
         start = time.monotonic()
         if not self._open(url, headers, control):
             return None
@@ -169,9 +169,6 @@ class ResponsesSocket:
                 reason = "unchanged"
         for _ in range(2):
             payload = dict(body, type="response.create")
-            if image_mode:
-                # 使用服务端刚才实际选择的值，不应让 auto → 等效显式值触发全量重传。
-                payload["image"] = {"context_compression": image_mode}
             if reason == "delta":
                 payload.update(previous_response_id=self.response_id, input=items[len(self.baseline) :])
             request = orjson.dumps(payload)
@@ -212,7 +209,7 @@ class ResponsesSocket:
                     status = first.get("status")
                     session = control.transport_session
                     if session and isinstance(error, dict):
-                        detail = f"模型响应失败: {error.get('message', '')} ({code})"
+                        detail = f"模型响应失败: {error.get('message', '')}" + (f" ({code})" if code else "")
                         if session.file_rejected(status, detail) or session.key_rejected(status, detail):
                             raise _OptionalFieldRejected(status, detail)
                     if code in ("websocket_connection_limit_reached", "websocket_unsupported"):

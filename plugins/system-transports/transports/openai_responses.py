@@ -319,8 +319,6 @@ class OpenAIResponsesTransport:
             kwargs["timeout"] = httpx.Timeout(limit, connect=min(60.0, limit))
             if request_observer is not None:
                 request_observer(kwargs)
-            if turn and turn.image_mode:
-                return client.responses.create(**kwargs, extra_body={"image": {"context_compression": turn.image_mode}})
             return client.responses.create(**kwargs)
 
         try:
@@ -582,8 +580,10 @@ class OpenAIResponsesTransport:
                 # 部分服务在最终 output 中不再重复工具条目。
                 for call_id in names_by_call:
                     yield from finish_call({"type": "function_call", "call_id": call_id})
-                if turn := getattr(current_request(), "transport_session", None):
-                    turn.observe_image_mode(_ev_get(_ev_get(resp, "image"), "context_compression"))
+                # 服务端的图片压缩状态只属于本次响应，回填到下次请求会触发 unsupported parameter。
+                mode = _ev_get(_ev_get(resp, "image"), "context_compression")
+                if mode in ("enabled", "disabled") and (control := current_request()):
+                    control.metrics["image_context_compression"] = mode
                 usage = _usage_dict(_ev_get(resp, "usage", None))
                 if usage:
                     yield StreamEvent(type="usage", usage=usage)
@@ -607,7 +607,7 @@ class OpenAIResponsesTransport:
                     message = _ev_get(err, "message", "") or str(err or "")
                     code = _ev_get(err, "code", "") or ""
                 raise StreamInterruptedError(
-                    f"模型响应失败: {message} ({code})",
+                    f"模型响应失败: {message}" + (f" ({code})" if code else ""),
                     retryable=_is_transient_stream_error(code, message),
                 )
 

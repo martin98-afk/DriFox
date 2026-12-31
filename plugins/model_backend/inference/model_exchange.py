@@ -3193,8 +3193,6 @@ class ModelExchange(session_events_api.TurnSignals):
                     metrics["cache_read_tokens"] = usage.get("cache_read")
                     if usage and (stats := self._last_request_cache_stats):
                         metrics["cache_read_tokens"] = stats.cache_read_tokens if stats.cache_reported else None
-                    if control.transport_session and control.transport_session.image_mode:
-                        metrics["image_context_compression"] = control.transport_session.image_mode
                     metrics["ttft_ms"] = getattr(self, "_last_ttft_ms", 0) or None
                     self._last_transport_metrics = metrics
                     logger.info("[ModelTransport] {}", metrics)

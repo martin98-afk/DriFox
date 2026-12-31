@@ -43,7 +43,6 @@ class TurnTransport:
         self.scope = None
         self.files = None
         self.negotiated = None
-        self.image_mode = None
         self.compression_disabled = False
         self.files_disabled = False
         self.cache_key = None
@@ -71,7 +70,6 @@ class TurnTransport:
             self.ws.retry_after = 0
             self.compression_disabled = self.files_disabled = False
             self.negotiated = None
-            self.image_mode = None
             self.scope = scope
         control.transport_session = self
         control.encoding = ""
@@ -130,15 +128,11 @@ class TurnTransport:
             return self.negotiated[1]
         return ""
 
-    def observe_image_mode(self, mode):
-        if self.scope and self.scope[0] in (_CODEX, _OPENAI) and mode in ("enabled", "disabled"):
-            self.image_mode = mode
-
     def responses(self, kwargs, control, observe):
         if not self.ws_url:
             return None
         body = {k: v for k, v in kwargs.items() if k not in ("extra_headers", "timeout", "stream", "background")}
-        return self.ws.open_stream(self.ws_url, self.headers, body, control, observe, self.image_mode)
+        return self.ws.open_stream(self.ws_url, self.headers, body, control, observe)
 
     def prepare_images(self, messages, control):
         if not self.files or self.files_disabled:
