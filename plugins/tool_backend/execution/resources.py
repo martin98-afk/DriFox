@@ -174,6 +174,19 @@ class ToolResources:
 
         return check_team_member(session_id or self._backend)
 
+    def native_edit_history(self, session_id, call_id, tool_name, target):
+        """固定已授权的调用和路径，避免并发编辑借用窗口当前会话。"""
+        self._init_file_recorder()
+        recorder = self._file_recorder
+        target = target.resolve()
+
+        def history(path, before, after):
+            if path != target or not self.is_valid():
+                raise PermissionError("编辑目标或工具环境已变化")
+            return recorder.edit_transaction(session_id, call_id, tool_name, target, before, after)
+
+        return history
+
     def versioned_edit(self, path, before, after):
         """file.history 仅对当前写工具调用开放。会话、调用和工具身份由宿主提供。"""
         from .execution_context import get_active_tool_context

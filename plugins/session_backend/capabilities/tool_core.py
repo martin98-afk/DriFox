@@ -340,36 +340,18 @@ def _session_control(host: Any):
 
 
 def _session_handoff(host: Any):
-    from ..core.conversation.action_queue import get_action_queue
-
     def submit(*, source_session_id: str, title: str, content: str, text: str) -> bool:
         sid = _active_tool_session_id(host)
         if not sid or sid != source_session_id or not content.strip() or not text.strip():
             return False
         backend = _backend(host)
-        wid = str(getattr(backend, "_window_id", "") or "")
-        if backend is None:
+        wid = str(getattr(backend, "_window_id", "") or "").strip()
+        if not wid:
             return False
         rid = backend.session_snapshot(sid).get("request_id")
         if not rid:
             return False
-        queue = get_action_queue()
-        accepted = queue.enqueue(
-            wid,
-            "handoff",
-            {
-                "expected_session_id": sid,
-                "source_request_id": rid,
-                "title": title,
-                "content": content,
-                "text": text,
-            },
-        )
-        if accepted and backend.session_snapshot(sid).get("request_id") != rid:
-            # 在校验与入队之间用户已停止本轮，不能留下悬空交接。
-            queue.settle_handoff(wid, sid, rid, completed=False)
-            return False
-        return accepted
+        return backend._service_instance().stage_handoff(sid, rid, wid, title=title, content=content, text=text)
 
     return submit
 

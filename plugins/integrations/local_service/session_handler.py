@@ -56,13 +56,14 @@ class _APIStream:
             self._pieces.append(piece)
 
     def push(self, payload: Optional[Dict[str, Any]]) -> None:
+        # 持锁投递：保证 finish 的哨兵一定排在已投递事件之后。
         with self._lock:
             if self._closed:
                 return
-        try:
-            self.loop.call_soon_threadsafe(self.queue.put_nowait, payload)
-        except RuntimeError:
-            pass
+            try:
+                self.loop.call_soon_threadsafe(self.queue.put_nowait, payload)
+            except RuntimeError:
+                pass
 
     def finish(self) -> None:
         """结束事件流：丢弃后续事件并投递哨兵。"""
@@ -70,10 +71,10 @@ class _APIStream:
             if self._closed:
                 return
             self._closed = True
-        try:
-            self.loop.call_soon_threadsafe(self.queue.put_nowait, None)
-        except RuntimeError:
-            pass
+            try:
+                self.loop.call_soon_threadsafe(self.queue.put_nowait, None)
+            except RuntimeError:
+                pass
 
     close = finish
 
@@ -408,12 +409,9 @@ class APISessionHandler:
         hm = self.history_manager
         if not hm:
             return None
-        record = hm.get_session_by_session_id(session_id)
-        if record is None:
-            # 会话由 ChatBackend 直接落库时，内存轻量列表可能还没刷新。
-            self._reload_history()
-            record = hm.get_session_by_session_id(session_id)
-        return record
+        # 会话消息由 ChatBackend 直接落库，读前刷新轻量列表，避免用旧消息副本续聊。
+        self._reload_history()
+        return hm.get_session_by_session_id(session_id)
 
     @staticmethod
     def _build_chat_session(session_id: str, record: Dict[str, Any]):

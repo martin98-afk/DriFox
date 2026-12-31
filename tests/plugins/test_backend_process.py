@@ -71,6 +71,25 @@ try:
         assert hub.channel.metrics()["calls"] == before
         assert session.name == "编辑的标题"
         assert list(desktop.state(key, "session_ids")) == [item.session_id for item in desktop.state(key, "sessions")]
+    from importlib import import_module
+    from types import SimpleNamespace
+    Changes = import_module("plugins.system-file-changes.ui.snapshots").Changes
+    desktop.command(keys[1], "prepare_tools")
+    desktop.command(keys[1], "set_session_context", session.session_id)
+    changes = Changes(SimpleNamespace(_window_id="B"))
+    assert desktop.state(keys[1], "recorder_ready")
+    assert changes.available()
+    assert changes.directory(session.session_id) == str(Path.home())
+    import sqlite3
+    with sqlite3.connect(Path(os.environ["DRIFOX_DATA_DIR"]) / "sessions.db") as db:
+        db.execute(
+            "INSERT INTO file_operations(session_id,call_id,tool_name,file_path,backup_path) VALUES (?,?,?,?,?)",
+            (session.session_id, "edited", "edit", "file", "before.bak"),
+        )
+    assert changes.for_calls(session.session_id, ["missing"]) == []
+    assert [op["call_id"] for op in changes.for_calls(session.session_id, ["edited"])] == ["edited"]
+    assert changes.rollback([]).success_count == 0
+    assert not Changes(SimpleNamespace(_window_id="unknown")).available()
     first, second = keys
     assert desktop.state(first, "selected") != desktop.state(second, "selected")
     desktop.command(first, "detach")

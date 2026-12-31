@@ -14,7 +14,7 @@
   "components": {
     "services": true
   },
-  "capabilities": [],
+  "capabilities": ["service.tool_service:file_operations"],
   "system_services": {
     "process_pool": {
       "exports": {
@@ -22,6 +22,7 @@
           "runtime": [
             "service.tool_service:teams",
             "service.tool_service:report_member_activity",
+            "service.tool_service:file_operations",
             "service.tool_service:workspace"
           ]
         }

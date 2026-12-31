@@ -109,6 +109,9 @@ class WindowActionQueue:
         wid = str(window_id or "").strip()
         if not wid:
             return False
+        if action == "handoff" and (payload or {}).get("source_request_id"):
+            # 拒绝旧执行端发来的未结算动作，不能在 UI 猜测是否成功。
+            return False
         item = {"action": action, "payload": dict(payload or {})}
         sid = self._owner(item)
         with self._lock:
@@ -142,7 +145,7 @@ class WindowActionQueue:
         return True
 
     def take_pending(self, window_id: str) -> List[dict]:
-        """完整移交给远端界面，保留仍在等待本轮终态的动作。"""
+        """只移交已由会话服务确认的动作。"""
         with self._lock:
             return list(self._queues.pop(window_id, ()))
 
@@ -175,27 +178,6 @@ class WindowActionQueue:
                 owners.add("")
             self._discard(window_id, owners)
 
-    def settle_handoff(self, window_id: str, sid: str, request_id: str, *, completed: bool) -> None:
-        """只放行对应轮次成功结束的交接，失败或停止时销毁该动作的正文。"""
-        if not sid or not request_id:
-            return
-        with self._lock:
-            queue = self._queues.get(window_id)
-            if not queue:
-                return
-            for item in queue:
-                if item["action"] != "handoff" or self._owner(item) != sid:
-                    continue
-                if item["payload"].get("source_request_id") != request_id:
-                    continue
-                if completed:
-                    item["payload"].pop("source_request_id")
-                else:
-                    queue.remove(item)
-                    if not queue:
-                        self._queues.pop(window_id, None)
-                return
-
     def rebase_expected_session(self, window_id: str, old_session_id: str, new_session_id: str) -> int:
         """旧式 new + send 仅改写同批次中的第一条继续指令。"""
         if not (window_id and old_session_id and new_session_id) or old_session_id == new_session_id:
@@ -222,7 +204,7 @@ class WindowActionQueue:
                 if not queue:
                     return done
                 item = next(
-                    (x for x in queue if self._owner(x) not in blocked and not x["payload"].get("source_request_id")),
+                    (x for x in queue if self._owner(x) not in blocked),
                     None,
                 )
                 if item is None:

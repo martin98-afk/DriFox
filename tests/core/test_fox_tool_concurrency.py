@@ -105,6 +105,37 @@ def test_native_read_write_and_external_overlap_with_denied_sibling(port, tmp_pa
     assert (tmp_path / "target").read_bytes() == b"written"
 
 
+def test_native_writes_record_card_history(port, tmp_path):
+    from plugins.foundation.utils.file_operation_recorder import FileOperationRecorder
+    from plugins.tool_backend.execution.file_changes import collect_operations_for_round, compute_file_changes
+    from tests.core.test_tool_resources_plugin_dispatch import _FakeSessionStore
+
+    store = _FakeSessionStore()
+    recorder = FileOperationRecorder(session_store=store)
+    recorder._backup_base_dir = tmp_path / "backups" / "edits"
+    port.tool_resources._file_recorder = recorder
+    port.session_id = "card-session"
+    (tmp_path / "note").write_bytes(b"old\n")
+    rows = dispatch(
+        port,
+        ("edit", dict(path="note", oldString="old", newString="first")),
+        ("edit", dict(path="note", oldString="absent", newString="bad")),
+        ("multi_edit", dict(path="note", edits=[dict(oldString="first", newString="last")])),
+        ("write", dict(path="new", content="created")),
+    )
+    assert [r["success"] for r in rows] == [True, False, True, True], rows
+    ops = collect_operations_for_round(recorder, "card-session", ["0", "1", "2", "3"])
+    assert [op["call_id"] for op in ops] == ["0", "2", "3"]
+    changes = compute_file_changes(ops)
+    assert [(Path(r["path"]).name, r["additions"], r["deletions"]) for r in changes] == [
+        ("note", 1, 1),
+        ("new", 1, 0),
+    ]
+    assert recorder.rollback_operations(ops, keep_backups=True).success_count == 2
+    assert (tmp_path / "note").read_bytes() == b"old\n"
+    assert not (tmp_path / "new").exists()
+
+
 def test_same_target_and_alias_keep_model_order(port, tmp_path):
     rows = dispatch(
         port,

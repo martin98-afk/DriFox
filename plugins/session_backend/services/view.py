@@ -5,6 +5,7 @@ from collections import deque
 from contextlib import ExitStack
 from copy import deepcopy
 from functools import partial
+from os import getpid
 from threading import RLock
 
 from ..core.conversation import action_queue
@@ -329,10 +330,16 @@ def open_client(scope, action, refresh):
     )
 
 
-def observe(callback):
-    bus = event_bus()
-    bus.subscribe("team.membership_changed", callback)
-    return MODEL_SETTINGS, lambda: bus.unsubscribe("team.membership_changed", callback)
+def observe(callback, ended=None, origin=None):
+    """每个前端进程只订阅一次。进程内连接已经共用总线，避免再次转发。"""
+    stack = ExitStack()
+    if origin != getpid():
+        bus = event_bus()
+        for name, listener in (("team.membership_changed", callback), ("session:turn_ended", ended)):
+            if listener is not None:
+                bus.subscribe(name, listener)
+                stack.callback(bus.unsubscribe, name, listener)
+    return MODEL_SETTINGS, stack.close
 
 
 MODEL_SETTINGS = (

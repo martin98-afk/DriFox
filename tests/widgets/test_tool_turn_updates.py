@@ -53,7 +53,6 @@ def test_timeline_resolves_hook_filter_once_per_refresh(monkeypatch):
 def test_changes_snapshot_when_dispatched(qtbot, monkeypatch):
     host = QWidget()
     qtbot.addWidget(host)
-    host.backend = SimpleNamespace(file_recorder=True)
     host._current_session_id_for_extras = lambda: "s"
     card = QWidget(host)
     card._tool_call_order = {"a": 0}
@@ -66,7 +65,7 @@ def test_changes_snapshot_when_dispatched(qtbot, monkeypatch):
         received.append((sid, ids))
         return []
 
-    monkeypatch.setattr(controller, "collect_operations_for_round", collect)
+    monkeypatch.setattr(controller.Changes, "for_calls", collect)
     ctl = controller.ChangesController()
 
     def post(**fields):
@@ -95,7 +94,6 @@ def test_changes_snapshot_when_dispatched(qtbot, monkeypatch):
 
 def test_queued_call_history_does_not_keep_card_alive(qapp):
     host = QWidget()
-    host.backend = SimpleNamespace(file_recorder=True)
     card = QWidget()
     card._tool_call_order = {"a": 0}
     weak = ref(card)

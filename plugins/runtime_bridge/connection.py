@@ -433,6 +433,13 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             if self._read_batch and call_id in self._read_batch.calls:
                 context["explicit_symbol_limit"] = self._read_batch.symbol_limit
             context.update(self._strategy_context(call_id, name, args))
+            # 原生工具不经过 bind_python，授权后为本次提交绑定相同的版本事务。
+            if self.session_id and name in ("write", "edit", "multi_edit"):
+                path = args.get("path") or args["file_path"]
+                target = self._cwd / Path(os.path.expandvars(path)).expanduser()
+                context["edit_history"] = self.tool_resources.native_edit_history(
+                    self.session_id, call_id, name, target
+                )
             return {"ok": True, "context": context}
         except Exception as exc:
             return {"ok": False, "content": str(exc)}

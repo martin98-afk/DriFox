@@ -52,6 +52,8 @@ class PendingRequest:
     enqueued_at: float = 0.0
     extra: dict = field(default_factory=dict)
     requires_runner: bool = False
+    # 交接正文仅属于本轮，不进入活动表、快照或前端队列。
+    handoff: tuple[str, dict] | None = field(default=None, repr=False)
 
 
 class ConversationService:
@@ -144,6 +146,8 @@ class ConversationService:
         deliveries: list[Delivery] = []
         with self._lock:
             run = self._running.pop(session_id, None)
+            if run is not None:
+                run.handoff = None
             self.activity_table.remove(session_id)
             self._clear_queue_locked(session_id)
             self._seq.pop(session_id, None)
@@ -281,6 +285,15 @@ class ConversationService:
         self._dispatch_all(dispatches)
         return rid
 
+    def stage_handoff(self, sid: str, request_id: str, window_id: str, *, title: str, content: str, text: str) -> bool:
+        """与停止、删除和终态结算共用一把锁。每轮最多接受一份交接。"""
+        with self._lock:
+            run = self._running.get(sid)
+            if not window_id or run is None or run.request_id != request_id or run.handoff is not None:
+                return False
+            run.handoff = (window_id, dict(expected_session_id=sid, title=title, content=content, text=text))
+            return True
+
     def _clear_queue_locked(self, session_id: str) -> list[PendingRequest]:
         dropped = self._queues.pop(session_id, ())
         rt = self._runtimes.get(session_id)
@@ -399,6 +412,7 @@ class ConversationService:
         ``run_finished`` / ``run_stopped`` 会结束该会话的 run 槽并触发下一轮调度。
         """
         payload = dict(payload or {})
+        handoff = None
         deliveries: list[Delivery] = []
         dispatches: list[tuple[str, PendingRequest]] = []
         with self._lock:
@@ -423,6 +437,11 @@ class ConversationService:
             runtime = self._runtimes.get(session_id)
             deliveries.append((sinks, event, runtime.version if runtime else None))
             if event_type in (ev.RUN_FINISHED, ev.RUN_STOPPED) and not is_dropped:
+                current = self._running.get(session_id)
+                if current is not None:
+                    if event_type == ev.RUN_FINISHED and payload.get("ok", True):
+                        handoff = current.handoff
+                    current.handoff = None
                 self._finish_run_locked(session_id)
                 dispatches, more = self._pump_locked()
                 deliveries.extend(more)
@@ -451,6 +470,13 @@ class ConversationService:
             except Exception as exc:  # noqa: BLE001 - 插件观察者不能改变回合收尾
                 logger.debug(f"[ConversationService] 发布 turn_ended 失败: {exc}")
         self._deliver_all(deliveries)
+        # 先交付终态，再发出就绪动作。观察者可以同步消费，不能在会话锁中调用。
+        if handoff:
+            from .action_queue import get_action_queue
+
+            window_id, body = handoff
+            if not get_action_queue().enqueue(window_id, "handoff", body):
+                logger.warning("[ConversationService] 目标窗口已有冲突动作，交接未执行")
         self._dispatch_all(dispatches)
         return event
 

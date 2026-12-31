@@ -378,6 +378,9 @@ class FileChangesPanel(QFrame):
         if rebound or len(rows) <= 3:
             self._stop_files()
         self.rows = rows
+        self.undo.setEnabled(any(row["operations"] for row in rows))
+        partial = any(row.get("inline_diff") for row in rows)
+        self.undo.setToolTip("仅有工具差异的文件没有快照，无法撤销" if partial else "撤销")
         self.summaryChanged.emit()
         self._render_rows()
 
@@ -400,6 +403,8 @@ class FileChangesPanel(QFrame):
             f'<span style="color: {self._added_color}">+{additions}</span>'
             f'&nbsp; <span style="color: {self._removed_color}">−{deletions}</span>'
         )
+        if any(row.get("inline_diff") for row in self.rows):
+            diff = "含按次累计 " + diff
         return {
             "html": f"{count} 个文件&nbsp;&nbsp; {diff}",
             "diff": diff,
@@ -555,22 +560,24 @@ class FileChangesPanel(QFrame):
 
     def _open_row_diff(self, change):
         """单行点击：只渲染该文件的回合净差异。"""
-        self._queue_diff(change["operations"], Path(change["path"]).name)
+        self._queue_diff([change], Path(change["path"]).name)
 
     def view_changes(self):
-        self._queue_diff(self._operations(), "差异审阅")
+        self._queue_diff(self.rows, "差异审阅")
 
-    def _queue_diff(self, operations, title):
+    def _queue_diff(self, rows, title):
         if not self._is_current():
             return
         if self._reports is None:
             from drifox_zero.sdk import DiffReportQueue
 
             self._reports = DiffReportQueue(self)
-        self._reports.request(self.host, self.session_id, operations, title=title)
+        operations = [op for row in rows for op in row["operations"]]
+        patches = tuple(row["inline_diff"] for row in rows if row.get("inline_diff"))
+        self._reports.request(self.host, self.session_id, operations, title=title, patches=patches)
 
     def undo_changes(self):
-        if not self._is_current():
+        if not self._is_current() or not self.undo.isEnabled():
             return
         from .undo import ChangesUndoReview
 

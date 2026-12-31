@@ -11,7 +11,22 @@ def register_system(services):
     from ..bindings import operation
 
     if services.surface == "runtime":
-        services.provide("file_changes", operation("tool.file_changes"))
+        from ..bindings import file_operations as records
+
+        local = operation("tool.file_changes")
+        scoped = ("available", "calls", "session", "rollback")
+
+        def file_operations(action, scope, *args):
+            if action not in scoped:
+                raise ValueError(f"未知文件记录操作 {action}")
+            return local(action, scope, *args)
+
+        def file_changes(action, *args, **kwargs):
+            # 窗口记录器在后台进程，快照比较和报告生成留在调用方的线程池。
+            return (records if action in scoped else local)(action, *args, **kwargs)
+
+        services.provide("file_operations", file_operations)
+        services.provide("file_changes", file_changes)
         services.provide("scoped", operation("tool.scoped"))
         services.provide("settings_action", operation("tool.settings_action"))
         services.provide("catalog", operation("tool.catalog"))

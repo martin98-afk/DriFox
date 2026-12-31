@@ -9,18 +9,29 @@ from PyQt5.QtCore import QObject, QThreadPool, Qt, pyqtSignal
 
 from drifox_zero.sdk import collect_tool_call_ids
 
-from .snapshots import Changes, compute_file_changes
+from .snapshots import Changes, append_message_diffs, compute_file_changes
 
 
 class _CallHistory:
     """每张卡按首次出现顺序合并流式登记、落库消息与结果事件。"""
 
-    __slots__ = ("ids", "_order", "_last", "_size")
+    __slots__ = ("ids", "diffs", "_order", "_last", "_size")
 
     def __init__(self):
         self.ids = {}
+        self.diffs = {}
         self._order = self._last = None
         self._size = 0
+
+    def remember_diff(self, key, result):
+        if not key or not result:
+            return
+        if isinstance(result, dict):
+            success, diff = result.get("success", True), result.get("diff")
+        else:
+            success, diff = getattr(result, "success", True), getattr(result, "diff", None)
+        if success and isinstance(diff, str) and diff.startswith("--- "):
+            self.diffs[key] = diff
 
     def merge_order(self, order):
         # MessageCard 只在流式登记时追加 id → 序号，清卡时整表清空。
@@ -68,7 +79,7 @@ class ChangesController(QObject):
             if not session:
                 return
             sid = str(session.session_id or "")
-        if not sid or not Changes(host).available():
+        if not sid:
             return
         # 卡片自身在流式期间按调用序记录过全量 tool_call_id（update_tool_streaming
         # 写入 _tool_call_order）。热重载补回时 _message_batch 里的当前回合 batch
@@ -85,6 +96,12 @@ class ChangesController(QObject):
         calls = self.calls.get(card)
         if calls is None:
             self.calls[card] = calls = _CallHistory()
+        if messages:
+            for msg in messages:
+                if isinstance(msg, dict) and msg.get("role") == "tool":
+                    calls.remember_diff(msg.get("tool_call_id"), msg)
+        elif "tool_call_id" in event:
+            calls.remember_diff(event["tool_call_id"], event.get("result"))
         calls.merge_order(order)
         for key in ids:
             calls.ids[key] = None
@@ -115,14 +132,19 @@ class ChangesController(QObject):
             host, card = host_ref(), card_ref()
             if card is None or sip.isdeleted(card) or not self._current(host, sid):
                 continue
-            ids = tuple(self.calls[card].ids)
+            calls = self.calls[card]
+            ids = tuple(calls.ids)
+            diffs = calls.diffs.copy()
             changes = Changes(host)
             self.busy = True
 
             def compute():
                 rows = None
                 try:
-                    rows = compute_file_changes(changes.for_calls(sid, ids))
+                    ops = changes.for_calls(sid, ids)
+                    rows = compute_file_changes(ops)
+                    if diffs:
+                        append_message_diffs(rows, ops, diffs)
                 except Exception:
                     logger.exception("读取卡片文件更改失败")
                 self.ready.emit((card_ref, host_ref, sid, history), rows)

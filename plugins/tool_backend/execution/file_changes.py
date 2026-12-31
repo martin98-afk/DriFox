@@ -24,6 +24,8 @@ def invoke(action, *args, **kwargs):
     recorder = getattr(executor, "file_recorder", None)
     if action == "available":
         return recorder is not None
+    if action == "calls" and recorder is None:
+        return []
     if recorder is None:
         raise LookupError("当前工作区没有文件操作记录")
     if action == "calls":
@@ -144,6 +146,10 @@ def compute_review_task(rows):
 
     for row in rows:
         file_key, ops = row["path"], row["operations"]
+        if patch := row.get("inline_diff"):
+            diff_text_parts.append(patch)
+            file_summaries.append(file_key)
+            continue
         try:
             old_content, new_content = _read_snapshots(ops)
         except (OSError, ValueError) as exc:

@@ -966,12 +966,10 @@ def test_handoff_action_from_background_session_keeps_current_view(flow, monkeyp
     try:
         assert queue.enqueue(wid, "handoff", {
             "expected_session_id": sid_a,
-            "source_request_id": "rid-a",
             "title": "交接延续",
             "content": "## 任务目标\n继续核对 HANDOFF-1",
             "text": "继续完成「会话A」会话的交接任务。",
         })
-        queue.settle_handoff(wid, sid_a, "rid-a", completed=True)
         mw._drain_action_queue()
         qtbot.wait(250)
 
@@ -1040,12 +1038,10 @@ def test_handoff_action_from_current_session_switches_to_new_session(flow, monke
     try:
         assert queue.enqueue(wid, "handoff", {
             "expected_session_id": sid_a,
-            "source_request_id": "rid-a",
             "title": "交接延续",
             "content": "## 任务目标\n前台交接",
             "text": "继续完成「会话A」会话的交接任务。",
         })
-        queue.settle_handoff(wid, sid_a, "rid-a", completed=True)
         mw._drain_action_queue()
         qtbot.wait(250)
 

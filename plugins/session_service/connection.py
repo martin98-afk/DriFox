@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from functools import partial
+from os import getpid
 from types import SimpleNamespace
 from drifox_zero.application import link, notification, submit
 
@@ -73,7 +74,9 @@ class SessionViews:
         self.active = {row.session_id: row for row in map(_row, _activity("list_active")())}
         config = settings()
         names, stop = observe_members(
-            notification(lambda payload: event_bus().publish("team.membership_changed", **payload))
+            notification(lambda payload: event_bus().publish("team.membership_changed", **payload)),
+            notification(lambda payload: event_bus().publish("session:turn_ended", **payload)),
+            origin=getpid(),
         )
         self.watches.append(stop)
         for key in names:

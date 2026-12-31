@@ -1503,9 +1503,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 信号 → 槽接线：观察者只在入队线程 emit，真正 drain 在主线程槽内做
         # （缺这条接线 = 信号空操作 = 空闲期入队仍无人消费，回到挂死现场）
         self._action_enqueued.connect(self._on_action_enqueued, Qt.ConnectionType.QueuedConnection)
-        from .dependencies import base_events, event_bus
-
-        event_bus().subscribe(base_events.EV_TURN_ENDED, self._settle_turn_actions)
 
         # 团队开窗实时处理器：worker 线程调用 submit_immediate → 这里只做
         # 弱引用判活 + 信号发射（自动排队主线程），窗口创建在槽内立即执行，
@@ -25534,17 +25531,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._rearm_team_watcher()
         if tm_win := TabManagerWindow.get_instance():
             tm_win._sync_team_tray()
-
-    def _settle_turn_actions(self, event: dict) -> None:
-        """服务确认本轮终态后处理交接。调用线程只更新带锁队列，不接触 Qt 控件。"""
-        from .dependencies import action_queue
-
-        action_queue.get_action_queue().settle_handoff(
-            self._window_id,
-            event.get("session_id", ""),
-            event.get("turn_id", ""),
-            completed=event.get("reason") == "completed",
-        )
 
     def _on_action_enqueued(self, wid: str):
         """入队信号已回到主线程。由统一执行入口按目标过滤忙碌会话。"""

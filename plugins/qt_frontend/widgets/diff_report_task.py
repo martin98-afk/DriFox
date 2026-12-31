@@ -51,13 +51,13 @@ class DiffReportQueue(QObject):
     def clear(self):
         self._pending.clear()
 
-    def request(self, owner, session_id, operations, *, title="差异审阅", working_tree=False):
+    def request(self, owner, session_id, operations, *, title="差异审阅", working_tree=False, patches=()):
         from ..utils.theme_manager import is_light_theme
         from .ui_helpers import generate_multi_file_diff_html
 
         # 只把路径快照传给后台，不能在工作线程读取会话、主题或活动标签。
         paths = tuple((op.get("file_path"), op.get("backup_path")) for op in operations)
-        key = (owner, session_id, title, working_tree, paths)
+        key = (owner, session_id, title, working_tree, (paths, patches))
         if self._pending and next(iter(self._pending))[:2] != (owner, session_id):
             self.clear()
         if key in self._pending:
@@ -68,6 +68,7 @@ class DiffReportQueue(QObject):
             working_tree=working_tree,
             fallback_to_disk=not working_tree,
             light=is_light_theme(),
+            patches=patches,
         )
         task = self._pending[key] = DiffReportTask(build, self._done)
         if len(self._pending) == 1:

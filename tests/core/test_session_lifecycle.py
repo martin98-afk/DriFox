@@ -150,18 +150,28 @@ def test_backend_submission_requires_live_runner():
     assert row and row.state.value == "error"
 
 
-def test_handoff_waits_for_matching_success_and_drops_cancelled_content():
-    from plugins.session_backend.core.conversation.action_queue import WindowActionQueue
+def test_handoff_waits_for_matching_success_and_drops_cancelled_content(monkeypatch):
+    from plugins.session_backend.core.conversation import action_queue
+    from plugins.session_backend.core.conversation.service import ConversationService, ev
 
-    q = WindowActionQueue()
-    for sid in ("a", "b"):
-        q.enqueue("w", "handoff", {"expected_session_id": sid, "source_request_id": "id", "content": sid})
-    assert all("content" not in item["payload"] for item in q.peek("w"))
-    q.settle_handoff("w", "a", "old", completed=True)
+    q = action_queue.WindowActionQueue()
+    monkeypatch.setattr(action_queue, "_QUEUE", q)
+    service = ConversationService()
+    for sid in ("a", "b", "c"):
+        rid = service.send(sid, "start")
+        args = dict(title="test", content=sid, text="continue")
+        assert not service.stage_handoff(sid, "old", "w", **args)
+        assert service.stage_handoff(sid, rid, "w", **args)
+        assert not service.stage_handoff(sid, rid, "w", **args)
+        service.publish(sid, ev.RUN_FINISHED, {"request_id": "old"})
+        assert not q.peek("w")
+        if sid == "a":
+            service.stop(sid)
+        elif sid == "b":
+            service.forget_session(sid)
+        service.publish(sid, ev.RUN_FINISHED, {"request_id": rid})
+    assert q.peek("w") == [{"action": "handoff", "payload": {"expected_session_id": "c"}}]
     delivered = []
-    assert not q.drain("w", {"handoff": delivered.append})
-    q.settle_handoff("w", "a", "id", completed=False)
-    q.settle_handoff("w", "b", "id", completed=True)
     assert q.drain("w", {"handoff": delivered.append}) == 1
-    assert delivered == [{"expected_session_id": "b", "content": "b"}]
+    assert delivered == [dict(expected_session_id="c", title="test", content="c", text="continue")]
     assert not q.peek("w")
