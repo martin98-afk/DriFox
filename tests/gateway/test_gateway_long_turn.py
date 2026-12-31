@@ -116,6 +116,28 @@ def _run(data):
 
         assert dispatch.wait_for(lambda: roles()[-2:] == ["assistant", "tool"], 5000)
         assert dispatch.wait_for(lambda: any("1 次工具调用" in item for item in sent), 3000)
+        # 独立窗口通过实际进程协议打开同一会话，不可替换执行器或吞掉后续消息。
+        from plugins.qt_frontend.dependencies import backend_connect
+
+        desktop = backend_connect()
+        key = desktop.command("", "attach", scope_id="desktop-view")
+        desktop.command(key, "initialize", workdir=str(data))
+        events = []
+        desktop.subscribe(key, "ui_session_event", lambda target, event: events.append((target, event)))
+        restored = desktop.command(key, "restore_history", sid)
+        assert desktop.command(key, "select", sid, restored)
+        assert desktop.state(key, "runner", sid)["busy"]
+        assert desktop.state(key, "worker", sid)["messages"][-1]["role"] == "tool"
+        # 窗口关闭路径会调用 cancel_streaming。只能取消自己的任务，不能提前清掉后台槽位。
+        desktop.command(key, "cancel_streaming")
+        assert desktop.state(key, "session_snapshot", sid)["running"]
+        desktop.command(key, "detach")
+        key = desktop.command("", "attach", scope_id="desktop-reopened")
+        desktop.command(key, "initialize", workdir=str(data))
+        desktop.subscribe(key, "ui_session_event", lambda target, event: events.append((target, event)))
+        restored = desktop.command(key, "restore_history", sid)
+        assert desktop.command(key, "select", sid, restored)
+        assert desktop.state(key, "session_snapshot", sid)["running"]
         (data / "resume").touch()
         assert dispatch.wait_for(sending.is_set, 5000)
         assert not resumed
@@ -126,6 +148,15 @@ def _run(data):
         assert sent.count("IM-OK") == 1 and resumed == [sent]
         assert dispatch.wait_for(lambda: roles()[-3:] == ["assistant", "tool", "assistant"], 5000)
         assert roles().count("tool") == 1
+        assert dispatch.wait_for(lambda: any(e["type"] == "run_finished" for _, e in events), 3000)
+        assert all(target == sid and e.get("background_view") for target, e in events)
+        assert "".join(e["text"] for _, e in events if e["type"] == "stream_chunk") == "IM-OK"
+        assert restored.messages[-1]["content"] == "IM-OK"
+        desktop.command(key, "create_session", trigger_hook=False)
+        reopened = desktop.command(key, "restore_history", sid)
+        assert reopened.messages[-1]["content"] == "IM-OK"
+        assert sum(m["role"] == "tool" for m in reopened.messages) == 1
+        desktop.command(key, "detach")
     finally:
         acknowledge.set()
         (data / "resume").touch()

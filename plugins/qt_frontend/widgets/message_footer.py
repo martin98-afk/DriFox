@@ -322,7 +322,7 @@ class FooterActions(QWidget):
             return
         if self._animation is None:
             self._animation = QVariantAnimation(self)
-            self._animation.valueChanged.connect(self._frame)
+            self._animation.valueChanged.connect(self._on_progress)
         anim = self._animation
         # 同一动画在波形与按钮间复用。屏蔽旧时间点按新时长产生的中间值，
         # 收尾时保留最终波形相位，从透明按钮开始，只刷新一次。
@@ -331,10 +331,17 @@ class FooterActions(QWidget):
             anim.setLoopCount(-1 if self.streaming else 1)
             anim.setDuration(2100 if self.streaming else 180)
             anim.setEasingCurve(QEasingCurve.Linear if self.streaming else QEasingCurve.InOutSine)
-            anim.setStartValue(0.0)
-            anim.setEndValue(1.0)
+            # 用整数插值让 Qt 合并同一帧的通知。波形周期 2.1 秒，20 帧/秒，
+            # 不随屏幕刷新率反复重绘透明父层。收尾的短渐变仍逐帧绘制。
+            anim.setStartValue(0 if self.streaming else 0.0)
+            anim.setEndValue(self._WAVE_FRAMES if self.streaming else 1.0)
         self.action_opacity = 0.0
         anim.start()
+
+    _WAVE_FRAMES = 42
+
+    def _on_progress(self, value):
+        self._frame(value / self._WAVE_FRAMES if self.streaming else value)
 
     def _frame(self, value):
         # 流式生成时波形会无限循环，运行中切换减少动效也应立即静止。

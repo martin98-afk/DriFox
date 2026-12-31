@@ -23,7 +23,9 @@ def current_round(worker, session=None) -> list:
                 t = str(b.get("text", "") or "")
                 if t:
                     text_parts.append(t)
-    text = "".join(text_parts)
+    # 运行时桥把尚未进入完整 assistant 消息的增量保存在 _partial。
+    partial_text = getattr(worker, "_partial", "")
+    text = "".join(text_parts) or (partial_text if isinstance(partial_text, str) else "")
     reasoning = ""
     get_rc = getattr(worker, "_get_reasoning_content", None)
     if callable(get_rc):

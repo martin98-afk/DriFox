@@ -2610,7 +2610,12 @@ class ChatBackend:
         sid = explicit_sid or self._service_session_id()
         if not sid:
             return
-        if name == "content_received":
+        if name == "user_added":
+            # 另一窗口可能已打开后台历史。提问实际写入后再通知，不能用启动时的旧快照建卡。
+            runner = self.session_runner(sid)
+            if runner is not None and (getattr(runner.session, "metadata", None) or {}).get("background_owner"):
+                svc.publish(sid, ev.MESSAGES_UPDATED, {"user_added": True})
+        elif name == "content_received":
             svc.publish(sid, ev.STREAM_CHUNK, {"text": args[0] if args else ""})
         elif name == "reasoning_content_received":
             svc.publish(sid, ev.REASONING, {"text": args[0] if args else ""})
@@ -2967,6 +2972,9 @@ class ChatBackend:
         sid = self._ui_session_id
         runner = self._session_runners.get(sid) if sid else None
         engine = (getattr(runner, "engine", None) if runner is not None else None) or self._chat_engine
+        # 窗口关闭也会调用这里。旁听窗口不能替后台发布停止，否则订阅先结束、实际任务仍在跑。
+        if sid and not self.owns_session(sid):
+            return
         if engine:
             engine.cancel_streaming()
         if sid:
@@ -3049,7 +3057,7 @@ class ChatBackend:
         # 1b. 清理会话级 runner（P2b）：forget 停 run/移出活动表，释放钩子清理引擎
         for sid in list(self._session_runners):
             try:
-                if self._service is not None:
+                if self._service is not None and self.owns_session(sid):
                     self._service.forget_session(sid)
             except Exception as e:
                 logger.warning(f"[ChatBackend] cleanup session runner {str(sid)[:8]}: {e}")

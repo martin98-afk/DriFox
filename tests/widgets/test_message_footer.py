@@ -354,3 +354,21 @@ def test_user_actions_reachable_without_hover(qtbot, qapp, registry, monkeypatch
         qapp.processEvents()
         assert end.hasFocus() and card._user_action_btns.isHidden()
         start.setFocus()
+
+
+def test_streaming_wave_limits_repaints_without_slowing_down(qtbot, registry, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    actions = _card(qtbot)._assistant_action_btns
+    actions.set_streaming(True)
+    anim = actions._animation
+    anim.pause()
+    updates = []
+    monkeypatch.setattr(actions, "update", lambda *rect: updates.append(rect))
+    # 模拟高刷新率屏幕。周期和相位保持一致，只有波形实际变化时才触发重画。
+    for ms in range(0, 1051, 7):
+        anim.setCurrentTime(ms)
+    assert 10 <= len(updates) <= 27
+    assert actions._phase == pytest.approx(0.5, abs=0.02)
+    assert all(rect[2:] == (53, 23) for rect in updates)
+    anim.setCurrentTime(2100)
+    assert actions._phase == pytest.approx(0.0)

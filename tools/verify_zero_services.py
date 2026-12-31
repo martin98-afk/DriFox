@@ -99,19 +99,19 @@ def drive_services(root, chat, registry, report):
         results[key] = value
         return value
 
-    from plugins.tool_backend.execution.workspace import executor_for
+    # 桌面和工具执行器分属不同进程。使用当前桌面的诊断能力查询本进程的热重载状态。
+    from plugins.tool_backend.loaders.plugin_tool_loader import _load_module, _PluginRegistryProxy
     from plugins.tool_backend.toolkit.registry import ToolRegistry
 
-    executor = executor_for(chat.backend.tool_resources.scope_id)
-    assert executor is not None
-    entry = ToolRegistry.get_instance().get("plugin_inspect")
-    assert entry is not None and entry.source == "plugin:system-diagnostics"
+    tools = ToolRegistry()
+    module = _load_module("system-diagnostics", root / "plugins/system-diagnostics/tools/plugin_inspect.py", "system")
+    assert module is not None
+    module.register(_PluginRegistryProxy(tools, "system-diagnostics", root / "plugins"))
+    entry = tools.get("plugin_inspect")
+    assert entry is not None and entry.source == "plugin:system-diagnostics" and entry.danger == "safe"
 
     def inspect_consumer(plugin="zero-consumer"):
-        run = executor.bind_python(
-            entry, {"action": "detail", "plugin": plugin}, chat.backend.selected_session_id
-        )
-        result = run()
+        result = entry.impl({"capabilities": probe}, action="detail", plugin=plugin)
         assert result.success, result.error
         return result.data
 

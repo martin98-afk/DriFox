@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from copy import deepcopy
 from functools import partial
 from uuid import uuid4
 
@@ -172,6 +173,46 @@ class Client:
         self.disconnect.clear()
         self.backend.cleanup()
 
+    def _background_runner(self, sid):
+        """只旁听当前已打开且归属一致的后台历史，不把执行器挂到桌面窗口。"""
+        backend = self.backend
+        if not sid or sid != backend._ui_session_id:
+            return None
+        current = backend.get_current_session()
+        if current is None or current.session_id != sid:
+            return None
+        owner = current.metadata.get("background_owner")
+        if not owner:
+            return None
+        runner = backend.bind_service().runner_of(sid)
+        if runner is None or runner is backend.session_runner(sid):
+            return None
+        if runner.session.session_id == sid and runner.session.metadata.get("background_owner") == owner:
+            return runner
+        return None
+
+    def _sync_background(self, runner):
+        # 不能把执行端的可变对象交给窗口，切换时窗口会回收历史和消息缓存。
+        current = self.backend.get_current_session()
+        source = runner.session
+        # 工具结果可能很大，只复制变化的尾部。前缀仍是窗口自己的独立对象。
+        old, new = current.messages, source.messages
+        common = next((i for i, (a, b) in enumerate(zip(old, new)) if a != b), min(len(old), len(new)))
+        if common != len(old) or common != len(new):
+            current.messages = old[:common] + deepcopy(new[common:])
+        current.compaction_cache = deepcopy(source.compaction_cache)
+        current.compaction_state = deepcopy(source.compaction_state)
+        if "model" in source.metadata:
+            current.metadata["model"] = deepcopy(source.metadata["model"])
+
+    def _forward_session(self, callback, sid, event):
+        runner = self._background_runner(sid)
+        if runner is not None:
+            if event["type"] in ("messages_updated", "run_finished", "run_stopped"):
+                self._sync_background(runner)
+            event = dict(event, background_view=True)
+        callback(sid, event)
+
     def subscribe(self, event, callback):
         backend = self.backend
         if event == "notices":
@@ -182,6 +223,8 @@ class Client:
                     group.callback(self.subscribe(key, handler))
                 return group.pop_all().close
         if event in _NOTICES:
+            if event == "ui_session_event":
+                callback = partial(self._forward_session, callback)
             channel = getattr(backend, event)
             sub = channel.connect(callback)
             release = partial(channel.disconnect, sub)
@@ -223,6 +266,11 @@ class Client:
             edit(backend, kwargs["_target_session_id"], "turn", **turn)
             if prompt:
                 kwargs["_turn_prompt"] = prompt
+        if name == "stop_background_view":
+            (sid,) = args
+            if self._background_runner(sid) is None:
+                return False
+            return backend.bind_service().stop(sid)
         if name == "persist_session":
             from .session_actions import persist
 
@@ -249,7 +297,10 @@ class Client:
                         selected.metadata.pop(key, None)
                 for key, value in restored.metadata.items():
                     selected.metadata.setdefault(key, value)
-            return backend.set_current_session(selected)
+            current = backend.set_current_session(selected)
+            if (runner := self._background_runner(sid)) and backend._is_session_pinned(sid):
+                self._sync_background(runner)
+            return current
         if name == "edit_session":
             from .session_actions import edit
 
@@ -265,6 +316,9 @@ class Client:
         if name == "set_session_model":
             return set_session_model(backend, *args, **kwargs)
         if name == "select":
+            # 旁听时只保留 set_current_session 已建立的订阅，不能再 attach_runner 抢走后台队列。
+            if args and self._background_runner(args[0]) is not None:
+                return True
             return backend.bind_ui_session(*args, **kwargs) is not None
         if name == "ensure_runner":
             return backend.ensure_session_runner(*args, **kwargs) is not None
@@ -358,11 +412,20 @@ class Client:
                 return None
             return {"is_streaming": bool(engine.is_streaming), "current_agent": getattr(engine, "current_agent", "")}
         if name == "runner":
-            runner = backend.session_runner(*args)
+            runner = self._background_runner(args[0]) or backend.session_runner(*args)
             if runner is None:
                 return None
             return {"busy": bool(runner.busy), "started_at": getattr(runner, "_run_started_at", None)}
         if name == "worker":
+            if args and kwargs.get("details", "round") == "round" and (runner := self._background_runner(args[0])):
+                from ..core.conversation.projection import current_round
+
+                get_worker = getattr(runner.engine, "get_current_worker", None)
+                worker = get_worker() if callable(get_worker) else None
+                return {
+                    "started_at": getattr(runner, "_run_started_at", None),
+                    "messages": deepcopy(current_round(worker, runner.session)),
+                }
             return _worker_state(backend, *args, **kwargs)
         raise ValueError("未知会话状态")
 

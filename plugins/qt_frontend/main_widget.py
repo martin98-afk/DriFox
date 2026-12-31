@@ -23095,6 +23095,29 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             etype = str((event or {}).get("type") or "")
         except Exception:  # noqa: BLE001 - 事件结构异常忽略
             return
+        if event.get("background_view"):
+            # 后台通道另有执行器，桌面只接收当前会话的投影，不会收到本窗口的引擎回调。
+            if etype == "messages_updated":
+                if event.get("user_added") and not self._is_streaming:
+                    self._session_switched = False
+                    self._reply_token = object()
+                    card = self._append_assistant_message(scroll=True)
+                    card._pending_question_batch = len(self._message_batch)
+                    self._current_assistant_card = card
+                    self._on_stream_started()
+                self._sync_batch_structures()
+                self._bind_resumed_question()
+                tail = self._message_batch[-1] if self._message_batch else []
+                if self._current_assistant_card and tail and tail[0].get("role") in ("assistant", "tool"):
+                    self._hydrate_streaming_card_from_round(tail, self._current_assistant_card)
+                    self._current_assistant_card.start_streaming_anim()
+                return
+            if etype == "stream_chunk":
+                self._on_content_received(event.get("text", ""))
+                return
+            if etype == "reasoning":
+                self._on_reasoning_content_received(event.get("text", ""))
+                return
         if etype == "approval_status":
             stage = event.get("stage")
             if stage == "manual":
@@ -23226,7 +23249,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             error = str(event.get("message") or event.get("error") or "会话运行失败")
             self._on_engine_error(error)
             return
-        if event_type == "run_finished":
+        if event_type == "run_finished" and not event.get("background_view"):
             self._on_stream_finished("")
             return
 
@@ -23239,7 +23262,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if card is not None and not memory_governor._is_sip_deleted(card):
             with contextlib.suppress(Exception):
                 card.finish_streaming()
-        if self.history_manager:
+        if event.get("background_view"):
+            # 后台执行端负责写盘，窗口收尾不能用投影回写或覆盖模型选择。
+            self._sync_batch_structures()
+            self._register_new_cards_into_batches()
+        elif self.history_manager:
             self._save_current_session_to_history()
 
     # ==================== 历史模式附件管理 ====================
@@ -30332,6 +30359,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 queue.clear(str(getattr(self, "_window_id", "") or ""))
         except Exception:
             pass
+
+        # 旁听时，只有用户明确按停止才向持有请求的后台执行器发出停止。终态由订阅收尾。
+        stop_background = getattr(self.backend, "stop_background_view", None)
+        if callable(stop_background) and stop_background(self._current_session_id) is True:
+            return
 
         # ===== 第一阶段：非阻塞取消 + 立即更新 UI =====
         # 先取消 worker（仅设置标志 + 断开信号，不阻塞）

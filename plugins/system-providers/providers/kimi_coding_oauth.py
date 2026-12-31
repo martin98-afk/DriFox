@@ -210,27 +210,33 @@ def _fetch_usage(config):
     """
     from loguru import logger
 
-    config = config or {}
-    if not str(config.get("API_KEY", "") or "").strip():
+    api_key = str((config or {}).get("API_KEY") or "").strip()
+    if not api_key:
         return None
-    oa = _usage()
-    api_key = str(config.get("API_KEY", "") or "").strip()
-    access = ""
+    usage = _usage()
+    oauth = _shared()
+    tried_direct = False
     try:
-        access = _get_access({"API_KEY": api_key}) or ""
-    except Exception as e:
-        logger.warning(f"[Kimi Coding OAuth] 用量查询刷新令牌失败：{e}，尝试 API_KEY 直查")
+        # 无本地登录记录且此前续期失败时，先走已有的直查途径。直查失败仍允许
+        # OAuth 自行决定是否重试，不能让后台轮询改变聊天的续期策略。
+        entry = oauth.cache_get(_CACHE_NAME, api_key)
+        if entry.get("retry_after") and not entry.get("access_token") and not entry.get("refresh_token"):
+            tried_direct = True
+            result = usage.fetch_kimi_usages(config)
+            if result is not None:
+                return result
+        access = _get_access(config)
+    except Exception as exc:
+        logger.debug("[Kimi Coding OAuth] 用量查询未取得访问令牌（{}）", type(exc).__name__)
+        access = ""
 
     if access:
-        result = oa.fetch_kimi_usages(config, access_token=access)
+        result = usage.fetch_kimi_usages(config, access_token=access)
         if result is not None:
             return result
-
-    # access_token 换取失败，或持 access_token 查询失败（如 401 / 解析不到用量）→
-    # 不传 access_token，由 fetch_kimi_usages 拿 config["API_KEY"] 直查。
-    result = oa.fetch_kimi_usages(config)
+    result = None if tried_direct else usage.fetch_kimi_usages(config)
     if result is None:
-        logger.warning("[Kimi Coding OAuth] 套餐用量查询失败（API_KEY 直查也未取到有效数据），请尝试重新登录")
+        logger.warning("[Kimi Coding OAuth] 套餐用量查询失败，访问令牌和 API_KEY 直查均未取得用量")
     return result
 
 

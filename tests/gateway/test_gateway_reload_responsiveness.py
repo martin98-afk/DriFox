@@ -125,3 +125,28 @@ def test_reload_cancels_only_retired_probe(gateway, qtbot):
     assert cancelled.is_set()
     first.stop.assert_awaited_once()
     replacement.stop.assert_not_awaited()
+
+
+@pytest.mark.parametrize("all_platforms", [True, False])
+def test_disable_during_reload_prevents_late_start(gateway, qtbot, all_platforms):
+    from concurrent.futures import Future
+
+    catalog, create = gateway
+    service = create()
+    current = service.get_manager()
+    replacement = adapter()
+    retiring = Future()
+    manager.BasePlatformAdapter.track_disconnect("reload-test", retiring)
+    try:
+        register(catalog, service, replacement)
+        current.start_all_async()
+        qtbot.waitUntil(lambda: "reload-test" in current._connecting)
+        if all_platforms:
+            current.stop_all()
+        else:
+            current.stop_platform("reload-test")
+        qtbot.waitUntil(lambda: replacement.stop.await_count == 1)
+    finally:
+        retiring.set_result(None)
+    qtbot.waitUntil(lambda: not current._connecting)
+    replacement.start.assert_not_awaited()

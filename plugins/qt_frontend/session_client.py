@@ -275,6 +275,12 @@ class SessionClient(QObject):
         self._transport.command(self._key, "submit_message", _settled, text, **kwargs)
         return None
 
+    def stop_background_view(self, sid):
+        current = self.session_manager.get_current_session()
+        if current is None or current.session_id != sid or not current.metadata.get("background_owner"):
+            return False
+        return self._send("stop_background_view", sid)
+
     deliver_internal_message = partialmethod(_send, "deliver_internal_message")
     save_messages_to_session = partialmethod(_send, "save_messages_to_session")
     forget_internal_delivery = partialmethod(_send, "forget_internal_delivery")

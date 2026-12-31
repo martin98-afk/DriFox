@@ -314,6 +314,7 @@ class PlatformManager:
 
         for platform, adapter in list(self._adapters.items()):
             try:
+                await self._cancel_connect(platform, adapter)
                 await adapter.stop()
                 logger.info(f"[PlatformManager] {platform} stopped")
             except Exception as e:
@@ -389,14 +390,17 @@ class PlatformManager:
                 except Exception as e:  # noqa: BLE001
                     logger.warning(f"[PlatformManager] 等待平台 stop 超时/失败: {e}")
 
+    async def _cancel_connect(self, pid, adapter) -> None:
+        # 第一次长轮询持有启停锁，等待上代断开的新连接也要响应用户的停用操作。
+        pending = self._connecting.get(pid)
+        if pending and pending[0] is adapter:
+            pending[1].cancel()
+            await asyncio.gather(pending[1], return_exceptions=True)
+
     async def _retire_adapter(self, pid, adapter) -> None:
-        # 首次长轮询也持有适配器的启停锁。只取消旧实例的握手，不能误伤后续注册。
         try:
             async with asyncio.timeout(10):
-                pending = self._connecting.get(pid)
-                if pending and pending[0] is adapter:
-                    pending[1].cancel()
-                    await asyncio.gather(pending[1], return_exceptions=True)
+                await self._cancel_connect(pid, adapter)
                 await self._stop_adapter_async(adapter)
         except TimeoutError:
             logger.warning(f"[PlatformManager] {pid} 断开超时")
@@ -487,7 +491,8 @@ class PlatformManager:
         try:
             return await task
         except asyncio.CancelledError:
-            if self._adapters.get(platform) is adapter:
+            # 停用只取消子任务，不应连带取消其他平台的启动结果。
+            if asyncio.current_task().cancelling():
                 raise
             return False
         finally:
@@ -505,8 +510,10 @@ class PlatformManager:
         """
         adapter = self._adapters.get(platform)
         if adapter is not None:
+            await self._cancel_connect(platform, adapter)
             await self._stop_adapter_async(adapter)
-        self._notify_status()
+        else:
+            self._notify_status()
 
     def get_status(self) -> Dict[str, Any]:
         """

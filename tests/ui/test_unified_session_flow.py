@@ -305,6 +305,106 @@ def test_first_send_preserves_draft_workbench(flow, monkeypatch, entry):
             tm.promote_draft(mw)
 
 
+@pytest.mark.parametrize("tools", [0, 69])
+def test_desktop_observes_detached_background_turn(flow, tools):
+    """微信等后台通道有自己的执行器。桌面打开同一历史只能旁听，不能接管执行。"""
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend.main_widget import _card_round_snapshot_texts
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
+
+    mw, qtbot, svc = flow["mw"], flow["qtbot"], flow["svc"]
+    sender = ChatBackend()
+    sender._session_manager = SessionManager()
+    sender._session_engine_factory = lambda session: _FakeEngine(session.session_id)
+    sender.bind_service()
+    session = ChatSession(name="后台通道")
+    sid = session.session_id
+    session.metadata["background_owner"] = ["system-im", "test-route"]
+    session.messages = [{"role": "user", "content": "im ok"} for _ in range(2)]
+    flow["history_sids"].add(sid)
+    mw.history_manager.save_session(
+        messages=session.messages, title="后台通道", session_id=sid, project="默认项目", metadata=dict(session.metadata)
+    )
+    mw.history_manager.flush()
+    try:
+        assert sender.send_to_session(sid, "新问题", session=session)
+        owner = sender.session_runner(sid)
+        engine = owner.engine
+        session.add_user_message("新问题")
+        engine.emit("user_added", session)
+        # 长任务会超过桌面的历史分批加载阈值。磁盘快照仍然只有前两条，没有新提问或工具。
+        for i in range(tools):
+            cid = f"read-{i}"
+            call = {"id": cid, "type": "function", "function": {"name": "read", "arguments": "{}"}}
+            session.messages.extend([
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": cid, "name": "read", "content": "结果", "success": True},
+            ])
+        worker = SimpleNamespace(_current_session_messages=list(session.messages), _partial="已有内容")
+        engine.get_current_worker = lambda: worker
+        engine.emit("content_received", "已有内容")
+        mw._switch_to_session_by_id(sid)
+        qtbot.wait(100)
+        assert svc.runner_of(sid) is owner
+        assert mw._is_streaming
+        assert any(m.get("content") == "新问题" for m in mw.session_manager.get_current_session().messages)
+
+        def visible_reply():
+            return _card_round_snapshot_texts(mw._current_assistant_card)[0]
+
+        assert visible_reply() == "已有内容"
+        assert _block_types(mw._current_assistant_card).count("tool_result") == tools
+        qtbot.waitUntil(mw._current_assistant_card.isVisible, timeout=2000)
+        engine.get_current_worker = lambda: None
+        engine.emit("content_received", "后续正文")
+        qtbot.waitUntil(lambda: "后续正文" in visible_reply(), timeout=2000)
+        final = [*session.messages[:-1], dict(role="assistant", content="已有内容后续正文")]
+        engine.emit("messages_updated", final)
+        engine.emit("stream_finished", "已有内容后续正文")
+        qtbot.waitUntil(lambda: not mw._is_streaming, timeout=2000)
+        assert mw.session_manager.get_current_session().messages[-1]["content"] == "已有内容后续正文"
+        assert not engine.stop_calls
+        assert visible_reply() == "已有内容后续正文"
+
+        # 窗口已打开，下一轮从后台发起。引擎可能先通知开始，再写入用户提问。
+        previous = mw._current_assistant_card
+        assert sender.send_to_session(sid, "第二问", session=session)
+        session.add_user_message("第二问")
+        engine.emit("user_added", session)
+        qtbot.waitUntil(lambda: mw._is_streaming and mw._current_assistant_card is not previous, timeout=2000)
+        assert any(b and b[0].get("content") == "第二问" for b in mw._message_batch)
+        assert "已有内容" not in visible_reply()
+        call = {"id": "t1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+        batch = [
+            *session.messages,
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "t1", "name": "read", "arguments": {}, "content": "结果", "success": True},
+        ]
+        engine.emit("messages_updated", batch)
+        qtbot.waitUntil(lambda: _block_types(mw._current_assistant_card).count("tool_result") == 1, timeout=2000)
+        engine.emit("content_received", "本轮回复")
+        engine.emit("messages_updated", [*batch, dict(role="assistant", content="本轮回复")])
+        engine.emit("stream_finished", "本轮回复")
+        qtbot.waitUntil(lambda: not mw._is_streaming, timeout=2000)
+        assert visible_reply() == "本轮回复"
+        assert _block_types(mw._current_assistant_card).count("tool_result") == 1
+        assert svc.runner_of(sid) is owner
+
+        assert sender.send_to_session(sid, "停止测试", session=session)
+        session.add_user_message("停止测试")
+        engine.emit("user_added", session)
+        qtbot.waitUntil(lambda: mw._is_streaming, timeout=2000)
+        mw._on_stop_clicked()
+        qtbot.waitUntil(lambda: not mw._is_streaming, timeout=2000)
+        assert len(engine.stop_calls) == 1
+        assert not svc.snapshot(sid)["running"]
+    finally:
+        svc.forget_session(sid)
+        sender.cleanup()
+
+
 def test_switch_away_keeps_background_stream_and_switch_back_restores_ui(flow):
     from plugins.session_events.activity import ActivityState
 
