@@ -22,6 +22,8 @@ def model_info(config):
 class SessionModel(ModelExchange):
     def __init__(self, owner):
         self._owner = owner
+        self._interjections = getattr(owner, "_interjections", None)
+        self._delivery_request_id = getattr(owner, "_delivery_request_id", "")
         self._window = ContextWindow(owner._llm_config)
         super().__init__(
             messages=[],
@@ -41,8 +43,8 @@ class SessionModel(ModelExchange):
         self._live_session_messages = owner._current_session_messages
         self._current_session_messages = self._live_session_messages
         self.content_received.connect(lambda text: owner._emit(dict(type="delta", text=text)), mode="direct")
+        self.reasoning_content_received.connect(lambda text: owner._emit(dict(type="reasoning", text=text)), mode="direct")
         for name in (
-            "reasoning_content_received",
             "context_updated",
             "context_activity",
             "context_checkpoint",
@@ -79,6 +81,11 @@ class SessionModel(ModelExchange):
             injected = list(history)
             if self._try_inject_vision_content(rows, injected, history):
                 self._feedback.append(injected[-1])
+
+    def include_interjection(self, messages, pending):
+        # 运行时仍持有原始 transcript。复用会话投影，跨工具轮按原位置补入且不重复落库。
+        offset = len(messages) + sum(len(rows) for _, rows in self._steering)
+        self._steering.append((offset, pending))
 
     def prepare(self, messages, tools, *, review=False):
         self._session_events = self._owner._session_events
@@ -133,6 +140,14 @@ class SessionModel(ModelExchange):
                 found, _ = self._make_api_call(messages, use_cache=True)
                 # 传输重试会重设请求起点，首字耗时与总耗时始终来自同一次推理。
                 self._last_llm_elapsed_ms = (time.monotonic() - self._llm_req_t0) * 1000
+        except Exception as exc:
+            # 强制断流时，最后一批短正文可能还没达到 sink 的推送阈值。
+            # 仅补交可见的网络断流片段；待验收的候选回复不能经异常路径泄出。
+            import httpx
+
+            if not hold and isinstance(exc, (httpx.ReadError, httpx.RemoteProtocolError)) and self._response_chunks:
+                self._owner._emit(dict(type="partial", text="".join(self._response_chunks)))
+            raise
         finally:
             self._hold_delivery = False
         if self.isInterruptionRequested():

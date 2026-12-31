@@ -21,7 +21,7 @@ from loguru import logger
 class SessionRunner:
     """一个会话的运行句柄（挂在 ``SessionRuntime.runner`` 上）。"""
 
-    __slots__ = ("session_id", "session", "_engine", "_service", "_run_started_at", "exclusive_request_id")
+    __slots__ = ("session_id", "session", "_engine", "_service", "_run_started_at", "exclusive_request_id", "interjections")
 
     def __init__(self, session_id: str, session: Any, engine: Any, service: Any = None) -> None:
         self.session_id = str(session_id or "")
@@ -30,6 +30,7 @@ class SessionRunner:
         self._service = service
         # 本地 API 单轮运行期间禁止其他前端接管；终态由服务释放。
         self.exclusive_request_id = ""
+        self.interjections = None
         # 本轮 run 的墙钟起点：切走后无头收尾按它写整轮 elapsed（与 UI 的
         # _response_start_time 同口径，切换时不能断）。
         self._run_started_at: float | None = None
@@ -79,6 +80,11 @@ class SessionRunner:
                 f"{str(getattr(req, 'request_id', '') or '')[:8]}"
             )
             return False
+        from .interjection import InterjectionGate
+
+        if self.interjections:
+            self.interjections.close()
+        self.interjections = InterjectionGate(getattr(req, "request_id", ""))
         extra = dict(getattr(req, "extra", None) or {})
         content = getattr(req, "content", "")
         self._run_started_at = time.time()
@@ -86,14 +92,20 @@ class SessionRunner:
             ok = self._engine.send_message(content, **extra)
         except Exception:  # noqa: BLE001 - 引擎异常交由服务收口为 error/run_finished
             self._run_started_at = None
+            self.interjections.close()
             logger.exception(f"[SessionRunner] 会话 {self.session_id[:8]} 启动 run 失败")
             return False
         if not ok:
+            self.interjections.close()
             self._run_started_at = None
         return bool(ok)
 
     def stop(self, request_id: str = "", *, timeout_ms: int = 500) -> bool:
         """中止本会话当前 run（默认 500ms 预算，适配主线程停止路径）。"""
+        if self.interjections:
+            if request_id and self.interjections.request_id != request_id:
+                return False
+            self.interjections.close()
         engine = self._engine
         stop = getattr(engine, "stop", None) or getattr(engine, "stop_streaming", None)
         if not callable(stop):

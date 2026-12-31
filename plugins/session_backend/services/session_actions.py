@@ -134,28 +134,52 @@ def queue_interjection(backend, sid, message):
     """插话和本轮预写共用同一个 turn_id，撤回只处理本会话的待消费项。"""
     from ..core.conversation.backend import _put_hook_message
 
+    from ..core.conversation.interjection import InterjectionGate
+
+    expected = message.get("_delivery_request_id")
+    turn = message.get("_turn_id")
+    if not sid or not expected or not turn or not message.get("_interject_text"):
+        return False
+    state = backend.session_snapshot(sid)
+    pending = state.get("pending") or {}
+    if not state.get("running") or state.get("request_id") != expected:
+        return False
+    if pending and pending.get("type") != "permission_requested":
+        return False
     session = backend._session_by_id(sid)
-    if not session or not sid or not message.get("_turn_id") or not message.get("_interject_text"):
+    if not session:
         return False
-    turn = message["_turn_id"]
-    if any(item.get("_turn_id") == turn for item in session.messages):
+    runner = backend.session_runner(sid)
+    gate = getattr(runner, "interjections", None)
+
+    def enqueue():
+        if any(item.get("_turn_id") == turn for item in session.messages):
+            return False
+        session.add_user_message(
+            deepcopy(message["content"]),
+            _turn_id=turn,
+            _interject_pending=True,
+            _image_attachments=message.get("_interject_image_paths"),
+            **{
+                k: v
+                for k, v in message.items()
+                if k in ("_input_attachments", "_session_refs", "_session_snapshots", "params")
+            },
+        )
+        if _put_hook_message(backend._hook_message_queue, dict(message, _delivery_session_id=sid)):
+            return True
+        remove_pending(session, turn)
         return False
-    session.add_user_message(
-        deepcopy(message["content"]),
-        _turn_id=turn,
-        _interject_pending=True,
-        _image_attachments=message.get("_interject_image_paths"),
-        **{
-            k: v
-            for k, v in message.items()
-            if k in ("_input_attachments", "_session_refs", "_session_snapshots", "params")
-        },
-    )
-    if _put_hook_message(backend._hook_message_queue, dict(message, _delivery_session_id=sid)):
-        persist_pending(backend, session)
-        return True
-    remove_pending(session, turn)
-    return False
+
+    if isinstance(gate, InterjectionGate):
+        if not gate.submit(expected, enqueue):
+            return False
+    elif not runner or not enqueue():
+        return False
+    persist_pending(backend, session)
+    if pending and (cid := pending.get("call_id")):
+        backend.decide_tool_permission(cid, "deny", reason="用户已插话，重新确认执行计划", session_id=sid)
+    return True
 
 
 def persist_pending(backend, session):
@@ -176,7 +200,7 @@ def remove_pending(session, turn):
 
 def interject(backend, sid, request_id, text, turn_id, *, withdraw=False):
     state = backend.session_snapshot(sid)
-    if not state.get("running") or state.get("request_id") != request_id or state.get("pending"):
+    if not request_id or not state.get("running") or state.get("request_id") != request_id:
         return False
     if withdraw:
         return bool(backend.withdraw_interject(text, turn_id=turn_id, session_id=sid))
@@ -187,6 +211,7 @@ def interject(backend, sid, request_id, text, turn_id, *, withdraw=False):
             "role": "user",
             "content": text,
             "_interject": True,
+            "_delivery_request_id": request_id,
             "_interject_text": text,
             "_turn_id": turn_id,
         },

@@ -309,6 +309,7 @@ def _embedded():
             _interject_text="2312",
             _interject=True,
             _turn_id="desktop-in-2312",
+            _delivery_request_id=views.state(token, "session_snapshot", target)["request_id"],
             _delivery_session_id=target,
             _interject_pending=True,
         ),

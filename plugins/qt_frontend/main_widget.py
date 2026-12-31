@@ -8683,6 +8683,30 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             getattr(session, "last_api_prompt_from_usage", None),
         )
 
+    def _schedule_live_context_usage(self):
+        """按内容变化合并补刷，等待工具或审批时不轮询。"""
+        sid = self.__dict__.get("_displayed_session_id")
+        if not sid or self.__dict__.get("_ctx_live_scheduled") == sid:
+            return
+        if not self.__dict__.get("_is_streaming") or not self.__dict__.get("context_usage_ring"):
+            return
+        self._ctx_live_scheduled = sid
+
+        def refresh():
+            if self.__dict__.get("_ctx_live_scheduled") != sid:
+                return
+            self._ctx_live_scheduled = None
+            if self.__dict__.get("_is_destroyed") or not self.__dict__.get("_is_streaming"):
+                return
+            if sid != self.__dict__.get("_displayed_session_id"):
+                return
+            if self.__dict__.get("_ctx_usage_inflight"):
+                self._ctx_usage_pending = True
+                return
+            self._refresh_context_usage_indicator(force=True)
+
+        QTimer.singleShot(1000, refresh)
+
     def _refresh_context_usage_indicator(self, force: bool = False):
         """刷新上下文使用环。
 
@@ -8806,7 +8830,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 🆕 isdeleted 防线：_current_assistant_card 可能已被 deleteLater 排队销毁
                 # （如 send 失败回滚 / 会话切换），C++ 对象已失效时访问 set_meta_info 会抛
                 # RuntimeError: wrapped C/C++ object ... has been deleted。
-                used_for_display = snapshot.get("used_tokens", 0)
+                # 页脚自行累计流式正文，只传输入基线，避免重复计入。
+                used_for_display = snapshot.get("input_tokens", snapshot.get("used_tokens", 0))
                 card = getattr(self, "_current_assistant_card", None)
                 if card and not memory_governor._is_sip_deleted(card) and used_for_display > 0:
                     card.set_meta_info(token_usage={"total": used_for_display, "live_limit": snapshot.get("budget_tokens")})
@@ -24305,12 +24330,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     ) -> None:
         """下一拍派发时验证发起消息的会话。"""
         session = self.session_manager.get_current_session()
+        # 在点击时冻结目标任务，避免下一拍误投到同一会话的新任务。
+        expected = self._interjection_target(session) if behavior == "interject" and not hook_event else ""
         # 排队请求在下一拍才派发，必须在此锁定本条命令/技能，不能让另一条发送覆盖。
         if turn_prompt is None:
             turn_prompt = self._take_busy_turn_prompt(session, user_text) if not hook_event else {}
         extra = {"input_meta": input_meta} if input_meta else {}
         if turn_prompt:
             extra["turn_prompt"] = turn_prompt
+        if expected:
+            extra["expected_request_id"] = expected
 
         def dispatch():
             if not self._is_destroyed and self.session_manager.get_current_session() is session:
@@ -24347,6 +24376,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         hook_event: Optional[str] = None,
         input_meta: Optional[dict] = None,
         turn_prompt: Optional[dict] = None,
+        expected_request_id: str = "",
     ):
         """繁忙发送的延迟派发：复核 worker 真实状态后决定入队还是立即开新一轮
 
@@ -24365,8 +24395,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 团队任务已经独立领信。撞上正在结束的流时须保留轮次、身份和草稿。
                 self._enqueue_pending_message(user_text, image_paths, hook_event, **extra)
             else:
+                if expected_request_id:
+                    extra["expected_request_id"] = expected_request_id
                 if self._interject_message(user_text, image_paths, **extra) is False:
-                    return  # 插话拒绝时保留输入，不能再清空刚恢复的草稿。
+                    if turn_prompt:
+                        self._restore_busy_turn_prompt(self.session_manager.get_current_session(), turn_prompt)
+                    return  # 拒绝时保留原始输入、附件和命令。
             if not preserve_input:
                 self._clear_input_area()
                 self._clear_attachments()
@@ -24490,12 +24524,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     InfoBar.warning(title="未能修改排队消息", content=str(exc), parent=self)
         self._refresh_queue_card()
 
+    def _interjection_target(self, session):
+        snapshot = getattr(self.backend, "session_snapshot", None)
+        if not session or not callable(snapshot):
+            return ""
+        state = snapshot(session.session_id)
+        return state.get("request_id") or "" if isinstance(state, dict) and state.get("running") else ""
+
     def _interject_message(
         self, user_text: str, image_paths: list, input_meta: Optional[dict] = None, turn_prompt: Optional[dict] = None,
+        expected_request_id: str = "",
     ):
         """繁忙时插话发送：hook 队列注入当前 worker 对话流，不停 worker"""
         return self._interject_entry(
-            {"text": user_text, "image_paths": list(image_paths), "input_meta": input_meta, "turn_prompt": turn_prompt},
+            {"text": user_text, "image_paths": list(image_paths), "input_meta": input_meta, "turn_prompt": turn_prompt,
+             "expected_request_id": expected_request_id},
             show_user_card=True,
         )
 
@@ -24540,10 +24583,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if session is None:
             return False
         msg["_delivery_session_id"] = session.session_id
+        msg["_delivery_request_id"] = entry.get("expected_request_id") or self._interjection_target(session)
         if not self.backend.queue_hook(msg):
             logger.error("[Interject] 用户消息未能进入 worker 队列")
             if show_user_card and not entry.get("id"):
-                self.input_area.setPlainText(user_text)
+                InfoBar.warning(title="插话未送达", content="当前任务已变化或正在等待回答，输入已保留。", parent=self)
             return False
         # 使用消息日志时，后端已在入队回执前预写，不经窗口重复保存。
         if getattr(getattr(self, "history_manager", None), "writes_message_log", False) is not True:
@@ -24562,6 +24606,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 后可凭此标记定位并删除幽灵卡片（session 中无对应消息的卡片）。
                 card._interject_pending = True
                 card._turn_id = msg["_turn_id"]
+                if isinstance(card, MessageCard):
+                    card.show_interjection_state()
             if self._should_follow_bottom():
                 self._scroll_to_bottom()
         return True
@@ -25167,6 +25213,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self._current_assistant_card:
             self._update_assistant_message(self._current_assistant_card, content_piece)
         self._persist_stream_piece("content", content_piece)
+        if content_piece:
+            self._schedule_live_context_usage()
 
     def _on_reasoning_content_received(self, reasoning_piece: str):
         """处理 DeepSeek 思考内容（流式接收）"""
@@ -25177,6 +25225,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             card.start_streaming_anim()
             card.append_reasoning(reasoning_piece)
         self._persist_stream_piece("reasoning_content", reasoning_piece)
+        if reasoning_piece:
+            self._schedule_live_context_usage()
 
     def _on_output_phase_finished(self, phase: str):
         card = self._current_assistant_card
@@ -25353,6 +25403,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if tool_call_id in self._processed_tool_result_ids:
             return
         self._processed_tool_result_ids.add(tool_call_id)
+        self._schedule_live_context_usage()
 
         # 实时刷新缓存统计：工具结果到达时本轮 LLM usage 必已记录，
         # 环形图无需等整轮对话结束才更新（不及时 Bug 修复）
@@ -25556,6 +25607,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._is_streaming = False
         self._toggle_send_stop(False)
         self._set_ai_state("idle")
+        self._restore_recovered_interjects()
         # 缺陷 3：流结束仍有待输入浮动卡残留时一并收起（幂等）
         self._dismiss_pending_overlay_cards()
 
@@ -26829,6 +26881,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 if previous < len(self._batch_cards):
                     append_batch_tail_mail(self._batch_cards[previous], batches[previous])
             card._interject_pending = False
+            card.show_interjection_state()
             reconciled = True
 
         if reconciled:

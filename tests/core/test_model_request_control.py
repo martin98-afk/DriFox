@@ -175,9 +175,64 @@ def test_retry_stream_disconnect_after_headers_and_partial_output(protocols, mon
     assert len(sent) == 6
 
 
+def test_retry_replaces_live_deltas_without_losing_finished_phases(protocols, monkeypatch, qtbot):
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from tests.runtime_probe import model_probe
+
+    worker = model_probe(MESSAGES, [], config("openai_chat"))
+    owner = worker._owner
+    card = MessageCard("assistant")
+    qtbot.addWidget(card)
+    card.update_content("已完成")
+    card.append_reasoning("上次思考")
+    card.finish_output_phase("process")
+    owner.content_received.connect(card.update_content, mode="direct")
+    owner.reasoning_content_received.connect(card.append_reasoning, mode="direct")
+    owner.output_phase_finished.connect(card.finish_output_phase, mode="direct")
+    owner.retry_status.connect(card.start_retry_anim, mode="direct")
+    owner.retry_resolved.connect(card.stop_retry_anim, mode="direct")
+    sent = []
+    partial = "旧" * 130  # 足够触发真实 sink 的批量推送
+
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            if len(sent) == 1:
+                call = {"index": 0, "id": "stale", "function": {"name": "edit", "arguments": "{"}}
+                for delta in ({"reasoning_content": "reason" * 10}, {"content": partial}, {"tool_calls": [call]}):
+                    event = {"choices": [{"index": 0, "delta": delta}]}
+                    yield f"data: {json.dumps(event)}\n\n".encode()
+                raise httpx.RemoteProtocolError("incomplete chunked read")
+            yield b'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+            yield b"data: [DONE]\n\n"
+
+    def send(_transport, request):
+        sent.append(request)
+        if len(sent) == 2:
+            assert owner.get_interrupted_messages()[-1]["content"] == partial
+            assert partial in card._build_incremental_md()
+            assert "reason" * 10 in card._build_incremental_md()
+        return httpx.Response(200, stream=Stream(), headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    try:
+        worker._make_api_call(MESSAGES, use_cache=False)
+        assert len(sent) == 2 and not worker._current_tool_calls
+        rendered = card._build_incremental_md()
+        assert "上次思考" in rendered and "reason" not in rendered and partial not in rendered
+        assert owner.get_interrupted_messages()[-1]["content"] == "ok"
+        assert card._stream_text_snapshot() == "已完成ok"
+        assert "".join(b["text"] for b in card._content_data if b["type"] == "text") == "已完成ok"
+    finally:
+        worker._close_http_client()
+
+
 @pytest.mark.parametrize("failure", [httpx.ReadError, httpx.RemoteProtocolError])
-def test_repeated_empty_disconnect_keeps_last_partial_response(protocols, monkeypatch, failure):
-    worker = worker_for(config("openai_chat"))
+@pytest.mark.parametrize("hold", [False, True])
+def test_repeated_empty_disconnect_keeps_last_partial_response(protocols, monkeypatch, failure, hold):
+    from tests.runtime_probe import model_probe
+
+    worker = model_probe(MESSAGES, [], config("openai_chat"))
     sent = []
 
     class Stream(httpx.SyncByteStream):
@@ -193,11 +248,14 @@ def test_repeated_empty_disconnect_keeps_last_partial_response(protocols, monkey
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
     monkeypatch.setattr(time, "sleep", lambda _: None)
     try:
+        worker._read_batch = None
         with pytest.raises(failure, match="incomplete chunked read"):
-            worker._make_api_call(MESSAGES, use_cache=False)
+            worker.complete(MESSAGES, hold=hold)
         assert len(sent) == 6
         assert "".join(worker._response_chunks) == "partial"
         assert worker._build_response_message_sequence()[-1]["content"] == "partial"
+        saved = worker._owner.get_interrupted_messages()
+        assert [msg["content"] for msg in saved] == ([] if hold else ["partial"])
     finally:
         worker._close_http_client()
 

@@ -856,7 +856,22 @@ class UIEngine(BaseEngine):
             except Exception as exc:
                 logger.debug(f"[UIEngine] 上下文预算解析失败，使用内置预算: {type(exc).__name__}")
 
-        if api_message_count > len(session.messages):
+        # 前台运行时到整轮结束才提交历史。只在后端取同一会话的已配对批次和在途正文。
+        connection = getattr(getattr(self, "_conversation_executor", None), "_current_worker", None)
+        preview = getattr(connection, "context_preview", None)
+        live_history, partial = None, None
+        if callable(preview) and sid and getattr(connection, "session_id", None) == sid:
+            live_history, partial = preview() or (None, None)
+        history = live_history if live_history is not None else session.messages
+        current_msg_count = len(history)
+        if api_prompt_tokens and from_api is True and api_message_count > 0:
+            # 前台收到 usage 时工具批次尚未提交。按实际回复的输入边界排除已计量的工具。
+            for index in range(len(history) - 1, api_message_count - 1, -1):
+                row = history[index]
+                if row.get("role") == "assistant" and (row.get("token_usage") or {}).get("input") == api_prompt_tokens:
+                    api_message_count = index
+                    break
+        if api_message_count > len(history):
             # 撤回或分支已越过上次请求的计量边界。
             api_prompt_tokens = 0
         tools_key = frozen["key"]
@@ -903,9 +918,13 @@ class UIEngine(BaseEngine):
             api_message_count=api_message_count,
             tools_key=tools_key,
         )
+        if live_history is not None:
+            _unified_key += ("live", id(connection), len(history), id(history[-1]))
+        # 正文不进入历史快照缓存键。每次只在返回的副本上补齐正在生成的消息。
+        extra = base_tokens.per_message_tokens(partial, model, ratio) if partial else 0
         _cached = _unified_snap_store.get(_unified_key)
         if _cached is not None:
-            return self._snapshot_copy(_cached)
+            return self._snapshot_copy(_cached, extra)
 
         # 获取工具 schema（与实际 API 请求同一份会话快照），必须计入上下文占用
         # ⚠️ 旧实现此处漏传 tools，导致工具定义（35+ 工具）的 token 完全未计入，
@@ -930,7 +949,6 @@ class UIEngine(BaseEngine):
         ContextPipeline = pipeline_api.ContextPipeline
 
         checkpoint = getattr(session, "compaction_cache", {}) or {}
-        history = session.messages
         reported_tokens = None
         if project_request:
             from ....dependencies import requests
@@ -1022,12 +1040,11 @@ class UIEngine(BaseEngine):
         #   处理：那些值本来就是为了跨会话复用才落库的，判 False 会让它们被
         #   丢弃、退回本地重算（与真实差几倍）。
         if api_prompt_tokens > 0 and from_api is not False:
-            current_msg_count = len(session.messages)
             if api_message_count > 0 and current_msg_count > api_message_count:
                 if reported_tokens is not None:
                     used_tokens = reported_tokens
                 else:
-                    new_msgs = session.messages[api_message_count:]
+                    new_msgs = history[api_message_count:]
                     delta = sum(per_message(m, model, ratio) for m in new_msgs)
                     used_tokens = api_prompt_tokens + int(delta * calibration)
             else:
@@ -1038,6 +1055,7 @@ class UIEngine(BaseEngine):
                 # （此时若强行校准会把因子带偏，后续估算越算越歪）。
                 if (
                     from_api is True
+                    and live_history is None
                     and est_raw > 0
                     and api_message_count > 0
                     and current_msg_count == api_message_count
@@ -1091,22 +1109,31 @@ class UIEngine(BaseEngine):
         # [B3] 写入统一 store（engine 旧 _ctx_usage_cache 退役）：hooks 侧
         # 同键取用直接复用本产物。
         _store_snapshot(_unified_key, snapshot)
-        return self._snapshot_copy(snapshot)
+        return self._snapshot_copy(snapshot, extra)
 
     @staticmethod
-    def _snapshot_copy(snapshot: Dict[str, Any]) -> Dict[str, Any]:
+    def _snapshot_copy(snapshot: Dict[str, Any], extra: int = 0) -> Dict[str, Any]:
         """快照浅重建（含嵌套 breakdown/compaction 拷贝）。
 
         缓存的写入值与返回值必须隔离：消费方（ring.set_usage / tooltip）会原地
         改写 breakdown 等字段，直接回传缓存对象会反向污染缓存，之后每个命中者
         都拿到脏值（2026-11-16 回归测试发现）。
         """
-        snap = snapshot or {}
-        return {
-            **snap,
-            "compaction": dict(snap.get("compaction", {}) or {}),
-            "breakdown": [dict(b) for b in (snap.get("breakdown") or [])],
-        }
+        result = dict(snapshot or {})
+        result["compaction"] = dict(result.get("compaction") or {})
+        rows = result["breakdown"] = [dict(b) for b in result.get("breakdown") or []]
+        if extra > 0:
+            result["input_tokens"] = result["used_tokens"]
+            result["used_tokens"] += extra
+            result["normal_tokens"] += extra
+            result["percent"] = min(100, result["used_tokens"] * 100 // result["budget_tokens"])
+            for row in rows:
+                if row["key"] == "assistant":
+                    row["tokens"] += extra
+                    break
+            else:
+                rows.append(dict(key="assistant", label="助手消息", tokens=extra, color="#fbbf24"))
+        return result
 
     @staticmethod
     def _update_token_calibration(session, model: str, observed_ratio: float) -> None:

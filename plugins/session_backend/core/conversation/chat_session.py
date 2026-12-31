@@ -271,8 +271,8 @@ class ChatSession:
     def get_context_messages(self) -> List[Dict[str, str]]:
         messages = consolidate_messages(self.messages, owner=self)
         # 预处理与来信可能并发。占位既不能提前进请求，也不能占用 worker 的投递号。
-        if any(map(is_pending_mail, messages)):
-            return [m for m in messages if not is_pending_mail(m)]
+        if any(is_pending_mail(m) or m.get("_interject_pending") for m in messages):
+            return [m for m in messages if not is_pending_mail(m) and not m.get("_interject_pending")]
         return messages
 
     def set_messages(self, messages: List[Dict], preserve_compaction: bool = False):

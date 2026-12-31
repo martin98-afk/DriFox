@@ -5,6 +5,7 @@
 
 
 import concurrent.futures
+from contextlib import nullcontext
 import gc
 import math
 import os
@@ -37,6 +38,7 @@ from ..contracts.request_control import (
     MAX_SENDS,
     RequestCancelled,
     RequestControl,
+    current_request,
     TransportHTTPError,
     UploadTimeout,
     network_cause,
@@ -417,13 +419,14 @@ def _build_token_usage(last_usage: Dict[str, Any], cache_stats=None) -> Dict[str
     return usage
 
 
-def _take_session_hooks(q: queue.Queue, session_id: str, *, cancelling: bool = False) -> list:
+def _take_session_hooks(q: queue.Queue, session_id: str, *, request_id: str = "", cancelling: bool = False) -> list:
     """在队列锁内只取走本会话的条目。其他 worker 随时都能读到自己的完整队列。"""
     taken, kept = [], []
     with q.mutex:
         for item in q.queue:
             target = item.get("_delivery_session_id") if isinstance(item, dict) else None
-            if target and target != session_id:
+            request = item.get("_delivery_request_id") if isinstance(item, dict) else None
+            if (target and target != session_id) or (request and request != request_id):
                 kept.append(item)
             elif cancelling and not (
                 isinstance(item, dict) and (item.get("_interject") is True or item.get("_hook_event") == "TeamMail")
@@ -1184,7 +1187,9 @@ class ModelExchange(session_events_api.TurnSignals):
             if q is None:
                 return
 
-            queue_messages = _take_session_hooks(q, getattr(self, "session_id", ""))
+            queue_messages = _take_session_hooks(
+                q, getattr(self, "session_id", ""), request_id=getattr(self, "_delivery_request_id", "")
+            )
             msgs = list(queue_messages)
             # 即使 PluginChanged 净零合并后不再注入，也必须确认所有已取出的
             # queue 项。这里不能用过滤后的 msgs 长度，否则 queue.join 永远
@@ -1248,6 +1253,7 @@ class ModelExchange(session_events_api.TurnSignals):
             for msg in injected:
                 msg.pop("_plugin_diff", None)
                 msg.pop("_delivery_session_id", None)
+                msg.pop("_delivery_request_id", None)
                 # pending 只是预写入插话的传输状态。真正进入 worker 消息流后清掉，
                 # 收尾合并时会用同一 _turn_id 替换会话里的预写入占位。
                 msg.pop("_interject_pending", None)
@@ -1331,7 +1337,9 @@ class ModelExchange(session_events_api.TurnSignals):
             if q is None:
                 return
 
-            msgs = _take_session_hooks(q, getattr(self, "session_id", ""))
+            msgs = _take_session_hooks(
+                q, getattr(self, "session_id", ""), request_id=getattr(self, "_delivery_request_id", "")
+            )
             if msgs:
                 # 传输字段只从副本移除，事务失败时队列仍保留原始路由。
                 own = [{k: v for k, v in msg.items() if k != "_delivery_session_id"} for msg in msgs]
@@ -1379,7 +1387,7 @@ class ModelExchange(session_events_api.TurnSignals):
         _ack_hook_messages = session_io.internal_ack_hook_messages
 
         sid = str(getattr(self, "session_id", "") or "")
-        leftover = _take_session_hooks(q, sid, cancelling=True)
+        leftover = _take_session_hooks(q, sid, request_id=getattr(self, "_delivery_request_id", ""), cancelling=True)
         recovered = []
         for item in leftover:
             if item.get("_interject") is True:
@@ -1779,12 +1787,15 @@ class ModelExchange(session_events_api.TurnSignals):
         self._start_stream_idle_watchdog()
         try:
             it = iter(response)
+            control = current_request()
             while True:
                 if self._stream_abort_pending or self._lifetime_expired():
                     return
                 self._stream_in_read = True
                 try:
                     item = next(it)
+                    if control and control.interrupted.is_set():
+                        raise RequestCancelled("用户已插话")
                 except StopIteration:
                     return
                 except Exception:
@@ -1869,6 +1880,9 @@ class ModelExchange(session_events_api.TurnSignals):
         """该 hook 队列消息是否定向给别的会话（带 _delivery_session_id 且不是本会话）。"""
         if not isinstance(msg, dict):
             return False
+        request = msg.get("_delivery_request_id")
+        if request and request != getattr(self, "_delivery_request_id", ""):
+            return True
         sid = msg.get("_delivery_session_id")
         if not sid:
             return False
@@ -3300,17 +3314,23 @@ class ModelExchange(session_events_api.TurnSignals):
 
     def _make_api_call(self, messages: List[Dict], use_cache: bool = True) -> (bool, bool):
         control = RequestControl(lambda: self._is_cancelled or self._lifetime_expired())
-        with control.activate():
+        gate = self.__dict__.get("_interjections")
+        listener = gate.listening(control.interrupt, self._has_pending_interject) if gate else nullcontext()
+        with control.activate(), listener:
             try:
                 result = self._request_with_retries(messages, use_cache, control)
                 if self._is_cancelled or self._lifetime_expired():
                     return None, None
+                if control.interrupted.is_set():
+                    return self._abort_retry_for_interject()
                 control.remaining()
                 return result
             except Exception:
                 if self._is_cancelled or self._lifetime_expired():
                     self._restore_partial_content_backup()
                     return None, None
+                if control.interrupted.is_set():
+                    return self._abort_retry_for_interject()
                 control.remaining()
                 raise
             finally:
@@ -3849,7 +3869,12 @@ class ModelExchange(session_events_api.TurnSignals):
                             # 必须在此恢复备份让内容能被保存到会话。
                             self._restore_partial_content_backup()
                             return None, None
-                        time.sleep(min(step, wait_time - elapsed, control.remaining()))
+                        delay = min(step, wait_time - elapsed, control.remaining())
+                        if self.__dict__.get("_interjections"):
+                            if control.interrupted.wait(delay):
+                                return None, None
+                        else:
+                            time.sleep(delay)
                         elapsed += step
                         # [ThreadGuard] 退避等待每 0.5s 推进一次算活动；
                         # 不预支 wait_time（审阅已确认它只用于 UI 展示）。

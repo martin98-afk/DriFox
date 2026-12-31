@@ -2643,6 +2643,25 @@ class MessageCard(SimpleCardWidget):
         self._user_action_btns = None
         main.addWidget(footer_wrap)
 
+    def show_interjection_state(self):
+        """复用现有页脚。快速接收不闪动，慢调用才显示等待状态。"""
+        if getattr(self, "_interject_pending", False):
+            QTimer.singleShot(350, self._show_waiting_interjection)
+        elif label := getattr(self, "_interjection_label", None):
+            label.setText("已接收")
+            QTimer.singleShot(1000, label.deleteLater)
+            self._interjection_label = None
+
+    def _show_waiting_interjection(self):
+        if sip.isdeleted(self) or not getattr(self, "_interject_pending", False):
+            return
+        if not hasattr(self, "_footer_wrap") or getattr(self, "_interjection_label", None):
+            return
+        self._ensure_user_actions()
+        label = self._interjection_label = QLabel("等待接收…", self._footer_wrap)
+        label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._footer_wrap.layout().insertWidget(0, label)
+
     def _ensure_user_actions(self):
         if self._user_action_btns is not None:
             return
@@ -4746,6 +4765,7 @@ class MessageCard(SimpleCardWidget):
             # 增量；_stream_text_snapshot 把 parts 合并进 acc，置 None 即丢历史
             # （实测会造成 live_text 只剩最后一段、token 统计失真）。
             self._stream_text_parts.append(txt)
+            self._phase_text_chars = self.__dict__.get("_phase_text_chars", 0) + len(txt)
             prev = getattr(self, "_stream_last_text_t", None)
             if prev is None:
                 # 首个非空 chunk：仅记时刻（供 TTFT 语义），生成秒从 0 起算
@@ -5669,8 +5689,48 @@ class MessageCard(SimpleCardWidget):
         self._solidify_text_blocks()
         self.set_content([*engine_messages.ensure_content_blocks(self._content_data), *blocks])
 
+    def _discard_retry_output(self, text_chars: int, reasoning_chars: int) -> None:
+        """只撤回本次模型调用的增量，保留之前的工具结果和共用同一块的旧文字。"""
+        blocks = self._content_data
+        if not (text_chars or reasoning_chars) or not isinstance(blocks, list):
+            return
+        self._solidify_text_blocks()
+        remaining = {"text": text_chars, "reasoning": reasoning_chars}
+        for i in reversed(range(len(blocks))):
+            block = blocks[i]
+            kind = block.get("type")
+            if not (count := remaining.get(kind)):
+                continue
+            field = "text" if kind == "text" else "content"
+            value = block.get(field) or ""
+            remaining[kind] = max(0, count - len(value))
+            if count < len(value):
+                block[field] = value[:-count]
+            else:
+                del blocks[i]
+            if not any(remaining.values()):
+                break
+        if text_chars:
+            self._stream_text_acc = self._stream_text_snapshot()[:-text_chars]
+            self._stream_text_cursor = min(self._stream_text_cursor, len(self._stream_text_acc))
+            self._stream_last_text_t = None
+        self._active_thinking_block = None
+        self._proto_state_reset()
+        self._set_fence_note(False)
+        self._height_cache.clear()
+        if self.viewer and self._lazy_rendered:
+            self.viewer._needs_full_render = True
+            self.viewer._reasoning_streaming_started = False
+            self.viewer._think_text_streaming_started = False
+            self._render_tool_progress(immediate=True)
+
     def finish_output_phase(self, phase: str):
         """工作线程确认工具轮或答复已结束。下一批文本从新块开始。"""
+        text_chars = self.__dict__.pop("_phase_text_chars", 0)
+        reasoning_chars = self.__dict__.pop("_phase_reasoning_chars", 0)
+        if phase == "retry":
+            self._discard_retry_output(text_chars, reasoning_chars)
+            return
         if not self._output_mode.uses_phases or not isinstance(self._content_data, list):
             return
         for block in reversed(self._content_data):
@@ -7314,6 +7374,8 @@ class MessageCard(SimpleCardWidget):
                 否则第二条会被合并进第一条（思考块堆积）。
         """
         self._dismiss_waiting_indicator()
+        if self._streaming and not defer_render:
+            self._phase_reasoning_chars = self.__dict__.get("_phase_reasoning_chars", 0) + len(text)
         # 🆕 Bug B：只追加到当前活动思考块（start_new_thinking_block 创建的新块）。
         # 兜底：无活动块时查找最后一个 reasoning block（兼容未走 start_new_thinking_block
         # 的流路径），仍未找到才新建块。活动块是 dict 对象引用，即使中间被工具结果
@@ -7565,6 +7627,8 @@ class MessageCard(SimpleCardWidget):
         # [B4] 轮次落定清零流式采样缓冲（与 _refresh_footer_stats elapsed 分支/
         # start_elapsed_tracking 的清零点对齐）：原文缓冲是流式期间累计的全文副本，
         # 一轮 100-300KB 残留到下次 start_elapsed_tracking 才清。
+        self.__dict__.pop("_phase_text_chars", None)
+        self.__dict__.pop("_phase_reasoning_chars", None)
         self._stream_text_clear()
         self._stream_text_cursor = 0  # [T4-5] 增量采样游标同步复位
         # [E6] 落定数据层清账：残留 "_pend" 固化进正式字段（防持久化/导出路径

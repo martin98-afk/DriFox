@@ -118,6 +118,12 @@ class _UsageRow(QWidget):
         set_style_sheet_if_changed(self.pct, f"color: {tip._text_muted}; {font}")
 
 
+def format_context_percent(percent: float) -> str:
+    if 0 < percent < 0.01:
+        return "<0.01%"
+    return f"{percent:.2f}".rstrip("0").rstrip(".") + "%"
+
+
 class ContextBreakdownTooltip(QWidget):
     """上下文占比浮动卡片"""
 
@@ -375,12 +381,12 @@ class ContextBreakdownTooltip(QWidget):
 
         used = int(data.get("used_tokens", 0) or 0)
         budget = int(data.get("budget_tokens", 0) or 0)
-        percent = int(data.get("percent", 0) or 0)
+        percent = float(data.get("percent", 0) or 0)
         ring_color = data.get("ring_color", "#5aa9ff")
         breakdown: List[Dict] = data.get("breakdown", []) or []
 
         # 占比文字（变色）
-        self._set_pct_text(f"{percent}%" if budget else "—", ring_color)
+        self._set_pct_text(format_context_percent(percent) if budget else "—", ring_color)
         budget_txt = f"{budget:,}" if budget else "—"
         self._usage.setText(f"已用 {used:,} / {budget_txt} tokens")
 

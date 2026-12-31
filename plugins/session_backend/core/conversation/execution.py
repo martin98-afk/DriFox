@@ -152,6 +152,14 @@ class SessionExecution:
         key = (session_id, runtime.id)
         state = self._runtime_states.get(key, {})
         self._runtime_states = {key: state}
+        from .interjection import InterjectionGate
+
+        backend = getattr(self._tool_resources, "_backend", None)
+        lookup = getattr(backend, "session_runner", None)
+        runner = lookup(session_id) if callable(lookup) else None
+        gate = getattr(runner, "interjections", None)
+        if isinstance(gate, InterjectionGate):
+            connection_options["interjections"] = gate
         worker = RuntimeConnection(runtime=runtime, runtime_state=state, deferred_tools=deferred_tools, **connection_options)
         worker.runtime_isolated = bool(getattr(self._config, "isolated_runtime", False))
         worker.runtime_temporary = worker.runtime_isolated or bool(getattr(session, "is_temp", False))

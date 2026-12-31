@@ -75,7 +75,7 @@ def paint_metrics(p, label, data, dark):
     speed, output = data
     x = 4
     if speed:
-        x += _text(p, x, y, speed, accent, bold=True)
+        x += _text(p, x, y, speed, accent, bold=True) + 2
         x += _text(p, x, y, "t/s", muted) + 7
     if output:
         x += _text(p, x, y, output, ink)
@@ -182,7 +182,8 @@ class Details(QFrame):
         if len(s["series"]) >= 2:
             _chart(p, s["series"], accent)
         else:
-            _text(p, 202, 61, "等待采样" if self.streaming else "暂无曲线", sub, 11, right=True)
+            hint = "已采样 1 次" if s["series"] else ("等待采样" if self.streaming else "暂无曲线")
+            _text(p, 202, 61, hint, sub, 11, right=True)
         self._context(p, sub, ink, accent)
         for y in (87, 181):
             p.setPen(_pen(border))
@@ -234,7 +235,10 @@ class Details(QFrame):
             percent = format_percentage(ratio, self.streaming, s)
             width = _text(p, 51, 104, percent, accent, 11, True, width=45)
         value = f"{estimate}{count:,}" if count else "—"
-        _text(p, 202, 104, value + (f" / {limit:,}" if limit else " tok"), sub, 11, right=True, width=147 - width)
+        usage = value + (f" / {limit:,}" if limit else " tok")
+        if limit and len(usage) > 17:
+            usage = usage.replace(",", "").replace(" / ", " / ")
+        _text(p, 202, 104, usage, sub, 11, right=True, width=147 - width)
         if ratio is not None:
             p.setPen(Qt.NoPen)
             for i in range(32):

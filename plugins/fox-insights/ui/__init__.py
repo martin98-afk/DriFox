@@ -7,7 +7,7 @@ from time import monotonic
 from weakref import WeakKeyDictionary, WeakSet
 
 from PyQt5 import sip
-from PyQt5.QtCore import QObject, Qt, pyqtSignal
+from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from .visuals import Details, paint_metrics, paint_model
 
@@ -20,16 +20,18 @@ def model_info(ctx):
     short = namespace and "/" not in model and model.casefold().startswith(namespace.casefold() + "-")
     name = model if short else full
     if len(name) > 15:
-        name = name[:7] + "…" + name[-6:]
+        name = name[:8].rstrip("-./") + "…" + name[-5:].lstrip("-./")
     return {"text": name, "tooltip": f"{full}\n点击切换到目标模型配置"}
 
 
-def _compact(value):
+def _compact(value, *, tokens=False):
     """只缩写常驻栏，Tooltip 保留完整数值。"""
     if not value or value == "—":
         return value
     prefix = "≈" if value.startswith("≈") else ""
     number = float(value.removeprefix("≈").replace(",", ""))
+    if tokens and number < 10_000:
+        return value.replace(",", "")
     if number >= 1000:
         scale, unit = (1_000_000, "M") if number >= 999_950 else (1000, "k")
         return prefix + f"{number / scale:.1f}".removesuffix(".0") + unit
@@ -62,6 +64,7 @@ class _Sample:
     snapshot_bytes: int = 0
     tools: int = 0
     tool_bytes: int = 0
+    tool_seconds: float | None = 0.0
     reading: bool = False
     record: dict | None = None
     next_read: float = 0.0
@@ -75,7 +78,7 @@ class Insights(QObject):
 
     def __init__(self, pool):
         super().__init__()
-        self.tool_ready.connect(self._receive_tool_context, Qt.QueuedConnection)
+        self.tool_ready.connect(self._receive_tool_context)
         self.pool = pool
         self.tips = WeakSet()
         self.samples = WeakKeyDictionary()
@@ -87,6 +90,7 @@ class Insights(QObject):
         except Exception:
             return None
 
+    @pyqtSlot(object, object, object)
     def _receive_tool_context(self, sample, record, refresh):
         sample.reading = False
         if not record or record == sample.record:
@@ -104,6 +108,9 @@ class Insights(QObject):
         if sample.tools != tools:
             sample.tools = tools
             sample.tool_bytes = sample.byte_count
+            # 计时器跨请求累计。下一段正文的首片只标定起点，排除工具间隙。
+            sample.tool_seconds = None if sample.byte_count else 0.0
+            sample.seconds = sample.output = 0
             sample.next_read = 0.0
             sample.attempts = 0
         tip = self._visible_tip(ctx["card"])
@@ -133,6 +140,22 @@ class Insights(QObject):
             if tip.card_id == id(card) and not sip.isdeleted(tip) and tip.isVisible()
         ), None)
 
+    def _timed_rate(self, card, sample, metrics):
+        """Fox 的已完成请求独立计时，不能被卡片里残留的正文屏蔽。"""
+        tokens = metrics.get("timed_tokens", 0)
+        elapsed_ms = metrics.get("generation_ms", 0)
+        if not tokens or elapsed_ms < 100:
+            return None
+        if tokens > sample.timed_tokens and elapsed_ms > sample.timed_ms:
+            rate = (tokens - sample.timed_tokens) * 1000 / (elapsed_ms - sample.timed_ms)
+            rates = self.rates.setdefault(card, deque(maxlen=80))
+            # 迟到的实测时间替换超出本次请求区间的本地采样点。
+            while rates and rates[-1][0] >= elapsed_ms / 1000:
+                rates.pop()
+            rates.append((elapsed_ms / 1000, rate))
+            sample.timed_tokens, sample.timed_ms = tokens, elapsed_ms
+        return tokens * 1000 / elapsed_ms
+
     def sample(self, ctx):
         usage = ctx.get("token_usage") or {}
         seconds = (usage.get("generation_ms") or 0) / 1000
@@ -141,6 +164,8 @@ class Insights(QObject):
         context = usage.get("input") or usage.get("estimated_input")
         live = ctx.get("streaming")
         sample = None
+        metrics = {}
+        timed_rate = None
         if live:
             text = ctx.get("live_text") or ""
             delta = ctx.get("live_text_delta")
@@ -163,12 +188,19 @@ class Insights(QObject):
             elif sample.length != len(text):
                 sample.byte_count = len(text.encode("utf-8", "replace"))
             sample.length = len(text)
-            output, estimate = (sample.byte_count + 3) // 4, True
+            estimate = True
             if sample.context:
                 new_bytes = max(0, sample.byte_count - sample.snapshot_bytes)
                 context = sample.context + (new_bytes + 3) // 4
+            # 计速只用本次请求的新正文，前面请求的文字已计入 Fox 累计值。
+            output = (max(0, sample.byte_count - sample.tool_bytes) + 3) // 4
             seconds = ctx.get("live_gen_s") or 0
-            # 采样窗口使用出字秒数。首个片段没有时间跨度，不计入瞬时速率。
+            if sample.tools:
+                metrics = (sample.record or {}).get("context", {})
+                timed_rate = self._timed_rate(card, sample, metrics)
+                if sample.tool_seconds is None and output:
+                    sample.tool_seconds = seconds
+                seconds = max(0, seconds - (sample.tool_seconds or 0)) if output else 0
             if seconds - sample.seconds >= 0.1 and output > sample.output:
                 rates = self.rates.setdefault(card, deque(maxlen=80))
                 rates.append((sample.timed_ms / 1000 + seconds, (output - sample.output) / (seconds - sample.seconds)))
@@ -181,28 +213,18 @@ class Insights(QObject):
         speed = output / duration if output and duration and duration >= 0.1 else None
         output_label = ("≈" if estimate else "") + f"{output:,}" if output else "—"
         ttft = usage.get("ttft_ms")
-        if sample and sample.record and sample.tools:
-            metrics = sample.record["context"]
+        if sample and sample.tools:
             ttft = ttft or metrics.get("ttft_ms")
-            # 工具请求有计时才展示速度。任一请求缺少实测用量就标注估算。
             approximate = bool(metrics.get("output_is_estimate"))
-            if not output:
-                if reported := metrics.get("output_tokens"):
-                    output_label = ("≈" if approximate else "") + f"{reported:,}"
-                tokens = metrics.get("timed_tokens", 0)
-                elapsed_ms = metrics.get("generation_ms", 0)
-                if tokens and elapsed_ms >= 100:
-                    speed = tokens * 1000 / elapsed_ms
-                    estimate = approximate
-                    # 同一请求可被悬停刷新多次，只有新的计时区间才新增曲线点。
-                    if tokens > sample.timed_tokens and elapsed_ms > sample.timed_ms:
-                        rate = (tokens - sample.timed_tokens) * 1000 / (elapsed_ms - sample.timed_ms)
-                        rates = self.rates.setdefault(ctx["card"], deque(maxlen=80))
-                        rates.append((elapsed_ms / 1000, rate))
-                        sample.timed_tokens, sample.timed_ms = tokens, elapsed_ms
-            elif (prior := metrics.get("prior_output_tokens")) and metrics.get("results_at_send") == sample.tools:
-                extra = (max(0, sample.byte_count - sample.tool_bytes) + 3) // 4
-                output_label = ("≈" if extra or approximate else "") + f"{prior + extra:,}"
+            if not speed and timed_rate:
+                speed, estimate = timed_rate, approximate
+            prior = metrics.get("prior_output_tokens")
+            if prior and metrics.get("results_at_send") == sample.tools:
+                output_label = ("≈" if output or approximate else "") + f"{prior + output:,}"
+            elif reported := metrics.get("output_tokens"):
+                output_label = ("≈" if approximate else "") + f"{reported:,}"
+            elif sample.byte_count:
+                output_label = f"≈{(sample.byte_count + 3) // 4:,}"
         return dict(
             speed=("≈" if estimate else "") + f"{speed:.1f}" if speed else "—",
             output=output_label,
@@ -238,13 +260,13 @@ class Insights(QObject):
         # 常驻栏只统计本轮模型输出，输入和完整窗口预算留在详情中。
         output = stats["output"] if stats["output"] != "—" else ""
         if output:
-            output = _compact(output)
+            output = _compact(output, tokens=True)
             parts.append(output + " tok")
         if not parts:
             if not ctx.get("turn_id") or ctx.get("elapsed") is None:
                 return None
             parts.append("轮次统计")
-        return {"text": "  ·  ".join(parts), "decoration": (speed, output)}
+        return {"text": "  ".join(parts), "decoration": (speed, output)}
 
     def tooltip(self, ctx):
         tip = Details(ctx, self.sample(ctx))
@@ -294,6 +316,6 @@ def register_ui(registry):
     slots("register", slot="footer:stat", entry_id="fox-elapsed", provider=elapsed_info, priority=16, metadata={"immediate": True})
     slots(
         "register", slot="footer:stat", entry_id="fox-insights", provider=insights.footer,
-        metadata={"immediate": True, "paint": paint_metrics, "extra_width": 6, "tooltip_factory": insights.tooltip}, priority=15,
+        metadata={"immediate": True, "paint": paint_metrics, "extra_width": 8, "tooltip_factory": insights.tooltip}, priority=15,
     )
     insights.pool.on_dispose(insights.close)

@@ -139,6 +139,8 @@ class ExternalCalls:
                     "session_id": str(getattr(self, "session_id", "") or ""),
                 },
             )
+            if callable(check := getattr(self, "_check_tool_interjection", None)):
+                check()
             result = call(arguments)
             if strategy:
                 strategy.capture(tool_call_id, tool_name, arguments, result)

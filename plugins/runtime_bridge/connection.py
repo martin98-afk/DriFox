@@ -67,10 +67,14 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
     ):
         self.agent_runtime = runtime
         self.options = options
+        self._interjections = options.get("interjections")
+        self._delivery_request_id = self._interjections.request_id if self._interjections else ""
         self._client = None
         self.session_id = session_id
         self._messages = messages
         self._current_session_messages = list(session_messages)
+        self._initial_message_count = len(self._current_session_messages)
+        self._preview_reasoning = []
         self._current_tool_calls = {}
         self._llm_config = llm_config
         self._tools = self.tools = tools or []
@@ -104,6 +108,8 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         self.tool_messages = {}
         self._started = set()
         self._partial = ""
+        self._retry_pending = False
+        self.retry_status.connect(self._mark_retry, mode="direct")
         self._answer = ""
         self._last_usage = {}
         self.last_active = time.monotonic()
@@ -322,7 +328,41 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 raise RuntimeError(f"[tool_retry_exhausted] {self._failure_reason}")
             from .execution.inference import complete
 
-            return complete(self, self._client, messages, tools, getattr(self._session, "inference_policy", None))
+            policy = getattr(self._session, "inference_policy", None)
+            while True:
+                result = complete(self, self._client, messages, tools, policy)
+                if not result.get("interjected"):
+                    return result
+                self._resume_after_interjection(messages)
+
+    def _resume_after_interjection(self, messages):
+        """在同一次服务调用中换输入。插件无需理解取消原因或自行维护重发队列。"""
+        if self._cancelled():
+            raise InterruptedError("会话已结束")
+        client = self._client
+        # 只保留已显示的正文，不发布未验收内容、半截工具参数或隐藏思考。
+        # 该片段属于展示历史，不作为本次任务的模型答案重放。
+        with self._lock:
+            if self._partial:
+                self._current_session_messages.append(dict(
+                    role="assistant", content=self._partial, _turn_id=self._session_events.turn_id,
+                    _output_phase="process", _interrupted_by_user=True,
+                ))
+            self._partial = ""
+            self._preview_reasoning.clear()
+            self._retry_pending = False
+        # 被替换的推理没有完成一个工具轮，不占用下一轮的执行配额。
+        self._loop_round_count -= 1
+        pending = self._pending()
+        if not pending and client._has_pending_interject():
+            raise RuntimeError("未能接收插话，已暂停旧计划")
+        if pending:
+            client.include_interjection(messages, pending)
+        else:
+            # 插话抢先撤回，旧连接已关闭。清掉可见残片并按原任务重新推理。
+            self.output_phase_finished.emit("retry")
+        self._hook("PreAssistantMessage", {})
+        self._emit(dict(type="thinking"))
 
     def _pending(self):
         if self._cancelled():
@@ -366,7 +406,12 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             return "deny"
         return sandbox.sandbox_check_tool(tool_name, arguments, cfg, workdir=self._cwd)
 
+    def _check_tool_interjection(self):
+        if self._client and self._client._has_pending_interject():
+            raise PermissionError("用户已插话，未执行本次调用")
+
     def _begin(self, call_id, name, args, native):
+        self._check_tool_interjection()
         allowed = self._session_events.allowed_tools
         if allowed is not None and name not in allowed:
             raise PermissionError("本回合只读，禁止执行未授权工具")
@@ -409,6 +454,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             permitted = self._check_permission(name, args, call_id, self._session_events.turn_id, errors, nested=True)
         finally:
             self._progress.mark(call_id, "perm")
+        self._check_tool_interjection()
         if not permitted:
             raise InterruptedError("已中止")
         if errors:
@@ -445,6 +491,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 context["edit_history"] = self.tool_resources.native_edit_history(
                     self.session_id, call_id, name, target
                 )
+            self._check_tool_interjection()
             return {"ok": True, "context": context}
         except Exception as exc:
             return {"ok": False, "content": str(exc)}
@@ -454,6 +501,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             self._begin(call_id, name, args, False)
             if name == "question":
                 with self._permission_serializer:
+                    self._check_tool_interjection()
                     return {"ok": True, "content": self._nested_question(call_id, args, float("inf"))}
             result, value, ok = self._call_external(name, args, call_id, expected=self._mcp_targets.get(call_id))
             if result is not None:
@@ -462,15 +510,36 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         except Exception as exc:
             return {"ok": False, "content": str(exc)}
 
+    def _mark_retry(self, *_):
+        # 等真正有替代输出再撤掉旧片段。只拿到响应头就再次断流时，仍能保存原文。
+        self._retry_pending = True
+
     def _emit(self, event):
         if self._cancelled():
             return
         self.last_active = time.monotonic()
         kind = event["type"]
         text = event.get("text", "")
+        if kind == "partial":
+            # 失败收尾补齐 sink 尚未发出的尾段；不要再次追加已显示的前缀。
+            if text.startswith(self._partial):
+                text = text[len(self._partial):]
+                self._retry_pending = False
+            if not text:
+                return
+            kind = "delta"
+        if self._retry_pending and kind in ("delta", "reasoning", "assistant"):
+            self._retry_pending = False
+            # 插话会确认原来的半截正文，不属于重试的新输出。
+            if kind != "assistant" or event.get("calls") or text != self._partial:
+                self._partial = ""
+                self._preview_reasoning.clear()
+                self.output_phase_finished.emit("retry")
         if kind == "thinking":
             self.thinking_started.emit()
         elif kind == "reasoning":
+            if text:
+                self._preview_reasoning.append(text)
             self.reasoning_content_received.emit(text)
         elif kind == "delta":
             self._partial += text
@@ -514,7 +583,10 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                     "output": usage.get("completion_tokens", 0),
                     "total": usage.get("total_tokens", 0),
                 }
-                self.context_updated.emit(int(usage.get("prompt_tokens", 0)), int(event.get("limit", 0)), True)
+                # 有些运行时用全零的 usage 表示未上报，不能把它当权威值清空圆环。
+                prompt = int(usage.get("prompt_tokens") or 0)
+                if prompt > 0:
+                    self.context_updated.emit(prompt, int(event.get("limit") or 0), True)
                 self._session_events.emit("usage", usage=usage)
             if limit := event.get("limit"):
                 msg.setdefault("token_usage", {})["limit"] = limit
@@ -525,7 +597,10 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 self.content_received.emit(text)
             if self._client:
                 self._client.attach_response_metadata(msg)
-            self._current_session_messages.append(msg)
+            with self._lock:
+                self._current_session_messages.append(msg)
+                self._partial = ""
+                self._preview_reasoning.clear()
             if audit := self._runtime_audit():
                 from .execution.runtime_audit import fingerprint, project
 
@@ -533,7 +608,6 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 if not calls and msg["content"]:
                     audit.answer(fingerprint(msg["content"]))
             self._answer = msg["content"]
-            self._partial = ""
             self.output_phase_finished.emit(msg["_output_phase"])
         elif kind == "result":
             cid = event["id"]
@@ -619,6 +693,8 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             if self._closed.is_set():
                 return
             self._closed.set()
+            if self._interjections:
+                self._interjections.close()
         try:
             if self._turn_snapshot:
                 store, before = self._turn_snapshot
@@ -627,7 +703,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                     store.finish(before, self.session_id)
                 except Exception:
                     logger.exception("回合快照保存失败")
-            if self._is_cancelled:
+            if self._is_cancelled or (self._interjections and self._client and self._client._has_pending_interject()):
                 from .dependencies import model_exchange_api
 
                 ModelExchange = model_exchange_api.ModelExchange
@@ -643,6 +719,21 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                     self.finished_with_content.emit(self._answer)
         finally:
             self.finished.emit()
+
+    def context_preview(self):
+        """只读预览。未配齐的并行工具批次不能用中断占位补齐，也不提前写入历史。"""
+        with self._lock:
+            if self._cancelled():
+                return None
+            messages = self._current_session_messages
+            end = len(messages)
+            if (self._calls or self._batch) and end and messages[-1].get("tool_calls"):
+                end -= 1
+            history = messages[:end] if end > self._initial_message_count else None
+            partial = None
+            if self._partial or self._preview_reasoning:
+                partial = dict(role="assistant", content=self._partial, reasoning_content="".join(self._preview_reasoning))
+            return history, partial
 
     def get_interrupted_messages(self):
         with self._lock:

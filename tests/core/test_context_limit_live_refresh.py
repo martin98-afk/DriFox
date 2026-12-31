@@ -89,6 +89,105 @@ def test_budget_change_back_and_forth(budget_from_config):
     assert back == first, f"改回原值应回到原预算 {first}，实际 {back}"
 
 
+def test_runtime_preview_uses_generic_events_and_waits_for_matching_tool_results():
+    from tests.runtime_probe import runtime_port
+
+    port = runtime_port([], [], {}, session_id="s1", agent_runtime=SimpleNamespace(id="other"))
+    port._emit({"type": "reasoning", "text": "正在检查"})
+    port._emit({"type": "delta", "text": "这是正文"})
+    assert port.context_preview() == (
+        None, {"role": "assistant", "content": "这是正文", "reasoning_content": "正在检查"}
+    )
+    port._session_events = MagicMock(turn_id="turn", review=None)
+    port._runtime_audit = lambda: None
+    updates = []
+    port.context_updated.connect(lambda *args: updates.append(args), mode="direct")
+    port._emit({
+        "type": "assistant", "calls": [{"id": "a", "name": "read", "arguments": {}}],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0}, "limit": 950000,
+    })
+    assert not updates
+    assert port.context_preview() == (None, None)
+    port._calls.clear()
+    port._batch["a"] = {"role": "tool", "tool_call_id": "a", "content": "结果"}
+    assert port.context_preview() == (None, None)
+    port._current_session_messages.append(port._batch.pop("a"))
+    history, partial = port.context_preview()
+    assert len(history) == 2 and partial is None
+    assert history is not port._current_session_messages
+    port._closed.set()
+    assert port.context_preview() is None
+
+
+def test_ring_preview_tracks_uncommitted_tools_and_stream_without_mutating_history(budget_from_config):
+    engine, session = _make_engine(budget_fn=budget_from_config)
+    config = _cfg(128000)
+    initial = engine.get_context_usage_snapshot(session, config)
+    history = [
+        *session.messages,
+        {"role": "assistant", "content": "检查", "tool_calls": [
+            {"id": "read1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "read1", "content": "文件内容" * 100},
+    ]
+    preview = MagicMock(return_value=(history, None))
+    worker = SimpleNamespace(session_id=session.session_id, context_preview=preview)
+    engine._conversation_executor = SimpleNamespace(_current_worker=worker)
+    tools = engine.get_context_usage_snapshot(session, config)
+    assert tools["used_tokens"] > initial["used_tokens"]
+    assert any(row["key"] == "tool" for row in tools["breakdown"])
+    previous = tools["used_tokens"]
+    for size in (20, 200):
+        preview.return_value = history, {"role": "assistant", "content": "流式输出" * size}
+        current = engine.get_context_usage_snapshot(session, config)
+        assert current["input_tokens"] == tools["used_tokens"]
+        assert current["used_tokens"] > previous
+        assert current["used_tokens"] == current["normal_tokens"] + current["compacted_tokens"]
+        previous = current["used_tokens"]
+    preview.return_value = history, None
+    assert engine.get_context_usage_snapshot(session, config) == tools
+    assert len(session.messages) == 1
+    worker.session_id = "other"
+    assert engine.get_context_usage_snapshot(session, config) == initial
+
+
+def test_ring_prompt_boundary_excludes_already_counted_tool_iterations(budget_from_config):
+    engine, session = _make_engine(budget_fn=budget_from_config)
+    config = _cfg(128000)
+    last = {"role": "assistant", "content": "最终回复", "token_usage": {"input": 6000}}
+    before = list(session.messages)
+    session.messages = [*before, last]
+    expected = engine.get_context_usage_snapshot(session, config, 6000, 1, True)
+    session.messages = [*before, {"role": "assistant", "content": "上轮" * 100}, last]
+    actual = engine.get_context_usage_snapshot(session, config, 6000, 1, True)
+    assert actual["used_tokens"] == expected["used_tokens"] > 6000
+
+
+def test_live_ring_coalesces_updates_and_discards_old_session_callback(monkeypatch):
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, QTimer
+
+    window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    window.context_usage_ring = object()
+    window._is_streaming = True
+    window._displayed_session_id = "a"
+    window._refresh_context_usage_indicator = MagicMock()
+    pending = []
+    monkeypatch.setattr(QTimer, "singleShot", lambda _, callback: pending.append(callback))
+    for _ in range(50):
+        window._schedule_live_context_usage()
+    assert len(pending) == 1
+    window._displayed_session_id = "b"
+    window._schedule_live_context_usage()
+    pending.pop(0)()
+    window._refresh_context_usage_indicator.assert_not_called()
+    pending.pop(0)()
+    window._refresh_context_usage_indicator.assert_called_once_with(force=True)
+    window._schedule_live_context_usage()
+    window._is_streaming = False
+    pending.pop()()
+    window._refresh_context_usage_indicator.assert_called_once()
+
+
 def test_same_config_still_hits_cache(budget_from_config):
     """同配置重复调用结果稳定（缓存命中路径不破坏一致性）"""
     engine, session = _make_engine(budget_fn=budget_from_config)

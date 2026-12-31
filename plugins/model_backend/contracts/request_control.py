@@ -62,7 +62,8 @@ def network_cause(error: BaseException) -> BaseException:
 
 class RequestControl:
     def __init__(self, cancelled: Callable[[], bool], timeout: float = REQUEST_TIMEOUT, attempts: int = MAX_SENDS):
-        self.cancelled = cancelled
+        self.interrupted = threading.Event()
+        self.cancelled = lambda: self.interrupted.is_set() or cancelled()
         self.deadline = time.monotonic() + timeout
         parent = current_request()
         if parent:
@@ -134,6 +135,7 @@ class RequestControl:
         left = self.remaining()
         if sock is not None:
             with self._lock:
+                self.remaining()
                 self._socket = sock
             if self._watcher is None:
                 self._watcher = threading.Thread(target=self._watch, name="ModelRequestGuard", daemon=True)
@@ -146,15 +148,22 @@ class RequestControl:
                     self._socket = None
             self.remaining()
 
+    def interrupt(self) -> None:
+        """只唤醒当前请求持有的同步 I/O，连接归还池后绝不碰它。"""
+        self.interrupted.set()
+        self._wake_io()
+
+    def _wake_io(self) -> None:
+        with self._lock:
+            if self._socket is not None:
+                try:
+                    self._socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
     def _watch(self) -> None:
         while not self._stop.wait(0.1):
             if time.monotonic() < self.deadline and not self.cancelled():
                 continue
-            with self._lock:
-                if self._socket is not None:
-                    try:
-                        # 只唤醒阻塞读写，socket 的 close 始终由网络线程负责。
-                        self._socket.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
+            self._wake_io()
             return
