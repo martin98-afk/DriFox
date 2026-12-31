@@ -43,11 +43,27 @@ class SessionList:
     def get_all_sessions(self):
         return list(self.client._read("sessions"))
 
+    def get_session_ids(self):
+        try:
+            return tuple(self.client._read("session_ids"))
+        except ValueError as exc:
+            # 桌面与执行进程分别热更新，只有旧后端不认识此只读操作时才回退。
+            if str(exc) != "未知会话状态":
+                raise
+            return tuple(session.session_id for session in self.get_all_sessions())
+
     def set_current_session(self, session):
         self.client.set_current_session(session)
 
     def create_new_session(self):
         return self.client.create_session(trigger_hook=False)
+
+
+def session_ids(manager):
+    """纯成员查询走轻量状态；保留其它本机会话管理器的旧接口。"""
+    if isinstance(manager, SessionList):
+        return manager.get_session_ids()
+    return tuple(session.session_id for session in manager.get_all_sessions() or ())
 
 
 class Workspace:

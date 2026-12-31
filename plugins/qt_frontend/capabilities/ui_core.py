@@ -8,6 +8,7 @@ from typing import Any
 from loguru import logger
 
 from ..dependencies import info_bar_guard
+from ..session_client import session_ids
 
 
 def _resolve_tab_window():
@@ -149,11 +150,11 @@ def _live_session(window_id, session_id):
     # [统一会话] 单窗口多活跃会话：目标会话可以是窗口内任意会话（含后台运行会话），
     # 不再只认窗口当前会话；会话存在（SessionManager 持有）即解析成功。
     try:
-        sessions = win.session_manager.get_all_sessions() or []
+        sessions = session_ids(win.session_manager)
     except Exception:
         sessions = []
-    for s in sessions:
-        if str(getattr(s, "session_id", "") or "") == str(session_id):
+    for sid in sessions:
+        if str(sid or "") == str(session_id):
             return win
     current = win.session_manager.get_current_session()
     return win if current and str(getattr(current, "session_id", "") or "") == str(session_id) else None
@@ -446,8 +447,8 @@ def _question_control(host: Any, ctx: Any):
         except Exception:  # noqa: BLE001
             pass
         try:
-            for s in win.session_manager.get_all_sessions() or []:
-                if str(getattr(s, "session_id", "") or "") == sid:
+            for session_id in session_ids(win.session_manager):
+                if str(session_id or "") == sid:
                     return True
         except Exception:  # noqa: BLE001
             pass

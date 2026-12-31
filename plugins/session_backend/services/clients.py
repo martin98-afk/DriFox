@@ -275,6 +275,17 @@ class Client:
             return backend._ui_session_id
         if name == "sessions":
             return tuple(backend.session_manager.get_all_sessions())
+        if name == "session_ids":
+            # 列表成员检查不得触发已经释放的会话消息重新加载。
+            return tuple(session.session_id for session in backend.session_manager.get_all_sessions())
+        if name == "context_usage_by_id":
+            # 与普通请求中的 ChatSession 解析使用同一客户端和查找规则。
+            # 未命中由前端提交原记录；禁止从另一个窗口借用会话。
+            sid, *rest = args
+            session = backend._session_by_id(sid)
+            if session is None:
+                return False, None
+            return True, _READS["get_context_usage_snapshot"](backend, session, *rest, **kwargs)
         if name == "owned":
             return frozenset(backend._owned_session_ids) | backend._session_runners.keys()
         if name == "project":

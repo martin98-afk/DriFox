@@ -1,9 +1,11 @@
 """可编辑的会话投影，所有修改均按客户端归属和运行状态提交。"""
 
+import json
+from collections import deque
 from contextlib import ExitStack
 from copy import deepcopy
-from threading import RLock
 from functools import partial
+from threading import RLock
 
 from ..core.conversation import action_queue
 from ..core.conversation.chat_session import ChatSession
@@ -89,6 +91,40 @@ class Projection:
         self.last = None
         self.stats = None
         self.lock = RLock()
+        # 通知已发送但 UI 正在同步调用时尚未派发：缓存短小的增量回执，
+        # 不为每个版本保留全量历史。编码预算 8 × 64 KiB，超限退回原快照。
+        self.recent = deque(maxlen=8)
+        self.replay_enabled = False
+
+    def _remember(self, delta):
+        if not self.replay_enabled:
+            return
+        if "record" in delta:
+            self.recent.clear()
+            return
+        try:
+            encoded = json.dumps(delta, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+        except (TypeError, ValueError, OverflowError):
+            self.recent.clear()
+            return
+        if len(encoded) <= 64 * 1024:
+            self.recent.append((delta["version"], deepcopy(delta)))
+        else:
+            self.recent.clear()
+
+    def reply(self, version, *, replay=False):
+        with self.lock:
+            if replay:
+                self.replay_enabled = True
+            if version == self.version:
+                return self.update()
+            if replay and self.recent and self.recent[0][0] <= version + 1 <= self.version:
+                # 同步命令也可能引入新的变更，先生成当前版本再判断回执是否连续。
+                self.update()
+                pending = [(v, data) for v, data in self.recent if v > version]
+                if pending and pending[0][0] == version + 1 and pending[-1][0] == self.version:
+                    return {"replay": [deepcopy(packet) for _, packet in pending]}
+            return self.update(full=True)
 
     def update(self, *, full=False):
         with self.lock:
@@ -121,7 +157,9 @@ class Projection:
                 self.stats = deepcopy(stats)
                 delta["cache"] = stats
             self.version += 1
-            return dict(version=self.version, sid=sid, **delta)
+            packet = dict(version=self.version, sid=sid, **delta)
+            self._remember(packet)
+            return packet
 
 
 def open_client(scope, action, refresh):
@@ -244,7 +282,7 @@ def open_client(scope, action, refresh):
             client.command("set_tool_permission_controller", controller)
         controller.restore_snapshot(snapshot)
 
-    def request(name, args, kwargs, sessions, edits=None, version=0, policy=None):
+    def request(name, args, kwargs, sessions, edits=None, version=0, policy=None, *, replay=False):
         if clients.by_scope(scope) is not client:
             raise LookupError("会话连接已关闭")
         if name in ("replace_sessions", "set_tool_permission_controller", "attach", "detach"):
@@ -265,7 +303,7 @@ def open_client(scope, action, refresh):
             state = client.state("session_snapshot", kwargs.get("_target_session_id")) if result else {}
             result = bool(result), bool(state.get("queued") and not state.get("running"))
         # 同步命令可先于已排队的变更通知返回。用版本号保证返回时当前会话已经切换。
-        delta = projection.update(full=version != projection.version) if edits is not None else None
+        delta = projection.reply(version, replay=replay) if edits is not None else None
         return _project(name, result), skipped, delta
 
     with stack:
@@ -281,6 +319,8 @@ def open_client(scope, action, refresh):
     # 客户端仅保留操作和标识，不持有执行器。
     return dict(
         token=token,
+        delta_replay=True,
+        context_usage_by_id=True,
         snapshot=partial(projection.update, full=True),
         request=request,
         subscribe=subscribe,

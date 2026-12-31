@@ -76,6 +76,7 @@ _cleanup_global_lru_caches = memory_governor._cleanup_global_lru_caches
 from .dependencies import base_tokens
 from .dependencies import tool_permission_controller
 from . import window_registry
+from .session_client import session_ids
 
 
 from .dependencies import base_state
@@ -7170,8 +7171,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             try:
                 sm = getattr(inst, "session_manager", None)
                 if sm is not None:
-                    for s in sm.get_all_sessions() or []:
-                        sid = str(getattr(s, "session_id", "") or "")
+                    for session_id in session_ids(sm):
+                        sid = str(session_id or "")
                         if sid:
                             active_ids.add(sid)
             except Exception:
@@ -12939,7 +12940,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         hm = getattr(self, "history_manager", None)
         if hm is None or not hasattr(hm, "release_messages_except"):
             return
-        active_ids = {s.session_id for s in self.session_manager.get_all_sessions()}
+        active_ids = set(session_ids(self.session_manager))
         released = hm.release_messages_except(active_ids)
         if released:
             logger.debug(f"[Memory] 已释放 {released} 个非活跃会话的消息数据")
@@ -16738,7 +16739,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _cleanup_session_card_cache(self):
 
-        all_session_ids = {s.session_id for s in self.session_manager.get_all_sessions()}
+        all_session_ids = set(session_ids(self.session_manager))
         cleanup_stale_card_cache(self._session_card_cache, all_session_ids, constants.MAX_SESSION_CARD_CACHE_SIZE)
 
     def _is_widget_alive(self, widget: Optional[QWidget]) -> bool:
@@ -22535,9 +22536,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             else prepared[0]
         )
         live_session = (self.__dict__.get("_temp_sessions") or {}).get(session_id)
-        if not session_record and live_session is None and not any(
-            item.session_id == session_id for item in self.session_manager.get_all_sessions()
-        ):
+        if not session_record and live_session is None and session_id not in session_ids(self.session_manager):
             # 首问写入前切页，当前槽已被新会话替换，原会话仍由运行中的引擎持有。
             if self._session_is_running(session_id):
                 live_session = self.backend.session_by_id(session_id)
@@ -25604,8 +25603,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not sid:
             return False
         try:
-            for s in self.session_manager.get_all_sessions() or []:
-                if str(getattr(s, "session_id", "") or "") == sid:
+            for session_id in session_ids(self.session_manager):
+                if str(session_id or "") == sid:
                     return True
         except Exception:  # noqa: BLE001 - 会话表不可用继续看其余判据
             pass
@@ -26493,6 +26492,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _reconcile_injected_interject_cards(self, messages: List[Dict[str, Any]]) -> bool:
         """把已落入会话的插话临时卡绑定到正式消息批次，避免滚动时重复建卡。"""
+        pending = []
+        for layout_index in range(self.chat_layout.count()):
+            item = self.chat_layout.itemAt(layout_index)
+            card = item.widget() if item else None
+            if isinstance(card, MessageCard) and card.role == "user" and getattr(card, "_interject_pending", False):
+                pending.append(card)
+        if not pending:
+            return False  # 普通回复没有临时插话卡，不扫描、规范化或分组整个历史。
         batch_by_turn_id = {}
         batches = engine_messages.group_messages_for_display(messages)
         for batch_index, batch in enumerate(batches):
@@ -26502,13 +26509,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     batch_by_turn_id[turn_id] = (batch_index, batch[0])
 
         reconciled = False
-        for layout_index in range(self.chat_layout.count()):
-            item = self.chat_layout.itemAt(layout_index)
-            card = item.widget() if item else None
-            if not isinstance(card, MessageCard) or card.role != "user":
-                continue
-            if not getattr(card, "_interject_pending", False):
-                continue
+        for card in pending:
             turn_id = getattr(card, "_turn_id", None)
             batch = batch_by_turn_id.get(turn_id)
             if batch is None:
@@ -30044,7 +30045,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             hm = getattr(self, "history_manager", None)
             if hm is not None and hasattr(hm, "release_messages_except"):
                 own_ids = (
-                    {s.session_id for s in self.session_manager.get_all_sessions()}
+                    set(session_ids(self.session_manager))
                     if self.session_manager
                     else set()
                 )

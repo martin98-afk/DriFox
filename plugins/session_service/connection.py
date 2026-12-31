@@ -150,6 +150,11 @@ class SessionViews:
     def _refresh(self, token, delta):
         if not delta or token not in self.clients:
             return
+        if "replay" in delta:
+            # 重放逐条经过原冲突守卫；迟到的同版通知自然被忽略。
+            for packet in delta["replay"]:
+                self._refresh(token, packet)
+            return
         version = delta["version"]
         last = self.versions.get(token, 0)
         if version <= last:
@@ -169,12 +174,19 @@ class SessionViews:
                 base[key] = deepcopy(value)
             if "tail" in delta:
                 offset, tail = delta["tail"]
-                if offset > len(base["messages"]):
+                if not 0 <= offset <= len(base["messages"]):
                     self._refresh(token, self.clients[token]["snapshot"]())
                     return
                 base["messages"][offset:] = deepcopy(tail)
-                if session.messages != base["messages"]:
-                    session.messages = deepcopy(base["messages"])
+                local = session.messages
+                if local != base["messages"]:
+                    # 保留会话自己持有且未变化的前缀，只复制新尾部。基线仍独立，
+                    # 若本地曾修改前缀则沿用全量权威回填，原来的冲突规则不变。
+                    prefix = local[:offset]
+                    if prefix == base["messages"][:offset]:
+                        session.messages = prefix + deepcopy(base["messages"][offset:])
+                    else:
+                        session.messages = deepcopy(base["messages"])
         if "cache" in delta:
             self.stats[token] = delta["cache"]
         self.versions[token] = version
@@ -204,7 +216,10 @@ class SessionViews:
                 changed = {k: v for k, v in current.items() if k != "message_count" and base[k] != v}
                 if changed:
                     edits[sid] = changed
-        request = self.clients[token]["request"]
+        client = self.clients[token]
+        request = client["request"]
+        # 新旧进程可分别热更。旧 worker 不接受新增的可选参数。
+        options = {"replay": True} if op == "command" and client.get("delta_replay") else {}
         policy = kwargs.pop("_permission_snapshot", None) if name == "send_message_to_engine" else None
         payload = name, args, kwargs, positions, edits if op == "command" else None, self.versions.get(token, 0), policy
         if settled is not None:
@@ -222,9 +237,9 @@ class SessionViews:
                 else:
                     settled(sent, None, queued)
 
-            submit(request, complete, *payload)
+            submit(request, complete, *payload, **options)
             return
-        return self._accept(token, name, args, edits, request(*payload))
+        return self._accept(token, name, args, edits, request(*payload, **options))
 
     def _accept(self, token, name, args, edits, reply):
         result, skipped, delta = reply
@@ -322,4 +337,19 @@ class SessionViews:
                 self._refresh(token, self.clients[token]["snapshot"]())
             sid = self.current.get(token)
             return self.views[token][sid][0] if sid else None
+        if (
+            name == "get_context_usage_snapshot"
+            and args
+            and isinstance(args[0], chat_session.ChatSession)
+            and self.clients[token].get("context_usage_by_id")
+        ):
+            session = args[0]
+            view = self.views[token].get(session.session_id)
+            if view is not None and view[0] is session:
+                found, result = self._request(
+                    "state", token, "context_usage_by_id", (session.session_id, *args[1:]), kwargs
+                )
+                if found:
+                    return result
+                # 后端可能刚淘汰了会话，保持原来从完整记录构造临时视图的语义。
         return self._request("state", token, name, args, kwargs)

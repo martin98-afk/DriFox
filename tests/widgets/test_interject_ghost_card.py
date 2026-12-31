@@ -355,3 +355,22 @@ def test_mail_before_interject_stays_on_original_reply(qapp):
     finally:
         container.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def test_no_pending_interject_skips_history_regroup(qapp, monkeypatch):
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+
+    container = QWidget()
+    layout = QVBoxLayout(container)
+    card = MessageCard(parent=container, role="user")
+    layout.addWidget(card)
+    win = mw.OpenAIChatToolWindow.__new__(mw.OpenAIChatToolWindow)
+    win.chat_layout = layout
+    def unexpected(*args, **kwargs):
+        raise AssertionError("没有插话卡时不应重新分组历史")
+    monkeypatch.setattr(mw, "engine_messages", type("Probe", (), {"group_messages_for_display": staticmethod(unexpected)})())
+    try:
+        assert win._reconcile_injected_interject_cards([{"role": "user", "content": "历史"}]) is False
+    finally:
+        container.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
