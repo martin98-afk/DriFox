@@ -71,6 +71,8 @@ class SessionModel(ModelExchange):
 
     def attach_response_metadata(self, message):
         self._attach_model_meta(message)
+        if metrics := self.__dict__.pop("_last_transport_metrics", None):
+            message["_model_transport"] = metrics
         if self._last_llm_elapsed_ms > 0:
             message["elapsed_ms"] = max(0.1, round(self._last_llm_elapsed_ms, 1))
             if self._last_ttft_ms > 0:
@@ -135,6 +137,7 @@ class SessionModel(ModelExchange):
         self.messages = self._live_messages = messages
         self.tools = [{"type": "function", "function": fn} if "function" not in fn else fn for fn in tools]
         self._last_usage = None
+        self._last_transport_metrics = None
         self._last_llm_elapsed_ms = self._last_ttft_ms = 0.0
         if self._feedback:
             self._steering.append(

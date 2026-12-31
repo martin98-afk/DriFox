@@ -37,6 +37,8 @@ class TurnTransport:
         self.ws = ResponsesSocket()
         self.scope = None
         self.files = None
+        self.negotiated = None
+        self.image_mode = None
         self.compression_disabled = False
         self.files_disabled = False
 
@@ -56,6 +58,8 @@ class TurnTransport:
             self.close()
             self.ws.retry_after = 0
             self.compression_disabled = self.files_disabled = False
+            self.negotiated = None
+            self.image_mode = None
             self.scope = scope
         control.transport_session = self
         control.encoding = ""
@@ -77,11 +81,30 @@ class TurnTransport:
 
             self.files = ImageFiles.for_route(base, protocol, key, auth, config.get("模型名称"), client)
 
+    def observe_encoding(self, url, advertised):
+        # RFC 9110 §12.5.3，仅采信同一资源显式声明的请求编码。忽略通配符、带权配置。
+        self.negotiated = None
+        if url.scheme == "https" and not self.compression_disabled:
+            supported = {token.strip().lower() for token in advertised.split(",")}
+            for encoding in ("zstd", "gzip"):
+                if encoding in supported:
+                    self.negotiated = (url, encoding)
+                    break
+
+    def request_encoding(self, url):
+        if self.negotiated and self.negotiated[0] == url and not self.compression_disabled:
+            return self.negotiated[1]
+        return ""
+
+    def observe_image_mode(self, mode):
+        if self.scope and self.scope[0] in (_CODEX, _OPENAI) and mode in ("enabled", "disabled"):
+            self.image_mode = mode
+
     def responses(self, kwargs, control, observe):
         if not self.ws_url:
             return None
-        body = {k: v for k, v in kwargs.items() if k not in ("extra_headers", "timeout")}
-        return self.ws.open_stream(self.ws_url, self.headers, body, control, observe)
+        body = {k: v for k, v in kwargs.items() if k not in ("extra_headers", "timeout", "stream", "background")}
+        return self.ws.open_stream(self.ws_url, self.headers, body, control, observe, self.image_mode)
 
     def prepare_images(self, messages, control):
         if not self.files or self.files_disabled:

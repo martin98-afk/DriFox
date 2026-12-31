@@ -254,6 +254,8 @@ class OpenAIResponsesTransport:
             kwargs["timeout"] = httpx.Timeout(limit, connect=min(60.0, limit))
             if request_observer is not None:
                 request_observer(kwargs)
+            if turn and turn.image_mode:
+                return client.responses.create(**kwargs, extra_body={"image": {"context_compression": turn.image_mode}})
             return client.responses.create(**kwargs)
 
         try:
@@ -448,6 +450,8 @@ class OpenAIResponsesTransport:
                 resp = _ev_get(event, "response", None) or {}
                 for output_index, item in enumerate(_ev_get(resp, "output") or ()):
                     yield from summaries.complete(item, output_index)
+                if turn := getattr(current_request(), "transport_session", None):
+                    turn.observe_image_mode(_ev_get(_ev_get(resp, "image"), "context_compression"))
                 usage = _usage_dict(_ev_get(resp, "usage", None))
                 if usage:
                     yield StreamEvent(type="usage", usage=usage)
@@ -460,7 +464,7 @@ class OpenAIResponsesTransport:
             if etype in ("response.failed", "error"):
                 err = _ev_get(event, "error", None)
                 if err is None:
-                    err = _ev_get(_ev_get(event, "response", None) or {}, "error", None)
+                    err = _ev_get(_ev_get(event, "response", None) or {}, "error", None) or event
                 if isinstance(err, dict):
                     message = err.get("message", "")
                     code = err.get("code", "")

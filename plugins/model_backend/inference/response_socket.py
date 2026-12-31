@@ -71,7 +71,8 @@ class ResponsesSocket:
         if socket is not None:
             try:
                 socket.close()
-            except OSError:
+            except Exception:
+                # 关闭已断开的连接不应覆盖原始错误。
                 pass
 
     def _open(self, url, headers, control):
@@ -96,7 +97,7 @@ class ResponsesSocket:
         self.opened = self.used = time.monotonic()
         return True
 
-    def open_stream(self, url, headers, body, control: RequestControl, observe):
+    def open_stream(self, url, headers, body, control: RequestControl, observe, image_mode=None):
         start = time.monotonic()
         if not self._open(url, headers, control):
             return None
@@ -116,6 +117,9 @@ class ResponsesSocket:
                 reason = "unchanged"
         for _ in range(2):
             payload = dict(body, type="response.create")
+            if image_mode:
+                # 使用服务端刚才实际选择的值，不应让 auto → 等效显式值触发全量重传。
+                payload["image"] = {"context_compression": image_mode}
             if reason == "delta":
                 payload.update(previous_response_id=self.response_id, input=items[len(self.baseline):])
             request = orjson.dumps(payload)

@@ -1420,6 +1420,68 @@ def test_handoff_action_from_current_session_switches_to_new_session(flow, monke
     finally:
         queue.clear(wid)
 
+def test_followup_waits_for_first_dispatch(flow, monkeypatch):
+    """首条还在准备附件或等钩子时，排队的第二条不能抢先启动。"""
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    mw._create_new_session(force_in_place=True)
+    sid = mw._current_session_id
+    flow["history_sids"].add(sid)
+    engine = flow["engines"][sid]
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    callbacks = []
+    monkeypatch.setattr(mw, "_schedule_session_send", lambda *args: callbacks.append(args[-1]))
+    mw._on_send_clicked("第一条")
+    assert len(callbacks) == 1 and mw._deferred_send_pending
+    mw._schedule_busy_send("第二条", [], "queue", False)
+    qtbot.waitUntil(lambda: bool(mw._pending_entries_for(sid) or engine.sent))
+    qtbot.wait(50)
+    assert not engine.sent
+    callbacks.pop()()
+    qtbot.waitUntil(lambda: bool(engine.sent))
+    assert [text for text, _ in engine.sent] == ["第一条"]
+    qtbot.waitUntil(lambda: bool(mw.backend.session_snapshot(sid)["pending_turn_ids"]))
+    engine.emit("stream_finished", "第一条完成")
+    qtbot.waitUntil(lambda: len(engine.sent) == 2)
+    assert [text for text, _ in engine.sent] == ["第一条", "第二条"]
+    engine.emit("stream_finished", "第二条完成")
+
+
+def test_followup_stop_before_busy_dispatch(flow, monkeypatch):
+    """点停止后，下一拍才执行的排队回调不能自行重启任务。"""
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    session, engine = _start_first_turn(flow, monkeypatch)
+    mw.input_area.setPlainText("第二条")
+    mw._schedule_busy_send("第二条", [], "queue", False)
+    mw._on_stop_clicked()
+    qtbot.wait(150)
+    assert [text for text, _ in engine.sent] == ["第一问"]
+    assert not mw._is_streaming and not mw.backend.session_snapshot(session.session_id)["running"]
+    assert mw.input_area.toPlainText() == "第二条"
+
+
+def test_followup_background_drop_can_be_removed(flow, monkeypatch):
+    """后台停止后被服务退回的队列项，回到前台仍能手动移除。"""
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    session, engine = _start_first_turn(flow, monkeypatch)
+    sid = session.session_id
+    session.messages.append({"role": "user", "content": "第一问"})
+    engine.emit("messages_updated", list(session.messages))
+    mw._enqueue_pending_message("退回这条", [])
+    entry = mw._pending_entries_for(sid)[0]
+    qtbot.waitUntil(lambda: entry.get("state") == "queued")
+    mw._create_new_session(force_in_place=True)
+    flow["history_sids"].add(mw._current_session_id)
+    assert mw._current_session_id != sid
+    assert flow["svc"].drop_pending(sid) == 1
+    mw._switch_to_session_by_id(sid)
+    assert mw._current_session_id == sid
+    qtbot.wait(50)
+    assert entry in mw._pending_entries_for(sid)
+    mw._on_queue_remove_requested(entry["id"])
+    assert entry not in mw._pending_entries_for(sid)
+    engine.emit("stream_finished", "完成")
+
+
 def test_pending_queue_is_per_session_and_background_finish_continues(flow):
     """排队消息按会话归属：切会话不丢；旧会话后台流结束自动定向续发到它自己的会话。"""
     from plugins.session_events.activity import ActivityState

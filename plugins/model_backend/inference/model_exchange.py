@@ -1845,6 +1845,8 @@ class ModelExchange(session_events_api.TurnSignals):
 
         在 run() 的 finally 里调用，把释放留给本 worker 线程；cleanup() 只
         置空引用，不再持有可析构的 client。"""
+        if transport := self.__dict__.get("_turn_transport"):
+            transport.close()
         with self._stream_lock:
             client = self._http_client
             self._http_client = None
@@ -3054,6 +3056,8 @@ class ModelExchange(session_events_api.TurnSignals):
 
     def _make_api_call(self, messages: List[Dict], use_cache: bool = True) -> tuple[bool | None, bool | None]:
         control = RequestControl(lambda: self._is_cancelled or self._lifetime_expired())
+        self._last_transport_metrics = None
+        started = time.monotonic()
         gate = self.__dict__.get("_interjections")
         listener = gate.listening(control.interrupt, self._has_pending_interject) if gate else nullcontext()
         with control.activate(), listener:
@@ -3082,7 +3086,14 @@ class ModelExchange(session_events_api.TurnSignals):
                     if control.file_stats["bytes"] or control.file_stats["reused"]:
                         metrics["files"] = control.file_stats
                     usage = getattr(self, "_last_usage", None) or {}
+                    metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
+                    metrics["input_tokens"] = usage.get("prompt_tokens")
                     metrics["cache_read_tokens"] = usage.get("cache_read")
+                    tracker = getattr(self, "_cache_tracker", None)
+                    if usage and isinstance(tracker, CacheHitRateTracker) and (stats := tracker.get_last_stats()):
+                        metrics["cache_read_tokens"] = stats.cache_read_tokens if stats.cache_reported else None
+                    if control.transport_session and control.transport_session.image_mode:
+                        metrics["image_context_compression"] = control.transport_session.image_mode
                     metrics["ttft_ms"] = getattr(self, "_last_ttft_ms", 0) or None
                     self._last_transport_metrics = metrics
                     logger.info("[ModelTransport] {}", metrics)

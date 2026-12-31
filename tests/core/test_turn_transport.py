@@ -73,7 +73,7 @@ def socket_peer(monkeypatch):
                 output = [{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]
                 ws.send(json.dumps({"type":"response.output_text.delta","delta":"ok"}))
             ws.send(json.dumps({"type":"response.completed","response":{"id":rid,"output":output,
-                "usage":{"input_tokens":120,"output_tokens":5,"input_tokens_details":{"cached_tokens":100}}}}))
+                "image":{"context_compression":"enabled"}, "usage":{"input_tokens":120,"output_tokens":5,"input_tokens_details":{"cached_tokens":100}}}}))
     with serve(handler, "127.0.0.1", 0) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -88,12 +88,36 @@ def socket_peer(monkeypatch):
             thread.join(3)
 
 
-@pytest.mark.parametrize("scenario", ["delta", "changed", "expired", "tools", "switch"])
-def test_worker_loop(worker, socket_peer, scenario):
+@pytest.mark.parametrize("scenario", ["delta", "changed", "expired", "tools", "switch", "fallback"])
+def test_worker_loop(worker, socket_peer, scenario, monkeypatch):
     worker._make_api_call([USER], use_cache=False)
     assert socket_peer[0]["store"] is False
+    assert "stream" not in socket_peer[0]
+    assert worker._last_transport_metrics["cache_read_tokens"] == 100
+    assert worker._last_transport_metrics["input_tokens"] == 120
+    assert worker._last_transport_metrics["image_context_compression"] == "enabled"
     assert IMAGE in json.dumps(socket_peer[0])
     worker._clear_pending_response_state()
+    if scenario == "fallback":
+        sent = []
+        def send(_transport, request):
+            assert request.headers["content-encoding"] == "zstd"
+            sent.append(json.loads(zstd.decompress(b"".join(request.stream))))
+            return _sse({"type": "response.output_text.delta", "delta":"ok"},
+                        {"type": "response.completed", "response":{"status":"completed"}})
+        monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+        worker._turn_transport.ws.close()
+        def unavailable(*args):
+            raise OSError("no upgrade")
+        monkeypatch.setattr(response_socket, "_connect", unavailable)
+        worker._make_api_call([USER, REPLY, TOOL], use_cache=False)
+        assert len(sent)==1
+        assert sent[0]["image"] == {"context_compression": "enabled"}
+        assert "previous_response_id" not in sent[0]
+        assert IMAGE in json.dumps(sent[0])
+        assert worker._last_transport_metrics["channel"]=="http"
+        assert worker._last_transport_metrics["cache_read_tokens"] is None
+        return
     if scenario == "tools":
         worker.tools = [{"type":"function","function":{"name":"grep","parameters":{"type":"object"}}}]
     if scenario == "switch":
@@ -102,6 +126,10 @@ def test_worker_loop(worker, socket_peer, scenario):
     tool = dict(TOOL, content="expired") if scenario == "expired" else TOOL
     worker._make_api_call([first, REPLY, tool], use_cache=False)
     second = socket_peer[1]
+    if scenario == "switch":
+        assert "image" not in second
+    else:
+        assert second["image"] == {"context_compression": "enabled"}
     if scenario in ("delta", "expired"):
         assert second["previous_response_id"] == "r1"
         assert second["input"] == [{"type":"function_call_output","call_id":"c1","output":tool["content"]}]
@@ -170,3 +198,38 @@ def test_file_reuse_and_fallback(base, protocol, kind):
         assert turn.downgrade(error, control)
         assert turn.prepare_images([user], control)[0] == user
         assert IMAGE in json.dumps(USER)
+
+
+def _sse(*events, headers=None):
+    raw = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+    return httpx.Response(200, content=raw, headers={"content-type":"text/event-stream", **(headers or {})})
+
+
+@pytest.mark.parametrize("scenario", ["implicit", "explicit", "rejected", "unadvertised"])
+def test_chat_sdk_cache_and_gzip(worker, monkeypatch, scenario):
+    worker.llm_config = {**worker.llm_config, "协议入口":"transport:openai_chat", "API_URL":"https://gateway.invalid/v1"}
+    if scenario in ("explicit", "rejected"):
+        worker._turn_transport.settings["gzip_hosts"]="gateway.invalid"
+    requests = []
+    def send(_transport, request):
+        assert request.url.path == "/v1/chat/completions"
+        body = b"".join(request.stream)
+        compressed = request.headers.get("content-encoding")=="gzip"
+        requests.append((compressed, gzip.decompress(body) if compressed else body))
+        if scenario=="rejected" and len(requests)==1:
+            return httpx.Response(415, json={"error":{"message":"unsupported content encoding"}})
+        return _sse({"choices":[{"index":0,"delta":{"content":"ok"}}]},
+                    {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+                     "usage":{"prompt_tokens":120,"completion_tokens":2,"total_tokens":122,
+                              "prompt_tokens_details":{"cached_tokens":0}}},
+                    headers={"accept-encoding":"gzip;q=0" if scenario=="unadvertised" else "gzip"})
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    for _ in range(2):
+        worker._clear_pending_response_state()
+        worker._make_api_call([USER], use_cache=False)
+        assert worker._last_transport_metrics["cache_read_tokens"]==0
+    assert [flag for flag,_ in requests] == {"implicit":[False,True],"explicit":[True,True],
+        "rejected":[True,False,False],"unadvertised":[False,False]}[scenario]
+    assert len({body for _,body in requests}) == 1
+    assert IMAGE.encode() in requests[0][1]
+    assert b"previous_response_id" not in requests[0][1]

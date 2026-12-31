@@ -55,6 +55,8 @@ def _prepare_request(request: httpx.Request) -> None:
     if control and request.method == "POST" and request.headers.get("content-type", "").startswith("application/json"):
         control.metrics.update(channel="http", full_bytes=len(body))
         encoding = control.encoding
+        if not encoding and control.transport_session:
+            encoding = control.transport_session.request_encoding(request.url)
         if encoding and len(body) >= 4096 and "content-encoding" not in request.headers:
             if encoding == "zstd":
                 from compression import zstd
@@ -79,7 +81,10 @@ def _response_headers(response: httpx.Response) -> None:
     control = request_control.current_request()
     if control:
         control.response_started = response.is_success
-        control.mark("headers_ms")
+        if control.metrics.get("channel") == "http":
+            control.mark("headers_ms")
+            if response.is_success and control.transport_session and "accept-encoding" in response.headers:
+                control.transport_session.observe_encoding(response.request.url, response.headers["accept-encoding"])
 
 
 class _NetworkStream(httpcore.NetworkStream):
