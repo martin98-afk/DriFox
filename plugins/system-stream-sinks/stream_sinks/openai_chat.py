@@ -49,6 +49,24 @@ from drifox_zero.sdk import (
 )
 
 
+def _record_usage(ctx, usage):
+    get = usage.get if isinstance(usage, dict) else lambda key, default=None: getattr(usage, key, default)
+    counters = {key: get(key, 0) for key in ("prompt_tokens", "completion_tokens", "total_tokens")}
+    if get("cost_usd") is not None:
+        counters["cost_usd"] = get("cost_usd")
+    try:
+        stats = ctx.cache_tracker.record_usage(usage)
+        if stats and (stats.cache_read_tokens or stats.cache_creation_tokens):
+            counters.update(
+                cache_read=stats.cache_read_tokens,
+                cache_write_5m=stats.cache_creation_5m_tokens,
+                cache_write_1h=stats.cache_creation_1h_tokens,
+            )
+    except Exception:
+        logger.debug("缓存用量解析失败，保留模型上报的计数")
+    ctx.last_usage = counters
+
+
 class _ContentBatch:
     """原始片段逐包保留。正文块在对外通知前合并，避免每个小包都复制整段回复。"""
 
@@ -257,18 +275,8 @@ class OpenAIChatStreamSink:
             # ---------- usage 事件（可能与 finish 同 chunk，独立 finish_reason） ----------
             if etype == "usage":
                 usage = ev.usage or {}
-                # transport 已归一为 dict；worker 旧逻辑同时维护 _last_usage 与 tracker
                 if usage:
-                    ctx.last_usage = {
-                        "prompt_tokens": usage.get("prompt_tokens", 0),
-                        "completion_tokens": usage.get("completion_tokens", 0),
-                        "total_tokens": usage.get("total_tokens", 0),
-                    }
-                    # 同步更新缓存追踪器（CacheHitRateTracker.record_usage 兼容 dict）
-                    try:
-                        ctx.cache_tracker.record_usage(usage)
-                    except Exception:
-                        pass
+                    _record_usage(ctx, usage)
                 chunk_count += 1
                 _check_mem_diag()
                 continue
@@ -589,16 +597,7 @@ class OpenAIChatStreamSink:
             response = getattr(ctx, "response", None) or ctx.current_response
             usage = getattr(response, "usage", None) if response is not None else None
             if usage:
-                ctx.last_usage = {
-                    "prompt_tokens": getattr(usage, "prompt_tokens", 0),
-                    "completion_tokens": getattr(usage, "completion_tokens", 0),
-                    "total_tokens": getattr(usage, "total_tokens", 0),
-                }
-                # 同步更新缓存追踪器
-                try:
-                    ctx.cache_tracker.record_usage(usage)
-                except Exception:
-                    pass
+                _record_usage(ctx, usage)
                 total = getattr(usage, "total_tokens", 0) or 0
                 ctx.accumulated_tokens += total
                 # 实时通知外部（如 AutoLoop）更新 token 计数

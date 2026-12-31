@@ -47,6 +47,7 @@ def test_stream_usage_retains_split_counters_and_ignores_zero_placeholders():
     from plugins.model_backend.inference.session import SessionModel
 
     model = SessionModel.__new__(SessionModel)
+    model._prices = {}
     model._last_usage = None
     model._owner = Mock()
     model._llm_req_t0 = time.monotonic() - 1

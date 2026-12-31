@@ -55,6 +55,53 @@ DEFAULT_INPUT_PRICE = 3.0
 DEFAULT_OUTPUT_PRICE = 15.0
 
 
+def request_prices(config):
+    """复用当前供应商的模型目录。缺价时禁止套用缓存统计的通用示例价格。"""
+    from ..core.modelmeta.model_capabilities import get_model_capabilities
+
+    model = str(config.get("模型名称") or config.get("model") or "").strip()
+    if not model:
+        return {}
+    try:
+        prices = get_model_capabilities(model, config.get("provider_name") or "").get("cost") or {}
+    except Exception:
+        logger.debug("模型价格不可用，跳过本次费用估算")
+        prices = {}
+    if not isinstance(prices, dict):
+        return {}
+    if model.lower() in MODEL_PRICING:
+        base = MODEL_PRICING[model.lower()]
+        prices = {**base, **{k: v for k, v in prices.items() if v is not None}}
+        prices.setdefault("cache_read", base["input"] * CACHE_READ_MULTIPLIER)
+        prices.setdefault("cache_write", base["input"] * CACHE_WRITE_5M_MULTIPLIER)
+        prices.setdefault("cache_write_1h", base["input"] * CACHE_WRITE_1H_MULTIPLIER)
+    return prices
+
+
+def request_cost_usd(usage, prices):
+    """按单次请求的累计用量计价。标准化后的 prompt_tokens 已包含缓存读写。"""
+    prompt = usage.get("prompt_tokens", 0)
+    output = usage.get("completion_tokens", 0)
+    if not prompt or not output:
+        return None
+    read = usage.get("cache_read", 0)
+    short = usage.get("cache_write_5m", 0)
+    long = usage.get("cache_write_1h", 0)
+    plain = prompt - read - short - long
+    if plain < 0:
+        return None
+    total = 0.0
+    for name, count in (("input", plain), ("output", output), ("cache_read", read),
+                        ("cache_write", short), ("cache_write_1h", long)):
+        if not count:
+            continue
+        price = prices.get(name)
+        if type(price) not in (int, float) or not 0 <= price < 2**53:
+            return None
+        total += count * price
+    return total / 1_000_000
+
+
 def _get_pricing(model: str = "") -> Dict[str, float]:
     """获取模型定价，降级匹配"""
     key = model.lower().strip()

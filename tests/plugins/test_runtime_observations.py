@@ -84,6 +84,10 @@ def test_turn_statistics_survive_runtime_switch_and_restart(tmp_path, monkeypatc
         == {
             "runtime_ids": ["another", "first"],
             "turns": 2,
+            "cost_usd": 0.0,
+            "cost_is_estimate": False,
+            "priced_requests": 0,
+            "unpriced_requests": 3,
             "running": 0,
             "output_tokens": 26,
             "output_is_estimate": True,

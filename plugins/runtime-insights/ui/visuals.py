@@ -66,6 +66,25 @@ def format_percentage(ratio, streaming, stats):
     return f"{prefix}{ratio:.0%}"
 
 
+def turn_cost(metrics):
+    if metrics.get("priced_requests"):
+        return dict(usd=metrics["cost_usd"], estimated=metrics.get("cost_is_estimate"),
+                    partial=bool(metrics.get("unpriced_requests")))
+
+
+def money(cost, *, compact=False):
+    if not cost:
+        return "—"
+    value = cost["usd"]
+    prefix = "≈" if cost.get("estimated") else ""
+    if cost.get("partial"):
+        prefix = "≥" if not prefix else "≈"
+    digits = 2 if value >= 1 else (3 if compact and value >= 0.01 else 4)
+    if 0 < value < 10 ** -digits:
+        return "<$0.0001"
+    return f"{prefix}${value:.{digits}f}"
+
+
 def paint_metrics(p, label, data, dark):
     _, ink, muted, _, accent = _palette(dark)
     p.setRenderHint(QPainter.Antialiasing)
@@ -74,14 +93,13 @@ def paint_metrics(p, label, data, dark):
         p.setPen(_pen(_alpha(accent, 54)))
         p.setBrush(_alpha(accent, 22))
         p.drawRoundedRect(QRectF(label.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 7, 7)
-    speed, output = data
+    speed, amount = data
     x = 4
     if speed:
         x += _text(p, x, y, speed, accent, bold=True) + 2
         x += _text(p, x, y, "t/s", muted) + 7
-    if output:
-        x += _text(p, x, y, output, ink)
-        _text(p, x, y, " tok", muted)
+    if amount:
+        _text(p, x, y, amount, muted if amount == "$—" else ink)
     elif not speed:
         _text(p, x, y, label.text(), muted)
 
@@ -120,6 +138,7 @@ def _chart(p, values, accent):
 
 class Details(QFrame):
     loaded = pyqtSignal(object)
+    session_loaded = pyqtSignal(object)
 
     def __init__(self, ctx, stats):
         super().__init__()
@@ -133,9 +152,27 @@ class Details(QFrame):
         self.loading = False
         self.next_read = 0.0
         self.record = None
+        self.other_turns = None
+        self.session_loaded.connect(self.set_session)
         self.status = "读取中"
         self.refresh(ctx, stats)
         cast(pyqtBoundSignal, self.loaded).connect(self.show_record)
+
+    @pyqtSlot(object)
+    def set_session(self, other_turns):
+        self.other_turns = other_turns
+        self.update()
+
+    def session_total(self):
+        other = self.other_turns
+        current = self.stats.get("cost")
+        if other is None or not (current or other.get("priced_requests")):
+            return "会话总额", "—"
+        cost = current or {}
+        partial = not current or cost.get("partial") or other.get("unpriced_requests")
+        amount = dict(usd=other.get("cost_usd", 0) + cost.get("usd", 0),
+                      estimated=other.get("cost_is_estimate") or cost.get("estimated"))
+        return ("会话小计 · 部分缺价" if partial else "会话总额"), money(amount)
 
     def refresh(self, ctx, stats):
         self.stats = stats
@@ -149,6 +186,8 @@ class Details(QFrame):
             return
         ctx = self.record["context"]
         self.ttft = self.ttft or ctx.get("ttft_ms")
+        if not self.stats.get("cost"):
+            self.stats["cost"] = turn_cost(ctx)
         self.stats["limit"] = self.stats["limit"] or ctx.get("limit")
         if self.streaming:
             return
@@ -211,18 +250,21 @@ class Details(QFrame):
             hint = "已采样 1 次" if s["series"] else ("等待采样" if self.streaming else "暂无曲线")
             _text(p, 202, 61, hint, sub, 11, right=True)
         self._context(p, sub, ink, accent)
-        for y in (87, 181):
+        for y in (87, 165):
             p.setPen(_pen(border))
             p.drawLine(14, y, 202, y)
 
         columns = (
             (14, "首字", f"{self.ttft / 1000:.2f}s" if self.ttft else "—", 53),
-            (76, "本轮输出", s["output"], 65),
+            (76, "本轮 tok", s["output"], 65),
             (150, "耗时", f"{self.elapsed:.1f}s" if self.elapsed is not None else "—", 53),
         )
         for x, caption, value, space in columns:
-            _text(p, x, 143, caption, sub, 11)
-            _text(p, x, 162, value, ink, 13, True, width=space)
+            _text(p, x, 135, caption, sub, 11)
+            _text(p, x, 152, value, ink, 13, True, width=space)
+        caption, amount = self.session_total()
+        _text(p, 14, 179, caption, sub, 11)
+        _text(p, 202, 179, amount, ink, 13, True, right=True, width=96)
         if self.record:
             count = self.record["context"]["sends"]
             tools = self.record["evidence"]
@@ -254,20 +296,20 @@ class Details(QFrame):
         estimate = "≈" if s["projected"] else ""
         limit = s["limit"]
         ratio = count / limit if limit and count else None
-        _text(p, 14, 104, "上下文", ink, 11, True)
+        _text(p, 14, 100, "上下文", ink, 11, True)
         width = 0
         if ratio is not None:
             percent = format_percentage(ratio, self.streaming, s)
-            width = _text(p, 51, 104, percent, accent, 11, True, width=45)
+            width = _text(p, 51, 100, percent, accent, 11, True, width=45)
         value = f"{estimate}{count:,}" if count else "—"
         usage = value + (f" / {limit:,}" if limit else " tok")
         if limit and len(usage) > 17:
             usage = usage.replace(",", "").replace(" / ", " / ")
-        _text(p, 202, 104, usage, sub, 11, right=True, width=147 - width)
+        _text(p, 202, 100, usage, sub, 11, right=True, width=147 - width)
         if ratio is not None:
             p.setPen(Qt.PenStyle.NoPen)
             for i in range(32):
-                segment = QRectF(14 + i * 5.94, 117, 4, 8)
+                segment = QRectF(14 + i * 5.94, 111, 4, 7)
                 p.setBrush(_alpha(accent, 28))
                 p.drawRoundedRect(segment, 1.6, 1.6)
                 fill = min(1.0, max(0.0, ratio * 32 - i))
@@ -276,4 +318,4 @@ class Details(QFrame):
                     p.setBrush(QColor(accent))
                     p.drawRoundedRect(segment, 1.6, 1.6)
         else:
-            _text(p, 14, 121, "未记录上下文用量或容量", sub, 10)
+            _text(p, 14, 115, "未记录上下文用量或容量", sub, 10)

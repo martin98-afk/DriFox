@@ -3,6 +3,7 @@
 import time
 
 from ..core.modelmeta.selection import ContextWindow
+from .cache_tracker import request_cost_usd, request_prices
 from .model_exchange import ModelExchange, resolve_context_budget
 
 
@@ -25,6 +26,7 @@ class SessionModel(ModelExchange):
         self._interjections = getattr(owner, "_interjections", None)
         self._delivery_request_id = getattr(owner, "_delivery_request_id", "")
         self._window = ContextWindow(owner._llm_config)
+        self._prices = request_prices(owner._llm_config)
         super().__init__(
             messages=[],
             session_messages=owner._current_session_messages,
@@ -93,12 +95,21 @@ class SessionModel(ModelExchange):
     def record_stream_usage(self, usage):
         """同一次请求的 usage 是累计值，分包送达时保留已确认的非零字段。"""
         previous = self._last_usage or {}
-        current = {
-            key: value if type(value) is int and value > 0 else previous.get(key, 0)
-            for key, value in usage.items()
-        }
-        self._last_usage = {**previous, **current}
-        if self._last_usage == previous:
+        current = dict(previous)
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cache_read", "cache_write_5m", "cache_write_1h"):
+            if key in usage:
+                value = usage[key]
+                current[key] = value if type(value) is int and 0 < value < 2**53 else previous.get(key, 0)
+        amount = usage.get("cost_usd")
+        if type(amount) in (float, int) and 0 <= amount < 2**53:
+            current["cost_usd"] = amount
+            current["cost_reported"] = True
+        elif not previous.get("cost_reported"):
+            current.pop("cost_usd", None)
+            if (cost := request_cost_usd(current, self._prices)) is not None:
+                current["cost_usd"] = cost
+        self._last_usage = current
+        if current == previous:
             return
         if notify := getattr(self._owner, "request_usage", None):
             elapsed_ms = (time.monotonic() - self._llm_req_t0) * 1000

@@ -573,6 +573,8 @@ class OpenAIChatTransport:
         }
         if (cached := cache_read_tokens(usage)) is not None:
             usage_dict["prompt_tokens_details"] = {"cached_tokens": cached}
+        if (amount := field_value(usage, "cost_usd")) is not None:
+            usage_dict["cost_usd"] = amount
         return StreamEvent(type="usage", usage=usage_dict)
 
     # ---------- 错误映射（自愈 kind，修复动作由 worker 执行） ----------

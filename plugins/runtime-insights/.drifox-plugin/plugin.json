@@ -1,10 +1,10 @@
 {
   "name": "runtime-insights",
   "display_name": {"zh": "运行时轮次统计"},
-  "description": "在助手消息页脚显示模型、耗时、生成速度与本轮输出 Token，悬停查看上下文占用、工具与审批记录。",
-  "version": "0.2.0",
+  "description": "在助手消息页脚显示模型、耗时、生成速度与本轮费用，悬停查看本轮输出 Token、会话总额、上下文占用、工具与审批记录。",
+  "version": "0.3.0",
   "type": "system",
   "api_version": 2,
   "components": {"ui": true},
-  "capabilities": ["ui.slots", "runtime.turn.metrics", "runtime.turn.subscribe"]
+  "capabilities": ["ui.slots", "runtime.turn.metrics", "runtime.turn.subscribe", "runtime.session.metrics"]
 }

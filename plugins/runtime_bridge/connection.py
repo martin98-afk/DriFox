@@ -356,12 +356,15 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
     def request_usage(self, usage, elapsed_ms, ttft_ms):
         if self._cancelled():
             return
-        prompt = usage.get("prompt_tokens")
-        if prompt and prompt != self._request_prompt:
-            self._request_prompt = prompt
-            self.context_updated.emit(prompt, self._request_limit, True)
+        self._report_prompt(usage, self._request_limit)
         if self._observation:
             self._observation.stream_usage(usage, elapsed_ms, ttft_ms)
+
+    def _report_prompt(self, usage, limit):
+        prompt = int(usage.get("prompt_tokens") or 0)
+        if prompt > 0 and prompt != self._request_prompt:
+            self._request_prompt = prompt
+            self.context_updated.emit(prompt, int(limit or 0), True)
 
     def _complete(self, messages, tools):
         if self._cancelled():
@@ -660,11 +663,11 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                     "total": usage.get("total_tokens", 0),
                 }
                 # 有些运行时用全零的 usage 表示未上报，不能把它当权威值清空圆环。
-                prompt = int(usage.get("prompt_tokens") or 0)
-                if prompt > 0 and prompt != self._request_prompt:
-                    self.context_updated.emit(prompt, int(event.get("limit") or 0), True)
+                self._report_prompt(usage, event.get("limit"))
                 self._request_prompt = 0
                 self._session_events.emit("usage", usage=usage)
+            if turn_cost := event.get("turn_cost"):
+                msg.setdefault("token_usage", {})["turn_cost"] = turn_cost
             if limit := event.get("limit"):
                 msg.setdefault("token_usage", {})["limit"] = limit
             for key in ("estimated_input", "estimated_output"):

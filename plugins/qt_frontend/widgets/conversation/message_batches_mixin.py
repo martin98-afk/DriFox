@@ -3522,6 +3522,8 @@ class MessageBatchMixin(ConversationHost):
             return {}
         usage = {}
         last = replies[-1]
+        if cost := (last.get("token_usage") or {}).get("turn_cost"):
+            usage["turn_cost"] = cost
         if limit := (last.get("token_usage") or {}).get("limit"):
             usage["limit"] = limit
         if tokens := (last.get("token_usage") or {}).get("input"):

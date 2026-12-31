@@ -160,7 +160,7 @@ def test_fox_journal_reload_temporary_and_read_only_failure(tmp_path, monkeypatc
         earlier, later = db.get(first), db.get(second)
         assert later and later["parent_run_id"] == first
         assert earlier and earlier["session"] == reference("saved")
-        assert any(e.get("reported") == {"prompt_tokens": 12} for e in earlier["events"])
+        assert any(e.get("reported") == {"prompt_tokens": 12, "estimated_output": 2} for e in earlier["events"])
     finally:
         db.close()
     root.side_effect = OSError("read only")

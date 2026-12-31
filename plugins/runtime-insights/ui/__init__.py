@@ -10,7 +10,7 @@ from weakref import WeakKeyDictionary, WeakSet, finalize, ref
 from PyQt5 import sip
 from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 
-from .visuals import Details, paint_metrics, paint_model
+from .visuals import Details, money, paint_metrics, paint_model, turn_cost
 
 
 def model_info(ctx):
@@ -25,14 +25,12 @@ def model_info(ctx):
     return {"text": name, "tooltip": f"{full}\n点击切换到目标模型配置"}
 
 
-def _compact(value, *, tokens=False):
+def _compact(value):
     """只缩写常驻栏，Tooltip 保留完整数值。"""
     if not value or value == "—":
         return value
     prefix = "≈" if value.startswith("≈") else ""
     number = float(value.removeprefix("≈").replace(",", ""))
-    if tokens and number < 10_000:
-        return value.replace(",", "")
     if number >= 1000:
         scale, unit = (1_000_000, "M") if number >= 999_950 else (1000, "k")
         return prefix + f"{number / scale:.1f}".removesuffix(".0") + unit
@@ -342,6 +340,7 @@ class Insights(QObject):
         return dict(
             speed=("≈" if estimate else "") + f"{speed:.1f}" if speed else "—",
             output=output_label,
+            cost=turn_cost(metrics) if live else usage.get("turn_cost"),
             ttft_ms=ttft,
             context=metrics.get("measured_input_tokens") or context,
             series=tuple(self.rates.get(card, ())) if include_series else (),
@@ -373,20 +372,33 @@ class Insights(QObject):
         if speed:
             speed = _compact(speed)
             parts.append(speed + " t/s")
-        # 常驻栏只统计本轮模型输出，输入和完整窗口预算留在详情中。
-        output = stats["output"] if stats["output"] != "—" else ""
-        if output:
-            output = _compact(output, tokens=True)
-            parts.append(output + " tok")
+        amount = ""
+        if stats["cost"]:
+            amount = money(stats["cost"], compact=True)
+        elif stats["output"] != "—":
+            amount = "$—"
+        if amount:
+            parts.append(amount)
         if not parts:
             if not ctx.get("turn_id") or ctx.get("elapsed") is None:
                 return None
             parts.append("轮次统计")
-        return {"text": "  ".join(parts), "decoration": (speed, output)}
+        return {"text": "  ".join(parts), "decoration": (speed, amount)}
 
     def tooltip(self, ctx):
         tip = Details(ctx, self.sample(ctx))
         self.tips.add(tip)
+        sid, tid = ctx.get("session_id"), ctx.get("turn_id")
+        if sid and tid and "runtime.session.metrics" in self.pool:
+            # 只在展开时汇总其他轮次，当前轮随订阅刷新，避免重复计入。
+            def load_session():
+                try:
+                    other = self.pool["runtime.session.metrics"](sid, exclude_turn_id=tid)
+                    tip.session_loaded.emit(other)
+                except Exception:
+                    pass  # 数据不可用或悬浮卡已关闭
+
+            Thread(target=load_session, daemon=True, name="runtime-session-cost").start()
         sample = self.samples.get(ctx["card"])
         if tip.streaming and sample and sample.watching and sample.record:
             tip.show_record((tip.revision, sample.record))

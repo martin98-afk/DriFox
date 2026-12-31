@@ -24,6 +24,23 @@ def _positive(value):
     return value if type(value) in (float, int) and 0 < value < 2**53 else 0
 
 
+def _cost(usage):
+    value = usage.get("cost_usd")
+    if type(value) in (float, int) and 0 <= value < 2**53:
+        return value, usage.get("cost_reported") is not True
+    return None
+
+
+def _add_cost(ctx, cost):
+    if cost is None:
+        ctx["unpriced_requests"] += 1
+        return
+    amount, estimated = cost
+    ctx["priced_requests"] += 1
+    ctx["cost_usd"] += amount
+    ctx["cost_is_estimate"] |= estimated
+
+
 def _estimate(reply):
     size = sum(
         len(part.encode("utf-8", "replace"))
@@ -50,6 +67,10 @@ def _empty(driver) -> dict[str, Any]:
             results_at_send=0,
             prior_output_tokens=0,
             last_request_tokens=0,
+            cost_usd=0.0,
+            cost_is_estimate=False,
+            priced_requests=0,
+            unpriced_requests=0,
             measured_input_tokens=0,
             request_output_tokens=0,
             limit=0,
@@ -77,6 +98,7 @@ class Turn:
         self.store, self.key, self.temporary = store, key, temporary
         self.started = monotonic()
         self._next_usage = 0.0
+        self._live_cost = None
         self._live_ms: float | None = None
         self.row = _empty(driver)
         self.pending = {}
@@ -85,6 +107,8 @@ class Turn:
 
     def _include_live_usage(self, ctx):
         # 仅合并还未结算的本次请求。流中作用于副本，取消时保留最后一次实测值。
+        if self._live_cost is not None or self._live_ms is not None:
+            _add_cost(ctx, self._live_cost)
         if self._live_ms is None:
             return
         ctx["output_tokens"] = ctx["prior_output_tokens"] + ctx["request_output_tokens"]
@@ -105,6 +129,7 @@ class Turn:
             ctx = self.row["context"]
             self.row["revision"] += 1
             self.pending = {}
+            self._live_cost = None
             self._next_usage = 0.0
             self._live_ms = None
             ctx.update(
@@ -128,8 +153,10 @@ class Turn:
             ctx = self.row["context"]
             new_prompt = prompt and (ctx["input_is_estimate"] or ctx["last_request_tokens"] != prompt)
             new_output = output and ctx["request_output_tokens"] != output
-            if not (new_prompt or new_output):
+            cost = _cost(usage)
+            if not (new_prompt or new_output or cost != self._live_cost):
                 return
+            self._live_cost = cost
             if new_prompt:
                 ctx.update(last_request_tokens=prompt, measured_input_tokens=prompt, input_is_estimate=False)
             first = new_output and not ctx["request_output_tokens"]
@@ -149,6 +176,7 @@ class Turn:
         with self.lock:
             self.pending = {k: _positive(result.get(k)) for k in ("elapsed_ms", "ttft_ms", "limit")}
             usage = result.get("usage") or {}
+            self.pending["cost"] = _cost(usage)
             for key in ("prompt_tokens", "completion_tokens"):
                 self.pending[key] = _positive(usage.get(key))
             if not self.pending["completion_tokens"]:
@@ -171,6 +199,12 @@ class Turn:
             prompt = _positive(usage.get("prompt_tokens")) or reply.get("prompt_tokens")
             output = _positive(usage.get("completion_tokens")) or reply.get("completion_tokens")
             estimate = _positive(event.get("estimated_input")) or ctx["last_request_tokens"]
+            _add_cost(ctx, reply.get("cost") or _cost(usage) or self._live_cost)
+            self._live_cost = None
+            if ctx["priced_requests"]:
+                event["turn_cost"] = dict(
+                    usd=ctx["cost_usd"], estimated=ctx["cost_is_estimate"], partial=bool(ctx["unpriced_requests"])
+                )
             ctx["request_output_tokens"] = output or 0
             self._live_ms = None
             if prompt:
@@ -295,14 +329,20 @@ class Observations:
         if row := self.metrics(session_id, turn_id):
             return {k: row[k] for k in ("runtime_id", "runtime_label", "status")}
 
-    def session(self, session_id):
+    def session(self, session_id, *, exclude_turn_id=None):
         sid = _key(session_id)
         rows = self._read_archive(sid)
         with self.lock:
             rows.update({k: r for (s, k), r in self.recent.items() if s == sid})
             rows.update({k: t.snapshot() for (s, k), t in self.active.items() if s == sid})
+        if exclude_turn_id:
+            rows.pop(_key(exclude_turn_id), None)
         result: dict[str, Any] = dict(
             turns=len(rows),
+            cost_usd=0.0,
+            cost_is_estimate=False,
+            priced_requests=0,
+            unpriced_requests=0,
             runtime_ids=sorted({r["runtime_id"] for r in rows.values()}),
             running=0,
             output_tokens=0,
@@ -314,7 +354,12 @@ class Observations:
         )
         for row in rows.values():
             result["running"] += int(row["status"] == "running")
-            result["output_tokens"] += row["context"]["output_tokens"]
+            ctx = row["context"]
+            result["cost_usd"] += ctx.get("cost_usd", 0.0)
+            result["cost_is_estimate"] |= ctx.get("cost_is_estimate", False)
+            result["priced_requests"] += ctx.get("priced_requests", 0)
+            result["unpriced_requests"] += ctx.get("unpriced_requests", ctx["sends"])
+            result["output_tokens"] += ctx["output_tokens"]
             result["output_is_estimate"] |= row["context"]["output_is_estimate"]
             result["sends"] += row["context"]["sends"]
             result["tools"] += row["evidence"]["results"]
