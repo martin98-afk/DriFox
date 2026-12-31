@@ -126,6 +126,8 @@ class SessionExecution:
             "permission_cache": self._core.permission_cache,
             "initial_compaction_cache": getattr(session, "compaction_cache", None),
             "session_id": session_id,
+            # 后台通道可能随平台或插件断开。完整工具批次交回宿主，沿用消息合并和保存队列。
+            "checkpoint_tools": bool((getattr(session, "metadata", None) or {}).get("background_owner")),
             # Hook 参与级别：引擎经 ConversationConfig 声明，消息级 hook 拦截 +
             # 工具级 per-call 传参都由 worker 消费（未声明时默认 ALL 保持兼容）
             "hook_policy": getattr(self._config, "hook_policy", None),

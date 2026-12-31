@@ -217,7 +217,7 @@ class Client:
 
             # 命令和技能属于本次请求。排队、拒绝或取消时都不能写入会话供下一轮消费。
             turn = dict(kwargs.pop("_turn_context"))
-            prompt = {key: turn.pop(key) for key in ("command", "skill") if key in turn}
+            prompt = {key: value for key in ("command", "skill") if (value := turn.pop(key, None)) is not None}
             if len(prompt) > 1:
                 raise ValueError("技能与命令不能同时提交")
             edit(backend, kwargs["_target_session_id"], "turn", **turn)

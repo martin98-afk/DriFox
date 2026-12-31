@@ -75,7 +75,8 @@ class GatewayService:
             async def send_message(platform: Any, chat_id: str, content: str, **kwargs) -> Any:
                 return await self._send_message(platform, chat_id, content, **kwargs)
 
-            self._manager = create_platform_manager(process_message, send_message)
+            hold_reload = self._capabilities.hold_reload if self._capabilities is not None else None
+            self._manager = create_platform_manager(process_message, send_message, hold_reload)
             self._initialized = True
             logger.info("[GatewayService] PlatformManager 就绪")
 
@@ -123,9 +124,16 @@ class GatewayService:
             self._clear_question_state(key)
         # 先撤销排队项，避免停止当前轮时立刻派发下一轮。
         for future, close in reversed(list(self._requests.items())):
-            close()
-            if not future.done():
-                future.set_result("")
+            try:
+                close()
+            except PermissionError:
+                # 插件撤权时宿主已在回收订阅，旧能力不能再调用。仍须关闭平台循环。
+                logger.debug("[Gateway] 会话订阅已撤销")
+            except Exception:
+                logger.exception("[Gateway] 释放会话订阅失败")
+            finally:
+                if not future.done():
+                    future.set_result("")
         self._requests.clear()
 
     def shutdown(self) -> None:
@@ -134,7 +142,7 @@ class GatewayService:
         manager, self._manager = self._manager, None
         if manager is not None:
             try:
-                manager.shutdown()
+                manager.shutdown(wait=False)
             except Exception as e:  # noqa: BLE001 - 退出路径不抛
                 logger.warning(f"[GatewayService] PlatformManager 关闭失败: {e}")
         self._initialized = False
@@ -296,7 +304,7 @@ class GatewayService:
     ) -> str:
         """沿用平台线程建立的路由，避免重复计数或丢失群聊身份。"""
         _pid = _gw_str_platform(platform)
-        logger.info(f"[Gateway] Processing message from {_pid}:{user_id}: {text[:50]}...")
+        logger.info("[Gateway] {} 接收消息，路由 {}，{} 字符", _pid, session_id[:8], len(text))
 
         # 每个请求一条事件队列。网络 I/O 只在平台线程串行执行，主线程不等开卡或收尾。
         loop = asyncio.get_running_loop()
@@ -611,10 +619,6 @@ class GatewayService:
         # 分支：流式卡片只有 markdown 元素，按钮与交互会丢
         is_command = text.lstrip().startswith("/")
 
-        logger.info(
-            f"[Gateway] Main thread processing: {text[:50]}... (media={len(media_urls)})"
-        )
-
         # ===== 待答提问拦截：这条消息可能是对上一个 question 的回答 =====
         if not is_command and self._consume_pending_question(platform, chat_id, user_id, text):
             if not future.done():
@@ -675,14 +679,22 @@ class GatewayService:
                     if progress:
                         progress(event)
                 elif kind == "question_requested":
+                    if progress:
+                        progress({"type": kind})
                     post_to_main(lambda: self._on_question_asked({
                         "platform": gw_platform, "chat_id": chat_id,
                         "payload": {"tool_call_id": event["call_id"], "questions": event["questions"],
                                     "answer": api["answer"]},
                     }))
                 elif kind == "question_answered":
+                    if progress:
+                        progress({"type": kind})
                     post_to_main(lambda: self._clear_question_state(key))
                 elif kind in ("run_finished", "run_stopped"):
+                    logger.info(
+                        "[Gateway] {} 路由 {} 收到 {}，成功={}",
+                        gw_platform, route.session_id[:8], kind, bool(event.get("ok")),
+                    )
                     self._requests.pop(future, None)
                     if not event.get("dropped"):
                         post_to_main(lambda: self._clear_question_state(key))

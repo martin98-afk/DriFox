@@ -191,9 +191,10 @@ gateway-feishu 曾靠 `hasattr(client, "stop"/"close"/"_running")` 探测 SDK �
 4. **join 线程带超时**（防 SDK 卡死拖垮 stop 协程），join 后再清引用
 5. **connect 重入防御**：connect 开头若上一轮线程仍存活，先 `await self.disconnect()`
    再重连，防连接叠加
-6. IM 插件配合：`PlatformManager.stop_plugin_platforms` 无条件调度 stop
-   （不查 `is_connected`——泄漏实例 `_running=False` 但连接活着，前置检查会跳过清理）；
-   热重载路径 `_reload_gateways` 以 `wait=True` 等 stop 完成再 purge/rebuild，防双连接竞态
+6. 平台注销时，IM 立即摘除旧适配器，在平台线程取消未完成的握手并执行 `stop()`。
+   即使连接状态显示离线，也要清理长轮询和自动重连任务。`connect()` 收到取消时应释放已创建的资源并重新抛出取消异常。
+7. 热更新时，同一平台的新连接在后台等待旧实例断开。等待跨越 IM 服务重载，其他平台与 Qt 事件循环可以继续工作。
+   旧版 `gateways/` 组件的删除路径保留同步等待，以便随后释放依赖文件。
 
 回归测试：社区仓 `tests/test_gateway_feishu_lifecycle.py`（FakeWSClient 走真实
 `_run_feishu_client` 线程协议，断言线程退出/loop 停止/幂等/防御清理）。

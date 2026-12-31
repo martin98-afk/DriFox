@@ -378,10 +378,12 @@ class SessionViews:
         if name == "sessions":
             # 列表没有版本信息，不能覆盖当前会话的增量或未提交编辑。
             current = self.current.get(token)
-            return [
+            items = [
                 self.views[token][current][0] if item["session_id"] == current else self._mirror(token, item)
                 for item in result
             ]
+            self._retire_views(token, current)
+            return items
         if name in (
             "restore_history",
             "create_session",

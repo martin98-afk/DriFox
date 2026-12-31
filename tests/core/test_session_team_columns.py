@@ -13,34 +13,27 @@ import pytest
 TEAM_COLS = ("team_run_id", "team_name", "agent_name")
 
 
-def _fresh_store(tmp_path):
-    """用临时目录构造全新 SessionStore（重置单例，避免污染真实数据库）。"""
+@pytest.fixture(autouse=True)
+def isolated_storage(monkeypatch):
+    # 两个单例必须一起隔离并还原，否则随后启动的桌面可能复用已关闭的连接。
     from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
-    SessionStore._instance = None
-    store = SessionStore(str(tmp_path))
-    assert store.is_initialized, "SessionStore 应初始化成功"
-    return store
+    monkeypatch.setattr(SessionStore, "_instance", None)
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
 
 
 @pytest.fixture
-def store(tmp_path):
-    s = _fresh_store(tmp_path)
-    yield s
-    try:
-        s.close()
-    except Exception:
-        pass
-    # 清理单例，避免影响其他测试
+def store(tmp_path, monkeypatch):
     from plugins.storage_backend.store.session_store import SessionStore
 
-    SessionStore._instance = None
-    from plugins.storage_backend.utils.db_manager import DatabaseManager
-
+    store = SessionStore(str(tmp_path))
+    assert store.is_initialized
+    monkeypatch.setattr("plugins.storage_backend.dependencies.active", lambda: store)
     try:
-        DatabaseManager._instance = None
-    except Exception:
-        pass
+        yield store
+    finally:
+        store.close()
 
 
 def test_new_db_has_team_columns(store):
@@ -91,7 +84,6 @@ def test_migration_adds_team_columns_to_old_db(tmp_path):
     conn.commit()
     conn.close()
 
-    SessionStore._instance = None
     store = SessionStore(str(tmp_path))
     try:
         assert store.is_initialized
@@ -109,10 +101,6 @@ def test_migration_adds_team_columns_to_old_db(tmp_path):
         assert session["agent_name"] == ""
     finally:
         store.close()
-        SessionStore._instance = None
-        from plugins.storage_backend.utils.db_manager import DatabaseManager
-
-        DatabaseManager._instance = None
 
 
 def _sample_session(team=False):

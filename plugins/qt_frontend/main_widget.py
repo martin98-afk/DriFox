@@ -18736,7 +18736,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _rename_history_session_by_id(self, session_id: str, new_title: str) -> bool:
         """原生历史卡和 Web 侧栏共用稳定 ID，避免排序变化时改错标题。"""
         new_title = new_title.strip()
-        if not session_id or not new_title or not self.history_manager:
+        # 与后端 rename 的长度约束保持一致，避免先写入历史再被会话服务拒绝。
+        if not session_id or not new_title or len(new_title) > 512 or not self.history_manager:
             return False
         if not self.history_manager.rename_session(session_id, new_title):
             return False
@@ -29650,6 +29651,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _save_edited_title(self, new_title: str):
         """保存用户编辑的标题"""
         session = self.session_manager.get_current_session()
+        new_title = new_title.strip()
+        if len(new_title) > 512:
+            self.title_edit.setText(self._get_session_display_title(session))
+            InfoBar.warning("标题未保存", "标题不能超过 512 个字符。", parent=self.window())
+            return
         target_sid = str(getattr(session, "session_id", "") or "") or self._current_session_id
         # 草稿创建时就有 ID。仅当历史确实没有该记录时，才把改名留到首次保存。
         try:
@@ -29657,7 +29663,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 history = _mw_attr(self, "history_manager")
                 header = getattr(history, "get_session_header", None)
                 saved = (
-                    header(target_sid, allow_full_read=False) is not None if callable(header) else self._current_session_id
+                    header(target_sid, allow_full_read=False) is not None
+                    if callable(header)
+                    else self._current_session_id
                 )
                 if saved:
                     if self._rename_history_session_by_id(target_sid, new_title):

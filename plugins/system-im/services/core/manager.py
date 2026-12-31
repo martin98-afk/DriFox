@@ -37,6 +37,7 @@ class PlatformManager:
         self,
         process_message_callback: Optional[Callable] = None,
         send_message_callback: Optional[Callable] = None,
+        hold_reload: Optional[Callable] = None,
     ):
         """
         初始化平台管理器
@@ -47,6 +48,8 @@ class PlatformManager:
         """
         self._adapters: Dict[str, BasePlatformAdapter] = {}
         self._running = False
+        self._closing = False
+        self._stops = []
         self._connecting = {}  # platform_id -> (adapter, task, started_at)
 
         # 先校验并恢复路由；迁移失败时不能遗留后台线程。
@@ -63,12 +66,14 @@ class PlatformManager:
             raise RuntimeError("平台事件循环启动超时")
 
         # 消息处理器
+        self._hold_reload = hold_reload
         self._message_handler: Optional[MessageHandler] = None
         if process_message_callback and send_message_callback:
             self._message_handler = MessageHandler(
                 session_manager=self._session_manager,
                 process_message_callback=process_message_callback,
                 send_message_callback=send_message_callback,
+                hold_reload=hold_reload,
             )
 
         # 状态回调
@@ -79,8 +84,22 @@ class PlatformManager:
 
     def _run_loop(self) -> None:
         """持久事件循环"""
-        asyncio.set_event_loop(self._loop)
-        self._loop.run_forever()
+        loop = self._loop
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_forever()
+        finally:
+            # 事件循环由所属线程关闭，前端不负责 join 或跨线程 close。
+            try:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.wait(pending, timeout=1))
+            finally:
+                loop.close()
+                self._session_manager.close()
+                self._loop = None
 
     def _run_coro(self, coro) -> Any:
         """在后台事件循环上执行协程，返回结果"""
@@ -210,6 +229,7 @@ class PlatformManager:
             session_manager=self._session_manager,
             process_message_callback=process_message,
             send_message_callback=send_message,
+            hold_reload=self._hold_reload,
         )
 
         # 设置所有适配器的消息处理器
@@ -237,43 +257,33 @@ class PlatformManager:
         """停止所有平台"""
         self._schedule_coro(self._stop_all_async())
 
-    def shutdown(self) -> None:
-        """H2：显式关闭持久事件循环线程（应用退出 / 单例重建前调用）。
-
-        取消挂起任务 → 停止并关闭事件循环 → join 后台线程，避免线程与 loop 泄漏。
-        """
+    def shutdown(self, *, wait: bool = True) -> None:
+        """立即撤销单例，旧循环负责完成已摘除和剩余平台的清理。"""
         global _manager_instance
         if _manager_instance is self:
             _manager_instance = None
-        if self._loop is None:
-            return
-        # 先停所有平台适配器
+        if not self._closing:
+            self._closing = True
+            self._running = False
+            self.remove_adapters(list(self._adapters), wait=False)
+            self._schedule_coro(self._finish_shutdown())
+            if not wait and self._stops:
+                # 退出应用也走服务撤销。让解释器给守护线程留出断开时间，不阻塞 Qt。
+                threading.Thread(target=self._loop_thread.join, args=(15,), daemon=False, name="IM-shutdown").start()
+        if wait and threading.current_thread() is not self._loop_thread:
+            self._loop_thread.join(timeout=15)
+
+    async def _finish_shutdown(self) -> None:
         try:
-            future = asyncio.run_coroutine_threadsafe(self._stop_all_async(), self._loop)
-            future.result(timeout=10)
-        except Exception:
-            pass
-        loop = self._loop
-        if loop is None:
-            return
-        try:
-            loop.call_soon_threadsafe(loop.stop)
-        except Exception:
-            pass
-        if self._loop_thread is not None:
-            self._loop_thread.join(timeout=5)
-            self._loop_thread = None
-        if loop is not None and not loop.is_closed():
-            try:
-                loop.close()
-            except Exception:
-                pass
-        self._loop = None
-        self._session_manager.close()
-        self._running = False
+            if self._stops:
+                await asyncio.gather(*(asyncio.wrap_future(f) for f in self._stops), return_exceptions=True)
+        finally:
+            asyncio.get_running_loop().stop()
 
     async def _start_all_async(self) -> Dict[str, bool]:
         """后台启动所有启用的平台（registry 驱动，无平台 if-elif）"""
+        if self._closing:
+            return {}
         if self._running:
             logger.warning("[PlatformManager] Already running")
             return {p: True for p in self._adapters}
@@ -363,17 +373,33 @@ class PlatformManager:
                     # _running/_connected=False 但连接线程还活着，is_connected 前置
                     # 检查会跳过 stop → 连接永久泄漏；stop 内部幂等（_running 防护
                     # + disconnect 幂等），对干净实例无副作用。
-                    futures.append(asyncio.run_coroutine_threadsafe(self._stop_adapter_async(adapter), self._loop))
+                    future = asyncio.run_coroutine_threadsafe(self._retire_adapter(pid, adapter), self._loop)
+                    self._stops = [f for f in self._stops if not f.done()]
+                    self._stops.append(future)
+                    BasePlatformAdapter.track_disconnect(pid, future)
+                    futures.append(future)
                 except Exception as e:  # noqa: BLE001
                     logger.warning(f"[PlatformManager] stop {pid} 失败: {e}")
         if pids:
-            logger.info(f"[PlatformManager] 已停止并摘除 {len(pids)} 个平台: {pids}")
+            logger.info(f"[PlatformManager] 已摘除并调度停止 {len(pids)} 个平台: {pids}")
         if wait:
             for fut in futures:
                 try:
                     fut.result(timeout=8)
                 except Exception as e:  # noqa: BLE001
                     logger.warning(f"[PlatformManager] 等待平台 stop 超时/失败: {e}")
+
+    async def _retire_adapter(self, pid, adapter) -> None:
+        # 首次长轮询也持有适配器的启停锁。只取消旧实例的握手，不能误伤后续注册。
+        try:
+            async with asyncio.timeout(10):
+                pending = self._connecting.get(pid)
+                if pending and pending[0] is adapter:
+                    pending[1].cancel()
+                    await asyncio.gather(pending[1], return_exceptions=True)
+                await self._stop_adapter_async(adapter)
+        except TimeoutError:
+            logger.warning(f"[PlatformManager] {pid} 断开超时")
 
     async def _stop_adapter_async(self, adapter: BasePlatformAdapter) -> None:
         """停止单个 adapter 实例（引用已捕获，不查 _adapters，避免 pop 竞态）
@@ -396,7 +422,7 @@ class PlatformManager:
         """
 
         pids = catalog.get_platform_ids_by_source(f"plugin:{plugin_name}")
-        self.remove_adapters(pids, wait=True)
+        self.remove_adapters(pids, wait=False)
         for pid in pids:
             self.activate_platform(pid, restart_if_running)
 
@@ -412,6 +438,8 @@ class PlatformManager:
 
     async def _start_platform_async(self, platform: str) -> bool:
         """同一适配器并发启动只等待一次握手，重载后的新实例独立启动。"""
+        if self._closing:
+            return False
         adapter = self._ensure_adapter(platform)
         if adapter is None:
             return False
@@ -423,8 +451,9 @@ class PlatformManager:
 
         async def connect():
             try:
+                await BasePlatformAdapter.wait_for_disconnects(platform)
                 definition = catalog.get(platform)
-                if definition is None or self._adapters.get(platform) is not adapter:
+                if self._closing or definition is None or self._adapters.get(platform) is not adapter:
                     return False
                 if definition.validate:
                     ok, error = definition.validate()
@@ -432,7 +461,13 @@ class PlatformManager:
                         adapter._last_error = error or "平台配置无效"
                         return False
                 if self._message_handler:
-                    adapter.set_message_handler(self._message_handler.handle)
+                    handler = self._message_handler.handle
+
+                    async def receive(event):
+                        if self._adapters.get(platform) is adapter:
+                            await handler(event)
+
+                    adapter.set_message_handler(receive)
                 logger.info(f"[PlatformManager] 开始启动平台 {platform}")
                 adapter._last_error = None
                 async with asyncio.timeout(60):
@@ -451,6 +486,10 @@ class PlatformManager:
         pending = self._connecting[platform] = (adapter, task, monotonic())
         try:
             return await task
+        except asyncio.CancelledError:
+            if self._adapters.get(platform) is adapter:
+                raise
+            return False
         finally:
             if self._connecting.get(platform) is pending:
                 self._connecting.pop(platform)
@@ -521,6 +560,8 @@ class PlatformManager:
 
     def _notify_status(self) -> None:
         """通知状态变化"""
+        if not self._status_callbacks or self._closing:
+            return
         status = self.get_status()
         for callback in self._status_callbacks:
             try:
@@ -536,6 +577,7 @@ _manager_instance: Optional[PlatformManager] = None
 def create_platform_manager(
     process_message: Callable,
     send_message: Callable[[str, str, str, Any], SendResult],
+    hold_reload: Optional[Callable] = None,
 ) -> PlatformManager:
     """
     创建或获取平台管理器（全局单例）
@@ -556,6 +598,7 @@ def create_platform_manager(
     _manager_instance = PlatformManager(
         process_message_callback=process_message,
         send_message_callback=send_message,
+        hold_reload=hold_reload,
     )
 
     logger.info("[PlatformManager] Created singleton instance")

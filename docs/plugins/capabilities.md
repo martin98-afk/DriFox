@@ -185,6 +185,8 @@ def bind_preview(ctx, render_snapshot, on_event):
 
 UI 插件显式声明高风险能力 `session.background` 后，在主线程调用 `pool["session.background"](route, session_id="", title="", project="默认项目", agent="build", model=None)`。留空 ID 会新建宿主会话，传入 ID 则核对插件名和路由后恢复。返回的字典提供 `info`、`configure`、`send`、`answer` 和 `stop`。`send(text, callback)` 只回调本次请求，返回的清理函数可单独取消该请求。`stop()` 会停止当前会话及其排队消息。模型配置由宿主解析，选择项只保存配置 ID、供应商名与模型名。
 
+显示新会话的默认模型时可调用 `pool["session.background"](route, defaults_only=True)`。此时不能指定会话 ID，返回值仅含 `config_id` 和 `model_name`，不新建会话或写入历史。
+
 平台插件只需注入 `service.system-im:register_platform` 即可交付适配器。平台本身无需申请后台会话权限。跨插件服务见[平台接入示例](gateway-platforms.md)和[IM 服务列表](../../plugins/system-im/README.md)。
 
 ### 跨插件服务的发布、重绑与排障

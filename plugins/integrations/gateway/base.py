@@ -273,6 +273,21 @@ class BasePlatformAdapter(ABC):
         return SendResult(success=False, error="streaming not supported", retryable=False)
 
 
+    @staticmethod
+    def track_disconnect(platform: str, future) -> None:
+        """登记旧实例的断开任务，供同平台的新实例等待。"""
+        from .disconnects import track
+
+        track(platform, future)
+
+    @staticmethod
+    async def wait_for_disconnects(platform: str) -> None:
+        """只等待同平台，取消新握手不能连带取消旧连接的清理。"""
+        from .disconnects import pending
+
+        for future in pending(platform):
+            await asyncio.shield(asyncio.wrap_future(future))
+
     def _lifecycle_lock(self) -> asyncio.Lock:
         """start/stop 串行化锁（懒建，含 await 的 connect 期间防重入）。"""
         if self._lifecycle_lock_obj is None:

@@ -505,3 +505,23 @@ def test_cancelling_queued_send_does_not_inject_prompt_in_next_turn(qapp, kind):
     assert backend.send_message_to_engine("下一轮")
     assert engines["sess-b"].sent == [("下一轮", {})]
     assert "_pending_" + kind not in sb.metadata
+
+
+@pytest.mark.parametrize("kind", ["command", "skill"])
+def test_queued_send_keeps_its_own_prompt_until_dispatch(qapp, kind):
+    from types import SimpleNamespace
+
+    from plugins.session_backend.services.clients import Client
+
+    backend, svc, sa, sb, engines = _make_backend()
+    svc.policy.max_parallel_runs = 1
+    backend.bind_ui_session("sess-a", sa)
+    assert backend.send_message_to_engine("先运行")
+    backend.bind_ui_session("sess-b", sb)
+    prompt = {kind: {"prompt_text": "仅本轮"}}
+    client = SimpleNamespace(backend=backend)
+    assert Client.command(client, "send_message_to_engine", "排队", _target_session_id="sess-b", _turn_context=prompt)
+    assert svc.snapshot("sess-b")["queued"] == 1
+    assert "_pending_" + kind not in sb.metadata
+    engines["sess-a"].emit("stream_finished", "完成")
+    assert engines["sess-b"].sent == [("排队", {"_turn_prompt": prompt})]

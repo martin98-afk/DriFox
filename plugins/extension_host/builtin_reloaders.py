@@ -226,7 +226,9 @@ def _reload_gateways(ctx: ReloadContext) -> Any:
         from .loaders.runtime_component_loader import ensure_runtime_watcher
 
         bus = event_bus()
-        bus.publish("plugin.component.stopping", component=ctx.component, plugin_name=ctx.plugin_name, wait=True)
+        bus.publish(
+            "plugin.component.stopping", component=ctx.component, plugin_name=ctx.plugin_name, wait=ctx.plugin is None
+        )
         if ctx.plugin is None:
             _purge_gateway_plugin_modules(ctx.plugin_name)
 
@@ -298,6 +300,8 @@ def register_builtin_reloaders(registry: ComponentReloaderRegistry) -> None:
         "team_templates": _reload_team_templates,
         **{key: _reload_runtime_component for key, (_, spec) in registrations().items() if "registry" in spec},
         "gateways": _reload_gateways,
+        # 交互入口在每次查询或启动时重新收集，热重载无需重启当前桌面。
+        "interaction_entries": lambda ctx: True,
         # 发现结果已由 PluginManager 刷新。绘制入口只在下次启动的独立进程加载。
         "startup_animation": lambda ctx: True,
     }

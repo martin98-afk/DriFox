@@ -192,7 +192,7 @@ def test_session_provider_controls_platform_services_independently_of_settings(q
         assert calls == ["start"]
         assert reload_system("session_service", enabled=False)
         assert calls == ["start", "shutdown"]
-        manager.remove_adapters.assert_called_once_with(["sample"], wait=True)
+        manager.remove_adapters.assert_called_once_with(["sample"], wait=False)
         assert get_platform_manager() is None
         assert platforms.get("sample") is None
         assert handle.snapshot()["status"] == "waiting"

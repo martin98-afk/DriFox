@@ -589,6 +589,9 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 with self._lock:
                     self._current_session_messages.extend(rows)
                     self._batch.clear()
+                if self.options.get("checkpoint_tools"):
+                    # 工具结果已按原调用顺序配齐，不能让恢复后的历史出现悬空调用。
+                    self.finished_with_messages.emit(list(self._current_session_messages))
                 self.tool_messages.update((row["tool_call_id"], row) for row in rows)
                 if self._client:
                     self._client.observe_results(batch)

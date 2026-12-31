@@ -4,9 +4,10 @@
 from importlib import import_module
 
 import pytest
-from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtCore import QEvent, QPoint, Qt
+from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QMenu, QWidget
+from PyQt5.QtWidgets import QApplication, QMenu, QWidget
 
 
 @pytest.mark.parametrize("method", ["mouse", "keyboard"])
@@ -31,7 +32,12 @@ def test_remove_project_selects_last_submenu_action(qtbot, method):
     if method == "mouse":
         pos = child.actionGeometry(remove).center()
         target = child.childAt(pos) or child
-        QTest.mouseMove(target, target.mapFromGlobal(child.mapToGlobal(pos)))
+        # 离屏平台的全局光标可能已在目标处，直接投递移动事件，避免依赖前序窗口的位置。
+        screen = child.mapToGlobal(pos)
+        event = QMouseEvent(
+            QEvent.MouseMove, target.mapFromGlobal(screen), screen, Qt.NoButton, Qt.NoButton, Qt.NoModifier
+        )
+        QApplication.sendEvent(target, event)
         assert child.activeAction() is remove
         QTest.mouseClick(target, Qt.LeftButton, pos=target.mapFromGlobal(child.mapToGlobal(pos)))
     else:

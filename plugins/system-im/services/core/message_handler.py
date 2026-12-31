@@ -35,6 +35,7 @@ class MessageHandler:
         session_manager: GatewaySessionManager,
         process_message_callback: Callable,
         send_message_callback: Callable[[str, str, str, Any], SendResult],
+        hold_reload: Callable | None = None,
     ):
         """
         初始化消息处理器
@@ -45,6 +46,7 @@ class MessageHandler:
                 async def process(session_id: str, text: str, ...) -> str
             send_message_callback: 发送消息的回调
         """
+        self._hold_reload = hold_reload
         self._inflight = set()
         self._session_manager = session_manager
         self._process_message = process_message_callback
@@ -57,10 +59,16 @@ class MessageHandler:
             if key in self._inflight:
                 return
             self._inflight.add(key)
+        # 同源代码更新等平台完成最终发送，避免模型结束和网络回执之间被重载截断。
+        release = None
         try:
+            if self._hold_reload:
+                release = self._hold_reload()
             await self._dispatch(event)
         finally:
             self._inflight.discard(key)
+            if release:
+                release()
 
     async def _dispatch(self, event: MessageEvent) -> None:
         try:
@@ -85,8 +93,10 @@ class MessageHandler:
                     content=response,
                 )
 
-                if not result.success:
-                    logger.warning(f"[MessageHandler] Failed to send response: {result.error}")
+                if result.success:
+                    logger.info("[Gateway] {} 已提交回复，{} 字符", event.platform, len(response))
+                else:
+                    logger.warning("[Gateway] {} 回复投递失败: {}", event.platform, result.error)
 
         except asyncio.TimeoutError:
             logger.error("[MessageHandler] AI processing timeout")

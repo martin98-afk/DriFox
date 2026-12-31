@@ -266,11 +266,11 @@ def test_real_ui_engine_applies_background_request_options(env, monkeypatch):
     from importlib import import_module
 
     from plugins.runtime_service.registries import agent_runtime_registry
+    from plugins.session_backend.core.conversation.adapters.ui import UIConversationAdapter
+    from plugins.session_backend.core.engines.ui.engine import UIEngine
 
     fox = import_module("plugins.fox-runtime.agent_runtimes.fox").FoxRuntime()
     monkeypatch.setattr(agent_runtime_registry, "_available", lambda: {fox.id: fox})
-    from plugins.session_backend.core.conversation.adapters.ui import UIConversationAdapter
-    from plugins.session_backend.core.engines.ui.engine import UIEngine
 
     e = env
     e.backend._session_engine_factory = None

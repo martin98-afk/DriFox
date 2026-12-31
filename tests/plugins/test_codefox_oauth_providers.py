@@ -383,3 +383,36 @@ def test_callback_page_distinguishes_denial_and_pending_exchange():
             assert response.headers["cache-control"] == "no-store"
         finally:
             server.close()
+
+
+def test_kimi_usage_success_does_not_repeat_failed_refresh(tmp_path, monkeypatch):
+    from loguru import logger
+
+    plugin = _load("kimi_coding_oauth")
+    oa = _pin_cache(plugin, tmp_path)
+    attempts, queries, warnings = [], [], []
+    cfg = {"API_KEY": "local-test-key"}
+
+    def refresh(*args, **kwargs):
+        attempts.append(1)
+        return 400, {"error": "invalid_grant"}
+
+    def usage(config, access_token=None):
+        queries.append(access_token)
+        return {"rolling": {"percent": 23}}
+
+    monkeypatch.setattr(oa, "request_json", refresh)
+    monkeypatch.setattr(plugin._usage(), "fetch_kimi_usages", usage)
+    sink = logger.add(warnings.append, level="WARNING", filter=lambda r: "Kimi" in r["message"])
+    try:
+        assert plugin._fetch_usage(cfg)["rolling"]["percent"] == 23
+        oa.cache_put("kimi_coding", cfg["API_KEY"], retry_after=time.time() - 10)
+        assert plugin._fetch_usage(cfg)["rolling"]["percent"] == 23
+        assert len(attempts) == 1
+        assert not warnings
+        oa.cache_put("kimi_coding", cfg["API_KEY"], access_token="renewed", expires_at=time.time() + 3600)
+        assert plugin._fetch_usage(cfg)
+        assert queries == [None, None, "renewed"]
+        assert plugin._authorization(cfg) == "Bearer renewed"
+    finally:
+        logger.remove(sink)

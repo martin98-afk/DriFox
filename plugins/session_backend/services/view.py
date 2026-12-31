@@ -283,13 +283,24 @@ def open_client(scope, action, refresh, *, origin=None):
         if name in ("notices", "turn"):
             # 仅无会话参数的前台回调需要附带归属。后台事件、终态和活动列表仍照常送达。
             foreground = {
-                "stream_started", "stream_chunk", "reasoning_content", "stream_finished", "error_occurred",
-                "tool_call_started", "tool_result_received", "permission_requested", "context_updated", "messages_updated",
+                "stream_started",
+                "stream_chunk",
+                "reasoning_content",
+                "stream_finished",
+                "error_occurred",
+                "tool_call_started",
+                "tool_result_received",
+                "permission_requested",
+                "context_updated",
+                "messages_updated",
             }
-            return client.subscribe(name, {
-                k: partial(deliver, cb, k, scoped=scoped and (name == "turn" or k in foreground))
-                for k, cb in callback.items()
-            })
+            return client.subscribe(
+                name,
+                {
+                    k: partial(deliver, cb, k, scoped=scoped and (name == "turn" or k in foreground))
+                    for k, cb in callback.items()
+                },
+            )
         if name == "prepare_attachments":
             return client.subscribe(name, callback)
         return client.subscribe(name, partial(deliver, callback, name))

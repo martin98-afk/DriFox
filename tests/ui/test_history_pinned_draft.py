@@ -42,6 +42,9 @@ def test_pinned_draft_first_save_and_reuse(flow):
     assert host._rename_history_session_by_id(sid, "重命名后")
     assert host.session_store.get_session(sid)["title"] == "重命名后"
     assert draft.user_edited_title
+    assert not host._rename_history_session_by_id(sid, "超" * 513)
+    assert host.session_store.get_session(sid)["title"] == "重命名后"
+    assert draft.topic_summary == "重命名后"
     assert manage["new_pinned"]()
     assert read["pinned_draft"]() != sid
     assert host.history_manager.get_pin_state(sid) is False

@@ -294,7 +294,7 @@ def test_update_gateways_path_stops_and_rebuilds(monkeypatch, bind_im_manager):
     ok = reg.reload(ReloadContext("gwplug", plugin=_FakePlugin(), component="gateways", is_new_plugin=False))
 
     assert ok is True
-    assert mgr.stopped == [("gwplug", True)]  # 先关闭（wait=True，防旧连接泄漏）
+    assert mgr.stopped == [("gwplug", False)]  # 新握手在平台循环等待旧连接退出。
     assert watcher.reloaded == ["gwplug"], "更新路径应精准 reload_plugin"
     assert watcher.scans == 0, "更新路径不应全量 scan_now"
     assert mgr.rebuilt == [("gwplug", True)]  # 更新路径重建（restart_if_running=True）

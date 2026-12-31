@@ -95,6 +95,22 @@ try:
     assert not Changes(SimpleNamespace(_window_id="unknown")).available()
     first, second = keys
     assert desktop.state(first, "selected") != desktop.state(second, "selected")
+    # 真正跨进程往返。空草稿只改模型不新建历史，首次保存保留手改标题及后端正文。
+    draft = desktop.state(first, "get_current_session")
+    sid = draft.session_id
+    assert desktop.command(first, "edit_session", sid, "rename", title="手动草稿", manual=True)
+    assert desktop.command(first, "set_session_model", sid, "demo", "model-a", "test")
+    assert tuple(desktop.command(first, "persist_session", sid, mode="metadata")) == (sid, False)
+    desktop.command(first, "edit_session", sid, "replace_messages", messages=[dict(role="user", content="提问")])
+    assert draft.messages[0]["content"] == "提问"
+    draft.messages[0]["content"] = "界面临时内容"
+    assert tuple(desktop.command(first, "persist_session", sid)) == (sid, True)
+    assert not desktop.command(first, "edit_session", sid, "rename", title="迟到自动标题")
+    desktop.command(first, "create_session", trigger_hook=False)
+    restored = desktop.command(first, "restore_history", sid)
+    assert restored is draft and restored.topic_summary == "手动草稿" and restored.user_edited_title
+    assert restored.messages[0]["content"] == "提问" and restored.metadata["model"]["model_name"] == "model-a"
+    assert desktop.state(second, "get_current_session") is session
     desktop.command(first, "detach")
     assert desktop.state(second, "selected") == session.session_id
     desktop.command(second, "detach")
@@ -369,14 +385,18 @@ def test_delayed_turn_cannot_reach_another_selection(monkeypatch, return_to_firs
     monkeypatch.setattr(view.clients, "command", lambda *args, **kwargs: "token")
     monkeypatch.setattr(connection, "chat_session", SimpleNamespace(ChatSession=ChatSession))
     monkeypatch.setattr(connection, "notification", lambda f: lambda *args: pending.append((f, args)))
-    monkeypatch.setattr(view, "dispatch", SimpleNamespace(call_later=lambda *args: SimpleNamespace(cancel=lambda: None)))
+    monkeypatch.setattr(
+        view, "dispatch", SimpleNamespace(call_later=lambda *args: SimpleNamespace(cancel=lambda: None))
+    )
     views = connection.SessionViews()
     views.views["t"] = {}
     wire = view.open_client("window", None, lambda delta: views._refresh("t", delta), origin=os.getpid())
     views.clients["t"] = wire
     views._refresh("t", wire["snapshot"]())
     views.subscribe("t", "turn", {k: received.append for k in ("content_received", "stream_finished", "error")})
-    views.subscribe("t", "notices", {"stream_chunk": received.append, "session_event": lambda sid, *_: received.append(sid)})
+    views.subscribe(
+        "t", "notices", {"stream_chunk": received.append, "session_event": lambda sid, *_: received.append(sid)}
+    )
     handlers["content_received"]("旧正文")
     handlers["stream_chunk"]("旧跟踪")
     handlers["stream_finished"]("旧终态")
@@ -431,3 +451,27 @@ def test_switched_views_release_history_without_losing_live_identity(monkeypatch
     del held
     gc.collect()
     assert select(44, original).metadata["_pending_skill"]["name"] == "未发送的技能"
+
+
+def test_listing_does_not_pin_inactive_messages(monkeypatch):
+    import gc
+    from weakref import ref
+
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_service import connection
+
+    monkeypatch.setattr(connection, "chat_session", SimpleNamespace(ChatSession=ChatSession))
+    views = connection.SessionViews()
+    views.clients["a"] = {}
+    views.views["a"] = {}
+    first, other = ChatSession("当前"), ChatSession("历史", messages=[dict(role="user", content="历史正文")])
+    views._refresh("a", dict(version=1, sid=first.session_id, record=first.to_dict(consolidated=False)))
+    rows = [s.to_dict(consolidated=False) for s in (first, other)]
+    items = views._accept("a", "sessions", (), None, (rows, {}, None))
+    assert items[0] is views.state("a", "get_current_session")
+    assert items[1].messages == other.messages
+    held = ref(items[1])
+    assert views._accept("a", "sessions", (), None, (rows, {}, None))[1] is held()
+    del items
+    gc.collect()
+    assert held() is None
