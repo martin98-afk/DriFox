@@ -504,3 +504,19 @@ def test_stream_footer_recovers_unbound_card_on_tick(qtbot, registry, monkeypatc
     assert card._footer_stat_labels["fox-insights"].isVisible()
     registry.unload_plugin("fox-insights")
     qtbot.waitUntil(lambda: not card._footer_stat_labels)
+
+
+def test_fox_percentage_uses_last_request_and_output_counts_entire_turn(qtbot):
+    from importlib import import_module
+
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+
+    usage = OpenAIChatToolWindow._reply_usage([
+        {"role": "assistant", "token_usage": {"input": 6000, "limit": 10000, "output": 30}},
+        {"role": "tool", "content": "结果"},
+        {"role": "assistant", "token_usage": {"input": 4000, "limit": 20000, "output": 70}},
+    ])
+    plugin = import_module("plugins.fox-insights.ui").Insights({})
+    ctx = dict(card=_card(qtbot), role="assistant", streaming=False, elapsed=4, token_usage=usage)
+    assert plugin.footer(ctx)["text"] == "25.0 t/s  ·  20%"
+    assert plugin.sample(ctx)["output"] == "100"

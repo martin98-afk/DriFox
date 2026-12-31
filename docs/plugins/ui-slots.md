@@ -352,7 +352,7 @@ def register_ui(registry):
         metadata=None,
     )  # widget_factory: (宿主) -> QWidget
 
-    # 助手页脚左侧依次显示模型、耗时、插件统计。插件决定统计文本、文字颜色和悬停提示。
+    # 模型、耗时和轮次统计均由插件注册。条目按优先级降序显示。
     # provider 在卡片构建/回合落定/流式节拍时回调，主线程。
     registry["ui.slots"]("register", slot="footer:stat", entry_id=stat_id, provider=provider, priority=0, metadata=None)  # provider: (ctx) -> Optional[{"text","color","tooltip"}]；须纯内存快速计算，不得阻塞或弹 UI
 
@@ -751,6 +751,16 @@ class MyCustomWindow(QWidget):
 ---
 
 ## 5. 增强参数
+
+### `footer:stat`（助手消息页脚）
+
+`provider(ctx)` 在 Qt 主线程读取卡片快照，返回带 `text` 的字典或返回 `None` 隐藏条目。插件晚于卡片加载、热更新或卸载时，已挂载卡片也会刷新。长耗时查询应延迟到用户悬停后异步执行。
+
+- `ctx` 提供 `session_id`、`turn_id`、`model_name`、`elapsed`、`token_usage`、`waiting`、`streaming`。流式采样还提供 `live_text`、`live_text_delta`、`live_gen_s`。工具调用可能早于正文，不应把空正文视为回合结束。
+- `metadata.on_click(ctx)` 处理点击，模型条目可调用 `ctx["select_model"]()`。自定义悬停预览用 `metadata.tooltip_factory(ctx)` 返回 QWidget，宿主管理显示和收起。
+- `metadata.paint(painter, label, decoration, dark)` 可绘制图形，`decoration` 来自 provider 返回值。`extra_width` 预留图标空间，`elide` 允许长文本中间省略。`immediate=True` 表示落定后无需延迟补刷。
+
+[Fox 轮次统计](../../plugins/fox-insights/README.md) 提供使用示例与统计口径。
 
 ### `position`（input_button）
 

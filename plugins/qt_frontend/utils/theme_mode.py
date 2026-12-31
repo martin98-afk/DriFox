@@ -17,6 +17,7 @@ auto 模式由 QTimer 轮询系统偏好（plugins/qt_frontend/utils/system_them
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Optional
 
 from loguru import logger
@@ -186,6 +187,32 @@ def apply_light(light: bool, *, save: bool = True) -> bool:
     except Exception:
         logger.debug("外观模式：主题深浅对齐失败", exc_info=True)
     return changed
+
+
+@contextmanager
+def sync_theme_preferences():
+    """仓库偏好整批到齐后再对齐本机深浅，不依赖设置页是否已创建。"""
+    from ..dependencies import base_configuration
+    from ..qt.config import Theme, setTheme
+
+    cfg = _settings()
+    previous = (cfg.ui_theme_style.value, cfg.ui_theme_mode.value, cfg.ui_light_mode.value, cfg.theme)
+    base_configuration.update_theme_options()
+    begin_sync_apply()
+    try:
+        yield
+        light = effective_light()
+        apply_light(light, save=False)
+        # 保存合并结果前就对齐 Qt，不能等窗口的批量刷新定时器触发后再写回。
+        setTheme(Theme.LIGHT if light else Theme.DARK, save=False)
+    finally:
+        end_sync_apply()
+
+    if cfg.ui_theme_mode.value != previous[1]:
+        sync_watcher()
+    if previous != (cfg.ui_theme_style.value, cfg.ui_theme_mode.value, cfg.ui_light_mode.value, cfg.theme):
+        # 与已打开设置页的 valueChanged 共享同一个批量刷新定时器。
+        broadcast_theme_refresh()
 
 
 def set_mode(mode: str, *, save: bool = True, broadcast: bool = True) -> None:

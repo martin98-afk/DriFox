@@ -83,7 +83,7 @@ class Insights:
             series=tuple(self.rates.get(ctx["card"], ())),
             limit=usage.get("limit") or (usage.get("live_limit") if ctx.get("streaming") else None),
             projected=not usage.get("input"),
-            average=not seconds,
+            average=not ctx.get("streaming") and not seconds,
             estimate=estimate,
         )
 
@@ -99,7 +99,8 @@ class Insights:
                     self._load(tip, ctx)
         parts = []
         # 工具和思考阶段没有正文采样，保留入口，不显示虚假的零速率。
-        speed = stats["speed"] if ctx.get("streaming") or stats["speed"] != "—" else ""
+        live = ctx.get("streaming") and not ctx.get("waiting")
+        speed = stats["speed"] if live or stats["speed"] != "—" else ""
         if speed:
             parts.append(speed + " t/s")
         context = ""

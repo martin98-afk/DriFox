@@ -657,6 +657,20 @@ class ConfigSyncService:
 
         threading.Thread(target=work, name="PreferencesSync", daemon=True).start()
 
+    @staticmethod
+    def _apply_preference_changes(cfg, changes):
+        """仓库同步直接写内存，不经过旧的文件重载链。仅在桌面有主题变更时协调刷新。"""
+        from ..dependencies import theme_mode
+
+        theme_items = (cfg.ui_theme_style, cfg.ui_theme_mode, cfg.ui_light_mode, cfg.themeMode)
+        sync_theme = any(item in theme_items for item, _ in changes) and dispatch.frontend_attached() and theme_mode
+        with theme_mode.sync_theme_preferences() if sync_theme else contextlib.nullcontext():
+            for item, value in changes:
+                # Qt 深浅是派生值，尤其自动模式下不能先应用另一台设备的深浅。
+                if sync_theme and item is cfg.themeMode:
+                    continue
+                cfg.set(item, value, save=False)
+
     def _finish_preferences(self, generation, snapshot, result, error):
         if generation != self._generation or not self._drive:
             return
@@ -741,8 +755,7 @@ class ConfigSyncService:
                     # 合并结果落盘前先整份快照：冲突取云端时，本地值不能只
                     # 存在于内存里（backups/sync 保留最近 5 份）。
                     self._backup_local_unit("app.config", self._config_path)
-                for item, value in changes:
-                    cfg.set(item, value, save=False)
+                self._apply_preference_changes(cfg, changes)
                 # 云端有密钥包时，新机先切到密码模式，锁住的只是密钥本身。
                 # 同模式重试也必须保留记录，不能依赖解锁后的下一轮网络请求。
                 waiting = cloud_secret_mode == secret_store.MODE_PASSWORD and bool(vault.blob) and not vault.password

@@ -33,7 +33,7 @@ def _text(painter, x, y, text, color, size=None, bold=False, right=False, width=
         font.setPixelSize(size)
     font.setWeight(QFont.DemiBold if bold else QFont.Normal)
     metrics = QFontMetrics(font)
-    while width and metrics.horizontalAdvance(text) > width and font.pixelSize() > 10:
+    while width and font.pixelSize() > 10 and metrics.elidedText(text, Qt.ElideRight, width) != text:
         font.setPixelSize(font.pixelSize() - 1)
         metrics = QFontMetrics(font)
     if width:
@@ -235,9 +235,10 @@ class Details(QFrame):
         estimate = "≈" if s["projected"] else ""
         limit = s["limit"]
         ratio = count / limit if limit and count else None
-        _text(p, 22, 157, "上下文", ink, 13, True)
+        caption = "当前上下文" if self.streaming else "末次请求上下文"
+        width = _text(p, 22, 157, caption, ink, 12, True)
         if ratio is not None:
-            _text(p, 80, 157, f"{estimate}{ratio:.0%}", accent, 13, True)
+            _text(p, 30 + width, 157, f"{estimate}{ratio:.0%}", accent, 12, True, width=48)
         value = f"{estimate}{count:,}" if count else "—"
         _text(p, 342, 157, value + (f"  /  {limit:,}" if limit else " tokens"), sub, 13, right=True, width=188)
         if ratio is not None:
