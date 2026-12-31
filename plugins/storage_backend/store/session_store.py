@@ -384,7 +384,7 @@ class SessionStore:
 
     @staticmethod
     def _clean_empty_sessions(conn: sqlite3.Connection, stop: threading.Event) -> None:
-        """只读筛选，短事务内复核空正文，保留有压缩上下文的记录。"""
+        """只清理无状态空行。未发言的团队成员、IM 绑定及用户显式保留的会话也有独立状态。"""
         from .serde import serialize
 
         empty = serialize([])
@@ -392,7 +392,10 @@ class SessionStore:
         params = (len(empty), empty, state, state)
         condition = """length(messages) <= ? AND messages IN ('[]', x'5B5D', ?)
             AND (compaction_state IS NULL OR compaction_state IN ('{}', x'7B7D', ?))
-            AND (compaction_cache IS NULL OR compaction_cache IN ('{}', x'7B7D', ?))"""
+            AND (compaction_cache IS NULL OR compaction_cache IN ('{}', x'7B7D', ?))
+            AND COALESCE(metadata, '') IN ('', '{}')
+            AND COALESCE(team_run_id, '') = ''
+            AND COALESCE(pinned, 0) = 0 AND COALESCE(user_edited_title, 0) = 0"""
         after = 0
         while not stop.is_set():
             rows = conn.execute(

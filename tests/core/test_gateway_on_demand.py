@@ -32,6 +32,7 @@ def env(qapp, tmp_path, monkeypatch):
     store = SessionStore(str(tmp_path / "db"))
     monkeypatch.setattr("plugins.session_backend.core.conversation.backend.get_session_storage", lambda: store)
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("plugins.storage_backend.dependencies.active", lambda: store)
     history = HistoryManager()
     monkeypatch.setattr(history, "get_project_list", lambda: ["默认项目", "项目 A"])
     monkeypatch.setattr(history_core, "_history", lambda: history)
@@ -133,7 +134,10 @@ def test_project_model_agent_and_restore(env, tmp_path, qtbot):
     restored = GatewaySessionManager(tmp_path)
     route = restored.get_session(e.route.session_id)
     assert route.metadata["chat_session_id"] == sid
-    assert "private-" not in (tmp_path / "sessions.json").read_text()
+    for part in tmp_path.glob("routes.sqlite3*"):
+        index = part.read_bytes()
+        assert b"private-" not in index and b"hello" not in index and b"world" not in index
+    assert not (tmp_path / "sessions.json").exists()
     assert e.store.get_session(sid)["metadata"]["model"]["model_name"] == "b2"
     assert len(e.store.get_full_messages(sid)) == 2
     assert "2 条" in command("/status")
@@ -259,6 +263,12 @@ async def test_platform_message_reaches_host_and_returns_once(env, streaming):
 
 
 def test_real_ui_engine_applies_background_request_options(env, monkeypatch):
+    from importlib import import_module
+
+    from plugins.runtime_service.registries import agent_runtime_registry
+
+    fox = import_module("plugins.fox-runtime.agent_runtimes.fox").FoxRuntime()
+    monkeypatch.setattr(agent_runtime_registry, "_available", lambda: {fox.id: fox})
     from plugins.session_backend.core.conversation.adapters.ui import UIConversationAdapter
     from plugins.session_backend.core.engines.ui.engine import UIEngine
 
@@ -277,7 +287,7 @@ def test_real_ui_engine_applies_background_request_options(env, monkeypatch):
     monkeypatch.setattr(UIEngine, "_start_worker", capture)
     assert "✅" in e.dispatch("/model b b2").result()
     future = e.dispatch("hello")
-    assert captured
+    assert captured, future.result(timeout=1)
     engine, messages, config, schemas = captured[0]
     assert config["模型名称"] == "b2"
     assert engine._current_agent == "plan"
@@ -334,3 +344,41 @@ def test_numbered_choices_and_stopped_reply(env):
     pending = env.dispatch("请回复")
     assert "已停止" in command("/stop")
     assert pending.result(timeout=1) == ""
+
+
+def test_background_preparation_error_reaches_client_and_releases_slot(env, monkeypatch):
+    from plugins.runtime_service.registries import agent_runtime_registry
+
+    env.backend._session_engine_factory = None
+    env.backend._tool_resources = SimpleNamespace(_builtin_tools=None, cleanup=lambda: None)
+    monkeypatch.setattr(agent_runtime_registry, "_available", lambda: {})
+    result = env.dispatch("hello").result(timeout=1)
+    assert not result["ok"] and "未加载" in result["error"]
+    sid = env.route.metadata["chat_session_id"]
+    assert not env.backend.bind_service().snapshot(sid)["running"]
+
+
+def test_browsing_commands_do_not_create_empty_history(env, monkeypatch):
+    save = MagicMock(wraps=env.history.save_session)
+    monkeypatch.setattr(env.history, "save_session", save)
+    preview = env.pool["session.background"](env.route.session_id, defaults_only=True)
+    assert preview == {"model_name": "a1", "config_id": "a"}
+    for command in ("/help", "/session", "/status", "/model", "/model b", "/model 3 2", "/agent", "/agent 0",
+                    "/project", "/stop", "/clear"):
+        reply = env.dispatch(command).result(timeout=1)
+        assert reply
+        if command in ("/model", "/status"):
+            assert "a1" in reply
+    save.assert_not_called()
+    assert not env.route.metadata
+    assert "✅" in env.dispatch("/agent 2").result(timeout=1)
+    assert "build" in env.dispatch("/status").result(timeout=1)
+    assert len(env.route.metadata["sessions"]) == 1
+
+
+def test_rejected_host_save_never_advances_route(env, monkeypatch):
+    assert "✅" in env.dispatch("/new").result(timeout=1)
+    before = dict(env.route.metadata)
+    monkeypatch.setattr(env.history, "save_session", lambda *a, **k: False)
+    assert env.dispatch("/new").result(timeout=1).startswith("❌")
+    assert env.route.metadata == before

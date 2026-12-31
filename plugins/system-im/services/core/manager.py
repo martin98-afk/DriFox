@@ -49,6 +49,9 @@ class PlatformManager:
         self._running = False
         self._connecting = {}  # platform_id -> (adapter, task, started_at)
 
+        # 先校验并恢复路由；迁移失败时不能遗留后台线程。
+        self._session_manager = GatewaySessionManager()
+
         # 持久事件循环（后台线程运行）
         self._loop = asyncio.new_event_loop()
         self._loop_thread = threading.Thread(target=self._run_loop, daemon=True)
@@ -58,9 +61,6 @@ class PlatformManager:
         if not ready.wait(timeout=5):
             self._loop.call_soon_threadsafe(self._loop.stop)
             raise RuntimeError("平台事件循环启动超时")
-
-        # 会话管理器
-        self._session_manager = GatewaySessionManager()
 
         # 消息处理器
         self._message_handler: Optional[MessageHandler] = None
@@ -269,6 +269,7 @@ class PlatformManager:
             except Exception:
                 pass
         self._loop = None
+        self._session_manager.close()
         self._running = False
 
     async def _start_all_async(self) -> Dict[str, bool]:

@@ -27,7 +27,7 @@ def _number(text, items):
     return None
 
 
-def _model(pool, api, info, args):
+def _model(pool, configure, info, args):
     providers = [p for p in pool["provider.list"]() if p["capability_type"] == "chat"]
     if not providers:
         return "请先在桌面端添加对话模型供应商。"
@@ -78,11 +78,11 @@ def _model(pool, api, info, args):
         lines.extend(f"{i}. `{m}`" for i, m in enumerate(models, 1))
         lines.append(f"发送 /model {providers.index(provider) + 1} 1 切换到第一个模型。")
         return "\n".join(lines)
-    api["configure"](model={"config_id": cid, "model_name": name, "provider_name": provider["provider_name"]})
+    configure(model={"config_id": cid, "model_name": name, "provider_name": provider["provider_name"]})
     return f"✅ 已切换到 **{provider['display_name']}** 的模型: `{name}`"
 
 
-def _agent(pool, api, info, args):
+def _agent(pool, configure, info, args):
     agents = list(pool["agent.read"].list_primary_agents())
     if not args:
         return "\n".join(["📋 **可用 Agent** · 发送 /agent 编号切换", *[
@@ -93,7 +93,7 @@ def _agent(pool, api, info, args):
         args = _number(args, names)
     if not args:
         return "❌ 未找到该 Agent，请发送 /agent 查看列表。"
-    api["configure"](agent=args)
+    configure(agent=args)
     return f"✅ 当前会话已切换到 Agent `{args}`"
 
 
@@ -171,13 +171,25 @@ def resolve(pool, manager, route, text):
         create(project, info.get("agent", "plan"), info.get("model"))
         return None, f"✅ 已在项目 `{project}` 开启新会话。"
 
+    # 查看列表或输入无效编号时不写空历史。只有确认切换后才需要可配置的会话。
+    def configure(**changes):
+        (api or create())["configure"](**changes)
+
     if not api:
-        api = create()
-        info = api["info"](usage=cmd == "/status")
+        info = {"agent": "plan"}
+        if cmd == "/clear":
+            return None, "暂无会话。"
+        if cmd == "/status" or (cmd == "/model" and not args):
+            info.update(open_session(route.session_id, defaults_only=True))
+        if cmd == "/status":
+            return None, (
+                f"📊 **会话状态** · 暂无会话\n- 项目 {project}\n"
+                f"- 模型 {info['model_name'] or '未配置'}\n- Agent {info['agent']}"
+            )
     if cmd == "/model":
-        return None, _model(pool, api, info, args)
+        return None, _model(pool, configure, info, args)
     if cmd == "/agent":
-        return None, _agent(pool, api, info, args)
+        return None, _agent(pool, configure, info, args)
     if cmd == "/clear":
         api["configure"](clear=True)
         return None, "✅ 已清空当前会话。"

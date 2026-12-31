@@ -4,6 +4,8 @@ from copy import deepcopy
 from os import getpid
 from types import SimpleNamespace
 from uuid import uuid4
+from weakref import WeakKeyDictionary, WeakValueDictionary
+
 from drifox_zero.application import link, notification, submit
 
 actions = link("service.session_service:action_queue")
@@ -99,9 +101,13 @@ class SessionViews:
 
         def wrap(handler):
             @notification
-            def deliver(values, options, sessions):
+            def deliver(values, options, sessions, selection=None):
                 if not active or token not in self.clients:
                     return
+                if selection is not None:
+                    sid, version = selection
+                    if sid != self.current.get(token) or version < self.clients[token].get("selected_since", 0):
+                        return
                 for index in sessions:
                     if index == "events":
                         for event in values[1]:
@@ -129,7 +135,9 @@ class SessionViews:
             callback = {k: wrap(v) for k, v in callback.items()}
         elif name != "prepare_attachments":
             callback = wrap(callback)
-        release = self.clients[token]["subscribe"](name, callback)
+        client = self.clients[token]
+        options = {"scoped": True} if client.get("scoped_events") and name in ("turn", "notices") else {}
+        release = client["subscribe"](name, callback, **options)
 
         def stop():
             nonlocal active
@@ -139,11 +147,34 @@ class SessionViews:
 
         return stop
 
+    def _retire_views(self, token, selected):
+        # 只有前台会话接收消息增量。切走后由界面持有需要复用的对象，连接不再钉住两份长历史。
+        views, client = self.views[token], self.clients[token]
+        if "inactive" not in client:
+            client["inactive"] = WeakValueDictionary(), WeakKeyDictionary()
+        sessions, baselines = client["inactive"]
+        for sid in views.keys() - {selected}:
+            session, base = views[sid]
+            if session.is_temp or getattr(session, "pin_on_first_save", False):
+                continue
+            if "_pending_command" in session.metadata or "_pending_skill" in session.metadata:
+                continue
+            base["messages"] = []
+            sessions[sid] = session
+            baselines[session] = base
+            del views[sid]
+
     def _mirror(self, token, record):
         if not record:
             return None
         sid = record["session_id"]
         views = self.views[token]
+        inactive = self.clients[token].get("inactive")
+        if sid not in views and inactive:
+            sessions, baselines = inactive
+            session = sessions.pop(sid, None)
+            if session is not None:
+                views[sid] = session, baselines.pop(session)
         if sid not in views:
             session = chat_session.ChatSession.from_dict(deepcopy(record))
             views[sid] = session, deepcopy(session.to_dict(consolidated=False))
@@ -223,6 +254,9 @@ class SessionViews:
         sid = delta["sid"]
         if "record" in delta:
             self._mirror(token, delta["record"])
+            if sid != self.current.get(token):
+                self.clients[token]["selected_since"] = version
+                self._retire_views(token, sid)
             self.current[token] = sid
             self.stats.pop(token, None)
         else:
@@ -360,6 +394,10 @@ class SessionViews:
             return self._mirror(token, result)
         if name == "forget_session" and args:
             self.views[token].pop(args[0], None)
+            if inactive := self.clients[token].get("inactive"):
+                session = inactive[0].pop(args[0], None)
+                if session is not None:
+                    inactive[1].pop(session, None)
             if self.current.get(token) == args[0]:
                 self.current.pop(token, None)
         if name == "owned":

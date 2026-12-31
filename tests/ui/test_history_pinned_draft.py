@@ -101,6 +101,9 @@ def test_pin_survives_switch_before_first_user_event(flow, monkeypatch):
     assert _session_manage(host)["new_pinned"]()
     sid = host.session_manager.get_current_session().session_id
     flow["history_sids"].add(sid)
+    host._save_edited_title("手动草稿名")
+    assert host.session_manager.get_current_session().topic_summary == "手动草稿名"
+    assert host.history_manager.get_session_header(sid) is None
     other = "pin-switch-target"
     _seed_session(host, other, "切走", [{"role": "user", "content": "另一会话"}])
     flow["seeded"].add(other)
@@ -111,6 +114,9 @@ def test_pin_survives_switch_before_first_user_event(flow, monkeypatch):
     runner.session.add_user_message("首条提问")
     runner.engine.emit("user_added", runner.session)
     assert host._current_session_id == other
+    header = host.history_manager.get_session_header(sid)
+    assert header["title"] == "手动草稿名" and header["user_edited_title"]
+    assert not host.history_manager.rename_session(sid, "迟到的自动标题", manual=False)
     assert host.history_manager.get_pin_state(sid) is True
     assert host.session_store.get_session(sid)["pinned"]
     assert host.history_manager.set_session_pinned(sid, False)

@@ -70,12 +70,19 @@ def _observe(ctx, service, sid, rid, callback):
 def background_session(host, ctx):
     """返回按插件和路由限定的会话操作，在运行时主线程调用。"""
 
-    def open_session(route, session_id="", *, title="", project="默认项目", agent="build", model=None):
+    def open_session(
+        route, session_id="", *, title="", project="默认项目", agent="build", model=None, defaults_only=False
+    ):
         if not route or not ctx.plugin:
             raise ValueError("缺少会话归属")
         owner = [ctx.plugin, str(route)]
         backend, catalog = _owner(host, ctx)
-        from ..core.conversation.owned_session import open_owned
+        from ..core.conversation.owned_session import default_model_info, open_owned
+
+        if defaults_only:
+            if session_id:
+                raise ValueError("查询默认值时不能指定会话")
+            return default_model_info(catalog)
 
         owned = open_owned(
             backend, owner, session_id, title=title, project=project, agent=agent, model=model, catalog=catalog

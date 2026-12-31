@@ -215,7 +215,14 @@ class Client:
         if name == "send_message_to_engine" and "_turn_context" in kwargs:
             from .session_actions import edit
 
-            edit(backend, kwargs["_target_session_id"], "turn", **kwargs.pop("_turn_context"))
+            # 命令和技能属于本次请求。排队、拒绝或取消时都不能写入会话供下一轮消费。
+            turn = dict(kwargs.pop("_turn_context"))
+            prompt = {key: turn.pop(key) for key in ("command", "skill") if key in turn}
+            if len(prompt) > 1:
+                raise ValueError("技能与命令不能同时提交")
+            edit(backend, kwargs["_target_session_id"], "turn", **turn)
+            if prompt:
+                kwargs["_turn_prompt"] = prompt
         if name == "persist_session":
             from .session_actions import persist
 

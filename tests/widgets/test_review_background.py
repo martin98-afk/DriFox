@@ -137,6 +137,8 @@ def test_card_stream_and_history_without_snapshots(qtbot, tmp_path, monkeypatch)
     qtbot.addWidget(host)
     host._get_current_workdir = lambda: tmp_path
     host._current_session_id_for_extras = lambda: "s"
+    # 本用例是独立窗口，之前用例遗留的标签页不能参与差异报告的当前窗口判断。
+    monkeypatch.setattr("plugins.qt_frontend.widgets.tab_manager_window.TabManagerWindow._instance", None)
     card = MessageCard("assistant", parent=host)
     history = MessageCard("assistant", parent=host)
     patch = "--- a.py\n+++ a.py\n@@ -1 +1 @@\n-old\n+first"

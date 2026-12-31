@@ -8139,7 +8139,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         previous = panel.adopt_draft_scope(sid)
         if not previous:
             return
-        for memory in (self._wb_visible_by_scope, self._wb_tab_by_scope, self._wb_auto_expanded_by_scope):
+        for memory in (
+            self._wb_visible_by_scope,
+            self._wb_tab_by_scope,
+            self._wb_auto_expanded_by_scope,
+            self._sidebar_collapsed_by_scope,
+        ):
             if previous in memory:
                 # 若已在新会话 ID 下操作过，以最新的选择为准。
                 memory.setdefault(sid, memory.pop(previous))

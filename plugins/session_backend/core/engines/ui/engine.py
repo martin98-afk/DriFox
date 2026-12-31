@@ -606,6 +606,8 @@ class UIEngine(BaseEngine):
             # ⚠️ metadata.pop 必须在主线程（避免与 worker 线程竞态）
             pending_cmd = session.metadata.pop("_pending_command", None) if session else None
             pending_skill = session.metadata.pop("_pending_skill", None) if session else None
+            if prompt := kwargs.pop("_turn_prompt", None):
+                pending_cmd, pending_skill = prompt.get("command"), prompt.get("skill")
             # 从本条消息取得，不让排队、系统插话或已删除的引用串到下一轮。
             from ....dependencies import session_reference_api
             reference_ids = session_reference_api.reference_ids
@@ -672,6 +674,14 @@ class UIEngine(BaseEngine):
             self._presend_workers.discard(worker)
             done.set()
 
+        def preparation_failed(message):
+            # 先结束本轮预处理，再发布错误。否则会话服务会认为引擎仍忙，
+            # 把真实错误延后到通用的派发失败之后，客户端只能看到后者。
+            if self._presend is pending:
+                self._presend = None
+                self._emit("error", message)
+            return False
+
         worker.finished.connect(release_worker)
         try:
             from ....dependencies import agent_runtime_registry_api
@@ -682,8 +692,7 @@ class UIEngine(BaseEngine):
                 worker.start(runtime)
             except Exception as exc:
                 release_worker()
-                self._emit("error", str(exc))
-                return False
+                return preparation_failed(str(exc))
             if dispatch.is_owner_thread():
                 completed = dispatch.wait_for(done.is_set, _PRESEND_TIMEOUT_MS)
             else:
@@ -693,12 +702,10 @@ class UIEngine(BaseEngine):
             if not completed and worker.isRunning():
                 worker.requestInterruption()
                 logger.error(f"[ChatEngine] InputPreparation timeout after {_PRESEND_TIMEOUT_MS}ms, aborting send")
-                self._emit("error", f"消息预处理超时（{_PRESEND_TIMEOUT_MS // 1000}s），已中止本次发送")
-                return False
+                return preparation_failed(f"消息预处理超时（{_PRESEND_TIMEOUT_MS // 1000}s），已中止本次发送")
             if worker._error:
                 logger.error(f"[ChatEngine] InputPreparation failed: {worker._error}")
-                self._emit("error", f"消息预处理失败: {worker._error}")
-                return False
+                return preparation_failed(f"消息预处理失败: {worker._error}")
 
             if self._backend and hook_mgr:
                 self._backend._hook_messages_updated.emit()

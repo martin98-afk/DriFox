@@ -63,11 +63,8 @@ class MessageHandler:
             self._inflight.discard(key)
 
     async def _dispatch(self, event: MessageEvent) -> None:
-        # 获取或创建 Gateway 会话
-        session = self._session_manager.get_or_create_session(event)
-
-        # 委托给主引擎处理（含命令解析和 AI 对话）
         try:
+            session = self._session_manager.get_or_create_session(event)
             response = await self._process_message(
                 session_id=session.session_id,
                 text=event.text,

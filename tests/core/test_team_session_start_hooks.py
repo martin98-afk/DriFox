@@ -8,6 +8,8 @@ from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 def test_member_session_saves_hook_messages_after_session_start():
     """成员会话应先触发 SessionStart hook 再落库，避免 hook 消息丢失。"""
+    from plugins.session_backend.core.conversation.team_member import create_team_member
+
     events = []
     session = SimpleNamespace(
         session_id="sess-1",
@@ -66,6 +68,9 @@ def test_member_session_saves_hook_messages_after_session_start():
         _persistable_session_metadata=lambda s: {},
         _store_team_member_model_selection=lambda *a, **k: None,
         _is_destroyed=False,
+    )
+    backend.create_team_member = lambda *args, **kwargs: create_team_member(
+        backend, *args, manager=win._get_team_manager(), history=win.history_manager, **kwargs
     )
     win._create_team_member_session = MethodType(OpenAIChatToolWindow._create_team_member_session, win)
 

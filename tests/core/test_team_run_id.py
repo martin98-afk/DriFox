@@ -135,7 +135,7 @@ class TestTeamRunInjectPoints:
         assert "_spawn_team_members" in body, "_handle_team_load 未委托 _spawn_team_members"
 
         # Qt 仅提交创建请求。约束实际创建成员的会话服务。
-        assert "return create_team_member(" in text
+        assert "return self.backend.create_team_member(" in text
         body = (src.parents[1] / "session_backend/core/conversation/team_member.py").read_text(encoding="utf-8")
         assert "set_session_team_meta(" in body, "_create_team_member_session 未给成员会话注入 team metadata"
         assert "get_team_run_id" in body, "_create_team_member_session 应复用团队 run_id（禁止 force 新 run_id）"
@@ -183,6 +183,7 @@ class TestTeamRunInjectPoints:
             _resolve_session_project_fallback=lambda *a, **k: "project",
             _notify_history_data_changed=Mock(),
         )
+        window._persist_authority = MethodType(OpenAIChatToolWindow._persist_authority, window)
         window._team_kwargs_for_session = MethodType(OpenAIChatToolWindow._team_kwargs_for_session, window)
         for key in ("alice", "bob", ""):
             meta = {"run_id": f"run-{key}", "name": f"team-{key}", "agent": key} if key else {}

@@ -346,3 +346,88 @@ def test_context_usage_id_read_preserves_authority_and_fallback(monkeypatch):
     before = len(calls)
     assert views.state("a", "get_context_usage_snapshot", mirror, {}) == {"used_tokens": 99}
     assert len(calls) == before + 1 and calls[-1][2] == [0]
+
+
+@pytest.mark.parametrize("return_to_first", [False, True])
+def test_delayed_turn_cannot_reach_another_selection(monkeypatch, return_to_first):
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.services import view
+    from plugins.session_service import connection
+
+    first, second = ChatSession("甲"), ChatSession("乙")
+    current = first
+    handlers, pending, received = {}, [], []
+
+    def state(name, *args, **kwargs):
+        if name == "get_current_session":
+            return current
+        if name == "selected":
+            return current.session_id
+
+    client = SimpleNamespace(state=state, subscribe=lambda name, callbacks: handlers.update(callbacks))
+    monkeypatch.setattr(view.clients, "by_scope", lambda scope: client)
+    monkeypatch.setattr(view.clients, "command", lambda *args, **kwargs: "token")
+    monkeypatch.setattr(connection, "chat_session", SimpleNamespace(ChatSession=ChatSession))
+    monkeypatch.setattr(connection, "notification", lambda f: lambda *args: pending.append((f, args)))
+    monkeypatch.setattr(view, "dispatch", SimpleNamespace(call_later=lambda *args: SimpleNamespace(cancel=lambda: None)))
+    views = connection.SessionViews()
+    views.views["t"] = {}
+    wire = view.open_client("window", None, lambda delta: views._refresh("t", delta), origin=os.getpid())
+    views.clients["t"] = wire
+    views._refresh("t", wire["snapshot"]())
+    views.subscribe("t", "turn", {k: received.append for k in ("content_received", "stream_finished", "error")})
+    views.subscribe("t", "notices", {"stream_chunk": received.append, "session_event": lambda sid, *_: received.append(sid)})
+    handlers["content_received"]("旧正文")
+    handlers["stream_chunk"]("旧跟踪")
+    handlers["stream_finished"]("旧终态")
+    handlers["error"]("旧错误")
+    handlers["session_event"](first.session_id, "stream_finished", {})
+    # 模拟同步切换回执越过了已排队的通知，切回甲时会从快照重建，无需再播放旧片段。
+    current = second
+    views._refresh("t", wire["snapshot"]())
+    if return_to_first:
+        current = first
+        views._refresh("t", wire["snapshot"]())
+    handlers["content_received"]("新正文")
+    handlers["stream_finished"]("新终态")
+    for callback, args in pending:
+        callback(*args)
+    assert received == [first.session_id, "新正文", "新终态"]
+    wire["close"]()
+
+
+def test_switched_views_release_history_without_losing_live_identity(monkeypatch):
+    import gc
+    from weakref import ref
+
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_service import connection
+
+    monkeypatch.setattr(connection, "chat_session", SimpleNamespace(ChatSession=ChatSession))
+    views = connection.SessionViews()
+    views.clients["a"] = {}
+    views.views["a"] = {}
+
+    def select(index, session):
+        record = session.to_dict(consolidated=False)
+        views._refresh("a", dict(version=index, sid=session.session_id, record=record))
+        return views.state("a", "get_current_session")
+
+    original = ChatSession("仍由界面持有")
+    held = select(1, original)
+    old = []
+    for index in range(2, 42):
+        current = select(index, ChatSession(f"历史 {index}", messages=[dict(role="user", content=str(index))]))
+        old.append(ref(current))
+    gc.collect()
+    assert sum(item() is not None for item in old) == 1
+    assert views.state("a", "get_current_session") is current
+    original.add_user_message("切走后的更新")
+    assert select(42, original) is held
+    assert held.messages[-1]["content"] == "切走后的更新"
+    assert views.views["a"][held.session_id][1]["messages"] == held.messages
+    held.metadata["_pending_skill"] = {"name": "未发送的技能"}
+    select(43, ChatSession("另一个窗口内的会话"))
+    del held
+    gc.collect()
+    assert select(44, original).metadata["_pending_skill"]["name"] == "未发送的技能"

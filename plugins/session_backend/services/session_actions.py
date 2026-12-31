@@ -195,6 +195,12 @@ def persist(backend, sid, *, project="", worktree_path="", team_members=None, pi
     session = backend._session_by_id(sid)
     if session is None or session is not backend.get_current_session():
         raise LookupError("不能保存已切走的会话")
+    if mode == "metadata":
+        if session.is_temp:
+            return sid, False
+        return sid, backend.history_manager.update_session_by_id(
+            sid, session.messages, metadata=history_edits.metadata_for(session)
+        )
     if mode not in ("save", "truncate", "restore"):
         raise ValueError("未知的保存操作")
     if session.is_temp or not session.messages:

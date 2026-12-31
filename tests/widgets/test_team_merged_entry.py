@@ -384,7 +384,7 @@ class TestTeamMemberEnter:
         cached = {"messages": win.history_manager.get_session_messages.return_value}
         win.history_manager.peek_session_record.return_value = cached
         restored = SimpleNamespace(session_id="s1", name="t1", messages=cached["messages"])
-        win.backend.resolve_session_for_runner.return_value = restored
+        win.backend.restore_history.return_value = restored
         win._apply_loaded_history = OpenAIChatToolWindow._apply_loaded_history.__get__(win)
         with (
             patch("plugins.qt_frontend.main_widget.create_session_from_record", return_value=restored) as create,
@@ -394,7 +394,8 @@ class TestTeamMemberEnter:
         ):
             OpenAIChatToolWindow._load_session_from_record(win, record)
         create.assert_called_once_with({**record, **cached}, cached["messages"], "t1")
-        init.assert_called_once_with(win, restored, "s1", "t1", win.backend)
+        win.backend.restore_history.assert_called_once_with("s1")
+        init.assert_called_once_with(win, restored, "s1", "t1", win.backend, bound=True)
         win._sync_team_markers_from_record.assert_called_once_with({**record, **cached})
         win._worktree_service().on_session_loaded.assert_called_once_with(win, {**record, **cached})
 

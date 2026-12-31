@@ -2267,6 +2267,7 @@ class ChatBackend:
             "metadata": metadata,
             "team_meta": team_meta,
             "pin_on_first_save": getattr(session, "pin_on_first_save", False) is True,
+            "user_edited_title": getattr(session, "user_edited_title", False) is True,
             "api_usage": usage if isinstance(usage, dict) else {},
             "project": self.get_session_project(sid),
             "worktree_path": (
@@ -2395,6 +2396,7 @@ class ChatBackend:
                 worktree_path = str(raw_meta.get("worktree_path") or "")
             save_kwargs = {
                 "title": snapshot["title"],
+                "user_edited_title": snapshot.get("user_edited_title", False),
                 "session_id": sid,
                 "compaction_state": snapshot["compaction_state"],
                 "compaction_cache": snapshot["compaction_cache"],

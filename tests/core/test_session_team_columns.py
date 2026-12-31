@@ -296,3 +296,24 @@ def test_update_session_preserves_team_fields_when_not_passed(store):
         assert session["agent_name"] == "build", "update 不传 team 参数不应清空 agent_name"
     finally:
         hm.flush()
+
+
+def test_maintenance_only_removes_stateless_empty_rows(store):
+    import sqlite3
+    from threading import Event
+
+    rows = {
+        "empty": {},
+        "member": {"team_run_id": "run-a"},
+        "pinned": {"pinned": True},
+        "named": {"user_edited_title": True},
+        "model": {"metadata": {"model": {"model_name": "choice"}}},
+    }
+    for sid, attrs in rows.items():
+        assert store.save_session(dict(session_id=sid, title=sid, messages=[], **attrs))
+    with sqlite3.connect(store._db_path) as db:
+        # 旧版空正文使用 JSON，当前写入的消息日志指针不会命中清理条件。
+        db.execute("UPDATE sessions SET messages='[]', compaction_state='{}', compaction_cache='{}'")
+        db.commit()
+        store._clean_empty_sessions(db, Event())
+        assert {sid for (sid,) in db.execute("SELECT session_id FROM sessions")} == rows.keys() - {"empty"}

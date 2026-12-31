@@ -8134,7 +8134,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     ),
                 }
                 # 选择随即落库：切走会话时按 metadata["model"] 恢复
-                change = getattr(getattr(self, "backend", None), "set_session_model", None)
+                change = getattr(_mw_attr(self, "backend"), "set_session_model", None)
                 if callable(change):
                     change(cur_session.session_id, config_id, model_name, meta["model"]["provider_name"])
                 # （仅改元数据不置脏会被切会话保存链跳过）
@@ -8142,16 +8142,23 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._save_current_session_to_history()
                 # 空会话（无消息的团队成员会话等）被 _session_has_history_to_save
                 # 守卫跳过：按 session_id 定向更新已存在记录的 metadata，不新建空记录
-                if self._session_dirty and self.history_manager is not None:
+                if self._session_dirty and _mw_attr(self, "history_manager") is not None:
                     _sid = str(getattr(cur_session, "session_id", "") or "")
-                    if _sid and self.history_manager.update_session_by_id(
+                    if callable(change):
+                        # 不能在保存失败后用前端消息覆盖后端。空成员记录也由持有会话的进程更新。
+                        if not getattr(cur_session, "is_temp", False) and not self._session_has_history_to_save(
+                            cur_session
+                        ):
+                            _, updated = self.backend.persist_session(_sid, mode="metadata")
+                            self._session_dirty = not updated
+                    elif _sid and self.history_manager.update_session_by_id(
                         _sid,
                         list(getattr(cur_session, "messages", None) or []),
                         metadata=self._persistable_session_metadata(cur_session),
                     ):
                         self._session_dirty = False
         except Exception:  # noqa: BLE001 - 记录失败不拦模型切换
-            pass
+            logger.exception("[Session] 保存会话模型选择失败")
         # 保存到全局配置（作为新窗口的默认值，不影响当前窗口实例）
         self.cfg.set(self.cfg.llm_selected_model, config_id, save=True)
 
@@ -29644,23 +29651,32 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """保存用户编辑的标题"""
         session = self.session_manager.get_current_session()
         target_sid = str(getattr(session, "session_id", "") or "") or self._current_session_id
-        if self._current_session_id and target_sid and not getattr(session, "is_temp", False):
-            try:
-                if self._rename_history_session_by_id(target_sid, new_title):
-                    return
-            except Exception:
-                logger.exception("[Title] 会话改名失败")
+        # 草稿创建时就有 ID。仅当历史确实没有该记录时，才把改名留到首次保存。
+        try:
+            if target_sid and not getattr(session, "is_temp", False):
+                history = _mw_attr(self, "history_manager")
+                header = getattr(history, "get_session_header", None)
+                saved = (
+                    header(target_sid, allow_full_read=False) is not None if callable(header) else self._current_session_id
+                )
+                if saved:
+                    if self._rename_history_session_by_id(target_sid, new_title):
+                        return
+                    raise OSError("历史记录未能改名")
+                if history and history.is_archiving(target_sid):
+                    raise OSError("会话正在归档")
+            if session:
+                _edit_session(self, session, "rename", title=new_title, manual=True)
+                session.set_user_edited_title(True)
+                session.set_topic_summary(new_title)
+        except Exception:
+            logger.exception("[Title] 会话改名失败")
             self.title_edit.setText(self._get_session_display_title(session))
             InfoBar.warning("标题未保存", "请稍后重试。", parent=self.window())
             return
 
-        # 临时会话和还没有历史记录的草稿只更新编辑状态，首次保存时一并提交。
         self.title_edit.setText(new_title)
         self._publish_team_title(new_title, overwrite=True)
-        if session:
-            session.set_user_edited_title(True)
-            session.set_topic_summary(new_title)
-            _edit_session(self, session, "rename", title=new_title, manual=True)
 
         # 同步对话框窗口标题（便于 Windows 任务栏区分各窗口）
         self._sync_dialog_title()

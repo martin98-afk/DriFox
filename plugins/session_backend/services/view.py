@@ -191,14 +191,19 @@ def open_client(scope, action, refresh, *, origin=None):
             deadline = None
         pending = list(chunks.items())
         chunks.clear()
-        for (handler, kind, sid), pieces in pending:
+        for (handler, kind, sid, selection), pieces in pending:
             if sid is not None:
                 # UI 服务事件有独立的序号。只合并投递，保留每一个事件和原会话。
                 handler([sid, pieces], {}, ["events"])
             else:
-                _event(handler, kind, "".join(pieces))
+                _event(scoped_callback(handler, selection), kind, "".join(pieces))
 
-    def deliver(callback, name, *args, **kwargs):
+    def scoped_callback(callback, selection):
+        if selection is None:
+            return callback
+        return lambda values, options, sessions: callback(values, options, sessions, selection)
+
+    def deliver(callback, name, *args, scoped=False, **kwargs):
         nonlocal deadline
         if (
             name == "ui_session_event"
@@ -221,7 +226,8 @@ def open_client(scope, action, refresh, *, origin=None):
         if kind is not None:
             if chunks and (kind.startswith("reasoning") != next(iter(chunks))[1].startswith("reasoning")):
                 flush()
-            chunks.setdefault((callback, kind, sid), []).append(piece)
+            selection = (client.state("selected"), projection.version) if scoped else None
+            chunks.setdefault((callback, kind, sid, selection), []).append(piece)
             if deadline is None:
                 deadline = dispatch.call_later(6, flush)
             return
@@ -248,6 +254,8 @@ def open_client(scope, action, refresh, *, origin=None):
         }:
             if delta := projection.update():
                 refresh(delta)
+        if scoped:
+            callback = scoped_callback(callback, (client.state("selected"), projection.version))
         if (
             name == "user_added"
             and len(args) == 1
@@ -270,10 +278,18 @@ def open_client(scope, action, refresh, *, origin=None):
         check_live()
         return projection.update(full=True)
 
-    def subscribe(name, callback):
+    def subscribe(name, callback, *, scoped=False):
         check_live()
         if name in ("notices", "turn"):
-            return client.subscribe(name, {k: partial(deliver, cb, k) for k, cb in callback.items()})
+            # 仅无会话参数的前台回调需要附带归属。后台事件、终态和活动列表仍照常送达。
+            foreground = {
+                "stream_started", "stream_chunk", "reasoning_content", "stream_finished", "error_occurred",
+                "tool_call_started", "tool_result_received", "permission_requested", "context_updated", "messages_updated",
+            }
+            return client.subscribe(name, {
+                k: partial(deliver, cb, k, scoped=scoped and (name == "turn" or k in foreground))
+                for k, cb in callback.items()
+            })
         if name == "prepare_attachments":
             return client.subscribe(name, callback)
         return client.subscribe(name, partial(deliver, callback, name))
@@ -375,6 +391,7 @@ def open_client(scope, action, refresh, *, origin=None):
     return dict(
         token=token,
         delta_replay=True,
+        scoped_events=True,
         context_usage_by_id=True,
         snapshot=snapshot,
         exchange=exchange,

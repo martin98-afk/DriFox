@@ -167,12 +167,15 @@ def test_interject_snapshot_reaches_worker_and_card():
     messages = []
     shown = []
     host = SimpleNamespace(
-        _get_session_model_config=lambda sid: {}, session_manager=None,
+        _get_session_model_config=lambda sid: {},
+        session_manager=SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id="s1", metadata={})),
+        history_manager=SimpleNamespace(writes_message_log=True),
         backend=SimpleNamespace(queue_hook=lambda message: messages.append(message) is None),
         _append_user_message=lambda text, **kwargs: shown.append(kwargs), _should_follow_bottom=lambda: False,
     )
     meta = {"_input_attachments": ["file.pdf"], "_raw_input_text": ""}
     Window._interject_entry(host, {"text": "file.pdf", "input_meta": meta}, show_user_card=True)
+    assert messages[0]["_delivery_session_id"] == "s1"
     assert messages[0]["content"] == "file.pdf"
     assert messages[0]["_input_attachments"] == ["file.pdf"]
     assert shown[0]["input_meta"] == meta

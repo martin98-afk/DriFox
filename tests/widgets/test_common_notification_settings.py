@@ -300,7 +300,8 @@ def test_visual_preference_persists_and_refreshes_open_sessions(cfg, monkeypatch
     from plugins.session_backend.core.conversation.backend import ChatBackend
 
     sessions = {key: SimpleNamespace(system_prompt="old", _system_prompt_agent="build") for key in ("a", "b")}
-    backend = SimpleNamespace(session_manager=SimpleNamespace(sessions=sessions))
+    backend = ChatBackend()
+    backend._session_manager = SimpleNamespace(get_all_sessions=lambda: list(sessions.values()))
     monkeypatch.setattr(ChatBackend, "active_instances", lambda: (backend,))
     card = LLMSettingsCard.__new__(LLMSettingsCard)
     card.cfg = cfg

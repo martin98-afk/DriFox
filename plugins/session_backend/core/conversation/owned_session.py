@@ -28,6 +28,12 @@ def _model(catalog, selection):
     return catalog._resolve_model_config_for(cid, name) if name else {}
 
 
+def default_model_info(catalog):
+    """查询后台默认模型，无需创建会话，也不向调用方返回完整配置。"""
+    config = _model(catalog, {})
+    return {"model_name": config.get("模型名称", ""), "config_id": config.get("config_id", "")}
+
+
 @dataclass(frozen=True)
 class OwnedSession:
     session: Any
@@ -88,14 +94,15 @@ def open_owned(
             from ...services.session_actions import replace_messages
 
             replace_messages(session, initial_messages)
-        history.save_session(
+        if not history.save_session(
             session.messages,
             title=session.name,
             session_id=session.session_id,
             project=project,
             metadata=dict(session.metadata),
             allow_empty=True,
-        )
+        ):
+            raise RuntimeError("未能保存新会话")
 
     sid = session.session_id
 
@@ -159,7 +166,7 @@ def open_owned(
             existing = history.get_session_by_session_id(sid, cache_messages=False)
             if not existing or history.is_archiving(sid):
                 raise RuntimeError("会话配置未能保存")
-            history.save_session(
+            if not history.save_session(
                 session.messages,
                 session_id=sid,
                 title=existing.get("title"),
@@ -167,7 +174,8 @@ def open_owned(
                 worktree_path=existing.get("worktree_path"),
                 allow_empty=True,
                 **state,
-            )
+            ):
+                raise RuntimeError("会话配置未能保存")
         session.metadata.update(changes)
         session.system_prompt = ""
         runner = backend.session_runner(sid)

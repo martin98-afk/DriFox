@@ -317,7 +317,7 @@ class TestTeamProjectInjectPoints:
         """
         text = _MAIN_WIDGET.read_text(encoding="utf-8")
         create_body = _method_body(text, "_create_team_member_session")
-        assert "return create_team_member(" in create_body
+        assert "return self.backend.create_team_member(" in create_body
         create_body = (_MAIN_WIDGET.parents[1] / "session_backend/core/conversation/team_member.py").read_text(encoding="utf-8")
         assert "get_project_for_run_id" in create_body, "_create_team_member_session 未读取团队 project"
         assert "originating_project" in create_body, "_create_team_member_session 未写入会话项目归属"
