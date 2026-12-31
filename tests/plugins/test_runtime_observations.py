@@ -45,6 +45,30 @@ def test_stream_usage_is_cumulative_per_request_and_settled_once():
     assert not ctx["output_is_estimate"]
 
 
+def test_session_cost_includes_all_requests_and_survives_reload(tmp_path):
+    archive = partial(metrics_archive, path=tmp_path / "metrics.sqlite3")
+    store = Observations(archive)
+    turn = _begin(store)
+    for value in (0.25, 0.50):
+        turn.request()
+        usage = dict(prompt_tokens=30, completion_tokens=15, cost_usd=value)
+        turn.stream_usage(dict(usage, cost_usd=0.01), 100, 50)
+        turn.stream_usage(usage, 200, 50)
+        turn.reply(dict(usage=usage))
+        event = {"text": "a"}
+        turn.assistant(event)
+    assert event["turn_cost"] == dict(usd=0.75, estimated=True, partial=False)
+    turn.finish("completed")
+    store = Observations(archive)
+    second = _begin(store, tid="second")
+    second.request()
+    second.stream_usage(dict(completion_tokens=10, cost_usd=0.125, cost_reported=True), 500, 300)
+    assert store.session("private-session")["cost_usd"] == 0.875
+    assert store.session("private-session", exclude_turn_id="second")["cost_usd"] == 0.75
+    second.finish("cancelled")
+    assert store.session("private-session")["cost_usd"] == 0.875
+
+
 def test_turn_statistics_survive_runtime_switch_and_restart(tmp_path, monkeypatch):
     path = tmp_path / "metrics.sqlite3"
     archive = partial(metrics_archive, path=path)

@@ -59,3 +59,14 @@ def test_stream_usage_retains_split_counters_and_ignores_zero_placeholders():
     assert ctx.last_usage == {"prompt_tokens": 1234, "completion_tokens": 20}
     assert model._owner.request_usage.call_count == 2
     assert model._owner.request_usage.call_args.args[0] == ctx.last_usage
+
+
+def test_request_pricing_uses_cache_rates_and_preserves_explicit_zero():
+    from plugins.model_backend.inference.cache_tracker import request_cost_usd
+
+    usage = dict(prompt_tokens=1000, completion_tokens=100, cache_read=500, cache_write_5m=100)
+    prices = dict(input=2, output=8, cache_read=0.25, cache_write=2.5)
+    assert request_cost_usd(usage, prices) == pytest.approx((400 * 2 + 100 * 8 + 500 * 0.25 + 100 * 2.5) / 1e6)
+    assert request_cost_usd(usage, {}) is None
+    assert request_cost_usd(usage, dict.fromkeys(prices, 0)) == 0
+    assert request_cost_usd(dict(usage, cache_read=1001), prices) is None

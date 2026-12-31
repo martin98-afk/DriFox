@@ -10,7 +10,7 @@ from weakref import WeakKeyDictionary, WeakSet, finalize, ref
 from PyQt5 import sip
 from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 
-from .visuals import Details, money, paint_metrics, paint_model, turn_cost
+from .visuals import Details, format_percentage, money, paint_metrics, paint_model, turn_cost
 
 
 def model_info(ctx):
@@ -25,12 +25,14 @@ def model_info(ctx):
     return {"text": name, "tooltip": f"{full}\n点击切换到目标模型配置"}
 
 
-def _compact(value):
+def _compact(value, *, tokens=False):
     """只缩写常驻栏，Tooltip 保留完整数值。"""
     if not value or value == "—":
         return value
     prefix = "≈" if value.startswith("≈") else ""
     number = float(value.removeprefix("≈").replace(",", ""))
+    if tokens and number < 10_000:
+        return value.replace(",", "")
     if number >= 1000:
         scale, unit = (1_000_000, "M") if number >= 999_950 else (1000, "k")
         return prefix + f"{number / scale:.1f}".removesuffix(".0") + unit
@@ -107,6 +109,7 @@ class _Sample:
 
 
 class Insights(QObject):
+    preferences_changed = pyqtSignal()
     tool_ready = pyqtSignal(object, object, object)
     changed = pyqtSignal(object, object, object, bool)
 
@@ -115,9 +118,25 @@ class Insights(QObject):
         self.tool_ready.connect(self._receive_tool_context)
         self.changed.connect(self._changed)
         self.pool = pool
+        self.options = {}
+        self.style = "curve"
         self.tips = WeakSet()
         self.samples = WeakKeyDictionary()
         self.rates = WeakKeyDictionary()
+
+    def configure(self):
+        read = self.pool.get("plugin.config.read")
+        values = read() if read else {}
+        self.options = values if isinstance(values, dict) else {}
+        style = self.options.get("style")
+        self.style = style if style in ("dial", "ring") else "curve"
+        self.preferences_changed.emit()
+
+    def enabled(self, name):
+        return self.options.get("show_" + name, name in ("model", "elapsed", "speed", "cost")) is True
+
+    def has_metrics(self):
+        return any(self.enabled(name) for name in ("speed", "cost", "tokens", "context", "ttft"))
 
     def _watch(self, sample, ctx):
         if sample.attempted or "runtime.turn.subscribe" not in self.pool:
@@ -354,6 +373,8 @@ class Insights(QObject):
     def footer(self, ctx):
         if ctx.get("role") != "assistant":
             return None
+        if not self.has_metrics():
+            return None
         tip = self._visible_tip(ctx["card"])
         stats = self.sample(ctx, include_series=tip is not None)
         if tip:
@@ -368,25 +389,31 @@ class Insights(QObject):
         parts = []
         # 工具和思考阶段没有正文采样，保留入口，不显示虚假的零速率。
         live = ctx.get("streaming") and not ctx.get("waiting")
-        speed = stats["speed"] if live or stats["speed"] != "—" else ""
+        speed = stats["speed"] if self.enabled("speed") and (live or stats["speed"] != "—") else ""
         if speed:
             speed = _compact(speed)
             parts.append(speed + " t/s")
-        amount = ""
-        if stats["cost"]:
-            amount = money(stats["cost"], compact=True)
-        elif stats["output"] != "—":
-            amount = "$—"
-        if amount:
-            parts.append(amount)
+        extras = []
+        if self.enabled("cost"):
+            if stats["cost"]:
+                extras.append(money(stats["cost"], compact=True))
+            elif stats["output"] != "—" or (live and not speed):
+                extras.append("$—")
+        if self.enabled("tokens") and stats["output"] != "—":
+            extras.append(_compact(stats["output"], tokens=True) + " tok")
+        if self.enabled("context") and stats["limit"] and stats["context"]:
+            extras.append(format_percentage(stats["context"] / stats["limit"], live, stats))
+        if self.enabled("ttft") and stats["ttft_ms"]:
+            extras.append(f"首字 {stats['ttft_ms'] / 1000:.2f}s")
+        parts.extend(extras)
         if not parts:
             if not ctx.get("turn_id") or ctx.get("elapsed") is None:
                 return None
             parts.append("轮次统计")
-        return {"text": "  ".join(parts), "decoration": (speed, amount)}
+        return {"text": "  ".join(parts), "decoration": (self.style, speed, "  ".join(extras))}
 
     def tooltip(self, ctx):
-        tip = Details(ctx, self.sample(ctx))
+        tip = Details(ctx, self.sample(ctx), self.style)
         self.tips.add(tip)
         sid, tid = ctx.get("session_id"), ctx.get("turn_id")
         if sid and tid and "runtime.session.metrics" in self.pool:
@@ -445,13 +472,44 @@ def register_ui(registry):
 
     insights = Insights(pool_for(surface="ui"))
     slots = registry["ui.slots"]
+    insights.configure()
     slots(
-        "register", slot="footer:stat", entry_id="runtime-model", provider=model_info,
-        priority=17, metadata={"paint": paint_model, "extra_width": 11, "immediate": True, "elide": True, "on_click": lambda ctx: ctx["select_model"]()},
+        "register", slot="footer:stat", entry_id="runtime-model",
+        provider=lambda ctx: model_info(ctx) if insights.enabled("model") else None,
+        priority=17, metadata={"paint": paint_model, "extra_width": 11, "immediate": True, "elide": True,
+                               "on_click": lambda ctx: ctx["select_model"]()},
     )
-    slots("register", slot="footer:stat", entry_id="runtime-elapsed", provider=elapsed_info, priority=16, metadata={"immediate": True})
     slots(
-        "register", slot="footer:stat", entry_id="runtime-insights", provider=insights.footer,
-        metadata={"immediate": True, "paint": paint_metrics, "extra_width": 8, "tooltip_factory": insights.tooltip}, priority=15,
+        "register", slot="footer:stat", entry_id="runtime-elapsed",
+        provider=lambda ctx: elapsed_info(ctx) if insights.enabled("elapsed") else None,
+        priority=16, metadata={"immediate": True},
     )
+
+    def mount_metrics():
+        slots(
+            "register", slot="footer:stat", entry_id="runtime-insights", provider=insights.footer,
+            metadata=dict(immediate=True, paint=paint_metrics, tooltip_factory=insights.tooltip,
+                          extra_width=8 if insights.style == "curve" or not insights.enabled("speed") else 22),
+            priority=15,
+        )
+
+    def changed(payload):
+        if payload.get("plugin_name") != "runtime-insights":
+            return
+        insights.configure()
+        if not insights.has_metrics():
+            for sample in list(insights.samples.values()):
+                sample.close()
+            insights.samples.clear()
+        # 重挂统计项触发所有已显示卡片刷新，并关闭旧样式的预览。保留现有计时与采样。
+        slots("unregister", slot="footer:stat", entry_id="runtime-insights")
+        mount_metrics()
+
+    mount_metrics()
+    if events := insights.pool.get("ui.events"):
+        events()["subscribe"]("plugin.config.changed", changed)
+    if "plugin.config.write" in insights.pool:
+        from .settings import register_settings
+
+        register_settings(slots, insights)
     insights.pool.on_dispose(insights.close)

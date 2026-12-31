@@ -102,6 +102,8 @@ def _usage_dict(usage: Any) -> Dict[str, Any]:
     completion = int(_ev_get(usage, "output_tokens", 0) or 0)
     total = int(_ev_get(usage, "total_tokens", 0) or 0) or (prompt + completion)
     result: Dict[str, Any] = {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total}
+    if (amount := _ev_get(usage, "cost_usd", None)) is not None:
+        result["cost_usd"] = amount
     # Responses 的 input_tokens 已包含缓存读取量。映射明细即可，不再加到总量。
     cached = cache_read_tokens(usage)
     if cached is not None:

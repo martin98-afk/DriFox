@@ -593,12 +593,16 @@ SQLite 引擎实现 `SessionStreamCapability.append_stream_part(session_id, fiel
 | --- | --- |
 | `runtime.turn.metrics(session_id, turn_id)` | 当前或已归档的轮次快照，找不到时返回 `None` |
 | `runtime.turn.describe(session_id, turn_id)` | 本轮 `runtime_id`、`runtime_label`、`status` |
-| `runtime.turn.subscribe(session_id, turn_id, callback)` | 返回退订函数，运行时请求、助手输出落定、权限检查、工具结果和终态触发快照推送。收到终态或插件作用域释放时自动断开 |
-| `runtime.session.metrics(session_id)` | 合并当前运行、近期缓存与通用存档，按消息轮次去重。含运行时列表、轮次、请求、累计输出、工具、失败工具和权限检查数 |
+| `runtime.turn.subscribe(session_id, turn_id, callback)` | 返回退订函数，运行时请求、流式用量更新、助手输出落定、权限检查、工具结果和终态触发快照推送。收到终态或插件作用域释放时自动断开 |
+| `runtime.session.metrics(session_id, *, exclude_turn_id=None)` | 合并当前运行、近期缓存与通用存档，按消息轮次去重。含运行时列表、轮次、请求、累计输出、美元费用、工具、失败工具和权限检查数。可排除已经订阅的轮次 |
 
 按需在清单中申请上述能力。流式消费者先订阅再读初始快照，按 `revision` 忽略迟到的结果。回调只应投递通知，避免阻塞推理。正文增量仍走会话事件流。示例见 [runtime-insights](../../plugins/runtime-insights/README.md)。
 
 使用统一模型服务和标准助手、工具事件的驱动无需额外实现。`context` 中 `sends` 统计逻辑请求，`last_request_tokens` 为最后一次输入，`limit` 为上下文预算，`output_tokens` 为整轮输出，`input_is_estimate` 和 `output_is_estimate` 标记估算。`ttft_ms` 为首次有效首字延迟，`timed_tokens` 和 `generation_ms` 只累加有有效计时的请求。`evidence.results` 和 `evidence.failed` 记录工具结果与失败数，`permissions.requested` 包含自动权限检查。
+
+流式用量是单次请求内的累计值。`request_output_tokens` 是本次请求的实测输出，已包含在本轮 `output_tokens` 中。`measured_input_tokens` 是最近一次实测输入。上下文圆环采用实测输入，自动压缩仍可使用含未发送增量的 `projected_tokens`。
+
+单次请求可在 `usage` 中提供 `cost_usd`，明确上报的金额同时标注 `cost_reported=true`。模型层按供应商目录和缓存用量计算的金额属于估算。轮次的 `context` 和会话汇总都提供 `cost_usd`、`cost_is_estimate`、`priced_requests` 和 `unpriced_requests`。无计价请求时不显示零费用。流式快照只合并最新累计值，结算时计入一次。消息的 `token_usage.turn_cost` 保留截至该条回复的本轮累计金额，历史页脚直接取最后一条。
 
 自有推理可在 `assistant` 事件上报 `usage`、`limit`、`ttft_ms`、`elapsed_ms`。驱动可选实现 `get_turn_metrics(session_id, turn_id)` 在收尾时补齐公共端口缺失的标准计数。迁移前已有独立存档的驱动可实现 `get_archived_turn_metrics(session_id, turn_id)`，仅在通用记录缺失时精确回读单轮，不参与会话总计。两种方法均返回上表的快照结构或 `None`，不接受驱动覆盖轮次归属、终态或传入审计原文。
 

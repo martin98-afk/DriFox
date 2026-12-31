@@ -647,6 +647,7 @@ def _usage_from_anthropic(usage: Dict[str, Any], output_key: str = "output_token
         "prompt_tokens": prompt,
         "completion_tokens": output,
         "total_tokens": prompt + output,
+        **({"cost_usd": usage["cost_usd"]} if usage.get("cost_usd") is not None else {}),
         **({"prompt_tokens_details": {"cached_tokens": cache_read}} if cache_read is not None else {}),
         # prompt 已包含这部分输入，保留写入分档供 tracker 展示和计费估算。
         "cache_creation_tokens": cache_creation,

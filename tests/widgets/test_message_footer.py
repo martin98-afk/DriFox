@@ -390,7 +390,7 @@ def test_runtime_turn_preview_uses_hover_only_and_dismisses(qtbot, registry, qap
     card.set_meta_info(token_usage={"total": 99999})
     label = card._footer_stat_labels["stats"]
     qtbot.waitUntil(label.isVisible)
-    assert label.text() == "80.0 t/s  160 tok"
+    assert label.text() == "80.0 t/s  $—"
     read.assert_not_called()
     qapp.sendEvent(label, QEvent(QEvent.Enter))
     qapp.sendEvent(label, QEvent(QEvent.Leave))
@@ -466,13 +466,13 @@ def test_runtime_stream_estimates_do_not_replace_reported_usage(qtbot):
     plugin = import_module("plugins.runtime-insights.ui").Insights({})
     card = _card(qtbot)
     ctx = dict(card=card, role="assistant", streaming=True, live_text="abcd", live_text_delta="abcd", live_gen_s=1)
-    assert plugin.footer(ctx)["text"] == "≈1.0 t/s  ≈1 tok"
+    assert plugin.footer(ctx)["text"] == "≈1.0 t/s  $—"
     ctx.update(live_text="abcdefghi", live_text_delta="efghi")
-    assert plugin.footer(ctx)["text"] == "≈3.0 t/s  ≈3 tok"
+    assert plugin.footer(ctx)["text"] == "≈3.0 t/s  $—"
     ctx.update(streaming=False, elapsed=2, token_usage={"output": 22, "input": 420})
-    assert plugin.footer(ctx)["text"] == "11.0 t/s  22 tok"
+    assert plugin.footer(ctx)["text"] == "11.0 t/s  $—"
     ctx.update(token_usage={"estimated_input": 510, "output_bytes": 60})
-    assert plugin.footer(ctx)["text"] == "≈7.5 t/s  ≈15 tok"
+    assert plugin.footer(ctx)["text"] == "≈7.5 t/s  $—"
 
 def test_no_builtin_footer_values_when_no_plugin(qtbot, monkeypatch):
     monkeypatch.setattr(UIPluginRegistry, "_instance", UIPluginRegistry())
@@ -485,7 +485,7 @@ def test_no_builtin_footer_values_when_no_plugin(qtbot, monkeypatch):
 def test_live_footer_unmount_and_replacement(qtbot, registry):
     card = _card(qtbot)
     card.set_meta_info(elapsed=72, token_usage={"input": 23552, "output": 940, "limit": 131072})
-    assert card._footer_stat_labels["runtime-insights"].text().endswith("940 tok")
+    assert card._footer_stat_labels["runtime-insights"].text().endswith("$—")
     registry.unload_plugin("runtime-insights")
     qtbot.waitUntil(lambda: not card._footer_stat_labels)
     assert card._footer_divider.isHidden()
@@ -516,7 +516,7 @@ def test_runtime_narrow_layout_dark_preview_and_stream_curve(qtbot, registry, mo
     assert tip.width() <= 220 and tip.height() <= 225
     assert len(tip.stats["series"]) >= 2
     assert tip.grab().toImage().pixelColor(10, 40).lightness() < 128
-    assert label.text() == "80.0 t/s  160 tok"
+    assert label.text() == "80.0 t/s  $—"
     assert tip.stats["output"] == "160"
 
 
@@ -564,17 +564,17 @@ def test_runtime_percentage_uses_last_request_and_output_counts_entire_turn(qtbo
     usage = OpenAIChatToolWindow._reply_usage([
         {"role": "assistant", "token_usage": {"input": 6000, "limit": 10000, "output": 30}},
         {"role": "tool", "content": "结果"},
-        {"role": "assistant", "token_usage": {"input": 4000, "limit": 20000, "output": 70}},
+        {"role": "assistant", "token_usage": {"input": 4000, "limit": 20000, "output": 70, "turn_cost": {"usd": 0.021}}},
     ])
     plugin = import_module("plugins.runtime-insights.ui").Insights({})
     ctx = dict(card=_card(qtbot), role="assistant", streaming=False, elapsed=4, token_usage=usage)
-    assert plugin.footer(ctx)["text"] == "25.0 t/s  100 tok"
+    assert plugin.footer(ctx)["text"] == "25.0 t/s  $0.021"
     assert plugin.sample(ctx)["output"] == "100"
     assert plugin.sample(ctx)["context"] == 4000
     ctx["token_usage"] = {"output": 1135}
-    assert plugin.footer(ctx)["text"].endswith("1135 tok")
+    assert plugin.sample(ctx)["output"] == "1,135"
     ctx["token_usage"] = {"output": 12345}
-    assert plugin.footer(ctx)["text"].endswith("12.3k tok")
+    assert "tok" not in plugin.footer(ctx)["text"]
     assert plugin.sample(ctx)["output"] == "12,345"
 
     # 缺用量的工具轮与有用量的正文混合时，输入和工具结果都不计入本轮输出。
@@ -585,7 +585,7 @@ def test_runtime_percentage_uses_last_request_and_output_counts_entire_turn(qtbo
     ])
     assert partial["estimated_output"] == 100 and "output" not in partial
     ctx["token_usage"] = partial
-    assert plugin.footer(ctx)["text"] == "≈25.0 t/s  ≈100 tok"
+    assert plugin.footer(ctx)["text"] == "≈25.0 t/s  $—"
 
 
 def test_live_context_tracks_only_output_since_latest_snapshot(qtbot):
@@ -596,7 +596,7 @@ def test_live_context_tracks_only_output_since_latest_snapshot(qtbot):
         card=_card(qtbot), role="assistant", streaming=True, live_text="a" * 40,
         live_gen_s=1, token_usage={"total": 1234, "live_limit": 4096},
     )
-    assert plugin.footer(ctx)["text"] == "≈10.0 t/s  ≈10 tok"
+    assert plugin.footer(ctx)["text"] == "≈10.0 t/s  $—"
     assert plugin.sample(ctx)["context"] == 1244
     ctx.update(live_text="a" * 40 + "中文", live_text_delta="中文")
     assert plugin.sample(ctx)["context"] == 1246
@@ -607,7 +607,7 @@ def test_live_context_tracks_only_output_since_latest_snapshot(qtbot):
     ctx.update(live_text=ctx["live_text"] + "abcd", live_text_delta="abcd")
     assert plugin.sample(ctx)["context"] == 901
     ctx.update(streaming=False, token_usage={"input": 800, "limit": 4000, "output": 15})
-    assert plugin.footer(ctx)["text"] == "15 tok"
+    assert plugin.footer(ctx)["text"] == "$—"
 
 
 def test_hover_refreshes_runtime_while_streaming_and_stops_on_leave(qtbot, monkeypatch):
@@ -710,7 +710,7 @@ def test_sparse_text_between_tools_keeps_runtime_rate_until_new_text_is_timed(qt
     assert stats["speed"] == "≈147.7" and stats["output"] == "≈1,791"
     assert stats["context"] == 21542
     assert len(stats["series"]) == 2
-    assert plugin.footer(ctx)["text"] == "≈148 t/s  ≈1791 tok"
+    assert plugin.footer(ctx)["text"] == "≈148 t/s  $—"
     ctx["live_text"] += "abcd"
     assert plugin.sample(ctx)["speed"] == "≈147.7"
     ctx["live_text"] += "x" * 36
@@ -741,6 +741,8 @@ def test_tool_loop_updates_without_hover_or_body_and_stops_reading(qtbot, regist
                 "results_at_send": count,
                 "last_request_tokens": 6700 + count * 40,
                 "prior_output_tokens": count * 10,
+                "priced_requests": count,
+                "cost_usd": count * 0.01,
                 "output_tokens": count * 10,
                 "ttft_ms": 100,
                 "generation_ms": count * 500,
@@ -764,7 +766,7 @@ def test_tool_loop_updates_without_hover_or_body_and_stops_reading(qtbot, regist
     card.append_tool_result("read", {}, "结果一", tool_call_id="one")
     card._update_elapsed_display()
     qtbot.waitUntil(lambda: plugin.samples[card].context == 6740)
-    assert label.text().endswith("10 tok") and "%" not in label.text()
+    assert label.text().endswith("$0.010") and "%" not in label.text()
     assert label._tip is None and "20.0 t/s" in label.text()
     stats = plugin.sample(card._footer_stat_context(streaming=True))
     assert stats["output"] == "10" and stats["ttft_ms"] == 100
@@ -775,7 +777,7 @@ def test_tool_loop_updates_without_hover_or_body_and_stops_reading(qtbot, regist
     clock[0] += 1
     card._update_elapsed_display()
     qtbot.waitUntil(lambda: plugin.samples[card].context == 6780)
-    assert label.text().endswith("20 tok")
+    assert label.text().endswith("$0.020")
     clock[0] += 1
     card._update_elapsed_display()
     assert calls == [("session", "one")] * 3
@@ -784,7 +786,33 @@ def test_tool_loop_updates_without_hover_or_body_and_stops_reading(qtbot, regist
     stats = plugin.sample(card._footer_stat_context(streaming=True))
     assert stats["context"] == 6781 and stats["output"] == "≈21"
     card.set_meta_info(elapsed=8, token_usage={"input": 2000, "limit": 10000, "output": 72})
-    assert label.text() == "9.0 t/s  72 tok"
+    assert label.text() == "9.0 t/s  $—"
+
+
+def test_session_total_counts_current_turn_once_as_it_streams(qtbot):
+    from importlib import import_module
+
+    def session(sid, *, exclude_turn_id):
+        assert (sid, exclude_turn_id) == ("s", "t")
+        return {"priced_requests": 1, "cost_usd": 0.25}
+
+    plugin = import_module("plugins.runtime-insights.ui").Insights({"runtime.session.metrics": session})
+    card = _card(qtbot)
+    ctx = dict(card=card, role="assistant", streaming=True, session_id="s", turn_id="t")
+    plugin.footer(ctx)
+    metrics = dict(priced_requests=2, cost_usd=0.1, request_output_tokens=10, output_tokens=20)
+    plugin.samples[card].record = dict(context=metrics)
+    tip = plugin.tooltip(ctx)
+    qtbot.addWidget(tip)
+    qtbot.waitUntil(lambda: tip.other_turns is not None)
+    assert tip.session_total() == ("会话总额", "$0.3500")
+    metrics.update(cost_usd=0.2, output_tokens=50, cost_is_estimate=True)
+    tip.refresh(ctx, plugin.sample(ctx))
+    assert tip.stats["output"] == "50"
+    assert tip.session_total() == ("会话总额", "≈$0.4500")
+    assert plugin.footer(ctx)["text"].endswith("≈$0.200")
+    tip.set_session(dict(cost_usd=0.25, unpriced_requests=1))
+    assert tip.session_total()[0] == "会话小计 · 部分缺价"
 
 
 def test_reported_live_usage_overrides_text_estimate(qtbot):
@@ -834,4 +862,65 @@ def test_runtime_subscription_updates_visible_card_and_ignores_stale_snapshot(qt
     assert tip.record["runtime_label"] == "Another Engine" and tip.ttft == 80
     assert tip.stats["output"] == "20" and tip.stats["context"] == 512
     assert len(listeners) == 1
+    plugin.close()
+
+
+@pytest.mark.parametrize("style", ["curve", "dial", "ring"])
+@pytest.mark.parametrize("dark", [False, True])
+def test_runtime_styles_and_footer_preferences(qtbot, style, dark):
+    from importlib import import_module
+
+    options = dict(style=style, show_speed=False, show_cost=True, show_context=True, show_tokens=True, show_ttft=True)
+    plugin = import_module("plugins.runtime-insights.ui").Insights({"plugin.config.read": lambda: options})
+    plugin.configure()
+    ctx = dict(
+        role="assistant", card=_card(qtbot), streaming=False, elapsed=4, is_dark=dark,
+        token_usage=dict(input=1000, limit=5000, output=1234, ttft_ms=310, turn_cost=dict(usd=0.25)),
+    )
+    assert plugin.footer(ctx)["text"] == "$0.250  1234 tok  20%  首字 0.31s"
+    tip = plugin.tooltip(ctx)
+    qtbot.addWidget(tip)
+    assert tip.visual_style == style
+    assert tip.stats["output"] == "1,234" and tip.stats["speed"] != "—"
+    assert not tip.grab().isNull()
+    options.update(show_cost=False, show_context=False, show_tokens=False, show_ttft=False)
+    plugin.configure()
+    assert plugin.footer(ctx) is None
+    plugin.close()
+
+
+def test_settings_previews_save_and_refresh_existing_footer(qtbot):
+    from importlib import import_module
+
+    mod = import_module("plugins.runtime-insights.ui")
+    settings = import_module("plugins.runtime-insights.ui.settings")
+    values = {}
+    registered = {}
+
+    def write(key, value):
+        values[key] = value
+        plugin.configure()
+        return True
+
+    plugin = mod.Insights({"plugin.config.read": lambda: dict(values), "plugin.config.write": write})
+    settings.register_settings(lambda action, **kw: registered.update(kw), plugin)
+    assert registered["slot"] == "settings:plugins"
+    panel = registered["widget_class"]()
+    qtbot.addWidget(panel)
+    panel.resize(420, panel.sizeHint().height())
+    panel.show()
+    assert panel.choices["curve"].isChecked()
+    for name in ("dial", "ring", "curve"):
+        qtbot.mouseClick(panel.choices[name], Qt.LeftButton)
+        assert values["style"] == plugin.style == name
+        assert sum(b.isChecked() for b in panel.choices.values()) == 1
+        assert not panel.grab().isNull()
+    panel.switches["tokens"].setChecked(True)
+    panel.switches["cost"].setChecked(False)
+    ctx = dict(settings._EXAMPLE, card=_card(qtbot))
+    assert plugin.footer(ctx)["text"] == "86.4 t/s  940 tok"
+    plugin.pool["plugin.config.write"] = lambda *args: False
+    panel.choices["dial"].click()
+    assert panel.choices["curve"].isChecked()
+    assert "保存失败" in panel.hint.text()
     plugin.close()

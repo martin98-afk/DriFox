@@ -2,9 +2,27 @@
   "name": "runtime-insights",
   "display_name": {"zh": "运行时轮次统计"},
   "description": "在助手消息页脚显示模型、耗时、生成速度与本轮费用，悬停查看本轮输出 Token、会话总额、上下文占用、工具与审批记录。",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "system",
   "api_version": 2,
   "components": {"ui": true},
-  "capabilities": ["ui.slots", "runtime.turn.metrics", "runtime.turn.subscribe", "runtime.session.metrics"]
+  "capabilities": ["ui.slots", "ui.events", "plugin.config.read", "plugin.config.write", "runtime.turn.metrics", "runtime.turn.subscribe", "runtime.session.metrics"],
+  "config_schema": {
+    "title": "运行时轮次统计",
+    "fields": [
+      {
+        "key": "style", "type": "select", "label": "统计样式", "default": "curve",
+        "options": {"curve": "流速曲线", "dial": "夜间仪表", "ring": "上下文环"},
+        "description": "悬停页脚统计项查看详情。更改后立即生效。"
+      },
+      {"key": "show_model", "type": "bool", "label": "模型名称", "default": true},
+      {"key": "show_elapsed", "type": "bool", "label": "本轮耗时", "default": true},
+      {"key": "show_speed", "type": "bool", "label": "生成速度", "default": true},
+      {"key": "show_cost", "type": "bool", "label": "本轮费用", "default": true,
+       "description": "美元计价。≈ 表示按目录价格估算，缺少价格或用量时显示横线。"},
+      {"key": "show_tokens", "type": "bool", "label": "本轮输出 Token", "default": false},
+      {"key": "show_context", "type": "bool", "label": "上下文占比", "default": false},
+      {"key": "show_ttft", "type": "bool", "label": "首字延迟", "default": false}
+    ]
+  }
 }
