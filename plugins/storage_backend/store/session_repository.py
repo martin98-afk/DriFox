@@ -1931,7 +1931,7 @@ class SessionRepository:
         if not self.is_initialized or not session_id:
             return None
         ok, rows = self._execute(
-            "SELECT session_id, title, project, message_count, updated_at, worktree_path, metadata, "
+            "SELECT session_id, title, user_edited_title, project, message_count, updated_at, worktree_path, metadata, "
             "team_run_id, team_name, agent_name, team_members, pinned, context_usage, "
             "last_api_prompt_tokens, last_api_message_count, last_api_prompt_from_usage, "
             "token_calibration, token_calibration_model "
@@ -1948,6 +1948,7 @@ class SessionRepository:
         header["name"] = header["title"]
         header["metadata"] = _parse_session_metadata(header["metadata"])
         header["pinned"] = bool(header["pinned"])
+        header["user_edited_title"] = bool(header["user_edited_title"])
         return header
 
     def get_system_prompt(self, session_id: str) -> str:
@@ -2190,6 +2191,20 @@ class SessionRepository:
             return True
         except Exception as e:
             logger.error(f"[SessionRepository] 更新会话 {field} 失败: {e}")
+            return False
+
+    def rename_session(self, session_id: str, title: str, *, manual: bool) -> bool:
+        if not self.is_initialized:
+            return False
+        try:
+            with self._db.atomic_write() as conn:
+                return conn.execute(
+                    "UPDATE sessions SET title=?, user_edited_title=?, updated_at=? "
+                    "WHERE session_id=? AND (? OR COALESCE(user_edited_title, 0)=0)",
+                    (title, int(manual), datetime.now().strftime("%Y-%m-%d %H:%M:%S"), session_id, int(manual)),
+                ).rowcount == 1
+        except Exception as exc:
+            logger.warning(f"[SessionRepository] 修改会话标题失败: {exc}")
             return False
 
     def update_title(self, session_id: str, title: str) -> bool:

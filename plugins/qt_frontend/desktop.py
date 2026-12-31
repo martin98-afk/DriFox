@@ -87,16 +87,7 @@ from .utils.render_env import apply_render_env, default_config_path
 RENDER_SETTINGS = apply_render_env(default_config_path())
 _startup_mark_stderr("shell_render_env")
 
-# ========== [C2] 数据迁移前置 ==========
-# 原在壳显示后的 _setup_early_forensics 内执行（保留幂等二次调用）。迁移必须先于后续任何数据目录 I/O
-# （渲染配置、日志、会话库），避免迁移期间读到旧路径。失败不阻断启动（forensics 二次调用兜底）。
-try:
-    from .dependencies import base_resources
-
-    base_resources.migrate_app_data_if_needed()
-except Exception:
-    pass
-_startup_mark_stderr("shell_migrate_app_data")
+# 安装目录迁移由后端在绑定配置前完成。
 _FRESH_INSTALL = not os.path.isfile(default_config_path())
 
 # 防御：QSG_RHI* 残留会让场景图走 RHI D3D11 合成，WebEngine 的 GL 纹理接不上 → 整块黑。
@@ -462,13 +453,6 @@ def main(*, runtime, instance="Drifox"):
     _early_forensics_state = {"done": False}
 
     def _prepare_log_files():
-        # 打包版迁移可能替换目录，完成后才能打开日志文件。整个过程不接触窗口。
-        try:
-            from .dependencies import base_resources
-
-            base_resources.migrate_app_data_if_needed()
-        except Exception:
-            logger.exception("[EarlyForensics] migrate_app_data_if_needed 失败")
         try:
             from .dependencies import logging_setup
             from .dependencies import base_paths
@@ -831,7 +815,7 @@ def main(*, runtime, instance="Drifox"):
         # 未 show 时改 flags 不触发重建，后续 tm.show() 一次性显示。
         _apply_window_topmost(tm)
         # 批5 壳先行：先显示壳窗口（空态占位「正在准备会话…」）→ 应用级服务启动
-        # → 进程级预热（SessionStore/StorageRegistry/内置工具链）→ 首窗构造 → add_window。
+        # → 进程级预热（后端存储就绪确认和查询服务绑定）→ 首窗构造 → add_window。
         # [PERF 2026-09-14] GatewayService/PluginHostService.ensure_started() 从
         # TabManagerWindow.__init__ 挪到此处：插件发现 + tools/agents/hooks 注册
         # 实测 ~1.1s，不再挡在壳窗口出现之前。时序约束不变：首个 ChatWindow 仍
@@ -1107,7 +1091,7 @@ def main(*, runtime, instance="Drifox"):
         QTimer.singleShot(0, _deferred_startup)
 
     # 单实例锁保留到最后一次会话提交完成，避免新实例先读到旧快照。
-    from .dependencies import session_records
+    from .dependencies import finish_history
 
     # ── M2 修复：全 app 退出（托盘退出等）不走任何 MainWidget.closeEvent ──
     # _quit_application 直接 quit()，TabManagerWindow.cleanup() 从未被执行：
@@ -1242,7 +1226,7 @@ def main(*, runtime, instance="Drifox"):
     code = app.exec_()
     qt_done = time.perf_counter()
     try:
-        if not session_records.SessionStore.mark_clean_shutdown():
+        if not finish_history():
             code = code or 1
     except Exception:
         logger.exception("[Exit] 最后一次会话提交失败")

@@ -25,7 +25,11 @@ def browser(ui_app, qtbot, monkeypatch, tmp_path):
     from ui_plugin_system_browser import browser_window, data, paths
     from ui_plugin_system_browser.control_server import _run_js_sync
 
-    monkeypatch.setattr(data, "data_dir", lambda: tmp_path)
+    from importlib import import_module
+
+    service = import_module("plugins.system-browser.services")
+    monkeypatch.setattr(service.library, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(data, "library", service.execute)
     monkeypatch.setattr(paths, "data_dir", lambda: tmp_path)
     monkeypatch.setattr(browser_window, "_CURRENT_CARD", None)
     card = browser_window.BrowserWindowCard()
@@ -351,7 +355,7 @@ def test_browser_mcp_discovery_and_tool_execution(browser, qtbot, monkeypatch):
         assert not call("click", selector="#run").success
 
 
-def test_password_prompt_after_login_submit(browser, qtbot, monkeypatch):
+def test_password_prompt_after_login_submit(browser, qtbot, monkeypatch, tmp_path):
     """登录表单提交后应出现保存提示，密码不得进入开发工具输出。"""
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -427,7 +431,7 @@ def test_password_prompt_after_login_submit(browser, qtbot, monkeypatch):
         card._save_password(prompt_id)
         rows = data.query_saved_passwords(card._origin(view.url().toString()))
         assert len(rows) == 1 and rows[0]["username"] == "alice"
-        assert b"secret" not in (data.data_dir() / "browser.db").read_bytes()
+        assert b"secret" not in (tmp_path / "browser.db").read_bytes()
         card._fill_password(rows[0]["id"])
         filled = _run_js_sync(
             view, "[document.getElementById('username').value,document.getElementById('password').value]"

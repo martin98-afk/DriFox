@@ -15,12 +15,6 @@ def _history_manager():
     return exports(history_manager, "parse_team_members_snapshot")
 
 
-def _repositories():
-    from .. import store
-
-    return exports(store, "ProjectWorkdirRepository", "SessionStore", "SubAgentLogRepository")
-
-
 def _session_auto_archive():
     from ..utils import session_auto_archive
 
@@ -82,7 +76,6 @@ def register(services):
     services.interface("image_utils", _image_utils)
     services.interface("databases", _databases)
     services.interface("history_manager", _history_manager)
-    services.interface("repositories", _repositories)
     services.interface("session_auto_archive", _session_auto_archive)
     services.interface("session_files", _session_files)
     services.interface("project_transfer", _project_transfer)

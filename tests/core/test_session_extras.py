@@ -516,3 +516,54 @@ def test_normalize_message_does_not_fake_empty_arguments():
     full = dict(light, arguments={"pattern": "p"})
     item2 = normalize_message(full)
     assert item2.get("arguments") == {"pattern": "p"}, "真实 arguments 必须透传"
+
+
+def test_project_snapshot_includes_evicted_rows_and_rejects_membership_change(store, monkeypatch, tmp_path):
+    from importlib import import_module
+
+    from plugins.storage_backend.utils.history_manager import HistoryManager
+
+    engine = import_module("plugins.system-storages.storages.sqlite").SqliteStorageEngine()
+    monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
+    manager = HistoryManager()
+    manager._session_store = engine
+    manager._use_sqlite = True
+    for sid in ("a", "b", "c"):
+        assert store.save_session(_session(sid, [_msg("user", sid)]))
+    manager._history_limit = 1
+    manager._history_sessions = store.get_sessions_lightweight(limit=1)
+    manager._history_loaded = True
+    assert len(manager._history_sessions) == 1
+    snapshot = manager._project_records("默认项目")
+    ids = {row["session_id"] for row in snapshot}
+    assert ids == {"a", "b", "c"}
+    evicted = next(iter(ids - {manager._history_sessions[0]["session_id"]}))
+    assert manager.rename_session(evicted, "索引外会话")
+    assert store.get_session_header(evicted)["title"] == "索引外会话"
+    from zipfile import ZipFile
+
+    target = tmp_path / "project.zip"
+    assert manager.export_project_archive("默认项目", output_path=str(target))
+    with ZipFile(target) as archive:
+        assert len([name for name in archive.namelist() if name.startswith("sessions/")]) == 3
+    assert store.save_session(_session("d", [_msg("user", "归档期间新增")]))
+    assert manager._cleanup_archived_project("默认项目", len(ids), list(ids)) is None
+    assert {row["session_id"] for row in engine.project_records("默认项目")} == ids | {"d"}
+    monkeypatch.setattr(engine, "project_records", lambda project: None)
+    with pytest.raises(OSError):
+        manager.delete_project("默认项目")
+
+
+def test_project_cleanup_rolls_back_related_data_on_failure(store, tmp_path):
+    assert store.save_session(_session("a", [_msg("user", "保留")]))
+    assert store.project_workdir.set("默认项目", str(tmp_path))
+    assert store.record_file_operation("a", "call", "write", "a.txt", "a.bak")
+    with store._db.atomic_write() as conn:
+        conn.execute(
+            "CREATE TRIGGER reject_cleanup BEFORE DELETE ON sessions "
+            "BEGIN SELECT RAISE(ABORT, 'simulate failure'); END"
+        )
+    assert not store.force_cleanup_project("默认项目", expected_ids={"a"})
+    assert store.get_session_header("a")
+    assert store.project_workdir.get("默认项目") == tmp_path.as_posix()
+    assert store.get_file_operations_by_call_id("a", "call")

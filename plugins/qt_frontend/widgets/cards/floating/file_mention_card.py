@@ -1873,7 +1873,7 @@ class FileMentionCard(CompletionPanel):
     def _collect_session_items(self) -> List[Dict[str, str]]:
         """拉取历史会话列表（@ 卡片「会话」分类）
 
-        走 ChatBackend.get_session_storage() 门面；引擎不可用/加载失败
+        通过会话查询服务获取投影；服务不可用或加载失败
         返回空列表，不影响文件区展示。
 
         全局搜索：忽略当前项目，跨项目拉取全部会话（条目描述带项目名便于区分）。
@@ -1917,14 +1917,14 @@ class FileMentionCard(CompletionPanel):
     def _fetch_session_items(self, project: str) -> List[Dict[str, str]]:
         """同步拉取会话轻量列表并映射为 @ 卡条目（同步路径与后台预取共用）
 
-        走 ChatBackend.get_session_storage() 门面；引擎不可用/加载失败
+        通过会话查询服务获取投影；服务不可用或加载失败
         返回空列表，不影响文件区展示。
         """
         items: List[Dict[str, str]] = []
         try:
-            from ....dependencies import session_hooks
+            from ....dependencies import session_queries
 
-            storage = session_hooks.get_session_storage()
+            storage = session_queries()
             sessions = None
             # [PERF] 优先走轻量列表（不含 messages 大 JSON 反序列化，
             # 引擎能力用 isinstance 探测对齐仓库约定）；

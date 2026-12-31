@@ -506,10 +506,12 @@ handle["close"]()
 |---|---|---|
 | `input.read` | medium | 输入框文本与附件列表 |
 | `input.write` | medium | 写入输入框文本 |
+| `input.attach` | medium | 向绑定窗口的草稿添加本地文件，不发送消息 |
 | `input.subscribe` | medium | 订阅当前输入框的编辑和补全事件 |
 | `input.suggest` | medium | 在空输入框显示可采纳的影子推荐 |
 
 - `read()` 保留 `text` 和 `attachments`。`read(with_scope=True)` 额外返回 `available`、`window_id` 和 `session_id`，异步写回前应重新读取，核对原会话和草稿。
+- `pool["input.attach"]([absolute_path, ...], expected_session_id=sid)` 在 UI 线程批量添加已有本地文件，返回实际新增的路径（保留顺序，跳过已存在的附件）。不下载 URL、不发送，也不切换窗口。异步准备文件时，开始前记录 `input.read(with_scope=True)`，完成后再次核对窗口和会话，并传入原 `session_id`（包括空字符串）；不传时直接操作绑定草稿。路径无效则整批拒绝。插件需确保文件在草稿使用期间仍然可读。
 - `write(text, append=False, focus=True, preserve_mentions=True)` 把替换或追加合并为一次可撤销操作，保留原始附件引用。仅在附件栏的文件不会被额外插入正文，撤销后仍留在附件栏。`write("", focus_only=True)` 只恢复焦点。两种写法都只操作绑定的输入框，缺失时抛出 `RuntimeError`。原有的普通写入行为保持不变。
 - `sub = pool["input.subscribe"](changed=on_edit, completion=on_hint)` 的两个回调都不带参数。内容由单独的 `input.read` 获取。面板隐藏时调用 `sub.close()`，卸载或撤权时宿主也会解绑。
 - 工具栏按钮的左右键回调都能从 `ctx["capabilities"]` 取当前窗口的授权能力。没有上下文的 UI 命令可用 SDK `pool_for(plugin=PLUGIN_NAME, surface="ui", active=True)` 在调用时绑定当前对话窗口。没有可用窗口时返回 `None`。此选项不能与显式 `host` 同用。

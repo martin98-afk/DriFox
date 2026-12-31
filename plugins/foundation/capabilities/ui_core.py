@@ -449,6 +449,8 @@ def _net_http(host: Any, ctx: Any):
         data: Any = None,
         timeout: float = 30.0,
         max_bytes: int = _NET_HTTP_MAX_BYTES,
+        *,
+        binary: bool = False,
     ) -> dict:
         target = str(url or "").strip()
         if not target.lower().startswith(("http://", "https://")):
@@ -478,13 +480,13 @@ def _net_http(host: Any, ctx: Any):
                         buf.extend(chunk)
                         if len(buf) >= limit:
                             break
-                    text = bytes(buf[:limit]).decode(resp.encoding or "utf-8", errors="replace")
+                    body = bytes(buf[:limit])
                     return {
                         "ok": True,
                         "status": resp.status_code,
                         "headers": dict(resp.headers),
-                        "text": text,
                         "truncated": len(buf) >= limit,
+                        **({"body": body} if binary else {"text": body.decode(resp.encoding or "utf-8", errors="replace")}),
                     }
         except Exception as e:  # noqa: BLE001 - 网络失败由调用方降级
             logger.warning(f"[Capability] net.http 请求失败 {target}: {e}")

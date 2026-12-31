@@ -102,7 +102,7 @@
         "service.extension_host:capabilities",
         "service.qt_frontend:registry",
         "service.qt_frontend:window_services",
-        "service.session_storage:databases",
+        "service.session_storage:legacy_tasks",
         "service.tool_service:catalog",
         "service.system-subagent:runtime",
         "service.fox-runtime:hooks",

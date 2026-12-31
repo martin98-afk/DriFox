@@ -61,7 +61,6 @@
     "service.runtime_service:loop_policy",
     "service.session_storage:active",
     "service.session_storage:history",
-    "service.session_storage:repositories",
     "service.session_storage:session_preview",
     "service.session_storage:store",
     "service.tool_service:facets",

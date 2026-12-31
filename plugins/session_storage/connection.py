@@ -1,0 +1,221 @@
+"""会话存储的进程边界。客户端只持有受限操作和版本号，存储实现留在执行端。"""
+
+from contextlib import nullcontext
+from functools import partial
+from os import getpid
+from threading import RLock
+
+from drifox_zero.application import notification
+
+from .bindings import operation
+from .dependencies import gateway
+
+
+# 白名单同时限定客户端可见操作和服务端可分派操作。禁止按任意字符串取属性。
+_HISTORY_READS = frozenset("""
+    get_history_list get_recent_lightweight get_projects get_project_list get_pin_state
+    get_archived_sessions get_archived_session_count get_team_sessions_by_run_id get_team_first_question
+    peek_session_record peek_session_messages get_session_header get_session_by_session_id
+    get_session_messages get_sessions_messages_bulk get_session_message_window search_session_content
+    find_index_by_session_id get_current_title get_total_storage_size is_archiving build_export_record
+""".split())
+_HISTORY_COMMANDS = frozenset("""
+    save_session update_session_by_id save_cleared_session append_stream_part rename_session
+    set_session_pinned move_to_project_by_id
+    delete_history_by_id rename_project delete_project remove_project archive_session_ids_async
+    archive_project_async archive_sessions_by_run_id_async auto_archive_scan scan_archives_async
+    export_project_archive import_project_archive import_from_json release_messages_except
+    flush flush_async flush_pending_async
+""".split())
+_ENGINE = frozenset("""
+    get get_by_ids get_all get_by_project get_projects get_session_counts get_session_count
+    get_session get_sessions get_sessions_lightweight get_session_header get_full_session
+    get_full_messages get_usage_messages get_message_window load_msg_extras search_session_content
+    get_input_history add_input_history record_file_operation get_file_operations_by_call_id
+    get_file_operations_for_calls remove_file_backups get_all_file_operations
+    clear_session_file_operations remove_file_operation
+""".split())
+_WORKDIRS = frozenset("get get_workspaces set set_workspaces clear delete_by_project list_all is_workdir".split())
+_PLUGIN = frozenset("execute execute_immediate execute_batch_immediate ensure_schema".split())
+_remote = False
+_lock = RLock()
+_view = None
+
+
+def bind_desktop():
+    global _remote
+    _remote = True
+
+
+def remote():
+    global _remote
+    # 首次跨进程绑定后即使断线也不能降级为本地写入者。
+    if not _remote and gateway("owner") != getpid():
+        _remote = True
+    return _remote
+
+
+def _request(group, name, *args, **kwargs):
+    return gateway(group, getpid() if remote() else None, name, args, kwargs)
+
+
+def serve(group, origin=None, name=None, args=(), kwargs=None):
+    if group == "owner":
+        return getpid()
+    if origin == getpid() or _remote:
+        raise ConnectionError("执行进程已断开，禁止在前端执行存储操作")
+    from .services import get_session_storage
+
+    if group == "history":
+        history = operation("storage.history")()
+        if name == "watch":
+            return history.watch_changes(*args)
+        if name in _HISTORY_READS or name in _HISTORY_COMMANDS:
+            return getattr(history, name)(*args, **kwargs)
+    if group == "store":
+        if name == "flush_for_exit":
+            return operation("storage.session_records")("SessionStore").mark_clean_shutdown()
+        if name == "ready":
+            return operation("storage.store")().is_initialized
+        if name == "usage":
+            from datetime import date
+
+            today, days = args
+            load = operation("storage.token_usage_stats")("load_daily_usage")
+            return load(today=date.fromisoformat(today) if today else None, **({"days": days} if days is not None else {}))
+        if name == "legacy_tasks":
+            return operation("storage.store")().legacy_tasks()
+        if name in _ENGINE:
+            return getattr(get_session_storage(), name)(*args, **kwargs)
+    if group == "workdirs" and name in _WORKDIRS:
+        return getattr(get_session_storage().project_workdir, name)(*args, **kwargs)
+    if group == "plugin" and name in _PLUGIN:
+        from .capabilities.db_guard import PluginDBProxy
+
+        operation("storage.store")()
+        plugin, *values = args
+        return getattr(PluginDBProxy(plugin), name)(*values, **kwargs)
+    raise ValueError("未知会话存储操作")
+
+
+class _Port:
+    def __init__(self, group, allowed):
+        self.group = group
+        self.allowed = allowed
+
+    def __getattr__(self, name):
+        if name not in self.allowed:
+            raise AttributeError(name)
+        return partial(_request, self.group, name)
+
+
+class _EngineView(_Port):
+    project_workdir = _Port("workdirs", _WORKDIRS)
+
+    @property
+    def history(self):
+        return history()
+
+    @property
+    def is_initialized(self):
+        return _request("store", "ready")
+
+
+engine = _EngineView("store", _ENGINE)
+
+
+class _HistoryView(_Port):
+    # 单一进程连接只订阅一次。Qt 窗口通过弱订阅收到变化提示，最新内容始终向后端查询。
+    def __init__(self):
+        super().__init__("history", _HISTORY_READS | _HISTORY_COMMANDS)
+        self.revision = -1
+        self.listeners = []
+        version, self.writes_message_log = _request("history", "watch", notification(self._changed))
+        self.revision = max(self.revision, version)
+
+    def subscribe(self, callback):
+        from weakref import WeakMethod
+
+        self.listeners.append(WeakMethod(callback))
+
+    def _changed(self, version):
+        if version <= self.revision:
+            return
+        self.revision = version
+        self.listeners = [ref for ref in self.listeners if ref() is not None]
+        for ref in self.listeners:
+            if callback := ref():
+                callback()
+
+    def prepare_branch_save(self, messages):
+        # 编码器的线程本地预热上下文不能跨进程，实际保存仍由后端完整编码。
+        return nullcontext()
+
+    def __getattr__(self, name):
+        invoke = super().__getattr__(name)
+        if name not in {"archive_project_async", "archive_session_ids_async", "archive_sessions_by_run_id_async",
+                        "auto_archive_scan", "scan_archives_async", "delete_project"}:
+            return invoke
+
+        def submit(*args, **kwargs):
+            kwargs.pop("cleanup_project", None)
+            for key, value in kwargs.items():
+                if key in {"on_done", "callback"} and value is not None:
+                    kwargs[key] = notification(value)
+            return invoke(*(notification(v) if callable(v) else v for v in args), **kwargs)
+
+        return submit
+
+
+def history():
+    global _view
+    if not remote():
+        return operation("storage.history")()
+    with _lock:
+        if _view is None:
+            _view = _HistoryView()
+        return _view
+
+
+def require_local():
+    if remote():
+        raise PermissionError("会话数据库只能在存储所属进程打开")
+
+
+def prepare():
+    return store().is_initialized
+
+
+def finish():
+    if remote():
+        return _request("store", "flush_for_exit")
+    return operation("storage.session_records")("SessionStore").mark_clean_shutdown()
+
+
+def store():
+    return engine if remote() else operation("storage.store")()
+
+
+class _Records:
+    remote = True
+
+    @staticmethod
+    def get_instance():
+        return engine
+
+
+
+def session_records(member):
+    if remote() and member == "SessionStore":
+        return _Records
+    return operation("storage.session_records")(member)
+
+
+def legacy_tasks():
+    return _request("store", "legacy_tasks")
+
+
+def token_usage_stats(member):
+    if remote() and member == "load_daily_usage":
+        return lambda today=None, days=None: _request("store", "usage", today.isoformat() if today else None, days)
+    return operation("storage.token_usage_stats")(member)

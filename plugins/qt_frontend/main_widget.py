@@ -1650,6 +1650,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.backend.tool_resources.set_current_project(self._current_project)
         # 从后端获取组件（前端只负责 UI 逻辑）
         self.history_manager = self.backend.history_manager
+        if subscribe := getattr(self.history_manager, "subscribe", None):
+            subscribe(self._on_history_revision)
         self.session_store = self.backend.session_store
         self.session_manager = self.backend.session_manager
         # 会话卡片缓存只保存轻量状态快照，不再保存整组 QWidget / QWebEngineView 对象
@@ -9590,6 +9592,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except RuntimeError:
                 continue
 
+    def _on_history_revision(self):
+        # 每个窗口直接订阅同一份版本，不能再次广播给其它窗口。
+        if not getattr(self, "_is_destroyed", False) and not sip.isdeleted(self):
+            self._notify_history_data_changed(broadcast=False)
+
     def _notify_history_data_changed(self, broadcast: bool = True):
         """会话数据变更统一通知：刷新历史卡片 + 失效欢迎卡片 + Tab 模式广播其他窗口
 
@@ -17444,9 +17451,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _get_load_msg_extras_fn(self):
         """message_extras 懒读函数（探测式：引擎不支持时返回 None）。"""
         try:
-            from .dependencies import session_hooks
+            from .dependencies import session_queries
 
-            storage = session_hooks.get_session_storage()
+            storage = session_queries()
         except Exception:
             return None
         fn = getattr(storage, "load_msg_extras", None)
@@ -18677,11 +18684,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         new_title = new_title.strip()
         if not session_id or not new_title or not self.history_manager:
             return False
-        if self.session_store and not self.session_store.update_session_title(session_id, new_title):
+        if not self.history_manager.rename_session(session_id, new_title):
             return False
-        if not self.history_manager.update_session_title_by_id(session_id, new_title):
-            return False
-        self.history_manager.set_user_edited_title_by_id(session_id, True)
         current = self.session_manager.get_current_session() if self.session_manager else None
         is_current = current is not None and current.session_id == session_id
         lookup = getattr(getattr(self, "backend", None), "session_by_id", None)
@@ -19145,7 +19149,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self, session_record: Dict, session_id: str, *, on_ready=None, message_id: str = "", after_bind=None
     ) -> None:
         """后台读取完整快照，规范化后回主线程创建控件。"""
-        from .dependencies import session_hooks
+        from .dependencies import session_queries
 
         # 每次请求独立持有切换动作。窗口只保留最新请求，连点和发送会使旧结果失效。
         request = self._pending_history_load = _HistoryLoadRequest(session_id, on_ready, message_id, after_bind)
@@ -19164,7 +19168,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 只实现基础存储契约的插件通过 get 提供完整记录；内存态已释放
                 # 消息体的记录也回存储补读。真正 0 条消息的会话（如团队新成员）
                 # 保留 record 继续加载，否则点成员会静默不切换。
-                fallback = session_hooks.get_session_storage().get(session_id)
+                fallback = session_queries().get(session_id)
                 if fallback is not None:
                     record = fallback
             if record is None:
@@ -20474,9 +20478,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             sid = getattr(session, "session_id", "")
             if not sid:
                 return []
-            from .dependencies import session_hooks
+            from .dependencies import session_queries
 
-            storage = session_hooks.get_session_storage()
+            storage = session_queries()
             fn = getattr(storage, "get_full_messages", None)
             if not callable(fn):
                 return []
@@ -20492,12 +20496,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _build_session_export(self, session, merged_messages: list) -> dict:
         """构建与归档（archive）一致的完整 session 记录字典，供分享导出（JSON/HTML）使用。
 
-        与 history_manager._build_session_record 产出相同的字段结构，
+        与 history_manager.build_export_record 产出相同的字段结构，
         因此分享的 JSON 即为「归档生成的完整 JSON」，而非仅消息列表。
         """
         if self.history_manager is not None:
             try:
-                return self.history_manager._build_session_record(
+                return self.history_manager.build_export_record(
                     merged_messages=merged_messages,
                     title=session.name or "",
                     session_id=session.session_id,
@@ -28368,25 +28372,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if project_name in archiving:
             return
         archiving.add(project_name)
-        project_ids = {s["session_id"] for s in self.history_manager.get_history_list(project_name) if s.get("session_id")}
 
-        # 强制清理该项目在 SQLite 各表中的所有数据（绕过 repo 层，直接 SQL 删除）
-        # 避免 project_workdir / project_notes 残留数据导致 UNION 查询让项目"复活"
-        # ——清理随后台归档线程在全部会话写盘成功后执行，不在主线程删库
-        cleanup_project = None
-        if self.backend and self.backend.session_store:
-            cleanup_project = self.backend.session_store.force_cleanup_project
-        else:
-            logger.warning(f"[Archive] session_store 不可用，无法强制清理 {project_name} 的关联数据")
-
-        def _finish(archived_ids: list):
+        def _finish(archived_ids: list, completed: bool):
             archiving.discard(project_name)
             if getattr(self, "_is_destroyed", False):
                 return
             count = len(archived_ids)
             self._drop_session_workspace_states(archived_ids)
             self._forget_archived_team_members(archived_ids)
-            if project_ids.difference(archived_ids):
+            if not completed:
                 if self._current_session_id in archived_ids:
                     self._reset_after_chat_removal()
                 self._notify_history_data_changed()
@@ -28407,7 +28401,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self.backend.tool_resources.set_current_project(default_project)
                 # 归档后项目卡片保持展开（用户常在卡片内连续归档/切换）：只切
                 # 项目+新建会话，不再隐藏历史卡（真切换让位仅限用户显式动作）。
-                if self._current_session_id in project_ids:
+                if self._current_session_id in archived_ids:
                     self._reset_after_chat_removal()
                 else:
                     self._create_new_session(close_history=False)
@@ -28471,8 +28465,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 刷新历史插件内的项目选择面板（已归档项目应从列表消失）
             self._refresh_project_selector()
 
-        accepted = self.history_manager.archive_project_async(project_name, on_done=_finish, cleanup_project=cleanup_project)
-        if not accepted and project_ids:
+        try:
+            accepted = self.history_manager.archive_project_async(project_name, on_done=_finish, report_status=True)
+        except Exception:
+            logger.exception("[Archive] 无法提交项目归档")
+            accepted = False
+        if not accepted:
             archiving.discard(project_name)
             InfoBar.warning("暂时无法归档", "请等待项目中的会话运行和保存结束。", parent=self.window())
 
@@ -28490,16 +28488,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return False
         deleting.add(project_name)
         try:
-            project_ids = {s["session_id"] for s in self.history_manager.get_history_list(project_name) if s.get("session_id")}
-            cleanup_project = None
-            if self.backend and self.backend.session_store:
-                cleanup_project = self.backend.session_store.force_cleanup_project
-            ok = bool(
-                self.history_manager.delete_project(project_name, cleanup_project=cleanup_project)
-            )
+            project_ids = self.history_manager.remove_project(project_name)
+        except Exception:
+            logger.exception("[Archive] 删除项目失败")
+            return False
         finally:
             deleting.discard(project_name)
-        if not ok:
+        if project_ids is None:
             return False
         if getattr(self, "_is_destroyed", False):
             return True
@@ -29547,14 +29542,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 更新 history_manager 中的标题（以会话本体 id 为准，_current_session_id 可能滞后）
         target_sid = str(getattr(session, "session_id", "") or "") or self._current_session_id
-        if target_sid is not None:
-            self.history_manager.update_session_title_by_id(target_sid, new_title)
-            # 同步 user_edited_title 标记
-            self.history_manager.set_user_edited_title_by_id(target_sid, True)
-
-        # 持久化到 DB
-        if target_sid and self.session_store:
-            self.session_store.update_session_title(target_sid, new_title)
+        if target_sid and not getattr(session, "is_temp", False):
+            self.history_manager.rename_session(target_sid, new_title)
 
         # 同步对话框窗口标题（便于 Windows 任务栏区分各窗口）
         self._sync_dialog_title()
@@ -29782,11 +29771,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         _flushed_id: Optional[str] = None
         if self.history_manager:
             if flush_mode == "async":
-                # 🛡️ 在 flush 调用前一行读 pending：此值即 flush_async 将消费并
-                # 交给后台线程的 session_id（两者之间无其他代码，值必然一致）。
-                # 经返回值交给关窗释放循环跳过该会话，防 TOCTOU 写空窗口。
-                _flushed_id = self.history_manager._pending_save_session_id
-                self.history_manager.flush_async()
+                _flushed_id = self.history_manager.flush_pending_async()
             else:
                 self.history_manager.flush()
 
@@ -30349,8 +30334,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         return
                     # 兼容未实现日志能力的存储插件。
                     # 主线程回调（_on_finalize_complete 等）检测 _is_destroyed 全 return，
-                    # 无并发写；SessionStore 每线程独立连接（threading.local），
-                    # flush() 直接 _do_save() 同步落盘不依赖 QTimer。
+                    # 关闭前把剩余快照交给后端，由后端同步提交。
                     if interrupted_messages:
                         self._apply_interrupted_messages_to_session(interrupted_messages)
                     self._persist_stop_elapsed()

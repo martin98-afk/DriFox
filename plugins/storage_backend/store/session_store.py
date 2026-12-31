@@ -103,7 +103,11 @@ class SessionStore:
                 self._open(db_dir)
 
     def _open(self, db_dir: str) -> None:
+        from ..dependencies import require_local
+
+        require_local()
         self._db_dir = db_dir
+        self._workdirs = None
         self._db_path = str(Path(db_dir) / self.DB_FILENAME)
         self._db: Optional[DatabaseManager] = None
         self._local = threading.local()
@@ -1143,43 +1147,54 @@ class SessionStore:
             return self._session_repo.get_session_counts()
         return {}
 
-    def force_cleanup_project(self, project_name: str) -> bool:
-        """强制清理项目的所有关联数据（绕过 repo 层，直接 SQL 删除表记录）
-
-        归档时调用此方法，清掉所有能让项目重新出现在列表里的数据源：
-        - sessions / project_workdir：get_projects 的 UNION 两源
-        - key_documents：ProjectWorkdirRepository 启动时会把 is_working_dir=1
-          的行回灌进 project_workdir（见 _migrate_from_key_documents），
-          不清则已归档项目在下次启动以 0 会话空壳复活
-        - file_operations：会话删除后不留孤儿记录
-        """
-        if not self._db or not self._db.is_connected:
-            logger.error(f"[SessionStore] 数据库未连接，无法清理项目 {project_name}")
+    def force_cleanup_project(self, project_name: str, *, expected_ids=None) -> bool:
+        """项目清理在同一事务提交。归档期间新加入的会话不能随旧快照删除。"""
+        repo = self._session_repo
+        if not project_name or not repo or not self._db or not self._db.is_connected:
             return False
         try:
-            # 先快照待删会话 id（用于清理 file_operations 等按会话归属的子表）
-            ids_ok, id_rows = self._execute("SELECT session_id FROM sessions WHERE project = ?", (project_name,))
-            target_ids = [r["session_id"] for r in id_rows] if ids_ok and id_rows else []
-            # 删除会话（直接 SQL，不经过 repo 层）
-            self._execute("DELETE FROM sessions WHERE project = ?", (project_name,))
-            # 删除项目工作目录
-            self._execute("DELETE FROM project_workdir WHERE project = ?", (project_name,))
-            # 清工作目录的历史宿主表：启动期迁移会从 key_documents 回灌
-            # project_workdir，不清则归档项目必在下次启动复活（2026-11-19 实证）。
-            # 极老库没有这张表（关键文档功能早期版本）→ 跳过，不拖垮整体清理。
-            ok_kd, kd_err = self._execute(
-                "DELETE FROM key_documents WHERE project = ? AND is_working_dir = 1", (project_name,)
-            )
-            if not ok_kd:
-                logger.debug(f"[SessionStore] key_documents 清理跳过: {kd_err}")
-            # file_operations 级联清理（最后删）：会话已不存在，孤儿行无人查询但也占空间
-            for sid in target_ids:
-                self._execute("DELETE FROM file_operations WHERE session_id = ?", (sid,))
-            logger.info(f"[SessionStore] 已强制清理项目 {project_name} 的所有关联数据")
-            return True
-        except Exception as e:
-            logger.error(f"[SessionStore] 强制清理项目 {project_name} 异常: {e}")
+            with repo._cache_lock:
+                with self._db.atomic_write() as conn:
+                    ids = {row[0] for row in conn.execute(
+                        "SELECT session_id FROM sessions WHERE project=?", (project_name,)
+                    )}
+                    if expected_ids is not None and ids != set(expected_ids):
+                        logger.warning("[SessionStore] 项目成员发生变化，保留项目和新会话")
+                        return False
+                    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    if "file_operations" in tables:
+                        conn.execute(
+                            "DELETE FROM file_operations WHERE session_id IN "
+                            "(SELECT session_id FROM sessions WHERE project=?)", (project_name,)
+                        )
+                    if "project_workdir" in tables:
+                        conn.execute("DELETE FROM project_workdir WHERE project=?", (project_name,))
+                    if "key_documents" in tables:
+                        conn.execute(
+                            "DELETE FROM key_documents WHERE project=? AND is_working_dir=1", (project_name,)
+                        )
+                    conn.execute("DELETE FROM sessions WHERE project=?", (project_name,))
+                for sid in ids:
+                    repo._content_hash_cache.pop(sid, None)
+                    repo._digest_snapshot.pop(sid, None)
+        except Exception:
+            logger.exception("[SessionStore] 项目清理失败，已回滚")
             return False
+        from ..utils.token_usage_stats import record_session_deleted
+
+        for sid in ids:
+            record_session_deleted(sid)
+        return True
+
+    def legacy_tasks(self):
+        return self._execute("SELECT * FROM sub_agent_logs")
+
+    @property
+    def project_workdir(self):
+        with self._instance_lock:
+            if self._workdirs is None:
+                self._workdirs = ProjectWorkdirRepository(self._db)
+            return self._workdirs
 
     def update_session_project(self, session_id: str, project: str) -> bool:
         """更新会话的项目归属"""

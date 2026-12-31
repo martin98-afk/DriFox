@@ -116,7 +116,7 @@
     "service.integrations:session_handler",
     "service.integrations:sync",
     "service.qt_frontend:modules",
-    "service.session_storage:active",
+    "service.session_storage:queries",
     "service.session_storage:history",
     "service.session_storage:history_manager",
     "service.session_storage:image_utils",
@@ -124,8 +124,8 @@
     "service.session_storage:session_auto_archive",
     "service.session_storage:session_files",
     "service.session_storage:session_preview",
-    "service.session_storage:session_records",
-    "service.session_storage:store",
+    "service.session_storage:prepare",
+    "service.session_storage:finish",
     "service.session_storage:token_usage_stats",
     "service.system-subagent:profile_model",
     "service.system-subagent:subagent_session",
@@ -342,6 +342,16 @@
       "input.suggest": {
         "level": "medium",
         "summary": "在空输入框显示可采纳的影子推荐，不直接写入或发送",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "input.attach": {
+        "level": "medium",
+        "summary": "向绑定窗口的草稿添加本地文件，不发送消息",
         "surfaces": [
           "ui"
         ],

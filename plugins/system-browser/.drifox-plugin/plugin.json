@@ -16,7 +16,12 @@
     "type": "user",
     "api_version": 2,
     "min_host_version": "0.7.9",
+    "service_placement": {
+        "location": "worker",
+        "exports": {"service.system-browser:library": null}
+    },
     "capabilities": [
+        "service.system-browser:library",
         "ui.slots",
         "browser.register",
         "ui.notify",
@@ -35,6 +40,7 @@
     "components": {
         "commands": false,
         "ui": true,
-        "mcp": true
+        "mcp": true,
+        "services": true
     }
 }

@@ -5,7 +5,7 @@ from pathlib import Path
 
 
 def test_browser_migrates_only_current_instance(tmp_path, monkeypatch):
-    spec = importlib.util.spec_from_file_location("browser_paths", Path(__file__).parents[1] / "ui/paths.py")
+    spec = importlib.util.spec_from_file_location("browser_paths", Path(__file__).parents[1] / "services/paths.py")
     assert spec and spec.loader
     paths = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(paths)

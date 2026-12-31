@@ -81,15 +81,11 @@ try:
     assert desktop.state(keys[1], "recorder_ready")
     assert changes.available()
     assert changes.directory(session.session_id) == str(Path.home())
-    import sqlite3
+    from plugins.qt_frontend.dependencies import session_queries
     target, backup = Path.home() / "note", Path.home() / "before.bak"
     backup.write_bytes(b"old\\n")
     backup.with_suffix(".after.bak").write_bytes(b"new\\nline\\n")
-    with sqlite3.connect(Path(os.environ["DRIFOX_DATA_DIR"]) / "sessions.db") as db:
-        db.execute(
-            "INSERT INTO file_operations(session_id,call_id,tool_name,file_path,backup_path) VALUES (?,?,?,?,?)",
-            (session.session_id, "edited", "edit", str(target), str(backup)),
-        )
+    assert session_queries().record_file_operation(session.session_id, "edited", "edit", str(target), str(backup))
     assert changes.for_calls(session.session_id, ["missing"]) == []
     operations = changes.for_calls(session.session_id, ["edited"])
     assert [op["call_id"] for op in operations] == ["edited"]

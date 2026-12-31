@@ -162,6 +162,16 @@ class SqliteStorageEngine:
     def clear_old_subagent_tasks(self, days: int = 7) -> int:
         return self._store.clear_old_subagent_tasks(days)
 
+    @property
+    def project_workdir(self):
+        return self._store.project_workdir
+
+    def project_records(self, project):
+        return self._store.get_sessions_lightweight(limit=-1, project=project)
+
+    def cleanup_project_snapshot(self, project, ids):
+        return self._store.force_cleanup_project(project, expected_ids=set(ids))
+
     def force_cleanup_project(self, project_name: str) -> bool:
         return self._store.force_cleanup_project(project_name)
 
@@ -189,6 +199,9 @@ class SqliteStorageEngine:
         return self._store.remove_file_operation(session_id, call_id)
 
     # ---------- 可选能力：标题 / 计数 / 输入历史（委托 SessionStore 同名方法） ----------
+
+    def rename_session(self, session_id: str, title: str, *, manual: bool) -> bool:
+        return self._repo.rename_session(session_id, title, manual=manual)
 
     def update_session_title(self, session_id: str, title: str) -> bool:
         return self._store.update_session_title(session_id, title)

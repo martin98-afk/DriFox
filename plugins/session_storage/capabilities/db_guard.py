@@ -74,6 +74,10 @@ class PluginDBProxy:
             return False, reason
         if self._check_access is not None:
             self._check_access()
+        from ..connection import remote, _request
+
+        if remote():
+            return _request("plugin", "execute", self.plugin_name, sql, params)
         from ..bindings import operation
         DatabaseManager = operation("storage.databases")("DatabaseManager")
 
@@ -86,6 +90,10 @@ class PluginDBProxy:
             return False, reason
         if self._check_access is not None:
             self._check_access()
+        from ..connection import remote, _request
+
+        if remote():
+            return _request("plugin", "execute_immediate", self.plugin_name, sql, params)
         from ..bindings import operation
         DatabaseManager = operation("storage.databases")("DatabaseManager")
 
@@ -100,6 +108,10 @@ class PluginDBProxy:
                 return False, reason
         if self._check_access is not None:
             self._check_access()
+        from ..connection import remote, _request
+
+        if remote():
+            return _request("plugin", "execute_batch_immediate", self.plugin_name, normalized)
         from ..bindings import operation
         DatabaseManager = operation("storage.databases")("DatabaseManager")
 
@@ -121,6 +133,10 @@ class PluginDBProxy:
                 return False, reason
         if self._check_access is not None:
             self._check_access()
+        from ..connection import remote, _request
+
+        if remote():
+            return _request("plugin", "ensure_schema", self.plugin_name, statements)
         from ..bindings import operation
         DatabaseManager = operation("storage.databases")("DatabaseManager")
 

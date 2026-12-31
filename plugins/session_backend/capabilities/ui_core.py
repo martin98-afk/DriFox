@@ -173,9 +173,23 @@ def _session_persist(host: Any):
         if not isinstance(snapshot, dict) or not snapshot.get("session_id"):
             return False
         try:
-            from ..dependencies import storage_store
+            from ..dependencies import shared_history
 
-            return bool(storage_store().save_session(snapshot))
+            if snapshot.get("is_temp"):
+                return False
+            fields = (
+                "session_id", "compaction_state", "compaction_cache", "system_prompt",
+                "last_api_prompt_tokens", "last_api_message_count", "last_api_prompt_from_usage",
+                "token_calibration", "token_calibration_model", "team_run_id", "team_name",
+                "agent_name", "team_members", "metadata", "worktree_path", "user_edited_title",
+            )
+            return shared_history().save_session(
+                snapshot.get("messages") or [],
+                title=snapshot.get("title") or snapshot.get("topic_summary") or snapshot.get("name"),
+                project=snapshot.get("project") or snapshot.get("originating_project") or None,
+                allow_empty=True,
+                **{key: snapshot[key] for key in fields if key in snapshot},
+            )
         except Exception as e:  # noqa: BLE001 — 落库失败不抛给插件
             logger.warning(f"[Capability] session.persist 失败: {e}")
             return False

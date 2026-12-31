@@ -81,7 +81,8 @@ def label_departing_member(history, sid, session=None, record=None) -> str:
             subject = saved or local or identity.get("name") or "团队对话"
         # 同一团队允许有多个同名角色，与会话里来信的短标识保持一致。
         title = f"{tools_team_members.member_label(role, sid)} · {subject}"
-        history.update_session_title_by_id(sid, title)
+        if not history.rename_session(sid, title, manual=False):
+            return ""
         if session is not None:
             session.set_topic_summary(title)
         return title

@@ -27,7 +27,8 @@ class _RecordingHistory:
     def save_session(self, messages, **kw):
         self.saved.append(kw)
 
-    def update_session_title_by_id(self, sid, title):
+    def rename_session(self, sid, title, *, manual):
+        assert manual is False
         self.updated.append((sid, title))
         return True
 
@@ -171,7 +172,7 @@ def test_commit_targets_origin_session_after_user_switched(monkeypatch):
 
     assert ok is True
     assert host.history_manager.updated == [("s-1", "旧会话新标题")]
-    assert host.session_store.titles == [("s-1", "旧会话新标题")]
+    assert host.session_store.titles == []  # 前端不再进行第二次写入
     assert host.title_edit.text == ""
     assert host._synced == []
 

@@ -10,7 +10,7 @@ from PyQt5 import sip
 from PyQt5.QtCore import QObject, pyqtSignal
 
 from .dependencies import (
-    active_storage, agents, engine_memory, shared_history, backend_connect,
+    session_queries, agents, engine_memory, shared_history, backend_connect,
 )
 
 
@@ -216,7 +216,7 @@ class SessionClient(QObject):
     agent_manager = property(lambda self: agents())
     memory_manager = property(lambda self: engine_memory() if self._read("memory_ready") else None)
     history_manager = property(lambda self: shared_history())
-    session_store = property(lambda self: active_storage())
+    session_store = property(lambda self: session_queries())
     tool_resources = property(lambda self: self._workspace if self._read("tools_ready") else None)
     file_recorder = property(lambda self: self._workspace if self._read("recorder_ready") else None)
     hook_manager = property(lambda self: self if self._read("hooks_ready") else None)

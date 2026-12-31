@@ -16,7 +16,7 @@ from drifox_zero.sdk import MODEL_TIERS, ToolResult, normalize_model_profiles, u
 from loguru import logger
 from drifox_zero.sdk import MainTimer, ServiceEvent, is_main_thread
 
-databases = use("service.session_storage:databases")
+legacy_tasks = use("service.session_storage:legacy_tasks")
 create_executor = use("service.runtime_service:create_executor")
 
 SubAgentExecutor = use("service.runtime_service:delegation").SubAgentExecutor
@@ -322,9 +322,7 @@ class SubAgentTaskStore:
         if self._db.query(f"SELECT COUNT(*) AS c FROM {self._table}"):
             return 0
         try:
-
-
-            ok, rows = databases.DatabaseManager().execute_sql("SELECT * FROM sub_agent_logs")
+            ok, rows = legacy_tasks()
         except Exception as e:  # noqa: BLE001 - 旧表不存在是正常态
             logger.debug(f"[SubAgentManager] 旧任务表不可读，跳过导入: {e}")
             return 0

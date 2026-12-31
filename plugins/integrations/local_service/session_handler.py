@@ -84,6 +84,7 @@ class APIHistoryManager:
 
     def __init__(self, ui_history_manager):
         self._ui_history_manager = ui_history_manager
+        self._history_port = None
         self._session_store = None
         self._init_sqlite()
         self._api_sessions: List[Dict[str, Any]] = []
@@ -96,6 +97,7 @@ class APIHistoryManager:
             from ..dependencies import session_hooks
 
             engine = session_hooks.get_session_storage()
+            self._history_port = getattr(engine, "history", None)
             # hasattr 降级：引擎无 is_initialized（第三方实现）→ 视为未初始化
             if getattr(engine, "is_initialized", False):
                 self._session_store = engine
@@ -129,6 +131,12 @@ class APIHistoryManager:
         self._api_sessions = value
 
     def _persist_session(self, session_record: Dict) -> None:
+        if self._history_port is not None:
+            if not self._history_port.save_session(
+                session_record["messages"], title=session_record["title"], session_id=session_record["session_id"]
+            ):
+                raise OSError("后端未接受该会话保存请求")
+            return
         if self._session_store and self._session_store.is_initialized:
             if not self._session_store.save_session(session_record):
                 raise OSError("本地 API 会话写入失败")
@@ -259,6 +267,7 @@ class APIHistoryManager:
             "message_count": len(messages),
         }
 
+        self._persist_session(session_record)
         existing_idx = self.find_index_by_session_id(session_id)
         if existing_idx >= 0:
             existing = self._api_sessions[existing_idx]
@@ -268,21 +277,25 @@ class APIHistoryManager:
             self._api_sessions.insert(0, session_record)
 
         self._api_sessions = self._api_sessions[:100]
-        self._persist_session(session_record)
         logger.debug(f"[APIHistoryManager] 保存会话: {session_id}, 消息数: {len(messages)}")
 
     def archive_history(self, idx: int) -> bool:
         if 0 <= idx < len(self._api_sessions):
             session = self._api_sessions[idx]
             session_id = session.get("session_id")
-            self._api_sessions.pop(idx)
-            if self._session_store and self._session_store.is_initialized:
+            if self._history_port is not None:
+                if not self._history_port.delete_history_by_id(session_id):
+                    return False
+            elif self._session_store and self._session_store.is_initialized:
                 try:
                     # [fix] 必须真删 SQLite 行：此前只打日志，重载后归档会话复活
-                    self._session_store.delete_session(session_id)
+                    if not self._session_store.delete_session(session_id):
+                        return False
                     logger.debug(f"[APIHistoryManager] 删除会话: {session_id}")
                 except Exception as e:
                     logger.error(f"[APIHistoryManager] 删除失败: {e}")
+                    return False
+            self._api_sessions.pop(idx)
             return True
         return False
 
@@ -298,7 +311,7 @@ class APISessionHandler:
         self._active_streams: Dict[str, _APIStream] = {}
         self._session_streams: Dict[str, str] = {}
         self._closed = False
-        # APIHistoryManager 独立 SQLite，与 UI history_manager 解耦；首次访问时再包装。
+        # API 列表保留独立投影，桌面写操作由后端历史服务处理。
         self._api_history_manager: Optional[APIHistoryManager] = None
         self._api_history_manager_widget_id: Optional[int] = None
 
@@ -319,7 +332,7 @@ class APISessionHandler:
     def _get_api_history_manager(self) -> APIHistoryManager:
         """惰性获取 APIHistoryManager：首次调用或活跃窗口切换时重建（按 widget id 缓存）。
 
-        APIHistoryManager 自身封装独立 SQLite 存储，跨窗口共享同一个 API 通道的会话。
+        APIHistoryManager 跨窗口共享同一个 API 通道的列表投影。
         UI history_manager 仅在窗口切换时重新包装一次；provider 返回 None 时保留上次包装。
         """
         w = self._current_widget()

@@ -136,16 +136,22 @@ def test_engine_covers_consumer_methods(tmp_path, monkeypatch):
 
 def test_consumer_migration_uses_facade(monkeypatch):
     """history_manager / memory_manager / session_handler 经门面获取引擎（不再直接 SessionStore）"""
-    import inspect
-    import plugins.storage_backend.utils.history_manager as hm_mod
-    import plugins.session_backend.core.conversation.memory_manager as mm_mod
-    import plugins.integrations.local_service.session_handler as sh_mod
+    from types import SimpleNamespace
+    from plugins.storage_backend import dependencies
+    from plugins.storage_backend.utils.history_manager import HistoryManager
+    from plugins.session_backend.core.conversation import backend
+    from plugins.session_backend.core.conversation.memory_manager import MemoryManagerCore
+    from plugins.integrations.local_service.session_handler import APIHistoryManager
 
-    for mod in (hm_mod, mm_mod, sh_mod):
-        src = inspect.getsource(mod)
-        assert "get_session_storage" in src or "from plugins.session_backend.core.conversation.backend import get_session_storage" in src, (
-            f"{mod.__name__} 必须经 backend 门面获取存储引擎"
-        )
+    engine = SimpleNamespace(is_initialized=True, project_workdir=object(), get_sessions_lightweight=lambda **kw: [])
+    monkeypatch.setenv("LLM_SESSION_SQLITE", "1")
+    monkeypatch.setattr(dependencies, "active", lambda: engine)
+    monkeypatch.setattr(backend, "get_session_storage", lambda: engine)
+    history = HistoryManager.__new__(HistoryManager)
+    history._init_storage()
+    assert history._session_store is engine
+    assert MemoryManagerCore().project_workdir is engine.project_workdir
+    assert APIHistoryManager(None)._session_store is engine
 
 
 if __name__ == "__main__":

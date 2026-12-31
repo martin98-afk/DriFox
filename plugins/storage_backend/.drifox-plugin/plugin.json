@@ -22,6 +22,7 @@
     "service.foundation:tokens",
     "service.tool_service:teams",
     "service.session_storage:active",
+    "service.session_storage:require_local",
     "service.session_storage:storage",
     "storage.implementation.register"
   ],
@@ -32,7 +33,6 @@
       "storage.image_utils": "image_utils",
       "storage.databases": "databases",
       "storage.history_manager": "history_manager",
-      "storage.repositories": "repositories",
       "storage.session_auto_archive": "session_auto_archive",
       "storage.session_files": "session_files",
       "storage.project_transfer": "project_transfer",

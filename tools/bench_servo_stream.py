@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import statistics
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -14,6 +15,45 @@ from PyQt5.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 from PyQt5.QtTest import QTest
 
 from tools.perf.benchmark_core import footprint_mb
+
+
+def _thread_times(pid):
+    """macOS 的 proc_threadinfo 给出每条线程累计的用户和系统 CPU 时间，单位为 ns。"""
+    if sys.platform != "darwin":
+        return {}
+    import ctypes
+    import struct
+
+    try:
+        query = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo
+    except OSError, AttributeError:
+        return {}
+    query.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    # sys/proc_info.h 中的 PROC_PIDLISTTHREADS 和 PROC_PIDTHREADINFO。
+    ids = (ctypes.c_uint64 * 512)()
+    length = query(pid, 6, 0, ids, ctypes.sizeof(ids))
+    if length <= 0 or length >= ctypes.sizeof(ids):
+        return {}
+    record = struct.Struct("=QQ32x64s")
+    buffer = ctypes.create_string_buffer(record.size)
+    times = {}
+    for tid in ids[: length // ctypes.sizeof(ctypes.c_uint64)]:
+        if query(pid, 5, tid, buffer, record.size) != record.size:
+            continue
+        user, system, raw = record.unpack(buffer.raw)
+        name = raw.partition(b"\0")[0].partition(b"#")[0].decode("utf-8", "replace")
+        if name in {"Script", "StyleThread", "WRSceneBuilder", "WRRenderBackend", "WRWorker"}:
+            times[tid] = (name, user + system)
+    return times
+
+
+def _thread_deltas(before, after):
+    """只统计两次快照中身份一致的长期线程，短命线程仍计入进程 CPU。"""
+    totals = {}
+    for tid, (name, end) in after.items():
+        if tid in before and before[tid][0] == name and end >= before[tid][1]:
+            totals[name] = totals.get(name, 0) + end - before[tid][1]
+    return {name: round(ns / 1e6, 3) for name, ns in totals.items()}
 
 
 def until(predicate, timeout):
@@ -86,6 +126,7 @@ def measure(area):
         timer.timeout.connect(sample)
         timer.start(25)
         sample()
+        threads = _thread_times(processes[0].pid)
         initial = cpu()
         start = time.perf_counter()
         card.start_streaming_anim()
@@ -128,6 +169,7 @@ def measure(area):
         used = cpu()
         duration = time.perf_counter() - start
         timer.stop()
+        threads_ms = _thread_deltas(threads, _thread_times(processes[0].pid))
         frame_counts = [len(f) for f in frames]
         active = frames[-1]
         gaps = [1000 * (b - a) for a, b in zip(active, active[1:])]
@@ -144,6 +186,7 @@ def measure(area):
             platform=QApplication.platformName(),
             metric=metric,
             dpr=view.devicePixelRatioF(),
+            threads_ms=threads_ms,
             seconds=round(duration, 3),
             cpu=[round((b - a) * 100 / duration, 2) for a, b in zip(initial, used)],
             idle_cpu=[round((b - a) * 100 / idle_duration, 2) for a, b in zip(used, idle)],

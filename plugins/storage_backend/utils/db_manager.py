@@ -49,6 +49,9 @@ class DatabaseManager:
         return cls._instance
 
     def connect(self, db_path: str) -> bool:
+        from ..dependencies import require_local
+
+        require_local()
         try:
             self.close()
             abs_db_path = str(Path(db_path).resolve())

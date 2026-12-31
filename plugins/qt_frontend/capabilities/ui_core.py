@@ -718,6 +718,46 @@ def _input_read(host: Any):
     return read
 
 
+def _input_attach(host: Any):
+    """将本地文件加入绑定窗口的草稿，不发送、不切换窗口。"""
+
+    def attach(paths: list[str], *, expected_session_id: str | None = None) -> list[str]:
+        from pathlib import Path
+
+        from PyQt5.QtCore import QThread
+
+        area = getattr(host, "input_area", None)
+        handler = getattr(host, "_on_files_dropped", None)
+        current = getattr(host, "_attachments", None)
+        if area is None or not callable(handler) or not isinstance(current, list):
+            raise RuntimeError("输入框不支持添加附件")
+        if QThread.currentThread() != area.thread():
+            raise RuntimeError("添加草稿附件必须在 UI 线程执行")
+        if expected_session_id is not None and getattr(host, "_current_session_id", "") != expected_session_id:
+            raise RuntimeError("会话已切换，未添加附件")
+        if area.isReadOnly() or getattr(area, "_history_index", -1) >= 0 or getattr(host, "_restoring_input_draft", False):
+            raise RuntimeError("当前输入框不可编辑，未添加附件")
+        if not isinstance(paths, (list, tuple)):
+            raise TypeError("附件必须是本地文件路径列表")
+        seen = set(current)
+        fresh = []
+        for path in paths:
+            if not isinstance(path, str) or not Path(path).is_absolute() or not Path(path).is_file():
+                raise ValueError(f"附件不是有效的本地文件: {path!r}")
+            if path not in seen:
+                fresh.append(path)
+                seen.add(path)
+        if fresh:
+            cursor = area.textCursor()
+            if cursor.hasSelection():
+                cursor.setPosition(cursor.selectionEnd())
+                area.setTextCursor(cursor)
+            handler(fresh)
+        return fresh
+
+    return attach
+
+
 def _input_suggest(host: Any, ctx: Any):
     """为一次异步预测保留空输入框。返回只能展示建议的回调，失效后不可重用。
 
@@ -1749,6 +1789,7 @@ def register(registry) -> None:
     registry.register("input.read", _input_read, surface="ui", owner="qt_frontend")
     registry.register("input.suggest", _input_suggest, surface="ui", owner="qt_frontend")
     registry.register("input.write", _input_write, surface="ui", owner="qt_frontend")
+    registry.register("input.attach", _input_attach, surface="ui", owner="qt_frontend")
     registry.register("ui.notify", _ui_notify, surface="ui", owner="qt_frontend")
     registry.register("ui.widgets.edge_navigator", _ui_edge_navigator, surface="ui", owner="qt_frontend")
     registry.register("ui.diff.review", _ui_diff_review, surface="ui", owner="qt_frontend")

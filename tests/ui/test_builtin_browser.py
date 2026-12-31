@@ -68,7 +68,11 @@ def test_workbench_recent_page_and_nonadjacent_browser_opener(ui_app, qtbot, mon
     from ui_plugin_system_browser import browser_window, data
     from ui_plugin_system_browser.control_server import _run_js_sync
 
-    monkeypatch.setattr(data, "data_dir", lambda: tmp_path)
+    from importlib import import_module
+
+    service = import_module("plugins.system-browser.services")
+    monkeypatch.setattr(service.library, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(data, "library", service.execute)
     target = "https://example.org/docs?chapter=2#overview"
     data.record_history("https://docs.example.org/", "开发文档")
     data.record_history("https://news.example.org/", "本周更新")
@@ -237,7 +241,11 @@ def test_history_panel_delivers_results_and_query_errors(qtbot, monkeypatch, tmp
 
     monkeypatch.setattr(browser_window, "_CURRENT_CARD", None)
 
-    monkeypatch.setattr(data, "data_dir", lambda: tmp_path)
+    from importlib import import_module
+
+    service = import_module("plugins.system-browser.services")
+    monkeypatch.setattr(service.library, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(data, "library", service.execute)
     card = BrowserWindowCard()
     data.record_history("https://example.org/test-history", "历史面板回归")
     card.show()

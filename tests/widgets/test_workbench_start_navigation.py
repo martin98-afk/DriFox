@@ -101,7 +101,10 @@ def test_empty_search_recent_pages_and_plugins(start_page, qtbot, monkeypatch, t
 
     page, entries, js = start_page
     data = import_module("plugins.system-browser.ui.data")
-    monkeypatch.setattr(data, "data_dir", lambda: tmp_path)
+
+    service = import_module("plugins.system-browser.services")
+    monkeypatch.setattr(service.library, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(data, "library", service.execute)
     browser = SimpleNamespace(metadata={"recent_web_pages": data.load_recent_web_pages})
     monkeypatch.setattr(UIPluginRegistry, "get_floating_cards", lambda self: {"browser": browser})
     recent = ["workbench:1", "removed", "workbench:4", "workbench:0", "card:browser", "workbench:2"]

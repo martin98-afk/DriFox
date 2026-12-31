@@ -76,7 +76,6 @@
       "storage.image_utils",
       "storage.databases",
       "storage.history_manager",
-      "storage.repositories",
       "storage.session_auto_archive",
       "storage.session_files",
       "storage.project_transfer",
@@ -99,6 +98,9 @@
       "services"
     ],
     "registries": [
+      "services"
+    ],
+    "connection.py": [
       "services"
     ],
     "bindings.py": [

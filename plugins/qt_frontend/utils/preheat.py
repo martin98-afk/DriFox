@@ -5,8 +5,8 @@
 到数百 ms，此间首窗构造的重头 I/O 会集中爆发。本模块把其中**进程级、无 UI
 依赖**的两项提前到壳显示之后、首窗构造之前执行，缩短首窗构造阻塞：
 
-- SessionStore 单例（启动时由工作线程提前打开，完整性检查与回填另行执行）
-- `get_session_storage()`（StorageRegistry 活跃引擎激活）
+- 等待后端确认会话存储就绪
+- 会话查询服务绑定
 
 曾经的第三项 `tool_classifier.get_all_tools()`（插件 tools 全量注册）已移出：
 它会级联加载全部插件 tools/*.py（含 bs4 ~230ms，实测占 preheat 449~903ms
@@ -14,8 +14,7 @@
 （main_widget，排在 create_new_session 之后），ToolRegistry.on_change 事件
 自动补刷工具计数 UI。
 
-⚠️ 刻意**不含** HistoryManager：其 get_instance 无锁（非线程安全）且 __init__
-构造 QObject（必须主线程）——留原路径，见总纲 v2 批5 / T8 结论。
+此处只确认存储就绪，历史投影在窗口订阅时按需初始化。
 
 幂等：模块级 `_done` 标志，进程内只执行一次。
 """
@@ -175,16 +174,16 @@ def run_startup_steps(parent, steps: Generator[int | None, None, None], on_ready
 
 
 def _preheat_session_store():
-    from ..dependencies import storage_store
+    from ..dependencies import prepare_history
 
-    if not storage_store().is_initialized:
+    if not prepare_history():
         raise RuntimeError("会话数据库初始化失败")
 
 
 def _preheat_session_storage():
-    from ..dependencies import session_hooks
+    from ..dependencies import session_queries
 
-    session_hooks.get_session_storage()
+    session_queries()
 
 
 def preheat_process_level() -> None:
@@ -198,7 +197,7 @@ def preheat_process_level() -> None:
         _preheat_session_store()
         _preheat_session_storage()
         logger.info(
-            f"[Preheat] 进程级预热完成 {(time.perf_counter() - t0) * 1000:.0f}ms（SessionStore/StorageRegistry）"
+            f"[Preheat] 进程级预热完成 {(time.perf_counter() - t0) * 1000:.0f}ms（会话存储与查询）"
         )
     except Exception:  # noqa: BLE001
         # 预热失败不阻塞启动（首窗构造路径会自然重建这些单例）
@@ -206,7 +205,7 @@ def preheat_process_level() -> None:
 
 
 def open_session_store_async(parent, on_ready: Callable[[], None], on_error: Callable[[], None]) -> None:
-    """只在线程中打开 SQLite。插件注册和窗口构建留在 Qt 主线程。"""
+    """后台等待会话存储就绪，插件注册和窗口构建留在 Qt 主线程。"""
     run_startup_io(
         parent,
         _preheat_session_store,

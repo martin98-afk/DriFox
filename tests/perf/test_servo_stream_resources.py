@@ -6,7 +6,14 @@ from PyQt5.QtWidgets import QScrollArea
 import pytest
 
 from plugins.qt_frontend.widgets.servo_view import servo_host_path
-from tools.bench_servo_stream import measure
+from tools.bench_servo_stream import _thread_deltas, measure
+
+
+def test_thread_totals_match_only_persistent_workers():
+    start = {1: ("Script", 30), 2: ("Script", 100), 3: ("StyleThread", 0), 4: ("WRWorker", 400)}
+    end = {1: ("Script", 1_000_030), 2: ("Script", 300_100), 3: ("WRWorker", 10), 4: ("WRWorker", 50), 5: ("Script", 8)}
+    assert _thread_deltas(start, end) == {"Script": 1.3}
+    assert _thread_deltas({}, end) == {}
 
 
 @pytest.mark.perf

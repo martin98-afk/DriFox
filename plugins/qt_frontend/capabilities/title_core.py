@@ -72,8 +72,6 @@ def _session_title_commit(host: Any):
             logger.warning(f"[TitleCommit] 标题过长({len(clean)}字)，跳过更新")
             return False
 
-        session.set_topic_summary(clean)
-
         if not sid and target._current_session_id is None and session.messages:
             worktree_path = target._get_current_worktree_path()
             team_kwargs = {}
@@ -105,15 +103,9 @@ def _session_title_commit(host: Any):
         target_id = target_sid or str(target._current_session_id or "")
         if target_id:
             hm = getattr(target, "history_manager", None)
-            if hm is not None:
-                hm.update_session_title_by_id(target_id, clean)
-            # 落库：避免下次 DB 重载/重启后标题回退到占位值
-            store = getattr(target, "session_store", None)
-            if store is not None:
-                try:
-                    store.update_session_title(target_id, clean)
-                except Exception as e:  # noqa: BLE001 - 落库失败不阻断 UI 标题更新
-                    logger.warning(f"[TitleCommit] 标题落库失败: {e}")
+            if hm is not None and not hm.rename_session(target_id, clean, manual=False):
+                return False
+        session.set_topic_summary(clean)
 
         if is_current:
             display_title = getattr(target, "_get_session_display_title", None)

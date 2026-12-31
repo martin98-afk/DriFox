@@ -47,11 +47,15 @@ def register_system(services):
 
         from .. import connection
 
+        services.provide("bind_desktop", connection.bind_desktop)
         services.provide("gateway", connection.serve)
+        services.provide("prepare", connection.prepare)
+        services.provide("finish", connection.finish)
+        services.provide("require_local", connection.require_local)
         services.provide("image_utils", operation("storage.image_utils"))
-        services.provide("databases", connection.databases)
+        services.provide("legacy_tasks", connection.legacy_tasks)
+        services.provide("queries", lambda: connection.engine)
         services.provide("history_manager", operation("storage.history_manager"))
-        services.provide("repositories", connection.repositories)
         services.provide("session_auto_archive", operation("storage.session_auto_archive"))
         services.provide("session_files", operation("storage.session_files"))
         services.provide("project_transfer", operation("storage.project_transfer"))

@@ -18,8 +18,6 @@ from typing import Any, Dict, Optional
 
 from loguru import logger
 
-from ...dependencies import repositories
-
 
 class MemoryManagerCore:
     """项目工作目录管理器核心类（全局单例，跨窗口共享）"""
@@ -34,39 +32,20 @@ class MemoryManagerCore:
         return cls._instance
 
     def __init__(self):
-        self._session_store: Optional[Any] = None
-        self._db_manager = None
-
-        self._workdir_repo: Optional[repositories.ProjectWorkdirRepository] = None
-
+        self._workdir_repo = None
         self._init_storage()
 
     def _init_storage(self):
-        """初始化存储层（经 backend 门面获取活跃引擎，行为等价 SessionStore）"""
+        """工作目录的存储实现归引擎所有，调用方只使用项目操作。"""
+        from .backend import get_session_storage
+
         try:
-            # 函数体内延迟 import：避免与 backend 循环导入
-            from .backend import get_session_storage
-
-            engine = get_session_storage()
-            # hasattr 降级：引擎无 is_initialized / store（第三方实现）→ 视为未初始化
-            workdirs = getattr(engine, "project_workdir", None)
-            if workdirs is not None:
-                self._workdir_repo = workdirs
-                return
-            store = getattr(engine, "store", None)
-            if getattr(engine, "is_initialized", False) and store is not None:
-                self._session_store = engine
-                self._db_manager = store._db
-                logger.info("[MemoryManager] SQLite 存储已启用")
-
-                self._workdir_repo = repositories.ProjectWorkdirRepository(self._db_manager)
-                return
-            logger.warning("[MemoryManager] SQLite 初始化失败")
-        except Exception as e:
-            logger.warning(f"[MemoryManager] 初始化异常: {e}")
+            self._workdir_repo = getattr(get_session_storage(), "project_workdir", None)
+        except Exception as exc:
+            logger.warning(f"[MemoryManager] 工作目录服务不可用: {exc}")
 
     @property
-    def project_workdir(self) -> Optional[repositories.ProjectWorkdirRepository]:
+    def project_workdir(self) -> Optional[Any]:
         """获取项目工作目录仓储"""
         return self._workdir_repo
 

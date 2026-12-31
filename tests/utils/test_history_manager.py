@@ -1040,3 +1040,15 @@ def test_move_to_project_by_id_targets_session_not_shifted_index(monkeypatch, tm
     assert by_id["a"]["project"] == "默认项目"
     assert by_id["new"]["project"] == "默认项目"
     assert manager.move_to_project_by_id("不存在", "项目X") is False
+
+
+def test_pin_failure_does_not_publish_uncommitted_state(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    manager = _make_manager_with_records(monkeypatch, tmp_path, [_mk_record("a")])
+    manager._use_sqlite = True
+    manager._session_store = SimpleNamespace(update_session_pinned=lambda *_: False)
+    before = manager._cache_epoch
+    assert not manager.set_session_pinned("a", True)
+    assert not manager._history_by_id["a"].get("pinned")
+    assert manager._cache_epoch == before

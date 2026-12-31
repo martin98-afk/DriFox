@@ -28,6 +28,7 @@
             "session.library",
             "session.list",
             "session.new",
+            "session.persist",
             "session.read",
             "session.send",
             "session.state",
