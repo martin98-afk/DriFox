@@ -21,7 +21,7 @@ from drifox_zero.sdk import DEFAULT_DARK_THEME, DEFAULT_LIGHT_THEME
 from drifox_zero.sdk import theme_manager
 
 from . import controller
-from .approval import Approval
+from .approval import Approval, EnableSkip
 from .presets import MATERIAL_PROMPTS, REVIEW_PROMPT
 from .storage_scan import StorageScan
 
@@ -142,6 +142,8 @@ class Bridge(QObject):
                 result = True
             elif channel in ("team.state", "team.bootstrap"):
                 return self.pane.c.api.web_state(channel)
+            elif channel == "drifox.skipApproval":
+                result = self.pane.toggle_skip()
             elif channel == "drifox.storage":
                 result = self.storage(payload)
             elif channel == "drifox.attach":
@@ -168,6 +170,7 @@ class Pane(QWidget):
         self.compact = False
         self.view = None
         self.approval = None
+        self.skip_panel = None
         self._loading_hint = None
         self._presentation_ready = False
         self._loading_timer = QTimer(self)
@@ -315,6 +318,7 @@ class Pane(QWidget):
         hint.deleteLater()
 
     def hideEvent(self, a0):
+        self.close_skip()
         if not self.side:
             self.c.reading = False
         self.emit_web("visible", False)
@@ -345,6 +349,8 @@ class Pane(QWidget):
             self.emit_web("theme", appearance)
             if self.approval:
                 self.approval.recolor(appearance)
+            if self.skip_panel:
+                self.skip_panel.recolor(appearance)
 
     def sync(self):
         if self.isVisible() and not self.c.fault:
@@ -391,9 +397,31 @@ class Pane(QWidget):
                 self.view.setFocus()
             self.emit_web("action", payload)
 
+    def toggle_skip(self):
+        if self.side or not self.isVisible() or self.c.closed or self.c.fault:
+            return False
+        if self.c.skip_approval:
+            self.c.set_skip_approval(False)
+        elif self.skip_panel:
+            self.close_skip()
+        else:
+            self.skip_panel = EnableSkip(self)
+            self.position_approval()
+            self.skip_panel.show()
+            self.skip_panel.raise_()
+        return True
+
+    def close_skip(self):
+        if self.skip_panel:
+            self.skip_panel.hide()
+            self.skip_panel.deleteLater()
+            self.skip_panel = None
+
     def sync_approval(self):
         if self.side or self.view is None:
             return
+        if self.c.skip_approval:
+            self.close_skip()
         key = self.c.current["id"]
         pending = [r for r in self.c.pending.get(key, ()) if "card" not in r]
         if self.approval:
@@ -408,12 +436,17 @@ class Pane(QWidget):
             self.position_approval()
             self.approval.show()
             self.approval.raise_()
+            if self.skip_panel:
+                self.skip_panel.raise_()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.position_approval()
 
     def position_approval(self):
+        if self.skip_panel:
+            width = min(334, max(1, self.width() - 24))
+            self.skip_panel.setGeometry(self.width() - width - 12, 54, width, self.skip_panel.heightForWidth(width))
         if self.approval:
             width = min(620, self.width())
             height = self.approval.heightForWidth(width)

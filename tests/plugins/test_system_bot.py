@@ -2086,7 +2086,19 @@ def test_bot_interactive_routine_tools_and_exceptions(bot, qtbot, monkeypatch, t
     wait_web(qtbot, chat)
 
     def js(code):
-        return evaluate(qtbot, chat, "const mode=root.getElementById('dri-approval');" + code)
+        return evaluate(qtbot, chat, "const mode=root.getElementById('dri-skip-approval');" + code)
+
+    assert js("return mode.getAttribute('aria-checked')==='false' && !mode.closest('#send')")
+    js("mode.click();return true")
+    qtbot.waitUntil(lambda: chat.skip_panel is not None)
+    assert not c.skip_approval
+    chat.close_skip()
+    assert not c.skip_approval
+    js("mode.click();return true")
+    qtbot.waitUntil(lambda: chat.skip_panel is not None)
+    chat.skip_panel.enable.click()
+    qtbot.waitUntil(lambda: js("return mode.getAttribute('aria-checked')==='true'"))
+    assert bot.store.Store(c.store.home.parent).skip_approval()
 
     calls = [
         ("list", dict(path=".")),
@@ -2109,19 +2121,23 @@ def test_bot_interactive_routine_tools_and_exceptions(bot, qtbot, monkeypatch, t
         yield StreamEvent("tool_call_done", tool_call_id=str(len(outputs)), name=name, arguments=json.dumps(args))
 
     monkeypatch.setattr(bot.model, "stream", stream)
-    assert js("return !mode")
     js("""const input=root.getElementById('content');input.value='测试';
           input.dispatchEvent(new Event('input'));root.getElementById('submit').click();return true""")
     qtbot.waitUntil(lambda: chat.approval is not None)
-    assert len(outputs) == 3 and "hello" in outputs[2] and (work / "new.txt").read_text().strip() == "one"
-    for text in ("覆盖", "outside.txt", "rm new.txt"):
-        qtbot.waitUntil(lambda: chat.approval is not None)
-        assert text in chat.approval.detail.toPlainText()
-        chat.approval.deny.click()
+    assert len(outputs) == 5 and "hello" in outputs[2] and "untouched" in outputs[4]
+    assert "rm new.txt" in chat.approval.detail.toPlainText()
+    assert (work / "new.txt").read_text().strip() == "two"
+    js("mode.click();return true")
+    qtbot.waitUntil(lambda: not c.skip_approval)
+    chat.approval.deny.click()
+    qtbot.waitUntil(lambda: chat.approval is not None)
+    assert chat.approval.request["name"] == "list"
+    chat.approval.once.click()
     qtbot.waitUntil(lambda: not c.active)
     assert len(outputs) == len(calls)
-    assert outside.read_bytes() == b"untouched" and (work / "new.txt").read_text().strip() == "one"
-    assert "approvalMode" not in c.store.path.read_text()
+    assert outside.read_bytes() == b"untouched" and (work / "new.txt").read_text().strip() == "two"
+    assert not bot.store.Store(c.store.home.parent).skip_approval()
+    assert "skipApproval" not in c.store.path.read_text()
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
@@ -2150,6 +2166,11 @@ def test_bot_interactive_group_routine_tools(bot, qtbot, monkeypatch, tmp_path):
 
     monkeypatch.setattr(bot.model, "stream", stream)
     c.api.invoke("team.group.send", dict(roomId="g", content="@all 检查"))
+    qtbot.waitUntil(lambda: len(c.pending["g"]) == 4)
+    evaluate(qtbot, chat, "root.getElementById('dri-skip-approval').click();return true")
+    qtbot.waitUntil(lambda: chat.skip_panel is not None)
+    chat.skip_panel.enable.click()
+    assert c.skip_approval and not c.pending["g"]
     qtbot.waitUntil(lambda: not c.active)
     assert len(outputs) == 4 and all("team-ok" in text for text in outputs)
     # 非前台发送的调用不继承自动执行。

@@ -75,6 +75,7 @@ class Controller(QObject):
             self.fault = f"Bot 数据读取失败，原文件已保留。\n{exc}"
             return
         self.data = self.store.data
+        self.skip_approval = self.store.skip_approval()
         self.current = next(
             (t for t in self.store.targets if t["id"] == self.data.get("selected")), self.data["bots"][0]
         )
@@ -316,6 +317,23 @@ class Controller(QObject):
             if not reviewing:
                 self.aside_progress.emit(card)
 
+    def set_skip_approval(self, enabled):
+        if self.closed or self.fault or enabled == self.skip_approval:
+            return
+        self.store.set_skip_approval(enabled)
+        self.skip_approval = enabled
+        if enabled:
+            for pending in self.pending.values():
+                pending[:] = [req for req in pending if not self._skip_request(req)]
+        self.changed.emit()
+
+    def _skip_request(self, request):
+        if not self.skip_approval or not request.get("optional") or "card" in request:
+            return False
+        request["answer"] = "auto"
+        request["done"].set()
+        return True
+
     def add_request(self, key, request):
         name = request["name"]
         if name in ("ask_user", "ask_form"):
@@ -364,7 +382,7 @@ class Controller(QObject):
                         # 切换时可能还有其他成员的请求已入队、尚未显示。
                         args[0]["answer"] = False
                         args[0]["done"].set()
-                    else:
+                    elif not self._skip_request(args[0]):
                         self.add_request(key, args[0])
                         new_requests = True
                 else:

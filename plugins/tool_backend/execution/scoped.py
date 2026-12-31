@@ -65,35 +65,22 @@ def read_scope(name, args, folder, host):
         return None
 
 
-def _routine_file(name, args, folder, host, read_root):
-    """目录内的常规文件操作。范围不明或宿主要求确认时保留人工审批。"""
-    local_create = name == "create_file" and name not in host
-    if not read_root and not local_create and not (name in host and name in {"write", "edit", "multi_edit"}):
-        return False
-    if any(k in args for k in ("file_path", "files", "paths", "command")):
-        return False
-    try:
-        root = Path(folder).expanduser().resolve(strict=True)
-        if name in host and (base_settings().tool_toggles.value or {}).get(name, True) is False:
-            return False
-        if sandbox.sandbox_check_tool(name, args, workdir=root) != "allow":
-            return False
-        raw = args.get("path", "." if read_root else "")
-        if not isinstance(raw, str) or not raw:
-            return False
-        path = Path(os.path.expandvars(raw)).expanduser() if name in host else Path(raw)
-        target = (root / path).resolve()
-        if not target.is_relative_to(root):
-            return False
-        if sandbox.check_path(root, str(target), "read" if read_root else "write") != "allow":
-            return False
-        if read_root:
-            return True
-        if target == root or target.is_dir():
-            return False
-        return name in {"edit", "multi_edit"} or not target.exists()
-    except OSError, ValueError, TypeError, RuntimeError:
-        return False
+def _approval_policy(name, args, folder, host, terminal):
+    """免授权只省去 Bot 额外的确认，工具开关和宿主沙箱仍生效。"""
+    if terminal:
+        return terminal
+    if name in {"ask_user", "ask_form"}:
+        return "confirm"
+    root = Path(folder).expanduser().resolve(strict=True)
+    verdict = sandbox.sandbox_check_tool(name, args, workdir=root)
+    if verdict != "allow":
+        return verdict
+    if (base_settings().tool_toggles.value or {}).get(name, True) is False:
+        return "confirm" if permitted(name) else "deny"
+    if name not in host and name in {"list_files", "read_file", "create_file"}:
+        target = workspace_path(root, args["path"])
+        return sandbox.check_path(root, str(target), "write" if name == "create_file" else "read")
+    return "allow"
 
 
 def terminal_policy(args, cwd):
@@ -172,7 +159,7 @@ class Session:
         policy = terminal_policy(args, cwd)
         if policy == "deny":
             return ToolFailure("命令无效或已被安全策略拦截")
-        if policy == "allow" and (self.interactive or self.terminal_mode == "granted"):
+        if policy == "allow" and self.terminal_mode == "granted":
             return None
         decision = ask("bash", detail, terminal=policy)
         if decision == "terminal-off":
@@ -221,16 +208,22 @@ class Session:
                 return request(name, detail, terminal)
 
         def request(name, detail, terminal):
-            scope = read_scope(name, args, workspace, host)
-            if self.interactive:
-                if _routine_file(name, args, workspace, host, scope):
-                    return True
-                scope = None  # 超出常规范围时只允许单次确认。
+            policy = _approval_policy(name, args, workspace, host, terminal)
+            if policy == "deny":
+                raise ValueError("已被宿主安全策略拦截")
+            scope = read_scope(name, args, workspace, host) if policy == "allow" else None
             if scope is not None and scope == self._granted_root:
                 return True
             label = host[name][1].display_cn_name if name in host else name
-            decision = prompt(name, detail, scope, label, terminal)
+            optional = self.interactive and policy == "allow"
+            decision = prompt(name, detail, scope, label, terminal, optional)
             token.check_tool()
+            if optional and decision == "auto":
+                # 开关也能用于已经等待中的调用，唤醒后复核策略。
+                current = terminal_policy(args, Path(workspace).resolve()) if terminal else None
+                if _approval_policy(name, args, workspace, host, current) != "allow":
+                    raise ValueError("工具权限已变更，请重新申请")
+                return True
             if decision is False:
                 self._refused.add(signature)
             if scope is not None and decision == "read-task":

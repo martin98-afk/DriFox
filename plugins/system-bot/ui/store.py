@@ -239,6 +239,16 @@ class Store:
                             file.update(self.attach(src, file.get("name")))
             self.save()
 
+    def skip_approval(self):
+        # 仅信任这台设备的独立选择，团队备份、通用偏好和导入数据均不能开启。
+        try:
+            return json.loads((self.home / "approval.json").read_bytes()) == {"enabled": True}
+        except OSError, ValueError:
+            return False
+
+    def set_skip_approval(self, enabled):
+        write_json(self.home / "approval.json", {"enabled": enabled})
+
     @property
     def targets(self):
         return self.data["bots"] + self.data["rooms"]

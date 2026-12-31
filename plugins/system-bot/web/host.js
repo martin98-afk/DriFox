@@ -106,9 +106,21 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
   tools.id = "dri-tools";
   tools.textContent = "工具";
   tools.className = "bt-round";
-  if (!side) app.querySelector(".pi-header-actions")?.prepend(tools);
+  const skip = document.createElement("button");
+  skip.type = "button";
+  skip.id = "dri-skip-approval";
+  skip.textContent = "免授权";
+  skip.setAttribute("role", "switch");
+  skip.setAttribute("aria-label", "Bot 免授权");
+  skip.onclick = () => invoke("drifox.skipApproval", {}).catch(error => notice(error.message));
+  if (!side) app.querySelector(".pi-header-actions")?.prepend(skip, tools);
   window.driSelected = s => {
     if (!s) return;
+    const enabled = !!getState().skipApproval;
+    if (skip.getAttribute("aria-checked") !== String(enabled)) {
+      skip.setAttribute("aria-checked", String(enabled));
+      skip.title = enabled ? "已开启免授权，点击恢复逐次确认" : "开启免授权，适用于本机所有 Bot 私聊和群聊的手动任务";
+    }
     const review = !!getState().waiting?.includes(s.id);
     if (!side && app.hasAttribute("data-review") !== review) app.toggleAttribute("data-review",review);
     if (selected === s.id) return;
@@ -410,7 +422,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
       directory.title = workspace;
       directory.className = "dri-directory";
       const scope = document.createElement("p");
-      scope.textContent = "这里只选择该成员能使用的工具。手动发送消息后，常规操作直接执行，删除等操作会单独确认。";
+      scope.textContent = "这里只选择该成员能使用的工具。所有成员共用面板右上角的「免授权」开关。";
       dlg.querySelector("header").append(scope);
       const options = dlg.querySelector(".dri-options");
       function category(title) {

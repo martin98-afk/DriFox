@@ -51,7 +51,7 @@
   ${card("个人资料", row2("名称", input2("room-name", "群聊名称", 'maxlength="200" placeholder="使用成员名称"'), "留空时使用群成员的名字。") + row2("公告", area("room-notice", "群公告", 'maxlength="16000" placeholder="所有成员发言前都会阅读的共同指令…"'), "每位成员在群里发言前都会阅读。", true))}
   ${card("谁来回复", '<div class="bt-set-row bt-bs-row bt-bs-stack"><div class="pi-segment" role="group" aria-label="普通消息回复方式"><button type="button" data-reply="admin">管理员主导</button><button type="button" data-reply="everyone">所有执行成员</button></div><span id="room-reply-hint" class="bt-set-hint"></span><select id="room-reply" hidden><option value="admin">管理员主导</option><option value="everyone">所有执行成员</option></select></div>')}
   ${card("工作文件夹", folder("room", "群聊工作目录"))}
-  ${card("工具与权限", link2("room-tools", "成员工具", "每位成员使用自己的工具设置。常规操作直接执行，敏感操作单独确认。"))}
+  ${card("工具与权限", link2("room-tools", "成员工具", "每位成员使用自己的工具设置。面板右上角可统一开启免授权。"))}
   ${card("执行方式", row2("运行方式", '<select id="room-execution" class="bt-bs-input" aria-label="执行方式"><option value="parallel">并行 · 多 Bot 独立执行</option><option value="serial">串行 · 依次读取前面的结果</option></select>', "并行同时执行；串行等待前一位完成，再读取结果。", true))}
   ${card('成员 · <span id="room-member-count">0</span>', '<div id="room-members"></div><div id="room-add-picker" hidden></div><button type="button" id="room-add-member" class="bt-set-row bt-bs-row bt-gs-add">添加成员</button><div class="bt-set-row bt-gs-note"><span id="room-admin-hint" class="bt-set-hint"></span></div>')}
   ${card("侧栏", toggle("room-pinned", "置顶", "保持在其他会话上方。") + toggle("room-hidden", "从侧栏隐藏", "搜索仍然可以找到这个群聊。"), "room-sidebar-section")}
@@ -2561,7 +2561,7 @@
       permission.type = "button";
       permission.onclick = () => window.driTools(item.id);
       body.append(permission);
-      body.append(el("p", "输入 @成员名 指定回答者，或用 @all 邀请所有成员。常规操作直接执行，终端命令可能修改文件或联网。如需纯讨论，在「＋」中选择「仅对话」。", "pi-relay-help"));
+      body.append(el("p", "输入 @成员名 指定回答者，或用 @all 邀请所有成员。右上角的「免授权」对所有成员生效。终端命令可能修改文件或联网。如需纯讨论，在「＋」中选择「仅对话」。", "pi-relay-help"));
       const workspaceEntry = el("button", "打开工作台", "bt-more");
       workspaceEntry.type = "button";
       workspaceEntry.onclick = () => invoke("drifox.action",{button:"workspace"});

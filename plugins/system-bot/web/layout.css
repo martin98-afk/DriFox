@@ -192,6 +192,20 @@
 [data-dri=chat] .pi-header-actions{position:static;transform:none;flex:none;gap:7px}
 [data-dri=chat] .pi-header-actions #dri-tools{border-radius:9px;min-width:54px;font-size:12px;box-shadow:none;border:1px solid var(--bt-line-2)}
 [data-dri=chat] #dri-find span{display:none}
+[data-dri=chat] #dri-skip-approval{
+  display:flex;align-items:center;gap:6px;flex:none;height:30px;padding:0 5px;
+  font:inherit;font-size:12px;white-space:nowrap;cursor:pointer;background:none;
+  color:var(--bt-ink-2);border:0;border-radius:9px
+}
+[data-dri=chat] #dri-skip-approval:hover{background:var(--bt-hover)}
+[data-dri=chat] #dri-skip-approval::after{
+  content:"";width:26px;height:16px;border-radius:10px;
+  background:radial-gradient(circle at 8px 8px,#fff 5.5px,transparent 6.5px),color-mix(in srgb,var(--bt-ink) 26%,transparent)
+}
+[data-dri=chat] #dri-skip-approval[aria-checked=true]{color:var(--bt-ink)}
+[data-dri=chat] #dri-skip-approval[aria-checked=true]::after{
+  background:radial-gradient(circle at 18px 8px,#fff 5.5px,transparent 6.5px),var(--bt-accent)
+}
 .pi-bot-app[data-dri=chat] .conversation>.chat{
   padding:calc(14px + var(--pi-chat-find-height)) clamp(15px,4vw,36px) var(--draft-height,76px);
   scroll-padding-bottom:var(--draft-height,76px);

@@ -4,6 +4,58 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 
+class EnableSkip(QFrame):
+    """网页只能请求展示。开启免授权需要用户点击原生控件。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("botSkipApproval")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 12)
+        layout.setSpacing(9)
+        title = QLabel("开启 Bot 免授权？")
+        title.setObjectName("skipTitle")
+        layout.addWidget(title)
+        text = QLabel(
+            "本机所有私聊和群聊的手动任务将直接使用已启用的工具，包括正在等待的请求。"
+            "成员可以修改文件、执行命令、联网和调用 MCP。宿主安全规则仍生效。"
+        )
+        text.setWordWrap(True)
+        layout.addWidget(text)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(parent.close_skip)
+        actions.addWidget(cancel)
+        self.enable = QPushButton("开启免授权")
+        self.enable.setObjectName("enableSkip")
+        self.enable.clicked.connect(self.accept)
+        actions.addWidget(self.enable)
+        layout.addLayout(actions)
+        self.recolor(parent._appearance)
+
+    def recolor(self, appearance):
+        p = appearance[appearance["base"]]
+        self.setStyleSheet(f"""
+            QFrame#botSkipApproval {{background:{p["card"]}; border:1px solid {p["border"]}; border-radius:16px}}
+            QLabel {{color:{p["text"]}; font-size:13px; background:transparent}}
+            QLabel#skipTitle {{font-size:15px; font-weight:600}}
+            QPushButton {{background:transparent; color:{p["text"]}; padding:6px 12px; border:none; border-radius:13px}}
+            QPushButton:hover, QPushButton:focus {{background:{p["bg"]}}}
+            QPushButton#enableSkip {{background:{p["text"]}; color:{p["card"]}}}
+        """)
+
+    def accept(self):
+        pane = self.parentWidget()
+        if pane.skip_panel is not self or not self.isVisible():
+            return
+        pane.close_skip()
+        try:
+            pane.c.set_skip_approval(True)
+        except OSError:
+            pane.error("无法保存免授权设置，请检查 Bot 数据目录。")
+
+
 class Approval(QWidget):
     def __init__(self, parent, key, request, count):
         super().__init__(parent)

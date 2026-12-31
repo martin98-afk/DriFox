@@ -201,7 +201,7 @@ class Turn:
         code = getattr(exc, "status_code", "")
         return f"请求失败（{type(exc).__name__} {code}），请检查模型、网络及工具配置。"
 
-    def ask(self, bot, name, detail, scope=None, label=None, terminal=None):
+    def ask(self, bot, name, detail, scope=None, label=None, terminal=None, optional=False):
         done = Event()
         request = dict(
             id=uid(),
@@ -212,6 +212,7 @@ class Turn:
             done=done,
             readScope=scope,
             terminal=terminal,
+            optional=optional,
             label=label,
         )
         self.send("ask", request)

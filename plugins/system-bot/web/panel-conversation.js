@@ -2764,7 +2764,7 @@ const DriBotConversation = (() => {
         load(item);
       });
       const manage = button4("管理工具", "bt-more", () => window.driTools(item.id));
-      const note = el("div", "选择这位成员可使用的工具。手动发送消息后，常规操作直接执行，删除等操作会单独确认。", "bt-note");
+      const note = el("div", "选择这位成员可使用的工具。要减少确认，请在 Bot 面板右上角开启「免授权」。", "bt-note");
       body.append(section2("工具与权限", manage, note));
       if (item.instructions) body.append(section2("说明", aboutContent(item.instructions, { open: openAbout.has(item.id), onToggle: (value) => value ? openAbout.add(item.id) : openAbout.delete(item.id) })));
       else body.append(section2("说明", button4("在 Bot 设置里添加说明", "bt-more", () => openSettings(item))));

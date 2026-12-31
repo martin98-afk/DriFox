@@ -85,6 +85,7 @@ class Api(Services):
     def _project(self, view, *, borrowed):
         state = view["state"]
         state["selection"] = selection(self.c.current)
+        state["skipApproval"] = self.c.skip_approval
         for job in state["jobs"]:
             job["persisted"] = True
             job.setdefault("task", "")
@@ -264,7 +265,7 @@ class Api(Services):
             return dict(
                 botId=t["id"],
                 sessionId=None,
-                permissionMode="ask",
+                permissionMode="auto" if c.skip_approval else "ask",
                 permissionStatus="ready",
                 memoryCount=len(self.data["memories"].get("bot:" + t["id"], [])),
             )
