@@ -268,6 +268,31 @@ _TITLE_TRIGGER_HOOK_EVENTS = frozenset({"TeamMail", "SessionSend"})
 # 仍受 session.title.commit 的 50 字上限约束。
 _TITLE_FALLBACK_MAX_CHARS = 30
 
+
+def _title_placeholder_for_message(message: Dict[str, Any]) -> str:
+    """首条消息只有附件没有正文时的标题占位（图片 / 附件文件名）。
+
+    ⚠️ 纯图片/纯附件首条消息没有 text 块，旧守卫会直接放弃且永不重试，
+    标题永久停在「对话 MM-DD HH:MM」。返回空串表示确实无可用标题来源。
+    """
+    content = message.get("content")
+    if isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") in ("image", "image_url", "image_ref")
+        for block in content
+    ):
+        return "图片"
+    if message.get("_image_attachments"):
+        return "图片"
+    attachments = message.get("_input_attachments") or []
+    for path in attachments:
+        name = os.path.splitext(os.path.basename(str(path or "")))[0].strip()
+        if name:
+            return name[:20]
+    if attachments:
+        return "附件"
+    return ""
+
+
 def _short_reply_height(batch, area) -> int:
     """只为数段明确无需折行的纯文字预留高度。其余内容沿用保守估算。"""
     if len(batch) != 1 or not isinstance(batch[0], dict) or batch[0].get("role") != "assistant":
@@ -24004,6 +24029,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return
             if error is not None:
                 logger.warning(f"[Session] 提交失败 {_session_sid[:8]}: {error}")
+            # 标题生成触发只看「用户消息已成功写入会话」：不能挂在下方 token/card/
+            # _is_streaming 早返回之后——切会话、流收尾或另一轮抢先都会让这里提前
+            # return，标题请求被静默吞掉后因用户消息数已 >1 永不补发。
+            if sent:
+                self._publish_title_request(session, session_id=_session_sid)
             # 预处理期间被取消的请求可能尚未写入会话。只摘这种占位，保留已经落定的提问。
             if self._reply_token is not reply_token or self._current_assistant_card is not assistant_card:
                 if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
@@ -24055,10 +24085,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # （团队成员自动压缩后回复不可见 bug 修复核心点之一）
             self._send_epoch += 1
 
-            # 标题生成决策（该不该生成）由宿主统一判定后通知插件
-            if session is None:
-                session = self.session_manager.get_current_session()
-            self._publish_title_request()
             # 用户问题已写入 session，立即刷新徽章（无需等流式结束）
             self._update_history_questions_badge()
             if queued:
@@ -27597,11 +27623,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[Permission] AI 审核结果提示失败: {e}")
 
-    def _publish_title_request(self):
+    def _publish_title_request(self, session=None, *, session_id: str = ""):
         """判定该不该生成标题；短输入直接提交，其余发事件让插件生成。
 
-        宿主拥有全部守卫：user_edited_title / 已有真实标题 /
-        首条真实用户消息 / ≤10 字短输入。插件只负责生成文本。
+        宿主拥有全部守卫：user_edited_title / 已有真实标题 / 首条真实用户消息 /
+        ≤10 字短输入。插件只负责生成文本。
+
+        ⚠️ 判据是「标题仍为占位」而不是「用户消息恰好 1 条」：标题生成异步，
+        首轮触发可能因切会话/发送失败被错过，或首条消息没有正文（纯图片/附件）。
+        只要标题还是占位，后续发送继续尝试即可补上；在途去重由生成插件的
+        (window_id, session_id) inflight 负责，提交成功后 topic_summary 非占位即停。
 
         临时会话（is_temp）不例外：标题只刷 UI 不落库，由
         ``session.title.commit`` 的 is_temp 分支处理。
@@ -27609,8 +27640,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         from .dependencies import chat_session
         from .dependencies import event_bus
 
-        session = self.session_manager.get_current_session()
+        # 定向会话优先（异步提交回执期间用户可能已切会话/新建草稿页）
+        if session is None:
+            session = self.session_manager.get_current_session()
         if session is None or getattr(session, "user_edited_title", False):
+            return
+        sid = str(session_id or getattr(session, "session_id", "") or "")
+        if session_id and str(getattr(session, "session_id", "") or "") != sid:
             return
         # ⚠️ 不能用「topic_summary 非空」判已有标题：新建会话的 topic_summary
         # 初始化为 name 占位（"对话 MM-DD HH:MM"），非空判据会把每个新会话都
@@ -27622,9 +27658,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if m.get("role") == "user"
             and (not m.get("_hook_event") or m.get("_hook_event") in _TITLE_TRIGGER_HOOK_EVENTS)
         ]
-        # 只在首条真实用户消息触发：标题生成是异步的，完成前 topic_summary 仍为空，
-        # 少这个判据会让第二、三条消息重复发起生成。
-        if len(user_messages) != 1:
+        if not user_messages:
             return
         first_text = ""
         for m in user_messages:
@@ -27639,33 +27673,39 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 continue
             first_text = text
             break
-        if not first_text:
-            return
+        # 整段会话还没有任何正文（纯图片/纯附件）：用占位标题直接提交，
+        # 不浪费模型调用（生成插件拿到的 messages 也没有可读上下文）。
+        # 首条纯图片但后续有文字时，上面循环会取到最早的文字消息做来源。
+        attachment_only = not first_text
+        if attachment_only:
+            first_text = _title_placeholder_for_message(user_messages[0])
+            if not first_text:
+                return
         # 斜杠命令/技能前缀只是触发词，不是对话主题：生成失败时 fallback 原样
         # 进标题栏（实测出现标题 = "/plugin-creator"）。剥掉命令 token；纯命令
         # 无参数时退回命令名本身（去斜杠）。消息本体保持原样传给插件。
         title_source = first_text
-        if title_source.startswith("/"):
+        if not attachment_only and title_source.startswith("/"):
             parts = title_source[1:].split(maxsplit=1)
             title_source = (parts[1] if len(parts) > 1 else title_source[1:]).strip()
         if not title_source:
             return
         window_id = str(getattr(self, "_window_id", "") or "")
-        if len(title_source) <= 10:
+        if attachment_only or len(title_source) <= 10:
             from .dependencies import extensions_capabilities
 
             pool = extensions_capabilities.pool_for("qt_frontend", surface="ui", host=self)
             commit = pool.get("session.title.commit") if pool else None
             if callable(commit):
                 try:
-                    commit(window_id, title_source, session_id=str(getattr(session, "session_id", "") or ""))
+                    commit(window_id, title_source, session_id=sid)
                 except TypeError:  # 旧签名兼容
                     commit(window_id, title_source)
             return
         event_bus().publish(
             "title.request",
             window_id=window_id,
-            session_id=str(getattr(session, "session_id", "") or ""),
+            session_id=sid,
             messages=list(session.messages),
             fallback=title_source[:_TITLE_FALLBACK_MAX_CHARS],
         )

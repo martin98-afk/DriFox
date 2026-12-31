@@ -2,72 +2,80 @@
 """
 Gateway 本地微服务 - 会话处理器
 
-完全隔离的 API 调用，支持并发和持久化。
+本地 API 会话统一经会话服务的进程内通道（session.command / session.subscribe）
+驱动 ChatBackend：每会话 runner、事件流与持久化都由会话后端提供，
+本模块不再自建 SessionManager / ToolResources / ChatEngine。
 """
 
 import asyncio
+import os
 import threading
 import uuid
+from concurrent.futures import Future
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
 
 import orjson as json
 from loguru import logger
 
-from ..dependencies import chat_session
+from ..dependencies import (
+    chat_session,
+    dispatch,
+    sandbox,
+    sandbox_config,
+    session_command,
+    session_subscribe,
+)
+
+_MAIN_TIMEOUT = 30.0
 
 
-class StreamContext:
-    """流式请求上下文（线程安全）"""
+def _sse(payload: Dict[str, Any]) -> str:
+    """SSE 帧：orjson 返回 bytes，解码后再拼 data 行。"""
+    return f"data: {json.dumps(payload).decode('utf-8')}\n\n"
 
-    def __init__(self, stream_id: str):
+
+class _APIStream:
+    """一次 SSE 对话：会话服务事件 → asyncio 队列（可跨线程投递）。"""
+
+    def __init__(self, stream_id: str, session_id: str, loop: asyncio.AbstractEventLoop):
         self.stream_id = stream_id
-        self.engine = None
-        self.session_id = ""
-        self.context_id = ""
-        self.buffer: Dict[str, Any] = {
-            "content": "",
-            "started": False,
-            "finished": False,
-        }
-        self.sse_queue: asyncio.Queue = asyncio.Queue()
-        self._active = True
+        self.session_id = session_id
+        self.loop = loop
+        self.token = ""
+        self.queue: asyncio.Queue = asyncio.Queue()
         self._lock = threading.Lock()
-        self._event = threading.Event()
-        self._pending_event: Optional[Dict[str, Any]] = None
+        self._pieces: List[str] = []
+        self._closed = False
 
-    @property
-    def is_active(self) -> bool:
+    def content(self) -> str:
         with self._lock:
-            return self._active
-
-    def set_active(self, active: bool) -> None:
-        with self._lock:
-            self._active = active
-        if not active:
-            self._event.set()
-
-    def wait_for_event(self, timeout: float = 0.5) -> Optional[Dict[str, Any]]:
-        """等待事件发生（用于 API 模式，替代 Qt 信号）"""
-        self._event.wait(timeout=timeout)
-        self._event.clear()
-        with self._lock:
-            event = self._pending_event
-            self._pending_event = None
-            return event
-
-    def push_event(self, event_data: Dict[str, Any]) -> None:
-        """推送事件"""
-        with self._lock:
-            self._pending_event = event_data
-        self._event.set()
+            return "".join(self._pieces)
 
     def append_content(self, piece: str) -> None:
         with self._lock:
-            self.buffer["content"] += piece
+            self._pieces.append(piece)
 
-    def get_content(self) -> str:
+    def push(self, payload: Optional[Dict[str, Any]]) -> None:
         with self._lock:
-            return self.buffer.get("content", "")
+            if self._closed:
+                return
+        try:
+            self.loop.call_soon_threadsafe(self.queue.put_nowait, payload)
+        except RuntimeError:
+            pass
+
+    def finish(self) -> None:
+        """结束事件流：丢弃后续事件并投递哨兵。"""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            self.loop.call_soon_threadsafe(self.queue.put_nowait, None)
+        except RuntimeError:
+            pass
+
+    close = finish
 
 
 class APIHistoryManager:
@@ -279,20 +287,21 @@ class APIHistoryManager:
 
 
 class APISessionHandler:
-    """API 会话处理器 - 完全隔离的实现"""
+    """API 会话处理器：经会话服务驱动 ChatBackend（每条流一个独立嵌入式客户端）。"""
 
     def __init__(self, widget_provider: Callable[[], Optional[Any]]):
         # widget_provider: 无参可调，返回当前活跃 MainWidget 或 None。
         # 每次调用实时查活跃窗口，避免绑死单实例（多 tab 下后建窗口静默覆盖先建窗口）。
         self._widget_provider = widget_provider
         self._lock = threading.Lock()
-        self._api_callbacks: Dict[str, Callable] = {}
-        self._active_streams: Dict[str, StreamContext] = {}
-        from .isolated_context import IsolatedContextRegistry
-        self._context_registry = IsolatedContextRegistry.get_instance()
+        self._active_streams: Dict[str, _APIStream] = {}
+        self._session_streams: Dict[str, str] = {}
+        self._closed = False
         # APIHistoryManager 独立 SQLite，与 UI history_manager 解耦；首次访问时再包装。
         self._api_history_manager: Optional[APIHistoryManager] = None
         self._api_history_manager_widget_id: Optional[int] = None
+
+    # ========== 窗口 / 历史 ==========
 
     def _current_widget(self) -> Optional[Any]:
         """从 provider 取当前活跃 MainWidget；失败返回 None（窗口销毁/未激活）。"""
@@ -334,79 +343,97 @@ class APISessionHandler:
     def history_manager(self):
         return self._get_api_history_manager()
 
-    @property
-    def tool_resources(self):
-        raise RuntimeError(
-            "APISessionHandler.tool_resources 已废弃，请使用 IsolatedChatContext._tool_resources"
-        )
-
-    @property
-    def agent_manager(self):
-        w = self._current_widget()
-        if w is None:
-            return None
-        return getattr(w, "_agent_manager", None)
-
-    def _get_model_config(self) -> Dict[str, Any]:
-        w = self._current_widget()
-        if w is None:
-            return {}
-        return getattr(w, "_get_current_model_config", lambda: {})()
-
-    def _get_context_provider(self):
-        return None
-
-
-    def _create_isolated_chat_engine(self, worker_callbacks=None, api_mode=False, target_session=None, context_id=None):
-        from .isolated_context import IsolatedChatContext
-
+    def _workdir(self) -> str:
         widget = self._current_widget()
-        ctx_id = context_id or str(uuid.uuid4())
-        isolated_context = IsolatedChatContext(
-            context_id=ctx_id,
-            main_widget=widget,
-            target_session=target_session,
-            model_config=self._get_model_config(),
-        )
-        engine = isolated_context.create_chat_engine(
-            worker_callbacks=worker_callbacks,
-            api_mode=api_mode,
-        )
-        engine._isolated_context = isolated_context
-        self._context_registry._contexts[ctx_id] = isolated_context
-        return engine
-
-    def _persist_current_session_from_engine(self, engine) -> None:
+        resources = getattr(widget, "_tool_resources", None) if widget is not None else None
         try:
-            session = engine._session_manager.get_current_session()
-            if not session:
+            workdir = resources.get_workdir() if resources is not None else ""
+        except Exception:  # noqa: BLE001 - 工作目录读取失败按后端默认处理
+            workdir = ""
+        return str(workdir or "") or os.getcwd()
+
+    # ========== 会话服务通道（均需在主线程调用） ==========
+
+    @staticmethod
+    def _on_main(fn: Callable, *args, **kwargs):
+        """把会话服务调用送到主线程并等待结果（HTTP 线程不能直接触碰引擎）。"""
+        if dispatch.is_owner_thread():
+            return fn(*args, **kwargs)
+        future: Future = Future()
+
+        def run():
+            if not future.set_running_or_notify_cancel():
                 return
-            session_id = session.session_id
-            messages = []
-            for msg in session.messages:
-                if isinstance(msg, dict):
-                    messages.append(msg)
-                elif hasattr(msg, 'role'):
-                    messages.append({
-                        "role": getattr(msg, 'role', 'user'),
-                        "content": getattr(msg, 'content', ''),
-                        "timestamp": getattr(msg, 'timestamp', ''),
-                    })
-            if not messages:
-                return
-            if self.history_manager:
-                self.history_manager.save_session(
-                    messages=messages,
-                    title=session.topic_summary or session.name or "API 对话",
-                    session_id=session_id,
-                )
-            logger.debug(f"[GatewayLocal] 会话已持久化: {session_id}")
-        except Exception as e:
-            logger.warning(f"[GatewayLocal] 持久化会话失败: {e}")
+            try:
+                future.set_result(fn(*args, **kwargs))
+            except BaseException as exc:  # noqa: BLE001 - 原样回传给调用线程
+                future.set_exception(exc)
+
+        if not dispatch.post(run):
+            raise RuntimeError("主线程不可用")
+        return future.result(timeout=_MAIN_TIMEOUT)
+
+    def _attach(self) -> str:
+        """请求一个新的嵌入式会话客户端（ChatBackend 实例）。"""
+        token = session_command("", "attach")
+        try:
+            session_command(token, "initialize", workdir=self._workdir())
+            session_command(token, "ensure_deferred_components")
+        except BaseException:
+            try:
+                session_command(token, "detach")
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        return token
+
+    @staticmethod
+    def _detach(token: str) -> None:
+        try:
+            session_command(token, "detach")
+        except Exception as exc:  # noqa: BLE001 - 服务重置/卸载时连接可能已消失
+            logger.debug(f"[GatewayLocal] 会话客户端释放失败: {exc}")
+
+    # ========== 历史查询 / 会话管理 ==========
+
+    def _reload_history(self) -> None:
+        hm = self.history_manager
+        if hm is not None:
+            try:
+                hm._load_from_sqlite()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[GatewayLocal] API 历史刷新失败: {exc}")
+
+    def _session_record(self, session_id: str) -> Optional[Dict[str, Any]]:
+        hm = self.history_manager
+        if not hm:
+            return None
+        record = hm.get_session_by_session_id(session_id)
+        if record is None:
+            # 会话由 ChatBackend 直接落库时，内存轻量列表可能还没刷新。
+            self._reload_history()
+            record = hm.get_session_by_session_id(session_id)
+        return record
+
+    @staticmethod
+    def _build_chat_session(session_id: str, record: Dict[str, Any]):
+        data = dict(record)
+        title = record.get("title") or record.get("name") or "未命名"
+        data.update(
+            {
+                "session_id": session_id,
+                "name": title,
+                "topic_summary": record.get("topic_summary") or title,
+                "originating_project": record.get("originating_project") or record.get("project") or "",
+            }
+        )
+        return chat_session.ChatSession.from_dict(data)
 
     def list_sessions(self) -> List[Dict[str, Any]]:
         try:
             if self.history_manager:
+                # 会话由 ChatBackend 保存，内存列表可能滞后一轮，先刷新再列。
+                self._reload_history()
                 sessions = self.history_manager.get_history_list()
                 return [
                     {
@@ -436,7 +463,7 @@ class APISessionHandler:
     def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
         try:
             if self.history_manager:
-                session_data = self.history_manager.get_session_by_session_id(session_id)
+                session_data = self._session_record(session_id)
                 if session_data:
                     return session_data
             if self.history_manager:
@@ -477,6 +504,7 @@ class APISessionHandler:
 
     def delete_session(self, session_id: str) -> bool:
         try:
+            self._reload_history()
             if self.history_manager:
                 idx = self.history_manager.find_index_by_session_id(session_id)
                 if idx >= 0:
@@ -489,214 +517,252 @@ class APISessionHandler:
             logger.error(f"[GatewayLocal] delete_session 失败: {e}")
             return False
 
-    def switch_session(self, session_id: str) -> Optional[chat_session.ChatSession]:
-        try:
-            if self.history_manager:
-                session_data = self.history_manager.get_session_by_session_id(session_id)
-                if session_data:
-                    session = chat_session.ChatSession.from_dict({
-                        "session_id": session_data.get("session_id", session_id),
-                        "name": session_data.get("title", "未命名"),
-                        "messages": session_data.get("messages", []),
-                        "topic_summary": session_data.get("title", ""),
-                        "created_at": session_data.get("created_at"),
-                        "last_updated": session_data.get("last_updated"),
-                        "system_prompt": session_data.get("system_prompt", ""),
-                    })
-                    return session
-            logger.warning(f"[GatewayLocal] 会话不存在: {session_id}")
-            return None
-        except Exception as e:
-            logger.error(f"[GatewayLocal] switch_session 失败: {e}")
-            return None
+    # ========== 事件映射 ==========
 
+    def _attach_stream(self, stream: _APIStream, record: Dict[str, Any]) -> str:
+        """主线程：建客户端、订阅事件、绑定并载入目标会话。"""
+        token = self._attach()
+        stream.token = token
+
+        def on_event(session_id, event):
+            if str(session_id or "") == stream.session_id and isinstance(event, dict):
+                self._on_stream_event(stream, event)
+
+        session_subscribe(token, "notices", {"ui_session_event": on_event})
+        session_command(token, "set_current_session", self._build_chat_session(stream.session_id, record))
+        return token
+
+    def _send_stream_message(self, stream: _APIStream, message: str) -> None:
+        """主线程：向已绑定会话发送消息（权限交互保留在回调里自动裁决）。"""
+        accepted = session_command(
+            stream.token,
+            "send_message_to_engine",
+            message,
+            _target_session_id=stream.session_id,
+            _interactive_permissions=True,
+            _excluded_tools=("question",),
+        )
+        if not accepted:
+            raise RuntimeError("会话引擎未能接受本次消息")
+
+    def _open_stream(self, stream: _APIStream, record: Dict[str, Any], message: str) -> str:
+        token = self._on_main(self._attach_stream, stream, record)
+        try:
+            self._on_main(self._send_stream_message, stream, message)
+        except BaseException:
+            try:
+                self._on_main(self._detach, token)
+            except Exception:  # noqa: BLE001
+                pass
+            stream.token = ""
+            raise
+        return token
+
+    def _on_stream_event(self, stream: _APIStream, event: Dict[str, Any]) -> None:
+        """把会话服务事件映射回原有 SSE 事件名（保持本地 API 客户端兼容）。"""
+        kind = str(event.get("type") or "")
+        if kind == "stream_chunk":
+            piece = str(event.get("text") or "")
+            if piece:
+                stream.append_content(piece)
+                stream.push(
+                    {"stream_id": stream.stream_id, "event": "content", "data": {"piece": piece}}
+                )
+        elif kind == "reasoning":
+            piece = str(event.get("text") or "")
+            if piece:
+                stream.push(
+                    {"stream_id": stream.stream_id, "event": "reasoning", "data": {"piece": piece}}
+                )
+        elif kind == "tool_started":
+            stream.push(
+                {
+                    "stream_id": stream.stream_id,
+                    "event": "tool_call_started",
+                    "data": {
+                        "tool_call_id": str(event.get("call_id") or ""),
+                        "tool_name": str(event.get("name") or ""),
+                        "arguments": event.get("arguments") or {},
+                    },
+                }
+            )
+        elif kind == "tool_finished":
+            stream.push(
+                {
+                    "stream_id": stream.stream_id,
+                    "event": "tool_result",
+                    "data": {
+                        "tool_call_id": str(event.get("call_id") or ""),
+                        "tool_name": str(event.get("name") or ""),
+                        "result": event.get("result", ""),
+                    },
+                }
+            )
+        elif kind == "permission_requested":
+            self._handle_permission(stream, event)
+        elif kind == "question_requested":
+            stream.push(
+                {
+                    "stream_id": stream.stream_id,
+                    "event": "question",
+                    "data": {"question": str(event.get("question") or ""), "call_id": str(event.get("call_id") or "")},
+                }
+            )
+        elif kind == "error":
+            stream.push(
+                {
+                    "stream_id": stream.stream_id,
+                    "event": "error",
+                    "data": {"error": str(event.get("message") or "Unknown error")},
+                }
+            )
+            stream.finish()
+        elif kind == "run_finished":
+            stream.push(
+                {
+                    "stream_id": stream.stream_id,
+                    "event": "stream_finished",
+                    "data": {"content": stream.content(), "finished": True},
+                }
+            )
+            stream.finish()
+        elif kind == "run_stopped":
+            stream.finish()
+
+    def _handle_permission(self, stream: _APIStream, event: Dict[str, Any]) -> None:
+        """无人值守审批：gateway_auto_approve=True 自动放行，否则按沙箱结论决定。"""
+        call_id = str(event.get("call_id") or "")
+        if not call_id:
+            return
+        try:
+            cfg = sandbox_config()
+            auto_approve = not cfg.load_error and cfg.get("gateway_auto_approve") is True
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[GatewayLocal] 审批配置读取失败，已拒绝调用: {e}")
+            self._decide_permission(stream, call_id, "deny", "")
+            return
+        if auto_approve:
+            self._decide_permission(stream, call_id, "allow", "")
+            return
+        tool_name = str(event.get("name") or "")
+        arguments = event.get("arguments") or {}
+        try:
+            verdict = sandbox.sandbox_check_tool(tool_name, dict(arguments or {}))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[GatewayLocal] 沙箱判定失败，保守拒绝: {e}")
+            verdict = "confirm"
+        if verdict == "allow":
+            self._decide_permission(stream, call_id, "allow", "")
+        else:
+            logger.info(
+                f"[GatewayLocal] gateway_auto_approve=False 且沙箱判定为 {verdict}，"
+                f"拒绝工具 {tool_name}（id={call_id}）"
+            )
+            self._decide_permission(stream, call_id, "deny", "")
+
+    def _decide_permission(self, stream: _APIStream, call_id: str, decision: str, reason: str) -> None:
+        token = stream.token
+        if not token:
+            return
+
+        def apply() -> bool:
+            return bool(
+                session_command(
+                    token,
+                    "decide_tool_permission",
+                    call_id,
+                    decision,
+                    reason=reason,
+                    session_id=stream.session_id,
+                )
+            )
+
+        try:
+            if not self._on_main(apply):
+                logger.warning(f"[GatewayLocal] 权限决策未送达 {call_id}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[GatewayLocal] 权限决策投递失败 {call_id}: {exc}")
+
+    # ========== 对话流 ==========
 
     async def chat_stream(self, session_id: str, message: str, context_params=None) -> AsyncGenerator[str, None]:
-        stream_id = str(uuid.uuid4())
-        target_session = self.switch_session(session_id)
-        if not target_session:
-            yield f"data: {json.dumps({'error': f'会话 {session_id} 不存在'})}\n\n"
+        stream_id = uuid.uuid4().hex
+        loop = asyncio.get_running_loop()
+        record = self._session_record(session_id)
+        if not record:
+            yield _sse({"error": f"会话 {session_id} 不存在"})
             return
+        stream = _APIStream(stream_id, session_id, loop)
+        with self._lock:
+            if self._closed:
+                yield _sse({"error": "会话服务已关闭"})
+                return
+            if session_id in self._session_streams:
+                yield _sse({"error": f"会话 {session_id} 正在生成中"})
+                return
+            self._active_streams[stream_id] = stream
+            self._session_streams[session_id] = stream_id
 
-        ctx = StreamContext(stream_id)
-        ctx.session_id = session_id
-        self._active_streams[stream_id] = ctx
-
-        def make_callback(event_name: str):
-            def callback(*args, **kwargs):
-                self._handle_engine_event(stream_id, event_name, *args, **kwargs)
-            return callback
-
-        worker_callbacks = {
-            "user_added": make_callback("user_added"),
-            "content_received": make_callback("content"),
-            "reasoning_content_received": make_callback("reasoning"),
-            "tool_call_started": make_callback("tool_call_started"),
-            "tool_result_received": make_callback("tool_result"),
-            "error_occurred": make_callback("error"),
-            "finished_with_content": make_callback("stream_finished"),
-            "messages_updated": make_callback("messages_updated"),
-            "finished_with_messages": make_callback("messages_updated"),
-            "question_asked": make_callback("question"),
-            "permission_approval_requested": make_callback("permission"),
-        }
-
-        engine = self._create_isolated_chat_engine(
-            worker_callbacks=worker_callbacks,
-            api_mode=True,
-            target_session=target_session,
-            context_id=stream_id,
-        )
-        ctx.engine = engine
-        ctx.context_id = stream_id
-
+        token = ""
         try:
-            yield f"data: {json.dumps({'stream_id': stream_id, 'event': 'started'})}\n\n"
-
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(
-                None,
-                lambda: engine.send_message(message, context_params or {})
-            )
-
-            while ctx.is_active:
-                event = ctx.wait_for_event(timeout=0.5)
-                if event:
-                    yield f"data: {json.dumps(event)}\n\n"
-                    if event.get("event") == "stream_finished":
-                        break
-                    elif event.get("event") == "error":
-                        break
-                else:
-                    if engine and not engine._is_streaming:
-                        break
-
-            self._persist_current_session_from_engine(engine)
-            final_content = ctx.get_content()
-            yield f"data: {json.dumps({'event': 'complete', 'content': final_content, 'stream_id': stream_id})}\n\n"
-
+            token = await loop.run_in_executor(None, self._open_stream, stream, record, message)
+            yield _sse({"stream_id": stream_id, "event": "started"})
+            while True:
+                item = await stream.queue.get()
+                if item is None:
+                    break
+                yield _sse(item)
+            yield _sse({"event": "complete", "content": stream.content(), "stream_id": stream_id})
         except Exception as e:
             logger.exception(f"[GatewayLocal] chat_stream 错误: {e}")
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            yield _sse({"error": str(e)})
         finally:
-            if hasattr(ctx, 'context_id') and ctx.context_id:
-                self._context_registry.remove_context(ctx.context_id)
-            self._active_streams.pop(stream_id, None)
-            if ctx:
-                ctx.set_active(False)
-
-    def _handle_engine_event(self, stream_id: str, event_name: str, *args, **kwargs) -> None:
-        ctx = self._active_streams.get(stream_id)
-        if not ctx or (not ctx.is_active and event_name != "messages_updated"):
-            return
-
-        event_data = {"stream_id": stream_id, "event": event_name}
-
-        if event_name == "user_added":
-            self._persist_current_session_from_engine(ctx.engine)
-            return
-        if event_name in ("content", "reasoning") and args and args[0]:
-            from ..dependencies import storage
-
-            store = getattr(self.history_manager, "_session_store", None)
-            if isinstance(store, storage.SessionStreamCapability):
-                field = "content" if event_name == "content" else "reasoning_content"
-                if not store.append_stream_part(ctx.session_id, field, args[0], "", ""):
-                    logger.error(f"[GatewayLocal] 流式片段未提交 {ctx.session_id}")
-        if event_name == "content" and args:
-            piece = args[0] if args else ""
-            ctx.append_content(piece)
-            event_data["data"] = {"piece": piece}
-        elif event_name == "tool_call_started":
-            tool_call_id = args[0] if len(args) > 0 else ""
-            tool_name = args[1] if len(args) > 1 else ""
-            arguments = args[2] if len(args) > 2 else {}
-            event_data["data"] = {"tool_call_id": tool_call_id, "tool_name": tool_name, "arguments": arguments}
-        elif event_name == "tool_result":
-            tool_call_id = args[0] if len(args) > 0 else ""
-            tool_name = args[1] if len(args) > 1 else ""
-            result = args[2] if len(args) > 2 else ""
-            event_data["data"] = {"tool_call_id": tool_call_id, "tool_name": tool_name, "result": str(result)}
-        elif event_name == "stream_finished":
-            ctx.buffer["finished"] = True
-            final_content = ctx.get_content()
-            event_data["data"] = {"content": final_content, "finished": True}
-            ctx.set_active(False)
-        elif event_name == "error":
-            error_msg = args[0] if args else str(kwargs.get("error", "Unknown error"))
-            event_data["data"] = {"error": error_msg}
-            ctx.set_active(False)
-        elif event_name == "permission":
-            tool_call_id = args[0] if len(args) > 0 else ""
-            if ctx.engine:
-                # ── gateway 平台侧权限请求：是否自动放行（EU-G2）──
-                # `gateway_auto_approve` 此前是**死键**（定义了无人消费），
-                # 用户改了没效果。现接入：True（默认）= 保持原自动放行；
-                # False = 遵循沙箱判定，deny/confirm 一律拒绝。
-                # 理由：gateway 是无人值守场景（平台侧消息），等不到人工审批，
-                # 故不能像 UI 那样弹窗，只能"按沙箱结论决定放不放"。
+            with self._lock:
+                self._active_streams.pop(stream_id, None)
+                if self._session_streams.get(session_id) == stream_id:
+                    self._session_streams.pop(session_id, None)
+            stream.finish()
+            if token:
                 try:
-                    from ..dependencies import sandbox_config
-
-                    cfg = sandbox_config()
-                    _auto_approve = not cfg.load_error and cfg.get("gateway_auto_approve") is True
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(f"[GatewayLocal] 审批配置读取失败，已拒绝调用: {e}")
-                    ctx.engine.deny_tool_permission(tool_call_id)
-                    return
-
-                if _auto_approve:
-                    ctx.engine.approve_tool_permission(tool_call_id, True)
-                else:
-                    # 遵循沙箱判定：args 结构与 tool_result 同源
-                    # （(tool_call_id, tool_name, arguments)，已由 signature 核对确认）
-                    tool_name = args[1] if len(args) > 1 else ""
-                    arguments = args[2] if len(args) > 2 else {}
-                    verdict = "confirm"  # 取不到信息时保守化（deny 方向）
-                    try:
-                        from ..dependencies import sandbox
-
-                        verdict = sandbox.sandbox_check_tool(tool_name, dict(arguments or {}))
-                    except Exception as e:  # noqa: BLE001
-                        logger.warning(f"[GatewayLocal] 沙箱判定失败，保守拒绝: {e}")
-                    if verdict == "allow":
-                        ctx.engine.approve_tool_permission(tool_call_id, True)
-                    else:
-                        logger.info(
-                            f"[GatewayLocal] gateway_auto_approve=False 且沙箱判定为 {verdict}，"
-                            f"拒绝工具 {tool_name}（id={tool_call_id}）"
-                        )
-                        ctx.engine.deny_tool_permission(tool_call_id)
-            return
-        elif event_name == "messages_updated":
-            messages = args[0] if args else []
-            if ctx.engine:
-                session = ctx.engine._session_manager.get_current_session()
-                if session:
-                    session.set_messages(messages, preserve_compaction=True)
-                    self._persist_current_session_from_engine(ctx.engine)
-                    logger.debug(f"[GatewayLocal] 消息已更新到 session: {len(messages)} 条")
-            return
-
-        ctx.push_event(event_data)
+                    await loop.run_in_executor(None, self._on_main, self._detach, token)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"[GatewayLocal] 流客户端释放失败: {exc}")
 
     def stop_stream(self, stream_id: Optional[str] = None) -> bool:
-        target_id = stream_id
-        if not target_id:
-            target_id = next(
-                (sid for sid, ctx in self._active_streams.items() if ctx.is_active),
-                None
-            )
-        if not target_id or target_id not in self._active_streams:
+        with self._lock:
+            if stream_id:
+                stream = self._active_streams.get(stream_id)
+            else:
+                stream = next(reversed(self._active_streams.values()), None)
+        if stream is None or not stream.token:
             return False
+        token = stream.token
 
-        ctx = self._active_streams[target_id]
-        ctx.set_active(False)
-        if ctx.engine:
-            ctx.engine.stop()
-        if ctx.engine:
-            self._persist_current_session_from_engine(ctx.engine)
-        self._active_streams.pop(target_id, None)
-        logger.info(f"[GatewayLocal] 已停止流请求: {target_id}")
+        def cancel() -> bool:
+            try:
+                session_command(token, "cancel_streaming")
+                return True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[GatewayLocal] 停止流失败 {stream_id}: {exc}")
+                return False
+
+        try:
+            if not self._on_main(cancel):
+                return False
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[GatewayLocal] 停止流失败: {exc}")
+            return False
+        stream.finish()
+        logger.info(f"[GatewayLocal] 已停止流请求: {stream.stream_id}")
         return True
 
+    def close(self) -> None:
+        """释放处理器：停止仍在进行的流。"""
+        with self._lock:
+            self._closed = True
+            streams = list(self._active_streams.values())
+        for stream in streams:
+            try:
+                self.stop_stream(stream.stream_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[GatewayLocal] 关闭流失败: {exc}")

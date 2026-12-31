@@ -44,7 +44,7 @@ def _host(messages, *, user_edited=False, topic_summary="", is_temp=False, sessi
     )
 
 
-def _capture(monkeypatch, host, long_input=True):
+def _capture(monkeypatch, host, long_input=True, session=None):
     """跑 _publish_title_request，返回 (events, commits)。"""
     events = []
     commits = []
@@ -63,7 +63,7 @@ def _capture(monkeypatch, host, long_input=True):
     import plugins.extension_host.capabilities.resolve as resolve
 
     monkeypatch.setattr(resolve, "pool_for", fake_pool_for)
-    OpenAIChatToolWindow._publish_title_request(host)
+    OpenAIChatToolWindow._publish_title_request(host, session)
     return events, commits
 
 
@@ -132,12 +132,76 @@ def test_short_input_commits_directly_no_event(monkeypatch):
     assert commits == [("w-1", "你好")]
 
 
-def test_second_user_message_does_not_republish(monkeypatch):
-    """首问判据：标题生成异步，完成前 topic_summary 仍为空，不得重复发起。"""
+def test_placeholder_title_with_multiple_user_messages_still_publishes(monkeypatch):
+    """首轮触发被错过（多轮后标题仍是占位）→ 后续发送继续补触发，取首条真实用户问题。
+
+    回归：旧守卫「用户消息必须恰好 1 条」让首轮错过的会话永远无法再触发标题。
+    在途去重由生成插件的 (window_id, session_id) inflight 负责。
+    """
     events, _ = _capture(
-        monkeypatch, _host([_user("第一个问题内容较长"), _user("第二个问题内容较长")])
+        monkeypatch,
+        _host([_user("第一个问题内容确实比较长"), _user("第二个问题内容确实比较长")]),
     )
+    assert len(events) == 1
+    assert events[0][1]["fallback"] == "第一个问题内容确实比较长"
+
+
+def test_image_only_first_message_commits_placeholder(monkeypatch):
+    """整段会话只有图片消息、没有任何正文：用「图片」占位直接提交，不发起模型事件。"""
+    image_only = {
+        "role": "user",
+        "content": [{"type": "image_ref", "image_ref": {"file": "a.png"}}],
+        "_image_attachments": ["/tmp/a.png"],
+        "_raw_input_text": "",
+    }
+    events, commits = _capture(monkeypatch, _host([image_only, dict(image_only)]))
     assert events == []
+    assert commits == [("w-1", "图片")]
+
+
+def test_image_first_then_text_uses_first_text_message(monkeypatch):
+    """图片首条 + 后续文字追问：用最早的有正文用户消息做标题来源。"""
+    image_only = {
+        "role": "user",
+        "content": [{"type": "image_ref", "image_ref": {"file": "a.png"}}],
+        "_image_attachments": ["/tmp/a.png"],
+        "_raw_input_text": "",
+    }
+    events, _ = _capture(monkeypatch, _host([image_only, _user("帮我排查登录接口 500 报错")]))
+    assert len(events) == 1
+    assert events[0][1]["fallback"] == "帮我排查登录接口 500 报错"
+
+
+def test_attachment_only_first_message_uses_filename(monkeypatch):
+    msg = {"role": "user", "content": "", "_input_attachments": ["/tmp/需求文档.docx"]}
+    events, commits = _capture(monkeypatch, _host([msg]))
+    assert events == []
+    assert commits == [("w-1", "需求文档")]
+
+
+def test_directed_session_publishes_for_origin_session(monkeypatch):
+    """异步回执期间已切会话：定向到发起会话，不按当前会话判定。"""
+    origin = types.SimpleNamespace(
+        user_edited_title=False,
+        topic_summary="对话 12-31 09:26",
+        is_temp=False,
+        messages=[_user("帮我排查登录接口 500 报错")],
+        session_id="s-old",
+    )
+    current = types.SimpleNamespace(
+        user_edited_title=False,
+        topic_summary="对话 12-31 09:40",
+        is_temp=False,
+        messages=[_user("新会话的问题")],
+        session_id="s-new",
+    )
+    host = _host([], session_id="s-new")
+    host.session_manager = types.SimpleNamespace(get_current_session=lambda: current)
+    events, commits = _capture(monkeypatch, host, session=origin)
+    assert commits == []
+    assert len(events) == 1
+    assert events[0][1]["session_id"] == "s-old"
+    assert events[0][1]["fallback"] == "帮我排查登录接口 500 报错"
 
 
 @pytest.mark.parametrize(

@@ -22,6 +22,8 @@
     "service.model_service:provider_profiles",
     "service.model_service:provider_registry",
     "service.session_service:session_hooks",
+    "service.session_service:session_command",
+    "service.session_service:session_subscribe",
     "service.extension_host:host",
     "service.extension_host:host_service",
     "service.extension_host:plugin_config_store",

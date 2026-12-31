@@ -67,8 +67,16 @@ class LLMAPIService:
 
     @classmethod
     def set_session_handler(cls, handler):
-        """设置会话处理器"""
+        """设置会话处理器；替换时释放旧处理器的活跃会话流。"""
+        previous = cls._session_handler
         cls._session_handler = handler
+        if previous is not None and previous is not handler:
+            close = getattr(previous, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as exc:  # noqa: BLE001 - 旧处理器清理失败不拦新装配
+                    logger.debug(f"[GatewayLocal] 旧会话处理器关闭失败: {exc}")
 
     @classmethod
     def get_session_handler(cls):
@@ -223,10 +231,17 @@ class LLMAPIService:
         @self.app.get("/config")
         async def get_config():
             """获取当前 LLM 配置"""
-            handler = self.get_session_handler()
-            if handler and handler._main_widget:
+            widget = None
+            if handler is not None:
+                current = getattr(handler, "_current_widget", None)
+                if callable(current):
+                    try:
+                        widget = current()
+                    except Exception:  # noqa: BLE001
+                        widget = None
+            if widget is not None:
                 try:
-                    config = handler._main_widget._get_current_model_config()
+                    config = widget._get_current_model_config()
                     if config:
                         safe_config = {**config}
                         if safe_config.get("API_KEY"):

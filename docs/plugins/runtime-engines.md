@@ -396,19 +396,16 @@ def register(pool):
 ### 5.5 kwargs 契约
 
 `create_engine_for_slot("ui", ChatEngine, **kwargs)` 的 kwargs 与
-`ChatEngine.__init__` 完全一致。当前主程序两个调用点（`backend.py` /
-`isolated_context.py`）传入的字段：
+`ChatEngine.__init__` 完全一致。当前主程序唯一调用点（`backend.py`）传入的字段：
 
 | kwargs | 来源 | 说明 |
 |---|---|---|
-| `session_manager` | `ChatBackend` / `IsolatedContext` | 会话管理器（必填） |
+| `session_manager` | `ChatBackend` | 会话管理器（必填） |
 | `get_model_config` | 同上 | 模型配置回调 |
 | `tool_resources` | 同上 | 宿主绑定的会话工具资源，插件使用 `engine.stack` 时由工厂注入 |
 | `agent_manager` | 同上 | Agent 管理器 |
-| `get_chat_cards` | `ChatBackend` | 聊天卡片上下文；`IsolatedContext` 传 `None` |
-| `get_memory_context` | `IsolatedContext` | 记忆上下文；`ChatBackend` 不传 |
-| `worker_callbacks` | `IsolatedContext` | 流式回调；`ChatBackend` 走 `_flush_pending_engine_callbacks` |
-| `api_mode` | `IsolatedContext` | API 模式开关 |
+| `get_chat_cards` | `ChatBackend` | 聊天卡片上下文 |
+| `worker_callbacks` | `ChatBackend` | 走 `_flush_pending_engine_callbacks`（本地 API 已改经会话服务驱动 `ChatBackend`） |
 | `backend` | `ChatBackend` | 后端引用 |
 
 替换类的 `__init__` 必须接受这些 kwargs（多余的用 `**kwargs` 兜底或显式 `super().__init__(**kwargs)`）。
@@ -559,8 +556,7 @@ SQLite 引擎实现 `SessionStreamCapability.append_stream_part(session_id, fiel
 | `plugins/extension_host/loaders/runtime_component_loader.py` | `_make_engine_loader` + `ensure_engine_watcher`（五类运行时组件统一入口） |
 | `plugins/extension_host/builtin_reloaders.py` | `_reload_engines`（删除/更新路径） |
 | `plugins/session_backend/core/engines/ui/engine.py` | 内置 `ChatEngine`（替换类的基类） |
-| `plugins/session_backend/core/conversation/backend.py` | `ChatBackend._deferred_create_engines`（工厂化创建点之一） |
-| `plugins/integrations/local_service/isolated_context.py` | `IsolatedContext.create_chat_engine`（工厂化创建点之二） |
+| `plugins/session_backend/core/conversation/backend.py` | `ChatBackend._deferred_create_engines`（工厂化创建点） |
 | `plugins/foundation/utils/config.py` | 引擎槽位相关 `ConfigItem` 预留（当前无选择 UI，见 §7） |
 | `drifox-zero/drifox_zero/kernel.py` | `KNOWN_COMPONENTS` / `COMPONENT_ORDER` 含 `engines` 登记 |
 | `plugins/session_backend/contracts/engine_host.py` | `EngineHost` Protocol（`ctx["services"]` 19 键的语义锚点，含 `conversation_stack` / `get_provider_config`） |

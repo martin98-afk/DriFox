@@ -41,10 +41,10 @@ def test_gateway_reads_auto_approve_config():
 
 
 def test_gateway_has_approve_and_deny_branches():
-    """必须有 approve / deny 两条分支（True 放行、False 按沙箱判定）"""
+    """必须有 allow / deny 两条决策分支（True 放行、False 按沙箱判定）"""
     src = _src()
-    assert "ctx.engine.approve_tool_permission(tool_call_id, True)" in src
-    assert "ctx.engine.deny_tool_permission(tool_call_id)" in src
+    assert '_decide_permission(stream, call_id, "allow", "")' in src
+    assert '_decide_permission(stream, call_id, "deny", "")' in src
 
 
 def test_gateway_config_read_failure_denies():
@@ -60,11 +60,14 @@ def test_gateway_sandbox_verdict_defaults_conservative():
     assert "沙箱判定失败，保守拒绝" in src
 
 
-def test_gateway_uses_args_1_and_2():
-    """args[1]/args[2] 取值（与 tool_result 分支同结构）"""
+def test_gateway_reads_structured_permission_event():
+    """权限事件改从会话服务结构化 payload 取字段（call_id / name / arguments）"""
     src = _src()
-    assert "tool_name = args[1] if len(args) > 1 else" in src
-    assert "arguments = args[2] if len(args) > 2 else" in src
+    assert 'event.get("call_id")' in src
+    assert 'event.get("name")' in src
+    assert 'event.get("arguments")' in src
+    assert '"decide_tool_permission"' in src
+    assert "session_command(" in src
 
 
 # ── 逻辑级：配置键语义 ──

@@ -202,9 +202,14 @@ class _TitleController:
         try:
             # 定向到发起窗口 + 发起会话：无参会解析到全局活跃窗口，切会话后误杀/误写结果。
             current = self._pool["session.read"](window_id, session_id=session_id) or {}
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - 读取失败放弃本次提交
+            logger.warning(f"[system-title-generator] 提交前读取会话失败 sid={session_id[:8]}: {exc}")
             return
         if str(current.get("session_id") or "") != session_id:
+            logger.warning(
+                f"[system-title-generator] 丢弃过期标题：sid={session_id[:8]} "
+                f"当前={str(current.get('session_id') or '')[:8]}"
+            )
             return
         self._pool["session.title.commit"](window_id, title, session_id=session_id)
 

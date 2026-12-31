@@ -1,5 +1,4 @@
-"""命令卡片在混合置顶及跨类型重名时保留同样的候选和分区。"""
-
+"""分类补全、混合置顶和跨类型重名下的候选与分区。"""
 
 import pytest
 from PyQt5.QtCore import Qt
@@ -102,16 +101,21 @@ def test_narrow_category_then_tab_twice(composer, qtbot):
     assert edit.pop_card_selected_type("alpha") == "skill"
 
 
-def test_pick_category_by_mouse_and_undo(composer, qtbot):
+@pytest.mark.parametrize(
+    ("typed", "index", "prefix", "first"),
+    [("#", 3, "#ui", "open"), ("#sk", 0, "#skill", "tdd"), ("#技", 0, "#技能", "tdd")],
+)
+def test_pick_category_by_mouse_and_undo(composer, qtbot, typed, index, prefix, first):
     edit, card = composer
-    edit.insertPlainText("/#")
-    qtbot.waitUntil(lambda: card.filtered_count == 5)
-    qtbot.mouseClick(card._slot_widgets[3], Qt.LeftButton)
-    assert edit.toPlainText() == "/#ui "
-    assert card._filtered_items[0]["name"] == "open"
+    edit.insertPlainText("/" + typed)
+    qtbot.waitUntil(lambda: card._last_query == typed)
+    original = list(card._filtered_items)
+    qtbot.mouseClick(card._slot_widgets[index], Qt.LeftButton)
+    assert edit.toPlainText() == f"/{prefix} "
+    assert card._filtered_items[0]["name"] == first
     edit.undo()
-    assert edit.toPlainText() == "/#"
-    qtbot.waitUntil(lambda: card.filtered_count == 5)
+    assert edit.toPlainText() == "/" + typed
+    qtbot.waitUntil(lambda: card._filtered_items == original and card.is_card_visible)
 
 
 @pytest.mark.parametrize("prefix", ["#技能", "type:skill", "type:skill|type:agent", "#SKILL"])
