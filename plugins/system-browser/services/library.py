@@ -202,25 +202,25 @@ def remove_bookmark(url: str) -> bool:
         return False
 
 
-def record_history(url: str, title: str = "") -> None:
-    """记录访问历史（url 主键，visit_count 累加）"""
+def record_history(url: str, title: str = "") -> bool:
+    """记录访问历史（url 主键，visit_count 累加），返回实际提交结果。"""
     if not url or url in ("about:blank",):
-        return
+        return False
     _ensure_db()
     try:
-        conn = _get_conn()
-        conn.execute(
-            "INSERT INTO history(url, title, visited_at) VALUES(?, ?, datetime('now', 'localtime')) "
-            "ON CONFLICT(url) DO UPDATE SET "
-            "  title=CASE WHEN excluded.title!='' THEN excluded.title ELSE history.title END, "
-            "  visited_at=excluded.visited_at, "
-            "  visit_count=history.visit_count + 1",
-            (url, title),
-        )
-        conn.commit()
-        conn.close()
+        with closing(_get_conn()) as conn, conn:
+            conn.execute(
+                "INSERT INTO history(url, title, visited_at) VALUES(?, ?, datetime('now', 'localtime')) "
+                "ON CONFLICT(url) DO UPDATE SET "
+                "  title=CASE WHEN excluded.title!='' THEN excluded.title ELSE history.title END, "
+                "  visited_at=excluded.visited_at, "
+                "  visit_count=history.visit_count + 1",
+                (url, title),
+            )
+        return True
     except Exception as e:
         logger.error(f"[browser] 记录历史失败: {e}")
+        return False
 
 
 def upsert_download(
@@ -399,16 +399,13 @@ def search_history(keyword: str, limit: int = 100) -> List[dict]:
         return []
 
 
-def clear_history() -> int:
-    """清空历史，返回删除条数"""
+def clear_history() -> int | None:
+    """清空历史，返回已提交删除条数；None 表示没有确认完成。"""
     _ensure_db()
     try:
-        conn = _get_conn()
-        cur = conn.execute("DELETE FROM history")
-        conn.commit()
-        n = cur.rowcount
-        conn.close()
+        with closing(_get_conn()) as conn, conn:
+            n = conn.execute("DELETE FROM history").rowcount
         return n
     except Exception as e:
         logger.error(f"[browser] 清空历史失败: {e}")
-        return 0
+        return None

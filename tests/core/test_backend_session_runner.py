@@ -344,7 +344,8 @@ def test_runner_persist_falls_back_to_save_session(qapp):
     assert hm.saved and hm.saved[-1][1].get("session_id") == "sess-a"
 
 
-def test_runner_persistence_runs_off_ui_thread_and_coalesces_snapshots(qapp):
+@pytest.mark.parametrize("include_request_id", [False, True])
+def test_runner_persistence_runs_off_ui_thread_and_coalesces_snapshots(qapp, include_request_id):
     backend, svc, sa, sb, engines = _make_backend()
 
     class _BlockingHistory(_FakeHistory):
@@ -367,8 +368,14 @@ def test_runner_persistence_runs_off_ui_thread_and_coalesces_snapshots(qapp):
     setattr(backend, "_history_manager", hm)
     backend.send_to_session("sess-a", "hi", session=sa)
     engine = engines["sess-a"]
-    terminal_events: list[tuple[str, str]] = []
-    backend.set_session_terminal_hook(lambda sid, event: terminal_events.append((sid, event)))
+    rid = svc.snapshot("sess-a")["request_id"]
+    assert rid
+    terminal_events = []
+    if include_request_id:
+        backend.set_session_terminal_hook(lambda sid, event, request: terminal_events.append((sid, event, request)),
+                                          include_request_id=True)
+    else:
+        backend.set_session_terminal_hook(lambda sid, event: terminal_events.append((sid, event)))
 
     ui_thread_id = threading.get_ident()
     started = time.monotonic()
@@ -382,7 +389,8 @@ def test_runner_persistence_runs_off_ui_thread_and_coalesces_snapshots(qapp):
     assert terminal_events == [], "terminal callback must wait for the final snapshot to persist"
 
     hm.release_first_write.set()
-    assert _wait_until(lambda: terminal_events == [("sess-a", "stream_finished")])
+    expected = ("sess-a", "stream_finished", rid) if include_request_id else ("sess-a", "stream_finished")
+    assert _wait_until(lambda: terminal_events == [expected])
     assert [thread_id for thread_id in hm.write_threads if thread_id == ui_thread_id] == []
     assert len(hm.updated) == 2, "queued intermediate snapshots should collapse to the newest session state"
     assert hm.updated[-1][1][-1]["content"] == "latest"

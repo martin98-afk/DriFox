@@ -4,6 +4,7 @@ from importlib import import_module
 from pathlib import Path
 
 import pytest
+from PyQt5.QtCore import QPoint
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QLineEdit
 from plugins.qt_frontend.qt import isDarkTheme
@@ -19,8 +20,21 @@ from tools.ui_driver import place_offscreen
 pytestmark = pytest.mark.ui
 
 
-def test_startup_preferences_refresh_existing_window_without_settings(ui_app, qtbot, tmp_path, monkeypatch):
-    """启动同步返回时还没打开设置，已有窗口也必须从深色切到浅色。"""
+@pytest.mark.parametrize(
+    "backdrop,remote_mode,local_probe,start_light,expected_light",
+    [
+        pytest.param(False, "light", False, False, True, id="plain"),
+        pytest.param(True, "light", False, False, True, id="static-backdrop"),
+        pytest.param(False, "auto", False, True, False, id="auto-local-dark"),
+        pytest.param(True, "auto", None, False, False, id="auto-probe-unavailable"),
+    ],
+)
+def test_startup_preferences_refresh_existing_window_without_settings(
+    ui_app, qtbot, tmp_path, monkeypatch, backdrop, remote_mode, local_probe, start_light, expected_light
+):
+    """启动同步时按本机模式和主题背景刷已有窗口，并落盘最终深浅。"""
+    import json
+
     from plugins.integrations.sync.config_sync import ConfigSyncService
     from plugins.integrations.sync.provider_vault import ProviderVault
     from plugins.integrations.sync.repository import preferences
@@ -31,30 +45,85 @@ def test_startup_preferences_refresh_existing_window_without_settings(ui_app, qt
     svc = ConfigSyncService.get_instance()
     monkeypatch.setattr(svc, "_drive", object())
     monkeypatch.setattr(svc, "_sync_base_dir", tmp_path)
+    monkeypatch.setattr(svc, "_initial_sync_completed", False)
     monkeypatch.setattr(cfg, "file", tmp_path / "app.config")
     monkeypatch.setattr(svc, "_config_path", cfg.file)
     original_mode, original_style = theme_mode.current_mode(), cfg.ui_theme_style.value
-    sidebar = ui_app["tm"]._tab_panel._list_widget
+    tm = ui_app["tm"]
+    panel = tm._tab_panel
+    backgrounds = theme_manager.get_theme_backgrounds
+    system_probe = theme_mode.system_theme.system_prefers_light
+    backdrop_colors = {False: "#36274c", True: "#d4e7f8"}
+
+    def fixture_backgrounds(theme_id):
+        result = backgrounds(theme_id)
+        result.update(window=None, sidebar=None)
+        if backdrop:
+            result["sidebar"] = {"enabled": True, "color": backdrop_colors[theme_manager.is_light_theme(theme_id)]}
+        return result
+
+    monkeypatch.setattr(theme_manager, "get_theme_backgrounds", fixture_backgrounds)
+    monkeypatch.setattr(theme_mode.system_theme, "system_prefers_light", lambda: local_probe)
+
+    def assert_sidebar(light):
+        assert panel._region_backdrop_visible() == backdrop
+        surface = opaque_surface_color(Colors.CARD_BG.format(alpha=255), 150, Colors.CONTENT_BG)
+        for widget in (panel._list_widget, panel._tree_widget):
+            assert widget.autoFillBackground() != backdrop
+            expected_palette = QColor(0, 0, 0, 0) if backdrop else surface
+            assert widget.palette().color(widget.backgroundRole()) == expected_palette
+
+        # 透明子控件的 palette 在深浅主题下可完全相同。抓整窗的合成结果，
+        # 等旧主题淡出快照撤下，避免把动画中的中间帧判作旧背景。
+        qtbot.waitUntil(lambda: getattr(chat, "_theme_fade_overlay", None) is None)
+        viewport = panel._scroll_area.viewport()
+        assert viewport.isVisible() and viewport.width() > 30 and viewport.height() > 30
+        pixmap = tm.grab()
+        image = pixmap.toImage()
+        dpr = pixmap.devicePixelRatio()
+        expected = QColor(backdrop_colors[light]) if backdrop else surface
+        # 空列表视口下方，避开边框、文字、图标和滚动条。
+        for dx in (12, viewport.width() // 2, viewport.width() - 14):
+            point = viewport.mapTo(tm, QPoint(dx, viewport.height() - 12))
+            actual = image.pixelColor(round(point.x() * dpr), round(point.y() * dpr))
+            assert actual == expected, (backdrop, light, actual.getRgb(), expected.getRgb())
+
     try:
-        theme_mode.set_mode("dark", save=False)
+        # 确保测试开始时已刷新过替换后的背景，不依赖共享窗口初始主题。
+        theme_mode.set_mode("dark" if start_light else "light", save=False)
+        qtbot.waitUntil(lambda: type(chat)._theme_batch_timer is None)
+        theme_mode.set_mode("light" if start_light else "dark", save=False)
         qtbot.waitUntil(lambda: type(chat)._theme_batch_timer is None)
         assert chat._settings_popup is None
-        assert isDarkTheme() and not theme_manager.is_light_theme()
-        dark = sidebar.palette().color(sidebar.backgroundRole())
+        assert isDarkTheme() != start_light
+        assert theme_manager.is_light_theme() == start_light
+        assert_sidebar(start_light)
         epoch = ThemeRefreshCoordinator.get_appearance_epoch()
         local = preferences(cfg.toDict())
         result = preferences(cfg.toDict())
-        result["UI"].update(ThemeMode="light", LightMode=True, ThemeStyle="lumia")
+        result["UI"].update(ThemeMode=remote_mode, LightMode=True, ThemeStyle="lumia")
         result["QFluentWidgets"]["ThemeMode"] = "Light"
         svc._preferencesReady.emit(svc._generation, (local, ProviderVault(cfg)), result, "")
         qtbot.waitUntil(lambda: type(chat)._theme_batch_timer is None)
-        assert svc._initial_sync_completed and cfg.ui_theme_style.value == "lumia"
-        assert not isDarkTheme()
+        assert svc._initial_sync_completed
+        if expected_light:
+            assert cfg.ui_theme_style.value == "lumia"
+        assert theme_mode.current_mode() == remote_mode
+        assert bool(cfg.ui_light_mode.value) == expected_light
+        assert isDarkTheme() != expected_light
+        assert theme_manager.is_light_theme() == expected_light
         assert ThemeRefreshCoordinator.get_appearance_epoch() == epoch + 1
         assert Colors.TEXT_PRIMARY == theme_manager.get_current_colors()["text_primary"]
-        assert sidebar.palette().color(sidebar.backgroundRole()) != dark
+        assert_sidebar(expected_light)
+        saved = json.loads(cfg.file.read_text(encoding="utf-8"))
+        assert saved["UI"]["ThemeMode"] == remote_mode
+        assert saved["UI"]["LightMode"] == expected_light
+        assert saved["UI"]["ThemeStyle"] == cfg.ui_theme_style.value
+        assert saved["QFluentWidgets"]["ThemeMode"] == ("Light" if expected_light else "Dark")
         assert chat._settings_popup is None
     finally:
+        monkeypatch.setattr(theme_manager, "get_theme_backgrounds", backgrounds)
+        monkeypatch.setattr(theme_mode.system_theme, "system_prefers_light", system_probe)
         cfg.set(cfg.ui_theme_style, original_style, save=False)
         theme_mode.set_mode(original_mode, save=False)
         qtbot.waitUntil(lambda: type(chat)._theme_batch_timer is None)

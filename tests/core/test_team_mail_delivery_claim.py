@@ -166,6 +166,71 @@ def test_finish_does_not_finalize_next_queued_mail_in_the_previous_turn(members,
 
 
 @pytest.mark.parametrize("mid", ["window", "background"])
+def test_previous_terminal_preserves_accepted_mail_followup_until_its_own_completion(members, qapp, mid):
+    from plugins.session_backend.core.conversation.service import ConversationService
+    from plugins.session_events import events as ev
+
+    started = []
+    svc = ConversationService()
+    svc.attach_runner(mid, SimpleNamespace(start=lambda req: started.append(req) or True))
+    first = svc.send(mid, "此前独立的用户请求")
+    token = send(members, mid, "待处理任务")
+    (mail,) = members.get_pending_tasks(mid)
+    assert members.mark_mail_running(token, mid)
+    svc.send(mid, "队列任务", request_id="queued-mail", followup=True, _team_mail={"id": token}, _hook_event="TeamMail")
+
+    ui = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    ui._current_session_id = "window"
+    ui._team_processing_sessions = {mid}
+    ctx = {"mail": mail}
+    ui._team_mail_ctx = {mid: ctx}
+    ui._pending_message_queue = [{
+        "id": "queued-mail", "session_id": mid, "state": "queued", "input_meta": {"_team_mail": {"id": token}},
+    }]
+    ui._is_streaming = False
+    ui._get_team_manager = lambda: members
+    session = SimpleNamespace(messages=[])
+    ui.backend = SimpleNamespace(get_current_session=lambda _mid: session, session_snapshot=svc.snapshot)
+
+    def restart(task, member):
+        # 旧行为会将已受理的邮件错误退回 pending，随即被再次领取并生成第二条续发。
+        assert members.mark_mail_running(task["id"], member)
+        svc.send(member, "重复的队列任务", followup=True, _team_mail={"id": task["id"]}, _hook_event="TeamMail")
+
+    ui._process_team_task = restart
+    ui._on_task_stream_finished(mid)
+    ui._finalize_injected_team_mails(mid)
+    assert [m["id"] for m in members.get_running_tasks(mid)] == [token]
+    assert not members.get_pending_tasks(mid)
+    assert svc.snapshot(mid)["pending_turn_ids"] == ["queued-mail"]
+    assert ui._team_mail_ctx[mid] is ctx and mid in ui._team_processing_sessions
+
+    # 后端真实续发。即便后台开始事件没到达窗口、旧本地队列卡尚未刷新，
+    # 已出队邮件的自身终态也必须按真实响应结算，不得继续被当成等待续发。
+    svc.publish(mid, ev.RUN_FINISHED, {"request_id": first, "ok": True})
+    assert [req.request_id for req in started] == [first, "queued-mail"]
+    # 上一轮后台落盘完成的通知可能在新邮件已经出队后才到达前端。
+    # 即使旧队列卡已消失，不能将这封新邮件误结算或重入队。
+    ui._pending_message_queue.clear()
+    ui._on_team_session_terminal(mid, "stream_finished", first)
+    assert [m["id"] for m in members.get_running_tasks(mid)] == [token]
+    assert not members.get_pending_tasks(mid)
+    assert not svc.snapshot(mid)["pending_turn_ids"]
+    assert ui._team_mail_ctx[mid] is ctx
+    session.messages = [
+        {"role": "user", "content": "队列任务", "_hook_event": "TeamMail", "_team_mail": mail},
+        {"role": "assistant", "content": "任务完成"},
+    ]
+    assert ui._mail_was_responded(session, mail)
+    ui._on_team_session_terminal(mid, "stream_finished", "queued-mail")
+    assert not members.get_running_tasks(mid) and not members.get_pending_tasks(mid)
+    assert members.get_mailbox_mails(mid)[0]["status"] == "done"
+    assert mid not in ui._team_mail_ctx and mid not in ui._team_processing_sessions
+    svc.publish(mid, ev.RUN_FINISHED, {"request_id": "queued-mail", "ok": True})
+    assert [req.request_id for req in started] == [first, "queued-mail"]
+
+
+@pytest.mark.parametrize("mid", ["window", "background"])
 def test_failed_model_pauses_unanswered_mail_and_releases_member(members, qapp, mid):
     ui = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
     ui._current_session_id = "window"

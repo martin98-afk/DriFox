@@ -201,8 +201,8 @@ GROUPS: list[tuple[str, str, list[str]]] = [
     ),
     (
         "团队与命令注册",
-        "读团队状态、注册 function 类型斜杠命令的实现。",
-        ["TeamManager", "TemplateManager", "FunctionCommandHandlers"],
+        "团队状态由执行进程持有，插件应声明 `team.read` / `team.send` / `team.manage` 能力，不能导入旧的 TeamManager 类。注册 function 类型斜杠命令的实现。",
+        ["TemplateManager", "FunctionCommandHandlers"],
     ),
     (
         "线程与宿主控制",

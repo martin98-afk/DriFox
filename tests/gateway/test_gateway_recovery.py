@@ -9,11 +9,11 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from drifox_zero.sdk import MessageEvent, SendResult
-from im_services.core.commands import _delivery_status
+from im_services.core.commands import _delivery_status, resolve
 from im_services.core.delivery import deliver
 from im_services.core.group_history import GroupHistoryStore
 from im_services.core.manager import PlatformManager
-from im_services.core.message_handler import MessageHandler
+from im_services.core.message_handler import MessageHandler, active_source
 from im_services.core.session_manager import GatewaySessionManager
 from im_services.gateway import GatewayService
 
@@ -202,7 +202,7 @@ def test_recovery_initial_binding_and_clear(tmp_path):
         queue = manager.recover("demo", "bot1")
         _, route, first = next(queue)
         assert first.dispatch(route)
-        manager.bind(route, "host", "project")
+        manager.bind(route, "host", "project", receipt=first)
         first.begin("host")
         event, route, second = next(queue)
         assert event.message_id == "1" and second.expected_sid == "host"
@@ -275,3 +275,266 @@ async def test_disconnect_before_replay_leaves_event_for_reconnect(tmp_path):
         await manager._recover("demo", adapter)
         process.assert_awaited_once()
         assert not sessions.receipts.backlog
+
+@pytest.mark.parametrize("begin", [False, True])
+def test_live_first_binding_is_atomic_with_pending_inbox(tmp_path, begin):
+    with closing(GatewaySessionManager(tmp_path)) as manager:
+        route, first = manager.accept(incoming(mid="first"))
+        _, second = manager.accept(incoming(mid="second"))
+        # 实时消息仍可作为当前提问的答案。
+        assert first.expected_sid is None and second.expected_sid is None
+        assert first.dispatch(route)
+        pool = {"session.background": lambda *a, **k: {"info": lambda: {"session_id": "host"}}}
+        api, reply = resolve(pool, manager, route, "normal", receipt=first)
+        assert api and reply is None and route.metadata["chat_session_id"] == "host"
+        if begin:
+            first.begin("host")
+        # 故障可发生在 bind 返回后、begin 之前或之后。
+    with closing(GatewaySessionManager(tmp_path)) as manager:
+        ((event, route, recovered),) = manager.recover("demo", "bot1")
+        assert event.message_id == "second" and recovered.key == second.key
+        assert recovered.expected_sid == "host" and recovered.dispatch(route)
+        assert manager.accept(incoming(mid="second"))[0] is None
+        assert not list(manager.recover("demo", "bot1"))
+
+
+def test_first_binding_does_not_adopt_an_explicit_session_switch(tmp_path):
+    with closing(GatewaySessionManager(tmp_path)) as manager:
+        route, first = manager.accept(incoming(mid="first"))
+        manager.accept(incoming(mid="second"))
+        assert first.dispatch(route)
+        # 手动创建会话是选择变化，不能把早于选择的收件挪到新会话。
+        manager.bind(route, "explicit", "project")
+        first.begin("explicit")
+    with closing(GatewaySessionManager(tmp_path)) as manager:
+        assert not list(manager.recover("demo", "bot1"))
+        assert not list((tmp_path / "inbox").iterdir())
+
+
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("before_start", [False, True])
+async def test_stream_rechecks_connection_before_every_direct_send(tmp_path, replace, before_start):
+    with closing(GatewaySessionManager(tmp_path)) as sessions:
+        route, receipt = sessions.accept(incoming())
+        receipt.begin("sid")
+        opened = asyncio.Event()
+
+        async def start(chat_id):
+            opened.set()
+            return "card"
+
+        old = SimpleNamespace(
+            account_key="bot1", supports_streaming=lambda _: True,
+            start_stream=AsyncMock(side_effect=start), update_stream=AsyncMock(return_value=True),
+            finish_stream=AsyncMock(return_value=SendResult(True)), send=AsyncMock(return_value=SendResult(True)),
+        )
+        new = SimpleNamespace(account_key="bot2", send=AsyncMock(), update_stream=AsyncMock(), finish_stream=AsyncMock())
+        manager = PlatformManager.__new__(PlatformManager)
+        manager._adapters = {"demo": old}
+        service = GatewayService.__new__(GatewayService)
+        service._manager = manager
+        token = active_source.set((old, "bot1"))
+        queue, future = asyncio.Queue(), Future()
+        try:
+            task = asyncio.create_task(deliver(service, "demo", "room", queue, future, receipt))
+            # 先给 deliver 捕获原连接的机会，再切换账号。
+            await asyncio.sleep(0)
+            if not before_start:
+                queue.put_nowait({"type": "run_started"})
+                await asyncio.wait_for(opened.wait(), 1)
+            if replace:
+                manager._adapters["demo"] = new
+            else:
+                old.account_key = "bot2"
+            assert manager.get_adapter("demo") is None
+            if before_start:
+                queue.put_nowait({"type": "run_started"})
+            queue.put_nowait({"type": "stream_chunk", "text": "synthetic private"})
+            future.set_result({"type": "run_finished", "ok": True, "response": "synthetic final"})
+            queue.put_nowait(None)
+            assert await asyncio.wait_for(task, 1) == ""
+        finally:
+            active_source.reset(token)
+        assert old.start_stream.await_count == int(not before_start)
+        old.update_stream.assert_not_called()
+        old.finish_stream.assert_not_called()
+        old.send.assert_not_called()
+        new.send.assert_not_called()
+        new.update_stream.assert_not_called()
+        new.finish_stream.assert_not_called()
+        expected = "failed" if before_start else "unknown"
+        assert sessions.receipts.pending(route.session_id, "sid")[0]["state"] == expected
+
+
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("success", [False, True])
+async def test_attachments_recheck_after_each_await(replace, success):
+    manager = PlatformManager.__new__(PlatformManager)
+    old = SimpleNamespace(account_key="bot1", send=AsyncMock(), send_file=AsyncMock())
+    new = SimpleNamespace(account_key="bot2", send=AsyncMock(), send_file=AsyncMock())
+
+    async def first(*args):
+        if replace:
+            manager._adapters["demo"] = new
+        else:
+            old.account_key = "bot2"
+        return SendResult(success)
+
+    old.send_image = AsyncMock(side_effect=first)
+    manager._adapters = {"demo": old}
+    service = GatewayService.__new__(GatewayService)
+    service._manager = manager
+    token = active_source.set((old, "bot1"))
+    try:
+        assert await service._deliver_attachments("demo", "room", ["a.png", "b.png"], ["s.pdf"]) == int(success)
+    finally:
+        active_source.reset(token)
+    old.send_image.assert_awaited_once()
+    old.send_file.assert_not_called()
+    old.send.assert_not_called()
+    new.send_file.assert_not_called()
+    new.send.assert_not_called()
+
+
+@pytest.mark.parametrize("replace", [False, True])
+async def test_question_fallback_never_sends_to_changed_connection(replace):
+    manager = PlatformManager.__new__(PlatformManager)
+    old = SimpleNamespace(account_key="bot1", send=AsyncMock())
+    new = SimpleNamespace(account_key="bot1", send=AsyncMock(), send_question=AsyncMock())
+
+    async def send_question(*args):
+        if replace:
+            manager._adapters["demo"] = new
+        else:
+            old.account_key = "bot2"
+        return SendResult(False)
+
+    old.send_question = AsyncMock(side_effect=send_question)
+    manager._adapters = {"demo": old}
+    service = GatewayService.__new__(GatewayService)
+    service._manager = manager
+    await service._present_question_async("demo", "room", {}, 0, 1, "secret question", "bot1", source=old)
+    old.send_question.assert_awaited_once()
+    old.send.assert_not_called()
+    new.send.assert_not_called()
+    new.send_question.assert_not_called()
+
+
+async def test_cancelled_replay_restores_unclaimed_inbox(tmp_path):
+    with closing(GatewaySessionManager(tmp_path)) as manager:
+        manager.accept(incoming())
+    with closing(GatewaySessionManager(tmp_path)) as sessions:
+        manager = PlatformManager.__new__(PlatformManager)
+        manager._session_manager = sessions
+        adapter = SimpleNamespace(account_key="bot1", is_connected=True)
+        manager._adapters = {"demo": adapter}
+        manager._closing = False
+        entered = asyncio.Event()
+
+        async def process(**data):
+            entered.set()
+            await asyncio.Event().wait()
+
+        handler = manager._message_handler = MessageHandler(sessions, process, AsyncMock())
+        task = asyncio.create_task(manager._recover("demo", adapter))
+        await asyncio.wait_for(entered.wait(), 1)
+        assert not sessions.receipts.backlog
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(sessions.receipts.backlog) == 1
+        replay = handler._process_message = AsyncMock(return_value="")
+        await manager._recover("demo", adapter)
+        replay.assert_awaited_once()
+        assert not sessions.receipts.backlog
+
+async def test_progress_does_not_switch_account_after_initial_notice(tmp_path, monkeypatch):
+    from im_services.core import delivery
+
+    monkeypatch.setattr(delivery, "_FIRST_PROGRESS", 0.01)
+    monkeypatch.setattr(delivery, "_PROGRESS_INTERVAL", 0.01)
+    with closing(GatewaySessionManager(tmp_path)) as sessions:
+        route, receipt = sessions.accept(incoming())
+        receipt.begin("sid")
+        first_notice = asyncio.Event()
+        adapter = SimpleNamespace(account_key="bot1", supports_streaming=lambda _: False)
+
+        async def send(*args):
+            adapter.account_key = "bot2"
+            first_notice.set()
+            return SendResult(True)
+
+        adapter.send = AsyncMock(side_effect=send)
+        manager = PlatformManager.__new__(PlatformManager)
+        manager._adapters = {"demo": adapter}
+        service = GatewayService.__new__(GatewayService)
+        service._manager = manager
+        queue, future = asyncio.Queue(), Future()
+        token = active_source.set((adapter, "bot1"))
+        try:
+            queue.put_nowait({"type": "run_started"})
+            task = asyncio.create_task(deliver(service, "demo", "room", queue, future, receipt))
+            await asyncio.wait_for(first_notice.wait(), 1)
+            await asyncio.sleep(0.05)
+            future.set_result({"type": "run_finished", "ok": True, "response": "synthetic final"})
+            queue.put_nowait(None)
+            assert await asyncio.wait_for(task, 1) == ""
+        finally:
+            active_source.reset(token)
+        adapter.send.assert_awaited_once()
+        assert sessions.receipts.pending(route.session_id, "sid")[0]["state"] == "failed"
+
+
+@pytest.mark.parametrize("claim", [False, True])
+async def test_live_cancellation_recovers_only_unclaimed_receipts(tmp_path, claim):
+    with closing(GatewaySessionManager(tmp_path)) as sessions:
+        entered = asyncio.Event()
+        adapter = SimpleNamespace(account_key="bot1")
+
+        async def process(**data):
+            if claim:
+                route = sessions.get_session(data["session_id"])
+                assert data["receipt"].dispatch(route)
+            entered.set()
+            await asyncio.Event().wait()
+
+        handler = MessageHandler(sessions, process, AsyncMock())
+        task = asyncio.create_task(handler.handle(incoming(), source=adapter))
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        recovered = list(sessions.recover("demo", "bot1"))
+        assert len(recovered) == int(not claim)
+        if not claim:
+            event, route, receipt = recovered[0]
+            assert event.message_id == "id" and receipt.dispatch(route)
+        assert sessions.accept(incoming())[0] is None
+
+async def test_cancel_before_main_dispatch_cannot_claim_queued_message(tmp_path, monkeypatch):
+    # 真正的 _process_message 将主线程回调延迟到平台任务取消之后。
+    callbacks = []
+    monkeypatch.setattr("im_services.gateway.post_to_main", callbacks.append)
+    with closing(GatewaySessionManager(tmp_path)) as sessions:
+        manager = PlatformManager.__new__(PlatformManager)
+        manager._session_manager = sessions
+        adapter = SimpleNamespace(account_key="bot1")
+        manager._adapters = {"demo": adapter}
+        service = GatewayService.__new__(GatewayService)
+        service._manager = manager
+        unfinished = Mock(side_effect=AssertionError("cancelled callback must not create session"))
+        service._capabilities = {"session.background": unfinished}
+        handler = MessageHandler(sessions, service._process_message, AsyncMock())
+        task = asyncio.create_task(handler.handle(incoming(), source=adapter))
+        for _ in range(100):
+            if callbacks:
+                break
+            await asyncio.sleep(0.001)
+        assert len(callbacks) == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        callbacks.pop()()
+        unfinished.assert_not_called()
+        ((event, route, receipt),) = sessions.recover("demo", "bot1")
+        assert event.message_id == "id" and receipt.dispatch(route)

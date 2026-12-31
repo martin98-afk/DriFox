@@ -309,3 +309,39 @@ def test_unsuccessful_turn_does_not_dispatch_followup(event):
     svc.publish("a", event, {"request_id": first, "ok": False})
     assert dispatches == [("a", first, "initial"), ("a", other, "independent")]
     assert not svc.snapshot("a")["pending_turn_ids"]
+
+
+@pytest.mark.parametrize("sync_finish", [False, True])
+def test_targeted_cancel_keeps_other_accepted_followups(sync_finish):
+    svc, dispatches, stopped = _make_service()
+    received = []
+    svc.subscribe("a", lambda sid, event: received.append(event))
+    first = svc.send("a", "initial")
+    followup = svc.send("a", "other frontend message", followup=True)
+    another = svc.send("a", "independent")
+    withdrawn = svc.send("a", "cancel queued", followup=True)
+    assert svc.cancel_request("a", withdrawn)
+    if sync_finish:
+        def stop(sid, rid):
+            stopped.append((sid, rid))
+            svc.publish(sid, ev.RUN_FINISHED, {"request_id": rid, "ok": True})
+        svc.stopper = stop
+    assert svc.cancel_request("a", first)
+    assert stopped == [("a", first)]
+    assert dispatches == [("a", first, "initial"), ("a", followup, "other frontend message")]
+    assert svc.is_pending("a", followup) and svc.is_pending("a", another)
+    assert svc.publish("a", ev.RUN_FINISHED, {"request_id": first, "ok": True})["stale"]
+    svc.publish("a", ev.RUN_FINISHED, {"request_id": followup, "ok": True})
+    assert dispatches[-1] == ("a", another, "independent")
+    stopped_events = [e for e in received if e["type"] == ev.RUN_STOPPED]
+    assert [(e["request_id"], bool(e.get("dropped"))) for e in stopped_events] == [(withdrawn, True), (first, False)]
+
+
+def test_session_stop_still_clears_all_accepted_followups():
+    svc, dispatches, stopped = _make_service()
+    first = svc.send("a", "initial")
+    followup = svc.send("a", "followup", followup=True)
+    assert svc.stop("a")
+    assert not svc.is_pending("a", followup)
+    assert dispatches == [("a", first, "initial")]
+    assert stopped == [("a", first)]

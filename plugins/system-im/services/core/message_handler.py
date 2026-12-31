@@ -87,6 +87,7 @@ class MessageHandler:
 
     async def _dispatch(self, event: MessageEvent, source, restored) -> None:
         receipt = None
+        session = None
         processed = False
         try:
             if restored:
@@ -122,6 +123,15 @@ class MessageHandler:
                 media_types=event.media_types,
             )
             processed = True
+        except asyncio.CancelledError:
+            # 断开时尚未被主线程认领的收件仍属于原账号；允许重连恢复，
+            # 已认领的操作不会重复执行（defer 仅接受 received）。
+            if receipt and session:
+                try:
+                    receipt.defer(session)
+                except ValueError:
+                    logger.warning("[Gateway] 无法推迟收件，重启后将检查持久收件")
+            raise
         except asyncio.TimeoutError:
             logger.error("[MessageHandler] AI processing timeout")
             response = "抱歉，AI 处理超时了。请先核对会话状态。"

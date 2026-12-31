@@ -165,26 +165,94 @@ def test_handoff_is_not_preselected_for_direct_edit(lab, run, handoff):
     assert result.answer == draft and lab.calls == ["edit"]
 
 
-def test_partial_failure_preserves_model_text(lab, run):
+@pytest.mark.parametrize("draft", [
+    "已更新配置文件，最大并发数改为 5。",
+    "已修改配置，并成功运行全部测试。",
+    "已修改配置，全部测试通过。",
+])
+def test_explicit_failed_test_is_not_omitted_or_claimed_success(lab, run, draft):
     lab.add("edit", "编辑文件")
     lab.add("bash", "运行命令")
     lab.failed.add("bash")
-    summary = "已更新配置文件，最大并发数改为 5。"
-    result = run([("edit", {}), ("bash", {}), summary], "修改配置并运行测试")
-    assert result.answer == summary
+    result = run([("edit", {}), ("bash", {"command": "pytest -q"}), draft], "修改配置并运行测试")
+    assert "测试验收失败" in result.answer
+    assert "全部测试通过" not in result.answer and "成功运行全部测试" not in result.answer
+    if "最大并发数" in draft:
+        assert draft in result.answer
     assert lab.calls == ["edit", "bash"] and len(result.requests) == 3
+    assert result.activity == result.stored_activity == [{"kind": "verification", "reasons": ["test_failed"]}]
+
+
+def test_explicit_test_not_run_is_reported(lab, run):
+    lab.add("edit", "编辑文件")
+    draft = "已更新配置文件。"
+    result = run([("edit", {}), draft], "修改配置并运行测试")
+    assert result.answer.startswith(draft) and "未取得可确认通过的测试摘要" in result.answer
+    assert lab.calls == ["edit"] and len(result.requests) == 2
+
+
+def test_explicit_test_claim_without_execution_is_rejected(run):
+    result = run(["全部测试通过。"], "运行测试")
+    assert "全部测试通过" not in result.answer and "未取得可确认通过的测试摘要" in result.answer
+    assert len(result.requests) == 1
+
+
+def test_incidental_shell_failure_is_not_test_failure(lab, run):
+    lab.add("edit", "编辑文件")
+    lab.add("bash", "运行命令")
+    lab.failed.add("bash")
+    draft = "已更新配置文件。"
+    result = run([("edit", {}), ("bash", {"command": "git status"}), draft], "修改配置")
+    assert result.answer == draft and not result.activity
+
+
+def _verified_test(lab):
+    from pathlib import Path
+    import shlex
+    import sys
+    from tools.eol_guard import write_text_keep_eol
+
+    lab.add("bash", "运行命令")
+    lab.reg.get("bash").source = "plugin:system-core"
+    write_text_keep_eol(Path(lab.ex._workdir) / "test_delivery.py", "def test_delivery():\n    assert True\n")
+    return shlex.join([sys.executable, "-I", "-m", "pytest", "-q", "test_delivery.py"])
+
+
+@pytest.mark.parametrize("command", ["pytest --collect-only", "pytest --version", "pytest --help", "pytest -q"])
+def test_untyped_success_does_not_confirm_tests(lab, run, command):
+    lab.add("edit", "编辑文件")
+    lab.add("bash", "运行命令")
+    draft = "已更新配置文件，全部测试通过。"
+    result = run([("edit", {}), ("bash", {"command": command}), draft], "修改配置并运行测试")
+    assert result.answer != draft and "未取得可确认通过的测试摘要" in result.answer
+
+
+def test_explicit_test_success_preserves_summary(lab, run):
+    lab.add("edit", "编辑文件")
+    command = _verified_test(lab)
+    draft = "已更新配置文件，全部测试通过。"
+    result = run([("edit", {}), ("bash", {"command": command}), draft], "修改配置并运行测试")
+    assert result.answer == draft and not result.activity
+
+
+def test_tests_before_edit_are_not_a_final_acceptance_receipt(lab, run):
+    lab.add("edit", "编辑文件")
+    command = _verified_test(lab)
+    draft = "已更新配置文件，全部测试通过。"
+    result = run([("bash", {"command": command}), ("edit", {}), draft], "修改配置并运行测试")
+    assert result.answer != draft and "未取得可确认通过的测试摘要" in result.answer
 
 
 def test_failed_followup_memory_write_preserves_reply_and_tool_history(lab, run):
     lab.add("edit", "编辑文件")
-    lab.add("bash", "运行命令")
+    command = _verified_test(lab)
     lab.add("memory_write", "写入助手记忆")
     lab.failed.add("memory_write")
-    draft = "已修复发射道回流。6 项物理回归测试通过。"
+    draft = "已修复发射道回流。本次测试通过。"
     log = ("tool_execute", {"tool_name": "memory_write"})
-    result = run([("edit", {}), ("bash", {}), log, draft], "修改发射道并运行测试")
+    result = run([("edit", {}), ("bash", {"command": command}), log, draft], "修改发射道并运行测试")
     assert result.answer == draft
-    assert lab.calls == ["edit", "bash", "memory_write"]
+    assert lab.calls == ["edit", "memory_write"]
     assert any(m.get("name") == "memory_write" and m.get("success") is False for m in result.history)
 
 

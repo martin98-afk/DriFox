@@ -468,7 +468,7 @@ def _theme():
 def _theme_mode():
     from ..utils import theme_mode
 
-    return exports(theme_mode, "apply_light", "begin_sync_apply", "effective_light", "end_sync_apply")
+    return exports(theme_mode, "apply_light", "begin_sync_apply", "effective_light", "end_sync_apply", "sync_theme_preferences")
 
 
 def _theme_style():

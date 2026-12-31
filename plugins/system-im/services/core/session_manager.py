@@ -217,7 +217,7 @@ class GatewaySessionManager:
             if missing:
                 route.metadata.pop("chat_session_id", None)
 
-    def bind(self, route: GatewaySession, session_id: str, project: str) -> None:
+    def bind(self, route: GatewaySession, session_id: str, project: str, *, receipt=None) -> None:
         with self._lock:
             if self._sessions.get(route.session_id) is not route or not session_id:
                 raise ValueError("平台会话已失效")
@@ -229,6 +229,10 @@ class GatewaySessionManager:
                     (route.session_id, session_id, project),
                 )
                 db.execute("UPDATE routes SET current_sid=? WHERE route_id=?", (session_id, route.session_id))
+                # 仅创建第一个宿主会话的普通入站请求可延续此前排队的消息。
+                # 与绑定同事务落盘，不能在 bind 与 begin 之间崩溃后误判为切换会话。
+                if receipt and not route.metadata.get("sessions") and not route.metadata.get("chat_session_id"):
+                    receipt.adopt_initial_binding(db, route.session_id, session_id)
             saved = {**route.metadata.get("sessions", {}), session_id: project}
             route.metadata = {"sessions": saved, "chat_session_id": session_id}
 

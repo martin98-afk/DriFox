@@ -186,8 +186,20 @@ class SessionClient(QObject):
         if prepare_attachments:
             self._listen("prepare_attachments", _slot(prepare_attachments))
 
-    def set_session_terminal_hook(self, fn):
-        self._listen("terminal", _slot(fn))
+    def set_session_terminal_hook(self, fn, *, include_request_id=False):
+        # 热重载前后可能更换订阅版本，先释放旧版本，不能让其撤销新订阅。
+        for name in ("terminal", "terminal_with_request"):
+            if close := self._bindings.pop(name, None):
+                close()
+        callback = _slot(fn)
+        if include_request_id:
+            try:
+                self._listen("terminal_with_request", callback)
+                return
+            except ValueError as exc:
+                if str(exc) != "未知会话事件":
+                    raise
+        self._listen("terminal", callback)
 
     def set_all_callbacks(self, callbacks):
         self._listen("turn", {key: _slot(fn) for key, fn in callbacks.items()})

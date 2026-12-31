@@ -99,14 +99,28 @@ def drive_history(app, root):
     yield from wait(lambda: directory not in _retry, "恢复源码")
     yield from click("zero-second", "restored")
     # 模拟随包插件的已加载模块和授权同时迁移，旧实例仍需可用。
-    store = root / "plugins/session_storage"
+    store = root / "plugins/storage_backend"
     loaded = store / "utils/history_manager.py"
     manifest = store / ".drifox-plugin/plugin.json"
     old = manifest.read_text(encoding="utf-8")
     changed = json.loads(old)
     changed["capabilities"] = []
     moved = loaded.with_suffix(".missing")
-    assert loaded in _sources
+    from concurrent.futures import ThreadPoolExecutor
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    channel = CapabilityRegistry.get_instance().process_pool.channel
+
+    def worker_state():
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(channel.call, "verify_history_state")
+            while not future.done():
+                app.processEvents()
+                time.sleep(0.005)
+            return future.result()
+
+    previous = worker_state()
+    assert previous["tracked"] and "storage.implementation.register" in previous["grants"], previous
     loaded.rename(moved)
     try:
         # 删除已跟踪的文件会保留旧模块，单独改名不再构成不兼容迁移。
@@ -114,11 +128,15 @@ def drive_history(app, root):
         # 添加已加载模块的 import 现已支持热替换，用模块级调用验证初始化变更。
         write(loaded, moved.read_text(encoding="utf-8") + "\ncopy.copy(())\n")
         write(manifest, json.dumps(changed, ensure_ascii=False))
-        yield from wait(lambda: store in _retry, "没有捕获不兼容迁移")
+        yield from wait(lambda: worker_state()["manifest_issue"], "没有捕获不兼容清单")
+        retained = worker_state()
+        assert retained["batch"] == previous["batch"] and retained["grants"] == previous["grants"], retained
         yield from click("zero-first", "migration")
     finally:
         moved.replace(loaded)
         write(manifest, old)
-    yield from wait(lambda: store not in _retry, "恢复服务清单")
+    yield from wait(
+        lambda: not (state := worker_state())["retry"] and not state["manifest_issue"], "恢复服务清单"
+    )
     yield from click("zero-second", "recovered")
     write(root / "result.json", json.dumps({"history":switches}) + "\n")

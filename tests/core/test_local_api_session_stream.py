@@ -4,12 +4,15 @@
 覆盖：
 1. SSE 编码为合法 JSON（orjson bytes 不再以 b'...' 形式拼进 data 行）
 2. 会话服务事件 → 原有 SSE 事件名映射
-3. chat_stream 完整链路：attach → initialize → 订阅 → set_current_session → 发送 → 出行 → detach
+3. chat_stream 完整链路：attach → initialize → 订阅 → submit_api_turn（owner 侧绑定并发送） → 出行 → detach
 4. 权限事件仍按 gateway_auto_approve / 沙箱结论裁决
 """
+
 from __future__ import annotations
 
 import asyncio
+import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -34,6 +37,7 @@ class _FakeStream:
         self.finished = False
 
     content = property(lambda self: "".join(self.pieces))
+    closed = property(lambda self: self.finished)
 
     def append_content(self, piece):
         self.pieces.append(piece)
@@ -102,6 +106,7 @@ def test_stream_event_mapping_content_and_finish():
         assert events[5]["data"] == {"content": "你好", "finished": True}
         assert len(events) == 6
         assert items[-1] is None
+        assert stream.content() == "你好"
     finally:
         loop.close()
 
@@ -187,11 +192,15 @@ def test_chat_stream_drives_session_service(monkeypatch):
         calls.append((name, args, kwargs))
         if name == "attach":
             return "tok-1"
-        if name == "send_message_to_engine":
+        if name == "submit_api_turn":
             on_event = subscribed["ui_session_event"]
-            on_event("sid-1", {"type": "stream_chunk", "text": "答"})
-            on_event("sid-1", {"type": "stream_chunk", "text": "案"})
-            on_event("sid-1", {"type": "run_finished", "ok": True})
+            sid, rid, _ = args
+            # 其它来源的片段、终态和审批均不能污染本轮。
+            on_event(sid, {"type": "stream_chunk", "text": "foreign", "request_id": "other"})
+            on_event(sid, {"type": "run_finished", "ok": True, "request_id": "other"})
+            on_event(sid, {"type": "stream_chunk", "text": "答", "request_id": rid})
+            on_event(sid, {"type": "stream_chunk", "text": "案", "request_id": rid})
+            on_event(sid, {"type": "run_finished", "ok": True, "request_id": rid})
             return True
         return None
 
@@ -226,16 +235,14 @@ def test_chat_stream_drives_session_service(monkeypatch):
     assert events[-2]["data"]["content"] == "答案"
     assert events[-1]["event"] == "complete"
     assert events[-1]["content"] == "答案"
+    assert events[-1]["ok"] and events[-1]["outcome"] == "success"
 
     names = [c[0] for c in calls]
     assert names.index("attach") < names.index("initialize") < names.index("ensure_deferred_components")
-    assert names.index("set_current_session") < names.index("send_message_to_engine")
+    assert names.index("ensure_deferred_components") < names.index("submit_api_turn")
     assert names.count("detach") == 1
-    # 发送参数：保留交互权限（在回调里自动裁决）、排除提问工具
-    send = next(c for c in calls if c[0] == "send_message_to_engine")
-    assert send[1] == ("你好",)
-    assert send[2]["_target_session_id"] == "sid-1"
-    assert send[2]["_excluded_tools"] == ("question",)
+    send = next(c for c in calls if c[0] == "submit_api_turn")
+    assert send[1] == ("sid-1", events[0]["stream_id"], "你好")
 
 
 def test_chat_stream_rejects_missing_session():
@@ -250,3 +257,136 @@ def test_chat_stream_rejects_missing_session():
     frames = asyncio.run(run())
     payload = orjson.loads(frames[0][len("data: ") : -2].encode("utf-8"))
     assert "不存在" in payload["error"]
+
+
+def test_queued_main_timeout_never_executes_late(monkeypatch):
+    pending, executed = [], []
+    monkeypatch.setattr(
+        sh, "dispatch", SimpleNamespace(is_owner_thread=lambda: False, post=lambda fn: pending.append(fn) or True)
+    )
+    monkeypatch.setattr(sh, "_MAIN_TIMEOUT", 0.01)
+    with pytest.raises(TimeoutError):
+        sh.APISessionHandler._on_main(lambda: executed.append("side effect"))
+    assert len(pending) == 1
+    pending[0]()
+    assert not executed
+
+
+@pytest.mark.parametrize("stop", ["disconnect", "stop", "close"])
+async def test_cancel_during_attach_does_not_send_or_orphan_client(monkeypatch, stop):
+    handler = sh.APISessionHandler(lambda: None)
+    handler._session_record = lambda _: {"session_id": "sid-1", "messages": []}
+    entered, leave = threading.Event(), threading.Event()
+    calls = []
+
+    def command(token, name, *args, **kwargs):
+        calls.append(name)
+        if name == "attach":
+            entered.set()
+            assert leave.wait(5)
+            return "token"
+        return True
+
+    monkeypatch.setattr(sh, "session_command", command)
+    monkeypatch.setattr(sh, "session_subscribe", lambda *args: None)
+    monkeypatch.setattr(sh, "dispatch", SimpleNamespace(is_owner_thread=lambda: True, post=lambda fn: fn() or True))
+    gen = handler.chat_stream("sid-1", "hello")
+    first = asyncio.create_task(anext(gen))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        (stream,) = handler._active_streams.values()
+        if stop == "disconnect":
+            first.cancel()
+            # 生成器进入 finally 后才允许 owner 继续 attach。
+            for _ in range(100):
+                if stream.aborted:
+                    break
+                await asyncio.sleep(0.005)
+        elif stop == "stop":
+            assert handler.stop_stream(stream.stream_id)
+        else:
+            handler.close()
+        assert stream.aborted
+        leave.set()
+        if stop == "disconnect":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(first, 3)
+        else:
+            assert "error" in await asyncio.wait_for(first, 3)
+        await gen.aclose()
+        assert "submit_api_turn" not in calls
+        assert calls.count("detach") == 1
+        assert not handler._active_streams and not handler._session_streams
+    finally:
+        leave.set()
+        if not first.done():
+            await asyncio.gather(first, return_exceptions=True)
+        await gen.aclose()
+
+
+async def test_rejected_stream_does_not_hold_lock_during_yield():
+    handler = sh.APISessionHandler(lambda: None)
+    handler._session_record = lambda _: {"session_id": "sid-1"}
+    handler.close()
+    gen = handler.chat_stream("sid-1", "hello")
+    try:
+        assert "error" in await anext(gen)
+        acquired = handler._lock.acquire(blocking=False)
+        if acquired:
+            handler._lock.release()
+        assert acquired
+    finally:
+        await gen.aclose()
+
+
+def test_run_finished_failure_is_not_success():
+    loop = asyncio.new_event_loop()
+    try:
+        stream = sh._APIStream("s1", "sid-1", loop)
+        handler = sh.APISessionHandler(lambda: None)
+        handler._on_stream_event(stream, {"type": "run_finished", "ok": False, "error": "boom"})
+        items = _collect(loop, stream)
+        assert items == [{"stream_id": "s1", "event": "error", "data": {"error": "boom"}}, None]
+    finally:
+        loop.close()
+
+
+def test_delete_reports_backend_rejection_without_index_lookup(monkeypatch):
+    handler = sh.APISessionHandler(lambda: None)
+    deleted = []
+    monkeypatch.setattr(
+        handler,
+        "_get_api_history_manager",
+        lambda: SimpleNamespace(delete_history_by_id=lambda sid: deleted.append(sid) or False),
+    )
+    assert not handler.delete_session("target")
+    assert deleted == ["target"]
+
+
+def test_http_stop_and_delete_do_not_claim_success_after_rejection(monkeypatch):
+    from fastapi.testclient import TestClient
+    from plugins.integrations.local_service.api_server import LLMAPIService
+
+    handler = SimpleNamespace(stop_stream=lambda _: False, delete_session=lambda _: False)
+    monkeypatch.setattr(LLMAPIService, "_session_handler", handler)
+    with TestClient(LLMAPIService(host="127.0.0.1").app) as client:
+        assert client.post("/chat/stop", json={"stream_id": "missing"}).status_code == 409
+        assert client.delete("/sessions/missing").status_code == 500
+
+
+def test_stop_after_terminal_does_not_cancel_other_turn(monkeypatch):
+    loop = asyncio.new_event_loop()
+    try:
+        handler = sh.APISessionHandler(lambda: None)
+        stream = sh._APIStream("rid", "sid", loop)
+        stream.token = "tok"
+        handler._active_streams[stream.stream_id] = stream
+        handler._on_stream_event(stream, {"type": "run_finished", "ok": True})
+        called = []
+        monkeypatch.setattr(sh, "session_command", lambda *args: called.append(args))
+        stream.abort()
+        assert not handler.stop_stream(stream.stream_id)
+        handler._release_stream(stream)
+        assert called == [("tok", "detach")]
+    finally:
+        loop.close()

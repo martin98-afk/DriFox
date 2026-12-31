@@ -666,8 +666,9 @@ class ConfigSyncService:
         sync_theme = any(item in theme_items for item, _ in changes) and dispatch.frontend_attached() and theme_mode
         with theme_mode.sync_theme_preferences() if sync_theme else contextlib.nullcontext():
             for item, value in changes:
-                # Qt 深浅是派生值，尤其自动模式下不能先应用另一台设备的深浅。
-                if sync_theme and item is cfg.themeMode:
+                # Qt 和 UI 的生效深浅都是本机派生值。自动模式探测失败时
+                # effective_light() 要回退本机原生效值，不能先被另一台设备覆盖。
+                if sync_theme and (item is cfg.themeMode or item is cfg.ui_light_mode):
                     continue
                 cfg.set(item, value, save=False)
 

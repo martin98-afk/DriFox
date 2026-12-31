@@ -1,6 +1,7 @@
 """不创建真实 WebView，手动交付查询结果来验证乱序、合并和卸载。"""
 
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -70,3 +71,106 @@ def test_browser_query_submission_error_frees_callback(ui, monkeypatch):
         loader.load("history", lambda *_: pytest.fail("不应投递"))
     assert not loader._pending
     loader.cleanup()
+
+
+def test_browser_visits_are_ordered_without_blocking_and_retired_callback_is_dropped(ui, qtbot, monkeypatch):
+    reg, _ = ui
+    root = Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
+    assert reg.load_plugin("system-browser", root)
+    data = sys.modules["ui_plugin_system_browser.data"]
+    started, release = threading.Event(), threading.Event()
+    calls, results = [], []
+
+    def library(operation, url, title):
+        assert operation == "record_history"
+        calls.append((url, title))
+        if title == "first":
+            started.set()
+            assert release.wait(3)
+        return title != "fail"
+
+    monkeypatch.setattr(data, "library", library)
+    old, current = data.AsyncDataLoader(), data.AsyncDataLoader()
+    done = lambda value: results.append(("done", value))
+    failed = lambda error: results.append(("failed", error))
+    try:
+        old.record_visit("https://example.invalid", "first", done, on_error=failed)
+        qtbot.waitUntil(started.is_set, timeout=1000)
+        old.record_visit("https://example.invalid", "retired-queued", done, on_error=failed)
+        current.record_visit("https://example.invalid", "second", done, on_error=failed)
+        current.record_visit("https://example.invalid", "fail", done, on_error=failed)
+        current.record_visit("https://example.invalid", "last", done, on_error=failed)
+        assert calls == [("https://example.invalid", "first")] and not results
+        old.cleanup()  # 已接受的首条写入仍会完成，但不能回调关闭的卡片
+        release.set()
+        qtbot.waitUntil(lambda: len(results) == 3, timeout=3000)
+        assert [title for _, title in calls] == ["first", "retired-queued", "second", "fail", "last"]
+        assert results == [("done", True), ("failed", "后端未确认访问记录提交"), ("done", True)]
+        assert not current._pending and not old._pending
+    finally:
+        release.set()
+        old.cleanup()
+        current.cleanup()
+
+
+def test_browser_visit_queue_overload_does_not_report_success(ui, qtbot, monkeypatch):
+    reg, _ = ui
+    root = Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
+    assert reg.load_plugin("system-browser", root)
+    data = sys.modules["ui_plugin_system_browser.data"]
+    started, release = threading.Event(), threading.Event()
+    done = []
+
+    def library(*args):
+        started.set()
+        assert release.wait(3)
+        return True
+
+    monkeypatch.setattr(data, "library", library)
+    monkeypatch.setattr(data, "_HISTORY_WRITE_LIMIT", 1)
+    loader = data.AsyncDataLoader()
+    try:
+        loader.record_visit("https://example.invalid/1", "one", done.append)
+        qtbot.waitUntil(started.is_set, timeout=1000)
+        loader.record_visit("https://example.invalid/2", "two", done.append)
+        with pytest.raises(RuntimeError, match="队列已满"):
+            loader.record_visit("https://example.invalid/3", "three", done.append)
+        assert len(loader._pending) == 2 and not done
+        release.set()
+        qtbot.waitUntil(lambda: len(done) == 2, timeout=2000)
+        assert done == [True, True] and not loader._pending
+    finally:
+        release.set()
+        loader.cleanup()
+
+
+def test_history_clear_is_an_ordered_barrier(ui, qtbot, monkeypatch):
+    reg, _ = ui
+    root = Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
+    assert reg.load_plugin("system-browser", root)
+    data = sys.modules["ui_plugin_system_browser.data"]
+    started, release = threading.Event(), threading.Event()
+    calls, results = [], []
+
+    def library(operation, *args):
+        calls.append(operation)
+        if operation == "record_history" and not started.is_set():
+            started.set()
+            assert release.wait(3)
+        return 0 if operation == "clear_history" else True
+
+    monkeypatch.setattr(data, "library", library)
+    loader = data.AsyncDataLoader()
+    try:
+        loader.record_visit("https://example.invalid", "before", results.append)
+        qtbot.waitUntil(started.is_set, timeout=1000)
+        loader.clear_history(results.append)
+        loader.record_visit("https://example.invalid", "after", results.append)
+        assert calls == ["record_history"] and not results
+        release.set()
+        qtbot.waitUntil(lambda: len(results) == 3, timeout=2000)
+        assert calls == ["record_history", "clear_history", "record_history"]
+        assert results == [True, 0, True] and not loader._pending
+    finally:
+        release.set()
+        loader.cleanup()

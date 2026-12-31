@@ -242,7 +242,10 @@ def test_studio_recovers_through_extension_reload(ui_app, qtbot, tmp_path, monke
         folder = page._track.folder
         work = folder / "work"
         root = work / name
-        assert "register_floating_card" in (folder / "API.md").read_text(encoding="utf-8")
+        api_doc = (folder / "API.md").read_text(encoding="utf-8")
+        assert "register_ui(registry)" in api_doc
+        assert "registry['ui.slots']('register'" in api_doc
+        assert "card:floating" in api_doc and "widget_class" in api_doc
 
         def send(number, action, **kw):
             path = work / "request.json"
@@ -255,6 +258,11 @@ def test_studio_recovers_through_extension_reload(ui_app, qtbot, tmp_path, monke
             assert json.loads(reply.read_bytes())["ok"], reply.read_bytes()
 
         send(1, "create", name=name, title="标题便签", position="right")
+        # 生成器须使用刚对外公布的现代能力合约，后续真实预览会执行该入口。
+        manifest = json.loads((root / ".drifox-plugin/plugin.json").read_bytes())
+        assert "ui.slots" in manifest["capabilities"]
+        entry = (root / "ui/__init__.py").read_text(encoding="utf-8")
+        assert "ui.slots" in entry and "card:floating" in entry
         source = root / "ui/page.py"
         write(
             source,

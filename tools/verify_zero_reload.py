@@ -580,7 +580,7 @@ def _drive(app, root, *, stress=False):
     write_text_keep_eol(paint_file, paint_source)
     yield from change_modules(restore=True)
     yield from apply(source, "发送（Enter）", "restored", report["stages"][0]["send_color"])
-    assert box.height() == 44 and box._agent_combo.width() == 75
+    assert box.height() == report["stages"][0]["height"] and box._agent_combo.width() == report["stages"][0]["width"]
     assert strip.layout().spacing() == 8 and card.layout().contentsMargins().left() == 8
     assert strip.statusTip() == original_tip
     assert inner.layout().spacing() == 2 and inner.styleSheet() == original_style

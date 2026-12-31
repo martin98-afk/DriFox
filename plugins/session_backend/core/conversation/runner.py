@@ -21,13 +21,15 @@ from loguru import logger
 class SessionRunner:
     """一个会话的运行句柄（挂在 ``SessionRuntime.runner`` 上）。"""
 
-    __slots__ = ("session_id", "session", "_engine", "_service", "_run_started_at")
+    __slots__ = ("session_id", "session", "_engine", "_service", "_run_started_at", "exclusive_request_id")
 
     def __init__(self, session_id: str, session: Any, engine: Any, service: Any = None) -> None:
         self.session_id = str(session_id or "")
         self.session = session
         self._engine = engine
         self._service = service
+        # 本地 API 单轮运行期间禁止其他前端接管；终态由服务释放。
+        self.exclusive_request_id = ""
         # 本轮 run 的墙钟起点：切走后无头收尾按它写整轮 elapsed（与 UI 的
         # _response_start_time 同口径，切换时不能断）。
         self._run_started_at: float | None = None

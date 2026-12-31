@@ -2344,6 +2344,16 @@ class PluginManager:
                 manifest["components"] = {"services": True}
             else:
                 manifest["components"] = _detect_components(plugin_dir)
+            # 已装配的系统实现必须持有完整的登记契约。漏掉登记入口的清单
+            # 无法成为新一代；在发现阶段拒绝，避免先撤掉在用服务的权限再试载失败。
+            # 有效的权限收窄、显式停用和删除入口仍走原有的即时撤权路径。
+            if plugin_name in bundled() and manifest["components"].get("services"):
+                from drifox_zero.capabilities.catalog import expand
+                from drifox_zero.capabilities.contributions import required_registration_ports
+
+                missing = required_registration_ports(plugin_name) - expand(manifest.get("capabilities") or ())
+                if missing:
+                    raise ValueError(f"系统实现清单缺少必需登记入口 {sorted(missing)}")
             if (os.environ.get("DRIFOX_REQUIRE_ISOLATED_UI") == "1"
                     and plugin_type == "user" and manifest.get("capabilities") == ["ui.slots"]
                     and not {"ui_process", "service_process", "ui_worker"}.intersection(manifest)

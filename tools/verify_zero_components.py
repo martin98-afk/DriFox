@@ -27,6 +27,22 @@ def install_backend_probe():
     original = Server.receive
 
     def receive(self, op, **data):
+        if op == "verify_history_state":
+            from pathlib import Path
+
+            from drifox_zero.loaders.live_source import _retry, _sources
+            from plugins.extension_host.managers.plugin_manager import PluginManager
+
+            name = "storage_backend"
+            path = Path.cwd() / "plugins" / name
+            status = PluginManager.get_instance().runtime_snapshot(name) or {}
+            return {
+                "tracked": path / "utils/history_manager.py" in _sources,
+                "retry": path in _retry,
+                "manifest_issue": bool(status.get("issues", {}).get("manifest")),
+                "batch": id(self.registry._service_batches.get((name, "runtime"))),
+                "grants": sorted(self.registry.resolve_declared(name, runtime=True) or ()),
+            }
         if op == "verify_subagent":
             from pathlib import Path
 
@@ -44,6 +60,17 @@ def install_backend_probe():
             if not hasattr(live, "VERSION_PROOF"):
                 live.VERSION_PROOF = set()
             return dict(version=reload_status("runtime_bridge").get("generation", 0), proof=list(live.VERSION_PROOF))
+        if op == "verify_studio_grants":
+            from plugins.tool_backend.execution.workspace import executor_for
+
+            executor = executor_for(data["scope"])
+            assert executor is not None
+            pool = self.registry.build_pool(surface="tool", host=executor, plugin="system-diagnostics")
+            try:
+                pool["service.qt_frontend:studio_edit"]
+            except PermissionError:
+                return True
+            return False
         if op != "verify_tool":
             return original(self, op, **data)
         from plugins.tool_backend.execution.workspace import executor_for
@@ -56,7 +83,7 @@ def install_backend_probe():
         owner = "plugin:desktop-studio" if name == "qt_design" else "plugin:system-diagnostics"
         assert entry.source == owner and entry.danger == "dangerous"
         with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(executor.bind(name, context={"session_id": data["session"]}), data["params"])
+            future = pool.submit(executor.bind(name, context={"session_id": data["session"], "is_subagent_call": data.get("subagent", False)}), data["params"])
             future.add_done_callback(lambda _: dispatch.post(lambda: None))
             dispatch.wait_for(future.done)
             return future.result().to_dict()
@@ -64,7 +91,7 @@ def install_backend_probe():
     Server.receive = receive
 
 
-def invoke_tool(chat, name, args, *, session=None):
+def invoke_tool(chat, name, args, *, session=None, subagent=False):
     """经实际后端执行器、工具能力池和反向连接回到 Qt 线程。"""
     from concurrent.futures import ThreadPoolExecutor
     from drifox_zero.sdk import ToolResult
@@ -74,7 +101,8 @@ def invoke_tool(chat, name, args, *, session=None):
     sid = chat.backend.selected_session_id if session is None else session
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(
-            desktop.channel.call, "verify_tool", scope=chat.backend.tool_resources.scope_id, name=name, params=args, session=sid,
+            desktop.channel.call, "verify_tool", scope=chat.backend.tool_resources.scope_id, name=name, params=args,
+            session=sid, subagent=subagent,
         )
         while not future.done():
             yield 20

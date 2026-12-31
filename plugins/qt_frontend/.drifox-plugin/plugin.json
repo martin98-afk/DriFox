@@ -62,6 +62,8 @@
     "service.extension_host:capabilities",
     "service.extension_host:component_items",
     "service.extension_host:desktop_runtime",
+    "service.backend_host:activate_desktop",
+    "service.backend_host:stop_desktop",
     "service.extension_host:component_switches",
     "service.extension_host:ui_control",
     "service.extension_host:inspect",
@@ -166,7 +168,8 @@
         "host": {
           "tool": [
             "service.qt_frontend:live_preview",
-            "service.qt_frontend:live_rebuild"
+            "service.qt_frontend:live_rebuild",
+            "service.qt_frontend:studio_edit"
           ]
         }
       }

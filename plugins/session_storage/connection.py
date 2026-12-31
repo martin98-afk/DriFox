@@ -181,7 +181,8 @@ def serve(group: str, name: str = "", args: tuple = (), kwargs: dict | None = No
         return getattr(history, name)(*args, **kwargs)
     if group == "store":
         if name == "flush_for_exit":
-            return operation("storage.session_records")("SessionStore").mark_clean_shutdown()
+            # 前端退出只要求完成提交，正常退出标记由最后一个执行进程收尾时写入。
+            return operation("storage.session_records")("SessionStore").mark_clean_shutdown(write_marker=False)
         if name == "ready":
             return operation("storage.store")().is_initialized
         if name == "usage":

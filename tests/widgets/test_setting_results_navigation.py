@@ -216,3 +216,19 @@ def test_position_motion_reverse_and_page_navigation(results, qapp, monkeypatch)
     assert not meter._motion.state() and meter._progress == 17 / 18
     view.replace([])
     assert view.move_page(1) is None and not meter.accessibleName()
+
+
+def test_first_page_roundtrip_with_partial_row_and_virtualized_tail(results, qapp):
+    view, items = results
+    view.move_page(1)
+    qapp.processEvents()
+    assert view.current_item() is not items[0]
+    assert view.verticalScrollBar().value() + view.visualRect(view.currentIndex()).top() < view.viewport().height()
+    assert view.move_page(-1) == items[0]
+    _check_choice(view, items[0])
+    assert view.verticalScrollBar().value() == 0
+    # 末尾虚拟窗口的本地坐标不是全局首屏，不得误跳第 0 项。
+    view.move_result(-1)
+    assert view._rows.start > 0
+    assert view.move_page(-1) in items[-200:-1]
+    _check_choice(view, view.current_item())

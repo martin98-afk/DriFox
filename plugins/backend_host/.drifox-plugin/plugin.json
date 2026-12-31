@@ -15,6 +15,7 @@
     "service.extension_host:host_service",
     "service.foundation:dispatch",
     "service.foundation:resources",
+    "service.foundation:paths",
     "service.foundation:preference_owner",
     "service.foundation:bind_preferences",
     "service.session_storage:session_records",

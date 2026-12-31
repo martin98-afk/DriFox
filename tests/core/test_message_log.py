@@ -496,6 +496,66 @@ def test_pending_interjection_and_withdraw_keep_stream_prefix(store):
     assert len(repo.get("live")["messages"]) == 2
 
 
+@pytest.mark.parametrize("op", ["save", "update"])
+def test_pending_interjection_preserves_queued_stream_fragments(store, monkeypatch, tmp_path, op):
+    hm = history(store, monkeypatch, tmp_path)
+    sid = "failed-fragment"
+    question = {"role": "user", "content": "问题", "timestamp": "2026-01-01 00:00:00", "_turn_id": "q"}
+    pending = {
+        "role": "user",
+        "content": "插话",
+        "timestamp": "2026-01-01 00:00:01",
+        "_turn_id": "i",
+        "_interject_pending": True,
+    }
+    assert hm.save_session([question], session_id=sid)
+
+    def submit(messages):
+        if op == "save":
+            return hm.save_session(messages, session_id=sid)
+        return hm.update_session_by_id(sid, messages)
+
+    append = store.append_stream_part
+    assert hm.append_stream_part(sid, "content", "开头", "", "")
+    monkeypatch.setattr(store, "append_stream_part", lambda *args: False)
+    assert not hm.append_stream_part(sid, "content", "中间", "", "")
+    assert not hm.append_stream_part(sid, "content", "后续", "", "")
+    # 插话正文已经提交，但旧片段仍失败；必须保留待重试项，不得报告成功或丢失片段。
+    with pytest.raises(OSError):
+        submit([question, pending])
+    assert len(hm._failed_parts[sid]) == 2
+    monkeypatch.setattr(store, "append_stream_part", append)
+    assert submit([question, pending])
+    assert store.get_full_messages(sid)[-1]["content"] == "开头中间后续"
+    assert not hm._failed_parts
+
+    # 撤回未消费插话时同样保留未提交片段；重新打开 SQLite 后完整顺序仍然存在。
+    monkeypatch.setattr(store, "append_stream_part", lambda *args: False)
+    assert not hm.append_stream_part(sid, "content", "撤回时", "", "")
+    monkeypatch.setattr(store, "append_stream_part", append)
+    assert submit([question])
+    # 独立读连接模拟恢复读取，不能依赖 HistoryManager 的内存缓存。
+    reader = sqlite3.connect(store._db_path)
+    try:
+        raw = reader.execute("SELECT messages FROM sessions WHERE session_id=?", (sid,)).fetchone()[0]
+        recovered = message_log.read_messages(reader, sid, message_log.revision(raw), 0, full=True)
+        assert recovered[-1]["content"] == "开头中间后续撤回时" and recovered[-1]["_partial"] is True
+    finally:
+        reader.close()
+    assert not hm._failed_parts
+
+    # 完整回复到达后必须淘汰旧片段的重试，否则会把最终内容追加两遍。
+    monkeypatch.setattr(store, "append_stream_part", lambda *args: False)
+    assert not hm.append_stream_part(sid, "content", "结尾", "", "")
+    answer = {"role": "assistant", "content": "开头中间后续撤回时结尾"}
+    assert submit([question, answer])
+    monkeypatch.setattr(store, "append_stream_part", append)
+    assert not hm._failed_parts
+    restored = store.get_full_messages(sid)
+    assert [m["content"] for m in restored] == ["问题", answer["content"]]
+    assert not restored[-1].get("_partial")
+
+
 def test_new_version_prunes_superseded_stream_parts(store):
     repo = store.session_repo
     conn = store._db._conn

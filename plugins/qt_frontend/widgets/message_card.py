@@ -1666,6 +1666,9 @@ class MessageCard(SimpleCardWidget):
                 info = registry.get_footer_stat(stat_id)
                 previous = self._footer_stats_info.get(stat_id)
                 if info is not None and (previous is None or previous() is not info):
+                    # 同 ID 热换代会保留 label，但旧预览和悬停计时属于旧 provider。
+                    if isinstance(label, _FooterStatLabel):
+                        label.dismiss()
                     self._footer_stats_info[stat_id] = weakref.ref(info)
                     self._footer_provider_cost_ema.pop(stat_id, None)
                     self._footer_provider_slow_streak.pop(stat_id, None)

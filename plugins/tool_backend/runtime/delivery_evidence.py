@@ -132,7 +132,12 @@ def _receipt(source, name, args, data, workdir):
         state = "complete" if matched is True else "mismatch" if matched is False else "unchecked"
         return Receipt((source, "file", _digest(os.path.normcase(path))), state, action)
     if source == _CORE and name == "bash" and "test_summary" in data:
-        return _test_receipt(action, str(args.get("command") or ""), workdir, data)
+        from .capability_acceptance import is_test_inspection
+
+        command = str(args.get("command") or "")
+        if not is_test_inspection(command):
+            return _test_receipt(action, command, workdir, data)
+        return None
     if source == "plugin:system-ptc" and name == "programmatic":
         if data.get("child_failures") or data.get("result_budget_exhausted"):
             # 子调用统计描述一次尝试，不代表用户要求的最终状态。仍保留核查和防重依据。
@@ -146,7 +151,10 @@ def _receipt(source, name, args, data, workdir):
 class TurnEvidence:
     """工具线程只提交小回执，worker 按已配对的返回串行消费。无历史读写。"""
 
-    def __init__(self):
+    def __init__(self, *, requested_tests=False):
+        self.requested_tests = requested_tests
+        self.test_seen = False
+        self.edit_seen = False
         self.activity: dict | None = None
         self.repair = ""
         self._lock = threading.Lock()
@@ -187,6 +195,14 @@ class TurnEvidence:
             receipt = Receipt((entry.source, kind, identity), state, action)
         else:
             receipt = _receipt(entry.source or "", entry.name, args, getattr(result, "data", None), str(workdir))
+            if receipt is None and self.requested_tests and entry.name == "bash" and result.success is False:
+                from .capability_acceptance import is_test_command, is_test_inspection
+
+                command = args.get("command")
+                if isinstance(command, str) and is_test_command(command) and not is_test_inspection(command):
+                    # 有调用来源及工作目录时，非结构化失败也可由后续同范围的真实测试核销。
+                    action = _identity(entry.source or "", entry.name, args)
+                    receipt = _test_receipt(action, command, str(workdir), {"exit_code": 1, "test_summary": "failed"})
         if receipt:
             with self._lock:
                 if len(self._received) < 128 and call_id not in self._received:
@@ -216,12 +232,34 @@ class TurnEvidence:
         self._stalled = 0
         # 同一并发批次无先后保证。成功只能核销批次开始前的旧失败。
         previous_tests = [r for r in self.open.values() if r.target[1] == "test"]
+        changed = self.requested_tests and any(
+            isinstance(item, dict) and item.get("tool_call_id") and item.get("success") is True
+            and ToolNameMapper.to_native(item.get("name") or "") in _FILE
+            for item in results
+        )
+        if changed:
+            # 与写入同批的测试没有可证明的先后关系；旧版本通过不能代替复测。
+            self.edit_seen = True
+            self.test_seen = False
         for item in results:
             if not isinstance(item, dict) or not item.get("tool_call_id"):
                 continue
             name = ToolNameMapper.to_native(item.get("name") or "")
             receipt = received.pop(item["tool_call_id"], None)
             success = item.get("success") is True
+            # 插件或适配器可能只返回调用状态，而没有结构化测试回执。仅在
+            # 用户明确要求测试且命令可识别时记录；成功的普通 shell 命令不能核销。
+            if self.requested_tests and name == "bash" and receipt is None:
+                from .capability_acceptance import is_test_command, is_test_inspection
+
+                args = item.get("arguments")
+                command = args.get("command") if isinstance(args, dict) else None
+                if not success and isinstance(command, str) and is_test_command(command) and not is_test_inspection(command):
+                    action = _identity("untyped", name, {"command": command})
+                    target = ("untyped", "test", action[-1])
+                    receipt = Receipt(target, "test_failed", action)
+                # 未提供可信的测试摘要：成功调用只能证明命令返回，不能证明测试通过。
+                # 不挂起新的回执，后续实际测试仍可为本轮提供通过证据。
             if receipt and receipt.action[1] == name:
                 state = receipt.state
                 if receipt.target[1] == "attempt":
@@ -231,6 +269,9 @@ class TurnEvidence:
                 prior = self.open.get(receipt.target)
                 if state == "complete" and success:
                     if receipt.target[1] == "test":
+                        if changed:
+                            continue
+                        self.test_seen = True
                         for old in previous_tests:
                             if self.open.get(old.target) is old and receipt.covers(old):
                                 self.open.pop(old.target)
@@ -264,7 +305,7 @@ class TurnEvidence:
                         self._blocked.add(receipt.action)
 
     def needs_check(self):
-        return bool(self.repair or self.outcome_states())
+        return bool(self.repair or self.outcome_states() or (self.requested_tests and not self.test_seen))
 
     def outcome_states(self):
         # 尝试记录供防重逻辑使用，不能独立证明用户的交付目标失败。
@@ -281,7 +322,23 @@ class TurnEvidence:
         self.activity = None
         if self.repair:
             return self.repair
-        if reasons := self.outcome_states():
+        reasons = self.outcome_states()
+        if reasons:
             self.activity = {"kind": "verification", "reasons": reasons}
+        # 不把任意工具的成功当成测试成功；只有明确要求测试时才补充遗漏的
+        # 步骤，但已有测试失败回执时，即使测试是附带操作也不能声称通过。
+        tests = list(dict.fromkeys(r.state for r in self.open.values() if r.target[1] == "test"))
+        if tests or (self.requested_tests and not self.test_seen):
+            from .capability_delivery import test_gap_answer
+
+            note = "。".join(DELIVERY_REASONS[state] for state in tests) if tests else DELIVERY_REASONS["unknown"]
+            report_gap = self.requested_tests and bool(tests or self.edit_seen or (events.review and events.review.successful))
+            checked = events.review.check(draft) if events.review and (events.review.field or events.review.raw) else draft
+            answer = test_gap_answer(checked, note, report_gap=report_gap)
+            if answer != draft:
+                if not tests:
+                    self.activity = {"kind": "verification", "reasons": [*reasons, "unknown"]}
+                return answer
+        if reasons:
             return draft
         return events.review.check(draft) if events.review else draft

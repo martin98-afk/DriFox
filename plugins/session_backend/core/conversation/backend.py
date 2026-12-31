@@ -403,7 +403,7 @@ class ChatBackend:
         self._logged_turns: set[str] = set()
         self._runner_writing_sid = ""
         self._runner_persist_condition = threading.Condition(threading.RLock())
-        self._runner_persist_pending: dict[str, tuple[dict, list[str]]] = {}
+        self._runner_persist_pending: dict[str, tuple[dict, list[tuple[str, str]]]] = {}
         self._runner_persist_worker_running = False
         self._runner_persist_closing = False
         # 每会话引擎工厂（测试注入；None 时走默认 UIEngine 工厂）
@@ -423,6 +423,7 @@ class ChatBackend:
         self._ui_subscription = None
         # 后台会话终态回调（session_id, event_name）：团队邮件按会话收尾（main_widget 注入）
         self._session_terminal_hook = None
+        self._session_terminal_with_request = False
 
         # 核心组件（后端自己创建）
         self._session_manager: Optional[SessionManager] = None
@@ -1493,9 +1494,13 @@ class ChatBackend:
 
             svc = self._service_instance()
             runner = SessionRunner(sid, session, engine, svc)
+            if getattr(self, "_api_session_id", "") == sid:
+                runner.exclusive_request_id = self._api_request_id
             self._session_runners[sid] = runner
-            if hasattr(svc, "attach_runner"):
-                svc.attach_runner(sid, runner)
+            if hasattr(svc, "attach_runner") and svc.attach_runner(sid, runner) is False:
+                self._session_runners.pop(sid, None)
+                runner.cleanup()
+                return None
             return runner
 
     def _load_session_from_history(self, session_id: str):
@@ -2001,14 +2006,14 @@ class ChatBackend:
                     bool(getattr(runner, "busy", False)) or self.session_snapshot(session_id).get("pending_turn_ids")
                 ):
                     try:
-                        self._handle_runner_event(session_id, name, args)
+                        self._handle_runner_event(session_id, name, args, request_id=request_id)
                     except Exception as exc:  # noqa: BLE001 - final persistence is best effort
                         logger.warning(f"[ChatBackend] 会话 runner 落盘失败 {name}: {exc}")
                     if request_id:
                         self._deferred_runner_terminal.emit(session_id, name, args, request_id)
                     return
             try:
-                self._handle_runner_event(session_id, name, args)
+                self._handle_runner_event(session_id, name, args, request_id=request_id)
             except Exception as exc:  # 无头收尾失败不得拦事件发布
                 logger.warning(f"[ChatBackend] 会话 runner 落盘失败 {name}: {exc}")
             try:
@@ -2052,7 +2057,7 @@ class ChatBackend:
         except Exception:  # noqa: BLE001 - a missing id makes the terminal event unsafe to publish
             return ""
 
-    def _handle_runner_event(self, session_id: str, name: str, args: tuple) -> None:
+    def _handle_runner_event(self, session_id: str, name: str, args: tuple, *, request_id: str = "") -> None:
         """会话 runner 引擎的无头收尾（后台会话不经过主窗口 UI 回调）。
 
         - ``messages_updated``：worker 快照与当前 session.messages 合并后写回并持久化；
@@ -2173,7 +2178,7 @@ class ChatBackend:
         terminal_event = name if name in ("stream_finished", "error") else ""
         if terminal_event:
             self._runner_partial_persist_at.pop(session_id, None)
-        self._persist_runner_session(session, asynchronous=True, terminal_event=terminal_event)
+        self._persist_runner_session(session, asynchronous=True, terminal_event=terminal_event, request_id=request_id)
         if terminal_event:
             try:
                 runner._run_started_at = None
@@ -2221,11 +2226,14 @@ class ChatBackend:
         stamped[target_index] = patched
         return stamped
 
-    def set_session_terminal_hook(self, hook: Optional[Callable[[str, str], None]]) -> None:
-        """登记后台会话终态回调（session_id, event_name）——团队邮件按会话收尾用。"""
+    def set_session_terminal_hook(self, hook: Optional[Callable[..., None]], *, include_request_id=False) -> None:
+        """登记后台会话终态回调；原有两参数接口保留，前端可选择携带请求号。"""
         self._session_terminal_hook = hook
+        self._session_terminal_with_request = include_request_id
 
-    def _persist_runner_session(self, session, *, asynchronous: bool = False, terminal_event: str = "") -> None:
+    def _persist_runner_session(
+        self, session, *, asynchronous: bool = False, terminal_event: str = "", request_id: str = "",
+    ) -> None:
         """保存 runner 会话快照，SQLite 历史由单一后台队列串行落盘。"""
         hm = self._history_manager
         sid = str(getattr(session, "session_id", "") or "") if session is not None else ""
@@ -2233,13 +2241,13 @@ class ChatBackend:
             return
         if hm is None or getattr(session, "is_temp", False):
             if terminal_event:
-                self._runner_persistence_finished.emit(sid, terminal_event)
+                self._runner_persistence_finished.emit(sid, terminal_event, request_id)
             return
 
         messages = list(getattr(session, "messages", None) or [])
         if not messages:
             if terminal_event:
-                self._runner_persistence_finished.emit(sid, terminal_event)
+                self._runner_persistence_finished.emit(sid, terminal_event, request_id)
             return
 
         # 会话级元数据（模型选择等）随会话落盘；_ 前缀临时态不持久化。
@@ -2290,14 +2298,14 @@ class ChatBackend:
             snapshot["compaction_cache"] = copy.deepcopy(snapshot["compaction_cache"])
             snapshot["metadata"] = copy.deepcopy(metadata)
             snapshot["team_meta"] = copy.deepcopy(team_meta)
-            self._queue_runner_session_persist(hm, snapshot, terminal_event)
+            self._queue_runner_session_persist(hm, snapshot, (terminal_event, request_id) if terminal_event else None)
             return
 
         self._write_runner_session_snapshot(hm, snapshot)
         if terminal_event:
-            self._runner_persistence_finished.emit(sid, terminal_event)
+            self._runner_persistence_finished.emit(sid, terminal_event, request_id)
 
-    def _queue_runner_session_persist(self, history_manager, snapshot: dict, terminal_event: str) -> None:
+    def _queue_runner_session_persist(self, history_manager, snapshot: dict, terminal_event: tuple[str, str] | None) -> None:
         sid = snapshot["session_id"]
         start_worker = False
         save_inline = False
@@ -2317,7 +2325,7 @@ class ChatBackend:
         if save_inline:
             self._write_runner_session_snapshot(history_manager, snapshot)
             if terminal_event:
-                self._runner_persistence_finished.emit(sid, terminal_event)
+                self._runner_persistence_finished.emit(sid, *terminal_event)
             return
 
         if not start_worker:
@@ -2350,9 +2358,11 @@ class ChatBackend:
             finally:
                 with self._runner_persist_condition:
                     self._runner_writing_sid = ""
-            for event_name in terminal_events:
+            for terminal in terminal_events:
                 try:
-                    self._runner_persistence_finished.emit(sid, event_name)
+                    # 热更前积压的旧终态只有事件名，不能让其打断整个落盘队列。
+                    event_name, request_id = (terminal, "") if isinstance(terminal, str) else terminal
+                    self._runner_persistence_finished.emit(sid, event_name, request_id)
                 except RuntimeError:
                     # Backend 已销毁，终态回调不再有 UI 宿主。
                     pass
@@ -2423,14 +2433,18 @@ class ChatBackend:
         except Exception as exc:  # noqa: BLE001 - persist errors never break runner event delivery
             logger.warning(f"[ChatBackend] 后台会话落盘失败 {sid[:8]}: {exc}")
 
-    def _on_runner_persistence_finished(self, session_id: str, event_name: str) -> None:
+    def _on_runner_persistence_finished(self, session_id: str, event_name: str, request_id: str = "") -> None:
         if self._runner_persist_closing:
             return
         hook = getattr(self, "_session_terminal_hook", None)
         if not callable(hook):
             return
         try:
-            hook(str(session_id or ""), event_name)
+            args = (str(session_id or ""), event_name)
+            if getattr(self, "_session_terminal_with_request", False):
+                hook(*args, request_id)
+            else:
+                hook(*args)
         except Exception as exc:  # noqa: BLE001 - host cleanup must not block event delivery
             logger.debug(f"[ChatBackend] 会话终态回调失败 {str(session_id)[:8]}: {exc}")
 
@@ -2454,9 +2468,29 @@ class ChatBackend:
     @staticmethod
     def _followup_options(options):
         allowed = {"_raw_input_text", "_input_attachments", "_image_attachments", "_user_content",
-                   "_session_refs", "_hook_event"}
+                   "_session_refs", "_hook_event", "_team_mail", "_turn_prompt"}
         if options.keys() - allowed:
             raise ValueError("未知的排队消息字段")
+        if "_turn_prompt" in options:
+            prompt = options["_turn_prompt"]
+            if options.get("_hook_event") or not isinstance(prompt, dict) or len(prompt) != 1:
+                raise ValueError("无效的排队命令或技能")
+            kind, fields = next(iter(prompt.items()))
+            allowed_fields = {"command": {"command_name", "prompt_text", "remainder"},
+                              "skill": {"name", "content", "workspace", "remainder"}}
+            required_fields = {"command": {"command_name", "prompt_text"}, "skill": {"name", "content"}}
+            if (kind not in allowed_fields or not isinstance(fields, dict) or
+                fields.keys() - allowed_fields[kind] or required_fields[kind] - fields.keys() or
+                not all(isinstance(value, str) for value in fields.values())):
+                raise ValueError("无效的排队命令或技能")
+        if "_team_mail" in options:
+            from .message_content import team_mail_envelope
+
+            # 任务邮件与普通用户续发共用队列，保留任务 ID 和归属，不能把它降级成普通文本。
+            envelope = team_mail_envelope(options["_team_mail"])
+            if options.get("_hook_event") != "TeamMail" or not envelope.get("id"):
+                raise ValueError("无效的排队团队邮件")
+            return dict(options, _team_mail=envelope)
         return options
 
     def queue_message(self, sid, request_id, text, options, *, _settled=None):
@@ -2511,6 +2545,7 @@ class ChatBackend:
                 request_id=request_id,
                 allow_blank=allow_blank,
                 require_runner=True,
+                expected_runner=runner,
                 **extra,
             )
 
@@ -3496,7 +3531,8 @@ class ChatBackend:
                 project = str(getattr(self, "_current_project", "") or "")
             kwargs.setdefault("project", project)
             try:
-                svc.send(sid, text, request_id=request_id, allow_blank=blank, require_runner=True, **kwargs)
+                svc.send(sid, text, request_id=request_id, allow_blank=blank, require_runner=True,
+                         expected_runner=runner, **kwargs)
             except Exception:  # noqa: BLE001 - 异常交由 service 收口为 error/run_finished
                 logger.exception(f"[ChatBackend] 当前会话发送失败 {sid[:8]}")
                 return False

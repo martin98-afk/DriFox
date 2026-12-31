@@ -346,16 +346,21 @@ class SettingResults(ChoiceMarkMixin, QListView):
             # 相邻关键词可能命中完全相同的候选。Qt 对同一个 currentIndex 不会重新滚动。
             self.scrollToTop()
 
-    def _select(self, row):
+    def _select(self, row, *, ensure_visible=False):
         model = self._rows
         model.ensure_row(row)
-        self.setCurrentIndex(model.index(row - model.start, 0))
+        index = model.index(row - model.start, 0)
+        self.setCurrentIndex(index)
+        viewport = self.viewport()
+        if ensure_visible and viewport is not None and not viewport.rect().contains(self.visualRect(index)):
+            # 首次补齐后 Qt 可能按扩充前的范围滚到错误位置，重新露出键盘目标。
+            self.scrollTo(index, QAbstractItemView.EnsureVisible)
 
     def move_result(self, delta):
         model = self._rows
         if not model.items:
             return None
-        self._select((self._active + delta) % len(model.items))
+        self._select((self._active + delta) % len(model.items), ensure_visible=True)
         return self.current_item()
 
     def move_page(self, direction):
@@ -364,10 +369,17 @@ class SettingResults(ChoiceMarkMixin, QListView):
         if viewport is None or not self._rows.items:
             return None
         height = viewport.height()
+        current = self.currentIndex()
+        if direction < 0 and not self._rows.start and current.isValid():
+            # 第一屏最后一行可能只显示了一部分。PageDown 会为它略滚动，
+            # 此时再按 PageUp 应回到全局首项，而不是新视口的第二行。
+            if self._bar.value() + self.visualRect(current).top() < height:
+                self._select(0, ensure_visible=True)
+                return self.current_item()
         first = self.indexAt(QPoint(1, 0))
         last = self.indexAt(QPoint(1, height - 1))
         count = last.row() - first.row() if last.isValid() else self._rows.rowCount() - first.row() - 1
-        self._select(max(0, min(len(self._rows.items) - 1, self._active + direction * max(1, count))))
+        self._select(max(0, min(len(self._rows.items) - 1, self._active + direction * max(1, count))), ensure_visible=True)
         return self.current_item()
 
 

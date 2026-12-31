@@ -546,8 +546,9 @@ def test_project_snapshot_includes_evicted_rows_and_rejects_membership_change(st
     assert manager.export_project_archive("默认项目", output_path=str(target))
     with ZipFile(target) as archive:
         assert len([name for name in archive.namelist() if name.startswith("sessions/")]) == 3
+    versions = {sid: engine.read_for_archive(sid)[1] for sid in ids}
     assert store.save_session(_session("d", [_msg("user", "归档期间新增")]))
-    assert manager._cleanup_archived_project("默认项目", len(ids), list(ids)) is None
+    assert manager._cleanup_archived_project("默认项目", len(ids), versions) is None
     assert {row["session_id"] for row in engine.project_records("默认项目")} == ids | {"d"}
     monkeypatch.setattr(engine, "project_records", lambda project: None)
     with pytest.raises(OSError):
@@ -567,3 +568,202 @@ def test_project_cleanup_rolls_back_related_data_on_failure(store, tmp_path):
     assert store.get_session_header("a")
     assert store.project_workdir.get("默认项目") == tmp_path.as_posix()
     assert store.get_file_operations_by_call_id("a", "call")
+
+
+def test_project_export_uses_committed_membership_not_stale_cache(store, monkeypatch, tmp_path):
+    from importlib import import_module
+    from zipfile import ZipFile
+    import json
+
+    from plugins.storage_backend.utils.history_manager import HistoryManager
+
+    engine = import_module("plugins.system-storages.storages.sqlite").SqliteStorageEngine()
+    monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
+    manager = HistoryManager()
+    manager._session_store = engine
+    manager._use_sqlite = True
+    assert store.save_session(dict(_session("moved", [_msg("user", "其他项目正文")]), project="A"))
+    assert store.save_session(dict(_session("kept", [_msg("user", "本项目正文")]), project="A"))
+    manager._history_sessions = store.get_sessions_lightweight(limit=100)
+    manager._history_loaded = True
+    manager._refresh_db_signature()
+    # 绕过旧历史缓存模拟另一写入端已提交移动。
+    assert store.update_session_project("moved", "B")
+    assert {row["session_id"] for row in manager._project_records("A")} == {"kept"}
+    target = tmp_path / "project.zip"
+    assert manager.export_project_archive("A", output_path=str(target))
+    with ZipFile(target) as archive:
+        members = [json.loads(archive.read(name)) for name in archive.namelist() if name.startswith("sessions/")]
+        assert [record["session_id"] for record in members] == ["kept"]
+        assert members[0]["messages"][0]["content"] == "本项目正文"
+
+    original_bytes = target.read_bytes()
+    read_full = manager._load_session_from_store
+
+    def move_before_full_read(sid):
+        assert store.update_session_project(sid, "B")
+        return read_full(sid)
+
+    monkeypatch.setattr(manager, "_load_session_from_store", move_before_full_read)
+    assert manager.export_project_archive("A", output_path=str(target)) is None
+    assert target.read_bytes() == original_bytes
+    assert not list(tmp_path.glob(".*.tmp"))
+    assert not manager._project_records("A")
+
+    # 未成功提交的新会话不能静默从整组操作中漏掉，等待明确的保存结果。
+    manager._failed_records["pending"] = dict(_session("pending", [_msg("user", "未提交")]), project="A")
+    with pytest.raises(OSError, match="尚未提交"):
+        manager._project_records("A")
+    manager._failed_records.clear()
+
+
+def test_partial_archive_only_deletes_current_project_members(store, monkeypatch, tmp_path):
+    from importlib import import_module
+    from plugins.storage_backend.utils.history_manager import HistoryManager
+
+    engine = import_module("plugins.system-storages.storages.sqlite").SqliteStorageEngine()
+    monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
+    manager = HistoryManager()
+    manager._session_store = engine
+    manager._use_sqlite = True
+    for sid in ("moved", "same", "failed"):
+        assert store.save_session(dict(_session(sid, [_msg("user", sid)]), project="A"))
+    snapshots = manager._project_records("A")
+    snap = next(row for row in snapshots if row["session_id"] == "moved")
+    versions = {sid: engine.read_for_archive(sid)[1] for sid in ("moved", "same")}
+    assert store.update_session_project("moved", "B")
+    written = []
+    monkeypatch.setattr(manager, "_write_archive_file", lambda record, **kw: written.append(record) or True)
+    assert not manager._write_archive_snapshot(snap, project_name="A")
+    assert not written
+    assert manager._cleanup_archived_project("A", 3, versions) == ["same"]
+    assert store.get_session_header("moved")["project"] == "B"
+    assert store.get_session_header("same") is None
+    assert store.get_session_header("failed")["project"] == "A"
+
+
+@pytest.mark.parametrize("change", ["message", "stream"])
+@pytest.mark.parametrize("scope", ["full", "partial", "single"])
+def test_archive_same_id_new_commit_is_preserved(store, monkeypatch, tmp_path, change, scope):
+    """真实归档文件写完后由另一 Python 进程更新同项目同 ID，禁止删掉新正文。"""
+    from importlib import import_module
+    from subprocess import run
+    from sys import executable
+
+    from plugins.storage_backend.store.archive_codec import archive_paths, read_session_archive
+    from plugins.storage_backend.utils.history_manager import HistoryManager
+
+    engine = import_module("plugins.system-storages.storages.sqlite").SqliteStorageEngine()
+    monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
+    manager = HistoryManager()
+    manager._session_store = engine
+    manager._use_sqlite = True
+    manager._history_loaded = True
+    manager.archive_dir = tmp_path / "archives"
+    manager.archive_dir.mkdir()
+    assert store.save_session(_session("s", [_msg("user", "old")]))
+    assert store.save_session(_session("unchanged", [_msg("user", "keep")]))
+    snapshots = manager._archive_snapshots(manager._project_records("默认项目"))
+    versions = {snap["session_id"]: manager._write_archive_snapshot(snap, project_name="默认项目") for snap in snapshots}
+    assert all(versions.values())
+    archive = next(path for path in archive_paths(manager.archive_dir) if path.name.endswith("_s.jsonl.zst"))
+    assert [msg["content"] for msg in read_session_archive(archive)["messages"]] == ["old"]
+
+    script = """
+from pathlib import Path
+import sys
+from drifox_zero import configure
+configure(Path.cwd())
+from plugins.storage_backend.store.session_store import SessionStore
+from tests.core.test_session_extras import _session, _msg
+store = SessionStore(sys.argv[1])
+assert store.is_initialized
+if sys.argv[2] == 'message':
+    assert store.save_session(_session('s', [_msg('user', 'old'), _msg('assistant', 'new committed message')]))
+else:
+    assert store.append_stream_part('s', 'content', 'new committed message', '', '')
+store.close()
+"""
+    child = run([executable, "-c", script, str(store._db_dir), change], capture_output=True, text=True, timeout=20)
+    assert child.returncode == 0, child.stderr
+    assert [msg["content"] for msg in store.get_full_messages("s")] == ["old", "new committed message"]
+    if scope == "full":
+        assert manager._cleanup_archived_project("默认项目", 2, versions) is None
+        assert store.get_session_header("unchanged")
+    elif scope == "partial":
+        assert manager._cleanup_archived_project("默认项目", 3, versions) == ["unchanged"]
+        assert store.get_session_header("unchanged") is None
+    else:
+        assert not manager._delete_archived_version("s", versions["s"])
+        assert manager._delete_archived_version("unchanged", versions["unchanged"])
+    assert [msg["content"] for msg in store.get_full_messages("s")] == ["old", "new committed message"]
+    assert [msg["content"] for msg in read_session_archive(archive)["messages"]] == ["old"]
+
+
+def test_archive_legacy_backend_without_version_contract_fails_closed(store, monkeypatch):
+    from types import SimpleNamespace
+    from plugins.storage_backend.utils.history_manager import HistoryManager
+
+    monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
+    manager = HistoryManager()
+    manager._use_sqlite = True
+    deleted = []
+    manager._session_store = SimpleNamespace(
+        force_cleanup_project=lambda project: deleted.append(project) or True,
+        delete_session=lambda sid: deleted.append(sid) or True,
+    )
+    assert not manager._write_archive_snapshot(_session("a", [_msg("user", "not versioned")]))
+    assert manager._cleanup_archived_project("默认项目", 1, {"a": "old"}) is None
+    assert manager._cleanup_archived_project("默认项目", 2, {"a": "old"}) == []
+    assert not manager._delete_archived_version("a", "old") and not deleted
+
+
+
+def test_archive_legacy_blob_preserves_full_messages_and_refuses_unmigrated_extras(store, monkeypatch, tmp_path):
+    from plugins.storage_backend.store.archive_codec import archive_paths, read_session_archive
+    from plugins.storage_backend.store.serde import serialize
+    from plugins.storage_backend.utils.history_manager import HistoryManager
+
+    monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
+    manager = HistoryManager()
+    manager._use_sqlite = True
+    manager._session_store = store
+    manager.archive_dir = tmp_path / "legacy-archives"
+    manager.archive_dir.mkdir()
+    msgs = [_msg("tool", f"tool{i}", arguments={"query": i}, diff="diff", name="edit", tool_call_id=f"c{i}")
+            for i in range(7)]
+    msgs.append(_msg("user", [{"type": "image_url", "image_url": {"url": "data:image/png;base64,original"}}]))
+    assert store.save_session(_session("legacy", msgs))
+    # 模拟旧版本整体消息 BLOB，工具参数与图片仍在归档内容中。
+    with store._db.atomic_write() as conn:
+        conn.execute("UPDATE sessions SET messages=? WHERE session_id='legacy'", (serialize(msgs),))
+    snapshot = manager._write_archive_snapshot({"session_id": "legacy"})
+    assert snapshot
+    path = list(archive_paths(manager.archive_dir))[0]
+    archived = read_session_archive(path)["messages"]
+    assert [m["arguments"] for m in archived[:-1]] == [m["arguments"] for m in msgs[:-1]]
+    assert archived[-1]["content"] == msgs[-1]["content"]
+    # 若兼容旧写入端在快照之后产生独立 extras，必须拒绝条件删除。
+    with store._db.atomic_write() as conn:
+        conn.execute("CREATE TABLE session_msg_extras(session_id TEXT, data BLOB)")
+        conn.execute("INSERT INTO session_msg_extras VALUES ('legacy', ?)", (b"unmigrated",))
+    assert not manager._delete_archived_version("legacy", snapshot)
+    assert not manager._write_archive_snapshot({"session_id": "legacy"})
+    assert store.get_session_header("legacy")
+
+
+
+def test_archive_pending_write_is_not_cancelled(store, monkeypatch):
+    from plugins.storage_backend.utils.history_manager import HistoryManager
+
+    monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
+    manager = HistoryManager()
+    manager._session_store = store
+    manager._use_sqlite = True
+    assert store.save_session(_session("pending", [_msg("user", "committed")]))
+    manager._pending_save_session_id = "pending"
+    assert manager._dispatch_archive_task([{"session_id": "pending"}]) == 0
+    assert manager._pending_save_session_id == "pending"
+    assert not manager._write_archive_snapshot({"session_id": "pending"})
+    assert store.get_session_header("pending")
+    manager._pending_save_session_id = None

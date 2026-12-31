@@ -122,6 +122,7 @@ class Client:
         self.backend = ChatBackend(window_id=scope_id)
         self._window_id = scope_id
         self.listeners = {}
+        self.api_turn = None
         self.open_threads = {}  # 仅保留后台会话索引，正文随 runner 释放。
         self.disconnect = []
 
@@ -167,6 +168,14 @@ class Client:
         return self.backend.save_messages_to_session(messages, task_prompt)
 
     def close(self):
+        if self.api_turn is not None:
+            try:
+                self.backend.bind_service().cancel_request(*self.api_turn)
+            except Exception:
+                # 连接销毁必须继续释放其它资源。
+                from loguru import logger
+
+                logger.exception("本地 API 回合取消失败")
         for stop in reversed(self.disconnect):
             stop()
         self.listeners.clear()
@@ -236,8 +245,11 @@ class Client:
         elif event in ("model", "session_model", "prepare_attachments"):
             self.listeners[event] = callback
             release = partial(self.listeners.pop, event, None)
-        elif event == "terminal":
-            backend.set_session_terminal_hook(callback)
+        elif event in ("terminal", "terminal_with_request"):
+            if event == "terminal_with_request":
+                backend.set_session_terminal_hook(callback, include_request_id=True)
+            else:
+                backend.set_session_terminal_hook(callback)
             release = partial(backend.set_session_terminal_hook, None)
         elif event == "persist":
             backend.set_internal_delivery_persistor(callback)
@@ -253,8 +265,38 @@ class Client:
 
         return stop
 
+    def _submit_api_turn(self, sid, request_id, text):
+        """一次原子 owner 调用：从权威历史读取、独占挂接并提交明确的请求 ID。"""
+        backend = self.backend
+        service = backend.bind_service()
+        if self.api_turn is not None or not sid or not request_id:
+            raise ValueError("无效的本地 API 会话请求")
+        status = service.snapshot(sid)
+        if status.get("running") or status.get("queued") or service.runner_of(sid) is not None:
+            raise RuntimeError("会话已由其他前端接管或正在生成，请稍后重试")
+        record = backend.history_manager.get_session_by_session_id(sid, cache_messages=False)
+        session = backend._session_from_history_record(sid, record)
+        if session is None or session.session_id != sid or session.metadata.get("background_owner"):
+            raise PermissionError("无法接管该会话")
+        self.api_turn = sid, request_id
+        backend._api_session_id, backend._api_request_id = self.api_turn
+        backend.set_current_session(session)
+        accepted = backend.send_to_session(
+            sid, text, session=session, request_id=request_id, title=session.name,
+            project=session.originating_project, _interactive_permissions=True, _excluded_tools=("question",),
+        )
+        if not accepted:
+            raise RuntimeError("会话引擎未能接受本次消息")
+        return True
+
     def command(self, name, *args, **kwargs):
         backend = self.backend
+        if name == "submit_api_turn":
+            return self._submit_api_turn(*args, **kwargs)
+        if name == "cancel_api_turn":
+            if self.api_turn != tuple(args):
+                return False
+            return backend.bind_service().cancel_request(*self.api_turn)
         if name == "send_message_to_engine" and "_turn_context" in kwargs:
             from .session_actions import edit
 

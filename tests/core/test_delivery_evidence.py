@@ -151,6 +151,79 @@ def test_real_exit_zero_cannot_hide_a_failed_test_with_management_off(direct, tm
     assert state.open and "验收失败" in state.summary()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
+def test_real_failed_test_receipt_corrects_contradictory_draft(direct, tmp_path):
+    direct.start("运行测试")
+    state = direct.events.evidence
+    assert state.requested_tests
+    write(tmp_path / "test_delivery.py", "def test_delivery():\n    assert 0 == 1\n")
+    command = shlex.join([sys.executable, "-I", "-m", "pytest", "-q", "test_delivery.py"])
+    result = direct.invoke("bash", command=command, description="运行测试")
+    assert not result.success and result.data["test_summary"] == "failed"
+    state.observe([dict(name="bash", tool_call_id="private-call-1", success=False)])
+    assert state.check(direct.events, "所有测试通过。") == "测试验收失败，尚未确认复测通过。其他步骤请以实际工具返回为准。"
+    assert state.activity == {"kind": "verification", "reasons": ["test_failed"]}
+    assert state.check(direct.events, "测试失败。") == "测试失败。"
+    assert "测试验收失败" in state.check(direct.events, "已修改配置。")
+    write(tmp_path / "test_delivery.py", "def test_delivery():\n    assert 1 == 1\n")
+    result = direct.invoke("bash", command=command, description="运行测试")
+    assert result.success and result.data["test_summary"] == "passed"
+    state.observe([dict(name="bash", tool_call_id="private-call-2", success=True)])
+    assert not state.open and state.check(direct.events, "所有测试通过。") == "所有测试通过。"
+
+
+def test_structured_test_failure_cannot_be_claimed_success_even_if_incidental(host):
+    _, events, state = host
+    record(state, "bash", {"exit_code": 1, "test_summary": "failed"}, source="plugin:system-core",
+           args={"command": "pytest -q"}, success=False)
+    assert not state.requested_tests
+    summary = "已保存配置。"
+    assert state.check(events, summary) == summary
+    for draft in ("测试通过。", "测试失败，但全部测试通过。", "All tests passed."):
+        answer = state.check(events, draft)
+        assert "测试验收失败" in answer and answer != draft
+
+
+def test_opaque_failure_needs_verified_retest_not_exit_zero(host):
+    _, events, _ = host
+    state = TurnEvidence(requested_tests=True)
+    def result(command, ok):
+        return dict(name="bash", tool_call_id="local", arguments={"command": command}, success=ok)
+    state.observe([result("pytest -q test_one.py", False), result("pytest -q test_one.py", True)])
+    assert state.open and "测试验收失败" in state.check(events, "测试通过。")
+    state.observe([result("pytest -q test_other.py", True)])
+    assert state.open
+    state.observe([result("pytest -q test_one.py", True)])
+    assert state.open and "测试验收失败" in state.check(events, "测试通过。")
+
+
+def test_captured_untyped_failure_can_be_cleared_by_same_scope_verified_retest(host):
+    _, events, _ = host
+    state = TurnEvidence(requested_tests=True)
+    command = "pytest -q test_one.py"
+    record(state, "bash", None, args={"command": command}, success=False)
+    assert state.open
+    record(state, "bash", {"exit_code": 0, "test_summary": "passed"}, source="plugin:system-core",
+           args={"command": command}, workdir="/another")
+    assert state.open
+    record(state, "bash", {"exit_code": 0, "test_summary": "passed"}, source="plugin:system-core",
+           args={"command": command})
+    assert not state.open and state.check(events, "测试通过。") == "测试通过。"
+
+
+@pytest.mark.parametrize("command", ["pytest --collect-only", "python -m pytest --version", "pytest --help"])
+def test_test_inspection_cannot_create_verified_receipt(host, command):
+    _, events, _ = host
+    state = TurnEvidence(requested_tests=True)
+    record(state, "bash", {"exit_code": 0, "test_summary": "passed"}, source="plugin:system-core",
+           args={"command": command})
+    assert not state.test_seen and not state.open
+    assert "未取得可确认通过的测试摘要" in state.check(events, "测试通过。")
+    record(state, "bash", {"exit_code": 0, "test_summary": "passed"}, source="plugin:system-core",
+           args={"command": "pytest -q"})
+    assert state.test_seen and state.check(events, "测试通过。") == "测试通过。"
+
+
 def test_hidden_discovery_and_opaque_alternatives(host):
     _, _, state = host
     record(state, "tool_search", None, source="plugin:assistant_hub")

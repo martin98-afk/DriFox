@@ -160,6 +160,91 @@ def test_hook_subscription_is_optional_and_disposed(services, monkeypatch):
     assert len(received) == 2
 
 
+def test_remote_hook_subscriptions_reclaim_idle_leases_and_do_not_block_worker(monkeypatch):
+    import socket
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from drifox_zero.distribution import primary_surface
+    from drifox_zero.process_pool import ProcessPool
+
+    key = PREFIX + "subscribe"
+    surface = primary_surface()
+    cls = importlib.import_module("plugins.fox-runtime.services").HookSubscriptions
+    row = None
+
+    def read(*args, **kwargs):
+        return row
+
+    subscriptions = cls(read)
+    timer = Mock()
+    monkeypatch.setitem(vars(sdk), "MainTimer", lambda *args, **kwargs: timer)
+    # This is the worker owner thread of the test socketpair; no Qt event loop is required.
+    monkeypatch.setitem(vars(sdk), "is_main_thread", lambda: True)
+    monkeypatch.setattr(CapabilityRegistry, "resolve_declared", lambda _, owner: {key} if owner == "viewer" else set())
+    left, right = socket.socketpair()
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 3
+        while not predicate():
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_callback(_):
+        entered.set()
+        release.wait(3)
+
+    with ThreadPoolExecutor(1) as loop:
+        host = ProcessPool(left, registry=CapabilityRegistry(), post=loop.submit)
+        worker = ProcessPool(right, worker=True, registry=CapabilityRegistry(), post=loop.submit)
+        try:
+            for node in (host, worker):
+                node.install([(key, surface, "worker", None)], {})
+                node.ready = True
+                node.channel.start()
+            worker.registry.register(key, lambda _: subscriptions.subscribe, surface=surface, owner="fox-runtime")
+            pool = host.registry.build_pool(host=None, plugin="viewer", surface=surface)
+            wait_for(lambda: key in pool)
+
+            # Use the documented inject form. Retiring a branch may invalidate the returned
+            # remote cleanup before it can be called, so lease retirement must stop the timer.
+            branch = pool.branch(key)
+            branch.inject([], lambda ready: ready[key]("idle", lambda _: None), optional=[key])
+            assert len(subscriptions.listeners) == 1 and len(worker.leases) == 1
+            branch.close()
+            wait_for(lambda: not worker.leases and not subscriptions.listeners and timer.stop.call_count == 1)
+
+            # Explicit unsubscribe remains idempotent while the capability is still live.
+            another = pool.branch(key)
+            stop = another[key]("explicit", lambda _: None)
+            stop()
+            stop()
+            assert not subscriptions.listeners and timer.stop.call_count == 2
+            another.close()
+            wait_for(lambda: not worker.leases)
+
+            # Delivery across the real channel is notification-only. A slow UI callback
+            # cannot hold the worker owner thread or require a result before it returns.
+            live = pool.branch(key)
+            stop = live[key]("busy", slow_callback)
+            row = {"run_id": "test", "events": [{"seq": 1}]}
+            loop.submit(subscriptions.flush).result(timeout=1)
+            assert entered.wait(2) and not release.is_set()
+            release.set()
+            stop()
+            assert not subscriptions.listeners and timer.stop.call_count == 3
+            live.close()
+            wait_for(lambda: not worker.leases)
+        finally:
+            release.set()
+            host.close()
+            worker.close()
+            subscriptions.close()
+
+
 @pytest.mark.parametrize("terminal", ["run_cancelled", "run_error"])
 def test_failed_and_cancelled_hook_without_exception_text(services, terminal):
     driver, pool, *_ = services

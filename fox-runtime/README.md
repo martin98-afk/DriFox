@@ -29,6 +29,23 @@ session = await runtime.create_session("project-1")
 result = await runtime.run(session, user="inspect the failing test")
 ```
 
+## Installation for standalone clients
+
+The shared `drifox-coding` package contains the native file and shell
+implementation and also has only standard-library dependencies. From the
+repository root, install both local packages into the same Python 3.14+
+environment:
+
+```sh
+uv pip install ./drifox_coding ./fox-runtime
+```
+
+An offline wheel installation also needs both matching wheels. For example,
+install the two wheels from a local wheelhouse with `uv pip install --offline`
+and `--no-index --find-links <wheelhouse> drifox-coding fox-runtime`. Existing
+imports such as `fox_runtime.coding.files` remain aliases of the corresponding
+`drifox_coding` modules; they share the same objects and caches.
+
 See the [Fox Runtime product definition](PRODUCT.md)
 for product positioning, design goals and the comparison with pi harness.
 

@@ -132,8 +132,8 @@ class SessionStore:
         self._init_schema()
 
     @classmethod
-    def mark_clean_shutdown(cls) -> bool:
-        """退出标记只在最后一次提交成功后写入。不能依靠退出时已不再运行的定时器。"""
+    def mark_clean_shutdown(cls, *, write_marker=True) -> bool:
+        """同步提交；仅获准最终收尾的调用者可写正常退出标记。"""
         from ..utils.history_manager import flush_history_for_exit, pending_history_for_exit
 
         instance = cls._instance
@@ -146,12 +146,12 @@ class SessionStore:
             timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
             conn.execute("PRAGMA busy_timeout=0")
         try:
-            return instance._finish_session_writes(flush_history_for_exit, pending_history_for_exit)
+            return instance._finish_session_writes(flush_history_for_exit, pending_history_for_exit, write_marker=write_marker)
         finally:
             with instance._db._write_lock:
                 conn.execute(f"PRAGMA busy_timeout={timeout}")
 
-    def _finish_session_writes(self, flush_history, pending_history) -> bool:
+    def _finish_session_writes(self, flush_history, pending_history, *, write_marker=True) -> bool:
         import time
 
         for delay in (0, 0.05, 0.15):
@@ -170,6 +170,8 @@ class SessionStore:
                 self._backup_pending(pending)
             return False
 
+        if not write_marker:
+            return True
         try:
             flag_path = Path(self._db_dir) / self._CLEAN_SHUTDOWN_FLAG
             flag_path.write_text("1", encoding="utf-8")
@@ -1132,6 +1134,24 @@ class SessionStore:
             return self._session_repo.delete(session_id)
         return False
 
+    def read_for_archive(self, session_id: str):
+        return self._session_repo.read_for_archive(session_id) if self._session_repo else None
+
+    def cleanup_archived_project(self, project, versions):
+        return self.force_cleanup_project(project, expected_ids=set(versions), archive_versions=versions)
+
+    def delete_archived_session(self, session_id: str, version: str, project: str | None = None) -> bool:
+        """只删除已写入归档文件的同版会话。"""
+        if self._session_repo and version:
+            return self._session_repo.delete(session_id, expected_project=project, archive_version=version)
+        return False
+
+    def delete_session_in_project(self, session_id: str, project: str) -> bool:
+        """项目归档的条件删除，禁止先查归属、后无条件删除。"""
+        if self._session_repo and project:
+            return self._session_repo.delete(session_id, expected_project=project)
+        return False
+
     def update_session_title(self, session_id: str, title: str) -> bool:
         """更新会话标题"""
         if self._session_repo:
@@ -1150,7 +1170,7 @@ class SessionStore:
             return self._session_repo.get_session_counts()
         return {}
 
-    def force_cleanup_project(self, project_name: str, *, expected_ids=None) -> bool:
+    def force_cleanup_project(self, project_name: str, *, expected_ids=None, archive_versions=None) -> bool:
         """项目清理在同一事务提交。归档期间新加入的会话不能随旧快照删除。"""
         repo = self._session_repo
         if not project_name or not repo or not self._db or not self._db.is_connected:
@@ -1163,6 +1183,12 @@ class SessionStore:
                     )}
                     if expected_ids is not None and ids != set(expected_ids):
                         logger.warning("[SessionStore] 项目成员发生变化，保留项目和新会话")
+                        return False
+                    if archive_versions is not None and (
+                        ids != set(archive_versions)
+                        or any(not repo.archive_version_matches(conn, sid, version) for sid, version in archive_versions.items())
+                    ):
+                        logger.warning("[SessionStore] 归档期间会话内容发生变化，保留原记录")
                         return False
                     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                     if "file_operations" in tables:

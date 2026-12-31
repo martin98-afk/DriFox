@@ -146,7 +146,7 @@ def drive_services(root, chat, registry, report):
     write(target, version(1))
     yield from wait(lambda: _DOWNSTREAM in viewer)
     first = viewer[_DOWNSTREAM]
-    assert snapshot("published") == (1, 44, 1, 0)
+    assert snapshot("published") == (1, chat.input_area.height(), 1, 0)
     bound = inspect_consumer()
     assert bound["waiting"] == 0
     # 入口试载失败不会撤销已绑定服务。
@@ -157,12 +157,12 @@ def drive_services(root, chat, registry, report):
         ),
     )
     yield from wait(lambda: directory in _retry)
-    assert first() == snapshot("rejected") == (1, 44, 1, 0)
+    assert first() == snapshot("rejected") == (1, chat.input_area.height(), 1, 0)
     rejected = inspect_consumer("qt_frontend")["reload"]
     assert rejected["state"] == "retained" and rejected["stage"] == "services"
     write(target, version(2))
     yield from wait(lambda: directory not in _retry)
-    assert snapshot("updated") == (2, 44, 2, 1)
+    assert snapshot("updated") == (2, chat.input_area.height(), 2, 1)
     recovered = inspect_consumer("qt_frontend")["reload"]
     assert recovered["state"] == "committed" and recovered["services"]
     assert recovered["generation"] > rejected["generation"]
@@ -175,7 +175,7 @@ def drive_services(root, chat, registry, report):
     # 再次提供后应唤醒同一个等待中的消费者，不能遗留旧的执行分支。
     write(target, version(3))
     yield from wait(lambda: _DOWNSTREAM in viewer)
-    assert snapshot("rebound") == (3, 44, 3, 2)
+    assert snapshot("rebound") == (3, chat.input_area.height(), 3, 2)
     write(target, original)
     yield from wait(lambda: _DOWNSTREAM not in viewer)
     assert directory not in _retry

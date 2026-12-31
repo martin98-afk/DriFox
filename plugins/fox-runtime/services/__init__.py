@@ -5,6 +5,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from drifox_zero.capabilities.references import RemoteCall
 from fox_runtime.governance import RunJournal
 from fox_runtime.observations import SECTIONS, RuntimeViews
 
@@ -27,39 +28,60 @@ class HookSubscriptions:
             raise ValueError("需要会话 ID、可选任务 ID 和回调")
         handle = object()
         run_id, after = "", 0
+        check = callback.check if isinstance(callback, RemoteCall) else None
 
         def deliver():
             nonlocal run_id, after
+            # 即使没有新事件，也不能让被撤权的远端监听一直空转。
+            if check:
+                check()
             row = self.read(session_id, task_id=task_id, run_id=run_id, after=after)
             if row and row["events"]:
                 run_id, after = row["run_id"], row["events"][-1]["seq"]
                 callback(row)
 
         def disconnect():
-            self.listeners.pop(handle, None)
-            if not self.listeners and self.timer:
+            if self.listeners.pop(handle, None) is not None and not self.listeners and self.timer:
                 self.timer.stop()
 
         if self.timer is None:
             self.timer = MainTimer(self.flush, 150, repeat=True)
         if not self.listeners:
             self.timer.start()
-        self.listeners[handle] = deliver
-        return disconnect
+        self.listeners[handle] = deliver, disconnect
+        try:
+            if check:
+                # 跨进程订阅的退订函数也有权限保护。宿主作用域关闭时，客户端
+                # 未必还能调用它，因此必须在远端本次租约上登记同一清理动作。
+                check()
+                scope = getattr(check, "scope", None)
+                if scope is not None:
+                    stop = scope.on_dispose(disconnect)
+                    if handle in self.listeners:
+                        self.listeners[handle] = deliver, stop
+                    else:
+                        stop()
+                    # 观察回调没有返回值契约。不要让前端回调阻塞运行进程主循环。
+                    callback.notify = True
+                    return stop
+            return disconnect
+        except BaseException:
+            disconnect()
+            raise
 
     def flush(self):
         for handle in tuple(self.listeners):
-            if deliver := self.listeners.get(handle):
+            if item := self.listeners.get(handle):
+                deliver, stop = item
                 try:
                     deliver()
                 except Exception:
-                    self.listeners.pop(handle, None)
-        if not self.listeners and self.timer:
-            self.timer.stop()
+                    stop()
 
     def close(self):
         self.closed = True
-        self.listeners.clear()
+        for _, stop in tuple(self.listeners.values()):
+            stop()
         if self.timer:
             self.timer.stop()
 

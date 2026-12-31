@@ -339,6 +339,7 @@ class CapabilityPool(Mapping):
         if self._scope is not None and (
             self._limit is not None
             or cap_id in _GUARDED_ACTIONS
+            or (self._registry is not None and (hub := self._registry.process_pool) is not None and hub.imports(cap_id, self._surface))
             or ((spec := catalog.get(cap_id)) and spec.level is CapabilityLevel.HIGH)
         ):
             check = self._access_check(legacy, cap_id, binding)
@@ -630,6 +631,10 @@ class CapabilityPool(Mapping):
         权限判定统一走 cap_id：旧键只是 API 形状，不是权限单位。
         """
         allowed = self._allowed()
+        if not self._plugin and self._registry is not None:
+            network = self._registry.process_pool
+            if network is not None and network.imports(cap_id, self._surface):
+                return None
         provider = self._legacy_providers.get(key)
         if provider is None:
             # 共享规格只保存已获准的别名。其它能力占用该名称时，不能错误回退到调用方指定的主实现。

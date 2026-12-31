@@ -17,6 +17,25 @@ def is_test_command(command: str) -> bool:
     return _command_runner(command) in _TEST_RUNNERS
 
 
+def is_test_inspection(command: str) -> bool:
+    """只查询版本、帮助、收集项等的命令不能证明执行了测试。"""
+    if not is_test_command(command):
+        return False
+    tokens = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
+    tokens.whitespace_split = True
+    tokens.escape = ""
+    tokens.commenters = ""
+    if _test_runner(tokens) not in _TEST_RUNNERS:
+        return False
+    try:
+        return any(arg.partition("=")[0] in {
+            "--collect-only", "--collectonly", "--co", "--version", "--help", "-h", "--fixtures",
+            "--funcargs", "--fixtures-per-test", "--setup-plan", "--setup-only",
+        } for arg in tokens)
+    except ValueError:
+        return False
+
+
 def _command_runner(command: str) -> str:
     """只解析首个程序的启动参数。脚本参数、解释器代码和日志中的模块名不能冒充测试。"""
     if not command or len(command) > 16384:

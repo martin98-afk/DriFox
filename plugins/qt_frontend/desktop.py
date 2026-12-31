@@ -726,6 +726,15 @@ def main(*, runtime, instance="Drifox"):
     # [T24 R2] 锁就绪 → 立即接上 show 请求入口，覆盖后续 import 窗口期
     _guard.show_requested.connect(_on_show_requested)
 
+    # 通过单实例检查后才启动执行进程；重复启动只唤起已经运行的窗口。
+    from .dependencies import activate_desktop, stop_desktop
+
+    try:
+        activate_desktop()
+    except BaseException:
+        _guard.cleanup()
+        raise
+
     from .utils.preheat import run_startup_steps, warm_chat_bytecode
 
     chat_bytecode = warm_chat_bytecode()
@@ -1231,20 +1240,27 @@ def main(*, runtime, instance="Drifox"):
     code = app.exec_()
     qt_done = time.perf_counter()
     try:
-        if not finish_history():
+        try:
+            if not finish_history():
+                code = code or 1
+        except Exception:
+            logger.exception("[Exit] 最后一次会话提交失败")
             code = code or 1
-    except Exception:
-        logger.exception("[Exit] 最后一次会话提交失败")
-        code = code or 1
+        saved = time.perf_counter()
+        if exiting_mcp is not None:
+            exiting_mcp.shutdown()
+        mcp_done = time.perf_counter()
     finally:
-        _guard.cleanup()
-    saved = time.perf_counter()
-    if exiting_mcp is not None:
-        exiting_mcp.shutdown()
+        # 保留桌面单实例锁，直到执行进程完成最后提交和退出。
+        try:
+            stop_desktop()
+        finally:
+            _guard.cleanup()
     end = time.perf_counter()
     logger.info(
         f"[Exit] Qt收尾={(qt_done - (exit_started or qt_done)) * 1000:.1f}ms "
-        f"最终提交={(saved - qt_done) * 1000:.1f}ms 等待MCP={(end - saved) * 1000:.1f}ms "
+        f"最终提交={(saved - qt_done) * 1000:.1f}ms 等待MCP={(mcp_done - saved) * 1000:.1f}ms "
+        f"执行进程收尾={(end - mcp_done) * 1000:.1f}ms "
         f"合计={(end - (exit_started or qt_done)) * 1000:.1f}ms code={code}"
     )
     sys.exit(code)

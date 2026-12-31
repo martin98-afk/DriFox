@@ -311,7 +311,12 @@ class GatewayService:
         loop = asyncio.get_running_loop()
         queue = asyncio.Queue()
         future = concurrent.futures.Future()
-        future.add_done_callback(lambda _: loop.call_soon_threadsafe(queue.put_nowait, None))
+        def deliver_event(event):
+            # 平台任务取消后，不再向无人消费的队列积累宿主流式事件。
+            if not future.cancelled():
+                loop.call_soon_threadsafe(queue.put_nowait, event)
+
+        future.add_done_callback(lambda _: deliver_event(None))
         payload = {
             "text": text,
             "session_id": session_id,
@@ -324,12 +329,17 @@ class GatewayService:
             "media_urls": list(kwargs.get("media_urls") or []),
             "media_types": list(kwargs.get("media_types") or []),
             "future": future,
-            "progress": lambda event: loop.call_soon_threadsafe(queue.put_nowait, event),
+            "progress": deliver_event,
         }
         post_to_main(lambda: self._on_gateway_input(payload))
         from .core.delivery import deliver
 
-        return await deliver(self, platform, chat_id, queue, future, payload["receipt"])
+        try:
+            return await deliver(self, platform, chat_id, queue, future, payload["receipt"])
+        except asyncio.CancelledError:
+            # 禁止刚取消的投递在主线程晚到后认领；已认领的宿主任务仍只执行一次。
+            future.cancel()
+            raise
 
     async def _send_message(self, platform: Any, chat_id: str, content: str, **kwargs) -> Any:
         from drifox_zero.sdk import SendResult
@@ -431,12 +441,20 @@ class GatewayService:
         """只统计平台确认成功的原生附件，失败时仅提示文件名。"""
         from pathlib import Path
 
-        adapter = self._manager.get_adapter(platform) if self._manager else None
+        manager = self._manager
+        adapter = manager.get_adapter(platform) if manager else None
         if adapter is None:
             return 0
+        account = account_of(adapter)
+
+        def live():
+            return self._manager is manager and manager.get_adapter(platform) is adapter and account_of(adapter) == account
+
         sent = 0
         for paths, method, label in ((image_paths, "send_image", "图片"), (file_paths, "send_file", "文件")):
             for path in paths:
+                if not live():
+                    return sent
                 try:
                     result = await getattr(adapter, method)(chat_id, path)
                     if result and result.success:
@@ -444,6 +462,8 @@ class GatewayService:
                         continue
                 except Exception as exc:
                     logger.warning("[Gateway] {}发送异常 {}", label, type(exc).__name__)
+                if not live():
+                    return sent
                 try:
                     await adapter.send(chat_id, f"📎 {label}未发送成功：{Path(path).name}")
                 except Exception as exc:
@@ -472,6 +492,7 @@ class GatewayService:
         self._clear_question_state(key)
         state = {
             "account": account,
+            "source": data.get("source"),
             "answer": payload["answer"],
             "tool_call_id": tool_call_id,
             "questions": questions,
@@ -492,7 +513,8 @@ class GatewayService:
         index = state["index"]
         text = format_question(questions, index, len(questions))
         coro = self._present_question_async(
-            _gw_str_platform(platform), chat_id, questions[index], index, len(questions), text, state["account"]
+            _gw_str_platform(platform), chat_id, questions[index], index, len(questions), text, state["account"],
+            source=state.get("source")
         )
         try:
             asyncio.run_coroutine_threadsafe(coro, _ev_loop)
@@ -508,10 +530,13 @@ class GatewayService:
         total: int,
         text: str,
         account: str = "",
+        *,
+        source=None,
     ) -> None:
         """原生提问卡优先；平台未实现或发送失败时退回文本选项消息。"""
-        adapter = self._manager.get_adapter(platform) if self._manager else None
-        if account_of(adapter) != account:
+        manager = self._manager
+        adapter = manager.get_adapter(platform) if manager else None
+        if adapter is None or account_of(adapter) != account or (source is not None and adapter is not source):
             return
         if adapter is not None and hasattr(adapter, "send_question"):
             try:
@@ -523,7 +548,7 @@ class GatewayService:
                 )
             except Exception as e:
                 logger.warning(f"[Gateway] 提问卡发送异常，退文本: {e}")
-        if account_of(self._manager.get_adapter(platform) if self._manager else None) == account:
+        if self._manager is manager and manager.get_adapter(platform) is adapter and account_of(adapter) == account:
             await self._send_message(platform, chat_id, text)
 
     def _arm_question_timeout(self, key: tuple) -> None:
@@ -609,6 +634,8 @@ class GatewayService:
         message_id = data.get("message_id") or ""
         platform = data["platform"]
         future = data["future"]
+        if future.cancelled():
+            return
         media_urls = data.get("media_urls") or []
         media_types = data.get("media_types") or []
         # 命令响应是静态文本（/model 列表等），必须走 adapter.send 的命令卡片
@@ -634,6 +661,8 @@ class GatewayService:
             ):
                 receipt.defer(route)
                 future.set_result("")
+                return
+            if future.cancelled():
                 return
             if receipt and not receipt.dispatch(route):
                 future.set_result("")
@@ -700,6 +729,7 @@ class GatewayService:
                         progress({"type": kind})
                     post_to_main(lambda: self._on_question_asked({
                         "platform": gw_platform, "chat_id": chat_id, "account": account,
+                        "source": receipt.source if receipt else None,
                         "payload": {"tool_call_id": event["call_id"], "questions": event["questions"],
                                     "answer": api["answer"]},
                     }))

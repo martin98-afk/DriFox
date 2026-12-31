@@ -70,6 +70,11 @@ def _team(session, run_id, team_name="", agent=""):
         if agent:
             session.metadata["agent"] = agent
     else:
+        # 前端历史回写和权威会话已分离，离队必须在权威对象上保留原团队来信导航凭证。
+        # 只取现有团队身份，不能由客户端提供历史 run_id 或在此恢复任何成员权限。
+        from .team_history import _remember_team_link
+
+        _remember_team_link(session.metadata)
         session.metadata.pop("team", None)
         session.metadata.pop("agent", None)
 

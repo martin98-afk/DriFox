@@ -16,7 +16,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from threading import RLock, local
 from types import MappingProxyType
-from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Optional, Set, Tuple
 from weakref import ReferenceType, WeakKeyDictionary, WeakSet, WeakValueDictionary
 
 from drifox_zero.capabilities import catalog
@@ -24,6 +24,9 @@ from drifox_zero.capabilities.pool import CapabilityPool, PoolSpec
 from drifox_zero.capabilities.scope import PluginScope
 from drifox_zero.contracts.capabilities import CapabilityProvider
 from drifox_zero.distribution import bundled, primary_surface, runtime_contracts, trusted_path
+
+if TYPE_CHECKING:
+    from ..process_pool import ProcessPool
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +184,7 @@ class CapabilityRegistry:
     def __init__(self) -> None:
         # 同步发布 provider、规格和作用域。provider、清理回调及 订阅断连均在锁外执行。
         self._lock = RLock()
+        self.process_pool: ProcessPool | None = None
         self._clearing = False
         self._realms = WeakValueDictionary()
         self._listeners: dict[str, dict[object, Any]] = {}
@@ -358,7 +362,10 @@ class CapabilityRegistry:
             if (
                 prior is not None
                 and self._entries.get(key) is prior
-                and prior.provider is entry.provider
+                and (prior.provider is entry.provider or (
+                    self.process_pool is not None and self.process_pool.manages(*key)
+                    and prior.turn_action is not None and prior.turn_action is entry.turn_action
+                ))
                 and prior.owner == entry.owner
                 and prior.experimental == entry.experimental
             ):
@@ -390,7 +397,10 @@ class CapabilityRegistry:
                     old.entries.update(previous.entries)
                     old.aliases.update(previous.aliases)
                 if candidate is not None:
-                    if retain_identical and previous is not None and group[1] != "runtime":
+                    if self.process_pool is not None:
+                        for key in candidate.entries.keys() & self.process_pool.remote:
+                            del candidate.entries[key]
+                    if retain_identical and previous is not None and (group[1] != "runtime" or self.process_pool is not None):
                         self._retain_factories(previous, candidate)
                     for current, incoming in ((new.entries, candidate.entries), (new.aliases, candidate.aliases)):
                         collision = current.keys() & incoming.keys()
@@ -436,6 +446,8 @@ class CapabilityRegistry:
                 for key in tuple(self._direct_calls):
                     if key[1] in full:
                         revoke(self._direct_calls.pop(key, None))
+        if self.process_pool is not None:
+            self.process_pool.changed(changed)
         self._entries_version += 1
         for surface, ids in changed.items():
             if not ids.isdisjoint(self.UNGATED):
@@ -983,6 +995,7 @@ class CapabilityRegistry:
         """
         from drifox_zero.capabilities.injection import refresh_services
         from drifox_zero.capabilities.services import detach_inactive
+        from drifox_zero.distribution import inactive_services, installed, read_system, root
 
         with self._declaration_lock():
             scopes = self._scopes_for(plugin or None)
@@ -998,6 +1011,19 @@ class CapabilityRegistry:
                 except Exception:
                     logger.exception(f"[Capability] {name} 的运行时依赖解析失败，撤回旧授权")
                     self._runtime_policies[name] = frozenset()
+            # 对端独有的系统入口不在本机插件索引中。按跨进程绑定时的分发清单复核，
+            # 只允许当前可信清单收窄原有声明，不能因入口未加载而撤销整个连接。
+            if self.process_pool is not None:
+                for name in {s.plugin for s in scopes if s.surface == "runtime"} & inactive_services():
+                    try:
+                        current = read_system(root() / "plugins" / name).get("capabilities")
+                        initial = installed()[name].get("capabilities", ())
+                        if not isinstance(current, list) or name in self._service_disabled:
+                            current = []
+                        self._runtime_policies[name] = frozenset(initial).intersection(current)
+                    except (OSError, ValueError, TypeError):
+                        logger.exception(f"[Capability] {name} 的远端声明复核失败，撤回旧授权")
+                        self._runtime_policies[name] = frozenset()
             for scope in scopes:
                 name = scope.plugin
                 if scope.closed:

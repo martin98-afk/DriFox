@@ -77,9 +77,20 @@ def test_first_hover_prepares_hidden_settings_and_model_popup(ui_app, qtbot):
         assert popup is old_picker
     assert popup.isHidden() and popup.content._sent == -1
     view = popup.content._view
+
+    def rendered():
+        current = popup.content._view
+        return (
+            popup._reveal_progress == 1
+            and popup.content._web_height > 0
+            and current is not None
+            and not current._image.isNull()
+        )
+
     win.current_model_btn.click()
-    qtbot.waitUntil(lambda: popup._reveal_progress == 1, timeout=5000)
-    assert popup.content._view is view and popup.content._web_height > 0
+    # 慢启动保护允许先展开框架；只有真实页面高度和帧到达才算可用。
+    qtbot.waitUntil(rendered, timeout=10000)
+    assert popup.content._view is view
     popup.dismiss()
     qtbot.waitUntil(popup.isHidden)
 
@@ -97,8 +108,8 @@ def test_first_hover_prepares_hidden_settings_and_model_popup(ui_app, qtbot):
     qtbot.waitUntil(popup.isHidden)
     assert not popup.content._catalog_timer.isActive() and not requests
     win.current_model_btn.click()
-    qtbot.waitUntil(lambda: popup._reveal_progress == 1, timeout=5000)
-    assert requests == [1] and popup.content._web_height > 0
+    qtbot.waitUntil(rendered, timeout=10000)
+    assert requests == [1]
     popup.dismiss()
     qtbot.waitUntil(popup.isHidden)
 

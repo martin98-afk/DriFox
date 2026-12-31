@@ -22,7 +22,7 @@ _SKIP = re.compile(
 )
 _REQUEST = re.compile(
     r"调用|执行|查询|查一下|查下|查查|检索|获取|读取|列出|下载|上传|导出|发送|提交|保存|写入|修改|创建|新建|更新|删除"
-    r"|启动|运行|连接|登录|登陆|打开|关闭|部署|预订|预约|同步|发布|实际操作"
+    r"|启动|运行|跑.{0,12}测试|进行.{0,12}测试|复测|连接|登录|登陆|打开|关闭|部署|预订|预约|同步|发布|实际操作"
     r"|(?:我想|帮我|给我|请|麻烦).{0,12}(?:看看|看一?下|查看)|(?:把|将).{1,40}给我看"
     r"|(?:现在|当前|实时).{0,14}(?:有多少|还剩|余量|库存|余额)|查看|(?:生成|制作).{0,16}(?:报表|表格|文件|Excel|xlsx)"
     r"|\b(?:check|invoke|execute|query|look up|fetch|retrieve|read|list|download|upload|export|send|submit|save"
@@ -73,6 +73,38 @@ _ACK = re.compile(
     r"(?:ok|done|已(?:经)?(?:查询|执行|操作)?(?:完成|成功)|已查询成功|任务完成|完成|已修改|已修复|成功)[。.!！]?", re.I
 )
 _UNVERIFIED = "没有取得所需步骤的成功返回，无法确认任务完成。"
+
+# 仅对明确委托的测试步骤进行核对，不把普通日志/记忆写入失败当成测试失败。
+_TEST_REQUEST = re.compile(
+    r"(?:运行|执行|跑|进行|完成|做).{0,16}(?:测试|pytest|unittest)|复测|重跑.{0,12}测试"
+    r"|\b(?:run|execute|rerun)\b.{0,30}\b(?:tests?|pytest|unittest)\b", re.I
+)
+_TEST_POSITIVE = re.compile(
+    r"(?:测试|pytest|unittest).{0,12}(?:通过|成功|全绿)|(?:通过|成功运行|成功执行).{0,18}(?:测试|pytest|unittest)"
+    r"|\b(?:tests?|pytest|unittest)\b.{0,24}\b(?:passed|succeeded|successful|green)\b"
+    r"|\b(?:passed|successfully ran)\b.{0,20}\btests?\b", re.I
+)
+_TEST_CAUTION = re.compile(
+    r"(?:测试|复测|pytest|unittest).{0,16}(?:未通过|没通过|失败|未执行|未运行|未确认|尚未|未完成|无法|未能通过)"
+    r"|(?:未通过|未能通过|没有通过|未运行|未执行|没有运行|没有执行|无法运行|无法执行).{0,12}(?:测试|pytest|unittest)"
+    r"|\b(?:tests?|pytest|unittest)\b.{0,24}\b(?:failed|not run|not passed|not verified)\b"
+    r"|\b(?:did not run|could not run|failed to run)\b.{0,20}\btests?\b", re.I
+)
+
+
+def test_gap_answer(answer, note, *, report_gap):
+    """有明确未结清的测试时，保留非矛盾摘要；拒绝把失败写成成功。"""
+    text = answer.strip()
+    # 按句检查，避免一句诚实的失败说明掩护另一句无依据的成功声明。
+    for part in re.split(r"[。！？;；，,\n]|(?<=[.!?])\s+|但是?|然而|不过|\b(?:but|however)\b", text, flags=re.I):
+        if _TEST_POSITIVE.search(part) and not _TEST_CAUTION.search(part):
+            return note + "。其他步骤请以实际工具返回为准。"
+    if _TEST_CAUTION.search(text) or not report_gap:
+        return answer
+    if not text or _ACK.fullmatch(text):
+        return note + "。"
+    return answer.rstrip() + "\n\n" + note + "。"
+
 
 
 # 明确的单项回读。仅允许可选的答复格式要求，额外操作或不确定意图走正常审批。
@@ -280,7 +312,7 @@ def bind_review(events, worker):
     from .delivery_evidence import TurnEvidence
 
     text = engine_messages.content_to_text(message["content"], include_image_placeholder=False).strip()
-    events.evidence = TurnEvidence()
+    events.evidence = TurnEvidence(requested_tests=bool(action_request(text) and _TEST_REQUEST.search(text)))
     if not can_defer(ToolNameMapper.to_native(t["function"]["name"]) for t in worker.tools):
         return
     readback = len(text) <= 512 and bool(_READBACK.fullmatch(text))

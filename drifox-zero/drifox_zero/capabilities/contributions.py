@@ -71,6 +71,20 @@ def publish_contracts(services, cid):
     services.register(cid, provider)
 
 
+def required_registration_ports(name):
+    """已装配的实现契约所必需的登记入口。运行时不可通过清单编辑删掉其中一部分。"""
+    manifests = bundled()
+    spec = manifests.get(name, {}).get("system_services", {})
+    if not spec.get("contract_only"):
+        return frozenset()
+    roles = set(spec.get("implements", ()))
+    return frozenset(
+        owner["registration_port"]
+        for info in manifests.values()
+        if (owner := info["system_services"]).get("registration_port") and roles.intersection(owner["uses"])
+    )
+
+
 def contribute(module, services, batches, registry):
     if services.surface != "runtime":
         return

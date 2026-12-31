@@ -4,6 +4,10 @@
   "system_services": {
     "provides": {
       "action.queue": {
+        "flags": [
+          "guard",
+          "factory"
+        ],
         "level": "low",
         "summary": "窗口动作队列只读（peek 待执行动作）",
         "surfaces": [
@@ -16,7 +20,7 @@
           "get_agent_prompt"
         ],
         "level": "low",
-        "summary": "agent 列表/提示词/管理器",
+        "summary": "读取智能体列表、定义与提示词",
         "surfaces": [
           "tool",
           "ui"
@@ -35,6 +39,27 @@
         ],
         "level": "medium",
         "summary": "失效分支检测缓存并刷新标题栏分支标签（git 分支名变更后调用）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "browser.open": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "请求网页和本地 HTML",
+        "surfaces": [
+          "ui",
+          "tool"
+        ]
+      },
+      "browser.register": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "注册网页和本地 HTML",
         "surfaces": [
           "ui"
         ]
@@ -131,6 +156,26 @@
           "ui"
         ]
       },
+      "document.preview": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "请求只读文档预览",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "document.preview.register": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "注册只读文档预览",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "engine.session": {
         "legacy": [
           "create_engine_session"
@@ -223,6 +268,16 @@
           "ui"
         ]
       },
+      "input.attach": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "向绑定窗口的草稿添加本地文件，不发送消息",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "input.read": {
         "level": "medium",
         "summary": "输入框文本与附件列表",
@@ -258,6 +313,16 @@
         "summary": "写入输入框文本",
         "surfaces": [
           "ui"
+        ]
+      },
+      "interaction.entry.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "在装配时登记本插件的启动入口",
+        "surfaces": [
+          "runtime"
         ]
       },
       "log.routes": {
@@ -679,6 +744,16 @@
         "summary": "提问卡控制：订阅提问生命周期、读取当前题目/已答、驱动倒计时、代用户提交答案",
         "surfaces": [
           "ui"
+        ]
+      },
+      "runtime.executor.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "在子代理执行器入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
         ]
       },
       "runtime.implementation.register": {
@@ -1200,6 +1275,16 @@
           "ui"
         ]
       },
+      "team.dispatch": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "从当前发起会话向现任团队 Leader 投递任务",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "team.manage": {
         "flags": [
           "factory"
@@ -1218,6 +1303,10 @@
         ]
       },
       "team.read": {
+        "flags": [
+          "guard",
+          "factory"
+        ],
         "level": "low",
         "summary": "团队成员/角色/运行状态",
         "surfaces": [
@@ -1522,7 +1611,7 @@
           "guard"
         ],
         "level": "medium",
-        "summary": "使用系统浏览器打开 HTTP 或 HTTPS 链接",
+        "summary": "打开 HTTP 或 HTTPS 链接，内置浏览器未接管时使用系统浏览器",
         "surfaces": [
           "ui"
         ]

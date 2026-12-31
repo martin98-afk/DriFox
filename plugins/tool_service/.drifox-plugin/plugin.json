@@ -182,7 +182,6 @@
       "ProcessJob": "process_job.ProcessJob",
       "RegistryProxy": "sdk_tool_registry.RegistryProxy",
       "StreamingLineCounter": "tool_arg_lines.StreamingLineCounter",
-      "TeamManager": "team_members.TeamManager",
       "TemplateManager": "template_manager.TemplateManager",
       "ToolNameMapper": "tool_names.ToolNameMapper",
       "ToolResult": "results.ToolResult",
@@ -350,6 +349,10 @@
         "surfaces": [
           "tool",
           "ui"
+        ],
+        "flags": [
+          "guard",
+          "factory"
         ]
       },
       "team.dispatch": {
@@ -441,7 +444,6 @@
       "DANGER_SAFE",
       "LINE_ESTIMATE_STEP",
       "RegistryProxy",
-      "TeamManager",
       "TemplateManager",
       "ToolResult",
       "TurnSnapshots",

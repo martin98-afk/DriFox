@@ -267,7 +267,12 @@ class PlatformManager:
                 ):
                     receipt.defer(route)
                     return
-                await self._message_handler.handle(event, source=adapter, restored=(route, receipt))
+                try:
+                    await self._message_handler.handle(event, source=adapter, restored=(route, receipt))
+                except asyncio.CancelledError:
+                    # recover 已弹出 backlog；即使 handler 尚未开始也要归还未认领收件。
+                    receipt.defer(route)
+                    raise
         except Exception as exc:
             logger.warning("[Gateway] {} 收件恢复失败 {}", platform, type(exc).__name__)
 

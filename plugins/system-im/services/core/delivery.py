@@ -6,6 +6,7 @@ from time import monotonic
 from loguru import logger
 
 from .attachments import split_reply
+from .message_handler import account_of, active_source
 
 
 # 非流式平台没有可原地更新的卡片。短请求只发一次思考提示，长任务按时间汇报。
@@ -14,7 +15,23 @@ _PROGRESS_INTERVAL = 60
 
 
 async def deliver(service, platform, chat_id, queue, future, receipt=None):
-    adapter = service._manager.get_adapter(platform) if service._manager else None
+    manager = service._manager
+    adapter = manager.get_adapter(platform) if manager else None
+    account = account_of(adapter)
+    source_bound = active_source.get() is not None
+    lost_connection = False
+    stream_attempted = False
+
+    def live():
+        # 每次直接调用前重新校验连接与账号。曾失效的回复不能重新启用，
+        # 即使同一实例稍后又切回旧账号，也不能继续操作先前的流。
+        nonlocal lost_connection
+        if not lost_connection and (
+            not adapter or service._manager is not manager
+            or manager.get_adapter(platform) is not adapter or account_of(adapter) != account
+        ):
+            lost_connection = True
+        return not lost_connection
     stream_key = None
     chunks = []
     visible = []
@@ -25,6 +42,8 @@ async def deliver(service, platform, chat_id, queue, future, receipt=None):
     notices = None
 
     async def notify(text):
+        if (source_bound or stream_attempted) and not live():
+            return
         try:
             async with asyncio.timeout(20):
                 sent = await service._send_message(platform, chat_id, text)
@@ -65,8 +84,11 @@ async def deliver(service, platform, chat_id, queue, future, receipt=None):
                 continue
             if kind == "run_started":
                 try:
-                    if adapter and adapter.supports_streaming(chat_id):
-                        stream_key = await asyncio.wait_for(adapter.start_stream(chat_id), 10)
+                    if adapter and live() and adapter.supports_streaming(chat_id) and live():
+                        stream_attempted = True
+                        # 不另建任务：校验后在同一事件循环立即进入 adapter。
+                        async with asyncio.timeout(10):
+                            stream_key = await adapter.start_stream(chat_id)
                 except Exception as exc:
                     logger.warning(f"[Gateway] 开启流式回复失败: {exc}")
                 if not stream_key:
@@ -88,8 +110,12 @@ async def deliver(service, platform, chat_id, queue, future, receipt=None):
             if not stream_key or not updating or (kind == "stream_chunk" and monotonic() - last_push < 0.3):
                 continue
             last_push = monotonic()
+            if not live():
+                updating = False
+                continue
             try:
-                updating = await asyncio.wait_for(adapter.update_stream(stream_key, "".join(visible)), 10)
+                async with asyncio.timeout(10):
+                    updating = await adapter.update_stream(stream_key, "".join(visible))
             except Exception as exc:
                 logger.debug(f"[Gateway] 跳过流式更新: {exc}")
 
@@ -101,7 +127,7 @@ async def deliver(service, platform, chat_id, queue, future, receipt=None):
         if receipt and receipt.sid:
             receipt.end_without_body("execution_failed" if result else "stopped")
         if not stream_key:
-            return result
+            return "" if (source_bound or stream_attempted) and not live() else result
         final = result or "已停止本次回复。"
     elif result["type"] == "run_stopped":
         if receipt:
@@ -129,7 +155,10 @@ async def deliver(service, platform, chat_id, queue, future, receipt=None):
         if not final.strip() and not (images or files):
             final = "抱歉，我没有生成有效回复，请重试。"
         if images or files:
-            sent_count = await service._deliver_attachments(platform, chat_id, images, files)
+            sent_count = (
+                await service._deliver_attachments(platform, chat_id, images, files)
+                if not (source_bound or stream_attempted) or live() else 0
+            )
             total = len(images) + len(files)
             if receipt:
                 try:
@@ -142,9 +171,16 @@ async def deliver(service, platform, chat_id, queue, future, receipt=None):
                     "附件已发送。" if sent_count == total else f"附件已确认 {sent_count}/{total}，请核对未送达的文件。"
                 )
 
+    if (source_bound or stream_attempted) and not live():
+        # 流可能已产生可见内容，不允许退回新连接重发；保留待核对回执。
+        if receipt:
+            receipt.finish(False, unknown=stream_attempted)
+        return ""
+
     if stream_key:
         try:
-            sent = await asyncio.wait_for(adapter.finish_stream(stream_key, final), 15)
+            async with asyncio.timeout(15):
+                sent = await adapter.finish_stream(stream_key, final)
         except Exception as exc:
             logger.warning("[Gateway] {} 流式收尾结果未知 {}", platform, type(exc).__name__)
             sent = None
@@ -152,7 +188,7 @@ async def deliver(service, platform, chat_id, queue, future, receipt=None):
         partial = not success and bool(getattr(sent, "message_id", None))
         # 仅明确未提交时允许普通发送。网络异常、空回执或部分接受都可能已产生可见消息。
         error = str(getattr(sent, "error", "") or "").strip().lower()
-        if not success and not partial and error in {"streaming not supported", "rejected", "unsupported stream"}:
+        if not success and not partial and error in {"streaming not supported", "rejected", "unsupported stream"} and live():
             return final
         if receipt:
             receipt.finish(success, partial=partial, unknown=not success and not partial)

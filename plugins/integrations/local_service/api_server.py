@@ -224,7 +224,8 @@ class LLMAPIService:
                 raise HTTPException(status_code=503, detail="会话处理器未初始化")
 
             stream_id = request.get("stream_id") if request else None
-            handler.stop_stream(stream_id)
+            if not handler.stop_stream(stream_id):
+                raise HTTPException(status_code=409, detail="未确认流式请求已停止")
 
             return {"success": True, "message": "已停止流式请求"}
 

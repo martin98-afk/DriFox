@@ -12,14 +12,14 @@ from pathlib import Path
 _LIMIT = 4 * 1024 * 1024
 
 
-def encode(value):
-    data = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
-    if len(data) > _LIMIT:
-        raise ValueError("服务消息超过 4 MiB")
+def encode(value, *, default=None, limit=_LIMIT):
+    data = json.dumps(value, default=default, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    if len(data) > limit:
+        raise ValueError(f"服务消息超过 {limit // 1048576} MiB")
     return struct.pack("!I", len(data)) + data
 
 
-def receive(channel, deadline=None):
+def receive(channel, deadline=None, *, limit=_LIMIT):
     def read(length):
         data = bytearray(length)
         view = memoryview(data)
@@ -36,8 +36,8 @@ def receive(channel, deadline=None):
         return data
 
     (size,) = struct.unpack("!I", read(4))
-    if size > _LIMIT:
-        raise ValueError("服务消息超过 4 MiB")
+    if size > limit:
+        raise ValueError(f"服务消息超过 {limit // 1048576} MiB")
     return json.loads(read(size))
 
 

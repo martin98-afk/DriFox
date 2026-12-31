@@ -82,7 +82,7 @@ def _desktop(restore):
     from plugins.qt_frontend.dispatch import install_dispatcher
     from plugins.qt_frontend.session_client import SessionClient
     from plugins.qt_frontend.utils.preheat import _preheat_session_store, _preheat_session_storage
-    from plugins.integrations.local_service.session_handler import APIHistoryManager
+    from plugins.integrations.local_service.session_handler import APIHistoryManager, APISessionHandler
     from plugins.session_storage.capabilities.db_guard import PluginDBProxy
     from plugins.storage_backend.store.session_store import SessionStore
     from plugins.storage_backend.utils.history_manager import HistoryManager
@@ -147,6 +147,13 @@ def _desktop(restore):
             assert not plugin.execute("SELECT title FROM sessions")[0]
             assert engine.add_input_history("历史输入")
             api = APIHistoryManager(history)
+            handler = APISessionHandler(lambda: None)
+            created = handler.create_session(title="空接口会话")
+            assert created and created["id"]
+            api_empty_id = created["id"]
+            (Path.home() / "api-empty-id").write_text(api_empty_id, encoding="utf-8")
+            assert history.get_session_header(api_empty_id)["title"] == "空接口会话"
+            assert handler.get_session(api_empty_id)["messages"] == []
             api.save_session([dict(role="user", content="接口保存")], "接口会话", "api")
             assert history.get_session_header("api")["title"] == "接口会话"
             assert api.archive_history(api.find_index_by_session_id("api"))
@@ -218,6 +225,11 @@ def _desktop(restore):
             int((Path.home() / (filename.split(".")[0] + ".pid")).read_bytes()) == worker.pid != os.getpid()
             for filename in ("sessions.db", "browser.db")
         )
+        api_empty_id = (Path.home() / "api-empty-id").read_text(encoding="utf-8")
+        assert history.get_session_header(api_empty_id)["title"] == "空接口会话"
+        reopened_api = APISessionHandler(lambda: None)
+        assert reopened_api.get_session(api_empty_id)["messages"] == []
+        data["api_empty_id"] = api_empty_id
         data["rows"] = sorted(row["session_id"] for row in history.get_history_list())
         data["project"] = memory.get_project_workspaces("测试")
         data["header"] = history.get_session_header("keep")
@@ -332,7 +344,7 @@ def test_desktop_never_opens_session_database(runs):
 
 def test_history_commands_survive_restart(runs):
     for run in runs[1]:
-        assert run["rows"] == ["keep", "remote"]
+        assert run["rows"] == sorted(["keep", "remote", run["api_empty_id"]])
         assert run["archived"] == 2
         assert run["messages"][0]["content"] == "最新内容"
         header = run["header"]

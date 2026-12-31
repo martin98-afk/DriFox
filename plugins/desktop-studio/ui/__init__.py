@@ -109,6 +109,8 @@ class Studio(QObject):
         if current is self.active:
             return
         self.active = current
+        if self.scene is not None:
+            self.scene.advance_revision()
         if restore := self.suspend():
             restore()
 
@@ -193,7 +195,7 @@ class Studio(QObject):
                     try:
                         layer.discard_parked()
                         layer.back.clear()
-                        scene.revision += 1
+                        scene.advance_revision()
                     finally:
                         try:
                             self.registry.remove_layout_mount(mount_id)
@@ -222,7 +224,7 @@ class Studio(QObject):
         if health is not None or layer.exit_key is not None:
             timer.timeout.connect(observe)
             timer.start()
-        scene.revision += 1
+        scene.advance_revision()
         try:
             layer._mount_id = mount_id
         except Exception:  # noqa: BLE001

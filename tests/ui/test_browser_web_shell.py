@@ -58,6 +58,14 @@ def browser(ui_app, qtbot, monkeypatch, tmp_path):
     card.deleteLater()
     qtbot.waitUntil(lambda: sip.isdeleted(card))
 
+    # 已接收的历史写入在卡片关闭后仍可能完成。必须在还原本场景的
+    # data_dir / library 桩前排空，否则迟到写入会使用下一场景的数据目录。
+    def writes_drained():
+        with data._history_write_lock:
+            return not data._history_writes and not data._history_write_running
+
+    qtbot.waitUntil(writes_drained, timeout=5000)
+
 
 def _call(name, **args):
     from ui_plugin_system_browser.mcp_handler import mcp_handle
@@ -694,7 +702,7 @@ def test_history_filter_keyboard_opens_local_page(browser, qtbot, tmp_path, ui_c
 def test_retry_download_after_not_found_preserves_existing_file(browser, tmp_path, qtbot, monkeypatch):
     import gc
     import threading
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     from PyQt5.QtWidgets import QFileDialog, QWidget
 
@@ -704,20 +712,49 @@ def test_retry_download_after_not_found_preserves_existing_file(browser, tmp_pat
     target = tmp_path / "note.txt"
     target.write_bytes(b"old")
     payload = b"recovered" * 40000
+    cancelled_payload = b"must-not-overwrite" * 40000
+    partial_started = threading.Event()
+    release_partial = threading.Event()
+
+    class DownloadServer(ThreadingHTTPServer):
+        # Qt 可以建立连接后在发送完整请求前取消。单线程 HTTPServer 会
+        # 在该连接上阻塞 shutdown；每条测试连接必须自行有界退出。
+        daemon_threads = False
+
+        def get_request(self):
+            conn, address = super().get_request()
+            conn.settimeout(4.0)
+            return conn, address
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if not self.server.available:
                 self.send_error(404)
                 return
+            body = cancelled_payload if self.server.hold_partial else payload
             self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(payload)
+            try:
+                if self.server.hold_partial:
+                    self.wfile.write(body[:65536])
+                    self.wfile.flush()
+                    partial_started.set()
+                    if not release_partial.wait(5):
+                        return
+                    self.wfile.write(body[65536:])
+                else:
+                    self.wfile.write(body)
+            except OSError:
+                # 被测试的取消操作允许对端在发送余下数据时关闭连接。
+                pass
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
+    server = DownloadServer(("127.0.0.1", 0), Handler)
     server.available = False
+    server.hold_partial = False
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    owner = None
     try:
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(target), ""))
         url = f"http://127.0.0.1:{server.server_port}/note.txt"
@@ -737,14 +774,25 @@ def test_retry_download_after_not_found_preserves_existing_file(browser, tmp_pat
         qtbot.waitUntil(lambda: not card._network_manager._active_downloads)
 
         # 关窗取消另一个未完成的下载，不能覆盖已有文件，也不能回调已销毁的窗口。
+        server.hold_partial = True
         owner = QWidget(card)
         downloads.save_link(owner, url)
         pending = owner._network_manager._active_downloads
         assert len(pending) == 1
+        received = threading.Event()
+        next(iter(pending.values())).readyRead.connect(received.set)
+        qtbot.waitUntil(lambda: partial_started.is_set() and received.is_set(), timeout=3000)
+        assert target.read_bytes() == payload
         sip.delete(owner)
         assert not pending and target.read_bytes() == payload
-        assert [row["state"] for row in data.query_downloads()] == ["interrupted", "finished", "interrupted"]
+        rows = data.query_downloads()
+        assert [row["state"] for row in rows] == ["interrupted", "finished", "interrupted"]
+        assert 0 < rows[0]["bytes_received"] < len(cancelled_payload)
     finally:
+        if owner is not None and not sip.isdeleted(owner):
+            sip.delete(owner)
+        release_partial.set()
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+        assert not thread.is_alive()

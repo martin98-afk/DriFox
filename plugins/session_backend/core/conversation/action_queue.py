@@ -13,6 +13,7 @@ from __future__ import annotations
 import threading
 from collections import defaultdict, deque
 from typing import Callable, Deque, Dict, List, Optional
+from weakref import WeakValueDictionary
 
 try:  # 项目日志统一走 loguru；标准 logging 无 InterceptHandler，输出会进黑洞
     from loguru import logger
@@ -93,6 +94,10 @@ def submit_immediate(window_id: str, action: str, payload: Optional[dict] = None
     return False
 
 
+class _HandoffGuard:
+    """由尚未结算的交接持有；没有交接时不保留窗口历史。"""
+
+
 class WindowActionQueue:
     """窗口定位宿主，会话决定动作的归属。锁外执行观察者和处理器。"""
 
@@ -100,12 +105,25 @@ class WindowActionQueue:
         self._queues: Dict[str, Deque[dict]] = defaultdict(deque)
         self._draining: dict[str, str] = {}
         self._lock = threading.RLock()
+        self._handoff_guards = WeakValueDictionary()
 
     @staticmethod
     def _owner(item: dict) -> str:
         return str(item["payload"].get("expected_session_id") or "")
 
-    def enqueue(self, window_id: str, action: str, payload: Optional[dict] = None) -> bool:
+    def reserve_handoff(self, window_id: str, session_id: str) -> _HandoffGuard:
+        """记录交接所属窗口/会话的当前代际，clear 会撤销这份尚未结算的交接。"""
+        key = (str(window_id or "").strip(), str(session_id or ""))
+        with self._lock:
+            guard = self._handoff_guards.get(key)
+            if guard is None:
+                guard = _HandoffGuard()
+                self._handoff_guards[key] = guard
+            return guard
+
+    def enqueue(
+        self, window_id: str, action: str, payload: Optional[dict] = None, *, _handoff_guard: _HandoffGuard | None = None
+    ) -> bool:
         wid = str(window_id or "").strip()
         if not wid:
             return False
@@ -115,6 +133,10 @@ class WindowActionQueue:
         item = {"action": action, "payload": dict(payload or {})}
         sid = self._owner(item)
         with self._lock:
+            if _handoff_guard is not None and (
+                action != "handoff" or self._handoff_guards.get((wid, sid)) is not _handoff_guard
+            ):
+                return False
             if self._draining.get(wid) == sid:
                 return False
             queue = self._queues[wid]
@@ -163,8 +185,27 @@ class WindowActionQueue:
     def clear(self, window_id: str) -> None:
         with self._lock:
             self._queues.pop(window_id, None)
+            for key in tuple(self._handoff_guards):
+                if key[0] == window_id:
+                    self._handoff_guards.pop(key, None)
+
+    def discard_handoffs(self, session_id: str) -> None:
+        """来源会话被删除，撤销所有尚未执行的交接（包括还未结算的代际）。"""
+        sid = str(session_id or "")
+        with self._lock:
+            for key in tuple(self._handoff_guards):
+                if key[1] == sid:
+                    self._handoff_guards.pop(key, None)
+            for wid, queue in tuple(self._queues.items()):
+                kept = deque(item for item in queue if item["action"] != "handoff" or self._owner(item) != sid)
+                if kept:
+                    self._queues[wid] = kept
+                else:
+                    self._queues.pop(wid, None)
 
     def _discard(self, wid: str, owners: set[str]) -> None:
+        for sid in owners:
+            self._handoff_guards.pop((wid, sid), None)
         kept = deque(item for item in self._queues.get(wid, ()) if self._owner(item) not in owners)
         if kept:
             self._queues[wid] = kept

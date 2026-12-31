@@ -9,8 +9,8 @@
   model_exchange._trigger_interject_user_hooks 的 pre_ctx 从未读取 pending，
   于是 hook 输出为空（命令提示词不注入），且 metadata 里的 pending 残留下来，
   污染下一轮正常发送（把上一条命令的提示词注进无关提问）。
-- 修复：_interject_entry 在主线程 pop pending 并随消息带 _interject_pending_ctx，
-  worker 侧读出后并入 PreUserMessage ctx，注入前剥净传输键。
+- 修复：延迟派发之前冻结每条请求的提示词，_interject_entry 只携带本条请求的
+  _interject_pending_ctx；worker 并入 PreUserMessage ctx 后剥净传输键。
 """
 
 import inspect
@@ -68,11 +68,20 @@ def _consume(worker):
 
 
 def test_interject_entry_carries_pending_ctx():
-    """_interject_entry 必须 pop session.metadata 里的 pending 并挂到消息传输键上"""
-    src = inspect.getsource(mw.OpenAIChatToolWindow._interject_entry)
-    assert "_pending_command" in src, "插话入队必须提取 _pending_command，否则命令提示词无法注入"
-    assert "_pending_skill" in src, "插话入队必须提取 _pending_skill，否则技能内容无法注入"
-    assert "_interject_pending_ctx" in src, "pending 需通过消息传输键带给 worker 侧"
+    """入队时只使用已冻结的提示词，不能消费后来出现的草稿。"""
+    session = SimpleNamespace(session_id="session-a", metadata={"_pending_skill": {"name": "later"}})
+    sent = []
+    widget = SimpleNamespace(
+        session_manager=SimpleNamespace(get_current_session=lambda: session),
+        backend=SimpleNamespace(queue_hook=lambda msg: sent.append(msg) or True),
+        _get_session_model_config=lambda _: {}, _commit_message_change=lambda: None,
+    )
+    prompt = {"command": {"command_name": "review", "prompt_text": "review body"}}
+    assert mw.OpenAIChatToolWindow._interject_entry(widget, {"text": "/review", "turn_prompt": prompt})
+    assert sent[0]["_interject_pending_ctx"] == {"pending_command": prompt["command"]}
+    assert session.metadata["_pending_skill"] == {"name": "later"}
+    assert mw.OpenAIChatToolWindow._interject_entry(widget, {"text": "ordinary"})
+    assert "_interject_pending_ctx" not in sent[1]
 
 
 # ============ 行为：worker 消费插话时把 pending 并入 PreUserMessage ctx ============

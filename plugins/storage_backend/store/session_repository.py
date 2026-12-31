@@ -1553,6 +1553,70 @@ class SessionRepository:
             logger.error(f"[SessionRepository] load_extras 异常: {e}")
             return None
 
+    @staticmethod
+    def _archive_version(conn, row) -> str:
+        """同一 SQLite 快照内的会话元数据、正文引用及未合并流式片段指纹。"""
+        digest = hashlib.sha256()
+
+        def fields(values):
+            for value in values:
+                # 类型及长度分隔，避免文本、BLOB 与相邻字段的拼接歧义。
+                marker = type(value).__name__.encode("ascii")
+                data = value if isinstance(value, bytes) else str(value).encode("utf-8")
+                digest.update(marker + b":" + str(len(data)).encode("ascii") + b":")
+                digest.update(data)
+
+        fields(row)
+        sid = row["session_id"]
+        if not message_log.revision(row["messages"]) and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='session_msg_extras'"
+        ).fetchone() and conn.execute(
+            "SELECT 1 FROM session_msg_extras WHERE session_id=? LIMIT 1", (sid,)
+        ).fetchone():
+            # 当前 schema 初始化会删除旧表，旧写入方若重新产生未迁移的
+            # 扩展字段，不能按缺失字段的归档文件删除原始记录。
+            raise ValueError("旧扩展字段尚未迁移")
+        if head := message_log.revision(row["messages"]):
+            # 日志归并可以重用 head，必须核对实际引用，而非仅比较版本数字。
+            fields((bytes(message_log.packed_refs(conn, sid, head)),))
+            # 同 head 可以继续提交流式片段，逐行核对真实内容，避免 rowid 重用。
+            for part in conn.execute(
+                "SELECT id,field,piece,stamp,model,config FROM session_stream_parts "
+                "WHERE session_id=? AND revision=? ORDER BY id", (sid, head)
+            ):
+                fields(part)
+        return digest.hexdigest()
+
+    def archive_version_matches(self, conn, session_id: str, version: str) -> bool:
+        row = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+        return bool(row is not None and version and self._archive_version(conn, row) == version)
+
+    def read_for_archive(self, session_id: str):
+        """读取正文及同版指纹；释放读事务后才允许调用方压缩写盘。"""
+        if not self.is_initialized:
+            return None
+        try:
+            with self._db._read_lock:
+                conn = self._db._conn
+                if self._db._in_atomic_write or not self._db.flush():
+                    return None
+                conn.execute("BEGIN")
+                try:
+                    row = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+                    if row is None:
+                        return None
+                    if not message_log.revision(row["messages"]) and row["messages"]:
+                        # 旧 BLOB 的解码异常不能被误当空会话归档。
+                        if not isinstance(deserialize(row["messages"]), list):
+                            return None
+                    session = self._row_to_session(row, full=True)
+                    return session, self._archive_version(conn, row)
+                finally:
+                    conn.rollback()
+        except Exception as e:
+            logger.warning(f"[SessionRepository] 归档读取失败 {session_id}: {e}")
+            return None
+
     def get_full_session(self, session_id: str) -> Optional[Dict]:
         """一次读取元数据、正文和扩展字段，兼容旧会话的图片迁移。"""
         sess = self.get(session_id, keep_raw_blob=True, full=True)
@@ -2146,13 +2210,19 @@ class SessionRepository:
             logger.error(f"[SessionRepository] get_projects 异常: {e}")
             return ["默认项目"]
 
-    def delete(self, session_id: str) -> bool:
-        """删除指定会话（同时清除内容 hash 缓存）"""
+    def delete(self, session_id: str, *, expected_project: str | None = None, archive_version: str | None = None) -> bool:
+        """删除指定会话，项目部分归档时在同一事务复核其归属。"""
         if not self.is_initialized:
             return False
 
         try:
             with self._cache_lock, self._db.atomic_write() as conn:
+                if expected_project is not None:
+                    row = conn.execute("SELECT project FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+                    if row is None or (row[0] or "默认项目") != expected_project:
+                        return False
+                if archive_version is not None and not self.archive_version_matches(conn, session_id, archive_version):
+                    return False
                 conn.execute("DELETE FROM sessions WHERE session_id=?", (session_id,))
                 try:
                     conn.execute("DELETE FROM file_operations WHERE session_id=?", (session_id,))

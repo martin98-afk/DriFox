@@ -5,8 +5,33 @@ import pytest
 from tests.ui.test_unified_session_flow import flow  # noqa: F401
 
 
+def _start_first(flow, monkeypatch, sid, text):
+    """通过实际会话派发和权威引擎回调保存首问，不从 UI 重复写历史。"""
+    host = flow["mw"]
+    monkeypatch.setattr(host, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    host._on_send_clicked(text)
+    flow["qtbot"].waitUntil(lambda: sid in flow["engines"] and bool(flow["engines"][sid].sent))
+    runner = flow["backend"].session_runner(sid)
+    runner.session.add_user_message(text)
+    runner.engine.emit("user_added", runner.session)
+    return runner
+
+
+def _finish_first(flow, runner, sid):
+    host = flow["mw"]
+    flow["qtbot"].waitUntil(lambda: host.history_manager.get_session_header(sid) is not None)
+    runner.engine.emit("messages_updated", runner.session.messages)
+    runner.engine.emit("stream_finished", "")
+    flow["qtbot"].waitUntil(lambda: not host._is_streaming)
+
+
+def _submit_first(flow, monkeypatch, sid, text):
+    runner = _start_first(flow, monkeypatch, sid, text)
+    _finish_first(flow, runner, sid)
+
+
 @pytest.mark.ui
-def test_pinned_draft_first_save_and_reuse(flow):
+def test_pinned_draft_first_save_and_reuse(flow, monkeypatch):
     from plugins.qt_frontend.capabilities.history_core import _session_history, _session_manage
 
     host, tm = flow["mw"], flow["tm"]
@@ -26,9 +51,8 @@ def test_pinned_draft_first_save_and_reuse(flow):
     assert read["pinned_draft"]() == ""
     assert manage["new_pinned"]()
     assert read["pinned_draft"]() == sid
-    host.backend.edit_session(draft, "replace_messages", messages=[{"role": "user", "content": "首条消息"}])
-    host._on_user_added(draft)
-    host._save_current_session_to_history()
+    _submit_first(flow, monkeypatch, sid, "首条消息")
+    assert not draft.pin_on_first_save
     assert read["pinned_draft"]() == ""
     assert host.history_manager.get_pin_state(sid) is True
     assert host.session_store.get_session(sid)["pinned"]
@@ -85,9 +109,7 @@ def test_custom_section_draft_first_save_and_reuse(flow, qtbot, monkeypatch):
     assert page.rpc_new_in_section(section)["ok"]
     assert not read["pinned_draft"]()
     assert page._data()["sectionDraft"]["id"] == sid
-    host.backend.edit_session(draft, "replace_messages", messages=[{"role": "user", "content": "分区内首条消息"}])
-    host._on_user_added(draft)
-    host._save_current_session_to_history()
+    _submit_first(flow, monkeypatch, sid, "分区内首条消息")
     assert not page._data()["sectionDraft"]
     assert not read["section_draft"]()
     assert page._data()["preferences"]["sections"][0]["items"] == [sid]
@@ -96,7 +118,7 @@ def test_custom_section_draft_first_save_and_reuse(flow, qtbot, monkeypatch):
 
 @pytest.mark.ui
 def test_pin_survives_switch_before_first_user_event(flow, monkeypatch):
-    from plugins.qt_frontend.capabilities.history_core import _session_manage
+    from plugins.qt_frontend.capabilities.history_core import _session_history, _session_manage
     from tests.ui.test_unified_session_flow import _seed_session
 
     host = flow["mw"]
@@ -127,3 +149,34 @@ def test_pin_survives_switch_before_first_user_event(flow, monkeypatch):
     runner.engine.emit("stream_finished", "回复")
     flow["qtbot"].waitUntil(lambda: host.history_manager.get_session_messages(sid)[-1]["content"] == "回复")
     assert host.history_manager.get_pin_state(sid) is False
+    host._switch_to_session_by_id(sid)
+    flow["qtbot"].waitUntil(lambda: host.session_manager.get_current_session().session_id == sid)
+    assert _session_history(host)["pinned_draft"]() == ""
+    assert not host.session_manager.get_current_session().pin_on_first_save
+    assert host.history_manager.get_pin_state(sid) is False
+
+
+@pytest.mark.ui
+def test_failed_pinned_first_save_retains_draft_until_commit(flow, monkeypatch):
+    from plugins.qt_frontend.capabilities.history_core import _session_history, _session_manage
+
+    host = flow["mw"]
+    assert _session_manage(host)["new_pinned"]()
+    sid = host.session_manager.get_current_session().session_id
+    flow["history_sids"].add(sid)
+    history = flow["backend"].history_manager
+    original = history.save_session
+    with monkeypatch.context() as patch:
+        def reject(*args, **kwargs):
+            if kwargs.get("session_id") == sid:
+                return False
+            return original(*args, **kwargs)
+        patch.setattr(history, "save_session", reject)
+        runner = _start_first(flow, patch, sid, "尚未落盘的首问")
+        assert host.history_manager.get_session_header(sid) is None
+        assert _session_history(host)["pinned_draft"]() == sid
+    # 权威执行端再次提交，UI 此次看到真正已写入的首问才收敛草稿。
+    flow["backend"]._persist_runner_session(runner.session)
+    _finish_first(flow, runner, sid)
+    assert host.history_manager.get_pin_state(sid) is True
+    assert _session_history(host)["pinned_draft"]() == ""

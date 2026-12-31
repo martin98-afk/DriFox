@@ -73,17 +73,30 @@ def runtime_for(ctx, capability, *, shared=None):
     if runtime is None:
         runtime = DetachedRuntime()
         runtime.bindings = set()
-    if capability in runtime.bindings:
+    # 跨进程每次 bind 都有独立的远端作用域，即使能力名称相同。
+    # 同一消费作用域共享前端状态，但临时引用退出不能关闭仍在使用的兄弟连接。
+    binding = scope, capability
+    if binding in runtime.bindings:
         return runtime
-    runtime.bindings.add(capability)
+    runtime.bindings.add(binding)
 
     def release():
-        if _runtimes.get(key) is runtime:
-            del _runtimes[key]
-            if dispatch.is_owner_thread():
-                runtime.close()
-            else:
-                dispatch.post(runtime.close)
+        if _runtimes.get(key) is not runtime:
+            return
+        runtime.bindings.discard(binding)
+        # 用户会话库的授权由独立能力持有，最后一个库授权撤回时仍须关闭已打开的个人会话。
+        library_revoked = (
+            capability == "session.library"
+            and getattr(getattr(runtime, "frontend", None), "personal", False)
+            and not any(name == "session.library" for _, name in runtime.bindings)
+        )
+        if runtime.bindings and not library_revoked:
+            return
+        del _runtimes[key]
+        if dispatch.is_owner_thread():
+            runtime.close()
+        else:
+            dispatch.post(runtime.close)
 
     _runtimes[key] = runtime
     try:

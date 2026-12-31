@@ -7,6 +7,8 @@ stop()/forget_session() 优先走 ``runner.stop(request_id)``；无 runner 时�
 """
 from __future__ import annotations
 
+import pytest
+
 from plugins.session_events import events as ev
 from plugins.session_events.activity import ActivityState
 from plugins.session_backend.core.conversation.runtime import RuntimePolicy
@@ -178,3 +180,45 @@ def test_publish_still_finishes_run_started_by_runner():
     svc.publish("s1", ev.RUN_FINISHED, {"ok": True})
     assert svc.activity("s1") is None
     assert svc.snapshot("s1")["running"] is False
+
+def test_api_runner_rejects_competing_sources_until_own_terminal():
+    svc, _, _ = _make_service()
+    api, ui, other = _FakeRunner(), _FakeRunner(), _FakeRunner()
+    api.exclusive_request_id = "api"
+    assert svc.attach_runner("first", ui)
+    assert not svc.attach_runner("first", api)
+    assert svc.runner_of("first") is ui
+    assert svc.attach_runner("second", api)
+    assert svc.send("second", "api-turn", request_id="api", expected_runner=api) == "api"
+    assert not svc.attach_runner("second", ui)
+    with pytest.raises(RuntimeError, match="独占"):
+        svc.send("second", "wrong-owner", request_id="ui", expected_runner=ui)
+    assert not svc.cancel_request("second", "ui")
+    assert svc.attach_runner("third", other)
+    svc.send("third", "other-session")
+    assert other.started and api.started[0][2] == "api-turn"
+    svc.publish("second", ev.RUN_FINISHED, {"ok": True, "request_id": "api"})
+    assert api.exclusive_request_id == ""
+    # 终态之后 API runner 仍可能挂接；旧 owner 必须先重新接管，不能向其派发。
+    with pytest.raises(RuntimeError, match="归属已变化"):
+        svc.send("second", "stale-owner", request_id="ui", expected_runner=ui)
+    assert len(api.started) == 1 and not ui.started
+    assert svc.attach_runner("second", ui)
+    svc.send("second", "after-api", request_id="ui", expected_runner=ui)
+    assert not svc.cancel_request("second", "api")
+    assert ui.started[0][1:3] == ("ui", "after-api")
+    assert not ui.stopped and not other.stopped
+
+
+def test_api_runner_releases_exclusivity_on_queued_cancel():
+    svc, _, _ = _make_service(policy=RuntimePolicy(max_parallel_runs=1))
+    api, ui = _FakeRunner(), _FakeRunner()
+    api.exclusive_request_id = "api"
+    assert svc.attach_runner("first", ui)
+    svc.send("first", "busy")
+    assert svc.attach_runner("second", api)
+    svc.send("second", "queued", request_id="api", expected_runner=api)
+    assert svc.pending_count("second") == 1 and not api.started
+    assert svc.cancel_request("second", "api")
+    assert not api.exclusive_request_id
+    assert svc.attach_runner("second", _FakeRunner())

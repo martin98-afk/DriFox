@@ -11,6 +11,9 @@ import time
 import traceback
 
 
+_package_check_card = None
+
+
 def register_ui(registry):
     """此文件作为一次性 UI 插件运行在待验证的发行包内。"""
     from PyQt5.QtCore import QTimer, QUrl
@@ -87,6 +90,7 @@ def register_ui(registry):
             QTimer.singleShot(300, check_frame)
 
     def open_browser():
+        global _package_check_card
         try:
             from ui_plugin_system_browser.browser_window import BrowserWindowCard
             from plugins.qt_frontend.widgets.servo_view import servo_host_path
@@ -100,7 +104,9 @@ def register_ui(registry):
             assert not any(root.rglob("QtWebEngineCore.framework"))
             stage(f"加载包内宿主 {host}")
             card = BrowserWindowCard()
-            registry._package_check_card = card
+            # register_ui receives a scoped UIEntry; keep this test widget alive in
+            # the test plugin's own module, not by mutating the host registry.
+            _package_check_card = card
             view = card._current_view()
             url = QUrl.fromLocalFile(str(result.with_suffix(".html")))
 

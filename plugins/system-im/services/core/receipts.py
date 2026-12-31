@@ -188,20 +188,22 @@ class Receipt:
         with self.store.transaction() as db:
             db.execute("UPDATE receipts SET attachments=? WHERE id=?", (f"{sent}/{total}", self.key))
 
+    def adopt_initial_binding(self, db, route_id, sid):
+        """只有已认领的、确实在空会话接收的普通请求才能延续首次绑定。"""
+        db.execute(
+            """UPDATE receipts SET queued_sid=? WHERE state='received' AND queued_sid=''
+               AND route_id=? AND EXISTS (
+                   SELECT 1 FROM receipts WHERE id=? AND route_id=? AND state='dispatching' AND queued_sid=''
+               )""",
+            (sid, route_id, self.key, route_id),
+        )
+
     def begin(self, sid):
         with self.store.transaction() as db:
             db.execute(
                 "UPDATE receipts SET sid=?, state='processing' WHERE id=?",
                 (sid, self.key),
             )
-            if self.expected_sid == "":
-                # 同一聊天首次建会话前可能已经连续收到多条消息。仅延续本次恢复创建的绑定。
-                db.execute(
-                    """UPDATE receipts SET queued_sid=? WHERE state='received' AND queued_sid=''
-                       AND route_id=(SELECT route_id FROM receipts WHERE id=?)
-                       AND rowid>(SELECT rowid FROM receipts WHERE id=?)""",
-                    (sid, self.key, self.key),
-                )
         self.sid = sid
         self.store.inbox.discard(self.key)
 

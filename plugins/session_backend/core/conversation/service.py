@@ -54,11 +54,15 @@ class PendingRequest:
     requires_runner: bool = False
     followup: bool = False
     # 交接正文仅属于本轮，不进入活动表、快照或前端队列。
-    handoff: tuple[str, dict] | None = field(default=None, repr=False)
+    handoff: tuple[str, dict, Any] | None = field(default=None, repr=False)
     stopping: bool = field(default=False, repr=False)
+    preserve_followups: bool = field(default=False, repr=False)
 
-    def begin_stop(self) -> None:
+    def begin_stop(self, *, preserve_followups: bool = False) -> None:
         # runner.stop 可能同步发回 stream_finished。调用外部代码前先确定取消归属。
+        # 全会话停止优先于定向取消，后续定向请求不能恢复已被撤销的续发。
+        if not self.stopping or not preserve_followups:
+            self.preserve_followups = preserve_followups
         self.stopping = True
         self.handoff = None
 
@@ -152,6 +156,9 @@ class ConversationService:
         dispatches: list[tuple[str, PendingRequest]] = []
         deliveries: list[Delivery] = []
         with self._lock:
+            from .action_queue import get_action_queue
+
+            get_action_queue().discard_handoffs(session_id)
             run = self._running.pop(session_id, None)
             if run is not None:
                 run.handoff = None
@@ -253,6 +260,7 @@ class ConversationService:
         allow_blank: bool = False,
         require_runner: bool = False,
         followup: bool = False,
+        expected_runner: Any = None,
         **extra: Any,
     ) -> str:
         """提交一条用户消息；重复 request_id 幂等。返回 request_id。
@@ -269,6 +277,12 @@ class ConversationService:
         rid = request_id or uuid.uuid4().hex
         with self._lock:
             rt = self._ensure_runtime_locked(session_id, self._clock())
+            exclusive = getattr(rt.runner, "exclusive_request_id", "")
+            if exclusive and (rt.runner is not expected_runner or exclusive != rid):
+                raise RuntimeError("本地 API 正在独占执行该会话")
+            if expected_runner is not None and rt.runner is not expected_runner:
+                # 本轮终态解除独占后，调用者持有的旧 runner 仍不能借新 owner 提交消息。
+                raise RuntimeError("会话执行归属已变化，请重新连接")
             current = self._running.get(session_id)
             if current is not None and current.request_id == rid:
                 return rid
@@ -321,13 +335,19 @@ class ConversationService:
             run = self._running.get(sid)
             if not window_id or run is None or run.stopping or run.request_id != request_id or run.handoff is not None:
                 return False
-            run.handoff = (window_id, dict(expected_session_id=sid, title=title, content=content, text=text))
+            from .action_queue import get_action_queue
+
+            guard = get_action_queue().reserve_handoff(window_id, sid)
+            run.handoff = (window_id, dict(expected_session_id=sid, title=title, content=content, text=text), guard)
             return True
 
     def _clear_queue_locked(self, session_id: str) -> list[PendingRequest]:
         dropped = self._queues.pop(session_id, ())
         rt = self._runtimes.get(session_id)
         if rt is not None:
+            exclusive = getattr(rt.runner, "exclusive_request_id", "")
+            if exclusive and any(request.request_id == exclusive for request in dropped):
+                rt.runner.exclusive_request_id = ""
             rt.queued = False
             rt.refresh_idle(self._clock())
         return list(dropped)
@@ -360,10 +380,12 @@ class ConversationService:
                 if request is None:
                     return False
                 queue.remove(request)
+                if rt is not None and getattr(rt.runner, "exclusive_request_id", "") == request_id:
+                    rt.runner.exclusive_request_id = ""
                 if not queue:
                     self._clear_queue_locked(session_id)
             else:
-                current.begin_stop()
+                current.begin_stop(preserve_followups=True)
         if queued:
             self._notify_dropped([request])
         else:
@@ -410,16 +432,24 @@ class ConversationService:
             return session_id in self._runtimes
 
     # ───────────── 会话运行时：每会话引擎绑定（P2b）─────────────
-    def attach_runner(self, session_id: str, runner: Any) -> None:
-        """把会话级引擎句柄（backend / worker 等）挂到会话运行时（会话运行时不存在则建）。"""
+    def attach_runner(self, session_id: str, runner: Any) -> bool:
+        """挂接会话引擎；本地 API 单轮独占时拒绝替换，终态恢复普通前端语义。"""
         if not session_id:
-            return
+            return False
         now = self._clock()
         with self._lock:
             rt = self._ensure_runtime_locked(session_id, now)
+            if rt.runner is not runner:
+                if getattr(rt.runner, "exclusive_request_id", ""):
+                    return False
+                if getattr(runner, "exclusive_request_id", "") and (
+                    rt.runner is not None or session_id in self._running or self._queues.get(session_id)
+                ):
+                    return False
             rt.runner = runner
             rt.last_active_at = now
         self._flush_deferred_hooks()
+        return True
 
     def runner_of(self, session_id: str) -> Optional[Any]:
         with self._lock:
@@ -480,7 +510,10 @@ class ConversationService:
                     if event_type == ev.RUN_FINISHED and want_rid == current.request_id and payload.get("ok", True):
                         handoff = current.handoff
                     current.handoff = None
-                if event_type == ev.RUN_STOPPED or not payload.get("ok", True):
+                preserve_followups = bool(
+                    event_type == ev.RUN_STOPPED and current is not None and getattr(current, "preserve_followups", False)
+                )
+                if not preserve_followups and (event_type == ev.RUN_STOPPED or not payload.get("ok", True)):
                     queue = self._queues.get(session_id)
                     if queue:
                         dropped = [r for r in queue if r.followup]
@@ -518,12 +551,12 @@ class ConversationService:
         self._deliver_all(deliveries)
         self._notify_dropped(dropped)
         # 先交付终态，再发出就绪动作。观察者可以同步消费，不能在会话锁中调用。
-        if handoff:
+        if handoff and len(handoff) == 3:
             from .action_queue import get_action_queue
 
-            window_id, body = handoff
-            if not get_action_queue().enqueue(window_id, "handoff", body):
-                logger.warning("[ConversationService] 目标窗口已有冲突动作，交接未执行")
+            window_id, body, guard = handoff
+            if not get_action_queue().enqueue(window_id, "handoff", body, _handoff_guard=guard):
+                logger.warning("[ConversationService] 目标窗口或会话已撤销，或已有冲突动作，交接未执行")
         self._dispatch_all(dispatches)
         return event
 
@@ -715,6 +748,8 @@ class ConversationService:
             turns.release(self, (session_id, run.request_id))
         rt = self._runtimes.get(session_id)
         if rt is not None:
+            if run is not None and getattr(rt.runner, "exclusive_request_id", "") == run.request_id:
+                rt.runner.exclusive_request_id = ""
             rt.run_active = False
             rt.current_request_id = ""
             rt.refresh_idle(self._clock())

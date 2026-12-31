@@ -156,3 +156,44 @@ def test_pool_shape_matches_catalog_value_style(caps_env):
             assert callable(v), f"{cap_id} 标 factory 但 pool 值不可调用"
             if cap_id != "team.send":  # send 的返回对象类型随 facade 集合，无需逐一断言
                 assert isinstance(v(), ReadOnlyFacade), cap_id
+
+
+def test_team_read_returned_methods_are_revoked_with_scope(caps_env):
+    """保存低权限只读句柄也不能在插件作用域释放后继续读取团队数据。"""
+    from drifox_zero.capabilities.pool import CapabilityDenied
+
+    root = caps_env["build"](host=SimpleNamespace())
+    pool = root.branch("team.read")
+    factory = pool["team.read"]
+    read = factory().get_members
+    assert isinstance(read(), list)
+    pool.close()
+    for action in (read, factory):
+        with pytest.raises(CapabilityDenied):
+            action()
+    with pytest.raises(CapabilityDenied):
+        pool["team.read"]
+    fresh = root.branch("team.read")
+    try:
+        assert isinstance(fresh["team.read"]().get_members(), list)
+    finally:
+        fresh.close()
+
+
+def test_action_queue_peek_is_revoked_with_scope(caps_env):
+    from drifox_zero.capabilities.pool import CapabilityDenied
+    from plugins.session_backend.core.conversation.action_queue import get_action_queue
+
+    queue = get_action_queue()
+    wid = "scope-audit-window"
+    pool = caps_env["build"](host=SimpleNamespace()).branch("action.queue")
+    try:
+        saved = pool["action.queue"]().peek
+        assert queue.enqueue(wid, "handoff", {"expected_session_id": "sid", "text": "synthetic handoff"})
+        assert saved(wid) == [{"action": "handoff", "payload": {"expected_session_id": "sid"}}]
+        pool.close()
+        with pytest.raises(CapabilityDenied):
+            saved(wid)
+    finally:
+        pool.close()
+        queue.clear(wid)

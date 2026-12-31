@@ -82,7 +82,9 @@ description: 插件可用面权威清单——装机环境下能 import 什么�
 
 ### 团队与命令
 
-`TeamManager` `TemplateManager` `FunctionCommandHandlers`
+`TemplateManager` `FunctionCommandHandlers`
+
+团队状态由执行进程持有。旧的 `TeamManager` 单例类不再属于 SDK：插件应声明 `team.read`（UI / tool）获取只读视图，发送任务使用 `team.send`（tool），管理操作使用 `team.manage`（tool）。不要直接实例化内部管理器或绕过授权。
 
 `FunctionCommandHandlers.register(name, handler)` 注册 `function` 类型斜杠命令的实现（命令定义在 `.md`，执行逻辑在插件里）。
 

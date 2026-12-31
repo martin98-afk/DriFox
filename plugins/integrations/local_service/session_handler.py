@@ -46,35 +46,85 @@ class _APIStream:
         self._lock = threading.Lock()
         self._pieces: List[str] = []
         self._closed = False
+        self._aborted = False
+        self._terminal = False
+        self._outcome = ""
+        self._submitted = False
 
     def content(self) -> str:
         with self._lock:
             return "".join(self._pieces)
 
+    def _enqueue(self, payload) -> None:
+        try:
+            self.loop.call_soon_threadsafe(self.queue.put_nowait, payload)
+        except RuntimeError:
+            pass
+
     def append_content(self, piece: str) -> None:
+        # 正文和对应 SSE 在同一个锁内提交，终态后的迟到片段也不能改变最终正文。
         with self._lock:
-            self._pieces.append(piece)
+            if not self._closed:
+                self._pieces.append(piece)
+                self._enqueue({"stream_id": self.stream_id, "event": "content", "data": {"piece": piece}})
 
     def push(self, payload: Optional[Dict[str, Any]]) -> None:
         # 持锁投递：保证 finish 的哨兵一定排在已投递事件之后。
         with self._lock:
-            if self._closed:
-                return
-            try:
-                self.loop.call_soon_threadsafe(self.queue.put_nowait, payload)
-            except RuntimeError:
-                pass
+            if not self._closed:
+                self._enqueue(payload)
 
-    def finish(self) -> None:
+    def _finish(self):
+        if not self._closed:
+            self._closed = True
+            self._enqueue(None)
+
+    def finish(self, outcome="success") -> None:
         """结束事件流：丢弃后续事件并投递哨兵。"""
         with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            try:
-                self.loop.call_soon_threadsafe(self.queue.put_nowait, None)
-            except RuntimeError:
-                pass
+            if not self._closed:
+                self._terminal = True
+                self._outcome = outcome
+                self._finish()
+
+    def abort(self):
+        """客户端断开或停用时，仅取消尚未结算的本轮请求。"""
+        with self._lock:
+            if self._terminal:
+                return False
+            self._aborted = True
+            self._outcome = "stopped"
+            self._finish()
+            return True
+
+    @property
+    def aborted(self):
+        with self._lock:
+            return self._aborted
+
+    @property
+    def closed(self):
+        with self._lock:
+            return self._closed
+
+    @property
+    def outcome(self):
+        with self._lock:
+            return self._outcome
+
+    def mark_submitted(self):
+        with self._lock:
+            self._submitted = True
+
+    @property
+    def submitted(self):
+        with self._lock:
+            return self._submitted
+
+    def take_token(self):
+        with self._lock:
+            token, self.token = self.token, ""
+            return token
 
     close = finish
 
@@ -130,16 +180,21 @@ class APIHistoryManager:
     def _history_sessions(self, value: List[Dict[str, Any]]):
         self._api_sessions = value
 
-    def _persist_session(self, session_record: Dict) -> None:
+    def _persist_session(self, session_record: Dict, *, explicit_create=False) -> None:
         if self._history_port is not None:
+            options = {"allow_empty": True} if explicit_create else {}
             if not self._history_port.save_session(
-                session_record["messages"], title=session_record["title"], session_id=session_record["session_id"]
+                session_record["messages"],
+                title=session_record["title"],
+                session_id=session_record["session_id"],
+                **options,
             ):
                 raise OSError("后端未接受该会话保存请求")
             return
         if self._session_store and self._session_store.is_initialized:
-            if not self._session_store.save_session(session_record):
-                raise OSError("本地 API 会话写入失败")
+            if self._session_store.save_session(session_record):
+                return
+        raise OSError("本地 API 会话写入失败")
 
     @staticmethod
     def _materialize_session_messages(record_src: Dict) -> Dict:
@@ -250,7 +305,7 @@ class APIHistoryManager:
             return self._api_sessions[idx].get("title", "未命名")
         return "未命名"
 
-    def save_session(self, messages: List[Dict], title: str, session_id: str) -> None:
+    def save_session(self, messages: List[Dict], title: str, session_id: str, *, explicit_create=False) -> None:
         from datetime import datetime
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -267,7 +322,7 @@ class APIHistoryManager:
             "message_count": len(messages),
         }
 
-        self._persist_session(session_record)
+        self._persist_session(session_record, explicit_create=explicit_create)
         existing_idx = self.find_index_by_session_id(session_id)
         if existing_idx >= 0:
             existing = self._api_sessions[existing_idx]
@@ -281,23 +336,26 @@ class APIHistoryManager:
 
     def archive_history(self, idx: int) -> bool:
         if 0 <= idx < len(self._api_sessions):
-            session = self._api_sessions[idx]
-            session_id = session.get("session_id")
-            if self._history_port is not None:
-                if not self._history_port.delete_history_by_id(session_id):
-                    return False
-            elif self._session_store and self._session_store.is_initialized:
-                try:
-                    # [fix] 必须真删 SQLite 行：此前只打日志，重载后归档会话复活
-                    if not self._session_store.delete_session(session_id):
-                        return False
-                    logger.debug(f"[APIHistoryManager] 删除会话: {session_id}")
-                except Exception as e:
-                    logger.error(f"[APIHistoryManager] 删除失败: {e}")
-                    return False
-            self._api_sessions.pop(idx)
-            return True
+            return self.delete_history_by_id(self._api_sessions[idx].get("session_id"))
         return False
+
+    def delete_history_by_id(self, session_id: str) -> bool:
+        if not session_id:
+            return False
+        try:
+            if self._history_port is not None:
+                deleted = self._history_port.delete_history_by_id(session_id)
+            elif self._session_store and self._session_store.is_initialized:
+                deleted = self._session_store.delete_session(session_id)
+            else:
+                return False
+            if not deleted:
+                return False
+        except Exception as e:
+            logger.error(f"[APIHistoryManager] 删除失败: {e}")
+            return False
+        self._api_sessions = [s for s in self._api_sessions if s.get("session_id") != session_id]
+        return True
 
 
 class APISessionHandler:
@@ -385,7 +443,12 @@ class APISessionHandler:
 
         if not dispatch.post(run):
             raise RuntimeError("主线程不可用")
-        return future.result(timeout=_MAIN_TIMEOUT)
+        try:
+            return future.result(timeout=_MAIN_TIMEOUT)
+        except TimeoutError:
+            # 还未被主线程认领的操作必须撤销，不能在 HTTP 请求超时后才执行。
+            future.cancel()
+            raise
 
     def _attach(self) -> str:
         """请求一个新的嵌入式会话客户端（ChatBackend 实例）。"""
@@ -425,20 +488,6 @@ class APISessionHandler:
         # 会话消息由 ChatBackend 直接落库，读前刷新轻量列表，避免用旧消息副本续聊。
         self._reload_history()
         return hm.get_session_by_session_id(session_id)
-
-    @staticmethod
-    def _build_chat_session(session_id: str, record: Dict[str, Any]):
-        data = dict(record)
-        title = record.get("title") or record.get("name") or "未命名"
-        data.update(
-            {
-                "session_id": session_id,
-                "name": title,
-                "topic_summary": record.get("topic_summary") or title,
-                "originating_project": record.get("originating_project") or record.get("project") or "",
-            }
-        )
-        return chat_session.ChatSession.from_dict(data)
 
     def list_sessions(self) -> List[Dict[str, Any]]:
         try:
@@ -501,6 +550,7 @@ class APISessionHandler:
                     messages=[],
                     title=session_name,
                     session_id=session.session_id,
+                    explicit_create=True,
                 )
             logger.debug(f"[GatewayLocal] 创建新会话: {session.session_id}")
             return {
@@ -514,15 +564,14 @@ class APISessionHandler:
             return None
 
     def delete_session(self, session_id: str) -> bool:
+        with self._lock:
+            if session_id in self._session_streams:
+                return False
         try:
-            self._reload_history()
-            if self.history_manager:
-                idx = self.history_manager.find_index_by_session_id(session_id)
-                if idx >= 0:
-                    self.history_manager.archive_history(idx)
-                    logger.debug(f"[GatewayLocal] 删除会话: {session_id}")
-                    return True
-            logger.warning(f"[GatewayLocal] 会话不存在: {session_id}")
+            if self.history_manager and self.history_manager.delete_history_by_id(session_id):
+                logger.debug(f"[GatewayLocal] 删除会话: {session_id}")
+                return True
+            logger.warning(f"[GatewayLocal] 会话删除未确认: {session_id}")
             return False
         except Exception as e:
             logger.error(f"[GatewayLocal] delete_session 失败: {e}")
@@ -530,61 +579,98 @@ class APISessionHandler:
 
     # ========== 事件映射 ==========
 
-    def _attach_stream(self, stream: _APIStream, record: Dict[str, Any]) -> str:
+    def _attach_stream(self, stream: _APIStream) -> str:
         """主线程：建客户端、订阅事件、绑定并载入目标会话。"""
+        if stream.aborted:
+            raise InterruptedError("请求已取消")
         token = self._attach()
         stream.token = token
 
         def on_event(session_id, event):
-            if str(session_id or "") == stream.session_id and isinstance(event, dict):
+            if (
+                str(session_id or "") == stream.session_id
+                and isinstance(event, dict)
+                and event.get("request_id") == stream.stream_id
+            ):
                 self._on_stream_event(stream, event)
 
-        session_subscribe(token, "notices", {"ui_session_event": on_event})
-        session_command(token, "set_current_session", self._build_chat_session(stream.session_id, record))
-        return token
+        try:
+            if stream.aborted:
+                raise InterruptedError("请求已取消")
+            session_subscribe(token, "notices", {"ui_session_event": on_event})
+            return token
+        except BaseException:
+            self._release_stream(stream)
+            raise
 
     def _send_stream_message(self, stream: _APIStream, message: str) -> None:
         """主线程：向已绑定会话发送消息（权限交互保留在回调里自动裁决）。"""
+        if stream.aborted:
+            raise InterruptedError("请求已取消")
         accepted = session_command(
             stream.token,
-            "send_message_to_engine",
+            "submit_api_turn",
+            stream.session_id,
+            stream.stream_id,
             message,
-            _target_session_id=stream.session_id,
-            _interactive_permissions=True,
-            _excluded_tools=("question",),
         )
         if not accepted:
             raise RuntimeError("会话引擎未能接受本次消息")
+        stream.mark_submitted()
 
-    def _open_stream(self, stream: _APIStream, record: Dict[str, Any], message: str) -> str:
-        token = self._on_main(self._attach_stream, stream, record)
+    def _release_stream(self, stream):
+        """主线程一次性释放；取消中的请求先停止再卸载客户端。"""
+        token = stream.take_token()
+        if not token:
+            return True
         try:
-            self._on_main(self._send_stream_message, stream, message)
-        except BaseException:
+            if stream.aborted:
+                cancelled = session_command(token, "cancel_api_turn", stream.session_id, stream.stream_id)
+                return bool(cancelled) or not stream.submitted
+            return True
+        except Exception as exc:
+            logger.debug(f"[GatewayLocal] 取消流失败: {exc}")
+            return False
+        finally:
+            self._detach(token)
+
+    def _open_stream(self, stream: _APIStream, message: str) -> str:
+        def prepare():
+            token = self._attach_stream(stream)
             try:
-                self._on_main(self._detach, token)
-            except Exception:  # noqa: BLE001
-                pass
-            stream.token = ""
+                self._send_stream_message(stream, message)
+                if stream.aborted:
+                    raise InterruptedError("请求已取消")
+                return token
+            except BaseException:
+                self._release_stream(stream)
+                raise
+
+        try:
+            return self._on_main(prepare)
+        except BaseException:
+            stream.abort()
+            # 若 owner 已认领且超时，prepare 仍可能在运行。它会检查 abort 并释放；
+            # 补一条幂等清理，覆盖 prepare 恰好完成时的竞态。
+            if dispatch.is_owner_thread():
+                self._release_stream(stream)
+            else:
+                dispatch.post(lambda: self._release_stream(stream))
             raise
-        return token
 
     def _on_stream_event(self, stream: _APIStream, event: Dict[str, Any]) -> None:
         """把会话服务事件映射回原有 SSE 事件名（保持本地 API 客户端兼容）。"""
+        if stream.closed:
+            return
         kind = str(event.get("type") or "")
         if kind == "stream_chunk":
             piece = str(event.get("text") or "")
             if piece:
                 stream.append_content(piece)
-                stream.push(
-                    {"stream_id": stream.stream_id, "event": "content", "data": {"piece": piece}}
-                )
         elif kind == "reasoning":
             piece = str(event.get("text") or "")
             if piece:
-                stream.push(
-                    {"stream_id": stream.stream_id, "event": "reasoning", "data": {"piece": piece}}
-                )
+                stream.push({"stream_id": stream.stream_id, "event": "reasoning", "data": {"piece": piece}})
         elif kind == "tool_started":
             stream.push(
                 {
@@ -627,8 +713,18 @@ class APISessionHandler:
                     "data": {"error": str(event.get("message") or "Unknown error")},
                 }
             )
-            stream.finish()
+            stream.finish("error")
         elif kind == "run_finished":
+            if event.get("ok") is False:
+                stream.push(
+                    {
+                        "stream_id": stream.stream_id,
+                        "event": "error",
+                        "data": {"error": str(event.get("error") or "会话执行失败")},
+                    }
+                )
+                stream.finish("error")
+                return
             stream.push(
                 {
                     "stream_id": stream.stream_id,
@@ -638,7 +734,7 @@ class APISessionHandler:
             )
             stream.finish()
         elif kind == "run_stopped":
-            stream.finish()
+            stream.finish("stopped")
 
     def _handle_permission(self, stream: _APIStream, event: Dict[str, Any]) -> None:
         """无人值守审批：gateway_auto_approve=True 自动放行，否则按沙箱结论决定。"""
@@ -706,38 +802,56 @@ class APISessionHandler:
         stream = _APIStream(stream_id, session_id, loop)
         with self._lock:
             if self._closed:
-                yield _sse({"error": "会话服务已关闭"})
-                return
-            if session_id in self._session_streams:
-                yield _sse({"error": f"会话 {session_id} 正在生成中"})
-                return
-            self._active_streams[stream_id] = stream
-            self._session_streams[session_id] = stream_id
+                error = "会话服务已关闭"
+            elif session_id in self._session_streams:
+                error = f"会话 {session_id} 正在生成中"
+            else:
+                error = ""
+                self._active_streams[stream_id] = stream
+                self._session_streams[session_id] = stream_id
+        if error:
+            yield _sse({"error": error})
+            return
 
-        token = ""
+        opening = loop.run_in_executor(None, self._open_stream, stream, message)
+        complete = False
         try:
-            token = await loop.run_in_executor(None, self._open_stream, stream, record, message)
+            # 取消 HTTP 协程不能取消已经在线程池运行的 Python 函数，必须保留句柄等待清理。
+            await asyncio.shield(opening)
             yield _sse({"stream_id": stream_id, "event": "started"})
             while True:
                 item = await stream.queue.get()
                 if item is None:
                     break
                 yield _sse(item)
-            yield _sse({"event": "complete", "content": stream.content(), "stream_id": stream_id})
+            complete = True
+            yield _sse({
+                "event": "complete", "content": stream.content(), "stream_id": stream_id,
+                "ok": stream.outcome == "success", "outcome": stream.outcome,
+            })
         except Exception as e:
             logger.exception(f"[GatewayLocal] chat_stream 错误: {e}")
             yield _sse({"error": str(e)})
         finally:
-            with self._lock:
-                self._active_streams.pop(stream_id, None)
-                if self._session_streams.get(session_id) == stream_id:
-                    self._session_streams.pop(session_id, None)
-            stream.finish()
-            if token:
-                try:
-                    await loop.run_in_executor(None, self._on_main, self._detach, token)
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug(f"[GatewayLocal] 流客户端释放失败: {exc}")
+            if not complete:
+                stream.abort()
+            try:
+                if not opening.done():
+                    try:
+                        await asyncio.shield(opening)
+                    except Exception:
+                        pass  # _open_stream 已负责失败清理
+                if stream.token:
+                    await asyncio.shield(loop.run_in_executor(None, self._on_main, self._release_stream, stream))
+            except Exception as exc:
+                logger.debug(f"[GatewayLocal] 流客户端释放失败: {exc}")
+                dispatch.post(lambda: self._release_stream(stream))
+            finally:
+                with self._lock:
+                    self._active_streams.pop(stream_id, None)
+                    if self._session_streams.get(session_id) == stream_id:
+                        self._session_streams.pop(session_id, None)
+                stream.finish()
 
     def stop_stream(self, stream_id: Optional[str] = None) -> bool:
         with self._lock:
@@ -745,27 +859,18 @@ class APISessionHandler:
                 stream = self._active_streams.get(stream_id)
             else:
                 stream = next(reversed(self._active_streams.values()), None)
-        if stream is None or not stream.token:
+        if stream is None:
             return False
-        token = stream.token
-
-        def cancel() -> bool:
-            try:
-                session_command(token, "cancel_streaming")
-                return True
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[GatewayLocal] 停止流失败 {stream_id}: {exc}")
-                return False
-
+        if not stream.abort():
+            return False  # 真正终态已交付，不能停止下一轮请求
+        if not stream.token:
+            return True  # 尚未 attach 的请求已标记取消，owner 不会发送
         try:
-            if not self._on_main(cancel):
-                return False
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[GatewayLocal] 停止流失败: {exc}")
+            return bool(self._on_main(self._release_stream, stream))
+        except Exception as exc:
+            logger.warning(f"[GatewayLocal] 停止流失败 {stream_id}: {exc}")
+            dispatch.post(lambda: self._release_stream(stream))
             return False
-        stream.finish()
-        logger.info(f"[GatewayLocal] 已停止流请求: {stream.stream_id}")
-        return True
 
     def close(self) -> None:
         """释放处理器：停止仍在进行的流。"""

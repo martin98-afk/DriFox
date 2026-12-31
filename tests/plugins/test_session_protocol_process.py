@@ -148,6 +148,36 @@ def _public(registry, dispatch):
     pool.close()
 
 
+
+def _lease_lifetime(registry):
+    """一个消费作用域中的临时远端引用不应关闭其兄弟会话。"""
+    import gc
+
+    root = registry.build_pool(plugin="frontend-gateway", surface="ui", host=None)
+    pool = root.branch("session.command", "session.state", "session.events")
+    try:
+        command = pool["session.command"]
+        sid = command("open", title="租约生命周期")["session_id"]
+        transient = pool.restrict("session.state")
+        assert transient["session.state"](sid)["title"] == "租约生命周期"
+        state = pool["session.state"]
+        assert state(sid)["title"] == "租约生命周期"
+        del transient
+        gc.collect()
+        # 写入操作会走到同一 worker，验证退役帧没有关闭仍有效的兄弟租约。
+        assert state(sid)["title"] == "租约生命周期"
+        assert command("rename", session_id=sid, title="继续编辑")["accepted"]
+        event_view = pool.restrict("session.events")
+        unsubscribe = event_view["session.events"](sid, lambda event: None)
+        unsubscribe()
+        del unsubscribe, event_view
+        gc.collect()
+        assert state(sid)["title"] == "继续编辑"
+        assert command("close", session_id=sid)["accepted"]
+    finally:
+        pool.close()
+
+
 def _embedded():
     from plugins.session_service.connection import connect
 
@@ -322,6 +352,7 @@ def _run():
         assert hub.process.pid != os.getpid()
         before = hub.channel.metrics()["calls"]
         _public(CapabilityRegistry.get_instance(), dispatch)
+        _lease_lifetime(CapabilityRegistry.get_instance())
         assert hub.channel.metrics()["calls"] > before + 15
         _embedded()
         assert not any(name.startswith(("PyQt", "PySide", "plugins.qt_frontend")) for name in sys.modules)

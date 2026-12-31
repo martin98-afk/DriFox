@@ -48,11 +48,35 @@ def _notify(host: Any) -> None:
 # ──────────────────── 历史会话（读） ────────────────────
 
 
+def settle_pinned_draft(host: Any, session: Any) -> bool:
+    """首问由权威执行端保存；只在已收到含正文的历史记录后清除本地草稿标记。"""
+    if (
+        getattr(session, "pin_on_first_save", False) is not True
+        or getattr(session, "is_temp", False)
+        or not session.messages
+    ):
+        return False
+    header_reader = getattr(getattr(host, "history_manager", None), "get_session_header", None)
+    if not callable(header_reader):
+        return False
+    try:
+        header = header_reader(session.session_id, allow_full_read=False)
+    except (OSError, RuntimeError, LookupError):
+        # 写入失败或 worker 暂未就绪时保留意图，不能按收到 UI 事件猜测成功。
+        return False
+    if not header or not header.get("message_count", 0):
+        return False
+    session.pin_on_first_save = False
+    return True
+
+
 def _pinned_draft_id(host: Any) -> str:
     manager = getattr(host, "session_manager", None)
     session = manager.get_current_session() if manager else None
     if getattr(session, "pin_on_first_save", False) is True and not getattr(session, "is_temp", False):
-        return str(session.session_id)
+        # 首问写入时可能在后台；切回后用权威记录收敛已完成的本地意图。
+        if not settle_pinned_draft(host, session):
+            return str(session.session_id)
     return ""
 
 

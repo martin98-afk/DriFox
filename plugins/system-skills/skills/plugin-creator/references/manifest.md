@@ -284,8 +284,11 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `input.subscribe` | 订阅输入框编辑和补全事件 | **ui** |
 | `input.suggest` | 在空输入框提供可采纳的续写建议 | **ui** |
 | `input.write` | 写入输入框文本 | **ui** |
+| `input.attach` | 向绑定窗口草稿添加已有本地文件，不发送消息 | ui |
 | `agent.read` | agent 列表/提示词/管理器 | ui, tool |
 | `subagent.run` | 派生子智能体 | tool |
+| `runtime.executor.register` | 在自定义子代理执行器入口登记本插件实现（仅入口有效） | runtime |
+| `interaction.entry.register` | 受信随包装配时登记当前插件启动入口（仅入口事务有效） | runtime |
 | `workdir.read` / `workdir.write` | 工作目录读 / 切换 | ui（read 含 tool） |
 | `project.read` / `project.write` | 项目读（当前/清单/元数据/根目录）/ 写（切换·新建·归档·导入导出·拖拽） | ui |
 | `project.roots` | 读取已打开窗口的项目根路径，优先当前窗口 | ui |
@@ -298,6 +301,8 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `tool.inject` | 为本插件登记或移除工具 schema 过滤器，owner 应与清单名相同 | ui / tool |
 | `file.history` | 为当前文件工具提交登记可校验的修改前后版本 | tool |
 | `file.open` | 打开本地文件与查询接管顺序，接管项通过 ui.slots 的 file:opener 注册。`value_style=value` | ui |
+| `browser.open` / `browser.register` | 请求网页和本地 HTML / 在 UI 作用域登记处理函数（分别高权限授权，撤权后失效） | ui, tool / ui |
+| `document.preview` / `document.preview.register` | 请求只读文档预览 / 在 UI 作用域登记预览处理函数（分别高权限授权） | ui |
 | `capability.manage` | 经用户授权管理常用工具、技能和钩子，高权限 | tool |
 | `session.interaction` | 按会话读取提问和审批，按请求与调用标识提交答复 | ui |
 | `ui.slots` | 查询前端插槽与参数，按插件作用域注册、撤销界面条目 | ui |
@@ -345,8 +350,9 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `command.read` / `command.reload` | 命令列表 / 命令热重载 | ui |
 | `sync.register` | 注册本地目录进入云同步监控（目录内容打包备份到云端，数据外发） | ui |
 | `team.member.open` | 从当前成员会话切换到同一团队的指定成员会话 | ui |
-| `team.read` / `team.send` | 团队成员与运行状态 / 派发任务邮件（send 仅 tool） | ui, tool / **tool** |
-| `team.manage` / `team.spawn` / `action.queue` | 建队退出加人踢人群发 / 为团队拉起成员窗口 / 窗口动作队列只读（peek） | **tool** / ui, tool / **tool** |
+| `team.dispatch` | 从当前发起会话向现任团队 Leader 投递任务，高权限 | ui |
+| `team.read` / `team.send` | 团队成员与运行状态 / 派发任务邮件（send 仅 tool）；已取得的只读或写入方法随作用域撤销 | ui, tool / **tool** |
+| `team.manage` / `team.spawn` / `action.queue` | 建队退出加人踢人群发 / 为团队拉起成员窗口 / 窗口动作队列只读（peek，旧句柄随作用域撤销） | **tool** / ui, tool / **tool** |
 | `team.session` | 团队历史会话恢复 / 归档 / 进入成员会话（跨窗口开标签页） | ui |
 | `cache.purge` | 清理主程序进程内 LRU 缓存 | ui |
 | `process.start` | 启动后台进程（argv 数组、无 shell，独立于宿主生命周期） | ui, tool |

@@ -665,6 +665,11 @@ def unload_ui(registry):
 
 ### 主题色刷新（界面残留旧主题的根治）
 
+仓库偏好同步在 `frontend.theme_mode.sync_theme_preferences()` 事务中一次应用主题设置，
+不要求设置窗口已创建。桌面生效的 `UI.LightMode` 和 `QFluentWidgets.ThemeMode` 取本机模式，
+auto 在系统探测不可用时保留本机此前的生效深浅，而不是另一台设备的派生值。
+主题最终应用后统一刷新；带区域背景的侧栏滚动内容层保持透明，主窗口合成像素才代表实际底色。
+
 宿主已自动派发：浮动卡（含隐藏卡、其他窗口）与工作台插件页在主题切换时会收到
 一次 `refresh_style()`，**无需自己订阅 `EV_THEME_CHANGED`**。但 `refresh_style`
 里逐个 `setStyleSheet` 的清单必然随功能演进而漏 —— 尤其是渲染期动态创建、

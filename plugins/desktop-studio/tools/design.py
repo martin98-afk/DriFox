@@ -2,18 +2,18 @@
 
 import json
 
-from drifox_zero.sdk import ToolResult, pool_for
+from drifox_zero.sdk import ToolResult
 
 
 def _design(tool_ctx, *, action="inspect", **args):
-    pool = pool_for(surface="ui")
-    service = "service.desktop-studio:edit"
+    pool = tool_ctx.get("capabilities")
+    service = "service.qt_frontend:studio_edit"
     if pool is None or service not in pool or tool_ctx.get("is_subagent_call"):
         return ToolResult(False, error="当前调用没有桌面工坊权限")
     try:
         if len(json.dumps(args, allow_nan=False)) > 65536:
             raise ValueError("方案过大")
-        result = pool[service]("submit", tool_ctx.get("window_id"), tool_ctx.get("session_id") or "", action, **args)
+        result = pool[service](session=tool_ctx.get("session_id") or "", action=action, **args)
     except (ValueError, PermissionError, RuntimeError) as exc:
         return ToolResult(False, error=str(exc))
     except Exception as exc:

@@ -11,6 +11,7 @@ def test_desktop_recompose_while_running():
     result = verify(scenario=prepare)
     assert result["same_process"] and result["native"] and result["rebuilt"]
     assert result["rollback"] == 99 and result["design"]["error"] == ""
+    assert all(result[key] for key in ("denied_wrong_session", "denied_child", "denied_undeclared", "denied_withdrawn", "denied_stale_generation"))
 
 
 @pytest.mark.ui

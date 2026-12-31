@@ -412,6 +412,53 @@ def test_fox_turn_preview_uses_hover_only_and_dismisses(qtbot, registry, qapp, m
     assert label._tip is None
 
 
+@pytest.mark.parametrize("batch_unload", [False, True])
+def test_footer_same_id_replacement_retires_preview(qtbot, registry, qapp, batch_unload):
+    from PyQt5.QtWidgets import QLabel
+
+    calls = []
+
+    def register(version):
+        def preview(ctx):
+            calls.append(version)
+            return QLabel(version)
+
+        registry.register_footer_stat(
+            "demo", "audit-preview", lambda ctx: {"text": version}, metadata={"tooltip_factory": preview}
+        )
+
+    register("old")
+    card = _card(qtbot)
+    label = card._footer_stat_labels["audit-preview"]
+    qtbot.waitUntil(label.isVisible)
+    qtbot.keyClick(label, Qt.Key_Space)
+    old_tip = label._tip
+    assert old_tip is not None and old_tip.isVisible() and old_tip.text() == "old"
+
+    if batch_unload:
+        registry.unload_plugin("demo")
+    register("new")
+    qtbot.waitUntil(lambda: label.text() == "new")
+    assert label._tip is None
+    assert calls == ["old"]
+    qtbot.keyClick(label, Qt.Key_Space)
+    assert label._tip is not None and label._tip.text() == "new"
+    assert calls == ["old", "new"]
+    qtbot.keyClick(label, Qt.Key_Escape)
+
+    # 已进入但尚未展开的旧悬停请求也不能跨代触发新 provider。
+    qapp.sendEvent(label, QEvent(QEvent.Enter))
+    assert label._delay.isActive()
+    register("next")
+    qtbot.waitUntil(lambda: label.text() == "next")
+    assert not label._delay.isActive()
+    qtbot.wait(300)
+    assert label._tip is None and calls == ["old", "new"]
+    qapp.sendEvent(label, QEvent(QEvent.Leave))
+    qtbot.keyClick(label, Qt.Key_Space)
+    assert label._tip is not None and label._tip.text() == "next"
+
+
 def test_fox_stream_estimates_do_not_replace_reported_usage(qtbot):
     from importlib import import_module
 

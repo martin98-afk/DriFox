@@ -457,8 +457,14 @@ class BrowserWindowCard(QWidget):
                     self._video_support,
                 )
         if ok and not self.private and not is_blank_page(url):
-            data.record_history(url, view.title())
-            self._query("history")
+            def failed(_error):
+                if view is self._current_view() and view.url().toString() == url:
+                    self._set_status("历史记录保存未确认")
+
+            try:
+                self._loader.record_visit(url, view.title(), lambda _ok: self._query("history"), on_error=failed)
+            except RuntimeError as exc:
+                failed(str(exc))
 
     @staticmethod
     def _origin(url):
@@ -948,8 +954,17 @@ class BrowserWindowCard(QWidget):
             get_config().update({key: bool(value[key]) for key in DEFAULT_CONFIG})
             self._set_status("拦截设置已保存")
         elif action == "clear" and value in {"history", "downloads"}:
-            (data.clear_history if value == "history" else data.clear_downloads)()
-            self._query(value)
+            if value == "history":
+                def failed(_error):
+                    self._set_status("历史清空未确认")
+
+                try:
+                    self._loader.clear_history(lambda _count: self._query("history"), on_error=failed)
+                except RuntimeError as exc:
+                    failed(str(exc))
+            else:
+                data.clear_downloads()
+                self._query(value)
         elif action == "folder":
             from .downloads import open_folder
 

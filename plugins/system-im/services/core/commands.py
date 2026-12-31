@@ -188,10 +188,10 @@ def resolve(pool, manager, route, text, *, receipt=None):
     sid = route.metadata.get("chat_session_id", "")
     saved = route.metadata.get("sessions", {})
 
-    def create(project="默认项目", agent="plan", model=None):
+    def create(project="默认项目", agent="plan", model=None, *, initial_receipt=None):
         title = f"[{route.platform}] {route.user_name or route.user_id[:8]}"
         api = open_session(route.session_id, title=title, project=project, agent=agent, model=model)
-        manager.bind(route, api["info"]()["session_id"], project)
+        manager.bind(route, api["info"]()["session_id"], project, receipt=initial_receipt)
         return api
 
     headers = {}
@@ -226,7 +226,7 @@ def resolve(pool, manager, route, text, *, receipt=None):
     if cmd == "/stop":
         return None, "🛑 已停止当前会话" if api["stop"]() else "当前没有正在进行的回复。"
     if cmd not in {"/session", "/project", "/new", "/reset", "/model", "/agent", "/clear", "/status"}:
-        return api or create(), None
+        return api or create(initial_receipt=receipt), None
     info = api["info"](usage=cmd == "/status") if api else {}
     if cmd in ("/session", "/new", "/reset", "/project") and (info.get("running") or info.get("queued")):
         if cmd != "/project" or args:

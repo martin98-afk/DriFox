@@ -278,6 +278,10 @@
         "summary": "窗口动作队列只读（peek 待执行动作）",
         "surfaces": [
           "tool"
+        ],
+        "flags": [
+          "guard",
+          "factory"
         ]
       },
       "session.command": {

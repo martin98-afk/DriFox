@@ -2174,7 +2174,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self.backend.set_all_callbacks(callbacks)
         # 团队邮件会话化：后台成员会话 run 终态（stream_finished/error）回调 → 收尾该会话邮件
         try:
-            self.backend.set_session_terminal_hook(self._on_team_session_terminal)
+            self.backend.set_session_terminal_hook(self._on_team_session_terminal, include_request_id=True)
         except Exception:  # noqa: BLE001 - 测试桩/旧后端正无该方法时不拦
             pass
         # [并发] 统一服务 UI 会话事件（挂起审批/提问状态变化）：跨线程 Queued 回主线程刷新浮层
@@ -7036,20 +7036,50 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         tm.mark_mail_pending(mail["id"], mid)
         return False
 
+    def _queued_team_mail_ids(self, member_id: str) -> set[str]:
+        """前一轮终态不能释放仍由续发队列持有的邮件领取锁。"""
+        entries = {
+            e["id"]: (mail["id"], e.get("state"))
+            for e in _mw_attr(self, "_pending_message_queue", ())
+            if e.get("session_id") == member_id
+            and e.get("state") != "failed"
+            and isinstance(mail := (e.get("input_meta") or {}).get("_team_mail"), dict)
+            and mail.get("id")
+        }
+        if not entries:
+            return set()
+        # 已受理的续发按后端真实 request_id 判定。后台开始事件可能未送到窗口，
+        # 此时本地队列仍有旧条目，但已出队的邮件必须正常走本轮结算。
+        pending = None
+        try:
+            snapshot = self.backend.session_snapshot(member_id)
+            if "pending_turn_ids" in snapshot:
+                pending = set(snapshot["pending_turn_ids"])
+        except (AttributeError, LookupError, RuntimeError, OSError, TypeError):
+            pass
+        return {
+            mail_id for request_id, (mail_id, state) in entries.items()
+            if state != "queued" or pending is None or request_id in pending
+        }
+
     def _on_task_stream_finished(self, member_id=None):
         """流式完成后标记任务邮件为已完成（Bug3：按实际响应状态收尾）"""
         mid = str(member_id or _mw_team_member_id(self))
         ctxs = _mw_attr(self, "_team_mail_ctx", None)
-        ctx = ctxs.pop(mid, None) if isinstance(ctxs, dict) else None
+        ctx = ctxs.get(mid) if isinstance(ctxs, dict) else None
         if ctx is None and _mw_team_is_bound_member(self, mid):
             ctx = _mw_attr(self, "_current_team_mail", None)
             if not isinstance(ctx, dict):
                 ctx = None
         if not ctx:
             return
+        mail = ctx["mail"]
+        if mail["id"] in OpenAIChatToolWindow._queued_team_mail_ids(self, mid):
+            return
+        if isinstance(ctxs, dict):
+            ctxs.pop(mid, None)
         if _mw_team_is_bound_member(self, mid):
             self._current_team_mail = None
-        mail = ctx["mail"]
         self._finalize_single_team_mail(mail, member_id=mid)
         processing = _mw_attr(self, "_team_processing_sessions", None)
         if processing is not None:
@@ -7057,11 +7087,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if _mw_team_is_bound_member(self, mid):
             self._team_processing = False
 
-    def _on_team_session_terminal(self, session_id: str, event_name: str = ""):
+    def _on_team_session_terminal(self, session_id: str, event_name: str = "", request_id: str = ""):
         """后台终态和前台按同样的顺序收尾。下一封只在本轮所有来信结算后才启动。"""
         mid = str(session_id or "")
         if not mid:
             return
+        # 后台落盘可迟于服务的下一轮派发。旧终态不能结算已开始的新邮件；
+        # 新轮终态仍会正常按真实响应收口。无请求号的旧后端保持原兼容行为。
+        if request_id:
+            try:
+                active_id = (self.backend.session_snapshot(mid) or {}).get("request_id")
+            except (AttributeError, LookupError, RuntimeError, OSError, TypeError):
+                active_id = None
+            if active_id and active_id != request_id:
+                return
         manager = self._get_team_manager()
         # 切到其他成员后，原会话已不再经过前台的 _set_ai_state("idle")。
         # 只有最终失败才释放忙碌标记，流内自动重试期间仍保持 busy。
@@ -7102,7 +7141,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         done = 0
         requeued = 0
-        tracked_ids = set()
+        tracked_ids = OpenAIChatToolWindow._queued_team_mail_ids(self, mid)
 
         bucket = _mw_attr(self, "_team_injected_by_session", None)
         if not isinstance(bucket, dict):
@@ -7122,6 +7161,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if injected:
             for ctx in injected:
                 mail = ctx["mail"]
+                if mail["id"] in tracked_ids:
+                    continue
                 tracked_ids.add(mail["id"])
                 if self._finalize_single_team_mail(mail, member_id=mid):
                     done += 1
@@ -19720,6 +19761,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _on_user_added(self, session):
         if not getattr(self, "_is_destroyed", False) and self.session_manager.get_current_session() is session:
             OpenAIChatToolWindow._accept_runner_messages(self)
+            from .capabilities.history_core import settle_pinned_draft
+
+            if settle_pinned_draft(self, session):
+                self._notify_history_data_changed()
             if isinstance(self.__dict__.get("_current_assistant_card"), MessageCard):
                 self._bind_resumed_question(sync=True)
             if getattr(session, "is_temp", False):
@@ -23610,6 +23655,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 session_refs = self.input_area.session_references(user_text)
             self._record_input_history(user_text, self._attachments.copy())
 
+        # 新的用户输入重新解析提示词。失败/取消的前一条不能污染本轮。
+        if not preserve_input and not hook_event and not ephemeral:
+            pending_session = self.session_manager.get_current_session()
+            pending_meta = getattr(pending_session, "metadata", None)
+            if isinstance(pending_meta, dict):
+                pending_meta.pop("_pending_command", None)
+                pending_meta.pop("_pending_skill", None)
+
         # ---- 内置命令拦截（优先检查，不打断对话）----
         cmd_mgr = command_parser.CommandManager.get_instance()
         # 从卡片选中项获取偏好类型（选提示词就按提示词执行，选智能体就按智能体执行）
@@ -23670,6 +23723,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     # 供 engine.py → PreUserMessage hook 读取并注入提示词。
                     session = self.session_manager.get_current_session()
                     if session:
+                        session.metadata.pop("_pending_skill", None)
                         session.metadata["_pending_command"] = {
                             "prompt_text": selected_text,
                             "command_name": cmd_result.command_name,
@@ -23874,8 +23928,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._is_streaming = True
         self._toggle_send_stop(True)
 
-        # 捕获 session 引用（推迟到下一 tick 时仍能取到当前会话）
+        # 捕获 session 和本轮提示词，图片编码/下一拍期间的其他发送不能覆盖它。
         session = self.session_manager.get_current_session()
+        turn_prompt = self._take_busy_turn_prompt(session, user_text) if not hook_event and not ephemeral else {}
         if ephemeral and session is not None:
             assistant_card._ephemeral_message_start = len(session.messages)
 
@@ -23915,6 +23970,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     "assistant_card": assistant_card,
                     "user_card": user_card,
                     "ephemeral": ephemeral,
+                    "turn_prompt": turn_prompt,
                 }
 
                 def _encode_worker():
@@ -23943,6 +23999,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 user_content=None,
                 expect_session_id=session.session_id if session else None,
                 ephemeral=ephemeral,
+                turn_prompt=turn_prompt,
             )
 
         self._deferred_send_pending += 1
@@ -23962,6 +24019,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             user_content=ctx.get("user_content"),
             expect_session_id=ctx.get("session_id"),
             ephemeral=bool(ctx.get("ephemeral")),
+            turn_prompt=ctx.get("turn_prompt"),
         )
 
     def _owns_deferred_send(self, assistant_card, user_card) -> bool:
@@ -23993,6 +24051,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         user_card=None,
         expect_session_id: Optional[str] = None,
         ephemeral: bool = False,
+        turn_prompt: Optional[dict] = None,
     ):
         """_do_deferred_send 的发送收尾段（编码完成后主线程执行）
 
@@ -24073,6 +24132,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._schedule_busy_send(
                 user_text, list(image_paths or []), _behavior, True, hook_event,
                 **({"input_meta": retry_meta} if retry_meta else {}),
+                **({"turn_prompt": turn_prompt} if turn_prompt is not None else {}),
             )
             return
 
@@ -24199,20 +24259,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         try:
             if session and session.session_id == _session_sid:
-                meta = session.metadata
-                turn = {
-                    key: meta[field]
-                    for key, field in (("command", "_pending_command"), ("skill", "_pending_skill"))
-                    if field in meta
-                }
+                turn = dict(turn_prompt if turn_prompt is not None else (
+                    self._take_busy_turn_prompt(session, user_text) if not hook_event and not ephemeral else {}
+                ))
                 if getattr(session, "pin_on_first_save", False) is True:
                     turn["pin_on_first_save"] = True
                 if ephemeral:
                     turn["ephemeral"] = True
                 if turn:
                     engine_kwargs["_turn_context"] = turn
-                    meta.pop("_pending_command", None)
-                    meta.pop("_pending_skill", None)
             sent = self.backend.send_message_to_engine(
                 user_text, _target_session_id=_session_sid, _settled=settled, **engine_kwargs
             )
@@ -24243,18 +24298,42 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _schedule_busy_send(
         self, user_text: str, image_paths: list, behavior: str, preserve_input: bool,
         hook_event: Optional[str] = None, input_meta: Optional[dict] = None,
+        turn_prompt: Optional[dict] = None,
     ) -> None:
         """下一拍派发时验证发起消息的会话。"""
         session = self.session_manager.get_current_session()
+        # 排队请求在下一拍才派发，必须在此锁定本条命令/技能，不能让另一条发送覆盖。
+        if turn_prompt is None:
+            turn_prompt = self._take_busy_turn_prompt(session, user_text) if not hook_event else {}
+        extra = {"input_meta": input_meta} if input_meta else {}
+        if turn_prompt:
+            extra["turn_prompt"] = turn_prompt
 
         def dispatch():
             if not self._is_destroyed and self.session_manager.get_current_session() is session:
-                self._dispatch_busy_send(
-                    user_text, image_paths, behavior, preserve_input, hook_event,
-                    **({"input_meta": input_meta} if input_meta else {}),
-                )
+                self._dispatch_busy_send(user_text, image_paths, behavior, preserve_input, hook_event, **extra)
+            elif turn_prompt and not self._is_destroyed:
+                self._restore_busy_turn_prompt(session, turn_prompt)
 
         QTimer.singleShot(0, dispatch)
+
+    @staticmethod
+    def _take_busy_turn_prompt(session, text):
+        meta = getattr(session, "metadata", None)
+        if not isinstance(meta, dict) or not text.startswith("/"):
+            return {}
+        return {
+            key: copy.deepcopy(meta.pop(field))
+            for key, field in (("command", "_pending_command"), ("skill", "_pending_skill"))
+            if field in meta
+        }
+
+    @staticmethod
+    def _restore_busy_turn_prompt(session, prompt):
+        meta = getattr(session, "metadata", None)
+        if isinstance(meta, dict) and not any(key in meta for key in ("_pending_command", "_pending_skill")):
+            for key, value in prompt.items():
+                meta["_pending_" + key] = copy.deepcopy(value)
 
     def _dispatch_busy_send(
         self,
@@ -24264,6 +24343,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         preserve_input: bool,
         hook_event: Optional[str] = None,
         input_meta: Optional[dict] = None,
+        turn_prompt: Optional[dict] = None,
     ):
         """繁忙发送的延迟派发：复核 worker 真实状态后决定入队还是立即开新一轮
 
@@ -24276,11 +24356,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # engine.is_streaming=False 只说明前一条还没轮到执行，不是「worker 已退出」。
         if self._worker_actually_busy() or self._deferred_send_pending > 0:
             extra = {"input_meta": input_meta} if input_meta else {}
+            if turn_prompt:
+                extra["turn_prompt"] = turn_prompt
             if behavior == "queue" or hook_event == "TeamMail":
                 # 团队任务已经独立领信。撞上正在结束的流时须保留轮次、身份和草稿。
                 self._enqueue_pending_message(user_text, image_paths, hook_event, **extra)
             else:
-                self._interject_message(user_text, image_paths, **extra)
+                if self._interject_message(user_text, image_paths, **extra) is False:
+                    return  # 插话拒绝时保留输入，不能再清空刚恢复的草稿。
             if not preserve_input:
                 self._clear_input_area()
                 self._clear_attachments()
@@ -24291,10 +24374,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._toggle_send_stop(False)
         self._continue_from_entry({
             "text": user_text, "image_paths": list(image_paths), "hook_event": hook_event, "input_meta": input_meta,
+            "turn_prompt": turn_prompt,
         })
 
     def _enqueue_pending_message(
         self, user_text: str, image_paths: list, hook_event: Optional[str] = None, input_meta: Optional[dict] = None,
+        turn_prompt: Optional[dict] = None,
     ):
         """立即提交给会话服务，队列卡只显示尚未开始的请求。"""
         sid = str(getattr(self, "_current_session_id", "") or "")
@@ -24302,6 +24387,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             id=uuid.uuid4().hex, session_id=sid, text=user_text, image_paths=list(image_paths),
             input_meta=input_meta, hook_event=hook_event,
         )
+        if turn_prompt:
+            entry["turn_prompt"] = copy.deepcopy(turn_prompt)
         self._pending_message_queue.append(entry)
         self._refresh_queue_card()
         if not sid:
@@ -24342,6 +24429,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 )
         if entry.get("hook_event"):
             options["_hook_event"] = entry["hook_event"]
+        if entry.get("turn_prompt"):
+            options["_turn_prompt"] = copy.deepcopy(entry["turn_prompt"])
         return text, options
 
     def _on_queue_edit_requested(self, msg_id: str, new_text: str):
@@ -24378,6 +24467,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         meta.pop("_session_refs", None)
                     else:
                         entry.pop("input_meta", None)
+            if prompt := entry.get("turn_prompt"):
+                before_text = (previous.get("input_meta") or {}).get("_raw_input_text") or previous["text"]
+                after_text = (entry.get("input_meta") or {}).get("_raw_input_text") or new_text
+                before, after = before_text.split(maxsplit=1), after_text.split(maxsplit=1)
+                if before and after and before[0] == after[0]:
+                    for fields in prompt.values():
+                        fields["remainder"] = after[1] if len(after) > 1 else ""
+                else:
+                    entry.pop("turn_prompt", None)  # 编辑成其他命令/普通文本时不得沿用旧提示词。
             entry["text"] = new_text
             if entry.get("state") in ("submitting", "queued"):
                 try:
@@ -24389,10 +24487,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     InfoBar.warning(title="未能修改排队消息", content=str(exc), parent=self)
         self._refresh_queue_card()
 
-    def _interject_message(self, user_text: str, image_paths: list, input_meta: Optional[dict] = None):
+    def _interject_message(
+        self, user_text: str, image_paths: list, input_meta: Optional[dict] = None, turn_prompt: Optional[dict] = None,
+    ):
         """繁忙时插话发送：hook 队列注入当前 worker 对话流，不停 worker"""
-        self._interject_entry(
-            {"text": user_text, "image_paths": list(image_paths), "input_meta": input_meta}, show_user_card=True,
+        return self._interject_entry(
+            {"text": user_text, "image_paths": list(image_paths), "input_meta": input_meta, "turn_prompt": turn_prompt},
+            show_user_card=True,
         )
 
     def _interject_entry(self, entry: dict, show_user_card: bool = False):
@@ -24401,11 +24502,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         传输键 ``_interject*`` 仅用于 worker 侧识别（切卡信号 / 取消回收），
         注入 API 前由 worker 剥离，落库后是干净 user 消息。
 
-        ``_interject_pending_ctx``：命令/技能提示词（`/cmd`、`/skill`）不经由
-        用户消息本体传递，而是 main_widget 写 session.metadata 后由 PreUserMessage
-        的 inject_command_prompt hook 读取注入（engine.py PreSendWorker 负责 pop）。
-        插话绕开 PreSendWorker，故在此主线程 pop pending 并随消息带给 worker，
-        否则命令提示词不注入、且残留的 pending 会污染下一条正常发送。
+        命令/技能提示词从本条请求的冻结快照转入 _interject_pending_ctx。
+        插话绕过 PreSendWorker，不能再次读取后来出现的其他草稿。
         """
         user_text = str(entry.get("text", ""))
         image_paths = entry.get("image_paths") or []
@@ -24429,31 +24527,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             "_interject_pending": True,
             **(entry.get("input_meta") or {}),
         }
-        _pending_ctx: dict = {}
-        try:
-            _session = self.session_manager.get_current_session() if self.session_manager else None
-            if _session is not None and getattr(_session, "metadata", None) is not None:
-                _pending_cmd = _session.metadata.pop("_pending_command", None)
-                _pending_skill = _session.metadata.pop("_pending_skill", None)
-                if _pending_cmd:
-                    _pending_ctx["pending_command"] = _pending_cmd
-                if _pending_skill:
-                    _pending_ctx["pending_skill"] = _pending_skill
-        except Exception as e:  # noqa: BLE001 — pending 提取失败不阻断插话主流程
-            logger.debug(f"[Interject] pending 提取失败（按无命令插话发送）: {e}")
+        # 只使用本条消息冻结的提示词。已排队的条目不能读取后来出现的草稿 _pending_command/_pending_skill。
+        _pending_ctx = {"pending_" + key: value for key, value in (entry.get("turn_prompt") or {}).items()}
         if _pending_ctx:
             msg["_interject_pending_ctx"] = _pending_ctx
             logger.info(f"[Interject] 携带命令/技能提示词入队: {sorted(_pending_ctx)}")
         # 预写、入队和失败回滚都由持有队列的后端完成，回执更新当前消息投影。
         session = self.session_manager.get_current_session() if self.session_manager else None
         if session is None:
-            return
+            return False
         msg["_delivery_session_id"] = session.session_id
         if not self.backend.queue_hook(msg):
             logger.error("[Interject] 用户消息未能进入 worker 队列")
-            if show_user_card:
+            if show_user_card and not entry.get("id"):
                 self.input_area.setPlainText(user_text)
-            return
+            return False
         # 使用消息日志时，后端已在入队回执前预写，不经窗口重复保存。
         if getattr(getattr(self, "history_manager", None), "writes_message_log", False) is not True:
             self._commit_message_change()
@@ -24473,6 +24561,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 card._turn_id = msg["_turn_id"]
             if self._should_follow_bottom():
                 self._scroll_to_bottom()
+        return True
 
     def _remove_interject_ghost_card(self, text: str, *, turn_id: str | None = None) -> bool:
         """删除插话被回收后遗留的幽灵用户卡片
@@ -24673,7 +24762,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             f"worker_busy={_busy} ui_streaming={self._is_streaming}"
         )
         if _busy:
-            self._interject_entry(entry, show_user_card=True)
+            if self._interject_entry(entry, show_user_card=True) is False:
+                entry["state"] = "failed"
+                self._pending_message_queue.insert(0, entry)
+                self._refresh_queue_card()
         else:
             # 兜底：worker 已结束（理论上队首由自动续发出队）→ 直接作为新一轮发送
             self._continue_from_entry(entry)
@@ -24777,6 +24869,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     model_name=str(model_config.get("模型名称", "") or ""),
                 )
             payload = dict(input_meta)
+            if entry.get("turn_prompt"):
+                payload["_turn_prompt"] = copy.deepcopy(entry["turn_prompt"])
             if user_content is not None:
                 payload["_user_content"] = user_content
             if image_paths:
@@ -24895,6 +24989,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if session and self.backend.tool_resources:
                 self.backend.set_session_context(session.session_id)
             engine_kwargs = {**(entry.get("input_meta") or {})}
+            if entry.get("turn_prompt"):
+                engine_kwargs["_turn_prompt"] = copy.deepcopy(entry["turn_prompt"])
             if turn_id:
                 engine_kwargs["_turn_id"] = turn_id
             if _user_content is not None:

@@ -89,6 +89,14 @@ def delete(self, session_id: str) -> bool: ...
 | `clear_old_subagent_tasks(days=7)` | 124 |
 | `force_cleanup_project(project_name)` | 127 |
 
+**归档安全（持久化存储）**：归档文件写入和数据库删除不在同一个事务。要支持归档后删除，存储插件必须额外实现三个同版操作：
+
+- `read_for_archive(session_id)`：在同一读快照内返回 `(完整会话字典, 非空版本字符串)`，版本覆盖全部待归档内容、元数据及未合并流式片段。
+- `delete_archived_session(session_id, version, project=None)`：在同一写事务内比较版本及可选项目归属，匹配才删除，否则返回 `False`。
+- `cleanup_archived_project(project, versions)`：原子核对项目全部成员 ID 与各自版本，匹配才清理项目；`versions` 是 `{session_id: version}`，空项目用空字典。
+
+不支持同版操作的旧引擎不会回退为无条件删除。压缩写盘不占用存储锁，期间有其他写入端提交新内容时保留原会话，允许重试归档。
+
 **文件操作记录**（撤销/回滚功能依赖）
 | 方法 | 行 |
 |---|---|

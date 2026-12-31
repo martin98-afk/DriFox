@@ -13,6 +13,7 @@ from PyQt5.QtCore import QEvent, QObject, QPoint, Qt
 from PyQt5.QtGui import QColor, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractButton,
+    QApplication,
     QBoxLayout,
     QHBoxLayout,
     QLabel,
@@ -228,7 +229,7 @@ class Scene:
         self.token = object()
         self.exit_key = None
         self.on_exit: Callable[[], None] | None = None
-        self.revision = 0
+        self.advance_revision()
         self.error = ""
         self.factories = {
             "label": _label,
@@ -236,6 +237,18 @@ class Scene:
             "column": lambda p, o: _panel(p, True),
             "button": self._button,
         }
+
+    def advance_revision(self):
+        # Qt application lives across UI/plugin source reloads and window reconstruction.
+        # Never reuse a stale tool revision, and keep the value lossless for JS/JSON callers.
+        app = QApplication.instance()
+        key = "_drifox_desktop_studio_revision"
+        previous = app.property(key)
+        previous = 0 if previous is None else previous
+        if type(previous) is not int or not 0 <= previous < (1 << 53) - 1:
+            raise RuntimeError("界面版本计数器不可用")
+        self.revision = previous + 1
+        app.setProperty(key, self.revision)
 
     def _button(self, parent, options):
         target = self.nodes().get(options.get("focus", ""))
@@ -493,7 +506,7 @@ class Scene:
             self.batches.append((deepcopy(steps), undo.pop_all()))
         if not replay:
             self.back.clear()
-        self.revision += 1
+        self.advance_revision()
         self.error = ""
 
     def undo(self):
@@ -501,7 +514,7 @@ class Scene:
             steps, undo = self.batches.pop()
             undo.close()
             self.back.append(steps)
-            self.revision += 1
+            self.advance_revision()
 
     def redo(self):
         if self.back:

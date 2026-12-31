@@ -84,6 +84,15 @@ class SqliteStorageEngine:
     def get_session_header(self, session_id: str) -> dict | None:
         return self._store.get_session_header(session_id)
 
+    def read_for_archive(self, session_id: str):
+        return self._repo.read_for_archive(session_id) if self._repo is not None else None
+
+    def delete_archived_session(self, session_id: str, version: str, project: str | None = None) -> bool:
+        return self._store.delete_archived_session(session_id, version, project)
+
+    def cleanup_archived_project(self, project, versions):
+        return self._store.force_cleanup_project(project, expected_ids=set(versions), archive_versions=versions)
+
     def get_full_session(self, session_id: str) -> dict | None:
         return self._repo.get_full_session(session_id) if self._repo is not None else None
 
@@ -134,6 +143,9 @@ class SqliteStorageEngine:
 
     def delete_session(self, session_id: str) -> bool:
         return self._store.delete_session(session_id)
+
+    def delete_session_in_project(self, session_id: str, project: str) -> bool:
+        return self._store.delete_session_in_project(session_id, project)
 
     def get_session_count(self) -> int:
         return self._store.get_session_count()

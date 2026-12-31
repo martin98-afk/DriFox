@@ -64,3 +64,18 @@ def test_floating_controls_follow_style_and_children(qtbot):
     scene.resume(saved)
     assert scene.owned["shelf"].size() == enlarged
     assert editor.text() == "已有草稿"
+
+
+def test_studio_revisions_are_process_unique_across_scenes(qtbot):
+    scene_class = import_module("plugins.desktop-studio.ui.scene").Scene
+    first_host, second_host = QWidget(), QWidget()
+    qtbot.addWidget(first_host)
+    qtbot.addWidget(second_host)
+    first = scene_class(first_host, lambda: None, None)
+    second = scene_class(second_host, lambda: None, None)
+    initial = (first.revision, second.revision)
+    assert 0 < initial[0] < initial[1] < (1 << 53)
+    first.advance_revision()
+    second.advance_revision()
+    third = scene_class(first_host, lambda: None, None)
+    assert initial[1] < first.revision < second.revision < third.revision < (1 << 53)
