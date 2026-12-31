@@ -129,7 +129,7 @@ def tool_context(tools, host, workspace):
     notes = [
         f"当前运行于用户的本机 DriFox，操作系统为 {platform.system()}。本轮工具：{', '.join(names)}。",
         "以本轮工具为准，忽略旧对话对权限的推测。需要本机信息时先用已启用的只读操作核实。",
-        "应用管理工具授权。只读与终端授权互相独立。不得绕过拒绝或在结果返回前声称完成。",
+        "应用管理本轮工具授权，具体以每次调用的结果为准。不得绕过拒绝或在结果返回前声称完成。",
         "清理空间时先统计占用，列出候选路径、大小和风险。删除或覆盖须另获用户明确确认。",
     ]
     if host.keys() & {"list", "read", "glob", "grep", "scan_repo", "write", "edit", "multi_edit", "bash"}:
@@ -157,6 +157,7 @@ class Turn:
         self.room = target if "members" in target else None
         self.events = SimpleQueue()
         self.token = model.Cancellation()
+        self.approval_mode = "ask"
         if job.get("noTools"):
             self.token.tools_off.set()
         self.blocks = {}
@@ -200,7 +201,7 @@ class Turn:
         code = getattr(exc, "status_code", "")
         return f"请求失败（{type(exc).__name__} {code}），请检查模型、网络及工具配置。"
 
-    def ask(self, bot, name, detail, scope=None, label=None, terminal=None):
+    def ask(self, bot, name, detail, scope=None, label=None, terminal=None, automatic=None):
         done = Event()
         request = dict(
             id=uid(),
@@ -211,6 +212,7 @@ class Turn:
             done=done,
             readScope=scope,
             terminal=terminal,
+            automatic=automatic,
             label=label,
         )
         self.send("ask", request)

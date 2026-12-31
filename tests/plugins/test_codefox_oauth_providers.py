@@ -385,6 +385,37 @@ def test_callback_page_distinguishes_denial_and_pending_exchange():
             server.close()
 
 
+def test_open_browser_prefers_host_capability(monkeypatch):
+    from importlib import import_module
+
+    import webbrowser
+
+    client = import_module("plugins.system-providers.providers._oauth_client")
+    seen, system = [], []
+    monkeypatch.setattr(
+        "drifox_zero.sdk.caps_for",
+        lambda cap, **kw: lambda url: seen.append((cap, kw, url)) or True,
+        raising=False,
+    )
+    monkeypatch.setattr(webbrowser, "open", lambda url: system.append(url) or True)
+    assert client.open_browser("https://example.test/login")
+    assert seen == [("browser.open", {"plugin": "system-providers", "surface": "ui"}, "https://example.test/login")]
+    assert system == []
+
+
+def test_open_browser_falls_back_to_system_browser(monkeypatch):
+    from importlib import import_module
+
+    import webbrowser
+
+    client = import_module("plugins.system-providers.providers._oauth_client")
+    system = []
+    monkeypatch.setattr("drifox_zero.sdk.caps_for", lambda cap, **kw: None, raising=False)
+    monkeypatch.setattr(webbrowser, "open", lambda url: system.append(url) or True)
+    assert client.open_browser("https://example.test/login")
+    assert system == ["https://example.test/login"]
+
+
 def test_kimi_usage_success_does_not_repeat_failed_refresh(tmp_path, monkeypatch):
     from loguru import logger
 

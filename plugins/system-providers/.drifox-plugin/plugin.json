@@ -22,6 +22,7 @@
   "capabilities": [
     "model.provider.register",
     "ui.notify",
+    "browser.open",
     "service.extension_host:plugin_config_store",
     "service.foundation:configuration",
     "service.foundation:settings"

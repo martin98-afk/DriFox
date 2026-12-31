@@ -85,6 +85,7 @@ class Api(Services):
     def _project(self, view, *, borrowed):
         state = view["state"]
         state["selection"] = selection(self.c.current)
+        state["approvalMode"] = self.c.approval_mode()
         for job in state["jobs"]:
             job["persisted"] = True
             job.setdefault("task", "")
@@ -182,6 +183,7 @@ class Api(Services):
                 aside,
                 client_message_id=client,
                 no_tools=p.get("noTools") is True,
+                manual=ch in {"team.private.send", "team.group.send"},
             ):
                 raise ValueError(c.fault or "请检查消息内容及成员，或等当前回复完成再试。")
             return dict(

@@ -149,6 +149,22 @@ def _payload_data(payload: Dict[str, Any]) -> Dict[str, Any]:
     return data if isinstance(data, dict) else payload
 
 
+def _open_browser(url: str) -> bool:
+    """打开授权页：优先走宿主浏览器打开能力，不可用时回退系统浏览器。"""
+    try:
+        from drifox_zero.sdk import caps_for
+
+        handler = caps_for("browser.open", plugin="system-providers", surface="ui")
+        if handler is not None and handler(url):
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(webbrowser.open(url))
+    except Exception:
+        return False
+
+
 def login(
     timeout_sec: float = LOGIN_TIMEOUT,
     poll_interval: float = LOGIN_POLL_INTERVAL,
@@ -171,7 +187,7 @@ def login(
     if not state or not auth_url:
         raise RuntimeError(f"auth/state 响应异常: {state_payload}")
     if open_browser:
-        webbrowser.open(auth_url)
+        _open_browser(auth_url)
 
     deadline = time.monotonic() + timeout_sec
     access_token = refresh_token = ""

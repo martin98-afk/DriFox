@@ -4,12 +4,74 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 
+_AUTO_HINT = "自动处理各自工作目录内的常规读取、新建、编辑和常规终端命令。终端可联网或改写目录外文件。"
+_EXTRA_HINT = "删除、整文件覆盖、网页、技能、MCP 和需单独确认的操作仍会询问。"
+
+
+class ApprovalModes(QFrame):
+    """网页只能请求打开选择器，决定和回合身份由原生界面持有。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("botModes")
+        self.c = parent.c
+        self.target = self.c.current
+        self.turn = self.c.active.get(self.target["id"])
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 10, 16, 12)
+        layout.setSpacing(7)
+        header = QHBoxLayout()
+        layout.addLayout(header)
+        scope = "当前任务" if self.turn else "下一条手动发送的消息"
+        who = "全体参与成员" if "members" in self.target else "当前智能体"
+        title = QLabel(f"工具授权 · {self.target['name']} · {who}")
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        title.setToolTip(title.text())
+        header.addWidget(title, 1)
+        close = QPushButton("取消")
+        close.clicked.connect(parent.close_modes)
+        header.addWidget(close)
+        note = QLabel(f"仅对{scope}生效。自动只读仅免确认常规读取。本轮自动可{_AUTO_HINT}{_EXTRA_HINT}")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        self.buttons = {}
+        for mode, caption in (("ask", "逐次确认"), ("read", "自动只读"), ("auto", "本轮自动")):
+            button = QPushButton(caption)
+            button.setCheckable(True)
+            button.setChecked(mode == self.c.approval_mode())
+            button.setAutoDefault(False)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(lambda _, value=mode: self.choose(value))
+            self.buttons[mode] = button
+            row.addWidget(button)
+        p = parent._appearance[parent._appearance["base"]]
+        self.setStyleSheet(f"""
+            QFrame#botModes {{background:{p["card"]}; border-top:1px solid {p["border"]}}}
+            QLabel {{color:{p["text"]}; font-size:12px; background:transparent}}
+            QPushButton {{color:{p["text"]}; font-size:13px; padding:6px 8px; border-radius:8px;
+                background:transparent; border:1px solid {p["border"]}}}
+            QPushButton:hover, QPushButton:focus, QPushButton:checked {{
+                color:{p["accent"]}; background:{p["bg"]}; border-color:{p["accent"]}}}
+        """)
+
+    def choose(self, mode):
+        parent = self.parentWidget()
+        if parent.modes is not self or not self.isVisible():
+            return
+        parent.close_modes()
+        self.c.choose_approval(self.target, self.turn, mode)
+
+
 class Approval(QWidget):
     def __init__(self, parent, key, request, count):
         super().__init__(parent)
         self.request = request
         self.key = key
         self.c = parent.c
+        self.turn = self.c.active[key]
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 4, 12, 10)
         panel = QFrame(self)
@@ -57,6 +119,21 @@ class Approval(QWidget):
             hint.setObjectName("terminalHint")
             hint.setWordWrap(True)
             layout.addWidget(hint)
+        self.auto = QPushButton("全员本轮自动" if "members" in self.c.current else "本轮自动", panel)
+        self.auto.setToolTip(_AUTO_HINT + _EXTRA_HINT)
+        self.auto.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.auto.setAutoDefault(False)
+        self.auto.clicked.connect(self.allow_task)
+        if request.get("automatic"):
+            action = QHBoxLayout()
+            hint = QLabel("允许本轮读写和常规终端命令，终端可联网、访问目录外文件。")
+            hint.setObjectName("terminalHint")
+            hint.setWordWrap(True)
+            action.addWidget(hint, 1)
+            action.addWidget(self.auto)
+            layout.addLayout(action)
+        else:
+            self.auto.hide()
         bottom = QHBoxLayout()
         bottom.setSpacing(6)
         layout.addLayout(bottom)
@@ -131,6 +208,10 @@ class Approval(QWidget):
         if value == "terminal-off" and not self.request.get("terminal"):
             return
         self.c.answer(self.key, self.request, value)
+
+    def allow_task(self):
+        if self.current() and self.request.get("automatic"):
+            self.c.choose_approval(self.c.current, self.turn, "auto")
 
     def switch_to_chat(self):
         if self.current():

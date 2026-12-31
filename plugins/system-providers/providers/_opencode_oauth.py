@@ -286,6 +286,24 @@ def fetch_go_models(timeout: float = DEFAULT_TIMEOUT) -> List[str]:
     return list(dict.fromkeys(out))
 
 
+def _open_browser(url):
+    """打开授权页：优先走宿主浏览器打开能力，不可用时回退系统浏览器。"""
+    try:
+        from drifox_zero.sdk import caps_for
+
+        handler = caps_for("browser.open", plugin="system-providers", surface="ui")
+        if handler is not None and handler(url):
+            return True
+    except Exception:
+        pass
+    try:
+        import webbrowser
+
+        return bool(webbrowser.open(url))
+    except Exception:
+        return False
+
+
 def login(cancel_event=None, timeout_sec: float = 280.0) -> dict:
     """device flow 全流程：开浏览器 → 可中断轮询 → 取 workspace → 拉模型池。
 

@@ -1,6 +1,7 @@
 """无窗口的工具会话。只开放允许脱离主窗口的工具，审批后复核注册身份和范围。"""
 
 import json
+from copy import deepcopy
 import os
 from pathlib import Path
 from threading import Event, Lock, RLock
@@ -61,6 +62,36 @@ def read_scope(name, args, folder, host):
             return None
         return root
     except OSError, ValueError, TypeError:
+        return None
+
+
+def _automatic_scope(name, args, folder, host, read_root, terminal):
+    """仅返回可由本轮授权覆盖的类别与路径。无法确定范围的调用仍逐次确认。"""
+    if terminal:
+        return ("terminal", None) if terminal == "allow" else None
+    local_create = name == "create_file" and name not in host
+    if not read_root and not local_create and not (name in host and name in {"write", "edit", "multi_edit"}):
+        return None
+    try:
+        root = Path(folder).expanduser().resolve(strict=True)
+        if name in host:
+            if (base_settings().tool_toggles.value or {}).get(name, True) is False:
+                return None
+            if sandbox.sandbox_check_tool(name, args, workdir=root) != "allow":
+                return None
+        if read_root:
+            return ("read", read_root)
+        raw = args.get("path")
+        if not isinstance(raw, str) or not raw or any(k in args for k in ("file_path", "files", "paths", "command")):
+            return None
+        path = Path(raw) if local_create else Path(os.path.expandvars(raw)).expanduser()
+        target = (root / path).resolve()
+        if target == root or not target.is_relative_to(root) or target.is_dir():
+            return None
+        if name == "write" and target.exists():
+            return None  # 整文件覆盖仍需确认。
+        return ("write", target)
+    except OSError, ValueError, TypeError, RuntimeError:
         return None
 
 
@@ -192,8 +223,15 @@ class Session:
             if scope is not None and scope == self._granted_root:
                 return True
             label = host[name][1].display_cn_name if name in host else name
-            decision = prompt(name, detail, scope, label, terminal)
+            eligible = _automatic_scope(name, args, workspace, host, scope, terminal)
+            decision = prompt(name, detail, scope, label, terminal, eligible[0] if eligible else None)
             token.check_tool()
+            if eligible and decision == "auto-task":
+                # 等待用户操作时目录、工具开关和宿主策略都可能发生变化。
+                if terminal:
+                    return terminal_policy(args, Path(workspace).expanduser().resolve(strict=True)) == "allow"
+                current = read_scope(name, args, workspace, host)
+                return eligible == _automatic_scope(name, args, workspace, host, current, None)
             if decision is False:
                 self._refused.add(signature)
             if scope is not None and decision == "read-task":
@@ -256,10 +294,9 @@ class Session:
         if registration is None or _view(registration) is not entry:
             return ToolFailure("工具已更新，请重新申请")
         context = {"session_id": session, "_expected_entry": registration, "_cancelled": token.stopped.is_set}
-        if name == "bash":
-            # 预执行钩子不得将已经检查的命令替换为其他命令。
-            approved = args.copy()
-            context["_runtime_target"] = lambda tool, params: tool == "bash" and params == approved
+        # 预执行钩子不得替换已经审批的目标或参数。
+        approved = deepcopy(args)
+        context["_runtime_target"] = lambda tool, params: tool == name and params == approved
         result = self._executor.bind(name, call_id=call_id, context=context)(args)
         token.check()
         if not result.success:

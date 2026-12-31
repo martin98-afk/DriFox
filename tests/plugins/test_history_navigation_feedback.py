@@ -3,6 +3,8 @@
 from importlib import import_module
 
 import pytest
+from PyQt5.QtCore import QEvent, QPoint, Qt
+from PyQt5.QtGui import QKeyEvent
 
 from plugins.qt_frontend.widgets.servo_view import servo_host_path
 from tests.plugins.test_history_web_switcher import _reader
@@ -142,3 +144,76 @@ def test_history_reuses_search_rows_and_updates_click_target(qtbot, monkeypatch)
         return snapshot;
     })()""") == [1, True, "乙 61", "乙", "DriFox · 摘要 61", "2 / 60", True]
     qtbot.waitUntil(lambda: requests == ["s61"])
+
+
+@pytest.mark.parametrize(
+    ("key", "modifier"),
+    [(Qt.Key_Control, Qt.ControlModifier), (Qt.Key_Meta, Qt.MetaModifier), (Qt.Key_Shift, Qt.ShiftModifier)],
+)
+def test_history_click_after_missing_modifier_release(qtbot, qapp, monkeypatch, key, modifier):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [{"session_id": f"s{i}", "project": "DriFox", "title": f"会话 {i}"} for i in range(5)]
+    requests = []
+    apis = {
+        "session.history": {"list": lambda *a: records},
+        "session.manage": {"request_select": lambda sid, **kw: requests.append(sid) or True},
+    }
+    monkeypatch.setattr(web, "_api", apis.get)
+    monkeypatch.setattr(web, "_motion_enabled", lambda: False)
+    monkeypatch.setattr(web.HistoryPage, "_snapshot", staticmethod(lambda: {"session_id": "s0"}))
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(320, 480)
+    page.show()
+    view = page._servo_view
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("!!host.querySelector('.history.current')"), timeout=10000)
+    positions = js("""Array.from(host.querySelectorAll('.history .pick'), b => {
+        const r = b.getBoundingClientRect();
+        return [r.left + 40, r.top + r.height / 2];
+    })""")
+
+    def click(index, modifiers=Qt.NoModifier):
+        qtbot.mouseClick(view, Qt.LeftButton, modifiers, pos=QPoint(*map(round, positions[index])))
+
+    # 按住修饰键时切走焦点，松键事件发给了别的控件。回到侧栏直接单击。
+    view.setFocus()
+    qapp.sendEvent(view, QKeyEvent(QEvent.KeyPress, key, Qt.NoModifier))
+    view.clearFocus()
+    view.setFocus()
+    click(1)
+    qtbot.waitUntil(lambda: bool(requests) or js("marked.size > 0"))
+    assert js("marked.size") == 0
+    assert requests == ["s1"]
+
+    # 在其他控件按住修饰键，再回到侧栏点选。只有鼠标事件携带实际状态。
+    marked = "Array.from(host.querySelectorAll('.history.marked'), n => n._item.id)"
+    click(3, modifier)
+    expected = ["s1", "s2", "s3"] if key == Qt.Key_Shift else ["s3"]
+    qtbot.waitUntil(lambda: js(marked) == expected)
+    click(4, modifier)
+    qtbot.waitUntil(lambda: js(marked) == [*expected, "s4"])
+    assert requests == ["s1"]
+
+    # 无需先按 Esc，直接单击已选中的行也应只加载一次。
+    click(3)
+    qtbot.waitUntil(lambda: len(requests) == 2)
+    assert requests == ["s1", "s3"]
+    assert js(marked) == []
+
+    # 同一宿主的另一个页面也能留下修饰键状态，不能只在当前视图记账。
+    other = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(other)
+    other.show()
+    qtbot.waitUntil(lambda: other._ready, timeout=10000)
+    source = other._servo_view
+    assert source._process is view._process
+    source.setFocus()
+    qapp.sendEvent(source, QKeyEvent(QEvent.KeyPress, key, Qt.NoModifier))
+    source.clearFocus()
+    view.setFocus()
+    click(2)
+    qtbot.waitUntil(lambda: len(requests) == 3 or js("marked.size > 0"))
+    assert js(marked) == []
+    assert requests == ["s1", "s3", "s2"]

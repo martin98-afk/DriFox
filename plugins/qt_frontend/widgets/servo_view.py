@@ -41,7 +41,18 @@ from PyQt5.QtCore import (
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt5.QtGui import QCursor, QGuiApplication, QKeySequence, QImage, QPainter, QPalette, QRegion, QTouchDevice, QTouchEvent
+from PyQt5.QtGui import (
+    QCursor,
+    QGuiApplication,
+    QImage,
+    QKeyEvent,
+    QKeySequence,
+    QPainter,
+    QPalette,
+    QRegion,
+    QTouchDevice,
+    QTouchEvent,
+)
 from PyQt5.QtWidgets import QSplitter, QWidget
 
 from loguru import logger
@@ -514,6 +525,15 @@ def _sweep_stale_profiles(root: Path, cutoff: float) -> None:
         return
 
 
+_MODIFIER_KEYS = {
+    Qt.Key_Control: Qt.ControlModifier,
+    Qt.Key_Meta: Qt.MetaModifier,
+    Qt.Key_Shift: Qt.ShiftModifier,
+    Qt.Key_Alt: Qt.AltModifier,
+}
+_MODIFIER_MASK = Qt.ControlModifier | Qt.MetaModifier | Qt.ShiftModifier | Qt.AltModifier
+
+
 class _ServoProcess(QProcess):
     """持有单个视图的临时文件，允许视图先于子进程销毁。"""
 
@@ -524,6 +544,7 @@ class _ServoProcess(QProcess):
         super().__init__(app)
         self.profile = profile
         self.remote = bool(remote)
+        self.keyboard_modifiers = Qt.NoModifier
         self.retiring = False
         self.timeout = QTimer(self)
         self.timeout.setSingleShot(True)
@@ -1195,6 +1216,7 @@ class ServoView(QWidget):
                 arguments.append("--shared")
             if self._transparent:
                 arguments.append("--transparent")
+            self._process.keyboard_modifiers = Qt.NoModifier
             self._process.start(str(executable), arguments)
         elif self._view_id and not self._page_created and state == QProcess.ProcessState.Running:
             self._open_shared_page()
@@ -2545,8 +2567,25 @@ class ServoView(QWidget):
         if metrics_started is not None:
             self._record_frame_metric("qt_paint", time.perf_counter_ns() - metrics_started)
 
-    def _send_pointer(self, command, point, *, clamp_drag=False, **fields):
+    def _sync_mouse_modifiers(self, modifiers):
+        # Servo 的同一进程共用修饰键状态，button 命令本身不带修饰键。
+        # 切换焦点可能漏掉按下或松开，只在状态不符时补齐差异，先松开再按下。
+        target = modifiers & _MODIFIER_MASK
+        current = self._process.keyboard_modifiers
+        if current == target:
+            return
+        for down in (False, True):
+            changed = (target & ~current) if down else (current & ~target)
+            for key, flag in _MODIFIER_KEYS.items():
+                if changed & flag:
+                    current ^= flag
+                    kind = QEvent.KeyPress if down else QEvent.KeyRelease
+                    self._key(QKeyEvent(kind, key, current), down)
+
+    def _send_pointer(self, command, point, *, clamp_drag=False, modifiers=None, **fields):
         # 长卡片可能先排队，等新画面到达才发送。此时再用最终绘制带裁剪拖动与松键坐标。
+        if modifiers is not None:
+            self._sync_mouse_modifiers(modifiers)
         if clamp_drag:
             point = self._left_drag_point(point)
         scale = self.devicePixelRatioF()
@@ -2688,6 +2727,7 @@ class ServoView(QWidget):
                 self._lock_anchor if self._lock_anchor is not None else event.localPos(),
                 clamp_drag=not down and event.button() == Qt.LeftButton,
                 button=buttons[event.button()],
+                modifiers=event.modifiers(),
                 down=down,
             )
         event.accept()
@@ -2792,6 +2832,11 @@ class ServoView(QWidget):
         if Qt.Key_A <= event.key() <= Qt.Key_Z and (not key or not key.isprintable()):
             key = chr(event.key()) if modifiers & Qt.ShiftModifier else chr(event.key()).lower()
         if key:
+            # 与 Servo 一致，记录按键生效后的状态。修饰键自身的事件可能携带变更前的值。
+            active = modifiers & _MODIFIER_MASK
+            if flag := _MODIFIER_KEYS.get(event.key()):
+                active = active | flag if down else active & ~flag
+            self._process.keyboard_modifiers = active
             # 仅在当前焦点页实际按下粘贴快捷键时读取。让 Servo 负责可取消的
             # keydown、paste、beforeinput 和选区替换，避免给各标签缓存剪贴板。
             extra = {}
