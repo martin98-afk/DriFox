@@ -714,14 +714,15 @@ class SidebarPageButton(CustomTabButton):
         self.refresh_style()
 
     def _apply_page_icon(self):
-        """激活页签图标染成 accent；非激活保持主题图标本色。"""
+        """激活页签：单色主题图标染成 accent，插件自带彩色图标保持本色。"""
         if self._icon_label is None:
             return
         page_icon = getattr(self, "page_icon", None)
         if page_icon is None:
             return
         pm = page_icon.pixmap(16, 16)
-        if self._active:
+        # 彩色插件图标整块染成 accent 会变成纯色方块（底色与图形混成一片）。
+        if self._active and getattr(self, "_tint_icon", False):
             pm = _tint_pixmap(pm, Colors.TEXT_ACCENT)
         self._icon_label.setPixmap(pm)
 
@@ -739,6 +740,7 @@ class SidebarPageButton(CustomTabButton):
             if paths:
                 theme = "light" if theme_manager.is_light_theme() else "dark"
                 icon = QIcon(str(paths.get(theme) or ""))
+        self._tint_icon = icon.isNull()
         self.page_icon = get_icon(self._fallback_icon) if icon.isNull() else icon
         self._apply_page_icon()
 
