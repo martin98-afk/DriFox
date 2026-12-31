@@ -839,7 +839,8 @@ class ConfigSyncService:
         cfg = self._config_path
         if bak.exists():
             try:
-                shutil.copy2(str(bak), str(cfg))
+                with base_configuration.Settings.write_transaction(cfg):
+                    _replace_bytes(cfg, bak.read_bytes())
                 logger.info(f"[ConfigSync] 已恢复本地配置 ← {bak.name}")
                 os.remove(str(bak))
             except Exception as e:
@@ -2015,9 +2016,7 @@ class ConfigSyncService:
                 # 业务指纹（已排 SyncMeta）未变时闸门 1 直接拦下。
                 self.pause_upload(10.0)
                 system["SyncMeta"] = raw
-                tmp = self._config_path.with_suffix(".config.synctmp")
-                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-                os.replace(str(tmp), str(self._config_path))
+                _replace_bytes(self._config_path, json.dumps(data, ensure_ascii=False, indent=2).encode())
         except Exception as e:
             logger.debug(f"[ConfigSync] 同步元数据落盘失败: {e}")
 
@@ -2437,16 +2436,10 @@ class ConfigSyncService:
                 f"{', '.join(conflicts[:8])}"
             )
 
-        tmp = self._config_path.with_suffix(".config.synctmp")
         try:
-            tmp.write_text(json.dumps(merged_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(str(tmp), str(self._config_path))
+            _replace_bytes(self._config_path, json.dumps(merged_cfg, ensure_ascii=False, indent=2).encode())
         except Exception as e:
             logger.error(f"[ConfigSync] app.config 合并结果写盘失败: {e}")
-            try:
-                tmp.unlink()
-            except Exception:
-                pass
             raise
         # 🛡️ 合并结果已落盘，但 Settings 内存还是合并前旧值（重载要等本次
         # 下载全部完成后在主线程执行）。这段窗口里任何 save() 都会用旧内存态

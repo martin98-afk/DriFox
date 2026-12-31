@@ -20,6 +20,19 @@ def _worker():
 
     root = Path(os.environ["DRIFOX_DATA_DIR"])
     turns = {}
+    writes = []
+
+    def audit(event, args):
+        if event == "os.rename":
+            path = args[1]
+        elif event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR):
+            path = args[0]
+        else:
+            return
+        if isinstance(path, str) and Path(path).name in {"app.config", "app_state.json"}:
+            writes.append(event)
+
+    sys.addaudithook(audit)
 
     def step():
         from plugins.foundation.utils import app_state
@@ -52,14 +65,34 @@ def _worker():
                     svc.publish(sid, ev.RUN_FINISHED, dict(request_id=rid, ok=False))
                 else:
                     svc.stop(sid)
-            return dict(pid=os.getpid(), turns=turns, compact=settings.ui_compact_tool_area.value)
+            return dict(
+                pid=os.getpid(),
+                turns=turns,
+                compact=settings.ui_compact_tool_area.value,
+                agent=settings.llm_primary_agent.value,
+            )
         rid = turns["completed"][0]
         for _ in range(2):
             svc.publish(sid, ev.RUN_FINISHED, dict(request_id=rid, ok=True))
+        # 让主进程先保存同一项，暂停 Worker 事件循环，模拟通知仍在传输途中。
+        import time
+
+        settings.ui_music_volume.value = 25
+        (root / "edited").touch()
+        deadline = time.monotonic() + 10
+        while not (root / "resume").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
         settings.tool_off_behavior.value = "ask"
         settings.save()
         app_state.set("worker", 2)
-        return dict(theme=app_state.get("theme_mode_pref"), compact=settings.ui_compact_tool_area.value)
+        return dict(
+            theme=app_state.get("theme_mode_pref"),
+            compact=settings.ui_compact_tool_area.value,
+            volume=settings.ui_music_volume.value,
+            style=settings.ui_theme_style.value,
+            writes=writes,
+        )
 
     def poll(index=1):
         if not (root / f"go{index}").exists():
@@ -92,11 +125,16 @@ def _desktop():
     settings.secret_mode.value = config.MODE_NONE
     settings.ui_compact_tool_area.value = True
     settings.tool_off_behavior.value = "deny"
+    settings.ui_music_volume.value = 60
     settings.save()
     hub = start_process(entry=__file__, flag="--backend-worker", post=dispatch.post)
 
     def step(index):
         (root / f"go{index}").touch()
+        if index == 2:
+            assert dispatch.wait_for((root / "edited").exists, 12000)
+            settings.set(settings.ui_music_volume, 80, save=True)
+            (root / "resume").touch()
         assert dispatch.wait_for((root / f"done{index}").exists, 15000)
         data = json.loads((root / f"result{index}").read_bytes())
         assert "error" not in data, data
@@ -117,6 +155,9 @@ def _desktop():
         controller = ToolPermissionController()
         desktop.command(key, "permissions", controller.snapshot())
         controller.close()
+        settings.ui_theme_style.options.append("plugin-theme")
+        settings.set(settings.ui_theme_style, "plugin-theme", save=True)
+        settings.llm_primary_agent.value = "probe-agent"
         first = step(1)
         assert first["pid"] == hub.process.pid != os.getpid()
         dispatch.wait_for(lambda: len(events) >= 2, 500)
@@ -126,13 +167,33 @@ def _desktop():
         dispatch.wait_for(lambda: len(events) >= 3 and bool(queue.peek("A")), 1000)
         delivered = []
         queue.drain("A", {"handoff": delivered.append})
+        received = []
+        if delivered:
+            target = desktop.command(key, "create_detached_session")
+            desktop.command(
+                key,
+                "trigger_session_start_hook",
+                target,
+                handoff=dict(source_session_id=session.session_id, content=delivered[0]["content"]),
+            )
+            received = [m["_handoff_content"] for m in target.messages if m.get("_handoff_received")]
+            assert desktop.state(key, "get_current_session") is session
         for token in keys:
             desktop.command(token, "detach")
         return dict(
-            first=first, second=second, pending=pending, events=events, delivered=delivered,
-            remaining=queue.peek("A") + queue.peek("B"), sid=session.session_id, compact=compact,
+            first=first,
+            second=second,
+            pending=pending,
+            events=events,
+            delivered=delivered,
+            received=received,
+            remaining=queue.peek("A") + queue.peek("B"),
+            sid=session.session_id,
+            compact=compact,
             saved=json.loads(settings.file.read_bytes())["UI"]["CompactToolArea"],
-            behavior=settings.tool_off_behavior.value, worker=app_state.get("worker"),
+            behavior=settings.tool_off_behavior.value,
+            worker=app_state.get("worker"),
+            volume=settings.ui_music_volume.value,
             theme=json.loads(app_state._state_file().read_bytes()).get("theme_mode_pref"),
         )
     finally:
@@ -143,9 +204,16 @@ def _desktop():
 def result(tmp_path_factory):
     home = tmp_path_factory.mktemp("desktop")
     root = Path(__file__).resolve().parents[2]
-    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), DRIFOX_DATA_DIR=str(home / "data"),
-               QT_QPA_PLATFORM="offscreen", DRIFOX_NO_CODEBUDDY_REFRESH="1", DRIFOX_SERVO_SWEEP="0",
-               PYTHONPATH=os.pathsep.join(map(str, (root, root / "drifox-zero"))))
+    env = dict(
+        os.environ,
+        HOME=str(home),
+        USERPROFILE=str(home),
+        DRIFOX_DATA_DIR=str(home / "data"),
+        QT_QPA_PLATFORM="offscreen",
+        DRIFOX_NO_CODEBUDDY_REFRESH="1",
+        DRIFOX_SERVO_SWEEP="0",
+        PYTHONPATH=os.pathsep.join(map(str, (root, root / "drifox-zero"))),
+    )
     proc = subprocess.run([sys.executable, __file__], env=env, cwd=root, capture_output=True, timeout=70, text=True)
     assert proc.returncode == 0, proc.stderr[-2500:]
     return json.loads(proc.stdout.splitlines()[-1])
@@ -155,7 +223,20 @@ def test_only_successful_handoff_crosses_process_boundary(result):
     assert not result["pending"]
     assert not result["remaining"]
     assert all(accepted and not duplicate for _, accepted, duplicate in result["first"]["turns"].values())
-    assert result["delivered"] == [dict(expected_session_id=result["sid"], title="交接", content="completed", text="继续")]
+    assert result["delivered"] == [
+        dict(expected_session_id=result["sid"], title="交接", content="completed", text="继续")
+    ]
+
+
+def test_background_target_receives_handoff_body(result):
+    assert result["received"] == ["completed"]
+
+
+def test_desktop_owns_writes_and_conflicting_updates(result):
+    assert result["second"]["writes"] == []
+    assert result["second"]["volume"] == result["volume"] == 80
+    assert result["first"]["agent"] == "probe-agent"
+    assert result["second"]["style"] == "plugin-theme"
 
 
 def test_terminal_notifications_are_unique_across_windows(result):
@@ -177,9 +258,14 @@ def test_state_changes_are_visible_to_both_processes(result):
 def test_independent_processes_merge_unrelated_changes(tmp_path):
     """CLI 与桌面没有共同 IPC 时，旧快照也不能覆盖另一进程的修改。"""
     root = Path(__file__).resolve().parents[2]
-    env = dict(os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path),
-               DRIFOX_DATA_DIR=str(tmp_path / "data"), QT_QPA_PLATFORM="offscreen",
-               PYTHONPATH=os.pathsep.join(map(str, (root, root / "drifox-zero"))))
+    env = dict(
+        os.environ,
+        HOME=str(tmp_path),
+        USERPROFILE=str(tmp_path),
+        DRIFOX_DATA_DIR=str(tmp_path / "data"),
+        QT_QPA_PLATFORM="offscreen",
+        PYTHONPATH=os.pathsep.join(map(str, (root, root / "drifox-zero"))),
+    )
     setup = """
 from pathlib import Path
 from drifox_zero import configure
@@ -187,13 +273,26 @@ configure(Path.cwd(), mode="cli")
 from plugins.foundation.utils import app_state, config
 settings = config.Settings.get_instance()
 """
-    subprocess.run([sys.executable, "-c", setup + """
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            setup
+            + """
 settings.secret_mode.value = config.MODE_NONE
 settings.ui_compact_tool_area.value = True
 settings.tool_off_behavior.value = "deny"
 settings.save()
-"""], check=True, env=env, cwd=root, timeout=15)
-    code = setup + """
+""",
+        ],
+        check=True,
+        env=env,
+        cwd=root,
+        timeout=15,
+    )
+    code = (
+        setup
+        + """
 import sys, time
 home = Path.home()
 side = sys.argv[1]
@@ -212,6 +311,7 @@ for i in range(10):
     app_state.set(side + str(i), i)
 settings.save()
 """
+    )
     processes = [subprocess.Popen([sys.executable, "-c", code, name], cwd=root, env=env) for name in ("a", "b")]
     try:
         for proc in processes:

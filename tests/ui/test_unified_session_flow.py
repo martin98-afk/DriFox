@@ -389,11 +389,12 @@ def test_switch_model_after_reopening_session_changes_next_request(flow, monkeyp
     )
     mw.history_manager.flush()
 
-    # 新建草稿会使原会话留在缓存里，重新打开历史时会构造同 ID 的新对象。
+    # 前端按会话 ID 复用镜像。切到草稿再打开历史，检查模型修改能传入下一次请求。
     draft = manager.create_new_session()
     flow["seeded"].add(draft.session_id)
     mw._switch_to_session_by_id(sid)
-    assert manager.get_current_session() is not original
+    assert manager.get_current_session() is original
+    assert original.session_id == sid and original.messages[0]["content"] == "已有对话"
     mw._on_model_selected_from_popup("new-provider", "new-model")
     mw._on_send_clicked("换模型后继续")
     engine = flow["engines"][sid]

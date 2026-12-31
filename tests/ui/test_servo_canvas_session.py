@@ -309,6 +309,35 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             painter.end()
             return surface.copy(QRect(rect.topLeft() * ratio, rect.size() * ratio))
 
+        def check_question_tail(widget):
+            # 短问题的文字可能已经滚出顶边，只剩气泡下沿。此时改验整个可见气泡的原始像素。
+            from plugins.qt_frontend.widgets.session_scene import StaticQuestion
+
+            scene = body.__dict__.get("_session_scene")
+            if scene is None or not isinstance(widget, HistorySpan):
+                return False
+            item = scene.store.items.get(id(widget))
+            if not isinstance(item, StaticQuestion) or item.slot() is not widget:
+                return False
+            index = next((i for i, handle in scene.active.items() if handle() is widget), None)
+            if index is None or not item.matches(widget, chat._message_batch[index][0]):
+                return False
+            top = body.mapTo(viewport, QPoint(item.x, widget.y())) + item.rect.topLeft()
+            clip = QRect(top, item.rect.size()).intersected(viewport.rect())
+            if top.y() >= 0 or clip.isEmpty():
+                return False
+            original = item.body.decode(item.size, ratio=item.ratio)
+            # 完整原图必须有内容，不能让一张空白缓存自行证明正确。
+            gray = original.convertToFormat(QImage.Format_Grayscale8)
+            pixels = gray.constBits().asstring(gray.sizeInBytes())
+            assert max(pixels) - min(pixels) >= 32
+            part = QRect((clip.topLeft() - top) * item.ratio, clip.size() * item.ratio)
+            expected = original.copy(part).convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            raw = body.grab(clip.translated(-body.pos())).toImage().convertToFormat(expected.format())
+            actual = viewport.grab(clip).toImage().convertToFormat(expected.format())
+            assert raw == expected and actual == apply_viewport_mask(expected, clip)
+            return True
+
         def blank(widget):
             nonlocal samples, empty, waiting_pixels
             rect = QRect(widget.mapTo(viewport, QPoint()), widget.size()).intersected(viewport.rect())
@@ -335,6 +364,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             base = gray[0]
             uniform = bytes(1 if abs(i - base) < 32 else 0 for i in range(256))
             if b"\0" in gray.translate(uniform):
+                return False
+            if probe == "all" and check_question_tail(widget):
                 return False
             if probe == "all" and isinstance(widget, CodeWebViewer):
                 print("近单色网页", len(gaps) + 1, widget._view_id, widget.visibleRegion().boundingRect(),

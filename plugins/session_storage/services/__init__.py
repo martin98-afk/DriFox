@@ -9,6 +9,10 @@ def get_session_storage():
     探测：registry 空则幂等触发系统插件扫描再取，确保真实环境拿到 sqlite
     引擎而非 noop（noop 不持久化，会伤用户数据）。
     """
+    from ..connection import remote, engine
+
+    if remote():
+        return engine
     from ..registries.storage_registry import StorageRegistry
 
     registry = StorageRegistry.get_instance()
@@ -41,18 +45,21 @@ def register_system(services):
         register_api(services)
         from ..bindings import operation
 
+        from .. import connection
+
+        services.provide("gateway", connection.serve)
         services.provide("image_utils", operation("storage.image_utils"))
-        services.provide("databases", operation("storage.databases"))
+        services.provide("databases", connection.databases)
         services.provide("history_manager", operation("storage.history_manager"))
-        services.provide("repositories", operation("storage.repositories"))
+        services.provide("repositories", connection.repositories)
         services.provide("session_auto_archive", operation("storage.session_auto_archive"))
         services.provide("session_files", operation("storage.session_files"))
         services.provide("project_transfer", operation("storage.project_transfer"))
         services.provide("session_preview", operation("storage.session_preview"))
-        services.provide("session_records", operation("storage.session_records"))
-        services.provide("token_usage_stats", operation("storage.token_usage_stats"))
-        services.provide("store", operation("storage.store"))
-        services.provide("history", operation("storage.history"))
+        services.provide("session_records", connection.session_records)
+        services.provide("token_usage_stats", connection.token_usage_stats)
+        services.provide("store", connection.store)
+        services.provide("history", connection.history)
 
         services.provide("active", get_session_storage)
         return

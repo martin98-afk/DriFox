@@ -13,7 +13,8 @@ from plugins.qt_frontend.widgets.conversation.scroll_follow_mixin import ScrollF
 
 
 @pytest.mark.parametrize(
-    "reason", ["fast", "large", "stalled", "budget", "reversed", "full", "session", "hidden", "dragging", "jump"]
+    "reason", ["fast", "large", "stalled", "budget", "reversed", "full", "session", "hidden", "dragging", "jump",
+               "replay", "unprepared", "inactive"]
 )
 def test_fast_prefetch_is_bounded_and_cancelable(qtbot, reason):
     window = QWidget()
@@ -39,12 +40,18 @@ def test_fast_prefetch_is_bounded_and_cancelable(qtbot, reason):
         return int(reason != "stalled")
 
     window._restore_placeholders_in_viewport = Mock(side_effect=restore)
-    continue_input(window, 1 if reason == "reversed" else -1, motion, fast=True)
-    if reason in ("fast", "large", "stalled", "budget"):
+    ordinary = reason in ("replay", "unprepared", "inactive")
+    if ordinary:
+        window._pending_lazy_cards.clear()
+        window.chat_container._session_scene = SimpleNamespace(
+            active={} if reason == "inactive" else {1: object()}, prepared=int(reason != "unprepared")
+        )
+    continue_input(window, 1 if reason == "reversed" else -1, motion, fast=not ordinary)
+    if reason in ("fast", "large", "stalled", "budget", "replay"):
         assert window._restore_placeholders_in_viewport.call_count == (2 if reason == "large" else 1)
     else:
         window._restore_placeholders_in_viewport.assert_not_called()
-    if reason in ("reversed", "full"):
+    if reason in ("reversed", "full", "unprepared", "inactive"):
         window._history_motion = None
         qtbot.wait(1)
         window._restore_placeholders_in_viewport.assert_not_called()

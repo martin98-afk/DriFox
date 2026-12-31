@@ -612,7 +612,8 @@ class Settings(config_items.QConfig):
             self._replica.apply(*self._replica.remote["snapshot"](), full=True)
             return
         self.clear_pending_cloud_keys()
-        with self.write_transaction(self.file):
+        # 反序列化期间的服务商记录尚未回填密钥，不向执行进程发送中间态。
+        with self.suppress_save("preference-load"), self.write_transaction(self.file):
             super().load()
             revision = stamp(self.file)
         self._baseline = None

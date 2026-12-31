@@ -15,10 +15,15 @@
     "services": true
   },
   "capabilities": [
-    "service.extension_host:components"
+    "service.extension_host:components",
+    "service.session_storage:gateway",
+    "service.foundation:dispatch"
   ],
   "system_services": {
     "turn_bound": true,
+    "process_pool": {
+      "exports": {"worker": {"runtime": ["service.session_storage:gateway"]}}
+    },
     "sdk": {
       "format_relative_time": "session_preview.format_relative_time",
       "get_message_preview": "session_preview.get_message_preview"

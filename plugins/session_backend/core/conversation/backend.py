@@ -3984,7 +3984,7 @@ class ChatBackend:
 
     def invalidate_session_prompts(self, session_id: str = "") -> int:
         """清理当前和后台会话。已移出列表的 runner 仍可能持有独立会话对象。"""
-        sessions = self._session_manager.get_all_sessions() if self._session_manager is not None else []
+        sessions = list(self._session_manager.get_all_sessions()) if self._session_manager is not None else []
         with self._runner_lock:
             sessions.extend(getattr(runner, "session", None) for runner in self._session_runners.values())
         seen = set()

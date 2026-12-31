@@ -54,6 +54,12 @@ class PendingRequest:
     requires_runner: bool = False
     # 交接正文仅属于本轮，不进入活动表、快照或前端队列。
     handoff: tuple[str, dict] | None = field(default=None, repr=False)
+    stopping: bool = field(default=False, repr=False)
+
+    def begin_stop(self) -> None:
+        # runner.stop 可能同步发回 stream_finished。调用外部代码前先确定取消归属。
+        self.stopping = True
+        self.handoff = None
 
 
 class ConversationService:
@@ -289,7 +295,7 @@ class ConversationService:
         """与停止、删除和终态结算共用一把锁。每轮最多接受一份交接。"""
         with self._lock:
             run = self._running.get(sid)
-            if not window_id or run is None or run.request_id != request_id or run.handoff is not None:
+            if not window_id or run is None or run.stopping or run.request_id != request_id or run.handoff is not None:
                 return False
             run.handoff = (window_id, dict(expected_session_id=sid, title=title, content=content, text=text))
             return True
@@ -306,6 +312,8 @@ class ConversationService:
         """停止当前请求，分别通知被取消的排队请求。"""
         with self._lock:
             req = self._running.get(session_id)
+            if req is not None:
+                req.begin_stop()
             dropped = self._clear_queue_locked(session_id)
             rt = self._runtimes.get(session_id)
             runner = rt.runner if rt is not None else None
@@ -330,6 +338,8 @@ class ConversationService:
                 queue.remove(request)
                 if not queue:
                     self._clear_queue_locked(session_id)
+            else:
+                current.begin_stop()
         if queued:
             self._notify_dropped([request])
         else:
@@ -433,13 +443,16 @@ class ConversationService:
                         "ts": self._wall(),
                         "stale": True,
                     }
+                if not is_dropped and run is not None and run.stopping and event_type == ev.RUN_FINISHED:
+                    event_type = ev.RUN_STOPPED
+                    payload = {"request_id": run.request_id, "ok": False}
             event, sinks = self._emit_locked(session_id, event_type, payload)
             runtime = self._runtimes.get(session_id)
             deliveries.append((sinks, event, runtime.version if runtime else None))
             if event_type in (ev.RUN_FINISHED, ev.RUN_STOPPED) and not is_dropped:
                 current = self._running.get(session_id)
                 if current is not None:
-                    if event_type == ev.RUN_FINISHED and payload.get("ok", True):
+                    if event_type == ev.RUN_FINISHED and want_rid == current.request_id and payload.get("ok", True):
                         handoff = current.handoff
                     current.handoff = None
                 self._finish_run_locked(session_id)

@@ -199,8 +199,8 @@ class SqliteStorageEngine:
     def get_input_history(self, limit: int = 50) -> List[Dict[str, Any]]:
         return self._store.get_input_history(limit=limit)
 
-    def add_input_history(self, content: str, attachments: Optional[list] = None) -> bool:
-        return self._store.add_input_history(content, attachments)
+    def add_input_history(self, content: str, attachments: Optional[list] = None, *, session_refs=None) -> bool:
+        return self._store.add_input_history(content, attachments, session_refs=session_refs)
 
 
 def register(pool):
@@ -209,4 +209,6 @@ def register(pool):
     source 由 loader 的 _RegistryProxy 强制为 "plugin:system"，
     本函数不显式传入，保持与 tools/providers 插件约定一致。
     """
-    pool["storage.register"](SqliteStorageEngine())
+    # 桌面宿主也会扫描随包组件，但 SQLite 引擎只能在存储所属进程构造。
+    if not getattr(session_records.SessionStore, "remote", False):
+        pool["storage.register"](SqliteStorageEngine())

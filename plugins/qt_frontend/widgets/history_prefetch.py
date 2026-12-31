@@ -270,7 +270,14 @@ def continue_input(chat, direction, motion, *, fast=False):
         fast and chat.chat_container.__dict__.get("_retained_handoff")
         and motion[1] * direction < 0 and len(chat._pending_lazy_cards) <= 2
     )
-    if urgent:
+    # 正在连续回放历史快照时，下一次输入可能先于零延时回调。在队列为空时
+    # 提前提交邻近的第一张冷页，避免进入视口才开始排版。
+    scene = chat.chat_container.__dict__.get("_session_scene")
+    replay = (
+        not fast and scene is not None and scene.active and scene.prepared
+        and not chat._pending_lazy_cards and motion[1] * direction < 0
+    )
+    if urgent or replay:
         advance()
     else:
         QTimer.singleShot(0, advance)

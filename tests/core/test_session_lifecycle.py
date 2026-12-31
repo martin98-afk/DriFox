@@ -175,3 +175,29 @@ def test_handoff_waits_for_matching_success_and_drops_cancelled_content(monkeypa
     assert q.drain("w", {"handoff": delivered.append}) == 1
     assert delivered == [dict(expected_session_id="c", title="test", content="c", text="continue")]
     assert not q.peek("w")
+
+
+def test_handoff_cancellation_wins_over_synchronous_finish(monkeypatch):
+    from plugins.session_backend.core.conversation import action_queue
+    from plugins.session_backend.core.conversation.service import ConversationService, ev
+
+    queue = action_queue.WindowActionQueue()
+    monkeypatch.setattr(action_queue, "_QUEUE", queue)
+    args = dict(title="test", content="pending", text="continue")
+    results = []
+
+    def finish(sid, rid):
+        results.append(service.stage_handoff(sid, rid, "w", **args))
+        results.append(service.publish(sid, ev.RUN_FINISHED, dict(request_id=rid, ok=True))["type"])
+
+    service = ConversationService(stopper=finish)
+    for sid in ("stop", "cancel"):
+        rid = service.send(sid, "start")
+        assert service.stage_handoff(sid, rid, "w", **args)
+        if sid == "stop":
+            assert service.stop(sid)
+        else:
+            assert service.cancel_request(sid, rid)
+        assert not queue.peek("w")
+        assert service.publish(sid, ev.RUN_FINISHED, dict(request_id=rid))["stale"]
+    assert results == [False, ev.RUN_STOPPED] * 2

@@ -16,6 +16,7 @@
     "service.foundation:dispatch",
     "service.foundation:preference_owner",
     "service.foundation:bind_preferences",
+    "service.session_storage:session_records",
     "service.frontend-gateway:serve"
   ],
   "system_services": {

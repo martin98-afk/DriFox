@@ -14505,6 +14505,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             bar = self.chat_scroll_area.verticalScrollBar()
             height = self.chat_scroll_area.viewport().height()
             distance = self._history_lookahead(height, ahead)
+            # 普通滚速下，历史快照已覆盖视口，只需提前一屏准备冷页。
+            # 过早拆掉第二屏的占位会挤走返程要用的页面。快速滚动仍按实测距离预取。
+            scene = self.chat_container.__dict__.get("_session_scene")
+            if distance <= 2 * height and scene is not None and scene.active and scene.prepared:
+                distance = height
             # 首次微调只预取半屏，避免离得很远的原生气泡换掉估高，打断当前滚动。
             # 视口内占位始终立即恢复，连续输入或整格滚轮保持原有预取距离。
             if self.__dict__.get("_fine_wheel_until", 0) > time.monotonic():

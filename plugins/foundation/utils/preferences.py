@@ -54,7 +54,7 @@ class _Owner:
             self.changed.update(dict.fromkeys(delta, self.version))
             try:
                 self.notify(self.version, delta)
-            except (ConnectionError, OSError, PermissionError, RuntimeError):
+            except ConnectionError, OSError, PermissionError, RuntimeError:
                 self.settings._owner = None
                 logger.debug("[Settings] 执行进程已断开，停止配置通知")
 
@@ -63,6 +63,13 @@ class _Owner:
             return self.version, self.values.copy()
 
     def commit(self, patch):
+        # 与主进程加载和云合并串行，避免校验通过后正好进入重载保护期。
+        with self.settings._save_lock:
+            if self.settings._owner is not self:
+                raise RuntimeError("配置连接已失效")
+            return self._commit_locked(patch)
+
+    def _commit_locked(self, patch):
         if self.settings._suppress_save_reason or self.settings._closing_down:
             raise RuntimeError("配置正在同步或关闭，暂时无法提交")
         # 只允许镜像内的配置项。主进程有更新时保留新值，回执将校正旧副本。
@@ -73,10 +80,11 @@ class _Owner:
             for key, (revision, value) in patch.items():
                 item = self.items[key]
                 if self.changed.get(key, 0) <= revision <= self.version and item.serialize() == self.values[key]:
-                    edits.append((item, value))
+                    # 先反序列化整批，再应用，避免某一项无效时只更新一半。
+                    edits.append((item, item.validator.correct(item.serializer.deserialize(value))))
             with self.settings.suppress_save("preference-commit"):
                 for item, value in edits:
-                    item.deserializeFrom(value)
+                    item.value = value
         if edits:
             self.settings.save()
         else:
@@ -109,8 +117,11 @@ class _Replica:
                     if key not in self.items or version < previous or (version == previous and not full):
                         continue
                     item = self.items[key]
-                    self.revisions[key] = version
+                    # 主题由前端插件动态注册，执行进程不能用自己的默认列表否决主进程的选择。
+                    if item is self.settings.ui_theme_style and value and value not in item.options:
+                        item.options.append(value)
                     item.deserializeFrom(value)
+                    self.revisions[key] = version
                     self.base[key] = deepcopy(item.serialize())
                 self.settings.theme = self.settings.themeMode.value
 

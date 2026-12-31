@@ -27,8 +27,14 @@ def _worker(sock):
         dispatch.wait_for(node.stopped.is_set)
     finally:
         node.close()
-        if host is not None:
-            host.stop()
+        try:
+            if host is not None:
+                host.stop()
+        finally:
+            # 对端异常退出时同样收尾，不能依赖桌面最后一次 RPC。
+            from ..dependencies import session_records
+
+            session_records.SessionStore.mark_clean_shutdown()
 
 
 def _entries(pool):

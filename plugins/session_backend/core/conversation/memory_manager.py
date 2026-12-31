@@ -49,6 +49,10 @@ class MemoryManagerCore:
 
             engine = get_session_storage()
             # hasattr 降级：引擎无 is_initialized / store（第三方实现）→ 视为未初始化
+            workdirs = getattr(engine, "project_workdir", None)
+            if workdirs is not None:
+                self._workdir_repo = workdirs
+                return
             store = getattr(engine, "store", None)
             if getattr(engine, "is_initialized", False) and store is not None:
                 self._session_store = engine

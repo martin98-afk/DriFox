@@ -404,7 +404,7 @@ def register(pool):
 | `get_model_config` | 同上 | 模型配置回调 |
 | `tool_resources` | 同上 | 宿主绑定的会话工具资源，插件使用 `engine.stack` 时由工厂注入 |
 | `agent_manager` | 同上 | Agent 管理器 |
-| `get_chat_cards` | `ChatBackend` | 聊天卡片上下文 |
+| `get_chat_cards` | `ChatBackend` | 从可选文本回调构建卡片上下文，未提供时返回空字符串 |
 | `worker_callbacks` | `ChatBackend` | 走 `_flush_pending_engine_callbacks`（本地 API 已改经会话服务驱动 `ChatBackend`） |
 | `backend` | `ChatBackend` | 后端引用 |
 
@@ -465,6 +465,10 @@ def register(pool):
 历史记录视图会从会话压缩检查点生成一条只用于展示的折叠卡片，区分模型摘要、本地摘录与仅保留近期上下文，并显示收纳的旧消息数。该卡片不写入会话原文，也不会作为新消息发送给模型。执行过程中的压缩状态行会显示正在生成或最终采用摘要的模型名。
 
 统一会话服务在接受 `run_finished` 或 `run_stopped` 终态后，通过 UI 事件总线发布 `session:turn_ended`，载荷含 `session_id`、请求对应的 `turn_id`、`reason`、`ok` 与错误摘要。请求 ID 不匹配的迟到事件和队列丢弃通知不触发该事件。
+
+Handoff 正文由执行端按来源会话和请求 ID 暂存，每轮只接受一次。只有匹配请求成功结束，才将交接动作发送给目标窗口。停止时先标记取消，再调用运行时的停止方法，防止同步返回的结束信号误发交接。失败、取消或删除会话时丢弃正文。后台目标会话的启动钩子执行后，回执会带回注入后的消息，供前端保存历史，当前会话保持不变。
+
+`session.invalidate` 在执行端清除指定会话或所有会话的系统提示词缓存，包括后台运行器仍在持有的会话。
 
 `session.history` 能力提供 `message_window(session_id, before_index, limit, content_limit)`。新消息日志按位置索引重放消息引用，只查询窗口内的正文对象和附加字段，返回 `message_index`、带位置的 `message_id`、`has_more_before` 与下一页游标。带位置的 ID 能区分相同内容的重复消息，在当前转录版本内可精确寻址。旧版整块消息记录继续走兼容读取路径。该接口是有限页读取基础，现有完整会话编辑和恢复链尚未切换到分页会话模型。
 
