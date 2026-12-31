@@ -548,7 +548,8 @@ def test_live_ring_does_not_predict_next_compaction(settings):
     session.token_calibration_model = "gpt-4"
     for measured in (1300, 2955):
         snap = engine.get_context_usage_snapshot(None, CONFIG, measured, len(raw), True)
-        assert snap["used_tokens"] == measured + count_messages_tokens(history[len(raw):])
+        assert snap["used_tokens"] == measured
+        assert snap["projected_tokens"] == measured + count_messages_tokens(history[len(raw):])
         assert snap["compaction"] == ctx.cache["state"]
     # 设置页试跑保留预测行为。
     preview = ContextPipeline().project_for_ui(history, CONFIG, cache=ctx.cache)

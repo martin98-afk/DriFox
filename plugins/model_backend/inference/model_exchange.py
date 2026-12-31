@@ -3244,6 +3244,8 @@ class ModelExchange(session_events_api.TurnSignals):
                 # 沿用上一次的 ttft 会出现 ttft>elapsed（生成秒为负）。
                 self._llm_req_t0 = time.monotonic()
                 self._last_ttft_ms = 0.0
+                if attempt and self._last_usage and prepared:
+                    prepared(estimated_input, resolve_context_budget(self.llm_config), retry=True)
                 self._last_usage = None  # 新连接的累计用量不能混入失败请求的计数
                 # 新一次请求 = 新连接：空闲计时与「已输出」判定都要从零开始，
                 # 否则上一次已产出内容会让本轮首字前就用窄档阈值（90s 而非 180s）。

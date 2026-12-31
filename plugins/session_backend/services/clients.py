@@ -519,6 +519,13 @@ class Client:
             session = backend._session_by_id(sid)
             if session is None:
                 return False, None
+            # 处理 API 事件后，前端的快照请求可能还携带上一版镜像中的计数。
+            if len(rest) == 1 and session.last_api_prompt_tokens and session.last_api_prompt_from_usage is True:
+                kwargs.update(
+                    api_prompt_tokens=session.last_api_prompt_tokens,
+                    api_message_count=session.last_api_message_count,
+                    from_api=True,
+                )
             return True, _READS["get_context_usage_snapshot"](backend, session, *rest, **kwargs)
         if name == "owned":
             return frozenset(backend._owned_session_ids) | backend._session_runners.keys()

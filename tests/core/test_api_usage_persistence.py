@@ -272,6 +272,7 @@ def test_detached_usage_keeps_measurement_when_engine_has_no_snapshot():
     session = ChatSession()
     session.add_user_message("开头")
     session.record_prompt_usage(341000, True)
+    session.add_user_message("新增消息")
     config = {"模型名称": "example", "上下文长度": 550000}
     backend = ChatBackend()
     runner = SimpleNamespace(engine=SimpleNamespace())

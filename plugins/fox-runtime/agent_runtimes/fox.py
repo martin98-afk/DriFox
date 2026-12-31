@@ -243,9 +243,10 @@ class FoxSession:
         if not replay:
             self._repeated = None
         # 独立使用本驱动的宿主可能没有统一模型计量，保留私有审计的缺省估算。
-        if (reply.get("usage") or {}).get("completion_tokens"):
+        completion = (reply.get("usage") or {}).get("completion_tokens")
+        if type(completion) is int and completion > 0:
             reply.pop("estimated_output", None)
-        elif not reply.get("usage") and "estimated_output" not in reply:
+        elif "estimated_output" not in reply:
             reply["estimated_output"] = _estimate_output(reply)
         self.services.emit(dict(type="assistant", **reply))
         self.services.hook("PostAssistantMessage", {"assistant_response": reply["text"]})

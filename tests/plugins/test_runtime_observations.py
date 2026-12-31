@@ -34,6 +34,10 @@ def test_stream_usage_is_cumulative_per_request_and_settled_once():
     ctx = turn.snapshot()["context"]
     assert ctx["output_tokens"] == 24 and ctx["request_output_tokens"] == 0
     assert ctx["measured_input_tokens"] == 50 and ctx["last_request_tokens"] == 80
+    turn.stream_usage({"completion_tokens": 31}, 500, 100)
+    turn.request(80, 4096, retry=True)
+    ctx = turn.snapshot()["context"]
+    assert ctx["sends"] == 2 and ctx["output_tokens"] == 24 and ctx["request_output_tokens"] == 0
     turn.stream_usage({"completion_tokens": 15}, 600, 100)
     turn.finish("cancelled")
     ctx = turn.snapshot()["context"]

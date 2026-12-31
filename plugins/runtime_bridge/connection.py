@@ -347,11 +347,11 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             self._blocked.add(cid)
         return {**routing, **response}
 
-    def request_prepared(self, estimated_input, limit):
+    def request_prepared(self, estimated_input, limit, *, retry=False):
         self._request_prompt = 0
         self._request_limit = limit
         if self._observation:
-            self._observation.request(estimated_input, limit)
+            self._observation.request(estimated_input, limit, retry=retry)
 
     def request_usage(self, usage, elapsed_ms, ttft_ms):
         if self._cancelled():

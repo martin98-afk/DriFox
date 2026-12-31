@@ -77,35 +77,39 @@ class Turn:
         self.store, self.key, self.temporary = store, key, temporary
         self.started = monotonic()
         self._next_usage = 0.0
-        self._live_ms = 0.0
+        self._live_ms: float | None = None
         self.row = _empty(driver)
         self.pending = {}
         self.supplement: Callable[[], dict | None] | None = None
         self.lock = RLock()
+
+    def _include_live_usage(self, ctx):
+        # 仅合并还未结算的本次请求。流中作用于副本，取消时保留最后一次实测值。
+        if self._live_ms is None:
+            return
+        ctx["output_tokens"] = ctx["prior_output_tokens"] + ctx["request_output_tokens"]
+        if self._live_ms:
+            ctx["timed_tokens"] += ctx["request_output_tokens"]
+            ctx["generation_ms"] += self._live_ms
 
     def snapshot(self):
         with self.lock:
             data = _copy_row(self.row)
             if data["status"] == "running":
                 data["elapsed_ms"] = round((monotonic() - self.started) * 1000)
-                # 流中只在副本合并，assistant 到达后才把本次请求记入累计值。
-                ctx = data["context"]
-                if ctx.get("request_output_tokens"):
-                    ctx["output_tokens"] = ctx["prior_output_tokens"] + ctx["request_output_tokens"]
-                if self._live_ms:
-                    ctx["timed_tokens"] += ctx["request_output_tokens"]
-                    ctx["generation_ms"] += self._live_ms
+                self._include_live_usage(data["context"])
             return data
 
-    def request(self, estimated_input=0, limit=0):
+    def request(self, estimated_input=0, limit=0, *, retry=False):
         with self.lock:
             ctx = self.row["context"]
             self.row["revision"] += 1
             self.pending = {}
-            self._next_usage = self._live_ms = 0.0
+            self._next_usage = 0.0
+            self._live_ms = None
             ctx.update(
                 request_output_tokens=0,
-                sends=ctx["sends"] + 1,
+                sends=ctx["sends"] if retry else ctx["sends"] + 1,
                 results_at_send=self.row["evidence"]["results"],
                 prior_output_tokens=ctx["output_tokens"],
                 last_request_tokens=_positive(estimated_input),
@@ -168,7 +172,7 @@ class Turn:
             output = _positive(usage.get("completion_tokens")) or reply.get("completion_tokens")
             estimate = _positive(event.get("estimated_input")) or ctx["last_request_tokens"]
             ctx["request_output_tokens"] = output or 0
-            self._live_ms = 0.0
+            self._live_ms = None
             if prompt:
                 ctx["measured_input_tokens"] = prompt
             ctx["last_request_tokens"] = prompt or estimate
@@ -219,13 +223,7 @@ class Turn:
                     for key, value in extra[group].items():
                         if not self.row[group][key] and value:
                             self.row[group][key] = value
-            ctx = self.row["context"]
-            # 部分响应被取消时仍保留已收到的 API 用量，不重复累加已落定的请求。
-            if ctx["request_output_tokens"]:
-                ctx["output_tokens"] = ctx["prior_output_tokens"] + ctx["request_output_tokens"]
-                if self._live_ms:
-                    ctx["timed_tokens"] += ctx["request_output_tokens"]
-                    ctx["generation_ms"] += self._live_ms
+            self._include_live_usage(self.row["context"])
             self.row["elapsed_ms"] = round((monotonic() - self.started) * 1000)
             self.row["status"] = status
             self.row["revision"] += 1

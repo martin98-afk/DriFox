@@ -86,9 +86,9 @@ class SessionModel(ModelExchange):
         offset = len(messages) + sum(len(rows) for _, rows in self._steering)
         self._steering.append((offset, pending))
 
-    def request_prepared(self, estimated_input, limit):
+    def request_prepared(self, estimated_input, limit, *, retry=False):
         if notify := getattr(self._owner, "request_prepared", None):
-            notify(estimated_input, limit)
+            notify(estimated_input, limit, retry=retry)
 
     def record_stream_usage(self, usage):
         """同一次请求的 usage 是累计值，分包送达时保留已确认的非零字段。"""

@@ -76,6 +76,17 @@ def test_service_lifecycle_reload_and_manifest(services):
     run_session(driver, make_turn())
 
 
+@pytest.mark.parametrize(("completion", "output", "estimated"), [(91, 91, False), (0, 2, True)])
+def test_fox_uses_measured_prompt_and_only_estimates_missing_output(services, completion, output, estimated):
+    driver, pool, *_ = services
+    turn = make_turn("measured", infer=lambda: {"prompt_tokens": 1234, "completion_tokens": completion})
+    run_session(driver, turn)
+    context = pool[PREFIX + "context"]("measured")
+    assert context["last_request_tokens"] == context["measured_input_tokens"] == 1234
+    assert context["output_tokens"] == output
+    assert context.get("output_is_estimate", False) is estimated
+
+
 def test_scoped_events_are_consumable_without_grant_or_content(services):
     driver, pool, *_ = services
     sid, task, agent = "private-session", "secret-task", "secret-role"

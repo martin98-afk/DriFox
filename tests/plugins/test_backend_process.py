@@ -340,6 +340,11 @@ def test_context_usage_id_read_preserves_authority_and_fallback(monkeypatch):
     client = SimpleNamespace(backend=backend)
     assert clients.Client.state(client, "context_usage_by_id", sid, {}) == (True, {"used_tokens": 23})
     assert results == [authority]
+    authority.record_prompt_usage(1234, True)
+    monkeypatch.setitem(clients._READS, "get_context_usage_snapshot", lambda *args, **kwargs: kwargs)
+    assert clients.Client.state(client, "context_usage_by_id", sid, {}, api_prompt_tokens=23, from_api=False) == (
+        True, dict(api_prompt_tokens=1234, api_message_count=1, from_api=True)
+    )
     assert clients.Client.state(client, "context_usage_by_id", "missing", {}) == (False, None)
 
     views = connection.SessionViews()

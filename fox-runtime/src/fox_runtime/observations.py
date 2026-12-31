@@ -75,8 +75,11 @@ class _Run:
                 ttft = usage.get("ttft_ms", 0)
                 if ttft > 0:
                     self.context.setdefault("ttft_ms", ttft)
+                prompt = usage.get("prompt_tokens")
+                if type(prompt) is int and prompt > 0:
+                    self.context["last_request_tokens"] = self.context["measured_input_tokens"] = prompt
                 output = usage.get("completion_tokens")
-                if not output and usage.get("estimated_output", 0) > 0:
+                if (type(output) is not int or output <= 0) and usage.get("estimated_output", 0) > 0:
                     output = usage["estimated_output"]
                     self.context["output_is_estimate"] = True
                 if isinstance(output, int) and output > 0:

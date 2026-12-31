@@ -170,7 +170,7 @@ def test_ring_prompt_boundary_excludes_already_counted_tool_iterations(budget_fr
     for size in (20, 200):
         preview.return_value = session.messages, {"role": "assistant", "content": "流式输出" * size}
         live = engine.get_context_usage_snapshot(session, config, 6000, 1, True)
-        assert live["used_tokens"] == live["input_tokens"] == 6000
+        assert live["used_tokens"] == 6000
         assert live["projected_tokens"] > projected
         projected = live["projected_tokens"]
 
