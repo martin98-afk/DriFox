@@ -7,6 +7,11 @@
 - PluginHostService._infer_plugin_changed_action 推断
 """
 
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
 from plugins.hook_dispatch.core.hooks.hook_manager import HookManager, HookMatchRule
 
 
@@ -96,8 +101,6 @@ class TestTriggerPluginChangedHook:
 
     def test_reload_broadcasts_through_service_before_ui(self, monkeypatch):
         """真实调用插件服务，确保热更同步广播、只计算一次差异，并隔离已关闭的窗口。"""
-        from types import SimpleNamespace
-
         from plugins.session_backend.core.conversation.backend import ChatBackend
         from plugins.hook_dispatch.core.hooks import hook_manager as hm
         from plugins.extension_host.host import PluginHostService
@@ -170,19 +173,78 @@ class TestInferAction:
         assert svc._infer_plugin_changed_action("gone") == "uninstalled"
 
 
-def test_builtin_hooks_do_not_push_changed_tool_schemas():
-    import json
-    from pathlib import Path
+@pytest.fixture
+def builtin_hooks(monkeypatch):
+    """隔离共享表，从实际配置加载内置 Hook。"""
+    for attr in (
+        "_shared_hooks",
+        "_shared_skill_to_hooks",
+        "_shared_hook_states",
+        "_shared_config_watchers",
+        "_shared_restore_snapshots",
+        "_shared_hook_overrides",
+    ):
+        monkeypatch.setattr(HookManager, attr, {})
+    manager = HookManager(thread_pool=object())
+    root = Path(__file__).resolve().parents[2] / "plugins" / "system-hooks"
+    manager.load_hooks_from_directory_flat(root / "hooks", "system-hooks", is_system_plugin=True)
+    return manager
 
-    path = Path(__file__).resolve().parents[2] / "plugins/system-hooks/hooks/hooks.json"
-    hooks = json.loads(path.read_text(encoding="utf-8"))["hooks"]
-    assert "builtin_format_tool_changes" not in str(hooks)
-    assert "format_tool_changes" not in str(hooks)
+
+def test_builtin_ignores_non_tool_changes(builtin_hooks):
+    calls = []
+    builtin_hooks.set_on_finished_callback(lambda *args: calls.append(args))
+    for context in (
+        dict(action="updated", plugin_name="orbit-pinball", components={"ui": True}),
+        dict(action="enabled", plugin_name="example"),
+        dict(action="mcp_added", sub_actions=["mcp_added"], diff={"mcp_added": ["example"]}),
+    ):
+        builtin_hooks.trigger_event("PluginChanged", context, trigger_async=False)
+    assert not calls
+
+
+def test_builtin_tool_changes_reach_session_without_parameters(monkeypatch, builtin_hooks):
+    """从宿主的重载出口经真实回调入队，工具参数留给 tool_search。"""
+    from unittest.mock import Mock
+
+    from plugins.extension_host.host import PluginHostService
+    from plugins.hook_dispatch import dependencies
+    from plugins.hook_dispatch.core.hooks import hook_manager as hm
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+
+    class CallbackReady(Exception):
+        pass
+
+    # 已安装完成回调即可，无需启动会话后台任务。
+    monkeypatch.setattr(HookManager, "set_on_status_callback", Mock(side_effect=CallbackReady))
+    monkeypatch.setattr(ChatBackend, "_active_instances", set())
+    entries = [SimpleNamespace(name=name, schema={}) for name in ("old", "changed")]
+    monkeypatch.setattr(dependencies, "tools_registry", lambda: SimpleNamespace(list=entries.copy))
+    monkeypatch.setattr(dependencies, "extensions_manager", lambda: SimpleNamespace(get_mcp_servers=list))
+    monkeypatch.setattr(hm, "_plugin_snapshot_tools", None)
+    monkeypatch.setattr(hm, "_plugin_snapshot_mcp", None)
+    backend = ChatBackend(window_id="plugin-change-test")
+    try:
+        with pytest.raises(CallbackReady):
+            backend.initialize(lambda: {})
+        entries[0] = SimpleNamespace(name="new", schema={"description": "不要注入工具描述"})
+        entries[1].schema = {"input_schema": {"properties": {"private_arg": {"type": "string"}}}}
+        service = PluginHostService.__new__(PluginHostService)
+        service._trigger_plugin_changed_hook({"tools": True}, "example", "updated")
+        msg = backend._hook_message_queue.get_nowait()
+        assert backend._hook_message_queue.empty()
+        assert msg["_hook_event"] == "PluginChanged"
+        assert msg["_plugin_diff"]["tools_updated"] == ["changed"]
+        text = msg["content"]
+        assert "example" in text and "新增工具：new" in text and "变更工具：changed" in text
+        assert "移除工具：old" in text and "请勿再调用" in text
+        assert "tool_search" in text
+        assert all(token not in text for token in ("schema", "parameters", "private_arg", "不要注入工具描述"))
+    finally:
+        backend.cleanup()
 
 
 def test_snapshot_detects_nested_edits_and_mcp_changes(monkeypatch):
-    from types import SimpleNamespace
-
     from plugins.hook_dispatch import dependencies
     from plugins.hook_dispatch.core.hooks import hook_manager as hm
 

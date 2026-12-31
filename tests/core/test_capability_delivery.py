@@ -165,14 +165,27 @@ def test_handoff_is_not_preselected_for_direct_edit(lab, run, handoff):
     assert result.answer == draft and lab.calls == ["edit"]
 
 
-def test_partial_failure_keeps_successful_work_and_reports_the_gap(lab, run):
+def test_partial_failure_preserves_model_text(lab, run):
     lab.add("edit", "编辑文件")
     lab.add("bash", "运行命令")
     lab.failed.add("bash")
     summary = "已更新配置文件，最大并发数改为 5。"
     result = run([("edit", {}), ("bash", {}), summary], "修改配置并运行测试")
-    assert result.answer.startswith(summary) and "失败" in result.answer
+    assert result.answer == summary
     assert lab.calls == ["edit", "bash"] and len(result.requests) == 3
+
+
+def test_failed_followup_memory_write_preserves_reply_and_tool_history(lab, run):
+    lab.add("edit", "编辑文件")
+    lab.add("bash", "运行命令")
+    lab.add("memory_write", "写入助手记忆")
+    lab.failed.add("memory_write")
+    draft = "已修复发射道回流。6 项物理回归测试通过。"
+    log = ("tool_execute", {"tool_name": "memory_write"})
+    result = run([("edit", {}), ("bash", {}), log, draft], "修改发射道并运行测试")
+    assert result.answer == draft
+    assert lab.calls == ["edit", "bash", "memory_write"]
+    assert any(m.get("name") == "memory_write" and m.get("success") is False for m in result.history)
 
 
 def test_later_read_does_not_clear_a_denial_or_expose_private_feedback():
@@ -181,6 +194,8 @@ def test_later_read_does_not_clear_a_denial_or_expose_private_feedback():
     review.observe([dict(name="edit", tool_call_id="1", success=False, content=denied)])
     review.observe([dict(name="read", tool_call_id="2", success=True)])
     assert review.needs_proof()
+    draft = "已读取配置，写操作未获授权。"
+    assert review.check(draft) == draft
     answer = review.check("已经完成")
     assert "拒绝" in answer and "private" not in answer
 

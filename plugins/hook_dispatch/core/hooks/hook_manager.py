@@ -145,27 +145,21 @@ def _sub_actions_from_diff(diff: Optional[dict]) -> list:
 
 
 def merge_plugin_diffs_net_zero(diffs: List[Optional[dict]]) -> bool:
-    """判断一批 PluginChanged diff 依次应用后是否净零（开关抵消）
-
-    用户连续开关插件（中间 AI 未消费消息）时，各条 hook 消息的 diff
-    相互抵消（+a 后 -a = 净零），整批无需注入。updated 意味着工具在
-    场且签名变化，本身是净变化。tools 与 mcp 用前缀隔离命名空间。
-    """
-    state: Dict[str, bool] = {}  # 条目 -> 最终是否在场
-    for d in diffs:
-        if not d:
+    """仅当本批新增的工具和 MCP 全部撤回，且未改动既有项时才静默。"""
+    added_tools: set[str] = set()
+    added_servers: set[str] = set()
+    for diff in diffs:
+        if not diff:
             continue
-        for t in d.get("tools_added") or ():
-            state[t] = True
-        for t in d.get("tools_removed") or ():
-            state[t] = False
-        for t in d.get("tools_updated") or ():
-            state.setdefault(t, True)
-        for s in d.get("mcp_added") or ():
-            state["\x00mcp:" + s] = True
-        for s in d.get("mcp_removed") or ():
-            state["\x00mcp:" + s] = False
-    return not any(state.values())
+        for added, prefix in ((added_tools, "tools"), (added_servers, "mcp")):
+            added.update(diff.get(f"{prefix}_added") or ())
+            for name in diff.get(f"{prefix}_removed") or ():
+                if name not in added:
+                    return False
+                added.remove(name)
+        if any(name not in added_tools for name in diff.get("tools_updated") or ()):
+            return False
+    return not added_tools and not added_servers
 
 
 def filter_net_zero_plugin_messages(msgs: List[Dict]) -> List[Dict]:
@@ -1352,6 +1346,9 @@ class HookManager:
     def set_on_finished_callback(self, callback: Callable[[str, str, bool, str, Optional[dict]], None]):
         """设置 Hook 执行完成回调 (event_name, output, success, status_message, diff=None)"""
         self._on_finished_callback = callback
+        # 首个会话开始接收变更时记录基线，避免首次热更新被当作初始快照吞掉。
+        if callback is not None and "PluginChanged" in self._hooks and _plugin_snapshot_tools is None:
+            _compute_plugin_snapshot_diff()
 
     def set_on_status_callback(self, callback: Optional[Callable[[str, str, bool], None]]):
         """设置执行状态回调 (event_name, status_message, is_start)"""

@@ -82,9 +82,11 @@ class TestMergePluginDiffsNetZero:
     def test_updated_alone_not_zero(self):
         assert merge_plugin_diffs_net_zero([_d(update=["a"])]) is False
 
-    def test_updated_then_removed_cancels(self):
-        """改了描述又卸载：工具没了，净零"""
-        assert merge_plugin_diffs_net_zero([_d(update=["a"]), _d(remove=["a"])]) is True
+    def test_removal_of_existing_tool_is_not_zero(self):
+        """原先就在的工具被卸载，模型需要收到移除通知。"""
+        assert merge_plugin_diffs_net_zero([_d(remove=["a"])]) is False
+        assert merge_plugin_diffs_net_zero([_d(update=["a"]), _d(remove=["a"])]) is False
+        assert merge_plugin_diffs_net_zero([_d(add=["a"]), _d(update=["a"]), _d(remove=["a"])]) is True
 
     def test_mcp_cancels(self):
         assert merge_plugin_diffs_net_zero([_d(mcp_add=["s1"]), _d(mcp_remove=["s1"])]) is True

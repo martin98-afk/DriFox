@@ -240,17 +240,17 @@ class DeliveryReview:
                 return "工具已经返回结果，但回复未通过所要求的原值核验，无法确认交付。"
         elif self.field and self.attempted and self.successful and not unavailable:
             return "本轮未能从工具返回中核实指定字段，无法确认其原值。"
-        claim = bool(_CLAIM.search(text))
         if self.successful:
-            # 部分失败保留已完成的内容，不重新派发工具。
-            if (claim or acknowledgement or self.strong) and not unavailable:
-                if self.denied or self.failed:
-                    reason = "本轮有操作被拒绝" if self.denied else "最近一批工具调用中有失败项"
-                    warning = f"{reason}，无法确认全部步骤都已完成。"
-                    return warning if acknowledgement or self.raw else f"{answer.rstrip()}\n\n> {warning}"
-                if self.require_data and acknowledgement and self.value is None:
+            # 失败明细保留在工具记录中。仅核对裸确认，不给模型正文追加通用警告。
+            if acknowledgement:
+                if self.denied:
+                    return "工具调用被拒绝，无法确认任务完成。"
+                if self.failed:
+                    return _UNVERIFIED
+                if self.require_data and self.value is None:
                     return "工具已经执行，但答复中没有给出请求的结果，无法确认具体内容。"
             return answer
+        claim = bool(_CLAIM.search(text))
         # 没有业务回执时，目录查询本身也可能就是目标。保留说明性回答，
         # 只拦截明确的成功声明、裸确认以及缺少来源的指定原值或实时数值。
         missing_value = self.raw or self.field or (self.strong and re.fullmatch(r"[+-]?\d+(?:\.\d+)?%?", text))
