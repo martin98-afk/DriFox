@@ -408,12 +408,14 @@ class TestTeamRestoreLogic:
         tm.set_template.assert_not_called()
         assert created[0]["project"] == "proj-x", "project 应透传旧会话记录"
 
-    def test_save_current_session_passes_team_kwargs(self):
+    @pytest.mark.parametrize("connected", [False, True])
+    def test_save_current_session_passes_team_kwargs(self, connected, local_session_client):
         """逐轮保存使用会话自身的团队元数据，普通会话不写入团队字段。"""
         _ensure_qapp()
-        from types import SimpleNamespace
+        from copy import deepcopy
         from unittest.mock import MagicMock
 
+        from plugins.session_backend.core.conversation.chat_session import ChatSession
         from plugins.tool_backend.team.team_manager import set_session_team_meta
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
@@ -422,22 +424,36 @@ class TestTeamRestoreLogic:
         win._current_project = "默认项目"
         win._get_current_worktree_path.return_value = ""
         win._get_team_members_snapshot_json.return_value = "[]"
-        for name in ("_write_session_history", "_team_kwargs_for_session", "_session_has_history_to_save"):
+        client, backend = local_session_client
+        win.backend = client if connected else None
+        backend._history_manager = win.history_manager
+        backend._session_manager = MagicMock()
+        for name in (
+            "_write_session_history",
+            "_persist_authority",
+            "_team_kwargs_for_session",
+            "_session_has_history_to_save",
+        ):
             setattr(win, name, getattr(OpenAIChatToolWindow, name).__get__(win))
         win._api_usage_kwargs = OpenAIChatToolWindow._api_usage_kwargs
         win._persistable_session_metadata = OpenAIChatToolWindow._persistable_session_metadata
         for sid in ("team", "plain"):
-            session = SimpleNamespace(
-                session_id=sid, is_temp=False, metadata={}, messages=[{"role": "user", "content": "hi"}]
-            )
+            session = ChatSession(messages=[{"role": "user", "content": "hi"}])
+            session.session_id = sid
             if sid == "team":
                 set_session_team_meta(session, run_id="run-rid", name="dev-team", agent="build")
+            source = ChatSession(messages=[{"role": "user", "content": "后端原文"}])
+            source.session_id = sid
+            source.metadata.update(deepcopy(session.metadata))
+            backend._session_manager.get_current_session.return_value = source
+            backend._session_manager.get_all_sessions.return_value = [source]
             win._current_session_id = sid
             win._session_dirty = True
             win.session_manager.get_current_session.return_value = session
             OpenAIChatToolWindow._save_current_session_to_history(win)
             args, kwargs = win.history_manager.update_session_by_id.call_args
             assert args[0] == sid
+            assert args[1] == (source.messages if connected else session.messages)
             assert not win._session_dirty
             if sid == "team":
                 assert kwargs["team_run_id"] == "run-rid"

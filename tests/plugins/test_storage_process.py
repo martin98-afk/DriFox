@@ -288,6 +288,27 @@ def _run_desktop(home, mode):
     return json.loads(proc.stdout.splitlines()[-1])
 
 
+def test_storage_port_tracks_reloadable_operation_sets(monkeypatch):
+    import ast
+
+    from drifox_zero.loaders.live_source import _declaration
+    from plugins.session_storage import connection
+
+    # 热加载只接受静态白名单。已有端口也必须能看到新声明和撤销。
+    tree = ast.parse(Path(connection.__file__).read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if name in {"_ENGINE", "_HISTORY_READS", "_HISTORY_COMMANDS", "_WORKDIRS", "_PLUGIN"}:
+                assert _declaration(connection, node.value, name) == getattr(connection, name)
+    port = connection.engine
+    assert callable(port.schedule_subagent_cleanup)
+    monkeypatch.setattr(connection, "_ENGINE", frozenset({"probe"}))
+    assert callable(port.probe)
+    with pytest.raises(AttributeError):
+        port.schedule_subagent_cleanup
+
+
 def test_early_shutdown_never_transfers_database_ownership(tmp_path):
     assert _run_desktop(tmp_path, "launch") == []
 

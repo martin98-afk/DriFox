@@ -90,6 +90,23 @@ def _worker():
         settings.tool_off_behavior.value = "ask"
         settings.save()
         app_state.set("worker", 2)
+
+        # 只从执行端看到的桌面清单中撤回一项，验证现有连接立即收窄授权。
+        from unittest.mock import patch
+
+        from drifox_zero import distribution
+        from drifox_zero.capabilities.registry import CapabilityRegistry
+
+        read = distribution.read_system
+
+        def narrowed(directory):
+            manifest = read(directory)
+            if directory.name == "qt_frontend":
+                manifest["capabilities"].remove("service.tool_service:report_member_activity")
+            return manifest
+
+        with patch.object(distribution, "read_system", narrowed):
+            CapabilityRegistry.get_instance().invalidate_declared("qt_frontend")
         return dict(
             theme=app_state.get("theme_mode_pref"),
             compact=settings.ui_compact_tool_area.value,
@@ -174,6 +191,9 @@ def _desktop():
         pending = queue.peek("A")
         compact = json.loads(settings.file.read_bytes())["UI"]["CompactToolArea"]
         second = step(2)
+        with pytest.raises(PermissionError):
+            report_member_activity(session.session_id, "idle")
+        assert not teams().get_running_tasks(session.session_id)
         dispatch.wait_for(lambda: len(events) >= 3 and bool(queue.peek("A")), 1000)
         delivered = []
         queue.drain("A", {"handoff": delivered.append})

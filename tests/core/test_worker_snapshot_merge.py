@@ -32,6 +32,14 @@ def test_user_display_identity_does_not_duplicate_a_legacy_turn():
     assert "_identity" not in plain
 
 
+def test_confirmed_interjection_keeps_local_identity_without_pending_state():
+    confirmed = {"role": "user", "_turn_id": "step-2", "content": "继续"}
+    pending = dict(confirmed, _identity={"name": "乙"}, _interject_pending=True)
+    result = merge.merge_worker_messages([confirmed], [pending])
+    assert result == [dict(confirmed, _identity={"name": "乙"})]
+    assert "_identity" not in confirmed
+
+
 def test_non_json_metadata_still_matches_by_repr():
     legacy = {"role": "user", "content": "导入", "params": {"raw": b"data"}}
     assert isinstance(merge.worker_message_fingerprint(legacy), str)

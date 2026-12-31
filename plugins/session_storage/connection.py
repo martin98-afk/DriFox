@@ -14,36 +14,95 @@ from .dependencies import gateway
 
 # 白名单同时限定客户端可见操作和服务端可分派操作。禁止按任意字符串取属性。
 _HISTORY_READS = frozenset(
-    """
-    get_history_list get_recent_lightweight get_projects get_project_list get_pin_state
-    get_archived_sessions get_archived_session_count get_team_sessions_by_run_id get_team_first_question
-    peek_session_record peek_session_messages get_session_header get_session_by_session_id prepare_session_open
-    get_session_messages get_sessions_messages_bulk get_session_message_window search_session_content
-    find_index_by_session_id get_current_title get_total_storage_size is_archiving build_export_record
-""".split()
+    {
+        "get_history_list",
+        "get_recent_lightweight",
+        "get_projects",
+        "get_project_list",
+        "get_pin_state",
+        "get_archived_sessions",
+        "get_archived_session_count",
+        "get_team_sessions_by_run_id",
+        "get_team_first_question",
+        "peek_session_record",
+        "peek_session_messages",
+        "get_session_header",
+        "get_session_by_session_id",
+        "prepare_session_open",
+        "get_session_messages",
+        "get_sessions_messages_bulk",
+        "get_session_message_window",
+        "search_session_content",
+        "find_index_by_session_id",
+        "get_current_title",
+        "get_total_storage_size",
+        "is_archiving",
+        "build_export_record",
+    }
 )
 _HISTORY_COMMANDS = frozenset(
-    """
-    save_session update_session_by_id save_cleared_session append_stream_part rename_session
-    set_session_pinned move_to_project_by_id
-    delete_history_by_id rename_project delete_project remove_project archive_session_ids_async
-    archive_project_async archive_sessions_by_run_id_async auto_archive_scan scan_archives_async
-    export_project_archive import_project_archive import_from_json release_messages_except
-    flush flush_async flush_pending_async
-""".split()
+    {
+        "save_session",
+        "update_session_by_id",
+        "save_cleared_session",
+        "append_stream_part",
+        "rename_session",
+        "set_session_pinned",
+        "move_to_project_by_id",
+        "delete_history_by_id",
+        "rename_project",
+        "delete_project",
+        "remove_project",
+        "archive_session_ids_async",
+        "archive_project_async",
+        "archive_sessions_by_run_id_async",
+        "auto_archive_scan",
+        "scan_archives_async",
+        "export_project_archive",
+        "import_project_archive",
+        "import_from_json",
+        "release_messages_except",
+        "flush",
+        "flush_async",
+        "flush_pending_async",
+    }
 )
 _ENGINE = frozenset(
-    """
-    get get_by_ids get_all get_by_project get_projects get_session_counts get_session_count
-    get_session get_sessions get_sessions_lightweight get_session_header get_full_session
-    get_full_messages get_usage_messages get_message_window load_msg_extras search_session_content
-    get_input_history add_input_history record_file_operation get_file_operations_by_call_id
-    get_file_operations_for_calls remove_file_backups get_all_file_operations
-    clear_session_file_operations remove_file_operation schedule_subagent_cleanup
-""".split()
+    {
+        "get",
+        "get_by_ids",
+        "get_all",
+        "get_by_project",
+        "get_projects",
+        "get_session_counts",
+        "get_session_count",
+        "get_session",
+        "get_sessions",
+        "get_sessions_lightweight",
+        "get_session_header",
+        "get_full_session",
+        "get_full_messages",
+        "get_usage_messages",
+        "get_message_window",
+        "load_msg_extras",
+        "search_session_content",
+        "get_input_history",
+        "add_input_history",
+        "record_file_operation",
+        "get_file_operations_by_call_id",
+        "get_file_operations_for_calls",
+        "remove_file_backups",
+        "get_all_file_operations",
+        "clear_session_file_operations",
+        "remove_file_operation",
+        "schedule_subagent_cleanup",
+    }
 )
-_WORKDIRS = frozenset("get get_workspaces set set_workspaces clear delete_by_project list_all is_workdir".split())
-_PLUGIN = frozenset("execute execute_immediate execute_batch_immediate ensure_schema".split())
+_WORKDIRS = frozenset(
+    {"get", "get_workspaces", "set", "set_workspaces", "clear", "delete_by_project", "list_all", "is_workdir"}
+)
+_PLUGIN = frozenset({"execute", "execute_immediate", "execute_batch_immediate", "ensure_schema"})
+
 _remote = False
 _lock = RLock()
 _view = None
@@ -66,6 +125,17 @@ def _request(group, name, *args, **kwargs):
     return gateway(group, getpid() if remote() else None, name, args, kwargs)
 
 
+def _allowed(group, name):
+    # 端口可能比操作清单存活更久，按当前版本检查，后端分派时再复核一次。
+    if group == "history":
+        return name in _HISTORY_READS or name in _HISTORY_COMMANDS
+    if group == "store":
+        return name in _ENGINE
+    if group == "workdirs":
+        return name in _WORKDIRS
+    return group == "plugin" and name in _PLUGIN
+
+
 def serve(group: str, origin=None, name: str = "", args: tuple = (), kwargs: dict | None = None):
     if group == "owner":
         return getpid()
@@ -78,14 +148,15 @@ def serve(group: str, origin=None, name: str = "", args: tuple = (), kwargs: dic
         history = operation("storage.history")()
         if name == "watch":
             return history.watch_changes(*args)
+        if not _allowed(group, name):
+            raise ValueError("未知会话存储操作")
         if name in {"archive_project_async", "delete_project", "remove_project"}:
             limit = 2 if name == "archive_project_async" else 1
             if len(args) > limit or "cleanup_project" in kwargs:
                 raise PermissionError("项目清理只能由后端存储服务执行")
         if origin is not None and name in ("update_session_by_id", "save_session"):
             return history.save_from_frontend(name, args, kwargs)
-        if name in _HISTORY_READS or name in _HISTORY_COMMANDS:
-            return getattr(history, name)(*args, **kwargs)
+        return getattr(history, name)(*args, **kwargs)
     if group == "store":
         if name == "flush_for_exit":
             return operation("storage.session_records")("SessionStore").mark_clean_shutdown()
@@ -101,19 +172,19 @@ def serve(group: str, origin=None, name: str = "", args: tuple = (), kwargs: dic
             )
         if name == "legacy_tasks":
             return operation("storage.store")().legacy_tasks()
-        if name in _ENGINE:
+        if _allowed(group, name):
             storage = get_session_storage()
             if name == "schedule_subagent_cleanup" and not callable(getattr(storage, name, None)):
                 # 老存储插件只有同步清理接口，仍在存储所属进程内调用。
                 storage.clear_old_subagent_tasks(*args, **kwargs)
                 return None
             return getattr(storage, name)(*args, **kwargs)
-    if group == "workdirs" and name in _WORKDIRS:
+    if group == "workdirs" and _allowed(group, name):
         workdirs = getattr(get_session_storage(), "project_workdir", None)
         if workdirs is None:
             raise RuntimeError("当前存储引擎不支持项目工作目录")
         return getattr(workdirs, name)(*args, **kwargs)
-    if group == "plugin" and name in _PLUGIN:
+    if group == "plugin" and _allowed(group, name):
         from .capabilities.db_guard import PluginDBProxy
 
         operation("storage.store")()
@@ -123,18 +194,17 @@ def serve(group: str, origin=None, name: str = "", args: tuple = (), kwargs: dic
 
 
 class _Port:
-    def __init__(self, group, allowed):
+    def __init__(self, group):
         self.group = group
-        self.allowed = allowed
 
     def __getattr__(self, name: str) -> Callable:
-        if name not in self.allowed:
+        if not _allowed(self.group, name):
             raise AttributeError(name)
         return partial(_request, self.group, name)
 
 
 class _EngineView(_Port):
-    project_workdir = _Port("workdirs", _WORKDIRS)
+    project_workdir = _Port("workdirs")
 
     @property
     def history(self):
@@ -145,13 +215,13 @@ class _EngineView(_Port):
         return _request("store", "ready")
 
 
-engine = _EngineView("store", _ENGINE)
+engine = _EngineView("store")
 
 
 class _HistoryView(_Port):
     # 单一进程连接只订阅一次。Qt 窗口通过弱订阅收到变化提示，最新内容始终向后端查询。
     def __init__(self):
-        super().__init__("history", _HISTORY_READS | _HISTORY_COMMANDS)
+        super().__init__("history")
         self.revision = -1
         self.listeners = []
         version, self.writes_message_log = _request("history", "watch", notification(self._changed))

@@ -177,8 +177,11 @@ def merge_worker_messages(
                     merged[index] = {**merged[index], "_subagent_mail": {**mail, "pending": False}}
                 elif mail.get("answered") and not received.get("answered"):
                     merged[index] = {**merged[index], "_subagent_mail": {**received, "answered": True}}
-            # worker 已消费的预写入插话会以同一 _turn_id 回传。以 worker
-            # 版本替换 pending 标记，避免重复且清除临时状态。
+            # 插话确认以 worker 正文为准，只补回窗口记录的发送者，不能带回 pending 标记。
+            if key[0] == "turn" and key in incoming_keys and (identity := message.get("_identity")):
+                index = incoming_keys[key]
+                if not merged[index].get("_identity"):
+                    merged[index] = {**merged[index], "_identity": identity}
             continue
 
         role = message.get("role")
