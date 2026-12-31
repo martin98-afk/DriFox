@@ -1,6 +1,6 @@
-## [v0.8.4] - 2026-12-31 (重新发布 #4)
+## [v0.8.4] - 2026-12-31 (重新发布 #5)
 
-自上一版本（v0.8.3）以来的变更 | 提交数：33 · 文件变更：945 · +98891/-121721 | 贡献者：ding ma, drifox-bot, martin98-afk
+自上一版本（v0.8.3）以来的变更 | 提交数：36 · 文件变更：987 · +105228/-122233 | 贡献者：ding ma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 - **移动端远程文件传输与分享**：移动远程插件新增文件传输能力，增强文件分享功能与界面（`8c8b3ebce` · `046b7f8a5`）。
@@ -45,6 +45,17 @@
 
 ### 🔄 其他变更 (Other Changes) · 重新发布 #4
 - **工作台文档与页签管理** (`af4c3a3bf`): 补充 `docs/plugins/ui-workspace.md`，调整 `tab_manager_window` 行为与测试。
+
+### ✨ 新功能 (New Features) · 重新发布 #5
+- **系统机器人面板重构** (`2dbebe5c1`): 新增活动、头像动效、语音播报、陪伴与定时聊天等前端模块（`system-bot/ui/{activity,avatar,speech,companion,chat_schedule}.py` 与对应 `web/*.js`），重写面板控制器与 WebView 交互。
+- **会话后端与历史存储** (`2dbebe5c1`): 重构 `session_backend` 会话后端、`history_manager` 与 `session_store/session_repository` 的会话消息读写与去重，调整附件输入与回复流程、`desktop.py` 启动预热（新增 `utils/preheat.py`）。
+- **存储与生命周期契约** (`2dbebe5c1`): 更新 `drifox_zero` 异步生命周期与 `system-storages` 的 SQLite 存储实现，补充统一会话与插件重载文档。
+
+### 🔄 其他变更 (Other Changes) · 重新发布 #5
+- **测试覆盖** (`2dbebe5c1`): 新增会话消息快照、事件投递、消息释放、机器人活动面板、启动生命周期、打包重载与桥接校验等回归测试，同步调整 widget / 插件测试夹具。
+
+### 🔧 其他 (Chores & Build) · 重新发布 #5
+- **插件市场索引** (`6243e0300`): 由 CI 自动重新生成 `marketplace.json`。
 
 ## [v0.8.3] - 2026-12-31
 
