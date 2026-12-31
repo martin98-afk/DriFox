@@ -137,13 +137,24 @@ def copy_to_clipboard(text):
 
 
 def open_browser(url):
-    """打开系统浏览器；失败不抛（用户可手动复制 URL）。"""
+    """打开授权页：优先走宿主浏览器打开能力，不可用时回退系统浏览器。
+
+    失败不抛（用户可手动复制 URL）。
+    """
+    try:
+        from drifox_zero.sdk import caps_for
+
+        handler = caps_for("browser.open", plugin="system-providers", surface="ui")
+        if handler is not None and handler(url):
+            return True
+    except Exception:
+        pass
     try:
         import webbrowser
 
-        webbrowser.open(url)
+        return bool(webbrowser.open(url))
     except Exception:
-        pass
+        return False
 
 
 def jwt_payload(token):

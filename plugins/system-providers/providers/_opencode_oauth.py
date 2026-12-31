@@ -292,12 +292,10 @@ def login(cancel_event=None, timeout_sec: float = 280.0) -> dict:
     login_hook 在编辑卡后台线程调用，返回 dict 供 opencode.py 回填 api_key。
     cancel_event 置位时立即抛 LoginCancelled（用户偏好：卡住能退出）。
     """
-    import webbrowser
-
     start = start_device_flow()
     url = verification_url(start)
     user_code = str(start.get("user_code") or "")
-    webbrowser.open(url)
+    _open_browser(url)
     _copy_to_clipboard(user_code)
 
     interval = float(start.get("interval") or 5)

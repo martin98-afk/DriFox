@@ -1,4 +1,5 @@
 {
+  "icon": {"light": "icon.svg", "dark": "icon_dark.svg"},
   "name": "runtime-insights",
   "display_name": {"zh": "运行时轮次统计"},
   "description": "在助手消息页脚显示模型、耗时、生成速度与本轮费用，悬停查看本轮输出 Token、会话总额、上下文占用、工具与审批记录。",
