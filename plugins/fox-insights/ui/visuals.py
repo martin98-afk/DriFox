@@ -67,6 +67,13 @@ def paint_elapsed(p, label, data, dark):
     _text(p, 18, y, label.text(), muted)
 
 
+def format_percentage(ratio, streaming, stats):
+    prefix = "≈" if stats["projected"] else ""
+    if streaming and stats["output"] != "—":
+        return f"{prefix}{ratio:.1%}"
+    return f"{prefix}{ratio:.0%}"
+
+
 def paint_metrics(p, label, data, dark):
     _, ink, muted, _, accent = _palette(dark)
     p.setRenderHint(QPainter.Antialiasing)
@@ -139,6 +146,8 @@ class Details(QFrame):
         self.card_id = id(ctx["card"])
         self.streaming = ctx["streaming"]
         self.revision = 0
+        self.loading = False
+        self.next_read = 0.0
         self.record = None
         self.status = "读取中"
         self.refresh(ctx, stats)
@@ -153,6 +162,9 @@ class Details(QFrame):
     def render(self, result):
         revision, data = result
         if revision != self.revision:
+            return
+        self.loading = False
+        if not data and self.streaming and self.record:
             return
         self.record = data
         statuses = {"running": "运行中", "completed": "已完成", "failed": "失败", "cancelled": "已取消"}
@@ -238,7 +250,8 @@ class Details(QFrame):
         caption = "当前上下文" if self.streaming else "末次请求上下文"
         width = _text(p, 22, 157, caption, ink, 12, True)
         if ratio is not None:
-            _text(p, 30 + width, 157, f"{estimate}{ratio:.0%}", accent, 12, True, width=48)
+            percent = format_percentage(ratio, self.streaming, s)
+            _text(p, 30 + width, 157, percent, accent, 12, True, width=48)
         value = f"{estimate}{count:,}" if count else "—"
         _text(p, 342, 157, value + (f"  /  {limit:,}" if limit else " tokens"), sub, 13, right=True, width=188)
         if ratio is not None:

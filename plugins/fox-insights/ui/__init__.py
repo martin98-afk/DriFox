@@ -1,11 +1,14 @@
 """消息统计只消费卡片快照。展开后才按会话和轮次异步查询 Fox。"""
 
 from collections import deque
+from dataclasses import dataclass
 from threading import Thread
+from time import monotonic
 from weakref import WeakKeyDictionary, WeakSet
 
 from PyQt5 import sip
-from .visuals import Details, paint_elapsed, paint_metrics, paint_model
+
+from .visuals import Details, format_percentage, paint_elapsed, paint_metrics, paint_model
 
 
 def _compact(value):
@@ -37,6 +40,16 @@ def elapsed_info(ctx):
     return {"text": text, "tooltip": f"回复耗时 {elapsed:.2f} 秒"}
 
 
+@dataclass(slots=True)
+class _Sample:
+    length: int = 0
+    byte_count: int = 0
+    seconds: float = 0
+    output: int = 0
+    context: int | None = None
+    snapshot_bytes: int = 0
+
+
 class Insights:
     def __init__(self, pool):
         self.pool = pool
@@ -49,41 +62,50 @@ class Insights:
         seconds = (usage.get("generation_ms") or 0) / 1000
         output = usage.get("output")
         estimate = not output
-        if ctx.get("streaming"):
+        context = usage.get("input") or usage.get("estimated_input")
+        live = ctx.get("streaming")
+        if live:
             text = ctx.get("live_text") or ""
             delta = ctx.get("live_text_delta")
             card = ctx["card"]
-            size, count, previous, baseline = self.samples.get(card, (0, 0, 0, 0))
-            if len(text) < size:
+            sample = self.samples.get(card)
+            if sample is None or len(text) < sample.length:
                 self.rates.pop(card, None)
-                previous = baseline = 0
-            if delta is not None and size + len(delta) == len(text):
-                count += len(delta.encode("utf-8", "replace"))
-            else:
-                count = len(text.encode("utf-8", "replace"))
-            output, estimate = (count + 3) // 4, True
+                sample = self.samples[card] = _Sample()
+            # 会话快照可能已包含前一段正文。换基准后只估算新到达的部分。
+            current = usage.get("total") or context
+            if current and current != sample.context:
+                sample.context = current
+                sample.snapshot_bytes = sample.byte_count
+            if delta is not None and sample.length + len(delta) == len(text):
+                sample.byte_count += len(delta.encode("utf-8", "replace"))
+            elif sample.length != len(text):
+                sample.byte_count = len(text.encode("utf-8", "replace"))
+            sample.length = len(text)
+            output, estimate = (sample.byte_count + 3) // 4, True
+            if sample.context:
+                new_bytes = max(0, sample.byte_count - sample.snapshot_bytes)
+                context = sample.context + (new_bytes + 3) // 4
             seconds = ctx.get("live_gen_s") or 0
             # 采样窗口使用出字秒数。首个片段没有时间跨度，不计入瞬时速率。
-            if seconds - previous >= 0.1 and output > baseline:
+            if seconds - sample.seconds >= 0.1 and output > sample.output:
                 rates = self.rates.setdefault(card, deque(maxlen=80))
-                rates.append((seconds, (output - baseline) / (seconds - previous)))
-                previous, baseline = seconds, output
+                rates.append((seconds, (output - sample.output) / (seconds - sample.seconds)))
+                sample.seconds, sample.output = seconds, output
             elif not seconds:
-                baseline = output
-            self.samples[card] = (len(text), count, previous, baseline)
+                sample.output = output
         elif estimate:
             output = ((usage.get("output_bytes") or 0) + 3) // 4
-        duration = seconds or (0 if ctx.get("streaming") else ctx.get("elapsed"))
+        duration = seconds or (0 if live else ctx.get("elapsed"))
         speed = output / duration if output and duration and duration >= 0.1 else None
-        context = usage.get("input") or usage.get("estimated_input") or (usage.get("total") if ctx.get("streaming") else None)
         return dict(
             speed=("≈" if estimate else "") + f"{speed:.1f}" if speed else "—",
             output=("≈" if estimate else "") + f"{output:,}" if output else "—",
             context=context,
             series=tuple(self.rates.get(ctx["card"], ())),
-            limit=usage.get("limit") or (usage.get("live_limit") if ctx.get("streaming") else None),
-            projected=not usage.get("input"),
-            average=not ctx.get("streaming") and not seconds,
+            limit=(usage.get("live_limit") if live else None) or usage.get("limit"),
+            projected=bool(live) or not usage.get("input"),
+            average=not live and not seconds,
             estimate=estimate,
         )
 
@@ -95,7 +117,10 @@ class Insights:
             if tip.card_id == id(ctx["card"]) and not sip.isdeleted(tip) and tip.isVisible():
                 tip.refresh(ctx, stats)
                 if tip.streaming and not ctx["streaming"]:
+                    # 落定优先，迟到的流式读数由 revision 丢弃。
                     tip.streaming = False
+                    self._load(tip, ctx)
+                elif tip.streaming and not tip.loading and monotonic() >= tip.next_read:
                     self._load(tip, ctx)
         parts = []
         # 工具和思考阶段没有正文采样，保留入口，不显示虚假的零速率。
@@ -106,11 +131,11 @@ class Insights:
         context = ""
         ratio = None
         if value := stats["context"]:
-            prefix = "≈" if stats["projected"] else ""
             if limit := stats["limit"]:
                 ratio = value / limit
-                context = f"{prefix}{ratio:.0%}"
+                context = format_percentage(ratio, live, stats)
             else:
+                prefix = "≈" if stats["projected"] else ""
                 context = "上下文 " + prefix + _compact(value)
             parts.append(context)
         if not parts:
@@ -126,6 +151,9 @@ class Insights:
         return tip
 
     def _load(self, tip, ctx):
+        # 复用已有的流式节拍，只在提示可见时读取 Fox，无常驻轮询。
+        tip.next_read = monotonic() + 0.8
+        tip.loading = True
         tip.revision += 1
         revision = tip.revision
         sid, tid = ctx.get("session_id"), ctx.get("turn_id")

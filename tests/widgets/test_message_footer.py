@@ -567,3 +567,88 @@ def test_fox_percentage_uses_last_request_and_output_counts_entire_turn(qtbot):
     ctx = dict(card=_card(qtbot), role="assistant", streaming=False, elapsed=4, token_usage=usage)
     assert plugin.footer(ctx)["text"] == "25.0 t/s  ·  20%"
     assert plugin.sample(ctx)["output"] == "100"
+
+
+def test_live_context_tracks_only_output_since_latest_snapshot(qtbot):
+    from importlib import import_module
+
+    plugin = import_module("plugins.fox-insights.ui").Insights({})
+    ctx = dict(
+        card=_card(qtbot), role="assistant", streaming=True, live_text="a" * 40,
+        live_gen_s=1, token_usage={"total": 1234, "live_limit": 4096},
+    )
+    assert plugin.footer(ctx)["text"] == "≈10.0 t/s  ·  ≈30.4%"
+    assert plugin.sample(ctx)["context"] == 1244
+    ctx.update(live_text="a" * 40 + "中文", live_text_delta="中文")
+    assert plugin.sample(ctx)["context"] == 1246
+    # 再次打开预览不能重复算同一批增量。
+    assert plugin.sample(ctx)["context"] == 1246
+    ctx.update(token_usage={"total": 900, "live_limit": 4096}, live_text_delta="")
+    assert plugin.sample(ctx)["context"] == 900
+    ctx.update(live_text=ctx["live_text"] + "abcd", live_text_delta="abcd")
+    assert plugin.sample(ctx)["context"] == 901
+    ctx.update(streaming=False, token_usage={"input": 800, "limit": 4000, "output": 15})
+    assert plugin.footer(ctx)["text"] == "20%"
+
+
+def test_hover_refreshes_fox_while_streaming_and_stops_on_leave(qtbot, monkeypatch):
+    from importlib import import_module
+    from threading import Event
+
+    insights = import_module("plugins.fox-insights.ui")
+    clock = [0.0]
+    monkeypatch.setattr(insights, "monotonic", lambda: clock[0])
+    calls = []
+    release = Event()
+
+    def read(sid, tid):
+        calls.append((sid, tid))
+        number = len(calls)
+        if number == 3:
+            release.wait(3)
+        return {
+            "status": "completed" if number == 4 else "running",
+            "context": {"sends": number, "last_request_tokens": 400},
+            "evidence": {"failed": 0, "results": number - 1},
+            "permissions": {"requested": number - 1},
+        }
+
+    plugin = insights.Insights({"service.fox-runtime:turn": read})
+    ctx = dict(card=_card(qtbot), role="assistant", streaming=True, session_id="a", turn_id="one")
+    plugin.footer(ctx)
+    assert not calls
+    tip = plugin.tooltip(ctx)
+    qtbot.addWidget(tip)
+    tip.show()
+    qtbot.waitUntil(lambda: tip.status == "运行中")
+    for _ in range(5):
+        plugin.footer(ctx)
+    assert len(calls) == 1
+    clock[0] += 1
+    plugin.footer(ctx)
+    qtbot.waitUntil(lambda: tip.record["evidence"]["results"] == 1)
+    assert tip.record["permissions"]["requested"] == 1
+    tip.hide()
+    clock[0] += 1
+    plugin.footer(ctx)
+    assert len(calls) == 2
+    tip.show()
+    try:
+        plugin.footer(ctx)
+        qtbot.waitUntil(lambda: len(calls) == 3)
+        clock[0] += 1
+        plugin.footer(ctx)
+        assert tip.revision == 3
+        ctx.update(streaming=False, elapsed=4)
+        plugin.footer(ctx)
+        qtbot.waitUntil(lambda: tip.status == "已完成")
+        with qtbot.waitSignal(tip.loaded, timeout=1500):
+            release.set()
+        assert tip.status == "已完成"
+        assert tip.record["context"]["sends"] == 4
+        clock[0] += 1
+        plugin.footer(ctx)
+        assert calls == [("a", "one")] * 4
+    finally:
+        release.set()
+        plugin.close()
