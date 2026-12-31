@@ -162,7 +162,7 @@ header { flex:none; gap:8px; padding:calc(10px + env(safe-area-inset-top)) 12px 
 #composer { flex:none; display:grid; gap:5px; padding:8px; margin-bottom:max(12px,env(safe-area-inset-bottom)); transition:border-color .15s }
 #composer:focus-within { border-color:color-mix(in srgb,var(--accent) 45%,var(--line)) }
 .input-line { min-width:0 }
-#composer textarea { display:block; min-height:44px; max-height:132px; padding:9px 10px; line-height:1.5; background:transparent; border:0; border-radius:0; font-size:16px; resize:none; -webkit-appearance:none; caret-color:var(--accent) }
+#composer textarea { display:block; min-height:44px; max-height:132px; padding:9px 10px; line-height:1.5; background:transparent; border:0; border-radius:0; outline:none; font-size:16px; resize:none; -webkit-appearance:none; caret-color:var(--accent) }
 .composer-tools,#running { display:flex; align-items:center; gap:4px; min-width:0 }
 .composer-spacer { flex:1 }
 #composer .tool-btn,#sendBtn { display:inline-flex; align-items:center; justify-content:center; gap:6px; padding:0; color:var(--muted); width:40px; height:40px; flex:none }
