@@ -20,7 +20,8 @@ from loguru import logger
 # ── B1：压缩结果 LRU（内容寻址，跨轮/跨 worker 命中）──
 # 同一附件的原始字节与内嵌 URI 分开寻址，共享条数和字节预算。
 _COMPRESS_CACHE: "OrderedDict[str, str]" = OrderedDict()
-_COMPRESS_CACHE_MAX = 4
+# 与历史图片恢复的条数上限对齐，避免六图按相同顺序回放时整批互相驱逐。
+_COMPRESS_CACHE_MAX = 32
 _COMPRESS_CACHE_BYTES = 12 * 1024 * 1024
 _DEFAULT_LIMIT = 5 * 1024 * 1024
 _DIGEST_CHUNK = 128 * 1024
@@ -112,6 +113,45 @@ def _remember(digest: str, compressed: str) -> None:
             or sum(map(getsizeof, _COMPRESS_CACHE.values())) > _COMPRESS_CACHE_BYTES
         ):
             _COMPRESS_CACHE.popitem(last=False)
+
+
+def _batch_jpeg(data_uri: str) -> str:
+    """只为多图推理生成副本。空串表示应保留原图，不将大原串放入压缩缓存。"""
+    from PIL import Image, ImageOps
+
+    data = base64.b64decode(data_uri.split(",", 1)[1], validate=True)
+    with Image.open(BytesIO(data), formats=("PNG", "JPEG")) as image:
+        if image.width * image.height > 32_000_000 or image.mode not in ("RGB", "RGBA", "L"):
+            return ""
+        if getattr(image, "is_animated", False) or "transparency" in image.info:
+            return ""
+        if image.mode == "RGBA" and image.getextrema()[3][0] != 255:
+            return ""
+        ImageOps.exif_transpose(image, in_place=True)
+        with image.convert("RGB") as rgb:
+            rgb.thumbnail((1568, 1568), Image.Resampling.LANCZOS)
+            buf = BytesIO()
+            rgb.save(buf, "JPEG", quality=82, optimize=True)
+    # 节省不足三成时保留原始细节，防止小体积的文字截图反而变大。
+    if buf.tell() * 10 > len(data) * 7:
+        return ""
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def compact_batch_image(data_uri: str) -> str:
+    """按内容缓存多图请求副本，与用户手动指定的单图压缩预算分开。"""
+    if len(data_uri) < 160 * 1024 or not data_uri.startswith(("data:image/png;base64,", "data:image/jpeg;base64,")):
+        return data_uri
+    key = "batch:" + _data_uri_digest(data_uri)
+    cached = _cached(key)
+    if cached is None:
+        try:
+            cached = _batch_jpeg(data_uri)
+        except Exception as exc:
+            logger.debug("[Vision] 多图缩放失败，保留原图 {}", type(exc).__name__)
+            cached = ""
+        _remember(key, cached)
+    return cached or data_uri
 
 
 def compress_image_bytes(raw: bytes) -> str | None:
@@ -224,7 +264,7 @@ def revoke_vision_blocks(
       验证通过才还原**——任何反推错误（如压缩图被 LRU 驱逐后误判）都会因
       文件不存在而放弃还原，保留 data URI，不产生指向失效文件的 image_ref
     - 压缩图：摘要命中压缩 LRU（``compress_data_uri`` 缓存键）→ 保留 data
-      URI（压缩缓存最多 4 条、12 MiB）
+      URI（压缩缓存最多 32 条、12 MiB）
     - 幂等：image_ref/其他类型块跳过，重复调用零操作
 
     Args:

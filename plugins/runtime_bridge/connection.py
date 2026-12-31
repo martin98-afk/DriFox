@@ -509,10 +509,11 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         bound = name in self._entries or call_id in self._mcp_targets
         if self._cancelled() or not bound or native != (name in self._native):
             raise PermissionError("工具未绑定到本会话")
-        if not call_id or call_id in self._started or self._calls.get(call_id) != (name, args):
-            raise PermissionError("重复调用或调用参数不匹配")
-        self._started.add(call_id)
-        self._progress.start(call_id)
+        with self._lock:
+            if not call_id or call_id in self._started or self._calls.get(call_id) != (name, args):
+                raise PermissionError("重复调用或调用参数不匹配")
+            self._started.add(call_id)
+            self._progress.start(call_id)
         entry = self._entries.get(name)
         if tools_registry().get(name) is not entry:
             raise PermissionError("工具已更新，等待下次请求重新绑定")
@@ -606,7 +607,25 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
     def display_snapshot(self):
         """在同一个锁内取得历史、当前片段和已计入预览的输出进度，避免跨工具轮拼接。"""
         with self._lock:
-            return list(self._current_session_messages), self._partial, self._get_reasoning_content(), self._preview_units
+            messages = list(self._current_session_messages)
+            # 未配齐的并行批次只投影到界面。模型历史仍由整批 ingest 一次性提交。
+            if (self._calls or self._batch) and messages and messages[-1].get("tool_calls"):
+                for cid in self._current_tool_calls:
+                    if cid in self._batch:
+                        row = self._batch[cid]
+                        # 省去原始对象和附件，避免未压缩的二进制对象进入前端快照。
+                        fields = ("role", "tool_call_id", "name", "arguments", "content", "success", "diff", "echarts")
+                        messages.append({key: row[key] for key in fields if key in row})
+                    elif cid in self._calls and (start := self._progress.started_at(cid)) is not None:
+                        name, arguments = self._calls[cid]
+                        messages.append({
+                            "role": "tool_running",
+                            "tool_call_id": cid,
+                            "name": name,
+                            "arguments": arguments,
+                            "started_at": start,
+                        })
+            return messages, self._partial, self._get_reasoning_content(), self._preview_units
 
     def _reset_preview(self) -> None:
         self._preview_text = _PreviewText(self._lock)
@@ -763,12 +782,12 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 for key in ("diff", "image_data", "artifacts"):
                     if value := getattr(raw, key, None):
                         row[key] = value
-            row["trace_phases"] = self._progress.finish(cid)
             if (audit := self._runtime_audit()) and name != "question":
                 from .execution.runtime_audit import result
 
                 result(audit, cid, name, ok, text, getattr(raw, "content", None), row.get("artifacts"))
             with self._lock:
+                row["trace_phases"] = self._progress.finish(cid)
                 self._calls.pop(cid)
                 self._batch[cid] = row
                 # 在锁内确定唯一的收尾者，避免并发结果在观测回调后重复提交整批。

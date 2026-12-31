@@ -1349,8 +1349,11 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
                 assistant_card.append_text(content, immediate_render=immediate_render, output_phase=phase)
             elif content:
                 assistant_card.append_text(content, immediate_render=immediate_render)
+        elif msg.get("role") == "tool_running":
+            # 仅 worker 的展示快照包含这种行，按调用顺序与已返回的并行结果交错回放。
+            assistant_card.update_tool_streaming(msg["tool_call_id"], msg["name"], msg["arguments"])
         elif msg.get("role") == "tool":
-            if msg.get("content", ""):
+            if msg.get("content", "") or msg.get("tool_call_id"):
                 assistant_card.append_tool_result(
                     tool_name=msg.get("name", ""),
                     arguments=msg.get("arguments", {}),

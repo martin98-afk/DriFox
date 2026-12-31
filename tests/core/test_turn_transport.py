@@ -76,7 +76,10 @@ def socket_peer(monkeypatch):
             if "image" in req:
                 ws.send(json.dumps({"type": "error", "error": {"message": "Unsupported parameter: image"}}))
                 continue
-            if req.get("previous_response_id") and req["input"][-1].get("output") == "expired":
+            if req.get("previous_response_id") and (
+                req["input"][-1].get("output") == "expired"
+                or req["input"][-1].get("content") == [{"type": "input_text", "text": "expired"}]
+            ):
                 ws.send(json.dumps({"type": "error", "error": {"code": "previous_response_not_found"}}))
                 continue
             rid = f"r{len(requests)}"
@@ -391,6 +394,66 @@ def test_unknown_cache_usage_is_not_a_miss(worker, monkeypatch):
     assert _cache_totals(message["token_usage"], 120) == (0, 0, 0, 120)
 
 
+def _large_uri(mode="RGB", color="white", *, orientation=None):
+    from io import BytesIO
+
+    from PIL import Image
+
+    buf = BytesIO()
+    exif = Image.Exif()
+    if orientation:
+        exif[274] = orientation
+    with Image.new(mode, (1700, 256), color) as image:
+        image.save(buf, format="PNG", compress_level=0, exif=exif)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def test_chat_batch_wire_savings_preserve_sources_and_detail(worker, monkeypatch):
+    from io import BytesIO
+
+    from PIL import Image
+
+    worker.llm_config = dict(worker.llm_config, 协议入口="transport:openai_chat", API_URL="https://gateway.invalid/v1")
+    source = _large_uri("RGBA", (210, 220, 230, 255), orientation=6)
+    transparent = _large_uri("RGBA", (110, 125, 150, 128))
+    images = [dict(url=source), dict(url=source, detail="high"), dict(url=transparent)]
+    msg = dict(role="user", content=[dict(type="image_url", image_url=img.copy()) for img in images])
+    received = []
+
+    def send(_transport, request):
+        received.extend(b["image_url"] for b in json.loads(request.content)["messages"][-1]["content"])
+        return _sse({"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    worker._make_api_call([msg], use_cache=False)
+    assert [b["image_url"] for b in msg["content"]] == images
+    assert received[1:] == images[1:]
+    assert received[0]["url"].startswith("data:image/jpeg;base64,")
+    with Image.open(BytesIO(base64.b64decode(received[0]["url"].split(",")[1]))) as image:
+        assert image.height == 1568 and image.width < 256
+    stats = worker._last_transport_metrics["image_projection"]
+    assert stats["count"] == 3 and stats["elapsed_ms"] >= 0
+    assert stats["before_bytes"] == sum(len(i["url"]) for i in images)
+    assert stats["after_bytes"] == sum(len(i["url"]) for i in received)
+
+
+def test_large_images_only_optimized_in_same_chat_user_message(worker):
+    uri = _large_uri()
+    part = dict(type="image_url", image_url=dict(url=uri))
+    single = dict(role="user", content=[part])
+    batch = dict(role="user", content=[part, part])
+    tool = dict(batch, role="tool")
+    turn = worker._turn_transport
+    turn.request_protocol = "openai_responses"
+    assert worker._materialize_for_send([batch]) == [batch]
+    turn.request_protocol = "openai_chat"
+    assert worker._materialize_for_send([single, single, tool]) == [single, single, tool]
+    first = worker._materialize_for_send([batch])[0]
+    assert first != batch and worker._materialize_for_send([batch, single])[0] == first
+    turn.settings["smart_batch_images"] = False
+    assert worker._materialize_for_send([batch]) == [batch]
+
+
 def test_image_projection_stable_and_optional(worker):
     from io import BytesIO
     from PIL import Image
@@ -555,7 +618,7 @@ def test_keepalive_preserves_custom_limits(expiry, expected):
         assert client._transport._pool._keepalive_expiry == expected
 
 
-def test_session_lease_drops_response_id_and_checks_auth(worker, socket_peer, monkeypatch):
+def test_session_lease_drops_pending_tool_and_checks_auth(worker, socket_peer, monkeypatch):
     from plugins.model_backend.inference import warm_channels
 
     monkeypatch.setattr(warm_channels, "idle", warm_channels.IdleChannels())
@@ -595,6 +658,47 @@ def test_session_lease_drops_response_id_and_checks_auth(worker, socket_peer, mo
             old_client, old_ws = warm_channels.idle.take(key)
             old_ws.close()
             old_client.close()
+
+
+@pytest.mark.parametrize("scenario", ["append", "edited", "disabled", "settings", "reconnect", "expired"])
+def test_codex_followup_on_same_connection_only(worker, socket_peer, monkeypatch, scenario):
+    from plugins.model_backend.inference import warm_channels
+
+    monkeypatch.setattr(warm_channels, "idle", warm_channels.IdleChannels())
+    monkeypatch.setattr(turn_transport, "_settings", lambda: dict(SETTINGS, codex_followup=scenario != "disabled"))
+    worker.close_transport()
+    worker.session_id = "same-image-session"
+    worker.prime_transport()
+    worker._make_api_call([USER], use_cache=False)
+    worker._clear_pending_response_state()
+    worker._make_api_call([USER, REPLY, TOOL], use_cache=False)
+    ws = worker._turn_transport.ws
+    worker.release_transport()
+    worker.close_transport()
+    assert bool(ws.response_id) == (scenario != "disabled")
+    if scenario == "reconnect":
+        ws.close()
+    other = ModelExchange(messages=[], session_messages=[], llm_config=worker.llm_config, session_id=worker.session_id)
+    try:
+        other.prime_transport()
+        if scenario == "settings":
+            other.tools = [{"type": "function", "function": {"name": "another", "parameters": {"type": "object"}}}]
+        answer = {"role": "assistant", "content": "changed" if scenario == "edited" else "ok"}
+        question = {"role": "user", "content": "expired" if scenario == "expired" else "follow up"}
+        other._make_api_call([USER, REPLY, TOOL, answer, question], use_cache=False)
+        if scenario in ("append", "expired"):
+            assert socket_peer[2]["previous_response_id"] == "r2"
+            assert len(socket_peer[2]["input"]) == 1
+            assert IMAGE not in json.dumps(socket_peer[2])
+        if scenario != "append":
+            assert "previous_response_id" not in socket_peer[-1]
+            assert IMAGE in json.dumps(socket_peer[-1])
+            assert len(socket_peer[-1]["input"]) == 5
+        assert len(socket_peer) == (4 if scenario == "expired" else 3)
+        assert "".join(other._response_chunks) == "ok"
+    finally:
+        other.close_transport()
+        other._close_http_client()
 
 
 @pytest.mark.parametrize("reject", [False, True])
@@ -654,6 +758,62 @@ def test_cache_routing_requires_exact_https_host():
         turn.bind(RequestControl(lambda: False), cfg, "openai_responses", {}, None)
         turn.select_cache_key("private", cfg)
         assert turn.cache_key is None
+
+
+@pytest.mark.parametrize(
+    "scenario", ["final", "commentary", "unknown", "incomplete", "failed", "tool", "empty", "over_limit"]
+)
+def test_followup_requires_complete_final_answer(scenario):
+    from types import SimpleNamespace
+
+    ws = response_socket.ResponsesSocket()
+    ws.socket = SimpleNamespace(socket=None)
+    ws.response_id = "prior"
+    message = dict(
+        type="message", role="assistant", phase="final_answer", content=[dict(type="output_text", text="ok")]
+    )
+    output = [dict(type="reasoning"), message]
+    response = dict(id="next", output=output, status="completed")
+    if scenario in ("commentary", "unknown"):
+        message["phase"] = scenario
+    elif scenario == "incomplete":
+        message["status"] = scenario
+    elif scenario == "failed":
+        response["status"] = scenario
+    elif scenario == "tool":
+        output.insert(1, CALL)
+    elif scenario == "empty":
+        output.append(dict(message, content=[]))
+    event = {"type": "response.completed", "response": response}
+    baseline = (b"input",) * (4096 if scenario == "over_limit" else 1)
+    events = response_socket._SocketEvents(ws, event, RequestControl(lambda: False), b"settings", baseline)
+    assert list(events) == [event]
+    ws.end_turn(True)
+    assert ws.followup == (scenario == "final")
+    assert ws.response_id == ("next" if scenario == "final" else None)
+
+
+@pytest.mark.parametrize("age,expected", [(5, 300), (2690, 10)])
+def test_codex_followup_deadline_respects_connection_age(monkeypatch, age, expected):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from plugins.model_backend.inference import warm_channels
+
+    now = [3000]
+    monkeypatch.setattr(warm_channels, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    pool = warm_channels.IdleChannels()
+    ws = response_socket.ResponsesSocket()
+    ws.used, ws.opened = now[0], now[0] - age
+    ws.final_answer, ws.response_id = True, "r1"
+    ws.end_turn(True)
+    client = Mock()
+    pool.put("session", (client, ws))
+    assert pool.idle["session"][0] == now[0] + expected
+    now[0] += expected
+    assert pool.take("session") is None
+    assert ws.response_id is None and not ws.followup
+    client.close.assert_called_once()
 
 
 def test_idle_channels_exclusive_capacity_and_expiry():

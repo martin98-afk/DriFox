@@ -178,7 +178,7 @@ def test_auto_defers_specialists_without_losing_pins_or_team():
         return [s["function"]["name"] for s in project_tools(schemas, cfg, **kwargs)]
 
     direct = [
-        "read", "grep", "edit", "write", "bash", "show_artifacts", "capture_preview",
+        "read", "grep", "edit", "write", "bash", "show_artifacts",
         "tool_search", "tool_execute", "programmatic", "multi_edit",
     ]
     assert names(tools) == direct
@@ -196,7 +196,9 @@ def test_compact_auto_preserves_pins_direct_modes_and_discovery():
     schemas = _schemas("read", "tool_search", "show_artifacts", "capture_preview", "mcp_manage", "tool_execute")
     cfg = _config(pins=["show_artifacts"])
     assert conversation_tools(schemas, settings=cfg, compact=True) == [*schemas[:3], schemas[-1]]
-    assert conversation_tools(schemas, settings=cfg) == schemas
+    assert conversation_tools(schemas, settings=cfg) == [*schemas[:3], *schemas[4:]]
+    pinned = _config(pins=["capture_preview"])
+    assert conversation_tools(schemas, settings=pinned, compact=True) == [*schemas[:2], schemas[3], schemas[-1]]
     assert conversation_tools(schemas[:-1], settings=cfg, compact=True) == schemas[:-1]
     assert conversation_tools(schemas, settings=_config("full"), compact=True) == schemas
     direct = {s["function"]["name"] for s in schemas}

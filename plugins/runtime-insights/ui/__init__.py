@@ -39,6 +39,22 @@ def _compact(value, *, tokens=False):
     return value if number < 100 else prefix + f"{number:.0f}"
 
 
+def _activity(ctx, metrics):
+    """页脚只显示状态、数量或请求序号和秒数，任务描述留在工具行。"""
+    seconds = int(ctx.get("running_tool_s", 0))
+    if seconds >= 2:
+        count = ctx["running_tools"]
+        label = f"工具×{count}" if count > 1 else "工具"
+        return f"{label} {seconds}s"
+    if (idle := int(ctx.get("output_idle_s", 0))) >= 5:
+        # 秒数是距上次可见进度的时间，不能当成网络耗时。工具结果先到时不沿用旧请求。
+        number = metrics.get("active_request")
+        if number and metrics.get("results_at_send", 0) >= ctx.get("completed_tools", 0):
+            return f"请求#{number} {idle}s"
+        return f"等待 {idle}s"
+    return ""
+
+
 def elapsed_info(ctx):
     elapsed = ctx.get("elapsed")
     if elapsed is None or (ctx.get("streaming") and ctx.get("waiting")):
@@ -356,7 +372,11 @@ class Insights(QObject):
                 output_label = ("≈" if approximate else "") + f"{reported:,}"
             elif sample.byte_count:
                 output_label = f"≈{(sample.byte_count + 3) // 4:,}"
+        activity = _activity(ctx, metrics) if live and not ctx.get("waiting") else ""
+        if activity:
+            speed = None
         return dict(
+            activity=activity,
             speed=("≈" if estimate else "") + f"{speed:.1f}" if speed else "—",
             output=output_label,
             cost=turn_cost(metrics) if live else usage.get("turn_cost"),
@@ -390,14 +410,17 @@ class Insights(QObject):
         # 工具和思考阶段没有正文采样，保留入口，不显示虚假的零速率。
         live = ctx.get("streaming") and not ctx.get("waiting")
         speed = stats["speed"] if self.enabled("speed") and (live or stats["speed"] != "—") else ""
-        if speed:
+        activity = stats["activity"]
+        if activity:
+            speed = ""
+        elif speed:
             speed = _compact(speed)
             parts.append(speed + " t/s")
-        extras = []
+        extras = [activity] if activity else []
         if self.enabled("cost"):
             if stats["cost"]:
                 extras.append(money(stats["cost"], compact=True))
-            elif stats["output"] != "—" or (live and not speed):
+            elif not activity and (stats["output"] != "—" or (live and not speed)):
                 extras.append("$—")
         if self.enabled("tokens") and stats["output"] != "—":
             extras.append(_compact(stats["output"], tokens=True) + " tok")

@@ -673,6 +673,59 @@ def test_hover_refreshes_runtime_while_streaming_and_stops_on_leave(qtbot, monke
         plugin.close()
 
 
+def test_footer_tracks_parallel_tool_wait_and_resumes_after_reasoning(qtbot, registry):
+    card = _card(qtbot)
+    card.start_elapsed_tracking()
+    card.start_streaming_anim()
+    card.update_tool_streaming("a", "bash", {"_args_len": 180})
+    assert "running_tools" not in card._footer_stat_context(streaming=True)
+    card.mark_tool_started("a", "bash", {"description": "检查测试"})
+    running = card._footer_running_tools
+    start, title = running["a"]
+    running["a"] = start - 60, title
+    card.mark_tool_started("a", "bash", {})
+    card.mark_tool_started("b", "read", {})
+    running["b"] = start - 10, "read"
+    card._update_elapsed_display()
+    label = card._footer_stat_labels["runtime-insights"]
+    assert "工具×2 60s" in label.text()
+    card.append_tool_result("bash", {}, "timeout", success=False, tool_call_id="a")
+    card.mark_tool_started("a", "bash", {})
+    card._update_elapsed_display()
+    assert "工具 10s" in label.text()
+    card.append_tool_result("read", {}, "ok", tool_call_id="b")
+    card._last_stream_activity -= 7
+    card._update_elapsed_display()
+    assert "等待 7s" in label.text() and "t/s" not in label.text()
+    card.append_reasoning("继续")
+    card._update_elapsed_display()
+    assert "等待" not in label.text()
+    card.mark_tool_started("c", "read", {})
+    card.finish_streaming(force_dock_off=True)
+    assert "running_tools" not in card._footer_stat_context(streaming=True)
+
+
+def test_footer_identifies_current_model_request_during_silence(qtbot):
+    from importlib import import_module
+
+    plugin = import_module("plugins.runtime-insights.ui").Insights({})
+    card = _card(qtbot)
+    ctx = dict(card=card, role="assistant", streaming=True, completed_tools=5, output_idle_s=24.6)
+    plugin.footer(ctx)
+    sample = plugin.samples[card]
+    sample.accept(dict(status="running", revision=8, context=dict(active_request=5, results_at_send=5)))
+    assert "请求#5 24s" in plugin.footer(ctx)["text"]
+    ctx["output_idle_s"] = 0
+    assert "请求#" not in plugin.footer(ctx)["text"]
+    ctx.update(output_idle_s=8, completed_tools=6)
+    assert "等待 8s" in plugin.footer(ctx)["text"]
+    sample.accept(dict(status="completed", revision=9, context=dict(sends=5)))
+    ctx.update(streaming=False, elapsed=42)
+    assert not plugin.sample(ctx)["activity"]
+    assert card not in plugin.samples
+    plugin.close()
+
+
 def test_sparse_text_between_tools_keeps_runtime_rate_until_new_text_is_timed(qtbot):
     from importlib import import_module
 

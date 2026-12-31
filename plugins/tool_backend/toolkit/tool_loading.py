@@ -12,7 +12,6 @@ _DIRECT = _DISCOVERY | {
     "edit",
     "bash",
     "show_artifacts",
-    "capture_preview",
     "programmatic",
     "question",
     "skill",
@@ -130,6 +129,6 @@ def conversation_tools(
     tools = project_tools(schemas, cfg, direct_names=direct_names)
     if compact and direct_names is None and cfg.tool_loading.value == "auto":
         if can_defer(s["function"]["name"] for s in tools):
-            deferred = {"show_artifacts", "capture_preview", "mcp_manage"} - pinned_names(cfg)
+            deferred = {"show_artifacts", "mcp_manage"} - pinned_names(cfg)
             return [s for s in tools if s["function"]["name"] not in deferred]
     return tools

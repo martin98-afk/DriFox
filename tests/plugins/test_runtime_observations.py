@@ -17,6 +17,22 @@ def _begin(store, name="first", sid="private-session", tid="private-card", **opt
     return store.begin(driver, dict(session_id=sid, turn_id="execution", message_turn_id=tid, **options))
 
 
+def test_active_request_only_appears_while_awaiting_model():
+    turn = _begin(Observations(Mock()), temporary=True)
+    assert "active_request" not in turn.snapshot()["context"]
+    turn.request()
+    assert turn.snapshot()["context"]["active_request"] == 1
+    turn.reply({"usage": {"completion_tokens": 1}})
+    turn.assistant({"text": "read"})
+    turn.result(True)
+    assert "active_request" not in turn.snapshot()["context"]
+    turn.request()
+    turn.request(retry=True)
+    assert turn.snapshot()["context"]["active_request"] == 2
+    turn.finish("cancelled")
+    assert "active_request" not in turn.snapshot()["context"]
+
+
 def test_stream_usage_is_cumulative_per_request_and_settled_once():
     store = Observations(Mock())
     turn = _begin(store, temporary=True)

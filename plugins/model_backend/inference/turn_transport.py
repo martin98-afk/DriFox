@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from urllib.parse import urlsplit
 
 import httpx
 from loguru import logger
 
+from ..contracts.request_control import current_request
 from .response_socket import ResponsesSocket
 
 _CODEX = "https://chatgpt.com/backend-api/codex"
@@ -18,11 +20,23 @@ def _settings():
     from ..dependencies import plugin_config_store
 
     defaults = dict(
-        responses_websocket=True, websocket_hosts="", gzip_hosts="", image_files=False, image_kib=0,
-        warm_connections=True, responses_prewarm=False, prompt_cache_hosts="",
+        responses_websocket=True,
+        websocket_hosts="",
+        gzip_hosts="",
+        image_files=False,
+        image_kib=0,
+        warm_connections=True,
+        responses_prewarm=False,
+        prompt_cache_hosts="",
+        codex_followup=True,
+        smart_batch_images=True,
     )
     try:
         store = plugin_config_store.PluginConfigStore()
+        values = store.effective_values("model_backend")
+        # 插件发现尚未注册 schema 时沿用逐项读取，保留已有配置和调用方的默认值。
+        if defaults.keys() <= values.keys():
+            return {key: values[key] for key in defaults}
         return {key: store.get("model_backend", key, value) for key, value in defaults.items()}
     except Exception as exc:
         logger.debug("[ModelTransport] 使用默认配置 {}", type(exc).__name__)
@@ -40,6 +54,7 @@ class TurnTransport:
     def __init__(self, settings=None):
         self.settings = settings if settings is not None else _settings()
         self.ws = ResponsesSocket()
+        self.request_protocol = ""
         self.scope = None
         self.files = None
         self.negotiated = None
@@ -110,6 +125,11 @@ class TurnTransport:
     def key_rejected(self, status, detail):
         return bool(self.cache_key and status in (400, 422) and "prompt_cache_key" in str(detail).lower())
 
+    def release_socket(self):
+        ws, self.ws = self.ws, ResponsesSocket()
+        ws.end_turn(self.scope and self.scope[0] == _CODEX and self.settings.get("codex_followup", True))
+        return ws
+
     def can_prewarm(self):
         return self.ws_url and self.scope[0] in (_OPENAI, _CODEX) and self.settings.get("responses_prewarm")
 
@@ -163,23 +183,54 @@ class TurnTransport:
         return False
 
     def fit_images(self, messages):
-        """固定每张图的目标，后续追加图片不会改变历史前缀。只处理物化后的发送副本。"""
+        """按单条消息判断多图负载，后续追加消息不会改变历史前缀。"""
         limit = int(self.settings.get("image_kib") or 0) * 1024
-        if limit <= 0:
+        auto = self.request_protocol == "openai_chat" and self.settings.get("smart_batch_images", True)
+        if limit <= 0 and not auto:
             return messages
         from ..dependencies import image_utils
 
+        started = time.monotonic()
+        count = before = saved = 0
         for message in messages:
             parts = message.get("content")
             if not isinstance(parts, list):
                 continue
+            if limit <= 0 and message.get("role") != "user":
+                continue
+            images = []
             for i, block in enumerate(parts):
                 if not isinstance(block, dict) or block.get("type") not in ("image_url", "input_image"):
                     continue
                 image = block.get("image_url")
                 uri = image.get("url") if isinstance(image, dict) else image
-                if isinstance(uri, str) and uri.startswith("data:image/") and len(uri) > limit:
+                if isinstance(uri, str) and uri.startswith("data:image/"):
+                    images.append((i, block, image, uri))
+            size = sum(len(entry[3]) for entry in images)
+            count += len(images)
+            before += size
+            if limit <= 0 and (len(images) < 2 or size < 1024 * 1024):
+                continue
+            for i, block, image, uri in images:
+                if limit > 0:
+                    if len(uri) <= limit:
+                        continue
                     small = image_utils.compress_data_uri(uri, limit)
-                    if len(small) < len(uri):
-                        parts[i] = dict(block, image_url=dict(image, url=small) if isinstance(image, dict) else small)
+                elif block.get("detail") in ("high", "original") or (
+                    isinstance(image, dict) and image.get("detail") in ("high", "original")
+                ):
+                    continue
+                else:
+                    small = image_utils.compact_batch_image(uri)
+                if len(small) < len(uri):
+                    saved += len(uri) - len(small)
+                    parts[i] = dict(block, image_url=dict(image, url=small) if isinstance(image, dict) else small)
+        # 记录发送副本上的内嵌图大小，不记录图片、文件名或路径。实际 HTTP 体积单独统计。
+        if count and (control := current_request()):
+            control.image_stats = dict(
+                count=count,
+                before_bytes=before,
+                after_bytes=before - saved,
+                elapsed_ms=round((time.monotonic() - started) * 1000, 1),
+            )
         return messages

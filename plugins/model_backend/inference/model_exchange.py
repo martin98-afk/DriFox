@@ -1901,7 +1901,7 @@ class ModelExchange(session_events_api.TurnSignals):
             self.__dict__.pop("_lease_key", None)
 
     def release_transport(self):
-        """成功结束才交回空闲连接，清除跨用户轮次的响应引用和 Cookie。"""
+        """成功结束才交回空闲连接。清除 Cookie，传输层决定是否保留续接指纹。"""
         from .warm_channels import idle
 
         key = self.__dict__.pop("_lease_key", None)
@@ -1915,10 +1915,7 @@ class ModelExchange(session_events_api.TurnSignals):
         raw = getattr(client, "_client", client)
         if hasattr(raw, "cookies"):
             raw.cookies.clear()
-        ws = turn.ws
-        turn.ws = type(ws)()
-        ws.clear_prefix()
-        idle.put(key, (client, ws))
+        idle.put(key, (client, turn.release_socket()))
 
     def close_transport(self):
         if warming := self.__dict__.pop("_warming", None):
@@ -3185,6 +3182,8 @@ class ModelExchange(session_events_api.TurnSignals):
                         metrics["after_upload_to_text_ms"] = round(metrics["first_text_ms"] - metrics["upload_end_ms"], 1)
                     if "upload_end_ms" in metrics:
                         metrics["upload_ms"] = round(metrics["upload_end_ms"] - metrics["upload_start_ms"], 1)
+                    if control.image_stats:
+                        metrics["image_projection"] = control.image_stats
                     if control.file_stats["bytes"] or control.file_stats["reused"]:
                         metrics["files"] = control.file_stats
                     usage = getattr(self, "_last_usage", None) or {}
@@ -3326,6 +3325,7 @@ class ModelExchange(session_events_api.TurnSignals):
             if "_turn_transport" not in self.__dict__:
                 self._turn_transport = TurnTransport()
             control.transport_session = self._turn_transport
+            self._turn_transport.request_protocol = active_transport.id
         if _is_responses_transport:
             messages = self._materialize_for_send(messages)
             api_messages = None

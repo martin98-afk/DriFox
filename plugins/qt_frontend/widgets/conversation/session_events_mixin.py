@@ -170,6 +170,16 @@ def _card_matches_round_snapshot(card, round_msgs) -> bool:
     """卡片已渲染的尾段是否等于快照里的当前 partial（防驻留期间漏帧）。"""
     if not isinstance(round_msgs, list) or not round_msgs:
         return False
+    # 切走时 worker 可能领先于 Qt 事件队列。文本相同不代表工具行已经上屏。
+    if isinstance(card, MessageCard):
+        for message in round_msgs:
+            cid = message.get("tool_call_id")
+            if not cid:
+                continue
+            if message.get("role") == "tool_running" and card._find_tool_progress(cid) is None:
+                return False
+            if message.get("role") == "tool" and cid not in card._finished_streaming_ids:
+                return False
     last = None
     for message in reversed(round_msgs):
         if isinstance(message, dict) and message.get("role") == "assistant":
@@ -504,6 +514,17 @@ class SessionEventsMixin(ConversationHost):
         tail = session.messages[-1] if (session is not None and session.messages) else None
         worker = self.backend.worker_state(session_id)
         worker_round = worker["messages"] if worker else []
+        if any(m.get("role") == "tool_running" for m in worker_round):
+            from ...dependencies import tools_registry
+
+            registry = tools_registry()
+            # 交互和专属 UI 工具沿用各自的恢复入口。
+            worker_round = [
+                m for m in worker_round
+                if m.get("role") != "tool_running" or not (
+                    self._exclusive_ui_modes or registry.is_interactive(m["name"]) or registry.is_ui_managed(m["name"])
+                )
+            ]
         worker_has_assistant = any(
             isinstance(message, dict) and message.get("role") == "assistant" for message in worker_round
         )
@@ -587,6 +608,13 @@ class SessionEventsMixin(ConversationHost):
                 )
             with contextlib.suppress(Exception):
                 card.start_streaming_anim()
+            # 回放与重开流式模式会重置采样时钟，在两者之后恢复计时与结果归属。
+            for message in worker_round:
+                if not (cid := message.get("tool_call_id")):
+                    continue
+                if message.get("role") == "tool_running":
+                    self._tool_card_map[cid] = card
+                    card.mark_tool_started(cid, message["name"], message["arguments"], started_at=message["started_at"])
             if sys.platform == "win32" and pending_kept and isinstance(card, MessageCard):
                 from ..card_viewers import CodeWebViewer
 
@@ -684,6 +712,8 @@ class SessionEventsMixin(ConversationHost):
             if has_rich or has_quotes:
                 # 完整重建：先清空旧内容（避免与历史渲染/保留卡内容重复），
                 # 再按历史渲染口径重放当前轮（含工具与思考完成框）。
+                if isinstance(card, MessageCard):
+                    card.reset_tool_progress()
                 card.set_content([])
                 from ..ui_helpers import render_batch_to_assistant_card
 

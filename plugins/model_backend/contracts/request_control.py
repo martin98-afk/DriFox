@@ -74,6 +74,7 @@ class RequestControl:
         self.transport_session: Any = None
         self.encoding = ""
         self.file_stats = {"bytes": 0, "reused": 0, "upload_ms": 0.0}
+        self.image_stats: dict[str, int | float] = {}
         self.metrics: dict[str, Any] = {}
         self.preparation: dict[str, Any] = {}
         self.started = time.monotonic()

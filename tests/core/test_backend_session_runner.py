@@ -247,6 +247,33 @@ def test_tool_location_uses_live_index_without_loading_streamed_messages(qapp, t
     assert full_reads == [("sess-b", False), ("sess-b", False)]
 
 
+def test_tool_location_outside_index_reads_only_current_header(qapp, tmp_path):
+    backend, _, _, _, _ = _make_backend()
+    path = tmp_path / "worktree"
+    path.mkdir()
+    header = {"project": "first", "worktree_path": str(path)}
+    calls = []
+
+    class History:
+        def peek_session_record(self, sid):
+            return None
+
+        def get_session_header(self, sid):
+            calls.append(sid)
+            return header.copy()
+
+        def get_session_by_session_id(self, *args, **kwargs):
+            pytest.fail("工具定位不应加载消息")
+
+    backend._history_manager = History()
+    assert backend.get_session_workdir("sess-b") == str(path)
+    header.update(project="second", worktree_path="", workdir=str(tmp_path))
+    assert backend.get_session_workdir("sess-b") == str(tmp_path)
+    assert backend.get_session_project("sess-b") == "second"
+    assert backend.get_session_project("foreign") == "默认项目"
+    assert calls == ["sess-b"] * 3
+
+
 class _FakeHistory:
     def __init__(self) -> None:
         self.updated: list = []

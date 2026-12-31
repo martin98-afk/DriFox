@@ -63,6 +63,10 @@ class ToolProgress:
             self._tool_phase_marks.clear()
         self._tool_phase_marks[tool_call_id] = {"t0": time.monotonic()}
 
+    def started_at(self, tool_call_id: str) -> float | None:
+        """供本机界面恢复执行时钟，读取不消费阶段打点。"""
+        return self._tool_phase_marks.get(tool_call_id, {}).get("t0")
+
     def mark(self, tool_call_id: str, phase: str) -> None:
         """记录阶段完成时刻：``perm``（权限检查结束）/ ``exec``（工具执行结束）。"""
         marks = self._tool_phase_marks.get(tool_call_id)

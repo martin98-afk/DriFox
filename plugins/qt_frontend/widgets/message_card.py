@@ -1428,6 +1428,15 @@ class MessageCard(SimpleCardWidget):
             self._stream_text_cursor = len(acc)
             # 生成秒 = 累计出字时间（已排除工具执行 / 长等待段）
             ctx["live_gen_s"] = max(0.0, float(self._stream_gen_s or 0.0))
+        if streaming or getattr(self, "_footer_stat_streaming", False):
+            # 工具的参数预览和实际启动是两个事件。只统计已启动且未回传的调用。
+            if running := self.__dict__.get("_footer_running_tools"):
+                started, title = min(running.values(), key=lambda item: item[0])
+                ctx["running_tools"] = len(running)
+                ctx["running_tool_title"] = title
+                ctx["running_tool_s"] = max(0.0, time.monotonic() - started)
+            elif (last := self.__dict__.get("_last_stream_activity")) is not None:
+                ctx["output_idle_s"] = max(0.0, time.monotonic() - last)
         return ctx
 
     def _stream_text_snapshot(self) -> str:
@@ -1846,6 +1855,8 @@ class MessageCard(SimpleCardWidget):
         state.pop("_stream_last_text_t", None)
         state.pop("_stream_first_text_t", None)
         state.pop("_last_live_stat_refresh", None)
+        state.pop("_footer_running_tools", None)
+        state.pop("_last_stream_activity", None)
 
     def start_elapsed_tracking(self):
         """开始实时计时（流式输出时调用）"""
@@ -1896,8 +1907,22 @@ class MessageCard(SimpleCardWidget):
         elapsed = time.time() - self._elapsed_start_time
         if self._waiting_active and self._waiting_indicator is not None:
             self._waiting_indicator.set_elapsed(elapsed)
+        # 复用可见卡片的秒级节拍，只更新运行行，避免重新解析整条消息。
+        running = self.__dict__.get("_footer_running_tools")
+        if running:
+            now = time.monotonic()
+            durations = {cid: int(now - start) for cid, (start, _) in running.items() if now - start >= 2}
+            if durations:
+                self._show_tool_elapsed(durations)
         # 插件信息项流式跟随（live 估算数据在 context 里，口径由 provider 定）
         self._refresh_footer_stats(streaming=True, elapsed=elapsed)
+
+    def _show_tool_elapsed(self, durations: dict[str, int]) -> None:
+        viewer = self.viewer
+        if isinstance(viewer, QObject) and sip.isdeleted(viewer):
+            return
+        if update := getattr(viewer, "update_tool_elapsed", None):
+            update(durations)
 
     def _show_waiting_indicator(self):
         """首个 chunk 前显示等待指示器（纯 Qt 层），隐藏空正文容器避免空气泡。"""
@@ -4712,6 +4737,7 @@ class MessageCard(SimpleCardWidget):
             elif 0 < now - prev <= self._LIVE_GAP_CAP_S:
                 self._stream_gen_s += now - prev
             self._stream_last_text_t = now
+            self._last_stream_activity = time.monotonic()
             # 按 chunk 节流刷新插件 stat（200ms）：1s tick 的采样窗口会整段漏掉
             # 快模型的短流式，导致流式期间始终无实时值、落定才闪现
             if now - self._last_live_stat_refresh >= 0.2:
@@ -5961,6 +5987,8 @@ class MessageCard(SimpleCardWidget):
         if tool_call_id:
             self._finished_streaming_ids.add(tool_call_id)
             self._forget_tool_preview(tool_call_id)
+            if self._streaming:
+                self._last_stream_activity = time.monotonic()
         # 优化：懒渲染模式下直接跳过 markdown 渲染，避免不必要的计算
         if not self._lazy_rendered or not self.viewer:
             self._pending_content = self._content_data
@@ -7076,6 +7104,33 @@ class MessageCard(SimpleCardWidget):
             return 0
         return len(items)
 
+    def reset_tool_progress(self) -> None:
+        """整卡回放时丢弃旧块的位置、结果标记和预览，防止沿用离开时的锚点。"""
+        self._tool_anchor_refs.clear()
+        self._tool_insert_anchors.clear()
+        self._tool_call_order.clear()
+        self._tool_args_first_seen_ids.clear()
+        self._tool_snapshot_lines.clear()
+        self._finished_streaming_ids.clear()
+        self.__dict__.pop("_tool_streaming_preview_cache", None)
+        self.__dict__.pop("_footer_running_tools", None)
+
+    def mark_tool_started(
+        self, tool_call_id: str, tool_name: str, arguments: dict, *, started_at: float | None = None
+    ) -> None:
+        """记录真正的开始事件，重复通知不重置计时，不保留命令和参数。"""
+        if not tool_call_id or tool_call_id in self._finished_streaming_ids:
+            return
+        title = (arguments or {}).get("description")
+        title = " ".join(title[:100].split()) if isinstance(title, str) else ""
+        title = title or tool_name or "工具"
+        running = self.__dict__.setdefault("_footer_running_tools", {})
+        if started_at is not None:
+            # 同一台机器上的后端和前端共享单调时钟。切回时按原始起点续计。
+            running[tool_call_id] = (started_at, title)
+        else:
+            running.setdefault(tool_call_id, (time.monotonic(), title))
+
     def update_tool_streaming(
         self,
         tool_call_id: str,
@@ -7096,6 +7151,7 @@ class MessageCard(SimpleCardWidget):
         # 已完成参数接收或已追加工具结果的不再更新，防止完成态被退回 streaming 状态
         if tool_call_id in self._finished_streaming_ids:
             return
+        self._last_stream_activity = time.monotonic()
         if tool_call_id not in self._tool_call_order:
             if tool_call_id not in self._tool_insert_anchors:
                 self._record_tool_anchor(tool_call_id)
@@ -7214,6 +7270,8 @@ class MessageCard(SimpleCardWidget):
         self._inject_tool_streaming_html(tool_call_id, tool_name, preview, char_count, completed=True)
 
     def _forget_tool_preview(self, tool_call_id: str) -> None:
+        if running := self.__dict__.get("_footer_running_tools"):
+            running.pop(tool_call_id, None)
         self._tool_snapshot_lines.pop(tool_call_id, None)
         if previews := self.__dict__.get("_tool_streaming_preview_cache"):
             previews.pop((tool_call_id, False), None)
@@ -7278,6 +7336,7 @@ class MessageCard(SimpleCardWidget):
         if not self._prepare_stream_event():
             return
         if self._streaming and not defer_render:
+            self._last_stream_activity = time.monotonic()
             self._phase_reasoning_chars = self.__dict__.get("_phase_reasoning_chars", 0) + len(text)
         # 工具结果可能插入列表中部，活动块用对象引用定位。历史回放的每条消息独立成块。
         target = None if force_new_block else self._active_thinking_block
@@ -7415,6 +7474,10 @@ class MessageCard(SimpleCardWidget):
                 False，避免 N 卡同帧全量重渲；交互路径保持默认 True。
         """
         try:
+            if force_dock_off and self.__dict__.get("_footer_running_tools"):
+                self._show_tool_elapsed({})
+                if getattr(self, "_footer_stat_streaming", False):
+                    self._refresh_footer_stats(streaming=False)
             # 进度面板只在当前流中可见，正常收尾、中断和错误都由同一入口摘除。
             if not history:
                 for panel_id in self.__dict__.pop("_streaming_panel_ids", ()):
@@ -7667,17 +7730,8 @@ class MessageCard(SimpleCardWidget):
         self._stream_text_clear(active=False)
         self._rendered_code_blocks = []  # 代码块缓存
         self._pending_content = None  # 待渲染内容
-        self._finished_streaming_ids.clear()  # 流式 ID 集合
-        self._tool_snapshot_lines.clear()
-        # 位置锚点和思考块直接引用正文。即使 Qt 尚未销毁卡片，也应让旧消息可以回收。
-        self._tool_anchor_refs.clear()
-        self._tool_insert_anchors.clear()
+        self.reset_tool_progress()
         self._active_thinking_block = None
-        self.__dict__.pop("_tool_streaming_preview_cache", None)
-        self._tool_args_first_seen_ids.clear()
-        # 🐛 F3（次要提示 2）：工具登记集合随卡片销毁清空——否则边缘场景
-        # （cleanup 后 _has_active_tools() 被误调）会因残留登记误判"仍有活跃工具"。
-        self._tool_call_order.clear()
 
         # [PERF] preview 期间累积的 viewer 高度目标清理
         self._pending_viewer_height = None

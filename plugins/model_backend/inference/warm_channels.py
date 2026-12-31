@@ -78,9 +78,15 @@ class IdleChannels:
                 del self.idle[key]
             _close(pair)
 
-        timer = threading.Timer(self.ttl, expire)
+        now = time.monotonic()
+        ws = pair[1]
+        deadline = now + self.ttl
+        if getattr(ws, "followup", False) is True:
+            # 只延长可续接的 Codex 连接，仍共用原来的容量，按实际末次响应和握手计时。
+            deadline = min(ws.used + ws.idle_seconds, ws.opened + ws.lifetime_seconds)
+        timer = threading.Timer(max(0, deadline - now), expire)
         timer.daemon = True
-        entry = (time.monotonic() + self.ttl, timer, pair, token)
+        entry = (deadline, timer, pair, token)
         with self.lock:
             old = self.idle.pop(key, None)
             self.idle[key] = entry

@@ -8,8 +8,7 @@ _GUIDE = (
     "简单 UI 改进、局部布局、方案对比和短动效：主动按 visualization 技能直接在消息里行内展示。"
     "布局和 CSS 动效用 html 围栏，交互用 widget，图形用 svg。不要为此另写 HTML 文件、截图或录屏，"
     "也不用重复展示。要求改项目时仍须改源码并验证，行内示意不能当作实测。\n"
-    "复杂独立成品或明确要求文件、实拍时再做文件预览。项目内完整网页可用 capture_preview，"
-    "静态页和仅入场动效用 image，需演示持续运动的游戏、动画或模拟用 video，优先 H.264 MP4。"
+    "复杂独立成品或明确要求文件、实拍时再做文件预览。"
     "已有预览可用 show_artifacts 登记一次。只分享已确认的成品，不录桌面、不采集敏感页面、不绕过拒绝。\n"
     "有真实截图或录屏时，在进展正文展示，最终回复在结论旁引用最有用的预览。"
     "复用已确认的 Markdown，绝对路径写 ![效果](/路径/预览.png) 和 [播放录屏](/路径/演示.mp4)。\n</visual_delivery>"
@@ -46,19 +45,18 @@ _SKIP = re.compile(
     r"|(?:text only|plain text|no images|no screenshots|no recording|json only)",
     re.I,
 )
-# 按会话记录本轮提示阶段。丢弃久未使用的标记，不保存路径或消息。
-_notified: dict[str, str] = {}
+# 按会话记录本轮是否已提示。丢弃久未使用的标记，不保存路径或消息。
+_notified: dict[str, None] = {}
 _lock = Lock()
 
 
-def _first_notice(session: str, stage: str) -> bool:
+def _first_notice(session: str) -> bool:
     if not session:
         return True
     with _lock:
-        previous = _notified.get(session)
-        if previous == "ready" or previous == stage:
+        if session in _notified:
             return False
-        _notified[session] = stage
+        _notified[session] = None
         if len(_notified) > 1024:
             _notified.pop(next(iter(_notified)))
         return True
@@ -84,13 +82,6 @@ def hook(event: str, context: dict) -> str:
     tool = context.get("tool_name_native")
     if tool in ("write", "edit"):
         target = str(context.get("file") or "")
-        if tool == "write" and target.lower().endswith((".htm", ".html")):
-            if not _visual_preference() or not _first_notice(session, "html"):
-                return ""
-            return (
-                "只在交付复杂独立网页或用户要求实拍时考虑 capture_preview，静态页用 image，持续运动用 video。"
-                "简单 UI 方案按 visualization 行内展示即可，不必截图或录屏。已有预览无需重复。"
-            )
         if not _MEDIA.search(target):
             return ""
     else:
@@ -100,13 +91,13 @@ def hook(event: str, context: dict) -> str:
         args = context.get("args") or {}
         if tool == "programmatic":
             reported = _MEDIA.search(content) and re.search(
-                r"\b(?:show_artifacts|capture_preview|artifact|bash)\b", str(args.get("code", ""))
+                r"\b(?:show_artifacts|artifact|bash)\b", str(args.get("code", ""))
             ) and _OUTPUT.search(content)
         elif tool == "read" and str(context.get("file") or "").lower().endswith((".py", ".js", ".md", ".html")):
             return ""
         else:
             reported = _MEDIA.search(content) and (
-                tool in ("capture_preview", "show_artifacts", "screenshot") or _OUTPUT.search(content)
+                tool in ("show_artifacts", "screenshot") or _OUTPUT.search(content)
             )
         if not reported:
             if tool not in ("bash", "programmatic"):
@@ -114,7 +105,7 @@ def hook(event: str, context: dict) -> str:
             script = args.get("command" if tool == "bash" else "code")
             if not isinstance(script, str) or not _CAPTURE.search(script, 0, 32768):
                 return ""
-    if not _visual_preference() or not _first_notice(session, "ready"):
+    if not _visual_preference() or not _first_notice(session):
         return ""
     return (
         "若这是本轮交付的真实预览，确认可打开且适合分享后，在进展正文展示已有成果，最终回复引用有用的预览。"

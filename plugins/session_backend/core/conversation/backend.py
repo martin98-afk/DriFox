@@ -1830,7 +1830,10 @@ class ChatBackend:
             record = peek(sid)
             if isinstance(record, dict):
                 return record
-        # 索引外的历史会话，以及只实现旧读取入口的存储。
+        # 后台和 CLI 会话可能不在列表索引中。按当前会话读表头，避免每个工具解压整个消息日志。
+        header = getattr(history, "get_session_header", None)
+        if callable(header):
+            return header(sid)
         return history.get_session_by_session_id(sid, cache_messages=False)
 
     def get_session_project(self, session_id: str) -> str:

@@ -7,6 +7,7 @@ def register(services):
         "image_utils",
         "..utils.image_utils",
         "compress_data_uri",
+        "compact_batch_image",
         "compress_image_bytes",
         "compress_image_payload",
         "iter_decoded_image",

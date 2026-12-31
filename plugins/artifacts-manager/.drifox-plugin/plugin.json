@@ -7,8 +7,8 @@
   "display_name": {
       "zh": "成果栏"
   },
-  "description": "在消息卡片中展示成果。capture_preview 可在独立浏览器中预览本地网页、录制动效，show_artifacts 可登记已有文件。",
-  "version": "1.2.0",
+  "description": "在消息卡片中展示成果。使用 show_artifacts 登记已有文件，支持预览、打开和拖拽导出。",
+  "version": "1.3.0",
   "author": {
     "name": "DriFox Team"
   },

@@ -162,7 +162,9 @@ def test_primary_visual_delivery_guide(monkeypatch):
     assert not delivered("quiet", "Capture_preview", "capture_preview", "![预览](/demo.png)")
     preference.value = True
     assert prompt("primary") == guide
-    assert "capture_preview" in delivered("quiet", "Write", "write", "ok", "index.html")
+    assert "capture_preview" not in guide
+    assert not delivered("quiet", "Write", "write", "ok", "index.html")
+    assert delivered("market", "Capture_preview", "capture_preview", "已生成并登记页面预览\n![页面](/demo.png)") == hint
     assert delivered("quiet") == hint
     manager.unregister_skill_hooks(manifest["name"])
     assert not prompt("primary")
@@ -252,3 +254,17 @@ def test_media_references_in_both_protocols(tmp_path):
     assert f"[播放视频]({video.as_posix()})" in chat
     assert chat.count("![") == 1 and "跳过 1 项" in chat
     assert [item["path"] for item in r.artifacts] == [str(image), str(video)]
+
+
+def test_inline_guide_and_source_reads_dont_request_recording(monkeypatch):
+    mod = import_module("plugins.artifacts-manager.hooks.visual_delivery")
+    hook = mod.hook
+    monkeypatch.setattr(mod, "_visual_preference", lambda: True)
+    ctx = dict(current_role="primary", tool_result={"success": True, "content": "已生成 motion.webm"})
+    guide = hook("BuildSystemPrompt", ctx)
+    for key in ("简单 UI", "visualization", "行内", "html", "widget", "复杂独立成品"):
+        assert key in guide
+    assert "首版界面一旦能运行" not in guide
+    assert not hook("PostToolUse", dict(ctx, tool_name_native="read", file="examples.py"))
+    assert not hook("PostToolUse", dict(ctx, tool_name_native="programmatic", args={"code": "return tools.read(args)"}))
+    assert not hook("PostToolUse", dict(ctx, tool_name_native="capture_preview", message="行内展示就行"))

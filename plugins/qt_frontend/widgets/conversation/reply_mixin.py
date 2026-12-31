@@ -2322,6 +2322,8 @@ class ReplyMixin(ConversationHost):
             # 记录 tool_call_id 归属的卡片，确保工具结果落在与运行折叠框同一张卡片上
             self._tool_card_map[tool_call_id] = card
             card.update_tool_streaming(tool_call_id, tool_name, arguments)
+            if mark_started := getattr(card, "mark_tool_started", None):
+                mark_started(tool_call_id, tool_name, arguments)
 
     def _handle_toggle_window_command(self, args: str):
         """/toggle-window 命令：一键隐藏/显示所有窗口"""
@@ -2462,15 +2464,17 @@ class ReplyMixin(ConversationHost):
             # 工具结果必须写入“拥有该运行折叠框”的卡片（与流式块同一张），
             # 否则运行框无法被原地转换为完成框，并会不断累积。
             target_card = self._tool_card_map.get(tool_call_id) or self._current_assistant_card
-            target_card.append_tool_result(
-                tool_name=tool_name,
-                arguments=arguments or {},
-                result=content,
-                success=success,
-                tool_call_id=tool_call_id,
-                diff=diff_val,
-                echarts=echarts_val,
-            )
+            # 切回快照可能已经显示了结果。只跳过重复行，保留成果栏和订阅者的完整回调。
+            if tool_call_id not in getattr(target_card, "_finished_streaming_ids", ()):
+                target_card.append_tool_result(
+                    tool_call_id=tool_call_id,
+                    tool_name=tool_name,
+                    arguments=arguments or {},
+                    success=success,
+                    result=content,
+                    diff=diff_val,
+                    echarts=echarts_val,
+                )
 
             event_bus().publish(
                 "assistant_card.tool_result",

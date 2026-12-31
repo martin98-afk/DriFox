@@ -183,6 +183,8 @@ _hidden_imports = [
 # 打包排除：由插件自包含 deps/ 提供（codegraph-tools / desktop-automation），
 # 不打进主程序，运行时靠插件 sys.path 注入加载
 _exclude_modules = [
+    # 网页预览由市场插件调用外部 Python，主程序不携带 Playwright 及其驱动。
+    "playwright",
     "PyQt5.QtWebEngine",
     "PyQt5.QtWebEngineWidgets",
     "PyQt5.QtWebEngineCore",

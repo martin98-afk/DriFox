@@ -100,6 +100,7 @@ class Turn:
         self._next_usage = 0.0
         self._live_cost = None
         self._live_ms: float | None = None
+        self._request_active = False
         self.row = _empty(driver)
         self.pending = {}
         self.supplement: Callable[[], dict | None] | None = None
@@ -122,6 +123,9 @@ class Turn:
             if data["status"] == "running":
                 data["elapsed_ms"] = round((monotonic() - self.started) * 1000)
                 self._include_live_usage(data["context"])
+                # 只有模型请求尚未交回 assistant 事件时才显示。工具执行和终态不沿用旧序号。
+                if self._request_active:
+                    data["context"]["active_request"] = data["context"]["sends"]
             return data
 
     def request(self, estimated_input=0, limit=0, *, retry=False):
@@ -129,6 +133,7 @@ class Turn:
             ctx = self.row["context"]
             self.row["revision"] += 1
             self.pending = {}
+            self._request_active = True
             self._live_cost = None
             self._next_usage = 0.0
             self._live_ms = None
@@ -186,6 +191,7 @@ class Turn:
         with self.lock:
             ctx = self.row["context"]
             self.row["revision"] += 1
+            self._request_active = False
             reply, self.pending = self.pending, {}
             if not reply:
                 # 使用自有推理的驱动可以直接上报标准 assistant 事件。

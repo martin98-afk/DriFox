@@ -160,7 +160,9 @@ class SessionModel(ModelExchange):
         for offset, notes in self._steering:
             messages[offset:offset] = notes
         boundary = len(messages)
-        self._set_api_messages_cache(self._serialize_for_api(messages).messages)
+        # 运行时每次都交回完整历史。等钩子放行、上下文投影完成后才序列化，
+        # 避免为 Responses、预读或已被裁剪的历史提前构造整份 Chat 请求。
+        self._set_api_messages_cache(None)
         self._api_messages_built = False
         if self._session_events.before_request(self, messages, review=review):
             raise InterruptedError("请求已中止")
@@ -184,7 +186,8 @@ class SessionModel(ModelExchange):
                 found = True
             else:
                 self._llm_req_t0 = time.monotonic()
-                found, _ = self._make_api_call(messages, use_cache=True)
+                # 此时注入队列可能只向空缓存追加了新增条目，实际请求以完整 messages 为准。
+                found, _ = self._make_api_call(messages, use_cache=False)
                 # 传输重试会重设请求起点，首字耗时与总耗时始终来自同一次推理。
                 self._last_llm_elapsed_ms = (time.monotonic() - self._llm_req_t0) * 1000
         except Exception as exc:

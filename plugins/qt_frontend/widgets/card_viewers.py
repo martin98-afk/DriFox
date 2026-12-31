@@ -1242,6 +1242,29 @@ class CodeWebViewer(ServoView, CardSkeletonMixin):
         except RuntimeError:
             pass
 
+    def update_tool_elapsed(self, durations: dict[str, int]) -> None:
+        """只给仍在页面中的运行行补计时，迟到的节拍不会修改结果行。"""
+        self.page().runJavaScript(f"""
+            (() => {{
+                const seconds = new Map({_js_literal(list(durations.items()))});
+                for (const row of document.querySelectorAll('.tool-streaming-block[data-tool-call-id]')) {{
+                    const value = seconds.get(row.dataset.toolCallId);
+                    let label = row.querySelector('.tool-elapsed');
+                    if (value === undefined) {{
+                        label?.remove();
+                        continue;
+                    }}
+                    if (!label) {{
+                        label = document.createElement('span');
+                        label.className = 'tool-elapsed';
+                        label.style.cssText = 'flex:none;margin-left:8px;color:var(--text-secondary);font-size:0.85em';
+                        row.appendChild(label);
+                    }}
+                    label.textContent = '已运行 ' + value + 's';
+                }}
+            }})()
+        """)
+
     @property
     def _tool_target_id(self) -> str:
         return "tool-content" if self._tool_compact_mode else "content-placeholder"

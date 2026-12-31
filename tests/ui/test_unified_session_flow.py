@@ -1959,6 +1959,87 @@ def _block_types(card) -> list:
     return [b.get("type") for b in (getattr(card, "_content_data", None) or []) if isinstance(b, dict)]
 
 
+def test_long_tool_footer_replaces_stale_generation_speed(runtime_stats_ui, flow, monkeypatch):
+    """上一段思考结束后，运行中的长命令应保持可见，完成后恢复正常流速。"""
+    _, engine = _start_first_turn(flow, monkeypatch)
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    engine.emit("reasoning_content_received", "先跑一次测试")
+    args = {"description": "运行核心测试", "command": "pytest tests/core | tail -5"}
+    engine.emit("tool_call_started", "slow", "bash", args, "turn")
+    qtbot.waitUntil(lambda: "slow" in mw._tool_card_map, timeout=3000)
+    card = mw._current_assistant_card
+    label = card._footer_stat_labels["runtime-insights"]
+    qtbot.waitUntil(lambda: label.text().startswith("工具 "), timeout=4000)
+    assert label.isVisible() and all(x not in label.text() for x in ("t/s", "tail", "运行核心测试"))
+    before = label.text()
+    qtbot.waitUntil(lambda: label.text() != before, timeout=2000)
+    assert label.text().startswith("工具 ")
+    engine.emit("tool_result_received", "slow", "bash", args, {"success": True, "content": "ok"})
+    engine.emit("content_received", "测试完成")
+    qtbot.waitUntil(lambda: not label.text().startswith("工具 "), timeout=2200)
+    engine.emit("stream_finished", "测试完成")
+    qtbot.waitUntil(lambda: not mw._is_streaming)
+
+
+def test_switch_back_during_parallel_tools_restores_wait_and_results(runtime_stats_ui, flow, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from tests.runtime_probe import runtime_port
+
+    session, engine = _start_first_turn(flow, monkeypatch)
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    sid = session.session_id
+    session.messages = [{"role": "user", "content": "第一问"}]
+    mw.history_manager.save_session(messages=session.messages, title="执行中", session_id=sid, project="UI测试项目")
+    mw.history_manager.flush()
+    other = "ui-live-tools-b"
+    _seed_session(mw, other, "会话B", [{"role": "user", "content": "问题 B"}])
+    flow["seeded"].add(other)
+    mw._switch_to_session_by_id(other)
+    qtbot.waitUntil(lambda: mw._current_session_id == other)
+
+    port = runtime_port([], session.messages, {}, agent_runtime=SimpleNamespace(id="parallel"), session_id=sid)
+    port._session_events = SimpleNamespace(turn_id="turn", review=None, evidence=None)
+    port._runtime_audit = lambda: None
+    engine.get_current_worker = lambda: port
+    args = {"description": "运行核心测试"}
+    calls = [{"id": key, "name": "bash", "arguments": args} for key in ("slow", "fast")]
+    port._emit({"type": "assistant", "calls": calls, "reasoning": "检查测试"})
+    port._progress.start("slow")
+    port._progress._tool_phase_marks["slow"]["t0"] = time.monotonic() - 57
+    port._emit({"type": "result", "id": "fast", "ok": True, "text": "83"})
+    mw._switch_to_session_by_id(sid)
+    qtbot.waitUntil(lambda: mw._current_session_id == sid and mw._current_assistant_card is not None)
+    card = mw._current_assistant_card
+
+    def tools():
+        return [(b["tool_call_id"], b["type"]) for b in card._content_data if b.get("tool_call_id")]
+
+    assert tools() == [("slow", "tool_streaming"), ("fast", "tool_result")]
+    assert mw._tool_card_map["slow"] is card
+    assert card._footer_stat_context(streaming=True)["running_tool_s"] >= 57
+    label = card._footer_stat_labels["runtime-insights"]
+    assert label.text().startswith("工具 ") and "t/s" not in label.text()
+    # 再次切走时已有完整运行行。无论命中驻留卡还是重新构建，都要沿用后端计时。
+    start = card._footer_running_tools["slow"][0]
+    mw._switch_to_session_by_id(other)
+    qtbot.waitUntil(lambda: mw._current_session_id == other)
+    mw._switch_to_session_by_id(sid)
+    qtbot.waitUntil(lambda: mw._current_session_id == sid and mw._current_assistant_card is not None)
+    card = mw._current_assistant_card
+    assert card._footer_running_tools["slow"][0] == start
+    assert tools() == [("slow", "tool_streaming"), ("fast", "tool_result")]
+    engine.emit("tool_result_received", "fast", "bash", args, {"success": True, "content": "83"})
+    port._emit({"type": "result", "id": "slow", "ok": False, "text": "timeout"})
+    engine.emit("tool_result_received", "slow", "bash", args, {"success": False, "error": "timeout"})
+    qtbot.waitUntil(lambda: "slow" in card._finished_streaming_ids)
+    assert tools() == [("slow", "tool_result"), ("fast", "tool_result")]
+    assert not card._footer_running_tools
+    engine.emit("stream_finished", "完成")
+    qtbot.waitUntil(lambda: not mw._is_streaming)
+
+
 def test_switch_back_streaming_keeps_tool_and_thinking_blocks(flow):
     """切回后台流式会话：中间折叠的工具与思考完成框必须完整保留。"""
     tm, mw, backend, svc, engines, qtbot = (

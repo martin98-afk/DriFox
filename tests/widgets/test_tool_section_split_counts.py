@@ -206,6 +206,8 @@ def test_native_progress_is_visible_and_retains_reading_position(qtbot):
     render(1)
     first = viewer.findChild(ToolProgressRow)
     qtbot.waitUntil(lambda: not first.visibleRegion().isEmpty())
+    viewer.update_tool_elapsed({"0": 57})
+    assert first.elapsed.isVisible() and first.elapsed.text() == "已运行 57s"
     section = viewer._tool_section
     bar = section._cards_scroll.verticalScrollBar()
     assert bar.maximum() == 0

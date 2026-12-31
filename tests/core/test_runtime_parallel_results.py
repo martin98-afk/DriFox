@@ -51,3 +51,27 @@ def test_child_does_not_checkpoint_unfinished_results():
     initial, completed = checkpoints
     assert initial == []
     assert [row["content"] for row in completed] == ["", "one", "two"]
+
+
+def test_live_batch_snapshot_is_ordered_and_does_not_commit_partial_results():
+    from plugins.session_backend.core.conversation.projection import current_round
+
+    port = runtime_port([], [], {}, agent_runtime=SimpleNamespace(id="parallel"), checkpoint_tools=True)
+    port._session_events = SimpleNamespace(turn_id="turn", review=None, evidence=None)
+    port._runtime_audit = lambda: None
+    calls = [{"id": cid, "name": "bash", "arguments": {"description": cid}} for cid in ("one", "two", "queued")]
+    port._emit({"type": "assistant", "calls": calls})
+    assert len(current_round(port)) == 1
+    for cid in ("one", "two"):
+        port._progress.start(cid)
+    first = current_round(port)
+    assert [row["role"] for row in first] == ["assistant", "tool_running", "tool_running"]
+    port._emit({"type": "result", "id": "two", "ok": False, "text": "timeout"})
+    live = current_round(port)
+    assert live[1] == first[1] and live[1]["arguments"] == {"description": "one"}
+    assert live[2]["tool_call_id"] == "two" and live[2]["success"] is False
+    assert len(port._current_session_messages) == 1 and port.context_preview()[0] is None
+    for cid in ("one", "queued"):
+        port._emit({"type": "result", "id": cid, "ok": True, "text": "done"})
+    assert [row["role"] for row in current_round(port)] == ["assistant", "tool", "tool", "tool"]
+    assert [row["tool_call_id"] for row in port._current_session_messages[1:]] == ["one", "two", "queued"]

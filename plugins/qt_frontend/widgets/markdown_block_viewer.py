@@ -2191,6 +2191,9 @@ class ToolProgressRow(QFrame):
         layout.addWidget(self._preview, 1)
         layout.addWidget(self._count)
         layout.addWidget(self._badge)
+        self.elapsed = QLabel(self)
+        self.elapsed.hide()
+        layout.addWidget(self.elapsed)
         self._awaiting_args = False
         self.update_content(block)
         self.set_active(True)
@@ -2201,6 +2204,9 @@ class ToolProgressRow(QFrame):
         self._count.set_active(active)
 
     def update_content(self, block: Dict[str, Any]) -> None:
+        if getattr(self, "call_id", None) != block.get("tool_call_id"):
+            self.elapsed.hide()
+        self.call_id = block.get("tool_call_id")
         name = block["name"]
         icon = _tool_icon_pixmap(name, "")
         if icon is not None:
@@ -3321,6 +3327,14 @@ class MarkdownBlockViewer(QWidget):
 
     def _refresh_viewer_font(self) -> None:
         """no-op：Qt 控件字体由 QSS 统一管理（refresh_theme 时自动生效）。"""
+
+    def update_tool_elapsed(self, durations: dict[str, int]) -> None:
+        for row in self.findChildren(ToolProgressRow):
+            if row.call_id in durations:
+                row.elapsed.setText(f"已运行 {durations[row.call_id]}s")
+                row.elapsed.show()
+            else:
+                row.elapsed.hide()
 
     def set_tool_progress_blocks(self, blocks) -> None:
         source = blocks if isinstance(blocks, list) else ()

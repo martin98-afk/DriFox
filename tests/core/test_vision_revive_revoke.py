@@ -222,7 +222,8 @@ class TestCompressLRU:
         assert len(_COMPRESS_CACHE) == 0
 
     def test_eviction_maxsize(self, vision_env, monkeypatch):
-        """LRU 上限 4：第 5 条驱逐最早条目。"""
+        """缩小条数上限独立验证驱逐顺序，字节上限另测。"""
+        monkeypatch.setattr(image_utils, "_COMPRESS_CACHE_MAX", 4)
         monkeypatch.setattr(
             image_utils,
             "_compress_impl",

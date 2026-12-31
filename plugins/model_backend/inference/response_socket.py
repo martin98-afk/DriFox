@@ -58,6 +58,17 @@ def _output_items(output):
     return items
 
 
+def _is_final_answer(output):
+    # 调用方已校验至少一个可回放项。只接受可选的推理过程和一条完整的最终回答。
+    last = output[-1]
+    return (
+        last.get("type") == "message"
+        and last.get("status", "completed") == "completed"
+        and last.get("phase") in (None, "final_answer")
+        and all(item.get("type") == "reasoning" for item in output[:-1])
+    )
+
+
 def _connect(url, headers, timeout):
     from websockets.sync.client import connect
 
@@ -74,15 +85,26 @@ def _connect(url, headers, timeout):
 
 
 class ResponsesSocket:
+    idle_seconds = 300
+    lifetime_seconds = 2700
+
     def __init__(self):
         self.socket: Any = None
         self.opened = self.used = self.retry_after = 0.0
-        self.baseline = ()
-        self.properties = self.response_id = None
+        self.clear_prefix()
 
     def clear_prefix(self):
         self.response_id = self.properties = None
         self.baseline = ()
+        self.final_answer = False
+        self.followup = False
+
+    def end_turn(self, allow_followup):
+        # 只允许在原连接上续接完整回答，不保留预热、待执行工具或超长历史的引用。
+        if allow_followup and self.final_answer and self.response_id and len(self.baseline) <= 4096:
+            self.followup = True
+        else:
+            self.clear_prefix()
 
     def close(self):
         socket, self.socket = self.socket, None
@@ -99,7 +121,11 @@ class ResponsesSocket:
         if now < self.retry_after:
             return False
         if self.socket is not None:
-            if now - self.used < 300 and now - self.opened < 2700 and self.socket.close_code is None:
+            if (
+                now - self.used < self.idle_seconds
+                and now - self.opened < self.lifetime_seconds
+                and self.socket.close_code is None
+            ):
                 return True
             self.close()
         try:
@@ -164,9 +190,14 @@ class ResponsesSocket:
             elif fingerprints[: len(self.baseline)] != self.baseline:
                 reason = "prefix_changed"
             elif len(fingerprints) > len(self.baseline):
-                reason = "delta"
+                next_item = items[len(self.baseline)]
+                if self.followup and next_item.get("role") != "user":
+                    reason = "not_followup"
+                else:
+                    reason = "delta"
             else:
                 reason = "unchanged"
+        self.followup = self.final_answer = False
         for _ in range(2):
             payload = dict(body, type="response.create")
             if reason == "delta":
@@ -255,14 +286,18 @@ class _SocketEvents:
             kind = event.get("type")
             if kind == "response.completed":
                 response = event.get("response") or {}
-                self.owner.response_id = None
-                if response.get("id") and response.get("output"):
+                self.owner.clear_prefix()
+                if (
+                    response.get("id") and response.get("output")
+                    and response.get("status", "completed") == "completed" and not response.get("error")
+                ):
                     try:
                         items = _output_items(response["output"])
                         if items:
                             self.owner.baseline = self.fingerprints + tuple(map(_item_digest, items))
                             self.owner.properties = self.properties
                             self.owner.response_id = response["id"]
+                            self.owner.final_answer = _is_final_answer(response["output"])
                     except KeyError, TypeError, AttributeError, ValueError:
                         pass
                 self.owner.used = time.monotonic()

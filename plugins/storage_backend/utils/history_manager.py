@@ -2742,6 +2742,7 @@ class HistoryManager:
             "message_count",
             "last_time",
             "worktree_path",
+            "workdir",
             "metadata",
             "content_version",
             "team_run_id",
