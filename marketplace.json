@@ -986,7 +986,7 @@
         },
         {
             "name": "system-bot",
-            "description": "独立智能体与群聊，支持流式回复、团队协作、记忆、技能和定时任务。",
+            "description": "一个主对话处理多项任务，自动跟进进度、归集文件，支持语音、动态头像和桌面悬浮。",
             "version": "1.0.0",
             "author": "DriFox Contributors",
             "license": "GPL-3.0-or-later",
