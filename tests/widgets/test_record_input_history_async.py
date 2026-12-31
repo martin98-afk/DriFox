@@ -167,3 +167,44 @@ class TestMergeCacheEquivalence:
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("initial", ["ready", "unavailable", "raised"])
+def test_scheduled_history_keeps_submission_order_and_first_send(monkeypatch, initial):
+    from types import SimpleNamespace
+    from plugins.qt_frontend.widgets.conversation import attachment_input_mixin as module
+
+    pending = []
+    rows = [{"text": "早期记录", "attachments": []}]
+
+    def read():
+        if initial == "raised":
+            raise RuntimeError("暂时读不到数据")
+        return list(rows) if initial == "ready" else None
+
+    def write(text, paths):
+        rows.insert(0, {"text": text, "attachments": paths})
+        return True
+
+    def thread(*, target, **kwargs):
+        return SimpleNamespace(start=lambda: pending.append(target))
+
+    monkeypatch.setattr(module, "threading", SimpleNamespace(Thread=thread, Lock=__import__("threading").Lock))
+    mixin = module.AttachmentInputMixin
+    host = SimpleNamespace(
+        session_store=SimpleNamespace(get_input_history=read, add_input_history=write),
+        input_area=SimpleNamespace(load_history=lambda entries: None),
+        _merge_input_history_cache=mixin._merge_input_history_cache,
+    )
+    mixin._record_input_history(host, "第一条", ["a"])
+    initial = "ready"
+    mixin._record_input_history(host, "第二条", ["b"])
+    # 恢复读取时，写入线程尚未得到调度。
+    mixin._load_input_history(host, retry=1)
+    while pending:
+        pending.pop()()
+    assert [row["text"] for row in rows] == ["第二条", "第一条", "早期记录"]
+    assert host._input_history_cache == rows
+    mixin._record_input_history(host, "第三条", [])
+    pending.pop()()
+    assert host._input_history_cache == rows

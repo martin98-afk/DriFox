@@ -1483,6 +1483,7 @@ class ChatBackend:
             except Exception:  # noqa: BLE001 - 状态查询失败按已释放继续清理
                 pass
         self._end_approval(session_id)
+        self.__dict__.get("_retry_tails", {}).pop(session_id, None)
         runner = self._session_runners.pop(session_id, None)
         if runner is None:
             return
@@ -1995,16 +1996,25 @@ class ChatBackend:
         request_id = gate.request_id if gate is not None and name in self._service_bridge_events() else ""
         bridge = self._make_service_bridge(name, session_id, request_id)
 
-        def dispatched(*args, **kwargs):
+        def still_bound():
             current = self._session_runners.get(session_id)
-            if engine is not None and getattr(current, "engine", None) is not engine:
-                return None  # 已释放或被替换的引擎不得再写回历史、重建活动行
+            # 初始化时引擎先安装回调再登记 runner，此时只校验引擎和轮次。
+            return (
+                (runner is None or current is runner)
+                and (engine is None or getattr(current, "engine", None) is engine)
+                and getattr(current, "interjections", None) is gate
+            )
+
+        def dispatched(*args, **kwargs):
             # 同一引擎跨轮复用。旧回调在触及正文、持久化或 UI 前即失效。
-            if getattr(current, "interjections", None) is not gate:
+            if not still_bound():
                 return None
             if request_id and not self._service_instance().is_current_request(session_id, request_id):
                 return None
             result = bridge(*args, **kwargs)
+            # 同步订阅者可能已派发下一轮。正常结束的原轮已释放运行槽，仍需按绑定身份收尾。
+            if not still_bound():
+                return result
             # 会话化后后台会话是常态（团队成员等），引擎回调必须带真实
             # session_id 广播一次，供事件任务按会话/成员匹配；老 trace 信号
             # 只在 UI 绑定会话发出且不带会话 id。
@@ -2025,6 +2035,8 @@ class ChatBackend:
                     self.session_event.emit(str(session_id or ""), event_name, event_payload)
                 except Exception as exc:  # noqa: BLE001 - 信号失败不得打断会话回调
                     logger.debug(f"[ChatBackend] 会话事件广播失败 {str(session_id)[:8]}: {exc}")
+                if not still_bound():
+                    return result
             if self._ui_session_id == session_id:
                 cb = self._ui_callbacks_wrapped.get(name)
                 if cb is not None:
@@ -2124,6 +2136,7 @@ class ChatBackend:
             "stream_started",
             "content_received",
             "reasoning_content_received",
+            "output_phase_finished",
             "messages_updated",
             "stream_finished",
             "error",
@@ -2137,6 +2150,22 @@ class ChatBackend:
             return
         session = getattr(runner, "session", None)
         if session is None:
+            return
+        tails = self.__dict__.setdefault("_retry_tails", {})
+        if name in ("user_added", "stream_finished", "error"):
+            tails.pop(session_id, None)
+        if name == "output_phase_finished":
+            if args and args[0] == "retry":
+                old = self._service_instance().output_phase_tail(session_id, request_id)
+                if old and durable:
+                    # 等首个替代片段再一起提交，避免中途退出时两份都丢失。
+                    tails[session_id] = (request_id, old)
+                elif old and session.messages and session.messages[-1].get("_partial"):
+                    partial = session.messages[-1]
+                    for channel, field in (("text", "content"), ("reasoning", "reasoning_content")):
+                        if suffix := old.get(channel):
+                            partial[field] = (partial.get(field) or "").removesuffix(suffix)
+                    session.bump_messages_version()
             return
         if name == "user_added":
             if durable and not session.is_temp and session.messages:
@@ -2153,8 +2182,10 @@ class ChatBackend:
             if piece and not session.is_temp:
                 field = "reasoning_content" if name == "reasoning_content_received" else "content"
                 model = session.metadata.get("model") or {}
+                pending = tails.pop(session_id, None)
+                options = {"replace_tail": pending[1]} if pending and pending[0] == request_id else {}
                 history.append_stream_part(
-                    session_id, field, piece, model.get("model_name", ""), model.get("config_id", "")
+                    session_id, field, piece, model.get("model_name", ""), model.get("config_id", ""), **options
                 )
             return
         if name in ("stream_finished", "error"):
@@ -2654,7 +2685,9 @@ class ChatBackend:
 
     def _service_bridge_events(self):
         # 保持已运行实例的基础事件集合不变，增量事件与处理方法一同更新。
-        return self._SERVICE_BRIDGE_EVENTS.union(("context_activity",))
+        return self._SERVICE_BRIDGE_EVENTS.union(
+            ("context_activity", "output_phase_finished", "retry_status", "retry_resolved")
+        )
 
     def _wrap_service_bridge(self, name: str, callback: Callable, *, session_id: Optional[str] = None) -> Callable:
         """把引擎回调再包一层：事件先发布到 ConversationService，再跑原 UI 回调。"""
@@ -2734,6 +2767,8 @@ class ChatBackend:
             runner = self.session_runner(sid)
             if runner is not None and (getattr(runner.session, "metadata", None) or {}).get("background_owner"):
                 publish(sid, ev.MESSAGES_UPDATED, {"user_added": True})
+        elif name == "output_phase_finished":
+            publish(sid, ev.OUTPUT_PHASE_FINISHED, {"phase": args[0] if args else ""})
         elif name == "content_received":
             publish(sid, ev.STREAM_CHUNK, {"text": args[0] if args else ""})
         elif name == "reasoning_content_received":
@@ -3527,6 +3562,7 @@ class ChatBackend:
             logger.warning(f"[ChatBackend] 会话 {sid[:8]} 引擎缺失，拒绝发送")
             return False
         if self._chat_engine:
+            kwargs.pop("_submit_request_id", None)
             return self._chat_engine.send_message(text, **kwargs)
         return False
 
@@ -3535,6 +3571,7 @@ class ChatBackend:
         with self._reserve_session_send(sid) as accepted:
             if not accepted:
                 return False
+            submitted_id = kwargs.pop("_submit_request_id", None)
             svc = self._service_instance()
             if svc is None:
                 return bool(runner.engine.send_message(text, **kwargs))
@@ -3542,7 +3579,7 @@ class ChatBackend:
                 logger.warning(f"[ChatBackend] 会话 {sid[:8]} 引擎正忙，拒绝发送")
                 return False
             # 前端在首条提交前即可为等待中的续发绑定请求，重试仍使用独立的请求 ID。
-            request_id = kwargs.pop("_submit_request_id", None) or uuid.uuid4().hex
+            request_id = submitted_id or uuid.uuid4().hex
             blank = not isinstance(text, str) or not text.strip()
             session = getattr(runner, "session", None) or self._session_by_id(sid)
             if session is not None:

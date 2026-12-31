@@ -17,7 +17,10 @@ _OPENAI = "https://api.openai.com/v1"
 def _settings():
     from ..dependencies import plugin_config_store
 
-    defaults = dict(responses_websocket=True, websocket_hosts="", gzip_hosts="", image_files=False, image_kib=0)
+    defaults = dict(
+        responses_websocket=True, websocket_hosts="", gzip_hosts="", image_files=False, image_kib=0,
+        warm_connections=True, responses_prewarm=False, prompt_cache_hosts="",
+    )
     try:
         store = plugin_config_store.PluginConfigStore()
         return {key: store.get("model_backend", key, value) for key, value in defaults.items()}
@@ -43,6 +46,8 @@ class TurnTransport:
         self.image_mode = None
         self.compression_disabled = False
         self.files_disabled = False
+        self.cache_key = None
+        self.cache_rejected = False
 
     def close(self):
         self.ws.close()
@@ -87,10 +92,28 @@ class TurnTransport:
             if base == _CODEX:
                 auth.pop("openai-beta", None)
             self.headers = auth
-        if self.settings["image_files"] and not self.files_disabled and self.files is None and key:
+        if client is not None and self.settings["image_files"] and not self.files_disabled and self.files is None and key:
             from .image_files import ImageFiles
 
             self.files = ImageFiles.for_route(base, protocol, key, auth, config.get("模型名称"), client)
+
+    def select_cache_key(self, session_id, config):
+        # 仅显式启用的 HTTPS 端点。沿用已有路由，避免升级时改变存量会话的缓存分桶。
+        base, protocol, model = self.scope[:3]
+        self.cache_key = None
+        if (
+            session_id and protocol in ("openai_chat", "openai_responses")
+            and "prompt_cache_key" not in config and not self.cache_rejected
+            and _allowed(base, self.settings.get("prompt_cache_hosts", ""))
+        ):
+            material = repr((base, model, session_id)).encode()
+            self.cache_key = "df-" + hashlib.sha256(material).hexdigest()[:40]
+
+    def key_rejected(self, status, detail):
+        return bool(self.cache_key and status in (400, 422) and "prompt_cache_key" in str(detail).lower())
+
+    def can_prewarm(self):
+        return self.ws_url and self.scope[0] in (_OPENAI, _CODEX) and self.settings.get("responses_prewarm")
 
     def observe_encoding(self, url, advertised):
         # RFC 9110 §12.5.3，仅采信同一资源显式声明的请求编码。忽略通配符、带权配置。
@@ -130,6 +153,11 @@ class TurnTransport:
 
     def downgrade(self, error, control):
         status = getattr(error, "status_code", None)
+        if self.key_rejected(status, error):
+            self.cache_rejected = True
+            self.cache_key = None
+            self.ws.close()
+            return True
         if control.metrics.get("encoding") and status == 415:
             self.compression_disabled = True
             return True

@@ -1845,7 +1845,84 @@ class ModelExchange(session_events_api.TurnSignals):
         # 防止 RSS 在多次对话间持续增长不下降
         _compact_process_heap()
 
+    def prime_transport(self):
+        """在请求钩子通过后与上下文投影并行准备连接，不发送对话。"""
+        if (
+            not self.session_id or self._http_client is not None or "_turn_transport" in self.__dict__
+            or self.__dict__.get("_chat_transport") is not None
+            or not str(self.llm_config.get("API_URL") or "").startswith("https://")
+        ):
+            return
+        from ..contracts.request_control import RequestControl
+        from .turn_transport import TurnTransport
+        from .warm_channels import WarmChannels
+
+        try:
+            transport = self._get_chat_transport(self._resolve_transport_id(self.llm_config))
+            if transport.id not in ("openai_chat", "openai_responses", "anthropic_messages"):
+                return
+            impl = transport._impl
+            headers = self._build_auth_headers()
+            probe = TurnTransport()
+            if not probe.settings.get("warm_connections", True):
+                return
+            probe.bind(RequestControl(lambda: False), self.llm_config, transport.id, headers, None)
+            prewarm = None
+            if probe.can_prewarm() and hasattr(impl, "prewarm_options"):
+                prewarm = impl.prewarm_options(self.llm_config, self._cap_max_output_tokens)
+            self._turn_transport = TurnTransport(probe.settings)
+            self._warming = WarmChannels(
+                self.session_id, self.llm_config, transport.id, headers,
+                getattr(impl, "native_http_client", False) is True, probe, prewarm,
+            )
+        except Exception as exc:
+            logger.debug("[ModelTransport] 跳过预连接 {}", type(exc).__name__)
+
+    def _take_channels(self, control, config, protocol, headers, native):
+        from .warm_channels import identity, proxy_fingerprint
+
+        turn = control.transport_session
+        proxy = proxy_fingerprint()
+        key = identity(self.session_id, config, protocol, headers, native, proxy, turn.settings)
+        if warming := self.__dict__.pop("_warming", None):
+            if self._http_client is not None:
+                warming.close()
+                return
+            pair = warming.take(key, control)
+            if pair:
+                self._http_client, ws = pair
+                self._http_client_key = str(config.get("API_KEY") or "")
+                self._http_client_base_url = config["API_URL"]
+                self._http_client_native = native
+                self._http_client_proxy = proxy
+                self._lease_key = key
+                return ws
+        if key != self.__dict__.get("_lease_key"):
+            self.__dict__.pop("_lease_key", None)
+
+    def release_transport(self):
+        """成功结束才交回空闲连接，清除跨用户轮次的响应引用和 Cookie。"""
+        from .warm_channels import idle
+
+        key = self.__dict__.pop("_lease_key", None)
+        turn = self.__dict__.get("_turn_transport")
+        with self._stream_lock:
+            if not key or not turn or self._current_response is not None or self._is_cancelled:
+                return
+            client, self._http_client = self._http_client, None
+        if client is None:
+            return
+        raw = getattr(client, "_client", client)
+        if hasattr(raw, "cookies"):
+            raw.cookies.clear()
+        ws = turn.ws
+        turn.ws = type(ws)()
+        ws.clear_prefix()
+        idle.put(key, (client, ws))
+
     def close_transport(self):
+        if warming := self.__dict__.pop("_warming", None):
+            warming.close()
         if transport := self.__dict__.pop("_turn_transport", None):
             transport.close()
 
@@ -1860,6 +1937,7 @@ class ModelExchange(session_events_api.TurnSignals):
 
         在 run() 的 finally 里调用，把释放留给本 worker 线程；cleanup() 只
         置空引用，不再持有可析构的 client。"""
+        self.__dict__.pop("_lease_key", None)
         if transport := self.__dict__.get("_turn_transport"):
             transport.close()
         with self._stream_lock:
@@ -1899,10 +1977,6 @@ class ModelExchange(session_events_api.TurnSignals):
         获取或创建复用的 HTTP 客户端。
         避免每次 API 调用都创建新的客户端。
         """
-        # [T22-B1] httpx 延迟化：顶层 import 在启动 critical 泵同步拉起 httpx
-        # （~0.3s），仅本函数与异常路径使用，函数内按需加载
-        import httpx
-
         from ..contracts.request_control import proxy_fingerprint
 
         api_key = str(self.llm_config.get("API_KEY", "") or "")
@@ -1925,22 +1999,9 @@ class ModelExchange(session_events_api.TurnSignals):
             self._close_http_client()
 
         if self._http_client is None:
-            # 无 API key 时剥离 Authorization 头（免 key 匿名调用）：
-            # - 本地免认证端点（auth=none，如 Ollama）服务端不校验 key
-            # - OpenCode 免费模型支持匿名调用，传占位 key 反而 401
-            # - 云端认证端点无 key 时服务端返回 401，走现有错误处理
-            if native:
-                from ..dependencies import model_http
+            from .warm_channels import build_client
 
-                self._http_client = model_http.build_model_http_client()
-            else:
-                from ..dependencies import http_client
-
-                self._http_client = http_client.build_openai_client(
-                    api_key=api_key,
-                    base_url=base_url or None,
-                    timeout=httpx.Timeout(600.0, connect=60.0),
-                )
+            self._http_client = build_client(api_key, base_url, native)
             self._http_client_native = native
             self._http_client_proxy = proxy
             self._http_client_key = api_key
@@ -2038,14 +2099,27 @@ class ModelExchange(session_events_api.TurnSignals):
                                 observe(sid, self.id, body)
 
                         options["request_observer"] = capture
+                    control = current_request()
+                    ws = None
+                    if control and control.transport_session and (
+                        "_warming" in self._worker.__dict__ or "_lease_key" in self._worker.__dict__
+                    ):
+                        ws = self._worker._take_channels(
+                            control, llm_config, self.id, auth_headers, getattr(impl, "native_http_client", False) is True
+                        )
                     client = (
                         self._worker._get_http_client(native=True)
                         if getattr(impl, "native_http_client", False) is True
                         else self._worker._get_http_client()
                     )
-                    control = current_request()
                     if control and (turn := control.transport_session):
                         turn.bind(control, llm_config, self.id, auth_headers, client)
+                        turn.select_cache_key(getattr(self._worker, "session_id", ""), llm_config)
+                        if ws is not None:
+                            if "_lease_key" in self._worker.__dict__:
+                                turn.ws = ws
+                            else:
+                                ws.close()
                     return impl.create_stream(
                         llm_config,
                         messages,

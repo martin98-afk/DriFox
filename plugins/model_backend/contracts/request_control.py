@@ -114,6 +114,8 @@ class RequestControl:
         self.sent += 1
         self.started = time.monotonic()
         self.metrics.clear()
+        if self.sent == 1:
+            self.metrics.update(getattr(self, "preparation", {}))
         self.response_started = False
 
     def can_retry(self, error: Exception) -> bool:

@@ -62,18 +62,27 @@ def test_empty_stream_runtime(ui_app, qtbot, monkeypatch, protocols, protocol):
         window.backend.error_occurred.connect(error)
         window.backend.conversation_error.connect(error)
         try:
+            sid = window._current_session_id
             window._on_send_clicked("empty stream probe")
             qtbot.waitUntil(lambda: bool(calls), timeout=10000)
             qtbot.waitUntil(lambda: not window._is_streaming, timeout=12000)
-            qtbot.wait(100)
-            visible = [
-                w.get_plain_text()
-                for i in range(window.chat_layout.count())
-                if isinstance(w := window.chat_layout.itemAt(i).widget(), MessageCard)
-            ]
-            state = window.backend.session_snapshot(window._current_session_id)
+            qtbot.waitUntil(
+                lambda: any(
+                    isinstance(card := window.chat_layout.itemAt(i).widget(), MessageCard)
+                    and card.role == "assistant"
+                    and card.error
+                    and card._error_card is not None
+                    and not card._error_card.isHidden()
+                    and "空响应" in card._error_card._raw_text
+                    for i in range(window.chat_layout.count())
+                ),
+                timeout=3000,
+            )
+            # 错误卡先显示，执行器清理后服务才会释放当前轮的运行槽。
+            qtbot.waitUntil(lambda: not window.backend.session_snapshot(sid)["running"], timeout=3000)
+            state = window.backend.session_snapshot(sid)
             assert len(calls) == 1
-            assert errors or (state.get("activity") or {}).get("state") == "error", (calls, visible)
+            assert errors or (state.get("activity") or {}).get("state") == "error"
         finally:
             window.backend.error_occurred.disconnect(error)
             window.backend.conversation_error.disconnect(error)

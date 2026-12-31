@@ -56,6 +56,7 @@ class PendingRequest:
     followup: bool = False
     # 交接正文仅属于本轮，不进入活动表、快照或前端队列。
     handoff: tuple[str, dict, Any] | None = field(default=None, repr=False)
+    phase_chars: dict[str, int] = field(default_factory=dict, repr=False)
     stopping: bool = field(default=False, repr=False)
     preserve_followups: bool = field(default=False, repr=False)
 
@@ -169,7 +170,7 @@ class ConversationService:
             self.activity_table.remove(session_id)
             self._clear_queue_locked(session_id)
             self._seq.pop(session_id, None)
-            self._completed.pop(session_id, None)
+            self._recent_locked().pop(session_id, None)
             pending = self._pending.pop(session_id, None)
             if isinstance(pending, dict) and pending.get("type") == ev.QUESTION_REQUESTED:
                 self._note_locked(
@@ -219,6 +220,15 @@ class ConversationService:
                 "pending_turn_ids": [r.request_id for r in self._queues.get(session_id, ()) if r.followup],
                 "pending": dict(pending) if pending is not None else None,
             }
+
+    def output_phase_tail(self, session_id, request_id):
+        """仅在重试时读取当前调用的原文，供持久化层核对待替换的尾段。"""
+        with self._lock:
+            run = self._running.get(session_id)
+            if run is None or run.request_id != request_id or not getattr(run, "phase_chars", None):
+                return {}
+            stream = self._runtimes[session_id].stream.invoke("snapshot")
+            return {key: stream.get(key, "")[-size:] for key, size in run.phase_chars.items() if size}
 
     def frontend_snapshot(self, session_id: str) -> dict:
         """同一序号下的快照和未结束的增量内容，允许新前端在生成中接管。"""
@@ -282,14 +292,12 @@ class ConversationService:
             content = str(content or "")
         rid = request_id or uuid.uuid4().hex
         with self._lock:
-            completed = self._completed.get(session_id, ())
-            if any(previous == rid for previous, _, _ in completed):
-                return rid
-            rt = self._ensure_runtime_locked(session_id, self._clock())
-            exclusive = getattr(rt.runner, "exclusive_request_id", "")
-            if exclusive and (rt.runner is not expected_runner or exclusive != rid):
+            rt = self._runtimes.get(session_id)
+            runner = rt.runner if rt is not None else None
+            exclusive = getattr(runner, "exclusive_request_id", "")
+            if exclusive and (runner is not expected_runner or exclusive != rid):
                 raise RuntimeError("本地 API 正在独占执行该会话")
-            if expected_runner is not None and rt.runner is not expected_runner:
+            if expected_runner is not None and runner is not expected_runner:
                 # 本轮终态解除独占后，调用者持有的旧 runner 仍不能借新 owner 提交消息。
                 raise RuntimeError("会话执行归属已变化，请重新连接")
             current = self._running.get(session_id)
@@ -298,8 +306,12 @@ class ConversationService:
             pending = self._queues.get(session_id, ())
             if any(r.request_id == rid for r in pending):
                 return rid
+            completed = self._recent_locked().get(session_id, ())
+            if any(previous == rid for previous, _, _ in completed):
+                return rid
             if followup and parent_request_id and not self._can_follow_locked(session_id, parent_request_id):
                 return ""
+            rt = self._ensure_runtime_locked(session_id, self._clock())
             queue = self._queues.setdefault(session_id, deque())
             queue.append(
                 PendingRequest(
@@ -322,6 +334,12 @@ class ConversationService:
         self._dispatch_all(dispatches)
         return rid
 
+    def _recent_locked(self) -> OrderedDict[str, deque[tuple[str, bool, bool]]]:
+        # 热重载前已存在的服务实例不再经过 __init__。
+        if not hasattr(self, "_completed"):
+            self._completed = OrderedDict()
+        return self._completed
+
     def _can_follow_locked(self, sid: str, parent: str) -> bool:
         """允许跟随原请求及其连续成功的续发。遇到独立新轮、失败或停止即断开。"""
         for request in reversed(self._queues.get(sid, ())):
@@ -336,7 +354,7 @@ class ConversationService:
                 return True
             if not current.followup:
                 return False
-        for rid, ok, followup in reversed(self._completed.get(sid, ())):
+        for rid, ok, followup in reversed(self._recent_locked().get(sid, ())):
             if not ok:
                 return False
             if rid == parent:
@@ -768,11 +786,30 @@ class ConversationService:
                 self.__dict__.setdefault("_context_activities", {})[session_id] = activity
             elif rt.run_active and event_type in (ev.STREAM_CHUNK, ev.REASONING):
                 key = "text" if event_type == ev.STREAM_CHUNK else "reasoning"
-                rt.stream.invoke("append", key, str(payload.get("text") or ""))
+                text = str(payload.get("text") or "")
+                rt.stream.invoke("append", key, text)
+                if running is not None:
+                    if not hasattr(running, "phase_chars"):
+                        running.phase_chars = {}
+                    running.phase_chars[key] = running.phase_chars.get(key, 0) + len(text)
+            elif rt.run_active and event_type == ev.OUTPUT_PHASE_FINISHED and running is not None:
+                sizes = getattr(running, "phase_chars", {})
+                if payload.get("phase") == "retry" and sizes:
+                    # 仅重试路径合并快照。已确认的工具轮保留在同一个回复里。
+                    stream = rt.stream.invoke("snapshot")
+                    rt.stream.invoke("clear")
+                    for key, text in stream.items():
+                        if size := sizes.get(key):
+                            text = text[:-size]
+                        if text:
+                            rt.stream.invoke("append", key, text)
+                sizes.clear()
         subscriptions = tuple(rt.subscriptions) if rt is not None else ()
         # RUN_STARTED 仅表示占槽。确认引擎启动后才移除队列卡，预处理失败时保留尚未写入的提问。
         if (
-            running is not None and running.followup and not event.get("dropped")
+            running is not None
+            and running.followup
+            and not event.get("dropped")
             and event_type in (ev.STREAM_STARTED, ev.RUN_FINISHED, ev.RUN_STOPPED)
         ):
             accepted = event_type == ev.STREAM_STARTED or (event_type == ev.RUN_FINISHED and payload.get("ok", True))
@@ -780,7 +817,8 @@ class ConversationService:
                 from .message_content import user_turn_id
 
                 session = getattr(rt.runner, "session", None) if rt else None
-                accepted = any(user_turn_id(m) == running.request_id for m in getattr(session, "messages", ()))
+                messages = getattr(session, "messages", None) or ()
+                accepted = any(user_turn_id(m) == running.request_id for m in reversed(messages))
             event["followup_accepted"] = accepted
         # 窗口切走会取消视图订阅，排队卡仍由原窗口持有。
         queue_event = event.get("dropped") or "followup_accepted" in event
@@ -839,11 +877,12 @@ class ConversationService:
     def _finish_run_locked(self, session_id: str, succeeded: bool) -> None:
         if run := self._running.pop(session_id, None):
             # 与派发共用锁，先登记完成再允许监听者重入。冷却释放后仍能去重。
-            recent = self._completed.setdefault(session_id, deque(maxlen=128))
+            completed = self._recent_locked()
+            recent = completed.setdefault(session_id, deque(maxlen=128))
             recent.append((run.request_id, succeeded, run.followup))
-            self._completed.move_to_end(session_id)
-            if len(self._completed) > 256:
-                self._completed.popitem(last=False)
+            completed.move_to_end(session_id)
+            if len(completed) > 256:
+                completed.popitem(last=False)
             turns.release(self, (session_id, run.request_id))
         rt = self._runtimes.get(session_id)
         if rt is not None:

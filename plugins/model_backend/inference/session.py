@@ -164,6 +164,7 @@ class SessionModel(ModelExchange):
         self._api_messages_built = False
         if self._session_events.before_request(self, messages, review=review):
             raise InterruptedError("请求已中止")
+        self.prime_transport()
         if boundary < len(messages):
             self._steering.append((boundary, messages[boundary:]))
         return messages

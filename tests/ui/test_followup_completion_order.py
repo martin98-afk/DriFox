@@ -16,7 +16,7 @@ def send_queue(mw, text):
 @pytest.mark.parametrize("terminal", ["error", "stream_finished"])
 def test_finish_between_enter_and_dispatch(flow, monkeypatch, terminal):
     mw, qtbot = flow["mw"], flow["qtbot"]
-    _, engine = _start_first_turn(flow, monkeypatch)
+    session, engine = _start_first_turn(flow, monkeypatch)
     send_queue(mw, "第二条")
     engine.emit(terminal, "第一轮终态")
     qtbot.wait(220)
@@ -26,6 +26,7 @@ def test_finish_between_enter_and_dispatch(flow, monkeypatch, terminal):
         engine.emit("stream_finished", "结束")
     if terminal == "error":
         assert actual == ["第一问"], (actual, draft)
+        assert_failed_entry(mw, session.session_id, "第二条")
     else:
         assert (actual, draft) == (["第一问", "第二条"], "")
 
@@ -54,6 +55,8 @@ def test_late_followup(flow, monkeypatch, terminal):
         engine.emit("stream_finished", "结束")
     expected = ["第一问", "迟到的续发"] if terminal == "stream_finished" else ["第一问"]
     assert actual == expected
+    if terminal != "stream_finished":
+        assert_failed_entry(mw, sid, "迟到的续发")
 
 
 @pytest.mark.parametrize("terminal", ["error", "stream_finished"])
@@ -83,3 +86,27 @@ def test_finish_before_acceptance_callback(flow, monkeypatch, terminal):
         engine.emit("stream_finished", "结束")
     expected = ["第一问", "回执之前排队"] if terminal == "stream_finished" else ["第一问"]
     assert actual == expected
+    if terminal == "error":
+        assert_failed_entry(mw, sid, "回执之前排队")
+
+
+def assert_failed_entry(mw, sid, text):
+    entries = mw._pending_entries_for(sid)
+    assert [(entry["text"], entry["state"]) for entry in entries] == [(text, "failed")]
+
+
+def test_finish_does_not_consume_new_draft_and_attachment(flow, monkeypatch, tmp_path):
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    _, engine = _start_first_turn(flow, monkeypatch)
+    send_queue(mw, "第二条")
+    mw.input_area.setPlainText("新草稿")
+    attachment = tmp_path / "下一问.txt"
+    attachment.touch()
+    assert mw._add_attachment(str(attachment))
+    engine.emit("stream_finished", "第一轮终态")
+    qtbot.waitUntil(lambda: len(engine.sent) == 2)
+    assert [text for text, _ in engine.sent] == ["第一问", "第二条"]
+    assert mw.input_area.toPlainText() == "新草稿"
+    assert str(attachment) in mw._attachments
+    mw._clear_attachments()
+    engine.emit("stream_finished", "结束")

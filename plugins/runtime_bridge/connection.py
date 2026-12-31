@@ -780,6 +780,8 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             if self._interjections:
                 self._interjections.close()
         try:
+            if not error and not self._is_cancelled and (release := getattr(self._client, "release_transport", None)):
+                release()
             if close_transport := getattr(self._client, "close_transport", None):
                 close_transport()
             if self._observation:

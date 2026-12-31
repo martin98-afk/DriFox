@@ -118,11 +118,18 @@ def _fit_tools(tools: list[dict], pins: set[str], model: str, budget: int) -> li
     return [s for name, s in by_name.items() if name in keep]
 
 
-def conversation_tools(schemas: list[dict], *, settings=None, direct_names=None, allow_mcp=True) -> list[dict]:
+def conversation_tools(
+    schemas: list[dict], *, settings=None, direct_names=None, allow_mcp=True, compact=False
+) -> list[dict]:
     """会话快照只投影已获准的定义，不提前读取或公布服务目录。"""
     from ..dependencies import base_settings
 
     cfg = settings if settings is not None else base_settings()
     if not allow_mcp or not cfg.mcp_enabled.value:
         schemas = [s for s in schemas if not s["function"]["name"].startswith("mcp__")]
-    return project_tools(schemas, cfg, direct_names=direct_names)
+    tools = project_tools(schemas, cfg, direct_names=direct_names)
+    if compact and direct_names is None and cfg.tool_loading.value == "auto":
+        if can_defer(s["function"]["name"] for s in tools):
+            deferred = {"show_artifacts", "capture_preview", "mcp_manage"} - pinned_names(cfg)
+            return [s for s in tools if s["function"]["name"] not in deferred]
+    return tools

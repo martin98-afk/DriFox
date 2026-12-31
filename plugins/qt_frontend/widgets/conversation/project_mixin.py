@@ -75,13 +75,19 @@ class _ProjectUrlImportThread(QThread):
             self.finished.emit("", str(e))
 
 
+def _file_export_notice(skipped):
+    if not skipped:
+        return ""
+    return "项目包未包含全部文件（" + "，".join(f"{reason} × {count}" for reason, count in skipped.items()) + "）"
+
+
 class _ProjectExportThread(QThread):
     """后台线程：导出项目为 .drifox_project 压缩包，避免大项目 UI 冻结。
 
-    exportDone 信号携带 (zip_path, error)，二者有且仅有一个非空。
+    exportDone 信号携带文件路径、错误和跳过文件的原因统计。
     """
 
-    exportDone = pyqtSignal(str, str)
+    exportDone = pyqtSignal(str, str, object)
 
     def __init__(self, history_manager, project_name: str, root_dir: str, output_path: str = ""):
         super().__init__()
@@ -92,13 +98,15 @@ class _ProjectExportThread(QThread):
 
     def run(self):
         try:
-            zip_path = self._hm.export_project_archive(self._project_name, self._root_dir, self._output_path)
-            if zip_path:
-                self.exportDone.emit(zip_path, "")
+            result = self._hm.export_project_archive(
+                self._project_name, self._root_dir, self._output_path, with_summary=True
+            )
+            if result:
+                self.exportDone.emit(result["path"], "", result.get("skipped_files"))
             else:
-                self.exportDone.emit("", f"项目「{self._project_name}」无会话或导出异常")
+                self.exportDone.emit("", f"项目「{self._project_name}」无会话或导出异常", None)
         except Exception as e:
-            self.exportDone.emit("", str(e))
+            self.exportDone.emit("", str(e), None)
 
 
 class _ProjectImportOptionDialog(MaskDialogBase):
@@ -1052,12 +1060,14 @@ class ProjectMixin(ConversationHost):
         if self.backend and self.backend.session_store:
             root_dir = self._build_project_root_dir_map([project_name]).get(project_name, "")
         self._export_thread = _ProjectExportThread(self.history_manager, project_name, root_dir, save_path)
-        self._export_thread.exportDone.connect(lambda zp, err: self._on_project_export_done(zp, err, project_name))
+        self._export_thread.exportDone.connect(
+            lambda zp, err, skipped: self._on_project_export_done(zp, err, project_name, skipped)
+        )
         self._export_thread.finished.connect(self._export_thread.deleteLater)
         self._export_thread.finished.connect(lambda: setattr(self, "_export_thread", None))
         self._export_thread.start()
 
-    def _on_project_export_done(self, zip_path: str, error: str, project_name: str):
+    def _on_project_export_done(self, zip_path: str, error: str, project_name: str, skipped=None):
         """后台导出完成回调（主线程）"""
 
         if error:
@@ -1069,16 +1079,18 @@ class ProjectMixin(ConversationHost):
             )
             return
 
-        self._on_export_local(zip_path, project_name)
+        self._on_export_local(zip_path, project_name, skipped)
 
-    def _on_export_local(self, zip_path: str, project_name: str):
+    def _on_export_local(self, zip_path: str, project_name: str, skipped=None):
         """导出到本地：保存到默认路径，自动打开文件夹"""
         try:
             path = Path(zip_path)
-            InfoBar.success(
-                title="",
-                content=f"项目「{project_name}」已导出到: {path}",
-                duration=3000,
+            notice = _file_export_notice(skipped)
+            notify = InfoBar.warning if notice else InfoBar.success
+            notify(
+                title=notice,
+                content=f"项目「{project_name}」已导出到 {path}",
+                duration=6500 if notice else 3000,
                 parent=TabManagerWindow.get_instance() or self.window(),
             )
             event_bus().publish(base_events.EV_PROJECT_EXPORTED, project=project_name, path=zip_path, url="")
@@ -1130,7 +1142,8 @@ class ProjectMixin(ConversationHost):
             self._refresh_project_selector()
             self._notify_history_data_changed()
         if summaries is not None:
-            notify = InfoBar.success if success_count == len(files) else InfoBar.warning
+            complete = success_count == len(files) and not any(line.startswith("⚠ ") for line in summaries)
+            notify = InfoBar.success if complete else InfoBar.warning
             notify(
                 title=f"已导入 {success_count} / {len(files)} 个项目",
                 content="\n".join(summaries),
@@ -1194,15 +1207,31 @@ class ProjectMixin(ConversationHost):
         # 批量导入只更新一条摘要，保留失败文件名与每个恢复路径。
         def feedback(show, message, duration=5000):
             if summaries is not None:
-                summaries.append(f"{Path(zip_path).name} · {message}")
+                prefix = "" if show == InfoBar.success else "⚠ "
+                summaries.append(f"{prefix}{Path(zip_path).name} · {message}")
                 return
             show(title="", content=message, duration=duration, parent=TabManagerWindow.get_instance() or self.window())
 
         try:
             result = self.history_manager.import_project_archive(zip_path)
-            if result and result.get("session_count", 0) > 0:
+            if result and (result.get("session_count") or result.get("total")):
                 project_name = (result.get("project_name") or "导入项目")[:40]
-                summary = f"项目「{project_name}」导入成功（{result['session_count']} 个会话）"
+                count = result["session_count"]
+                summary = f"项目「{project_name}」已导入 {count} / {result.get('total', count)} 个会话"
+                if result.get("copies"):
+                    summary += f"，其中 {result['copies']} 个另存为副本，原会话已保留"
+                warnings = []
+                if result.get("missing"):
+                    warnings.append(f"项目包缺少 {result['missing']} 个会话文件")
+                for key, label in (("pending", "等待重试"), ("failed", "导入失败"), ("file_errors", "文件解包失败")):
+                    items = result.get(key)
+                    if items:
+                        names = "、".join(Path(item).name for item in items[:3])
+                        warnings.append(f"{len(items)} 项{label}（{names}{'…' if len(items) > 3 else ''}）")
+                if result.get("skipped_files"):
+                    warnings.append(_file_export_notice(result["skipped_files"]))
+                if warnings:
+                    summary += "\n" + "\n".join(warnings)
 
                 # ── 项目文件恢复 ──
                 extract_dir = result.get("extract_dir")
@@ -1226,8 +1255,10 @@ class ProjectMixin(ConversationHost):
                         feedback(InfoBar.warning, f"{summary}\n文件恢复失败，暂存位置为 {extract_dir}")
                         return True
 
-                feedback(InfoBar.success, summary, 5000 if extract_dir else 3000)
-                return True
+                feedback(
+                    InfoBar.warning if warnings else InfoBar.success, summary, 6500 if warnings or extract_dir else 3000
+                )
+                return bool(count)
             feedback(InfoBar.warning, "导入失败，压缩包中没有有效的会话数据", 3000)
             return False
         except Exception as e:

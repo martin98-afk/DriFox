@@ -77,12 +77,40 @@ def _prepare_request(request: httpx.Request) -> None:
         request.stream = _Upload(body)
 
 
+class _SSETail(httpx.SyncByteStream):
+    """SDK 收到 [DONE] 会提前 close。保留迭代器，在归还连接前读到 HTTP 报文边界。"""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.iterator = None
+
+    def __iter__(self):
+        self.iterator = iter(self.stream)
+        return self.iterator
+
+    def close(self):
+        try:
+            control = request_control.current_request()
+            if self.iterator is not None and control and not control.cancelled():
+                _NetworkStream.drain_response_tail(self.iterator)
+        finally:
+            self.iterator = None
+            self.stream.close()
+
+
 def _response_headers(response: httpx.Response) -> None:
     control = request_control.current_request()
     if control:
         control.response_started = response.is_success
         if control.metrics.get("channel") == "http":
             control.mark("headers_ms")
+            if (
+                response.is_success
+                and response.headers.get("content-type", "").lower().startswith("text/event-stream")
+                and isinstance(response.extensions.get("network_stream"), _NetworkStream)
+                and isinstance(response.stream, httpx.SyncByteStream)
+            ):
+                response.stream = _SSETail(response.stream)
             if response.is_success and control.transport_session and "accept-encoding" in response.headers:
                 control.transport_session.observe_encoding(response.request.url, response.headers["accept-encoding"])
 
@@ -100,7 +128,7 @@ class _NetworkStream(httpcore.NetworkStream):
         self._inner.close()
 
     @staticmethod
-    def drain_response_tail(lines: Iterator[str]) -> None:
+    def drain_response_tail(lines: Iterator[str] | Iterator[bytes]) -> None:
         """SSE 结束后读到 HTTP 报文边界才可复用连接。异常尾段直接丢弃连接。"""
         token = _TAIL_DEADLINE.set(time.monotonic() + 0.05)
         try:

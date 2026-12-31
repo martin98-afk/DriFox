@@ -1,7 +1,7 @@
 """把后台正在生成的一轮投影为可渲染的消息。"""
 
 
-def current_round(worker, session=None) -> list:
+def current_round(worker, session=None, *, phase_chars=None) -> list:
     """取 worker 当前轮的完整消息：已完成工具轮次 + 当前 API 调用的 partial。"""
     from datetime import datetime
 
@@ -35,6 +35,8 @@ def current_round(worker, session=None) -> list:
             rc = ""
         if isinstance(rc, str):
             reasoning = rc
+    if phase_chars is not None:
+        phase_chars.update(text=len(text), reasoning=len(reasoning))
     if reasoning or text:
         # 去掉尾部 _partial：内容由 worker 当前 API 调用状态重建（更实时）
         while base and isinstance(base[-1], dict) and base[-1].get("_partial"):

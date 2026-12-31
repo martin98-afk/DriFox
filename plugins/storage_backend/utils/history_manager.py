@@ -12,8 +12,8 @@
 import copy
 import os
 import re
-import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -882,9 +882,10 @@ class HistoryManager:
         # 更新内存缓存（结构锁内完成查找+替换，防并发插入导致误删他条记录）
         with self._history_lock:
             self._invalidate_snapshot(new_session_id)
-            session_record["_inherit_columns"] = [
-                key for key, keep in (("pinned", preserve_pin), ("project", preserve_project)) if keep
-            ]
+            if self.writes_message_log:
+                session_record["_inherit_columns"] = [
+                    key for key, keep in (("pinned", preserve_pin), ("project", preserve_project)) if keep
+                ]
             existing_index = self.find_index_by_session_id(new_session_id)
 
             current = None
@@ -2370,68 +2371,11 @@ class HistoryManager:
                 logger.warning(f"[HistoryManager] 导入失败，非法的会话数据格式: {file_path}")
                 return None
 
-            # 规范化会话数据
             session = self._normalize_single_session(data)
-
-            # 检查是否已存在相同 session_id 的会话
-            existing_session_id = session.get("session_id")
-            if existing_session_id:
-                if self.find_index_by_session_id(existing_session_id) is not None:
-                    # 更新已存在的会话，移动到列表开头以保持与 SQLite ORDER BY updated_at DESC 一致
-                    with self._history_lock:
-                        index = self.find_index_by_session_id(existing_session_id)
-                        if index is not None:
-                            self._history_sessions.pop(index)
-                        self._history_sessions.insert(0, session)
-                        self._history_by_id[existing_session_id] = session
-                    self._mark_cache_dirty()
-                    self._schedule_save(existing_session_id)
-                    logger.info(f"[HistoryManager] 更新已存在的会话: {existing_session_id}")
-                else:
-                    # 检查归档目录中是否已有该会话（避免重复导入归档文件）
-                    # 🛡️ 排除当前正在导入的文件自身，避免「自己的影子」触发 session_id 重生成
-                    archived_files = []
-                    for pattern in (
-                        f"*{existing_session_id}*.json",
-                        f"*{existing_session_id}*{ARCHIVE_SUFFIX}",
-                    ):
-                        archived_files.extend(
-                            f for f in self.archive_dir.glob(pattern) if str(f) != file_path
-                        )
-                    if archived_files:
-                        logger.warning(
-                            f"[HistoryManager] 该会话已在归档目录中: {existing_session_id} ({len(archived_files)} 个其他文件)"
-                        )
-                        # 生成新的 session_id 以避免冲突
-                        session["session_id"] = uuid.uuid4().hex[:8]
-                        session["title"] = f"[导入] {session.get('title', '新对话')}"
-
-                    # 添加到内存缓存顶部
-                    with self._history_lock:
-                        self._history_sessions.insert(0, session)
-                        self._history_by_id[session["session_id"]] = session
-                        evicted = self._history_sessions[self._history_limit:]
-                        if evicted:
-                            for s in evicted:
-                                self._index_remove(s.get("session_id"))
-                            self._history_sessions = self._history_sessions[: self._history_limit]
-                    self._mark_cache_dirty()
-                    self._schedule_save(session["session_id"])
-                    logger.info(f"[HistoryManager] 导入新会话: {session['session_id']}")
-            else:
-                # 没有 session_id，生成一个新的
-                session["session_id"] = uuid.uuid4().hex[:8]
-                with self._history_lock:
-                    self._history_sessions.insert(0, session)
-                    self._history_by_id[session["session_id"]] = session
-                    evicted = self._history_sessions[self._history_limit:]
-                    if evicted:
-                        for s in evicted:
-                            self._index_remove(s.get("session_id"))
-                        self._history_sessions = self._history_sessions[: self._history_limit]
-                self._mark_cache_dirty()
-                self._schedule_save(session["session_id"])
-
+            self._import_record(session, source=Path(file_path))
+            if not self._use_sqlite:
+                # 仅内存模式没有落盘确认，调用方必须保留原始文件。
+                return dict(session, _keep_source=True)
             return session
 
         except json.JSONDecodeError as e:
@@ -2441,19 +2385,63 @@ class HistoryManager:
             logger.error(f"[HistoryManager] 导入失败: {e}")
             return None
 
+    def _import_record(self, session, *, source=None, bundle=None):
+        """导入是新增操作。已存在的 ID 不直接替换，库外的旧会话也要检查。"""
+        sid = session["session_id"]
+        with self._history_lock:
+            present = sid in self._history_by_id or sid in self._failed_records
+            if not present and self._use_sqlite:
+                present = self.get_session_header(sid, allow_full_read=False) is not None
+            if source is not None and not present:
+                present = any(
+                    path != source and archive_stem(path).endswith("_" + sid)
+                    for path in archive_paths(self.archive_dir)
+                )
+            copied = present or self.is_archiving(sid)
+            if copied:
+                sid = session["session_id"] = uuid.uuid4().hex
+                session["title"] = f"[导入副本] {session['title']}"
+            if bundle is not None:
+                from .project_transfer import restore_images
+
+                restore_images(bundle, session, base_paths.get_app_data_dir())
+            self._invalidate_snapshot(sid)
+            self._history_sessions.insert(0, session)
+            self._history_by_id[sid] = session
+            self._mark_cache_dirty()
+            try:
+                if self._use_sqlite and not self.writes_message_log:
+                    # 恢复成功后界面会删除原归档，旧存储也必须等写入确认。
+                    with self._save_write_lock:
+                        if not self._session_store.save_session(copy.deepcopy(session)):
+                            raise OSError("导入会话未能写入磁盘")
+                    self._refresh_db_signature()
+                elif self.writes_message_log:
+                    self._schedule_save(sid)
+            except Exception:
+                # 已登记的失败写入仍归重试队列处理。未受理的记录不能出现在已导入列表。
+                if sid not in self._failed_records:
+                    self._history_sessions = [r for r in self._history_sessions if r["session_id"] != sid]
+                    self._mark_cache_dirty()
+                raise
+            if len(self._history_sessions) > self._history_limit:
+                for evicted in self._history_sessions[self._history_limit:]:
+                    self._index_remove(evicted.get("session_id"))
+                del self._history_sessions[self._history_limit:]
+            return copied
+
     def _normalize_single_session(self, data: Dict) -> Dict:
         """规范化单个会话数据"""
         fallback_ts = data.get("last_time") or data.get("saved_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         # 规范化消息
-        messages = data.get("messages", [])
-        if isinstance(messages, list):
-            messages = self._ensure_message_timestamps(
-                merge_session_messages(messages),
-                fallback_ts,
-            )
-        else:
-            messages = []
+        raw = data.get("messages")
+        if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
+            raise ValueError("导入文件缺少有效的消息列表")
+        messages = merge_session_messages(raw)
+        if len(messages) != len(raw):
+            raise ValueError("部分消息无法还原，保留原文件")
+        messages = self._ensure_message_timestamps(messages, fallback_ts)
 
         # 构建规范化会话
         session = {
@@ -2469,6 +2457,17 @@ class HistoryManager:
             "project": data.get("project", "默认项目"),
             "context_usage": base_tokens.count_messages_tokens(messages),
         }
+
+        session.update(
+            user_edited_title=bool(data.get("user_edited_title")),
+            pinned=bool(data.get("pinned")),
+            metadata=dict(data.get("metadata") or {}),
+            last_user_ts=extract_last_user_ts(messages),
+            preview=extract_message_preview(messages),
+        )
+        for field in ("team_name", "team_run_id", "agent_name", "team_members", *_API_USAGE_FIELDS):
+            if field in data:
+                session[field] = data[field]
 
         return session
 
@@ -3442,13 +3441,22 @@ class HistoryManager:
             metadata=dict(existing.get("metadata") or {}),
         )
         with self._history_lock:
+            if self._history_by_id.get(session_id) is not existing:
+                return False
             index = self.find_index_by_session_id(session_id)
             if index is not None:
                 self._history_sessions.pop(index)
             self._invalidate_snapshot(session_id)
             self._history_sessions.insert(0, cleared)
             self._history_by_id[session_id] = cleared
-        self._mark_cache_dirty()
+            self._mark_cache_dirty()
+            if self.writes_message_log:
+                try:
+                    cleared["_inherit_columns"] = ["pinned", "project"]
+                    self._schedule_save(session_id, previous=existing)
+                    return True
+                except OSError:
+                    return False
 
         # 该会话若已有排队中的延迟保存，先作废：目标记录已被替换为清空版，
         # 留着只会在清空写盘后再跑一次同内容（多余），且 pending 期间调用方
@@ -3456,14 +3464,6 @@ class HistoryManager:
         if self._pending_save_session_id == session_id:
             self._pending_save_session_id = None
             self._cancel_save_timer()
-
-        if self.writes_message_log:
-            try:
-                cleared["_inherit_columns"] = ["pinned", "project"]
-                self._schedule_save(session_id, previous=existing)
-                return True
-            except OSError:
-                return False
 
         try:
             ok = bool(self._session_store.save_session(cleared))
@@ -3508,6 +3508,8 @@ class HistoryManager:
         record = self._failed_records.get(sid)
         try:
             if record is not None:
+                fields = ("title", "user_edited_title", "project", "pinned")
+                before = tuple(record.get(key) for key in fields)
                 if not self._session_store.save_session(record):
                     raise OSError("会话更新未提交")
                 self._failed_records.pop(sid)
@@ -3521,7 +3523,7 @@ class HistoryManager:
                             cached[key] = record[key]
                         cached.pop("_expected_content_version", None)
                         cached.pop("_inherit_columns", None)
-                    if sid not in self._streaming_ids and cached is not record:
+                    if cached is not record or before != tuple(record[key] for key in fields):
                         self._mark_cache_dirty()
                 if sid not in self._failed_parts:
                     self._streaming_ids.discard(sid)
@@ -3532,7 +3534,10 @@ class HistoryManager:
                 committed = 0
                 try:
                     for part in pieces:
-                        if not self._session_store.append_stream_part(sid, *part):
+                        append = self._session_store.append_stream_part
+                        if len(part) == 5:
+                            append = self._session_store.replace_stream_tail
+                        if not append(sid, *part):
                             raise OSError("流式片段未提交")
                         committed += 1
                 finally:
@@ -3556,10 +3561,13 @@ class HistoryManager:
                 self._retry_later()
             return False
 
-    def append_stream_part(self, sid: str, field: str, piece: str, model: str, config: str) -> bool:
+    def append_stream_part(self, sid: str, field: str, piece: str, model: str, config: str, *, replace_tail=None) -> bool:
         with self._history_lock:
             self._streaming_ids.add(sid)
-            self._failed_parts.setdefault(sid, []).append((field, piece, model, config))
+            part = (field, piece, model, config)
+            if replace_tail and callable(getattr(self._session_store, "replace_stream_tail", None)):
+                part = (*part, replace_tail)
+            self._failed_parts.setdefault(sid, []).append(part)
             return self._commit_pending(sid)
 
     @staticmethod
@@ -3594,7 +3602,8 @@ class HistoryManager:
                 # None 表示仅创建。空字符串是升级前已存在的旧会话版本。
                 if "content_version" in (previous or {}):
                     record["content_version"] = previous["content_version"]
-                if not previous or "content_version" in record:
+                if not previous or "content_version" in record or "_expected_content_version" in previous:
+                    # 首次创建尚在重试时，后续编辑也必须保持仅创建语义。
                     record["_expected_content_version"] = record.get("content_version")
                 self._failed_records[session_id] = record
                 if not self._commit_pending(session_id, report_conflict=True):
@@ -3763,6 +3772,8 @@ class HistoryManager:
                 current = self._db_signature()
                 previous = self._db_signature_stored
                 # SQLite 签名第三项才是本连接计数。不能用本地写入确认尚未读取的外部变更。
+                if previous is None and self._history_loaded:
+                    return
                 if current and previous and len(current) == len(previous) == 3 and current[:2] != previous[:2]:
                     return
                 self._db_signature_stored = current
@@ -4019,8 +4030,8 @@ class HistoryManager:
     # ============================================================
 
     def export_project_archive(
-        self, project_name: str, root_dir: str = "", output_path: str = ""
-    ) -> Optional[str]:
+        self, project_name: str, root_dir: str = "", output_path: str = "", *, with_summary=False
+    ) -> str | dict | None:
         """将项目完整导出为 ZIP 压缩包
 
         包含：
@@ -4034,7 +4045,7 @@ class HistoryManager:
             output_path: 导出目标路径（空则写到默认 share/projects 目录）
 
         Returns:
-            ZIP 文件路径，失败返回 None
+            默认返回 ZIP 文件路径，with_summary=True 时返回含路径和跳过原因的清单，失败返回 None
         """
         # 确保会话已加载
         self._ensure_history_loaded()
@@ -4072,9 +4083,13 @@ class HistoryManager:
                     "project_name": project_name,
                     "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "session_count": len(sessions_light),
-                    "version": 1,
+                    "version": 2,
+                    "git_file_count": 0,
+                    "skipped_files": {},
                 }
-                zf.writestr("project.json", json.dumps(base_resources.serialize_for_json(meta), option=json.OPT_INDENT_2))
+                from .project_transfer import pack_images
+
+                packed = set()
 
                 # ── 流式写入会话 JSON（🚀 T4 内存治理）──
                 # 逐条「直查 SQLite（不经过 _history_sessions，因此不产生回填常驻）
@@ -4092,6 +4107,7 @@ class HistoryManager:
                     # 取清单与读取完整正文不是同一次查询；会话移出项目后禁止导出正文。
                     if (session.get("project") or "默认项目") != project_name or session.get("session_id") != sid:
                         raise OSError(f"导出期间会话归属发生变化 {sid}")
+                    pack_images(zf, session, base_paths.get_app_data_dir(), packed)
                     session_id = session.get("session_id", uuid.uuid4().hex[:8])
                     title = session.get("title", "未命名")
                     safe_title = sanitize_filename(title[:50])
@@ -4113,11 +4129,13 @@ class HistoryManager:
 
                     # ── 写入 Git 跟踪文件快照 ──
                     if git_info.get("root"):
-                        self._add_git_files_to_zip(zf, git_info["root"])
+                        meta["git_file_count"], meta["skipped_files"] = self._add_git_files_to_zip(zf, git_info["root"])
+                meta["image_count"] = len(packed)
+                zf.writestr("project.json", json.dumps(meta, option=json.OPT_INDENT_2))
 
             os.replace(temporary, zip_path)
             logger.info(f"[HistoryManager] 项目导出成功: {zip_path}")
-            return str(zip_path)
+            return dict(meta, path=str(zip_path)) if with_summary else str(zip_path)
 
         except Exception as e:
             logger.error(f"[HistoryManager] 项目导出失败: {e}", exc_info=True)
@@ -4213,7 +4231,7 @@ class HistoryManager:
         """从指定路径向上查找 git 根目录"""
         current = os.path.abspath(path)
         while current and os.path.isdir(current):
-            if os.path.isdir(os.path.join(current, ".git")):
+            if os.path.exists(os.path.join(current, ".git")):
                 return current
             parent = os.path.dirname(current)
             if parent == current:
@@ -4223,49 +4241,37 @@ class HistoryManager:
 
     def _add_git_files_to_zip(self, zf, git_root: str):
         """将 Git 跟踪的文件添加到 ZIP（git_files/ 目录）"""
+        from collections import Counter
+
+        skipped = Counter()
         try:
-            # git_root 统一用 Posix 路径分隔符，避免 Windows 反斜杠问题
-            git_root = git_root.replace("\\", "/")
-            # 获取 git 跟踪的文件列表
-            r = subprocess.run(
-                ["git", "-c", "core.quotepath=false", "ls-files"],
-                cwd=git_root,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
+            result = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "ls-files", "-z"],
+                cwd=git_root, capture_output=True, text=True, encoding="utf-8", timeout=30,
             )
-            if r.returncode != 0:
-                logger.debug(f"[HistoryManager] git ls-files 返回非零: {r.stderr}")
-                return
-
-            tracked_files = [line.strip() for line in r.stdout.strip().split("\n") if line.strip()]
-            if not tracked_files:
-                logger.debug("[HistoryManager] git ls-files 无输出，跳过 git 文件")
-                return
-
-            max_files = 500  # 限制最大文件数，避免 ZIP 过大
-            added_count = 0
-
-            for i, rel_path in enumerate(tracked_files):
-                if i >= max_files:
-                    break
-                # 统一用正斜杠作为 ZIP 内路径
-                arc_path = f"git_files/{rel_path.replace('\\', '/')}"
-                abs_path = os.path.join(git_root, rel_path)
-                if os.path.isfile(abs_path) and os.path.getsize(abs_path) < 50 * 1024 * 1024:
-                    try:
-                        # 用 arcname 显式指定归档内路径，避免 zipfile 自动处理带来的问题
-                        zf.write(abs_path, arcname=arc_path)
-                        added_count += 1
-                    except Exception as e:
-                        logger.debug(f"[HistoryManager] 跳过文件 {rel_path}: {e}")
-
-            logger.info(f"[HistoryManager] 已添加 {added_count}/{min(len(tracked_files), max_files)} 个 git 文件到 ZIP")
-
-        except Exception as e:
-            logger.debug(f"[HistoryManager] 添加 git 文件到 ZIP 失败: {e}")
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+            logger.warning(f"[HistoryManager] 读取 Git 文件列表失败 {exc}")
+            return 0, {"未能读取 Git 清单": 1}
+        if result.returncode:
+            return 0, {"未能读取 Git 清单": 1}
+        files = result.stdout.rstrip("\0").split("\0") if "\0" in result.stdout else result.stdout.splitlines()
+        added = 0
+        if len(files) > 500:
+            skipped["超过 500 个文件上限"] = len(files) - 500
+        for rel_path in files[:500]:
+            path = Path(git_root) / rel_path
+            try:
+                if not path.is_file() or path.is_symlink():
+                    skipped["缺失或非普通文件"] += 1
+                elif path.stat().st_size >= 50 * 1024 * 1024:
+                    skipped["达到 50 MiB 上限"] += 1
+                else:
+                    zf.write(path, arcname=f"git_files/{rel_path}")
+                    added += 1
+            except OSError as exc:
+                logger.warning(f"[HistoryManager] 未能导出 {rel_path}: {exc}")
+                skipped["读取失败"] += 1
+        return added, dict(skipped)
 
     def import_project_archive(self, zip_path: str) -> Optional[Dict]:
         """从 ZIP 压缩包导入完整项目
@@ -4296,6 +4302,7 @@ class HistoryManager:
         try:
             with zipfile.ZipFile(zip_path, "r") as zf:
                 # ── 读取项目元信息 ──
+                meta = {}
                 if "project.json" in zf.namelist():
                     meta_raw = zf.read("project.json")
                     meta = base_resources.deserialize_from_json(json.loads(meta_raw))
@@ -4303,43 +4310,31 @@ class HistoryManager:
 
                 # ── 读取并导入所有会话 ──
                 session_files = sorted([n for n in zf.namelist() if n.startswith("sessions/") and n.endswith(".json")])
-                imported_count = 0
+                bundle = zf if int(meta.get("version", 1)) >= 2 else None
+                total = max(len(session_files), int(meta.get("session_count", 0)))
+                missing = total - len(session_files)
+                result.update(
+                    total=total, failed=[], pending=[], copies=0, missing=missing,
+                    skipped_files=meta.get("skipped_files") or {},
+                )
                 for session_file in session_files:
+                    session = None
                     try:
-                        raw = zf.read(session_file)
-                        data = base_resources.deserialize_from_json(json.loads(raw))
+                        data = base_resources.deserialize_from_json(json.loads(zf.read(session_file)))
                         session = self._normalize_single_session(data)
-                        # 设置项目名
                         session["project"] = result["project_name"]
+                        if self._import_record(session, bundle=bundle):
+                            result["copies"] += 1
+                        result["session_count"] += 1
+                    except Exception as exc:
+                        sid = session and session.get("session_id")
+                        pending = sid in self._failed_records if isinstance(sid, str) else False
+                        result["pending" if pending else "failed"].append(session_file)
+                        logger.warning(f"[HistoryManager] 导入会话文件失败 {session_file}: {exc}")
 
-                        # 检查是否已存在
-                        existing_id = session.get("session_id", "")
-                        if existing_id:
-                            with self._history_lock:
-                                if existing_id in self._history_by_id:
-                                    index = self.find_index_by_session_id(existing_id)
-                                    if index is not None:
-                                        self._history_sessions[index] = session
-                                    self._history_by_id[existing_id] = session
-                                else:
-                                    index = None
-                            if index is not None:
-                                self._schedule_save(existing_id)
-                                imported_count += 1
-                                continue
-
-                        # 新会话
-                        if not existing_id:
-                            session["session_id"] = uuid.uuid4().hex[:8]
-                        with self._history_lock:
-                            self._history_sessions.insert(0, session)
-                            self._history_by_id[session["session_id"]] = session
-                        self._schedule_save(session["session_id"])
-                        imported_count += 1
-                    except Exception as e:
-                        logger.warning(f"[HistoryManager] 导入会话文件失败 {session_file}: {e}")
-
-                result["session_count"] = imported_count
+                imported_count = result["session_count"]
+                if not imported_count:
+                    return result
 
                 # ── 读取 Git 信息（含原始根路径，用于文件恢复） ──
                 if "git_info.json" in zf.namelist():
@@ -4356,28 +4351,23 @@ class HistoryManager:
                 # ── 提取 git_files 到临时目录 ──
                 git_file_entries = [n for n in zf.namelist() if n.startswith("git_files/")]
                 if git_file_entries:
-                    safe_proj = sanitize_filename(result["project_name"][:30])
-                    extract_dir = Path.home() / ".drifox" / "project_imports" / safe_proj
-                    # 清空旧目录防止残留
-                    if extract_dir.exists():
-                        shutil.rmtree(str(extract_dir))
-                    extract_dir.mkdir(parents=True, exist_ok=True)
-                    for gf_name in git_file_entries:
-                        try:
-                            zf.extract(gf_name, str(extract_dir))
-                        except Exception as e:
-                            logger.warning(f"[HistoryManager] 提取 git_files 失败 {gf_name}: {e}")
-                    # 将 git_files/ 子目录的内容提到 extract_dir 根目录
-                    git_files_subdir = extract_dir / "git_files"
-                    if git_files_subdir.exists():
-                        for item in git_files_subdir.iterdir():
-                            target = extract_dir / item.name
-                            if item.is_dir():
-                                shutil.copytree(str(item), str(target), dirs_exist_ok=True)
-                            else:
-                                shutil.copy2(str(item), str(target))
-                        shutil.rmtree(str(git_files_subdir))
-                    result["extract_dir"] = str(extract_dir)
+                    # 不复用同名项目的暂存目录，第二次导入不能清空上次尚未恢复的文件。
+                    result["file_errors"] = []
+                    try:
+                        parent = base_paths.get_app_data_dir() / "project_imports"
+                        parent.mkdir(parents=True, exist_ok=True)
+                        staging = Path(tempfile.mkdtemp(dir=parent, prefix="project-"))
+                        for gf_name in git_file_entries:
+                            try:
+                                zf.extract(gf_name, staging)
+                            except Exception as exc:
+                                result["file_errors"].append(gf_name)
+                                logger.warning(f"[HistoryManager] 提取项目文件失败 {gf_name}: {exc}")
+                        if not result["file_errors"]:
+                            result["extract_dir"] = str(staging / "git_files")
+                    except OSError as exc:
+                        result["file_errors"] = git_file_entries
+                        logger.warning(f"[HistoryManager] 无法暂存项目文件 {exc}")
 
             logger.info(f"[HistoryManager] 项目导入成功: {result['project_name']}, {imported_count} 会话")
             return result

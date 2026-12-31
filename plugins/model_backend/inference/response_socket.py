@@ -80,10 +80,13 @@ class ResponsesSocket:
         self.baseline = ()
         self.properties = self.response_id = None
 
-    def close(self):
-        socket, self.socket = self.socket, None
+    def clear_prefix(self):
         self.response_id = self.properties = None
         self.baseline = ()
+
+    def close(self):
+        socket, self.socket = self.socket, None
+        self.clear_prefix()
         if socket is not None:
             try:
                 socket.close()
@@ -112,6 +115,28 @@ class ResponsesSocket:
             return False
         self.opened = self.used = time.monotonic()
         return True
+
+    def prewarm(self, options, control):
+        """仅允许空输入、零生成。协议拒绝或输出异常时放弃这条连接。"""
+        try:
+            with control.activate():
+                payload = dict(options, type="response.create", generate=False, input=[])
+                with control.blocking_io(self.socket.socket, None):
+                    self.socket.send(orjson.dumps(payload), text=True)
+                for _ in range(8):
+                    event = self._recv(control)
+                    if event.get("type") == "response.completed":
+                        response = event.get("response") or {}
+                        if response.get("id") and not response.get("output") and not response.get("error"):
+                            self.properties = _digest(options)
+                            self.response_id = response["id"]
+                            return
+                    if event.get("type") not in ("response.created", "response.in_progress"):
+                        break
+        except Exception:
+            pass
+        self.close()
+        self.retry_after = time.monotonic() + 120
 
     def open_stream(self, url, headers, body, control: RequestControl, observe, image_mode=None):
         start = time.monotonic()
@@ -181,7 +206,7 @@ class ResponsesSocket:
                     session = control.transport_session
                     if session and isinstance(error, dict):
                         detail = f"模型响应失败: {error.get('message', '')} ({code})"
-                        if session.file_rejected(status, detail):
+                        if session.file_rejected(status, detail) or session.key_rejected(status, detail):
                             raise _FileReferenceRejected(status, detail)
                     if code in ("websocket_connection_limit_reached", "websocket_unsupported"):
                         self.close()

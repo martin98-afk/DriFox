@@ -569,6 +569,10 @@ class SessionEventsMixin(ConversationHost):
             # 先按当前轮完整内容重建卡片，再恢复流式态（重建路径会走
             # finish_streaming(history=True) 收尾，必须在它之后重开流式动画）
             self._hydrate_streaming_card_from_round(worker_round, card, kept=pending_kept)
+            # 切走期间的片段没有走卡片的增量计数，重试时也应撤回这些片段。
+            if worker and (sizes := worker.get("phase_chars")) and isinstance(card, MessageCard):
+                card._phase_text_chars = sizes["text"]
+                card._phase_reasoning_chars = sizes["reasoning"]
             # 驻留卡差量更新与整卡重建都可能没有收到后台工具事件。
             # 用渲染正文的同一份本轮快照补齐订阅者，不能等下一次工具返回。
             if any(isinstance(msg, dict) and msg.get("role") == "tool" for msg in worker_round):
@@ -768,6 +772,9 @@ class SessionEventsMixin(ConversationHost):
                 if self._current_assistant_card and tail and tail[0].get("role") in ("assistant", "tool"):
                     self._hydrate_streaming_card_from_round(tail, self._current_assistant_card)
                     self._current_assistant_card.start_streaming_anim()
+                return
+            if etype == "output_phase_finished":
+                self._on_output_phase_finished(event.get("phase", ""))
                 return
             if etype == "stream_chunk":
                 self._on_content_received(event.get("text", ""))

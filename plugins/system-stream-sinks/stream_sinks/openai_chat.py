@@ -169,6 +169,7 @@ class OpenAIChatStreamSink:
         _reasoning_batch = ""  # 批量积累 reasoning，减少信号频率
         _reasoning_batch_time = time.monotonic()  # 上次发射时间
         _content_batch_time = time.monotonic()  # 上次发射 content 的时间
+        last_content = last_reasoning = None
         chunk_count = 0  # 事件计数器（原 chunk 计数器），用于定期 mem diag
         ctx.mem_total_chunks_logged = 0  # 累计流式 chunk 计数
         # 🛡️ 流式结束校验：跟踪最后一个 chunk 的 finish_reason，识别服务端截断/过滤
@@ -312,7 +313,10 @@ class OpenAIChatStreamSink:
                     batch.text += content
                     now = time.monotonic()
                     first = not content_visible and bool(content.strip())
-                    if first or len(batch.text) >= 120 or (now - _content_batch_time) > 0.08:
+                    # 稀疏流逐包交付，突发流按字符数或时间合并，始终在消费线程内发信号。
+                    sparse = last_content is not None and now - last_content >= 0.012
+                    last_content = now
+                    if first or sparse or len(batch.text) >= 120 or now - _content_batch_time >= 0.035:
                         content_visible |= first
                         batch.flush(ctx)
                         _content_batch_time = now
@@ -338,7 +342,10 @@ class OpenAIChatStreamSink:
                     ctx.reasoning_chunks.append(reasoning_delta)
                     _reasoning_batch += reasoning_delta
                     first = not reasoning_visible and bool(reasoning_delta.strip())
-                    if first or len(_reasoning_batch) >= 20 or time.monotonic() - _reasoning_batch_time > 0.08:
+                    now = time.monotonic()
+                    sparse = last_reasoning is not None and now - last_reasoning >= 0.012
+                    last_reasoning = now
+                    if first or sparse or len(_reasoning_batch) >= 20 or now - _reasoning_batch_time >= 0.035:
                         reasoning_visible |= first
                         _flush_reasoning_batch()
                 chunk_count += 1

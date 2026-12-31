@@ -18,6 +18,7 @@ RUN_STOPPED = "run_stopped"  # 用户停止 / 取消
 
 # ── 流式内容 ──
 STREAM_STARTED = "stream_started"
+OUTPUT_PHASE_FINISHED = "output_phase_finished"  # payload: {"phase": str}
 STREAM_CHUNK = "stream_chunk"  # payload: {"text": str}
 REASONING = "reasoning"  # payload: {"text": str}
 

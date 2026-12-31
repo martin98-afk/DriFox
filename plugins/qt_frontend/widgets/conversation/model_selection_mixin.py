@@ -582,7 +582,7 @@ class ModelSelectionMixin(ConversationHost):
         provider_name 可能是 display_name（如 "OpenCode Zen #2"）或 config_id，
         统一转回 config_id 后再处理。
 
-        多窗口隔离：全局配置保存最后使用的服务高（作为新窗口默认值），
+        全局配置保存手动选中的服务商和模型，作为新会话默认值，
         但窗口实例的 _current_provider_name/_current_model_name 不受其他窗口影响。
         """
         # 关键修复：先转 config_id，避免后续 _valid_configs[display_name] 创建新条目
@@ -632,7 +632,7 @@ class ModelSelectionMixin(ConversationHost):
                         self._session_dirty = False
         except Exception:  # noqa: BLE001 - 记录失败不拦模型切换
             logger.exception("[Session] 保存会话模型选择失败")
-        # 保存到全局配置（作为新窗口的默认值，不影响当前窗口实例）
+        # 手动选择更新新会话默认值；自动跟随历史模型只改窗口状态。
         self.cfg.set(self.cfg.llm_selected_model, config_id, save=True)
 
         # 更新 saved_providers 中的模型名称
@@ -670,6 +670,22 @@ class ModelSelectionMixin(ConversationHost):
         # 关闭模型选择浮层（如果已打开）
         if self._model_selector_visible():
             self._model_selector_card.dismiss()
+
+    def _select_new_session_model(self) -> None:
+        """新建时读取上次手选的服务商和模型，不沿用浏览历史时的窗口选择。"""
+        # 启动期供应商可能尚未就绪，稍后的配置加载不能再补用旧会话的模型。
+        self._pending_model_restore = None
+        self._user_manually_selected_model = False
+        configs = _mw_attr(self, "_valid_configs")
+        if not configs:
+            return
+        cid = self.cfg.llm_selected_model.value
+        if cid not in configs:
+            cid = provider_profiles.chat_fallback_candidate(configs)
+        model = configs.get(cid, {}).get("模型名称", "")
+        if (cid, model) != (self._current_provider_name, self._current_model_name):
+            self._current_provider_name, self._current_model_name = cid, model
+            self._update_model_selector_btn()
 
     def _follow_session_meta_model(self, session) -> None:
         """按会话元数据里记录的模型选择恢复窗口当前模型（切会话优先于消息扫描）。

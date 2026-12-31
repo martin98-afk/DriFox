@@ -118,6 +118,9 @@ class SqliteStorageEngine:
     def append_stream_part(self, session_id: str, field: str, piece: str, model: str, config: str) -> bool:
         return self._repo.append_stream_part(session_id, field, piece, model, config)
 
+    def replace_stream_tail(self, session_id, field, piece, model, config, tail) -> bool:
+        return self._store.replace_stream_tail(session_id, field, piece, model, config, tail)
+
     def save_session(self, session: dict) -> bool:
         return self._store.save_session(session)
 

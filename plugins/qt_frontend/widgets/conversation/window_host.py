@@ -258,6 +258,7 @@ if TYPE_CHECKING:
         _resolve_service_provider = _Window._resolve_service_provider
         _round_model_snapshot = _Window._round_model_snapshot
         _schedule_live_context_usage = _Window._schedule_live_context_usage
+        _select_new_session_model = _Window._select_new_session_model
         _show_missing_model_warning = _Window._show_missing_model_warning
         _stamp_final_reply_elapsed = _Window._stamp_final_reply_elapsed
         _stop_stream_for_actions = _Window._stop_stream_for_actions

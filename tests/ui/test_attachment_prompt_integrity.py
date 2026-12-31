@@ -34,3 +34,44 @@ def test_prompt_integrity(flow, monkeypatch, tmp_path, kind):
         assert str(path) in text and Path(text.removeprefix("请打开附件").removeprefix("请打开").strip()).is_file()
     else:
         assert prompt in text
+
+
+def test_same_basename_follows_editor_order(flow, monkeypatch, tmp_path):
+    from PyQt5.QtGui import QTextCursor
+
+    mw = flow["mw"]
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    mw._create_new_session(force_in_place=True)
+    sid = mw._current_session_id
+    flow["history_sids"].add(sid)
+    engine = flow["engines"][sid]
+    a, b = [tmp_path / subdir / "同名.txt" for subdir in ("A", "B")]
+    for path in (a, b):
+        path.parent.mkdir()
+        path.touch()
+    area = mw.input_area
+    area.insert_attachments([str(a)])
+    area.moveCursor(QTextCursor.Start)
+    area.insert_attachments([str(b)])
+    assert area.inline_file_paths() == [str(b), str(a)]
+    mw._on_send_clicked()
+    flow["qtbot"].waitUntil(lambda: bool(engine.sent))
+    text = engine.sent[0][0]
+    engine.emit("stream_finished", "完成")
+    assert text.split() == [str(b), str(a)]
+    assert mw._input_history_cache[0]["attachments"] == [str(b), str(a)]
+
+
+def test_explicit_attachments_are_recorded_in_history(flow, monkeypatch, tmp_path):
+    mw = flow["mw"]
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    mw._create_new_session(force_in_place=True)
+    sid = mw._current_session_id
+    flow["history_sids"].add(sid)
+    engine = flow["engines"][sid]
+    path = tmp_path / "实际发送.txt"
+    path.touch()
+    mw._on_send_clicked("打开", attachment_paths=[str(path)])
+    flow["qtbot"].waitUntil(lambda: bool(engine.sent))
+    engine.emit("stream_finished", "完成")
+    assert mw._input_history_cache[0]["attachments"] == [str(path)]

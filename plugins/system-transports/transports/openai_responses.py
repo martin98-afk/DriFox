@@ -180,46 +180,56 @@ class _OutputText:
     """按输出项和正文段记录已交付的文本，兼容只给最终快照的网关。"""
 
     def __init__(self) -> None:
-        self.parts: dict[tuple[int | str, int], list[str]] = {}
-        self.ids: dict[str, int | str] = {}
-        self.last: tuple[int | str, int] | None = None
+        self.parts: dict[tuple[int | str | None, int], list[str]] = {}
+        self.ids: dict[int, str] = {}
+        self.last: tuple[int | str | None, int] | None = None
+        self.last_position: tuple[int, int] | None = None
 
-    def emit(self, source, index, text, *, snapshot, item_id=None):
+    def bind(self, item_id: str, output_index: int | None) -> None:
+        if item_id and output_index is not None:
+            self.ids[output_index] = item_id
+
+    def emit(
+        self, item_id: str, output_index: int | None, index: int, text: str, *, snapshot: bool
+    ) -> Iterator[StreamEvent]:
         if not isinstance(text, str) or not text:
             return
-        output = _ev_get(source, "output_index")
-        identity = item_id or _ev_get(source, "item_id")
-        if identity:
-            # 先给索引、后补 ID，或只在最终 output 数组里给索引。
-            if identity not in self.ids:
-                self.ids[identity] = output if output is not None else (0 if not self.parts or self.last == (0, index) else identity)
-            output = self.ids[identity]
-        key = (output if output is not None else 0, index)
+        self.bind(item_id, output_index)
+        identity = item_id or (self.ids.get(output_index) if output_index is not None else None)
+        key = (identity or output_index, index)
+        # 兼容先传索引或匿名增量，结束快照才给出 ID。每段只能被认领一次。
+        if key[0] is not None and key not in self.parts:
+            previous = (output_index, index)
+            if previous not in self.parts:
+                previous = (None, index)
+            if previous in self.parts:
+                self.parts[key] = self.parts.pop(previous)
+                if self.last == previous:
+                    self.last = key
         pieces = self.parts.setdefault(key, [])
         if snapshot:
             prefix = "".join(pieces)
             if not text.startswith(prefix):
                 raise StreamInterruptedError("模型最终正文与已接收的增量不一致，已保留已显示的内容。")
-            text = text[len(prefix):]
+            text = text[len(prefix) :]
             if not text:
                 return
-            if (pieces and self.last != key) or (
-                self.last and isinstance(key[0], int) and isinstance(self.last[0], int) and key < self.last
-            ):
-                raise StreamInterruptedError("模型正文分段顺序异常，无法按原顺序补全已显示的内容。")
+        position = (output_index, index) if output_index is not None else None
+        if (pieces and self.last != key) or (position and self.last_position and position < self.last_position):
+            raise StreamInterruptedError("模型正文分段顺序异常，无法按原顺序补全已显示的内容。")
         pieces.append(text)
         self.last = key
+        if position:
+            self.last_position = position
         yield StreamEvent(type="content_delta", text=text)
 
-    def complete(self, item, output_index):
+    def complete(self, item: Any, output_index: int | None) -> Iterator[StreamEvent]:
         if _ev_get(item, "type") != "message":
             return
+        item_id = str(_ev_get(item, "id") or "")
         for index, part in enumerate(_ev_get(item, "content") or ()):
             if _ev_get(part, "type") == "output_text":
-                yield from self.emit(
-                    {"output_index": output_index}, index, _ev_get(part, "text"),
-                    snapshot=True, item_id=_ev_get(item, "id"),
-                )
+                yield from self.emit(item_id, output_index, index, _ev_get(part, "text"), snapshot=True)
 
 
 class _EventStream:
@@ -285,6 +295,8 @@ class OpenAIResponsesTransport:
 
         turn = getattr(control, "transport_session", None)
         if turn:
+            if getattr(turn, "cache_key", None):
+                kwargs.setdefault("prompt_cache_key", turn.cache_key)
             kwargs["input"] = turn.prepare_images(kwargs["input"], control)
 
         def send():
@@ -355,6 +367,15 @@ class OpenAIResponsesTransport:
             return True
         return "chatgpt.com/backend-api/codex" in str(llm_config.get("API_URL", "") or "").lower()
 
+    def prewarm_options(self, config, cap):
+        # 不发送会话、工具或用户指令。正式请求的选项不一致时沿用连接并完整发送。
+        options = self.build_request_kwargs(config, [], None, None, None, cap)
+        options.pop("input")
+        options.pop("stream")
+        if self._is_codex_backend(config):
+            options["instructions"] = "Follow the developer message."
+        return options
+
     def build_request_kwargs(
         self,
         llm_config: Dict[str, Any],
@@ -396,6 +417,9 @@ class OpenAIResponsesTransport:
         # 空串是未填写的存量值，视为未设置（发出会被网关判为非法 max_output_tokens）
         if max_output not in (None, ""):
             kwargs["max_output_tokens"] = cap_max_tokens(model, max_output) if callable(cap_max_tokens) else max_output
+        for key in ("prompt_cache_key", "prompt_cache_retention"):
+            if llm_config.get(key):
+                kwargs[key] = llm_config[key]
         if auth_headers:
             kwargs["extra_headers"] = dict(auth_headers)
         return kwargs
@@ -466,16 +490,26 @@ class OpenAIResponsesTransport:
                 yield from summaries.emit(item_id, output_index, index, text, snapshot=done)
                 continue
 
-            if etype in ("response.output_text.delta", "response.output_text.done"):
+            if etype in ("response.output_text.delta", "response.output_text.done", "response.content_part.done"):
                 done = etype.endswith(".done")
+                source = event
+                if etype == "response.content_part.done":
+                    source = _ev_get(event, "part")
+                    if _ev_get(source, "type") != "output_text":
+                        continue
                 yield from body.emit(
-                    event, _ev_get(event, "content_index") or 0, _ev_get(event, "text" if done else "delta"),
+                    str(_ev_get(event, "item_id") or ""),
+                    _ev_get(event, "output_index"),
+                    _ev_get(event, "content_index") or 0,
+                    _ev_get(source, "text" if done else "delta"),
                     snapshot=done,
                 )
                 continue
 
             if etype == "response.output_item.added":
                 item = _ev_get(event, "item", None) or {}
+                if _ev_get(item, "type") == "message":
+                    body.bind(str(_ev_get(item, "id") or ""), _ev_get(event, "output_index"))
                 if _ev_get(item, "type") == "function_call":
                     item_id = str(_ev_get(item, "id", "") or "")
                     call_id = str(_ev_get(item, "call_id", "") or item_id)

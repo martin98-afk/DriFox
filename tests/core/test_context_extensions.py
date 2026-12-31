@@ -197,7 +197,7 @@ def test_review_cancel_keeps_input(registry, monkeypatch):
 
     box = MagicMock()
     monkeypatch.setattr(context_review, "QMessageBox", box)
-    host = MagicMock(_is_destroyed=False, _is_streaming=False)
+    host = MagicMock(_is_destroyed=False, _is_streaming=False, _deferred_send_pending=0)
     host.input_area.toPlainText.return_value = "api_key=demo_sensitive_token"
     OpenAIChatToolWindow._on_send_clicked(host)
     details = box.return_value.setDetailedText.call_args.args[0]

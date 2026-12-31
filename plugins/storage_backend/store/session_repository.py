@@ -1029,10 +1029,12 @@ class SessionRepository:
             )
         return result
 
-    def append_stream_part(self, session_id: str, field: str, piece: str, model: str, config: str) -> bool:
+    def append_stream_part(
+        self, session_id: str, field: str, piece: str, model: str, config: str, replace_tail=None
+    ) -> bool:
         try:
             with self._db.atomic_write() as conn:
-                message_log.append_part(conn, session_id, field, piece, model, config)
+                message_log.append_part(conn, session_id, field, piece, model, config, replace_tail)
             return True
         except Exception as e:
             logger.error(f"[SessionRepository] 流式片段提交失败 {session_id}: {e}")
@@ -1443,7 +1445,7 @@ class SessionRepository:
         if guarded:
             # 仅回传已经提交的版本，常规仓储调用不修改调用方的快照。
             for key in ("content_version", "title", "user_edited_title", "project", "pinned"):
-                session[key] = session_data[key]
+                session[key] = bool(session_data[key]) if key in ("pinned", "user_edited_title") else session_data[key]
         if defer_index and schedule_index is not None:
             try:
                 schedule_index(session_id)

@@ -323,13 +323,36 @@ def append_change(
     return next_head
 
 
-def append_part(conn: Connection, sid: str, field: str, piece: str, model: str, config: str) -> None:
+def _replace_tail(conn, sid, head, expected):
+    """逆序核对两种增量的完整后缀。版本已前进或原文不符时不删除任何片段。"""
+    pending = {"content": expected.get("text", ""), "reasoning_content": expected.get("reasoning", "")}
+    ends = {k: len(v) for k, v in pending.items()}
+    rows = conn.execute(
+        "SELECT id,field,piece FROM session_stream_parts WHERE session_id=? AND revision=? ORDER BY id DESC",
+        (sid, head),
+    )
+    for row_id, kind, value in rows:
+        end = ends[kind]
+        if not pending[kind].endswith(value, 0, end):
+            return
+        ends[kind] -= len(value)
+        if not any(ends.values()):
+            rows.close()
+            conn.execute(
+                "DELETE FROM session_stream_parts WHERE session_id=? AND revision=? AND id>=?", (sid, head, row_id)
+            )
+            return
+
+
+def append_part(conn: Connection, sid: str, field: str, piece: str, model: str, config: str, replace_tail=None) -> None:
     """每个 UI 批次一行，和上一份已提交的历史绑定。下一版完整消息提交后自然失效。"""
     if field not in ("content", "reasoning_content") or not piece:
         raise ValueError("无效的流式片段")
     row = conn.execute("SELECT messages FROM sessions WHERE session_id=?", (sid,)).fetchone()
     if not row or not (head := revision(row[0])):
         raise ValueError("流式回复缺少已提交的会话")
+    if replace_tail:
+        _replace_tail(conn, sid, head, replace_tail)
     conn.execute(
         """INSERT INTO session_stream_parts(session_id,revision,field,piece,stamp,model,config)
            VALUES(?,?,?,?,?,?,?)""",

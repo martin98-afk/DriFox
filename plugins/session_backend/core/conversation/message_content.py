@@ -1172,9 +1172,9 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         if isinstance(ttft_ms, (int, float)) and not isinstance(ttft_ms, bool) and ttft_ms > 0:
             normalized["ttft_ms"] = float(ttft_ms)
         if isinstance(message.get("token_usage"), dict):
-            normalized["token_usage"] = dict(message["token_usage"])
+            normalized["token_usage"] = deepcopy(message["token_usage"])
         if isinstance(transport := message.get("_model_transport"), dict):
-            normalized["_model_transport"] = dict(transport)
+            normalized["_model_transport"] = deepcopy(transport)
         # 保留 _hook_event 标记，确保能通过 save/load 持久化
         if "_hook_event" in message:
             normalized["_hook_event"] = message["_hook_event"]

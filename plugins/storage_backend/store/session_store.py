@@ -820,6 +820,11 @@ class SessionStore:
             return False
         return self._session_repo.append_stream_part(session_id, field, piece, model, config)
 
+    def replace_stream_tail(self, session_id, field, piece, model, config, tail) -> bool:
+        if self._session_repo is None:
+            return False
+        return self._session_repo.append_stream_part(session_id, field, piece, model, config, tail)
+
     def save_session(self, session: Dict) -> bool:
         """保存会话"""
         if self._session_repo:

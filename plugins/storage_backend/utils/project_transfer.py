@@ -67,3 +67,52 @@ def restore_files(result, workspace, known_root=""):
                 shutil.copyfileobj(src, out)
             shutil.copystat(item, dest)
     return {"path": str(target), "conflict": conflict, "original": bound and not conflict}
+
+def _image_refs(session):
+    for message in session.get("messages", []):
+        content = message.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "image_ref":
+                    yield block
+
+
+def pack_images(archive, session, root, packed):
+    """原图按内容去重。只读取持久化目录的图片，不接触用户原始附件路径。"""
+    base = (Path(root) / "screenshots" / "persisted").resolve()
+    for block in _image_refs(session):
+        ref = block["image_ref"]
+        name = ref["file"]
+        sid = ref["session_id"]
+        if not re.fullmatch(r"[a-f0-9]{16}\.(?:png|jpg|bin)", name) or not sid or Path(sid).name != sid:
+            raise ValueError("图片引用无效")
+        member = f"images/{name}"
+        if member not in packed:
+            path = base / sid / name
+            if not path.resolve().is_relative_to(base) or path.is_symlink() or not path.is_file():
+                raise OSError(f"会话图片缺失 {name}")
+            archive.write(path, member)
+            packed.add(member)
+
+
+def restore_images(archive, session, root):
+    """新格式项目包从 ZIP 流式重建本地引用。旧包没有独立图片，沿用本机历史引用。"""
+    from ..store.session_repository import persist_image_chunks
+
+    restored = {}
+    sid = session["session_id"]
+    for block in _image_refs(session):
+        ref = block["image_ref"]
+        name = ref["file"]
+        member = f"images/{name}"
+        if name not in restored:
+            if not re.fullmatch(r"[a-f0-9]{16}\.(?:png|jpg|bin)", name):
+                raise ValueError("项目包中的图片引用无效")
+            mime = ref["meta"].split(";")[0]
+            target = sid if re.fullmatch(r"[a-zA-Z0-9_-]+", sid) else "import-" + name[:16]
+            with archive.open(member) as src:
+                image = persist_image_chunks(iter(lambda: src.read(256 * 1024), b""), mime, target, root)
+            if image["image_ref"]["file"] != name:
+                raise ValueError("项目包图片与会话引用不一致")
+            restored[name] = image["image_ref"]
+        block["image_ref"] = dict(restored[name], meta=ref["meta"])

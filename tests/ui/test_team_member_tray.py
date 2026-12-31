@@ -457,11 +457,14 @@ def test_team_dialog_draft_return_and_exit(
     api = team_controls(view)
     path = tmp_path / "draft.txt"
     write_text_keep_eol(path, "附件")
-    text = "保留这份草稿"
+    text = "@同名 保留这份草稿"
+    refs = [{"start": 0, "title": "同名", "session_id": "ref-b"}]
     ids = []
     try:
         box = view.input_area
         box.setPlainText(text)
+        box.convert_placeholders_to_mentions([], refs)
+        assert box.session_references(text) == refs
         assert view._add_attachment(str(path))
         assert entry.text() == "团队"
         open_popup()
@@ -482,6 +485,8 @@ def test_team_dialog_draft_return_and_exit(
         assert leader == team_manager.get_leader_window_id(run_id=run) and run
         assert team_manager.origin_session(run) == sid
         assert box.toPlainText() == (text if carry else "")
+        assert box.session_references(text) == (refs if carry else [])
+        assert view._input_draft_refs.get(sid, []) == ([] if carry else refs)
         assert view._attachments == ([str(path)] if carry else [])
         assert entry.text() == "离开团队"
         task = team_manager.save_team_task(leader, title="测试进度条", assignee="leader")
@@ -529,6 +534,7 @@ def test_team_dialog_draft_return_and_exit(
         qtbot.waitUntil(lambda: view._current_session_id == sid)
         assert len(team_manager.get_members()) == 4
         assert box.toPlainText() == ("" if carry else text)
+        assert box.session_references(text) == ([] if carry else refs)
         assert view._attachments == ([] if carry else [str(path)])
         team_manager.set_member_runtime_status(other, "idle")
         assert not tray._updates.isActive()

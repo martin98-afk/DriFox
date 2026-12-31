@@ -1,6 +1,8 @@
 """通过内存 HTTP 响应验证真实 SDK、传输器和接收器。"""
 
 import json
+from importlib import import_module
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -9,7 +11,7 @@ from plugins.model_backend.contracts.stream_sink import StreamInterruptedError
 
 
 @pytest.mark.parametrize("streaming", [True, False])
-@pytest.mark.parametrize("reason", ["stop", "length", "content_filter"])
+@pytest.mark.parametrize("reason", ["stop", "length", "content_filter", "no_usage"])
 def test_finish_and_usage(worker, monkeypatch, streaming, reason):
     model = "gpt-4o" if streaming else "o3-mini"
     worker.llm_config.update(
@@ -19,6 +21,8 @@ def test_finish_and_usage(worker, monkeypatch, streaming, reason):
             "API_URL": "https://example.invalid/v1",
         }
     )
+    record = Mock(wraps=worker._cache_tracker.record_usage)
+    monkeypatch.setattr(worker._cache_tracker, "record_usage", record)
     calls = []
 
     def handle(_, request):
@@ -35,7 +39,7 @@ def test_finish_and_usage(worker, monkeypatch, streaming, reason):
                 {
                     "index": 0,
                     field: {"role": "assistant", "content": "partial"},
-                    "finish_reason": reason,
+                    "finish_reason": "stop" if reason == "no_usage" else reason,
                 }
             ],
             "usage": {
@@ -45,6 +49,8 @@ def test_finish_and_usage(worker, monkeypatch, streaming, reason):
                 "prompt_tokens_details": {"cached_tokens": 80},
             },
         }
+        if reason == "no_usage":
+            data.pop("usage")
         if streaming:
             return httpx.Response(
                 200,
@@ -58,14 +64,22 @@ def test_finish_and_usage(worker, monkeypatch, streaming, reason):
     def send():
         return worker._make_api_call([{"role": "user", "content": "test"}], use_cache=False)
 
+    if reason == "no_usage":
+        assert send() == (False, False)
+        assert not worker._last_usage
+        record.assert_not_called()
+        return
     if reason == "stop":
         result = send()
-        assert calls == [streaming] and result == (False, False)
+        assert result == (False, False)
         assert worker._last_usage and worker._last_usage["total_tokens"] == 120, worker._last_usage
         assert worker._cache_tracker.get_last_stats().cache_read_tokens == 80
     else:
-        with pytest.raises(StreamInterruptedError):
+        with pytest.raises(StreamInterruptedError, match=reason):
             send()
+    assert calls == [streaming]
+    record.assert_called_once()
+    assert "".join(worker._response_chunks) == "partial"
 
 
 @pytest.mark.parametrize("delta", ["", "前", "前后"])
@@ -113,3 +127,44 @@ def test_responses_final_text(worker, monkeypatch, delta):
     result = worker._make_api_call([{"role": "user", "content": "test"}], use_cache=False)
     assert result == (False, False)
     assert "".join(worker._response_chunks) == "前后"
+
+
+def _content(events):
+    transport = import_module("plugins.system-transports.transports.openai_responses").OpenAIResponsesTransport()
+    return "".join(event.text for event in transport.to_events(events) if event.type == "content_delta")
+
+
+def _message(item_id, *texts):
+    return {"type": "message", "id": item_id, "content": [{"type": "output_text", "text": t} for t in texts]}
+
+
+def test_final_snapshot_without_delta():
+    output = [_message("a", "甲", "乙"), _message("b", "丙")]
+    assert _content([{"type": "response.completed", "response": {"output": output}}]) == "甲乙丙"
+
+
+@pytest.mark.parametrize("position", [{}, {"output_index": 0}, {"item_id": "a"}])
+def test_mixed_output_identifiers_and_multiple_parts(position):
+    events = [
+        {"type": "response.output_text.delta", "delta": "甲", **position},
+        {
+            "type": "response.content_part.done",
+            "part": {"type": "output_text", "text": "甲乙"},
+            "item_id": "a",
+            "output_index": 0,
+        },
+        {"type": "response.output_text.done", "item_id": "a", "content_index": 1, "text": "丙"},
+        {"type": "response.output_text.delta", "item_id": "b", "delta": "丁"},
+        {"type": "response.completed", "response": {"output": [_message("a", "甲乙", "丙"), _message("b", "丁戊")]}},
+    ]
+    assert _content(events) == "甲乙丙丁戊"
+
+
+@pytest.mark.parametrize("out_of_order", [False, True])
+def test_never_append_conflicting_or_misplaced_suffix(out_of_order):
+    events = [{"type": "response.output_text.delta", "item_id": "a", "delta": "甲"}]
+    if out_of_order:
+        events.append({"type": "response.output_text.delta", "item_id": "b", "delta": "乙"})
+    events.append({"type": "response.output_text.done", "item_id": "a", "text": "甲丙" if out_of_order else "丙"})
+    with pytest.raises(StreamInterruptedError, match="顺序" if out_of_order else "不一致"):
+        _content(events)

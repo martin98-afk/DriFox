@@ -485,13 +485,25 @@ class UIEngine(BaseEngine):
             catalog = self._aggregate_tools(session_id)
             schemas, projection = catalog if isinstance(catalog, tuple) else (catalog, {})
             direct = projection.get("direct")
+            manager = getattr(self, "_session_manager", None)
+            session = manager.get_current_session() if manager is not None and session_id else None
+            meta = getattr(session, "metadata", None)
+            compact = False
+            if (
+                direct is None and cfg.tool_loading.value == "auto" and session_id
+                and getattr(session, "session_id", None) == session_id and isinstance(meta, dict)
+            ):
+                # 只为新会话确定一次策略。旧历史、未加载的历史及已有工具指纹均不切换。
+                if "prompt_tool_order_v1" not in meta and not getattr(session, "messages_released", True):
+                    history = session.messages
+                    if not history or (len(history) == 1 and history[0].get("role") == "user"):
+                        meta["compact_tools_v1"] = True
+                compact = meta.get("compact_tools_v1") is True
             tools = tool_loading.conversation_tools(
-                schemas, settings=cfg, direct_names=direct, allow_mcp=projection.get("allow_mcp", True)
+                schemas, settings=cfg, direct_names=direct, allow_mcp=projection.get("allow_mcp", True), compact=compact
             )
             pins = tool_loading.pinned_names(cfg) if cfg.tool_loading.value == "auto" or direct is not None else None
-            manager = getattr(self, "_session_manager", None)
-            if manager is not None and session_id:
-                session = manager.get_current_session()
+            if session is not None:
                 tools = _restore_tool_order(session, key, tools, pins)
             snap = {"key": key, "tools": tools, "hash": _tools_schema_hash(tools), "pins": pins,
                     "available_names": tuple(s["function"]["name"] for s in schemas if s.get("function", {}).get("name"))}

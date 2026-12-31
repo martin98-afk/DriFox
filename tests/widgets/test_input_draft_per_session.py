@@ -256,3 +256,39 @@ def test_team_members_keep_independent_drafts_before_their_first_mail():
     host._restore_input_draft_for_session("sid-a")
     assert host.input_area.toPlainText() == "先核对"
     assert host._input_draft_texts == {"sid-a": "先核对", "sid-b": "成员自己的草稿"}
+
+
+def test_switch_equal_drafts_cannot_undo_previous_session():
+    host = _make_host()
+    area = host.input_area
+    area.setPlainText("仅属于 A")
+    area.selectAll()
+    area.insertPlainText("相同")
+    assert area.document().isUndoAvailable()
+    host._input_draft_texts["sid-b"] = "相同"
+    host._current_session_id = "sid-b"
+    host._restore_input_draft_for_session("sid-b")
+    area.undo()
+    assert area.toPlainText() == "相同"
+    assert host._input_draft_texts["sid-b"] == "相同"
+
+
+def test_switch_blank_drafts_cannot_redo_previous_session():
+    host = _make_host()
+    area = host.input_area
+    area.insertPlainText("仅属于 A")
+    area.undo()
+    assert area.document().isRedoAvailable()
+    host._current_session_id = "sid-b"
+    host._restore_input_draft_for_session("sid-b")
+    area.redo()
+    assert area.toPlainText() == ""
+
+
+def test_same_session_refresh_keeps_undo():
+    host = _make_host()
+    area = host.input_area
+    area.insertPlainText("修改")
+    host._restore_input_draft_for_session("sid-a")
+    area.undo()
+    assert area.toPlainText() == ""

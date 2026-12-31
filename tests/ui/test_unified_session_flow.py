@@ -2217,7 +2217,8 @@ def test_busy_enter_finish_before_dispatch(flow, monkeypatch, new_draft):
 
 
 @pytest.mark.parametrize("stored", [False, True])
-def test_queue_rejection_retains_only_unstored_edit(flow, monkeypatch, stored):
+@pytest.mark.parametrize("background", [False, True])
+def test_queue_rejection_retains_only_unstored_edit(flow, monkeypatch, stored, background):
     mw, qtbot = flow["mw"], flow["qtbot"]
     session, engine = _start_first_turn(flow, monkeypatch)
     sid = session.session_id
@@ -2225,6 +2226,10 @@ def test_queue_rejection_retains_only_unstored_edit(flow, monkeypatch, stored):
     qtbot.waitUntil(lambda: bool(mw.backend.session_snapshot(sid)["pending_turn_ids"]))
     entry = mw._pending_entries_for(sid)[0]
     mw._on_queue_edit_requested(entry["id"], "编辑后")
+    if background:
+        mw._create_new_session(force_in_place=True)
+        flow["history_sids"].add(mw._current_session_id)
+        assert mw._current_session_id != sid
     mw.input_area.setPlainText("新草稿")
     received = []
 
@@ -2237,10 +2242,17 @@ def test_queue_rejection_retains_only_unstored_edit(flow, monkeypatch, stored):
     monkeypatch.setattr(engine, "send_message", refuse)
     engine.emit("stream_finished", "首轮完成")
     qtbot.waitUntil(lambda: bool(received) and not mw._is_streaming)
+    qtbot.waitUntil(lambda: entry not in mw._pending_entries_for(sid) or entry.get("state") == "failed")
+    if background:
+        assert mw._current_session_id != sid
+        assert not mw._pending_entries_for(mw._current_session_id)
     assert received == ["编辑后"]
     assert mw.input_area.toPlainText() == "新草稿"
     assert [(e["text"], e["state"]) for e in mw._pending_entries_for(sid)] == (
         [] if stored else [("编辑后", "failed")]
     )
     if not stored:
+        if background:
+            mw._switch_to_session_by_id(sid)
         mw._on_queue_remove_requested(entry["id"])
+        assert not mw._pending_entries_for(sid)

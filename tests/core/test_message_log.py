@@ -1024,3 +1024,31 @@ def test_exit_recovery_does_not_replace_later_edits(store, tmp_path, monkeypatch
         assert len(list((tmp_path / "pending-sessions").glob("*.conflict"))) == 1
     finally:
         reopened.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_exit_recovery_requires_matching_stream_contents(store, tmp_path, monkeypatch, legacy):
+    import hashlib
+
+    repo = store.session_repo
+    assert repo.save({"session_id": "s", "messages": [{"role": "user", "content": "问题"}]})
+    assert store.append_stream_part("s", "content", "开头", "", "")
+    db = store._db._conn
+    if legacy:
+        raw, updated, part = db.execute(
+            """SELECT messages, updated_at, (SELECT MAX(id) FROM session_stream_parts WHERE session_id='s')
+               FROM sessions WHERE session_id='s'"""
+        ).fetchone()
+        monkeypatch.setattr(repo, "exit_version", lambda sid: [hashlib.sha256(raw).hexdigest(), updated, part])
+    store._backup_pending({"s": (None, [("content", "旧结尾", "", "")])})
+    if not legacy:
+        # 相同的片段编号、消息版本、时间戳，不同的正文。
+        with store._db.atomic_write() as conn:
+            conn.execute("UPDATE session_stream_parts SET piece='新开头' WHERE session_id='s'")
+    store.close()
+    reopened = SessionStore(str(tmp_path))
+    try:
+        assert reopened.get_full_messages("s")[-1]["content"] == ("开头" if legacy else "新开头")
+        assert len(list((tmp_path / "pending-sessions").glob("*.conflict"))) == 1
+    finally:
+        reopened.close()

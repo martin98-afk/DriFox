@@ -1257,8 +1257,8 @@ class ReplyMixin(ConversationHost):
     ):
         """繁忙发送的延迟派发：复核 worker 真实状态后决定入队还是立即开新一轮
 
-        worker 已退出（UI 标志滞后）时不再入队，直接按新一轮发送，避免消息
-        进入无人消费的队列（插话留在 hook 队列 / 排队等不到续发调度）。
+        点击时已绑定请求的排队消息交给服务核对原轮结果。未绑定目标且 worker
+        已退出时，沿用空闲发送路径，避免消息进入无人消费的队列。
         """
         if getattr(self, "_is_destroyed", False):
             return
@@ -1268,7 +1268,9 @@ class ReplyMixin(ConversationHost):
         sid = _mw_attr(self, "_current_session_id")
         bound_queue = expected_request_id and (behavior == "queue" or hook_event == "TeamMail")
         if (
-            bound_queue or self._worker_actually_busy() or _waiting_for_submit(self)
+            bound_queue
+            or self._worker_actually_busy()
+            or _waiting_for_submit(self)
             or (sid and self._session_is_running(sid))
         ):
             extra = {"input_meta": input_meta} if input_meta else {}

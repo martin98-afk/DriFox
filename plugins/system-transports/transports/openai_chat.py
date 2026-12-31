@@ -412,7 +412,10 @@ class OpenAIChatTransport:
         base = str(llm_config.get("API_URL") or "").strip().rstrip("/")
         if (
             req_kwargs["stream"]
-            and base in ("https://api.openai.com/v1", "https://api.deepseek.com", "https://api.deepseek.com/v1")
+            and (
+                base in ("https://api.openai.com/v1", "https://api.deepseek.com", "https://api.deepseek.com/v1")
+                or (base == "https://api.minimax.chat/v1" and kwargs["model"] == "DeepSeek-Flash")
+            )
             and "stream_options" not in kwargs["extra_body"]
         ):
             req_kwargs["stream_options"] = {"include_usage": True}
@@ -425,6 +428,8 @@ class OpenAIChatTransport:
             req_kwargs["tools"] = tools
         control = current_request()
         if turn := getattr(control, "transport_session", None):
+            if getattr(turn, "cache_key", None) and "prompt_cache_key" not in _unsupported_params(llm_config):
+                req_kwargs.setdefault("extra_body", {}).setdefault("prompt_cache_key", turn.cache_key)
             req_kwargs["messages"] = turn.prepare_images(req_kwargs["messages"], control)
         if control:
             control.claim()

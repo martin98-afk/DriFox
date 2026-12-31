@@ -1,0 +1,153 @@
+"""短时复用同一会话的空闲连接。仅在请求线程交接所有权，不共享在用连接。"""
+
+import hashlib
+import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import Future
+from contextlib import suppress
+
+import httpx
+
+from ..contracts.request_control import RequestControl, proxy_fingerprint
+from .response_socket import ResponsesSocket
+
+
+def build_client(key, base, native):
+    if native:
+        from ..dependencies import model_http
+
+        return model_http.build_model_http_client()
+    from ..dependencies import http_client
+
+    return http_client.build_openai_client(
+        api_key=key, base_url=base or None, timeout=httpx.Timeout(600.0, connect=60.0)
+    )
+
+
+def identity(session_id, config, protocol, headers, native, proxy, settings):
+    parts = (
+        session_id, config.get("API_URL"), config.get("API_KEY"), config.get("模型名称"),
+        protocol, native, proxy, sorted(httpx.Headers(headers or {}).multi_items()), sorted(settings.items()),
+    )
+    return hashlib.sha256(repr(parts).encode()).digest()
+
+
+def _close(pair):
+    for resource in pair:
+        with suppress(Exception):
+            resource.close()
+
+
+class IdleChannels:
+    def __init__(self, limit=8, ttl=25):
+        self.lock = threading.Lock()
+        self.idle = OrderedDict()
+        self.limit = limit
+        self.ttl = ttl
+
+    def take(self, key):
+        with self.lock:
+            entry = self.idle.pop(key, None)
+        if entry:
+            deadline, timer, pair = entry
+            timer.cancel()
+            if time.monotonic() < deadline:
+                return pair
+            _close(pair)
+        return None
+
+    def put(self, key, pair):
+        def expire():
+            with self.lock:
+                if self.idle.get(key) is not entry:
+                    return
+                del self.idle[key]
+            _close(pair)
+
+        timer = threading.Timer(self.ttl, expire)
+        timer.daemon = True
+        entry = (time.monotonic() + self.ttl, timer, pair)
+        with self.lock:
+            old = self.idle.pop(key, None)
+            self.idle[key] = entry
+            if len(self.idle) > self.limit:
+                old = self.idle.popitem(last=False)[1]
+        timer.start()
+        if old:
+            old[1].cancel()
+            _close(old[2])
+
+
+idle = IdleChannels()
+
+
+def _start(fn, *args):
+    future = Future()
+
+    def run():
+        try:
+            future.set_result(fn(*args))
+        except Exception as exc:
+            future.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True, name="ModelPreconnect").start()
+    return future
+
+
+class WarmChannels:
+    def __init__(self, session, config, protocol, headers, native, probe, prewarm=None):
+        self.key = identity(session, config, protocol, headers, native, proxy_fingerprint(), probe.settings)
+        self.pair = idle.take(self.key)
+        self.pending = []
+        self.stopped = threading.Event()
+        if self.pair:
+            return
+
+        def connect():
+            ws = ResponsesSocket()
+            control = RequestControl(self.stopped.is_set, timeout=6)
+            if ws._open(probe.ws_url, probe.headers, control) and prewarm:
+                ws.prewarm(prewarm, control)
+            return ws
+
+        if probe.ws_url:
+            self.pending.append(_start(connect))
+        self.pending.insert(0, _start(build_client, str(config.get("API_KEY") or ""), config["API_URL"], native))
+
+    def close(self):
+        self.stopped.set()
+        if self.pair:
+            _close(self.pair)
+            self.pair = None
+
+        def discard(done):
+            if not done.exception():
+                _close((done.result(),))
+
+        for future in self.pending:
+            future.add_done_callback(discard)
+        self.pending.clear()
+
+    def take(self, key, control):
+        try:
+            if key != self.key:
+                return None
+            control.remaining()
+            if self.pair:
+                pair, self.pair = self.pair, None
+                control.preparation = {"reused_client": True}
+                return pair
+            start = time.monotonic()
+            for future in self.pending:
+                while not future.done():
+                    try:
+                        future.result(timeout=min(0.05, control.remaining()))
+                    except TimeoutError:
+                        continue
+            control.preparation = {"prepare_wait_ms": round((time.monotonic() - start) * 1000, 1)}
+            resources = [f.result() for f in self.pending]
+            self.pending.clear()
+            return resources[0], resources[1] if len(resources) > 1 else ResponsesSocket()
+        finally:
+            self.close()

@@ -360,6 +360,10 @@ class HistorySessionMixin(ConversationHost):
         # 新会话不显示旧会话的排队（_refresh_queue_card 按当前会话过滤）。
         # 必须在 _current_session_id 更新之后刷新，否则过滤的仍是旧会话 id。
         self._refresh_queue_card()
+        # 交接延续原任务，包括只有 keep_worktree 标记的旧版交接。
+        if not handoff and not keep_worktree:
+            self._select_new_session_model()
+        self._store_window_model_for_session(session)
         # [统一会话] 新会话绑定 UI（组件就绪时立即建该会话 runner 引擎）
         try:
             self.backend.bind_ui_session(session.session_id, session)
@@ -368,7 +372,6 @@ class HistorySessionMixin(ConversationHost):
             logger.warning(f"[UnifiedSession] 新建会话绑定 UI 失败: {exc}")
         # 普通会话：清团队投影并恢复用户权限/默认智能体（引擎已绑定）
         self._restore_normal_session_context()
-        self._store_window_model_for_session(session)
         # 新会话无工作树关联：显式回主仓库。否则会继承上一会话的 cwd
         # （session scope 只改窗口缓存 + executor），新会话直接落在别人的
         # 独立工作树里。不在工作树中时本调用零开销直接返回。
@@ -1020,6 +1023,7 @@ class HistorySessionMixin(ConversationHost):
         # 恢复用户权限与默认智能体（否则残留标记会在下一条消息保存时把新会话
         # 写成旧团队成员）。
         self._restore_normal_session_context()
+        self._select_new_session_model()
         try:
             self._store_window_model_for_session(self.session_manager.get_current_session())
         except Exception:  # noqa: BLE001
@@ -1177,14 +1181,17 @@ class HistorySessionMixin(ConversationHost):
         # 导入归档的会话
         imported_session = self.history_manager.import_from_json(file_path)
         if imported_session:
-            # 删除归档文件
-            try:
-                import os
+            # 只在会话已持久化时移除原件。
+            kept = imported_session.get("_keep_source", False)
+            if not kept:
+                try:
+                    import os
 
-                os.remove(file_path)
-                logger.info(f"[恢复会话] 已删除归档文件: {file_path}")
-            except Exception as e:
-                logger.warning(f"[恢复会话] 删除归档文件失败: {e}")
+                    os.remove(file_path)
+                    logger.info(f"[恢复会话] 已删除归档文件: {file_path}")
+                except Exception as e:
+                    kept = True
+                    logger.warning(f"[恢复会话] 删除归档文件失败: {e}")
 
             # 刷新归档列表（归档 tab 下立即生效；历史 tab 下由 notify 兜底）
             self._refresh_history_page_if_active()
@@ -1194,9 +1201,10 @@ class HistorySessionMixin(ConversationHost):
 
             # Web 历史页会就地更新返回按钮，避免再弹一条遮挡导航的通知。
             if notify:
-                InfoBar.success(
-                    title="恢复成功",
-                    content=f"已恢复会话：{imported_session.get('title', '新对话')}",
+                show = InfoBar.warning if kept else InfoBar.success
+                show(
+                    title="已保留原归档文件" if kept else "恢复成功",
+                    content=f"已恢复会话「{imported_session.get('title', '新对话')}」",
                     position=InfoBarPosition.TOP,
                     duration=3000,
                     parent=TabManagerWindow.get_instance() or self.window(),
@@ -1206,7 +1214,7 @@ class HistorySessionMixin(ConversationHost):
         if notify:
             InfoBar.error(
                 title="恢复失败",
-                content="无法恢复该会话，文件可能已损坏",
+                content="无法完整读取或保存会话，已保留原归档文件",
                 position=InfoBarPosition.TOP,
                 duration=3000,
                 parent=TabManagerWindow.get_instance() or self.window(),

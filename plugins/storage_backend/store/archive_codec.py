@@ -140,6 +140,8 @@ def read_session_archive(path: Path, *, strict: bool = False) -> Dict[str, Any]:
             if header is None:
                 if not isinstance(obj, dict):
                     raise ValueError(f"归档 header 不是 JSON 对象: {path}")
+                if strict and ("archive_schema" not in obj or obj.get("messages") != []):
+                    raise ValueError("归档文件头缺失或格式错误")
                 header = obj
                 continue
             if strict and not isinstance(obj, dict):

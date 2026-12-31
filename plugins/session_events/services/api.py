@@ -39,6 +39,7 @@ def register(services):
         "RUN_STARTED",
         "RUN_STOPPED",
         "SESSION_REMOVED",
+        "OUTPUT_PHASE_FINISHED",
         "STREAM_CHUNK",
         "STREAM_STARTED",
         "SUBAGENT_MAIL_DELIVERED",

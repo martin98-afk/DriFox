@@ -25,6 +25,51 @@ SCENARIOS = [
 ]
 
 
+@pytest.mark.parametrize("history_provider", ["provider-a", "provider-b"])
+def test_new_chat_uses_last_manual_model_after_history_switch(flow, monkeypatch, history_provider):
+    """手选后打开另一段历史，再新建时按钮、会话和首发请求都应回到手选模型。"""
+    from types import SimpleNamespace
+
+    from tests.ui.test_unified_session_flow import _seed_session
+
+    mw, tm, qtbot = flow["mw"], flow["tm"], flow["qtbot"]
+    configs = {
+        cid: {"provider_name": cid, "模型名称": "old-model", "模型列表": ["old-model", "chosen-model"]}
+        for cid in ("provider-a", "provider-b")
+    }
+    monkeypatch.setattr(mw.cfg, "llm_saved_providers", SimpleNamespace(value=configs))
+    monkeypatch.setattr(mw.cfg, "llm_selected_model", SimpleNamespace(value="provider-a"))
+    monkeypatch.setattr(mw.cfg, "set", lambda item, value, **kw: setattr(item, "value", value))
+    monkeypatch.setattr(mw, "_update_balance_display", lambda: None)
+    monkeypatch.setattr(mw, "_valid_configs", {})
+    monkeypatch.setattr(mw, "_current_provider_name", "")
+    monkeypatch.setattr(mw, "_current_model_name", "")
+    mw._load_model_configs(force_global=True)
+    for sid, provider, model in (
+        ("history-choice", history_provider, "old-model"),
+        ("manual-choice", "provider-b", "chosen-model"),
+    ):
+        _seed_session(mw, sid, sid, [{"role": "user", "content": "已有消息"}])
+        flow["seeded"].add(sid)
+        mw._switch_to_session_by_id(sid)
+        mw._on_model_selected_from_popup(provider, model)
+    mw._switch_to_session_by_id("history-choice")
+    assert (mw._current_provider_name, mw._current_model_name) == (history_provider, "old-model")
+
+    assert tm.enter_new_chat() is mw
+    sid = mw._current_session_id
+    flow["seeded"].add(sid)
+    assert (mw._current_provider_name, mw._current_model_name) == ("provider-b", "chosen-model")
+    assert "chosen-model" in mw.current_model_btn.toolTip()
+    assert mw.session_manager.get_current_session().metadata["model"]["model_name"] == "chosen-model"
+    assert mw._get_session_model_config("history-choice")["模型名称"] == "old-model"
+    mw._on_send_clicked("新建后首发")
+    qtbot.waitUntil(lambda: bool(flow["engines"][sid].sent))
+    request = flow["engines"][sid].sent[-1][1]["_llm_config"]
+    assert (request["config_id"], request["模型名称"]) == ("provider-b", "chosen-model")
+    flow["engines"][sid].emit("stream_finished", "完成")
+
+
 @pytest.mark.parametrize("mode", SCENARIOS)
 def test_session_lifecycle(flow, mode, monkeypatch):
     from plugins.foundation.infra.ui_event_bus import EV_SESSION_BOUND, UIEventBus

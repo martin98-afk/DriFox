@@ -601,9 +601,12 @@ def _worker_state(backend, session_id="", *, details="round"):
         return dict(stats) if isinstance(stats, dict) else stats.to_dict() if stats else None
     from ..core.conversation.projection import current_round
 
+    phase_chars = {}
+    messages = current_round(worker, backend.get_current_session(session_id or None), phase_chars=phase_chars)
     return {
         "started_at": getattr(worker, "_run_started_at", None),
-        "messages": current_round(worker, backend.get_current_session(session_id or None)),
+        "messages": messages,
+        "phase_chars": phase_chars,
         "message_turn_id": getattr(worker, "message_turn_id", ""),
         "model_name": getattr(worker, "model_name", ""),
         "config_id": getattr(worker, "model_config_id", ""),
