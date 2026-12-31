@@ -28,7 +28,9 @@ def _settings():
 
 def _allowed(base, hosts):
     url = urlsplit(base)
-    return bool(url.scheme == "https" and url.hostname and url.hostname in {s.strip().lower() for s in hosts.split(",")})
+    return bool(
+        url.scheme == "https" and url.hostname and url.hostname in {s.strip().lower() for s in hosts.split(",")}
+    )
 
 
 class TurnTransport:
@@ -52,8 +54,13 @@ class TurnTransport:
         key = str(config.get("API_KEY") or "").strip()
         if key and "authorization" not in auth:
             auth["authorization"] = "Bearer " + key
-        scope = (base, protocol, config.get("模型名称"), id(client),
-                 hashlib.sha256(repr(sorted(auth.multi_items())).encode()).digest())
+        scope = (
+            base,
+            protocol,
+            config.get("模型名称"),
+            id(client),
+            hashlib.sha256(repr(sorted(auth.multi_items())).encode()).digest(),
+        )
         if self.scope != scope:
             self.close()
             self.ws.retry_after = 0
@@ -69,9 +76,13 @@ class TurnTransport:
             elif _allowed(base, self.settings["gzip_hosts"]):
                 control.encoding = "gzip"
         self.ws_url = ""
-        if (protocol == "openai_responses" and self.settings["responses_websocket"]
+        if (
+            protocol == "openai_responses"
+            and self.settings["responses_websocket"]
             and (base in (_OPENAI, _CODEX) or _allowed(base, self.settings["websocket_hosts"]))
-            and not urlsplit(base).query and not urlsplit(base).fragment):
+            and not urlsplit(base).query
+            and not urlsplit(base).fragment
+        ):
             self.ws_url = "wss" + base[5:] + "/responses"
             if base == _CODEX:
                 auth.pop("openai-beta", None)
@@ -111,18 +122,22 @@ class TurnTransport:
             return messages
         return self.files.project(messages, control)
 
+    def file_rejected(self, status, detail):
+        if not (self.files and self.files.used and status in (400, 404, 422)):
+            return False
+        detail = str(detail).lower()
+        return any(marker in detail for marker in ("file_id", "file id", "file not found", "invalid_file"))
+
     def downgrade(self, error, control):
         status = getattr(error, "status_code", None)
         if control.metrics.get("encoding") and status == 415:
             self.compression_disabled = True
             return True
-        if self.files and self.files.used and status in (400, 404, 422):
-            detail = str(error).lower()
-            if "file_id" in detail or "file id" in detail or "file not found" in detail or "invalid_file" in detail:
-                self.files_disabled = True
-                self.files = None
-                self.ws.close()
-                return True
+        if self.file_rejected(status, error):
+            self.files_disabled = True
+            self.files = None
+            self.ws.close()
+            return True
         return False
 
     def fit_images(self, messages):

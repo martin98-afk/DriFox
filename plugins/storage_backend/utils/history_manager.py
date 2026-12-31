@@ -36,7 +36,7 @@ from ..store.archive_codec import (
     read_session_archive,
     write_session_archive,
 )
-from ..store.session_repository import extract_last_user_ts
+from ..store.session_repository import SessionWriteConflict, extract_last_user_ts
 from ..dependencies import contracts
 SessionBranchSaveCapability = contracts.SessionBranchSaveCapability
 SessionBulkGetCapability = contracts.SessionBulkGetCapability
@@ -882,6 +882,9 @@ class HistoryManager:
         # 更新内存缓存（结构锁内完成查找+替换，防并发插入导致误删他条记录）
         with self._history_lock:
             self._invalidate_snapshot(new_session_id)
+            session_record["_inherit_columns"] = [
+                key for key, keep in (("pinned", preserve_pin), ("project", preserve_project)) if keep
+            ]
             existing_index = self.find_index_by_session_id(new_session_id)
 
             current = None
@@ -913,7 +916,7 @@ class HistoryManager:
             # 日志引擎在同一结构锁内比较前后正文，不能让后来的保存改变保留片段的判据。
             durable = self.writes_message_log
             if durable:
-                self._persist_session(session_record, previous=current)
+                self._persist_session(session_record, previous=current or existing)
 
         if not durable:
             self._persist_session(session_record)
@@ -1612,15 +1615,17 @@ class HistoryManager:
             self.flush()
             if not self._wait_inflight_saves():
                 return False
-            if not self._session_store.update_session_project(session_id, project):
-                return False
 
         with self._history_lock:
-            # Re-resolve by stable ID because flush or another history update can
-            # reorder the in-memory list while the database write is in progress.
             target = self._history_by_id.get(session_id)
-            if target is not None:
-                target["project"] = project
+            if target is None:
+                return False
+            if self._use_sqlite and self._session_store:
+                if not self._session_store.update_session_project(session_id, project):
+                    return False
+            target["project"] = project
+            if pending := self._failed_records.get(session_id):
+                pending["project"] = project
         self._mark_cache_dirty()
         return True
 
@@ -1645,17 +1650,19 @@ class HistoryManager:
             self.flush()
             if not self._wait_inflight_saves():
                 return False
-            rename = getattr(self._session_store, "rename_project", None)
-            kwargs = {"workspaces": workspaces} if workspaces is not None else {}
-            if not callable(rename) or not rename(old_name, new_name, **kwargs):
-                return False
         elif workspaces is not None:
             return False
 
         with self._history_lock:
-            for session in self._history_sessions:
-                if session.get("project", "默认项目") == old_name:
-                    session["project"] = new_name
+            if self._use_sqlite and self._session_store:
+                rename = getattr(self._session_store, "rename_project", None)
+                kwargs = {"workspaces": workspaces} if workspaces is not None else {}
+                if not callable(rename) or not rename(old_name, new_name, **kwargs):
+                    return False
+            for records in (self._history_sessions, self._failed_records.values()):
+                for session in records:
+                    if session.get("project", "默认项目") == old_name:
+                        session["project"] = new_name
         if self._use_sqlite:
             self._refresh_db_signature()
         self._mark_cache_dirty()
@@ -1678,7 +1685,7 @@ class HistoryManager:
         return sum(self._archive_session_record(record, project_name=project_name)
                    for record in self._project_records(project_name))
 
-    def _write_archive_file(self, session: Dict, archived_by: str = "manual") -> bool:
+    def _write_archive_file(self, session: Dict, archived_by: str = "manual", *, written=None) -> bool:
         """把会话写入归档目录（jsonl+zstd；无共享状态，可在任意线程调用）。"""
         title = session.get("title", "未命名")
         last_time = session.get("last_time", datetime.now().strftime("%Y-%m-%d"))
@@ -1689,16 +1696,35 @@ class HistoryManager:
         filename = f"{date_str}_{safe_title}_{session_id}{ARCHIVE_SUFFIX}"
 
         archive_file = self.archive_dir / filename
+        if archive_file.exists():
+            archive_file = self.archive_dir / f"{uuid.uuid4().hex[:8]}_{filename}"
+        temporary = self.archive_dir / f".{uuid.uuid4().hex}.tmp"
 
         try:
             session = dict(session)
             if not session.get("preview"):
                 session["preview"] = _build_archive_preview(session.get("messages") or [], 50)
-            write_session_archive(archive_file, session, archived_by=archived_by)
+            write_session_archive(temporary, session, archived_by=archived_by)
+            os.replace(temporary, archive_file)
+            if written is not None:
+                written[session_id] = archive_file
         except Exception:
             logger.warning(f"[HistoryManager] 归档失败: {archive_file}")
             return False
+        finally:
+            temporary.unlink(missing_ok=True)
         return True
+
+    @staticmethod
+    def _isolate_failed_archives(written, committed):
+        """条件删除失败时保留副本供恢复，正常归档列表只展示提交成功的文件。"""
+        successful = set(committed or ())
+        for sid, path in written.items():
+            if sid not in successful:
+                try:
+                    path.rename(path.with_name(f"{uuid.uuid4().hex}.{path.name}.incomplete"))
+                except OSError as exc:
+                    logger.warning(f"[HistoryManager] 无法隔离未完成的归档 {path}: {exc}")
 
     def _archive_session_record(self, session: Dict, project_name=None) -> bool:
         """同步归档入口：只有已经写入归档文件的同版会话才从库及缓存移除。"""
@@ -1712,8 +1738,10 @@ class HistoryManager:
         try:
             if not self._wait_inflight_saves():
                 return False
-            version = self._write_archive_snapshot(session, project_name=project_name)
+            written = {}
+            version = self._write_archive_snapshot(session, project_name=project_name, written=written)
             if not version or not self._delete_archived_version(sid, version, project_name):
+                self._isolate_failed_archives(written, ())
                 return False
             with self._history_lock:
                 self._forget_writes(sid)
@@ -2032,10 +2060,12 @@ class HistoryManager:
         if not self._wait_inflight_saves():
             self._archive_write_signals.finished.emit(task_id, None)
             return
-        versions = {}
+        versions, written = {}, {}
         for snap in snapshots:
             sid = snap.get("session_id") or ""
-            version = self._write_archive_snapshot(snap, archived_by=archived_by, project_name=project_name)
+            version = self._write_archive_snapshot(
+                snap, archived_by=archived_by, project_name=project_name, written=written
+            )
             if version and sid:
                 if project_name is None and not self._delete_archived_version(sid, version):
                     continue
@@ -2043,12 +2073,13 @@ class HistoryManager:
         archived_ids = list(versions)
         if project_name is not None and self._use_sqlite and self._session_store is not None:
             archived_ids = self._cleanup_archived_project(project_name, len(snapshots), versions, cleanup_project)
+        self._isolate_failed_archives(written, archived_ids)
         try:
             self._archive_write_signals.finished.emit(task_id, archived_ids)
         except Exception:
             pass
 
-    def _write_archive_snapshot(self, snap: Dict, archived_by: str = "manual", project_name=None):
+    def _write_archive_snapshot(self, snap: Dict, archived_by: str = "manual", project_name=None, *, written=None):
         """读取并写出同版完整会话；返回存储层的归档版本，不将指纹写入文件。"""
         sid = snap.get("session_id") or ""
         if not sid or self._archive_pending(sid):
@@ -2070,7 +2101,7 @@ class HistoryManager:
                 logger.warning(f"[HistoryManager] 归档前读取会话全量失败，跳过: {sid}")
                 return None
             session = snap
-        return version if self._write_archive_file(session, archived_by=archived_by) else None
+        return version if self._write_archive_file(session, archived_by=archived_by, written=written) else None
 
     def _delete_archived_version(self, sid, version, project_name=None) -> bool:
         if self._archive_pending(sid):
@@ -2329,7 +2360,7 @@ class HistoryManager:
 
             if str(file_path).endswith(ARCHIVE_SUFFIX):
                 # 新格式归档（jsonl+zstd）：读 header + 逐行消息
-                data = read_session_archive(Path(file_path))
+                data = read_session_archive(Path(file_path), strict=True)
             else:
                 with open(file_path, "r", encoding="utf-8") as f:
                     content = f.read()
@@ -2694,7 +2725,7 @@ class HistoryManager:
         if record is None:
             return None
         fields = (
-            "session_id", "title", "name", "project", "message_count", "last_time", "worktree_path", "metadata",
+            "session_id", "title", "name", "project", "message_count", "last_time", "worktree_path", "metadata", "content_version",
             "team_run_id", "team_name", "agent_name", "team_members", "pinned", "user_edited_title", "context_usage", *_API_USAGE_FIELDS,
         )
         return {key: record[key] for key in fields if key in record}
@@ -3333,6 +3364,7 @@ class HistoryManager:
             self._refresh_cached_session(updated, session_id if index is not None else None, moved=True)
             durable = self.writes_message_log
             if durable:
+                updated["_inherit_columns"] = ["pinned", "project"] if project is None else ["pinned"]
                 self._schedule_save(session_id, previous=existing)
         if not durable:
             self._schedule_save(session_id)
@@ -3427,7 +3459,8 @@ class HistoryManager:
 
         if self.writes_message_log:
             try:
-                self._schedule_save(session_id)
+                cleared["_inherit_columns"] = ["pinned", "project"]
+                self._schedule_save(session_id, previous=existing)
                 return True
             except OSError:
                 return False
@@ -3470,7 +3503,7 @@ class HistoryManager:
             for sid in self._failed_records.keys() | self._failed_parts.keys():
                 self._commit_pending(sid)
 
-    def _commit_pending(self, sid: str, *, schedule_retry: bool = True) -> bool:
+    def _commit_pending(self, sid: str, *, schedule_retry: bool = True, report_conflict: bool = False) -> bool:
         """调用方持历史锁。失败的片段在同会话内严格按接收顺序重试。"""
         record = self._failed_records.get(sid)
         try:
@@ -3478,6 +3511,18 @@ class HistoryManager:
                 if not self._session_store.save_session(record):
                     raise OSError("会话更新未提交")
                 self._failed_records.pop(sid)
+                record.pop("_expected_content_version", None)
+                record.pop("_inherit_columns", None)
+                cached = self._history_by_id.get(sid)
+                if cached is not None and "content_version" in record:
+                    # 重试使用独立副本，下一次正常保存必须使用重试提交后的版本。
+                    if cached is not record:
+                        for key in ("content_version", "title", "user_edited_title", "project", "pinned"):
+                            cached[key] = record[key]
+                        cached.pop("_expected_content_version", None)
+                        cached.pop("_inherit_columns", None)
+                    if sid not in self._streaming_ids and cached is not record:
+                        self._mark_cache_dirty()
                 if sid not in self._failed_parts:
                     self._streaming_ids.discard(sid)
                 self._refresh_db_signature()
@@ -3495,6 +3540,16 @@ class HistoryManager:
                         del pieces[:committed]
             self._failed_parts.pop(sid, None)
             return True
+        except SessionWriteConflict as exc:
+            # 版本冲突不能当作磁盘故障反复重试，更不能在退出补交中重新创建已删除的记录。
+            self._forget_writes(sid)
+            self._history_sessions = [row for row in self._history_sessions if row.get("session_id") != sid]
+            self._db_signature_stored = None
+            self._mark_cache_dirty()
+            logger.warning(f"[HistoryManager] {exc}")
+            if report_conflict:
+                raise
+            return False
         except Exception as exc:
             logger.error(f"[HistoryManager] 保存失败，已按会话排队重试 {sid}: {exc}")
             if schedule_retry:
@@ -3536,8 +3591,13 @@ class HistoryManager:
                 # 已提交的片段由消息日志随版本迁移，未提交的片段也必须按原顺序补交。
                 if session_id in self._failed_parts and not self._preserves_stream_parts(previous, record):
                     self._failed_parts.pop(session_id, None)
+                # None 表示仅创建。空字符串是升级前已存在的旧会话版本。
+                if "content_version" in (previous or {}):
+                    record["content_version"] = previous["content_version"]
+                if not previous or "content_version" in record:
+                    record["_expected_content_version"] = record.get("content_version")
                 self._failed_records[session_id] = record
-                if not self._commit_pending(session_id):
+                if not self._commit_pending(session_id, report_conflict=True):
                     self._failed_records[session_id] = copy.deepcopy(record)
                     raise OSError(f"会话 {session_id} 未能写入磁盘，正在重试")
             return
@@ -3700,7 +3760,12 @@ class HistoryManager:
         """写库后刷新变更签名（原 _do_save 尾部逻辑抽出，同步/后台路径共用）"""
         try:
             if self._use_sqlite and self._session_store is not None:
-                self._db_signature_stored = self._db_signature()
+                current = self._db_signature()
+                previous = self._db_signature_stored
+                # SQLite 签名第三项才是本连接计数。不能用本地写入确认尚未读取的外部变更。
+                if current and previous and len(current) == len(previous) == 3 and current[:2] != previous[:2]:
+                    return
+                self._db_signature_stored = current
         except Exception:
             pass
 

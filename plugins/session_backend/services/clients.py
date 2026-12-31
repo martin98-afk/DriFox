@@ -390,6 +390,8 @@ class Client:
         if name == "restore_history":
             (sid,) = args
             history = backend.history_manager
+            # 读盘期间最后一次写入可能刚好结束。记住读取开始时仍持有更新消息的执行器。
+            live = backend.session_runner(sid) if backend.session_removal_busy(sid) else None
             ticket = kwargs.get("ticket")
             record = (
                 history.consume_session_open(sid, ticket)
@@ -399,7 +401,10 @@ class Client:
             restored = backend._session_from_history_record(sid, record)
             if restored is None or restored.session_id != sid:
                 raise LookupError("找不到历史会话")
-            selected = backend.resolve_session_for_runner(restored)
+            if live is not None and backend.session_runner(sid) is live:
+                selected = live.session
+            else:
+                selected = backend.resolve_session_for_runner(restored)
             if selected is not restored:
                 # 在途回复由 runner 持有。下一轮的模型和运行时选择仍以已保存的历史为准。
                 for key in ("agent_runtime", "model"):

@@ -207,6 +207,110 @@ def test_send_message_to_engine_blank_text_with_attachments_routes_via_service(q
     assert svc.activity("sess-a") is not None
 
 
+@pytest.mark.parametrize("stop", ["cancel_streaming", "stop_streaming"])
+def test_parallel_guard_stop_cannot_finish_replacement(qapp, monkeypatch, stop):
+    """原引擎在取消中同步收尾，新请求的执行槽不能被旧停止操作清掉。"""
+    backend, svc, sa, sb, engines = _make_backend()
+    other = backend.bind_ui_session("sess-b", sb).engine
+    assert backend.send_message_to_engine("B-1")
+    engine = backend.bind_ui_session("sess-a", sa).engine
+    assert backend.send_message_to_engine("A-1")
+    first = svc.snapshot("sess-a")["request_id"]
+    terminal = []
+
+    def next_turn(sid, event):
+        if event["type"] in (ev.RUN_FINISHED, ev.RUN_STOPPED) and event.get("request_id") == first:
+            terminal.append(event["type"])
+            backend.send_to_session(sid, "A-2", request_id="replacement")
+
+    svc.subscribe("sess-a", next_turn)
+    monkeypatch.setattr(
+        engine, "stop" if stop == "stop_streaming" else stop, lambda **kwargs: engine.emit("stream_finished", "A-1")
+    )
+    getattr(backend, stop)()
+    assert [text for text, _ in engine.sent] == ["A-1", "A-2"]
+    assert other.is_streaming and svc.snapshot("sess-b")["running"]
+    assert svc.snapshot("sess-a")["request_id"] == "replacement" and engine.is_streaming
+    assert terminal == [ev.RUN_STOPPED]
+
+
+@pytest.mark.parametrize("blocked", ["same", "other", "read"])
+def test_parallel_guard_reopen_before_persist(qapp, blocked):
+    """A 结束后再打开，落盘线程还在写 A 或另一会话 B，旧历史不能替换最新一轮。"""
+    from threading import Event
+
+    from plugins.session_backend.services.clients import Client
+
+    backend, svc, sa, sb, engines = _make_backend()
+    entered, release, reading = Event(), Event(), Event()
+
+    class SlowHistory:
+        writes_message_log = True
+
+        def update_session_by_id(self, sid, messages, **kwargs):
+            entered.set()
+            release.wait(5)
+            return True
+
+        def get_session_by_session_id(self, sid, **kwargs):
+            record = {"session_id": sid, "title": sid, "messages": [{"role": "user", "content": "问题A"}]}
+            if blocked == "read" and reading.is_set():
+                # 读取已拿到旧记录，但写线程在反序列化完成前刚好提交了最终回答。
+                release.set()
+                with backend._runner_persist_condition:
+                    assert backend._runner_persist_condition.wait_for(lambda: not backend._runner_persist_worker_running, 3)
+            return record
+
+    backend._history_manager = SlowHistory()
+    engine = backend.bind_ui_session("sess-a", sa).engine
+    assert backend.send_message_to_engine("问题A")
+    backend.bind_ui_session("sess-b", sb)
+    assert backend.send_message_to_engine("问题B")
+    try:
+        if blocked == "other":
+            engines["sess-b"].emit("messages_updated", [{"role": "user", "content": "问题B"}])
+            assert entered.wait(2)
+        engine.emit("messages_updated", [
+            {"role": "user", "content": "问题A"}, {"role": "assistant", "content": "最终回答A"},
+        ])
+        assert entered.wait(2)
+        engine.emit("stream_finished", "最终回答A")
+        assert not svc.snapshot("sess-a")["running"]
+        assert backend.session_removal_busy("sess-a")
+        from types import SimpleNamespace
+
+        client = SimpleNamespace(backend=backend, _background_runner=lambda sid: None)
+        reading.set()
+        current = Client.command(client, "restore_history", "sess-a")
+        assert [m["content"] for m in current.messages] == ["问题A", "最终回答A"]
+        assert engines["sess-b"].is_streaming
+    finally:
+        release.set()
+        with backend._runner_persist_condition:
+            assert backend._runner_persist_condition.wait_for(lambda: not backend._runner_persist_worker_running, 3)
+
+
+def test_parallel_guard_question_changed_while_answering(qapp, monkeypatch):
+    """处理上一个答案时同步发出下一题，上一题的收尾不得把新题清掉。"""
+    backend, svc, sa, sb, engines = _make_backend()
+    engine = backend.bind_ui_session("sess-a", sa).engine
+    assert backend.send_message_to_engine("提问")
+    engine.emit("question_asked", "old", [{"question": "旧题"}])
+    backend.bind_ui_session("sess-b", sb)
+    assert backend.send_message_to_engine("B继续执行")
+    received = []
+
+    def next_question(answer):
+        received.append(answer)
+        engine.emit("question_asked", "new", [{"question": "新题"}])
+
+    monkeypatch.setattr(engine, "provide_question_answer", next_question, raising=False)
+    assert backend.provide_question_answer("第一题答案", session_id="sess-a", call_id="old")
+    assert (svc.snapshot("sess-a")["pending"] or {}).get("call_id") == "new"
+    assert not backend.provide_question_answer("旧卡迟到", session_id="sess-a", call_id="old")
+    assert received == ["第一题答案"] and engines["sess-b"].is_streaming
+
+
 def test_stop_streaming_publishes_run_stopped_to_service(qapp):
     backend, svc, sa, sb, engines = _make_backend()
     runner = backend.bind_ui_session("sess-a", sa)

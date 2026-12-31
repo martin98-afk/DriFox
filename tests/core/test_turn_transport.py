@@ -16,7 +16,9 @@ from plugins.foundation.utils.model_http import instrument_client
 from plugins.model_backend.contracts.request_control import RequestControl
 from plugins.model_backend.inference import response_socket, turn_transport
 from plugins.model_backend.inference.model_exchange import ModelExchange
+from plugins.model_backend.inference.session import SessionModel
 from plugins.model_backend.inference.turn_transport import TurnTransport
+from plugins.storage_backend.utils.token_usage_stats import _cache_totals
 from plugins.model_backend.registries.stream_sink_registry import StreamSinkRegistry
 from plugins.model_backend.registries.transport_registry import TransportRegistry
 
@@ -25,9 +27,10 @@ SETTINGS = dict(responses_websocket=True, websocket_hosts="", gzip_hosts="", ima
 IMAGE = "data:image/png;base64," + base64.b64encode(b"example" * 10000).decode()
 USER = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": IMAGE}}]}
 CALL = {"type": "function_call", "name": "read", "arguments": '{"path":"x"}', "call_id": "c1"}
-REPLY = {"role": "assistant", "tool_calls": [
-    {"id": "c1", "type": "function", "function": {"name": "read", "arguments": '{"path": "x"}'}}
-]}
+REPLY = {
+    "role": "assistant",
+    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": '{"path": "x"}'}}],
+}
 TOOL = {"role": "tool", "tool_call_id": "c1", "name": "read", "content": "result"}
 
 
@@ -41,9 +44,17 @@ def worker(monkeypatch, qapp):
         import_module("plugins.system-transports.transports." + name).register(
             {"model.transport.register": transports.register}
         )
-    import_module("plugins.system-stream-sinks.stream_sinks.openai_chat").register({"model.stream.register": sinks.register})
-    cfg = {"模型名称": "gpt-6.2-sol", "API_URL": CODEX, "API_KEY": "unused", "协议入口": "transport:openai_responses",
-           "context_limit": 65536, "supports_vision": True}
+    import_module("plugins.system-stream-sinks.stream_sinks.openai_chat").register(
+        {"model.stream.register": sinks.register}
+    )
+    cfg = {
+        "模型名称": "gpt-6.2-sol",
+        "API_URL": CODEX,
+        "API_KEY": "unused",
+        "协议入口": "transport:openai_responses",
+        "context_limit": 65536,
+        "声明_支持图像": True,
+    }
     exchange = ModelExchange(messages=[], session_messages=[], llm_config=cfg)
     exchange._turn_transport = TurnTransport(SETTINGS.copy())
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda *args: pytest.fail("unexpected HTTP"))
@@ -57,6 +68,7 @@ def worker(monkeypatch, qapp):
 @pytest.fixture
 def socket_peer(monkeypatch):
     requests = []
+
     def handler(ws):
         for raw in ws:
             req = json.loads(raw)
@@ -67,19 +79,46 @@ def socket_peer(monkeypatch):
             rid = f"r{len(requests)}"
             if len(requests) == 1:
                 output = [dict(CALL, id="fc1", status="completed")]
-                ws.send(json.dumps({"type":"response.output_item.added","item":dict(output[0],arguments=""),"output_index":0}))
-                ws.send(json.dumps({"type":"response.output_item.done","item":output[0],"output_index":0}))
+                ws.send(
+                    json.dumps(
+                        {"type": "response.output_item.added", "item": dict(output[0], arguments=""), "output_index": 0}
+                    )
+                )
+                ws.send(json.dumps({"type": "response.output_item.done", "item": output[0], "output_index": 0}))
             else:
-                output = [{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]
-                ws.send(json.dumps({"type":"response.output_text.delta","delta":"ok"}))
-            ws.send(json.dumps({"type":"response.completed","response":{"id":rid,"output":output,
-                "image":{"context_compression":"enabled"}, "usage":{"input_tokens":120,"output_tokens":5,"input_tokens_details":{"cached_tokens":100}}}}))
-    with serve(handler, "127.0.0.1", 0) as server:
+                output = [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}]
+                ws.send(json.dumps({"type": "response.output_text.delta", "delta": "ok"}))
+            ws.send(
+                json.dumps(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": rid,
+                            "output": output,
+                            "image": {"context_compression": "enabled"},
+                            "usage": {
+                                "input_tokens": 120,
+                                "output_tokens": 5,
+                                "input_tokens_details": {"cached_tokens": 100},
+                            },
+                        },
+                    }
+                )
+            )
+
+    with serve(handler, "127.0.0.1", 0, max_size=8 * 1024 * 1024) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+
         def redirect(url, headers, timeout):
             assert url == "wss://chatgpt.com/backend-api/codex/responses"
-            return connect(f"ws://127.0.0.1:{server.socket.getsockname()[1]}/responses", additional_headers=headers, proxy=None, open_timeout=timeout)
+            return connect(
+                f"ws://127.0.0.1:{server.socket.getsockname()[1]}/responses",
+                additional_headers=headers,
+                proxy=None,
+                open_timeout=timeout,
+            )
+
         monkeypatch.setattr(response_socket, "_connect", redirect)
         try:
             yield requests
@@ -97,32 +136,48 @@ def test_worker_loop(worker, socket_peer, scenario, monkeypatch):
     assert worker._last_transport_metrics["input_tokens"] == 120
     assert worker._last_transport_metrics["image_context_compression"] == "enabled"
     assert IMAGE in json.dumps(socket_peer[0])
+    message = {"role": "assistant", "token_usage": {"input": 120, "limit": 65536, "turn_cost": {"usd": 0.1}}}
+    SessionModel.attach_response_metadata(worker, message)
+    metrics = message["_model_transport"]
+    assert metrics["channel"] == "websocket"
+    assert metrics["upload_end_ms"] <= metrics["first_event_ms"] <= metrics["first_tool_ms"]
+    assert "first_text_ms" not in metrics
+    assert "text_dispatch_ms" not in metrics
+    assert message["token_usage"]["limit"] == 65536
+    assert message["token_usage"]["turn_cost"] == {"usd": 0.1}
+    assert _cache_totals(message["token_usage"], 120) == (100, 0, 20, 0)
     worker._clear_pending_response_state()
     if scenario == "fallback":
         sent = []
+
         def send(_transport, request):
             assert request.headers["content-encoding"] == "zstd"
             sent.append(json.loads(zstd.decompress(b"".join(request.stream))))
-            return _sse({"type": "response.output_text.delta", "delta":"ok"},
-                        {"type": "response.completed", "response":{"status":"completed"}})
+            return _sse(
+                {"type": "response.output_text.delta", "delta": "ok"},
+                {"type": "response.completed", "response": {"status": "completed"}},
+            )
+
         monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
         worker._turn_transport.ws.close()
+
         def unavailable(*args):
             raise OSError("no upgrade")
+
         monkeypatch.setattr(response_socket, "_connect", unavailable)
         worker._make_api_call([USER, REPLY, TOOL], use_cache=False)
-        assert len(sent)==1
+        assert len(sent) == 1
         assert sent[0]["image"] == {"context_compression": "enabled"}
         assert "previous_response_id" not in sent[0]
         assert IMAGE in json.dumps(sent[0])
-        assert worker._last_transport_metrics["channel"]=="http"
+        assert worker._last_transport_metrics["channel"] == "http"
         assert worker._last_transport_metrics["cache_read_tokens"] is None
         return
     if scenario == "tools":
-        worker.tools = [{"type":"function","function":{"name":"grep","parameters":{"type":"object"}}}]
+        worker.tools = [{"type": "function", "function": {"name": "grep", "parameters": {"type": "object"}}}]
     if scenario == "switch":
         worker.llm_config = {**worker.llm_config, "API_KEY": "new-identity"}
-    first = {"role":"user","content":"changed"} if scenario == "changed" else USER
+    first = {"role": "user", "content": "changed"} if scenario == "changed" else USER
     tool = dict(TOOL, content="expired") if scenario == "expired" else TOOL
     worker._make_api_call([first, REPLY, tool], use_cache=False)
     second = socket_peer[1]
@@ -132,7 +187,7 @@ def test_worker_loop(worker, socket_peer, scenario, monkeypatch):
         assert second["image"] == {"context_compression": "enabled"}
     if scenario in ("delta", "expired"):
         assert second["previous_response_id"] == "r1"
-        assert second["input"] == [{"type":"function_call_output","call_id":"c1","output":tool["content"]}]
+        assert second["input"] == [{"type": "function_call_output", "call_id": "c1", "output": tool["content"]}]
         assert IMAGE not in json.dumps(second)
     else:
         assert "previous_response_id" not in second
@@ -147,18 +202,24 @@ def test_worker_loop(worker, socket_peer, scenario, monkeypatch):
 @pytest.mark.parametrize("encoding", ["gzip", "zstd", ""])
 def test_lossless_body_and_timing(encoding):
     sent = []
+
     def receive(request):
         sent.append((request.headers, b"".join(request.stream)))
         return httpx.Response(200, json={})
-    payload = json.dumps({"messages":[USER]}).encode()
+
+    payload = json.dumps({"messages": [USER]}).encode()
     with instrument_client(httpx.Client(transport=httpx.MockTransport(receive))) as client:
         with RequestControl(lambda: False).activate() as control:
             control.encoding = encoding
             control.claim()
-            client.post("https://example.invalid/chat/completions", content=payload,headers={"content-type":"application/json"})
+            client.post(
+                "https://example.invalid/chat/completions",
+                content=payload,
+                headers={"content-type": "application/json"},
+            )
     headers, data = sent[0]
     assert int(headers["content-length"]) == len(data)
-    assert headers.get("content-encoding","") == encoding
+    assert headers.get("content-encoding", "") == encoding
     if encoding:
         assert len(data) < len(payload)
         data = (gzip if encoding == "gzip" else zstd).decompress(data)
@@ -166,33 +227,49 @@ def test_lossless_body_and_timing(encoding):
     assert control.metrics["headers_ms"] >= control.metrics["upload_end_ms"] >= control.metrics["upload_start_ms"]
 
 
-@pytest.mark.parametrize("base,protocol,kind", [
-    ("https://api.deepseek.com", "openai_chat","file"),
-    ("https://api.deepseek.com/anthropic","anthropic_messages","image"),
-    ("https://api.anthropic.com/v1","anthropic_messages","image"),
-    ("https://api.openai.com/v1","openai_responses","input_image"),
-])
+@pytest.mark.parametrize(
+    "base,protocol,kind",
+    [
+        ("https://api.deepseek.com", "openai_chat", "file"),
+        ("https://api.deepseek.com/anthropic", "anthropic_messages", "image"),
+        ("https://api.anthropic.com/v1", "anthropic_messages", "image"),
+        ("https://api.openai.com/v1", "openai_responses", "input_image"),
+    ],
+)
 def test_file_reuse_and_fallback(base, protocol, kind):
     posts = []
+
     def send(request):
         posts.append(request)
-        return httpx.Response(200, json={"id":"file-1"})
-    with httpx.Client(transport=httpx.MockTransport(send)) as client, RequestControl(lambda: False).activate() as control:
+        return httpx.Response(200, json={"id": "file-1"})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(send)) as client,
+        RequestControl(lambda: False).activate() as control,
+    ):
         turn = TurnTransport(dict(SETTINGS, image_files=True))
-        turn.bind(control, {"API_URL":base, "API_KEY":"unused", "模型名称":"deepseek-flash"}, protocol, {}, client)
+        turn.bind(control, {"API_URL": base, "API_KEY": "unused", "模型名称": "deepseek-flash"}, protocol, {}, client)
         user = USER
         if protocol == "anthropic_messages":
-            user = {"role": "user", "content": [{"type":"image","source":{"type":"base64","media_type":"image/png","data":IMAGE.split(",")[1]}}]}
+            user = {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": "image/png", "data": IMAGE.split(",")[1]},
+                    }
+                ],
+            }
         elif protocol == "openai_responses":
-            user = {"role": "user", "content": [{"type":"input_image","image_url":IMAGE}]}
+            user = {"role": "user", "content": [{"type": "input_image", "image_url": IMAGE}]}
         for _ in range(2):
             projected = turn.prepare_images([user], control)
             part = projected[0]["content"][0]
             assert part["type"] == kind
-            assert part.get("source",part)["file_id"] == "file-1"
-        assert len(posts)==1
+            assert part.get("source", part)["file_id"] == "file-1"
+        assert len(posts) == 1
         assert posts[0].url.path.endswith("/files")
-        assert control.file_stats["reused"]==1
+        assert control.file_stats["reused"] == 1
         error = ValueError("invalid file_id")
         error.status_code = 400
         assert turn.downgrade(error, control)
@@ -202,34 +279,263 @@ def test_file_reuse_and_fallback(base, protocol, kind):
 
 def _sse(*events, headers=None):
     raw = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
-    return httpx.Response(200, content=raw, headers={"content-type":"text/event-stream", **(headers or {})})
+    return httpx.Response(200, content=raw, headers={"content-type": "text/event-stream", **(headers or {})})
 
 
 @pytest.mark.parametrize("scenario", ["implicit", "explicit", "rejected", "unadvertised"])
 def test_chat_sdk_cache_and_gzip(worker, monkeypatch, scenario):
-    worker.llm_config = {**worker.llm_config, "协议入口":"transport:openai_chat", "API_URL":"https://gateway.invalid/v1"}
+    worker.llm_config = {
+        **worker.llm_config,
+        "协议入口": "transport:openai_chat",
+        "API_URL": "https://gateway.invalid/v1",
+    }
     if scenario in ("explicit", "rejected"):
-        worker._turn_transport.settings["gzip_hosts"]="gateway.invalid"
+        worker._turn_transport.settings["gzip_hosts"] = "gateway.invalid"
     requests = []
+
     def send(_transport, request):
         assert request.url.path == "/v1/chat/completions"
         body = b"".join(request.stream)
-        compressed = request.headers.get("content-encoding")=="gzip"
+        compressed = request.headers.get("content-encoding") == "gzip"
         requests.append((compressed, gzip.decompress(body) if compressed else body))
-        if scenario=="rejected" and len(requests)==1:
-            return httpx.Response(415, json={"error":{"message":"unsupported content encoding"}})
-        return _sse({"choices":[{"index":0,"delta":{"content":"ok"}}]},
-                    {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
-                     "usage":{"prompt_tokens":120,"completion_tokens":2,"total_tokens":122,
-                              "prompt_tokens_details":{"cached_tokens":0}}},
-                    headers={"accept-encoding":"gzip;q=0" if scenario=="unadvertised" else "gzip"})
+        if scenario == "rejected" and len(requests) == 1:
+            return httpx.Response(415, json={"error": {"message": "unsupported content encoding"}})
+        return _sse(
+            {"choices": [{"index": 0, "delta": {"content": "ok"}}]},
+            {
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 2,
+                    "total_tokens": 122,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                },
+            },
+            headers={"accept-encoding": "gzip;q=0" if scenario == "unadvertised" else "gzip"},
+        )
+
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
     for _ in range(2):
         worker._clear_pending_response_state()
         worker._make_api_call([USER], use_cache=False)
-        assert worker._last_transport_metrics["cache_read_tokens"]==0
-    assert [flag for flag,_ in requests] == {"implicit":[False,True],"explicit":[True,True],
-        "rejected":[True,False,False],"unadvertised":[False,False]}[scenario]
-    assert len({body for _,body in requests}) == 1
+        assert worker._last_transport_metrics["cache_read_tokens"] == 0
+        message = {"token_usage": {"input": 120}}
+        SessionModel.attach_response_metadata(worker, message)
+        assert _cache_totals(message["token_usage"], 120) == (0, 0, 120, 0)
+    assert [flag for flag, _ in requests] == {
+        "implicit": [False, True],
+        "explicit": [True, True],
+        "rejected": [True, False, False],
+        "unadvertised": [False, False],
+    }[scenario]
+    assert len({body for _, body in requests}) == 1
     assert IMAGE.encode() in requests[0][1]
     assert b"previous_response_id" not in requests[0][1]
+
+
+def test_large_loop_and_observer(worker, socket_peer):
+    # 模拟六张历史大图、一次工具调用和下一次继续请求。
+    image = "data:image/png;base64," + base64.b64encode(b"x" * 762500).decode()
+    user = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": image}} for _ in range(6)]}
+    worker.session_id = "offline-transport"
+    history = [user]
+    sizes = []
+    for step in ([], [REPLY, TOOL], [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "continue"}]):
+        history += step
+        worker._clear_pending_response_state()
+        worker._make_api_call(history, use_cache=False)
+        sizes.append(worker._last_transport_metrics["request_bytes"])
+        if step:
+            assert worker._last_request_cache_stats.prefix["change"] == "append"
+    assert sizes[0] > 6_100_000 and max(sizes[1:]) < 1024
+    assert [r.get("previous_response_id") for r in socket_peer] == [None, "r1", "r2"]
+    assert [len(r["input"]) for r in socket_peer] == [1, 1, 1]
+    print("wire_json_bytes", sizes)
+
+
+def test_unknown_cache_usage_is_not_a_miss(worker, monkeypatch):
+    worker.llm_config = {
+        **worker.llm_config,
+        "协议入口": "transport:openai_chat",
+        "API_URL": "https://gateway.invalid/v1",
+    }
+
+    def send(_transport, request):
+        return _sse(
+            {"choices": [{"index": 0, "delta": {"content": "ok"}}]},
+            {
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 2, "total_tokens": 122},
+            },
+        )
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    worker._make_api_call([USER], use_cache=False)
+    message = {"token_usage": {"input": 120}}
+    SessionModel.attach_response_metadata(worker, message)
+    assert message["_model_transport"]["cache_read_tokens"] is None
+    assert _cache_totals(message["token_usage"], 120) == (0, 0, 0, 120)
+
+
+def test_image_projection_stable_and_optional(worker):
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (256, 256), "white").save(buf, format="PNG", compress_level=0)
+    uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    history = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": uri}}]}]
+    assert worker._materialize_for_send(history) == history
+    worker._turn_transport.settings["image_kib"] = 16
+    first = worker._materialize_for_send(history)[0]
+    assert first["content"][0]["image_url"]["url"].startswith("data:image/jpeg")
+    assert worker._materialize_for_send([*history, USER])[0] == first
+    assert history[0]["content"][0]["image_url"]["url"] == uri
+
+
+@pytest.mark.parametrize("kind", ["oversize", "timeout", "after_output"])
+def test_only_retry_explicit_rejection_before_output(worker, monkeypatch, kind):
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    from plugins.model_backend.contracts.request_control import ResponseTimeout
+    from plugins.model_backend.contracts.stream_sink import StreamInterruptedError
+
+    sent = []
+
+    class Socket:
+        socket = None
+
+        def close(self):
+            pass
+
+        def send(self, body, text):
+            sent.append("ws")
+
+        def recv(self, **kwargs):
+            if kind == "timeout":
+                raise TimeoutError
+            if kind == "after_output" and len(sent) == 1:
+                sent.append("output")
+                return b'{"type":"response.output_text.delta","delta":"ok"}'
+            raise ConnectionClosedError(Close(1009, "too big"), None)
+
+    def send(_transport, request):
+        sent.append("http")
+        return _sse(
+            {"type": "response.output_text.delta", "delta": "ok"},
+            {"type": "response.completed", "response": {"status": "completed"}},
+        )
+
+    monkeypatch.setattr(response_socket, "_connect", lambda *a: Socket())
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    if kind == "oversize":
+        worker._make_api_call([USER], use_cache=False)
+        assert sent == ["ws", "http"]
+        assert worker._last_transport_metrics["attempts"] == 2
+    else:
+        with pytest.raises(ResponseTimeout if kind == "timeout" else StreamInterruptedError):
+            worker._make_api_call([USER], use_cache=False)
+        assert sent == (["ws"] if kind == "timeout" else ["ws", "output"])
+
+
+def test_chat_files_sdk_reuses_id_only_on_supported_route(worker, monkeypatch):
+    worker._turn_transport.settings["image_files"] = True
+    uploads, messages = [], []
+
+    def send(_transport, request):
+        if request.url.path == "/files":
+            uploads.append(request.url.host)
+            return httpx.Response(200, json={"id": "file-1"})
+        messages.append(json.loads(b"".join(request.stream))["messages"])
+        return _sse(
+            {"choices": [{"index": 0, "delta": {"content": "ok"}}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        )
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    for base in ("https://api.deepseek.com", "https://api.deepseek.com", "https://gateway.invalid/v1"):
+        worker.llm_config = {
+            **worker.llm_config,
+            "协议入口": "transport:openai_chat",
+            "API_URL": base,
+            "模型名称": "deepseek-flash",
+        }
+        worker._clear_pending_response_state()
+        worker._make_api_call([USER], use_cache=False)
+    assert uploads == ["api.deepseek.com"]
+    assert messages[0] == messages[1]
+    assert messages[0][0]["content"] == [{"type": "file", "file_id": "file-1"}]
+    assert IMAGE in json.dumps(messages[2])
+
+
+@pytest.mark.parametrize("base", ["https://api.openai.com/v1", "https://api.deepseek.com"])
+def test_official_chat_reads_cache_from_final_usage_chunk(base, worker, monkeypatch):
+    worker.llm_config = {**worker.llm_config, "协议入口": "transport:openai_chat", "API_URL": base}
+
+    def send(_transport, request):
+        body = json.loads(b"".join(request.stream))
+        assert body["stream_options"] == {"include_usage": True}
+        cache = (
+            {"prompt_cache_hit_tokens": 100}
+            if "deepseek" in base
+            else {"prompt_tokens_details": {"cached_tokens": 100}}
+        )
+        return _sse(
+            {"choices": [{"index": 0, "delta": {"content": "ok"}}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": {"prompt_tokens": 120, "completion_tokens": 2, "total_tokens": 122, **cache}},
+        )
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    worker._make_api_call([USER], use_cache=False)
+    assert worker._last_transport_metrics["cache_read_tokens"] == 100
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_first_text_and_reasoning_are_independent(worker, monkeypatch, held):
+    from plugins.session_backend.core.conversation.message_content import normalize_message
+    from plugins.storage_backend.store.serde import deserialize, serialize
+
+    worker.llm_config = {
+        **worker.llm_config,
+        "协议入口": "transport:openai_chat",
+        "API_URL": "https://gateway.invalid/v1",
+    }
+    worker._hold_delivery = held
+    seen = []
+    worker.content_received.connect(lambda text: seen.append(text), mode="direct")
+
+    class Events(httpx.SyncByteStream):
+        def __iter__(self):
+            for delta in [{"role": "assistant"}, {"reasoning_content": "想"}, {"content": "首"}, {"content": "字"}]:
+                yield f"data: {json.dumps({'choices': [{'index': 0, 'delta': delta}]})}\n\n".encode()
+                if delta.get("content") == "首":
+                    assert seen == ([] if held else ["首"])
+            yield b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+
+    def send(_transport, request):
+        list(request.stream)
+        return httpx.Response(200, stream=Events(), headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    worker._make_api_call([USER], use_cache=False)
+    m = {"role": "assistant", "content": "首字"}
+    SessionModel.attach_response_metadata(worker, m)
+    saved = deserialize(serialize([normalize_message(m)]))[0]
+    phases = saved["_model_transport"]
+    assert phases["upload_end_ms"] <= phases["headers_ms"] <= phases["first_stream_event_ms"]
+    assert phases["first_stream_event_ms"] <= phases["first_reasoning_ms"] <= phases["first_text_ms"]
+    assert phases["after_upload_to_text_ms"] >= 0
+    assert phases["before_submit_ms"] >= 0
+    if held:
+        assert phases["delivery_held"] and "text_dispatch_ms" not in phases and not seen
+    else:
+        assert phases["text_dispatch_ms"] >= phases["first_text_ms"]
+        assert "".join(seen) == "首字"
+
+
+@pytest.mark.parametrize("expiry,expected", [(5.0, 30.0), (12.0, 12.0), (None, None)])
+def test_keepalive_preserves_custom_limits(expiry, expected):
+    with instrument_client(httpx.Client(trust_env=False, limits=httpx.Limits(keepalive_expiry=expiry))) as client:
+        assert client._transport._pool._keepalive_expiry == expected

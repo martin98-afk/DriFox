@@ -5,7 +5,7 @@
 （批数 × Windows 时钟下限 15.6ms/拍），批体积 30→120 字使批数降 4 倍。
 
 保护面：
-1. 分批边界语义：恰 119/120/121 字的发射行为（阈值先到者发，80ms 独立保底）
+1. 首段正文和思考各自立即发射，后续才按 120/20 字或 80ms 批处理
 2. 批聚合完整有序：多批拼接 == 输入全文（含 markdown 围栏跨批，切点任意
    时下游 UI append_chunk 增量注入本就容忍）
 3. 80ms 保底发射与字数阈值解耦：慢流（<120 字/80ms）不滞留
@@ -95,14 +95,32 @@ def test_threshold_119_deferred_then_flushed(mod):
     """恰 119 字（<120）：同步 consume 内不触发字数发射，结束冲刷一次性发出。"""
     text = "A" * 119
     ctx = _Ctx()
-    events = [
-        mod.StreamEvent(type="content_delta", text=text),
-        mod.StreamEvent(type="finish", finish_reason="stop"),
-    ]
-    mod.OpenAIChatStreamSink().consume(events, ctx)
-    batches = _content_batches(ctx)
-    assert "".join(batches) == text
-    assert batches[-1] == text, f"119 字应在结束冲刷一次性发出: {batches}"
+
+    def events():
+        yield mod.StreamEvent(type="content_delta", text="首")
+        yield mod.StreamEvent(type="content_delta", text=text)
+        assert _content_batches(ctx) == ["首"]
+        yield mod.StreamEvent(type="finish", finish_reason="stop")
+
+    mod.OpenAIChatStreamSink().consume(events(), ctx)
+    assert _content_batches(ctx) == ["首", text]
+
+
+def test_first_visible_deltas_precede_next_network_read(mod):
+    ctx = _Ctx()
+
+    def events():
+        for kind, signal in [("reasoning_delta", "reasoning_content_received"), ("content_delta", "content_received")]:
+            yield mod.StreamEvent(type=kind, text="")
+            yield mod.StreamEvent(type=kind, text=" ")
+            yield mod.StreamEvent(type=kind, text="首")
+            assert "".join(a[0] for name, a in ctx.emitted if name == signal) == " 首"
+            yield mod.StreamEvent(type=kind, text="段")
+        yield mod.StreamEvent(type="finish", finish_reason="stop")
+
+    mod.OpenAIChatStreamSink().consume(events(), ctx)
+    assert "".join(_content_batches(ctx)) == " 首段"
+    assert "".join(ctx.reasoning_chunks) == " 首段"
 
 
 def test_threshold_120_emits_immediately(mod):
@@ -137,6 +155,7 @@ def test_threshold_cross_chunk_split(mod):
     """跨 chunk 聚合：60+60=120 达阈值整批发；再 10 字结束冲刷。"""
     ctx = _Ctx()
     events = [
+        mod.StreamEvent(type="content_delta", text="首"),
         mod.StreamEvent(type="content_delta", text="A" * 60),
         mod.StreamEvent(type="content_delta", text="B" * 60),
         mod.StreamEvent(type="content_delta", text="C" * 10),
@@ -144,8 +163,8 @@ def test_threshold_cross_chunk_split(mod):
     ]
     mod.OpenAIChatStreamSink().consume(events, ctx)
     batches = _content_batches(ctx)
-    assert "".join(batches) == "A" * 60 + "B" * 60 + "C" * 10
-    assert batches == ["A" * 60 + "B" * 60, "C" * 10], f"120 阈值应在前两 chunk 聚合后触发: {[len(b) for b in batches]}"
+    assert "".join(batches) == "首" + "A" * 60 + "B" * 60 + "C" * 10
+    assert batches == ["首", "A" * 60 + "B" * 60, "C" * 10], f"120 阈值应在前两 chunk 聚合后触发: {[len(b) for b in batches]}"
 
 
 def test_multi_batch_ordering_and_completeness(mod):
@@ -175,36 +194,25 @@ def test_fence_cross_batch_integrity(mod):
     assert "".join(batches) == payload, "围栏跨批后文本流必须逐字节一致"
 
 
-def test_slow_stream_80ms_flush_independent(mod):
-    """慢流（<120 字/80ms）：80ms 保底发射独立生效，不滞留。"""
+def test_slow_stream_80ms_flush_independent(mod, monkeypatch):
+    """首段不等批次，后续不足 120 字的内容在到达时间阈值的下一次增量时发射。"""
+    from types import SimpleNamespace
+
+    clock = [time.monotonic()]
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
     ctx = _Ctx()
-    events = [
-        mod.StreamEvent(type="content_delta", text="短句一。"),
-    ]
-    sink = mod.OpenAIChatStreamSink()
 
-    class _TimedEvents:
-        """第一个 delta 消费后睡眠 90ms 再吐第二个，制造 >80ms 批间隔。"""
+    def events():
+        yield mod.StreamEvent(type="content_delta", text="首")
+        yield mod.StreamEvent(type="content_delta", text="短句")
+        assert _content_batches(ctx) == ["首"]
+        clock[0] += 0.09
+        yield mod.StreamEvent(type="content_delta", text="。")
+        assert _content_batches(ctx) == ["首", "短句。"]
+        yield mod.StreamEvent(type="finish", finish_reason="stop")
 
-        def __init__(self):
-            self._seq = [events[0], None, mod.StreamEvent(type="finish", finish_reason="stop")]
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            if not self._seq:
-                raise StopIteration
-            item = self._seq.pop(0)
-            if item is None:
-                time.sleep(0.09)
-                return self._seq.pop(0)
-            return item
-
-    sink.consume(_TimedEvents(), ctx)
-    batches = _content_batches(ctx)
-    assert "".join(batches) == "短句一。"
-    assert batches[0] == "短句一。", f"80ms 保底应发射首批: {batches}"
+    mod.OpenAIChatStreamSink().consume(events(), ctx)
+    assert _content_batches(ctx) == ["首", "短句。"]
 
 
 def test_edit_progress_updates_before_2000_chars_and_across_parallel_calls(mod, monkeypatch):
@@ -388,12 +396,13 @@ def test_body_recorded_before_callbacks_and_tool_markers(mod, monkeypatch):
     # 与旧的逐包追加结果比较，工具标记的规范化规则由 append_text_block 决定。
     final = mod.append_text_block(mod.append_text_block([before.copy(), marker.copy()], "后"), "文")
     assert observed == [
+        ("content_received", [{"type": "text", "text": "前"}]),
         ("content_received", [before]),
         ("tool_call_started", [before, marker]),
         ("content_received", final),
     ]
     assert usage_bodies == [[{"type": "text", "text": "前"}]]
-    assert _content_batches(ctx) == ["前文", "后文"]
+    assert _content_batches(ctx) == ["前", "文", "后文"]
     assert ctx.response_chunks == ["前", "文", "后", "文"] and ctx.chunks_total_len == 4
 
 
@@ -409,21 +418,22 @@ def test_partial_body_survives_early_exit_exactly_once(mod, monkeypatch, exit_mo
         yield mod.StreamEvent(type="content_delta", text="🦊")
         if exit_mode == "transport_error":
             raise OSError("offline")
-        ctx.is_cancelled = True
-        yield mod.StreamEvent(type="content_delta", text="忽略")
+        ctx.is_cancelled = exit_mode == "cancel"
+        yield mod.StreamEvent(type="finish", finish_reason="stop")
 
     def fail(*args):
-        raise OSError("callback")
+        if len(ctx.response_chunks) > 1:
+            raise OSError("callback")
 
     sink = mod.OpenAIChatStreamSink()
     if exit_mode == "cancel":
         assert sink.consume(events(), ctx) == (False, False)
-        assert _content_batches(ctx) == ["保留🦊"]
+        assert _content_batches(ctx) == ["保留", "🦊"]
     else:
         if exit_mode == "callback_error":
             ctx.emit = fail
         with pytest.raises(OSError):
             sink.consume(events(), ctx)
-        assert not _content_batches(ctx)
+        assert _content_batches(ctx) == (["保留"] if exit_mode == "transport_error" else [])
     assert ctx.response_content_blocks == [{"type": "text", "text": "保留🦊"}]
     assert ctx.response_chunks == ["保留", "🦊"]

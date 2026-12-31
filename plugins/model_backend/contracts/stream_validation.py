@@ -13,5 +13,7 @@ def require_stream_finish(events: Iterable[StreamEvent]) -> Iterable[StreamEvent
         if event.type == "finish":
             finished = True
         yield event
-    if started and not finished:
+    if not started:
+        raise StreamInterruptedError("[空响应] 模型连接已结束，未收到任何响应事件。请稍后重试。")
+    if not finished:
         raise StreamInterruptedError("[连接中断] 模型响应缺少结束标记，已收到的内容可能不完整。")

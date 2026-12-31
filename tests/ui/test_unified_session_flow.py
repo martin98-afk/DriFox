@@ -210,6 +210,7 @@ def flow(ui_app, qtbot):
         if orig_session is not None:
             try:
                 mw.session_manager.set_current_session(orig_session)
+                mw._current_session_id = orig_session.session_id
             except Exception:
                 pass
         mw._is_streaming = False
@@ -1432,8 +1433,12 @@ def test_followup_waits_for_first_dispatch(flow, monkeypatch):
     monkeypatch.setattr(mw, "_schedule_session_send", lambda *args: callbacks.append(args[-1]))
     mw._on_send_clicked("第一条")
     assert len(callbacks) == 1 and mw._deferred_send_pending
-    mw._schedule_busy_send("第二条", [], "queue", False)
+    from plugins.qt_frontend.dependencies import base_settings
+
+    mw.input_area.setPlainText("第二条")
+    mw._on_send_clicked(inverse=base_settings().busy_enter_behavior.value != "queue")
     qtbot.waitUntil(lambda: bool(mw._pending_entries_for(sid) or engine.sent))
+    assert not mw.input_area.toPlainText()
     qtbot.wait(50)
     assert not engine.sent
     callbacks.pop()()
@@ -1472,7 +1477,16 @@ def test_followup_background_drop_can_be_removed(flow, monkeypatch):
     mw._create_new_session(force_in_place=True)
     flow["history_sids"].add(mw._current_session_id)
     assert mw._current_session_id != sid
+    visible_sid = mw._current_session_id
+    mw._on_send_clicked("前台问题")
+    visible_engine = flow["engines"][visible_sid]
+    qtbot.waitUntil(lambda: bool(visible_engine.sent))
+    card = mw._current_assistant_card
     assert flow["svc"].drop_pending(sid) == 1
+    qtbot.waitUntil(lambda: entry.get("state") == "failed")
+    assert mw._is_streaming and mw._current_assistant_card is card
+    visible_engine.emit("stream_finished", "前台完成")
+    qtbot.waitUntil(lambda: not mw._is_streaming)
     mw._switch_to_session_by_id(sid)
     assert mw._current_session_id == sid
     qtbot.wait(50)
@@ -1480,6 +1494,287 @@ def test_followup_background_drop_can_be_removed(flow, monkeypatch):
     mw._on_queue_remove_requested(entry["id"])
     assert entry not in mw._pending_entries_for(sid)
     engine.emit("stream_finished", "完成")
+
+
+def test_followup_parallel_slot_keeps_first_card(flow, monkeypatch):
+    """全局槽位忙时，第二条属于首条的后续，不能顶替首条卡片。"""
+    mw, qtbot, svc = flow["mw"], flow["qtbot"], flow["svc"]
+    monkeypatch.setattr(svc.policy, "max_parallel_runs", 1)
+    _, blocker = _start_first_turn(flow, monkeypatch)
+    mw._create_new_session(force_in_place=True)
+    sid = mw._current_session_id
+    flow["history_sids"].add(sid)
+    engine = flow["engines"][sid]
+    mw._on_send_clicked("等槽位的首条")
+    qtbot.waitUntil(lambda: mw._ai_state == "queued")
+    first_card = mw._current_assistant_card
+    mw._schedule_busy_send("等首条的第二条", [], "queue", False)
+    qtbot.waitUntil(lambda: svc.snapshot(sid)["queued"] == 2)
+    assert mw._current_assistant_card is first_card
+    pending = svc.snapshot(sid)["pending_turn_ids"]
+    assert len(pending) == 1
+    mw._on_queue_insert_requested(pending[0])
+    assert svc.snapshot(sid)["pending_turn_ids"] == pending
+    blocker.emit("stream_finished", "释放槽位")
+    qtbot.waitUntil(lambda: bool(engine.sent))
+    assert [text for text, _ in engine.sent] == ["等槽位的首条"]
+    engine.emit("error", "首条失败")
+    qtbot.waitUntil(lambda: not svc.snapshot(sid)["queued"])
+    assert [text for text, _ in engine.sent] == ["等槽位的首条"]
+
+
+def test_followup_dispatch_preserves_new_draft(flow, monkeypatch):
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    session, engine = _start_first_turn(flow, monkeypatch)
+    from plugins.qt_frontend.dependencies import base_settings
+
+    mw.input_area.setPlainText("提交的内容")
+    mw._on_send_clicked(inverse=base_settings().busy_enter_behavior.value != "queue")
+    mw.input_area.setPlainText("刚写的新草稿")
+    qtbot.waitUntil(lambda: bool(mw.backend.session_snapshot(session.session_id)["pending_turn_ids"]))
+    assert mw.input_area.toPlainText() == "刚写的新草稿"
+    engine.emit("stream_finished", "完成")
+    qtbot.waitUntil(lambda: len(engine.sent) == 2)
+    engine.emit("stream_finished", "第二条完成")
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_followup_wait_for_receipt_allows_edit_and_cancel(flow, monkeypatch, stop):
+    """回执到达前可以编辑、移除，拒绝或主动停止都不能让后续排队自行启动。"""
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    mw._create_new_session(force_in_place=True)
+    sid = mw._current_session_id
+    flow["history_sids"].add(sid)
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    receipts = []
+    monkeypatch.setattr(mw.backend, "send_message_to_engine", lambda *a, **kw: receipts.append(kw["_settled"]))
+    mw._on_send_clicked("等回执")
+    qtbot.waitUntil(lambda: bool(receipts))
+    mw._schedule_busy_send("第二条", [], "queue", False)
+    mw._schedule_busy_send("撤回", [], "queue", False)
+    qtbot.waitUntil(lambda: len(mw._pending_entries_for(sid)) == 2)
+    second, third = mw._pending_entries_for(sid)
+    mw._on_queue_edit_requested(second["id"], "已改")
+    mw._on_queue_remove_requested(third["id"])
+    if stop:
+        mw._on_stop_clicked()
+    receipts[0](stop)
+    qtbot.wait(40)
+    assert not flow["engines"][sid].sent
+    assert mw._pending_entries_for(sid) == [second]
+    assert second["text"] == "已改" and second["state"] == "failed"
+    mw._on_queue_remove_requested(second["id"])
+
+
+@pytest.mark.parametrize("target", ["branch", "record", "default"])
+def test_followup_direct_navigation_before_dispatch(flow, monkeypatch, target):
+    """直接打开记录、创建分支和默认新建也必须先提交原会话已点击的发送。"""
+    mw, tm, qtbot = flow["mw"], flow["tm"], flow["qtbot"]
+    mw._create_new_session(force_in_place=True)
+    sid = mw._current_session_id
+    flow["history_sids"].add(sid)
+    engine = flow["engines"][sid]
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    messages = [{"role": "user", "content": "之前的问题"}, {"role": "assistant", "content": "之前的回答"}]
+    other = "ui-direct-nav"
+    _seed_session(mw, other, "旧会话", messages)
+    flow["seeded"].add(other)
+    mw._on_send_clicked("切走前的消息")
+    if target == "branch":
+        tm.spawn_tab(mw, branch=True, branch_messages=messages)
+    elif target == "record":
+        tm.spawn_tab(mw, session_record={"session_id": other})
+    else:
+        tm.spawn_tab(mw)
+    qtbot.waitUntil(lambda: mw._current_session_id != sid)
+    flow["history_sids"].add(mw._current_session_id)
+    assert [text for text, _ in engine.sent] == ["切走前的消息"]
+    assert engine.is_streaming and not engine.stop_calls
+    if target == "record":
+        assert mw._current_session_id == other
+    if target == "branch":
+        assert mw.session_manager.get_current_session().messages[0]["content"] == "之前的问题"
+    engine.emit("stream_finished", "完成")
+
+
+def test_followup_receipt_precedes_navigation_and_keeps_order(flow, monkeypatch):
+    """延迟真实提交的回执，编辑后切走，再在后台依次派发，每条只发一次。"""
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    mw._create_new_session(force_in_place=True)
+    sid = mw._current_session_id
+    flow["history_sids"].add(sid)
+    engine = flow["engines"][sid]
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    receipts = []
+    send = mw.backend.send_message_to_engine
+
+    def hold_receipt(text, *, _settled, **kwargs):
+        return send(text, _settled=lambda *args: receipts.append((_settled, args)), **kwargs)
+
+    monkeypatch.setattr(mw.backend, "send_message_to_engine", hold_receipt)
+    mw._on_send_clicked("第一条")
+    qtbot.waitUntil(lambda: bool(receipts))
+    for text in ("第二条", "第三条", "不要这条"):
+        mw._schedule_busy_send(text, [], "queue", False)
+    qtbot.waitUntil(lambda: len(mw._pending_entries_for(sid)) == 3)
+    second, third, removed = mw._pending_entries_for(sid)
+    mw._on_queue_edit_requested(second["id"], "改过的第二条")
+    mw._on_queue_remove_requested(removed["id"])
+    flow["tm"].enter_new_chat()
+    assert mw._current_session_id == sid and not flow["svc"].snapshot(sid)["pending_turn_ids"]
+    settled, args = receipts.pop()
+    settled(*args)
+    qtbot.waitUntil(lambda: mw._current_session_id != sid)
+    flow["history_sids"].add(mw._current_session_id)
+    qtbot.waitUntil(lambda: flow["svc"].snapshot(sid)["pending_turn_ids"] == [second["id"], third["id"]])
+    for count in (2, 3):
+        engine.emit("stream_finished", "完成")
+        qtbot.waitUntil(lambda: len(engine.sent) == count)
+    engine.emit("stream_finished", "完成")
+    qtbot.waitUntil(lambda: not mw._pending_entries_for(sid))
+    assert [text for text, _ in engine.sent] == ["第一条", "改过的第二条", "第三条"]
+
+
+@pytest.mark.parametrize("target", ["new", "history"])
+def test_parallel_guard_queue_and_switch_same_tick(flow, monkeypatch, target):
+    """正在生成时点排队，然后马上离开，后续消息只能在原会话执行一次。"""
+    from plugins.qt_frontend.dependencies import base_settings
+
+    mw, tm, qtbot = flow["mw"], flow["tm"], flow["qtbot"]
+    session, engine = _start_first_turn(flow, monkeypatch)
+    sid = session.session_id
+    qtbot.waitUntil(lambda: mw.__dict__.get("_submitting_reply_token") is None)
+    other = "ui-queue-switch-target"
+    _seed_session(mw, other, "会话B", [{"role": "user", "content": "问题B"}])
+    flow["seeded"].add(other)
+    mw.input_area.setPlainText("只交给A")
+    mw._on_send_clicked(inverse=base_settings().busy_enter_behavior.value != "queue")
+    if target == "new":
+        tm.enter_new_chat()
+    else:
+        tm.spawn_tab(mw, session_record={"session_id": other})
+    qtbot.waitUntil(lambda: mw._current_session_id != sid)
+    active = mw._current_session_id
+    flow["history_sids"].add(active)
+    mw._on_send_clicked("只交给B")
+    qtbot.waitUntil(lambda: bool(flow["engines"][active].sent))
+    assert mw.backend.session_snapshot(sid)["pending_turn_ids"]
+    engine.emit("stream_finished", "A完成")
+    qtbot.waitUntil(lambda: len(engine.sent) == 2)
+    assert [text for text, _ in engine.sent] == ["第一问", "只交给A"]
+    assert [text for text, _ in flow["engines"][active].sent] == ["只交给B"]
+    assert mw._is_streaming and mw._current_session_id == active
+    engine.emit("stream_finished", "A续发完成")
+    flow["engines"][active].emit("stream_finished", "B完成")
+
+
+@pytest.mark.parametrize("late_event", ["run_finished", "run_stopped", "run_started"])
+def test_parallel_guard_late_event_cannot_replace_waiting_card(flow, monkeypatch, late_event):
+    """A 占满并行槽，B 的下一轮已受理，迟到的 B 旧事件不能收掉或替换新卡。"""
+    mw, qtbot, svc = flow["mw"], flow["qtbot"], flow["svc"]
+    monkeypatch.setattr(svc.policy, "max_parallel_runs", 1)
+    _, blocker = _start_first_turn(flow, monkeypatch)
+    mw._create_new_session(force_in_place=True)
+    sid = mw._current_session_id
+    flow["history_sids"].add(sid)
+    engine = flow["engines"][sid]
+    mw._on_send_clicked("B等待执行")
+    qtbot.waitUntil(lambda: mw._ai_state == "queued")
+    card = mw._current_assistant_card
+    assert svc.snapshot(sid)["queued"] == 1 and not engine.sent
+    mw._on_ui_service_event(sid, {"type": late_event, "request_id": "previous-B", "followup": True})
+    qtbot.wait(30)
+    assert mw._is_streaming and mw._ai_state == "queued" and mw._current_assistant_card is card
+    blocker.emit("stream_finished", "A完成")
+    qtbot.waitUntil(lambda: bool(engine.sent))
+    engine.emit("content_received", "B正文")
+    qtbot.waitUntil(lambda: "B正文" in card.get_plain_text())
+    assert [text for text, _ in engine.sent] == ["B等待执行"]
+    engine.emit("stream_finished", "B正文")
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_parallel_guard_question_listener_switch(flow, monkeypatch, cancel):
+    """关闭问题的监听者立刻激活 B，A 的答案不会进入 B，也不能摘走 B 的提问卡。"""
+    mw, qtbot, backend = flow["mw"], flow["qtbot"], flow["backend"]
+    session, engine = _start_first_turn(flow, monkeypatch)
+    sid = session.session_id
+    target = "parallel-pending-question-b"
+    _seed_session(mw, target, "B", [{"role": "user", "content": "问题B"}])
+    flow["seeded"].add(target)
+    assert backend.send_to_session(target, "继续B")
+    other = flow["engines"][target]
+    received_a, received_b = [], []
+    monkeypatch.setattr(engine, "provide_question_answer", received_a.append)
+    monkeypatch.setattr(other, "provide_question_answer", received_b.append)
+    for worker, call in ((engine, "ask-A"), (other, "ask-B")):
+        worker.emit("question_asked", call, [{"question": call, "options": []}])
+    qtbot.waitUntil(lambda: mw._question_tool_call_id == "ask-A")
+    assert backend.session_snapshot(target)["pending"]["call_id"] == "ask-B"
+
+    def activate_other(event, data):
+        if event == "closed" and data.get("session_id") == sid:
+            mw.question_control_unsubscribe(activate_other)
+            mw._switch_to_session_by_id(target)
+
+    mw.question_control_subscribe(activate_other)
+    try:
+        if cancel:
+            mw._on_question_cancelled()
+        else:
+            mw._on_question_answered("仅回复A")
+        qtbot.waitUntil(lambda: mw._current_session_id == target)
+        assert not received_b and received_a == ([""] if cancel else ["仅回复A"])
+        assert mw._question_tool_call_id == "ask-B"
+        assert not backend.session_snapshot(sid)["pending"]
+        assert backend.session_snapshot(target)["pending"]["call_id"] == "ask-B"
+    finally:
+        mw.question_control_unsubscribe(activate_other)
+        engine.emit("stream_finished", "A完成")
+        other.emit("stream_finished", "B完成")
+
+
+def test_parallel_guard_three_sessions_history_and_stop(flow, monkeypatch):
+    """三会话交错输出、反复切换，停止 B 后 A/C 正文各自完整落盘。"""
+    mw, qtbot, backend, svc = flow["mw"], flow["qtbot"], flow["backend"], flow["svc"]
+    monkeypatch.setattr(svc.policy, "max_parallel_runs", 3)
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    ids, engines, questions = {}, {}, {}
+    for key in "ABC":
+        mw._create_new_session(force_in_place=True)
+        sid = ids[key] = mw._current_session_id
+        flow["history_sids"].add(sid)
+        engine = engines[key] = flow["engines"][sid]
+        mw._on_send_clicked(f"问题-{key}")
+        qtbot.waitUntil(lambda: bool(engine.sent) and mw.__dict__.get("_submitting_reply_token") is None)
+        source = backend.session_runner(sid).session
+        source.add_user_message(f"问题-{key}", _turn_id=engine.sent[0][1]["_turn_id"])
+        questions[key] = dict(source.messages[-1])
+        engine.emit("user_added", source)
+        engine.emit("content_received", f"{key}-开头")
+    assert all(svc.snapshot(sid)["running"] for sid in ids.values())
+    for i, current in enumerate("ACBACB"):
+        mw._switch_to_session_by_id(ids[current])
+        assert mw._current_session_id == ids[current] and mw._is_streaming
+        for key, engine in engines.items():
+            engine.emit("content_received", f"{key}-片段{i}")
+        card = mw._current_assistant_card
+        qtbot.waitUntil(lambda: f"{current}-片段{i}" in card.get_plain_text())
+        assert all(f"{other}-片段" not in card.get_plain_text() for other in engines if other != current)
+    mw._on_stop_clicked()
+    assert not svc.snapshot(ids["B"])["running"]
+    assert all(svc.snapshot(ids[key])["running"] and not engines[key].stop_calls for key in "AC")
+    for key in "CA":
+        text = f"{key}-开头" + "".join(f"{key}-片段{i}" for i in range(6))
+        engines[key].emit("messages_updated", [questions[key], {"role": "assistant", "content": text}])
+        engines[key].emit("stream_finished", text)
+    qtbot.waitUntil(lambda: not any(backend.session_removal_busy(sid) for sid in ids.values()))
+    for key in "AC":
+        expected = [f"问题-{key}", f"{key}-开头" + "".join(f"{key}-片段{i}" for i in range(6))]
+        record = mw.history_manager.get_session_by_session_id(ids[key], cache_messages=False)
+        assert [msg.get("content") for msg in record["messages"]] == expected
+        mw._switch_to_session_by_id(ids[key])
+        assert [msg.get("content") for msg in mw.session_manager.get_current_session().messages] == expected
 
 
 def test_pending_queue_is_per_session_and_background_finish_continues(flow):
@@ -1877,3 +2172,75 @@ def test_switch_to_session_syncs_project_workdir(flow, tmp_path):
             mm.clear_working_directory(proj_b)
         except Exception:
             pass
+
+
+def _queue_from_input(mw, text):
+    from plugins.qt_frontend.dependencies import base_settings
+
+    mw.input_area.setPlainText(text)
+    inverse = base_settings().busy_enter_behavior.value != "queue"
+    mw.input_area._on_enter_send(inverse=inverse)
+    return inverse
+
+
+def test_busy_enter_only_submits_each_draft_once(flow, monkeypatch):
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    session, engine = _start_first_turn(flow, monkeypatch)
+    sid = session.session_id
+    inverse = _queue_from_input(mw, "相同内容")
+    mw.input_area._on_enter_send(inverse=inverse)
+    qtbot.waitUntil(lambda: not mw.input_area.toPlainText())
+    qtbot.waitUntil(lambda: bool(mw.backend.session_snapshot(sid)["pending_turn_ids"]))
+    assert len(mw._pending_entries_for(sid)) == 1
+    # 清空后再次输入同样的文字是一次独立发送。
+    _queue_from_input(mw, "相同内容")
+    qtbot.waitUntil(lambda: len(mw.backend.session_snapshot(sid)["pending_turn_ids"]) == 2)
+    for count in (2, 3):
+        engine.emit("stream_finished", "完成")
+        qtbot.waitUntil(lambda: len(engine.sent) == count)
+    assert [text for text, _ in engine.sent] == ["第一问", "相同内容", "相同内容"]
+    engine.emit("stream_finished", "完成")
+
+
+@pytest.mark.parametrize("new_draft", ["", "下一条草稿"])
+def test_busy_enter_finish_before_dispatch(flow, monkeypatch, new_draft):
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    _, engine = _start_first_turn(flow, monkeypatch)
+    _queue_from_input(mw, "已发内容")
+    if new_draft:
+        mw.input_area.setPlainText(new_draft)
+    engine.emit("stream_finished", "首轮完成")
+    qtbot.waitUntil(lambda: len(engine.sent) == 2)
+    assert engine.sent[-1][0] == "已发内容"
+    assert mw.input_area.toPlainText() == new_draft
+    engine.emit("stream_finished", "完成")
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_queue_rejection_retains_only_unstored_edit(flow, monkeypatch, stored):
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    session, engine = _start_first_turn(flow, monkeypatch)
+    sid = session.session_id
+    _queue_from_input(mw, "原文")
+    qtbot.waitUntil(lambda: bool(mw.backend.session_snapshot(sid)["pending_turn_ids"]))
+    entry = mw._pending_entries_for(sid)[0]
+    mw._on_queue_edit_requested(entry["id"], "编辑后")
+    mw.input_area.setPlainText("新草稿")
+    received = []
+
+    def refuse(text, **kwargs):
+        received.append(text)
+        if stored:
+            flow["backend"].session_runner(sid).session.add_user_message(text, _turn_id=kwargs["_turn_id"])
+        return False
+
+    monkeypatch.setattr(engine, "send_message", refuse)
+    engine.emit("stream_finished", "首轮完成")
+    qtbot.waitUntil(lambda: bool(received) and not mw._is_streaming)
+    assert received == ["编辑后"]
+    assert mw.input_area.toPlainText() == "新草稿"
+    assert [(e["text"], e["state"]) for e in mw._pending_entries_for(sid)] == (
+        [] if stored else [("编辑后", "failed")]
+    )
+    if not stored:
+        mw._on_queue_remove_requested(entry["id"])

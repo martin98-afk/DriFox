@@ -26,41 +26,50 @@ from ..bottom_input_area import (
     AttachmentChip,
     AttachmentOverflowChip,
     _mention_basename,
-    placeholder_matches,
-    strip_placeholders,
 )
 from .helpers import image_path_to_data_uri as _image_path_to_data_uri, persist_original_attachment
 
 
-def _expand_file_references(text: str, paths: list[str]) -> tuple[str, list[str]]:
-    """按正文顺序一次展开，同名文件依附件顺序消耗。保留正文和路径间的边界。"""
-    if "[[" not in text:
+def _expand_file_references(text: str, paths: list[str], embedded=()) -> tuple[str, list[str]]:
+    """只消费属于本次附件的标记。普通双括号、代码缩进及路径内部空白原样保留。"""
+    if "[[" not in text or not (paths or embedded):
         return text, paths
     queues: dict[str, list[str]] = {}
-    referenced = set()
-    for path in paths:
+    for path in (*paths, *embedded):
         name = _mention_basename(path)
         if "\\" in name and f"[[{name}]]" not in text:
-            # 相对的 Windows 路径可以来自旧历史。本机合法反斜线文件名仍优先按原样命中。
             name = ntpath.basename(name)
-        # 带右方括号的文件名不属于通用占位符语法，仍按完整字面量匹配。
-        if "]" in name:
-            token = f"[[{name}]]"
-            if token in text:
-                text = text.replace(token, f" {path} ", 1)
-                referenced.add(path)
-        else:
-            queues.setdefault(name, []).append(path)
+        if name:
+            queues.setdefault(f"[[{name}]]", []).append(path)
+    if not queues:
+        return text, paths
     for queue in queues.values():
         queue.reverse()
+    # 在原文上匹配一次，路径本身可能包含右括号、双括号或反斜线。
+    tokens = re.compile("|".join(map(re.escape, sorted(queues, key=len, reverse=True))))
+    inline = set(embedded)
+    referenced = set()
     parts, pos = [], 0
-    for match in placeholder_matches(text):
-        parts.append(text[pos : match.start()])
-        if queue := queues.get(match[1]):
-            path = queue.pop()
-            parts.append(f" {path} ")
+    for match in tokens.finditer(text):
+        queue = queues[match[0]]
+        if not queue:
+            continue
+        path = queue.pop()
+        start, end = match.span()
+        prefix = text[pos:start]
+        if prefix:
+            parts.append(prefix)
+        if path not in inline:
+            if parts and not parts[-1][-1].isspace():
+                parts.append(" ")
+            parts.append(path)
             referenced.add(path)
-        pos = match.end()
+            if end < len(text) and not text[end].isspace():
+                parts.append(" ")
+        elif text.startswith(" ", end) and (not parts or parts[-1].endswith(" ")):
+            end += 1
+        # 编辑器在末尾的附件胶囊后自动插入一个分隔空格。
+        pos = end + 1 if end == len(text) - 1 and text[end] == " " else end
     parts.append(text[pos:])
     return "".join(parts), [path for path in paths if path not in referenced]
 
@@ -609,37 +618,27 @@ class AttachmentInputMixin:
         excluded = set(media)
         files = [p for p in paths if p not in excluded]
         if files or "[[" in text:
-            text = self._build_user_text_with_attachments(text, files)
+            text = self._build_user_text_with_attachments(text, files, embedded=media)
         return text, media
 
-    def _build_user_text_with_attachments(self, user_text: str, attachments=None) -> str:
-        """将附件文件路径拼接到用户文本末尾，支持 [[basename]] 内联占位符替换
-
-        文本中出现 [[filename.ext]] 占位符的 → 替换为完整路径（精确定位）
-        未出现占位符的附件 → 照旧拼接到末尾（优雅降级）
-        残留的 [[xxx]] 不匹配任何附件 → 自动清除
-        """
+    def _build_user_text_with_attachments(self, user_text: str, attachments=None, *, embedded=()) -> str:
+        """原位展开文件路径，未使用的路径逐行附在末尾。媒体及文本引用已有独立内容。"""
         attachments = self._attachments if attachments is None else attachments
-        if not attachments:
-            # 无附件时，清除文本中残留的 [[...]] 占位符
-            return strip_placeholders(user_text).replace("  ", " ").strip()
-
         # 引用正文最后拼入，避免网页里的 [[...]]、代码缩进被占位符清理误改。
         from ...utils.input_context import read_context
 
         contexts, files = [], []
+        embedded_paths = list(embedded)
         for path in attachments:
             context = read_context(path)
             if context is None:
                 files.append(path)
             else:
                 contexts.append(context)
-        user_text, remaining = _expand_file_references(user_text, files)
+                embedded_paths.append(path)
+        user_text, remaining = _expand_file_references(user_text, files, embedded_paths)
         if remaining:
-            user_text = "\n".join([user_text.rstrip(), *remaining])
-
-        # 压缩占位符替换/清除产生的连续水平空白（保留换行，路径多行结构不动）
-        user_text = re.sub(r"[^\S\n]{2,}", " ", user_text).strip()
+            user_text = "\n".join(([user_text] if user_text else []) + remaining)
 
         if contexts:
             return "\n\n".join(part for part in (user_text, *contexts) if part)

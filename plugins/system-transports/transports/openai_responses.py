@@ -176,6 +176,52 @@ class _SummaryStream:
             yield from self.emit(item_id, output_index, index, _ev_get(part, "text", ""), snapshot=True)
 
 
+class _OutputText:
+    """按输出项和正文段记录已交付的文本，兼容只给最终快照的网关。"""
+
+    def __init__(self) -> None:
+        self.parts: dict[tuple[int | str, int], list[str]] = {}
+        self.ids: dict[str, int | str] = {}
+        self.last: tuple[int | str, int] | None = None
+
+    def emit(self, source, index, text, *, snapshot, item_id=None):
+        if not isinstance(text, str) or not text:
+            return
+        output = _ev_get(source, "output_index")
+        identity = item_id or _ev_get(source, "item_id")
+        if identity:
+            # 先给索引、后补 ID，或只在最终 output 数组里给索引。
+            if identity not in self.ids:
+                self.ids[identity] = output if output is not None else (0 if not self.parts or self.last == (0, index) else identity)
+            output = self.ids[identity]
+        key = (output if output is not None else 0, index)
+        pieces = self.parts.setdefault(key, [])
+        if snapshot:
+            prefix = "".join(pieces)
+            if not text.startswith(prefix):
+                raise StreamInterruptedError("模型最终正文与已接收的增量不一致，已保留已显示的内容。")
+            text = text[len(prefix):]
+            if not text:
+                return
+            if (pieces and self.last != key) or (
+                self.last and isinstance(key[0], int) and isinstance(self.last[0], int) and key < self.last
+            ):
+                raise StreamInterruptedError("模型正文分段顺序异常，无法按原顺序补全已显示的内容。")
+        pieces.append(text)
+        self.last = key
+        yield StreamEvent(type="content_delta", text=text)
+
+    def complete(self, item, output_index):
+        if _ev_get(item, "type") != "message":
+            return
+        for index, part in enumerate(_ev_get(item, "content") or ()):
+            if _ev_get(part, "type") == "output_text":
+                yield from self.emit(
+                    {"output_index": output_index}, index, _ev_get(part, "text"),
+                    snapshot=True, item_id=_ev_get(item, "id"),
+                )
+
+
 class _EventStream:
     """StreamEvent 迭代器 + close()（worker 的 _finish_stream_response 会调 close）"""
 
@@ -378,6 +424,29 @@ class OpenAIResponsesTransport:
         call_ids: Dict[str, str] = {}  # item_id → call_id（工具参数增量只带 item_id）
         done_ids: set = set()  # 防同一 tool_call 重复发 done
         summaries = _SummaryStream()
+        body = _OutputText()
+        arguments_by_item: dict[str, str] = {}
+        names_by_item: dict[str, str] = {}
+
+        def finish_call(item):
+            if _ev_get(item, "type") != "function_call":
+                return
+            item_id = str(_ev_get(item, "id", "") or "")
+            call_id = str(_ev_get(item, "call_id", "") or call_ids.get(item_id, item_id))
+            if not call_id or call_id in done_ids:
+                return
+            # 依次取条目快照、参数结束快照。均缺失时由接收器保留已有增量。
+            arguments = str(_ev_get(item, "arguments", "") or arguments_by_item.get(item_id, ""))
+            if not arguments:
+                return
+            done_ids.add(call_id)
+            yield StreamEvent(
+                type="tool_call_done",
+                tool_call_id=call_id,
+                name=str(_ev_get(item, "name", "") or names_by_item.get(item_id, "")),
+                arguments=arguments,
+            )
+
         for event in response:
             etype = str(_ev_get(event, "type", "") or "")
 
@@ -397,10 +466,12 @@ class OpenAIResponsesTransport:
                 yield from summaries.emit(item_id, output_index, index, text, snapshot=done)
                 continue
 
-            if etype == "response.output_text.delta":
-                piece = _ev_get(event, "delta", "") or ""
-                if piece:
-                    yield StreamEvent(type="content_delta", text=piece)
+            if etype in ("response.output_text.delta", "response.output_text.done"):
+                done = etype.endswith(".done")
+                yield from body.emit(
+                    event, _ev_get(event, "content_index") or 0, _ev_get(event, "text" if done else "delta"),
+                    snapshot=done,
+                )
                 continue
 
             if etype == "response.output_item.added":
@@ -411,6 +482,7 @@ class OpenAIResponsesTransport:
                     name = str(_ev_get(item, "name", "") or "")
                     if item_id:
                         call_ids[item_id] = call_id
+                        names_by_item[item_id] = name
                     if name and call_id:
                         yield StreamEvent(
                             type="tool_call_begin",
@@ -428,28 +500,30 @@ class OpenAIResponsesTransport:
                     yield StreamEvent(type="tool_args_delta", tool_call_id=call_id, text=piece)
                 continue
 
+            if etype == "response.function_call_arguments.done":
+                item_id = str(_ev_get(event, "item_id", "") or "")
+                arguments = _ev_get(event, "arguments", "")
+                if item_id and arguments:
+                    arguments_by_item[item_id] = str(arguments)
+                continue
+
             if etype == "response.output_item.done":
                 item = _ev_get(event, "item", None) or {}
                 yield from summaries.complete(item, _ev_get(event, "output_index"))
-                if _ev_get(item, "type") == "function_call":
-                    item_id = str(_ev_get(item, "id", "") or "")
-                    call_id = str(_ev_get(item, "call_id", "") or call_ids.get(item_id, item_id))
-                    name = str(_ev_get(item, "name", "") or "")
-                    arguments = str(_ev_get(item, "arguments", "") or "")
-                    if call_id and call_id not in done_ids:
-                        done_ids.add(call_id)
-                        yield StreamEvent(
-                            type="tool_call_done",
-                            tool_call_id=call_id,
-                            name=name,
-                            arguments=arguments,
-                        )
+                yield from body.complete(item, _ev_get(event, "output_index"))
+                yield from finish_call(item)
                 continue
 
             if etype in ("response.completed", "response.incomplete"):
                 resp = _ev_get(event, "response", None) or {}
                 for output_index, item in enumerate(_ev_get(resp, "output") or ()):
                     yield from summaries.complete(item, output_index)
+                    yield from body.complete(item, output_index)
+                    yield from finish_call(item)
+                # 部分服务只返回参数结束事件，最终 output 不再重复工具条目。
+                for item_id in arguments_by_item:
+                    if item_id in call_ids:
+                        yield from finish_call({"type": "function_call", "id": item_id})
                 if turn := getattr(current_request(), "transport_session", None):
                     turn.observe_image_mode(_ev_get(_ev_get(resp, "image"), "context_compression"))
                 usage = _usage_dict(_ev_get(resp, "usage", None))

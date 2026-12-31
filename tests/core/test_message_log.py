@@ -981,3 +981,46 @@ def test_next_snapshot_survives_write_already_in_progress(store, monkeypatch, tm
     last = [dict(role="user", content="第一条"), dict(role="assistant", content="第二条")]
     assert hm.commit_snapshot("s", queue.pop(), lambda: hm.update_session_by_id("s", last))
     assert len(store.get_full_messages("s")) == 2
+
+
+@pytest.mark.parametrize("operation", ["pin", "rename", "compact", "ordinary"])
+def test_exit_recovery_does_not_replace_later_edits(store, tmp_path, monkeypatch, operation):
+    from datetime import datetime
+
+    from plugins.storage_backend.store import session_repository
+
+    class SameSecond(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 12, 31, 9, 10, 11)
+
+    def record(text):
+        return {"session_id": "s", "title": "old", "messages": [{"role": "user", "content": text}]}
+
+    monkeypatch.setattr(session_repository, "datetime", SameSecond)
+    repo = store.session_repo
+    keep = session_repository._AUTO_COMPACT_KEEP
+    for i in range(keep):
+        assert repo.save(record(f"initial-{i}"))
+    store._backup_pending({"s": (record("backup"), [])})
+    if operation == "pin":
+        assert repo.update_pinned("s", True)
+    elif operation == "rename":
+        assert repo.rename_session("s", "manual", manual=True)
+    else:
+        if operation == "compact":
+            # 归并后恰好回到备份时的版本号，时间戳也不变。
+            for i in range(keep, session_repository._AUTO_COMPACT_EVENTS):
+                assert repo.save(record(f"later-{i}"))
+        assert repo.save(record("newer"))
+    store.close()
+    reopened = SessionStore(str(tmp_path))
+    try:
+        row = reopened._db._conn.execute("SELECT pinned,title FROM sessions WHERE session_id='s'").fetchone()
+        assert bool(row[0]) == (operation == "pin")
+        assert row[1] == ("manual" if operation == "rename" else "old")
+        expected = "newer" if operation in ("compact", "ordinary") else f"initial-{keep - 1}"
+        assert reopened.get_full_messages("s")[0]["content"] == expected
+        assert len(list((tmp_path / "pending-sessions").glob("*.conflict"))) == 1
+    finally:
+        reopened.close()

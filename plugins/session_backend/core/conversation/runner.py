@@ -21,13 +21,25 @@ from loguru import logger
 class SessionRunner:
     """一个会话的运行句柄（挂在 ``SessionRuntime.runner`` 上）。"""
 
-    __slots__ = ("session_id", "session", "_engine", "_service", "_run_started_at", "exclusive_request_id", "interjections")
+    __slots__ = (
+        "session_id",
+        "session",
+        "_engine",
+        "_service",
+        "_run_started_at",
+        "exclusive_request_id",
+        "interjections",
+        "queue_drop_sink",
+        "bind_callbacks",
+    )
 
     def __init__(self, session_id: str, session: Any, engine: Any, service: Any = None) -> None:
         self.session_id = str(session_id or "")
         self.session = session
         self._engine = engine
         self._service = service
+        self.queue_drop_sink = None
+        self.bind_callbacks = None
         # 本地 API 单轮运行期间禁止其他前端接管；终态由服务释放。
         self.exclusive_request_id = ""
         self.interjections = None
@@ -89,6 +101,8 @@ class SessionRunner:
         content = getattr(req, "content", "")
         self._run_started_at = time.time()
         try:
+            if self.bind_callbacks is not None:
+                self.bind_callbacks(self.session_id, self._engine)
             ok = self._engine.send_message(content, **extra)
         except Exception:  # noqa: BLE001 - 引擎异常交由服务收口为 error/run_finished
             self._run_started_at = None

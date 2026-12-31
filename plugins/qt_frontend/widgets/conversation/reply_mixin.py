@@ -22,7 +22,7 @@ from ...qt.info_bar import InfoBar
 from ...session_client import session_ids
 from ...utils import memory_governor
 from ..message_card import MessageCard
-from ..tab_manager_window import TabManagerWindow
+from ..tab_manager_window import TabManagerWindow, _waiting_for_submit
 from ..ui_helpers import is_session_empty
 from .message_batches_mixin import MessageBatchMixin, _chat_message_cards
 from .session_support import _bottom_notice, _edit_session, _mw_attr
@@ -36,6 +36,45 @@ def _take_pending_navigation(window, token):
         window._navigation_after_send = None
         return pending[1]
     return None
+
+
+def _settle_waiting_followups(window, token, accepted):
+    """首条确认后才按原顺序交给服务。停止或拒绝时保留为可编辑的未发送消息。"""
+    if _mw_attr(window, "_submitting_reply_token") is token:
+        window._submitting_reply_token = None
+    for entry in list(_mw_attr(window, "_pending_message_queue", ())):
+        if entry.get("waiting_for") is token and token is not None:
+            entry.pop("waiting_for")
+            if accepted:
+                _submit_queue_entry(window, entry)
+            else:
+                entry["state"] = "failed"
+
+
+def _submit_queue_entry(self, entry):
+    sid = entry["session_id"]
+
+    def settled(sent, error=None, queued=False):
+        if getattr(self, "_is_destroyed", False) or entry not in self._pending_message_queue:
+            return
+        if not sent:
+            entry["state"] = "failed"
+            logger.warning(f"[Queue] 排队提交失败 {error}")
+            InfoBar.warning(title="排队发送失败", content="消息已保留，可手动插入或删除", parent=self)
+        elif entry.get("state") == "submitting":
+            entry["state"] = "queued"
+
+    entry["state"] = "submitting"
+    try:
+        text, options = self._queue_payload(entry)
+        if parent := entry.get("parent_request_id"):
+            options["_queue_parent"] = parent
+        result = self.backend.queue_message(sid, entry["id"], text, options, _settled=settled)
+    except Exception as exc:
+        settled(False, exc)
+    else:
+        if result is not None:
+            settled(result)
 
 
 def _visible_queue_entry(window, msg_id):
@@ -414,8 +453,21 @@ class ReplyMixin(ConversationHost):
         # 独占模式拦截已移除（用户决策 2026-08-21）：同新建会话——其他标签页
         # 对话不受 autoloop 运行影响（运行卡仅物理覆盖发起 tab 的对话区）。
 
+        draft_key = None
         if not user_text and attachment_paths is None:
             user_text = self.input_area.toPlainText().strip()
+            if not preserve_input and not hook_event and (self._is_streaming or self._deferred_send_pending > 0):
+                # 只合并同一份未派发的输入。定时任务、主动重发及重新输入的相同文字仍是独立请求。
+                draft_key = (
+                    self._current_session_id,
+                    _mw_attr(self, "_reply_token"),
+                    id(self.input_area),
+                    self.input_area.document().revision(),
+                    user_text,
+                    tuple(self._attachments),
+                )
+                if draft_key in self.__dict__.get("_pending_busy_sends", {}):
+                    return
 
         if not user_text and not (self._attachments if attachment_paths is None else attachment_paths):
             return
@@ -642,6 +694,7 @@ class ReplyMixin(ConversationHost):
                 behavior,
                 preserve_input,
                 hook_event,
+                draft_key=draft_key,
                 **({"input_meta": input_meta} if input_meta else {}),
             )
             return
@@ -700,6 +753,7 @@ class ReplyMixin(ConversationHost):
             )
 
         assistant_card._turn_id = turn_id
+        assistant_card._submit_request_id = uuid.uuid4().hex
         if _raw_input_text and _raw_input_text.startswith("/ui-plugin-studio "):
             from ...contracts.message_layout import studio_mode
 
@@ -822,6 +876,7 @@ class ReplyMixin(ConversationHost):
 
     def _discard_deferred_cards(self, assistant_card, user_card):
         if self._current_assistant_card is assistant_card:
+            _settle_waiting_followups(self, _mw_attr(self, "_reply_token"), False)
             self.__dict__.pop("_navigation_after_send", None)
             self._current_assistant_card = None
         if self.__dict__.get("_pending_fresh_draft_card") is assistant_card:
@@ -945,6 +1000,8 @@ class ReplyMixin(ConversationHost):
         # 图片附件路径透传给引擎：session 消息打 _image_attachments 标记，
         # 恢复会话时渲染缩略图预览条（此前漏传导致历史加载不显示图片预览）
         engine_kwargs = {}
+        if request_id := _mw_attr(assistant_card, "_submit_request_id"):
+            engine_kwargs["_submit_request_id"] = request_id
         turn_id = getattr(user_card, "_turn_id", None)
         if isinstance(turn_id, str):
             engine_kwargs["_turn_id"] = turn_id
@@ -988,11 +1045,13 @@ class ReplyMixin(ConversationHost):
         # 或引擎报错提前返回，脏标记也能确保关闭窗口/新建会话时不会漏存。
         self._session_dirty = True
         reply_token = self._reply_token
+        self._submitting_reply_token = reply_token
 
         def settled(sent, error=None, queued=False):
             nonlocal session
             if getattr(self, "_is_destroyed", False):
                 return
+            _settle_waiting_followups(self, reply_token, sent)
             navigate = _take_pending_navigation(self, reply_token)
             if error is not None:
                 logger.warning(f"[Session] 提交失败 {_session_sid[:8]}: {error}")
@@ -1112,12 +1171,19 @@ class ReplyMixin(ConversationHost):
         hook_event: Optional[str] = None,
         input_meta: Optional[dict] = None,
         turn_prompt: Optional[dict] = None,
+        draft_key: tuple | None = None,
     ) -> None:
         """下一拍派发时验证发起消息的会话。"""
         session = self.session_manager.get_current_session()
         # 在点击时冻结目标任务，避免下一拍误投到同一会话的新任务。
         expected = None
-        if behavior == "interject" and not hook_event:
+        if behavior == "queue" or hook_event == "TeamMail":
+            # 先于零延时回调冻结原请求，不能用下一拍的空闲状态判定它是否成功。
+            card = _mw_attr(self, "_current_assistant_card")
+            expected = _mw_attr(card, "_submit_request_id")
+            if not expected and callable(getattr(self.backend, "session_snapshot", None)):
+                expected = self._interjection_target(session) or None
+        elif behavior == "interject" and not hook_event:
             expected = self._interjection_target(session)
             if not expected and self._deferred_send_pending > 0:
                 # 首条发送仍在等待派发，尚无服务端任务。等回调执行时再解析。
@@ -1131,12 +1197,33 @@ class ReplyMixin(ConversationHost):
         if expected is not None:
             extra["expected_request_id"] = expected
 
+        reply_token = _mw_attr(self, "_reply_token")
+        area = None if preserve_input else _mw_attr(self, "input_area")
+        revision = area.document().revision() if area is not None else None
+        attachments = tuple(_mw_attr(self, "_attachments", ()))
+        pending = self.__dict__.setdefault("_pending_busy_sends", {})
+        key = draft_key or object()
+
         def dispatch():
-            if not self._is_destroyed and self.session_manager.get_current_session() is session:
-                self._dispatch_busy_send(user_text, image_paths, behavior, preserve_input, hook_event, **extra)
-            elif turn_prompt and not self._is_destroyed:
+            if pending.get(key) is not dispatch:
+                return
+            del pending[key]
+            if self._is_destroyed:
+                return
+            if _mw_attr(self, "_reply_token") is reply_token and self.session_manager.get_current_session() is session:
+                # 下一拍只清理点发送时的草稿，不删除期间新输入的文字和附件。
+                changed = area is not None and (
+                    area is not _mw_attr(self, "input_area")
+                    or area.document().revision() != revision
+                    or tuple(_mw_attr(self, "_attachments", ())) != attachments
+                )
+                self._dispatch_busy_send(
+                    user_text, image_paths, behavior, preserve_input or changed, hook_event, **extra
+                )
+            elif turn_prompt:
                 self._restore_busy_turn_prompt(session, turn_prompt)
 
+        pending[key] = dispatch
         QTimer.singleShot(0, dispatch)
 
     @staticmethod
@@ -1177,12 +1264,20 @@ class ReplyMixin(ConversationHost):
             return
         # 在途 send（已登记 defer、engine 尚未启动）同样必须按繁忙处理：此时
         # engine.is_streaming=False 只说明前一条还没轮到执行，不是「worker 已退出」。
-        if self._worker_actually_busy() or self._deferred_send_pending > 0:
+        # 并行槽满时首条已由服务受理，此时引擎尚未启动，后续消息仍属于该轮的队列。
+        sid = _mw_attr(self, "_current_session_id")
+        bound_queue = expected_request_id and (behavior == "queue" or hook_event == "TeamMail")
+        if (
+            bound_queue or self._worker_actually_busy() or _waiting_for_submit(self)
+            or (sid and self._session_is_running(sid))
+        ):
             extra = {"input_meta": input_meta} if input_meta else {}
             if turn_prompt:
                 extra["turn_prompt"] = turn_prompt
             if behavior == "queue" or hook_event == "TeamMail":
                 # 团队任务已经独立领信。撞上正在结束的流时须保留轮次、身份和草稿。
+                if expected_request_id:
+                    extra["parent_request_id"] = expected_request_id
                 self._enqueue_pending_message(user_text, image_paths, hook_event, **extra)
             else:
                 if expected_request_id is not None:
@@ -1199,6 +1294,10 @@ class ReplyMixin(ConversationHost):
         logger.info("[BusySend] worker 已结束（UI 流式标志滞后），改走新一轮发送")
         self._is_streaming = False
         self._toggle_send_stop(False)
+        # 复核期间首轮已结束，直接续发同样要消费原草稿。修改过的输入由上层保留。
+        if not preserve_input:
+            self._clear_input_area()
+            self._clear_attachments()
         self._continue_from_entry(
             {
                 "text": user_text,
@@ -1216,6 +1315,7 @@ class ReplyMixin(ConversationHost):
         hook_event: Optional[str] = None,
         input_meta: Optional[dict] = None,
         turn_prompt: Optional[dict] = None,
+        parent_request_id: Optional[str] = None,
     ):
         """立即提交给会话服务，队列卡只显示尚未开始的请求。"""
         sid = str(getattr(self, "_current_session_id", "") or "")
@@ -1227,6 +1327,8 @@ class ReplyMixin(ConversationHost):
             input_meta=input_meta,
             hook_event=hook_event,
         )
+        if parent_request_id:
+            entry["parent_request_id"] = parent_request_id
         if turn_prompt:
             entry["turn_prompt"] = copy.deepcopy(turn_prompt)
         self._pending_message_queue.append(entry)
@@ -1234,25 +1336,11 @@ class ReplyMixin(ConversationHost):
         if not sid:
             return
 
-        def settled(sent, error=None, queued=False):
-            if getattr(self, "_is_destroyed", False) or entry not in self._pending_message_queue:
-                return
-            if not sent:
-                entry["state"] = "failed"
-                logger.warning(f"[Queue] 排队提交失败 {error}")
-                InfoBar.warning(title="排队发送失败", content="消息已保留，可手动插入或删除", parent=self)
-            elif entry.get("state") == "submitting":
-                entry["state"] = "queued"
-
-        entry["state"] = "submitting"
-        try:
-            text, options = self._queue_payload(entry)
-            result = self.backend.queue_message(sid, entry["id"], text, options, _settled=settled)
-        except Exception as exc:
-            settled(False, exc)
-        else:
-            if result is not None:
-                settled(result)
+        if _waiting_for_submit(self) and _mw_attr(self, "_reply_token") is not None:
+            entry["state"] = "waiting"
+            entry["waiting_for"] = self._reply_token
+            return
+        _submit_queue_entry(self, entry)
 
     def _queue_payload(self, entry):
         text = entry["text"]
@@ -1665,6 +1753,10 @@ class ReplyMixin(ConversationHost):
 
     def _on_queue_insert_requested(self, msg_id: str):
         """排队卡片「立即插入」：该条立即注入当前对话流（不停 worker）"""
+        sid = _mw_attr(self, "_current_session_id")
+        if _waiting_for_submit(self) or (sid and not self._worker_actually_busy() and self._session_is_running(sid)):
+            InfoBar.warning(title="暂时无法插入", content="当前任务尚未开始，消息仍在队列中。", parent=self)
+            return
         entry = self._remove_queue_entry(msg_id)
         if entry is None:
             return
@@ -1707,13 +1799,7 @@ class ReplyMixin(ConversationHost):
         if self._is_destroyed or not self.backend.owns_session(sid):
             return
         snapshot = self.backend.session_snapshot(sid)
-        if "pending_turn_ids" in snapshot:
-            pending = set(snapshot["pending_turn_ids"])
-            self._pending_message_queue[:] = [
-                e
-                for e in self._pending_message_queue
-                if e.get("session_id") != sid or e.get("state") != "queued" or e["id"] in pending
-            ]
+        # 出队只表示占到执行槽。条目由本轮启动或终态事件确认，上一轮的成功通知不能删它。
         if snapshot.get("seq") != seq or snapshot.get("running") or snapshot.get("queued"):
             return
         # 后台会话不进 _on_stream_finished。前后台在这里按成功轮次统一通知，
@@ -1824,6 +1910,7 @@ class ReplyMixin(ConversationHost):
         image_paths = entry.get("image_paths") or []
         hook_event = entry.get("hook_event") or None
         _entry_sid = str(entry.get("session_id") or getattr(self, "_current_session_id", "") or "")
+        entry["session_id"] = _entry_sid
         # 按会话解析优先：排队期间切模型后，续发用会话当前模型；会话不在内存时用入队快照
         if _entry_sid and self.backend is not None and self.backend.session_by_id(_entry_sid) is not None:
             llm_config = dict(self._get_session_model_config(_entry_sid) or entry.get("model_config") or {})
@@ -1858,6 +1945,7 @@ class ReplyMixin(ConversationHost):
             config_id=self._current_provider_name,
         )
         assistant_card._turn_id = entry.get("event_id") or turn_id
+        assistant_card._submit_request_id = uuid.uuid4().hex
         self._reply_token = object()
         self._current_assistant_card = assistant_card
         self._response_start_time = time.time()
@@ -1873,6 +1961,7 @@ class ReplyMixin(ConversationHost):
             if self.session_manager.get_current_session() is not session or (
                 is_delivery and not self._can_deliver_session_event(entry)
             ):
+                _settle_waiting_followups(self, self._reply_token, False)
                 if user_card is not None:
                     user_card.deleteLater()
                 assistant_card.deleteLater()
@@ -1886,6 +1975,7 @@ class ReplyMixin(ConversationHost):
             # 而真实 worker 仍在跑（按钮不是停止、正文只流浪 fallback 到工具框）。
             # 在发送前拦下：条目回队首等本轮结束续发，UI 保持流式态。
             if self._worker_actually_busy():
+                _settle_waiting_followups(self, self._reply_token, False)
                 assistant_card.deleteLater()
                 if user_card is not None:
                     user_card.deleteLater()
@@ -1899,7 +1989,7 @@ class ReplyMixin(ConversationHost):
                 return
             if session and self.backend.tool_resources:
                 self.backend.set_session_context(session.session_id)
-            engine_kwargs = {**(entry.get("input_meta") or {})}
+            engine_kwargs = {**(entry.get("input_meta") or {}), "_submit_request_id": assistant_card._submit_request_id}
             if entry.get("turn_prompt"):
                 engine_kwargs["_turn_prompt"] = copy.deepcopy(entry["turn_prompt"])
             if turn_id:
@@ -1919,10 +2009,12 @@ class ReplyMixin(ConversationHost):
                 engine_kwargs["_hook_injected"] = True
             self._session_dirty = True
             reply_token = self._reply_token
+            self._submitting_reply_token = reply_token
 
             def settled(sent, error=None, queued=False):
                 if getattr(self, "_is_destroyed", False):
                     return
+                _settle_waiting_followups(self, reply_token, sent)
                 navigate = _take_pending_navigation(self, reply_token)
                 if error:
                     logger.warning(f"[Queue] 续发失败 {error}")
@@ -3425,6 +3517,7 @@ class ReplyMixin(ConversationHost):
             return
         self._studio_interruption("已停止，草稿已保留。")
         self.__dict__.pop("_navigation_after_send", None)
+        _settle_waiting_followups(self, self._reply_token, False)
         self._reply_token = object()
 
         # 🛡️ 记录手动停止时刻（F1 P1-3）：停止后 1s 冷却期内不自动拉起 pending 邮件

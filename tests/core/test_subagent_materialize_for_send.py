@@ -21,6 +21,7 @@ _make_api_call 在序列化后、传 transport 前做浅拷贝骨架 + revive �
 import base64
 import copy
 import hashlib
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -70,7 +71,7 @@ def capture_client(monkeypatch):
 
     def _fake_create(**kwargs):
         captured.update(kwargs)
-        return iter([])
+        return iter([SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop")])])
 
     client = MagicMock()
     client.chat.completions.create.side_effect = _fake_create

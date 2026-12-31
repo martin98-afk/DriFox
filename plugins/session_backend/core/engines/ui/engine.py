@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional
 
@@ -536,6 +537,7 @@ class UIEngine(BaseEngine):
         主线程快速验证后启动预处理任务，等待期间继续处理主队列
         → 主线程继续 executor.execute()。
         """
+        send_started = time.monotonic()
         if self.is_streaming:
             logger.warning("[ChatEngine] Already streaming, ignoring new message")
             return False
@@ -712,6 +714,7 @@ class UIEngine(BaseEngine):
             if self._presend is not pending or self.get_current_session() is not session:
                 return False
             self._presend = None
+            self._send_started = send_started
             if internal:
                 from ....dependencies import session_events_api
                 valid = session_events_api.valid
@@ -1149,6 +1152,9 @@ class UIEngine(BaseEngine):
         """启动 Worker（委托 SessionExecution + UIConversationAdapter）"""
         token = self._callback_token = object()
         origin = self.get_current_session()
+        dispatch_time = time.monotonic()
+        send_time = self.__dict__.pop("_send_started", dispatch_time)
+        first = {"content_received", "reasoning_content_received", "tool_call_started"}
 
         def bind(name, callback):
             def deliver(*args):
@@ -1165,6 +1171,14 @@ class UIEngine(BaseEngine):
                 ):
                     if self.get_current_session() is not origin:
                         return
+                if name in first and args and (name == "tool_call_started" or str(args[0] or "").strip()):
+                    first.remove(name)
+                    now = time.monotonic()
+                    logger.info(
+                        "[FirstOutput] session={} event={} presend_ms={:.1f} send_to_callback_ms={:.1f}",
+                        str(getattr(origin, "session_id", ""))[:8], name,
+                        (dispatch_time - send_time) * 1000, (now - send_time) * 1000,
+                    )
                 callback(*args)
 
             return deliver

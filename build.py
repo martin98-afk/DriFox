@@ -26,7 +26,6 @@ to_remove_common = [
     "tensorflow",
     "torchaudio",
     "sqlalchemy",
-    "PIL",
     "ast_serialize",
     "PyQt5/Qt5/translations",
 ]
@@ -144,6 +143,7 @@ else:
     to_remove = to_remove_common + to_remove_windows
 # 需显式声明的隐藏导入（因 importlib.import_module() 动态加载而无法被 PyInstaller 自动检测）
 _hidden_imports = [
+    "PIL.Image",  # 模型图片压缩与附件处理需要 Pillow 的原生模块
     "websockets.sync.client",
     "compression.zstd",
     "quickjs",  # 本地 PTC 独立进程动态加载

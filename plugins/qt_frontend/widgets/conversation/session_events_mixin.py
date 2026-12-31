@@ -15,7 +15,7 @@ from ...dependencies import base_tokens, engine_messages, event_bus
 from ...qt.info_bar import InfoBar, InfoBarPosition
 from ...utils import memory_governor
 from ..message_card import MessageCard
-from ..tab_manager_window import TabManagerWindow
+from ..tab_manager_window import TabManagerWindow, _waiting_for_submit
 from ..ui_helpers import show_html_preview
 from .session_support import _bottom_notice, _mw_attr
 from .team_state import _mw_team_member_id
@@ -732,19 +732,26 @@ class SessionEventsMixin(ConversationHost):
         """统一服务 UI 会话事件：恢复交互浮层并接收后台 run 的终态。"""
         if getattr(self, "_is_destroyed", False):
             return
-        if str(session_id or "") != str(getattr(self, "_current_session_id", "") or ""):
+        if not session_id or not isinstance(event, dict):
+            return
+        if event.get("dropped") or "followup_accepted" in event:
+            # 后台回执仅处理原会话的条目。拒绝时保留队列中最后编辑的正文和附件。
+            for entry in self._pending_entries_for(session_id):
+                if entry["id"] == event.get("request_id"):
+                    if event.get("followup_accepted"):
+                        self._pending_message_queue.remove(entry)
+                    else:
+                        entry["state"] = "failed"
+                    if session_id == self._current_session_id:
+                        self._refresh_queue_card()
+                    break
+            if event.get("dropped"):
+                return
+        if session_id != getattr(self, "_current_session_id", ""):
             return
         from ...dependencies import run_events
 
-        try:
-            if (event or {}).get("dropped"):
-                for entry in self._pending_entries_for(session_id):
-                    if entry["id"] == event.get("request_id"):
-                        entry["state"] = "failed"
-                return
-            etype = str((event or {}).get("type") or "")
-        except Exception:  # noqa: BLE001 - 事件结构异常忽略
-            return
+        etype = str(event.get("type") or "")
         if event.get("background_view"):
             # 后台通道另有执行器，桌面只接收当前会话的投影，不会收到本窗口的引擎回调。
             if etype == "messages_updated":
@@ -800,10 +807,14 @@ class SessionEventsMixin(ConversationHost):
         if etype == "subagent_mail_delivered":
             self._enqueue_subagent_mail_delivery(session_id, event.get("payload") or {})
             return
+        if etype == "run_started" and (event.get("followup") or event.get("delivery_id")):
+            # 热切换回来时旧轮的开始通知也可能晚到，不能给新请求另建一张回复卡。
+            snapshot = self.backend.session_snapshot(session_id) or {}
+            active = snapshot.get("request_id")
+            if (active and active != event.get("request_id")) or (not active and snapshot.get("queued")):
+                return
         if etype == "run_started" and event.get("followup"):
             rid = event["request_id"]
-            self._pending_message_queue[:] = [e for e in self._pending_message_queue if e["id"] != rid]
-            self._refresh_queue_card()
             if getattr(self._current_assistant_card, "_turn_id", None) != rid:
                 self._session_switched = False
                 self._reply_token = object()
@@ -846,6 +857,10 @@ class SessionEventsMixin(ConversationHost):
             except Exception as exc:  # noqa: BLE001 - 重建失败不拦事件循环
                 logger.debug(f"[UnifiedSession] UI 事件重建浮层失败: {exc}")
         elif etype in (run_events.PERMISSION_DECIDED, run_events.QUESTION_ANSWERED):
+            if etype == run_events.QUESTION_ANSWERED and event.get("call_id") and (
+                event["call_id"] != self._question_tool_call_id
+            ):
+                return
             try:
                 self._dismiss_pending_overlay_cards()
             except Exception as exc:  # noqa: BLE001 - 收卡失败不拦事件循环
@@ -900,7 +915,7 @@ class SessionEventsMixin(ConversationHost):
             return
         # 下一轮可能已建卡但尚未交给引擎。此时服务快照仍属于上一轮，
         # 旧终态不能结束这次待发送的回复，否则定时提醒和后续输入都会被卡住。
-        if not self._is_streaming or self._deferred_send_pending:
+        if not self._is_streaming or _waiting_for_submit(self):
             return
         request_id = str((event or {}).get("request_id") or "")
         try:
@@ -913,7 +928,7 @@ class SessionEventsMixin(ConversationHost):
         runner = self.backend.session_runner(session_id)
         snapshot_available = isinstance(snapshot, dict) and "running" in snapshot
         if snapshot_available:
-            if snapshot.get("running"):
+            if snapshot.get("running") or snapshot.get("queued"):
                 return
         elif bool(getattr(runner, "busy", False)):
             return
@@ -1409,6 +1424,7 @@ class SessionEventsMixin(ConversationHost):
         #  必须单独隐藏，否则会与提问卡片重叠）
         self._set_bottom_input_visible(False)
         self._question_tool_call_id = tool_call_id
+        self._question_owner = (self._question_session_id(), tool_call_id)
         if not isinstance(questions, list):
             questions = []
         # 先填充内容再展开容器：否则 CardContainer._do_expand 在空内容上读 sizeHint
@@ -1662,8 +1678,7 @@ class SessionEventsMixin(ConversationHost):
         if not sid or (sid == cur and self._question_tool_call_id):
             if not self._question_tool_call_id:
                 return False
-            self._on_question_answered(str(text or ""))
-            return True
+            return self._on_question_answered(str(text or ""))
         # 后台会话（或当前会话但卡未就绪）：直接提交给该会话引擎
         try:
             backend = getattr(self, "backend", None)
@@ -1675,9 +1690,7 @@ class SessionEventsMixin(ConversationHost):
             return False
         try:
             ok = self.backend.provide_question_answer(str(text or ""), session_id=sid)
-        except TypeError:
-            ok = self.backend.provide_question_answer(str(text or ""))
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 - 定向调用失败不能改投当前窗口
             logger.warning(f"[Question] 后台会话答案提交失败 session={sid[:8]}: {e}")
             return False
         return ok is not False
@@ -1698,43 +1711,36 @@ class SessionEventsMixin(ConversationHost):
         return True
 
     def _on_question_answered(self, answer: str):
-        if getattr(self, "_is_destroyed", False):
-            return
-        self._set_ai_state("streaming")
-        self._card_manager.hide_card("question", self._window_id)
-        # 恢复输入框 + 工具栏 + 胶囊发光层
-        self._set_bottom_input_visible(True)
-        self._restore_after_question_close()
-        self._notify_question_event("closed", {"reason": "answered"})
-        if not self._question_tool_call_id:
-            return
-
-        self._question_tool_call_id = None
-
-        if self.backend.engine_state:
-            self.backend.provide_question_answer(answer)
-
-        self._focus_input_if_active()
+        return self._finish_question(answer, cancelled=False)
 
     def _on_question_cancelled(self):
-        """用户关闭问题窗口时，返回空答案让大模型继续"""
-        if getattr(self, "_is_destroyed", False):
-            return
-        self._set_ai_state("idle")
+        """用户关闭问题窗口时，返回空答案让大模型继续。"""
+        return self._finish_question("", cancelled=True)
+
+    def _finish_question(self, answer: str, *, cancelled: bool) -> bool:
+        if getattr(self, "_is_destroyed", False) or not self._question_tool_call_id:
+            return False
+        # 关闭通知的监听者可以同步切换会话。先固定提问归属，通知后不能再清理新会话的卡片。
+        call_id = self._question_tool_call_id
+        sid = self._question_session_id()
+        if not sid or self.__dict__.get("_question_owner", (sid, call_id)) != (sid, call_id):
+            return False
+        if not self.backend.provide_question_answer(answer, session_id=sid, call_id=call_id):
+            return False
+        if self._question_session_id() != sid or self._question_tool_call_id not in (call_id, None):
+            return True
+        self._question_tool_call_id = None
+        self.__dict__.pop("_question_owner", None)
+        self._set_ai_state("idle" if cancelled else "streaming")
         self._card_manager.hide_card("question", self._window_id)
-        # 恢复输入框 + 工具栏 + 胶囊发光层
         self._set_bottom_input_visible(True)
         self._restore_after_question_close()
-        self._notify_question_event("closed", {"reason": "cancelled"})
-        if not self._question_tool_call_id:
-            return
-
-        self._question_tool_call_id = None
-
-        if self.backend.engine_state:
-            self.backend.provide_question_answer("")
-
         self._focus_input_if_active()
+        self._notify_question_event(
+            "closed",
+            {"reason": "cancelled" if cancelled else "answered", "session_id": sid, "tool_call_id": call_id},
+        )
+        return True
 
     def _on_question_preview_requested(self, payload: object):
         """显示权限请求的完整工具参数预览。"""
@@ -1875,6 +1881,7 @@ class SessionEventsMixin(ConversationHost):
         ):
             self._question_floating_widget.clear()
             self._question_tool_call_id = None
+            self.__dict__.pop("_question_owner", None)
             changed = True
             # 不在此发 question closed：切会话只收起卡片，会话级提问仍挂起，
             # 生命周期由统一服务（回答/停止/结束/遗忘）驱动。

@@ -65,16 +65,17 @@ def write_session_archive(
 
     payload = base_resources.serialize_for_json(dict(session))
     if not isinstance(payload, dict):
-        payload = {}
+        raise ValueError("归档含无法序列化的数据")
     messages = payload.pop("messages", None)
-    if not isinstance(messages, list):
-        messages = []
+    if not isinstance(messages, list) or not all(isinstance(item, dict) for item in messages):
+        raise ValueError("归档消息格式不完整")
 
     header: Dict[str, Any] = dict(payload)
     header["archive_schema"] = ARCHIVE_SCHEMA
     header["archived_by"] = str(archived_by or "manual")
     header["archived_at"] = archived_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     header["messages"] = []
+    header["archive_message_rows"] = len(messages)
 
     compressor = zstd.ZstdCompressor(level=DEFAULT_COMPRESSION_LEVEL)
     with open(path, "wb") as f:
@@ -112,7 +113,7 @@ def read_archive_header(path: Path) -> Dict[str, Any]:
     return data
 
 
-def read_session_archive(path: Path) -> Dict[str, Any]:
+def read_session_archive(path: Path, *, strict: bool = False) -> Dict[str, Any]:
     """读取完整会话（header + messages）；旧 ``.json`` 返回原 JSON dict。"""
     if not str(path).endswith(ARCHIVE_SUFFIX):
         return _read_legacy(path)
@@ -120,7 +121,7 @@ def read_session_archive(path: Path) -> Dict[str, Any]:
     header: Dict[str, Any] | None = None
     messages: List[Any] = []
     with zstd.open(path, "rb") as f:
-        for line in f:
+        for number, line in enumerate(f, 1):
             # 本地写出的对象行可带换行直接解码，避免为大工具结果再复制整行。
             # 其它写法沿用原有空白清理，兼容旧归档和手动修复过的文件。
             if not (line.startswith(b"{") and line.endswith(b"}\n")):
@@ -130,6 +131,8 @@ def read_session_archive(path: Path) -> Dict[str, Any]:
             try:
                 obj = orjson.loads(line)
             except Exception as e:  # noqa: BLE001 - 坏行跳过，不毁整份归档
+                if strict:
+                    raise ValueError(f"归档第 {number} 行损坏，保留原文件") from e
                 logger.warning(f"[ArchiveCodec] 跳过坏行 {path}: {e}")
                 continue
             finally:
@@ -139,8 +142,12 @@ def read_session_archive(path: Path) -> Dict[str, Any]:
                     raise ValueError(f"归档 header 不是 JSON 对象: {path}")
                 header = obj
                 continue
+            if strict and not isinstance(obj, dict):
+                raise ValueError(f"归档第 {number} 行不是消息对象")
             messages.append(obj)
     if header is None:
         raise ValueError(f"归档文件为空: {path}")
+    if strict and header.get("archive_message_rows", len(messages)) != len(messages):
+        raise ValueError("归档消息数与文件头不一致，保留原文件")
     header["messages"] = messages
     return header

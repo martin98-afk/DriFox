@@ -345,3 +345,22 @@ def test_session_stop_still_clears_all_accepted_followups():
     assert not svc.is_pending("a", followup)
     assert dispatches == [("a", first, "initial")]
     assert stopped == [("a", first)]
+
+
+def test_activity_listener_cancelling_finished_request_cannot_release_next_run():
+    svc, dispatched, stopped = _make_service()
+    first = svc.send("s", "first")
+    second = svc.send("s", "second")
+    events = []
+    svc.subscribe("s", lambda sid, event: events.append(event["type"]))
+    svc.add_activity_listener(lambda sid, row: svc.cancel_request(sid, first) if row is None else None)
+    svc.publish("s", ev.RUN_FINISHED, {"request_id": first, "ok": True})
+    try:
+        assert svc.snapshot("s")["request_id"] == svc.activity("s").request_id == second
+        assert events == [ev.RUN_FINISHED, ev.RUN_STARTED]
+        assert not stopped
+        svc.send("s", "third")
+        assert [item[-1] for item in dispatched] == ["first", "second"]
+        assert svc.pending_count("s") == 1
+    finally:
+        svc.stop("s")

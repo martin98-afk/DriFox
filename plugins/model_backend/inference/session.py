@@ -4,7 +4,7 @@ import time
 
 from ..core.modelmeta.selection import ContextWindow
 from .cache_tracker import request_cost_usd, request_prices
-from .model_exchange import ModelExchange, resolve_context_budget
+from .model_exchange import ModelExchange, _build_token_usage, resolve_context_budget
 
 
 def model_info(config):
@@ -71,6 +71,14 @@ class SessionModel(ModelExchange):
 
     def attach_response_metadata(self, message):
         self._attach_model_meta(message)
+        # 运行时事件仅带基础用量，落库时补上同一次请求的缓存口径，避免把未上报当成零命中。
+        stats = self.__dict__.pop("_last_request_cache_stats", None)
+        if isinstance(usage := message.get("token_usage"), dict) and self._last_usage:
+            if stats is not None:
+                details = _build_token_usage(self._last_usage, stats)
+                usage.update({k: v for k, v in details.items() if k not in ("input", "output", "total")})
+            else:
+                usage.setdefault("cache_reported", False)
         if metrics := self.__dict__.pop("_last_transport_metrics", None):
             message["_model_transport"] = metrics
         if self._last_llm_elapsed_ms > 0:
@@ -138,6 +146,7 @@ class SessionModel(ModelExchange):
         self.tools = [{"type": "function", "function": fn} if "function" not in fn else fn for fn in tools]
         self._last_usage = None
         self._last_transport_metrics = None
+        self._last_request_cache_stats = None
         self._last_llm_elapsed_ms = self._last_ttft_ms = 0.0
         if self._feedback:
             self._steering.append(

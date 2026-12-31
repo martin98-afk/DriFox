@@ -26,13 +26,21 @@ class ImageFiles:
             return None
         if key.startswith("sk-ant-oat"):
             return None
-        deepseek = base in {
-            "https://api.deepseek.com", "https://api.deepseek.com/v1",
-            "https://api.deepseek.com/anthropic", "https://api.deepseek.com/anthropic/v1",
-        } and model == "deepseek-flash"
+        deepseek = (
+            base
+            in {
+                "https://api.deepseek.com",
+                "https://api.deepseek.com/v1",
+                "https://api.deepseek.com/anthropic",
+                "https://api.deepseek.com/anthropic/v1",
+            }
+            and model == "deepseek-flash"
+        )
         messages = protocol == "anthropic_messages"
         if messages:
-            if base not in ("https://api.anthropic.com", "https://api.anthropic.com/v1") and not (deepseek and "/anthropic" in base):
+            if base not in ("https://api.anthropic.com", "https://api.anthropic.com/v1") and not (
+                deepseek and "/anthropic" in base
+            ):
                 return None
             url = base.removesuffix("/v1") + "/v1/files"
             headers = {"x-api-key": key, "anthropic-version": "2023-06-01", "anthropic-beta": "files-api-2025-04-14"}
@@ -58,9 +66,12 @@ class ImageFiles:
         raw = base64.b64decode(data, validate=True)
         started = time.monotonic()
         response = self.client.post(
-            self.url, headers=self.headers, data=self.form,
+            self.url,
+            headers=self.headers,
+            data=self.form,
             files={"file": ("image." + mime.split("/")[1], raw, mime)},
-            timeout=min(control.remaining(), 30), follow_redirects=False,
+            timeout=min(control.remaining(), 30),
+            follow_redirects=False,
         )
         control.file_stats["upload_ms"] += round((time.monotonic() - started) * 1000, 1)
         control.file_stats["bytes"] += len(raw)
@@ -103,7 +114,8 @@ class ImageFiles:
         try:
             return [
                 dict(m, content=[self._block(b, control) for b in m["content"]])
-                if m.get("role") == "user" and isinstance(m.get("content"), list) else m
+                if m.get("role") == "user" and isinstance(m.get("content"), list)
+                else m
                 for m in messages
             ]
         except (ValueError, httpx.HTTPError) as exc:

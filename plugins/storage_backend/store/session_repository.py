@@ -7,6 +7,7 @@
 
 import copy
 import hashlib
+import uuid
 from collections import OrderedDict
 from compression import zstd
 from contextlib import contextmanager, nullcontext
@@ -32,7 +33,7 @@ FIRST_USER_MSG_STORE_LIMIT = 500
 _LIGHTWEIGHT_COLUMNS = (
     "session_id title project message_count user_edited_title worktree_path preview context_usage created_at updated_at "
     "last_api_prompt_tokens last_api_message_count last_api_prompt_from_usage token_calibration token_calibration_model "
-    "team_run_id team_name agent_name team_members pinned last_user_ts metadata"
+    "team_run_id team_name agent_name team_members pinned last_user_ts metadata content_version"
 ).split()
 
 # ============================================================
@@ -885,6 +886,10 @@ def _large_search_input(messages: list) -> bool:
     return False
 
 
+class SessionWriteConflict(OSError):
+    """原会话已改变，重试同一快照会覆盖其他写入端。"""
+
+
 class SessionRepository:
     """会话数据仓储，处理会话的 CRUD 操作"""
 
@@ -1041,6 +1046,8 @@ class SessionRepository:
         with self._cache_lock:
             try:
                 ok = self._save_locked(session, sid)
+            except SessionWriteConflict:
+                raise
             except Exception as e:
                 self._content_hash_cache.pop(sid, None)
                 self._digest_snapshot.pop(sid, None)
@@ -1254,18 +1261,34 @@ class SessionRepository:
             self._digest_snapshot.popitem(last=False)
 
     def exit_version(self, sid: str) -> list:
-        """退出恢复只认同一版会话和同一段流式尾部。老库的正文没有日志版本号。"""
+        """仅退出补交时计算。重编号后的同一版号、同秒写入和置顶变更都不能误认成原快照。"""
         with self._db._read_lock:
-            row = self._db._conn.execute(
-                """SELECT messages, updated_at, (SELECT MAX(id) FROM session_stream_parts WHERE session_id=?)
-                   FROM sessions WHERE session_id=?""",
-                (sid, sid),
-            ).fetchone()
-        if row is None:
-            return []
-        raw, updated, part = row
-        blob = raw.encode() if isinstance(raw, str) else raw or b""
-        return [hashlib.sha256(blob).hexdigest(), updated, part]
+            conn = self._db._conn
+            # 备份在读快照内完成；恢复时沿用外层写事务。避免跨连接写入把两版数据拼在一起。
+            conn.execute("SAVEPOINT exit_version")
+            try:
+                cursor = conn.execute("SELECT * FROM sessions WHERE session_id=?", (sid,))
+                row = cursor.fetchone()
+                if row is None:
+                    return []
+                # 旧库正文和压缩字段可能很大，逐列取摘要，不复制整个会话。
+                values = {
+                    column[0]: hashlib.sha256(value).hexdigest() if isinstance(value, bytes) else value
+                    for column, value in zip(cursor.description, row, strict=True)
+                }
+                digest = hashlib.sha256(orjson.dumps(values, option=orjson.OPT_SORT_KEYS))
+                if head := message_log.revision(row["messages"]):
+                    digest.update(message_log.packed_refs(conn, sid, head))
+                # 片段表清空后 SQLite 可以复用 id，不能仅比较尾号。
+                for part in conn.execute(
+                    """SELECT id,revision,field,piece,stamp,model,config FROM session_stream_parts
+                       WHERE session_id=? ORDER BY id""",
+                    (sid,),
+                ):
+                    digest.update(orjson.dumps(tuple(part)))
+                return ["snapshot-v2", digest.hexdigest()]
+            finally:
+                conn.execute("RELEASE exit_version")
 
     def restore_pending(self, pending: dict) -> bool:
         sid = pending["session_id"]
@@ -1286,6 +1309,10 @@ class SessionRepository:
             if not ok:
                 raise RuntimeError(rows)
             old = rows[0] if rows else {}
+            # 在 BEGIN IMMEDIATE 内检查读取时的正文版本。日志归并会复用 revision，不能用它判断覆盖。
+            guarded = "_expected_content_version" in session
+            if guarded and session["_expected_content_version"] != old.get("content_version"):
+                raise SessionWriteConflict(f"会话 {session_id} 已被其他写入端更改或删除，请重新打开")
             raw = old.get("messages")
             head = message_log.revision(raw)
             # 日志归并会重用版本号。其它写入方可能在两次保存之间换掉整段历史。
@@ -1391,6 +1418,13 @@ class SessionRepository:
             session_data["last_user_ts"] = extract_last_user_ts(messages)
 
             session_data["messages"] = f"{message_log.PREFIX}{head}".encode("ascii")
+            session_data["content_version"] = uuid.uuid4().hex if changed else old["content_version"]
+            if guarded and old:
+                if old.get("user_edited_title"):
+                    session_data.update(title=old["title"], user_edited_title=1)
+                for key in session.get("_inherit_columns", ()):
+                    if key in ("pinned", "project"):
+                        session_data[key] = old[key]
             # 列名均由上面的固定字段表生成。原行原地更新，保留 created_at 和日志。
             if any(old.get(k) != v for k, v in session_data.items()):
                 columns = ", ".join(session_data)
@@ -1406,6 +1440,10 @@ class SessionRepository:
                     message_log.append_part(conn, session_id, *part)
             # 在事务结束前取版本，避免把紧随其后的外部写入当成本次提交。
             version = message_log.session_change_token(conn)
+        if guarded:
+            # 仅回传已经提交的版本，常规仓储调用不修改调用方的快照。
+            for key in ("content_version", "title", "user_edited_title", "project", "pinned"):
+                session[key] = session_data[key]
         if defer_index and schedule_index is not None:
             try:
                 schedule_index(session_id)
@@ -1980,7 +2018,7 @@ class SessionRepository:
         if not self.is_initialized or not session_id:
             return None
         ok, rows = self._execute(
-            "SELECT session_id, title, user_edited_title, project, message_count, updated_at, worktree_path, metadata, "
+            "SELECT session_id, title, user_edited_title, project, message_count, updated_at, worktree_path, metadata, content_version, "
             "team_run_id, team_name, agent_name, team_members, pinned, context_usage, "
             "last_api_prompt_tokens, last_api_message_count, last_api_prompt_from_usage, "
             "token_calibration, token_calibration_model "

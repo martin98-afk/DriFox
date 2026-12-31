@@ -13,15 +13,23 @@ from ..contracts.request_control import RequestControl, ResponseTimeout
 from ..contracts.stream_sink import StreamInterruptedError
 
 
+class _FileReferenceRejected(StreamInterruptedError):
+    """首帧确认拒绝本轮的文件引用，由 HTTP 与 WebSocket 共用的降级逻辑处理。"""
+
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status_code = status
+
+
 def _digest(obj):
-    return hashlib.sha256(orjson.dumps(obj, option=orjson.OPT_SORT_KEYS)).digest()
+    return hashlib.sha256(orjson.dumps(obj)).digest()
 
 
 def _item_digest(item):
-    # 工具参数在本地可能经过解析再序列化，忽略 JSON 空白与对象键顺序。
+    # 工具参数在本地可能经过解析再序列化，只规范化 JSON 格式，保留字段顺序。
     if item.get("type") == "function_call" and isinstance(item.get("arguments"), str):
         try:
-            item = dict(item, arguments=json.loads(item["arguments"]))
+            item = dict(item, arguments=json.dumps(json.loads(item["arguments"]), ensure_ascii=False))
         except ValueError:
             pass
     return _digest(item)
@@ -42,7 +50,9 @@ def _output_items(output):
                 return None
             text = "".join(p["text"] for p in parts)
             if text:
-                items.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
+                items.append(
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+                )
         else:
             return None
     return items
@@ -52,8 +62,14 @@ def _connect(url, headers, timeout):
     from websockets.sync.client import connect
 
     return connect(
-        url, additional_headers=headers, open_timeout=timeout, close_timeout=1, max_size=64 * 1024 * 1024,
-        compression=None, ping_interval=20, ping_timeout=30,
+        url,
+        additional_headers=headers,
+        open_timeout=timeout,
+        close_timeout=1,
+        max_size=64 * 1024 * 1024,
+        compression=None,
+        ping_interval=20,
+        ping_timeout=30,
     )
 
 
@@ -85,7 +101,7 @@ class ResponsesSocket:
             self.close()
         try:
             self.socket = _connect(url, headers, min(control.remaining(), 10))
-        except (ImportError, OSError, ValueError):
+        except ImportError, OSError, ValueError:
             self.retry_after = time.monotonic() + 120
             return False
         except Exception as exc:
@@ -103,13 +119,17 @@ class ResponsesSocket:
             return None
         connect_ms = round((time.monotonic() - start) * 1000, 1)
         items = body["input"]
-        fingerprints = tuple(map(_item_digest, items))
-        properties = _digest({k: v for k, v in body.items() if k != "input"})
+        try:
+            fingerprints = tuple(map(_item_digest, items))
+            properties = _digest({k: v for k, v in body.items() if k != "input"})
+        except TypeError:
+            # SDK 可自行转换的扩展对象或超长整数，沿用 HTTP 序列化。
+            return None
         reason = "initial"
         if self.response_id:
             if properties != self.properties:
                 reason = "settings_changed"
-            elif fingerprints[:len(self.baseline)] != self.baseline:
+            elif fingerprints[: len(self.baseline)] != self.baseline:
                 reason = "prefix_changed"
             elif len(fingerprints) > len(self.baseline):
                 reason = "delta"
@@ -121,21 +141,33 @@ class ResponsesSocket:
                 # 使用服务端刚才实际选择的值，不应让 auto → 等效显式值触发全量重传。
                 payload["image"] = {"context_compression": image_mode}
             if reason == "delta":
-                payload.update(previous_response_id=self.response_id, input=items[len(self.baseline):])
+                payload.update(previous_response_id=self.response_id, input=items[len(self.baseline) :])
             request = orjson.dumps(payload)
             control.claim()
             if observe:
                 observe()
             control.metrics.update(
-                channel="websocket", connect_ms=connect_ms, mode=reason, request_bytes=len(request),
-                input_items=len(payload["input"]), total_items=len(items),
+                channel="websocket",
+                connect_ms=connect_ms,
+                mode=reason,
+                request_bytes=len(request),
+                input_items=len(payload["input"]),
+                total_items=len(items),
             )
             try:
                 with control.blocking_io(self.socket.socket, None):
                     control.mark("upload_start_ms")
                     self.socket.send(request, text=True)
                     control.mark("upload_end_ms")
-                first = self._recv(control)
+                try:
+                    first = self._recv(control)
+                except StreamInterruptedError as exc:
+                    # 仅首个事件前，且服务端明确拒收超大帧时才可回退，不能猜测断线是否已执行。
+                    peer = getattr(exc.__cause__, "rcvd", None)
+                    if getattr(peer, "code", None) == 1009 and control.sent < control.limit:
+                        self.close()
+                        return None
+                    raise
                 control.mark("first_event_ms")
                 error = first.get("error") or (first.get("response") or {}).get("error") or first
                 code = error.get("code") if isinstance(error, dict) else None
@@ -144,6 +176,13 @@ class ResponsesSocket:
                         self.response_id = None
                         reason = "missing_previous"
                         continue
+                    # 仅首帧明确拒绝文件引用时交给本轮统一降级。已开始生成的流绝不补发。
+                    status = first.get("status")
+                    session = control.transport_session
+                    if session and isinstance(error, dict):
+                        detail = f"模型响应失败: {error.get('message', '')} ({code})"
+                        if session.file_rejected(status, detail):
+                            raise _FileReferenceRejected(status, detail)
                     if code in ("websocket_connection_limit_reached", "websocket_unsupported"):
                         self.close()
                         self.retry_after = time.monotonic() + 120
@@ -195,7 +234,7 @@ class _SocketEvents:
                             self.owner.baseline = self.fingerprints + tuple(map(_item_digest, items))
                             self.owner.properties = self.properties
                             self.owner.response_id = response["id"]
-                    except (KeyError, TypeError, AttributeError, ValueError):
+                    except KeyError, TypeError, AttributeError, ValueError:
                         pass
                 self.owner.used = time.monotonic()
                 self.finished = True

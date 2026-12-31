@@ -150,6 +150,12 @@ def _msg_feature(msg: Any, tail: bool = False):
             msg.get("elapsed"),
             msg.get("_context_ingested", False),
             (
+                # 流式收尾可以只补计量或工具参数。冻结可变字段，避免嵌套修改与旧缓存共用引用。
+                msg.get("elapsed_ms"),
+                msg.get("ttft_ms"),
+                deepcopy(msg["token_usage"]) if "token_usage" in msg else None,
+                deepcopy(msg["_model_transport"]) if "_model_transport" in msg else None,
+                deepcopy(msg["tool_calls"]) if "tool_calls" in msg else None,
                 bool(msg.get("_partial")),
                 phase if isinstance(phase := msg.get("_output_phase"), str) else None,
                 identity.copy() if isinstance(identity, dict) else None,
@@ -1167,6 +1173,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
             normalized["ttft_ms"] = float(ttft_ms)
         if isinstance(message.get("token_usage"), dict):
             normalized["token_usage"] = dict(message["token_usage"])
+        if isinstance(transport := message.get("_model_transport"), dict):
+            normalized["_model_transport"] = dict(transport)
         # 保留 _hook_event 标记，确保能通过 save/load 持久化
         if "_hook_event" in message:
             normalized["_hook_event"] = message["_hook_event"]

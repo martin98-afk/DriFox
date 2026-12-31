@@ -40,8 +40,9 @@ def capture_client(monkeypatch):
 
     def _fake_create(**kwargs):
         captured.update(kwargs)
-        # 流式发起：返回可迭代的空流（本测试只断言序列化结果，不关心响应内容）
-        return iter([])
+        # 请求序列化测试也需要一个正常结束的模型响应。
+        choice = SimpleNamespace(delta=SimpleNamespace(content="ok"), finish_reason="stop")
+        return iter([SimpleNamespace(choices=[choice])])
 
     client = MagicMock()
     client.chat.completions.create.side_effect = _fake_create

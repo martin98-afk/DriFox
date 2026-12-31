@@ -192,32 +192,10 @@ html, body { overflow: hidden; }
     background: var(--hover);
     background: color-mix(in srgb, var(--text) 7%, transparent);
 }
-/* 点选后在行内给出短促的强调色反馈，不移动文字和右侧操作列。 */
-#root .tree-body .key-active .pick,
-#root .tree-body .opening .pick, #root .tree-body .opening .member-row { position: relative; }
+/* 点选后在行内给出短促的底色反馈，不移动文字和右侧操作列。 */
 #root .tree-body .list-item.opening {
     background: var(--selected);
     background: color-mix(in srgb, var(--accent) 10%, transparent);
-}
-.tree-body .key-active .pick::before,
-.tree-body .opening .pick::before, .tree-body .opening .member-row::before {
-    content: "";
-    position: absolute;
-    pointer-events: none;
-    left: 0;
-    top: 24%;
-    height: 52%;
-    width: 3px;
-    border-radius: 2px;
-    background: var(--accent);
-}
-.tree-body.motion .key-active .pick::before,
-.tree-body.motion .opening .pick::before, .tree-body.motion .opening .member-row::before {
-    animation: history-press var(--dur-hover) var(--ease-hover);
-}
-@keyframes history-press {
-    from { transform: scaleY(.35); }
-    to { transform: scaleY(1); }
 }
 #root .tree-body .project-name { font-weight: 600; }
 .tree-body .draft { font-size: .94em; }

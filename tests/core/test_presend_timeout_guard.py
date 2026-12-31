@@ -187,3 +187,17 @@ def test_user_added_precedes_network_request(engine, qapp):
     engine.conversation_executor.execute.side_effect = lambda **kwargs: order.append(("network", "first")) or True
     assert engine.send_message("持久化问题")
     assert order == [("user", "first"), ("network", "first")]
+
+
+def test_first_output_logged_once_per_visible_channel(engine, monkeypatch, qapp):
+    log = Mock()
+    monkeypatch.setattr(engine_module, "logger", log)
+    assert engine.send_message("计时")
+    callbacks = engine.conversation_executor.execute.call_args.kwargs["callbacks"]
+    callbacks["content_received"](" ")
+    callbacks["reasoning_content_received"]("思考")
+    callbacks["content_received"]("首")
+    callbacks["content_received"]("字")
+    marks = [c.args for c in log.info.call_args_list if c.args[0].startswith("[FirstOutput]")]
+    assert [m[2] for m in marks] == ["reasoning_content_received", "content_received"]
+    assert all(m[1] == "first" and 0 <= m[3] <= m[4] for m in marks)

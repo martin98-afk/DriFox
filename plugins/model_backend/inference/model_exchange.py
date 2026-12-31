@@ -1325,8 +1325,12 @@ class ModelExchange(session_events_api.TurnSignals):
         """
         try:
             # 待核验时复用本轮已有文本缓冲，避免不实完成声明提前流向界面和网关。
-            if signal_name == "content_received" and self.__dict__.get("_hold_delivery"):
-                return
+            if signal_name == "content_received":
+                if self.__dict__.get("_hold_delivery"):
+                    return
+                control = current_request()
+                if control and "first_text_ms" in control.metrics and "text_dispatch_ms" not in control.metrics:
+                    control.mark("text_dispatch_ms")
             if signal_name in ("finished_with_content", "error_occurred"):
                 events = self.__dict__.get("_session_events")
                 if events and not getattr(self, "_is_cancelled", False):
@@ -1653,6 +1657,17 @@ class ModelExchange(session_events_api.TurnSignals):
                     raise
                 finally:
                     self._stream_in_read = False
+                if control and control.metrics:
+                    phases = control.metrics
+                    if "first_stream_event_ms" not in phases:
+                        control.mark("first_stream_event_ms")
+                    kind = getattr(item, "type", "")
+                    if kind == "content_delta" and "first_text_ms" not in phases and (item.text or "").strip():
+                        control.mark("first_text_ms")
+                    elif kind == "reasoning_delta" and "first_reasoning_ms" not in phases and (item.text or "").strip():
+                        control.mark("first_reasoning_ms")
+                    elif kind == "tool_call_begin" and "first_tool_ms" not in phases:
+                        control.mark("first_tool_ms")
                 # 收到任意事件（含 usage / finish / 工具参数 delta）即视为链路存活
                 self._stream_last_chunk_ts = time.monotonic()
                 if not self._stream_saw_output:
@@ -3057,6 +3072,9 @@ class ModelExchange(session_events_api.TurnSignals):
     def _make_api_call(self, messages: List[Dict], use_cache: bool = True) -> tuple[bool | None, bool | None]:
         control = RequestControl(lambda: self._is_cancelled or self._lifetime_expired())
         self._last_transport_metrics = None
+        self._last_request_cache_stats = None
+        tracker = getattr(self, "_cache_tracker", None)
+        before = tracker.get_last_stats() if isinstance(tracker, CacheHitRateTracker) else None
         started = time.monotonic()
         gate = self.__dict__.get("_interjections")
         listener = gate.listening(control.interrupt, self._has_pending_interject) if gate else nullcontext()
@@ -3079,8 +3097,16 @@ class ModelExchange(session_events_api.TurnSignals):
                 raise
             finally:
                 self._retry_snapshot = None
+                if isinstance(tracker, CacheHitRateTracker) and (stats := tracker.get_last_stats()) is not before:
+                    self._last_request_cache_stats = stats
                 if control.metrics:
                     metrics = dict(control.metrics, attempts=control.sent)
+                    # 同一时钟，保留原有 TTFT 语义。最后一次提交前可能还包括建连、文件上传和重试。
+                    metrics["before_submit_ms"] = round((control.started - started) * 1000, 1)
+                    if self.__dict__.get("_hold_delivery"):
+                        metrics["delivery_held"] = True
+                    if "first_text_ms" in metrics and "upload_end_ms" in metrics:
+                        metrics["after_upload_to_text_ms"] = round(metrics["first_text_ms"] - metrics["upload_end_ms"], 1)
                     if "upload_end_ms" in metrics:
                         metrics["upload_ms"] = round(metrics["upload_end_ms"] - metrics["upload_start_ms"], 1)
                     if control.file_stats["bytes"] or control.file_stats["reused"]:
@@ -3089,8 +3115,7 @@ class ModelExchange(session_events_api.TurnSignals):
                     metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
                     metrics["input_tokens"] = usage.get("prompt_tokens")
                     metrics["cache_read_tokens"] = usage.get("cache_read")
-                    tracker = getattr(self, "_cache_tracker", None)
-                    if usage and isinstance(tracker, CacheHitRateTracker) and (stats := tracker.get_last_stats()):
+                    if usage and (stats := self._last_request_cache_stats):
                         metrics["cache_read_tokens"] = stats.cache_read_tokens if stats.cache_reported else None
                     if control.transport_session and control.transport_session.image_mode:
                         metrics["image_context_compression"] = control.transport_session.image_mode

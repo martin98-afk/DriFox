@@ -408,6 +408,14 @@ class OpenAIChatTransport:
         }
         # 采样参数（temperature/top_p 等）走 SDK 顶层参数（见 build_request_kwargs）
         req_kwargs.update(kwargs.get("top_level") or {})
+        # 只向已支持的官方流式接口请求末包用量，保留用户显式配置与第三方网关契约。
+        base = str(llm_config.get("API_URL") or "").strip().rstrip("/")
+        if (
+            req_kwargs["stream"]
+            and base in ("https://api.openai.com/v1", "https://api.deepseek.com", "https://api.deepseek.com/v1")
+            and "stream_options" not in kwargs["extra_body"]
+        ):
+            req_kwargs["stream_options"] = {"include_usage": True}
         if kwargs["extra_body"]:
             req_kwargs["extra_body"] = kwargs["extra_body"]
         # 认证头全部来自 worker 注入（唯一组装点）；独立使用时无认证头
@@ -452,6 +460,13 @@ class OpenAIChatTransport:
         """
         if isinstance(getattr(chunks, "choices", None), list):
             yield from self._completion_to_events(chunks)
+            if usage := getattr(chunks, "usage", None):
+                yield self._usage_event(usage)
+            # 保持成功单对象的既有事件形状，异常结束与流式共用接收器的截断和过滤提示。
+            choices = chunks.choices
+            reason = getattr(choices[0], "finish_reason", None) if choices else None
+            if reason in ("length", "content_filter"):
+                yield StreamEvent(type="finish", finish_reason=reason)
             return
         # 仅识别已加载的标准 SDK 类型，不让插件发现或其它客户端额外导入 openai。
         sdk = sys.modules.get("openai.types.chat.chat_completion_chunk")
@@ -523,10 +538,7 @@ class OpenAIChatTransport:
         """stream=False 的 ChatCompletion 单对象 → StreamEvent（o1/o3 等非流式通道）。
 
         与流式路径同构：tool_call 归一为 begin+args_delta 对（sink 按 begin 建
-        buffer、args 走既有 JSON 解析路径）。usage / finish 不在此发：
-        - usage：sink 对非流式（ctx.stream=False）统一从 response 对象记账，
-          重复发会双份 record_usage；
-        - finish：非流式无 SSE 截断概念，缺席时 sink 截断检测语义不变。
+        buffer、args 走既有 JSON 解析路径）。用量和异常结束状态由 to_events 统一补齐。
         """
         choices = getattr(response, "choices", None) or []
         if not choices:

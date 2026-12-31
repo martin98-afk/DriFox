@@ -61,3 +61,17 @@
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/core/test_message_log.py tests/core/test_partial_reply_flush.py tests/core/test_mcp_shutdown.py tests/core/test_lsp_shutdown.py tests/plugins/test_capability_process_start.py tests/widgets/test_desktop_exit.py
 ```
+
+## 模型传输与缓存用量
+
+新助手消息的 `token_usage` 同步保存这次请求的缓存统计。用 `cache_reported` 区分供应商明确上报零命中和缺失用量，保留 `input_includes_cache`、读写分项和前缀变化信息。历史记录缺少这些字段时无法还原当时的命中率。
+
+主推理请求在 `_model_transport` 记录最后一次发送的通道、请求体字节数、上传耗时、首字耗时与请求次数。HTTP 压缩只作用于传输字节，Chat 仍发送完整历史。Responses 在上一响应已完整结束且历史与参数匹配时才通过同一 WebSocket 续传。缓存追踪始终采集逻辑上的完整输入。服务端缓存读取量以 usage 为准，不能从发送字节数推算。
+
+`model_backend` 的模型传输配置按任务读取。默认关闭供应商文件上传和额外有损缩图，以保持原有图片与历史前缀。文件模式可能产生额外存储费用，新任务的文件 ID 可能变化。验证入口为 `tests/core/test_turn_transport.py`。
+
+### 首次输出计时
+
+桌面引擎日志 `[FirstOutput]` 从进入发送函数开始，分别记录预处理耗时及首次思考、正文、工具开始回调。回调到达与屏幕实际绘制有间隔。原 `ttft_ms` 从最后一次推理尝试起算，正文、思考或工具调用均可触发。
+
+`_model_transport.before_submit_ms` 从本次模型调用开始到最后一次提交，可能包含上下文投影、连接准备和重试。以这次提交为零点，HTTP 新建连接会记录 `tcp_start_ms`、`tcp_ready_ms` 和适用时的 `tls_ready_ms`，WebSocket 的握手在提交前，另记 `connect_ms`。首个归一化事件、首段思考、首个工具、首段正文与正文发信号前的时刻分别记录为 `first_stream_event_ms`、`first_reasoning_ms`、`first_tool_ms`、`first_text_ms`、`text_dispatch_ms`。某类内容没出现时省略该字段。需先验收的回复记录 `delivery_held`。上传结束到正文的时间仍可能包含代理转发、排队和推理。

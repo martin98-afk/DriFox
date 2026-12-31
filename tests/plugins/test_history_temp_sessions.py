@@ -201,7 +201,7 @@ def test_switch_to_session_by_id_restores_kept_temp_session():
 
 
 def test_load_history_session_keeps_temp_and_exits_temp_scope():
-    """从临时会话切到历史会话：先登记临时会话、退出临时态（不删目录由 set_temp_scope 内部判定）。"""
+    """读盘期间保留当前临时态，成功绑定后才登记并退出临时态。"""
     import plugins.qt_frontend.main_widget as mw
 
     temp = _temp_chat()
@@ -229,9 +229,24 @@ def test_load_history_session_keeps_temp_and_exits_temp_scope():
     )
     widget._remember_temp_session = lambda s: mw.OpenAIChatToolWindow._remember_temp_session(widget, s)
     mw.OpenAIChatToolWindow._load_session_from_record(widget, {"session_id": "s0"})
-    assert temp.session_id in widget._temp_sessions
-    assert ("temp_scope", False) in calls
-    assert ("kick", "s0") in calls
+    assert calls == [("kick", "s0")]
+    assert not widget._temp_sessions
+
+    # 到达绘制边界即可检查绑定结果，无需构造完整的历史消息卡树。
+    class BeginPaint(Exception):
+        pass
+
+    def begin_paint(sid):
+        assert sid == "s0"
+        raise BeginPaint
+
+    restored = SimpleNamespace(session_id="s0", name="历史", messages=[])
+    widget.backend.restore_history = lambda sid: restored
+    widget._capture_session_frame = begin_paint
+    with pytest.raises(BeginPaint):
+        mw.OpenAIChatToolWindow._apply_loaded_history(widget, {"session_id": "s0"}, restored)
+    assert widget._temp_sessions[temp.session_id] is temp
+    assert calls == [("kick", "s0"), ("temp_scope", False)]
 
 
 def test_temp_scope_exit_keeps_dir_when_temp_sessions_kept(monkeypatch):

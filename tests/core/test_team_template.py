@@ -1194,6 +1194,7 @@ class TestLoadMissingDegradation:
         )
         monkeypatch.setattr(CommandManager, "get_instance", lambda: commands)
         win = SimpleNamespace(
+            _current_session_id="team-degraded",
             _reset_bottom_follow=Mock(),
             _is_streaming=True,
             input_area=Mock(),

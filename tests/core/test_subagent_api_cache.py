@@ -13,6 +13,7 @@ cache 内容与 vision 标志严格同步，拿不准回退拷贝，绝不把 im
 """
 
 import copy
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
@@ -169,7 +170,7 @@ def test_make_api_call_hits_cache_without_full_serialize(monkeypatch):
 
     def _fake_create(**kwargs):
         captured.update(kwargs)
-        return iter([])
+        return iter([SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop")])])
 
     client = MagicMock()
     client.chat.completions.create.side_effect = _fake_create
@@ -190,7 +191,9 @@ def test_projected_summary_bypasses_original_cache(monkeypatch):
     ex._request_context = MagicMock()
     ex._request_context.project.return_value = projected
     client = MagicMock()
-    client.chat.completions.create.return_value = iter([])
+    client.chat.completions.create.return_value = (
+        iter([SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop")])])
+    )
     monkeypatch.setattr("plugins.foundation.utils.http_client.build_openai_client", lambda **kw: client)
 
     ex._make_api_call(original, llm_config=dict(ex.llm_config))

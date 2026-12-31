@@ -18,7 +18,7 @@ def test_references_consume_duplicates_keep_paths_and_handle_folders():
     paths = ["一/同名.txt", r"D:\二\同名.txt", "项目/资料/", "三/图[1].py", r"旧版\备注.txt", "未引用.md"]
     raw = "@小狐[[同名.txt]]和[[资料]]、[[图[1].py]]以及[[同名.txt]] [[备注.txt]] [[同名.txt]][[丢失]]"
     message = host._build_user_text_with_attachments(raw, paths)
-    expected = f"@小狐 {paths[0]} 和 {paths[2]} 、 {paths[3]} 以及 {paths[1]} {paths[4]}\n{paths[5]}"
+    expected = f"@小狐 {paths[0]} 和 {paths[2]} 、 {paths[3]} 以及 {paths[1]} {paths[4]} [[同名.txt]][[丢失]]\n{paths[5]}"
     assert message == expected
     # 替换后的路径属于附件原文，不能当作草稿中的占位符再次展开。
     path = "记录/[[引用]]/正文.md"

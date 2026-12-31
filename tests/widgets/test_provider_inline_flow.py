@@ -65,6 +65,8 @@ def _provider_card(monkeypatch, provider_info=None):
     class _FakeSettings:
         def __init__(self):
             self.llm_model_overrides = SimpleNamespace(value={})
+            self.llm_font_family = SimpleNamespace(value="")
+            self.ui_font_family = SimpleNamespace(value="")
             self.saved = 0
 
         def set(self, item, value, save=False):
@@ -859,8 +861,12 @@ def test_provider_list_move_only_within_same_group(monkeypatch, qapp):
         "b": {"provider_name": "Moonshot"},
     }
 
+    class ProviderItem(QObject):
+        valueChanged = pyqtSignal(object)
+        value = providers
+
     class _FakeCfg:
-        llm_saved_providers = SimpleNamespace(value=providers)
+        llm_saved_providers = ProviderItem()
 
     monkeypatch.setattr(Settings, "get_instance", classmethod(lambda cls: _FakeCfg()))
     monkeypatch.setattr(

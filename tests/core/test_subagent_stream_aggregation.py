@@ -289,13 +289,12 @@ def test_usage_recorded_from_trailing_chunk(capture_create):
     assert ex._total_tokens == 15
 
 
-def test_empty_stream_returns_empty_result(capture_create):
-    """空流不抛异常（防御性：部分网关异常关闭）"""
+def test_empty_stream_reports_interruption(capture_create):
+    """零事件 EOF 与正常的无文本工具轮必须区分。"""
+    from plugins.model_backend.contracts.stream_sink import StreamInterruptedError
+
     _ensure_plugins_loaded()
     capture_create["stream"] = iter([])
     ex = _build_executor()
-    content, tool_calls, reasoning = ex._make_api_call(
-        [{"role": "user", "content": "x"}], llm_config=dict(ex.llm_config)
-    )
-
-    assert content == "" and tool_calls == [] and reasoning == ""
+    with pytest.raises(StreamInterruptedError, match="空响应"):
+        ex._make_api_call([{"role": "user", "content": "x"}], llm_config=dict(ex.llm_config))

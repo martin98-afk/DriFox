@@ -35,6 +35,7 @@ from ..utils.db_manager import DatabaseManager
 
 # 旧库按历史顺序追加列。三个 API 字段的 NULL 表示未知，不沿用新库计数列的 0。
 _SESSION_COLUMNS = (
+    ("content_version", "TEXT NOT NULL DEFAULT ''"),
     ("project", "TEXT DEFAULT '默认项目'"),
     ("user_edited_title", "INTEGER DEFAULT 0"),
     ("worktree_path", "TEXT DEFAULT ''"),
@@ -222,7 +223,7 @@ class SessionStore:
                 payload = {"session_id": sid, "record": record, "parts": parts}
                 try:
                     payload["version"] = self._session_repo.exit_version(sid)
-                except sqlite3.Error:
+                except (sqlite3.Error, ValueError, TypeError):
                     # 连读取都受阻时仍保留原始内容。无法核对版本的文件不能自动覆盖历史。
                     payload["version"] = None
                 data = serialize(payload)

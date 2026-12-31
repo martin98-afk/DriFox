@@ -214,7 +214,7 @@ def test_summary_dropped_when_gateway_rejects(transport):
 
             if "summary" in (kwargs.get("reasoning") or {}):
                 raise _Err("400 unknown parameter reasoning.summary")
-            return []
+            return [{"type": "response.completed", "response": {"status": "completed"}}]
 
     client = SimpleNamespace(responses=_FakeResponses())
     stream = transport.create_stream(
@@ -400,3 +400,18 @@ def test_summary_recovers_missing_identifiers_once(transport, delta_fields):
         )
     )
     assert "".join(e.text for e in events) == "**A**\n\n**B**"
+
+
+@pytest.mark.parametrize("ending", ["arguments", "output", "both"])
+def test_final_arguments_without_item_done(transport, ending):
+    item = _item(arguments='{"path":"sample"}')
+    events = [_ev("response.output_item.added", item=_item(), output_index=0)]
+    if ending != "output":
+        events.append(_ev("response.function_call_arguments.done", item_id=item.id, arguments=item.arguments))
+    if ending == "both":
+        events.append(_ev("response.output_item.done", item=item))
+    events.append(_ev("response.completed", response={"output": [item] if ending != "arguments" else []}))
+    done = [event for event in transport.to_events(events) if event.type == "tool_call_done"]
+    assert [(event.tool_call_id, event.name, event.arguments) for event in done] == [
+        (item.call_id, item.name, item.arguments)
+    ]

@@ -132,11 +132,11 @@ def test_build_text_unused_appended_with_newline():
     assert out == "看这两个\nC:\\t\\a.png\nC:\\t\\b.png"
 
 
-def test_build_text_no_attachments_clears_placeholders():
-    """无附件：保持既有行为，清除残留占位符"""
+def test_build_text_no_attachments_preserves_literal_brackets():
+    """无附件时不能仅凭双括号删除用户正文"""
     inst = _make_builder([])
     out = inst._build_user_text_with_attachments("当前 [[gone.png]] 上面的")
-    assert out == "当前 上面的"
+    assert out == "当前 [[gone.png]] 上面的"
 
 
 # ==================== 撤回：保真回填 ====================

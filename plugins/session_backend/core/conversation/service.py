@@ -16,7 +16,8 @@ from __future__ import annotations
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -37,7 +38,7 @@ ReleaseHook = Callable[[str], None]  # (session_id) → 释放该会话的重对
 EventSink = Callable[[str, dict], None]  # (session_id, event)
 
 
-Delivery = tuple[list[EventSink], dict, turns.Version | None]
+Delivery = tuple[tuple[SessionSubscription, ...], EventSink | None, dict, turns.Version | None]
 
 
 @dataclass
@@ -108,8 +109,11 @@ class ConversationService:
         self._lock = threading.RLock()
         self._runtimes: dict[str, SessionRuntime] = {}
         self._seq: dict[str, int] = {}
+        self._deliveries: dict[str, deque[Delivery]] = {}
         self._queues: dict[str, deque[PendingRequest]] = {}
         self._running: dict[str, PendingRequest] = {}
+        # 仅保留轮次标识、成功标记和是否续发，不持有正文、附件或执行器。
+        self._completed: OrderedDict[str, deque[tuple[str, bool, bool]]] = OrderedDict()
         self._release_hooks: list[ReleaseHook] = []
         self._deferred_hooks: list[tuple[ReleaseHook, str, turns.Version | None]] = []
         # 等待用户交互的挂起载荷（permission_requested / question_requested）
@@ -154,7 +158,7 @@ class ConversationService:
     def forget_session(self, session_id: str) -> None:
         """会话被删除/归档：移出活动表、清队列与 seq、停 run 并释放运行时。"""
         dispatches: list[tuple[str, PendingRequest]] = []
-        deliveries: list[Delivery] = []
+        deliveries: list[str] = []
         with self._lock:
             from .action_queue import get_action_queue
 
@@ -165,6 +169,7 @@ class ConversationService:
             self.activity_table.remove(session_id)
             self._clear_queue_locked(session_id)
             self._seq.pop(session_id, None)
+            self._completed.pop(session_id, None)
             pending = self._pending.pop(session_id, None)
             if isinstance(pending, dict) and pending.get("type") == ev.QUESTION_REQUESTED:
                 self._note_locked(
@@ -260,10 +265,11 @@ class ConversationService:
         allow_blank: bool = False,
         require_runner: bool = False,
         followup: bool = False,
+        parent_request_id: str = "",
         expected_runner: Any = None,
         **extra: Any,
     ) -> str:
-        """提交一条用户消息；重复 request_id 幂等。返回 request_id。
+        """提交消息。运行中、排队中和近期已结束的 request_id 幂等。过期续发返回空串。
 
         ``allow_blank=True`` 放行空文本（纯附件 / 图片 / 内部会话消息等
         以 extra 携带实质内容的发送）。
@@ -276,6 +282,9 @@ class ConversationService:
             content = str(content or "")
         rid = request_id or uuid.uuid4().hex
         with self._lock:
+            completed = self._completed.get(session_id, ())
+            if any(previous == rid for previous, _, _ in completed):
+                return rid
             rt = self._ensure_runtime_locked(session_id, self._clock())
             exclusive = getattr(rt.runner, "exclusive_request_id", "")
             if exclusive and (rt.runner is not expected_runner or exclusive != rid):
@@ -286,9 +295,12 @@ class ConversationService:
             current = self._running.get(session_id)
             if current is not None and current.request_id == rid:
                 return rid
-            queue = self._queues.setdefault(session_id, deque())
-            if any(r.request_id == rid for r in queue):
+            pending = self._queues.get(session_id, ())
+            if any(r.request_id == rid for r in pending):
                 return rid
+            if followup and parent_request_id and not self._can_follow_locked(session_id, parent_request_id):
+                return ""
+            queue = self._queues.setdefault(session_id, deque())
             queue.append(
                 PendingRequest(
                     request_id=rid,
@@ -309,6 +321,29 @@ class ConversationService:
         self._deliver_all(deliveries)
         self._dispatch_all(dispatches)
         return rid
+
+    def _can_follow_locked(self, sid: str, parent: str) -> bool:
+        """允许跟随原请求及其连续成功的续发。遇到独立新轮、失败或停止即断开。"""
+        for request in reversed(self._queues.get(sid, ())):
+            if request.request_id == parent:
+                return True
+            if not request.followup:
+                return False
+        if current := self._running.get(sid):
+            if current.stopping:
+                return False
+            if current.request_id == parent:
+                return True
+            if not current.followup:
+                return False
+        for rid, ok, followup in reversed(self._completed.get(sid, ())):
+            if not ok:
+                return False
+            if rid == parent:
+                return True
+            if not followup:
+                return False
+        return False
 
     def edit_followup(self, sid, request_id, content=None, **extra):
         """仅编辑尚未开始的续发。撤回和出队竞争时，绝不能中断已开始的请求。"""
@@ -352,13 +387,33 @@ class ConversationService:
             rt.refresh_idle(self._clock())
         return list(dropped)
 
+    def _begin_stop_locked(self, session_id):
+        req = self._running.get(session_id)
+        if req is not None:
+            req.begin_stop()
+        return req, self._clear_queue_locked(session_id)
+
+    @contextmanager
+    def stopping_runner(self, session_id, runner):
+        """引擎可能同步发回终态。先锁定原请求并摘下旧队列，锁外完成停止。"""
+        with self._lock:
+            rt = self._runtimes.get(session_id)
+            owned = rt is not None and rt.runner is runner
+            req, dropped = self._begin_stop_locked(session_id) if owned else (None, [])
+        if not owned:
+            yield None
+            return
+        try:
+            yield req.request_id if req else ""
+        finally:
+            self._notify_dropped(dropped)
+            if req is not None:
+                self.publish(session_id, ev.RUN_STOPPED, {"request_id": req.request_id})
+
     def stop(self, session_id: str) -> bool:
         """停止当前请求，分别通知被取消的排队请求。"""
         with self._lock:
-            req = self._running.get(session_id)
-            if req is not None:
-                req.begin_stop()
-            dropped = self._clear_queue_locked(session_id)
+            req, dropped = self._begin_stop_locked(session_id)
             rt = self._runtimes.get(session_id)
             runner = rt.runner if rt is not None else None
         self._notify_dropped(dropped)
@@ -479,34 +534,37 @@ class ConversationService:
         handoff = None
         closing_gate = None
         dropped = []
-        deliveries: list[Delivery] = []
+        deliveries: list[str] = []
         dispatches: list[tuple[str, PendingRequest]] = []
         with self._lock:
             is_dropped = bool(payload.get("dropped"))
-            if event_type in (ev.ERROR, ev.RUN_FINISHED, ev.RUN_STOPPED):
-                # [并发] 带 request_id 的终态事件必须匹配当前 running 的 request_id：
-                # 迟到/串台事件直接丢弃（不入活动表、不投递、不清槽）；
-                # dropped=True 是排队请求收口事件（投递给订阅者，但不清 running 槽）；
-                # 无 request_id 保持旧兼容语义。
-                want_rid = str(payload.get("request_id") or "")
-                run = self._running.get(session_id)
-                if not is_dropped and want_rid and (run is None or run.request_id != want_rid):
-                    return {
-                        **payload,
-                        "session_id": session_id,
-                        "type": event_type,
-                        "seq": self._seq.get(session_id, 0),
-                        "ts": self._wall(),
-                        "stale": True,
-                    }
-                if not is_dropped and run is not None and run.stopping and event_type == ev.RUN_FINISHED:
-                    event_type = ev.RUN_STOPPED
-                    payload = {"request_id": run.request_id, "ok": False}
-            event, sinks = self._emit_locked(session_id, event_type, payload)
+            # 带轮次身份的事件必须在分配序号、写快照前验证。队列退回通知属于未运行的请求。
+            want_rid = str(payload.get("request_id") or "")
+            run = self._running.get(session_id)
+            # 回答可能同步唤醒引擎并发出下一题。上一题的收尾不能清除新挂起项。
+            stale_question = False
+            if event_type == ev.QUESTION_ANSWERED and payload.get("call_id"):
+                pending = self._pending.get(session_id) or {}
+                stale_question = (
+                    pending.get("type") != ev.QUESTION_REQUESTED or pending.get("call_id") != payload["call_id"]
+                )
+            if stale_question or (not is_dropped and want_rid and (run is None or run.request_id != want_rid)):
+                return {
+                    **payload,
+                    "session_id": session_id,
+                    "type": event_type,
+                    "seq": self._seq.get(session_id, 0),
+                    "ts": self._wall(),
+                    "stale": True,
+                }
+            if not is_dropped and run is not None and run.stopping and event_type == ev.RUN_FINISHED:
+                event_type = ev.RUN_STOPPED
+                payload = {"request_id": run.request_id, "ok": False}
+            event = self._emit_locked(session_id, event_type, payload, deliveries)
             runtime = self._runtimes.get(session_id)
-            deliveries.append((sinks, event, runtime.version if runtime else None))
-            if event_type in (ev.RUN_FINISHED, ev.RUN_STOPPED) and not is_dropped:
-                current = self._running.get(session_id)
+            terminal = event_type in (ev.RUN_FINISHED, ev.RUN_STOPPED) and not is_dropped
+            if terminal:
+                current = run
                 if current is not None:
                     # 预处理也可能在创建推理连接之前失败。只关闭本次运行的投递许可。
                     gate = getattr(runtime.runner, "interjections", None) if runtime else None
@@ -526,7 +584,10 @@ class ConversationService:
                             self._queues[session_id] = deque(r for r in queue if not r.followup)
                             if not self._queues[session_id]:
                                 self._clear_queue_locked(session_id)
-                self._finish_run_locked(session_id)
+                self._finish_run_locked(session_id, event_type == ev.RUN_FINISHED and bool(payload.get("ok", True)))
+            # 活动表会同步调用监听者。先将本轮彻底收口，避免重入取消清掉下一轮的执行槽。
+            self.activity_table.apply_event(session_id, event_type, payload, seq=event["seq"], ts=event["ts"])
+            if terminal:
                 dispatches, more = self._pump_locked()
                 deliveries.extend(more)
         if closing_gate is not None:
@@ -641,7 +702,7 @@ class ConversationService:
         rt = self._runtimes.get(session_id)
         self._interaction_notes.append((session_id, event, data, rt.version if rt else None))
 
-    def _emit_locked(self, session_id: str, event_type: str, payload: dict) -> tuple[dict, list[EventSink]]:
+    def _emit_locked(self, session_id: str, event_type: str, payload: dict, deliveries: list[str]) -> dict:
         seq = self._seq.get(session_id, 0) + 1
         self._seq[session_id] = seq
         event = {**payload, "session_id": session_id, "type": event_type, "seq": seq, "ts": self._wall()}
@@ -695,7 +756,6 @@ class ConversationService:
                         "reason": reason,
                     },
                 )
-        self.activity_table.apply_event(session_id, event_type, payload, seq=seq, ts=event["ts"])
         rt = self._runtimes.get(session_id)
         if rt is not None and not event.get("dropped"):
             if event_type in (ev.RUN_STARTED, ev.RUN_FINISHED, ev.RUN_STOPPED):
@@ -703,17 +763,43 @@ class ConversationService:
                 getattr(self, "_context_activities", {}).pop(session_id, None)
             elif rt.run_active and event_type == ev.CONTEXT_ACTIVITY:
                 # 旧 SessionRuntime 的槽位不可热替换；跟随会话生命周期在服务锁下维护。
-                self.__dict__.setdefault("_context_activities", {})[session_id] = dict(payload)
+                activity = dict(payload)
+                activity.pop("request_id", None)
+                self.__dict__.setdefault("_context_activities", {})[session_id] = activity
             elif rt.run_active and event_type in (ev.STREAM_CHUNK, ev.REASONING):
                 key = "text" if event_type == ev.STREAM_CHUNK else "reasoning"
                 rt.stream.invoke("append", key, str(payload.get("text") or ""))
-        sinks = [s.sink for s in rt.subscriptions] if rt is not None else []
-        return event, sinks
+        subscriptions = tuple(rt.subscriptions) if rt is not None else ()
+        # RUN_STARTED 仅表示占槽。确认引擎启动后才移除队列卡，预处理失败时保留尚未写入的提问。
+        if (
+            running is not None and running.followup and not event.get("dropped")
+            and event_type in (ev.STREAM_STARTED, ev.RUN_FINISHED, ev.RUN_STOPPED)
+        ):
+            accepted = event_type == ev.STREAM_STARTED or (event_type == ev.RUN_FINISHED and payload.get("ok", True))
+            if not accepted:
+                from .message_content import user_turn_id
 
-    def _pump_locked(self) -> tuple[list[tuple[str, PendingRequest]], list[Delivery]]:
+                session = getattr(rt.runner, "session", None) if rt else None
+                accepted = any(user_turn_id(m) == running.request_id for m in getattr(session, "messages", ()))
+            event["followup_accepted"] = accepted
+        # 窗口切走会取消视图订阅，排队卡仍由原窗口持有。
+        queue_event = event.get("dropped") or "followup_accepted" in event
+        owner = getattr(rt.runner, "queue_drop_sink", None) if rt is not None and queue_event else None
+        # 与 seq 一起入队，先占用本会话的投递权，再通知可能同步触发 stop 的活动监听者。
+        if subscriptions or owner is not None:
+            if not hasattr(self, "_deliveries"):  # 热更新前创建的服务
+                self._deliveries = {}
+            queue = self._deliveries.get(session_id)
+            if queue is None:
+                self._deliveries[session_id] = queue = deque()
+                deliveries.append(session_id)
+            queue.append((subscriptions, owner, event, rt.version if rt else None))
+        return event
+
+    def _pump_locked(self) -> tuple[list[tuple[str, PendingRequest]], list[str]]:
         """在并行上限内按入队顺序派发；返回 (待派发, 待投递)。"""
         dispatches: list[tuple[str, PendingRequest]] = []
-        deliveries: list[Delivery] = []
+        deliveries: list[str] = []
         limit = max(1, int(self.policy.max_parallel_runs))
         while len(self._running) < limit:
             # 空队列及时删除。旧会话再次排队时按本次请求时间排序。
@@ -745,13 +831,19 @@ class ConversationService:
                 # 由内部投递唤醒时，前端需要为新回复准备独立视图。正文仍只存在于模型上下文。
                 payload["delivery_id"] = str(req.extra["_delivery_id"])
                 payload["source"] = str(req.extra.get("_hook_event") or "SessionSend")
-            event, sinks = self._emit_locked(sid, ev.RUN_STARTED, payload)
-            deliveries.append((sinks, event, rt.version))
+            event = self._emit_locked(sid, ev.RUN_STARTED, payload, deliveries)
+            self.activity_table.apply_event(sid, ev.RUN_STARTED, payload, seq=event["seq"], ts=event["ts"])
             dispatches.append((sid, req))
         return dispatches, deliveries
 
-    def _finish_run_locked(self, session_id: str) -> None:
+    def _finish_run_locked(self, session_id: str, succeeded: bool) -> None:
         if run := self._running.pop(session_id, None):
+            # 与派发共用锁，先登记完成再允许监听者重入。冷却释放后仍能去重。
+            recent = self._completed.setdefault(session_id, deque(maxlen=128))
+            recent.append((run.request_id, succeeded, run.followup))
+            self._completed.move_to_end(session_id)
+            if len(self._completed) > 256:
+                self._completed.popitem(last=False)
             turns.release(self, (session_id, run.request_id))
         rt = self._runtimes.get(session_id)
         if rt is not None:
@@ -786,14 +878,36 @@ class ConversationService:
         except Exception:  # noqa: BLE001 - 钩子异常不得打断服务主流程
             logger.exception("[ConversationService] 钩子调用失败")
 
+    def _deliver_all(self, deliveries: list[str]) -> None:
+        """每个会话仅由首个发布者锁外排空。重入或并发发布只追加，其他会话可独立投递。"""
+        for sid in deliveries:
+            while True:
+                with self._lock:
+                    queue = self._deliveries[sid]
+                    if not queue:
+                        del self._deliveries[sid]
+                        break
+                    subscriptions, owner, event, version = queue.popleft()
+                for sub in subscriptions:
+                    if not sub.active:
+                        continue
+                    if owner is not None and sub.sink == owner:
+                        owner = None
+                    self._deliver_one(version, sub.sink, sid, event)
+                if owner is not None:
+                    self._deliver_one(version, owner, sid, event)
+
     @staticmethod
-    def _deliver_all(deliveries: list[Delivery]) -> None:
-        for sinks, event, version in deliveries:
-            for sink in sinks:
-                try:
-                    turns.run_as(version, sink, event["session_id"], event)
-                except Exception:  # noqa: BLE001 - 订阅者异常隔离
-                    logger.exception("[ConversationService] 订阅者回调失败")
+    def _deliver_one(version, sink, sid, event):
+        try:
+            turns.run_as(version, sink, sid, event)
+        except Exception:  # noqa: BLE001 - 订阅者异常隔离
+            logger.exception("[ConversationService] 订阅者回调失败")
+
+    def is_current_request(self, session_id: str, request_id: str) -> bool:
+        with self._lock:
+            run = self._running.get(session_id)
+            return run is not None and run.request_id == request_id
 
     def session_version(self, session_id):
         """在首次派发时确定版本。空白页和仅查看历史的订阅不提前绑定。"""

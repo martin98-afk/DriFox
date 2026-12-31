@@ -135,7 +135,10 @@ class _NetworkStream(httpcore.NetworkStream):
         control = request_control.current_request()
         if control:
             timeout = min(timeout, control.remaining()) if timeout is not None else control.remaining()
-        return _NetworkStream(self._inner.start_tls(ssl_context, server_hostname, timeout))
+        stream = self._inner.start_tls(ssl_context, server_hostname, timeout)
+        if control and control.metrics.get("channel") == "http":
+            control.mark("tls_ready_ms")
+        return _NetworkStream(stream)
 
 
 class _NetworkBackend(httpcore.NetworkBackend):
@@ -143,7 +146,13 @@ class _NetworkBackend(httpcore.NetworkBackend):
         self._inner = backend
 
     def connect_tcp(self, *args, **kwargs):
-        return _NetworkStream(self._inner.connect_tcp(*args, **kwargs))
+        control = request_control.current_request()
+        if control and control.metrics.get("channel") == "http":
+            control.mark("tcp_start_ms")
+        stream = self._inner.connect_tcp(*args, **kwargs)
+        if control and control.metrics.get("channel") == "http":
+            control.mark("tcp_ready_ms")
+        return _NetworkStream(stream)
 
     def connect_unix_socket(self, *args, **kwargs):
         return _NetworkStream(self._inner.connect_unix_socket(*args, **kwargs))
@@ -166,6 +175,9 @@ def instrument_client(client: httpx.Client) -> httpx.Client:
             logger.warning("[ModelHTTP] 当前连接池不支持中断阻塞读写，将按请求超时退出")
         elif not isinstance(backend, _NetworkBackend):
             pool._network_backend = _NetworkBackend(backend)
+            # 工具返回常超过 httpx 默认的 5 秒。只扩展尚未建连的默认池，保留定制值和禁用复用设置。
+            if getattr(pool, "_keepalive_expiry", None) == 5.0:
+                pool._keepalive_expiry = 30.0
     return client
 
 

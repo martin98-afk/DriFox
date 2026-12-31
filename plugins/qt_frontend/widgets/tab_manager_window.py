@@ -453,9 +453,24 @@ def _cancel_history_jump(view) -> None:
     view.__dict__.pop("_navigation_after_send", None)
 
 
+def _flush_busy_sends(view) -> None:
+    """切换会话前，在原会话内派发本次事件循环刚登记的排队或插话。"""
+    for dispatch in tuple(view.__dict__.get("_pending_busy_sends", {}).values()):
+        dispatch()
+
+
+def _waiting_for_submit(view) -> bool:
+    state = view.__dict__
+    token = state.get("_reply_token")
+    return bool(state.get("_deferred_send_pending")) or (
+        token is not None and state.get("_submitting_reply_token") is token
+    )
+
+
 def _defer_navigation_for_send(view, navigate) -> bool:
-    """编码附件或等待启动钩子时，保留本轮最后一次导航，提交成功后再切换。"""
-    if not view.__dict__.get("_deferred_send_pending") or not view.__dict__.get("_is_streaming"):
+    """编码附件、等待启动钩子或提交回执时，保留本轮最后一次导航。"""
+    _flush_busy_sends(view)
+    if not view.__dict__.get("_is_streaming") or not _waiting_for_submit(view):
         return False
     _cancel_history_jump(view)
     view._navigation_after_send = (view._reply_token, navigate)
@@ -7107,6 +7122,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if prev_sid == sid and getattr(view, "_pending_history_load", None):
                 _cancel_history_jump(view)
             if prev_sid != sid:
+                _flush_busy_sends(view)
+                # 同步调用方可能直接操作返回的会话。提交期间不能把原视图当成目标返回。
+                if view.__dict__.get("_is_streaming") and _waiting_for_submit(view):
+                    return None
                 if prepared is None:
                     view._switch_to_session_by_id(sid)
                 else:
@@ -7640,6 +7659,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     if strip is not None:
                         strip.set_active_session(sid)
                     return view
+                if sid and _defer_navigation_for_send(view, lambda: self._bind_session(sid)):
+                    return None  # 尚未绑定，同步调用方不能立即在原会话定位消息。
                 return self._bind_session(sid) if sid else None
             if branch:
                 cur = getattr(source_window, "session_manager", None)
@@ -7652,9 +7673,27 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     else list(getattr(cur_session, "messages", []) or [])
                 )
                 if messages:
+                    _flush_busy_sends(view)
                     name = branch_name or (
                         ((cur_session.name or "对话") if cur_session is not None else "对话") + " [分支]"
                     )
+                    if view.__dict__.get("_is_streaming") and _waiting_for_submit(view):
+                        from copy import deepcopy
+
+                        # 保留点击时的分支边界，原会话之后写入的提问不能混入分支。
+                        snapshot = deepcopy(messages) if prepared_branch is None else messages
+                        _defer_navigation_for_send(
+                            view,
+                            lambda: self.spawn_tab(
+                                view,
+                                branch=True,
+                                branch_messages=snapshot,
+                                branch_name=name,
+                                project=project,
+                                prepared_branch=prepared_branch,
+                            ),
+                        )
+                        return view
                     view._create_branched_session(
                         messages,
                         name,
@@ -7664,9 +7703,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     with self._suppress_fade_activation():
                         self._apply_active_window_switch(view, -1)
                 return view
-            if new_session and _defer_navigation_for_send(
-                view, lambda: self.enter_new_chat(temp_scope=temp_scope, project=project)
-            ):
+            if _defer_navigation_for_send(view, lambda: self.enter_new_chat(temp_scope=temp_scope, project=project)):
                 return view
             # 流式中切项目同样复用唯一视图，首帧要和普通切项目一致。
             project_switch = bool(project and project != getattr(view, "_current_project", ""))
