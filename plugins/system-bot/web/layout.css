@@ -62,12 +62,6 @@
 .pi-bot-app[data-dri=list][data-sidebar-collapsed] #list .bt-mark{flex:none}
 
 [data-dri=chat] .composer :is(#dictate,#continuous-voice){display:none!important}
-[data-dri=chat] #dri-aside{
-  border:none;background:transparent;color:var(--bt-ink-2);font:inherit;font-size:12px;
-  padding:0 9px;min-height:28px;white-space:nowrap;cursor:pointer;border-radius:14px;flex-shrink:0
-}
-[data-dri=chat] #dri-aside:hover,[data-dri=chat] #dri-aside[aria-pressed=true]{color:var(--bt-accent);background:var(--bt-line-2)}
-
 [data-dri=list] .pi-sidebar-list-area::after{display:none!important}
 
 .bt-mark > img.bt-raster{display:block;width:100%;height:100%;object-fit:contain;pointer-events:none}
@@ -94,6 +88,7 @@
 
 [data-dri=chat] .bt-msg-line[hidden]{display:none!important}
 [data-dri=chat][data-review] .composer-wrap{display:none}
+.pi-bot-app[data-dri=chat][data-review] .conversation>.chat{padding-bottom:230px;scroll-padding-bottom:230px}
 [data-dri=chat] .pi-tool-record>summary{max-width:100%;overflow-wrap:anywhere}
 [data-dri=chat] .dri-options:focus{outline:none}
 [data-dri=chat] .dri-options:focus-visible{outline:1px solid var(--bt-line-2);outline-offset:-1px}
@@ -198,7 +193,8 @@
 [data-dri=chat] .pi-header-actions #dri-tools{border-radius:9px;min-width:54px;font-size:12px;box-shadow:none;border:1px solid var(--bt-line-2)}
 [data-dri=chat] #dri-find span{display:none}
 .pi-bot-app[data-dri=chat] .conversation>.chat{
-  padding:calc(14px + var(--pi-chat-find-height)) clamp(15px,4vw,36px) 12px;
+  padding:calc(14px + var(--pi-chat-find-height)) clamp(15px,4vw,36px) var(--draft-height,76px);
+  scroll-padding-bottom:var(--draft-height,76px);
   scroll-padding-top:calc(14px + var(--pi-chat-find-height))
 }
 [data-dri=chat] #transcript{max-width:840px;margin:0 auto}
@@ -235,33 +231,51 @@
 [data-dri=chat] .pi-tool-raw pre{max-height:250px;white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere}
 .dri-system{text-align:center;color:var(--bt-ink-2);font-size:12px;line-height:19px;margin:10px auto;max-width:85%;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
 
-/* 输入和操作分行，发送／停止始终占同一位置。 */
-[data-dri=chat] .composer-wrap{padding:6px clamp(12px,3vw,30px) 16px}
-[data-dri=chat] .composer-wrap>.composer{max-width:860px}
-[data-dri=chat] #send[data-composer-card]{
-  box-sizing:border-box;display:flex;align-items:center;flex-wrap:wrap;border:1px solid var(--dri-border)!important;
-  background:var(--dri-input)!important;
-  border-radius:18px;padding:10px 12px!important;gap:6px!important;box-shadow:0 3px 14px #00000008
+/* 悬浮输入栏。空白边缘穿透到消息，工具统一从加号展开。 */
+[data-dri=chat] .composer-wrap{
+  position:absolute;bottom:0;left:0;right:0;padding:8px clamp(12px,3.5vw,32px) 16px;
+  pointer-events:none;background:transparent
 }
-[data-dri=chat] #send[data-composer-card]:focus-within{border-color:var(--bt-accent)!important;box-shadow:0 0 0 3px var(--dri-tint)}
+[data-dri=chat] .composer-wrap>*{pointer-events:auto}
+[data-dri=chat] .composer-wrap>.composer,[data-dri=chat] #attachments-draft{max-width:840px;margin-inline:auto}
+[data-dri=chat] #send[data-composer-card]{
+  box-sizing:border-box;display:flex;align-items:center;flex-wrap:wrap;
+  border:1px solid var(--bt-line-2)!important;background:var(--dri-input)!important;
+  border-radius:25px!important;padding:8px 9px!important;gap:6px!important;
+  box-shadow:0 2px 6px #00000006,0 6px 26px #0000000c
+}
+[data-dri=chat] #send[data-composer-card]:focus-within{
+  border-color:color-mix(in srgb,var(--bt-ink) 20%,transparent)!important;
+  box-shadow:0 3px 8px #00000008,0 6px 28px #00000010
+}
 [data-dri=chat] .dri-model-setup:not([hidden]){
   order:-5;display:flex;align-items:center;flex-wrap:wrap;gap:4px;flex:0 0 100%;min-width:0;
   box-sizing:border-box;padding:4px 8px;border-radius:10px;background:var(--dri-tint);font-size:13px;
 }
 [data-dri=chat] .dri-model-setup span{overflow-wrap:anywhere;flex:1 1 155px}
 [data-dri=chat] #send .dri-model-setup button{color:var(--bt-accent);font-weight:600}
-[data-dri=chat] #send #content{order:-4;flex:0 0 100%;width:100%;box-sizing:border-box;padding:2px 4px;font-size:15px;color:var(--dri-input-ink)}
-[data-dri=chat] #send #content::placeholder{color:var(--bt-ink-2)}
-[data-dri=chat] #send #plus{background:var(--bt-hover);border:0;box-shadow:none}
-[data-dri=chat] #send #submit{
-  margin-left:auto;display:flex!important;justify-content:center;align-items:center;
-  width:30px;height:30px;background:var(--bt-accent);color:var(--bt-accent-ink,#fff);border:0;border-radius:50%
+[data-dri=chat] #send #content{
+  order:1;flex:1 1 0;min-width:0;box-sizing:border-box;padding:2px 4px;font-size:15px;color:var(--dri-input-ink)
 }
-[data-dri=chat] #send #submit:disabled{opacity:.5}
+[data-dri=chat] #send #content::placeholder{color:var(--bt-ink-2);opacity:.78}
+[data-dri=chat] #send #plus{
+  width:30px;height:30px;margin:0 0 1px;background:none;border:0;box-shadow:none;color:var(--dri-input-ink)
+}
+[data-dri=chat] #send #plus:is(:hover,[aria-expanded=true]){background:var(--bt-hover)}
+[data-dri=chat] #send #plus svg,[data-dri=chat] #send #submit svg{width:18px;height:18px}
+[data-dri=chat] #send #submit{
+  margin:0;align-self:center;display:flex!important;justify-content:center;align-items:center;
+  width:32px;height:32px;background:var(--bt-accent);color:var(--bt-accent-ink,#fff);border:0;border-radius:50%
+}
+[data-dri=chat] #send #submit:disabled{opacity:.42}
 [data-dri=chat] #send #submit .dri-glyph{filter:var(--dri-action-filter);opacity:1}
+[data-dri=chat] .dri-draft-tag:not([hidden]){
+  order:2;display:flex;align-items:center;gap:4px;padding:5px 8px;border:0;border-radius:16px;
+  font:inherit;font-size:12px;background:var(--dri-tint);color:var(--dri-text);cursor:pointer
+}
+[data-dri=chat] .dri-draft-tag svg{width:12px;height:12px}
 [data-dri=chat] #transcript .bt-bubble a{color:var(--dri-text)}
 [data-dri=chat] #transcript .bt-token span{color:color-mix(in srgb,currentColor 54%,var(--bt-ink))}
-[data-dri=chat] #send #dri-aside{border-radius:8px}
 .dri-action{
   display:inline-flex;align-items:center;justify-content:center;gap:5px;flex-shrink:0;
   background:none;border:0;padding:6px 8px;border-radius:8px;color:var(--bt-ink-2);
@@ -275,10 +289,14 @@
 }
 [data-dri=chat] .empty-state h1{font-size:18px;font-weight:550;margin:4px 0;overflow-wrap:anywhere;max-width:100%}
 [data-dri=chat] .empty-state p{color:var(--bt-ink-2);font-size:13px;margin:0}
-.dri-starters{display:flex;align-items:center;gap:2px;flex-shrink:0}
-.dri-starters .dri-action{color:var(--bt-ink);font-weight:450}
-.dri-starters .dri-action svg{color:var(--bt-accent)}
-.dri-starters .dri-action:hover{background:var(--dri-tint);color:var(--dri-text)}
+[data-dri=chat] #plus-menu{padding:6px;border-radius:16px;min-width:184px;overflow:auto}
+[data-dri=chat] #plus-menu button:not([hidden]){
+  display:flex;align-items:center;justify-content:flex-start;gap:10px;min-height:36px;border-radius:10px;
+  padding:7px 10px;color:var(--bt-ink);font:inherit;font-size:14px;cursor:pointer
+}
+[data-dri=chat] #plus-menu button[hidden]{display:none}
+[data-dri=chat] #plus-menu button:is(:hover,:focus-visible,[aria-pressed=true]){background:var(--bt-hover)}
+[data-dri=chat] #plus-menu .dri-starters{padding-block:3px;margin-block:3px;border-block:1px solid var(--bt-line)}
 [data-dri=chat] .dri-dialog{border-radius:16px;border:1px solid var(--bt-line);box-shadow:0 14px 52px #0002}
 [data-dri=chat] .dri-dialog::backdrop{background:color-mix(in srgb,var(--bt-ink) 18%,transparent)}
 [data-dri=chat] .dri-dialog footer{flex-wrap:wrap;gap:6px;margin:0}
@@ -439,13 +457,5 @@
 [data-dri=chat][data-small] #send .dri-material button span{display:inline}
 [data-dri=chat] .feature-card .dri-remaining{color:var(--bt-accent);font-weight:550}
 
-[data-dri=chat] #send #dri-approval{color:var(--bt-ink);padding:5px 7px;border-radius:8px}
-[data-dri=chat] #send #dri-approval[hidden]{display:none}
-[data-dri=chat] #send #dri-approval:not([data-mode=ask]){background:var(--dri-tint);color:var(--dri-text);font-weight:550}
-[data-dri=chat] #send #dri-chat-only{border:1px solid var(--bt-line-2);border-radius:8px;flex-shrink:0;padding:5px 8px}
-[data-dri=chat] #send #dri-chat-only[hidden]{display:none}
-[data-dri=chat] #send #dri-chat-only[aria-pressed=true]{color:var(--dri-text);background:var(--dri-tint);border-color:var(--bt-accent)}
-[data-dri=chat] #send #dri-chat-only[aria-pressed=true]::before{content:"✓"}
 [data-dri=chat] #transcript .dri-chat-stamp{display:block;color:inherit;opacity:.72;font-size:11px;margin-bottom:3px}
 [data-dri=chat][data-small] #send .dri-material>span{flex-basis:100%}
-[data-dri=chat][data-small] #send #dri-chat-only{padding-inline:5px}

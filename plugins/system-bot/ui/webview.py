@@ -21,7 +21,7 @@ from drifox_zero.sdk import DEFAULT_DARK_THEME, DEFAULT_LIGHT_THEME
 from drifox_zero.sdk import theme_manager
 
 from . import controller
-from .approval import Approval, ApprovalModes
+from .approval import Approval
 from .presets import MATERIAL_PROMPTS, REVIEW_PROMPT
 from .storage_scan import StorageScan
 
@@ -142,8 +142,6 @@ class Bridge(QObject):
                 result = True
             elif channel in ("team.state", "team.bootstrap"):
                 return self.pane.c.api.web_state(channel)
-            elif channel == "drifox.approval":
-                result = self.pane.toggle_modes(payload.get("id"))
             elif channel == "drifox.storage":
                 result = self.storage(payload)
             elif channel == "drifox.attach":
@@ -170,7 +168,6 @@ class Pane(QWidget):
         self.compact = False
         self.view = None
         self.approval = None
-        self.modes = None
         self._loading_hint = None
         self._presentation_ready = False
         self._loading_timer = QTimer(self)
@@ -318,7 +315,6 @@ class Pane(QWidget):
         hint.deleteLater()
 
     def hideEvent(self, a0):
-        self.close_modes()
         if not self.side:
             self.c.reading = False
         self.emit_web("visible", False)
@@ -395,52 +391,35 @@ class Pane(QWidget):
                 self.view.setFocus()
             self.emit_web("action", payload)
 
-    def close_modes(self):
-        if self.modes:
-            self.modes.hide()
-            self.layout_box.removeWidget(self.modes)
-            self.modes.deleteLater()
-            self.modes = None
-            if self.approval:
-                self.approval.show()
-
-    def toggle_modes(self, key):
-        if self.side or not self.isVisible() or self.c.current["id"] != key or self.c.closed or self.c.fault:
-            return False
-        if self.modes:
-            self.close_modes()
-        elif self.c.approval_mode() != "off":
-            self.modes = ApprovalModes(self)
-            if self.approval:
-                self.approval.hide()
-            self.layout_box.addWidget(self.modes)
-            self.modes.show()
-        return True
-
     def sync_approval(self):
         if self.side or self.view is None:
             return
         key = self.c.current["id"]
-        if self.modes and (
-            self.modes.target is not self.c.current
-            or self.modes.turn is not self.c.active.get(key)
-            or self.c.approval_mode() == "off"
-        ):
-            self.close_modes()
         pending = [r for r in self.c.pending.get(key, ()) if "card" not in r]
         if self.approval:
             if pending and self.approval.request is pending[0]:
                 self.approval.update_count(len(pending))
                 return
             self.approval.hide()
-            self.layout_box.removeWidget(self.approval)
             self.approval.deleteLater()
             self.approval = None
         if pending:
             self.approval = Approval(self, key, pending[0], len(pending))
-            self.layout_box.addWidget(self.approval)
-            # 已显示的父窗口动态加子控件时，布局可能推迟到下一次事件循环才显示。
-            self.approval.setVisible(self.modes is None)
+            self.position_approval()
+            self.approval.show()
+            self.approval.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.position_approval()
+
+    def position_approval(self):
+        if self.approval:
+            width = min(620, self.width())
+            height = self.approval.heightForWidth(width)
+            if height < 0:
+                height = self.approval.sizeHint().height()
+            self.approval.setGeometry((self.width() - width) // 2, max(0, self.height() - height), width, height)
 
 
 class Chat(Pane):

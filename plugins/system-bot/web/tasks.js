@@ -116,12 +116,10 @@ function installBotTasks({app, byId, icon, invoke, getSelection, chatSearch, not
       await update(result);
     } catch (err) { close(); notice(err.message); }
   }
-  const schedule = () => byId("schedule").click();
   const scan = button("空间分析",storage,"FolderIcon");
   scan.id = "dri-storage";
   scan.title = "选择文件夹，找出大文件 · 本地只读";
-  const clock = button("定时任务",schedule,"ClockIcon");
-  clock.id = "dri-schedule";
+  const clock = byId("schedule");
   const actions = node("div",null,"dri-starters");
   const attach = button("整理附件",()=>byId("attach").onclick(null,"请整理附件，列出关键结论、待办和未决问题，并注明依据。"),"FileIcon");
   const input = byId("content");
@@ -171,8 +169,9 @@ function installBotTasks({app, byId, icon, invoke, getSelection, chatSearch, not
   runTeam.id = "dri-run-team";
   runTeam.title = "插入 /team 分工指令，检查草稿后发送";
   attach.title = "选择资料，提炼结论和待办";
+  for (const item of [scan, attach, group, runTeam]) item.setAttribute("role", "menuitem");
   actions.append(scan,attach,clock);
-  byId("dri-aside").before(actions);
+  byId("dri-chat-only").before(actions);
   const find = button("查找消息",()=>chatSearch.find(),"SearchIcon");
   find.id = "dri-find";
   app.querySelector(".pi-header-actions").prepend(find);

@@ -581,6 +581,13 @@ def test_long_chat_scroll_and_stream(bot, qtbot, monkeypatch):
 
     assert js("return list.scrollHeight") > 1200
     qtbot.waitUntil(bottom)
+    js("""const t=root.getElementById('content');t.value='多行草稿\\n'.repeat(4);
+        t.dispatchEvent(new Event('input',{bubbles:true}));return true""")
+    qtbot.waitUntil(lambda: bool(js("""const box=root.getElementById('send').getBoundingClientRect();
+        return box.height>105 && rows[23].getBoundingClientRect().bottom<=box.top""")))
+    qtbot.waitUntil(bottom)
+    js("""const t=root.getElementById('content');t.value='';
+        t.dispatchEvent(new Event('input',{bubbles:true}));return true""")
     js("window.firstRow=rows[0];return true")
     assert c.start(a, "长回复")
     chunks.put(StreamEvent("reasoning_delta", text="查找"))
@@ -1620,11 +1627,20 @@ def test_web_storage_and_starters(bot, qtbot, tmp_path, monkeypatch):
     def js(code):
         return evaluate(qtbot, chat, "const input=root.getElementById('content');" + code)
 
+    assert js("""const box=root.getElementById('send').getBoundingClientRect();
+        const plus=root.getElementById('plus'), menu=root.getElementById('plus-menu');
+        return box.height<=54 && menu.hidden && menu.contains(root.getElementById('dri-aside')) &&
+          root.getElementById('submit').getBoundingClientRect().left>input.getBoundingClientRect().right &&
+          plus.getBoundingClientRect().right<input.getBoundingClientRect().left""")
+    js("root.getElementById('plus').click();return true")
+    qtbot.waitUntil(lambda: bool(js("""const m=root.getElementById('plus-menu').getBoundingClientRect();
+        return m.height>160 && m.top>=0 && m.bottom<root.getElementById('send').getBoundingClientRect().top""")))
     assert js("return root.querySelectorAll('.dri-starters button').length") == 3
     js("input.value='已有内容';root.querySelector('.dri-starters button').click();return true")
     qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-file')")))
     assert js("return root.querySelector('.dri-file').textContent.includes('meeting.txt')")
     assert js("return input.value") == "已有内容"
+    qtbot.waitUntil(lambda: js("return root.getElementById('plus-menu').hidden"))
     assert chat.bridge.scan is not None
     js("root.querySelector('.dri-storage footer button:last-child').click();return true")
     qtbot.waitUntil(lambda: chat.bridge.scan is None)
@@ -1662,7 +1678,7 @@ def test_file_wait_without_worker_opens_bot_creator(bot, qtbot):
     def js(code):
         return evaluate(qtbot, chat, code)
 
-    js("root.getElementById('dri-schedule').click();return true")
+    js("root.getElementById('schedule').click();return true")
     qtbot.waitUntil(lambda: bool(js("return root.textContent.includes('新建执行 Bot')")))
     assert not js("""return !!root.querySelector('[aria-label="执行条件任务的 Bot"]')""")
     js("""Array.from(root.querySelectorAll('button')).find(b => b.textContent === '新建执行 Bot').click();
@@ -1687,7 +1703,7 @@ def test_file_wait_uses_selected_bot_and_shows_its_workspace(bot, qtbot, tmp_pat
     def js(code):
         return evaluate(qtbot, chat, "const target=root.querySelector('[aria-label^=执行条件任务]');" + code)
 
-    js("root.getElementById('dri-schedule').click();return true")
+    js("root.getElementById('schedule').click();return true")
     qtbot.waitUntil(lambda: bool(js("return !!target")))
     assert js("target.closest('details').open=true;return target.value") == worker["id"]
     assert "固定目录" in js("return target.form.textContent")
@@ -1715,7 +1731,7 @@ def test_new_schedule_title_preview_and_override(bot, qtbot, custom):
     def js(code):
         return evaluate(qtbot, chat, "const form=root.querySelector('.dri-schedule-editor form');" + code)
 
-    js("root.getElementById('dri-schedule').click();return true")
+    js("root.getElementById('schedule').click();return true")
     qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-schedule-header button')")))
     js("root.querySelector('.dri-schedule-header button').click();return true")
     qtbot.waitUntil(lambda: bool(js("return !!form")))
@@ -1753,7 +1769,7 @@ def test_schedule_from_group_draft(bot, qtbot):
     js("root.querySelector('.dri-starters button').click();return true")
     assert js("return input.value.startsWith('@all ')")
     js("""input.value="整理周报";input.dispatchEvent(new Event('input',{bubbles:true}));
-        root.getElementById('dri-schedule').click();return true""")
+        root.getElementById('schedule').click();return true""")
     qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-schedule-editor form')")))
     assert js("return root.querySelector('.dri-schedule-editor textarea').value") == "整理周报"
     assert js("return root.querySelector('[aria-label=定时任务接收者]').value") == "room:" + room["id"]
@@ -1778,7 +1794,7 @@ def test_schedule_from_group_draft(bot, qtbot):
     qtbot.waitUntil(lambda: bool(js("return !root.querySelector('.pi-settings[open]')")))
     assert js("return input.value") == "整理周报"
     assert not c.data["schedules"]
-    js("root.getElementById('dri-schedule').click();return true")
+    js("root.getElementById('schedule').click();return true")
     qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-schedule-editor form')")))
     js("""const form=root.querySelector('.dri-schedule-editor form');
         const kind=form.querySelectorAll('select')[1];kind.value='every';kind.dispatchEvent(new Event('change'));
@@ -2048,7 +2064,7 @@ def test_composer_drag_selection(bot, qtbot):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
-def test_bot_native_one_turn_approval(bot, qtbot, monkeypatch, tmp_path):
+def test_bot_interactive_routine_tools_and_exceptions(bot, qtbot, monkeypatch, tmp_path):
     from plugins.extension_host.managers.plugin_manager import PluginInfo, PluginManager
 
     # 单插件测试不走桌面清单扫描。加载真实文件工具声明，让编辑事务使用宿主版本库。
@@ -2093,12 +2109,7 @@ def test_bot_native_one_turn_approval(bot, qtbot, monkeypatch, tmp_path):
         yield StreamEvent("tool_call_done", tool_call_id=str(len(outputs)), name=name, arguments=json.dumps(args))
 
     monkeypatch.setattr(bot.model, "stream", stream)
-    assert js("return mode.dataset.mode") == "ask"
-    js("mode.click();return true")
-    qtbot.waitUntil(lambda: chat.modes is not None)
-    assert c.approval_mode() == "ask"
-    chat.modes.buttons["auto"].click()
-    qtbot.waitUntil(lambda: js("return mode.dataset.mode") == "auto")
+    assert js("return !mode")
     js("""const input=root.getElementById('content');input.value='测试';
           input.dispatchEvent(new Event('input'));root.getElementById('submit').click();return true""")
     qtbot.waitUntil(lambda: chat.approval is not None)
@@ -2106,23 +2117,15 @@ def test_bot_native_one_turn_approval(bot, qtbot, monkeypatch, tmp_path):
     for text in ("覆盖", "outside.txt", "rm new.txt"):
         qtbot.waitUntil(lambda: chat.approval is not None)
         assert text in chat.approval.detail.toPlainText()
-        assert chat.approval.auto.isHidden()
-        if text == "rm new.txt":
-            js("mode.click();return true")
-            qtbot.waitUntil(lambda: chat.modes is not None)
-            chat.modes.buttons["ask"].click()
-            assert c.approval_mode() == "ask"
         chat.approval.deny.click()
-    qtbot.waitUntil(lambda: chat.approval is not None)
-    assert chat.approval.request["name"] == "list"
-    chat.approval.once.click()
     qtbot.waitUntil(lambda: not c.active)
+    assert len(outputs) == len(calls)
     assert outside.read_bytes() == b"untouched" and (work / "new.txt").read_text().strip() == "one"
     assert "approvalMode" not in c.store.path.read_text()
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
-def test_bot_auto_group_pending_and_reset(bot, qtbot, monkeypatch, tmp_path):
+def test_bot_interactive_group_routine_tools(bot, qtbot, monkeypatch, tmp_path):
     c = bot.controller()
     room = review_room(bot)
     room["workDir"] = str(tmp_path)
@@ -2146,19 +2149,13 @@ def test_bot_auto_group_pending_and_reset(bot, qtbot, monkeypatch, tmp_path):
         yield StreamEvent("tool_call_done", tool_call_id=str(i), name=name, arguments=json.dumps(args))
 
     monkeypatch.setattr(bot.model, "stream", stream)
-    assert c.start(room, "@all 检查")
-    qtbot.waitUntil(lambda: len(c.pending["g"]) == 4)
-    turn = c.active["g"]
-    assert chat.approval.auto.isVisible() and "全员" in chat.approval.auto.text()
-    chat.approval.auto.click()
-    assert not c.pending["g"] and c.approval_mode() == "auto"
+    c.api.invoke("team.group.send", dict(roomId="g", content="@all 检查"))
     qtbot.waitUntil(lambda: not c.active)
     assert len(outputs) == 4 and all("team-ok" in text for text in outputs)
-    assert c.approval_mode() == "ask"
+    # 非前台发送的调用不继承自动执行。
     assert c.start(room, "@文档 再查")
     qtbot.waitUntil(lambda: chat.approval is not None)
-    c.choose_approval(room, turn, "auto")
-    assert c.approval_mode() == "ask" and chat.approval.request["name"] == "list"
+    assert chat.approval.request["name"] == "list"
     chat.approval.stop()
 
 

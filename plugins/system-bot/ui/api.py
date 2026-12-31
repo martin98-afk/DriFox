@@ -85,7 +85,6 @@ class Api(Services):
     def _project(self, view, *, borrowed):
         state = view["state"]
         state["selection"] = selection(self.c.current)
-        state["approvalMode"] = self.c.approval_mode()
         for job in state["jobs"]:
             job["persisted"] = True
             job.setdefault("task", "")

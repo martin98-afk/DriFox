@@ -330,12 +330,15 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
   const aside = document.createElement("button");
   aside.type = "button";
   aside.id = "dri-aside";
+  aside.setAttribute("role", "menuitem");
+  const asideLabel = document.createElement("span");
+  aside.append(icon("ReplyIcon"), asideLabel);
   aside.title = "临时侧问，不写入主对话上下文";
   aside.setAttribute("aria-label",aside.title);
   function asideMode() {
     const active = /^\/(?:btw|side)(?:\s|$)/i.test(byId("content").value);
-    aside.textContent = active ? "退出侧问" : "侧问";
-    const clock = byId("dri-schedule");
+    asideLabel.textContent = active ? "退出侧问" : "侧问";
+    const clock = byId("schedule");
     if (clock) {
       const scheduleDraft = !active && byId("content").value.trim() && byId("attachments-draft").hidden;
       clock.title = scheduleDraft ? "把这段草稿设为定时任务" : "查看和新建定时任务";
@@ -351,7 +354,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
     input.focus();
     input.setSelectionRange(input.value.length,input.value.length);
   };
-  byId("submit").before(aside);
+  byId("plus-menu").append(aside);
   installComposerSelection(byId("content"));
   installBotTasks({app, byId, icon, invoke, getSelection, chatSearch, notice});
   window.driFillMaterial = (roomId, template) => {
@@ -407,7 +410,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
       directory.title = workspace;
       directory.className = "dri-directory";
       const scope = document.createElement("p");
-      scope.textContent = "在输入框旁点「工具授权」可为本次任务的所有成员选择自动只读或本轮自动。这里只选择该成员可用的工具。";
+      scope.textContent = "这里只选择该成员能使用的工具。手动发送消息后，常规操作直接执行，删除等操作会单独确认。";
       dlg.querySelector("header").append(scope);
       const options = dlg.querySelector(".dri-options");
       function category(title) {

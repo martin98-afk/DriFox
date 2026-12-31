@@ -51,7 +51,7 @@
   ${card("个人资料", row2("名称", input2("room-name", "群聊名称", 'maxlength="200" placeholder="使用成员名称"'), "留空时使用群成员的名字。") + row2("公告", area("room-notice", "群公告", 'maxlength="16000" placeholder="所有成员发言前都会阅读的共同指令…"'), "每位成员在群里发言前都会阅读。", true))}
   ${card("谁来回复", '<div class="bt-set-row bt-bs-row bt-bs-stack"><div class="pi-segment" role="group" aria-label="普通消息回复方式"><button type="button" data-reply="admin">管理员主导</button><button type="button" data-reply="everyone">所有执行成员</button></div><span id="room-reply-hint" class="bt-set-hint"></span><select id="room-reply" hidden><option value="admin">管理员主导</option><option value="everyone">所有执行成员</option></select></div>')}
   ${card("工作文件夹", folder("room", "群聊工作目录"))}
-  ${card("工具与权限", link2("room-tools", "成员工具", "每位成员使用自己的工具设置，本机操作、联网和 MCP 调用均需确认。"))}
+  ${card("工具与权限", link2("room-tools", "成员工具", "每位成员使用自己的工具设置。常规操作直接执行，敏感操作单独确认。"))}
   ${card("执行方式", row2("运行方式", '<select id="room-execution" class="bt-bs-input" aria-label="执行方式"><option value="parallel">并行 · 多 Bot 独立执行</option><option value="serial">串行 · 依次读取前面的结果</option></select>', "并行同时执行；串行等待前一位完成，再读取结果。", true))}
   ${card('成员 · <span id="room-member-count">0</span>', '<div id="room-members"></div><div id="room-add-picker" hidden></div><button type="button" id="room-add-member" class="bt-set-row bt-bs-row bt-gs-add">添加成员</button><div class="bt-set-row bt-gs-note"><span id="room-admin-hint" class="bt-set-hint"></span></div>')}
   ${card("侧栏", toggle("room-pinned", "置顶", "保持在其他会话上方。") + toggle("room-hidden", "从侧栏隐藏", "搜索仍然可以找到这个群聊。"), "room-sidebar-section")}
@@ -998,11 +998,16 @@
       updateComposerAction();
       $("content").focus({preventScroll:true});
     };
-    const permissionButton = el("button", "工具授权", "dri-action");
-    permissionButton.type = "button";
-    permissionButton.id = "dri-approval";
-    permissionButton.onclick = () => call("drifox.approval", { id: current()?.id }).catch(e => notice(e.message));
-    $("submit").before(permissionButton, chatOnlyButton);
+    chatOnlyButton.setAttribute("role", "menuitemcheckbox");
+    chatOnlyButton.prepend(icon("ChatsIcon"));
+    $("plus-menu").append(chatOnlyButton);
+    const chatOnlyTag = el("button", "仅对话", "dri-draft-tag");
+    chatOnlyTag.type = "button";
+    chatOnlyTag.hidden = true;
+    chatOnlyTag.title = "取消仅对话";
+    chatOnlyTag.append(icon("CloseIcon"));
+    chatOnlyTag.onclick = () => chatOnlyButton.click();
+    $("submit").before(chatOnlyTag);
     function updateComposerAction() {
       window.driAsideMode?.();
       const item = current(), group = selected2?.kind === "room", working = conversationWorking(item), stopping = Boolean(working && (group ? item.stoppingWork || stoppingGroups.has(item.id) : stoppingBots.has(item.id))), submit = $("submit"), action = working ? "stop" : "send";
@@ -1016,13 +1021,8 @@
       const missingMaterial = window.driCheckMaterial?.();
       const materialReview = group && $("content").value.trimStart().startsWith(window.driReviewPrompt);
       chatOnlyButton.hidden = working || materialReview || /^\/(?:btw|side)(?:\s|$)/i.test($("content").value);
-      const mode = state?.selection?.id === item?.id ? state?.approvalMode || "ask" : "ask";
-      const permissionLabel = ({ ask: "工具授权", read: "自动只读", auto: "本轮自动" })[mode] || "工具授权";
-      permissionButton.hidden = mode === "off" || (!working && (chatOnly || chatOnlyButton.hidden));
-      permissionButton.dataset.mode = mode;
-      permissionButton.textContent = permissionLabel + " ⌄";
-      permissionButton.title = "工具授权 · " + (mode === "ask" ? "逐次确认" : permissionLabel) + "，点击更改";
-      permissionButton.setAttribute("aria-label", permissionButton.title);
+      chatOnlyTag.hidden = !chatOnly || chatOnlyButton.hidden;
+      chatOnlyButton.setAttribute("aria-checked", String(chatOnly));
       chatOnlyButton.setAttribute("aria-pressed", String(chatOnly));
       chatOnlyButton.setAttribute("aria-label", chatOnly ? "本次仅对话，不调用工具，点击取消" : "本次仅对话，不调用工具");
       submit.disabled = working ? stopping : missingMaterial || !item || attachmentComposer.busy || /^\/(?:btw|side)\s*$/i.test($("content").value) || !$("content").value.trim() && !attachmentsDraft.length;
@@ -1466,7 +1466,7 @@
       $("permission-context").hidden = !requests.length;
       $("permission-context").textContent = requests.map((r) => "正在等待确认：" + r.botName + " · " + r.label + "。允许一次后继续，拒绝则停止这次启动。").join("\n");
       $("edit").hidden = !item;
-      $("content").placeholder = item ? "发送给 " + item.name : "选择一个机器人或群聊";
+      $("content").placeholder = item ? "发送消息" : "选择一个机器人或群聊";
       voice.update(state);
       updateComposerAction();
       if (drawer.isOpen() && !editing) renderDetails();
@@ -2561,7 +2561,7 @@
       permission.type = "button";
       permission.onclick = () => window.driTools(item.id);
       body.append(permission);
-      body.append(el("p", "输入 @成员名 指定回答者，或用 @all 邀请所有成员。在对话底部可为当前成员本轮允许只读操作，也可单独允许或停用终端。终端可改写文件和联网。", "pi-relay-help"));
+      body.append(el("p", "输入 @成员名 指定回答者，或用 @all 邀请所有成员。常规操作直接执行，终端命令可能修改文件或联网。如需纯讨论，在「＋」中选择「仅对话」。", "pi-relay-help"));
       const workspaceEntry = el("button", "打开工作台", "bt-more");
       workspaceEntry.type = "button";
       workspaceEntry.onclick = () => invoke("drifox.action",{button:"workspace"});
@@ -2921,9 +2921,10 @@
       }
     };
     function setPlus(open) {
-      const node = $("plus-menu"), anchor = $("plus"), r = anchor.getBoundingClientRect();
+      const node = $("plus-menu"), anchor = $("plus"), r = $("send").getBoundingClientRect();
       anchor.setAttribute("aria-expanded", String(open));
-      node.style.left = Math.min(r.left, window.innerWidth - 210) + "px";
+      node.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 210)) + "px";
+      node.style.maxHeight = Math.max(80, r.top - 20) + "px";
       node.style.top = "auto";
       node.style.bottom = window.innerHeight - r.top + 8 + "px";
       menuVisible(node, open);
@@ -2964,6 +2965,9 @@
     });
     $("list").addEventListener("click", () => newChat.close());
     $("new").onclick = newChat.show;
+    $("plus-menu").addEventListener("click", event => {
+      if (event.target.closest("button")) setPlus(false);
+    });
     $("plus").onclick = () => setPlus($("plus").getAttribute("aria-expanded") !== "true");
     shadow.addEventListener("click", (event) => {
       if (!event.composedPath().includes($("plus")) && !event.composedPath().includes($("plus-menu"))) {

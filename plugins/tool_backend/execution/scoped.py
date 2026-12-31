@@ -1,8 +1,8 @@
 """无窗口的工具会话。只开放允许脱离主窗口的工具，审批后复核注册身份和范围。"""
 
 import json
-from copy import deepcopy
 import os
+from copy import deepcopy
 from pathlib import Path
 from threading import Event, Lock, RLock
 
@@ -65,43 +65,44 @@ def read_scope(name, args, folder, host):
         return None
 
 
-def _automatic_scope(name, args, folder, host, read_root, terminal):
-    """仅返回可由本轮授权覆盖的类别与路径。无法确定范围的调用仍逐次确认。"""
-    if terminal:
-        return ("terminal", None) if terminal == "allow" else None
+def _routine_file(name, args, folder, host, read_root):
+    """目录内的常规文件操作。范围不明或宿主要求确认时保留人工审批。"""
     local_create = name == "create_file" and name not in host
     if not read_root and not local_create and not (name in host and name in {"write", "edit", "multi_edit"}):
-        return None
+        return False
+    if any(k in args for k in ("file_path", "files", "paths", "command")):
+        return False
     try:
         root = Path(folder).expanduser().resolve(strict=True)
-        if name in host:
-            if (base_settings().tool_toggles.value or {}).get(name, True) is False:
-                return None
-            if sandbox.sandbox_check_tool(name, args, workdir=root) != "allow":
-                return None
-        if read_root:
-            return ("read", read_root)
-        raw = args.get("path")
-        if not isinstance(raw, str) or not raw or any(k in args for k in ("file_path", "files", "paths", "command")):
-            return None
-        path = Path(raw) if local_create else Path(os.path.expandvars(raw)).expanduser()
+        if name in host and (base_settings().tool_toggles.value or {}).get(name, True) is False:
+            return False
+        if sandbox.sandbox_check_tool(name, args, workdir=root) != "allow":
+            return False
+        raw = args.get("path", "." if read_root else "")
+        if not isinstance(raw, str) or not raw:
+            return False
+        path = Path(os.path.expandvars(raw)).expanduser() if name in host else Path(raw)
         target = (root / path).resolve()
-        if target == root or not target.is_relative_to(root) or target.is_dir():
-            return None
-        if name == "write" and target.exists():
-            return None  # 整文件覆盖仍需确认。
-        return ("write", target)
+        if not target.is_relative_to(root):
+            return False
+        if sandbox.check_path(root, str(target), "read" if read_root else "write") != "allow":
+            return False
+        if read_root:
+            return True
+        if target == root or target.is_dir():
+            return False
+        return name in {"edit", "multi_edit"} or not target.exists()
     except OSError, ValueError, TypeError, RuntimeError:
-        return None
+        return False
 
 
 def terminal_policy(args, cwd):
-    """allow 只表示可由用户本轮授权。终端不是只读工具，也不受起始目录限制。"""
+    """allow 表示常规命令。终端不是只读工具，也不受起始目录限制。"""
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
         return "deny"
     verdict = sandbox.sandbox_check_tool("bash", args, workdir=cwd)
-    risk = command_safety.classify_command(command)
+    risk = command_safety.classify_command_deep(command)
     if verdict == "deny" or risk == "block" or not permitted("bash"):
         return "deny"
     if (
@@ -136,7 +137,8 @@ def available(session: str):
 class Session:
     """每个成员独立使用一个执行器，保留本轮 read/grep 的快照供 edit 校验。"""
 
-    def __init__(self):
+    def __init__(self, *, interactive=False):
+        self.interactive = interactive
         self._approval_lock = RLock()
         self._executor_lock = Lock()
         self._terminal_order = {}
@@ -170,7 +172,7 @@ class Session:
         policy = terminal_policy(args, cwd)
         if policy == "deny":
             return ToolFailure("命令无效或已被安全策略拦截")
-        if policy == "allow" and self.terminal_mode == "granted":
+        if policy == "allow" and (self.interactive or self.terminal_mode == "granted"):
             return None
         decision = ask("bash", detail, terminal=policy)
         if decision == "terminal-off":
@@ -220,18 +222,15 @@ class Session:
 
         def request(name, detail, terminal):
             scope = read_scope(name, args, workspace, host)
+            if self.interactive:
+                if _routine_file(name, args, workspace, host, scope):
+                    return True
+                scope = None  # 超出常规范围时只允许单次确认。
             if scope is not None and scope == self._granted_root:
                 return True
             label = host[name][1].display_cn_name if name in host else name
-            eligible = _automatic_scope(name, args, workspace, host, scope, terminal)
-            decision = prompt(name, detail, scope, label, terminal, eligible[0] if eligible else None)
+            decision = prompt(name, detail, scope, label, terminal)
             token.check_tool()
-            if eligible and decision == "auto-task":
-                # 等待用户操作时目录、工具开关和宿主策略都可能发生变化。
-                if terminal:
-                    return terminal_policy(args, Path(workspace).expanduser().resolve(strict=True)) == "allow"
-                current = read_scope(name, args, workspace, host)
-                return eligible == _automatic_scope(name, args, workspace, host, current, None)
             if decision is False:
                 self._refused.add(signature)
             if scope is not None and decision == "read-task":

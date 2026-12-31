@@ -58,7 +58,6 @@ class Controller(QObject):
         self.sides = {}
         self.reviews = {}
         self.pending = {}
-        self.next_approval = None
         self.tool_previews = {}
         self.reading = False
         self.fault = ""
@@ -98,8 +97,6 @@ class Controller(QObject):
         self.changed.emit()
 
     def select(self, target):
-        if target is not self.current:
-            self.next_approval = None
         self.current = target
         self.data["selected"] = target["id"]
         self.mark_read(target)
@@ -264,11 +261,8 @@ class Controller(QObject):
         turn = Turn(self.store.home, deepcopy(snapshot), history, participants, configs, job, aside)
         if recovery:
             turn.resume = deepcopy(recovery.get("plan"))
-        # 原生选择只交给当前对话的下一次手动发送，不写入任务、重试记录或同步数据。
-        if self.next_approval and self.next_approval[0] is target:
-            if manual and not task and not recovery and not job.get("noTools"):
-                turn.approval_mode = self.next_approval[1]
-            self.next_approval = None
+        # 只用于前台新发的对话。定时、恢复、重试均不继承。
+        turn.interactive = bool(manual and not task and not recovery and not job.get("noTools"))
         self.active[key] = turn
         self.pending[key] = []
         return self.launch(turn)
@@ -322,42 +316,6 @@ class Controller(QObject):
             if not reviewing:
                 self.aside_progress.emit(card)
 
-    def approval_mode(self):
-        turn = self.active.get(self.current["id"])
-        if turn:
-            return "off" if turn.job.get("noTools") else getattr(turn, "approval_mode", "ask")
-        if self.next_approval and self.next_approval[0] is self.current:
-            return self.next_approval[1]
-        return "ask"
-
-    @staticmethod
-    def _auto_answer(mode, request):
-        kind = request.get("automatic")
-        if kind not in ("read", "write", "terminal") or "card" in request:
-            return False
-        if mode != "auto" and not (mode == "read" and kind == "read"):
-            return False
-        request["answer"] = "auto-task"
-        request["done"].set()
-        return True
-
-    def choose_approval(self, target, turn, mode):
-        """仅由原生按钮调用。旧弹层不得给另一条消息、另一个会话或已停止的任务授权。"""
-        key = target["id"]
-        if self.closed or self.fault or self.current is not target or self.active.get(key) is not turn:
-            return
-        if mode not in ("ask", "read", "auto"):
-            return
-        if turn is None:
-            self.next_approval = None if mode == "ask" else (target, mode)
-        else:
-            if turn.token.stopped.is_set() or turn.token.tools_off.is_set():
-                return
-            turn.approval_mode = mode
-            pending = self.pending[key]
-            pending[:] = [r for r in pending if not self._auto_answer(mode, r)]
-        self.changed.emit()
-
     def add_request(self, key, request):
         name = request["name"]
         if name in ("ask_user", "ask_form"):
@@ -406,7 +364,7 @@ class Controller(QObject):
                         # 切换时可能还有其他成员的请求已入队、尚未显示。
                         args[0]["answer"] = False
                         args[0]["done"].set()
-                    elif not self._auto_answer(getattr(turn, "approval_mode", "ask"), args[0]):
+                    else:
                         self.add_request(key, args[0])
                         new_requests = True
                 else:
