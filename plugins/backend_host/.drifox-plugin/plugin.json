@@ -14,6 +14,8 @@
     "interaction.entry.register",
     "service.extension_host:host_service",
     "service.foundation:dispatch",
+    "service.foundation:preference_owner",
+    "service.foundation:bind_preferences",
     "service.frontend-gateway:serve"
   ],
   "system_services": {

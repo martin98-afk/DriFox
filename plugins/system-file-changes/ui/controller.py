@@ -23,8 +23,8 @@ class _CallHistory:
         self._order = self._last = None
         self._size = 0
 
-    def remember_diff(self, key, result):
-        if not key or not result:
+    def remember_diff(self, key, name, result):
+        if not key or name not in ("write", "edit", "multi_edit") or not result:
             return
         if isinstance(result, dict):
             success, diff = result.get("success", True), result.get("diff")
@@ -99,9 +99,9 @@ class ChangesController(QObject):
         if messages:
             for msg in messages:
                 if isinstance(msg, dict) and msg.get("role") == "tool":
-                    calls.remember_diff(msg.get("tool_call_id"), msg)
+                    calls.remember_diff(msg.get("tool_call_id"), msg.get("name"), msg)
         elif "tool_call_id" in event:
-            calls.remember_diff(event["tool_call_id"], event.get("result"))
+            calls.remember_diff(event["tool_call_id"], event.get("tool_name"), event.get("result"))
         calls.merge_order(order)
         for key in ids:
             calls.ids[key] = None
@@ -171,7 +171,9 @@ class ChangesController(QObject):
         host, card = host_ref(), card_ref()
         if rows is not None and card is not None and not sip.isdeleted(card) and self._current(host, sid):
             if rows:
-                panel = card.ensure_inline_panel("file-changes", collapsed=history or getattr(card, "_studio_flow", False))
+                panel = card.ensure_inline_panel(
+                    "file-changes", collapsed=history or getattr(card, "_studio_flow", False)
+                )
                 if panel is not None:
                     self.cards.add(card)
                     panel.set_changes(rows, host, sid)

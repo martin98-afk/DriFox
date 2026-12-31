@@ -373,6 +373,7 @@ class ChatBackend:
 
         # 窗口标识（用于 per-window 隔离，如 hook 预设）
         self._window_id: str = window_id
+        self._get_chat_cards: Callable[[], list[str]] | None = None
         # 线程安全队列：用于 tool_resources 中触发的 hook 输出传递
         # _hook_message_queue: PostToolUse（异步触发，在 loop 顶部消费）
         # _pre_tool_message_queue: PreToolUse（同步触发，在 tool 执行后立即消费）
@@ -393,6 +394,7 @@ class ChatBackend:
         self._service_session = None
         # 统一会话服务（P2b）：绑定后的服务句柄 + 每会话 runner（session_id → SessionRunner）
         self._service = None
+        self._runner_lock = threading.RLock()
         self._session_runners: Dict[str, Any] = {}
         # 会话归属必须由 backend 实例记录。HistoryManager 是全局共享的，
         # 不能用「历史里存在」推断会话属于当前窗口。
@@ -936,6 +938,8 @@ class ChatBackend:
         get_model_config: Callable[[], Dict[str, Any]],
         workdir: str = None,
         get_session_model_config: Optional[Callable[[str], Dict[str, Any]]] = None,
+        *,
+        get_chat_cards: Callable[[], list[str]] | None = None,
     ):
         """
         后端初始化 - 自己创建所有组件（不依赖 Qt）
@@ -950,7 +954,8 @@ class ChatBackend:
 
         Args:
             get_model_config: 获取模型配置的回调
-            agent_manager: 已有的 AgentManager（可选）
+            get_session_model_config: 按会话获取模型配置
+            get_chat_cards: 可选的后端卡片文本来源，不依赖窗口对象
             workdir: 工作目录
         """
         import time as _time
@@ -960,6 +965,7 @@ class ChatBackend:
 
         self._get_model_config = get_model_config
         self._get_session_model_config = get_session_model_config
+        self._get_chat_cards = get_chat_cards
         self._initial_workdir = workdir
 
         # 1. 创建 SessionManager（延迟导入，减少 import 级联）
@@ -1314,7 +1320,7 @@ class ChatBackend:
                 get_model_config=self._session_model_config_getter(self._ui_session_id or ""),
                 tool_resources=self._tool_resources,
                 agent_manager=self._agent_manager,
-                get_chat_cards=getattr(self, "_build_chat_cards_context", None),
+                get_chat_cards=self._build_chat_cards_context,
                 backend=self,
                 hook_policy_id=hook_policy_id,
             )
@@ -1900,7 +1906,7 @@ class ChatBackend:
             get_model_config=self._session_model_config_getter(sid),
             tool_resources=self._tool_resources,
             agent_manager=self._agent_manager,
-            get_chat_cards=getattr(self, "_build_chat_cards_context", None),
+            get_chat_cards=self._build_chat_cards_context,
             backend=self,
             hook_policy_id=self._resolve_hook_policy_id(sid),
         )
@@ -3975,6 +3981,21 @@ class ChatBackend:
         return (0, 0)
 
     # ========== 上下文构建方法 ==========
+
+    def invalidate_session_prompts(self, session_id: str = "") -> int:
+        """清理当前和后台会话。已移出列表的 runner 仍可能持有独立会话对象。"""
+        sessions = self._session_manager.get_all_sessions() if self._session_manager is not None else []
+        with self._runner_lock:
+            sessions.extend(getattr(runner, "session", None) for runner in self._session_runners.values())
+        seen = set()
+        for session in sessions:
+            if session is None or id(session) in seen or (session_id and session.session_id != session_id):
+                continue
+            seen.add(id(session))
+            session.system_prompt = ""
+            if hasattr(session, "_system_prompt_agent"):
+                session._system_prompt_agent = ""
+        return len(seen)
 
     def _build_chat_cards_context(self) -> str:
         """构建卡片上下文"""

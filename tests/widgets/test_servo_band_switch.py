@@ -61,6 +61,33 @@ def test_short_page_coverage_needs_exact_frame(field, value):
     assert not view._covers_static_view()
 
 
+def test_stream_surface_survives_tool_clock_switch_and_respects_exact_geometry(qapp):
+    from PyQt5.QtWidgets import QWidget
+
+    window = QWidget()
+    window.resize(900, 720)
+    view = _viewer_stub(
+        _full_card_height=True, _stream_surface=True, _streaming=True, _is_history=False, _band_pending=None,
+        width=lambda: 800, height=lambda: 257, window=lambda: window, devicePixelRatioF=lambda: 2,
+    )
+    view._stream_rows = True
+    rows = view._surface_height()
+    assert 257 < rows and (rows - 257) * 2 * 1600 * 4 <= 1024 * 1024
+    del view._stream_rows
+    for height in range(257, rows + 1):
+        view.height = lambda h=height: h
+        assert view._surface_height() == rows
+    view.height = lambda: 259
+    for key, value in (
+        ("_has_charts", True), ("_exporting_image", True), ("_band_pending", 1), ("_paint_y", 8),
+        ("_confirmed_toggle_height", 259), ("_streaming", False), ("_is_history", True),
+    ):
+        old = view.__dict__.get(key)
+        setattr(view, key, value)
+        assert view._surface_height() == 259
+        setattr(view, key, old)
+
+
 def test_long_shared_card_reuses_band_during_window_resize(qapp):
     from PyQt5.QtWidgets import QWidget
 

@@ -6,7 +6,6 @@ from pathlib import Path
 from loguru import logger
 
 from ..dependencies import file_operation_recorder as versions
-from ..toolkit.registry import ToolRegistry
 from .workspace import executor_for
 
 
@@ -113,10 +112,10 @@ def _read_snapshots(ops):
 def compute_file_changes(operations: list) -> list:
     """按文件比较首个前置快照与末个后置快照，保留更改栏所需的操作范围。"""
 
-    write_tools = ToolRegistry.get_instance().tools_in_group("文件写入")
+    # 写入组在创建版本时已校验。桌面进程未必加载了执行工具，历史插件也可能已卸载。
     by_path = {}
     for op in operations:
-        if op.get("tool_name") in write_tools and op.get("file_path") and op.get("backup_path"):
+        if op.get("file_path") and op.get("backup_path"):
             by_path.setdefault(op["file_path"], []).append(op)
 
     rows = []

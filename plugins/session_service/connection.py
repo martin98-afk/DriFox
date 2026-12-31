@@ -1,7 +1,6 @@
 """前端使用的会话视图。保持对象身份，仅提交本地修改并跟踪已接受的字段。"""
 
 from copy import deepcopy
-from functools import partial
 from os import getpid
 from types import SimpleNamespace
 from drifox_zero.application import link, notification, submit
@@ -11,8 +10,6 @@ agent_policy = link("service.session_service:agent_policy")
 chat_session = link("service.session_service:chat_session")
 open_client = link("service.session_service:open_client")
 observe_members = link("service.session_service:observe_members")
-set_preference = link("service.session_service:set_preference")
-settings = link("service.foundation:settings")
 event_bus = link("service.foundation:event_bus")
 _workspace = link("service.tool_service:workspace")
 _activity = link("service.session_service:activity")
@@ -72,18 +69,12 @@ class SessionViews:
     def _watch(self):
         self.watches.append(_activity("add_activity_listener")(notification(self._activity_changed)))
         self.active = {row.session_id: row for row in map(_row, _activity("list_active")())}
-        config = settings()
-        names, stop = observe_members(
+        stop = observe_members(
             notification(lambda payload: event_bus().publish("team.membership_changed", **payload)),
             notification(lambda payload: event_bus().publish("session:turn_ended", **payload)),
             origin=getpid(),
         )
         self.watches.append(stop)
-        for key in names:
-            item = getattr(config, key)
-            sub = item.valueChanged.connect(partial(set_preference, key))
-            self.watches.append(partial(item.valueChanged.disconnect, sub))
-            set_preference(key, item.value)
 
     def _action(self, scope, action, payload, immediate=False):
         if not immediate or not actions.submit_immediate(scope, action, payload):
@@ -252,6 +243,9 @@ class SessionViews:
             if sid in self.views[token]:
                 session, base = self.views[token][sid]
                 base.update(deepcopy({k: v for k, v in accepted.items() if getattr(session, k) == v}))
+        if name == "trigger_session_start_hook" and result:
+            self._mirror(token, result)
+            return None
         if name == "trigger_hook" and result:
             return [SimpleNamespace(**entry) for entry in result]
         if name == "get_primary_agents":
@@ -292,7 +286,11 @@ class SessionViews:
                 def refresh(delta):
                     self._refresh(token, delta)
 
-                client = open_client(scope, notification(partial(self._action, scope)), notification(refresh))
+                def receive_action(**kwargs):
+                    if token in self.clients:
+                        self._action(scope, **kwargs)
+
+                client = open_client(scope, notification(receive_action), notification(refresh), origin=getpid())
             except BaseException:
                 if not self.clients:
                     self._unwatch()

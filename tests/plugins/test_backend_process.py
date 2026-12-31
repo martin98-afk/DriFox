@@ -73,7 +73,8 @@ try:
         assert list(desktop.state(key, "session_ids")) == [item.session_id for item in desktop.state(key, "sessions")]
     from importlib import import_module
     from types import SimpleNamespace
-    Changes = import_module("plugins.system-file-changes.ui.snapshots").Changes
+    snapshots = import_module("plugins.system-file-changes.ui.snapshots")
+    Changes = snapshots.Changes
     desktop.command(keys[1], "prepare_tools")
     desktop.command(keys[1], "set_session_context", session.session_id)
     changes = Changes(SimpleNamespace(_window_id="B"))
@@ -81,13 +82,19 @@ try:
     assert changes.available()
     assert changes.directory(session.session_id) == str(Path.home())
     import sqlite3
+    target, backup = Path.home() / "note", Path.home() / "before.bak"
+    backup.write_bytes(b"old\\n")
+    backup.with_suffix(".after.bak").write_bytes(b"new\\nline\\n")
     with sqlite3.connect(Path(os.environ["DRIFOX_DATA_DIR"]) / "sessions.db") as db:
         db.execute(
             "INSERT INTO file_operations(session_id,call_id,tool_name,file_path,backup_path) VALUES (?,?,?,?,?)",
-            (session.session_id, "edited", "edit", "file", "before.bak"),
+            (session.session_id, "edited", "edit", str(target), str(backup)),
         )
     assert changes.for_calls(session.session_id, ["missing"]) == []
-    assert [op["call_id"] for op in changes.for_calls(session.session_id, ["edited"])] == ["edited"]
+    operations = changes.for_calls(session.session_id, ["edited"])
+    assert [op["call_id"] for op in operations] == ["edited"]
+    rows = snapshots.compute_file_changes(operations)
+    assert [(r["path"], r["additions"], r["deletions"]) for r in rows] == [(str(target), 2, 1)]
     assert changes.rollback([]).success_count == 0
     assert not Changes(SimpleNamespace(_window_id="unknown")).available()
     first, second = keys

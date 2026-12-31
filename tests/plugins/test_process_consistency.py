@@ -174,6 +174,84 @@ def test_state_changes_are_visible_to_both_processes(result):
     assert result["worker"] == 2
 
 
+def test_independent_processes_merge_unrelated_changes(tmp_path):
+    """CLI 与桌面没有共同 IPC 时，旧快照也不能覆盖另一进程的修改。"""
+    root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path),
+               DRIFOX_DATA_DIR=str(tmp_path / "data"), QT_QPA_PLATFORM="offscreen",
+               PYTHONPATH=os.pathsep.join(map(str, (root, root / "drifox-zero"))))
+    setup = """
+from pathlib import Path
+from drifox_zero import configure
+configure(Path.cwd(), mode="cli")
+from plugins.foundation.utils import app_state, config
+settings = config.Settings.get_instance()
+"""
+    subprocess.run([sys.executable, "-c", setup + """
+settings.secret_mode.value = config.MODE_NONE
+settings.ui_compact_tool_area.value = True
+settings.tool_off_behavior.value = "deny"
+settings.save()
+"""], check=True, env=env, cwd=root, timeout=15)
+    code = setup + """
+import sys, time
+home = Path.home()
+side = sys.argv[1]
+app_state.set(side, "pending", save=False)
+(home / side).touch()
+end = time.monotonic() + 8
+while not ((home / "a").exists() and (home / "b").exists()):
+    assert time.monotonic() < end
+    time.sleep(0.01)
+if side == "a":
+    settings.ui_compact_tool_area.value = False
+else:
+    settings.tool_off_behavior.value = "ask"
+settings.save()
+for i in range(10):
+    app_state.set(side + str(i), i)
+settings.save()
+"""
+    processes = [subprocess.Popen([sys.executable, "-c", code, name], cwd=root, env=env) for name in ("a", "b")]
+    try:
+        for proc in processes:
+            assert proc.wait(timeout=20) == 0
+    finally:
+        for proc in processes:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    data = json.loads((tmp_path / "data/app.config").read_bytes())
+    assert data["UI"]["CompactToolArea"] is False
+    assert data["Tools"]["OffBehavior"] == "ask"
+    state = json.loads((tmp_path / "data/cache/app_state.json").read_bytes())
+    for name in ("a", "b"):
+        assert state[name] == "pending"
+        assert all(state[name + str(i)] == i for i in range(10))
+
+
+def test_callbacks_use_live_backend_sessions(monkeypatch):
+    from plugins.session_backend.capabilities.ui_core import _session_invalidate
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+
+    monkeypatch.setattr(ChatBackend, "_active_instances", set())
+    backend = ChatBackend()
+    assert backend._build_chat_cards_context() == ""
+    backend._get_chat_cards = lambda: ["one", "two"]
+    assert backend._build_chat_cards_context().endswith("one\ntwo")
+    foreground, background = [
+        SimpleNamespace(session_id=sid, system_prompt="old", _system_prompt_agent="agent") for sid in ("a", "b")
+    ]
+    backend._session_manager = SimpleNamespace(get_all_sessions=lambda: [foreground])
+    backend._session_runners = {s.session_id: SimpleNamespace(session=s) for s in (foreground, background)}
+    invalidate = _session_invalidate(None)
+    assert invalidate("b") == 1
+    assert background.system_prompt == background._system_prompt_agent == ""
+    assert foreground.system_prompt == "old"
+    assert invalidate() == 2
+    assert foreground.system_prompt == foreground._system_prompt_agent == ""
+
+
 if __name__ == "__main__":
     if "--backend-worker" in sys.argv:
         _worker()

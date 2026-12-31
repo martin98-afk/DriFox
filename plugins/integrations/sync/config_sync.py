@@ -2000,10 +2000,7 @@ class ConfigSyncService:
         raw = rec.dump()
         try:
 
-            lock = getattr(base_configuration.Settings, "_save_lock", None)
-            if lock is not None:
-                lock.acquire()
-            try:
+            with base_configuration.Settings.write_transaction(self._config_path):
                 with open(self._config_path, encoding="utf-8") as f:
                     data = json.load(f)
                 system = data.get("System")
@@ -2021,9 +2018,6 @@ class ConfigSyncService:
                 tmp = self._config_path.with_suffix(".config.synctmp")
                 tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
                 os.replace(str(tmp), str(self._config_path))
-            finally:
-                if lock is not None:
-                    lock.release()
         except Exception as e:
             logger.debug(f"[ConfigSync] 同步元数据落盘失败: {e}")
 
@@ -2278,6 +2272,10 @@ class ConfigSyncService:
         ``remote_authority=True``：本机没有合并基准（解绑重绑 / 新机首次绑定）
         时的首次合并，本地条目一律按 t=0 参与比较，云端任何版本都胜出。
         """
+        with base_configuration.Settings.write_transaction(self._config_path):
+            self._merge_locked(remote_bytes, remote_authority)
+
+    def _merge_locked(self, remote_bytes: bytes, remote_authority: bool) -> None:
         from .lww import entry_ts, is_tombstone, merge_config_lww
         from .meta_recorder import SyncMetaRecorder, load_state
 

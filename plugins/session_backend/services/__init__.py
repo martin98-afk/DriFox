@@ -1,9 +1,3 @@
-def _update_setting(*args, **kwargs):
-    from .view import update_setting
-
-    return update_setting(*args, **kwargs)
-
-
 def _observe(*args, **kwargs):
     from .view import observe
 
@@ -63,7 +57,6 @@ def _register(services):
     register(services)
     services.provide("open_client", _open_client)
     services.provide("observe_members", _observe)
-    services.provide("set_preference", _update_setting)
     services.provide("session_command", _command)
     services.provide("session_state", _state)
     services.provide("session_subscribe", _subscribe)

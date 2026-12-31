@@ -10,7 +10,7 @@ from threading import RLock
 
 from ..core.conversation import action_queue
 from ..core.conversation.chat_session import ChatSession
-from ..dependencies import base_settings, dispatch, event_bus, tool_permission_controller
+from ..dependencies import dispatch, event_bus, tool_permission_controller
 from . import clients
 
 _RESULT_FIELDS = (
@@ -163,7 +163,7 @@ class Projection:
             return packet
 
 
-def open_client(scope, action, refresh):
+def open_client(scope, action, refresh, *, origin=None):
     if not scope:
         raise ValueError("会话客户端需要作用域")
     stack = ExitStack()
@@ -300,6 +300,10 @@ def open_client(scope, action, refresh):
         invoke = client.command if edits is not None else client.state
         submitting = name == "send_message_to_engine" and kwargs.pop("_receipt", False)
         result = invoke(name, *args, **kwargs)
+        # 窗口投影只包含前台会话。后台交接必须在同一回执中带回启动钩子写入的消息，
+        # 否则前端会把注入前的空消息列表持久化到历史。
+        if name == "trigger_session_start_hook" and kwargs.get("handoff"):
+            result = args[0] if args else kwargs["session"]
         if submitting:
             state = client.state("session_snapshot", kwargs.get("_target_session_id")) if result else {}
             result = bool(result), bool(state.get("queued") and not state.get("running"))
@@ -310,12 +314,14 @@ def open_client(scope, action, refresh):
     with stack:
         stack.callback(clients.command, token, "detach")
         stack.callback(flush)
-        action_queue.add_enqueue_observer(transfer)
-        stack.callback(action_queue.remove_enqueue_observer, transfer)
-        for name in ("team_spawn", "team_leave"):
-            handler = partial(immediate, name)
-            action_queue.register_immediate_handler(name, handler)
-            stack.callback(action_queue.unregister_immediate_handler, name, handler)
+        # 同进程窗口直接使用同一队列。重复转发会将动作重新送入自身。
+        if origin != getpid():
+            action_queue.add_enqueue_observer(transfer)
+            stack.callback(action_queue.remove_enqueue_observer, transfer)
+            for name in ("team_spawn", "team_leave"):
+                handler = partial(immediate, name)
+                action_queue.register_immediate_handler(name, handler)
+                stack.callback(action_queue.unregister_immediate_handler, name, handler)
         lifetime = stack.pop_all()
     # 客户端仅保留操作和标识，不持有执行器。
     return dict(
@@ -339,23 +345,4 @@ def observe(callback, ended=None, origin=None):
             if listener is not None:
                 bus.subscribe(name, listener)
                 stack.callback(bus.unsubscribe, name, listener)
-    return MODEL_SETTINGS, stack.close
-
-
-MODEL_SETTINGS = (
-    "llm_model_overrides",
-    "llm_saved_providers",
-    "llm_selected_model",
-    "llm_subagent_default_model",
-    "llm_enabled_skills",
-    "llm_primary_agent",
-    "llm_agent_runtime",
-    "llm_visual_preference",
-    "llm_desktop_automation_enabled",
-)
-
-
-def update_setting(name, value):
-    if name not in MODEL_SETTINGS:
-        raise PermissionError("未知模型设置")
-    getattr(base_settings(), name).value = value
+    return stack.close

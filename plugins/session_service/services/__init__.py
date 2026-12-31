@@ -56,12 +56,11 @@ def register_system(services):
         services.provide("message_merge", operation("session.message_merge"))
         services.provide("messages", operation("session.messages"))
         from ..connection import connect, activity
-        from ..bindings import observe_members, open_client, set_preference
+        from ..bindings import observe_members, open_client
 
         services.provide("connect", connect)
         services.provide("client_activity", activity)
         services.provide("observe_members", observe_members)
-        services.provide("set_preference", set_preference)
         services.provide("open_client", open_client)
         _state = operation("session.session_state")
         _command = operation("session.session_command")

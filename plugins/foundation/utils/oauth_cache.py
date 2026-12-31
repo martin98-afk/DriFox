@@ -8,49 +8,11 @@ import math
 import os
 import re
 import tempfile
-import threading
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
 from .app_paths import get_app_data_dir, installed_data_dir
-
-_held = threading.local()
-
-
-@contextmanager
-def _exclusive(path: Path):
-    # 刷新事务中的 put() 和旧缓存迁移会重入。不同实例、热重载与其他进程由 OS 锁串行化。
-    held = vars(_held).setdefault("paths", set())
-    if path in held:
-        yield
-        return
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            deadline = time.monotonic() + 65
-            while True:
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("等待同一账号续期超时") from None
-                    time.sleep(0.05)
-        else:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        held.add(path)
-        try:
-            yield
-        finally:
-            held.remove(path)
-    finally:
-        os.close(fd)
+from .file_transaction import exclusive as _exclusive
 
 
 def _read(path: Path) -> dict:

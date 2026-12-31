@@ -728,6 +728,17 @@ class CanvasVisibility(QObject):
             and view.__dict__.get("_retained_handoff")
             and (
                 (view.__dict__.get("_compact_canvas") and not view.__dict__.get("_reserve_rows"))
+                # 已落定的相邻历史页只在停滚后让出分区。滚回前沿用原图，避免跟随每次增高反复唤醒。
+                or (
+                    view.__dict__.get("_incremental_canvas") and view.__dict__.get("_paired_surface")
+                    and view.__dict__.get("_is_history") and not view.__dict__.get("_reserve_rows")
+                    and not view.__dict__.get("_paint_y") and not view.__dict__.get("_plane_active")
+                    and (self._parked or (
+                        settled and self._scroll is not None and not self._scroll._idle.isActive()
+                        and self._matches_generation(view) and view._image.devicePixelRatioF() == view.devicePixelRatioF()
+                        and not view._preserve_hidden_frame
+                    ))
+                )
                 or (
                     view.__dict__.get("_incremental_canvas") and view.__dict__.get("_paired_surface")
                     and view.__dict__.get("_history_frame_verified") and settled and self._scroll is not None

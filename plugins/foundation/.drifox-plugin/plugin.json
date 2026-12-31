@@ -35,6 +35,9 @@
     "service.tool_service:registry"
   ],
   "system_services": {
+    "process_pool": {
+      "exports": {"host": {"runtime": ["service.foundation:preference_owner"]}}
+    },
     "live_service_descriptors": ["dispatch.Event"],
     "sdk": {
       "DEFAULT_DARK_THEME": "configuration.DEFAULT_DARK_THEME",

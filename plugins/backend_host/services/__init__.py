@@ -10,13 +10,15 @@ def _context(host):
 
 def _worker(sock):
     from drifox_zero.process_pool import ProcessPool
-    from ..dependencies import dispatch, plugin_host
+    from ..dependencies import bind_preferences, dispatch, plugin_host, preference_owner
 
     node = ProcessPool(sock, post=dispatch.post, describe=_context, worker=True)
     host = None
 
     def start():
         nonlocal host
+        # 服务装配、迁移和工具扫描都可能触发保存，必须在它们之前接管写入。
+        bind_preferences(preference_owner)
         host = plugin_host()
         host.start_runtime()
 

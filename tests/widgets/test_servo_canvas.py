@@ -75,6 +75,48 @@ def page(qtbot):
     control.detach()
 
 
+@pytest.mark.parametrize(
+    "reason", ["ok", "stale", "size", "scale", "budget", "preserve", "unverified", "band", "chart", "stream", "live"]
+)
+def test_adjacent_history_keeps_pixels_until_it_returns(page, monkeypatch, reason):
+    view, control, bar = page
+    watch = control._scroll
+    view.move(0, 260)
+    view._retained_handoff = view._incremental_canvas = view._paired_surface = True
+    view._is_history = reason != "live"
+    view._streaming = reason == "stream"
+    view._has_charts = reason == "chart"
+    view._paint_y = int(reason == "band")
+    view._preserve_hidden_frame = reason == "preserve"
+    view.settled = True
+    image = view._image
+    view._last_resize = (image.width() + (reason == "size"), image.height(), view.devicePixelRatioF())
+    if reason == "scale":
+        image.setDevicePixelRatio(view.devicePixelRatioF() + 1)
+    if reason == "unverified":
+        view._history_frame_verified = False
+    if reason == "stale":
+        view._image_generation = -1
+    if reason == "budget":
+        monkeypatch.setattr(servo_canvas, "_CACHE_BYTES", 0)
+
+    watch._idle.start(90)
+    watch._trim()
+    assert not view._frames_paused
+    watch._idle.stop()
+    control._settled()
+    assert view._frames_paused == (reason == "ok")
+    assert control.has_snapshot() == (reason == "ok")
+    if reason == "ok":
+        control._sync()
+        assert view._frames_paused
+        bar.setValue(200)
+        control._sync()
+        assert view._image == image
+        control._settled()
+        assert not view._frames_paused and not control.has_snapshot() and view._image == image
+
+
 @pytest.mark.parametrize("reason", ["ok", "stale", "budget", "chart", "stream", "old"])
 def test_adjacent_compact_needs_exact_snapshot_credit(page, monkeypatch, reason):
     view, control, bar = page

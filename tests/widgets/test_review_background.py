@@ -22,10 +22,7 @@ def operation(path, backup, old, new):
 
 
 @pytest.fixture
-def rows(tmp_path, monkeypatch):
-    from plugins.tool_backend.toolkit.registry import ToolRegistry
-
-    monkeypatch.setattr(ToolRegistry, "tools_in_group", lambda *args: ["edit"])
+def rows(tmp_path):
     ops = [operation(tmp_path / "a.py", tmp_path / "one.bak", "old\n", "middle\n")]
     ops.extend(operation(tmp_path / name, tmp_path / f"{name}.bak", "", "new\n") for name in ["b", "c", "d"])
     ops.append(operation(tmp_path / "a.py", tmp_path / "last.bak", "middle\n", "last\nline\n"))
@@ -123,6 +120,73 @@ def test_plugin_events_coalesce_and_unload(qtbot, rows, monkeypatch, tmp_path):
         ui.unload_ui(registry)
         bus.unsubscribe_plugin("system-file-changes")
     assert card.get_inline_panel("file-changes") is None
+
+
+def test_card_stream_and_history_without_snapshots(qtbot, tmp_path, monkeypatch):
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.capabilities.ui_entry import UIEntry
+    from drifox_zero.sdk import UIEventBus
+
+    registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "get_instance", lambda: registry)
+    bus = UIEventBus()
+    monkeypatch.setattr(UIEventBus, "get_instance", lambda: bus)
+    ui.register_ui(UIEntry(registry, "system-file-changes"))
+    host = QWidget()
+    qtbot.addWidget(host)
+    host._get_current_workdir = lambda: tmp_path
+    host._current_session_id_for_extras = lambda: "s"
+    card = MessageCard("assistant", parent=host)
+    history = MessageCard("assistant", parent=host)
+    patch = "--- a.py\n+++ a.py\n@@ -1 +1 @@\n-old\n+first"
+    messages = [
+        dict(role="tool", name="edit", tool_call_id=key, success=ok, diff=diff)
+        for key, ok, diff in [
+            ("a", True, patch),
+            ("b", False, patch),
+            ("c", True, patch.replace("-old\n+first", "-first\n+second")),
+        ]
+    ]
+    try:
+        for msg in [*messages, messages[-1]]:
+            bus.publish(
+                "assistant_card.tool_result",
+                host=host,
+                card=card,
+                session_id="s",
+                tool_call_id=msg["tool_call_id"],
+                tool_name=msg["name"],
+                result=msg,
+            )
+        bus.publish("assistant_card.restored", host=host, card=history, session_id="s", messages=messages)
+        qtbot.waitUntil(lambda: not ui._controller.busy)
+        panel = card.get_inline_panel("file-changes")
+        restored = history.get_inline_panel("file-changes")
+        assert restored.rows == panel.rows and restored.parentWidget().collapsed
+        assert [(r["path"], r["additions"], r["deletions"]) for r in panel.rows] == [("a.py", 2, 2)]
+        assert not panel.undo.isEnabled() and not panel._operations()
+        assert "+second" in snapshots.compute_review_task(panel.rows)["task_description"]
+        viewer = Mock()
+        monkeypatch.setattr("plugins.qt_frontend.widgets.ui_helpers.show_diff_viewer", viewer)
+        panel.view_changes()
+        qtbot.waitUntil(lambda: viewer.call_count == 1)
+        assert "second" in viewer.call_args.args[1]
+    finally:
+        ui.unload_ui(registry)
+        bus.unsubscribe_plugin("system-file-changes")
+
+
+def test_message_diff_does_not_revive_reverted_edits(tmp_path):
+    path = tmp_path / "note"
+    ops = [
+        dict(operation(path, tmp_path / "one.bak", "old", "new"), call_id="a"),
+        dict(operation(path, tmp_path / "two.bak", "new", "old"), call_id="b"),
+    ]
+    changes = snapshots.compute_file_changes(ops)
+    patch = "--- note\n+++ note\n@@ -1 +1 @@\n-old\n+new"
+    snapshots.append_message_diffs(changes, ops, {"a": patch, "b": patch})
+    assert not changes
 
 
 def test_panel_width_and_manual_disclosure(qtbot, rows, tmp_path):

@@ -23,6 +23,10 @@ def _cache_directory():
 
 def register_system(services):
     if services.surface == "runtime":
+        from ..utils.preferences import bind_worker, open_owner
+
+        services.provide("preference_owner", open_owner)
+        services.provide("bind_preferences", bind_worker)
         services.provide("cache_directory", _cache_directory)
         services.provide("dispatcher", _dispatcher)
         services.provide("diagnostics", _diagnostics)

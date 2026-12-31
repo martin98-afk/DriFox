@@ -22,6 +22,7 @@ import orjson as json
 from loguru import logger
 
 from . import config_items
+from .file_transaction import exclusive, replace_bytes, stamp
 from .secret_store import MODE_KEYRING, MODE_NONE, MODE_PASSWORD
 
 ConfigSerializer = config_items.ConfigSerializer
@@ -186,11 +187,14 @@ DEFAULT_DARK_THEME = "true-black"
 class Settings(config_items.QConfig):
     _instance = None
     _suppress_since: float | None = None
+    _owner = None
+    _replica = None
+    _baseline = None
     # 类级别关闭标志 — 一旦设置，任何实例的 save() 都会跳过
     _closing_down = False
     # 进程内写盘互斥：token 刷新（同步后台线程）与主线程 UI 可能并发 save，
     # 整文件覆盖非原子，交错写会丢一方变更甚至写坏 JSON；
-    _save_lock = threading.Lock()
+    _save_lock = threading.RLock()
     # 配置是否成功从文件加载（用于外部判断默认值与实际值的区别）
     _config_loaded = False
 
@@ -480,6 +484,35 @@ class Settings(config_items.QConfig):
             return False
         return raw == b"1"
 
+    @classmethod
+    @contextmanager
+    def write_transaction(cls, path):
+        """独立 CLI、同步任务和桌面共用同一把锁。锁文件不会随配置原子替换。"""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with cls._save_lock, exclusive(path.with_suffix(".config.lock")):
+            yield
+
+    def _external_changes(self, current):
+        # 独立进程可能在本次加载之后写入。保持按配置项合并，直至显式重载。
+        if not self._baseline or self._baseline[0] != self.file:
+            return None
+        _, revision, previous = self._baseline
+        if stamp(self.file) == revision or not self.file.is_file():
+            return None
+        latest = json.loads(self.file.read_bytes())
+        if not isinstance(latest, dict):
+            raise ValueError("app.config 需要对象")
+        # 凭据存储模式和服务商内容必须作为整体处理，不能跨模式拼接。
+        credentials = (("General", "SecretMode"), ("General", "SecretKdfSalt"), ("LLM", "SavedProviders"))
+        editing = any(current[g][k] != previous[g][k] for g, k in credentials)
+        if editing and (latest.get("General") or {}).get("SecretMode") != previous["General"]["SecretMode"]:
+            raise RuntimeError("凭据存储模式已更改，请重新加载配置")
+        for group, values in current.items():
+            for key, value in values.items():
+                if value != previous[group][key] or (editing and (group, key) in credentials):
+                    latest.setdefault(group, {})[key] = value
+        return latest, editing
+
     def save(self):
         """save config - 关闭时不写入磁盘，防止覆盖用户粘贴的配置"""
         # 三层防护：类级别关闭标志 | 实例级别关闭标志 | app 正在退出
@@ -493,14 +526,18 @@ class Settings(config_items.QConfig):
         if _suppress:
             logger.debug(f"[Settings] 同步合并写盘期间跳过一次保存: {_suppress}")
             return
-        # 🛡️ 进程内写盘互斥：守卫命中走上方快速 return，不占锁
-        with Settings._save_lock:
-            # 确保目录存在
-            self.file.parent.mkdir(parents=True, exist_ok=True)
+        if self._replica is not None:
+            self._replica.save()
+            return
+        with self.write_transaction(self.file):
+            if self._suppress_save_reason:
+                return
             # toDict() 内层值与 item.value 共享引用，必须深拷贝后剥钥，
             # 否则会污染内存态导致 UI 回显 / API 请求丢 key
-            data = deepcopy(self.toDict())
-            # 旧进程可覆盖整份配置，但不能决定另一进程的绑定状态。
+            logical = deepcopy(self.toDict())
+            external = self._external_changes(logical)
+            data, process_secrets = external if external else (deepcopy(logical), True)
+            # 绑定状态由独立标记决定。
             bound = self.local_cloud_binding()
             if bound is not None:
                 data.setdefault("PersonalInfo", {})["RepoConnected"] = bound
@@ -509,7 +546,10 @@ class Settings(config_items.QConfig):
             try:
                 from .app_state import set as _state_set
 
-                _state_set("selected_model", str(self.llm_selected_model.value or ""))
+                selected = logical["LLM"]["SelectedModel"]
+                previous = self._baseline[2] if self._baseline and self._baseline[0] == self.file else None
+                if previous is None or previous["LLM"]["SelectedModel"] != selected:
+                    _state_set("selected_model", str(selected or ""))
             except Exception:
                 logger.debug("[Settings] 本机模型选择写缓存失败", exc_info=True)
             _llm = data.get("LLM")
@@ -532,7 +572,7 @@ class Settings(config_items.QConfig):
             except Exception:
                 logger.debug("[Settings] 同步元数据落盘失败，沿用内存值", exc_info=True)
             mode = str(self.secret_mode.value or MODE_KEYRING)
-            if mode != MODE_NONE:
+            if process_secrets and mode != MODE_NONE:
                 try:
                     from .secret_store import SecretStore, seal_secrets, strip_secrets
 
@@ -557,9 +597,10 @@ class Settings(config_items.QConfig):
                         logger.exception("[SecretStore] 密钥加密失败，保留原文件")
                         raise
                     logger.exception("[SecretStore] 密钥剥出失败，本次按明文落盘")
-            # 写入文件
-            with open(self.file, "wb") as f:
-                f.write(json.dumps(data, option=json.OPT_INDENT_2))
+            replace_bytes(self.file, json.dumps(data, option=json.OPT_INDENT_2))
+            self._baseline = (self.file, None if external else stamp(self.file), logical)
+        if self._owner is not None:
+            self._owner.publish()
 
     def load(self):
         """load config，加载后按 secret_mode 回填服务商 API_KEY。
@@ -567,8 +608,14 @@ class Settings(config_items.QConfig):
         必须在 _migrate_saved_providers（get_instance 中紧随 load 调用）之前
         完成：config_id 是 (API_URL, API_KEY) 的 hash，回填晚了会算错 hash。
         """
+        if self._replica is not None:
+            self._replica.apply(*self._replica.remote["snapshot"](), full=True)
+            return
         self.clear_pending_cloud_keys()
-        super().load()
+        with self.write_transaction(self.file):
+            super().load()
+            revision = stamp(self.file)
+        self._baseline = None
         bound = self.local_cloud_binding()
         if bound is not None:
             self.personal_cloud_connected.value = bound
@@ -587,6 +634,10 @@ class Settings(config_items.QConfig):
         except Exception:
             logger.exception("[SecretStore] 密钥回填失败，按文件值继续")
         self._load_local_state_items()
+        if self._baseline is None:
+            self._baseline = (self.file, revision, deepcopy(self.toDict()))
+        if self._owner is not None:
+            self._owner.publish()
 
     def _load_local_state_items(self) -> None:
         """设备本地态配置项：真源在缓存目录，app.config 里的值只用于首次迁移。

@@ -1617,11 +1617,13 @@ class CodeWebViewer(ServoView):
         # 为外层滚动预绘上下各半屏。
         rows = self.height()
         if (
-            self.__dict__.get("_stream_rows") and self._streaming and not self._is_history
+            self.__dict__.get("_stream_surface") and self._streaming and not self._is_history
             and not self.__dict__.get("_has_charts") and not self.__dict__.get("_exporting_image")
             and not self._paint_y and self._band_pending is None
+            and self.__dict__.get("_confirmed_toggle_height") is None
         ):
-            # 纯文字逐行增长时按物理行分配，额外空间不超过一 MiB。外层控件仍按真实行高裁切。
+            # 正文与工具交替时沿用同一段物理行，避免每次切换都缩回精确高度再扩容。
+            # 额外空间不超过一 MiB。Qt 仍按每拍的真实高度裁切，动画和滚动锚点不变。
             ratio = self.devicePixelRatioF()
             stride = 4 * max(1, round(self.width() * ratio))
             quantum = max(1, int(min(128, 1024 * 1024 // stride) / ratio))
@@ -2516,6 +2518,7 @@ class CodeWebViewer(ServoView):
             self._canvas_visibility.detach()
         self._reset_plane()
         self.__dict__.pop("_stream_rows", None)
+        self.__dict__.pop("_stream_surface", None)
         self.__dict__.pop("_interrupt_final_patch", None)
         self.__dict__.pop("_history_stamp", None)
         self.__dict__.pop("_history_frame_verified", None)
@@ -12342,10 +12345,18 @@ class CodeWebViewer(ServoView):
             )
         if self.__dict__.get("_retained_handoff") and self._streaming:
             if _has_patch_ops or force_full or not plain_prose or _pending_tail is not None or groups_js is not None:
-                if self.__dict__.pop("_stream_rows", None):
+                # 图表和带标记的富文本需要精确视口，不能保留上一段的额外行。
+                exact = self.__dict__.get("_has_charts") or (
+                    live_index is not None and not plain_prose and not live_reasoning
+                )
+                clock_changed = self.__dict__.pop("_stream_rows", None)
+                if (exact and self.__dict__.pop("_stream_surface", None)) or clock_changed:
                     self._resize_page()
             elif live_delta and not self._is_history and not self.__dict__.get("_has_charts"):
-                self._stream_rows = True
+                # 文字时钟和画布分配独立。复用画布时没有 resize 事件替我们切回文字时钟。
+                if not self.__dict__.get("_stream_rows"):
+                    self._stream_rows = self._stream_surface = True
+                    self._resize_page()
         script = "".join(js)
         self._perf_bump("perf.payload_bytes", len(script))
         _t_payload = time.perf_counter()
@@ -13137,7 +13148,8 @@ class CodeWebViewer(ServoView):
         self._streaming = False
         self._pending_stream_patch = None
         self._stream_lexer_job = None
-        if self.__dict__.pop("_stream_rows", None):
+        self.__dict__.pop("_stream_rows", None)
+        if self.__dict__.pop("_stream_surface", None):
             self._resize_page()
         self.__dict__.pop("_chart_prefix", None)
         self.__dict__.pop("_chart_free_text", None)

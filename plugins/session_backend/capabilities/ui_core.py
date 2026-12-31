@@ -451,53 +451,11 @@ def _session_list(host: Any):
 
 
 def _session_invalidate(host: Any):
-    """失效所有窗口的会话 system_prompt 缓存。
-
-    用途：切换助手 / 改身份后强制重建 system_prompt（重新触发
-    BuildSystemPrompt hooks）。插件原先自己遍历 ChatBackend._active_instances
-    和 ChatEngine._instances 摸私有类属性，这里封装成一次语义动作。
-    """
+    """缓存归执行端会话所有，按会话 ID 或全局清理。"""
+    from ..core.conversation.backend import ChatBackend
 
     def invalidate(session_id: str = "") -> int:
-        n = 0
-        try:
-            from ..core.conversation.backend import ChatBackend
-
-            for backend in ChatBackend.active_instances():
-                sm = getattr(backend, "session_manager", None)
-                if sm is None:
-                    continue
-                sessions = getattr(sm, "sessions", None)
-                if isinstance(sessions, dict):
-                    items = list(sessions.values())
-                else:
-                    try:
-                        items = list(sm.get_all_sessions() or [])
-                    except Exception:
-                        items = []
-                for session in items:
-                    try:
-                        if session_id and str(getattr(session, "session_id", "") or "") != session_id:
-                            continue
-                        session.system_prompt = ""
-                        if hasattr(session, "_system_prompt_agent"):
-                            session._system_prompt_agent = ""
-                        n += 1
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        try:
-            from ..core.engines.ui.engine import ChatEngine
-
-            for engine in list(getattr(ChatEngine, "_instances", None) or []):
-                try:
-                    engine._invalidate_session_system_prompt_cache()
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        return n
+        return sum(backend.invalidate_session_prompts(session_id) for backend in ChatBackend.active_instances())
 
     return invalidate
 

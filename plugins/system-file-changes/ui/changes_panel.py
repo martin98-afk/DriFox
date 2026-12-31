@@ -403,12 +403,13 @@ class FileChangesPanel(QFrame):
             f'<span style="color: {self._added_color}">+{additions}</span>'
             f'&nbsp; <span style="color: {self._removed_color}">−{deletions}</span>'
         )
-        if any(row.get("inline_diff") for row in self.rows):
-            diff = "含按次累计 " + diff
+        cumulative = sum("inline_diff" in row for row in self.rows)
+        label = ("按次累计 " if cumulative == count else "含累计值 ") if cumulative else ""
+        diff = label + diff
         return {
             "html": f"{count} 个文件&nbsp;&nbsp; {diff}",
             "diff": diff,
-            "description": f"{count} 个文件，新增 {additions} 行，删除 {deletions} 行",
+            "description": f"{count} 个文件，{label}新增 {additions} 行，删除 {deletions} 行",
         }
 
     def toggle_files(self):

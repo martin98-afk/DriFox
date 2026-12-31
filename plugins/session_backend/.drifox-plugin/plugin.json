@@ -102,7 +102,6 @@
       "session.session_command": "session_command",
       "session.open_client": "open_client",
       "session.observe_members": "observe_members",
-      "session.set_preference": "set_preference",
       "session.session_state": "session_state",
       "session.session_subscribe": "session_subscribe",
       "session.activity": "activity",
