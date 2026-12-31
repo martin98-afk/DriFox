@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-MAX_SENDS = 3
+MAX_SENDS = 6  # 首发 + 最多 5 次重试，鉴权刷新和参数降级也计入发送次数。
 REQUEST_TIMEOUT = 600.0
 _active: ContextVar[RequestControl | None] = ContextVar("model_request_control", default=None)
 
@@ -114,10 +114,9 @@ class RequestControl:
         cause = network_cause(error)
         if isinstance(cause, (UploadTimeout, httpx.WriteTimeout)):
             return self.sent - len(self.unsupported) < 2
-        # SDK 包装的响应头超时、已收到 2xx 后的读取超时都可能重复触发模型推理。
-        if isinstance(cause, httpx.ReadTimeout) and (cause is not error or self.response_started):
-            return False
-        return not (self.response_started and isinstance(cause, (httpx.ReadError, httpx.RemoteProtocolError)))
+        # 读取超时无法判断服务端是否还在生成，仍禁止重发。明确断流（ReadError、
+        # RemoteProtocolError）即使已收到 2xx，也交给调用方按瞬态错误重试。
+        return not (isinstance(cause, httpx.ReadTimeout) and (cause is not error or self.response_started))
 
     def remaining_retries(self, error: Exception, attempts_left: int) -> int:
         """通过 can_retry 后，按剩余循环次数和实际发送预算计算界面上的重试上限。"""

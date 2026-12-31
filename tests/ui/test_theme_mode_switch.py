@@ -129,6 +129,46 @@ def test_startup_preferences_refresh_existing_window_without_settings(
         qtbot.waitUntil(lambda: type(chat)._theme_batch_timer is None)
 
 
+def test_synced_theme_updates_open_appearance_page_once(ui_app, qtbot):
+    """等待同步期间打开外观页，批量切换后不能保留旧深浅的候选主题。"""
+    from plugins.integrations.sync.config_sync import ConfigSyncService
+    from plugins.qt_frontend.widgets.cards.global_card_controller import get_global_card_controller
+
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    cfg = chat.cfg
+    original_mode, original_style = theme_mode.current_mode(), cfg.ui_theme_style.value
+    created_settings = chat._settings_popup is None
+    theme_mode.set_mode("dark", save=False)
+    qtbot.waitUntil(lambda: type(chat)._theme_batch_timer is None)
+    chat._open_settings_popup()
+    card = chat._settings_popup
+    try:
+        card._set_active_page("appearance")
+        page = card.appearanceWebSection
+
+        def options():
+            rows = (row for section in page.snapshot()["sections"] for row in section["rows"])
+            return {opt["value"] for opt in next(row for row in rows if row["key"] == "theme_style")["options"]}
+
+        assert "true-black" in options() and "lumia" not in options()
+        epoch = ThemeRefreshCoordinator.get_appearance_epoch()
+        ConfigSyncService._apply_preference_changes(cfg, [(cfg.ui_theme_style, "lumia"), (cfg.ui_theme_mode, "light")])
+        qtbot.waitUntil(lambda: type(chat)._theme_batch_timer is None)
+        assert ThemeRefreshCoordinator.get_appearance_epoch() == epoch + 1
+        assert "lumia" in options() and "true-black" not in options()
+        card._set_active_page("common")
+        card._set_active_page("appearance")
+        assert "lumia" in options()
+    finally:
+        card._on_close()
+        if created_settings:
+            get_global_card_controller().invalidate_settings_popup()
+        cfg.set(cfg.ui_theme_style, original_style, save=False)
+        theme_mode.set_mode(original_mode, save=False)
+        qtbot.waitUntil(lambda: type(chat)._theme_batch_timer is None)
+
+
 def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot, monkeypatch):
     host = ui_app["chat_window"]
     tm = ui_app["tm"]

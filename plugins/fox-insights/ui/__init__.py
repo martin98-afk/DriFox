@@ -1,4 +1,4 @@
-"""消息统计只消费卡片快照。展开后才按会话和轮次异步查询 Fox。"""
+"""消息统计消费卡片快照，工具结果到达或展开详情时按会话和轮次异步查询 Fox。"""
 
 from collections import deque
 from dataclasses import dataclass
@@ -7,12 +7,9 @@ from time import monotonic
 from weakref import WeakKeyDictionary, WeakSet
 
 from PyQt5 import sip
+from PyQt5.QtCore import QObject, Qt, pyqtSignal
 
-from .visuals import Details, format_percentage, paint_elapsed, paint_metrics, paint_model
-
-
-def _compact(value):
-    return f"{value / 1000:.1f}k" if value >= 1000 else str(value)
+from .visuals import Details, paint_metrics, paint_model
 
 
 def model_info(ctx):
@@ -21,7 +18,22 @@ def model_info(ctx):
         return None
     namespace, _, model = full.partition("/")
     short = namespace and "/" not in model and model.casefold().startswith(namespace.casefold() + "-")
-    return {"text": model if short else full, "tooltip": f"{full}\n点击切换到目标模型配置"}
+    name = model if short else full
+    if len(name) > 15:
+        name = name[:7] + "…" + name[-6:]
+    return {"text": name, "tooltip": f"{full}\n点击切换到目标模型配置"}
+
+
+def _compact(value):
+    """只缩写常驻栏，Tooltip 保留完整数值。"""
+    if not value or value == "—":
+        return value
+    prefix = "≈" if value.startswith("≈") else ""
+    number = float(value.removeprefix("≈").replace(",", ""))
+    if number >= 1000:
+        scale, unit = (1_000_000, "M") if number >= 999_950 else (1000, "k")
+        return prefix + f"{number / scale:.1f}".removesuffix(".0") + unit
+    return value if number < 100 else prefix + f"{number:.0f}"
 
 
 def elapsed_info(ctx):
@@ -48,14 +60,78 @@ class _Sample:
     output: int = 0
     context: int | None = None
     snapshot_bytes: int = 0
+    tools: int = 0
+    tool_bytes: int = 0
+    reading: bool = False
+    record: dict | None = None
+    next_read: float = 0.0
+    attempts: int = 0
+    timed_tokens: int = 0
+    timed_ms: float = 0.0
 
 
-class Insights:
+class Insights(QObject):
+    tool_ready = pyqtSignal(object, object, object)
+
     def __init__(self, pool):
+        super().__init__()
+        self.tool_ready.connect(self._receive_tool_context, Qt.QueuedConnection)
         self.pool = pool
         self.tips = WeakSet()
         self.samples = WeakKeyDictionary()
         self.rates = WeakKeyDictionary()
+
+    def _read_turn(self, sid, tid):
+        try:
+            return self.pool["service.fox-runtime:turn"](sid, tid)
+        except Exception:
+            return None
+
+    def _receive_tool_context(self, sample, record, refresh):
+        sample.reading = False
+        if not record or record == sample.record:
+            return
+        sample.record = record
+        if refresh:
+            refresh()
+
+    def _tool_context(self, ctx, sample):
+        """普通流不轮询。工具完成后等下一次模型投影，复用已展开详情的读数。"""
+        tools = ctx.get("completed_tools", 0)
+        sid, tid = ctx.get("session_id"), ctx.get("turn_id")
+        if not tools or not sid or not tid:
+            return None
+        if sample.tools != tools:
+            sample.tools = tools
+            sample.tool_bytes = sample.byte_count
+            sample.next_read = 0.0
+            sample.attempts = 0
+        tip = self._visible_tip(ctx["card"])
+        if tip and tip.record:
+            sample.record = tip.record
+        record = sample.record or {}
+        context = record.get("context", {})
+        covered = context.get("results_at_send", record.get("evidence", {}).get("results", 0))
+        if covered >= tools:
+            return context.get("last_request_tokens")
+        if not tip and not sample.reading and sample.attempts < 3 and monotonic() >= sample.next_read:
+            sample.attempts += 1
+            sample.reading = True
+            sample.next_read = monotonic() + 0.8
+            refresh = ctx.get("refresh_stats")
+
+            def read():
+                self.tool_ready.emit(sample, self._read_turn(sid, tid), refresh)
+
+            Thread(target=read, daemon=True, name="fox-tool-context").start()
+        # 等待下一次投影时保持上次的读数，不能退回会话首屏的估算值。
+        return context.get("last_request_tokens")
+
+    def _visible_tip(self, card):
+        return next((
+            tip for tip in self.tips
+            if tip.card_id == id(card) and not sip.isdeleted(tip) and tip.isVisible()
+        ), None)
 
     def sample(self, ctx):
         usage = ctx.get("token_usage") or {}
@@ -64,6 +140,7 @@ class Insights:
         estimate = not output
         context = usage.get("input") or usage.get("estimated_input")
         live = ctx.get("streaming")
+        sample = None
         if live:
             text = ctx.get("live_text") or ""
             delta = ctx.get("live_text_delta")
@@ -73,8 +150,12 @@ class Insights:
                 self.rates.pop(card, None)
                 sample = self.samples[card] = _Sample()
             # 会话快照可能已包含前一段正文。换基准后只估算新到达的部分。
+            projected = self._tool_context(ctx, sample)
             current = usage.get("total") or context
-            if current and current != sample.context:
+            if projected:
+                sample.context = projected
+                sample.snapshot_bytes = sample.tool_bytes
+            elif current and current != sample.context:
                 sample.context = current
                 sample.snapshot_bytes = sample.byte_count
             if delta is not None and sample.length + len(delta) == len(text):
@@ -90,20 +171,46 @@ class Insights:
             # 采样窗口使用出字秒数。首个片段没有时间跨度，不计入瞬时速率。
             if seconds - sample.seconds >= 0.1 and output > sample.output:
                 rates = self.rates.setdefault(card, deque(maxlen=80))
-                rates.append((seconds, (output - sample.output) / (seconds - sample.seconds)))
+                rates.append((sample.timed_ms / 1000 + seconds, (output - sample.output) / (seconds - sample.seconds)))
                 sample.seconds, sample.output = seconds, output
             elif not seconds:
                 sample.output = output
         elif estimate:
-            output = ((usage.get("output_bytes") or 0) + 3) // 4
+            output = usage.get("estimated_output") or ((usage.get("output_bytes") or 0) + 3) // 4
         duration = seconds or (0 if live else ctx.get("elapsed"))
         speed = output / duration if output and duration and duration >= 0.1 else None
+        output_label = ("≈" if estimate else "") + f"{output:,}" if output else "—"
+        ttft = usage.get("ttft_ms")
+        if sample and sample.record and sample.tools:
+            metrics = sample.record["context"]
+            ttft = ttft or metrics.get("ttft_ms")
+            # 工具请求有计时才展示速度。任一请求缺少实测用量就标注估算。
+            approximate = bool(metrics.get("output_is_estimate"))
+            if not output:
+                if reported := metrics.get("output_tokens"):
+                    output_label = ("≈" if approximate else "") + f"{reported:,}"
+                tokens = metrics.get("timed_tokens", 0)
+                elapsed_ms = metrics.get("generation_ms", 0)
+                if tokens and elapsed_ms >= 100:
+                    speed = tokens * 1000 / elapsed_ms
+                    estimate = approximate
+                    # 同一请求可被悬停刷新多次，只有新的计时区间才新增曲线点。
+                    if tokens > sample.timed_tokens and elapsed_ms > sample.timed_ms:
+                        rate = (tokens - sample.timed_tokens) * 1000 / (elapsed_ms - sample.timed_ms)
+                        rates = self.rates.setdefault(ctx["card"], deque(maxlen=80))
+                        rates.append((elapsed_ms / 1000, rate))
+                        sample.timed_tokens, sample.timed_ms = tokens, elapsed_ms
+            elif (prior := metrics.get("prior_output_tokens")) and metrics.get("results_at_send") == sample.tools:
+                extra = (max(0, sample.byte_count - sample.tool_bytes) + 3) // 4
+                output_label = ("≈" if extra or approximate else "") + f"{prior + extra:,}"
         return dict(
             speed=("≈" if estimate else "") + f"{speed:.1f}" if speed else "—",
-            output=("≈" if estimate else "") + f"{output:,}" if output else "—",
+            output=output_label,
+            ttft_ms=ttft,
             context=context,
             series=tuple(self.rates.get(ctx["card"], ())),
             limit=(usage.get("live_limit") if live else None) or usage.get("limit"),
+            tool_phase=bool(live and ctx.get("completed_tools") and not output),
             projected=bool(live) or not usage.get("input"),
             average=not live and not seconds,
             estimate=estimate,
@@ -113,36 +220,31 @@ class Insights:
         if ctx.get("role") != "assistant":
             return None
         stats = self.sample(ctx)
-        for tip in tuple(self.tips):
-            if tip.card_id == id(ctx["card"]) and not sip.isdeleted(tip) and tip.isVisible():
-                tip.refresh(ctx, stats)
-                if tip.streaming and not ctx["streaming"]:
-                    # 落定优先，迟到的流式读数由 revision 丢弃。
-                    tip.streaming = False
-                    self._load(tip, ctx)
-                elif tip.streaming and not tip.loading and monotonic() >= tip.next_read:
-                    self._load(tip, ctx)
+        if tip := self._visible_tip(ctx["card"]):
+            tip.refresh(ctx, stats)
+            if tip.streaming and not ctx["streaming"]:
+                # 落定优先，迟到的流式读数由 revision 丢弃。
+                tip.streaming = False
+                self._load(tip, ctx)
+            elif tip.streaming and not tip.loading and monotonic() >= tip.next_read:
+                self._load(tip, ctx)
         parts = []
         # 工具和思考阶段没有正文采样，保留入口，不显示虚假的零速率。
         live = ctx.get("streaming") and not ctx.get("waiting")
         speed = stats["speed"] if live or stats["speed"] != "—" else ""
         if speed:
+            speed = _compact(speed)
             parts.append(speed + " t/s")
-        context = ""
-        ratio = None
-        if value := stats["context"]:
-            if limit := stats["limit"]:
-                ratio = value / limit
-                context = format_percentage(ratio, live, stats)
-            else:
-                prefix = "≈" if stats["projected"] else ""
-                context = "上下文 " + prefix + _compact(value)
-            parts.append(context)
+        # 常驻栏只统计本轮模型输出，输入和完整窗口预算留在详情中。
+        output = stats["output"] if stats["output"] != "—" else ""
+        if output:
+            output = _compact(output)
+            parts.append(output + " tok")
         if not parts:
             if not ctx.get("turn_id") or ctx.get("elapsed") is None:
                 return None
             parts.append("轮次统计")
-        return {"text": "  ·  ".join(parts), "decoration": (speed, context, ratio)}
+        return {"text": "  ·  ".join(parts), "decoration": (speed, output)}
 
     def tooltip(self, ctx):
         tip = Details(ctx, self.sample(ctx))
@@ -162,10 +264,7 @@ class Insights:
             return
 
         def load():
-            try:
-                data = self.pool["service.fox-runtime:turn"](sid, tid)
-            except Exception:
-                data = None
+            data = self._read_turn(sid, tid)
             try:
                 tip.loaded.emit((revision, data))
             except RuntimeError:
@@ -174,6 +273,7 @@ class Insights:
         Thread(target=load, daemon=True, name="fox-insights").start()
 
     def close(self):
+        self.blockSignals(True)
         for tip in list(self.tips):
             try:
                 tip.close()
@@ -189,11 +289,11 @@ def register_ui(registry):
     slots = registry["ui.slots"]
     slots(
         "register", slot="footer:stat", entry_id="fox-model", provider=model_info,
-        priority=17, metadata={"paint": paint_model, "extra_width": 16, "immediate": True, "elide": True, "on_click": lambda ctx: ctx["select_model"]()},
+        priority=17, metadata={"paint": paint_model, "extra_width": 11, "immediate": True, "elide": True, "on_click": lambda ctx: ctx["select_model"]()},
     )
-    slots("register", slot="footer:stat", entry_id="fox-elapsed", provider=elapsed_info, priority=16, metadata={"immediate": True, "paint": paint_elapsed, "extra_width": 20})
+    slots("register", slot="footer:stat", entry_id="fox-elapsed", provider=elapsed_info, priority=16, metadata={"immediate": True})
     slots(
         "register", slot="footer:stat", entry_id="fox-insights", provider=insights.footer,
-        metadata={"immediate": True, "paint": paint_metrics, "extra_width": 54, "tooltip_factory": insights.tooltip}, priority=15,
+        metadata={"immediate": True, "paint": paint_metrics, "extra_width": 6, "tooltip_factory": insights.tooltip}, priority=15,
     )
     insights.pool.on_dispose(insights.close)

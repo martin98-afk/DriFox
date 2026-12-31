@@ -3545,24 +3545,6 @@ class ModelExchange(session_events_api.TurnSignals):
                         transport=active_transport,
                         token_update_callback=self.__dict__.get("_token_update_callback"),
                     )
-                except (httpx.ReadError, httpcore.ReadError):
-                    # ⚠️ ReadError 不一定是用户取消：
-                    # - cancel() 关闭 HTTP 连接 → 抛 ReadError（用户取消，静默返回）
-                    # - 真实网络断流（服务端/代理断开、网络抖动）→ 同样抛 ReadError
-                    # 修复前把所有 ReadError 都当用户取消静默返回 (False, False)，
-                    # 主循环 `if not tool_calls_found:` 会误走「正常完成」路径，
-                    # 工具迭代静默中断且无报错弹窗、无重试。
-                    if self._is_cancelled:
-                        return None, None
-                    # 真实网络错误：备份已接收内容并清除中间状态，
-                    # 交给外层通用网络重试逻辑（is_retryable_network=True）接管。
-                    # 不清除的话，重试成功后 _response_chunks 会累积两段内容（重复文本）。
-                    self._partial_content_backup = {
-                        "content_blocks": list(getattr(self, "_response_content_blocks", []) or []),
-                        "response_chunks": list(getattr(self, "_response_chunks", []) or []),
-                    }
-                    self._clear_pending_response_state()
-                    raise
                 finally:
                     # 🛡️ 同线程收尾：任何路径（正常/取消/异常/重试前丢弃）都关闭响应
                     self._finish_stream_response(response)
@@ -3796,26 +3778,15 @@ class ModelExchange(session_events_api.TurnSignals):
                         logger.info("[API] 检测到取消，放弃重试")
                         return None, None
 
-                    # 🛡️ 重试前清理已接收的半截内容（否则重试成功的文本会拼到旧内容
-                    # 后头，用户看到重复段落）。需要清理的场景：
-                    # - 协议错误：流在中途解析失败，已有部分内容
-                    # - 空闲超时 / 读超时（P1）：连接死了但服务端此前已吐过内容
-                    # 判据用「是否已收到过内容」而非异常类型：只要有半截内容，
-                    # 重试就会重复；没有内容时清理是空操作，无副作用。
-                    _has_partial = bool(
-                        self.__dict__.get("_response_content_blocks") or self.__dict__.get("_response_chunks")
-                    )
-                    if is_retryable_protocol or _has_partial:
-                        # ⚠️ 备份已接收的流式内容，防止重试全部失败后内容丢失
-                        # 见 _make_api_call 方法顶部的说明
+                    # 只在确实要重发时备份；连续空断流不能覆盖上一次收到的正文。
+                    has_partial = bool(self._response_content_blocks or self._response_chunks)
+                    if has_partial:
                         self._partial_content_backup = {
-                            "content_blocks": list(getattr(self, "_response_content_blocks", []) or []),
-                            "response_chunks": list(getattr(self, "_response_chunks", []) or []),
+                            "content_blocks": list(self._response_content_blocks),
+                            "response_chunks": list(self._response_chunks),
                         }
-                        self._clear_pending_response_state()
-
-                    elif self._current_tool_calls:
-                        # 工具参数可能先于正文抵达。丢弃断线请求的半包，不能拼进下一次派发。
+                    # 思考、工具参数可能先于正文到达，不能拼进下一次请求的结果。
+                    if has_partial or self._stream_saw_output or self._current_tool_calls or control.response_started:
                         self._clear_pending_response_state()
 
                     from .error_handler.retry_helper import get_retry_delay

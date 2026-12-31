@@ -20,6 +20,21 @@ from fox_runtime.ports import run_sync
 from loguru import logger
 
 
+def _estimate_output(reply):
+    """供应商未上报用量时只计可见的模型输出，不计消息历史、工具返回值或等待时间。"""
+    size = 0
+    for part in (reply.get("text"), reply.get("reasoning")):
+        if isinstance(part, str):
+            size += len(part.encode("utf-8", "replace"))
+    for call in reply.get("calls") or ():
+        try:
+            # 计模型生成的函数名和参数，不计协议 ID、宿主元数据和执行结果。
+            size += len(orjson.dumps({"name": call["name"], "arguments": call["arguments"]}))
+        except (KeyError, TypeError):
+            continue
+    return (size + 3) // 4
+
+
 _archive_lock = Lock()
 _archives: dict[Path, tuple[RunJournal, int]] = {}
 
@@ -232,11 +247,19 @@ class FoxSession:
                 if ledger.stage == "send":
                     reply["estimated_input"] = ledger.request_tokens
                     break
+        if not (reply.get("usage") or {}).get("completion_tokens"):
+            reply["estimated_output"] = _estimate_output(reply)
         self.services.emit(dict(type="assistant", **reply))
         self.services.hook("PostAssistantMessage", {"assistant_response": reply["text"]})
         calls = [ToolCall.from_dict(c) for c in reply["calls"]]
         self._batch_locks.clear()
-        self.audit.usage(reply["usage"])
+        # 独立记录本次模型计时，不把工具执行时间或运行时字段写入供应商 usage。
+        self.audit.usage({
+            **(reply.get("usage") or {}),
+            "elapsed_ms": reply.get("elapsed_ms"),
+            "ttft_ms": reply.get("ttft_ms"),
+            "estimated_output": reply.get("estimated_output"),
+        })
         metadata = {"reasoning_content": reply["reasoning"]} if reply.get("reasoning") else {}
         return AssistantResponse(reply["text"], calls, reply["usage"], metadata)
 

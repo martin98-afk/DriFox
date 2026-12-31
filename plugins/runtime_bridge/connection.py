@@ -518,8 +518,9 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 self._session_events.emit("usage", usage=usage)
             if limit := event.get("limit"):
                 msg.setdefault("token_usage", {})["limit"] = limit
-            if estimate := event.get("estimated_input"):
-                msg.setdefault("token_usage", {})["estimated_input"] = estimate
+            for key in ("estimated_input", "estimated_output"):
+                if estimate := event.get(key):
+                    msg.setdefault("token_usage", {})[key] = estimate
             if not self._partial and text:
                 self.content_received.emit(text)
             if self._client:

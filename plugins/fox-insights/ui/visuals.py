@@ -53,23 +53,13 @@ def paint_model(p, label, data, dark):
     y = label.height() / 2
     active = label.underMouse() or label.hasFocus()
     _text(p, 0, y, label.text(), accent if active else ink)
-    x = label.width() - 7
+    x = label.width() - 5
     _line(p, accent if active else muted, (x - 3, y - 1), (x, y + 2), (x + 3, y - 1))
-
-
-def paint_elapsed(p, label, data, dark):
-    muted = _palette(dark)[2]
-    p.setRenderHint(QPainter.Antialiasing)
-    y = label.height() / 2
-    p.setPen(_pen(muted, 1.3))
-    p.drawEllipse(QPointF(7, y), 5.4, 5.4)
-    _line(p, muted, (7, y - 3), (7, y), (9, y + 1.4))
-    _text(p, 18, y, label.text(), muted)
 
 
 def format_percentage(ratio, streaming, stats):
     prefix = "≈" if stats["projected"] else ""
-    if streaming and stats["output"] != "—":
+    if streaming and (stats["output"] != "—" or stats["tool_phase"]):
         return f"{prefix}{ratio:.1%}"
     return f"{prefix}{ratio:.0%}"
 
@@ -82,23 +72,14 @@ def paint_metrics(p, label, data, dark):
         p.setPen(_pen(_alpha(accent, 54)))
         p.setBrush(_alpha(accent, 22))
         p.drawRoundedRect(QRectF(label.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 7, 7)
-    speed, context, ratio = data
-    x = 7
+    speed, output = data
+    x = 4
     if speed:
-        _line(p, accent, (x, y), (x + 3, y), (x + 5, y - 5), (x + 9, y + 5),
-              (x + 11, y - 1), (x + 13, y), (x + 15, y))
-        x += 20
         x += _text(p, x, y, speed, accent, bold=True)
-        x += _text(p, x, y, " t/s", muted) + 13
-    if context:
-        if ratio is not None:
-            rect = QRectF(x, y - 5, 10, 10)
-            p.setPen(_pen(_alpha(accent, 65), 2.4))
-            p.drawEllipse(rect)
-            p.setPen(_pen(accent, 2.4))
-            p.drawArc(rect, 90 * 16, -round(min(1, ratio) * 360 * 16))
-            x += 16
-        _text(p, x, y, context, ink)
+        x += _text(p, x, y, "t/s", muted) + 7
+    if output:
+        x += _text(p, x, y, output, ink)
+        _text(p, x, y, " tok", muted)
     elif not speed:
         _text(p, x, y, label.text(), muted)
 
@@ -109,19 +90,19 @@ def _chart(p, values, accent):
     peak = max(value for _, value in values)
     if last <= first or not peak:
         return
-    points = [QPointF(153 + 182 * (t - first) / (last - first), 118 - 48 * value / peak) for t, value in values]
-    for y in (70, 94, 118):
+    points = [QPointF(110 + 86 * (t - first) / (last - first), 76 - 30 * value / peak) for t, value in values]
+    for y in (46, 61, 76):
         p.setPen(_pen(_alpha(accent, 25)))
-        p.drawLine(153, y, 335, y)
+        p.drawLine(110, y, 196, y)
     path = QPainterPath(points[0])
     for one, two in zip(points, points[1:]):
         mid = (one.x() + two.x()) / 2
         path.cubicTo(mid, one.y(), mid, two.y(), two.x(), two.y())
     region = QPainterPath(path)
-    region.lineTo(335, 120)
-    region.lineTo(153, 120)
+    region.lineTo(196, 78)
+    region.lineTo(110, 78)
     region.closeSubpath()
-    gradient = QLinearGradient(0, 62, 0, 120)
+    gradient = QLinearGradient(0, 42, 0, 78)
     gradient.setColorAt(0, _alpha(accent, 74))
     gradient.setColorAt(1, _alpha(accent, 0))
     p.fillPath(region, gradient)
@@ -130,9 +111,9 @@ def _chart(p, values, accent):
     p.drawPath(path)
     p.setPen(Qt.NoPen)
     p.setBrush(_alpha(accent, 32))
-    p.drawEllipse(points[-1], 7, 7)
+    p.drawEllipse(points[-1], 5, 5)
     p.setBrush(QColor(accent))
-    p.drawEllipse(points[-1], 3, 3)
+    p.drawEllipse(points[-1], 2.4, 2.4)
 
 
 class Details(QFrame):
@@ -141,9 +122,10 @@ class Details(QFrame):
     def __init__(self, ctx, stats):
         super().__init__()
         self.setObjectName("foxTurnDetails")
-        self.setFixedSize(364, 320)
+        self.setFixedSize(216, 224)
         self.colors = _palette(ctx.get("is_dark", False))
         self.card_id = id(ctx["card"])
+        self.refresh_stats = ctx.get("refresh_stats")
         self.streaming = ctx["streaming"]
         self.revision = 0
         self.loading = False
@@ -156,7 +138,7 @@ class Details(QFrame):
     def refresh(self, ctx, stats):
         self.stats = stats
         self.elapsed = ctx.get("elapsed")
-        self.ttft = (ctx.get("token_usage") or {}).get("ttft_ms")
+        self.ttft = stats["ttft_ms"]
         self.update()
 
     def render(self, result):
@@ -166,79 +148,78 @@ class Details(QFrame):
         self.loading = False
         if not data and self.streaming and self.record:
             return
+        changed = self.record != data
         self.record = data
         statuses = {"running": "运行中", "completed": "已完成", "failed": "失败", "cancelled": "已取消"}
         self.status = statuses.get(data["status"], data["status"]) if data else "消息统计"
         self.update()
+        if changed and self.streaming and self.isVisible() and self.refresh_stats:
+            self.refresh_stats()
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         bg, ink, sub, border, accent = self.colors
-        gradient = QLinearGradient(320, 0, 260, 132)
-        gradient.setColorAt(0, _alpha(accent, 22))
+        gradient = QLinearGradient(180, 0, 140, 80)
+        gradient.setColorAt(0, _alpha(accent, 24))
         gradient.setColorAt(1, _alpha(accent, 0))
-        rect = QRectF(0.5, 0.5, 363, 310)
+        rect = QRectF(0.5, 0.5, 215, 215)
         p.setPen(_pen(border))
         p.setBrush(QColor(bg))
-        p.drawRoundedRect(rect, 18, 18)
+        p.drawRoundedRect(rect, 13, 13)
         p.setPen(Qt.NoPen)
         p.setBrush(gradient)
-        p.drawRoundedRect(rect, 18, 18)
+        p.drawRoundedRect(rect, 13, 13)
         p.setBrush(QColor(bg))
-        p.drawPolygon(QPolygonF([QPointF(172, 309), QPointF(182, 319), QPointF(192, 309)]))
-        _line(p, border, (173, 311), (182, 319), (191, 311))
+        p.drawPolygon(QPolygonF([QPointF(100, 215), QPointF(108, 223), QPointF(116, 215)]))
+        _line(p, border, (100, 215), (108, 223), (116, 215))
         self._header(p, ink, sub, accent)
         s = self.stats
-        _text(p, 22, 63, "整轮平均速度" if s["average"] else "生成速度", sub, 12)
-        width = _text(p, 20, 98, s["speed"], ink, 37, True, width=100)
+        _text(p, 14, 42, "整轮均速" if s["average"] else "生成速度", sub, 11)
+        width = _text(p, 13, 65, s["speed"], ink, 25, True, width=69)
         if s["speed"] != "—":
-            _text(p, 26 + width, 105, "t/s", accent, 14, True)
+            _text(p, 17 + width, 69, "t/s", accent, 11, True)
         if len(s["series"]) >= 2:
             _chart(p, s["series"], accent)
         else:
-            _text(p, 341, 91, "等待采样" if self.streaming else "本轮无曲线采样", sub, 12, right=True)
+            _text(p, 202, 61, "等待采样" if self.streaming else "暂无曲线", sub, 11, right=True)
         self._context(p, sub, ink, accent)
-        for y in (134, 260):
+        for y in (87, 181):
             p.setPen(_pen(border))
-            p.drawLine(22, y, 342, y)
+            p.drawLine(14, y, 202, y)
+
         columns = (
-            ("首字延迟", f"{self.ttft:,.0f} ms" if self.ttft else "—"),
-            ("输出量", s["output"] + " tokens" if s["output"] != "—" else "—"),
-            ("整轮耗时", f"{self.elapsed:.2f} s" if self.elapsed is not None else "—"),
+            (14, "首字", f"{self.ttft / 1000:.2f}s" if self.ttft else "—", 53),
+            (76, "本轮输出", s["output"], 65),
+            (150, "耗时", f"{self.elapsed:.1f}s" if self.elapsed is not None else "—", 53),
         )
-        for index, (caption, value) in enumerate(columns):
-            x = 22 + index * 113
-            if index:
-                p.setPen(_pen(border))
-                p.drawLine(x - 15, 206, x - 15, 243)
-            _text(p, x, 212, caption, sub, 12)
-            _text(p, x, 235, value, ink, 15, True, width=99)
+        for x, caption, value, space in columns:
+            _text(p, x, 143, caption, sub, 11)
+            _text(p, x, 162, value, ink, 13, True, width=space)
         if self.record:
             count = self.record["context"]["sends"]
             tools = self.record["evidence"]
-            failed = f"（失败 {tools['failed']}）" if tools["failed"] else ""
+            failed = f" ({tools['failed']}失败)" if tools["failed"] else ""
             permissions = self.record["permissions"]
-            _text(p, 22, 284, f"请求  {count} 次", sub, 12)
-            _text(p, 132, 284, f"工具  {tools['results']} 次" + failed, sub, 12, width=120)
-            _text(p, 342, 284, f"审批  {permissions['requested']} 次", sub, 12, right=True)
+            _text(p, 14, 198, f"请求 {count}", sub, 11, width=46)
+            _text(p, 68, 198, f"工具 {tools['results']}" + failed, sub, 11, width=84)
+            _text(p, 202, 198, f"审批 {permissions['requested']}", sub, 11, right=True, width=46)
         else:
-            _text(p, 22, 284, "正在读取运行记录…" if self.status == "读取中" else "本轮暂无 Fox 运行记录", sub, 12)
+            _text(p, 14, 198, "正在读取运行记录…" if self.status == "读取中" else "本轮暂无 Fox 运行记录", sub, 11)
         p.end()
 
     def _header(self, p, ink, sub, accent):
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(accent))
-        p.drawPolygon(QPolygonF([QPointF(20, 17), QPointF(30, 22), QPointF(40, 17),
-                                 QPointF(37, 29), QPointF(30, 35), QPointF(23, 29)]))
+        p.drawPolygon(QPolygonF([QPointF(14, 12), QPointF(22, 16), QPointF(30, 12),
+                                 QPointF(28, 22), QPointF(22, 27), QPointF(16, 22)]))
         p.setBrush(_alpha("#ffffff", 145))
-        p.drawPolygon(QPolygonF([QPointF(23, 29), QPointF(30, 35), QPointF(37, 29)]))
-        _text(p, 49, 26, "Fox Runtime" if self.record else "DriFox", ink, 14, True)
-        _text(p, 150 if self.record else 111, 26, "/   本轮统计", sub, 11)
+        p.drawPolygon(QPolygonF([QPointF(16, 22), QPointF(22, 27), QPointF(28, 22)]))
+        _text(p, 36, 19, "Fox Runtime" if self.record else "DriFox", ink, 13, True)
         color = {"已完成": "#27b887", "运行中": accent, "失败": "#ed6357"}.get(self.status, sub)
         p.setBrush(QColor(color))
-        p.drawEllipse(QPointF(294, 26), 3.3, 3.3)
-        _text(p, 343, 26, self.status, sub, 12, right=True, width=44)
+        width = _text(p, 202, 19, self.status, sub, 11, right=True, width=48)
+        p.drawEllipse(QPointF(194 - width, 19), 3, 3)
 
     def _context(self, p, sub, ink, accent):
         s = self.stats
@@ -247,23 +228,23 @@ class Details(QFrame):
         estimate = "≈" if s["projected"] else ""
         limit = s["limit"]
         ratio = count / limit if limit and count else None
-        caption = "当前上下文" if self.streaming else "末次请求上下文"
-        width = _text(p, 22, 157, caption, ink, 12, True)
+        _text(p, 14, 104, "上下文", ink, 11, True)
+        width = 0
         if ratio is not None:
             percent = format_percentage(ratio, self.streaming, s)
-            _text(p, 30 + width, 157, percent, accent, 12, True, width=48)
+            width = _text(p, 51, 104, percent, accent, 11, True, width=45)
         value = f"{estimate}{count:,}" if count else "—"
-        _text(p, 342, 157, value + (f"  /  {limit:,}" if limit else " tokens"), sub, 13, right=True, width=188)
+        _text(p, 202, 104, value + (f" / {limit:,}" if limit else " tok"), sub, 11, right=True, width=147 - width)
         if ratio is not None:
             p.setPen(Qt.NoPen)
-            for i in range(50):
-                segment = QRectF(22 + i * 6.43, 174, 4.55, 10)
+            for i in range(32):
+                segment = QRectF(14 + i * 5.94, 117, 4, 8)
                 p.setBrush(_alpha(accent, 28))
-                p.drawRoundedRect(segment, 1.8, 1.8)
-                fill = min(1.0, max(0.0, ratio * 50 - i))
+                p.drawRoundedRect(segment, 1.6, 1.6)
+                fill = min(1.0, max(0.0, ratio * 32 - i))
                 if fill:
                     segment.setWidth(segment.width() * fill)
                     p.setBrush(QColor(accent))
-                    p.drawRoundedRect(segment, 1.8, 1.8)
+                    p.drawRoundedRect(segment, 1.6, 1.6)
         else:
-            _text(p, 22, 180, "未记录上下文用量或容量", sub, 11)
+            _text(p, 14, 121, "未记录上下文用量或容量", sub, 10)

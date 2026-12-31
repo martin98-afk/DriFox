@@ -761,7 +761,7 @@ class MyCustomWindow(QWidget):
 
 `provider(ctx)` 在 Qt 主线程读取卡片快照，返回带 `text` 的字典或返回 `None` 隐藏条目。插件晚于卡片加载、热更新或卸载时，已挂载卡片也会刷新。长耗时查询应延迟到用户悬停后异步执行。
 
-- `ctx` 提供 `session_id`、`turn_id`、`model_name`、`elapsed`、`token_usage`、`waiting`、`streaming`。流式采样还提供 `live_text`、`live_text_delta`、`live_gen_s`。工具调用可能早于正文，不应把空正文视为回合结束。
+- `ctx` 提供 `session_id`、`turn_id`、`model_name`、`elapsed`、`token_usage`、`waiting`、`streaming`。流式采样还提供 `live_text`、`live_text_delta`、`live_gen_s`。`completed_tools` 是卡片已收到结果的工具调用数。工具调用可能早于正文，不应把空正文视为回合结束。异步读数到达后可在 UI 线程调用 `ctx["refresh_stats"]()`，刷新仍在运行的原卡片。
 - `metadata.on_click(ctx)` 处理点击，模型条目可调用 `ctx["select_model"]()`。自定义悬停预览用 `metadata.tooltip_factory(ctx)` 返回 QWidget，宿主管理显示和收起。
 - `metadata.paint(painter, label, decoration, dark)` 可绘制图形，`decoration` 来自 provider 返回值。`extra_width` 预留图标空间，`elide` 允许长文本中间省略。`immediate=True` 表示落定后无需延迟补刷。
 

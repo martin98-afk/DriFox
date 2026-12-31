@@ -172,6 +172,8 @@ class SessionModel(ModelExchange):
             activity=activity,
             calls=calls,
             usage=usage,
+            elapsed_ms=self._last_llm_elapsed_ms,
+            ttft_ms=self._last_ttft_ms,
             limit=budget,
             reasoning=self._get_reasoning_content(),
         )

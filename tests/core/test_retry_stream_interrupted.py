@@ -118,9 +118,9 @@ def test_worker_snapshot_tracks_retry_until_connection_recovers(monkeypatch):
     worker.retry_resolved.emit = capture
     assert worker._make_api_call([{"role": "user", "content": "hi"}]) == (True, True)
     assert snapshots == [
-        (("ServerOverload", 1, 2, 5), None),
-        (("ServerOverload", 1, 2, 2), None),
-        (("ServerOverload", 1, 2, -2), None),
+        (("ServerOverload", 1, 5, 5), None),
+        (("ServerOverload", 1, 5, 2), None),
+        (("ServerOverload", 1, 5, -2), None),
         (None, None),
     ]
 

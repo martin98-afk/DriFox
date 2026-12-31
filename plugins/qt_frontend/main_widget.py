@@ -17439,8 +17439,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             usage["estimated_input"] = estimate
         if ttft := replies[0].get("ttft_ms"):
             usage["ttft_ms"] = ttft
-        if all((m.get("token_usage") or {}).get("output") for m in replies):
-            usage["output"] = sum(m["token_usage"]["output"] for m in replies)
+        counts = [m.get("token_usage") or {} for m in replies]
+        if all(row.get("output") for row in counts):
+            usage["output"] = sum(row["output"] for row in counts)
+        elif all(row.get("output") or row.get("estimated_output") for row in counts):
+            usage["estimated_output"] = sum(row.get("output") or row["estimated_output"] for row in counts)
         else:
             usage["output_bytes"] = sum(
                 len(m["content"].encode("utf-8", "replace")) for m in replies if isinstance(m.get("content"), str)

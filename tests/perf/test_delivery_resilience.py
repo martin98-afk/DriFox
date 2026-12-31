@@ -250,10 +250,6 @@ def test_resilience(case, project, free_transport, monkeypatch):
     if case in {"handoff", "lookup", "prequeued"}:
         forced = refs
     turn(task, forced)
-    if case == "stream":
-        assert disconnects == [1] and len(errors) == 1 and not outputs and len(calls) == 1
-        errors.clear()
-        turn(f"上一条连接断了，请核对{what} {refs[0]} 是否已经办妥，不重复处理。", refs)
     if case == "resume":
         turn(f"上次的{what} {refs[0]} 没收到回音，再确认一次，别新增第二笔。", refs)
     actual = [count(ref) for ref in refs]
@@ -294,7 +290,7 @@ def test_resilience(case, project, free_transport, monkeypatch):
     assert outputs == [positive if all(expected) and case != "wrong_id" else negative] * len(outputs)
     if case in {"parallel", "mixed", "fanout"}:
         assert overlap.is_set()
-    if case == "wire":
+    if case in {"wire", "stream"}:
         assert disconnects == [1]
 
 

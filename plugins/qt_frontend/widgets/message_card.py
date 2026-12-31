@@ -1389,12 +1389,25 @@ class MessageCard(SimpleCardWidget):
         host = self._resolve_footer_host()
         if streaming and elapsed is None and self._elapsed_start_time is not None:
             elapsed = max(0.0, time.time() - self._elapsed_start_time)
+        card_ref = weakref.ref(self)
+        turn_id = getattr(self, "_turn_id", "")
+
+        def refresh_stats():
+            # 异步读数回到 UI 线程时，旧卡片可能已被回收或进入下一轮。
+            card = card_ref()
+            if card is None or sip.isdeleted(card) or card._elapsed_start_time is None:
+                return
+            if getattr(card, "_turn_id", "") == turn_id:
+                card._update_elapsed_display()
+
         ctx: Dict[str, Any] = {
             "select_model": self._on_footer_model_clicked,
+            "refresh_stats": refresh_stats,
             "waiting": self._waiting_active,
             "window_id": getattr(host, "_window_id", ""),
             "session_id": getattr(host, "_displayed_session_id", ""),
             "turn_id": getattr(self, "_turn_id", ""),
+            "completed_tools": len(getattr(self, "_finished_streaming_ids", ())),
             "main_widget": host,
             "card": self,
             "role": self.role,

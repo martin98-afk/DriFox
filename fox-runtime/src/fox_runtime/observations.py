@@ -64,8 +64,26 @@ class _Run:
                 if event["stage"] == "send":
                     self.context["sends"] += 1
                     tokens = audit.ledgers[event["ledger"]][2].request_tokens
+                    # 工具结果到达与下一次请求投影是两个事件。读者用此计数排除旧快照。
+                    self.context["results_at_send"] = self.evidence["results"]
+                    self.context["prior_output_tokens"] = self.context.get("output_tokens", 0)
                     self.context["last_request_tokens"] = tokens
                     self.context["estimated_request_tokens"] += tokens
+            elif kind == "usage":
+                usage = event["reported"]
+                elapsed = usage.get("elapsed_ms", 0)
+                ttft = usage.get("ttft_ms", 0)
+                if ttft > 0:
+                    self.context.setdefault("ttft_ms", ttft)
+                output = usage.get("completion_tokens")
+                if not output and usage.get("estimated_output", 0) > 0:
+                    output = usage["estimated_output"]
+                    self.context["output_is_estimate"] = True
+                if isinstance(output, int) and output > 0:
+                    self.context["output_tokens"] = self.context.get("output_tokens", 0) + output
+                    if elapsed > ttft > 0:
+                        self.context["timed_tokens"] = self.context.get("timed_tokens", 0) + output
+                        self.context["generation_ms"] = self.context.get("generation_ms", 0) + elapsed - ttft
             elif kind == "verification" and event["category"] == "write":
                 key = event["call"]
                 # A reused tool id is ambiguous, so never present it as a verified write.

@@ -127,18 +127,19 @@ def test_empty_and_narrow_footer(qtbot, registry):
     assert card._footer_stat_labels["fox-model"].toolTip().startswith("DeepSeek-V3.2-Speciale-Long-Context")
 
 
-def test_footer_shortens_only_repeated_namespace(qtbot, registry):
+def test_footer_compact_model_preserves_selection_and_full_name(qtbot, registry):
     full_id = "deepseek/deepseek-v4.1-flash"
     card = _card(qtbot, full_id)
     model = card._footer_stat_labels["fox-model"]
-    assert model.text() == "deepseek-v4.1-flash"
+    assert model.text() == "deepsee…-flash"
     assert model.toolTip().startswith(full_id)
     assert not model.font().bold()
     with qtbot.waitSignal(card.modelLabelClicked) as signal:
         qtbot.mouseClick(model, Qt.LeftButton)
     assert signal.args[0] == full_id
     card.set_model_name("team-a/deepseek-v4.1-flash")
-    qtbot.waitUntil(lambda: model.text() == "team-a/deepseek-v4.1-flash", timeout=1000)
+    qtbot.waitUntil(lambda: model.text() == "team-a/…-flash", timeout=1000)
+    assert model.toolTip().startswith("team-a/deepseek-v4.1-flash")
     card.set_model_name("Qwen/qwen-3")
     assert model.text() == "qwen-3"
     assert model.toolTip().startswith("Qwen/qwen-3")
@@ -389,7 +390,7 @@ def test_fox_turn_preview_uses_hover_only_and_dismisses(qtbot, registry, qapp, m
     card.set_meta_info(token_usage={"total": 99999})
     label = card._footer_stat_labels["stats"]
     qtbot.waitUntil(label.isVisible)
-    assert label.text() == "80.0 t/s  ·  上下文 3.2k"
+    assert label.text() == "80.0 t/s  ·  160 tok"
     read.assert_not_called()
     qapp.sendEvent(label, QEvent(QEvent.Enter))
     qapp.sendEvent(label, QEvent(QEvent.Leave))
@@ -465,13 +466,13 @@ def test_fox_stream_estimates_do_not_replace_reported_usage(qtbot):
     plugin = import_module("plugins.fox-insights.ui").Insights({})
     card = _card(qtbot)
     ctx = dict(card=card, role="assistant", streaming=True, live_text="abcd", live_text_delta="abcd", live_gen_s=1)
-    assert plugin.footer(ctx)["text"] == "≈1.0 t/s"
+    assert plugin.footer(ctx)["text"] == "≈1.0 t/s  ·  ≈1 tok"
     ctx.update(live_text="abcdefghi", live_text_delta="efghi")
-    assert plugin.footer(ctx)["text"] == "≈3.0 t/s"
+    assert plugin.footer(ctx)["text"] == "≈3.0 t/s  ·  ≈3 tok"
     ctx.update(streaming=False, elapsed=2, token_usage={"output": 22, "input": 420})
-    assert plugin.footer(ctx)["text"] == "11.0 t/s  ·  上下文 420"
+    assert plugin.footer(ctx)["text"] == "11.0 t/s  ·  22 tok"
     ctx.update(token_usage={"estimated_input": 510, "output_bytes": 60})
-    assert plugin.footer(ctx)["text"] == "≈7.5 t/s  ·  上下文 ≈510"
+    assert plugin.footer(ctx)["text"] == "≈7.5 t/s  ·  ≈15 tok"
 
 def test_no_builtin_footer_values_when_no_plugin(qtbot, monkeypatch):
     monkeypatch.setattr(UIPluginRegistry, "_instance", UIPluginRegistry())
@@ -484,7 +485,7 @@ def test_no_builtin_footer_values_when_no_plugin(qtbot, monkeypatch):
 def test_live_footer_unmount_and_replacement(qtbot, registry):
     card = _card(qtbot)
     card.set_meta_info(elapsed=72, token_usage={"input": 23552, "output": 940, "limit": 131072})
-    assert card._footer_stat_labels["fox-insights"].text().endswith("18%")
+    assert card._footer_stat_labels["fox-insights"].text().endswith("940 tok")
     registry.unload_plugin("fox-insights")
     qtbot.waitUntil(lambda: not card._footer_stat_labels)
     assert card._footer_divider.isHidden()
@@ -511,9 +512,10 @@ def test_fox_narrow_layout_dark_preview_and_stream_curve(qtbot, registry, monkey
     assert "…" in card._footer_stat_labels["fox-model"].text()
     qtbot.keyClick(label, Qt.Key_Space)
     tip = label._tip
+    assert tip.width() <= 220 and tip.height() <= 225
     assert len(tip.stats["series"]) >= 2
     assert tip.grab().toImage().pixelColor(20, 20).lightness() < 128
-    assert label.text() == "80.0 t/s  ·  18%"
+    assert label.text() == "80.0 t/s  ·  160 tok"
     assert tip.stats["output"] == "160"
 
 
@@ -530,7 +532,7 @@ def test_stream_footer_after_registry_hot_patch(qtbot, registry):
     assert card._footer_stat_labels["fox-elapsed"].isVisible()
     assert card._footer_stat_labels["fox-insights"].text() == "— t/s"
     card.set_meta_info(token_usage={"total": 1234, "live_limit": 4096})
-    assert card._footer_stat_labels["fox-insights"].text() == "— t/s  ·  ≈30%"
+    assert card._footer_stat_labels["fox-insights"].text() == "— t/s"
     registry.unload_plugin("fox-insights")
     qtbot.waitUntil(lambda: not card._footer_stat_labels)
     assert card._footer_divider.isHidden()
@@ -565,8 +567,19 @@ def test_fox_percentage_uses_last_request_and_output_counts_entire_turn(qtbot):
     ])
     plugin = import_module("plugins.fox-insights.ui").Insights({})
     ctx = dict(card=_card(qtbot), role="assistant", streaming=False, elapsed=4, token_usage=usage)
-    assert plugin.footer(ctx)["text"] == "25.0 t/s  ·  20%"
+    assert plugin.footer(ctx)["text"] == "25.0 t/s  ·  100 tok"
     assert plugin.sample(ctx)["output"] == "100"
+    assert plugin.sample(ctx)["context"] == 4000
+
+    # 缺用量的工具轮与有用量的正文混合时，输入和工具结果都不计入本轮输出。
+    partial = OpenAIChatToolWindow._reply_usage([
+        {"role": "assistant", "token_usage": {"input": 5500, "estimated_output": 15}},
+        {"role": "tool", "content": "很长的返回值" * 1000},
+        {"role": "assistant", "token_usage": {"input": 17000, "limit": 20000, "output": 85}},
+    ])
+    assert partial["estimated_output"] == 100 and "output" not in partial
+    ctx["token_usage"] = partial
+    assert plugin.footer(ctx)["text"] == "≈25.0 t/s  ·  ≈100 tok"
 
 
 def test_live_context_tracks_only_output_since_latest_snapshot(qtbot):
@@ -577,7 +590,7 @@ def test_live_context_tracks_only_output_since_latest_snapshot(qtbot):
         card=_card(qtbot), role="assistant", streaming=True, live_text="a" * 40,
         live_gen_s=1, token_usage={"total": 1234, "live_limit": 4096},
     )
-    assert plugin.footer(ctx)["text"] == "≈10.0 t/s  ·  ≈30.4%"
+    assert plugin.footer(ctx)["text"] == "≈10.0 t/s  ·  ≈10 tok"
     assert plugin.sample(ctx)["context"] == 1244
     ctx.update(live_text="a" * 40 + "中文", live_text_delta="中文")
     assert plugin.sample(ctx)["context"] == 1246
@@ -588,7 +601,7 @@ def test_live_context_tracks_only_output_since_latest_snapshot(qtbot):
     ctx.update(live_text=ctx["live_text"] + "abcd", live_text_delta="abcd")
     assert plugin.sample(ctx)["context"] == 901
     ctx.update(streaming=False, token_usage={"input": 800, "limit": 4000, "output": 15})
-    assert plugin.footer(ctx)["text"] == "20%"
+    assert plugin.footer(ctx)["text"] == "15 tok"
 
 
 def test_hover_refreshes_fox_while_streaming_and_stops_on_leave(qtbot, monkeypatch):
@@ -652,3 +665,69 @@ def test_hover_refreshes_fox_while_streaming_and_stops_on_leave(qtbot, monkeypat
     finally:
         release.set()
         plugin.close()
+
+
+def test_tool_loop_updates_without_hover_or_body_and_stops_reading(qtbot, registry, monkeypatch):
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    insights = import_module("plugins.fox-insights.ui")
+    clock = [0.0]
+    monkeypatch.setattr(insights, "monotonic", lambda: clock[0])
+    calls = []
+
+    def read(sid, tid):
+        calls.append((sid, tid))
+        # 第二个结果刚到时，请求尚未发出，不能把前一次读数当作第二次。
+        count = 1 if len(calls) <= 2 else 2
+        return {
+            "status": "running",
+            "context": {
+                "sends": count + 1,
+                "results_at_send": count,
+                "last_request_tokens": 6700 + count * 40,
+                "prior_output_tokens": count * 10,
+                "output_tokens": count * 10,
+                "ttft_ms": 100,
+                "generation_ms": count * 500,
+                "timed_tokens": count * 10,
+            },
+            "evidence": {"results": 2},
+        }
+
+    plugin = insights.Insights({"service.fox-runtime:turn": read})
+    registry.unload_plugin("fox-insights")
+    registry.register_footer_stat("test", "loop", plugin.footer)
+    card = _card(qtbot)
+    host = SimpleNamespace(_displayed_session_id="session")
+    monkeypatch.setattr(card, "_resolve_footer_host", lambda: host)
+    card._turn_id = "one"
+    card.start_elapsed_tracking()
+    card.append_reasoning("检查文件", defer_render=True)
+    card.set_meta_info(token_usage={"total": 8416, "live_limit": 121600})
+    assert calls == []
+    label = card._footer_stat_labels["loop"]
+    card.append_tool_result("read", {}, "结果一", tool_call_id="one")
+    card._update_elapsed_display()
+    qtbot.waitUntil(lambda: plugin.samples[card].context == 6740)
+    assert label.text().endswith("10 tok") and "%" not in label.text()
+    assert label._tip is None and "20.0 t/s" in label.text()
+    stats = plugin.sample(card._footer_stat_context(streaming=True))
+    assert stats["output"] == "10" and stats["ttft_ms"] == 100
+    card.append_tool_result("read", {}, "结果二", tool_call_id="two")
+    card._update_elapsed_display()
+    qtbot.waitUntil(lambda: not plugin.samples[card].reading)
+    assert plugin.samples[card].context == 6740
+    clock[0] += 1
+    card._update_elapsed_display()
+    qtbot.waitUntil(lambda: plugin.samples[card].context == 6780)
+    assert label.text().endswith("20 tok")
+    clock[0] += 1
+    card._update_elapsed_display()
+    assert calls == [("session", "one")] * 3
+    assert tuple(plugin.rates[card]) == ((0.5, 20.0), (1.0, 20.0))
+    card.update_content("abcd")
+    stats = plugin.sample(card._footer_stat_context(streaming=True))
+    assert stats["context"] == 6781 and stats["output"] == "≈21"
+    card.set_meta_info(elapsed=8, token_usage={"input": 2000, "limit": 10000, "output": 72})
+    assert label.text() == "9.0 t/s  ·  72 tok"

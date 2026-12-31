@@ -86,6 +86,7 @@ def test_scoped_events_are_consumable_without_grant_or_content(services):
         assert grant.begin(grant.identity, "secret-call", "secret-tool", "secret-target")
         assert grant.approve(grant.identity, "secret-call", "secret-tool", "secret-target", "secret-target")
         assert not grant.approve(grant.identity, "secret-call", "secret-tool", "secret-target", "secret-target")
+        grant.audit.usage({"completion_tokens": 15, "elapsed_ms": 1300, "ttft_ms": 300})
         grant.audit.result("secret-call", "secret-tool", True, "secret-content", [], [])
         grant.audit.project("send", [], [("tool", "secret-call", "secret-content", 21)], [], policy="private")
         grant.audit.answer("secret-answer")
@@ -96,6 +97,14 @@ def test_scoped_events_are_consumable_without_grant_or_content(services):
     assert "secret" not in json.dumps(rows) and "private" not in json.dumps(rows)
     assert rows["permissions"]["consumed"] == rows["permissions"]["approved"] == 1
     assert rows["context"]["estimated_request_tokens"] == 21
+    assert rows["context"]["results_at_send"] == 1
+    # 新请求前已有 15 个实测 Token，测试模型返回的 "answer" 缺少用量，单独估算 2 个。
+    assert rows["context"]["prior_output_tokens"] == 15
+    assert rows["context"]["output_tokens"] == 17
+    assert rows["context"]["output_is_estimate"] is True
+    assert rows["context"]["timed_tokens"] == 15
+    assert rows["context"]["generation_ms"] == 1000
+    assert rows["context"]["ttft_ms"] == 300
     assert rows["evidence"]["edges"] == 2
     assert pool[PREFIX + "summary"](sid) is None
     events = rows["hooks"]["events"]

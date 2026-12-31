@@ -82,8 +82,8 @@ def test_write_timeouts_share_one_budget(protocols, monkeypatch, protocol, calle
             with pytest.raises((UploadTimeout, openai.APITimeoutError)):
                 agent._make_api_call(MESSAGES)
         finally:
-            if agent._api_client:
-                agent._api_client.close()
+            if agent._model_channel:
+                agent._model_channel.close()
     else:
         assert collect_summary(SummaryRequest(MESSAGES, 128), cfg, protocols.resolve(protocol), lambda: False) == ""
     assert len(requests) == 2
@@ -112,6 +112,94 @@ def test_upload_is_bounded_and_cancel_stops_replay(protocols, monkeypatch, proto
     finally:
         worker._close_http_client()
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize("caller", ["main", "subagent"])
+def test_retry_stream_disconnect_after_headers_and_partial_output(protocols, monkeypatch, protocol, caller):
+    """首字前和半截正文断流都能恢复，最后一次机会成功时不能拼接旧答案。"""
+    sent, retries = [], []
+    delta, finish = {
+        "openai_chat": (
+            {"choices": [{"index": 0, "delta": {"content": "ok"}}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        ),
+        "openai_responses": (
+            {"type": "response.output_text.delta", "delta": "ok"},
+            {"type": "response.completed", "response": {"status": "completed"}},
+        ),
+        "anthropic_messages": (
+            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "ok"}},
+            {"type": "message_stop"},
+        ),
+    }[protocol]
+
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            if len(sent) > 1:
+                yield f"data: {json.dumps(delta)}\n\n".encode()
+            if len(sent) < 6:
+                failure = httpx.ReadError if len(sent) % 2 == 0 else httpx.RemoteProtocolError
+                raise failure("peer closed connection without sending complete message body (incomplete chunked read)")
+            yield f"data: {json.dumps(finish)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+    def send(_transport, request):
+        sent.append(request)
+        return httpx.Response(200, stream=Stream(), headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    cfg = config(protocol)
+    if caller == "main":
+        worker = worker_for(cfg)
+        worker.retry_status.connect(lambda *args: retries.append(args[1:3]))
+        try:
+            worker._make_api_call(MESSAGES, use_cache=False)
+            assert "".join(worker._response_chunks) == "ok"
+            assert retries == [(i, 5) for i in range(1, 6)]
+            assert worker._retry_snapshot is None
+        finally:
+            worker._close_http_client()
+    else:
+        agent = SubAgentExecutor(
+            task_id="s", agent_name="build", task_description="test", llm_config=cfg, agent_manager=None
+        )
+        agent.retry_status.connect(lambda _, message: retries.append(message))
+        try:
+            assert agent._make_api_call(MESSAGES)[0] == "ok"
+            assert len(retries) == 5 and "5/5" in retries[-1]
+        finally:
+            if agent._model_channel:
+                agent._model_channel.close()
+    assert len(sent) == 6
+
+
+@pytest.mark.parametrize("failure", [httpx.ReadError, httpx.RemoteProtocolError])
+def test_repeated_empty_disconnect_keeps_last_partial_response(protocols, monkeypatch, failure):
+    worker = worker_for(config("openai_chat"))
+    sent = []
+
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            if len(sent) == 1:
+                yield b'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'
+            raise failure("incomplete chunked read")
+
+    def send(_transport, request):
+        sent.append(request)
+        return httpx.Response(200, stream=Stream(), headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    try:
+        with pytest.raises(failure, match="incomplete chunked read"):
+            worker._make_api_call(MESSAGES, use_cache=False)
+        assert len(sent) == 6
+        assert "".join(worker._response_chunks) == "partial"
+        assert worker._build_response_message_sequence()[-1]["content"] == "partial"
+    finally:
+        worker._close_http_client()
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
@@ -158,7 +246,7 @@ def test_no_replay_after_delivery_or_silent_truncation(protocols, monkeypatch, p
 
 @pytest.mark.parametrize(
     ("status", "label", "count"),
-    [(401, "认证失败", 1), (429, "速率限制", 3), (503, "服务繁忙", 3), (0, "代理连接失败", 3)],
+    [(401, "认证失败", 1), (429, "速率限制", 6), (503, "服务繁忙", 6), (0, "代理连接失败", 6)],
 )
 def test_anthropic_error_status_and_backoff(protocols, monkeypatch, status, label, count):
     worker = worker_for(config("anthropic_messages"))
@@ -183,7 +271,7 @@ def test_anthropic_error_status_and_backoff(protocols, monkeypatch, status, labe
         assert len(sent) == count
         assert messages[0].startswith(f"[{label}]")
         if status == 429:
-            assert delays == [12, 12]
+            assert delays == [12] * (count - 1)
     finally:
         worker._close_http_client()
 
@@ -298,7 +386,8 @@ def test_anthropic_auth_refresh_and_cache_fallback_share_cap(protocols, monkeypa
     cfg = config("anthropic_messages")
     worker = worker_for(cfg)
     sent = []
-    statuses = iter([401, 400, 503])
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    statuses = iter([401, 400, 503, 503, 503, 503])
 
     def send(_transport, request):
         sent.append((request.headers.get_list("authorization"), request.read()))
@@ -313,8 +402,8 @@ def test_anthropic_auth_refresh_and_cache_fallback_share_cap(protocols, monkeypa
     try:
         with pytest.raises(RuntimeError, match="503"):
             worker._make_api_call(MESSAGES, use_cache=False)
-        assert [headers for headers, _ in sent] == [["Bearer unused"], ["Bearer refreshed"], ["Bearer refreshed"]]
-        assert [b"cache_control" in body for _, body in sent] == [True, True, False]
+        assert [headers for headers, _ in sent] == [["Bearer unused"]] + [["Bearer refreshed"]] * 5
+        assert [b"cache_control" in body for _, body in sent] == [True, True] + [False] * 4
     finally:
         worker._close_http_client()
 
@@ -618,8 +707,8 @@ def test_proxy_switch_during_backoff_routes_next_post_to_new_proxy(protocols, mo
             new.shutdown()
             if caller == "main":
                 worker._close_http_client()
-            elif worker._api_client:
-                worker._api_client.close()
+            elif worker._model_channel:
+                worker._model_channel.close()
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
@@ -636,11 +725,11 @@ def test_network_retry_rebuilds_pool_even_when_proxy_port_unchanged(protocols, m
     try:
         with pytest.raises((httpx.ConnectTimeout, openai.APITimeoutError)):
             worker._make_api_call(MESSAGES, use_cache=False)
-        assert len(attempts) == 3
-        assert len({transport for transport, _ in attempts}) == 3
-        first, second, last = (limits for _, limits in attempts)
-        assert first["connect"] > second["connect"] == last["connect"] == 10
-        assert first["read"] == second["read"] == last["read"]
+        assert len(attempts) == 6
+        assert len({transport for transport, _ in attempts}) == len(attempts)
+        first, *reconnects = (limits for _, limits in attempts)
+        assert all(first["connect"] > limits["connect"] == 10 for limits in reconnects)
+        assert all(first["read"] == limits["read"] for limits in reconnects)
     finally:
         worker._close_http_client()
 
@@ -661,7 +750,7 @@ def test_proxy_503_is_not_a_model_service_error(protocols, monkeypatch, protocol
         with pytest.raises((httpx.ProxyError, openai.APIConnectionError)) as caught:
             worker._make_api_call(MESSAGES, use_cache=False)
         worker._handle_error(caught.value)
-        assert retries == [("代理连接失败（503）", 1, 2), ("代理连接失败（503）", 2, 2)]
+        assert retries == [("代理连接失败（503）", i, 5) for i in range(1, 6)]
         assert len(errors) == 1 and errors[0].startswith("[代理连接失败（503）]")
         assert worker._retry_snapshot is None
     finally:
