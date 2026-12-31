@@ -818,7 +818,8 @@ class FooterStatInfo:
             provider 应消费 delta 做增量累加，避免每拍对整段（可达数万字）重新
             编码 —— 耗时随流式长度线性增长。老 provider 不消费 delta 也完全兼容。
         priority: 优先级（同 stat_id 时高者覆盖低者；显示顺序同值按注册序）
-        metadata: 附加元数据
+        metadata: 可选 elide 在空间不足时缩写文本，on_click(ctx) 激活动作，
+            tooltip_factory(ctx) 按需返回悬停内容 QWidget。ctx["select_model"]() 请求切换到本条消息的模型。
     """
 
     plugin_name: str

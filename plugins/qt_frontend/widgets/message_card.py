@@ -36,6 +36,7 @@ from PyQt5.QtCore import (
     QElapsedTimer,
     QEvent,
     QObject,
+    QPoint,
     QPointF,
     QSize,
     Qt,
@@ -81,7 +82,6 @@ from ..utils.design_tokens import (
 from ..utils.scroll_tuning import is_scroll_active, scroll_wheel_to
 from ._bounded_caches import remember_tool_markdown
 from .custom_title_bar import CustomTabButton, TabHoverSyncHost, TabIndicatorController
-from .elided_label import _ElidedLabel
 from .flow_layout import FlowLayout
 from .height_commit_batch import SELF_WRITE_GUARD_S as _SELF_WRITE_GUARD_S
 from .height_commit_batch import write_viewer_height
@@ -492,6 +492,179 @@ class _WaitingIndicator(QWidget):
         )
 
 
+class _FooterStatLabel(QLabel):
+    preview = pyqtSignal()
+    clicked = pyqtSignal()
+    _full = ""
+    _clickable = False
+
+    _decoration = None
+    _extra = 0
+
+    def set_value(self, text, info, decoration):
+        metadata = info.metadata
+        self._entry = weakref.ref(info)
+        extra = metadata.get("extra_width", 0)
+        if self._extra != extra:
+            self._extra = extra
+            self.updateGeometry()
+        if self._decoration != decoration:
+            self._decoration = decoration
+            self.update()
+        clickable = callable(metadata.get("on_click"))
+        if self._clickable != clickable:
+            self._clickable = clickable
+            self.setCursor(Qt.PointingHandCursor if clickable else Qt.ArrowCursor)
+        self.enable_preview(callable(metadata.get("tooltip_factory")))
+        focus = Qt.StrongFocus if self._uses_hover_card or clickable else Qt.NoFocus
+        if self.focusPolicy() != focus:
+            self.setFocusPolicy(focus)
+            self.setObjectName("footerStatAction" if focus else "")
+        full = text if metadata.get("elide") else ""
+        if self._full != full:
+            self._full = full
+            self.setAccessibleName(text if full else "")
+            self.updateGeometry()
+        if full:
+            text = self.fontMetrics().elidedText(full, Qt.ElideMiddle, max(18, self.width() - self._extra))
+        if self.text() != text:
+            self.setText(text)
+
+    def minimumSizeHint(self):
+        if self._full:
+            return QSize(18 + self._extra, super().minimumSizeHint().height())
+        return self.sizeHint()
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        width = self.fontMetrics().horizontalAdvance(self._full) + 2 if self._full else hint.width()
+        return QSize(width + self._extra, hint.height() + (5 if self._extra else 0))
+
+    def paintEvent(self, event):
+        entry = getattr(self, "_entry", None)
+        info = entry() if entry else None
+        paint = info.metadata.get("paint") if info else None
+        if callable(paint):
+            from ..utils.theme_manager import theme_manager
+
+            painter = QPainter(self)
+            try:
+                paint(painter, self, self._decoration, not theme_manager.is_light_theme())
+                return
+            except Exception:
+                logger.exception("[MessageCard] 页脚绘制失败")
+            finally:
+                painter.end()
+        super().paintEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._full:
+            self.setText(self.fontMetrics().elidedText(self._full, Qt.ElideMiddle, max(18, event.size().width() - self._extra)))
+
+    def mousePressEvent(self, event):
+        if self._clickable and event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        else:
+            super().mousePressEvent(event)
+
+    _tip = None
+    _delay = None
+    _uses_hover_card = False
+
+    def enable_preview(self, enabled):
+        if enabled == self._uses_hover_card:
+            return
+        self._uses_hover_card = enabled
+        if not enabled:
+            self.dismiss()
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.update()
+        if self._uses_hover_card and self._tip is None:
+            if self._delay is None:
+                self._delay = QTimer(self)
+                self._delay.setSingleShot(True)
+                self._delay.timeout.connect(self.preview)
+            self._delay.start(260)
+
+    def leaveEvent(self, event):
+        self.dismiss()
+        self.update()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self.dismiss()
+        super().hideEvent(event)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        if self._uses_hover_card and event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason):
+            self.preview.emit()
+
+    def focusOutEvent(self, event):
+        self.dismiss()
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape and self._tip is not None:
+            self.dismiss()
+        elif self._clickable and event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.clicked.emit()
+        elif self._uses_hover_card and event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.preview.emit()
+        else:
+            super().keyPressEvent(event)
+
+    def dismiss(self):
+        if self._delay is not None:
+            self._delay.stop()
+        tip, self._tip = self._tip, None
+        if tip is not None:
+            self.window().removeEventFilter(self)
+            tip.removeEventFilter(self)
+            tip.hide()
+            tip.deleteLater()
+            self.update()
+
+    def show_preview(self, tip):
+        self.dismiss()
+        self._tip = tip
+        self.update()
+        tip.setParent(self, Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowTransparentForInput)
+        tip.setAttribute(Qt.WA_TransparentForMouseEvents)
+        tip.setAttribute(Qt.WA_TranslucentBackground)
+        tip.setAttribute(Qt.WA_ShowWithoutActivating)
+        tip.installEventFilter(self)
+        self.window().installEventFilter(self)
+        tip.adjustSize()
+        self._place_tip()
+        tip.show()
+
+    def eventFilter(self, obj, event):
+        if obj is self._tip:
+            if event.type() == QEvent.Resize:
+                self._place_tip()
+            elif event.type() == QEvent.Close:
+                self.dismiss()
+        elif event.type() in (QEvent.Move, QEvent.Resize, QEvent.WindowDeactivate):
+            self.dismiss()
+        return False
+
+    def _place_tip(self):
+        tip = self._tip
+        pos = self.mapToGlobal(QPoint(0, 0))
+        screen = QApplication.screenAt(pos) or self.screen()
+        bounds = screen.availableGeometry().adjusted(6, 6, -6, -6)
+        x = pos.x() + (self.width() - tip.width()) // 2
+        y = pos.y() - tip.height() - 6
+        if y < bounds.top():
+            y = pos.y() + self.height() + 6
+        tip.move(max(bounds.left(), min(x, bounds.right() - tip.width())),
+                 max(bounds.top(), min(y, bounds.bottom() - tip.height())))
+
+
 class MessageCard(SimpleCardWidget):
     IMAGE_STRIP_MIN_HEIGHT = 86
     # 文件热重载保留旧卡片实例，兼容构造时还没有此字段的消息。
@@ -598,12 +771,10 @@ class MessageCard(SimpleCardWidget):
         self._message_index: Optional[int] = None  # 用于卡片差异和撤销功能：消息在 session.messages 中的索引
         # 底部元信息栏（助手卡片）
         self._footer_bar: Optional[QWidget] = None
-        self._footer_model_label: Optional[QLabel] = None
-        self._footer_elapsed_label: Optional[QLabel] = None
         # 等待首字指示器（纯 Qt 层）：首个 chunk 前显示，见 _show_waiting_indicator
         self._waiting_indicator: Optional[_WaitingIndicator] = None
         self._waiting_active = False
-        # 顺序固定为模型、耗时、插件统计。空项只保留位置，首次有文字时创建控件。
+        # 按插件注册优先级排列。空项只保留位置，首次有文字时创建控件。
         self._footer_left_items: List[Tuple[Optional[QLabel], Optional[QLabel]]] = []
         # 插件注册的页脚信息项（footer_stat 槽位）：{stat_id: QLabel}
         self._footer_stat_labels: Dict[str, QLabel | None] = {}
@@ -963,14 +1134,6 @@ class MessageCard(SimpleCardWidget):
         """返回透明色，让 CSS background-color 透出"""
         return QColor(0, 0, 0, 0)
 
-    def _get_footer_model_text(self) -> str:
-        """仅省略与模型名开头重复的命名空间，切换配置仍使用完整 ID。"""
-        full_name = self.model_name or ""
-        namespace, _, model = full_name.partition("/")
-        if namespace and "/" not in model and model.casefold().startswith(namespace.casefold() + "-"):
-            return model
-        return full_name
-
     def set_model_name(self, model_name: str, provider_name: str = None, config_id: str = None):
         """设置模型名称显示（用于助手卡片）
 
@@ -988,7 +1151,6 @@ class MessageCard(SimpleCardWidget):
             self.provider_name = provider_name
         if config_id is not None:
             self._provider_config_id = config_id
-        footer_text = self._get_footer_model_text()
         if hasattr(self, "_ts_label"):
             self._ts_label.setText(model_name)
             self._ts_label.setVisible(True)
@@ -1004,39 +1166,14 @@ class MessageCard(SimpleCardWidget):
                 }}
                 """
             )
-        # 同步到底部元信息栏
-        self._set_footer_model(footer_text)
-        self._refresh_footer_separators()
+        self._refresh_footer_stats(streaming=getattr(self, "_footer_stat_streaming", False))
 
-    def _set_footer_model(self, text: str) -> None:
-        if self._footer_bar is None:
-            return
-        label = self._footer_model_label
-        if label is None:
-            label = _ElidedLabel(text, self._footer_bar)
-            label.setObjectName("footerModel")
-            label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-            label.setMinimumWidth(18)
-            label.setCursor(Qt.PointingHandCursor)
-            label.mousePressEvent = self._on_footer_model_clicked
-            self._footer_meta.insertWidget(0, label)
-            self._footer_left_items[0] = (None, label)
-            self._footer_model_label = label
-            install_hover_tooltip(label)
-        else:
-            label.setText(text)
-        label.setToolTip(f"{self.model_name}\n点击切换到目标模型配置")
-        label.show()
-
-    def _ensure_footer_value(self, index: int) -> QLabel:
+    def _ensure_footer_value(self, index: int) -> _FooterStatLabel:
         """插件数据可能乱序到达，首次出现时按注册顺序插入。"""
         _, label = self._footer_left_items[index]
         if label is None:
-            label = QLabel(self._footer_bar)
+            label = _FooterStatLabel(self._footer_bar)
             label.setTextFormat(Qt.PlainText)
-            if index == 1:
-                label.setAlignment(Qt.AlignCenter)
-                install_hover_tooltip(label)
             pos = sum(w is not None for pair in self._footer_left_items[:index] for w in pair)
             self._footer_meta.insertWidget(pos, label)
             self._footer_left_items[index] = (None, label)
@@ -1048,7 +1185,7 @@ class MessageCard(SimpleCardWidget):
             "QWidget#messageFooter { background: transparent; }"
             f"QLabel {{ {get_font_family_css()} font-size: {footer_font_size()}px; font-weight: normal; "
             f"color: {Colors.TEXT_SECONDARY}; background: transparent; border: none; padding: 0; }}"
-            f"QLabel#footerModel:hover {{ color: {Colors.TEXT_ACCENT}; }}"
+            f"QLabel#footerStatAction:hover, QLabel#footerStatAction:focus {{ color: {Colors.TEXT_ACCENT}; }}"
             f"QFrame#footerDivider {{ background: {Colors.BORDER}; border: none; }}",
         )
 
@@ -1083,10 +1220,7 @@ class MessageCard(SimpleCardWidget):
         layout.addStretch(1)
 
         self._footer_meta = meta
-        self._footer_left_items = [(None, None), (None, None)]
-        if footer_text := self._get_footer_model_text():
-            self._set_footer_model(footer_text)
-
+        self._footer_left_items = []
         try:
             from ..ui_plugin_registry import UIPluginRegistry
 
@@ -1125,19 +1259,12 @@ class MessageCard(SimpleCardWidget):
             except Exception as e:
                 logger.warning(f"[MessageCard] 页脚插件按钮 {getattr(info, 'action_id', '?')} 构建失败: {e}")
         bar.setMinimumHeight(actions.sizeHint().height() + 6)
-        self._refresh_footer_separators()
+        self._refresh_footer_stats()
         main.addWidget(bar)
 
     def _set_footer_streaming(self, active, *, animate=True):
         if self._footer_bar is not None and not sip.isdeleted(self._assistant_action_btns):
             self._assistant_action_btns.set_streaming(active, animate=animate)
-
-    def _set_footer_elapsed(self, elapsed):
-        label = self._footer_elapsed_label
-        label.setText(_format_elapsed(elapsed))
-        # 个位秒预留两位宽度，长耗时交给 QLabel 按完整文本计算最小宽度。
-        label.setMinimumWidth(label.fontMetrics().horizontalAdvance("00s") if elapsed < 10 else 0)
-        label.setToolTip(f"回复耗时 {elapsed:.2f} 秒")
 
     def _copy_footer_text(self, button):
         """页脚复制按钮：复制全文，图标短暂切换为勾号后自动恢复（不弹 InfoBar）。"""
@@ -1189,60 +1316,37 @@ class MessageCard(SimpleCardWidget):
         """
         if self.role != "assistant":
             return
-        # 耗时
+        if token_usage:
+            self._footer_usage = {**getattr(self, "_footer_usage", {}), **token_usage}
         if elapsed is not None:
+            self._footer_elapsed = elapsed
             self._set_footer_streaming(False)
             self._stop_existing_timer("_elapsed_timer")
             self._elapsed_start_time = None
-            if self._footer_bar is not None:
-                try:
-                    self._footer_elapsed_label = self._ensure_footer_value(1)
-                    self._set_footer_elapsed(elapsed)
-                    self._footer_elapsed_label.setVisible(True)
-                except RuntimeError:
-                    # 🛡️ 防御：footer label 可能已被 C++ 侧销毁（deleteLater 排队中），
-                    # 访问已删除 QLabel 会抛 wrapped C/C++ object ... has been deleted。
-                    # 静默忽略（项目既有风格参考 _safe_report_height / L2465 先例）。
-                    pass
-        # Token 总量与速度展示已移除（footer_stat 槽位由插件注入）
-        # ⚠️ elapsed=None 是中间态调用（流式期间 _refresh_context_usage_indicator
-        # 每 500ms 只带 token_usage 刷圆环）：不得清 live 累计、不得刷 stat ——
-        # 否则平均分支拿不到落定值会把 stat 藏掉，与 1s tick 的实时值交替 → 闪烁。
-        if elapsed is not None:
             # 轮次结束，清掉流式采样缓冲
             self._stream_text_clear()
             self._stream_gen_s = 0.0
             self._stream_last_text_t = None
             # 插件信息项按落定态刷新（token_usage 透传给 provider 自行取舍）
             self._refresh_footer_stats(streaming=False, elapsed=elapsed, token_usage=token_usage)
-            # 落定补刷：历史会话加载 / 投影晚到的兜底
-            self._schedule_stat_refresh(1000, elapsed, token_usage)
-            # 会话均值已改走 collector 投影（插件累加表 2026-09-17 移除），投影侧有
-            # 400ms messages_updated 节流 + 5s 重投影守卫，1s 单拍可能正落在投影
-            # 未就绪窗口且此后再无刷新节拍 → 页脚 stat 永久空白。补一拍 3s 兜底。
-            self._schedule_stat_refresh(3000, elapsed, token_usage)
+            # 仅异步投影类插件需要补刷。即时统计不为每张历史卡片创建定时器。
+            if any(
+                not info.metadata.get("immediate")
+                for ref in self._footer_stats_info.values()
+                if (info := ref()) is not None
+            ):
+                for delay in (1000, 3000):
+                    timer = QTimer(self)
+                    timer.setSingleShot(True)
+                    timer.timeout.connect(self._refresh_settled_stats)
+                    timer.timeout.connect(timer.deleteLater)
+                    timer.start(delay)
 
-    def _schedule_stat_refresh(self, delay_ms: int, elapsed, token_usage) -> None:
-        """延迟补刷页脚插件 stat（绑定卡片生命周期）。
+    def _refresh_settled_stats(self):
+        if self._elapsed_start_time is None:
+            self._refresh_footer_stats()
 
-        ⚠️ 用绑定卡片生命周期的 QTimer 而非裸 singleShot（L14086 P050 同因：
-        延迟窗口内卡片销毁后回调访问已释放控件）。
-        """
-        if not self._footer_stat_labels:
-            return
-        timer = QTimer(self)
-        timer.setSingleShot(True)
-
-        def _run() -> None:
-            try:
-                self._refresh_footer_stats(streaming=False, elapsed=elapsed, token_usage=token_usage)
-            finally:
-                timer.deleteLater()
-
-        timer.timeout.connect(_run)
-        timer.start(delay_ms)
-
-    def _on_footer_model_clicked(self, event):
+    def _on_footer_model_clicked(self):
         """用户点击页脚模型标签时，发出 modelLabelClicked(model_name, config_id, provider_name)"""
         if self.model_name:
             self.modelLabelClicked.emit(
@@ -1290,16 +1394,22 @@ class MessageCard(SimpleCardWidget):
     ) -> Dict[str, Any]:
         """组装 footer_stat / footer_action 回调 context（口径见 FooterStatInfo）"""
         host = self._resolve_footer_host()
+        if streaming and elapsed is None and self._elapsed_start_time is not None:
+            elapsed = max(0.0, time.time() - self._elapsed_start_time)
         ctx: Dict[str, Any] = {
-            "window_id": getattr(host, "_window_id", "") if host is not None else "",
+            "select_model": self._on_footer_model_clicked,
+            "waiting": self._waiting_active,
+            "window_id": getattr(host, "_window_id", ""),
+            "session_id": getattr(host, "_displayed_session_id", ""),
+            "turn_id": getattr(self, "_turn_id", ""),
             "main_widget": host,
             "card": self,
             "role": self.role,
             "model_name": self.model_name,
             "round_index": self._round_index,
             "message_index": self._message_index,
-            "elapsed": elapsed,
-            "token_usage": token_usage,
+            "elapsed": elapsed if elapsed is not None else getattr(self, "_footer_elapsed", None),
+            "token_usage": {**getattr(self, "_footer_usage", {}), **(token_usage or {})} or None,
             "streaming": streaming,
         }
         if streaming:
@@ -1533,8 +1643,9 @@ class MessageCard(SimpleCardWidget):
             registry = UIPluginRegistry.get_instance()
         except Exception:
             return
+        self._footer_stat_streaming = streaming
         ctx = self._footer_stat_context(streaming=streaming, elapsed=elapsed, token_usage=token_usage)
-        for index, (stat_id, label) in enumerate(self._footer_stat_labels.items(), start=2):
+        for index, (stat_id, label) in enumerate(self._footer_stat_labels.items()):
             try:
                 info = registry.get_footer_stat(stat_id)
                 previous = self._footer_stats_info.get(stat_id)
@@ -1582,10 +1693,11 @@ class MessageCard(SimpleCardWidget):
                         if label is None:
                             label = self._ensure_footer_value(index)
                             self._footer_stat_labels[stat_id] = label
+                            label.preview.connect(lambda key=stat_id: self._preview_footer_stat(key))
+                            label.clicked.connect(lambda key=stat_id: self._activate_footer_stat(key))
+                        label.set_value(text, info, val.get("decoration"))
                         color = val.get("color")
                         tip = val.get("tooltip")
-                        if label.text() != text:
-                            label.setText(text)
                         if getattr(label, "_stat_color", None) != color:
                             label._stat_color = color
                             label.setStyleSheet(f"color: {color};" if color else "")
@@ -1606,6 +1718,43 @@ class MessageCard(SimpleCardWidget):
                 # 🛡️ label 可能已被 C++ 侧销毁（deleteLater 排队中），跳过该成员
                 continue
         self._refresh_footer_separators()
+
+    def _activate_footer_stat(self, stat_id):
+        from ..ui_plugin_registry import UIPluginRegistry
+
+        info = UIPluginRegistry.get_instance().get_footer_stat(stat_id)
+        ref = self._footer_stats_info.get(stat_id)
+        if info and ref and ref() is info and callable(callback := info.metadata.get("on_click")):
+            try:
+                callback(self._footer_stat_context())
+            except Exception:
+                logger.exception(f"[MessageCard] footer_stat {stat_id} 点击失败")
+
+    def _preview_footer_stat(self, stat_id):
+        from ..ui_plugin_registry import UIPluginRegistry
+
+        info = UIPluginRegistry.get_instance().get_footer_stat(stat_id)
+        ref = self._footer_stats_info.get(stat_id)
+        if not info or not ref or ref() is not info:
+            return
+        from ..utils.theme_manager import theme_manager
+
+        label = self._footer_stat_labels.get(stat_id)
+        callback = info.metadata.get("tooltip_factory")
+        if label is not None and label.isVisible() and label._tip is None and callable(callback):
+            try:
+                # 悬停不能消费其他 provider 下一拍的 live_text_delta。
+                ctx = self._footer_stat_context()
+                if getattr(self, "_footer_stat_streaming", False):
+                    ctx.update(streaming=True, live_text=self._stream_text_snapshot(), live_gen_s=self._stream_gen_s)
+                    if self._elapsed_start_time is not None:
+                        ctx["elapsed"] = max(0.0, time.time() - self._elapsed_start_time)
+                ctx["is_dark"] = not theme_manager.is_light_theme()
+                tip = callback(ctx)
+                if isinstance(tip, QWidget):
+                    label.show_preview(tip)
+            except Exception:
+                logger.exception(f"[MessageCard] footer_stat {stat_id} 预览失败")
 
     def _current_footer_action(self, key):
         """历史按钮仅保存所属插件与动作名，卸载或角色变更后不再派发旧动作。"""
@@ -1643,7 +1792,8 @@ class MessageCard(SimpleCardWidget):
         """开始实时计时（流式输出时调用）"""
         if self.role != "assistant" or self._footer_bar is None:
             return
-        self._footer_elapsed_label = self._ensure_footer_value(1)
+        self._footer_elapsed = None
+        self._footer_usage = {}
         self._elapsed_start_time = time.time()
         # 流式采样状态：update_content 累计原文与出字时间，首个内容 chunk 记时刻
         # [PERF] 原文改为「片段列表 + 字符数」：旧实现每批执行
@@ -1656,12 +1806,9 @@ class MessageCard(SimpleCardWidget):
         self._stream_gen_s = 0.0
         self._stream_last_text_t = None
         self._stream_first_text_t = None
-        self._set_footer_elapsed(0)
-        # 等待期耗时显示在气泡内等待行，footer 计时待首个 chunk 到达后再显示
-        self._footer_elapsed_label.setVisible(False)
-        self._refresh_footer_stats(streaming=True)
-        self._elapsed_timer.start(1000)  # 每秒更新
         self._show_waiting_indicator()
+        self._refresh_footer_stats(streaming=True)
+        self._elapsed_timer.start(1000)
 
     def resume_elapsed_tracking(self, started_at: Optional[float] = None) -> None:
         """切回运行中会话：恢复页脚耗时计时与插件 stat 刷新节拍。
@@ -1675,17 +1822,11 @@ class MessageCard(SimpleCardWidget):
             return
         try:
             self._set_footer_streaming(True)
-            if self._footer_elapsed_label is None:
-                self._footer_elapsed_label = self._ensure_footer_value(1)
             if self._elapsed_start_time is None:
                 self._elapsed_start_time = float(started_at) if started_at else time.time()
             if not self._elapsed_timer.isActive():
                 self._elapsed_timer.start(1000)
             elapsed = max(0.0, time.time() - self._elapsed_start_time)
-            label = self._footer_elapsed_label
-            if not getattr(self, "_waiting_active", False):
-                self._set_footer_elapsed(elapsed)
-                label.setVisible(True)
             # 立刻刷一拍：tps 等 footer_stat 切回当拍就恢复，不等 1s 节拍
             self._refresh_footer_stats(streaming=True, elapsed=elapsed)
             self._refresh_footer_separators()
@@ -1705,8 +1846,6 @@ class MessageCard(SimpleCardWidget):
         elapsed = time.time() - self._elapsed_start_time
         if self._waiting_active and self._waiting_indicator is not None:
             self._waiting_indicator.set_elapsed(elapsed)
-        else:
-            self._set_footer_elapsed(elapsed)
         # 插件信息项流式跟随（live 估算数据在 context 里，口径由 provider 定）
         self._refresh_footer_stats(streaming=True, elapsed=elapsed)
 
@@ -1744,13 +1883,7 @@ class MessageCard(SimpleCardWidget):
             self._viewer_container.show()
         except RuntimeError:
             pass
-        label = self._footer_elapsed_label
-        if label is not None:
-            try:
-                label.setVisible(True)
-            except RuntimeError:
-                pass
-        self._refresh_footer_separators()
+        self._refresh_footer_stats(streaming=self._elapsed_start_time is not None)
 
     def _build_avatar_style(self):
         font_css = get_font_family_css()

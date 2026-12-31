@@ -109,7 +109,16 @@ class PermissionResolver:
         self._cache: Dict[tuple, str] = {}
         self._task_cache: Dict[str, str] = {}
 
-    def resolve(self, tool: str, pattern: str = "*") -> str:
+    def resolve(self, tool: str, pattern: str | list[str] = "*") -> str:
+        # 批量名称逐项复用单项规则及缓存，整次调用按最严格的结果审批。
+        if isinstance(pattern, list):
+            if not pattern or not all(isinstance(item, str) and item.strip() for item in pattern):
+                return "deny"
+            decisions = {self.resolve(tool, item) for item in pattern}
+            if "deny" in decisions:
+                return "deny"
+            return "ask" if "ask" in decisions else "allow"
+
         tool = tool_names.ToolNameMapper.to_native(tool)
         cache_key = (tool, pattern)
         if cache_key in self._cache:

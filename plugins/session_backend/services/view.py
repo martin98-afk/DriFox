@@ -317,7 +317,7 @@ def open_client(scope, action, refresh):
             raise ValueError("无效的会话请求")
         if name in ("replace_sessions", "set_tool_permission_controller", "attach", "detach"):
             raise ValueError("未知客户端操作")
-        if policy is not None and (name != "send_message_to_engine" or kind != "command"):
+        if policy is not None and (name not in ("send_message_to_engine", "queue_message") or kind != "command"):
             raise ValueError("无效的权限快照")
         if chunks and kind == "command":
             flush()

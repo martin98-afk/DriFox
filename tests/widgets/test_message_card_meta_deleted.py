@@ -21,11 +21,13 @@
 本测试覆盖 C 层：label 被 `deleteLater()` + `processEvents()` 强制销毁后，
 `set_meta_info` / `_refresh_footer_stats` / `_refresh_footer_separators` 必须静默不抛异常。
 
-注：页脚结构已改为「耗时 + 插件 stat（footer_stat 槽位）」，原 tokens/speed label
+注：页脚所有数据均由插件 stat（footer_stat 槽位）提供，原 tokens/speed label
 已移除；销毁场景用 stat label（`_footer_stat_labels` 成员）等价替代。
 """
 
 import sys
+
+import pytest
 
 from PyQt5.QtWidgets import QApplication, QLabel
 
@@ -34,6 +36,9 @@ from plugins.qt_frontend.widgets.message_card import MessageCard
 
 def _ensure_qapp():
     return QApplication.instance() or QApplication(sys.argv)
+
+
+pytestmark = pytest.mark.usefixtures("fox_footer")
 
 
 def _make_card() -> MessageCard:
@@ -54,7 +59,7 @@ def _install_stat_label(card: MessageCard, stat_id: str = "test:stat") -> QLabel
 
 def _destroy_label(card: MessageCard, attr: str):
     """deleteLater + processEvents 强制 C++ 侧销毁指定 footer label。"""
-    label = getattr(card, attr)
+    label = card._footer_stat_labels[attr]
     assert label is not None, f"{attr} 应为 None（前置不满足）"
     label.deleteLater()
     QApplication.processEvents()
@@ -63,7 +68,7 @@ def _destroy_label(card: MessageCard, attr: str):
 def _destroy_stat_label(card: MessageCard):
     """deleteLater + processEvents 强制 C++ 侧销毁塞入的 stat label（存于 dict）。"""
     assert card._footer_stat_labels, "应已先 _install_stat_label"
-    label = next(iter(card._footer_stat_labels.values()))
+    label = card._footer_stat_labels["test:stat"]
     label.deleteLater()
     QApplication.processEvents()
 
@@ -84,7 +89,7 @@ def test_set_meta_info_stat_survives_deleted_label():
 def test_set_meta_info_elapsed_survives_deleted_label():
     """elapsed label 被销毁后 set_meta_info(elapsed=...) 不抛异常。"""
     card = _make_card()
-    _destroy_label(card, "_footer_elapsed_label")
+    _destroy_label(card, "fox-elapsed")
     card.set_meta_info(elapsed=3.0)
     assert True
 
@@ -94,7 +99,7 @@ def test_refresh_footer_separators_survives_deleted_labels():
     card = _make_card()
     _install_stat_label(card)
     _destroy_stat_label(card)
-    _destroy_label(card, "_footer_elapsed_label")
+    _destroy_label(card, "fox-elapsed")
     card._refresh_footer_separators()
     assert True
 
@@ -104,7 +109,7 @@ def test_set_meta_info_both_survives_deleted_labels():
     card = _make_card()
     _install_stat_label(card)
     _destroy_stat_label(card)
-    _destroy_label(card, "_footer_elapsed_label")
+    _destroy_label(card, "fox-elapsed")
     card.set_meta_info(elapsed=3.0, token_usage={"total": 1000})
     assert True
 

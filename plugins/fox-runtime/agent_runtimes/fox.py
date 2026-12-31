@@ -66,21 +66,21 @@ def _journal(stack, session_id, temporary):
     return journal, parent
 
 
-def _observe(audit, temporary, child):
+def _observe(audit, temporary, child, message_turn_id=None):
     if audit.session and not temporary:
         try:
             describe = caps_for("service.fox-runtime:describe", surface="ui") if callable(caps_for) else None
             if callable(describe) and (info := describe()) and isinstance(info, dict):
-                observe(info["generation"], audit, child)
+                return observe(info["generation"], audit, child, message_turn_id)
         except Exception:
             logger.debug("[Fox Runtime] 只读服务不可用，继续驱动本轮")
 
 
-def _save(audit, journal, status):
+def _save(audit, journal, status, view=None):
     audit.finish(status)
     if journal and audit.run_id:
         try:
-            journal.put(audit.export(native=True))
+            journal.put(audit.export(native=True), metrics=(view.turn, view.metrics()) if view else None)
         except OSError, sqlite3.Error, TypeError, ValueError:
             logger.warning("[Fox Runtime] 审计写入失败，原会话结算不受影响")
 
@@ -137,7 +137,9 @@ class FoxSession:
                 else:
                     journal, parent = _journal(stack, sid, self.config["temporary"])
                     self.audit = AdaptiveAudit(sid, self.config["turn_id"], parent, journal)
-                _observe(self.audit, self.config["temporary"], grant is not None)
+                view = _observe(
+                    self.audit, self.config["temporary"], grant is not None, self.config.get("message_turn_id")
+                )
                 self._end_turn = False
                 status = "failed"
                 try:
@@ -147,7 +149,7 @@ class FoxSession:
                         error = result.error or status
                 finally:
                     self._session = self._loop = None
-                    _save(self.audit, journal, status)
+                    _save(self.audit, journal, status, view)
         except Exception as exc:
             logger.exception("[Fox Runtime] 会话执行失败")
             error = str(exc) or type(exc).__name__
@@ -225,6 +227,11 @@ class FoxSession:
         self._replays = self._replays + 1 if replay else 0
         if not replay:
             self._repeated = None
+        if not (reply.get("usage") or {}).get("prompt_tokens"):
+            for _, _, ledger in reversed(self.audit.ledgers):
+                if ledger.stage == "send":
+                    reply["estimated_input"] = ledger.request_tokens
+                    break
         self.services.emit(dict(type="assistant", **reply))
         self.services.hook("PostAssistantMessage", {"assistant_response": reply["text"]})
         calls = [ToolCall.from_dict(c) for c in reply["calls"]]

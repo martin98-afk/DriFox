@@ -279,3 +279,33 @@ def test_default_policy_supports_32_parallel_runs():
     svc.publish("s0", ev.RUN_FINISHED, {"ok": True})
     assert len(dispatched) == 33 and dispatched[-1][0] == "s32"
     assert svc.activity("s32") is not None
+
+
+def test_followup_edit_withdraw_and_dispatch_are_atomic():
+    svc, dispatches, stops = _make_service()
+    first = svc.send("a", "initial")
+    second = svc.send("a", "private-text", followup=True)
+    third = svc.send("a", "remove", followup=True)
+    assert svc.snapshot("a")["pending_turn_ids"] == [second, third]
+    assert "private-text" not in str(svc.snapshot("a"))
+    assert not svc.edit_followup("b", second, "wrong")
+    assert not svc.edit_followup("a", first)
+    assert svc.edit_followup("a", second, "edited")
+    assert svc.edit_followup("a", third)
+    svc.publish("a", ev.RUN_FINISHED, {"request_id": first, "ok": True})
+    assert dispatches == [("a", first, "initial"), ("a", second, "edited")]
+    assert svc.snapshot("a")["followup"]
+    assert not svc.edit_followup("a", second)
+    assert not stops
+
+
+@pytest.mark.parametrize("event", [ev.RUN_FINISHED, ev.RUN_STOPPED])
+def test_unsuccessful_turn_does_not_dispatch_followup(event):
+    svc, dispatches, _ = _make_service()
+    first = svc.send("a", "initial")
+    svc.send("a", "followup", followup=True)
+    other = svc.send("a", "independent")
+    assert not svc.edit_followup("a", other)
+    svc.publish("a", event, {"request_id": first, "ok": False})
+    assert dispatches == [("a", first, "initial"), ("a", other, "independent")]
+    assert not svc.snapshot("a")["pending_turn_ids"]

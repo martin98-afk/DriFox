@@ -509,7 +509,7 @@ def test_switch_model_after_reopening_session_changes_next_request(flow, monkeyp
     assert [s for s in manager.get_all_sessions() if s.session_id == sid] == [manager.get_current_session()]
 
 
-def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
+def test_background_stream_finish_persists_and_visible_after_switch_back(fox_stats_ui, flow):
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
     )
@@ -571,7 +571,7 @@ def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
         if mw._batch_cards[batch_idx] is None:
             assert mw._restore_batch_ui(batch_idx)
         card = next(card for card in mw._batch_cards[batch_idx] if card.role == "assistant")
-        label = card._footer_elapsed_label
+        label = card._footer_stat_labels["fox-elapsed"]
         assert label is not None and not label.isHidden()
         assert label.text() == _format_elapsed(reply["elapsed"])
 

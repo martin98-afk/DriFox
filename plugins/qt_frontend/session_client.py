@@ -267,6 +267,14 @@ class SessionClient(QObject):
     def edit_session(self, session, operation, **values):
         return self._send("edit_session", session.session_id, operation, **values)
 
+    edit_queued = partialmethod(_send, "edit_queued")
+
+    def queue_message(self, sid, request_id, text, options, *, _settled):
+        policy = self._controller.snapshot() if self._controller is not None else None
+        self._transport.command(
+            self._key, "queue_message", _settled, sid, request_id, text, options, _permission_snapshot=policy
+        )
+
     def send_message_to_engine(self, text, *, _settled=None, **kwargs):
         if _settled is None:
             return self._send("send_message_to_engine", text, **kwargs)

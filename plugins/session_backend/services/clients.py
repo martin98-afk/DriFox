@@ -31,6 +31,7 @@ _COMMANDS = {
     "set_session_context": ChatBackend.set_session_context,
     "reset_project_context_dedup": ChatBackend.reset_project_context_dedup,
     "send_to_session": ChatBackend.send_to_session,
+    "edit_queued": ChatBackend.edit_queued,
     "send_message_to_engine": ChatBackend.send_message_to_engine,
     "deliver_internal_message": ChatBackend.deliver_internal_message,
     "save_messages_to_session": ChatBackend.save_messages_to_session,
@@ -265,6 +266,8 @@ class Client:
             edit(backend, kwargs["_target_session_id"], "turn", **turn)
             if prompt:
                 kwargs["_turn_prompt"] = prompt
+        if name == "queue_message":
+            return backend.queue_message(*args), True
         if name == "stop_background_view":
             (sid,) = args
             if self._background_runner(sid) is None:

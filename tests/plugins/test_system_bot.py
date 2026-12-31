@@ -1305,6 +1305,28 @@ def skill_library(bot, monkeypatch, tmp_path):
     invalidate_skills_cache()
 
 
+def test_skill_batch_checks_each_assignment_and_loads_through_host(bot, tmp_path, skill_library):
+    from plugins.tool_backend.execution.resources import open_resources
+
+    check = bot.api.hosttools.skills.check_request
+    root = skill_library[0]["path"]
+    args = {"name": ["drifox-help", "diagnose"]}
+    allowed = {name: str(root / name) for name in args["name"]}
+    with pytest.raises(ValueError, match="未分配"):
+        check(args, str(tmp_path), {"drifox-help": allowed["drifox-help"]})
+    with pytest.raises(ValueError, match="来源"):
+        check(args, str(tmp_path), {**allowed, "diagnose": str(tmp_path)})
+    check(args, str(tmp_path), allowed)
+    host = open_resources(workdir=str(tmp_path))
+    try:
+        out = host.bind("skill", call_id="batch")(args)
+        assert out.success, out.error
+        assert out.content.index("Skill loaded: drifox-help") < out.content.index("Skill loaded: diagnose")
+        assert all(path in out.content for path in allowed.values())
+    finally:
+        host.cleanup()
+
+
 def test_registered_skill_tool_and_batch(bot, qtbot, monkeypatch, tmp_path, skill_library):
     c = bot.controller()
     b = c.current

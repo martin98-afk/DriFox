@@ -311,7 +311,7 @@ class SessionViews:
                     kwargs["offset"] = offset
                     kwargs["tail"] = kwargs.pop("messages")[offset:]
         version = self.versions.get(token, 0)
-        policy = kwargs.pop("_permission_snapshot", None) if name == "send_message_to_engine" else None
+        policy = kwargs.pop("_permission_snapshot", None) if name in ("send_message_to_engine", "queue_message") else None
         if request := client.get("exchange"):
             payload = ()
             options = dict(
@@ -437,6 +437,9 @@ class SessionViews:
                 if not self.clients:
                     self._unwatch()
             return
+        if name == "queue_message":
+            settled, *payload = args
+            return self._request("command", token, name, payload, kwargs, settled=settled)
         if name == "submit_message":
             settled, text = args
             kwargs["_receipt"] = True

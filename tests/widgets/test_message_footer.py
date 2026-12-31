@@ -9,10 +9,8 @@ from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 @pytest.fixture
-def registry(monkeypatch):
-    reg = UIPluginRegistry()
-    monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
-    return reg
+def registry(fox_footer):
+    return fox_footer
 
 
 def _card(qtbot, model="GPT-5"):
@@ -30,7 +28,7 @@ def test_footer_order_and_plugin_callbacks(qtbot, registry, monkeypatch):
     group = card._assistant_action_btns
     copy, branch, plugin = [group.layout().itemAt(i).widget() for i in range(3)]
     assert [b.toolTip() for b in (copy, branch, plugin)] == ["复制", "从此条分支新对话", "收藏"]
-    assert group.geometry().right() < card._footer_divider.x() < card._footer_model_label.x()
+    assert group.geometry().right() < card._footer_divider.x() < card._footer_stat_labels["fox-model"].x()
     monkeypatch.setattr(card, "_copy_footer_text", lambda button: calls.append(button))
     copy.click()
     with qtbot.waitSignal(card.branchRequested):
@@ -38,7 +36,7 @@ def test_footer_order_and_plugin_callbacks(qtbot, registry, monkeypatch):
     plugin.click()
     assert calls == [copy, "assistant"]
     with qtbot.waitSignal(card.modelLabelClicked):
-        qtbot.mouseClick(card._footer_model_label, Qt.LeftButton)
+        qtbot.mouseClick(card._footer_stat_labels["fox-model"], Qt.LeftButton)
 
 
 def test_copy_empty_reply_preserves_clipboard_and_reports_reason(qtbot, registry, monkeypatch):
@@ -74,7 +72,7 @@ def test_stream_handoff_keeps_metadata_in_place(qtbot, registry, monkeypatch):
     card.start_streaming_anim()
     qtbot.waitUntil(lambda: actions.isVisible() and actions._animation is not None)
     assert actions.streaming and copy.isHidden()
-    initial = card._footer_model_label.x(), card._footer_bar.height()
+    initial = card._footer_stat_labels["fox-model"].x(), card._footer_bar.height()
     card.hide()
     assert actions._animation.state() == QAbstractAnimation.Stopped
     card.show()
@@ -84,8 +82,8 @@ def test_stream_handoff_keeps_metadata_in_place(qtbot, registry, monkeypatch):
     actions._animation.setCurrentTime(90)
     assert 0 < actions.action_opacity < 1
     qtbot.waitUntil(lambda: actions.action_opacity == 1)
-    assert copy.isVisible() and card._footer_elapsed_label.toolTip() == "回复耗时 8.42 秒"
-    assert (card._footer_model_label.x(), card._footer_bar.height()) == initial
+    assert copy.isVisible() and card._footer_stat_labels["fox-elapsed"].toolTip() == "回复耗时 8.42 秒"
+    assert (card._footer_stat_labels["fox-model"].x(), card._footer_bar.height()) == initial
 
 
 def test_resume_during_fade_and_stop_without_motion(qtbot, registry, monkeypatch):
@@ -119,20 +117,20 @@ def test_empty_and_narrow_footer(qtbot, registry):
     card.resize(330, 200)
     card.set_model_name("DeepSeek-V3.2-Speciale-Long-Context")
     card.set_meta_info(elapsed=73)
-    qtbot.waitUntil(lambda: "…" in card._footer_model_label.text())
-    elapsed = card._footer_elapsed_label
+    qtbot.waitUntil(lambda: "…" in card._footer_stat_labels["fox-model"].text())
+    elapsed = card._footer_stat_labels["fox-elapsed"]
     assert elapsed.text() == "1m 13s"
     assert elapsed.width() >= elapsed.sizeHint().width()
     assert label.toolTip() == "会话平均"
     assert label.geometry().right() < card._footer_bar.width()
     assert card._assistant_action_btns.isVisible()
-    assert card._footer_model_label.toolTip().startswith("DeepSeek-V3.2-Speciale-Long-Context")
+    assert card._footer_stat_labels["fox-model"].toolTip().startswith("DeepSeek-V3.2-Speciale-Long-Context")
 
 
 def test_footer_shortens_only_repeated_namespace(qtbot, registry):
     full_id = "deepseek/deepseek-v4.1-flash"
     card = _card(qtbot, full_id)
-    model = card._footer_model_label
+    model = card._footer_stat_labels["fox-model"]
     assert model.text() == "deepseek-v4.1-flash"
     assert model.toolTip().startswith(full_id)
     assert not model.font().bold()
@@ -157,7 +155,7 @@ def test_footer_large_text_keeps_small_icons_and_full_hit_area(qtbot, registry, 
         button = card._assistant_action_btns.layout().itemAt(i).widget()
         assert button.iconSize().width() == 15
         assert button.width() == button.height() == 35
-    assert card._footer_model_label.font().pixelSize() == 15
+    assert card._footer_stat_labels["fox-model"].font().pixelSize() == 15
 
 
 def test_wave_is_seamless_and_keeps_screen_reader_status(qtbot, registry, monkeypatch):
@@ -372,3 +370,65 @@ def test_streaming_wave_limits_repaints_without_slowing_down(qtbot, registry, mo
     assert all(rect[2:] == (53, 23) for rect in updates)
     anim.setCurrentTime(2100)
     assert actions._phase == pytest.approx(0.0)
+
+
+def test_fox_turn_preview_uses_hover_only_and_dismisses(qtbot, registry, qapp, monkeypatch):
+    from importlib import import_module
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    insights = import_module("plugins.fox-insights.ui")
+    read = Mock(return_value=None)
+    plugin = insights.Insights({"service.fox-runtime:turn": read})
+    registry.register_footer_stat("fox-insights", "stats", plugin.footer, metadata={"tooltip_factory": plugin.tooltip})
+    card = _card(qtbot)
+    host = SimpleNamespace(_displayed_session_id="session")
+    monkeypatch.setattr(card, "_resolve_footer_host", lambda: host)
+    card._turn_id = "one"
+    card.set_meta_info(elapsed=5, token_usage={"input": 3200, "output": 160, "generation_ms": 2000})
+    card.set_meta_info(token_usage={"total": 99999})
+    label = card._footer_stat_labels["stats"]
+    qtbot.waitUntil(label.isVisible)
+    assert label.text() == "80.0 t/s  ·  上下文 3.2k"
+    read.assert_not_called()
+    qapp.sendEvent(label, QEvent(QEvent.Enter))
+    qapp.sendEvent(label, QEvent(QEvent.Leave))
+    qtbot.wait(300)
+    read.assert_not_called()
+    qapp.sendEvent(label, QEvent(QEvent.Enter))
+    qtbot.waitUntil(lambda: label._tip is not None and label._tip.status == "消息统计")
+    tip = label._tip
+    assert tip.windowType() == Qt.ToolTip and tip.testAttribute(Qt.WA_ShowWithoutActivating)
+    assert tip.grab().toImage().pixelColor(20, 20).alpha() == 255
+    read.assert_called_once_with("session", "one")
+    qapp.sendEvent(label, QEvent(QEvent.Leave))
+    assert not tip.isVisible()
+    qtbot.keyClick(label, Qt.Key_Space)
+    assert label._tip.isVisible()
+    qtbot.keyClick(label, Qt.Key_Escape)
+    assert label._tip is None
+    qtbot.keyClick(label, Qt.Key_Return)
+    plugin.close()
+    assert label._tip is None
+
+
+def test_fox_stream_estimates_do_not_replace_reported_usage(qtbot):
+    from importlib import import_module
+
+    plugin = import_module("plugins.fox-insights.ui").Insights({})
+    card = _card(qtbot)
+    ctx = dict(card=card, role="assistant", streaming=True, live_text="abcd", live_text_delta="abcd", live_gen_s=1)
+    assert plugin.footer(ctx)["text"] == "≈1.0 t/s"
+    ctx.update(live_text="abcdefghi", live_text_delta="efghi")
+    assert plugin.footer(ctx)["text"] == "≈3.0 t/s"
+    ctx.update(streaming=False, elapsed=2, token_usage={"output": 22, "input": 420})
+    assert plugin.footer(ctx)["text"] == "11.0 t/s  ·  上下文 420"
+    ctx.update(token_usage={"estimated_input": 510, "output_bytes": 60})
+    assert plugin.footer(ctx)["text"] == "≈7.5 t/s  ·  上下文 ≈510"
+
+def test_no_builtin_footer_values_when_no_plugin(qtbot, monkeypatch):
+    monkeypatch.setattr(UIPluginRegistry, "_instance", UIPluginRegistry())
+    card = _card(qtbot)
+    card.set_meta_info(elapsed=2.5, token_usage={"input": 400, "output": 20})
+    assert not card._footer_stat_labels and not card._footer_meta.count()
+    assert card._footer_divider.isHidden()

@@ -19,6 +19,47 @@ from tools.ui_driver import place_offscreen
 pytestmark = pytest.mark.ui
 
 
+def test_startup_preferences_refresh_existing_window_without_settings(ui_app, qtbot, tmp_path, monkeypatch):
+    """启动同步返回时还没打开设置，已有窗口也必须从深色切到浅色。"""
+    from plugins.integrations.sync.config_sync import ConfigSyncService
+    from plugins.integrations.sync.provider_vault import ProviderVault
+    from plugins.integrations.sync.repository import preferences
+
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    cfg = chat.cfg
+    svc = ConfigSyncService.get_instance()
+    monkeypatch.setattr(svc, "_drive", object())
+    monkeypatch.setattr(svc, "_sync_base_dir", tmp_path)
+    monkeypatch.setattr(cfg, "file", tmp_path / "app.config")
+    monkeypatch.setattr(svc, "_config_path", cfg.file)
+    original_mode, original_style = theme_mode.current_mode(), cfg.ui_theme_style.value
+    sidebar = ui_app["tm"]._tab_panel._list_widget
+    try:
+        theme_mode.set_mode("dark", save=False)
+        qtbot.waitUntil(lambda: type(chat)._theme_batch_timer is None)
+        assert chat._settings_popup is None
+        assert isDarkTheme() and not theme_manager.is_light_theme()
+        dark = sidebar.palette().color(sidebar.backgroundRole())
+        epoch = ThemeRefreshCoordinator.get_appearance_epoch()
+        local = preferences(cfg.toDict())
+        result = preferences(cfg.toDict())
+        result["UI"].update(ThemeMode="light", LightMode=True, ThemeStyle="lumia")
+        result["QFluentWidgets"]["ThemeMode"] = "Light"
+        svc._preferencesReady.emit(svc._generation, (local, ProviderVault(cfg)), result, "")
+        qtbot.waitUntil(lambda: type(chat)._theme_batch_timer is None)
+        assert svc._initial_sync_completed and cfg.ui_theme_style.value == "lumia"
+        assert not isDarkTheme()
+        assert ThemeRefreshCoordinator.get_appearance_epoch() == epoch + 1
+        assert Colors.TEXT_PRIMARY == theme_manager.get_current_colors()["text_primary"]
+        assert sidebar.palette().color(sidebar.backgroundRole()) != dark
+        assert chat._settings_popup is None
+    finally:
+        cfg.set(cfg.ui_theme_style, original_style, save=False)
+        theme_mode.set_mode(original_mode, save=False)
+        qtbot.waitUntil(lambda: type(chat)._theme_batch_timer is None)
+
+
 def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot, monkeypatch):
     host = ui_app["chat_window"]
     tm = ui_app["tm"]

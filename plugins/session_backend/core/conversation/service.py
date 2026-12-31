@@ -52,6 +52,7 @@ class PendingRequest:
     enqueued_at: float = 0.0
     extra: dict = field(default_factory=dict)
     requires_runner: bool = False
+    followup: bool = False
     # 交接正文仅属于本轮，不进入活动表、快照或前端队列。
     handoff: tuple[str, dict] | None = field(default=None, repr=False)
     stopping: bool = field(default=False, repr=False)
@@ -202,6 +203,8 @@ class ConversationService:
                 "running": running is not None,
                 "request_id": running.request_id if running is not None else "",
                 "queued": len(self._queues.get(session_id) or ()),
+                "followup": bool(running and running.followup),
+                "pending_turn_ids": [r.request_id for r in self._queues.get(session_id, ()) if r.followup],
                 "pending": dict(pending) if pending is not None else None,
             }
 
@@ -249,6 +252,7 @@ class ConversationService:
         request_id: Optional[str] = None,
         allow_blank: bool = False,
         require_runner: bool = False,
+        followup: bool = False,
         **extra: Any,
     ) -> str:
         """提交一条用户消息；重复 request_id 幂等。返回 request_id。
@@ -281,6 +285,7 @@ class ConversationService:
                     enqueued_at=self._clock(),
                     extra=extra,
                     requires_runner=require_runner or rt.runner is not None,
+                    followup=followup,
                 )
             )
             rt.queued = True
@@ -290,6 +295,25 @@ class ConversationService:
         self._deliver_all(deliveries)
         self._dispatch_all(dispatches)
         return rid
+
+    def edit_followup(self, sid, request_id, content=None, **extra):
+        """仅编辑尚未开始的续发。撤回和出队竞争时，绝不能中断已开始的请求。"""
+        with self._lock:
+            queue = self._queues.get(sid, ())
+            request = next((r for r in queue if r.followup and r.request_id == request_id), None)
+            if request is None:
+                return False
+            if content is not None:
+                if not content.strip() and not extra.get("_user_content"):
+                    return False
+                request.content = content
+                request.extra = dict(extra, _turn_id=request_id)
+                return True
+            queue.remove(request)
+            if not queue:
+                self._clear_queue_locked(sid)
+        self._notify_dropped([request])
+        return True
 
     def stage_handoff(self, sid: str, request_id: str, window_id: str, *, title: str, content: str, text: str) -> bool:
         """与停止、删除和终态结算共用一把锁。每轮最多接受一份交接。"""
@@ -423,6 +447,7 @@ class ConversationService:
         """
         payload = dict(payload or {})
         handoff = None
+        dropped = []
         deliveries: list[Delivery] = []
         dispatches: list[tuple[str, PendingRequest]] = []
         with self._lock:
@@ -455,6 +480,14 @@ class ConversationService:
                     if event_type == ev.RUN_FINISHED and want_rid == current.request_id and payload.get("ok", True):
                         handoff = current.handoff
                     current.handoff = None
+                if event_type == ev.RUN_STOPPED or not payload.get("ok", True):
+                    queue = self._queues.get(session_id)
+                    if queue:
+                        dropped = [r for r in queue if r.followup]
+                        if dropped:
+                            self._queues[session_id] = deque(r for r in queue if not r.followup)
+                            if not self._queues[session_id]:
+                                self._clear_queue_locked(session_id)
                 self._finish_run_locked(session_id)
                 dispatches, more = self._pump_locked()
                 deliveries.extend(more)
@@ -483,6 +516,7 @@ class ConversationService:
             except Exception as exc:  # noqa: BLE001 - 插件观察者不能改变回合收尾
                 logger.debug(f"[ConversationService] 发布 turn_ended 失败: {exc}")
         self._deliver_all(deliveries)
+        self._notify_dropped(dropped)
         # 先交付终态，再发出就绪动作。观察者可以同步消费，不能在会话锁中调用。
         if handoff:
             from .action_queue import get_action_queue
@@ -665,6 +699,8 @@ class ConversationService:
             turns.pin(self, (sid, req.request_id))
             self._running[sid] = req
             payload = {"request_id": req.request_id, "title": req.title, "project": req.project}
+            if req.followup:
+                payload["followup"] = True
             if req.extra.get("_hook_injected") and req.extra.get("_delivery_id"):
                 # 由内部投递唤醒时，前端需要为新回复准备独立视图。正文仍只存在于模型上下文。
                 payload["delivery_id"] = str(req.extra["_delivery_id"])

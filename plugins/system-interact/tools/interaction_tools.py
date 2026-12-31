@@ -34,10 +34,15 @@ _SKILL_SCHEMA = {
         "parameters": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "技能名，如 drifox-help；插件技能可写成 plugin:skill"},
+                "name": {
+                    "type": ["string", "array"],
+                    "items": {"type": "string", "minLength": 1},
+                    "minItems": 1,
+                    "description": '技能名（可写 plugin:skill）；多个技能一次传数组，如 ["drifox-help", "diagnose"]。',
+                },
                 "reference": {
                     "type": "string",
-                    "description": "技能内相对路径，裸文件名也查 references/。读主正文时省略。",
+                    "description": "仅 name 为字符串时可用。技能内相对路径，裸文件名也查 references/。读主正文时省略。",
                 },
             },
             "required": ["name"],
@@ -71,17 +76,42 @@ def _with_hint(message: str, hint: str) -> str:
 
 
 def _skill_impl(tool_ctx, **kwargs):
+    name = kwargs.get("name")
+    names = name if isinstance(name, list) else [name]
+    if not names or any(
+        not isinstance(n, str) or not n.strip() or "/" in n or "\\" in n or ".." in n.split(":") for n in names
+    ):
+        return ToolResult(False, error="请提供已安装技能的名称或非空名称数组")
+    workdir = (tool_ctx or {}).get("workdir") or None
+    reference = kwargs.get("reference")
+    if isinstance(name, str):
+        return _load_one_skill(name, workdir, reference)
+    if reference is not None and (not isinstance(reference, str) or reference.strip()):
+        return ToolResult(False, error="批量加载只返回技能正文，读取 reference 请用单个技能名。")
+
+    parts = []
+    loaded = False
+    for skill in dict.fromkeys(names):
+        result = _load_one_skill(skill, workdir)
+        if result.success:
+            loaded = True
+            parts.append(result.content)
+        else:
+            parts.append(f"Skill failed: {skill}\n\n{result.error}")
+    text = "\n\n---\n\n".join(parts)
+    return ToolResult(True, content=text) if loaded else ToolResult(False, error=text)
+
+
+def _load_one_skill(name, workdir, reference=None):
     from drifox_zero.sdk import load_skill
 
-    name = kwargs.get("name", "")
-    if not isinstance(name, str) or not name or any(char in name for char in "/\\") or ".." in name.split(":"):
-        return ToolResult(False, error="请提供已安装技能的名称")
-    workdir = (tool_ctx or {}).get("workdir") or None
-    success, content, workspace = load_skill(name, project_dir=workdir)
+    try:
+        success, content, workspace = load_skill(name, project_dir=workdir)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return ToolResult(False, error=f"无法加载技能 {name}：{exc}")
     if not success:
         return ToolResult(False, error=content)
     index = f"Skill loaded: {name}\n\nSkill workspace: {workspace}\n\n{content}"
-    reference = kwargs.get("reference")
     # 可选参数常被模型填成空串，等同未传
     if reference is None or (isinstance(reference, str) and not reference.strip()):
         return ToolResult(True, content=index)
@@ -416,9 +446,15 @@ def _mcp_manage_impl(tool_ctx, **kwargs):
 # ========== preview 闭包（inline 卡/折叠头自然语言预览，随插件定义） ==========
 
 
+def _skill_label(name):
+    if isinstance(name, list):
+        return "、".join(dict.fromkeys(n for n in name if isinstance(n, str)))
+    return name
+
+
 def _preview_skill(tool_args: dict) -> str:
     tool_args = tool_args or {}
-    name = tool_args.get("name", "")
+    name = _skill_label(tool_args.get("name", ""))
     if not name:
         return "加载技能"
     raw = tool_args.get("reference")
@@ -445,7 +481,7 @@ def _preview_mcp_manage(tool_args: dict) -> str:
 
 def _summarize_skill(tool_name, tool_args, tool_content):
     """skill 压缩摘要（从 history_compactor 迁出）"""
-    name = (tool_args or {}).get("name", "?")
+    name = _skill_label((tool_args or {}).get("name", "?"))
     content_len = len(tool_content or "")
     return f"[{tool_name}] name={name} ({content_len:,} chars)"
 
@@ -454,7 +490,7 @@ def register(registry):
     registry.register(
         "skill", _SKILL_SCHEMA, impl=_skill_impl,
         danger="safe", icon="技能", cn_name="加载技能",
-        group=GROUP_INTERACTION, description="加载指定技能",
+        group=GROUP_INTERACTION, description="加载一个或多个技能",
         aliases=["Skill"],
         preview=_preview_skill,
         summarize=_summarize_skill,

@@ -8,8 +8,9 @@ Gateway 平台管理器
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
-from time import monotonic
+from time import monotonic, time
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
@@ -19,7 +20,7 @@ from drifox_zero.sdk import (
     BasePlatformAdapter,
     SendResult,
 )
-from .message_handler import MessageHandler
+from .message_handler import MessageHandler, account_of, active_source
 from .session_manager import GatewaySession, GatewaySessionManager
 
 
@@ -47,6 +48,8 @@ class PlatformManager:
             send_message_callback: 发送消息回调
         """
         self._adapters: Dict[str, BasePlatformAdapter] = {}
+        self._last_received = {}
+        self._recoveries = set()
         self._running = False
         self._closing = False
         self._stops = []
@@ -194,7 +197,7 @@ class PlatformManager:
             logger.warning(f"[PlatformManager] {platform} adapter 动态加载失败: {e}")
             return None
         if self._message_handler is not None:
-            adapter.set_message_handler(self._message_handler.handle)
+            self._bind_receiver(platform, adapter)
         self._adapters[platform] = adapter
         logger.info(f"[PlatformManager] {platform} adapter 已动态加载（热注册自愈）")
         return adapter
@@ -202,6 +205,9 @@ class PlatformManager:
     def get_adapter(self, platform: Any) -> Optional[BasePlatformAdapter]:
         """获取平台适配器（平台 id 一律 str，registry 键）。"""
         adapter = self._adapters.get(str(platform))
+        expected = active_source.get()
+        if expected and (adapter is not expected[0] or account_of(adapter) != expected[1]):
+            return None
         if adapter is not None:
             return adapter
         # 兜底：调用方可能传入已实例化的 adapter 自身
@@ -233,8 +239,37 @@ class PlatformManager:
         )
 
         # 设置所有适配器的消息处理器
-        for adapter in self._adapters.values():
-            adapter.set_message_handler(self._message_handler.handle)
+        for platform, adapter in self._adapters.items():
+            self._bind_receiver(platform, adapter)
+
+    def _bind_receiver(self, platform, adapter):
+        async def receive(event):
+            if self._adapters.get(platform) is not adapter or self._closing:
+                accepted = event.metadata.pop("on_accepted", None)
+                if callable(accepted):
+                    accepted(False)
+                return
+            event.platform = platform
+            self._last_received[platform] = (adapter, account_of(adapter), int(time()))
+            await self._message_handler.handle(event, source=adapter)
+
+        adapter.set_message_handler(receive)
+
+    async def _recover(self, platform, adapter):
+        account = account_of(adapter)
+        try:
+            for event, route, receipt in self._session_manager.recover(platform, account):
+                if (
+                    self._closing
+                    or self._adapters.get(platform) is not adapter
+                    or not adapter.is_connected
+                    or account_of(adapter) != account
+                ):
+                    receipt.defer(route)
+                    return
+                await self._message_handler.handle(event, source=adapter, restored=(route, receipt))
+        except Exception as exc:
+            logger.warning("[Gateway] {} 收件恢复失败 {}", platform, type(exc).__name__)
 
     def start_all(self) -> Dict[str, bool]:
         """
@@ -367,6 +402,7 @@ class PlatformManager:
     def remove_adapters(self, pids, *, wait):
         futures = []
         for pid in pids:
+            self._last_received.pop(pid, None)
             adapter = self._adapters.pop(pid, None)
             if adapter is not None:
                 try:
@@ -465,19 +501,18 @@ class PlatformManager:
                         adapter._last_error = error or "平台配置无效"
                         return False
                 if self._message_handler:
-                    handler = self._message_handler.handle
-
-                    async def receive(event):
-                        if self._adapters.get(platform) is adapter:
-                            await handler(event)
-
-                    adapter.set_message_handler(receive)
+                    self._bind_receiver(platform, adapter)
+                self._last_received.pop(platform, None)
                 logger.info(f"[PlatformManager] 开始启动平台 {platform}")
                 adapter._last_error = None
                 async with asyncio.timeout(60):
                     success = await adapter.start()
                 if not success:
                     adapter._last_error = adapter.last_error or "启动失败（详见网关日志）"
+                elif self._message_handler and self._session_manager.receipts.backlog:
+                    task = asyncio.create_task(self._recover(platform, adapter))
+                    self._recoveries.add(task)
+                    task.add_done_callback(self._recoveries.discard)
                 return success
             except TimeoutError:
                 adapter._last_error = "连接超时，请检查网络后重试"
@@ -537,8 +572,20 @@ class PlatformManager:
                 enabled = bool(d and d.is_enabled())
                 error = adapter.last_error if adapter else None
             except Exception as exc:
-                enabled, error = False, str(exc)
+                enabled, error = False, f"读取平台状态失败（{type(exc).__name__}）"
+            valid, reason = None, ""
+            if enabled and d and d.validate:
+                try:
+                    valid, reason = d.validate()
+                except Exception:
+                    valid, reason = False, "无法读取配置，请检查平台设置"
+            received = self._last_received.get(platform)
+            current = received and received[0] is adapter and received[1] == account_of(adapter)
             platforms[platform] = {
+                "config_valid": valid,
+                "config_error": reason if valid is False else "",
+                "last_received": received[2] if current else None,
+                "account_scoped": bool(account_of(adapter)),
                 "enabled": enabled,
                 "connecting": connecting,
                 "connecting_seconds": int(monotonic() - pending[2]) if connecting else 0,
@@ -551,11 +598,16 @@ class PlatformManager:
             "running": self._running,
             "platforms": platforms,
             "session_count": self._session_manager.session_count,
+            "data_dir": str(self._session_manager.data_dir),
+            "environment": "安装版" if getattr(sys, "frozen", False) else "源码运行",
         }
 
     def get_sessions(self, platform: Optional[str] = None) -> List[GatewaySession]:
         """获取会话列表"""
-        return self._session_manager.list_sessions(platform)
+        return [
+            route for route in self._session_manager.list_sessions(platform)
+            if account_of(self._adapters.get(route.platform)) == route.account_key
+        ]
 
     def delete_session(self, session_id: str) -> bool:
         """删除会话"""

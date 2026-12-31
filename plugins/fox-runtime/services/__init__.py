@@ -1,8 +1,11 @@
 """只读服务随能力池换代和卸载，不暴露可写审计器。"""
 
+import sqlite3
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
+from fox_runtime.governance import RunJournal
 from fox_runtime.observations import SECTIONS, RuntimeViews
 
 
@@ -65,6 +68,23 @@ def register_services(pool):
     views = RuntimeViews()
     pool.on_dispose(views.close)
     services: dict[str, Callable] = {f"service.fox-runtime:{key}": views.reader(key) for key in SECTIONS}
+    def turn(session_id, turn_id):
+        if views.closed or not all(isinstance(s, str) and 0 < len(s) <= 512 for s in (session_id, turn_id)):
+            return None
+        if data := views.turn(session_id, turn_id):
+            return data
+        try:
+            getter = pool["storage.data_dir"]
+            root = getter() if callable(getter) else getter
+            if root:
+                path = Path(root) / "plugin_data" / "fox-runtime" / "runs.sqlite3"
+                return RunJournal.read_metrics(path, session_id, turn_id)
+        except (KeyError, OSError, sqlite3.Error, ValueError):
+            # 老版本审计库没有轮次投影，不回退到其他轮次。
+            return None
+        return None
+
+    services["service.fox-runtime:turn"] = turn
     services["service.fox-runtime:describe"] = views.describe
     services["service.fox-runtime:receipts"] = views.receipts
     services["service.fox-runtime:totals"] = views.totals

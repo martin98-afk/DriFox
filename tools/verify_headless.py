@@ -29,6 +29,7 @@ def _prepare(root, *, desktop_source=False):
     ignore = shutil.ignore_patterns(*(() if desktop_source else ("qt_frontend",)), "__pycache__", "*.pyc", ".git", "node_modules", ".pytest_cache")
     shutil.copytree(project / "plugins", root / "plugins", ignore=ignore)
     shutil.copytree(project / "drifox-zero/drifox_zero", root / "drifox_zero", ignore=ignore)
+    shutil.copytree(project / "drifox_coding", root / "drifox_coding", ignore=ignore)
     shutil.copy2(project / "cli.py", root / "cli.py")
     (root / "home").mkdir()
     (root / "tests/fixtures").mkdir(parents=True)

@@ -138,6 +138,10 @@ class RunJournal:
             "CREATE TABLE IF NOT EXISTS runs (seq INTEGER PRIMARY KEY, session TEXT, run TEXT UNIQUE, body BLOB)"
         )
         self.db.execute("CREATE INDEX IF NOT EXISTS by_session ON runs(session,seq)")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS turn_metrics (session TEXT, turn TEXT, run TEXT, data BLOB, "
+            "PRIMARY KEY(session, turn))"
+        )
 
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS experience (run TEXT PRIMARY KEY, profile TEXT, fast INTEGER, "
@@ -175,13 +179,33 @@ class RunJournal:
             ).fetchone()
         return row[0] if row else ""
 
-    def put(self, record):
+    @staticmethod
+    def read_metrics(path, session_id, turn_id):
+        """Read a small projection without opening the writer or decoding a full audit."""
+        if not path.is_file():
+            return None
+        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)
+        try:
+            row = db.execute(
+                "SELECT data FROM turn_metrics WHERE session=? AND turn=?",
+                (reference(session_id), reference(turn_id)),
+            ).fetchone()
+            return json.loads(row[0]) if row else None
+        finally:
+            db.close()
+
+    def put(self, record, *, metrics=None):
         blob = zlib.compress(self.encode(_pack(record)), 1)
         with self.lock, self.db:
             self.db.execute(
                 "INSERT INTO runs(session,run,body) VALUES(?,?,?) ON CONFLICT(run) DO UPDATE SET body=excluded.body",
                 (record["session"], record["run_id"], blob),
             )
+            if metrics and metrics[0] and not metrics[1]["child"]:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO turn_metrics VALUES(?,?,?,?)",
+                    (record["session"], metrics[0], record["run_id"], self.encode(metrics[1])),
+                )
             learning = next((e for e in reversed(record["events"]) if e["kind"] == "learning"), None)
             if learning:
                 self.db.execute(
@@ -201,6 +225,7 @@ class RunJournal:
             )
             if deleted.rowcount:
                 self.db.execute("DELETE FROM experience WHERE run NOT IN (SELECT run FROM runs)")
+                self.db.execute("DELETE FROM turn_metrics WHERE run NOT IN (SELECT run FROM runs)")
 
     def get(self, run_id):
         with self.lock:

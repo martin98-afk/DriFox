@@ -129,19 +129,34 @@ async def deliver(service, platform, chat_id, queue, future, receipt=None):
         if not final.strip() and not (images or files):
             final = "抱歉，我没有生成有效回复，请重试。"
         if images or files:
-            await service._deliver_attachments(platform, chat_id, images, files)
-            final = final.strip() or ("附件已发送。" if stream_key else "")
+            sent_count = await service._deliver_attachments(platform, chat_id, images, files)
+            total = len(images) + len(files)
+            if receipt:
+                try:
+                    receipt.record_attachments(sent_count, total)
+                except ValueError:
+                    logger.warning("[Gateway] 无法记录附件投递结果")
+            final = final.strip()
+            if not final and stream_key:
+                final = (
+                    "附件已发送。" if sent_count == total else f"附件已确认 {sent_count}/{total}，请核对未送达的文件。"
+                )
 
     if stream_key:
         try:
             sent = await asyncio.wait_for(adapter.finish_stream(stream_key, final), 15)
-            if sent and (sent.success or getattr(sent, "message_id", None)):
-                # 已提交部分正文时全量回退会重复首段。保留失败记录，由用户明确补发。
-                if receipt:
-                    receipt.finish(sent.success)
-                if not sent.success:
-                    logger.warning("[Gateway] {} 正文仅部分提交，请核对后补发", platform)
-                return ""
         except Exception as exc:
-            logger.warning(f"[Gateway] 流式回复收尾失败: {exc}")
+            logger.warning("[Gateway] {} 流式收尾结果未知 {}", platform, type(exc).__name__)
+            sent = None
+        success = bool(sent and sent.success)
+        partial = not success and bool(getattr(sent, "message_id", None))
+        # 仅明确未提交时允许普通发送。网络异常、空回执或部分接受都可能已产生可见消息。
+        error = str(getattr(sent, "error", "") or "").strip().lower()
+        if not success and not partial and error in {"streaming not supported", "rejected", "unsupported stream"}:
+            return final
+        if receipt:
+            receipt.finish(success, partial=partial, unknown=not success and not partial)
+        if not success:
+            logger.warning("[Gateway] {} 流式正文未完整确认，请核对后补发", platform)
+        return ""
     return final

@@ -1997,7 +1997,9 @@ class ChatBackend:
             request_id = self._service_request_id(session_id) if name in ("stream_finished", "error") else ""
             if name in ("stream_finished", "error"):
                 runner = self._session_runners.get(session_id)
-                if runner is not None and bool(getattr(runner, "busy", False)):
+                if runner is not None and (
+                    bool(getattr(runner, "busy", False)) or self.session_snapshot(session_id).get("pending_turn_ids")
+                ):
                     try:
                         self._handle_runner_event(session_id, name, args)
                     except Exception as exc:  # noqa: BLE001 - final persistence is best effort
@@ -2448,6 +2450,29 @@ class ChatBackend:
             yield True
         finally:
             end(sid)
+
+    @staticmethod
+    def _followup_options(options):
+        allowed = {"_raw_input_text", "_input_attachments", "_image_attachments", "_user_content",
+                   "_session_refs", "_hook_event"}
+        if options.keys() - allowed:
+            raise ValueError("未知的排队消息字段")
+        return options
+
+    def queue_message(self, sid, request_id, text, options, *, _settled=None):
+        if not request_id or not self.owns_session(sid):
+            return False
+        return bool(self.send_to_session(
+            sid, text, request_id=request_id, followup=True, _turn_id=request_id,
+            **self._followup_options(options),
+        ))
+
+    def edit_queued(self, sid, request_id, text=None, options=None):
+        if not self.owns_session(sid):
+            return False
+        return self._service_instance().edit_followup(
+            sid, request_id, text, **self._followup_options(options or {})
+        )
 
     def send_to_session(
         self,

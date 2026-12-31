@@ -19,7 +19,12 @@ def register_services(pool):
         ready.provide("service.system-im:control", service.control)
         ready.provide("service.system-im:legacy_controls", service.legacy_controls)
         ready.provide("service.system-im:group_history", get_group_history_store)
-        ready.provide("service.system-im:capture_group", lambda *a, **kw: get_group_history_store().capture(*a, **kw))
+
+        def capture_group(*args, **kwargs):
+            return get_group_history_store().capture(*args, **kwargs)
+
+        capture_group.supports_account_key = True
+        ready.provide("service.system-im:capture_group", capture_group)
         ready.provide(
             "service.system-im:platform_labels",
             lambda: [(item.platform_id, item.display_name) for item in platforms.list_platforms()],

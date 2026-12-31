@@ -78,7 +78,7 @@ def run(command, cwd, *, spawn, timeout, deadline=None, cancelled=None, job=None
             output.seek(max(0, size - tail_bytes))
             stdout = output.read()
             if size > tail_bytes:
-                stdout = "[输出仅保留最后 1 MiB]\\n".encode() + stdout
+                stdout = "[输出仅保留最后 1 MiB]\n".encode() + stdout
         return process.returncode, stdout, stderr or b""
 
 
@@ -114,5 +114,5 @@ async def run_shell(cwd, args, cancelled, receipt):
     if receipt is not None:
         receipt.update(evidence(code, text, True))
     if code:
-        raise RuntimeError(f"exit {code}\\n{text}")
+        raise RuntimeError(f"exit {code}\n{text}")
     return compress_output(command, text) or text

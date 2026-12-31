@@ -103,6 +103,13 @@ def register_ui(registry):
 
 `attach` 把注销函数交还给能力池。平台先加载时等待 IM，IM 重载时先断开旧实例再注册新定义。相同 ID 重复注册会失败。旧版 `gateways/<platform>.py` 和 `register(registry)` 仍由兼容路径读取，迁移时移除旧入口。
 
+### 账号和回执
+
+- 适配器可以提供只读属性 `account_key`，值应为区分机器人账号的稳定、不含凭据的字符串。优先使用应用或机器人 ID 的摘要。没有稳定 ID 时可以使用登录令牌的摘要，此时凭据轮换可能改变路由。宿主从当前适配器取值，忽略入站元数据中同名字段。旧适配器省略该属性时仍使用原路由。
+- 写入群背景时，若 `capture_group.supports_account_key` 为真，请在调用中传入 `account_key=adapter.account_key`。读取时使用同一账号标识，避免不同机器人共享群消息。
+- 轮询适配器可以通过 `event.metadata["on_accepted"]` 提供同步确认回调。收到真值表示入站事务已提交或平台 ID 已受理。收到假值应保留原游标，等待重新投递。不要将入站确认当作模型完成或手机收到回复的凭证。
+- `finish_stream` 仅在明确未提交正文时返回 `SendResult(False, error="rejected")` 允许宿主退回普通消息。部分成功需带上已提交的 `message_id`。网络异常或丢失回执时保留未知状态，禁止无条件重发所有分片。
+
 ## 4. SDK deps 自包含指引
 
 **背景**：DriFox 主程序打包（PyInstaller）排除所有可选平台 SDK（钉钉/Telegram/

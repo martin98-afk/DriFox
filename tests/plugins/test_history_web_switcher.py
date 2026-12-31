@@ -510,14 +510,25 @@ def test_history_web_elastic_edges(qapp, qtbot, monkeypatch):
     qtbot.wait(180)
     start, origin = geometry(), top()
     fixed = js("host.getBoundingClientRect().top")
+    overlay = page._run_state_overlay
+    page.emit("state", {"rows": {"s2": "thinking", "s5": "question"}})
+    qtbot.waitUntil(lambda: len(overlay._items) == 2)
+    # 同一 JS 任务内回位后立即再拉，保证上一次恢复坐标的 RPC 还没回执。
+    # 右栏随页面平移时，Qt 不能在原位同时保留运行环和等待点。
+    js("""
+        host.dispatchEvent(new Event('drifox-elastic-start'));
+        host.dispatchEvent(new Event('drifox-elastic-end'));
+        host.dispatchEvent(new Event('drifox-elastic-start'));
+    """)
     wheel(60)
     qtbot.waitUntil(lambda: top() > origin)
+    assert not overlay._items
     assert geometry() == start
     assert js("host.getBoundingClientRect().top") == fixed
     assert view._wheel_spring.rect.top() == round(fixed)
     assert view._wheel_spring.rect.bottom() < start[-1]
     wheel(0, Qt.ScrollEnd)
-    qtbot.waitUntil(lambda: top() == origin)
+    qtbot.waitUntil(lambda: top() == origin and len(overlay._items) == 2)
     wheel(-60)
     qtbot.waitUntil(lambda: js("host.scrollTop") == 60)
     js("host.scrollTop=host.scrollHeight")

@@ -168,6 +168,11 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 deferred=deferred,
                 session_id=self.session_id,
                 turn_id=self._session_events.turn_id,
+                message_turn_id=next(
+                    (m.get("_turn_id") or "" for m in reversed(self._current_session_messages)
+                     if m.get("role") == "user" and not m.get("_hook_injected")),
+                    "",
+                ),
                 cwd=str(self._cwd or ""),
                 messages=copy.deepcopy(self._messages),
                 tools=copy.deepcopy(list(available.values())),
@@ -511,6 +516,10 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 }
                 self.context_updated.emit(int(usage.get("prompt_tokens", 0)), int(event.get("limit", 0)), True)
                 self._session_events.emit("usage", usage=usage)
+            if limit := event.get("limit"):
+                msg.setdefault("token_usage", {})["limit"] = limit
+            if estimate := event.get("estimated_input"):
+                msg.setdefault("token_usage", {})["estimated_input"] = estimate
             if not self._partial and text:
                 self.content_received.emit(text)
             if self._client:

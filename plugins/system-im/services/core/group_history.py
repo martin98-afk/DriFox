@@ -61,6 +61,7 @@ class GroupHistoryStore:
         message_id: str = "",
         chat_type: str = "group",
         sent_at: Optional[float] = None,
+        account_key: str = "",
     ) -> bool:
         """记录一条群消息；非群聊、空文本、重复 message_id 直接忽略。"""
         if chat_type != "group" or not str(chat_id or ""):
@@ -70,7 +71,7 @@ class GroupHistoryStore:
             return False
         body = body[:_MAX_TEXT_CHARS]
         platform_id = getattr(platform, "value", platform)
-        path = self._path(platform_id, chat_id)
+        path = self._path(platform_id, chat_id, account_key)
         key = str(path)
 
         with self._lock:
@@ -118,9 +119,10 @@ class GroupHistoryStore:
         chat_id: str,
         limit: int = 20,
         exclude_message_id: str = "",
+        account_key: str = "",
     ) -> List[Dict[str, Any]]:
         """返回最近 limit 条未过期消息（时间正序）；读失败返回空列表。"""
-        path = self._path(getattr(platform, "value", platform), chat_id)
+        path = self._path(getattr(platform, "value", platform), chat_id, account_key)
         if not path.exists():
             return []
         cutoff = time.time() - self._retention_days * 86400
@@ -147,8 +149,8 @@ class GroupHistoryStore:
 
     # ==================== 内部 ====================
 
-    def _path(self, platform: Any, chat_id: str) -> Path:
-        raw = f"{platform}:{chat_id}"
+    def _path(self, platform: Any, chat_id: str, account_key: str = "") -> Path:
+        raw = json.dumps([platform, account_key, chat_id]) if account_key else f"{platform}:{chat_id}"
         digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
         safe = "".join(c if c.isalnum() else "_" for c in str(platform))[:24] or "unknown"
         return self._dir / f"{safe}__{digest}.jsonl"

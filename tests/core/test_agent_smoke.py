@@ -314,6 +314,13 @@ class TestPermissionResolver:
         # "build*" doesn't match "random", only "*" matches → "ask"
         assert pr.resolve("bash", pattern="random") == "ask"
 
+    def test_resolve_skill_batch_uses_strictest_permission(self, mod):
+        pr = mod.PermissionResolver({"skill": {"*": "allow", "ask-*": "ask", "blocked": "deny"}})
+        assert pr.resolve("skill", ["a", "b"]) == "allow"
+        assert pr.resolve("skill", ["a", "ask-b"]) == "ask"
+        assert pr.resolve("skill", ["ask-b", "blocked", "a"]) == "deny"
+        assert pr.resolve("skill", ["a", ["blocked"]]) == "deny"
+
     def test_resolve_wildcard_deny_all(self, mod):
         """Wildcard '*' can deny all tools."""
         pr = mod.PermissionResolver({"*": "deny"})

@@ -104,6 +104,58 @@ def test_bundled_help_loads_index_and_selected_reference(monkeypatch):
     finally:
         invalidate_skills_cache()
 
+
+def test_skill_batch_schema_and_preview():
+    from jsonschema import Draft7Validator
+
+    schema = Draft7Validator(m._SKILL_SCHEMA["function"]["parameters"])
+    args = {"name": ["guide", "demo:review", "guide"]}
+    assert schema.is_valid(args) and schema.is_valid({"name": "guide", "reference": "notes.md"})
+    assert not schema.is_valid({"name": []}) and not schema.is_valid({"name": ["guide", 42]})
+    assert m._preview_skill(args) == '加载技能 "guide、demo:review"'
+    assert "name=guide、demo:review" in m._summarize_skill("skill", args, "正文")
+
+
+def test_skill_batch_preserves_order_workdir_and_successes(monkeypatch, tmp_path):
+    from drifox_zero import sdk
+
+    calls = []
+
+    def load(name, project_dir):
+        calls.append((name, project_dir))
+        if name == "missing":
+            return False, "Skill not found: missing", ""
+        if name == "broken":
+            raise OSError("无法读取正文")
+        return True, f"正文 {name}", str(tmp_path / name)
+
+    monkeypatch.setattr(sdk, "load_skill", load)
+    ctx = {"workdir": str(tmp_path)}
+    names = ["guide", "missing", "broken", "demo:review"]
+    out = m._skill_impl(ctx, name=[*names, "guide"], reference="  ")
+    assert out.success, out.error
+    assert calls == [(name, str(tmp_path)) for name in names]
+    text = out.content
+    assert text.count("Skill loaded: guide") == 1 and f"Skill workspace: {tmp_path / 'guide'}" in text
+    assert text.index("正文 guide") < text.index("Skill not found: missing") < text.index("无法读取正文")
+    assert text.index("无法读取正文") < text.index("Skill loaded: demo:review") < text.index("正文 demo:review")
+    failed = m._skill_impl(ctx, name=["missing", "broken"])
+    assert not failed.success and "missing" in failed.error and "broken" in failed.error
+
+
+def test_skill_batch_rejects_malformed_requests_before_loading(monkeypatch):
+    from drifox_zero import sdk
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("非法批量请求不应读取技能")
+
+    monkeypatch.setattr(sdk, "load_skill", unexpected)
+    for names in ([], ["   "], ["a", {}], ["a", "../bad"]):
+        assert not m._skill_impl({}, name=names).success
+    result = m._skill_impl({}, name=["a", "b"], reference="notes.md")
+    assert not result.success and "reference" in result.error
+
+
 def test_skill_preview_shows_reference_path():
     """读技能内文件时卡片头要区分于纯粹加载技能正文。"""
     assert m._preview_skill({"name": "ui-plugin-creator"}) == '加载技能 "ui-plugin-creator"'

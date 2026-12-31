@@ -545,3 +545,55 @@ def test_resend_selects_original_text_and_refuses_changed_attachment(env, tmp_pa
     assert "正文或附件已变化" in e.dispatch("/resend", receipt=retry).result()
     assert "✅" in e.dispatch("/clear").result()
     assert "没有待确认" in e.dispatch("/pending").result()
+
+
+async def test_restart_after_platform_ack_before_main_thread_submits(env, tmp_path, monkeypatch):
+    import asyncio
+    from contextlib import closing
+    from unittest.mock import AsyncMock, Mock
+
+    from drifox_zero.sdk import SendResult
+    from im_services.core.manager import PlatformManager
+    from im_services.core.message_handler import MessageHandler
+
+    e = env
+    adapter = SimpleNamespace(
+        account_key="demo-bot", is_connected=True, supports_streaming=lambda _: False,
+        send=AsyncMock(return_value=SendResult(True)),
+    )
+    e.svc._manager.get_adapter = lambda _: adapter
+    accepted = Mock()
+    msg = MessageEvent(
+        text="restart-me", platform="demo", user_id="me", chat_id="room", message_id="stable-id",
+        metadata={"on_accepted": accepted},
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(im, "post_to_main", Mock())
+        handler = MessageHandler(e.manager, e.svc._process_message, e.svc._send_message)
+        interrupted = asyncio.create_task(handler.handle(msg, source=adapter))
+        await asyncio.sleep(0)
+        accepted.assert_called_once_with(True)
+        assert not e.engines
+        interrupted.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await interrupted
+    e.manager.close()
+    with closing(GatewaySessionManager(tmp_path)) as restored:
+        manager = PlatformManager.__new__(PlatformManager)
+        manager._adapters = {"demo": adapter}
+        manager._closing = False
+        manager._session_manager = restored
+        e.svc._manager = manager
+        manager._message_handler = MessageHandler(restored, e.svc._process_message, e.svc._send_message)
+        task = asyncio.create_task(manager._recover("demo", adapter))
+        await asyncio.sleep(0)
+        route, = manager.get_sessions()
+        sid = route.metadata["chat_session_id"]
+        engine = e.engines[sid]
+        await manager._message_handler.handle(msg, source=adapter)
+        engine.send_message.assert_called_once()
+        engine.callbacks["stream_finished"]("恢复完成")
+        await asyncio.wait_for(task, 2)
+        assert [x.args[1] for x in adapter.send.await_args_list] == ["🤔 正在思考，请稍候...", "恢复完成"]
+        assert route.message_count == 1 and restored.receipts.latest(route.session_id, sid)["state"] == "sent"
+        assert not list((tmp_path / "inbox").iterdir())

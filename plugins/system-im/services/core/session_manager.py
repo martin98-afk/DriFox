@@ -34,6 +34,7 @@ class GatewaySession:
     last_active: datetime = field(default_factory=datetime.now)
     message_count: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
+    account_key: str = field(default="", repr=False)
 
     @property
     def display_name(self) -> str:
@@ -46,16 +47,19 @@ class RouteStorageError(ValueError):
     """可直接向平台报告的错误，不暴露路径和路由内容。"""
 
 
-def _index_key(platform: str, chat_type: str, user_id: str, chat_id: str) -> tuple[str, str, str]:
+def _index_key(platform: str, chat_type: str, user_id: str, chat_id: str, account_key: str = ""):
+    # 仅在索引内部扩展平台命名空间，旧宿主不会把新账号的路由认成旧无账号路由。
+    if "\x1f" in platform:
+        raise ValueError("无效平台标识")
     # 分列区分群和私聊，避免用户 ID 恰为 group:<群号> 时串线。
     peer = chat_id if chat_type == "group" else user_id
     if not platform or not peer or chat_type not in ("dm", "group"):
         raise ValueError("平台消息缺少有效的聊天标识")
-    return platform, chat_type, peer
+    return (f"{platform}\x1f{account_key}" if account_key else platform), chat_type, peer
 
 
 def _insert(db, route: GatewaySession):
-    key = _index_key(route.platform, route.chat_type, route.user_id, route.chat_id)
+    key = _index_key(route.platform, route.chat_type, route.user_id, route.chat_id, route.account_key)
     db.execute(
         """INSERT INTO routes
            (route_id, platform, chat_type, peer, user_id, chat_id, user_name, created_at, last_active,
@@ -129,6 +133,7 @@ class GatewaySessionManager:
 
     def __init__(self, data_dir: Path | None = None):
         root = data_dir if data_dir is not None else get_gateway_data_dir()
+        self.data_dir = root.resolve()
         root.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
         self._sessions: dict[str, GatewaySession] = {}
@@ -142,7 +147,7 @@ class GatewaySessionManager:
             self._db.execute("PRAGMA synchronous = FULL")
             self._db.execute("PRAGMA foreign_keys = ON")
             self._load(root / "sessions.json")
-            self.receipts = receipts.Receipts(self._locked_transaction)
+            self.receipts = receipts.Receipts(self._locked_transaction, root)
         except Exception:
             self.close()
             raise
@@ -157,9 +162,11 @@ class GatewaySessionManager:
             receipts.initialize(db)
             db.row_factory = sqlite3.Row
             for row in db.execute("SELECT * FROM routes"):
+                platform, _, account = row["platform"].partition("\x1f")
                 route = GatewaySession(
+                    account_key=account,
                     session_id=row["route_id"],
-                    platform=row["platform"],
+                    platform=platform,
                     user_id=row["user_id"],
                     chat_id=row["chat_id"],
                     chat_type=row["chat_type"],
@@ -171,7 +178,7 @@ class GatewaySessionManager:
                 if row["current_sid"]:
                     route.metadata["chat_session_id"] = row["current_sid"]
                 self._sessions[route.session_id] = route
-                self._session_index[route.platform, route.chat_type, row["peer"]] = route.session_id
+                self._session_index[row["platform"], route.chat_type, row["peer"]] = route.session_id
             for route_id, sid, project in db.execute("SELECT route_id, sid, project FROM bindings ORDER BY seq"):
                 self._sessions[route_id].metadata.setdefault("sessions", {})[sid] = project
 
@@ -232,12 +239,31 @@ class GatewaySessionManager:
 
     def accept(self, event: MessageEvent):
         receipt = receipts.Receipt(self.receipts)
-        return self._receive(event, receipt), receipt
+        try:
+            return self._receive(event, receipt), receipt
+        except Exception:
+            self.receipts.inbox.discard(receipt.key)
+            raise
+
+    def recover(self, platform, account_key):
+        with self._lock:
+            keys = list(self.receipts.backlog.items())
+        for key, route_id in keys:
+            with self._lock:
+                route = self._sessions.get(route_id)
+                if not route or (route.platform, route.account_key) != (platform, account_key):
+                    continue
+                restored = self.receipts.restore(route, key)
+                self.receipts.backlog.pop(key, None)
+            if restored:
+                event, receipt = restored
+                yield event, route, receipt
 
     def _receive(self, event: MessageEvent, receipt) -> GatewaySession | None:
         platform = getattr(event.platform, "value", event.platform)
         chat_type = event.chat_type or "dm"
-        key = _index_key(platform, chat_type, event.user_id, event.chat_id)
+        account = event.metadata.get("account_key", "")
+        key = _index_key(platform, chat_type, event.user_id, event.chat_id, account)
         with self._lock:
             route_id = self._session_index.get(key)
             now = datetime.now()
@@ -264,6 +290,7 @@ class GatewaySessionManager:
 
             route = GatewaySession(
                 session_id=uuid4().hex[:16],
+                account_key=account,
                 platform=platform,
                 user_id=event.user_id,
                 chat_id=event.chat_id,
@@ -296,9 +323,14 @@ class GatewaySessionManager:
             if route is None:
                 return False
             with self._transaction() as db:
+                pending = db.execute("SELECT id FROM receipts WHERE route_id=? AND state='received'", (session_id,)).fetchall()
                 db.execute("DELETE FROM routes WHERE route_id=?", (session_id,))
+            for row in pending:
+                self.receipts.inbox.discard(row["id"])
+                self.receipts.backlog.pop(row["id"], None)
             del self._sessions[session_id]
-            del self._session_index[_index_key(route.platform, route.chat_type, route.user_id, route.chat_id)]
+            key = _index_key(route.platform, route.chat_type, route.user_id, route.chat_id, route.account_key)
+            del self._session_index[key]
             return True
 
     def list_sessions(self, platform: str | None = None) -> list[GatewaySession]:

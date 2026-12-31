@@ -1208,12 +1208,11 @@ function beginRunStateAnimate() {
 // 再上报新坐标并切回覆盖层动画。
 function beginRunStateScroll() {
     runStateScrollEpoch += 1;
-    if (!host.classList.contains('run-state-scrolling')) {
-        host.classList.add('run-state-scrolling');
-        if (runStateOverlaySig !== '[]') {
-            runStateOverlaySig = '[]';
-            drifox.rpc('run_state_rects', {items: []}).catch(() => { runStateOverlaySig = ''; });
-        }
+    if (!host.classList.contains('run-state-scrolling')) host.classList.add('run-state-scrolling');
+    // 上次回位已上报坐标，但 RPC 回执前滚动标记仍在。再次起弹要按已发坐标清层。
+    if (runStateOverlaySig !== '[]') {
+        runStateOverlaySig = '[]';
+        drifox.rpc('run_state_rects', {items: []}).catch(() => { runStateOverlaySig = ''; });
     }
     window.clearTimeout(runStateScrollTimer);
     runStateScrollTimer = window.setTimeout(() => {

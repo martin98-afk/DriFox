@@ -117,9 +117,16 @@ def _delivery_status(store, route_id, sid, busy):
         "sending": "正文投递中或回执未知",
         "failed": "正文投递失败",
         "sent": "正文已提交平台",
+        "question": "等待回答",
+        "interrupted": "执行中断，请先核对桌面记录",
+        "unknown": "平台未确认，可能已收到，请先核对再补发",
     }
     when = datetime.fromtimestamp(latest["created"]).strftime("%m-%d %H:%M")
     lines = [f"- 最近请求 {when} · {status.get(latest['state'], '结果未知')}"]
+    if latest["detail"] == "partial":
+        lines.append("- 部分正文已提交，补发会重复已收到的部分。")
+    if latest["attachments"]:
+        lines.append(f"- 附件已确认 {latest['attachments']}。")
     pending = store.pending(route_id, sid)
     if pending:
         lines.append(f"- {len(pending)} 条正文待确认，发送 /pending 查看。")
@@ -144,6 +151,10 @@ def _recover(manager, route, api, cmd, args, receipt):
             for row in rows[:10]:
                 when = datetime.fromtimestamp(row["created"]).strftime("%m-%d %H:%M")
                 state = "投递失败" if row["state"] == "failed" else "投递中或回执未知"
+                if row["state"] == "unknown":
+                    state = "平台未确认，可能已收到"
+                if row["detail"] == "partial":
+                    state = "部分已提交，补发会重复已收到的部分"
                 lines.append(f"{when} {state} · /resend {row['id'][:10]}")
             lines.append("请先核对是否已收到。补发只发送文字，不会重新执行任务。")
             return "\n".join(lines)

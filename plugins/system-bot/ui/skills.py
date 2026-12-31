@@ -101,16 +101,25 @@ def instructions(assigned, workspace, cache, allowed):
 
 def check_request(args, workspace, allowed):
     """skill 工具只可加载已分配的技能，调用前核对宿主实际解析的目录。"""
+    name = args.get("name")
+    if isinstance(name, list):
+        if not name or not all(isinstance(item, str) for item in name):
+            raise ValueError("请提供非空的技能名称数组")
+        for item in dict.fromkeys(name):
+            _check_skill(item, workspace, allowed, args.get("reference"))
+    else:
+        _check_skill(name, workspace, allowed, args.get("reference"))
+
+
+def _check_skill(name, workspace, allowed, ref):
     from drifox_zero.sdk import load_skill
 
-    name = args.get("name")
     if not isinstance(name, str) or name not in allowed or "/" in name or "\\" in name or ".." in name.split(":"):
         raise ValueError("此技能未分配给当前 Bot")
     ok, _, path = load_skill(name, project_dir=workspace)
     base = Path(allowed[name]).resolve()
     if not ok or Path(path).resolve() != base:
         raise ValueError("技能来源已变更，请刷新能力列表")
-    ref = args.get("reference")
     if isinstance(ref, str) and ref.strip():
         relative = Path(ref.strip().replace("\\", "/"))
         if relative.anchor or any(

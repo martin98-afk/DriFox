@@ -29,7 +29,7 @@ class _FakeWorker:
 
 
 @pytest.mark.parametrize("worker_age", [None, 2.0], ids=["no-worker-clock", "new-tool-step"])
-def test_footer_elapsed_restored_after_switch_back(flow, worker_age):
+def test_footer_elapsed_restored_after_switch_back(fox_stats_ui, flow, worker_age):
     from plugins.qt_frontend.widgets.message_card import MessageCard, _format_elapsed
 
     mw, backend, engines, qtbot = (flow["mw"], flow["backend"], flow["engines"], flow["qtbot"])
@@ -85,7 +85,7 @@ def test_footer_elapsed_restored_after_switch_back(flow, worker_age):
     assert active._elapsed_start_time == pytest.approx(started_at, abs=0.01, rel=0)
     assert mw._response_start_time == active._elapsed_start_time
     assert active._elapsed_timer.isActive(), "切回后页脚计时节拍没有恢复（tps 刷新也停摆）"
-    label = active._footer_elapsed_label
+    label = active._footer_stat_labels["fox-elapsed"]
     assert label is not None and not label.isHidden(), "切回后页脚耗时标签不可见"
     after_restore = int(time.time() - started_at)
     assert label.text() in {_format_elapsed(t) for t in range(before_restore, after_restore + 2)}, label.text()

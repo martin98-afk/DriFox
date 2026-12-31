@@ -8,12 +8,13 @@
     "zh": "Fox Runtime"
   },
   "description": "用 Fox AgentEngine 驱动主对话、团队成员与原生子代理，向插件提供只读运行记录和 Hook 订阅。",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "capabilities": [
     "storage.data_dir",
     "service.fox-runtime:describe",
     "service.fox-runtime:receipts",
     "service.fox-runtime:totals",
+    "service.fox-runtime:turn",
     "service.fox-runtime:summary",
     "service.fox-runtime:lineage",
     "service.fox-runtime:context",
@@ -30,6 +31,7 @@
       "service.fox-runtime:describe": null,
       "service.fox-runtime:receipts": null,
       "service.fox-runtime:totals": null,
+      "service.fox-runtime:turn": null,
       "service.fox-runtime:summary": null,
       "service.fox-runtime:lineage": null,
       "service.fox-runtime:context": null,

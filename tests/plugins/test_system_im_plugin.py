@@ -120,6 +120,13 @@ def test_platform_row_state_mapping():
     row.update_state({**info, "running": False})
     assert row.state_label.text() == "服务已停止"
     assert not row.reconnect_btn.isEnabled(), info
+    row.update_state({**info, "config_valid": False, "config_error": "请扫码登录"})
+    assert row.state_label.text() == "待配置：请扫码登录" and not row.reconnect_btn.isEnabled()
+    online = {**info, "connected": True, "connecting": False, "last_received": None}
+    row.update_state(online)
+    assert "尚未收信" in row.state_label.text()
+    row.update_state({**online, "last_received": 1700000000})
+    assert "最近收信" in row.state_label.text()
 
 
 def test_platform_row_forwards_toggle_and_reconnect(monkeypatch):
@@ -226,6 +233,8 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch, qtbot):
         {
             "running": True,
             "session_count": 2,
+            "environment": "安装版",
+            "data_dir": "/tmp/mock/gateway",
             "platforms": {
                 "wecom": {"enabled": True, "connected": True, "available": True, "error": None},
                 "feishu": {"enabled": True, "connected": False, "available": True, "error": None},
@@ -254,6 +263,7 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch, qtbot):
         card._refresh()
         assert card._service_switch.isChecked() is True
         assert card._service_state.text() == "运行中"
+        assert "安装版" in card._data_label.text() and "/tmp/mock/gateway" in card._data_label.text()
         assert set(card._rows) >= {"wecom", "feishu"}
         assert card._rows["wecom"].state_label.text() == "在线"
         assert card._rows["feishu"].state_label.text() == "连接中"

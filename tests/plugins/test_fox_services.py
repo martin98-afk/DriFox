@@ -30,7 +30,7 @@ def services(monkeypatch):
     manifest = json.loads((PATH / ".drifox-plugin/plugin.json").read_bytes())
     plugin = NS(name=NAME, path=PATH, manifest=manifest)
     registry = CapabilityRegistry()
-    declared = {PREFIX + name for name in (*SECTIONS, "describe", "subscribe", "receipts", "totals")}
+    declared = {PREFIX + name for name in (*SECTIONS, "describe", "subscribe", "receipts", "totals", "turn")}
     pool = registry.build_pool(plugin="probe", host=None, surface="default", declared=declared)
     assert PREFIX + "summary" not in pool
 
@@ -411,3 +411,32 @@ def test_runtime_consumers_use_only_declared_data(services, monkeypatch):
     unload()
     assert not board.TeamBoard._owner_runtime("s")
     assert "runtime" not in detail(NAME)
+
+
+def test_turn_metrics_are_isolated_and_durable(services, tmp_path):
+    from fox_runtime.governance import RunJournal, reference
+
+    driver, pool, _, _, _ = services
+    query = pool[PREFIX + "turn"]
+    turn = make_turn(task="first")
+    run_session(driver, turn)
+    data = query(turn.session_id, "first")
+    assert data["status"] == "completed" and not data["child"]
+    assert query("elsewhere", "first") is None
+    assert query(turn.session_id, "") is None
+    assert "private-session" not in json.dumps(data)
+    path = tmp_path / "runs.sqlite3"
+    journal = RunJournal(path)
+    try:
+        # 消息标识与执行器的内部轮次标识可以不相同。
+        journal.put(turn.audit.export(), metrics=(reference("card-one"), data))
+    finally:
+        journal.close()
+    data["context"]["sends"] = -1
+    assert query(turn.session_id, "first")["context"]["sends"] >= 0
+    run_session(driver, make_turn(task="second"))
+    assert query(turn.session_id, "first") is None
+    assert query(turn.session_id, "second")["run_id"] != data["run_id"]
+    assert RunJournal.read_metrics(path, turn.session_id, "card-one")["run_id"] == data["run_id"]
+    assert RunJournal.read_metrics(path, turn.session_id, "second") is None
+    assert RunJournal.read_metrics(path, "elsewhere", "card-one") is None

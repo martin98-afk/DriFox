@@ -8768,7 +8768,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 used_for_display = snapshot.get("used_tokens", 0)
                 card = getattr(self, "_current_assistant_card", None)
                 if card and not memory_governor._is_sip_deleted(card) and used_for_display > 0:
-                    card.set_meta_info(token_usage={"total": used_for_display})
+                    card.set_meta_info(token_usage={"total": used_for_display, "live_limit": snapshot.get("budget_tokens")})
             self._refresh_cache_stats()
         # 历史卡片与圆环共用同一份计算。版本变化或引擎尚未就绪时，等待补算结果。
         if (
@@ -17382,21 +17382,40 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if appended_any:
             self._build_user_prefix_cache()
 
+    @staticmethod
+    def _reply_usage(batch):
+        """按本次回复统计。最后一次请求的输入与整轮累计输出使用不同口径。"""
+        replies = [m for m in batch if m.get("role") == "assistant"]
+        if not replies:
+            return {}
+        usage = {}
+        last = replies[-1]
+        if limit := (last.get("token_usage") or {}).get("limit"):
+            usage["limit"] = limit
+        if tokens := (last.get("token_usage") or {}).get("input"):
+            usage["input"] = tokens
+        elif estimate := (last.get("token_usage") or {}).get("estimated_input"):
+            usage["estimated_input"] = estimate
+        if ttft := replies[0].get("ttft_ms"):
+            usage["ttft_ms"] = ttft
+        if all((m.get("token_usage") or {}).get("output") for m in replies):
+            usage["output"] = sum(m["token_usage"]["output"] for m in replies)
+        else:
+            usage["output_bytes"] = sum(
+                len(m["content"].encode("utf-8", "replace")) for m in replies if isinstance(m.get("content"), str)
+            )
+        if all(m.get("elapsed_ms") and m.get("ttft_ms") and m["elapsed_ms"] > m["ttft_ms"] for m in replies):
+            usage["generation_ms"] = sum(m["elapsed_ms"] - m["ttft_ms"] for m in replies)
+        return usage
+
     def _restore_meta_from_batch(self, card, batch: list) -> None:
         """从历史消息 batch 中恢复元信息（耗时和 token 消耗）到卡片底部栏"""
         if card.role != "assistant":
             return
         elapsed = None
-        output_tokens = 0
-        ttft_ms = 0
         for msg in batch:
-            if msg.get("role") == "assistant":
-                if msg.get("elapsed") is not None:
-                    elapsed = msg["elapsed"]
-                tu = msg.get("token_usage") or {}
-                if tu.get("output"):
-                    output_tokens = tu["output"]
-                ttft_ms = msg.get("ttft_ms") or 0
+            if msg.get("role") == "assistant" and msg.get("elapsed") is not None:
+                elapsed = msg["elapsed"]
         # 卡片 token 显示与上下文圆环同步：直接用圆环快照的 used_tokens（同一来源），
         # 不再读取落库的 msg["token_usage"]——后者是 worker 侧估算（可能基于压缩后的
         # current_messages），会远小于圆环真实占用，导致重载后卡片显示异常小的数值。
@@ -17411,12 +17430,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 本次渲染先不带 total（不显示假值），离屏卡由回收重建路径自然带 total。
             self._kick_reload_ctx_snapshot(session, sid)
             used = None
-        token_usage = {"total": used} if used is not None and used > 0 else None
-        if token_usage and output_tokens:
-            token_usage["output"] = output_tokens
-            if ttft_ms:
-                token_usage["ttft_ms"] = ttft_ms
-        if elapsed is not None or token_usage is not None:
+        token_usage = OpenAIChatToolWindow._reply_usage(batch)
+        if used is not None and used > 0:
+            token_usage["total"] = used
+        if elapsed is not None or token_usage:
             card.set_meta_info(elapsed=elapsed, token_usage=token_usage)
         # 延迟刷新分隔点：等父级布局完成后再检查 isVisible()，避免加载时父级隐藏导致误判
         from PyQt5.QtCore import QTimer
@@ -23032,6 +23049,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         try:
             if (event or {}).get("dropped"):
+                for entry in self._pending_entries_for(session_id):
+                    if entry["id"] == event.get("request_id"):
+                        entry["state"] = "failed"
                 return
             etype = str((event or {}).get("type") or "")
         except Exception:  # noqa: BLE001 - 事件结构异常忽略
@@ -23090,6 +23110,22 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         if etype == "subagent_mail_delivered":
             self._enqueue_subagent_mail_delivery(session_id, event.get("payload") or {})
+            return
+        if etype == "run_started" and event.get("followup"):
+            rid = event["request_id"]
+            self._pending_message_queue[:] = [e for e in self._pending_message_queue if e["id"] != rid]
+            self._refresh_queue_card()
+            if getattr(self._current_assistant_card, "_turn_id", None) != rid:
+                self._session_switched = False
+                self._reply_token = object()
+                self._response_start_time = time.time()
+                card = self._append_assistant_message(
+                    model_name=self._current_model_name, config_id=self._current_provider_name, scroll=True,
+                )
+                card._turn_id = rid
+                card._pending_question_batch = len(self._message_batch)
+                self._current_assistant_card = card
+                self._on_stream_started()
             return
         if etype == "run_started":
             delivery_id = event.get("delivery_id")
@@ -24260,27 +24296,53 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _enqueue_pending_message(
         self, user_text: str, image_paths: list, hook_event: Optional[str] = None, input_meta: Optional[dict] = None,
     ):
-        """繁忙时排队发送：消息进 UI 队列 + 排队卡片；worker 自然结束后自动续发。
-
-        🚫 不提前创建用户气泡：消息尚未进入对话流，用户卡片在实际发送时
-        （立即插入 / 自动续发）再创建，避免「还没发就在消息列表显示」。
-        """
-        self._pending_message_seq += 1
-        self._pending_message_queue.append(
-            {
-                "id": f"q{self._pending_message_seq}",
-                "input_meta": input_meta,
-                "text": user_text,
-                "image_paths": list(image_paths),
-                "hook_event": hook_event,
-                "model_config": copy.deepcopy(
-                    self._get_session_model_config(str(getattr(self, "_current_session_id", "") or "")) or {}
-                ),
-                # [并发] 排队条目归属会话：切走/新建不丢，由该会话（含后台）流结束续发
-                "session_id": str(getattr(self, "_current_session_id", "") or ""),
-            }
+        """立即提交给会话服务，队列卡只显示尚未开始的请求。"""
+        sid = str(getattr(self, "_current_session_id", "") or "")
+        entry = dict(
+            id=uuid.uuid4().hex, session_id=sid, text=user_text, image_paths=list(image_paths),
+            input_meta=input_meta, hook_event=hook_event,
         )
+        self._pending_message_queue.append(entry)
         self._refresh_queue_card()
+        if not sid:
+            return
+
+        def settled(sent, error=None, queued=False):
+            if getattr(self, "_is_destroyed", False) or entry not in self._pending_message_queue:
+                return
+            if not sent:
+                entry["state"] = "failed"
+                logger.warning(f"[Queue] 排队提交失败 {error}")
+                InfoBar.warning(title="排队发送失败", content="消息已保留，可手动插入或删除", parent=self)
+            elif entry.get("state") == "submitting":
+                entry["state"] = "queued"
+
+        entry["state"] = "submitting"
+        try:
+            text, options = self._queue_payload(entry)
+            result = self.backend.queue_message(sid, entry["id"], text, options, _settled=settled)
+        except Exception as exc:
+            settled(False, exc)
+        else:
+            if result is not None:
+                settled(result)
+
+    def _queue_payload(self, entry):
+        text = entry["text"]
+        images = entry["image_paths"]
+        options = dict(entry.get("input_meta") or {})
+        if images or options.get("_input_attachments"):
+            model = self._get_session_model_config(entry["session_id"]) or {}
+            if options.get("_input_attachments") and model:
+                text, images = self._queued_attachments(entry, model)
+            if images:
+                options["_image_attachments"] = list(images)
+                options["_user_content"] = self._encode_image_attachments_to_multimodal(
+                    user_text=text, image_paths=images, model_name=str(model.get("模型名称") or "")
+                )
+        if entry.get("hook_event"):
+            options["_hook_event"] = entry["hook_event"]
+        return text, options
 
     def _on_queue_edit_requested(self, msg_id: str, new_text: str):
         """排队卡片编辑保存：更新队列条目文本并刷新卡片"""
@@ -24289,6 +24351,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         entry = next((e for e in self._pending_message_queue if e["id"] == msg_id), None)
         if entry is not None:
+            previous = copy.deepcopy(entry)
             meta = entry.get("input_meta")
             if meta and new_text != entry["text"]:
                 paths = meta.get("_input_attachments")
@@ -24316,6 +24379,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     else:
                         entry.pop("input_meta", None)
             entry["text"] = new_text
+            if entry.get("state") in ("submitting", "queued"):
+                try:
+                    if not self.backend.edit_queued(entry["session_id"], msg_id, *self._queue_payload(entry)):
+                        raise RuntimeError("消息可能已开始处理")
+                except Exception as exc:
+                    entry.clear()
+                    entry.update(previous)
+                    InfoBar.warning(title="未能修改排队消息", content=str(exc), parent=self)
         self._refresh_queue_card()
 
     def _interject_message(self, user_text: str, image_paths: list, input_meta: Optional[dict] = None):
@@ -24575,6 +24646,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """按 id 移出队列，返回被移条目"""
         entry = next((e for e in self._pending_message_queue if e["id"] == msg_id), None)
         if entry is not None:
+            if entry.get("state") in ("submitting", "queued"):
+                try:
+                    if not self.backend.edit_queued(entry["session_id"], msg_id):
+                        return None
+                except Exception as exc:
+                    InfoBar.warning(title="未能撤回排队消息", content=str(exc), parent=self)
+                    return None
             self._pending_message_queue.remove(entry)
             self._refresh_queue_card()
         return entry
@@ -24627,6 +24705,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self._is_destroyed or not self.backend.owns_session(sid):
             return
         snapshot = self.backend.session_snapshot(sid)
+        if "pending_turn_ids" in snapshot:
+            pending = set(snapshot["pending_turn_ids"])
+            self._pending_message_queue[:] = [
+                e for e in self._pending_message_queue
+                if e.get("session_id") != sid or e.get("state") != "queued" or e["id"] in pending
+            ]
         if snapshot.get("seq") != seq or snapshot.get("running") or snapshot.get("queued"):
             return
         # 后台会话不进 _on_stream_finished。前后台在这里按成功轮次统一通知，
@@ -24643,7 +24727,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
                 event_bus().publish("session.reply_ready", window_id=self._window_id, session_id=sid, seq=seq)
             return
-        if self._session_is_running(sid):
+        # 服务已接管的消息不能由窗口重复派发。仅重试尚未提交过的本地草稿。
+        if self._session_is_running(sid) or any(e.get("state") for e in self._pending_entries_for(sid)):
             return
         if sid == self._current_session_id:
             self._continue_from_queue()
@@ -24827,56 +24912,69 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 engine_kwargs["_hook_injected"] = True
             self._session_dirty = True
             reply_token = self._reply_token
-            sent = self.backend.send_message_to_engine(
-                user_text, _target_session_id=str(getattr(session, "session_id", "") or ""), **engine_kwargs
-            )
-            if not sent:
-                stored = session and any(
-                    (msg.get("_delivery_id") == entry.get("event_id") if is_delivery else engine_messages.user_turn_id(msg) == turn_id)
-                    for msg in session.messages
-                )
+            def settled(sent, error=None, queued=False):
+                if getattr(self, "_is_destroyed", False):
+                    return
+                if error:
+                    logger.warning(f"[Queue] 续发失败 {error}")
+                if not sent:
+                    stored = session and any(
+                        (msg.get("_delivery_id") == entry.get("event_id") if is_delivery else engine_messages.user_turn_id(msg) == turn_id)
+                        for msg in session.messages
+                    )
+                    if self._reply_token is not reply_token or self._current_assistant_card is not assistant_card:
+                        if not stored:
+                            self._discard_deferred_cards(assistant_card, user_card)
+                        return
+                    # 同步错误已经呈现在卡片上，提问也已写入历史。
+                    if stored and not self._is_streaming:
+                        return
+                    self._is_streaming = False
+                    self._toggle_send_stop(False)
+                    assistant_card.deleteLater()
+                    self._current_assistant_card = None
+                    # 🛡️ 条目放回队首：出队后若发送失败会静默丢弃（用户已看到气泡却
+                    # 永远等不到回复），放回后可由下次续发或卡片「立即插入」重试
+                    # 预处理可能已写入用户消息；此时保留已发送的气泡，避免重试重复写入。
+                    if stored:
+                        return
+                    if user_card is not None:
+                        user_card.deleteLater()
+                    if entry.get("event_id"):
+                        return
+                    self._pending_message_queue.insert(0, entry)
+                    self._refresh_queue_card()
+                    InfoBar.warning(
+                        title="排队发送失败",
+                        content="剩余排队消息已保留，可稍后手动插入或删除",
+                        orient=Qt.Horizontal,
+                        isClosable=True,
+                        position=InfoBarPosition.BOTTOM,
+                        duration=3000,
+                        parent=TabManagerWindow.get_instance() or self.window(),
+                    )
+                    return
                 if self._reply_token is not reply_token or self._current_assistant_card is not assistant_card:
-                    if not stored:
-                        self._discard_deferred_cards(assistant_card, user_card)
                     return
-                # 同步错误已经呈现在卡片上，提问也已写入历史。
-                if stored and not self._is_streaming:
-                    return
-                self._is_streaming = False
-                self._toggle_send_stop(False)
-                assistant_card.deleteLater()
-                self._current_assistant_card = None
-                # 🛡️ 条目放回队首：出队后若发送失败会静默丢弃（用户已看到气泡却
-                # 永远等不到回复），放回后可由下次续发或卡片「立即插入」重试
-                # 预处理可能已写入用户消息；此时保留已发送的气泡，避免重试重复写入。
-                if stored:
-                    return
-                if user_card is not None:
-                    user_card.deleteLater()
-                if entry.get("event_id"):
-                    return
-                self._pending_message_queue.insert(0, entry)
-                self._refresh_queue_card()
-                InfoBar.warning(
-                    title="排队发送失败",
-                    content="剩余排队消息已保留，可稍后手动插入或删除",
-                    orient=Qt.Horizontal,
-                    isClosable=True,
-                    position=InfoBarPosition.BOTTOM,
-                    duration=3000,
-                    parent=TabManagerWindow.get_instance() or self.window(),
+                self._sync_batch_structures()
+                self._fix_new_card_message_index(user_text=user_text)
+                self._advance_visible_batch_window()
+                self._register_new_cards_into_batches()
+                self._send_epoch += 1
+                # 标题生成（TeamMail 排队消息同口径）
+                self._publish_title_request()
+                self._update_history_questions_badge()
+
+            try:
+                sent = self.backend.send_message_to_engine(
+                    user_text, _target_session_id=str(getattr(session, "session_id", "") or ""),
+                    _settled=settled, **engine_kwargs,
                 )
-                return
-            if self._reply_token is not reply_token or self._current_assistant_card is not assistant_card:
-                return
-            self._sync_batch_structures()
-            self._fix_new_card_message_index(user_text=user_text)
-            self._advance_visible_batch_window()
-            self._register_new_cards_into_batches()
-            self._send_epoch += 1
-            # 标题生成（TeamMail 排队消息同口径）
-            self._publish_title_request()
-            self._update_history_questions_badge()
+            except (OSError, RuntimeError, LookupError, ValueError, TypeError) as exc:
+                settled(False, exc)
+            else:
+                if sent is not None:
+                    settled(sent)
 
         self._deferred_send_pending += 1
         self._schedule_session_send(session, assistant_card, user_card, _do_deferred_send)
@@ -25362,6 +25460,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 缺陷 3：流结束仍有待输入浮动卡残留时一并收起（幂等）
         self._dismiss_pending_overlay_cards()
 
+        replies = []
         # 写入模型名称/服务商到卡片和 session 消息
         # 🛡️ 用卡片快照（创建时刻的窗口选择）而非此刻的 _current_model_name：
         # 流式期间用户切换模型不应改写本轮消息/卡片的模型归属（切错服务商根因之一）。
@@ -25398,7 +25497,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         if self._current_assistant_card and not memory_governor._is_sip_deleted(self._current_assistant_card):
             if elapsed is not None:
-                self._current_assistant_card.set_meta_info(elapsed=elapsed)
+                usage = OpenAIChatToolWindow._reply_usage(reversed(replies))
+                self._current_assistant_card.set_meta_info(elapsed=elapsed, token_usage=usage or None)
             self._current_assistant_card.finish_streaming()
 
         # 🛡️ 流式完成后显式滚底：finish_streaming 触发的最后一次全量渲染
@@ -27009,7 +27109,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 卡片底部 token 显示与上下文圆环同步（同一 token_count）
         card = getattr(self, "_current_assistant_card", None)
         if card and not memory_governor._is_sip_deleted(card):
-            card.set_meta_info(token_usage={"total": token_count})
+            card.set_meta_info(token_usage={"total": token_count, "live_limit": limit})
         # 后台补全各类用量占比。
         QTimer.singleShot(0, self._refresh_context_usage_indicator)
 
