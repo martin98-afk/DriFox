@@ -142,6 +142,7 @@ def get_local_skills(project_dir: str | None = None) -> list:
     - name: 技能名称（无前缀，用于 load_skill 内部查找）
     - qualified_name: 完整名称（用户插件含 plugin: 前缀，用于列表展示）
     - description: 技能描述
+    - display_name: 可选的技能展示名，不改变调用名称
     - short_description: 可选的对话清单短说明，不替换检索使用的详细描述
     - plugin_name: 所属插件名（非插件来源为 None）
     - is_system: 是否为系统插件技能
@@ -201,16 +202,23 @@ def get_local_skills(project_dir: str | None = None) -> list:
                         continue
                     seen.add(c_item["name"])
                     c_qualified = c_item.get("qualified_name") or c_item["name"]
-                    results.append({
-                        "name": c_item["name"],
-                        "qualified_name": c_qualified,
-                        "description": c_item.get("description", ""),
-                        "plugin_name": None,
-                        "is_system": False,
-                        "path": str(c_item.get("path", "")),
-                        "source": c_item.get("source") or c_plugin,
-                        "auto_enable": bool(c_item.get("auto_enable", False)),
-                    })
+                    results.append(
+                        {
+                            "name": c_item["name"],
+                            "qualified_name": c_qualified,
+                            **{
+                                k: c_item[k].strip()
+                                for k in ("display_name", "short_description")
+                                if isinstance(c_item.get(k), str) and c_item[k].strip()
+                            },
+                            "description": c_item.get("description", ""),
+                            "plugin_name": None,
+                            "is_system": False,
+                            "path": str(c_item.get("path", "")),
+                            "source": c_item.get("source") or c_plugin,
+                            "auto_enable": bool(c_item.get("auto_enable", False)),
+                        }
+                    )
         except ImportError:
             pass
 
@@ -409,10 +417,18 @@ def _skill_fields(header: str, fallback: str) -> tuple:
 
     meta = yaml.safe_load(header)
     if not isinstance(meta, dict):
-        return fallback, "", None
+        return fallback, "", None, None
     metadata = meta.get("metadata")
-    brief = metadata.get("short-description") if isinstance(metadata, dict) else None
-    return meta.get("name", fallback), meta.get("description", ""), brief if isinstance(brief, str) else None
+    if not isinstance(metadata, dict):
+        metadata = {}
+    brief = meta.get("short_description") or metadata.get("short-description")
+    title = meta.get("display_name") or metadata.get("display-name")
+    return (
+        meta.get("name", fallback),
+        meta.get("description", ""),
+        brief if isinstance(brief, str) else None,
+        title if isinstance(title, str) else None,
+    )
 
 
 def _parse_skill_dir(
@@ -428,7 +444,7 @@ def _parse_skill_dir(
     content = skill_file.read_text(encoding="utf-8")
     name = skill_dir.name
     description = ""
-    brief = None
+    brief = title = None
 
     # 解析 frontmatter
     if content.startswith("---"):
@@ -437,7 +453,7 @@ def _parse_skill_dir(
             header = content[3:end] if end >= 0 else content[3:]
             # 超长头部和缺结束符的大文件不进入缓存，避免持有整份技能文档。
             parse = _skill_fields if end >= 0 and len(header) <= 2048 else _skill_fields.__wrapped__
-            name, description, brief = parse(header, skill_dir.name)
+            name, description, brief, title = parse(header, skill_dir.name)
             if not isinstance(name, str) or not isinstance(description, str):
                 # 非标准 YAML 可能返回可变列表或字典，不能在不同项目之间共享。
                 from copy import deepcopy
@@ -461,6 +477,7 @@ def _parse_skill_dir(
         "name": name,
         "qualified_name": qualified_name,
         "description": description,
+        **({"display_name": title.strip()} if title and title.strip() else {}),
         **({"short_description": brief.strip()} if isinstance(brief, str) and brief.strip() else {}),
         "plugin_name": plugin_name,
         "is_system": is_system,

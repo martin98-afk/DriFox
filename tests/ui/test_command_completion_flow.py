@@ -58,3 +58,93 @@ def test_command_parameter_confirmation_uses_latest_filter(ui_app, qtbot, monkey
         commands.unregister(name)
         if hasattr(host, "_command_card"):
             host._command_card.invalidate_cache()
+
+
+@pytest.mark.ui
+def test_grouped_skill_selection_keeps_slash_and_opens_parameters(ui_app, qtbot, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend import dependencies
+    from plugins.qt_frontend.widgets.cards.floating import command_card
+
+    host = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not host._initialization_in_progress, timeout=30000)
+    host._create_new_session()
+    edit = host.input_area
+    entries = [
+        {"name": name, "description": "样例技能", "plugin_name": "sample-tools", "display_name": label}
+        for name, label in (("sample-a", "样例甲"), ("sample-b", "样例乙"))
+    ]
+    resources = SimpleNamespace(
+        get_local_skills=lambda **_: entries,
+        get_skill_by_name=lambda name: next((row for row in entries if row["name"] == name), None),
+    )
+    monkeypatch.setattr(command_card, "base_resources", resources)
+    monkeypatch.setattr(dependencies, "base_resources", resources)
+    monkeypatch.setattr(command_card, "get_pinned_keys", set)
+    try:
+        if hasattr(host, "_command_card"):
+            host._command_card.invalidate_cache()
+        edit.clear()
+        edit.setFocus()
+        edit.insertPlainText("/")
+        qtbot.waitUntil(lambda: hasattr(host, "_command_card") and host._command_card.isVisible())
+        card = host._command_card
+        for _ in range(3):
+            if card._filtered_items[card._selected_index]["type"] == "skill_group":
+                break
+            qtbot.keyClick(edit, Qt.Key_PageDown)
+        assert card._filtered_items[card._selected_index]["name"] == "sample-tools"
+        qtbot.keyClick(edit, Qt.Key_Return)
+        assert card.isVisible() and edit.toPlainText() == "/"
+        qtbot.keyClick(edit, Qt.Key_Down)
+        qtbot.keyClick(edit, Qt.Key_Tab)
+        qtbot.waitUntil(lambda: card.isVisible() and card.is_detail_mode)
+        assert card.detail_cmd_name == "sample-a"
+        assert edit.toPlainText() == "/sample-a "
+        edit.clear()
+        edit.insertPlainText("/样例乙")
+        qtbot.keyClick(edit, Qt.Key_Tab)
+        qtbot.waitUntil(lambda: card.is_detail_mode and card.detail_cmd_name == "sample-b")
+        assert edit.toPlainText() == "/sample-b "
+    finally:
+        edit.clear()
+        host._on_slash_dismissed()
+        if hasattr(host, "_command_card"):
+            host._command_card.invalidate_cache()
+
+
+@pytest.mark.ui
+def test_category_picker_then_command_in_full_window(ui_app, qtbot):
+    from plugins.session_backend.core.commands.command_manager import CommandManager, CommandType
+
+    host = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not host._initialization_in_progress, timeout=30000)
+    host._create_new_session()
+    edit = host.input_area
+    commands = CommandManager.get_instance()
+    name = "test-category-confirm"
+    commands.register(name, CommandType.FUNCTION, description="分类补全测试")
+    try:
+        if hasattr(host, "_command_card"):
+            host._command_card.invalidate_cache()
+        edit.clear()
+        edit.setFocus()
+        edit.insertPlainText("/#")
+        qtbot.waitUntil(lambda: hasattr(host, "_command_card") and host._command_card.filtered_count == 5)
+        card = host._command_card
+        assert card.isVisible()
+        edit.insertPlainText("c")
+        qtbot.keyClick(edit, Qt.Key_Tab)
+        assert edit.toPlainText() == "/#cmd "
+        assert card.isVisible() and not card.is_detail_mode
+        assert all(row["type"] == "command" for row in card._filtered_items)
+        edit.insertPlainText(name)
+        qtbot.keyClick(edit, Qt.Key_Tab)
+        assert edit.toPlainText() == f"/{name} "
+    finally:
+        edit.clear()
+        host._on_slash_dismissed()
+        commands.unregister(name)
+        if hasattr(host, "_command_card"):
+            host._command_card.invalidate_cache()

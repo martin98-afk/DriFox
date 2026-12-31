@@ -73,6 +73,7 @@ from ..utils.motion import HoverMotion, retarget
 from ..utils.scroll_tuning import install_fast_wheel
 
 from ._bounded_caches import _BoundedLRUCache
+from .command_filters import parse_type_filter
 from .file_drop import local_file_paths
 from .composer_surface import update_outline
 from .stop_button import SendStopButton
@@ -725,6 +726,8 @@ class SendableTextEdit(TextEdit):
         """注入命令卡片引用（由 main_widget 创建并注册）"""
         self._command_card_ref = card
         card.commandSelected.connect(self._on_command_selected)
+        if hasattr(card, "categorySelected"):
+            card.categorySelected.connect(self._on_category_selected)
         card.parameterSelected.connect(self._on_parameter_selected)
         card.parameterDeselected.connect(self._on_parameter_deselected)
         card.parameterValueSelected.connect(self._on_param_value_selected)
@@ -828,10 +831,8 @@ class SendableTextEdit(TextEdit):
             # 空格 → 检查是否是已知命令或技能后跟参数
             if " " in query:
                 cmd_name = query.split(" ", 1)[0]
-                # 检测类别过滤器（#agent, #skill, #prompt, #cmd, #ui 等）
-                # 如果是类别过滤器 + 空格 + 搜索文本 → 保持列表模式，不尝试进入 detail 模式
-                _type_tag_map = {"cmd": "command", "skill": "skill", "agent": "agent", "prompt": "prompt", "ui": "ui"}
-                if cmd_name.startswith("#") and cmd_name[1:] in _type_tag_map:
+                # 与候选列表共用分类语法，中文别名和 type: 组合后也允许继续输入。
+                if parse_type_filter(cmd_name.lower())[0]:
                     self._slash_trigger_pos = 0
                     self._apply_slash_throttle(query)
                     return
@@ -1966,6 +1967,25 @@ class SendableTextEdit(TextEdit):
         self._slash_trigger_pos = -1
         self.setFocus(Qt.OtherFocusReason)
 
+    def _on_category_selected(self, prefix: str):
+        """只追加缺少的后缀，单次撤销即可恢复输入和分类候选。"""
+        cursor = self.textCursor()
+        if cursor.hasSelection() or cursor.blockNumber() != 0:
+            return
+        typed = cursor.block().text()[: cursor.positionInBlock()]
+        target = "/" + prefix
+        if not typed.startswith("/#") or not target.startswith(typed.lower()):
+            return
+        cursor.beginEditBlock()
+        cursor.insertText(target[len(typed) :] + " ")
+        cursor.endEditBlock()
+        self.setTextCursor(cursor)
+        self.setFocus(Qt.OtherFocusReason)
+        # 立即换成该分类下的真实候选，避免连续两次确认选到旧行。
+        if self._slash_throttle_timer.isActive():
+            self._slash_throttle_timer.stop()
+            self._on_slash_throttle_timeout()
+
     def _on_command_selected(self, item_name: str, item_type: str = ""):
         """命令/技能被选中（由 CommandCard.commandSelected 触发）"""
         # 记录卡片选中的名称和类型，供 execute() 按选中类型执行
@@ -2396,6 +2416,9 @@ class SendableTextEdit(TextEdit):
         card = self._get_card()
         if card and card.is_card_visible:
             card.select_current()
+            if card.is_card_visible and not card.is_detail_mode:
+                # Tab 选择分类或打开技能组后还需要原始 / 的位置，供下一次确认替换。
+                return
         self._slash_trigger_pos = -1
 
     def _on_agent_changed(self, text: str):
@@ -3104,6 +3127,16 @@ class SendableTextEdit(TextEdit):
         file_card = self._get_file_mention_card()
         browsing_files = file_card and file_card.is_card_visible and not in_history_mode
         if card and card.is_card_visible and not in_history_mode and not (browsing_files and card.is_detail_mode):
+            if (
+                event.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Escape)
+                and not event.modifiers()
+                and not self._ime_composing
+                and not card.is_detail_mode
+                and hasattr(card, "navigate_skill_group")
+                and card.navigate_skill_group(event.key())
+            ):
+                event.accept()
+                return
             if event.key() == Qt.Key_Down:
                 if card.select_next():
                     event.accept()

@@ -31,12 +31,15 @@ from ....ui_plugin_registry import UIPluginRegistry
 from ....dependencies import base_state
 from ....utils.design_tokens import Colors, font_size_css, make_scroll_content_opaque
 from ....utils.scroll_tuning import install_fast_wheel
+from ....utils.theme_manager import is_light_theme
 from ....utils.theme_style import apply_theme_qss
 from ....utils.appearance import get_font_family_css, get_icon
 from ....dependencies import base_resources
 from ..card_container import CardContainer
+from .command_skills import browse_skills, command_catalog, plugin_icon, skill_search_terms
 from .completion_panel import CompletionPanel
 from .completion_row import CompletionKey, CompletionRow
+from ...command_filters import category_suggestions, parse_type_filter
 from ...elided_label import _ElidedLabel
 
 ITEM_HEIGHT = 36  # 每个 item 高度
@@ -46,6 +49,7 @@ MAX_VISIBLE_ITEMS = 8  # 最多同时显示 item 数
 # 置顶状态存 app_state.json 的 command_pins 键（元素为 "type:name" 复合键），
 # 与历史会话卡置顶同范式：置顶项排在列表最前，独立分区，图标常显。
 PIN_STATE_KEY = "command_pins"  # AppState 存储键
+_NAVIGATION_TYPES = ("skill_group", "category")
 
 
 def _pin_key(item: Dict[str, str]) -> str:
@@ -281,7 +285,7 @@ class CommandItemWidget(CompletionRow):
 
         # 描述标签（Elided，空间不够时省略，仅技能显示描述）
         desc = self._data.get("description", "")
-        self._desc_label = _ElidedLabel(desc)
+        self._desc_label = _ElidedLabel(desc, elide_mode=Qt.ElideRight)
         self._desc_label.setObjectName("descLabel")
         self._desc_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._desc_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -342,6 +346,10 @@ class CommandItemWidget(CompletionRow):
         显隐策略（与历史会话卡同范式）：已置顶常显；未置顶仅 hover 浮现。
         未置顶且非 hover 时隐藏按钮，保留占位以免描述在鼠标经过时反复缩放。
         """
+        if self._data["type"] in _NAVIGATION_TYPES:
+            self._pinned = False
+            self._pin_btn.hide()
+            return
         self._pinned = _pin_key(self._data) in get_pinned_keys()
         # 已置顶显示带右下划线的「取消置顶」图标，直观表达「点击=取消」
         self._pin_btn.setIcon(get_icon("取消置顶" if self._pinned else "置顶"))
@@ -352,14 +360,15 @@ class CommandItemWidget(CompletionRow):
         self.pinToggled.emit(self)
 
     def _sync_hint(self):
-        self._enter.set_action()
         item_type = self._data["type"]
+        self._enter.setVisible(item_type != "skill_group")
+        self._enter.set_action()
         is_ui_plugin = item_type == "command" and self._data.get("subtype") == "ui_plugin"
 
         # 标签颜色（根据类型 + 选中状态）
         if is_ui_plugin:
             tag_fg = Colors.TAG_GREEN if not self._selected else Colors.TAG_GREEN_TEXT
-        elif item_type == "skill":
+        elif item_type in ("skill", "skill_group"):
             tag_fg = Colors.TAG_ACCENT if not self._selected else Colors.TAG_ACCENT_TEXT
         elif item_type == "agent":
             tag_fg = Colors.TAG_PURPLE if not self._selected else Colors.TAG_PURPLE_TEXT
@@ -419,12 +428,21 @@ class CommandItemWidget(CompletionRow):
                     found.append(and_part)
         return found
 
-    def _update_display(self, *, update_icon=True):
-        """更新名称显示（含多关键字查询高亮）
-
-        注意：display_text 中的 & < > " 等字符须 html.escape，
-        否则混入 HTML 会破坏渲染导致卡片消失。
-        """
+    def _update_icon(self):
+        if self._data.get("parent_group"):
+            self._icon.clear()
+            self._icon.setFixedWidth(30)
+            return
+        self._icon.setFixedWidth(18)
+        if self._data["type"] == "category":
+            self._icon.setPixmap(get_icon(self._data["icon"]).pixmap(16, 16))
+            return
+        path = self._data.get("icon_light" if is_light_theme() else "icon_dark")
+        if path:
+            pixmap = plugin_icon(path).pixmap(16, 16)
+            if not pixmap.isNull():
+                self._icon.setPixmap(pixmap)
+                return
         name = self._data["name"]
         icon = {
             "branch": "分支",
@@ -437,12 +455,33 @@ class CommandItemWidget(CompletionRow):
             "project_selector": "folder",
             "settings": "setting",
             "share": "share-2",
-        }.get(name, "plug" if self._data.get("subtype") == "ui_plugin" else "shell")
-        if update_icon:
-            self._icon.setPixmap(get_icon(icon).pixmap(16, 16))
-        display_name = self._data.get("display_name", name)
+        }.get(name, "shell")
+        if self._data.get("subtype") == "ui_plugin":
+            icon = "plug"
+        icon = {
+            "skill": "技能",
+            "skill_group": "技能",
+            "agent": "智能体",
+            "prompt": "message-square-text",
+        }.get(self._data["type"], icon)
+        self._icon.setPixmap(get_icon(icon).pixmap(16, 16))
+
+    def _update_display(self, *, update_icon=True):
+        """更新名称显示（含多关键字查询高亮）
+
+        注意：display_text 中的 & < > " 等字符须 html.escape，
+        否则混入 HTML 会破坏渲染导致卡片消失。
+        """
+        name = self._data["name"]
         item_type = self._data["type"]
-        display_text = f"/{display_name}" if item_type == "command" else display_name
+        if update_icon:
+            self._update_icon()
+            self._name_label.setMinimumWidth(
+                self._name_label.fontMetrics().horizontalAdvance("#prompt  ") if item_type == "category" else 0
+            )
+        display_name = self._data.get("display_name", name)
+        title = self._data.get("title") or display_name
+        display_text = f"/{display_name}" if item_type == "command" else title
         query = self._query
 
         # 先 HTML 转义纯文本，防止 & 等字符破坏 HTML 渲染
@@ -491,8 +530,25 @@ class CommandItemWidget(CompletionRow):
 
         # 描述标签也应用多关键字搜索高亮
         desc = self._data.get("description", "")
+        brief = self._data.get("short_description")
+        if brief and not (query and self._all_highlight_queries(desc, query)):
+            desc = brief
+        if item_type == "category":
+            desc = self._data["label"].ljust(5, "　") + desc
+        if item_type == "skill":
+            parts = []
+            if title != display_name:
+                parts.append(display_name)
+            if category := self._data.get("category"):
+                parts.append(category)
+            elif query and (source := self._data.get("plugin_title")) and source not in (title, display_name):
+                parts.append(source)
+            desc = "  ·  ".join(filter(None, [*parts, desc]))
         hls = self._all_highlight_queries(desc, query)
         self._desc_label.set_highlighted_text(desc, hls, Colors.SEARCH_HIGHLIGHT if hls else "")
+        # 宿主限制补全面板高度时不显示独立气泡，短说明仍可悬停查看全文。
+        full = self._data.get("description", "")
+        self.setToolTip(f"<qt>{html.escape(full)}</qt>" if brief and full and brief != full else "")
 
     def _update_tag_visibility(self):
         """根据 item 类型和 subtype 更新标签文本和可见性"""
@@ -500,6 +556,9 @@ class CommandItemWidget(CompletionRow):
         is_ui_plugin = item_type == "command" and self._data.get("subtype") == "ui_plugin"
         if is_ui_plugin:
             self._tag_label.setText("UI")
+            self._tag_label.setVisible(True)
+        elif item_type == "skill_group":
+            self._tag_label.setText(f"{self._data['count']} 个技能  {self._data['arrow']}")
             self._tag_label.setVisible(True)
         elif item_type == "skill":
             self._tag_label.setText("技能")
@@ -549,9 +608,17 @@ class CommandItemWidget(CompletionRow):
         self._apply_style()
         self._refresh_pin_state()
 
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._data.get("parent_group"):
+            painter = QPainter(self)
+            painter.setPen(_qcolor_from_rgba(Colors.DIVIDER_COLOR))
+            painter.drawLine(20, 0, 20, self.height())
+            painter.end()
+
     def enterEvent(self, event):
         self._hovered = True
-        self._pin_btn.setVisible(True)  # hover 浮现置顶按钮
+        self._pin_btn.setVisible(self._data["type"] not in _NAVIGATION_TYPES)
         # hover 即选中：通知父卡片同步选中索引到此 widget
         self.hovered.emit(self)
         super().enterEvent(event)
@@ -794,6 +861,7 @@ class CommandCard(CompletionPanel):
     """斜杠命令卡片"""
 
     commandSelected = pyqtSignal(str, str)  # name, display_type（"command"/"prompt"/"agent"/"skill"/""）
+    categorySelected = pyqtSignal(str)  # 只回填筛选前缀，保持输入框可编辑
     dismissed = pyqtSignal()  # 卡片被关闭
     parameterSelected = pyqtSignal(str, str)  # param_name, param_type — 参数项被点击
     parameterDeselected = pyqtSignal(str, str)  # param_name, param_type — 已激活参数被再次点击（取消选中）
@@ -809,6 +877,7 @@ class CommandCard(CompletionPanel):
         self._ui_cmds_version: int = -1
         # 动态技能源缓存维度：workdir 变化（切标签页/项目）即置脏
         self._cache_workdir: str = ""
+        self._expanded_plugin = ""
         self._filtered_items: List[Dict[str, str]] = []
         self._pinned_keys: set = set()  # 置顶键集合（load_items 时从 AppState 刷新）
         self._selected_index = 0
@@ -1253,7 +1322,7 @@ class CommandCard(CompletionPanel):
                 item = self._filtered_items[self._selected_index]
             else:
                 item = None
-        desc = (item or {}).get("description", "") if item else ""
+        desc = item.get("description", "") if item and item["type"] != "category" else ""
         if not desc.strip():
             # 空描述：隐藏（不显示空白气泡）；气泡独立窗口，无布局高度需刷新
             self._has_tooltip_text = False
@@ -2469,17 +2538,8 @@ class CommandCard(CompletionPanel):
         cmd_mgr = command_parser.CommandManager.get_instance()
         commands = cmd_mgr.get_all_commands()
 
-        # 标记 UI 插件命令（用于排序、分区和标签显示）
-        ui_cmd_names = UIPluginRegistry.get_instance().get_ui_command_names()
-        for cmd in commands:
-            if cmd["name"] in ui_cmd_names:
-                cmd["subtype"] = "ui_plugin"
-
-        skills = [
-            {"name": s["name"], "description": s.get("description", ""), "type": "skill"}
-            for s in base_resources.get_local_skills(project_dir=_cur_wd or None)
-        ]
-        self._all_items = commands + skills
+        skills = base_resources.get_local_skills(project_dir=_cur_wd or None)
+        self._all_items = command_catalog(commands, skills, UIPluginRegistry.get_instance())
 
         # 检测跨类型重名，添加 display_name 后缀以区分
         # 同名不同类型的项（如 "tdd" 同时是技能和提示词）各自加后缀
@@ -2536,7 +2596,11 @@ class CommandCard(CompletionPanel):
                 (item, (item["name"] + " " + item.get("display_name", item["name"]) + " " + item["description"]).lower())
                 for item in items_in_section
             ]
-            rows.append((section, entries))
+            # 插件名、中文别名只补充命中，不能挤到原先按名称和完整描述命中的结果前面。
+            extra = []
+            if entries[0][0]["type"] == "skill":
+                extra = [(item, text + " " + terms) for item, text in entries if (terms := skill_search_terms(item))]
+            rows.append((section, entries, extra))
         self._section_index = (items, len(items), frozenset(self._pinned_keys), rows)
         return rows
 
@@ -2576,68 +2640,9 @@ class CommandCard(CompletionPanel):
             return True
         return False
 
-    @staticmethod
-    def _parse_type_filter(query: str):
-        """从 query 中提取 type:xxx 或 #xxx 过滤器
+    _parse_type_filter = staticmethod(parse_type_filter)
 
-        例如：
-          "type:skill tdd"      → ({"skill"}, "tdd")
-          "#agent"               → ({"agent"}, "")
-          "#cmd find"            → ({"command"}, "find")
-          "#ui"                  → ({"ui"}, "")
-          "type:skill|type:ui"  → ({"skill","ui"}, "")
-          "find"                 → (None, "find")
-
-        支持简写：cmd→command
-        支持 OR：type:skill|type:agent → {"skill","agent"}
-        注："ui" 类别不是 item.type 的字面值，匹配 type="command" 且 subtype="ui_plugin" 的项
-        """
-        if not query:
-            return None, query
-
-        type_set = set()
-        clean_tokens = []
-        type_map = {
-            "cmd": "command",
-            "skill": "skill",
-            "技能": "skill",
-            "agent": "agent",
-            "智能体": "agent",
-            "prompt": "prompt",
-            "提示词": "prompt",
-            "ui": "ui",
-        }
-
-        for token in query.split():
-            if token.startswith("type:"):
-                tf = token[5:].strip()
-                for t in tf.split("|"):
-                    t = t.strip()
-                    # 兼容 "type:skill|type:agent" 写法：第二段可能仍带 type: 前缀
-                    if t.startswith("type:"):
-                        t = t[5:].strip()
-                    if t in type_map:
-                        type_set.add(type_map[t])
-            elif token.startswith("#"):
-                # #skill, #agent, #prompt, #cmd 简写
-                # 支持 #agent|search、#agent&search 等无空格分隔的写法：
-                # 按 | 和 & 拆分，第一部分识别为类型过滤器，其余为搜索关键字
-                rest = token[1:]
-                parts = [p.strip() for p in rest.replace("&", "|").split("|") if p.strip()]
-                if parts and parts[0] in type_map:
-                    type_set.add(type_map[parts[0]])
-                    # 剩余部分是搜索关键字（如 #agent|search → "search"）
-                    for part in parts[1:]:
-                        clean_tokens.append(part)
-                else:
-                    # 不是有效的类型过滤器（如 #|search、##agent 等）→ 作为普通搜索关键字
-                    clean_tokens.append(token)
-            else:
-                clean_tokens.append(token)
-
-        return type_set if type_set else None, " ".join(clean_tokens)
-
-    def load_items(self, query: str = "", incremental: bool = False):
+    def load_items(self, query: str = "", incremental: bool = False, *, focus_group: str = ""):
         """根据 query 筛选并渲染列表（多关键字 + 类别过滤）
 
         支持多关键字语法：
@@ -2663,19 +2668,33 @@ class CommandCard(CompletionPanel):
         query = query.strip().lower()
         type_filter, text_query = self._parse_type_filter(query)
         self._pinned_keys = get_pinned_keys()
-        matches = []
-        starts = []
+        matches = category_suggestions(query)
+        starts = [0] if matches else []
         previous = None
-        for section, entries in self._search_catalog():
+        first_original = None
+        if query:
+            self._expanded_plugin = ""
+        sections = () if matches else self._search_catalog()
+        for section, entries, extra in sections:
             # 先按类型跳过整组。命中行仍按显示分区合并，保持原有分隔线和导航位置。
             if type_filter and not self._matches_type_filter(entries[0][0], type_filter):
                 continue
             group = self._filter_text(entries, text_query)
+            # 已置顶的同插件技能可能只命中插件名。保留原本回车会选中的结果。
+            if text_query and group and first_original is None:
+                first_original = len(matches)
+            if text_query and extra:
+                found = {item["name"] for item in group}
+                group.extend(item for item in self._filter_text(extra, text_query) if item["name"] not in found)
+            elif not query and section == 2:
+                group = browse_skills(group, self._expanded_plugin)
             if group:
                 if section != previous:
                     starts.append(len(matches))
                     previous = section
                 matches.extend(group)
+        if self._expanded_plugin and not any(row.get("parent_group") for row in matches):
+            self._expanded_plugin = ""
         self._filtered_items = matches
 
         self._last_query = query
@@ -2685,7 +2704,11 @@ class CommandCard(CompletionPanel):
 
         # 绑定复用行前确定新选中项，避免旧位置先点亮再淡出。
         self._last_selected_index = -1
-        self._selected_index = 0
+        self._selected_index = first_original or 0
+        if focus_group:
+            self._selected_index = next(
+                (i for i, row in enumerate(matches) if row["type"] == "skill_group" and row["name"] == focus_group), 0
+            )
         self._render(incremental=incremental, starts=starts)
 
         if self._filtered_items:
@@ -2784,7 +2807,7 @@ class CommandCard(CompletionPanel):
             return 1
         if t == "command":
             return 0
-        if t == "skill":
+        if t in ("skill", "skill_group"):
             return 2
         return 3  # agent/prompt
 
@@ -2926,6 +2949,8 @@ class CommandCard(CompletionPanel):
         item_idx = self._slot_to_item_index(widget)
         if item_idx is None or item_idx >= len(self._filtered_items):
             return
+        if self._filtered_items[item_idx]["type"] in _NAVIGATION_TYPES:
+            return
         key = _pin_key(self._filtered_items[item_idx])
         pins = get_pinned_keys()
         if key in pins:
@@ -3026,7 +3051,8 @@ class CommandCard(CompletionPanel):
 
         # 记录当前选中项的 display_type（用于 detail 模式显示/执行）
         if 0 <= self._selected_index < len(self._filtered_items):
-            self._current_selected_type = self._filtered_items[self._selected_index].get("type", "")
+            kind = self._filtered_items[self._selected_index].get("type", "")
+            self._current_selected_type = "" if kind in _NAVIGATION_TYPES else kind
         else:
             self._current_selected_type = ""
 
@@ -3159,6 +3185,12 @@ class CommandCard(CompletionPanel):
         # 列表模式：选中命令/技能
         if 0 <= self._selected_index < len(self._filtered_items):
             item = self._filtered_items[self._selected_index]
+            if item["type"] == "category":
+                self.categorySelected.emit(item["completion"])
+                return
+            if item["type"] == "skill_group":
+                self._toggle_skill_group(item["name"])
+                return
             insert_name = item.get("display_name", item["name"])
             self.commandSelected.emit(insert_name, item["type"])
             # 如果 emit 触发了 textChanged → _on_slash_trigger_check → detail 模式，
@@ -3166,8 +3198,40 @@ class CommandCard(CompletionPanel):
             if not self._detail_mode:
                 self.dismiss()
 
+    def _toggle_skill_group(self, owner):
+        self._expanded_plugin = "" if owner == self._expanded_plugin else owner
+        self.load_items("", focus_group=owner)
+        if self._expanded_plugin:
+            # 位于视口底部的组展开时至少露出首个子项，同时保留父行。
+            visible = self._scroll_area.viewport().height() // ITEM_HEIGHT
+            if visible >= 2:
+                count = int(self._filtered_items[self._selected_index]["count"])
+                self._scroll_to_item(self._selected_index + min(count, visible - 1))
+
+    def navigate_skill_group(self, key) -> bool:
+        """仅在分组相关行消费左右键。搜索和参数输入保留编辑器默认行为。"""
+        if self._detail_mode or not 0 <= self._selected_index < len(self._filtered_items):
+            return False
+        row = self._filtered_items[self._selected_index]
+        if key == Qt.Key_Escape and self._expanded_plugin:
+            self._toggle_skill_group(self._expanded_plugin)
+            return True
+        if key == Qt.Key_Left and row.get("parent_group"):
+            self._selected_index -= 1
+            while self._selected_index > 0 and self._filtered_items[self._selected_index].get("parent_group"):
+                self._selected_index -= 1
+            self._update_selection()
+            return True
+        if row["type"] == "skill_group":
+            opened = row["name"] == self._expanded_plugin
+            if (key == Qt.Key_Right and not opened) or (key == Qt.Key_Left and opened):
+                self._toggle_skill_group(row["name"])
+                return True
+        return False
+
     def dismiss(self):
         """关闭卡片（清理状态并隐藏自身）"""
+        self._expanded_plugin = ""
         self._reset_detail_mode()
         self._visible = False
         self.setVisible(False)
@@ -3187,7 +3251,8 @@ class CommandCard(CompletionPanel):
         Colors.refresh()
         was_detail = self._reset_detail_mode()  # 回到列表模式
         self._current_query = query
-        self._refresh_data()
+        if query != "#":
+            self._refresh_data()
         # 从 detail 回列表时强制全量刷新，避免首次高度异常
         self.load_items(query, incremental=incremental and not was_detail)
         has_items = len(self._filtered_items) > 0
