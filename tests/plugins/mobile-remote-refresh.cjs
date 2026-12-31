@@ -90,6 +90,34 @@ function toolGroups() {
   assert.equal(ctx.conversationRows(ctx.body)[1].content, '检查中\n\n结果');
 }
 
+// 生成文件下载只在回复正文提供。网页链接仍用普通锚点，代码块不改写。
+function fileLinks() {
+  const {ctx} = page();
+  const script = require('node:path').join(require('node:path').dirname(process.argv[2]), 'files.js');
+  const buttons = [], anchors = [];
+  function element(tag) {
+    const item = {append(){}, setAttribute(){}, classList:{add(){}}};
+    if (tag === 'button') buttons.push(item);
+    if (tag === 'a') anchors.push(item);
+    return item;
+  }
+  ctx.document.createElement = element;
+  ctx.document.createTextNode = text => text;
+  ctx.icon = () => ({});
+  vm.runInContext(fs.readFileSync(script, 'utf8'), ctx);
+  ctx.appendReply(element('div'), [
+    '[下载报表](/共享/统计%20(1).xlsx)', '路径：/共享/报告.pdf。',
+    '[项目](https://example.test/guide.pdf)', '请打开 `output/note.md`',
+    '结果：output/chart.png', '[拒绝](javascript:alert(1))',
+    '```', '/共享/代码.txt'
+  ].join('\n'));
+  assert.deepEqual(buttons.filter(b => b.className === 'file-link').map(b => b.title), [
+    '下载 /共享/统计 (1).xlsx','下载 /共享/报告.pdf','下载 output/note.md','下载 output/chart.png'
+  ]);
+  assert.equal(anchors[0].href,'https://example.test/guide.pdf');
+}
+
+fileLinks();
 toolGroups();
 Promise.all([conversation(), sidebar()]).catch(err => {
   console.error(err);

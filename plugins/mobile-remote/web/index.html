@@ -9,12 +9,12 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/fox.png">
   <link rel="stylesheet" href="/chat.css?v=101">
-  <link rel="stylesheet" href="/files.css?v=100">
+  <link rel="stylesheet" href="/files.css?v=101">
   <script defer src="/pair.js?v=093"></script>
   <script defer src="/work.js?v=095"></script>
   <script defer src="/tree.js"></script>
   <script defer src="/chat.js?v=100"></script>
-  <script defer src="/files.js?v=100"></script>
+  <script defer src="/files.js?v=101"></script>
 </head>
 <body>
   <main id="pair">
@@ -128,6 +128,7 @@
         <div id="fileActions" hidden>
           <button id="fileBack" aria-label="返回文件列表" data-icon="back"></button>
           <div><strong id="fileName"></strong><small id="fileInfo"></small></div>
+          <a id="filePdf" target="_blank" rel="noopener noreferrer" hidden>单独打开</a>
           <button id="fileEdit" hidden data-icon="edit">编辑</button>
           <button id="fileSave" hidden class="primary">保存</button>
           <button id="fileGet" data-icon="download" title="下载原文件" aria-label="下载原文件"></button>

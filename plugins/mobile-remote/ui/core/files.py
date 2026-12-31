@@ -20,10 +20,21 @@ UPLOAD_LIMIT = 256 * 1024**2
 MEDIA_LIMIT = 64 * 1024**2
 CHUNK = 256 * 1024
 MEDIA = {
-    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
-    ".gif": "image/gif", ".avif": "image/avif", ".bmp": "image/bmp", ".pdf": "application/pdf",
-    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".ogg": "audio/ogg",
-    ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".avif": "image/avif",
+    ".bmp": "image/bmp",
+    ".pdf": "application/pdf",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
 }
 _WRITE = threading.Lock()
 _DENIED = "文件未共享，请在电脑「设置 → 远程对话 → 文件共享」添加所在文件夹"
@@ -253,7 +264,11 @@ def handle_files(handler, action):
             elif action in ("preview", "download"):
                 if action == "download" and isinstance(raw, str) and raw and not Path(raw).is_absolute():
                     project = body.get("project")
-                    directory = handler.service.host_call(project_folder, project) if isinstance(project, str) and project else ""
+                    directory = (
+                        handler.service.host_call(project_folder, project)
+                        if isinstance(project, str) and project
+                        else ""
+                    )
                     if not directory:
                         raise FileError("此会话没有项目目录，请使用文件的完整路径")
                     raw = str(Path(directory) / raw)
@@ -271,7 +286,7 @@ def handle_files(handler, action):
         status, message = 409, "已存在同名文件，请重命名后上传"
     except FileNotFoundError:
         status, message = 404, "文件或文件夹已移动或不存在"
-    except (OSError, ValueError):
+    except OSError, ValueError:
         status, message = 400, "无法访问，请检查文件名、电脑权限与磁盘空间"
     handler.close_connection = True
     handler._json({"ok": False, "error": message}, status)

@@ -41,11 +41,13 @@
 #fileDetail { background:var(--bg) }
 #fileActions { border-bottom:1px solid var(--line); padding:10px 14px; background:var(--surface) }
 #fileBack { display:none }
+#filePdf { color:var(--warm-ink); padding:10px 6px; font-size:14px; text-decoration:none }
 #fileEdit { color:var(--warm-ink); background:var(--warm); padding-inline:10px }
 #fileViewer { flex:1; min-height:0; display:grid; grid-template: minmax(0,1fr) / minmax(0,1fr); place-items:center; overflow:auto }
 #fileViewer textarea,#fileViewer iframe { width:100%; height:100%; border:0; border-radius:0; min-height:0 }
 #fileViewer textarea { padding:20px; font:14px/1.65 var(--mono); resize:none; tab-size:4; outline:none; overflow-wrap:anywhere }
 #fileViewer textarea:not(:read-only) { background:var(--surface); box-shadow:inset 0 0 0 2px var(--accent) }
+#fileViewer .pdf-cover { background:#fff; box-shadow:var(--shadow); width:100%; object-fit:contain }
 #fileViewer :is(img,video,audio) { max-width:100%; max-height:100% }
 .file-empty { color:var(--faint); text-align:center; padding:32px 16px }
 .file-empty .glyph { width:42px; height:42px; stroke-width:1.15; margin-bottom:10px }

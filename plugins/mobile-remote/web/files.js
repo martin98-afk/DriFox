@@ -91,7 +91,7 @@ window.remoteFiles = (() => {
       parent.append(strong);
       return true;
     }
-    const pattern = /(^|[\s：:（(，])((?:[a-zA-Z]:[\\/]|\/(?!\/)|\.\/)[^\s<>，。；：、()（）\x60*?"]+\.[a-zA-Z0-9]{1,10})(?=$|[\s，。；、)）,.!！])/g;
+    const pattern = /(^|[\s：:（(，])((?:[a-zA-Z]:[\\/]|\/(?!\/)|\.\/|[\w\u3400-\u9fff.-]+[\\/])[^\s<>，。；：、()（）\x60*?"]+\.[a-zA-Z0-9]{1,10})(?=$|[\s，。；、)）,.!！])/g;
     let end = 0;
     for (const match of part.matchAll(pattern)) {
       parent.append(document.createTextNode(part.slice(end, match.index) + match[1]), fileButton(match[2], match[2]));
@@ -113,6 +113,8 @@ window.remoteFiles = (() => {
     objectUrl = selection = editor = original = revision = null;
     panel.classList.remove('previewing');
     $('fileActions').hidden = true;
+    $('filePdf').hidden = true;
+    $('filePdf').removeAttribute('href');
     $('fileName').textContent = $('fileInfo').textContent = '';
     $('fileViewer').replaceChildren(placeholder('选择文件预览', '可查看文本、图片、PDF 和音视频'));
     $('fileEntries').querySelector('.selected')?.classList.remove('selected');
@@ -229,8 +231,30 @@ window.remoteFiles = (() => {
         const media = node(tag);
         media.title = item.name;
         media.controls = true;
-        media.onerror = () => view.replaceChildren(placeholder('浏览器无法预览', '请下载原文件后查看'));
-        media.src = objectUrl = URL.createObjectURL(data);
+        media.onerror = () => {
+          if (current === epoch) view.replaceChildren(placeholder('浏览器无法预览', '请下载原文件后查看'));
+        };
+        objectUrl = URL.createObjectURL(data);
+        if (tag === 'iframe') {
+          $('filePdf').href = objectUrl;
+          $('filePdf').hidden = false;
+          // 移动 WebKit 的内嵌阅读器可能只显示白页。支持 PDF 图像解码时直接展示首页。
+          if (matchMedia('(max-width:760px)').matches) {
+            const cover = node('img', null, 'pdf-cover');
+            cover.alt = item.name + ' · 首页';
+            cover.src = objectUrl;
+            try {
+              await cover.decode();
+              if (current !== epoch) return;
+              $('fileInfo').textContent = size(item.size) + ' · 首页';
+              view.replaceChildren(cover);
+              return;
+            } catch {
+              if (current !== epoch) return;
+            }
+          }
+        }
+        media.src = objectUrl;
         view.replaceChildren(media);
       } else {
         editor = node('textarea');

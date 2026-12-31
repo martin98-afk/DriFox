@@ -70,6 +70,14 @@ Tailscale 设备登录独立于 DriFox 的模型、同步及 MCP OAuth。浏览�
 
 ## 浏览器操作
 
+### 电脑文件
+
+1. 配对后点网页顶部的文件夹图标。默认「收发箱」可直接读写，电脑上从「设置 → 远程对话 → 文件共享 → 选择文件夹 → 打开收发箱」进入。收发箱位于插件数据目录，聊天回形针上传的附件仍单独保存。
+2. 在电脑的同一设置区点「添加当前项目」或「添加目录」。新共享默认只读，点「允许编辑」后所有已配对设备都可上传和保存修改。点「改为只读」或「移除」可收回权限。网页刷新目录即可看到变化。仅共享需要的文件夹，避免包含私人资料。这里的权限只约束文件管理器，AI 工具仍使用宿主审批规则。
+3. 在网页进入文件夹，按名称筛选，点路径栏返回上级。电脑可拖入文件，手机可点「上传」多选，每个文件最多 256 MiB，同名文件不会被替换。列表及预览页均可下载原件。以点开头的子项、链接、特殊文件和不兼容的文件名不会列出。
+4. 手机点文件进入预览，电脑在右侧预览。支持最多 2 MiB 的 UTF-8 文本、代码及最多 64 MiB 的常见图片、PDF 和音视频。媒体格式依赖浏览器支持，部分手机先显示 PDF 首页，可点「单独打开」或下载完整文件。Office 等其他格式可下载后打开。可编辑目录中的文本点「编辑」后保存，也可按 Ctrl / ⌘ + S。若电脑上的内容已变化，请复制草稿后重新打开文件。
+5. 在可编辑目录点「让 AI 保存到这里」，网页会将保存位置和返回链接的要求加入草稿，确认后发送。AI 回复中的本地 Markdown 文件链接、常见行内文件路径可直接点选下载。相对路径按会话项目的工作目录定位。文件必须真实存在于共享范围内，未共享时可在电脑上添加对应目录后再次点击。
+
 ### 同时处理几个会话
 
 1. 宽屏左侧直接显示电脑的全局会话树。手机点左上角的会话标题展开。置顶、自定义分区、最近、项目、别名和排序沿用桌面侧栏设置。网页上的展开、收起、搜索和筛选只影响当前页面。点刷新可同步桌面刚做的整理。
@@ -105,6 +113,7 @@ Tailscale 设备登录独立于 DriFox 的模型、同步及 MCP OAuth。浏览�
 | lan_access | false | 开启后监听 0.0.0.0 |
 | public_url | 空 | 外部已配置的 HTTPS 根地址 |
 | poll_ms | 200 | 电脑端采样流式正文的间隔，可选 100–3000 毫秒 |
+| file_roots | 空列表 | 桌面指定的共享目录和各目录的写入权限 |
 
 ## 实现与验证
 
@@ -117,6 +126,7 @@ Tailscale 设备登录独立于 DriFox 的模型、同步及 MCP OAuth。浏览�
 - GET /api/pairing 根据连接来源返回验证模式及公开实例标识。新固定码附带 `pin_digits: 6`，旧长口令不附带该字段。已开启局域网监听时，直连的内网设备使用 once 模式。POST /api/pair 使用 mode（once 或 fixed）和 code 配对。GET /api/live 使用 session_id、cursor 和 offset 获取增量，最长等待 12 秒，游标不匹配时返回当前完整正文。可带 pending_chars 等待核验前的字数变化，不传输待核验的草稿。正文请求延迟时，聊天页在 /api/state 加 sync_live=1、cursor 和 offset，由 live_part 补齐同一会话的增量。GET /api/state 使用 `X-DriFox-State` 请求头，首次传 `initial`，后续传上次成功同步的响应头值。鉴权后若快照相同，返回 HTTP 200 和 `{"ok":true,"unchanged":true}`，否则返回完整快照。旧页面通过带有 X-Forwarded-Proto 的代理访问时返回完整快照，直连时仍支持 If-None-Match 和 304。POST /api/steer 向指定运行中的会话补充文字。GET /api/state（支持 session_id 或 window_id 选会话）、/api/projects、/api/history、/api/events 读取快照、项目列表、历史、事件流。历史接口支持 project、q 和 offset 参数。GET /api/messages 接受 window_id、session_id 和 before，按消息位置向前分页。POST /api/send、/api/interrupt、/api/session/new、/api/session/select、/api/session/focus（仅显式切换电脑）、/api/permission、/api/question 和 /api/unpair 执行对应动作。GET /api/models 按窗口和会话列出可选服务商与模型；POST /api/model 提交 window_id、session_id、provider 和 model 并应用到指定会话。客户端通过 Authorization Bearer 请求头鉴权；旧客户端的 token 查询参数仅在事件流入口兼容。
 - 新网页对 /api/state、/api/events 和 /api/messages 使用 `view=chat`。正文单独编号，跳过内部通知、工具调用和工具输出。工作记录使用 /api/messages 的 `view=work`，首屏可省略 before。旧版混合消息接口保留原编号，分页位置不可互用。
 - 新建会话同时传当前 window_id 和 session_id。历史切换传目标 session_id。授权和提问额外携带当前请求的 call_id 以及宿主提供的 request_id，提交时复核目标。过期操作返回错误。
+- 文件管理器使用已配对的 POST /api/files/list、preview、download、save 和 upload。文件下载使用请求头鉴权，上传使用二进制请求体。每次访问根据电脑配置校验目录，保存时核对预览版本。
 - 带附件的消息通过已鉴权的 POST /api/send-files 提交 window_id、session_id、text 和 files（每项为 name 与 Base64 编码的 data）。插件将文件保存到自身数据目录的 uploads 子目录，再通过能力池 session.send 交给指定会话。宿主拒收时清理该批文件；已接收的文件保留供会话再次读取，需要释放空间时可在电脑上删除已不用的附件。
 - 回归测试命令为 `python -m pytest -q tests/plugins/test_mobile_remote*.py`。
 

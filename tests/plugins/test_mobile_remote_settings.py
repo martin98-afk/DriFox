@@ -450,10 +450,12 @@ def test_desktop_folder_sharing_controls(ui, tmp_path, monkeypatch):
     monkeypatch.setattr(package, "get_service", lambda: svc)
     monkeypatch.setattr(shares, "project_folder", lambda: str(project))
     page = show(module.MobileRemoteSettingsPage(), width=480)
+
     def click(text):
         btn = next(b for b in page.findChildren(QPushButton) if b.text() == text and b.isVisible())
         QTest.mouseClick(btn, Qt.LeftButton)
         ui.processEvents()
+
     click("选择文件夹")
     click("添加当前项目")
     assert config["file_roots"] == [{"path": str(project), "write": False}]
