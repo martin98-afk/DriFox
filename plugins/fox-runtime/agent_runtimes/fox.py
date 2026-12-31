@@ -242,12 +242,8 @@ class FoxSession:
         self._replays = self._replays + 1 if replay else 0
         if not replay:
             self._repeated = None
-        if not (reply.get("usage") or {}).get("prompt_tokens"):
-            for _, _, ledger in reversed(self.audit.ledgers):
-                if ledger.stage == "send":
-                    reply["estimated_input"] = ledger.request_tokens
-                    break
-        if not (reply.get("usage") or {}).get("completion_tokens"):
+        # 独立使用本驱动的宿主可能没有统一模型计量，保留私有审计的缺省估算。
+        if not reply.get("usage") and "estimated_output" not in reply:
             reply["estimated_output"] = _estimate_output(reply)
         self.services.emit(dict(type="assistant", **reply))
         self.services.hook("PostAssistantMessage", {"assistant_response": reply["text"]})
@@ -424,6 +420,12 @@ class FoxRuntime:
 
         events = ("UserPromptSubmit", "PreUserMessage", "PostUserMessage")
         Thread(target=copy_context().run, args=(prepare, events), daemon=True, name="RuntimeInput").start()
+
+    @staticmethod
+    def get_archived_turn_metrics(session_id, turn_id):
+        """供管理插件按消息轮次回读旧版统计。"""
+        reader = caps_for("service.fox-runtime:turn", surface="ui")
+        return reader(session_id, turn_id) if callable(reader) else None
 
     create_session = staticmethod(FoxSession)
     parallel_tool_calls = True

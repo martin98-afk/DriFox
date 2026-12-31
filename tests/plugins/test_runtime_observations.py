@@ -1,0 +1,144 @@
+"""通用运行时统计的轮次隔离、持久化和订阅边界。"""
+
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from drifox_zero.capabilities.scope import CleanupStack
+
+from plugins.runtime_bridge.services.metrics_archive import metrics_archive
+from plugins.runtime_service.registries import agent_runtime_registry
+from plugins.runtime_service.services.observations import Observations
+
+
+def _begin(store, name="first", sid="private-session", tid="private-card", **options):
+    driver = SimpleNamespace(id=name, label=name.title())
+    return store.begin(driver, dict(session_id=sid, turn_id="execution", message_turn_id=tid, **options))
+
+
+def test_turn_statistics_survive_runtime_switch_and_restart(tmp_path, monkeypatch):
+    path = tmp_path / "metrics.sqlite3"
+    archive = partial(metrics_archive, path=path)
+    store = Observations(archive)
+    first = _begin(store)
+    first.request(110, 4096)
+    first.reply(dict(usage={"completion_tokens": 15, "prompt_tokens": 123}, elapsed_ms=1200, ttft_ms=200))
+    event = {"text": "private text"}
+    first.assistant(event)
+    assert event["usage"]["prompt_tokens"] == 123 and event["limit"] == 4096
+    first.permission()
+    first.result(False)
+    first.request(167, 4096)
+    ctx = store.metrics("private-session", "private-card")["context"]
+    assert ctx["results_at_send"] == 1 and ctx["prior_output_tokens"] == 15
+    assert ctx["last_request_tokens"] == 167 and ctx["timed_tokens"] == 15
+    first.reply(dict(text="answer", usage={}, elapsed_ms=900, ttft_ms=400))
+    first.assistant({"text": "answer", "usage": {"completion_tokens": 0}})
+    first.finish("completed")
+    first.finish("failed")
+    second = _begin(store, "another", tid="second")
+    second.assistant(dict(usage={"completion_tokens": 9}, text="private"))
+    assert store.session("private-session")["running"] == 1
+    second.finish("cancelled")
+    monkeypatch.setattr(agent_runtime_registry, "_available", lambda: {})
+    restored = Observations(archive)
+    assert restored.metrics("private-session", "execution") is None
+    assert restored.metrics("different", "private-card") is None
+    row = restored.metrics("private-session", "private-card")
+    assert row["runtime_id"] == "first" and row["status"] == "completed"
+    assert row["context"]["generation_ms"] == 1500 and row["context"]["ttft_ms"] == 200
+    assert row["context"]["output_tokens"] == 17 and row["context"]["output_is_estimate"]
+    assert restored.describe("private-session", "second")["runtime_id"] == "another"
+    assert (
+        restored.session("private-session")
+        == store.session("private-session")
+        == {
+            "runtime_ids": ["another", "first"],
+            "turns": 2,
+            "running": 0,
+            "output_tokens": 26,
+            "output_is_estimate": True,
+            "sends": 3,
+            "tools": 1,
+            "failed_tools": 1,
+            "approvals": 1,
+        }
+    )
+    assert b"private" not in path.read_bytes() and b"answer" not in path.read_bytes()
+
+
+def test_subscription_is_scoped_and_terminal_and_does_not_store_temporary_turns():
+    archive = Mock()
+    store = Observations(archive)
+    scope = CleanupStack("reader")
+    subscribe = store.subscription(None, SimpleNamespace(scope=scope))
+    records = []
+    stop = subscribe("private-session", "private-card", records.append)
+    subscribe("private-session", "private-card", Mock(side_effect=RuntimeError))
+    turn = _begin(store, temporary=True)
+    other = _begin(store, sid="different", temporary=True)
+    other.result(True)
+    turn.request(100, 2048)
+    turn.assistant({"text": "abcd", "reasoning": "abcd"})
+    turn.finish("failed")
+    assert len(records) == 4 and records[-1]["status"] == "failed"
+    assert records[-1]["context"]["output_tokens"] == 2
+    assert records[-1]["evidence"]["results"] == 0
+    assert not store.listeners
+    stop()
+    records[-1]["context"].clear()
+    assert store.metrics("private-session", "private-card")["context"]["output_tokens"] == 2
+    subscribe("different", "private-card", records.append)
+    scope.close()
+    other.finish("cancelled")
+    assert not store.listeners and len(records) == 4
+    archive.assert_not_called()
+
+
+def test_unindexed_history_only_exposes_numeric_projection_and_driver_identity(monkeypatch):
+    reader = Mock(
+        return_value=dict(
+            status="completed",
+            runtime_id="spoof",
+            text="secret",
+            context={"sends": 1, "output_tokens": "secret", "unknown": "secret"},
+        )
+    )
+    drivers = {"custom": SimpleNamespace(id="custom", label="Custom", get_archived_turn_metrics=reader)}
+    monkeypatch.setattr(agent_runtime_registry, "_available", lambda: drivers)
+    store = Observations(lambda *args: {})
+    row = store.metrics("session", "card")
+    reader.assert_called_once_with("session", "card")
+    assert row["runtime_id"] == "custom" and row["context"]["sends"] == 1
+    assert "secret" not in str(row)
+    with pytest.raises(ValueError):
+        store.metrics("session", "")
+
+
+def test_archive_unavailable_cannot_prevent_finish():
+    store = Observations(Mock(side_effect=LookupError))
+    _begin(store).finish("completed")
+    assert store.describe("private-session", "private-card")["status"] == "completed"
+
+
+def test_native_metrics_cannot_override_public_counts_or_runtime_identity():
+    store = Observations(Mock())
+    reader = Mock(
+        return_value={
+            "runtime_id": "wrong",
+            "status": "failed",
+            "permissions": {"requested": 99},
+            "context": {"output_tokens": 23, "sends": 1},
+            "evidence": {"results": 3},
+        }
+    )
+    driver = SimpleNamespace(id="first", label="First", get_turn_metrics=reader)
+    turn = store.begin(driver, dict(session_id="private-session", message_turn_id="private-card", temporary=True))
+    turn.permission()
+    turn.finish("completed")
+    reader.assert_called_once_with("private-session", "private-card")
+    row = store.metrics("private-session", "private-card")
+    assert row["runtime_id"] == "first" and row["status"] == "completed"
+    assert row["context"]["output_tokens"] == 23
+    assert row["permissions"]["requested"] == 1 and row["evidence"]["results"] == 3

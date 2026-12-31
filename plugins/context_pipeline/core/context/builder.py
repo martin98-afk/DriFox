@@ -162,6 +162,9 @@ class ContextBudgetAllocator:
 
         # 处理历史消息
         normalized_session_messages = consolidate_messages(session.get_context_messages())
+        # 插话前已显示的残段只留在对话界面，不作为模型已完成的结论再次发送。
+        if any(m.get("_interrupted_by_user") for m in normalized_session_messages):
+            normalized_session_messages = [m for m in normalized_session_messages if not m.get("_interrupted_by_user")]
         # 声明整次请求投影的插件需要看到最新提问、工具定义和续轮。保留原文交给 worker，
         # 避免此处先压缩一次，真正发送时又按缩短后的消息索引生成检查点。
         from ...registries.context_policy_registry import ContextPolicyRegistry, tier_snapshot_key

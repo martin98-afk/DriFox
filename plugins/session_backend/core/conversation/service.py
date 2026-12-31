@@ -477,6 +477,7 @@ class ConversationService:
         """
         payload = dict(payload or {})
         handoff = None
+        closing_gate = None
         dropped = []
         deliveries: list[Delivery] = []
         dispatches: list[tuple[str, PendingRequest]] = []
@@ -507,6 +508,10 @@ class ConversationService:
             if event_type in (ev.RUN_FINISHED, ev.RUN_STOPPED) and not is_dropped:
                 current = self._running.get(session_id)
                 if current is not None:
+                    # 预处理也可能在创建推理连接之前失败。只关闭本次运行的投递许可。
+                    gate = getattr(runtime.runner, "interjections", None) if runtime else None
+                    if gate is not None and gate.request_id == current.request_id:
+                        closing_gate = gate
                     if event_type == ev.RUN_FINISHED and want_rid == current.request_id and payload.get("ok", True):
                         handoff = current.handoff
                     current.handoff = None
@@ -524,6 +529,8 @@ class ConversationService:
                 self._finish_run_locked(session_id)
                 dispatches, more = self._pump_locked()
                 deliveries.extend(more)
+        if closing_gate is not None:
+            closing_gate.close()
         self._flush_deferred_hooks()
         if event_type in (ev.RUN_FINISHED, ev.RUN_STOPPED) and not is_dropped and not event.get("stale"):
             try:

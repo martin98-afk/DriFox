@@ -73,6 +73,7 @@ def test_interject_entry_carries_pending_ctx():
     sent = []
     widget = SimpleNamespace(
         session_manager=SimpleNamespace(get_current_session=lambda: session),
+        _interjection_target=lambda session: "run",
         backend=SimpleNamespace(queue_hook=lambda msg: sent.append(msg) or True),
         _get_session_model_config=lambda _: {}, _commit_message_change=lambda: None,
     )

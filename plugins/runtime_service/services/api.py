@@ -44,6 +44,9 @@ def _agent_runtime_api():
 
 
 def register(services):
+    from .observations import observations
+
+    services.provide("begin_observation", observations.begin)
     services.interface("agent_runtime", _agent_runtime)
     services.interface("agent_runtimes", _agent_runtimes)
     services.interface("runtime_registry", _runtime_registry)

@@ -371,10 +371,10 @@ class Client:
         elif name == "replace_sessions":
             backend._session_manager = args[0]
         elif name == "queue_hook":
-            if args[0].get("_interject") and args[0].get("_delivery_session_id"):
+            if args[0].get("_interject"):
                 from .session_actions import queue_interjection
 
-                return queue_interjection(backend, args[0]["_delivery_session_id"], args[0])
+                return queue_interjection(backend, args[0].get("_delivery_session_id"), args[0])
             return _put_hook_message(backend._hook_message_queue, args[0])
         elif name == "reload_hooks":
             return backend.hook_manager.reload_global_hooks(*args, **kwargs)

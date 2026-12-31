@@ -55,14 +55,9 @@ def _public(registry, dispatch):
     saved = store().get_full_messages(sid)
     assert saved and "请读附件" in str(saved[-1]), saved
     assert not command("interject", request_id="old", turn_id="late", text="过期")["accepted"]
-    turn = dict(request_id="first", turn_id="pending", text="正在等待的插话")
-    assert command("interject", **turn)["accepted"]
-    assert read()["messages"][-1]["content"] == turn["text"]
-    assert store().get_full_messages(sid)[-1].get("_interject_pending") is True
-    assert command("withdraw", **turn)["accepted"]
-    assert turn["text"] not in str(store().get_full_messages(sid))
-    assert not command("withdraw", **turn)["accepted"]
-    assert turn["text"] not in str(read()["messages"])
+    # 真正的未消费撤回在桌面投递测试中固定消费窗口。此处在首字前就能打断，
+    # 不能假定跨进程往返数次后消息仍未消费。
+    assert not command("withdraw", request_id="first", turn_id="missing", text="不存在")["accepted"]
     (barrier / "resume").touch()
     assert dispatch.wait_for(lambda: any(m.get("_partial") for m in store().get_full_messages(sid)), 6000)
     assert dispatch.wait_for(lambda: not read("status")["busy"], 20000), read("status")
@@ -109,6 +104,10 @@ def _public(registry, dispatch):
     for step, text in enumerate(("第一次插话", "第二次插话"), 1):
         assert dispatch.wait_for((barrier / f"request-{step}").exists, 10000), str(read())[:500]
         assert command("interject", request_id="normal", turn_id=f"step-{step}", text=text)["accepted"]
+        # 下一请求必须在旧服务端仍挂起时到达。消费后不能误撤回或再次提交。
+        assert dispatch.wait_for((barrier / f"request-{step+1}").exists, 3500), str(read())[:500]
+        assert not command("withdraw", request_id="normal", turn_id=f"step-{step}", text=text)["accepted"]
+        assert not command("interject", request_id="normal", turn_id=f"step-{step}", text=text)["accepted"]
         (barrier / f"resume-{step}").touch()
     assert dispatch.wait_for(lambda: not read("status")["busy"], 20000)
     assert (barrier / "request-3").exists(), str(read())[:700]
@@ -117,9 +116,7 @@ def _public(registry, dispatch):
         visible = [(m["role"], m["content"]) for m in items if not m.get("_hook_event") and not m.get("_hook_injected")]
         assert visible == [
             ("user", "第一问"),
-            ("assistant", "回复1"),
             ("user", "第一次插话"),
-            ("assistant", "回复2"),
             ("user", "第二次插话"),
             ("assistant", "回复3"),
         ]

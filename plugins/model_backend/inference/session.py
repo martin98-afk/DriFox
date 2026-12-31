@@ -87,6 +87,10 @@ class SessionModel(ModelExchange):
         offset = len(messages) + sum(len(rows) for _, rows in self._steering)
         self._steering.append((offset, pending))
 
+    def request_prepared(self, estimated_input, limit):
+        if notify := getattr(self._owner, "request_prepared", None):
+            notify(estimated_input, limit)
+
     def prepare(self, messages, tools, *, review=False):
         self._session_events = self._owner._session_events
         if self.isInterruptionRequested():
@@ -126,6 +130,8 @@ class SessionModel(ModelExchange):
 
     def _abort_retry_for_interject(self):
         # 旧模型接口用相同的空值表示让出请求和停止。保留原因，撤回与出队不能改变这个决定。
+        if self.__dict__.get("_yield_to_interjection"):
+            return None, None
         self._yield_to_interjection = True
         return super()._abort_retry_for_interject()
 

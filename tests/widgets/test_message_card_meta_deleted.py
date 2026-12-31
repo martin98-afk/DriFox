@@ -38,7 +38,7 @@ def _ensure_qapp():
     return QApplication.instance() or QApplication(sys.argv)
 
 
-pytestmark = pytest.mark.usefixtures("fox_footer")
+pytestmark = pytest.mark.usefixtures("runtime_footer")
 
 
 def _make_card() -> MessageCard:
@@ -89,7 +89,7 @@ def test_set_meta_info_stat_survives_deleted_label():
 def test_set_meta_info_elapsed_survives_deleted_label():
     """elapsed label 被销毁后 set_meta_info(elapsed=...) 不抛异常。"""
     card = _make_card()
-    _destroy_label(card, "fox-elapsed")
+    _destroy_label(card, "runtime-elapsed")
     card.set_meta_info(elapsed=3.0)
     assert True
 
@@ -99,7 +99,7 @@ def test_refresh_footer_separators_survives_deleted_labels():
     card = _make_card()
     _install_stat_label(card)
     _destroy_stat_label(card)
-    _destroy_label(card, "fox-elapsed")
+    _destroy_label(card, "runtime-elapsed")
     card._refresh_footer_separators()
     assert True
 
@@ -109,7 +109,7 @@ def test_set_meta_info_both_survives_deleted_labels():
     card = _make_card()
     _install_stat_label(card)
     _destroy_stat_label(card)
-    _destroy_label(card, "fox-elapsed")
+    _destroy_label(card, "runtime-elapsed")
     card.set_meta_info(elapsed=3.0, token_usage={"total": 1000})
     assert True
 

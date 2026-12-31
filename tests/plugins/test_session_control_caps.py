@@ -226,6 +226,9 @@ def test_session_interjection_requires_live_request(monkeypatch):
     w, backend = _busy_window("w", True)
     monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: w)
     send = _session_control(w)["send"]
+    from plugins.session_backend.core.conversation.interjection import InterjectionGate
+
+    backend.session_runner.return_value.interjections = InterjectionGate("run")
     state = {"running": True, "request_id": "run"}
     backend.session_snapshot.return_value = state
     args = dict(window_id="w", expected_session_id="a", mode="hook", event_id="e")

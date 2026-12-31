@@ -125,6 +125,8 @@ class SessionRunner:
 
     def cleanup(self) -> None:
         """释放引擎重资源（worker / 回调引用）。"""
+        if self.interjections:
+            self.interjections.close()
         engine = self._engine
         try:
             clear = getattr(engine, "clear_callbacks", None)

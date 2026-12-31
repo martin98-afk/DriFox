@@ -250,6 +250,33 @@ def _ack_hook_messages(q: "queue.Queue", count: int) -> None:
             q.all_tasks_done.notify_all()
 
 
+def _take_stopped_inputs(q, sid, request_id=""):
+    """按任务收尾时仅回收本轮插话。显式停止会话还需清理其 TeamMail。"""
+    taken, kept = [], []
+    with q.mutex:
+        for item in q.queue:
+            if not isinstance(item, dict):
+                kept.append(item)
+                continue
+            target = item.get("_delivery_session_id")
+            if request_id:
+                take = (
+                    target == sid and item.get("_delivery_request_id") == request_id
+                    and item.get("_interject") is True
+                )
+            else:
+                take = (not sid or not target or target == sid) and (
+                    item.get("_interject") is True or item.get("_hook_event") == "TeamMail"
+                )
+            (taken if take else kept).append(item)
+        if taken:
+            q.queue.clear()
+            q.queue.extend(kept)
+            q.not_full.notify_all()
+    _ack_hook_messages(q, len(taken))
+    return taken
+
+
 def _requeue_hook_messages(q: "queue.Queue", messages: List[Dict[str, Any]]) -> None:
     """将未能送达的在途消息放回队列，保留其原有未完成任务计数。"""
     if not messages:
@@ -3359,9 +3386,11 @@ class ChatBackend:
             logger.debug(f"[ChatBackend] 问答事件发布失败: {exc}")
         return True
 
-    def withdraw_interject(self, text: str, *, turn_id: str | None = None, session_id: str = "") -> int:
+    def withdraw_interject(
+        self, text: str, *, turn_id: str | None = None, session_id: str = "", request_id: str = ""
+    ) -> int:
         """只摘除目标会话最后一条匹配的待消费插话，避免重排其他会话的消息。"""
-        if not text:
+        if not text and not turn_id:
             return 0
         q = self._hook_message_queue
         sid = session_id or str(self.__dict__.get("_ui_session_id") or "")
@@ -3372,6 +3401,8 @@ class ChatBackend:
                     continue
                 target = item.get("_delivery_session_id")
                 if (session_id and target != sid) or (sid and target and target != sid):
+                    continue
+                if request_id and item.get("_delivery_request_id") != request_id:
                     continue
                 if item.get("_interject_text") != text or (turn_id is not None and item.get("_turn_id") != turn_id):
                     continue
@@ -3408,31 +3439,12 @@ class ChatBackend:
         """
         q = self._hook_message_queue
         target_sid = str(session_id or "")
-        leftover: list = []
-        while True:
-            try:
-                leftover.append(q.get_nowait())
-            except queue.Empty:
-                break
-        recovered: list = []
-        kept: list = []
-        for item in leftover:
-            if not isinstance(item, dict):
-                kept.append(item)
-                continue
-            item_sid = str(item.get("_delivery_session_id") or "")
-            if target_sid and item_sid and item_sid != target_sid:
-                kept.append(item)
-                continue
+        recovered = []
+        for item in _take_stopped_inputs(q, target_sid):
             if item.get("_interject") is True:
                 recovered.append({**item, "_delivery_session_id": target_sid} if target_sid else item)
-            elif item.get("_hook_event") == "TeamMail":
-                self.forget_internal_delivery(item.get("_delivery_id", ""))
-                continue
             else:
-                kept.append(item)
-        _requeue_hook_messages(q, kept)
-        _ack_hook_messages(q, len(leftover) - len(kept))
+                self.forget_internal_delivery(item.get("_delivery_id", ""))
         if recovered:
             self.stash_recovered_interjects(recovered)
             logger.info(f"[Interject] 停止链路回收 {len(recovered)} 条未消费插话")

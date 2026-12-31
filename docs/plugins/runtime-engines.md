@@ -54,6 +54,16 @@ def register(pool):
 
 Fox 和 Pi 默认共用 DriFox 单次推理服务。Pi 通过 SDK 注册自定义模型提供者，把上下文和原生工具定义传给 services.complete。流式增量直接到会话事件流，完整推理结果回到 Pi 决定工具和下一步。供应商地址和密钥留在模型适配层，无需本地 HTTP 代理。接入其他模型提供者时仍需确认工具调用、图像和推理字段支持情况。
 
+### 运行中的用户插话
+
+桌面插话和 `session.command` 的 `interject` 都校验目标会话、活动请求 `request_id` 和本条消息的 `turn_id`。前两者决定谁能接收，后者用于去重、撤回和预写确认。投递被拒时保留输入。普通排队消息仍在当前任务结束后发送。
+
+每次运行有独立的投递许可。收到插话时，宿主唤醒当前推理的网络读写或退避等待。运行时通过 `services.complete(messages, tools)` 获得新指令下的结果，无需处理内部转向或重新提交旧计划。已显示的半截回答留在对话中并标记为 `_interrupted_by_user`，后续请求跳过它。尚未完成的工具参数不会产生工具调用。恢复时依次处理多条输入，保留附件和用户消息钩子。
+
+运行时应继续在工具批次结束及收尾前调用 `services.pending()`，并按原协议处理调用许可和结果配对。在用户插话时，等待中的工具审批以拒绝结束，宿主在开始执行和授权后复核消息。已启动的外部操作可能继续执行，保留它们的真实结果。主动停止优先于插话。未消费的输入可撤回，关闭时只回收该请求剩余的输入。
+
+接入自有网络连接的运行时仍需自行唤醒其阻塞调用。使用宿主传输时，阻塞读写绑定单次请求控制器，响应归还连接池后解除绑定。验证入口为 `tests/plugins/test_runtime_interjection.py`、`tests/plugins/test_session_protocol_process.py` 和 `tests/ui/test_interjection_flow.py`。指定 `DRIFOX_TEST_PI_PLUGIN` 为本地 Pi 插件目录可同时验证真实 Pi SDK。
+
 ### 团队和原生子代理
 
 模板组队和工具组队都继承发起会话的显式选择。后续加人优先读队长的会话选择。未指定时仍跟随全局，成员可以在自己的会话中单独切换。团队开启新任务时保留各成员的选择。成员身份、队长审批、沙箱、工作目录校验与消息路由继续使用 DriFox 的既有机制。
@@ -574,3 +584,22 @@ SQLite 引擎实现 `SessionStreamCapability.append_stream_part(session_id, fiel
 | `tests/plugins/test_engine_registry.py` | 注册表单测（register/unregister/create_engine_for_slot） |
 | `tests/plugins/test_engine_host_contract.py` | `EngineHost` 契约守卫（含 `conversation_stack` 服务满足 `ConversationStackFactory`） |
 | `tests/plugins/test_conversation_stack_contract.py` | `ConversationStackFactory` 契约单测（防签名漂移） |
+
+## 运行时观测
+
+运行时插件通过 `runtime.register` 注册驱动。管理插件 `runtime_service` 在执行开始时绑定驱动的 `id` 和 `label`。查询键为 `session_id` 和消息的 `message_turn_id`，缺少后者时采用执行 `turn_id`。同一会话中不同轮次可以属于不同驱动。
+
+| UI 能力 | 返回值 |
+| --- | --- |
+| `runtime.turn.metrics(session_id, turn_id)` | 当前或已归档的轮次快照，找不到时返回 `None` |
+| `runtime.turn.describe(session_id, turn_id)` | 本轮 `runtime_id`、`runtime_label`、`status` |
+| `runtime.turn.subscribe(session_id, turn_id, callback)` | 返回退订函数，运行时请求、助手输出落定、权限检查、工具结果和终态触发快照推送。收到终态或插件作用域释放时自动断开 |
+| `runtime.session.metrics(session_id)` | 合并当前运行、近期缓存与通用存档，按消息轮次去重。含运行时列表、轮次、请求、累计输出、工具、失败工具和权限检查数 |
+
+按需在清单中申请上述能力。流式消费者先订阅再读初始快照，按 `revision` 忽略迟到的结果。回调只应投递通知，避免阻塞推理。正文增量仍走会话事件流。示例见 [runtime-insights](../../plugins/runtime-insights/README.md)。
+
+使用统一模型服务和标准助手、工具事件的驱动无需额外实现。`context` 中 `sends` 统计逻辑请求，`last_request_tokens` 为最后一次输入，`limit` 为上下文预算，`output_tokens` 为整轮输出，`input_is_estimate` 和 `output_is_estimate` 标记估算。`ttft_ms` 为首次有效首字延迟，`timed_tokens` 和 `generation_ms` 只累加有有效计时的请求。`evidence.results` 和 `evidence.failed` 记录工具结果与失败数，`permissions.requested` 包含自动权限检查。
+
+自有推理可在 `assistant` 事件上报 `usage`、`limit`、`ttft_ms`、`elapsed_ms`。驱动可选实现 `get_turn_metrics(session_id, turn_id)` 在收尾时补齐公共端口缺失的标准计数。迁移前已有独立存档的驱动可实现 `get_archived_turn_metrics(session_id, turn_id)`，仅在通用记录缺失时精确回读单轮，不参与会话总计。两种方法均返回上表的快照结构或 `None`，不接受驱动覆盖轮次归属、终态或传入审计原文。
+
+`runtime_bridge` 通过 `runtime.metrics_archive` 契约保存脱敏投影，临时会话只留在有界内存缓存。存档键使用会话和轮次标识的摘要，不保存消息、参数、授权、异常正文或密钥。

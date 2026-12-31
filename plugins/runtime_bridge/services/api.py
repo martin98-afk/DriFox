@@ -71,7 +71,14 @@ def _team_review_api():
     return exports(team_review, "review_member_tool")
 
 
+def _metrics_archive(*args, **kwargs):
+    from .metrics_archive import metrics_archive
+
+    return metrics_archive(*args, **kwargs)
+
+
 def register(services):
+    services.provide("metrics_archive", _metrics_archive)
     services.provide("run_scoped", _run_scoped)
     services.provide("create_executor", _create_executor)
     services.provide("executor_kinds", _executor_kinds)

@@ -78,7 +78,10 @@ def test_shared_streaming_model_service(protocols, monkeypatch, protocol, path, 
         "plugins.runtime_bridge.execution.explicit_reads.queue_reads",
         lambda *args, **kwargs: prefetch.append(True),
     )
-    model = model_probe(messages, messages, cfg, agent_runtime=runtime)
+    sid = f"model-bridge-{provider}-{protocol}"
+    messages[0]["_turn_id"] = "card"
+    model = model_probe(messages, messages, cfg, session_id=sid, agent_runtime=runtime)
+    model._owner.runtime_temporary = True
     owner = model._owner
     owner.content_received.connect(deltas.append, mode="direct")
     owner.finished_with_content.connect(final.append, mode="direct")
@@ -91,6 +94,14 @@ def test_shared_streaming_model_service(protocols, monkeypatch, protocol, path, 
     assert json.loads(requests[0].content)["model"] == cfg["模型名称"]
     assert final == ["".join(parts)]
     assert deltas == parts
+    from plugins.runtime_service.services.observations import observations
+
+    row = observations.metrics(sid, "card")
+    assert row["runtime_id"] == owner.agent_runtime.id
+    assert row["status"] == "completed" and row["context"]["sends"] == 1
+    assert row["context"]["last_request_tokens"] > 0
+    assert row["context"]["output_tokens"] == len(final[0].encode()) // 4
+    assert row["context"]["output_is_estimate"]
     (message,) = [m for m in owner._current_session_messages if m.get("role") == "assistant"]
     assert message["elapsed_ms"] > 0
     assert 0 <= message.get("ttft_ms", 0) <= message["elapsed_ms"]

@@ -17,7 +17,7 @@ if str(_ROOT) not in sys.path:
 import plugins.qt_frontend.widgets.message_card as mc  # noqa: E402
 
 
-pytestmark = pytest.mark.usefixtures("fox_footer")
+pytestmark = pytest.mark.usefixtures("runtime_footer")
 
 
 def _make_card():
@@ -32,7 +32,7 @@ def test_resume_starts_tracking_for_rebuilt_card(qapp, monkeypatch):
     card.resume_elapsed_tracking(started_at=1990.0)
     assert card._elapsed_start_time == pytest.approx(1990.0)
     assert card._elapsed_timer.isActive()
-    label = card._footer_stat_labels["fox-elapsed"]
+    label = card._footer_stat_labels["runtime-elapsed"]
     assert label is not None and not label.isHidden()
     assert label.text() == "10s"
 
@@ -46,7 +46,7 @@ def test_resume_keeps_existing_start_and_restarts_tick(qapp, monkeypatch):
     card.resume_elapsed_tracking(started_at=100.0)
     assert card._elapsed_start_time == pytest.approx(2900.0)  # 不重置驻留卡起点
     assert card._elapsed_timer.isActive()
-    assert card._footer_stat_labels["fox-elapsed"].text() == "1m 40s"
+    assert card._footer_stat_labels["runtime-elapsed"].text() == "1m 40s"
 
 
 def test_resume_refreshes_footer_stats_immediately(qapp, monkeypatch):
@@ -70,4 +70,4 @@ def test_resume_in_waiting_state_keeps_footer_elapsed_hidden(qapp, monkeypatch):
     clock["t"] += 5.0
     card.resume_elapsed_tracking(started_at=100.0)
     assert card._waiting_active
-    assert card._footer_stat_labels["fox-elapsed"] is None
+    assert card._footer_stat_labels["runtime-elapsed"] is None

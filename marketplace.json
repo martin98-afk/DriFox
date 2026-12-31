@@ -336,9 +336,9 @@
             }
         },
         {
-            "name": "fox-insights",
+            "name": "runtime-insights",
             "description": "在助手消息页脚显示模型、耗时、生成速度与本轮输出 Token，悬停查看上下文占用、工具与审批记录。",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "author": "unknown",
             "license": "GPL-3.0-or-later",
             "categories": [
@@ -347,14 +347,14 @@
             "source": {
                 "type": "git-subdir",
                 "url": "https://github.com/martin98-afk/DriFox",
-                "path": "plugins/fox-insights",
+                "path": "plugins/runtime-insights",
                 "ref": "master"
             },
             "components": {
                 "ui": true
             },
             "display_name": {
-                "zh": "Fox 轮次统计"
+                "zh": "运行时轮次统计"
             }
         },
         {

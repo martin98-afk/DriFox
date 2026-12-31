@@ -17,7 +17,7 @@ if str(_ROOT) not in sys.path:
 import plugins.qt_frontend.widgets.message_card as mc  # noqa: E402
 
 
-pytestmark = pytest.mark.usefixtures("fox_footer")
+pytestmark = pytest.mark.usefixtures("runtime_footer")
 
 
 def _make_card(qapp):
@@ -33,7 +33,7 @@ def test_waiting_indicator_shown_before_first_chunk(qapp):
     ind = card._waiting_indicator
     assert ind is not None and not ind.isHidden()
     assert card._viewer_container.isHidden()
-    assert card._footer_stat_labels["fox-elapsed"] is None
+    assert card._footer_stat_labels["runtime-elapsed"] is None
 
 
 def test_first_content_chunk_dismisses_indicator(qapp):
@@ -42,7 +42,7 @@ def test_first_content_chunk_dismisses_indicator(qapp):
     assert not card._waiting_active
     assert card._waiting_indicator.isHidden()
     assert not card._viewer_container.isHidden()
-    assert not card._footer_stat_labels["fox-elapsed"].isHidden()
+    assert not card._footer_stat_labels["runtime-elapsed"].isHidden()
 
 
 def test_reasoning_chunk_dismisses_indicator(qapp):

@@ -265,6 +265,23 @@ def _make_aligned_win(area, container, away=True):
     return win
 
 
+def test_shrink_to_one_screen_repositions_last_card(qapp, qtbot):
+    """滚动范围归零后，即使没有下一条消息触发布局，末卡也应贴底。"""
+    area, container, card = _build_area(qapp)
+    qtbot.addWidget(area)
+    win = _make_aligned_win(area, container, away=False)
+    bar = area.verticalScrollBar()
+    win._align_chat_messages(bar.minimum(), bar.maximum())
+    bar.setValue(bar.maximum())
+    qapp.processEvents()
+    assert bar.maximum() > 0
+
+    card.setFixedHeight(100)
+    qtbot.waitUntil(lambda: bar.maximum() == 0)
+    qapp.processEvents()
+    assert card.y() + card.height() == area.viewport().height()
+
+
 def test_content_fits_viewport_releases_hold_and_aligns_bottom(qapp):
     """收缩后内容不足一屏：垫高必须释放，列表回到底部对齐。
 

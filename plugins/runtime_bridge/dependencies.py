@@ -2,6 +2,7 @@
 
 from drifox_zero.application import link
 
+begin_observation = link("service.runtime_service:begin_observation")
 agent_runtime_api = link("service.runtime_service:agent_runtime_api")
 agent_runtime_registry_api = link("service.runtime_service:agent_runtime_registry_api")
 base_settings = link("service.foundation:settings")

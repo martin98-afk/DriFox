@@ -192,14 +192,14 @@ def ui_shot(tmp_path):
 
 
 @pytest.fixture
-def fox_stats_ui(ui_app):
+def runtime_stats_ui(ui_app):
     """离屏注入窗口绕过了 desktop 的 UI 插件扫描，按需加载真实插件。"""
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
     registry = UIPluginRegistry.get_instance()
-    loaded = registry.get_footer_stat("fox-elapsed") is not None
+    loaded = registry.get_footer_stat("runtime-elapsed") is not None
     if not loaded:
-        assert registry.load_plugin("fox-insights", Path(__file__).resolve().parents[2] / "plugins/fox-insights")
+        assert registry.load_plugin("runtime-insights", Path(__file__).resolve().parents[2] / "plugins/runtime-insights")
     yield
     if not loaded:
-        registry.unload_plugin("fox-insights")
+        registry.unload_plugin("runtime-insights")

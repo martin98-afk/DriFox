@@ -1,10 +1,10 @@
-"""消息统计消费卡片快照，工具结果到达或展开详情时按会话和轮次异步查询 Fox。"""
+"""消息统计消费卡片快照，工具结果到达或展开详情时按会话和轮次异步查询运行时。"""
 
 from collections import deque
 from dataclasses import dataclass
 from threading import Thread
 from time import monotonic
-from weakref import WeakKeyDictionary, WeakSet
+from weakref import WeakKeyDictionary, WeakSet, ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
@@ -66,6 +66,9 @@ class _Sample:
     tool_bytes: int = 0
     tool_seconds: float | None = 0.0
     reading: bool = False
+    watching: bool = False
+    attempted: bool = False
+    key: tuple = ()
     record: dict | None = None
     next_read: float = 0.0
     attempts: int = 0
@@ -75,18 +78,65 @@ class _Sample:
 
 class Insights(QObject):
     tool_ready = pyqtSignal(object, object, object)
+    changed = pyqtSignal(object, object, object, object)
 
     def __init__(self, pool):
         super().__init__()
         self.tool_ready.connect(self._receive_tool_context)
+        self.changed.connect(self._changed)
         self.pool = pool
         self.tips = WeakSet()
         self.samples = WeakKeyDictionary()
         self.rates = WeakKeyDictionary()
 
+    def _watch(self, sample, ctx):
+        if sample.attempted or "runtime.turn.subscribe" not in self.pool:
+            return
+        sid, tid = sample.key
+        if not sid or not tid:
+            return
+        sample.attempted = sample.watching = True
+        card = ref(ctx["card"])
+        refresh = ctx.get("refresh_stats")
+
+        def deliver(row):
+            self.changed.emit(card, sample, row, refresh)
+
+        def watch():
+            try:
+                # 先订阅后读取，避免两次调用中间错过工具完成。终态由服务端自动释放。
+                stop = self.pool["runtime.turn.subscribe"](sid, tid, deliver)
+                row = self._read_turn(sid, tid)
+                if row:
+                    deliver(row)
+                    if row["status"] != "running":
+                        stop()
+            except Exception:
+                deliver(None)
+
+        Thread(target=watch, daemon=True, name="runtime-subscribe").start()
+
+    @pyqtSlot(object, object, object, object)
+    def _changed(self, card, sample, row, refresh):
+        target = card()
+        if target is None or self.samples.get(target) is not sample:
+            return
+        if not row:
+            sample.watching = False
+            return
+        if sample.record and row.get("revision", 0) <= sample.record.get("revision", -1):
+            return
+        sample.record = row
+        tip = self._visible_tip(target)
+        if tip and tip.streaming:
+            tip.revision += 1
+            tip.show_record((tip.revision, row))
+        elif refresh:
+            refresh()
+
     def _read_turn(self, sid, tid):
         try:
-            return self.pool["service.fox-runtime:turn"](sid, tid)
+            return self.pool["runtime.turn.metrics"](sid, tid)
         except Exception:
             return None
 
@@ -103,7 +153,9 @@ class Insights(QObject):
         """普通流不轮询。工具完成后等下一次模型投影，复用已展开详情的读数。"""
         tools = ctx.get("completed_tools", 0)
         sid, tid = ctx.get("session_id"), ctx.get("turn_id")
-        if not tools or not sid or not tid:
+        if not tools:
+            return (sample.record or {}).get("context", {}).get("last_request_tokens")
+        if not sid or not tid:
             return None
         if sample.tools != tools:
             sample.tools = tools
@@ -114,14 +166,14 @@ class Insights(QObject):
             sample.next_read = 0.0
             sample.attempts = 0
         tip = self._visible_tip(ctx["card"])
-        if tip and tip.record:
+        if tip and tip.record and not sample.watching:
             sample.record = tip.record
         record = sample.record or {}
         context = record.get("context", {})
         covered = context.get("results_at_send", record.get("evidence", {}).get("results", 0))
         if covered >= tools:
             return context.get("last_request_tokens")
-        if not tip and not sample.reading and sample.attempts < 3 and monotonic() >= sample.next_read:
+        if not sample.watching and not tip and not sample.reading and sample.attempts < 3 and monotonic() >= sample.next_read:
             sample.attempts += 1
             sample.reading = True
             sample.next_read = monotonic() + 0.8
@@ -130,7 +182,7 @@ class Insights(QObject):
             def read():
                 self.tool_ready.emit(sample, self._read_turn(sid, tid), refresh)
 
-            Thread(target=read, daemon=True, name="fox-tool-context").start()
+            Thread(target=read, daemon=True, name="runtime-tool-context").start()
         # 等待下一次投影时保持上次的读数，不能退回会话首屏的估算值。
         return context.get("last_request_tokens")
 
@@ -141,7 +193,7 @@ class Insights(QObject):
         ), None)
 
     def _timed_rate(self, card, sample, metrics):
-        """Fox 的已完成请求独立计时，不能被卡片里残留的正文屏蔽。"""
+        """各次已完成请求独立计时，不能被卡片里残留的正文屏蔽。"""
         tokens = metrics.get("timed_tokens", 0)
         elapsed_ms = metrics.get("generation_ms", 0)
         if not tokens or elapsed_ms < 100:
@@ -171,9 +223,11 @@ class Insights(QObject):
             delta = ctx.get("live_text_delta")
             card = ctx["card"]
             sample = self.samples.get(card)
-            if sample is None or len(text) < sample.length:
+            key = ctx.get("session_id"), ctx.get("turn_id")
+            if sample is None or sample.key != key or len(text) < sample.length:
                 self.rates.pop(card, None)
-                sample = self.samples[card] = _Sample()
+                sample = self.samples[card] = _Sample(key=key)
+            self._watch(sample, ctx)
             # 会话快照可能已包含前一段正文。换基准后只估算新到达的部分。
             projected = self._tool_context(ctx, sample)
             current = usage.get("total") or context
@@ -192,11 +246,11 @@ class Insights(QObject):
             if sample.context:
                 new_bytes = max(0, sample.byte_count - sample.snapshot_bytes)
                 context = sample.context + (new_bytes + 3) // 4
-            # 计速只用本次请求的新正文，前面请求的文字已计入 Fox 累计值。
+            # 计速只用本次请求的新正文，前面请求的文字已计入 运行时 累计值。
             output = (max(0, sample.byte_count - sample.tool_bytes) + 3) // 4
             seconds = ctx.get("live_gen_s") or 0
+            metrics = (sample.record or {}).get("context", {})
             if sample.tools:
-                metrics = (sample.record or {}).get("context", {})
                 timed_rate = self._timed_rate(card, sample, metrics)
                 if sample.tool_seconds is None and output:
                     sample.tool_seconds = seconds
@@ -212,9 +266,8 @@ class Insights(QObject):
         duration = seconds or (0 if live else ctx.get("elapsed"))
         speed = output / duration if output and duration and duration >= 0.1 else None
         output_label = ("≈" if estimate else "") + f"{output:,}" if output else "—"
-        ttft = usage.get("ttft_ms")
+        ttft = usage.get("ttft_ms") or metrics.get("ttft_ms")
         if sample and sample.tools:
-            ttft = ttft or metrics.get("ttft_ms")
             approximate = bool(metrics.get("output_is_estimate"))
             if not speed and timed_rate:
                 speed, estimate = timed_rate, approximate
@@ -248,7 +301,8 @@ class Insights(QObject):
                 # 落定优先，迟到的流式读数由 revision 丢弃。
                 tip.streaming = False
                 self._load(tip, ctx)
-            elif tip.streaming and not tip.loading and monotonic() >= tip.next_read:
+            elif (tip.streaming and not tip.loading and monotonic() >= tip.next_read
+                  and not self.samples[ctx["card"]].watching):
                 self._load(tip, ctx)
         parts = []
         # 工具和思考阶段没有正文采样，保留入口，不显示虚假的零速率。
@@ -271,18 +325,22 @@ class Insights(QObject):
     def tooltip(self, ctx):
         tip = Details(ctx, self.sample(ctx))
         self.tips.add(tip)
-        self._load(tip, ctx)
+        sample = self.samples.get(ctx["card"])
+        if tip.streaming and sample and sample.watching and sample.record:
+            tip.show_record((tip.revision, sample.record))
+        else:
+            self._load(tip, ctx)
         return tip
 
     def _load(self, tip, ctx):
-        # 复用已有的流式节拍，只在提示可见时读取 Fox，无常驻轮询。
+        # 复用已有的流式节拍，只在提示可见时读取运行时，无常驻轮询。
         tip.next_read = monotonic() + 0.8
         tip.loading = True
         tip.revision += 1
         revision = tip.revision
         sid, tid = ctx.get("session_id"), ctx.get("turn_id")
         if not sid or not tid:
-            tip.render((revision, None))
+            tip.show_record((revision, None))
             return
 
         def load():
@@ -292,7 +350,7 @@ class Insights(QObject):
             except RuntimeError:
                 pass  # 已切换会话或关闭卡片
 
-        Thread(target=load, daemon=True, name="fox-insights").start()
+        Thread(target=load, daemon=True, name="runtime-insights").start()
 
     def close(self):
         self.blockSignals(True)
@@ -310,12 +368,12 @@ def register_ui(registry):
     insights = Insights(pool_for(surface="ui"))
     slots = registry["ui.slots"]
     slots(
-        "register", slot="footer:stat", entry_id="fox-model", provider=model_info,
+        "register", slot="footer:stat", entry_id="runtime-model", provider=model_info,
         priority=17, metadata={"paint": paint_model, "extra_width": 11, "immediate": True, "elide": True, "on_click": lambda ctx: ctx["select_model"]()},
     )
-    slots("register", slot="footer:stat", entry_id="fox-elapsed", provider=elapsed_info, priority=16, metadata={"immediate": True})
+    slots("register", slot="footer:stat", entry_id="runtime-elapsed", provider=elapsed_info, priority=16, metadata={"immediate": True})
     slots(
-        "register", slot="footer:stat", entry_id="fox-insights", provider=insights.footer,
+        "register", slot="footer:stat", entry_id="runtime-insights", provider=insights.footer,
         metadata={"immediate": True, "paint": paint_metrics, "extra_width": 8, "tooltip_factory": insights.tooltip}, priority=15,
     )
     insights.pool.on_dispose(insights.close)

@@ -765,7 +765,7 @@ class MyCustomWindow(QWidget):
 - `metadata.on_click(ctx)` 处理点击，模型条目可调用 `ctx["select_model"]()`。自定义悬停预览用 `metadata.tooltip_factory(ctx)` 返回 QWidget，宿主管理显示和收起。
 - `metadata.paint(painter, label, decoration, dark)` 可绘制图形，`decoration` 来自 provider 返回值。`extra_width` 预留图标空间，`elide` 允许长文本中间省略。`immediate=True` 表示落定后无需延迟补刷。
 
-[Fox 轮次统计](../../plugins/fox-insights/README.md) 提供使用示例与统计口径。
+[运行时轮次统计](../../plugins/runtime-insights/README.md) 提供使用示例与统计口径。
 
 ### `position`（input_button）
 

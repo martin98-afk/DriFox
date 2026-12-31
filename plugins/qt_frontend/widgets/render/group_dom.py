@@ -371,6 +371,9 @@ window._applyMessageGroups = function(groups, streaming, layoutKey, interrupted)
         const hasProse = nodes[g[1]]?.dataset.blockKind === 'text';
         b.toggleAttribute('data-prose-after', hasProse);
         const proseFollows = streaming && !opened && hasProse;
+        // 正文接替展开的执行过程时不播折叠动画。让本次测高也走分组确认通道，
+        // 同步更新卡片和列表，后续普通文本增量仍走流式测高。
+        if (proseFollows && last === 'true') _groupHeightSync = true;
         // 停止时可能已有同向的手动开合。先清掉过渡高度，保证首帧上报的是终态，
         // 避免 _setGroupVisibility 的同向复用把旧的中间高度带入新布局。
         if (interrupted && foldFrames.has(panel)) cancelFold(panel);

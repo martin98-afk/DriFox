@@ -107,6 +107,8 @@ class ExternalCalls:
                 extra["_provider_context"] = self._strategy_context(tool_call_id, tool_name, arguments)
                 extra["_provider_entry"] = entry
         # 删除类命令执行前一律备份（独立于沙箱/删除保护开关，见方法 docstring）
+        if callable(check := getattr(self, "_check_tool_interjection", None)):
+            check()
         self._backup_delete_targets(arguments)
 
         is_team = conversation_hooks.member(
@@ -139,7 +141,7 @@ class ExternalCalls:
                     "session_id": str(getattr(self, "session_id", "") or ""),
                 },
             )
-            if callable(check := getattr(self, "_check_tool_interjection", None)):
+            if callable(check):
                 check()
             result = call(arguments)
             if strategy:

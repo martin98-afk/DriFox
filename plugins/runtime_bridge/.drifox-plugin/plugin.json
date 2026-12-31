@@ -38,6 +38,7 @@
     "service.permission_service:rules",
     "service.permission_service:session_interaction_api",
     "service.runtime_service:agent_runtime_api",
+    "service.runtime_service:begin_observation",
     "service.runtime_service:agent_runtime_registry_api",
     "service.session_service:message_content_api",
     "service.session_service:session_io",
@@ -65,6 +66,7 @@
     "contract_only": true,
     "turn_bound": true,
     "implements": {
+      "runtime.metrics_archive": "metrics_archive",
       "runtime.run_scoped": "run_scoped",
       "runtime.create_executor": "create_executor",
       "runtime.executor_kinds": "executor_kinds",

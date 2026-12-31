@@ -10,6 +10,10 @@ def register_system(services):
     publish(services)
     from ..bindings import operation
 
+    if services.surface == "ui":
+        from .observations import register
+
+        register(services)
     if services.surface == "runtime":
         services.provide("run_scoped", operation("runtime.run_scoped"))
         from .api import register

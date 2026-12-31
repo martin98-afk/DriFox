@@ -10,13 +10,15 @@ class InterjectionGate:
         self._lock = threading.RLock()
         self._closed = False
         self._interrupt = None
+        self._recover = None
 
-    def submit(self, expected, enqueue):
+    def submit(self, expected, enqueue, recover):
         with self._lock:
             if self._closed or not expected or self.request_id != expected:
                 return False
             if not enqueue():
                 return False
+            self._recover = recover
             if self._interrupt is not None:
                 self._interrupt()
             return True
@@ -41,3 +43,7 @@ class InterjectionGate:
         with self._lock:
             self._closed = True
             self._interrupt = None
+            recover, self._recover = self._recover, None
+        # 包括预处理失败、Runtime 尚未创建、最后一次 pending() 与 close() 之间的投递。
+        if recover is not None:
+            recover()

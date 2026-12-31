@@ -62,10 +62,11 @@ def network_cause(error: BaseException) -> BaseException:
 
 class RequestControl:
     def __init__(self, cancelled: Callable[[], bool], timeout: float = REQUEST_TIMEOUT, attempts: int = MAX_SENDS):
-        self.interrupted = threading.Event()
+        parent = current_request()
+        # 嵌套上下文摘要共享转向信号，新的主推理请求获得全新信号。
+        self.interrupted = parent.interrupted if parent else threading.Event()
         self.cancelled = lambda: self.interrupted.is_set() or cancelled()
         self.deadline = time.monotonic() + timeout
-        parent = current_request()
         if parent:
             self.deadline = min(self.deadline, parent.deadline)
         self.limit = min(MAX_SENDS, attempts)

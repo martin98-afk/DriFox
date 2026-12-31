@@ -3373,7 +3373,7 @@ class ModelExchange(session_events_api.TurnSignals):
 
         def install(checkpoint):
             nonlocal summary_started, previous
-            if not self._is_cancelled:
+            if not control.cancelled():
                 from ..dependencies import activity_api
                 checkpoint_activity = activity_api.checkpoint_activity
 
@@ -3413,7 +3413,7 @@ class ModelExchange(session_events_api.TurnSignals):
                 self._publish_context_activity(clean_activity({"kind": "running", "model": name}))
 
             def cancelled():
-                return self._is_cancelled or self._lifetime_expired()
+                return control.cancelled()
 
             def summarize(request):
                 transport = self._get_chat_transport(self._resolve_transport_id(self.llm_config))
@@ -3481,9 +3481,11 @@ class ModelExchange(session_events_api.TurnSignals):
                 self._api_messages_built = True
             api_messages = self._materialize_for_send(fresh)
         model = str(self.llm_config.get("模型名称", "gpt-4o") or "gpt-4o")
-        check_request_budget(
+        estimated_input = check_request_budget(
             api_messages if api_messages is not None else messages, self.tools, self.llm_config, strict=project_request
         )
+        if prepared := getattr(self, "request_prepared", None):
+            prepared(estimated_input, resolve_context_budget(self.llm_config))
         # 认证头（bce / 服务商伪装头）：由 worker 统一算出后交给 transport/原生通道
         auth_headers = self._build_auth_headers()
 

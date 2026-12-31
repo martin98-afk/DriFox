@@ -42,6 +42,8 @@ class NestedCalls:
         return self.worker._is_cancelled or self.worker._tool_execution_cancelled
 
     def _check(self, deadline):
+        if callable(check := getattr(self.worker, "_check_tool_interjection", None)):
+            check()
         if self.cancelled():
             raise InterruptedError("子调用已取消")
         if time.monotonic() >= deadline:

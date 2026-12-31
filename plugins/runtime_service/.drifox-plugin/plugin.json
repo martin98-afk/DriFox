@@ -21,6 +21,7 @@
   "system_services": {
     "turn_bound": true,
     "uses": [
+      "runtime.metrics_archive",
       "runtime.run_scoped",
       "runtime.connection",
       "runtime.loop_policy",
@@ -91,6 +92,46 @@
         "flags": [
           "entry_only"
         ]
+      },
+      "runtime.turn.metrics": {
+        "level": "high",
+        "summary": "按会话和消息轮次读取脱敏统计",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "runtime.turn.describe": {
+        "level": "high",
+        "summary": "查看轮次所属运行时和状态",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "runtime.turn.subscribe": {
+        "level": "high",
+        "summary": "订阅指定轮次的统计变化",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "runtime.session.metrics": {
+        "level": "high",
+        "summary": "汇总指定会话的运行统计",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
       }
     },
     "registrations": {
@@ -107,7 +148,19 @@
         "registry": "subagent_executor_registry.SubAgentExecutorRegistry"
       }
     },
-    "registration_port": "runtime.implementation.register"
+    "registration_port": "runtime.implementation.register",
+    "process_pool": {
+      "exports": {
+        "worker": {
+          "ui": [
+            "runtime.turn.metrics",
+            "runtime.turn.describe",
+            "runtime.turn.subscribe",
+            "runtime.session.metrics"
+          ]
+        }
+      }
+    }
   },
   "reload_paths": {
     "bindings.py": [

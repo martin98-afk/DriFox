@@ -147,6 +147,7 @@ def _msg_feature(msg: Any):
             msg.get("_hook_event", ""),
             msg.get("_hook_injected", False),
             msg.get("_interject_pending", False),
+            msg.get("_interrupted_by_user", False),
             (
                 (mail.get("pending"), mail.get("starts_reply"), mail.get("answered"))
                 if isinstance(mail := msg.get("_subagent_mail"), dict)
@@ -1024,6 +1025,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         normalized["_hook_injected"] = True
     if message.get("_interject_pending") is True:
         normalized["_interject_pending"] = True
+    if role == "assistant" and message.get("_interrupted_by_user") is True and not message.get("tool_calls"):
+        normalized["_interrupted_by_user"] = True
 
     if stamp := message.get("timestamp"):
         normalized["timestamp"] = str(stamp)

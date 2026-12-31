@@ -11,7 +11,8 @@ from ..contracts.agent_runtime import SessionRuntimeProvider
 from ..dependencies import base_settings, extensions_components
 
 
-DEFAULT_RUNTIME = "fox-runtime"
+def _default_runtime():
+    return base_settings().llm_agent_runtime.defaultValue
 
 
 class AgentRuntimeRegistry:
@@ -61,7 +62,7 @@ def _available() -> dict[str, SessionRuntimeProvider]:
 def normalize_id(value, *, global_choice=False) -> str:
     choice = value if isinstance(value, str) else ""
     if choice == "builtin" or (global_choice and not choice):
-        return DEFAULT_RUNTIME
+        return _default_runtime()
     return choice
 
 
@@ -82,7 +83,7 @@ def selection(global_id, metadata=None) -> dict:
     """供设置、会话和其他前端共用。保留缺席插件的选择，但不允许新选它。"""
     labels = {row["value"]: row["label"] for row in runtime_options()}
     global_id = normalize_id(global_id, global_choice=True)
-    fallback = labels.get(DEFAULT_RUNTIME)
+    fallback = labels.get(_default_runtime())
     missing = f"运行时不可用 · 暂用{fallback}" if fallback else "运行时不可用"
     value = global_id
     if metadata is not None:
@@ -134,7 +135,9 @@ def resolve_runtime(session, *, override: str = "") -> SessionRuntimeProvider:
     drivers = _available()
     if selected in drivers:
         return drivers[selected]
-    if DEFAULT_RUNTIME in drivers:
-        logger.warning(f"[AgentRuntime] {selected!r} 未加载，本轮使用 {DEFAULT_RUNTIME}")
-        return drivers[DEFAULT_RUNTIME]
-    raise RuntimeError(f"运行时 {selected} 未加载，请启用 Fox Runtime 或选择可用的运行时插件")
+    default = _default_runtime()
+    if default in drivers:
+        logger.warning(f"[AgentRuntime] {selected!r} 未加载，本轮使用 {default}")
+        return drivers[default]
+    label = selected.replace("-", " ").title()
+    raise RuntimeError(f"运行时 {label} ({selected}) 未加载，请选择可用的运行时插件")

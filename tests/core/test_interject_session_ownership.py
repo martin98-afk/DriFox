@@ -21,7 +21,10 @@ def _make_widget(target_sid="session-A"):
     w.session_manager = Mock()
     w.session_manager.get_current_session.return_value = session
     messages = queue.Queue()
-    w.backend = NS(queue_hook=lambda message: _put_hook_message(messages, message))
+    w.backend = NS(
+        session_snapshot=lambda sid: {"running": True, "request_id": "run"},
+        queue_hook=lambda message: _put_hook_message(messages, message),
+    )
     w.messages = messages
     w._get_session_model_config = lambda sid: {}
     w._commit_message_change = lambda: None
@@ -33,6 +36,7 @@ def _make_worker(session_id, hook_queue):
     Worker.__init__(worker)
     worker.tool_resources = NS(_backend=NS(_hook_message_queue=hook_queue))
     worker.session_id = session_id
+    worker._delivery_request_id = "run"
     worker._live_messages = []
     worker._append_to_api_cache = Mock()
     worker._trigger_interject_user_hooks = lambda m: [m]
@@ -42,11 +46,15 @@ def _make_worker(session_id, hook_queue):
 
 def test_interject_only_consumed_by_its_own_session_worker():
     widget = _make_widget("session-A")
-    OpenAIChatToolWindow._interject_entry(
+    assert OpenAIChatToolWindow._interject_entry(
         widget, {"text": "只给 A 的插话"}, show_user_card=False,
     )
     q = widget.messages
 
+    stale = _make_worker("session-A", q)
+    stale._delivery_request_id = "ended"
+    stale._inject_pending_hook_messages([], include_team_mail=False)
+    assert not stale._live_messages and q.qsize() == 1
     other = _make_worker("session-B", q)
     other_session = []
     other._inject_pending_hook_messages(other_session, include_team_mail=False)

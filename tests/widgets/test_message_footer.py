@@ -9,8 +9,8 @@ from plugins.qt_frontend.widgets.message_card import MessageCard
 
 
 @pytest.fixture
-def registry(fox_footer):
-    return fox_footer
+def registry(runtime_footer):
+    return runtime_footer
 
 
 def _card(qtbot, model="GPT-5"):
@@ -28,7 +28,7 @@ def test_footer_order_and_plugin_callbacks(qtbot, registry, monkeypatch):
     group = card._assistant_action_btns
     copy, branch, plugin = [group.layout().itemAt(i).widget() for i in range(3)]
     assert [b.toolTip() for b in (copy, branch, plugin)] == ["复制", "从此条分支新对话", "收藏"]
-    assert group.geometry().right() < card._footer_divider.x() < card._footer_stat_labels["fox-model"].x()
+    assert group.geometry().right() < card._footer_divider.x() < card._footer_stat_labels["runtime-model"].x()
     monkeypatch.setattr(card, "_copy_footer_text", lambda button: calls.append(button))
     copy.click()
     with qtbot.waitSignal(card.branchRequested):
@@ -36,7 +36,7 @@ def test_footer_order_and_plugin_callbacks(qtbot, registry, monkeypatch):
     plugin.click()
     assert calls == [copy, "assistant"]
     with qtbot.waitSignal(card.modelLabelClicked):
-        qtbot.mouseClick(card._footer_stat_labels["fox-model"], Qt.LeftButton)
+        qtbot.mouseClick(card._footer_stat_labels["runtime-model"], Qt.LeftButton)
 
 
 def test_copy_empty_reply_preserves_clipboard_and_reports_reason(qtbot, registry, monkeypatch):
@@ -72,7 +72,7 @@ def test_stream_handoff_keeps_metadata_in_place(qtbot, registry, monkeypatch):
     card.start_streaming_anim()
     qtbot.waitUntil(lambda: actions.isVisible() and actions._animation is not None)
     assert actions.streaming and copy.isHidden()
-    initial = card._footer_stat_labels["fox-model"].x(), card._footer_bar.height()
+    initial = card._footer_stat_labels["runtime-model"].x(), card._footer_bar.height()
     card.hide()
     assert actions._animation.state() == QAbstractAnimation.Stopped
     card.show()
@@ -82,8 +82,8 @@ def test_stream_handoff_keeps_metadata_in_place(qtbot, registry, monkeypatch):
     actions._animation.setCurrentTime(90)
     assert 0 < actions.action_opacity < 1
     qtbot.waitUntil(lambda: actions.action_opacity == 1)
-    assert copy.isVisible() and card._footer_stat_labels["fox-elapsed"].toolTip() == "回复耗时 8.42 秒"
-    assert (card._footer_stat_labels["fox-model"].x(), card._footer_bar.height()) == initial
+    assert copy.isVisible() and card._footer_stat_labels["runtime-elapsed"].toolTip() == "回复耗时 8.42 秒"
+    assert (card._footer_stat_labels["runtime-model"].x(), card._footer_bar.height()) == initial
 
 
 def test_resume_during_fade_and_stop_without_motion(qtbot, registry, monkeypatch):
@@ -117,20 +117,20 @@ def test_empty_and_narrow_footer(qtbot, registry):
     card.resize(330, 200)
     card.set_model_name("DeepSeek-V3.2-Speciale-Long-Context")
     card.set_meta_info(elapsed=73)
-    qtbot.waitUntil(lambda: "…" in card._footer_stat_labels["fox-model"].text())
-    elapsed = card._footer_stat_labels["fox-elapsed"]
+    qtbot.waitUntil(lambda: "…" in card._footer_stat_labels["runtime-model"].text())
+    elapsed = card._footer_stat_labels["runtime-elapsed"]
     assert elapsed.text() == "1m 13s"
     assert elapsed.width() >= elapsed.sizeHint().width()
     assert label.toolTip() == "会话平均"
     assert label.geometry().right() < card._footer_bar.width()
     assert card._assistant_action_btns.isVisible()
-    assert card._footer_stat_labels["fox-model"].toolTip().startswith("DeepSeek-V3.2-Speciale-Long-Context")
+    assert card._footer_stat_labels["runtime-model"].toolTip().startswith("DeepSeek-V3.2-Speciale-Long-Context")
 
 
 def test_footer_compact_model_preserves_selection_and_full_name(qtbot, registry):
     full_id = "deepseek/deepseek-v4.1-flash"
     card = _card(qtbot, full_id)
-    model = card._footer_stat_labels["fox-model"]
+    model = card._footer_stat_labels["runtime-model"]
     assert model.text() == "deepseek…flash"
     assert model.toolTip().startswith(full_id)
     assert not model.font().bold()
@@ -156,7 +156,7 @@ def test_footer_large_text_keeps_small_icons_and_full_hit_area(qtbot, registry, 
         button = card._assistant_action_btns.layout().itemAt(i).widget()
         assert button.iconSize().width() == 15
         assert button.width() == button.height() == 35
-    assert card._footer_stat_labels["fox-model"].font().pixelSize() == 15
+    assert card._footer_stat_labels["runtime-model"].font().pixelSize() == 15
 
 
 def test_wave_is_seamless_and_keeps_screen_reader_status(qtbot, registry, monkeypatch):
@@ -373,15 +373,15 @@ def test_streaming_wave_limits_repaints_without_slowing_down(qtbot, registry, mo
     assert actions._phase == pytest.approx(0.0)
 
 
-def test_fox_turn_preview_uses_hover_only_and_dismisses(qtbot, registry, qapp, monkeypatch):
+def test_runtime_turn_preview_uses_hover_only_and_dismisses(qtbot, registry, qapp, monkeypatch):
     from importlib import import_module
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    insights = import_module("plugins.fox-insights.ui")
+    insights = import_module("plugins.runtime-insights.ui")
     read = Mock(return_value=None)
-    plugin = insights.Insights({"service.fox-runtime:turn": read})
-    registry.register_footer_stat("fox-insights", "stats", plugin.footer, metadata={"tooltip_factory": plugin.tooltip})
+    plugin = insights.Insights({"runtime.turn.metrics": read})
+    registry.register_footer_stat("runtime-insights", "stats", plugin.footer, metadata={"tooltip_factory": plugin.tooltip})
     card = _card(qtbot)
     host = SimpleNamespace(_displayed_session_id="session")
     monkeypatch.setattr(card, "_resolve_footer_host", lambda: host)
@@ -460,10 +460,10 @@ def test_footer_same_id_replacement_retires_preview(qtbot, registry, qapp, batch
     assert label._tip is not None and label._tip.text() == "next"
 
 
-def test_fox_stream_estimates_do_not_replace_reported_usage(qtbot):
+def test_runtime_stream_estimates_do_not_replace_reported_usage(qtbot):
     from importlib import import_module
 
-    plugin = import_module("plugins.fox-insights.ui").Insights({})
+    plugin = import_module("plugins.runtime-insights.ui").Insights({})
     card = _card(qtbot)
     ctx = dict(card=card, role="assistant", streaming=True, live_text="abcd", live_text_delta="abcd", live_gen_s=1)
     assert plugin.footer(ctx)["text"] == "≈1.0 t/s  ≈1 tok"
@@ -485,8 +485,8 @@ def test_no_builtin_footer_values_when_no_plugin(qtbot, monkeypatch):
 def test_live_footer_unmount_and_replacement(qtbot, registry):
     card = _card(qtbot)
     card.set_meta_info(elapsed=72, token_usage={"input": 23552, "output": 940, "limit": 131072})
-    assert card._footer_stat_labels["fox-insights"].text().endswith("940 tok")
-    registry.unload_plugin("fox-insights")
+    assert card._footer_stat_labels["runtime-insights"].text().endswith("940 tok")
+    registry.unload_plugin("runtime-insights")
     qtbot.waitUntil(lambda: not card._footer_stat_labels)
     assert card._footer_divider.isHidden()
     registry.register_footer_stat("another", "new", lambda ctx: {"text": str(ctx["elapsed"])})
@@ -494,7 +494,7 @@ def test_live_footer_unmount_and_replacement(qtbot, registry):
     assert card._footer_stat_labels["new"].text() == "72"
 
 
-def test_fox_narrow_layout_dark_preview_and_stream_curve(qtbot, registry, monkeypatch):
+def test_runtime_narrow_layout_dark_preview_and_stream_curve(qtbot, registry, monkeypatch):
     from plugins.qt_frontend.utils.theme_manager import theme_manager
 
     monkeypatch.setattr(theme_manager, "is_light_theme", lambda: False)
@@ -506,10 +506,10 @@ def test_fox_narrow_layout_dark_preview_and_stream_curve(qtbot, registry, monkey
         card.update_content(text * 40)
         card._refresh_footer_stats(streaming=True)
     card.set_meta_info(elapsed=4, token_usage={"input": 23552, "output": 160, "generation_ms": 2000, "limit": 131072})
-    label = card._footer_stat_labels["fox-insights"]
+    label = card._footer_stat_labels["runtime-insights"]
     qtbot.waitUntil(label.isVisible)
     assert label.geometry().right() < card._footer_bar.width()
-    assert "…" in card._footer_stat_labels["fox-model"].text()
+    assert "…" in card._footer_stat_labels["runtime-model"].text()
     qtbot.keyClick(label, Qt.Key_Space)
     tip = label._tip
     assert label.width() <= 115
@@ -529,12 +529,12 @@ def test_stream_footer_after_registry_hot_patch(qtbot, registry):
     card.append_reasoning("检查文件", defer_render=True)
     assert card._assistant_action_btns.streaming
     assert card._footer_divider.isVisible()
-    assert card._footer_stat_labels["fox-model"].text() == "GPT-5"
-    assert card._footer_stat_labels["fox-elapsed"].isVisible()
-    assert card._footer_stat_labels["fox-insights"].text() == "— t/s"
+    assert card._footer_stat_labels["runtime-model"].text() == "GPT-5"
+    assert card._footer_stat_labels["runtime-elapsed"].isVisible()
+    assert card._footer_stat_labels["runtime-insights"].text() == "— t/s"
     card.set_meta_info(token_usage={"total": 1234, "live_limit": 4096})
-    assert card._footer_stat_labels["fox-insights"].text() == "— t/s"
-    registry.unload_plugin("fox-insights")
+    assert card._footer_stat_labels["runtime-insights"].text() == "— t/s"
+    registry.unload_plugin("runtime-insights")
     qtbot.waitUntil(lambda: not card._footer_stat_labels)
     assert card._footer_divider.isHidden()
 
@@ -551,12 +551,12 @@ def test_stream_footer_recovers_unbound_card_on_tick(qtbot, registry, monkeypatc
     card._update_elapsed_display()
     assert card._elapsed_start_time == started
     assert card._footer_divider.isVisible()
-    assert card._footer_stat_labels["fox-insights"].isVisible()
-    registry.unload_plugin("fox-insights")
+    assert card._footer_stat_labels["runtime-insights"].isVisible()
+    registry.unload_plugin("runtime-insights")
     qtbot.waitUntil(lambda: not card._footer_stat_labels)
 
 
-def test_fox_percentage_uses_last_request_and_output_counts_entire_turn(qtbot):
+def test_runtime_percentage_uses_last_request_and_output_counts_entire_turn(qtbot):
     from importlib import import_module
 
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
@@ -566,7 +566,7 @@ def test_fox_percentage_uses_last_request_and_output_counts_entire_turn(qtbot):
         {"role": "tool", "content": "结果"},
         {"role": "assistant", "token_usage": {"input": 4000, "limit": 20000, "output": 70}},
     ])
-    plugin = import_module("plugins.fox-insights.ui").Insights({})
+    plugin = import_module("plugins.runtime-insights.ui").Insights({})
     ctx = dict(card=_card(qtbot), role="assistant", streaming=False, elapsed=4, token_usage=usage)
     assert plugin.footer(ctx)["text"] == "25.0 t/s  100 tok"
     assert plugin.sample(ctx)["output"] == "100"
@@ -591,7 +591,7 @@ def test_fox_percentage_uses_last_request_and_output_counts_entire_turn(qtbot):
 def test_live_context_tracks_only_output_since_latest_snapshot(qtbot):
     from importlib import import_module
 
-    plugin = import_module("plugins.fox-insights.ui").Insights({})
+    plugin = import_module("plugins.runtime-insights.ui").Insights({})
     ctx = dict(
         card=_card(qtbot), role="assistant", streaming=True, live_text="a" * 40,
         live_gen_s=1, token_usage={"total": 1234, "live_limit": 4096},
@@ -610,11 +610,11 @@ def test_live_context_tracks_only_output_since_latest_snapshot(qtbot):
     assert plugin.footer(ctx)["text"] == "15 tok"
 
 
-def test_hover_refreshes_fox_while_streaming_and_stops_on_leave(qtbot, monkeypatch):
+def test_hover_refreshes_runtime_while_streaming_and_stops_on_leave(qtbot, monkeypatch):
     from importlib import import_module
     from threading import Event
 
-    insights = import_module("plugins.fox-insights.ui")
+    insights = import_module("plugins.runtime-insights.ui")
     clock = [0.0]
     monkeypatch.setattr(insights, "monotonic", lambda: clock[0])
     calls = []
@@ -632,7 +632,7 @@ def test_hover_refreshes_fox_while_streaming_and_stops_on_leave(qtbot, monkeypat
             "permissions": {"requested": number - 1},
         }
 
-    plugin = insights.Insights({"service.fox-runtime:turn": read})
+    plugin = insights.Insights({"runtime.turn.metrics": read})
     ctx = dict(card=_card(qtbot), role="assistant", streaming=True, session_id="a", turn_id="one")
     plugin.footer(ctx)
     assert not calls
@@ -673,7 +673,7 @@ def test_hover_refreshes_fox_while_streaming_and_stops_on_leave(qtbot, monkeypat
         plugin.close()
 
 
-def test_sparse_text_between_tools_keeps_fox_rate_until_new_text_is_timed(qtbot):
+def test_sparse_text_between_tools_keeps_runtime_rate_until_new_text_is_timed(qtbot):
     from importlib import import_module
 
     metrics = dict(
@@ -685,7 +685,7 @@ def test_sparse_text_between_tools_keeps_fox_rate_until_new_text_is_timed(qtbot)
     def read(sid, tid):
         return {"status": "running", "context": metrics.copy()}
 
-    plugin = import_module("plugins.fox-insights.ui").Insights({"service.fox-runtime:turn": read})
+    plugin = import_module("plugins.runtime-insights.ui").Insights({"runtime.turn.metrics": read})
     card = _card(qtbot)
     ctx = dict(
         card=card, role="assistant", streaming=True, session_id="session", turn_id="turn",
@@ -725,7 +725,7 @@ def test_tool_loop_updates_without_hover_or_body_and_stops_reading(qtbot, regist
     from importlib import import_module
     from types import SimpleNamespace
 
-    insights = import_module("plugins.fox-insights.ui")
+    insights = import_module("plugins.runtime-insights.ui")
     clock = [0.0]
     monkeypatch.setattr(insights, "monotonic", lambda: clock[0])
     calls = []
@@ -749,8 +749,8 @@ def test_tool_loop_updates_without_hover_or_body_and_stops_reading(qtbot, regist
             "evidence": {"results": 2},
         }
 
-    plugin = insights.Insights({"service.fox-runtime:turn": read})
-    registry.unload_plugin("fox-insights")
+    plugin = insights.Insights({"runtime.turn.metrics": read})
+    registry.unload_plugin("runtime-insights")
     registry.register_footer_stat("test", "loop", plugin.footer)
     card = _card(qtbot)
     host = SimpleNamespace(_displayed_session_id="session")
@@ -785,3 +785,35 @@ def test_tool_loop_updates_without_hover_or_body_and_stops_reading(qtbot, regist
     assert stats["context"] == 6781 and stats["output"] == "≈21"
     card.set_meta_info(elapsed=8, token_usage={"input": 2000, "limit": 10000, "output": 72})
     assert label.text() == "9.0 t/s  72 tok"
+
+
+def test_runtime_subscription_updates_visible_card_and_ignores_stale_snapshot(qtbot):
+    from importlib import import_module
+
+    insights = import_module("plugins.runtime-insights.ui")
+    listeners = []
+    def subscribe(sid, tid, callback):
+        assert (sid, tid) == ("session", "card")
+        listeners.append(callback)
+        return lambda: listeners.remove(callback)
+
+    plugin = insights.Insights({"runtime.turn.subscribe": subscribe, "runtime.turn.metrics": lambda *_: None})
+    card = _card(qtbot)
+    ctx = dict(card=card, role="assistant", streaming=True, session_id="session", turn_id="card", completed_tools=1)
+    ctx["refresh_stats"] = lambda: plugin.footer(ctx)
+    plugin.footer(ctx)
+    qtbot.waitUntil(lambda: len(listeners) == 1)
+    tip = plugin.tooltip(ctx)
+    qtbot.addWidget(tip)
+    tip.show()
+    row = dict(runtime_label="Another Engine", revision=3, status="running",
+               context=dict(sends=2, results_at_send=1, output_tokens=20, last_request_tokens=512,
+                            generation_ms=500, timed_tokens=20, ttft_ms=80),
+               permissions=dict(requested=1), evidence=dict(results=1, failed=0))
+    listeners[0](row)
+    listeners[0](dict(row, revision=2, runtime_label="Late"))
+    qtbot.waitUntil(lambda: tip.stats["speed"] == "40.0")
+    assert tip.record["runtime_label"] == "Another Engine" and tip.ttft == 80
+    assert tip.stats["output"] == "20" and tip.stats["context"] == 512
+    assert len(listeners) == 1
+    plugin.close()

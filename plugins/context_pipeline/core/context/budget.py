@@ -63,7 +63,7 @@ class ContextBudgetError(RuntimeError):
 
 def check_request_budget(
     messages: List[Dict], tools: Optional[List[Dict]], config: Dict, *, strict: bool = False
-) -> None:
+) -> int | None:
     """投影策略在序列化后复核实际发送内容，内置策略仍只记录诊断。"""
     try:
         model = str(config.get("模型名称") or config.get("model") or "gpt-4")
@@ -77,6 +77,7 @@ def check_request_budget(
                     f"[上下文超限] 最终输入约 {used} Token，可用 {budget}。请减少附件、工具或输出预留。"
                 )
             logger.warning(f"[Context] 本次请求估算输入 {used} tokens，超过预留输出后的预算 {budget}（{model}）")
+        return used
     except ContextBudgetError:
         raise
     except Exception as exc:

@@ -132,13 +132,14 @@ def edit(backend, sid, operation, **values):
 
 def queue_interjection(backend, sid, message):
     """插话和本轮预写共用同一个 turn_id，撤回只处理本会话的待消费项。"""
-    from ..core.conversation.backend import _put_hook_message
-
+    from ..core.conversation.backend import _put_hook_message, _take_stopped_inputs
     from ..core.conversation.interjection import InterjectionGate
 
     expected = message.get("_delivery_request_id")
     turn = message.get("_turn_id")
-    if not sid or not expected or not turn or not message.get("_interject_text"):
+    if not sid or not expected or not turn:
+        return False
+    if not message.get("_interject_text") and not message.get("_interject_image_paths"):
         return False
     state = backend.session_snapshot(sid)
     pending = state.get("pending") or {}
@@ -163,7 +164,7 @@ def queue_interjection(backend, sid, message):
             **{
                 k: v
                 for k, v in message.items()
-                if k in ("_input_attachments", "_session_refs", "_session_snapshots", "params")
+                if k in ("_raw_input_text", "_input_attachments", "_session_refs", "_session_snapshots", "params")
             },
         )
         if _put_hook_message(backend._hook_message_queue, dict(message, _delivery_session_id=sid)):
@@ -171,10 +172,13 @@ def queue_interjection(backend, sid, message):
         remove_pending(session, turn)
         return False
 
-    if isinstance(gate, InterjectionGate):
-        if not gate.submit(expected, enqueue):
-            return False
-    elif not runner or not enqueue():
+    def recover():
+        # 工作线程只交还队列中尚未领取的消息，会话预写由领取草稿的线程撤销。
+        recovered = _take_stopped_inputs(backend._hook_message_queue, sid, expected)
+        if recovered:
+            backend.stash_recovered_interjects(recovered)
+
+    if not isinstance(gate, InterjectionGate) or not gate.submit(expected, enqueue, recover):
         return False
     persist_pending(backend, session)
     if pending and (cid := pending.get("call_id")):
@@ -199,11 +203,11 @@ def remove_pending(session, turn):
 
 
 def interject(backend, sid, request_id, text, turn_id, *, withdraw=False):
-    state = backend.session_snapshot(sid)
-    if not request_id or not state.get("running") or state.get("request_id") != request_id:
-        return False
     if withdraw:
-        return bool(backend.withdraw_interject(text, turn_id=turn_id, session_id=sid))
+        state = backend.session_snapshot(sid)
+        if not request_id or not state.get("running") or state.get("request_id") != request_id:
+            return False
+        return bool(backend.withdraw_interject(text, turn_id=turn_id, session_id=sid, request_id=request_id))
     return queue_interjection(
         backend,
         sid,

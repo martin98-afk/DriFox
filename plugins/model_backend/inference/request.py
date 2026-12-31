@@ -67,7 +67,8 @@ def request_history(messages: list[dict]) -> list[dict]:
     return [
         m
         for m in messages
-        if not m.get("_partial") and (m.get("role") != "system" or m.get("_hook_event") or m.get("_compaction_summary"))
+        if not m.get("_partial") and not m.get("_interrupted_by_user") and not m.get("_interject_pending")
+        and (m.get("role") != "system" or m.get("_hook_event") or m.get("_compaction_summary"))
     ]
 
 

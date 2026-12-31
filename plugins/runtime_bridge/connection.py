@@ -13,6 +13,7 @@ from loguru import logger
 from .dependencies import (
     tools_results,
     agent_runtime_api,
+    begin_observation,
     broker_api,
     conversation_hooks,
     dispatch,
@@ -100,6 +101,8 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         self.tool_start_callback = tool_start_callback
         self._session = None
         self._closed = threading.Event()
+        self._observation = None
+        self.request_prepared = None
         self._lock = threading.RLock()
         self._calls = {}
         self._results = {}
@@ -190,6 +193,9 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 temporary=getattr(self, "runtime_temporary", False),
                 state=self.options.get("runtime_state", {}),
             )
+            self._observation = begin_observation(self.agent_runtime, config)
+            if self._observation:
+                self.request_prepared = self._observation.request
             services = agent_runtime_api.RuntimeServices(
                 self._emit,
                 self._invoke,
@@ -332,6 +338,8 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             while True:
                 result = complete(self, self._client, messages, tools, policy)
                 if not result.get("interjected"):
+                    if self._observation and not result.get("retry"):
+                        self._observation.reply(result)
                     return result
                 self._resume_after_interjection(messages)
 
@@ -343,16 +351,19 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         # 只保留已显示的正文，不发布未验收内容、半截工具参数或隐藏思考。
         # 该片段属于展示历史，不作为本次任务的模型答案重放。
         with self._lock:
+            fragment = None
             if self._partial:
-                self._current_session_messages.append(dict(
+                fragment = dict(
                     role="assistant", content=self._partial, _turn_id=self._session_events.turn_id,
                     _output_phase="process", _interrupted_by_user=True,
-                ))
+                )
+                self._current_session_messages.append(fragment)
             self._partial = ""
             self._preview_reasoning.clear()
             self._retry_pending = False
         # 被替换的推理没有完成一个工具轮，不占用下一轮的执行配额。
         self._loop_round_count -= 1
+        self._hook("PreAssistantMessage", {})
         pending = self._pending()
         if not pending and client._has_pending_interject():
             raise RuntimeError("未能接收插话，已暂停旧计划")
@@ -360,8 +371,10 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             client.include_interjection(messages, pending)
         else:
             # 插话抢先撤回，旧连接已关闭。清掉可见残片并按原任务重新推理。
+            with self._lock:
+                if fragment is not None and self._current_session_messages[-1] is fragment:
+                    self._current_session_messages.pop()
             self.output_phase_finished.emit("retry")
-        self._hook("PreAssistantMessage", {})
         self._emit(dict(type="thinking"))
 
     def _pending(self):
@@ -451,6 +464,8 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             self.tool_call_started.emit(call_id, name, args, self._session_events.turn_id)
         errors = []
         try:
+            if self._observation:
+                self._observation.permission()
             permitted = self._check_permission(name, args, call_id, self._session_events.turn_id, errors, nested=True)
         finally:
             self._progress.mark(call_id, "perm")
@@ -576,6 +591,9 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             if calls:
                 msg["tool_calls"] = calls
                 self._session_events.had_tools = True
+            if self._observation:
+                event = dict(event)
+                self._observation.assistant(event)
             if usage := event.get("usage"):
                 self._last_usage = usage
                 msg["token_usage"] = {
@@ -651,6 +669,8 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             with self._lock:
                 self._calls.pop(cid)
                 self._batch[cid] = row
+            if self._observation:
+                self._observation.result(ok)
             if not self._calls:
                 # 卡片按完成时间刷新，持久化、审计投影与下一轮推理按模型原始顺序配对。
                 batch = [self._batch[key] for key in self._current_tool_calls]
@@ -696,6 +716,8 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             if self._interjections:
                 self._interjections.close()
         try:
+            if self._observation:
+                self._observation.finish("cancelled" if self._is_cancelled else "failed" if error else "completed")
             if self._turn_snapshot:
                 store, before = self._turn_snapshot
                 self._turn_snapshot = None
@@ -703,7 +725,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                     store.finish(before, self.session_id)
                 except Exception:
                     logger.exception("回合快照保存失败")
-            if self._is_cancelled or (self._interjections and self._client and self._client._has_pending_interject()):
+            if self._is_cancelled:
                 from .dependencies import model_exchange_api
 
                 ModelExchange = model_exchange_api.ModelExchange

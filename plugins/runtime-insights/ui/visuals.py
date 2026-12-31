@@ -1,6 +1,8 @@
-"""Fox 页脚和悬停统计卡。图形均由当前消息的数值绘制。"""
+"""运行时页脚和悬停统计卡。图形均由当前消息的数值绘制。"""
 
-from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
+from typing import cast
+
+from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtBoundSignal, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt5.QtWidgets import QFrame
 
@@ -17,13 +19,13 @@ def _alpha(color, opacity):
     return result
 
 
-def _pen(color, width=1):
-    return QPen(QColor(color), width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+def _pen(color, width: float = 1):
+    return QPen(QColor(color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
 
 
 def _line(painter, color, *points):
     painter.setPen(_pen(color, 1.5))
-    painter.setBrush(Qt.NoBrush)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in points]))
 
 
@@ -33,11 +35,11 @@ def _text(painter, x, y, text, color, size=None, bold=False, right=False, width=
         font.setPixelSize(size)
     font.setWeight(QFont.DemiBold if bold else QFont.Normal)
     metrics = QFontMetrics(font)
-    while width and font.pixelSize() > 10 and metrics.elidedText(text, Qt.ElideRight, width) != text:
+    while width and font.pixelSize() > 10 and metrics.elidedText(text, Qt.TextElideMode.ElideRight, width) != text:
         font.setPixelSize(font.pixelSize() - 1)
         metrics = QFontMetrics(font)
     if width:
-        text = metrics.elidedText(text, Qt.ElideRight, width)
+        text = metrics.elidedText(text, Qt.TextElideMode.ElideRight, width)
     painter.save()
     painter.setFont(font)
     painter.setPen(QColor(color))
@@ -107,9 +109,9 @@ def _chart(p, values, accent):
     gradient.setColorAt(1, _alpha(accent, 0))
     p.fillPath(region, gradient)
     p.setPen(_pen(accent, 1.8))
-    p.setBrush(Qt.NoBrush)
+    p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawPath(path)
-    p.setPen(Qt.NoPen)
+    p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(_alpha(accent, 32))
     p.drawEllipse(points[-1], 5, 5)
     p.setBrush(QColor(accent))
@@ -121,7 +123,7 @@ class Details(QFrame):
 
     def __init__(self, ctx, stats):
         super().__init__()
-        self.setObjectName("foxTurnDetails")
+        self.setObjectName("runtimeTurnDetails")
         self.setFixedSize(216, 224)
         self.colors = _palette(ctx.get("is_dark", False))
         self.card_id = id(ctx["card"])
@@ -133,15 +135,38 @@ class Details(QFrame):
         self.record = None
         self.status = "读取中"
         self.refresh(ctx, stats)
-        self.loaded.connect(self.render, Qt.QueuedConnection)
+        cast(pyqtBoundSignal, self.loaded).connect(self.show_record)
 
     def refresh(self, ctx, stats):
         self.stats = stats
         self.elapsed = ctx.get("elapsed")
         self.ttft = stats["ttft_ms"]
+        self._apply_record()
         self.update()
 
-    def render(self, result):
+    def _apply_record(self):
+        if not self.record:
+            return
+        ctx = self.record["context"]
+        self.ttft = self.ttft or ctx.get("ttft_ms")
+        self.stats["limit"] = self.stats["limit"] or ctx.get("limit")
+        if self.streaming:
+            return
+        if self.elapsed is None and self.record.get("elapsed_ms"):
+            self.elapsed = self.record["elapsed_ms"] / 1000
+        if ctx.get("last_request_tokens") and (not self.stats["context"] or self.stats["projected"]):
+            self.stats["context"] = ctx["last_request_tokens"]
+            self.stats["projected"] = ctx.get("input_is_estimate", True)
+        if self.stats["output"] == "—" or self.stats["estimate"]:
+            prefix = "≈" if ctx.get("output_is_estimate") else ""
+            if tokens := ctx.get("output_tokens"):
+                self.stats["output"] = f"{prefix}{tokens:,}"
+            if ctx.get("timed_tokens") and ctx.get("generation_ms", 0) >= 100:
+                self.stats["speed"] = f"{prefix}{ctx['timed_tokens'] * 1000 / ctx['generation_ms']:.1f}"
+                self.stats["average"] = False
+
+    @pyqtSlot(object)
+    def show_record(self, result):
         revision, data = result
         if revision != self.revision:
             return
@@ -150,13 +175,14 @@ class Details(QFrame):
             return
         changed = self.record != data
         self.record = data
+        self._apply_record()
         statuses = {"running": "运行中", "completed": "已完成", "failed": "失败", "cancelled": "已取消"}
-        self.status = statuses.get(data["status"], data["status"]) if data else "消息统计"
+        self.status = str(statuses.get(data["status"], data["status"])) if data else "消息统计"
         self.update()
         if changed and self.streaming and self.isVisible() and self.refresh_stats:
             self.refresh_stats()
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         bg, ink, sub, border, accent = self.colors
@@ -167,7 +193,7 @@ class Details(QFrame):
         p.setPen(_pen(border))
         p.setBrush(QColor(bg))
         p.drawRoundedRect(rect, 13, 13)
-        p.setPen(Qt.NoPen)
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(gradient)
         p.drawRoundedRect(rect, 13, 13)
         p.setBrush(QColor(bg))
@@ -206,17 +232,16 @@ class Details(QFrame):
             _text(p, 68, 198, f"工具 {tools['results']}" + failed, sub, 11, width=84)
             _text(p, 202, 198, f"审批 {permissions['requested']}", sub, 11, right=True, width=46)
         else:
-            _text(p, 14, 198, "正在读取运行记录…" if self.status == "读取中" else "本轮暂无 Fox 运行记录", sub, 11)
+            _text(p, 14, 198, "正在读取运行记录…" if self.status == "读取中" else "本轮暂无运行记录", sub, 11)
         p.end()
 
     def _header(self, p, ink, sub, accent):
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(accent))
-        p.drawPolygon(QPolygonF([QPointF(14, 12), QPointF(22, 16), QPointF(30, 12),
-                                 QPointF(28, 22), QPointF(22, 27), QPointF(16, 22)]))
-        p.setBrush(_alpha("#ffffff", 145))
-        p.drawPolygon(QPolygonF([QPointF(16, 22), QPointF(22, 27), QPointF(28, 22)]))
-        _text(p, 36, 19, "Fox Runtime" if self.record else "DriFox", ink, 13, True)
+        p.setPen(_pen(accent, 1.8))
+        p.drawPolyline(QPolygonF([QPointF(13, 19), QPointF(17, 19), QPointF(20, 13),
+                                  QPointF(24, 25), QPointF(27, 19), QPointF(31, 19)]))
+        p.setPen(Qt.PenStyle.NoPen)
+        label = (self.record or {}).get("runtime_label") or "运行时统计"
+        _text(p, 36, 19, label, ink, 13, True, width=106)
         color = {"已完成": "#27b887", "运行中": accent, "失败": "#ed6357"}.get(self.status, sub)
         p.setBrush(QColor(color))
         width = _text(p, 202, 19, self.status, sub, 11, right=True, width=48)
@@ -240,7 +265,7 @@ class Details(QFrame):
             usage = usage.replace(",", "").replace(" / ", " / ")
         _text(p, 202, 104, usage, sub, 11, right=True, width=147 - width)
         if ratio is not None:
-            p.setPen(Qt.NoPen)
+            p.setPen(Qt.PenStyle.NoPen)
             for i in range(32):
                 segment = QRectF(14 + i * 5.94, 117, 4, 8)
                 p.setBrush(_alpha(accent, 28))

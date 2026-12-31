@@ -88,8 +88,8 @@ def test_options_and_resize_placeholder_follow_body_after_retry(qtbot, card):
     assert clicked.args == [option]
 
 
-def test_footer_values_arrive_out_of_order_and_reuse_labels(qtbot, fox_footer):
-    registry = fox_footer
+def test_footer_values_arrive_out_of_order_and_reuse_labels(qtbot, runtime_footer):
+    registry = runtime_footer
     values = {}
     registry.register_footer_stat("demo", "first", lambda ctx: values.get("first"), priority=2)
     registry.register_footer_stat("demo", "second", lambda ctx: values.get("second"), priority=1)

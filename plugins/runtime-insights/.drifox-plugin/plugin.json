@@ -1,10 +1,10 @@
 {
-  "name": "fox-insights",
-  "display_name": {"zh": "Fox 轮次统计"},
+  "name": "runtime-insights",
+  "display_name": {"zh": "运行时轮次统计"},
   "description": "在助手消息页脚显示模型、耗时、生成速度与本轮输出 Token，悬停查看上下文占用、工具与审批记录。",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "system",
   "api_version": 2,
   "components": {"ui": true},
-  "capabilities": ["ui.slots", "service.fox-runtime:turn"]
+  "capabilities": ["ui.slots", "runtime.turn.metrics", "runtime.turn.subscribe"]
 }
