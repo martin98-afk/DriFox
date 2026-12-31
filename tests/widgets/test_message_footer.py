@@ -432,3 +432,75 @@ def test_no_builtin_footer_values_when_no_plugin(qtbot, monkeypatch):
     card.set_meta_info(elapsed=2.5, token_usage={"input": 400, "output": 20})
     assert not card._footer_stat_labels and not card._footer_meta.count()
     assert card._footer_divider.isHidden()
+
+
+def test_live_footer_unmount_and_replacement(qtbot, registry):
+    card = _card(qtbot)
+    card.set_meta_info(elapsed=72, token_usage={"input": 23552, "output": 940, "limit": 131072})
+    assert card._footer_stat_labels["fox-insights"].text().endswith("18%")
+    registry.unload_plugin("fox-insights")
+    qtbot.waitUntil(lambda: not card._footer_stat_labels)
+    assert card._footer_divider.isHidden()
+    registry.register_footer_stat("another", "new", lambda ctx: {"text": str(ctx["elapsed"])})
+    qtbot.waitUntil(lambda: "new" in card._footer_stat_labels)
+    assert card._footer_stat_labels["new"].text() == "72"
+
+
+def test_fox_narrow_layout_dark_preview_and_stream_curve(qtbot, registry, monkeypatch):
+    from plugins.qt_frontend.utils.theme_manager import theme_manager
+
+    monkeypatch.setattr(theme_manager, "is_light_theme", lambda: False)
+    card = _card(qtbot, "vendor/DeepSeek-V3.2-Speciale-Long-Context")
+    card.resize(360, 240)
+    card.start_elapsed_tracking()
+    for i, text in enumerate(("a", "bbb", "c", "dd", "e")):
+        card._stream_gen_s = i * 0.3
+        card.update_content(text * 40)
+        card._refresh_footer_stats(streaming=True)
+    card.set_meta_info(elapsed=4, token_usage={"input": 23552, "output": 160, "generation_ms": 2000, "limit": 131072})
+    label = card._footer_stat_labels["fox-insights"]
+    qtbot.waitUntil(label.isVisible)
+    assert label.geometry().right() < card._footer_bar.width()
+    assert "…" in card._footer_stat_labels["fox-model"].text()
+    qtbot.keyClick(label, Qt.Key_Space)
+    tip = label._tip
+    assert len(tip.stats["series"]) >= 2
+    assert tip.grab().toImage().pixelColor(20, 20).lightness() < 128
+    assert label.text() == "80.0 t/s  ·  18%"
+    assert tip.stats["output"] == "160"
+
+
+def test_stream_footer_after_registry_hot_patch(qtbot, registry):
+    # 热补丁替换方法，已经存在的注册表不会重新运行 __init__。
+    vars(registry).pop("_footer_cards", None)
+    vars(registry).pop("_footer_refresh_pending", None)
+    card = _card(qtbot)
+    card.start_elapsed_tracking()
+    card.append_reasoning("检查文件", defer_render=True)
+    assert card._assistant_action_btns.streaming
+    assert card._footer_divider.isVisible()
+    assert card._footer_stat_labels["fox-model"].text() == "GPT-5"
+    assert card._footer_stat_labels["fox-elapsed"].isVisible()
+    assert card._footer_stat_labels["fox-insights"].text() == "— t/s"
+    card.set_meta_info(token_usage={"total": 1234, "live_limit": 4096})
+    assert card._footer_stat_labels["fox-insights"].text() == "— t/s  ·  ≈30%"
+    registry.unload_plugin("fox-insights")
+    qtbot.waitUntil(lambda: not card._footer_stat_labels)
+    assert card._footer_divider.isHidden()
+
+
+def test_stream_footer_recovers_unbound_card_on_tick(qtbot, registry, monkeypatch):
+    # 早期版本可能在注册表升级期间建出没有任何统计项的卡片。
+    with monkeypatch.context() as patch:
+        patch.setattr(UIPluginRegistry, "_instance", UIPluginRegistry())
+        card = _card(qtbot)
+        card.start_elapsed_tracking()
+        card.append_reasoning("只有工具调用", defer_render=True)
+        assert not card._footer_stat_labels
+    started = card._elapsed_start_time
+    card._update_elapsed_display()
+    assert card._elapsed_start_time == started
+    assert card._footer_divider.isVisible()
+    assert card._footer_stat_labels["fox-insights"].isVisible()
+    registry.unload_plugin("fox-insights")
+    qtbot.waitUntil(lambda: not card._footer_stat_labels)

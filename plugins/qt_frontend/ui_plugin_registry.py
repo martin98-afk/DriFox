@@ -1044,6 +1044,8 @@ class UIPluginRegistry:
         self._titlebar_lists: Dict[str, TitlebarListInfo] = {}
         # 消息卡片页脚扩展点：左区信息项 + 右区 hover 按钮
         self._footer_stats: Dict[str, FooterStatInfo] = {}
+        self._footer_cards = weakref.WeakSet()
+        self._footer_refresh_pending = False
         self._footer_actions: Dict[str, FooterActionInfo] = {}
         # 插件独立弹窗：注册簿 + 已开实例 + 联动命令名
         self._windows: Dict[str, WindowInfo] = {}
@@ -2992,6 +2994,31 @@ class UIPluginRegistry:
         if existing is not None and existing.priority > priority:
             return
         self._footer_stats[stat_id] = info
+        self.schedule_footer_refresh()
+
+    def watch_footer(self, card):
+        # 热补丁会沿用旧单例，不能依赖新版 __init__ 已执行。
+        if not hasattr(self, "_footer_cards"):
+            self._footer_cards = weakref.WeakSet()
+        self._footer_cards.add(card)
+        return self.get_footer_stats()
+
+    def schedule_footer_refresh(self):
+        if not getattr(self, "_footer_cards", None) or getattr(self, "_footer_refresh_pending", False):
+            return
+        from PyQt5.QtCore import QTimer
+
+        self._footer_refresh_pending = True
+        QTimer.singleShot(0, self._refresh_footers)
+
+    def _refresh_footers(self):
+        from PyQt5 import sip
+
+        self._footer_refresh_pending = False
+        entries = self.get_footer_stats()
+        for card in tuple(self._footer_cards):
+            if not sip.isdeleted(card):
+                card.reload_footer_stats(entries)
 
     def get_footer_stat(self, stat_id: str) -> Optional[FooterStatInfo]:
         return self._footer_stats.get(stat_id)
@@ -6491,7 +6518,9 @@ class UIPluginRegistry:
         self._input_buttons = {k: v for k, v in self._input_buttons.items() if v.plugin_name != plugin_name}
         self._context_actions = {k: v for k, v in self._context_actions.items() if v.plugin_name != plugin_name}
         # 清理消息卡片页脚扩展点
-        self._footer_stats = {k: v for k, v in self._footer_stats.items() if v.plugin_name != plugin_name}
+        if any(v.plugin_name == plugin_name for v in self._footer_stats.values()):
+            self._footer_stats = {k: v for k, v in self._footer_stats.items() if v.plugin_name != plugin_name}
+            self.schedule_footer_refresh()
         self._footer_actions = {k: v for k, v in self._footer_actions.items() if v.plugin_name != plugin_name}
         # 清理本地文件打开接管项：插件卸载后其接管能力已不存在，
         # 残留条目会让「打开文件」静默失败（open_file 里全是旧模块引用）

@@ -1221,15 +1221,6 @@ class MessageCard(SimpleCardWidget):
 
         self._footer_meta = meta
         self._footer_left_items = []
-        try:
-            from ..ui_plugin_registry import UIPluginRegistry
-
-            footer_stats = UIPluginRegistry.get_instance().get_footer_stats()
-        except Exception:
-            footer_stats = []
-        for info in footer_stats:
-            self._footer_stat_labels[info.stat_id] = None
-            self._footer_left_items.append((None, None))
 
         footer_actions = []
         try:
@@ -1318,6 +1309,8 @@ class MessageCard(SimpleCardWidget):
             return
         if token_usage:
             self._footer_usage = {**getattr(self, "_footer_usage", {}), **token_usage}
+            if elapsed is None and self._elapsed_start_time is not None and not self._waiting_active:
+                self._refresh_footer_stats(streaming=True)
         if elapsed is not None:
             self._footer_elapsed = elapsed
             self._set_footer_streaming(False)
@@ -1628,20 +1621,43 @@ class MessageCard(SimpleCardWidget):
             elif block.get("type") == "reasoning":
                 block["content"] = str(block.get("content", "") or "") + "".join(pend)
 
+    def reload_footer_stats(self, entries):
+        """插件提交换代后，已落定的历史卡片也同步挂载和卸载。"""
+        if self._footer_bar is None or sip.isdeleted(self._footer_bar):
+            return
+        ids = [entry.stat_id for entry in entries]
+        if ids != list(self._footer_stat_labels):
+            for pair in self._footer_left_items:
+                for widget in pair:
+                    if widget is not None and not sip.isdeleted(widget):
+                        self._footer_meta.removeWidget(widget)
+                        widget.hide()
+                        widget.deleteLater()
+            self._footer_stat_labels = dict.fromkeys(ids)
+            self._footer_left_items = [(None, None)] * len(ids)
+            self._footer_stats_info.clear()
+        self._refresh_footer_stats(streaming=self._elapsed_start_time is not None)
+
     def _refresh_footer_stats(
         self, streaming: bool = False, elapsed: float = None, token_usage: dict = None
     ):
         """回调全部 footer_stat provider 并刷新对应 label（主线程节拍调用）"""
         if self.role != "assistant" or self._footer_bar is None:
             return
-        if not self._footer_stat_labels:
-            self._refresh_footer_separators()
-            return
         try:
             from ..ui_plugin_registry import UIPluginRegistry
 
             registry = UIPluginRegistry.get_instance()
+            if not self._footer_stat_labels:
+                # 插件可能晚于卡片装载，热更新期间构造的空页脚也要在下一拍恢复。
+                entries = registry.watch_footer(self)
+                self._footer_stat_labels = dict.fromkeys(entry.stat_id for entry in entries)
+                self._footer_left_items = [(None, None)] * len(entries)
         except Exception:
+            logger.exception("[MessageCard] 获取页脚统计插件失败")
+            return
+        if not self._footer_stat_labels:
+            self._refresh_footer_separators()
             return
         self._footer_stat_streaming = streaming
         ctx = self._footer_stat_context(streaming=streaming, elapsed=elapsed, token_usage=token_usage)

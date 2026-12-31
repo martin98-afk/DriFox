@@ -98,8 +98,10 @@ class Insights:
                     tip.streaming = False
                     self._load(tip, ctx)
         parts = []
-        if stats["speed"] != "—":
-            parts.append(stats["speed"] + " t/s")
+        # 工具和思考阶段没有正文采样，保留入口，不显示虚假的零速率。
+        speed = stats["speed"] if ctx.get("streaming") or stats["speed"] != "—" else ""
+        if speed:
+            parts.append(speed + " t/s")
         context = ""
         ratio = None
         if value := stats["context"]:
@@ -111,10 +113,9 @@ class Insights:
                 context = "上下文 " + prefix + _compact(value)
             parts.append(context)
         if not parts:
-            if not (ctx.get("turn_id") and (ctx.get("streaming") or ctx.get("elapsed") is not None)):
+            if not ctx.get("turn_id") or ctx.get("elapsed") is None:
                 return None
             parts.append("轮次统计")
-        speed = stats["speed"] if stats["speed"] != "—" else ""
         return {"text": "  ·  ".join(parts), "decoration": (speed, context, ratio)}
 
     def tooltip(self, ctx):

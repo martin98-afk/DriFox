@@ -160,6 +160,9 @@ def _describe(name, binding):
 
 
 def _refresh(reg, plugin, slot):
+    if slot == "footer:stat":
+        reg.schedule_footer_refresh()
+        return
     # 启动和热重载由加载器在整批注册提交后刷新。运行中的插件也可以独立增删入口。
     if not reg.is_loaded(plugin):
         return
