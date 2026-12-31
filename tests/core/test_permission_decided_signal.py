@@ -42,7 +42,7 @@ class _FakeExecutor:
 
 def _make_engine(worker):
     """构造带假 executor 的 UIEngine（绕过 __init__ 的重依赖）"""
-    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+    from plugins.session_backend.core.engines.ui.engine import UIEngine
 
     engine = UIEngine.__new__(UIEngine)
     engine._conversation_executor = _FakeExecutor(worker)
@@ -51,7 +51,7 @@ def _make_engine(worker):
 
 def _make_backend(engine):
     """构造只带 _chat_engine 的 backend 替身（验证门面转发）"""
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.backend import ChatBackend
 
     backend = ChatBackend()
     backend._chat_engine = engine
@@ -122,7 +122,7 @@ def test_backend_facade_deny_passes_reason():
 
 def test_backend_facade_no_engine_is_noop():
     """engine 未就绪（None）时门面静默返回，不抛异常"""
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.backend import ChatBackend
 
     backend = ChatBackend()
     backend._chat_engine = None
@@ -133,63 +133,76 @@ def test_backend_facade_no_engine_is_noop():
 # ── 三、worker 侧：deny reason 写入与拒绝文案拼接 ──
 
 
-def _make_worker_with_pending(tool_call_id="call_p", tool_name="bash"):
-    """构造 worker 并预置一条待审批请求（不启动线程）"""
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+def _wait_for_reply(decide):
+    """同步回调模拟前端在请求通知到达时立即回答，必须先完成 broker 登记。"""
+    import time
 
-    w = OpenAIChatWorker(
+    from tests.runtime_probe import runtime_port
+
+    w = runtime_port(
         messages=[],
         session_messages=[],
         llm_config={"模型名称": "gpt-4", "API_KEY": "k", "API_URL": "https://x/v1", "温度": 0},
     )
-    w._permission_pending = {"tool_call_id": tool_call_id, "tool_name": tool_name, "arguments": {}}
-    w._permission_approved = False
-    w._permission_deny_reason = ""
-    return w
+    w._emit_with_callback = lambda *_: decide(w)
+    result = w._wait_frontend_permission("call_p", "bash", {}, time.monotonic() + 2)
+    assert w._permission_pending is None
+    assert not w.deny_permission("call_p", "过期")
+    return w, result
 
 
 def test_deny_permission_stores_reason():
-    """deny_permission 写入 reason，供拒绝文案读取"""
-    w = _make_worker_with_pending()
-    w.deny_permission("call_p", "命令写错了")
-    assert w._permission_deny_reason == "命令写错了"
-    assert w._permission_pending is None
-    assert w._permission_approved is False
+    _, result = _wait_for_reply(lambda w: w.deny_permission("call_p", "命令写错了"))
+    assert result == (False, "命令写错了")
 
 
 def test_deny_without_reason_backward_compatible():
-    """不传 reason → 拒绝理由为空（文案走原文案分支）"""
-    w = _make_worker_with_pending()
-    w.deny_permission("call_p")
-    assert w._permission_deny_reason == ""
+    _, result = _wait_for_reply(lambda w: w.deny_permission("call_p"))
+    assert result == (False, "")
 
 
 def test_approve_ignores_reason_field():
-    """approve 路径不受 deny reason 影响"""
-    w = _make_worker_with_pending()
-    w.approve_permission("call_p", auto_allow=True)
-    assert w._permission_approved is True
-    assert w._permission_pending is None
+    w, result = _wait_for_reply(lambda w: w.approve_permission("call_p", auto_allow=True))
+    assert result == (True, "")
     assert w._permission_cache.is_allowed("bash") is True
+
+
+def test_repeated_and_wrong_call_cannot_override_first_approval():
+    def respond(w):
+        assert not w.approve_permission("other")
+        assert w.deny_permission("call_p", "已处理")
+        assert not w.approve_permission("call_p", session_allow=True)
+
+    w, result = _wait_for_reply(respond)
+    assert result == (False, "已处理")
+    assert not w._permission_cache.is_allowed("bash")
+
+
+def test_cancel_pending_approval():
+    _, result = _wait_for_reply(lambda w: w.cancel())
+    assert result is None
 
 
 def test_deny_reason_produces_feedback_text():
     """拒绝理由写进 tool 结果文案（模型可见）——直测生产实现"""
-    from plugins.conversation_engine.core.workers.chat_worker import _build_deny_message
+    from plugins.approval_backend.interaction.session import _build_deny_message
 
     assert _build_deny_message("别删这个目录") == "Error: Permission denied by user. User feedback: 别删这个目录"
 
 
 def test_deny_without_reason_text_unchanged():
     """无 reason → 结果文案与改造前逐字一致（向后兼容）"""
-    from plugins.conversation_engine.core.workers.chat_worker import _build_deny_message
+    from plugins.approval_backend.interaction.session import _build_deny_message
 
     assert _build_deny_message("") == "Error: Permission denied by user"
 
 
-def test_cleanup_resets_deny_reason():
-    """cleanup() 清空失败理由，防止跨轮次串味"""
-    w = _make_worker_with_pending()
-    w._permission_deny_reason = "残留理由"
+def test_deny_reason_is_scoped_to_one_request():
+    import time
+
+    w, first = _wait_for_reply(lambda w: w.deny_permission("call_p", "不再需要"))
+    assert first == (False, "不再需要")
+    w._emit_with_callback = lambda *_: w.deny_permission("call_p")
+    assert w._wait_frontend_permission("call_p", "bash", {}, time.monotonic() + 2) == (False, "")
     w.cleanup()
-    assert w._permission_deny_reason == ""
+    assert not w._approval_broker.pending()

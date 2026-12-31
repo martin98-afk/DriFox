@@ -13,34 +13,27 @@ import pytest
 TEAM_COLS = ("team_run_id", "team_name", "agent_name")
 
 
-def _fresh_store(tmp_path):
-    """用临时目录构造全新 SessionStore（重置单例，避免污染真实数据库）。"""
-    from plugins.session_storage.store.session_store import SessionStore
+@pytest.fixture(autouse=True)
+def isolated_storage(monkeypatch):
+    # 两个单例必须一起隔离并还原，否则随后启动的桌面可能复用已关闭的连接。
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
-    SessionStore._instance = None
-    store = SessionStore(str(tmp_path))
-    assert store.is_initialized, "SessionStore 应初始化成功"
-    return store
+    monkeypatch.setattr(SessionStore, "_instance", None)
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
 
 
 @pytest.fixture
-def store(tmp_path):
-    s = _fresh_store(tmp_path)
-    yield s
-    try:
-        s.close()
-    except Exception:
-        pass
-    # 清理单例，避免影响其他测试
-    from plugins.session_storage.store.session_store import SessionStore
+def store(tmp_path, monkeypatch):
+    from plugins.storage_backend.store.session_store import SessionStore
 
-    SessionStore._instance = None
-    from plugins.session_storage.utils.db_manager import DatabaseManager
-
+    store = SessionStore(str(tmp_path))
+    assert store.is_initialized
+    monkeypatch.setattr("plugins.storage_backend.dependencies.active", lambda: store)
     try:
-        DatabaseManager._instance = None
-    except Exception:
-        pass
+        yield store
+    finally:
+        store.close()
 
 
 def test_new_db_has_team_columns(store):
@@ -59,7 +52,7 @@ def test_migration_adds_team_columns_to_old_db(tmp_path):
     """老库（无团队列）启动时应自动 ALTER 补齐 3 列，且不丢已有数据。"""
     import sqlite3
 
-    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.storage_backend.store.session_store import SessionStore
 
     # 模拟老库：手动建不含团队列的 sessions 表 + 插入一条历史数据
     db_file = tmp_path / "sessions.db"
@@ -91,7 +84,6 @@ def test_migration_adds_team_columns_to_old_db(tmp_path):
     conn.commit()
     conn.close()
 
-    SessionStore._instance = None
     store = SessionStore(str(tmp_path))
     try:
         assert store.is_initialized
@@ -109,10 +101,6 @@ def test_migration_adds_team_columns_to_old_db(tmp_path):
         assert session["agent_name"] == ""
     finally:
         store.close()
-        SessionStore._instance = None
-        from plugins.session_storage.utils.db_manager import DatabaseManager
-
-        DatabaseManager._instance = None
 
 
 def _sample_session(team=False):
@@ -219,6 +207,45 @@ def test_get_by_team_run_id_returns_only_that_team(store):
         assert r["agent_name"] in ("build", "plan")
 
 
+def test_team_restore_preserves_metadata_and_prompt_without_loading_messages(store):
+    sample = _sample_session(team=True)
+    sample.update(metadata={"model": {"model_name": "choice"}}, system_prompt="团队规则")
+    assert store.save_session(sample)
+    (team,) = store.get_sessions_by_team_run_id(sample["team_run_id"])
+    (recent,) = store.get_sessions_lightweight()
+    assert team["metadata"] == recent["metadata"] == sample["metadata"]
+    assert team["system_prompt"] == sample["system_prompt"]
+    assert recent["system_prompt"] is None
+    assert team["messages"] == recent["messages"] == []
+
+
+def test_lightweight_queries_share_repeated_text_only_within_the_result(store):
+    sample = _sample_session(team=True)
+    snapshot = '[{"agent_name": "build", "window_id": "w1"}]'
+    sample.update(team_members=snapshot, system_prompt="相同提示" * 100, metadata={"model": {"model_name": "m"}})
+    for sid in ("a", "c", "b"):
+        members = snapshot.replace("w1", "w2") if sid == "c" else snapshot
+        assert store.save_session(dict(sample, session_id=sid, team_members=members))
+
+    team = store.get_sessions_by_team_run_id(sample["team_run_id"])
+    for rows in (team, store.get_sessions_lightweight()):
+        a, b, c = sorted(rows, key=lambda row: row["session_id"])
+        assert a["team_members"] is b["team_members"]
+        assert a["team_members"] == snapshot
+        assert c["team_members"] == snapshot.replace("w1", "w2")
+        if rows is team:
+            assert a["system_prompt"] is b["system_prompt"]
+        a["metadata"]["model"]["model_name"] = "changed"
+        a["messages"].append({})
+        a["compaction_state"]["test"] = True
+        assert b["metadata"] == sample["metadata"]
+        assert b["messages"] == [] and b["compaction_state"] == {}
+
+    # 数据库连接的默认行类型不能被轻量查询改变。
+    assert store._db._conn.execute("SELECT 1 AS n").fetchone()["n"] == 1
+    assert store.get_session("a")["metadata"] == sample["metadata"]
+
+
 def test_get_by_team_run_id_empty_for_unknown(store):
     """不存在的 run_id 返回空列表（不抛异常）。"""
     assert store.get_sessions_by_team_run_id("no-such-run") == []
@@ -227,7 +254,7 @@ def test_get_by_team_run_id_empty_for_unknown(store):
 
 def test_history_manager_save_session_passes_team_fields(store):
     """HistoryManager.save_session 的 team 参数透传到 session_record。"""
-    from plugins.session_storage.utils.history_manager import HistoryManager
+    from plugins.storage_backend.utils.history_manager import HistoryManager
 
     hm = HistoryManager()
     try:
@@ -263,7 +290,7 @@ def test_update_session_preserves_team_fields_when_not_passed(store):
     团队会话的元数据覆盖成空串——否则团队会话与 run 的关联会随每次
     普通编辑而丢失。
     """
-    from plugins.session_storage.utils.history_manager import HistoryManager
+    from plugins.storage_backend.utils.history_manager import HistoryManager
 
     hm = HistoryManager()
     try:
@@ -296,3 +323,24 @@ def test_update_session_preserves_team_fields_when_not_passed(store):
         assert session["agent_name"] == "build", "update 不传 team 参数不应清空 agent_name"
     finally:
         hm.flush()
+
+
+def test_maintenance_only_removes_stateless_empty_rows(store):
+    import sqlite3
+    from threading import Event
+
+    rows = {
+        "empty": {},
+        "member": {"team_run_id": "run-a"},
+        "pinned": {"pinned": True},
+        "named": {"user_edited_title": True},
+        "model": {"metadata": {"model": {"model_name": "choice"}}},
+    }
+    for sid, attrs in rows.items():
+        assert store.save_session(dict(session_id=sid, title=sid, messages=[], **attrs))
+    with sqlite3.connect(store._db_path) as db:
+        # 旧版空正文使用 JSON，当前写入的消息日志指针不会命中清理条件。
+        db.execute("UPDATE sessions SET messages='[]', compaction_state='{}', compaction_cache='{}'")
+        db.commit()
+        store._clean_empty_sessions(db, Event())
+        assert {sid for (sid,) in db.execute("SELECT session_id FROM sessions")} == rows.keys() - {"empty"}

@@ -37,41 +37,8 @@ def _get_manager():
     return mod.AssistantManager.get_instance()
 
 
-def _without_learning(schemas):
-    """关闭接管时，不向模型推荐不可用的验收和经验检索。保留注册表原定义。"""
-    for index, schema in enumerate(schemas):
-        fn = schema.get("function", {})
-        if fn.get("name") != "tool_search":
-            continue
-        # 同名覆盖或其他过滤器已改写契约时不裁剪。注册表不可读也不能中断后续角色过滤。
-        try:
-            api = _tool_api()
-            entry = api["get"]("tool_search") if api else None
-            if not entry or entry.source != "plugin:assistant_hub" or entry.schema["function"] != fn:
-                return schemas
-        except Exception:
-            return schemas
-        params = fn.get("parameters")
-        props = params.get("properties") if isinstance(params, dict) else None
-        mode = props.get("mode") if isinstance(props, dict) else None
-        if not isinstance(mode, dict) or mode.get("enum") != ["search", "discover", "list", "experience"]:
-            return schemas
-        optional = {"checks", "experience_id"}
-        if not optional.issubset(props) or optional.intersection(params.get("required") or ()):
-            return schemas
-        visible = {key: value for key, value in props.items() if key not in optional}
-        visible["mode"] = {**mode, "enum": mode["enum"][:-1], "description": "默认 search，discover 找组合，list 列目录"}
-        updated = {**fn, "parameters": {**params, "properties": visible}}
-        result = list(schemas)
-        result[index] = {**schema, "function": updated}
-        return result
-    return schemas
-
-
 def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
     """按会话归属助手的档位裁剪 schema 列表（ToolRegistry schema 过滤器协议）。"""
-    if (ctx or {}).get("ai_capability_management") is False:
-        schemas = _without_learning(schemas)
     mgr = _get_manager()
     if mgr is None or not schemas:
         return schemas
@@ -100,45 +67,8 @@ def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> L
         if projection is not None:
             projection["direct"] = {"tool_search", "tool_execute"} | (_CODING_TOOLS if mode == "coding" else set())
             return schemas
-        # 快照仅列服务名，让模型知道应搜什么；具体工具和参数按需取。
-        servers = sorted({
-            name.split("__", 2)[1]
-            for schema in schemas
-            if (name := schema.get("function", {}).get("name", "")).startswith("mcp__")
-        })
-        kept = []
-        catalog = []
-        for schema in schemas:
-            fn = schema.get("function", {})
-            name = fn.get("name")
-            if name == "tool_execute" or (mode == "coding" and name in _CODING_TOOLS):
-                kept.append(schema)
-            elif name == "tool_search":
-                kept.append(schema)
-            elif not name or name.startswith("mcp__"):
-                continue
-            else:
-                brief = (fn.get("description") or "").strip().split("\n")[0][:32]
-                catalog.append(f"{name}: {brief}" if brief else name)
-        search = next((s for s in kept if s.get("function", {}).get("name") == "tool_search"), None)
-        if search is not None:
-            fn = search["function"]
-            extra = []
-            if servers:
-                summary = "、".join(servers[:16])
-                if len(servers) > 16:
-                    summary += f" 等 {len(servers)} 个"
-                extra.append(f"当前工具快照的 MCP 服务：{summary}。")
-            if catalog:
-                shown = catalog[:20]
-                line = "；".join(shown)
-                if len(catalog) > len(shown):
-                    line += f"；另 {len(catalog) - len(shown)} 个"
-                extra.append(f"可搜索的工具：{line}。")
-            if extra:
-                desc = fn.get("description", "") + "\n" + "\n".join(extra)
-                kept[kept.index(search)] = {**search, "function": {**fn, "description": desc}}
-        return kept
+        direct = {"tool_search", "tool_execute"} | (_CODING_TOOLS if mode == "coding" else set())
+        return [s for s in schemas if s.get("function", {}).get("name") in direct]
     if mode == "none":
         return []
     # readonly：仅安全类工具（registry danger 驱动；mcp__ 工具按启发式兜底）

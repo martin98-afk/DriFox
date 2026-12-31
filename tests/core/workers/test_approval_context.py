@@ -12,9 +12,9 @@
 
 def _make_worker(session_messages=None, tool_calls=None):
     """构造 worker 并预置上下文源（不启动线程）"""
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from tests.runtime_probe import runtime_port
 
-    w = OpenAIChatWorker(
+    w = runtime_port(
         messages=[],
         session_messages=[],
         llm_config={"模型名称": "gpt-4", "API_KEY": "k", "API_URL": "https://x/v1", "温度": 0},

@@ -2,7 +2,7 @@
 
 import pytest
 
-from benchmarks.harness.local_model import Scenario, check_events
+from benchmarks.harness.local_model import Scenario, check_events, marker
 from benchmarks.harness.reliability import CASES, run_case, summarize
 from benchmarks.harness.resident import verify_history
 
@@ -34,3 +34,30 @@ def test_reject_duplicate_terminal_and_missing_history():
         check_events([start, end, end], Scenario("default", 0))
     with pytest.raises(AssertionError, match="落库"):
         verify_history([], 1)
+
+
+def test_kill_rejects_recovered_ids_with_swapped_contents():
+    scenario = Scenario("kill", 2)
+    scenario.step, scenario.resume = 2, True
+    messages = [
+        {"role": "user", "content": "task-781"},
+        {"role": "tool", "tool_call_id": "call_0", "content": marker(1)},
+        {"role": "tool", "tool_call_id": "call_1", "content": marker(0)},
+        {"role": "user", "content": "resume-781"},
+    ]
+    with pytest.raises(AssertionError, match="恢复后工具内容"):
+        scenario.reply({"messages": messages})
+    assert not scenario.recovered
+
+
+def test_stall_rejects_internal_prompts_in_requests_and_storage():
+    scenario = Scenario("stall", 10)
+    scenario.step = 1
+    messages = [
+        {"role": "user", "_turn_steering": True, "content": "loop-policy"},
+        {"role": "tool", "tool_call_id": "call_0", "content": marker(0), "success": True},
+    ]
+    with pytest.raises(AssertionError, match="纠偏提示"):
+        scenario.reply({"messages": messages})
+    with pytest.raises(AssertionError, match="纠偏提示"):
+        verify_history(messages, 1, stall=True)

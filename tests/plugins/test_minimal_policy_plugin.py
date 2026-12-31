@@ -11,7 +11,7 @@ def test_minimal_policy_loadable_from_plugin_dir():
     spec = importlib.util.spec_from_file_location("drifox_test_minimal_policy", py)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    from plugins.conversation_engine.contracts.loop_policy import LoopDecision, LoopState
+    from plugins.runtime_bridge.contracts.loop_policy import LoopDecision, LoopState
 
     policy = mod.MinimalLoopPolicy()
     assert policy.id == "minimal"
@@ -23,7 +23,7 @@ def test_minimal_policy_loadable_from_plugin_dir():
 def test_loader_picks_up_system_plugin():
     """真实扫描项目 plugins/ 根 → system 插件的 minimal 注册进 registry"""
     from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     reg = LoopPolicyRegistry()
     # 直接用类构造独立实例（不污染全局单例）

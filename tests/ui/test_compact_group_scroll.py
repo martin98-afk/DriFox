@@ -31,7 +31,7 @@ def test_upper_group_keeps_reading_position(ui_app, qtbot):
             for i in range(mw.chat_layout.count())
         )
         assert card._output_mode.id == "compact"
-        qtbot.waitUntil(lambda: card.viewer._is_js_ready)
+        qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready))
         card.start_streaming_anim()
         card.append_reasoning("这是第一段思考。" * 30)
         card.append_text("这里是第一段正文。\n\n" * 65)
@@ -288,6 +288,7 @@ def test_stream_shrinks_while_servo_repeats_the_same_measurement(ui_app, qtbot, 
     card = mw._append_assistant_message()
     card.start_streaming_anim()
     card.append_text("保留的正文。", output_phase="final")
+    qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready))
     viewer = card.viewer
     js = viewer._run_js_sync
     qtbot.waitUntil(lambda: bool(viewer._is_js_ready and js("document.body.textContent.includes('保留的正文')")))
@@ -323,6 +324,7 @@ def test_latest_servo_height_wins_before_qt_batch_flush(ui_app, qtbot):
     _reset_to_empty_session(mw)
     card = mw._append_assistant_message()
     card.append_text("稳定的正文。\n\n" * 12, output_phase="final")
+    qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready))
     viewer = card.viewer
     js = viewer._run_js_sync
     qtbot.waitUntil(lambda: bool(viewer._is_js_ready and js("document.body.textContent.includes('稳定的正文')")))
@@ -369,6 +371,7 @@ def test_reply_tail_has_no_blank_band_after_process_folds(ui_app, qtbot, compact
         output_phase="final",
     )
     card.finish_streaming()
+    qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready))
     view = card.viewer
     bar = mw.chat_scroll_area.verticalScrollBar()
     js = view._run_js_sync
@@ -445,12 +448,15 @@ def test_reply_tail_has_no_blank_band_after_process_folds(ui_app, qtbot, compact
 
         strip = view.grab(QRect(0, view.height() - 36, min(240, view.width()), 34)).toImage()
         assert not strip.isNull()
-        bg = strip.pixelColor(0, 0).lightness()
-        assert any(
-            abs(strip.pixelColor(x, y).lightness() - bg) > 30
-            for y in range(0, strip.height(), 2)
-            for x in range(0, strip.width(), 2)
-        )
+        # 离屏抓图可能保留透明背景。深色字形与透明黑的亮度接近，覆盖率仍明显不同。
+        bg = strip.pixelColor(0, 0)
+        ink = 0
+        for y in range(0, strip.height(), 2):
+            for x in range(0, strip.width(), 2):
+                pixel = strip.pixelColor(x, y)
+                if abs(pixel.alpha() - bg.alpha()) > 128 or abs(pixel.lightness() - bg.lightness()) > 30:
+                    ink += 1
+        assert ink >= 8, (ink, bg.getRgb())
 
     qtbot.waitUntil(tail_painted)
 
@@ -547,3 +553,57 @@ def test_timeline_summary_and_statuses(ui_app, qtbot, compact_output_plugin):
         })
     """) == [True, True]
     card.finish_streaming()
+
+
+@pytest.mark.ui
+def test_auto_fold_during_chart_output(ui_app, qtbot, compact_output_plugin):
+    """流式执行过程收起后，图表仍在接收时，首个短列表画面就要贴底。"""
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
+
+    tm, mw = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
+    original_size = tm.size()
+    tm.resize(1080, 780)
+    _reset_to_empty_session(mw)
+    mw._append_user_message("探索架构并绘制架构图")
+    card = mw._append_assistant_message()
+    card.start_streaming_anim()
+    area = mw.chat_scroll_area
+    bar = area.verticalScrollBar()
+    viewport = area.viewport()
+    gaps = []
+
+    class Watch(QObject):
+        def eventFilter(self, obj, event):
+            if event.type() == QEvent.Paint and bar.maximum() == 0:
+                bottom = card.mapTo(viewport, QPoint(0, card.height())).y()
+                gaps.append(viewport.height() - mw.chat_layout.contentsMargins().bottom() - bottom)
+            return False
+
+    watch = Watch()
+    try:
+        for i in range(16):
+            card.append_tool_result(
+                tool_call_id=f"step-{i}", tool_name="shell", arguments={"command": "pwd"}, result="ok", success=i != 0
+            )
+        qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready and bar.maximum() > 0))
+        view = card.viewer
+        js = view._run_js_sync
+        qtbot.waitUntil(
+            lambda: bar.value() == bar.maximum() > 0
+            and view.height() == js("document.body.offsetHeight") + 2
+            and card.height() == card.sizeHint().height()
+        )
+        opened = view.height()
+        confirmed = []
+        view.groupHeightChanged.connect(confirmed.append)
+        card.installEventFilter(watch)
+        card.append_text("架构图。\n\n```svg\n<svg>" + " " * 300, output_phase="final")
+        qtbot.waitUntil(lambda: bool(gaps and js("document.getElementById('dfx-svg-progress')?.offsetHeight")))
+        assert js("document.querySelector('.dfx-group-body').offsetHeight === 0")
+        assert confirmed and confirmed[0] < opened - 200
+        assert max(map(abs, gaps)) <= 2, gaps
+    finally:
+        card.removeEventFilter(watch)
+        card.finish_streaming()
+        tm.resize(original_size)

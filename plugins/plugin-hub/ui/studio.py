@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -16,25 +17,31 @@ PLACEMENTS = {
 }
 
 
-def editable_entries(api: dict[str, Callable[..., Any]], reader: dict[str, Callable[..., Any]]) -> list[dict]:
+def editable_entries(
+    api: dict[str, Callable[..., Any]], reader: dict[str, Callable[..., Any]], grouped: dict | None = None
+) -> list[dict]:
     """只提供已加载的用户插件。固定后仍能从制作页继续修改。"""
     get = reader.get("get")
     entries = api.get("entries")
     if not callable(get) or not callable(entries):
         return []
-    targets = {}
-    for entry in entries():
+    # 渲染时复用本轮分组快照，实际操作仍需从宿主重新读取。
+    rows = chain(grouped.get("system") or (), grouped.get("custom") or ()) if grouped is not None else entries()
+    targets = []
+    seen = set()
+    for entry in rows:
         plugin = entry.get("plugin_name")
-        if not plugin or plugin in targets or entry.get("key", "").startswith("popout:"):
+        if not plugin or plugin in seen or entry.get("key", "").startswith("popout:"):
             continue
+        seen.add(plugin)
         info = get(plugin)
         if info is None or info.is_system or getattr(info, "overridden_by", "") == "system":
             continue
         components = getattr(info, "components", None)
         if getattr(info, "plugin_type", "user") != "user" or (components and set(components) != {"ui"}):
             continue
-        targets[plugin] = {"plugin": plugin, "title": entry.get("title") or plugin}
-    return list(targets.values())
+        targets.append({"plugin": plugin, "title": entry.get("title") or plugin})
+    return targets
 
 
 def make_request(
@@ -74,7 +81,7 @@ def make_request(
     elif position == "auto" and not target and not revising:
         location = "按我的描述选择显示位置，没指定时按用途自动选择，不需要我先选位置。"
     elif position in PLACEMENTS:
-        registration = "register_window" if position == "window" else f'register_floating_card(container="{position}")'
+        registration = "ui.slots 的 window" if position == "window" else f'ui.slots 的 card:floating，container="{position}"'
         location = f"默认位置为{PLACEMENTS[position]}，使用 {registration}。"
         if position == "completion":
             location += "它跟随输入草稿，按会话隔离。未经用户操作不要覆盖原文。"

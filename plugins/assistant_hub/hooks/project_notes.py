@@ -1104,7 +1104,7 @@ def hook_context(event: str, context: dict) -> str:
 
     ctx_lines = ["## 项目上下文"]
     ctx_lines.append(f"- 项目根目录: {project_root}")
-    ctx_lines.append("- 根目录内：用相对路径（如 `src/main.py`），节省 token")
+    ctx_lines.append("- 工具参数在根目录内用相对路径（如 `src/main.py`）。回复中的本地媒体链接用绝对路径")
     ctx_lines.append("- 根目录外：用绝对路径")
     extra = ctx.get("additional_workspaces")
     if extra:

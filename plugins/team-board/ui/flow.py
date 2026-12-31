@@ -58,7 +58,7 @@ def mail_events(mail):
             subject = f"{task_id}  {subject}"
     mid = mail["id"]
     yield FlowEvent(mail.get("created_at") or 0, mid, 0, "回复" if reply else "发送", source, target, subject)
-    for step, item in enumerate(mail.get("status_history", ()), 1):
+    for step, item in enumerate(mail.get("status_history") or (), 1):
         if item.get("at") and item.get("status") in MAIL_STATES:
             yield FlowEvent(item["at"], mid, step, MAIL_STATES[item["status"]], target, target, subject)
 
@@ -120,10 +120,13 @@ class FlowModel(QAbstractTableModel):
         self.mails = {}
         self.box_ids = {}
         self.spans = []
-        self._rows = {}
-        self._span_map = {}
+        self._windows = ()
+        self._lane_spans = {}
+        self.bands = {}
 
     def apply(self, lanes, reset, replace, changed):
+        if reset or changed:
+            lanes = dict(lanes)  # 发现外部成员时只扩展本次视图，避免改写上次的列映射。
         old_ids = set()
         if reset:
             self.box_ids.clear()
@@ -152,6 +155,7 @@ class FlowModel(QAbstractTableModel):
                 self.mails.pop(mid, None)
             self.mails.update(updates)
             self.lanes = lanes
+            self._windows = tuple(lanes)
             self.columns = {wid: col for col, wid in enumerate(lanes, 2)}
             self.events = sorted(event for mail in self.mails.values() for event in mail_events(mail))
             self._rebuild_spans()
@@ -176,7 +180,7 @@ class FlowModel(QAbstractTableModel):
 
     def _rebuild_spans(self):
         """把每封邮件的处理时段折算成收件人泳道上的行区间，行号随事件增删重算。"""
-        self._rows = {(event.mail_id, event.step): row for row, event in enumerate(self.events)}
+        rows = {(event.mail_id, event.step): row for row, event in enumerate(self.events) if event.step}
         last_row = len(self.events) - 1
         spans = []
         for mail in self.mails.values():
@@ -191,21 +195,40 @@ class FlowModel(QAbstractTableModel):
                     continue
                 if status not in ("pending", "done", "failed") or opened is None:
                     continue
-                first = self._rows.get((mid, opened[0]))
-                last = self._rows.get((mid, step))
+                first = rows.get((mid, opened[0]))
+                last = rows.get((mid, step))
                 if first is not None and last is not None and last > first:
                     spans.append(LaneSpan(window, first, last, opened[1], item.get("at") or 0))
                 opened = None
             if opened:
-                first = self._rows.get((mid, opened[0]))
+                first = rows.get((mid, opened[0]))
                 if first is not None and last_row > first:
                     spans.append(LaneSpan(window, first, last_row, opened[1]))
         self.spans = spans
-        self._span_map = {(span.window, row): span for span in spans for row in range(span.first, span.last + 1)}
+        # 每个时段只索引一次。长任务可能跨越数千行，逐格展开会按成员数乘以行数增长。
+        self._lane_spans = {}
+        for span in spans:
+            self._lane_spans.setdefault(span.window, []).append(span)
+        self.bands = {self.columns[window]: self._merge(items) for window, items in self._lane_spans.items()}
+
+    @staticmethod
+    def _merge(spans):
+        """仅在时间线变化时合并首尾相接或重叠的时段，全部结束才算已结束。"""
+        merged = []
+        for first, last, ended in sorted((s.first, s.last, bool(s.ended)) for s in spans):
+            if merged and first <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], last)
+                merged[-1][2] = merged[-1][2] and ended
+            else:
+                merged.append([first, last, ended])
+        return merged
 
     def span_at(self, row, window):
-        """取某行在某成员泳道上的处理时段，无时段返回 None。"""
-        return self._span_map.get((window, row))
+        """仅悬停时查询当前泳道，重叠处仍按原顺序取最后一个时段。"""
+        for span in reversed(self._lane_spans.get(window, ())):
+            if span.first <= row <= span.last:
+                return span
+        return None
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.events)
@@ -213,17 +236,18 @@ class FlowModel(QAbstractTableModel):
     def columnCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else 2 + len(self.lanes)
 
+    def window_at(self, col):
+        return self._windows[col - 2] if 2 <= col < len(self._windows) + 2 else None
+
     def name_at(self, col):
-        """列号 → 成员名；泳道配色按名字派生，与 Tab 栏成员头像同源。"""
-        wid = next((wid for wid, c in self.columns.items() if c == col), None)
-        return self.lanes.get(wid, "")
+        """泳道配色按成员名派生，与 Tab 栏成员头像同源。"""
+        return self.lanes.get(self.window_at(col), "")
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
-            if section < 2:
+            if 0 <= section < 2:
                 return ("时间", "消息")[section]
-            wid = next((wid for wid, col in self.columns.items() if col == section), None)
-            return self.lanes.get(wid)
+            return self.lanes.get(self.window_at(section))
         return None
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):

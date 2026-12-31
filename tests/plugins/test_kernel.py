@@ -5,36 +5,41 @@ from drifox_zero import kernel
 from drifox_zero.kernel import ComponentReloaderRegistry, ReloadContext, get_reloader_registry
 
 
+# 随包插件按清单中的优先级装配，独立列出预期顺序，避免增删组件后遗漏热重载。
+_EXPECTED_ORDER = (
+    "services",
+    "agents",
+    "hooks",
+    "commands",
+    "themes",
+    "skills",
+    "mcp",
+    "lsp",
+    "ui",
+    "tools",
+    "providers",
+    "team_templates",
+    "model_adapters",
+    "loop_policies",
+    "hook_policies",
+    "storages",
+    "serializers",
+    "gateways",
+    "transports",
+    "stream_sinks",
+    "engines",
+    "agent_runtimes",
+    "subagent_executors",
+    "interaction_entries",
+    "context_tiers",
+    "budget_resolvers",
+    "startup_animation",
+)
+
+
 def test_known_components_complete():
-    """组件常量与 KNOWN_COMPONENTS 一致（缺一类 watchfiles 就识别不到）"""
-    expected = {
-        "services",
-        "agents",
-        "hooks",
-        "commands",
-        "themes",
-        "skills",
-        "mcp",
-        "lsp",
-        "ui",
-        "tools",
-        "providers",
-        "team_templates",
-        "model_adapters",
-        "loop_policies",
-        "hook_policies",
-        "storages",
-        "serializers",
-        "gateways",
-        "transports",
-        "stream_sinks",
-        "engines",
-        "agent_runtimes",
-        "context_tiers",
-        "budget_resolvers",
-        "startup_animation",
-    }
-    assert kernel.KNOWN_COMPONENTS == expected
+    """缺少组件会使文件监听无法识别对应目录。"""
+    assert kernel.KNOWN_COMPONENTS == set(_EXPECTED_ORDER)
 
 
 def test_root_file_components():
@@ -49,7 +54,8 @@ def test_root_file_components():
 
 
 def test_validate_component():
-    assert kernel.validate_component("tools") is True
+    for component in _EXPECTED_ORDER:
+        assert kernel.validate_component(component) is True
     assert kernel.validate_component("not-a-component") is False
 
 
@@ -89,6 +95,7 @@ def test_plugin_manager_uses_kernel_constants():
     而非在 _scan_plugins/_scan_one_plugin_dir 内硬编码探测组件清单。
     """
     import inspect
+
     from plugins.extension_host.managers import plugin_manager as pm_mod
 
     src = inspect.getsource(pm_mod)
@@ -98,45 +105,11 @@ def test_plugin_manager_uses_kernel_constants():
 
 
 def test_component_order_explicit_tuple():
-    """COMPONENT_ORDER 必须为显式 tuple，避免 set 遍历时序不确定。
-
-    backend 的 reload_plugin_subsystems 增量段按它排序遍历——若漏掉类型，
-    必出现某组件在删除清理时被跳过。顺序对齐旧 backend._COMPONENT_ORDER dict。
-    """
-    assert isinstance(kernel.COMPONENT_ORDER, tuple), "COMPONENT_ORDER 必须是 tuple 类型，避免 set 顺序不确定性"
-    # 包含全部组件（与 KNOWN_COMPONENTS 一致 — 单源真理）
+    """增量重载和删除清理共用完整、有序且无重复的组件序列。"""
+    assert isinstance(kernel.COMPONENT_ORDER, tuple)
     assert set(kernel.COMPONENT_ORDER) == kernel.KNOWN_COMPONENTS
-    # 不重复
     assert len(kernel.COMPONENT_ORDER) == len(set(kernel.COMPONENT_ORDER))
-    # 顺序：services → agents → hooks → commands → themes → skills → mcp → lsp → ui → tools → providers → team_templates → model_adapters → loop_policies → hook_policies → storages → serializers → gateways → transports → stream_sinks → engines → agent_runtimes → context_tiers → budget_resolvers → startup_animation
-    assert kernel.COMPONENT_ORDER == (
-        "services",
-        "agents",
-        "hooks",
-        "commands",
-        "themes",
-        "skills",
-        "mcp",
-        "lsp",
-        "ui",
-        "tools",
-        "providers",
-        "team_templates",
-        "model_adapters",
-        "loop_policies",
-        "hook_policies",
-        "storages",
-        "serializers",
-        "gateways",
-        "transports",
-        "stream_sinks",
-        "engines",
-        "agent_runtimes",
-        "context_tiers",
-        "budget_resolvers",
-        "startup_animation",
-    )
-
+    assert kernel.COMPONENT_ORDER == _EXPECTED_ORDER
 
 
 def test_reload_diagnostic_localizes_without_exception_text(tmp_path):
@@ -154,6 +127,7 @@ def test_reload_diagnostic_localizes_without_exception_text(tmp_path):
     reg.register("tools", syntax)
     assert reg.reload(ctx) is False
     assert ctx.error == "SyntaxError"
+    assert ctx.diagnostic is not None
     assert ctx.diagnostic["reason"] == "syntax"
     assert ctx.diagnostic["file"] == "entry.py" and ctx.diagnostic["line"] == 1
 

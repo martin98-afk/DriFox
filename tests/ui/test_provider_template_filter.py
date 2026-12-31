@@ -65,11 +65,15 @@ def test_provider_template_filter(ui_app, qtbot, ui_capture, monkeypatch):
     assert not read("document.querySelector('.pr-catalog').hidden")
     query = "document.querySelector('.pr-search input').value"
     assert read(query) == ""
+    assert read("document.querySelector('.pr-search .field-hint').textContent") == "搜索供应商 / 模型"
+    assert not read("document.querySelector('.pr-search input').hasAttribute('placeholder')")
     click(".pr-search input")
     qtbot.keyClicks(view, "saved")
     qtbot.waitUntil(lambda: read(query) == "saved")
     card.show_provider_wall()
     qtbot.waitUntil(lambda: read(query) == "beta api key")
     assert names() == ["Beta"]
+    assert read("document.querySelector('.pr-search .field-hint').textContent") == "搜索供应商模板"
+    assert read("document.querySelector('.pr-search .field-hint').style.display") == "none"
     card.show_provider_list()
     qtbot.waitUntil(lambda: read(query) == "saved")

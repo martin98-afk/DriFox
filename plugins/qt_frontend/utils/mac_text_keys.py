@@ -34,6 +34,8 @@ from PyQt5.QtWidgets import (
     QTextEdit,
 )
 
+from .ui_event_guard import install_event_guard
+
 # 文本控件（含子类）：按 NSTextView 语义自行处理
 _TEXT_EDITORS = (QLineEdit, QTextEdit, QPlainTextEdit)
 
@@ -197,6 +199,6 @@ def install_guard(app=None):
     if existing is not None:
         return existing
     guard = MacTextKeysGuard(app)
-    app.installEventFilter(guard)
+    install_event_guard(app, QEvent.KeyPress, guard)
     app._drifox_mac_text_keys_guard = guard  # 挂引用，防 GC 后过滤器失效
     return guard

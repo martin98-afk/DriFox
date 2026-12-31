@@ -5,20 +5,20 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import threading
 from contextvars import ContextVar
 from typing import Any, Dict, Optional
 
 from loguru import logger
-from .core.platforms import platforms as catalog
+
 from drifox_zero.sdk import delay_on_main, post_to_main
 
-from .core.attachments import (
-    _gw_str_platform,
-)
-from .core.interaction import build_answer_payload, format_question, parse_answer
-
+from .core.attachments import _gw_str_platform
 from .core.commands import EXCLUDED_TOOLS, GUIDANCE, resolve
+from .core.interaction import build_answer_payload, format_question, parse_answer
 from .core.media import build_user_content
+from .core.message_handler import account_of
+from .core.platforms import platforms as catalog
 
 
 def _pool():
@@ -54,7 +54,7 @@ class GatewayService:
         self._requests = {}  # 未完成的投递 → 本轮订阅清理函数
         # 待答提问：key=f"{platform}:{chat_id}" → {tool_call_id, questions, index, answers, timer}
         # Gateway 是纯文本通道，question 工具的按钮语义改成「发一条选项消息 + 等下一条回复」。
-        self._pending_questions: Dict[str, Dict[str, Any]] = {}
+        self._pending_questions: Dict[tuple, Dict[str, Any]] = {}
 
         logger.info("[GatewayService] 已创建（应用级单例）")
 
@@ -67,15 +67,8 @@ class GatewayService:
         try:
             from .core.manager import create_platform_manager
 
-            async def process_message(
-                session_id: str, text: str, platform: Any, chat_id: str, user_id: str, **kwargs
-            ) -> str:
-                return await self._process_message(session_id, text, platform, chat_id, user_id, **kwargs)
-
-            async def send_message(platform: Any, chat_id: str, content: str, **kwargs) -> Any:
-                return await self._send_message(platform, chat_id, content, **kwargs)
-
-            self._manager = create_platform_manager(process_message, send_message)
+            hold_reload = self._capabilities.hold_reload if self._capabilities is not None else None
+            self._manager = create_platform_manager(self._process_message, self._send_message, hold_reload)
             self._initialized = True
             logger.info("[GatewayService] PlatformManager 就绪")
 
@@ -85,7 +78,7 @@ class GatewayService:
 
     def sync_platforms(self) -> None:
         """运行时组件加载完成后，补启已启用但仍未连接的旧平台。"""
-        if self._manager is None or not self._manager.get_status()["running"]:
+        if self._manager is None or not self._manager.running:
             return
         try:
             for d in catalog.list_platforms():
@@ -123,9 +116,16 @@ class GatewayService:
             self._clear_question_state(key)
         # 先撤销排队项，避免停止当前轮时立刻派发下一轮。
         for future, close in reversed(list(self._requests.items())):
-            close()
-            if not future.done():
-                future.set_result("")
+            try:
+                close()
+            except PermissionError:
+                # 插件撤权时宿主已在回收订阅，旧能力不能再调用。仍须关闭平台循环。
+                logger.debug("[Gateway] 会话订阅已撤销")
+            except Exception:
+                logger.exception("[Gateway] 释放会话订阅失败")
+            finally:
+                if not future.done():
+                    future.set_result("")
         self._requests.clear()
 
     def shutdown(self) -> None:
@@ -134,32 +134,24 @@ class GatewayService:
         manager, self._manager = self._manager, None
         if manager is not None:
             try:
-                manager.shutdown()
+                manager.shutdown(wait=False)
             except Exception as e:  # noqa: BLE001 - 退出路径不抛
                 logger.warning(f"[GatewayService] PlatformManager 关闭失败: {e}")
         self._initialized = False
 
     def start(self) -> bool:
-        """启动（或重新连接）网关服务，返回 manager 是否就绪。
-
-        与 ``ensure_started`` 的区别：那个是进程启动期的一次性初始化（内部已
-        投递 start_all），本方法是用户可见的总开关——初始化过但已停下的服务
-        要能重新连上。首次初始化时不重复投递，避免 "Already running" 噪音。
-        """
-        already_initialized = self._initialized
-        self.ensure_started()
-        manager = self._manager
-        if manager is None:
+        """首次初始化已投递启动；后续切换统一在平台线程按顺序处理。"""
+        if not self._initialized:
+            self.ensure_started()
+            return self._manager is not None
+        if self._manager is None:
             return False
-        if not already_initialized:
-            return True
         try:
-            if not manager.get_status().get("running"):
-                manager.start_all_async()
-        except Exception as e:  # noqa: BLE001 - 状态查询失败按未运行处理
+            self._manager.start_all_async()
+            return True
+        except Exception as e:
             logger.warning(f"[GatewayService] 启动平台失败: {e}")
             return False
-        return True
 
     def legacy_controls(self):
         """旧扫码登录页使用的最小接口，不对外提供管理器和适配器。"""
@@ -213,13 +205,13 @@ class GatewayService:
         return {"ok": False, "error": f"未知动作: {action}"}
 
     def on_config_changed(self, payload):
-        if not self._manager or not self._manager.get_status()["running"]:
+        keys = payload.get("keys") or ()
+        if not self._manager or not self._manager.running or (keys and payload.get("key") != keys[0]):
             return
         name = payload.get("plugin_name", "")
-        source = "plugin:" + name
-        keys = payload.get("keys") or ()
-        if keys and payload.get("key") != keys[0]:
+        if not name:
             return
+        source = "plugin:" + name
         for d in catalog.list_platforms():
             if d.source == source:
                 # 凭据批量保存只重建一次。开关变化沿用原有启停流程。
@@ -260,7 +252,7 @@ class GatewayService:
                 return False
             finally:
                 _switching.reset(token)
-        if self._manager is None or not self._manager.get_status().get("running"):
+        if self._manager is None or not self._manager.running:
             return True
         try:
             if enabled:
@@ -296,30 +288,33 @@ class GatewayService:
     ) -> str:
         """沿用平台线程建立的路由，避免重复计数或丢失群聊身份。"""
         _pid = _gw_str_platform(platform)
-        logger.info(f"[Gateway] Processing message from {_pid}:{user_id}: {text[:50]}...")
+        logger.info("[Gateway] {} 接收消息，路由 {}，{} 字符", _pid, session_id[:8], len(text))
 
-        # 每个请求一条事件队列。网络 I/O 只在平台线程串行执行，主线程不等开卡或收尾。
-        loop = asyncio.get_running_loop()
-        queue = asyncio.Queue()
+        from .core.delivery import DeliveryEvents, deliver
+
+        queue = DeliveryEvents()
         future = concurrent.futures.Future()
-        future.add_done_callback(lambda _: loop.call_soon_threadsafe(queue.put_nowait, None))
+        future.add_done_callback(queue.finish)
         payload = {
-                "text": text,
-                "session_id": session_id,
-                "chat_id": chat_id,
-                "user_id": user_id,
-                "chat_type": chat_type,
-                "message_id": message_id,
-                "platform": _pid,
-                "media_urls": list(kwargs.get("media_urls") or []),
-                "media_types": list(kwargs.get("media_types") or []),
-                "future": future,
-                "progress": lambda event: loop.call_soon_threadsafe(queue.put_nowait, event),
-            }
-        post_to_main(lambda: self._on_gateway_input(payload))
-        from .core.delivery import deliver
-
-        return await deliver(self, platform, chat_id, queue, future)
+            "text": text,
+            "session_id": session_id,
+            "chat_id": chat_id,
+            "user_id": user_id,
+            "chat_type": chat_type,
+            "message_id": message_id,
+            "receipt": kwargs.get("receipt"),
+            "platform": _pid,
+            "media_urls": list(kwargs.get("media_urls") or []),
+            "media_types": list(kwargs.get("media_types") or []),
+            "future": future,
+            "progress": queue.post,
+        }
+        try:
+            post_to_main(lambda: self._on_gateway_input(payload))
+            return await deliver(self, platform, chat_id, queue, future, payload["receipt"])
+        finally:
+            # 取消或投递失败时禁止晚到的回调继续认领、排队；已结束的轮次不受影响。
+            future.cancel()
 
     async def _send_message(self, platform: Any, chat_id: str, content: str, **kwargs) -> Any:
         from drifox_zero.sdk import SendResult
@@ -329,46 +324,24 @@ class GatewayService:
             try:
                 return await adapter.send(chat_id, content)
             except Exception as e:
-                logger.error(f"[Gateway] Send failed: {e}")
-                return SendResult(success=False, error=str(e))
+                logger.error("[Gateway] {} 发送异常 {}", platform, type(e).__name__)
+                return SendResult(success=False, error="平台发送结果未确认")
         logger.warning(f"[Gateway] No adapter for platform {platform}")
         return SendResult(success=False, error="No adapter")
 
     def send_to_platform(self, platform: Any, chat_id: str, content: str, timeout: float = 30.0) -> Any:
-        """同步向指定平台会话发送消息（供插件调用，任意线程安全）。
-
-        与 `_send_message` 的区别：本方法是**公开的插件服务面**，
-        在 PlatformManager 的持久事件循环上调度协程并等待结果，
-        无需插件自行 import asyncio / 持有 manager 单例引用。
-
-        Args:
-            platform: 平台 id（str，如 "feishu"；registry 键）
-            chat_id: 目标会话 id（gateway 会话的 chat_id）
-            content: 消息文本
-            timeout: 等待发送结果的秒数
-
-        Returns:
-            SendResult（success/error 字段可判定结果）。服务未就绪时
-            返回 success=False 的 SendResult，不抛异常。
-        """
+        """在平台循环发送并同步返回 SendResult；未启动、同线程调用或超时均返回失败。"""
         from drifox_zero.sdk import SendResult
 
-        if self._manager is None:
+        manager = self._manager
+        if manager is None:
             return SendResult(success=False, error="Gateway 未启动")
-
-        async def _run() -> Any:
-            return await self._send_message(platform, chat_id, content)
-
         try:
-            loop = getattr(self._manager, "_loop", None)
-            if loop is None or not loop.is_running():
+            if threading.current_thread() is manager._loop_thread:
+                return SendResult(success=False, error="平台线程不能同步等待自身发送")
+            future = manager._schedule_coro(self._send_message(platform, chat_id, content))
+            if future is None:
                 return SendResult(success=False, error="Gateway 事件循环未运行")
-            if getattr(self._manager, "_loop_thread", None):
-                import threading
-
-                if threading.current_thread() is self._manager._loop_thread:
-                    return SendResult(success=False, error="平台线程不能同步等待自身发送")
-            future = asyncio.run_coroutine_threadsafe(_run(), loop)
             return future.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
             logger.warning(f"[Gateway] send_to_platform 超时: {platform}:{chat_id}")
@@ -417,47 +390,45 @@ class GatewayService:
         chat_id: str,
         image_paths: list,
         file_paths: list,
-    ) -> None:
-        """把模型产出的本地附件发回平台。
+    ) -> int:
+        """只统计平台确认成功的原生附件，失败时仅提示文件名。"""
+        from pathlib import Path
 
-        使用平台原生附件接口；失败时告知用户，不上传到外部服务。
-        在平台事件循环上调度执行，不阻塞主线程收尾。
-        """
-        import os as _os
-
-        adapter = self._manager.get_adapter(platform) if self._manager else None
+        manager = self._manager
+        adapter = manager.get_adapter(platform) if manager else None
         if adapter is None:
-            return
+            return 0
+        account = account_of(adapter)
 
-        async def _report_failure(path: str, label: str) -> None:
-            try:
-                await adapter.send(chat_id, f"📎 {label}未发送成功：{_os.path.basename(path)}")
-            except Exception as exc:
-                logger.warning(f"[Gateway] 附件失败提示发送异常: {exc}")
+        def live():
+            return self._manager is manager and manager.get_adapter(platform) is adapter and account_of(adapter) == account
 
-        for path in image_paths:
-            try:
-                result = await adapter.send_image(chat_id, path)
-            except Exception as e:
-                logger.error(f"[Gateway] Image send error: {e}")
-                result = None
-            if not (result and getattr(result, "success", False)):
-                await _report_failure(path, "图片")
-        for path in file_paths:
-            try:
-                result = await adapter.send_file(chat_id, path)
-            except Exception as e:
-                logger.error(f"[Gateway] File send error: {e}")
-                result = None
-            if not (result and getattr(result, "success", False)):
-                await _report_failure(path, "文件")
+        sent = 0
+        for paths, method, label in ((image_paths, "send_image", "图片"), (file_paths, "send_file", "文件")):
+            for path in paths:
+                if not live():
+                    return sent
+                try:
+                    result = await getattr(adapter, method)(chat_id, path)
+                    if result and result.success:
+                        sent += 1
+                        continue
+                except Exception as exc:
+                    logger.warning("[Gateway] {}发送异常 {}", label, type(exc).__name__)
+                if not live():
+                    return sent
+                try:
+                    await adapter.send(chat_id, f"📎 {label}未发送成功：{Path(path).name}")
+                except Exception as exc:
+                    logger.warning("[Gateway] 附件失败提示发送异常 {}", type(exc).__name__)
+        return sent
 
     # ==================== 交互提问（IM 内作答） ====================
 
     _QUESTION_TIMEOUT_SEC = 300  # 超过这个时间没有回复，自动跳过（用户可能去忙别的了）
 
-    def _question_key(self, platform: Any, chat_id: str) -> str:
-        return f"{_gw_str_platform(platform)}:{chat_id}"
+    def _question_key(self, platform: Any, chat_id: str, account: str = "") -> tuple:
+        return _gw_str_platform(platform), chat_id, account
 
     def _on_question_asked(self, data: dict) -> None:
         """worker 发起 question → 发选项消息到平台，记下待答状态（主线程）。"""
@@ -468,10 +439,13 @@ class GatewayService:
         if not questions:
             return
         tool_call_id = str(payload.get("tool_call_id") or "")
-        key = self._question_key(platform, chat_id)
+        account = data.get("account", "")
+        key = self._question_key(platform, chat_id, account)
         # 同一会话不应有两题并发（单 worker 串行）；旧状态残留时先作废，避免答错题
         self._clear_question_state(key)
         state = {
+            "account": account,
+            "source": data.get("source"),
             "answer": payload["answer"],
             "tool_call_id": tool_call_id,
             "questions": questions,
@@ -484,20 +458,17 @@ class GatewayService:
 
     def _present_question(self, platform: Any, chat_id: str, state: dict) -> None:
         """把当前这道题推到平台：优先原生提问卡，失败/不支持退回纯文本选项。"""
-        _ev_loop = getattr(self._manager, "_loop", None) if self._manager else None
-        if not _ev_loop:
-            logger.warning("[Gateway] 提问消息无法发送：事件循环不可用")
+        schedule = getattr(self._manager, "_schedule_coro", None)
+        if schedule is None:
             return
         questions = state["questions"]
         index = state["index"]
         text = format_question(questions, index, len(questions))
         coro = self._present_question_async(
-            _gw_str_platform(platform), chat_id, questions[index], index, len(questions), text
+            _gw_str_platform(platform), chat_id, questions[index], index, len(questions), text, state["account"],
+            source=state.get("source")
         )
-        try:
-            asyncio.run_coroutine_threadsafe(coro, _ev_loop)
-        except Exception as e:
-            logger.error(f"[Gateway] 提问消息发送失败: {e}")
+        schedule(coro)
 
     async def _present_question_async(
         self,
@@ -507,10 +478,16 @@ class GatewayService:
         index: int,
         total: int,
         text: str,
+        account: str = "",
+        *,
+        source=None,
     ) -> None:
         """原生提问卡优先；平台未实现或发送失败时退回文本选项消息。"""
-        adapter = self._manager.get_adapter(platform) if self._manager else None
-        if adapter is not None and hasattr(adapter, "send_question"):
+        manager = self._manager
+        adapter = manager.get_adapter(platform) if manager else None
+        if adapter is None or account_of(adapter) != account or (source is not None and adapter is not source):
+            return
+        if hasattr(adapter, "send_question"):
             try:
                 result = await adapter.send_question(chat_id, question, index, total)
                 if getattr(result, "success", False):
@@ -520,9 +497,10 @@ class GatewayService:
                 )
             except Exception as e:
                 logger.warning(f"[Gateway] 提问卡发送异常，退文本: {e}")
-        await self._send_message(platform, chat_id, text)
+        if self._manager is manager and manager.get_adapter(platform) is adapter and account_of(adapter) == account:
+            await self._send_message(platform, chat_id, text)
 
-    def _arm_question_timeout(self, key: str) -> None:
+    def _arm_question_timeout(self, key: tuple) -> None:
         """为待答提问装超时：到点没回复就按"跳过"收尾，避免 worker 永久阻塞。
 
         多题时会重复调用：旧 timer 必须先停，否则它到期会按旧 answer 列表提前收尾。
@@ -536,20 +514,20 @@ class GatewayService:
         timer = delay_on_main(self._QUESTION_TIMEOUT_SEC * 1000, lambda: self._on_question_timeout(key, timer))
         state["timer"] = timer
 
-    def _on_question_timeout(self, key: str, timer) -> None:
+    def _on_question_timeout(self, key: tuple, timer) -> None:
         state = self._pending_questions.get(key)
         if state is None or state.get("timer") is not timer:
             return
-        logger.warning(f"[Gateway] 提问超时未回答，按跳过处理: {key}")
+        logger.warning("[Gateway] 提问超时未回答，按跳过处理")
         self._finish_question(key, state, skipped=True)
 
-    def _consume_pending_question(self, platform: Any, chat_id: str, user_id: str, text: str) -> bool:
+    def _consume_pending_question(self, platform: Any, chat_id: str, user_id: str, text: str, account="") -> bool:
         """把这条消息当作对未答提问的回复处理。
 
         Returns:
             True 表示已消费（调用方不要再走 AI 对话）。
         """
-        key = self._question_key(platform, chat_id)
+        key = self._question_key(platform, chat_id, account)
         state = self._pending_questions.get(key)
         if state is None:
             return False
@@ -568,7 +546,7 @@ class GatewayService:
         self._finish_question(key, state)
         return True
 
-    def _finish_question(self, key: str, state: dict, skipped: bool = False) -> None:
+    def _finish_question(self, key: tuple, state: dict, skipped: bool = False) -> None:
         """收尾：拼答案回填 worker，清状态与定时器。"""
         self._pending_questions.pop(key, None)
         timer = state.get("timer")
@@ -586,7 +564,7 @@ class GatewayService:
         except Exception as e:
             logger.error(f"[Gateway] 提问答案回填失败: {e}")
 
-    def _clear_question_state(self, key: str) -> None:
+    def _clear_question_state(self, key: tuple) -> None:
         state = self._pending_questions.pop(key, None)
         if state is None:
             return
@@ -605,21 +583,13 @@ class GatewayService:
         message_id = data.get("message_id") or ""
         platform = data["platform"]
         future = data["future"]
+        if future.cancelled():
+            return
         media_urls = data.get("media_urls") or []
         media_types = data.get("media_types") or []
         # 命令响应是静态文本（/model 列表等），必须走 adapter.send 的命令卡片
         # 分支：流式卡片只有 markdown 元素，按钮与交互会丢
         is_command = text.lstrip().startswith("/")
-
-        logger.info(
-            f"[Gateway] Main thread processing: {text[:50]}... (media={len(media_urls)})"
-        )
-
-        # ===== 待答提问拦截：这条消息可能是对上一个 question 的回答 =====
-        if not is_command and self._consume_pending_question(platform, chat_id, user_id, text):
-            if not future.done():
-                future.set_result("")
-            return
 
         try:
             pool = self._capabilities if self._capabilities is not None else _pool()
@@ -629,10 +599,36 @@ class GatewayService:
                 return
             gw_platform = _gw_str_platform(platform)
 
+            manager = self._manager.session_manager
+            route = manager.get_session(data["session_id"])
+            if route is None:
+                raise ValueError("平台会话已失效")
+            receipt = data.get("receipt")
+            account = route.account_key
+            if receipt and receipt.source is not None and (
+                self._manager.get_adapter(gw_platform) is not receipt.source or account_of(receipt.source) != account
+            ):
+                receipt.defer(route)
+                future.set_result("")
+                return
+            if future.cancelled():
+                return
+            if receipt and not receipt.dispatch(route):
+                future.set_result("")
+                return
+            if (
+                not is_command
+                and (not receipt or receipt.expected_sid is None)
+                and self._consume_pending_question(platform, chat_id, user_id, text, account)
+            ):
+                if not future.done():
+                    future.set_result("")
+                return
+
             # 群聊背景：群里未 @机器人 的消息也进了存档（插件侧写入），
             # 当前消息前拼一段最近群消息，让模型知道被叫住之前在聊什么。
             # 命令不注入，否则 "/model" 之类会被前綴打断。
-            if chat_type == "group" and text.strip() and not text.lstrip().startswith("/"):
+            if chat_type == "group" and text.strip() and not is_command:
                 try:
                     from .core.group_history import (
                         format_group_context,
@@ -640,7 +636,7 @@ class GatewayService:
                     )
 
                     _rows = get_group_history_store().recent(
-                        platform, chat_id, limit=20, exclude_message_id=message_id
+                        platform, chat_id, limit=20, exclude_message_id=message_id, account_key=account
                     )
                     _prefix = format_group_context(_rows)
                     if _prefix:
@@ -648,16 +644,12 @@ class GatewayService:
                 except Exception as e:
                     logger.debug(f"[Gateway] 群历史读取失败: {e}")
 
-            manager = self._manager.session_manager
-            route = manager.get_session(data["session_id"])
-            if route is None:
-                raise ValueError("平台会话已失效")
             # /stop 会同步结束当前轮和排队轮，普通消息只需一条命令回执。
-            stopping = text.strip().lower().split(maxsplit=1)[:1] == ["/stop"]
+            stopping = is_command and text.lstrip().split(maxsplit=1)[0].lower() == "/stop"
             if stopping:
                 self._stopping_route = route.session_id
             try:
-                api, reply = resolve(pool, manager, route, text)
+                api, reply = resolve(pool, manager, route, text, receipt=receipt)
             finally:
                 if stopping:
                     self._stopping_route = None
@@ -666,23 +658,39 @@ class GatewayService:
                     future.set_result(reply)
                 return
 
+            if receipt:
+                receipt.begin(route.metadata["chat_session_id"])
             progress = data.get("progress")
-            key = self._question_key(gw_platform, chat_id)
+            key = self._question_key(gw_platform, chat_id, account)
 
             def on_event(event):
                 kind = event["type"]
+                if receipt and kind in ("question_requested", "question_answered"):
+                    try:
+                        receipt.question(kind == "question_requested")
+                    except ValueError:
+                        logger.warning("[Gateway] 无法记录提问状态")
                 if kind in ("run_started", "stream_chunk", "tool_started", "tool_finished"):
                     if progress:
                         progress(event)
                 elif kind == "question_requested":
+                    if progress:
+                        progress({"type": kind})
                     post_to_main(lambda: self._on_question_asked({
-                        "platform": gw_platform, "chat_id": chat_id,
+                        "platform": gw_platform, "chat_id": chat_id, "account": account,
+                        "source": receipt.source if receipt else None,
                         "payload": {"tool_call_id": event["call_id"], "questions": event["questions"],
                                     "answer": api["answer"]},
                     }))
                 elif kind == "question_answered":
+                    if progress:
+                        progress({"type": kind})
                     post_to_main(lambda: self._clear_question_state(key))
                 elif kind in ("run_finished", "run_stopped"):
+                    logger.info(
+                        "[Gateway] {} 路由 {} 收到 {}，成功={}",
+                        gw_platform, route.session_id[:8], kind, bool(event.get("ok")),
+                    )
                     self._requests.pop(future, None)
                     if not event.get("dropped"):
                         post_to_main(lambda: self._clear_question_state(key))

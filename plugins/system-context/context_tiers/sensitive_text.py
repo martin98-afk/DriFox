@@ -93,4 +93,4 @@ class SensitiveTier:
 
 
 def register(registry):
-    registry.register(SensitiveTier())
+    registry["context.tier.register"](SensitiveTier())

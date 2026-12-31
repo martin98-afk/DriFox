@@ -15,7 +15,7 @@
 
 import pytest
 
-from plugins.session_storage.store.session_store import SessionStore
+from plugins.storage_backend.store.session_store import SessionStore
 
 
 @pytest.fixture
@@ -30,7 +30,7 @@ def store(tmp_path):
     except Exception:
         pass
     SessionStore._instance = None
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     try:
         DatabaseManager._instance = None
@@ -41,10 +41,10 @@ def store(tmp_path):
 @pytest.fixture
 def hm(store, tmp_path, monkeypatch):
     """构造 HistoryManager，归档目录重定向到临时目录避免污染真实数据。"""
-    from plugins.session_storage.utils.history_manager import HistoryManager
+    from plugins.storage_backend.utils.history_manager import HistoryManager
 
     # 使用本用例的临时库，避免注册表仍引用上一用例已关闭的 SQLite 实例。
-    monkeypatch.setattr("plugins.conversation_engine.core.conversation.backend.get_session_storage", lambda: store)
+    monkeypatch.setattr("plugins.storage_backend.dependencies.active", lambda: store)
     manager = HistoryManager()
     manager.archive_dir = tmp_path / "archived"
     manager.archive_dir.mkdir(parents=True, exist_ok=True)
@@ -105,8 +105,10 @@ def _seed(hm, sessions: list, lights: list):
     """写入 SQLite 并注入内存轻量记录，_history_loaded 置 True 避免懒加载覆盖。"""
     for s in sessions:
         hm._session_store.save_session(s)
+    # 与首次加载一样，为手工注入的轻量索引记录对应的数据库版本。
+    # 写入后的刷新逻辑会保留未知签名，不能用来初始化索引。
+    hm._db_signature_stored = hm._db_signature()
     hm._history_loaded = True
-    hm._refresh_db_signature()  # 种子数据已经在索引中，避免按提交时间覆盖测试时间。
     hm._history_sessions = list(lights)
     hm._cache_dirty = True
 
@@ -173,7 +175,7 @@ def test_merge_team_single_entry(hm):
 
 def test_merge_team_title_uses_team_task_title(hm, monkeypatch):
     """merge_team=True：团队条目 title 用 run 级任务名，无任务名才回退团队名。"""
-    from plugins.tool_runtime.team.team_manager import TeamManager
+    from plugins.tool_backend.team.team_manager import TeamManager
 
     _seed(
         hm,
@@ -858,7 +860,7 @@ def test_first_question_skips_leader_mail_injection(hm):
 
 
 def test_team_snapshots_merge_once_per_distinct_version(hm, monkeypatch):
-    from plugins.session_storage.utils import history_manager
+    from plugins.storage_backend.utils import history_manager
 
     first = '["plan", {"agent_name":"build","window_id":"w1"}, "plan"]'
     second = '[{"agent_name":"build","window_id":"w1"},{"agent_name":"build","window_id":"w2"},"test"]'

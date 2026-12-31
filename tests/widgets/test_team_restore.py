@@ -3,18 +3,19 @@
 
 覆盖：
 1. tab_manager_window._resolve_tab_team_id：run_id 优先、回落 team_name、非团队空
-2. HistoryCard 团队合并条目（history-manager 插件，按文件路径加载）：
-   teamRestoreRequested 信号存在性、恢复按钮 emit、update_group 成员增量刷新（F6 回归）
+2. 现行历史页团队合并条目的恢复操作、成员展开和增量刷新（F6 回归）
 3. main_widget._on_team_restore_requested：按 run_id 收集会话、创建窗口、
    注入恢复数据、join_team（mock 窗口创建与 history_manager）
 """
 
 import sys
-from pathlib import Path
 
 import pytest
-from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtCore import QEvent
 from PyQt5.QtWidgets import QApplication, QLabel
+
+from tests.main_window_source import method_module
+from tests.widgets.history_web_harness import history as history
 
 
 def _ensure_qapp():
@@ -189,76 +190,46 @@ class TestResolveTabTeamId:
         assert TabManagerWindow._resolve_tab_team_id(_Win()) == ""
 
 
-
-def _load_history_card_module():
-    """按文件路径加载 history-manager 插件的 history_card 模块（目录名带连字符）"""
-    import importlib.util
-
-    path = (
-        Path(__file__).resolve().parents[2]
-        / "plugins" / "history-manager" / "ui" / "history_card.py"
-    )
-    spec = importlib.util.spec_from_file_location("team_restore_history_card", str(path))
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("team_restore_history_card", mod)
-    spec.loader.exec_module(mod)
-    return mod
-
 class TestHistoryCardTeamGroups:
-    """history-manager 插件的团队合并条目（目录名带连字符，按文件路径加载）"""
+    def test_signal_exists(self, history):
+        """视图同时提供恢复按钮和右键恢复入口，绑定到同一团队 RPC。"""
+        history.refresh([_team_entry()])
+        assert callable(history.page.rpc_team)
+        assert history.js("!!button(row('history').querySelector('.chat-actions'),'恢复团队')")
+        history.js("chatMenu(team(),row('history')._item)")
+        [(method, menu)] = history.js("calls.splice(0)")
+        assert method == "menu"
+        restore = next(item for item in menu["items"] if item and item["label"] == "恢复整个团队")
+        history.emit("menu-choice", {"id": menu["id"], "index": restore["index"]})
+        assert history.js("calls") == [["team", {"action": "restore", "run_id": "run-9"}]]
 
-    def test_signal_exists(self):
-        """HistoryCard 应有 teamRestoreRequested 信号"""
-        _ensure_qapp()
-        mod = _load_history_card_module()
-        card = mod.HistoryCard()
-        assert hasattr(card, "teamRestoreRequested")
-        assert "teamRestoreRequested" in [s for s in dir(card) if "teamRestore" in s]
-
-    def test_team_group_card_emits_restore(self):
-        """恢复按钮点击发射 restoreRequested(run_id)"""
-        _ensure_qapp()
-        mod = _load_history_card_module()
-        card = mod._TeamGroupCard(_team_entry())
-        # 直接连接信号捕获参数（不依赖 qtbot）
+    def test_team_group_card_emits_restore(self, history):
+        history.refresh([_team_entry()])
         captured = []
-        card.restoreRequested.connect(captured.append)
-        card.restoreRequested.emit("run-9")
+        history.api["team.session"] = {"restore": lambda run_id: captured.append(run_id) or True}
+        result = history.dispatch("button(row('history').querySelector('.chat-actions'),'恢复团队').click()")
+        assert result["ok"]
         assert captured == ["run-9"]
 
-    def test_team_group_card_update_group_refreshes_members(self):
-        """update_group 增量刷新成员数据（F6 回归：UI 成员 4→1 修复）。
+    def test_team_group_card_update_group_refreshes_members(self, history):
+        """已展开的团队刷新时，人数、成员行和可点击成员要一起增减。"""
+        history.refresh([_team_entry()])
+        history.js("""
+            const count = () => team().querySelector('.member-count').textContent;
+            const names = () => nodes().filter(n=>n._item.kind==='member' && n._item.zone==='recent')
+                .map(n=>n._parts.b.textContent);
+        """)
+        assert history.js("count()") == "1 人"
+        assert history.js("names()") == []
+        assert history.js("team().click(); names()") == ["build"]
+        history.refresh([_team_entry("run-9", ["build", "plan", "review"])])
+        assert history.js("count()") == "3 人"
+        assert history.js("names()") == ["build", "plan", "review"]
+        history.refresh([_team_entry()])
+        assert history.js("count()") == "1 人"
+        assert history.js("names()") == ["build"]
+        assert list(history.page._member_lookup) == ["run-9-build"]
 
-        数据用数据层 merge_team 合并条目（M4 新格式）；成员元信息与
-        展开区成员行必须随 members 变化同步刷新，否则 UI 与实际不一致。
-        """
-        _ensure_qapp()
-        mod = _load_history_card_module()
-        card = mod._TeamGroupCard(_team_entry("run-9", ["build"]))
-        # 默认收起：元信息显示 1 位成员，无成员行
-        texts_1 = [lbl.text() for lbl in card.findChildren(QLabel)]
-        assert any("1人" in t for t in texts_1)
-        assert "build" not in texts_1, "收起状态下不应有成员行"
-
-        # 展开 → 渲染成员行（build 胶囊）
-        card._toggle_members()
-        QApplication.processEvents()
-        texts_2 = [lbl.text() for lbl in card.findChildren(QLabel)]
-        assert "build" in texts_2, "展开后应显示成员行 build"
-
-        # 更新为 build + plan + review 三个成员
-        card.update_group(_team_entry("run-9", ["build", "plan", "review"]))
-        QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        texts_3 = [lbl.text() for lbl in card.findChildren(QLabel)]
-        assert any("3人" in t for t in texts_3), "元信息应刷新为 3 位成员"
-        assert "build" in texts_3 and "plan" in texts_3 and "review" in texts_3, "展开区应刷新为 3 个成员行"
-
-        # 成员减少也应生效（清理后只剩 build）
-        card.update_group(_team_entry("run-9", ["build"]))
-        QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-        texts_4 = [lbl.text() for lbl in card.findChildren(QLabel)]
-        assert any("1人" in t for t in texts_4)
-        assert "build" in texts_4 and "plan" not in texts_4 and "review" not in texts_4, "成员行应随成员减少刷新"
 
 class TestTeamRestoreLogic:
     def test_restore_collects_by_run_id(self):
@@ -281,7 +252,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         # 2 个成员会话（build s1 + plan s2）原样复用，归属原 run_id
@@ -318,7 +289,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         assert len(created) == 2, "应恢复 2 个成员会话"
@@ -363,7 +334,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         # 3 个 agent（build 去重为 1 + plan + review）→ 3 个成员会话
@@ -400,7 +371,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         assert len(created) == 1
@@ -408,13 +379,15 @@ class TestTeamRestoreLogic:
         tm.set_template.assert_not_called()
         assert created[0]["project"] == "proj-x", "project 应透传旧会话记录"
 
-    def test_save_current_session_passes_team_kwargs(self):
+    @pytest.mark.parametrize("connected", [False, True])
+    def test_save_current_session_passes_team_kwargs(self, connected, local_session_client):
         """逐轮保存使用会话自身的团队元数据，普通会话不写入团队字段。"""
         _ensure_qapp()
-        from types import SimpleNamespace
+        from copy import deepcopy
         from unittest.mock import MagicMock
 
-        from plugins.tool_runtime.team.team_manager import set_session_team_meta
+        from plugins.session_backend.core.conversation.chat_session import ChatSession
+        from plugins.tool_backend.team.team_manager import set_session_team_meta
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
@@ -422,22 +395,36 @@ class TestTeamRestoreLogic:
         win._current_project = "默认项目"
         win._get_current_worktree_path.return_value = ""
         win._get_team_members_snapshot_json.return_value = "[]"
-        for name in ("_write_session_history", "_team_kwargs_for_session", "_session_has_history_to_save"):
+        client, backend = local_session_client
+        win.backend = client if connected else None
+        backend._history_manager = win.history_manager
+        backend._session_manager = MagicMock()
+        for name in (
+            "_write_session_history",
+            "_persist_authority",
+            "_team_kwargs_for_session",
+            "_session_has_history_to_save",
+        ):
             setattr(win, name, getattr(OpenAIChatToolWindow, name).__get__(win))
         win._api_usage_kwargs = OpenAIChatToolWindow._api_usage_kwargs
         win._persistable_session_metadata = OpenAIChatToolWindow._persistable_session_metadata
         for sid in ("team", "plain"):
-            session = SimpleNamespace(
-                session_id=sid, is_temp=False, metadata={}, messages=[{"role": "user", "content": "hi"}]
-            )
+            session = ChatSession(messages=[{"role": "user", "content": "hi"}])
+            session.session_id = sid
             if sid == "team":
                 set_session_team_meta(session, run_id="run-rid", name="dev-team", agent="build")
+            source = ChatSession(messages=[{"role": "user", "content": "后端原文"}])
+            source.session_id = sid
+            source.metadata.update(deepcopy(session.metadata))
+            backend._session_manager.get_current_session.return_value = source
+            backend._session_manager.get_all_sessions.return_value = [source]
             win._current_session_id = sid
             win._session_dirty = True
             win.session_manager.get_current_session.return_value = session
             OpenAIChatToolWindow._save_current_session_to_history(win)
             args, kwargs = win.history_manager.update_session_by_id.call_args
             assert args[0] == sid
+            assert args[1] == (source.messages if connected else session.messages)
             assert not win._session_dirty
             if sid == "team":
                 assert kwargs["team_run_id"] == "run-rid"
@@ -463,7 +450,7 @@ class TestTeamRestoreLogic:
         win._is_streaming = False
         win.backend = MagicMock()
         win.backend.engine_state = MagicMock()
-        win.backend.tool_executor = MagicMock()
+        win.backend.tool_resources = MagicMock()
         win._cache_current_session_cards = MagicMock()
         win._batch_cards = []
         win._message_batch = []
@@ -490,7 +477,7 @@ class TestTeamRestoreLogic:
         # project 透传生效：metadata + 窗口 + backend 同步
         assert win.backend.create_session.return_value.metadata["project"] == "proj-x"
         assert win._current_project == "proj-x"
-        win.backend.tool_executor.set_current_project.assert_called_once_with("proj-x")
+        win.backend.tool_resources.set_current_project.assert_called_once_with("proj-x")
 
         # 无 project（空串）→ 回落当前项目（重置 _current_project 模拟新窗口）
         win._current_project = "旧项目"
@@ -514,7 +501,7 @@ class TestTeamRestoreLogic:
             win._session_dirty = False
             win.backend = MagicMock()
             win.backend.engine_state = MagicMock()
-            win.backend.tool_executor = MagicMock()
+            win.backend.tool_resources = MagicMock()
             win._cache_current_session_cards = MagicMock()
             win._batch_cards = []
             win._message_batch = []
@@ -587,7 +574,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         assert len(created) == 4, f"应恢复 4 个成员会话（2 build + plan + review），实际 {len(created)}"
@@ -638,7 +625,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         build_items = [c for c in created if c["agent_name"] == "build"]
@@ -691,7 +678,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         assert len(created) == 3, f"模板 agents 不应重复恢复，应 3 个，实际 {len(created)}"
@@ -736,7 +723,7 @@ class TestTeamRestoreLogic:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         assert len(created) == 3, f"build(有成员) + plan/review(模板兜底) 应 3 个，实际 {len(created)}"
@@ -788,7 +775,7 @@ class TestTeamRestoreLogic:
             tm = MagicMock()
             win._get_team_manager.return_value = tm
             created = _record_restore_creates(win)
-            with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+            with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
                 OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
             return created
 
@@ -830,12 +817,12 @@ class TestTeamRestoreLogic:
         win.history_manager = MagicMock()
         win._get_team_manager = MagicMock()
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             OpenAIChatToolWindow._on_team_restore_requested(win, "")
 
-        win.history_manager.get_team_sessions_by_run_id.assert_not_called(), "空 run_id 不应查询会话"
-        win._get_team_manager.assert_not_called(), "空 run_id 不应触发 TeamManager"
-        win._create_team_member_session.assert_not_called(), "空 run_id 不应创建成员会话"
+        win.history_manager.get_team_sessions_by_run_id.assert_not_called()  # 空 run_id 不应查询会话
+        win._get_team_manager.assert_not_called()  # 空 run_id 不应触发 TeamManager
+        win._create_team_member_session.assert_not_called()  # 空 run_id 不应创建成员会话
 
 
 class TestTeamRestoreIndependence:
@@ -881,7 +868,7 @@ class TestTeamRestoreIndependence:
         # 旧 disband 方法已删除——若有人引用它会抛 AttributeError
         win._disband_current_team_for_restore = MagicMock()
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         # 不应再调用 disband（多团队并存：保留现有团队）
@@ -913,7 +900,7 @@ class TestTeamRestoreIndependence:
         win._get_team_manager.return_value = tm
         created = _record_restore_creates(win)
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         assert created, "恢复必须登记既有成员会话"
@@ -959,57 +946,29 @@ class TestTeamMergedCard:
             "members": members,
         }
 
-    def test_card_click_toggles_expand_not_restore(self):
-        """B-1：点击卡片只切换展开/收起，不再触发 restoreRequested。"""
-        _ensure_qapp()
-        mod = _load_history_card_module()
+    def test_card_click_toggles_expand_not_restore(self, history):
+        history.refresh([self._merged_entry()])
+        history.js("team().click()")
+        assert history.js("row('history')._item.opened") is True
+        assert history.js("!!row('member')")
+        history.js("team().click()")
+        assert history.js("row('history')._item.opened") is False
+        assert not history.js("!!row('member')")
+        assert history.js("calls") == []
 
-        card = mod._TeamGroupCard(self._merged_entry())
-        restored = []
-        card.restoreRequested.connect(restored.append)
-        # 模拟鼠标左键点击卡片空白区
-        from PyQt5.QtGui import QMouseEvent
-        from PyQt5.QtCore import QEvent, QPointF
-        from PyQt5.QtCore import Qt as _Qt
-
-        ev = QMouseEvent(QEvent.MouseButtonPress, QPointF(5, 5), _Qt.LeftButton, _Qt.LeftButton, _Qt.NoModifier)
-        card.mousePressEvent(ev)
-        assert restored == [], "点击卡片不应触发恢复"
-        assert card._members_visible is True, "点击应展开成员列表"
-        # 再次点击 → 收起
-        card.mousePressEvent(ev)
-        assert card._members_visible is False, "再次点击应收起"
-
-    def test_card_expand_shows_member_rows(self):
-        """B-1：展开后渲染成员行（角色+标题），点击成员行发 memberSelected。"""
-        _ensure_qapp()
-        mod = _load_history_card_module()
-
-        card = mod._TeamGroupCard(self._merged_entry())
+    def test_card_expand_shows_member_rows(self, history):
+        history.refresh([self._merged_entry()])
         selected = []
-        card.memberSelected.connect(selected.append)
-        card._toggle_members()
-        texts = [lbl.text() for lbl in card.findChildren(QLabel)]
-        assert "build 会话" in texts and "plan 会话" in texts, "展开后应显示成员标题"
+        history.api["team.session"] = {"enter_member": lambda member, **kw: selected.append(member) or True}
+        history.js("team().click()")
+        for sid, title in (("s1", "build 会话"), ("s2", "plan 会话")):
+            assert history.js(f"row('member','{sid}')._parts.b.getAttribute('aria-description')") == title
+        result = history.dispatch("row('member','s1')._parts.b.click()")
+        assert result["ok"] and len(selected) == 1
+        assert selected[0]["session_id"] == "s1"
 
-        # 触发成员行点击（直接调用槽，模拟 memberSelected 链路）
-        from PyQt5.QtCore import Qt as _QtLeft
-
-        fake_event = type("E", (), {"button": lambda self: _QtLeft.LeftButton})()
-        card._on_member_row_clicked(fake_event, card._members[0], None)
-        assert len(selected) == 1, "成员行点击应发 memberSelected"
-        assert selected[0]["session_id"] == "s1", "应携带成员 session_record"
-
-    def test_card_expand_shows_window_id_suffix_for_same_role(self):
-        """T3 回归：展开区同角色多成员渲染多行 + window_id 后缀（build·w02）。
-
-        场景7：同角色 build 两个成员（window_id 异）→ 展开区应显示
-        build·w02 / build·w03 两行胶囊，与单角色行区分，避免两行都叫
-        "build" 无法辨认。
-        """
-        _ensure_qapp()
-        mod = _load_history_card_module()
-
+    def test_card_expand_shows_window_id_suffix_for_same_role(self, history):
+        """同角色多窗口要以短后缀区分，仍以原始角色名恢复成员。"""
         members = [
             {
                 "session_id": "s1",
@@ -1032,71 +991,57 @@ class TestTeamMergedCard:
                 "last_time": "2026-01-03 10:00:00",
             },
         ]
-        card = mod._TeamGroupCard(self._merged_entry(members=members))
-        card._toggle_members()
-        texts = [lbl.text() for lbl in card.findChildren(QLabel)]
-        # T3 渲染：window_id 前缀 win_ 简写为 w → build·w02 / build·w03
-        assert "build·w02" in texts, f"展开区应显示 build·w02 后缀胶囊，实际: {texts}"
-        assert "build·w03" in texts, f"展开区应显示 build·w03 后缀胶囊，实际: {texts}"
-        # 无 window_id 的成员保持纯角色名（旧格式兼容）
-        assert "plan" in texts, "无 window_id 成员应保持纯角色名"
-        # 标题仍各自渲染（同角色两行不同标题）
-        assert "build 初版" in texts and "build 二版" in texts, "同角色多行应各带独立标题"
+        history.refresh([self._merged_entry(members=members)])
+        history.js("team().click()")
+        for sid, name, title in (
+            ("s1", "build·w02", "build 初版"),
+            ("s2", "build·w03", "build 二版"),
+            ("s3", "plan", "plan 会话"),
+        ):
+            assert history.js(f"row('member','{sid}')._parts.b.textContent") == name
+            assert history.js(f"row('member','{sid}')._parts.b.getAttribute('aria-description')") == title
+        assert history.page._member_lookup["s1"]["agent_name"] == "build"
 
-    def test_archive_button_emits_archive_requested(self):
-        """B-4：归档按钮发 archiveRequested(run_id)。"""
-        _ensure_qapp()
-        mod = _load_history_card_module()
+    def test_existing_suffix_and_single_member_are_preserved(self, history):
+        members = [
+            {"agent_name": "build·w02", "window_id": "win_02", "session_id": "s1"},
+            {"agent_name": "build", "window_id": "win_03", "session_id": "s2"},
+            {"agent_name": "plan", "window_id": "win_04", "session_id": "s3"},
+        ]
+        history.refresh([self._merged_entry(members=members)])
+        assert history.js("state.rows[0].members.map(m=>m.name)") == ["build·w02", "build·w03", "plan"]
 
-        card = mod._TeamGroupCard(self._merged_entry())
+    def test_archive_button_emits_archive_requested(self, history):
+        history.refresh([self._merged_entry()])
         captured = []
-        card.archiveRequested.connect(captured.append)
-        # 直接 emit（按钮 click 已 connect 到 lambda emit）
-        card.archiveRequested.emit("run-9")
+        history.api["team.session"] = {"archive": lambda run_id: captured.append(run_id) or True}
+        result = history.dispatch("button(row('history').querySelector('.chat-actions'),'归档团队').click()")
+        assert result["ok"]
         assert captured == ["run-9"]
 
-    def test_preview_shows_first_question(self):
-        """B-1：预览行显示团队首问。"""
-        _ensure_qapp()
-        mod = _load_history_card_module()
+    def test_preview_shows_first_question(self, history):
+        history.refresh([self._merged_entry(preview="首问：实现登录")])
+        history.js("previewRow = row('history'); showSessionPreview()")
+        [(method, payload)] = history.js("calls")
+        assert method == "session_preview"
+        assert payload["row"]["desc"] == "首问：实现登录"
+        assert history.js("team().getAttribute('aria-description')") == "首问：实现登录"
 
-        card = mod._TeamGroupCard(self._merged_entry(preview="首问：实现登录"))
-        texts = [lbl.text() for lbl in card.findChildren(QLabel)]
-        assert any("首问：实现登录" in t for t in texts), "预览行应显示首问文本"
-
-    def test_mixed_render_queue_places_team_card_inline(self):
-        """B-2：渲染队列中合并条目与普通会话混排（团队卡插入普通条目同位置）。"""
-        _ensure_qapp()
-        mod = _load_history_card_module()
-
-        card = mod.HistoryCard()
-        card._prepare_history_render_queue()
-        # 混入合并条目 + 普通会话（同一日期分组内）
+    def test_mixed_render_queue_places_team_card_inline(self, history):
         merged = self._merged_entry()
         merged["last_time"] = "2026-01-05 10:00:00"
-        card._all_history = [
-            merged,
-            {
-                "session_id": "normal-1",
-                "title": "普通会话",
-                "last_time": "2026-01-05 09:00:00",
-                "message_count": 2,
-                "preview": "hi",
-            },
+        normal = {
+            "session_id": "normal-1",
+            "title": "普通会话",
+            "last_time": "2026-01-05 09:00:00",
+            "message_count": 2,
+            "preview": "hi",
+        }
+        history.refresh([merged, normal])
+        assert history.js("nodes().filter(n=>n._item.zone==='recent').map(n=>[n._item.team,n._item.id])") == [
+            ["run-9", "run-9:默认项目"],
+            ["", "normal-1"],
         ]
-        card._current_index = None
-        card._search_filter = ""
-        card._render_queue.clear()
-        card._prepare_history_render_queue()
-        queue = card._render_queue
-        # 队列中同时存在 team_group 与 session 项，且按 last_time 降序混排
-        types = [q[0] for q in queue if q[0] in ("team_group", "session")]
-        assert "team_group" in types and "session" in types, "合并条目与普通会话应同时入队混排"
-        # 合并条目（10:00）在普通会话（09:00）之前
-        assert types.index("team_group") < types.index("session"), "按 last_time 混排：合并条目在前"
-        # 团队卡 key 应为 run_id
-        team_item = next(q for q in queue if q[0] == "team_group")
-        assert team_item[1]["team_run_id"] == "run-9"
 
     def test_on_team_archive_requested_archives_members(self):
         """B-4：main_widget 归档槽收集成员 → archive_sessions_by_run_id。"""
@@ -1116,7 +1061,7 @@ class TestTeamMergedCard:
         win._current_session_id = "s3"  # 非团队成员 → 不切换新会话
         win._card_manager = MagicMock()
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar") as _mock_infobar:
+        with patch.object(method_module("_on_team_archive_requested"), "InfoBar"):
             OpenAIChatToolWindow._on_team_archive_requested(win, "run-9")
 
         win.history_manager.get_team_sessions_by_run_id.assert_called_once_with("run-9")
@@ -1203,7 +1148,8 @@ class TestTeamMergedCard:
         win._get_team_manager.return_value = MagicMock()
         created = _record_restore_creates(win)
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar"), patch("plugins.qt_frontend.main_widget.TabManagerWindow") as mock_tmw:
+        owner = method_module("_on_team_restore_requested")
+        with patch.object(owner, "InfoBar"), patch.object(owner, "TabManagerWindow") as mock_tmw:
             tmw = MagicMock()
             mock_tmw.get_instance.return_value = tmw
             OpenAIChatToolWindow._on_team_restore_requested(
@@ -1269,7 +1215,7 @@ class TestCommandShortcutDestroyedGuard:
         w.close()
         w.deleteLater()
         # processEvents 不保证派发 DeferredDelete，避免槽跨用例延迟执行。
-        QApplication.sendPostedEvents(w, QEvent.DeferredDelete)
+        QApplication.sendPostedEvents(w, QEvent.Type.DeferredDelete)
         assert _is_sip_deleted(w)
 
     def test_disconnect_command_shortcut_cleanup(self):
@@ -1289,38 +1235,24 @@ class TestCommandShortcutDestroyedGuard:
         # 精确断开保存的 slot（而非全断，避免误伤 destroyed 其他连接）
         win.destroyed.disconnect.assert_called_once_with(win._cmd_shortcuts_destroy_slot)
         assert win._cmd_shortcuts_destroy_connected is False, "连接标记应复位"
-        win._clear_command_shortcuts.assert_called_once(), "应主动清理快捷键"
+        win._clear_command_shortcuts.assert_called_once()  # 应主动清理快捷键
 
     def test_disconnect_cleanup_tolerates_missing_slot(self):
         """F2：无保存 slot（旧实例）时全断兜底，异常容错不抛。"""
-        from types import SimpleNamespace
+        from unittest.mock import MagicMock
 
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
-        class _FakeDestroyed:
-            def __init__(self):
-                self.calls = []
-
-            def disconnect(self, *args):
-                self.calls.append(args)
-
-        clear_calls = []
-
-        def _clear():
-            clear_calls.append(1)
-            raise RuntimeError("wrapped C/C++ object has been deleted")
-
-        win = SimpleNamespace(
-            _cmd_shortcuts_destroy_connected=True,
-            destroyed=_FakeDestroyed(),
-            _clear_command_shortcuts=_clear,
-        )
+        win = MagicMock(spec_set=["destroyed", "_clear_command_shortcuts", "_cmd_shortcuts_destroy_connected"])
+        win._cmd_shortcuts_destroy_connected = True
+        win._clear_command_shortcuts.side_effect = RuntimeError("wrapped C/C++ object has been deleted")
+        assert not hasattr(win, "_cmd_shortcuts_destroy_slot")
 
         OpenAIChatToolWindow._disconnect_command_shortcut_cleanup(win)
 
-        assert win.destroyed.calls == [()], "无保存 slot → 全断兜底"
+        win.destroyed.disconnect.assert_called_once_with()
         assert win._cmd_shortcuts_destroy_connected is False
-        assert len(clear_calls) == 1, "应主动清理快捷键（RuntimeError 被吞）"
+        win._clear_command_shortcuts.assert_called_once()
 
 
 class TestTeamRestoreReuseOriginalRun:
@@ -1360,7 +1292,7 @@ class TestTeamRestoreReuseOriginalRun:
         win._create_team_member_session = MagicMock()
         win.backend, _ = local_session_client
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar"):
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             OpenAIChatToolWindow._on_team_restore_requested(win, "run-1")
 
         win._create_team_member_session.assert_not_called()

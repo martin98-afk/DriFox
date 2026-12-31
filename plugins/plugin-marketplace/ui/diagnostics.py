@@ -100,15 +100,9 @@ def _gate_issues() -> List[str]:
     """从已有管理器读回执，不创建加载器或触发重载。"""
     out: List[str] = []
     try:
-        pm = extensions_plugin_management.PluginManager._instance
-        if pm is None:
-            return out
-        for plugin in pm.list_plugins():
-            status = pm.runtime_snapshot(plugin.name)
-            if not status:
-                continue
+        for name, status in extensions_plugin_management.runtime_snapshots().items():
             if status["state"] == "blocked":
-                out.append(f"- {plugin.name}（已装）: 门禁拦截，组件未加载 —— {status['reason']}")
+                out.append(f"- {name}（已装）: 门禁拦截，组件未加载 —— {status['reason']}")
             for component, reason in status["issues"].items():
                 if status["state"] == "cleanup_failed":
                     label = "清理未完成"
@@ -116,7 +110,7 @@ def _gate_issues() -> List[str]:
                     label = "重载失败，仍用旧版"
                 else:
                     label = "加载异常"
-                out.append(f"- {plugin.name} / {component}：{label} —— {reason}")
+                out.append(f"- {name} / {component}：{label} —— {reason}")
     except Exception as e:
         logger.debug(f"[diagnostics] 读取门禁状态失败: {e}")
     return out

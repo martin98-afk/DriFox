@@ -2,6 +2,9 @@
 
 
 def register_system(services):
+    from drifox_zero.loaders.registration import publish
+
+    publish(services)
     if services.surface == "runtime":
         from .api import register as register_api
 

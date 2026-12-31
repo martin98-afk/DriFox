@@ -5,8 +5,8 @@ from time import perf_counter
 
 import pytest
 
-from plugins.conversation_engine.core.modelmeta import model_capabilities as caps
-from plugins.conversation_engine.core.modelmeta import models_dev_sync
+from plugins.model_backend.core.modelmeta import model_capabilities as caps
+from plugins.model_backend.core.modelmeta import models_dev_sync
 from plugins.qt_frontend.widgets.cards.settings import model_selector_card as picker
 
 

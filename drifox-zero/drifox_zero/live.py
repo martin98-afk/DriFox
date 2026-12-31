@@ -62,7 +62,8 @@ def _hold(handles, undo):
     # 拒绝等待正在写入的对象。全部持有后才开始导出，直到提交或回滚才允许后续写入。
     for handle in handles:
         if handle._gate is not None:
-            if handle._migrating or not handle._gate.acquire(blocking=False):
+            # RLock 允许同线程重入。写入回调中触发的更新也必须等待下一次发布。
+            if handle._gate.locked() or not handle._gate.acquire(blocking=False):
                 raise RuntimeError("共享对象正在写入，保留原版本")
             handle._migrating = True
             undo.callback(handle._release_gate)

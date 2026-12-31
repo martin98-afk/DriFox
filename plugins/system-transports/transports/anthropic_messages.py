@@ -5,7 +5,7 @@
 api.anthropic.com 与按模型硬分流的中转站（典型 OAIPro：gpt 系只认
 chat/completions，claude 系只认 /v1/messages，打错端点报 403）。
 
-分层（对齐 plugins.conversation_engine.contracts.protocol_transport）：
+分层（对齐 plugins.session_backend.contracts.protocol_transport）：
 - 请求组装：OpenAI 形态 api_messages → Anthropic Messages 形态（含角色合并、
   tool_calls ↔ tool_use、tool role ↔ tool_result、多模态 image_url → image）
 - 请求发出：httpx POST + SSE 行读
@@ -398,31 +398,8 @@ def mark_last_message_cacheable(messages: List[Dict[str, Any]]) -> bool:
     return False
 
 
-def _mark_history_cacheable(merged: list[dict], original: list[dict]) -> bool:
-    """在本轮临时提示之前再写一个断点，否则保留上一轮 user（含工具结果）的末块。"""
-    # 序列化会丢弃 _turn_steering、过滤空消息，同角色还会并入同一条消息。
-    # 历史固定反馈已经是可重建的前缀。只为本轮第一个临时提示预留断点，
-    # 同一模板跨轮出现时跳过此前同文的 user 块。
-    users = [m for m in original or () if isinstance(m, dict) and m.get("role") == "user"]
-    for i, item in enumerate(users):
-        if item.get("_turn_steering") is not True or item.get("_historical"):
-            continue
-        note = item.get("content")
-        if not isinstance(note, str) or not note:
-            continue
-        skip = sum(prior.get("content") == note for prior in users[:i])
-        previous = None
-        for message in merged:
-            for block in message["content"]:
-                if message["role"] == "user" and block.get("text") == note:
-                    if skip:
-                        skip -= 1
-                    elif previous is not None:
-                        previous["cache_control"] = dict(CACHE_CONTROL_MARKER)
-                        return True
-                previous = block
-        break
-
+def _mark_history_cacheable(merged: list[dict]) -> bool:
+    """保留上一轮 user（含工具结果）的末块断点。"""
     # 一次追加 ≥20 个位置时，仅靠末块回看已够不到上次写入的断点。
     for message in reversed(merged):
         if message["role"] == "user" and "cache_control" not in message["content"][-1]:
@@ -510,6 +487,42 @@ class AnthropicMessagesStream:
         finally:
             self.close()
 
+    def _records(self, lines: Iterator[str]) -> Iterator[dict | None]:
+        """按 SSE 空行组合分行 JSON，兼容未插空行的单行事件。坏包不能静默跳过。"""
+        pending = []
+        for line in lines:
+            if self._closed:
+                return
+            if line.startswith("data:"):
+                payload = line[5:].removeprefix(" ")
+                if not pending:
+                    if not payload.strip():
+                        continue
+                    if payload.strip() == "[DONE]":
+                        yield None
+                        return
+                    try:
+                        data = json.loads(payload)
+                    except json.JSONDecodeError:
+                        pending.append(payload)
+                        continue
+                    if not isinstance(data, dict):
+                        raise StreamInterruptedError("Anthropic 流式事件格式异常，回复可能不完整。")
+                    yield data
+                else:
+                    pending.append(payload)
+            elif not line and pending:
+                try:
+                    data = json.loads("\n".join(pending))
+                except json.JSONDecodeError as exc:
+                    raise StreamInterruptedError("Anthropic 流式事件损坏，回复可能不完整。") from exc
+                pending.clear()
+                if not isinstance(data, dict):
+                    raise StreamInterruptedError("Anthropic 流式事件格式异常，回复可能不完整。")
+                yield data
+        if pending and not self._closed:
+            raise StreamInterruptedError("Anthropic 流式事件不完整，连接已结束。")
+
     def _parse_sse(self) -> Iterator[StreamEvent]:
         raw_usage: Dict[str, Any] = {}
         stop_reason: Optional[str] = None
@@ -518,25 +531,14 @@ class AnthropicMessagesStream:
         # block index → tool_use id 映射：input_json_delta 只带 index，不带 id
         index_to_tool_id: Dict[int, str] = {}
 
+        initial_inputs: dict[str, dict] = {}
         lines = iter(self._resp.iter_lines())
-        for line in lines:
+        for data in self._records(lines):
             if self._closed:
                 return
-            if not line.startswith("data:"):
-                # 只消费 data 行；event: 行只是类型标签，正文里已含 type
-                continue
-            payload = line[5:].strip()
-            if not payload or payload == "[DONE]":
-                if payload == "[DONE]":
-                    completed = True
-                    break
-                continue
-            try:
-                data = json.loads(payload)
-            except Exception:
-                continue
-            if not isinstance(data, dict):
-                continue
+            if data is None:  # 兼容网关的 [DONE]
+                completed = True
+                break
             etype = str(data.get("type", "") or "")
 
             if etype == "message_start":
@@ -553,6 +555,8 @@ class AnthropicMessagesStream:
                     tool_id = str(block.get("id", "") or "")
                     if index >= 0 and tool_id:
                         index_to_tool_id[index] = tool_id
+                        if isinstance(block.get("input"), dict) and block["input"]:
+                            initial_inputs[tool_id] = block["input"]
                     yield StreamEvent(
                         type="tool_call_begin",
                         tool_call_id=tool_id,
@@ -583,9 +587,11 @@ class AnthropicMessagesStream:
                     partial = str(delta.get("partial_json", "") or "")
                     if partial:
                         saw_output = True
+                        tool_id = index_to_tool_id.get(index, "")
+                        initial_inputs.pop(tool_id, None)
                         yield StreamEvent(
                             type="tool_args_delta",
-                            tool_call_id=str(index_to_tool_id.get(index, "")),
+                            tool_call_id=tool_id,
                             text=partial,
                             index=index,
                         )
@@ -616,6 +622,13 @@ class AnthropicMessagesStream:
             return
         if not completed:
             raise StreamInterruptedError("[连接中断] Anthropic 响应缺少结束标记，已收到的内容可能不完整。")
+        # 某些兼容服务只在块开始事件中给出完整输入。收到分片的调用已从此表移除。
+        for tool_id, arguments in initial_inputs.items():
+            yield StreamEvent(
+                type="tool_call_done",
+                tool_call_id=tool_id,
+                arguments=json.dumps(arguments, ensure_ascii=False, separators=(",", ":")),
+            )
         # 提前 break 会让 httpcore 丢弃尚未读到 EndOfMessage 的 TCP 连接。
         # 仅在宿主连接池能限制尾段等待时尝试复用，独立请求仍按原行为关闭。
         if self._client is None:
@@ -670,6 +683,7 @@ def _usage_from_anthropic(usage: Dict[str, Any], output_key: str = "output_token
         "prompt_tokens": prompt,
         "completion_tokens": output,
         "total_tokens": prompt + output,
+        **({"cost_usd": usage["cost_usd"]} if usage.get("cost_usd") is not None else {}),
         **({"prompt_tokens_details": {"cached_tokens": cache_read}} if cache_read is not None else {}),
         # prompt 已包含这部分输入，保留写入分档供 tracker 展示和计费估算。
         "cache_creation_tokens": cache_creation,
@@ -838,7 +852,7 @@ class AnthropicMessagesTransport:
             if system_prompt and (official or not anth_tools):
                 body["system"] = [{"type": "text", "text": system_prompt, "cache_control": dict(CACHE_CONTROL_MARKER)}]
                 breakpoints += 1
-            if official and _mark_history_cacheable(anth_messages, messages):
+            if official and _mark_history_cacheable(anth_messages):
                 breakpoints += 1
         logger.debug(
             f"[AnthropicCache] model={model} enabled={cache_on} breaks={breakpoints} "
@@ -863,6 +877,12 @@ class AnthropicMessagesTransport:
                     continue
                 headers[str(key).lower()] = value
 
+        control = current_request()
+        if turn := getattr(control, "transport_session", None):
+            body["messages"] = turn.prepare_images(body["messages"], control)
+            if turn.files and turn.files.used:
+                beta = "files-api-2025-04-14"
+                headers["anthropic-beta"] = ",".join(filter(None, (headers.get("anthropic-beta"), beta)))
         owned = None if isinstance(client, httpx.Client) else build_model_http_client()
         try:
             resp = _post_messages(owned if owned is not None else client, url, headers, body, request_observer)
@@ -880,4 +900,4 @@ class AnthropicMessagesTransport:
 
 
 def register(registry):
-    registry.register(AnthropicMessagesTransport())
+    registry["model.transport.register"](AnthropicMessagesTransport())

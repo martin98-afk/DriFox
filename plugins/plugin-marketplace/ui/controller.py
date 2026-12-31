@@ -15,17 +15,19 @@ import os
 import random
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import threading
 import time
 import traceback
 import webbrowser
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 from drifox_zero.deps_loader import check_host_compat, check_platform, host_version_string
@@ -35,11 +37,17 @@ from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 
 from . import cancel as _cancel
 from . import review as grants
-from ._squircle_avatar import extract_initials, name_color, resolve_remote_icon_urls
+from ._squircle_avatar import (
+    _ASSETS_ICON_CANDIDATES,
+    _cache_hit,
+    extract_initials,
+    name_color,
+    resolve_remote_icon_urls,
+)
 from .data import compare_versions
 from .diagnostics import collect_diagnostics
 from .downloads import get_downloads_fetcher
-from .installer import _drifox_dir, get_installer
+from .installer import PluginInstaller, _drifox_dir, get_installer
 from .marketplace_manager import get_marketplace_manager
 from .proxy import detect_system_proxy, get_proxy_config
 from .records import get_records
@@ -54,10 +62,14 @@ _CANCELLED_MARK = "\x00cancelled\x00"
 _DOWNLOADS_LIVE_QUERY_ENABLED = False
 
 _MAX_CONCURRENT_TASKS = 3
+_MAX_ICON_WORKERS = 6
+# 本地操作（卸载/启用/禁用）走独立通道：不占下载槽位，不被批量更新堵住
+_MAX_CONCURRENT_LOCAL_TASKS = 2
+_LOCAL_TASK_KINDS = ("enable", "disable", "uninstall")
 
 _DEV_PLUGINS_DIR = Path(__file__).resolve().parent.parent.parent.parent / "plugins"
 
-# 注册表引用：由 ui/__init__.py 的 register_ui 注入（无 Qt 界面依赖）
+# 注册表引用由 MarketplacePage 初始化时注入，卸载时清除。
 ui_registry = None
 
 # ── 精选分组配置 ────────────────────────────────────────────
@@ -80,16 +92,19 @@ _EXPLORE_GROUP_SIZE = 6
 _PAGE_SIZE = 24
 
 _UI_KIND_LABELS = {
-    "register_floating_card": "浮动卡片",
-    "register_settings_card": "设置卡片",
-    "register_sidebar_item": "侧边栏项",
-    "register_input_button": "输入框按钮",
-    "register_context_menu_action": "右键菜单",
-    "register_content_renderer": "内容渲染器",
-    "register_message_factory": "消息工厂",
-    "register_welcome_tab": "欢迎页签",
-    "register_workspace_page": "工作区页面",
-    "register_slot_entry": "插槽入口",
+    "window": "独立窗口",
+    "card:floating": "浮动卡片",
+    "settings": "设置卡片",
+    "settings-tab": "设置页",
+    "sidebar": "侧边栏项",
+    "toolbar:input": "输入框按钮",
+    "menu": "右键菜单",
+    "message:content": "内容渲染器",
+    "message:factory": "消息工厂",
+    "welcome:tab": "欢迎页签",
+    "workspace:page": "工作区页面",
+    "workbench:page": "工作台页面",
+    "titlebar:list": "标题栏列表",
 }
 
 _PROXY_MODES = (
@@ -110,15 +125,6 @@ _PROXY_PLACEHOLDERS = {
     "selfhost": "https://my-proxy.deno.dev/",
     "http": "http://127.0.0.1:7890",
 }
-
-_ASSETS_ICON_CANDIDATES = (
-    "assets/icon.svg",
-    "assets/icon.png",
-    "assets/logo.svg",
-    "assets/logo.png",
-    "assets/icon_dark.svg",
-    "assets/icon_dark.png",
-)
 
 # ── 工具函数 ────────────────────────────────────────────────
 
@@ -271,10 +277,16 @@ def collect_plugin_contents(plugin_dir: Optional[Path]) -> dict:
         ui_list: list = []
         for call in _ast_calls(ui_init):
             func = call.func
-            if not getattr(func, "attr", "").startswith("register_"):
+            if not call.args or not isinstance(call.args[0], ast.Constant) or call.args[0].value != "register":
                 continue
-            kind = _UI_KIND_LABELS.get(func.attr, func.attr)
-            label = _kw_str(call, "title", "card_id", "type_name")
+            if not ((isinstance(func, ast.Subscript) and isinstance(func.slice, ast.Constant)
+                     and func.slice.value == "ui.slots") or (isinstance(func, ast.Name) and func.id == "slots")):
+                continue
+            slot = _kw_str(call, "slot")
+            if not slot:
+                continue
+            kind = _UI_KIND_LABELS.get(slot, _UI_KIND_LABELS.get(slot.partition(":")[0], slot))
+            label = _kw_str(call, "title", "label", "entry_id")
             ui_list.append(f"{label}（{kind}）" if label else kind)
         if ui_list:
             contents["ui"] = ui_list
@@ -301,57 +313,87 @@ def _is_dark() -> bool:
 _ICON_MAX_BYTES = 64 * 1024
 _ICON_SVG_MAX_BYTES = 256 * 1024
 _ICON_MAX_EDGE = 128
+_ICON_INLINE_EDGE = 512  # 更大的位图只读头部，交给有界队列缩放。
 
 
-def _shrink_icon_bitmap(raw: bytes) -> bytes:
-    """把超大位图缩放到卡片所需分辨率以内，避免整图 base64 下发"""
-    try:
-        from PyQt5.QtCore import QBuffer, QByteArray, Qt
-        from PyQt5.QtGui import QImage
-    except ImportError:
-        return b""
-    img = QImage.fromData(raw)
-    if img.isNull():
-        return b""
+def _icon_source(path: Optional[Path]) -> str | Path:
+    """常规图标首帧即可显示，大位图先保留路径供本页工作队列处理。"""
+    if path is not None and path.suffix.lower() != ".svg":
+        from PyQt5.QtGui import QImageReader
+
+        size = QImageReader(str(path)).size()
+        if max(size.width(), size.height()) > _ICON_INLINE_EDGE:
+            return path
+    return _icon_data_uri(path)
+
+
+def _icon_bitmap(path: Path, size: int) -> tuple[bytes, str]:
+    """小图原样交给页面，大图按显示尺寸解码，JPEG 可在解码阶段抽稀。"""
+    from PyQt5.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt
+    from PyQt5.QtGui import QImageReader
+
+    reader = QImageReader(str(path))
+    source = reader.size()
     edge = _ICON_MAX_EDGE
-    while edge >= 16:
-        scaled = img.scaled(edge, edge, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        ba = QByteArray()
-        buf = QBuffer(ba)
-        buf.open(QBuffer.WriteOnly)
-        ok = scaled.save(buf, "PNG")
-        buf.close()
-        out = bytes(ba)
-        if ok and out and len(out) <= _ICON_MAX_BYTES:
-            return out
+    # 体积达标的动图保留完整帧序列，转成静态 PNG 会丢掉动画。
+    if size <= _ICON_MAX_BYTES and (
+        max(source.width(), source.height()) <= edge or (reader.supportsAnimation() and reader.imageCount() > 1)
+    ):
+        return path.read_bytes(), mimetypes.guess_type(path.name)[0] or "image/png"
+    if source.isValid():
+        edge = min(edge, max(source.width(), source.height()))
+        reader.setScaledSize(source.scaled(edge, edge, Qt.AspectRatioMode.KeepAspectRatio).expandedTo(QSize(1, 1)))
+    reader.setAutoTransform(True)
+    image = reader.read()
+    while not image.isNull():
+        data = QByteArray()
+        buffer = QBuffer(data)
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        if image.save(buffer, "PNG") and 0 < len(data) <= _ICON_MAX_BYTES:
+            return bytes(data), "image/png"
         edge = int(edge * 0.75)
-    return b""
+        if edge < 16:
+            break
+        image = image.scaled(edge, edge, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    return b"", ""
 
 
 def _icon_data_uri(path: Optional[Path]) -> str:
     if path is None:
         return ""
     try:
-        if not path.is_file():
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
             return ""
-        raw = path.read_bytes()
-        if not raw:
+        if path.suffix.lower() == ".svg":
+            if info.st_size > _ICON_SVG_MAX_BYTES:
+                return ""
+            raw, mime = path.read_bytes(), "image/svg+xml"
+        else:
+            raw, mime = _icon_bitmap(path, info.st_size)
+        if not raw or len(raw) > _ICON_SVG_MAX_BYTES:
             return ""
-        is_svg = path.suffix.lower() == ".svg"
-        mime = mimetypes.guess_type(path.name)[0] or ""
-        if is_svg or not mime:
-            mime = "image/svg+xml" if is_svg else "image/png"
-        limit = _ICON_SVG_MAX_BYTES if is_svg else _ICON_MAX_BYTES
-        if len(raw) > limit:
-            if is_svg:
-                return ""
-            raw = _shrink_icon_bitmap(raw)
-            if not raw:
-                return ""
-            mime = "image/png"
         return "data:" + mime + ";base64," + base64.b64encode(raw).decode("ascii")
     except OSError:
         return ""
+
+
+def _valid_downloaded_icon(data: bytes, ext: str) -> bool:
+    """镜像可能以 200 返回 HTML，不能把错误页当成缓存命中。"""
+    if ext == ".svg":
+        from xml.etree import ElementTree
+
+        if len(data) > _ICON_SVG_MAX_BYTES:
+            return False
+        return ElementTree.fromstring(data).tag in ("svg", "{http://www.w3.org/2000/svg}svg")
+
+    from PyQt5.QtCore import QBuffer, QIODevice
+    from PyQt5.QtGui import QImageReader
+
+    buffer = QBuffer()
+    buffer.setData(data)
+    buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+    return not QImageReader(buffer).size().isEmpty()
 
 
 def _resolve_local_icon(plugin_dir: Optional[Path], manifest: Optional[dict], dark: bool) -> Optional[Path]:
@@ -386,13 +428,13 @@ def _resolve_cached_remote_icon(name: str, meta: dict, dark: bool) -> Optional[P
         urls = resolve_remote_icon_urls(meta)
         if not urls:
             return None
-        from . import _squircle_avatar as avatar_mod
-
-        themes = ("dark", "light") if dark else ("light", "dark")
-        for theme in themes:
-            hit = avatar_mod._cache_hit(name, theme)
-            if hit is not None:
-                return hit
+        theme = "dark" if dark else "light"
+        candidates = urls.get(theme) or urls.get("light", [])
+        hit = _cache_hit(name, theme, candidates)
+        if hit is not None:
+            return hit
+        if urls.get("light") and (not urls.get("dark") or urls["dark"] == urls["light"]):
+            return _cache_hit(name, "light" if dark else "dark", candidates)
         return None
     except Exception:
         return None
@@ -485,7 +527,8 @@ class _Emitter(QObject):
     depsDone = pyqtSignal(str, object)
     downloadsFetched = pyqtSignal(object)
     reviewFetched = pyqtSignal(str, str, object, str)  # key, name, manifest, err
-    iconsFetched = pyqtSignal(str, str)  # name, theme
+    iconsFetched = pyqtSignal(str, str, bool)  # name, theme, success
+    iconDecoded = pyqtSignal(str, str, object, str)  # name, theme, path, data URI
 
 
 # ── 控制器 ──────────────────────────────────────────────────
@@ -519,6 +562,7 @@ class MarketplaceController(QObject):
         self._emitter.downloadsFetched.connect(self._on_downloads_fetched)
         self._emitter.reviewFetched.connect(self._on_review_fetched)
         self._emitter.iconsFetched.connect(self._on_icons_fetched)
+        self._emitter.iconDecoded.connect(self._on_icon_decoded)
 
         # 数据
         self._plugin_data: list = []
@@ -527,13 +571,19 @@ class MarketplaceController(QObject):
         self._installed_set: set = set()
         self._version_map: dict = {}
         self._status_map: dict = {}
-        self._local_extras_key = None
-        self._local_extras_cache: list = []
+        self._local_extras_cache: list | None = None
+        self._catalog_source: list | None = None
+        self._catalog: list = []
+        self._counts: dict = {}
+        self._updates: list = []
+        self._counted_filter: str | None = None
+        self._tab_plugins: list = []
+        self._featured_plugins: list = []
         self._explore_sections: list = []
         self._tag_counts: dict = {}
         self._source_counts: dict = {}
         self._source_total: int = 0
-        self._update_count: int = 0
+        self._system_proxy = ""
 
         # 视图状态（由前端 set_view 驱动，随 snapshot 回传，view 销毁重建不丢）
         self._tab: str = "browse"
@@ -580,6 +630,7 @@ class MarketplaceController(QObject):
         # 行状态后台扫描
         self._rs_running: bool = False
         self._rs_pending: bool = False
+        self._rs_pending_force = False
         self._rs_fetch_thread = None
         self._rs_worker = None
 
@@ -587,9 +638,10 @@ class MarketplaceController(QObject):
         self._checking_sources: set = set()
         self._check_thread = None
         self._diagnostics_busy: bool = False
-        self._icon_cache: dict = {}
+        self._icon_cache: dict[tuple[str, bool], str | Path] = {}
         self._icons_fetching: set = set()
         self._icons_failed: set = set()
+        self._pending_icons: deque = deque()
         self._icon_flush_timer: Optional[QTimer] = None
         self._local_path_cache: dict = {}
         self._dl_fetch_thread = None
@@ -605,6 +657,8 @@ class MarketplaceController(QObject):
             self._ever_shown = True
             self._current_filter = "featured"
             self._refresh_local_state()
+        else:
+            self._refresh_row_states()
         self._async_refresh(force=False)
 
     def refresh(self, force: bool = False) -> None:
@@ -655,7 +709,7 @@ class MarketplaceController(QObject):
         if "sort" in f and f["sort"] in self._VALID_SORTS:
             self._sort_mode = str(f["sort"])
         self._page_limit = _PAGE_SIZE
-        self._recompute_view()
+        self._recompute_view(catalog_changed=False)
         self.changed.emit()
 
     def load_more(self) -> dict:
@@ -669,8 +723,11 @@ class MarketplaceController(QObject):
     # ── 市场数据拉取 ────────────────────────────────────────
 
     def _async_refresh(self, force: bool = False) -> None:
-        self._set_loading(True)
+        if force:
+            self._icons_failed.clear()
+            self._refresh_row_states(force=True)
         self._failed_sources = set()
+        self._set_loading(True)
         self._worker_gen += 1
         gen = self._worker_gen
 
@@ -727,8 +784,6 @@ class MarketplaceController(QObject):
         if self._render_pending:
             self._flush_render()
         self._set_loading(False)
-        if not self._all_plugins and not self._loading:
-            self.changed.emit()
 
     def _on_refresh_error(self, err: str, gen: int) -> None:
         logger.warning(f"[Marketplace] 市场拉取错误: {err[:160]}")
@@ -781,64 +836,45 @@ class MarketplaceController(QObject):
     # ── 本地状态 ────────────────────────────────────────────
 
     def _refresh_local_state(self) -> None:
-        """扫描本地已装插件状态并刷新视图（不依赖远程数据）"""
         inst = get_installer()
-        inst_map = inst.get_installed_map()
-        self._installed_set = set(inst_map)
-        self._version_map = inst_map
-        self._status_map = inst.get_status_map()
+        self._apply_local_state(inst.get_installed_map(), inst.get_status_map())
+
+    def _apply_local_state(self, versions: dict, status: dict, extras: list | None = None) -> None:
+        self._installed_set = set(versions)
+        self._version_map = versions
+        self._status_map = status
+        self._local_extras_cache = extras
+        self._local_path_cache.clear()
+        self._icon_cache.clear()
         self._recompute_view()
         self.changed.emit()
 
     def _render_plugins(self, plugins: list, auto_fill: bool = True) -> None:
-        """按最新市场数据刷新全量列表（data_changed 时重建精选/计数）"""
+        """同版本也可能更换来源、平台、权限、展示名或下载量。"""
         del auto_fill
-        self._local_path_cache.clear()
-        self._local_extras_key = None
         for p in plugins:
-            if "_cached_tags" not in p:
-                p["_cached_tags"] = compute_tags(p)
-        inst = get_installer()
-        inst_map = inst.get_installed_map()
-        self._installed_set = set(inst_map)
-        self._version_map = inst_map
-        self._status_map = inst.get_status_map()
-
-        data_changed = not self._all_plugins or not self._plugins_same(self._all_plugins, plugins)
-        if data_changed:
+            p["_cached_tags"] = compute_tags(p)
+        if self._all_plugins is plugins or self._all_plugins != plugins:
             self._all_plugins = plugins
             self._rebuild_explore()
         self._schedule_downloads_fetch(self._all_plugins)
-        self._recompute_view()
-        self.changed.emit()
+        self._refresh_local_state()
 
-    def _view_plugins(self) -> list:
-        return list(self._all_plugins or []) + self._build_local_extra_plugins()
-
-    def _recompute_view(self) -> None:
-        query = self._query.strip().lower()
-        filter_mode = self._current_filter
-        view_plugins = self._view_plugins()
-        matched = [p for p in view_plugins if self._plugin_matches(p, query, filter_mode)]
+    def _recompute_view(self, *, catalog_changed: bool = True) -> None:
+        # 数据、分栏和搜索逐层失效。翻页、进度及图标到达只重新组装当页内容。
+        if catalog_changed or self._catalog_source is not self._all_plugins:
+            extras = self._build_local_extra_plugins()
+            self._catalog = self._all_plugins + extras if extras else self._all_plugins
+            self._catalog_source = self._all_plugins
+            self._counted_filter = None
+            self._refresh_counts()
+        if self._current_filter != self._counted_filter:
+            self._refresh_filter_counts()
+            self._counted_filter = self._current_filter
+        query = self._query.lower()
+        matched = [p for p in self._tab_plugins if self._plugin_matches(p, query)]
         self._apply_sort(matched)
         self._matched = matched
-        self._refresh_filter_counts(view_plugins)
-        self._update_update_badge()
-
-    @staticmethod
-    def _plugins_same(old: list, new: list) -> bool:
-        if old is new:
-            return True
-        if len(old) != len(new):
-            return False
-        for a, b in zip(old, new):
-            if (
-                a.get("name") != b.get("name")
-                or a.get("version") != b.get("version")
-                or a.get("description") != b.get("description")
-            ):
-                return False
-        return True
 
     def _has_update(self, p: dict, installed: bool) -> bool:
         if not installed:
@@ -858,155 +894,69 @@ class MarketplaceController(QObject):
     # ── 本地插件补全 ────────────────────────────────────────
 
     def _build_local_extra_plugins(self) -> list:
-        sm = get_installer().get_status_map()
-        market_names = frozenset(p.get("name", "") for p in self._all_plugins)
-        cache_key = (sm, market_names)
-        if self._local_extras_key == cache_key:
-            return self._local_extras_cache
-        extras = []
-        for name, status in sm.items():
-            if name in market_names:
-                continue
-            meta = self._build_local_meta(name, status)
-            if meta is not None:
-                extras.append(meta)
-        self._local_extras_key = cache_key
-        self._local_extras_cache = extras
-        return extras
-
-    def _build_local_meta(self, name: str, status: str) -> Optional[dict]:
-        path = find_local_plugin_path(name)
-        if path is None:
-            return None
-        meta: dict = {
-            "name": name,
-            "description": "",
-            "version": self._version_map.get(name) or "",
-            "author": "",
-            "license": "",
-            "categories": [],
-            "keywords": [],
-            "homepage": "",
-            "_local_only": True,
-            "_status": status,
-            "_marketplace": "本地",
-            "display_name": {},
-        }
-        try:
-            for _meta_dir in (".drifox-plugin", ".claude-plugin"):
-                mp = path / _meta_dir / "plugin.json"
-                if mp.exists():
-                    m = json.loads(mp.read_text(encoding="utf-8"))
-                    meta["description"] = m.get("description", "")
-                    meta["display_name"] = m.get("display_name") or {}
-                    meta["author"] = (
-                        m.get("author", {}).get("name", "")
-                        if isinstance(m.get("author"), dict)
-                        else m.get("author", "")
-                    )
-                    meta["license"] = m.get("license", "")
-                    meta["categories"] = m.get("categories", []) or []
-                    meta["keywords"] = m.get("keywords", []) or []
-                    meta["homepage"] = m.get("homepage", "")
-                    if isinstance(m.get("capabilities"), list):
-                        meta["capabilities"] = m["capabilities"]
-                    if m.get("icon") is not None:
-                        meta["icon"] = m.get("icon")
-                    if m.get("platforms") is not None:
-                        meta["platforms"] = m.get("platforms")
-                    if m.get("min_host_version") is not None:
-                        meta["min_host_version"] = m.get("min_host_version")
-                    break
-        except Exception:
-            pass
-        meta["_cached_tags"] = compute_tags(meta)
-        return meta
-
-    def _build_local_meta_bg(self, name: str, status: str, version_map: dict) -> Optional[dict]:
-        path = find_local_plugin_path(name)
-        if path is None:
-            return None
-        meta: dict = {
-            "name": name,
-            "description": "",
-            "version": version_map.get(name) or "",
-            "author": "",
-            "license": "",
-            "categories": [],
-            "keywords": [],
-            "homepage": "",
-            "_local_only": True,
-            "_status": status,
-            "_marketplace": "本地",
-            "display_name": {},
-        }
-        try:
-            for _meta_dir in (".drifox-plugin", ".claude-plugin"):
-                mp = path / _meta_dir / "plugin.json"
-                if mp.exists():
-                    m = json.loads(mp.read_text(encoding="utf-8"))
-                    meta["description"] = m.get("description", "")
-                    meta["display_name"] = m.get("display_name") or {}
-                    meta["author"] = (
-                        m.get("author", {}).get("name", "")
-                        if isinstance(m.get("author"), dict)
-                        else m.get("author", "")
-                    )
-                    meta["license"] = m.get("license", "")
-                    meta["categories"] = m.get("categories", []) or []
-                    meta["keywords"] = m.get("keywords", []) or []
-                    meta["homepage"] = m.get("homepage", "")
-                    if isinstance(m.get("capabilities"), list):
-                        meta["capabilities"] = m["capabilities"]
-                    break
-        except Exception:
-            pass
-        meta["_cached_tags"] = compute_tags(meta)
-        return meta
+        if self._local_extras_cache is None:
+            market_names = frozenset(p.get("name", "") for p in self._all_plugins)
+            self._local_extras_cache = self._build_local_extra_plugins_bg(
+                self._status_map, market_names, self._version_map
+            )
+        return self._local_extras_cache
 
     def _build_local_extra_plugins_bg(self, status_map: dict, market_names: frozenset, version_map: dict) -> list:
+        """主线程首屏和后台重扫使用同一份字段，优先复用版本扫描已读取的清单。"""
+        if market_names.issuperset(status_map):
+            return []
+        manifests = get_installer().get_manifest_map()
         extras = []
         for name, status in status_map.items():
-            if name in market_names:
+            if name in market_names or name not in version_map:
                 continue
-            meta = self._build_local_meta_bg(name, status, version_map)
-            if meta is not None:
-                extras.append(meta)
+            manifest = manifests.get(name)
+            if manifest is None:
+                path = find_local_plugin_path(name)
+                manifest = PluginInstaller._read_manifest_at(path) if path is not None else None
+            if not isinstance(manifest, dict):
+                continue
+            meta = {
+                "name": name,
+                "description": manifest.get("description") or "",
+                "version": version_map[name] or "",
+                "author": _authored_by(manifest)[0],
+                "license": manifest.get("license", ""),
+                "categories": manifest.get("categories") or [],
+                "keywords": manifest.get("keywords") or [],
+                "homepage": manifest.get("homepage", ""),
+                "_local_only": True,
+                "_status": status,
+                "_marketplace": "本地",
+                "display_name": manifest.get("display_name") or {},
+            }
+            if isinstance(manifest.get("capabilities"), list):
+                meta["capabilities"] = manifest["capabilities"]
+            for key in ("icon", "platforms", "min_host_version", "category"):
+                if manifest.get(key) is not None:
+                    meta[key] = manifest[key]
+            meta["_cached_tags"] = compute_tags(meta)
+            extras.append(meta)
         return extras
 
     # ── 过滤 / 排序 / 精选分组 ──────────────────────────────
 
-    def _plugin_matches(self, p: dict, query: str, filter_mode: str) -> bool:
-        name = p.get("name", "")
-        display = _display_name(p)
-        if query:
-            if (
-                query not in name.lower()
-                and query not in display.lower()
-                and query not in (p.get("description", "")).lower()
-            ):
-                tags = p.get("_cached_tags", [])
-                if not any(query in str(t).lower() for t in tags):
-                    return False
-        tags = set(p.get("_cached_tags", []) or [])
-        if (self._tags_filtered or self._active_tags) and not (tags & self._active_tags):
+    def _plugin_matches(self, p: dict, query: str) -> bool:
+        tags = p.get("_cached_tags") or ()
+        if (self._tags_filtered or self._active_tags) and self._active_tags.isdisjoint(tags):
             return False
-        source_filter = getattr(self, "_source_filter", "")
-        if source_filter and p.get("_marketplace", "") != source_filter:
+        source = p.get("_marketplace") or ""
+        if self._source_filter and source != self._source_filter:
             return False
-        if self._sources_filtered or self._active_sources:
-            marketplace = p.get("_marketplace", "") or "未知"
-            if marketplace not in self._active_sources:
-                return False
-        installed = name in self._installed_set
-        has_update = self._has_update(p, installed)
-        if filter_mode == "installed" and not installed:
+        if (self._sources_filtered or self._active_sources) and (source or "未知") not in self._active_sources:
             return False
-        if filter_mode == "uninstalled" and installed:
-            return False
-        if filter_mode == "updates" and not has_update:
-            return False
-        return True
+        return (
+            not query
+            or query in p.get("name", "").lower()
+            or query in _display_name(p).lower()
+            or query in (p.get("description") or "").lower()
+            or any(query in str(t).lower() for t in tags)
+        )
 
     def _apply_sort(self, matched: list) -> None:
         mode = getattr(self, "_sort_mode", "default")
@@ -1031,7 +981,8 @@ class MarketplaceController(QObject):
     def _rebuild_explore(self) -> None:
         """精选分组：随机 3 个分类，每组按下载量 Top N；无分类兜底「全部插件」"""
         self._explore_sections = []
-        view_plugins = list(self._all_plugins or [])
+        self._featured_plugins = []
+        view_plugins = self._all_plugins
         if not view_plugins:
             return
         by_cat: dict = {}
@@ -1065,39 +1016,41 @@ class MarketplaceController(QObject):
                 }
             )
 
-    def _refresh_filter_counts(self, view_plugins: list) -> None:
-        fm = self._current_filter
+        # 只在分组改变时建索引。多个分类中的同一张卡片只需要一份内容。
+        by_name = {p.get("name", ""): p for p in view_plugins}
+        names = dict.fromkeys(name for section in self._explore_sections for name in section["plugins"])
+        self._featured_plugins = [by_name[name] for name in names]
 
-        def _in_tab(p: dict) -> bool:
-            name = p.get("name", "")
-            installed = name in self._installed_set
-            if fm == "installed":
-                return installed
-            if fm == "uninstalled":
-                return not installed
-            if fm == "updates":
-                return installed and self._has_update(p, installed)
-            return True
-
-        tab_plugins = [p for p in view_plugins if _in_tab(p)]
+    def _refresh_filter_counts(self) -> None:
+        visible = self._catalog
+        if self._current_filter == "updates":
+            visible = self._updates
+        elif self._current_filter in ("installed", "uninstalled"):
+            installed = self._current_filter == "installed"
+            visible = [p for p in visible if (p.get("name") in self._installed_set) == installed]
+        self._tab_plugins = visible
         sources: dict = {}
         tags: dict = {}
-        for p in tab_plugins:
-            src = p.get("_marketplace", "") or "未知"
+        for p in visible:
+            src = p.get("_marketplace") or "未知"
             sources[src] = sources.get(src, 0) + 1
-            for t in p.get("_cached_tags", []) or []:
-                if t:
-                    tags[t] = tags.get(t, 0) + 1
+            for tag in p.get("_cached_tags") or ():
+                if tag:
+                    tags[tag] = tags.get(tag, 0) + 1
         self._source_counts = sources
-        self._source_total = len(tab_plugins)
+        self._source_total = len(visible)
         self._tag_counts = tags
 
-    def _update_update_badge(self) -> None:
-        pending = 0
-        for p in self._all_plugins or []:
-            if p.get("name") in self._installed_set and self._has_update(p, True):
-                pending += 1
-        self._update_count = pending
+    def _refresh_counts(self) -> None:
+        installed = sum(p.get("name") in self._installed_set for p in self._catalog)
+        self._updates = [p for p in self._all_plugins if self._has_update(p, p.get("name") in self._installed_set)]
+        pending = len(self._updates)
+        self._counts = {
+            "all": len(self._catalog),
+            "installed": installed,
+            "uninstalled": len(self._catalog) - installed,
+            "updates": pending,
+        }
         try:
             from . import sync_sidebar_badge_count
 
@@ -1197,9 +1150,16 @@ class MarketplaceController(QObject):
             return True
         return any(t.get("name") == name for t in self._task_queue)
 
+    def _is_queued(self, task: Optional[dict]) -> bool:
+        """任务是否仍在排队（未开始执行）。按对象身份比较，避免同内容 dict 误判。"""
+        return task is not None and any(t is task for t in self._task_queue)
+
     def _is_cancellable(self, task: Optional[dict]) -> bool:
         if not task:
             return False
+        if self._is_queued(task):
+            # 排队中直接出队即可，任何类型（含卸载）都能取消
+            return True
         token = task.get("token")
         if token is None or not task.get("cancellable"):
             return False
@@ -1218,6 +1178,7 @@ class MarketplaceController(QObject):
         keep_disabled: bool = False,
         reload_ui: bool = False,
         manages_restore: bool = False,
+        batch: bool = False,
     ) -> None:
         task = {
             "manages_restore": manages_restore,
@@ -1230,6 +1191,7 @@ class MarketplaceController(QObject):
             "meta": meta,
             "keep_disabled": keep_disabled,
             "reload_ui": reload_ui,
+            "batch": bool(batch),
             "token": _cancel.CancelToken() if kind in ("install", "update") else None,
             "cancellable": False,
             "progress": None,
@@ -1239,21 +1201,36 @@ class MarketplaceController(QObject):
         self._try_start_next()
         self.changed.emit()
 
+    @staticmethod
+    def _task_bucket(task: dict) -> str:
+        """调度优先级分桶：本地操作 > 手动下载 > 批量更新。"""
+        if task.get("kind") in _LOCAL_TASK_KINDS:
+            return "local"
+        return "batch" if task.get("batch") else "manual"
+
+    def _pick_next_task(self) -> Optional[int]:
+        """按桶优先级取下一个可启动任务的下标；返回 None 表示没有可启动的。"""
+        active_local = sum(1 for t in self._active_tasks.values() if t.get("kind") in _LOCAL_TASK_KINDS)
+        active_download = len(self._active_tasks) - active_local
+        for bucket in ("local", "manual", "batch"):
+            if bucket == "local" and active_local >= _MAX_CONCURRENT_LOCAL_TASKS:
+                continue
+            if bucket != "local" and active_download >= _MAX_CONCURRENT_TASKS:
+                continue
+            for i, task in enumerate(self._task_queue):
+                if self._task_bucket(task) != bucket:
+                    continue
+                if task.get("name", "") in self._active_tasks:
+                    continue
+                return i
+        return None
+
     def _try_start_next(self) -> None:
         while self._task_queue:
-            started = False
-            for i, task in enumerate(self._task_queue):
-                tname = task.get("name", "")
-                if tname in self._active_tasks:
-                    continue
-                if len(self._active_tasks) >= _MAX_CONCURRENT_TASKS:
-                    break
-                self._task_queue.pop(i)
-                self._start_task(task)
-                started = True
+            idx = self._pick_next_task()
+            if idx is None:
                 break
-            if not started:
-                break
+            self._start_task(self._task_queue.pop(idx))
         self._task_active = bool(self._active_tasks)
         self._active_task = next(iter(self._active_tasks.values()), None)
 
@@ -1262,6 +1239,8 @@ class MarketplaceController(QObject):
         self._task_active = True
         self._active_task = task
         self._active_tasks[name] = task
+        # 出队即进行中：推一帧让前端从「排队中…」切回实际阶段文案
+        self.progress.emit(self._task_progress_payload(task))
 
         def _work():
             token = task.get("token")
@@ -1290,6 +1269,7 @@ class MarketplaceController(QObject):
             "progress_text": task.get("progress_text", ""),
             "busy_text": task.get("busy_text", ""),
             "cancellable": self._is_cancellable(task),
+            "queued": self._is_queued(task),
         }
 
     def _on_task_progress(self, task: dict, fraction, text: str) -> None:
@@ -1362,11 +1342,12 @@ class MarketplaceController(QObject):
                 self._active_tasks.pop(name, None)
                 self._active_task = next(iter(self._active_tasks.values()), None)
                 self._task_active = bool(self._active_tasks)
-            if kind == "update":
+            if kind == "update" and not task.get("superseded"):
                 was_disabled = task.get("keep_disabled", False)
                 if not was_disabled:
                     self._reload_plugin_ui_on_gui(name)
-            self.toast.emit({"text": f"{name} 已取消", "tone": "warn"})
+            if not task.get("superseded"):
+                self.toast.emit({"text": f"{name} 已取消", "tone": "warn"})
             self._try_start_next()
             self.changed.emit()
             return
@@ -1458,17 +1439,24 @@ class MarketplaceController(QObject):
         return None
 
     @staticmethod
-    def _installed_grant(name):
+    def _grant_target(name):
         from drifox_zero.plugin_deps import PLUGIN_NAME_RE
 
         if not PLUGIN_NAME_RE.fullmatch(name) or ".." in name:
             return None
         installer = get_installer()
-        for root in (installer._plugins_dir, installer._disabled_dir):
-            path = root / name
-            if path.is_symlink() or not path.is_dir() or not grants.record_path(path).is_file():
+        for attr in ("_plugins_dir", "_disabled_dir"):
+            if (root := getattr(installer, attr, None)) is None:
                 continue
-            manifest = installer._read_manifest_at(path)
+            path = root / name
+            if not path.is_symlink() and path.is_dir() and grants.record_path(path).is_file():
+                return path
+        return None
+
+    @classmethod
+    def _installed_grant(cls, name):
+        if (path := cls._grant_target(name)) is not None:
+            manifest = get_installer()._read_manifest_at(path)
             if isinstance(manifest, dict) and manifest.get("name", name) == name:
                 return path, manifest
         return None
@@ -1570,6 +1558,9 @@ class MarketplaceController(QObject):
         manifest = self._preview_manifest(meta)
         if not isinstance(manifest, dict):
             return False
+        processes = (manifest.get("service_process"), manifest.get("ui_worker"))
+        if any(isinstance(item, dict) and "stdio" in item for item in processes):
+            return False
         caps = manifest.get("capabilities")
         if isinstance(caps, list):
             return len(caps) == 0
@@ -1600,14 +1591,22 @@ class MarketplaceController(QObject):
         manifest = self._preview_manifest(meta)
         return grants.summarize(manifest) if manifest is not None else _unknown_permission_review()
 
+    @classmethod
+    def _update_changes(cls, name, local, manifest, current):
+        # 本地文件可能已被开发工具修改。它不能替代安装时用户确认的授权记录。
+        changes = set(grants.additions(grants.summarize(local), current))
+        if manifest is not None and (target := cls._grant_target(name)) is not None:
+            changes.update(grants.permissions.grant_changes(target, name, manifest))
+        return sorted(changes)
+
     def _build_review(self, name, review):
         review["operation"] = self._review_operations[name]
         review["ticket"] = secrets.token_hex(16)
         if review["operation"] == "update":
             local = get_installer().get_manifest_map().get(name)
             if local:
-                previous = grants.summarize(local)
-                review["added"] = grants.additions(previous, review)
+                manifest = self._preview_manifest(self._find_plugin(name))
+                review["added"] = self._update_changes(name, local, manifest, review)
                 review["previous_version"] = local.get("version")
         dependencies = []
         for meta in self._review_plans[name]:
@@ -1701,6 +1700,8 @@ class MarketplaceController(QObject):
         self._permission_reviews.pop(name)
         if review["operation"] == "local":
             previous = self._local_reviews.pop(name, None)
+            if review.get("invalid_stdio"):
+                return {"ok": False, "message": "请先修复外部运行时或入口声明"}
             if not previous or self._installed_grant(name) != previous or self._is_plugin_task_active(name):
                 return {"ok": False, "message": "本地清单已改变，请重新审查"}
             path, manifest = previous
@@ -1835,12 +1836,12 @@ class MarketplaceController(QObject):
         local = get_installer().get_manifest_map().get(name)
         manifest = meta.get("manifest") if isinstance(meta.get("manifest"), dict) else meta
         declared = self._review_manifest_for(name, meta, manifest)
-        if not local or declared is None or grants.additions(grants.summarize(local), grants.summarize(declared)):
+        if not local or declared is None or self._update_changes(name, local, declared, grants.summarize(declared)):
             return self._request_review(name, "update")
         self._async_update(deepcopy(meta))
         return {"ok": True}
 
-    def _async_update(self, plugin_meta: dict, *, review=None) -> None:
+    def _async_update(self, plugin_meta: dict, *, review=None, batch: bool = False) -> None:
         name = plugin_meta.get("name", "")
         was_disabled = (self._status_map or {}).get(name) in ("disabled", "builtin_disabled")
 
@@ -1863,6 +1864,7 @@ class MarketplaceController(QObject):
             status_color="#FFA726",
             meta=plugin_meta,
             keep_disabled=was_disabled,
+            batch=batch,
         )
         self._mark_cancellable(name)
 
@@ -1910,18 +1912,43 @@ class MarketplaceController(QObject):
         meta = self._find_plugin(name)
         if meta is None:
             return {"ok": False, "message": "插件不存在"}
+        # 同插件还在下载/更新：能取消就先取消（随后卸载立刻接上）；已封盘落位的等它自行结束
+        self._cancel_download_for_uninstall(name)
         self._async_uninstall(meta)
         return {"ok": True}
 
+    def _cancel_download_for_uninstall(self, name: str) -> None:
+        """卸载前清掉同插件的下载/更新任务：排队中的直接出队，运行中的置取消位。"""
+        for i in range(len(self._task_queue) - 1, -1, -1):
+            task = self._task_queue[i]
+            if task.get("name") == name and task.get("kind") in ("install", "update"):
+                self._task_queue.pop(i)
+                token = task.get("token")
+                if token is not None:
+                    token.cancel()
+        task = self._active_tasks.get(name)
+        if task is None or task.get("kind") not in ("install", "update"):
+            return
+        token = task.get("token")
+        if token is None or token.is_sealed:
+            return
+        # 取消是被卸载取代的：取消回调不再把旧版 UI 重新加载回来
+        task["superseded"] = True
+        if token.cancel():
+            task["cancellable"] = False
+            task["busy_text"] = "取消中…"
+            task["progress_text"] = ""
+            self.progress.emit(self._task_progress_payload(task))
+
     def _reload_plugin_ui_on_gui(self, name: str) -> None:
         try:
-
+            from .installer import plugin_control
 
             pm = extensions_manager()
             pm.rescan_plugin(name)
             plugin = pm.get_plugin(name)
-            if plugin is not None and plugin.has_component("ui") and ui_registry is not None:
-                ui_registry.load_plugin(name, plugin.path)
+            if plugin is not None and plugin.has_component("ui"):
+                plugin_control()["reload_ui"](name)
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[Marketplace] 更新后重载插件 UI({name}) 失败（忽略）: {e}")
 
@@ -1939,12 +1966,18 @@ class MarketplaceController(QObject):
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[Marketplace] 全组件补载失败 ({name}, enabled={enabled}): {e}")
 
-    def _unload_plugin_ui_on_gui(self, name: str) -> None:
-        try:
-            if ui_registry is not None:
-                ui_registry.unload_plugin(name)
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[Marketplace] unload_plugin UI({name}) 失败（忽略）: {e}")
+    def _unload_plugin_ui_on_start(self, name: str) -> None:
+        """任务真正开始执行时再在主线程卸载插件 UI（排队期间界面保持不动）。
+
+        旧实现提交任务时就在 GUI 线程同步卸载：任务排在下载队列后面时用户会看到
+        插件界面先消失、卡片长时间停在「卸载中…」但目录还在。改为 worker 开始时
+        经 plugin.control.unload_ui 投递主线程卸载（与安装/更新同一通道）。
+        主线程未确认卸载完成时中止，避免目录删除后旧 QWidget 悬空。
+        """
+        from .installer import plugin_control
+
+        if not plugin_control()["unload_ui"](name, timeout=10.0):
+            raise RuntimeError(f"{name} 界面未完成卸载，操作已中止")
 
     def _async_enable(self, plugin_meta: dict) -> None:
         name = plugin_meta.get("name", "")
@@ -1961,12 +1994,16 @@ class MarketplaceController(QObject):
 
     def _async_disable(self, plugin_meta: dict) -> None:
         name = plugin_meta.get("name", "")
-        self._unload_plugin_ui_on_gui(name)
         was_builtin = (self._status_map or {}).get(name) == "builtin_enabled"
+
+        def disable():
+            self._unload_plugin_ui_on_start(name)
+            return get_installer().disable(name)
+
         self._submit_task(
             kind="disable",
             name=name,
-            fn=lambda n=name: get_installer().disable(n),
+            fn=disable,
             busy_text="禁用中…",
             status_text="禁用中…",
             status_color="#FF9800",
@@ -1975,11 +2012,15 @@ class MarketplaceController(QObject):
 
     def _async_uninstall(self, plugin_meta: dict) -> None:
         name = plugin_meta.get("name", "")
-        self._unload_plugin_ui_on_gui(name)
+
+        def uninstall():
+            self._unload_plugin_ui_on_start(name)
+            return get_installer().uninstall(name)
+
         self._submit_task(
             kind="uninstall",
             name=name,
-            fn=lambda n=name: get_installer().uninstall(n),
+            fn=uninstall,
             busy_text="卸载中…",
             status_text="卸载中…",
             status_color="#F44336",
@@ -2046,7 +2087,7 @@ class MarketplaceController(QObject):
                 skipped.append(name)
                 continue
             current = grants.summarize(manifest)
-            added = grants.additions(grants.summarize(local), current)
+            added = self._update_changes(name, local, manifest, current)
             batch.checks[name] = current if added else None
             if added:
                 changes.append({
@@ -2076,7 +2117,7 @@ class MarketplaceController(QObject):
                     or self._review_key(candidates[name]) != self._review_key(batch.targets[name])):
                 return expired
         for name, check in batch.checks.items():
-            self._async_update(batch.targets[name], review=check)
+            self._async_update(batch.targets[name], review=check, batch=True)
         return {"ok": True, "message": f"已加入更新队列：{len(batch.checks)} 个插件"}
 
     def cancel(self, name: str) -> dict:
@@ -2085,21 +2126,21 @@ class MarketplaceController(QObject):
 
     # ── 行状态刷新 ──────────────────────────────────────────
 
-    def _refresh_row_states(self) -> None:
+    def _refresh_row_states(self, *, force: bool = False) -> None:
         if self._rs_running:
             self._rs_pending = True
+            self._rs_pending_force |= force
             return
         self._rs_running = True
-        all_plugins = list(self._all_plugins)
-        market_names = frozenset(p.get("name", "") for p in all_plugins)
+        market_names = frozenset(p.get("name", "") for p in self._all_plugins)
 
         def _work():
             try:
                 inst = get_installer()
-                inst_map = inst.get_installed_map()
+                inst_map = inst.get_installed_map(use_cache=False) if force else inst.get_installed_map()
                 status_map = inst.get_status_map()
                 extras = self._build_local_extra_plugins_bg(status_map, market_names, inst_map)
-                self._emitter.statesScanned.emit((inst_map, status_map, extras))
+                self._emitter.statesScanned.emit((inst_map, status_map, extras, market_names))
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[Marketplace] 行状态扫描失败: {e}")
                 self._emitter.statesScanned.emit(None)
@@ -2111,31 +2152,31 @@ class MarketplaceController(QObject):
     def _on_row_states_scanned(self, result) -> None:
         self._rs_running = False
         if self._rs_pending:
-            self._rs_pending = False
-            self._refresh_row_states()
+            force = self._rs_pending_force
+            self._rs_pending = self._rs_pending_force = False
+            self._refresh_row_states(force=force)
             return
         if result is None:
             return
-        inst_map, status_map, extras = result
-        self._installed_set = set(inst_map)
-        self._version_map = inst_map
-        self._status_map = status_map
-        self._local_path_cache.clear()
-        market_names = frozenset(p.get("name", "") for p in self._all_plugins)
-        self._local_extras_key = (status_map, market_names)
-        self._local_extras_cache = extras
-        self._recompute_view()
-        self.changed.emit()
+        inst_map, status_map, extras, market_names = result
+        if market_names != frozenset(p.get("name", "") for p in self._all_plugins):
+            # 扫描期间市场清单变化，不能把刚上架的插件再作为本地插件追加。
+            self._refresh_row_states()
+            return
+        self._apply_local_state(inst_map, status_map, extras)
 
     # ── 代理 ────────────────────────────────────────────────
 
     def proxy_payload(self) -> dict:
         proxy = get_proxy_config()
+        # macOS 的探测会启动 scutil 进程，浏览和搜索无需刷新隐藏页的地址。
+        if self._tab == "proxy":
+            self._system_proxy = detect_system_proxy() or ""
         return {
             "enabled": bool(proxy.enabled),
             "mode": proxy.mode,
             "address": proxy.address,
-            "system_proxy": detect_system_proxy() or "",
+            "system_proxy": self._system_proxy,
             "modes": [{"value": v, "label": label} for v, label in _PROXY_MODES],
             "texts": dict(_PROXY_TEXTS),
             "placeholders": dict(_PROXY_PLACEHOLDERS),
@@ -2198,7 +2239,6 @@ class MarketplaceController(QObject):
 
     def _records_payload(self) -> list:
         out = []
-        now = time.time()
         for rec in get_records().get(limit=50):
             meta = rec.get("meta") or {}
             ts = rec.get("time", 0) or 0
@@ -2360,8 +2400,6 @@ class MarketplaceController(QObject):
         if not mgr.remove_source(name):
             return {"ok": False, "message": "移除失败"}
         self._plugin_data = [p for p in self._plugin_data if p.get("_marketplace") != name]
-        if self._all_plugins:
-            self._all_plugins = [p for p in self._all_plugins if p.get("_marketplace") != name]
         self._render_plugins(self._plugin_data)
         self._async_refresh(force=False)
         return {"ok": True, "message": f"已移除 {name}"}
@@ -2535,7 +2573,11 @@ class MarketplaceController(QObject):
         if not isinstance(url, str) or not url.startswith(("http://", "https://")):
             return {"ok": False}
         try:
-            webbrowser.open(url)
+            from drifox_zero.sdk import caps_for
+
+            route = caps_for("ui.url.open", surface="ui")
+            if not (route(url) if route else webbrowser.open(url)):
+                return {"ok": False}
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[Marketplace] 打开链接失败: {e}")
             return {"ok": False}
@@ -2573,23 +2615,29 @@ class MarketplaceController(QObject):
         return plat_ok, reason
 
     def _kickoff_icons(self, plugins: list) -> None:
-        """为缺少本地/缓存图标的可见插件后台拉取远程图标（按主题）"""
-        from . import _squircle_avatar as avatar_mod
-        from ._squircle_avatar import _ICON_CACHE_EXTS
-
+        """只保留本页缺失的图标，切换视图后不再启动旧页的排队任务。"""
+        self._pending_icons.clear()
+        if not plugins:
+            return
         dark = _is_dark()
         theme = "dark" if dark else "light"
-        tasks = []
-        for p in plugins or []:
-            name = p.get("name", "") or ""
-            if not name:
+        seen = set()
+        for p in plugins:
+            name = p.get("name")
+            key = (name, theme)
+            if not name or name in seen or key in self._icons_fetching:
                 continue
-            local_path = self._local_path(name)
-            if local_path is not None and _resolve_local_icon(local_path, p, dark) is not None:
-                continue
-            if any(
-                avatar_mod._cache_hit(name, t) is not None for t in (("dark", "light") if dark else ("light", "dark"))
-            ):
+            seen.add(name)
+            # 快照已缓存本地和远程探测结果（含空值），无需重复查盘。
+            cache_key = (name, dark)
+            cached = self._icon_cache.get(cache_key)
+            if cached is None:
+                cached = self._read_icon(p, name, dark)
+                if cached:
+                    self._icon_cache[cache_key] = cached
+            if isinstance(cached, Path):
+                self._pending_icons.append((name, theme, cached))
+            if cached or key in self._icons_failed:
                 continue
             urls = resolve_remote_icon_urls(p)
             if not urls:
@@ -2597,97 +2645,121 @@ class MarketplaceController(QObject):
             candidates = urls.get(theme) or urls.get("light", [])
             if isinstance(candidates, str):
                 candidates = [candidates]
-            candidates = [u for u in candidates if u]
-            if not candidates:
-                continue
-            key = (name, theme)
-            if key in self._icons_fetching or key in self._icons_failed:
-                continue
-            self._icons_fetching.add(key)
-            tasks.append((name, theme, candidates))
-        for name, theme, candidates in tasks:
-            threading.Thread(
-                target=self._fetch_icon_worker,
-                args=(name, theme, candidates),
-                daemon=True,
-                name=f"marketplace-icon-{name}",
-            ).start()
+            if candidates:
+                self._pending_icons.append((name, theme, candidates))
+        self._start_icon_workers()
+
+    def _start_icon_workers(self) -> None:
+        while self._pending_icons and len(self._icons_fetching) < _MAX_ICON_WORKERS:
+            name, theme, source = self._pending_icons.popleft()
+            self._icons_fetching.add((name, theme))
+            try:
+                threading.Thread(
+                    target=self._decode_icon_worker if isinstance(source, Path) else self._fetch_icon_worker,
+                    args=(name, theme, source),
+                    daemon=True,
+                    name=f"marketplace-icon-{name}",
+                ).start()
+            except RuntimeError:
+                self._icons_fetching.discard((name, theme))
+                break
+
+    def _decode_icon_worker(self, name: str, theme: str, path: Path) -> None:
+        try:
+            uri = _icon_data_uri(path)
+        except Exception:
+            uri = ""
+        try:
+            self._emitter.iconDecoded.emit(name, theme, path, uri)
+        except RuntimeError:
+            pass  # 页面已销毁
+
+    def _on_icon_decoded(self, name: str, theme: str, path: Path, uri: str) -> None:
+        self._icons_fetching.discard((name, theme))
+        self._start_icon_workers()
+        key = (name, theme == "dark")
+        # 清单刷新会丢弃原 Path 对象。即使路径字符串相同，也不能复用刷新前的解码结果。
+        current = self._icon_cache.get(key)
+        if current is path:
+            self._icon_cache[key] = uri
+        if isinstance(current, Path):
+            self._queue_icon_update(4)
 
     def _fetch_icon_worker(self, name: str, theme: str, candidates: list) -> None:
-        """按候选 URL + 代理配置拉取图标并写缓存"""
+        """后台下载并验证候选，成功与失败都回主线程释放并发名额。"""
         from . import _squircle_avatar as avatar_mod
-        from ._squircle_avatar import _ICON_CACHE_EXTS
 
-        mgr = get_marketplace_manager()
+        success = False
         for url in candidates:
             try:
-                resp = mgr._http_get(url, timeout=8, follow_redirects=True)
-                data = resp.content
+                data = get_marketplace_manager()._http_get(url, timeout=8, follow_redirects=True).content
                 if not data:
                     continue
                 ext = Path(urlparse(url).path).suffix.lower()
-                if ext not in _ICON_CACHE_EXTS:
+                if ext not in avatar_mod._ICON_CACHE_EXTS:
                     ext = ".svg"
+                if not _valid_downloaded_icon(data, ext):
+                    continue
                 cache = avatar_mod._icon_cache_dir() / f"{name}__{theme}{ext}"
                 cache.parent.mkdir(parents=True, exist_ok=True)
                 cache.write_bytes(data)
-                self._emitter.iconsFetched.emit(name, theme)
-                return
-            except Exception:  # noqa: BLE001
+                success = True
+                break
+            except Exception:
                 continue
-        self._icons_failed.add((name, theme))
+        try:
+            self._emitter.iconsFetched.emit(name, theme, success)
+        except RuntimeError:
+            pass  # 页面已销毁
 
-    def _on_icons_fetched(self, name: str, theme: str) -> None:
-        """合并短时间内到达的图标下载，避免逐张全量重推快照"""
+    def _on_icons_fetched(self, name: str, theme: str, success: bool = True) -> None:
+        """合并短时间内到达的图标下载，避免逐张全量重推快照。"""
         self._icons_fetching.discard((name, theme))
-        for key in list(self._icons_fetching):
-            if key[0] == name:
-                self._icons_fetching.discard(key)
-        self._icon_cache.clear()
+        self._start_icon_workers()
+        if not success:
+            self._icons_failed.add((name, theme))
+            return
+        # 共享明暗主题图片的插件可命中另一主题的缓存。
+        self._icon_cache.pop((name, True), None)
+        self._icon_cache.pop((name, False), None)
+        self._queue_icon_update(150)
+
+    def _queue_icon_update(self, delay: int) -> None:
         if self._icon_flush_timer is None:
             self._icon_flush_timer = QTimer(self)
             self._icon_flush_timer.setSingleShot(True)
-            self._icon_flush_timer.setInterval(150)
             self._icon_flush_timer.timeout.connect(self._flush_icon_update)
-        if not self._icon_flush_timer.isActive():
-            self._icon_flush_timer.start()
+        if not self._icon_flush_timer.isActive() or self._icon_flush_timer.remainingTime() > delay:
+            self._icon_flush_timer.start(delay)
 
     def _flush_icon_update(self) -> None:
         self.changed.emit()
 
     def _icon_for(self, p: dict, name: str) -> str:
         dark = _is_dark()
+        key = (name, dark)
+        if key not in self._icon_cache:
+            self._icon_cache[key] = self._read_icon(p, name, dark)
+        cached = self._icon_cache[key]
+        return cached if isinstance(cached, str) else ""
+
+    def _read_icon(self, p: dict, name: str, dark: bool) -> str | Path:
         local_path = self._local_path(name)
-        key = (name, str(local_path) if local_path else "", dark)
-        if key in self._icon_cache:
-            return self._icon_cache[key]
         data = ""
         try:
             if local_path is not None:
                 inst = get_installer()
                 manifest = getattr(inst, "_manifest_cache", {}).get(name)
                 if manifest is None:
-                    manifest = self._read_manifest_quick(local_path)
+                    manifest = PluginInstaller._read_manifest_at(local_path)
                 icon_path = _resolve_local_icon(local_path, manifest, dark)
-                data = _icon_data_uri(icon_path)
+                data = _icon_source(icon_path)
             if not data:
                 cached = _resolve_cached_remote_icon(name, p, dark)
-                data = _icon_data_uri(cached)
+                data = _icon_source(cached)
         except Exception:
             data = ""
-        self._icon_cache[key] = data
         return data
-
-    @staticmethod
-    def _read_manifest_quick(plugin_dir: Path) -> Optional[dict]:
-        try:
-            for meta_dir in (".drifox-plugin", ".claude-plugin"):
-                mp = plugin_dir / meta_dir / "plugin.json"
-                if mp.exists():
-                    return json.loads(mp.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-        return None
 
     def _plugin_payload(self, p: dict) -> dict:
         name = p.get("name", "") or ""
@@ -2708,17 +2780,19 @@ class MarketplaceController(QObject):
         downloads = downloads if isinstance(downloads, int) and downloads >= 0 else None
         task = self._task_for(name)
         busy = task is not None
+        queued = self._is_queued(task) if task is not None else False
         busy_text = (task.get("progress_text") or task.get("busy_text") or "") if task else ""
         cancellable = self._is_cancellable(task) if task else False
         progress = task.get("progress") if task else None
+        display = _display_name(p)
         try:
-            initial = extract_initials(_display_name(p) or name)
+            initial = extract_initials(display or name)
             color = name_color(name) if name else "rgba(128,128,128,0.5)"
         except Exception:
             initial, color = (name[:1] or "?"), "rgba(128,128,128,0.5)"
         return {
             "name": name,
-            "display": _display_name(p),
+            "display": display,
             "description": p.get("description", "") or "",
             "version": str(p.get("version", "") or ""),
             "author": author_name,
@@ -2743,6 +2817,7 @@ class MarketplaceController(QObject):
             "local_version": str(local_ver or ""),
             "status": str(status or ""),
             "busy": bool(busy),
+            "queued": bool(queued),
             "busy_text": busy_text,
             "cancellable": bool(cancellable),
             "progress": progress,
@@ -2758,34 +2833,15 @@ class MarketplaceController(QObject):
         列表 payload 按页下发（`_PAGE_SIZE`），避免几百个插件一次性做图标
         解析 + JSON 传输 + 前端全量建 DOM；`matched` 仍保留全量名字。
         """
-        self._recompute_view()
-        view_plugins = self._view_plugins()
-        matched = self._matched
+        if self._catalog_source is not self._all_plugins:
+            self._recompute_view()
+        matched_names = [p.get("name", "") for p in self._matched]
         featured = self._current_filter == "featured"
-        matched_names = [p.get("name", "") for p in matched]
-        if featured:
-            # 精选页只渲染 explore 分组点名的卡片，不能被分页窗口截断
-            by_name = {p.get("name", ""): p for p in view_plugins}
-            wanted = []
-            seen = set()
-            for sec in self._explore_sections:
-                for n in sec.get("plugins", []) or []:
-                    if n in by_name and n not in seen:
-                        seen.add(n)
-                        wanted.append(n)
-            payloads = [self._plugin_payload(by_name[n]) for n in wanted]
-            has_more = False
-        else:
-            page = matched[: max(_PAGE_SIZE, self._page_limit)]
-            payloads = [self._plugin_payload(p) for p in page]
-            has_more = len(matched) > len(payloads)
-        self._kickoff_icons(view_plugins if featured else page)
-        installed_count = sum(1 for p in view_plugins if p.get("name", "") in self._installed_set)
-        updates = [
-            p.get("name", "")
-            for p in view_plugins
-            if p.get("name", "") in self._installed_set and self._has_update(p, True)
-        ]
+        page = self._featured_plugins if featured else self._matched[: max(_PAGE_SIZE, self._page_limit)]
+        payloads = [self._plugin_payload(p) for p in page]
+        has_more = not featured and len(self._matched) > len(page)
+        self._kickoff_icons(page if self._tab == "browse" else [])
+        updates = [p.get("name", "") for p in self._updates]
         return {
             "tab": self._tab,
             "filter": self._current_filter,
@@ -2803,12 +2859,7 @@ class MarketplaceController(QObject):
             "matched_total": len(matched_names),
             "has_more": has_more,
             "explore": list(self._explore_sections),
-            "counts": {
-                "all": len(view_plugins),
-                "installed": installed_count,
-                "uninstalled": len(view_plugins) - installed_count,
-                "updates": len(updates),
-            },
+            "counts": dict(self._counts),
             "updates": updates,
             "update_count": len(updates),
             "tag_counts": dict(self._tag_counts),
@@ -2835,6 +2886,7 @@ class MarketplaceController(QObject):
         self._active_task = None
 
     def _cleanup_fetch_worker(self) -> None:
+        self._pending_icons.clear()
         self._worker_gen += 1
         self._fetch_worker = None
 

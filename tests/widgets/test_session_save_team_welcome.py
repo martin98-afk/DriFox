@@ -35,33 +35,12 @@
 
 import ast
 import sys
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-
-_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
-
-
-def _load_module_ast() -> ast.Module:
-    return ast.parse(_SRC_PATH.read_text(encoding="utf-8"), filename=str(_SRC_PATH))
-
-
-def _get_class(tree: ast.Module, class_name: str) -> ast.ClassDef:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == class_name:
-            return node
-    raise AssertionError(f"未找到类 {class_name}")
-
-
-def _get_method(cls: ast.ClassDef, name: str) -> ast.FunctionDef:
-    for node in cls.body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return node
-    raise AssertionError(f"未找到方法 {cls.name}.{name}")
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from tests.main_window_source import method_module, method_node
 
 
 def _source_contains(method: ast.FunctionDef, text: str) -> bool:
@@ -97,9 +76,7 @@ class TestWelcomeCardTeamFilter:
         的 _auto_save 走「新会话首次入库」，team_* 全空 → 成员会话副本混进
         欢迎卡片「最近会话」（5 个窗口一次解散产出 5 条）。
         """
-        tree = _load_module_ast()
-        cls = _get_class(tree, "OpenAIChatToolWindow")
-        method = _get_method(cls, "_handle_team_leave")
+        method = method_node("_handle_team_leave")
         src = ast.unparse(method)
         save_pos = src.find("_auto_save_current_session")
         clear_pos = src.find("self._team_run_id")
@@ -109,9 +86,7 @@ class TestWelcomeCardTeamFilter:
 
     def test_switch_to_session_syncs_team_markers(self):
         """_switch_to_session_by_id 加载会话后必须同步团队标记（F4）"""
-        tree = _load_module_ast()
-        cls = _get_class(tree, "OpenAIChatToolWindow")
-        method = _get_method(cls, "_switch_to_session_by_id")
+        method = method_node("_switch_to_session_by_id")
         assert _source_contains(method, "_sync_team_markers_from_record"), (
             "_switch_to_session_by_id 缺少 F4 团队标记同步，加载团队会话后"
             "_team_run_id 未恢复 → 后续保存把团队会话当普通会话，元数据被清空。"
@@ -119,9 +94,7 @@ class TestWelcomeCardTeamFilter:
 
     def test_switch_to_session_stops_before_save(self):
         """_switch_to_session_by_id 不停旧会话流（统一会话：切为无头继续），切回重建流式 UI"""
-        tree = _load_module_ast()
-        cls = _get_class(tree, "OpenAIChatToolWindow")
-        method = _get_method(cls, "_switch_to_session_by_id")
+        method = method_node("_switch_to_session_by_id")
         assert not _source_contains(method, "self.backend.stop_streaming("), (
             "统一会话：切走会话不得停止其 run，旧会话由 backend 转无头继续流。"
         )
@@ -140,20 +113,18 @@ class TestWelcomeCardTeamFilter:
 
     def test_sync_team_markers_method_exists(self):
         """_sync_team_markers_from_record 公共方法存在"""
-        tree = _load_module_ast()
-        cls = _get_class(tree, "OpenAIChatToolWindow")
-        method = _get_method(cls, "_sync_team_markers_from_record")
+        method = method_node("_sync_team_markers_from_record")
         assert method is not None, "缺少 _sync_team_markers_from_record 公共方法"
 
 
 class TestLoadSessionFromRecord:
     def test_history_switch_does_not_finalize_source_session(self):
         """历史面板切换只保存旧会话，流式任务留在后台。"""
-        cls = _get_class(_load_module_ast(), "OpenAIChatToolWindow")
-        method = _get_method(cls, "_load_session_from_record")
-        for call in ("self.backend.finalize_stop(", "self.backend.stop_streaming(", "self._on_stop_clicked("):
-            assert not _source_contains(method, call)
-        src = ast.unparse(method)
+        for name in ("_load_session_from_record", "_apply_loaded_history"):
+            method = method_node(name)
+            for call in ("self.backend.finalize_stop(", "self.backend.stop_streaming(", "self._on_stop_clicked("):
+                assert not _source_contains(method, call)
+        src = ast.unparse(method_node("_apply_loaded_history"))
         assert 0 <= src.find("self._auto_save_current_session(") < src.find("self._session_switched = True")
 
 
@@ -182,7 +153,7 @@ class TestWelcomeCardBehavior:
         inst.backend.get_agent.return_value = agent
 
         inst.history_manager = MagicMock()
-        with patch("plugins.qt_frontend.main_widget.create_welcome_card") as create:
+        with patch.object(method_module("_get_or_create_welcome_card"), "create_welcome_card") as create:
             inst._get_or_create_welcome_card()
         inst.history_manager.get_history_list.assert_not_called()
         inst.history_manager.get_recent_lightweight.assert_not_called()
@@ -210,9 +181,7 @@ class TestTeamDisbandBlankSessionGuard:
 
     def test_save_has_user_message_guard(self):
         """_save_current_session_to_history 必须含 has_user_message 守卫"""
-        tree = _load_module_ast()
-        cls = _get_class(tree, "OpenAIChatToolWindow")
-        method = _get_method(cls, "_save_current_session_to_history")
+        method = method_node("_save_current_session_to_history")
         src = ast.unparse(method)
         guard_pos = src.find("self._session_has_history_to_save(session)")
         dirty_pos = src.find("self._session_dirty")
@@ -267,7 +236,8 @@ class TestTeamDisbandBlankSessionGuard:
         inst._team_run_id = "run_1"
         inst._team_name = "t"
         inst._team_agent_name = "build"
-        inst._get_team_members_snapshot_json = lambda run_id: ""
+        snapshot = MagicMock(return_value="")
+        inst._get_team_members_snapshot_json = snapshot
         inst._resolve_session_project_fallback = lambda *a, **k: "默认项目"
         inst._get_current_worktree_path = lambda: ""
         inst._window_id = "test-window"
@@ -277,6 +247,7 @@ class TestTeamDisbandBlankSessionGuard:
         inst._save_current_session_to_history()
 
         inst.history_manager.save_session.assert_called_once()
+        snapshot.assert_not_called()  # 窗口投影不能把未加入团队的会话保存为团队成员。
 
     def test_real_user_message_saved(self):
         """真实用户消息（无 _hook_event）→ 正常保存"""
@@ -300,7 +271,8 @@ class TestTeamDisbandBlankSessionGuard:
         inst._team_run_id = ""
         inst._team_name = ""
         inst._team_agent_name = ""
-        inst._get_team_members_snapshot_json = lambda run_id: ""
+        snapshot = MagicMock(return_value="")
+        inst._get_team_members_snapshot_json = snapshot
         inst._resolve_session_project_fallback = lambda *a, **k: "默认项目"
         inst._get_current_worktree_path = lambda: ""
         inst._window_id = "test-window"
@@ -310,6 +282,7 @@ class TestTeamDisbandBlankSessionGuard:
         inst._save_current_session_to_history()
 
         inst.history_manager.save_session.assert_called_once()
+        snapshot.assert_not_called()
 
     def test_save_current_session_carries_team_members_snapshot(self):
         """M1-r：高频保存路径（_save_current_session_to_history）必须携带
@@ -348,12 +321,14 @@ class TestTeamDisbandBlankSessionGuard:
         inst._notify_history_data_changed = MagicMock()
         inst._update_node_preview = MagicMock()
         # 模拟快照生成：含本团队全部成员（含没对话的 review）
-        inst._get_team_members_snapshot_json = lambda run_id: (
-            '[{"agent_name": "build", "window_id": "win_1"}, {"agent_name": "review", "window_id": "win_2"}]'
+        snapshot = MagicMock(
+            return_value='[{"agent_name": "build", "window_id": "win_1"}, {"agent_name": "review", "window_id": "win_2"}]'
         )
+        inst._get_team_members_snapshot_json = snapshot
 
         inst._save_current_session_to_history()
 
+        snapshot.assert_called_once_with("run_2")
         inst.history_manager.save_session.assert_called_once()
         _, kwargs = inst.history_manager.save_session.call_args
         assert kwargs["team_run_id"] == "run_2"
@@ -387,7 +362,8 @@ class TestTeamDisbandBlankSessionGuard:
         inst._team_run_id = "other"
         inst._team_name = "team"
         inst._team_agent_name = "plan"
-        inst._get_team_members_snapshot_json = lambda run_id: '[{"agent_name": "plan", "window_id": "win_1"}]'
+        snapshot = MagicMock(return_value='[{"agent_name": "plan", "window_id": "win_1"}]')
+        inst._get_team_members_snapshot_json = snapshot
         inst._resolve_session_project_fallback = lambda *a, **k: "默认项目"
         inst._get_current_worktree_path = lambda: ""
         inst._window_id = "test-window"
@@ -400,6 +376,7 @@ class TestTeamDisbandBlankSessionGuard:
 
         inst._auto_save_current_session()
 
+        snapshot.assert_called_once_with("run_3")
         inst.history_manager.update_session_by_id.assert_called_once()
         _, kwargs = inst.history_manager.update_session_by_id.call_args
         assert kwargs["team_run_id"] == "run_3"

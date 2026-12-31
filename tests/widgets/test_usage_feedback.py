@@ -186,6 +186,24 @@ def _first_row(layout) -> _UsageRow:
     return row
 
 
+def test_large_context_ring_keeps_subpercent_changes_while_tip_is_open(qtbot, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    ring = ContextUsageRing()
+    qtbot.addWidget(ring)
+    ring.show()
+    ring.set_usage(2, 21542, 950000)
+    ring._show_tooltip()
+    tip = ring._tooltip
+    qtbot.addWidget(tip)
+    assert tip._pct.text() == "2.27%"
+    first = ring._shown_percent
+    ring.set_usage(2, 23000, 950000)
+    assert first < ring._shown_percent < 3
+    assert tip._pct.text() == "2.42%" and "23,000" in tip._usage.text()
+    ring.set_usage(0, 1200, 950000)
+    assert ring._shown_percent > 0 and tip._pct.text() == "0.13%"
+
+
 def test_context_updates_reuse_rows_and_stay_on_screen(qtbot, qapp):
     ring = ContextUsageRing()
     qtbot.addWidget(ring)

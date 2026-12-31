@@ -9,8 +9,8 @@
 
 import pytest
 
-from plugins.tool_runtime.toolkit import sandbox
-from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, check_path
+from plugins.tool_backend.toolkit import sandbox
+from plugins.tool_backend.toolkit.sandbox import SandboxConfig, check_path
 
 
 def _cfg(whitelist=None):

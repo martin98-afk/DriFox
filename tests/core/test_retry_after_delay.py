@@ -7,8 +7,8 @@ from openai import RateLimitError
 from email.utils import format_datetime
 from datetime import datetime, timezone
 
-from plugins.conversation_engine.core.workers.error_handler import retry_helper
-from plugins.conversation_engine.core.workers.error_handler.retry_helper import create_api_call_with_retry, get_retry_delay
+from plugins.model_backend.inference.error_handler import retry_helper
+from plugins.model_backend.inference.error_handler.retry_helper import create_api_call_with_retry, get_retry_delay
 
 
 def _rate_limit_error(headers: dict[str, str]) -> RateLimitError:

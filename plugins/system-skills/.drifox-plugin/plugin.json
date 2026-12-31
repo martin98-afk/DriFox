@@ -19,6 +19,34 @@
     "scaffold_ui": "skills/ui-plugin-creator/scripts/scaffold_ui.py",
     "preview_ui": "skills/ui-plugin-creator/scripts/preview_ui.py"
   },
+  "skill_menu": {
+    "group": false,
+    "items": {
+      "brainstorming": {"category": "规划", "display_name": "头脑风暴"},
+      "grill-me": {"category": "规划", "display_name": "需求追问"},
+      "grill-with-docs": {"category": "规划", "display_name": "结合文档澄清需求"},
+      "to-prd": {"category": "规划", "display_name": "编写产品需求文档"},
+      "to-issues": {"category": "规划", "display_name": "拆分开发任务"},
+      "writing-plans": {"category": "规划", "display_name": "编写实施计划"},
+      "diagnose": {"category": "开发", "display_name": "诊断问题"},
+      "dispatching-parallel-agents": {"category": "开发", "display_name": "并行分派任务"},
+      "executing-plans": {"category": "开发", "display_name": "执行计划"},
+      "github-ops": {"category": "开发", "display_name": "GitHub 操作"},
+      "improve-codebase-architecture": {"category": "开发", "display_name": "改善代码架构"},
+      "subagent-driven-development": {"category": "开发", "display_name": "子智能体协作开发"},
+      "tdd": {"category": "开发", "display_name": "测试驱动开发"},
+      "visualization": {"category": "创作", "display_name": "可视化"},
+      "wallpaper-to-theme": {"category": "创作", "display_name": "从壁纸生成主题"},
+      "ui-plugin-studio": {"category": "创作", "display_name": "创作与试玩界面插件"},
+      "drifox-dev": {"category": "DriFox", "display_name": "开发 DriFox"},
+      "drifox-help": {"category": "DriFox", "display_name": "使用帮助"},
+      "find-skills": {"category": "DriFox", "display_name": "查找技能"},
+      "issue-reporter": {"category": "DriFox", "display_name": "反馈问题"},
+      "plugin-creator": {"category": "DriFox", "display_name": "创建插件"},
+      "skill-creator": {"category": "DriFox", "display_name": "创建技能"},
+      "ui-plugin-creator": {"category": "DriFox", "display_name": "开发插件界面"}
+    }
+  },
   "components": {
     "skills": true,
     "tools": true

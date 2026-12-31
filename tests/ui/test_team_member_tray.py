@@ -52,7 +52,7 @@ def drawer_plugins(ui_app, loaded_team_plugins):
 
 def test_team_setting_live_registration(ui_app, qtbot, loaded_team_plugins):
     from plugins.qt_frontend.widgets.cards.settings.plugin_config_form import PluginConfigForm
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     view = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not view._initialization_in_progress, timeout=25000)
@@ -162,7 +162,7 @@ def test_first_use_completion_and_model_panels(ui_app, qtbot, monkeypatch, tmp_p
 
 @pytest.fixture
 def team_manager(ui_app, tmp_path, monkeypatch):
-    from plugins.tool_runtime.team.team_manager import TeamManager
+    from plugins.tool_backend.team.team_manager import TeamManager
 
     # 主窗口已分配过 ID，隔离团队数据时沿用同一个编号器，避免覆盖发起会话的卡片。
     allocate = TeamManager.get_instance().generate_window_id
@@ -349,7 +349,7 @@ def test_history_member_entry_refreshes_team_titlebar_tab(ui_app, qtbot, drawer_
             except Exception:
                 pass
             try:
-                from plugins.conversation_engine.services.clients import by_scope
+                from plugins.session_backend.services.clients import by_scope
 
                 manager = by_scope(source._window_id).session_manager
                 manager.sessions = [
@@ -357,6 +357,57 @@ def test_history_member_entry_refreshes_team_titlebar_tab(ui_app, qtbot, drawer_
                 ]
             except Exception:
                 pass
+
+
+@pytest.mark.parametrize("disabled", ["tools", "team_review_permission"])
+def test_team_dialog_repairs_disabled_tools(ui_app, qtbot, drawer_plugins, team_manager, disabled):
+    from PyQt5.QtWidgets import QAbstractButton, QApplication
+
+    from plugins.extension_host.host import PluginHostService
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
+
+    pm = PluginManager.get_instance()
+    host = PluginHostService.get_instance()
+    registry = ToolRegistry.get_instance()
+    view = ui_app["chat_window"]
+    sid = "team-repair-" + disabled
+    _seed_session(view, sid, "工具恢复", [{"role": "user", "content": "测试"}])
+    view._switch_to_session_by_id(sid)
+    qtbot.waitUntil(lambda: view._current_session_id == sid)
+
+    def toggle(enabled):
+        if disabled == "tools":
+            pm.set_component_enabled("system-team", "tools", enabled)
+            host.on_plugin_component_toggled("system-team", "tools", enabled)
+        else:
+            pm.set_item_enabled("system-team", "tools", disabled, enabled)
+            host.on_plugin_item_toggled("system-team", "tools", disabled, enabled)
+
+    def button(name):
+        return next((w for w in QApplication.allWidgets()
+                     if isinstance(w, QAbstractButton) and w.isVisible() and w.objectName() == name), None)
+
+    try:
+        toggle(False)
+        assert not registry.has("team_review_permission")
+        for repair in (False, True):
+            view._build_plugin_input_buttons()
+            next(b for b in view._plugin_input_buttons if b.objectName() == "team-collaboration").click()
+            qtbot.waitUntil(lambda: button("teamConfirm") is not None, timeout=3000)
+            assert not button("teamConfirm").isEnabled()
+            assert not registry.has("team_review_permission")
+            if repair:
+                button("teamEnableTools").click()
+                qtbot.waitUntil(lambda: button("teamConfirm").isEnabled(), timeout=3000)
+                for name in ("team_manage", "team_task", "team_send_message", "team_review_permission"):
+                    assert registry.get(name).source == "plugin:system-team"
+                assert not team_manager.get_members()
+            button("teamCancel").click()
+            qtbot.waitUntil(lambda: button("teamConfirm") is None)
+    finally:
+        if not registry.has("team_review_permission"):
+            toggle(True)
 
 
 @pytest.mark.parametrize("carry", [True, False])
@@ -406,11 +457,14 @@ def test_team_dialog_draft_return_and_exit(
     api = team_controls(view)
     path = tmp_path / "draft.txt"
     write_text_keep_eol(path, "附件")
-    text = "保留这份草稿"
+    text = "@同名 保留这份草稿"
+    refs = [{"start": 0, "title": "同名", "session_id": "ref-b"}]
     ids = []
     try:
         box = view.input_area
         box.setPlainText(text)
+        box.convert_placeholders_to_mentions([], refs)
+        assert box.session_references(text) == refs
         assert view._add_attachment(str(path))
         assert entry.text() == "团队"
         open_popup()
@@ -431,6 +485,8 @@ def test_team_dialog_draft_return_and_exit(
         assert leader == team_manager.get_leader_window_id(run_id=run) and run
         assert team_manager.origin_session(run) == sid
         assert box.toPlainText() == (text if carry else "")
+        assert box.session_references(text) == (refs if carry else [])
+        assert view._input_draft_refs.get(sid, []) == ([] if carry else refs)
         assert view._attachments == ([str(path)] if carry else [])
         assert entry.text() == "离开团队"
         task = team_manager.save_team_task(leader, title="测试进度条", assignee="leader")
@@ -478,6 +534,7 @@ def test_team_dialog_draft_return_and_exit(
         qtbot.waitUntil(lambda: view._current_session_id == sid)
         assert len(team_manager.get_members()) == 4
         assert box.toPlainText() == ("" if carry else text)
+        assert box.session_references(text) == ([] if carry else refs)
         assert view._attachments == ([] if carry else [str(path)])
         team_manager.set_member_runtime_status(other, "idle")
         assert not tray._updates.isActive()

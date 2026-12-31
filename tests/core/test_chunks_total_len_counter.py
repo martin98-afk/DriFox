@@ -10,12 +10,12 @@ T28 改为增量计数器，所有写路径（append / clear / 恢复重建 / �
 最小属性，直接驱动各写路径后断言计数器与真实 sum 一致。
 """
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.model_backend.inference.model_exchange import ModelExchange
 
 
 def _make_bare_worker():
     """最小 worker 桩：只装配 _chunks_total_len 相关属性。"""
-    w = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    w = ModelExchange.__new__(ModelExchange)
     w._response_chunks = []
     w._chunks_total_len = 0
     w._response_content_blocks = []

@@ -8,8 +8,8 @@ from tools.eol_guard import write_text_keep_eol
 
 
 def test_frontmatter_isolated_with_live_body_and_permissions(tmp_path, monkeypatch):
-    from plugins.conversation_engine.core.commands import builtin_commands as commands
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands import builtin_commands as commands
+    from plugins.session_backend.core.commands.command_manager import CommandManager
 
     path = tmp_path / "demo.md"
     header = (

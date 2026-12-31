@@ -10,6 +10,7 @@ from plugins.qt_frontend.utils.design_tokens import Animations, Colors
 from plugins.qt_frontend.widgets.context_usage_ring import ContextUsageRing
 from plugins.qt_frontend.widgets.custom_title_bar import CustomTabButton
 from plugins.qt_frontend.widgets.message_search import search_highlight_script
+from plugins.qt_frontend.widgets import tab_hover_card
 from plugins.qt_frontend.widgets.tab_hover_card import TabHoverCard
 from tests.widgets.test_message_search import search_page  # noqa: F401
 
@@ -44,6 +45,53 @@ def test_default_tool_tint_reverses_and_resets(qapp, qtbot, monkeypatch):
     assert not motion.state() and motion.progress == 1
     button.setEnabled(False)
     assert motion.progress == 0
+
+
+def test_button_release_feedback_is_immediate_reusable_and_cancellable(qtbot, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    for button in (TransparentToolButton(), PrimaryPushButton("打开")):
+        qtbot.addWidget(button)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.resize(90, 32)
+        button.show()
+        events = []
+        button.clicked.connect(events.append)
+        idle = button.grab().toImage()
+        qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+        motion = button._release_motion
+        assert motion is not None
+        assert events == [False] and motion.duration() == Animations.PRESS_MS
+        first = button.grab().toImage()
+        motion.setCurrentTime(motion.duration() // 3)
+        middle = button.grab().toImage()
+        assert first != middle and middle != idle
+        qtbot.keyClick(button, Qt.Key.Key_Space)
+        assert events == [False, False] and button._release_motion is motion
+        assert button.grab().toImage() == first
+        motion.setCurrentTime(motion.duration())
+        assert button.grab().toImage() == idle
+        button.click()
+        button.hide()
+        assert not motion.state()
+        button.show()
+        button.click()
+        button.setEnabled(False)
+        assert not motion.state()
+        button.setEnabled(True)
+        button.setCheckable(True)
+        button.click()
+        assert button.isChecked() and not motion.state()
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    tool = TransparentToolButton()
+    qtbot.addWidget(tool)
+    tool.show()
+    tool.click()
+    assert tool._release_motion is None
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tool.setStyleSheet("background: red")
+    tool.click()
+    assert tool._release_motion is None
 
 
 def test_style_follows_token_changes_and_keeps_custom_button(qapp, qtbot, monkeypatch):
@@ -128,6 +176,45 @@ def test_hover_title_balances_two_lines_with_emoji(qtbot):
     assert first + second == title
     assert min(len(first), len(second)) > count // 3
     assert max(map(card._fm_title.horizontalAdvance, [first, second])) <= card._content_width()
+
+
+def test_hover_card_time_and_summary(qtbot):
+    card = TabHoverCard()
+    qtbot.addWidget(card)
+    desc = "截图里的几个问题能在代码里对应上：正在回复时没有传入成员头像，@ 列表用固定行高容纳两行内容"
+    card._payload = {
+        "title": "将当前频道插件进行完善，打造出更好的使用体验",
+        "project": "DriFox",
+        "state": "idle",
+        "time": "3 周前",
+        "desc": desc,
+        "branch": "dev",
+        "worktree": "主工作树",
+    }
+    card._prepare()
+    assert card._time_text == "3 周前" and card._time_w > 0
+    assert len(card._desc_lines) == 2 and card._desc_lines[1].endswith("…")
+    first_line_avail = card._content_width() - card._time_w - tab_hover_card._TIME_GAP
+    assert card._fm_title.horizontalAdvance(card._lines[0]) <= first_line_avail
+    assert card.height() > tab_hover_card._SHADOW * 2 + 130
+    card._payload = {"title": "短标题", "project": "DriFox", "desc": "短标题"}
+    card._prepare()
+    assert not card._desc_lines and card._time_text == ""
+
+
+def test_hover_card_git_labels(monkeypatch, tmp_path):
+    from plugins.foundation.utils.git_worktree import GitWorktreeDetector
+
+    monkeypatch.setattr(GitWorktreeDetector, "detect_git", staticmethod(lambda path: str(tmp_path / "repo")))
+    monkeypatch.setattr(GitWorktreeDetector, "get_current_branch", staticmethod(lambda path: "feat/demo"))
+    monkeypatch.setattr(GitWorktreeDetector, "is_worktree", staticmethod(lambda path: True))
+    assert TabHoverCard.git_labels(str(tmp_path / "repo"), "DriFox") == ("feat/demo", "repo", "")
+    monkeypatch.setattr(GitWorktreeDetector, "is_worktree", staticmethod(lambda path: False))
+    monkeypatch.setattr(GitWorktreeDetector, "detect_git", staticmethod(lambda path: str(tmp_path / "DriFox")))
+    assert TabHoverCard.git_labels(str(tmp_path / "DriFox"), "DriFox") == ("feat/demo", "主工作树", "")
+    monkeypatch.setattr(GitWorktreeDetector, "detect_git", staticmethod(lambda path: None))
+    assert TabHoverCard.git_labels(str(tmp_path / "DriFox"), "DriFox") == ("", "工作目录", "")
+    assert TabHoverCard.git_labels("", "DriFox") == ("", "", "未设置工作目录")
 
 
 def test_usage_arc_and_cache_rows(qtbot, monkeypatch, qapp):

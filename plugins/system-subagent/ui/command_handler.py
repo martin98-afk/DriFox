@@ -68,7 +68,7 @@ def _subagent_facade(mw: Any) -> Optional[Any]:
 def _handle_show_panel(mw: Any, pool: Any) -> None:
     facade = _subagent_facade(mw)
     manager = getattr(facade, "manager", None) if facade is not None else None
-    running = dict(getattr(manager, "_running_tasks", None) or {})
+    running = manager.running_snapshot() if manager else {}
     if not running:
         _notify(pool, "暂无运行中的子代理", "当前没有正在执行的子代理任务", "warning")
         return
@@ -82,17 +82,9 @@ def _handle_show_panel(mw: Any, pool: Any) -> None:
     if panel is None:
         _notify(pool, "无法展开运行面板", "当前没有可用的消息卡片", "warning")
         return
-    for task_id, executor in running.items():
-        if panel.has_task(task_id):
-            continue
-        llm_cfg = getattr(executor, "llm_config", {}) or {}
-        model_name = str(llm_cfg.get("模型名称", "") or llm_cfg.get("model", "") or "")
-        panel.add_task(
-            task_id,
-            getattr(executor, "display_name", "") or getattr(executor, "agent_name", ""),
-            getattr(executor, "task_description", ""),
-            model_name=model_name,
-        )
+    for task_id, task in running.items():
+        if not panel.has_task(task_id):
+            panel.add_task(task_id, task["agent"], task["description"], model_name=task["model"])
 
 
 def handle_command(args: str) -> None:

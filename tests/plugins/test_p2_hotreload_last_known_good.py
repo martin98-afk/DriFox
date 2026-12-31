@@ -11,9 +11,9 @@ from pathlib import Path
 import pytest
 from loguru import logger
 
-from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
+from plugins.tool_backend.loaders.plugin_tool_loader import PluginToolWatcher
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 GOOD_V1 = (
     "def register(registry):\n"
@@ -125,7 +125,7 @@ def test_tool_reload_transaction(env, bad):
 def test_reload_and_dispose_once(env, monkeypatch):
     import sys
     from types import ModuleType
-    from plugins.tool_runtime.loaders import plugin_tool_loader as loader
+    from plugins.tool_backend.loaders import plugin_tool_loader as loader
     from tools.eol_guard import write_text_keep_eol
 
     root, watcher, reg = env
@@ -153,7 +153,7 @@ def test_reload_and_dispose_once(env, monkeypatch):
 
 
 def test_rescan_disposes_detached_resources(env, monkeypatch):
-    from plugins.tool_runtime.loaders import plugin_tool_loader as loader
+    from plugins.tool_backend.loaders import plugin_tool_loader as loader
 
     root, watcher, reg = env
     monkeypatch.setattr("plugins.extension_host.loaders._roots._is_selected_plugin_dir", lambda path: path.name == "lg-plug")
@@ -171,7 +171,7 @@ def test_shared_resource_and_filter_rollback(env):
     root, watcher, reg = env
     path = root / "lg-plug/tools/t.py"
     code = GOOD_V1 + (
-        "    from plugins.tool_runtime.toolkit.registry import ToolRegistry\n"
+        "    from plugins.tool_backend.toolkit.registry import ToolRegistry\n"
         "    ToolRegistry.get_instance().register_schema_filter('lg-plug', lambda schemas, ctx: ['v1'])\n"
     )
     write_text_keep_eol(path, code)
@@ -186,7 +186,7 @@ def test_shared_resource_and_filter_rollback(env):
 
 def test_shared_cleanup_and_exception_isolation():
     from types import SimpleNamespace
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _dispose
+    from plugins.tool_backend.loaders.plugin_tool_loader import _dispose
 
     calls = []
 
@@ -210,7 +210,7 @@ def test_shared_cleanup_and_exception_isolation():
 def test_failed_reload_does_not_broadcast_success(env, monkeypatch):
     from types import SimpleNamespace
     from plugins.extension_host.builtin_reloaders import _reload_tools
-    from plugins.tool_runtime.loaders import plugin_tool_loader
+    from plugins.tool_backend.loaders import plugin_tool_loader
     from tools.eol_guard import write_text_keep_eol
 
     root, watcher, reg = env

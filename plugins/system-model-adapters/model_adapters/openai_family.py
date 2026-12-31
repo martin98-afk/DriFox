@@ -44,4 +44,4 @@ def register(registry):
     source 由 loader 的 _RegistryProxy 强制为 "plugin:system"，
     本函数不显式传入，保持与 tools/providers 插件约定一致。
     """
-    registry.register(OpenAIFamilyAdapter())
+    registry["model.adapter.register"](OpenAIFamilyAdapter())

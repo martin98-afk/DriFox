@@ -2,7 +2,7 @@
 """skip_finished_callback 回归测试（2026-09-13 根因修复）
 
 背景：
-chat_worker._trigger_worker_hook 旧实现按「队列长度差 + FIFO 头取」排出 hook
+RuntimeConnection._hook 旧实现按「队列长度差 + FIFO 头取」排出 hook
 自身入队的同步输出（prompt 类型 hook 的完成回调会入队，而其输出已由 results
 直接注入消息列表，属重复投递）。该排出无法区分 hook 自身入队与同期到达的外部
 消息：用户插话（_interject_entry）、TeamMail 等排在 hook 消息之前时会被
@@ -22,7 +22,7 @@ import queue
 
 import pytest
 
-from plugins.conversation_engine.core.hooks.hook_manager import Hook, HookManager, HookMatchRule, HookType
+from plugins.hook_dispatch.core.hooks.hook_manager import Hook, HookManager, HookMatchRule, HookType
 
 
 @pytest.fixture
@@ -100,29 +100,24 @@ class TestExternalQueueItemsSurvive:
 
 
 class TestWorkerTriggerHookKeepsInterject:
-    """真实调用链回归：chat_worker._trigger_worker_hook 触发 Stop hook 后，
+    """真实调用链回归：RuntimeConnection._hook 触发 Stop hook 后，
     队列中的用户插话必须原样保留（旧实现按长度差排出并吞掉插话）"""
 
     @staticmethod
     def _make_worker(hm: HookManager, q: queue.Queue):
-        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
-        w = worker_cls.__new__(worker_cls)  # 绕过 __init__：仅注入本方法依赖的状态
+        from tests.runtime_probe import runtime_port
 
         class _Backend:
             def __init__(self) -> None:
                 self.hook_manager = hm
-                self.tool_executor = None
+                self.tool_resources = None
                 self._hook_message_queue = q
 
             def get_current_session(self):
                 return None
 
-        w.tool_executor = type("T", (), {"_backend": _Backend()})()
+        w = runtime_port([],[],{},tool_resources=type("T", (), {"_backend": _Backend()})())
         w._should_run_hook = lambda event: True
-        w._append_to_api_cache = lambda msgs: None
-        w._emit_with_callback = lambda *a, **k: None
-        w._current_session_messages = []
-        w._api_messages_cache = None
         return w
 
     @pytest.mark.parametrize("event", ["PreAssistantMessage", "PostAssistantMessage"])
@@ -130,20 +125,17 @@ class TestWorkerTriggerHookKeepsInterject:
         w = self._make_worker(hm, queue.Queue())
         snapshots = []
         w._hook_context_usage = lambda *_: snapshots.append(event) or (50, 100)
-        messages, history = [], []
-        w._trigger_worker_hook(event, messages, history)
+        history = w._hook_output
+        w._hook(event, {})
         assert not snapshots and not history
         _add_prompt_hook(hm, event, "临时注入")
-        w._trigger_worker_hook(event, messages, history)
+        w._hook(event, {})
         assert snapshots == [event] and "临时注入" in str(history)
         hm._hooks[event].clear()
-        w._trigger_worker_hook(event, messages, history)
+        w._hook(event, {})
         assert snapshots == [event] and len(history) == 1
 
     def test_stop_hook_no_longer_swallows_interject(self, hm, monkeypatch):
-        from plugins.conversation_engine.core.workers import chat_worker as cw
-
-        monkeypatch.setattr(cw, "_check_team_member", lambda backend: False)
         _add_prompt_hook(hm, "Stop", "收尾检查")
 
         q: queue.Queue = queue.Queue()
@@ -158,9 +150,8 @@ class TestWorkerTriggerHookKeepsInterject:
         q.put(interject)
         w = self._make_worker(hm, q)
 
-        messages: list = []
-        session_messages: list = []
-        w._trigger_worker_hook("Stop", messages, session_messages, extra_context={"reason": "completed"})
+        w._hook("Stop", {"reason": "completed"})
+        messages = w._hook_output
 
         # hook 输出仍由 results 路径注入消息列表
         assert any("收尾检查" in str(m.get("content", "")) for m in messages)

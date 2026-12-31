@@ -51,14 +51,14 @@ def main():
     for surface in ("ui", "tool"):
         bootstrap.ensure_registered(surface)
     reg = CapabilityRegistry.get_instance()
-    name = "conversation_engine"
+    name = "session_service"
     total = []
     for i in range(110):
         start = perf_counter_ns()
         assert bootstrap.reload_system(name)
         total.append((perf_counter_ns() - start) / 1e6)
-        assert reg.has("service.conversation_engine:session_command", "runtime")
-    _report("conversation_engine", total[10:])
+        assert reg.has("service.session_service:session_command", "runtime")
+    _report("session_service", total[10:])
     with tempfile.TemporaryDirectory() as tmp, patch.object(distribution, "_root", Path(tmp).resolve()):
         folder = distribution.root() / "plugins" / name
         entry = folder / "services/__init__.py"

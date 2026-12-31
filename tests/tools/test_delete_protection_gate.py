@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """EU-G23：`delete_protection` 真正控制删除类审批（正解 A）
 
-背景：`delete_protection` 此前**只门控快照**（`chat_worker._sandbox_after_approve`），
+背景：`delete_protection` 此前**只门控快照**（`model_exchange._sandbox_after_approve`），
 不门控审批本身 —— 用户关闭该开关后，删除类命令**仍会弹审批**，开关名与行为不符。
 
 正解 A（采纳 plan 勘察）：`delete_protection` 关闭时，**仅取消「因 is_delete_command
@@ -14,7 +14,7 @@
 
 import pytest
 
-from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
+from plugins.tool_backend.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
 SECRET = "D:/secrets"
 
@@ -141,7 +141,7 @@ _DOTNET_DIR_CMD = (
 
 def test_dotnet_delete_command_detected():
     """.NET IO Delete 调用形态必须被识别为删除命令"""
-    from plugins.tool_runtime.toolkit.sandbox import is_delete_command
+    from plugins.tool_backend.toolkit.sandbox import is_delete_command
 
     assert is_delete_command(_DOTNET_DIR_CMD) is True
     assert is_delete_command('[IO.File]::Delete("D:/x.txt")') is True
@@ -157,7 +157,7 @@ def test_dotnet_delete_gated_by_protection():
 
 def test_dotnet_delete_target_extracted(tmp_path):
     """$var='path' 赋值形态的目标路径可被解析（供快照与豁免判定）"""
-    from plugins.tool_runtime.toolkit.sandbox import delete_targets
+    from plugins.tool_backend.toolkit.sandbox import delete_targets
 
     target = tmp_path / "doomed"
     target.mkdir()

@@ -18,7 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import plugins.qt_frontend.main_widget as mw  # noqa: E402
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager  # noqa: E402
+from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager# noqa: E402
 
 @pytest.fixture()
 def widget():
@@ -120,3 +120,54 @@ def test_save_skips_session_without_user_message(widget):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("operation", ["set", "replace", "clear", "reload"])
+def test_full_message_change_invalidates_only_append_caches(widget, operation):
+    session = _current_session(widget)
+    session.messages = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "ok"}]
+    widget._auto_save_current_session()
+    assert session._provider_backfill_upto == 2
+    new = [
+        {"role": "user", "content": "hook", "_hook_event": "SessionStart"},
+        {"role": "assistant", "content": "ack", "model_name": "model-x"},
+    ]
+    if operation == "set":
+        session.set_messages(new)
+    elif operation == "replace":
+        session.messages = new
+    elif operation == "clear":
+        session.clear()
+        session.messages.extend(new)
+    else:
+        session._messages_loader = lambda _sid: new
+        assert session.release_messages() == 2
+        session.ensure_messages()
+    widget._session_dirty = True
+    assert not widget._session_has_history_to_save(session)
+    session.messages.append({"role": "user", "content": "next"})
+    widget._auto_save_current_session()
+    assert session.messages[1]["provider_name"] == "服务商B"
+
+
+def test_repeated_model_is_resolved_once_and_string_lists_match_exactly(widget):
+    class Configs(dict):
+        reads = 0
+
+        def items(self):
+            self.reads += 1
+            return super().items()
+
+    widget._valid_configs = Configs({
+        "a": {"display_name": "A", "模型列表": '["model-abc"]'},
+        "b": {"display_name": "B", "模型列表": ["model-a"]},
+    })
+    widget._current_provider_name = "a"
+    session = _current_session(widget)
+    session.messages = [
+        {"role": "user", "content": "go"},
+        *({"role": "assistant", "content": str(i), "model_name": "model-a"} for i in range(50)),
+    ]
+    widget._auto_save_current_session()
+    assert {msg.get("provider_name") for msg in session.messages[1:]} == {"B"}
+    assert widget._valid_configs.reads <= 1

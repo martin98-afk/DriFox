@@ -6,7 +6,7 @@
    dict），但 9 个调用点做方法调用 → `AttributeError: 'dict' object has no
    attribute '_on_history_session_selected'`，历史会话切换失效。
 2. 2026-10-29：能力池全量收敛。插件原先
-   - 直连 `plugins.session_storage.utils.history_manager.HistoryManager` 单例取历史数据
+   - 直连 `plugins.storage_backend.utils.history_manager.HistoryManager` 单例取历史数据
    - 用 `_call_window("_on_xxx", ...)` 反射宿主窗口 17 个私有方法
    - 用 `getattr(win, "_current_project"/"_current_session_id"/"_window_id")`
      读宿主私有字段
@@ -77,18 +77,24 @@ def test_no_self_granted_capability_pool():
 
 
 def test_caps_uses_sdk_caps_for():
-    """两处 _caps 必须收敛到 sdk.caps_for（host 由宿主解析）。"""
-    for name in ("history_page.py", "history_card.py"):
-        src = (PLUGIN / "ui" / name).read_text(encoding="utf-8")
-        idx = src.find("def _caps")
-        assert idx > 0, f"{name} 缺少 _caps"
-        body = src[idx : idx + 800]
-        assert "from drifox_zero.sdk import caps_for" in body, f"{name}._caps 未走 sdk.caps_for"
-        assert "return caps_for(cap_id)" in body, f"{name}._caps 未直接返回 caps_for"
+    """实际挂载页面直接调用 SDK，兼容路径只转引预览和纯函数。"""
+    page = (PLUGIN / "ui" / "history_web_page.py").read_text(encoding="utf-8")
+    tree = ast.parse(page)
+    assert any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "drifox_zero.sdk"
+        and any(n.name == "caps_for" and n.asname is None for n in node.names)
+        for node in tree.body
+    )
+    api = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_api")
+    assert [ast.unparse(n) for n in ast.walk(api) if isinstance(n, ast.Call)] == ["caps_for(capability)"]
+    assert any(isinstance(n, ast.Return) and ast.unparse(n.value) == "caps_for(capability)" for n in ast.walk(api))
+    compat = (PLUGIN / "ui" / "history_card.py").read_text(encoding="utf-8")
+    assert "caps_for" not in compat and "pool_for" not in compat
 
 
 def test_declared_capabilities_match_usage():
-    """manifest 声明的能力必须覆盖源码里用到的全部 _caps("x") 字面量。"""
+    """manifest 声明的能力必须覆盖源码里用到的全部能力调用字面量。"""
     import json
 
     manifest = json.loads((PLUGIN / ".drifox-plugin" / "plugin.json").read_text(encoding="utf-8"))
@@ -103,13 +109,14 @@ def test_declared_capabilities_match_usage():
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
-                and node.func.id == "_caps"
+                and node.func.id in {"_api", "_caps", "caps_for", "use"}
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
                 and isinstance(node.args[0].value, str)
             ):
                 used.add(node.args[0].value)
 
+    assert {"window.current", "project.write", "session.manage", "team.session", "session.history"} <= used
     missing = used - declared
     assert not missing, f"用到但未声明: {sorted(missing)}"
 

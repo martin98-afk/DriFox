@@ -2,7 +2,7 @@
 
 > 何时读：输入框旁加快捷动作按钮、标题栏加常驻入口时。
 > 前置依赖：patterns.md §10（全屏窗口模式）；剪贴板用 setImage、提示用 InfoBar（坑见 §9.3/§9.4）。
-> 产出：register_input_button / register_titlebar_tab 注册骨架。
+> 产出：toolbar:input / titlebar:tab 注册骨架。
 
 ## 九、输入框按钮模板（输入框工具栏快捷动作）
 
@@ -12,15 +12,16 @@
 ### 9.1 注册 API 与 position 锚定
 
 ```python
-registry.register_input_button(
-    plugin_name,          # 插件名
-    button_id,            # 按钮唯一 id
-    icon_path=...,        # 深色主题图标（浅色线条 SVG）
-    icon_light_path=...,  # 浅色主题图标（深色线条 SVG），主题切换主程序自动刷新
+registry["ui.slots"](
+    "register",
+    slot="toolbar:input",
+    entry_id=button_id,
+    icon_path=...,
+    icon_light_path=...,
     tooltip="...",
-    on_click=_on_clicked, # callback(context)
-    on_right_click=None,  # 可选；注册后按钮右键派发 callback(context)，不弹系统菜单
-    position="before:new_session",  # 可选；缺省 "end"
+    on_click=_on_clicked,
+    on_right_click=None,
+    position="before:new_session",
 )
 ```
 
@@ -31,7 +32,7 @@ registry.register_input_button(
 - 图标为 **24×24 线性 SVG**，线条 `stroke`：深色主题用 `#d0d0d0`，浅色主题用 `#3a3a3a`。
 - `on_click(context)` 的 context 含：`main_widget` / `window_id` / `item_id` / `tab_index`。
 - `on_right_click` 仅新版主程序支持：旧主程序上多传该 kwarg 会 TypeError，
-  插件侧用 `inspect.signature` 检测降级（参考 quick-screenshot `register_ui`）。
+  插件侧查询 `toolbar:input` 的 `optional` 判断是否支持右键（参考 quick-screenshot `register_ui`）。
 
 ### 9.2 ui/__init__.py 完整骨架
 
@@ -66,9 +67,10 @@ def register_ui(registry) -> None:
         del sys.modules[k]
 
     icons = _icons_dir()
-    registry.register_input_button(
-        PLUGIN_NAME,
-        _BUTTON_ID,
+    registry["ui.slots"](
+        "register",
+        slot="toolbar:input",
+        entry_id=_BUTTON_ID,
         icon_path=str(icons / "screenshot.svg"),
         icon_light_path=str(icons / "screenshot_light.svg"),
         tooltip=_TOOLTIP,
@@ -188,13 +190,13 @@ def _on_failed(context, err, rest):
 
 > 参考实现：`plugins/team-board/ui/__init__.py`（团队视图内常驻）。
 > 适配场景：插件有一个全屏级主界面，入口是窗口顶部常驻 tab（无 ×，点击切换）。
-> 反例形态（入口不常驻）：`plugins/agent_trace`、`plugins/assistant_hub` 把入口收进
+> 反例形态（入口不常驻）：社区插件 `agent-trace`、`plugins/assistant_hub` 把入口收进
 > 左侧栏「插件扩展」区（`sidebar_group="custom"`，不要 `primary_entry` 和
 > `hide_sidebar`），点开时由 full 卡显隐事件挂可关闭的临时 tab。
 
 ### 10.1 推荐写法：primary_entry 声明式（一处注册、多处分发）
 
-在 `register_floating_card` 的 metadata 里声明 `primary_entry`，框架自动派生
+在 `card:floating` 的 metadata 里声明 `primary_entry`，框架自动派生
 标题栏 tab 并生成点击回调（已可见则忽略、否则唤出），插件零回调样板：
 
 ```python
@@ -204,34 +206,35 @@ CARD_ID = "my_feature"  # 派生 tab 的 tab_id = card_id（共用同一命名�
 def register_ui(registry) -> None:
     # 热重载兼容：清理 ui_plugin_my_feature.* 旧子模块（略，见 §4.2）
 
-    registry.register_floating_card(
-        plugin_name=PLUGIN_NAME,
-        card_id=CARD_ID,
-        widget_class=MyCardWidget,      # QWidget 子类，占满内容区
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id=CARD_ID,
+        widget_class=MyCardWidget,
         container="full",
         title="我的功能",
         default_visible=False,
         metadata={
-            "icon_dark": str(icons_dir / "icon.svg"),
-            "icon_light": str(icons_dir / "icon_light.svg"),
-            "hide_sidebar": True,  # 入口只有标题栏 tab，侧边栏不重复列出
-            # 全窗口卡判据在 container="full" 本身；full_card=True 是全仓零消费方遗留键，勿写
-            # 主入口声明：框架自动派生标题栏 tab（label 缺省用卡 title）
-            "primary_entry": {"kind": "titlebar", "label": "我的功能", "priority": 0},
-        },
+                "icon_dark": str(icons_dir / "icon.svg"),
+                "icon_light": str(icons_dir / "icon_light.svg"),
+                "hide_sidebar": True,  # 入口只有标题栏 tab，侧边栏不重复列出
+                # 全窗口卡判据在 container="full" 本身；full_card=True 是全仓零消费方遗留键，勿写
+                # 主入口声明：框架自动派生标题栏 tab（label 缺省用卡 title）
+                "primary_entry": {"kind": "titlebar", "label": "我的功能", "priority": 0},
+            },
     )
 ```
 
 侧栏入口同理：`"primary_entry": "sidebar"`（或 dict 带 kind），框架派生侧栏项，
 回调语义为 toggle（已显示则关闭、未显示则打开，对齐侧栏开关直觉）。
 
-也可分开注册：`register_titlebar_tab(..., card_id=CARD_ID)` /
-`register_sidebar_item(..., card_id=CARD_ID)`，效果等同，适合 tab 与卡不在同一处
+也可分开注册：`titlebar:tab · ..., card_id=CARD_ID` /
+`sidebar · ..., card_id=CARD_ID`，效果等同，适合 tab 与卡不在同一处
 注册的场景。允许先注册 tab 后注册卡的顺序（card_id 暂未注册仅告警不阻断）。
 
 ### 10.2 兼容旧写法（手写 on_click）
 
-`register_titlebar_tab(on_click=...)` / `register_sidebar_item(on_click=...)` 仍完全
+`titlebar:tab · on_click=...` / `sidebar · on_click=...` 仍完全
 兼容；与 `card_id` 同传时 `on_click` 优先。存量插件不必急着迁移，新代码一律用声明式。
 
 ### 10.3 踩坑记录（来自 agent_trace 实战，声明式已由框架承载）
@@ -239,8 +242,8 @@ def register_ui(registry) -> None:
 - 手写回调不能用 `card_manager.show_card`：插件卡实例是懒创建的，`show_card` 在
   `card_widget is None` 处**静默 return**。框架生成的回调内部走
   `_show_floating_card`（懒创建 + 宿主解析 + 可见性检查单点承载），用声明式可绕开此坑。
-- `register_titlebar_tab` 的 `icon_path` **无主题感知**（CustomTabButton 单一路径渲染，
-  不像 register_input_button 有 icon_light_path），深色主题下深色描边图标会不可见。
+- `titlebar:tab` 的 `icon_path` **无主题感知**（CustomTabButton 单一路径渲染，
+  不像 toolbar:input 有 icon_light_path），深色主题下深色描边图标会不可见。
   **纯文字 label 更安全**；确要图标则给浅色线条 SVG 并实测深浅两主题。
 - Tab 模式宿主是 TabManagerWindow（不是 MainWidget）：框架回调内部已做宿主解析
   （Tab 全局容器 / 单窗口回退），手写回调时注意别遍历单个 main_widget 的 card_manager。
@@ -251,7 +254,7 @@ def register_ui(registry) -> None:
 ### 10.3 验证清单
 
 ```
-1. tab 出现在标题栏，label 正确？              → register_titlebar_tab
+1. tab 出现在标题栏，label 正确？              → titlebar:tab
 2. 点击能打开 full 卡？再点 × 能关闭？         → toggle_floating_card（非 show_card！）
 3. Tab 模式（多窗口）下点击仍正常？            → 宿主解析走 registry
 4. 深浅主题下 tab 文字/图标都可见？            → 纯文字最稳
@@ -268,9 +271,10 @@ def register_ui(registry) -> None:
 参考实现：[`examples/titlebar-list/`](../examples/titlebar-list/)，会议纪要列表示例。适用于点击顶部常驻 tab 后，在左侧会话列表区域显示插件自己的列表；点击内置「对话」tab 返回对话。
 
 ```python
-registry.register_titlebar_list(
-    plugin_name="meeting-notes-example",
-    tab_id="meeting-notes-example",
+registry["ui.slots"](
+    "register",
+    slot="titlebar:list",
+    entry_id="meeting-notes-example",
     label="\u4f1a\u8bae\u7eaa\u8981",
     widget_factory=lambda parent, context: MeetingNotesList(parent, context),
 )
@@ -282,6 +286,6 @@ registry.register_titlebar_list(
 - 宿主隐藏「新建对话」，将账户栏上方的会话列表区域交给 widget。可实现 `set_compact(bool)` 自绘折叠窄栏，省略时宿主显示插件图标，点击展开原列表。
 - 标题、行文字和选中态使用 context 的主题色，在 `refresh_style()` 中用 `context["context_provider"]()` 读取最新值。
 - 传 `card_id` 绑定右侧详情卡片，或用 `on_click` 打开自定义页面。点击、命令及其快捷键共用页面激活入口；纯列表也有命令。创建工厂异常会记录插件名和堆栈，列表位置显示失败提示。
-- 也支持既有 `register_titlebar_tab(..., list_factory=...)` 形式，新插件建议使用意图更清晰的 `register_titlebar_list`。
+- 也支持既有 `titlebar:tab · ..., list_factory=...` 形式，新插件建议使用意图更清晰的 `titlebar:list`。
 
 验证工厂仅调用一次、「对话」可回到原生列表、插件热重载会重建 widget，以及收起侧栏和工作区树模式下的显示。

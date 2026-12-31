@@ -10,14 +10,14 @@
 plugin-window/
 ├── .drifox-plugin/plugin.json                  # components: { "ui": true }
 └── ui/
-    ├── __init__.py              # register_ui(registry)：热重载清理 + register_window
+    ├── __init__.py              # register_ui(registry)：热重载清理 + window
     └── example_window_page.py   # 内容页：三约定接口 set_context_provider/show_card/refresh_theme
 ```
 
 ## 何时参照
 
 - 从零写一个**独立弹窗**（工具窗：面板类 UI、需要拖出主窗/多屏摆放）
-- 忘记 `register_window` 参数（window_id / widget_class / group / context_provider）
+- 忘记 `window` 参数（window_id / widget_class / group / context_provider）
 - **弹窗内容"黑块 + 无数据"** → 看内容页的 `show_card()` 约定（模板文档 §15.3、pitfalls §19）
 - 窗口拖不动、点不到标题栏按钮 → 看 pitfalls §20（使用宿主窗口外壳）
 

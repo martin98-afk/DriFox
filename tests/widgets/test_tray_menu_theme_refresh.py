@@ -54,6 +54,14 @@ def _make_menu():
     return menu
 
 
+def test_update_version_is_plain_menu_text(qapp):
+    menu = _make_menu()
+    action = menu.actions()[0]
+
+    assert action.text() == "检查更新（v0.6.1）"
+    assert action.shortcut().isEmpty()
+
+
 def test_font_family_change_updates_view_font(monkeypatch, qapp):
     """字族变化 → 弹出菜单前刷新 view 字体 QSS"""
     _set_font(monkeypatch, family="微软雅黑")

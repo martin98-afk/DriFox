@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.message_content import (
+from plugins.session_backend.core.conversation.message_content import (
     _extract_content_for_api,
     _strip_image_blocks,
     ensure_content_blocks,

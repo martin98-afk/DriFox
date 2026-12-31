@@ -9,11 +9,11 @@ from plugins.foundation.infra.dispatch import Worker
 
 
 def _worker():
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    worker_cls = pytest.importorskip("plugins.model_backend.inference.model_exchange").ModelExchange
     worker = worker_cls.__new__(worker_cls)
     Worker.__init__(worker)
     backend = SimpleNamespace(_hook_message_queue=queue.Queue(), _pre_tool_message_queue=queue.Queue(), _window_id=None)
-    worker.tool_executor = SimpleNamespace(_backend=backend)
+    worker.tool_resources = SimpleNamespace(_backend=backend)
     worker.session_id = "session-1"
     worker._api_messages_cache = []
     worker._api_cache_calls = []
@@ -45,8 +45,8 @@ def test_pre_written_interject_is_not_appended_twice_and_pending_is_cleared():
 
 @pytest.mark.parametrize("event", ["PreToolUse", "PostToolUse"])
 def test_worker_merge_keeps_stamped_hook_in_place_after_switch(event):
-    from plugins.conversation_engine.core.conversation.message_content import normalize_message
-    from plugins.conversation_engine.core.conversation.message_merge import merge_worker_messages
+    from plugins.session_backend.core.conversation.message_content import normalize_message
+    from plugins.session_backend.core.conversation.message_merge import merge_worker_messages
 
     hook = {"role": "user", "_hook_event": event, "content": "本轮改动"}
     reply = {"role": "assistant", "content": "已完成"}
@@ -60,7 +60,7 @@ def test_worker_merge_keeps_stamped_hook_in_place_after_switch(event):
 
 
 def test_worker_merge_retains_separate_identical_hook_occurrences():
-    from plugins.conversation_engine.core.conversation.message_merge import merge_worker_messages
+    from plugins.session_backend.core.conversation.message_merge import merge_worker_messages
 
     hook = {"role": "user", "_hook_event": "PostToolUse", "content": "相同输出", "ts_ms": 100}
     first = dict(hook, _identity={"name": "用户"})
@@ -99,14 +99,14 @@ def test_late_user_message_without_id_is_kept_during_worker_merge():
 
 
 def test_reliable_delivery_skips_user_hooks():
-    from plugins.conversation_engine.core.engines.ui.engine import _PreSendWorker
+    from plugins.session_backend.core.engines.ui.engine import InputPreparation
 
     hook_manager = MagicMock()
     session = MagicMock()
     session.session_id = "session-1"
     adapter = MagicMock()
     adapter.build_messages.return_value = []
-    worker = _PreSendWorker(
+    worker = InputPreparation(
         hook_mgr=hook_manager,
         session=session,
         user_text="子代理结果",
@@ -119,14 +119,14 @@ def test_reliable_delivery_skips_user_hooks():
         current_agent=None,
         window_workdir=".",
         agent_manager=MagicMock(),
-        tool_executor=MagicMock(),
+        tool_resources=MagicMock(),
         tools_provider=lambda _session_id: [],
         hook_event="SubAgentFinished",
         delivery_id="delivery-1",
         hook_injected=True,
     )
 
-    with patch("plugins.tool_runtime.toolkit.get_builtin_tools_schema", return_value=[]):
+    with patch("plugins.tool_backend.toolkit.get_builtin_tools_schema", return_value=[]):
         worker._do_hooks_and_build()
 
     hook_manager.trigger_event.assert_not_called()
@@ -172,8 +172,8 @@ def _mail(sid, event):
 
 
 def test_worker_built_after_mail_prewrite_sees_it_once_at_consumption_boundary():
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-    from plugins.conversation_engine.core.conversation.message_merge import merge_worker_messages
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.message_merge import merge_worker_messages
 
     worker = _worker()
     session = ChatSession()
@@ -183,7 +183,7 @@ def test_worker_built_after_mail_prewrite_sees_it_once_at_consumption_boundary()
         "a", _delivery_id="a", _hook_injected=True, _hook_event="SubAgentMessage",
         _subagent_mail={**msg["_subagent_mail"], "pending": True},
     )
-    worker.tool_executor._backend._hook_message_queue.put(msg)
+    worker.tool_resources._backend._hook_message_queue.put(msg)
     worker._live_messages = list(session.get_context_messages())
     worker._live_session_messages = list(session.get_context_messages())
     assert len(worker._live_messages) == 1
@@ -217,8 +217,8 @@ def test_foreign_mail_never_disappears_even_during_another_workers_last_drain():
             return item
 
     q = Interleaved()
-    first.tool_executor._backend._hook_message_queue = q
-    second.tool_executor._backend._hook_message_queue = q
+    first.tool_resources._backend._hook_message_queue = q
+    second.tool_resources._backend._hook_message_queue = q
     for target, event in [(second, "b1"), (first, "a1"), (second, "b2"), (first, "a2")]:
         q.put(_mail(target.session_id, event))
     first._inject_pending_hook_messages(first_body, include_team_mail=False)
@@ -231,7 +231,7 @@ def test_foreign_mail_never_disappears_even_during_another_workers_last_drain():
 
 def test_pretool_failure_preserves_routing_for_both_sessions(monkeypatch):
     worker = _worker()
-    q = worker.tool_executor._backend._pre_tool_message_queue
+    q = worker.tool_resources._backend._pre_tool_message_queue
     q.put(_mail(worker.session_id, "a"))
     q.put(_mail("session-2", "b"))
     monkeypatch.setattr(worker, "_append_to_api_cache", MagicMock(side_effect=RuntimeError("retry")))
@@ -249,7 +249,7 @@ def test_parallel_session_workers_read_their_entire_mail_in_order():
     shared = queue.Queue()
     for i, worker in enumerate(workers):
         worker.session_id = f"session-{i}"
-        worker.tool_executor._backend._hook_message_queue = shared
+        worker.tool_resources._backend._hook_message_queue = shared
 
     def consume(worker):
         body = []

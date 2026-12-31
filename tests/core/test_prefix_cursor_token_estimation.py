@@ -13,6 +13,7 @@ O(全部消息) 重分词。B4 改前缀游标缓存：记录已计前缀 id 元
 """
 
 import time
+from statistics import median
 
 import pytest
 
@@ -137,28 +138,32 @@ def test_evicted_cursor_does_not_reuse_wrong_ratio():
 def test_incremental_faster_than_full_over_50_rounds():
     """用例④：50 轮增量累计耗时 << 50 轮全量累计耗时（>5x）"""
     n_rounds = 50
-    # 增量路径：同一列表对象逐轮 extend
-    msgs_inc = [{"role": "system", "content": "sys"}]
-    rounds = []
-    for i in range(n_rounds):
-        rounds.append((_base_msg(i), _reply_msg(i)))
-    t0 = time.perf_counter()
-    for base, reply in rounds:
-        msgs_inc.append(base)
-        msgs_inc.append(reply)
-        te.count_messages_tokens(msgs_inc, model="gpt-4o")
-    inc_ms = (time.perf_counter() - t0) * 1000
-    # 全量路径：每轮用全新列表对象（游标不命中，全量重算）
-    t0 = time.perf_counter()
-    for base, reply in rounds:
-        msgs_full = [{"role": "system", "content": "sys"}]
-        for b, r in rounds[: rounds.index((base, reply)) + 1]:
-            msgs_full.append(b)
-            msgs_full.append(r)
-        te.count_messages_tokens(msgs_full, model="gpt-4o")
-    full_ms = (time.perf_counter() - t0) * 1000
-    ratio_speed = full_ms / max(inc_ms, 1e-6)
-    assert ratio_speed > 5, f"加速比 {ratio_speed:.1f}x 未达 5x（inc={inc_ms:.1f}ms full={full_ms:.1f}ms）"
+    rounds = [(_base_msg(i), _reply_msg(i)) for i in range(n_rounds)]
+
+    def measure_pair():
+        te._get_prefix_cursors().clear()
+        te._get_token_cache().clear()
+        msgs_inc = [{"role": "system", "content": "sys"}]
+        t0 = time.perf_counter_ns()
+        for base, reply in rounds:
+            msgs_inc.append(base)
+            msgs_inc.append(reply)
+            te.count_messages_tokens(msgs_inc, model="gpt-4o")
+        t1 = time.perf_counter_ns()
+        # 每轮都重建列表，强制走全量重算。
+        for base, reply in rounds:
+            msgs_full = [{"role": "system", "content": "sys"}]
+            for b, r in rounds[: rounds.index((base, reply)) + 1]:
+                msgs_full.append(b)
+                msgs_full.append(r)
+            te.count_messages_tokens(msgs_full, model="gpt-4o")
+        t2 = time.perf_counter_ns()
+        return (t2 - t1) / max(t1 - t0, 1)
+
+    # 50 轮增量通常不到 0.5 ms，单次线程调度足以改变断言结果。保持原工作量和 5 倍门槛。
+    samples = [measure_pair() for _ in range(9)]
+    ratio_speed = median(samples)
+    assert ratio_speed > 5, f"加速比中位数 {ratio_speed:.1f}x 未达 5x，各轮 {samples}"
 
 
 def test_full_estimation_counts_each_message_once_and_keeps_tail_check(monkeypatch):
@@ -177,3 +182,15 @@ def test_full_estimation_counts_each_message_once_and_keeps_tail_check(monkeypat
     visits.clear()
     assert te.count_messages_tokens(messages, ratio=1.0) == expected
     assert visits == [messages[-1]]
+
+
+def test_append_reuses_prefix_storage():
+    messages = [_base_msg(i) for i in range(100)]
+    te.count_messages_tokens(messages)
+    key = (id(messages), "gpt-4", 0)
+    ids = te._get_prefix_cursors()[key][0]
+    for i in range(20):
+        messages.append(_reply_msg(i))
+        assert te.count_messages_tokens(messages) == sum(te.per_message_tokens(m) for m in messages)
+        assert te._get_prefix_cursors()[key][0] is ids
+    assert ids == list(map(id, messages))

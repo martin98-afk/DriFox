@@ -142,6 +142,7 @@ def get_local_skills(project_dir: str | None = None) -> list:
     - name: 技能名称（无前缀，用于 load_skill 内部查找）
     - qualified_name: 完整名称（用户插件含 plugin: 前缀，用于列表展示）
     - description: 技能描述
+    - display_name: 可选的技能展示名，不改变调用名称
     - short_description: 可选的对话清单短说明，不替换检索使用的详细描述
     - plugin_name: 所属插件名（非插件来源为 None）
     - is_system: 是否为系统插件技能
@@ -201,16 +202,23 @@ def get_local_skills(project_dir: str | None = None) -> list:
                         continue
                     seen.add(c_item["name"])
                     c_qualified = c_item.get("qualified_name") or c_item["name"]
-                    results.append({
-                        "name": c_item["name"],
-                        "qualified_name": c_qualified,
-                        "description": c_item.get("description", ""),
-                        "plugin_name": None,
-                        "is_system": False,
-                        "path": str(c_item.get("path", "")),
-                        "source": c_item.get("source") or c_plugin,
-                        "auto_enable": bool(c_item.get("auto_enable", False)),
-                    })
+                    results.append(
+                        {
+                            "name": c_item["name"],
+                            "qualified_name": c_qualified,
+                            **{
+                                k: c_item[k].strip()
+                                for k in ("display_name", "short_description")
+                                if isinstance(c_item.get(k), str) and c_item[k].strip()
+                            },
+                            "description": c_item.get("description", ""),
+                            "plugin_name": None,
+                            "is_system": False,
+                            "path": str(c_item.get("path", "")),
+                            "source": c_item.get("source") or c_plugin,
+                            "auto_enable": bool(c_item.get("auto_enable", False)),
+                        }
+                    )
         except ImportError:
             pass
 
@@ -409,10 +417,18 @@ def _skill_fields(header: str, fallback: str) -> tuple:
 
     meta = yaml.safe_load(header)
     if not isinstance(meta, dict):
-        return fallback, "", None
+        return fallback, "", None, None
     metadata = meta.get("metadata")
-    brief = metadata.get("short-description") if isinstance(metadata, dict) else None
-    return meta.get("name", fallback), meta.get("description", ""), brief if isinstance(brief, str) else None
+    if not isinstance(metadata, dict):
+        metadata = {}
+    brief = meta.get("short_description") or metadata.get("short-description")
+    title = meta.get("display_name") or metadata.get("display-name")
+    return (
+        meta.get("name", fallback),
+        meta.get("description", ""),
+        brief if isinstance(brief, str) else None,
+        title if isinstance(title, str) else None,
+    )
 
 
 def _parse_skill_dir(
@@ -428,7 +444,7 @@ def _parse_skill_dir(
     content = skill_file.read_text(encoding="utf-8")
     name = skill_dir.name
     description = ""
-    brief = None
+    brief = title = None
 
     # 解析 frontmatter
     if content.startswith("---"):
@@ -437,7 +453,7 @@ def _parse_skill_dir(
             header = content[3:end] if end >= 0 else content[3:]
             # 超长头部和缺结束符的大文件不进入缓存，避免持有整份技能文档。
             parse = _skill_fields if end >= 0 and len(header) <= 2048 else _skill_fields.__wrapped__
-            name, description, brief = parse(header, skill_dir.name)
+            name, description, brief, title = parse(header, skill_dir.name)
             if not isinstance(name, str) or not isinstance(description, str):
                 # 非标准 YAML 可能返回可变列表或字典，不能在不同项目之间共享。
                 from copy import deepcopy
@@ -461,6 +477,7 @@ def _parse_skill_dir(
         "name": name,
         "qualified_name": qualified_name,
         "description": description,
+        **({"display_name": title.strip()} if title and title.strip() else {}),
         **({"short_description": brief.strip()} if isinstance(brief, str) and brief.strip() else {}),
         "plugin_name": plugin_name,
         "is_system": is_system,
@@ -488,6 +505,32 @@ def get_skill_by_name(name: str, project_dir: str | None = None) -> dict | None:
     return None
 
 
+def _plugin_skill_paths(name: str, owner: str | None) -> list[Path]:
+    """只使用通过插件和组件开关的技能源。带命名空间时也保留别名解析。"""
+    from ..dependencies import extensions_manager
+
+    pm = extensions_manager()
+    if not pm.is_initialized():
+        return []
+    sources = pm.get_skills_with_plugin()
+    if not owner:
+        return [item["path"] / name / "SKILL.md" for item in reversed(sources)]
+    if not name or Path(name).name != name or name in (".", ".."):
+        return []
+    for item in sources:
+        if item["plugin_name"] != owner:
+            continue
+        base = item["path"]
+        direct = base / name / "SKILL.md"
+        if direct.is_file():
+            return [direct]
+        for skill in _directory_skills(base, owner, item["is_system"]):
+            folder = Path(skill["path"])
+            if name in (skill["name"], folder.name):
+                return [folder / "SKILL.md", folder / "skill.md"]
+    return []
+
+
 def load_skill(name: str, project_dir: str | None = None) -> tuple[bool, str, str]:
     """加载指定技能，返回 (成功, 内容, 工作目录)
 
@@ -509,33 +552,18 @@ def load_skill(name: str, project_dir: str | None = None) -> tuple[bool, str, st
         target_plugin, _, skill_name = name.partition(":")
         name = skill_name
 
-    # 基础搜索路径
-    search_paths = [
+    # 指定命名空间时，不允许同名的本地技能代替已禁用的插件。
+    search_paths = [] if target_plugin else [
         Path(__file__).parent.parent / "skills" / name / "SKILL.md",
         Path(__file__).parent.parent / ".opencode" / "skills" / name / "SKILL.md",
         get_app_data_dir() / "skills" / name / "SKILL.md",
         Path.home() / ".agents" / "skills" / name / "SKILL.md",
     ]
 
-    # 插件路径（PluginManager 已初始化时添加为最高优先级）
     try:
-        from ..dependencies import extensions_manager
-        pm = extensions_manager()
-        if pm.is_initialized():
-            if target_plugin:
-                # 限定到指定插件
-                for plugin in pm._iter_enabled_plugins():
-                    if plugin.name == target_plugin:
-                        p = plugin.path / "skills" / name / "SKILL.md"
-                        search_paths.insert(0, p)
-                        break
-            else:
-                # 无前缀：按优先级扫描全部
-                for item in pm.get_skills_with_plugin():
-                    p = item["path"] / name / "SKILL.md"
-                    search_paths.insert(0, p)
-    except (ImportError, Exception):
-        pass
+        search_paths[:0] = _plugin_skill_paths(name, target_plugin)
+    except Exception as exc:
+        logger.debug(f"查找插件技能失败 {raw_name}: {exc}")
 
     found_path = None
     for path in search_paths:
@@ -544,7 +572,7 @@ def load_skill(name: str, project_dir: str | None = None) -> tuple[bool, str, st
             break
 
     # 回退：按 frontmatter name 查找（处理 name ≠ 文件夹名的场景）
-    if not found_path:
+    if not found_path and not target_plugin:
         skill_info = get_skill_by_name(name, project_dir)
         if skill_info:
             skill_dir = Path(skill_info["path"])
@@ -581,7 +609,13 @@ def serialize_for_json(obj, large_list_threshold=1000):
     else:
         # 其他类型：尝试转为字符串
         try:
-            json.dumps(obj)  # 测试是否可序列化
+            # 归档前的兼容性校验也要分批。保留列表层级、原编码器和整列失败语义，
+            # 不为逐条写入的消息临时分配一份完整会话。自定义容器仍走原始入口。
+            if type(obj) is list and len(obj) > 32:
+                for start in range(0, len(obj), 32):
+                    json.dumps(obj[start : start + 32])
+            else:
+                json.dumps(obj)
             return obj
         except (TypeError, ValueError):
             return None
@@ -614,34 +648,66 @@ class DownloadThread(Worker):
         # 应用更新代理配置（direct/prefix 强制直连，http 转发，system 跟随系统）
         update_proxy.apply_to_session(self.session)
 
+    def _cancelled(self):
+        return self.is_canceled or self.isInterruptionRequested()
+
+    def _download(self, response):
+        import tempfile
+
+        response.raise_for_status()
+        # requests 会解压响应，压缩传输的 Content-Length 不能与写盘字节数直接比较。
+        encoding = response.headers.get("content-encoding", "").lower()
+        length = response.headers.get("content-length") if encoding in ("", "identity") else None
+        total = int(length) if length is not None else None
+        expected = getattr(self, "expected_size", None)
+        target = Path(self.file_path)
+        downloaded, last = 0, -1
+        with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".part", delete_on_close=False) as stream:
+            for chunk in response.iter_content(chunk_size=128 * 1024):
+                if self._cancelled():
+                    return False
+                if not chunk:
+                    continue
+                stream.write(chunk)
+                downloaded += len(chunk)
+                if size := expected or total:
+                    progress = min(99, downloaded * 100 // size)
+                    if progress > last:
+                        self.progress_signal.emit(progress)
+                        last = progress
+            if self._cancelled():
+                return False
+            if not downloaded or any(n is not None and downloaded != n for n in (total, expected)):
+                raise OSError("安装包大小与预期不符，请重新下载")
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            if self._cancelled():
+                return False
+            os.replace(stream.name, target)
+        return True
+
     def run(self):
+        from contextlib import closing
+
         try:
-            response = self.session.get(self.url, headers=self.headers, stream=True, timeout=10)
-            response.raise_for_status()
-
-            total_size = int(response.headers.get('content-length', 0))
-            downloaded = 0
-
-            with open(self.file_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=1024):
-                    if self.is_canceled:  # 每次读取前检查取消标志
-                        f.close()
-                        os.remove(self.file_path)  # 删除不完整文件
-                        self.canceled_signal.emit()
-                        return
-                    if chunk:
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        if total_size > 0:
-                            progress = int((downloaded / total_size) * 100)
-                            self.progress_signal.emit(progress)
-
-            self.finished_signal.emit(self.file_path)
-        except Exception as e:
-            if not self.is_canceled:  # 非取消情况才触发错误信号
-                self.error_signal.emit(str(e))
+            if self._cancelled():
+                self.canceled_signal.emit()
+                return
+            with closing(self.session.get(self.url, headers=self.headers, stream=True, timeout=10)) as response:
+                downloaded = self._download(response)
+            if downloaded:
+                self.progress_signal.emit(100)
+                self.finished_signal.emit(self.file_path)
+            else:
+                self.canceled_signal.emit()
+        except Exception as exc:
+            if self._cancelled():
+                self.canceled_signal.emit()
+            else:
+                self.error_signal.emit(str(exc))
         finally:
-            self.session.close()  # 确保释放网络资源
+            self.session.close()
 
 
 class AsyncUpdateChecker(Worker):
@@ -780,7 +846,7 @@ class AsyncUpdateChecker(Worker):
 
 
 def resolve_path(workdir, path: str) -> Path:
-    """解析相对路径为绝对路径（从 plugins/tool_runtime/toolkit/file_tools.py 迁移，工具插件化后主程序内部使用）
+    """解析相对路径为绝对路径（从 plugins/tool_backend/toolkit/file_tools.py 迁移，工具插件化后主程序内部使用）
 
     Args:
         workdir: 工作目录（Path）

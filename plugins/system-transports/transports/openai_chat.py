@@ -2,7 +2,7 @@
 """OpenAI chat/completions 协议传输器 — 系统插件实现（id="openai_chat"）。
 
 职责边界（两层契约的第一层）：
-- 请求组装：从 chat_worker._build_api_request_kwargs 原地搬迁（extra_body / 思考参数
+- 请求组装：从 ModelExchange._build_api_request_kwargs 原地搬迁（extra_body / 思考参数
   映射 / bce 认证 / 服务商伪装头 / max_tokens 钳制），行为逐点等价
 - 请求发出：OpenAI SDK chat.completions.create（httpx 客户端由 worker 注入）
 - 响应归一：SDK chunk → StreamEvent（纯形状转换，零 worker 状态）
@@ -158,7 +158,7 @@ _CONFIG_ONLY_KEYS = {
     "capability_type",
 }
 
-# 采样参数：走 SDK 顶层参数（与 subagent_worker 行为对齐），不进 extra_body；
+# 采样参数：走 SDK 顶层参数（与 SubAgentExecutor 行为对齐），不进 extra_body；
 # o1/o3 的 chat/completions 不接受采样参数，直接丢弃（详见 supports_streaming_for）
 _SAMPLING_PARAMS = frozenset({"temperature", "top_p", "presence_penalty", "frequency_penalty"})
 
@@ -228,7 +228,7 @@ class OpenAIChatTransport:
     def build_request_kwargs(self, llm_config: Dict[str, Any], cap_max_tokens=None) -> Dict[str, Any]:
         """llm_config → (model, extra_body, top_level)。采样参数走 SDK 顶层参数。
 
-        与 chat_worker._build_api_request_kwargs 逐点等价（含思考模式三分支、
+        与 ModelExchange._build_api_request_kwargs 逐点等价（含思考模式三分支、
         bce Basic 认证、服务商伪装头合并）；`cap_max_tokens` 为 per-request 传入的
         token 上限钳制函数（签名 (model, requested) -> int），缺省不做钳制。
         """
@@ -271,6 +271,8 @@ class OpenAIChatTransport:
         max_output = llm_config.get("最大输出")
         # 空串是未填写的存量值（参数页曾以 "" 落盘），视为未设置：发出会被网关 422
         # （max_tokens 期望 u32 收到 ""）。口径与 resolve_max_output_tokens 一致。
+        if max_output in (None, ""):
+            max_output = llm_config.get("max_new_tokens")
         if max_output not in (None, ""):
             capped = cap_max_tokens(model, max_output) if callable(cap_max_tokens) else max_output
             extra_body[_max_tokens_param_key(model)] = capped
@@ -406,6 +408,17 @@ class OpenAIChatTransport:
         }
         # 采样参数（temperature/top_p 等）走 SDK 顶层参数（见 build_request_kwargs）
         req_kwargs.update(kwargs.get("top_level") or {})
+        # 只向已支持的官方流式接口请求末包用量，保留用户显式配置与第三方网关契约。
+        base = str(llm_config.get("API_URL") or "").strip().rstrip("/")
+        if (
+            req_kwargs["stream"]
+            and (
+                base in ("https://api.openai.com/v1", "https://api.deepseek.com", "https://api.deepseek.com/v1")
+                or (base == "https://api.minimax.chat/v1" and kwargs["model"] == "DeepSeek-Flash")
+            )
+            and "stream_options" not in kwargs["extra_body"]
+        ):
+            req_kwargs["stream_options"] = {"include_usage": True}
         if kwargs["extra_body"]:
             req_kwargs["extra_body"] = kwargs["extra_body"]
         # 认证头全部来自 worker 注入（唯一组装点）；独立使用时无认证头
@@ -414,6 +427,10 @@ class OpenAIChatTransport:
         if tools:
             req_kwargs["tools"] = tools
         control = current_request()
+        if turn := getattr(control, "transport_session", None):
+            if getattr(turn, "cache_key", None) and "prompt_cache_key" not in _unsupported_params(llm_config):
+                req_kwargs.setdefault("extra_body", {}).setdefault("prompt_cache_key", turn.cache_key)
+            req_kwargs["messages"] = turn.prepare_images(req_kwargs["messages"], control)
         if control:
             control.claim()
         if req_kwargs["stream"] or control:
@@ -448,6 +465,13 @@ class OpenAIChatTransport:
         """
         if isinstance(getattr(chunks, "choices", None), list):
             yield from self._completion_to_events(chunks)
+            if usage := getattr(chunks, "usage", None):
+                yield self._usage_event(usage)
+            # 保持成功单对象的既有事件形状，异常结束与流式共用接收器的截断和过滤提示。
+            choices = chunks.choices
+            reason = getattr(choices[0], "finish_reason", None) if choices else None
+            if reason in ("length", "content_filter"):
+                yield StreamEvent(type="finish", finish_reason=reason)
             return
         # 仅识别已加载的标准 SDK 类型，不让插件发现或其它客户端额外导入 openai。
         sdk = sys.modules.get("openai.types.chat.chat_completion_chunk")
@@ -468,7 +492,7 @@ class OpenAIChatTransport:
             finish_reason = getattr(choice, "finish_reason", None)
 
             if delta is not None:
-                content = getattr(delta, "content", None)
+                content = getattr(delta, "content", None) or getattr(delta, "refusal", None)
                 if content:
                     yield StreamEvent(type="content_delta", text=content)
 
@@ -519,10 +543,7 @@ class OpenAIChatTransport:
         """stream=False 的 ChatCompletion 单对象 → StreamEvent（o1/o3 等非流式通道）。
 
         与流式路径同构：tool_call 归一为 begin+args_delta 对（sink 按 begin 建
-        buffer、args 走既有 JSON 解析路径）。usage / finish 不在此发：
-        - usage：sink 对非流式（ctx.stream=False）统一从 response 对象记账，
-          重复发会双份 record_usage；
-        - finish：非流式无 SSE 截断概念，缺席时 sink 截断检测语义不变。
+        buffer、args 走既有 JSON 解析路径）。用量和异常结束状态由 to_events 统一补齐。
         """
         choices = getattr(response, "choices", None) or []
         if not choices:
@@ -534,7 +555,7 @@ class OpenAIChatTransport:
         if reasoning:
             # 思考先于正文 emit，保持 UI 思考块在前
             yield StreamEvent(type="reasoning_delta", text=reasoning)
-        content = getattr(message, "content", None)
+        content = getattr(message, "content", None) or getattr(message, "refusal", None)
         if content:
             yield StreamEvent(type="content_delta", text=content)
         for tc in getattr(message, "tool_calls", None) or []:
@@ -571,6 +592,8 @@ class OpenAIChatTransport:
         }
         if (cached := cache_read_tokens(usage)) is not None:
             usage_dict["prompt_tokens_details"] = {"cached_tokens": cached}
+        if (amount := field_value(usage, "cost_usd")) is not None:
+            usage_dict["cost_usd"] = amount
         return StreamEvent(type="usage", usage=usage_dict)
 
     # ---------- 错误映射（自愈 kind，修复动作由 worker 执行） ----------
@@ -606,4 +629,4 @@ class _EventStream:
 
 def register(registry):
     """插件注册入口（transports 组件，runtime_component_loader 扫描调用）"""
-    registry.register(OpenAIChatTransport())
+    registry["model.transport.register"](OpenAIChatTransport())

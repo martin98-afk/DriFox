@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Sequence, Tuple
 
-from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtCore import QSignalBlocker, QStringListModel, Qt, pyqtSignal
 from PyQt5.QtWidgets import QSizePolicy, QStyleOptionComboBox, QVBoxLayout, QWidget
 
 from .settings_form_widgets import NoWheelComboBox
@@ -29,8 +29,53 @@ _MAX_VISIBLE_ITEMS = 10
 _MIN_COMBO_WIDTH = 140
 
 
+class _ModelChoices(QStringListModel):
+    """直接读取服务商目录。回显同一目录里的选项时保留视图与行索引。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._rows = ()
+        self._positions = {}
+        self._default = 0
+        self._extra = None
+
+    def select(self, rows, selected, provider):
+        if rows is not self._rows:
+            self._positions = {}
+            self._default = next((i for i, (_, current) in enumerate(rows) if current), 0)
+            for i, (name, _) in enumerate(rows):
+                self._positions.setdefault(name, i)
+        index = self._positions.get(selected) if selected else self._default
+        # 旧值若没有服务商前缀就原样展示。被停用或移除的配置仅作临时回显。
+        extra = None if index is not None else (selected, bool(provider))
+        if rows is not self._rows or extra != self._extra:
+            self._rows, self._extra = rows, extra
+            labels = [f"{name}（当前）" if current else name for name, current in rows]
+            if extra:
+                labels.insert(0, f"{selected}（不在可用列表）" if provider else selected)
+            self.setStringList(labels)
+        return 0 if index is None else index
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if role != Qt.ItemDataRole.UserRole:
+            return super().data(index, role)
+        row = index.row()
+        if self._extra:
+            if row == 0:
+                return self._extra[0]
+            row -= 1
+        return self._rows[row][0] if 0 <= row < len(self._rows) else None
+
+
 class _ElidedComboBox(NoWheelComboBox):
     """原生组合框绘制省略文本，保留完整选择值和 tooltip。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setMaxVisibleItems(_MAX_VISIBLE_ITEMS)
+        # 允许长模型名省略，避免把左栏字段说明挤成单字竖排。
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setMinimumWidth(_MIN_COMBO_WIDTH)
 
     def fullText(self) -> str:
         return self.currentText()
@@ -103,11 +148,6 @@ class ModelPickerRow(QWidget):
         self._current = ""
 
         self.provider_combo = _ElidedComboBox(self)
-        self.provider_combo.setMaxVisibleItems(_MAX_VISIBLE_ITEMS)
-        # ComboBox 的 sizeHint/minimumSizeHint 按最长项文本算（长模型名可达 490px），
-        # 不压住会顶掉左侧字段名/说明列。Ignored 让布局按分配宽度走。
-        self.provider_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.provider_combo.setMinimumWidth(_MIN_COMBO_WIDTH)
         self.provider_combo.addItem(follow_label, userData="")
         for display, models in tree or []:
             if display in self._tree:
@@ -116,9 +156,8 @@ class ModelPickerRow(QWidget):
             self.provider_combo.addItem(display, userData=display)
 
         self.model_combo = _ElidedComboBox(self)
-        self.model_combo.setMaxVisibleItems(_MAX_VISIBLE_ITEMS)
-        self.model_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.model_combo.setMinimumWidth(_MIN_COMBO_WIDTH)
+        self._choices = _ModelChoices(self.model_combo)
+        self.model_combo.setModel(self._choices)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -144,51 +183,33 @@ class ModelPickerRow(QWidget):
     def setCurrentData(self, value: Any) -> None:
         """回显合并值；服务商/模型已不在清单里时插入首项保住配置。"""
         text = str(value or "")
-        provider, model = "", text
-        if ":" in text:
-            provider, model = text.split(":", 1)
+        if not self._choices._extra and text == self._current and text == self.currentData():
+            return
+        provider, model = text.split(":", 1) if ":" in text else ("", text)
 
-        self.provider_combo.blockSignals(True)
-        index = self.provider_combo.findData(provider)
-        if index < 0 and provider:
-            self.provider_combo.insertItem(0, provider, userData=provider)
-            index = 0
-        self.provider_combo.setCurrentIndex(max(0, index))
-        self.provider_combo.blockSignals(False)
+        if provider != self.provider_combo.currentData():
+            with QSignalBlocker(self.provider_combo):
+                # 临时服务商放在「跟随」之前，新配置不应累积历史失效项。
+                if self.provider_combo.itemData(0):
+                    self.provider_combo.removeItem(0)
+                index = self.provider_combo.findData(provider)
+                if index < 0 and provider:
+                    self.provider_combo.insertItem(0, provider, userData=provider)
+                    index = 0
+                self.provider_combo.setCurrentIndex(max(0, index))
         self._fill_models(provider, model)
         self._current = self.currentData()
 
-    # ── 内部 ────────────────────────────────────────────
-
     def _fill_models(self, provider: str, selected: str) -> None:
-        """按服务商重填模型下拉；服务商为空且无旧值时置灰。"""
-        self.model_combo.blockSignals(True)
-        # 原生占位符会让首个新增项保持未选中，填充前清空，保留旧模型回显。
-        self.model_combo.setPlaceholderText("")
-        self.model_combo.clear()
-        if provider:
-            for name, is_current in self._tree.get(provider, []):
-                self.model_combo.addItem(f"{name}（当前）" if is_current else name, userData=name)
-            index = self.model_combo.findData(selected)
-            if index < 0 and selected:
-                # 已存模型不在清单里（服务商模型变更 / 被用户关闭）：插到首位
-                # 保住配置，但必须标注不可用，否则用户以为它仍可选
-                self.model_combo.insertItem(0, f"{selected}（不在可用列表）", userData=selected)
-                index = 0
-            self.model_combo.setCurrentIndex(max(0, index))
-            self.model_combo.setEnabled(self.model_combo.count() > 0)
-        else:
-            if selected:
-                # 旧值只有模型名（无服务商前缀）：原样展示，避免回显丢失
-                self.model_combo.addItem(selected, userData=selected)
-                self.model_combo.setEnabled(True)
-            else:
-                self.model_combo.setEnabled(False)
-        if not self.model_combo.count():
-            self.model_combo.setPlaceholderText("暂无可用模型" if provider else "请先选择服务商")
-        self.model_combo.blockSignals(False)
+        combo = self.model_combo
+        with QSignalBlocker(combo):
+            index = self._choices.select(self._tree.get(provider, ()), selected, provider)
+            populated = combo.count() > 0
+            combo.setPlaceholderText("" if populated else ("暂无可用模型" if provider else "请先选择服务商"))
+            combo.setCurrentIndex(index if populated else -1)
+            combo.setEnabled(populated)
         if self._compact:
-            self.model_combo.setVisible(bool(provider or selected))
+            combo.setVisible(bool(provider or selected))
         self._sync_model_tooltip()
 
     def _sync_model_tooltip(self, *_args) -> None:
@@ -204,6 +225,7 @@ class ModelPickerRow(QWidget):
         self._emit_changed()
 
     def _on_model_changed(self, _index: int) -> None:
+        self._sync_model_tooltip()
         self._emit_changed()
 
     def _emit_changed(self) -> None:

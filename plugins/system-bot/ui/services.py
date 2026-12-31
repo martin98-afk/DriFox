@@ -9,10 +9,12 @@ import json
 import mimetypes
 import os
 import re
+import tempfile
 import threading
 import time
 import uuid
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -21,13 +23,41 @@ from loguru import logger
 
 from . import skills as host_skills
 from .memory import LIMIT
-from .store import next_due
+from .store import new_bot, next_due
 from .store import now as _now
 from .store import uid as _id
 
-mcp_clients = use("service.tool_runtime:mcp_clients")
+mcp_clients = use("service.tool_service:mcp_clients")
 
 PLUGIN_NAME = "system-bot"
+
+
+def latest_matches(rows, *, key):
+    """两个搜索入口各用原有的时间键，保留时间相同时的遍历顺序。"""
+    batch = []
+    for row in rows:
+        batch.append(row)
+        if len(batch) == 1024:
+            batch.sort(key=key, reverse=True)
+            del batch[200:]
+    batch.sort(key=key, reverse=True)
+    return batch[:200]
+
+
+def _extension_matches(data, terms):
+    for group, field, fallback in (("bots", "chat", "Bot"), ("rooms", "log", "群聊")):
+        for target in data[group]:
+            for line in target.get(field) or ():
+                text = str(line.get("text") or "")
+                # 长正文的关键词可能集中在开头。前缀全命中即可返回，未命中仍检查全文及跨界词。
+                if len(text) > 2048:
+                    prefix = text[:128].casefold()
+                    if all(term in prefix for term in terms):
+                        yield target.get("name") or fallback, line, text
+                        continue
+                folded = text.casefold()
+                if all(term in folded for term in terms):
+                    yield target.get("name") or fallback, line, text
 
 
 class Services:
@@ -68,7 +98,10 @@ class Services:
         return snapshot
 
     def _snapshot_locked(self) -> dict[str, Any]:
-        snapshot = {
+        return self.project(self._raw_snapshot_locked())
+
+    def _raw_snapshot_locked(self) -> dict[str, Any]:
+        return {
             "state": {
                 "version": 1,
                 "bots": self.data["bots"],
@@ -119,7 +152,6 @@ class Services:
             + sum(len(bot["chat"]) for bot in self.data["bots"])
             + sum(len(room["log"]) for room in self.data["rooms"]),
         }
-        return self.project(snapshot)
 
     def _upload_attachment(self, payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action") or "")
@@ -138,7 +170,7 @@ class Services:
                 "size": size,
                 "mimeType": str(payload.get("mimeType") or mimetypes.guess_type(name)[0] or "application/octet-stream"),
                 "offset": 0,
-                "chunks": [],
+                "file": None,
             }
             return {"id": upload_id}
         upload_id = str(payload.get("id") or "")
@@ -146,10 +178,12 @@ class Services:
         if upload is None:
             raise ValueError("附件上传已过期，请重新选择文件。")
         if action == "cancel":
-            self.uploads.pop(upload_id, None)
+            self._cancel_attachment(upload_id)
             return {"cancelled": True}
         if action == "chunk":
             chunk = str(payload.get("chunk") or "")
+            if len(chunk) > 48_000:
+                raise ValueError("附件数据块顺序或大小无效。")
             try:
                 offset = int(payload.get("offset") or 0)
                 data = base64.b64decode(chunk, validate=True)
@@ -161,23 +195,47 @@ class Services:
                 or upload["offset"] + len(chunk) > ((upload["size"] + 2) // 3) * 4
             ):
                 raise ValueError("附件数据块顺序或大小无效。")
-            upload["chunks"].append(data)
+            # 在目标目录边收边写，完成时只做原子改名。尚未上传数据的请求不占文件句柄。
+            if data:
+                if upload["file"] is None:
+                    root = self.path.parent / "attachments"
+                    root.mkdir(parents=True, exist_ok=True)
+                    upload["file"] = tempfile.NamedTemporaryFile(dir=root, suffix=".tmp", delete_on_close=False)
+                try:
+                    upload["file"].write(data)
+                except OSError:
+                    self._cancel_attachment(upload_id)
+                    raise
             upload["offset"] += len(chunk)
             return {"received": upload["offset"]}
         if action != "finish":
             raise ValueError("未知附件操作。")
-        data = b"".join(upload["chunks"])
-        if len(data) != upload["size"]:
+        stream = upload["file"]
+        if stream is None or stream.tell() != upload["size"]:
             raise ValueError("附件上传未完整，请重新选择文件。")
-        root = self.path.parent / "attachments"
-        root.mkdir(parents=True, exist_ok=True)
         suffix = Path(upload["name"]).suffix[:20]
-        path = root / f"{_id()}{suffix}"
-        temporary = path.with_name(path.name + ".tmp")
-        temporary.write_bytes(data)
-        os.replace(temporary, path)
-        self.uploads.pop(upload_id, None)
-        return {"name": upload["name"], "path": str(path), "size": len(data), "mimeType": upload["mimeType"]}
+        path = Path(stream.name).with_name(f"{_id()}{suffix}")
+        self.uploads.pop(upload_id)
+        with stream:
+            stream.close()
+            os.replace(stream.name, path)
+        return {"name": upload["name"], "path": str(path), "size": upload["size"], "mimeType": upload["mimeType"]}
+
+    def _cancel_attachment(self, upload_id):
+        stream = self.uploads.pop(upload_id)["file"]
+        if stream is not None:
+            with stream:
+                pass
+
+    def close_uploads(self):
+        for key in tuple(self.uploads):
+            try:
+                self._cancel_attachment(key)
+            except OSError as exc:
+                logger.warning("清理 Bot 附件临时文件失败: {}", exc)
+        self.skill_uploads.clear()
+        self.secret_transfers.clear()
+        self.template_cache.clear()
 
     def _attachment_preview(self, payload: dict[str, Any]) -> dict[str, str]:
         with self.lock:
@@ -349,6 +407,9 @@ class Services:
                     else:
                         self.c.mark_read(target)
                 self._save_locked()
+                if payload.get("compact"):
+                    flags = {k: target[k] for k in ("pinned", "hidden", "unread") if k in payload}
+                    return dict(kind=payload.get("kind"), id=target["id"], **flags)
                 return self._snapshot_locked()["state"]
             if channel == "team.prefs":
                 self.data["prefs"].update({k: v for k, v in payload.items() if k != "compact"})
@@ -520,54 +581,29 @@ class Services:
             raise ValueError("Bot 名称已存在，请使用不同名称。")
         if bot_id:
             bot = self._bot(bot_id)
-            self._patch_bot_locked(
-                bot,
-                {
-                    key: payload[key]
-                    for key in (
-                        "name",
-                        "role",
-                        "roleLabel",
-                        "instructions",
-                        "modelKey",
-                        "thinkingLevel",
-                        "agentMode",
-                        "workDir",
-                        "memory",
-                        "avatar",
-                        "color",
-                        "private",
-                    )
-                    if key in payload
-                },
-            )
-        else:
-            bot = {
-                "id": _id(),
-                "name": name,
-                "role": "Administrator" if payload.get("role") == "Administrator" else "Worker",
-                "roleLabel": str(payload.get("roleLabel") or "")[:200],
-                "instructions": str(payload.get("instructions") or "")[:16000],
-                "modelKey": str(payload.get("modelKey") or ""),
-                "thinkingLevel": str(payload.get("thinkingLevel") or "off"),
-                "agentMode": str(payload.get("agentMode") or "planner"),
-                "memory": str(payload.get("memory") or ""),
-                "workDir": str(payload.get("workDir") or ""),
-                "sessions": {},
-                "avatar": payload.get("avatar"),
-                "color": payload.get("color") or "#4d6bfe",
-                "createdAt": _now(),
-                "private": payload.get("private") is True,
-                "chat": [],
-                "unread": False,
-                "pinned": False,
-                "hidden": False,
-            }
-            self.data["bots"].append(bot)
+            self._patch_bot_locked(bot, payload, allow_flags=False)
+            return bot
+        bot = new_bot(name, admin=payload.get("role") == "Administrator")
+        bot.update(
+            roleLabel=str(payload.get("roleLabel") or "")[:200],
+            instructions=str(payload.get("instructions") or "")[:16000],
+            modelKey=str(payload.get("modelKey") or ""),
+            thinkingLevel=str(payload.get("thinkingLevel") or "off"),
+            agentMode=str(payload.get("agentMode") or "planner"),
+            memory=str(payload.get("memory") or ""),
+            workDir=str(payload.get("workDir") or ""),
+            avatar=payload.get("avatar"),
+            color=payload.get("color") or "#4d6bfe",
+            private=payload.get("private") is True,
+            unread=False,
+            pinned=False,
+            hidden=False,
+        )
+        self.data["bots"].append(bot)
         self._save_locked()
         return bot
 
-    def _patch_bot_locked(self, bot: dict[str, Any], patch: dict[str, Any]) -> None:
+    def _patch_bot_locked(self, bot: dict[str, Any], patch: dict[str, Any], *, allow_flags: bool = True) -> None:
         allowed = {
             "name",
             "role",
@@ -581,9 +617,9 @@ class Services:
             "avatar",
             "color",
             "private",
-            "pinned",
-            "hidden",
         }
+        if allow_flags:
+            allowed.update(("pinned", "hidden"))
         if patch.get("role") not in (None, "Administrator", "Worker"):
             raise ValueError("未知的智能体角色")
         if patch.get("role") == "Worker" and bot.get("role") == "Administrator":
@@ -595,11 +631,8 @@ class Services:
         self._save_locked()
 
     def _save_room_locked(self, payload: dict[str, Any]) -> dict[str, Any]:
-        members = list(
-            dict.fromkeys(
-                str(value) for value in payload.get("members", []) if str(value) in {b["id"] for b in self.data["bots"]}
-            )
-        )
+        valid = {bot["id"] for bot in self.data["bots"]}
+        members = [key for key in dict.fromkeys(map(str, payload.get("members", []))) if key in valid]
         if not members:
             raise ValueError("群聊至少需要一名 Bot 成员。")
         room_id = str(payload.get("id") or "")
@@ -912,8 +945,6 @@ class Services:
         return {str(bot.get("id") or "") for bot in self.data["bots"]}
 
     def _connectors_locked(self) -> dict[str, Any]:
-
-
         native = mcp_clients().get_tool_schemas_by_server()
         servers = []
         for item in self.data.get("mcpServers") or []:
@@ -961,8 +992,6 @@ class Services:
             self._save_locked()
             return {"deleted": server_id}
         if channel == "team.mcp.tools":
-
-
             name = next(s["name"] for s in self.data["mcpServers"] if s["id"] == payload["serverId"])
             schemas = mcp_clients().get_tool_schemas_by_server().get(name, [])
             granted = self._bot(payload["botId"]).get("mcp", [])
@@ -1267,8 +1296,10 @@ class Services:
             files = 0
             total = 0
             if root.is_dir():
+                # 未完成的分块上传还不属于用户附件。
+                pending = {Path(u["file"].name) for u in self.uploads.values() if u["file"] is not None}
                 for item in root.iterdir():
-                    if item.is_file():
+                    if item not in pending and item.is_file():
                         files += 1
                         try:
                             total += item.stat().st_size
@@ -1288,36 +1319,21 @@ class Services:
             return {"index": dict(self.usage_index)}
         if action == "search":
             terms = [term.casefold() for term in str(payload.get("query") or "").split() if term.strip()]
-            results: list[dict[str, Any]] = []
-            if terms:
-                for bot in self.data["bots"]:
-                    for line in bot.get("chat") or []:
-                        text = str(line.get("text") or "")
-                        if all(term in text.casefold() for term in terms):
-                            results.append(
-                                {
-                                    "name": bot.get("name") or "Bot",
-                                    "who": line.get("who") or "",
-                                    "at": line.get("at") or "",
-                                    "text": text[:2000],
-                                    "sessionId": None,
-                                }
-                            )
-                for room in self.data["rooms"]:
-                    for line in room.get("log") or []:
-                        text = str(line.get("text") or "")
-                        if all(term in text.casefold() for term in terms):
-                            results.append(
-                                {
-                                    "name": room.get("name") or "群聊",
-                                    "who": line.get("who") or "",
-                                    "at": line.get("at") or "",
-                                    "text": text[:2000],
-                                    "sessionId": None,
-                                }
-                            )
-            results.sort(key=lambda row: str(row.get("at") or ""), reverse=True)
-            return {"results": results[:200]}
+            if not terms:
+                return {"results": []}
+            rows = latest_matches(_extension_matches(self.data, terms), key=lambda row: str(row[1].get("at") or ""))
+            return {
+                "results": [
+                    {
+                        "name": name,
+                        "who": line.get("who") or "",
+                        "at": line.get("at") or "",
+                        "text": text[:2000],
+                        "sessionId": None,
+                    }
+                    for name, line, text in rows
+                ]
+            }
         if action == "apiToken":
             ext = self._extensions_config_locked()
             token = uuid.uuid4().hex
@@ -1501,15 +1517,14 @@ class Services:
                 body = parts[2].lstrip("\n")
         return meta, body
 
-    def _skill_upload_entries(self, upload: dict[str, Any]) -> list[tuple[str, bytes]]:
-        text = "".join(upload.get("chunks") or [])
+    def _skill_upload_entries(self, upload: dict[str, Any]) -> Iterator[tuple[str, bytes]]:
+        text = b"".join(upload["chunks"])
         if upload.get("format") == "zip":
             try:
                 raw = base64.b64decode(text)
                 archive = zipfile.ZipFile(io.BytesIO(raw))
             except Exception as error:  # noqa: BLE001
                 raise ValueError("无法读取 ZIP 安装包。") from error
-            entries: list[tuple[str, bytes]] = []
             with archive:
                 for info in archive.infolist():
                     if info.is_dir():
@@ -1519,13 +1534,12 @@ class Services:
                         continue
                     if info.file_size > 4 * 1024 * 1024:
                         raise ValueError("Skill 安装包中的单个文件超过 4 MB。")
-                    entries.append((name, archive.read(info)))
-            return entries
+                    yield name, archive.read(info)
+            return
         try:
             rows = json.loads(text or "[]")
         except ValueError as error:
             raise ValueError("Skill 文件数据无效。") from error
-        entries = []
         for row in rows if isinstance(rows, list) else []:
             if not isinstance(row, dict):
                 continue
@@ -1536,30 +1550,26 @@ class Services:
                 data = base64.b64decode(str(row.get("data") or ""))
             except Exception as error:  # noqa: BLE001
                 raise ValueError("Skill 文件数据无效。") from error
-            entries.append((path, data))
-        return entries
+            yield path, data
 
-    def _skill_upload_preview(self, upload: dict[str, Any]) -> dict[str, Any]:
-        entries = self._skill_upload_entries(upload)
-        if not entries:
-            raise ValueError("没有可导入的文件。")
-        by_dir: dict[str, list[tuple[str, bytes]]] = {}
-        loose_docs: list[tuple[str, bytes]] = []
-        for path, data in entries:
-            name = Path(path).name.lower()
-            parent = str(Path(path).parent).replace("\\", "/")
-            if parent == ".":
-                parent = ""
-            if name == "skill.md":
-                by_dir.setdefault(parent, []).append((path, data))
-            elif path.lower().endswith(".md"):
+    def _parse_skill_upload(self, upload: dict[str, Any]) -> list[dict[str, Any]]:
+        # 附带资源仅参与校验和计数；逐个解包，预览期间不保留所有文件的正文。
+        paths = []
+        by_dir: dict[str, tuple[str, bytes]] = {}
+        loose_docs = []
+        for path, data in self._skill_upload_entries(upload):
+            paths.append(path)
+            if Path(path).name.lower() == "skill.md":
+                parent = Path(path).parent.as_posix()
+                by_dir.setdefault("" if parent == "." else parent, (path, data))
+            elif path.lower().endswith(".md") and not by_dir and len(loose_docs) < 2:
                 loose_docs.append((path, data))
+        if not paths:
+            raise ValueError("没有可导入的文件。")
         if not by_dir and len(loose_docs) == 1:
-            path, data = loose_docs[0]
-            by_dir.setdefault("", []).append((path, data))
+            by_dir[""] = loose_docs[0]
         skills: list[dict[str, Any]] = []
-        for directory, primary in by_dir.items():
-            doc_path, doc_data = next(((p, d) for p, d in primary if Path(p).name.lower() == "skill.md"), primary[0])
+        for directory, (doc_path, doc_data) in by_dir.items():
             content = doc_data.decode("utf-8", errors="replace")
             meta, body = self._parse_frontmatter(content)
             fallback = Path(doc_path).name.rsplit(".", 1)[0]
@@ -1571,31 +1581,19 @@ class Services:
             )
             if name.startswith(host_skills.PREFIX):
                 raise ValueError("导入的技能使用了 DriFox 保留的名称前缀。")
-            files = [p for p, _ in entries if not directory or p == directory or p.startswith(directory + "/")]
+            files = sum(not directory or p == directory or p.startswith(directory + "/") for p in paths)
             skills.append(
                 {
                     "name": name,
                     "description": str(meta.get("description") or "")[:400],
                     "content": body[:60000],
-                    "files": len(files),
+                    "files": files,
                     "characters": len(body),
                 }
             )
         if not skills:
             raise ValueError("没有找到 SKILL.md 或 Markdown 文件。")
-        upload["parsed"] = skills
-        return {
-            "skills": [
-                {
-                    "name": skill["name"],
-                    "description": skill["description"],
-                    "files": skill["files"],
-                    "characters": skill["characters"],
-                }
-                for skill in skills
-            ],
-            "canCreatePack": len(skills) > 1,
-        }
+        return skills
 
     def _skill_import_locked(self, payload: dict[str, Any]) -> Any:
         action = str(payload.get("action") or "")
@@ -1616,6 +1614,8 @@ class Services:
         if upload is None:
             raise ValueError("Skill 导入会话已过期，请重新选择文件。")
         if action == "chunk":
+            if "parsed" in upload:
+                raise ValueError("Skill 已预览，修改内容请重新选择文件。")
             chunk = str(payload.get("chunk") or "")
             try:
                 offset = int(payload.get("offset") or 0)
@@ -1623,11 +1623,19 @@ class Services:
                 raise ValueError("Skill 数据块位置无效。") from error
             if offset != upload["length"]:
                 raise ValueError("Skill 数据块顺序无效。")
-            upload["chunks"].append(chunk)
-            upload["length"] += len(chunk)
+            # 网页偏移按 UTF-16 码元计算。跨块的代理项转为 JSON 转义，由解析器配对。
+            upload["chunks"].append(chunk.encode("utf-8", "backslashreplace"))
+            upload["length"] += len(chunk) if chunk.isascii() else len(chunk.encode("utf-16-le", "surrogatepass")) // 2
             return {"received": upload["length"]}
         if action == "preview":
-            return self._skill_upload_preview(upload)
+            if "parsed" not in upload:
+                upload["parsed"] = self._parse_skill_upload(upload)
+                del upload["chunks"]
+            skills = upload["parsed"]
+            return {
+                "skills": [{k: skill[k] for k in ("name", "description", "files", "characters")} for skill in skills],
+                "canCreatePack": len(skills) > 1,
+            }
         if action == "commit":
             parsed = upload.get("parsed")
             if not isinstance(parsed, list) or not parsed:

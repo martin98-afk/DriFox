@@ -17,8 +17,10 @@ let filterOpen = false;
 let loadingMore = false;
 let browseSig = '';
 let searchTimer = null;
+let submittedQuery = null;
+let returnToSearch = false;
 let proxySig = '';
-let cardMap = new Map();
+const cardMap = new Map();
 
 /* ── 小工具 ─────────────────────────────────────────────── */
 
@@ -69,6 +71,7 @@ function formatExact(n) {
 
 function busyLabel(p) {
     if (!p) return '处理中…';
+    if (p.queued) return '排队中…';
     let text = p.progress_text || p.busy_text || '处理中…';
     if (p.progress != null && text.indexOf('%') < 0) {
         text += ' ' + Math.round(clamp01(p.progress) * 100) + '%';
@@ -103,7 +106,10 @@ function progressBlock(p) {
         const cur = np || p;
         text.textContent = busyLabel(cur);
         cancelBtn.hidden = !cur.cancellable;
-        if (cur.progress != null) {
+        if (cur.queued) {
+            bar.className = '';
+            bar.style.transform = 'scaleX(0)';
+        } else if (cur.progress != null) {
             bar.className = '';
             bar.style.transform = 'scaleX(' + clamp01(cur.progress) + ')';
         } else {
@@ -415,6 +421,8 @@ function closeDetail() {
     backdrop.classList.remove('open');
     drawer.classList.remove('open');
     if (!filterOpen) app.body.classList.remove('mk-locked');
+    if (returnToSearch) app.search.focus();
+    returnToSearch = false;
 }
 
 /* 安装前权限确认：居中模态，就地确认后直接开始安装，不再跳右侧抽屉 */
@@ -1116,6 +1124,8 @@ function cardNode(p) {
     card.setAttribute('aria-label', (p.display || p.name) + '，查看详情');
     card.addEventListener('click', () => openDetail(p.name));
     card.addEventListener('keydown', (e) => {
+        // 内嵌安装、更新、打开目录等按钮使用自身的键盘激活行为。
+        if (e.target !== card) return;
         if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             openDetail(p.name);
@@ -1168,7 +1178,9 @@ function cardNode(p) {
 
         const progWrap = el('div', 'mk-prog');
         const progBar = el('i');
-        if (p.progress != null) progBar.style.transform = 'scaleX(' + clamp01(p.progress) + ')';
+        if (p.queued) {
+            progBar.style.transform = 'scaleX(0)';
+        } else if (p.progress != null) progBar.style.transform = 'scaleX(' + clamp01(p.progress) + ')';
         else progBar.className = 'indet';
         progWrap.appendChild(progBar);
         card.appendChild(progWrap);
@@ -1177,11 +1189,15 @@ function cardNode(p) {
             if (busyNode) busyNode.textContent = busyLabel(np);
             if (cancelBtn) cancelBtn.style.display = np && np.cancellable ? '' : 'none';
             if (progBar) {
-                if (np && np.progress != null) {
+                if (np && np.queued) {
+                    progBar.className = '';
+                    progBar.style.transform = 'scaleX(0)';
+                } else if (np && np.progress != null) {
                     progBar.className = '';
                     progBar.style.transform = 'scaleX(' + clamp01(np.progress) + ')';
                 } else {
                     progBar.className = 'indet';
+                    progBar.style.transform = '';
                 }
             }
         };
@@ -1227,11 +1243,54 @@ function cardNode(p) {
     return card;
 }
 
+// 翻页和图标回填都保留已有卡片及其键盘焦点。只对新建节点重新测量文字。
+function syncGrid(grid, plugins) {
+    const changed = [];
+    let index = 0;
+    for (const p of plugins) {
+        if (!p) continue;
+        const sig = JSON.stringify([
+            state.query, p.name, p.display, p.author, p.version, p.downloads, p.description,
+            (p.tags || []).slice(0, 2), p.status, p.busy, p.cancellable, p.plat_ok, p.version_ok,
+            p.plat_reason, p.has_update, p.installed, p._checking_install, p.initial, p.color,
+        ]);
+        let card = grid.children[index++];
+        if (!card || card._sig !== sig) {
+            const node = cardNode(p);
+            node._sig = sig;
+            node._icon = p.icon;
+            if (card) grid.replaceChild(node, card);
+            else grid.appendChild(node);
+            card = node;
+            changed.push(card);
+        } else {
+            if (card._icon !== p.icon) {
+                card.querySelector('.mk-ic').replaceWith(iconNode(p, false));
+                card._icon = p.icon;
+            }
+            if (card._syncProgress) card._syncProgress(p);
+        }
+        // 多个精选分组可能同时展示同一个插件。
+        if (!cardMap.has(p.name)) cardMap.set(p.name, []);
+        cardMap.get(p.name).push(card);
+    }
+    while (grid.children.length > index) grid.lastElementChild.remove();
+    for (const node of changed) kit.fitAll(node);
+}
+
 function renderBrowseContent() {
-    browseContent.textContent = '';
-    cardMap = new Map();
+    cardMap.clear();
     if (!state) return;
     const q = state.query || '';
+    const sections = state.explore || [];
+    const pagePlugins = state.plugins || [];
+    const total = state.matched_total != null ? state.matched_total : pagePlugins.length;
+    const layout = state.filter === 'featured'
+        ? (state.has_market_data && sections.length ? JSON.stringify(sections) : '')
+        : (total && pagePlugins.length ? 'list' : '');
+    const reuse = layout && layout === browseContent._layout;
+    browseContent._layout = layout;
+    if (!reuse) browseContent.textContent = '';
 
     if (state.filter === 'featured') {
         if (!state.has_market_data) {
@@ -1245,7 +1304,6 @@ function renderBrowseContent() {
             }
             return;
         }
-        const sections = state.explore || [];
         if (!sections.length) {
             browseContent.appendChild(emptyNode(
                 'star', '暂无精选分组', '在「市场源」里添加或刷新市场源。',
@@ -1253,9 +1311,16 @@ function renderBrowseContent() {
             ));
             return;
         }
+        const grids = reuse ? browseContent.querySelectorAll('.mk-grid') : null;
+        let index = 0;
         for (const sec of sections) {
             const names = sec.plugins || [];
             if (!names.length) continue;
+            const plugins = names.map(name => pluginMap.get(name));
+            if (grids) {
+                syncGrid(grids[index++], plugins);
+                continue;
+            }
             const head = el('div', 'mk-section-head');
             head.appendChild(el('span', 'mk-section-title', sec.title || ''));
             head.appendChild(el('span', 'mk-section-count', (sec.count || 0) + ' 个'));
@@ -1267,21 +1332,12 @@ function renderBrowseContent() {
             }
             browseContent.appendChild(head);
             const grid = el('div', 'mk-grid');
-            for (const name of names) {
-                const p = pluginMap.get(name);
-                if (!p) continue;
-                const card = cardNode(p);
-                cardMap.set(p.name, card);
-                grid.appendChild(card);
-            }
             browseContent.appendChild(grid);
+            syncGrid(grid, plugins);
         }
-        kit.fitAll(browseContent);
         return;
     }
 
-    const pagePlugins = state.plugins || [];
-    const total = state.matched_total != null ? state.matched_total : pagePlugins.length;
     if (!total || !pagePlugins.length) {
         if (state.loading && !(state.matched || []).length) {
             browseContent.appendChild(kit.loading('正在加载…'));
@@ -1317,13 +1373,10 @@ function renderBrowseContent() {
         }
         return;
     }
-    const grid = el('div', 'mk-grid');
-    for (const p of pagePlugins) {
-        const card = cardNode(p);
-        cardMap.set(p.name, card);
-        grid.appendChild(card);
-    }
-    browseContent.appendChild(grid);
+    const grid = reuse ? browseContent.firstElementChild : el('div', 'mk-grid');
+    if (reuse) browseContent.lastElementChild.remove(); // 旧分页条
+    else browseContent.appendChild(grid);
+    syncGrid(grid, pagePlugins);
 
     const more = el('div', 'mk-pager');
     more.appendChild(el('span', 'mk-pager-text', '已显示 ' + pagePlugins.length + ' / ' + total + ' 个'));
@@ -1333,7 +1386,6 @@ function renderBrowseContent() {
         more.appendChild(moreBtn);
     }
     browseContent.appendChild(more);
-    kit.fitAll(browseContent);
 }
 
 function onMore(tag) {
@@ -1682,12 +1734,41 @@ function switchTab(tab) {
 }
 
 function onTabClick(key) {
+    submittedQuery = null;
     activeTab = key;
     applyTab(key);
     setView({ tab: key });
 }
 
+// 回车时按最新输入定位，不能借用防抖期间上一条查询的结果。
+app.search.input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || e.repeat) return;
+    if (detailName || installConfirm || filterOpen) return;
+    const query = app.search.input.value.trim();
+    if (!query) return;
+    e.preventDefault();
+    submittedQuery = query;
+    setView({ query, tab: 'browse' });
+});
+
+function showSubmittedResult() {
+    if (!submittedQuery || state.query !== submittedQuery || activeTab !== 'browse') return;
+    submittedQuery = null;
+    if (document.activeElement !== app.search.input || detailName || installConfirm || filterOpen) return;
+    const first = browseContent.querySelector('.mk-card');
+    if (!first) return;
+    first.focus();
+    if (state.matched_total === 1) {
+        returnToSearch = true;
+        openDetail(first.dataset.name);
+    }
+}
+
 function onSearchInput(value) {
+    // Servo 连续键入时，已提交的同值 input 事件可能晚于 Enter 抵达。
+    if (submittedQuery === value.trim()) return;
+    submittedQuery = null;
+    if (value.trim() && activeTab !== 'browse') switchTab('browse');
     if (searchTimer) clearTimeout(searchTimer);
     if (!value) {
         searchTimer = null;
@@ -1722,9 +1803,11 @@ function applyProgress(pl) {
         if (pl.busy_text) p.busy_text = pl.busy_text;
         if (pl.progress_text) p.progress_text = pl.progress_text;
         p.cancellable = !!pl.cancellable;
+        p.queued = !!pl.queued;
     }
-    const card = cardMap.get(pl.name);
-    if (card && card._syncProgress) card._syncProgress(p || pl);
+    for (const card of cardMap.get(pl.name) || []) {
+        if (card._syncProgress) card._syncProgress(p || pl);
+    }
     if (detailName === pl.name && drawerProg) drawerProg.sync(p || pl);
 }
 
@@ -1753,10 +1836,11 @@ function applyState() {
         if (app.setTab) app.setTab(activeTab);
     }
 
-    applyBrowse();
-    renderSources();
-    applyProxy();
+    if (activeTab === 'browse') applyBrowse();
+    if (activeTab === 'markets') renderSources();
+    if (activeTab === 'proxy') applyProxy();
     if (detailName) renderDrawer();
+    showSubmittedResult();
 }
 
 /* ── 事件订阅 ───────────────────────────────────────────── */

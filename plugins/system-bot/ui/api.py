@@ -2,16 +2,20 @@
 
 import json
 import re
+import tempfile
 from copy import deepcopy
+from itertools import chain
 
 from drifox_zero.sdk import use
 
 from . import hosttools, memory, model, presets, skills
 from .recovery import ISSUES, receipt, resume_plan, segment
-from .services import Services
+from .services import Services, latest_matches
 from .store import line, lines, normalize, now, uid, write_json
+from .teamwork import direct_members
 from .turn import Turn
 
+global_cards = use("service.qt_frontend:global_card_controller")
 ui_registry = use("service.qt_frontend:registry")
 
 
@@ -61,10 +65,27 @@ def live_rows(target, job, pending=(), changed=None):
 
 
 class Api(Services):
+    def web_state(self, channel):
+        """网页同步读取，借用只读字段直到编码完成，不将可变数据交给调用方。"""
+        with self.lock:
+            if self.c.closed or self.c.fault:
+                raise ValueError(self.c.fault or "Bot 已关闭")
+            view = self._raw_snapshot_locked()
+            state = view["state"]
+            state["jobs"] = [job.copy() for job in state["jobs"]]
+            for key, field in (("bots", "chat"), ("rooms", "log")):
+                state[key] = [dict(t, **{field: t[field].copy()}) for t in state[key]]
+            self._project(view, borrowed=True)
+            data = view if channel == "team.state" else state
+            return json.dumps(dict(ok=True, data=data), ensure_ascii=False)
+
     def project(self, snapshot):
-        view = deepcopy(snapshot)
+        return self._project(deepcopy(snapshot), borrowed=False)
+
+    def _project(self, view, *, borrowed):
         state = view["state"]
         state["selection"] = selection(self.c.current)
+        state["skipApproval"] = self.c.skip_approval
         for job in state["jobs"]:
             job["persisted"] = True
             job.setdefault("task", "")
@@ -76,7 +97,14 @@ class Api(Services):
                 live = live_rows(target, turn.job, self.c.pending.get(target["id"], ()))
                 if live:
                     lines(target)[-len(live) :] = live
-            for row in lines(target):
+            rows = lines(target)
+            for i, row in enumerate(rows):
+                if borrowed:
+                    if not (row.get("recoveryId") or "suggestMemory" in row or "aside" in row or row.get("toolEvents")):
+                        continue
+                    row = rows[i] = row.copy()
+                    if row.get("toolEvents"):
+                        row["toolEvents"] = [event.copy() for event in row["toolEvents"]]
                 if row.get("recoveryId") in recoverable and row.get("recoveryId"):
                     row["canRecover"] = True
                 if row.pop("suggestMemory", False):
@@ -92,6 +120,35 @@ class Api(Services):
         c = self.c
         if c.closed or c.fault:
             raise ValueError(c.fault or "Bot 已关闭")
+        if ch == "drifox.modelSetup":
+            target = c.store.get(p["id"])
+            members = c.members(target) if "members" in target else [target]
+            if not members:
+                return None
+            if p.get("aside"):
+                members = [next((b for b in members if b["id"] == target.get("adminId")), members[0])]
+            elif "members" in target and (direct := direct_members(target, members, p.get("content") or "")):
+                members = [member for member in members if member["id"] in direct]
+            # 同一模型只检查一次。有人能回答时，仍按原有分派和部分失败规则处理。
+            checked = set()
+            for member in members:
+                key = member.get("modelKey") or ""
+                if key in checked:
+                    continue
+                checked.add(key)
+                try:
+                    model.resolve(member)
+                    return None
+                except ValueError:
+                    continue
+            # 只返回操作所需的标识，不向页面暴露供应商配置。群聊不替用户指定某个成员。
+            return {"botId": members[0]["id"], "models": self.models() if len(members) == 1 else []}
+        if ch == "drifox.openProviders":
+            controller = global_cards.get_global_card_controller()
+            if controller is None:
+                raise ValueError("请在 DriFox 设置中打开「供应商」。")
+            controller.open_provider_workspace("list" if model.capability("provider.list")() else "wall")
+            return True
         if ch == "drifox.select":
             t = c.store.get(p["id"])
             if c.current is not t:
@@ -111,14 +168,23 @@ class Api(Services):
         if ch in {"team.private.send", "team.group.send", "team.btw.start", "team.group.continue"}:
             t = self._room(p["roomId"]) if p.get("roomId") else self._bot(p["botId"])
             client = p.get("clientMessageId", "")
-            if client and any(m.get("clientMessageId") == client for m in [*lines(t), *self.data["asides"]]):
+            if client and any(m.get("clientMessageId") == client for m in chain(lines(t), self.data["asides"])):
                 return dict(accepted=True, clientMessageId=client)
             text = p.get("content") or p.get("question") or ("继续" if ch == "team.group.continue" else "")
             prefix = re.match(r"^/(?:btw|side)(?:\s+|$)", text, re.I)
             aside = ch == "team.btw.start" or bool(prefix)
             if prefix:
                 text = text[prefix.end() :].strip()
-            if not c.start(t, text, p.get("attachments"), p.get("references"), aside, client_message_id=client):
+            if not c.start(
+                t,
+                text,
+                p.get("attachments"),
+                p.get("references"),
+                aside,
+                client_message_id=client,
+                no_tools=p.get("noTools") is True,
+                manual=ch in {"team.private.send", "team.group.send"},
+            ):
                 raise ValueError(c.fault or "请检查消息内容及成员，或等当前回复完成再试。")
             return dict(
                 accepted=True, clientMessageId=client, jobId=(c.sides if aside else c.active)[t["id"]].job["id"]
@@ -154,7 +220,6 @@ class Api(Services):
         if ch == "team.browser":
             from urllib.parse import urlsplit
 
-
             url = str(p["url"]).strip()
             parsed = urlsplit(url)
             if (
@@ -164,10 +229,11 @@ class Api(Services):
                 or parsed.username
             ):
                 raise ValueError("请输入有效的 HTTP 或 HTTPS 网页地址")
-            command = ui_registry().get_ui_commands().get("browser-new")
-            if not command or command[2] != "system-browser":
-                raise ValueError("请先在 DriFox 中启用浏览器插件")
-            if command[1](url) is None:
+            try:
+                opened = ui_registry().invoke_view_command("browser-new", url, owner="system-browser")
+            except LookupError as exc:
+                raise ValueError("请先在 DriFox 中启用浏览器插件") from exc
+            if opened is None:
                 raise ValueError("浏览器标签页未能打开")
             return dict(opened=True)
         if ch == "team.presets":
@@ -199,32 +265,12 @@ class Api(Services):
             return dict(
                 botId=t["id"],
                 sessionId=None,
-                permissionMode="ask",
+                permissionMode="auto" if c.skip_approval else "ask",
                 permissionStatus="ready",
                 memoryCount=len(self.data["memories"].get("bot:" + t["id"], [])),
             )
         if ch == "team.history.search":
-            q = str(p.get("query", "")).casefold()
-            matches = []
-            for t in [*c.store.targets, *self.data["archives"]]:
-                if p.get("id") and t["id"] != p["id"]:
-                    continue
-                archived = "lines" in t
-                for m in t["lines"] if archived else lines(t):
-                    if q in m["text"].casefold():
-                        matches.append(
-                            dict(
-                                kind=t["kind"] if archived else selection(t)["kind"],
-                                targetId=t["id"],
-                                archived=archived,
-                                name=t["name"],
-                                lineId=m["id"],
-                                text=m["text"],
-                                who=m["who"],
-                                at=m.get("at", ""),
-                            )
-                        )
-            return dict(results=sorted(matches, key=lambda m: m["at"], reverse=True)[:200])
+            return self._search_history(str(p.get("query", "")).casefold(), p.get("id"))
         if ch == "team.transcript":
             key = p.get("id") or p.get("roomId") or p["botId"]
             for t in self.data["archives"]:
@@ -273,6 +319,32 @@ class Api(Services):
                 or str(c.store.workspace),
             )
         return self.management(ch, p)
+
+    def _history_matches(self, query, target_id):
+        for target in chain(self.c.store.targets, self.data["archives"]):
+            if target_id and target["id"] != target_id:
+                continue
+            for row in target["lines"] if "lines" in target else lines(target):
+                if not query or query in row["text"].casefold():
+                    yield target, row
+
+    def _search_history(self, query, target_id):
+        matches = latest_matches(self._history_matches(query, target_id), key=lambda pair: pair[1].get("at", ""))
+        return dict(
+            results=[
+                dict(
+                    kind=target["kind"] if "lines" in target else selection(target)["kind"],
+                    targetId=target["id"],
+                    archived="lines" in target,
+                    name=target["name"],
+                    lineId=row["id"],
+                    text=row["text"],
+                    who=row["who"],
+                    at=row.get("at", ""),
+                )
+                for target, row in matches
+            ]
+        )
 
     def file_wait(self, p):
         import time
@@ -376,7 +448,7 @@ class Api(Services):
                 ),
             )
             job = dict(id=uid(), botId=key, answer="")
-            turn = Turn(self.c.store.home, profile, deepcopy(history), [profile], {key: model.resolve(bot)}, job, True)
+            turn = Turn(self.c.store.home, profile, history, [profile], {key: model.resolve(bot)}, job, True)
             self.c.reviews[key] = turn
             self.c.launch(turn)
             return dict(busy=False)
@@ -455,11 +527,19 @@ class Api(Services):
                     self._save_locked()
                     return True
             raise ValueError("任务状态已变化，请刷新后重试。")
-        groups = {"needs": [], "issues": [], "done": []}
+        counts = {"needs": 0, "issues": 0, "done": 0}
+        requested = p.get("category", "needs")
+        start = max(0, p.get("offset", 0))
+        end = start + 20
+        rows = []
         for category, t, j in self.reports():
             if j.get("seen"):
                 continue
-            groups[category].append(
+            index = counts[category]
+            counts[category] += 1
+            if category != requested or not start <= index < end:
+                continue
+            rows.append(
                 dict(
                     j,
                     category=category,
@@ -471,14 +551,12 @@ class Api(Services):
                     detail=j.get("error") or {"needs": "等待确认", "done": "已完成", "issues": "执行中断"}[category],
                 )
             )
-        rows = groups[p.get("category", "needs")]
-        start = p.get("offset", 0)
-        end = start + 20
+        total = counts[requested]
         return dict(
-            counts={k: len(v) for k, v in groups.items()},
-            total=len(rows),
-            next=end if end < len(rows) else None,
-            rows=rows[start:end],
+            counts=counts,
+            total=total,
+            next=end if end < total else None,
+            rows=rows,
             note="工具请求请在原聊天里逐项确认。已查看的异常仍可在任务恢复中心找到。",
         )
 
@@ -495,10 +573,30 @@ class Api(Services):
         target = self.c.store.get(job["targetId"])
         start, user, rows = segment(target, job)
         report = receipt(job, rows, user)
+        needed = "members" in target and presets.missing_material(
+            job.get("task") or user["text"], user.get("attachments"), user.get("references")
+        )
+        if needed:
+            report.update(
+                needsMaterial=needed,
+                canContinue=False,
+                canRetry=False,
+                note=f"原任务缺少{needed}。请补充材料后重新发送，避免重复执行空模板。",
+            )
         if action in ("history", "receipt", "inspect"):
             if action == "inspect" and report["canRetry"]:
                 try:
-                    plan = resume_plan(target, rows, self.c.members(target), job.get("rootUserId", user["id"]))
+                    plan = resume_plan(target, rows, self.c.members(target), job)
+                    if plan and plan.get("direct"):
+                        done = plan["outputs"]
+                        pending = [s["name"] for s in plan["steps"] if s["botId"] not in done]
+                        report.update(
+                            resumeMembers=pending,
+                            reusedMembers=[s["name"] for s in plan["steps"] if s["botId"] in done],
+                            resumeCount=len(pending),
+                            canContinue=bool(pending),
+                        )
+                        return report
                     if plan:
                         count = len(plan["outputs"])
                         report["note"] += f"。继续时复用 {count} 份结果，仅重做未交回的分工和汇总。"
@@ -519,7 +617,9 @@ class Api(Services):
         context = log[:origin]
         resume = None
         if action == "continue":
-            resume = resume_plan(target, rows, self.c.members(target), root)
+            resume = resume_plan(target, rows, self.c.members(target), job)
+            if resume and resume.get("direct") and len(resume["steps"]) == len(resume["outputs"]):
+                raise ValueError("所有成员均已回复，无需续做。")
             if not resume:
                 context = [*context, original, *rows]
             prompt = "继续以下原任务。先核对已有结果，避免重复执行已完成的操作。\n" + prompt
@@ -602,13 +702,43 @@ class Api(Services):
             ],
         )
 
+    restore_upload = None
+
+    def close_restore(self):
+        upload, self.restore_upload = self.restore_upload, None
+        if upload is not None:
+            upload[1].close()
+
+    def _restore_chunk(self, p):
+        if not self.restore_upload or self.restore_upload[0] != p["id"]:
+            raise ValueError("备份文件无效")
+        # 浏览器按 UTF-16 码元切块，代理对可能分属两个块。仅编码新块，读时统一解码。
+        stream = self.restore_upload[1]
+        if p["offset"] != stream.tell() // 2:
+            raise ValueError("备份分块不连续")
+        chunk = p["chunk"]
+        if self._restore_length + len(chunk) > 32 * 1024**2:
+            raise ValueError("备份文件无效")
+        try:
+            stream.write(chunk.encode("utf-16-le", "surrogatepass"))
+        except OSError:
+            # 写盘失败可能已写入一部分，旧偏移不能再安全重试。
+            self.close_restore()
+            raise
+        self._restore_length += len(chunk)
+        return True
+
     def backup(self, p):
+        action = p.get("action")
+        if action == "chunk":
+            return self._restore_chunk(p)
         root = self.path.parent / "backups"
         root.mkdir(exist_ok=True)
         pending = root / "pending.json"
-        action = p.get("action")
         if action in ("export", "create"):
-            doc = deepcopy(self.data)
+            # 同步导出只会移除顶层字段与各 Bot 的授权，聊天和归档内容只读。
+            doc = self.data.copy()
+            doc["bots"] = [t.copy() for t in doc["bots"]]
             # 不把密钥引用、连接器环境变量及本机工具授权带到其他设备。
             for field in ("secrets", "github", "mcpServers", "extensions"):
                 doc.pop(field, None)
@@ -621,20 +751,22 @@ class Api(Services):
             write_json(root / (uid() + ".json"), record)
         if action == "cancel":
             pending.unlink(missing_ok=True)
+            self.close_restore()
         if action == "begin":
             upload = uid()
-            self.restore_upload = (upload, "")
+            self.close_restore()
+            self.restore_upload = (upload, tempfile.SpooledTemporaryFile(max_size=256 * 1024))
+            self._restore_length = 0
             return {"id": upload}
-        if action in {"chunk", "preview", "commit"}:
-            key, text = self.restore_upload
-            if key != p["id"] or len(text) > 32 * 1024**2:
+        if action in {"preview", "commit"}:
+            if not self.restore_upload or self.restore_upload[0] != p["id"]:
                 raise ValueError("备份文件无效")
-            if action == "chunk":
-                if p["offset"] != len(text.encode("utf-16-le")) // 2:
-                    raise ValueError("备份分块不连续")
-                self.restore_upload = (key, text + p["chunk"])
-                return True
-            doc = json.loads(text)
+            stream = self.restore_upload[1]
+            stream.seek(0)
+            try:
+                doc = json.loads(stream.read().decode("utf-16-le"))
+            finally:
+                stream.seek(0, 2)
         elif action == "restore":
             doc = json.loads(next(path for path in root.glob("*.json") if path.stem == p["id"]).read_bytes())
         else:
@@ -663,4 +795,6 @@ class Api(Services):
         for task in team["schedules"]:
             task.update(enabled=False, status="paused")
         write_json(pending, team)
+        if action == "commit":
+            self.close_restore()
         return True

@@ -234,7 +234,7 @@ def test_import_payload_and_apply_roundtrip(qtbot, monkeypatch):
     pm = MagicMock()
     pm.is_initialized.return_value = True
     pm.get_mcp_servers.return_value = []
-    panel._plugin_manager = lambda: pm
+    monkeypatch.setattr(page, "mcp_sources", pm)
 
     scanned = {
         "sources": [{"kind": "k", "label": "K", "path": "p", "exists": True, "count": 1, "error": ""}],
@@ -282,7 +282,7 @@ def test_import_payload_and_apply_roundtrip(qtbot, monkeypatch):
     assert payload["candidates"][0]["name"] == "fs"
 
     panel.run_action(f"import:apply:{payload['token']}:copy:c1")
-    assert applied and applied[0][0] == ["c1"]
+    assert applied == [(["c1"], pm)]
     assert panel.detail_payload("import", "last")["imported"] == 1
     # token 一次性：重复提交返回过期提示
     panel.run_action(f"import:apply:{payload['token']}:copy:c1")

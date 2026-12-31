@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
+from benchmarks.harness.reference_driver import install_reference
 from tools.eol_guard import write_text_keep_eol as write
 
 MODEL = "iceman-contributor-free"
@@ -353,8 +354,8 @@ def child(case, seed, driver, url, base):
     from plugins.cli.cli_oneshot import run_oneshot
     from plugins.foundation.infra import dispatch
     from plugins.foundation.utils.config import Settings
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
-    from plugins.tool_runtime.toolkit.result import ToolResult
+    from plugins.tool_backend.execution.resources import ToolResources
+    from plugins.tool_backend.toolkit.result import ToolResult
     from fox_runtime import AgentEngine
     from fox_runtime.governance import RunJournal
 
@@ -368,14 +369,18 @@ def child(case, seed, driver, url, base):
     calls = []
     failed_tools = []
     runs = []
-    execute = ToolExecutor.execute
+    bind = ToolResources.bind
     native = AgentEngine.run
 
     async def verify(engine, session, **kwargs):
         runs.append(session.session_id)
         return await native(engine, session, **kwargs)
 
-    def restricted(executor, name, args, *pos, **kw):
+    def restricted_bind(executor, name, **options):
+        call = bind(executor, name, **options)
+        return lambda args: restricted(call, name, args, **options)
+
+    def restricted(call, name, args, *pos, **kw):
         path = args.get("path", "")
         ok = (
             isinstance(path, str)
@@ -393,7 +398,7 @@ def child(case, seed, driver, url, base):
             calls.append("denied")
             return ToolResult(False, error="Only fixture files and declared tools are available.")
         calls.append(name)
-        result = execute(executor, name, args, *pos, **kw)
+        result = call(args)
         if not result.success:
             failed_tools.append(name)
         return result
@@ -408,7 +413,7 @@ def child(case, seed, driver, url, base):
         jsonl=True,
         workdir=str(work),
     )
-    with patch.object(AgentEngine, "run", verify), patch.object(ToolExecutor, "execute", restricted):
+    with patch.object(AgentEngine, "run", verify), patch.object(ToolResources, "bind", restricted_bind):
         start = time.monotonic()
         status = run_oneshot(backend, args)
         elapsed = time.monotonic() - start
@@ -476,6 +481,7 @@ def run_once(case, seed, driver, key, *, series=None):
         base = Path(tmp).resolve()
         for folder in ("home", "data", "work"):
             (base / folder).mkdir()
+        install_reference(base / "data")
         archive = base / "data/plugin_data/fox-runtime/runs.sqlite3"
         prior = base / "previous.sqlite3"
         if series and driver == "fox-runtime" and prior.exists():
@@ -588,7 +594,7 @@ def main():
 
 
 def measure(args, key, series):
-    drivers = ("builtin", "fox-runtime")
+    drivers = ("benchmark-reference", "fox-runtime")
     rows = []
     for i, seed in enumerate(args.seeds):
         for j, case in enumerate(args.cases):

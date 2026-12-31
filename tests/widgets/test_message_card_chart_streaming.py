@@ -30,18 +30,17 @@ vault 回插逻辑位于注入到 WebEngine 的 JS 中，无法用 pytest 直接
 
 import base64
 import re
-from pathlib import Path
+from inspect import getsource
 
 import pytest
 
-from plugins.qt_frontend.widgets import card_viewers
+from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 from plugins.qt_frontend.widgets.message_card import (
     _render_markdown_to_html_cached_impl,
     _sanitize_incomplete_markdown,
     _wrap_code_blocks_with_copy_button_web,
 )
-
-_SRC = Path(card_viewers.__file__).read_text(encoding="utf-8")
+from tests.widgets.card_skeleton_source import skeleton_source
 
 HALF_ECHARTS = "前文。\n\n```echarts\n" + '{"title":{"text":"销量"},"series":[{"type":"bar","data":[1,'
 FULL_ECHARTS = '```echarts\n{"title":{"text":"销量"},"series":[{"type":"bar","data":[1,2]}]}\n```\n\n后文。'
@@ -117,7 +116,7 @@ def test_chart_ready_is_type_aware():
     旧实现 `el._echartInited || el._mmdDone || !el.classList.contains('katex-pending')`
     对 echarts/mermaid 恒为 true → vault 回插全失效（旧图每轮重渲染）。
     """
-    m = re.search(r"window\._chartReady = function \(el\) \{\{(.*?)\n                \}\};", _SRC, re.S)
+    m = re.search(r"window\._chartReady = function \(el\) \{\{(.*?)\n                \}\};", skeleton_source(), re.S)
     assert m, "未找到 _chartReady 定义"
     body = m.group(1)
     for cls in ("echarts-container", "mermaid-block", "katex-pending"):
@@ -128,7 +127,7 @@ def test_chart_ready_is_type_aware():
 
 def test_restore_charts_guard_uses_chart_ready():
     """_restoreCharts 的跳过守卫必须走 _chartReady，而非内联表达式。"""
-    m = re.search(r"window\._restoreCharts = function \(container\) \{\{(.*?)\n                \}\};", _SRC, re.S)
+    m = re.search(r"window\._restoreCharts = function \(container\) \{\{(.*?)\n                \}\};", skeleton_source(), re.S)
     assert m, "未找到 _restoreCharts 定义"
     body = m.group(1)
     assert "window._chartReady(el)" in body, "_restoreCharts 守卫未复用 _chartReady"
@@ -140,7 +139,7 @@ def test_dispose_chart_node_disconnects_resize_observer():
 
     RO 对 target 是强引用，只 dispose 图表不断开 RO → 整棵子树常驻。
     """
-    m = re.search(r"window\._disposeChartNode = function \(el\) \{\{(.*?)\n                \}\};", _SRC, re.S)
+    m = re.search(r"window\._disposeChartNode = function \(el\) \{\{(.*?)\n                \}\};", skeleton_source(), re.S)
     assert m, "未找到 _disposeChartNode 定义"
     body = m.group(1)
     assert "_chartRO" in body and "disconnect()" in body, "未断开 ResizeObserver"
@@ -149,7 +148,7 @@ def test_dispose_chart_node_disconnects_resize_observer():
 
 def test_vault_eviction_disposes():
     """vault 超限裁剪必须逐个 dispose，不能只 delete Map 条目。"""
-    m = re.search(r"window\._restoreCharts = function \(container\) \{\{(.*?)\n                \}\};", _SRC, re.S)
+    m = re.search(r"window\._restoreCharts = function \(container\) \{\{(.*?)\n                \}\};", skeleton_source(), re.S)
     body = m.group(1)
     evict = re.search(r"while \(window\.__chartVault\.size > 24\) \{\{(.*?)\}\}", body, re.S)
     assert evict, "未找到 vault 裁剪分支"
@@ -158,7 +157,7 @@ def test_vault_eviction_disposes():
 
 def test_theme_reset_disposes_vault_entries():
     """主题切换清空 vault 时必须逐个 dispose（clear() 会丢引用但不释放资源）。"""
-    m = re.search(r"_chart_reset_js = \((.*?)\n                \)", _SRC, re.S)
+    m = re.search(r"_chart_reset_js = \((.*?)\n                \)", getsource(CodeWebViewer.refresh_theme), re.S)
     assert m, "未找到 _chart_reset_js"
     js = m.group(1)
     assert "_disposeChartNode" in js, "主题切换未 dispose vault 中的实例"
@@ -167,9 +166,9 @@ def test_theme_reset_disposes_vault_entries():
 
 def test_skeleton_css_defined():
     """骨架样式必须与真图等高（min-height 300px），保证切换时零布局跳动。"""
-    assert ".chart-skeleton {{" in _SRC, "未定义骨架样式"
-    idx = _SRC.index(".chart-skeleton {{")
-    block = _SRC[idx : idx + 700]
+    assert ".chart-skeleton {{" in skeleton_source(), "未定义骨架样式"
+    idx = skeleton_source().index(".chart-skeleton {{")
+    block = skeleton_source()[idx : idx + 700]
     assert "min-height: 300px" in block, "骨架高度与 .echarts-container 不一致，切换时会跳版"
 
 
@@ -178,8 +177,8 @@ def test_skeleton_css_defined():
 
 def test_echarts_pump_uses_time_budget():
     """init 队列用每帧时间预算而非固定每帧 1 个，多图并发出图更跟手。"""
-    assert "_ECH_FRAME_BUDGET_MS" in _SRC, "未引入时间预算"
-    m = re.search(r"window\._pumpEcharts = function \(\) \{\{(.*?)\n                \}\};", _SRC, re.S)
+    assert "_ECH_FRAME_BUDGET_MS" in skeleton_source(), "未引入时间预算"
+    m = re.search(r"window\._pumpEcharts = function \(\) \{\{(.*?)\n                \}\};", skeleton_source(), re.S)
     assert m, "未找到 _pumpEcharts"
     body = m.group(1)
     assert "while (window.__echQueue.length)" in body, "仍是每帧只取一个节点的旧实现"
@@ -188,7 +187,7 @@ def test_echarts_pump_uses_time_budget():
 
 def test_echarts_init_reuses_existing_instance():
     """重复扫描同一节点时复用实例（只 setOption），不重复 echarts.init。"""
-    m = re.search(r"window\._initOneEcharts = function \(el\) \{\{(.*?)\n                \}\};", _SRC, re.S)
+    m = re.search(r"window\._initOneEcharts = function \(el\) \{\{(.*?)\n                \}\};", skeleton_source(), re.S)
     assert m, "未找到 _initOneEcharts"
     body = m.group(1)
     assert "el._chartInstance" in body and "isDisposed()" in body, "未复用已有实例"
@@ -198,7 +197,7 @@ def test_echarts_init_reuses_existing_instance():
 @pytest.mark.parametrize("cls", ["echarts-container", "mermaid-block"])
 def test_vault_stash_respects_chart_ready(cls):
     """_stashCharts 用 _chartReady 过滤，未渲染节点不进 vault。"""
-    m = re.search(r"window\._stashCharts = function \(container\) \{\{(.*?)\n                \}\};", _SRC, re.S)
+    m = re.search(r"window\._stashCharts = function \(container\) \{\{(.*?)\n                \}\};", skeleton_source(), re.S)
     assert m
     assert "if (window._chartReady(el))" in m.group(1)
 
@@ -214,8 +213,8 @@ def test_skeleton_taken_before_incremental_removal(fn, args):
     用户看到"骨架抖动"而非平滑的生成反馈。
     """
     head = f"function {fn}{args} {{"
-    i = _SRC.index(head)
-    body = _SRC[i : _SRC.index('\n                }}', i)]
+    i = skeleton_source().index(head)
+    body = skeleton_source()[i : skeleton_source().index('\n                }}', i)]
     take = body.index("window._takeSkeleton(container)")
     remove = body.index('data-incremental="true"')
     reattach = body.index("window._reattachSkeleton(")
@@ -225,7 +224,7 @@ def test_skeleton_taken_before_incremental_removal(fn, args):
 
 def test_reattach_drops_skeleton_when_chart_closes():
     """fence 闭合（本轮出现真图）时骨架必须退场，否则真图下方残留占位。"""
-    m = re.search(r"window\._reattachSkeleton = function \([^)]*\) \{\{(.*?)\n                \}\};", _SRC, re.S)
+    m = re.search(r"window\._reattachSkeleton = function \([^)]*\) \{\{(.*?)\n                \}\};", skeleton_source(), re.S)
     assert m, "未找到 _reattachSkeleton 定义"
     body = m.group(1)
     assert "_hasRealChartIn" in body, "未判断本轮是否已产出真图"
@@ -233,7 +232,7 @@ def test_reattach_drops_skeleton_when_chart_closes():
 
 def test_has_real_chart_covers_both_chart_types():
     """_hasRealChartIn 需同时识别 echarts 与 mermaid 的真图容器。"""
-    m = re.search(r"window\._hasRealChartIn = function \(html\) \{\{(.*?)\n                \}\};", _SRC, re.S)
+    m = re.search(r"window\._hasRealChartIn = function \(html\) \{\{(.*?)\n                \}\};", skeleton_source(), re.S)
     assert m, "未找到 _hasRealChartIn 定义"
     body = m.group(1)
     for cls in ("echarts-container", "mermaid-block"):
@@ -242,7 +241,7 @@ def test_has_real_chart_covers_both_chart_types():
 
 def test_skeleton_reuse_clears_duplicate():
     """复用旧骨架时必须清掉 tail 内新渲染的同款骨架，否则出现双骨架。"""
-    m = re.search(r"window\._reattachSkeleton = function \([^)]*\) \{\{(.*?)\n                \}\};", _SRC, re.S)
+    m = re.search(r"window\._reattachSkeleton = function \([^)]*\) \{\{(.*?)\n                \}\};", skeleton_source(), re.S)
     body = m.group(1)
     assert ".chart-skeleton" in body and "removeChild" in body, "未清除重复骨架节点"
 

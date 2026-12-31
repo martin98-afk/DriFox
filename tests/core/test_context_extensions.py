@@ -5,10 +5,10 @@ from importlib import import_module
 
 import pytest
 
-from plugins.conversation_engine.core.context.pipeline import ContextPipeline
-from plugins.conversation_engine.core.context.request import RequestContext
-from plugins.conversation_engine.core.context.view import ContextView
-from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry, PipelineLayout
+from plugins.context_pipeline.core.context.pipeline import ContextPipeline
+from plugins.model_backend.inference.request import RequestContext
+from plugins.context_pipeline.core.context.view import ContextView
+from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry, PipelineLayout
 
 
 @pytest.fixture
@@ -17,7 +17,7 @@ def registry(monkeypatch):
     monkeypatch.setattr(ContextPolicyRegistry, "get_instance", staticmethod(lambda: reg))
     for name in ("sensitive_text", "tool_repeat", "task_state", "tool_excerpt"):
         module = import_module(f"plugins.system-context.context_tiers.{name}")
-        module.register(reg)
+        module.register({"context.tier.register": reg.register})
     assert not reg.resolve_chain("send") and not reg.resolve_chain("ingest")
     reg._layout = PipelineLayout(order=tuple(reversed(reg.tiers())))
     return reg
@@ -28,7 +28,7 @@ def add_compression(registry, monkeypatch):
         module = import_module(f"plugins.system-context.{name}")
         if hasattr(module, "caps_for"):
             monkeypatch.setattr(module, "caps_for", lambda *a, **kw: lambda: {"codex_model_summary": True})
-        module.register(registry)
+        module.register({"context.tier.register": registry.register, "context.budget.register": registry.register})
 
 
 def test_references_only_visible_earlier_identical_results(registry):
@@ -48,7 +48,7 @@ def test_references_only_visible_earlier_identical_results(registry):
 
 
 def test_excerpt_round_trip_and_failed_write(registry, tmp_path, monkeypatch):
-    from plugins.tool_runtime.execution.tool_result_persister import ToolResultPersister
+    from plugins.tool_backend.execution.tool_result_persister import ToolResultPersister
 
     tier = registry.tiers()["tool_excerpt"]
     raw = tier.preview_sample("ingest")["messages"]
@@ -148,7 +148,7 @@ def test_real_grep_format(registry, tmp_path):
 
 
 def test_session_retains_masked_checkpoint_until_edit(registry, monkeypatch):
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     add_compression(registry, monkeypatch)
     raw = registry.tiers()["task_state"].preview_sample("send")["messages"]
@@ -171,8 +171,8 @@ def test_session_retains_masked_checkpoint_until_edit(registry, monkeypatch):
 @pytest.mark.parametrize("responses", [True, False])
 def test_actual_wire_prefix_after_append(registry, responses):
     import orjson
-    from plugins.conversation_engine.contracts.message_serializer import SerializeContext
-    from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
+    from plugins.model_backend.contracts.message_serializer import SerializeContext
+    from plugins.model_backend.contracts.model_adapter import ProtocolFlags
 
     raw = registry.tiers()["tool_repeat"].preview_sample("send")["messages"]
     raw.insert(0, {"role": "user", "content": "api_key=demo_sensitive_token"})
@@ -197,7 +197,7 @@ def test_review_cancel_keeps_input(registry, monkeypatch):
 
     box = MagicMock()
     monkeypatch.setattr(context_review, "QMessageBox", box)
-    host = MagicMock(_is_destroyed=False, _is_streaming=False)
+    host = MagicMock(_is_destroyed=False, _is_streaming=False, _deferred_send_pending=0)
     host.input_area.toPlainText.return_value = "api_key=demo_sensitive_token"
     OpenAIChatToolWindow._on_send_clicked(host)
     details = box.return_value.setDetailedText.call_args.args[0]
@@ -258,13 +258,14 @@ def test_custom_text_sample_and_error_isolation(registry, monkeypatch):
 
 
 def test_draft_preview_follows_step_and_keeps_sample_for_comparison(registry, monkeypatch):
+    from plugins.qt_frontend.dependencies import context_editor
     from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     page = ContextPipelinePage.__new__(ContextPipelinePage)
     page.__dict__.update(
         stage="send",
         page="steps",
-        registry=registry,
+        registry=context_editor,
         draft=PipelineLayout(),
         selected_tier="",
         selected_group="",
@@ -303,7 +304,7 @@ def test_existing_steps_have_working_samples(registry, monkeypatch, tmp_path):
 
     add_compression(registry, monkeypatch)
     for name in ("tool_offload", "tool_shape"):
-        import_module(f"plugins.system-context.context_tiers.{name}").register(registry)
+        import_module(f"plugins.system-context.context_tiers.{name}").register({"context.tier.register": registry.register})
     page = ContextPipelinePage.__new__(ContextPipelinePage)
     page.__dict__.update(
         stage="ingest",
@@ -316,7 +317,7 @@ def test_existing_steps_have_working_samples(registry, monkeypatch, tmp_path):
     )
     for key in ["tool_result_shape", "codex_tool_output", "codex_compact"]:
         if key == "codex_tool_output":
-            import_module("plugins.system-context.context_tiers.codex_tool_output").register(registry)
+            import_module("plugins.system-context.context_tiers.codex_tool_output").register({"context.tier.register": registry.register})
         page.stage = "send" if key == "codex_compact" else "ingest"
         page.selected_tier = key
         preview = page._project_sample(registry.describe(page.stage))
@@ -342,8 +343,8 @@ def test_log_excerpt_can_move_after_join_and_persist_order(registry, monkeypatch
     from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     for name in ("tool_normalize", "tool_shape", "tool_offload"):
-        import_module(f"plugins.system-context.context_tiers.{name}").register(registry)
-    import_module("plugins.system-context.context_tiers.codex_tool_output").register(registry)
+        import_module(f"plugins.system-context.context_tiers.{name}").register({"context.tier.register": registry.register})
+    import_module("plugins.system-context.context_tiers.codex_tool_output").register({"context.tier.register": registry.register})
     others = ("codex_tool_output", "tool_result_shape", "tool_normalize", "tool_offload")
     page = ContextPipelinePage.__new__(ContextPipelinePage)
     page.__dict__.update(
@@ -435,7 +436,7 @@ def test_repeat_before_compression_does_not_reference_an_earlier_group(registry,
 def test_custom_plugin_phase_only_sets_initial_position():
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.registries.context_policy_registry import ordered_tiers
+    from plugins.context_pipeline.registries.context_policy_registry import ordered_tiers
 
     tiers = [SimpleNamespace(id=key, order=10, pipeline_phase=phase) for key, phase in (("a", 1), ("b", -1), ("c", 0))]
     assert [tier.id for tier in ordered_tiers(tiers, ())] == ["b", "c", "a"]

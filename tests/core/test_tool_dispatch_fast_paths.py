@@ -8,13 +8,12 @@ from types import SimpleNamespace
 import pytest
 
 from plugins.assistant_hub.tools import tool_search_tools as search
-from plugins.tool_runtime.execution.tool_executor import _accepts_tool_context
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
-from plugins.tool_runtime.toolkit.result import ToolResult
+from plugins.tool_backend.execution.python_provider import _accepts_tool_context
+from plugins.tool_backend.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.result import ToolResult
 from tests.core.test_executor_mcp_dispatch import _FakeMcpConn, _FakeMcpManager, _new_executor
 from tests.core.test_mcp_ephemeral import _FakeTool, _conn, mgr as mgr
-from tests.core.test_tool_selection import setup as setup
-from tests.core.test_capability_learning import lab as lab
+from tests.core.tool_discovery_fixtures import lab as lab
 
 
 def test_builtin_tools_only_project_required_legacy_services():
@@ -74,10 +73,10 @@ def test_registered_tool_cannot_be_shadowed_by_connected_mcp():
         danger="safe",
         source="plugin:test",
     )
-    assert ex.execute("local_lookup", {}).content == "local"
-    assert ex.execute("mcp__docs__local_lookup", {}).content == "remote"
+    assert ex.bind("local_lookup")({}).content == "local"
+    assert ex.bind("mcp__docs__local_lookup")({}).content == "remote"
     reg.unregister("local_lookup")
-    assert ex.execute("local_lookup", {}).content == "remote"
+    assert ex.bind("local_lookup")({}).content == "remote"
 
 
 def test_named_mcp_only_materializes_matches_and_rechecks_connection(mgr, monkeypatch):
@@ -133,15 +132,13 @@ def test_mcp_catalog_replacement_ambiguity_and_disconnect(mgr):
     assert not mgr.get_named_tool_schemas(["mcp__docs__changed"])
 
 
-def test_native_multi_search_needs_no_model_and_keeps_both_definitions(setup):
-    result = setup.call("tool_search", queries=["z_first", "z_second"])
+def test_native_multi_search_needs_no_model_and_keeps_both_definitions(lab):
+    lab.add("z_first", "查询库存")
+    lab.add("z_second", "查询库存")
+    result = lab.call("tool_search", queries=["z_first", "z_second"])
     assert result.success and result.content.count("Parameters:") == 2
     assert "z_first" in result.content and "z_second" in result.content
-    assert not setup.inputs and not setup.calls
-    setup.events.selection.mode = "precise"
-    setup.responses = ['{"pick":[1]}']
-    setup.call("tool_search", queries=["z_first", "z_second"])
-    assert len(setup.inputs) == 1
+    assert not lab.calls
 
 
 def test_symbols_inferred_and_repeated_names_do_not_duplicate_source(tmp_path):

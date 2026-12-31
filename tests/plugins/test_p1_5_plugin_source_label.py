@@ -8,10 +8,10 @@ import pytest
 from loguru import logger
 from pathlib import Path
 
-from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+from plugins.tool_backend.loaders.plugin_tool_loader import load_plugin_tools
 from plugins.extension_host.loaders._roots import _root_kind
 from plugins.extension_host.managers.plugin_manager import PluginInfo
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 
@@ -54,7 +54,7 @@ def test_audit_log_contains_kind(tmp_path, log_capture):
         assert "kind=system" in audits[0]
     finally:
         cfg.enabled_plugins.value = saved
-        from plugins.tool_runtime.loaders.plugin_tool_loader import unload_plugin_tools
+        from plugins.tool_backend.loaders.plugin_tool_loader import unload_plugin_tools
 
         unload_plugin_tools("p15-plug", loaded.get("p15-plug", set()), reg)
     # user 根语义：app_data/plugins 下识别为 user

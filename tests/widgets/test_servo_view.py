@@ -26,7 +26,9 @@ from plugins.qt_frontend.widgets.servo_view import (
 @pytest.mark.parametrize("platform", ("darwin", "win32", "linux", "other"))
 def test_local_canvas_transport(platform):
     assert not _canvas_options(platform, "0")
-    assert bool(_canvas_options(platform, None)) == (platform == "darwin")
+    assert bool(_canvas_options(platform, None)) == (platform in ("darwin", "win32"))
+    if platform == "win32":
+        assert _canvas_options(platform, None) == {"canvas": True, "native_rows": False}
     options = _canvas_options(platform, "1")
     if platform == "other":
         assert not options
@@ -196,6 +198,32 @@ def test_local_and_remote_navigation_are_separate(qapp, tmp_path):
     local = ServoView()
     with pytest.raises(ValueError):
         local.setUrl(QUrl("https://example.org/"))
+
+
+def test_shared_navigation_only_probes_executable_on_start(qtbot, monkeypatch, tmp_path):
+    from PyQt5.QtWidgets import QWidget
+
+    from plugins.qt_frontend.widgets import servo_view
+
+    owner = QWidget()
+    qtbot.addWidget(owner)
+    view = ServoView(owner, transparent=True, chat_owner=owner)
+    probes, commands = [], []
+    url = QUrl.fromLocalFile(str(tmp_path / "page.html"))
+    monkeypatch.setattr(servo_view, "servo_host_path", lambda: probes.append("probe"))
+    monkeypatch.setattr(view, "_open_shared_page", lambda: commands.append("create"))
+    monkeypatch.setattr(view, "_send", lambda command, **kwargs: commands.append(command))
+    monkeypatch.setattr(view._process, "state", lambda: QProcess.ProcessState.Starting)
+    view.setUrl(url)
+    assert not probes and not commands
+    monkeypatch.setattr(view._process, "state", lambda: QProcess.ProcessState.Running)
+    view.setUrl(url)
+    view._page_created = view._ready = True
+    view.setUrl(url)
+    assert not probes and commands == ["create", "load"]
+    monkeypatch.setattr(view._process, "state", lambda: QProcess.ProcessState.NotRunning)
+    view.setUrl(url)
+    assert probes == ["probe"] and "drifox-servo-host" in view._error
 
 
 def test_frame_buffer_capacity_matches_pixel_bytes():

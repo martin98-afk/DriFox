@@ -20,6 +20,7 @@
     "ui": true
   },
   "capabilities": [
+    "ui.slots",
     "storage.data_dir",
     "model.config",
     "model.config_for",
@@ -33,17 +34,14 @@
     "plugin.read",
     "net.http",
     "file.open",
-    "service.conversation_engine:model_adapter_registry",
-    "service.conversation_engine:pipeline",
-    "service.conversation_engine:serializer_registry",
-    "service.conversation_engine:transport_registry",
+    "service.context_service:pipeline",
     "service.foundation:resources",
     "service.foundation:settings",
+    "service.qt_frontend:global_card_controller",
     "service.qt_frontend:registry",
-    "service.tool_runtime:executors",
-    "service.tool_runtime:mcp_clients",
-    "service.tool_runtime:registry",
-    "service.tool_runtime:schemas",
-    "service.tool_runtime:tool_permission_controller"
+    "service.tool_service:mcp_clients",
+    "service.model_service:tool_requests",
+    "service.tool_service:scoped",
+    "service.runtime_service:run_scoped"
   ]
 }

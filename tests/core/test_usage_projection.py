@@ -5,9 +5,9 @@ from datetime import date
 import pytest
 
 from plugins.session_storage.contracts.storage import SessionUsageReadCapability
-from plugins.session_storage.store import message_log
-from plugins.session_storage.store.serde import serialize
-from plugins.session_storage.utils import token_usage_stats as stats
+from plugins.storage_backend.store import message_log
+from plugins.storage_backend.store.serde import serialize
+from plugins.storage_backend.utils import token_usage_stats as stats
 from tests.core.test_storage_engine_fast_paths import history as history, msg, put
 
 

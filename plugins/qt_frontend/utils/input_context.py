@@ -11,7 +11,8 @@ _MAX_BYTES = 256 * 1024
 
 def create_context(title: str, text: str) -> str:
     """用独立目录隔离同名引用。文件名只用于显示，不接受调用方提供的路径。"""
-    content = text.encode("utf-8")
+    # UTF-8 每个字符至少一字节。超长粘贴会改存为普通附件，避免先完整编码再丢弃。
+    content = text.encode("utf-8") if len(text) <= _MAX_BYTES else b""
     if not content or len(content) > _MAX_BYTES:
         raise ValueError("引用内容为空或超过 256 KiB")
     name = re.sub(r'[\x00-\x1f<>:"/\\|?*\[\]\u202a-\u202e\u2066-\u2069]', " ", title)

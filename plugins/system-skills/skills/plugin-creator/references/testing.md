@@ -183,7 +183,7 @@ UI 插件光靠 `py_compile` 与 `validate_plugins.py` 证明不了「卡片能�
 
 | 冒烟 | 验什么 | 关键断言 |
 |------|--------|---------|
-| `smoke_ui_card.py` | 注册参数 + 卡片实例化 + 渲染 | `register_floating_card` 的 `container/title/metadata` 对；`show_card()` 后能重建出转写/列表行；深浅色 ctx 各切一次不崩 |
+| `smoke_ui_card.py` | 注册参数 + 卡片实例化 + 渲染 | `card:floating` 的 `container/title/metadata` 对；`show_card()` 后能重建出转写/列表行；深浅色 ctx 各切一次不崩 |
 | `smoke_config_card.py` | 自绘设置卡能构造 | 下拉项数、回填值、提示词预填长度 |
 | `smoke_dialogs.py` | 确认弹窗构造与尺寸 | 按钮文案是中文、卡片宽度 420、高度 > 80 |
 

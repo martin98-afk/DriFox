@@ -1,6 +1,5 @@
 """团队界面按需挂载，普通会话不预建成员控件。"""
 
-
 _dialogs = set()
 
 
@@ -32,7 +31,9 @@ def register_ui(registry):
     from .mail_quote import register_team_mail
 
     # 关闭入口不影响历史来信的渲染和定位。订阅随本代 UI 卸载自动解除。
-    register_team_mail(registry)
+    slots = registry["ui.slots"]
+    available = {row["id"] for row in slots("list")}
+    register_team_mail(slots, available)
 
     def on_config_changed(payload):
         if payload.get("plugin_name") == "system-team" and payload.get("key") == "enabled":
@@ -47,10 +48,13 @@ def register_ui(registry):
     if not read or read("enabled", False) is not True:
         return
 
+    if not {"toolbar:input", "drawer:composer"} <= available:
+        return
     icons = Path(__file__).resolve().parents[1]
-    registry.register_input_button(
-        plugin_name="system-team",
-        button_id="team-collaboration",
+    slots(
+        "register",
+        slot="toolbar:input",
+        entry_id="team-collaboration",
         icon_path=str(icons / "icon_dark.svg"),
         icon_light_path=str(icons / "icon.svg"),
         tooltip="智能体团队 · 选择团队并进入队长会话",
@@ -58,4 +62,4 @@ def register_ui(registry):
         position="start",
         on_click=_open_team,
     )
-    registry.register_slot_entry("drawer:composer", "system-team", "system-team", payload=_factory)
+    slots("register", slot="drawer:composer", entry_id="system-team", payload=_factory)

@@ -15,15 +15,22 @@ _PLUGIN_NAME = "worktree-manager"
 __all__ = ["WorktreeService", "register_ui"]
 
 
-def register_ui(registry) -> None:
-    try:
-        from .worktree_page import SystemWorktreePage
+def _create_page(parent=None):
+    from .worktree_page import SystemWorktreePage
 
-        registry.register_floating_card(
-            plugin_name=_PLUGIN_NAME,
-            card_id=_PLUGIN_NAME,
+    return SystemWorktreePage(parent=parent)
+
+
+def register_ui(registry) -> None:
+    slots = registry["ui.slots"]
+    available = {row["id"] for row in slots("list")} if slots else set()
+    try:
+        slots(
+            "register",
+            slot="card:floating",
+            entry_id=_PLUGIN_NAME,
             title="工作树",
-            widget_class=SystemWorktreePage,
+            widget_class=_create_page,
             container="left",
             metadata={"sidebar_group": "custom"},
         )
@@ -52,23 +59,27 @@ def register_ui(registry) -> None:
         # 标题栏分支标签：窗口 build 时经 get_titlebar_widget("branch") 装配
         from .branch_chip import BranchChip
 
-        registry.register_titlebar_widget(
-            plugin_name=_PLUGIN_NAME,
-            slot="branch",
-            widget_factory=lambda host: BranchChip(text="main", parent=host, service=service),
-            priority=20,
-        )
-        logger.info("[worktree-manager] 已注册 WorktreeService + 标题栏分支标签")
+        if "titlebar:widget" in available:
+            slots(
+                "register",
+                slot="titlebar:widget",
+                entry_id="branch",
+                widget_factory=lambda host: BranchChip(text="main", parent=host, service=service),
+                priority=20,
+            )
+            logger.info("[worktree-manager] 已注册 WorktreeService + 标题栏分支标签")
     except Exception as e:
         logger.warning(f"[worktree-manager] 注册服务/分支标签失败（降级为无分支标签）: {e}")
     try:
         # 欢迎页托盘条目：勾选后由 UserPromptSubmit hook 驱动模型建树/合并
         from .independent_worktree_chip import IndependentWorktreeChip
 
-        registry.register_slot_entry(
-            region_id="toolbar:composer_tray",
+        if "toolbar:composer_tray" not in available:
+            return
+        slots(
+            "register",
+            slot="toolbar:composer_tray",
             entry_id="independent_worktree",
-            plugin_name=_PLUGIN_NAME,
             priority=10,
             payload=lambda host: IndependentWorktreeChip(host),
         )

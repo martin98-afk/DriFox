@@ -11,12 +11,12 @@ import pytest
 from loguru import logger
 
 from drifox_zero.loaders._ast_guard import audit_dangerous_imports
-from plugins.tool_runtime.loaders.plugin_tool_loader import (
+from plugins.tool_backend.loaders.plugin_tool_loader import (
     load_plugin_tools,
     unload_plugin_tools,
 )
 from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 

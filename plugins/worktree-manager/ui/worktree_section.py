@@ -1208,30 +1208,3 @@ class WorktreeSectionWidget(QWidget):
         btn.clicked.connect(dlg.accept)
         lay.addWidget(btn, 0, Qt.AlignRight)
         dlg.exec_()
-
-    def _show_info_dialog(self, title: str, message: str):
-        dlg = QDialog(self)
-        dlg.setWindowTitle(title)
-        dlg.setMinimumSize(360, 150)
-        dlg.setStyleSheet(
-            f"""
-            QDialog {{
-                background-color: {Colors.CONTENT_BG};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-            }}
-            QLabel {{
-                color: {Colors.TEXT_PRIMARY};
-                {get_font_family_css()} {font_size_css(12)}
-            }}
-            """
-        )
-        lay = QVBoxLayout(dlg)
-        lay.setContentsMargins(16, 16, 16, 16)
-        label = QLabel(message, dlg)
-        label.setWordWrap(True)
-        lay.addWidget(label, 1)
-        btn = QPushButton("好", dlg)
-        btn.clicked.connect(dlg.accept)
-        lay.addWidget(btn, 0, Qt.AlignRight)
-        dlg.exec_()

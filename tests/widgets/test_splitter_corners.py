@@ -10,13 +10,22 @@
 
 import sys
 
-from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QScrollBar, QSplitter, QVBoxLayout, QWidget
 
 _QAPP = QApplication.instance() or QApplication(sys.argv)
 
 from plugins.qt_frontend.widgets.splitter_corners import SplitterCornerController
+
+
+def test_late_events_after_python_state_is_released():
+    controller = SplitterCornerController()
+    controller.stop()
+    # 父窗口析构尚未完成时，Qt 仍可能持有过滤器，Python 的实例字典已清空。
+    controller.__dict__.clear()
+    for kind in (QEvent.Type.Hide, QEvent.Type.ChildRemoved, QEvent.Type.DeferredDelete):
+        assert controller.eventFilter(_QAPP, QEvent(kind)) is False
 
 
 def _build_window():
@@ -229,5 +238,80 @@ def test_scrollbar_track_at_corner_still_resizes_both_panes(qtbot):
         QTest.mousePress(bar, Qt.LeftButton, pos=center)
         assert controller._drag is None and bar.isSliderDown()
         QTest.mouseRelease(bar, Qt.LeftButton, pos=center)
+    finally:
+        controller.stop()
+
+
+def test_corner_cache_follows_layout_and_restores_control_cursor(qtbot, monkeypatch):
+    from PyQt5.QtCore import QEvent
+
+    from plugins.qt_frontend.widgets import splitter_corners
+
+    window, outer, vertical = _build_window()
+    qtbot.addWidget(window)
+    controller = SplitterCornerController(window)
+    seen = []
+    rect = splitter_corners._handle_rect
+    monkeypatch.setattr(splitter_corners, "_handle_rect", lambda handle: seen.append(handle) or rect(handle))
+
+    def point():
+        return QPoint(rect(outer.handle(1)).center().x(), rect(vertical.handle(1)).center().y())
+
+    try:
+        original = point()
+        for dx in range(-4, 5):
+            assert controller._find_corner(window, original + QPoint(dx, 0))
+        assert len(seen) == 2
+        outer.setSizes([140, 460])
+        assert controller._find_corner(window, original) is None
+        assert controller._find_corner(window, point())
+        vertical.hide()
+        assert controller._find_corner(window, point()) is None
+        vertical.show()
+        assert controller._find_corner(window, point())
+        widget = outer.widget(0)
+        widget.setCursor(Qt.IBeamCursor)
+        controller._sync_cursor(widget, point())
+        assert widget.cursor().shape() in (Qt.SizeFDiagCursor, Qt.SizeBDiagCursor)
+        QApplication.sendEvent(widget, QEvent(QEvent.Leave))
+        assert widget.cursor().shape() == Qt.IBeamCursor
+        controller._sync_cursor(widget, point())
+        widget.setCursor(Qt.PointingHandCursor)
+        QApplication.sendEvent(widget, QEvent(QEvent.Leave))
+        assert widget.cursor().shape() == Qt.PointingHandCursor
+        previous = point()
+        window.move(window.x() + 100, window.y() + 100)
+        assert controller._find_corner(window, previous) is None
+        assert controller._find_corner(window, point())
+        here = point()
+        vertical.setParent(None)
+        try:
+            assert controller._find_corner(window, here) is None
+        finally:
+            vertical.deleteLater()
+    finally:
+        controller.stop()
+
+
+def test_corner_release_tracks_hover_on_second_handle(qtbot):
+    from PyQt5.QtCore import QEvent
+
+    window, outer, vertical = _build_window()
+    qtbot.addWidget(window)
+    controller = SplitterCornerController(window)
+    try:
+        first, second = outer.handle(1), vertical.handle(1)
+        point = QPoint(first.mapToGlobal(first.rect().center()).x(), second.mapToGlobal(second.rect().center()).y())
+        controller._ensure_pending(second)
+        assert controller._begin_drag(second, point)
+        assert not controller._timer.isActive()
+        QApplication.sendEvent(first, QEvent(QEvent.Leave))
+        assert first.property("splitterHot") and second.property("splitterHot")
+        first.setAttribute(Qt.WA_UnderMouse, False)
+        second.setAttribute(Qt.WA_UnderMouse, True)
+        controller._end_drag(keep_hover=True)
+        assert not first.property("splitterHot") and second.property("splitterHot")
+        QApplication.sendEvent(second, QEvent(QEvent.Leave))
+        assert not second.property("splitterHot")
     finally:
         controller.stop()

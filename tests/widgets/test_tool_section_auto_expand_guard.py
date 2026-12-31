@@ -15,15 +15,16 @@
 
 from pathlib import Path
 
+from tests.widgets.card_skeleton_source import skeleton_source
+
 _WIDGETS = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets"
-_CARD_VIEWERS = _WIDGETS / "card_viewers.py"
 _CARD_RENDER_CORE = _WIDGETS / "card_render_core.py"
 
 _MARKER = "自动展开：流式时有新工具且当前折叠"
 
 
 def _auto_expand_block() -> str:
-    src = _CARD_VIEWERS.read_text(encoding="utf-8")
+    src = skeleton_source()
     start = src.index(_MARKER)
     return src[start : start + 1200]
 

@@ -37,9 +37,11 @@ DriFox/
 │   └── tests/                 # Can run with python -I -S
 ├── plugins/
 │   ├── qt_frontend/           # Desktop entry, windows, widgets and live UI updates
-│   ├── conversation_engine/   # Conversations, sessions and model contracts
+│   ├── session_service/       # Global sessions and frontend operations
+│   ├── runtime_service/       # Runtime registration and selection
+│   ├── model_service/         # Providers, protocols and inference
 │   ├── session_storage/       # Persistence and history
-│   ├── tool_runtime/          # Tools, tasks, team, MCP and LSP
+│   ├── tool_service/          # Tools, tasks, team, MCP and LSP
 │   ├── extension_host/        # Component loaders, installation and file monitoring
 │   ├── foundation/            # Application configuration, state and infrastructure
 │   ├── integrations/          # Platform contracts, authentication and sync

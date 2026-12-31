@@ -7,7 +7,7 @@
 
 ## 一、工具系统
 
-**应用层**：`plugins/tool_runtime/toolkit/`
+**应用层**：`plugins/tool_backend/toolkit/`
 
 | 模块 | 职责 |
 |------|------|
@@ -35,7 +35,7 @@ registry 驱动 LLM schema / 图标 / 分组 / 别名映射，**增删改热生�
 不设为 True 时模型常在工具返回后继续调工具，凡依赖 `_on_stream_finished` 的后续动作
 （典型：动作队列的 `session.interrupt/new/send` 三连）会一直等不到 drain。
 
-## 二、Hook 系统（`plugins/conversation_engine/core/hooks/hook_manager.py`）
+## 二、Hook 系统（`plugins/hook_dispatch/core/hooks/hook_manager.py`）
 
 | 事件 | 时机 | 可阻断 |
 |------|------|--------|
@@ -45,7 +45,7 @@ registry 驱动 LLM schema / 图标 / 分组 / 别名映射，**增删改热生�
 | `PreToolUse` / `PostToolUse` | 工具执行前后 | **前者可 BLOCK** |
 
 类型：`command`（bash/Python）、`prompt`（`__prompt__:` 前缀，直接插入消息列表）、`prompt_command`（动态注入）。
-Hook 策略由 `plugins/conversation_engine/contracts/hook_policy.py` + `registries/hook_policy_registry.py` 注册，`plugins/system-hook-policies/hook_policies/`。
+Hook 策略由 `plugins/hook_dispatch/contracts/hook_policy.py` + `registries/hook_policy_registry.py` 注册，`plugins/system-hook-policies/hook_policies/`。
 
 **已知坑（改动前必读 `known-pitfalls.md` §四）**
 - 热重载后 hook 顺序变化 → 卸载前记录位置，注册时按原位置 insert。
@@ -57,7 +57,7 @@ Hook 策略由 `plugins/conversation_engine/contracts/hook_policy.py` + `registr
 ## 三、MCP
 
 - 配置：`plugins/system-mcp/.mcp.json`，用户级插件各自 `.mcp.json`。
-- 安全确认：`plugins/tool_runtime/execution/mcp_lsp_safety.py`（用户级插件新服务器需确认，确认 UI 必须真正接线，见 P005）。
+- 安全确认：`plugins/tool_backend/execution/mcp_lsp_safety.py`（用户级插件新服务器需确认，确认 UI 必须真正接线，见 P005）。
 - 连接防重：`_busy_names` 与全量连接共享同一套防重；`on_done` 移出锁外。
 - 热重载安装了带 `.mcp.json` 的插件 → 广播分支要主动 `refresh_connections()` 补连（幂等）。
 - 插件 SDK 一律 vendor 到 `<插件>/deps/`，函数内**延迟导入**，禁止顶层导入第三方 SDK。
@@ -65,4 +65,4 @@ Hook 策略由 `plugins/conversation_engine/contracts/hook_policy.py` + `registr
 ## 四、权限（`PermissionResolver` / `tool_permission_controller.py`）
 
 策略 `allow / ask / deny`，支持通配符（`Write*`、`Bash(git:*)`）。
-改权限前先 grep 现有规则，确认无冲突；对话侧策略枚举见 `plugins/conversation_engine/core/conversation/config.py`（`PermissionStrategy`）。
+改权限前先 grep 现有规则，确认无冲突；对话侧策略枚举见 `plugins/session_backend/core/conversation/config.py`（`PermissionStrategy`）。

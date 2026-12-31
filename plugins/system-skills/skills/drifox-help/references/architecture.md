@@ -20,7 +20,7 @@ DriFox 是一个**桌面 AI 助手外壳**：负责接入各家大模型、提�
 
 ## 二、应用如何组装
 
-应用从清单选择入口。`drifox-zero` 引擎负责发现、注入和回收服务。桌面窗口来自 `qt_frontend`，会话来自 `conversation_engine`，历史数据来自 `session_storage`，工具由 `tool_runtime` 执行。`foundation` 提供配置和基础服务，`extension_host` 负责应用插件的管理和更新。
+应用从清单选择入口。`drifox-zero` 引擎负责发现、注入和回收服务。桌面窗口来自 `qt_frontend`，会话来自 `session_service`，历史数据来自 `session_storage`，工具由 `tool_service` 执行。`foundation` 提供配置和基础服务，`extension_host` 负责应用插件的管理和更新。
 
 例如，连接 IM 时，`system-im` 等待后台会话能力就绪，再向平台插件开放注册和消息服务。调整桌面样式时，Qt 可以更新当前窗口，已有的会话和平台连接保持原样。
 
@@ -68,11 +68,11 @@ DriFox 是一个**桌面 AI 助手外壳**：负责接入各家大模型、提�
 | 加技能 | `skills/` 目录 | 教 AI 一套工作流 |
 | 加智能体 | `agents/` 目录 | 定义特定角色与可用工具 |
 | 加斜杠命令 | `commands/` 目录 | 固定提示词的快捷入口 |
-| 加卡片 | `register_floating_card` | 独立面板、仪表板 |
-| 加输入按钮 / 侧栏项 | `register_input_button` / `register_sidebar_item` | 快捷入口 |
-| 加设置页 | `register_settings_card` / `register_settings_tab` | 配置界面 |
+| 加卡片 | `card:floating` | 独立面板、仪表板 |
+| 加输入按钮 / 侧栏项 | `toolbar:input` / `sidebar` | 快捷入口 |
+| 加设置页 | `settings` / `settings-tab` | 配置界面 |
 | 改主题 | `themes/` 目录 | 配色、背景、音乐 |
-| 改消息排版 | `register_output_mode` | 折叠执行过程、自定义正文渲染 |
+| 改消息排版 | `message:output` | 折叠执行过程、自定义正文渲染 |
 | 接新供应商 | `providers/` + `model_adapters/` | 新模型厂商 |
 | 接新协议 | `transports/` + `serializers/` | 非 OpenAI 风格的 API |
 | 接 IM 平台 | `gateways/` | 微信/飞书等 |

@@ -26,7 +26,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 @pytest.fixture()
@@ -145,7 +145,7 @@ def test_fetch_hook_config_uses_declared_auth(registry, card, monkeypatch):
 
 def test_load_model_configs_heals_auth_type(registry):
     """桌面和独立客户端使用同一份服务商配置，旧认证类型只在读取时修正。"""
-    from plugins.conversation_engine.core.modelmeta.selection import provider_configs
+    from plugins.model_backend.core.modelmeta.selection import provider_configs
 
     original = {"provider_name": "百度千帆", "认证方式": "bearer", "API_URL": "https://local.invalid"}
     resolved = provider_configs({"local": original})["local"]

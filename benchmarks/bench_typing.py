@@ -9,6 +9,7 @@
 1. ``per_key_ms``    单次按键的同步耗时分布（p50/p95/max）
 2. ``block_sources`` 打字期间主线程阻塞栈（谁在按键路径上做重活）
 3. ``mention_ms``    输入 @ 触发文件提及卡过滤的成本
+4. ``cpu_p95_ms``    同一批按键的主线程 CPU 耗时，辅助区分计算与等待，判据仍用实际耗时
 
 运行：
     uv run --active python benchmarks/bench_typing.py --chars 200
@@ -104,8 +105,8 @@ class JankMonitor:
                 slot["max_ms"] = max(slot["max_ms"], round(gap_ms, 1))
 
     def result(self) -> dict:
-        gaps = [g for g in self._gaps if g > 0]
-        samples = gaps[1:] if len(gaps) > 2 else gaps
+        # reset 已经重设计时起点。首个间隔包含首次按键和补全卡冷启动。
+        samples = [g for g in self._gaps if g > 0]
         return {
             "hb_max_ms": round(max(samples), 1) if samples else 0.0,
             "long_tasks": sum(1 for g in samples if g >= LONG_TASK_MS),
@@ -228,14 +229,17 @@ def _measure(app, win, args) -> int:
     # ── 逐字符插入 ──
     monitor.reset()
     per_key: list[float] = []
+    cpu: list[float] = []
     text = "这是一段用于测量打字路径开销的文本，包含中文与 english words 以及数字 12345。"
     for i in range(max(1, args.chars)):
         ch = text[i % len(text)]
         t0 = time.perf_counter()
+        cpu_start = time.thread_time_ns()
         cursor = edit.textCursor()
         cursor.insertText(ch)
         edit.setTextCursor(cursor)
         app.processEvents()
+        cpu.append((time.thread_time_ns() - cpu_start) / 1e6)
         per_key.append((time.perf_counter() - t0) * 1000.0)
     typing_res = monitor.result()
     typing = {
@@ -244,11 +248,14 @@ def _measure(app, win, args) -> int:
         "p95_ms": _pct(per_key, 0.95),
         "max_ms": round(max(per_key), 2),
         "total_ms": round(sum(per_key), 1),
+        "cpu_p95_ms": _pct(cpu, 0.95),
+        "cpu_total_ms": round(sum(cpu), 1),
         **typing_res,
     }
     print(
         f"[typing] {typing['n']} 键 p50={typing['p50_ms']}ms p95={typing['p95_ms']}ms "
-        f"max={typing['max_ms']}ms total={typing['total_ms']}ms hb_max={typing['hb_max_ms']}ms",
+        f"max={typing['max_ms']}ms total={typing['total_ms']}ms hb_max={typing['hb_max_ms']}ms "
+        f"cpu_p95={typing['cpu_p95_ms']}ms cpu_total={typing['cpu_total_ms']}ms",
         flush=True,
     )
     for b in typing["block_sources"]:

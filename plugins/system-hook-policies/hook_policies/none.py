@@ -23,4 +23,4 @@ class NoneHookPolicy:
 
 
 def register(registry):
-    registry.register(NoneHookPolicy())
+    registry["hook.policy.register"](NoneHookPolicy())

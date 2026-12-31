@@ -160,9 +160,9 @@ def test_tree_specs_fallback_to_singleton_when_no_window(panel):
 
     with (
         patch.object(panel, "_resolve_tab_host", return_value=host),
-        patch("plugins.session_storage.utils.history_manager.HistoryManager.get_instance", return_value=history),
+        patch("plugins.storage_backend.utils.history_manager.HistoryManager.get_instance", return_value=history),
         patch(
-            "plugins.conversation_engine.core.conversation.memory_manager.MemoryManagerCore.get_instance",
+            "plugins.session_backend.core.conversation.memory_manager.MemoryManagerCore.get_instance",
             return_value=MagicMock(),
         ),
     ):
@@ -185,7 +185,7 @@ def test_pin_toggle_falls_back_to_singleton_when_no_window(panel):
 
     with (
         patch.object(panel, "_resolve_tab_host", return_value=host),
-        patch("plugins.session_storage.utils.history_manager.HistoryManager.get_instance", return_value=history),
+        patch("plugins.storage_backend.utils.history_manager.HistoryManager.get_instance", return_value=history),
         patch.object(panel, "refresh_tree") as refresh_mock,
     ):
         panel._on_tree_pin_session({"session_id": "s2"}, True)

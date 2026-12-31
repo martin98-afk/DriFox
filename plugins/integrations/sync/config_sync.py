@@ -657,6 +657,21 @@ class ConfigSyncService:
 
         threading.Thread(target=work, name="PreferencesSync", daemon=True).start()
 
+    @staticmethod
+    def _apply_preference_changes(cfg, changes):
+        """仓库同步直接写内存，不经过旧的文件重载链。仅在桌面有主题变更时协调刷新。"""
+        from ..dependencies import theme_mode
+
+        theme_items = (cfg.ui_theme_style, cfg.ui_theme_mode, cfg.ui_light_mode, cfg.themeMode)
+        sync_theme = any(item in theme_items for item, _ in changes) and dispatch.frontend_attached() and theme_mode
+        with theme_mode.sync_theme_preferences() if sync_theme else contextlib.nullcontext():
+            for item, value in changes:
+                # Qt 和 UI 的生效深浅都是本机派生值。自动模式探测失败时
+                # effective_light() 要回退本机原生效值，不能先被另一台设备覆盖。
+                if sync_theme and (item is cfg.themeMode or item is cfg.ui_light_mode):
+                    continue
+                cfg.set(item, value, save=False)
+
     def _finish_preferences(self, generation, snapshot, result, error):
         if generation != self._generation or not self._drive:
             return
@@ -741,8 +756,7 @@ class ConfigSyncService:
                     # 合并结果落盘前先整份快照：冲突取云端时，本地值不能只
                     # 存在于内存里（backups/sync 保留最近 5 份）。
                     self._backup_local_unit("app.config", self._config_path)
-                for item, value in changes:
-                    cfg.set(item, value, save=False)
+                self._apply_preference_changes(cfg, changes)
                 # 云端有密钥包时，新机先切到密码模式，锁住的只是密钥本身。
                 # 同模式重试也必须保留记录，不能依赖解锁后的下一轮网络请求。
                 waiting = cloud_secret_mode == secret_store.MODE_PASSWORD and bool(vault.blob) and not vault.password
@@ -839,7 +853,8 @@ class ConfigSyncService:
         cfg = self._config_path
         if bak.exists():
             try:
-                shutil.copy2(str(bak), str(cfg))
+                with base_configuration.Settings.write_transaction(cfg):
+                    _replace_bytes(cfg, bak.read_bytes())
                 logger.info(f"[ConfigSync] 已恢复本地配置 ← {bak.name}")
                 os.remove(str(bak))
             except Exception as e:
@@ -1378,6 +1393,8 @@ class ConfigSyncService:
                     # 任何模式下都要走这一步：云端 keyring 模式剥空的 API_KEY 若不
                     # 保护，会把本机明文覆盖成空，等价丢密钥（历史 bug：同步后
                     # API Key 无效、重启才恢复）。
+                    from .repository import note_imported_login
+
                     _mem_saved = cfg.llm_saved_providers.value
                     _cloud_saved = (_file_data.get("LLM") or {}).get("SavedProviders")
                     if isinstance(_mem_saved, dict) and isinstance(_cloud_saved, dict):
@@ -1386,6 +1403,7 @@ class ConfigSyncService:
                                 continue
                             _cur_key = str(_info.get("API_KEY") or "")
                             if _cur_key and not secret_store.is_ciphertext(_cur_key):
+                                note_imported_login(_mem_saved.get(_cid), _info)
                                 continue
                             _mem_info = _mem_saved.get(_cid)
                             _mem_key = str(_mem_info.get("API_KEY") or "") if isinstance(_mem_info, dict) else ""
@@ -1997,10 +2015,7 @@ class ConfigSyncService:
         raw = rec.dump()
         try:
 
-            lock = getattr(base_configuration.Settings, "_save_lock", None)
-            if lock is not None:
-                lock.acquire()
-            try:
+            with base_configuration.Settings.write_transaction(self._config_path):
                 with open(self._config_path, encoding="utf-8") as f:
                     data = json.load(f)
                 system = data.get("System")
@@ -2015,12 +2030,7 @@ class ConfigSyncService:
                 # 业务指纹（已排 SyncMeta）未变时闸门 1 直接拦下。
                 self.pause_upload(10.0)
                 system["SyncMeta"] = raw
-                tmp = self._config_path.with_suffix(".config.synctmp")
-                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-                os.replace(str(tmp), str(self._config_path))
-            finally:
-                if lock is not None:
-                    lock.release()
+                _replace_bytes(self._config_path, json.dumps(data, ensure_ascii=False, indent=2).encode())
         except Exception as e:
             logger.debug(f"[ConfigSync] 同步元数据落盘失败: {e}")
 
@@ -2275,6 +2285,10 @@ class ConfigSyncService:
         ``remote_authority=True``：本机没有合并基准（解绑重绑 / 新机首次绑定）
         时的首次合并，本地条目一律按 t=0 参与比较，云端任何版本都胜出。
         """
+        with base_configuration.Settings.write_transaction(self._config_path):
+            self._merge_locked(remote_bytes, remote_authority)
+
+    def _merge_locked(self, remote_bytes: bytes, remote_authority: bool) -> None:
         from .lww import entry_ts, is_tombstone, merge_config_lww
         from .meta_recorder import SyncMetaRecorder, load_state
 
@@ -2342,6 +2356,29 @@ class ConfigSyncService:
                 _prev = merged_entries.get(_path)
                 if _prev is None or entry_ts(_entry) > entry_ts(_prev):
                     merged_entries[_path] = dict(_entry)
+        # 与偏好仓库同样处理 OAuth 换号。恢复业务值时同步更新版本，不能让旧墓碑反复删号。
+        from .lww import live
+        from .meta_recorder import value_hash
+        from .repository import check_oauth_identity, is_oauth_provider, retained_oauth_logins
+
+        previous = (local_data.get("LLM") or {}).get("SavedProviders") or {}
+        providers = (merged_cfg.get("LLM") or {}).get("SavedProviders")
+        if isinstance(previous, dict) and isinstance(providers, dict):
+            keep = retained_oauth_logins(previous, providers)
+            for uid, row in providers.items():
+                old = previous.get(uid)
+                if not isinstance(old, dict) or not isinstance(row, dict) or not old.get("API_KEY"):
+                    continue
+                if not is_oauth_provider(old):
+                    continue
+                # 不比较不同设备对同一密钥生成的随机密文。
+                check_oauth_identity(old, {k: v for k, v in row.items() if k != "API_KEY"})
+                if not row.get("API_KEY"):
+                    keep[uid] = {**row, "API_KEY": old["API_KEY"]}
+            for uid, record in keep.items():
+                providers[uid] = record
+                merged_clock = max(merged_clock, entry_ts(merged_entries.get(f"LLM.SavedProviders.{uid}"))) + 1
+                merged_entries[f"LLM.SavedProviders.{uid}"] = live(value_hash(record), merged_clock, self._device_tag)
         if remote_authority:
             # 清零只用于本次比较。写回时若留下 t=0，两台设备各自的本地独有键
             # 会在下一次合并中平局（0 vs 0 → 冲突 → 本地优先），云端被两边
@@ -2413,16 +2450,10 @@ class ConfigSyncService:
                 f"{', '.join(conflicts[:8])}"
             )
 
-        tmp = self._config_path.with_suffix(".config.synctmp")
         try:
-            tmp.write_text(json.dumps(merged_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(str(tmp), str(self._config_path))
+            _replace_bytes(self._config_path, json.dumps(merged_cfg, ensure_ascii=False, indent=2).encode())
         except Exception as e:
             logger.error(f"[ConfigSync] app.config 合并结果写盘失败: {e}")
-            try:
-                tmp.unlink()
-            except Exception:
-                pass
             raise
         # 🛡️ 合并结果已落盘，但 Settings 内存还是合并前旧值（重载要等本次
         # 下载全部完成后在主线程执行）。这段窗口里任何 save() 都会用旧内存态

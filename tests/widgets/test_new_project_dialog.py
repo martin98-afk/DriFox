@@ -5,6 +5,8 @@ from unittest.mock import MagicMock, patch
 
 from PyQt5.QtWidgets import QApplication, QWidget
 
+from tests.main_window_source import method_module
+
 
 def _host():
     host = getattr(_host, "_instance", None)
@@ -27,6 +29,26 @@ def _dialog(existing=(), **kwargs):
 
 
 class TestNewProjectDialog:
+    def test_replace_workspace_preserves_order_and_rejects_duplicate(self, tmp_path):
+        paths = [str(tmp_path / name) for name in ("主目录", "参考", "新目录")]
+        dlg = _dialog(project_name="示例", workspaces=paths[:2])
+        try:
+            dlg.edit_workspaces_only()
+            with patch.object(dlg, "_pick_directory", side_effect=["", paths[0], paths[2], paths[1]]):
+                for _ in range(2):
+                    dlg._row_at(1).replace.click()
+                    assert dlg.workspaces == paths[:2]
+                    assert not dlg._create_btn.isEnabled()
+                assert "已在工作区列表" in dlg._error_label.text()
+                dlg._row_at(1).replace.click()
+                assert dlg.workspaces == [paths[0], paths[2]]
+                assert dlg._create_btn.isEnabled()
+                assert dlg.project_name == "示例"
+                dlg._row_at(1).replace.click()
+                assert not dlg._create_btn.isEnabled()
+        finally:
+            dlg.close()
+
     def test_create_disabled_until_name_entered(self):
         dlg = _dialog()
         try:
@@ -207,11 +229,13 @@ class TestNewProjectEntry:
 
         host = MagicMock()
         paths = ["/tmp/demo", "/tmp/api"]
-        with patch("plugins.qt_frontend.main_widget.InfoBar"):
+        with patch.object(method_module("_on_project_created_from_dialog"), "InfoBar") as notice:
             OpenAIChatToolWindow._on_project_created_from_dialog(host, "demo", paths)
+        notice.success.assert_called_once()
+        notice.error.assert_not_called()
         host.backend.memory_manager.set_project_workspaces.assert_called_once_with("demo", paths)
         host._on_new_project_created.assert_called_once_with("demo", root_dir=paths[0])
-        host.backend.tool_executor.set_workdir.assert_not_called()
+        host.backend.tool_resources.set_workdir.assert_not_called()
 
     def test_edit_workspace_only_and_cancel(self):
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow

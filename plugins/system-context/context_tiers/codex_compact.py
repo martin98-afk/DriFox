@@ -779,4 +779,4 @@ class CodexCompactTier:
         return TierOutcome(result, note=state["note"], checkpoint=checkpoint, summary_request=request)
 
 def register(registry):
-    registry.register(CodexCompactTier())
+    registry["context.tier.register"](CodexCompactTier())

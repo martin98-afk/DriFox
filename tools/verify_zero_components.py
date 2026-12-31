@@ -17,30 +17,104 @@ def prepare(project, root):
     yield
 
 
-def invoke_tool(chat, name, args, *, session=None):
-    """经实际工具注册表、工作线程和能力池回到 Qt 线程。"""
+def install_backend_probe():
+    """只在临时验收副本装配，正式应用不对外提供绕过审批的工具执行入口。"""
     from concurrent.futures import ThreadPoolExecutor
 
-    from plugins.tool_runtime.execution.workspace import executor_for
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from drifox_zero.process_pool import ProcessPool as Server
+    from plugins.backend_host.dependencies import dispatch
 
-    executor = executor_for(chat.backend.tool_executor.scope_id)
-    entry = ToolRegistry.get_instance().get(name)
-    assert executor is not None and entry is not None, name
-    owner = "plugin:desktop-studio" if name == "qt_design" else "plugin:system-diagnostics"
-    assert entry.source == owner and entry.danger == "dangerous"
+    original = Server.receive
+
+    def receive(self, op, **data):
+        if op == "verify_context_components":
+            from plugins.extension_host.managers.plugin_manager import PluginManager
+
+            snapshot = PluginManager.get_instance().runtime_snapshot("system-context")
+            assert snapshot is not None, "上下文插件没有运行快照"
+            return snapshot["components"]
+        if op == "verify_history_state":
+            from pathlib import Path
+
+            from drifox_zero.loaders.live_source import _retry, _sources
+            from plugins.extension_host.managers.plugin_manager import PluginManager
+
+            name = "storage_backend"
+            path = Path.cwd() / "plugins" / name
+            status = PluginManager.get_instance().runtime_snapshot(name) or {}
+            return {
+                "tracked": path / "utils/history_manager.py" in _sources,
+                "retry": path in _retry,
+                "manifest_issue": bool(status.get("issues", {}).get("manifest")),
+                "batch": id(self.registry._service_batches.get((name, "runtime"))),
+                "grants": sorted(self.registry.resolve_declared(name, runtime=True) or ()),
+            }
+        if op == "verify_subagent":
+            from pathlib import Path
+
+            current = self.registry._service_scopes["system-subagent"]
+            if not hasattr(self, "initial_scope"):
+                self.initial_scope = current
+            source = Path.cwd() / "plugins/system-subagent/services/__init__.py"
+            return {"generation": id(current), "closed": self.initial_scope.closed,
+                    "revision": current._service_sources[source].hex()}
+        if op == "verify_bridge":
+            import sys
+            from drifox_zero.loaders.live_source import reload_status
+
+            live = sys.modules["plugins.runtime_bridge.connection"]
+            if not hasattr(live, "VERSION_PROOF"):
+                live.VERSION_PROOF = set()
+            return dict(version=reload_status("runtime_bridge").get("generation", 0), proof=list(live.VERSION_PROOF))
+        if op == "verify_studio_grants":
+            from plugins.tool_backend.execution.workspace import executor_for
+
+            executor = executor_for(data["scope"])
+            assert executor is not None
+            pool = self.registry.build_pool(surface="tool", host=executor, plugin="system-diagnostics")
+            try:
+                pool["service.qt_frontend:studio_edit"]
+            except PermissionError:
+                return True
+            return False
+        if op != "verify_tool":
+            return original(self, op, **data)
+        from plugins.tool_backend.execution.workspace import executor_for
+        from plugins.tool_backend.toolkit.registry import ToolRegistry
+
+        name = data["name"]
+        executor = executor_for(data["scope"])
+        entry = ToolRegistry.get_instance().get(name)
+        assert executor is not None and entry is not None, name
+        owner = "plugin:desktop-studio" if name == "qt_design" else "plugin:system-diagnostics"
+        assert entry.source == owner and entry.danger == "dangerous"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(executor.bind(name, context={"session_id": data["session"], "is_subagent_call": data.get("subagent", False)}), data["params"])
+            future.add_done_callback(lambda _: dispatch.post(lambda: None))
+            dispatch.wait_for(future.done)
+            return future.result().to_dict()
+
+    Server.receive = receive
+
+
+def invoke_tool(chat, name, args, *, session=None, subagent=False):
+    """经实际后端执行器、工具能力池和反向连接回到 Qt 线程。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from drifox_zero.sdk import ToolResult
+
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    desktop = CapabilityRegistry.get_instance().process_pool
     sid = chat.backend.selected_session_id if session is None else session
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(
-            executor.execute,
-            name,
-            args,
-            hook_context={"session_id": sid},
-            trigger_hooks=False,
+            desktop.channel.call, "verify_tool", scope=chat.backend.tool_resources.scope_id, name=name, params=args,
+            session=sid, subagent=subagent,
         )
         while not future.done():
             yield 20
-        return future.result()
+        result = future.result()
+        assert isinstance(result, dict), "后端没有返回工具结果"
+        return ToolResult(**result)
 
 
 def drive(app, root):
@@ -325,7 +399,7 @@ class BottomToolbarModule(""",
         assert chat.input_area is box and chat.backend is backend and chat.backend.selected_session_id == session
         assert chat.context_usage_ring is not old_ring
         assert tm._content_area.currentWidget() is chat and not tm.grab().isNull()
-        assert tm._activity_strip._panel is tm._tab_panel
+        assert tm._activity_strip is not None and tm._activity_strip._panel is tm._tab_panel
         assert tm._content_area.indexOf(workspace) > 0 and not sip.isdeleted(workspace)
         assert workbench is tm.workbench_panel and tm._workbench_frame.isAncestorOf(workbench)
         assert counts == (tm.receivers(tm.activeTabChanged), tm.receivers(tm.teamMembershipChanged))

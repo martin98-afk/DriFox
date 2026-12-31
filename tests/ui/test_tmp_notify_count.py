@@ -109,7 +109,14 @@ def test_focus_uses_visible_tab_host(ui_app, qtbot, monkeypatch):
     chat = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
     assert chat.window() is ui_app["tm"] and chat.window().isVisible()
-    assert not chat.homepage.window().isVisible()
+    assert chat.homepage is ui_app["tm"]
+    # 临时挂一个不可见来源，焦点判断仍要使用 Qt 实际顶层窗口。
+    from PyQt5.QtWidgets import QWidget
+
+    hidden = QWidget()
+    qtbot.addWidget(hidden)
+    monkeypatch.setattr(chat, "homepage", hidden)
+    assert not hidden.isVisible()
     monkeypatch.setattr(chat, "_is_window_in_foreground_native", lambda window: window is ui_app["tm"])
     monkeypatch.setattr(chat.cfg.llm_notify_skip_focused, "value", True)
     assert not chat._should_show_inactive_notification()
@@ -135,7 +142,7 @@ def notification_sessions(ui_app, qtbot, monkeypatch):
     sb = backend.create_detached_session()
     try:
         with monkeypatch.context() as patch:
-            from plugins.conversation_engine.services.clients import by_scope
+            from plugins.session_backend.services.clients import by_scope
 
             patch.setattr(by_scope(mw._window_id).backend, "_session_engine_factory", factory)
             yield mw, sa, sb, engines
@@ -148,8 +155,8 @@ def notification_sessions(ui_app, qtbot, monkeypatch):
 
 
 def test_notification_counts(notification_sessions, qtbot, monkeypatch):
-    from plugins.conversation_engine.core.conversation import events as ev
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_events import events as ev
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     mw, sa, sb, engines = notification_sessions
     backend = mw.backend

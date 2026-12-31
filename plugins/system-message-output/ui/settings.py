@@ -76,6 +76,10 @@ class OutputSettingsCard(QWidget):
             self._signature = modes
         self._choices.get(self._current(), self._choices['original']).setChecked(True)
 
+    def reveal_setting(self, key):
+        self._refresh()
+        return self if key == 'mode_id' else self._choices.get(key)
+
     def _select(self, mode_id):
         if not self._choose(mode_id):
             self._choices.get(self._current(), self._choices['original']).setChecked(True)

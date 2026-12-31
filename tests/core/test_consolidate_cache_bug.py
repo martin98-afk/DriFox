@@ -17,7 +17,7 @@
 - 不同列表对象（id 不同）不串缓存
 """
 
-from plugins.conversation_engine.core.conversation.message_content import consolidate_messages
+from plugins.session_backend.core.conversation.message_content import consolidate_messages
 
 
 def _fresh_messages():
@@ -98,7 +98,7 @@ class TestConsolidateCacheInvalidation:
 
 
 def test_session_append_keeps_worker_snapshot_independent():
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     hooks = [{"role": "user", "_hook_event": "SessionStart", "content": f"hook {i}"} for i in range(3)]
     session = ChatSession()
@@ -112,8 +112,8 @@ def test_session_append_keeps_worker_snapshot_independent():
 
 
 def test_replayed_input_is_repaired_on_load_and_lazy_reload():
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-    from plugins.conversation_engine.core.conversation.message_content import find_turn_index
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.message_content import find_turn_index
 
     start = {"role": "user", "_hook_event": "SessionStart", "content": "会话上下文"}
     hook = {"role": "user", "_hook_event": "PreUserMessage", "content": "本轮上下文"}
@@ -133,8 +133,8 @@ def test_replayed_input_is_repaired_on_load_and_lazy_reload():
 
 
 def test_conflicting_turn_records_are_preserved():
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-    from plugins.conversation_engine.core.conversation.message_content import find_turn_index
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.message_content import find_turn_index
 
     question = {"role": "user", "content": "继续", "_turn_id": "conflict"}
     reply = {"role": "assistant", "content": "回答"}

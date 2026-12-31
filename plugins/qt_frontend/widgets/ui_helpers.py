@@ -19,19 +19,24 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, List, Optional, Tuple
+from functools import partial as _partial
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 from loguru import logger
 from PyQt5.QtCore import QEvent, QRect, Qt, QTimer, QVariantAnimation, pyqtSignal
-from PyQt5.QtGui import QFontMetrics, QPainter, QPixmap
+from PyQt5.QtGui import QFontMetrics, QPainter
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QWidget
 
+from ..dependencies import file_changes, history_edits
 from ..utils.color_parse import parse_color as _parse_color_shared
 from ..utils.design_tokens import Animations, Colors, font_size_css
 from ..utils.motion import retarget
 from ..utils.appearance import get_icon
 from . import MessageCard
 from .elided_label import _ElidedLabel
+
+if TYPE_CHECKING:
+    from .question_edge_navigator import QuestionBatchIndex
 
 __all__ = [
     # 代码保存辅助
@@ -48,21 +53,14 @@ __all__ = [
     "MODEL_BTN_STYLE",  # noqa: F822
     "MODEL_BTN_TEXT_STYLE",  # noqa: F822
     # UI 辅助函数
-    "setup_background_label",
     "is_widget_alive",
     "sanitize_user_message_for_display",
     "get_default_timestamp",
-    "filter_alive_cards",
     "cleanup_stale_card_cache",
     # 卡片管理辅助
     "normalize_lines",
-    "truncate_text",
     "collect_tool_call_ids",
     "format_file_list",
-    # 动作颜色辅助
-    "ACTION_COLORS",
-    "DEFAULT_ACTION_COLOR",
-    "get_action_color",
     # Diff 辅助
     "read_backup_files",
     "generate_diff_html",
@@ -70,13 +68,9 @@ __all__ = [
     # Node Preview 辅助
     "build_node_preview_data",
     # 卡片删除辅助
-    "find_widgets_to_remove_for_round",
-    "find_widgets_to_remove_from_round",
     "deduplicate_operations",
     "find_last_assistant_card",
     "count_user_cards_in_layout",
-    "collect_message_cards_from_layout",
-    "collect_user_card_widgets",
     "create_session_from_record",
     "collect_operations_for_round",
     "get_round_message_indices",
@@ -341,34 +335,6 @@ _USER_MESSAGE_PATTERN = re.compile(
 # ==================== UI 辅助函数 ====================
 
 
-def setup_background_label(viewport: QLabel, parent: Optional[object] = None) -> QLabel:
-    """
-    创建背景图片标签
-
-    Args:
-        viewport: 父控件的 viewport
-        parent: 父对象
-
-    Returns:
-        配置好的背景标签
-    """
-    from PyQt5.QtWidgets import QGraphicsOpacityEffect
-
-    bg_label = QLabel(viewport)
-    bg_label.setPixmap(QPixmap(":/icons/fox_bg.png"))
-    bg_label.setScaledContents(True)
-
-    opacity_effect = QGraphicsOpacityEffect(bg_label)
-    opacity_effect.setOpacity(0.1)
-    bg_label.setGraphicsEffect(opacity_effect)
-    bg_label.lower()
-    bg_label.setAttribute(Qt.WA_TransparentForMouseEvents)
-    bg_label.resize(viewport.size())
-    bg_label.show()
-
-    return bg_label
-
-
 def is_widget_alive(widget: Optional[object]) -> bool:
     """检查 widget 是否仍然存活"""
     if widget is None:
@@ -395,18 +361,6 @@ def sanitize_user_message_for_display(content: str) -> str:
 def get_default_timestamp() -> str:
     """获取默认时间戳"""
     return datetime.now().strftime("%Y-%m-%d %H:%M")
-
-
-def filter_alive_cards(cards: List[Any]) -> Tuple[List[Any], bool]:
-    """
-    过滤存活的卡片
-
-    Returns:
-        (存活的卡片列表, 是否有卡片被移除)
-    """
-    alive = [c for c in cards if is_widget_alive(c)]
-    removed = len(alive) != len(cards)
-    return alive, removed
 
 
 # ==================== 卡片管理辅助 ====================
@@ -469,36 +423,7 @@ def cleanup_stale_card_cache(session_card_cache: dict, all_session_ids: set, max
 # ==================== Diff 辅助 ====================
 
 
-def normalize_lines(content: str) -> list:
-    """
-    规范化文本行，确保每行都有换行符
-
-    Args:
-        content: 原始文本内容
-
-    Returns:
-        行列表
-    """
-    lines = content.splitlines(keepends=True)
-    if lines and not lines[-1].endswith("\n"):
-        lines[-1] += "\n"
-    return lines
-
-
-def truncate_text(text: str, max_length: int = 300) -> str:
-    """
-    截断过长的文本
-
-    Args:
-        text: 原始文本
-        max_length: 最大长度
-
-    Returns:
-        截断后的文本
-    """
-    if len(text) <= max_length:
-        return text
-    return text[:max_length] + "..."
+normalize_lines = _partial(file_changes, "lines")
 
 
 _BULK_JSON_ITEMS = 256
@@ -578,6 +503,18 @@ class PreparedHistory:
     message_count: int
     batches: list
     previews: list
+    batch_index: "QuestionBatchIndex"
+
+    def rebind(self, session):
+        # 进程边界两侧对象身份不同。只有正文和分组所用的压缩缓存都一致才可复用。
+        if (
+            self.matches(self.session)
+            and self.session.session_id == session.session_id
+            and self.session.messages == session.messages
+            and self.session.compaction_cache == session.compaction_cache
+        ):
+            self.session = session
+            self.version = session._messages_version
 
     def matches(self, session):
         return (
@@ -588,15 +525,30 @@ class PreparedHistory:
 
 
 def is_short_cached_history(record):
-    """仅短会话在主线程直接恢复。冷记录即使只有一轮也可能需要解压长回复。"""
+    """冷记录、长会话和需要计算大段书签摘要的旧记录交给后台准备。"""
     messages = record.get("messages") if record else None
-    return bool(messages) and len(messages) < 200
+    if not messages or len(messages) >= 200:
+        return False
+    # 无轮次 ID 的提问用全文生成书签键。只读字符串长度，避免在点击回调里编码或拼接正文。
+    remaining = 256 * 1024
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        turn_id = message.get("_turn_id")
+        if isinstance(turn_id, str) and turn_id:
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            remaining -= len(content)
+            if remaining < 0:
+                return False
+    return True
 
 
 def prepare_history_display(session, *, consolidated=False, scan_tool_args=True):
     """从同一规范快照构建历史回复批次和提问预览。"""
     from ..dependencies import engine_messages
-    from .question_edge_navigator import question_previews
+    from .question_edge_navigator import QuestionBatchIndex, question_previews
 
     # 刚从记录恢复的会话由 ChatSession.from_dict 完成规范化，此时尚未发布给窗口。
     messages = session.messages if consolidated else engine_messages.consolidate_messages(session.messages, owner=session)
@@ -610,9 +562,10 @@ def prepare_history_display(session, *, consolidated=False, scan_tool_args=True)
     # 同步切换不遍历所有工具参数。未预检的批次仍在真正建卡时独立深拷贝。
     if scan_tool_args and isinstance(batches, RestoredHistoryBatches):
         batches.prepare_tool_copies(i for i, batch in enumerate(batches) if batch[0]["role"] != "user")
-    return PreparedHistory(
-        session, session._messages_version, len(session.messages), batches, question_previews(messages)
-    )
+    legacy_keys: dict[int, str | None] = {}
+    previews = question_previews(messages, legacy_keys=legacy_keys)
+    index = QuestionBatchIndex(batches, legacy_keys=legacy_keys)
+    return PreparedHistory(session, session._messages_version, len(session.messages), batches, previews, index)
 
 
 def collect_tool_call_ids(messages: list, start_idx: int, end_idx: int) -> list:
@@ -628,22 +581,30 @@ def collect_tool_call_ids(messages: list, start_idx: int, end_idx: int) -> list:
         tool_call_id 列表
     """
     call_ids = []
-    for i in range(start_idx, end_idx):
-        if i >= len(messages):
-            break
+    seen = set()
+
+    def add(tid):
+        if not tid:
+            return
+        # 同一调用通常同时出现在请求和结果里。保留首次出现顺序，兼容旧记录中的非字符串 ID。
+        try:
+            if tid in seen:
+                return
+            seen.add(tid)
+        except TypeError:
+            if tid in call_ids:
+                return
+        call_ids.append(tid)
+
+    for i in range(start_idx, min(end_idx, len(messages))):
         msg = messages[i]
         role = msg.get("role")
         if role == "assistant":
-            tool_calls = msg.get("tool_calls", [])
-            for tc in tool_calls:
+            for tc in msg.get("tool_calls", ()):
                 if isinstance(tc, dict):
-                    tid = tc.get("id")
-                    if tid and tid not in call_ids:
-                        call_ids.append(tid)
+                    add(tc.get("id"))
         elif role == "tool":
-            tid = msg.get("tool_call_id")
-            if tid and tid not in call_ids:
-                call_ids.append(tid)
+            add(msg.get("tool_call_id"))
     return call_ids
 
 
@@ -665,23 +626,6 @@ def format_file_list(files: list, max_count: int = 5) -> str:
     if len(files) > max_count:
         result += f"\n  ... 还有 {len(files) - max_count} 个文件"
     return result
-
-
-# ==================== 动作颜色辅助 ====================
-
-ACTION_COLORS = {
-    "jump": "#FFA500",
-    "create": "#9370DB",
-    "generate": "#32CD32",
-    "ask": "#FF6347",
-    "view": "#4169E1",
-}
-DEFAULT_ACTION_COLOR = "#888888"
-
-
-def get_action_color(action: str) -> str:
-    """获取动作对应的颜色"""
-    return ACTION_COLORS.get(action.lower(), DEFAULT_ACTION_COLOR)
 
 
 # ==================== Diff 辅助 ====================
@@ -740,7 +684,12 @@ def generate_diff_html(
 
 
 def generate_multi_file_diff_html(
-    operations: list, *, working_tree: bool = False, fallback_to_disk: bool = False, light: bool | None = None
+    operations: list,
+    *,
+    working_tree: bool = False,
+    fallback_to_disk: bool = False,
+    light: bool | None = None,
+    patches: tuple[str, ...] = (),
 ) -> str:
     """
     为多个文件生成合并的 diff HTML 报告；working_tree 使用当前磁盘内容作为新版
@@ -806,6 +755,8 @@ def generate_multi_file_diff_html(
         diff_parts.extend(diff)
 
     combined_diff = "".join(diff_parts)
+    if patches:
+        combined_diff = "\n".join((combined_diff, *patches))
     html = DiffHtmlGenerator.generate_html_report(combined_diff, "", light=light)
     return SnapshotReport(html, pairs) if pairs else html
 
@@ -832,6 +783,8 @@ def build_node_preview_data(messages: list, content_getter: Optional[Callable] =
 
     node_data = []
     current_user_msg = None
+    # 与提问刻度一样，每次刷新只解析一次服务，下一次刷新仍跟随插件换代。
+    is_hook = engine_messages.is_hook_message
 
     for msg in messages:
         if msg.get("role") == "user":
@@ -839,7 +792,7 @@ def build_node_preview_data(messages: list, content_getter: Optional[Callable] =
             # hook 注入的团队邮件，不在时间线显示为节点。与
             # group_messages_for_display 的 _is_hook_message 过滤保持一致，
             # 避免节点数与批次映射错位；非流式普通任务邮件仍生成节点。
-            if engine_messages.is_hook_message(msg):
+            if is_hook(msg):
                 continue
             content = content_getter(msg.get("content", ""))[:max_len]
             current_user_msg = content
@@ -859,127 +812,7 @@ def build_node_preview_data(messages: list, content_getter: Optional[Callable] =
 # ==================== 卡片删除辅助 ====================
 
 
-def find_widgets_to_remove_for_round(
-    chat_layout,
-    round_index: int,
-    user_card_count: int,
-) -> list:
-    """
-    找出指定 round 需要删除的消息卡片
-
-    Args:
-        chat_layout: 聊天布局
-        round_index: 目标 round 索引
-        user_card_count: 用户消息卡片总数
-
-    Returns:
-        需要删除的卡片列表
-    """
-    if round_index >= user_card_count:
-        return []
-
-    widgets_to_remove = []
-    user_card_idx = 0
-    removing = False
-
-    for i in range(chat_layout.count()):
-        item = chat_layout.itemAt(i)
-        if not item or not item.widget():
-            continue
-        widget = item.widget()
-
-        if not hasattr(widget, "role"):
-            continue
-        if getattr(widget, "_is_welcome", False):
-            continue
-        if widget.role not in ("user", "assistant"):
-            continue
-
-        if widget.role == "user":
-            if user_card_idx == round_index:
-                widgets_to_remove.append(widget)
-                removing = True
-            else:
-                removing = False
-            user_card_idx += 1
-        elif widget.role == "assistant" and removing:
-            widgets_to_remove.append(widget)
-
-    return widgets_to_remove
-
-
-def find_widgets_to_remove_from_round(
-    chat_layout,
-    round_index: int,
-    cards_to_remove_hint: int = 0,
-) -> list:
-    """
-    找出从指定 round 到末尾的所有消息卡片（用于撤销操作）
-
-    Args:
-        chat_layout: 聊天布局
-        round_index: 起始 round 索引
-        cards_to_remove_hint: 预期删除的卡片数量（来自 session 数据）
-
-    Returns:
-        需要删除的卡片列表
-    """
-    from loguru import logger
-
-    widgets_to_remove = []
-    user_card_idx = 0
-    removing = False
-
-    for i in range(chat_layout.count()):
-        item = chat_layout.itemAt(i)
-        if not item or not item.widget():
-            continue
-        widget = item.widget()
-
-        if not hasattr(widget, "role"):
-            continue
-        if getattr(widget, "_is_welcome", False):
-            continue
-        if widget.role not in ("user", "assistant"):
-            continue
-
-        if widget.role == "user":
-            if user_card_idx >= round_index:
-                widgets_to_remove.append(widget)
-                removing = True
-            user_card_idx += 1
-        elif widget.role == "assistant" and removing:
-            widgets_to_remove.append(widget)
-
-    # 关键修复：检查删除数量是否与预期相符
-    if cards_to_remove_hint > 0 and len(widgets_to_remove) < cards_to_remove_hint:
-        logger.warning(
-            f"[UNDO] Partial card removal: found {len(widgets_to_remove)} cards, "
-            f"expected {cards_to_remove_hint}. round_index={round_index}. "
-            f"This may indicate some cards are not in current layout (lazy loaded)."
-        )
-
-    return widgets_to_remove
-
-
-def deduplicate_operations(operations: list) -> list:
-    """
-    对文件操作列表去重
-
-    Args:
-        operations: 文件操作列表
-
-    Returns:
-        去重后的列表
-    """
-    seen = set()
-    unique_ops = []
-    for op in operations:
-        key = (op.get("id"), op.get("file_path"), op.get("call_id"))
-        if key not in seen:
-            seen.add(key)
-            unique_ops.append(op)
-    return unique_ops
+deduplicate_operations = _partial(file_changes, "unique")
 
 
 def find_last_assistant_card(chat_layout) -> Any:
@@ -1029,61 +862,6 @@ def count_user_cards_in_layout(chat_layout) -> int:
         if isinstance(widget, MessageCard) and widget.role == "user" and not getattr(widget, "_is_welcome", False):
             count += 1
     return count
-
-
-def collect_message_cards_from_layout(
-    chat_layout,
-    filter_func=None,
-) -> list:
-    """
-    从布局中收集消息卡片
-
-    Args:
-        chat_layout: 聊天布局
-        filter_func: 可选的过滤函数，接受 (widget) 返回 True/False
-
-    Returns:
-        卡片列表
-    """
-    # 延迟导入避免循环依赖
-
-    cards = []
-    for i in range(chat_layout.count()):
-        item = chat_layout.itemAt(i)
-        if not item or not item.widget():
-            continue
-        widget = item.widget()
-        if not isinstance(widget, MessageCard):
-            continue
-        if getattr(widget, "_is_welcome", False):
-            continue
-        if filter_func and not filter_func(widget):
-            continue
-        cards.append(widget)
-    return cards
-
-
-def collect_user_card_widgets(chat_layout) -> list:
-    """
-    收集布局中的用户消息卡片 widgets
-
-    Args:
-        chat_layout: 聊天布局
-
-    Returns:
-        用户卡片 widget 列表
-    """
-    # 延迟导入避免循环依赖
-
-    widgets = []
-    for i in range(chat_layout.count()):
-        item = chat_layout.itemAt(i)
-        if not item or not item.widget():
-            continue
-        widget = item.widget()
-        if isinstance(widget, MessageCard) and widget.role == "user":
-            widgets.append(widget)
-    return widgets
 
 
 def create_session_from_record(session_record: dict, messages: list, title: str = None) -> Any:
@@ -1137,25 +915,7 @@ def create_session_from_record(session_record: dict, messages: list, title: str 
     )
 
 
-def collect_operations_for_round(file_recorder, session_id: str, call_ids: list) -> list:
-    """
-    收集指定 round 的所有文件操作
-
-    Args:
-        file_recorder: 文件记录器
-        session_id: 会话 ID
-        call_ids: tool call ID 列表
-
-    Returns:
-        操作列表（已去重）
-    """
-    if callable(getattr(type(file_recorder), "get_operations_for_calls", None)):
-        return deduplicate_operations(file_recorder.get_operations_for_calls(session_id, call_ids))
-    operations = []
-    for call_id in call_ids:
-        ops = file_recorder.get_operations_for_preview(session_id, call_id)
-        operations.extend(ops)
-    return deduplicate_operations(operations)
+collect_operations_for_round = _partial(file_changes, "collect")
 
 
 def get_round_message_indices(session, round_index: int) -> tuple:
@@ -1226,154 +986,10 @@ def is_session_empty(session) -> bool:
     )
 
 
-def truncate_messages_at_round(session, round_index: int, round_ranges: list) -> bool:
-    """
-    截断会话消息到指定 round 之前
-
-    Args:
-        session: ChatSession 对象
-        round_index: round 索引
-        round_ranges: round 范围列表
-
-    Returns:
-        是否成功
-    """
-    if round_index < 0 or round_index >= len(round_ranges):
-        return False
-
-    cutoff_index = round_ranges[round_index][0]
-    session.set_messages(session.messages[:cutoff_index], preserve_compaction=False)
-    return True
-
-
-def get_session_compaction_info(session) -> dict:
-    """
-    获取会话的压缩信息
-
-    Args:
-        session: ChatSession 对象
-
-    Returns:
-        dict 包含 compaction_state 和 compaction_cache
-    """
-    return {
-        "compaction_state": getattr(session, "compaction_state", {}),
-        "compaction_cache": getattr(session, "compaction_cache", {}),
-    }
-
-
-def save_or_archive_session(
-    history_manager,
-    session,
-    current_session_id,
-    compaction_info=None,
-    project_fallback: str = None,
-) -> str:
-    """
-    保存或归档会话
-
-    Args:
-        history_manager: 历史管理器
-        session: ChatSession 对象
-        current_session_id: 当前会话 ID
-        compaction_info: 压缩信息字典
-        project_fallback: 项目归属兜底值（当该会话首次落库且无任何已知归属时使用）；
-            通常为 main_widget._current_project。**警告**：仅在已知会话从未保存过时
-            才会被采用——对已有 SQLite 记录的会话，永远沿用其原有 project，避免
-            "项目切换后老会话被错误划归新项目"或"被默认项目兜底覆盖"。
-
-    Returns:
-        新的会话 ID
-    """
-    if compaction_info is None:
-        compaction_info = get_session_compaction_info(session)
-
-    # 🛡️ 优先沿用会话已存在的 project 归属，避免被 "默认项目" 兜底覆盖
-    # 优先级（从高到低）：
-    #   1. session.originating_project：会话级首发项目快照（用户在哪个项目下首发的对话）
-    #   2. 内存缓存 / SQLite 中该 session_id 的已有 project
-    #   3. project_fallback（通常是当前 main_widget._current_project）
-    resolved_project = None
-    if session is not None:
-        op = getattr(session, "originating_project", "") or ""
-        if op:
-            resolved_project = op
-    target_session_id = current_session_id or (session.session_id if session else None)
-    if resolved_project is None and target_session_id and history_manager:
-        try:
-            existing = history_manager.get_session_by_session_id(target_session_id)
-            if existing:
-                existing_project = existing.get("project")
-                # 仅当字段确实非空才采用（避免空字符串污染）
-                if existing_project:
-                    resolved_project = existing_project
-        except Exception:
-            # 查询失败不影响主流程，走 fallback
-            pass
-    if resolved_project is None:
-        resolved_project = project_fallback
-
-    # 🛡️ 会话 ID 以 session 本体为权威：current_session_id 只是调用方缓存，
-    # 后台 finalize / 多标签页并发下可能滞后。旧实现优先用它定位记录，
-    # 一旦两者不一致，A 会话的消息会被写进 B 会话（标题保留、内容串台）。
-    source_session_id = getattr(session, "session_id", None) if session is not None else None
-    if current_session_id and source_session_id and current_session_id != source_session_id:
-        logger.warning(
-            f"[SessionSave] session_id 不一致，以会话本体为准: cached={current_session_id[:8]} "
-            f"session={source_session_id[:8]}"
-        )
-    target_session_id = source_session_id or current_session_id
-
-    save_kwargs = dict(compaction_info)
-    if resolved_project is not None:
-        save_kwargs["project"] = resolved_project
-    # API 权威上下文占用值随保存透传（否则一次保存即清零，加载后退回本地估算）
-    if session is not None and hasattr(session, "api_usage_dict"):
-        save_kwargs.update(session.api_usage_dict())
-    # 会话级元数据（模型选择等）随会话落库；_ 前缀临时态不持久化
-    raw_meta = getattr(session, "metadata", None) if session is not None else None
-    if isinstance(raw_meta, dict):
-        save_kwargs["metadata"] = {
-            k: v for k, v in raw_meta.items() if isinstance(k, str) and not k.startswith("_")
-        }
-
-    if target_session_id:
-        if history_manager.update_session_by_id(target_session_id, session.messages, **save_kwargs):
-            return target_session_id
-        history_manager.save_session(session.messages, session_id=target_session_id, **save_kwargs)
-        return target_session_id
-    # 无任何可用 id（理论不可达）：交给 history_manager 生成新 id
-    history_manager.save_session(session.messages, session_id=None, **save_kwargs)
-    return getattr(session, "session_id", "") or ""
-
-
-def truncate_and_remove_round(session, round_index, round_ranges, remove_cards_func=None) -> tuple:
-    """
-    截断并删除指定 round 的消息
-
-    Args:
-        session: ChatSession 对象
-        round_index: round 索引
-        round_ranges: round 范围列表（基于规范消息的索引）
-        remove_cards_func: 删除卡片的函数
-
-    Returns:
-        (success, old_count, new_count)
-    """
-    if round_index < 0 or round_index >= len(round_ranges):
-        return False, 0, 0
-
-    from ..dependencies import engine_messages
-
-    start_idx, end_idx = round_ranges[round_index]
-    canonical = engine_messages.consolidate_messages(session.messages)
-    old_count = len(canonical)
-    new_messages = canonical[:start_idx] + canonical[end_idx:]
-    new_count = len(new_messages)
-
-    session.set_messages(new_messages, preserve_compaction=False)
-
-    return True, old_count, new_count
+truncate_messages_at_round = _partial(history_edits, "truncate")
+get_session_compaction_info = _partial(history_edits, "compaction")
+save_or_archive_session = _partial(history_edits, "save")
+truncate_and_remove_round = _partial(history_edits, "remove")
 
 
 def show_diff_viewer(parent, html, title: str = "差异审阅", *, project_root=None) -> Any:
@@ -1733,8 +1349,11 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
                 assistant_card.append_text(content, immediate_render=immediate_render, output_phase=phase)
             elif content:
                 assistant_card.append_text(content, immediate_render=immediate_render)
+        elif msg.get("role") == "tool_running":
+            # 仅 worker 的展示快照包含这种行，按调用顺序与已返回的并行结果交错回放。
+            assistant_card.update_tool_streaming(msg["tool_call_id"], msg["name"], msg["arguments"])
         elif msg.get("role") == "tool":
-            if msg.get("content", ""):
+            if msg.get("content", "") or msg.get("tool_call_id"):
                 assistant_card.append_tool_result(
                     tool_name=msg.get("name", ""),
                     arguments=msg.get("arguments", {}),
@@ -1746,27 +1365,6 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
                 )
     _hydrate_inline_panels(assistant_card, batch)
     assistant_card.finish_streaming(history=True, immediate=immediate_render)
-
-
-_scroll_last_time = [0.0]  # 使用 list 实现可变闭包
-
-
-def scroll_to_bottom_if_streaming(scroll_area, is_streaming: bool, suppress: bool = False) -> None:
-    """
-    如果正在流式输出则滚动到底部（带时间防抖，最高 20fps）
-
-    Args:
-        scroll_area: 滚动区域
-        is_streaming: 是否正在流式输出
-        suppress: True 时跳过滚底——用户已主动滚离底部（阅读历史），
-            流式增量不得把视口拽回（位置保持）
-    """
-    if is_streaming and not suppress:
-        now = time.time()
-        if now - _scroll_last_time[0] < 0.05:
-            return
-        _scroll_last_time[0] = now
-        scroll_area.verticalScrollBar().setValue(scroll_area.verticalScrollBar().maximum())
 
 
 def log_deletion_stats(round_index: int, ui_deleted: bool, old_count: int, new_count: int) -> None:
@@ -1969,30 +1567,6 @@ def find_user_round_index(
     return -1
 
 
-def clear_and_show_welcome(
-    session, session_card_cache, clear_chat_func, clear_preview_func, get_welcome_func, add_widget_func
-) -> None:
-    """
-    清空聊天并显示欢迎卡片
-
-    Args:
-        session: 当前会话
-        session_card_cache: 会话卡片缓存
-        clear_chat_func: 清空聊天区域的函数
-        clear_preview_func: 清空预览的函数
-        get_welcome_func: 获取欢迎卡片的函数
-        add_widget_func: 添加 widget 的函数
-    """
-    if session:
-        session_card_cache.pop(session.session_id, None)
-    clear_chat_func()
-    clear_preview_func()
-    if session:
-        session.clear()
-    welcome_card = get_welcome_func()
-    add_widget_func(welcome_card)
-
-
 def init_new_session_after_archive(
     self_widget, new_state, backend=None, clear_chat_func=None, show_welcome_func=None
 ) -> None:
@@ -2025,7 +1599,7 @@ def init_new_session_after_archive(
     self_widget.title_edit.setText("新对话")
 
 
-def init_after_loading_session(self_widget, session, session_id, title=None, backend=None) -> None:
+def init_after_loading_session(self_widget, session, session_id, title=None, backend=None, *, bound=False) -> None:
     """
     加载会话后初始化
 
@@ -2036,10 +1610,11 @@ def init_after_loading_session(self_widget, session, session_id, title=None, bac
         title: 会话标题
         backend: ChatBackend 实例
     """
-    if backend:
-        backend.set_current_session(session)
-    else:
-        self_widget.session_manager.set_current_session(session)
+    if not bound:
+        if backend:
+            backend.set_current_session(session)
+        else:
+            self_widget.session_manager.set_current_session(session)
     self_widget._history_preview_messages = None
     self_widget._current_session_id = session_id
     self_widget.title_edit.setText(title or "历史对话")
@@ -2241,7 +1816,7 @@ def create_assistant_card_widget(
     round_index: int,
     model_name: str = None,
     provider_name: str = None,
-    config_id: str = None,
+    config_id: Optional[str] = None,
     on_action=None,
     on_context_action=None,
     on_open_file=None,
@@ -2292,6 +1867,11 @@ def create_assistant_card_widget(
         scene = getattr(parent, "__dict__", {}).get("_session_scene")
         if scene is not None and source_message is None:
             scene.render_stream(card)
+        elif source_message is None and animate_entry:
+            # 先展示占位，下一帧初始化正文视图。已到达的内容由 MessageCard 缓存。
+            from PyQt5.QtCore import QTimer
+
+            QTimer.singleShot(8, card.ensure_rendered)
         else:
             card.ensure_rendered()
 

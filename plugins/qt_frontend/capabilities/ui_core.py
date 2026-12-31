@@ -8,6 +8,7 @@ from typing import Any
 from loguru import logger
 
 from ..dependencies import info_bar_guard
+from ..session_client import session_ids
 
 
 def _resolve_tab_window():
@@ -142,14 +143,18 @@ def _live_session(window_id, session_id):
         win = next((w for w in alive_window_instances() if w._window_id == window_id), None)
     if win is None or getattr(win, "_is_destroyed", False):
         return None
+    # 独立线程不会进入 SessionManager 的前台槽位。
+    owns = getattr(getattr(win, "backend", None), "owns_session", None)
+    if callable(owns) and owns(session_id):
+        return win
     # [统一会话] 单窗口多活跃会话：目标会话可以是窗口内任意会话（含后台运行会话），
     # 不再只认窗口当前会话；会话存在（SessionManager 持有）即解析成功。
     try:
-        sessions = win.session_manager.get_all_sessions() or []
+        sessions = session_ids(win.session_manager)
     except Exception:
         sessions = []
-    for s in sessions:
-        if str(getattr(s, "session_id", "") or "") == str(session_id):
+    for sid in sessions:
+        if str(sid or "") == str(session_id):
             return win
     current = win.session_manager.get_current_session()
     return win if current and str(getattr(current, "session_id", "") or "") == str(session_id) else None
@@ -189,6 +194,8 @@ def _permission_control(host: Any):
         if (
             not win
             or not call_id
+            # 人工审批卡属于当前显示的会话。不同会话可以有相同的调用编号。
+            or getattr(win.session_manager.get_current_session(), "session_id", None) != session_id
             or win._pending_permission_id != call_id
             or win.__dict__.get("_manual_permission_id") != call_id
         ):
@@ -440,8 +447,8 @@ def _question_control(host: Any, ctx: Any):
         except Exception:  # noqa: BLE001
             pass
         try:
-            for s in win.session_manager.get_all_sessions() or []:
-                if str(getattr(s, "session_id", "") or "") == sid:
+            for session_id in session_ids(win.session_manager):
+                if str(session_id or "") == sid:
                     return True
         except Exception:  # noqa: BLE001
             pass
@@ -539,10 +546,10 @@ def _question_control(host: Any, ctx: Any):
             return False
         payload = str(text or "")
         card_id = str(getattr(target, "_question_tool_call_id", "") or "")
-        if call_id and card_id and card_id == call_id:
+        sid = str(session_id or "")
+        if call_id and card_id == call_id and (not sid or _window_session_id(target) == sid):
             return bool(target.question_control_answer(payload))
         # 后台会话（或当前会话未弹卡）：按服务挂起载荷校验身份后按会话提交
-        sid = str(session_id or "")
         if sid:
             pending = _pending_question(target, sid)
             if pending and call_id and str(pending.get("call_id") or "") == call_id:
@@ -701,14 +708,56 @@ def _input_read(host: Any):
             "attachments": list(getattr(host, "_attachments", None) or []),
         }
         if with_scope:
+            draft_key = getattr(host, "_input_draft_key", None)
             state.update(
                 available=area is not None,
                 window_id=getattr(host, "_window_id", ""),
                 session_id=getattr(host, "_current_session_id", ""),
+                draft_key=draft_key() if area is not None and callable(draft_key) else "",
             )
         return state
 
     return read
+
+
+def _input_attach(host: Any):
+    """将本地文件加入绑定窗口的草稿，不发送、不切换窗口。"""
+
+    def attach(paths: list[str], *, expected_session_id: str | None = None) -> list[str]:
+        from pathlib import Path
+
+        from PyQt5.QtCore import QThread
+
+        area = getattr(host, "input_area", None)
+        handler = getattr(host, "_on_files_dropped", None)
+        current = getattr(host, "_attachments", None)
+        if area is None or not callable(handler) or not isinstance(current, list):
+            raise RuntimeError("输入框不支持添加附件")
+        if QThread.currentThread() != area.thread():
+            raise RuntimeError("添加草稿附件必须在 UI 线程执行")
+        if expected_session_id is not None and (getattr(host, "_current_session_id", "") or "") != expected_session_id:
+            raise RuntimeError("会话已切换，未添加附件")
+        if area.isReadOnly() or getattr(area, "_history_index", -1) >= 0 or getattr(host, "_restoring_input_draft", False):
+            raise RuntimeError("当前输入框不可编辑，未添加附件")
+        if not isinstance(paths, (list, tuple)):
+            raise TypeError("附件必须是本地文件路径列表")
+        seen = set(current)
+        fresh = []
+        for path in paths:
+            if not isinstance(path, str) or not Path(path).is_absolute() or not Path(path).is_file():
+                raise ValueError(f"附件不是有效的本地文件: {path!r}")
+            if path not in seen:
+                fresh.append(path)
+                seen.add(path)
+        if fresh:
+            cursor = area.textCursor()
+            if cursor.hasSelection():
+                cursor.setPosition(cursor.selectionEnd())
+                area.setTextCursor(cursor)
+            handler(fresh)
+        return fresh
+
+    return attach
 
 
 def _input_suggest(host: Any, ctx: Any):
@@ -923,25 +972,30 @@ def _input_write(host: Any):
             if not hasattr(area, "files_dropped") or not area.receivers(area.files_dropped):
                 raise RuntimeError("输入框不支持引用附件")
             path = create_context(context_title, context_text)
-            area.files_dropped.emit([path])
             if text:
                 # 插入纯文本，保留原有的 @ 提及、命令胶囊和撤销栈。
                 cursor = area.textCursor()
                 cursor.movePosition(cursor.End)
                 sep = "\n" if cursor.positionInBlock() else ""
                 cursor.insertText(sep + text, QTextCharFormat())
+            # 保持 /命令 在原位置；引用紧跟本次追加的内容，而不是覆盖用户选区。
+            cursor = area.textCursor()
+            cursor.movePosition(cursor.End)
+            area.setTextCursor(cursor)
+            area.files_dropped.emit([path])
         elif append:
             current = area.toPlainText()
             sep = "\n" if current.strip() and not current.endswith("\n") else ""
             area.setPlainText(current + sep + text)
         else:
             area.setPlainText(text)
+        # 全屏插件切回聊天时会重选焦点。等页面显示后再聚焦，避免首个按钮接走下一次按键。
+        _back_to_chat()
         if focus:
             area.setFocus()
             cursor = area.textCursor()
             cursor.movePosition(cursor.End)
             area.setTextCursor(cursor)
-        _back_to_chat()
 
     return write
 
@@ -1034,59 +1088,11 @@ def _ui_dialog(host: Any):
 
 
 def _file_open(host: Any, ctx: Any):
-    """本地文件打开面：注册接管项 + 把路径交给接管链。
-    接口（value_style="value"，pool 值为 dict，直接下标记取）::
-
-        api = caps_for("file.open")
-        api["register_opener"]("preview", can_open, open_file, priority=10)
-        api["open"](path)                    # 接管链 → 无人接管降级系统程序
-        api["open"](path, fallback=False)    # 只走接管链，返回 False 表示无人接管
-
-    接管项存于 UIPluginRegistry（注册面单一真相：宿主调用点、卸载清理、
-    优先级链都在那边），本 provider 只做三件事：把 plugin_name 强制归因成
-    ``ctx.plugin``（插件不能替别人注册）、后台线程派回主线程、把「无人接管」
-    的降级显式化。授权判定（是否声明 file.open）由注册表侧门控。
-    """
-    plugin_name = str(ctx.plugin or "")
-
+    """打开文件或查询接管顺序。接管项统一由 ui.slots 的 file:opener 注册。"""
     def _reg():
         from ..ui_plugin_registry import UIPluginRegistry
 
         return UIPluginRegistry.get_instance()
-
-    def register_opener(
-        opener_id: str,
-        can_open: Any,
-        open_file: Any,
-        priority: int = 0,
-        accepts_meta: bool = False,
-    ) -> bool:
-        if not plugin_name or not str(opener_id or "").strip() or not callable(can_open) or not callable(open_file):
-            logger.warning(f"[Capability] file.open 注册参数不合法（plugin={plugin_name!r} opener={opener_id!r}）")
-            return False
-        try:
-            return bool(
-                _reg().register_file_opener(
-                    plugin_name=plugin_name,
-                    opener_id=str(opener_id),
-                    can_open=can_open,
-                    open_file=open_file,
-                    priority=int(priority),
-                    accepts_meta=bool(accepts_meta),
-                )
-            )
-        except Exception as e:
-            logger.warning(f"[Capability] file.open 注册接管项失败 {opener_id}（{plugin_name}）: {e}")
-            return False
-
-    def unregister_opener(opener_id: str) -> bool:
-        if not plugin_name or not opener_id:
-            return False
-        try:
-            return bool(_reg().unregister_file_opener(plugin_name, str(opener_id)))
-        except Exception as e:
-            logger.warning(f"[Capability] file.open 注销接管项失败 {opener_id}（{plugin_name}）: {e}")
-            return False
 
     def openers() -> list:
         """当前全部接管项（plugin / opener_id / priority），排查「为什么没接管」用。"""
@@ -1128,8 +1134,6 @@ def _file_open(host: Any, ctx: Any):
 
     return {
         "open": open_path,
-        "register_opener": register_opener,
-        "unregister_opener": unregister_opener,
         "openers": openers,
     }
 
@@ -1151,18 +1155,18 @@ def _ui_clipboard_write(host: Any):
 
 
 def _ui_url_open(host: Any):
-    """只允许外部浏览器打开有效网页地址，不执行本地文件和其他协议。"""
+    """只允许打开有效网页地址，不执行本地文件和其他协议。"""
 
     def open_url(url: str) -> bool:
         if not isinstance(url, str) or threading.current_thread() is not threading.main_thread():
             return False
         from PyQt5.QtCore import QUrl
-        from PyQt5.QtGui import QDesktopServices
+        from ..links import open_link
 
         target = QUrl(url, QUrl.StrictMode)
         if not target.isValid() or target.scheme() not in ("https", "http") or not target.host():
             return False
-        return QDesktopServices.openUrl(target)
+        return open_link(target)
 
     return open_url
 
@@ -1518,8 +1522,43 @@ def _plugin_entries(host: Any):
             snap = collect_sidebar_entries()
             return {"system": snap["system"], "custom": snap["custom"]}
 
+        def catalog() -> dict:
+            """界面插件及其界面位置清单（带界面入口或声明布局服务的插件）。
+
+            「位置」聚合全部 UI 扩展点、布局服务挂载（如聊天区浮层/桌面覆盖）
+            与显式 UI 命令。插件扩展用它补全没有标准入口的界面改造/UI 插件。
+            """
+            from ..dependencies import plugin_catalog
+            from ..plugin_places import collect_catalog
+
+            try:
+                pm = plugin_catalog
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[plugin.entries] 插件清单不可用：{exc}")
+                pm = None
+            return collect_catalog(pm)
+
+        def _run_ui_command(name: str) -> bool:
+            """执行插件显式登记的 UI 命令（如 /orion），用于无独立入口的界面改造插件。"""
+            if not name:
+                return False
+            try:
+                from ..ui_plugin_registry import UIPluginRegistry
+
+                spec = UIPluginRegistry.get_instance().get_ui_commands().get(name)
+                handler = spec[1] if isinstance(spec, tuple) and len(spec) > 1 else None
+                if not callable(handler):
+                    return False
+                handler("")
+                return True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[plugin.entries] 执行 UI 命令 {name} 失败：{exc}")
+                return False
+
         def activate(kind: str, key: str, context: Any = None) -> bool:
-            """按条目类型激活（sidebar 回调 / window 开关 / card 开关）"""
+            """按条目类型激活（sidebar 回调 / window 开关 / card 开关 / layout 界面动作）"""
+            if kind == "layout":
+                return _run_ui_command(str(key or ""))
             base = {
                 "window_id": getattr(host, "_window_id", None),
                 "main_widget": host,
@@ -1531,10 +1570,10 @@ def _plugin_entries(host: Any):
         def icon_path(plugin_name: str) -> str:
             """插件当前主题图标路径（与 TabPanel 侧栏同源解析）"""
             try:
-                from ..dependencies import extensions_manager
+                from ..dependencies import plugin_catalog
                 from ..qt.config import isDarkTheme
 
-                plugin = extensions_manager().get_plugin(plugin_name)
+                plugin = plugin_catalog.get_plugin(plugin_name)
                 icon_config = getattr(plugin, "icon_config", None) if plugin else None
                 if not icon_config:
                     return ""
@@ -1600,6 +1639,7 @@ def _plugin_entries(host: Any):
         return {
             "entries": entries,
             "grouped": grouped,
+            "catalog": catalog,
             "activate": activate,
             "move": move,
             "begin_drag": begin_drag,
@@ -1724,9 +1764,15 @@ def register(registry) -> None:
     registry.register("window.focus_main", _window_focus_main, surface="ui", owner="qt_frontend")
     from .active_session import active_session, session_approval
     from .frontend_panels import panels, preferences
+    from drifox_zero.capabilities import catalog
+
+    from .slots import slots
 
     registry.register("plugin.preferences", preferences, surface="ui", owner="qt_frontend")
 
+    # 旧进程在启动时冻结能力目录，新槽位随下次启动发布，不阻断其它服务的热更新。
+    if catalog.get("ui.slots") is not None:
+        registry.register("ui.slots", slots, surface="ui", owner="qt_frontend")
     registry.register("ui.panels", panels, surface="ui", owner="qt_frontend")
     registry.register("session.approval", session_approval, surface="ui", owner="qt_frontend")
 
@@ -1745,12 +1791,16 @@ def register(registry) -> None:
     registry.register("input.read", _input_read, surface="ui", owner="qt_frontend")
     registry.register("input.suggest", _input_suggest, surface="ui", owner="qt_frontend")
     registry.register("input.write", _input_write, surface="ui", owner="qt_frontend")
+    registry.register("input.attach", _input_attach, surface="ui", owner="qt_frontend")
     registry.register("ui.notify", _ui_notify, surface="ui", owner="qt_frontend")
     registry.register("ui.widgets.edge_navigator", _ui_edge_navigator, surface="ui", owner="qt_frontend")
     registry.register("ui.diff.review", _ui_diff_review, surface="ui", owner="qt_frontend")
     registry.register("ui.dialog", _ui_dialog, surface="ui", owner="qt_frontend")
     registry.register("ui.clipboard.write", _ui_clipboard_write, surface="ui", owner="qt_frontend")
     registry.register("ui.url.open", _ui_url_open, surface="ui", owner="qt_frontend")
+    from .local_provider import connect_local
+
+    registry.register("ui.provider.connect_local", connect_local, surface="ui", owner="qt_frontend")
     registry.register("ui.settings.open", _ui_settings_open, surface="ui", owner="qt_frontend")
     registry.register("ui.settings.close", _ui_settings_close, surface="ui", owner="qt_frontend")
     registry.register("ui.post", _ui_post, surface="ui", owner="qt_frontend")

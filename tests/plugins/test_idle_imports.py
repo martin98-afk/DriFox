@@ -37,8 +37,8 @@ assert ensure_deps_on_path(plugin)
 assert "httpx" in sys.modules
 assert not Path(sys.modules["httpx"].__file__).is_relative_to(plugin)
 assert "openai" not in sys.modules
-from plugins.tool_runtime.toolkit.mcp_tools import discover_and_merge
-import plugins.tool_runtime.toolkit.mcp_tools as tools
+from plugins.tool_backend.toolkit.mcp_tools import discover_and_merge
+import plugins.tool_backend.toolkit.mcp_tools as tools
 
 assert callable(discover_and_merge)
 assert not hasattr(tools, "__path__")
@@ -47,7 +47,7 @@ assert "mcp" not in sys.modules
 from importlib.util import find_spec
 
 if find_spec("mcp") is not None:
-    from plugins.tool_runtime.toolkit.mcp_tools import ClientSession
+    from plugins.tool_backend.toolkit.mcp_tools import ClientSession
     from mcp.client.session import ClientSession as Session
 
     assert ClientSession is Session
@@ -64,9 +64,9 @@ def test_plugin_imports_warm_mcp_only_for_loadable_external_plugins(monkeypatch,
     from plugins.extension_host.managers import plugin_manager as pm
 
     ready, start = MagicMock(), MagicMock()
-    monkeypatch.setattr("plugins.tool_runtime.runtime.mcp_sdk_bootstrap.mark_deps_ready", ready)
-    monkeypatch.setattr("plugins.tool_runtime.runtime.mcp_sdk_bootstrap.mcp_sdk_available", lambda: True)
-    monkeypatch.setattr("plugins.tool_runtime.runtime.mcp_sdk_bootstrap.start_warmup", start)
+    monkeypatch.setattr("plugins.tool_backend.runtime.mcp_sdk_bootstrap.mark_deps_ready", ready)
+    monkeypatch.setattr("plugins.tool_backend.runtime.mcp_sdk_bootstrap.mcp_sdk_available", lambda: True)
+    monkeypatch.setattr("plugins.tool_backend.runtime.mcp_sdk_bootstrap.start_warmup", start)
     manager = pm.PluginManager()
     manager._plugins = {
         "builtin": pm.PluginInfo("builtin", {}, tmp_path, plugin_type="system"),
@@ -104,8 +104,8 @@ with patch("plugins.qt_frontend.tray_manager.platform.system", return_value="Dar
 assert "keyboard" not in sys.modules
 assert _format_cost_number(3.0) == "3"
 registry = Mock()
-import_module("plugins.capability-manager.ui").register_ui(registry)
-registry.register_floating_card.assert_called_once()
+import_module("plugins.capability-manager.ui").register_ui({"ui.slots": registry})
+registry.assert_called_once()
 for name in ("web_pages", "provider_edit_web_card", "plugin_settings_page", "context_pipeline_page", "secret_mode_card"):
     assert "plugins.qt_frontend.widgets.cards.settings." + name not in sys.modules, name
 from plugins.qt_frontend.widgets.cards.settings.web_pages import build_document_parts, model_selector

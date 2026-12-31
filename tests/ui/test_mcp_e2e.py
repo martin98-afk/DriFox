@@ -2,7 +2,7 @@
 """MCP 测试服务端到端验收（M2，本任务唯一允许的 UI 测试，一次）。
 
 链路：环境变量启动 dev 实例（隔离数据目录 + DRIFOX_UI_TEST_SERVER）→
-tools/list → ui_inspect tree → find 领 token → click 无 token 拒 →
+tools/list → find 领 token → ui_inspect tree → click 无 token 拒 →
 带 token 成功 → ui_screenshot → POST /shutdown 干净退出。
 """
 
@@ -114,22 +114,22 @@ def test_mcp_e2e_full_chain(dev_instance, tmp_path):
     }
     assert set(names) == expected, f"工具清单不符: {sorted(names)}"
 
-    # 3) ui_inspect mode=tree：返回树 JSON
-    tree_data = _call_tool("ui_inspect", {"mode": "tree", "depth": 2}, msg_id=3)
-    assert tree_data.get("cls"), "tree 快照为空"
-
     # 明确点击对话区的滚到底部按钮。按类取首个 QPushButton 会随构建
     # 顺序命中文件选择等模态操作，测试服务随即等待人工输入。
     selector = {"objectName": "scrollToBottomButton"}
     deadline = time.monotonic() + 15
     while True:
-        found = _call_tool("ui_inspect", {"mode": "find", "selector": selector}, msg_id=4)
+        found = _call_tool("ui_inspect", {"mode": "find", "selector": selector}, msg_id=3)
         if found.get("found") or time.monotonic() >= deadline:
             break
         time.sleep(0.1)
     assert found.get("found") and found["objectName"] == selector["objectName"], found
     token = found.get("confirm_token")
     assert token, found
+
+    # 测试端口在首窗定时构造之前开始监听。用上面的按钮确认窗口已就绪，再读取控件树。
+    tree_data = _call_tool("ui_inspect", {"mode": "tree", "depth": 2}, msg_id=4)
+    assert tree_data.get("cls"), "tree 快照为空"
 
     denied = _call_tool("ui_click", selector, msg_id=5)
     assert denied.get("clicked") is False and denied.get("blocked_by") == "missing_token"

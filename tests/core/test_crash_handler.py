@@ -445,3 +445,28 @@ def test_nearby_wer_report(tmp_path, monkeypatch):
     old = _time.time() - 3600
     os.utime(rep_dir / "Report.wer", (old, old))
     assert _nearby_wer_report(log) is None
+
+
+def test_qt_diagnostics_reuse_handle_rotate_and_sync(tmp_path, monkeypatch):
+    from PyQt5 import QtCore
+
+    from plugins.qt_frontend.utils import crash_handler as handler
+
+    captured, synced = [], []
+    dates = iter([time.localtime(1700000000)] * 2 + [time.localtime(1700172800)])
+    monkeypatch.setattr(QtCore, "qInstallMessageHandler", captured.append)
+    monkeypatch.setattr(handler.os, "fsync", synced.append)
+    monkeypatch.setattr(handler.time, "localtime", lambda: next(dates))
+    handler._install_qt_message_logger(tmp_path)
+    emit = captured[0]
+    emit(QtCore.QtWarningMsg, None, "一")
+    first = handler._qt_log
+    emit(QtCore.QtWarningMsg, None, "二")
+    assert handler._qt_log is first and not synced
+    assert len(Path(first.name).read_text(encoding="utf-8").splitlines()) == 2
+    emit(QtCore.QtCriticalMsg, None, "三")
+    assert first.closed and handler._qt_log is not first
+    assert synced == [handler._qt_log.fileno()]
+    assert "[CRITICAL] 三" in Path(handler._qt_log.name).read_text(encoding="utf-8")
+    handler._mark_clean_exit()
+    assert handler._qt_log is None

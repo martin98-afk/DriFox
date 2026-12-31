@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import sys
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from weakref import ref
 
 from drifox_zero.capabilities.bootstrap import ensure_runtime
 from drifox_zero.capabilities.registry import CapabilityRegistry
+from drifox_zero.capabilities.references import notification as notification, submit as _submit
 from drifox_zero.distribution import bundled, extension_bindings, implementations, root
 from drifox_zero.loaders._source_file import read_source
 
@@ -38,7 +39,10 @@ def _require_engine(frame):
 
 
 def _consumer(frame) -> str:
-    namespace = frame.f_globals
+    return _module_owner(frame.f_globals)
+
+
+def _module_owner(namespace) -> str:
     module = namespace.get("__name__", "")
     parts = module.split(".")
     loaded = sys.modules.get(module)
@@ -135,6 +139,28 @@ class _Link:
             raise AttributeError(f"{self._cid} 未发布 {key}") from None
 
 
+def owns_service(operation):
+    """按已安装的目录判定权威提供者，无需先调用服务或等待对端绑定。"""
+    if not isinstance(operation, _Link) or not operation._permitted():
+        raise PermissionError("未声明的服务")
+    node = CapabilityRegistry.get_instance().process_pool
+    return node is None or not node.imports(operation._cid, "runtime")
+
+
+def needs_forwarding(listener):
+    """同一事件总线内的通知已由本地订阅送达，只有跨连接的监听者需要转发。"""
+    from .capabilities.references import RemoteCall
+
+    return isinstance(listener, RemoteCall)
+
+
+def submit(operation, done, /, *args, **kwargs):
+    """异步提交已绑定的操作，保持能力池的授权和调用顺序。"""
+    if isinstance(operation, _Link):
+        operation = operation._bind()[operation._cid]
+    _submit(operation, done, *args, **kwargs)
+
+
 class _ScopedLink(_Link):
     """组件可跟随提供者换代，但已卸载的调用方不能通过同名新实例重新取池。"""
 
@@ -226,6 +252,53 @@ class _Contract(_Link):
         return callback(*args, **kwargs)
 
 
+def contribute_all(component: str, role: str, submit):
+    """管理插件仅收到带来源的提交，Zero 为每个有权贡献的实现建立独立登记事务。"""
+    from drifox_zero.loaders.registration import contribute, registrations
+
+    name = _consumer(sys._getframe(1))
+    manager, spec = registrations()[component]
+    if name != manager or role not in bundled()[name]["system_services"].get("uses", ()):
+        raise PermissionError(f"{name} 无权收集 {component} 的契约 {role}")
+    ensure_runtime()
+    registry = CapabilityRegistry.get_instance()
+    if name in registry._service_disabled:
+        raise PermissionError(f"{name} 已停用")
+    for owner, cid in implementations(role):
+        if owner in registry._service_disabled or spec["capability"] not in _grants(owner):
+            continue
+        pool = registry.build_pool(host=None, surface="runtime", plugin=name, declared={cid})
+        if cid in pool:
+            scope = registry.scope_for(owner, "runtime")
+            contribute(component, scope, pool[cid], partial(submit, owner))
+
+
+def operations():
+    """为受信管理插件绑定清单中声明的下游契约。实现始终在调用时解析。"""
+    owner = _consumer(sys._getframe(1))
+    roles = bundled()[owner]["system_services"].get("uses", ())
+    targets = {role: _Contract(role, owner) for role in roles}
+
+    def operation(role):
+        target = targets[role]
+
+        def invoke(*args, **kwargs):
+            return target(*args, **kwargs)
+
+        return invoke
+
+    @lru_cache(maxsize=None)
+    def factory(role):
+        target = targets[role]
+
+        def provide(host, ctx=None):
+            return target(host, ctx)
+
+        return provide
+
+    return operation, factory
+
+
 def optional(role: str):
     """绑定清单 uses 中声明的可选契约。实现缺席时布尔值为假，不能绕过调用方的停用。"""
     return _Contract(role, _consumer(sys._getframe(1)))
@@ -247,9 +320,21 @@ def launch(mode: str, *args, **kwargs):
         routes = info["system_services"].get("entries", {})
         if mode in routes:
             entries.append(f"service.{owner}:{routes[mode]}")
+    if not entries:
+        # 分发可提供统一入口解析器。独立分发的精确入口仍可单独启动。
+        for owner, info in bundled().items():
+            if action := info["system_services"].get("entry_router"):
+                entries.append(f"service.{owner}:{action}")
+        args = (mode, *args)
     if len(entries) != 1:
         raise RuntimeError(f"启动模式 {mode} 需要唯一的入口插件，实际为 {entries}")
     for name, info in bundled().items():
         if info["system_services"].get("initialize"):
             _resolve(f"service.{name}:initialize")()
-    return _resolve(entries[0])(*args, **kwargs)
+    from contextlib import ExitStack
+
+    with ExitStack() as lifetime:
+        for name, info in bundled().items():
+            if start := info["system_services"].get("launch_scopes", {}).get(mode):
+                lifetime.enter_context(_resolve(f"service.{name}:{start}")())
+        return _resolve(entries[0])(*args, **kwargs)

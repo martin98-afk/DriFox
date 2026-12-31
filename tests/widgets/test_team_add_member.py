@@ -440,6 +440,12 @@ def _make_create_host(sess=None):
     fake_tm.get_project_for_run_id.return_value = ""
     fake_tm.get_team_member_snapshot.return_value = []
     inst._get_team_manager = MagicMock(return_value=fake_tm)
+    # 窗口只提交创建命令。执行真实的后端逻辑，验证入队、失败回收和持久化。
+    from functools import partial
+
+    from plugins.session_backend.core.conversation.team_member import create_team_member
+
+    backend.create_team_member.side_effect = partial(create_team_member, backend, manager=fake_tm, history=inst.history_manager)
     return inst, sess, backend, fake_tm
 
 
@@ -492,7 +498,7 @@ def test_create_team_member_session_failure_returns_none(qapp):
     """backend 无会话创建能力/返回 None → 返回 None（不抛异常）。"""
     inst = _make_main_widget_instance()
     inst.backend = MagicMock()
-    inst.backend.create_detached_session.return_value = None
+    inst.backend.create_team_member.return_value = None
     inst._get_team_manager = MagicMock(return_value=MagicMock())
     assert inst._create_team_member_session("build") is None
 
@@ -1034,7 +1040,7 @@ def test_follow_session_meta_model_restores_each_member_model(qapp):
     """切换成员按各自 metadata["model"] 恢复窗口模型（互不覆盖）。"""
     from unittest.mock import MagicMock
 
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     inst = _make_main_widget_instance()
     _make_builder_with_model(inst)
@@ -1079,13 +1085,14 @@ def test_clear_session_team_identity_persists_without_session_object(qapp):
     assert kwargs["metadata"].get("project") == "p"
 
 
-def test_leaving_team_labels_only_an_untitled_member(qapp):
+def test_leaving_team_labels_only_an_untitled_member(qapp, monkeypatch):
     from unittest.mock import MagicMock
 
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     inst = _make_main_widget_instance()
     inst._get_team_manager = MagicMock()
+    monkeypatch.setattr("plugins.session_backend.services.team_history.teams", inst._get_team_manager)
     inst._get_team_manager.return_value.get_team_title_for_run_id.return_value = "订单核对"
     history = inst.history_manager = MagicMock()
     session = ChatSession()
@@ -1096,18 +1103,18 @@ def test_leaving_team_labels_only_an_untitled_member(qapp):
     inst._clear_session_team_identity(session.session_id, session=session)
     assert session.name == session.topic_summary == "build@abcd · 订单核对"
     assert "team" not in session.metadata
-    history.update_session_title_by_id.assert_called_once_with("member-abcd", session.name)
+    history.rename_session.assert_called_once_with("member-abcd", session.name, manual=False)
     assert history.update_session_by_id.call_args.kwargs["team_members"] == ""
-    history.update_session_title_by_id.reset_mock()
+    history.rename_session.reset_mock()
     for change in ({"user_edited_title": True}, {"title": "手工命名"}):
         assert not inst._label_departing_member("member-abcd", record={**row, **change})
-    history.update_session_title_by_id.assert_not_called()
+    history.rename_session.assert_not_called()
     assert inst._label_departing_member("member-ef00", record=row) == "build@ef00 · 订单核对"
 
 
 def test_store_window_model_for_session_keeps_existing(qapp):
     """普通会话建立时记录窗口当前模型；已有选择不覆盖。"""
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     inst = _make_main_widget_instance()
     _make_builder_with_model(inst)

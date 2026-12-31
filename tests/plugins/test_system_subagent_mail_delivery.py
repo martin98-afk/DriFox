@@ -44,7 +44,7 @@ def test_build_mail_envelope_helper_for_report_and_question():
 
 
 def test_inject_subagent_result_attaches_final_envelope():
-    mod = _load("tools_for_env", SUBAGENT_DIR / "tools/subagent_tools.py")
+    mod = _load("manager_for_env", SUBAGENT_DIR / "manager.py")
     captured = {}
 
     def fake_send(text, **kwargs):
@@ -70,8 +70,8 @@ def test_inject_subagent_result_attaches_final_envelope():
 
 
 def test_session_control_send_passes_subagent_mail_into_backend_delivery(monkeypatch):
-    from plugins.conversation_engine.capabilities import ui_core
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.session_backend.capabilities import ui_core
+    from plugins.session_backend.core.conversation.backend import ChatBackend
 
     captured = {}
 

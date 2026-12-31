@@ -17,6 +17,7 @@ auto 模式由 QTimer 轮询系统偏好（plugins/qt_frontend/utils/system_them
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Optional
 
 from loguru import logger
@@ -188,6 +189,32 @@ def apply_light(light: bool, *, save: bool = True) -> bool:
     return changed
 
 
+@contextmanager
+def sync_theme_preferences():
+    """仓库偏好整批到齐后再对齐本机深浅，不依赖设置页是否已创建。"""
+    from ..dependencies import base_configuration
+    from ..qt.config import Theme, setTheme
+
+    cfg = _settings()
+    previous = (cfg.ui_theme_style.value, cfg.ui_theme_mode.value, cfg.ui_light_mode.value, cfg.theme)
+    base_configuration.update_theme_options()
+    begin_sync_apply()
+    try:
+        yield
+        light = effective_light()
+        apply_light(light, save=False)
+        # 保存合并结果前就对齐 Qt，不能等窗口的批量刷新定时器触发后再写回。
+        setTheme(Theme.LIGHT if light else Theme.DARK, save=False)
+    finally:
+        end_sync_apply()
+
+    if cfg.ui_theme_mode.value != previous[1]:
+        sync_watcher()
+    if previous != (cfg.ui_theme_style.value, cfg.ui_theme_mode.value, cfg.ui_light_mode.value, cfg.theme):
+        # 与已打开设置页的 valueChanged 共享同一个批量刷新定时器。
+        broadcast_theme_refresh()
+
+
 def set_mode(mode: str, *, save: bool = True, broadcast: bool = True) -> None:
     """切换外观模式（分段控件 / 快捷菜单 / 外部同步共用入口）"""
     if mode not in MODES:
@@ -234,24 +261,20 @@ class _SystemThemeWatcher(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(system_theme.poll_interval_ms())
         self._timer.timeout.connect(self._poll)
-        self._last = system_theme.system_prefers_light()
 
     def set_active(self, active: bool) -> None:
-        if active:
-            # 转表瞬间重置基线，避免停机期间的系统切换在恢复时被当成「无变化」
-            self._last = system_theme.system_prefers_light()
-            if not self._timer.isActive():
-                self._timer.start()
-        elif self._timer.isActive():
+        if active and not self._timer.isActive():
+            self._timer.start()
+        elif not active and self._timer.isActive():
             self._timer.stop()
 
     def _poll(self) -> None:
-        value = system_theme.system_prefers_light()
-        if value is None or value == self._last:
+        # 初次探测可能失败，或系统偏好在启用轮询前改变。只和实际生效值比较。
+        cfg = _settings()
+        if cfg.ui_theme_mode.value != MODE_AUTO:
             return
-        self._last = value
-        # 探测与生效之间用户可能已切到手动模式
-        if _settings().ui_theme_mode.value != MODE_AUTO:
+        value = system_theme.system_prefers_light()
+        if value is None or value == bool(cfg.ui_light_mode.value) or cfg.ui_theme_mode.value != MODE_AUTO:
             return
         logger.info(f"[外观模式] 系统深浅切换 → {'浅色' if value else '深色'}")
         apply_light(value)
@@ -276,11 +299,11 @@ def _ensure_watcher() -> Optional[_SystemThemeWatcher]:
 
 
 def sync_watcher() -> None:
-    """auto 才轮询；手动模式停表（非 Windows 每次探测都要起子进程）"""
-    watcher = _ensure_watcher()
-    if watcher is None:
-        return
-    watcher.set_active(_settings().ui_theme_mode.value == MODE_AUTO)
+    """仅自动模式创建并启动轮询。"""
+    active = _settings().ui_theme_mode.value == MODE_AUTO
+    watcher = _ensure_watcher() if active else _watcher
+    if watcher is not None:
+        watcher.set_active(active)
 
 
 def reconcile_on_startup() -> None:

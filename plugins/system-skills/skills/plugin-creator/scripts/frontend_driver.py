@@ -228,14 +228,14 @@ def _drive(registry, pool, base, result):
     name = case["name"]
     for _ in range(90):
         host = pool["window.host"]()
-        commands = {k: v for k, v in registry.get_ui_commands().items() if v[2] == name}
+        commands = registry.view_command_names(name)
         if host is not None and host.isVisible() and commands:
             break
         yield 100
     else:
         raise ValueError("没有找到桌面或属于草稿的命令，检查 register_ui、owner 和导入错误")
     _check(len(commands) == 1, "请注册唯一的前端开关命令")
-    command, (_, handler, *_rest) = next(iter(commands.items()))
+    command = commands[0]
     result["command"] = command
     host.resize(1320, 870)
     yield 650
@@ -249,7 +249,7 @@ def _drive(registry, pool, base, result):
     prior = [w for kind in (QPlainTextEdit, QTextEdit) for w in _visible(host, kind)]
     if any(w.objectName() == "frontSend" for w in _visible(host, QAbstractButton)):
         raise ValueError("插件注册时已经接管整窗，应在命令触发时才挂载。请用 register_chat_frontend 注册开关。")
-    handler("")
+    registry.invoke_view_command(command, owner=name)
     yield 680
     inputs = [
         w for kind in (QPlainTextEdit, QTextEdit) for w in _visible(host, kind) if w not in old and not w.isReadOnly()

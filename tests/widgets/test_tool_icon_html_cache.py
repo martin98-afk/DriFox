@@ -28,7 +28,7 @@ import sys
 import pytest
 
 import plugins.qt_frontend.widgets.render_helpers as rh
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 _FAKE_TOOL = "_icon_cache_contract_tool"
 

@@ -15,7 +15,6 @@ OAuth 访问走 Authorization: Bearer。
 独立 family：动态 Authorization / x-api-key 只作用于本配置，不串到 API Key 版。
 """
 
-import threading
 import time
 from pathlib import Path
 
@@ -32,7 +31,6 @@ SLOW_DOWN_PENALTY_SEC = 5
 
 _CACHE_NAME = "kimi_coding"
 _REFRESH_SKEW_SEC = 5 * 60
-_REFRESH_LOCK = threading.Lock()
 _SHARED = None
 
 
@@ -53,52 +51,29 @@ def _shared():
 # ── 凭据缓存与刷新 ─────────────────────────────────────────────
 
 
-def _fresh(llm_config):
-    api_key = str((llm_config or {}).get("API_KEY", "") or "").strip()
-    if not api_key:
-        return ""
-    entry = _shared().cache_get(_CACHE_NAME, api_key)
-    access = str(entry.get("access_token") or "")
-    if access and float(entry.get("expires_at") or 0) > time.time() + _REFRESH_SKEW_SEC:
-        return access
-    return ""
-
-
-def _do_refresh(api_key):
+def _do_refresh(api_key, store, entry):
     oa = _shared()
-    entry = oa.cache_get(_CACHE_NAME, api_key)
-    refresh = str(entry.get("refresh_token") or api_key)
+    refresh = store.renewal_key(api_key, entry)
     status, data = oa.request_json(
         TOKEN_URL,
         form_body={"client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": refresh},
         allow_error=True,
     )
     if status != 200 or not isinstance(data, dict) or not data.get("access_token"):
-        raise RuntimeError(f"Kimi Code 令牌刷新失败：HTTP {status}，请重新登录")
+        raise oa.refresh_error("Kimi Code", status, data)
     access = str(data["access_token"])
-    oa.cache_put(
-        _CACHE_NAME,
+    return store.put(
         api_key,
         access_token=access,
         refresh_token=str(data.get("refresh_token") or refresh),
-        expires_at=time.time() + float(data.get("expires_in") or 3600) - _REFRESH_SKEW_SEC,
+        expires_at=time.time() + float(data.get("expires_in") or 3600),
         issued_at=time.time(),
     )
-    return access
 
 
 def _get_access(llm_config):
-    access = _fresh(llm_config)
-    if access:
-        return access
-    api_key = str((llm_config or {}).get("API_KEY", "") or "").strip()
-    if not api_key:
-        return ""
-    with _REFRESH_LOCK:
-        access = _fresh(llm_config)
-        if access:
-            return access
-        return _do_refresh(api_key)
+    entry = _shared().session(_CACHE_NAME, llm_config, _do_refresh, _REFRESH_SKEW_SEC)
+    return str(entry.get("access_token") or "")
 
 
 def _authorization(llm_config):
@@ -122,22 +97,7 @@ def _x_api_key(llm_config):
 
 
 def _force_refresh(llm_config):
-    """401 自愈：忽略本地过期时间强制换新 access_token。"""
-    from loguru import logger
-
-    api_key = str((llm_config or {}).get("API_KEY", "") or "").strip()
-    if not api_key:
-        return False
-    with _REFRESH_LOCK:
-        entry = _shared().cache_get(_CACHE_NAME, api_key)
-        if time.time() - float(entry.get("issued_at") or 0) < 10:
-            return bool(entry.get("access_token"))
-        try:
-            _do_refresh(api_key)
-            return True
-        except Exception as e:
-            logger.warning(f"[Kimi Coding OAuth] 401 后强制刷新失败：{e}")
-            return False
+    return _shared().force_refresh(_CACHE_NAME, llm_config, _do_refresh, _REFRESH_SKEW_SEC)
 
 
 _EXTRA_HEADERS = {"Authorization": _authorization, "x-api-key": _x_api_key}
@@ -200,7 +160,7 @@ def _do_login(oa, cancel_event):
         api_key,
         access_token=access,
         refresh_token=refresh,
-        expires_at=time.time() + float(data.get("expires_in") or 3600) - _REFRESH_SKEW_SEC,
+        expires_at=time.time() + float(data.get("expires_in") or 3600),
         issued_at=time.time(),
     )
     return api_key
@@ -250,27 +210,33 @@ def _fetch_usage(config):
     """
     from loguru import logger
 
-    config = config or {}
-    if not str(config.get("API_KEY", "") or "").strip():
+    api_key = str((config or {}).get("API_KEY") or "").strip()
+    if not api_key:
         return None
-    oa = _usage()
-    api_key = str(config.get("API_KEY", "") or "").strip()
-    access = ""
+    usage = _usage()
+    oauth = _shared()
+    tried_direct = False
     try:
-        access = _get_access({"API_KEY": api_key}) or ""
-    except Exception as e:
-        logger.warning(f"[Kimi Coding OAuth] 用量查询刷新令牌失败：{e}，尝试 API_KEY 直查")
+        # 无本地登录记录且此前续期失败时，先走已有的直查途径。直查失败仍允许
+        # OAuth 自行决定是否重试，不能让后台轮询改变聊天的续期策略。
+        entry = oauth.cache_get(_CACHE_NAME, api_key)
+        if entry.get("retry_after") and not entry.get("access_token") and not entry.get("refresh_token"):
+            tried_direct = True
+            result = usage.fetch_kimi_usages(config)
+            if result is not None:
+                return result
+        access = _get_access(config)
+    except Exception as exc:
+        logger.debug("[Kimi Coding OAuth] 用量查询未取得访问令牌（{}）", type(exc).__name__)
+        access = ""
 
     if access:
-        result = oa.fetch_kimi_usages(config, access_token=access)
+        result = usage.fetch_kimi_usages(config, access_token=access)
         if result is not None:
             return result
-
-    # access_token 换取失败，或持 access_token 查询失败（如 401 / 解析不到用量）→
-    # 不传 access_token，由 fetch_kimi_usages 拿 config["API_KEY"] 直查。
-    result = oa.fetch_kimi_usages(config)
+    result = None if tried_direct else usage.fetch_kimi_usages(config)
     if result is None:
-        logger.warning("[Kimi Coding OAuth] 套餐用量查询失败（API_KEY 直查也未取到有效数据），请尝试重新登录")
+        logger.warning("[Kimi Coding OAuth] 套餐用量查询失败，访问令牌和 API_KEY 直查均未取得用量")
     return result
 
 
@@ -309,9 +275,8 @@ def register(registry):
                 "k3.1-pro-highspeed",
                 "k3.1-pro",
                 "kimi-for-coding",
-                "k3-256k",
-                "k3",
                 "kimi-for-coding-highspeed",
+                "k3.2-flash",
             ],
             models_dev_id="kimi-code-plan-cn",
             family="kimi_coding_oauth",

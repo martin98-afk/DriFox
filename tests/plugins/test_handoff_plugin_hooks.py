@@ -246,8 +246,8 @@ def test_busy_session_receives_one_hint_without_a_followup_turn(monkeypatch, tmp
     from queue import Queue
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.core.conversation import action_queue
-    from plugins.conversation_engine.capabilities import tool_core
+    from plugins.session_backend.core.conversation import action_queue
+    from plugins.session_service.capabilities import tool_core
 
     queue = action_queue.WindowActionQueue()
     monkeypatch.setattr(action_queue, "get_action_queue", lambda: queue)

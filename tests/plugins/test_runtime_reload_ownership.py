@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from plugins.extension_host.loaders import runtime_component_loader as runtime
-from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -32,7 +32,7 @@ def isolated(plugin_reload_host, monkeypatch):
     monkeypatch.setattr(runtime, "_root_kind", lambda path: "user" if path == roots[1] else "system")
     reg = LoopPolicyRegistry()
     loader = runtime.RuntimeComponentLoader("loop_policies", reg)
-    monkeypatch.setattr(runtime, "ensure_loop_policy_watcher", lambda: runtime._RuntimeWatcher(loader, "loop_policies"))
+    monkeypatch.setattr(runtime, "ensure_runtime_watcher", lambda component: runtime._RuntimeWatcher(loader, "loop_policies"))
     yield pm, svc, roots, loader, reg
     for source in tuple(loader._sources):
         loader.unload_plugin(source.removeprefix("plugin:"))
@@ -91,7 +91,7 @@ def test_same_id_reload_keeps_explicit_selection_and_deletion_falls_back(isolate
 
 @pytest.mark.parametrize("component", ["storages", "hook_policies"])
 def test_non_default_implementation_remains_active(plugin_reload_host, component):
-    from plugins.conversation_engine.registries.hook_policy_registry import HookPolicyRegistry
+    from plugins.hook_dispatch.registries.hook_policy_registry import HookPolicyRegistry
     from plugins.session_storage.registries.storage_registry import StorageRegistry
 
     pm, _ = plugin_reload_host
@@ -327,7 +327,7 @@ def test_failed_trial_never_overwrites_a_concurrent_module(isolated, monkeypatch
 
 
 def test_adapter_warmup_recovers_external_override_without_reimport(plugin_reload_host, monkeypatch):
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
     pm, _ = plugin_reload_host
     root = pm._SYSTEM_PLUGIN_DIR

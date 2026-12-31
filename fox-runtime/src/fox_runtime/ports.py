@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Awaitable, Callable, Mapping, Protocol, runtime_checkable
 
-from .models import AssistantResponse, JsonObject, Message, ModelRequest, ToolCall, ToolResult
-from .context_audit import ContextProjection
+from .models import AssistantResponse, JsonObject, Message, ModelRequest
 
 
 MaybeAwaitable = Any | Awaitable[Any]
+
+
+async def run_sync(metadata, cancel_event, func, /, *args, **kwargs):
+    """单次调用走原线程。并发批次复制上下文，排队期间被取消的调用不再启动。"""
+    def invoke():
+        if cancel_event.is_set():
+            raise InterruptedError("tool execution cancelled")
+        return func(*args, **kwargs)
+
+    if metadata.get("parallel_batch"):
+        return await asyncio.to_thread(invoke)
+    return invoke()
 
 
 async def resolve(value: MaybeAwaitable) -> Any:
@@ -24,20 +36,6 @@ async def resolve(value: MaybeAwaitable) -> Any:
 @runtime_checkable
 class ModelPort(Protocol):
     async def complete(self, request: ModelRequest, *, cancel_event: Any) -> AssistantResponse: ...
-
-
-class BoundTurnPort(ModelPort, Protocol):
-    """The host binds one request, its approved tool batch and its durable conversation."""
-
-    @property
-    def cancelled(self) -> bool: ...
-
-    @property
-    def failure(self) -> str: ...
-
-    def execute_tools(self) -> MaybeAwaitable: ...
-
-    def finish(self) -> MaybeAwaitable: ...
 
 
 class PermissionDecision(StrEnum):
@@ -63,7 +61,7 @@ class ToolSpec:
     parameters: JsonObject = field(default_factory=lambda: {"type": "object"})
     execute: Callable[..., MaybeAwaitable] | None = None
     danger: str = "low"
-    execution_mode: str = "sequential"
+    execution_mode: str = "parallel"
     source: str = "builtin"
 
     def schema(self) -> JsonObject:

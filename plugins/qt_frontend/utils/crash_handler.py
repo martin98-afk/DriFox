@@ -24,6 +24,7 @@ dump 并以 InfoBar 横幅告知报告位置，解决「闪退后无从排查」
 import atexit
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -53,6 +54,21 @@ _noise_file = None
 
 # 取证产物目录（qt 消息日志），模块级供回调链使用
 _forensic_dir: Optional[Path] = None
+_qt_log = None
+_qt_log_lock = threading.RLock()
+
+
+def _close_qt_log() -> None:
+    global _qt_log
+    with _qt_log_lock:
+        handle, _qt_log = _qt_log, None
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                # 磁盘写满时，关闭也可能因最后一次刷新失败而抛错，不能传回 Qt。
+                pass
+
 
 # VEH 回调必须模块级持有，防 GC 后野指针
 _veh_handler_ref = None
@@ -149,28 +165,34 @@ def _install_qt_message_logger(crash_dir: Path) -> None:
     try:
         from PyQt5.QtCore import qInstallMessageHandler, QtMsgType
 
-        def _qt_log_path() -> Path:
-            return crash_dir / f"qt_messages_{time.strftime('%Y%m%d')}.log"
-
+        labels = {
+            QtMsgType.QtDebugMsg: "DEBUG",
+            QtMsgType.QtInfoMsg: "INFO",
+            QtMsgType.QtWarningMsg: "WARNING",
+            QtMsgType.QtCriticalMsg: "CRITICAL",
+            QtMsgType.QtFatalMsg: "FATAL",
+        }
         _forensic_dir = crash_dir
 
         def _qt_handler(mode, context, message):
+            global _qt_log
             try:
-                label = {
-                    QtMsgType.QtDebugMsg: "DEBUG",
-                    QtMsgType.QtInfoMsg: "INFO",
-                    QtMsgType.QtWarningMsg: "WARNING",
-                    QtMsgType.QtCriticalMsg: "CRITICAL",
-                    QtMsgType.QtFatalMsg: "FATAL",
-                }.get(mode, "?")
-                line = f"{time.strftime('%H:%M:%S')} [{label}] {message}\n"
-                with open(_qt_log_path(), "a", encoding="utf-8", errors="replace") as f:
-                    f.write(line)
+                # 字体回退等可能一帧内连续上报。复用当天句柄，仍逐行刷新，严重错误同步落盘。
+                now = time.localtime()
+                path = crash_dir / time.strftime("qt_messages_%Y%m%d.log", now)
+                line = f"{time.strftime('%H:%M:%S', now)} [{labels.get(mode, '?')}] {message}\n"
+                with _qt_log_lock:
+                    if _forensic_dir != crash_dir:
+                        return
+                    if _qt_log is None or _qt_log.name != str(path):
+                        _close_qt_log()
+                        _qt_log = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
+                    _qt_log.write(line)
                     if mode in (QtMsgType.QtFatalMsg, QtMsgType.QtCriticalMsg):
-                        f.flush()
-                        os.fsync(f.fileno())
+                        _qt_log.flush()
+                        os.fsync(_qt_log.fileno())
             except Exception:  # noqa: BLE001
-                pass
+                _close_qt_log()
 
         qInstallMessageHandler(_qt_handler)
     except Exception:  # noqa: BLE001
@@ -341,6 +363,7 @@ def _mark_clean_exit() -> None:
     except Exception:
         pass
     _discard_empty_anomaly_log()
+    _close_qt_log()
 
 
 def _discard_empty_anomaly_log() -> None:
@@ -562,4 +585,5 @@ def reset_crash_handler_for_test() -> None:
     _crash_file = None
     _noise_file = None
     _forensic_dir = None
+    _close_qt_log()
     _crash_handler_installed = False

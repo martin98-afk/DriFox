@@ -4,7 +4,7 @@
 复刻 openhanako AgentTab 的单列结构（DriFox 化）：
 
     ┌────────────────────────────────────┐
-    │        ArcCardStack 弧形卡片堆叠     │
+    │        ArcCardStack 助手选择区     │
     │   名称 + ★主助手 + 操作行（重命名等）  │
     │   基本信息（昵称 / 称呼 / 用户头像）      │
     │   关于 Ta（人格 chips 切换）          │
@@ -28,6 +28,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -75,11 +76,8 @@ def _caps(cap_id):
 
 
 def _open_dialog(dlg) -> int:
-    """统一弹窗入口：直接 exec_（对齐 plugin-marketplace 模式，零几何干预）。
-
-    ⚠ 不要对 MaskDialog 做 setGeometry / widget.move：MaskDialogBase 的
-    _hBox 布局是卡片位置的权威，手动干预会与布局互相覆盖导致卡片漂移。
-    """
+    """单次弹窗不随主窗口长期保留，退出后释放正文及其子控件。"""
+    dlg.finished.connect(dlg.deleteLater)
     return dlg.exec_()
 
 
@@ -171,6 +169,27 @@ def fill_prompt(prompt: str, *, window_id: str = "", from_card: bool = False) ->
     else:
         write(prompt, preserve_mentions=True)
     return True
+
+
+class _AssistantName(QLabel):
+    """保留操作区宽度，名称太长时可悬停查看全文。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+    def setText(self, text):  # noqa: N802
+        self.setToolTip(text)
+        self.setAccessibleName(text)
+        self._fit()
+
+    def _fit(self):
+        super().setText(self.fontMetrics().elidedText(self.accessibleName(), Qt.ElideRight, self.width()))
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        self._fit()
 
 
 class AssistantCardWidget(QWidget):
@@ -266,7 +285,7 @@ class AssistantCardWidget(QWidget):
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
-        # 1. 弧形卡片堆叠：置顶固定（不随下方分区滚动）
+        # 1. 助手选择区：置顶固定（不随下方分区滚动）
         self._stack = ArcCardStack()
         self._stack.selectionChanged.connect(self._on_select)
         self._stack.createRequested.connect(self._on_create)
@@ -294,12 +313,12 @@ class AssistantCardWidget(QWidget):
         self._avatar = RoundAvatar(size=44, text="?", color="#7C3AED", parent=self)
         self._avatar.setToolTip("头像跟随人格，切换人格自动更换")
         name_row.addWidget(self._avatar)
-        self._name_label = QLabel("(未选择)")
+        self._name_label = _AssistantName()
         self._name_label.setStyleSheet(
             f"color: {Colors.TEXT_PRIMARY}; background: transparent; border: none;"
             f"{get_font_family_css()} {font_size_css(20)}; font-weight: 700;"
         )
-        name_row.addWidget(self._name_label)
+        name_row.addWidget(self._name_label, 1)
         # 主助手星标：仅色点+tooltip，不做胶囊徽章
         self._primary_badge = QLabel("★")
         self._primary_badge.setToolTip("主助手")
@@ -308,8 +327,7 @@ class AssistantCardWidget(QWidget):
             f"{get_font_family_css()} {font_size_css(14)};"
         )
         self._primary_badge.hide()
-        name_row.addWidget(self._primary_badge)
-        name_row.addStretch()
+        name_row.insertWidget(1, self._primary_badge)
         for text, handler, danger in (
             ("设为主助手", self._on_set_primary, False),
             ("删除此助手", self._on_delete, True),
@@ -559,10 +577,13 @@ class AssistantCardWidget(QWidget):
         self._avatar.set_text("?")
 
     def _bind_editor(self, aid: str) -> None:
-        self._active_aid = aid
+        # 保存信号按当前助手落盘，切换前先提交输入，避免延迟回调丢失改名或写到另一助手。
+        self._profile.flush_pending_save()
         a = self._mgr.get(aid)
         if not a:
             return
+        self._active_aid = aid
+        self._profile.bind(a.name or a.id, a.user_addressing or self._mgr.user_name())
         # 选中仅加载编辑器（记忆/经验/置顶数据源均显式传 aid）；
         # 全局身份只看主助手，@提及是会话级临时切换
         ap = self._mgr.assistant_avatar_path(aid)
@@ -584,7 +605,6 @@ class AssistantCardWidget(QWidget):
                 return
             self._pending_bind = None
             mgr = self._mgr
-            self._profile.bind(a.name or a.id, a.user_addressing or mgr.user_name())
             shown = mgr.display_user_avatar_path(aid_capture)
             self._profile.set_user_avatar(shown, a.user_addressing or mgr.user_name())
             self._about.set_persona(a.yuan)
@@ -595,7 +615,6 @@ class AssistantCardWidget(QWidget):
             self._memory.set_limits(a.global_memory_max_chars, a.project_memory_max_chars)
             self._apply_memory_sections(aid_capture)
             self._memory.set_tone_ratio(mgr.memory_tone_ratio(aid_capture))
-            self._memory.set_section_quotas(mgr.memory_section_quotas(aid_capture))
             self._pinned.reload_pins(mgr.read_pinned(aid_capture))
             self._refresh_memory(aid_capture)
             self._experience.set_enabled(a.experience_enabled)
@@ -604,30 +623,23 @@ class AssistantCardWidget(QWidget):
 
         QTimer.singleShot(0, _do_bind)
 
-    def _memory_status(self, aid: str) -> str:
-        """记忆用量摘要：上限内联（全局 1469/4000），不含健康段（后者单独给）。"""
+    def _refresh_memory(self, aid: str) -> None:
+        """一次读取状态和健康数据。全局用量仍按当前 Markdown 视图显示。"""
         try:
             wd = self._mgr._current_workdir(self._ctx_caps_pool())
-            lims = self._mgr.memory_max_chars(aid)
-            g = len((self._mgr.read_global_memory(aid) or "").strip())
-            p = len((self._mgr.read_project_memory(aid, wd) or "").strip()) if wd else 0
-            days = len(self._mgr.list_daily(aid, wd, limit=999)) if wd else 0
-            if not g and not p and not days:
-                return "暂无记忆"
-            parts = [f"全局 {g}/{lims['global']}", f"项目 {p}/{lims['project']}"]
+            g = len(self._mgr.read_global_memory(aid).strip())
+            health = self._mgr.memory_health(aid, wd)
+            usage = health["usage"]
+            p, limit = usage["project"]
+            days = health["daily_days"]
+            parts = [f"全局 {g}/{usage['global'][1]}", f"项目 {p}/{limit}"]
             if days:
                 parts.append(f"日志 {days} 天")
-            return " · ".join(parts)
+            status = " · ".join(parts) if g or p or days else "暂无记忆"
         except Exception:
-            return "暂无记忆"
-
-    def _refresh_memory(self, aid: str) -> None:
-        """记忆状态 + 健康行统一刷新（状态字数 + 健康/漂移）。"""
-        self._memory.set_status(self._memory_status(aid))
-        try:
-            self._memory.set_health(self._mgr.memory_health(aid, self._mgr._current_workdir(self._ctx_caps_pool())))
-        except Exception:
-            self._memory.set_health(None)
+            health, status = None, "暂无记忆"
+        self._memory.set_status(status)
+        self._memory.set_health(health)
 
     def _on_restore_memory(self) -> None:
         if not self._active_aid:
@@ -739,8 +751,7 @@ class AssistantCardWidget(QWidget):
         if name:
             self._name_label.setText(name)
             self._avatar.set_text(name)
-        if a.primary:
-            self._reload_all(select_aid=a.id)
+            self._stack.set_name(a.id, name)
 
     # ══════════════════════════════════════════════════
     #  用户头像（消息身份行显示）
@@ -840,11 +851,9 @@ class AssistantCardWidget(QWidget):
         统一从这里取盘上值，避免各处自己拼参数。
         """
         try:
-            self._memory.set_sections(
-                self._mgr.memory_sections(aid),
-                self._mgr.memory_section_chars(aid),
-                self._mgr.memory_section_quotas(aid),
-            )
+            quotas = self._mgr.memory_section_quotas(aid)
+            self._memory.set_sections(self._mgr.memory_sections(aid), self._mgr.memory_section_chars(aid), quotas)
+            self._memory.set_section_quotas(quotas)
         except Exception as e:
             logger.warning(f"[assistant_hub] 刷新分区卡片失败: {e}")
 
@@ -854,7 +863,6 @@ class AssistantCardWidget(QWidget):
             return
         default = self._mgr.default_memory_sections()
         self._on_memory_sections_changed(default)
-        self._apply_memory_sections(self._active_aid)
 
     def _on_memory_sections_changed(self, sections: list) -> None:
         """分区定义变更：落盘（改名时同步改写 MEMORY.md 旧标题）+ 刷新状态。"""
@@ -873,7 +881,6 @@ class AssistantCardWidget(QWidget):
             self._notify(f"分区已更新（{r.get('count', 0)} 个）")
         # 增删分区会改变同侧平分，卡片角标与标题行摘要都要跟着刷
         self._apply_memory_sections(aid)
-        self._memory.set_section_quotas(self._mgr.memory_section_quotas(aid))
 
     def _on_memory_limits(self, global_chars: int, project_chars: int) -> None:
         """记忆字符上限变更：存助手配置（工具拦截/注入截断即时生效）。"""
@@ -1057,10 +1064,11 @@ class AssistantCardWidget(QWidget):
         a = self._mgr.get(self._active_aid)
         if not a:
             return
+        if a.tool_access == mode:
+            return
         a.tool_access = str(mode or "full")
         self._mgr.update(a)
         self._tool_access.set_mode(a.tool_access)
-        self._notify(f"预置工具已切换为「{mode}」，下一条消息生效")
 
     def _on_view_experience(self, category: str) -> None:
         if not self._active_aid:

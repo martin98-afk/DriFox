@@ -10,15 +10,14 @@ _SCHEMA = {
             "DriFox AI 接管。用户要加提醒或钩子时直接调用本工具 save，自动创建全局配置并热加载。"
             "无需查项目、目录、源码或手写文件。结束时提醒用 kind=hook,event=Stop,name=英文短名,body=提醒指令。"
             "修改时 list 查 ID，再 save、check 试匹配。可 enable/disable、remove 自有提示钩子。"
-            "脚本、HTTP、用户规则只提交草稿。按需 review 本会话结果，反复有用才 pin，观察效果后可 unpin。"
-            "没有新证据就停止。MCP 用 mcp_manage。告知用户变更和范围。"
+            "脚本、HTTP、用户规则只提交草稿。按用户要求用 pin/unpin 调整常用项。MCP 用 mcp_manage。告知用户变更和范围。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "pin", "unpin", "enable", "disable", "save", "check", "remove", "review"],
+                    "enum": ["list", "pin", "unpin", "enable", "disable", "save", "check", "remove"],
                 },
                 "kind": {"type": "string", "enum": ["tool", "skill", "hook"]},
                 "name": {"type": "string", "description": "工具或技能名，钩子用稳定的英文短名或已有 ID"},
@@ -45,7 +44,7 @@ def _impl(tool_ctx, **kwargs):
     service = pool[key] if key in pool else None
     if not callable(service):
         return ToolResult(False, error="当前环境不提供能力接管。")
-    return service(kwargs, denied=tool_ctx.get("denied_tools") or (), session_id=tool_ctx.get("session_id") or "")
+    return service(kwargs, denied=tool_ctx.get("denied_tools") or ())
 
 
 def register(registry):

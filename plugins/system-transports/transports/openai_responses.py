@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """OpenAI Responses API 协议传输器 — 系统插件实现（id="openai_responses"）。
 
-职责边界（与 openai_chat 同一层契约，2026-11-07 Phase 3 从 chat_worker 搬出）：
+职责边界（与 openai_chat 同一层契约，2026-11-07 Phase 3 从 运行时 搬出）：
 - 请求组装：input / instructions / tools / reasoning（effort + summary）/
   max_output_tokens / 认证头
 - 请求发出：OpenAI SDK ``responses.create(stream=True)``
@@ -40,7 +40,7 @@ from drifox_zero.sdk import (
     use,
 )
 
-model_adapter_registry = use("service.conversation_engine:model_adapter_registry")
+model_adapter_registry = use("service.model_service:model_adapter_registry")
 
 # 各网关的思考增量事件名（官方 + 中转兼容）
 _SUMMARY_EVENTS = (
@@ -102,6 +102,8 @@ def _usage_dict(usage: Any) -> Dict[str, Any]:
     completion = int(_ev_get(usage, "output_tokens", 0) or 0)
     total = int(_ev_get(usage, "total_tokens", 0) or 0) or (prompt + completion)
     result: Dict[str, Any] = {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total}
+    if (amount := _ev_get(usage, "cost_usd", None)) is not None:
+        result["cost_usd"] = amount
     # Responses 的 input_tokens 已包含缓存读取量。映射明细即可，不再加到总量。
     cached = cache_read_tokens(usage)
     if cached is not None:
@@ -174,6 +176,69 @@ class _SummaryStream:
             yield from self.emit(item_id, output_index, index, _ev_get(part, "text", ""), snapshot=True)
 
 
+class _OutputText:
+    """按输出项和正文段记录已交付的文本，兼容只给最终快照的网关。"""
+
+    def __init__(self) -> None:
+        self.parts: dict[tuple[int | str | None, int], list[str]] = {}
+        self.ids: dict[int, str] = {}
+        self.last: tuple[int | str | None, int] | None = None
+        self.last_position: tuple[int, int] | None = None
+
+    def bind(self, item_id: str, output_index: int | None) -> None:
+        if item_id and output_index is not None:
+            self.ids[output_index] = item_id
+
+    def emit(
+        self, item_id: str, output_index: int | None, index: int, text: str, *, snapshot: bool
+    ) -> Iterator[StreamEvent]:
+        if not isinstance(text, str) or not text:
+            return
+        self.bind(item_id, output_index)
+        identity = item_id or (self.ids.get(output_index) if output_index is not None else None)
+        key = (identity or output_index, index)
+        # 兼容先传索引或匿名增量，结束快照才给出 ID。每段只能被认领一次。
+        if key[0] is not None and key not in self.parts:
+            previous = (output_index, index)
+            if previous not in self.parts:
+                previous = (None, index)
+            if previous in self.parts:
+                self.parts[key] = self.parts.pop(previous)
+                if self.last == previous:
+                    self.last = key
+        pieces = self.parts.setdefault(key, [])
+        if snapshot:
+            prefix = "".join(pieces)
+            if not text.startswith(prefix):
+                raise StreamInterruptedError("模型最终正文与已接收的增量不一致，已保留已显示的内容。")
+            text = text[len(prefix) :]
+            if not text:
+                return
+        position = (output_index, index) if output_index is not None else None
+        if (pieces and self.last != key) or (position and self.last_position and position < self.last_position):
+            raise StreamInterruptedError("模型正文分段顺序异常，无法按原顺序补全已显示的内容。")
+        pieces.append(text)
+        self.last = key
+        if position:
+            self.last_position = position
+        yield StreamEvent(type="content_delta", text=text)
+
+    @staticmethod
+    def part_text(part: Any) -> str:
+        # 拒答也是面向用户的回复，与普通正文共用按段补齐和去重逻辑。
+        kind = _ev_get(part, "type")
+        if kind == "refusal":
+            return _ev_get(part, "refusal") or ""
+        return (_ev_get(part, "text") or "") if kind == "output_text" else ""
+
+    def complete(self, item: Any, output_index: int | None) -> Iterator[StreamEvent]:
+        if _ev_get(item, "type") != "message":
+            return
+        item_id = str(_ev_get(item, "id") or "")
+        for index, part in enumerate(_ev_get(item, "content") or ()):
+            yield from self.emit(item_id, output_index, index, self.part_text(part), snapshot=True)
+
+
 class _EventStream:
     """StreamEvent 迭代器 + close()（worker 的 _finish_stream_response 会调 close）"""
 
@@ -235,7 +300,19 @@ class OpenAIResponsesTransport:
         if control and "reasoning.summary" in control.unsupported:
             (kwargs.get("reasoning") or {}).pop("summary", None)
 
+        turn = getattr(control, "transport_session", None)
+        if turn:
+            if getattr(turn, "cache_key", None):
+                kwargs.setdefault("prompt_cache_key", turn.cache_key)
+            kwargs["input"] = turn.prepare_images(kwargs["input"], control)
+
         def send():
+            if turn:
+                response = turn.responses(
+                    kwargs, control, (lambda: request_observer(kwargs)) if request_observer is not None else None
+                )
+                if response is not None:
+                    return response
             if control:
                 control.claim()
             limit = min(180.0, control.remaining()) if control else 180.0
@@ -295,6 +372,15 @@ class OpenAIResponsesTransport:
             return True
         return "chatgpt.com/backend-api/codex" in str(llm_config.get("API_URL", "") or "").lower()
 
+    def prewarm_options(self, config, cap):
+        # 不发送会话、工具或用户指令。正式请求的选项不一致时沿用连接并完整发送。
+        options = self.build_request_kwargs(config, [], None, None, None, cap)
+        options.pop("input")
+        options.pop("stream")
+        if self._is_codex_backend(config):
+            options["instructions"] = "Follow the developer message."
+        return options
+
     def build_request_kwargs(
         self,
         llm_config: Dict[str, Any],
@@ -336,6 +422,9 @@ class OpenAIResponsesTransport:
         # 空串是未填写的存量值，视为未设置（发出会被网关判为非法 max_output_tokens）
         if max_output not in (None, ""):
             kwargs["max_output_tokens"] = cap_max_tokens(model, max_output) if callable(cap_max_tokens) else max_output
+        for key in ("prompt_cache_key", "prompt_cache_retention"):
+            if llm_config.get(key):
+                kwargs[key] = llm_config[key]
         if auth_headers:
             kwargs["extra_headers"] = dict(auth_headers)
         return kwargs
@@ -361,9 +450,38 @@ class OpenAIResponsesTransport:
     # ---------- 响应归一（纯形状转换，零 worker 状态） ----------
     def to_events(self, response: Any) -> Iterator[StreamEvent]:
         """Responses 流事件 → StreamEvent。"""
-        call_ids: Dict[str, str] = {}  # item_id → call_id（工具参数增量只带 item_id）
-        done_ids: set = set()  # 防同一 tool_call 重复发 done
+        call_ids: dict[str, str] = {}
+        calls_by_index: dict[int, str] = {}
+        done_ids: set[str] = set()
         summaries = _SummaryStream()
+        body = _OutputText()
+        arguments_by_call: dict[str, str] = {}
+        names_by_call: dict[str, str] = {}
+        initial_arguments: dict[str, str] = {}
+
+        def resolve_call(item_id, index):
+            # 精确 ID 优先。部分兼容端点只返回 output_index，0 也是有效序号。
+            return call_ids.get(item_id) or calls_by_index.get(index) or item_id
+
+        def finish_call(item, index=None):
+            if _ev_get(item, "type") != "function_call":
+                return
+            item_id = str(_ev_get(item, "id") or "")
+            call_id = str(_ev_get(item, "call_id") or resolve_call(item_id, index))
+            if not call_id or call_id in done_ids:
+                return
+            # 结束条目优先，其次为参数结束事件。首包参数只在没有增量时使用。
+            arguments = _ev_get(item, "arguments") or arguments_by_call.get(call_id) or initial_arguments.get(call_id)
+            if not arguments:
+                return
+            done_ids.add(call_id)
+            yield StreamEvent(
+                type="tool_call_done",
+                tool_call_id=call_id,
+                name=str(_ev_get(item, "name") or names_by_call.get(call_id, "")),
+                arguments=str(arguments),
+            )
+
         for event in response:
             etype = str(_ev_get(event, "type", "") or "")
 
@@ -383,72 +501,105 @@ class OpenAIResponsesTransport:
                 yield from summaries.emit(item_id, output_index, index, text, snapshot=done)
                 continue
 
-            if etype == "response.output_text.delta":
-                piece = _ev_get(event, "delta", "") or ""
-                if piece:
-                    yield StreamEvent(type="content_delta", text=piece)
+            if etype in (
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.refusal.delta",
+                "response.refusal.done",
+                "response.content_part.done",
+            ):
+                done = etype.endswith(".done")
+                if etype == "response.content_part.done":
+                    text = body.part_text(_ev_get(event, "part"))
+                elif done:
+                    text = _ev_get(event, "refusal" if etype == "response.refusal.done" else "text")
+                else:
+                    text = _ev_get(event, "delta")
+                yield from body.emit(
+                    str(_ev_get(event, "item_id") or ""),
+                    _ev_get(event, "output_index"),
+                    _ev_get(event, "content_index") or 0,
+                    text,
+                    snapshot=done,
+                )
                 continue
 
             if etype == "response.output_item.added":
                 item = _ev_get(event, "item", None) or {}
+                if _ev_get(item, "type") == "message":
+                    body.bind(str(_ev_get(item, "id") or ""), _ev_get(event, "output_index"))
                 if _ev_get(item, "type") == "function_call":
-                    item_id = str(_ev_get(item, "id", "") or "")
-                    call_id = str(_ev_get(item, "call_id", "") or item_id)
-                    name = str(_ev_get(item, "name", "") or "")
+                    item_id = str(_ev_get(item, "id") or "")
+                    call_id = str(_ev_get(item, "call_id") or item_id)
+                    name = str(_ev_get(item, "name") or "")
+                    index = _ev_get(event, "output_index")
+                    if not call_id:
+                        continue
                     if item_id:
                         call_ids[item_id] = call_id
-                    if name and call_id:
+                    if isinstance(index, int) and index >= 0:
+                        calls_by_index[index] = call_id
+                    if initial := _ev_get(item, "arguments"):
+                        initial_arguments[call_id] = str(initial)
+                    if name:
+                        names_by_call[call_id] = name
                         yield StreamEvent(
                             type="tool_call_begin",
                             tool_call_id=call_id,
                             name=name,
-                            index=int(_ev_get(event, "output_index", -1) or -1),
+                            index=index if isinstance(index, int) else -1,
                         )
                 continue
 
-            if etype == "response.function_call_arguments.delta":
-                item_id = str(_ev_get(event, "item_id", "") or "")
-                piece = _ev_get(event, "delta", "") or ""
-                call_id = call_ids.get(item_id, item_id)
-                if piece and call_id:
+            if etype in ("response.function_call_arguments.delta", "response.function_call_arguments.done"):
+                item_id = str(_ev_get(event, "item_id") or "")
+                call_id = resolve_call(item_id, _ev_get(event, "output_index"))
+                if not call_id or call_id in done_ids:
+                    continue
+                if etype.endswith(".done"):
+                    if arguments := _ev_get(event, "arguments"):
+                        arguments_by_call[call_id] = str(arguments)
+                elif piece := _ev_get(event, "delta"):
+                    initial_arguments.pop(call_id, None)
                     yield StreamEvent(type="tool_args_delta", tool_call_id=call_id, text=piece)
                 continue
 
             if etype == "response.output_item.done":
                 item = _ev_get(event, "item", None) or {}
                 yield from summaries.complete(item, _ev_get(event, "output_index"))
-                if _ev_get(item, "type") == "function_call":
-                    item_id = str(_ev_get(item, "id", "") or "")
-                    call_id = str(_ev_get(item, "call_id", "") or call_ids.get(item_id, item_id))
-                    name = str(_ev_get(item, "name", "") or "")
-                    arguments = str(_ev_get(item, "arguments", "") or "")
-                    if call_id and call_id not in done_ids:
-                        done_ids.add(call_id)
-                        yield StreamEvent(
-                            type="tool_call_done",
-                            tool_call_id=call_id,
-                            name=name,
-                            arguments=arguments,
-                        )
+                yield from body.complete(item, _ev_get(event, "output_index"))
+                yield from finish_call(item, _ev_get(event, "output_index"))
                 continue
 
-            if etype in ("response.completed", "response.incomplete"):
+            if etype in ("response.completed", "response.incomplete", "response.cancelled"):
                 resp = _ev_get(event, "response", None) or {}
                 for output_index, item in enumerate(_ev_get(resp, "output") or ()):
                     yield from summaries.complete(item, output_index)
+                    yield from body.complete(item, output_index)
+                    yield from finish_call(item, output_index)
+                # 部分服务在最终 output 中不再重复工具条目。
+                for call_id in names_by_call:
+                    yield from finish_call({"type": "function_call", "call_id": call_id})
+                # 服务端的图片压缩状态只属于本次响应，回填到下次请求会触发 unsupported parameter。
+                mode = _ev_get(_ev_get(resp, "image"), "context_compression")
+                if mode in ("enabled", "disabled") and (control := current_request()):
+                    control.metrics["image_context_compression"] = mode
                 usage = _usage_dict(_ev_get(resp, "usage", None))
                 if usage:
                     yield StreamEvent(type="usage", usage=usage)
-                yield StreamEvent(
-                    type="finish",
-                    finish_reason="length" if etype == "response.incomplete" else "stop",
-                )
+                reason = "stop"
+                if etype == "response.cancelled":
+                    reason = "cancelled"
+                elif etype == "response.incomplete":
+                    detail = _ev_get(_ev_get(resp, "incomplete_details"), "reason")
+                    reason = "content_filter" if detail == "content_filter" else "length"
+                yield StreamEvent(type="finish", finish_reason=reason)
                 continue
 
             if etype in ("response.failed", "error"):
                 err = _ev_get(event, "error", None)
                 if err is None:
-                    err = _ev_get(_ev_get(event, "response", None) or {}, "error", None)
+                    err = _ev_get(_ev_get(event, "response", None) or {}, "error", None) or event
                 if isinstance(err, dict):
                     message = err.get("message", "")
                     code = err.get("code", "")
@@ -456,7 +607,7 @@ class OpenAIResponsesTransport:
                     message = _ev_get(err, "message", "") or str(err or "")
                     code = _ev_get(err, "code", "") or ""
                 raise StreamInterruptedError(
-                    f"模型响应失败: {message} ({code})",
+                    f"模型响应失败: {message}" + (f" ({code})" if code else ""),
                     retryable=_is_transient_stream_error(code, message),
                 )
 
@@ -472,4 +623,4 @@ class OpenAIResponsesTransport:
 
 def register(registry):
     """插件注册入口（transports 组件，runtime_component_loader 扫描调用）"""
-    registry.register(OpenAIResponsesTransport())
+    registry["model.transport.register"](OpenAIResponsesTransport())

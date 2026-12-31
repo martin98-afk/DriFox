@@ -2,6 +2,8 @@
 """安全中心卡 smoke 测试：实例化 / 配置读写联动 / 名单编辑回调"""
 
 import sys
+import threading
+import weakref
 
 import pytest
 from PyQt5.QtWidgets import QApplication
@@ -26,7 +28,7 @@ def _qapp(_app_keepalive):
 @pytest.fixture
 def isolated_cfg(tmp_path, monkeypatch):
     """隔离 SandboxConfig：单例指向 tmp_path 配置文件（沙箱默认显式开启）"""
-    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig
+    from plugins.tool_backend.toolkit.sandbox import SandboxConfig
 
     SandboxConfig.reset_instance()
     cfg = SandboxConfig(config_path=str(tmp_path / "sandbox_config.json"))
@@ -51,6 +53,68 @@ def _make_card():
     from plugins.qt_frontend.widgets.cards.settings.security_center_card import SecurityCenterCard
 
     return SecurityCenterCard()
+
+
+@pytest.fixture
+def finish_snapshot_scan(monkeypatch, qapp):
+    """用真实后台线程，把扫描完成的时机控制在关闭窗口之前或之后。"""
+    from plugins.qt_frontend.widgets.cards.settings.security_center_card import SecurityCenterCard
+
+    started = threading.Event()
+    released = threading.Event()
+    workers = []
+
+    def scan():
+        workers.append(threading.current_thread())
+        started.set()
+        released.wait(5)
+        return 1, 3 * 1024**3
+
+    def finish():
+        assert started.wait(5)
+        released.set()
+        worker = workers.pop()
+        assert worker is not threading.main_thread()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        qapp.processEvents()
+
+    monkeypatch.setattr(SecurityCenterCard, "_deleted_dir_stats", staticmethod(scan))
+    yield finish
+    released.set()
+
+
+def test_card_released_while_snapshot_scan_and_editor_resize_are_pending(isolated_cfg, finish_snapshot_scan):
+    card = _make_card()
+    card._add_path_entry("whitelist", "sample")
+    ref = weakref.ref(card)
+    card.close()
+    del card
+    # 不依赖后续循环 GC，尤其不能等到下一次 PyQt 原生扩展导入时才析构。
+    assert ref() is None
+    finish_snapshot_scan()
+
+
+def test_parent_teardown_cancels_editor_resize_and_discards_late_snapshot(isolated_cfg, finish_snapshot_scan):
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QWidget
+
+    from plugins.qt_frontend.widgets.cards.settings.security_center_card import SecurityCenterCard
+
+    parent = QWidget()
+    card = SecurityCenterCard(parent)
+    card._add_path_entry("delete_exempt", "sample")
+    sip.delete(parent)
+    finish_snapshot_scan()
+    assert sip.isdeleted(card) and card._snapshot_cache is None
+
+
+def test_queued_snapshot_keeps_full_byte_count(isolated_cfg, finish_snapshot_scan, qtbot):
+    card = _make_card()
+    qtbot.addWidget(card)
+    finish_snapshot_scan()
+    assert card._snapshot_cache == (1, 3 * 1024**3)
+    assert "3072.0 MB" in card.snapshot_label.text()
 
 
 def test_card_instantiates_and_binds_config(isolated_cfg):
@@ -79,6 +143,22 @@ def test_path_list_editor_roundtrip(isolated_cfg):
     assert "D:/other_proj" in isolated_cfg.get("path.whitelist")
     card._remove_path_entry("whitelist", 0)
     assert isolated_cfg.get("path.whitelist") == []
+
+
+def test_list_editor_delete_button_removes_its_own_row(isolated_cfg):
+    from PyQt5.QtWidgets import QPushButton
+
+    card = _make_card()
+    card._add_path_entry("whitelist", "first")
+    card._add_path_entry("whitelist", "second")
+    row = card._path_white._rows_layout.itemAt(1)
+    assert row is not None
+    wrapper = row.widget()
+    assert wrapper is not None
+    button = wrapper.findChild(QPushButton, "sciDelete")
+    assert button is not None
+    button.click()
+    assert isolated_cfg.get("path.whitelist") == ["first"]
 
 
 def test_command_and_network_lists_route_to_config(isolated_cfg):
@@ -161,7 +241,7 @@ def test_job_limits_change_persists_without_restart(isolated_cfg):
     """改动即时落盘：create_quota_job 下次读取即可见（无需重启）"""
     card = _make_card()
     card.job_spins["memory_mb"].setValue(512)
-    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig
+    from plugins.tool_backend.toolkit.sandbox import SandboxConfig
 
     assert SandboxConfig.get_instance().get("job_limits.memory_mb") == 512
 
@@ -291,6 +371,27 @@ def test_snapshot_clear_btn_disabled_when_empty(isolated_cfg, data_dir):
     assert "没有删除备份" in card.snapshot_clear_btn.toolTip()
 
 
+def _answer_snapshot_dialog(card, monkeypatch, label):
+    """真实遮罩的取消和确认都会关闭窗口，不能用 0/1 假定它的返回值。"""
+    from PyQt5.QtCore import QTimer
+    from PyQt5.QtWidgets import QPushButton
+
+    from plugins.qt_frontend.widgets import common_dialogs
+
+    clicks = []
+
+    class Dialog(common_dialogs.ConfirmDialog):
+        def exec_(self):
+            button = next(b for b in self.findChildren(QPushButton) if b.text() == label)
+            button.clicked.connect(lambda: clicks.append(label))
+            QTimer.singleShot(0, button.click)
+            return super().exec_()
+
+    monkeypatch.setattr(common_dialogs, "ConfirmDialog", Dialog)
+    card._on_clear_snapshots()
+    assert clicks == [label]
+
+
 def test_snapshot_clear_requires_confirmation(isolated_cfg, data_dir, monkeypatch):
     """清空必须走二次确认：用户取消 → 文件保留"""
     d = data_dir / "backups" / "deletes"
@@ -302,17 +403,7 @@ def test_snapshot_clear_requires_confirmation(isolated_cfg, data_dir, monkeypatc
     card._on_snapshot_stats_ready(*card._deleted_dir_stats())
     assert card.snapshot_clear_btn.isEnabled() is True
 
-    import plugins.qt_frontend.widgets.common_dialogs as cd
-
-    class _FakeDialog:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-        def exec_(self):
-            return 0  # 用户取消
-
-    monkeypatch.setattr(cd, "ConfirmDialog", _FakeDialog)
-    card._on_clear_snapshots()
+    _answer_snapshot_dialog(card, monkeypatch, "取消")
     assert target.exists(), "用户取消后快照必须保留"
 
 
@@ -324,17 +415,7 @@ def test_snapshot_clear_removes_when_confirmed(isolated_cfg, data_dir, monkeypat
 
     card = _make_card()
     card._on_snapshot_stats_ready(*card._deleted_dir_stats())
-    import plugins.qt_frontend.widgets.common_dialogs as cd
-
-    class _FakeDialog:
-        def __init__(self, **kwargs):
-            pass
-
-        def exec_(self):
-            return 1  # 确认
-
-    monkeypatch.setattr(cd, "ConfirmDialog", _FakeDialog)
-    card._on_clear_snapshots()
+    _answer_snapshot_dialog(card, monkeypatch, "确认")
     assert not d.exists() or not any(d.rglob("*")), "确认后应清空"
     assert card.snapshot_clear_btn.isEnabled() is False
 
@@ -509,7 +590,7 @@ def test_open_backup_dir_reuses_cross_platform_helper(isolated_cfg):
 
 def test_approval_group_defaults(isolated_cfg):
     """默认人工审批持续等待，设置正数超时后默认拒绝，模型跟随主模型。"""
-    from plugins.tool_runtime.toolkit.sandbox import read_approval_policy
+    from plugins.tool_backend.toolkit.sandbox import read_approval_policy
 
     card = _make_card()
     assert card.approval_mode_combo.currentData() == "manual"
@@ -684,7 +765,7 @@ def test_checks_gate_rules_independently_of_execution_settings(isolated_cfg):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 文件工具权限")
 def test_windows_execution_controls_persist_without_os_sandbox(isolated_cfg):
-    from plugins.tool_runtime.toolkit.sandbox import SandboxConfig
+    from plugins.tool_backend.toolkit.sandbox import SandboxConfig
 
     card = _make_card()
     combo = card.file_access_combo
@@ -695,3 +776,26 @@ def test_windows_execution_controls_persist_without_os_sandbox(isolated_cfg):
     assert SandboxConfig(isolated_cfg._path).get("windows_file_access") == "write"
     assert not isolated_cfg.get("os_sandbox.enabled")
     assert card._quota_group.isEnabled()
+
+
+def test_web_and_native_approval_policy_round_trip(isolated_cfg):
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+    from plugins.tool_backend.toolkit.sandbox import read_approval_policy
+
+    card = LLMSettingsCard.__new__(LLMSettingsCard)
+    isolated_cfg.set("approval", {"ai_model": "local|model:7b", "timeout_sec": 0})
+    values = card._security_values()
+    assert values["approval_timeout"] == 0
+    assert values["approval_model"] == "local:model:7b"
+    writers = card._security_writers()
+    writers["approval_model"]("local:next")
+    writers["approval_timeout"]("90")
+    assert read_approval_policy(isolated_cfg)["ai_model"] == "local:next"
+    assert read_approval_policy(isolated_cfg)["timeout_sec"] == 90
+    writers["approval_timeout"]("0")
+    assert card._security_values()["approval_timeout"] == 0
+    writers["os_level"]("read-only")
+    assert isolated_cfg.get("os_sandbox.enabled")
+    assert isolated_cfg.get("os_sandbox.level") == "read-only"
+    writers["os_level"]("off")
+    assert not isolated_cfg.get("os_sandbox.enabled")

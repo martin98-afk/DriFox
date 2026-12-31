@@ -9,7 +9,7 @@ subagent 出口回收（_serialize_for_api revoke_after=True）把 api_messages 
 
 ## 修复
 _make_api_call 在序列化后、传 transport 前做浅拷贝骨架 + revive 物化
-（对称 chat_worker._materialize_for_send），messages 与 api_messages 两路
+（对称 model_exchange._materialize_for_send），messages 与 api_messages 两路
 统一改传物化副本。
 
 ## 断言
@@ -21,11 +21,12 @@ _make_api_call 在序列化后、传 transport 前做浅拷贝骨架 + revive �
 import base64
 import copy
 import hashlib
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
 _PNG_1PX = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -59,7 +60,7 @@ def _build_executor() -> SubAgentExecutor:
         task_description="test",
         llm_config={"API_KEY": "sk-test", "模型名称": "gpt-4o", "API_URL": "https://api.openai.com/v1"},
         agent_manager=None,
-        tool_executor=None,
+        tool_resources=None,
     )
 
 
@@ -70,7 +71,7 @@ def capture_client(monkeypatch):
 
     def _fake_create(**kwargs):
         captured.update(kwargs)
-        return iter([])
+        return iter([SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop")])])
 
     client = MagicMock()
     client.chat.completions.create.side_effect = _fake_create
@@ -204,7 +205,7 @@ class _FakeResponsesTransport:
 def _with_responses_transport(monkeypatch, transport: _FakeResponsesTransport):
     """让 _make_api_call 解析到 fake responses transport（函数内 import 拿模块属性）"""
     monkeypatch.setattr(
-        "plugins.conversation_engine.core.workers.protocol_dispatch.resolve_transport_target",
+        "plugins.model_backend.inference.protocol_dispatch.resolve_transport_target",
         lambda cfg, flags: transport,
     )
 
@@ -291,7 +292,7 @@ def test_responses_path_retry_keeps_materialized_copy(monkeypatch, persist_env):
         second = create_stream()
         return second
 
-    monkeypatch.setattr("plugins.conversation_engine.core.workers.error_handler.create_api_call_with_retry", _fake_retry)
+    monkeypatch.setattr("plugins.model_backend.inference.error_handler.create_api_call_with_retry", _fake_retry)
     executor._make_api_call(_fresh_messages(), llm_config=dict(executor.llm_config))
 
     assert len(transport.calls) == 2, f"应恰好两次尝试（实际 {len(transport.calls)}）"

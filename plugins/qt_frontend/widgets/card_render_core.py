@@ -18,60 +18,25 @@ from functools import lru_cache
 from html import escape, unescape
 from typing import TYPE_CHECKING, Any, List, Optional
 
-if TYPE_CHECKING:
-    from .render.web_skeleton import WebSkeleton
 import orjson as json
 from loguru import logger
 from pygments import highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import TextLexer, get_lexer_by_name
-from PyQt5.QtCore import (
-    QByteArray,
-    QEasingCurve,
-    QElapsedTimer,
-    QObject,
-    QRect,
-    QSize,
-    QThread,
-    QThreadPool,
-    QTimer,
-    QTimerEvent,
-    QUrl,
-    QVariantAnimation,
-    pyqtSignal,
-)
-from PyQt5.QtGui import (
-    QBrush,
-    QFontMetrics,
-    QLinearGradient,
-    QPainterPath,
-    QPen,
-    QTextDocument,
-    QWheelEvent,
-)
-from ..utils.design_tokens import (
-    Animations,
-    BorderRadius,
-    Colors,
-    _get_global_font,
-    current_theme,
-    fade_in_widget,
-    font_size_css,
-    get_unified_scrollbar_style,
-    scale_font_size,
-    scale_icon_size,
-)
+from PyQt5.QtCore import QThreadPool, QUrl
 
+from ..utils.appearance import get_font_family_css
+from ..utils.design_tokens import Animations, BorderRadius, scale_font_size, scale_icon_size
+from ..utils.render_cache import render_cache
+from .card_markdown import new_card_markdown
+
+if TYPE_CHECKING:
+    from .render.web_skeleton import WebSkeleton
 
 # 正文 HTML 的圆角变量串：与 design_tokens.BorderRadius 同源，
 # 保证 Web 侧（消息正文）与 Qt 侧（控件）使用同一套圆角节奏。
 _BORDER_RADIUS_CSS_VARS = BorderRadius.CSS_VARS
-from ..utils.render_cache import render_cache
-from ..utils.appearance import get_font_family_css, get_icon
-from .card_markdown import new_card_markdown
-from .custom_title_bar import CustomTabButton, TabHoverSyncHost, TabIndicatorController
-from .flow_layout import FlowLayout
-from .modules.message_bubble import MessageBubble, ensure_bubble_contrast
+
 
 # 懒渲染占位 QSS（welcome / assistant 两条路径共用，T35 去重）：
 # [PERF L1] 惰性化：原模块级 f-string 在 import 期求值，级联触发 scale_font_size /
@@ -154,10 +119,6 @@ from .render_helpers import (
     get_tool_qrc_prefix,
     render_tool_block,
 )
-from .render_crash_queue import RenderCrashQueue
-from ..dependencies import session_preview
-format_relative_time = session_preview.format_relative_time
-from .simple_hover_tooltip import install_hover_tooltip
 
 # ======== Markdown 实例 ========
 _md_instance = None
@@ -202,7 +163,6 @@ _ASK_INLINE_CODE_PATTERN = re.compile(r"`[^`\n]{1,80}`")
 _ASK_PROTO_CACHE = None
 _CODE_BLOCK_FINAL_PATTERN = re.compile(r"```")
 # 预编译常用正则
-_LINK_DETECTION_PATTERN = re.compile(r"\[[^\[\]]+\]\([^)\s]+\)")
 _CODE_BLOCK_REMOVE_PATTERN = re.compile(r"```[\s\S]*?```", re.DOTALL)
 _MULTIPLE_SPACES_PATTERN = re.compile(r" +")
 _PRE_CONTENT_PATTERN = re.compile(r"<pre[^>]*>(.*?)</pre>", re.DOTALL)
@@ -288,26 +248,50 @@ _unescape_html = unescape  # 别名，保持语义清晰
 # 只预热内置语言。Pygments 首次构造会在类上编译正则，同一语言的别名共用一把初始化锁。
 _LEXER_GUARDS: dict[str, threading.Lock] = {}
 for _aliases in (
-    "python py python3 py3", "javascript js", "typescript ts", "json", "bash sh", "rust rs", "go", "cpp c++"
+    "python py python3 py3",
+    "javascript js",
+    "typescript ts",
+    "json",
+    "bash sh shell zsh",
+    "rust rs",
+    "go golang",
+    "cpp c++",
+    "c",
+    "csharp c# cs",
+    "java",
+    "sql",
+    "powershell pwsh ps1",
+    "css",
+    "yaml",
+    "php",
+    "ruby rb",
 ):
     _LEXER_GUARDS.update(dict.fromkeys(_aliases.split(), threading.Lock()))
 _lexer_warmup: concurrent.futures.Future | None = None
+_lexer_warmup_guard: threading.Lock | None = None
 
 
 def prewarm_history_lexer(text: str) -> None:
     """懒渲染前只看正文开头的第一个代码围栏。线程池只接收语言名，不持有消息或卡片。"""
-    global _lexer_warmup
-    if _lexer_warmup is not None and not _lexer_warmup.done():
-        return
     start = text.find("```", 0, 2048)
     if start < 0:
         return
     end = text.find("\n", start + 3, start + 24)
     if end < 0:
         return
-    language = text[start + 3 : end].strip()
-    if language not in _LEXER_GUARDS or language in _LEXER_CACHE:
-        return
+    prewarm_lexer(text[start + 3 : end].strip())
+
+
+def prewarm_lexer(language: str) -> concurrent.futures.Future | None:
+    """历史和流式共用一个预热任务。只交给后台已知的内置语言。"""
+    global _lexer_warmup, _lexer_warmup_guard
+    language = language.lower()
+    guard = _LEXER_GUARDS.get(language)
+    if guard is None or language in _LEXER_CACHE:
+        return None
+    if _lexer_warmup is not None and not _lexer_warmup.done():
+        # 只有同一语言（含别名）才需要等这次初始化，其他会话不能跟着延迟。
+        return _lexer_warmup if guard is _lexer_warmup_guard else None
     # 首次 submit 可能在切换会话的主线程里等 Python 工作线程启动。
     # 预热只借空闲的 Qt 线程，繁忙时不排队，也不占用 Markdown 正文渲染池。
     pending = concurrent.futures.Future()
@@ -319,16 +303,21 @@ def prewarm_history_lexer(text: str) -> None:
             pending.set_exception(exc)
 
     try:
-        if QThreadPool.globalInstance().tryStart(warm):
+        pool = QThreadPool.globalInstance()
+        if pool is not None and pool.tryStart(warm):
+            _lexer_warmup_guard = guard
             _lexer_warmup = pending
+            return pending
     except RuntimeError:
         pass  # 退出中，正式绘制仍能按需构造。
+    return None
 
 
 def _get_lexer_cached(lang: str):
     """缓存命中直接返回。尚未开始的预热任务不阻塞当前绘制。"""
     if not lang:
         return _TEXT_LEXER
+    lang = lang.lower()
     if (lexer := _LEXER_CACHE.get(lang)) is not None:
         return lexer
     guard = _LEXER_GUARDS.get(lang)
@@ -405,7 +394,9 @@ def _highlight_block_cached(code_text: str, lang: str, formatter) -> str:
     供 _wrap_code_blocks_with_copy_button_web 的 replacer 调用；异常直接上抛，
     由调用侧 try/except 兜底（不缓存失败结果）。
     """
-    lexer = _get_lexer_cached(lang)
+    # 流式语言名还没收全时，Markdown 补齐围栏只产生一个换行。此时没有可
+    # 着色的内容，按残缺语言名查找会同步触发 Pygments 的外部插件扫描。
+    lexer = _TEXT_LEXER if code_text == "\n" else _get_lexer_cached(lang)
     highlighted = highlight(code_text, lexer, formatter)
     pre_match = _PRE_CONTENT_PATTERN.search(highlighted)
     if pre_match:
@@ -434,6 +425,33 @@ def _keep_token_rules(css: str, scope: str) -> list[str]:
     return keep
 
 
+def _readable_token_colors(css: str, style: str) -> str:
+    """只校正内置配色的低对比度前景。每种配色生成时处理一次，同色令牌共享结果。"""
+    from PyQt5.QtGui import QColor
+
+    from ..utils.design_tokens import _contrast_ratio
+
+    if style not in ("friendly", "dracula"):
+        return css
+    light = style == "friendly"
+    # 代码区会透出卡片底色。用稍深的浅底、稍亮的深底为常见主题留余量。
+    background = QColor("#eff1f5" if light else "#282a36")
+
+    @lru_cache(maxsize=64)
+    def readable(ink: str) -> str:
+        color = QColor(ink)
+        if _contrast_ratio(color, background) >= 4.5:
+            return ink
+        for _ in range(12):
+            color = color.darker(110) if light else color.lighter(110)
+            if _contrast_ratio(color, background) >= 4.5:
+                break
+        return color.name()
+
+    # 不改 background-color、边框或字体样式。
+    return re.sub(r"(?<=\scolor: )(#[0-9a-fA-F]{3,6})\b", lambda m: readable(m[1]), css)
+
+
 def get_pygments_css(style_name: str | None = None) -> str:
     """生成当前（或指定）Pygments 风格的 CSS 规则块
 
@@ -453,7 +471,7 @@ def get_pygments_css(style_name: str | None = None) -> str:
             formatter = HtmlFormatter(style=style)
             rules = _keep_token_rules(formatter.get_style_defs(_PYGMENTS_CSS_SCOPE), _PYGMENTS_CSS_SCOPE)
             rules += _keep_token_rules(formatter.get_style_defs(".line-code"), ".line-code")
-            css = "\n".join(rules)
+            css = _readable_token_colors("\n".join(rules), style)
         except Exception as e:  # 风格名拼错 → 降级为空块（代码块退化为无色，不崩）
             logger.warning(f"[pygments] 生成主题 CSS 失败 style={style}: {e}")
             css = ""
@@ -655,10 +673,10 @@ def _unwrap_code_blocks_with_context_links(md_text: str) -> str:
     def replacer(match):
         lang_part = match.group(1) or ""
         code_content = match.group(2)
-        if _LINK_DETECTION_PATTERN.search(code_content) and lang_part not in ("python"):
+        # 只解开旧版操作链接。普通 Markdown 示例里的图片、视频仍是代码。
+        if lang_part != "python" and _CONTEXT_LINK_PATTERN.search(code_content):
             return code_content
-        else:
-            return f"```{lang_part}\n{code_content}```" if lang_part else f"```\n{code_content}```"
+        return match.group(0)
 
     return _CODE_BLOCK_PATTERN.sub(replacer, md_text)
 
@@ -1030,8 +1048,8 @@ def number_ordered_lists(html: str) -> str:
 # ======== 核心逻辑：保留你的原始代码块样式 ========
 def _wrap_code_blocks_with_copy_button_web(
     html: str,
-    icon_prefix: str = None,
-    font_size: int = None,
+    icon_prefix: str | None = None,
+    font_size: int | None = None,
     formatter: object = None,
 ) -> str:
     """包裹代码块为带复制按钮的容器。
@@ -1117,6 +1135,10 @@ def _looks_like_table_separator(line: str) -> bool:
 _FENCE_MARKER_RE = re.compile(r"`{3,}|~{3,}")
 
 
+# 分隔行必有前置表头。先按换行定位候选，避免为含管道符和选项的长脚本拆行。
+_TABLE_DIVIDER_LINE = re.compile(r"\n[^\S\n]*+[|:-][|:\t -]*+[^\S\n]*+(?=\n|\Z)")
+
+
 def _normalize_table_blocks(md_text: str) -> str:
     """给缺失空行的 markdown 表格补前后空行。
 
@@ -1136,7 +1158,9 @@ def _normalize_table_blocks(md_text: str) -> str:
 
     幂等：已经有空行的输入不产生任何改动。
     """
-    if "|" not in md_text:
+    if "|" not in md_text or "-" not in md_text:
+        return md_text
+    if len(md_text) >= 4096 and not _TABLE_DIVIDER_LINE.search(md_text):
         return md_text
     lines = md_text.split("\n")
     out: list = []
@@ -1170,7 +1194,7 @@ def _normalize_table_blocks(md_text: str) -> str:
             continue
         out.append(line)
         i += 1
-    return "\n".join(out)
+    return md_text if len(out) == n else "\n".join(out)
 
 
 # 「裸井号」编号：行首（含列表/引用标记之后）1-6 个 `#` 紧跟非空白字符。
@@ -1193,6 +1217,47 @@ _BARE_HASH_HEADER_PATTERN = re.compile(
 _HTML_RAW_BLOCK_TAG_RE = re.compile(r"<(style|script)\b", re.IGNORECASE)
 
 
+_MARKDOWN_SPECIAL = re.compile(r"[#<`~]")
+
+
+def _fence_close_end(text: str, end: int, marker: str) -> int:
+    """返回顶格、同长度闭栏的行末下标，未闭合返回 -1。"""
+    prefix = "\n" + marker
+    pos = text.find(prefix, end)
+    while pos >= 0:
+        tail = pos + len(prefix)
+        end = text.find("\n", tail)
+        if end < 0:
+            end = len(text)
+        if end == tail or text[tail:end].isspace():
+            return end
+        pos = text.find(prefix, end)
+    return -1
+
+
+def _markdown_scan_lines(text: str):
+    """只产出围栏外的候选行和未闭合的开栏标记。闭栏只能顶格出现，整段代码无需拆行。"""
+    start = 0
+    while special := _MARKDOWN_SPECIAL.search(text, start):
+        start = text.rfind("\n", 0, special.start()) + 1
+        end = text.find("\n", special.start())
+        if end < 0:
+            end = len(text)
+        line = text[start:end]
+        opening = _FENCE_MARKER_RE.match(line.lstrip())
+        if not opening:
+            yield start, line, ""
+            start = end + 1
+            continue
+
+        marker = opening.group()
+        end = _fence_close_end(text, end, marker)
+        if end < 0:
+            yield start, line, marker
+            return
+        start = end + 1
+
+
 def _escape_bare_hash_headers(md_text: str) -> str:
     """把「裸井号编号」转义成字面 `#`，避免被当成 ATX 标题。
 
@@ -1203,36 +1268,31 @@ def _escape_bare_hash_headers(md_text: str) -> str:
     """
     if "#" not in md_text:
         return md_text
-    out: list = []
-    fence_marker = ""
-    raw_tag = ""  # 非空 = 正处于 <style>/<script> 原样块内
-    for line in md_text.split("\n"):
-        stripped = line.strip()
-        if fence_marker:
-            if line.rstrip() == fence_marker:
-                fence_marker = ""
-            out.append(line)
-            continue
-        if opening := _FENCE_MARKER_RE.match(stripped):
-            fence_marker = opening.group()
-            out.append(line)
-            continue
+    # 无围栏和原样 HTML 时，用多行匹配直接处理密集编号列表。
+    if "<" not in md_text and "```" not in md_text and "~~~" not in md_text:
+        return _BARE_HASH_HEADER_PATTERN.sub(lambda m: m["pre"] + "\\" + m["hashes"], md_text)
+    out = []
+    offset = 0
+    raw_tag = ""
+    for start, line, marker in _markdown_scan_lines(md_text):
+        if marker:
+            break
         if raw_tag:
-            out.append(line)
             if f"</{raw_tag}" in line.lower():
                 raw_tag = ""
             continue
-        _raw_m = _HTML_RAW_BLOCK_TAG_RE.search(line)
-        if _raw_m and f"</{_raw_m.group(1).lower()}" not in line.lower():
-            raw_tag = _raw_m.group(1).lower()
-            out.append(line)
-            continue
-        out.append(
-            _BARE_HASH_HEADER_PATTERN.sub(
-                lambda m: m.group("pre") + "\\" + m.group("hashes"), line
-            )
-        )
-    return "\n".join(out)
+        if "<" in line and (raw := _HTML_RAW_BLOCK_TAG_RE.search(line)):
+            if f"</{raw.group(1).lower()}" not in line.lower():
+                raw_tag = raw.group(1).lower()
+                continue
+        if "#" in line and (match := _BARE_HASH_HEADER_PATTERN.match(line)):
+            cut = start + match.start("hashes")
+            out.extend((md_text[offset:cut], "\\"))
+            offset = cut
+    if not out:
+        return md_text
+    out.append(md_text[offset:])
+    return "".join(out)
 
 
 def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
@@ -1254,17 +1314,9 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
     # 与 _last_para_break_outside_fence 同语义）。旧 count("```")%2 看不见 ~~~
     # 围栏：未闭合 ~~~ 图表 fence 既不补闭合也不改标 → 开栏行以裸 <p> 显示、
     # 半截 HTML 直接透传（<style> 污染主文档 DOM）。
-    fence_marker = ""
-    fence_open_line = -1
-    for _li, _line in enumerate(md_text.split("\n")):
-        stripped = _line.strip()
-        if fence_marker:
-            if _line.rstrip() == fence_marker:
-                fence_marker = ""
-        elif opening := _FENCE_MARKER_RE.match(stripped):
-            fence_marker = opening.group()
-            fence_open_line = _li
-    if fence_marker:
+    for start, line, fence_marker in _markdown_scan_lines(md_text):
+        if not fence_marker:
+            continue
         # 流式中间态：末尾未闭合 fence 若是图表语言，改语言标记降级为骨架占位。
         # mermaid：半截源码必然 parse 失败，mermaid 10 失败时会向 body 追加 error
         #   bomb SVG（innerHTML 全量重建清不掉，且占位 id 随内容 hash 变化无法去重，
@@ -1276,16 +1328,12 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
         # 产出等高骨架；fence 闭合后语言标记复原，自动切换为真实图表。
         # html 同样需要骨架：半截 HTML 透传会因标签未闭合破坏页面结构。
         # 插件注册的 fence 也要改标（否则半截源码会被当成品渲染）。
-        lines = md_text.split("\n")
-        stripped = lines[fence_open_line].strip()
-        opening = _CHART_FENCE_OPEN_RE.match(stripped)
+        opening = _CHART_FENCE_OPEN_RE.match(line.strip())
         if opening and _is_render_fence_lang(opening.group(2)):
             lang_token = opening.group(2)
-            lines[fence_open_line] = lines[fence_open_line].replace(
-                lang_token, f"{lang_token}-{'incomplete' if final else 'streaming'}", 1
-            )
-            md_text = "\n".join(lines)
-        md_text += "\n" + fence_marker
+            replacement = line.replace(lang_token, f"{lang_token}-{'incomplete' if final else 'streaming'}", 1)
+            return "".join((md_text[:start], replacement, md_text[start + len(line) :], "\n", fence_marker))
+        return md_text + ("\n" + fence_marker)
     return md_text
 
 
@@ -1296,6 +1344,52 @@ _SVG_WORD_RE = re.compile(r"[sS][vV][gG]")
 _INLINE_SVG_PREFIX = re.compile(r"<[sS][vV][gG]")
 _PARTIAL_SVG_FENCE_RE = re.compile(r" {0,3}(?:`{3,}+|~{3,}+)[^\S\n]*+(?:sv?[^\S\n]*)?\Z", re.I)
 _SVG_TAG = re.compile(r"""<!--.*?(?:-->|\Z)|</?svg(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>""", re.I | re.S)
+
+
+_SVG_TAG_START = re.compile(r"<!--|</?svg(?=[\s/>])", re.I)
+_SVG_BODY_INITIAL = (0, False, -1)
+
+
+def _advance_svg_body(text: str, state: tuple, pos: int, size: int | None = None) -> tuple[int | None, tuple, int]:
+    """保留嵌套深度、未闭合注释及待定标签起点，属性引号仍由全量渲染规则处理。"""
+    depth, in_comment, tag_start = state
+    if size is None:
+        size = len(text)
+    while True:
+        if in_comment:
+            end = text.find("-->", pos, size)
+            if end < 0:
+                return None, (depth, True, -1), max(pos, size - 2)
+            pos = end + 3
+            in_comment = False
+        if tag_start < 0:
+            match = _SVG_TAG_START.search(text, pos, size)
+            if match is None:
+                # 最长的待定前缀是 </svg，下一包的首字符决定它是否为标签。
+                return None, (depth, False, -1), max(pos, size - 5)
+            pos = match.start()
+            if text.startswith("<!--", pos):
+                in_comment = True
+                pos += 4
+                continue
+            tag_start = pos
+        # 属性可能跨越很多分块。只有又出现 > 时才需要解析整个标签。
+        if text.find(">", pos, size) < 0:
+            return None, (depth, False, tag_start), size
+        tag = _SVG_TAG.match(text, tag_start, size)
+        if tag is None:
+            if text.find("<", tag_start + 1, size) < 0:
+                return None, (depth, False, tag_start), size
+            # 未闭合的引号可能使后续标记变成属性内容。整帧回退，保留开头供追加后复核。
+            return None, (), tag_start
+        if text.startswith("</", tag_start):
+            depth -= 1
+        elif not text.startswith("/>", tag.end() - 2):
+            depth += 1
+        pos = tag.end()
+        if depth == 0:
+            return pos, (), pos
+        tag_start = -1
 
 
 def _svg_block_end(text: str, start: int) -> int | None:
@@ -1356,27 +1450,59 @@ def _svg_stream_prefix(text: str, state=None, *, chart_ends=None) -> str:
 
 
 class ChartPrefix:
-    """只为正在输出的最后一个文字块保留已闭合图表，复用切分后的字符串。"""
+    """正在输出的文字块保留已完成的图表，以及未闭合 SVG 的扫描位置。"""
 
     def __init__(self, parts=()):
         self.parts = list(parts)
         self.tags = tuple(_registered_tag_names_safe())
+        self._waiting: tuple[str, int, tuple, int] | None = None
 
-    def split(self, text: str):
+    def remember_svg(self, text: str, cut: int, verified: int = 0) -> bool:
+        """只保留确定的 SVG 开头。已有的图表边界之前不必重扫。"""
+        if os.environ.get("DRIFOX_STREAM_SCAN", "1").strip().lower() in ("0", "false", "no"):
+            return False
+        mark = _SVG_STREAM_MARK.match(text, cut)
+        if mark is None or mark.end() == len(text) or mark.group().lstrip().lower() != "<svg":
+            return False
+        # 从已验证边界检查，避免前面未闭合的属性引号吞入当前标签。
+        from .stream_scan import _advance_svg
+
+        _, pending, _ = _advance_svg(text, (), verified)
+        if not pending or pending[:2] != ("svg", cut):
+            return False
+        self._waiting = (text, cut, pending[2], pending[3])
+        return True
+
+    def split(self, text: str, *, pending_only: bool = False):
         # 闭合围栏可能被下一批追加的字符重新打开。仅当后接换行或仍在末尾时复用。
         start = 0
         tags = tuple(_registered_tag_names_safe())
         if self.tags != tags:
             self.parts.clear()
             self.tags = tags
+            self._waiting = None
         for part in self.parts:
             end = start + len(part)
             if not text.startswith(part, start) or (end < len(text) and text[end] != "\n"):
                 self.parts.clear()
+                self._waiting = None
                 start = 0
                 break
             start = end
 
+        if self._waiting is not None:
+            previous, cut, state, pos = self._waiting
+            self._waiting = None
+            if text.startswith(previous):
+                _, state, pos = _advance_svg_body(text, state, pos)
+                if state:
+                    # 图表仍未结束，之前的正文和图表边界均未改变。
+                    self._waiting = (text, cut, state, pos)
+                    return self.parts, text[start:cut], len(text) - cut
+
+        if pending_only:
+            # 非共享画布只复用仍在接收的图表，完成、改写或语法不确定时重新解析全文。
+            return None
         tail = text[start:]
         ends = []
         visible = _svg_stream_prefix(tail, chart_ends=ends)
@@ -1388,6 +1514,8 @@ class ChartPrefix:
         for end in ends:
             self.parts.append(visible[cursor:end])
             cursor = end
+        if len(visible) < len(tail):
+            self.remember_svg(text, start + len(visible), start)
         return self.parts, visible[cursor:], len(tail) - len(visible)
 
 
@@ -1410,12 +1538,16 @@ def _protect_inline_svg_blocks(md_text: str) -> str:
 
     lines = md_text.split("\n")
     out_lines = []
-    buf: list = []
-    in_svg = False
+    svg_line = -1
+    svg_start = scan_pos = 0
+    state = _SVG_BODY_INITIAL
+    offset = 0
     fence_marker = ""
-    for line in lines:
+    for index, line in enumerate(lines):
+        line_start = offset
+        offset += len(line) + 1
         stripped = line.strip()
-        if not in_svg:
+        if svg_line < 0:
             if fence_marker:
                 if line.rstrip() == fence_marker:
                     fence_marker = ""
@@ -1426,22 +1558,27 @@ def _protect_inline_svg_blocks(md_text: str) -> str:
                 out_lines.append(line)
                 continue
             if re.match(r"<svg(?=[\s/>]|$)", stripped, re.I) and _svg_block_end(stripped, 0) is None:
-                in_svg = True
-                buf = [line]
+                svg_line = index
+                svg_start = scan_pos = line_start
+                state = _SVG_BODY_INITIAL
                 continue
             out_lines.append(line)
-        else:
-            buf.append(line)
-            if "</svg" in stripped.lower() and _svg_block_end("\n".join(buf), 0) is not None:
-                in_svg = False
-                out_lines.append("")
-                out_lines.append("<div>")
-                out_lines.extend(buf)
-                out_lines.append("</div>")
-                out_lines.append("")
-                buf = []
-                continue
-    if in_svg and buf:
+        elif "</svg" in stripped.lower():
+            # 只读到当前候选行末，保留原先对跨行属性、残缺标签和注释的处理。
+            end, state, scan_pos = _advance_svg_body(md_text, state, scan_pos, offset - 1)
+            if end is None:
+                if state:
+                    continue
+                # 引号有歧义时必须复核已经出现的内容。
+                end = _svg_block_end(md_text[svg_start : offset - 1], 0)
+                if end is None:
+                    state, scan_pos = _SVG_BODY_INITIAL, svg_start
+                    continue
+            out_lines.extend(("", "<div>"))
+            out_lines.extend(lines[svg_line : index + 1])
+            out_lines.extend(("</div>", ""))
+            svg_line = -1
+    if svg_line >= 0:
         out_lines.extend(("", "SVG 图表未完整接收。", ""))
     return "\n".join(out_lines)
 
@@ -2074,11 +2211,37 @@ def _is_render_fence_lang(lang: str) -> bool:
 # 开关：环境变量 DRIFOX_RENDER_CHANNEL_AUTO=1 显式启用；未设置 / 其它值一律关闭。
 _RENDER_CHANNEL_AUTO_ENV = "DRIFOX_RENDER_CHANNEL_AUTO"
 
-# 行内/块级 LaTeX：先匹配块级 $$...$$（允许换行），再匹配行内 $...$（不跨行）
-_LATEX_DOLLAR_RE = re.compile(r"\$\$[^\s$][\s\S]*?\$\$|\$\$[\s\S]*?[^\s$][\s\S]*?\$\$|(?<!\$)\$[^\s$]+?\$")
-_LATEX_BRACKET_RE = re.compile(r"\\\[[\s\S]*?\\\]")
-# markdown 图片语法 ![alt](url)
-_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_LATEX_BODY_RE = re.compile(r"[^\s$]")
+_LATEX_INLINE_RE = re.compile(r"(?<!\$)\$[^\s$]+\$")
+
+
+def _has_latex(text: str) -> bool:
+    """只判断有无公式。未闭合时不对正文中的每一个字符重新尝试匹配闭符。"""
+    bracket = text.find("\\[")
+    if bracket >= 0 and text.find("\\]", bracket + 2) >= 0:
+        return True
+    if "$" not in text:
+        return False
+    # 块公式允许跨行和内部美元符。首尾双美元符之间有非空白、非美元字符即存在一组。
+    first = text.find("$$")
+    if first >= 0:
+        last = text.rfind("$$")
+        if first + 2 < last and _LATEX_BODY_RE.search(text, first + 2, last):
+            return True
+    return _LATEX_INLINE_RE.search(text) is not None
+
+
+def _has_markdown_image(text: str) -> bool:
+    """同一右方括号前的所有图片起点共享一次判定。"""
+    start = text.find("![")
+    while start >= 0:
+        end = text.find("]", start + 2)
+        if end < 0:
+            return False
+        if text.startswith("](", end):
+            return text.find(")", end + 2) >= 0
+        start = text.find("![", end + 1)
+    return False
 
 
 def _registered_fence_langs() -> Optional[frozenset]:
@@ -2208,12 +2371,12 @@ def _content_needs_webengine(content: Any) -> bool:
             return True
 
     # LaTeX 公式
-    if _LATEX_DOLLAR_RE.search(text) or _LATEX_BRACKET_RE.search(text):
+    if _has_latex(text):
         _log_render_reason("latex")
         return True
 
     # markdown 正文图片
-    if _MD_IMAGE_RE.search(text):
+    if _has_markdown_image(text):
         _log_render_reason("image")
         return True
 
@@ -2294,7 +2457,15 @@ class LiveFenceScan:
         if text.find("~~~", offset) < 0 and text.find("```", offset) < 0:
             pos, inside = -1, False
         else:
-            pos, inside = _scan_chart_fences(text[offset:])
+            # 围栏状态只取决于含标记的行。长代码块在下一个标记到达前，
+            # 不切片和正则遍历整段正文。保留最后一个标记所在的完整行供缩进、语言判定。
+            limit = len(text)
+            if limit - offset >= 1024:
+                last = max(text.rfind("```", offset), text.rfind("~~~", offset))
+                newline = text.find("\n", last)
+                if newline >= 0:
+                    limit = newline + 1
+            pos, inside = _scan_chart_fences(text[offset:limit])
         # 必须等到整行确定。分包可能补上语言名、另一个反引号或闭合行。
         if not inside:
             if text.endswith("\n"):
@@ -2339,37 +2510,44 @@ def _matches_fence_indent(text: str, opening: int, line_start: int, start: int) 
     return text[indent:opening] == text[line_start:start]
 
 
+def _fence_line_marks(text: str, offset: int = 0):
+    """逐行返回行首、首个围栏候选和换行位置。分别保留两种标记的下标，避免反复搜索长尾。"""
+    ticks = text.find("```", offset)
+    waves = text.find("~~~", offset)
+    while ticks >= 0 or waves >= 0:
+        pos = ticks if waves < 0 or 0 <= ticks < waves else waves
+        end = text.find("\n", pos)
+        yield text.rfind("\n", 0, pos) + 1, pos, end
+        if end < 0:
+            return
+        if 0 <= ticks < end:
+            ticks = text.find("```", end + 1)
+        if 0 <= waves < end:
+            waves = text.find("~~~", end + 1)
+
+
 def _scan_chart_fences(text: str) -> tuple[int, bool]:
     """返回未闭合渲染围栏的起点，以及是否仍在任意围栏内。"""
     marker = ""
     open_pos = -1
-    chart_pos = -1
-    consumed = 0
-    render_langs: dict[str, bool] = {}
-    for match in _CHART_FENCE_MARK_RE.finditer(text):
-        start = match.start()
-        if start < consumed:
-            continue  # 一行只处理首个围栏标记。
-        line_start = text.rfind("\n", 0, start) + 1
-        end = text.find("\n", start)
-        consumed = end if end >= 0 else len(text)
+    lang = ""
+    for line_start, start, end in _fence_line_marks(text):
         if line_start != start and not text[line_start:start].isspace():
             continue
-        stripped = text[start:consumed].strip()
+        stripped = text[start : end if end >= 0 else None].strip()
         if not marker:
             open_pos = start
             opening = _CHART_FENCE_OPEN_RE.match(stripped)
-            marker = opening.group(1) if opening else _FENCE_MARKER_RE.match(stripped).group()
             if opening:
-                lang = opening.group(2)
-                # 只在本次扫描内复用，下一批可立即看到插件注册表的变化。
-                if lang not in render_langs:
-                    render_langs[lang] = _is_render_fence_lang(lang)
-                if render_langs[lang]:
-                    chart_pos = start
+                marker, lang = opening.groups()
+            else:
+                bare = _FENCE_MARKER_RE.match(stripped)
+                assert bare is not None  # 候选已由 _fence_line_marks 验证。
+                marker, lang = bare.group(), ""
         elif stripped == marker and _matches_fence_indent(text, open_pos, line_start, start):
             marker = ""
-            chart_pos = -1
+    # 闭合围栏的语言不影响结果。只为最后仍打开的围栏查询一次当前插件注册表。
+    chart_pos = open_pos if marker and lang and _is_render_fence_lang(lang) else -1
     return chart_pos, bool(marker)
 
 
@@ -3266,7 +3444,7 @@ def _inject_tool_blocks(
     completed: bool = True,
     compact: bool = False,
     heavy_caps=None,
-    suppress: frozenset = None,
+    suppress: frozenset | None = None,
     lazy_body: bool = False,
 ) -> str:
     """注入工具块HTML，类似think块
@@ -3487,146 +3665,96 @@ def _extract_formulas(md_text: str) -> str:
     if "$" not in md_text and "\\(" not in md_text and "\\[" not in md_text:
         return md_text
 
-    segments: list[tuple[bool, str]] = []  # (is_fence, text)
-    buf: list[str] = []
-    in_fence = False
-    fence_marker = ""
-    for line in md_text.split("\n"):
-        stripped = line.strip()
-        if in_fence:
-            buf.append(line)
-            if line.rstrip() == fence_marker:
-                segments.append((True, "\n".join(buf)))
-                buf, in_fence, fence_marker = [], False, ""
-        else:
-            m = _FENCE_MARKER_RE.match(stripped)
-            if m:
-                if buf:
-                    segments.append((False, "\n".join(buf)))
-                buf, in_fence, fence_marker = [line], True, m.group()
-            else:
-                buf.append(line)
-    # 流式半截 fence 到结尾：整段视为 fence，不提取
-    segments.append((in_fence, "\n".join(buf)))
+    if "```" not in md_text and "~~~" not in md_text:
+        return _extract_formulas_in_plain(md_text)
+    parts = []
+    cursor = copied = 0
 
-    return "\n".join(seg if is_fence else _extract_formulas_in_plain(seg) for is_fence, seg in segments)
+    def replace_plain(end: int):
+        nonlocal copied
+        plain = md_text[cursor:end]
+        rendered = _extract_formulas_in_plain(plain)
+        if rendered != plain:
+            parts.extend((md_text[copied:cursor], rendered))
+            copied = end
+
+    for start, end in _fence_spans(md_text, protect_protocol=False):
+        if start > cursor:
+            replace_plain(start - 1)
+        if end < 0:
+            break
+        cursor = end + 1
+    else:
+        if cursor > len(md_text):
+            # 保留旧版闭栏恰在文末时拼入的空尾段。
+            return "".join((*parts, md_text[copied:], "\n"))
+        replace_plain(len(md_text))
+    if not parts:
+        return md_text
+    parts.append(md_text[copied:])
+    return "".join(parts)
 
 
-def _line_tag_pending(line: str, tag: str, pending: bool) -> bool:
-    """单行内按出现顺序推进某注册标签的「未闭合」状态。
+# 保留字面前缀便于跳过正文，同时取得完整开栏，无需对同一位置再次匹配。
+_FENCE_CANDIDATE = re.compile(r"```+|~~~+")
 
-    等价于 ``_has_unclosed_registered_tag`` 的 rfind 语义（即「全文前缀里该标签
-    最后一个事件是否为 open」）。**不能用 open/close 计数比较**：``</mood><mood>``
-    两者计数相等但 rfind 判为未闭合。
-    """
-    open_tag = f"<{tag}>"
-    close_tag = f"</{tag}>"
-    i = 0
-    while True:
-        o = line.find(open_tag, i)
-        c = line.find(close_tag, i)
-        if o == -1 and c == -1:
-            return pending
-        if o != -1 and (c == -1 or o < c):
-            pending = True
-            i = o + len(open_tag)
-        else:
-            pending = False
-            i = c + len(close_tag)
+
+def _fence_spans(text: str, *, protect_protocol: bool):
+    """按原文下标扫描开闭栏。代码正文无需拆行，未闭合的最后一段以 -1 标记。"""
+    tags = _registered_tag_names_safe() if protect_protocol else ()
+    pending = set()
+    think = tool = checked = cursor = 0
+    while candidate := _FENCE_CANDIDATE.search(text, cursor):
+        pos = candidate.start()
+        start = text.rfind("\n", 0, pos) + 1
+        end = text.find("\n", pos)
+        if end < 0:
+            end = len(text)
+        cursor = end + 1
+        if start != pos and not text[start:pos].isspace():
+            continue
+        if protect_protocol:
+            # 前缀包含此前围栏内的标签。只推进上次检查以后新增的区间。
+            if text.find("<", checked, start) >= 0:
+                think += text.count("<think>", checked, start) - text.count("</think>", checked, start)
+                tool += text.count("<tool>", checked, start) - text.count("</tool>", checked, start)
+                for tag in tags:
+                    opened = text.rfind(f"<{tag}>", checked, start)
+                    closed = text.rfind(f"</{tag}>", checked, start)
+                    if opened > closed:
+                        pending.add(tag)
+                    elif closed >= 0:
+                        pending.discard(tag)
+            checked = start
+            if think > 0 or tool > 0 or pending or _PARTIAL_TAG_TAIL_RE.search(
+                text[max(0, start - _PARTIAL_TAG_TAIL_WINDOW) : start]
+            ):
+                continue
+        close = _fence_close_end(text, end, candidate.group())
+        yield start, close
+        if close < 0:
+            return
+        cursor = close + 1
 
 
 def _extract_fenced_code(md_text: str) -> tuple[list[str], str]:
-    """提取完整 fenced code 块为 \x00F<i>\x00 哨兵（inject 免疫保护）。
-
-    背景：_inject_think_cards/_inject_tool_blocks/_inject_tag_cards 全文扫描
-    <think>/<tool>/<tag> 协议标签，不感知 fence——代码示例内容里含协议标签
-    （讨论插件协议、展示调用格式时极常见）会被抽出渲染成假思考卡/工具框，
-    经差量 append 滞留正文底部。fence 跨空行整块产出修复后暴露（旧版尾段
-    产出丢内容反而掩盖了它）；全量渲染管线同样受影响。
-
-    提取后 inject 只作用于 fence 外文本；_restore_fenced_code 在 md.convert
-    前放回原文，fenced_code 正常渲染代码内容（协议标签转义为字面文本）。
-    fence 状态机与 _extract_formulas 同款语义；未闭合 fence（流式中间态，
-    _sanitize_incomplete_markdown 已补闭合，此处兜底）原样放回不提取。
-
-    [PERF] 单遍增量判定：原实现对每个 fence 开栏各调一次
-    ``_has_unclosed_think_or_tool(md_text[:offset])``，内含 4 次全文 str.count
-    + 每注册标签一次全文 rfind + 一次前缀切片拷贝 → O(fences × n) 二次复杂度。
-    实测 1.5MB 文本：60 fence 13ms、200 fence 86ms；而工具块展开
-    （_serve_tool_body → find_tool_segment_by_call_id）每次都要重跑一遍。
-    现改为随行扫描增量维护协议块状态，单次判定降为 O(1)，总复杂度 O(n)。
-
-    状态语义与 ``_has_unclosed_think_or_tool`` 逐项对齐：
-    - think/tool：原实现用 count 比较 → 净计数差分等价；
-    - 注册标签：原实现用 rfind（「最后一个事件是 open」）→ 布尔 pending 等价；
-    - 半截标签：原实现只看前缀尾 _PARTIAL_TAG_TAIL_WINDOW 字符 → 直接切窗口，
-      O(1)，不必构造前缀。
-    状态按「含 fence 内文本的原文前缀」推进（原实现的前缀就是 md_text[:offset]，
-    同样不跳过已提取的 fence），故 fence 内的协议标签也计入。
-    """
+    """以哨兵保护完整代码块，协议块内部及未闭合围栏保持原文。"""
     if "```" not in md_text and "~~~" not in md_text:
         return [], md_text
-
-    tag_names = _registered_tag_names_safe()
-    tag_pending: dict[str, bool] = dict.fromkeys(tag_names, False)
-    tag_open_count = 0
-    think_net = 0
-    tool_net = 0
-
     fences: list[str] = []
-    out_lines: list[str] = []
-    buf: list[str] | None = None
-    fence_marker = ""
-    offset = 0  # 当前行之前累计的字符数（协议块状态取样用）
-    for line in md_text.split("\n"):
-        stripped = line.strip()
-        if buf is None:
-            m = _FENCE_MARKER_RE.match(stripped)
-            # 🐛 孤儿 fence 熔断（2026-10-12 消息卡内容截断根因）：
-            # 开栏时若处于未闭合协议块（<think>/<tool>/注册 tag）内部，
-            # 这是协议块内容里的字面 fence（典型：模型思考里贴代码忘写闭合）。
-            # 此类 fence 绝不能提取：提取的哨兵落在协议块内部，会被后续
-            # _inject_think_cards/_inject_tool_blocks 的协议块替换一并吞掉，
-            # _restore_fenced_code 找不回哨兵 → 从 fence 到文末的全部内容
-            # 永久丢失（历史会话重开同样丢失，"偶尔内容显示不全"根因）。
-            # 放行后 fence 原文留在协议块内，由 think/tool 卡自身处理。
-            if m and not (
-                think_net > 0
-                or tool_net > 0
-                or tag_open_count > 0
-                or _PARTIAL_TAG_TAIL_RE.search(md_text[max(0, offset - _PARTIAL_TAG_TAIL_WINDOW) : offset])
-            ):
-                fence_marker = m.group()
-                buf = [line]
-            else:
-                out_lines.append(line)
-        else:
-            buf.append(line)
-            if line.rstrip() == fence_marker:
-                fences.append("\n".join(buf))
-                out_lines.append(f"\x00F{len(fences) - 1}\x00")
-                buf = None
-
-        # 协议块状态推进（放在 fence 判定之后：原实现取样的是「不含当前行」的
-        # 前缀 md_text[:offset]，与上面判定用的状态口径必须一致）
-        if "<" in line:
-            if "<think>" in line or "</think>" in line:
-                think_net += line.count("<think>") - line.count("</think>")
-            if "<tool>" in line or "</tool>" in line:
-                tool_net += line.count("<tool>") - line.count("</tool>")
-            for tag in tag_names:
-                if f"<{tag}>" in line or f"</{tag}>" in line:
-                    was = tag_pending[tag]
-                    now = _line_tag_pending(line, tag, was)
-                    if now != was:
-                        tag_pending[tag] = now
-                        tag_open_count += 1 if now else -1
-
-        offset += len(line) + 1
-    if buf is not None:
-        # 未闭合 fence：原样放回（流式中间态兜底，语义与 _extract_formulas 一致）
-        out_lines.extend(buf)
-    return fences, "\n".join(out_lines)
+    parts: list[str] = []
+    cursor = 0
+    for start, end in _fence_spans(md_text, protect_protocol=True):
+        if end < 0:
+            break
+        parts.append(md_text[cursor:start])
+        parts.append(f"\x00F{len(fences)}\x00")
+        fences.append(md_text[start:end])
+        cursor = end
+    if not fences:
+        return [], md_text
+    parts.append(md_text[cursor:])
+    return fences, "".join(parts)
 
 
 _FENCED_SENTINEL_RE = re.compile("\\x00F(\\d+)\\x00")
@@ -4262,7 +4390,15 @@ _SKELETON_CACHE_MAX = 48
 # v179：消息分组按需测高，手动折叠遵循桌面减少动效设置。
 # v180：不再缓存旧版追问区块。
 # v181：代码栏共用复制数据，长回复重复测高复用正文摘要。
-_SKELETON_CACHE_VERSION = 181
+# v182：正文视频链接带播放标志。
+# v183：流式列表续写时保留逐字显示中的稳定行。
+# v184：流式有序列表复用已显示的序号行，多位编号向左展开。
+# v185：正文高度报告区分逐字显示和内容丢失。
+# v186：已显示的正文在完成时平滑接续末包，并遵循应用的动效偏好。
+# v187：慢帧下分摊单次长回复的揭示额度，避免首包或末包跳字。
+# v188：慢帧下留出末包的补帧时间，页面挂起后仍及时追上正文。
+# v189：按容器校验流式块，复用富文本追加与实体计数。
+_SKELETON_CACHE_VERSION = 190
 
 
 def _js_literal(value) -> str:
@@ -4572,13 +4708,13 @@ def _extract_closed_segments(md: str, *, start: int = 0):
         # 也计数，与行首状态机口径漂移。
         was_open = fence_open
         if "`" in seg or "~" in seg:
-            for line in seg.split("\n"):
-                stripped = line.strip()
+            for line_start, _, end in _fence_line_marks(seg):
+                line = seg[line_start : end if end >= 0 else None]
                 if fence_open:
                     if line.rstrip() == fence_marker:
                         fence_open = False
                         fence_marker = ""
-                elif opening := _FENCE_MARKER_RE.match(stripped):
+                elif opening := _FENCE_MARKER_RE.match(line.lstrip()):
                     fence_open = True
                     fence_marker = opening.group()
                     fence_start = i
@@ -4684,18 +4820,17 @@ def _render_stable_segment(md_seg: str, compact: bool = False, lazy_body: bool =
 # O(n²)。超过本阈值退回素色，结束后由全量渲染补齐。
 _TAIL_CODE_WRAP_MAX_CHARS = 4000
 
-_TAIL_MD_SYNTAX_RE = re.compile(
-    r"[`*_~\[\]#<>|\\$]"  # 行内/块级 markdown 标记（$ 为公式定界符，一并保守排除）
-    r"|!\["  # 图片
-    r"|https?://"  # 自动链接
-    r"|^\s{0,3}(?:[-+*]|\d+[.)])\s"  # 列表项
-    r"|^\s{0,3}>"  # 引用
-    r"|^\s{0,3}#{1,6}\s"  # 标题
-    r"|^\s{0,3}```"  # 代码围栏
-    r"|^\s{0,3}\|.*\|"  # 表格行
-    r"|^\s{0,3}(?:---+|\*\*\*+)$",  # 分隔线
-    re.MULTILINE,
-)
+# 单字符已经覆盖图片、引用、标题、围栏和表格。行首规则只在有候选标点时扫描。
+_TAIL_MARKER_RE = re.compile(r"[`*_~\[\]#<>|\\$]")
+_TAIL_LINE_RE = re.compile(r"^\s{0,3}(?:(?:[-+]|\d+[.)])\s|---+$)", re.MULTILINE)
+
+
+def _has_tail_markup(text: str) -> bool:
+    if _TAIL_MARKER_RE.search(text) or "http://" in text or "https://" in text:
+        return True
+    if "-" in text or "+" in text or "." in text or ")" in text:
+        return _TAIL_LINE_RE.search(text) is not None
+    return False
 
 
 def _render_plain_tail(text: str) -> str:
@@ -4712,30 +4847,10 @@ def _render_plain_tail(text: str) -> str:
     return "".join(parts)
 
 
-# [P0-候选7] 单槽结果缓存：同输入（len + 首尾 16 字节抽样 + compact）同输出，
-# 纯函数结果缓存天然等价。命中场景：resize 重渲 / 同拍多处调用 / tail 未变的
-# 重复渲染。流式每帧 tail 增长 → 天然 miss，正常转换不受影响。
-# ⚠️ 完整「行内块边界增量缓存」与 _md_to_html_incremental 同族复杂度（需
-# 数百组 fuzz 等价论证），建议二期；现调用侧已有 _TAIL_INLINE_MIN_DELTA(512)
-# + 1.5s 旁路降载（card_viewers），本 memo 补齐重复输入路径。
-_INLINE_TAIL_MEMO: dict = {'key': None, 'out': ''}
-
-
+# 仅保留一帧，以完整文本判等。输入和 HTML 共同计费，避免超长尾帧常驻。
+@render_cache(maxsize=1, max_bytes=512 * 1024)
 def _render_inline_tail(md_text: str, compact: bool = False) -> str:
-    # [审计建议4] 键用全文 sha256：len+首尾抽样对「同长度同首尾、中间不同」
-    # 的输入会结构性假命中（渲染旧内容），hash 后键唯一。O(len) C 级，
-    # 相对 tail convert（markdown 全管线）成本可忽略。
-    key = (
-        compact,
-        hashlib.sha256(md_text.encode('utf-8')).hexdigest() if md_text else '',
-    )
-    memo = _INLINE_TAIL_MEMO
-    if memo['key'] == key:
-        return memo['out']
-    out = _render_inline_tail_uncached(md_text, compact)
-    memo['key'] = key
-    memo['out'] = out
-    return out
+    return _render_inline_tail_uncached(md_text, compact)
 
 
 def _render_inline_tail_uncached(md_text: str, compact: bool = False) -> str:
@@ -4772,7 +4887,7 @@ def _render_inline_tail_uncached(md_text: str, compact: bool = False) -> str:
     # [PERF] 纯文本快路径：无任何 markdown / 公式 / 扩展语法时直接 escape 输出，
     # 跳过下方十余道 O(tail) 扫描与一次完整 markdown 转换。中文正文命中率极高
     # （实测长段落流式下这是主线程最大的单项开销）。
-    if not _TAIL_MD_SYNTAX_RE.search(md_text):
+    if not _has_tail_markup(md_text):
         return _render_plain_tail(md_text)
     safe_md = _sanitize_incomplete_markdown(md_text)
     safe_md = _extract_formulas(safe_md)  # KaTeX 公式提取
@@ -4975,6 +5090,13 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                             if (typeof window._disposeChartNode === 'function') window._disposeChartNode(el);
                         });
                         window.__chartVault.clear();
+                    }
+                    window._dfxCancelToolTransition?.();
+                    // 队列中的折叠操作属于上一张卡，不能在新正文开始显示后再启动。
+                    if (window._animQ) {
+                        clearTimeout(window._animQ.timer);
+                        window._animQ.items.length = 0;
+                        window._animQ.running = false;
                     }
                     // 打字机缓冲（页面仍存活，若上一张卡有未揭示文本必须丢弃）
                     if (typeof window._twReset === 'function') window._twReset();
@@ -5223,6 +5345,23 @@ _TYPEWRITER_JS = """
                     st._boost = false;
                 };
 """
+
+
+@lru_cache(maxsize=3)
+def _stream_follow_js(action: str) -> str:
+    """共用阅读位置判断。action 只传固定脚本，消息和工具数据始终由调用方独立编码。"""
+    return (
+        "window._suppressScrollEvent=true;"
+        "try{"
+        f"if(!window._userScrolledWithin){{{action};}}"
+        "else if(Math.abs(document.body.scrollHeight-document.body.scrollTop-document.body.clientHeight)"
+        f"<{AUTO_SCROLL_THRESHOLD}){{{action};window._userScrolledWithin=false;}}"
+        "window._prevScrollTop=document.body.scrollTop;"
+        "window._autoScrollTime=performance.now();"
+        "}finally{window._suppressScrollEvent=false;}"
+    )
+
+
 _STREAM_APPEND_HELPERS_JS = f"""
             (function() {{
                 // ── 流式占位提示（渲染型 fence 未闭合期间唯一可见反馈）──
@@ -5359,20 +5498,7 @@ _STREAM_APPEND_HELPERS_JS = f"""
                 // 防止用户一次滚轮操作后永久丧失粘性滚底能力。
                 // 用 scrollTop 差值识别用户滚动（替代原 200ms 时间窗，避免
                 // 快速流式时时间窗永不过期导致用户滚轮被永久忽略）。
-                window._suppressScrollEvent = true;
-                if (!window._userScrolledWithin) {{
-                    _autoScrollStreamingBody();
-                }} else {{
-                    var wasAtBottom = Math.abs(document.body.scrollHeight - document.body.scrollTop - document.body.clientHeight) < {AUTO_SCROLL_THRESHOLD};
-                    if (wasAtBottom) {{
-                        _autoScrollStreamingBody();
-                        window._userScrolledWithin = false;
-                    }}
-                }}
-                // 同步 _prevScrollTop，使 delta 检测有正确的基线
-                window._prevScrollTop = document.body.scrollTop;
-                window._autoScrollTime = performance.now();
-                window._suppressScrollEvent = false;
+                {_stream_follow_js("_autoScrollStreamingBody()")}
                 // skipReport：打字机揭示按帧调用，由队列侧节流（见 _twStep）
                 if (!skipReport) reportHeightDebounced();
                 }};  // ── _dfxAppendStreamText 定义结束 ──
@@ -5410,7 +5536,7 @@ _FLIP_JS = """
                     q.running = true;
                     try { it.fn(); } catch (e) {}
                     if (it.dur > 0) {
-                        setTimeout(window._animNext, it.dur);
+                        q.timer = setTimeout(window._animNext, it.dur);
                     } else {
                         window._animNext();
                     }
@@ -5982,7 +6108,7 @@ def clear_global_render_cache():
     _render_markdown_to_html_cached_impl.cache_clear()
     _render_tool_block_content.cache_clear()
     _highlight_block_cached.cache_clear()
-    _INLINE_TAIL_MEMO.update(key=None, out="")
+    _render_inline_tail.cache_clear()
     _skeleton_cache.clear()
 
 
@@ -6196,70 +6322,14 @@ def _resolve_image_src(html_content: str) -> str:
 
 
 def _accent_rgba(accent: str, alpha: float) -> str:
-    """主题 accent hex → 指定 alpha 的 rgba() 字符串。
+    from ..utils.theme_refresh import accent_rgba
 
-    供消息卡 CSS 派生色（边框/微光）使用，随主题切换自动取色，
-    替代历史上按 midnight 深色主题硬编码的 rgba(100,198,255,*)。
-    """
-    h = (accent or "").strip().lstrip("#")
-    if len(h) == 3:
-        h = "".join(c * 2 for c in h)
-    if len(h) == 6:
-        try:
-            return f"rgba({int(h[0:2], 16)}, {int(h[2:4], 16)}, {int(h[4:6], 16)}, {alpha})"
-        except ValueError:
-            pass
-    return f"rgba(100, 198, 255, {alpha})"  # 解析失败兜底：原 midnight 色
+    return accent_rgba(accent, alpha)
 
 
 # ======== 本地 Vendor JS 脚本（离线优先，CDN 降级） ========
 # 图表放大/导出通道 payload b64 上限（与 chart_viewer_card._MAX_PAYLOAD_B64 一致）
 _MAX_CHART_PAYLOAD_B64 = 8 * 1024 * 1024
-_vendor_script_tags_cache: Optional[str] = None
-
-
-def _get_vendor_script_tags() -> str:
-    """构建本地 vendor JS 脚本标签（离线优先，CDN 降级）。
-
-    优先引用本地 plugins/qt_frontend/resources/web/vendor/ 下的 JS 库（离线可用），
-    本地文件缺失时降级为 CDN，确保离线环境 echarts 可用。
-    结果做模块级缓存，避免每次 _load_skeleton 都做文件系统检查。
-    """
-    global _vendor_script_tags_cache
-    if _vendor_script_tags_cache is not None:
-        return _vendor_script_tags_cache
-
-    # PyInstaller 打包后资源可能在 _MEIPASS 下
-    base_dirs = [_PROJECT_ROOT]
-    if hasattr(sys, "_MEIPASS"):
-        base_dirs.append(sys._MEIPASS)
-
-    vendor_libs = [
-        ("plugins/qt_frontend/resources/web/vendor/echarts.min.js", "https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"),
-        (
-            "plugins/qt_frontend/resources/web/vendor/echarts-wordcloud.min.js",
-            "https://cdn.jsdelivr.net/npm/echarts-wordcloud@2/dist/echarts-wordcloud.min.js",
-        ),
-    ]
-
-    tags = []
-    for rel_path, cdn_url in vendor_libs:
-        local_found = False
-        for base in base_dirs:
-            candidate = os.path.join(base, rel_path)
-            if os.path.isfile(candidate):
-                # 用绝对 file:/// URL，确保任何 baseUrl 下都能加载
-                local_url = QUrl.fromLocalFile(candidate).toString()
-                tags.append(f'<script src="{local_url}"></script>')
-                local_found = True
-                break
-        if not local_found:
-            tags.append(f'<script src="{cdn_url}"></script>')
-
-    _vendor_script_tags_cache = "\n        ".join(tags)
-    return _vendor_script_tags_cache
-
-
 _mermaid_vendor_urls_cache: Optional[tuple] = None
 
 
@@ -6270,8 +6340,8 @@ def _get_mermaid_vendor_urls() -> tuple:
         return _mermaid_vendor_urls_cache
 
     base_dirs = [_PROJECT_ROOT]
-    if hasattr(sys, "_MEIPASS"):
-        base_dirs.append(sys._MEIPASS)
+    if (bundle := getattr(sys, "_MEIPASS", None)) is not None:
+        base_dirs.append(bundle)
 
     metrics_url = ""
     mermaid_url = "https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"
@@ -6300,7 +6370,6 @@ def _get_katex_urls() -> tuple:
 
     css 与 js 必须同源：katex.min.css 用相对路径 url(fonts/...) 引字体，
     混用本地 css + CDN js（或反之）会导致字体路径错位。
-    不并入 `_get_vendor_script_tags()`（骨架缓存会让每条消息都背上 vendor），
     由 JS 侧 `_katexEnsure` 首次遇到公式时动态加载，与 mermaid 同策略。
     """
     global _katex_vendor_urls_cache
@@ -6308,8 +6377,8 @@ def _get_katex_urls() -> tuple:
         return _katex_vendor_urls_cache
 
     base_dirs = [_PROJECT_ROOT]
-    if hasattr(sys, "_MEIPASS"):
-        base_dirs.append(sys._MEIPASS)
+    if (bundle := getattr(sys, "_MEIPASS", None)) is not None:
+        base_dirs.append(bundle)
 
     css_url = js_url = ""
     for base in base_dirs:
@@ -6333,11 +6402,7 @@ _echarts_vendor_urls_cache: tuple[str, str] | None = None
 def _get_echarts_vendor_urls() -> tuple:
     """返回 (echarts_url, wordcloud_url)，本地优先、缺失时降级 CDN。
 
-    与 mermaid / KaTeX 同策略：**不并入骨架**。原实现由 `_get_vendor_script_tags()`
-    把 echarts.min.js(1MB) + wordcloud 写进骨架 HTML，而骨架被 `_skeleton_cache`
-    缓存并在卡片间共享 → 每条消息都背上 1MB 的解析与内存开销，哪怕整篇没有一个
-    图表。改为 JS 侧首次遇到 `.echarts-container` 时动态加载，见 `_echartsEnsure`。
-
+    由 `_echartsEnsure` 在首次遇到图表时加载，避免普通消息重复解析脚本。
     wordcloud 是 echarts 插件，必须在 echarts 本体之后加载（顺序强依赖）。
     """
     global _echarts_vendor_urls_cache
@@ -6345,8 +6410,8 @@ def _get_echarts_vendor_urls() -> tuple:
         return _echarts_vendor_urls_cache
 
     base_dirs = [_PROJECT_ROOT]
-    if hasattr(sys, "_MEIPASS"):
-        base_dirs.append(sys._MEIPASS)
+    if (bundle := getattr(sys, "_MEIPASS", None)) is not None:
+        base_dirs.append(bundle)
 
     echarts_url = "https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"
     wordcloud_url = "https://cdn.jsdelivr.net/npm/echarts-wordcloud@2/dist/echarts-wordcloud.min.js"

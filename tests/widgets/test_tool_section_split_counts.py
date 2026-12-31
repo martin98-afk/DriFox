@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.widgets.card_skeleton_source import skeleton_source
+
 _WIDGETS = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets"
 
 
@@ -55,7 +57,7 @@ def test_failure_marker_on_all_render_branches():
 
 def test_failure_marker_on_inline_render_mode(monkeypatch):
     """render_mode="inline" 的紧凑单行卡也要带标记。"""
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
     from plugins.qt_frontend.widgets.render_helpers import render_tool_block
 
     monkeypatch.setattr(ToolRegistry.get_instance(), "get_render_mode", lambda _n: "inline")
@@ -76,7 +78,7 @@ def test_markdown_path_propagates_failure():
 
 
 def _header_js() -> str:
-    src = _src("card_viewers.py")
+    src = skeleton_source()
     start = src.index("function _updateToolSectionHeader()")
     end = src.index("自动展开：流式时有新工具且当前折叠", start)
     return src[start:end]
@@ -204,6 +206,8 @@ def test_native_progress_is_visible_and_retains_reading_position(qtbot):
     render(1)
     first = viewer.findChild(ToolProgressRow)
     qtbot.waitUntil(lambda: not first.visibleRegion().isEmpty())
+    viewer.update_tool_elapsed({"0": 57})
+    assert first.elapsed.isVisible() and first.elapsed.text() == "已运行 57s"
     section = viewer._tool_section
     bar = section._cards_scroll.verticalScrollBar()
     assert bar.maximum() == 0

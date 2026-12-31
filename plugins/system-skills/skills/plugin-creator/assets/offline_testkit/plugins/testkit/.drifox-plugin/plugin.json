@@ -4,6 +4,10 @@
   "system_services": {
     "provides": {
       "action.queue": {
+        "flags": [
+          "guard",
+          "factory"
+        ],
         "level": "low",
         "summary": "窗口动作队列只读（peek 待执行动作）",
         "surfaces": [
@@ -16,7 +20,8 @@
           "get_agent_prompt"
         ],
         "level": "low",
-        "summary": "agent 列表/提示词/管理器",
+        "style": "value",
+        "summary": "读取智能体列表、定义与提示词",
         "surfaces": [
           "tool",
           "ui"
@@ -35,6 +40,27 @@
         ],
         "level": "medium",
         "summary": "失效分支检测缓存并刷新标题栏分支标签（git 分支名变更后调用）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "browser.open": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "请求网页和本地 HTML",
+        "surfaces": [
+          "ui",
+          "tool"
+        ]
+      },
+      "browser.register": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "注册网页和本地 HTML",
         "surfaces": [
           "ui"
         ]
@@ -90,6 +116,36 @@
           "ui"
         ]
       },
+      "context.budget.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 budget_resolvers 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "context.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "context.tier.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 context_tiers 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
       "conversation.activity": {
         "flags": [
           "guard"
@@ -97,6 +153,26 @@
         "level": "medium",
         "style": "value",
         "summary": "跨窗口对话活动通知栈（流开始/工具/提问/授权/完成/错误与会话切换）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "document.preview": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "请求只读文档预览",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "document.preview.register": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "注册只读文档预览",
         "surfaces": [
           "ui"
         ]
@@ -128,6 +204,16 @@
           "ui"
         ]
       },
+      "event.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ]
+      },
       "file.history": {
         "level": "low",
         "summary": "为当前文件工具提交登记可校验的前后版本",
@@ -141,14 +227,54 @@
         ],
         "level": "medium",
         "style": "value",
-        "summary": "打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序",
+        "summary": "打开本地文件与查询接管顺序，接管项通过 ui.slots 的 file:opener 注册",
         "surfaces": [
           "ui"
+        ]
+      },
+      "gateway.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 gateways 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "hook.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "hook.policy.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 hook_policies 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
         ]
       },
       "host.raw": {
         "level": "high",
         "summary": "裸 main_widget / backend 对象引用",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "input.attach": {
+        "flags": [
+          "guard"
+        ],
+        "level": "medium",
+        "summary": "向绑定窗口的草稿添加本地文件，不发送消息",
         "surfaces": [
           "ui"
         ]
@@ -188,6 +314,16 @@
         "summary": "写入输入框文本",
         "surfaces": [
           "ui"
+        ]
+      },
+      "interaction.entry.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "在装配时登记本插件的启动入口",
+        "surfaces": [
+          "runtime"
         ]
       },
       "log.routes": {
@@ -230,6 +366,16 @@
           "ui"
         ]
       },
+      "model.adapter.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 model_adapters 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
       "model.complete": {
         "flags": [
           "guard"
@@ -265,12 +411,32 @@
           "ui"
         ]
       },
+      "model.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ]
+      },
       "model.metadata": {
         "level": "low",
         "summary": "当前模型的 provider/名称/上下文长度/能力元数据",
         "surfaces": [
           "tool",
           "ui"
+        ]
+      },
+      "model.provider.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 providers 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
         ]
       },
       "model.schema": {
@@ -281,11 +447,41 @@
           "ui"
         ]
       },
+      "model.serializer.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 serializers 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
       "model.set": {
         "level": "high",
-        "summary": "设置窗口的供应商与模型（只改窗口实例态，不写全局默认；可按 window_id 定向指定窗口）",
+        "summary": "设置供应商与模型（可按 window_id 和 session_id 指定会话，不写全局默认）",
         "surfaces": [
           "ui"
+        ]
+      },
+      "model.stream.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 stream_sinks 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "model.transport.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 transports 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
         ]
       },
       "net.http": {
@@ -302,6 +498,16 @@
         "summary": "读取并提交指定窗口当前工具授权决定",
         "surfaces": [
           "ui"
+        ]
+      },
+      "permission.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
         ]
       },
       "platform.control": {
@@ -397,7 +603,7 @@
       },
       "plugin.entries": {
         "level": "low",
-        "summary": "侧栏插件条目快照（已分组常驻/插件扩展弹窗）+ 激活 + 方位迁移 + 弹出独立窗口 + 固定标记读写",
+        "summary": "侧栏插件条目快照（已分组常驻/插件扩展弹窗）+ 全量插件与界面位置清单（catalog）+ 激活 + 方位迁移 + 弹出独立窗口 + 固定标记读写",
         "surfaces": [
           "ui"
         ]
@@ -508,6 +714,13 @@
           "ui"
         ]
       },
+      "project.workspace_dialog": {
+        "level": "medium",
+        "summary": "弹出当前项目的工作区设置，由用户选择并确认文件夹，不允许插件指定路径或更改项目名",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "project.write": {
         "level": "high",
         "summary": "切换/新建/归档/导入导出项目与根目录绑定（破坏性，含团队广播）",
@@ -530,6 +743,86 @@
         "level": "medium",
         "style": "value",
         "summary": "提问卡控制：订阅提问生命周期、读取当前题目/已答、驱动倒计时、代用户提交答案",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "runtime.executor.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "在子代理执行器入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "runtime.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "runtime.policy.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 loop_policies 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "runtime.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 agent_runtimes 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "runtime.session.metrics": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "汇总指定会话的运行统计",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "runtime.turn.describe": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "查看轮次所属运行时和状态",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "runtime.turn.metrics": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "按会话和消息轮次读取脱敏统计",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "runtime.turn.subscribe": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "订阅指定轮次的统计变化",
         "surfaces": [
           "ui"
         ]
@@ -632,18 +925,34 @@
             "permission",
             "configure",
             "clear",
-            "close"
+            "close",
+            "rename",
+            "move",
+            "pin",
+            "branch",
+            "truncate",
+            "undo",
+            "interject",
+            "withdraw"
           ],
           "example": "pool[\"session.command\"](\"open\")",
           "examples": {
             "answer": "pool['session.command']('answer', session_id=sid, request_id=rid, call_id=call, answer=text)",
+            "branch": "pool['session.command']('branch', session_id=sid, count=count, expected_seq=seq)",
             "clear": "pool['session.command']('clear', session_id=sid)",
             "close": "pool['session.command']('close', session_id=sid)",
             "configure": "pool['session.command']('configure', session_id=sid, agent=agent)",
+            "interject": "pool['session.command']('interject', session_id=sid, request_id=rid, text=text, turn_id=turn_id)",
+            "move": "pool['session.command']('move', session_id=sid, project=project)",
             "open": "pool['session.command']('open', title='新对话')",
             "permission": "pool['session.command']('permission', session_id=sid, request_id=rid, call_id=call, decision='deny')",
+            "pin": "pool['session.command']('pin', session_id=sid, pinned=True)",
+            "rename": "pool['session.command']('rename', session_id=sid, title='项目进度')",
             "send": "pool['session.command']('send', session_id=sid, text='你好')",
-            "stop": "pool['session.command']('stop', session_id=sid, request_id=rid)"
+            "stop": "pool['session.command']('stop', session_id=sid, request_id=rid)",
+            "truncate": "pool['session.command']('truncate', session_id=sid, count=count, expected_seq=seq)",
+            "undo": "pool['session.command']('undo', session_id=sid, expected_seq=seq)",
+            "withdraw": "pool['session.command']('withdraw', session_id=sid, request_id=rid, text=text, turn_id=turn_id)"
           },
           "signature": "(action, **params)",
           "thread": "Qt 主线程",
@@ -657,6 +966,16 @@
         "summary": "按会话 ID 提交消息、取消、回答提问和处理审批",
         "surfaces": [
           "ui"
+        ]
+      },
+      "session.engine.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 engines 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
         ]
       },
       "session.events": {
@@ -706,6 +1025,35 @@
       "session.history.write": {
         "level": "high",
         "summary": "改写持久化历史（置顶/移动项目/归档/恢复/删除/导入，破坏性）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "session.interaction": {
+        "contract": {
+          "actions": [
+            "pending",
+            "respond"
+          ],
+          "example": "pool['session.interaction']('pending', window_id=scope, session_id=sid)",
+          "signature": "(action, *, window_id, session_id, request_id='', call_id='', decision='', text='')",
+          "version": 1
+        },
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "按客户端、会话、轮次和调用读取或回应待处理的提问与人工审批",
         "surfaces": [
           "ui"
         ]
@@ -760,7 +1108,7 @@
       },
       "session.list": {
         "level": "medium",
-        "summary": "历史会话列表与元数据",
+        "summary": "会话列表与元数据，支持按窗口仅读取打开会话的标题、项目与模型",
         "surfaces": [
           "ui"
         ]
@@ -795,7 +1143,7 @@
       },
       "session.read": {
         "level": "medium",
-        "summary": "当前 session_id 与消息列表（可按 window_id 定向到指定窗口）",
+        "summary": "会话消息与状态（UI 可按 window_id 和 session_id 只读运行状态与实时正文）",
         "surfaces": [
           "tool",
           "ui"
@@ -816,6 +1164,7 @@
         "contract": {
           "example": "pool[\"session.state\"](query=\"protocol\")",
           "examples": {
+            "excerpt": "pool['session.state'](sid, query='excerpt')",
             "options": "pool['session.state'](query='options', provider=provider)",
             "protocol": "pool['session.state'](query='protocol')",
             "sessions": "pool['session.state'](query='sessions')",
@@ -827,7 +1176,8 @@
             "options",
             "sessions",
             "status",
-            "snapshot"
+            "snapshot",
+            "excerpt"
           ],
           "signature": "(session_id=\"\", *, query=\"snapshot\", provider=\"\")",
           "thread": "Qt 主线程",
@@ -846,8 +1196,9 @@
       "session.thread": {
         "level": "high",
         "style": "value",
-        "summary": "创建后台普通会话，读取本会话派发目标的状态与正文并订阅状态变化",
+        "summary": "创建独立后台会话，工具端读取委派结果，UI 端可在后台恢复个人会话",
         "surfaces": [
+          "ui",
           "tool"
         ]
       },
@@ -900,6 +1251,26 @@
         "surfaces": [
           "tool",
           "ui"
+        ]
+      },
+      "storage.implementation.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "随包实现按契约提交存储服务",
+        "surfaces": [
+          "runtime"
+        ]
+      },
+      "storage.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 storages 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
         ]
       },
       "stream.errors": {
@@ -963,6 +1334,16 @@
           "ui"
         ]
       },
+      "team.dispatch": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "从当前发起会话向现任团队 Leader 投递任务",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "team.manage": {
         "flags": [
           "factory"
@@ -981,6 +1362,10 @@
         ]
       },
       "team.read": {
+        "flags": [
+          "guard",
+          "factory"
+        ],
         "level": "low",
         "summary": "团队成员/角色/运行状态",
         "surfaces": [
@@ -1022,16 +1407,14 @@
           "ui"
         ]
       },
-      "tool.execute": {
-        "legacy": [
-          "get_tool_executor"
+      "tool.implementation.register": {
+        "flags": [
+          "entry_only"
         ],
         "level": "high",
-        "style": "value",
-        "summary": "执行任意工具",
+        "summary": "随包实现按契约提交当前领域的服务",
         "surfaces": [
-          "tool",
-          "ui"
+          "runtime"
         ]
       },
       "tool.inject": {
@@ -1043,6 +1426,16 @@
         "surfaces": [
           "tool",
           "ui"
+        ]
+      },
+      "tool.provider.register": {
+        "flags": [
+          "entry_only"
+        ],
+        "level": "high",
+        "summary": "仅在 tools 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
         ]
       },
       "tool.read": {
@@ -1203,6 +1596,16 @@
           "ui"
         ]
       },
+      "ui.provider.connect_local": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "为插件自身注册的本机服务商同步聊天模型，不覆盖手动连接或切换已有选择",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "ui.session_preview": {
         "level": "low",
         "summary": "创建随页面销毁、可锚定到列表行的会话预览卡",
@@ -1230,6 +1633,28 @@
           "ui"
         ]
       },
+      "ui.slots": {
+        "contract": {
+          "actions": [
+            "list",
+            "register",
+            "update",
+            "unregister"
+          ],
+          "example": "pool['ui.slots']('list')",
+          "signature": "(action, *, slot='', entry_id='', **options)",
+          "version": 1
+        },
+        "flags": [
+          "guard",
+          "factory"
+        ],
+        "level": "high",
+        "summary": "发现当前前端的界面槽位，登记或撤回本插件的界面条目",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "ui.tray.notify": {
         "flags": [
           "guard"
@@ -1245,7 +1670,7 @@
           "guard"
         ],
         "level": "medium",
-        "summary": "使用系统浏览器打开 HTTP 或 HTTPS 链接",
+        "summary": "打开 HTTP 或 HTTPS 链接，内置浏览器未接管时使用系统浏览器",
         "surfaces": [
           "ui"
         ]

@@ -24,12 +24,17 @@ def test_chat_review_tab_lifecycle(ui_app, qtbot):
     assert panel.current_tab_id() == view.tab_id
     assert view.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
     assert show_diff_viewer(owner, html) is view
+    owner.input_area.selectAll()
     before = len(owner._attachments)
     assert view.bridge.appendDraft("审阅 x.py（新版第 2 行）", "审阅 x.py（新版第 2 行）\n> new\n请补充边界检查") == ""
-    assert owner.input_area.toPlainText() == "已有草稿"
     assert len(owner._attachments) == before + 1
     added = owner._attachments[-1]
     assert read_context(added) == "审阅 x.py（新版第 2 行）\n> new\n请补充边界检查"
+    # 审阅是追加操作，不能覆盖对话框中选中的文本。发送时引用应展开一次。
+    assert list(owner.input_area.inline_file_paths()) == [added]
+    draft = owner.input_area.toPlainText()
+    assert draft.startswith("已有草稿")
+    assert owner._build_user_text_with_attachments(draft) == "已有草稿\n\n" + read_context(added)
     original_session = owner._current_session_id
     owner._current_session_id = "other-session"
     owner._push_workbench_updates()

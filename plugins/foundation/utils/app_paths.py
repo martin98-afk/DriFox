@@ -26,13 +26,22 @@ def get_app_data_dir() -> Path:
     env_dir = os.environ.get("DRIFOX_DATA_DIR")
     if env_dir:
         path = Path(env_dir)
-        path.mkdir(parents=True, exist_ok=True)
+        # 热路径只查询已存在的目录，避免每次调用都尝试创建并处理 FileExistsError。
+        if not path.is_dir():
+            path.mkdir(parents=True, exist_ok=True)
         return path
     # 开发环境
     if not hasattr(sys, "_MEIPASS") and not getattr(sys, "frozen", False):
         return Path(".drifox")
+    return installed_data_dir()
+
+
+def installed_data_dir() -> Path:
+    """安装版用户目录。开发版仅在共享同一登录的本机凭据时使用。"""
     # macOS .app: 使用 Application Support（用户可写）
     if sys.platform == "darwin":
+        if not hasattr(sys, "_MEIPASS") and not getattr(sys, "frozen", False):
+            return Path.home() / "Library" / "Application Support" / "Drifox" / ".drifox"
         from AppKit import NSApplicationSupportDirectory, NSFileManager, NSUserDomainMask
 
         paths = NSFileManager.defaultManager().URLsForDirectory_inDomains_(
@@ -82,13 +91,17 @@ def normalize_workspace_paths(paths: list[str]) -> list[str]:
 
 def workspace_labels(roots):
     """同名目录按绑定顺序编号，浏览和手动输入使用同一套路径。"""
-    used_names = set()
+    # 名称不会在遍历中释放，同名目录从上次编号继续，同时避开原本带编号的目录。
+    next_number = {}
     for root in roots:
         base = os.path.basename(os.path.normpath(root)) or os.path.splitdrive(root)[0] or "工作区"
+        key = base.casefold()
         name = base
-        number = 2
-        while name.casefold() in used_names:
+        if key in next_number:
+            number = next_number[key]
+            while f"{key} ({number})" in next_number:
+                number += 1
             name = f"{base} ({number})"
-            number += 1
-        used_names.add(name.casefold())
+            next_number[key] = number + 1
+        next_number[name.casefold()] = 2
         yield name, root

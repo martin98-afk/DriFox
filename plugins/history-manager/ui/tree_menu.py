@@ -8,7 +8,7 @@ QLineEdit 拿不到输入法上下文，中文拼音无法组词（只剩原始�
 _ProjectMenu 同一做法）后窗口能成 key window，IME 正常挂载。
 """
 
-from PyQt5.QtCore import QEvent, QEventLoop, QPoint, QRect, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QEventLoop, QPoint, QRect, QSize, Qt, QTimer
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -421,13 +421,12 @@ class PickerPopup(QWidget):
 class _DangerMenuRow(QWidget):
     """危险操作菜单行：QMenu 的 QSS 无法按 QAction 设字色，用自绘行画红字。"""
 
-    clicked = pyqtSignal()
-
-    def __init__(self, label: str, icon_name, parent: QWidget | None = None):
-        super().__init__(parent)
-        self._hover = False
-        self.setAttribute(Qt.WA_Hover, True)
-        self.setCursor(Qt.PointingHandCursor)
+    def __init__(self, label: str, icon_name, menu: QMenu, action: QAction):
+        super().__init__(menu)
+        self._menu = menu
+        self._action = action
+        # 只负责绘制；鼠标必须命中 QMenu，才能和普通行共用高亮与触发路径。
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setFixedHeight(max(32, scale_font_size(13) + 20))
         layout = QHBoxLayout(self)
@@ -449,18 +448,8 @@ class _DangerMenuRow(QWidget):
         )
         layout.addWidget(text, 1)
 
-    def enterEvent(self, event):  # noqa: N802 - Qt 回调
-        self._hover = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):  # noqa: N802 - Qt 回调
-        self._hover = False
-        self.update()
-        super().leaveEvent(event)
-
     def paintEvent(self, event):  # noqa: N802 - Qt 回调
-        if not self._hover:
+        if self._menu.activeAction() is not self._action:
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
@@ -469,27 +458,16 @@ class _DangerMenuRow(QWidget):
         painter.drawRoundedRect(self.rect(), 8, 8)
         painter.end()
 
-    def mouseReleaseEvent(self, event):  # noqa: N802 - Qt 回调
-        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
-            self.clicked.emit()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
 
-
-def _add_danger_action(menu: QMenu, item: dict, root: QMenu) -> None:
-    """危险操作项：自绘 QWidgetAction，点击后回写 picked_index 供调用方取用。"""
-    row = _DangerMenuRow(str(item.get("label") or ""), item.get("icon"), menu)
-    index = item.get("index")
-
-    def _pick():
-        root.picked_index = index
-        menu.close()
-
-    row.clicked.connect(_pick)
+def _add_danger_action(menu: QMenu, item: dict) -> None:
     action = QWidgetAction(menu)
+    label = str(item.get("label") or "")
+    action.setText(label.replace("&", "&&"))
+    action.setData(item.get("index"))
+    row = _DangerMenuRow(label, item.get("icon"), menu, action)
     action.setDefaultWidget(row)
     menu.addAction(action)
+    menu.hovered.connect(row.update)
 
 
 def _apply_icon(action: QAction, item: dict) -> None:
@@ -534,7 +512,7 @@ def _fill_menu(menu: QMenu, entries: list, root: QMenu, style: str) -> None:
                 action.setChecked(bool(item["checked"]))
             continue
         if item.get("danger"):
-            _add_danger_action(menu, item, root)
+            _add_danger_action(menu, item)
             continue
         action = QAction(item["label"].replace("&", "&&"), menu)
         action.setData(item.get("index"))

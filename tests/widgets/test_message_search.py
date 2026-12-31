@@ -277,6 +277,8 @@ def test_search_bar_is_owned_tool_window_for_gl_overlay(qapp):
     assert bar.isWindow()
     assert bar.parentWidget() is parent
     assert bar.windowFlags() & Qt.Tool
+    assert bar.windowFlags() & Qt.NoDropShadowWindowHint
+    assert bar.testAttribute(Qt.WA_TranslucentBackground)
     parent.move(20, 30)
     parent.resize(640, 480)
     area = QWidget(parent)
@@ -287,6 +289,59 @@ def test_search_bar_is_owned_tool_window_for_gl_overlay(qapp):
     OpenAIChatToolWindow._position_message_search_bar(win)
     assert bar.geometry().topLeft() == area.mapToGlobal(QPoint(10, 6))
     assert bar.width() == 480
+    bar.show_search()
+    image = bar.grab().toImage()
+    for x in (0, image.width() - 1):
+        for y in (0, image.height() - 1):
+            assert image.pixelColor(x, y).alpha() == 0
+    # 透明顶层窗口仍须画出完整的底色与圆角边框。
+    assert image.pixelColor(image.width() // 2, 0).alpha() > 0
+    assert image.pixelColor(image.width() // 2, 3).alpha() >= 230
+    bar.reset_search()
+
+
+def test_find_uses_full_answer_coordinates_and_skips_reasoning(search_page):
+    from plugins.qt_frontend.widgets.message_search import search_highlight_script
+
+    load, js = search_page
+    load(
+        "<style>body{position:fixed;top:-2100px;margin:0}</style>"
+        '<div data-block-kind="reasoning">搜索</div><p>搜索一</p><p style="margin-top:3200px">搜索二</p>'
+    )
+    js("document.documentElement.classList.add('dfx-full-card')")
+    for index, shift in ((1, 2100), (0, 0), (1, 1850)):
+        js(f"document.body.style.top='-{shift}px'")
+        top = js(search_highlight_script("搜索", index))
+        assert (
+            js("document.querySelector('[data-dfx-find-active]').parentNode.textContent") == ("搜索一", "搜索二")[index]
+        )
+        assert top == pytest.approx(
+            js(f"document.querySelectorAll('p')[{index}].firstChild.getBoundingClientRect().top") + shift
+        )
+
+
+def test_find_reveals_only_missing_tool_result_and_removes_excerpt(search_page):
+    from plugins.qt_frontend.widgets.message_search import search_highlight_script
+
+    load, js = search_page
+    load(
+        '<div class="tool-block" data-tool-call-id="read"><span class="tool-result-preview">fox</span></div>'
+        '<div class="tool-block" data-tool-call-id="log"><div class="tool-block__body"><pre>fox</pre></div></div>'
+    )
+    original = js("document.body.innerHTML")
+    text = "fox" + "第一行\n" * 10000 + "<img>FOX 尾部"
+    for tool in ("read", "log"):
+        assert js(search_highlight_script("fox", 1, tool, text)) is not None
+        assert js("document.querySelectorAll('.dfx-find-excerpt').length") == 1
+        assert js("document.querySelector('.dfx-find-excerpt').textContent") == "…第一行\n<img>FOX 尾部"
+        assert not js("!!document.querySelector('img')")
+        assert js("document.querySelector('[data-dfx-find-active]').textContent") == "FOX"
+    assert js(search_highlight_script("fox", 0, "log", text)) is not None
+    assert not js("!!document.querySelector('.dfx-find-excerpt')")
+    assert js("!!document.querySelector('pre [data-dfx-find-active]')")
+    js(search_highlight_script("fox", 0, "read", "fox"))
+    js(search_highlight_script("", -1))
+    assert js("document.body.innerHTML") == original
 
 
 def test_dense_results_preserve_tool_and_batch_offsets():
@@ -553,7 +608,11 @@ def test_search_progress_retargets_without_moving_the_input(qtbot, monkeypatch):
         ("AbA" * 1501, "aba", 1501),
         ("a" * 1025, "Aa", 512),
         ("İ ı i I " * 300, "i", 1200),
+        ("🐾 错误码 ERR " * 1200, "错误码 err", 1200),
+        ("日志 İ 日志 ı 日志 i 日志 I " * 300, "日志 i", 1200),
     ],
+    # Windows 的 PYTEST_CURRENT_TEST 不能包含超过 32767 个字符的测试 ID。
+    ids=["emoji", "latin", "overlap", "turkish", "mixed", "mixed-turkish"],
 )
 def test_user_search_counts_beyond_highlight_limit(qtbot, text, query, total):
     from plugins.qt_frontend.widgets.message_search import highlight_user_text

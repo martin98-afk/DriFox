@@ -15,11 +15,14 @@
     "services": true
   },
   "capabilities": [
-    "service.conversation_engine:agents",
-    "service.conversation_engine:chat_engine",
-    "service.conversation_engine:chat_session",
-    "service.conversation_engine:engine_registry",
-    "service.conversation_engine:session_hooks",
+    "service.session_service:agents",
+    "service.session_service:chat_engine",
+    "service.session_service:chat_session",
+    "service.session_service:engine_registry",
+    "service.model_service:provider_profiles",
+    "service.model_service:provider_registry",
+    "service.session_service:session_hooks",
+    "service.session_service:connect",
     "service.extension_host:host",
     "service.extension_host:host_service",
     "service.extension_host:plugin_config_store",
@@ -37,9 +40,9 @@
     "service.system-im:platforms",
     "service.system-im:send",
     "service.system-im:sessions",
-    "service.tool_runtime:executors",
-    "service.tool_runtime:sandbox",
-    "service.tool_runtime:sandbox_config"
+    "service.tool_service:resources",
+    "service.tool_service:sandbox",
+    "service.tool_service:sandbox_config"
   ],
   "system_services": {
     "sdk": {
@@ -102,6 +105,16 @@
         "surfaces": [
           "ui"
         ]
+      },
+      "gateway.register": {
+        "level": "high",
+        "summary": "仅在 gateways 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
       }
     },
     "components": {
@@ -124,7 +137,14 @@
       "frontend.appearance",
       "frontend.sync",
       "frontend.theme_mode"
-    ]
+    ],
+    "registrations": {
+      "gateways": {
+        "turn_bound": false,
+        "capability": "gateway.register",
+        "registry": "gateway_platform_registry.GatewayPlatformRegistry"
+      }
+    }
   },
   "reload_paths": {
     "auth": [

@@ -1,51 +1,96 @@
 # -*- coding: utf-8 -*-
-"""有界缓存放置点：被多个 viewer（webview / qt 渲染通道）共享的无界缓存治理件。
+"""聊天渲染和预览图的有界缓存。纯数据结构不加载 Qt 或 Servo。"""
 
-放独立模块的原因：card_viewers.py 顶部拉 QWebEngineWidgets，而 qt 渲染通道
-（markdown_block_viewer）的存在意义就是脱离 WebEngine 依赖——若从 card_viewers
-import 本类会把 WebEngine DLL 链拉进 Qt 通道，故此处只放无依赖的纯数据结构。
-"""
+import sys
 from collections import OrderedDict
-from typing import Dict
+from collections.abc import MutableMapping
 
-# [B2] 工具 markdown 懒缓存条目上限：写入方在 MessageCard 直接 []= 追加，
-# 只能以有界 dict 收敛。取 32 ≈ 单轮工具块数粗估（≤11）的 3 倍余量，且每轮
-# 流式结束已有 clear()，单轮内条目数 = 实际工具块数，正常使用永不触发淘汰；
-# 触发时淘汰后果仅是命中缺失后按需重转换（content_to_markdown 单块，等价
-# 输出，毫秒级）。
+# 工具 Markdown 是从原始消息生成的派生内容。长 diff、图表和多字节字符也按占用计费。
 _MAX_TOOL_MD_ENTRIES = 32
+_MAX_TOOL_MD_BYTES = 2 * 1024 * 1024
 
 
 class _BoundedToolMdCache(dict):
-    """[B2] 有界工具 markdown 缓存：写入超上限按插入序淘汰最旧键。
+    """按 FIFO 释放派生内容，批量写入也须经过 __setitem__ 的预算检查。"""
 
-    读路径（MessageCard cache.get）不经本类维护热序（FIFO 可接受：读侧在
-    禁区文件，写侧有界是唯一可行位）；淘汰发生在超上限写入时。
-    """
+    # dict 的这些内置方法绕过 __setitem__，改用映射协议实现。
+    update = MutableMapping.update
+    setdefault = MutableMapping.setdefault
+
+    def __init__(self, *args, **kwargs):
+        if args or kwargs:
+            self.update(*args, **kwargs)
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def _store(self, key: str, value: str, *, evict: bool) -> None:
+        if _MAX_TOOL_MD_ENTRIES <= 0 or (not evict and len(self) >= _MAX_TOOL_MD_ENTRIES):
+            return
+        size = sys.getsizeof(key) + sys.getsizeof(value)
+        # 字符串交给 orjson 后可能多出 UTF-8 缓存，每字符至多再占 4 字节。
+        # 按累计写入量保守估算，覆盖和删除都不减。只有可能超预算时才逐项精算，
+        # 避免拿删除时已经增长的大小冲减旧账，也兼容热更新前没有计数的实例。
+        admitted = size + (getattr(self, "_admitted", _MAX_TOOL_MD_BYTES) if self else 0)
+        if admitted * 5 > _MAX_TOOL_MD_BYTES:
+            admitted = 0
+            for other, text in self.items():
+                if other == key:
+                    # 更新已有项时 dict 仍保留原键及其 UTF-8 缓存。
+                    size = sys.getsizeof(other) + sys.getsizeof(value)
+                else:
+                    admitted += sys.getsizeof(other) + sys.getsizeof(text)
+            if size > _MAX_TOOL_MD_BYTES:
+                self.pop(key, None)
+                return
+            admitted += size
+            if not evict and admitted > _MAX_TOOL_MD_BYTES:
+                return
+        if admitted > _MAX_TOOL_MD_BYTES:
+            for oldest in tuple(self):
+                if oldest != key:
+                    admitted -= sys.getsizeof(oldest) + sys.getsizeof(self.pop(oldest))
+                    if admitted <= _MAX_TOOL_MD_BYTES:
+                        break
+        elif len(self) >= _MAX_TOOL_MD_ENTRIES and key not in self:
+            self.pop(next(iter(self)))
+        super().__setitem__(key, value)
+        self._admitted = admitted
 
     def __setitem__(self, key, value) -> None:
-        if key not in self and len(self) >= _MAX_TOOL_MD_ENTRIES:
-            del self[next(iter(self))]  # dict 保插入序：最早键即最旧
-        super().__setitem__(key, value)
+        self._store(key, value, evict=True)
+
+
+def remember_tool_markdown(cache: dict, key: str, value: str) -> None:
+    """顺序回放只填空位，否则前几条未命中会逐个挤掉后面本可命中的工具。"""
+    if isinstance(cache, _BoundedToolMdCache):
+        cache._store(key, value, evict=False)
+    else:
+        cache[key] = value
 
 
 class _BoundedLRUCache(OrderedDict):
-    """[A3-2] 有界 LRU 缓存：写入超上限淘汰最旧（最久未触碰），命中触碰热序。
-
-    用于缩略图一类「键=路径、值=QPixmap」的存活期内只增缓存（读侧同文件
-    可触碰热序，与 _BoundedToolMdCache 的 FIFO 不同）。
-    """
+    """读写命中时更新顺序，超限后淘汰最久未使用的项。"""
 
     def __init__(self, max_entries: int = 32):
         super().__init__()
         self._max_entries = max_entries
 
     def __setitem__(self, key, value) -> None:
+        if self._max_entries <= 0:
+            return
         if key in self:
             self.move_to_end(key)
         elif len(self) >= self._max_entries:
             self.popitem(last=False)
         super().__setitem__(key, value)
+
+    def copy(self):
+        # OrderedDict.copy 会用默认容量 32 重新插入，丢失较大缓存的早期条目。
+        clone = type(self)(self._max_entries)
+        clone.update(self)
+        return clone
 
     def get(self, key, default=None):
         if key in self:

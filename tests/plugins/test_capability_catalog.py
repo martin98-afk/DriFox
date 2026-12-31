@@ -1,22 +1,52 @@
 # -*- coding: utf-8 -*-
 """能力目录：全量定义完整性 / 命名空间 / 别名 / 通配展开 / 旧键映射。"""
 
+import json
 import re
+from pathlib import Path
+from types import SimpleNamespace
 
-import pytest
+_HIGH_UI_OPERATIONS = {
+    "browser.register",
+    "document.preview",
+    "document.preview.register",
+    "runtime.session.metrics",
+    "runtime.turn.describe",
+    "runtime.turn.metrics",
+    "runtime.turn.subscribe",
+    "team.dispatch",
+}
 
 
 def test_catalog_size_and_ids():
     from drifox_zero.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 133
+    # 独立核对随包清单，防止漏载插件、同名替换或错误归属被总数掩盖。
+    expected = {}
+    for path in (Path(__file__).resolve().parents[2] / "plugins").glob("*/.drifox-plugin/plugin.json"):
+        manifest = json.loads(path.read_bytes())
+        for cid, item in manifest.get("system_services", {}).get("provides", {}).items():
+            assert cid not in expected, (path, cid)
+            expected[cid] = (manifest["name"], item["level"], frozenset(item["surfaces"]))
+    assert {
+        cid: (catalog.OWNERS[cid], spec.level.value, spec.surfaces) for cid, spec in catalog.CATALOG.items()
+    } == expected
+    assert {"interaction.entry.register", "runtime.executor.register"} <= catalog.FLAGS["entry_only"]
+    assert _HIGH_UI_OPERATIONS | {"browser.open", "input.attach"} <= catalog.FLAGS["guard"]
+    assert catalog.CATALOG["browser.open"].surfaces == {"ui", "tool"}
+    assert catalog.CATALOG["input.attach"].level.value == "medium"
+    assert catalog.CATALOG["project.workspace_dialog"].surfaces == {"ui"}
+    assert catalog.CATALOG["project.workspace_dialog"].level.value == "medium"
     assert catalog.CATALOG["ui.card.show"].surfaces == {"ui", "tool"}
     assert catalog.CATALOG["log.routes"].surfaces == {"tool"}
     for cid in (
+        *_HIGH_UI_OPERATIONS,
+        "input.attach",
         "plugin.config.reset",
         "plugin.tools.manage",
         "platform.status",
         "project.roots",
+        "ui.provider.connect_local",
         "ui.post",
         "ui.tray.notify",
         "ui.welcome.refresh",
@@ -25,7 +55,7 @@ def test_catalog_size_and_ids():
     assert catalog.CATALOG["team.member.open"].surfaces == {"ui"}
     assert catalog.CATALOG["team.member.open"].level.value == "medium"
     assert catalog.CATALOG["ui.session_preview"].surfaces == {"ui"}
-    for cid in ("session.active", "session.approval", "plugin.preferences", "ui.panels"):
+    for cid in ("session.active", "session.approval", "plugin.preferences", "ui.panels", "ui.slots"):
         assert catalog.CATALOG[cid].surfaces == {"ui"}
     assert catalog.CATALOG["input.suggest"].surfaces == {"ui"}
     assert catalog.CATALOG["input.suggest"].level.value == "medium"
@@ -46,12 +76,41 @@ def test_catalog_size_and_ids():
         assert spec.summary.strip(), cid
 
 
+def test_agent_read_returns_a_query_object_on_both_surfaces(monkeypatch):
+    from drifox_zero.capabilities import bootstrap, catalog
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    role = SimpleNamespace(name="helper", prompt="original")
+    manager = SimpleNamespace(list_agents=lambda: [role], get_agent=lambda _: role)
+    host = SimpleNamespace(
+        backend=SimpleNamespace(agent_manager=manager), _builtin_tools=SimpleNamespace(_agent_manager=manager)
+    )
+    registry = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "_instance", registry)
+    monkeypatch.setattr(bootstrap, "_READY", {})
+    try:
+        for surface in ("ui", "tool"):
+            bootstrap.ensure_registered(surface)
+            pool = registry.build_pool(plugin="reader", host=host, surface=surface, declared={"agent.read"})
+            agents = pool["agent.read"]
+            assert not callable(agents)
+            agents.list_agents()[0].prompt = "edited"
+            assert agents.get_agent("helper").prompt == "original"
+            assert pool.legacy("get_agent_prompt", "agent.read")("helper") == "original"
+        assert catalog.CATALOG["agent.read"].value_style == "value"
+    finally:
+        registry.clear()
+
+
 def test_every_surface_valid():
     from drifox_zero.capabilities import catalog
 
     for cid, spec in catalog.CATALOG.items():
         assert spec.surfaces, cid
-        assert spec.surfaces <= {"ui", "tool"}, cid
+        if cid in catalog.FLAGS["entry_only"]:
+            assert spec.surfaces == {"runtime"} and cid not in catalog.expand(["*"])
+        else:
+            assert spec.surfaces <= {"ui", "tool"}, cid
 
 
 def test_high_level_set_is_stable():
@@ -61,21 +120,50 @@ def test_high_level_set_is_stable():
 
     high = {cid for cid, s in catalog.CATALOG.items() if s.level is CapabilityLevel.HIGH}
     assert high == {
+        *_HIGH_UI_OPERATIONS,
+        "browser.open",
+        "interaction.entry.register",
+        "runtime.executor.register",
+        "context.budget.register",
+        "context.tier.register",
+        "gateway.register",
+        "hook.policy.register",
+        "model.adapter.register",
+        "model.provider.register",
+        "model.serializer.register",
+        "model.stream.register",
+        "model.transport.register",
+        "runtime.policy.register",
+        "runtime.register",
+        "session.engine.register",
+        "storage.register",
+        "context.implementation.register",
+        "model.implementation.register",
+        "permission.implementation.register",
+        "session.implementation.register",
+        "hook.implementation.register",
+        "runtime.implementation.register",
+        "tool.implementation.register",
+        "event.implementation.register",
+        "storage.implementation.register",
+        "tool.provider.register",
         "model.config",
         "session.manage",
         "app.restart",
         "capability.manage",
+        "ui.provider.connect_local",
         "permission.control",
         "tool.inject",
-        "tool.execute",
         "subagent.run",
         "engine.session",
         "engine.session.resume",
         "session.background",
         "session.active",
         "session.approval",
+        "session.interaction",
         "plugin.preferences",
         "ui.panels",
+        "ui.slots",
         "session.command",
         "session.state",
         "session.events",
@@ -131,7 +219,6 @@ def test_legacy_map_covers_engine_host_keys():
     from drifox_zero.capabilities import catalog
 
     expected = {
-        "get_tool_executor",
         "get_agent_manager",
         "get_agent_prompt",
         "set_workdir",
@@ -157,11 +244,10 @@ def test_expand_wildcards_and_aliases():
     assert catalog.expand(["tool.*"]) == {
         "tool.read",
         "tool.inject",
-        "tool.execute",
         "tool.register",
         "tool.unregister",
     }
-    assert catalog.expand(["*"]) == set(catalog.CATALOG)
+    assert catalog.expand(["*"]) == set(catalog.CATALOG) - catalog.FLAGS["entry_only"]
     # A3 时代扁平名别名已退役：不再自动展开，原样保留（池构建时不可用）
     assert catalog.expand(["lsp"]) == {"lsp"}
     assert catalog.expand([]) == frozenset()

@@ -43,9 +43,9 @@ def _fetch_models(config):
     return [str(r["id"]) for r in (rows or []) if isinstance(r, dict) and r.get("id")]
 
 
-def register(registry):
+def register(pool):
     """注册 Anthropic 服务商定义"""
-    registry.register(
+    pool["model.provider.register"](
         ProviderDef(
             name="Anthropic",
             icon="anthropic",
@@ -63,7 +63,8 @@ def register(registry):
                 "claude-sonnet-5-5",
                 "claude-opus-5-5",
                 "claude-fable-5-1",
-                "claude-opus-5",
+                "claude-opus-5-6",
+                "claude-sonnet-5-6",
             ],
             models_dev_id="anthropic",
             family="anthropic",

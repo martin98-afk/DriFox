@@ -2,7 +2,7 @@
 """SystemCleanerCard 浮动卡片 — 一键清理 DriFox 缓存垃圾，释放磁盘空间与内存
 
 设计约束（闭包）：
-- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
+- 不导入 plugins.session_backend.core 或 plugins.qt_frontend.widgets 内部的任何模块
 - 所有文件操作通过 os/shutil/stdlib 完成
 - 内存读取通过 psutil 完成
 """
@@ -570,7 +570,7 @@ class SystemCleanerCard(QWidget):
 
         self._build_memory_row()
         self._build_cache_section()
-        self._build_footer()
+        self._build_footer(root)
 
     def _build_header(self, root: QVBoxLayout):
         _dark = isDarkTheme()
@@ -732,7 +732,6 @@ class SystemCleanerCard(QWidget):
     def _build_cache_section(self):
         container = QWidget(self._content)
         container.setStyleSheet("background: transparent;")
-        fs = self._ctx_font_size or 14
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -744,21 +743,6 @@ class SystemCleanerCard(QWidget):
             "font-size: 11px; letter-spacing: 2px; padding: 12px 16px 4px;"
         )
         layout.addWidget(self._section_title_lb)
-
-        btn_container = QWidget(container)
-        btn_container.setStyleSheet("background: transparent;")
-        btn_layout = QHBoxLayout(btn_container)
-        btn_layout.setContentsMargins(16, 4, 16, 4)
-
-        self._clean_cache_btn = TransparentPushButton("扫描中…", btn_container)
-        self._clean_cache_btn.setEnabled(False)
-        self._clean_cache_btn.setCursor(Qt.PointingHandCursor)
-        self._clean_cache_btn.setMinimumHeight(46)
-        self._clean_cache_btn.setStyleSheet(self._clean_cache_btn_style(self._ctx_accent, fs, isDarkTheme()))
-        self._clean_cache_btn.clicked.connect(self._on_clean_cache_clicked)
-        btn_layout.addWidget(self._clean_cache_btn)
-
-        layout.addWidget(btn_container)
 
         # 行卡片独立容器：行间距 4px，与主按钮左右对齐（16px 边距）
         rows_wrap = QWidget(container)
@@ -779,10 +763,11 @@ class SystemCleanerCard(QWidget):
 
         self._content_layout.addWidget(container)
 
-    def _build_footer(self):
+    def _build_footer(self, root: QVBoxLayout):
+        fs = self._ctx_font_size or 14
         _dark = isDarkTheme()
         _tcs = "rgba(255,255,255,0.35)" if _dark else "rgba(0,0,0,0.35)"
-        container = QWidget(self._content)
+        container = QWidget(self)
         container.setStyleSheet("background: transparent;")
         layout = QHBoxLayout(container)
         layout.setContentsMargins(16, 8, 16, 12)
@@ -796,15 +781,31 @@ class SystemCleanerCard(QWidget):
         self._count_lb.setStyleSheet(f"color: {_tcs}; background: transparent; font-size: 11px;")
         layout.addWidget(self._count_lb)
 
-        footer_sep = QFrame(self._content)
+        footer_sep = QFrame(self)
         footer_sep.setFrameShape(QFrame.HLine)
         footer_sep.setStyleSheet(
             "background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
             " stop:0 rgba(128,128,128,0), stop:0.5 rgba(128,128,128,0.28), stop:1 rgba(128,128,128,0));"
             " max-height: 1px; border: none;"
         )
-        self._content_layout.addWidget(footer_sep)
-        self._content_layout.addWidget(container)
+        root.addWidget(footer_sep)
+
+        # 勾选列表末尾的项目时，清理操作、预计大小和已选数量仍在视口内。
+        btn_container = QWidget(self)
+        btn_container.setStyleSheet("background: transparent;")
+        btn_layout = QHBoxLayout(btn_container)
+        btn_layout.setContentsMargins(16, 10, 16, 0)
+
+        self._clean_cache_btn = TransparentPushButton("扫描中…", btn_container)
+        self._clean_cache_btn.setEnabled(False)
+        self._clean_cache_btn.setCursor(Qt.PointingHandCursor)
+        self._clean_cache_btn.setMinimumHeight(46)
+        self._clean_cache_btn.setStyleSheet(self._clean_cache_btn_style(self._ctx_accent, fs, isDarkTheme()))
+        self._clean_cache_btn.clicked.connect(self._on_clean_cache_clicked)
+        btn_layout.addWidget(self._clean_cache_btn)
+
+        root.addWidget(btn_container)
+        root.addWidget(container)
 
     # ── 比例高度 ──
 
@@ -998,6 +999,11 @@ class SystemCleanerCard(QWidget):
         self._refresh_btn.setEnabled(False)
 
         self._cleanup_scan()
+        # 清理卡会复用。上次勾选的备份、归档等不能带到下次打开或另一个数据目录。
+        if self.isHidden() or self._scanned_root != drifox.absolute():
+            for item in CACHE_DEFS:
+                if not item.default_checked:
+                    self._cache_rows[item.cid].set_checked(False)
         self._scanned_root = drifox.absolute()
         w = _ScanWorker(self._scanned_root)
         t = QThread()  # 无 parent：卡片销毁不析构运行中线程，生命周期由 finished→deleteLater 链接管
@@ -1054,6 +1060,8 @@ class SystemCleanerCard(QWidget):
         lines = [f"• {item.label}　{_format_size(self._cache_rows[item.cid].get_size())}" for item in selected]
         if any(item.cid in {"edits", "deletes"} for item in selected):
             lines.append("删除备份后，将无法通过这些备份恢复文件。")
+        if any(item.cid == "archived" for item in selected):
+            lines.append("删除归档会话后，将无法再从「已归档」恢复对话。")
         if any(item.cid == "screenshots" for item in selected):
             lines.append("删除截图后，历史消息中的图片可能无法打开。")
         if any(item.cid == "projects" for item in selected):

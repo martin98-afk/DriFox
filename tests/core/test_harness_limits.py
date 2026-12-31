@@ -4,12 +4,12 @@ import time
 
 import pytest
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.model_backend.inference.model_exchange import ModelExchange
 
 
 def worker():
     msgs = [{"role": "user", "content": "check"}]
-    return OpenAIChatWorker(messages=msgs, session_messages=msgs.copy(), llm_config={"模型名称": "local-test"})
+    return ModelExchange(messages=msgs, session_messages=msgs.copy(), llm_config={"模型名称": "local-test"})
 
 
 @pytest.mark.parametrize("reason", ["timeout", "budget_exhausted", "loop_stalled"])
@@ -33,7 +33,7 @@ def test_deadline_is_opt_in():
 
 
 def test_stall_requires_same_result_for_each_call():
-    from plugins.conversation_engine.core.workers.tool_progress import ToolProgress
+    from plugins.runtime_bridge.execution.tool_progress import ToolProgress
 
     tracker = ToolProgress()
 
@@ -56,7 +56,7 @@ def test_stall_requires_same_result_for_each_call():
 def test_default_policy_stall_limit(monkeypatch):
     from importlib import import_module
 
-    from plugins.conversation_engine.contracts.loop_policy import LoopDecision, LoopState
+    from plugins.runtime_bridge.contracts.loop_policy import LoopDecision, LoopState
 
     policy = import_module("plugins.system-loop-policies.loop_policies.default").DefaultLoopPolicy()
     state = LoopState(repetitive_loop_detected=True, unchanged_tool_rounds=8)
@@ -75,12 +75,14 @@ def run_repeated_tools(monkeypatch, paths, *, limit=8, changing=False):
     from importlib import import_module
 
     monkeypatch.setenv("DRIFOX_MAX_STALLED_ROUNDS", str(limit))
-    w = worker()
-    w._loop_policy_obj = import_module("plugins.system-loop-policies.loop_policies.default").DefaultLoopPolicy()
+    from tests.runtime_probe import model_probe,drive
+    messages=[{"role":"user","content":"check"}]
+    w=model_probe(messages,messages,{"模型名称":"local-test"},[{"function":{"name":"read"}}])
+    w._owner._loop_policy_obj = import_module("plugins.system-loop-policies.loop_policies.default").DefaultLoopPolicy()
     executed, requests, saved, errors, answers = [], [], [], [], []
-    w.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)))
-    w.error_occurred.connect(errors.append)
-    w.finished_with_content.connect(answers.append)
+    w._owner.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)),mode="direct")
+    w._owner.error_occurred.connect(errors.append,mode="direct")
+    w._owner.finished_with_content.connect(answers.append, mode="direct")
 
     def model(messages, **kwargs):
         n = len(requests)
@@ -97,25 +99,23 @@ def run_repeated_tools(monkeypatch, paths, *, limit=8, changing=False):
         w._response_content_blocks.append({"type": "tool_call_marker", "tool_call_id": cid})
         return True, False
 
-    def execute():
-        (call,) = w._current_tool_calls.values()
-        args = json.loads(call["function"]["arguments"])
+    def execute(cid,name,args):
         executed.append(args["path"])
-        return [{"role": "tool", "name": "read", "arguments": args, "tool_call_id": call["id"],
-                 "success": False, "content": f"error {len(executed)}" if changing else "error"}]
+        return dict(ok=False,content=f"error {len(executed)}" if changing else "error")
 
-    w._make_api_call = model
-    w._execute_all_tools = execute
-    w.run()
+    w._make_api_call=model
+    w._owner._tool_target=lambda *_:{}
+    w._owner._invoke=execute
+    drive(w)
     return executed, requests, saved[-1], errors, answers
 
 
-def test_stall_redirects_without_replaying_or_persisting_hints(monkeypatch):
+def test_stall_is_blocked_without_replaying_or_persisting_hints(monkeypatch):
     executed, requests, saved, errors, answers = run_repeated_tools(monkeypatch, ["a"] * 9 + ["b"])
     assert not errors and answers == ["done"]
     assert executed == ["a"] * 8 + ["b"]
-    for n in (3, 5, 8):
-        assert requests[n][-1].get("_turn_steering") and 'source="loop-policy"' in requests[n][-1]["content"]
+    assert all(r[-1]["role"] == "tool" for r in requests[1:])
+    assert "_turn_steering" not in str(requests) and "loop-policy" not in str(requests)
     assert not any(m.get("_turn_steering") for m in saved)
     results = [m for m in saved if m["role"] == "tool"]
     assert [m["tool_call_id"] for m in results] == [f"call_{i}" for i in range(10)]
@@ -157,7 +157,7 @@ def test_post_tool_hook_uses_current_request_not_stale_ui():
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.hook_dispatch.tool_hooks import ToolHooks
 
     captured = []
     hooks = SimpleNamespace(trigger_event=lambda event, **kw: captured.append(kw["context"]))
@@ -167,7 +167,7 @@ def test_post_tool_hook_uses_current_request_not_stale_ui():
         _get_context_usage_info=lambda sid: (99, 100),
     )
     for usage in [(30, 100), None]:
-        ToolExecutor._trigger_post_tool_use(
+        ToolHooks._trigger_post_tool_use(
             executor, "read", {}, session_id="s1", current_message_text="", projected_usage=usage
         )
     assert [entry["token_ratio"] for entry in captured] == [0.30, 0.99]

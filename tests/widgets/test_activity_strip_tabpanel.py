@@ -6,7 +6,7 @@ set_active_index；本文件确保这些调用在真实控件上生效（不只�
 """
 from __future__ import annotations
 
-from plugins.conversation_engine.core.conversation.activity import ActivityRow, ActivityState
+from plugins.session_events.activity import ActivityRow, ActivityState
 from plugins.qt_frontend.widgets.activity_strip import ActivityStrip
 
 
@@ -49,7 +49,7 @@ def test_hover_payload_project_follows_activity_row(qapp, monkeypatch):
     """
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.core.conversation import service as service_mod
+    from plugins.session_backend.core.conversation import service as service_mod
     from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel()
@@ -74,6 +74,53 @@ def test_hover_payload_project_follows_activity_row(qapp, monkeypatch):
         "DriFox",
         "DriFox-Servo",
     ]
+
+
+def test_hover_payload_syncs_history_summary_and_worktree(qapp, monkeypatch, tmp_path):
+    """折叠侧栏悬停卡与展开历史列表共用摘要、触发时间和工作树口径。"""
+    from types import SimpleNamespace
+
+    from plugins.session_backend.core.conversation import service as service_mod
+    from plugins.qt_frontend import dependencies
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
+
+    repo = tmp_path / "DriFox"
+    (repo / ".git" / "refs").mkdir(parents=True)
+    (repo / ".git" / "objects").mkdir()
+    (repo / ".git" / "HEAD").write_bytes(b"ref: refs/heads/dev\n")
+
+    panel = TabPanel()
+    strip = ActivityStrip(panel)
+    win = SimpleNamespace(_current_project="窗口当前项目", _current_workdir={})
+    host = SimpleNamespace(_activity_strip=strip, _windows=[win], get_current_window=lambda: win)
+    monkeypatch.setattr(panel, "_resolve_tab_host", lambda: host)
+    monkeypatch.setattr(
+        service_mod.ConversationService,
+        "get_instance",
+        classmethod(lambda cls: SimpleNamespace(activity=lambda sid: None)),
+    )
+    record = {
+        "session_id": "s1",
+        "project": "DriFox",
+        "preview": "检查会话切换时的滚动位置",
+        "last_user_ts": "2026-12-20 03:00:00",
+        "last_time": "2026-12-01 01:00:00",
+        "worktree_path": str(repo),
+    }
+    fake_history = SimpleNamespace(peek_session_record=lambda sid: record if sid == "s1" else None)
+    monkeypatch.setattr(dependencies, "shared_history", lambda: fake_history)
+    monkeypatch.setattr(
+        "plugins.storage_backend.utils.session_preview.format_relative_time",
+        lambda value: "3 周前" if value == "2026-12-20 03:00:00" else f"时间:{value}",
+    )
+
+    strip.apply("s1", _row("s1", ActivityState.RUNNING, "一号"))
+    payload = panel._items[0]._hover_payload()
+    assert payload["project"] == "DriFox"
+    assert payload["desc"] == record["preview"]
+    assert payload["time"] == "3 周前"
+    assert payload["branch"] == "dev"
+    assert payload["worktree"] == "主工作树"
 
 
 def test_real_panel_background_finish_keeps_unread_ring_until_read(qapp):

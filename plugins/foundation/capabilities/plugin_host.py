@@ -44,50 +44,13 @@ def dispatch_control(ctx, action, *, wait: bool, timeout: float) -> bool:
 
 
 def reload_components(host: Any):
-    """插件启停后的全组件补载/补卸载（含 plugin_changed 后置广播）。
-
-    返回 ``(name: str, enabled: bool) -> dict``（各组件重载结果；插件名不存在
-    或异常时返回 {}）。
-
-    - enabled=True：``PluginHostService._reload_single_plugin(name, "__manifest__")``
-      遍历插件全部已声明组件精准加载（与 enable_plugin 原联动加载同口径）
-    - enabled=False：``_cleanup_removed_plugin_components`` 按「插件已删除」语义
-      全组件清理（与 disable_plugin 原联动卸载同口径）
-    - 完成后 emit_plugin_changed（hook + UI 广播一次到位，消费方不见中间态）
-    """
+    """启停事务在扩展宿主完成，保留插件市场的结果与异常约定。"""
 
     def _reload(name: str, enabled: bool) -> dict:
-        try:
-            from ..dependencies import host_service
-            from drifox_zero.kernel import KNOWN_COMPONENTS
-            from ..dependencies import extensions_manager
+        from ..dependencies import apply_component_state
 
-            svc = host_service()
-            if enabled:
-                result = svc._reload_single_plugin(name, "__manifest__")
-            else:
-                pm = extensions_manager()
-                plugin = pm.get_plugin(name)
-                components = (
-                    dict(plugin.components)
-                    if plugin is not None and isinstance(getattr(plugin, "components", None), dict)
-                    else {}
-                )
-                manifest = (
-                    dict(plugin.manifest)
-                    if plugin is not None and isinstance(getattr(plugin, "manifest", None), dict)
-                    else None
-                )
-                result: dict = {k: (0 if k == "agents" else False) for k in KNOWN_COMPONENTS}
-                if getattr(pm, "_pending_gate_changes", None):
-                    svc._apply_gate_changes(pm, name)
-                svc._cleanup_removed_plugin_components(
-                    name, components, result, tuple(KNOWN_COMPONENTS), manifest=manifest,
-                    plugin_dir=getattr(plugin, "path", None),
-                )
-            # plugin_changed 后置：补载完成后才广播（hook + UI 一次到位），两分支统一
-            svc.emit_plugin_changed(result, name, action="enabled" if enabled else "disabled")
-            return result
+        try:
+            return apply_component_state(name, enabled)
         except Exception as e:  # noqa: BLE001 — 补载失败不阻断市场 UI 回调链
             logger.warning(f"[Capability:plugin.reload_components] 补载失败 ({name}, enabled={enabled}): {e}")
             return {}

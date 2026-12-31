@@ -1,0 +1,59 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "approval_backend",
+  "display_name": {
+    "zh": "权限与审批实现"
+  },
+  "description": "权限判断、审批请求与回答",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "permission.implementation.register",
+    "service.foundation:dispatch",
+    "service.foundation:paths",
+    "service.foundation:settings",
+    "service.model_service:selection_api",
+    "service.runtime_service:runtime_audit_api",
+    "service.runtime_service:team_review_api",
+    "service.session_service:message_content_api",
+    "service.tool_service:registry",
+    "service.tool_service:sandbox",
+    "service.tool_service:team_members",
+    "service.tool_service:teams",
+    "service.tool_service:tool_names",
+    "service.tool_service:tool_permission_controller",
+    "service.model_service:requests"
+  ],
+  "system_services": {
+    "contract_only": true,
+    "turn_bound": true,
+    "implements": {
+      "permission.rules": "rules",
+      "permission.approval_review": "approval_review",
+      "permission.approval_api": "approval_api",
+      "permission.broker_api": "broker_api",
+      "permission.session_interaction_api": "session_interaction_api"
+    }
+  },
+  "reload_paths": {
+    "dependencies.py": [
+      "services"
+    ],
+    "interaction": [
+      "services"
+    ],
+    "rules.py": [
+      "services"
+    ],
+    "review.py": [
+      "services"
+    ]
+  }
+}

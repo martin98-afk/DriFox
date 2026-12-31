@@ -27,9 +27,10 @@ def register_ui(registry) -> None:
     """注册任务列表面板 + 事件投影 + 内置命令"""
     global _bridge
     try:
-        registry.register_card_inline_panel(
-            plugin_name=_PLUGIN_NAME,
-            panel_id=PANEL_ID,
+        registry["ui.slots"](
+            "register",
+            slot="message:inline",
+            entry_id=PANEL_ID,
             widget_class=InlineTodoPanel,
             order=10,
             metadata={"title": "任务列表", "icon": "todo"},

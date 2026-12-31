@@ -18,15 +18,9 @@ Gateway 本地微服务 - HTTP API 服务
 import threading
 from typing import Any, Dict, Optional
 
-import orjson as json
-
-# 注册 QProcess::ExitStatus 元类型，解决跨线程信号连接问题
-try:
-    qRegisterMetaType("QProcess::ExitStatus")
-except NameError:
-    pass
-
 from loguru import logger
+
+from .session_handler import _sse
 
 # 全局服务实例
 _llm_api_service: Optional["LLMAPIService"] = None
@@ -58,7 +52,7 @@ class LLMAPIService:
     复用 UI 对话逻辑的完整实现，包括：
     - ChatEngine（对话引擎）
     - SessionManager（会话管理）
-    - ToolExecutor（工具执行）
+    - ToolResources（工具执行）
     - AgentManager（Agent 管理）
     """
 
@@ -67,8 +61,16 @@ class LLMAPIService:
 
     @classmethod
     def set_session_handler(cls, handler):
-        """设置会话处理器"""
+        """设置会话处理器；替换时释放旧处理器的活跃会话流。"""
+        previous = cls._session_handler
         cls._session_handler = handler
+        if previous is not None and previous is not handler:
+            close = getattr(previous, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as exc:  # noqa: BLE001 - 旧处理器清理失败不拦新装配
+                    logger.debug(f"[GatewayLocal] 旧会话处理器关闭失败: {exc}")
 
     @classmethod
     def get_session_handler(cls):
@@ -196,7 +198,7 @@ class LLMAPIService:
                         yield event
                 except Exception as e:
                     logger.exception(f"[GatewayLocal] chat_stream 错误: {e}")
-                    yield f"data: {json.dumps({'error': str(e)})}\n\n"
+                    yield _sse({"error": str(e)})
 
             return StreamingResponse(
                 event_generator(),
@@ -216,25 +218,23 @@ class LLMAPIService:
                 raise HTTPException(status_code=503, detail="会话处理器未初始化")
 
             stream_id = request.get("stream_id") if request else None
-            handler.stop_stream(stream_id)
+            if not handler.stop_stream(stream_id):
+                raise HTTPException(status_code=409, detail="未确认流式请求已停止")
 
             return {"success": True, "message": "已停止流式请求"}
 
         @self.app.get("/config")
-        async def get_config():
-            """获取当前 LLM 配置"""
+        def get_config():
+            """读取当前窗口公开的模型参数。同步路由由 FastAPI 放在线程池，避免阻塞 SSE。"""
             handler = self.get_session_handler()
-            if handler and handler._main_widget:
+            if handler is not None:
                 try:
-                    config = handler._main_widget._get_current_model_config()
+                    config = handler.public_model_config()
+                except Exception as exc:
+                    logger.error(f"[GatewayLocal] get_config 失败: {type(exc).__name__}")
+                else:
                     if config:
-                        safe_config = {**config}
-                        if safe_config.get("API_KEY"):
-                            safe_config["API_KEY"] = "***" + safe_config["API_KEY"][-4:]
-                        return {"config": safe_config}
-                except Exception as e:
-                    logger.error(f"[GatewayLocal] get_config 失败: {e}")
-
+                        return {"config": config}
             raise HTTPException(status_code=503, detail="配置不可用")
 
         # ==================== 锁屏远程 ====================

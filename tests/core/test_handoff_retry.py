@@ -6,9 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.tool_backend.loaders.plugin_tool_loader import _run_register
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from tests.plugins.test_handoff_plugin_tool import _VALID
 from tests.plugins.test_local_ptc import worker as worker
 
@@ -29,7 +29,13 @@ def test_handoff_worker_stops_after_transfer_or_failed_revision(worker, tmp_path
     worker.messages = list(session.messages)
     worker.tools = [registry.get("tool_execute").schema]
     worker.llm_config = {"模型名称": "local-test", "context_limit": 128000}
-    worker.tool_executor.set_workdir(str(tmp_path))
+    worker.tool_resources.set_workdir(str(tmp_path))
+    from tests.runtime_probe import drive, model_probe
+
+    worker = model_probe(
+        worker.messages, session.messages, worker.llm_config, tools=worker.tools, session_id=worker.session_id,
+        tool_resources=worker.tool_resources, permission_check_callback=lambda *_: "allow",
+    )
     full = _VALID.replace("版本 1", "已完成核对。\\n" * 800)
 
     def model(messages, **kwargs):
@@ -48,11 +54,10 @@ def test_handoff_worker_stops_after_transfer_or_failed_revision(worker, tmp_path
 
     monkeypatch.setattr(worker, "_make_api_call", model)
     monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
-    monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
-    worker.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)))
-    worker.finished_with_content.connect(finished.append)
-    worker.error_occurred.connect(errors.append)
-    worker.run()
+    worker._owner.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)), mode="direct")
+    worker._owner.finished_with_content.connect(finished.append, mode="direct")
+    worker._owner.error_occurred.connect(errors.append, mode="direct")
+    drive(worker)
     assert len(requests) == (1 if scenario == "long" else 2), errors
     results = [m for m in saved[-1] if m.get("role") == "tool"]
     assert [r["name"] for r in results] == ["update_handoff"] * len(requests)

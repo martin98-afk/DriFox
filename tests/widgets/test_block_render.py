@@ -19,7 +19,7 @@ import re
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.message_content import content_to_markdown
+from plugins.session_backend.core.conversation.message_content import content_to_markdown
 from plugins.qt_frontend.widgets.card_render_core import _render_markdown_to_html_cached
 from plugins.qt_frontend.widgets.render import (
     HOME_CONTENT,

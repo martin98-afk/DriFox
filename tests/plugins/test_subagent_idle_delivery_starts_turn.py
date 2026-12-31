@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 
 def _make_target(monkeypatch, *, busy: bool, background: bool = False):
-    from plugins.conversation_engine.capabilities import ui_core
+    from plugins.session_backend.capabilities import ui_core
 
     calls = {"deliver": [], "send": [], "send_to_session": []}
 
@@ -46,7 +46,7 @@ def _make_target(monkeypatch, *, busy: bool, background: bool = False):
 
 
 def test_idle_internal_delivery_starts_parent_turn_without_duplicate_message(monkeypatch):
-    from plugins.conversation_engine.capabilities.ui_core import _session_control
+    from plugins.session_backend.capabilities.ui_core import _session_control
 
     target, calls = _make_target(monkeypatch, busy=False)
     send = _session_control(target)["send"]
@@ -77,7 +77,7 @@ def test_idle_internal_delivery_starts_parent_turn_without_duplicate_message(mon
 
 
 def test_busy_internal_delivery_does_not_start_a_second_parent_turn(monkeypatch):
-    from plugins.conversation_engine.capabilities.ui_core import _session_control
+    from plugins.session_backend.capabilities.ui_core import _session_control
 
     target, calls = _make_target(monkeypatch, busy=True)
     send = _session_control(target)["send"]
@@ -99,7 +99,7 @@ def test_busy_internal_delivery_does_not_start_a_second_parent_turn(monkeypatch)
 
 
 def test_idle_background_parent_turn_does_not_rebind_current_session(monkeypatch):
-    from plugins.conversation_engine.capabilities.ui_core import _session_control
+    from plugins.session_backend.capabilities.ui_core import _session_control
 
     target, calls = _make_target(monkeypatch, busy=False, background=True)
     send = _session_control(target)["send"]

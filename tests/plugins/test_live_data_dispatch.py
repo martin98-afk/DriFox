@@ -21,7 +21,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture()
@@ -29,7 +29,7 @@ def installed_tool(tmp_path, monkeypatch):
     """经实际加载器在临时用户目录加载，同一份旧 SDK 插件不能直接交给 Python 导入。"""
     from plugins.extension_host.loaders import legacy_sdk
     from plugins.foundation.utils import app_paths
-    from plugins.tool_runtime.loaders import plugin_tool_loader
+    from plugins.tool_backend.loaders import plugin_tool_loader
 
     owner = "live-data"
     source = _ROOT / ".drifox" / "plugins" / owner
@@ -103,7 +103,7 @@ def test_invalid_kind_rejected_without_network(mod):
     assert mod._calls == []
 
 
-# ------------------------------------------------ 第二层：ToolExecutor 端到端
+# ------------------------------------------------ 第二层：ToolResources 端到端
 
 class _FakeMcpManager:
     def __init__(self):
@@ -112,7 +112,7 @@ class _FakeMcpManager:
 
 
 class _FakeBuiltinTools:
-    """ToolExecutor.is_valid/_try_recover_mcp_prefix 所需的最小编成对象。"""
+    """ToolResources.is_valid/_try_recover_mcp_prefix 所需的最小编成对象。"""
 
     def __init__(self):
         self.workdir = "/wd"
@@ -123,9 +123,9 @@ class _FakeBuiltinTools:
 
 
 def _new_executor():
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.tool_backend.execution.resources import ToolResources
 
-    ex = object.__new__(ToolExecutor)
+    ex = object.__new__(ToolResources)
     ex._builtin_tools = _FakeBuiltinTools()
     ex._backend = None
     ex._lock = threading.Lock()
@@ -147,14 +147,14 @@ def fresh_registry(monkeypatch):
 
 
 def test_executor_end_to_end_dispatch(mod, fresh_registry):
-    """宿主链路 ToolExecutor.execute → 包装 impl → 正确分发（复现原 bug 的真实调用方式）。"""
+    """宿主链路 ToolResources.execute → 包装 impl → 正确分发（复现原 bug 的真实调用方式）。"""
     # 走生产注册代理（强制注入 source=plugin:live-data，裸 registry 会拒绝无 source 注册）
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
 
     proxy = _PluginRegistryProxy(ToolRegistry.get_instance(), "live-data")
     mod.register(proxy)
     ex = _new_executor()
-    r = ex.execute("finance_live", {"kind": "金价"})
+    r = ex.bind("finance_live")({"kind": "金价"})
     assert r.success, f"端到端执行失败: {r.error}"
     assert r.content == "stub:finance_live"
     assert mod._calls == [("finance_live", "金价", {"kind": "金价"})]

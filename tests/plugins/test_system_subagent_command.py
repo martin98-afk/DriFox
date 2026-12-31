@@ -54,13 +54,13 @@ def env(monkeypatch):
         "plugins.extension_host.capabilities.resolve.active_main_widget", lambda: host
     )
     monkeypatch.setattr(
-        "plugins.extension_host.capabilities.resolve.pool_for", lambda *a, **k: pool
+        "drifox_zero.sdk.pool_for", lambda *a, **k: pool
     )
     return state, pool
 
 
 def test_create_branch_degrades(env):
-    from plugins.conversation_engine.core.commands.command_manager import CommandNeedDegrade
+    from plugins.session_backend.core.commands.command_manager import CommandNeedDegrade
 
     with pytest.raises(CommandNeedDegrade) as exc:
         _handler.handle_command("--create=写一个审查智能体")
@@ -108,6 +108,12 @@ def test_no_args_adds_running_tasks_to_panel(env, monkeypatch):
     panel = _FakePanel()
 
     class _Manager:
+        from importlib import import_module
+
+        _manager = import_module("plugins.system-subagent.manager").SubAgentManager
+        running_snapshot = _manager.running_snapshot
+        task_snapshot = _manager.task_snapshot
+        _task_thread_ids = {}
         _running_tasks = {
             "t1": _FakeExecutor("coder", "写代码", "gpt-4o"),
             "t2": _FakeExecutor("reviewer", "评审", "claude-3"),

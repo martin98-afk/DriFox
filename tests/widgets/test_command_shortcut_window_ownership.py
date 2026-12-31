@@ -27,7 +27,7 @@ from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import QApplication, QWidget
 
 from plugins.qt_frontend import window_registry as window_registry_mod
-from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandType
+from plugins.session_backend.core.commands.command_manager import CommandManager, CommandType
 
 
 TEST_CMD = "shortcut_probe_cmd"

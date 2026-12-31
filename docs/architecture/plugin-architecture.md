@@ -611,6 +611,8 @@ r = session.turn(messages=msgs, tools=[], timeout=180)
 
 主聊天和子智能体把本批新工具结果交给 `ContextPipeline.ingest_tool_results`。入库按每层自身阈值执行规范化、落盘、JSON 骨架化和截断。落盘层从本次 `ContextView.session_id` 读取归属，同一调用与同一内容在所属会话内产生稳定路径。
 
+落盘决策同时区分调用 ID 和内容。同一 ID 重试时，预览指向本次结果对应的文件。若文件已清理，重新处理原始结果时会补写。文本落盘层跳过多模态内容，后续限额层按文本块处理并保留图片。JSON 落盘、预览与骨架化通过工具服务的 `load_tool_json` 读取字段。遇到重复键或无法无损往返的数字时保留原文，后续仍可按字节限额生成带文件路径的摘录。回归见 `tests/core/test_tool_output_integrity.py`。
+
 新工具消息随会话保存内部标记 `_context_ingested`。内置 tier 在发送和 UI 投影时复用定稿文本，后续调整阈值只影响新结果。旧会话沿用已存的工具文本和逐条截断兼容路径；规范化和 JSON 骨架化只在首次入库时执行，避免重写旧日志或旧 JSON。Chat Completions 与 Responses 序列化器只发送协议字段。
 
 每次模型调用前按消息、工具定义及输出预留估算预算。超过预算会记录本地日志，估算过程只读。正常续轮追加消息；跨窗口的上下文交接仍由 `system-handoff` 管理。

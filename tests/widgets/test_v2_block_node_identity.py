@@ -19,13 +19,15 @@
 
 from pathlib import Path
 
+from tests.widgets.card_skeleton_source import skeleton_source
+
 ROOT = Path(__file__).resolve().parents[2]
-SRC = (ROOT / "plugins/qt_frontend/widgets/card_viewers.py").read_text(encoding="utf-8")
 
 
 def _block_nodes_body() -> str:
-    i = SRC.index("window._blockNodes = function (container)")
-    return SRC[i : i + 900]
+    src = skeleton_source()
+    i = src.index("window._blockNodes = function (container)")
+    return src[i : i + 900]
 
 
 def test_block_nodes_only_counts_wrappers():

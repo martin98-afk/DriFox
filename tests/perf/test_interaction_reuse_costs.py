@@ -58,7 +58,7 @@ def test_picker_arrow_and_scroll(page):  # noqa: F811
 
 
 def test_model_cache_io(tmp_path):
-    from plugins.conversation_engine.core.modelmeta import models_dev_sync as sync
+    from plugins.model_backend.core.modelmeta import models_dev_sync as sync
 
     models = {
         f"模型-{i}": {

@@ -66,6 +66,33 @@ def test_native_rail_yields_to_overlapping_notification(qapp, qtbot):
     qtbot.waitUntil(edge.preview.isVisible)
 
 
+@pytest.mark.parametrize("layer", ["surface", "preview"])
+def test_history_mouse_jump_keeps_preview_open(qapp, qtbot, layer):
+    viewport = QWidget()
+    qtbot.addWidget(viewport)
+    viewport.resize(640, 480)
+    viewport.show()
+    edge = QuestionEdgeNavigator(viewport)
+    edge.set_questions([QuestionPreview("历史问题", "q")], "s")
+    cursor = edge.surface.mapToGlobal(edge.surface.rect().center())
+    edge._cursor_position = lambda: cursor
+    edge.expand()
+    edge.anim.setCurrentTime(edge.anim.duration())
+    assert edge.opened and edge.preview.isVisible()
+
+    target = getattr(edge, layer)
+    pos = QPoint(30, 27) if layer == "preview" else target.rect().center()
+    cursor = target.mapToGlobal(pos)
+    with qtbot.waitSignal(edge.questionClicked) as signal:
+        QTest.mouseClick(target, Qt.LeftButton, pos=pos)
+    assert signal.args == [0]
+    edge._check_pointer()
+    assert edge.opened and edge.preview.isVisible()
+
+    cursor = viewport.mapToGlobal(viewport.rect().bottomRight())
+    qtbot.waitUntil(lambda: not edge.opened and not edge.preview.isVisible())
+
+
 def test_session_switch_cancels_slide_and_empty_hides_rail(qapp):
     viewport = QWidget()
     viewport.resize(640, 480)

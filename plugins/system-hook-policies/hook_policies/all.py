@@ -27,4 +27,4 @@ def register(registry):
 
     source 由 loader 的 _RegistryProxy 强制为 "plugin:system"。
     """
-    registry.register(AllHookPolicy())
+    registry["hook.policy.register"](AllHookPolicy())

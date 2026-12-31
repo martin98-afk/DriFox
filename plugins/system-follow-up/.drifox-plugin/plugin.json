@@ -28,6 +28,13 @@
     "title": "追问推荐设置",
     "fields": [
       {
+        "key": "follow_up_enabled",
+        "label": "自动推荐追问",
+        "type": "bool",
+        "default": true,
+        "description": "开启后会额外调用模型预测下一条消息。关闭后也不会为历史会话补生成推荐。"
+      },
+      {
         "key": "follow_up_model",
         "label": "追问生成模型",
         "type": "model",

@@ -27,6 +27,12 @@
 `_extract_content_for_api` / `_build_api_tool_call` / `_prune_tool_content_for_api` /
 `_extract_responses_content`）。
 
+### 本地图片附件
+
+视觉请求会按 Codex 桌面端的顺序保留用户正文，再用独立文本块 `<image name=[Image #1] path="/绝对路径/截图.png">` 和 `</image>` 包住对应的图片块。编号在每条消息内从 1 开始。Chat 和 Responses 共用这一步，历史消息重新发送时也适用。Anthropic Messages 沿用 Chat 序列化结果，将图片转换为原生 `image` 块，保留图片前后的路径标签。
+
+路径取自用户主动添加的 `_image_attachments`，粘贴截图使用本地保存路径。模型服务商会收到这些路径。标签仅在序列化时添加，不写回聊天正文。视频采样帧和没有对应附件的图片不添加路径，附件与图片无法配对时保留原内容。
+
 ## 消费入口
 
 `message_content.to_api_message / messages_to_api / messages_to_responses_input`

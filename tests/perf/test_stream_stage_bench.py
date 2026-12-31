@@ -7,7 +7,7 @@
       _schedule_render / reconcile / finish）。它此前因 MessageCard 无 parent
       时 `_update_anim` 读 `self._parent.chat_scroll_area` 抛 AttributeError，
       被 Qt 事件循环捕获判 CALL ERROR；T5 改为 getattr 判空后恢复正常。
-    - `test_stream_render_bench_web.py` 测 WebEngine 真机通道，需桌面会话。
+    - `test_stream_render_bench_web.py` 测 Servo 宿主渲染通道。
 
 本文件取中间层：**MarkdownBlockViewer 单卡的流式刷新路径**，把一次
 "token 推送 → 卡片刷新" 拆成可归因的阶段：
@@ -15,8 +15,8 @@
     append_chunk      累积 md + 自适应档位 + 派发决策（_schedule_render）
     boundary_dispatch 派发决策命中分支（clean/soft/adaptive）→ 触发渲染的时机
     render            软/硬边界或兑底时的 _perform_update → _reconcile(force=True)
-    reconcile_inner   _reconcile 内部：parse_blocks 解析 vs reconcile_widgets 差量对齐
-    finish            finish_streaming 收尾全量 reconcile
+    reconcile_inner   _reconcile 内部的 _parse_viewer_blocks 解析与 reconcile_widgets 差量对齐
+    finish            finish_streaming 收尾，和 append_chunk 一样扣除同步触发的渲染耗时
 
 渲染通道：DRIFOX_QT_RENDERER=1 纯 Qt 块级渲染器（offscreen 下 WebEngine
     原生层 0xC0000409 必崩，同 test_stream_render_bench.py 取舍）。
@@ -80,7 +80,6 @@ import time
 
 # 必须早于 QApplication 与任何 app.* 导入（pytest 收集期即执行）
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ["DRIFOX_QT_RENDERER"] = "1"
 os.environ.setdefault("DRIFOX_DATA_DIR", os.path.join(os.path.dirname(__file__), "..", "..", ".drifox-test"))
 
 import pytest  # noqa: E402
@@ -112,6 +111,11 @@ _MD_TEMPLATE = (
     "    return sum(len(c) for c in cards)\n"
     "```\n\n"
 )
+
+
+@pytest.fixture(autouse=True)
+def _native_renderer(monkeypatch):
+    monkeypatch.setenv("DRIFOX_QT_RENDERER", "1")
 
 
 def _build_payload() -> str:
@@ -171,122 +175,92 @@ def _stats(vals: list) -> tuple:
 
 def _run_one_round(round_idx: int, payload: str) -> dict:
     """单轮压测：新 MarkdownBlockViewer + 模拟定时投喂，返回阶段指标 dict。"""
-    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
-
-    viewer = MarkdownBlockViewer()
-    viewer.resize(900, 800)
-    viewer.show()
-    for _ in range(20):
-        QTest.qWait(10)
-        if viewer.isVisible():
-            break
-
-    # ── 插桩计时（环绕原实现 / patch 模块级函数，不改业务源码）───────────
-    append_cost: list[float] = []
-    render_cost: list[float] = []
-    parse_cost: list[float] = []
-    align_cost: list[float] = []
-    dispatch_kinds: list[str] = []
-
-    _orig_append_chunk = viewer.append_chunk
-    _orig_schedule_render = viewer._schedule_render
-    _orig_reconcile = viewer._reconcile
-
-    def timed_append_chunk(text):
-        t0 = time.perf_counter()
-        _orig_append_chunk(text)
-        append_cost.append((time.perf_counter() - t0) * 1000)
-
-    def timed_schedule_render(immediate=False):
-        # 只记录派发分支归属（不吞原逻辑）；真正渲染成本由 _reconcile 承担
-        md = viewer._md or ""
-        if immediate:
-            kind = "immediate"
-        elif not viewer._streaming:
-            kind = "idle"
-        elif viewer._has_reached_clean_boundary(md):
-            kind = "clean"
-        elif viewer._has_reached_soft_boundary(md):
-            kind = "soft"
-        else:
-            kind = "adaptive"
-        dispatch_kinds.append(kind)
-        return _orig_schedule_render(immediate)
-
-    def timed_reconcile(force=False):
-        # 渲染阶段（一次全量/差量刷新）落地在 _reconcile。
-        # ⚠️ 只环绕调用 _orig_reconcile：复刻其逻辑会绕过被测的缓存路径，
-        # 使优化效果无法体现在数字上（T5 的口径失真即源于此）。
-        t0 = time.perf_counter()
-        _orig_reconcile(force)
-        render_cost.append((time.perf_counter() - t0) * 1000)
-
-    viewer.append_chunk = timed_append_chunk
-    viewer._schedule_render = timed_schedule_render
-    viewer._reconcile = timed_reconcile
-
-    # parse / 差量对齐内部分解：patch 模块级函数，_reconcile 内部经全局名调用
     import plugins.qt_frontend.widgets.markdown_block_viewer as mbv
 
-    _orig_parse = mbv.parse_blocks
-    _orig_align = mbv.reconcile_widgets
-
-    def timed_parse(md_text, *args, **kwargs):
-        t0 = time.perf_counter()
-        r = _orig_parse(md_text, *args, **kwargs)
-        parse_cost.append((time.perf_counter() - t0) * 1000)
-        return r
-
-    def timed_align(*args, **kwargs):
-        t0 = time.perf_counter()
-        r = _orig_align(*args, **kwargs)
-        align_cost.append((time.perf_counter() - t0) * 1000)
-        return r
-
-    mbv.parse_blocks = timed_parse
-    mbv.reconcile_widgets = timed_align
-
-    total = len(payload)
-    sent = 0
+    viewer = mbv.MarkdownBlockViewer()
+    viewer.resize(900, 800)
+    viewer.show()
+    QTest.qWait(10)
+    append_cost, render_cost, parse_cost, align_cost = [], [], [], []
+    dispatch_kinds = []
     feed_timer = QTimer()
     feed_timer.setInterval(FEED_INTERVAL_MS)
+    total = len(payload)
+    sent = 0
 
     def feed():
         nonlocal sent
+        piece = payload[sent : sent + CHUNK_CHARS]
+        viewer.append_chunk(piece)
+        sent += len(piece)
         if sent >= total:
             feed_timer.stop()
-            return
-        piece = payload[sent : sent + CHUNK_CHARS]
-        sent += len(piece)
-        viewer.append_chunk(piece)
 
-    feed_timer.timeout.connect(feed)
-    t_start = time.perf_counter()
-    feed_timer.start()
-    while sent < total:
-        QTest.qWait(20)
-    feed_elapsed = (time.perf_counter() - t_start) * 1000
+    def timed(fn, costs, *, exclusive=False):
+        def measured(*args, **kwargs):
+            start_index = len(render_cost)
+            start = time.perf_counter()
+            value = fn(*args, **kwargs)
+            elapsed = (time.perf_counter() - start) * 1000
+            # 立即派发和收尾会同步调用 _reconcile。分段相加时只计一次。
+            costs.append(elapsed - sum(render_cost[start_index:]) if exclusive else elapsed)
+            return value
 
-    QTest.qWait(300)  # 冲刷 100ms 软边界合并窗 / 自适应派发拍
+        return measured
 
-    t_finish = time.perf_counter()
-    viewer.finish_streaming()
-    finish_ms = (time.perf_counter() - t_finish) * 1000
-    QTest.qWait(100)
-    total_elapsed = (time.perf_counter() - t_start) * 1000
+    # 只观察真实派发判定。每个 chunk 再读一次 _md 会强制拼接所有增量。
+    clean = viewer._has_reached_clean_boundary
+    soft = viewer._has_reached_soft_boundary
+    schedule = viewer._schedule_render
 
-    feed_timer.stop()
-    viewer.append_chunk = _orig_append_chunk
-    viewer._schedule_render = _orig_schedule_render
-    viewer._reconcile = _orig_reconcile
-    mbv.parse_blocks = _orig_parse
-    mbv.reconcile_widgets = _orig_align
-    viewer.cleanup()
-    viewer.deleteLater()
-    QTest.qWait(100)
+    def on_clean(tail):
+        matched = clean(tail)
+        if matched:
+            dispatch_kinds.append("clean")
+        return matched
+
+    def on_soft(tail):
+        matched = soft(tail)
+        dispatch_kinds.append("soft" if matched else "adaptive")
+        return matched
+
+    def on_schedule(immediate=False):
+        if immediate:
+            dispatch_kinds.append("immediate")
+        return schedule(immediate)
+
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(viewer, "_has_reached_clean_boundary", on_clean)
+            patch.setattr(viewer, "_has_reached_soft_boundary", on_soft)
+            patch.setattr(viewer, "_schedule_render", on_schedule)
+            patch.setattr(viewer, "append_chunk", timed(viewer.append_chunk, append_cost, exclusive=True))
+            patch.setattr(viewer, "_reconcile", timed(viewer._reconcile, render_cost))
+            # 闭合代码栏可以直接复用前缀，不经过 parse_blocks。
+            patch.setattr(mbv, "_parse_viewer_blocks", timed(mbv._parse_viewer_blocks, parse_cost))
+            patch.setattr(mbv, "reconcile_widgets", timed(mbv.reconcile_widgets, align_cost))
+            feed_timer.timeout.connect(feed)
+            t_start = time.perf_counter()
+            feed_timer.start()
+            while sent < total:
+                QTest.qWait(20)
+            feed_elapsed = (time.perf_counter() - t_start) * 1000
+            QTest.qWait(300)
+            finish_cost = []
+            timed(viewer.finish_streaming, finish_cost, exclusive=True)()
+            finish_ms = finish_cost[0]
+            QTest.qWait(100)
+            total_elapsed = (time.perf_counter() - t_start) * 1000
+            assert viewer.get_plain_text() == payload
+    finally:
+        feed_timer.stop()
+        viewer.cleanup()
+        viewer.deleteLater()
+        QTest.qWait(100)
 
     assert sent == total, f"round{round_idx}: 字符未投递完 {sent}/{total}"
     assert append_cost, f"round{round_idx}: append_chunk 未被调用"
+    assert len(dispatch_kinds) == len(append_cost)
     assert render_cost, f"round{round_idx}: 渲染一次都没触发（派发链断了？）"
     assert parse_cost and align_cost, f"round{round_idx}: reconcile 内部分段未采样到"
 
@@ -309,6 +283,17 @@ def _run_one_round(round_idx: int, payload: str) -> dict:
     return metrics
 
 
+def _median_metrics(results):
+    """每个分位数单独取中位，避免按元组第一列的调用次数选择整行。"""
+
+    def middle(values):
+        if isinstance(values[0], tuple):
+            return tuple(map(statistics.median, zip(*values, strict=True)))
+        return statistics.median(values)
+
+    return {k: middle([m[k] for m in results]) for k in results[0]}
+
+
 def _print_metrics(m: dict) -> None:
     print(
         f"\n--- round {m['round']} | {m['total_chars']} chars / {m['chunks']} chunks ---",
@@ -329,7 +314,7 @@ def _print_metrics(m: dict) -> None:
         flush=True,
     )
     print(
-        f"    └ parse_blocks   n={m['parse'][0]:<4} total={m['parse'][1]:<9}ms"
+        f"    └ 增量解析       n={m['parse'][0]:<4} total={m['parse'][1]:<9}ms"
         f" p50={m['parse'][2]} p95={m['parse'][3]} max={m['parse'][4]}ms",
         flush=True,
     )
@@ -415,7 +400,7 @@ def test_bench_stream_stage_baseline(qapp):
     # 阶段占比（3 轮累计口径）：回答「哪一阶段最贵」
     stage_total = {
         "_reconcile(渲染)": sum(m["render"][1] for m in results),
-        "  └ parse_blocks": sum(m["parse"][1] for m in results),
+        "  └ 增量解析": sum(m["parse"][1] for m in results),
         "  └ 差量对齐": sum(m["align"][1] for m in results),
         "append_chunk(累积+派发)": sum(m["append"][1] for m in results),
         "finish_streaming(收尾)": sum(m["finish_ms"] for m in results),
@@ -434,8 +419,7 @@ def test_bench_stream_stage_baseline(qapp):
     assert spread < 2.0, f"3 轮基线离散度过大（{spread:.2f}x），环境噪声影响采样可信度"
 
     # 稳定参考口径：取 3 轮中位数
-    med = {k: statistics.median(m[k] for m in results) for k in results[0]}
-    _print_metrics(med)
+    _print_metrics(_median_metrics(results))
 
 
 def test_bench_stream_stage_unique_segments(qapp):
@@ -453,10 +437,9 @@ def test_bench_stream_stage_unique_segments(qapp):
     parse_totals = [m["parse"][1] for m in results]
     print(
         f"\n=== unique 场景汇总：total_elapsed={totals} ms（离散度 {spread:.2f}x）"
-        f"  parse_blocks 累计={parse_totals} ms ===",
+        f"  增量解析累计={parse_totals} ms ===",
         flush=True,
     )
     assert spread < 2.0, f"unique 场景 3 轮离散度过大（{spread:.2f}x）"
 
-    med = {k: statistics.median(m[k] for m in results) for k in results[0]}
-    _print_metrics(med)
+    _print_metrics(_median_metrics(results))

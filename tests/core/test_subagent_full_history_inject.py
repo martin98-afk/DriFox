@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
 
 class _FakeAgent:
@@ -85,7 +85,7 @@ def test_truncate_count_repairs_tool_pairing():
     直接验证修复函数的输入输出契约：截断点落在 assistant(tool_calls) 之后、
     tool 结果之前 → 悬空声明被剥掉，请求不会带非法 tool 消息。
     """
-    from plugins.conversation_engine.core.conversation.message_content import truncate_messages_at
+    from plugins.session_backend.core.conversation.message_content import truncate_messages_at
 
     history = [
         {"role": "user", "content": "q"},

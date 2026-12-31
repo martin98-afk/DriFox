@@ -22,8 +22,8 @@ def _measure(label, run):
 
 
 def test_plugin_snapshot(monkeypatch):
-    from plugins.conversation_engine import dependencies
-    from plugins.conversation_engine.core.hooks import hook_manager
+    from plugins.hook_dispatch import dependencies
+    from plugins.hook_dispatch.core.hooks import hook_manager
 
     entries = []
     for index in range(1000):
@@ -67,7 +67,7 @@ def test_tool_previews(qapp):
 
 
 def test_referenced_history():
-    from plugins.conversation_engine.core.context.session_reference import condense_history_session
+    from plugins.context_pipeline.core.context.session_reference import condense_history_session
 
     command = "读取文件   并检查状态\n" * 5000
     history = [

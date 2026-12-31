@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """验证：工具调用到达时冲刷残留思考批次（信号层修复）。
 
-根因（chat_worker._process_responses_stream）
+根因（model_exchange._process_responses_stream）
 --------------------------------------------
 `_reasoning_batch` 原先只在三处冲刷：取消时、批内 >=20 字或距上次 >80ms、
 **流结束后**。工具调用事件到达时不冲刷 → 模型最后吐的一小段思考（<20 字）
@@ -76,9 +76,9 @@ class DelayTailIter:
 def main():
     from PyQt5.QtCore import QThread
 
-    from plugins.conversation_engine.core.workers import chat_worker as cw
+    from plugins.model_backend.inference import model_exchange as cw
 
-    WorkerCls = cw.OpenAIChatWorker
+    WorkerCls = cw.ModelExchange
     worker = WorkerCls.__new__(WorkerCls)
     QThread.__init__(worker)
 

@@ -7,7 +7,7 @@ import pytest
 from drifox_zero.capabilities.pool import CapabilityDenied
 from drifox_zero.capabilities.registry import CapabilityRegistry
 from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
-from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 ENTRY = """

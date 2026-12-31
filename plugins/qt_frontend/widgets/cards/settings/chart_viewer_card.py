@@ -43,7 +43,7 @@ _ECHARTS_CDN = "https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"
 
 
 def _echarts_script_tag() -> str:
-    """本地 vendor 优先、缺失降级 CDN（与 message_card._get_vendor_script_tags 同逻辑）
+    """优先使用本地图表库，文件缺失时回退到 CDN。
 
     返回完整的 <script src=...>...</script> 对；闭合缺失会被 HTML 解析器把后续
     DOM/脚本全部吞进 script 文本，导致整页黑屏（曾踩坑）。
@@ -290,21 +290,11 @@ def _svg_theme_css_vars(is_dark: bool) -> str:
     mermaid 渲染产物与 echarts option 自带实色，注入变量对它们无影响（纯增益兜底）。
     """
     from ....utils.design_tokens import BorderRadius, current_theme
+    from ....utils.theme_refresh import accent_rgba
 
     theme = current_theme()
     is_light = not is_dark
     accent = theme["accent"]
-
-    def _accent_rgba(v: str, alpha: float) -> str:
-        h = (v or "").strip().lstrip("#")
-        if len(h) == 3:
-            h = "".join(c * 2 for c in h)
-        if len(h) == 6:
-            try:
-                return "rgba(%d, %d, %d, %s)" % (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha)
-            except ValueError:
-                pass
-        return "rgba(100, 198, 255, %s)" % alpha  # 解析失败兜底：原 midnight 色
 
     pairs = [
         ("--bg", "transparent"),
@@ -327,8 +317,8 @@ def _svg_theme_css_vars(is_dark: bool) -> str:
         ("--accent-text", accent),
         ("--accent-soft", theme["hover_bg"]),
         ("--accent-soft-strong", theme["selected_bg"]),
-        ("--accent-border-weak", _accent_rgba(accent, 0.22)),
-        ("--accent-glow", _accent_rgba(accent, 0.10)),
+        ("--accent-border-weak", accent_rgba(accent, 0.22)),
+        ("--accent-glow", accent_rgba(accent, 0.10)),
         ("--row-alt", "rgba(15, 23, 42, 0.03)" if is_light else "rgba(255, 255, 255, 0.02)"),
         ("--row-hover", "rgba(15, 23, 42, 0.05)" if is_light else "rgba(255, 255, 255, 0.05)"),
         ("--row-header", "rgba(15, 23, 42, 0.06)" if is_light else "rgba(255, 255, 255, 0.04)"),

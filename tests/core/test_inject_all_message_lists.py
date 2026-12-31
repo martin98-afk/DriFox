@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 from plugins.foundation.infra.dispatch import Worker
 
-from plugins.conversation_engine.contracts.loop_policy import LoopDecision
+from plugins.runtime_bridge.contracts.loop_policy import LoopDecision
 
 
 class _AlwaysContinuePolicy:
@@ -38,7 +38,11 @@ class _AlwaysContinuePolicy:
 
 
 def _make_worker():
-    worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+    from plugins.runtime_bridge.execution.rounds import RuntimeRounds
+
+    class worker_cls(RuntimeRounds, pytest.importorskip("plugins.model_backend.inference.model_exchange").ModelExchange):
+        pass
+
     w = worker_cls.__new__(worker_cls)
     Worker.__init__(w)
     backend = SimpleNamespace(
@@ -46,7 +50,7 @@ def _make_worker():
         _pre_tool_message_queue=queue.Queue(),
         _window_id=None,
     )
-    w.tool_executor = SimpleNamespace(_backend=backend)
+    w.tool_resources = SimpleNamespace(_backend=backend)
     w.session_id = "test-session"
     w._api_messages_cache = []
     w._current_session_messages = []
@@ -79,7 +83,7 @@ def test_main_loop_inject_writes_all_lists_without_duplicates():
     current_session_messages = [{"role": "user", "content": "hi"}]
     _bind(w, current_messages, current_session_messages)
 
-    w.tool_executor._backend._hook_message_queue.put(
+    w.tool_resources._backend._hook_message_queue.put(
         {"role": "user", "content": "[PostToolUse] out", "_hook_event": "PostToolUse"}
     )
     w._inject_pending_hook_messages(session_messages_target=current_messages)
@@ -97,7 +101,7 @@ def test_pretool_inject_writes_api_messages():
     current_session_messages = [{"role": "user", "content": "hi"}]
     _bind(w, current_messages, current_session_messages)
 
-    w.tool_executor._backend._pre_tool_message_queue.put(
+    w.tool_resources._backend._pre_tool_message_queue.put(
         {"role": "user", "content": "[PreToolUse] out", "_hook_event": "PreToolUse"}
     )
     w._inject_pending_pretool_messages(session_messages_target=current_session_messages)
@@ -113,10 +117,10 @@ def test_exit_drain_inject_writes_api_messages():
     current_session_messages = [{"role": "user", "content": "hi"}]
     _bind(w, current_messages, current_session_messages)
 
-    w.tool_executor._backend._hook_message_queue.put(
+    w.tool_resources._backend._hook_message_queue.put(
         {"role": "user", "content": "[SubAgentFinished] out", "_hook_event": "SubAgentFinished"}
     )
-    assert w._drain_pending_hooks_before_exit(current_session_messages) is True
+    assert w._drain_pending_hooks_before_exit(w, current_session_messages) is True
 
     assert _contents(current_messages) == ["hi", "[SubAgentFinished] out"]
     assert _contents(current_session_messages) == ["hi", "[SubAgentFinished] out"]
@@ -129,7 +133,7 @@ def test_inject_before_binding_degrades_without_crash():
     w._live_session_messages = None
     target = [{"role": "user", "content": "hi"}]
 
-    w.tool_executor._backend._hook_message_queue.put(
+    w.tool_resources._backend._hook_message_queue.put(
         {"role": "user", "content": "[PostToolUse] out", "_hook_event": "PostToolUse"}
     )
     w._inject_pending_hook_messages(session_messages_target=target)

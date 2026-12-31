@@ -59,7 +59,9 @@ _POOL_PROBE_SRC = r'''
 import os, sys
 import tempfile
 
-os.environ.setdefault("DRIFOX_DATA_DIR", tempfile.mkdtemp(prefix="drifox_pool_probe_"))
+if "DRIFOX_DATA_DIR" not in os.environ:
+    os.environ["DRIFOX_DATA_DIR"] = tempfile.mkdtemp(prefix="drifox_pool_probe_")
+os.environ["DRIFOX_POOL_MAX_IDLE"] = "2"
 sys.path.insert(0, os.getcwd())
 
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
@@ -114,9 +116,9 @@ pool = WebViewPool.get_instance()
 size = pool.size(light=False)
 print(f"POOL_SIZE={size}")
 print(f"POOL_PIDS={len(pool.pids())}")
-# 注意：_renderer_pid 仅 B4 强回收链路填写，普通 cleanup→detach 回池路径
-# pids 恒空（T2e-v 实测），故断言只看池桶 size
-ok = 1 <= size <= 4
+# 同时归还六张卡，明确制造超过两页容量的场景。正常滚动可能一直命中空闲页面。
+print(f"POOL_STATS={pool.stats}")
+ok = 1 <= size <= 2 and pool.stats["evicted"] > 0
 
 # 复用视图第一次 Show 就应出现在最终正文容器，避免跨父窗口再显示一次。
 from PyQt5.QtCore import QEvent, QObject
@@ -262,9 +264,13 @@ def pool_size(mw):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Private Bytes 是 Windows 专有指标")
 def test_scroll_no_net_leak(ui_app, ui_session, qtbot, mem_sampler):
-    """20 批会话滚底 → 上下往返 ×10：无净泄漏 + evict 链存活。"""
+    """20 批会话上下往返十次，复用离屏页面，检查内存、宿主进程和渲染配额。"""
+    from plugins.qt_frontend.widgets.servo_view import _ServoProcess
+    from plugins.qt_frontend.widgets.webview_pool import MAX_IDLE_PER_BUCKET, WebViewPool
     from tools.ui_driver import wait_idle
 
+    pool = WebViewPool.get_instance()
+    before = pool.stats
     mw = ui_session
     assert len(mw._message_batch) >= 20, f"前置失败：批次数 {len(mw._message_batch)} < 20"
     sb = _find_bar(mw)
@@ -285,16 +291,16 @@ def test_scroll_no_net_leak(ui_app, ui_session, qtbot, mem_sampler):
         mem_sampler.sample(f"round_{i}")
 
     quota = mw._effective_max_rendered_cards()
-    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
-
-    # 懒队列排空后仍有 500ms 滚动防抖与 2s 卸载冷却；在稳态采样。
+    # 懒队列排空后仍有滚动防抖和卸载冷却。等待共享宿主完成退出再采样。
     qtbot.waitUntil(lambda: mw._rendered_card_count <= quota, timeout=5000)
-    stats = WebViewPool.get_instance().stats
+    qtbot.waitUntil(lambda: not any(proc.retiring for proc in _ServoProcess.instances), timeout=5000)
+    stats = pool.stats
     final = mem_sampler.sample("final")["main_private_mb"]
     net = final - base
     assert mw._rendered_card_count <= quota, f"渲染数 {mw._rendered_card_count} 超配额 {quota}"
-    assert len(mw._unloaded_pids) <= 32, f"_unloaded_pids 泄漏：{len(mw._unloaded_pids)}"
-    assert stats["evicted"] > 0, f"evict 链未存活：stats={stats}"
+    assert len(_ServoProcess.instances) <= 32
+    assert max(pool.size(), pool.size(light=True)) <= MAX_IDLE_PER_BUCKET
+    assert stats["release"] > before["release"] and stats["hit"] > before["hit"], (before, stats)
     assert net < 50, f"滚动净增 {net:.1f}MB ≥ 50MB"
 
 

@@ -130,6 +130,94 @@ def test_member_and_context_switch_share_delayed_read(ui_app, qtbot, monkeypatch
         history.delete_history_by_id(target, missing_ok=True)
 
 
+@pytest.mark.parametrize("action", ["select", "branch", "cancel_branch"])
+def test_navigation_outside_recent_list(ui_app, qtbot, monkeypatch, action):
+    chat, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(chat)
+    original = chat._current_session_id
+    target = _seed_history(chat, _make_messages(120, False), "outside-" + action)
+    history = chat.history_manager
+    with history._history_lock:
+        history._history_sessions = [r for r in history._history_sessions if r["session_id"] != target]
+    assert history.peek_session_record(target) is None
+
+    read = history.get_session_by_session_id
+    entered, release = Event(), Event()
+    main = get_ident()
+    calls, branches = [], []
+
+    def delayed(sid, **kwargs):
+        if sid == target:
+            calls.append(get_ident())
+            if calls[-1] != main:
+                entered.set()
+                assert release.wait(10)
+        return read(sid, **kwargs)
+
+    def branch(view, *, branch):
+        assert branch and view is chat
+        branches.append(view._displayed_session_id)
+
+    monkeypatch.setattr(history, "get_session_by_session_id", delayed)
+    monkeypatch.setattr(tm._activity_strip, "session_at", lambda index: target)
+    monkeypatch.setattr(tm, "spawn_tab", branch)
+    request = _session_manage(chat)["request_select"]
+    try:
+        assert chat._resolve_session_project_fallback(target, "其它") == "UI测试项目"
+        if action == "select":
+            assert request(target)
+        else:
+            tm._on_tab_branch_requested(0)
+        qtbot.waitUntil(entered.is_set)
+        assert chat._current_session_id == original and not branches
+        if action == "cancel_branch":
+            assert request(original)
+        with qtbot.waitSignal(chat._history_load_ready, timeout=8000):
+            release.set()
+        assert len(calls) == 1 and main not in calls
+        assert chat._current_session_id == (original if action == "cancel_branch" else target)
+        assert branches == ([target] if action == "branch" else [])
+    finally:
+        release.set()
+        _reset_to_empty_session(chat)
+        history.delete_history_by_id(target, missing_ok=True)
+
+
+def test_cached_large_legacy_questions_are_prepared_off_thread(ui_app, qtbot, monkeypatch):
+    from plugins.qt_frontend.widgets import question_edge_navigator as nav
+
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(chat)
+    original = chat._current_session_id
+    messages = _make_messages(20, False)
+    messages[0]["content"] = "长提问" * 100000
+    target = _seed_history(chat, messages, "bulk-legacy-question")
+    chat.history_manager.peek_session_record(target)["messages"] = messages
+    main = get_ident()
+    calls = []
+    identify = nav.question_identity
+
+    def track(message):
+        if len(message["content"]) >= 300000:
+            calls.append(get_ident())
+        return identify(message)
+
+    monkeypatch.setattr(nav, "question_identity", track)
+    try:
+        assert _session_manage(chat)["request_select"](target)
+        assert chat._current_session_id == original
+        qtbot.waitUntil(lambda: chat._displayed_session_id == target, timeout=10000)
+        assert len(calls) == 1 and main not in calls
+        assert chat._question_batch_index is chat._prepared_history.batch_index
+        assert len(chat._question_edge.rows) == 20
+        assert chat._user_prefix_cache[-1] == 20
+    finally:
+        _reset_to_empty_session(chat)
+        chat.history_manager.delete_history_by_id(target, missing_ok=True)
+
+
 def test_sync_select_reuses_restored_history(ui_app, qtbot):
     chat = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
@@ -161,7 +249,7 @@ def test_restored_chat_can_return_immediately_in_narrow_window(ui_app, qtbot):
     loaded = registry.is_loaded(plugin)
     size, widths = tm.size(), tm._splitter.sizes()
     title = "恢复后不用等待通知消失就能点返回全部聊天"
-    sid = _seed_history(chat, [{"role": "user", "content": title}], title)
+    sid = _seed_history(chat, [{"role": "user", "content": "归档预览检索样例"}], title)
     try:
         assert registry.ensure_plugin_loaded(plugin, Path(__file__).resolve().parents[2] / "plugins" / plugin)
         tm._update_shared_launcher()
@@ -179,8 +267,20 @@ def test_restored_chat_can_return_immediately_in_narrow_window(ui_app, qtbot):
 
         assert chat._archive_session_by_id(sid)
         qtbot.waitUntil(lambda: any(r.get("title") == title for r in chat.history_manager.get_archived_sessions()))
+        evaluate("filterProject('UI测试项目')")
+        qtbot.waitUntil(lambda: evaluate("state.filter") == "UI测试项目")
         evaluate("document.querySelector('.archive-link').click()")
-        qtbot.waitUntil(lambda: bool(evaluate("document.querySelector('[title=恢复会话]') !== null")))
+        qtbot.waitUntil(lambda: evaluate("state.tab") == "archived")
+        assert evaluate("host.querySelector('.archived')?._item.title") == title
+        assert evaluate("host.querySelector('.label .reset-filter')?.innerText") == "UI测试项目"
+        evaluate("filterProject('其他项目')")
+        qtbot.waitUntil(lambda: evaluate("host.querySelector('.empty-message')?.innerText") == "此项目暂无归档会话")
+        evaluate("host.querySelector('.label .reset-filter').click()")
+        qtbot.waitUntil(lambda: bool(evaluate("state.filter === state.filterAll")))
+        page.open_search()
+        qtbot.waitUntil(lambda: bool(evaluate("searchTop !== null")))
+        evaluate("search.input.value = '归档预览检索样例'; search.input.dispatchEvent(new Event('input'))")
+        assert evaluate("host.querySelector('.archived')?._item.title") == title
         evaluate("document.querySelector('[title=恢复会话]').click()")
         qtbot.waitUntil(lambda: bool(evaluate("document.querySelector('.archive-link').innerText.includes('已恢复')")))
         qtbot.wait(240)  # 旧提示条此时仍覆盖返回按钮
@@ -263,3 +363,70 @@ def test_import_protects_local_archives_and_existing_files(ui_app, qtbot, tmp_pa
     assert len(bars) == 1
     assert all(path.name in bars[0].contentLabel.text() for path in files)
     bars[0].close()
+
+
+@pytest.mark.parametrize("action", ["activity", "cancel", "card", "title"])
+def test_large_branch_preparation(ui_app, qtbot, monkeypatch, action):
+    chat, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    _reset_to_empty_session(chat)
+    history = chat.history_manager
+    source = _seed_history(chat, _make_messages(300, False), "branch-" + action)
+    chat._switch_to_session_by_id(source)
+    current = chat.session_manager.get_current_session()
+    original = current.messages[0]["content"]
+    entered, release, completed = Event(), Event(), Event()
+    main = get_ident()
+    prepare = history.prepare_branch_save
+    workers = []
+
+    def delayed(messages):
+        workers.append(get_ident())
+        entered.set()
+        try:
+            assert release.wait(5)
+            return prepare(messages)
+        finally:
+            completed.set()
+
+    monkeypatch.setattr(history, "prepare_branch_save", delayed)
+    monkeypatch.setattr(tm._activity_strip, "session_at", lambda index: source)
+    created = None
+    try:
+        if action == "card":
+            chat._on_branch_from_card_requested(259)
+        elif action == "title":
+            chat._safe_duplicate_window(branch=True)
+        else:
+            tm._on_tab_branch_requested(0)
+        qtbot.waitUntil(entered.is_set)
+        assert len(workers) == 1 and main not in workers
+        assert chat._current_session_id == source
+        chat.input_area.setPlainText("等待期间仍能打字")
+        if action == "cancel":
+            assert _session_manage(chat)["request_select"](source)
+            release.set()
+            qtbot.waitUntil(completed.is_set)
+            qtbot.wait(50)
+            assert chat._current_session_id == source
+            assert chat.input_area.toPlainText() == "等待期间仍能打字"
+            return
+        current.messages[0]["content"] = "此后源会话有修改"
+        with qtbot.waitSignal(chat._branch_ready, timeout=8000):
+            release.set()
+        created = chat._current_session_id
+        assert created != source
+        branch = chat.session_manager.get_current_session()
+        assert chat._prepared_history.matches(branch)
+        assert len(branch.messages) == (520 if action == "card" else 600)
+        assert branch.messages[0]["content"] == original
+        assert chat._current_project == "UI测试项目"
+        saved = history._session_store.get_full_session(created)
+        assert len(saved["messages"]) == len(branch.messages)
+        assert saved["messages"][0]["content"] == original
+    finally:
+        release.set()
+        chat.input_area.clear()
+        _reset_to_empty_session(chat)
+        for sid in {source, created} - {None}:
+            history.delete_history_by_id(sid, missing_ok=True)

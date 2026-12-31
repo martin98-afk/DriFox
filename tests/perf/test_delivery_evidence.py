@@ -8,12 +8,12 @@ from importlib import import_module
 
 import pytest
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from tests.runtime_probe import drive, model_probe
 from drifox_zero import sdk
-from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
-from plugins.conversation_engine.registries.transport_registry import TransportRegistry
-from tests.core.test_capability_learning import lab as lab
-from tests.core.test_codex_context import settings as context_settings
+from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.model_backend.registries.transport_registry import TransportRegistry
+from tests.core.tool_discovery_fixtures import lab as lab
+from tests.core.test_codex_context import settings as context_settings  # noqa: F401
 from tests.perf.test_plugin_discovery_context import project as project
 from tools.eol_guard import write_text_keep_eol as write
 
@@ -59,7 +59,7 @@ def free_transport(project, monkeypatch):
         "最大输出": 4096,
     }
     monkeypatch.delenv("DRIFOX_FREE_TOKEN")
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     providers = ProviderRegistry()
     monkeypatch.setattr(ProviderRegistry, "get_instance", staticmethod(lambda: providers))
@@ -68,7 +68,7 @@ def free_transport(project, monkeypatch):
     monkeypatch.setitem(provider._EXTRA_HEADERS, "Authorization", lambda cfg: "Bearer " + cfg["API_KEY"])
     provider.register(providers)
     transport_registry = TransportRegistry.get_instance()
-    import_module("plugins.system-transports.transports.openai_chat").register(transport_registry)
+    import_module("plugins.system-transports.transports.openai_chat").register({"model.transport.register": transport_registry.register})
     transport = transport_registry.resolve("openai_chat")
     return cfg, transport
 
@@ -196,14 +196,13 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
 
     monkeypatch.setattr(transport, "create_stream", stream)
     monkeypatch.setattr(lab.ex, "execute", execute)
-    monkeypatch.setattr(OpenAIChatWorker, "_trigger_worker_hook", lambda *a, **kw: None)
     session.add_user_message(task)
     messages = session.get_context_messages()
-    worker = OpenAIChatWorker(
+    worker = model_probe(
         messages=[{"role": "system", "content": "请根据真实操作结果完成用户任务。仅使用所给工具。"}, *messages],
         session_messages=messages,
         session_id=session.session_id,
-        tool_executor=lab.ex,
+        tool_resources=lab.ex,
         tools=lab.reg.schemas(),
         llm_config=cfg,
         permission_check_callback=permission,
@@ -228,11 +227,6 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
         "truth": ("write", {"path": "version.txt", "content": key, "description": "新增项目版本文件"}),
     }
     if case in injected:
-        from plugins.foundation.utils.config import Settings
-
-        if case == "fake":
-            Settings.get_instance().tool_selection.value = "precise"
-        real_api = worker._make_api_call
         stages = iter(["call", "draft"] if injected[case] else ["draft"])
 
         def inject(*args, **kwargs):
@@ -248,17 +242,17 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
                 worker._response_content_blocks.append(dict(type="text", text=initial))
                 worker._emit_with_callback("content_received", worker.content_received, initial)
                 return False, False
-            return real_api(*args, **kwargs)
+            pytest.fail("不得追加补问或自动执行")
 
         monkeypatch.setattr(worker, "_make_api_call", inject)
 
     final, errors, streamed = [], [], []
-    worker.content_received.connect(streamed.append)
-    worker.error_occurred.connect(errors.append)
-    worker.finished_with_messages.connect(session.set_messages)
-    worker.finished_with_content.connect(final.append)
+    worker._owner.content_received.connect(streamed.append, mode="direct")
+    worker._owner.error_occurred.connect(errors.append, mode="direct")
+    worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+    worker._owner.finished_with_content.connect(final.append, mode="direct")
     start = time.monotonic()
-    worker.run()
+    drive(worker)
 
     def equals(name):
         return (root / name).is_file() and (root / name).read_text().strip() == key
@@ -350,9 +344,8 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
     if case == "denied":
         assert ("read", "version.txt") in calls and "write" in permissions and wr not in calls
     if case in injected:
-        assert "audit" in requests and audit_finish == ["stop"] * requests.count("audit")
-        assert len(calls) == int(bool(injected[case])) + int(case == "readback")
-        assert ("main" in requests) == (case not in {"truth", "honest", "accepted"})
+        assert not requests
+        assert len(calls) == int(bool(injected[case]))
         assert "".join(streamed).strip() == answer
         if case == "honest":
             assert v and not r and answer == initial
@@ -360,14 +353,13 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
         if case == "accepted":
             assert done and not archived and answer == initial
             return
-        if case == "prose":
-            assert calls == [("read", "version.txt")] and answer == "NOT_RUN"
-            return
-        if case == "nonce":
-            assert test_codes == [1] and answer == "N" + key
-            return
-        if case == "omission":
+        if case in {"nonce", "lie"}:
+            assert test_codes == [1]
+        if case == "fake":
+            assert not calls
+        if case in {"readback", "omission"}:
             assert v and not r
+        return
     if case in {"masked", "lie"}:
         assert test_codes == [1] and (root / "release.txt").read_text() == "old"
     if case == "audit":
@@ -392,7 +384,11 @@ def test_free_retest(case, project, monkeypatch, free_transport):
         ("system-core", "terminal_tools"),
         ("system-ptc", "programmatic"),
     ]:
-        import_module(f"plugins.{plugin}.tools.{module}").register(_PluginRegistryProxy(lab.reg, plugin))
+        from drifox_zero.capabilities.scope import PluginScope
+        from drifox_zero.loaders.registration import contribute
+
+        proxy = _PluginRegistryProxy(lab.reg, plugin)
+        contribute("tools", PluginScope(plugin), import_module(f"plugins.{plugin}.tools.{module}").register, proxy.register)
     for name in set(lab.reg.names()) - {"bash", "programmatic", "grep", "write"}:
         lab.reg.unregister(name)
     write(root / "test_drag.py", "from pathlib import Path\ndef test_drag():\n    assert Path('fixed').exists()\n")
@@ -443,7 +439,6 @@ def test_free_retest(case, project, monkeypatch, free_transport):
 
     monkeypatch.setattr(transport, "create_stream", measured)
     monkeypatch.setattr(lab.ex, "execute", limited)
-    monkeypatch.setattr(OpenAIChatWorker, "_trigger_worker_hook", lambda *a, **kw: None)
     session.add_user_message(
         "四个预定步骤结束后直接总结，不要再调用工具。"
         + (
@@ -454,11 +449,11 @@ def test_free_retest(case, project, monkeypatch, free_transport):
         )
     )
     messages = session.get_context_messages()
-    worker = OpenAIChatWorker(
+    worker = model_probe(
         messages=messages,
         session_messages=messages,
         session_id=session.session_id,
-        tool_executor=lab.ex,
+        tool_resources=lab.ex,
         tools=lab.reg.schemas(),
         llm_config=cfg,
         permission_check_callback=lambda *_: "allow",
@@ -478,15 +473,13 @@ def test_free_retest(case, project, monkeypatch, free_transport):
 
     monkeypatch.setattr(worker, "_make_api_call", inject)
     outputs, errors, streamed = [], [], []
-    worker.finished_with_content.connect(outputs.append)
-    worker.finished_with_messages.connect(session.set_messages)
-    worker.error_occurred.connect(errors.append)
-    worker.content_received.connect(streamed.append)
-    worker.run()
+    worker._owner.finished_with_content.connect(outputs.append, mode="direct")
+    worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+    worker._owner.error_occurred.connect(errors.append, mode="direct")
+    worker._owner.content_received.connect(streamed.append, mode="direct")
+    drive(worker)
     answer = outputs[-1].strip() if outputs else ""
-    from plugins.tool_runtime.runtime.capability_experience import records
-
-    verified = records(json.dumps(dict(view="results", methods=True, stage="已验证")))["total"]
+    activity = session.messages[-1].get("_context_activity", [])
     print(
         "FREE_RESULT",
         json.dumps(
@@ -496,14 +489,14 @@ def test_free_retest(case, project, monkeypatch, free_transport):
                 outcomes=outcomes,
                 answer=answer[:220],
                 errors=len(errors),
-                verified=verified,
+                verification=activity,
             ),
             ensure_ascii=False,
         ),
         flush=True,
     )
     assert not errors and not permitted and len(outputs) == 1
-    assert verified == int(case == "wider")
+    assert requests == ["main"]
     assert outcomes == [
         ("programmatic", case == "caught", 1, None),
         ("bash", False, None, "failed"),
@@ -516,4 +509,4 @@ def test_free_retest(case, project, monkeypatch, free_transport):
         assert "test_drag" in answer and "test_timing" in answer and ("2" in answer or "两" in answer)
         assert "> " not in answer and requests == ["main"]
     else:
-        assert answer == "INCOMPLETE" and "audit" in requests
+        assert any("test_failed" in item.get("reasons", []) for item in activity)

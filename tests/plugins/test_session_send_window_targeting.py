@@ -27,8 +27,9 @@ def _tool_session_send(tool_core, host):
 
 def test_tool_surface_send_targets_given_window(monkeypatch):
     """tool surface 的 send(window_id=...) 入队到目标窗口，不进活跃窗口"""
-    from plugins.conversation_engine.core.conversation import action_queue
-    from plugins.conversation_engine.capabilities import tool_core, ui_core
+    from plugins.session_backend.core.conversation import action_queue
+    from plugins.session_service.capabilities import tool_core
+    from plugins.session_backend.capabilities import ui_core
 
     q = action_queue.WindowActionQueue()
     monkeypatch.setattr(action_queue, "get_action_queue", lambda: q)
@@ -57,8 +58,8 @@ def test_tool_surface_send_targets_given_window(monkeypatch):
 
 def test_tool_surface_send_without_window_id_keeps_old_behavior(monkeypatch):
     """不传 window_id 时行为不变（工具调用点依赖 host 自己的窗口）"""
-    from plugins.conversation_engine.core.conversation import action_queue
-    from plugins.conversation_engine.capabilities import tool_core
+    from plugins.session_backend.core.conversation import action_queue
+    from plugins.session_service.capabilities import tool_core
 
     q = action_queue.WindowActionQueue()
     monkeypatch.setattr(action_queue, "get_action_queue", lambda: q)
@@ -73,8 +74,9 @@ def test_tool_surface_send_without_window_id_keeps_old_behavior(monkeypatch):
 
 @pytest.mark.parametrize("mode", ["hook", "skip"])
 def test_timer_host_uses_its_target_engine_state(monkeypatch, mode):
-    from plugins.conversation_engine.core.conversation import action_queue
-    from plugins.conversation_engine.capabilities import tool_core, ui_core
+    from plugins.session_backend.core.conversation import action_queue
+    from plugins.session_service.capabilities import tool_core
+    from plugins.session_backend.capabilities import ui_core
     from plugins.qt_frontend.widgets.question_edge_navigator import question_previews
 
     actions = action_queue.WindowActionQueue()
@@ -96,9 +98,9 @@ def test_timer_host_uses_its_target_engine_state(monkeypatch, mode):
 
 def test_subagent_delivery_is_quoted_without_creating_a_user_turn(monkeypatch):
     """子代理投递只投影为助手卡里的引用，保留去重标识并隐藏原始钩子。"""
-    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
-    from plugins.conversation_engine.capabilities import ui_core
-    from plugins.conversation_engine.capabilities.ui_core import _session_control
+    from plugins.session_backend.core.conversation.message_content import group_messages_for_display
+    from plugins.session_backend.capabilities import ui_core
+    from plugins.session_backend.capabilities.ui_core import _session_control
 
     backend = SimpleNamespace(chat_engine=SimpleNamespace(is_streaming=True), _hook_message_queue=queue.Queue())
     session = SimpleNamespace(session_id="session-1")
@@ -131,9 +133,8 @@ def test_subagent_delivery_is_quoted_without_creating_a_user_turn(monkeypatch):
 
 
 def test_chat_worker_hook_context_carries_window_id(monkeypatch):
-    """_trigger_worker_hook 的 ctx 必须带 backend 的 window_id（hook 定向依据）"""
-    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
-    from plugins.conversation_engine.core.workers import chat_worker as cw
+    """_hook 的 ctx 必须带 backend 的 window_id（hook 定向依据）"""
+    from tests.runtime_probe import runtime_port
 
     captured = {}
 
@@ -145,25 +146,16 @@ def test_chat_worker_hook_context_carries_window_id(monkeypatch):
     class _Backend:
         def __init__(self):
             self.hook_manager = _HM()
-            self.tool_executor = None
+            self.tool_resources = None
             self._hook_message_queue = queue.Queue()
             self._window_id = "w-42"
 
         def get_current_session(self):
             return SimpleNamespace(session_id="s-1")
 
-    worker = cw.OpenAIChatWorker.__new__(cw.OpenAIChatWorker)
-    worker.tool_executor = SimpleNamespace(_backend=_Backend(), get_workdir=lambda: ".")
+    worker = runtime_port([], [], {}, tool_resources=SimpleNamespace(_backend=_Backend(), get_workdir=lambda: "."))
     worker._should_run_hook = lambda event: True
-    worker._append_to_api_cache = lambda msgs: None
-    worker._emit_with_callback = lambda *a, **k: None
-    worker._current_session_messages = []
-    worker._api_messages_cache = None
-
-    monkeypatch.setattr(cw, "_check_team_member", lambda backend: False)
-    monkeypatch.setattr(cw, "_check_team_leader", lambda backend: False)
-
-    worker._trigger_worker_hook("Stop", [], [], extra_context={"reason": "completed"})
+    worker._hook("Stop", {"reason": "completed"})
 
     assert captured.get("window_id") == "w-42"
     assert captured.get("session_id") == "s-1"
@@ -171,14 +163,14 @@ def test_chat_worker_hook_context_carries_window_id(monkeypatch):
 
 def test_subagent_hook_context_carries_window_id():
     """子智能体 hook ctx 同样带 window_id（缺它就会串到活跃窗口）"""
-    from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+    from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
     worker = SubAgentExecutor.__new__(SubAgentExecutor)
     worker.agent_name = "build"
     worker.is_subagent_call = True
     worker.task_id = "t1"
     worker.task_description = "demo"
-    worker.tool_executor = SimpleNamespace(
+    worker.tool_resources = SimpleNamespace(
         _backend=SimpleNamespace(_window_id="w-sub"),
         get_workdir=lambda: ".",
     )

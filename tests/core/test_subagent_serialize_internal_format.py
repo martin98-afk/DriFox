@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
 
 def _build_executor() -> SubAgentExecutor:
@@ -29,7 +29,7 @@ def _build_executor() -> SubAgentExecutor:
         task_description="test",
         llm_config={"API_KEY": "sk-test", "模型名称": "glm-4.7", "API_URL": "https://open.bigmodel.cn/api/paas/v4"},
         agent_manager=None,
-        tool_executor=None,
+        tool_resources=None,
     )
 
 
@@ -40,8 +40,9 @@ def capture_client(monkeypatch):
 
     def _fake_create(**kwargs):
         captured.update(kwargs)
-        # 流式发起：返回可迭代的空流（本测试只断言序列化结果，不关心响应内容）
-        return iter([])
+        # 请求序列化测试也需要一个正常结束的模型响应。
+        choice = SimpleNamespace(delta=SimpleNamespace(content="ok"), finish_reason="stop")
+        return iter([SimpleNamespace(choices=[choice])])
 
     client = MagicMock()
     client.chat.completions.create.side_effect = _fake_create

@@ -1,0 +1,61 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "storage_backend",
+  "display_name": {
+    "zh": "会话存储实现"
+  },
+  "description": "管理数据文件、历史读写和归档",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "service.session_service:messages",
+    "service.foundation:dispatch",
+    "service.foundation:paths",
+    "service.foundation:resources",
+    "service.foundation:tokens",
+    "service.tool_service:teams",
+    "service.session_storage:active",
+    "service.session_storage:require_local",
+    "service.session_storage:storage",
+    "storage.implementation.register"
+  ],
+  "system_services": {
+    "contract_only": true,
+    "turn_bound": true,
+    "implements": {
+      "storage.image_utils": "image_utils",
+      "storage.databases": "databases",
+      "storage.history_manager": "history_manager",
+      "storage.session_auto_archive": "session_auto_archive",
+      "storage.session_files": "session_files",
+      "storage.project_transfer": "project_transfer",
+      "storage.session_preview": "session_preview",
+      "storage.session_records": "session_records",
+      "storage.token_usage_stats": "token_usage_stats",
+      "storage.store": "store",
+      "storage.history": "history",
+      "storage.unavailable": "unavailable"
+    }
+  },
+  "reload_paths": {
+    "store": [
+      "services"
+    ],
+    "utils": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ],
+    "registries": [
+      "services"
+    ]
+  }
+}

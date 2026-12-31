@@ -19,6 +19,7 @@ from PyQt5.QtCore import (
     QPropertyAnimation,
     QRect,
     QRectF,
+    QSignalBlocker,
     QSize,
     Qt,
     QTimer,
@@ -51,10 +52,11 @@ from PyQt5.QtWidgets import (
 )
 from drifox_zero.sdk import BodyLabel, LineEdit, MaskDialogBase, SwitchButton
 
-from drifox_zero.sdk import Colors, font_size_css, get_font_family_css, global_font_family, readable_text_on, scale_font_size
+from drifox_zero.sdk import Colors, font_size_css, get_font_family_css, global_font_family, scale_font_size
 
 
 from .assistant_avatar import RoundAvatar
+from .overlays import _dialog_btn
 
 # ── 基础样式辅助 ─────────────────────────────────────
 
@@ -112,24 +114,6 @@ def _tone_color(tone: str, alpha: int = 255) -> str:
     c = QColor(Colors.WARNING if str(tone) == "emotional" else Colors.INFO)
     c.setAlpha(max(0, min(255, int(alpha))))
     return c.name(QColor.HexArgb)
-
-
-def _card_frame(parent=None) -> QFrame:
-    """卡片容器。⚠ 样式用 #objectName 限定：QLabel 是 QFrame 子类，
-    裸 QFrame 选择器会污染所有子标签（边框泄漏）。"""
-    frame = QFrame(parent)
-    frame.setObjectName("hubSectionCard")
-    frame.setStyleSheet(
-        f"""
-        QFrame#hubSectionCard {{
-            background: {Colors.CARD_BG.format(alpha=140)};
-            border: 1px solid {Colors.BORDER};
-            border-radius: 12px;
-        }}
-        QFrame#hubSectionCard QLabel {{ background: transparent; border: none; }}
-    """
-    )
-    return frame
 
 
 def _input_style() -> str:
@@ -276,14 +260,6 @@ class _Section(QFrame):
 
     def body(self) -> QVBoxLayout:
         return self._v
-
-    def _on_chips_host_resized(self) -> None:
-        """容器宽度变化后重算卡片流行高（子类实现）。"""
-        return
-
-    def resizeEvent(self, e) -> None:  # noqa: N802
-        super().resizeEvent(e)
-        self._on_chips_host_resized()
 
 
 class _RowItem(QFrame):
@@ -962,17 +938,16 @@ class ProfileSection(_Section):
         super().__init__("基本信息", parent)
         self._suspend_autosave = True  # bind() 期间不触发自动保存
 
-        # 表单整体固定宽度、居中（不占满整行；两行 label 左缘对齐）
-        FORM_W = 520
+        # 不让固定表单宽度撑大整个资料页，窄窗内仍能点到右侧操作。
         form_holder = QWidget()
-        form_holder.setFixedWidth(FORM_W)
+        form_holder.setMaximumWidth(520)
         form = QVBoxLayout(form_holder)
         form.setContentsMargins(0, 0, 0, 0)
         form.setSpacing(6)
 
         row1 = QHBoxLayout()
-        lbl1 = _title_label("对他/她的称呼", 11)
-        lbl1.setFixedWidth(118)  # 与下行 label 同宽 → 控件左缘对齐（须容纳"对他/她的称呼"7 字符）
+        lbl1 = _title_label("助手名称", 11)
+        lbl1.setFixedWidth(108)
         row1.addWidget(lbl1)
         self._name = QLineEdit()
         self._name.setStyleSheet(_input_style())
@@ -981,8 +956,8 @@ class ProfileSection(_Section):
         form.addLayout(row1)
 
         row_addr = QHBoxLayout()
-        lbl_addr = _title_label("对你的称呼", 11)
-        lbl_addr.setFixedWidth(118)
+        lbl_addr = _title_label("怎么称呼你", 11)
+        lbl_addr.setFixedWidth(108)
         row_addr.addWidget(lbl_addr)
         self._addressing = QLineEdit()
         self._addressing.setStyleSheet(_input_style())
@@ -994,7 +969,7 @@ class ProfileSection(_Section):
         # 用户头像：预览 + 选择按钮（选中的头像注入消息身份行，显示在用户消息旁）
         row3 = QHBoxLayout()
         lbl3 = _title_label("你的头像", 11)
-        lbl3.setFixedWidth(118)
+        lbl3.setFixedWidth(108)
         row3.addWidget(lbl3)
         self._user_avatar = RoundAvatar(size=40, text="?", color="#7C3AED")
         row3.addWidget(self._user_avatar)
@@ -1009,13 +984,12 @@ class ProfileSection(_Section):
 
         wrap = QHBoxLayout()
         wrap.addStretch()
-        wrap.addWidget(form_holder)
+        wrap.addWidget(form_holder, 1)
         wrap.addStretch()
         self.body().addLayout(wrap)
         self.body().addWidget(
             _hint(
-                "对话模型跟随系统配置（助手不单独设置）。"
-                "用户头像显示在消息列表中你的消息旁，每个助手独立设置。改动自动保存。"
+                "改动自动保存。每个助手可以使用不同的称呼和用户头像，对话模型跟随系统设置。"
             )
         )
 
@@ -1047,6 +1021,15 @@ class ProfileSection(_Section):
         if self._suspend_autosave:
             return
         self._debounce.start()
+
+    def flush_pending_save(self) -> None:
+        if self._debounce.isActive():
+            self._debounce.stop()
+            self._emit_save()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self.flush_pending_save()
+        super().hideEvent(event)
 
     def bind(self, name: str, addressing: str) -> None:
         self._suspend_autosave = True
@@ -1140,7 +1123,8 @@ class _PersonaChip(QFrame):
             self._apply_style()
 
     def mousePressEvent(self, e) -> None:  # noqa: N802
-        self.clicked.emit()
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
 
 
 class _NewPersonaChip(QFrame):
@@ -1194,13 +1178,14 @@ class _NewPersonaChip(QFrame):
         )
 
     def mousePressEvent(self, e) -> None:  # noqa: N802
-        self.clicked.emit()
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
 
 
 def _clear_rows(layout: QLayout) -> None:
     # takeAt 不会隐藏子控件，延迟销毁前不能与新行一起参与首帧合成或接收点击。
     while layout.count():
-        widget = layout.takeAt(0).widget()
+        widget = layout.takeAt(layout.count() - 1).widget()
         if widget is not None:
             widget.hide()
             widget.deleteLater()
@@ -1235,7 +1220,6 @@ class AboutSection(_Section):
         self._current_pid = current_pid
         self.body().addWidget(chips_host)
         self.rebuild_chips(personas)
-        self.set_persona(current_pid)
 
     def set_persona(self, pid: str) -> None:
         """刷新 chips 选中态。"""
@@ -1270,6 +1254,20 @@ class AboutSection(_Section):
 # ── 项目注入分区 ────────────────────────────────────────
 
 
+def _switch(signal) -> SwitchButton:
+    button = SwitchButton()
+    button.setOnText("开")
+    button.setOffText("关")
+    button.checkedChanged.connect(signal.emit)
+    return button
+
+
+def _restore_switch(button, on):
+    # 选中助手时仅回显，不能把读取的开关状态当成用户操作写回磁盘。
+    with QSignalBlocker(button):
+        button.setChecked(on)
+
+
 class ProjectSection(_Section):
     """项目注入开关：项目笔记（AGENTS.md）+ 项目上下文（根目录/git 状态）。
 
@@ -1284,72 +1282,38 @@ class ProjectSection(_Section):
         super().__init__("项目", parent)
         self.body().addWidget(_hint("注入到系统提示词的项目信息，子代理不受开关影响。"))
 
-        # 项目笔记
-        notes_row = QHBoxLayout()
-        notes_row.addWidget(_title_label("项目笔记", 11))
-        notes_row.addStretch()
-        notes_lbl = QLabel("注入")
-        notes_lbl.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; background: transparent; border: none;"
-            f"{get_font_family_css()} {font_size_css(10)};"
-        )
-        notes_row.addWidget(notes_lbl)
-        self._notes_switch = SwitchButton()
-        self._notes_switch.setOnText("开")
-        self._notes_switch.setOffText("关")
-        self._notes_switch.checkedChanged.connect(self.toggleNotes.emit)
-        notes_row.addWidget(self._notes_switch)
-        self.body().addLayout(notes_row)
-        self.body().addWidget(_hint("AGENTS.md 项目操作手册与约束，写入 {项目根目录}/AGENTS.md。"))
+        def option(title, hint, signal):
+            row = QHBoxLayout()
+            row.addWidget(_title_label(title, 11))
+            row.addStretch()
+            label = QLabel("注入")
+            label.setStyleSheet(
+                f"color: {Colors.TEXT_MUTED}; background: transparent; border: none;"
+                f"{get_font_family_css()} {font_size_css(10)};"
+            )
+            row.addWidget(label)
+            button = _switch(signal)
+            row.addWidget(button)
+            self.body().addLayout(row)
+            self.body().addWidget(_hint(hint))
+            return button
 
+        self._notes_switch = option("项目笔记", "AGENTS.md 项目操作手册与约束，写入 {项目根目录}/AGENTS.md。", self.toggleNotes)
         self.body().addWidget(_sep())
-
-        # 项目上下文
-        ctx_row = QHBoxLayout()
-        ctx_row.addWidget(_title_label("项目上下文", 11))
-        ctx_row.addStretch()
-        ctx_lbl = QLabel("注入")
-        ctx_lbl.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; background: transparent; border: none;"
-            f"{get_font_family_css()} {font_size_css(10)};"
-        )
-        ctx_row.addWidget(ctx_lbl)
-        self._context_switch = SwitchButton()
-        self._context_switch.setOnText("开")
-        self._context_switch.setOffText("关")
-        self._context_switch.checkedChanged.connect(self.toggleContext.emit)
-        ctx_row.addWidget(self._context_switch)
-        self.body().addLayout(ctx_row)
-        self.body().addWidget(_hint("项目根目录路径规则 + git 分支/工作树状态。"))
-
+        self._context_switch = option("项目上下文", "项目根目录路径规则 + git 分支/工作树状态。", self.toggleContext)
         self.body().addWidget(_sep())
-
-        # 项目技能
-        skills_row = QHBoxLayout()
-        skills_row.addWidget(_title_label("项目技能", 11))
-        skills_row.addStretch()
-        skills_lbl = QLabel("注入")
-        skills_lbl.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; background: transparent; border: none;"
-            f"{get_font_family_css()} {font_size_css(10)};"
+        self._skills_switch = option(
+            "项目技能", "{项目根}/.drifox/skills/ 下的项目内技能，自动进技能段，可被 /技能名 加载。", self.toggleSkills
         )
-        skills_row.addWidget(skills_lbl)
-        self._skills_switch = SwitchButton()
-        self._skills_switch.setOnText("开")
-        self._skills_switch.setOffText("关")
-        self._skills_switch.checkedChanged.connect(self.toggleSkills.emit)
-        skills_row.addWidget(self._skills_switch)
-        self.body().addLayout(skills_row)
-        self.body().addWidget(_hint("{项目根}/.drifox/skills/ 下的项目内技能，自动进技能段，可被 /技能名 加载。"))
 
     def set_notes(self, on: bool) -> None:
-        self._notes_switch.setChecked(on)
+        _restore_switch(self._notes_switch, on)
 
     def set_context_enabled(self, on: bool) -> None:
-        self._context_switch.setChecked(on)
+        _restore_switch(self._context_switch, on)
 
     def set_skills(self, on: bool) -> None:
-        self._skills_switch.setChecked(on)
+        _restore_switch(self._skills_switch, on)
 
 
 # ── 人工提示分区 ────────────────────────────────────────
@@ -1418,59 +1382,59 @@ class PinnedSection(_Section):
 # ── 记忆分区 ────────────────────────────────────────────
 
 
+def _memory_form(dialog, name, title):
+    dialog.finished.connect(dialog.deleteLater)
+    dialog.setClosableOnMaskClicked(True)
+    dialog.setDraggable(True)
+    dialog.widget.setObjectName(name)
+    dialog.widget.setStyleSheet(
+        f"#{name} {{ background: {Colors.CONTENT_BG}; border: 1px solid {Colors.BORDER}; border-radius: 8px; }}"
+    )
+    layout = QVBoxLayout(dialog.widget)
+    layout.setContentsMargins(20, 18, 20, 18)
+    layout.setSpacing(10)
+    head = BodyLabel(title, dialog.widget)
+    head.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(14)}; font-weight: 600;")
+    layout.addWidget(head)
+    style = f"""
+        LineEdit {{
+            background: {Colors.INPUT_BG_START};
+            border: 1px solid {Colors.INPUT_BORDER};
+            color: {Colors.INPUT_TEXT};
+            padding: 4px 10px;
+            border-radius: 6px;
+            {get_font_family_css()} {font_size_css(13)}
+        }}
+        LineEdit:focus {{ border-color: {Colors.INFO}; }}
+    """
+    return layout, style
+
+
+def _finish_memory_form(dialog, layout, width):
+    buttons = QHBoxLayout()
+    buttons.addStretch()
+    cancel = _dialog_btn("取消")
+    cancel.clicked.connect(dialog.reject)
+    buttons.addWidget(cancel)
+    confirm = _dialog_btn("确定", primary=True)
+    confirm.clicked.connect(dialog._accept)
+    buttons.addWidget(confirm)
+    layout.addLayout(buttons)
+    confirm.setDefault(True)
+    dialog.widget.setFixedSize(width, dialog.widget.sizeHint().height() + 40)
+
+
 class MemoryLimitDialog(MaskDialogBase):
-    """记忆上限编辑弹窗：全局/项目两个数字输入，确认发 confirmed(int, int)。"""
+    """全局和项目记忆的字符上限。"""
 
     confirmed = pyqtSignal(int, int)
 
-    _INPUT_QSS = """
-        LineEdit {{
-            background: {bg};
-            border: 1px solid {border};
-            color: {text};
-            padding: 4px 10px;
-            border-radius: 6px;
-            {font}
-        }}
-        LineEdit:focus {{ border-color: {accent}; }}
-    """
-
     def __init__(self, global_chars: int, project_chars: int, parent=None):
         super().__init__(parent)
-        self.setShadowEffect(60, (0, 10), QColor(0, 0, 0, 100))
-        self.setClosableOnMaskClicked(True)
-        self.setDraggable(True)
-        self.setMaskColor(QColor(0, 0, 0, 76))
-        self.widget.setObjectName("memoryLimitDialog")
-        self.widget.setStyleSheet(
-            f"""
-            #memoryLimitDialog {{
-                background: {Colors.CONTENT_BG};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-            }}
-        """
-        )
-        v = QVBoxLayout(self.widget)
-        v.setContentsMargins(20, 18, 20, 18)
-        v.setSpacing(10)
-
-        title = BodyLabel("记忆上限", self.widget)
-        title.setStyleSheet(
-            f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(14)}; font-weight: 600;"
-        )
-        v.addWidget(title)
+        v, input_qss = _memory_form(self, "memoryLimitDialog", "记忆上限")
         hint = QLabel("单文件字符上限，超限写入被拒", self.widget)
         hint.setStyleSheet(f"color: {Colors.TEXT_MUTED}; {get_font_family_css()} {font_size_css(11)}")
         v.addWidget(hint)
-
-        input_qss = self._INPUT_QSS.format(
-            bg=Colors.INPUT_BG_START,
-            border=Colors.INPUT_BORDER,
-            text=Colors.INPUT_TEXT,
-            accent=Colors.INFO,
-            font=f"{get_font_family_css()} {font_size_css(13)}",
-        )
 
         def _num_row(label: str, value: int) -> LineEdit:
             row = QHBoxLayout()
@@ -1490,49 +1454,7 @@ class MemoryLimitDialog(MaskDialogBase):
         self._global_edit = _num_row("全局记忆", global_chars)
         self._project_edit = _num_row("项目记忆", project_chars)
 
-        btns = QHBoxLayout()
-        btns.addStretch()
-        cancel = QPushButton("取消", self.widget)
-        cancel.setFixedHeight(32)
-        cancel.setCursor(Qt.PointingHandCursor)
-        cancel.setStyleSheet(
-            f"""
-            QPushButton {{
-                background: transparent;
-                color: {Colors.TEXT_PRIMARY};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-                padding: 4px 26px;
-                {get_font_family_css()} {font_size_css(12)}
-            }}
-            QPushButton:hover {{ background: {Colors.HOVER_BG}; border-color: {Colors.TEXT_ACCENT}; }}
-        """
-        )
-        cancel.clicked.connect(self.close)
-        confirm = QPushButton("确定", self.widget)
-        confirm.setFixedHeight(32)
-        confirm.setCursor(Qt.PointingHandCursor)
-        confirm.setDefault(True)
-        confirm.setStyleSheet(
-            f"""
-            QPushButton {{
-                background: {Colors.TEXT_ACCENT};
-                color: {readable_text_on(Colors.TEXT_ACCENT, "#ffffff")};
-                border: none;
-                border-radius: 8px;
-                padding: 4px 26px;
-                {get_font_family_css()} {font_size_css(12)}
-                font-weight: 600;
-            }}
-            QPushButton:hover {{ background: {Colors.TEXT_ACCENT}; }}
-        """
-        )
-        confirm.clicked.connect(self._accept)
-        btns.addWidget(cancel)
-        btns.addWidget(confirm)
-        v.addLayout(btns)
-
-        self.widget.setFixedSize(380, self.widget.sizeHint().height() + 40)
+        _finish_memory_form(self, v, 380)
 
     def _accept(self) -> None:
         def _parse(edit, fallback: int) -> int:
@@ -1557,8 +1479,6 @@ class SectionEditDialog(MaskDialogBase):
 
     confirmed = pyqtSignal(str, str, str)
 
-    _INPUT_QSS = MemoryLimitDialog._INPUT_QSS
-
     def __init__(
         self,
         name: str = "",
@@ -1568,51 +1488,16 @@ class SectionEditDialog(MaskDialogBase):
         parent=None,
     ):
         super().__init__(parent)
-        self.setShadowEffect(60, (0, 10), QColor(0, 0, 0, 100))
-        self.setClosableOnMaskClicked(True)
-        self.setDraggable(True)
-        self.setMaskColor(QColor(0, 0, 0, 76))
-        self.widget.setObjectName("sectionEditDialog")
-        self.widget.setStyleSheet(
-            f"""
-            #sectionEditDialog {{
-                background: {Colors.CONTENT_BG};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-            }}
-        """
-        )
-        v = QVBoxLayout(self.widget)
-        v.setContentsMargins(20, 18, 20, 18)
-        v.setSpacing(10)
-
-        head = BodyLabel(title, self.widget)
-        head.setStyleSheet(
-            f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(14)}; font-weight: 600;"
-        )
-        v.addWidget(head)
-
-        input_qss = self._INPUT_QSS.format(
-            bg=Colors.INPUT_BG_START,
-            border=Colors.INPUT_BORDER,
-            text=Colors.INPUT_TEXT,
-            accent=Colors.INFO,
-            font=f"{get_font_family_css()} {font_size_css(13)}",
-        )
-
-        def _field(label: str, value: str, placeholder: str) -> LineEdit:
-            lab = QLabel(label, self.widget)
-            lab.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)}")
-            v.addWidget(lab)
-            edit = LineEdit(self.widget)
-            edit.setText(value)
-            edit.setPlaceholderText(placeholder)
-            edit.setFixedHeight(34)
-            edit.setStyleSheet(input_qss)
-            v.addWidget(edit)
-            return edit
-
-        self._name_edit = _field("分区名", name, "如：工程方法论")
+        v, input_qss = _memory_form(self, "sectionEditDialog", title)
+        label = QLabel("分区名", self.widget)
+        label.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)}")
+        v.addWidget(label)
+        self._name_edit = LineEdit(self.widget)
+        self._name_edit.setText(name)
+        self._name_edit.setPlaceholderText("如：工程方法论")
+        self._name_edit.setFixedHeight(34)
+        self._name_edit.setStyleSheet(input_qss)
+        v.addWidget(self._name_edit)
 
         # 介绍：多行输入（这段会注入蒸馏指令，需要能写长）
         intro_lab = QLabel("介绍", self.widget)
@@ -1674,49 +1559,7 @@ class SectionEditDialog(MaskDialogBase):
         self._err = err
         v.addWidget(err)
 
-        btns = QHBoxLayout()
-        btns.addStretch()
-        cancel = QPushButton("取消", self.widget)
-        cancel.setFixedHeight(32)
-        cancel.setCursor(Qt.PointingHandCursor)
-        cancel.setStyleSheet(
-            f"""
-            QPushButton {{
-                background: transparent;
-                color: {Colors.TEXT_PRIMARY};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-                padding: 4px 26px;
-                {get_font_family_css()} {font_size_css(12)}
-            }}
-            QPushButton:hover {{ background: {Colors.HOVER_BG}; border-color: {Colors.TEXT_ACCENT}; }}
-        """
-        )
-        cancel.clicked.connect(self.close)
-        confirm = QPushButton("确定", self.widget)
-        confirm.setFixedHeight(32)
-        confirm.setCursor(Qt.PointingHandCursor)
-        confirm.setDefault(True)
-        confirm.setStyleSheet(
-            f"""
-            QPushButton {{
-                background: {Colors.TEXT_ACCENT};
-                color: {readable_text_on(Colors.TEXT_ACCENT, "#ffffff")};
-                border: none;
-                border-radius: 8px;
-                padding: 4px 26px;
-                {get_font_family_css()} {font_size_css(12)}
-                font-weight: 600;
-            }}
-            QPushButton:hover {{ background: {Colors.TEXT_ACCENT}; }}
-        """
-        )
-        confirm.clicked.connect(self._accept)
-        btns.addWidget(cancel)
-        btns.addWidget(confirm)
-        v.addLayout(btns)
-
-        self.widget.setFixedSize(460, self.widget.sizeHint().height() + 40)
+        _finish_memory_form(self, v, 460)
 
     def _accept(self) -> None:
         name = self._name_edit.text().strip()
@@ -1736,7 +1579,47 @@ class SectionEditDialog(MaskDialogBase):
         self.accept()
 
 
-class MemorySection(_Section):
+class _ChipSection(_Section):
+    """记忆分区和经验分类共用卡片布局，数据、字号或主题变化时才重建。"""
+
+    def _create_chips(self):
+        self._chips_host = QWidget()
+        self._chips_host.setStyleSheet("background: transparent;")
+        policy = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        policy.setHeightForWidth(True)
+        self._chips_host.setSizePolicy(policy)
+        self._chips_row = _CenterFlowLayout(self._chips_host)
+        self._chips_row.setSpacing(10)
+        self._wrap_v.addWidget(self._chips_host)
+        self._chips_key = None
+
+    def _reuse_chips(self, data):
+        key = (
+            data, global_font_family(), scale_font_size(9), scale_font_size(11), Colors.TEXT_PRIMARY,
+            Colors.TEXT_MUTED, Colors.TEXT_ACCENT, Colors.BORDER, Colors.HOVER_BG, Colors.ERROR, Colors.WARNING, Colors.INFO,
+        )
+        if key == self._chips_key:
+            return True
+        _clear_rows(self._chips_row)
+        self._chips_key = key
+        return False
+
+    def _sync_chips_height(self):
+        # 流式布局只提供单块的 sizeHint。换行和清空时都必须更新高度约束。
+        width = self._chips_host.width()
+        if width <= 1:
+            width = max(1, self._chips_host.sizeHint().width())
+        height = self._chips_row.heightForWidth(width)
+        if self._chips_host.minimumHeight() != height or self._chips_host.maximumHeight() != height:
+            self._chips_host.setFixedHeight(height)
+            self._chips_host.updateGeometry()
+
+    def resizeEvent(self, a0) -> None:  # noqa: N802
+        super().resizeEvent(a0)
+        self._sync_chips_height()
+
+
+class MemorySection(_ChipSection):
     """记忆分区：开关 + 状态 + 全局记忆/项目记忆/工作日志查看 + 清除。
 
     模型经 memory_read/memory_write 读写。用户可以跨层搜索、查看、整理与清理。
@@ -1763,10 +1646,7 @@ class MemorySection(_Section):
 
     def __init__(self, parent=None):
         super().__init__("记忆", parent)
-        self._memory_switch = SwitchButton()
-        self._memory_switch.setOnText("开")
-        self._memory_switch.setOffText("关")
-        self._memory_switch.checkedChanged.connect(self.toggleMemory.emit)
+        self._memory_switch = _switch(self.toggleMemory)
         self.set_context(self._memory_switch)
 
         # 记忆字符上限（set_limits 回填；弹窗编辑用）
@@ -1842,16 +1722,7 @@ class MemorySection(_Section):
         self._sec_head.clicked.connect(self._on_add_section)
         self._wrap_v.addWidget(self._sec_head)
 
-        self._chips_host = QWidget()
-        self._chips_host.setStyleSheet("background: transparent;")
-        # 流式布局的高度依赖宽度：容器必须让布局走 heightForWidth，
-        # 否则 sizeHint 用最小块尺寸拼出的值（远大于实际行高）会挤压外层。
-        sp = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
-        sp.setHeightForWidth(True)
-        self._chips_host.setSizePolicy(sp)
-        self._chips_row = _CenterFlowLayout(self._chips_host)
-        self._chips_row.setSpacing(10)
-        self._wrap_v.addWidget(self._chips_host)
+        self._create_chips()
 
         # 空分区提示：只在用户把分区全删光时出现（默认已落盘，不再显示初始化引导）
         self._sections_empty_row = QWidget()
@@ -1901,7 +1772,7 @@ class MemorySection(_Section):
         self.body().addWidget(self._body_wrap)
 
     def set_memory_enabled(self, on: bool) -> None:
-        self._memory_switch.setChecked(on)
+        _restore_switch(self._memory_switch, on)
         self.setEnabled_all(on)
 
     def set_limits(self, global_chars: int, project_chars: int) -> None:
@@ -1953,7 +1824,10 @@ class MemorySection(_Section):
         for i in range(self._chips_row.count()):
             w = self._chips_row.itemAt(i).widget()
             if isinstance(w, _SectionChip):
-                w.set_quota(int((quotas or {}).get(w.section_name, 0)))
+                quota = int((quotas or {}).get(w.section_name, 0))
+                if quota != w._quota:
+                    self._chips_key = None
+                    w.set_quota(quota)
 
     def set_sections(
         self,
@@ -1968,7 +1842,9 @@ class MemorySection(_Section):
         usage=各区已用字符、quotas=各区配额；两者都给时卡片底部显示「已用 / 配额」。
         """
         self._sections = [dict(s) for s in (sections or [])]
-        _clear_rows(self._chips_row)
+        self._sec_head.set_desc("" if not self._sections else f"{len(self._sections)} 个 · 指导蒸馏关注点")
+        if self._reuse_chips((self._sections, dict(usage or {}), dict(quotas or {}))):
+            return
         self._sections_empty_row.setHidden(bool(self._sections))
         if self._sections:
             # 隐藏项的 geometry 会滞留旧值（实测 480px），配合外层 adjustSize 会撑出空白
@@ -2001,33 +1877,10 @@ class MemorySection(_Section):
         new_chip.clicked.connect(self._on_add_section)
         self._chips_row.addWidget(new_chip)
         new_chip.show()
-        self._sec_head.set_desc("" if not self._sections else f"{len(self._sections)} 个 · 指导蒸馏关注点")
         # 显隐切换后布局项高度会滞留旧值（实测 empty_row 隐藏后仍占 480px），
         # invalidate 强制父链重算；notify 让外层滚动区同步收缩。
         self._wrap_v.invalidate()
         self._chips_row.invalidate()
-        self._sync_chips_height()
-
-    def _sync_chips_height(self) -> None:
-        """按当前宽度重算卡片流行高并钉住容器高度。
-
-        流式布局的 sizeHint 是单块尺寸，实际行高只能靠 heightForWidth；
-        不钉高度会让外层按单块 hint 预留空间，卡片行被压扁或留白。
-        """
-        w = self._chips_host.width()
-        if w <= 1:
-            w = max(1, self._chips_host.sizeHint().width())
-        rows_h = self._chips_row.heightForWidth(w)
-        if rows_h != self._chips_host.height():
-            # 不用 setFixedHeight：那会把高度锁死，后续宽度变化时 heightForWidth
-            # 算出的新行高无法生效（一开始宽度为 0，被钉成单行后永远只显一行）。
-            # 守卫只判「与当前高度不等」：rows_h=0（分类清空）同样需要钉 0，
-            # 否则 min/max 滞留旧值撑出空白
-            self._chips_host.setMinimumHeight(rows_h)
-            self._chips_host.setMaximumHeight(rows_h)
-            self._chips_host.updateGeometry()
-
-    def _on_chips_host_resized(self) -> None:
         self._sync_chips_height()
 
     def _commit_sections(self, sections: List[Dict[str, str]]) -> None:
@@ -2085,7 +1938,6 @@ class MemorySection(_Section):
             self._drift_row.setVisible(False)
             return
         warn: List[str] = []
-        info: List[str] = []
         stale = int(health.get("stale_days") or 0)
         if stale >= 30:
             warn.append(f"{stale} 天未蒸馏")
@@ -2097,13 +1949,9 @@ class MemorySection(_Section):
             warn.append(f"全局 {g[0]}/{g[1]} 超限")
         if over.get("project"):
             warn.append(f"项目 {p[0]}/{p[1]} 超限")
-        info.append(f"上次蒸馏 {str(health.get('last_distill') or '无')}")
         snaps = health.get("snapshot_counts") or {}
         snap_n = int(snaps.get("global") or 0) + int(snaps.get("project") or 0)
-        if warn:
-            text = "⚠ " + " · ".join(warn)
-        else:
-            text = f"正常 · {info[0]}"
+        text = " · ".join(warn) if warn else f"正常 · 上次蒸馏 {health.get('last_distill') or '无'}"
         self._meta.set_health(text, warn=bool(warn))
         # 恢复按钮：有快照才有意义
         self._restore_btn.setVisible(snap_n > 0)
@@ -2122,7 +1970,7 @@ class MemorySection(_Section):
 # ── 经验分区 ────────────────────────────────────────────
 
 
-class ExperienceSection(_Section):
+class ExperienceSection(_ChipSection):
     """经验：开关 + 分类卡片（查看/删除）+ 压缩整理（走对话提示词）。
 
     分类展示与记忆分区共用卡片形态（_SectionChip）：同一插件内同类信息用同一种载体，
@@ -2137,10 +1985,7 @@ class ExperienceSection(_Section):
 
     def __init__(self, parent=None):
         super().__init__("经验", parent)
-        self._exp_switch = SwitchButton()
-        self._exp_switch.setOnText("开")
-        self._exp_switch.setOffText("关")
-        self._exp_switch.checkedChanged.connect(self.toggleExperience.emit)
+        self._exp_switch = _switch(self.toggleExperience)
         self.set_context(self._exp_switch)
 
         self._body_wrap = QWidget()
@@ -2162,32 +2007,26 @@ class ExperienceSection(_Section):
         top_row.addWidget(cons_btn)
         self._wrap_v.addLayout(top_row)
 
-        self._chips_host = QWidget()
-        self._chips_host.setStyleSheet("background: transparent;")
-        sp = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
-        sp.setHeightForWidth(True)
-        self._chips_host.setSizePolicy(sp)
-        self._chips_row = _CenterFlowLayout(self._chips_host)
-        self._chips_row.setSpacing(10)
-        self._wrap_v.addWidget(self._chips_host)
+        self._create_chips()
 
         self._empty = _hint("（暂无经验分类）")
         self._wrap_v.addWidget(self._empty)
         self.body().addWidget(self._body_wrap)
 
     def set_enabled(self, on: bool) -> None:
-        self._exp_switch.setChecked(on)
+        _restore_switch(self._exp_switch, on)
         # 与记忆一致：关闭后内容全部隐藏（含提示/按钮/分类列表），只留开关
         self._body_wrap.setVisible(bool(on))
         if on:
             self._hint.setText("已启用：助手可在对话中自主回忆/记录经验（recall/record_experience 工具）。")
 
     def reload_categories(self, docs: List[Dict[str, Any]]) -> None:
-        _clear_rows(self._chips_row)
-        self._empty.setVisible(not docs)
-        for doc in docs:
-            cat = str(doc.get("category") or "")
-            chip = _SectionChip(cat, f"{int(doc.get('count') or 0)} 条经验 · 点击查看与编辑", show_edit=False)
+        categories = [(str(d.get("category") or ""), int(d.get("count") or 0)) for d in docs]
+        if self._reuse_chips(categories):
+            return
+        self._empty.setVisible(not categories)
+        for cat, count in categories:
+            chip = _SectionChip(cat, f"{count} 条经验 · 点击查看与编辑", show_edit=False)
             chip.clicked.connect(lambda c=cat: self.viewCategory.emit(c))
             chip.deleteRequested.connect(lambda c=cat: self.deleteCategoryRequested.emit(c))
             self._chips_row.addWidget(chip)
@@ -2201,33 +2040,18 @@ class ExperienceSection(_Section):
         self._chips_row.invalidate()
         self._sync_chips_height()
 
-    def _sync_chips_height(self) -> None:
-        """按当前宽度钉住卡片流行高（同记忆分区，理由见 MemorySection._sync_chips_height）。"""
-        w = self._chips_host.width()
-        if w <= 1:
-            w = max(1, self._chips_host.sizeHint().width())
-        rows_h = self._chips_row.heightForWidth(w)
-        if rows_h != self._chips_host.height():
-            # rows_h=0（分类清空）也要钉 0：只判不等，否则 min/max 滞留旧值撑出空白
-            self._chips_host.setMinimumHeight(rows_h)
-            self._chips_host.setMaximumHeight(rows_h)
-            self._chips_host.updateGeometry()
-
-    def _on_chips_host_resized(self) -> None:
-        self._sync_chips_height()
-
 
 # ── 预置工具分区 ────────────────────────────────────────
 
 # 档位定义（key 与 Assistant.tool_access / schema_filter 对齐）：控制初始注入的
 # 工具 schema，不影响可用性（未注入的可经 tool_search 搜索后照常调用）
 _TOOL_MODES = (
-    ("full", "全量", "初始注入全部工具", "[FULL]"),
+    ("full", "全量", "直接使用全部工具", "[FULL]"),
     ("coding", "编码", "文件和终端直接调用，其余按需搜索", "[CODE]"),
-    ("readonly", "只读", "初始只注入安全类工具", "[READ-ONLY]"),
-    ("minimal", "极简", "bash+write+edit，其余不可用", "[MINIMAL]"),
-    ("search", "仅搜索", "仅搜索+中转执行，其余搜索后调用", "[SEARCH]"),
-    ("none", "无工具", "不注入任何工具", "[NONE]"),
+    ("readonly", "只读", "仅用标记为安全的工具", "[READ-ONLY]"),
+    ("minimal", "极简", "仅终端、写入和编辑", "[MINIMAL]"),
+    ("search", "仅搜索", "先搜索，再调用工具", "[SEARCH]"),
+    ("none", "无工具", "仅对话，不使用工具", "[NONE]"),
 )
 
 
@@ -2262,12 +2086,14 @@ class _ToolModeChip(QFrame):
         self._desc.setWordWrap(False)
         v.addWidget(self._desc)
         v.addStretch()
+        self._mode_tag = tag
         self._tag = QLabel(tag)
         self._tag.setAlignment(Qt.AlignCenter)
         v.addWidget(self._tag)
         self._apply_style()
 
     def _apply_style(self) -> None:
+        self._tag.setText("已选择" if self._selected else self._mode_tag)
         border = Colors.TEXT_ACCENT if self._selected else Colors.BORDER
         bg = Colors.SELECTED_BG if self._selected else "transparent"
         self.setStyleSheet(
@@ -2301,7 +2127,8 @@ class _ToolModeChip(QFrame):
             self._apply_style()
 
     def mousePressEvent(self, e) -> None:  # noqa: N802
-        self.clicked.emit()
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
 
 
 class ToolAccessSection(_Section):
@@ -2313,7 +2140,7 @@ class ToolAccessSection(_Section):
         super().__init__("预置工具", parent)
         self.body().addWidget(
             _hint(
-                "点卡片切换初始注入的工具范围，下一条消息生效；未注入的工具并非都能找回：含工具搜索的档位可经 tool_search 搜索、tool_execute 中转调用，极简/无工具档则不可。",
+                "选择助手可用的工具，下一条消息生效。「编码」和「仅搜索」允许助手按需查找其他工具。",
                 10,
             )
         )

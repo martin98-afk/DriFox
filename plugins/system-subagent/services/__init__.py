@@ -9,7 +9,7 @@ from loguru import logger
 from .manager_module import load_manager_module
 from .thread_store import AgentThreadStore
 
-child_session = use("service.tool_runtime:child_session")
+child_session = use("service.tool_service:child_session")
 
 
 class Managers:
@@ -80,18 +80,23 @@ class Managers:
         if parent is None:
             return None
         first = self.module is None
-        module = load_manager_module() if first else self.module
+        module = self.module
+        if module is None:
+            module = load_manager_module()
         manager = module.create_manager(caps=self.pool, parent=parent)
         db = self.pool["storage.db"]
         store = module.SubAgentTaskStore(db)
+        threads = AgentThreadStore(db, module.SubAgentExecutor.process_id) if db is not None else None
         if first:
+            if threads is not None:
+                threads.prepare_with_tasks(store)
             store.import_legacy()
         manager.set_task_store(store)
-        if db is not None:
-            manager.thread_store = AgentThreadStore(db, module.SubAgentExecutor.process_id)
+        if threads is not None:
+            manager.thread_store = threads
             if first:
                 # 一个服务托管所有窗口。新开窗口不能清理其他窗口的在途任务。
-                manager.thread_store.recover_retired_service(store)
+                threads.recover_retired_service(store)
         self.module = module
         # 统一命令同时负责可靠投递和空闲唤醒。后台会话始终按原连接定向。
         manager.set_session_send(partial(self.pool["session.send"], window_id=scope_id))
@@ -106,11 +111,14 @@ class Managers:
         pair = self.active.pop(scope_id, None)
         if pair:
             manager, disconnect = pair
-            disconnect()
             try:
+                disconnect()
                 manager.cancel_all("父会话连接已关闭", persist=persist)
             finally:
-                self._release(scope_id)
+                try:
+                    manager.retired.emit()
+                finally:
+                    self._release(scope_id)
         if not self.active:
             self.delivery.stop()
 

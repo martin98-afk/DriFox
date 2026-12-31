@@ -253,3 +253,53 @@ def test_preload_host_core_before_injection(monkeypatch):
     deps_loader._preload_host_core_before_injection()
     assert "httpx" in sys.modules, "注入前必须把宿主 httpx 占进 sys.modules"
     assert sys.modules["httpx"].__version__ == httpx.__version__
+
+
+def test_market_update_preserves_typeddict_identity_for_late_sdk_import(tmp_path):
+    """用新解释器模拟插件先于模型加载，市场更新后首次请求才导入 SDK。"""
+    import subprocess
+    import textwrap
+
+    script = textwrap.dedent("""
+        import importlib
+        import importlib.util
+        import shutil
+        import sys
+        from pathlib import Path
+
+        from drifox_zero import configure
+
+        configure(Path.cwd())
+        from drifox_zero import deps_loader
+
+        root = Path(sys.argv[1])
+        plugin = root / "plugins" / "sample"
+        deps = plugin / "deps" / sys.platform
+        deps.mkdir(parents=True)
+        shutil.copyfile(importlib.util.find_spec("typing_extensions").origin, deps / "typing_extensions.py")
+        deps_loader.ensure_deps_on_path(plugin)
+
+        from pydantic import BaseModel
+        import typing_extensions as before
+
+        class First(BaseModel):
+            value: str
+
+        installer = importlib.import_module("plugins.plugin-marketplace.ui.installer")
+        installer._drifox_dir = lambda: root
+        installer.PluginInstaller._purge_plugin_module_cache("sample")
+
+        import typing_extensions as after
+        from openai import OpenAI
+
+        assert before is after
+        assert not Path(after.__file__).is_relative_to(deps)
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr

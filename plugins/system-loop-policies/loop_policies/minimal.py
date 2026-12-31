@@ -26,4 +26,4 @@ class MinimalLoopPolicy:
 
 
 def register(registry):
-    registry.register(MinimalLoopPolicy())
+    registry["runtime.policy.register"](MinimalLoopPolicy())

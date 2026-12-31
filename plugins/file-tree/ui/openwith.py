@@ -579,36 +579,45 @@ def _mac_bundle_label_of(bundle: str) -> str:
         pass
     return _mac_bundle_label(bundle, {})
 
-def _mac_default_via_ls(ext: str) -> Optional[Opener]:
-    """走 LaunchServices API 查系统默认程序（需要 pyobjc，可选依赖）
+def _mac_default_bundle(probe: str) -> str:
+    """优先复用 Qt 已载入的原生框架，避免第一次查默认应用时初始化整套 PyObjC 元数据。"""
+    try:
+        import objc
 
-    ``launchservices.secure.plist`` 只存用户显式改过的关联；常规默认在
-    LaunchServices 数据库里，只有走 API 能查到。实测单次 0-3ms，纯数据库
-    查询不走图标缓存，无 QFileIconProvider 那类冻窗风险。查询按文件 UTI
-    进行，需要一个真实存在的探针文件（空文件即可，UTI 按扩展名判定）。
-    """
+        with objc.autorelease_pool():
+            workspace = objc.lookUpClass("NSWorkspace").sharedWorkspace()
+            item = objc.lookUpClass("NSURL").fileURLWithPath_(probe)
+            url = workspace.URLForApplicationToOpenURL_(item)
+            # 正常返回空值代表没有关联程序，避免未知后缀触发整套框架初始化。
+            return str(url.path()) if url else ""
+    except Exception:
+        pass
+    # 无 AppKit 的工具进程沿用 LaunchServices 入口。
+    from CoreFoundation import CFURLCreateWithFileSystemPath, kCFURLPOSIXPathStyle
+    from CoreServices import LaunchServices
+
+    url, _err = LaunchServices.LSCopyDefaultApplicationURLForURL(
+        CFURLCreateWithFileSystemPath(None, probe, kCFURLPOSIXPathStyle, False),
+        LaunchServices.kLSRolesAll,
+        None,
+    )
+    return str(url.path()) if url else ""
+
+
+def _mac_default_via_ls(ext: str) -> Optional[Opener]:
+    """用临时空文件按扩展名查询默认应用，不读取用户文件内容。"""
     try:
         import tempfile
-
-        from CoreFoundation import CFURLCreateWithFileSystemPath, kCFURLPOSIXPathStyle
-        from CoreServices import LaunchServices
 
         fd, probe = tempfile.mkstemp(suffix=f".{ext}", prefix="drifox_ls_probe_")
         os.close(fd)
         try:
-            url, _err = LaunchServices.LSCopyDefaultApplicationURLForURL(
-                CFURLCreateWithFileSystemPath(
-                    None, probe, kCFURLPOSIXPathStyle, False
-                ),
-                LaunchServices.kLSRolesAll,
-                None,
-            )
+            bundle = _mac_default_bundle(probe)
         finally:
             try:
                 os.remove(probe)
             except OSError:
                 pass
-        bundle = url.path() if url else ""
         if bundle and os.path.isdir(bundle):
             return Opener(
                 label=_mac_bundle_label_of(bundle),
@@ -802,20 +811,6 @@ def _mac_icon_path(bundle: str) -> str:
         pass
     return ""
 
-def _mac_bundle_icon(bundle: str):
-    """读 bundle 内 icns 得到图标（Qt 自带 icns 读支持，无额外依赖）
-
-    不用 ``QFileIconProvider``：它走 LaunchServices / 图标缓存，与 Windows
-    上 SHGetFileInfo 同一类风险（未知耗时，UI 线程调用可能冻窗）。
-    """
-    from PyQt5.QtGui import QIcon, QPixmap
-
-    path = _mac_icon_path(bundle)
-    if not path:
-        return QIcon()
-    pixmap = QPixmap(path)
-    return QIcon(pixmap) if not pixmap.isNull() else QIcon()
-
 _ICON_API_CACHE = None
 
 
@@ -966,7 +961,7 @@ def _hicon_to_qimage(api, hicon):
 
 
 def _icon_from_exe(exe: str):
-    """直接读 exe 的图标资源，返回 QPixmap（失败返回 None）
+    """直接读 exe 的图标资源，返回 QImage（失败返回 None）
 
     ★ 绝不能用 QFileIconProvider / SHGetFileInfo：它们走 Shell 图标缓存，
     某些 exe 会命中 Qt 的 5 秒超时（实测 pycharm64.exe、Typora.exe 各卡 5s，
@@ -993,31 +988,61 @@ def _icon_from_exe(exe: str):
             qimage = _hicon_to_qimage(api, hicon)
         finally:
             api.user32.DestroyIcon(hicon)
-        if qimage is None or qimage.isNull():
-            return None
-        from PyQt5.QtGui import QPixmap
-
-        return QPixmap.fromImage(qimage)
+        return qimage
     except Exception:
         return None
 
 
-def icon_for_exe(exe: str):
-    """取程序自身图标；取不到返回空 QIcon（调用方退通用图标）"""
-    from PyQt5.QtGui import QIcon
+def _read_icon_image(exe: str):
+    """原生图标读取与解码只产生 QImage，允许在受管后台任务中执行。"""
+    from PyQt5.QtGui import QImage
 
-    if not exe or not os.path.exists(exe):
+    if os.name == "nt":
+        image = _icon_from_exe(exe)
+        return image if image is not None else QImage()
+    if sys.platform == "darwin" and (path := _mac_icon_path(exe)):
+        return QImage(path)
+    return QImage()
+
+
+def _opener_image(opener: Opener):
+    # 后台只查缓存键，不接触主线程的 QIcon。
+    if not opener.exe or opener.exe.lower() in _ICON_CACHE:
+        return None
+    return _read_icon_image(opener.exe)
+
+
+def preview_opener(path: str):
+    """默认应用及其图标像素。"""
+    opener = next((o for o in list_openers(path) if o.is_default), None)
+    return opener, _opener_image(opener) if opener else None
+
+
+def menu_openers(path: str, is_dir: bool, cancelled):
+    """候选列表只在菜单存活时解码，系统文件管理器已有独立入口。"""
+    result = []
+    for opener in list_folder_openers(path) if is_dir else list_openers(path):
+        if cancelled():
+            break
+        if not (is_dir and opener.is_default):
+            result.append((opener, _opener_image(opener)))
+    return result
+
+
+def icon_for_exe(exe: str, *, image=None):
+    """主线程合成默认程序和菜单共用的 QIcon，未预读时按需加载。"""
+    from PyQt5.QtGui import QIcon, QPixmap
+
+    if not exe:
         return QIcon()
     key = exe.lower()
     cached = _ICON_CACHE.get(key)
     if cached is not None:
-        return cached  # type: ignore[return-value]
-    if os.name == "nt":
-        pixmap = _icon_from_exe(exe)
-        icon = QIcon(pixmap) if pixmap is not None else QIcon()
-    elif sys.platform == "darwin":
-        icon = _mac_bundle_icon(exe)
-    else:
-        icon = QIcon()
+        return cached
+    if image is None:
+        if not os.path.exists(exe):
+            return QIcon()
+        image = _read_icon_image(exe)
+    icon = QIcon(QPixmap.fromImage(image)) if not image.isNull() else QIcon()
     _ICON_CACHE[key] = icon
     return icon

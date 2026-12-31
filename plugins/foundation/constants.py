@@ -95,7 +95,7 @@ PARAM_SCHEMA = {
         "display_name": "思考模式",
         "ui_type": "checkbox",
         "order": 200,
-        # 无 api_param，由 chat_worker 特殊处理
+        # 无 api_param，由 运行时 特殊处理
     },
     "思考预算": {
         "display_name": "思考预算",
@@ -238,7 +238,7 @@ PROVIDER_MANAGED_KEYS = frozenset({
 # 打到网关。实测（2026-11-07）：OpenCode Go 配置残留 server_id/cookie/
 # workspace_id 空串，经 OpenAI→anthropic-messages 转换的网关报
 # 400 "server_id: cannot be represented by anthropic-messages"。
-# 消费方（transport / subagent_worker / 模型参数卡）一律走
+# 消费方（transport / SubAgentExecutor / 模型参数卡）一律走
 # provider_quota_exclude_keys()，本集合在其中取并集，不依赖插件当前声明。
 LEGACY_QUOTA_KEYS = frozenset({
     "server_id",
@@ -252,7 +252,7 @@ LEGACY_QUOTA_KEYS = frozenset({
 # 服务商数据全部移入 providers 插件（万物为插件）：
 #   PROVIDER_MODELS / FREE_PROVIDERS / PROVIDER_ICONS /
 #   QUOTA_EXCLUDE_KEYS 已从本模块移除，统一由
-#   plugins.conversation_engine.registries.provider_registry.ProviderRegistry 提供。
+#   plugins.model_backend.registries.provider_registry.ProviderRegistry 提供。
 # 历史常量名被删除；以下仅保留"函数委托"以最小化消费方改动面。
 # ──────────────────────────────────────────────────────────────
 
@@ -260,7 +260,7 @@ LEGACY_QUOTA_KEYS = frozenset({
 def get_merged_provider_models() -> Dict[str, List[str]]:
     """PROVIDER_MODELS 与 models.dev 动态数据的合并结果（委托 ProviderRegistry）。
 
-    合并规则参阅 plugins.conversation_engine.registries.provider_registry.get_merged_provider_models。
+    合并规则参阅 plugins.model_backend.registries.provider_registry.get_merged_provider_models。
     回退时使用插件声明的模型（不再存在硬编码模型表）。
     """
     from .dependencies import provider_registry

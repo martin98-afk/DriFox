@@ -137,7 +137,7 @@ def test_session_manage_select_targets_active_window(reg, monkeypatch):
     """history-manager 的 _caps("session.manage").select 必须加载进活跃窗口。"""
     from plugins.extension_host.capabilities import resolve
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
-    from plugins.session_storage.utils.history_manager import HistoryManager
+    from plugins.storage_backend.utils.history_manager import HistoryManager
 
     _fake_pm(monkeypatch, ["session.manage"])
     real_reg = UIPluginRegistry.get_instance()
@@ -170,7 +170,7 @@ def test_session_manage_select_streaming_spawns_tab(reg, monkeypatch):
     import plugins.qt_frontend.widgets.tab_manager_window as tm_mod
     from plugins.extension_host.capabilities import resolve
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
-    from plugins.session_storage.utils.history_manager import HistoryManager
+    from plugins.storage_backend.utils.history_manager import HistoryManager
 
     _fake_pm(monkeypatch, ["session.manage"])
     real_reg = UIPluginRegistry.get_instance()
@@ -203,3 +203,21 @@ def test_session_manage_select_streaming_spawns_tab(reg, monkeypatch):
     assert api is not None and api["select"]("s-1") is True
     assert spawned and spawned[0][1].get("session_record") is record
     assert loaded == [], "流式路径不得原地加载（会打断当前对话）"
+
+
+def test_workspace_dialog_is_limited_to_active_non_temporary_project():
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.capabilities.history_core import _project_workspace_dialog
+
+    edit = Mock(return_value="当前")
+    host = SimpleNamespace(_current_project="当前", _is_temp_scope=False, _on_edit_project=edit)
+    show = _project_workspace_dialog(host)
+    assert not show("其他")
+    assert not show("")
+    host._is_temp_scope = True
+    assert not show("当前")
+    edit.assert_not_called()
+    host._is_temp_scope = False
+    assert show("当前")
+    edit.assert_called_once_with("当前", workspaces_only=True)

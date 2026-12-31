@@ -45,6 +45,7 @@ from PyQt5.QtCore import (
     QVariantAnimation,
     pyqtProperty,
     pyqtSignal,
+    pyqtSlot,
 )
 from PyQt5.QtWidgets import QWidget
 
@@ -332,6 +333,19 @@ class HeightAnimator:
             pass
 
 
+class _FadeAnimation(QPropertyAnimation):
+    """结束通知由动画本身接收。连续换肤和关页时不让独立的 Python 信号代理跨过控件销毁。"""
+
+    callback: Callable[[], None] | None = None
+
+    @pyqtSlot()
+    def complete(self) -> None:
+        # 回调可能销毁图形效果，也可能立即反向启动。先释放旧引用，只执行一次。
+        callback, self.callback = self.callback, None
+        if callback is not None:
+            callback()
+
+
 def fade_widget(
     widget,
     target: float,
@@ -371,7 +385,7 @@ def fade_widget(
     anim = getattr(widget, "_fade_anim", None)
     if anim is not None:
         try:
-            stale = anim.targetObject() is not effect
+            stale = not isinstance(anim, _FadeAnimation) or anim.targetObject() is not effect
         except RuntimeError:
             stale = True
         if stale:
@@ -382,20 +396,18 @@ def fade_widget(
                 pass
             anim = None
     if anim is None:
-        anim = QPropertyAnimation(effect, b"opacity", widget)
+        anim = _FadeAnimation(effect, b"opacity", widget)
         widget._fade_anim = anim
     current = float(effect.opacity())
     if duration is None:
         duration = Animations.ENTER_MS if target > current else Animations.EXIT_MS
 
-    def _finish() -> None:
-        if on_finished is not None:
-            on_finished()
-
-    if not retarget(anim, current, float(target), duration=duration, curve=curve, epsilon=1 / 255, on_finished=_finish):
+    anim.callback = on_finished
+    if not retarget(
+        anim, current, float(target), duration=duration, curve=curve, epsilon=1 / 255, on_finished=anim.complete
+    ):
         effect.setOpacity(float(target))
-        if on_finished is not None:
-            on_finished()
+        anim.complete()
         return False
     return True
 

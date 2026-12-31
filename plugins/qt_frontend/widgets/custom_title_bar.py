@@ -41,7 +41,6 @@ from PyQt5.QtWidgets import (
     QLineEdit,
     QPushButton,
     QSizePolicy,
-    QSpacerItem,
     QVBoxLayout,
     QWidget,
     QWidgetAction,
@@ -374,7 +373,10 @@ class CustomTabButton(QWidget):
             if self._press_fade is not None:
                 self._press_fade.stop()
             self._set_press(1.0)
+            # QWidget 默认忽略按下并继续冒泡。父级标题栏会把页签排序误判为拖动整窗。
+            event.accept()
             self.clicked.emit(self.tab_id)
+            return
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
@@ -729,10 +731,10 @@ class SidebarPageButton(CustomTabButton):
             return
         icon = QIcon(self._icon_path)
         if icon.isNull() and self._plugin_name:
-            from ..dependencies import extensions_manager
+            from ..dependencies import plugin_catalog
             from ..utils.theme_manager import theme_manager
 
-            plugin = extensions_manager().get_plugin(self._plugin_name)
+            plugin = plugin_catalog.get_plugin(self._plugin_name)
             paths = plugin.icon_config if plugin else None
             if paths:
                 theme = "light" if theme_manager.is_light_theme() else "dark"
@@ -1211,7 +1213,7 @@ class _TopRowDragFilter(QObject):
             return False
         widget = obj
         while widget is not None:
-            if any(widget is b for b in buttons):
+            if isinstance(widget, CustomTabButton) and widget in buttons:
                 return True
             widget = widget.parentWidget()
         return False
@@ -1690,14 +1692,6 @@ class CustomTitleBar(TitleBarBase):
             (self._workbench_btn, self._emit_workbench_hover),
         ):
             emit(button.isVisible() and button.rect().contains(button.mapFromGlobal(cursor)))
-
-    def mouseMoveEvent(self, event) -> None:
-        self._sync_action_hover()
-        super().mouseMoveEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        self._sync_action_hover()
-        super().leaveEvent(event)
 
     def eventFilter(self, obj, event) -> bool:
         """拦截侧栏/工作台按钮的 HoverEnter/Leave，转为信号发出

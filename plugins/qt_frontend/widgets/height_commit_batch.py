@@ -41,6 +41,8 @@ from typing import TYPE_CHECKING, Callable, Optional
 from PyQt5.QtCore import QEvent, QPoint, QTimer
 from PyQt5.QtWidgets import QApplication, QWidget
 
+from ..utils.scroll_tuning import set_anchored_value
+
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
     from .message_card import MessageCard
 
@@ -54,6 +56,8 @@ SELF_WRITE_GUARD_S = 0.08
 
 def write_viewer_height(card: "MessageCard", height: int) -> None:
     """在控件真正落高时解除占位并记账，供同步提交和批量提交共用。"""
+    if card.viewer is None:
+        return
     unpin = getattr(card, "_unpin_layout_height", None)
     if callable(unpin):
         unpin()
@@ -82,6 +86,7 @@ class HeightCommitBatch:
         follow_bottom_fn: Callable[[], bool],
         programmatic_scroll_fn: Optional[Callable[[], contextlib.AbstractContextManager]] = None,
         reading_card_fn: Callable[[], QWidget | None] | None = None,
+        reading_bounds_fn: Callable[[int], tuple[int, int]] | None = None,
     ):
         self._sa = scroll_area
         self._container = container
@@ -89,9 +94,11 @@ class HeightCommitBatch:
         # T9 away-set 死锁修复：程序滚动豁免上下文工厂（None 兼容测试桩）
         self._prog_ctx = programmatic_scroll_fn
         self._reading_card = reading_card_fn
+        self._reading_bounds = reading_bounds_fn
         self._pending: dict[int, tuple["MessageCard", QWidget | None, int]] = {}
         self._scheduled = False
         self._active = False
+        self._wheel_until = 0.0
         # 父对象挂 scroll_area：随聊天区一起销毁，避免定时器泄漏到已释放对象
         self._idle_timer = QTimer(scroll_area)
         self._idle_timer.setSingleShot(True)
@@ -101,15 +108,38 @@ class HeightCommitBatch:
 
     def begin(self) -> None:
         """开启一轮批量提交（幂等）。"""
-        if self._active:
-            self._idle_timer.start(_IDLE_CLOSE_MS)
-            return
+        # 显式开始 resize 时，滚轮期间暂存的高度也交给本轮统一结算。
+        self._wheel_until = 0.0
         self._active = True
         self._idle_timer.start(_IDLE_CLOSE_MS)
+
+    def begin_wheel(self, until: float) -> None:
+        """沿用首拍手势的截止时间。后续滚轮只复查有无卡片进入视口，不延长期限。"""
+        if not self._wheel_until:
+            self._wheel_until = until
+            self._active = True
+            self._idle_timer.start(max(1, round((until - time.monotonic()) * 1000)))
+        if self._pending:
+            self._schedule_flush()
+
+    def _can_wait(self, card, viewer, top: int) -> bool:
+        # flush 当拍复查位置，已进入视口、流式或交互折叠的卡片不等。
+        with contextlib.suppress(RuntimeError, AttributeError):
+            return (
+                viewer is not None
+                and card.viewer is viewer
+                and viewer.__dict__.get("_is_history", False)
+                and not viewer.__dict__.get("_streaming")
+                and viewer.__dict__.get("_confirmed_toggle_height") is None
+                and card.parentWidget() is self._container
+                and card.y() + card.height() <= top
+            )
+        return False
 
     def end(self) -> None:
         """收尾：先 flush 掉余量，再复位锚点与激活标志。"""
         self._idle_timer.stop()
+        self._wheel_until = 0.0
         self.flush()
         self._active = False
 
@@ -123,10 +153,14 @@ class HeightCommitBatch:
         """登记一次卡片高度。真正的 ``setFixedHeight`` 推迟到本轮事件循环末尾。"""
         if not self._active:
             return
-        # 每次提交都续期空闲计时器：离屏卡片是分批恢复的，中途空档不能提前收尾
-        self._idle_timer.start(_IDLE_CLOSE_MS)
-        self._pending[id(card)] = (card, getattr(card, "viewer", None), height)
+        viewer = getattr(card, "viewer", None)
+        self._pending[id(card)] = (card, viewer, height)
         card._queued_height_batch = self
+        if not self._wheel_until:
+            self._idle_timer.start(_IDLE_CLOSE_MS)
+        self._schedule_flush()
+
+    def _schedule_flush(self) -> None:
         # 注：_last_applied_viewer_height 必须在 flush **真正应用后**才写。
         # 提前写会让后续同值上报被 _apply_viewer_height 的等值短路吞掉；本条一旦
         # 在 flush 里因卡片被回收而作废，该高度就永久丢失（无重试）。
@@ -147,13 +181,16 @@ class HeightCommitBatch:
 
         with contextlib.suppress(RuntimeError):
             sb = self._sa.verticalScrollBar()
+            if panel is None and self._wheel_until and time.monotonic() < self._wheel_until:
+                top = sb.value()
+                keys = [k for k in keys if not self._can_wait(*self._pending[k][:2], top)]
+                if not keys:
+                    return
             follow = bool(self._follow_bottom())
             # submit 到 flush 之间也可能滚动，锚定本拍修改布局前的阅读位置。
             anchor = None if follow else self._capture_anchor()
-            # 冻结绘制：期间 N 次布局只会在解冻后 paint 一次，避免逐张闪跳
-            was_enabled = self._sa.updatesEnabled()
-            if was_enabled:
-                self._sa.setUpdatesEnabled(False)
+            # 本轮只同步传播布局，不泵绘制事件。让 Qt 合并脏区；关闭再开启整区更新
+            # 会使屏外卡片的一次高度回报也触发整个视口和所有可见子控件重绘。
             try:
                 for key in keys:
                     entry = self._pending.pop(key, None)
@@ -200,7 +237,7 @@ class HeightCommitBatch:
                     if layout is not None:
                         layout.activate()
                         alignment = layout.alignment()
-                        QApplication.sendEvent(self._sa, QEvent(QEvent.LayoutRequest))
+                        QApplication.sendEvent(self._sa, QEvent(QEvent.Type.LayoutRequest))
                         # 卡片或面板收回一屏时 rangeChanged 会把顶对齐切回底对齐。
                         # 同帧按新对齐重排，避免页脚先随滚动条归零、下一帧才归位。
                         if layout.alignment() != alignment:
@@ -212,9 +249,7 @@ class HeightCommitBatch:
                         widget, offset = anchor
                         with contextlib.suppress(RuntimeError):
                             if widget.parentWidget() is self._container:
-                                sb.setValue(max(0, widget.y() - offset))
-                if was_enabled:
-                    self._sa.setUpdatesEnabled(True)
+                                set_anchored_value(self._sa, max(0, widget.y() - offset))
 
     # ── 内部 ────────────────────────────────────────────────────────
 
@@ -231,11 +266,16 @@ class HeightCommitBatch:
         等价于浏览器原生的 scroll anchoring。
         """
         try:
-            top = self._sa.verticalScrollBar().value()
+            origin = self._sa.verticalScrollBar().value()
+            # 标题和输入栏下方仍会绘制消息，但被遮住的卡片不应覆盖真实阅读锚点。
+            if self._reading_bounds:
+                top, bottom = self._reading_bounds(origin)
+            else:
+                top, bottom = origin, origin + self._sa.viewport().height()
             if self._reading_card and (card := self._reading_card()) is not None:
                 # 使用当拍实际偏移，避免顶部估高卡覆盖滚动期间的真实阅读点。
-                if card.y() + card.height() > top and card.y() < top + self._sa.viewport().height():
-                    return card, card.y() - top
+                if card.y() + card.height() > top and card.y() < bottom:
+                    return card, card.y() - origin
             layout = self._container.layout()
             if layout is None:
                 return
@@ -245,8 +285,8 @@ class HeightCommitBatch:
                 if widget is None:
                     continue
                 y = widget.mapTo(self._container, QPoint(0, 0)).y()
-                if y + widget.height() > top:
-                    return widget, y - top
+                if y + widget.height() > top and y < bottom:
+                    return widget, y - origin
         except RuntimeError:
             pass
         return None

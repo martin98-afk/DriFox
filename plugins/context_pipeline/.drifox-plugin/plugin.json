@@ -1,0 +1,69 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "context_pipeline",
+  "display_name": {
+    "zh": "上下文实现"
+  },
+  "description": "预算、分层策略与上下文投影",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "context.implementation.register",
+    "service.extension_host:plugin_config_store",
+    "service.foundation:tokens",
+    "service.model_service:model_capabilities_api",
+    "service.model_service:provider_profile_api",
+    "service.model_service:requests",
+    "service.runtime_service:runtime_audit_api",
+    "service.session_service:message_content_api",
+    "service.session_service:session_io",
+    "service.session_storage:storage",
+    "service.tool_service:delivery_evidence"
+  ],
+  "system_services": {
+    "contract_only": true,
+    "turn_bound": true,
+    "implements": {
+      "context.budget": "budget",
+      "context.context": "context",
+      "context.context_activity": "context_activity",
+      "context.context_policy": "context_policy",
+      "context.context_policy_registry": "context_policy_registry",
+      "context.context_editor": "context_editor",
+      "context.context_settings": "context_settings",
+      "context.pipeline": "pipeline",
+      "context.session_reference": "session_reference",
+      "context.tool_prune": "tool_prune",
+      "context.usage": "usage",
+      "context.context_policy_api": "context_policy_api",
+      "context.activity_api": "activity_api",
+      "context.budget_api": "budget_api",
+      "context.builder_api": "builder_api",
+      "context.session_reference_api": "session_reference_api",
+      "context.tool_prune_api": "tool_prune_api",
+      "context.usage_api": "usage_api",
+      "context.context_policy_registry_api": "context_policy_registry_api"
+    }
+  },
+  "reload_paths": {
+    "contracts": [
+      "services"
+    ],
+    "core": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ],
+    "registries": [
+      "services"
+    ]
+  }
+}

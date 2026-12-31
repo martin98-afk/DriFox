@@ -129,6 +129,26 @@ def test_team_window_inherits_concrete_model_name():
     assert (win._current_provider_name, win._current_model_name) == ("cid-a", "model-a2")
 
 
+def test_new_session_discards_history_restore_before_providers_ready():
+    stub = _make_load_stub("", "", {}, selected="cid-a")
+    stub._user_manually_selected_model = False
+    stub._pending_model_restore = ("model-b", "Beta", "cid-b")
+
+    stub._select_new_session_model()
+    stub._load_model_configs()
+
+    assert (stub._current_provider_name, stub._current_model_name) == ("cid-a", "model-a2")
+    assert stub._pending_model_restore is None
+
+
+def test_new_session_falls_back_to_chat_when_manual_provider_was_removed():
+    stub = _make_load_stub("cid-b", "model-b", _SAVED, selected="removed")
+
+    stub._select_new_session_model()
+
+    assert (stub._current_provider_name, stub._current_model_name) == ("cid-a", "model-a2")
+
+
 def test_first_resolve_uses_creation_snapshot():
     """首次解析用建窗时刻快照的服务商，不跟实时全局（其他标签页可能已切走）"""
     stub = _make_load_stub("", "", {}, selected="cid-a", anchor=("cid-b", dict(_SAVED)))

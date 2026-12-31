@@ -13,7 +13,7 @@ def test_allowed_and_denied():
     assert classify("plugins.extension_host.managers.plugin_config_store") is False
     assert classify("plugins.qt_frontend.utils.design_tokens") is False
     assert classify("plugins.qt_frontend.main_widget") is False
-    assert classify("plugins.conversation_engine.core.conversation.backend") is False
+    assert classify("plugins.session_backend.core.conversation.backend") is False
     assert classify("os.path") is True  # 非 app.* 不属本守卫范围
 
 
@@ -139,8 +139,11 @@ def test_services_must_be_declared_even_when_lookup_is_aliased(tmp_path):
         'key = "service.foo:" + "two"\n'
         'one = link("service.foo:one")\n'
         "two = _service(key)\n"
+        "from drifox_zero.sdk import use as bind\n"
+        'bind("service.foo:one", "service.foo:eight")\n'
+        'sdk.use("service.foo:one", "service.foo:nine")\n'
         'three = use("service.foo:three")\n'
-        'from drifox_zero.sdk import caps_for as get\n'
+        "from drifox_zero.sdk import caps_for as get\n"
         'get("service.foo:four", surface="ui")\n'
         'registry.get_service("service.foo:five")\n'
         'registry.publish_service("service.demo:six", pool, obj)\n'
@@ -153,4 +156,6 @@ def test_services_must_be_declared_even_when_lookup_is_aliased(tmp_path):
         "service.foo:five": 1,
         "service.demo:six": 1,
         "service.demo:seven": 1,
+        "service.foo:eight": 1,
+        "service.foo:nine": 1,
     }

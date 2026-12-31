@@ -48,6 +48,62 @@ def cpu_ms(proc):
     return int(1000 * (t.user + t.system))
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="短正文软件画布限 macOS")
+def test_mixed_raster_canvas(qtbot):
+    """交错借用设备，检查独立表面、原生组、页面销毁和下一次调尺寸。"""
+    if os.getenv("DRIFOX_SERVO_SHARED_CANVAS") == "0":
+        pytest.skip("需要共享画布")
+
+    class Native(ServoView):
+        _canvas_candidate = True
+        _paired_canvas = True
+
+    class Raster(Native):
+        _raster_canvas = True
+
+    owner = QWidget()
+    qtbot.addWidget(owner)
+    owner.show()
+    pages = []
+    try:
+        for cls in (Raster, Native, Raster, Native):
+            pages.append(cls(owner, chat_owner=owner, transparent=True))
+        for phase in range(3):
+            for i, view in enumerate(pages):
+                view.resize(295 + 17 * i, 154 + 25 * phase)
+                view.show()
+                view.setHtml(f"<style>html{{background:rgb({phase * 68 + 11 * i},40,120)}}</style>消息 {i}")
+            qtbot.waitUntil(lambda: all(
+                not v._image.isNull() and v._image.pixelColor(5, 5).getRgb()[:3] == (phase * 68 + 11 * i, 40, 120)
+                for i, v in enumerate(pages)
+            ), timeout=10000)
+            results = []
+            pages[0].requestDebugStats(results.append)
+            qtbot.waitUntil(lambda: bool(results), timeout=3000)
+            slots = {v["view_id"]: v for v in results[0]["views"]}
+            if "raster_canvas" not in slots[pages[0]._view_id]:
+                pytest.skip("旧宿主未声明软件画布")
+            native = set()
+            software = set()
+            for view in pages:
+                slot = slots[view._view_id]
+                assert slot["raster_canvas"] == isinstance(view, Raster)
+                if slot["raster_canvas"]:
+                    assert slot["canvas_capacity"] == slot["canvas_admission_limit"] == 1
+                    software.add(slot["surface_owner"])
+                else:
+                    native.add(slot["surface_owner"])
+                if os.getenv("DRIFOX_CANVAS_VERIFY_READ"):
+                    assert slot["verified_native_reads"] > 0
+            assert len(native) == 1 and len(software) == len(pages) - 2
+            assert native.isdisjoint(software)
+            if phase == 1:
+                pages.pop(0).shutdownRenderer()
+    finally:
+        for page in pages:
+            page.shutdownRenderer()
+
+
 @pytest.mark.parametrize("dense", (False, True))
 def test_compact_canvas_wrap_and_recycle(qtbot, dense):
     """八或十六张窄长页的总高超过纹理边界，检查横向分区、恢复与回收。"""

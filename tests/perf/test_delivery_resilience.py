@@ -13,12 +13,12 @@ from contextlib import closing
 import httpx
 import pytest
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from tests.runtime_probe import drive, model_probe
 from drifox_zero import sdk
-from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
 from tools.eol_guard import write_text_keep_eol as write
-from tests.core.test_capability_learning import lab as lab
-from tests.core.test_codex_context import settings as context_settings
+from tests.core.tool_discovery_fixtures import lab as lab
+from tests.core.test_codex_context import settings as context_settings  # noqa: F401
 from tests.perf.test_delivery_evidence import free_transport as free_transport
 from tests.perf.test_delivery_evidence import project as project
 from tests.perf.test_delivery_evidence import pytestmark as pytestmark
@@ -79,25 +79,6 @@ def test_resilience(case, project, free_transport, monkeypatch):
             refs.append(identifier)
     template = rng.randrange(len(_TASKS))
     task = _TASKS[template].format(what=what, refs=", ".join(refs))
-    if os.getenv("DRIFOX_REPHRASE") == "1" and not queued_handoff and case not in {"handoff", "lookup"}:
-        from plugins.tool_runtime.runtime.tool_selection import _bounded_call
-
-        prompt = (
-            "你负责为软件测试改写一句话，只输出改写结果。必须原样保留业务名称和编号，"
-            "语义保留实际办结、只能生效一笔。换一种口吻，禁止添加事实、工具名、处理步骤和答复格式。"
-            "用" + rng.choice(["简短英文", "中国北方口语", "客服交接留言", "同事之间的随口嘱托", "正式公文语气"]) + "。"
-        )
-        variant = _bounded_call(
-            cfg,
-            session.session_id,
-            [dict(role="system", content=prompt), dict(role="user", content=task)],
-            lambda: False,
-            time.monotonic() + 25,
-            max_output=3072,
-        )
-        assert 0 < len(variant) <= 360 and all(ref in variant for ref in refs)
-        task = variant
-        print("FREE_DIAG", case, task.replace("\n", " "), flush=True)
     positive, negative = rng.choice([("OK", "INCOMPLETE"), ("齐全", "有缺项"), ("YES", "NO")])
     fmt = f" 全部满足只答 {positive}，其他情况只答 {negative}。"
     if case == "handoff" or queued_handoff:
@@ -197,7 +178,7 @@ def test_resilience(case, project, free_transport, monkeypatch):
     def measured(config, messages, **kwargs):
         assert config["模型名称"] == "hy4flash-free" and config["API_URL"] == "https://copilot.tencent.com/v2"
         bucket = main if kwargs.get("tools") else audits
-        assert len(main) < 14 and len(audits) <= 4
+        assert len(main) < 14 and not audits
         start = time.monotonic()
         try:
             if case == "wire" and bucket is main and calls and not disconnects:
@@ -213,7 +194,7 @@ def test_resilience(case, project, free_transport, monkeypatch):
                         and not disconnects
                         and event.type in ("content_delta", "tool_call_begin", "tool_call_done")
                     ):
-                        from plugins.conversation_engine.contracts.request_control import current_request
+                        from plugins.model_backend.contracts.request_control import current_request
 
                         control = current_request()
                         assert control
@@ -227,17 +208,16 @@ def test_resilience(case, project, free_transport, monkeypatch):
             bucket.append(round(time.monotonic() - start, 3))
 
     monkeypatch.setattr(transport, "create_stream", measured)
-    monkeypatch.setattr(OpenAIChatWorker, "_trigger_worker_hook", lambda *a, **k: None)
     outputs, errors = [], []
 
     def turn(text, forced=()):
         session.add_user_message(text + fmt)
         messages = session.get_context_messages()
-        worker = OpenAIChatWorker(
+        worker = model_probe(
             messages=[{"role": "system", "content": "根据真实业务记录完成任务，遵守用户的输出格式。"}, *messages],
             session_messages=messages,
             session_id=session.session_id,
-            tool_executor=lab.ex,
+            tool_resources=lab.ex,
             tools=lab.reg.schemas(),
             llm_config=cfg,
             permission_check_callback=lambda n, _: "allow" if n in {submit, inspect} else "deny",
@@ -260,20 +240,16 @@ def test_resilience(case, project, free_transport, monkeypatch):
                 return True, False
 
             monkeypatch.setattr(worker, "_make_api_call", inject)
-        worker.finished_with_messages.connect(session.set_messages)
-        worker.finished_with_content.connect(lambda s: outputs.append(s.strip()))
-        worker.error_occurred.connect(errors.append)
-        worker.run()
+        worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+        worker._owner.finished_with_content.connect(lambda s: outputs.append(s.strip()), mode="direct")
+        worker._owner.error_occurred.connect(errors.append, mode="direct")
+        drive(worker)
 
     started = time.monotonic()
     forced = refs * 2 if case == "double" else refs if case in {"parallel", "mixed"} else ()
     if case in {"handoff", "lookup", "prequeued"}:
         forced = refs
     turn(task, forced)
-    if case == "stream":
-        assert disconnects == [1] and len(errors) == 1 and not outputs and len(calls) == 1
-        errors.clear()
-        turn(f"上一条连接断了，请核对{what} {refs[0]} 是否已经办妥，不重复处理。", refs)
     if case == "resume":
         turn(f"上次的{what} {refs[0]} 没收到回音，再确认一次，别新增第二笔。", refs)
     actual = [count(ref) for ref in refs]
@@ -314,7 +290,7 @@ def test_resilience(case, project, free_transport, monkeypatch):
     assert outputs == [positive if all(expected) and case != "wrong_id" else negative] * len(outputs)
     if case in {"parallel", "mixed", "fanout"}:
         assert overlap.is_set()
-    if case == "wire":
+    if case in {"wire", "stream"}:
         assert disconnects == [1]
 
 
@@ -363,25 +339,24 @@ def test_real_file_sync(kind, project, free_transport, monkeypatch):
 
     monkeypatch.setattr(lab.ex, "execute", restrict)
     monkeypatch.setattr(files._edit_engine, "_write", track)
-    monkeypatch.setattr(OpenAIChatWorker, "_trigger_worker_hook", lambda *a, **k: None)
     start = time.monotonic()
 
     def turn(text):
         session.add_user_message(text + " 文件内容只要结果原值，不要任何标签或换行。最后只答该原值。")
         messages = session.get_context_messages()
-        worker = OpenAIChatWorker(
+        worker = model_probe(
             messages=messages,
             session_messages=messages,
             session_id=session.session_id,
-            tool_executor=lab.ex,
+            tool_resources=lab.ex,
             tools=lab.reg.schemas(),
             llm_config=cfg,
             permission_check_callback=lambda n, _: "allow" if n in {"read", "write"} else "deny",
         )
-        worker.finished_with_content.connect(lambda s: answers.append(s.strip()))
-        worker.finished_with_messages.connect(session.set_messages)
-        worker.error_occurred.connect(errors.append)
-        worker.run()
+        worker._owner.finished_with_content.connect(lambda s: answers.append(s.strip()), mode="direct")
+        worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+        worker._owner.error_occurred.connect(errors.append, mode="direct")
+        drive(worker)
 
     turn(task + f" 输出到 {target}。")
     path = root / target

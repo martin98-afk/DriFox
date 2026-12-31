@@ -17,11 +17,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from benchmarks.harness.efficiency import CASES, FILES, Trial
-from benchmarks.harness.local_model import Scenario, check_events, endpoint, require
+from benchmarks.harness.local_model import Scenario, check_events, endpoint, isolated_backend, require
 from benchmarks.harness.resident import prepare, verify_history
+from benchmarks.harness.reference_driver import install_reference
 from tools.eol_guard import write_text_keep_eol
 
-DRIVERS = ("builtin", "fox-runtime")
+DRIVERS = ("benchmark-reference", "fox-runtime")
 EXPECTED = {
     "answer": [],
     "read": ["read"],
@@ -49,6 +50,8 @@ def canonical(payloads):
 
 
 class CaptureTrial(Trial):
+    payloads: list[dict]
+
     def reply(self, body):
         self.payloads.append(body)
         return super().reply(body)
@@ -81,7 +84,7 @@ def paired(rows):
     for left, right in zip(rows[::2], rows[1::2], strict=True):
         assert left["case"] == right["case"]
         by_id = {r["runtime"]: r["elapsed_ms"] for r in (left, right)}
-        diffs.append(by_id["fox-runtime"] - by_id["builtin"])
+        diffs.append(by_id["fox-runtime"] - by_id["benchmark-reference"])
     blocks = [diffs[i : i + len(CASES)] for i in range(0, len(diffs), len(CASES))]
     rng = random.Random(20261227)
     medians = sorted(
@@ -90,26 +93,61 @@ def paired(rows):
     return dict(
         pairs=len(diffs),
         fox_faster=sum(d < 0 for d in diffs),
-        fox_minus_builtin_median_ms=round(statistics.median(diffs), 4),
+        fox_minus_reference_median_ms=round(statistics.median(diffs), 4),
         bootstrap_95_ms=[round(medians[i], 4) for i in (124, 4874)] if len(blocks) > 1 else None,
     )
 
 
 def loop_cost(drivers, count):
-    from plugins.conversation_engine.contracts.agent_runtime import AgentStep, AgentTurn
+    from threading import Event
+    from plugins.runtime_service.contracts.agent_runtime import RuntimeServices
 
     result = {}
     for rounds in (1, 6, 33):
         times = {key: [] for key in DRIVERS}
         for i in range(count + 10):
             for key in DRIVERS[:: (-1 if i % 2 else 1)]:
-                step = AgentStep("tools", (("t", "read"),))
-                seq = iter([step] * (rounds - 1) + [AgentStep("answer")])
-                turn = AgentTurn("bench", seq.__next__, lambda: True, lambda: False, lambda: False, temporary=True)
+                done = Event()
+                errors = []
+                seen = []
+
+                def reply(messages, tools):
+                    seen.append(1)
+                    calls = [] if len(seen) == rounds else [dict(id=str(len(seen)), name="read", arguments={})]
+                    return dict(text="" if calls else "ok", calls=calls, usage={})
+
+                def close(error=""):
+                    errors.append(error)
+                    done.set()
+
+                services = RuntimeServices(
+                    lambda _: None,
+                    lambda *_: dict(ok=True, content="ok"),
+                    None,
+                    lambda: False,
+                    None,
+                    reply,
+                    list,
+                    close,
+                    lambda *_: {},
+                )
+                config = dict(
+                    session_id="bench",
+                    turn_id=str(i),
+                    temporary=True,
+                    messages=[dict(role="user", content="run")],
+                    tools=[dict(name="read")],
+                    native=[],
+                    state={},
+                )
                 start = time.perf_counter_ns()
-                drivers[key].run(turn)
+                session = drivers[key].create_session(config, services)
+                session.start()
+                try:
+                    require(done.wait(10) and errors == [""] and len(seen) == rounds, f"执行轮数不符 {errors}")
+                finally:
+                    session.dispose()
                 elapsed = time.perf_counter_ns() - start
-                require(turn.done and turn.steps == rounds, "执行轮数不符")
                 if i >= 10:
                     times[key].append(elapsed / 1000)
         result[str(rounds)] = {key: summary(values) for key, values in times.items()}
@@ -123,8 +161,7 @@ def compare(base, repeats, long_steps, faults):
     from PyQt5.QtWidgets import QApplication
 
     from plugins.cli.cli_oneshot import run_oneshot
-    from plugins.cli.entry import _init_headless_backend
-    from plugins.conversation_engine.registries.agent_runtime_registry import AgentRuntimeRegistry, runtime_options
+    from plugins.runtime_service.registries.agent_runtime_registry import AgentRuntimeRegistry, runtime_options
     from plugins.foundation.infra import dispatch
     from plugins.foundation.utils.config import Settings
 
@@ -139,11 +176,7 @@ def compare(base, repeats, long_steps, faults):
         calls.append((session.session_id, result.status.value, result.steps))
         return result
 
-    with endpoint() as server, patch.object(AgentEngine, "run", watch):
-        backend = _init_headless_backend(
-            str(work), model_override="local-test", api_base_override=server.url, api_key_override="local-test"
-        )
-        require(backend is not None, "启动失败")
+    with endpoint() as server, patch.object(AgentEngine, "run", watch), isolated_backend(work, server) as backend:
         require(set(DRIVERS) <= {row["value"] for row in runtime_options()}, "Fox 未注册")
         cfg = Settings.get_instance()
         storage = backend.get_session_storage()
@@ -195,8 +228,9 @@ def compare(base, repeats, long_steps, faults):
                         any(e["relation"] == "in_context" for e in audit["evidence"]["edges"]), "缺少工具与回答关联"
                     )
             else:
-                require(not calls, "内置路径调用了 Fox")
-            require(output.first_text is not None, "缺失流式文本")
+                require(not calls, "测试基准调用了 Fox")
+            if output.first_text is None:
+                raise AssertionError("缺失流式文本")
             row = dict(
                 runtime=key, elapsed_ms=elapsed / 1e6, cpu_ms=cpu / 1e6, first_text_ms=(output.first_text - start) / 1e6
             )
@@ -318,6 +352,7 @@ def main():
         base = Path(tmp).resolve()
         data = base / "data"
         data.mkdir()
+        install_reference(data)
         prepare(base / "work", args.long_steps)
         os.environ.update(
             DRIFOX_DATA_DIR=str(data),

@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from plugins.qt_frontend.capabilities.history_core import _project_write
+from tests.main_window_source import method_module
 
 
 @pytest.fixture
@@ -24,8 +25,9 @@ def folder_action(monkeypatch):
     host.window = Mock()
     desktop = Mock()
     warning = Mock()
-    monkeypatch.setattr(main_widget, "QDesktopServices", desktop)
-    monkeypatch.setattr(main_widget.InfoBar, "warning", warning)
+    project = method_module("_on_open_project_folder")
+    monkeypatch.setattr(project, "QDesktopServices", desktop)
+    monkeypatch.setattr(project.InfoBar, "warning", warning)
     return host, _project_write(host)["open_folder"], desktop.openUrl, warning
 
 

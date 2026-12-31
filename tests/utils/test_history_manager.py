@@ -5,8 +5,8 @@ import json
 from pathlib import Path
 from typing import Dict, List, Optional
 
-import plugins.session_storage.utils.history_manager as history_module
-from plugins.session_storage.utils.history_manager import HistoryManager
+import plugins.storage_backend.utils.history_manager as history_module
+from plugins.storage_backend.utils.history_manager import HistoryManager
 
 
 class _FakeSessionStore:
@@ -64,6 +64,32 @@ def _lightweight_session(index: int) -> Dict:
         "messages": [],
         "last_time": f"2026-07-20 12:{index % 60:02d}:00",
     }
+
+
+def test_rename_keeps_published_history_snapshots_and_order(monkeypatch, tmp_path):
+    manager = _make_manager(monkeypatch, tmp_path)
+    manager._history_loaded = True
+    manager._history_sessions = [_lightweight_session(i) for i in range(3)]
+    before = [manager.get_history_list(merge_team=merge, sync_db=False) for merge in (False, True)]
+    assert manager.update_session_title_by_id("session-1", "新标题")
+    for merge, old in zip((False, True), before):
+        rows = manager.get_history_list(merge_team=merge, sync_db=False)
+        assert [row["title"] for row in rows] == ["会话 2", "新标题", "会话 0"]
+        assert old[1]["title"] == "会话 1"
+        assert rows[0] is old[0] and rows[2] is old[2]
+
+
+def test_empty_project_queries_are_bounded_and_keep_first_duplicate(monkeypatch, tmp_path):
+    manager = _make_manager(monkeypatch, tmp_path)
+    manager._history_loaded = True
+    newest = _lightweight_session(1)
+    manager._history_sessions = [newest, dict(newest, title="旧标题"), _lightweight_session(2)]
+    for i in range(200):
+        assert manager.get_history_list(f"missing-{i}", sync_db=False) == []
+    assert len(manager._cached_lightweight) <= 64
+    assert manager._history_by_id[newest["session_id"]] is newest
+    rows = manager.get_history_list(sync_db=False)
+    assert [row["title"] for row in rows] == ["会话 2", "会话 1"]
 
 
 def test_save_session_does_not_hide_sessions_loaded_from_sqlite(monkeypatch, tmp_path):
@@ -1014,3 +1040,15 @@ def test_move_to_project_by_id_targets_session_not_shifted_index(monkeypatch, tm
     assert by_id["a"]["project"] == "默认项目"
     assert by_id["new"]["project"] == "默认项目"
     assert manager.move_to_project_by_id("不存在", "项目X") is False
+
+
+def test_pin_failure_does_not_publish_uncommitted_state(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    manager = _make_manager_with_records(monkeypatch, tmp_path, [_mk_record("a")])
+    manager._use_sqlite = True
+    manager._session_store = SimpleNamespace(update_session_pinned=lambda *_: False)
+    before = manager._cache_epoch
+    assert not manager.set_session_pinned("a", True)
+    assert not manager._history_by_id["a"].get("pinned")
+    assert manager._cache_epoch == before

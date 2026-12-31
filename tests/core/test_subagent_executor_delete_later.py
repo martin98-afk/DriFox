@@ -68,7 +68,7 @@ def test_executor_released_after_run(qtbot, monkeypatch, fail):
     import gc
     import weakref
 
-    from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+    from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
     from plugins.foundation.infra.dispatch import Worker
 
     if not fail:
@@ -77,7 +77,7 @@ def test_executor_released_after_run(qtbot, monkeypatch, fail):
     manager, ok, refs, seen = _spawn(mod, _CounterAgentManager())
     assert ok
     ex = refs.pop("executor")
-    assert isinstance(ex, Worker)
+    assert isinstance(ex, SubAgentExecutor) and not isinstance(ex, Worker)
     assert ex.wait(10000)
     assert ex.isFinished()
     qtbot.waitUntil(lambda: "t-dl" not in manager._running_tasks, timeout=3000)

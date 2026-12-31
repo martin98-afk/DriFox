@@ -5,7 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import action_queue, activity_feed
+from plugins.session_backend.core.conversation import action_queue
+from plugins.session_events import activity_feed
 from plugins.qt_frontend import window_registry
 from drifox_zero.capabilities import bootstrap
 from plugins.qt_frontend.capabilities import ui_core
@@ -34,7 +35,7 @@ def desktop(monkeypatch):
         )
         win._action_session_matches = OpenAIChatToolWindow._action_session_matches.__get__(win)
         windows[win._window_id] = win
-    from plugins.conversation_engine.services import clients
+    from plugins.session_backend.services import clients
 
     monkeypatch.setattr(clients, "by_scope", windows.get)
     monkeypatch.setattr(ui_core, "_resolve_window_by_id", windows.get)
@@ -69,9 +70,9 @@ def test_replay_and_unload(desktop):
 
 def test_activity_states_include_background_session(desktop):
     """活动表状态投影覆盖后台运行会话：切走后旧会话仍可被历史页角标读到。"""
-    from plugins.conversation_engine.core.conversation import events as ev
-    from plugins.conversation_engine.core.conversation.activity import ActivityState
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_events import events as ev
+    from plugins.session_events.activity import ActivityState
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     pool, windows, registry, _ = desktop
     api = pool["conversation.activity"]
@@ -214,7 +215,7 @@ def test_request_identity_and_native_cooldown(desktop, qtbot, monkeypatch):
     widget._allow_btn.setEnabled(True)
     assert permissions["answer"]("wb", "b", "p", "allow")
     assert not permissions["answer"]("wb", "b", "p", "allow")
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = Mock()
     monkeypatch.setattr(ConversationService, "get_instance", lambda: service)
@@ -245,7 +246,7 @@ def test_focus_main_restores_hidden_and_minimized_shell(desktop, qtbot, monkeypa
 
 
 def test_focus_recovers_the_requested_session_from_history(desktop, monkeypatch):
-    from plugins.session_storage.utils.history_manager import HistoryManager
+    from plugins.storage_backend.utils.history_manager import HistoryManager
 
     pool, windows, *_ = desktop
     tabs = Mock()

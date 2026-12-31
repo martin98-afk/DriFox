@@ -1,10 +1,8 @@
-import subprocess
-import sys
-from tempfile import TemporaryDirectory
 import re
 from pathlib import Path
 import json
 
+from tools.compile_qrc import compile_qrc
 from tools.eol_guard import write_text_keep_eol
 
 # ── 白色填充/描边正则（用于生成浅色图标变体） ──
@@ -122,7 +120,7 @@ def generate_light_icons(
         light_dir="./icons/light",
         output_qrc="./icons/light/icons_light.qrc",
         output_map="plugins/qt_frontend/utils/icon_name_map_light.py",
-        output_rc="plugins/qt_frontend/utils/icons_light_rc.py",
+        output_rc="plugins/qt_frontend/utils/icons_light.rcc",
 ):
     """生成浅色模式图标变体 + QRC + 映射 + 编译"""
     extensions = {'.png', '.svg', '.ico', '.jpg', '.jpeg', '.gif'}
@@ -176,19 +174,17 @@ def generate_light_icons(
     write_text_keep_eol(output_map, map_content)
     print(f"🗺️  浅色映射: {output_map}")
 
-    # 编译 Python 资源文件
+    # 编译 Qt 资源包
     _compile_qrc(output_qrc, output_rc)
 
 
 def _compile_qrc(source, destination):
-    with TemporaryDirectory() as tmp:
-        compiled = Path(tmp) / "resources.py"
-        subprocess.run([sys.executable, "-m", "PyQt5.pyrcc_main", source, "-o", str(compiled)], check=True)
-        write_text_keep_eol(destination, compiled.read_text(encoding="utf-8"))
+    if code := compile_qrc(source, destination):
+        raise SystemExit(code)
 
 
 if __name__ == "__main__":
     generate_icons_qrc()
     generate_web_icons()
-    _compile_qrc("icons/icons.qrc", "plugins/qt_frontend/utils/icons_rc.py")
+    _compile_qrc("icons/icons.qrc", "plugins/qt_frontend/utils/icons.rcc")
     generate_light_icons()

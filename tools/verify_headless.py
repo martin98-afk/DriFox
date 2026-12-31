@@ -29,6 +29,7 @@ def _prepare(root, *, desktop_source=False):
     ignore = shutil.ignore_patterns(*(() if desktop_source else ("qt_frontend",)), "__pycache__", "*.pyc", ".git", "node_modules", ".pytest_cache")
     shutil.copytree(project / "plugins", root / "plugins", ignore=ignore)
     shutil.copytree(project / "drifox-zero/drifox_zero", root / "drifox_zero", ignore=ignore)
+    shutil.copytree(project / "drifox_coding", root / "drifox_coding", ignore=ignore)
     shutil.copy2(project / "cli.py", root / "cli.py")
     (root / "home").mkdir()
     (root / "tests/fixtures").mkdir(parents=True)
@@ -185,9 +186,9 @@ def verify(python=sys.executable, *, desktop_source=False):
         }
         result = {}
 
-        def client(target):
+        def client(target, *args):
             run = subprocess.run(
-                [node, "tests/fixtures/frontend_client.mjs", target], cwd=root,
+                [node, "tests/fixtures/frontend_client.mjs", target, *args], cwd=root,
                 env=env, stdout=subprocess.PIPE, stderr=log, timeout=60,
             )
             assert run.returncode == 0, (root / "runtime.log").read_text(errors="replace")[-2600:]
@@ -204,6 +205,9 @@ def verify(python=sys.executable, *, desktop_source=False):
                     assert line, (root / "runtime.log").read_text(errors="replace")[-2600:]
                     ready = json.loads(line)
                     assert ready["type"] == "ready" and ready["transport"] == "http"
+                    client(ready["url"], "detach")
+                    assert server.poll() is None
+                    client(ready["url"], "resume")
                     client(ready["url"])
                 finally:
                     server.terminate()
@@ -228,7 +232,7 @@ def verify(python=sys.executable, *, desktop_source=False):
         runtime_log = (root / "runtime.log").read_text(errors="replace")
         assert "Traceback" not in runtime_log and "Failed to cleanup" not in runtime_log, runtime_log[-2400:]
         # 独立前端的四次压缩验收请求分别准备历史、调用工具、生成摘要和继续回答。
-        assert requests == ["/v1/chat/completions"] * (12 + 4 + delegate.requests + mailbox.requests), requests
+        assert requests == ["/v1/chat/completions"] * (12 + 4 + 1 + delegate.requests + mailbox.requests), requests
         return dict(result, model_calls=len(requests), qt_imports=0, cli=True)
 
 

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.contracts.stream_sink import StreamInterruptedError
+from plugins.model_backend.contracts.stream_sink import StreamInterruptedError
 
 _PLUGIN = Path(__file__).resolve().parent.parent.parent / "plugins" / "system-transports"
 _MODULE_PATH = _PLUGIN / "transports" / "openai_responses.py"
@@ -102,6 +102,14 @@ def test_incomplete_maps_to_length(transport):
     )
     assert _types(events) == ["finish"]
     assert events[0].finish_reason == "length"
+
+
+def test_missing_error_code_does_not_add_empty_parentheses(transport):
+    event = _ev("error", error={"message": "Unsupported parameter: image"})
+    with pytest.raises(StreamInterruptedError) as exc_info:
+        list(transport.to_events([event]))
+    assert str(exc_info.value) == "模型响应失败: Unsupported parameter: image"
+    assert exc_info.value.retryable is False
 
 
 def test_failed_event_raises(transport):
@@ -214,7 +222,7 @@ def test_summary_dropped_when_gateway_rejects(transport):
 
             if "summary" in (kwargs.get("reasoning") or {}):
                 raise _Err("400 unknown parameter reasoning.summary")
-            return []
+            return [{"type": "response.completed", "response": {"status": "completed"}}]
 
     client = SimpleNamespace(responses=_FakeResponses())
     stream = transport.create_stream(
@@ -250,7 +258,7 @@ def test_create_stream_headers_timeout(transport):
     ],
 )
 def test_responses_cache_usage_is_already_in_input(transport, extra, expected):
-    from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
+    from plugins.model_backend.inference.cache_tracker import CacheHitRateTracker
 
     usage = SimpleNamespace(input_tokens=4096, output_tokens=20, **extra)
     event = next(iter(transport.to_events([_ev("response.completed", response=SimpleNamespace(usage=usage))])))
@@ -297,7 +305,7 @@ def test_responses_instruction_prefix(transport, model, url, prefix):
 
 
 def test_codex_tool_round_preserves_prefix_and_observed_body(transport):
-    from plugins.conversation_engine.core.workers.prompt_prefix import snapshot
+    from plugins.model_backend.inference.prompt_prefix import snapshot
 
     config = _cfg(模型名称="gpt-6.2-sol", API_URL="https://chatgpt.com/backend-api/codex")
     messages = [{"role": "system", "content": "规则"}, {"role": "user", "content": "question"}]
@@ -400,3 +408,18 @@ def test_summary_recovers_missing_identifiers_once(transport, delta_fields):
         )
     )
     assert "".join(e.text for e in events) == "**A**\n\n**B**"
+
+
+@pytest.mark.parametrize("ending", ["arguments", "output", "both"])
+def test_final_arguments_without_item_done(transport, ending):
+    item = _item(arguments='{"path":"sample"}')
+    events = [_ev("response.output_item.added", item=_item(), output_index=0)]
+    if ending != "output":
+        events.append(_ev("response.function_call_arguments.done", item_id=item.id, arguments=item.arguments))
+    if ending == "both":
+        events.append(_ev("response.output_item.done", item=item))
+    events.append(_ev("response.completed", response={"output": [item] if ending != "arguments" else []}))
+    done = [event for event in transport.to_events(events) if event.type == "tool_call_done"]
+    assert [(event.tool_call_id, event.name, event.arguments) for event in done] == [
+        (item.call_id, item.name, item.arguments)
+    ]

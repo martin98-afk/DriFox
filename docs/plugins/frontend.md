@@ -2,6 +2,36 @@
 
 接入对话、工具调用和历史记录时，客户端只需要三个能力。`session.command` 执行命令，`session.state` 读取状态，`session.events` 订阅增量。后端保存模型配置、工具执行状态和原始会话。桌面客户端可以继续使用 Qt 的窗口、主题和布局，独立客户端可按自己的界面渲染这些数据。
 
+## 前端与后端的进程边界
+
+需要在关闭或替换前端后继续生成时，让独立进程运行 `cli.py serve --port 0`，由该进程加载服务插件和 `frontend-gateway`。在所有可信客户端中复用同一个服务地址和令牌。旧客户端退出时停止订阅即可，不要调用 `stop` 或 `close`。新客户端重新握手，用同一 `session_id` 打开会话，按上次已消费的 `seq` 补读事件。如果收到 `snapshot`，用它替换旧视图。已确认的消息不要重复发送。
+
+`--stdio` 适合由一个客户端管理的子进程。标准输入关闭时服务也会退出。Qt 桌面默认由 Zero 启动一个随桌面退出的独立执行进程。多个窗口共享这个进程，按作用域绑定会话与订阅。桌面内部使用私有双向套接字，与网关的 stdio 协议分开。单独运行 `serve` 会创建独立的后端实例，不能接管另一个进程内尚未落库的生成任务。请勿让多个后端同时写同一会话。
+
+`session.state` 的 `excerpt` 查询可为独立前端生成已打开会话的当前纯文本摘录。它沿用上下文服务的长度限制和内容过滤规则，保留工具摘要，过滤系统消息、Hook、推理和工具结果。已发消息引用应优先显示该轮保存的快照，不能用当前摘录替代历史快照。该查询不提供历史快照，也不授予额外的历史访问权。
+
+## 桌面会话镜像
+
+每个窗口通过会话服务持有当前会话的本地视图。无参数的 `get_current_session()` 只在缺少初始快照时取数。后端维护该窗口的投影版本，按变化发送字段、消息尾段和缓存统计。客户端忽略已应用的版本，遇到版本跳跃或会话不匹配时重新取快照。列表查询不能回写当前会话。切换时，命令回执携带视图变化，队列里较早的通知不会把窗口切回去。
+
+前台流式片段、结束和错误通知在产生时记录所选会话和版本。窗口切换后，即使很快切回同一个会话，也只接收本次选中之后的前台通知。带有独立会话标识的后台事件继续投递。切走后，连接释放普通历史的正文比对副本，并用弱引用复用界面仍在使用的会话。临时会话、待置顶草稿和待发送的技能或命令仍由窗口保留。
+
+常规发送先展示提问和助手占位，再异步提交。回执按原轮次和卡片核对，失败时保留新草稿。运行时的完整消息先合并到后端会话，再通知界面。正文与推理片段分开短暂聚合，控制事件到达前先交付此前内容。桌面内部的版本只对当前连接有效，独立网关仍使用自己的事件游标。
+
+命令和技能提示随本次发送请求排队。取消排队时一并丢弃，下一轮不会继承。预处理失败时，后端先解除本轮忙碌状态，再通知客户端具体原因。
+
+非临时会话使用消息日志时，后端在提问入列时保存提问，在插话入队时预写带 `_interject_pending` 的用户消息。插话尚未消费时，撤回只删除对应会话和轮次的预写消息。入队和撤回保留本轮已有的流式片段。模型请求准备或重试等待期间遇到插话，运行时先接收新输入，再用更新后的上下文请求模型。主动停止仍会终止请求。
+
+日志追加的是版本变化，版本可以包含删除。普通窗口保存只提交保存意图，正文由后端读取。截断、撤销、分支使用显式命令。后端的同步保存、清空和删除会使已排队的旧快照失效。
+
+打开历史时，后台读取会话并准备显示索引。存储端最多暂存最近一次打开的快照，凭据有效期为 15 秒，只能使用一次。会话、版本或流式状态发生变化时，恢复操作重新读取后端记录。前端收到独立副本，不能通过修改展示内容覆盖原始记录。
+
+草稿创建时已有会话 ID，手动改名要区分草稿和已保存记录。标题最多 512 个字符，写库前先校验长度。首次保存保留手动标题，延迟生成的自动标题不能覆盖它。空团队成员的模型选择由后端更新已有记录，不能因此创建空历史。旧格式空记录若带有元数据、团队标识、置顶或手动标题，维护清理会保留它们。
+
+置顶草稿首次发送时，窗口把置顶意图随请求交给后端。即使马上切到其他会话，后端也能在首次创建历史记录时应用置顶。后续保存保留用户手动调整的状态。
+
+流式回复时，Qt 页脚的波形按 2.1 秒一个周期绘制 42 帧，避免高刷新率屏幕重复重绘透明父控件。这个频率只影响页脚动效，正文接收和显示保持原有节奏。启用减少动效后波形保持静止。
+
 ## 在 Qt 中接续当前对话
 
 独立前端默认使用自己的会话。要把正在生成的原会话呈现在另一套界面里，另外声明高权限的 `session.active`，仅限 Qt 主线程。可用[整窗插件入口](desktop-studio.md#让模型自己试运行和修复)自动路由。也可在已授权的 UI 回调中直接调用。
@@ -16,7 +46,7 @@ snap = active("state", session_id=sid)
 
 - `open` 只读当前会话。事件仅携带 `session_id`、`type`、`seq`，收到后合并刷新快照。显示 `messages` 和 `stream.text`，不要重发原请求。
 - `draft` 用 `expected` 对照旧文字后写入 `text`，冲突时保留两个版本。原窗口管理附件，快照只提供附件数。普通文本 `send` 保留原输入框内容和附件，检查返回的 `accepted`。普通 Qt 前端默认将授权交互交给原窗口处理。Web 模板默认在网页内确认。申请 `session.approval` 后也可以自绘确认和提问，沿用原会话审批策略。
-- `stop` 需要会话 ID 和该轮的 `request_id`。过期请求会返回 `accepted=False`。退出时取消订阅即可，无需停止生成或关闭原会话。切换活动会话后不再接受旧 ID 的操作。
+- `stop` 需要会话 ID 和该轮的 `request_id`。过期请求会返回 `accepted=False`；定向停止不取消其他已接受的排队请求，全会话停止仍撤销全部排队消息。退出时取消订阅即可，无需停止生成或关闭原会话。切换活动会话后不再接受旧 ID 的操作。
 
 使用 `register_chat_frontend` 时，`attach=True` 配合 `session.active` 接续原会话。调用 `api.command("send", session_id=api.current, text=正文, with_attachments=True)` 会打开桌面选取框，待用户选好文件后再次核对当前会话。取消时返回 `accepted=False`，不挪用原输入框的附件。不要在视图初始化时触发选取。原会话等待用户答题、批准操作或切换了会话时，挂载层会把控制权交回桌面。需要自行检测的插件可查询 `active("attention", session_id=sid)`。
 
@@ -113,8 +143,13 @@ export async function connect(url, token) {
 | `list()` | `session.state` 的 `sessions` 查询，返回可见的历史会话 |
 | `open({title, project, agent, model})` | `session.command` 的 `open` 操作，创建会话。传入 `{session_id}` 可恢复已有会话。返回 `session_id` 和 `seq` |
 | `state(sid)` | `session.state` 的 `snapshot` 查询。返回消息、在途的 `stream`、交互请求 `pending`、`usage`、`context_activity`、运行状态和 `seq` |
+| `excerpt(sid)` | `session.state` 的 `excerpt` 查询，返回 `session_id`、`title`、`content_type` 和 `content`。需先打开该会话 |
 | `status(sid)` | `session.state` 的 `status` 查询，只返回 `session_id`、`seq`、`request_id`、`running`、`queued`、`busy` |
-| `send(sid, text, requestId)` | `session.command` 的 `send`，返回本次的 `request_id`。重试同一请求时沿用原 ID、正文和交互能力 |
+| `send(sid, text, requestId, attachments)` | `session.command` 的 `send`，返回本次的 `request_id`。重试沿用原 ID、正文、附件和交互能力 |
+| `rename(sid, title)`、`move(sid, project)`、`pin(sid, pinned)` | 修改标题、移动到已有项目、设置置顶。只操作本作用域已经打开的会话 |
+| `branch(sid, count, seq, title)` | 复制快照里前 `count` 条可见消息，返回独立的 `session_id` 和游标。源会话保持不变 |
+| `truncate(sid, count, seq)`、`undo(sid, seq)` | 截断时保留前 `count` 条可见消息。撤销时传截断回执的 `seq`，只恢复本次连接内最近一次仍有效的截断。最多保留 8 个会话的撤销记录 |
+| `interject(sid, requestId, turnId, text)`、`withdraw(sid, requestId, turnId, text)` | 插话与撤回共用同一个独立的 `turnId`。只接受当前正在运行且没有待处理交互的请求，已消费的插话不能撤回 |
 | `events(sid, seq)` | `session.events` 按 `after` 游标读增量，`wait_ms` 可取 0 至 25,000。客户端支持通过 `AbortSignal` 结束监听 |
 | `stop(sid, requestId)` | 取消指定请求。只停止事件监听不会取消生成 |
 | `answer(sid, requestId, callId, text)` | 回答 `question_requested`。请使用事件中的请求和调用 ID |
@@ -122,6 +157,10 @@ export async function connect(url, token) {
 | `configure(sid, {model, agent})` | 切换模型或主智能体。`model` 只接受 `config_id`、`model_name`、`provider_name` 这些选择标识 |
 | `clear(sid)` | 清空该会话的消息和压缩状态，操作前应向用户确认 |
 | `close(sid)` | 解除该会话的运行时绑定和事件订阅，保留历史。共享网关上其它客户端也需要重新打开它 |
+
+`attachments` 可省略。每个元素仅包含 `type` 与 `data`。`text` 使用正文，`image/png`、`image/jpeg`、`image/webp` 使用 Base64，图片需要支持视觉的模型。最多 8 项，编码后合计最多 8 MiB，还受传输层请求大小限制。不能传本地文件路径要求后端代读。
+
+调用新增命令前先检查 `handshake().commands`。分支、截断和撤销的原始参数名为 `expected_seq`。收到 `session_changed` 后重新读取快照。版本过期时刷新并由用户重新选择操作位置，避免把删除操作自动重放到另一轮。公开接口不接受原始 Hook、任意元数据或消息列表替换。
 
 ### 客户端的处理顺序
 
@@ -159,6 +198,8 @@ Qt 中，团队和子代理插件都通过 SDK 的 `render_agent_quote` 渲染�
 普通插件默认只可访问自身创建的前端会话。网关在获得 `session.library` 后可列出并继续普通桌面会话。临时、归档、团队运行以及其它路由拥有的会话不会因此开放。IM 通过 `session.background` 按平台和会话分隔。
 
 ## 验证接入
+
+`.venv/bin/python -m pytest -q tests/plugins/test_session_protocol_process.py tests/plugins/test_frontend_contract.py` 会运行无 Qt 前端与独立后端、Node.js 管道与 HTTP 客户端。前者使用本机模型暂停点，分别检查首问、流式片段和最终回复，验证前端进程不打开 SQLite。
 
 在仓库根运行以下命令。需要已安装 Node.js 和桌面开发环境。测试用独立数据目录、本地流式模型和回环 IM，不使用真实账号。
 

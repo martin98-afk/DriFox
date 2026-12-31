@@ -49,6 +49,15 @@ class Events:
             self.items.clear()
             self.condition.notify_all()
 
+    def advance(self, seq):
+        # 快照可能先于在途通知到达。只跳过已覆盖的前缀，不倒退其他读者的游标。
+        with self.condition:
+            if seq > self.latest:
+                self.items.clear()
+                self.size = 0
+                self.dropped = self.latest = seq
+                self.condition.notify_all()
+
     def read(self, after, wait_ms=0):
         if type(after) is not int or after < 0 or type(wait_ms) is not int or not 0 <= wait_ms <= 25000:
             raise ValueError("无效的事件游标或等待时长")
@@ -67,7 +76,7 @@ class Events:
 
 class Bridge:
     def __init__(self, pool):
-        attach = pool.get("session.library")
+        attach = pool["session.library"] if "session.library" in pool else None
         if attach:
             attach()
         self.command = pool["session.command"]
@@ -89,7 +98,7 @@ class Bridge:
         if method == "session.command":
             result = self.command(**params)
             action = params.get("action")
-            if action == "open":
+            if action in ("open", "branch"):
                 sid = result["session_id"]
                 if sid not in self.feeds:
                     feed = Events(result["seq"])
@@ -100,7 +109,10 @@ class Bridge:
                 unsubscribe()
             return result
         if method == "session.state":
-            return self.state(**params)
+            result = self.state(**params)
+            if params.get("query", "snapshot") == "snapshot" and params.get("session_id") in self.feeds:
+                self.feeds[params["session_id"]][0].advance(result["seq"])
+            return result
         if method == "session.events":
             if params.keys() - {"session_id", "after", "wait_ms"}:
                 raise ValueError("未知事件参数")

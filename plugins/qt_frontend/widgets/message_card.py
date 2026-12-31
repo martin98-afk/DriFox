@@ -3,7 +3,7 @@
 MessageCard - 消息卡片组件
 
 负责渲染和显示对话消息，支持：
-- Markdown 内容渲染（使用 WebEngineView）
+- Markdown 内容渲染
 - 代码高亮（使用 Pygments）
 - 工具调用结果显示
 - 流式内容追加
@@ -17,137 +17,86 @@ MessageCard - 消息卡片组件
 """
 
 import base64
-import concurrent.futures
-import contextlib
-import hashlib
 import math
 import os
-import random
-import time
 import re
 import sys
-import threading
-import urllib.parse
-from collections import OrderedDict
+import time
+import weakref
 from datetime import datetime
-from functools import cached_property, lru_cache
-from html import escape, unescape
+from functools import cached_property
+from html import escape
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import orjson as json
 import sip
 from loguru import logger
-from markdown import Markdown
-from pygments import highlight
-from pygments.formatters import HtmlFormatter
-from pygments.lexers import TextLexer, get_lexer_by_name
 from PyQt5.QtCore import (
-    QByteArray,
     QEasingCurve,
     QElapsedTimer,
     QEvent,
     QObject,
+    QPoint,
     QPointF,
     QSize,
-    QThread,
     Qt,
     QTimer,
-    QTimerEvent,
     QUrl,
     QVariantAnimation,
     pyqtSignal,
+    pyqtSlot,
 )
 from PyQt5.QtGui import (
     QColor,
     QFont,
-    QFontMetrics,
+    QImage,
     QPainter,
     QPixmap,
-    QTextDocument,
     QWheelEvent,
 )
-from PyQt5.QtSvg import QSvgRenderer
-# [T11] 顶层三类 WebEngine import 已删除：全文件零代码使用（仅注释提及），
-# QtWebEngineWidgets 由 main.py QApp 创建前强制加载 + card_viewers 类继承链维持
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QMenu,
     QSizePolicy,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
-from ..qt.dialogs import (
-    MaskDialogBase,
-)
-from ..qt.cards import (
-    CardSeparator,
-    SimpleCardWidget,
-)
 
-from ..dependencies import engine_messages
+from ..dependencies import engine_messages, session_preview, tool_arg_lines
 from ..messages import content_to_markdown
-from ..dependencies import tool_arg_lines
+from ..qt.cards import CardSeparator, SimpleCardWidget
+from ..utils.appearance import get_font_family_css, get_icon
 from ..utils.design_tokens import (
     Animations,
-    BorderRadius,
     Colors,
     _get_global_font,
-    current_theme,
     fade_in_widget,
     font_size_css,
-    get_unified_scrollbar_style,
     readable_text_on,
     scale_font_size,
-    scale_icon_size,
     set_style_sheet_if_changed,
 )
-
-from ..utils.appearance import get_font_family_css, get_icon
+from ..utils.scroll_tuning import is_scroll_active, scroll_wheel_to
+from ._bounded_caches import remember_tool_markdown
 from .custom_title_bar import CustomTabButton, TabHoverSyncHost, TabIndicatorController
-from .elided_label import _ElidedLabel
 from .flow_layout import FlowLayout
 from .height_commit_batch import SELF_WRITE_GUARD_S as _SELF_WRITE_GUARD_S
 from .height_commit_batch import write_viewer_height
 from .inline_disclosure import DisclosureMotion, InlinePanelSection
-from .message_footer import FooterActions, UserFooterActions, footer_font_size
+from .message_footer import FooterActions, UserFooterActions, UserFooterSlot, footer_font_size
 from .modules.identity_header import _qcolor
 from .modules.message_bubble import MessageBubble, ensure_bubble_contrast
-from .render_helpers import (
-    _format_natural_preview,
-    _get_tool_cn_name,
-    _get_tool_icon,
-    _get_tool_icon_html,
-    _reg_metadata_flag,
-    get_tool_qrc_prefix,
-    render_tool_block,
-)
-from ..dependencies import session_preview
-format_relative_time = session_preview.format_relative_time
-from ..utils.scroll_tuning import is_scroll_active, scroll_wheel_to
-from .simple_hover_tooltip import install_hover_tooltip
+from .render_helpers import _format_natural_preview, render_tool_block
+from .simple_hover_tooltip import install_hover_tooltip, show_immediate_tooltip
 from .waiting_dots import DOTS_WIDTH, PERIOD_MS, paint_waiting_dots
-
-# [T-010] 高度提交合并开关：1 = 流式/落高期走 HeightCommitBatch 帧级合并
-# （同帧多次上报收敛为每帧最多一次 setFixedHeight）；**默认 0（关闭）**，
-# 因为端到端收益未证实：单卡流式上报间隔通常 > 1 帧，合并不减少次数，
-# 反而多一帧延迟。开启后可显式验证「同帧多卡上报」场景的收益。
-def _height_commit_batch_enabled() -> bool:
-    import os
-
-    try:
-        return str(os.environ.get("DRIFOX_HEIGHT_COMMIT_BATCH", "0")).strip() == "1"
-    except Exception:  # noqa: BLE001
-        return False
-
 
 # 渲染管线与查看器已拆分至独立模块；此处 re-export 保持既有 import 路径兼容。
 from .card_render_core import (
     AUTO_SCROLL_THRESHOLD,
-    CustomTabButton,
+    _stream_follow_js,
     DOCK_COLLAPSE_TRACK_WINDOW_S,
     FINISH_HEIGHT_ANIM_ENABLED,
     FINISH_HEIGHT_ANIM_MAX_USES,
@@ -155,10 +104,6 @@ from .card_render_core import (
     FINISH_HEIGHT_ANIM_MS,
     FINISH_HEIGHT_ANIM_WINDOW_S,
     FINISH_HEIGHT_TRACK_FACTOR,
-    FlowLayout,
-    MessageBubble,
-    TabHoverSyncHost,
-    TabIndicatorController,
     _FILE_EDIT_TOOLS_FALLBACK_TEXT,
     _MAX_CHART_PAYLOAD_B64,
     _placeholder_qss,
@@ -183,7 +128,6 @@ from .card_render_core import (
     _extract_fenced_code,
     _extract_formulas,
     _format_elapsed,
-    _format_natural_preview,
     _format_tool_progress_badge,
     _get_formatter_cached,
     _get_lexer_cached,
@@ -225,15 +169,10 @@ from .card_render_core import (
     _unwrap_code_blocks_with_context_links,
     _update_icon_prefix,
     _wrap_code_blocks_with_copy_button_web,
-    ensure_bubble_contrast,
-    format_relative_time,
-    get_font_family_css,
-    get_icon,
     get_markdown_instance,
     get_random_greeting,
-    install_hover_tooltip,
+    prewarm_lexer,
     prewarm_markdown_block_viewer,
-    render_tool_block,
     set_pygments_style,
 )
 from .servo_view import chat_servo_owner
@@ -242,7 +181,6 @@ from .card_viewers import (
     PlainTextViewer,
     _HEIGHT_CACHE_MAX,
     _PHYSICAL_TEXTURE_LIMIT,
-    _decode_image_url_to_pixmap,
     _download_and_preview,
     _fence_assets_for_skeleton,
     _logical_height_cap,
@@ -252,6 +190,20 @@ from .card_viewers import (
     extract_image_data_uris,
     plan_image_attachment_sources,
 )
+
+format_relative_time = session_preview.format_relative_time
+
+
+# [T-010] 高度提交合并开关：1 = 流式/落高期走 HeightCommitBatch 帧级合并
+# （同帧多次上报收敛为每帧最多一次 setFixedHeight）；**默认 0（关闭）**，
+# 因为端到端收益未证实：单卡流式上报间隔通常 > 1 帧，合并不减少次数，
+# 反而多一帧延迟。开启后可显式验证「同帧多卡上报」场景的收益。
+def _height_commit_batch_enabled() -> bool:
+    try:
+        return str(os.environ.get("DRIFOX_HEIGHT_COMMIT_BATCH", "0")).strip() == "1"
+    except Exception:  # noqa: BLE001
+        return False
+
 
 # 工具完成块 HTML 解析正则（append_tool_result 每次工具完成都会跑，预编译避免重复 compile）
 _TOOL_BLOCK_INNER_RE = re.compile(r"^<div[^>]*>(.*)</div>$", re.DOTALL)
@@ -446,6 +398,8 @@ class _SentAttachmentStrip(QWidget):
         return result
 
     def _reflow(self):
+        if not self._flow.count():
+            return  # 异步解码期间保留图片栏预设高度。
         available = max(1, self.width() - 2 * self._MARGIN)
         half = (available - self._GAP) // 2
         # 窄栏在仍能读清序号和标题时保留两列。
@@ -539,10 +493,187 @@ class _WaitingIndicator(QWidget):
         )
 
 
+class _FooterStatLabel(QLabel):
+    preview = pyqtSignal()
+    clicked = pyqtSignal()
+    _full = ""
+    _clickable = False
+
+    _decoration = None
+    _extra = 0
+
+    def set_value(self, text, info, decoration):
+        metadata = info.metadata
+        self._entry = weakref.ref(info)
+        extra = metadata.get("extra_width", 0)
+        if self._extra != extra:
+            self._extra = extra
+            self.updateGeometry()
+        if self._decoration != decoration:
+            self._decoration = decoration
+            self.update()
+        clickable = callable(metadata.get("on_click"))
+        if self._clickable != clickable:
+            self._clickable = clickable
+            self.setCursor(Qt.PointingHandCursor if clickable else Qt.ArrowCursor)
+        self.enable_preview(callable(metadata.get("tooltip_factory")))
+        focus = Qt.StrongFocus if self._uses_hover_card or clickable else Qt.NoFocus
+        if self.focusPolicy() != focus:
+            self.setFocusPolicy(focus)
+            self.setObjectName("footerStatAction" if focus else "")
+        full = text if metadata.get("elide") else ""
+        if self._full != full:
+            self._full = full
+            self.setAccessibleName(text if full else "")
+            self.updateGeometry()
+        if full:
+            text = self.fontMetrics().elidedText(full, Qt.ElideMiddle, max(18, self.width() - self._extra))
+        if self.text() != text:
+            self.setText(text)
+
+    def minimumSizeHint(self):
+        if self._full:
+            return QSize(18 + self._extra, super().minimumSizeHint().height())
+        return self.sizeHint()
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        width = self.fontMetrics().horizontalAdvance(self._full) + 2 if self._full else hint.width()
+        return QSize(width + self._extra, hint.height() + (5 if self._extra else 0))
+
+    def paintEvent(self, event):
+        entry = getattr(self, "_entry", None)
+        info = entry() if entry else None
+        paint = info.metadata.get("paint") if info else None
+        if callable(paint):
+            from ..utils.theme_manager import theme_manager
+
+            painter = QPainter(self)
+            try:
+                paint(painter, self, self._decoration, not theme_manager.is_light_theme())
+                return
+            except Exception:
+                logger.exception("[MessageCard] 页脚绘制失败")
+            finally:
+                painter.end()
+        super().paintEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._full:
+            self.setText(self.fontMetrics().elidedText(self._full, Qt.ElideMiddle, max(18, event.size().width() - self._extra)))
+
+    def mousePressEvent(self, event):
+        if self._clickable and event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        else:
+            super().mousePressEvent(event)
+
+    _tip = None
+    _delay = None
+    _uses_hover_card = False
+
+    def enable_preview(self, enabled):
+        if enabled == self._uses_hover_card:
+            return
+        self._uses_hover_card = enabled
+        if not enabled:
+            self.dismiss()
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.update()
+        if self._uses_hover_card and self._tip is None:
+            if self._delay is None:
+                self._delay = QTimer(self)
+                self._delay.setSingleShot(True)
+                self._delay.timeout.connect(self.preview)
+            self._delay.start(260)
+
+    def leaveEvent(self, event):
+        self.dismiss()
+        self.update()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self.dismiss()
+        super().hideEvent(event)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        if self._uses_hover_card and event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason):
+            self.preview.emit()
+
+    def focusOutEvent(self, event):
+        self.dismiss()
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape and self._tip is not None:
+            self.dismiss()
+        elif self._clickable and event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.clicked.emit()
+        elif self._uses_hover_card and event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.preview.emit()
+        else:
+            super().keyPressEvent(event)
+
+    def dismiss(self):
+        if self._delay is not None:
+            self._delay.stop()
+        tip, self._tip = self._tip, None
+        if tip is not None:
+            self.window().removeEventFilter(self)
+            tip.removeEventFilter(self)
+            tip.hide()
+            tip.deleteLater()
+            self.update()
+
+    def show_preview(self, tip):
+        self.dismiss()
+        self._tip = tip
+        self.update()
+        tip.setParent(self, Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowTransparentForInput)
+        tip.setAttribute(Qt.WA_TransparentForMouseEvents)
+        tip.setAttribute(Qt.WA_TranslucentBackground)
+        tip.setAttribute(Qt.WA_ShowWithoutActivating)
+        tip.installEventFilter(self)
+        self.window().installEventFilter(self)
+        tip.adjustSize()
+        self._place_tip()
+        tip.show()
+
+    def eventFilter(self, obj, event):
+        if obj is self._tip:
+            if event.type() == QEvent.Resize:
+                self._place_tip()
+            elif event.type() == QEvent.Close:
+                self.dismiss()
+        elif event.type() in (QEvent.Move, QEvent.Resize, QEvent.WindowDeactivate):
+            self.dismiss()
+        return False
+
+    def _place_tip(self):
+        tip = self._tip
+        pos = self.mapToGlobal(QPoint(0, 0))
+        screen = QApplication.screenAt(pos) or self.screen()
+        bounds = screen.availableGeometry().adjusted(6, 6, -6, -6)
+        x = pos.x() + (self.width() - tip.width()) // 2
+        y = pos.y() - tip.height() - 6
+        if y < bounds.top():
+            y = pos.y() + self.height() + 6
+        tip.move(max(bounds.left(), min(x, bounds.right() - tip.width())),
+                 max(bounds.top(), min(y, bounds.bottom() - tip.height())))
+
+
 class MessageCard(SimpleCardWidget):
     IMAGE_STRIP_MIN_HEIGHT = 86
     # 文件热重载保留旧卡片实例，兼容构造时还没有此字段的消息。
     _user_quote = None
+    # 历史卡片不分配流式缓冲，切回进行中会话时可在首个 chunk 到达前读取。
+    _stream_text_parts = _stream_text_acc = _stream_last_text_t = _stream_first_text_t = None
+    _stream_gen_s = _last_live_stat_refresh = 0.0
+    _stream_text_cursor = 0
 
     heightChanged = pyqtSignal(int)
     groupToggleRequested = pyqtSignal()
@@ -583,7 +714,7 @@ class MessageCard(SimpleCardWidget):
         reasoning_content: str = "",
         model_name: str = None,
         provider_name: str = None,
-        config_id: str = None,
+        config_id: Optional[str] = None,
         identity: Optional[Any] = None,
         source_message: Optional[dict] = None,
         animate_entry: bool = True,
@@ -645,21 +776,17 @@ class MessageCard(SimpleCardWidget):
         self._message_index: Optional[int] = None  # 用于卡片差异和撤销功能：消息在 session.messages 中的索引
         # 底部元信息栏（助手卡片）
         self._footer_bar: Optional[QWidget] = None
-        self._footer_model_label: Optional[QLabel] = None
-        self._footer_elapsed_label: Optional[QLabel] = None
         # 等待首字指示器（纯 Qt 层）：首个 chunk 前显示，见 _show_waiting_indicator
         self._waiting_indicator: Optional[_WaitingIndicator] = None
         self._waiting_active = False
-        # 顺序固定为模型、耗时、插件统计。空项只保留位置，首次有文字时创建控件。
+        # 按插件注册优先级排列。空项只保留位置，首次有文字时创建控件。
         self._footer_left_items: List[Tuple[Optional[QLabel], Optional[QLabel]]] = []
         # 插件注册的页脚信息项（footer_stat 槽位）：{stat_id: QLabel}
         self._footer_stat_labels: Dict[str, QLabel | None] = {}
-        # footer_stat provider 映射缓存：200ms 节拍下仅插件注册变更时重建
-        # （见 _refresh_footer_stats，按 stat_id 序列 tuple 作 key 比对）
-        self._footer_stats_key: Optional[tuple] = None
-        self._footer_stats_info: Dict[str, Any] = {}
+        # 只用弱引用识别同 ID 的新注册，历史卡片不应延长旧插件及其闭包的寿命。
+        self._footer_stats_info: Dict[str, weakref.ReferenceType] = {}
         # N8 footer provider 健康跟踪：EMA 最近耗时 / 连续慢拍计数 / 拉黑集合
-        # （连续 3 拍 EMA>50ms 拉黑，本会话不再调用；清零点：stat_key 变化与 cleanup）
+        # （连续 3 拍 EMA>50ms 拉黑，更换该项注册或 cleanup 时清零）
         self._footer_provider_cost_ema: Dict[str, float] = {}
         self._footer_provider_slow_streak: Dict[str, int] = {}
         self._footer_provider_blocked: set = set()
@@ -1012,14 +1139,6 @@ class MessageCard(SimpleCardWidget):
         """返回透明色，让 CSS background-color 透出"""
         return QColor(0, 0, 0, 0)
 
-    def _get_footer_model_text(self) -> str:
-        """仅省略与模型名开头重复的命名空间，切换配置仍使用完整 ID。"""
-        full_name = self.model_name or ""
-        namespace, _, model = full_name.partition("/")
-        if namespace and "/" not in model and model.casefold().startswith(namespace.casefold() + "-"):
-            return model
-        return full_name
-
     def set_model_name(self, model_name: str, provider_name: str = None, config_id: str = None):
         """设置模型名称显示（用于助手卡片）
 
@@ -1037,7 +1156,6 @@ class MessageCard(SimpleCardWidget):
             self.provider_name = provider_name
         if config_id is not None:
             self._provider_config_id = config_id
-        footer_text = self._get_footer_model_text()
         if hasattr(self, "_ts_label"):
             self._ts_label.setText(model_name)
             self._ts_label.setVisible(True)
@@ -1053,39 +1171,14 @@ class MessageCard(SimpleCardWidget):
                 }}
                 """
             )
-        # 同步到底部元信息栏
-        self._set_footer_model(footer_text)
-        self._refresh_footer_separators()
+        self._refresh_footer_stats(streaming=getattr(self, "_footer_stat_streaming", False))
 
-    def _set_footer_model(self, text: str) -> None:
-        if self._footer_bar is None:
-            return
-        label = self._footer_model_label
-        if label is None:
-            label = _ElidedLabel(text, self._footer_bar)
-            label.setObjectName("footerModel")
-            label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-            label.setMinimumWidth(18)
-            label.setCursor(Qt.PointingHandCursor)
-            label.mousePressEvent = self._on_footer_model_clicked
-            self._footer_meta.insertWidget(0, label)
-            self._footer_left_items[0] = (None, label)
-            self._footer_model_label = label
-            install_hover_tooltip(label)
-        else:
-            label.setText(text)
-        label.setToolTip(f"{self.model_name}\n点击切换到目标模型配置")
-        label.show()
-
-    def _ensure_footer_value(self, index: int) -> QLabel:
+    def _ensure_footer_value(self, index: int) -> _FooterStatLabel:
         """插件数据可能乱序到达，首次出现时按注册顺序插入。"""
         _, label = self._footer_left_items[index]
         if label is None:
-            label = QLabel(self._footer_bar)
+            label = _FooterStatLabel(self._footer_bar)
             label.setTextFormat(Qt.PlainText)
-            if index == 1:
-                label.setAlignment(Qt.AlignCenter)
-                install_hover_tooltip(label)
             pos = sum(w is not None for pair in self._footer_left_items[:index] for w in pair)
             self._footer_meta.insertWidget(pos, label)
             self._footer_left_items[index] = (None, label)
@@ -1097,7 +1190,7 @@ class MessageCard(SimpleCardWidget):
             "QWidget#messageFooter { background: transparent; }"
             f"QLabel {{ {get_font_family_css()} font-size: {footer_font_size()}px; font-weight: normal; "
             f"color: {Colors.TEXT_SECONDARY}; background: transparent; border: none; padding: 0; }}"
-            f"QLabel#footerModel:hover {{ color: {Colors.TEXT_ACCENT}; }}"
+            f"QLabel#footerStatAction:hover, QLabel#footerStatAction:focus {{ color: {Colors.TEXT_ACCENT}; }}"
             f"QFrame#footerDivider {{ background: {Colors.BORDER}; border: none; }}",
         )
 
@@ -1132,60 +1225,16 @@ class MessageCard(SimpleCardWidget):
         layout.addStretch(1)
 
         self._footer_meta = meta
-        self._footer_left_items = [(None, None), (None, None)]
-        if footer_text := self._get_footer_model_text():
-            self._set_footer_model(footer_text)
+        self._footer_left_items = []
 
-        try:
-            from ..ui_plugin_registry import UIPluginRegistry
-
-            footer_stats = UIPluginRegistry.get_instance().get_footer_stats()
-        except Exception:
-            footer_stats = []
-        for info in footer_stats:
-            self._footer_stat_labels[info.stat_id] = None
-            self._footer_left_items.append((None, None))
-
-        footer_actions = []
-        try:
-            from ..ui_plugin_registry import UIPluginRegistry
-
-            footer_actions = [
-                a
-                for a in UIPluginRegistry.get_instance().get_footer_actions()
-                if getattr(a, "role", "assistant") in ("assistant", "both")
-            ]
-        except Exception:
-            footer_actions = []
-        for info in footer_actions:
-            try:
-                from PyQt5.QtGui import QIcon
-
-                from ..utils.theme_manager import theme_manager
-
-                try:
-                    is_light = theme_manager.is_light_theme()
-                except Exception:
-                    is_light = False
-                path = info.icon_light_path if (is_light and info.icon_light_path) else info.icon_path
-                b = actions.add_button(QIcon(str(path)) if path else QIcon(), info.tooltip)
-                b.clicked.connect(lambda _c=False, _info=info: self._on_footer_plugin_action(_info))
-            except Exception as e:
-                logger.warning(f"[MessageCard] 页脚插件按钮 {getattr(info, 'action_id', '?')} 构建失败: {e}")
+        self._add_footer_actions(actions, self._footer_actions_for_role())
         bar.setMinimumHeight(actions.sizeHint().height() + 6)
-        self._refresh_footer_separators()
+        self._refresh_footer_stats()
         main.addWidget(bar)
 
     def _set_footer_streaming(self, active, *, animate=True):
         if self._footer_bar is not None and not sip.isdeleted(self._assistant_action_btns):
             self._assistant_action_btns.set_streaming(active, animate=animate)
-
-    def _set_footer_elapsed(self, elapsed):
-        label = self._footer_elapsed_label
-        label.setText(_format_elapsed(elapsed))
-        # 个位秒预留两位宽度，长耗时交给 QLabel 按完整文本计算最小宽度。
-        label.setMinimumWidth(label.fontMetrics().horizontalAdvance("00s") if elapsed < 10 else 0)
-        label.setToolTip(f"回复耗时 {elapsed:.2f} 秒")
 
     def _copy_footer_text(self, button):
         """页脚复制按钮：复制全文，图标短暂切换为勾号后自动恢复（不弹 InfoBar）。"""
@@ -1195,7 +1244,11 @@ class MessageCard(SimpleCardWidget):
             clipboard = QApplication.clipboard()
             if clipboard is None:
                 return
-            clipboard.setText(self.get_plain_text())
+            text = self.get_plain_text()
+            if not text or text.isspace():
+                show_immediate_tooltip(button, "这条回复没有可复制的文字")
+                return
+            clipboard.setText(text)
         except Exception as e:
             logger.warning(f"[MessageCard] 页脚复制失败: {e}")
             return
@@ -1224,69 +1277,62 @@ class MessageCard(SimpleCardWidget):
         except RuntimeError:
             pass
 
-    def set_meta_info(self, elapsed: float = None, token_usage: dict = None):
+    def set_meta_info(self, elapsed: float | None = None, token_usage: dict | None = None):
         """设置助手卡片的元信息（耗时；token 总量与速度展示已移除，由插件经 footer_stat 注入）
 
         Args:
             elapsed: 响应耗时（秒），如 3.2。传入后停止实时计时。
             token_usage: 如 {"input": 1234, "output": 567, "total": 1801}，透传给 provider 自行取舍
         """
-        if self.role != "assistant":
+        if self.role != "assistant" or self._content_data is None or sip.isdeleted(self):
             return
-        # 耗时
+        if token_usage:
+            self._footer_usage = {**getattr(self, "_footer_usage", {}), **token_usage}
+            if elapsed is None and self._elapsed_start_time is not None and not self._waiting_active:
+                self._refresh_footer_stats(streaming=True)
         if elapsed is not None:
+            self._footer_elapsed = elapsed
             self._set_footer_streaming(False)
             self._stop_existing_timer("_elapsed_timer")
             self._elapsed_start_time = None
-            if self._footer_bar is not None:
-                try:
-                    self._footer_elapsed_label = self._ensure_footer_value(1)
-                    self._set_footer_elapsed(elapsed)
-                    self._footer_elapsed_label.setVisible(True)
-                except RuntimeError:
-                    # 🛡️ 防御：footer label 可能已被 C++ 侧销毁（deleteLater 排队中），
-                    # 访问已删除 QLabel 会抛 wrapped C/C++ object ... has been deleted。
-                    # 静默忽略（项目既有风格参考 _safe_report_height / L2465 先例）。
-                    pass
-        # Token 总量与速度展示已移除（footer_stat 槽位由插件注入）
-        # ⚠️ elapsed=None 是中间态调用（流式期间 _refresh_context_usage_indicator
-        # 每 500ms 只带 token_usage 刷圆环）：不得清 live 累计、不得刷 stat ——
-        # 否则平均分支拿不到落定值会把 stat 藏掉，与 1s tick 的实时值交替 → 闪烁。
-        if elapsed is not None:
             # 轮次结束，清掉流式采样缓冲
-            self._stream_text_clear()
-            self._stream_gen_s = 0.0
-            self._stream_last_text_t = None
+            self._stream_text_clear(active=self._streaming)
             # 插件信息项按落定态刷新（token_usage 透传给 provider 自行取舍）
             self._refresh_footer_stats(streaming=False, elapsed=elapsed, token_usage=token_usage)
-            # 落定补刷：历史会话加载 / 投影晚到的兜底
-            self._schedule_stat_refresh(1000, elapsed, token_usage)
-            # 会话均值已改走 collector 投影（插件累加表 2026-09-17 移除），投影侧有
-            # 400ms messages_updated 节流 + 5s 重投影守卫，1s 单拍可能正落在投影
-            # 未就绪窗口且此后再无刷新节拍 → 页脚 stat 永久空白。补一拍 3s 兜底。
-            self._schedule_stat_refresh(3000, elapsed, token_usage)
+            # 仅异步投影类插件需要补刷。即时统计不为每张历史卡片创建定时器。
+            if any(
+                not info.metadata.get("immediate")
+                for ref in self._footer_stats_info.values()
+                if (info := ref()) is not None
+            ):
+                # 会话回填可能多次更新同一张卡，只为最新结果保留一轮补刷。
+                timer = self.__dict__.get("_settled_stats_timer")
+                if timer is None:
+                    timer = self._settled_stats_timer = QTimer(self)
+                    timer.setSingleShot(True)
+                    timer.timeout.connect(self._refresh_settled_stats)
+                timer.start(1000)
+            else:
+                self._cancel_settled_refresh()
 
-    def _schedule_stat_refresh(self, delay_ms: int, elapsed, token_usage) -> None:
-        """延迟补刷页脚插件 stat（绑定卡片生命周期）。
+    def _cancel_settled_refresh(self):
+        timer = self.__dict__.pop("_settled_stats_timer", None)
+        if timer is not None and not sip.isdeleted(timer):
+            timer.stop()
+            timer.deleteLater()
 
-        ⚠️ 用绑定卡片生命周期的 QTimer 而非裸 singleShot（L14086 P050 同因：
-        延迟窗口内卡片销毁后回调访问已释放控件）。
-        """
-        if not self._footer_stat_labels:
+    def _refresh_settled_stats(self):
+        timer = self.__dict__.get("_settled_stats_timer")
+        if timer is None:
             return
-        timer = QTimer(self)
-        timer.setSingleShot(True)
+        if timer.interval() == 1000:
+            timer.start(2000)
+        else:
+            self._cancel_settled_refresh()
+        if self._elapsed_start_time is None:
+            self._refresh_footer_stats()
 
-        def _run() -> None:
-            try:
-                self._refresh_footer_stats(streaming=False, elapsed=elapsed, token_usage=token_usage)
-            finally:
-                timer.deleteLater()
-
-        timer.timeout.connect(_run)
-        timer.start(delay_ms)
-
-    def _on_footer_model_clicked(self, event):
+    def _on_footer_model_clicked(self):
         """用户点击页脚模型标签时，发出 modelLabelClicked(model_name, config_id, provider_name)"""
         if self.model_name:
             self.modelLabelClicked.emit(
@@ -1329,21 +1375,40 @@ class MessageCard(SimpleCardWidget):
     def _footer_stat_context(
         self,
         streaming: bool = False,
-        elapsed: float = None,
-        token_usage: dict = None,
+        elapsed: float | None = None,
+        token_usage: dict | None = None,
     ) -> Dict[str, Any]:
         """组装 footer_stat / footer_action 回调 context（口径见 FooterStatInfo）"""
         host = self._resolve_footer_host()
+        if streaming and elapsed is None and self._elapsed_start_time is not None:
+            elapsed = max(0.0, time.time() - self._elapsed_start_time)
+        card_ref = weakref.ref(self)
+        turn_id = getattr(self, "_turn_id", "")
+
+        def refresh_stats():
+            # 异步读数回到 UI 线程时，旧卡片可能已被回收或进入下一轮。
+            card = card_ref()
+            if card is None or sip.isdeleted(card) or card._elapsed_start_time is None:
+                return
+            if getattr(card, "_turn_id", "") == turn_id:
+                card._update_elapsed_display()
+
         ctx: Dict[str, Any] = {
-            "window_id": getattr(host, "_window_id", "") if host is not None else "",
+            "select_model": self._on_footer_model_clicked,
+            "refresh_stats": refresh_stats,
+            "waiting": self._waiting_active,
+            "window_id": getattr(host, "_window_id", ""),
+            "session_id": getattr(host, "_displayed_session_id", ""),
+            "turn_id": getattr(self, "_turn_id", ""),
+            "completed_tools": len(getattr(self, "_finished_streaming_ids", ())),
             "main_widget": host,
             "card": self,
             "role": self.role,
             "model_name": self.model_name,
             "round_index": self._round_index,
             "message_index": self._message_index,
-            "elapsed": elapsed,
-            "token_usage": token_usage,
+            "elapsed": elapsed if elapsed is not None else getattr(self, "_footer_elapsed", None),
+            "token_usage": {**getattr(self, "_footer_usage", {}), **(token_usage or {})} or None,
             "streaming": streaming,
         }
         if streaming:
@@ -1358,16 +1423,20 @@ class MessageCard(SimpleCardWidget):
             # [T4-5] 增量片段：仅「上次采样以来新增」的部分。provider 用它做
             # 增量编码，避免每拍对整段（可达数万字）重新 tiktoken —— 耗时随流式
             # 长度线性增长。live_text 保留原语义，未消费 delta 的 provider 无感。
-            cursor = getattr(self, "_stream_text_cursor", 0) or 0
-            if cursor <= len(acc):
-                ctx["live_text_delta"] = acc[cursor:]
-                self._stream_text_cursor = len(acc)
-            else:
-                # 累计串被重置（新一轮 / 清空）→ 本拍退化为全量，并复位游标
-                ctx["live_text_delta"] = acc
-                self._stream_text_cursor = len(acc)
+            cursor = self._stream_text_cursor
+            ctx["live_text_delta"] = acc[cursor:] if cursor <= len(acc) else acc
+            self._stream_text_cursor = len(acc)
             # 生成秒 = 累计出字时间（已排除工具执行 / 长等待段）
-            ctx["live_gen_s"] = max(0.0, float(getattr(self, "_stream_gen_s", 0.0) or 0.0))
+            ctx["live_gen_s"] = max(0.0, float(self._stream_gen_s or 0.0))
+        if streaming or getattr(self, "_footer_stat_streaming", False):
+            # 工具的参数预览和实际启动是两个事件。只统计已启动且未回传的调用。
+            if running := self.__dict__.get("_footer_running_tools"):
+                started, title = min(running.values(), key=lambda item: item[0])
+                ctx["running_tools"] = len(running)
+                ctx["running_tool_title"] = title
+                ctx["running_tool_s"] = max(0.0, time.monotonic() - started)
+            elif (last := self.__dict__.get("_last_stream_activity")) is not None:
+                ctx["output_idle_s"] = max(0.0, time.monotonic() - last)
         return ctx
 
     def _stream_text_snapshot(self) -> str:
@@ -1380,11 +1449,11 @@ class MessageCard(SimpleCardWidget):
 
         多个读取方共享同一快照；没有新片段时直接返回上次结果。
         """
-        parts = getattr(self, "_stream_text_parts", None)
+        parts = self._stream_text_parts
         if parts:
             self._stream_text_acc = (self._stream_text_acc or "") + "".join(parts)
             parts.clear()
-        return getattr(self, "_stream_text_acc", "") or ""
+        return self._stream_text_acc or ""
 
     # ── [E6] 流式协议状态机 + 块级 pending 固化 ─────────────────
     # append_text/append_reasoning 流式写入只 O(1) append 到块内 "_pend" 片段列表，
@@ -1510,6 +1579,10 @@ class MessageCard(SimpleCardWidget):
                     st["fence_inside"] = True
                     st["fence_marker"] = mo.group(1)
                     pending_lang = mo.group(2)
+                    # 复用跨包拼好的开栏行，同一包内已经闭合的代码也能提前准备。
+                    if len(stripped) <= 32:
+                        # 图表的语言匹配不含 #，高亮要保留 C# 的完整别名。
+                        st.setdefault("code_language", stripped[len(mo.group(1)) :].strip().removeprefix("."))
                 elif marker := _FENCE_MARKER_RE.match(stripped):
                     st["fence_inside"] = True
                     st["fence_marker"] = marker.group()
@@ -1534,7 +1607,7 @@ class MessageCard(SimpleCardWidget):
             (st["fence_inside"] and st["fence_chart"]) or fence_partial,
         )
 
-    def _solidify_text_blocks(self) -> None:
+    def _solidify_text_blocks(self, *, changed_block: dict | None = None) -> None:
         """把流式 pending 片段固化进块的 text/content 字段（幂等、可重入）。
 
         [E6] 遍历 _content_data 中带 "_pend" 的块，把片段 join 进正式字段并弹出
@@ -1542,10 +1615,12 @@ class MessageCard(SimpleCardWidget):
         block-key 计算 / finish 数据层清账）进入前必须经本方法，保证读取口径与
         逐 chunk 直拼逐字节一致；"_pend" 只存在于 UI 卡片层，固化后不进持久化。
         """
+        # 懒挂载时每次追加后就固化，只有刚写入的块会有新片段。渲染、导出、落定仍完整清账。
         data = self._content_data
         if not isinstance(data, list):
             return
-        for block in data:
+        blocks = (changed_block,) if changed_block is not None else data
+        for block in blocks:
             if not isinstance(block, dict):
                 continue
             pend = block.pop("_pend", None)
@@ -1556,40 +1631,63 @@ class MessageCard(SimpleCardWidget):
             elif block.get("type") == "reasoning":
                 block["content"] = str(block.get("content", "") or "") + "".join(pend)
 
+    def reload_footer_stats(self, entries):
+        """插件提交换代后，已落定的历史卡片也同步挂载和卸载。"""
+        if self._content_data is None or self._footer_bar is None or sip.isdeleted(self._footer_bar):
+            return
+        ids = [entry.stat_id for entry in entries]
+        if self.__dict__.get("_settled_stats_timer") is not None and all(e.metadata.get("immediate") for e in entries):
+            self._cancel_settled_refresh()
+        if ids != list(self._footer_stat_labels):
+            for pair in self._footer_left_items:
+                for widget in pair:
+                    if widget is not None and not sip.isdeleted(widget):
+                        self._footer_meta.removeWidget(widget)
+                        widget.hide()
+                        widget.deleteLater()
+            self._footer_stat_labels = dict.fromkeys(ids)
+            self._footer_left_items = [(None, None)] * len(ids)
+            self._footer_stats_info.clear()
+        self._refresh_footer_stats(streaming=self._elapsed_start_time is not None)
+
     def _refresh_footer_stats(
-        self, streaming: bool = False, elapsed: float = None, token_usage: dict = None
+        self, streaming: bool = False, elapsed: float | None = None, token_usage: dict | None = None
     ):
         """回调全部 footer_stat provider 并刷新对应 label（主线程节拍调用）"""
-        if self.role != "assistant" or self._footer_bar is None:
-            return
-        if not self._footer_stat_labels:
-            self._refresh_footer_separators()
+        if self.role != "assistant" or self._footer_bar is None or self._content_data is None or sip.isdeleted(self):
             return
         try:
             from ..ui_plugin_registry import UIPluginRegistry
 
-            stat_list = UIPluginRegistry.get_instance().get_footer_stats()
+            registry = UIPluginRegistry.get_instance()
+            if not self._footer_stat_labels:
+                # 插件可能晚于卡片装载，热更新期间构造的空页脚也要在下一拍恢复。
+                entries = registry.watch_footer(self)
+                self._footer_stat_labels = dict.fromkeys(entry.stat_id for entry in entries)
+                self._footer_left_items = [(None, None)] * len(entries)
         except Exception:
+            logger.exception("[MessageCard] 获取页脚统计插件失败")
             return
-        # 注册列表仅插件装载/卸载时变化；按 stat_id 序列 tuple 比对命中则
-        # 复用上次映射，避免 200ms 节拍每拍重建 dict
-        stat_key = tuple(i.stat_id for i in stat_list)
-        if stat_key != self._footer_stats_key:
-            self._footer_stats_key = stat_key
-            self._footer_stats_info = {i.stat_id: i for i in stat_list}
-            # N8 插件重载/注册变更：健康状态（EMA/连拍/拉黑）从头观察，
-            # 避免重载后的新 provider 实现被旧耗时记录误杀。
-            self._footer_provider_cost_ema.clear()
-            self._footer_provider_slow_streak.clear()
-            self._footer_provider_blocked.clear()
-        infos = self._footer_stats_info
+        if not self._footer_stat_labels:
+            self._refresh_footer_separators()
+            return
+        self._footer_stat_streaming = streaming
         ctx = self._footer_stat_context(streaming=streaming, elapsed=elapsed, token_usage=token_usage)
-        for index, (stat_id, label) in enumerate(self._footer_stat_labels.items(), start=2):
+        for index, (stat_id, label) in enumerate(self._footer_stat_labels.items()):
             try:
+                info = registry.get_footer_stat(stat_id)
+                previous = self._footer_stats_info.get(stat_id)
+                if info is not None and (previous is None or previous() is not info):
+                    # 同 ID 热换代会保留 label，但旧预览和悬停计时属于旧 provider。
+                    if isinstance(label, _FooterStatLabel):
+                        label.dismiss()
+                    self._footer_stats_info[stat_id] = weakref.ref(info)
+                    self._footer_provider_cost_ema.pop(stat_id, None)
+                    self._footer_provider_slow_streak.pop(stat_id, None)
+                    self._footer_provider_blocked.discard(stat_id)
                 if stat_id in self._footer_provider_blocked:
                     # N8 已拉黑：本会话不再调用该 provider，label 维持空隐藏
                     continue
-                info = infos.get(stat_id)
                 text = ""
                 if info is not None:
                     val = None
@@ -1622,14 +1720,18 @@ class MessageCard(SimpleCardWidget):
                             self._footer_provider_slow_streak[stat_id] = 0
                     except Exception as e:
                         logger.warning(f"[MessageCard] footer_stat {stat_id} provider 失败: {e}")
+                    if val is not None and not callable(getattr(val, "get", None)):
+                        logger.warning(f"[MessageCard] footer_stat {stat_id} 应返回字典或 None")
+                        val = None
                     if val and (text := str(val.get("text") or "")):
                         if label is None:
                             label = self._ensure_footer_value(index)
                             self._footer_stat_labels[stat_id] = label
+                            label.preview.connect(lambda key=stat_id: self._preview_footer_stat(key))
+                            label.clicked.connect(lambda key=stat_id: self._activate_footer_stat(key))
+                        label.set_value(text, info, val.get("decoration"))
                         color = val.get("color")
                         tip = val.get("tooltip")
-                        if label.text() != text:
-                            label.setText(text)
                         if getattr(label, "_stat_color", None) != color:
                             label._stat_color = color
                             label.setStyleSheet(f"color: {color};" if color else "")
@@ -1651,8 +1753,90 @@ class MessageCard(SimpleCardWidget):
                 continue
         self._refresh_footer_separators()
 
-    def _on_footer_plugin_action(self, info):
+    def _activate_footer_stat(self, stat_id):
+        from ..ui_plugin_registry import UIPluginRegistry
+
+        info = UIPluginRegistry.get_instance().get_footer_stat(stat_id)
+        ref = self._footer_stats_info.get(stat_id)
+        if info and ref and ref() is info and callable(callback := info.metadata.get("on_click")):
+            try:
+                callback(self._footer_stat_context())
+            except Exception:
+                logger.exception(f"[MessageCard] footer_stat {stat_id} 点击失败")
+
+    def _preview_footer_stat(self, stat_id):
+        from ..ui_plugin_registry import UIPluginRegistry
+
+        info = UIPluginRegistry.get_instance().get_footer_stat(stat_id)
+        ref = self._footer_stats_info.get(stat_id)
+        if not info or not ref or ref() is not info:
+            return
+        from ..utils.theme_manager import theme_manager
+
+        label = self._footer_stat_labels.get(stat_id)
+        callback = info.metadata.get("tooltip_factory")
+        if label is not None and label.isVisible() and label._tip is None and callable(callback):
+            try:
+                # 悬停不能消费其他 provider 下一拍的 live_text_delta。
+                ctx = self._footer_stat_context()
+                if getattr(self, "_footer_stat_streaming", False):
+                    ctx.update(streaming=True, live_text=self._stream_text_snapshot(), live_gen_s=self._stream_gen_s)
+                    if self._elapsed_start_time is not None:
+                        ctx["elapsed"] = max(0.0, time.time() - self._elapsed_start_time)
+                ctx["is_dark"] = not theme_manager.is_light_theme()
+                tip = callback(ctx)
+                if isinstance(tip, QWidget):
+                    label.show_preview(tip)
+            except Exception:
+                logger.exception(f"[MessageCard] footer_stat {stat_id} 预览失败")
+
+    def _footer_actions_for_role(self):
+        try:
+            from ..ui_plugin_registry import UIPluginRegistry
+
+            return [
+                info
+                for info in UIPluginRegistry.get_instance().get_footer_actions()
+                if getattr(info, "role", "assistant") in (self.role, "both")
+            ]
+        except Exception:
+            return []
+
+    def _add_footer_actions(self, buttons, entries):
+        if not entries:
+            return
+        from PyQt5.QtGui import QIcon
+
+        try:
+            from ..utils.theme_manager import theme_manager
+
+            light = theme_manager.is_light_theme()
+        except Exception:
+            light = False
+        for info in entries:
+            if info is None:
+                continue  # 用户按钮懒创建前插件可能已卸载。
+            try:
+                path = info.icon_light_path if light and info.icon_light_path else info.icon_path
+                button = buttons.add_button(QIcon(str(path)) if path else QIcon(), info.tooltip or "")
+                key = (info.plugin_name, info.action_id)
+                button.clicked.connect(lambda _c=False, key=key: self._on_footer_plugin_action(key))
+            except Exception as e:
+                logger.warning(f"[MessageCard] 页脚插件按钮 {getattr(info, 'action_id', '?')} 构建失败: {e}")
+
+    def _current_footer_action(self, key):
+        """历史按钮仅保存所属插件与动作名，卸载或角色变更后不再派发旧动作。"""
+        from ..ui_plugin_registry import UIPluginRegistry
+
+        plugin, action_id = key
+        info = UIPluginRegistry.get_instance().get_footer_action(action_id)
+        if info is not None and info.plugin_name == plugin and info.role in (self.role, "both"):
+            return info
+        return None
+
+    def _on_footer_plugin_action(self, key):
         """页脚插件按钮点击 → 派发 on_click(context)"""
+        info = self._current_footer_action(key)
         cb = getattr(info, "on_click", None)
         if cb is None:
             return
@@ -1661,40 +1845,31 @@ class MessageCard(SimpleCardWidget):
         except Exception as e:
             logger.warning(f"[MessageCard] footer_action {getattr(info, 'action_id', '?')} 回调失败: {e}")
 
-    def _stream_text_clear(self):
-        """清空流式原文缓冲（三处清零点共用：start / 落定 / cleanup）。
-
-        [PERF] 字段见 update_content 注释：原文改存「待固化片段 + 已固化累计串」，
-        读取时（_stream_text_snapshot）才把片段合并进累计串，避免每批 O(n) 全量拷贝。
-        getattr 兜底：未走 start_elapsed_tracking 的裸实例（测试桩）也安全。
-        """
-        self._stream_text_parts = []
-        self._stream_text_acc = None
-        self._stream_text_cursor = 0
+    def _stream_text_clear(self, *, active=True):
+        """重置累计原文及其采样时钟，避免新流继承旧的吞吐量。"""
+        self._stream_text_parts = [] if active else None
+        state = self.__dict__
+        state.pop("_stream_text_acc", None)
+        state.pop("_stream_text_cursor", None)
+        state.pop("_stream_gen_s", None)
+        state.pop("_stream_last_text_t", None)
+        state.pop("_stream_first_text_t", None)
+        state.pop("_last_live_stat_refresh", None)
+        state.pop("_footer_running_tools", None)
+        state.pop("_last_stream_activity", None)
 
     def start_elapsed_tracking(self):
         """开始实时计时（流式输出时调用）"""
-        if self.role != "assistant" or self._footer_bar is None:
+        if self.role != "assistant" or self._footer_bar is None or self._content_data is None or sip.isdeleted(self):
             return
-        self._footer_elapsed_label = self._ensure_footer_value(1)
+        self._cancel_settled_refresh()
+        self._footer_elapsed = None
+        self._footer_usage = {}
         self._elapsed_start_time = time.time()
-        # 流式采样状态：update_content 累计原文与出字时间，首个内容 chunk 记时刻
-        # [PERF] 原文改为「片段列表 + 字符数」：旧实现每批执行
-        #   self._stream_text_acc = (旧值) + txt
-        # 这是 O(n) 全量拷贝；而 _footer_stat_context 每 200ms 读一次并持有引用
-        # → CPython 的 INPLACE_ADD 原地优化失效，长回复退化为 O(n²)
-        # （实测 390KB 回复 516ms 全在流式主线程上）。
-        # 现改为只 append 片段（O(1)），读取时（200ms 一拍）才固化拼接。
         self._stream_text_clear()
-        self._stream_gen_s = 0.0
-        self._stream_last_text_t = None
-        self._stream_first_text_t = None
-        self._set_footer_elapsed(0)
-        # 等待期耗时显示在气泡内等待行，footer 计时待首个 chunk 到达后再显示
-        self._footer_elapsed_label.setVisible(False)
-        self._refresh_footer_stats(streaming=True)
-        self._elapsed_timer.start(1000)  # 每秒更新
         self._show_waiting_indicator()
+        self._refresh_footer_stats(streaming=True)
+        self._elapsed_timer.start(1000)
 
     def resume_elapsed_tracking(self, started_at: Optional[float] = None) -> None:
         """切回运行中会话：恢复页脚耗时计时与插件 stat 刷新节拍。
@@ -1704,24 +1879,18 @@ class MessageCard(SimpleCardWidget):
         指示器（重建卡已有正文）。``started_at`` 是该轮响应开始时刻（wall
         clock），缺省以当前时刻起算。
         """
-        if self.role != "assistant" or self._footer_bar is None:
+        if self.role != "assistant" or self._footer_bar is None or self._content_data is None or sip.isdeleted(self):
             return
         try:
+            self._cancel_settled_refresh()
             self._set_footer_streaming(True)
-            if self._footer_elapsed_label is None:
-                self._footer_elapsed_label = self._ensure_footer_value(1)
             if self._elapsed_start_time is None:
                 self._elapsed_start_time = float(started_at) if started_at else time.time()
             if not self._elapsed_timer.isActive():
                 self._elapsed_timer.start(1000)
             elapsed = max(0.0, time.time() - self._elapsed_start_time)
-            label = self._footer_elapsed_label
-            if not getattr(self, "_waiting_active", False):
-                self._set_footer_elapsed(elapsed)
-                label.setVisible(True)
             # 立刻刷一拍：tps 等 footer_stat 切回当拍就恢复，不等 1s 节拍
             self._refresh_footer_stats(streaming=True, elapsed=elapsed)
-            self._refresh_footer_separators()
         except RuntimeError:
             # 延迟回调可能遇到已销毁 label；保持与 set_meta_info 同口径的防御
             pass
@@ -1738,10 +1907,22 @@ class MessageCard(SimpleCardWidget):
         elapsed = time.time() - self._elapsed_start_time
         if self._waiting_active and self._waiting_indicator is not None:
             self._waiting_indicator.set_elapsed(elapsed)
-        else:
-            self._set_footer_elapsed(elapsed)
+        # 复用可见卡片的秒级节拍，只更新运行行，避免重新解析整条消息。
+        running = self.__dict__.get("_footer_running_tools")
+        if running:
+            now = time.monotonic()
+            durations = {cid: int(now - start) for cid, (start, _) in running.items() if now - start >= 2}
+            if durations:
+                self._show_tool_elapsed(durations)
         # 插件信息项流式跟随（live 估算数据在 context 里，口径由 provider 定）
         self._refresh_footer_stats(streaming=True, elapsed=elapsed)
+
+    def _show_tool_elapsed(self, durations: dict[str, int]) -> None:
+        viewer = self.viewer
+        if isinstance(viewer, QObject) and sip.isdeleted(viewer):
+            return
+        if update := getattr(viewer, "update_tool_elapsed", None):
+            update(durations)
 
     def _show_waiting_indicator(self):
         """首个 chunk 前显示等待指示器（纯 Qt 层），隐藏空正文容器避免空气泡。"""
@@ -1777,13 +1958,7 @@ class MessageCard(SimpleCardWidget):
             self._viewer_container.show()
         except RuntimeError:
             pass
-        label = self._footer_elapsed_label
-        if label is not None:
-            try:
-                label.setVisible(True)
-            except RuntimeError:
-                pass
-        self._refresh_footer_separators()
+        self._refresh_footer_stats(streaming=self._elapsed_start_time is not None)
 
     def _build_avatar_style(self):
         font_css = get_font_family_css()
@@ -1851,9 +2026,9 @@ class MessageCard(SimpleCardWidget):
         if all(n == 1 for n in counts.values()):
             return specs
 
-        from ..dependencies import extensions_manager, plugin_display
+        from ..dependencies import plugin_catalog, plugin_display
 
-        manager = extensions_manager()
+        manager = plugin_catalog
         used = {label for key, label in specs if key not in tabs or counts[label] == 1}
         for index, (key, label) in enumerate(specs):
             if key not in tabs or counts[label] == 1:
@@ -1885,7 +2060,7 @@ class MessageCard(SimpleCardWidget):
         # （见 _sync_welcome_tab_host_height）。
         _sp = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         host.setSizePolicy(_sp)
-        bar = FlowLayout(host, spacing=6, alignment=Qt.AlignHCenter, margins=(4, 4, 4, 0))
+        bar = FlowLayout(host, spacing=6, alignment=Qt.AlignHCenter, margins=(4, 4, 4, 0), balance_rows=True)
         self._welcome_tabs_bar_layout = bar
         parent_layout.addWidget(host)
 
@@ -2104,6 +2279,8 @@ class MessageCard(SimpleCardWidget):
         from ..dependencies import base_events, event_bus
 
         def _on_refresh(payload):
+            if sip.isdeleted(self) or self._content_data is None:
+                return
             mode_key = payload.get("mode_key")
             if not mode_key or mode_key != self._welcome_mode:
                 return
@@ -2115,9 +2292,11 @@ class MessageCard(SimpleCardWidget):
             self.set_welcome_mode(self._welcome_mode)
 
         self._welcome_refresh_cb = _on_refresh
-        event_bus().subscribe(base_events.EV_WELCOME_TAB_REFRESHED, _on_refresh)
-        # destroyed signal 在 widget 销毁时 emit，释放 UIEventBus 中的悬挂 callback
-        self.destroyed.connect(lambda: event_bus().unsubscribe(base_events.EV_WELCOME_TAB_REFRESHED, _on_refresh))
+        bus = event_bus()
+        event = base_events.EV_WELCOME_TAB_REFRESHED
+        bus.subscribe(event, _on_refresh)
+        self._unsubscribe_welcome = lambda: bus.unsubscribe(event, _on_refresh)
+        self.destroyed.connect(self._unsubscribe_welcome)
 
     def _is_builtin_empty_welcome(self, content) -> bool:
         if self._welcome_mode != "sessions" or not self._welcome_greeting:
@@ -2216,79 +2395,41 @@ class MessageCard(SimpleCardWidget):
             logger.warning(f"[_refresh_welcome_plugin_incremental] failed: {e}")
             return False
 
+    def _resolve_identity(self):
+        from ..dependencies import identities
+
+        host = self._parent
+        manager = getattr(host, "session_manager", None)
+        session = manager.get_current_session() if manager is not None else None
+        return identities.resolve_for_message(
+            self._source_message,
+            "user" if self.role == "user" else "assistant",
+            session_id=getattr(session, "session_id", "") or "",
+            team_agent=getattr(host, "_team_agent_name", "") or "",
+            window_id=getattr(host, "_window_id", "") or "",
+        )
+
     def _ensure_identity(self):
-        """解析并缓存本条消息的身份（消息自带快照优先，否则走解析链）。
+        """消息自带快照优先，首次解析失败时回落默认身份。"""
+        if self._identity is None:
+            try:
+                self._identity = self._resolve_identity()
+            except Exception:
+                from ..dependencies import identities
 
-        会话上下文从当前窗口取（session_id / 团队成员角色名 / window_id），
-        取不到时回落默认身份——渲染路径绝不因身份解析失败而中断。
-        """
-        if getattr(self, "_identity", None) is not None:
-            return self._identity
-        try:
-            from ..dependencies import identities
-
-            session_id = ""
-            team_agent = ""
-            window_id = ""
-            host = self._parent
-            if host is not None:
-                window_id = getattr(host, "_window_id", "") or ""
-                team_agent = getattr(host, "_team_agent_name", "") or ""
-                session_mgr = getattr(host, "session_manager", None)
-                if session_mgr is not None:
-                    session = session_mgr.get_current_session()
-                    session_id = getattr(session, "session_id", "") or ""
-            role = "user" if self.role == "user" else "assistant"
-            self._identity = identities.resolve_for_message(
-                self._source_message,
-                role,
-                session_id=session_id,
-                team_agent=team_agent,
-                window_id=window_id,
-            )
-        except Exception:
-            from ..dependencies import identities
-
-            self._identity = identities.MessageIdentity(name="Drifox" if self.role != "user" else "")
+                self._identity = identities.MessageIdentity(name="Drifox" if self.role != "user" else "")
         return self._identity
 
     def refresh_identity(self) -> None:
-        """强制重解析身份并刷新已构建的身份行（无变化时零成本跳过）。
-
-        背景：assistant 占位卡在发送同步段创建（早于后台 PreSendWorker 的
-        PreUserMessage hook），身份行此时解析会把「@助手切换前」的旧身份
-        固化在卡片上——表现为回答内容/工具档位已是新助手、身份行仍是主
-        助手（2026-09-22 输入框历史回填发送场景）。流式开始时 hook 必已
-        完成（build_messages 后才有首 chunk），此时重解析即拿到最新身份。
-        """
+        """首包到达时重新解析身份，反映占位卡创建之后才执行的助手切换钩子。"""
         try:
-            from ..dependencies import identities
-
-            session_id = ""
-            team_agent = ""
-            window_id = ""
-            host = self._parent
-            if host is not None:
-                window_id = getattr(host, "_window_id", "") or ""
-                team_agent = getattr(host, "_team_agent_name", "") or ""
-                session_mgr = getattr(host, "session_manager", None)
-                if session_mgr is not None:
-                    session = session_mgr.get_current_session()
-                    session_id = getattr(session, "session_id", "") or ""
-            role = "user" if self.role == "user" else "assistant"
-            identity = identities.resolve_for_message(
-                self._source_message,
-                role,
-                session_id=session_id,
-                team_agent=team_agent,
-                window_id=window_id,
-            )
+            identity = self._resolve_identity()
             changed = identity != self._identity
             self._identity = identity
             if changed and self._identity_header is not None:
                 self._identity_header.set_identity(identity)
         except Exception:
-            pass
+            pass  # 插件换代失败时保留原身份。
 
     def _identity_enabled(self) -> bool:
         """身份行显示开关（设置项，默认关；取配置失败时视为关闭）"""
@@ -2488,28 +2629,36 @@ class MessageCard(SimpleCardWidget):
 
         # 底部操作行（纯按钮）：时间戳已移到身份行第二行（见 IdentityHeader）
         # 外层 wrap 固定高度：按钮显隐切换时 footer 占位不变，卡片不跳动
-        footer_wrap = QWidget(self)
+        footer_wrap = UserFooterSlot(self)
         footer_wrap.setStyleSheet("background: transparent;")
         footer_wrap.setFixedHeight(28)  # 26px 按钮 + 垂直余量，紧凑
         # 插件注册按钮（footer_action role=user/both）：位于内置按钮之前（左侧），
         # 同排同风格，hover 随容器整体浮现；点击复用 _on_footer_plugin_action。
-        plugin_actions = []
-        try:
-            from ..ui_plugin_registry import UIPluginRegistry
-
-            plugin_actions = [
-                a
-                for a in UIPluginRegistry.get_instance().get_footer_actions()
-                if getattr(a, "role", "assistant") in ("user", "both")
-            ]
-        except Exception:
-            plugin_actions = []
-        self._user_footer_actions = plugin_actions
-        count = 3 + len(plugin_actions)
+        self._user_footer_actions = [(a.plugin_name, a.action_id) for a in self._footer_actions_for_role()]
+        count = 3 + len(self._user_footer_actions)
         footer_wrap.setMinimumWidth(12 + count * 26 + (count - 1) * 2)
         self._footer_wrap = footer_wrap
         self._user_action_btns = None
         main.addWidget(footer_wrap)
+
+    def show_interjection_state(self):
+        """复用现有页脚。快速接收不闪动，慢调用才显示等待状态。"""
+        if getattr(self, "_interject_pending", False):
+            QTimer.singleShot(350, self._show_waiting_interjection)
+        elif label := getattr(self, "_interjection_label", None):
+            label.setText("已接收")
+            QTimer.singleShot(1000, label.deleteLater)
+            self._interjection_label = None
+
+    def _show_waiting_interjection(self):
+        if sip.isdeleted(self) or not getattr(self, "_interject_pending", False):
+            return
+        if not hasattr(self, "_footer_wrap") or getattr(self, "_interjection_label", None):
+            return
+        self._ensure_user_actions()
+        label = self._interjection_label = QLabel("等待接收…", self._footer_wrap)
+        label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._footer_wrap.layout().insertWidget(0, label)
 
     def _ensure_user_actions(self):
         if self._user_action_btns is not None:
@@ -2519,25 +2668,8 @@ class MessageCard(SimpleCardWidget):
         footer.addStretch()
         btns = UserFooterActions(self._footer_wrap)
         self._user_action_btns = btns
-        for info in self._user_footer_actions:
-            try:
-                from PyQt5.QtGui import QIcon
-
-                from ..utils.theme_manager import theme_manager
-
-                try:
-                    is_light = theme_manager.is_light_theme()
-                except Exception:
-                    is_light = False
-                path = (
-                    info.icon_light_path if (is_light and info.icon_light_path) else info.icon_path
-                )
-                b = btns.add_button(QIcon(str(path)) if path else QIcon(), info.tooltip or "")
-                b.clicked.connect(lambda _c=False, _info=info: self._on_footer_plugin_action(_info))
-            except Exception as e:
-                logger.warning(
-                    f"[MessageCard] 用户按钮栏插件按钮 {getattr(info, 'action_id', '?')} 构建失败: {e}"
-                )
+        if self._user_footer_actions:
+            self._add_footer_actions(btns, [self._current_footer_action(key) for key in self._user_footer_actions])
         for ic, tp, cb in [
             (get_icon("复制"), "复制", None),
             (get_icon("撤销"), "撤销到这里", self.undoRequested.emit),
@@ -2558,31 +2690,44 @@ class MessageCard(SimpleCardWidget):
         from collections import Counter
 
         from ..dependencies import constants
+        from ..utils.input_context import context_file
+        from .bottom_input_area import _mention_basename, session_spans
 
         paths = [str(p) for p in paths if p]
-        names = Counter(os.path.basename(p) for p in paths)
+        names = Counter(_mention_basename(p) for p in paths)
         self._attachment_names = {}
         for path in paths:
-            name = os.path.basename(path) or path
+            name = _mention_basename(path) or path
             parent = os.path.basename(os.path.dirname(path))
             self._attachment_names[path] = f"{parent}/{name}" if names[name] > 1 and parent else name
 
-        # 占位符 [[basename]] → 内联附件胶囊（同名附件按出现顺序逐个匹配）
+        # 占位符 [[basename]] → 行内文件链接（同名附件按出现顺序逐个匹配）
         by_name = {}
         for path in paths:
-            by_name.setdefault(os.path.basename(path), []).append(path)
+            by_name.setdefault(_mention_basename(path), []).append(path)
         used = Counter()
         segments = []
-        parts = re.split(r"\[\[([^\]]+)\]\]", raw_text)
-        for index, part in enumerate(parts):
-            if index % 2 == 0:
-                if part:
-                    segments.append([part, None])
-                continue
-            candidates = by_name.get(part) or []
-            if used[part] < len(candidates):
-                segments.append([part, candidates[used[part]]])
-                used[part] += 1
+        def append_text(text):
+            if not paths:
+                if text:
+                    segments.append([text, None])
+                return
+            for index, part in enumerate(re.split(r"\[\[([^\]]+)\]\]", text)):
+                if index % 2 == 0:
+                    if part:
+                        segments.append([part, None])
+                    continue
+                candidates = by_name.get(part) or []
+                if used[part] < len(candidates):
+                    segments.append([part, candidates[used[part]]])
+                    used[part] += 1
+
+        pos = 0
+        for start, end, link in session_spans(raw_text, getattr(self, "_session_refs", None)):
+            append_text(raw_text[pos:start])
+            segments.append([raw_text[start:end], link])
+            pos = end
+        append_text(raw_text[pos:])
         # 对齐旧行为：整体 strip（裁掉首尾空白段）
         while segments and segments[0][1] is None:
             text = segments[0][0].lstrip()
@@ -2600,12 +2745,21 @@ class MessageCard(SimpleCardWidget):
         self._attachment_text = "".join(text for text, _ in self._attachment_segments)
         self._user_bubble.setHidden(not self._attachment_text)
         # 非视觉模型也可预览本地图片，不能因此改变模型收到的图片块。
-        previews = image_paths or [p for p in paths if os.path.splitext(p)[1].lower() in constants.IMAGE_EXTENSIONS]
+        from .attachment_media import is_video
+
+        previews = [p for p in image_paths or [] if not is_video(p)] or [
+            p for p in paths if os.path.splitext(p)[1].lower() in constants.IMAGE_EXTENSIONS
+        ]
         self._pending_previews = list(previews)
-        self.set_image_attachments(previews, fallback_content=content)
+        if previews:
+            self.set_image_attachments(previews, fallback_content=content)
         if self._image_strip is None:
             self._pending_previews.clear()
+        # 已在正文显示的文件不再占一行。重名时保留下方带父目录的标签供核对。
+        inline = {path for _, path in self._attachment_segments if path}
         for path in paths:
+            if path in inline and names[_mention_basename(path)] == 1 and not context_file(path):
+                continue
             if path not in self._pending_previews:
                 self._add_file_chip(path)
         self.set_content(content)
@@ -2641,13 +2795,12 @@ class MessageCard(SimpleCardWidget):
         from .attachment_thumbnails import AttachmentThumbnails
 
         if self._image_strip is None:
-            self._image_strip = QWidget(self)
-            self._image_strip_lay = QHBoxLayout(self._image_strip)
+            self._image_strip = _SentAttachmentStrip(self)
+            self._image_strip_lay = self._image_strip._flow
             self._image_strip_lay.setContentsMargins(2, 4, 2, 2)
-            self._image_strip_lay.setSpacing(6)
-            self._image_strip_lay.addStretch()
             main = self.layout()
-            main.insertWidget(main.indexOf(self._footer_wrap), self._image_strip, 0, Qt.AlignRight)
+            assert isinstance(main, QVBoxLayout)
+            main.insertWidget(main.indexOf(self._footer_wrap), self._image_strip, 0, Qt.AlignmentFlag.AlignTop)
         self._image_strip.setMinimumHeight(self.IMAGE_STRIP_MIN_HEIGHT)  # 预留图片与布局边距，解码完成时不推移消息
         self._image_strip.show()
         job = AttachmentThumbnails(paths, fallback_content, self._image_strip.devicePixelRatioF() or 1.0)
@@ -2665,7 +2818,7 @@ class MessageCard(SimpleCardWidget):
                 if path in self._attachment_names:
                     self._add_file_chip(path)
             self._pending_previews.clear()
-        if not self._thumbnail_jobs and self._image_strip_lay.count() == 1:
+        if not self._thumbnail_jobs and not self._image_strip_lay.count():
             self._image_strip.hide()
 
     def _append_thumbnail(self, image, source, data_uri, path):
@@ -2673,32 +2826,49 @@ class MessageCard(SimpleCardWidget):
             return
         if path in self._pending_previews:
             self._pending_previews.remove(path)
-        thumb = QLabel(self._image_strip)
-        thumb.setPixmap(QPixmap.fromImage(image))
-        thumb.setFixedHeight(80)
-        thumb.setToolTip(path if self._attachment_text is not None else os.path.basename(path))
-        thumb.setCursor(Qt.PointingHandCursor)
-        # [方案 2] 闭包只捕获 (source, data_uri) 源引用，点击时现解码全尺寸图——
-        # 原始 pixmap 随本函数返回出作用域释放，不再被闭包长期持有
-        # （3840×2160 解码后 ≈33MB RGBA/张，多张图片会话即数百 MB 常驻）。
-        thumb.mousePressEvent = lambda e, src=source, uri=data_uri: self._show_image_dialog(src, uri)
+        from .attachment_thumbnails import SentThumbnail
+
+        label = path if self._attachment_text is not None else os.path.basename(path)
+        thumb = SentThumbnail(self._image_strip, image, source, data_uri, label)
+        thumb.opened.connect(self._show_image_dialog)
         self._image_strip_lay.addWidget(thumb)
 
-    def _show_image_dialog(self, source, data_uri):
-        """点击缩略图放大查看（Mask 遮罩弹窗，完整等比显示、无滚动、点遮罩关闭）
+    def _show_image_dialog(self, source, data_uri, *, url=None):
+        """同一卡片只解码一张原图。快速换图时保留最后一次点击，跨卡片也只弹一次。"""
+        from .image_gallery import PreviewRead
 
-        Args:
-            source: 图片本地路径（可能已失效，None/空串跳过）。
-            data_uri: base64 data URI（source 无效时的兜底来源）。
-        """
-        pixmap = QPixmap()
-        if source:
-            pixmap.load(source)
-        elif data_uri:
-            pixmap.loadFromData(QByteArray.fromBase64(data_uri.split("base64,", 1)[-1].encode("ascii")))
-        if pixmap.isNull():
+        owner = self.window()
+        if owner is None:
             return
-        _show_image_preview(pixmap, parent=self.window(), gallery_source=source or data_uri)
+        token = object()
+        owner.__dict__["_message_preview_token"] = token
+        self._preview_target = (token, source, data_uri, url)
+        if self.__dict__.get("_preview_read") is None:
+            self._preview_read = PreviewRead(source, data_uri)
+            self._preview_read.start(self._preview_ready)
+
+    @pyqtSlot(QImage)
+    def _preview_ready(self, image):
+        job = self.__dict__.pop("_preview_read", None)
+        target = self.__dict__.pop("_preview_target", None)
+        if not job or not target or not self.isVisible():
+            return
+        token, source, data_uri, url = target
+        owner = self.window()
+        if getattr(owner, "_message_preview_token", None) is not token:
+            return
+        if (job.path, job.data_uri) != (source, data_uri):
+            self._show_image_dialog(source, data_uri, url=url)
+            return
+        if image.isNull():
+            if url and not data_uri:
+                self._open_url_external(url)
+            else:
+                from ..qt.info_bar import InfoBar
+
+                InfoBar.warning(title="无法预览图片", content=job.error or "图片解码失败", parent=owner)
+            return
+        _show_image_preview(QPixmap.fromImage(image), parent=owner, gallery_source=url or source or data_uri)
 
     def _ensure_user_viewer(self) -> None:
         """懒创建用户气泡 PlainTextViewer（修 #2）。
@@ -2708,15 +2878,16 @@ class MessageCard(SimpleCardWidget):
         """
         if self.viewer is not None:
             return
-        width = self.__dict__.pop("_history_width", 0)
-        if width and width == self._last_synced_width:
-            self.viewer = PlainTextViewer(self._viewer_container, initial_cap=width - 24)
-        else:
-            self.viewer = PlainTextViewer(self._viewer_container)
+        # 沿用 sync_width 的量化结果。独立卡片尚无视口宽度时仍按原始内容测量。
+        width = self._last_synced_width
+        self.viewer = PlainTextViewer(self._viewer_container, initial_cap=width - 24 if width else None)
         self.viewer.contentHeightChanged.connect(self._update_height)
         self._viewer_layout.addWidget(self.viewer)
-        if getattr(self, "_viewer_pending_text", None):
-            self.viewer.set_text(self._viewer_pending_text)
+        if width and self.viewer.text_edit is not None:
+            # 先应用聊天字体，否则首次测量用的是系统默认字体，显示后气泡还会变宽或跳高。
+            self.viewer.text_edit.ensurePolished()
+        if pending := getattr(self, "_viewer_pending_text", None):
+            self.viewer.set_text(pending)
             self._viewer_pending_text = None
 
     def _setup_ui(self):
@@ -2924,6 +3095,7 @@ class MessageCard(SimpleCardWidget):
     def start_streaming_anim(self):
         if self._streaming:
             return
+        self._cancel_settled_refresh()
         self._streaming = True
         if (viewer := self.__dict__.get("viewer")) is not None and viewer.__dict__.get("_sparse_canvas"):
             if control := viewer.__dict__.get("_canvas_visibility"):
@@ -2931,7 +3103,13 @@ class MessageCard(SimpleCardWidget):
                 watch = control._scroll
                 if (
                     viewer.__dict__.get("_scene_rows") and viewer.__dict__.get("_paired_surface")
-                    and os.getenv("DRIFOX_STREAM_LOAN") == "1"
+                    # 同画布已有已验收原图时，流式期间暂借其分区。交互、换尺寸、
+                    # 换代和流式结束都会归还，外部宿主仍由启动者显式选择。
+                    and os.getenv(
+                        "DRIFOX_STREAM_LOAN",
+                        "1" if sys.platform == "darwin" and viewer.__dict__.get("_compact_lines")
+                        and not os.getenv("DRIFOX_SERVO_HOST") else "0",
+                    ) == "1"
                     and watch is not None and not sip.isdeleted(watch)
                 ):
                     from weakref import ref
@@ -2943,7 +3121,7 @@ class MessageCard(SimpleCardWidget):
         self._set_footer_streaming(True)
         if self._resize_preview_mode:
             self.set_resize_preview_mode(False)
-        if self.role == "assistant" and getattr(self, "_stream_text_parts", None) is None:
+        if self.role == "assistant" and self._stream_text_parts is None:
             self._stream_text_clear()
         # 新一轮开始：清除上一轮的"已完成流式"标记，使本轮重新按流式语义
         # 走展开路径（同 _is_history 的修正，见下方）。
@@ -3016,12 +3194,15 @@ class MessageCard(SimpleCardWidget):
                 b.set_bubble_color(bg or self._base_bg)
                 b.set_border_color(Colors.BORDER)
 
-    def stop_streaming_anim(self):
-        self._streaming = False
+    def _return_stream_loans(self):
         for handle in self.__dict__.pop("_stream_loans", ()):
             control = handle()
             if control is not None and not sip.isdeleted(control):
                 control.return_surface(self.viewer)
+
+    def stop_streaming_anim(self):
+        self._streaming = False
+        self._return_stream_loans()
         self._set_footer_streaming(False)
         # 标记本轮已走过流式（含用户中断/出错中断）：viewer 创建或虚拟滚动
         # 回收重建时据此保持工具区展开，不再被判为"历史"而折叠。
@@ -3045,7 +3226,8 @@ class MessageCard(SimpleCardWidget):
     def start_retry_anim(self, error_type: str, attempt: int, max_retries: int, wait_time: float):
         """显示重试进度，并在可见期间更新时间提示。"""
         self._retrying = True
-        self._streaming = True
+        # 首包前就重试的会话也要初始化正文和页脚采样。
+        self.start_streaming_anim()
         self.update_retry_status(error_type, attempt, max_retries, wait_time)
         self._retry_status_widget.setVisible(True)
         if self.isVisible():
@@ -3096,24 +3278,17 @@ class MessageCard(SimpleCardWidget):
         self._retry_wait_label.setText(text)
 
     def _on_preview_image(self, image_url: str):
-        """正文图片点击 → 内置预览（可滚轮缩放）。
+        """本地图片和内嵌原图共用附件的后台解码，远程地址走原有下载路径。"""
+        if image_url and image_url.startswith("data:image"):
+            self._show_image_dialog(None, image_url, url=image_url)
+            return
+        if image_url and (image_url.startswith("file://") or os.path.isabs(image_url)):
+            from PyQt5.QtCore import QDir
 
-        原先直接 QDesktopServices.openUrl 交给系统默认程序：跳出应用、体验割裂，
-        且 data:/qrc: 的 src 交给 openUrl 后实际无响应。改为：
-          file:// / 绝对本地路径 / data:image → 同步解码后立即预览
-          http(s)://                          → 异步下载后预览（P1 已启用磁盘
-                                                HTTP 缓存，命中即几乎无等待）
-          qrc:/ 等                            → 回退原行为
-        任一步失败都回退 openUrl，保证不比改动前差。
-        """
-        if not image_url or image_url.startswith("qrc:/"):
-            self._open_url_external(image_url)
+            path = QDir.toNativeSeparators(QUrl(image_url).toLocalFile()) if image_url.startswith("file://") else image_url
+            self._show_image_dialog(path, None, url=image_url)
             return
-        pixmap = _decode_image_url_to_pixmap(image_url)
-        if pixmap is not None and not pixmap.isNull():
-            _show_image_preview(pixmap, parent=self.window(), gallery_source=image_url)
-            return
-        if image_url.startswith(("http://", "https://")):
+        if image_url and image_url.startswith(("http://", "https://")):
             _download_and_preview(image_url, self.window())
             return
         self._open_url_external(image_url)
@@ -3124,9 +3299,9 @@ class MessageCard(SimpleCardWidget):
             return
         try:
             from PyQt5.QtCore import QUrl
-            from PyQt5.QtGui import QDesktopServices
+            from ..links import open_link
 
-            QDesktopServices.openUrl(QUrl(url_str))
+            open_link(QUrl(url_str))
         except Exception:
             pass
 
@@ -4013,6 +4188,7 @@ class MessageCard(SimpleCardWidget):
         * **CodeWebViewer**：高度由 JS 异步上报（数百 ms），`_lazy_rendered`
           置位时高度仍是起步 40 —— 这正是「滚轮乱跳」的失真来源。落定判据：
           - 不在 resize preview（此时高度只记 `_pending_viewer_height`）
+          - 正在显示的整卡已按当前宽度完成测量
           - 无未应用的 pending 高度
           - 不在流式高度追踪中（每拍都在改）
           - 已离开起步值 40，或正文/手动折叠已确认短内容高度
@@ -4040,6 +4216,11 @@ class MessageCard(SimpleCardWidget):
             if getattr(self, "_resize_preview_mode", False):
                 return False
             if self.__dict__.get("_queued_height_batch") is not None or getattr(self, "_pending_viewer_height", None) is not None:
+                return False
+            # 解除 resize 防抖后，旧高度与控件高度可能仍然相等。此时不能据此
+            # 撤掉首屏保护或冻结旧排版。暂停的离屏卡片在恢复时才会重新测量。
+            measured = viewer.__dict__.get("_last_reported_width")
+            if measured is not None and not viewer.__dict__.get("_frames_paused") and measured != viewer.width():
                 return False
             tick = self.__dict__.get("_stream_height_tick")
             if tick is not None and tick.isActive():
@@ -4263,27 +4444,8 @@ class MessageCard(SimpleCardWidget):
                 # 🐛 修复 race condition：打 auto-scroll 时间戳，防止异步派发的
                 # scroll 事件在 _suppressScrollEvent=false 后被误判为用户主动滚动，
                 # 导致后续流式输出卡顶部。
-                page.runJavaScript(
-                    "(function(){"
-                    "  window._suppressScrollEvent = true;"
-                    # 区域独立 II：高度回调由任何内容变化（含工具/思考区高度）触发，
-                    # 不代表正文更新 → bodyOnly 不碰正文容器滚动位置
-                    "  if (!window._userScrolledWithin) {"
-                    "    _autoScrollStreamingBody(true);"
-                    "  } else {"
-                    "    var wasAtBottom = Math.abs(document.body.scrollHeight - document.body.scrollTop - document.body.clientHeight) < "
-                    + str(AUTO_SCROLL_THRESHOLD)
-                    + ";"
-                    "    if (wasAtBottom) {"
-                    "      _autoScrollStreamingBody(true);"
-                    "      window._userScrolledWithin = false;"
-                    "    }"
-                    "  }"
-                    "  window._prevScrollTop = document.body.scrollTop;"
-                    "  window._autoScrollTime = performance.now();"
-                    "  window._suppressScrollEvent = false;"
-                    "})();"
-                )
+                # 高度回调也可能来自工具区，bodyOnly 保留正文容器的阅读位置。
+                page.runJavaScript(_stream_follow_js("_autoScrollStreamingBody(true)"))
             except RuntimeError:
                 pass
 
@@ -4322,20 +4484,18 @@ class MessageCard(SimpleCardWidget):
         self._last_synced_width = target_width
 
         if self.role == "user" and not self._user_quote:
-            # 简洁气泡：释放最小宽，只设上限，
-            # 实际宽度由 PlainTextViewer 按内容最长行自适应收缩
-            self.setMinimumWidth(60)
-            self.setMaximumWidth(target_width)
+            # 先算出最终下限，避免每次滚动和拖动都先缩到 60 再撑回页脚宽度。
+            if self.maximumWidth() != target_width:
+                self.setMaximumWidth(target_width)
             # 🛡️ 卡片宽度下限抬到 footer 需求宽（时间戳 + hover 按钮）：
             # 否则窄气泡（如「你好」）的卡片会比 footer 窄，Qt 压缩布局时
             # 按钮会盖到时间戳上（2026-09-16 用户截图反馈）。
             # 气泡自身仍按内容收缩（_user_bubble 右对齐 + Maximum 策略），
             # 卡片多出的部分是透明留白，不影响气泡视觉宽度。
             footer = getattr(self, "_footer_wrap", None)
-            if footer is not None:
-                need = max(footer.minimumWidth(), footer.minimumSizeHint().width())
-                if need > 60:
-                    self.setMinimumWidth(need)
+            need = max(60, footer.minimumWidth(), footer.minimumSizeHint().width()) if footer is not None else 60
+            if self.minimumWidth() != need:
+                self.setMinimumWidth(need)
             # 上限同步给 viewer（卡内边距 4*2 + viewer 布局边距 8*2），
             # cap 未变化时 set_width_cap 内部为 no-op。
             # 🐛 不受 _resize_preview_mode 拦截：preview 守卫是为 CodeWebViewer
@@ -4356,7 +4516,7 @@ class MessageCard(SimpleCardWidget):
             self.blockSignals(False)
 
         # 宽度同步后触发 viewer 高度重算（CodeWebViewer 内容重排）
-        if not self._resize_preview_mode and hasattr(self.viewer, "update_height"):
+        if not self._resize_preview_mode and self.viewer is not None and hasattr(self.viewer, "update_height"):
             self.viewer.update_height()
 
     def set_resize_preview_mode(self, enabled: bool):
@@ -4507,9 +4667,7 @@ class MessageCard(SimpleCardWidget):
         if header is None:
             return
         try:
-            # 先解绑固定宽，才能拿到「不被压缩时」的真实内容宽
-            header.setMinimumWidth(0)
-            header.setMaximumWidth(16777215)
+            # 身份行使用 QWidget 的布局建议宽度，测量时无需解除再恢复固定宽度。
             need = header.sizeHint().width()
             bubble = getattr(self, "_user_bubble", None)
             target = need
@@ -4517,7 +4675,8 @@ class MessageCard(SimpleCardWidget):
                 target = max(need, bubble.width())
             elif self.width() > 0:
                 target = max(need, self.width() - 8)
-            header.setFixedWidth(target)
+            if header.minimumWidth() != target or header.maximumWidth() != target:
+                header.setFixedWidth(target)
         except RuntimeError:
             pass
 
@@ -4529,8 +4688,9 @@ class MessageCard(SimpleCardWidget):
         super().enterEvent(event)
 
     def hideEvent(self, event):
+        self.__dict__.pop("_preview_target", None)
         self._stop_existing_timer("_anim_timer")
-        if self.role == "user" and self._user_action_btns is not None:
+        if getattr(self, "role", None) == "user" and getattr(self, "_user_action_btns", None) is not None:
             self._user_action_btns.hide()
         super().hideEvent(event)
 
@@ -4569,16 +4729,18 @@ class MessageCard(SimpleCardWidget):
             # 增量；_stream_text_snapshot 把 parts 合并进 acc，置 None 即丢历史
             # （实测会造成 live_text 只剩最后一段、token 统计失真）。
             self._stream_text_parts.append(txt)
-            prev = getattr(self, "_stream_last_text_t", None)
+            self._phase_text_chars = self.__dict__.get("_phase_text_chars", 0) + len(txt)
+            prev = self._stream_last_text_t
             if prev is None:
                 # 首个非空 chunk：仅记时刻（供 TTFT 语义），生成秒从 0 起算
                 self._stream_first_text_t = now
             elif 0 < now - prev <= self._LIVE_GAP_CAP_S:
-                self._stream_gen_s = getattr(self, "_stream_gen_s", 0.0) + (now - prev)
+                self._stream_gen_s += now - prev
             self._stream_last_text_t = now
+            self._last_stream_activity = time.monotonic()
             # 按 chunk 节流刷新插件 stat（200ms）：1s tick 的采样窗口会整段漏掉
             # 快模型的短流式，导致流式期间始终无实时值、落定才闪现
-            if now - getattr(self, "_last_live_stat_refresh", 0.0) >= 0.2:
+            if now - self._last_live_stat_refresh >= 0.2:
                 self._last_live_stat_refresh = now
                 self._refresh_footer_stats(streaming=True)
         self.append_text(txt)
@@ -4717,6 +4879,7 @@ class MessageCard(SimpleCardWidget):
         scroll: bool = False,
         occurrence_index: int = 0,
         tool_call_id: str | int | None = None,
+        tool_text: str = "",
         on_position=None,
     ) -> int:
         """在当前卡片正文中高亮搜索词。网页正文通过 DOM，用户气泡使用选区。"""
@@ -4735,7 +4898,9 @@ class MessageCard(SimpleCardWidget):
             return 0
         from .message_search import search_highlight_script
 
-        script = search_highlight_script(query, occurrence_index if scroll else -1, tool_call_id)
+        script = search_highlight_script(
+            query, occurrence_index if scroll else -1, tool_call_id, tool_text, owner=viewer
+        )
 
         def current():
             return (
@@ -4814,6 +4979,8 @@ class MessageCard(SimpleCardWidget):
         from .webview_pool import WebViewPool
 
         light = bool(getattr(viewer, "_light_skeleton", False))
+        # 同一网页会复用给另一条消息，不能沿用旧工具结果的搜索位置。
+        viewer.__dict__.pop("_search_tool_window", None)
         try:
             self._disconnect_viewer_signals()
             self._viewer_layout.removeWidget(viewer)
@@ -4865,8 +5032,9 @@ class MessageCard(SimpleCardWidget):
             return
 
         def _do_ensure_rendered():
-            if self._lazy_rendered:
-                return  # 切回标签页可能先于已排队的渲染回调完成。
+            # 排队期间可能已由 showEvent 挂载，或因切换会话被清理、销毁。
+            if sip.isdeleted(self) or self._lazy_rendered or self._content_data is None:
+                return
             # 🛡️ 防幽灵窗口：与 _schedule_render 对称，不可见时不创建 QWebEngineView。
             # QWebEngineView 在 Windows 上创建原生 HWND 子窗口（见 _hide_for_dialog 注释）。
             # 当 widget 所在窗口不可见（Tab 管理器中非 current 标签页）时，父链无有效
@@ -4959,7 +5127,11 @@ class MessageCard(SimpleCardWidget):
             # 显式分离实验仍强制独立新建。独立表面不归还历史池。
             pooled = None
             if not self.__dict__.get("_separate_stream") or os.getenv("DRIFOX_SEPARATE_STREAM") != "1":
-                pooled = WebViewPool.get_instance().acquire(light=is_welcome, chat_owner=owner)
+                from .history_scene import raster_history
+
+                pooled = WebViewPool.get_instance().acquire(
+                    light=is_welcome, chat_owner=owner, allow_raster=raster_history(self)
+                )
             if pooled is not None:
                 try:
                     pooled._output_mode = self._output_mode
@@ -5074,6 +5246,12 @@ class MessageCard(SimpleCardWidget):
                 self._pending_welcome_md = None
 
             if (
+                sys.platform == "win32" and cover is None and not self._layout_height_pinned
+                and self.role == "assistant" and isinstance(self.viewer, CodeWebViewer)
+            ):
+                self.viewer._prepare_cold_document(self.width())
+
+            if (
                 cover is not None and self.viewer.__dict__.get("_scene_replay")
                 and self.viewer._is_js_ready and self.viewer._is_history and not self._streaming
                 and self.viewer._v2_last is None and not self.viewer.__dict__.get("_history_text_job")
@@ -5140,6 +5318,14 @@ class MessageCard(SimpleCardWidget):
             self._height_cache.clear()
             self._render_tool_progress(immediate=True)
 
+    def _prepare_result_views(self, blocks: list) -> None:
+        from ..contracts.tool_result_view import prepare_result_view
+
+        for block in blocks:
+            if block.get("type") == "tool_result":
+                prepare_result_view(block, getattr(self, "_parent", None))
+                MessageCard._watch_result_views(self, block)
+
     def set_content(self, content: Any):
         self._dismiss_waiting_indicator()
         # [L3] 内容整体替换：此前的「宽度→高度」预测全部失效
@@ -5149,14 +5335,15 @@ class MessageCard(SimpleCardWidget):
             # 卡片自己构造的待渲染块已经规范化。首次挂载只需生成展示内容。
             owns_pending = isinstance(content, list) and content is self._content_data and content is self._pending_content
             if not owns_pending:
+                if content is self._content_data:
+                    self._solidify_text_blocks()
                 self._content_data = engine_messages.ensure_content_blocks(content)
-                from ..contracts.tool_result_view import prepare_result_view
-
+                # 规范化会重建块，旧引用不能继续定位思考和工具，整数位置仍作兜底。
+                self._active_thinking_block = None
+                self._tool_anchor_refs.clear()
                 if hasattr(self, "_view_entries"):
                     self._view_entries.clear()
-                for block in self._content_data:
-                    prepare_result_view(block, getattr(self, "_parent", None))
-                    MessageCard._watch_result_views(self, block)
+                self._prepare_result_views(self._content_data)
             # [PERF] 內容已整體替換，失效舊工具塊 markdown 緩存
             if self.viewer and hasattr(self.viewer, "_tool_md_cache"):
                 self.viewer._tool_md_cache.clear()
@@ -5346,7 +5533,7 @@ class MessageCard(SimpleCardWidget):
                 # 懶緩存：首次遇到未緩存的工具塊，轉換後快取
                 single_md = content_to_markdown([block])
                 if tid:
-                    cache[tid] = single_md
+                    remember_tool_markdown(cache, tid, single_md)
                 parts.append(single_md)
 
             elif bt == "text":
@@ -5374,7 +5561,7 @@ class MessageCard(SimpleCardWidget):
             elif bt == "image_ref":
                 # [A2] 落盘引用块：解析 persist 文件路径拼 file:/// 绝对 URL。
                 # 拼接与加载口径对齐既有 file:// 预览路径（card_viewers
-                # _decode_image_url_to_pixmap: file:// → toLocalFile；卡片
+                # _on_preview_image 将 file:// 还原成本地路径；卡片
                 # 页面 file:// 白名单直载），缺 file 字段回退占位。
                 ref = block.get("image_ref", {}) or {}
                 fname = str(ref.get("file", "") or "")
@@ -5456,11 +5643,69 @@ class MessageCard(SimpleCardWidget):
             self._render_tool_progress(immediate=True)
 
     def append_history_blocks(self, blocks: list) -> None:
+        # 历史卡首次挂载前，已有块已由本卡规范化并准备好插件视图。重复 set_content
+        # 会使每条新正文重放此前的所有工具回调，还会替换思考块和工具锚点的引用。
+        data = self._content_data
+        if (
+            self.role == "assistant"
+            and not self._lazy_rendered
+            and not self._streaming
+            and isinstance(data, list)
+            and (not data or data is self._pending_content)
+        ):
+            self._dismiss_waiting_indicator()
+            self._height_cache.clear()
+            self._reset_collapse_guard()
+            added = engine_messages.ensure_content_blocks(blocks)
+            self._prepare_result_views(added)
+            data.extend(added)
+            self._pending_content = data
+            return
         self._solidify_text_blocks()
         self.set_content([*engine_messages.ensure_content_blocks(self._content_data), *blocks])
 
+    def _discard_retry_output(self, text_chars: int, reasoning_chars: int) -> None:
+        """只撤回本次模型调用的增量，保留之前的工具结果和共用同一块的旧文字。"""
+        blocks = self._content_data
+        if not (text_chars or reasoning_chars) or not isinstance(blocks, list):
+            return
+        self._solidify_text_blocks()
+        remaining = {"text": text_chars, "reasoning": reasoning_chars}
+        for i in reversed(range(len(blocks))):
+            block = blocks[i]
+            kind = block.get("type")
+            if not (count := remaining.get(kind)):
+                continue
+            field = "text" if kind == "text" else "content"
+            value = block.get(field) or ""
+            remaining[kind] = max(0, count - len(value))
+            if count < len(value):
+                block[field] = value[:-count]
+            else:
+                del blocks[i]
+            if not any(remaining.values()):
+                break
+        if text_chars:
+            self._stream_text_acc = self._stream_text_snapshot()[:-text_chars]
+            self._stream_text_cursor = min(self._stream_text_cursor, len(self._stream_text_acc))
+            self._stream_last_text_t = None
+        self._active_thinking_block = None
+        self._proto_state_reset()
+        self._set_fence_note(False)
+        self._height_cache.clear()
+        if self.viewer and self._lazy_rendered:
+            self.viewer._needs_full_render = True
+            self.viewer._reasoning_streaming_started = False
+            self.viewer._think_text_streaming_started = False
+            self._render_tool_progress(immediate=True)
+
     def finish_output_phase(self, phase: str):
         """工作线程确认工具轮或答复已结束。下一批文本从新块开始。"""
+        text_chars = self.__dict__.pop("_phase_text_chars", 0)
+        reasoning_chars = self.__dict__.pop("_phase_reasoning_chars", 0)
+        if phase == "retry":
+            self._discard_retry_output(text_chars, reasoning_chars)
+            return
         if not self._output_mode.uses_phases or not isinstance(self._content_data, list):
             return
         for block in reversed(self._content_data):
@@ -5511,6 +5756,7 @@ class MessageCard(SimpleCardWidget):
             # （下批以 carry 续扫，think 未闭合期间漏建会把劈开标记判成已闭合）。
             if getattr(self, "_proto_state", None) is None:
                 self._proto_state_reset()
+            assert self._proto_state is not None
             # [E6] 写入只 append 到块内 "_pend" 片段（O(1)），不逐 chunk 拼
             # block["text"]；读权威方经 _solidify_text_blocks 固化（幂等）。
             if (
@@ -5521,7 +5767,9 @@ class MessageCard(SimpleCardWidget):
                 and self._content_data[-1].get("_output_phase") == output_phase
             ):
                 self._content_data[-1].setdefault("_pend", []).append(str(text or ""))
-            elif isinstance(self._content_data, list) and all(isinstance(b, dict) for b in self._content_data):
+            elif isinstance(self._content_data, list) and (
+                self._content_data is self._pending_content or all(isinstance(b, dict) for b in self._content_data)
+            ):
                 # 直接构造 text 块（避免 make_text_block 未导入），保持原地 append 不重建
                 block = {"type": "text", "text": "", "_pend": [str(text or "")]}
                 if output_phase:
@@ -5535,7 +5783,8 @@ class MessageCard(SimpleCardWidget):
                 self._proto_scan_chunk(self._proto_state, str(text or ""))
                 # [E6] 非流式落定路径读 _content_data（经 set_content/content_to_markdown
                 # 白名单重建块、会丢 "_pend"），先把片段固化进正式字段防丢内容。
-                self._solidify_text_blocks()
+                if self._content_data:
+                    self._solidify_text_blocks(changed_block=self._content_data[-1])
                 self._pending_content = self._content_data
                 return
             # [PERF] 增量 markdown 構建：已完成的 tool_result 塊走緩存，只有文本塊即時轉換
@@ -5547,6 +5796,10 @@ class MessageCard(SimpleCardWidget):
             _think_unclosed, _tag_unclosed, _tool_unclosed, _fence_unclosed = self._proto_scan_chunk(
                 self._proto_state, chunk
             )
+            language = self._proto_state.pop("code_language", None)
+            if language and self._streaming and getattr(self.viewer, "_render_v2", False):
+                if (job := prewarm_lexer(language)) is not None:
+                    self.viewer._stream_lexer_job = job
             # 思考（含闭合片段）、工具和未闭合插件内容交给对应渲染器，避免闪入正文。
             # v1 的即时纯文本写入绕过 Markdown，遇到 SVG 后让完整块渲染接管。
             if getattr(self.viewer, "_render_v2", True) is False and (
@@ -5644,12 +5897,29 @@ class MessageCard(SimpleCardWidget):
             稳定位置（0..len）；无任何锚点（历史会话等非流式路径）→ None（调用方兜底 append）。
         """
         ref = self._tool_anchor_refs.get(tool_call_id)
+        pos = self._tool_insert_anchors.get(tool_call_id)
         if ref is not None and isinstance(self._content_data, list):
+            if pos and pos <= len(self._content_data) and self._content_data[pos - 1] is ref:
+                return pos
             # 用对象身份（is）定位，避免内容相同的不同块误匹配
             for _i, _b in enumerate(self._content_data):
                 if _b is ref:
                     return _i + 1
-        return self._tool_insert_anchors.get(tool_call_id)
+        return pos
+
+    def _prepare_stream_event(self, *, dismiss_waiting: bool = True) -> bool:
+        """已清理的卡片不再接收事件。若只销毁了视图，保留数据供下次挂载。"""
+        if self._content_data is None or sip.isdeleted(self):
+            return False
+        if dismiss_waiting:
+            self._dismiss_waiting_indicator()
+        if isinstance(self.viewer, QObject) and sip.isdeleted(self.viewer):
+            self.viewer = None
+            self._lazy_rendered = False
+            self._render_deferred = True
+            self._solidify_text_blocks()
+            self._pending_content = self._content_data
+        return self._content_data is not None
 
     def append_tool_result(
         self,
@@ -5658,10 +5928,11 @@ class MessageCard(SimpleCardWidget):
         result: Any = None,
         success: bool = True,
         tool_call_id: str = None,
-        diff: str = None,
-        echarts: str = None,
+        diff: str | None = None,
+        echarts: str | None = None,
     ):
-        self._dismiss_waiting_indicator()
+        if not self._prepare_stream_event():
+            return
         block = engine_messages.make_tool_result_block(
             tool_name=tool_name,
             arguments=arguments,
@@ -5687,7 +5958,9 @@ class MessageCard(SimpleCardWidget):
         prepare_result_view(block, getattr(self, "_parent", None))
         MessageCard._watch_result_views(self, block)
         uses_blocks = self._uses_tool_progress_blocks()
-        running = self._find_tool_progress(tool_call_id) if uses_blocks else None
+        # 原生视图被销毁后，数据中仍可能有等待替换的运行框。
+        pending = self.viewer is None and tool_call_id in self._tool_insert_anchors
+        running = self._find_tool_progress(tool_call_id) if uses_blocks or pending else None
         if running is not None:
             # 结果沿用运行框的位置。并行调用保存的块引用也继续指向这里。
             running.clear()
@@ -5713,26 +5986,26 @@ class MessageCard(SimpleCardWidget):
         # 错误挂载 data-streaming 属性导致样式混乱
         if tool_call_id:
             self._finished_streaming_ids.add(tool_call_id)
-            self._tool_snapshot_lines.pop(tool_call_id, None)
+            self._forget_tool_preview(tool_call_id)
+            if self._streaming:
+                self._last_stream_activity = time.monotonic()
         # 优化：懒渲染模式下直接跳过 markdown 渲染，避免不必要的计算
         if not self._lazy_rendered or not self.viewer:
             self._pending_content = self._content_data
             return
-        # 🐛 就近恢复 viewer 流式模式：finish_streaming 后 viewer._streaming=False，
-        # 但工具结果可能在新一轮流式开始后才到达。先恢复再更新 callback，
-        # 与 start_streaming_anim 中的恢复形成双重保险。
-        if self.viewer and not self.viewer._streaming:
+        # 只在流式期间恢复。文本已结束的卡片不应因迟到的结果重启流式渲染。
+        if self._streaming:
             self.viewer._streaming = True
-        # 同步已完成工具集合给 viewer，供 restore 逻辑判断运行框是否可复活
-        if self.viewer:
-            self.viewer._restore_finished_ids = self._finished_streaming_ids
-        # [PERF] 預計算並緩存此工具塊的 markdown，後續增量渲染直接拼接
-        # 避免 content_to_markdown 遍歷全部 _content_data 做 _sanitize_result + 排序
+        self.viewer._restore_finished_ids = self._finished_streaming_ids
+        # 块级渲染直接消费原始结果，展开时只需转换目标块。旧通道和原生 Qt
+        # 仍用 Markdown 拼接，保留预计算以免每次追加都重新处理长结果。
         if tool_call_id and self.viewer:
-            single_md = content_to_markdown([block])
             cache = getattr(self.viewer, "_tool_md_cache", None)
             if cache is not None:
-                cache[tool_call_id] = single_md
+                if getattr(self.viewer, "_render_v2", False) and callable(getattr(self.viewer, "_v2_blocks", None)):
+                    cache.pop(tool_call_id, None)
+                else:
+                    cache[tool_call_id] = content_to_markdown([block])
         # 协议段指纹登记（2026-10-25）：工具完成后，模型正文照抄的未闭合协议段
         # （同名同参）在流式渲染中被抑制，防「接收中」占位与真实完成块重复并存
         try:
@@ -5745,8 +6018,15 @@ class MessageCard(SimpleCardWidget):
                 fps.add(_tool_fingerprint(tool_name, arguments or {}))
         except Exception:
             pass
-        # v2：块已入列表，直接调度渲染即可（位置/内容由 patch 保证）；
-        # JS 注入通道（就地转换运行框）不再参与，从根上消除双体系混排。
+        # 流式文本先于工具完成。原生视图同步构建终态，需先退出等待再计算分组和缓存；
+        # 网页等待本轮渲染或 JS 注入提交，再收起工具区。
+        if self._streaming_finished and not self._streaming and not self._has_active_tools():
+            viewer = self.viewer
+            if callable(sync := getattr(viewer, "_sync_streaming_dock", None)):
+                if hasattr(viewer, "set_tool_progress_blocks"):
+                    sync(False)
+                else:
+                    QTimer.singleShot(0, lambda: self._close_finished_tool_dock(viewer))
         if uses_blocks:
             self._render_tool_progress(immediate=True)
             return
@@ -5955,19 +6235,7 @@ class MessageCard(SimpleCardWidget):
                         if (ts) {{ ts.style.display = ''; _updateToolSectionHeader(); }}
                     }}
                     // 区域独立 II：完成块替换是纯工具区更新 → bodyOnly 不碰正文容器
-                    window._suppressScrollEvent = true;
-                    if (!window._userScrolledWithin) {{
-                        _autoScrollStreamingBody(true);
-                    }} else {{
-                        var _bd = Math.abs(document.body.scrollHeight - document.body.scrollTop - document.body.clientHeight);
-                        if (_bd < {AUTO_SCROLL_THRESHOLD}) {{
-                            _autoScrollStreamingBody(true);
-                            window._userScrolledWithin = false;
-                        }}
-                    }}
-                    window._prevScrollTop = document.body.scrollTop;
-                    window._autoScrollTime = performance.now();
-                    window._suppressScrollEvent = false;
+                    {_stream_follow_js("_autoScrollStreamingBody(true)")}
                     if (typeof _scrollToolContentToBottom === 'function') _scrollToolContentToBottom();
                     reportHeight();
                     return _snap();
@@ -5992,19 +6260,7 @@ class MessageCard(SimpleCardWidget):
                 }}
                 // 🐛 修复：追加新块后同步滚动 document.body，替换旧的 tc.scrollTop
                 // 区域独立 II：追加完成块是纯工具区更新 → bodyOnly 不碰正文容器
-                window._suppressScrollEvent = true;
-                if (!window._userScrolledWithin) {{
-                    _autoScrollStreamingBody(true);
-                }} else {{
-                    var _bd2 = Math.abs(document.body.scrollHeight - document.body.scrollTop - document.body.clientHeight);
-                    if (_bd2 < {AUTO_SCROLL_THRESHOLD}) {{
-                        _autoScrollStreamingBody(true);
-                        window._userScrolledWithin = false;
-                    }}
-                }}
-                window._prevScrollTop = document.body.scrollTop;
-                window._autoScrollTime = performance.now();
-                window._suppressScrollEvent = false;
+                {_stream_follow_js("_autoScrollStreamingBody(true)")}
                 // 🐛 修复：工具区内部自动滚底
                 if (typeof _scrollToolContentToBottom === 'function') _scrollToolContentToBottom();
                 // 确保 tool-section 可见
@@ -6043,58 +6299,20 @@ class MessageCard(SimpleCardWidget):
             self.viewer.page().runJavaScript(js_code, _sink_diag)
         except Exception as e:
             logger.warning(f"增量工具块注入失败: {e}")
-        # 🆕 F2（S1 归位兜底）：最后一个工具完成时关闭坞态。
-        # 流式文本可能先于工具结果结束（finish_streaming(keep_dock=True) 保留了坞态），
-        # 此处是归位时机：所有已登记工具都完成 → 工具区解除流式限高并折叠。
-        # ⚠️ 必须 hasattr 守卫：stub viewer（测试桩）无 _sync_streaming_dock 方法。
-        # 🐛 F3（#R1 P1）：归位判据必须用 MessageCard 层 self._streaming——
-        # 本函数中段「就近恢复 viewer 流式模式」（L8737）在 viewer._streaming=False 时
-        # 无条件置 True，viewer 层状态已被污染，恒 True → 归位兜底永不触发
-        # （会话末轮 dock 永久限高）。self._streaming 由 start/stop_streaming_anim
-        # 管理（本轮流式结束后 stop_streaming_anim 已置 False；新一轮开始置 True 时
-        # 正确跳过归位），不受 8738 行恢复逻辑影响。
-        # 🐛 F3（次要提示 1）：lambda 捕获动态属性判空——0ms 内 viewer 被 cleanup
-        # 置 None 时避免 AttributeError traceback。
-        try:
-            if (
-                self.viewer is not None
-                and hasattr(self.viewer, "_sync_streaming_dock")
-                and not self._streaming
-                and not self._has_active_tools()
-            ):
-                # F2（S1 兜底归位）+ 简洁模式折叠：最后一个工具完成时归位。
-                # [T30] 与 finish_streaming 主路径一致：归位即折叠（两段式往返
-                # 峰已并入同一条 264px→0 曲线），不再单独派发折叠调用。
-                # lambda 捕获动态属性判空——0ms 内 viewer 被 cleanup 置 None 时
-                # 避免 AttributeError traceback。
-                def _dock_off_and_collapse() -> None:
-                    # [#8] 历史卡守卫：历史加载（history=True）不走
-                    # stop_streaming_anim，_streaming_finished 恒 False → 整体跳过
-                    # （含窗口重开与归位派发）。历史卡坞态从未开启（池化复用时
-                    # _RESET_CONTENT_FOR_REUSE_JS 已清 streaming-dock class 与
-                    # _streamingActive），归位调用本为 JS no-op（on===wasOn），
-                    # 跳过与调用等价且省一次 IPC，不改变 HEAD 既有行为；同时
-                    # 消除 #6 窗口重开对历史卡懒渲染高度收敛的动画化波及。
-                    # S1 卡与打断卡已走 stop_streaming_anim（True），兜底归位
-                    # 路径保持生效。
-                    if not self._streaming_finished:
-                        return
-                    if self.viewer is None:
-                        return
-                    # [方案D] S1 兜底归位重开 FINISH 窗口：归位+折叠的高度跳变
-                    # 也走结束态缓动（追踪 tick），消除"流式平滑、兜底归位却
-                    # snap"的两段感。符号用法与 finish_streaming 主路径同款，
-                    # 只影响本兜底路径，坞态调用结构不变。
-                    self._finish_height_anim_until = time.monotonic() + FINISH_HEIGHT_ANIM_WINDOW_S
-                    self._finish_height_anim_left = FINISH_HEIGHT_ANIM_MAX_USES
-                    # [T30 续] 与主路径一致：折叠过渡期间用流式口径快跟随，
-                    # 否则工具区收起 264px 时卡片底边慢追 → 底部空白。
-                    self._dock_collapse_until = time.monotonic() + DOCK_COLLAPSE_TRACK_WINDOW_S
-                    self.viewer._sync_streaming_dock(False, collapse_after=True)
 
-                QTimer.singleShot(0, _dock_off_and_collapse)
-        except Exception:
-            pass
+    def _close_finished_tool_dock(self, viewer):
+        # 投递后可能已回收视图、开始下一轮或销毁卡片。
+        if sip.isdeleted(self) or viewer is not self.viewer or self._streaming or self._has_active_tools():
+            return
+        if isinstance(viewer, QObject) and sip.isdeleted(viewer):
+            return
+        if not callable(sync := getattr(viewer, "_sync_streaming_dock", None)):
+            return
+        now = time.monotonic()
+        self._finish_height_anim_until = now + FINISH_HEIGHT_ANIM_WINDOW_S
+        self._finish_height_anim_left = FINISH_HEIGHT_ANIM_MAX_USES
+        self._dock_collapse_until = now + DOCK_COLLAPSE_TRACK_WINDOW_S
+        sync(False, collapse_after=True)
 
     def _copy_user_message(self, button=None):
         """用户卡片工具栏「复制」：直接复制全文，不走 actionRequested 信号链
@@ -6189,14 +6407,38 @@ class MessageCard(SimpleCardWidget):
 
     # ── 工具流式调用块 ──────────────────────────────────
 
+    def _record_tool_anchor(self, tool_call_id: str):
+        """工具启动时的正文末尾，保留前一个块的引用以跟踪并行工具造成的移位。"""
+        blocks = self._content_data
+        self._tool_insert_anchors[tool_call_id] = len(blocks) if isinstance(blocks, list) else 0
+        if isinstance(blocks, list) and blocks:
+            self._tool_anchor_refs[tool_call_id] = blocks[-1]
+
     def _find_tool_progress(self, tool_call_id: str) -> Optional[Dict[str, Any]]:
-        if isinstance(self._content_data, list):
-            for block in self._content_data:
+        blocks = self._content_data
+        if isinstance(blocks, list):
+            # 运行框通常仍在首次插入位置。并行调用可能使位置偏移，必须核对类型和调用 ID。
+            pos = self._tool_insert_anchors.get(tool_call_id)
+            # 前一块仍在原位置且后面还没有内容，首个预览无需全表查找。
+            if pos == len(blocks) and blocks and self._tool_anchor_refs.get(tool_call_id) is blocks[-1]:
+                return None
+            if pos is not None and pos < len(blocks):
+                block = blocks[pos]
                 if (
                     isinstance(block, dict)
                     and block.get("type") == "tool_streaming"
                     and block.get("tool_call_id") == tool_call_id
                 ):
+                    return block
+            for index, block in enumerate(blocks):
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "tool_streaming"
+                    and block.get("tool_call_id") == tool_call_id
+                ):
+                    # 并行任务移除后只重新定位一次，锚点引用仍由 _tool_anchor_pos 校验。
+                    if pos is not None:
+                        self._tool_insert_anchors[tool_call_id] = index
                     return block
         return None
 
@@ -6251,9 +6493,12 @@ class MessageCard(SimpleCardWidget):
                 "del_lines": del_lines,
             }
             if current is None:
+                # 完整参数有时先于进度事件到达。也为这种运行框记录位置，避免迟到的首个事件重复插入。
+                if tool_call_id not in self._tool_insert_anchors:
+                    self._record_tool_anchor(tool_call_id)
                 anchor = self._tool_anchor_pos(tool_call_id)
                 blocks.insert(anchor if anchor is not None else len(blocks), fields)
-            elif all(current.get(k) == v for k, v in fields.items()):
+            elif fields.items() <= current.items():
                 return
             else:
                 # 后续并行调用可能以本块为位置锚点，更新时保留对象身份。
@@ -6480,19 +6725,7 @@ class MessageCard(SimpleCardWidget):
                     }}
                     // 🐛 修复：追加新块后 body 自动滚底，替换旧的 tc.scrollTop
                     // 区域独立 II：新流式块追加是纯工具区更新 → bodyOnly
-                    window._suppressScrollEvent = true;
-                    if (!window._userScrolledWithin) {{
-                        _autoScrollStreamingBody(true);
-                    }} else {{
-                        var _bd2 = Math.abs(document.body.scrollHeight - document.body.scrollTop - document.body.clientHeight);
-                        if (_bd2 < {AUTO_SCROLL_THRESHOLD}) {{
-                            _autoScrollStreamingBody(true);
-                            window._userScrolledWithin = false;
-                        }}
-                    }}
-                    window._prevScrollTop = document.body.scrollTop;
-                    window._autoScrollTime = performance.now();
-                    window._suppressScrollEvent = false;
+                    {_stream_follow_js("_autoScrollStreamingBody(true)")}
                     // 工具区内部自动滚底（新块追加后）
                     if (typeof _scrollToolContentToBottom === 'function') _scrollToolContentToBottom();
                     // 确保 tool-section 可见
@@ -6558,7 +6791,7 @@ class MessageCard(SimpleCardWidget):
             return
         # [E6] 读权威方固化：content 传给 viewer 做 block-key 计算，必须与
         # _build_incremental_md（固化后）口径一致，否则折叠框 key 不匹配重建闪烁。
-        self._solidify_text_blocks()
+        self._solidify_text_blocks(changed_block=last_block)
         raw_content = last_block.get("content") or ""
         if not raw_content.strip():
             # 空 block（start_new_thinking_block 刚创建）跳过 — 等后续 reasoning chunks
@@ -6709,6 +6942,9 @@ class MessageCard(SimpleCardWidget):
             return None
         if info is None:
             return None
+        transient = (getattr(info, "metadata", None) or {}).get("while_streaming", False)
+        if transient and not self._streaming:
+            return None
         try:
             content = info.widget_class(bubble)
             if info.title:
@@ -6735,6 +6971,8 @@ class MessageCard(SimpleCardWidget):
             self._insert_inline_panel(bubble_lay, panel, (info.order, panel_id))
             self._inline_panel_host = bubble_lay
         self._inline_panels[panel_id] = panel
+        if transient:
+            self.__dict__.setdefault("_streaming_panel_ids", set()).add(panel_id)
         if bubble_lay is not None and callable(getattr(panel, "inline_tab", None)):
             self._group_reply_panels()
         return content
@@ -6772,6 +7010,8 @@ class MessageCard(SimpleCardWidget):
     def remove_inline_panel(self, panel_id: str) -> None:
         """摘除并销毁内嵌面板（迁卡/插件卸载路径）。"""
         panel = self._inline_panels.pop(panel_id, None)
+        if streaming_ids := getattr(self, "_streaming_panel_ids", None):
+            streaming_ids.discard(panel_id)
         self._inline_panel_height_cache.pop(panel_id, None)
         if panel is None:
             return
@@ -6864,6 +7104,33 @@ class MessageCard(SimpleCardWidget):
             return 0
         return len(items)
 
+    def reset_tool_progress(self) -> None:
+        """整卡回放时丢弃旧块的位置、结果标记和预览，防止沿用离开时的锚点。"""
+        self._tool_anchor_refs.clear()
+        self._tool_insert_anchors.clear()
+        self._tool_call_order.clear()
+        self._tool_args_first_seen_ids.clear()
+        self._tool_snapshot_lines.clear()
+        self._finished_streaming_ids.clear()
+        self.__dict__.pop("_tool_streaming_preview_cache", None)
+        self.__dict__.pop("_footer_running_tools", None)
+
+    def mark_tool_started(
+        self, tool_call_id: str, tool_name: str, arguments: dict, *, started_at: float | None = None
+    ) -> None:
+        """记录真正的开始事件，重复通知不重置计时，不保留命令和参数。"""
+        if not tool_call_id or tool_call_id in self._finished_streaming_ids:
+            return
+        title = (arguments or {}).get("description")
+        title = " ".join(title[:100].split()) if isinstance(title, str) else ""
+        title = title or tool_name or "工具"
+        running = self.__dict__.setdefault("_footer_running_tools", {})
+        if started_at is not None:
+            # 同一台机器上的后端和前端共享单调时钟。切回时按原始起点续计。
+            running[tool_call_id] = (started_at, title)
+        else:
+            running.setdefault(tool_call_id, (time.monotonic(), title))
+
     def update_tool_streaming(
         self,
         tool_call_id: str,
@@ -6884,18 +7151,10 @@ class MessageCard(SimpleCardWidget):
         # 已完成参数接收或已追加工具结果的不再更新，防止完成态被退回 streaming 状态
         if tool_call_id in self._finished_streaming_ids:
             return
-        # 🆕 Bug B：首次见 tool_call_id 记录插入锚点 = 工具调用发生时 _content_data 的长度。
-        # append_tool_result 用 insert(锚点) 把结果插回工具调用发生的位置（而非恒末尾），
-        # 保持"思考→工具→正文→工具→正文"交错顺序。同锚点多工具按启动序号保序。
-        # 🆕 Bug B 方案 F：同时记录**块引用**锚点。int 索引（len）在后续其他工具结果
-        # 插入 / 思考块追加后失效（列表偏移），引用在列表增删中保持稳定，
-        # index(ref)+1 恒等于"工具调用时刻的逻辑末尾"——这是数据层正确顺序的关键。
-        if tool_call_id not in self._tool_insert_anchors:
-            self._tool_insert_anchors[tool_call_id] = (
-                len(self._content_data) if isinstance(self._content_data, list) else 0
-            )
-            if isinstance(self._content_data, list) and self._content_data:
-                self._tool_anchor_refs[tool_call_id] = self._content_data[-1]
+        self._last_stream_activity = time.monotonic()
+        if tool_call_id not in self._tool_call_order:
+            if tool_call_id not in self._tool_insert_anchors:
+                self._record_tool_anchor(tool_call_id)
             self._tool_call_order[tool_call_id] = len(self._tool_call_order)
             # [v2] 工具调用开始 → 活动正文块已定型：立即把 live 纯文本尾态正式化。
             # 否则该块不再增长、正式化阈值永不满足，正文停在 markdown 源码形态
@@ -6937,7 +7196,7 @@ class MessageCard(SimpleCardWidget):
                 # 参数尚未到达或全是 _ 占位键
                 # 用 _args_len 获取缓冲区实际接收长度作为字符数进度
                 args_len = partial_args.get("_args_len", 0)
-                # 缓冲区提前提取的 _path（chat_worker regex 提取），用于预览带真实文件名
+                # 缓冲区提前提取的 _path（运行时 regex 提取），用于预览带真实文件名
                 _path = partial_args.get("_path", "")
                 preview_args = {"path": _path} if _path else {}
                 natural = _format_natural_preview(tool_name, preview_args)
@@ -7010,9 +7269,17 @@ class MessageCard(SimpleCardWidget):
                 return
         self._inject_tool_streaming_html(tool_call_id, tool_name, preview, char_count, completed=True)
 
+    def _forget_tool_preview(self, tool_call_id: str) -> None:
+        if running := self.__dict__.get("_footer_running_tools"):
+            running.pop(tool_call_id, None)
+        self._tool_snapshot_lines.pop(tool_call_id, None)
+        if previews := self.__dict__.get("_tool_streaming_preview_cache"):
+            previews.pop((tool_call_id, False), None)
+            previews.pop((tool_call_id, True), None)
+
     def remove_tool_streaming(self, tool_call_id: str):
         """移除工具流式块 — 工具执行完成后清理"""
-        self._tool_snapshot_lines.pop(tool_call_id, None)
+        self._forget_tool_preview(tool_call_id)
         # v2：运行框是块系统里的 tool_streaming 块，移出列表即由补丁删除 DOM
         if self._uses_tool_progress_blocks() and isinstance(self._content_data, list):
             before = len(self._content_data)
@@ -7066,57 +7333,49 @@ class MessageCard(SimpleCardWidget):
                 历史加载的多条 assistant 消息各有独立思考，必须逐条独立成块，
                 否则第二条会被合并进第一条（思考块堆积）。
         """
-        self._dismiss_waiting_indicator()
-        # 🆕 Bug B：只追加到当前活动思考块（start_new_thinking_block 创建的新块）。
-        # 兜底：无活动块时查找最后一个 reasoning block（兼容未走 start_new_thinking_block
-        # 的流路径），仍未找到才新建块。活动块是 dict 对象引用，即使中间被工具结果
-        # 锚点 insert 挤动列表位置，引用仍有效。
-        _target_block = self._active_thinking_block if isinstance(self._active_thinking_block, dict) else None
-        if force_new_block:
-            # 历史批量加载：每条 assistant 消息的思考独立成块，不复用活动块
-            _target_block = None
-        elif _target_block is None:
-            for i in reversed(range(len(self._content_data))):
-                if self._content_data[i].get("type") == "reasoning":
-                    _target_block = self._content_data[i]
-                    break
-
-        if _target_block is not None:
-            # [E6] 找到已有的（活动）思考块：写入只 append 到 "_pend" 片段（O(1)），
-            # 不逐 chunk 拼 content；读权威方经 _solidify_text_blocks 固化（幂等）。
-            _target_block.setdefault("_pend", []).append(text)
-        else:
-            # 未找到（或 force_new_block），新增 reasoning 块
-            _target_block = {"type": "reasoning", "content": "", "_pend": [text]}
-            self._content_data.append(_target_block)
-        # 登记为活动块：后续同段思考继续追加到此块（历史批量加载逐条独立成块）
-        self._active_thinking_block = _target_block
-
-        if defer_render:
-            # [E6] 历史批量加载：数据层先固化 pending（finish_streaming(history=True)
-            # 的全量渲染 / 持久化都读 content），渲染由末尾统一做
-            self._solidify_text_blocks()
+        if not self._prepare_stream_event():
             return
-
-        if not self._lazy_rendered or not self.viewer:
-            # [E6] 懒渲染未就绪：先固化 pending 再交 _pending_content（同 append_text）
-            self._solidify_text_blocks()
+        if self._streaming and not defer_render:
+            self._last_stream_activity = time.monotonic()
+            self._phase_reasoning_chars = self.__dict__.get("_phase_reasoning_chars", 0) + len(text)
+        # 工具结果可能插入列表中部，活动块用对象引用定位。历史回放的每条消息独立成块。
+        target = None if force_new_block else self._active_thinking_block
+        if target is None and not force_new_block:
+            for block in reversed(self._content_data):
+                if block.get("type") == "reasoning":
+                    target = block
+                    break
+        viewer = self.viewer if self._lazy_rendered else None
+        if target is None:
+            # 首段已经是完整字符串，无需分配片段列表再立即拼回。
+            target = {"type": "reasoning", "content": text}
+            self._content_data.append(target)
+        else:
+            target.setdefault("_pend", []).append(text)
+            if defer_render or viewer is None:
+                self._solidify_text_blocks(changed_block=target)
+        self._active_thinking_block = target
+        if viewer is None:
             self._pending_content = self._content_data
             return
+        if defer_render:
+            return
 
-        self.viewer._lazy_markdown_cb = self._build_incremental_md
-        if not self.viewer._reasoning_streaming_started:
-            self.viewer._reasoning_streaming_started = bool(text.strip())
-            self.viewer._thinking_finalized = False
-            self.viewer._schedule_render(immediate=True)
-        elif getattr(self.viewer, "_render_v2", False):
+        viewer._lazy_markdown_cb = self._build_incremental_md
+        if not viewer._reasoning_streaming_started:
+            viewer._reasoning_streaming_started = bool(text.strip())
+            viewer._thinking_finalized = False
+            viewer._schedule_render(immediate=True)
+        elif getattr(viewer, "_render_v2", False):
             # 独立思考块可以和正文一样增量追加，无需额外等待预览定时器。
-            self.viewer._schedule_render(immediate=False)
+            viewer._schedule_render(immediate=False)
         elif not self._streaming_live_timer.isActive():
             self._streaming_live_timer.start(250)
 
     def _flush_streaming_live(self):
         """从当前块刷新预览，首帧、延迟挂载和定时更新使用同一份文本。"""
+        if not self._prepare_stream_event(dismiss_waiting=False):
+            return
         if not self._lazy_rendered or not self.viewer or self.viewer._thinking_finalized:
             return
         self.viewer._lazy_markdown_cb = self._build_incremental_md
@@ -7132,7 +7391,7 @@ class MessageCard(SimpleCardWidget):
         # 旧 Web 渲染器只更新活动预览，避免重建整张卡。使用快照可兼容首帧延迟。
         if not self._active_thinking_block:
             return
-        self._solidify_text_blocks()
+        self._solidify_text_blocks(changed_block=self._active_thinking_block)
         display = _think_display_text(self._active_thinking_block["content"], streaming=True)
         text = json.dumps(display).decode("utf-8")
         try:
@@ -7150,33 +7409,6 @@ class MessageCard(SimpleCardWidget):
                         }}
                     }})();
                 """)
-        except RuntimeError:
-            pass
-
-    def _update_thinking_incremental(self, new_text: str):
-        """流式思考增量更新（仅触发布局高度重算）
-
-        思考中不再更新预览文字，仅显示转圈+思考中。
-        结束时通过全量渲染更新预览文字到 summary 右侧。
-
-        注意：本方法已被 append_reasoning 首 chunk 路径不再调用（保留为内部辅助函数，
-        供未来增量思考场景使用）。不在此设置 _content_just_loaded，也不主动报告
-        高度——避免外部 chat_scroll_area 因思考区内部高度变化被强制滚底，破坏正文阅读。
-        """
-        if not hasattr(self.viewer, "page"):
-            return
-
-        try:
-            # 仅触发布局高度重算，不再更新 .think-streaming-preview
-            self.viewer.page().runJavaScript("""
-            (function() {
-                if (typeof reportHeightDebounced === 'function') {
-                    reportHeightDebounced();
-                } else {
-                    reportHeight();
-                }
-            })();
-            """)
         except RuntimeError:
             pass
 
@@ -7242,6 +7474,14 @@ class MessageCard(SimpleCardWidget):
                 False，避免 N 卡同帧全量重渲；交互路径保持默认 True。
         """
         try:
+            if force_dock_off and self.__dict__.get("_footer_running_tools"):
+                self._show_tool_elapsed({})
+                if getattr(self, "_footer_stat_streaming", False):
+                    self._refresh_footer_stats(streaming=False)
+            # 进度面板只在当前流中可见，正常收尾、中断和错误都由同一入口摘除。
+            if not history:
+                for panel_id in self.__dict__.pop("_streaming_panel_ids", ()):
+                    self.remove_inline_panel(panel_id)
             if not history and self._context_activity_running():
                 self.update_context_activity({"kind": "interrupted"})
             self._dismiss_waiting_indicator()
@@ -7316,8 +7556,9 @@ class MessageCard(SimpleCardWidget):
         # [B4] 轮次落定清零流式采样缓冲（与 _refresh_footer_stats elapsed 分支/
         # start_elapsed_tracking 的清零点对齐）：原文缓冲是流式期间累计的全文副本，
         # 一轮 100-300KB 残留到下次 start_elapsed_tracking 才清。
-        self._stream_text_clear()
-        self._stream_text_cursor = 0  # [T4-5] 增量采样游标同步复位
+        self.__dict__.pop("_phase_text_chars", None)
+        self.__dict__.pop("_phase_reasoning_chars", None)
+        self._stream_text_clear(active=False)
         # [E6] 落定数据层清账：残留 "_pend" 固化进正式字段（防持久化/导出路径
         # 读到未拼全文），协议状态机一并复位。
         self._solidify_text_blocks()
@@ -7330,7 +7571,7 @@ class MessageCard(SimpleCardWidget):
         到达，S1 场景），工具区应保持流式坞态（限高内滚、不折叠）；全部完成后
         才归位折叠。
         """
-        return any(tid not in self._finished_streaming_ids for tid in self._tool_call_order)
+        return not self._tool_call_order.keys() <= self._finished_streaming_ids
 
     def _will_collapse_tool_section(self) -> bool:
         """本次结束是否会触发工具区折叠过渡（判据与 viewer 侧同源）。
@@ -7366,6 +7607,12 @@ class MessageCard(SimpleCardWidget):
         """断开 MessageCard 发射的所有信号，打破信号-槽引用环路"""
         signals = [
             self.heightChanged,
+            self.groupToggleRequested,
+            self.openFileRequested,
+            self.branchRequested,
+            self.welcomeLayoutChanged,
+            self.welcomeModeChanged,
+            self.saveChartPngRequested,
             self.deleteRequested,
             self.undoRequested,
             self.actionRequested,
@@ -7379,7 +7626,8 @@ class MessageCard(SimpleCardWidget):
         ]
         for sig in signals:
             try:
-                sig.disconnect()
+                if self.receivers(sig):
+                    sig.disconnect()
             except (TypeError, RuntimeError):
                 pass
 
@@ -7388,6 +7636,7 @@ class MessageCard(SimpleCardWidget):
         清理 MessageCard 持有的资源，防止内存泄漏。
         应该在删除卡片前调用，或者在 closeEvent 中自动调用。
         """
+        self.__dict__.pop("_preview_target", None)
         # N8：footer provider 健康状态随会话结束/卡片销毁清零
         if hasattr(self, "_view_entries"):
             self._view_entries.clear()
@@ -7400,8 +7649,22 @@ class MessageCard(SimpleCardWidget):
             for job in self._thumbnail_jobs:
                 job.cancel()
             self._thumbnail_jobs.clear()
-        if self._footer_bar is not None and self._assistant_action_btns.streaming:
-            self._set_footer_streaming(False, animate=False)
+            self._attachment_text = self._attachment_segments = None
+        if unsubscribe := self.__dict__.pop("_unsubscribe_welcome", None):
+            self.destroyed.disconnect(unsubscribe)
+            unsubscribe()
+            self._welcome_refresh_cb = self._welcome_ctx_provider = None
+        self._return_stream_loans()
+        self._retrying = self._waiting_active = False
+        self._elapsed_start_time = None
+        if self._waiting_indicator is not None and not sip.isdeleted(self._waiting_indicator):
+            self._waiting_indicator.hide()
+        self._cancel_settled_refresh()
+        self._set_footer_streaming(False, animate=False)
+        for label in self._footer_stat_labels.values():
+            if isinstance(label, _FooterStatLabel) and not sip.isdeleted(label):
+                label.dismiss()
+        self._footer_stats_info.clear()
         self._footer_provider_cost_ema.clear()
         self._footer_provider_slow_streak.clear()
         self._footer_provider_blocked.clear()
@@ -7414,6 +7677,7 @@ class MessageCard(SimpleCardWidget):
             "_stream_height_tick",
             "_stream_height_timer",
             "_shrink_timer",
+            "_no_anim_release_timer",
             "_streaming_live_timer",
             "_collapse_confirm_timer",
             "_thaw_measure_timer",
@@ -7427,15 +7691,10 @@ class MessageCard(SimpleCardWidget):
             "_page_freeze_timer",
             "_height_debounce_timer",
         )
-        timers_to_stop = [self.__dict__.get(name) for name in timer_names]
-        for timer in timers_to_stop:
-            if timer is None:
-                continue
-            try:
-                if isinstance(timer, (QTimer, QVariantAnimation)):
-                    timer.stop()
-            except RuntimeError:
-                pass
+        for name in timer_names:
+            timer = self.__dict__.get(name)
+            if isinstance(timer, (QTimer, QVariantAnimation)) and not sip.isdeleted(timer):
+                timer.stop()
 
         # 断开所有信号连接（打破引用环路）
         self._disconnect_all_signals()
@@ -7450,13 +7709,10 @@ class MessageCard(SimpleCardWidget):
 
         # 调用 viewer 的清理方法（先清理后释放引用）
         # 🛡️ viewer 为 sip-deleted wrapper 时 hasattr 会抛 RuntimeError（既有隐患），
-        # 这里整体兜底；alive viewer 的清理见内层 try。
+        # 这里同时保护方法查找与调用。
         try:
             if hasattr(self.viewer, "cleanup"):
-                try:
-                    self.viewer.cleanup()
-                except RuntimeError:
-                    pass
+                self.viewer.cleanup()
         except RuntimeError:
             pass
         # [B4-强回收] 防悬挂：MessageCard 清理时同步清零 renderer PID
@@ -7464,26 +7720,18 @@ class MessageCard(SimpleCardWidget):
 
         # 清理大数据缓存
         self._streaming = False
-        self._content_data = None
+        self._content_data = self._source_message = self._user_quote = None
+        self._pending_welcome_md = self._proto_state = None
         self._interactive_options = []
         self._markdown_text = None  # 大 markdown 文本
         self._last_rendered_html = None  # 大 HTML 字符串
         self._last_rendered_markdown = None  # 可能很大的 markdown
-        # 🐛 流式原文副本：update_content 逐批 append 进 _stream_text_parts
-        # （长会话单调增长）。轮次落定有两处清零（set_meta_info
-        # 的 elapsed 分支 / finish_streaming），但卡片在落定前被回收（B4 卸载、
-        # 切会话、关标签页）时走不到那两处，必须在这里兜住。读取点
-        # _footer_stat_context 用 getattr(..., "") or "" 兜底，置 None 安全。
-        self._stream_text_parts = None
-        self._stream_text_acc = None
+        # 流式卡在落定前回收时也要释放累计原文。
+        self._stream_text_clear(active=False)
         self._rendered_code_blocks = []  # 代码块缓存
         self._pending_content = None  # 待渲染内容
-        self._finished_streaming_ids.clear()  # 流式 ID 集合
-        self._tool_snapshot_lines.clear()
-        self._tool_args_first_seen_ids.clear()
-        # 🐛 F3（次要提示 2）：工具登记集合随卡片销毁清空——否则边缘场景
-        # （cleanup 后 _has_active_tools() 被误调）会因残留登记误判"仍有活跃工具"。
-        self._tool_call_order.clear()
+        self.reset_tool_progress()
+        self._active_thinking_block = None
 
         # [PERF] preview 期间累积的 viewer 高度目标清理
         self._pending_viewer_height = None

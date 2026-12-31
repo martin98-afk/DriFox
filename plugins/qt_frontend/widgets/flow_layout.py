@@ -14,13 +14,8 @@
 
     因此容器永远可以被压缩到「一行放一个子项」的宽度，绝不撑爆父布局。
 
-本类由 plugins/qt_frontend/widgets/cards/settings/hook_setting_card.py 的 _FlowLayout 提炼而来，
-并修正了原实现的两处缺陷：
-
-1. ``sizeHint()`` 原样返回 ``minimumSize()``，父布局永远拿不到真实的多行高度。
-   现记录上一次布局宽度，返回与之对应的 ``heightForWidth``。
-2. 换行判定直接用 ``item.sizeHint()``，而子项在布局尚未激活时该值为 (0, 0)，
-   会导致所有子项挤进第一行。现统一走 :meth:`_item_hint` 用 ``minimumSize`` 兜底。
+布局时记录可用宽度，供 sizeHint() 计算多行高度。子项尚未激活时，
+_item_hint() 用 minimumSize() 兜底，避免宽度为零时全部挤在第一行。
 
 用法::
 
@@ -30,16 +25,17 @@
 """
 
 from PyQt5.QtCore import QPoint, QRect, QSize, Qt
-from PyQt5.QtWidgets import QLayout, QLayoutItem, QSizePolicy
+from PyQt5.QtWidgets import QLayout, QLayoutItem
 
 
 class FlowLayout(QLayout):
     """流式布局：子控件按可用宽度自动换行排列，支持左/中/右对齐"""
 
-    def __init__(self, parent=None, spacing: int = 6, alignment=Qt.AlignLeft, margins=0):
+    def __init__(self, parent=None, spacing: int = 6, alignment=Qt.AlignLeft, margins=0, *, balance_rows=False):
         super().__init__(parent)
         self._spacing = int(spacing)
         self._alignment = alignment
+        self._balance_rows = balance_rows
         self._items: list[QLayoutItem] = []
         # 上一次实际布局的宽度，用于 sizeHint 返回真实的多行高度
         self._last_width = 0
@@ -143,6 +139,19 @@ class FlowLayout(QLayout):
                 cur_width = projected
         if cur_row:
             rows.append(cur_row)
+        if self._balance_rows and len(rows) > 1:
+            # 从末行向前调整相邻两行。只有能缩短较宽一行时才移动分界，保持原顺序和总行数。
+            for index in range(len(rows) - 1, 0, -1):
+                upper, lower = rows[index - 1], rows[index]
+                gap = sum(h.width() + self._spacing for _, h in upper) - sum(
+                    h.width() + self._spacing for _, h in lower
+                )
+                while len(upper) > 1:
+                    step = upper[-1][1].width() + self._spacing
+                    if step >= gap:
+                        break
+                    lower.insert(0, upper.pop())
+                    gap -= 2 * step
         return rows
 
     def _do_layout(self, rect: QRect, test_only: bool) -> int:
@@ -176,5 +185,3 @@ class FlowLayout(QLayout):
             y -= self._spacing
         content_h = max(0, y - top)
         return content_h + m.top() + m.bottom()
-
-

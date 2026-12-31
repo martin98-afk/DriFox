@@ -19,11 +19,13 @@ def register_ui(registry):
     from .cards import ShortcutManagerPage
 
     # 只在系统配置里注册独立主 tab，不再进左侧边栏
-    registry.register_settings_tab(
-        plugin_name="shortcut-manager",
-        tab_id="shortcut-manager",
+    registry["ui.slots"](
+        "register",
+        slot="settings-tab",
+        entry_id="shortcut-manager",
         title="快捷键管理",
         widget_class=ShortcutManagerPage,
+        metadata={"search_items": ShortcutManagerPage.search_items},
     )
 
     logger.info("[shortcut-manager] UI components registered")

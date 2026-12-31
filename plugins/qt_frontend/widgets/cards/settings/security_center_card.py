@@ -7,10 +7,11 @@
 
 import sys
 import threading
+import weakref
 
 from loguru import logger
 
-from ....dependencies import sandbox_config, sandbox
+from ....dependencies import dispatch, sandbox, sandbox_config
 from ....utils.design_tokens import Colors, font_size_css
 from ....utils.appearance import get_font_family_css
 from .model_picker import ModelPickerRow, build_model_tree
@@ -19,7 +20,7 @@ from ....qt.controls import ComboBox, Pivot, RadioButton, SpinBox
 from ....qt.cards import ExpandGroupSettingCard, PushSettingCard, SwitchSettingCard
 from ....utils.app_icon import AppIcon as FIF
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QButtonGroup,
     QGridLayout,
@@ -39,6 +40,8 @@ class _ListEditorCard(QWidget):
     条目行在 reload() 重建时同样继承，无需逐行设样式。
     """
 
+    entriesChanged = pyqtSignal()
+
     def __init__(
         self,
         title: str,
@@ -50,9 +53,6 @@ class _ListEditorCard(QWidget):
     ):
         super().__init__(parent)
         self._key = config_key
-        # 内容变化回调：折叠卡模式下由 SecurityCenterCard 绑定到
-        # ExpandGroupSettingCard._adjustViewSize，条目增删后重算展开高度
-        self.on_change = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         if show_title:
@@ -217,7 +217,8 @@ class _ListEditorCard(QWidget):
             del_btn = QPushButton("删除")
             del_btn.setObjectName("sciDelete")
             del_btn.setCursor(Qt.PointingHandCursor)
-            del_btn.clicked.connect(lambda _=False, idx=i: self._remove_at(idx))
+            del_btn.setProperty("rowIndex", i)
+            del_btn.clicked.connect(self._remove_clicked)
             row.addWidget(del_btn)
             wrapper = QWidget()
             wrapper.setObjectName("sciRow")
@@ -226,17 +227,22 @@ class _ListEditorCard(QWidget):
             wrapper.setFixedHeight(32)
             wrapper.setLayout(row)
             self._rows_layout.addWidget(wrapper)
-        if callable(self.on_change):
-            self.on_change()
+        self.entriesChanged.emit()
+
+    def _remove_clicked(self):
+        button = self.sender()
+        if isinstance(button, QPushButton):
+            self._remove_at(button.property("rowIndex"))
+
+    def _activate_layout(self):
+        layout = self.layout()
+        if layout is not None:
+            layout.invalidate()
+            layout.activate()
 
 
 class SecurityCenterCard(QWidget):
     """安全中心页主体"""
-
-    # 后台统计完成 → 主线程回填（参数：文件数, 总字节）。rglob 大目录不能在
-    # 主线程做：2026-10-25 垃圾桶里躺着整个 C 盘副本时，同步统计把启动后的
-    # 设置面板构建冻死（py-spy 实锤 MainThread 卡在 pathlib.stat）。
-    _snapshot_stats_ready = pyqtSignal(int, int)
 
     def refresh_style(self):
         """主题变更时刷新全部名单编辑区配色
@@ -263,7 +269,6 @@ class SecurityCenterCard(QWidget):
         self.setObjectName("securityCenter")
         self._cfg = sandbox_config()
         self._snapshot_cache = None  # (count, size_bytes) 最近一次后台统计结果
-        self._snapshot_stats_ready.connect(self._on_snapshot_stats_ready)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 0, 6, 8)
         layout.setSpacing(14)
@@ -356,7 +361,7 @@ class SecurityCenterCard(QWidget):
             # 避免同屏两处显示同一配置但一处是构造期快照（改值后不一致）
             "每次改文件前自动留一份原文件",
         )
-        self.backup_dir_card.clicked.connect(lambda: self._open_backup_dir())
+        self.backup_dir_card.clicked.connect(self._open_backup_dir)
 
         # ── EU-G12：网络外传检测开关（外层）──
         self.net_switch = SwitchSettingCard(
@@ -458,19 +463,13 @@ class SecurityCenterCard(QWidget):
         ⚠ 先强制 editor 自身布局激活再逐 widget 求和（原版 _adjustViewSize 策略）：
         viewLayout.sizeHint() 有陈旧缓存（子项变化不传播，实测恒旧值），不可用。
         """
-        from PyQt5.QtCore import QTimer
-
-        def _sync():
-            def _do():
-                for editor in editors:
-                    editor.layout().invalidate()
-                    editor.layout().activate()
-                card._adjustViewSize()
-
-            QTimer.singleShot(0, _do)
-
+        # 定时器随分组销毁。同一轮多次增删只重算一次，Qt 会自动断开已删除控件的槽。
+        timer = QTimer(card)
+        timer.setSingleShot(True)
         for editor in editors:
-            editor.on_change = _sync
+            editor.entriesChanged.connect(timer.start)
+            timer.timeout.connect(editor._activate_layout)
+        timer.timeout.connect(card._adjustViewSize)
 
     def _build_rules_group(self) -> "ExpandGroupSettingCard":
         """（已废弃，保留别名兼容旧测试）文件与命令规则 → 已拆为 _build_files_group/_build_command_group"""
@@ -591,7 +590,8 @@ class SecurityCenterCard(QWidget):
             button.setAccessibleDescription(description)
             self._mode_group.addButton(button)
             self.mode_buttons[key] = button
-            button.clicked.connect(lambda _, mode=key: self._set_execution_mode(mode))
+            button.setProperty("executionMode", key)
+            button.clicked.connect(self._on_execution_mode_clicked)
             rows.addWidget(button)
             detail = QLabel(description)
             detail.setIndent(30)
@@ -672,7 +672,7 @@ class SecurityCenterCard(QWidget):
 
         # 联动 + 写回
         self.approval_mode_combo.currentIndexChanged.connect(self._on_approval_changed)
-        self.approval_model_combo.valueChanged.connect(lambda _v: self._on_approval_changed())
+        self.approval_model_combo.valueChanged.connect(self._on_approval_changed)
         self.approval_timeout_spin.valueChanged.connect(self._on_approval_changed)
         self.approval_timeout_action_combo.currentIndexChanged.connect(self._on_approval_changed)
         self._approval_card = card
@@ -725,16 +725,15 @@ class SecurityCenterCard(QWidget):
             combo.setCurrentIndex(idx)
 
     def _on_approval_changed(self, *_):
-        self._cfg.set(
-            "approval",
-            {
-                "mode": self.approval_mode_combo.currentData() or "manual",
-                "timeout_sec": int(self.approval_timeout_spin.value()),
-                "timeout_action": self.approval_timeout_action_combo.currentData() or "deny",
-                "ai_model": self.approval_model_combo.currentData() or "",
-            },
+        from ....dependencies import security_settings
+
+        security_settings.set_approval(
+            self._cfg,
+            mode=self.approval_mode_combo.currentData() or "manual",
+            timeout_sec=int(self.approval_timeout_spin.value()),
+            timeout_action=self.approval_timeout_action_combo.currentData() or "deny",
+            ai_model=self.approval_model_combo.currentData() or "",
         )
-        self._cfg.save()
         self._sync_approval_ui()
 
     def _sync_approval_ui(self):
@@ -889,7 +888,8 @@ class SecurityCenterCard(QWidget):
             spin.setMinimumWidth(138)
             spin.setAccessibleName(text)
             spin.setValue(self._int_cfg(f"job_limits.{key}"))
-            spin.valueChanged.connect(lambda val, k=key: self._on_job_limit_changed(k, val))
+            spin.setProperty("jobLimitKey", key)
+            spin.valueChanged.connect(self._on_job_limit_changed)
             grid.addWidget(spin, row, 1)
             self.job_spins[key] = spin
         lay.addLayout(grid)
@@ -975,32 +975,30 @@ class SecurityCenterCard(QWidget):
 
     @staticmethod
     def _deleted_dir_stats() -> tuple:
-        """返回 (文件数, 总字节)；目录不存在返回 (0, 0)"""
-        from ....dependencies import base_paths
+        from ....dependencies import security_settings
 
-        d = base_paths.get_app_data_dir() / "backups" / "deletes"
-        if not d.exists():
-            return (0, 0)
-        files = [f for f in d.rglob("*") if f.is_file()]
-        total = 0
-        for f in files:
-            try:
-                total += f.stat().st_size
-            except OSError:
-                continue
-        return (len(files), total)
+        return security_settings.snapshot_stats()
 
     def _refresh_snapshot_stats(self) -> None:
-        """异步统计删除备份体积；先占位，完成后信号回填（禁止主线程 rglob）"""
+        """目录统计可能长时间阻塞，后台只持有弱引用，窗口的访问与释放都留在主线程。"""
         self.snapshot_label.setText("正在统计删除备份…")
-        threading.Thread(target=self._snapshot_stats_worker, daemon=True).start()
+        owner = weakref.ref(self)
 
-    def _snapshot_stats_worker(self) -> None:
-        try:
-            count, size = self._deleted_dir_stats()
-        except Exception:  # noqa: BLE001 - 统计失败静默放弃，下次刷新重试
-            return
-        self._snapshot_stats_ready.emit(count, size)
+        def scan():
+            try:
+                count, size = SecurityCenterCard._deleted_dir_stats()
+            except Exception:  # noqa: BLE001 - 统计失败静默放弃，下次刷新重试
+                return
+
+            def deliver():
+                card = owner()
+                if card is not None and dispatch.alive(card):
+                    card._on_snapshot_stats_ready(count, size)
+
+            # 保留 Python 整数宽度，避免总字节数超过 Qt int 后溢出。
+            dispatch.post(deliver)
+
+        threading.Thread(target=scan, daemon=True).start()
 
     def _on_snapshot_stats_ready(self, count: int, size: int) -> None:
         # 卡片可能已随设置弹窗销毁（PyQt5 已删 wrapper 属性访问抛 RuntimeError）
@@ -1031,17 +1029,21 @@ class SecurityCenterCard(QWidget):
                 content=f"将永久删除 {count} 项删除备份，清空后无法找回。确认继续？",
                 parent=self.window(),
             )
-            if not dialog.exec_():
-                return
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            # 遮罩的确认和取消均以 close() 结束，只有显式确认才能执行清理。
+            dialog.confirmed.connect(self._clear_confirmed_snapshots)
+            dialog.exec_()
         except Exception as e:  # noqa: BLE001 - 对话框不可用时保守放弃
             logger.warning(f"[SecurityCenter] 快照清空确认框不可用，已放弃: {e}")
-            return
-        try:
-            import shutil
 
-            d = self._snapshot_dir()
-            if d.exists():
-                shutil.rmtree(d, ignore_errors=True)
+    def _clear_confirmed_snapshots(self):
+        if not self._snapshot_cache or self._snapshot_cache[0] <= 0:
+            return
+        count = self._snapshot_cache[0]
+        try:
+            from ....dependencies import security_settings
+
+            security_settings.clear_snapshots()
             logger.info(f"[SecurityCenter] 已清空删除类备份（{count} 项）")
             # 立即同步置空态（不等后台重统计回填），再触发后台刷新文案
             self._snapshot_cache = (0, 0)
@@ -1052,9 +1054,9 @@ class SecurityCenterCard(QWidget):
 
     @staticmethod
     def _snapshot_dir():
-        from ....dependencies import base_paths
+        from ....dependencies import security_settings
 
-        return base_paths.get_app_data_dir() / "backups" / "deletes"
+        return security_settings.snapshot_dir()
 
     @staticmethod
     def _open_path_in_explorer(path) -> None:
@@ -1079,7 +1081,11 @@ class SecurityCenterCard(QWidget):
 
     # ── EU-G9 job_limits 回写 ──
 
-    def _on_job_limit_changed(self, key: str, value: int):
+    def _on_job_limit_changed(self, value: int):
+        spin = self.sender()
+        if not isinstance(spin, SpinBox):
+            return
+        key = spin.property("jobLimitKey")
         limits = dict(self._cfg.get("job_limits") or {})
         limits[key] = int(value)
         self._cfg.set("job_limits", limits)
@@ -1144,11 +1150,15 @@ class SecurityCenterCard(QWidget):
         self.backend_status.setText(status)
         self.backend_status.setVisible(bool(status))
 
+    def _on_execution_mode_clicked(self):
+        button = self.sender()
+        if isinstance(button, RadioButton):
+            self._set_execution_mode(button.property("executionMode"))
+
     def _set_execution_mode(self, mode):
-        if mode != "off":
-            self._cfg.set("os_sandbox.level", mode)
-        self._cfg.set("os_sandbox.enabled", mode != "off")
-        self._cfg.save()
+        from ....dependencies import security_settings
+
+        security_settings.set_execution_mode(self._cfg, mode)
         self._refresh_os_status()
         self._refresh_status()
 

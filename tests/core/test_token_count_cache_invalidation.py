@@ -2,7 +2,7 @@
 """count_messages_tokens is 缓存内容签名回归测试
 
 背景（2026-11-17 诊断证实）：缓存以「列表对象身份 + model + tools_sig」判定命中，
-同列表对象 in-place 累积（chat_worker.current_messages 跨工具迭代 extend、
+同列表对象 in-place 累积（model_exchange.current_messages 跨工具迭代 extend、
 ChatSession.messages append）时身份不变、内容已变 → 恒命中首轮旧值，圆环/
 token_usage 全程卡首轮值。修复：命中后比对内容签名（len + 末条消息 id，
 同 usage.py:_snapshot_sig 法），失配视为 MISS 重算。
@@ -23,7 +23,7 @@ def _mk_msgs(n: int) -> list:
     return [{"role": "user", "content": f"消息{i}内容" * 5} for i in range(n)]
 
 
-# ========== chat_worker 主链路场景：同对象跨工具迭代累积 ==========
+# ========== model_exchange 主链路场景：同对象跨工具迭代累积 ==========
 
 def test_same_list_append_recounts():
     """同列表对象 append 后再次 count 必须返回新值（脏命中修复主场景）"""
@@ -31,14 +31,14 @@ def test_same_list_append_recounts():
     t1 = count_messages_tokens(msgs)
     assert t1 > 0
 
-    # 模拟 chat_worker:1336 append（用户/助手消息追加）
+    # 模拟 model_exchange:1336 append（用户/助手消息追加）
     msgs.append({"role": "assistant", "content": "新回复内容" * 20})
     t2 = count_messages_tokens(msgs)
     assert t2 > t1, f"append 后 token 必须增长: t1={t1}, t2={t2}"
 
 
 def test_same_list_extend_tool_iteration():
-    """同列表对象 extend（工具结果序列）后必须重算（chat_worker:2493 场景）"""
+    """同列表对象 extend（工具结果序列）后必须重算（model_exchange:2493 场景）"""
     msgs = _mk_msgs(1)
     t1 = count_messages_tokens(msgs)
 

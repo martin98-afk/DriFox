@@ -11,8 +11,9 @@ from types import SimpleNamespace
 import pytest
 from loguru import logger
 
-from plugins.tool_runtime.execution.tool_executor import ToolExecutor
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.execution.python_provider import bind_python
+from plugins.tool_backend.execution.resources import ToolResources
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 
@@ -51,9 +52,9 @@ def _subagent_service(monkeypatch):
     )
 
 
-def _make_executor(tmp_path) -> ToolExecutor:
-    """跳过 __init__ 的最小 ToolExecutor（_execute_registered_tool 依赖面）。"""
-    executor = ToolExecutor.__new__(ToolExecutor)
+def _make_executor(tmp_path) -> ToolResources:
+    """跳过 __init__ 的最小 ToolResources（bind_python 依赖面）。"""
+    executor = ToolResources.__new__(ToolResources)
     executor._builtin_tools = _FakeBT()
     executor._workdir = str(tmp_path)
     executor._call_id = "call-1"
@@ -63,7 +64,7 @@ def _make_executor(tmp_path) -> ToolExecutor:
     return executor
 
 
-def _run_tool(executor: ToolExecutor, source: str, captured: list):
+def _run_tool(executor: ToolResources, source: str, captured: list):
     """注册一个捕获 tool_ctx 的最小工具并执行，返回 (ctx, ToolResult)。"""
 
     def impl(tool_ctx=None, **kwargs):
@@ -75,7 +76,7 @@ def _run_tool(executor: ToolExecutor, source: str, captured: list):
         source=source,
         schema={"function": {"name": "cap_tool", "parameters": {"type": "object", "properties": {}}}},
     )
-    run = executor._execute_registered_tool(reg, {}, "sess-1")
+    run = bind_python(executor, reg, {}, "sess-1")
     result = run()
     assert len(captured) == 1
     return captured[0], result

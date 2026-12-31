@@ -22,8 +22,10 @@ import re
 import threading
 from collections import OrderedDict
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional
+from weakref import WeakValueDictionary
 
 # 项目记忆目录名（工作目录内）
 PROJECT_DIR_NAME = ".drifox"
@@ -164,12 +166,12 @@ DAILY_ENTRY_MAX_CHARS = 400
 SHRINK_CHECK_MIN_CHARS = 200
 SHRINK_RATIO = 0.4
 
-_locks: Dict[str, threading.Lock] = {}
+_locks = WeakValueDictionary()  # 没有读写者或等待者后，释放该日期的路径和锁。
 _locks_guard = threading.Lock()
 
 
 def _lock_for(path: Path) -> threading.Lock:
-    key = os.path.normcase(str(path))
+    key = os.path.normcase(os.path.abspath(path))
     with _locks_guard:
         lock = _locks.get(key)
         if lock is None:
@@ -561,6 +563,7 @@ def validate_global_sections(text: str, sections: List[Dict[str, str]]) -> Dict:
         unknown.append(
             {
                 "title": blk["name"],
+                "line_no": blk["start"],
                 "count": len(bullets),
                 "preview": [b[:80] for b in bullets[:5]],
             }
@@ -665,8 +668,17 @@ _reviewed = OrderedDict()
 _review_lock = threading.Lock()
 
 
+def _log_stamp(path):
+    # 原地编辑后还原 mtime 的同步工具也会改变 ctime。归档门禁和检索共用版本。
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _daily_version(path):
-    return memory_fingerprint(path), memory_fingerprint(distilled_daily_path(path))
+    return _log_stamp(path), _log_stamp(distilled_daily_path(path))
 
 
 def _track_read(path, session, page, version):
@@ -722,16 +734,12 @@ def read_daily_paged(
     raw, distilled = daily_contents(path)
     if not raw.strip():
         return {"ok": False, "error": "not_found"}
-    entries = [e["raw"] for e in parse_daily_entries(raw)]
-    total = len(entries)
-    pages = max(1, (total + per_page - 1) // per_page)
-    page = min(max(int(page or 1), 1), pages)
-    start = (page - 1) * per_page
+    entries, total, page, pages = _page_blocks(_daily_blocks(raw), page, per_page)
     if review_session is not None and not distilled and version == _daily_version(path):
         _track_read(path, review_session, page, (*version, per_page, pages))
     return {
         "ok": True,
-        "content": "\n\n".join(entries[start : start + per_page]),
+        "content": "\n\n".join(entries),
         "page": page,
         "pages": pages,
         "total": total,
@@ -742,33 +750,53 @@ def read_daily_paged(
 _ENTRY_HEAD_RE = re.compile(r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \| (?P<lvl>DEBUG|INFO|WARNING|ERROR) \| ")
 
 
-def parse_daily_entries(raw: str) -> List[Dict]:
-    """日志原文 → 条目列表，解析 loguru 风格前缀（append_daily 写入格式）。
+_DAILY_BREAK = re.compile(r"\n\s*\n")
 
-    每条 {"ts","level","summary","body","raw"}；无程序前缀的旧条目/手工条目
-    ts/level/summary 为空串，body=原文。summary 与 body 以第一个 " | " 分界，
-    body 内部（含换行与 " | "）保持原样。
-    """
-    out: List[Dict] = []
-    for e in (x.strip() for x in re.split(r"\n\s*\n", raw)):
-        if not e:
-            continue
-        m = _ENTRY_HEAD_RE.match(e)
-        if not m:
-            out.append({"ts": "", "level": "", "summary": "", "body": e, "raw": e})
-            continue
-        rest = e[m.end() :]
-        parts = rest.split(" | ", 1)
-        out.append(
-            {
-                "ts": m.group("ts"),
-                "level": m.group("lvl"),
-                "summary": parts[0].strip(),
-                "body": parts[1].strip() if len(parts) > 1 else "",
-                "raw": e,
-            }
-        )
-    return out
+
+def _daily_blocks(raw):
+    """逐条读取，避免为分页和计数同时保留整天的条目副本。"""
+    start = 0
+    for gap in _DAILY_BREAK.finditer(raw):
+        if block := raw[start : gap.start()].strip():
+            yield block
+        start = gap.end()
+    if block := raw[start:].strip():
+        yield block
+
+
+def _page_blocks(blocks, page, per_page):
+    """只保留一页。请求页超界时，保留最后一页，仍返回准确总数。"""
+    page = max(int(page or 1), 1)
+    stop = page * per_page
+    items = []
+    total = 0
+    for block in blocks:
+        if total < stop:
+            if total % per_page == 0:
+                items.clear()
+            items.append(block)
+        total += 1
+    pages = max(1, (total + per_page - 1) // per_page)
+    return items, total, min(page, pages), pages
+
+
+def _parse_entry(block):
+    head = _ENTRY_HEAD_RE.match(block)
+    if not head:
+        return {"ts": "", "level": "", "summary": "", "body": block, "raw": block}
+    summary, _, body = block[head.end() :].partition(" | ")
+    return {
+        "ts": head["ts"],
+        "level": head["lvl"],
+        "summary": summary.strip(),
+        "body": body.strip(),
+        "raw": block,
+    }
+
+
+def parse_daily_entries(raw: str) -> List[Dict]:
+    """按 loguru 前缀和第一个分隔符拆出摘要，旧的无前缀条目保留完整正文。"""
+    return [_parse_entry(block) for block in _daily_blocks(raw)]
 
 
 def format_daily_entry(ent: Dict, summary_only: bool = False) -> str:
@@ -816,45 +844,83 @@ def query_daily(
     q = search.strip().lower()
     lv = {str(x).upper() for x in (levels or [])}
     total = 0
-    matched: List[str] = []
-    days: set = set()
-    for _date in daily_dates(workdir, aid):
-        if (from_date and _date < from_date) or (to_date and _date > to_date):
-            continue
-        raw = read_daily(workdir, aid, _date)
-        if not raw.strip():
-            continue
-        for ent in parse_daily_entries(raw):
-            total += 1
-            if lv and ent["level"] not in lv:
+    days = []
+
+    def matches():
+        nonlocal total
+        for day in daily_dates(workdir, aid):
+            if (from_date and day < from_date) or (to_date and day > to_date):
                 continue
-            if search:
-                hay = ent["raw"]
-                if not (pat.search(hay) if pat is not None else q in hay.lower()):
+            for block in _daily_blocks(read_daily(workdir, aid, day)):
+                total += 1
+                if lv and (not (head := _ENTRY_HEAD_RE.match(block)) or head["lvl"] not in lv):
                     continue
-            days.add(_date)
-            matched.append(format_daily_entry(ent, summary_only))
-    sep = "\n" if summary_only else "\n\n"
-    pages = max(1, (len(matched) + per_page - 1) // per_page)
-    page = min(max(int(page or 1), 1), pages)
-    start = (page - 1) * per_page
+                if search and not (pat.search(block) if pat is not None else q in block.lower()):
+                    continue
+                if not days or days[-1] != day:
+                    days.append(day)
+                yield block
+
+    items, matched, page, pages = _page_blocks(matches(), page, per_page)
     return {
         "ok": True,
-        "content": sep.join(matched[start : start + per_page]),
+        "content": "\n".join(format_daily_entry(_parse_entry(b), True) for b in items)
+        if summary_only
+        else "\n\n".join(items),
         "page": page,
         "pages": pages,
         "total": total,
-        "matched": len(matched),
-        "days": sorted(days),
+        "matched": matched,
+        "days": days,
         "search_mode": ("regex" if pat is not None else ("text" if search else "")),
     }
 
 
+def daily_files(workdir, aid):
+    """一次列出原始日志和归档，目录项按需提供版本信息。"""
+    if not workdir:
+        return
+    try:
+        with os.scandir(project_dir(workdir, aid).absolute()) as files:
+            for file in files:
+                name = file.name
+                if os.path.normcase(name[-3:]) == ".md" and (part := parse_daily_stem(name[:-3])):
+                    yield file, *part
+    except OSError:
+        return
+
+
 def daily_dates(workdir: str | Path, aid: str) -> list[str]:
     """实际存在的日期，归档和补记按同一天计算。"""
-    if not workdir:
-        return []
-    return sorted({part[0] for p in project_dir(workdir, aid).glob("*.md") if (part := parse_daily_stem(p.stem))})
+    return sorted({day for _, day, _ in daily_files(workdir, aid)})
+
+
+@lru_cache(maxsize=2048)
+def _has_text(path, stamp):
+    # 状态栏只问有没有内容。首个非空块即可确定，一律不保留日志正文。
+    with open(path, encoding="utf-8") as file:
+        while chunk := file.read(512):
+            if chunk.strip():
+                return True
+    return False
+
+
+def daily_overview(workdir, aid):
+    active = set()
+    now = datetime.now().date()
+    oldest = now.isoformat()
+    latest = ""
+    for file, day, archived in daily_files(workdir, aid):
+        if archived:
+            latest = max(latest, day)
+        else:
+            oldest = min(oldest, day)
+        try:
+            if day not in active and (stamp := _log_stamp(file)) and stamp[1] and _has_text(file.path, stamp):
+                active.add(day)
+        except OSError, UnicodeError:
+            continue
+    return len(active), (now - datetime.fromisoformat(oldest).date()).days, latest
 
 
 def list_daily(workdir: str | Path, aid: str, limit: int = DAILY_LOOKBACK) -> List[Dict]:
@@ -873,23 +939,8 @@ def list_daily(workdir: str | Path, aid: str, limit: int = DAILY_LOOKBACK) -> Li
 
 def stale_daily(workdir: str | Path, aid: str, days: int = STALE_DAILY_DAYS) -> List[str]:
     """超过 days 天且**未蒸馏**的日志日期（蒸馏候选，供注入侧 ACTION 提示）。"""
-    if not workdir:
-        return []
-    d = project_dir(workdir, aid)
-    if not d.exists():
-        return []
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-    out: List[str] = []
-    for f in sorted(d.glob("*.md")):
-        parsed = parse_daily_stem(f.stem)
-        if f.name == PROJECT_MEMORY_FILE or parsed is None:
-            continue  # 只认标准日期名，其余当用户杂项跳过
-        stem, distilled = parsed
-        if distilled:
-            continue  # 已蒸馏不再是候选
-        if stem < cutoff:
-            out.append(stem)
-    return out
+    return undistilled_before(workdir, aid, before=cutoff)
 
 
 def daily_exists(workdir: str | Path, aid: str, date: str = "") -> bool:
@@ -905,21 +956,8 @@ def daily_exists(workdir: str | Path, aid: str, date: str = "") -> bool:
 
 def undistilled_before(workdir: str | Path, aid: str, before: str = "") -> List[str]:
     """before（YYYY-MM-DD，缺省今天）之前全部未蒸馏日志日期，旧→新（门禁蒸馏清单）。"""
-    if not workdir:
-        return []
-    d = project_dir(workdir, aid)
-    if not d.exists():
-        return []
-    b = before or today()
-    out: List[str] = []
-    for f in sorted(d.glob("*.md")):
-        parsed = parse_daily_stem(f.stem)
-        if f.name == PROJECT_MEMORY_FILE or parsed is None:
-            continue
-        stem, distilled = parsed
-        if not distilled and stem < b:
-            out.append(stem)
-    return out
+    cutoff = before or today()
+    return sorted(day for _, day, archived in daily_files(workdir, aid) if not archived and day < cutoff)
 
 
 def mark_distilled(workdir: str | Path, aid: str, date: str, *, review_session=None) -> Dict:
@@ -944,7 +982,7 @@ def mark_distilled(workdir: str | Path, aid: str, date: str, *, review_session=N
             pending = p.read_text(encoding="utf-8")
             archived = target.read_text(encoding="utf-8") if target.exists() else ""
             if pending.strip():
-                count = len(parse_daily_entries(archived)) + len(parse_daily_entries(pending))
+                count = sum(1 for raw in (archived, pending) for _ in _daily_blocks(raw))
                 missing = _missing_page(p, review_session, (*_daily_version(p), 20, (count + 19) // 20))
                 if missing:
                     return {
@@ -965,7 +1003,7 @@ def mark_distilled(workdir: str | Path, aid: str, date: str, *, review_session=N
                     pass
                 return {"ok": True, "date": date, "file": str(target), "merged": 0}
             base = target.read_text(encoding="utf-8").rstrip("\n")
-            merged = len(parse_daily_entries(residue))
+            merged = sum(1 for _ in _daily_blocks(residue))
             # 上次可能已合并但删除残留失败，重试不重复归档。
             tail = "\n\n" + residue.strip("\n")
             if not base.endswith(tail):
@@ -1180,23 +1218,20 @@ def append_daily(
     head = f"{now:%Y-%m-%d %H:%M:%S} | "
     with _lock_for(path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        is_new = not path.exists() or path.stat().st_size == 0
-        if not is_new:
+        separator = ""
+        if path.exists() and (size := path.stat().st_size):
             # 只去除连续重试，不抹掉两次独立执行之间的状态变化。
             with path.open("rb") as stream:
-                stream.seek(max(0, path.stat().st_size - 4096))
+                stream.seek(max(0, size - 4096))
                 tail = stream.read().decode("utf-8", errors="ignore").replace("\r\n", "\n")
             last = tail.rstrip().rsplit("\n\n", 1)[-1]
             if _ENTRY_HEAD_RE.match(last) and last[len(head) :] == payload:
                 return {"ok": True, "duplicate": True, "date": day, "file": str(path)}
-        with open(path, "a", encoding="utf-8") as f:
-            if not is_new:
-                f.write("\n")  # 条目间空行分隔（Markdown 段落边界）
-            f.write(head + payload + "\n")
-    try:
-        chars = len(path.read_text(encoding="utf-8"))
-    except Exception:
-        chars = 0
+            # 手工记录有时没有末尾换行，仍须保留空行边界和稳定的条目序号。
+            separator = "\n" if tail.endswith("\n") else "\n\n"
+        with path.open("a", encoding="utf-8") as f:
+            f.write(separator + head + payload + "\n")
+        chars = len(read_text(path))
     return {"ok": True, "file": str(path), "date": path.stem, "chars": chars}
 
 

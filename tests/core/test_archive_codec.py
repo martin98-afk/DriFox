@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from plugins.session_storage.store.archive_codec import (
+from plugins.storage_backend.store.archive_codec import (
     ARCHIVE_SCHEMA,
     ARCHIVE_SUFFIX,
     archive_paths,
@@ -96,3 +96,36 @@ def test_read_header_on_corrupt_raises(tmp_path):
     bad.write_bytes(b"not zstd")
     with pytest.raises(Exception):
         read_archive_header(bad)
+
+
+def test_batched_archive_preserves_wire_format_and_validation(tmp_path):
+    from compression import zstd
+
+    import orjson
+
+    from plugins.foundation.utils.utils import serialize_for_json
+
+    messages = [{"role": "user", "content": f"中文🦊\n{i}", "data": [i, None, False]} for i in range(99)]
+    assert serialize_for_json(messages) is messages
+    path = tmp_path / f"batched{ARCHIVE_SUFFIX}"
+    write_session_archive(path, {"messages": messages})
+    assert read_session_archive(path)["messages"] == messages
+    with zstd.open(path, "rb") as stream:
+        stream.readline()
+        expected = b"".join(orjson.dumps(row, option=orjson.OPT_SORT_KEYS) + b"\n" for row in messages)
+        assert stream.read() == expected
+    for invalid in [object(), 2**80, "\ud800", {2: "old"}]:
+        assert serialize_for_json([*messages, invalid]) is None
+
+
+def test_mixed_archive_lines_keep_whitespace_and_error_recovery(tmp_path):
+    from compression import zstd
+
+    path = tmp_path / f"mixed{ARCHIVE_SUFFIX}"
+    rows = b'{"title":"t"}\n \t\r\n{"content":" first "}\n{bad}\n\v{"content":"second"}\f\r\nnull\n42'
+    with zstd.open(path, "wb") as stream:
+        stream.write(rows)
+    assert read_session_archive(path) == {
+        "title": "t",
+        "messages": [{"content": " first "}, {"content": "second"}, None, 42],
+    }

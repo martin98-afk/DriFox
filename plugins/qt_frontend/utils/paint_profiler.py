@@ -37,6 +37,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from collections.abc import Callable
 
 _ENV_KEY = "DRIFOX_PAINT_PROFILE"
 _ENV_WINDOW = "DRIFOX_PAINT_PROFILE_WINDOW"
@@ -107,10 +108,13 @@ def start(window_s: float | None = None) -> bool:
         return False
 
     class _PaintFilter(QObject):
-        def eventFilter(self, obj, ev):  # noqa: N802 - Qt 命名
+        _unsubscribe: Callable[[], None]
+        _report_timer: QTimer
+
+        def eventFilter(self, a0, a1):  # noqa: N802 - Qt 命名
             try:
-                if ev.type() == QEvent.Paint and isinstance(obj, QWidget):
-                    name = type(obj).__name__
+                if isinstance(a0, QWidget) and a1 is not None and a1.type() == QEvent.Type.Paint:
+                    name = type(a0).__name__
                     # ⚠️ 必须读模块级 _stats 而不是外层局部变量：reset() 会
                     # 把 _stats 换成新 dict，闭包持有的旧引用会从此写进无人
                     # 读取的字典 → 周期采样第二轮起恒为空。
@@ -121,8 +125,10 @@ def start(window_s: float | None = None) -> bool:
                 pass
             return False  # 绝不吞事件
 
+    from .ui_event_guard import observe_events
+
     _filter = _PaintFilter()
-    app.installEventFilter(_filter)
+    _filter._unsubscribe = observe_events(app, (QEvent.Type.Paint,), _filter)
 
     _started = True
     _t0 = time.time()
@@ -135,7 +141,7 @@ def start(window_s: float | None = None) -> bool:
     timer.timeout.connect(_tick)
     timer.start(int(seconds * 1000))
     # 持有引用：局部 QTimer 被回收后定时器就没了
-    _filter._report_timer = timer  # type: ignore[attr-defined]
+    _filter._report_timer = timer
     return True
 
 
@@ -150,7 +156,7 @@ def _tick() -> None:
 def report(force: bool = False) -> None:
     """打印聚合报告。
 
-    **默认静默**：总频率正常（低于 ``_ALERT_CPS``）时只输出一行 DEBUG，
+    **默认静默**：总频率正常（低于 ``_ALERT_CPS``）时只输出一行 TRACE，
     不打扰正常使用的日志。总频率异常（主进程不操作仍持续重绘）时升级为
     WARNING，并在 DEBUG 里给出完整 Top 榜，便于事后取证。
 
@@ -165,7 +171,6 @@ def report(force: bool = False) -> None:
     if not force and cps < _ALERT_CPS:
         # 正常态每 30s 一行，长跑下来纯噪音；需要基线时 DRIFOX_LOG_LEVEL=TRACE。
         _log(f"[PAINT-PROF] {elapsed:.0f}s {cps:.1f} 次/秒（正常）", level="TRACE")
-        return
         return
 
     # 异常：一行 WARNING 摘要（便于 grep），完整榜走 DEBUG（不刷用户日志）
@@ -209,12 +214,17 @@ def stop() -> None:
     global _started, _filter
     if not _started:
         return
-    from PyQt5.QtWidgets import QApplication
-
-    app = QApplication.instance()
-    if app is not None and _filter is not None:
+    if _filter is not None:
         try:
-            app.removeEventFilter(_filter)
+            if hasattr(_filter, "_unsubscribe"):
+                _filter._unsubscribe()
+            else:
+                # 热更新前直接安装在 QApplication 上的旧实例。
+                from PyQt5.QtWidgets import QApplication
+
+                if app := QApplication.instance():
+                    app.removeEventFilter(_filter)
+            _filter._report_timer.stop()
         except RuntimeError:
             pass
     _filter = None

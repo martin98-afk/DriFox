@@ -11,7 +11,7 @@
 import httpx
 import pytest
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.model_backend.inference.model_exchange import ModelExchange
 
 
 class _SignalStub:
@@ -24,7 +24,7 @@ class _SignalStub:
 
 def _make_worker(monkeypatch):
     """只测 _handle_error 文案分派：剥离健康上报链路。"""
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     worker.error_occurred = _SignalStub()
     worker._emit_with_callback = lambda _name, signal, msg: signal.emit(msg)
     monkeypatch.setattr(worker, "_classify_error_for_health", lambda error: None, raising=False)

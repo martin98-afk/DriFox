@@ -99,16 +99,28 @@ class _Views:
         self.last.pop(key, None)
         self.widgets[key].hide()
 
-    def register_welcome_tab(self, plugin_name, mode_key, label, render_func, **kwargs):
-        if plugin_name != self.owner or mode_key in self.tabs or not callable(render_func):
-            raise ValueError("欢迎页注册无效")
-        self.tabs[mode_key] = render_func
+    def __getitem__(self, name):
+        if name != "ui.slots":
+            raise KeyError(name)
+        return self.slots
 
-    def register_window(self, plugin_name, window_id, widget_class, *args, **kwargs):
-        self.add(plugin_name, window_id, widget_class)
-
-    def register_floating_card(self, plugin_name, card_id, widget_class, *args, **kwargs):
-        self.add(plugin_name, card_id, widget_class)
+    def slots(self, action, *, slot="", entry_id="", **options):
+        # 子进程只在本地创建清单中允许的视图，父进程仍核对完整的入口集合。
+        supported = {"window": ["widget_class"], "card:floating": ["widget_class", "container"],
+                     "welcome:tab": ["label", "render_func"]}
+        if action == "list":
+            return [dict(id=k, kind="panel", description=k, required=fields, optional=[])
+                    for k, fields in supported.items()]
+        if action != "register" or slot not in supported or not entry_id:
+            raise ValueError("独立 UI 入口无效")
+        if slot == "welcome:tab":
+            render = options["render_func"]
+            if entry_id in self.tabs or not callable(render):
+                raise ValueError("欢迎页注册无效")
+            self.tabs[entry_id] = render
+        else:
+            self.add(self.owner, entry_id, options["widget_class"])
+        return True
 
     def frame(self, key, width, height, events, refresh, ratio=None, style=None):
         widget = self.widgets[key]
@@ -640,10 +652,15 @@ def mount(registry, name, path, spec, runtime=None):
         raise ValueError("独立 UI 需要 1 到 16 个视图")
     prior = registry._isolated_ui.get(name)
     if prior:
-        if prior.path != path or prior.layout != layout:
+        if not isinstance(prior, Controller) or prior.path != path or prior.layout != layout:
             raise ValueError("改变独立 UI 布局需要重新启用")
         status = prior.snapshot()
         if not spec.get("lazy") or status["pending"] or status["generation"] or status["error"]:
+            # 在发起换代的同一轮事件中清除未发出的输入。否则在途帧的回调可能在
+            # 候选进程启动期间重新启动定时器，把上一帧的点击发给旧进程。
+            for widget in tuple(prior.visible):
+                widget._events.clear()
+                widget._drag = False
             prior.reload()
     else:
         if any(
@@ -653,19 +670,23 @@ def mount(registry, name, path, spec, runtime=None):
             raise ValueError("独立 UI ID 已占用")
         if registry.is_loaded(name):
             raise ValueError("改变隔离方式需要重新启用")
+        from ..capabilities.slots import mount_proxy
+
         controller = Controller(name, path, layout, runtime)
         registry._isolated_ui[name] = controller
         try:
             for key, title, container in layout:
                 if container == "tab":
-                    registry.register_welcome_tab(name, key, title, RemoteTab(controller, key))
+                    mount_proxy(registry, name, "welcome:tab", key, label=title, render_func=RemoteTab(controller, key))
                     continue
                 proxy = type("RemoteView", (RemoteWidget,), {"controller": controller, "key": key})
                 if container:
-                    registry.register_floating_card(name, key, proxy, container, title)
-                    registry.register_sidebar_item(name, key, title, card_id=key)
+                    mount_proxy(
+                        registry, name, "card:floating", key, widget_class=proxy, container=container,
+                        title=title, metadata={"primary_entry": "sidebar"},
+                    )
                 else:
-                    registry.register_window(name, key, proxy, title, register_command=False)
+                    mount_proxy(registry, name, "window", key, widget_class=proxy, title=title, register_command=False)
             if spec.get("tabs"):
                 registry._schedule_welcome_refresh()
             registry._loaded_plugins.add(name)

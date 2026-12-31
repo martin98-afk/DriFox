@@ -27,8 +27,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.loaders.plugin_tool_loader import PluginToolWatcher
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 # 临时插件名：需在 enabled_plugins 白名单，否则被 P0-1 过滤
@@ -60,7 +60,7 @@ def _make_plugin(root: Path, tool_name: str, content: str) -> Path:
 
 def _register_snippet(tool_name: str, ret: str = "ok") -> str:
     return (
-        "from plugins.tool_runtime.toolkit.registry import DANGER_SAFE\n"
+        "from plugins.tool_backend.toolkit.registry import DANGER_SAFE\n"
         f"def register(registry):\n"
         f"    registry.register(\n"
         f"        {tool_name!r},\n"
@@ -298,7 +298,7 @@ class TestCrossRootRestoreGating:
 
     @pytest.fixture(autouse=True)
     def _clear_overrides(self):
-        from plugins.tool_runtime.loaders.plugin_tool_loader import _CROSS_ROOT_OVERRIDES
+        from plugins.tool_backend.loaders.plugin_tool_loader import _CROSS_ROOT_OVERRIDES
 
         _CROSS_ROOT_OVERRIDES.clear()
         yield
@@ -380,7 +380,7 @@ class TestCrossRootRestoreGating:
 
 
 def test_replacing_registry_rebinds_watcher(monkeypatch):
-    from plugins.tool_runtime.loaders import plugin_tool_loader as loader
+    from plugins.tool_backend.loaders import plugin_tool_loader as loader
 
     monkeypatch.setattr(loader, "_plugin_watcher", None)
     first = loader.ensure_plugin_tool_watcher()

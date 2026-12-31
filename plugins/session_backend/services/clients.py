@@ -1,0 +1,682 @@
+"""嵌入式前端的本地会话连接。
+
+只接受已声明的命令、状态和事件。调用方保存不透明的连接 ID，不能取出引擎、
+执行器或 worker。需要跨进程传输时使用 session.command / state / events。
+"""
+
+from __future__ import annotations
+
+from contextlib import ExitStack
+from copy import deepcopy
+from functools import partial
+from uuid import uuid4
+
+from ..core.conversation.backend import ChatBackend, _put_hook_message
+from ..core.conversation.service import ConversationService
+from ..dependencies import selection_api
+ModelSelection = selection_api.ModelSelection
+
+_COMMANDS = {
+    "set_tool_permission_controller": ChatBackend.set_tool_permission_controller,
+    "apply_agent_permissions": ChatBackend.apply_agent_permissions,
+    "ensure_deferred_components": ChatBackend.ensure_deferred_components,
+    "create_session": ChatBackend.create_session,
+    "create_detached_session": ChatBackend.create_detached_session,
+    "register_owned_session": ChatBackend.register_owned_session,
+    "trigger_session_start_hook": ChatBackend.trigger_session_start_hook,
+    "trigger_session_event": ChatBackend.trigger_session_event,
+    "forget_session": ChatBackend.forget_session,
+    "set_current_session": ChatBackend.set_current_session,
+    "switch_session": ChatBackend.switch_session,
+    "set_session_context": ChatBackend.set_session_context,
+    "reset_project_context_dedup": ChatBackend.reset_project_context_dedup,
+    "send_to_session": ChatBackend.send_to_session,
+    "edit_queued": ChatBackend.edit_queued,
+    "send_message_to_engine": ChatBackend.send_message_to_engine,
+    "deliver_internal_message": ChatBackend.deliver_internal_message,
+    "save_messages_to_session": ChatBackend.save_messages_to_session,
+    "forget_internal_delivery": ChatBackend.forget_internal_delivery,
+    "switch_agent": ChatBackend.switch_agent,
+    "set_current_agent": ChatBackend.set_current_agent,
+    "stop_streaming": ChatBackend.stop_streaming,
+    "cancel_streaming": ChatBackend.cancel_streaming,
+    "cleanup_worker": ChatBackend.cleanup_worker,
+    "provide_question_answer": ChatBackend.provide_question_answer,
+    "approve_tool_permission": ChatBackend.approve_tool_permission,
+    "decide_tool_permission": ChatBackend.decide_tool_permission,
+    "deny_tool_permission": ChatBackend.deny_tool_permission,
+    "execute_skill": ChatBackend.execute_skill,
+    "withdraw_interject": ChatBackend.withdraw_interject,
+    "reclaim_pending_interjects": ChatBackend.reclaim_pending_interjects,
+    "take_recovered_interjects": ChatBackend.take_recovered_interjects,
+    "prepare_memory": ChatBackend._deferred_create_memory_manager,
+    "prepare_tools": ChatBackend._deferred_create_tool_resources,
+    "prepare_engines": ChatBackend._deferred_create_engines,
+    "warm_git": ChatBackend._deferred_warm_git_cache,
+    "warm_lsp": ChatBackend._prewarm_lsp_imports,
+}
+_READS = {
+    "owns_session": ChatBackend.owns_session,
+    "get_current_session": ChatBackend.get_current_session,
+    "get_primary_agents": ChatBackend.get_primary_agents,
+    "get_agent": ChatBackend.get_agent,
+    "session_snapshot": ChatBackend.session_snapshot,
+    "approval_state": ChatBackend.approval_state,
+    "session_removal_busy": ChatBackend.session_removal_busy,
+    "get_session_project": ChatBackend.get_session_project,
+    "get_session_workdir": ChatBackend.get_session_workdir,
+    "get_context_usage_snapshot": ChatBackend.get_context_usage_snapshot,
+    "get_last_cache_stats": ChatBackend.get_last_cache_stats,
+    "resolve_session_for_runner": ChatBackend.resolve_session_for_runner,
+    "session_by_id": ChatBackend._session_by_id,
+    "is_session_pinned": ChatBackend._is_session_pinned,
+    "internal_delivery_is_busy": ChatBackend._internal_delivery_is_busy,
+}
+_NOTICES = frozenset({
+    "ui_session_event",
+    "session_run_finished",
+    "background_session_created",
+    "service_question_event",
+    "session_created",
+    "session_changed",
+    "session_event",
+    "session_deleted",
+    "messages_updated",
+    "model_input_captured",
+    "stream_started",
+    "stream_chunk",
+    "stream_finished",
+    "reasoning_content",
+    "tool_call_started",
+    "tool_result_received",
+    "background_tool_result",
+    "permission_requested",
+    "error_occurred",
+    "conversation_error",
+    "context_updated",
+    "tool_resources_ready",
+    "hook_status_changed",
+})
+_clients = {}
+
+
+def set_session_model(backend, sid, config_id, model, provider):
+    """写入所持会话，返回是否同步前台选择。过期请求不得重建其他客户端的会话。"""
+    if not backend.owns_session(sid):
+        return None
+    session = backend._session_by_id(sid)
+    if session is None and backend.ensure_session_runner(sid):
+        session = backend._session_by_id(sid)
+    if session is None:
+        return None
+    if not isinstance(session.metadata, dict):
+        session.metadata = {}
+    session.metadata["model"] = {"config_id": config_id, "model_name": model, "provider_name": provider}
+    return backend.get_current_session() is session
+
+
+def _interrupted_reply(messages, turn_id):
+    """返回本轮助手消息的下标。必须在合并前核对快照，以免旧问题混入新会话。"""
+    from ..core.conversation.message_content import _is_hook_message, user_turn_id
+
+    replies = []
+    for index in range(len(messages) - 1, -1, -1):
+        msg = messages[index]
+        if msg.get("role") == "assistant":
+            replies.append(index)
+        elif msg.get("role") == "user" and not msg.get("_interject_pending"):
+            if turn_id and turn_id in (user_turn_id(msg), msg.get("_delivery_id")):
+                return replies
+            if not _is_hook_message(msg):
+                break
+    return None if turn_id else replies
+
+
+def _closing_stop(backend, closing):
+    """关窗后只能使用本轮的权威快照。新保存、截断和删除都会作废票据。"""
+    from copy import copy
+
+    from ..core.conversation.message_merge import merge_worker_messages
+
+    sid = closing.get("session_id")
+    history = backend.history_manager
+    if not sid or history is None or history.writes_message_log or not backend.owns_session(sid):
+        return None
+    current = backend.get_current_session()
+    if current is None or current.is_temp or current.session_id != sid or backend._ui_session_id not in ("", sid):
+        return None
+    # 只留本轮数据，不保留客户端、窗口或其 RPC 回调。
+    session = copy(current)
+    ticket = history.reserve_snapshot(sid)
+
+    def save(interrupted):
+        def write():
+            replies = _interrupted_reply(interrupted or session.messages, closing.get("turn_id"))
+            if replies is None:
+                return
+            # 先按原文匹配身份，再补元数据。并发插话只追加在 worker 的消息后面。
+            messages = merge_worker_messages(interrupted, session.messages) if interrupted else list(session.messages)
+            if (elapsed := closing.get("elapsed")) is not None:
+                for index in replies:
+                    msg = messages[index] = dict(messages[index])
+                    if index == replies[0] or "elapsed" not in msg:
+                        msg["elapsed"] = round(elapsed, 1)
+                    if not msg.get("config_id") and closing.get("config_id"):
+                        msg["config_id"] = closing["config_id"]
+            if interrupted:
+                session.set_messages(messages)
+                messages = session.messages
+            # 关窗已保存首份快照。仅更新原记录，保留目录、项目和标题，绝不重新创建。
+            history.update_session_by_id(
+                sid,
+                messages,
+                compaction_state=session.compaction_state,
+                compaction_cache=session.compaction_cache,
+                **session.api_usage_dict(),
+            )
+
+        # 首份快照已在关窗时异步派发。不能在历史锁内等待它完成。
+        history.flush()
+        if history.commit_snapshot(sid, ticket, write):
+            history.flush()
+
+    return save
+
+
+class Client:
+    """只为绑定的会话保留订阅。无活动接收者时，模型由已保存的选择解析。"""
+
+    def __init__(self, scope_id):
+        self.backend = ChatBackend(window_id=scope_id)
+        self._window_id = scope_id
+        self.listeners = {}
+        self.api_turn = None
+        self.open_threads = {}  # 仅保留后台会话索引，正文随 runner 释放。
+        self.disconnect = []
+
+    @property
+    def session_manager(self):
+        return self.backend.session_manager
+
+    def initialize(self, workdir=None):
+        self.backend.initialize(
+            get_model_config=self._get_current_model_config,
+            get_session_model_config=self._get_session_model_config,
+            workdir=workdir,
+        )
+
+    def _get_current_model_config(self):
+        resolve = self.listeners.get("model")
+        return resolve() if resolve else ModelSelection()._get_current_model_config()
+
+    def _get_session_model_config(self, sid):
+        resolve = self.listeners.get("session_model")
+        if resolve:
+            return resolve(sid)
+        session = self.backend._session_by_id(sid) if sid else None
+        choice = (session.metadata or {}).get("model") if session is not None else None
+        return ModelSelection(choice)._get_current_model_config() if choice else self._get_current_model_config()
+
+    def selection(self):
+        current = self._get_current_model_config() or {}
+        return ModelSelection({"config_id": current.get("config_id"), "model_name": current.get("模型名称")})
+
+    def _resolve_provider_config(self, provider, model):
+        return self.selection()._resolve_provider_config(provider, model)
+
+    def _resolve_model_config_by_query(self, query, **options):
+        return self.selection()._resolve_model_config_by_query(query, **options)
+
+    def _build_agent_tools_schema(self, agent_name=""):
+        from ..capabilities.tool_core import _model_schema
+
+        return _model_schema(self.backend.tool_resources)(agent_name)
+
+    def _save_messages_to_session(self, messages, task_prompt=""):
+        return self.backend.save_messages_to_session(messages, task_prompt)
+
+    def close(self):
+        if self.api_turn is not None:
+            try:
+                self.backend.bind_service().cancel_request(*self.api_turn)
+            except Exception:
+                # 连接销毁必须继续释放其它资源。
+                from loguru import logger
+
+                logger.exception("本地 API 回合取消失败")
+        for stop in reversed(self.disconnect):
+            stop()
+        self.listeners.clear()
+        self.disconnect.clear()
+        self.backend.cleanup()
+
+    def _background_runner(self, sid):
+        """只旁听当前已打开且归属一致的后台历史，不把执行器挂到桌面窗口。"""
+        backend = self.backend
+        if not sid or sid != backend._ui_session_id:
+            return None
+        current = backend.get_current_session()
+        if current is None or current.session_id != sid:
+            return None
+        owner = current.metadata.get("background_owner")
+        if not owner:
+            return None
+        runner = backend.bind_service().runner_of(sid)
+        if runner is None or runner is backend.session_runner(sid):
+            return None
+        if runner.session.session_id == sid and runner.session.metadata.get("background_owner") == owner:
+            return runner
+        return None
+
+    def _sync_background(self, runner):
+        # 不能把执行端的可变对象交给窗口，切换时窗口会回收历史和消息缓存。
+        current = self.backend.get_current_session()
+        source = runner.session
+        # 工具结果可能很大，只复制变化的尾部。前缀仍是窗口自己的独立对象。
+        old, new = current.messages, source.messages
+        common = next((i for i, (a, b) in enumerate(zip(old, new)) if a != b), min(len(old), len(new)))
+        if common != len(old) or common != len(new):
+            current.messages = old[:common] + deepcopy(new[common:])
+        current.compaction_cache = deepcopy(source.compaction_cache)
+        current.compaction_state = deepcopy(source.compaction_state)
+        if "model" in source.metadata:
+            current.metadata["model"] = deepcopy(source.metadata["model"])
+
+    def _forward_session(self, callback, sid, event):
+        runner = self._background_runner(sid)
+        if runner is not None:
+            if event["type"] in ("messages_updated", "run_finished", "run_stopped"):
+                self._sync_background(runner)
+            event = dict(event, background_view=True)
+        callback(sid, event)
+
+    def subscribe(self, event, callback):
+        backend = self.backend
+        if event == "notices":
+            with ExitStack() as group:
+                for key, handler in callback.items():
+                    if key not in _NOTICES:
+                        raise ValueError("未知会话通知")
+                    group.callback(self.subscribe(key, handler))
+                return group.pop_all().close
+        if event in _NOTICES:
+            if event == "ui_session_event":
+                callback = partial(self._forward_session, callback)
+            channel = getattr(backend, event)
+            sub = channel.connect(callback)
+            release = partial(channel.disconnect, sub)
+        elif event == "turn":
+            if not isinstance(callback, dict) or not all(callable(fn) for fn in callback.values()):
+                raise TypeError("需要回调表")
+            backend.set_all_callbacks(callback)
+            release = partial(backend.set_all_callbacks, {})
+        elif event in ("model", "session_model", "prepare_attachments"):
+            self.listeners[event] = callback
+            release = partial(self.listeners.pop, event, None)
+        elif event in ("terminal", "terminal_with_request"):
+            if event == "terminal_with_request":
+                backend.set_session_terminal_hook(callback, include_request_id=True)
+            else:
+                backend.set_session_terminal_hook(callback)
+            release = partial(backend.set_session_terminal_hook, None)
+        elif event == "persist":
+            backend.set_internal_delivery_persistor(callback)
+            release = partial(backend.set_internal_delivery_persistor, None)
+        else:
+            raise ValueError("未知会话事件")
+        self.disconnect.append(release)
+
+        def stop():
+            if release in self.disconnect:
+                self.disconnect.remove(release)
+                release()
+
+        return stop
+
+    def _submit_api_turn(self, sid, request_id, text):
+        """一次原子 owner 调用：从权威历史读取、独占挂接并提交明确的请求 ID。"""
+        backend = self.backend
+        service = backend.bind_service()
+        if self.api_turn is not None or not sid or not request_id:
+            raise ValueError("无效的本地 API 会话请求")
+        status = service.snapshot(sid)
+        if status.get("running") or status.get("queued") or service.runner_of(sid) is not None:
+            raise RuntimeError("会话已由其他前端接管或正在生成，请稍后重试")
+        record = backend.history_manager.get_session_by_session_id(sid, cache_messages=False)
+        session = backend._session_from_history_record(sid, record)
+        if session is None or session.session_id != sid or session.metadata.get("background_owner"):
+            raise PermissionError("无法接管该会话")
+        self.api_turn = sid, request_id
+        backend._api_session_id, backend._api_request_id = self.api_turn
+        backend.set_current_session(session)
+        accepted = backend.send_to_session(
+            sid, text, session=session, request_id=request_id, title=session.name,
+            project=session.originating_project, _interactive_permissions=True, _excluded_tools=("question",),
+        )
+        if not accepted:
+            raise RuntimeError("会话引擎未能接受本次消息")
+        return True
+
+    def command(self, name, *args, **kwargs):
+        backend = self.backend
+        if name == "submit_api_turn":
+            return self._submit_api_turn(*args, **kwargs)
+        if name == "cancel_api_turn":
+            if self.api_turn != tuple(args):
+                return False
+            return backend.bind_service().cancel_request(*self.api_turn)
+        if name == "send_message_to_engine" and "_turn_context" in kwargs:
+            from .session_actions import edit
+
+            # 命令和技能属于本次请求。排队、拒绝或取消时都不能写入会话供下一轮消费。
+            turn = dict(kwargs.pop("_turn_context"))
+            prompt = {key: value for key in ("command", "skill") if (value := turn.pop(key, None)) is not None}
+            if len(prompt) > 1:
+                raise ValueError("技能与命令不能同时提交")
+            edit(backend, kwargs["_target_session_id"], "turn", **turn)
+            if prompt:
+                kwargs["_turn_prompt"] = prompt
+        if name == "queue_message":
+            return backend.queue_message(*args), True
+        if name == "stop_background_view":
+            (sid,) = args
+            if self._background_runner(sid) is None:
+                return False
+            return backend.bind_service().stop(sid)
+        if name == "persist_session":
+            from .session_actions import persist
+
+            return persist(backend, *args, **kwargs)
+        if name == "restore_history":
+            (sid,) = args
+            history = backend.history_manager
+            # 读盘期间最后一次写入可能刚好结束。记住读取开始时仍持有更新消息的执行器。
+            live = backend.session_runner(sid) if backend.session_removal_busy(sid) else None
+            ticket = kwargs.get("ticket")
+            record = (
+                history.consume_session_open(sid, ticket)
+                if ticket
+                else history.get_session_by_session_id(sid, cache_messages=False)
+            )
+            restored = backend._session_from_history_record(sid, record)
+            if restored is None or restored.session_id != sid:
+                raise LookupError("找不到历史会话")
+            if live is not None and backend.session_runner(sid) is live:
+                selected = live.session
+            else:
+                selected = backend.resolve_session_for_runner(restored)
+            if selected is not restored:
+                # 在途回复由 runner 持有。下一轮的模型和运行时选择仍以已保存的历史为准。
+                for key in ("agent_runtime", "model"):
+                    if key in restored.metadata:
+                        selected.metadata[key] = restored.metadata[key]
+                    elif key == "agent_runtime":
+                        selected.metadata.pop(key, None)
+                for key, value in restored.metadata.items():
+                    selected.metadata.setdefault(key, value)
+            current = backend.set_current_session(selected)
+            if (runner := self._background_runner(sid)) and backend._is_session_pinned(sid):
+                self._sync_background(runner)
+            return current
+        if name == "edit_session":
+            from .session_actions import edit
+
+            return edit(backend, *args, **kwargs)
+        if name in _COMMANDS:
+            return _COMMANDS[name](backend, *args, **kwargs)
+        if name == "create_team_member":
+            from ..core.conversation.team_member import create_team_member
+
+            return create_team_member(backend, *args, **kwargs)
+        if name == "initialize":
+            return self.initialize(*args, **kwargs)
+        if name == "set_session_model":
+            return set_session_model(backend, *args, **kwargs)
+        if name == "select":
+            # 旁听时只保留 set_current_session 已建立的订阅，不能再 attach_runner 抢走后台队列。
+            if args and self._background_runner(args[0]) is not None:
+                return True
+            return backend.bind_ui_session(*args, **kwargs) is not None
+        if name == "ensure_runner":
+            return backend.ensure_session_runner(*args, **kwargs) is not None
+        if name == "set_project":
+            backend._current_project = args[0]
+        elif name == "replace_sessions":
+            backend._session_manager = args[0]
+        elif name == "queue_hook":
+            if args[0].get("_interject"):
+                from .session_actions import queue_interjection
+
+                return queue_interjection(backend, args[0].get("_delivery_session_id"), args[0])
+            return _put_hook_message(backend._hook_message_queue, args[0])
+        elif name == "reload_hooks":
+            return backend.hook_manager.reload_global_hooks(*args, **kwargs)
+        elif name == "ensure_team_start":
+            return backend.ensure_team_start(*args)
+        elif name == "invalidate_prompt":
+            if backend.chat_engine:
+                backend.chat_engine._invalidate_session_system_prompt_cache()
+        elif name == "finalize_stop":
+            import threading
+            from loguru import logger
+
+            closing = kwargs.get("closing")
+            if kwargs.get("claimed"):
+                # 用户先按停止、随即关窗。原线程仍在等同一轮 worker，只替换尚未领取的回调。
+                if pending := self.__dict__.pop("_pending_stop", None):
+                    lock, callbacks = pending
+                    with lock:
+                        if callbacks:
+                            callbacks[0] = _closing_stop(backend, closing)
+                return
+            self.__dict__.pop("_pending_stop", None)
+            executor = backend.chat_engine.conversation_executor
+            worker = executor.take_stopped_worker()
+            if closing is not None and worker is None:
+                return
+            legacy = worker is not None and getattr(backend.history_manager, "writes_message_log", None) is False
+            callbacks = [args[0] if closing is None else _closing_stop(backend, closing)]
+            lock = threading.Lock()
+            if legacy and closing is None:
+                self._pending_stop = (lock, callbacks)
+
+            def finish():
+                try:
+                    interrupted = executor.finalize_stopped_worker(worker, timeout_ms=None) or []
+                except Exception:
+                    logger.exception("停止会话时读取消息失败")
+                    interrupted = []
+                with lock:
+                    callback = callbacks.pop()
+                if callback is not None:
+                    try:
+                        callback(interrupted)
+                    except Exception:
+                        logger.exception("停止会话时提交中断消息失败")
+
+            threading.Thread(target=finish, daemon=not legacy, name="session-finalize").start()
+        else:
+            raise ValueError("未知会话命令")
+
+    def state(self, name, *args, **kwargs):
+        backend = self.backend
+        if name in _READS:
+            return _READS[name](backend, *args, **kwargs)
+        if name == "active_view":
+            from ..capabilities.session import frontend_view
+
+            sid, = args
+            session = backend.session_manager.get_current_session()
+            if session is None or not sid or sid != session.session_id or sid != backend._ui_session_id:
+                raise PermissionError("会话已切换")
+            return frontend_view(backend, session, {"agent": backend._ui_agent, "project": backend.current_project})
+        if name == "selected":
+            return backend._ui_session_id
+        if name == "sessions":
+            return tuple(backend.session_manager.get_all_sessions())
+        if name == "session_ids":
+            # 列表成员检查不得触发已经释放的会话消息重新加载。
+            return tuple(session.session_id for session in backend.session_manager.get_all_sessions())
+        if name == "context_usage_by_id":
+            # 与普通请求中的 ChatSession 解析使用同一客户端和查找规则。
+            # 未命中由前端提交原记录；禁止从另一个窗口借用会话。
+            sid, *rest = args
+            session = backend._session_by_id(sid)
+            if session is None:
+                return False, None
+            # 处理 API 事件后，前端的快照请求可能还携带上一版镜像中的计数。
+            if len(rest) == 1 and session.last_api_prompt_tokens and session.last_api_prompt_from_usage is True:
+                kwargs.update(
+                    api_prompt_tokens=session.last_api_prompt_tokens,
+                    api_message_count=session.last_api_message_count,
+                    from_api=True,
+                )
+            return True, _READS["get_context_usage_snapshot"](backend, session, *rest, **kwargs)
+        if name == "owned":
+            return frozenset(backend._owned_session_ids) | backend._session_runners.keys()
+        if name == "project":
+            return backend.current_project
+        if name == "agent":
+            return backend._ui_agent
+        if name == "callbacks":
+            return tuple(backend._ui_callbacks_wrapped)
+        if name == "memory_ready":
+            return backend.memory_manager is not None
+        if name == "permissions":
+            return backend.tool_permission_controller.snapshot()
+        if name == "tools_ready":
+            return backend.tool_resources is not None
+        if name == "recorder_ready":
+            return backend.file_recorder is not None
+        if name == "hooks_ready":
+            return backend.hook_manager is not None
+        if name == "schema":
+            return self._build_agent_tools_schema(*args, **kwargs)
+        if name == "engine":
+            engine = backend.chat_engine
+            if engine is None:
+                return None
+            return {"is_streaming": bool(engine.is_streaming), "current_agent": getattr(engine, "current_agent", "")}
+        if name == "runner":
+            runner = self._background_runner(args[0]) or backend.session_runner(*args)
+            if runner is None:
+                return None
+            return {"busy": bool(runner.busy), "started_at": getattr(runner, "_run_started_at", None)}
+        if name == "worker":
+            if args and kwargs.get("details", "round") == "round" and (runner := self._background_runner(args[0])):
+                from ..core.conversation.projection import current_round
+
+                get_worker = getattr(runner.engine, "get_current_worker", None)
+                worker = get_worker() if callable(get_worker) else None
+                return {
+                    "started_at": getattr(runner, "_run_started_at", None),
+                    "messages": deepcopy(current_round(worker, runner.session)),
+                }
+            return _worker_state(backend, *args, **kwargs)
+        raise ValueError("未知会话状态")
+
+
+def _worker_state(backend, session_id="", *, details="round"):
+    engine = backend._engine_for_session(session_id)
+    get_worker = getattr(engine, "get_current_worker", None)
+    worker = get_worker() if callable(get_worker) else None
+    if worker is None:
+        return None
+    if session_id and getattr(worker, "session_id", "") not in (session_id, ""):
+        return None
+    # 切换或停止重发期间，引擎可能暂时仍返回上轮连接。旧引擎没有请求标识。
+    request_id = getattr(worker, "_delivery_request_id", "")
+    if session_id and details != "cache" and isinstance(request_id, str) and request_id:
+        if not backend._service_instance().is_current_request(session_id, request_id):
+            return None
+    if details == "retry":
+        import time
+
+        snapshot = worker.__dict__.get("_retry_snapshot")
+        if not snapshot or len(snapshot) == 4:  # 热更新前已在退避的请求
+            return snapshot
+        reason, attempt, limit, _, deadline = snapshot
+        # 负数表示退避已结束，绝对值为本次重试已用秒数。
+        return reason, attempt, limit, deadline - time.monotonic()
+    if details == "approval":
+        return getattr(worker, "_approval_context", None)
+    if details == "cache":
+        get_stats = getattr(worker, "get_cache_stats", None)
+        stats = get_stats() if callable(get_stats) else None
+        return dict(stats) if isinstance(stats, dict) else stats.to_dict() if stats else None
+    from ..core.conversation.projection import current_round
+
+    phase_chars = {}
+    session = backend.get_current_session(session_id or None)
+    messages = current_round(worker, session, phase_chars=phase_chars)
+    pending = 0
+    if count := phase_chars.pop("units", 0):
+        sid = session_id or getattr(session, "session_id", "")
+        pending = backend._service_instance().pending_preview_units(sid, count)
+    return {
+        "started_at": getattr(worker, "_run_started_at", None),
+        "messages": messages,
+        "phase_chars": phase_chars,
+        "pending_preview_units": pending,
+        "message_turn_id": getattr(worker, "message_turn_id", ""),
+        "model_name": getattr(worker, "model_name", ""),
+        "config_id": getattr(worker, "model_config_id", ""),
+    }
+
+
+def by_scope(scope_id):
+    return next((client for client in tuple(_clients.values()) if client._window_id == scope_id), None)
+
+
+def by_backend(backend):
+    return next((client for client in tuple(_clients.values()) if client.backend is backend), None)
+
+
+def context(host):
+    """会话能力按调用方绑定的作用域路由。未绑定时不借用其他客户端的会话。"""
+    scope_id = getattr(host, "_window_id", "")
+    return (by_scope(scope_id) if scope_id else None) or host
+
+
+def command(token, name, *args, **kwargs):
+    if name == "attach":
+        key = uuid4().hex
+        scope_id = kwargs.get("scope_id") or key
+        if token or by_scope(scope_id) is not None:
+            raise ValueError("会话客户端已经存在")
+        _clients[key] = Client(scope_id)
+        return key
+    if name == "detach":
+        client = _clients.pop(token, None)
+        if client:
+            client.close()
+        return None
+    return _clients[token].command(name, *args, **kwargs)
+
+
+def state(token, name, *args, **kwargs):
+    return _clients[token].state(name, *args, **kwargs)
+
+
+def subscribe(token, name, callback):
+    return _clients[token].subscribe(name, callback)
+
+
+_ACTIVITY = frozenset({
+    "add_activity_listener", "remove_activity_listener", "list_active", "activity", "dismiss_error",
+    "stop", "pending_count", "snapshot", "sweep",
+})
+
+
+def activity(name):
+    """每次绑定查询当前服务，避免重置会话服务后读取上一代的活动表。"""
+    if name not in _ACTIVITY:
+        raise KeyError(name)
+    service = ConversationService.get_instance()
+    if name == "add_activity_listener":
+        def listen(callback):
+            service.add_activity_listener(callback)
+            return partial(service.remove_activity_listener, callback)
+
+        return listen
+    return getattr(service, name)

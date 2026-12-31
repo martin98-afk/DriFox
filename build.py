@@ -26,9 +26,7 @@ to_remove_common = [
     "tensorflow",
     "torchaudio",
     "sqlalchemy",
-    "PIL",
     "ast_serialize",
-    "websockets",
     "PyQt5/Qt5/translations",
 ]
 # Linux 专用（.so 文件）
@@ -145,10 +143,20 @@ else:
     to_remove = to_remove_common + to_remove_windows
 # 需显式声明的隐藏导入（因 importlib.import_module() 动态加载而无法被 PyInstaller 自动检测）
 _hidden_imports = [
+    "PIL.Image",  # 模型图片压缩与附件处理需要 Pillow 的原生模块
+    "websockets.sync.client",
+    "compression.zstd",
     "quickjs",  # 本地 PTC 独立进程动态加载
     # 工作台终端插件动态加载 Qt 通道和平台 PTY。
     "PyQt5.QtWebChannel",
-    *(["winpty"] if platform.system() == "Windows" else ["pty", "termios"]),
+    # 文件树以插件源码交付。Qt 原生框架不会自动带入视频输出的 Python 绑定。
+    "PyQt5.QtMultimedia",
+    "PyQt5.QtMultimediaWidgets",
+    *(["winpty", "winsound"] if platform.system() == "Windows" else ["pty", "termios"]),
+    # 远程对话在独立设置页按需生成配对二维码。
+    "segno",
+    "tarfile",  # 远程对话按需校验并解包独立节点。
+    "PyQt5.QtSvg",
     # system 插件引用的第三方包
     "html2text",
     "bs4",
@@ -175,6 +183,8 @@ _hidden_imports = [
 # 打包排除：由插件自包含 deps/ 提供（codegraph-tools / desktop-automation），
 # 不打进主程序，运行时靠插件 sys.path 注入加载
 _exclude_modules = [
+    # 网页预览由市场插件调用外部 Python，主程序不携带 Playwright 及其驱动。
+    "playwright",
     "PyQt5.QtWebEngine",
     "PyQt5.QtWebEngineWidgets",
     "PyQt5.QtWebEngineCore",
@@ -209,7 +219,7 @@ def runtime_packages():
     from drifox_zero.distribution import bundled, configure
 
     configure(base_dir)
-    return ["drifox_zero", "fox_runtime", *(f"plugins.{name}" for name in bundled())]
+    return ["drifox_zero", "drifox_coding", "fox_runtime", *(f"plugins.{name}" for name in bundled())]
 
 
 def _analysis_pathex(root=None):

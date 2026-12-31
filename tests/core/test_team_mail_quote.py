@@ -5,9 +5,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import message_content as messages
-from plugins.conversation_engine.core.conversation.backend import _format_hook_output
-from plugins.conversation_engine.core.conversation.projection import current_round
+from plugins.session_backend.core.conversation import message_content as messages
+from plugins.session_backend.core.conversation.backend import _format_hook_output
+from plugins.session_backend.core.conversation.projection import current_round
 
 SENDER = "sender-membership-0001"
 RECEIVER = "receiver-membership-0002"
@@ -200,7 +200,14 @@ def test_open_after_leaving_requires_the_original_letter_and_both_history_record
     monkeypatch.setattr(dependencies, "teams", lambda: manager)
     monkeypatch.setattr(history_core, "_history", lambda: history)
     original = message(injected)
-    session = SimpleNamespace(session_id=RECEIVER, metadata={"past_team_runs": ["team-A"]}, messages=[original])
+    from plugins.session_backend.services.session_actions import edit
+
+    session = SimpleNamespace(session_id=RECEIVER, metadata={"team": {"run_id": "team-A", "agent": "build"}, "agent": "build"}, messages=[original])
+    backend = SimpleNamespace(_session_by_id=lambda sid: session if sid == RECEIVER else None)
+    # 分离后的真实权威命令而非给投影预存过去的团队身份；重复离队不制造新凭证。
+    edit(backend, RECEIVER, "team", run_id="")
+    edit(backend, RECEIVER, "team", run_id="")
+    assert session.metadata == {"past_team_runs": ["team-A"]}
     host.session_manager.get_current_session.return_value = session
     target = {"session_id": SENDER, "metadata": {"past_team_runs": ["team-A"]}}
     history.peek_session_record.return_value = target

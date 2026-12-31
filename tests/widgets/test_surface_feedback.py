@@ -307,6 +307,66 @@ def test_same_transient_notice_restarts_only_its_own_timer(qtbot):
     assert InfoBar.success("已保存", parent=host, duration=-1) is not saved
 
 
+def test_notice_reuse_precedes_widget_creation_and_preserves_actions(qtbot):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QPushButton
+
+    host = _host(qtbot)
+    host.notification_area = host.rect
+    saved = InfoBar.success("已保存", parent=host)
+    for _ in range(25):
+        assert InfoBar.success("已保存", parent=host) is saved
+    assert host.findChildren(InfoBar) == [saved]
+    saved.addWidget(QPushButton("打开", saved))
+    other = InfoBar.success("已保存", parent=host)
+    assert other is not saved
+    assert InfoBar.success("已保存", orient=Qt.Vertical, parent=host) is not other
+    assert InfoBar.success("已保存", isClosable=False, parent=host) is not other
+
+
+def test_overflow_notifications_only_listen_for_visible_items(qtbot, monkeypatch):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QPushButton
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    host = _host(qtbot)
+    host.resize(620, 150)
+    host.notification_area = host.rect
+    button = QPushButton("继续", host)
+    button.setGeometry(host.rect())
+    button.show()
+    bars = [InfoBar.info("导入", f"文件 {i}", parent=host) for i in range(8)]
+    group = InfoBarManager.make(bars[0].position).infoBars[host]
+    pointer = group.pointer
+    assert bars[0]._waiting
+    assert set(pointer.bars) == {bar for bar in bars if not bar._waiting}
+    for bar in reversed(bars):
+        assert bar in pointer.bars
+        with qtbot.waitSignal(button.clicked), qtbot.waitSignal(bar.closedSignal):
+            qtbot.mouseClick(button, Qt.LeftButton, pos=bar.geometry().center())
+        assert not bar.isVisible()
+    assert not pointer.bars and not group
+
+
+def test_modal_window_pointer_does_not_close_notice_behind_it(qtbot, monkeypatch):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QDialog
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    host = _host(qtbot)
+    host.notification_area = host.rect
+    bar = InfoBar.info("已复制", parent=host)
+    dialog = QDialog(host, Qt.Dialog | Qt.FramelessWindowHint)
+    dialog.setGeometry(host.geometry())
+    dialog.show()
+    pos = dialog.mapFromGlobal(host.mapToGlobal(bar.geometry().center()))
+    assert dialog.rect().contains(pos)
+    qtbot.mouseClick(dialog, Qt.LeftButton, pos=pos)
+    assert bar.isVisible()
+    dialog.close()
+    bar.close()
+
+
 def test_passive_notice_preserves_underlying_target_and_layout(qtbot):
     from PyQt5.QtCore import Qt
     from PyQt5.QtWidgets import QPushButton

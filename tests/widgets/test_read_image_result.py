@@ -8,10 +8,10 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QPushButton
 
-from plugins.conversation_engine.core.conversation.message_content import content_to_markdown, ensure_content_blocks, make_tool_result_block
+from plugins.session_backend.core.conversation.message_content import content_to_markdown, ensure_content_blocks, make_tool_result_block
 from plugins.qt_frontend.contracts.message_layout import layout_items
-from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from plugins.qt_frontend.widgets.render.block_render import render_block
 from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 from plugins.qt_frontend.contracts.tool_result_view import prepare_result_view

@@ -11,8 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.conversation.message_content import (
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.message_content import (
     _default_ctx,
     counts_as_session_input,
     get_user_round_ranges,
@@ -98,7 +98,7 @@ def test_mail_envelope_survives_add_normalize_and_never_leaks_to_api():
     )
     mod = _iu.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    from plugins.conversation_engine.contracts.message_serializer import SerializeContext
+    from plugins.model_backend.contracts.message_serializer import SerializeContext
 
     ser_cls = next(
         v for v in vars(mod).values() if isinstance(v, type) and hasattr(v, "serialize") and v.__module__ == mod.__name__
@@ -379,7 +379,7 @@ class _FakeCard:
         if isinstance(self._content_data, list):
             self.append_history_blocks([{"type": "text", "text": text}])
         else:
-            from plugins.conversation_engine.core.conversation.message_content import append_text_block
+            from plugins.session_backend.core.conversation.message_content import append_text_block
             self._content_data = append_text_block(self._content_data, text)
         self.events.append(("text", text))
 
@@ -425,9 +425,9 @@ def test_render_batch_positions_mail_block_between_tool_result_and_text():
 
 def test_worker_pre_written_delivery_consumed_by_model_with_no_session_duplicate():
     """投递已预写进会话消息：worker 消费队列扔给模型 API，但不在会话列表里重复 append。"""
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     q = Queue()
     payload = {
         "role": "user",
@@ -444,7 +444,7 @@ def test_worker_pre_written_delivery_consumed_by_model_with_no_session_duplicate
         def emit(self):
             raise AssertionError("已开始预写并投递的实时通知不应再由旧 _hook_messages_updated 触发全量刷新")
 
-    worker.tool_executor = SimpleNamespace(
+    worker.tool_resources = SimpleNamespace(
         _backend=SimpleNamespace(_hook_message_queue=q, _hook_messages_updated=_Ev(), _window_id="")
     )
     worker.session_id = "sess-A"
@@ -474,3 +474,35 @@ def test_live_old_quote_uses_worker_rules_for_nested_and_incomplete_thoughts():
     rendered = plugin.render_subagent_mail_quote({"body": body})
     assert "片段" not in rendered and "前缀公开答复" in rendered
     assert "无执行结果" in plugin.render_subagent_mail_quote({"body": "<THINK>只返回思考"})
+
+
+@pytest.mark.parametrize(
+    ("token", "expected"),
+    [
+        ("thread", ["thread", "newest"]),
+        ('{"thread_id":"thread"}', ["thread", "newest"]),
+        ('{"thread_id":"thread","turn_id":"gone"}', ["gone", "thread", "newest"]),
+        ('{"thread_id":"thread","turn_id":"saved"}', ["saved"]),
+        ("missing", ["missing"]),
+    ],
+)
+def test_quote_resolves_only_matching_active_turn(token, expected):
+    mod = _load_from(SUBAGENT_DIR / "ui" / "mail_quote.py")
+    seen, shown = [], []
+
+    def logs(key):
+        seen.append(key)
+        return {"found": key in ("unrelated", "newest", "saved")}
+
+    manager = SimpleNamespace(
+        get_task_logs=logs,
+        list_active_tasks=lambda: [
+            {"thread_id": "different", "task_id": "unrelated"},
+            {"thread_id": "thread", "task_id": "newest"},
+        ],
+    )
+    mod._caps_for = lambda *a, **k: lambda method, **kw: shown.append(kw["task_id"])
+    mw = SimpleNamespace(_subagent_service=lambda: manager)
+    mod.handle_open_session(token, {"window_id": "w1", "main_widget": mw})
+    assert seen == expected
+    assert shown == ([] if token == "missing" else expected[-1:])

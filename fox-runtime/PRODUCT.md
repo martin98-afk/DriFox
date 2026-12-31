@@ -69,7 +69,7 @@ Fox Runtime 保留 pi 的核心思想，包括清晰的 agent loop、模型与�
 
 ### 声明式工具调度
 
-工具声明自己的副作用等级和并发模式。只读、互不依赖的工具调用可以并行，写入和需要锁的工具保持顺序。调度策略由 runtime 统一执行，模型不需要知道宿主是桌面还是 gateway。
+同一条模型回复中的工具默认并发执行，包括命令、文件读写和外部插件。确有先后依赖的请求应分轮发出。DriFox 主会话按实际目标为同一路径的读写和声明 ordered_calls 的同名工具排队，每次调用独立审批。完成事件实时投递，历史与下一轮模型输入均按原始调用顺序配对。
 
 ### 可恢复的审批
 
@@ -119,5 +119,5 @@ Fox Runtime 保留 pi 的核心思想，包括清晰的 agent loop、模型与�
 - `EvidenceGraph` 记录工具、运行和结论之间的证据关系
 - `RuntimePluginHost` 提供带 owner 的工具、context stage 和 hook 安装卸载
 
-当前基础设施支持通过 `ToolSpec.execution_mode="parallel"` 对一组独立工具调用并行执行。预算感知工具选择和完整 artifact 持久化仍属于后续增强，端口边界已经固定。
+独立宿主可用 `ToolSpec.execution_mode="sequential"` 声明需要独占执行的工具，前后两组调用各自并行。预算感知工具选择和完整 artifact 持久化仍属于后续增强，端口边界已经固定。
 

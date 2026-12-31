@@ -67,7 +67,7 @@ def test_generate_run_repair_and_restore(tmp_path, monkeypatch):
     _plugin(
         draft,
         "frontend_probe.py",
-        ["session.active", "session.command", "session.state", "session.events", "service.desktop-studio:layout"],
+        ["ui.slots", "session.active", "session.command", "session.state", "session.events", "service.desktop-studio:layout"],
     )
     entry = draft / "ui/__init__.py"
     original = entry.read_bytes()
@@ -158,7 +158,7 @@ def test_multi_design_choice_and_rollback(tmp_path, monkeypatch):
     _plugin(
         draft,
         "frontend_probe.py",
-        ["session.active", "session.command", "session.state", "session.events", "service.desktop-studio:layout"],
+        ["ui.slots", "session.active", "session.command", "session.state", "session.events", "service.desktop-studio:layout"],
     )
     entry = draft / "ui/__init__.py"
     write(
@@ -390,8 +390,13 @@ def test_pending_approval_returns_to_original_window(qapp):
         widget: QWidget
         health: Callable[[], bool]
 
-        def register_ui_command(self, command, name, toggle, **kwargs):
-            self.toggle = toggle
+        def __getitem__(self, key):
+            assert key == "ui.slots"
+            return self.slots
+
+        def slots(self, action, *, slot, handler, **kwargs):
+            assert action == "register" and slot == "command"
+            self.toggle = handler
 
         def inject(self, needs, setup):
             assert "session.active" in needs

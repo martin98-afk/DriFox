@@ -94,6 +94,75 @@ def test_search_and_switch_local_branch(qtbot, open_menu, repo, tmp_path, monkey
     assert reopened.list.currentItem().data(menu_mod._CHECK_ROLE)
 
 
+@pytest.mark.parametrize("confirm", [False, True], ids=["enter-cancel", "button-create"])
+def test_unmatched_branch_prefills_worktree(qtbot, open_menu, repo, tmp_path, monkeypatch, confirm):
+    """搜索无结果时沿用分支名，在用户确认前不动仓库。"""
+    from PyQt5.QtCore import QTimer
+
+    from drifox_zero.sdk import SingleInputDialog
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.resize(900, 600)
+    host.show()
+    host._current_project = "demo"
+    host._resolve_project_workdir = lambda: str(tmp_path)
+    host._switch_to_worktree = Mock()
+    monkeypatch.setattr(section, "_show_infobar", Mock())
+    monkeypatch.setattr(menu_mod, "_notify_worktree_changed", Mock())
+    menu = open_menu(host)
+    menu.search.setText("  feature/Review  ")
+    qtbot.waitUntil(lambda: menu.list.count() == 3)
+    assert menu._empty.isVisible() and "回车" in menu._empty.text()
+    target = tmp_path / ".worktrees" / "feature-Review"
+    seen = []
+
+    def inspect():
+        dialog = host.findChild(SingleInputDialog)
+        if dialog and dialog.isVisible():
+            seen.append((dialog.input.text(), target.exists()))
+            if confirm:
+                qtbot.keyClick(dialog.input, Qt.Key_Return)
+            else:
+                dialog.reject()
+
+    timer = QTimer()
+    timer.setSingleShot(True)
+    timer.timeout.connect(inspect)
+    timer.start(250)
+    if confirm:
+        qtbot.mouseClick(menu.new_worktree, Qt.LeftButton)
+    else:
+        qtbot.keyClick(menu.search, Qt.Key_Return)
+    qtbot.waitUntil(lambda: bool(seen))
+    assert seen == [("feature/Review", False)]
+    qtbot.waitUntil(lambda: not menu_mod._PENDING_CREATES, timeout=5000)
+    if confirm:
+        host._switch_to_worktree.assert_called_once_with(str(target))
+        assert repo("-C", str(target), "branch", "--show-current") == "feature/Review"
+    else:
+        host._switch_to_worktree.assert_not_called()
+        assert not target.exists() and not repo("branch", "--list", "feature/Review")
+    assert repo("branch", "--show-current") == "main"
+
+
+def test_enter_while_branches_unavailable_does_not_create(qtbot, open_menu, repo, tmp_path, monkeypatch):
+    jobs = []
+    prompt = Mock()
+    monkeypatch.setattr(menu_mod, "_prompt_new_worktree", prompt)
+    monkeypatch.setattr(section, "_WORKTREE_POOL", SimpleNamespace(start=jobs.append))
+    monkeypatch.setattr(section, "list_local_branches", lambda _: [])
+    menu = open_menu(_host(tmp_path))
+    menu.search.setText("feature/free")
+    for pending in (True, False):
+        if not pending:
+            jobs[0].run()
+        assert "回车" not in menu._empty.text()
+        qtbot.keyClick(menu.search, Qt.Key_Return)
+        assert menu.isVisible()
+        prompt.assert_not_called()
+
+
 def test_child_worktree_displays_local_branches_without_switching(qtbot, open_menu, repo, tmp_path, monkeypatch):
     host = _host(tmp_path / ".worktrees" / "topic")
     switch = Mock()

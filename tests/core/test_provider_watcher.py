@@ -23,11 +23,11 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from plugins.conversation_engine.loaders.provider_loader import (
+from plugins.model_backend.loaders.provider_loader import (
     ProviderWatcher,
     load_providers,
 )
-from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
 
 _TEST_PLUGIN = "watcher-provider-test"
@@ -47,7 +47,7 @@ def _make_provider(root: Path, provider_name: str) -> Path:
     providers_dir.mkdir(parents=True, exist_ok=True)
     py = providers_dir / f"{provider_name}.py"
     py.write_text(
-        "from plugins.conversation_engine.registries.provider_registry import ProviderDef\n"
+        "from plugins.model_backend.registries.provider_registry import ProviderDef\n"
         f"def register(registry):\n"
         f"    registry.register(ProviderDef(name={provider_name!r}, api_url='https://x/v1'))\n",
         encoding="utf-8",
@@ -176,7 +176,7 @@ class TestPreciseUnloadReload:
 
 
 def test_unchanged_scan_enumerates_each_root_once(tmp_path, monkeypatch):
-    from plugins.conversation_engine.loaders import provider_loader
+    from plugins.model_backend.loaders import provider_loader
 
     _make_provider(tmp_path, "Alpha")
     watcher = _make_watcher(tmp_path, ProviderRegistry())

@@ -1,4 +1,5 @@
 ---
+display_name: 生成会话标题
 description: 会话标题生成智能体，自动为当前对话生成简短标题。
 mode: primary
 hidden: true

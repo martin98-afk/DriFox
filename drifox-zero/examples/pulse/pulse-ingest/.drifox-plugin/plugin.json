@@ -1,0 +1,31 @@
+{
+  "name": "pulse-ingest",
+  "version": "0.1.0",
+  "type": "user",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "service.pulse-ingest:normalize"
+  ],
+  "service_contracts": {
+    "service.pulse-ingest:normalize": {
+      "summary": "校验请求记录并按请求 ID 去重",
+      "version": 1,
+      "signature": "(rows)"
+    }
+  },
+  "service_process": {
+    "actions": [
+      "normalize"
+    ],
+    "stdio": {
+      "runtime": "node",
+      "entry": "main.mjs"
+    },
+    "timeout_ms": 15000,
+    "idle_timeout_ms": 30000,
+    "restart_limit": 2
+  }
+}

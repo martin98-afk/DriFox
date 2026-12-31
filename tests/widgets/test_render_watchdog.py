@@ -155,3 +155,42 @@ class TestRenderWatchdog:
         qtbot.waitUntil(lambda: view._is_js_ready and not view._image.isNull(), timeout=10000)
         assert view.testAttribute(Qt.WA_TranslucentBackground)
         assert view._image.pixelColor(0, 0).alpha() == 0
+
+
+@pytest.mark.parametrize("text_len", [0, -1, 200])
+def test_history_text_report_supersedes_queued_probe(qtbot, text_len):
+    viewer = CodeWebViewer()
+    qtbot.addWidget(viewer)
+    viewer._is_history = True
+    viewer._streaming = False
+    viewer._markdown_text = "x" * 200
+    viewer._arm_render_watchdog()
+    viewer._live_probe_timer.start(2500)
+    gen = viewer._live_probe_gen
+    viewer.page().javaScriptConsoleMessage(0, f"pywebview_height:240|0|240|0|{text_len}|0", 0, "")
+    assert viewer._live_probe_timer.isActive() == (text_len <= 0)
+    assert viewer._live_watch_timer.isActive() == (text_len <= 0)
+    if text_len > 0:
+        viewer._on_live_probe_result(gen, "0|0|0|0|40")
+        assert viewer._live_watch_attempts == 0
+
+
+def test_new_render_cancels_old_probe_and_rearms_watch(qtbot):
+    viewer = CodeWebViewer()
+    qtbot.addWidget(viewer)
+    viewer._live_probe_timer.start(2500)
+    gen = viewer._live_probe_gen
+    viewer._arm_render_watchdog(restart=True)
+    assert viewer._live_probe_gen != gen
+    assert not viewer._live_probe_timer.isActive()
+    assert viewer._live_watch_timer.isActive()
+
+
+def test_synchronous_empty_reply_cannot_leave_probe_timer_running(qtbot, monkeypatch):
+    viewer = CodeWebViewer()
+    qtbot.addWidget(viewer)
+    viewer._markdown_text = "x" * 200
+    monkeypatch.setattr(viewer, "isVisible", lambda: True)
+    monkeypatch.setattr(viewer.page(), "runJavaScript", lambda js, cb: cb(None))
+    viewer._check_render_landed()
+    assert not viewer._live_probe_timer.isActive()

@@ -97,7 +97,7 @@ def test_enable_plugin_loads_ui(tmp_path, plugin_reload_host, monkeypatch):
         """
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 def register_ui(r: UIPluginRegistry):
-    r.register_content_renderer('plug-ui-load', 'hello', lambda d, c: 'world', priority=0)
+    r["ui.slots"]("register", slot="message:content", entry_id='hello', render_func=lambda d, c: 'world', priority=0)
 """,
         encoding="utf-8",
     )
@@ -162,7 +162,7 @@ def test_rescan_new_plugin_loads_ui(tmp_path):
         """
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 def register_ui(r: UIPluginRegistry):
-    r.register_content_renderer('new-plug', 'x', lambda d, c: '1', priority=0)
+    r["ui.slots"]("register", slot="message:content", entry_id='x', render_func=lambda d, c: '1', priority=0)
 """,
         encoding="utf-8",
     )

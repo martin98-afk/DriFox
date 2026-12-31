@@ -13,9 +13,9 @@ import pytest
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
     # 进程行为测试显式提供允许回执，不依赖显示器或用户操作。
-    monkeypatch.setattr("plugins.tool_runtime.dependencies.confirm_process", lambda *args: True)
+    monkeypatch.setattr("plugins.tool_backend.dependencies.confirm_process", lambda *args: True)
     from drifox_zero.capabilities import bootstrap
-    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_backend.capabilities.process_registry import ProcessRegistry
     from drifox_zero.capabilities.registry import CapabilityRegistry
 
     CapabilityRegistry.reset_instance()
@@ -143,7 +143,7 @@ def test_start_without_optional_kwargs():
 
 def test_registry_limit_per_plugin():
     """per-plugin 上限 8：第 9 个启动被拒，杀掉后限额恢复。"""
-    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_backend.capabilities.process_registry import ProcessRegistry
 
     registry = ProcessRegistry.get_instance()
     start = _pool({"process.start"})["process.start"]
@@ -169,7 +169,7 @@ def test_registry_limit_global():
     """全局上限 32：混多插件名填满后，任何插件再启动均被拒。"""
     from unittest.mock import MagicMock
 
-    from plugins.tool_runtime.capabilities.process_registry import ProcessRecord, ProcessRegistry
+    from plugins.tool_backend.capabilities.process_registry import ProcessRecord, ProcessRegistry
 
     registry = ProcessRegistry.get_instance()
     plugins = set()
@@ -198,7 +198,7 @@ def test_registry_limit_global():
 
 def test_kill_plugin_terminates_tree():
     """kill_plugin 树杀名下进程：pid 死亡 + 台账清空 + 幂等。"""
-    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_backend.capabilities.process_registry import ProcessRegistry
 
     registry = ProcessRegistry.get_instance()
     start = _pool({"process.start"})["process.start"]
@@ -216,7 +216,7 @@ def test_kill_plugin_terminates_tree():
 def test_kill_all_clears_everything():
     from unittest.mock import MagicMock
 
-    from plugins.tool_runtime.capabilities.process_registry import ProcessRecord, ProcessRegistry
+    from plugins.tool_backend.capabilities.process_registry import ProcessRecord, ProcessRegistry
 
     registry = ProcessRegistry.get_instance()
     start = _pool({"process.start"})["process.start"]
@@ -235,7 +235,7 @@ def test_env_whitelist_blocks_host_secret(tmp_path, monkeypatch):
     """宿主非白名单变量不进子进程环境；插件增量注入生效；白名单 PATH 可见。"""
     import json
 
-    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_backend.capabilities.process_registry import ProcessRegistry
 
     monkeypatch.setenv("PX_HOST_SECRET", "topsecret")
     marker = tmp_path / "env.json"
@@ -273,7 +273,7 @@ def test_env_whitelist_blocks_host_secret(tmp_path, monkeypatch):
 
 def test_denied_plugin_rejected_for_session():
     """deny 入会话记忆：同会话内后续 start 直接拒绝，不再弹窗（防骚扰）。"""
-    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_backend.capabilities.process_registry import ProcessRegistry
 
     registry = ProcessRegistry.get_instance()
     registry.deny("demo")
@@ -285,7 +285,7 @@ def test_denied_plugin_rejected_for_session():
 
 def test_headless_auto_approves_once():
     """无 GUI（pytest）跳过确认后 approve 入记忆：approval_state 流转正确。"""
-    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_backend.capabilities.process_registry import ProcessRegistry
 
     registry = ProcessRegistry.get_instance()
     assert registry.approval_state("demo") == "pending"
@@ -303,7 +303,7 @@ def test_headless_auto_approves_once():
 
 def test_disable_plugin_kills_registered_processes(monkeypatch):
     """plugin_manager.disable_plugin 挂接 kill_plugin：禁用即回收名下进程。"""
-    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_backend.capabilities.process_registry import ProcessRegistry
     from plugins.extension_host.managers.plugin_manager import PluginManager
 
     registry = ProcessRegistry.get_instance()
@@ -373,7 +373,56 @@ def _kill(pid: int) -> None:
 
 
 def test_confirmation_fails_closed_without_a_frontend(monkeypatch):
-    from plugins.tool_runtime.capabilities.process_core import _confirm_dialog
+    from plugins.tool_backend.capabilities.process_core import _confirm_dialog
 
-    monkeypatch.setattr("plugins.tool_runtime.dependencies.confirm_process", None)
+    monkeypatch.setattr("plugins.tool_backend.dependencies.confirm_process", None)
     assert not _confirm_dialog("test", ["executable"], "")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 独立进程组")
+def test_exit_reaps_plugin_descendant_without_touching_unrelated_child(tmp_path):
+    import psutil
+
+    from plugins.tool_backend.capabilities.process_registry import ProcessRegistry
+
+    marker = tmp_path / "grandchild"
+    unrelated = subprocess.Popen(_sleep_cmd(15))
+    script = (
+        "import pathlib,subprocess,sys,time;"
+        "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(15)']);"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid));time.sleep(15)"
+    )
+    registry = ProcessRegistry.get_instance()
+    child = None
+    try:
+        info = _pool({"process.start"})["process.start"]([sys.executable, "-c", script, str(marker)])
+        deadline = time.monotonic() + 4
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        child = psutil.Process(int(marker.read_text()))
+        assert registry.kill_all() == 1
+        assert registry.kill_all() == 0
+        assert not psutil.pid_exists(info["pid"])
+        child.wait(timeout=1)
+        assert unrelated.poll() is None
+    finally:
+        if child and child.is_running():
+            child.kill()
+        unrelated.kill()
+        unrelated.wait()
+
+
+def test_shutdown_rejects_late_process_and_allows_host_restart():
+    from plugins.tool_backend.capabilities.process_registry import ProcessRecord, ProcessRegistry
+
+    registry = ProcessRegistry.get_instance()
+    registry.shutdown()
+    with pytest.raises(RuntimeError, match="退出"):
+        registry.check_limit("probe")
+    with subprocess.Popen(_sleep_cmd(5)) as proc:
+        record = ProcessRecord("probe", "tool", proc.pid, "sleep", time.time(), proc)
+        with pytest.raises(RuntimeError, match="已回收"):
+            registry.register(record)
+        assert proc.poll() is not None
+    registry.reopen()
+    registry.check_limit("probe")

@@ -48,7 +48,7 @@ assert 'plugins.qt_frontend.main_widget' not in sys.modules
 ensure_runtime()
 assert 'PyQt5' not in sys.modules
 assert 'plugins.qt_frontend.main_widget' not in sys.modules
-assert 'plugins.conversation_engine.core.conversation.backend' not in sys.modules
+assert 'plugins.session_backend.core.conversation.backend' not in sys.modules
 ensure_registered("ui")
 ensure_registered("tool")
 assert sdk.__all__

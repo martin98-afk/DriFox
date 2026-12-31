@@ -24,7 +24,7 @@ def test_ui_module_reload(qapp, tmp_path):
         write_text_keep_eol(ui / f"part{index}.py", implementation)
     source = "\n".join(imports) + (
         "\ndef register_ui(registry):\n"
-        "    registry.register_input_button('reload-ui-benchmark', 'reload-item', tooltip=part0.label0(VERSION))\n"
+        "    registry['ui.slots']('register', slot='toolbar:input', entry_id='reload-item', tooltip=part0.label0(VERSION))\n"
     )
     write_text_keep_eol(entry, source + "VERSION = 0\n")
     times, stalls = [], []
@@ -65,7 +65,7 @@ def test_ui_dispose_and_module_collection(qapp, tmp_path, monkeypatch):
     write_text_keep_eol(
         ui / "__init__.py",
         "from .child import number\ndef register_ui(registry):\n"
-        "    registry.register_input_button('reload-ui-cleanup', 'test-cleanup', tooltip=str(number))\n",
+        "    registry['ui.slots']('register', slot='toolbar:input', entry_id='test-cleanup', tooltip=str(number))\n",
     )
     released, children, codes = [], [], []
     try:

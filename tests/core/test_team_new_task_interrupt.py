@@ -15,7 +15,7 @@ from types import MethodType, SimpleNamespace
 
 import pytest
 
-from plugins.tool_runtime.team import team_manager as tm_mod
+from plugins.tool_backend.team import team_manager as tm_mod
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
 
@@ -66,7 +66,8 @@ def test_new_task_interrupt_unblocks_team_mail(qapp, team_manager):
     backend = SimpleNamespace(
         engine_state=object(),
         stop_streaming=lambda *, timeout_ms: True,
-        create_session=lambda: SimpleNamespace(session_id="new"),
+        create_session=lambda: SimpleNamespace(session_id="new", messages=[]),
+        bind_ui_session=lambda sid, session: None,
         set_session_context=lambda x: None,
         clear_todo_list=lambda: None,
     )

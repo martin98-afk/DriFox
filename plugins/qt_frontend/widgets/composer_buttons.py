@@ -19,6 +19,14 @@ def model_button_text(model_id: str) -> str:
 class ComposerButton(QToolButton):
     """模型选择器和工具按钮共享主题色高光，保留插件原图标。"""
 
+    _popup_level = 0.0
+
+    def set_popup_progress(self, progress):
+        # 和浮层共用一条时间线，快速反向时箭头、底色和列表逐帧对齐。
+        if self._model and progress != self._popup_level:
+            self._popup_level = progress
+            self.update()
+
     def __init__(self, parent, *, model=False, inline=False):
         super().__init__(parent)
         self._model = model
@@ -72,7 +80,7 @@ class ComposerButton(QToolButton):
             painter.setOpacity(0.45)
         accent = qcolor_from_token(Colors.TEXT_ACCENT)
         base = 14 if self._model else 0
-        intensity = base + round(21 * hover) + (14 if self.isDown() else 0)
+        intensity = base + round(21 * max(hover, self._popup_level)) + (14 if self.isDown() else 0)
         if intensity or self.hasFocus():
             rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
             fill = QLinearGradient(rect.topLeft(), rect.bottomRight())
@@ -93,12 +101,13 @@ class ComposerButton(QToolButton):
     def _draw_content(self, painter, hover):
         lift = hover if Animations.motion_enabled() else 0.0
         if self._model:
-            # 选模面板向上展开，箭头随悬停轻抬。
-            x, y = self.width() - 13, self.height() / 2 - lift
-            ink = qcolor_from_token(Colors.TEXT_ACCENT if hover > 0.5 else Colors.TEXT_SECONDARY)
+            painter.translate(self.width() - 13, self.height() / 2 - lift * (1 - self._popup_level))
+            painter.rotate(180 * self._popup_level)
+            active = max(hover, self._popup_level) > 0.5
+            ink = qcolor_from_token(Colors.TEXT_ACCENT if active else Colors.TEXT_SECONDARY)
             painter.setPen(QPen(ink, 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             painter.setBrush(Qt.NoBrush)
-            painter.drawPolyline(QPolygonF([QPointF(x - 3.5, y + 1.5), QPointF(x, y - 2), QPointF(x + 3.5, y + 1.5)]))
+            painter.drawPolyline(QPolygonF([QPointF(-3.5, 1.5), QPointF(0, -2), QPointF(3.5, 1.5)]))
         else:
             painter.translate(0, 0 if self.isDown() else -lift)
             if self.isEnabled():
@@ -114,32 +123,45 @@ class ComposerButton(QToolButton):
                 painter.drawText(self.rect().adjusted(x + size + 4, 0, -4, 0), Qt.AlignVCenter | Qt.AlignLeft, text)
 
 
+def _paperclip_path():
+    path = QPainterPath(QPointF(5.5, 14))
+    path.lineTo(5.5, 8)
+    path.arcTo(QRectF(5.5, 1.5, 13, 13), 180, -180)
+    path.lineTo(18.5, 18)
+    path.arcTo(QRectF(9.5, 13.5, 9, 9), 0, -180)
+    path.lineTo(9.5, 8)
+    path.arcTo(QRectF(9.5, 5.5, 5, 5), 180, -180)
+    path.lineTo(14.5, 17)
+    return path
+
+
+_PAPERCLIP = _paperclip_path()
+
+
+def draw_paperclip(painter, center, size, ink):
+    """以相同的回形针标识附件按钮和拖放提示。"""
+    painter.save()
+    painter.translate(center)
+    painter.rotate(40)
+    painter.scale(size / 24, size / 24)
+    painter.translate(-12, -12)
+    painter.setBrush(Qt.NoBrush)
+    painter.setPen(QPen(ink, 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.drawPath(_PAPERCLIP)
+    painter.restore()
+
+
 class AttachmentButton(ComposerButton):
     """回形针轮廓使用当前主题的文字颜色。"""
 
     def __init__(self, parent):
         super().__init__(parent)
         self.setAccessibleName("添加附件")
-        self.setToolTip("添加附件（可多选，也可以直接拖入文件）")
-        path = QPainterPath(QPointF(5.5, 14))
-        path.lineTo(5.5, 8)
-        path.arcTo(QRectF(5.5, 1.5, 13, 13), 180, -180)
-        path.lineTo(18.5, 18)
-        path.arcTo(QRectF(9.5, 13.5, 9, 9), 0, -180)
-        path.lineTo(9.5, 8)
-        path.arcTo(QRectF(9.5, 5.5, 5, 5), 180, -180)
-        path.lineTo(14.5, 17)
-        self._clip_path = path
+        self.setToolTip("添加附件（可多选，也可以把文件拖到对话窗口）")
 
     def _draw_content(self, painter, hover):
-        painter.translate(self.width() / 2, self.height() / 2)
-        painter.rotate(40)
-        painter.scale(0.82, 0.82)
-        painter.translate(-12, -12)
         ink = qcolor_from_token(Colors.TEXT_ACCENT if hover > 0.5 else Colors.TEXT_SECONDARY)
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(ink, 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        painter.drawPath(self._clip_path)
+        draw_paperclip(painter, QRectF(self.rect()).center(), 0.82 * 24, ink)
 
 
 class EffortButton(ComposerButton):

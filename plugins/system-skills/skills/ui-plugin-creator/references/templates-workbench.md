@@ -2,7 +2,7 @@
 
 > 何时读：在右侧工作台加常驻内容页时；先读 §11.3 分清 workbench_tab vs workspace_page。
 > 前置依赖：architecture.md（UI 架构总览）。
-> 产出：register_workbench_tab 注册 + 页面 widget。
+> 产出：workbench:page 注册 + 页面 widget。
 
 ## 十一、右侧工作台页模板（workbench_tab）
 
@@ -18,11 +18,12 @@ def register_ui(registry) -> None:
     try:
         from ._my_page import MyWorkbenchPage
 
-        registry.register_workbench_tab(
-            plugin_name=PLUGIN_NAME,
-            page_id="my_page",          # 同 page_id 高优先级覆盖；"worktree"/"artifacts" 是保留槽位 id
+        registry["ui.slots"](
+            "register",
+            slot="workbench:page",
+            entry_id="my_page",
             label="我的页面",
-            widget_class=MyWorkbenchPage,   # QWidget 子类，懒实例化
+            widget_class=MyWorkbenchPage,
             priority=10,
             metadata={"source": "system"},
         )
@@ -44,7 +45,7 @@ def register_ui(registry) -> None:
 
 ### 11.3 workbench_tab vs workspace_page（别选错扩展点）
 
-| | `register_workbench_tab` | `register_workspace_page` |
+| | `workbench:page` | `workspace:page` |
 |---|---|---|
 | 落位 | 右侧工作台 tab 面板（Tab 侧栏切换） | 工作区页面槽（WorkspacePage） |
 | 保留 id | `worktree` / `artifacts` | 无保留 id，order_hint 升序排布 |
@@ -54,7 +55,7 @@ def register_ui(registry) -> None:
 ### 11.4 验证清单
 
 ```
-1. 页出现在右侧工作台，label 正确？            → register_workbench_tab
+1. 页出现在右侧工作台，label 正确？            → workbench:page
 2. 切到页时无卡顿（数据未阻塞构造）？          → 懒加载/异步（patterns.md §3）
 3. 插件卸载后槽位显示占位页，无崩溃？          → 主程序行为，注册失败降级
 4. 保留槽位 id 冲突时优先级行为正确？          → worktree/artifacts 同 id 覆盖规则

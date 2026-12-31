@@ -5,6 +5,7 @@ from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
+from PyQt5 import sip
 from PyQt5.QtCore import QProcess, Qt
 from PyQt5.QtGui import QImage, QPainter
 
@@ -208,6 +209,7 @@ def test_belly_and_curled_tail_form_a_single_silhouette():
 def settings():
     return SimpleNamespace(
         ui_startup_animation=SimpleNamespace(value="system/fox-startup"),
+        ui_early_entry=SimpleNamespace(value=False),
         disabled_plugins=SimpleNamespace(value=[]),
         enabled_plugins=SimpleNamespace(value=[]),
         disabled_plugin_components=SimpleNamespace(value=[]),
@@ -253,6 +255,12 @@ def test_user_plugin_discovery_replacement_and_exit(tmp_path, monkeypatch, qapp,
     settings.enabled_plugins.value = ["sample"]
     assert resolve_animation(settings) == entry.resolve()
 
+    from plugins.qt_frontend.dependencies import ui_sources
+
+    assert ui_sources.animation_entry(entry) == entry.resolve()
+    assert ui_sources.animation_entry(root / "ui" / "__init__.py") is None
+    assert ui_sources.animation_entry(tmp_path / "outside/startup_animation/__init__.py") is None
+
     shows = []
     intro = StartupAnimation(qapp, entry)
     intro.show_after_playback(lambda: shows.append(True))
@@ -265,12 +273,78 @@ def test_user_plugin_discovery_replacement_and_exit(tmp_path, monkeypatch, qapp,
 
     write_text_keep_eol(manifest, '{"name":"sample","api_version":999}')
     assert resolve_animation(settings) is None
+    assert ui_sources.animation_entry(entry) is None
+
+
+def test_default_intro_waits_for_the_entire_fox_animation(settings, qapp, qtbot, monkeypatch, tmp_path):
+    from PyQt5.QtCore import QElapsedTimer
+
+    from plugins.foundation.utils.config import Settings
+
+    from plugins.foundation.utils.config_items import QConfig
+
+    class IntroSettings(QConfig):
+        ui_early_entry = Settings.ui_early_entry
+
+    assert Settings.ui_early_entry.defaultValue is False
+    config_path = tmp_path / "app.config"
+    write_text_keep_eol(config_path, '{"UI":{"StartupAnimation":"system/fox-startup","FullStartupAnimation":false}}')
+    prefs = IntroSettings()
+    prefs.load(config_path)
+    assert prefs.ui_early_entry.value is False
+    settings.ui_early_entry = prefs.ui_early_entry
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    clock = QElapsedTimer()
+    clock.start()
+    intro = start_animation(qapp, settings)
+    shows = []
+    intro.show_after_playback(lambda: shows.append(clock.elapsed()))
+    qtbot.waitUntil(lambda: intro._process.state() == QProcess.Running, timeout=3000)
+    intro.desktop_ready()
+    assert not shows
+    qtbot.waitUntil(lambda: bool(shows), timeout=8000)
+    assert len(shows) == 1 and shows[0] >= fox.DURATION_MS
+    assert intro._process.exitStatus() == QProcess.NormalExit
+    assert intro._process.exitCode() == 0
+
+
+def test_ready_shows_window_once_and_finishes_intro_normally(settings, qapp, qtbot, monkeypatch):
+    settings.ui_early_entry.value = True
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    intro = start_animation(qapp, settings)
+    shows = []
+    intro.show_after_playback(lambda: shows.append(True))
+    qtbot.waitUntil(lambda: intro._process.state() == QProcess.Running, timeout=3000)
+    qtbot.wait(300)
+    assert not shows
+    intro.desktop_ready()
+    intro.desktop_ready()
+    assert shows == [True]
+    qtbot.waitUntil(lambda: intro._process.state() == QProcess.NotRunning, timeout=2000)
+    assert intro._process.exitStatus() == QProcess.NormalExit
+    assert intro._process.exitCode() == 0
+    assert shows == [True]
+
+
+def test_late_playback_signals_after_process_teardown(qapp, monkeypatch, tmp_path):
+    # 模拟 Qt 退出时，QProcess 的原生对象先于排队的 finished/errorOccurred 释放。
+    monkeypatch.setattr(QProcess, "start", lambda *_: None)
+    intro = StartupAnimation(qapp, tmp_path / "intro.py")
+    shows = []
+    intro.show_after_playback(lambda: shows.append(True))
+    sip.delete(intro._process)
+    intro.reveal()
+    intro.cancel()
+    assert intro._show is None
+    assert not shows
 
 
 def test_timeout_reveals_once_and_reaps_process(settings, qapp, qtbot):
     intro = StartupAnimation(qapp, resolve_animation(settings))
     shows = []
     intro.show_after_playback(lambda: shows.append(True))
+    intro.desktop_ready()
+    assert not shows
     intro._timeout.start(60)
     qtbot.waitUntil(lambda: intro._process.state() == QProcess.NotRunning, timeout=3000)
     assert shows == [True]
@@ -295,6 +369,13 @@ def test_appearance_selection_is_persisted(settings, monkeypatch):
     assert row["options"] == choices
     LLMSettingsCard._appearance_writers(card)["startup_animation"]("user/sample")
     settings.set.assert_called_once_with(settings.ui_startup_animation, "user/sample", save=True)
+    assert next(row for row in rows if row["key"] == "early_entry")["type"] == "switch"
+    settings.set.reset_mock()
+    card._write_early_entry = LLMSettingsCard._write_early_entry.__get__(card)
+    LLMSettingsCard._appearance_writers(card)["early_entry"]("false")
+    settings.set.assert_not_called()
+    LLMSettingsCard._appearance_writers(card)["early_entry"]("true")
+    settings.set.assert_called_once_with(settings.ui_early_entry, True, save=True)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS 的启动面板默认在应用失焦时隐藏")
@@ -305,6 +386,22 @@ def test_macos_player_keeps_showing_when_main_process_takes_focus(qtbot):
     assert player.testAttribute(Qt.WA_MacAlwaysShowToolWindow)
     assert player.testAttribute(Qt.WA_ShowWithoutActivating)
     assert player.windowFlags() & Qt.WindowDoesNotAcceptFocus
+
+
+def test_player_is_forced_topmost(qtbot, monkeypatch):
+    player = _Player(fox)
+    qtbot.addWidget(player)
+    if sys.platform == "darwin":
+        # macOS：Qt.SplashScreen 原生层级已是 NSPopUpMenuWindowLevel(101)，
+        # 加 WindowStaysOnTopHint 会被 Qt 反降到 NSModalPanelWindowLevel(8)。
+        assert not (player.windowFlags() & Qt.WindowStaysOnTopHint)
+    else:
+        assert player.windowFlags() & Qt.WindowStaysOnTopHint
+
+    calls = []
+    monkeypatch.setattr(_Player, "_force_topmost", lambda self: calls.append(self))
+    player.show()
+    assert calls == [player]
 
 
 def test_skip_and_render_error_close_the_player(qtbot):

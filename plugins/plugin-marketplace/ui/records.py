@@ -12,51 +12,13 @@
 """
 
 import json
-import os
-import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
-
-def _drifox_dir() -> Path:
-    """获取应用数据目录（与 plugins.foundation.utils.utils.get_app_data_dir 保持一致，开发环境解析为绝对路径）
-
-    开发环境: 仓库根/.drifox（基于 __file__ 定位，脱离可变 cwd）
-    PyInstaller打包: ~/.drifox（用户 home 目录，可写）
-    macOS .app: ~/Library/Application Support/Drifox/.drifox
-
-    注意：相对路径 Path(".drifox") 会在每次文件操作时按当前 cwd 解析；
-    Windows 原生 QFileDialog 会静默改变进程 cwd，导致相对路径被解析到
-    错误目录而 FileNotFoundError。开发环境改为基于 __file__ 定位仓库根，
-    返回绝对路径，彻底脱离 cwd 依赖。
-    """
-    if override := os.environ.get("DRIFOX_DATA_DIR"):
-        return Path(override).resolve()
-    if not hasattr(sys, "_MEIPASS") and not getattr(sys, "frozen", False):
-        here = Path(__file__).resolve()
-        root = here.parent
-        for _ in range(8):
-            if (root / ".git").exists():
-                return root / ".drifox"
-        return here.parents[3] / ".drifox"
-    if sys.platform == "darwin":
-        try:
-            from AppKit import NSApplicationSupportDirectory, NSFileManager, NSUserDomainMask
-
-            paths = NSFileManager.defaultManager().URLsForDirectory_inDomains_(
-                NSApplicationSupportDirectory, NSUserDomainMask
-            )
-            if paths:
-                app_support_path = paths[0].fileSystemRepresentation().decode("utf-8")
-                app_support = Path(app_support_path) / "Drifox"
-                app_support.mkdir(parents=True, exist_ok=True)
-                return app_support / ".drifox"
-        except Exception:
-            pass
-    return Path.home() / ".drifox"
+from .paths import _drifox_dir
 
 
 class MarketplaceRecords:

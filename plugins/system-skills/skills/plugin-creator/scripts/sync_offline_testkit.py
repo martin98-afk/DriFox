@@ -30,6 +30,7 @@ def main():
         path.relative_to(engine).as_posix(): path.read_text(encoding="utf-8")
         for path in sorted((engine / "drifox_zero").rglob("*.py"))
     }
+    sources["drifox_zero/node.cjs"] = (engine / "drifox_zero/node.cjs").read_text(encoding="utf-8")
     declarations = {"provides": {}, "surfaces": {}}
     for plugin in bundled().values():
         for key, items in declarations.items():
@@ -54,11 +55,29 @@ def main():
         "",
         "",
         "class PanelRegistry:",
-        "    def __init__(self):",
+        "    def __init__(self, plugin='demo'):",
+        "        self.plugin = plugin",
         "        self._card_inline_panels = {}",
+        "",
+        "    def __getitem__(self, key):",
+        "        if key != 'ui.slots':",
+        "            raise KeyError(key)",
+        "        return self._slots",
+        "",
+        "    def _slots(self, action, *, slot='', entry_id='', **kwargs):",
+        "        if action == 'list':",
+        "            return [{'id': 'message:inline', 'required': ['widget_class']}]",
+        "        if slot != 'message:inline' or not entry_id:",
+        "            raise ValueError(slot)",
+        "        if action == 'unregister':",
+        "            return self._card_inline_panels.pop(entry_id, None) is not None",
+        "        if action != 'register' or entry_id in self._card_inline_panels:",
+        "            raise ValueError(entry_id)",
+        "        self._add(self.plugin, entry_id, **kwargs)",
+        "        return True",
     ]
     for name in ("register_card_inline_panel", "get_card_inline_panel", "get_card_inline_panels"):
-        parts.extend(["", "    " + ast.get_source_segment(ui, methods[name])])
+        parts.extend(["", "    " + ast.get_source_segment(ui, methods[name]).replace("def register_card_inline_panel(", "def _add(")])
     sources["panel_registry.py"] = "\n".join(parts) + "\n"
     provisional = sorted(name for name in sdk.__all__ if sdk.sdk_stability(name) == "provisional")
     sdk_doc = skill / "references/sdk-provisional.md"

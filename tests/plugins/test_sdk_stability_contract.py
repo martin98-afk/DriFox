@@ -69,3 +69,19 @@ def test_getattr_raises_for_unknown():
 
     with pytest.raises(AttributeError):
         sdk.definitely_not_a_symbol
+
+
+def test_worker_owned_team_manager_is_not_exported_as_a_local_class():
+    """团队由 Worker 服务持有，SDK 不应复活无授权、可本地实例化的旧类型。"""
+    from drifox_zero import sdk
+    from drifox_zero.application import _resolve
+
+    assert "TeamManager" not in sdk.__all__
+    assert sdk.sdk_stability("TeamManager") == "unknown"
+    with pytest.raises(AttributeError):
+        getattr(sdk, "TeamManager")
+    # 防止以后只从 SDK 索引删名、却把可裸访问的内部类重新加进接口。
+    team_members = _resolve("service.tool_service:team_members")
+    with pytest.raises(KeyError):
+        team_members("TeamManager")
+    assert callable(team_members("member_label"))

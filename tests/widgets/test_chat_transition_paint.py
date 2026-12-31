@@ -37,6 +37,7 @@ def test_fade_preserves_composite_before_revealing_new_chat(qtbot, monkeypatch):
     assert cover.testAttribute(Qt.WA_TransparentForMouseEvents)
     assert cover.graphicsEffect() is None
     cover._fade_anim.pause()
+    assert cover._fade_anim.duration() == Animations.PRESS_MS
     assert cover._frame.devicePixelRatioF() == 2
     assert pixels() == before
     cover._fade_anim.setCurrentTime(cover._fade_anim.duration() // 3)
@@ -49,6 +50,28 @@ def test_fade_preserves_composite_before_revealing_new_chat(qtbot, monkeypatch):
     for old, blend, new in zip(before, mid, after):
         for a, b, c in zip(old, blend, new):
             assert abs(a * opacity + c * (1 - opacity) - b) <= 3
+    assert gate._fading is None and cover.isHidden()
+
+
+def test_viewport_resize_covers_new_pixels_and_ends_stale_fade(qtbot, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    viewport = QWidget()
+    qtbot.addWidget(viewport)
+    viewport.resize(220, 100)
+    viewport.show()
+    gate = HistoryFirstPaintGate(lambda: viewport, lambda: None, lambda *_: None)
+    frame = QPixmap(viewport.size())
+    frame.fill(QColor("#0077aa"))
+    gate.begin("resize", frame)
+    cover = gate._cover
+    assert cover is not None
+    viewport.resize(340, 180)
+    assert cover.geometry() == viewport.rect()
+    image = viewport.grab().toImage()
+    assert image.pixelColor(10, 10) == QColor("#0077aa")
+    assert image.pixelColor(image.width() - 1, image.height() - 1) == cover._background
+    assert gate.reveal(animate=True) and gate._fading is cover
+    viewport.resize(240, 90)
     assert gate._fading is None and cover.isHidden()
 
 

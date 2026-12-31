@@ -19,7 +19,8 @@ def test_command_query_reinterprets_type_tokens_and_refreshes_catalog(qtbot, mon
         card.load_items(query)
         return [entry["name"] for entry in card._filtered_items]
 
-    assert names("#ski") == []
+    assert names("#skx") == []
+    assert names("#ski") == ["#skill"]  # 尚未写完时只补全分类，不展开分类下的条目。
     assert names("#skill 查") == ["beta"]
     assert names("#skill 查 #agent") == ["beta", "Gamma"]
     assert names("项目&历史|gamma") == ["beta", "Gamma"]

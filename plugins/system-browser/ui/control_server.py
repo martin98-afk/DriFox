@@ -8,7 +8,7 @@ from typing import Any
 from PyQt5 import sip
 
 
-# 复用 external_open 的主线程派发器（install_redirect 时已在主线程创建）
+# 复用 external_open 的主线程派发器（注册浏览器能力时已在主线程创建）
 from .external_open import _get_dispatcher
 
 

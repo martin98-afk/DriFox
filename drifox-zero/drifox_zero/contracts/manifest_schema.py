@@ -38,9 +38,11 @@ SPEC: Dict[str, tuple] = {
 _FIELD_TYPES = {"bool": bool, "dict": dict, "list": list, "str": str, "int": int}
 _COMPONENTS = {"services"}
 _ROOT_FILES = {".drifox-plugin"}
+_FILE_COMPONENTS = set()
 for _item in installed().values():
     _COMPONENTS.update(_item["system_services"].get("components", {}))
     _ROOT_FILES.update(_item["system_services"].get("root_files", {}))
+    _FILE_COMPONENTS.update(_item["system_services"].get("root_files", {}).values())
     for _field, _type in _item["system_services"].get("manifest_fields", {}).items():
         if _field in SPEC:
             raise ValueError(f"清单字段冲突 {_field}")
@@ -111,7 +113,8 @@ def validate_manifest(manifest: dict, source: str = "", fallback_name: Optional[
             segments = path.lower().split("/") if isinstance(path, str) else [""]
             if (
                 any(s in ("", ".", "..") or "\\" in s or ":" in s or "*" in s for s in segments)
-                or segments[0] in _COMPONENTS
+                # 根文件型组件只保留配置文件名，同名目录可以存放服务实现。
+                or (segments[0] in _COMPONENTS and segments[0] not in _FILE_COMPONENTS)
                 or segments[0] in _ROOT_FILES
                 or not isinstance(targets, list)
                 or not targets

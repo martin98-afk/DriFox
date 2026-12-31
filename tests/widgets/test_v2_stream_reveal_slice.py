@@ -25,6 +25,8 @@ import pytest
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QApplication
 
+from tests.widgets.card_skeleton_source import skeleton_source
+
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
 from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
@@ -272,8 +274,7 @@ def test_tool_container_has_live_text_style():
     ``#content-placeholder`` 选择器下 → 命不中工具区 → 模型输出的换行被
     HTML 折叠，整段思考挤成一长串（截图实证）。
     """
-    src = __import__("pathlib").Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
-    code = src.read_text(encoding="utf-8")
+    code = skeleton_source()
     i = code.find("#tool-content .v2-live-text.think-compact {{")
     assert i > 0, "缺少 #tool-content .v2-live-text 样式规则"
     block = code[i : code.find("}}", i)]
@@ -300,9 +301,9 @@ def test_tail_refresh_emits_js(monkeypatch):
 
 def test_tail_html_reuses_interactive_fence_nodes():
     """尾部重渲不得通过 innerHTML 销毁已装配的 widget iframe。"""
-    root = __import__("pathlib").Path(__file__).resolve().parents[2]
-    src = root / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
-    code = src.read_text(encoding="utf-8")
+    from plugins.qt_frontend.widgets.card_render_core import _SKELETON_CACHE_VERSION
+
+    code = skeleton_source()
     i = code.find("window._replaceLiveTailHtml = function")
     j = code.find("window._v2LiveSplit = function", i)
     assert i > 0 and j > i
@@ -311,9 +312,7 @@ def test_tail_html_reuses_interactive_fence_nodes():
     assert "moveBefore" in seg
     assert "live.innerHTML = html" not in seg
 
-    core = (root / "plugins/qt_frontend/widgets/card_render_core.py").read_text(encoding="utf-8")
-    version_line = next(line for line in core.splitlines() if line.startswith("_SKELETON_CACHE_VERSION = "))
-    assert int(version_line.split("=", 1)[1].strip()) >= 157, "骨架函数变化必须使旧缓存失效"
+    assert _SKELETON_CACHE_VERSION >= 157, "骨架函数变化必须使旧缓存失效"
 
 
 def test_open_widget_fence_source_is_not_revealed(monkeypatch):
@@ -364,8 +363,7 @@ def test_open_widget_placeholder_stays_until_fence_closes(monkeypatch):
 
 def test_reveal_js_declares_report_throttle():
     """_v2tw 队列必须带高度上报节流常量（40ms，与 v1 _twStep 同口径）。"""
-    src = __import__("pathlib").Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
-    code = src.read_text(encoding="utf-8")
+    code = skeleton_source()
     assert "REPORT_MS: 40" in code
     assert "reportHeightDebounced" in code
     # 揭示步进函数必须真的调用上报
@@ -378,8 +376,7 @@ def test_reveal_js_declares_report_throttle():
 
 def test_skeleton_has_all_new_hooks():
     """新骨架必须注册全部新函数：缺一个就是静默失效（runJavaScript 无回调）。"""
-    src = __import__("pathlib").Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
-    code = src.read_text(encoding="utf-8")
+    code = skeleton_source()
     for fn in (
         "window._v2tw",
         "window._v2LiveStep",
@@ -398,8 +395,7 @@ def test_live_split_initializes_embedded_fences():
     缺失时容器插进 DOM 却没人 init → 图表区空白到下一次整块正式化
     （用户可见「切出来的图表空一块」）。
     """
-    src = __import__("pathlib").Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
-    code = src.read_text(encoding="utf-8")
+    code = skeleton_source()
     i = code.find("window._v2LiveSplit = function")
     j = code.find("window._v2ScrollSnap", i)
     assert i > 0 and j > i

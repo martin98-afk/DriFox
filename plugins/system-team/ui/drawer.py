@@ -1,6 +1,6 @@
 """团队会话与发起会话共用输入区的一个抽屉位置。"""
 
-from collections import Counter, defaultdict
+from collections import Counter
 
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QRect, QSize, Qt, QTimer
@@ -20,11 +20,18 @@ from PyQt5.QtWidgets import (
     QStyledItemDelegate,
 )
 
-from drifox_zero.sdk import AppIcon, Colors, TeamManager, font_size_css, get_unified_scrollbar_style, parse_color
+from drifox_zero.sdk import AppIcon, Colors, font_size_css, get_unified_scrollbar_style, parse_color
 from drifox_zero.sdk import get_unified_font
 from drifox_zero.sdk import scale_font_size
 from drifox_zero.sdk import stable_text_hue as _stable_text_hue
 from drifox_zero.sdk import Member, TeamMemberTray
+
+
+def _team_reader():
+    from drifox_zero.sdk import caps_for
+
+    reader = caps_for("team.read", surface="ui")
+    return reader() if reader else None
 
 
 def session_id(window):
@@ -467,36 +474,37 @@ class TeamDrawers:
         if not sid:
             return ""
         try:
-            tm = TeamManager.get_instance()
-            return (tm.get_member_run_id(sid) or "") if tm.is_team_member(sid) else ""
+            tm = _team_reader()
+            return (tm.get_member_run_id(sid) or "") if tm is not None and tm.is_team_member(sid) else ""
         except Exception:
             return ""
 
-    def _session_state(self, sid: str) -> str:
-        """成员会话状态（_ai_state 口径：idle/thinking/streaming/question/error）。"""
-        cur = self.host.get_current_window()
-        if sid and session_id(cur) == sid:
-            st = getattr(cur, "_ai_state", "idle") or "idle"
-            if st != "idle":
-                return st
-        try:
-            from drifox_zero.sdk import caps_for
+    def _session_states(self) -> dict[str, str]:
+        """一次抽屉刷新只读取一次活动表，前台会话的即时状态优先。"""
+        from drifox_zero.sdk import caps_for
 
+        try:
             activity = caps_for("conversation.activity", surface="ui")
-            if activity:
-                return activity["states"]().get(sid, "idle")
+            states = dict(activity["states"]()) if activity else {}
         except Exception:
-            pass
-        return "idle"
+            states = {}
+        cur = self.host.get_current_window()
+        state = getattr(cur, "_ai_state", "idle") or "idle"
+        if state != "idle" and (sid := session_id(cur)):
+            states[sid] = state
+        return states
 
     def _member_rows(self, rid: str):
         """把当前 run 的成员（session_id）投影成 TeamMemberTray 的 Member 元组。"""
         try:
-            records = TeamManager.get_instance().get_members(run_id=rid) or []
+            manager = _team_reader()
+            records = manager.get_members(run_id=rid) if manager else None
         except Exception:
-            records = []
+            return ()
+        if not records:
+            return ()
+        states = self._session_states()
         counts = Counter(str(m.get("agent_name") or "") for m in records)
-        cur_sid = session_id(self.host.get_current_window())
         members = []
         reader = _permission_reader() if hasattr(Member, "detail") else None
         for m in sorted(records, key=lambda x: str(x.get("agent_name") or "") != "leader"):
@@ -505,7 +513,7 @@ class TeamDrawers:
             if not role or not mid:
                 continue
             name = role if counts[role] == 1 else f"{role} · {mid[:6]}"
-            state = self._session_state(mid)
+            state = states.get(mid, "idle")
             fields = {}
             if detail := _member_detail(reader, mid):
                 fields["detail"] = detail
@@ -515,7 +523,8 @@ class TeamDrawers:
 
     def _origin_session(self, rid: str) -> str:
         try:
-            return str(TeamManager.get_instance().origin_session(rid) or "")
+            manager = _team_reader()
+            return str(manager.origin_session(rid) or "") if manager is not None else ""
         except Exception:
             return ""
 
@@ -547,13 +556,13 @@ class TeamDrawers:
         """从发起会话进入团队（切到 leader 会话）。"""
         if not rid:
             return False
-        manager = TeamManager.get_instance()
+        manager = _team_reader()
         current = self.host.get_current_window()
         cur_sid = session_id(current)
         if self._member_run_id(cur_sid) == rid:
             self.host._show_conversation_view()
             return True
-        if not cur_sid or manager.origin_session(rid) != cur_sid or self._member_run_id(cur_sid):
+        if not manager or not cur_sid or manager.origin_session(rid) != cur_sid or self._member_run_id(cur_sid):
             return False
         leader = ""
         try:
@@ -573,19 +582,10 @@ class TeamDrawers:
         return self._member_run_id(session_id(self.host.get_current_window())) == rid
 
     def dispatch(self, sid, rid, leader, text):
-        manager = TeamManager.get_instance()
-        win = self.host.get_current_window()
-        cur_sid = session_id(win)
-        if not sid or not text or cur_sid != sid or manager.origin_session(rid) != sid:
-            return False
-        if self._member_run_id(cur_sid) or manager.is_team_member(cur_sid):
-            return False
-        if manager.get_leader_window_id(run_id=rid) != leader:
-            return False
-        role = manager.get_member_agent_name(leader)
-        if not role:
-            return False
-        return bool(manager.send_task(cur_sid, "user", role + "@" + leader, text, to_run_id=rid, origin_session=sid))
+        from drifox_zero.sdk import pool_for
+
+        pool = pool_for(surface="ui", host=self.host.get_current_window())
+        return bool(pool and "team.dispatch" in pool and pool["team.dispatch"](sid, rid, leader, text))
 
     def tracks(self, window):
         rid = self._member_run_id(session_id(window))
@@ -606,9 +606,9 @@ class TeamDrawers:
             if not rows:
                 return None
             try:
-                manager = TeamManager.get_instance()
-                tray.pinned_window_id = manager.get_leader_window_id(run_id=rid)
-                tray.can_return = bool(manager.origin_session(rid))
+                manager = _team_reader()
+                tray.pinned_window_id = manager.get_leader_window_id(run_id=rid) if manager else ""
+                tray.can_return = bool(manager and manager.origin_session(rid))
             except Exception:
                 tray.pinned_window_id = ""
                 tray.can_return = False
@@ -619,21 +619,25 @@ class TeamDrawers:
             return tray
         # 发起会话（非成员）：展示本会话发起的团队列表
         try:
-            links = TeamManager.get_instance().origin_runs(cur_sid)
+            manager = _team_reader()
+            if manager is None:
+                return None
+            links = manager.origin_runs(cur_sid)
         except Exception:
-            links = {}
+            return None
         if not links:
             return None
+        activity = self._session_states()
         runs = {}
         for run, info in links.items():
             try:
-                records = TeamManager.get_instance().get_members(run_id=run) or []
+                records = manager.get_members(run_id=run) or []
             except Exception:
                 records = []
             member_ids = [str(m.get("window_id") or "") for m in records if m.get("window_id")]
             if not member_ids and not info.get("reply"):
                 continue
-            states = {self._session_state(mid) for mid in member_ids}
+            states = {activity.get(mid, "idle") for mid in member_ids}
             state = next(
                 (
                     v
@@ -648,7 +652,7 @@ class TeamDrawers:
                 None,
             )
             try:
-                leader = TeamManager.get_instance().get_leader_window_id(run_id=run)
+                leader = manager.get_leader_window_id(run_id=run)
             except Exception:
                 leader = ""
             if leader not in member_ids:

@@ -59,7 +59,7 @@ def test_public_alias_identity():
 def test_no_host_object_in_sdk():
     import drifox_zero.sdk as sdk
 
-    for banned in ("main_widget", "backend", "tool_executor", "session_manager"):
+    for banned in ("main_widget", "backend", "tool_resources", "session_manager"):
         assert banned not in sdk.__all__
 
 

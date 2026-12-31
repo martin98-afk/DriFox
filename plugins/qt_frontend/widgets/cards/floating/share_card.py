@@ -287,12 +287,6 @@ def _export_html(messages: List[Dict], record: Dict = None) -> str:
 
     # ── 主题色（与 in-app 消息卡片一致）──
     theme = current_theme()
-    try:
-        from ....utils.theme_manager import theme_manager as _tm
-
-        is_light = bool(_tm.is_light_theme())
-    except Exception:
-        is_light = False
 
     def _pick(key: str, fallback: str) -> str:
         v = theme.get(key)

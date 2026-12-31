@@ -19,22 +19,30 @@ import os
 import re
 import types
 
-from PyQt5.QtCore import QObject, QThreadPool, Qt, QUrl, pyqtSignal
-from PyQt5.QtGui import QImage, QImageReader, QPixmap
+from PyQt5.QtCore import QBuffer, QByteArray, QIODevice, QObject, QSize, QThreadPool, Qt, QUrl, pyqtSignal
+from PyQt5.QtGui import QImage, QImageIOHandler, QImageReader, QPixmap
 
 from ..dependencies import constants
+from .attachment_media import is_video
 
 _IMAGE_EXTS = frozenset(constants.IMAGE_EXTENSIONS) | {".svg"}
 
-# Markdown ![alt](url) 与 <img src="...">
+# 排除示例代码，兼容生成器用尖括号包裹的路径和正文中带空格、括号的绝对路径。
+_CODE_RE = re.compile(r"^ {0,3}(```|~~~).*?(?:^ {0,3}\1|\Z)|`[^`\n]+`", re.MULTILINE | re.DOTALL)
 _MD_IMAGE_RE = re.compile(
-    r"!\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^\s)\n]+))(?:\s+[\"'][^\"'\n]*[\"'])?\s*\)"
+    r"!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|((?:[A-Za-z]:[\\/]|/)(?:[^()\n]|\([^()\n]*\))+?|[^\s)\n]+))"
+    r"(?:\s+[\"'][^\"'\n]*[\"'])?\s*\)"
 )
+_HTML_IMG_START = re.compile(r"<img\b", re.IGNORECASE)
 _HTML_IMG_RE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*([\"'])(.*?)\1", re.IGNORECASE | re.DOTALL)
 
 
 def _data_digest(uri: str) -> str:
-    return hashlib.sha1(uri.encode("utf-8", "ignore")).hexdigest()
+    digest = hashlib.sha1()
+    step = 128 * 1024
+    for start in range(0, len(uri), step):
+        digest.update(uri[start : start + step].encode("utf-8", "ignore"))
+    return digest.hexdigest()
 
 
 class PreviewImage:
@@ -51,7 +59,7 @@ class PreviewImage:
         if path:
             self._key = "path:" + os.path.normcase(path)
         elif data_uri:
-            self._key = "data:" + _data_digest(data_uri)
+            self._key = None
         elif url:
             self._key = "url:" + url
         else:
@@ -59,7 +67,18 @@ class PreviewImage:
 
     @property
     def key(self) -> str:
+        if self._key is None:
+            self._key = "data:" + _data_digest(self.data_uri or "")
         return self._key
+
+    def _match_key(self) -> str:
+        # 内嵌图直接按不可变原串比较，复用 str 已算过的哈希。只在本次画廊收集期间持有。
+        # 与旧摘要一致，忽略孤立代理码点。
+        if not self.path and self.data_uri:
+            if self.data_uri.isascii():
+                return self.data_uri
+            return self.data_uri.encode("utf-8", "ignore").decode("utf-8")
+        return self.key
 
     def load_pixmap(self) -> QPixmap | None:
         if self.pixmap is not None and not self.pixmap.isNull():
@@ -71,22 +90,55 @@ class PreviewImage:
         return None if image.isNull() else QPixmap.fromImage(image)
 
 
-def read_preview_image(path: str | None, data_uri: str | None) -> QImage:
+def _inline_image_bytes(data_uri: str, offset: int) -> bytes | QByteArray:
+    """原图与缩略图共享分块解码，避免大图切片和 ASCII 副本同时驻留。"""
+    size = len(data_uri) - offset
+    if size <= 128 * 1024:
+        return base64.b64decode(data_uri[offset:].encode("ascii", "ignore"))
+    from ..dependencies import image_utils
+
+    raw = QByteArray()
+    raw.reserve(size // 4 * 3)
+    for chunk in image_utils.iter_decoded_image(data_uri, offset, errors="ignore"):
+        raw.append(chunk)
+    return raw
+
+
+def _read_oriented(reader: QImageReader, height: int) -> QImage:
+    reader.setAutoTransform(True)
+    if height:
+        # Qt 先按原始方向缩放再应用 EXIF。90° 和 270° 的照片要按原始宽度计算图高。
+        size = reader.size()
+        rotate = int(reader.transformation() & QImageIOHandler.Transformation.TransformationRotate90) != 0
+        if rotate:
+            size.transpose()
+        if size.isValid() and size.height() > height:
+            target = QSize(max(1, round(size.width() * height / size.height())), height)
+            reader.setScaledSize(target.transposed() if rotate else target)
+    return reader.read()
+
+
+def read_preview_image(path: str | None, data_uri: str | None, *, thumbnail_height: int = 0) -> QImage:
     """只访问本地文件或内嵌数据。工作线程不持有预览控件或 QPixmap。"""
     if path:
         reader = QImageReader(path)
-        reader.setAutoTransform(True)
-        image = reader.read()
-        if not image.isNull():
+        image = _read_oriented(reader, thumbnail_height)
+        if not image.isNull() or thumbnail_height:
             return image
         if not data_uri:
             raise OSError(reader.errorString())
     if data_uri:
-        payload = data_uri.partition(",")[2]
+        offset = data_uri.find(",") + 1
+        if not offset and not thumbnail_height:
+            return QImage()
+        buffer = QBuffer()
         try:
-            return QImage.fromData(base64.b64decode(payload.encode("ascii", "ignore")))
+            buffer.setData(_inline_image_bytes(data_uri, offset))
         except ValueError:
-            pass
+            # 旧消息可能省略结尾的填充，缩略图与打开原图均保留 Qt 的宽松解码兜底。
+            buffer.setData(QByteArray.fromBase64(data_uri[offset:].encode("ascii", "ignore")))
+        buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+        return _read_oriented(QImageReader(buffer), thumbnail_height)
     return QImage()
 
 
@@ -101,6 +153,11 @@ class PreviewRead(QObject):
         self.path = path
         self.data_uri = data_uri
         self.error = ""
+        self.cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+        self.data_uri = None
 
     def start(self, receive):
         self.finished.connect(receive, Qt.QueuedConnection)
@@ -108,14 +165,14 @@ class PreviewRead(QObject):
 
     def _run(self):
         try:
-            image = read_preview_image(self.path, self.data_uri)
-            if not image.isNull():
+            image = QImage() if self.cancelled else read_preview_image(self.path, self.data_uri)
+            if not self.cancelled and not image.isNull():
                 fmt = QImage.Format_ARGB32_Premultiplied if image.hasAlphaChannel() else QImage.Format_RGB32
                 image = image.convertToFormat(fmt)
         except Exception as exc:
             self.error = str(exc)
             image = QImage()
-        self.finished.emit(image)
+        self.finished.emit(QImage() if self.cancelled else image)
 
 
 def _resolve_local_path(raw: str, workdir: str | None = None) -> str | None:
@@ -172,17 +229,16 @@ def image_from_source(raw: str | None, workdir: str | None = None,
     path = _resolve_local_path(raw, workdir)
     if path is None:
         return None
-    if pixmap is not None or os.path.isfile(path):
-        return PreviewImage(path=path, pixmap=pixmap)
-    return None
+    # _resolve_local_path 已检查文件是否存在。翻页时仍由解码器处理文件被移走的情况。
+    return PreviewImage(path=path, pixmap=pixmap)
 
 
 def _source_key(raw: str | None, workdir: str | None = None) -> str:
-    """源字符串 → 比较 key（与 PreviewImage.key 同口径）。"""
+    """源字符串 → 画廊内部匹配键。"""
     image = image_from_source(raw, workdir, pixmap=None)
     # http 当前图不在收集集里，按 url key 也匹配不到；直接构造 key 即可
     if image is not None:
-        return image.key
+        return image._match_key()
     if isinstance(raw, str):
         raw = raw.strip()
         if raw.startswith(("http://", "https://")):
@@ -407,16 +463,21 @@ def _images_from_artifacts(items, workdir: str | None):
 def _images_from_text(text, workdir: str | None):
     if not isinstance(text, str) or not text:
         return
-    if "![" not in text and "<img" not in text.lower():
+    # 历史会话大多是纯文本。先查起始符号，不为每一条长回复创建小写副本。
+    markdown = "!" in text and "![" in text
+    html_image = "<" in text and _HTML_IMG_START.search(text) is not None
+    if not markdown and not html_image:
         return
+    if "`" in text or "~~~" in text:
+        text = _CODE_RE.sub("", text)
     raw_urls = []
-    for match in _MD_IMAGE_RE.finditer(text):
-        raw_urls.append(match.group(1) or match.group(2))
-    for match in _HTML_IMG_RE.finditer(text):
-        raw_urls.append(match.group(2))
+    if markdown:
+        raw_urls.extend(match.group(1) or match.group(2) for match in _MD_IMAGE_RE.finditer(text))
+    if html_image:
+        raw_urls.extend(match.group(2) for match in _HTML_IMG_RE.finditer(text))
     for raw in raw_urls:
         image = image_from_source(raw, workdir)
-        if image is not None:
+        if image is not None and not (image.path and is_video(image.path)):
             yield image
 
 
@@ -569,11 +630,9 @@ def collect_session_preview_images(host) -> list[PreviewImage]:
     seen: set[str] = set()
 
     def add(image: PreviewImage | None) -> None:
-        if image is None or not image.key or image.key in seen:
+        if image is None or not (key := image._match_key()) or key in seen:
             return
-        if image.path and not os.path.isfile(image.path):
-            return
-        seen.add(image.key)
+        seen.add(key)
         out.append(image)
 
     visited: set[int] = set()
@@ -624,7 +683,7 @@ def build_session_gallery(owner, pixmap: QPixmap | None, current_source: str | N
     key = _source_key(current_source, workdir)
     if key:
         for i, item in enumerate(items):
-            if item.key == key:
+            if item._match_key() == key:
                 index = i
                 break
     if index < 0:

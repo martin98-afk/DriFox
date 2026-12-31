@@ -657,8 +657,8 @@ class TestProviderRealChain:
 
     def test_session_send_provider_enqueues(self):
         """B2 形状锁：session.send provider 返回裸可调用（非 dict），直调即入队"""
-        from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
-        from plugins.conversation_engine.capabilities import tool_core
+        from plugins.session_backend.core.conversation.action_queue import get_action_queue
+        from plugins.session_service.capabilities import tool_core
 
         q = get_action_queue()
         q.clear(self.WID)
@@ -682,7 +682,7 @@ class TestProviderRealChain:
         测试环境 PluginManager 无 system-timer 注册 → 声明按兼容期全量放行，
         session.send 可用（宿主环境则由 manifest capabilities=["session.send"] 授权）。
         """
-        from plugins.conversation_engine.core.conversation.action_queue import get_action_queue
+        from plugins.session_backend.core.conversation.action_queue import get_action_queue
         from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         q = get_action_queue()
@@ -692,7 +692,7 @@ class TestProviderRealChain:
         reg = UIPluginRegistry.get_instance()
         s = _scheduler_mod(timer_mod).TimerScheduler()  # 构造无副作用，try 外建供 finally 兑底
         try:
-            from plugins.conversation_engine.services import clients
+            from plugins.session_backend.services import clients
 
             self_win = MagicMock()
             monkeypatch.setattr(clients, "by_scope", {self.WID: self_win}.get)
@@ -736,10 +736,10 @@ class TestDrainSignalBridge:
     @pytest.fixture()
     def wired(self, qapp):
         """真 queue + 真 provider + 桥接信号 + mock win（unbound 槽入口）"""
-        from plugins.conversation_engine.core.conversation.action_queue import add_enqueue_observer, get_action_queue
-        from plugins.conversation_engine.core.conversation.action_queue import remove_enqueue_observer
+        from plugins.session_backend.core.conversation.action_queue import add_enqueue_observer, get_action_queue
+        from plugins.session_backend.core.conversation.action_queue import remove_enqueue_observer
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-        from plugins.conversation_engine.capabilities import tool_core
+        from plugins.session_service.capabilities import tool_core
 
         q = get_action_queue()
         q.clear(self.WID)
@@ -802,7 +802,7 @@ class TestDrainSignalBridge:
         须先摘观察者再入队：否则 enqueue 自身经观察者→信号→槽立即 drain
         （这正是产品行为，会消费掉断言用的队列条目）。
         """
-        from plugins.conversation_engine.core.conversation.action_queue import add_enqueue_observer, remove_enqueue_observer
+        from plugins.session_backend.core.conversation.action_queue import add_enqueue_observer, remove_enqueue_observer
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         remove_enqueue_observer(wired.observer)
@@ -816,7 +816,7 @@ class TestDrainSignalBridge:
 
     def test_observer_lifecycle_and_dedup(self):
         """观察者注册去重 / 反注册后不再收到 / 未注册回调反注册幂等"""
-        from plugins.conversation_engine.core.conversation.action_queue import (
+        from plugins.session_backend.core.conversation.action_queue import (
             add_enqueue_observer,
             get_action_queue,
             remove_enqueue_observer,
@@ -838,7 +838,7 @@ class TestDrainSignalBridge:
 
     def test_observer_exception_does_not_break_enqueue(self):
         """单个观察者异常被吞：enqueue 仍返回 True（入队主链路不受污染）"""
-        from plugins.conversation_engine.core.conversation.action_queue import (
+        from plugins.session_backend.core.conversation.action_queue import (
             add_enqueue_observer,
             get_action_queue,
             remove_enqueue_observer,

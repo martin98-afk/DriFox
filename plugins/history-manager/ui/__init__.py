@@ -38,6 +38,9 @@ class HistoryService:
         return self._page_factory(parent, context)
 
     def bind_page(self, page) -> None:
+        # 页面销毁时立即移除缓存引用，不等待用户下次打开侧栏。
+        if page not in self._pages and (destroyed := getattr(page, "destroyed", None)) is not None:
+            destroyed.connect(self._live_pages)
         self._page = page
         self._pages = [p for p in self._pages if p is not page]
         self._pages.append(page)
@@ -55,15 +58,26 @@ class HistoryService:
                 pass
             live.append(page)
         self._pages = live
+        if self._page not in live:
+            self._page = live[0] if live else None
         return live
 
     @property
     def page(self):
         """主页面：优先首个存活页面（侧栏嵌入页先于浮动卡页创建）。"""
-        live = self._live_pages()
-        if self._page is not None and self._page in live:
-            return self._page
-        return live[0] if live else None
+        self._live_pages()
+        return self._page
+
+    @staticmethod
+    def sidebar_script() -> str:
+        """无会话数据的共享树脚本。"""
+        from pathlib import Path
+
+        return Path(__file__).with_name("tree.js").read_text(encoding="utf-8")
+
+    def sidebar_data(self) -> dict | None:
+        page = self.visible_page() or self.page
+        return page.sidebar_data() if page is not None else None
 
     def pages(self) -> list:
         """全部存活页面（侧栏嵌入页 / 浮动卡页）。"""
@@ -140,14 +154,14 @@ def register_ui(registry) -> None:
     service.bind_page_factory(lambda parent=None, context=None: _BoundHistoryPage(parent, context))
 
     try:
-        registry.register_floating_card(
-            plugin_name=_PLUGIN_NAME,
-            card_id="history-manager",
+        registry["ui.slots"](
+            "register",
+            slot="card:floating",
+            entry_id="history-manager",
             widget_class=_BoundHistoryPage,
             container="left",
             title="历史会话",
-            default_visible=True,  # 左侧停靠区常驻显示
-            # 侧栏列表区已由历史页常驻承载，插件行不再重复显示「历史会话」入口
+            default_visible=True,
             metadata={"hide_sidebar": True},
         )
         logger.info("[history-manager] 已注册左侧浮动卡: history-manager（历史会话）")
@@ -162,8 +176,16 @@ def register_ui(registry) -> None:
             pool_for(surface="ui"),
             service,
             methods=(
-                "create_page", "pages", "visible_page", "refresh", "set_opacity",
-                "open_project_selector", "collapse_project_selector", "refresh_project_selector_data",
+                "sidebar_data",
+                "sidebar_script",
+                "create_page",
+                "pages",
+                "visible_page",
+                "refresh",
+                "set_opacity",
+                "open_project_selector",
+                "collapse_project_selector",
+                "refresh_project_selector_data",
             ),
             properties=("page", "card"),
         )

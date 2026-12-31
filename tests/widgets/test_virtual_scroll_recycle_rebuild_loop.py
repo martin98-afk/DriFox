@@ -44,7 +44,6 @@
 
 import os
 import sys
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -54,8 +53,7 @@ from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 from plugins.qt_frontend.main_widget import AT_BOTTOM_TOLERANCE, OpenAIChatToolWindow
 from plugins.qt_frontend.widgets.message_card import MessageCard
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SRC_PATH = REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
+from tests.main_window_source import method_source
 
 BATCH = 30
 CARD_H = 300
@@ -349,16 +347,17 @@ def test_no_transient_geometry_anchor_compensation():
 
     用源码断言（时序依赖事件循环，行为测只能覆盖单一时序）。
     """
-    src = SRC_PATH.read_text(encoding="utf-8")
-
-    assert "def _restore_anchor_after_placeholder(" not in src, (
+    render = method_source("_render_message_to_card")
+    assert not hasattr(OpenAIChatToolWindow, "_restore_anchor_after_placeholder"), (
         "不得存在基于瞬态几何的占位锚点补偿：回调在 singleShot(0) 执行时布局尚未收敛，"
         "读到的 y 是中间态（实测 4500 → 0 → 5412 → 4500），必然把视口拽错位置"
     )
-    assert "def _apply_placeholder_height(" in src, (
+    assert "_restore_anchor_after_placeholder" not in render
+    assert callable(OpenAIChatToolWindow._apply_placeholder_height) and "self._apply_placeholder_height(" in render, (
         "重建侧必须有占位高度还原（高度守恒的另一半，缺了它容器总高会在重建瞬间塌陷）"
     )
-    assert "_take_batch_placeholder" in src and "_install_batch_placeholder" in src, "占位安装/归还两侧必须成对存在"
+    assert "self._take_batch_placeholder(" in render
+    assert "self._install_batch_placeholder(" in method_source("_unload_batch"), "占位安装/归还两侧必须成对存在"
 
 
 def test_recycle_containers_no_stale_growth(qapp, win):
@@ -367,9 +366,7 @@ def test_recycle_containers_no_stale_growth(qapp, win):
     行为级：可直驱的清理点语义正确（占位成对清空、懒队列剔回收+剔死卡、
     可见集剔回收 id）。防退化锚点见 test_recycle_cleanup_anchors_present。
     """
-    from unittest.mock import MagicMock
-
-    from PyQt5.QtWidgets import QWidget
+    from PyQt5 import sip
 
     # 占位与 overhead：_clear_batch_placeholders 必须成对清空
     win._batch_placeholders = {0: QWidget(), 1: QWidget()}
@@ -378,30 +375,22 @@ def test_recycle_containers_no_stale_growth(qapp, win):
     assert not win._batch_placeholders, "占位表未清空"
     assert not win._batch_placeholder_overhead, "overhead 未与占位成对清空"
 
-    # 懒队列：生产过滤语义（剔已回收 id + 剔已销毁 widget，复刻 main_widget
-    # 回收尾部「从懒渲染队列中移除已回收的卡片」段）。
-    # 最小实例的 _is_widget_alive 是恒真 mock，此处换回生产级 sip 判定；
-    # deleteLater 是延迟删除，须 sendPostedEvents 强投后 sip 才视作已删。
-    import sip as _sip
-
-    win._is_widget_alive = lambda w: not _sip.isdeleted(w)
+    # 仅回收首批，让生产代码同时处理队列中的失效控件、已回收卡和保留卡。
     dead = QWidget()
     dead.deleteLater()
-    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-    alive_card = QWidget()  # 生产过滤会调 sip.isdeleted，须真实 sip 对象
-    recycled = QWidget()
+    QCoreApplication.sendPostedEvents(dead, QEvent.Type.DeferredDelete)
+    assert sip.isdeleted(dead)
+    win._is_widget_alive = lambda w: not sip.isdeleted(w)
+    recycled = win._batch_cards[0][0]
+    alive_card = win._batch_cards[1][0]
     win._pending_lazy_cards = [dead, recycled, alive_card]
-    recycled_ids = {id(recycled)}
-    win._pending_lazy_cards = [
-        c for c in win._pending_lazy_cards if id(c) not in recycled_ids and win._is_widget_alive(c)
-    ]
+    win._last_visible_card_ids = {id(alive_card), id(recycled)}
+    assert win._recycle_outside_buffer(1, BATCH, (1, BATCH - 1)) == 1
+    assert win._batch_cards[0] is None
     assert alive_card in win._pending_lazy_cards, "活卡被误剔"
     assert recycled not in win._pending_lazy_cards, "已回收卡残留在懒队列"
     assert dead not in win._pending_lazy_cards, "已销毁卡残留在懒队列"
 
-    # 可见集：回收 id 剔除（复刻「剔除已回收卡的 id」段）
-    win._last_visible_card_ids = {id(alive_card), id(recycled)}
-    win._last_visible_card_ids -= recycled_ids
     assert id(recycled) not in win._last_visible_card_ids, "回收 id 残留可见集"
     assert id(alive_card) in win._last_visible_card_ids
 
@@ -412,16 +401,13 @@ def test_recycle_cleanup_anchors_present():
     静态审计结论（#22）：四容器均有配对清理点，无卸载后残留增长；
     本断言锁住这些清理点，防止将来重构时被静默删掉。
     """
-    src = SRC_PATH.read_text(encoding="utf-8")
-    for anchor in (
-        "self._last_visible_card_ids -= recycled_card_ids",  # 回收剔除可见集
-        "id(c) not in recycled_card_ids and self._is_widget_alive(c)",  # 懒队列双守卫过滤
-        "def _clear_batch_placeholders",  # 占位清理函数
-        "self._batch_placeholder_overhead.clear()",  # overhead 成对清空
-        "stale_ph = self._batch_placeholders.pop(global_batch_index, None)",  # 重建期 stale 占位摘除
-        "self._node_batch_map_cache = None",  # 单缓存槽指纹重置
-    ):
-        assert anchor in src, f"清理锚点丢失: {anchor}"
+    recycle = method_source("_recycle_outside_buffer")
+    assert "self._last_visible_card_ids -= recycled_card_ids" in recycle
+    assert "id(c) not in recycled_card_ids and self._is_widget_alive(c)" in recycle
+    assert "self._batch_placeholder_overhead.clear()" in method_source("_clear_batch_placeholders")
+    render = method_source("_render_message_to_card")
+    assert "stale_ph = self._batch_placeholders.pop(global_batch_index, None)" in render
+    assert "self._node_batch_map_cache = None" in method_source("_reconcile_restored_kept_batches")
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
 # SubAgentManager 已迁 system-subagent 插件：按文件路径加载（插件不在包内），
 # 与运行时加载方式一致，避免测试依赖 core 的旧导出。
@@ -83,7 +83,7 @@ class _FakeStore:
 
 
 def _make_manager(store):
-    mgr = SubAgentManager(agent_manager=None, tool_executor=None, get_llm_config=lambda: {})
+    mgr = SubAgentManager(agent_manager=None, tool_resources=None, get_llm_config=lambda: {})
     mgr.set_task_store(store)
     return mgr
 
@@ -96,7 +96,7 @@ def _make_executor(task_id="t1", tool_calls=3):
         task_description="探查代码",
         llm_config={"模型名称": "test-model"},
         agent_manager=None,
-        tool_executor=None,
+        tool_resources=None,
     )
     ex._start_time = time.time() - 120  # 已跑 2 分钟
     ex._tool_call_count = tool_calls

@@ -22,7 +22,7 @@ def _ensure_qapp():
 
 from loguru import logger
 
-from plugins.tool_runtime.toolkit.registry import ToolRegistry, _from_listener_ref, _to_listener_ref
+from plugins.tool_backend.toolkit.registry import ToolRegistry, _from_listener_ref, _to_listener_ref
 
 
 class _WarnCapture:

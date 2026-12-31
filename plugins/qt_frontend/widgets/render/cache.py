@@ -20,12 +20,15 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from sys import getsizeof
 from typing import Dict
 
 from .blocks import KIND_CUSTOM, KIND_TEXT, BlockRender
 
 # 每卡 HTML 的 LRU 上限。超出容量的普通正文还可以核对上一批已挂载的块。
 _MAX_ENTRIES = 1024
+# 流式编辑可能不断替换已完成的块。按新增 HTML 的实际存储量决定何时清退旧版本。
+_SWEEP_BYTES = 512 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +48,9 @@ class BlockCache:
 
     # 类默认值也覆盖热更新前已创建的缓存。
     prefix: SegmentPrefix | None = None
+    _written_bytes = 0
+    _large_positions: tuple[tuple[int, int], ...] = ()
+    _recent: tuple[tuple[str, ...], tuple[BlockRender, ...]] | None = None
 
     def __init__(self, max_entries: int = _MAX_ENTRIES) -> None:
         self._items: "OrderedDict[str, BlockRender]" = OrderedDict()
@@ -58,12 +64,18 @@ class BlockCache:
         if item is None or (expected_key is not None and item.key != expected_key):
             self.misses += 1
             return None
+        self._recent = None
         self._items.move_to_end(key)
         self.hits += 1
         return item
 
     def resume(self, prefix: SegmentPrefix, previous: Sequence[BlockRender], first: int) -> list[BlockRender]:
         """完整命中才前移 LRU，已淘汰的普通正文可按位置核对上一批快照。"""
+        # 上一批已按顺序命中过同一组键，且 LRU 未变。调用方会追加活动段，必须返回独立列表。
+        recent = self._recent
+        if recent is not None and recent[0] is prefix.keys:
+            self.hits += len(recent[1])
+            return list(recent[1])
         try:
             items = [self._items[key] for key in prefix.keys]
         except KeyError:
@@ -76,22 +88,63 @@ class BlockCache:
             return list(prior)
         for key in prefix.keys:
             self._items.move_to_end(key)
+        self._recent = (prefix.keys, tuple(items))
         self.hits += len(items)
         return items
 
     def put(self, key: str, value: BlockRender) -> None:
+        self._recent = None
+        self._written_bytes += getsizeof(value.html)
         self._items[key] = value
         self._items.move_to_end(key)
         while len(self._items) > self._max:
             self._items.popitem(last=False)
 
+    def trim_stream(self, rendered: Sequence[BlockRender]) -> None:
+        """只淘汰已经退出画面的版本，长正文、工具和插件块仍能原样复用。"""
+        if self._written_bytes < _SWEEP_BYTES and rendered:
+            # 大块刚触发过清理，随后可能被几个字替换。只核对其位置，无需逐帧重扫全文。
+            large = self._large_positions
+            if not large or all(i < len(rendered) and id(rendered[i]) == ident for ident, i in large):
+                return
+        self.retain_rendered(rendered)
+        big = {id(item) for item in self._items.values() if getsizeof(item.html) >= _SWEEP_BYTES}
+        if big:
+            # 重复段落只记录一个位置。仅存整数，不延长淘汰块的生命期。
+            positions = {id(item): i for i, item in enumerate(rendered) if id(item) in big}
+            self._large_positions = tuple(positions.items())
+
+    def retain_rendered(self, rendered: Sequence[BlockRender]) -> None:
+        """只保留本次仍在用的块。流式分段、编辑前的 HTML 无需随整张卡常驻。"""
+        self._written_bytes = 0
+        self._large_positions = ()
+        self._recent = None
+        if not self._items or (
+            len(self._items) == len(rendered) == 1 and next(iter(self._items.values())) is rendered[0]
+        ):
+            return
+        # 重复段落可共享一项，已挂载块也可能跳过 LRU。按对象匹配，临时集合以缓存容量为限。
+        stale = set(map(id, self._items.values()))
+        stale.difference_update(map(id, rendered))
+        if not stale:
+            return
+        for key in [key for key, item in self._items.items() if id(item) in stale]:
+            del self._items[key]
+
     def invalidate_custom(self) -> None:
+        self._recent = None
         # 自定义块的指纹只包含数据，不含渲染器版本。其余正文、工具等继续复用。
         for key in [key for key, item in self._items.items() if item.kind == KIND_CUSTOM]:
             del self._items[key]
 
-    def clear(self) -> None:
+    def clear_prefix(self) -> None:
         self.prefix = None
+        self._recent = None
+
+    def clear(self) -> None:
+        self.clear_prefix()
+        self._written_bytes = 0
+        self._large_positions = ()
         self._items.clear()
         self.hits = 0
         self.misses = 0

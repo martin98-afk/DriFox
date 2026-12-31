@@ -5,7 +5,7 @@
 - 正常发送路径 PreSendWorker（engine.py）依次触发 UserPromptSubmit →
   PreUserMessage → PostUserMessage；插话经 _hook_message_queue 直通车绕过
   该链路，hook（长期记忆/系统时间/关键文档注入、正则匹配）对插话全部失效。
-- 修复：chat_worker._inject_pending_hook_messages 消费 _interject 条目时调用
+- 修复：model_exchange._inject_pending_hook_messages 消费 _interject 条目时调用
   _trigger_interject_user_hooks 补触发三事件，hook 输出注入插话消息之前
   （对齐正常路径顺序），PostUserMessage 仅感知不注入。
 """
@@ -13,7 +13,7 @@
 import queue
 from types import SimpleNamespace
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.model_backend.inference.model_exchange import ModelExchange
 
 
 class _FakeHookManager:
@@ -36,17 +36,17 @@ class _FakeHookManager:
 def _make_backend(hook_mgr):
     return SimpleNamespace(
         hook_manager=hook_mgr,
-        tool_executor=SimpleNamespace(get_workdir=lambda: "/tmp/proj"),
+        tool_resources=SimpleNamespace(get_workdir=lambda: "/tmp/proj"),
         get_current_session=lambda: SimpleNamespace(session_id="sess-1", is_temp=False),
         _build_worktree_context_dict=lambda sid: {"worktree_hint": "w"},
     )
 
 
 def _make_worker(backend):
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     worker.session_id = "sess-1"
     worker._current_session_messages = []
-    worker.tool_executor = SimpleNamespace(_backend=backend)
+    worker.tool_resources = SimpleNamespace(_backend=backend)
     worker.appended = []
     worker._append_to_api_cache = lambda msgs: worker.appended.extend(msgs)
     worker._emit_with_callback = lambda *a, **k: None
@@ -72,7 +72,7 @@ def test_interject_triggers_user_message_hooks():
 
     hook_q = queue.Queue()
     hook_q.put({"role": "user", "content": "插话内容", "_interject": True, "_interject_text": "插话内容"})
-    worker.tool_executor._backend._hook_message_queue = hook_q
+    worker.tool_resources._backend._hook_message_queue = hook_q
 
     _consume(worker)
 
@@ -99,7 +99,7 @@ def test_interject_ctx_carries_session_and_workdir():
 
     hook_q = queue.Queue()
     hook_q.put({"role": "user", "content": "hi", "_interject": True})
-    worker.tool_executor._backend._hook_message_queue = hook_q
+    worker.tool_resources._backend._hook_message_queue = hook_q
 
     _consume(worker)
 
@@ -117,7 +117,7 @@ def test_non_interject_entry_skips_user_hooks():
 
     hook_q = queue.Queue()
     hook_q.put({"role": "user", "content": "📨 邮件", "_hook_event": "TeamMail"})
-    worker.tool_executor._backend._hook_message_queue = hook_q
+    worker.tool_resources._backend._hook_message_queue = hook_q
 
     _consume(worker)
 
@@ -133,7 +133,7 @@ def test_no_hook_manager_degrades_to_direct_inject():
 
     hook_q = queue.Queue()
     hook_q.put({"role": "user", "content": "插话", "_interject": True})
-    worker.tool_executor._backend._hook_message_queue = hook_q
+    worker.tool_resources._backend._hook_message_queue = hook_q
 
     _consume(worker)
 
@@ -155,7 +155,7 @@ def test_transport_keys_stripped_before_inject():
             "_interject_image_paths": ["/tmp/a.png"],
         }
     )
-    worker.tool_executor._backend._hook_message_queue = hook_q
+    worker.tool_resources._backend._hook_message_queue = hook_q
 
     _consume(worker)
 

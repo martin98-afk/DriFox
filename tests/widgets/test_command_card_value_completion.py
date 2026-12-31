@@ -3,7 +3,7 @@
 
 from unittest.mock import patch
 
-from plugins.conversation_engine.core.commands.command_manager import CommandParameter
+from plugins.session_backend.core.commands.command_manager import CommandParameter
 
 
 def test_manual_value_parameter_detection_is_not_blocked_by_hidden_params(qapp):

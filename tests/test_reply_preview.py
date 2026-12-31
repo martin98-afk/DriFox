@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""通知正文预览清洗（plugins.session_storage.utils.session_preview.get_reply_preview）单元测试。
+"""通知正文预览清洗（plugins.storage_backend.utils.session_preview.get_reply_preview）单元测试。
 
 回归锚点：回复以 ``<plan>`` 开头时，通知 toast 曾把「目标/路径/风险」当正文展示。
 """
 
-from plugins.session_storage.utils import session_preview
+from plugins.storage_backend.utils import session_preview
 
 PLAN_LEAD = """<plan>
 目标：收尾检查
@@ -100,3 +100,10 @@ def test_literal_plan_tag_inside_inline_code_keeps_following_text():
     text = "剥离 `<plan>` 等协议块后，通知正文就正常了。"
     preview = session_preview.get_reply_preview(text)
     assert preview == "剥离 <plan> 等协议块后，通知正文就正常了。"
+
+
+def test_long_reply_matches_full_normalization():
+    for body in ("a" * 5000, "中文。\t 继续\r\n" * 900, " " * 5000 + "word  next", "1. item\n" * 900):
+        plain = session_preview._flatten_markdown(body)
+        for limit in (0, 4, 5, 6, 100, 512, 513):
+            assert session_preview.get_reply_preview(body, limit) == session_preview._clip_preview(plain, limit)

@@ -76,6 +76,25 @@ def test_sizehint_reused_within_ttl_window(qapp):
     assert len(calls) == first, "TTL 窗口内第二次调用不得重算 sizeHint（这是锚定期每拍开销的主项）"
 
 
+def test_deleted_card_height_notification_cannot_move_the_new_view(qapp):
+    from PyQt5 import sip
+
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+
+    card = MessageCard(role="assistant")
+    card._content_just_loaded = True
+    card._last_height_delta = 90
+    card.is_user_reading_inside = MagicMock(return_value=False)
+    host = MagicMock(_is_loading_history_batches=False, _batch_cards=[])
+    host.sender.return_value = card
+    host._is_view_at_bottom.return_value = True
+    sip.delete(card)
+
+    OpenAIChatToolWindow._on_message_card_height_changed(host, 135)
+    card.is_user_reading_inside.assert_not_called()
+    host._scroll_to_bottom.assert_not_called()
+
+
 def test_height_change_invalidates_max_cache(qapp):
     """高度真变化（非零 delta）→ 缓存置 None，下一次调用重算"""
     from PyQt5.QtWidgets import QVBoxLayout

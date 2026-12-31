@@ -11,8 +11,8 @@ import pytest
 from drifox_zero import turns
 from drifox_zero.capabilities.registry import CapabilityRegistry
 from drifox_zero.capabilities.scope import PluginScope
-from plugins.tool_runtime.execution.tool_executor import _entry_pool
-from plugins.tool_runtime.loaders import plugin_tool_loader as loader
+from plugins.tool_backend.execution.python_provider import _entry_pool
+from plugins.tool_backend.loaders import plugin_tool_loader as loader
 from tools.eol_guard import write_text_keep_eol as write
 
 
@@ -136,7 +136,7 @@ def test_entry_uses_startup_snapshot_pins_old_turn_and_rechecks_helpers(plugin_r
 
 
 def test_lsp_lazy_activation_preserves_dynamic_dispatch_and_owner(tmp_path):
-    from plugins.tool_runtime.toolkit import BuiltinTools
+    from plugins.tool_backend.toolkit import BuiltinTools
 
     tools = BuiltinTools(workdir=str(tmp_path))
     assert not hasattr(tools, "missing_optional_hook") and "lsp" not in tools._tools

@@ -45,7 +45,7 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 
 | 符号 | 签名 | 用途 |
 |---|---|---|
-| `estimate_tokens` | `(text: str, model: str = 'gpt-4') -> int` | 估算文本的 token 数量 |
+| `estimate_tokens` | `(text: str, model: str = 'gpt-4') -> int` | 估算文本的 token 数量。命中时无需写线程局部变量，未命中时直接使用本次调用的原文。 |
 | `count_messages_tokens` | `(messages: List[Dict], model: str = 'gpt-4', tools: List[Dict] | None = None, ra…` | 计算消息列表的总 token 数 |
 | `get_model_capabilities` | `(model_name: str, provider: str = '') -> Dict[str, Any]` | 按模型名查表，返回能力 dict；查不到返回空 dict。 |
 | `resolve_model_capabilities` | `(llm_config: Dict[str, Any], provider_name: str = '', sources: Dict[str, str] | …` | 模型能力的统一解析入口：声明层优先，自动链兜底（P1-9）。 |
@@ -68,7 +68,7 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 | `DANGER_SAFE` | — | str 常量/单例。str(object='') -> str |
 | `make_summarize_from_preview` | `(preview_fn)` | 通用压缩摘要工厂：复用 preview 闭包生成「[工具名] 预览 (N chars)」 |
 | `LINE_ESTIMATE_STEP` | — | int 常量/单例。int([x]) -> integer |
-| `build_progress_payload` | `(tool_name: str, buffer_text: str, args_len: int, path: str = '', prev_lines: Tu…` | 构造 progress 事件参数，并返回本次行数估计（供调用方保存以实现「只增不减」）。 |
+| `build_progress_payload` | `(tool_name: str, buffer_text: str, args_len: int, path: str = '', prev_lines: Tu…` | 构造 progress 事件参数，并返回本次行数估计（同一调用的最新值）。 |
 | `extract_partial_path` | `(buffer_text: str) -> str` | 从半截 JSON 缓冲里提取文件路径（**容忍未闭合字符串**，返回已接收部分）。 |
 | `should_emit_progress` | `(prev_len: int, args_len: int, last_ts_ms: float, now_ms: float, min_chars: int …` | 是否推送一次工具参数进度（兼顾界面动效与 IPC 频率）。 |
 
@@ -135,7 +135,7 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 | `get_message_preview` | `(messages: List[Dict], max_len: int = 50) -> str` | 从消息列表中提取预览文本（取最后一条真实 user 消息） |
 | `append_text_block` | `(content: Any, text: Any) -> List[Dict[str, Any]]` | 向 content 追加一段文本块，返回新的 block 列表。 |
 | `extract_reasoning_delta` | `(obj: Any) -> str` | 从流式 delta / message 对象里提取思考增量，兼容各厂商字段名。 |
-| `messages_to_responses_input` | `(messages: List[Dict[str, Any]], supports_vision: bool = True, flags: Any = None…` | 将内部消息列表转换为 Responses API 请求参数（薄壳：委托默认序列化器）。 |
+| `messages_to_responses_input` | `(messages: List[Dict[str, Any]], supports_vision: bool = True, flags: Any = None…` | 将内部消息列表转换为 Responses API 请求参数，沿用适配器的序列化器选择。 |
 | `tools_to_responses` | `(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]` | chat/completions 工具格式 → Responses API 扁平格式（纯函数）。 |
 | `normalize_artifact_items` | `(raw: Any) -> List[Dict[str, Any]]` | 工具成果条目白名单归一化（落库与历史恢复共用） |
 
@@ -189,11 +189,10 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 
 ## 团队与命令注册
 
-读团队状态、注册 function 类型斜杠命令的实现。
+团队状态由执行进程持有，插件应声明 `team.read` / `team.send` / `team.manage` 能力，不能导入旧的 TeamManager 类。注册 function 类型斜杠命令的实现。
 
 | 符号 | 签名 | 用途 |
 |---|---|---|
-| `TeamManager` | `()` | 团队协作管理器（单例） |
 | `TemplateManager` | `()` | 团队模板管理器（单例）。 |
 | `FunctionCommandHandlers` | `()` | function 类型命令的处理器映射表 |
 
@@ -203,7 +202,7 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 
 | 符号 | 签名 | 用途 |
 |---|---|---|
-| `post_to_main` | `(fn: Callable[[], NoneType]) -> bool` | 把 fn 投递到主线程执行；返回是否成功入队 |
+| `post_to_main` | `(fn) -> bool` | （待补充说明） |
 | `restart_application` | `(extra_args: 'Sequence[str]' = (), drop_args: 'Sequence[str]' = ()) -> 'bool'` | 拉起新进程并退出当前实例。 |
 | `clear_cache` | `() -> 'None'` | 清空身份缓存（助手切换 / 插件热重载后调用）。 |
 
@@ -214,7 +213,7 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 | 符号 | 签名 | 用途 |
 |---|---|---|
 | `resolve_extra_headers` | `(llm_config: Dict[str, Any] | None = None, session_id: str = '') -> Dict[str, str]` | 解析服务商插件声明的请求头（capabilities），两通道合并： |
-| `get_gateway` | `() -> 'LocalMcpGateway'` | 取进程内 MCP 网关单例（插件调本地 MCP server 用）。首次调用时创建。 |
+| `get_gateway` | `(*, create: 'bool' = True) -> 'LocalMcpGateway | None'` | 首次使用时启动网关。清理路径传 create=False，避免为卸载开启监听。 |
 | `get_family` | `(provider_name: str) -> str` | 解析服务商能力族：插件声明 → ""（内置探测链由调用方兜底）。 |
 | `provider_quota_exclude_keys` | `() -> 'frozenset[str]'` | 全部服务商用量查询额外字段 key（QUOTA_EXCLUDE_KEYS 委托）。 |
 
@@ -223,11 +222,11 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 | 符号 | 签名 | 用途 |
 |---|---|---|
 | `EV_PLUGIN_ENTRIES_CHANGED` | — | str 常量/单例。str(object='') -> str |
-| `create_agent_manager` | `(agents_dir: str | None = None) -> plugins.conversation_engine.core.conversation…` | 创建 AgentManager 实例（agents_dir 缺省用标准 agents 目录）。 |
+| `create_agent_manager` | `(agents_dir: str | None = None) -> plugins.session_backend.core.conversation.age…` | 创建 AgentManager 实例（agents_dir 缺省用标准 agents 目录）。 |
 
 ---
 
-共 107 个稳定符号（`_STABLE` 全部成员）。
+共 106 个稳定符号（`_STABLE` 全部成员）。
 
 ## 怎么选
 

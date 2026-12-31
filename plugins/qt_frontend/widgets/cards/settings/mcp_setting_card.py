@@ -130,9 +130,9 @@ def _resolve_mcp_server_icon(server_data: dict):
     if not source or not str(source).endswith(".json"):
         return None
     try:
-        from ....dependencies import extensions_manager
+        from ....dependencies import plugin_catalog
 
-        pm = extensions_manager()
+        pm = plugin_catalog
         if not pm.is_initialized():
             return None
         plugin = pm.get_plugin(Path(str(source).replace("\\", "/")).parent.name)
@@ -1047,10 +1047,10 @@ class MCPServerRow(CardWidget):
 
     def _open_get_url(self, url: str):
         """打开 Key 申请页（系统默认浏览器）。"""
-        import webbrowser
+        from ....links import open_link
 
         try:
-            if not webbrowser.open(url):
+            if not open_link(url):
                 raise OSError("无法打开浏览器，请检查默认浏览器设置。")
         except Exception as e:
             logger.warning(f"[MCP] 打开申请页失败 {url}: {e}")

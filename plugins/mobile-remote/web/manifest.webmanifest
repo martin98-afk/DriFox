@@ -1,0 +1,17 @@
+{
+  "name": "远程对话",
+  "short_name": "远程对话",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#fcfbf9",
+  "theme_color": "#fcfbf9",
+  "icons": [
+    {
+      "src": "/fox.png",
+      "sizes": "286x275",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

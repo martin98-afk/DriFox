@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import inspect
-from functools import lru_cache
+from functools import lru_cache, partial
 from types import CodeType, FunctionType
+from weakref import ref
 
 from .. import turns
 
@@ -39,6 +40,12 @@ def _dispatcher(count, kind):
     return namespace["factory"](*([None] * count)).__code__
 
 
+def _release(namespace, key, owner, *_):
+    """同时接受弱引用回收和事务回滚的参数，保留后续重绑的全局对象。"""
+    if (dispatch := owner()) is not None and namespace.get(key) is dispatch:
+        del namespace[key]
+
+
 def preserve(fn, undo, namespace):
     """原引用仍可调用。新代码写入独立函数，每一代共享一份旧函数。"""
     if not turns.has_sessions():
@@ -49,18 +56,24 @@ def preserve(fn, undo, namespace):
         impl = fn.__drifox_dispatch__
     else:
         impl = _clone(fn, fn.__globals__)
-        key = f"_drifox_call_{id(fn):x}"
+        key = f"_drifox_call_{id(impl):x}"
         if key in fn.__globals__:
             raise RuntimeError("分派名称冲突")
 
         def dispatch(*args, **kwargs):
-            return turns.resolve(impl, impl)(*args, **kwargs)
+            current = target()
+            if current is None:
+                raise ReferenceError("回调所属的会话版本已释放")
+            return turns.resolve(current, current)(*args, **kwargs)
 
+        # 只有原函数和保留它的会话拥有实现。全局分派不能让已删除的回调和闭包长期驻留。
+        release = partial(_release, fn.__globals__, key, ref(dispatch))
+        target = ref(impl, release)
         kind = (
             "async" if inspect.iscoroutinefunction(fn) else "generator" if inspect.isgeneratorfunction(fn) else "sync"
         )
         code = _dispatcher(len(fn.__closure__ or ()), kind).replace(co_names=(key,))
-        undo.callback(fn.__globals__.pop, key, None)
+        undo.push(release)
         fn.__globals__[key] = dispatch
         undo.callback(delattr, fn, "__drifox_dispatch__")
         fn.__drifox_dispatch__ = impl

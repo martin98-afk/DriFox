@@ -382,7 +382,7 @@ def _platform_wheel_tags() -> List[str]:
         # macOS：universal2 优先于单架构（PyPI 上 macosx wheel 常以 universal2
         # 分发，如 pycryptodome cp37-abi3-macosx_10_9_universal2；仅匹配
         # macosx_11_0_{arch} 会漏掉这类包 → 依赖装不上）
-        tags.append(f"macosx_10_9_universal2")
+        tags.append("macosx_10_9_universal2")
         tags.append(f"macosx_11_0_{arch64}")
         tags.append(f"macosx_10_15_{arch64}")
     else:

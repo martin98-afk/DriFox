@@ -555,6 +555,47 @@ def test_parallel_tool_preview_survives_rebuild(qtbot):
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_running_tool_elapsed_updates_in_place_and_leaves_result_alone(qtbot):
+    import time
+
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+
+    card = MessageCard("assistant", animate_entry=False)
+    qtbot.addWidget(card)
+    card.resize(660, 340)
+    card.show()
+    card.ensure_rendered()
+    card.start_elapsed_tracking()
+    card.start_streaming_anim()
+    view = card.viewer
+    js = view._run_js_sync
+    try:
+        qtbot.waitUntil(lambda: view._is_js_ready, timeout=15000)
+        args = {"description": "检查测试"}
+        for cid, age in (("slow", 57), ("fast", 4)):
+            card.update_tool_streaming(cid, "bash", args)
+            card.mark_tool_started(cid, "bash", args, started_at=time.monotonic() - age)
+        qtbot.waitUntil(lambda: js("document.querySelectorAll('.tool-elapsed').length") == 2, timeout=5000)
+        js("""window.timerRow = document.querySelector('[data-tool-call-id="slow"] .tool-elapsed')""")
+        assert int(js("timerRow.textContent.match(/[0-9]+/)[0]")) >= 57
+        card.append_tool_result("bash", args, "完成", tool_call_id="fast")
+        qtbot.waitUntil(lambda: js("document.querySelectorAll('.tool-elapsed').length") == 1)
+        js("window.currentTimer = document.querySelector('.tool-elapsed'); window.priorTime = currentTimer.textContent")
+        qtbot.waitUntil(lambda: js("currentTimer.isConnected && currentTimer.textContent !== priorTime"), timeout=3000)
+        card.append_tool_result("bash", args, "完成", tool_call_id="slow")
+        qtbot.waitUntil(lambda: js("document.querySelectorAll('.tool-status-badge').length") == 2)
+        view.update_tool_elapsed({"slow": 80})
+        assert js("document.querySelectorAll('.tool-elapsed').length") == 0
+        card.update_tool_streaming("stop", "bash", args)
+        card.mark_tool_started("stop", "bash", args, started_at=time.monotonic() - 9)
+        qtbot.waitUntil(lambda: js("document.querySelectorAll('.tool-elapsed').length") == 1)
+        card.finish_streaming(force_dock_off=True)
+        qtbot.waitUntil(lambda: js("document.querySelectorAll('.tool-elapsed').length") == 0)
+    finally:
+        card.cleanup()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_expanded_flowcharts_preserve_labels_colors_and_aspect(qtbot, tmp_path):
     chrome = shutil.which("chromium") or shutil.which("google-chrome")
     if not chrome:

@@ -213,15 +213,12 @@ def _inverse_host(session_messages):
 
 def test_inverse_send_on_blank_draft_defers_new_chat(monkeypatch):
     """草稿页 Ctrl+Enter：发送启动前不新建会话（否则 deferred 发送被作废），只登记待新建标记。"""
-    import plugins.qt_frontend.main_widget as mw_mod
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host, card = _inverse_host([])
     tm = MagicMock()
     tm.enter_new_chat.return_value = host
-    fake_tm_cls = MagicMock()
-    fake_tm_cls.get_instance.return_value = tm
-    monkeypatch.setattr(mw_mod, "TabManagerWindow", fake_tm_cls)
+    monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: tm)
 
     def fake_send(inverse=False):
         host._is_streaming = True
@@ -237,14 +234,11 @@ def test_inverse_send_on_blank_draft_defers_new_chat(monkeypatch):
 
 def test_inverse_send_on_non_empty_session_does_not_open_draft(monkeypatch):
     """非空会话 Ctrl+Enter 不新建草稿页（只在空会话首条消息时续开）。"""
-    import plugins.qt_frontend.main_widget as mw_mod
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host, card = _inverse_host([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}])
     tm = MagicMock()
-    fake_tm_cls = MagicMock()
-    fake_tm_cls.get_instance.return_value = tm
-    monkeypatch.setattr(mw_mod, "TabManagerWindow", fake_tm_cls)
+    monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: tm)
 
     def fake_send(inverse=False):
         host._is_streaming = True
@@ -277,7 +271,7 @@ def test_finish_deferred_send_opens_fresh_draft_after_success():
     host._send_epoch = 0
     host._owns_deferred_send = lambda a, u: True
     host._get_session_model_config.return_value = None
-    host.backend.tool_executor = None
+    host.backend.tool_resources = None
     host.backend.engine_state.is_streaming = False
     host.backend.send_message_to_engine.return_value = True
     host.backend.session_snapshot.return_value = {}
@@ -304,7 +298,6 @@ def test_finish_deferred_send_opens_fresh_draft_after_success():
 
 def test_open_fresh_draft_after_send_enters_new_chat(monkeypatch):
     """发送启动后的续开动作：进入唯一新建页草稿并保留临时态。"""
-    import plugins.qt_frontend.main_widget as mw_mod
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     host = MagicMock()
@@ -312,9 +305,7 @@ def test_open_fresh_draft_after_send_enters_new_chat(monkeypatch):
     new = MagicMock()
     tm = MagicMock()
     tm.enter_new_chat.return_value = new
-    fake_tm_cls = MagicMock()
-    fake_tm_cls.get_instance.return_value = tm
-    monkeypatch.setattr(mw_mod, "TabManagerWindow", fake_tm_cls)
+    monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: tm)
 
     OpenAIChatToolWindow._open_fresh_draft_after_send(host)
 

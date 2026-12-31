@@ -47,26 +47,50 @@ def test_first_hover_prepares_hidden_settings_and_model_popup(ui_app, qtbot):
     qtbot.waitUntil(lambda: not win._initialization_in_progress, timeout=30000)
     gear = tm._tab_panel._personal_account_row._settings_btn
     controller = get_global_card_controller()
+    # ui_app 在整组测试中共享。先前的草稿测试可能已经用过选模和供应商设置。
+    old_settings = controller._settings_popup
+    old_picker = win._model_selector_card
+    if old_picker is not None:
+        assert old_picker.isHidden()
+        old_picker.content._release()
     for button in (gear, win.current_model_btn):
         app.sendEvent(button, QEvent(QEvent.Enter))
         app.sendEvent(button, QEvent(QEvent.Leave))
     qtbot.wait(120)
-    assert win._model_selector_card is None and controller._settings_popup is None
+    assert win._model_selector_card is old_picker and controller._settings_popup is old_settings
+    if old_picker is not None:
+        assert old_picker.content._view is None
     app.sendEvent(gear, QEvent(QEvent.Enter))
     qtbot.waitUntil(lambda: controller._settings_popup is not None, timeout=2000)
     card = controller._settings_popup
     assert card.isHidden() and not tm._settings_fullwindow_active
-    assert card.providerWebSection._view is None
+    if old_settings is None:
+        assert card.providerWebSection._view is None
+    else:
+        assert card is old_settings
     app.sendEvent(gear, QEvent(QEvent.Leave))
     app.sendEvent(win.current_model_btn, QEvent(QEvent.Enter))
     qtbot.waitUntil(lambda: win._model_selector_card is not None, timeout=2000)
     popup = win._model_selector_card
     qtbot.waitUntil(lambda: popup.content._ready, timeout=10000)
+    if old_picker is not None:
+        assert popup is old_picker
     assert popup.isHidden() and popup.content._sent == -1
     view = popup.content._view
+
+    def rendered():
+        current = popup.content._view
+        return (
+            popup._reveal_progress == 1
+            and popup.content._web_height > 0
+            and current is not None
+            and not current._image.isNull()
+        )
+
     win.current_model_btn.click()
-    qtbot.waitUntil(lambda: popup._reveal_progress == 1, timeout=5000)
-    assert popup.content._view is view and popup.content._web_height > 0
+    # 慢启动保护允许先展开框架；只有真实页面高度和帧到达才算可用。
+    qtbot.waitUntil(rendered, timeout=10000)
+    assert popup.content._view is view
     popup.dismiss()
     qtbot.waitUntil(popup.isHidden)
 
@@ -84,8 +108,8 @@ def test_first_hover_prepares_hidden_settings_and_model_popup(ui_app, qtbot):
     qtbot.waitUntil(popup.isHidden)
     assert not popup.content._catalog_timer.isActive() and not requests
     win.current_model_btn.click()
-    qtbot.waitUntil(lambda: popup._reveal_progress == 1, timeout=5000)
-    assert requests == [1] and popup.content._web_height > 0
+    qtbot.waitUntil(rendered, timeout=10000)
+    assert requests == [1]
     popup.dismiss()
     qtbot.waitUntil(popup.isHidden)
 

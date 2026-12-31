@@ -6,7 +6,7 @@ from importlib import import_module
 
 import pytest
 
-ft = import_module("plugins.system-core.tools.file_tools")
+ft = import_module("plugins.system-core.tools.file_tools")._ops
 
 
 @pytest.mark.parametrize("eol", ["\n", "\r", "\r\n", "\n\r\n\r"])

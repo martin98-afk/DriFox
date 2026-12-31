@@ -49,7 +49,7 @@ def spin(seconds: float) -> None:
 
 
 def pick_messages():
-    from plugins.session_storage.store.serde import deserialize
+    from plugins.storage_backend.store.serde import deserialize
 
     con = sqlite3.connect(f"{DB.as_uri()}?mode=ro", uri=True)
     cur = con.cursor()
@@ -107,7 +107,7 @@ JS_SNAPSHOT = """
 
 
 def probe_one(idx: int, sid: str, msg: dict) -> None:
-    from plugins.conversation_engine.core.conversation.message_content import content_to_markdown, ensure_content_blocks
+    from plugins.session_backend.core.conversation.message_content import content_to_markdown, ensure_content_blocks
 
     blocks = ensure_content_blocks(msg.get("content"))
     md = content_to_markdown(blocks)

@@ -36,13 +36,13 @@ def test_same_primary_conversation_and_saved_runtime_override(tmp_path):
     assert summary == json.loads(process.stdout)
     assert len(rows) == summary["measured_turns"] == 14
     assert {row["start"]: row["resume"] for row in summary["cross_resume"]} == {
-        "builtin": "fox-runtime",
-        "fox-runtime": "builtin",
+        "benchmark-reference": "fox-runtime",
+        "fox-runtime": "benchmark-reference",
     }
     assert all(row["passed"] and row["tool_calls"] == 34 for row in summary["cross_resume"])
     assert all(r["injected_at"] == [8, 17, 25] for r in summary["cross_resume"])
     assert summary["paired"]["pairs"] == 7
-    for driver in ("builtin", "fox-runtime"):
+    for driver in ("benchmark-reference", "fox-runtime"):
         trials = [r for r in rows if r["runtime"] == driver]
         assert len(trials) == 7
         assert sum(r["requests"] for r in trials) == 8

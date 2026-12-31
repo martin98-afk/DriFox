@@ -21,7 +21,7 @@ from drifox_zero.sdk import (
     use,
 )
 
-tool_result_persister = use("service.tool_runtime:tool_result_persister")
+tool_result_persister = use("service.tool_service:tool_result_persister")
 
 
 _DEFAULT_TOOL_TOKENS = 10_000
@@ -37,11 +37,14 @@ _ERROR_LINE = (
 )
 _DIAGNOSTIC = re.compile(r"^(" + _ERROR_LINE + ")", re.I | re.M)
 _AFTER_NEWLINE = re.compile(r"\n(" + _ERROR_LINE + ")", re.I)
+# 最短诊断关键词为 error / panic。行号长度只会递增。
+_MIN_ROW_BYTES = len("\n │ error".encode("utf-8"))
+_UTF8_CHUNK = 16_384
 
 
 def _diagnostics(text: str, budget: int, head: int, tail: int) -> str:
     """只抽取被首尾省略的完整错误行，不将工具内容提升为用户指令。"""
-    if budget <= 0 or "\n" not in text:
+    if budget <= _MIN_ROW_BYTES or "\n" not in text:
         return ""
     rows = []
     pos = 0
@@ -56,40 +59,54 @@ def _diagnostics(text: str, budget: int, head: int, tail: int) -> str:
         line += text.count("\n", pos, start)
         pos = start
         row = f"\n{line} │ {hit[1].strip()}"
-        size = len(row.encode("utf-8"))
+        # 与原文落盘相同，容忍外部进程输出中的孤立代理项。
+        encoded = row.encode("utf-8", "replace")
+        size = len(encoded)
         if size <= budget:
-            rows.append(row)
+            rows.append(encoded.decode("utf-8"))
             budget -= size
-        if budget <= 0:
+        if budget < _MIN_ROW_BYTES + len(str(line)):
             break
     return "".join(rows) + "\n" if rows else ""
 
 
-def _byte_edges(data: str | bytes, half: int) -> tuple[str, str]:
-    if isinstance(data, str):
-        return data[:half], data[-half:] if half else ""
-    return data[:half].decode("utf-8", "ignore"), data[-half:].decode("utf-8", "ignore") if half else ""
+def _utf8_size(text: str) -> int:
+    """按块计量，避免大段中文日志在入库和截断时反复创建整份字节副本。"""
+    if text.isascii():
+        return len(text)
+    if len(text) <= _UTF8_CHUNK:
+        return len(text.encode("utf-8", "replace"))
+    return sum(len(text[i : i + _UTF8_CHUNK].encode("utf-8", "replace")) for i in range(0, len(text), _UTF8_CHUNK))
+
+
+def _byte_edges(text: str, half: int) -> tuple[str, str]:
+    if not half:
+        return "", ""
+    if text.isascii():
+        return text[:half], text[-half:]
+    # 每个字符至少占 1 字节，首尾各取 half 个字符足以覆盖预算。
+    head = text[:half].encode("utf-8", "replace")[:half].decode("utf-8", "ignore")
+    tail = text[-half:].encode("utf-8", "replace")[-half:].decode("utf-8", "ignore")
+    return head, tail
 
 
 def truncate_middle(text: str, tokens: int, path: str = "", diagnostic_percent: int = 25) -> str:
     """错误行从原本的首尾预算扣除，原文仍由路径回读。"""
     if len(text) <= tokens:
         return text
-    data = text if text.isascii() else text.encode("utf-8")
-    return _truncate_bytes(text, data, tokens, path, diagnostic_percent)
+    return _truncate_bytes(text, _utf8_size(text), tokens, path, diagnostic_percent)
 
 
-def _truncate_bytes(text: str, data: str | bytes, tokens: int, path: str, diagnostic_percent: int) -> str:
-    """ASCII 原文可按字节切片。多字节内容复用计量时的 UTF-8 字节串。"""
+def _truncate_bytes(text: str, size: int, tokens: int, path: str, diagnostic_percent: int) -> str:
     limit = tokens * 4
-    if len(data) <= limit:
+    if size <= limit:
         return text
-    head, tail = _byte_edges(data, limit // 2)
+    head, tail = _byte_edges(text, limit // 2)
     diagnostics = _diagnostics(text, limit * diagnostic_percent // 100, len(head), len(text) - len(tail))
     if diagnostics:
         half = max(0, (limit - len(diagnostics.encode("utf-8"))) // 2)
-        head, tail = _byte_edges(data, half)
-    removed = (len(data) - limit + 3) // 4
+        head, tail = _byte_edges(text, half)
+    removed = (size - limit + 3) // 4
     marker = f"…{removed} tokens truncated…"
     if path:
         marker = f"…{removed} tokens truncated（完整内容：{path}，可用 read 分段读取）…"
@@ -112,9 +129,10 @@ def _truncate_content(content, tokens: int, diagnostic_percent: int):
         if tokens <= 0:
             omitted += 1
             continue
-        data = text if text.isascii() else text.encode("utf-8")
-        result.append({**part, "text": _truncate_bytes(text, data, tokens, "", diagnostic_percent)})
-        tokens -= (len(data) + 3) // 4
+        size = _utf8_size(text)
+        clipped = _truncate_bytes(text, size, tokens, "", diagnostic_percent)
+        result.append(part if clipped is part["text"] else {**part, "text": clipped})
+        tokens -= (size + 3) // 4
     if omitted:
         result.append({"type": "text", "text": f"[omitted {omitted} text items ...]"})
     return result
@@ -176,16 +194,19 @@ class CodexToolOutputTier:
             if not needs_tool_projection(msg) or name in skip or (name and exempt and exempt(name)):
                 result.append(msg)
                 continue
+            size = 0
+            text = content
             if isinstance(content, str):
-                # 落盘也需要编码原文，不让整份字节副本跨越文件写入。
-                if (
+                if len(content) <= tokens or (
                     "<persisted-output>" in content
-                    or len(content) <= tokens
-                    or (len(content) if content.isascii() else len(content.encode("utf-8"))) <= tokens * 4
+                    and tool_result_persister.ToolResultPersister.is_persisted_output(content)
                 ):
                     result.append(msg)
                     continue
-                text = content
+                size = _utf8_size(content)
+                if size <= tokens * 4:
+                    result.append(msg)
+                    continue
             else:
                 text = _truncate_content(content, tokens, diagnostic_percent)
                 if text == content:
@@ -216,7 +237,7 @@ class CodexToolOutputTier:
                     result.append(msg)
                     continue
             if isinstance(content, str):
-                text = truncate_middle(content, tokens, path, diagnostic_percent)
+                text = _truncate_bytes(content, size, tokens, path, diagnostic_percent)
             elif path and isinstance(text, list):
                 text.append({"type": "text", "text": f"（完整内容：{path}，可用 read 分段读取）"})
             msg = {**msg, "content": text, "_context_ingested": True}
@@ -226,4 +247,4 @@ class CodexToolOutputTier:
 
 
 def register(registry):
-    registry.register(CodexToolOutputTier())
+    registry["context.tier.register"](CodexToolOutputTier())

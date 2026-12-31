@@ -341,3 +341,86 @@ async def test_context_pipeline_returns_projection_ledger():
     assert len(projection.messages) == 1
     assert projection.ledger is not None
     assert any(route.transformation == "dropped" for route in projection.ledger.routes)
+
+
+def test_approval_broker_has_one_winner_across_threads():
+    from concurrent.futures import ThreadPoolExecutor
+
+    broker = ApprovalBroker()
+    req = ApprovalRequest("approval", "read", {}, {})
+    future = broker.begin(req)
+    with pytest.raises(ValueError):
+        broker.begin(req)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda value: broker.resolve(req.request_id, value), ("allow", "deny")))
+    assert sum(results) == 1
+    assert future.result().decision.value == ("allow" if results[0] else "deny")
+    assert not broker.pending()
+    assert not broker.resolve("approval", "allow")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_async_request_does_not_consume_next_decision():
+    broker = ApprovalBroker()
+    req = ApprovalRequest("approval", "read", {}, {})
+    task = asyncio.create_task(broker.request(req))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not broker.pending()
+    future = broker.begin(req)
+    assert broker.cancel("approval")
+    assert future.cancelled() and not broker.pending()
+
+
+@pytest.mark.asyncio
+async def test_default_sync_tools_overlap_and_explicit_sequential_tool_waits():
+    from threading import Barrier, Event
+
+    gate = Barrier(2, timeout=3)
+    finished = Event()
+    order = []
+
+    class Model:
+        async def complete(self, request, *, cancel_event):
+            if len(request.messages) > 1:
+                return AssistantResponse(content="done")
+            return AssistantResponse(
+                tool_calls=[
+                    ToolCall("first", "sync", {}),
+                    ToolCall("missing", "unknown", {}),
+                    ToolCall("second", "sync", {}),
+                    ToolCall("third", "exclusive", {}),
+                ]
+            )
+
+    def sync(args, *, metadata, cancel_event):
+        gate.wait()
+        if metadata["call_id"] == "first":
+            assert finished.wait(2)
+        order.append(metadata["call_id"])
+        finished.set()
+        return metadata["call_id"]
+
+    def exclusive(*args, **kwargs):
+        order.append("third")
+        return "final"
+
+    engine = AgentEngine(
+        model=Model(),
+        tools=ToolRegistry(
+            [
+                ToolSpec("sync", "", execute=sync),
+                ToolSpec("exclusive", "", execute=exclusive, execution_mode="sequential"),
+            ]
+        ),
+    )
+    session = await engine.create_session("mixed")
+    result = await engine.run(session, user="test")
+    assert result.ok
+    assert order == ["second", "first", "third"]
+    rows = [m for m in session.messages if m.role == "tool"]
+    assert [m.tool_call_id for m in rows] == ["first", "missing", "second", "third"]
+    assert rows[1].metadata["is_error"]
+    assert [rows[i].content for i in (0, 2, 3)] == ["first", "second", "final"]

@@ -68,12 +68,12 @@ def deferred_spied(monkeypatch):
     # _do_deferred 内部函数级 import 的模块依赖 → patch 源模块
     import plugins.extension_host.builtin_reloaders as br
     import drifox_zero.kernel as kernel
-    import plugins.tool_runtime.loaders.plugin_tool_loader as ptl
-    import plugins.conversation_engine.loaders.provider_loader as pl
+    import plugins.tool_backend.loaders.plugin_tool_loader as ptl
+    import plugins.model_backend.loaders.provider_loader as pl
     import plugins.extension_host.loaders.runtime_component_loader as rcl
-    import plugins.conversation_engine.registries.provider_registry as pr
+    import plugins.model_backend.registries.provider_registry as pr
     import im_services.gateway as gs
-    import plugins.tool_runtime.lsp.lsp_manager as lm
+    import plugins.tool_backend.lsp.lsp_manager as lm
 
     monkeypatch.setattr(br, "bind_runtime", lambda *a, **k: None)
     monkeypatch.setattr(br, "register_builtin_reloaders", lambda *a, **k: None)
@@ -147,7 +147,7 @@ class TestLspOnDemandStart:
 
         # fixture patch 的 get_lsp_manager 返回同一 MagicMock，直接取回校验：
         # 注册仍发生，预热不发生
-        import plugins.tool_runtime.lsp.lsp_manager as lm
+        import plugins.tool_backend.lsp.lsp_manager as lm
 
         lsp_mgr = lm.get_lsp_manager()
         assert lsp_mgr.initialize.called, "启动延迟链应注册 LSP 服务器"
@@ -158,7 +158,7 @@ class TestInitMcpConnectionsSemantics:
     """_init_mcp_connections 真实守卫语义（调用链 spy 之外的内在正确性）"""
 
     def test_connects_enabled_servers(self, monkeypatch):
-        import plugins.tool_runtime.toolkit.mcp_tools as mt
+        import plugins.tool_backend.toolkit.mcp_tools as mt
         import plugins.extension_host.managers.plugin_manager as pmm
         import plugins.foundation.utils.config as cfgmod
 
@@ -181,9 +181,9 @@ class TestInitMcpConnectionsSemantics:
 
     @pytest.mark.parametrize("existing", [False, True])
     def test_disabled_servers_only_sync_existing_client(self, monkeypatch, existing):
-        from plugins.tool_runtime.runtime import mcp_sdk_bootstrap
+        from plugins.tool_backend.runtime import mcp_sdk_bootstrap
         from plugins.extension_host.managers.plugin_manager import PluginManager
-        from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
+        from plugins.tool_backend.toolkit.mcp_tools import MCPClientManager
         from plugins.foundation.utils.config import Settings
 
         svc = _make_host()
@@ -213,7 +213,7 @@ class TestInitMcpConnectionsSemantics:
         warmup.assert_called_once_with()
 
     def test_skip_when_global_off(self, monkeypatch):
-        import plugins.tool_runtime.toolkit.mcp_tools as mt
+        import plugins.tool_backend.toolkit.mcp_tools as mt
         import plugins.foundation.utils.config as cfgmod
 
         svc = _make_host()
@@ -230,7 +230,7 @@ class TestInitMcpConnectionsSemantics:
         mcp_mgr.connect_all_background.assert_not_called()
 
     def test_skip_when_already_connected(self, monkeypatch):
-        import plugins.tool_runtime.toolkit.mcp_tools as mt
+        import plugins.tool_backend.toolkit.mcp_tools as mt
 
         svc = _make_host()
 

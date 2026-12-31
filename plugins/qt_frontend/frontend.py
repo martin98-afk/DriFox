@@ -15,6 +15,12 @@ def _registry():
     return UIPluginRegistry.get_instance()
 
 
+def view_controls():
+    from .capabilities.ui_entry import UIEntry
+
+    return UIEntry(_registry())
+
+
 def load(plugin, path):
     return available() and _registry().ensure_plugin_loaded(plugin, path)
 
@@ -130,6 +136,13 @@ def reload_themes():
         from .utils.theme_manager import theme_manager
 
         theme_manager.reload()
+
+
+def clear_render_caches():
+    if available():
+        from .utils.memory_governor import _cleanup_global_lru_caches
+
+        _cleanup_global_lru_caches(include_tokens=False)
 
 
 def refresh_theme():

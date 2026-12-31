@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """递归解壳：四个实测绕过用例转正 + -enc fail-closed + 名单/豁免"""
-from plugins.tool_runtime.toolkit.command_safety import classify_command_deep
-from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, check_command
+from plugins.tool_backend.toolkit.command_safety import classify_command_deep
+from plugins.tool_backend.toolkit.sandbox import SandboxConfig, check_command
 
 
 def _cfg(enabled=True, allow=None, confirm=None, bypass=False):

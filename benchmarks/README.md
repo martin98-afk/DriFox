@@ -12,6 +12,7 @@
 
 | 脚本 | 测量项 | 复跑命令 |
 |---|---|---|
+| [`bench_refactor.py`](refactor-20261231.md) | 任务与群聊查询、首窗就绪、进程树内存与交互 CPU | `.venv/bin/python benchmarks/bench_refactor.py` |
 | [`edit_reliability.py`](edit-reliability.md) | 编辑故障回放、分页快照、行号漂移和多模型用量对照。默认离线 | `.venv/bin/python benchmarks/edit_reliability.py --perf --rounds 7` |
 | [`bench_edit_tokens.py`](edit-retry.md) | 编辑冲突恢复、历史短串回放与多模型用量对照 | `.venv/bin/python -m benchmarks.bench_edit_tokens`（默认离线） |
 | `bench_common.py` | 公共工具（隔离/采样/斜率/判定），被其余脚本 import | — |
@@ -23,6 +24,7 @@
 | `bench_longrun.py` | Phase A 渲染累积 M 卡线性度；Phase B K 会话 × N 次切换泄漏 | `uv run python benchmarks/bench_longrun.py --cards 60 --sessions 8 --switches 40` |
 | `bench_block_render_stream.py` | 活动 text 块流式渲染每批成本曲线（纯段落 / 含列表代码块），末批成本决定收尾是否掉帧 | `uv run python benchmarks/bench_block_render_stream.py --chars 96000 --mode both` |
 | `bench_scene_fluency.py` | 真实主窗全场景流畅性：主线程 8ms 心跳 + 后台抓阻塞栈，输出每场景长任务/卡顿计数、帧间隔分位、阻塞来源栈 | `uv run python benchmarks/bench_scene_fluency.py --live --repeat 3`（`--live` 可省略则走 offscreen） |
+| `bench_concurrent_history_switch.py` | 600 轮历史贴底／离底切换、首屏放行和实际滚动；离屏运行，双流使用本地模拟事件 | `uv run python benchmarks/bench_concurrent_history_switch.py --rounds 3 --session-rounds 600` |
 | `bench_idle_burn.py` | 空闲燃烧：静置 N 秒的 CPU%、按类/按实例的 Paint 频率、`update()` 调用栈指纹、主线程心跳 p95 | `uv run python benchmarks/bench_idle_burn.py --seconds 15 --live --trace-update`；加 `--stream-index 0` 复现状态环动画 |
 | `bench_mention_open.py` | @ 文件提及卡片打开路径：主线程阻塞栈 + `QFileSystemWatcher.addPath` 次数/耗时 | `uv run python benchmarks/bench_mention_open.py --rounds 3` |
 | `bench_log_burn.py` | 日志写入路径：pty 模拟真实终端，对比「默认 stderr sink + 全部 sink 同步」与「无 stderr sink + 仅 all.log」 | `uv run python benchmarks/bench_log_burn.py --lines 2000` |

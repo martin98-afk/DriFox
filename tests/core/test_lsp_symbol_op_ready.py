@@ -21,9 +21,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from plugins.tool_runtime.lsp.lsp_client import LspClient  # noqa: E402
-from plugins.tool_runtime.lsp.lsp_config import LspServerConfig  # noqa: E402
-from plugins.tool_runtime.lsp.lsp_manager import LspManager  # noqa: E402
+from plugins.tool_backend.lsp.lsp_client import LspClient  # noqa: E402
+from plugins.tool_backend.lsp.lsp_config import LspServerConfig  # noqa: E402
+from plugins.tool_backend.lsp.lsp_manager import LspManager  # noqa: E402
 
 @pytest.fixture()
 def fake_client(tmp_path):

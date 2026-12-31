@@ -11,16 +11,29 @@ from types import SimpleNamespace
 
 import psutil
 
-from benchmarks.harness.local_model import Scenario, check_events, endpoint, marker, require
+from benchmarks.harness.local_model import (
+    REPLAY_REJECTION,
+    Scenario,
+    check_events,
+    endpoint,
+    marker,
+    require,
+    verify_no_steering,
+)
 from tools.eol_guard import write_text_keep_eol
 
 
 def verify_history(messages, count, stall=False):
+    if stall:
+        verify_no_steering(messages)
     results = [m for m in messages if m.get("role") == "tool"]
     require(len(results) == count, f"落库 {len(results)} 条，预期 {count} 条")
     for i, result in enumerate(results):
         require(result.get("tool_call_id") == f"call_{i}", f"落库 ID 错位 {i}")
-        expected = "重复调用未执行" if stall and i >= 8 else marker(0 if stall else i)
+        rejected = stall and i >= 8
+        expected = REPLAY_REJECTION if rejected else marker(0 if stall else i)
+        if stall:
+            require(result.get("success") is (not rejected), f"落库执行状态错误 {i}")
         require(expected in str(result.get("content")), f"落库内容错误 {i}")
 
 
@@ -120,7 +133,7 @@ def run(directory, seconds, count, output):
 
 if __name__ == "__main__":
     if sys.argv[1] == "verify":
-        from plugins.session_storage.store.session_store import SessionStore
+        from plugins.storage_backend.store.session_store import SessionStore
 
         store = SessionStore(os.environ["DRIFOX_DATA_DIR"])
         try:

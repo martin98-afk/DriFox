@@ -15,9 +15,10 @@ class _FakeBT:
 
 
 def _make_executor(tmp_path):
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.tool_backend.execution.python_provider import bind_python
+    from plugins.tool_backend.execution.resources import ToolResources
 
-    ex = ToolExecutor.__new__(ToolExecutor)
+    ex = ToolResources.__new__(ToolResources)
     ex._backend = SimpleNamespace(_window_id="test-capability")
     ex._builtin_tools = _FakeBT()
     ex._workdir = str(tmp_path)
@@ -29,7 +30,8 @@ def _make_executor(tmp_path):
 
 
 def _run(executor, source, captured):
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.tool_backend.execution.python_provider import bind_python
+    from plugins.tool_backend.execution.resources import ToolResources
 
     def impl(tool_ctx=None, **kwargs):
         captured.append(tool_ctx)
@@ -41,7 +43,7 @@ def _run(executor, source, captured):
         metadata={},
         schema={"function": {"name": "cap_tool", "parameters": {"type": "object", "properties": {}}}},
     )
-    return ToolExecutor._execute_registered_tool(executor, reg, {}, "sess-1")()
+    return bind_python(executor, reg, {}, "sess-1")()
 
 
 def _fake_pm(monkeypatch, manifest):

@@ -27,12 +27,14 @@ def totals(rows):
 
 
 def summarize(samples) -> dict:
+    samples = list(samples)
+    reference = "benchmark-reference" if any(r["runtime"] == "benchmark-reference" for r in samples) else "builtin"
     pairs = {}
     others = []
     for row in samples:
         key = (row["model"], row["seed"], row["case"])
         driver = row["runtime"]
-        if driver not in ("builtin", "fox-runtime"):
+        if driver not in (reference, "fox-runtime"):
             raise ValueError(f"unknown runtime {driver}")
         if row.get("failure") or not row["metered"] or row.get("error"):
             others.append(row)
@@ -47,7 +49,7 @@ def summarize(samples) -> dict:
             raise ValueError(f"model changed {key}")
     matched = []
     for key, pair in pairs.items():
-        if set(pair) != {"builtin", "fox-runtime"}:
+        if set(pair) != {reference, "fox-runtime"}:
             others.extend(pair.values())
             continue
         if len({r["requests"][0]["task_digest"] for r in pair.values()}) != 1:
@@ -56,7 +58,7 @@ def summarize(samples) -> dict:
 
     def group(selected):
         result = {}
-        for driver, other in (("builtin", "fox-runtime"), ("fox-runtime", "builtin")):
+        for driver, other in ((reference, "fox-runtime"), ("fox-runtime", reference)):
             result[driver] = totals([pair[driver] for pair in selected])
             result[driver]["faster"] = sum(pair[driver]["elapsed_s"] < pair[other]["elapsed_s"] for pair in selected)
         return result

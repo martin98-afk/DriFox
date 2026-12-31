@@ -109,9 +109,9 @@ def discover_skills() -> List[dict]:
 
     # ---- Phase 1: PluginManager 路径（带插件上下文，最高优先级） ----
     try:
-        from ....dependencies import extensions_manager
+        from ....dependencies import plugin_catalog
 
-        pm = extensions_manager()
+        pm = plugin_catalog
         if pm.is_initialized():
             for item in pm.get_skills_with_plugin():
                 skills_base = item["path"]

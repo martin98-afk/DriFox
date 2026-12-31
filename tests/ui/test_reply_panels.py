@@ -123,6 +123,9 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
     group.tabs["file-changes"].click()
     qtbot.waitUntil(lambda: files.isVisible() and not group._heights)
     assert group.summary.isVisible() and "+1129" in group.summary.text()
+    # 只有行数的摘要仍可展开查看列表，但缺少差异和快照时不应启动空任务。
+    assert not files._operations() and files.more.isEnabled()
+    assert not any(button.isEnabled() for button in (files.undo, files.diff, files.review))
     assert [key for key, tab in group.tabs.items() if tab._selection] == ["file-changes"]
     ui_capture(tm, "reply-selected-dark")
     ui_capture(group, "actual-files")
@@ -266,6 +269,11 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
             panel.show_completed_task(
                 str(seconds), "build", task, "deepseek/deepseek-v4.1-flash", elapsed_seconds=seconds, success=False
             )
+        # 工作台关闭时会恢复先前的侧栏宽度。用实际面板宽度准备宽布局，
+        # 避免共享主窗口中较宽的侧栏把这一步仍留在窄布局。
+        qtbot.waitUntil(lambda: not tm.is_workbench_visible() and group.flat and not group._heights)
+        if group.width() <= 650:
+            tm.resize(tm.width() + 720 - group.width(), tm.height())
         qtbot.waitUntil(lambda: group.width() > 650 and group.flat and not group._heights)
         # 同一轮同时出现多项成果、变更操作、历史子代理。放大字体时也不能裁掉最后一行。
         qtbot.waitUntil(
@@ -291,3 +299,33 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
         tm.set_workbench_visible(False, animate=False)
         detail.deleteLater()
         theme_mode.set_mode(prior_mode, save=False)
+
+
+@pytest.mark.ui
+def test_mixed_file_change_rows(ui_app, qtbot, tmp_path):
+    """纯统计、内嵌补丁和可还原快照共存时，操作只包含有依据的文件。"""
+    module = import_module("plugins.system-file-changes.ui.changes_panel")
+    host = ui_app["chat_window"]
+    sid = host._current_session_id_for_extras()
+    files = module.FileChangesPanel(host)
+    qtbot.addWidget(files)
+    summary = dict(path="summary.py", additions=3, deletions=0)
+    patch = "--- inline.py\n+++ inline.py\n@@ -1 +1 @@\n-old\n+inline"
+    inline = dict(path="inline.py", additions=1, deletions=1, inline_diff=patch)
+    files.set_changes([summary], host, sid)
+    files.set_changes([summary, inline], host, sid)
+    assert files.diff.isEnabled() and files.review.isEnabled() and not files.undo.isEnabled()
+    files._open_row_diff(summary)
+    assert files._reports is None
+
+    backup = tmp_path / "edit.bak"
+    backup.write_bytes(b"old\n")
+    backup.with_suffix(".after.bak").write_bytes(b"saved\n")
+    op = dict(file_path=str(tmp_path / "saved.py"), backup_path=str(backup))
+    saved = dict(path=op["file_path"], additions=1, deletions=1, operations=[op])
+    files.set_changes([summary, inline, saved], host, sid)
+    assert files.undo.isEnabled() and files._operations() == [op]
+    task = module.compute_review_task(files.rows)
+    assert task["file_count"] == 2 and "summary.py" not in task["task_description"]
+    assert patch in task["task_description"] and "+saved" in task["task_description"]
+    assert "operations" not in summary and "operations" not in inline

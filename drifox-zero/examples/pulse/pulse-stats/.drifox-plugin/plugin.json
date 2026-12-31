@@ -1,0 +1,31 @@
+{
+  "name": "pulse-stats",
+  "version": "0.1.0",
+  "type": "user",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "service.pulse-stats:aggregate"
+  ],
+  "service_contracts": {
+    "service.pulse-stats:aggregate": {
+      "summary": "按接口和时间分组计算延迟分位数及失败量",
+      "version": 1,
+      "signature": "(events)"
+    }
+  },
+  "service_process": {
+    "actions": [
+      "aggregate"
+    ],
+    "stdio": {
+      "runtime": "swift",
+      "entry": "main.swift"
+    },
+    "timeout_ms": 15000,
+    "idle_timeout_ms": 30000,
+    "restart_limit": 2
+  }
+}

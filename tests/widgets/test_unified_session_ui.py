@@ -35,7 +35,7 @@ def _make_stub(session_messages):
     inst.backend = MagicMock()
     runner = MagicMock()
     runner.busy = True
-    from plugins.conversation_engine.core.conversation.projection import current_round
+    from plugins.session_backend.core.conversation.projection import current_round
 
     def snapshot(*_, details="round"):
         worker = runner.engine.get_current_worker()
@@ -132,14 +132,14 @@ def test_restore_pending_interaction_shows_permission_card(monkeypatch):
         }
     }
     inst._show_permission_card = MagicMock()
-    inst._start_permission_countdown = MagicMock()
-    inst._current_permission_workdir = MagicMock(return_value="/tmp/wd")
-    monkeypatch.setattr("plugins.tool_runtime.toolkit.sandbox.read_approval_policy", lambda: {"mode": "manual", "timeout_sec": 0})
+    inst._current_session_id = "sess-1"
+    inst.backend.approval_state.return_value = {"manual": True, "workdir": "/tmp/wd", "remaining": 7}
+    inst._permission_floating_widget = MagicMock()
 
     OpenAIChatToolWindow._restore_pending_interaction_ui(inst, "sess-1")
 
-    inst._show_permission_card.assert_called_once_with("c1", "bash", {"cmd": "ls"}, "/tmp/wd")
-    inst._start_permission_countdown.assert_called_once()
+    inst._show_permission_card.assert_called_once_with("c1", "bash", {"cmd": "ls"}, "/tmp/wd", extra_note="")
+    inst._permission_floating_widget.start_countdown.assert_called_once_with(7)
 
 
 def test_restore_pending_interaction_shows_question_card():

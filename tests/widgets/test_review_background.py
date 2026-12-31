@@ -22,10 +22,7 @@ def operation(path, backup, old, new):
 
 
 @pytest.fixture
-def rows(tmp_path, monkeypatch):
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
-
-    monkeypatch.setattr(ToolRegistry, "tools_in_group", lambda *args: ["edit"])
+def rows(tmp_path):
     ops = [operation(tmp_path / "a.py", tmp_path / "one.bak", "old\n", "middle\n")]
     ops.extend(operation(tmp_path / name, tmp_path / f"{name}.bak", "", "new\n") for name in ["b", "c", "d"])
     ops.append(operation(tmp_path / "a.py", tmp_path / "last.bak", "middle\n", "last\nline\n"))
@@ -60,6 +57,10 @@ def test_review_button_dispatches_once_to_own_session(qtbot, rows, tmp_path, mon
     assert panel.files.itemAtPosition(3, 0) is not None
     panel.more.click()
     assert panel.files.itemAtPosition(2, 0) and panel.files.itemAtPosition(3, 0) is None
+    # 后台回调会校验当前窗口。独立面板测试显式绑定到自己的宿主。
+    active = QWidget(host)
+    active.get_current_window = lambda: host
+    monkeypatch.setattr(panel_module.TabManagerWindow, "get_instance", lambda: active)
     viewer = Mock()
     monkeypatch.setattr("plugins.qt_frontend.widgets.ui_helpers.show_diff_viewer", viewer)
     panel.diff.click()
@@ -91,7 +92,9 @@ def test_plugin_events_coalesce_and_unload(qtbot, rows, monkeypatch, tmp_path):
     monkeypatch.setattr(UIPluginRegistry, "get_instance", lambda: registry)
     bus = UIEventBus()
     monkeypatch.setattr(UIEventBus, "get_instance", lambda: bus)
-    ui.register_ui(registry)
+    from plugins.qt_frontend.capabilities.ui_entry import UIEntry
+
+    ui.register_ui(UIEntry(registry, "system-file-changes"))
     host = QWidget()
     qtbot.addWidget(host)
     host._get_current_workdir = lambda: tmp_path
@@ -99,7 +102,8 @@ def test_plugin_events_coalesce_and_unload(qtbot, rows, monkeypatch, tmp_path):
     host._current_session_id_for_extras = lambda: "s"
     recorder = Mock()
     recorder.get_operations_for_preview.side_effect = lambda sid, call: rows[int(call)]["operations"]
-    host.backend = SimpleNamespace(file_recorder=recorder)
+    host._window_id = "test-review"
+    monkeypatch.setattr("plugins.tool_backend.execution.file_changes.executor_for", lambda scope: SimpleNamespace(file_recorder=recorder))
     card = MessageCard("assistant", parent=host)
     try:
         assert not registry.get_footer_actions()
@@ -116,6 +120,75 @@ def test_plugin_events_coalesce_and_unload(qtbot, rows, monkeypatch, tmp_path):
         ui.unload_ui(registry)
         bus.unsubscribe_plugin("system-file-changes")
     assert card.get_inline_panel("file-changes") is None
+
+
+def test_card_stream_and_history_without_snapshots(qtbot, tmp_path, monkeypatch):
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from plugins.qt_frontend.capabilities.ui_entry import UIEntry
+    from drifox_zero.sdk import UIEventBus
+
+    registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "get_instance", lambda: registry)
+    bus = UIEventBus()
+    monkeypatch.setattr(UIEventBus, "get_instance", lambda: bus)
+    ui.register_ui(UIEntry(registry, "system-file-changes"))
+    host = QWidget()
+    qtbot.addWidget(host)
+    host._get_current_workdir = lambda: tmp_path
+    host._current_session_id_for_extras = lambda: "s"
+    # 本用例是独立窗口，之前用例遗留的标签页不能参与差异报告的当前窗口判断。
+    monkeypatch.setattr("plugins.qt_frontend.widgets.tab_manager_window.TabManagerWindow._instance", None)
+    card = MessageCard("assistant", parent=host)
+    history = MessageCard("assistant", parent=host)
+    patch = "--- a.py\n+++ a.py\n@@ -1 +1 @@\n-old\n+first"
+    messages = [
+        dict(role="tool", name="edit", tool_call_id=key, success=ok, diff=diff)
+        for key, ok, diff in [
+            ("a", True, patch),
+            ("b", False, patch),
+            ("c", True, patch.replace("-old\n+first", "-first\n+second")),
+        ]
+    ]
+    try:
+        for msg in [*messages, messages[-1]]:
+            bus.publish(
+                "assistant_card.tool_result",
+                host=host,
+                card=card,
+                session_id="s",
+                tool_call_id=msg["tool_call_id"],
+                tool_name=msg["name"],
+                result=msg,
+            )
+        bus.publish("assistant_card.restored", host=host, card=history, session_id="s", messages=messages)
+        qtbot.waitUntil(lambda: not ui._controller.busy)
+        panel = card.get_inline_panel("file-changes")
+        restored = history.get_inline_panel("file-changes")
+        assert restored.rows == panel.rows and restored.parentWidget().collapsed
+        assert [(r["path"], r["additions"], r["deletions"]) for r in panel.rows] == [("a.py", 2, 2)]
+        assert not panel.undo.isEnabled() and not panel._operations()
+        assert "+second" in snapshots.compute_review_task(panel.rows)["task_description"]
+        viewer = Mock()
+        monkeypatch.setattr("plugins.qt_frontend.widgets.ui_helpers.show_diff_viewer", viewer)
+        panel.view_changes()
+        qtbot.waitUntil(lambda: viewer.call_count == 1)
+        assert "second" in viewer.call_args.args[1]
+    finally:
+        ui.unload_ui(registry)
+        bus.unsubscribe_plugin("system-file-changes")
+
+
+def test_message_diff_does_not_revive_reverted_edits(tmp_path):
+    path = tmp_path / "note"
+    ops = [
+        dict(operation(path, tmp_path / "one.bak", "old", "new"), call_id="a"),
+        dict(operation(path, tmp_path / "two.bak", "new", "old"), call_id="b"),
+    ]
+    changes = snapshots.compute_file_changes(ops)
+    patch = "--- note\n+++ note\n@@ -1 +1 @@\n-old\n+new"
+    snapshots.append_message_diffs(changes, ops, {"a": patch, "b": patch})
+    assert not changes
 
 
 def test_panel_width_and_manual_disclosure(qtbot, rows, tmp_path):
@@ -225,6 +298,10 @@ def test_row_click_opens_single_file_diff(qtbot, rows, tmp_path, monkeypatch):
     host._current_session_id_for_extras = lambda: "s"
     panel = ui.FileChangesPanel(host)
     panel.set_changes(rows, host, "s")
+    # 后台回调会校验当前窗口。独立面板测试显式绑定到自己的宿主。
+    active = QWidget(host)
+    active.get_current_window = lambda: host
+    monkeypatch.setattr(panel_module.TabManagerWindow, "get_instance", lambda: active)
     viewer = Mock()
     monkeypatch.setattr("plugins.qt_frontend.widgets.ui_helpers.show_diff_viewer", viewer)
 
@@ -247,7 +324,8 @@ def test_restore_uses_card_call_ids_when_batch_empty(qtbot, rows, tmp_path, monk
     host._get_current_workdir = lambda: tmp_path
     host._current_session_id_for_extras = lambda: "s"
     host.session_manager = SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id="s"))
-    host.backend = SimpleNamespace(file_recorder=recorder)
+    host._window_id = "test-review"
+    monkeypatch.setattr("plugins.tool_backend.execution.file_changes.executor_for", lambda scope: SimpleNamespace(file_recorder=recorder))
 
     card = ui.FileChangesPanel(host)  # 占位，仅为保持 host 生命周期语义
     card.deleteLater()
@@ -280,7 +358,7 @@ def test_restore_uses_card_call_ids_when_batch_empty(qtbot, rows, tmp_path, monk
     ctl.close()
 
 
-def test_background_session_collects_on_kept_card(qtbot, rows, tmp_path):
+def test_background_session_collects_on_kept_card(qtbot, rows, tmp_path, monkeypatch):
     """后台会话（窗口当前是别的会话）的工具结果也要收集并挂到驻留卡片。"""
     recorder = Mock()
     recorder.get_operations_for_preview.side_effect = lambda sid, call: rows[int(call)]["operations"] if call.isdigit() else []
@@ -289,7 +367,9 @@ def test_background_session_collects_on_kept_card(qtbot, rows, tmp_path):
     host._get_current_workdir = lambda: str(tmp_path / "front-workdir")
     host._current_session_id_for_extras = lambda: "front"
     host.session_manager = SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id="front"))
-    host.backend = SimpleNamespace(file_recorder=recorder, get_session_workdir=lambda sid: str(tmp_path))
+    host._window_id = "test-review"
+    monkeypatch.setattr("plugins.tool_backend.execution.file_changes.executor_for", lambda scope: SimpleNamespace(file_recorder=recorder))
+    monkeypatch.setattr(snapshots, "session_directory", lambda scope, sid: str(tmp_path))
 
     class _FakeCard(QWidget):
         role = "assistant"

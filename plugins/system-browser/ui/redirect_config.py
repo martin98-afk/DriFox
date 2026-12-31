@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""浏览器拦截配置 — 控制系统软件打开浏览器/URL/HTML 的拦截行为
+"""浏览器拦截配置 — 控制应用内网页和 HTML 打开请求
 
 配置存储：<app_data>/plugin_data/system-browser/browser-redirect.json
 （与收藏/历史/下载 browser.db 同数据目录；旧版在插件安装目录，升级即丢）
@@ -7,19 +7,14 @@
 配置项（DEFAULT_CONFIG 说明）：
 - enabled         全局总开关：False 时所有拦截全部失效（走原系统逻辑）
 - intercept_web   拦截「打开网页」（http/https，覆盖全部入口：
-                  webbrowser.open / QDesktopServices / os.startfile / bash start）
+                  前端点击 / 工具打开）
                   → 内置浏览器
-- intercept_html  拦截「打开本地 html 文件」（file:// / os.startfile /
+- intercept_html  拦截「打开本地 html 文件」（file:// /
                   磁盘 .html 路径）→ 内置浏览器
 
 （v1.3.2 及之前为 intercept_system / intercept_shell / intercept_html 三开关，
  本版按需求收敛为「网页 / HTML」两类语义开关；旧配置文件加载时自动迁移：
  intercept_web = intercept_system OR intercept_shell，任一开则网页拦截保持开。）
-
-⚠️ 热重载陷阱（v1.4.0 修复「拦截失效」的根因）：external_open 的代理函数
-不再顶层 from .redirect_config import should_intercept —— 顶层 import 会在
-热重载后冻结为旧模块实例，旧模块的 ConfigStore 单例不再从磁盘 reload，
-导致设置弹窗里的开关怎么改都不生效。代理函数改为调用时动态解析当前模块。
 
 线程安全 + 原子写，模式与 ip-switcher/ui/config.py 一致，但存储目录改为
 插件自身数据目录（用户明确选择，不走 user-custom）。
@@ -39,7 +34,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "enabled": True,
     # 拦截打开网页（http/https，system / shell / startfile 全入口统一开关）
     "intercept_web": True,
-    # 拦截打开本地 html 文件（file:// / os.startfile / 磁盘 .html 路径）
+    # 拦截打开本地 html 文件（file:// / 磁盘 .html 路径）
     "intercept_html": True,
 }
 
@@ -228,7 +223,7 @@ def _is_local_doc(url: str, suffix_re: "re.Pattern") -> bool:
     if _is_http(u):
         return False
     if u.lower().startswith("file://"):
-        return bool(suffix_re.search(u))
+        return bool(suffix_re.search(u.split("#", 1)[0].split("?", 1)[0]))
     # 无协议字符串（本地路径/相对文件名）：带后缀即视为本地文件。
     # 排除带 scheme:// 的（ftp://x/a.pdf 等仍走原逻辑；http/https 已在前面剔除）
     if not suffix_re.search(u):
@@ -272,14 +267,11 @@ def to_browser_url(url: Any) -> str:
 def should_intercept(url: Any, entry: str = "") -> bool:
     """按配置判断是否应拦截该 URL
 
-    entry（保留参数，便于调用方日志溯源，不再参与分支）：
-    - "system"    webbrowser.open / QDesktopServices.openUrl
-    - "shell"     bash start/explorer 命令
-    - "startfile" os.startfile 入口
+    entry 是能力池提供的来源（ui 或 tool），两个来源使用同一份配置。
 
     规则（两类语义开关，全局 enabled 关闭一律不拦）：
     - 本地 html 文件 → intercept_html
-    - http/https 网页 → intercept_web（全入口统一，不再区分 system/shell）
+    - http/https 网页 → intercept_web
     - 其余（file 非 html / mailto / 本地可执行文件等）→ 不拦
 
     接受 str / PathLike / QUrl 输入（非字符串输入也能拦截）。

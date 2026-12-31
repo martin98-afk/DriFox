@@ -87,7 +87,7 @@ def test_file_effects_are_separate_from_format_success_and_unchanged_inputs():
 def test_prompt_cases_require_model_tool_choices(case):
     import json
 
-    from plugins.tool_runtime.execution.explicit_reads import requested_paths, requested_search
+    from plugins.runtime_bridge.execution.explicit_reads import requested_paths, requested_search
 
     prompt, inputs, answer, expected = fixture(case, 7)
     assert not requested_paths(prompt) and requested_search(prompt) is None

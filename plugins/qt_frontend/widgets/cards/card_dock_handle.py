@@ -3,7 +3,7 @@
 import weakref
 
 from PyQt5 import sip
-from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QHoverEvent, QKeyEvent, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PyQt5.QtWidgets import QApplication, QWidget
 
@@ -64,11 +64,12 @@ class _DockPreview(QWidget):
         "modify": "修改",
     }
 
-    def __init__(self, window, home="", *, allow_modify=False, allow_move=True):
+    def __init__(self, window, home="", *, allow_modify=False, allow_move=True, allow_detach=False):
         super().__init__(window)
         self._home = home
         self._allow_modify = allow_modify
         self._allow_move = allow_move
+        self._allow_detach = allow_move and allow_detach
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setGeometry(window.rect())
         self.target = ""
@@ -86,6 +87,13 @@ class _DockPreview(QWidget):
         self._feedback.setStartValue(0)
         self._feedback.setEndValue(2)
         self._feedback.valueChanged.connect(self._set_lift)
+        # 出窗（独立窗口落点）时整窗遮罩淡出，回窗内淡入；避免停靠描边继续压暗主窗。
+        self.outside = False
+        self._mask_alpha = 1.0
+        self._mask_anim = QVariantAnimation(self)
+        self._mask_anim.setDuration(Animations.HOVER_MS)
+        self._mask_anim.setEasingCurve(Animations.EASE_HOVER)
+        self._mask_anim.valueChanged.connect(self._set_mask_alpha)
         self.show()
         self.raise_()
 
@@ -123,18 +131,50 @@ class _DockPreview(QWidget):
 
     def _set_lift(self, value):
         self._lift = value
-        if self.target:
+        if self.target in self._areas:
             center = self._areas[self.target].center()
             self.update(center.x() - 115, center.y() - 26, 230, 52)
 
+    def outside_window(self, global_pos: QPoint) -> bool:
+        # 原生窗口边框内的空白仍是取消区，不算拖出窗口。
+        return self._allow_detach and not self.window().frameGeometry().contains(global_pos)
+
+    def _set_mask_alpha(self, value):
+        self._mask_alpha = max(0.0, min(1.0, float(value)))
+        if self._mask_alpha <= 0.001:
+            self._mask_alpha = 0.0
+            self.hide()
+            return
+        if self.isHidden():
+            self.show()
+            self.raise_()
+        self.update()
+
+    def _set_outside(self, outside: bool):
+        if self.outside == outside:
+            return
+        self.outside = outside
+        self._mask_anim.stop()
+        end = 0.0 if outside else 1.0
+        if not Animations.motion_enabled():
+            self._set_mask_alpha(end)
+            return
+        self._mask_anim.setStartValue(self._mask_alpha)
+        self._mask_anim.setEndValue(end)
+        self._mask_anim.start()
+
     def point_at(self, global_pos: QPoint) -> str:
+        outside = self.outside_window(global_pos)
+        self._set_outside(outside)
         pos = self.mapFromGlobal(global_pos)
-        target = next((name for name, rect in self._areas.items() if rect.contains(pos)), "")
+        target = "window" if outside else next(
+            (name for name, rect in self._areas.items() if rect.contains(pos)), ""
+        )
         if target != self.target:
             # 立即命中，只有旧/新落点重绘。动画只更新提示块，不重刷整窗 Web 内容。
             dirty = QRegion()
             for name in (self.target, target):
-                if name:
+                if name in self._areas:
                     dirty |= QRegion(self._areas[name])
             self.target = target
             self._feedback.stop()
@@ -145,7 +185,10 @@ class _DockPreview(QWidget):
         return target
 
     def paintEvent(self, a0):
+        if self._mask_alpha <= 0.001:
+            return
         painter = QPainter(self)
+        painter.setOpacity(self._mask_alpha)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         # 深浅主题统一使用半透明深色遮罩，只有命中的落点显示主题色描边。
         painter.fillRect(self.rect(), QColor(9, 17, 31, 82))
@@ -166,7 +209,7 @@ class _DockPreview(QWidget):
         for name, zone in self._areas.items():
             if a0 is not None and not a0.region().intersects(zone):
                 continue
-            active = self.target == name
+            active = self.target == name and not self.outside
             action = name in self._buttons
             tone = Colors.ERROR if name == "destroy" else Colors.TEXT_ACCENT
             if not action:
@@ -262,17 +305,34 @@ class _DockPreview(QWidget):
 class _DragCard(QWidget):
     """起拖时把真实页面缩绘到小图。移动期间只平移这张图，落下时追踪实际布局。"""
 
+    _HINT_H = 34
+    _HINT_TEXT = "松开 → 弹出独立窗口"
+
     def __init__(self, host: QWidget, card: QWidget | None, title: str):
-        super().__init__(host)
+        # 顶层透明穿透窗：不抢焦点、不吃鼠标，才能跟出主窗并画出「独立窗口」提示。
+        super().__init__(
+            host,
+            Qt.ToolTip
+            | Qt.FramelessWindowHint
+            | Qt.WindowTransparentForInput
+            | Qt.WindowDoesNotAcceptFocus
+            | Qt.NoDropShadowWindowHint,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._card = weakref.ref(card) if card is not None else lambda: None
         self._host = host
         self._landing = False
+        self._detached = False
         self._start = QPoint()
         self._progress = 0.0
         self._motion = Animations.motion_enabled()
         self._target = ""
         self._title = title
+        self._surface = QRectF()
+        self._avoid_rect = QRect()
+        self._body_height = 0
         self._snapshot = self._capture(card)
         self._animation = QVariantAnimation(self)
         self._animation.setStartValue(0.0)
@@ -290,15 +350,18 @@ class _DragCard(QWidget):
         width = min(210, max(142, self._host.width() // 5))
         scale = width / max(1, card.width()) if card is not None else 1
         height = min(112, self._host.height() // 5, round(card.height() * scale)) if card is not None else 0
-        self.setFixedSize(width + 24, height + 54)
-        ratio = self.devicePixelRatioF()
+        self._surface = QRectF(12, 8, width, height + 30)
+        self._avoid_rect = QRect(10, 6, width + 4, height + 34)
+        self._body_height = height + 54
+        self.setFixedSize(width + 24, self._body_height + self._HINT_H)
+        ratio = self._host.devicePixelRatioF()
         picture = QPixmap(self.size() * ratio)
         picture.setDevicePixelRatio(ratio)
         picture.fill(Qt.GlobalColor.transparent)
         p = QPainter(picture)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        surface = QRectF(12, 8, width, height + 30)
+        surface = self._surface
         p.setPen(Qt.PenStyle.NoPen)
         for radius in range(10, 0, -2):
             p.setBrush(QColor(5, 14, 33, 5 + (10 - radius) * 2))
@@ -331,32 +394,52 @@ class _DragCard(QWidget):
         p.end()
         return picture
 
-    def follow(self, global_pos: QPoint, target: str, labels: QRegion | None = None) -> None:
-        if self._target != target:
+    def follow(self, global_pos: QPoint, target: str, labels: QRegion | None = None, *, detached: bool = False) -> None:
+        if self._target != target or self._detached != detached:
             self._target = target
+            self._detached = detached
             self.update()
-        pos = self._host.mapFromGlobal(global_pos)
-        w, h = self._host.width(), self._host.height()
-        x = max(0, min(pos.x() - self.width() // 2, w - self.width()))
-        above = target in ("completion", "bottom", "modify") or pos.y() + self.height() + 20 > h
-        y = pos.y() - self.height() - 20 if above else pos.y() + 20
-        if target in ("destroy", "window"):
-            y = max(y, 48)
-        y = max(0, min(y, h - self.height()))
-        # 拖过聊天区时，缩略图可能刚好挡住输入框落点。优先让到相邻两列的提示之间。
-        surface = self.rect().adjusted(10, 6, -10, -14)
-        if labels is not None and labels.intersects(surface.translated(x, y)):
-            center = (w - self.width()) // 2
-            offset = min(center, surface.width() // 2 + 66)
-            # 在窗口中线附近沿用上一侧，防止水平微动让预览左右来回跳。
-            dx = pos.x() - w // 2
-            right = self.x() >= center if abs(dx) < 40 and self.isVisible() else dx >= 0
-            x = center + (offset if right else -offset)
-            if labels.intersects(surface.translated(x, y)):
-                y = max(0, h // 2 - self.height() - 16)
-        self.move(x, y)
+        if detached:
+            self.move(self._detached_pos(global_pos))
+        else:
+            pos = self._host.mapFromGlobal(global_pos)
+            w, h = self._host.width(), self._host.height()
+            body_h = self._body_height
+            x = max(0, min(pos.x() - self.width() // 2, max(0, w - self.width())))
+            above = target in ("completion", "bottom", "modify") or pos.y() + body_h + 20 > h
+            y = pos.y() - body_h - 20 if above else pos.y() + 20
+            if target in ("destroy", "window"):
+                y = max(y, 48)
+            y = max(0, min(y, max(0, h - body_h)))
+            # 拖过聊天区时，缩略图可能刚好挡住输入框落点。优先让到相邻两列的提示之间。
+            if labels is not None and labels.intersects(self._avoid_rect.translated(x, y)):
+                center = (w - self.width()) // 2
+                offset = min(center, self._avoid_rect.width() // 2 + 66)
+                # 在窗口中线附近沿用上一侧，防止水平微动让预览左右来回跳。
+                dx = pos.x() - w // 2
+                origin = self._host.mapToGlobal(QPoint(0, 0))
+                right = self.x() - origin.x() >= center if abs(dx) < 40 and self.isVisible() else dx >= 0
+                x = max(0, min(center + (offset if right else -offset), max(0, w - self.width())))
+                if labels.intersects(self._avoid_rect.translated(x, y)):
+                    y = max(0, h // 2 - body_h - 16)
+            self.move(self._host.mapToGlobal(QPoint(0, 0)) + QPoint(x, y))
         if self.isHidden():
             self.show()
+
+    def _detached_pos(self, global_pos: QPoint) -> QPoint:
+        screen = QApplication.screenAt(global_pos) or self._host.screen() or QApplication.primaryScreen()
+        margin = 6
+        x, y = global_pos.x() + 18, global_pos.y() + 22
+        if screen is None:
+            return QPoint(x, y)
+        area = screen.availableGeometry()
+        if x + self.width() > area.right() + 1 - margin:
+            x = global_pos.x() - self.width() - 18
+        if y + self.height() > area.bottom() + 1 - margin:
+            y = global_pos.y() - self.height() - 22
+        x = max(area.left() + margin, min(x, area.right() + 1 - self.width() - margin))
+        y = max(area.top() + margin, min(y, area.bottom() + 1 - self.height() - margin))
+        return QPoint(x, y)
 
     def land(self) -> None:
         if not self._motion:
@@ -377,8 +460,8 @@ class _DragCard(QWidget):
         if self._landing:
             card = self._card()
             if card is not None and not sip.isdeleted(card):
-                center = self._host.mapFromGlobal(card.mapToGlobal(card.rect().center()))
-                destination = center - self.rect().center()
+                center = card.mapToGlobal(card.rect().center())
+                destination = center - self._surface.center().toPoint()
                 self.move(self._start + (destination - self._start) * min(1.0, progress * 1.15))
         self.update()
 
@@ -404,6 +487,8 @@ class _DragCard(QWidget):
         p.setOpacity(0.8 * opacity)
         p.drawPixmap(0, 0, self._snapshot)
         p.setOpacity(opacity)
+        if self._detached and not self._landing:
+            self._draw_detached(p)
         # 缩略窗正文约 48% 不透明，标题文字和方位始终可读。
         font = self.font()
         font.setPixelSize(12)
@@ -424,11 +509,45 @@ class _DragCard(QWidget):
         p.setPen(Qt.GlobalColor.white)
         p.drawText(space, Qt.AlignmentFlag.AlignVCenter, label)
 
+    def _draw_detached(self, p: QPainter):
+        tone = QColor(Colors.TEXT_ACCENT)
+        p.setPen(Qt.PenStyle.NoPen)
+        for radius in range(12, 0, -3):
+            glow = QColor(tone)
+            glow.setAlpha(4 + (12 - radius) * 2)
+            p.setBrush(glow)
+            p.drawRoundedRect(self._surface.adjusted(-radius, -radius, radius, radius), 14, 14)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(tone, 1.6))
+        p.drawRoundedRect(self._surface.adjusted(0.8, 0.8, -0.8, -0.8), 12, 12)
+
+        font = self.font()
+        font.setPixelSize(12)
+        font.setWeight(font.Medium)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        icon_w, gap, pad = 17, 4, 7
+        natural = fm.horizontalAdvance(self._HINT_TEXT) + icon_w + gap + pad * 2
+        width = min(self.width() - 4, natural)
+        pill = QRectF(self._surface.center().x() - width / 2, self._surface.bottom() + 8, width, 26)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(tone)
+        p.drawRoundedRect(pill, 13, 13)
+        ink = QColor(readable_text_on(Colors.TEXT_ACCENT))
+        icon = QRectF(pill.left() + pad, pill.center().y() - 6.5, icon_w, 13)
+        _DockPreview._draw_icon(p, "window", icon.toRect(), ink)
+        text_rect = QRectF(
+            pill.left() + pad + icon_w + gap, pill.top(), pill.width() - pad * 2 - icon_w - gap, pill.height()
+        )
+        text = fm.elidedText(self._HINT_TEXT, Qt.TextElideMode.ElideRight, max(0, int(text_rect.width())))
+        p.setPen(ink)
+        p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+
 
 class PluginEntryDrag(QObject):
     """长按起拖后，由宿主接管落点，不依赖原按钮继续可见。"""
 
-    def __init__(self, host, start, title, on_drop, *, home="", allow_move=True):
+    def __init__(self, host, start, title, on_drop, *, home="", allow_move=True, on_detach=None):
         previous = getattr(host, "_plugin_entry_drag", None)
         if previous is not None:
             previous.cancel()
@@ -436,14 +555,18 @@ class PluginEntryDrag(QObject):
         self._host = host
         self._start = QPoint(start)
         self._on_drop = on_drop
-        self._preview = _DockPreview(host, home, allow_modify=True, allow_move=allow_move)
+        self._on_detach = on_detach
+        self._preview = _DockPreview(
+            host, home, allow_modify=True, allow_move=allow_move, allow_detach=on_detach is not None
+        )
         self._thumbnail = _DragCard(host, None, title)
         self._follow(start)
         host._plugin_entry_drag = self
         QApplication.instance().installEventFilter(self)
 
     def _follow(self, point):
-        self._thumbnail.follow(point, self._preview.point_at(point), self._preview.label_region)
+        target = self._preview.point_at(point)
+        self._thumbnail.follow(point, target, self._preview.label_region, detached=self._preview.outside)
 
     def eventFilter(self, obj, event):
         kind = event.type()
@@ -462,12 +585,16 @@ class PluginEntryDrag(QObject):
             else:
                 self.cancel()
         elif kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
-            target = self._preview.point_at(event.globalPos())
-            moved = (event.globalPos() - self._start).manhattanLength() >= QApplication.startDragDistance()
-            on_drop = self._on_drop
+            point = event.globalPos()
+            target = self._preview.point_at(point)
+            moved = (point - self._start).manhattanLength() >= QApplication.startDragDistance()
+            if self._preview.outside_window(point):
+                on_drop, value = self._on_detach, point
+            else:
+                on_drop, value = self._on_drop, target
             self.cancel()
-            if target and moved:
-                QTimer.singleShot(0, lambda: on_drop(target))
+            if target and moved and on_drop is not None:
+                QTimer.singleShot(0, lambda: on_drop(value))
             # 原按钮仍须收到 release，尤其是 Servo 内部的 pointer 状态。
         return False
 
@@ -486,6 +613,7 @@ class CardDockHandle(QWidget):
     """只占卡片顶边的一小段，不劫持 Web 文本拖选、滚动或工作台标签排序。"""
 
     moveRequested = pyqtSignal(str)
+    detachRequested = pyqtSignal(QPoint)
     destroyRequested = pyqtSignal()
     modifyRequested = pyqtSignal()
 
@@ -511,7 +639,8 @@ class CardDockHandle(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setAccessibleName("移动插件")
         self.setToolTip(
-            "拖动切换位置，按 Esc 取消\n方向键可移到左侧、右侧、下方，↑ 移到聊天区\nDelete 关闭当前页面（销毁实例）"
+            "拖动切换位置，拖出主窗口后松开可弹出，按 Esc 取消\n"
+            "方向键可移到左侧、右侧、下方，↑ 移到聊天区\nEnter 弹出独立窗口，Delete 关闭当前页面"
         )
         if home:
             self.setToolTip(self.toolTip() + "\n按 Home 返回" + _DockPreview._labels[home])
@@ -630,6 +759,9 @@ class CardDockHandle(QWidget):
         ):
             self.destroyRequested.emit()
             return
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and event.modifiers() == Qt.NoModifier:
+            self.detachRequested.emit(self.mapToGlobal(self.rect().center()))
+            return
         targets: dict[int, str] = {
             Qt.Key.Key_Left: "left",
             Qt.Key.Key_Right: "right",
@@ -676,20 +808,26 @@ class CardDockHandle(QWidget):
             if host is None or card is None:
                 self._cancel()
                 return
-            self._preview = _DockPreview(host, self._home, allow_modify=self._allow_modify)
+            self._preview = _DockPreview(host, self._home, allow_modify=self._allow_modify, allow_detach=True)
             self._thumbnail = _DragCard(host, card, self.title)
         self._preview.point_at(event.globalPos())
         if self._thumbnail is not None:
-            self._thumbnail.follow(event.globalPos(), self._preview.target, self._preview.label_region)
+            self._thumbnail.follow(
+                event.globalPos(), self._preview.target, self._preview.label_region, detached=self._preview.outside
+            )
 
     def mouseReleaseEvent(self, a0):
         if a0 is None:
             return
         event = a0
         if event.button() == Qt.MouseButton.LeftButton:
-            target = self._preview.point_at(event.globalPos()) if self._preview else ""
-            self._cancel()
-            if target == "destroy":
+            point = event.globalPos()
+            target = self._preview.point_at(point) if self._preview else ""
+            outside = self._preview is not None and self._preview.outside_window(point)
+            self._cancel(land=not outside)
+            if outside:
+                self.detachRequested.emit(point)
+            elif target == "destroy":
                 self.destroyRequested.emit()
             elif target == "modify":
                 self.modifyRequested.emit()
@@ -703,7 +841,7 @@ class CardDockHandle(QWidget):
         self._opacity = 0.0
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
-    def _cancel(self):
+    def _cancel(self, *, land=True):
         if self._start is None:
             return
         self._start = None
@@ -715,7 +853,11 @@ class CardDockHandle(QWidget):
             self._preview.deleteLater()
             self._preview = None
         if self._thumbnail is not None:
-            self._thumbnail.land()
+            if land:
+                self._thumbnail.land()
+            else:
+                self._thumbnail.hide()
+                self._thumbnail.deleteLater()
             self._thumbnail = None
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self._sync_grip()

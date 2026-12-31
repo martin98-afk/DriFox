@@ -20,12 +20,14 @@ PR3 扩展（多区域主题插件基础设施）：
 """
 
 import os
+from collections.abc import Callable
 
-from PyQt5.QtCore import QEvent, Qt
-from PyQt5.QtWidgets import QApplication, QScrollBar, QVBoxLayout
+from PyQt5.QtCore import QEvent, QRectF, Qt, QVariantAnimation
+from PyQt5.QtGui import QPainter
+from PyQt5.QtWidgets import QApplication, QScrollBar, QStyle, QStyleOptionSlider, QVBoxLayout
 
 from ...contracts.ui_module import UIModule
-from ...utils.scroll_tuning import install_fast_wheel
+from ...utils.scroll_tuning import ScrollIdleTimer, install_fast_wheel
 
 
 def _resolve_chat_image(image: str) -> str:
@@ -135,16 +137,93 @@ def overlay_session_bar(host) -> None:
 class _ChatScrollBar(QScrollBar):
     """单屏时留下透明的滚动条位置，避免首个溢出帧压窄正文和重画图表。"""
 
-    def paintEvent(self, event):
-        if self.maximum() > self.minimum():
-            super().paintEvent(event)
+    _reading_height = 0
+    _floating = False
+    _opacity = 0.0
+
+    def __init__(self, orientation, parent):
+        super().__init__(orientation, parent)
+        self._idle = ScrollIdleTimer(self, 650)
+        self._idle.timeout.connect(self._fade_out)
+        self._motion = QVariantAnimation(self)
+        self._motion.valueChanged.connect(self._set_opacity)
+
+    def set_reading_height(self, height, *, floating):
+        if self._floating != floating:
+            self._floating = floating
+            self._idle.stop()
+            self._motion.stop()
+            self._set_opacity(0.0)
+        if self._reading_height != height:
+            self._reading_height = height
+            self.setPageStep(height)
+
+    def reveal_thumb(self):
+        if self._floating and self.maximum() > self.minimum():
+            self._motion.stop()
+            if self._opacity != 1.0:
+                self._set_opacity(1.0)
+            self._idle.start()
+
+    def _set_opacity(self, opacity):
+        self._opacity = opacity
+        self.update()
+
+    def _fade_out(self):
+        from ...utils.design_tokens import Animations
+        from ...utils.motion import retarget
+
+        if not retarget(self._motion, self._opacity, 0.0, duration=Animations.EXIT_MS):
+            self._set_opacity(0.0)
+
+    def sliderChange(self, change):
+        # QScrollArea 每次重算滚动范围时都会写入完整视口高度。翻页只跨过可读区，
+        # 否则 PageDown 或点击轨道会直接跳过被标题和输入框挡住的几行文字。
+        if change == self.SliderStepsChange and self._reading_height and self.pageStep() != self._reading_height:
+            self.setPageStep(self._reading_height)
+            return
+        super().sliderChange(change)
+
+    def paintEvent(self, a0):
+        if self.maximum() <= self.minimum():
+            return
+        if not self._floating or self.underMouse() or self.isSliderDown():
+            super().paintEvent(a0)
+            return
+        if not self._opacity:
+            return
+        # 只收窄可见滑块，不改变原生拖动命中区、滚动范围及握点。
+        from ...utils.design_tokens import Colors, qcolor_from_token
+
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        style = self.style()
+        if style is None:
+            return
+        rect = style.subControlRect(
+            QStyle.ComplexControl.CC_ScrollBar, option, QStyle.SubControl.SC_ScrollBarSlider, self
+        )
+        thumb = QRectF(rect)
+        thumb.setWidth(min(4, rect.width()))
+        thumb.moveCenter(QRectF(rect).center())
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setOpacity(self._opacity)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qcolor_from_token(Colors.SCROLLBAR_HANDLE_BG))
+        painter.drawRoundedRect(thumb, 2, 2)
+        painter.end()
+
+
+# 让间隔约 100 ms 的相邻两格重叠推进，避免每格之间停顿。
+_CHAT_WHEEL_MS = 160
 
 
 def install_chat_scrolling(area):
     # 必须在连接滚动信号前完成。原生条保留握点拖动、按页滚动与主题适配。
     area.setVerticalScrollBar(_ChatScrollBar(Qt.Vertical, area))
     area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
-    install_fast_wheel(area, native_scrollbar=True, smooth_ms=0)
+    install_fast_wheel(area, native_scrollbar=True, smooth_ms=_CHAT_WHEEL_MS, immediate_frame=True)
 
 
 class ChatMessageLayout(QVBoxLayout):
@@ -154,13 +233,16 @@ class ChatMessageLayout(QVBoxLayout):
         self._area = area
         self._resizing_area = False
         self._members = None
-        # 聊天正文始终位于独立标题行下方。挂入滚动区之前就标出边界。
+        self._span_ranges = None
+        self._scans = 0
+        # 消息正文不接管标题拖拽，挂入滚动区之前就标出边界。
         container._exclude_title_drag = True
         super().__init__(container)
 
     def invalidate(self):
         # remove/insert 等量替换、销毁子控件也会触发失效，不能只比较 count。
         self._members = None
+        self._reset_ranges()
         super().invalidate()
 
     def message_widgets(self):
@@ -171,7 +253,33 @@ class ChatMessageLayout(QVBoxLayout):
             )
         return self._members
 
+    def _reset_ranges(self):
+        self._scans = 0
+        if self._span_ranges is not None:
+            self._span_ranges.release()
+            self._span_ranges = None
+
+    def widgets_near(self, lower, upper, placeholders):
+        """只在长列表稳定滚动时监听占位几何，重排前移除，避免大量跨语言回调。"""
+        widgets = self.message_widgets()
+        if not placeholders or len(placeholders) < 128 or not self.isEnabled():
+            return widgets
+        container = self.parentWidget()
+        if container is None or not container.isVisible():
+            return widgets
+        if self._span_ranges is not None and not self._span_ranges.valid:
+            self._reset_ranges()
+        if self._span_ranges is None:
+            self._scans += 1
+            if self._scans <= 6:
+                return widgets
+            from ..history_span import HistorySpanRanges
+
+            self._span_ranges = HistorySpanRanges(widgets)
+        return self._span_ranges.nearby(lower, upper, placeholders)
+
     def setGeometry(self, rect):
+        self._reset_ranges()
         if not self._resizing_area and rect.height() < self.minimumSize().height():
             container = self.parentWidget()
             if container is not None and self._area.widget() is container and self._area.widgetResizable():
@@ -186,6 +294,25 @@ class ChatMessageLayout(QVBoxLayout):
                 finally:
                     self._resizing_area = False
         super().setGeometry(rect)
+
+
+def create_message_search_bar(host):
+    from ..message_search import MessageSearchBar
+
+    bar = MessageSearchBar(host)
+    query_handler: Callable[[str], None] | None = getattr(host, "_on_message_search_query", None)
+    next_handler: Callable[[int], None] | None = getattr(host, "_navigate_message_search", None)
+    close_handler: Callable[[], None] | None = getattr(host, "_close_message_search", None)
+    if callable(query_handler):
+        bar.queryChanged.connect(query_handler)
+    if callable(next_handler):
+        bar.nextRequested.connect(lambda: next_handler(1))
+        bar.previousRequested.connect(lambda: next_handler(-1))
+    if callable(close_handler):
+        bar.closed.connect(close_handler)
+    bar.hide()
+    host._message_search_bar = bar
+    return bar
 
 
 class ChatAreaModule(UIModule):
@@ -203,7 +330,6 @@ class ChatAreaModule(UIModule):
         from ..ui_helpers import CHAT_SCROLL_STYLE
         from ...utils.theme_manager import theme_manager
         from ..decoration_layer import DecorationLayer
-        from ..message_search import MessageSearchBar
 
         layout = host.layout()
 
@@ -218,9 +344,7 @@ class ChatAreaModule(UIModule):
         host.chat_scroll_area.setWidgetResizable(True)
         # 右保留 6 = 滚动条等宽（原 10 使文字区右缘比左缘宽 8px，
         # 用户反馈「右侧多一点」后收敛）
-        # 顶部不留 viewport 空白：标题条已经是独立的实心一行，再留 2px
-        # 会透出窗口底色，在标题条下方形成一条白线。消息距标题条的 8px
-        # 改由 chat_layout 的 top margin 承担（原 2+6=8 不变）。
+        # 顶部不裁视口。独立模块默认留 8px，主窗装配后由 ChatViewport 计算首尾留白。
         host.chat_scroll_area.setViewportMargins(2, 0, 6, 2)
         host.chat_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
@@ -241,8 +365,6 @@ class ChatAreaModule(UIModule):
         host.chat_layout.setSpacing(6)  # 消息间距（2026-09-23 收敛：8→6，配合卡片内边距收紧）
         host.chat_layout.setAlignment(Qt.AlignBottom)
         host.chat_scroll_area.setWidget(host.chat_container)
-        # 聊天区同样关掉平滑动画：流式期每帧逐帧滚动会把整视口重绘叠加到
-        # 渲染负载上；接管器保留连续滚轮加速，一次 setValue 到位。
         install_chat_scrolling(host.chat_scroll_area)
         # [PERF #I2] 纯色主题刷等价实底启用滚动 blit（壁纸主题保持透明，见函数 docstring）
         apply_chat_surface_opaque(host)
@@ -258,18 +380,8 @@ class ChatAreaModule(UIModule):
         # _top_card_container / _bottom_card_container 已在 setup_ui 头部创建
         if getattr(host, "_top_card_container", None) is not None:
             layout.addWidget(host._top_card_container)
-        host._message_search_bar = MessageSearchBar(host)
-        query_handler = getattr(host, "_on_message_search_query", None)
-        next_handler = getattr(host, "_navigate_message_search", None)
-        close_handler = getattr(host, "_close_message_search", None)
-        if callable(query_handler):
-            host._message_search_bar.queryChanged.connect(query_handler)
-        if callable(next_handler):
-            host._message_search_bar.nextRequested.connect(lambda: next_handler(1))
-            host._message_search_bar.previousRequested.connect(lambda: next_handler(-1))
-        if callable(close_handler):
-            host._message_search_bar.closed.connect(close_handler)
-        host._message_search_bar.hide()
+        # 每个聊天页只挂快捷键。首次搜索再创建独立的 Tool 窗口和输入控件。
+        host._message_search_bar = None
         layout.addWidget(host.chat_scroll_area, 1)
         if getattr(host, "_bottom_card_container", None) is not None:
             layout.addWidget(host._bottom_card_container)

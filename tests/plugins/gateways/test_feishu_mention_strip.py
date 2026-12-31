@@ -5,7 +5,7 @@
 - 飞书群聊 @机器人 发命令时，message.content 形如 "@_user_1 /model"
   （机器占位符带 @），mentions 列表中 MentionEvent.key 只是 "_user_1"（无 @）。
 - 适配器 `_on_feishu_message` 需要把这条前缀剥掉，宿主
-  plugins/conversation_engine/core/engines/gateway/engine.py 的 `if text.startswith("/")` 才会
+  plugins/session_backend/core/engines/gateway/engine.py 的 `if text.startswith("/")` 才会
   把文本路由到 `_handle_command`；否则被当普通对话丢给 AI（/model /help 等
   命令静默失效，回复是 AI 自由发挥而非命令面板）。
 

@@ -10,7 +10,7 @@ _METHODS = {
     "project.read": "current list meta root_dirs",
     "project.write": "create rename open_folder pick_folder edit",
     "conversation.activity": "sessions states",
-    "plugin.entries": "entries grouped pinned set_pinned activate popout move",
+    "plugin.entries": "entries grouped catalog pinned set_pinned activate popout move",
     "ui.dialog": "confirm prompt pick_file pick_dir save_file",
 }
 _DIRECT = {
@@ -61,7 +61,7 @@ _FIELDS = {
         "ui_workbench_visible": "显示工作台",
     },
     "render": {"qt_message_renderer": "Qt 消息渲染"},
-    "tools": {"tool_loading": "工具加载方式", "tool_selection": "工具选择方式"},
+    "tools": {"tool_loading": "工具加载方式"},
 }
 
 

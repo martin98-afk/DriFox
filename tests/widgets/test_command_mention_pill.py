@@ -27,7 +27,7 @@ def editor(qapp, monkeypatch):
     CommandManager.has_command / get_skill_by_name，patch 类级方法后
     两条判定路径同时被固定，无需单独 mock。
     """
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands.command_manager import CommandManager
     import plugins.foundation.utils.utils as utils_mod
 
     ed = SendableTextEdit()
@@ -185,21 +185,131 @@ def test_value_selection_replaces_partial_input(editor):
 
 
 def test_long_command_name_not_elided(editor):
-    """长命令名胶囊不限宽：intrinsicSize 按全名宽度，不截断省略"""
-    from PyQt5.QtCore import QSizeF
+    """宽度包含 /，能放下时按全名显示，超窄时只省略显示，不改变实际命令。"""
+    import math
 
-    from plugins.qt_frontend.widgets.bottom_input_area import CommandMentionObject
+    from PyQt5.QtGui import QFontMetricsF, QTextDocument
 
-    long_name = "super-long-command-name-with-many-words"
-    pill = CommandMentionObject()
-    fmt = editor._make_command_format(long_name)
-    size = pill.intrinsicSize(editor.document(), 0, fmt)
+    name = "super-long-command-name-with-many-words"
+    obj = editor._command_mention_object
+    fmt = editor._make_command_format(name)
+    # 首次排版时编辑器会把文档钉到视口宽度，独立文档才能精确指定宽窄两种条件。
+    doc = QTextDocument()
+    doc.setDefaultFont(editor.document().defaultFont())
+    fm = QFontMetricsF(doc.defaultFont())
+    doc.setTextWidth(1600)
+    size = obj.intrinsicSize(doc, 0, fmt)
+    assert size.width() == math.ceil(fm.horizontalAdvance("/" + name)) + 2 * obj._PAD
+    assert size.height() == math.ceil(fm.height())
+    doc.setTextWidth(120)
+    assert obj.intrinsicSize(doc, 0, fmt).width() <= 120 - 2 * doc.documentMargin()
+    doc.setTextWidth(1600)
+    assert obj.intrinsicSize(doc, 0, fmt) == size
 
+
+def test_inline_history_and_paint_keep_markers_without_chip(editor, monkeypatch):
+    from unittest.mock import Mock
+
+    from PyQt5.QtCore import QRectF
+    from PyQt5.QtGui import QTextCharFormat
+
+    monkeypatch.setattr(editor, "_collect_assistant_name_colors", lambda: {"花子": "#7C3AED"})
+    raw = "/cmd @花子 读 [[fox.py]]"
+    editor.load_history([dict(text=raw, attachments=["fox.py"])])
+    editor._navigate_history(1)
+    assert editor.toPlainText() == raw
+    assert _doc_text(editor) == "\ufffc \ufffc 读 \ufffc"
+    doc = editor.document()
+    doc.setTextWidth(800)
+    values = []
+    it = doc.firstBlock().begin()
+    while not it.atEnd():
+        frag = it.fragment()
+        fmt = frag.charFormat()
+        if frag.text() == "\ufffc":
+            assert fmt.verticalAlignment() == QTextCharFormat.AlignTop
+            if fmt.objectType() in (_ASSISTANT_MENTION_TYPE, _COMMAND_MENTION_TYPE):
+                painter = Mock()
+                obj = editor._command_mention_object if not values else editor._assistant_mention_object
+                obj.drawObject(painter, QRectF(0, 0, 200, 30), doc, frag.position(), fmt)
+                painter.drawRoundedRect.assert_not_called()
+                painter.setBrush.assert_not_called()
+                values.append((painter.drawText.call_args.args[1], painter.setPen.call_args.args[0]))
+        it += 1
+    assert [text for text, _ in values] == ["/cmd", "@花子"]
+    assert values[0][1] != values[1][1]
+    editor._navigate_history(-1)
+    assert editor.toPlainText() == ""
+    editor._navigate_history(1)
+    assert _first_frag_is_command_pill(editor) and editor.toPlainText() == raw
+
+
+def test_bubble_colors_preserve_copy_search_and_refresh(editor, qtbot, monkeypatch):
+    from PyQt5.QtGui import QTextCursor
+
+    from plugins.qt_frontend.utils.design_tokens import Colors, _contrast_ratio, qcolor_from_token
+    from plugins.qt_frontend.widgets.bottom_input_area import _FILE_MENTION_TYPE, _mention_ink
+    from plugins.qt_frontend.widgets.card_viewers import PlainTextViewer
+    from plugins.qt_frontend.widgets.message_search import highlight_user_text
+
+    names = {"花子": "#7C3AED"}
+    monkeypatch.setattr(SendableTextEdit, "_collect_assistant_name_colors", staticmethod(names.copy))
+    viewer = PlainTextViewer()
+    qtbot.addWidget(viewer)
+    head = "/cmd 🦊 @花子"
+    suffix = " a@花子 /help @未知"
+    shown = head + "fox.py" + suffix
+    viewer.set_text(shown, [(head, None), ("fox.py", "fox.py"), (suffix, None)])
+    edit = viewer.text_edit
+    doc = edit.document()
+    assert edit.toPlainText() == head + "\ufffc" + suffix
+    cursor = QTextCursor(doc)
+    cursor.select(QTextCursor.Document)
+    assert viewer._expand_selected_mentions(cursor.selectedText(), cursor) == shown
+    assert highlight_user_text(edit, "@花子", 0) == 2
+    for bg, fg in [("#ffffff", "#101010"), ("#161621", "#ffffff")]:
+        monkeypatch.setattr(Colors, "USER_CARD_BG", bg)
+        monkeypatch.setattr(Colors, "USER_CARD_TEXT", fg)
+        monkeypatch.setattr(Colors, "TEXT_ACCENT", Colors.WARNING)
+        viewer.refresh_theme()
+        ranges = doc.firstBlock().layout().formats()
+        assert [(r.start, r.length) for r in ranges] == [(0, 4), (8, 3)]
+        inks = [r.format.foreground().color() for r in ranges]
+        inks.append(_mention_ink(_FILE_MENTION_TYPE, bubble=True))
+        assert len({ink.name() for ink in inks}) == 3
+        assert all(_contrast_ratio(ink, qcolor_from_token(bg)) >= 4.5 for ink in inks)
+        assert viewer.get_plain_text() == shown
+    viewer.set_text("/unknown @未知 a@花子 /cmd")
+    assert not doc.firstBlock().layout().formats()
+    viewer.set_text("")
+    viewer.append_chunk("/cmd ")
+    viewer.append_chunk("@花子")
+    assert [(r.start, r.length) for r in doc.firstBlock().layout().formats()] == [(0, 4), (5, 3)]
+
+
+def test_mention_pill_height_follows_large_font(qapp):
+    """字号放大后胶囊高度跟随字体度量，不能固定 20px 裁掉文字下半部分。"""
     from PyQt5.QtGui import QFontMetrics
 
-    fm = QFontMetrics(editor.document().defaultFont())
-    expected = pill._PAD_LEFT + fm.horizontalAdvance(long_name) + pill._PAD_RIGHT
-    assert size == QSizeF(expected, pill._HEIGHT)
+    from plugins.qt_frontend.widgets.bottom_input_area import (
+        AssistantMentionObject,
+        CommandMentionObject,
+        FileMentionObject,
+    )
+
+    editor = SendableTextEdit()
+    doc = editor.document()
+    font = doc.defaultFont()
+    font.setPixelSize(22)
+    doc.setDefaultFont(font)
+    fm = QFontMetrics(font)
+    needed = max(fm.height(), fm.ascent() + fm.descent())
+    assert needed > 20
+
+    fmt = editor._make_mention_format("a/b/c.py")
+    for pill in (FileMentionObject(), AssistantMentionObject(), CommandMentionObject()):
+        size = pill.intrinsicSize(doc, 0, fmt)
+        assert size.height() >= needed, type(pill).__name__
 
 
 def test_all_mention_objects_draw_without_error(editor):

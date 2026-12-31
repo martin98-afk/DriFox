@@ -2,6 +2,7 @@
 
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,21 +13,23 @@ NAME = "transaction-view"
 MODULE = "ui_plugin_transaction_view"
 ENTRY = """
 from .nested.value import version
+from _test_ui_reload import updates
 def register_ui(registry):
-    registry.updates.append(version)
+    updates.append(version)
 def unload_ui(registry):
-    registry.updates.append("unloaded")
+    updates.append("unloaded")
 """
 
 
 @pytest.fixture
-def loaded(tmp_path, qapp):
+def loaded(tmp_path, qapp, monkeypatch):
     ui = tmp_path / "ui"
     (ui / "nested").mkdir(parents=True)
     write_text_keep_eol(ui / "__init__.py", ENTRY)
     write_text_keep_eol(ui / "nested/value.py", "version = 1")
     registry = UIPluginRegistry()
     registry.updates = []
+    monkeypatch.setitem(sys.modules, "_test_ui_reload", SimpleNamespace(updates=registry.updates))
     try:
         assert registry.load_plugin(NAME, tmp_path)
         assert registry.updates == [1]
@@ -371,14 +374,18 @@ def test_frozen_child_skips_interpreter_and_oversized_source(loaded, monkeypatch
     registry, root = loaded
     path = root / "ui/nested/value.py"
     monkeypatch.setattr(prep, "_pending", {})
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    # 只模拟预编译器的打包环境。改进程级 sys.frozen 会让 Windows 用打包参数启动普通 Python。
+    monkeypatch.setattr(prep, "sys", SimpleNamespace(platform=sys.platform, flags=sys.flags, frozen=True))
     monkeypatch.setattr(interpreters, "create", lambda: pytest.fail("frozen build created an interpreter"))
     with ThreadPoolExecutor(max_workers=1) as worker:
-        for size in (prep._MAX_BYTES, prep._MAX_BYTES + 1):
-            write_text_keep_eol(path, "version = 7\n#".ljust(size, "x"))
-            worker.submit(prep.prepare_changes, [(2, str(path))], ui=True, ui_root=root / "ui").result(timeout=5)
-            assert (path in prep._pending) == (size == prep._MAX_BYTES)
-            assert registry.reload_plugin(NAME, root) and registry.updates[-1] == 7
+        try:
+            for size in (prep._MAX_BYTES, prep._MAX_BYTES + 1):
+                write_text_keep_eol(path, "version = 7\n#".ljust(size, "x"))
+                worker.submit(prep.prepare_changes, [(2, str(path))], ui=True, ui_root=root / "ui").result(timeout=10)
+                assert (path in prep._pending) == (size == prep._MAX_BYTES)
+                assert registry.reload_plugin(NAME, root) and registry.updates[-1] == 7
+        finally:
+            worker.submit(prep.close_compiler).result(timeout=5)
 
 
 @pytest.mark.parametrize("redirect", ["entry", "child", "parent"])

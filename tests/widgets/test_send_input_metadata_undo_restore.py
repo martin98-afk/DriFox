@@ -27,8 +27,8 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.conversation.message_content import normalize_message
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.message_content import normalize_message
 
 # ==================== 数据层：session 消息标记 ====================
 
@@ -132,11 +132,11 @@ def test_build_text_unused_appended_with_newline():
     assert out == "看这两个\nC:\\t\\a.png\nC:\\t\\b.png"
 
 
-def test_build_text_no_attachments_clears_placeholders():
-    """无附件：保持既有行为，清除残留占位符"""
+def test_build_text_no_attachments_preserves_literal_brackets():
+    """无附件时不能仅凭双括号删除用户正文"""
     inst = _make_builder([])
     out = inst._build_user_text_with_attachments("当前 [[gone.png]] 上面的")
-    assert out == "当前 上面的"
+    assert out == "当前 [[gone.png]] 上面的"
 
 
 # ==================== 撤回：保真回填 ====================
@@ -224,17 +224,17 @@ def test_restore_input_skips_missing_files(qapp, monkeypatch):
     inst.input_area.convert_placeholders_to_mentions.assert_called_once_with([r"D:\alive"])
 
 
-def test_restore_input_fallback_without_metadata(qapp):
+def test_restore_input_fallback_without_metadata(qapp, monkeypatch):
     """旧消息无标记 → 降级纯文本回填（旧行为）"""
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-    import plugins.qt_frontend.main_widget as mw
+    from tests.main_window_source import method_module
 
     inst = _make_undo_instance()
     card = MagicMock()
-    with pytest.MonkeyPatch.context() as m:
-        m.setattr(mw, "restore_input_from_card", MagicMock())
-        OpenAIChatToolWindow._restore_input_after_undo(inst, card)
-        mw.restore_input_from_card.assert_called_once_with(inst.input_area, card)
+    restore = MagicMock()
+    monkeypatch.setattr(method_module("_restore_input_after_undo"), "restore_input_from_card", restore)
+    OpenAIChatToolWindow._restore_input_after_undo(inst, card)
+    restore.assert_called_once_with(inst.input_area, card)
     inst._rebuild_attachment_chips.assert_not_called()
 
 

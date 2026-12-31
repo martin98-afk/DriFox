@@ -5,7 +5,7 @@ import threading
 import weakref
 
 from loguru import logger
-from PyQt5.QtCore import QObject, QTimer, pyqtSignal
+from PyQt5.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
 
 # 注册表 / 页面实例引用（由 register_ui / MarketplacePage 注入）
 ui_registry = None
@@ -30,26 +30,8 @@ def sync_sidebar_badge_count(n: int) -> None:
         reg = ui_registry
         if reg is None:
             return
-        info = reg.get_floating_cards().get("plugin-marketplace")
-        if info is None:
-            return
         badge = str(n) if n > 0 else ""
-        metadata = dict(info.metadata or {})
-        if str(metadata.get("sidebar_badge") or "") == badge:
-            return
-        metadata["sidebar_badge"] = badge
-        from .page import MarketplacePage
-
-        reg.register_floating_card(
-            plugin_name="plugin-marketplace",
-            card_id="plugin-marketplace",
-            widget_class=MarketplacePage,
-            container="full",
-            title="插件市场",
-            default_visible=False,
-            metadata=metadata,
-        )
-        reg.refresh_sidebar_launcher()
+        reg["ui.slots"]("update", slot="card:floating", entry_id="plugin-marketplace", metadata={"sidebar_badge": badge})
     except Exception as e:  # noqa: BLE001
         logger.debug(f"[Marketplace] 侧栏计数刷新失败: {e}")
 
@@ -74,22 +56,24 @@ def notify_auto_update_done(updated: int, failed: int, summary: str) -> None:
         logger.debug(f"[Marketplace] 自动更新通知 UI 失败: {e}")
 
 
+def _create_page(parent=None):
+    from .page import MarketplacePage
+
+    return MarketplacePage(parent=parent)
+
+
 def register_ui(registry):
     """注册 plugin-marketplace 的 UI 组件"""
     global ui_registry
     ui_registry = registry
 
-    from . import controller as _controller
-    from .page import MarketplacePage
-
-    _controller.ui_registry = registry
-
     # 注册浮动卡片（自动注册对应命令 /plugin-marketplace）
     # container="full"：完整覆盖对话区（与系统配置卡片一致，走覆盖层）
-    registry.register_floating_card(
-        plugin_name="plugin-marketplace",
-        card_id="plugin-marketplace",
-        widget_class=MarketplacePage,
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="plugin-marketplace",
+        widget_class=_create_page,
         container="full",
         title="插件市场",
         default_visible=False,
@@ -102,9 +86,7 @@ def register_ui(registry):
 # 语义拆分：检查始终执行（侧栏「插件市场」胶囊计数不依赖打开过市场）；
 # 是否自动安装由插件设置卡 auto_update_enabled 开关决定。
 
-_timer = None
 _bridge = None
-_auto_busy = False
 
 
 class _AutoUpdateBridge(QObject):
@@ -112,38 +94,67 @@ class _AutoUpdateBridge(QObject):
 
     finished = pyqtSignal(int, int, str, int, int)  # (updated, failed, summary, pending, checked)
 
+    def __init__(self):
+        super().__init__()
+        self.busy = False
+        self.finished.connect(self._receive)
+        self.first = QTimer(self)
+        self.first.setSingleShot(True)
+        self.first.timeout.connect(self.tick)
+        self.first.start(90 * 1000)
+        self.periodic = QTimer(self)
+        self.periodic.timeout.connect(self.tick)
+        self.periodic.start(30 * 60 * 1000)
+
+    @pyqtSlot()
+    def tick(self):
+        if self is _bridge:
+            _tick_auto_update()
+
+    @pyqtSlot(int, int, str, int, int)
+    def _receive(self, updated, failed, summary, pending, checked):
+        if self is _bridge:
+            self.busy = False
+            _on_auto_update_done(updated, failed, summary, pending, checked)
+
 
 def _ensure_auto_update_timer():
-    """模块级单例定时器：启动后 90s 首检，此后每 30 分钟一次（热重载幂等）"""
-    global _timer, _bridge
-    if _timer is not None:
-        return
-    _bridge = _AutoUpdateBridge()
-    _bridge.finished.connect(_on_auto_update_done)
-    _timer = QTimer()
-    _timer.setInterval(30 * 60 * 1000)
-    _timer.timeout.connect(_tick_auto_update)
-    _timer.start()
-    QTimer.singleShot(90 * 1000, _tick_auto_update)
-    logger.debug("[plugin-marketplace] update-check timer armed (first check in 90s)")
+    """两个检查时点都从注册开始算，重载时一起撤销。"""
+    global _bridge
+    if _bridge is None:
+        _bridge = _AutoUpdateBridge()
+        logger.debug("[plugin-marketplace] update-check timer armed (first check in 90s)")
+
+
+def unload_ui(registry=None):
+    """卸载时不再发起检查，进行中的下载仍自行收尾，迟到的结果不能更新新页面。"""
+    global _bridge, ui_registry, _page_ref
+    old, _bridge = _bridge, None
+    if old is not None:
+        old.first.stop()
+        old.periodic.stop()
+        old.deleteLater()
+    if controller := globals().get("controller"):
+        controller.ui_registry = None
+    ui_registry = _page_ref = None
 
 
 def _tick_auto_update():
     """定时 tick：后台检查待更新数（供侧栏计数），开关开启时顺带自动安装"""
-    global _auto_busy
-    if _auto_busy:
+    bridge = _bridge
+    if bridge is None or bridge.busy:
         return
-    from .marketplace_manager import get_auto_update_enabled
-
-    execute = get_auto_update_enabled()
-    _auto_busy = True
-    logger.debug(f"[plugin-marketplace] update check start (execute={execute})")
+    bridge.busy = True
 
     def _work():
         updated, failed, pending, checked, summary = 0, 0, 0, 0, "无待更新插件"
         try:
-            from .marketplace_manager import run_auto_update_check
+            from .marketplace_manager import get_auto_update_enabled, run_auto_update_check
 
+            execute = get_auto_update_enabled()
+            if bridge is not _bridge:
+                return
+            logger.debug(f"[plugin-marketplace] update check start (execute={execute})")
             result = run_auto_update_check(execute=execute)
             updated = len(result.get("updated", []))
             failed = len(result.get("failed", []))
@@ -161,9 +172,17 @@ def _tick_auto_update():
             summary = f"更新检查失败: {e}"
             logger.warning(f"[plugin-marketplace] update check failed: {e}")
         finally:
-            _bridge.finished.emit(updated, failed, summary, pending, checked)
+            if bridge is _bridge:
+                try:
+                    bridge.finished.emit(updated, failed, summary, pending, checked)
+                except RuntimeError:
+                    pass  # Qt 在工作线程结束前已销毁接收方。
 
-    threading.Thread(target=_work, daemon=True, name="marketplace-update-check").start()
+    try:
+        threading.Thread(target=_work, daemon=True, name="marketplace-update-check").start()
+    except RuntimeError as exc:
+        bridge.busy = False
+        logger.warning(f"[plugin-marketplace] 无法启动更新检查: {exc}")
 
 
 def _on_auto_update_done(updated: int, failed: int, summary: str, pending: int, checked: int):
@@ -171,8 +190,6 @@ def _on_auto_update_done(updated: int, failed: int, summary: str, pending: int, 
 
     checked=0 说明拉取失败（全空数据不可信）：不覆盖侧栏计数，保持上次结果。
     """
-    global _auto_busy
-    _auto_busy = False
     try:
         if checked > 0:
             sync_sidebar_badge_count(pending)

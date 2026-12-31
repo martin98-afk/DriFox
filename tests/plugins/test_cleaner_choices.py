@@ -79,6 +79,50 @@ def test_review_and_delete_only_selected_files(tmp_path, qtbot, monkeypatch):
     card._on_close()
 
 
+def test_short_panel_keeps_action_visible_and_reopens_without_destructive_choices(tmp_path, qtbot, monkeypatch):
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+    for folder in ("logs", "archived", "backups/edits", "projects/chat/tool-results"):
+        directory = tmp_path / folder
+        directory.mkdir(parents=True)
+        (directory / "sample").write_bytes(b"sample")
+
+    card = cards.SystemCleanerCard()
+    qtbot.addWidget(card)
+    card.resize(330, 380)
+    card.show_card()
+    qtbot.waitUntil(lambda: not card._is_scanning)
+    bar = card._scroll.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 0)
+    bar.setValue(bar.maximum())
+    for key in ("archived", "projects"):
+        qtbot.mouseClick(card._cache_rows[key], Qt.LeftButton)
+    assert "18 B" in card._clean_cache_btn.text()
+
+    def visible_at_center(widget):
+        return card.childAt(widget.mapTo(card, widget.rect().center())) is widget
+
+    assert visible_at_center(card._clean_cache_btn) and visible_at_center(card._count_lb)
+    qtbot.mouseClick(card._refresh_btn, Qt.LeftButton)
+    qtbot.waitUntil(lambda: not card._is_scanning)
+    assert card._cache_rows["archived"].is_checked()
+    prompts = []
+
+    def cancel(_parent, _title, text, **_kwargs):
+        prompts.append(text)
+        return False
+
+    monkeypatch.setattr(cards, "_styled_cleaner_confirm", cancel)
+    qtbot.mouseClick(card._clean_cache_btn, Qt.LeftButton)
+    assert "恢复对话" in prompts[0] and card._cache_rows["archived"].is_checked()
+    card._on_close()
+    card.show_card()
+    qtbot.waitUntil(lambda: not card._is_scanning)
+    assert {key for key, row in card._cache_rows.items() if row.is_checked()} == {"logs"}
+    assert "6 B" in card._clean_cache_btn.text()
+    assert visible_at_center(card._clean_cache_btn) and visible_at_center(card._count_lb)
+    card._on_close()
+
+
 def test_cleaner_skips_external_links(tmp_path, qtbot):
     root = tmp_path / "instance"
     outside = tmp_path / "outside"

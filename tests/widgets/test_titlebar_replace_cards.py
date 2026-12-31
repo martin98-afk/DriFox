@@ -623,7 +623,7 @@ class TestTitlebarTabSlot:
 
     def test_list_only_command_and_default_compact_button(self, qtbot):
         from PyQt5.QtWidgets import QLabel
-        from plugins.conversation_engine.core.commands.builtin_commands import FunctionCommandHandlers
+        from plugins.session_backend.core.commands.builtin_commands import FunctionCommandHandlers
         from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         tm = TabManagerWindow.create_instance()
@@ -651,7 +651,7 @@ class TestTitlebarTabSlot:
     def test_shared_card_command_dispatches_list_callback_once(self, qtbot, monkeypatch):
         from PyQt5.QtCore import Qt
         from PyQt5.QtWidgets import QLabel
-        from plugins.conversation_engine.core.commands.builtin_commands import FunctionCommandHandlers
+        from plugins.session_backend.core.commands.builtin_commands import FunctionCommandHandlers
         from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
         tm = TabManagerWindow.create_instance()

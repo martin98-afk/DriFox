@@ -7,8 +7,8 @@ from unittest.mock import Mock
 import pytest
 from PyQt5.QtCore import QObject, Qt, pyqtSignal
 
-from plugins.conversation_engine.core.engines.ui import engine as engine_module
-from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+from plugins.session_backend.core.engines.ui import engine as engine_module
+from plugins.session_backend.core.engines.ui.engine import UIEngine
 
 
 class _Signals(QObject):
@@ -25,7 +25,7 @@ def engine(monkeypatch):
     session = Mock(session_id="first", metadata={})
     manager = Mock()
     manager.get_current_session.return_value = session
-    result = UIEngine(manager, lambda: {"model": "test"}, backend=Mock(tool_executor=None))
+    result = UIEngine(manager, lambda: {"model": "test"}, backend=Mock(tool_resources=None))
     result._backend.hook_manager.trigger_event.return_value = []
     result._backend._build_worktree_context_dict.return_value = {}
     monkeypatch.setattr(result._adapter, "build_messages", lambda session, *a, **kw: [session.session_id])
@@ -78,7 +78,7 @@ def test_presend_interrupt_then_send_in_new_session(engine, monkeypatch, qapp, a
     finally:
         release.set()
         for worker in workers:
-            assert worker.wait(5000)
+            assert worker._done.wait(5)
         qapp.processEvents()
     assert not engine._presend_workers
     old_session.add_user_message.assert_not_called()
@@ -89,7 +89,6 @@ def test_queued_old_worker_callbacks_do_not_reach_new_reply(engine, monkeypatch,
     events = []
     for name in ("content_received", "messages_updated", "stream_finished", "error", "context_activity"):
         engine.set_callback(name, lambda data, key=name: events.append((key, data)))
-    monkeypatch.setattr(engine, "_trigger_post_assistant_message", lambda *a, **kw: None)
     assert engine.send_message("old")
     callbacks = engine.conversation_executor.execute.call_args.kwargs["callbacks"]
     signals = _Signals()
@@ -117,15 +116,18 @@ def test_queued_old_worker_callbacks_do_not_reach_new_reply(engine, monkeypatch,
 
 
 def test_error_hook_keeps_originating_session_and_user_text(engine, monkeypatch):
-    pending = []
-    thread = Mock(side_effect=lambda **kw: pending.append(kw) or Mock())
-    monkeypatch.setattr(engine_module.threading, "Thread", thread)
-    engine.get_current_session().messages = [{"role": "user", "content": "original"}]
-    engine._on_error("network error")
-    engine.session_manager.get_current_session.return_value = Mock(session_id="later")
-    (task,) = pending
-    task["target"](*task["args"], **task["kwargs"])
-    event = engine._backend.hook_manager.trigger_event.call_args
+    from tests.runtime_probe import model_probe,drive
+    messages=[{"role":"user","content":"original"}]
+    model=model_probe(messages,messages,{},session_id="first",tool_resources=SimpleNamespace(_backend=engine._backend))
+    model._owner._hook_context_usage=lambda *_:(0,0)
+    model._owner._should_run_hook=lambda *_:True
+    def failure(*args,**kwargs):
+        engine.session_manager.get_current_session.return_value=Mock(session_id="later")
+        raise RuntimeError("network error")
+    model._make_api_call=failure
+    drive(model)
+    (event,)=[c for c in engine._backend.hook_manager.trigger_event.call_args_list if c.args[0]=="PostAssistantMessage"]
+    assert "network error" in event.kwargs["context"]["error"]
     assert event.kwargs["context"]["session_id"] == "first"
     assert event.kwargs["current_message"] == "original"
 
@@ -153,13 +155,13 @@ def test_late_usage_cannot_overwrite_new_session_ring(engine):
 
 
 def test_cancelled_worker_cannot_replace_new_checkpoint(engine, monkeypatch):
-    from plugins.conversation_engine.core.conversation.executor import ConversationExecutor
+    from plugins.session_backend.core.conversation.execution import SessionExecution
 
     executor = engine.conversation_executor
     session = engine.get_current_session()
     worker = Mock()
-    monkeypatch.setattr(executor, "_worker_factory", lambda **kwargs: worker)
-    assert ConversationExecutor.execute(executor, [], {"model": "test"}, [])
+    monkeypatch.setattr("plugins.runtime_bridge.connection.RuntimeConnection", lambda **kwargs: worker)
+    assert SessionExecution.execute(executor, [], {"model": "test"}, [])
     deliver = worker.context_checkpoint.connect.call_args.args[0]
     deliver({"active": True})
     executor.cancel_worker()
@@ -185,3 +187,17 @@ def test_user_added_precedes_network_request(engine, qapp):
     engine.conversation_executor.execute.side_effect = lambda **kwargs: order.append(("network", "first")) or True
     assert engine.send_message("持久化问题")
     assert order == [("user", "first"), ("network", "first")]
+
+
+def test_first_output_logged_once_per_visible_channel(engine, monkeypatch, qapp):
+    log = Mock()
+    monkeypatch.setattr(engine_module, "logger", log)
+    assert engine.send_message("计时")
+    callbacks = engine.conversation_executor.execute.call_args.kwargs["callbacks"]
+    callbacks["content_received"](" ")
+    callbacks["reasoning_content_received"]("思考")
+    callbacks["content_received"]("首")
+    callbacks["content_received"]("字")
+    marks = [c.args for c in log.info.call_args_list if c.args[0].startswith("[FirstOutput]")]
+    assert [m[2] for m in marks] == ["reasoning_content_received", "content_received"]
+    assert all(m[1] == "first" and 0 <= m[3] <= m[4] for m in marks)

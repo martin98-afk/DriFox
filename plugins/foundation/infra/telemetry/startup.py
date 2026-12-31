@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""主程序启动期的埋点挂载（自 main.py 收拢，函数体逐字迁移、语义零变化）。
+"""主程序启动期的埋点挂载。
 
 挂载约定：调用方用 try/except 全包，启动期挂载失败静默跳过（诊断设施
 绝不能阻断启动）；每个入口自带 env 门控，关闭时返回 None（零行为）。
@@ -11,6 +11,29 @@ import sys
 import time
 
 __all__ = ["start_gc_tracer", "start_thread_dumper"]
+
+
+def _thread_depths() -> tuple[int, dict[str, int]]:
+    """只统计深度。返回前释放所有线程的活动帧，避免休眠期间持有整个请求。"""
+    import threading
+    import traceback
+    from itertools import islice
+
+    frames = sys._current_frames()
+    try:
+        names = {thread.ident: thread.name for thread in threading.enumerate()}
+        limit = getattr(sys, "tracebacklimit", None)
+        if limit is not None:
+            limit = max(0, limit)
+        # 采样线程本身从原来的 _loop 开始计数，保持旧报告的深度。
+        frames[threading.get_ident()] = sys._getframe(1)
+        depths = {
+            names.get(tid, str(tid)): sum(1 for _ in islice(traceback.walk_stack(frame), limit))
+            for tid, frame in frames.items()
+        }
+        return len(frames), depths
+    finally:
+        frames.clear()
 
 
 def start_thread_dumper(interval_s: float = 60.0):
@@ -25,19 +48,13 @@ def start_thread_dumper(interval_s: float = 60.0):
     if not _perf_jsonl.env_flag("DRIFOX_CPU_TRACE"):
         return None
     import threading as _threading
-    import traceback as _traceback
 
     def _loop():
         while True:
             time.sleep(interval_s)
             try:
-                frames = sys._current_frames()
-                names = {t.ident: t.name for t in _threading.enumerate()}
-                _perf_jsonl.append_event(
-                    "thread_dump", len(frames),
-                    {"threads": {names.get(tid, str(tid)): len(_traceback.extract_stack(f))
-                                 for tid, f in frames.items()}},
-                )
+                count, depths = _thread_depths()
+                _perf_jsonl.append_event("thread_dump", count, {"threads": depths})
             except Exception:  # noqa: BLE001 - 观测不得反噬主功能
                 pass
 
@@ -59,20 +76,23 @@ def start_gc_tracer():
         return None
     import gc
 
+    t0: float | None = None
+
     def _on_gc(phase, info):
+        nonlocal t0
         try:
             if phase == "start":
-                _on_gc.t0 = time.perf_counter()
+                t0 = time.perf_counter()
                 return
             # gc.callbacks 只有 start/stop 两个阶段（无 "exec"）；collect 结束在 stop
             if phase != "stop":
                 return
             if int(info.get("generation", 0) or 0) < 2:
                 return
-            t0 = getattr(_on_gc, "t0", None)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2) if t0 else 0.0
             _perf_jsonl.append_event(
-                "gc_gen2", elapsed_ms,
+                "gc_gen2",
+                elapsed_ms,
                 {
                     "collected": int(info.get("collected", 0) or 0),
                     "uncollectable": int(info.get("uncollectable", 0) or 0),

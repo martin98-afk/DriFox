@@ -300,9 +300,7 @@ def _collect(mgr, a, workdir: str, project_name: str) -> Dict[str, Any]:
 
 
 def _stat_common(used: int, limit: int) -> str:
-    over = used - limit if limit and used > limit else 0
-    head = f"<b>{_fmt_chars(used)} / {_fmt_chars(limit)} 字</b>" if limit else f"<b>{_fmt_chars(used)} 字</b>"
-    return head
+    return f"<b>{_fmt_chars(used)} / {_fmt_chars(limit)} 字</b>" if limit else f"<b>{_fmt_chars(used)} 字</b>"
 
 
 def _sw_html(on: bool, aid: str, kind: str, anim: bool = False) -> str:

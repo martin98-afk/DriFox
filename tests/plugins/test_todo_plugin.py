@@ -66,7 +66,7 @@ class _FakeHost:
         self._current_assistant_card = None
         self._cards = []
         self.executor = _FakeExecutor()
-        self.backend = SimpleNamespace(tool_executor=self.executor)
+        self.backend = SimpleNamespace(tool_resources=self.executor)
 
     def _find_latest_assistant_card(self):
         return self._cards[-1] if self._cards else None

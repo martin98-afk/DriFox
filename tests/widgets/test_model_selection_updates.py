@@ -12,7 +12,7 @@ def catalog(monkeypatch, qtbot):
         pytest.skip("需要本地 Servo 宿主")
     prices = {}
     monkeypatch.setattr(
-        "plugins.conversation_engine.core.modelmeta.model_capabilities.resolve_capabilities_for_model",
+        "plugins.model_backend.core.modelmeta.model_capabilities.resolve_capabilities_for_model",
         lambda name, provider: {"cost": prices},
     )
     monkeypatch.setattr(picker, "_provider_icon_uri", lambda name: "")

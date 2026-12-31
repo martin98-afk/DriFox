@@ -22,7 +22,7 @@ from PyQt5.QtWidgets import QApplication, QMainWindow, QShortcut
 from PyQt5.QtTest import QTest
 
 from plugins.qt_frontend import window_registry as window_registry_mod
-from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandType
+from plugins.session_backend.core.commands.command_manager import CommandManager, CommandType
 
 TEST_CMD = "hot_reload_probe_cmd"
 TEST_SEQ = "Ctrl+Alt+7"
@@ -103,7 +103,7 @@ def _live_marked_shortcuts(win) -> list:
 
 def _rebind_like_hot_reload():
     """走真实热重载入口：builtin_commands._rebind_command_shortcuts()"""
-    from plugins.conversation_engine.core.commands.builtin_commands import _rebind_command_shortcuts
+    from plugins.session_backend.core.commands.builtin_commands import _rebind_command_shortcuts
 
     _rebind_command_shortcuts()
 

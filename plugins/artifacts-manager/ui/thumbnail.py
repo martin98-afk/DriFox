@@ -7,6 +7,7 @@ from PyQt5.QtGui import QImage, QImageReader
 from PyQt5.QtWidgets import QLabel
 
 _pool: QThreadPool | None = None
+_video_pool: QThreadPool | None = None
 
 
 def read_thumbnail(path: str, width: int, height: int) -> QImage:
@@ -16,10 +17,15 @@ def read_thumbnail(path: str, width: int, height: int) -> QImage:
     target = QSize(max(1, width), max(1, height))
     if not size.isEmpty():
         if path.lower().endswith(".svg"):
-            # SVG 在目标分辨率栅格化，保留小图标细节。
-            reader.setScaledSize(size.scaled(target, Qt.KeepAspectRatioByExpanding))
+            # 在 SVG 解码器内裁剪。极宽的矢量图也只产生一个方格的位图。
+            scaled = size.scaled(target, Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+            reader.setScaledSize(scaled)
+            if scaled != target:
+                x = (scaled.width() - target.width()) // 2
+                y = (scaled.height() - target.height()) // 2
+                reader.setScaledClipRect(QRect(x, y, target.width(), target.height()))
         else:
-            crop = target.scaled(size, Qt.KeepAspectRatio)
+            crop = target.scaled(size, Qt.AspectRatioMode.KeepAspectRatio)
             if not crop.isEmpty() and crop != size:
                 x = (size.width() - crop.width()) // 2
                 y = (size.height() - crop.height()) // 2
@@ -31,24 +37,30 @@ def read_thumbnail(path: str, width: int, height: int) -> QImage:
 class _ThumbnailRead(QObject):
     ready = pyqtSignal(object, QImage)
 
-    def __init__(self, path, width, height):
+    def __init__(self, path, width, height, poster):
         super().__init__()
         self.args = path, width, height
+        self.poster = poster
         self.cancelled = False
 
     def start(self):
-        global _pool
-        if _pool is None:
-            # PNG 可能需要完整解码，多个消息卡同时出现也只允许两张原图驻留解码器。
-            _pool = QThreadPool()
-            _pool.setMaxThreadCount(2)
-        _pool.start(self._run)
+        global _pool, _video_pool
+        # 视频可能需要启动解码进程，独立限流，避免占满全局线程池或阻塞静态图。
+        pool = _video_pool if self.poster else _pool
+        if pool is None:
+            pool = QThreadPool()
+            pool.setMaxThreadCount(2)
+            if self.poster:
+                _video_pool = pool
+            else:
+                _pool = pool
+        pool.start(self._run)
 
     def _run(self):
         if self.cancelled:
             return
         try:
-            image = read_thumbnail(*self.args)
+            image = QImage.fromData(self.poster(self.args[0])) if self.poster else read_thumbnail(*self.args)
         except Exception:
             # 失效的成果由控件显示不可读取提示，不能让异常逃出 Qt 线程。
             image = QImage()
@@ -74,13 +86,13 @@ class ImagePreview(QLabel):
 
     def _refresh(self):
         if self._owner is not None and (panel := self._owner()) is not None:
-            panel._request_thumb(self, self._path)
+            panel._request_thumb(self)
 
-    def start_read(self, dpr):
+    def start_read(self, dpr, poster=None):
         if self._job is not None:
             return
-        self._job = _ThumbnailRead(self._path, round(self.width() * dpr), round(self.height() * dpr))
-        self._job.ready.connect(self._receive, Qt.QueuedConnection)
+        self._job = _ThumbnailRead(self._path, round(self.width() * dpr), round(self.height() * dpr), poster)
+        self._job.ready.connect(self._receive)
         self._job.start()
 
     @pyqtSlot(object, QImage)
@@ -88,7 +100,7 @@ class ImagePreview(QLabel):
         if self._job is not job:
             return
         self._job = None
-        panel = self._owner()
+        panel = self._owner() if self._owner is not None else None
         if panel is None or not self.isVisible():
             return
         dpr = panel._dpr()
@@ -97,12 +109,12 @@ class ImagePreview(QLabel):
             return
         panel._apply_thumb(self, self._path, self.width(), self.height(), image=image)
 
-    def showEvent(self, event):
-        super().showEvent(event)
+    def showEvent(self, a0):
+        super().showEvent(a0)
         self._refresh()
 
-    def hideEvent(self, event):
+    def hideEvent(self, a0):
         if self._job is not None:
             self._job.cancelled = True
             self._job = None
-        super().hideEvent(event)
+        super().hideEvent(a0)

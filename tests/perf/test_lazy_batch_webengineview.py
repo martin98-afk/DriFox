@@ -8,11 +8,13 @@ import pytest
 
 @pytest.fixture
 def batch(monkeypatch):
-    from plugins.qt_frontend import main_widget
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets.servo_view import ServoView
+    from tests.main_window_source import method_module
 
     scheduled = []
     timer = SimpleNamespace(singleShot=lambda ms, slot: scheduled.append((ms, slot)))
-    monkeypatch.setattr(main_widget, "QTimer", timer)
+    monkeypatch.setattr(method_module("_process_next_lazy_batch"), "QTimer", timer)
     host = SimpleNamespace(
         _extend_jump_scroll_lock=lambda: None,
         _loading_session=False,
@@ -26,9 +28,9 @@ def batch(monkeypatch):
         _recount_rendered_after_lazy=Mock(),
         _log_render_quota=Mock(),
     )
-    host._process_next_lazy_batch = main_widget.OpenAIChatToolWindow._process_next_lazy_batch.__get__(host)
+    host._process_next_lazy_batch = OpenAIChatToolWindow._process_next_lazy_batch.__get__(host)
     host._sync_global_rendered_pages = lambda count: setattr(host, "_rendered_card_count", count)
-    card = SimpleNamespace(_lazy_rendered=False, _render_deferred=True, viewer=Mock(spec=main_widget.ServoView))
+    card = SimpleNamespace(_lazy_rendered=False, _render_deferred=True, viewer=Mock(spec=ServoView))
     card.ensure_rendered = Mock()
     host._pending_lazy_cards = [card]
     return host, card, scheduled

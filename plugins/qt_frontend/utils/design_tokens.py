@@ -11,7 +11,7 @@ import sys
 from functools import lru_cache
 from typing import Optional
 
-from PyQt5.QtCore import QEasingCurve, QPropertyAnimation, QSize, pyqtSlot
+from PyQt5.QtCore import QEasingCurve, QEvent, QPropertyAnimation, QSize, pyqtSlot
 from PyQt5.QtGui import QColor
 
 
@@ -757,7 +757,8 @@ class Animations:
         消费方约定：返回 False 时跳过动画、直接把属性置为终值
         （保留状态反馈，去掉运动过程）。系统检测结果进程内缓存一次。
         """
-        if cls._motion_override():
+        # 系统已允许动效时，「始终播放」不会改变结果，逐帧绘制无需再访问配置服务。
+        if cls._reduce_motion is False or cls._motion_override():
             return True
         if cls._reduce_motion is None:
             cls._reduce_motion = cls._detect_reduce_motion()
@@ -1161,105 +1162,6 @@ class SwitchStyles:
         switch.setFixedWidth(Sizes.SWITCH_WIDTH)
 
 
-class ComboBoxStyles:
-    """下拉框统一样式模板"""
-
-    @staticmethod
-    def dark_combo() -> str:
-        """深色主题下拉框样式"""
-        return f"""
-            QComboBox {{
-                color: {Colors.TEXT_PRIMARY};
-                background-color: {Colors.CONTENT_BG};
-                border: 1px solid {Colors.BORDER};
-                border-radius: {BorderRadius.SM};
-                padding: 5px 12px 5px 10px;
-                min-height: 28px;
-                {font_size_css(12)}
-            }}
-            QComboBox:hover {{
-                border: 1px solid {Colors.TEXT_ACCENT};
-                background-color: {Colors.HOVER_BG};
-            }}
-            QComboBox:focus {{
-                border: 1px solid {Colors.TEXT_ACCENT};
-            }}
-            QComboBox::drop-down {{
-                border: none;
-                width: 20px;
-                subcontrol-origin: padding;
-                subcontrol-position: right center;
-            }}
-            QComboBox::down-arrow {{
-                image: none;
-                border-left: 5px solid transparent;
-                border-right: 5px solid transparent;
-                border-top: 5px solid #888888;
-                width: 0px;
-                height: 0px;
-                margin-right: 4px;
-            }}
-            QComboBox::down-arrow:hover {{
-                border-top-color: {Colors.TEXT_ACCENT};
-            }}
-        """
-
-    @staticmethod
-    def dark_combo_dropdown() -> str:
-        """深色主题下拉框弹出列表样式"""
-        # 选中项：TEXT_ACCENT 实心底，前景按底亮度自适应（真黑主题 accent 是纯白）
-        selected_fg = readable_text_on(Colors.TEXT_ACCENT)
-        return f"""
-            QAbstractItemView {{
-                color: {Colors.TEXT_PRIMARY};
-                background-color: {Colors.CONTENT_BG};
-                border: 1px solid {Colors.BORDER};
-                border-radius: {BorderRadius.SM};
-                padding: 4px;
-                outline: none;
-                show-decoration-selected: 1;
-            }}
-            QAbstractItemView::item {{
-                padding: 6px 14px 6px 12px;
-                min-height: 36px;
-                border-radius: {BorderRadius.XS};
-            }}
-            QAbstractItemView::item:hover {{
-                background-color: {Colors.HOVER_BG};
-            }}
-            QAbstractItemView::item:selected {{
-                background-color: {Colors.TEXT_ACCENT};
-                color: {selected_fg};
-            }}
-            QScrollBar:vertical {{
-                background: {Colors.CONTENT_BG};
-                border: none;
-                width: 14px;
-                margin: 4px 2px 4px 2px;
-            }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
-                height: 0px;
-            }}
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
-                background: none;
-            }}
-        """
-
-    @staticmethod
-    def apply(combo_box, include_dropdown: bool = True) -> None:
-        """一站式下拉框样式应用（统一入口）
-
-        自动挂载主题感知样式 + 下拉列表样式，避免各组件重复实现。
-        Args:
-            combo_box: 目标 QComboBox 控件
-            include_dropdown: 是否同时设置弹出列表样式（默认 True）
-        """
-        Colors.refresh()
-        combo_box.setStyleSheet(ComboBoxStyles.dark_combo())
-        if include_dropdown and hasattr(combo_box, "view") and combo_box.view() is not None:
-            combo_box.view().setStyleSheet(ComboBoxStyles.dark_combo_dropdown())
-
-
 # ============ 便捷函数 ============
 
 
@@ -1436,13 +1338,29 @@ def get_unified_scrollbar_style(width: int = 6) -> str:
 
 
 
+def _entry_fits(widget) -> bool:
+    # Qt 为整个控件生成透明位图，即便聊天视口中只露出一小段。单张 RGBA 图最多 16 MiB。
+    return widget.width() * widget.height() * widget.devicePixelRatioF() ** 2 <= 4 * 1024 * 1024
+
+
 class _EntryFade(QPropertyAnimation):
     """让 Qt 管理完成回调的生命周期，避免闭包跨卡片回收持有 widget。"""
+
+    def eventFilter(self, widget, event) -> bool:
+        # 新回复先按占位高度入场，Servo 可能在淡入中途才上报几万像素的实际高度。
+        if event.type() == QEvent.Type.Resize and not _entry_fits(widget):
+            self.stop()
+            self.drop_effect()
+        return False
 
     @pyqtSlot()
     def drop_effect(self) -> None:
         widget = self.parent()
-        if widget is None or getattr(widget, "_fade_anim", None) is not self:
+        if widget is None:
+            return
+        widget.removeEventFilter(self)
+        if getattr(widget, "_fade_anim", None) is not self:
+            self.deleteLater()
             return
         # 动画结束立即摘除 effect：带 effect 的 widget 走 Qt 离屏合成路径，
         # macOS 上后台标签页期间积累的绘制欠账在重新可见时不被补画
@@ -1458,8 +1376,8 @@ class _EntryFade(QPropertyAnimation):
 
 def fade_in_widget(widget, duration: int = Animations.NORMAL_MS):
     """为 widget 添加淡入动画（透明度 0→1），简洁克制"""
-    if not Animations.motion_enabled():
-        return  # reduced-motion：跳过淡入（控件默认 opacity 即 1）
+    if not Animations.motion_enabled() or not _entry_fits(widget):
+        return
     from PyQt5.QtWidgets import QGraphicsOpacityEffect
 
     effect = QGraphicsOpacityEffect(widget)
@@ -1472,6 +1390,9 @@ def fade_in_widget(widget, duration: int = Animations.NORMAL_MS):
 
     widget._fade_effect = effect
     widget._fade_anim = anim
+    widget.installEventFilter(anim)
+    # 插件中途替换效果会停止动画，此时 Qt 不再派发 finished，随原效果一起撤销尺寸监听。
+    effect.destroyed.connect(anim.deleteLater)
     anim.finished.connect(anim.drop_effect)
     anim.start()
 

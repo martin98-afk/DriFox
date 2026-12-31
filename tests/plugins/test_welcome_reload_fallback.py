@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.main_window_source import method_node
+
 pytest.importorskip("PyQt5.QtWidgets")
 
 
@@ -75,14 +77,10 @@ class TestSourceGuards:
 
     def test_notify_history_data_changed_uses_getattr_for_history_card(self):
         """_notify_history_data_changed 必须用 getattr 防御 _history_card 缺失"""
-        src = _read_source("plugins/qt_frontend/main_widget.py")
-        tree = ast.parse(src)
-        method = _find_method(tree, "OpenAIChatToolWindow", "_notify_history_data_changed")
-        assert method is not None
+        method = method_node("_notify_history_data_changed")
         method_src = ast.unparse(method)
         assert "self._refresh_history_page_if_active()" in method_src
-        refresh = _find_method(tree, "OpenAIChatToolWindow", "_refresh_history_page_if_active")
-        assert refresh is not None
+        refresh = method_node("_refresh_history_page_if_active")
         method_src = ast.unparse(refresh)
         assert "self._history_card" not in method_src
         # 历史页刷新已委托给该方法，缺少页面时必须允许继续刷新欢迎卡。
@@ -92,20 +90,14 @@ class TestSourceGuards:
 
     def test_notify_history_data_changed_no_direct_self_history_card(self):
         """refresh_history_card_if_visible 不能直接传 self._history_card"""
-        src = _read_source("plugins/qt_frontend/main_widget.py")
-        tree = ast.parse(src)
-        method = _find_method(tree, "OpenAIChatToolWindow", "_notify_history_data_changed")
-        assert method is not None
+        method = method_node("_notify_history_data_changed")
         method_src = ast.unparse(method)
         problematic = re.search(r"refresh_history_card_if_visible\(\s*self\._history_card", method_src)
         assert not problematic, "refresh_history_card_if_visible 必须传 getattr 后的局部变量 history_card"
 
     def test_setup_ui_system_cards_build_has_fallback(self):
         """setup_ui 中系统卡片挂载 必须包 try/except + SystemCardsModule 兜底"""
-        src = _read_source("plugins/qt_frontend/main_widget.py")
-        tree = ast.parse(src)
-        method = _find_method(tree, "OpenAIChatToolWindow", "setup_ui")
-        assert method is not None
+        method = method_node("setup_ui")
         # 同一 try 中挂载已注册模块，失败后才允许挂载本地兜底实现。
         guards = [
             node
@@ -121,10 +113,7 @@ class TestSourceGuards:
 
     def test_show_initial_welcome_has_exception_guard(self):
         """_show_initial_welcome 必须包 try/except + DEBUG 日志（防 QWebEngineView 异常）"""
-        src = _read_source("plugins/qt_frontend/main_widget.py")
-        tree = ast.parse(src)
-        method = _find_method(tree, "OpenAIChatToolWindow", "_show_initial_welcome")
-        assert method is not None, "_show_initial_welcome 方法缺失"
+        method = method_node("_show_initial_welcome")
         method_src = ast.unparse(method)
         # 异常兜底
         assert "except Exception" in method_src, (
@@ -135,10 +124,7 @@ class TestSourceGuards:
 
     def test_schedule_initial_welcome_has_debug_log(self):
         """_schedule_initial_welcome 必须有 DEBUG 日志输出 slot/delay"""
-        src = _read_source("plugins/qt_frontend/main_widget.py")
-        tree = ast.parse(src)
-        method = _find_method(tree, "OpenAIChatToolWindow", "_schedule_initial_welcome")
-        assert method is not None
+        method = method_node("_schedule_initial_welcome")
         method_src = ast.unparse(method)
         assert "logger.debug" in method_src, (
             "_schedule_initial_welcome 必须有 DEBUG 日志输出 slot= delay= ms，便于排查调度断链"
@@ -146,10 +132,7 @@ class TestSourceGuards:
 
     def test_on_welcome_render_slot_has_debug_log(self):
         """_on_welcome_render_slot 必须有 DEBUG 日志（确认槽位回调真触发）"""
-        src = _read_source("plugins/qt_frontend/main_widget.py")
-        tree = ast.parse(src)
-        method = _find_method(tree, "OpenAIChatToolWindow", "_on_welcome_render_slot")
-        assert method is not None
+        method = method_node("_on_welcome_render_slot")
         method_src = ast.unparse(method)
         assert "logger.debug" in method_src, (
             "_on_welcome_render_slot 必须有 DEBUG 日志，确认 QTimer 回调真触发（防 pending 卡死）"

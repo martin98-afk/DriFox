@@ -24,8 +24,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.modelmeta import model_refresh_service as mrs
-from plugins.conversation_engine.core.modelmeta.model_refresh_service import (
+from plugins.model_backend.core.modelmeta import model_refresh_service as mrs
+from plugins.model_backend.core.modelmeta.model_refresh_service import (
     HEALTH_INTERVAL_S,
     KEY_AUTO_REFRESH,
     KEY_HEALTH_CHECK,
@@ -256,7 +256,7 @@ class TestProbeHealth:
 
     def test_hook_provider_degrades_to_list_probe(self, service, monkeypatch):
         """OAuth 插件类（models_hook）→ hook 探测（降级列表探测）"""
-        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
         reg = ProviderRegistry()
         reg.register(
@@ -278,7 +278,7 @@ class TestProbeHealth:
         """
         import requests as _requests
 
-        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
         posts = []
         monkeypatch.setattr(_requests, "post", lambda url, **k: posts.append(url))
@@ -305,7 +305,7 @@ class TestProbeHealth:
 
     def test_health_probe_hook_invalid_value_is_unreachable(self, service, monkeypatch):
         """钩子返回非法状态值 → unreachable（不透传垃圾进状态键）"""
-        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
         hp_calls = []
         reg = ProviderRegistry()
@@ -327,7 +327,7 @@ class TestProbeHealth:
 
     def test_health_probe_hook_exception_is_unreachable(self, service, monkeypatch):
         """钩子抛异常（约定内不应抛，仍兜底）→ unreachable"""
-        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
         hp_calls = []
 
@@ -351,7 +351,7 @@ class TestProbeHealth:
 
     def test_health_probe_hook_auth_failed_passthrough(self, service, monkeypatch):
         """钩子返回 auth_failed → 原样透传（OAuth 凭据废是最高价值信号）"""
-        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
         reg = ProviderRegistry()
         reg.register(
@@ -368,7 +368,7 @@ class TestProbeModelPick:
     """探活候选：模型列表中输入价升序前 3 个，命中一个即停；无价格数据回退当前模型"""
 
     def _stub_models_dev(self, monkeypatch, per_provider):
-        from plugins.conversation_engine.core.modelmeta import models_dev_sync as mds
+        from plugins.model_backend.core.modelmeta import models_dev_sync as mds
 
         result = SimpleNamespace(
             provider_models={},
@@ -379,7 +379,7 @@ class TestProbeModelPick:
         return mds
 
     def _stub_registry(self, monkeypatch, dev_id="devprov"):
-        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
         reg = ProviderRegistry()
         reg.register(ProviderDef(name="价P", models_dev_id=dev_id), source="plugin:test")
@@ -562,7 +562,7 @@ class TestProbeModelPick:
 
     def test_hook_falls_back_to_next_model(self, service, monkeypatch):
         """health_probe 钩子返回 unreachable → 换下一个候选；ok 即停"""
-        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
         self._stub_four_models(monkeypatch)
         seen = []
@@ -592,7 +592,7 @@ class TestProbeModelPick:
 
     def test_hook_receives_probe_model_key(self, service, monkeypatch):
         """health_probe 钩子收到的 config 带「探活模型」键（插件可选消费）"""
-        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
         mds = self._stub_models_dev(monkeypatch, {"expensive": {"cost": {"input": 15.0}}, "cheap": {"cost": {"input": 0.3}}})
         seen = {}
@@ -750,6 +750,26 @@ class TestSyncRegistration:
 
 
 class TestSettleSemantics:
+    def test_auto_refresh_keeps_current_and_drops_other_legacy_models(self, service):
+        info = {"provider_name": "P", KEY_AUTO_REFRESH: True, "模型名称": "gpt-4", KEY_MODELS: ["gpt-4"]}
+        service.sync_from_config({"c1": info})
+        service._on_refresh_result("c1", STATUS_OK, STATUS_OK, ["gpt-4", "gpt-5", "gpt-6", "gpt-6.1"])
+        assert service._store["providers"]["c1"][KEY_MODELS] == ["gpt-4", "gpt-6", "gpt-6.1"]
+
+    def test_auto_refresh_keeps_private_deployments_missing_from_api(self, service):
+        info = {
+            "provider_name": "P",
+            KEY_AUTO_REFRESH: True,
+            "模型名称": "gpt-6",
+            KEY_MODELS: ["gpt-4", "gpt-6", "team/gpt-4", "gpt-3-private", "internal-chat"],
+            "模型关闭列表": ["gpt-3-private"],
+        }
+        service.sync_from_config({"c1": info})
+        service._on_refresh_result("c1", STATUS_OK, STATUS_OK, ["gpt-6", "gpt-6.1", "team/gpt-4"])
+        entry = service._store["providers"]["c1"]
+        assert entry[KEY_MODELS] == ["gpt-6", "gpt-6.1", "team/gpt-4", "gpt-3-private", "internal-chat"]
+        assert entry["模型关闭列表"] == ["gpt-3-private"]
+
     def test_auto_refresh_merges_models(self, service):
         """自动刷新 + 默认模型仍在 → 静默合并模型列表 + 写状态与时间戳"""
         info = {
@@ -832,7 +852,7 @@ class TestFetchStatus:
 
     def test_rest_401_maps_to_auth_failed(self, service, monkeypatch):
         """REST 返回 401 → auth_failed（三元组解析）"""
-        from plugins.conversation_engine.core.modelmeta import provider_models as pec
+        from plugins.model_backend.core.modelmeta import provider_models as pec
 
         monkeypatch.setattr(
             pec, "fetch_provider_models", lambda *a, **k: ([], [], STATUS_AUTH_FAILED)
@@ -843,7 +863,7 @@ class TestFetchStatus:
         assert got["status_models"] == STATUS_AUTH_FAILED
 
     def test_rest_timeout_maps_to_unreachable(self, service, monkeypatch):
-        from plugins.conversation_engine.core.modelmeta import provider_models as pec
+        from plugins.model_backend.core.modelmeta import provider_models as pec
 
         monkeypatch.setattr(pec, "fetch_provider_models", lambda *a, **k: ([], [], STATUS_UNREACHABLE))
         info = {"provider_name": "P", "API_URL": "https://x/v1", "API_KEY": "k"}
@@ -852,7 +872,7 @@ class TestFetchStatus:
         assert got["status_models"] == STATUS_UNREACHABLE
 
     def test_rest_ok_returns_models(self, service, monkeypatch):
-        from plugins.conversation_engine.core.modelmeta import provider_models as pec
+        from plugins.model_backend.core.modelmeta import provider_models as pec
 
         monkeypatch.setattr(pec, "fetch_provider_models", lambda *a, **k: (["m1", "m2"], [], STATUS_OK))
         info = {"provider_name": "P", "API_URL": "https://x/v1", "API_KEY": "k"}
@@ -862,7 +882,7 @@ class TestFetchStatus:
 
     def test_hook_path_preferred(self, service, monkeypatch):
         """有 models_hook 时走 hook，不走 REST"""
-        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
         reg = ProviderRegistry()
         reg.register(
@@ -873,7 +893,7 @@ class TestFetchStatus:
         monkeypatch.setattr(ProviderRegistry, "get_instance", classmethod(lambda cls: reg))
 
         called = {"rest": False}
-        from plugins.conversation_engine.core.modelmeta import provider_models as pec
+        from plugins.model_backend.core.modelmeta import provider_models as pec
 
         def _boom(*a, **k):
             called["rest"] = True
@@ -888,7 +908,7 @@ class TestFetchStatus:
         assert called["rest"] is False, "有 hook 时不该走 REST"
 
     def test_hook_exception_maps_to_unreachable(self, service, monkeypatch):
-        from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+        from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
         def _raise(cfg):
             raise RuntimeError("boom")
@@ -939,7 +959,7 @@ class TestInFlightDedup:
 
     def test_in_flight_cleared_after_fetch(self, service, monkeypatch):
         """抓取结束（含失败）必须清 in_flight，否则该条目永久不再刷新"""
-        from plugins.conversation_engine.core.modelmeta import provider_models as pec
+        from plugins.model_backend.core.modelmeta import provider_models as pec
 
         monkeypatch.setattr(pec, "fetch_provider_models", lambda *a, **k: ([], [], STATUS_UNREACHABLE))
         service._in_flight.add("c1")

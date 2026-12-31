@@ -1,4 +1,5 @@
 ---
+display_name: 审查代码改动
 description: 审查更改代码的智能体版本
 mode: subagent
 steps: 50

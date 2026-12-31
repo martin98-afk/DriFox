@@ -3,7 +3,7 @@
 
 from datetime import datetime
 
-from plugins.session_storage.utils.session_auto_archive import (
+from plugins.storage_backend.utils.session_auto_archive import (
     parse_activity_time,
     resolve_auto_archive_days,
     select_auto_archive_sessions,

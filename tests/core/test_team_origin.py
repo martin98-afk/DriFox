@@ -1,4 +1,4 @@
-from plugins.tool_runtime.team.team_manager import TeamManager
+from plugins.tool_backend.team.team_manager import TeamManager
 
 
 def test_leader_result_stays_with_source_session(tmp_path, monkeypatch):

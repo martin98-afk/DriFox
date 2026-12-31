@@ -205,13 +205,37 @@ def test_long_draft_tail_edits_no_full_copy(qtbot, monkeypatch):
     edit.undo()
     assert snapshots[-1] == original().replace("\u2029", "\n")
     edit.redo()
+    assert snapshots[-1] == prefix
+    for count in range(1, 21):
+        qtbot.keyClick(edit, Qt.Key_Backspace)
+        assert snapshots[-1] == edit.toPlainText() == prefix[:-count]
+    edit.undo()
+    assert snapshots[-1] == original().replace("\u2029", "\n")
+    edit.redo()
+    prefix = prefix[:-20]
+    assert snapshots[-1] == prefix
+    assert not calls
+
+    # 非 BMP 草稿文首改动和触及胶囊边界的尾删必须重新读取，避免将展开后的长度当作文档偏移。
     edit.moveCursor(QTextCursor.Start)
     edit.insertPlainText("先写")
-    assert snapshots[-1] == "先写" + prefix
+    assert calls and snapshots[-1] == "先写" + prefix
+    calls.clear()
+    qtbot.keyClick(edit, Qt.Key_Backspace)
+    assert calls and snapshots[-1] == "先" + prefix
     edit.moveCursor(QTextCursor.End)
     edit.insert_file_mention("记录.log")
     edit.insertPlainText("完成")
     assert snapshots[-1] == edit.toPlainText() and "[[记录.log]]" in snapshots[-1]
+    before = snapshots[-1]
+    calls.clear()
+    # 胶囊后「 完成」的两个字可增量裁剪，删除分隔空格时才会触及胶囊边界。
+    assert before.endswith("[[记录.log]] 完成")
+    for count in (1, 2):
+        qtbot.keyClick(edit, Qt.Key_Backspace)
+        assert not calls and snapshots[-1] == before[:-count]
+    qtbot.keyClick(edit, Qt.Key_Backspace)
+    assert calls and snapshots[-1] == before[:-3]
 
 
 def test_tree_fast_scroll_pin_reorder_and_fold(qtbot, qapp):

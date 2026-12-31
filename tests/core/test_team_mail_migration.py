@@ -12,7 +12,7 @@
   （旧数据不再污染团队首问预览）
 """
 
-from plugins.conversation_engine.core.conversation.message_content import normalize_message
+from plugins.session_backend.core.conversation.message_content import normalize_message
 
 
 def _team_mail_msg(content="📨 **来自 [build@win_01] 的任务邮件：**\n\n任务内容", role="user"):
@@ -82,7 +82,7 @@ class TestGetTeamFirstQuestionSkipsMigratedMail:
 
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: F401  （确保导入路径无副作用）
 
-        from plugins.session_storage.utils.history_manager import HistoryManager
+        from plugins.storage_backend.utils.history_manager import HistoryManager
 
         # 构造 HistoryManager 实例（跳过 __init__，仅测 get_team_first_question 过滤逻辑）
         hm = HistoryManager.__new__(HistoryManager)

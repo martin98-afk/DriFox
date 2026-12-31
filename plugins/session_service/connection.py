@@ -1,0 +1,509 @@
+"""前端使用的会话视图。保留显示对象身份。只有显式命令能写入后端。"""
+
+from copy import deepcopy
+from types import SimpleNamespace
+from uuid import uuid4
+from weakref import WeakKeyDictionary, WeakValueDictionary
+
+from drifox_zero.application import link, notification, submit
+
+actions = link("service.session_service:action_queue")
+agent_policy = link("service.session_service:agent_policy")
+chat_session = link("service.session_service:chat_session")
+open_client = link("service.session_service:open_client")
+observe_members = link("service.session_service:observe_members")
+event_bus = link("service.foundation:event_bus")
+_workspace = link("service.tool_service:workspace")
+_activity = link("service.session_service:activity")
+
+_client = None
+_listeners = {}
+
+
+def connect():
+    global _client
+    if _client is None:
+        _client = SessionViews()
+    return _client
+
+
+def _row(row):
+    return SimpleNamespace(**row) if isinstance(row, dict) else row
+
+
+def activity(name):
+    def invoke(*args, **kwargs):
+        if name == "add_activity_listener":
+            callback = args[0]
+            if callback not in _listeners:
+                _listeners[callback] = _activity(name)(notification(lambda sid, row: callback(sid, _row(row))))
+            return
+        if name == "remove_activity_listener":
+            if close := _listeners.pop(args[0], None):
+                close()
+            return
+        if name == "list_active" and _client is not None and _client.clients:
+            return sorted(_client.active.values(), key=lambda row: (row.updated_at, row.seq), reverse=True)
+        result = _activity(name)(*args, **kwargs)
+        if name == "list_active":
+            return [_row(row) for row in result]
+        return _row(result) if name == "activity" else result
+
+    return invoke
+
+
+def _view_value(session, key, value):
+    result = deepcopy(value)
+    if key == "metadata":
+        # 输入框已选但尚未随本轮提交的命令/技能只属于窗口。
+        for field in ("_pending_command", "_pending_skill"):
+            if field in session.metadata:
+                result[field] = session.metadata[field]
+    return result
+
+
+class SessionViews:
+    def __init__(self):
+        self.views = {}
+        self.clients = {}
+        self.current = {}
+        self.versions = {}
+        self.stats = {}
+        self.watches = []
+        self.active = {}
+
+    def _activity_changed(self, sid, row):
+        if row is None:
+            self.active.pop(sid, None)
+        else:
+            self.active[sid] = _row(row)
+
+    def _watch(self):
+        self.watches.append(_activity("add_activity_listener")(notification(self._activity_changed)))
+        self.active = {row.session_id: row for row in map(_row, _activity("list_active")())}
+        stop = observe_members(
+            notification(lambda payload: event_bus().publish("team.membership_changed", **payload)),
+            notification(lambda payload: event_bus().publish("session:turn_ended", **payload)),
+        )
+        self.watches.append(stop)
+
+    def _action(self, scope, action, payload, immediate=False):
+        if not immediate or not actions.submit_immediate(scope, action, payload):
+            actions.get_action_queue().enqueue(scope, action, payload)
+
+    def workspace(self, scope, name, *args, **kwargs):
+        return _workspace(scope, name, *args, **kwargs)
+
+    def subscribe(self, token, name, callback):
+        active = True
+
+        def wrap(handler):
+            @notification
+            def deliver(values, options, sessions, selection=None):
+                if not active or token not in self.clients:
+                    return
+                if selection is not None:
+                    sid, version = selection
+                    if sid != self.current.get(token) or version < self.clients[token].get("selected_since", 0):
+                        return
+                for index in sessions:
+                    if index == "events":
+                        for event in values[1]:
+                            if not active or token not in self.clients:
+                                break
+                            handler(values[0], event)
+                        return
+                    if index == "messages":
+                        view = self.views[token].get(values[0])
+                        if view is None or self.current.get(token) != values[0]:
+                            return
+                        values[0] = deepcopy(view[1]["messages"])
+                    elif isinstance(values[index], str):
+                        view = self.views[token].get(values[index])
+                        if view is None:
+                            return
+                        values[index] = view[0]
+                    else:
+                        values[index] = self._mirror(token, values[index])
+                handler(*values, **options)
+
+            return deliver
+
+        if name in ("turn", "notices"):
+            callback = {k: wrap(v) for k, v in callback.items()}
+        elif name != "prepare_attachments":
+            callback = wrap(callback)
+        client = self.clients[token]
+        options = {"scoped": True} if client.get("scoped_events") and name in ("turn", "notices") else {}
+        release = client["subscribe"](name, callback, **options)
+
+        def stop():
+            nonlocal active
+            if active:
+                active = False
+                release()
+
+        return stop
+
+    def _retire_views(self, token, session_ids):
+        # 只有前台会话接收消息增量。切走后由界面持有需要复用的对象，连接不再钉住两份长历史。
+        views, client = self.views[token], self.clients[token]
+        if "inactive" not in client:
+            client["inactive"] = WeakValueDictionary(), WeakKeyDictionary()
+        sessions, baselines = client["inactive"]
+        for sid in session_ids:
+            session, base = views[sid]
+            base["messages"] = []
+            if (
+                session.is_temp
+                or getattr(session, "pin_on_first_save", False)
+                or getattr(session, "sidebar_section_draft", "")
+                or "_pending_command" in session.metadata
+                or "_pending_skill" in session.metadata
+            ):
+                continue
+            sessions[sid] = session
+            baselines[session] = base
+            del views[sid]
+
+    def _known_session(self, token, sid):
+        if view := self.views[token].get(sid):
+            return view[0]
+        if inactive := self.clients[token].get("inactive"):
+            return inactive[0].get(sid)
+        return None
+
+    def _mirror(self, token, record, *, history=False):
+        if not record:
+            return None
+        sid = record["session_id"]
+        views = self.views[token]
+        inactive = self.clients[token].get("inactive")
+        if sid not in views and inactive:
+            sessions, baselines = inactive
+            session = sessions.pop(sid, None)
+            if session is not None:
+                views[sid] = session, baselines.pop(session)
+        if sid not in views:
+            session = chat_session.ChatSession.from_dict(deepcopy(record))
+            base = session.to_dict(consolidated=False)
+            # 非当前会话只收到完整记录，等切回前台再建立独立的消息基线。
+            if history:
+                base["messages"] = []
+            views[sid] = session, deepcopy(base)
+            return session
+        session, base = views[sid]
+        # 在界面编辑期间到达的旧快照不能覆盖本地编辑。只合并未改动的字段。
+        current = session.to_dict(consolidated=False)
+        for key in current.keys() & record.keys():
+            if key in ("session_id", "message_count"):
+                continue
+            if current[key] != record[key] and (key in ("messages", "metadata") or current[key] == base[key]):
+                setattr(session, key, _view_value(session, key, record[key]))
+            if key == "messages":
+                session.message_count = base["message_count"] = len(record[key])
+                if history:
+                    continue
+            if base[key] != record[key]:
+                base[key] = deepcopy(record[key])
+        return session
+
+    def _valid(self, token, packets):
+        """先检查完整重放链，不能应用一半后才发现跨会话或错误偏移。"""
+        last = self.versions.get(token, 0)
+        sid = self.current.get(token)
+        base = self.views[token][sid][1] if sid else {}
+        size = len(base.get("messages", ()))
+        if not isinstance(packets, (list, tuple)) or not packets:
+            return False
+        for packet in packets:
+            if not isinstance(packet, dict) or type(packet.get("version")) is not int:
+                return False
+            version = packet["version"]
+            if version <= last:
+                continue
+            if "sid" not in packet:
+                return False
+            if "record" in packet:
+                base = packet["record"]
+                sid = packet["sid"]
+                if not isinstance(base, dict) or (base.get("session_id") != sid) or (not sid and base):
+                    return False
+                if sid and (not isinstance(sid, str) or not isinstance(base.get("messages"), list)):
+                    return False
+                size = len(base.get("messages", ()))
+            else:
+                changes = packet.get("changes")
+                if version != last + 1 or packet["sid"] != sid or not sid or not isinstance(changes, dict):
+                    return False
+                if changes.keys() - base.keys() or changes.keys() & {"session_id", "messages", "message_count"}:
+                    return False
+                if "tail" in packet:
+                    part = packet["tail"]
+                    if not isinstance(part, (tuple, list)) or len(part) != 2:
+                        return False
+                    offset, tail = part
+                    if type(offset) is not int or not 0 <= offset <= size or not isinstance(tail, list):
+                        return False
+                    if not all(isinstance(item, dict) for item in tail):
+                        return False
+                    size = offset + len(tail)
+            last = version
+        return True
+
+    def _refresh(self, token, delta):
+        if delta is None or token not in self.clients:
+            return
+        packets = delta.get("replay", [delta]) if isinstance(delta, dict) else []
+        if not self._valid(token, packets):
+            snapshot = self.clients[token]["snapshot"]()
+            if token not in self.clients:
+                return
+            if not self._valid(token, [snapshot]) or "record" not in snapshot:
+                raise ValueError("无效的会话恢复快照")
+            packets = [snapshot]
+        for packet in packets:
+            if packet["version"] > self.versions.get(token, 0):
+                self._apply_packet(token, packet)
+
+    def _apply_packet(self, token, delta):
+        version = delta["version"]
+        sid = delta["sid"]
+        if "record" in delta:
+            self._mirror(token, delta["record"])
+            if sid != self.current.get(token):
+                self.clients[token]["selected_since"] = version
+                self._retire_views(token, self.views[token].keys() - {sid})
+            self.current[token] = sid
+            self.stats.pop(token, None)
+        else:
+            session, base = self.views[token][sid]
+            for key, value in delta["changes"].items():
+                if key == "metadata" or getattr(session, key) == base[key]:
+                    setattr(session, key, _view_value(session, key, value))
+                base[key] = deepcopy(value)
+            if "tail" in delta:
+                offset, tail = delta["tail"]
+                base["messages"][offset:] = deepcopy(tail)
+                session.message_count = base["message_count"] = len(base["messages"])
+                local = session.messages
+                if local != base["messages"]:
+                    # 保留会话自己持有且未变化的前缀，只复制新尾部。基线仍独立，
+                    # 若本地曾修改前缀则沿用全量权威回填，原来的冲突规则不变。
+                    prefix = local[:offset]
+                    if prefix == base["messages"][:offset]:
+                        session.messages = prefix + deepcopy(base["messages"][offset:])
+                    else:
+                        session.messages = deepcopy(base["messages"])
+        if "cache" in delta:
+            self.stats[token] = deepcopy(delta["cache"])
+        self.versions[token] = version
+
+    def _request(self, op, token, name, args, kwargs, *, settled=None):
+        client = self.clients[token]
+        positions = []
+        args = list(args)
+        for group in (args, kwargs):
+            for index in range(len(group)) if group is args else group:
+                if isinstance(group[index], chat_session.ChatSession):
+                    session = group[index]
+                    positions.append(index)
+                    if (
+                        client.get("exchange")
+                        and self.current.get(token) == session.session_id
+                        and name != "get_context_usage_snapshot"
+                    ):
+                        group[index] = session.session_id
+                        continue
+                    group[index] = session.to_dict(consolidated=False)
+                    sid = session.session_id
+                    if sid not in self.views[token] and self._known_session(token, sid) is not session:
+                        self.views[token][sid] = session, deepcopy(group[index])
+        # 只压缩调用者明确提交的消息替换，不探测窗口对象或隐式附带其它字段。
+        if client.get("exchange") and name == "edit_session" and args == [self.current.get(token), "replace_messages"]:
+            previous = self.views[token][args[0]][1]["messages"]
+            messages = kwargs.get("messages")
+            if isinstance(messages, list) and previous:
+                offset = next(
+                    (i for i, (a, b) in enumerate(zip(previous, messages)) if a != b), min(len(previous), len(messages))
+                )
+                if offset:
+                    args[1] = "splice_messages"
+                    kwargs["offset"] = offset
+                    kwargs["tail"] = kwargs.pop("messages")[offset:]
+        version = self.versions.get(token, 0)
+        policy = kwargs.pop("_permission_snapshot", None) if name in ("send_message_to_engine", "queue_message") else None
+        if request := client.get("exchange"):
+            payload = ()
+            options = dict(
+                kind=op, name=name, args=args, kwargs=kwargs, sessions=positions, version=version, policy=policy
+            )
+        else:
+            request = client["request"]
+            options = {"replay": True} if op == "command" and client.get("delta_replay") else {}
+            payload = name, args, kwargs, positions, {} if op == "command" else None, version, policy
+        if settled is not None:
+
+            def complete(reply):
+                if token not in self.clients:
+                    return
+                try:
+                    result = self._accept(token, name, args, None, reply.result())
+                    if not isinstance(result, tuple | list) or len(result) != 2:
+                        raise ValueError("无效的会话提交回执")
+                    sent, queued = result
+                except Exception as error:
+                    settled(False, error)
+                else:
+                    settled(sent, None, queued)
+
+            submit(request, complete, *payload, **options)
+            return
+        return self._accept(token, name, args, None, request(*payload, **options))
+
+    def _accept(self, token, name, args, _legacy, reply):
+        if token not in self.clients:
+            return None
+        result, error, delta = reply
+        self._refresh(token, delta)
+        if error:
+            if "busy" in error:
+                raise BlockingIOError("生成中不能替换消息")
+            raise RuntimeError("会话已更新，请检查最新消息后重试")
+        if name == "edit_session" and args[0] == self.current.get(token) and args[1] == "rename":
+            session, base = self.views[token][args[0]]
+            for field in ("name", "topic_summary", "user_edited_title"):
+                setattr(session, field, base[field])
+        if isinstance(result, dict) and result.get("session_id") == self.current.get(token) and self.current.get(token):
+            if name == "trigger_session_start_hook":
+                return None
+            if name in (
+                "restore_history",
+                "create_session",
+                "get_current_session",
+                "resolve_session_for_runner",
+                "session_by_id",
+            ):
+                return self.views[token][self.current[token]][0]
+        if name == "trigger_session_start_hook" and result:
+            self._mirror(token, result)
+            return None
+        if name == "get_primary_agents":
+            return [agent_policy.Agent.from_dict(item) for item in result]
+        if name == "get_agent" and result:
+            return agent_policy.Agent.from_dict(result)
+        if name == "sessions":
+            # 列表没有版本信息，不能覆盖当前会话的增量或未提交编辑。
+            current = self.current.get(token)
+            items = [
+                self.views[token][current][0]
+                if item["session_id"] == current
+                else self._mirror(token, item, history=True)
+                for item in result
+            ]
+            self._retire_views(token, self.views[token].keys() - {current})
+            return items
+        if name in ("get_current_session", "session_by_id"):
+            # 按 ID 读取后台历史和列表读取使用相同的弱引用策略，避免查询一次就钉住整段历史。
+            session = self._mirror(token, result, history=True)
+            if session:
+                self._retire_views(token, (session.session_id,))
+            return session
+        if name in (
+            "restore_history",
+            "create_session",
+            "create_team_member",
+            "create_detached_session",
+            "resolve_session_for_runner",
+        ):
+            return self._mirror(token, result)
+        if name == "forget_session" and args:
+            self.views[token].pop(args[0], None)
+            if inactive := self.clients[token].get("inactive"):
+                session = inactive[0].pop(args[0], None)
+                if session is not None:
+                    inactive[1].pop(session, None)
+            if self.current.get(token) == args[0]:
+                self.current.pop(token, None)
+        if name == "owned":
+            return frozenset(result)
+        return result
+
+    def command(self, token, name, *args, **kwargs):
+        if name == "attach":
+            scope = kwargs.get("scope_id") or uuid4().hex
+            try:
+                if not self.clients:
+                    self._watch()
+
+                def refresh(delta):
+                    self._refresh(token, delta)
+
+                def receive_action(**kwargs):
+                    if token in self.clients:
+                        self._action(scope, **kwargs)
+
+                client = open_client(scope, notification(receive_action), notification(refresh))
+            except BaseException:
+                if not self.clients:
+                    self._unwatch()
+                raise
+            token = client["token"]
+            self.clients[token] = client
+            self.views[token] = {}
+            return token
+        if name == "detach":
+            self.current.pop(token, None)
+            self.versions.pop(token, None)
+            self.stats.pop(token, None)
+            self.views.pop(token, None)
+            try:
+                if client := self.clients.pop(token, None):
+                    client["close"]()
+            finally:
+                if not self.clients:
+                    self._unwatch()
+            return
+        if name == "queue_message":
+            settled, *payload = args
+            return self._request("command", token, name, payload, kwargs, settled=settled)
+        if name == "submit_message":
+            settled, text = args
+            kwargs["_receipt"] = True
+            return self._request("command", token, "send_message_to_engine", (text,), kwargs, settled=settled)
+        if name == "permissions":
+            return self.clients[token]["permissions"](args[0])
+        if name == "finalize_stop":
+            args = (notification(args[0]),)
+        return self._request("command", token, name, args, kwargs)
+
+    def _unwatch(self):
+        while self.watches:
+            self.watches.pop()()
+
+    def state(self, token, name, *args, **kwargs):
+        if args and args[0] == self.current.get(token) and token in self.stats:
+            if name == "worker" and kwargs.get("details") == "cache":
+                return self.stats[token][0]
+            if name == "get_last_cache_stats":
+                return self.stats[token][1]
+        if name in ("session_by_id", "get_current_session") and args and args[0] and args[0] == self.current.get(token):
+            return self.views[token][args[0]][0]
+        if name == "get_current_session" and not args and not kwargs:
+            if token not in self.current:
+                self._refresh(token, self.clients[token]["snapshot"]())
+            sid = self.current.get(token)
+            return self.views[token][sid][0] if sid else None
+        if (
+            name == "get_context_usage_snapshot"
+            and args
+            and isinstance(args[0], chat_session.ChatSession)
+            and self.clients[token].get("context_usage_by_id")
+        ):
+            session = args[0]
+            if self._known_session(token, session.session_id) is session:
+                reply = self._request("state", token, "context_usage_by_id", (session.session_id, *args[1:]), kwargs)
+                if reply is not None and reply[0]:
+                    return reply[1]
+                # 后端可能刚淘汰了会话，保持原来从完整记录构造临时视图的语义。
+        return self._request("state", token, name, args, kwargs)

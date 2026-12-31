@@ -1,0 +1,83 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "hook_service",
+  "display_name": {
+    "zh": "钩子管理"
+  },
+  "description": "钩子注册、策略与分发",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [],
+  "system_services": {
+    "turn_bound": true,
+    "uses": [
+      "hook.tool_hooks",
+      "hook.conversation_hooks",
+      "hook.hook_events",
+      "hook.hook_manager_api",
+      "hook.hook_policy",
+      "hook.hook_policy_api",
+      "hook.hook_policy_registry"
+    ],
+    "sdk": {
+      "BuildSystemPromptEvent": "hook_policy.BuildSystemPromptEvent",
+      "HookDecision": "hook_policy.HookDecision",
+      "HookEvent": "hook_policy.HookEvent",
+      "PluginChangedEvent": "hook_policy.PluginChangedEvent",
+      "PostAssistantMessageEvent": "hook_policy.PostAssistantMessageEvent",
+      "PostToolUseEvent": "hook_policy.PostToolUseEvent",
+      "PostUserMessageEvent": "hook_policy.PostUserMessageEvent",
+      "PreAssistantMessageEvent": "hook_policy.PreAssistantMessageEvent",
+      "PreToolUseEvent": "hook_policy.PreToolUseEvent",
+      "PreUserMessageEvent": "hook_policy.PreUserMessageEvent",
+      "SessionStartEvent": "hook_policy.SessionStartEvent",
+      "StopEvent": "hook_policy.StopEvent",
+      "TeamMailEvent": "hook_policy.TeamMailEvent"
+    },
+    "components": {
+      "hooks": 20,
+      "hook_policies": 150
+    },
+    "provides": {
+      "hook.policy.register": {
+        "level": "high",
+        "summary": "仅在 hook_policies 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "hook.implementation.register": {
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      }
+    },
+    "registrations": {
+      "hook_policies": {
+        "capability": "hook.policy.register",
+        "registry": "hook_policy_registry.HookPolicyRegistry"
+      }
+    },
+    "registration_port": "hook.implementation.register"
+  },
+  "reload_paths": {
+    "bindings.py": [
+      "services"
+    ]
+  }
+}

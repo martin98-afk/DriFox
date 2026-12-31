@@ -15,8 +15,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.backend import ChatBackend
+from plugins.session_backend.core.conversation.chat_session import ChatSession
 
 
 def _stats(hit_rate: float, requests: int = 1, read_tokens: int = 1000) -> dict:
@@ -79,7 +79,7 @@ class _CacheBackend:
         return SimpleNamespace(get_current_worker=lambda: self.worker)
 
     def worker_state(self, sid, **kwargs):
-        from plugins.conversation_engine.services.clients import _worker_state
+        from plugins.session_backend.services.clients import _worker_state
 
         return _worker_state(self, sid, **kwargs)
 
@@ -122,7 +122,7 @@ def test_refresh_cache_stats_isolated_between_sessions():
 
 
 def test_pending_worker_keeps_only_its_session_water_until_real_usage(qtbot, monkeypatch):
-    from plugins.conversation_engine.core.workers.cache_tracker import AggregatedCacheStats
+    from plugins.model_backend.inference.cache_tracker import AggregatedCacheStats
     from plugins.qt_frontend.widgets.context_usage_ring import Animations, ContextUsageRing
 
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
@@ -253,7 +253,7 @@ def test_display_without_session_resets_cache_stats():
 
 @pytest.mark.parametrize("from_api", [False, True])
 def test_context_updated_refreshes_cache_stats_immediately(from_api, monkeypatch):
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, QTimer
 
     session = ChatSession()
@@ -309,7 +309,7 @@ class _EngineBackend:
 
 
 def _make_engine(worker, backend, session_id="sess-a"):
-    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+    from plugins.session_backend.core.engines.ui.engine import UIEngine
 
     engine = UIEngine.__new__(UIEngine)
     engine._conversation_executor = _FakeExecutor(worker)

@@ -75,7 +75,7 @@ def probe_card(n_chars: int):
 
 
 def probe_store(n_chars: int):
-    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.storage_backend.store.session_store import SessionStore
     from plugins.foundation.utils.utils import get_app_data_dir
 
     print(f"\n===== 输入历史落库 {n_chars} 字符 =====", flush=True)

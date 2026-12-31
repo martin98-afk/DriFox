@@ -17,7 +17,7 @@ import pytest
 
 
 def _fresh_store(tmp_path):
-    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.storage_backend.store.session_store import SessionStore
 
     SessionStore._instance = None
     store = SessionStore(str(tmp_path))
@@ -33,8 +33,8 @@ def store(tmp_path):
         s.close()
     except Exception:
         pass
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     SessionStore._instance = None
     DatabaseManager._instance = None
@@ -60,8 +60,8 @@ def _make_hm(monkeypatch, tmp_path, engine, lightweight_sids):
     return hm
 
 
-from plugins.session_storage.utils import history_manager as history_module  # noqa: E402
-from plugins.session_storage.utils.history_manager import HistoryManager  # noqa: E402
+from plugins.storage_backend.utils import history_manager as history_module  # noqa: E402
+from plugins.storage_backend.utils.history_manager import HistoryManager  # noqa: E402
 
 
 def _msg(role, content, **extra):

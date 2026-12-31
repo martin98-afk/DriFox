@@ -16,8 +16,8 @@ from __future__ import annotations
 import pytest
 
 from plugins.integrations.local_service.session_handler import APIHistoryManager, APISessionHandler
-from plugins.session_storage.store.session_store import SessionStore
-from plugins.session_storage.utils.db_manager import DatabaseManager
+from plugins.storage_backend.store.session_store import SessionStore
+from plugins.storage_backend.utils.db_manager import DatabaseManager
 
 
 @pytest.fixture()
@@ -203,3 +203,69 @@ def test_r2b_store_fallback_returns_full_messages(store, monkeypatch):
     assert s is not None
     assert s["messages"][0].get("reasoning_content") == "思考中", "直查分支不得丢失剥离字段"
     assert s["messages"][0].get("arguments") == {"command": "ls -la"}
+
+
+async def test_stream_checks_only_one_header_outside_event_loop(store, monkeypatch):
+    import threading
+
+    from plugins.integrations.local_service import session_handler as sh
+
+    _save_full(store, "start")
+    event_thread = threading.get_ident()
+    calls = []
+    read = store.get_session_header
+
+    def header(sid):
+        calls.append((sid, threading.get_ident()))
+        return read(sid)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("仅确认会话存在时不得刷新历史列表、加载正文或访问 Qt 窗口")
+
+    monkeypatch.setattr(APIHistoryManager, "_init_sqlite", lambda self: setattr(self, "_session_store", store))
+    monkeypatch.setattr(store, "get_session_header", header)
+    monkeypatch.setattr(store, "get_sessions_lightweight", unexpected)
+    monkeypatch.setattr(store, "get_session", unexpected)
+    monkeypatch.setattr(store, "get_full_messages", unexpected)
+    handler = sh.APISessionHandler(unexpected)
+    monkeypatch.setattr(handler, "_open_stream", lambda stream, message: stream.finish())
+    frames = [frame async for frame in handler.chat_stream("start", "继续")]
+    assert len(frames) == 2 and "started" in frames[0] and "complete" in frames[1]
+    missing = [frame async for frame in handler.chat_stream("missing", "继续")]
+    assert len(missing) == 1 and "不存在" in missing[0]
+    assert [sid for sid, _ in calls] == ["start", "missing"]
+    assert all(tid != event_thread for _, tid in calls)
+
+
+def test_api_detail_uses_one_complete_read_and_never_retains_messages(store, monkeypatch):
+    _save_full(store, "detail")
+    manager = _make_manager(monkeypatch, store)
+    calls = []
+
+    def load(sid):
+        calls.append(sid)
+        return store._session_repo.get_full_session(sid)
+
+    monkeypatch.setattr(store, "get_full_session", load, raising=False)
+    monkeypatch.setattr(store, "get_session", lambda _: pytest.fail("完整读取不得先加载一遍正文"))
+    handler = APISessionHandler(lambda: None)
+    handler._api_history_manager = manager
+    record = handler.get_session("detail")
+    assert record["messages"][0]["reasoning_content"] == "思考中"
+    assert not manager._api_sessions[0].get("messages")
+    assert store.delete_session("detail")
+    assert handler.get_session("detail") is None
+    assert calls == ["detail", "detail"]
+
+
+def test_lazy_index_revives_images_once(store, monkeypatch):
+    _save_full(store, "once")
+    manager = _make_manager(monkeypatch, store)
+    from types import SimpleNamespace
+    from plugins.integrations import dependencies
+
+    calls = []
+    files = SimpleNamespace(revive_vision_image_refs=lambda msgs: calls.append(len(msgs)) or msgs)
+    monkeypatch.setattr(dependencies, "session_files", files)
+    assert len(manager.get_session_by_index(0)) == 2
+    assert calls == [2]

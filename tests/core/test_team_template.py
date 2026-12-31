@@ -9,13 +9,13 @@
 5. 示例默认模板（default-team.yaml）可正常加载
 6. 回归：join_team 不销毁 mailbox（review 修复 1）
 7. 回归：description 计数（review 修复 3）
-8. 回归：--load QMessageBox 确认（review 修复 2）
+8. 回归：--load ConfirmDialog 确认（review 修复 2）
 9. 回归：300ms 类常量（review 修复 4）
 
 设计说明：
 - 使用 tmp_path + monkeypatch 隔离文件操作，不污染真实项目目录
 - 每次测试前重置 TemplateManager 单例（_instance = None）避免残留
-- 回归测试用 AST 静态校验源码，防止修复被无意回退
+- 直接调用窗口和会话逻辑，结构约束沿窗口继承链定位实际源码
 """
 
 from __future__ import annotations
@@ -25,16 +25,20 @@ import importlib.util
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from plugins.tool_runtime.team.template_manager import TemplateManager
-from plugins.tool_runtime.team.template_schema import (
+from plugins.tool_backend.team.template_manager import TemplateManager
+from plugins.tool_backend.team.template_schema import (
     SUPPORTED_SCHEMA_VERSIONS,
     Template,
     TemplateAgent,
     TemplateError,
 )
+from tests.core._team_window import install_template, mock_confirmation, team_window, window_calls
+from tests.main_window_source import method_module, method_node
 
 # 工具插件化：TeamTools 类已删除，team_list_members 迁移为
 # plugins/system-team/tools/team_tools.py 模块级函数（tool_ctx 签名）。
@@ -567,7 +571,7 @@ class TestBundledDefaultTemplate:
 
     def test_default_team_template_loads(self):
         """默认模板必须可加载，且 schema_version 在支持列表中。"""
-        from plugins.tool_runtime.team.template_manager import TemplateManager as RealTM
+        from plugins.tool_backend.team.template_manager import TemplateManager as RealTM
 
         # 用真实单例（指向项目内目录）
         RealTM._instance = None
@@ -603,7 +607,7 @@ class TestJoinTeamPreservesMailbox:
         set_active_window_ids() 同步活跃集合，已 join 窗口不会被误判为 stale。
         """
         # 重定向 TeamManager 的数据目录到 tmp_path（不污染真实 ~/.drifox/）
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
         tm_mod.TeamManager._instance = None
@@ -643,7 +647,7 @@ class TestStaleCleanupSafety:
 
     @staticmethod
     def _fresh_tm(tmp_path, monkeypatch):
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
         tm_mod.TeamManager._instance = None
@@ -733,134 +737,62 @@ class TestStaleCleanupSafety:
 
 
 class TestDescriptionActiveCount:
-    """修复说明：_handle_team_save 的 description 之前用 len(instances)（含已销毁窗口），
+    def test_handle_team_save_uses_active_count_not_len_instances(self, monkeypatch):
+        """成员数排除无角色记录，同一角色的两个成员只合并模板条目。"""
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
-    现在改为「实际非已关闭窗口数」。本测试用 AST 静态校验源码保证修复不被回退。
-    """
-
-    def test_handle_team_save_uses_active_count_not_len_instances(self):
-        """源码静态检查：_handle_team_save 不能再用 len(_instances) 写 description。"""
-        import ast
-
-        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
-        tree = ast.parse(src.read_text(encoding="utf-8"))
-
-        target_func = None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_handle_team_save":
-                target_func = node
-                break
-        assert target_func is not None, "未找到 _handle_team_save 方法"
-
-        # 序列化整个函数源码，检查关键短语
-        import textwrap
-
-        func_src = textwrap.dedent(ast.unparse(target_func))
-        # 修复后应包含 active_count 变量
-        assert "active_count" in func_src, "description 计数应使用 active_count 变量（实际非已关闭窗口数）"
-        # 不应再直接用 len(instances) 拼 description
-        bad_pattern = "len(instances)"
-        assert bad_pattern not in func_src, f"description 不应再用 {bad_pattern}（包含已销毁窗口会偏大）"
-
-
-# ══════════════════════════════════════════════════════════
-# 11. 回归：--load 强制走 ConfirmDialog 确认（修复 review 问题 2）
-# ══════════════════════════════════════════════════════════
+        manager = Mock()
+        manager.get_members.return_value = [
+            {"agent_name": "build"},
+            {"agent_name": " "},
+            {"agent_name": "review"},
+            {"agent_name": "build"},
+        ]
+        manager.get_template_for_run_id.return_value = {}
+        templates = install_template(monkeypatch, "build", "review")
+        win = team_window(monkeypatch, manager)
+        win._team_run_id = "run-1"
+        monkeypatch.setattr(method_module("_handle_team_save"), "_bottom_notice", Mock())
+        OpenAIChatToolWindow._handle_team_save(win, "saved")
+        manager.get_members.assert_called_once_with(run_id="run-1")
+        templates.save.assert_called_once()
+        saved = templates.save.call_args.args[0]
+        assert saved.description == "由 3 个活跃窗口保存（去重 2 个角色）"
+        assert [a.agent_name for a in saved.agents] == ["build", "review"]
 
 
 class TestLoadConfirmationDialog:
-    """修复说明：_handle_team_load 开头加了 ConfirmDialog 确认。
-
-    源码静态检查：使用 ConfirmDialog + _confirmed 回调模式，用户取消时 return。
-    """
-
-    def test_handle_team_load_uses_confirm_dialog(self):
-        import ast
-        import textwrap
-
-        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
-        tree = ast.parse(src.read_text(encoding="utf-8"))
-
-        target_func = None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_handle_team_load":
-                target_func = node
-                break
-        assert target_func is not None, "未找到 _handle_team_load 方法"
-
-        func_src = textwrap.dedent(ast.unparse(target_func))
-        # 必须从 common_dialogs 导入 ConfirmDialog
-        assert "from .widgets.common_dialogs import ConfirmDialog" in func_src, (
-            "_handle_team_load 应从 common_dialogs 导入 ConfirmDialog"
-        )
-        # 必须使用 _confirmed list 回调模式
-        assert "_confirmed" in func_src, "_handle_team_load 应使用 _confirmed 回调变量"
-        # 必须连接 confirmed 信号
-        assert ".confirmed.connect(" in func_src, "_handle_team_load 应连接 confirmed 信号"
-        # 用户取消时必须 return
-        assert "if not _confirmed[0]:" in func_src or "if not _confirmed :" in func_src, (
-            "_handle_team_load 应在用户取消时直接 return"
-        )
-
-
-# ══════════════════════════════════════════════════════════
-# 12. 回归：300ms 提取为类常量（修复 review 问题 4）
-# ══════════════════════════════════════════════════════════
+    def test_handle_team_load_uses_confirm_dialog(self, monkeypatch):
+        """仅关闭弹窗、不触发确认信号时禁止启动团队或创建成员。"""
+        manager = Mock()
+        install_template(monkeypatch, "build", "review")
+        dialog = mock_confirmation(monkeypatch, accept=False)
+        win = team_window(monkeypatch, manager)
+        win._handle_team_load("demo")
+        dialog.assert_called_once()
+        assert "build、review" in dialog.call_args.kwargs["content"]
+        dialog.return_value.confirmed.connect.assert_called_once()
+        dialog.return_value.exec_.assert_called_once()
+        manager.start_team_run.assert_not_called()
+        win._spawn_team_members.assert_not_called()
 
 
 class TestTemplateJoinDelayConstant:
-    """修复说明：300ms magic number → 类常量 _TEMPLATE_JOIN_DELAY_MS。"""
-
     def test_template_join_delay_constant_defined(self):
-        """OpenAIChatToolWindow 类必须有 _TEMPLATE_JOIN_DELAY_MS 类属性。"""
-        import ast
+        """保留正整数类型的兼容常量。"""
+        from inspect import get_annotations
 
-        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
-        tree = ast.parse(src.read_text(encoding="utf-8"))
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
-        found = False
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef) and node.name == "OpenAIChatToolWindow":
-                for stmt in node.body:
-                    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                        if stmt.target.id == "_TEMPLATE_JOIN_DELAY_MS":
-                            found = True
-                            # 应是整数类型注解
-                            if stmt.annotation is not None:
-                                assert ast.unparse(stmt.annotation) == "int"
-                            # 值应为正整数
-                            if isinstance(stmt.value, ast.Constant):
-                                assert isinstance(stmt.value.value, int)
-                                assert stmt.value.value > 0
-                break
-        assert found, "OpenAIChatToolWindow 缺少 _TEMPLATE_JOIN_DELAY_MS 类属性"
+        assert get_annotations(OpenAIChatToolWindow)["_TEMPLATE_JOIN_DELAY_MS"] in (int, "int")
+        delay = OpenAIChatToolWindow._TEMPLATE_JOIN_DELAY_MS
+        assert type(delay) is int and delay > 0
 
     def test_handle_team_load_uses_constant_not_magic_number(self):
-        """会话化创建链路：_spawn_team_members 直接建成员会话（无窗口延迟 join，无裸 300 延时）。"""
-        import ast
-        import re
-        import textwrap
-
-        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
-        tree = ast.parse(src.read_text(encoding="utf-8"))
-
-        target_func = None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_spawn_team_members":
-                target_func = node
-                break
-        assert target_func is not None, "缺少 _spawn_team_members 公共创建方法"
-        func_src = textwrap.dedent(ast.unparse(target_func))
-        assert "_create_team_member_session" in func_src, "应逐个角色创建成员会话（会话化）"
-        assert not re.search(r"\b300\b", func_src), "_spawn_team_members 不应残留裸 300 延迟"
-
-        loader = None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_handle_team_load":
-                loader = node
-                break
-        assert loader is not None
-        assert "_spawn_team_members" in ast.unparse(loader), "_handle_team_load 应委托 _spawn_team_members"
+        """成员会话直接创建，不能重新引入旧窗口的 300ms 延迟。"""
+        assert "_spawn_team_members" in window_calls("_handle_team_load")
+        assert "_create_team_member_session" in window_calls("_spawn_team_members")
+        assert not re.search(r"\b300\b", ast.unparse(method_node("_spawn_team_members")))
 
 
 # ══════════════════════════════════════════════════════════
@@ -876,7 +808,11 @@ class TestInjectTeamContext:
 
         spec = importlib.util.spec_from_file_location(
             "inject_team_context_test",
-            Path(__file__).resolve().parent.parent.parent / "plugins" / "system-hooks" / "hooks" / "inject_team_context.py",
+            Path(__file__).resolve().parent.parent.parent
+            / "plugins"
+            / "system-hooks"
+            / "hooks"
+            / "inject_team_context.py",
         )
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
@@ -887,7 +823,7 @@ class TestInjectTeamContext:
         assert hook("SessionStart", {"is_team_member": False}) == ""
 
     def test_no_template_returns_empty(self, tmp_path, monkeypatch):
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -902,7 +838,6 @@ class TestInjectTeamContext:
 
     def test_meaningless_description_not_injected(self, tmp_path, monkeypatch):
         """用户自建模板的自动生成描述（由 N 个活跃窗口保存...）不注入。"""
-        from plugins.tool_runtime.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -911,7 +846,7 @@ class TestInjectTeamContext:
             def get_members(self):
                 return []
 
-        import plugins.tool_runtime.team.team_manager as tm_module
+        import plugins.tool_backend.team.team_manager as tm_module
 
         # 必须用 monkeypatch：直接赋值会永久污染 TeamManager，导致同一 pytest
         # 会话中后续用例（如 main_widget smoke）拿到 _FakeTM 而报 AttributeError。
@@ -921,7 +856,6 @@ class TestInjectTeamContext:
 
     def test_injects_template_desc_only_for_member_without_role_desc(self, tmp_path, monkeypatch):
         """成员无角色描述（旧模板）时只注入模板描述，不追加角色段落。"""
-        from plugins.tool_runtime.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -934,7 +868,7 @@ class TestInjectTeamContext:
             def get_members(self):
                 return [{"window_id": "win_01", "agent_name": "build"}]
 
-        import plugins.tool_runtime.team.team_manager as tm_module
+        import plugins.tool_backend.team.team_manager as tm_module
 
         monkeypatch.setattr(tm_module.TeamManager, "get_instance", staticmethod(lambda: _FakeTM()))
         hook = self._load_hook()
@@ -945,7 +879,6 @@ class TestInjectTeamContext:
 
     def test_injects_template_desc_plus_own_role_desc(self, tmp_path, monkeypatch):
         """成员应收到模板描述 + 自己角色的描述（按成员各自注入）。"""
-        from plugins.tool_runtime.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -964,7 +897,7 @@ class TestInjectTeamContext:
                     {"window_id": "win_02", "agent_name": "build"},
                 ]
 
-        import plugins.tool_runtime.team.team_manager as tm_module
+        import plugins.tool_backend.team.team_manager as tm_module
 
         monkeypatch.setattr(tm_module.TeamManager, "get_instance", staticmethod(lambda: _FakeTM()))
         hook = self._load_hook()
@@ -983,7 +916,6 @@ class TestInjectTeamContext:
 
     def test_member_not_found_returns_empty(self, tmp_path, monkeypatch):
         """window_id 在成员列表中找不到时（不应发生）返回空，不崩溃。"""
-        from plugins.tool_runtime.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -992,7 +924,7 @@ class TestInjectTeamContext:
             def get_members(self):
                 return [{"window_id": "win_01", "agent_name": "build"}]
 
-        import plugins.tool_runtime.team.team_manager as tm_module
+        import plugins.tool_backend.team.team_manager as tm_module
 
         monkeypatch.setattr(tm_module.TeamManager, "get_instance", staticmethod(lambda: _FakeTM()))
         hook = self._load_hook()
@@ -1003,7 +935,7 @@ class TestInjectTeamContext:
 
     def test_legacy_string_agents_supported(self, monkeypatch):
         """旧模板 agents 为纯字符串列表时兼容：不崩溃、角色描述为空。"""
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         class _FakeTM:
             def get_template(self):
@@ -1036,7 +968,7 @@ class TestTeamListMembersRoleDesc:
         return {"team_window_id": window_id, "team_agent_name": agent_name}
 
     def _make_tm(self, monkeypatch, template=None, members=None):
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         class _FakeTM:
             def __init__(self, template, members):
@@ -1139,61 +1071,41 @@ class TestLoadMissingDegradation:
     """
 
     @staticmethod
-    def _main_widget_src() -> tuple[Path, str]:
-        src_path = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
-        return src_path, src_path.read_text(encoding="utf-8")
-
-    @staticmethod
     def _team_md_path() -> Path:
         return Path(__file__).resolve().parent.parent.parent / "plugins" / "system-commands" / "commands" / "team.md"
 
-    @staticmethod
-    def _find_function(tree: ast.Module, name: str):
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == name:
-                return node
-        return None
+    def test_handle_team_load_missing_raises_command_need_degrade(self, monkeypatch):
+        """缺失角色走命令降级，同时禁止报错、弹窗或创建半个团队。"""
+        from plugins.session_backend.core.commands.command_manager import CommandNeedDegrade
 
-    def test_handle_team_load_missing_raises_command_need_degrade(self):
-        """`_handle_team_load` 缺失分支必须抛 `CommandNeedDegrade`，不再弹 InfoBar。
-
-        极简方案回归：缺失成员时不再调 `_degrade_team_load_to_prompt`（方法已删），
-        改为抛 `CommandNeedDegrade("team", "--load=<name> 缺失角色: ...")`，
-        由 `_execute_command` 统一捕获走 prompt 注入。
-        """
-        import ast as _ast
-        import re as _re
-        import textwrap as _tw
-
-        _src_path, src = self._main_widget_src()
-        _tree = _ast.parse(src)
-
-        target = self._find_function(_tree, "_handle_team_load")
-        assert target is not None, "未找到 _handle_team_load 方法"
-
-        func_src = _tw.dedent(_ast.unparse(target))
-
-        # 缺失分支必须抛 CommandNeedDegrade（含 command_name="team" + remainder 含 --load=）
-        assert "CommandNeedDegrade" in func_src, "_handle_team_load 必须抛 CommandNeedDegrade 异常"
-        assert _re.search(r"CommandNeedDegrade\s*\(\s*['\"]team['\"]\s*,\s*f?['\"]--load=", func_src), (
-            "必须抛 CommandNeedDegrade('team', '--load=<name> 缺失角色: ...')"
-        )
-        assert "缺失角色" in func_src, "降级 remainder 必须包含缺失角色名单"
-
-        # 不再依赖已删除的 _degrade_team_load_to_prompt 方法
-        assert "_degrade_team_load_to_prompt" not in func_src, (
-            "_handle_team_load 不应再调用已删除的 _degrade_team_load_to_prompt 方法"
-        )
-
-        # 不再弹原 InfoBar 报错
-        assert "模板角色缺失" not in func_src, "_handle_team_load 不应再弹 InfoBar.error('模板角色缺失', ...) 报错文案"
-        assert "加载中止" not in func_src, "_handle_team_load 不应再出现「加载中止」报错文案（已降级到 prompt 补全）"
+        manager = Mock()
+        install_template(monkeypatch, "build", "analyst", "tester")
+        dialog = mock_confirmation(monkeypatch, accept=True)
+        win = team_window(monkeypatch, manager)
+        notice = Mock()
+        monkeypatch.setattr(method_module("_handle_team_load"), "_bottom_notice", notice)
+        with pytest.raises(CommandNeedDegrade) as exc:
+            win._handle_team_load("demo")
+        assert exc.value.command_name == "team"
+        assert exc.value.remainder == "--load=demo 缺失角色: analyst, tester"
+        assert "_degrade_team_load_to_prompt" not in window_calls("_handle_team_load")
+        notice.assert_not_called()
+        dialog.assert_not_called()
+        manager.start_team_run.assert_not_called()
+        win._spawn_team_members.assert_not_called()
 
     def test_command_need_degrade_exception_exists(self):
-        """`plugins/conversation_engine/core/commands/command_manager.py` 必须定义 `CommandNeedDegrade` 异常类。"""
+        """`plugins/session_backend/core/commands/command_manager.py` 必须定义 `CommandNeedDegrade` 异常类。"""
         import ast as _ast
 
-        src_path = Path(__file__).resolve().parent.parent.parent / "plugins" / "conversation_engine" / "core" / "commands" / "command_manager.py"
+        src_path = (
+            Path(__file__).resolve().parent.parent.parent
+            / "plugins"
+            / "session_backend"
+            / "core"
+            / "commands"
+            / "command_manager.py"
+        )
         _tree = _ast.parse(src_path.read_text(encoding="utf-8"))
 
         found = False
@@ -1215,167 +1127,104 @@ class TestLoadMissingDegradation:
                 break
         assert found, "command_manager.py 必须定义 CommandNeedDegrade 异常类"
 
-    def test_handle_team_load_keeps_confirm_dialog_for_normal_path(self):
-        """`_handle_team_load` 仍保留 ConfirmDialog 确认（不破坏既有回归）。"""
-        import ast as _ast
-        import textwrap as _tw
-
-        _src_path, src = self._main_widget_src()
-        _tree = _ast.parse(src)
-
-        target = self._find_function(_tree, "_handle_team_load")
-        assert target is not None, "未找到 _handle_team_load 方法"
-
-        func_src = _tw.dedent(_ast.unparse(target))
-
-        assert "from .widgets.common_dialogs import ConfirmDialog" in func_src, (
-            "应保留 ConfirmDialog import（正常加载路径不受影响）"
-        )
-        assert "_confirmed" in func_src, "应保留 _confirmed 回调变量"
-        assert ".confirmed.connect(" in func_src, "应保留 confirmed 信号连接"
-        assert "if not _confirmed[0]:" in func_src or "if not _confirmed :" in func_src, (
-            "用户取消时仍应 return（不进入建窗口流程）"
+    def test_handle_team_load_keeps_confirm_dialog_for_normal_path(self, monkeypatch):
+        """确认信号发出之后，按模板顺序创建成员，命令入口允许激活新会话。"""
+        manager = Mock()
+        manager.start_team_run.return_value = "new-run"
+        install_template(monkeypatch, "build", "review")
+        dialog = mock_confirmation(monkeypatch, accept=True)
+        win = team_window(monkeypatch, manager)
+        win._handle_team_load("demo")
+        dialog.assert_called_once()
+        dialog.return_value.confirmed.connect.assert_called_once()
+        dialog.return_value.exec_.assert_called_once()
+        manager.start_team_run.assert_called_once_with(force=True)
+        win._spawn_team_members.assert_called_once_with(
+            ["build", "review"], run_id="new-run", team_label="demo", keep_current_active=False, origin_session="source"
         )
 
-    def test_handle_team_load_resets_team_project_from_source_tab(self):
-        """🐛 回归：/team --load 构建团队时，团队级项目必须重置为
-        「执行加载的标签页」当前项目。
-
-        背景：团队级项目（team.json 顶层 project）是持久化的，任一成员切项目
-        即写入。若 _handle_team_load 不重置，新团队会沿用上次构建残留的旧项目，
-        而不是继承执行 /team --load 那个标签页的项目（用户报告"没有变化"）。
-
-        修复：start_team_run 之后、_spawn_team_members 之前，无条件
-        set_team_project(源标签页 _current_project)。
-        #5a-fix Plan C：粒度从 team_name 改为 run_id（projects_by_run_id），
-        调用名同步改为 set_project_for_run_id。位置约束保留（start_team_run
-        之后、_spawn_team_members 之前）。
-        """
-        import ast as _ast
-        import re as _re
-        import textwrap as _tw
-
-        _src_path, src = self._main_widget_src()
-        _tree = _ast.parse(src)
-
-        target = self._find_function(_tree, "_handle_team_load")
-        assert target is not None, "未找到 _handle_team_load 方法"
-
-        func_src = _tw.dedent(_ast.unparse(target))
-
-        # #5a-fix Plan C：必须调用 set_project_for_run_id 按 run_id 粒度重置
-        # （保留 set_team_project 作为旧接口兼容，但新代码应用新接口）
-        assert (
-            "set_project_for_run_id" in func_src or "set_team_project" in func_src
-        ), "_handle_team_load 必须调用 set_project_for_run_id 或 set_team_project 重置团队级项目"
-        # 顺序：start_team_run 之后、_spawn_team_members 之前
-        _run_idx = func_src.find("start_team_run")
-        _spawn_idx = func_src.find("_spawn_team_members")
-        _set_idx_proj = func_src.find("set_project_for_run_id")
-        _set_idx_team = func_src.find("set_team_project")
-        _set_idx_candidates = [i for i in (_set_idx_proj, _set_idx_team) if i >= 0]
-        assert _run_idx >= 0, "缺少 start_team_run 调用"
-        assert _spawn_idx >= 0, "缺少 _spawn_team_members 调用"
-        assert _set_idx_candidates, "缺少 set_project_for_run_id/set_team_project 调用"
-        _set_idx = min(_set_idx_candidates)
-        assert _run_idx < _set_idx < _spawn_idx, (
-            "set_project_for_run_id/set_team_project 必须在 start_team_run 之后、_spawn_team_members 之前"
+    def test_handle_team_load_resets_team_project_from_source_tab(self, monkeypatch):
+        """先启动 run、再写源项目，创建成员时项目必须已经可读。"""
+        manager = Mock()
+        manager.start_team_run.return_value = "new-run"
+        install_template(monkeypatch, "build")
+        win = team_window(monkeypatch, manager)
+        manager.set_project_for_run_id.side_effect = lambda *a: manager.start_team_run.assert_called_once()
+        win._spawn_team_members.side_effect = lambda *a, **k: manager.set_project_for_run_id.assert_called_once_with(
+            win._current_project, k["run_id"]
         )
-        # 数据源为源标签页当前项目（self._current_project）
-        assert "_current_project" in func_src, "必须读取源标签页 _current_project"
+        win._handle_team_load("demo", confirmed_roles=("build",))
+        win._spawn_team_members.assert_called_once()
+        manager.set_project_for_run_id.assert_called_once_with("项目A", "new-run")
 
-    def test_execute_command_catches_degrade_and_injects_prompt(self):
-        """`_execute_command` 必须捕获 `CommandNeedDegrade` → select_prompt + 写 _pending_command + 置标记。
+    def test_execute_command_catches_degrade_and_injects_prompt(self, monkeypatch):
+        """真实加载缺失角色，命令分发器应选中降级段，并替换会话中的旧指令。"""
+        from plugins.qt_frontend import dependencies
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
-        极简方案核心：业务/故障降级统一在 `_execute_command` 完成（捕获异常后
-        select_prompt 取 prompt_sections 对应段、写 `_pending_command`、置
-        `_team_load_degraded=True` 供 `_on_send_clicked` 继续 send_message）。
-        """
-        import ast as _ast
-        import re as _re
-        import textwrap as _tw
+        manager = Mock()
+        install_template(monkeypatch, "analyst")
+        win = team_window(monkeypatch, manager)
+        win._function_command_handlers = {"team": lambda args: win._handle_team_load(args.removeprefix("--load="))}
+        session = SimpleNamespace(metadata={"_pending_skill": "old", "_pending_command": "old"})
+        win.session_manager = Mock(get_current_session=Mock(return_value=session))
+        commands = Mock()
+        commands.select_prompt.return_value = "请补全缺失角色"
+        monkeypatch.setattr(dependencies, "engine_commands", lambda: commands)
+        assert OpenAIChatToolWindow._execute_command(win, "team", "--load=demo") is False
+        commands.select_prompt.assert_called_once_with("team", "--load=demo 缺失角色: analyst")
+        assert session.metadata["_pending_command"] == {
+            "prompt_text": "请补全缺失角色",
+            "command_name": "team",
+            "remainder": "--load=demo 缺失角色: analyst",
+        }
+        assert "_pending_skill" not in session.metadata
+        assert win._team_load_degraded is True
+        manager.start_team_run.assert_not_called()
 
-        _src_path, src = self._main_widget_src()
-        _tree = _ast.parse(src)
+    @pytest.mark.parametrize("degraded", [True, False])
+    def test_on_send_clicked_recognizes_degraded_flag(self, monkeypatch, degraded):
+        """流式中只有降级命令继续入队，降级标记仅消费一次。"""
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+        from plugins.session_backend.core.commands.command_manager import CommandManager, CommandResult, CommandType
 
-        target = self._find_function(_tree, "_execute_command")
-        assert target is not None, "未找到 _execute_command 方法"
-
-        func_src = _tw.dedent(_ast.unparse(target))
-
-        # 1) 必须捕获 CommandNeedDegrade 异常
-        assert _re.search(r"except\s+command_parser\.CommandNeedDegrade", func_src), (
-            "_execute_command 必须捕获 CommandNeedDegrade 异常（except 子句）"
+        commands = Mock()
+        commands.execute.return_value = CommandResult(
+            CommandType.FUNCTION, command_name="team", remainder="--load=demo"
         )
-        assert "CommandNeedDegrade" in func_src, "_execute_command 必须引用 CommandNeedDegrade"
-
-        # 2) 捕获后必须调 select_prompt（按 remainder 匹配 prompt_sections 段）
-        assert _re.search(r"select_prompt\s*\(", func_src), (
-            "_execute_command 降级分支必须调用 cmd_mgr.select_prompt 取提示词段"
+        monkeypatch.setattr(CommandManager, "get_instance", lambda: commands)
+        win = SimpleNamespace(
+            _current_session_id="team-degraded",
+            _reset_bottom_follow=Mock(),
+            _is_streaming=True,
+            input_area=Mock(),
+            _schedule_busy_send=Mock(),
+            _get_session_model_config=Mock(return_value={"模型名称": "test-model"}),
         )
 
-        # 3) 必须写 session.metadata['_pending_command']（供 inject_command_prompt hook 注入）
-        assert "_pending_command" in func_src, "_execute_command 降级分支必须写入 session.metadata['_pending_command']"
+        def execute(command, remainder):
+            win._team_load_degraded = degraded
+            return not degraded
 
-        # 4) 必须置 _team_load_degraded = True（供 _on_send_clicked 识别降级）
-        assert _re.search(r"_team_load_degraded\s*=\s*True", func_src), (
-            "_execute_command 降级分支必须置 `self._team_load_degraded = True`"
-        )
-
-    def test_on_send_clicked_recognizes_degraded_flag(self):
-        """`_on_send_clicked` FUNCTION 分支必须检查 `_team_load_degraded` 标记。"""
-        import ast as _ast
-        import re as _re
-        import textwrap as _tw
-
-        _src_path, src = self._main_widget_src()
-        _tree = _ast.parse(src)
-
-        target = self._find_function(_tree, "_on_send_clicked")
-        assert target is not None, "未找到 _on_send_clicked 方法"
-
-        func_src = _tw.dedent(_ast.unparse(target))
-
-        # FUNCTION 分支必须检查 _team_load_degraded（降级时继续 send_message，否则 return）
-        assert _re.search(r"_team_load_degraded", func_src), (
-            "_on_send_clicked 必须识别 _team_load_degraded 标记（降级时继续走 send_message）"
-        )
+        win._execute_command = Mock(side_effect=execute)
+        OpenAIChatToolWindow._on_send_clicked(win, "/team --load=demo", preserve_input=True)
+        win._execute_command.assert_called_once_with("team", "--load=demo")
+        assert win._team_load_degraded is False
+        if degraded:
+            win._schedule_busy_send.assert_called_once()
+            assert win._schedule_busy_send.call_args.args[0] == "/team --load=demo"
+        else:
+            win._schedule_busy_send.assert_not_called()
+        win.input_area.toggle_send_button.assert_not_called()
 
     def test_prompt_matched_removed_from_on_send_clicked(self):
-        """`_on_send_clicked` 必须不再存在 `_prompt_matched` 计算（硬编码已彻底删除）。"""
-        import ast as _ast
-        import re as _re
-        import textwrap as _tw
-
-        _src_path, src = self._main_widget_src()
-        _tree = _ast.parse(src)
-
-        target = self._find_function(_tree, "_on_send_clicked")
-        assert target is not None, "未找到 _on_send_clicked 方法"
-
-        func_src = _tw.dedent(_ast.unparse(target))
-
-        # 极简方案：不再有 _prompt_matched 变量 / any(...) 计算 / 排除分支
-        assert "_prompt_matched" not in func_src, (
-            "_on_send_clicked 不应再存在 _prompt_matched 计算（已由 CommandNeedDegrade 机制替代）"
-        )
-        # 不再有 `'--load=' in _active` 硬编码排除
-        assert not _re.search(r"""['"]--load=['"]\s+in\s+_active""", func_src), (
-            "_on_send_clicked 不应再存在 --load= 硬编码排除分支（已由异常机制替代）"
-        )
+        """禁止重新硬编码参数匹配逻辑。"""
+        source = ast.unparse(method_node("_on_send_clicked"))
+        assert "_prompt_matched" not in source
+        assert not re.search(r"""['"]--load=['"]\s+in\s+_active""", source)
 
     def test_execute_command_path_not_depend_on_prompt_matched(self):
-        """`_execute_command` 路径不依赖 `_prompt_matched`（全链路不再硬编码）。"""
-        import ast as _ast
-        import textwrap as _tw
-
-        _src_path, src = self._main_widget_src()
-        _tree = _ast.parse(src)
-
-        target = self._find_function(_tree, "_execute_command")
-        assert target is not None, "未找到 _execute_command 方法"
-        func_src = _tw.dedent(_ast.unparse(target))
-        assert "_prompt_matched" not in func_src, "_execute_command 不应依赖 _prompt_matched"
+        assert "_prompt_matched" not in ast.unparse(method_node("_execute_command"))
 
     def test_team_md_load_missing_section_and_frontmatter(self):
         """`plugins/system-commands/commands/team.md` 必须含 load_missing section + prompt_sections 映射 + 提示流程。
@@ -1431,8 +1280,8 @@ class TestLoadMissingDegradation:
         )
 
         # 🆕 select_prompt 过滤后公共规范始终保留（与命令报错回退兜底联动）
-        from plugins.conversation_engine.core.commands.builtin_commands import _load_command_file
-        from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandType
+        from plugins.session_backend.core.commands.builtin_commands import _load_command_file
+        from plugins.session_backend.core.commands.command_manager import CommandManager, CommandType
 
         _loaded = _load_command_file(team_md_path)
         _cm = CommandManager.get_instance()
@@ -1473,58 +1322,29 @@ class TestHistorySessionRestoreRegistersTeamMember:
     会话化后成员身份 = session_id（记录里的 session_id，不再是窗口 id）。
     """
 
-    @staticmethod
-    def _main_widget_src() -> tuple[Path, str]:
-        src_path = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
-        return src_path, src_path.read_text(encoding="utf-8")
+    def test_team_branch_calls_join_watcher_sync(self, monkeypatch):
+        """从会话切换入口恢复经清理的团队信息，缺失会话 id 时禁止注册。"""
+        from plugins.qt_frontend import dependencies
 
-    @staticmethod
-    def _find_function(tree: ast.Module, name: str):
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == name:
-                return node
-        return None
+        switch_src = ast.unparse(method_node("_switch_to_session_by_id"))
+        assert "self._sync_team_markers_from_record(session_record)" in switch_src
+        manager = Mock()
+        manager.get_members.return_value = []
+        monkeypatch.setattr(dependencies, "teams", lambda: manager)
+        inst = self._make_window_stub()
+        record = {"team_run_id": " run-1 ", "team_name": " demo ", "agent_name": " review "}
+        inst._sync_team_markers_from_record(record)
+        manager.join_team.assert_not_called()
+        inst._start_team_watcher.assert_not_called()
+        inst._sync_active_windows_to_team_manager.assert_not_called()
 
-    def test_team_branch_calls_join_watcher_sync(self):
-        """AST：`_sync_team_markers_from_record` 团队分支必须 join_team + watcher + 活跃同步。"""
-        import textwrap
-
-        _src_path, src = self._main_widget_src()
-        tree = ast.parse(src)
-
-        sync_fn = self._find_function(tree, "_sync_team_markers_from_record")
-        assert sync_fn is not None, "未找到 _sync_team_markers_from_record 公共方法"
-        switch_fn = self._find_function(tree, "_switch_to_session_by_id")
-        assert switch_fn is not None
-        switch_src = ast.unparse(switch_fn)
-        assert "self._sync_team_markers_from_record(session_record)" in switch_src, (
-            "_switch_to_session_by_id 必须调用 _sync_team_markers_from_record"
+        inst._sync_team_markers_from_record(dict(record, session_id=" member "))
+        manager.join_team.assert_called_once_with(
+            window_id="member", agent_name="review", run_id="run-1", team_label="demo"
         )
-
-        func_src = textwrap.dedent(ast.unparse(sync_fn))
-
-        # ② 保留投影标记赋值
-        assert "self._team_run_id = record_run_id" in func_src, "团队分支必须保留 _team_run_id 赋值"
-        assert "self._team_name = (session_record.get('team_name') or '').strip()" in func_src, (
-            "团队分支必须保留 _team_name 赋值"
-        )
-        assert "self._team_agent_name = (session_record.get('agent_name') or '').strip()" in func_src, (
-            "团队分支必须保留 _team_agent_name 赋值"
-        )
-
-        # ③ 注册三连（会话化：join_team 的成员 id = session_id）
-        assert re.search(r"tm\.join_team\(\s*window_id=sid", func_src), (
-            "必须调用 tm.join_team(window_id=sid, ...) 按会话 id 重新登记成员"
-        )
-        assert re.search(r"self\._start_team_watcher\s*\(\s*\)", func_src), "必须启动邮箱 watcher"
-        assert re.search(r"self\._sync_active_windows_to_team_manager\s*\(\s*\)", func_src), (
-            "必须同步活跃会话集合（防 _cleanup_stale_members 误清）"
-        )
-
-        # ④ 注册受 sid + agent_name 守卫（普通会话 / 无 agent 时不注册）
-        assert re.search(r"if\s+sid\s+and\s+self\._team_agent_name", func_src), (
-            "注册必须受 `if sid and self._team_agent_name` 守卫"
-        )
+        inst._start_team_watcher.assert_called_once_with()
+        inst._sync_active_windows_to_team_manager.assert_called_once_with()
+        assert (inst._team_run_id, inst._team_name, inst._team_agent_name) == ("run-1", "demo", "review")
 
     @staticmethod
     def _make_window_stub():
@@ -1559,7 +1379,7 @@ class TestHistorySessionRestoreRegistersTeamMember:
         """隔离 TeamManager 数据目录 + Settings 单例依赖。"""
         from types import SimpleNamespace
 
-        from plugins.tool_runtime.team import team_manager as tm_mod
+        from plugins.tool_backend.team import team_manager as tm_mod
 
         def _real_get_instance(cls):
             if cls._instance is None:
@@ -1576,7 +1396,9 @@ class TestHistorySessionRestoreRegistersTeamMember:
 
         monkeypatch.setattr(mw, "_cleanup_global_lru_caches", lambda: None)
         monkeypatch.setattr(
-            mw, "base_settings", lambda: SimpleNamespace(llm_primary_agent=SimpleNamespace(value="build")),
+            mw,
+            "base_settings",
+            lambda: SimpleNamespace(llm_primary_agent=SimpleNamespace(value="build")),
         )
         return mw, tm_mod
 
@@ -1688,6 +1510,7 @@ class TestHistorySessionRestoreRegistersTeamMember:
         assert not inst._start_team_watcher.called, "已注册且 agent 一致时不得重复启动 watcher"
         assert not inst._sync_active_windows_to_team_manager.called, "已注册且 agent 一致时不得重复同步"
 
+
 # ══════════════════════════════════════════════════════════
 # 15. 回归：团队邮件发件人角色（build 固化 bug）
 # ══════════════════════════════════════════════════════════
@@ -1701,22 +1524,22 @@ class TestTeamMailSenderRoleGuard:
     1. _join_new_window_for_template（300ms 回调）→ _on_agent_changed 有
        `not self.backend.chat_engine` 守卫，而 ChatEngine 是 400ms 延迟创建，
        回调时必然未就绪 → 提前 return → switch_agent/set_team_context 未写入正确角色；
-    2. _deferred_create_tool_executor 默认 agent = list_agents()[0]（恰为 build）；
+    2. _deferred_create_tool_resources 默认 agent = list_agents()[0]（恰为 build）；
     3. _load_agent_list 无按钮组分支用默认 _current_agent（"build"）二次覆盖。
-    修复：① join 轮询补查 chat_engine；② _load_agent_list 团队窗口优先取
-    _team_agent_name（AST 静态校验防回退，与文件既有风格一致）。
+    会话化后，成员会话引擎沿用会话角色，窗口加载列表时团队角色优先。
     """
-
-    def _read_main_widget_src(self) -> str:
-        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
-        return src.read_text(encoding="utf-8")
 
     def test_join_poll_waits_chat_engine(self):
         """会话化：成员会话引擎按会话角色/团队策略组装（不再需要延迟轮询窗口就绪）。"""
         import ast
 
         backend_src = (
-            Path(__file__).resolve().parent.parent.parent / "plugins" / "conversation_engine" / "core" / "conversation" / "backend.py"
+            Path(__file__).resolve().parent.parent.parent
+            / "plugins"
+            / "session_backend"
+            / "core"
+            / "conversation"
+            / "backend.py"
         ).read_text(encoding="utf-8")
         tree = ast.parse(backend_src)
         target = None
@@ -1731,34 +1554,40 @@ class TestTeamMailSenderRoleGuard:
         # 会话自带角色（metadata.agent）→ 引擎角色（团队角色随会话走，不依赖窗口切换时序）
         assert "session_agent" in src
 
-    def test_load_agent_list_prefers_team_agent(self):
-        """_load_agent_list 无按钮组分支：团队窗口优先用 _team_agent_name，禁止回退 build。"""
-        import ast
+    @pytest.mark.parametrize(
+        ("team", "current", "expected"), [("review", "build", "review"), ("", "plan", "plan"), ("", None, "build")]
+    )
+    def test_load_agent_list_prefers_team_agent(self, team, current, expected):
+        """团队角色优先，其次沿用当前角色，未指定时才回退 build。"""
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
-        tree = ast.parse(self._read_main_widget_src())
-        target = None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_load_agent_list":
-                target = node
-                break
-        assert target is not None, "缺少 _load_agent_list"
-        src = ast.unparse(target)
-        # 团队角色必须是 _current_agent 的优先来源
-        assert "_team_agent_name" in src
-        # 仍保留 build 兜底（非团队窗口），但只能作为最后回退
-        assert '"build"' in src or "'build'" in src
+        win = SimpleNamespace(backend=Mock(engine_state=None), _team_agent_name=team)
+        if current is not None:
+            win._current_agent = current
+        OpenAIChatToolWindow._load_agent_list(win)
+        assert win._current_agent == expected
+        win.backend.set_current_agent.assert_called_once_with(expected)
 
-    def test_on_agent_changed_guard_kept(self):
-        """_on_agent_changed 的 chat_engine 守卫必须保留（错误 agent 不得提前写入状态）。"""
-        import ast
+    @pytest.mark.parametrize("defer", [True, False])
+    def test_on_agent_changed_guard_kept(self, defer):
+        """引擎未就绪不写当前角色。就绪后切换一次并清空待处理状态。"""
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
-        tree = ast.parse(self._read_main_widget_src())
-        target = None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_on_agent_changed":
-                target = node
-                break
-        assert target is not None, "缺少 _on_agent_changed"
-        src = ast.unparse(target)
-        assert "engine_state" in src
-        assert "switch_agent" in src
+        win = SimpleNamespace(
+            backend=Mock(engine_state=None),
+            _current_agent="build",
+            _pending_agent_switch=None,
+            _update_agent_status=Mock(),
+            _invalidate_welcome_card=Mock(),
+            _displayed_session_id="session",
+        )
+        OpenAIChatToolWindow._on_agent_changed(win, "review", defer=defer)
+        assert win._current_agent == "build"
+        assert win._pending_agent_switch == ("review" if defer else None)
+        win.backend.switch_agent.assert_not_called()
+
+        win.backend.engine_state = object()
+        OpenAIChatToolWindow._on_agent_changed(win, "review", defer=defer)
+        assert win._current_agent == "review"
+        assert win._pending_agent_switch is None
+        win.backend.switch_agent.assert_called_once_with("review")

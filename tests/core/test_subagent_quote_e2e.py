@@ -6,12 +6,12 @@ from pathlib import Path
 import pytest
 from PyQt5.QtWidgets import QApplication
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.conversation.message_content import (
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.message_content import (
     get_user_round_ranges,
     group_messages_for_display,
 )
-from plugins.conversation_engine.core.conversation.message_merge import merge_worker_messages
+from plugins.session_backend.core.conversation.message_merge import merge_worker_messages
 
 ROOT = Path(__file__).resolve().parents[2]
 

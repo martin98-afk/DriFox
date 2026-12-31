@@ -120,4 +120,4 @@ class TaskStateTier:
 
 
 def register(registry):
-    registry.register(TaskStateTier())
+    registry["context.tier.register"](TaskStateTier())

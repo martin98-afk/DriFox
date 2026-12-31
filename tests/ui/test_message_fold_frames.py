@@ -23,6 +23,7 @@ def test_fold_keeps_last_line_at_footer(ui_app, qtbot):
     card.start_streaming_anim()
     card.append_text("本轮回复。")
     card.finish_streaming()
+    qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready))
     viewer = card.viewer
     js = viewer._run_js_sync
     qtbot.waitUntil(lambda: bool(viewer._is_js_ready and js("document.body.textContent.includes('本轮回复')")))

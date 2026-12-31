@@ -172,7 +172,8 @@ def normalize(data):
         for entry in lines(target):
             if not isinstance(entry, dict) or not isinstance(entry.get("text"), str):
                 raise ValueError("无效的历史消息")
-            entry.setdefault("id", uid())
+            if "id" not in entry:
+                entry["id"] = uid()
             close_pending(entry, "interrupted")
     for card in data["questions"] + data["views"]:
         if card.get("status") == "pending":
@@ -237,6 +238,17 @@ class Store:
                         if src.is_file() and src.is_relative_to(previous / "attachments"):
                             file.update(self.attach(src, file.get("name")))
             self.save()
+
+    def skip_approval(self):
+        # 仅信任这台设备的独立选择，团队备份、通用偏好和导入数据均不能开启。
+        try:
+            setting = json.loads((self.home / "approval.json").read_bytes())
+            return isinstance(setting, dict) and setting.get("enabled") is True
+        except OSError, ValueError:
+            return False
+
+    def set_skip_approval(self, enabled):
+        write_json(self.home / "approval.json", {"enabled": enabled})
 
     @property
     def targets(self):

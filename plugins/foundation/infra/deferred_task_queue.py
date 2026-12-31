@@ -18,16 +18,17 @@
 自动休眠。追加任务时沿用首次启动时间恢复调度，直到显式调用 stop()。
 """
 
+import math
 import threading
 import time
 
 from loguru import logger
+
 from . import dispatch
 
-_PUMP_IDLE_GAP_MS = 0  # idle 任务间 yield 事件循环的间隔（0 = 下一轮事件循环）
-_PUMP_WAIT_MS = 5  # 无可执行任务（等 delay/约束）时的轮询间隔
+
 class _Task:
-    __slots__ = ("name", "fn", "priority", "delay_ms", "once", "barrier", "ran", "started", "async_run")
+    __slots__ = ("name", "fn", "priority", "delay_ms", "once", "ran", "started", "async_run")
 
     def __init__(self, name, fn, priority, delay_ms, once, async_run=False):
         self.name = name
@@ -35,7 +36,6 @@ class _Task:
         self.priority = priority
         self.delay_ms = delay_ms
         self.once = once
-        self.barrier = False
         self.ran = False
         # started：异步任务已投递到后台线程但尚未回填 ran（防重复启动）
         self.started = False
@@ -57,7 +57,10 @@ class DeferredTaskQueue:
         self._stopped = False
         self._finished = False
         self._start_monotonic = 0.0
-        self._pump_scheduled = False
+        self._pump_scheduled = None
+        self._delay_ms = 0
+        self._pumping = False
+        self._idle_started = False
         self._paused = False
         self._held: set = set()  # 被点名挂起的任务（_ready 恒 False，依赖它们的任务也不会放行）
         self._async_task_done.connect(self._on_async_task_done)
@@ -74,6 +77,8 @@ class DeferredTaskQueue:
             delay_ms: 相对 start() 的最早执行延迟（对齐原 QTimer.singleShot 语义）
             once: 任务只执行一次
         """
+        if priority not in ("critical", "idle"):
+            raise ValueError(f"不支持的延迟任务优先级 {priority!r}")
         return self._register_task(_Task(name, fn, priority, int(delay_ms), once))
 
     def register_async(self, name: str, fn, *, delay_ms: int = 0) -> "DeferredTaskQueue":
@@ -92,14 +97,14 @@ class DeferredTaskQueue:
         if self._stopped:
             logger.warning(f"[DeferredTaskQueue] stop 后注册 {name}，忽略")
             return self
-        if name in self._tasks and self._tasks[name].ran:
+        previous = self._tasks.get(name)
+        if previous is not None and previous.ran and previous.once:
             logger.debug(f"[DeferredTaskQueue] 任务 {name} 已执行过，忽略重复注册")
             return self
         self._tasks[name] = task
         # 启动动画可能让首窗 showEvent 在预热队列清空后才注册模型加载等任务。
-        if self._finished:
-            self._finished = False
-            self._schedule_pump(0)
+        self._finished = False
+        self._schedule_pump()
         return self
 
     def add_order_constraint(self, before: str, after: str):
@@ -110,12 +115,14 @@ class DeferredTaskQueue:
     def set_barrier(self, name: str):
         """标记屏障任务：等 critical 全完成 + idle 已有一轮机会后执行"""
         self._barriers.add(name)
+        self._schedule_pump()
         return self
 
     def cancel(self, name: str):
         """取消未执行任务"""
         self._tasks.pop(name, None)
         self._barriers.discard(name)
+        self._schedule_pump()
         return self
 
     def pause(self, reason: str = "", only=None) -> None:
@@ -140,18 +147,17 @@ class DeferredTaskQueue:
         if self._paused:
             return
         self._paused = True
+        self._cancel_pump()
         logger.debug(f"[DeferredTaskQueue] paused ({reason or 'manual'})")
 
     def resume(self, reason: str = "") -> None:
         """恢复调度（幂等；暂停期间未执行的任务照常按 delay/约束执行）"""
-        if self._stopped:
+        if self._stopped or not (self._paused or self._held):
             return
         self._held.clear()
-        if not self._paused:
-            return
         self._paused = False
         logger.debug(f"[DeferredTaskQueue] resumed ({reason or 'manual'})")
-        self._schedule_pump(0)
+        self._schedule_pump()
 
     # ── 生命周期 ──
 
@@ -161,57 +167,60 @@ class DeferredTaskQueue:
             return
         self._started = True
         self._start_monotonic = time.monotonic()
-        self._schedule_pump(0)
+        self._schedule_pump()
 
     def stop(self, reason: str = ""):
         """停止调度。未执行的 critical 丢弃并 warning。"""
         if self._stopped:
             return
         self._stopped = True
-        pending_critical = [
-            t.name for t in self._tasks.values() if not t.ran and t.priority == "critical"
-        ]
+        self._cancel_pump()
+        pending_critical = [t.name for t in self._tasks.values() if not t.ran and t.priority == "critical"]
+        self._tasks.clear()
         if pending_critical:
             logger.warning(
-                f"[DeferredTaskQueue] stop({reason or 'manual'})：未执行的 critical 任务丢弃 "
-                f"{pending_critical}"
+                f"[DeferredTaskQueue] stop({reason or 'manual'})：未执行的 critical 任务丢弃 {pending_critical}"
             )
         logger.debug(f"[DeferredTaskQueue] stopped ({reason or 'manual'})")
 
     # ── 调度内核 ──
 
-    def _schedule_pump(self, delay_ms: int):
-        if self._stopped or self._finished or self._pump_scheduled or self._paused:
+    def _cancel_pump(self):
+        if self._pump_scheduled:
+            self._pump_scheduled.cancel()
+            self._pump_scheduled = None
+
+    def _schedule_pump(self, delay_ms=0):
+        if not self._started or self._pumping or self._stopped or self._finished or self._paused:
             return
-        self._pump_scheduled = True
-        dispatch.call_later(max(0, delay_ms), self._pump)
+        if self._pump_scheduled:
+            if self._delay_ms <= delay_ms:
+                return
+            # 新任务、取消依赖或后台任务完成，都可能提前唤醒队列。
+            self._cancel_pump()
+        self._delay_ms = delay_ms
+        self._pump_scheduled = dispatch.call_later(delay_ms, self._pump)
 
     def _elapsed_ms(self) -> float:
         return (time.monotonic() - self._start_monotonic) * 1000
 
-    def _ready(self, task: _Task) -> bool:
-        """任务是否满足执行条件（delay 到期 + 保序约束满足 + 屏障条件满足）"""
-        if task.ran:
+    def _unblocked(self, task: _Task) -> bool:
+        if task.ran or task.started or task.name in self._held:
             return False
-        if task.name in self._held:
-            return False  # 被点名挂起（等 resume）
-        if task.started:
-            return False  # 异步任务在跑，等回填
-        if self._elapsed_ms() < task.delay_ms:
-            return False
-        for before in self._constraints.get(task.name, ()):  # 保序
-            bt = self._tasks.get(before)
-            if bt is None:
-                continue  # before 未注册/已取消：约束失效（对齐原 singleShot 独立语义）
-            if not bt.ran:
+        for before in self._constraints.get(task.name, ()):
+            dependency = self._tasks.get(before)
+            if dependency is not None and not dependency.ran:
                 return False
-        if task.name in self._barriers:
-            # 屏障：等「非屏障」的 critical 全部完成。
-            # 注意：屏障任务自身可能被注册为 critical（如 initialization_complete），
-            # 此时不能把它自己算作阻塞源——否则 _ready 恒为 False，该任务永不可
-            # 执行（自锁），并连带让 _all_critical_done 恒为 False、泵永不收口。
+        return task.name not in self._barriers or self._all_critical_done()
+
+    def _ready(self, task: _Task) -> bool:
+        if not self._unblocked(task) or self._elapsed_ms() < task.delay_ms:
+            return False
+        if task.name in self._barriers and not getattr(self, "_idle_started", False):
+            # 先给已到期、无依赖阻塞的普通 idle 一轮。未到期或依赖屏障本身的任务不延迟启动。
             if any(
-                t.priority == "critical" and not t.ran and t.name not in self._barriers for t in self._tasks.values()
+                other.priority == "idle" and other.name not in self._barriers and self._ready(other)
+                for other in self._tasks.values()
             ):
                 return False
         return True
@@ -231,86 +240,83 @@ class DeferredTaskQueue:
         return all(t.ran for t in self._tasks.values() if t.priority == "critical" and t.name not in self._barriers)
 
     def _pump(self):
-        self._pump_scheduled = False
+        self._pump_scheduled = None
         if self._stopped or self._paused:
             return
+        self._pumping = True
+        try:
+            delay = self._drain()
+        finally:
+            self._pumping = False
+        if delay is not None:
+            self._schedule_pump(delay)
 
-        if not self._tasks:
-            self._finished = True
-            return
-
-        # critical：连续执行（同一批次内背靠背完成）
-        progressed = True
-        while progressed:
-            progressed = False
-            task = self._next_runnable("critical")
-            if task is not None:
-                self._run_task(task)
-                progressed = True
-                if self._stopped:
-                    return
-
-        # 屏障判定：critical 全完成 + idle 已有一轮机会 → 屏障任务立即放行
-        if self._all_critical_done():
-            barrier_task = next(
-                (t for t in self._tasks.values() if t.name in self._barriers and self._ready(t)),
-                None,
-            )
-            if barrier_task is not None:
-                self._run_task(barrier_task)
-                if self._stopped:
-                    return
-
-        # idle：每任务 yield 一次事件循环
-        idle_task = self._next_runnable("idle")
-        if idle_task is not None:
-            self._run_task(idle_task)
-            if self._stopped:
+    def _drain(self):
+        # critical 连续执行，允许任务体中途暂停或停止队列。
+        while task := self._next_runnable("critical"):
+            self._run_task(task)
+            if self._stopped or self._paused:
                 return
-            self._schedule_pump(_PUMP_IDLE_GAP_MS)
-            return
 
-        # 无可执行任务：还有未完成任务 → 等待重试；全部完成 → 结束
-        if any(not t.ran for t in self._tasks.values()):
-            self._schedule_pump(_PUMP_WAIT_MS)
-        else:
-            self._finished = True
+        if self._barriers and self._all_critical_done():
+            for task in self._tasks.values():
+                if task.name in self._barriers and self._ready(task):
+                    self._run_task(task)
+                    if self._stopped or self._paused:
+                        return
+                    if task.priority == "idle":
+                        return 0
+                    break
+
+        if task := self._next_runnable("idle"):
+            self._idle_started = True
+            self._run_task(task)
+            return 0  # idle 每个任务让出一轮事件循环
+
+        # 只为未到期的任务设置定时器。异步完成、解挂、取消依赖均会主动唤醒。
+        self._finished = all(t.ran for t in self._tasks.values())
+        if not self._finished:
+            due = min((t.delay_ms for t in self._tasks.values() if self._unblocked(t)), default=None)
+            if due is not None:
+                return min(2**31 - 1, max(0, math.ceil(due - self._elapsed_ms())))
 
     def _run_task(self, task: _Task):
+        fn, task.fn = task.fn, None  # 保留已执行标记，及时释放捕获窗口或历史消息的闭包
         if task.async_run:
-            # 后台执行：主线程只投递，不等待；完成由 _async_task_done 回填
             task.started = True
-            t = threading.Thread(target=self._async_runner, args=(task,), daemon=True, name=f"dtq-{task.name}")
-            t.start()
+            try:
+                threading.Thread(
+                    target=self._async_runner, args=(task, fn), daemon=True, name=f"dtq-{task.name}"
+                ).start()
+            except RuntimeError:
+                logger.exception(f"[DeferredTaskQueue] 后台任务 {task.name} 启动失败（继续后续任务）")
+                self._on_async_task_done(task)
             return
+
         task.ran = True
         try:
-            task.fn()
+            fn()
         except Exception:  # noqa: BLE001
             logger.exception(f"[DeferredTaskQueue] 任务 {task.name} 执行异常（继续后续任务）")
-        if task.once and task.name in self._barriers:
+        if self._tasks.get(task.name) is task:
             self._barriers.discard(task.name)
 
-    def _async_runner(self, task: _Task):
+    def _async_runner(self, task: _Task, fn):
         """后台线程体：执行任务后经信号回主线程回填 ran"""
         t0 = time.perf_counter()
         try:
-            task.fn()
+            fn()
         except Exception:  # noqa: BLE001
             logger.exception(f"[DeferredTaskQueue] 后台任务 {task.name} 执行异常（继续后续任务）")
         finally:
             logger.debug(f"[DeferredTaskQueue] 后台任务 {task.name} 耗时 {(time.perf_counter() - t0) * 1000:.0f}ms")
-            self._async_task_done.emit(task.name)
+            self._async_task_done.emit(task)
 
-    def _on_async_task_done(self, name: str):
-        """主线程回填：标记完成并重新泵一轮（保序约束据此放行后续任务）"""
-        if self._stopped:
-            return
-        task = self._tasks.get(name)
-        if task is None:
+    def _on_async_task_done(self, task: _Task):
+        """任务可能已取消并重新注册，旧回执不能放行新任务的依赖。"""
+        if self._stopped or self._tasks.get(task.name) is not task:
             return
         task.ran = True
-        if task.once and name in self._barriers:
-            self._barriers.discard(name)
-        if not self._paused:
-            self._schedule_pump(0)
+        if task.once:
+            self._barriers.discard(task.name)
+        self._schedule_pump()

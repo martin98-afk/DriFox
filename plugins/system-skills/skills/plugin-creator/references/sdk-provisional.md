@@ -4,8 +4,6 @@
 
 - `Action`
 - `AgentRuntime`
-- `AgentStep`
-- `AgentTurn`
 - `AppIcon`
 - `BaseSettingsCard`
 - `BodyLabel`
@@ -72,13 +70,13 @@
 - `LoopState`
 - `LoopTimer`
 - `MODEL_TIERS`
-- `MODES`
 - `MainTimer`
 - `MaskDialogBase`
 - `McpListBridge`
 - `Member`
 - `MessageCard`
 - `ModelPickerRow`
+- `OAuthCache`
 - `PasswordLineEdit`
 - `PluginChangedEvent`
 - `PluginConfigForm`
@@ -99,6 +97,8 @@
 - `RenderCtx`
 - `ResponseTimeout`
 - `RotatingIcon`
+- `RuntimeServices`
+- `RuntimeSession`
 - `STAGE_INGEST`
 - `STAGE_SEND`
 - `STAGE_UI`
@@ -110,6 +110,7 @@
 - `SerializeResult`
 - `ServiceEvent`
 - `ServoView`
+- `SessionRuntimeProvider`
 - `SessionStartEvent`
 - `SettingsWebPage`
 - `SimpleCardWidget`
@@ -213,12 +214,12 @@
 - `require_stream_finish`
 - `resolve_transport_target`
 - `rgba_to_qcolor`
+- `service_caller`
 - `settings_document`
 - `show_diff_viewer`
 - `smart_decode`
 - `stable_text_hue`
 - `style_if_changed`
-- `title_job`
 - `trace_enabled`
 - `usage_field_value`
 - `user_text`

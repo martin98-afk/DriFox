@@ -32,7 +32,7 @@ def _clean_meta(data: Any) -> Dict[str, str]:
     if "<think" in body.lower():
         from drifox_zero.sdk import use
 
-        body = use("service.conversation_engine:subagent_worker").visible_reply(body) or "无执行结果"
+        body = use("service.runtime_service:delegation").visible_reply(body) or "无执行结果"
     thread_id = str(data.get("thread_id") or "").strip()
     turn_id = str(data.get("turn_id") or "").strip()
     event_id = str(data.get("event_id") or "").strip()
@@ -99,7 +99,7 @@ def handle_open_session(content: str, ctx: Optional[Dict[str, Any]] = None) -> N
         return
 
     # 若 content 是带 JSON 结构的兼容入参，也能解出 ID 和备援 thread_id
-    thread_id = ""
+    thread_id = token  # 早期投递只有一个纯文本线程 ID。
     label = "子代理"
     if token.startswith("{"):
         try:
@@ -122,7 +122,7 @@ def handle_open_session(content: str, ctx: Optional[Dict[str, Any]] = None) -> N
     cap_fn = globals().get("_caps_for") or _defaults
     data = None
     if manager is not None and hasattr(manager, "get_task_logs"):
-        for cand in [token, thread_id]:
+        for cand in dict.fromkeys((token, thread_id)):
             if not cand:
                 continue
             got = manager.get_task_logs(cand)
@@ -140,6 +140,8 @@ def handle_open_session(content: str, ctx: Optional[Dict[str, Any]] = None) -> N
                 for t in tasks:
                     if str(t.get("thread_id") or "") == thread_id:
                         cand = str(t.get("task_id") or "")
+                        if not cand or cand in (token, thread_id):
+                            continue
                         got = manager.get_task_logs(cand)
                         if got and got.get("found"):
                             data, token = got, cand
@@ -173,16 +175,18 @@ def handle_open_session(content: str, ctx: Optional[Dict[str, Any]] = None) -> N
 
 def register_mail_quote_renderer(registry: Any, get_host: Optional[Callable[[], Any]] = None) -> None:
     """在 system-subagent 的 register_ui 中调用：注册引用段渲染器与点击查看动作。"""
-    registry.register_content_renderer(
-        plugin_name="system-subagent",
-        type_name=CUSTOM_TYPE,
+    registry["ui.slots"](
+        "register",
+        slot="message:content",
+        entry_id=CUSTOM_TYPE,
         render_func=render_subagent_mail_quote,
         priority=20,
         metadata={"description": "子代理发给主智能体消息的内联引用段"},
     )
-    registry.register_welcome_action(
-        plugin_name="system-subagent",
-        action=ACTION_NAME,
+    registry["ui.slots"](
+        "register",
+        slot="welcome:action",
+        entry_id=ACTION_NAME,
         handler=handle_open_session,
         metadata={"description": "子代理消息面引用段「查看子会话」"},
     )

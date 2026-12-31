@@ -111,6 +111,26 @@ def test_shortcut_filter_preserves_rows_and_matches_displayed_text(qtbot, monkey
     assert not first.isHidden() and not second.isHidden()
 
 
+def test_shortcut_search_uses_sidebar_words_and_exact_modifiers(qtbot, monkeypatch):
+    cards = _load_cards()
+    card = cards.ShortcutManagerCard(embedded=True)
+    qtbot.addWidget(card)
+    monkeypatch.setattr(card, "_get_customized_names", lambda: set())
+    monkeypatch.setattr(cards, "_display_keys", lambda value: {"Ctrl+N": "⌘N", "Ctrl+Shift+N": "⇧⌘N"}[value])
+    card._all_commands = [
+        {"name": "new", "description": "新建会话", "shortcut": "Ctrl+Shift+N"},
+        {"name": "new-window", "description": "新建窗口", "shortcut": "Ctrl+N"},
+    ]
+    card._render_list()
+    new, window = card._rows
+    for query in ("新建对话", "新建 聊天", "Command + Shift + N", "⇧⌘N", "shift+ctrl+n"):
+        card._search.setText(query)
+        assert not new.isHidden() and window.isHidden()
+    for query in ("Cmd+N", "Command + N", "⌘N", "Ctrl+N"):
+        card._search.setText(query)
+        assert new.isHidden() and not window.isHidden()
+
+
 def test_shortcut_search_edits_only_unique_match_and_escape_cancels(qtbot, monkeypatch):
     from PyQt5.QtCore import QPoint, QRect, Qt
 
@@ -146,3 +166,166 @@ def test_shortcut_search_edits_only_unique_match_and_escape_cancels(qtbot, monke
     assert card._pending_cmd == "new-window"
     card._capture_popup.close()
     assert not card._pending_cmd and card._capture_popup is None
+
+
+def test_restore_shortcuts_preserves_local_commands(qtbot, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from PyQt5.QtCore import Qt
+
+    from tools.eol_guard import write_text_keep_eol
+
+    cards = _load_cards()
+    local = tmp_path / "user-custom" / "commands"
+    defaults = tmp_path / "system" / "commands"
+    local.mkdir(parents=True)
+    defaults.mkdir(parents=True)
+    builtin = "---\ndescription: 生成摘要\nshortcut: Ctrl+N\n---\n原始说明\n"
+    personal = "---\ndescription: 生成摘要\nshortcut: Ctrl+K\n---\n用户自己写的正文\n"
+    for name in ("personal", "changed", "copy"):
+        source = builtin.replace("Ctrl+N", "Ctrl+K") if name == "copy" else personal
+        write_text_keep_eol(local / f"{name}.md", source, default="\r\n")
+        if name != "personal":
+            write_text_keep_eol(defaults / f"{name}.md", builtin)
+
+    manager = SimpleNamespace(
+        is_initialized=lambda: True,
+        get_plugin_dirs_named=lambda kind: [("system", defaults), ("user-custom", local)],
+        get_command_files=lambda: list(local.glob("*.md")),
+    )
+    monkeypatch.setattr(cards, "extensions_manager", lambda: manager)
+    monkeypatch.setattr(cards, "_get_user_custom_cmd_dir", lambda: local)
+    monkeypatch.setattr(cards, "_ensure_user_custom_plugin", lambda: None)
+    monkeypatch.setattr(cards, "_is_ui_plugin_command", lambda name: False)
+    monkeypatch.setattr(cards, "_caps", lambda *_: None)
+    card = cards.ShortcutManagerCard(embedded=True)
+    qtbot.addWidget(card)
+    card._all_commands = [{"name": name, "shortcut": "Ctrl+K"} for name in ("personal", "changed", "copy")]
+    card.resize(600, 360)
+    card._render_list()
+    card.show()
+    qtbot.mouseClick(card._rows[0].edit_btn, Qt.LeftButton)
+    qtbot.keyClick(card._capture_popup, Qt.Key_B, modifier=Qt.ControlModifier)
+    assert "shortcut: Ctrl+B" in (local / "personal.md").read_text()
+    for row in card._rows:
+        qtbot.mouseClick(row.restore_btn, Qt.LeftButton)
+    expected = personal.replace("shortcut: Ctrl+K\n", "").replace("\n", "\r\n")
+    assert (local / "personal.md").read_bytes() == expected.encode()
+    assert (local / "changed.md").read_text() == personal.replace("Ctrl+K", "Ctrl+N")
+    assert not (local / "copy.md").exists()
+    assert (defaults / "copy.md").read_text() == builtin
+
+
+def test_shortcut_search_identifies_conflicts_and_customizations(qtbot, monkeypatch):
+    cards = _load_cards()
+    card = cards.ShortcutManagerCard(embedded=True)
+    qtbot.addWidget(card)
+    monkeypatch.setattr(cards, "_caps", lambda *_: None)
+    monkeypatch.setattr(card, "_get_customized_names", lambda: {"recent"})
+    card._all_commands = [
+        {"name": "new", "shortcut": "Ctrl+N"},
+        {"name": "recent", "shortcut": "Ctrl+N"},
+        {"name": "archive", "shortcut": "Ctrl+A"},
+    ]
+    card.resize(580, 280)
+    card._render_list()
+    card.show()
+    first, second, other = card._rows
+    for query in ("冲突", first._shortcut_lb.text()):
+        card._search.setText(query)
+        assert first.isVisible() and second.isVisible() and other.isHidden()
+        assert "冲突" in first._shortcut_lb.text()
+    card._search.setText("自定义")
+    assert first.isHidden() and second.isVisible() and other.isHidden()
+
+
+def test_cleanup_legacy_shortcut_only_removes_generated_template(monkeypatch, tmp_path):
+    from tools.eol_guard import write_text_keep_eol
+
+    cards = _load_cards()
+    monkeypatch.setattr(cards, "_get_user_custom_cmd_dir", lambda: tmp_path)
+    path = tmp_path / "custom__widget.md"
+    template = cards._make_minimal_cmd_file("custom:widget", "测试", "Ctrl+C")
+    write_text_keep_eol(path, template + "保留用户内容")
+    cards._cleanup_legacy_shortcut_md("custom:widget")
+    assert path.read_text().endswith("保留用户内容")
+    write_text_keep_eol(path, template)
+    cards._cleanup_legacy_shortcut_md("custom:widget")
+    assert not path.exists()
+
+
+def test_failed_ui_save_keeps_existing_fallback(monkeypatch, tmp_path):
+    cards = _load_cards()
+    monkeypatch.setattr(cards, "_get_user_custom_cmd_dir", lambda: tmp_path)
+    monkeypatch.setattr(cards, "_ensure_user_custom_plugin", lambda: None)
+    monkeypatch.setattr(cards, "_is_ui_plugin_command", lambda name: True)
+    monkeypatch.setattr(cards, "_caps", lambda cap: lambda: {"save_shortcut": lambda *_: False})
+    path = tmp_path / "ui.md"
+    original = cards._make_minimal_cmd_file("ui", "示例", "F4").encode()
+    path.write_bytes(original)
+    assert cards.ShortcutManagerCard._save_custom_shortcut(None, "ui", "", "F8") is False
+    assert path.read_bytes() == original
+
+
+def test_invalid_command_header_cannot_claim_success(monkeypatch, tmp_path):
+    cards = _load_cards()
+    monkeypatch.setattr(cards, "_get_user_custom_cmd_dir", lambda: tmp_path)
+    monkeypatch.setattr(cards, "_ensure_user_custom_plugin", lambda: None)
+    monkeypatch.setattr(cards, "_is_ui_plugin_command", lambda name: False)
+    path = tmp_path / "note.md"
+    path.write_bytes(b"---\nunfinished: true\n")
+    assert cards.ShortcutManagerCard._save_custom_shortcut(None, "note", "", "F8") is False
+    assert path.read_bytes() == b"---\nunfinished: true\n"
+
+
+def test_conflict_reassignment_rolls_back_md_if_json_cannot_commit(monkeypatch, tmp_path):
+    cards = _load_cards()
+    monkeypatch.setattr(cards, "_get_user_custom_cmd_dir", lambda: tmp_path)
+    monkeypatch.setattr(cards, "_ensure_user_custom_plugin", lambda: None)
+    monkeypatch.setattr(cards, "_is_ui_plugin_command", lambda name: name == "ui")
+    monkeypatch.setattr(cards, "_caps", lambda cap: lambda: {"save_shortcuts": lambda *_: False})
+    path = tmp_path / "custom.md"
+    original = b"---\r\nshortcut: F4\r\n---\r\nuser text\n"
+    path.write_bytes(original)
+    assert not cards._save_bindings([("custom", "", ""), ("ui", "", "F4")])
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_confirmed_transfer_updates_markdown_and_ui_once(qtbot, monkeypatch, tmp_path):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import drifox_zero.sdk as sdk
+    from plugins.qt_frontend import ui_plugin_registry as registry
+
+    cards = _load_cards()
+    folder = tmp_path / "commands"
+    folder.mkdir()
+    path = folder / "local.md"
+    path.write_bytes(b"---\r\nshortcut: Ctrl+K\r\ntype: function\r\n---\r\nbody\n")
+    config = tmp_path / "shortcuts.json"
+    config.write_bytes(b'{"before":"Ctrl+K", "other":"F9"}')
+    monkeypatch.setattr(registry, "_shortcuts_cache", None)
+    monkeypatch.setattr(registry, "_get_ui_shortcuts_file", lambda: config)
+    monkeypatch.setattr(cards, "_get_user_custom_cmd_dir", lambda: folder)
+    monkeypatch.setattr(cards, "_ensure_user_custom_plugin", lambda: None)
+    monkeypatch.setattr(cards, "_is_ui_plugin_command", lambda name: name != "local")
+    reloaded = Mock()
+    api = {"reload": reloaded, "save_shortcuts": registry.update_ui_command_shortcuts}
+    monkeypatch.setattr(cards, "_caps", lambda cap: lambda: api)
+    dialog = SimpleNamespace(confirmed=SimpleNamespace(connect=lambda fn: fn()), exec_=lambda: None)
+    monkeypatch.setattr(sdk, "ConfirmDialog", lambda **kwargs: dialog)
+    card = cards.ShortcutManagerCard(embedded=True)
+    qtbot.addWidget(card)
+    card._all_commands = [
+        {"name": "local", "shortcut": "Ctrl+K"},
+        {"name": "before", "shortcut": "Ctrl+K"},
+        {"name": "after", "shortcut": ""},
+    ]
+    card._pending_cmd = "after"
+    card._on_key_captured("Ctrl+K")
+    reloaded.assert_called_once_with()
+    assert path.read_bytes() == b"---\r\ntype: function\r\n---\r\nbody\n"
+    assert json.loads(config.read_bytes()) == {"before": "", "other": "F9", "after": "Ctrl+K"}

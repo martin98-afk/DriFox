@@ -33,7 +33,7 @@ def test_group_members_share_one_session(tmp_path):
     a = mgr.get_or_create_session(_event("u_a", "group_1", "group"))
     b = mgr.get_or_create_session(_event("u_b", "group_1", "group"))
     assert a.session_id == b.session_id
-    assert b.message_count == 1  # 首条建会话不计，第二个成员命中后 +1
+    assert b.message_count == 2  # 首条和后续消息均计入路由活跃记录
     assert a.chat_type == "group"
 
 

@@ -16,7 +16,7 @@ REVIEW_CONTROLS = r"""
     const items = all('.tree-item', tree);
     let active, bridge, channel, noticeTimer, font = 14, lineHeight = 25;
     let hits = [], hit = -1, searchTimer, match, drag, pendingScroll = false;
-    const history = [];
+    const history = [], foldThreshold = 8;
     function notice(text) {
         const node = $('.notice');
         node.textContent = text;
@@ -37,7 +37,7 @@ REVIEW_CONTROLS = r"""
             return sign + row.lastElementChild.textContent;
         });
         const unified = [], split = [], changes = [], old = new Map(), newer = new Map();
-        let a = 1, b = 1, delta = 0;
+        let a = 1, b = 1, delta = 0, contextLines = 0, canFold = false;
         function cell(i, side) {
             const n = data ? (side === 'old' ? a++ : b++) :
                 Number(block.firstElementChild.children[i].children[side === 'old' ? 0 : 1].textContent);
@@ -47,7 +47,7 @@ REVIEW_CONTROLS = r"""
         }
         function add(list, left, right, type, change) {
             const layout = list === unified ? 'unified' : 'split';
-            const row = {left, right, type, change, pos:list.length};
+            const row = {left, right, type, change, visible:list.length};
             list.push(row);
             if (left) left[layout] = row;
             if (right) right[layout] = row;
@@ -56,12 +56,14 @@ REVIEW_CONTROLS = r"""
         for (let i=0; i<lines.length;) {
             const text = lines[i];
             if (text.startsWith('@@')) {
+                contextLines = 0;
                 const m = text.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/);
                 if (m) { a = Number(m[1]); b = Number(m[2]); }
                 add(unified, null, null, 'header');
                 add(split, null, null, 'header');
                 i++;
             } else if (text[0] === '-' || text[0] === '+') {
+                contextLines = 0;
                 const change = {id:changes.length, old:[], new:[], delta};
                 changes.push(change);
                 while (i<lines.length && lines[i][0] === '-') {
@@ -80,6 +82,7 @@ REVIEW_CONTROLS = r"""
                     add(split, l, r, !l ? 'added' : !r ? 'deleted' : 'modified', change);
                 }
             } else {
+                if (++contextLines>=foldThreshold) canFold = true;
                 const l = cell(i, 'old'), r = cell(i, 'new');
                 if (data && !text.startsWith(' ')) {
                     old.delete(l.n); newer.delete(r.n);
@@ -90,40 +93,48 @@ REVIEW_CONTROLS = r"""
                 i++;
             }
         }
-        Object.assign(file, {index, block, rows:{unified,split}, changes, old, newer, dynamic:!!data,
-            current:-1, notes:new Map(), folds:new Map(), views:{}, undone:new Set()});
+        Object.assign(file, {index, block, rows:{unified,split}, changes, old, newer, dynamic:!!data, canFold, views:{}});
+        if (!file.notes) {
+            Object.assign(file, {current:-1, notes:new Map(), folds:new Map(), undone:new Set()});
+        } else {
+            const point = p => p && unified[p.source][p.side==='old' ? 'left' : 'right'];
+            file.anchor.point = point(file.anchor.point);
+            file.currentPoint = point(file.currentPoint);
+            file.last = point(file.last);
+        }
         return file;
     }
-    function rowHtml(row, lang) {
+    function rowHtml(row, lang, pairs) {
         if (row.type === 'header') return window._cv === 'split' ?
             '<div class="ds-pair hh" data-type="hunk-header"></div>' : '<div class="du-row hh" data-type="hunk-header"></div>';
         const l = row.left, r = row.right;
+        const highlight = text => hlTok(text,lang);
         function code(c) {
             if (!c) return '';
-            if (c.html !== undefined) return c.html;
             const pair = c.split;
-            const highlight = text => hlTok(text,lang);
-            if (pair.left && pair.right && pair.type === 'modified') {
-                const part = wd(pair.left.text, pair.right.text, highlight);
-                pair.left.html = part.o; pair.right.html = part.n;
-            } else {
-                c.html = highlight(c.text);
-                if (pair.type === 'context') pair.left.html = pair.right.html = c.html;
+            if (pair.type!=='modified') return highlight(c.text);
+            let part = pairs.get(pair);
+            if (!part) {
+                part = wd(pair.left.text, pair.right.text, highlight);
+                pairs.set(pair,part);
             }
-            return c.html;
+            return c===pair.left ? part.o : part.n;
         }
         if (window._cv === 'unified') return uRow(l?.n,r?.n,code(r || l),row.type);
         const kind = {modified:'mod',deleted:'del',added:'add',context:'ctx'}[row.type];
-        return sPair(kind,l?.n,r?.n,code(l),code(r),row.type);
+        const left = code(l);
+        return sPair(kind,l?.n,r?.n,left,row.type==='context' ? left : code(r),row.type);
     }
     function visibleRows(file, layout) {
-        const rows = file.rows[layout], visible = [];
+        const rows = file.rows[layout];
+        if (!file.canFold) return rows;
+        const visible = [];
         for (let i=0; i<rows.length;) {
             if (rows[i].type !== 'context') { visible.push(rows[i++]); continue; }
             const start = i;
             while (i < rows.length && rows[i].type === 'context') i++;
             const end = i, size = end - start;
-            if (size < 8) { visible.push(...rows.slice(start,end)); continue; }
+            if (size < foldThreshold) { visible.push(...rows.slice(start,end)); continue; }
             const key = rows[start].right.source;
             if (!file.folds.has(key)) file.folds.set(key, {
                 head:start && rows[start-1].type !== 'header' ? 3 : 0,
@@ -134,11 +145,11 @@ REVIEW_CONTROLS = r"""
             for (let j=start; j<end; j++) {
                 const row = rows[j];
                 row.fold = fold;
+                row.visible = -1;
                 if (file.expanded || fold.open || j<from || j>=to) visible.push(row);
                 else if (j === from) visible.push({type:'fold', fold, count:to-from, left:row.left, right:row.right});
             }
         }
-        rows.forEach(row => row.visible = -1);
         visible.forEach((row,i) => row.visible = i);
         return visible;
     }
@@ -245,12 +256,15 @@ REVIEW_CONTROLS = r"""
             group.textContent = '';
             view.initialized = true;
         }
-        group.style.paddingTop = (Math.max(0,lo-(list[0]?.type==='header' ? 1 : 0))*lineHeight)+'px';
-        group.style.paddingBottom = ((list.length-hi)*lineHeight)+'px';
-        const batch = document.createElement('div');
+        // 用行数表达占位，缩放时缓存文件和未显示的布局也会一起更新。
+        const above = Math.max(0,lo-(list[0]?.type==='header' ? 1 : 0));
+        group.style.paddingTop = 'calc('+above+' * var(--lh))';
+        group.style.paddingBottom = 'calc('+(list.length-hi)+' * var(--lh))';
         const missing = rows.filter(row => row.type !== 'fold' && !mounted.has(row) && !view.nodes.has(row));
         if (missing.length) {
-            batch.innerHTML = missing.map(row => rowHtml(row,active.block.dataset.lang)).join('');
+            // 词级高亮只在同一批次的两侧共享，避免浏览完整个文件后仍保留每行 HTML。
+            const batch = document.createElement('div'), pairs = new Map(), lang = active.block.dataset.lang;
+            batch.innerHTML = missing.map(row => rowHtml(row,lang,pairs)).join('');
             for (const row of missing) {
                 const el = batch.firstElementChild;
                 el.remove();
@@ -346,43 +360,6 @@ REVIEW_CONTROLS = r"""
         thumb.style.height = Math.min(100,100*scroll.clientHeight/height)+'%';
         thumb.style.top = (100*scroll.scrollTop/height)+'%';
     }
-    function rowPos(row) {
-        const view = active.view;
-        const sr = scroll.getBoundingClientRect();
-        const el = view.mounted.get(row);
-        if (el) {
-            const r = el.getBoundingClientRect();
-            return {top:r.top-sr.top+scroll.scrollTop, bottom:r.bottom-sr.top+scroll.scrollTop};
-        }
-        // 虚拟滚动只挂载视口附近的行，其余以已挂载行为锚按行高外推；隐藏的 hunk 头没有高度。
-        const lo = view.lo ?? 0, hi = view.hi ?? 0;
-        if (!view.virtual) {
-            const top = view.group.getBoundingClientRect().top-sr.top+scroll.scrollTop+row.visible*lineHeight;
-            return {top, bottom:top+lineHeight};
-        }
-        if (row.visible < lo) {
-            const anchor = view.mounted.get(view.list[lo]);
-            const base = anchor ? anchor.getBoundingClientRect().top : view.group.getBoundingClientRect().top;
-            const top = base-sr.top+scroll.scrollTop-(lo-row.visible)*lineHeight;
-            return {top, bottom:top+lineHeight};
-        }
-        let bottom = -Infinity;
-        for (const node of view.mounted.values()) {
-            bottom = Math.max(bottom, node.getBoundingClientRect().bottom-sr.top+scroll.scrollTop);
-        }
-        const top = bottom + (row.visible-hi)*lineHeight;
-        return {top, bottom:top+lineHeight};
-    }
-    function spanOf(rows) {
-        let top = Infinity, bottom = -Infinity;
-        for (const row of rows) {
-            if (!row || row.visible < 0) continue;
-            const pos = rowPos(row);
-            top = Math.min(top, pos.top);
-            bottom = Math.max(bottom, pos.bottom);
-        }
-        return isFinite(top) ? {top, height:Math.max(1, bottom-top)} : null;
-    }
     function rowAtContentY(y) {
         const view = active.view, list = view.list;
         if (!list.length) return null;
@@ -408,11 +385,23 @@ REVIEW_CONTROLS = r"""
         const pixels = Math.max(1, rail.clientHeight);
         const height = Math.max(1, scroll.scrollHeight);
         const scale = Math.min(1, pixels/height);
-        const spans = [];
-        function addSpan(change, kind, span) {
-            if (!span) return;
-            const start = clamp(Math.floor(span.top*scale), 0, Math.max(0, pixels-3));
-            const end = Math.min(pixels, Math.max(start+3, Math.ceil((span.top+span.height)*scale)));
+        active.view.railHeight = height;
+        const spans = [], layout = window._cv, {group, mounted, list, lo} = active.view;
+        const offset = scroll.scrollTop - scroll.getBoundingClientRect().top;
+        const bounds = group.getBoundingClientRect();
+        // 行按文档顺序排列。可见行直接取边界，未挂载的行位于上下占位区，位置与 render 的 padding 一致。
+        function edge(row, bottom) {
+            const node = mounted.get(row);
+            if (node) return node.getBoundingClientRect()[bottom ? 'bottom' : 'top'] + offset;
+            const i = row.visible + (bottom ? 1 : 0);
+            if (row.visible < lo) return bounds.top + offset + (i - (list[0].type==='header' ? 1 : 0))*lineHeight;
+            return bounds.bottom + offset - (list.length-i)*lineHeight;
+        }
+        function addSpan(change, kind, cells, from=0, to=cells.length) {
+            if (from>=to) return;
+            const top = edge(cells[from][layout], false), bottom = edge(cells[to-1][layout], true);
+            const start = clamp(Math.floor(top*scale), 0, Math.max(0, pixels-3));
+            const end = Math.min(pixels, Math.max(start+3, Math.ceil(bottom*scale)));
             const last = spans[spans.length-1];
             if (last && last.start===start && last.end===end) {
                 if (kind!==last.kind) last.kind = 'mod';
@@ -422,14 +411,14 @@ REVIEW_CONTROLS = r"""
             spans.push({start, end, kind, change});
         }
         for (const change of active.changes) {
-            if (window._cv === 'split') {
+            if (layout === 'split') {
                 const paired = Math.min(change.old.length, change.new.length);
-                addSpan(change, 'mod', spanOf(change.old.slice(0, paired).map(c => c.split)));
-                addSpan(change, 'del', spanOf(change.old.slice(paired).map(c => c.split)));
-                addSpan(change, 'add', spanOf(change.new.slice(paired).map(c => c.split)));
+                addSpan(change, 'mod', change.old, 0, paired);
+                addSpan(change, 'del', change.old, paired);
+                addSpan(change, 'add', change.new, paired);
             } else {
-                addSpan(change, 'del', spanOf(change.old.map(c => c.unified)));
-                addSpan(change, 'add', spanOf(change.new.map(c => c.unified)));
+                addSpan(change, 'del', change.old);
+                addSpan(change, 'add', change.new);
             }
         }
         marks.innerHTML = spans.map(({start, end, kind, change}) => {
@@ -464,7 +453,9 @@ REVIEW_CONTROLS = r"""
         requestAnimationFrame(() => {
             pendingScroll = false;
             if (active.view.virtual) render();
-            updateRail();
+            // 换行或评论进出视口会改变文档高度，轨道标记需与滑块一起重新定位。
+            if (active.view.railHeight!==scroll.scrollHeight) drawRail();
+            else updateRail();
         });
     });
     function updateNav() {
@@ -673,8 +664,14 @@ REVIEW_CONTROLS = r"""
                 cold.block.textContent = '';
                 cold.views = {};
                 cold.view = null;
-                for (const point of cold.old.values()) delete point.html;
-                for (const point of cold.newer.values()) delete point.html;
+                // 评论回调需要保留原始行对象。其余冷文件只保存位置和审阅状态，重访时从补丁重建。
+                if (!cold.notes.size) {
+                    const ref = p => p && {source:p.source, side:p.side};
+                    cold.anchor.point = ref(cold.anchor.point);
+                    cold.currentPoint = ref(cold.currentPoint);
+                    cold.last = ref(cold.last);
+                    cold.rows = cold.changes = cold.old = cold.newer = null;
+                }
             }
         }
     }
@@ -720,7 +717,8 @@ REVIEW_CONTROLS = r"""
         scroll.style.setProperty('--fs',font+'px');
         scroll.style.setProperty('--lh',lineHeight+'px');
         $('.zoom button:nth-child(2)').textContent = font+' px';
-        rebuild(anchor);
+        restore(anchor);
+        drawRail();
     }
     all('.zoom button').forEach((btn,i) => btn.onclick = () => zoom([font-1,14,font+1][i]));
     window.addEventListener('resize', () => {
@@ -751,11 +749,12 @@ REVIEW_CONTROLS = r"""
     function visit(i) {
         if (!hits.length) return;
         hit = (i+hits.length)%hits.length;
-        const [index,point] = hits[hit];
+        const [index,source] = hits[hit];
+        const row = model(index).rows.unified[source];
         all('.hit',scroll).forEach(el => el.classList.remove('hit'));
-        match = point;
+        match = row.right || row.left;
         select(index,true);
-        reveal(point);
+        reveal(match);
         repaint();
         $('output',find).textContent = (hit+1)+'/'+hits.length;
     }
@@ -769,14 +768,25 @@ REVIEW_CONTROLS = r"""
         const line = /^:(-?)(\d+)$/.exec(value);
         if (line) {
             const point = (line[1] ? active.old : active.newer).get(Number(line[2]));
-            if (point) hits.push([active.index,point]);
+            if (point) hits.push([active.index,point.source]);
         } else if (needle && value !== ':') {
+            const matches = (text,start=0) => (exact ? text : text.toLowerCase()).includes(needle,start);
             for (let i=0;i<files.length;i++) {
                 if (mode!==1 && i!==active.index) continue;
+                // 单栏行与原始补丁一一对应。未打开的文件只扫描行文本，命中并跳转时才创建两种布局。
+                const data = !files[i].rows && document.getElementById('ld-' + files[i].id);
+                if (data) {
+                    const lines = JSON.parse(data.textContent);
+                    for (let j=0;j<lines.length;j++) {
+                        const text = lines[j];
+                        if (!text.startsWith('@@') && matches(text, '+- '.includes(text[0]) ? 1 : 0)) hits.push([i,j]);
+                    }
+                    continue;
+                }
                 for (const row of model(i).rows.unified) {
                     if (mode===2 && row.type!=='added' || mode===3 && row.type!=='deleted') continue;
                     const p = row.right || row.left;
-                    if (p && (exact ? p.text : p.text.toLowerCase()).includes(needle)) hits.push([i,p]);
+                    if (p && matches(p.text)) hits.push([i,p.source]);
                 }
             }
         }
@@ -789,8 +799,12 @@ REVIEW_CONTROLS = r"""
     $('.find',options).onclick = () => showFind(false);
     $('.jump').onclick = () => showFind(true);
     $('.close-find').onclick = closeFind;
-    $('.forward').onclick = () => visit(hit+1);
-    $('.back',find).onclick = () => visit(hit-1);
+    function advance(step) {
+        if (searchTimer || !hits.length) search();
+        else visit(hit+step);
+    }
+    $('.forward').onclick = () => advance(1);
+    $('.back',find).onclick = () => advance(-1);
     $('.case').onclick = e => {
         e.target.setAttribute('aria-pressed',String(e.target.getAttribute('aria-pressed')!=='true'));
         search();
@@ -799,8 +813,7 @@ REVIEW_CONTROLS = r"""
     query.onkeydown = e => {
         if (e.key==='Enter' && !e.isComposing) {
             e.preventDefault();
-            if (searchTimer || !hits.length) search();
-            else visit(hit+(e.shiftKey ? -1 : 1));
+            advance(e.shiftKey ? -1 : 1);
         }
     };
 

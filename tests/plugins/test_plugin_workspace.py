@@ -93,11 +93,46 @@ else:
     assert not (base / "plugins").exists() and not list(Path.cwd().iterdir())
 
 
+def test_registration_guides_respect_entry_ownership(deployed, tmp_path, plugin_reload_host):
+    from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
+    from plugins.interaction_service import entries
+    from plugins.runtime_bridge.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+    run = runpy.run_path(str(deployed / "skills/plugin-creator/scripts/workspace.py"))["workspace"]
+    keys = ["subagent_executors", "interaction_entries"]
+    run(tmp_path, "create", "local-entries", keys)
+    draft = tmp_path / "plugin-drafts/local-entries"
+    for key in keys:
+        guide = run(tmp_path, "guide", components=[key])
+        write(draft / key / "example.py", guide.split("```python", 1)[1].split("```", 1)[0])
+    path = draft / ".drifox-plugin/plugin.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["capabilities"] = ["runtime.executor.register", "interaction.entry.register"]
+    write(path, json.dumps(manifest))
+    assert "尚未运行或安装" in run(tmp_path, "check", draft.name)
+
+    before = entries.available()
+    manager, _ = plugin_reload_host
+    info = manager._scan_one_plugin_dir(draft, "user", activate=False)
+    assert info and not info.load_blocked and set(info.components) == set(keys)
+    manager._plugins[info.name] = info
+    registry = SubAgentExecutorRegistry()
+    loader = RuntimeComponentLoader("subagent_executors", registry)
+    try:
+        assert loader.scan_roots([draft.parent]) == {draft.name}
+        assert registry.kinds() == ["local-echo"]
+        # 普通插件可以提供执行器，启动入口仍由受信服务装配。
+        assert entries.available() == before and draft.name not in before.values()
+    finally:
+        loader.unload_plugin(draft.name)
+    assert not registry.kinds()
+
+
 def test_workspace_real_tool_without_shell(deployed, tmp_path, monkeypatch):
     from drifox_zero import sdk
 
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.loaders.plugin_tool_loader import _run_register
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     registry = ToolRegistry()
     monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
@@ -135,7 +170,7 @@ def test_workspace_real_tool_without_shell(deployed, tmp_path, monkeypatch):
     missing = call(**check_chat)
     assert not missing.success and "session.command" in missing.error
     assert call(action="check", name="custom-chat").success
-    manifest["capabilities"] = ["service.desktop-studio:layout", "session.command", "session.state", "session.events"]
+    manifest["capabilities"] = ["ui.slots", "service.desktop-studio:layout", "session.command", "session.state", "session.events"]
     write(draft / ".drifox-plugin/plugin.json", json.dumps(manifest))
     assert call(**check_chat).success
     assert not call(action="create", ui="frontend", name="no-chat", components=["tools"]).success
@@ -188,3 +223,26 @@ def test_installed_creation_skills_resolve_from_bundle(deployed, monkeypatch):
         assert "plugin_workspace" in body if name != "ui-plugin-studio" else "request.json" in body
         for term in ("git clone", "python scripts/", "--host-root", "--stage", "python ../plugin-creator"):
             assert term not in body
+
+
+
+def test_atomic_layout_manifest_check(deployed, tmp_path):
+    run = runpy.run_path(str(deployed / "skills/plugin-creator/scripts/workspace.py"))["workspace"]
+    root = tmp_path / "user"
+    run(root, "create", "pure-layout", ui="desktop")
+    draft = root / "plugin-drafts/pure-layout"
+    manifest = draft / ".drifox-plugin/plugin.json"
+    data = json.loads(manifest.read_bytes())
+    write(draft / "ui/__init__.py", "def register_ui(registry): registry.mount_layout([])\n")
+    data["ui_atomic_layout"] = True
+    for grants, worker in (([], False), (["service.desktop-studio:layout", "session.state"], False),
+                           (["service.desktop-studio:layout"], True)):
+        invalid = dict(data, capabilities=grants)
+        if worker:
+            invalid["ui_worker"] = {"actions": ["run"]}
+        write(manifest, json.dumps(invalid))
+        with pytest.raises(ValueError, match="事务布局"):
+            run(root, "check", "pure-layout", ui="desktop")
+    data["capabilities"] = ["service.desktop-studio:layout"]
+    write(manifest, json.dumps(data))
+    assert "尚未运行或安装" in run(root, "check", "pure-layout", ui="desktop")

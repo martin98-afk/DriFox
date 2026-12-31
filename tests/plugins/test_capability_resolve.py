@@ -336,7 +336,8 @@ def test_declared_for_reports_manifest(reg, monkeypatch):
 
 
 def test_listener_uses_tool_owner_grants_and_tracks_revocation(reg, monkeypatch):
-    from plugins.conversation_engine import dependencies, session_events
+    from plugins.session_events import dependencies
+    from plugins.session_events import session_events
 
     def callback(event, ctx):
         return {}

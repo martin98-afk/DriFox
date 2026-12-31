@@ -17,9 +17,10 @@ def register_ui(registry) -> None:
 
     from .meeting_notes_list import MeetingNotesList
 
-    registry.register_titlebar_list(
-        plugin_name=_PLUGIN_NAME,
-        tab_id=_TAB_ID,
+    registry["ui.slots"](
+        "register",
+        slot="titlebar:list",
+        entry_id=_TAB_ID,
         label="\u4f1a\u8bae\u7eaa\u8981",
         widget_factory=lambda parent, context: MeetingNotesList(parent, context),
     )

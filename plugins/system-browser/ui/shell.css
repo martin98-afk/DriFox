@@ -31,6 +31,9 @@ input { flex:1; min-width:0; padding:0 4px; outline:none }
 #protocol { color:var(--muted); margin-right:4px }
 #protocol svg { width:14px }
 #external { color:var(--muted); height:28px; min-width:28px; padding:0 4px; flex-shrink:0 }
+#external.verify { gap:4px; padding:0 8px; border-radius:14px; color:var(--accent); background:var(--tint); font-size:.92em }
+#external.verify:hover { background:var(--accent); color:var(--surface) }
+#address:focus + #external span { display:none }
 #pick { width:32px; height:32px; min-width:32px; padding:0; border-radius:16px; color:var(--muted) }
 #pick.on { color:var(--accent); background:var(--tint) }
 #share,#menu { padding:0; min-width:32px; height:32px; border-radius:16px; color:var(--muted) }
@@ -94,6 +97,8 @@ hr { border:0; border-top:1px solid var(--border); margin:6px }
   #quick { gap:1px } .start { padding-left:18px; padding-right:18px }
 }
 @media(max-width:420px) {
+  #external.verify { padding:0 4px }
+  #external.verify span { display:none }
   .nav>button, #pick, #share, #menu { min-width:28px; width:28px; padding:0 }
   #omnibox { padding-left:6px }
   #omnibox:focus-within #protocol, #external:disabled, #pick:disabled, #share:disabled { display:none }

@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from PyQt5.QtCore import QTimer, Qt
+from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage, QInputMethodEvent
 from PyQt5.QtWidgets import QApplication
 
@@ -86,27 +86,8 @@ def test_history_search(ui_app, qtbot, ui_capture):
         qtbot.waitUntil(lambda: not editor.testAttribute(Qt.WA_InputMethodEnabled))
         window.input_area.setFocus()
         qtbot.waitUntil(lambda: tm.focusWidget() is not page.view.focusProxy())
-        picked = []
-
-        def select_search():
-            menu = QApplication.activePopupWidget()
-            if menu is None:
-                return
-            for action in menu.actions():
-                if action.text() == "搜索会话":
-                    picked.append(action.text())
-                    qtbot.mouseClick(menu, Qt.MouseButton.LeftButton, pos=menu.actionGeometry(action).center())
-                    return
-            menu.close()
-
-        timer = QTimer()
-        timer.timeout.connect(select_search)
-        timer.start(60)
-        try:
-            qtbot.mouseClick(panel._new_more_btn, Qt.MouseButton.LeftButton)
-        finally:
-            timer.stop()
-        assert picked, "更多菜单缺少搜索会话入口"
+        # 搜索靠 Escape 关闭后，再点行尾搜索按钮应重新打开（点击切换）。
+        qtbot.mouseClick(panel._history_search_btn, Qt.MouseButton.LeftButton)
         qtbot.waitUntil(lambda: tm.focusWidget() is page.view.focusProxy())
         editor = tm.focusWidget()
         qtbot.waitUntil(lambda: editor.testAttribute(Qt.WA_InputMethodEnabled))

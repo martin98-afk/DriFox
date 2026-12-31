@@ -201,7 +201,7 @@ def test_rejected_send_restores_only_unstored_input_and_keeps_new_drafts(monkeyp
         w._attachments = []
         w.input_area = SimpleNamespace(toPlainText=lambda: draft)
         w._restore_input_after_undo = Mock()
-        w.backend = Mock(engine_state=None, tool_executor=None, send_message_to_engine=Mock(return_value=False))
+        w.backend = Mock(engine_state=None, tool_resources=None, send_message_to_engine=Mock(return_value=False))
         card, user = _FakeCard(), Mock(_turn_id="send-1", _restore_on_rejection=True)
         w._current_assistant_card = card
         messages = [{"role": "user", "_turn_id": "send-1"}] if stored else []
@@ -216,3 +216,19 @@ def test_rejected_send_restores_only_unstored_input_and_keeps_new_drafts(monkeyp
             w._restore_input_after_undo.assert_not_called()
         if not stored:
             warning.assert_called_once()
+
+
+def test_late_async_rejection_cannot_roll_back_next_session(monkeypatch):
+    w = _make_widget(monkeypatch)
+    old, user, new = _FakeCard(), _FakeCard(), _FakeCard()
+    w._current_assistant_card = old
+    w.backend.engine_state.is_streaming = False
+    receipts = []
+    w.backend.send_message_to_engine = lambda *a, **kw: receipts.append(kw["_settled"])
+    _call(w, old, user)
+    assert w._is_streaming and not old.deleted and not user.deleted
+    w._current_assistant_card = new
+    w._reply_token = object()
+    receipts.pop()(False, ConnectionError("后端断开"))
+    assert old.deleted and user.deleted
+    assert w._is_streaming and w._current_assistant_card is new and not new.deleted

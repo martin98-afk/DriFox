@@ -14,6 +14,8 @@ from plugins.qt_frontend.widgets.render.blocks import RenderCtx
         '- 项目 "one"\n+ 第二项  \n\n',
         "普通段落\n\n" * 80,
         "- 普通内容\n" * 120,
+        pytest.param("段落中有表情 🦊 和尾部空格  \n\n" * 1500, id="long-paragraphs"),
+        pytest.param("- 普通条目和数字 123  \n" * 1500, id="long-list"),
     ],
 )
 def test_simple_segment_matches_markdown_without_conversion(monkeypatch, text):
@@ -47,3 +49,17 @@ def test_simple_segment_matches_markdown_without_conversion(monkeypatch, text):
 )
 def test_markup_uses_full_pipeline(text):
     assert render._plain_block_html(text) is None
+
+
+def test_idle_parser_releases_previous_document():
+    ctx = RenderCtx(streaming=True)
+    source = "**标题** 和 [链接](https://example.org)\n\n" * 400 + "<div>结尾</div>"
+    md = render._thread_markdown()
+    expected = md.reset().convert(source)
+    for _ in range(2):
+        assert render._convert(source, ctx) == expected
+        assert not md.lines and md.parser.root is None
+        assert not md.htmlStash.rawHtmlBlocks
+        assert not md.treeprocessors["inline"].parent_map
+        assert not md.treeprocessors["inline"].stashed_nodes
+        assert render._convert("下一段", ctx) == "<p>下一段</p>"

@@ -2,7 +2,7 @@
 
 
 def test_personal_page_token_usage_card(qtbot, monkeypatch):
-    import plugins.session_storage.utils.token_usage_stats as stats
+    import plugins.storage_backend.utils.token_usage_stats as stats
     from plugins.qt_frontend.widgets.cards.settings.personal_info_page import PersonalInfoPage
 
     payload = {
@@ -41,7 +41,7 @@ def test_personal_token_heat_palette_uses_theme_scheme(monkeypatch):
 def test_personal_usage_reopens_without_duplicate_load_and_preserves_last_good_result(qtbot, monkeypatch):
     from PyQt5.QtGui import QShowEvent
 
-    from plugins.session_storage.utils import token_usage_stats
+    from plugins.storage_backend.utils import token_usage_stats
     from plugins.qt_frontend.widgets.cards.settings.personal_info_page import PersonalInfoPage
 
     payload = {"days": {"2026-12-20": [1200, 300]}, "cache": {"unknown": 1200}}

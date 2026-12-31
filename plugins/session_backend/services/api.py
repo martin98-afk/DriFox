@@ -1,0 +1,173 @@
+"""按需公开契约成员，保留实例和注册表的所有权。"""
+
+
+def _agents(*args, **kwargs):
+    from ..core.conversation.agent import AgentManager
+
+    return AgentManager.get_instance(*args, **kwargs)
+
+
+def _commands(*args, **kwargs):
+    from ..core.commands.command_manager import CommandManager
+
+    return CommandManager.get_instance(*args, **kwargs)
+
+
+def _memory(*args, **kwargs):
+    from ..core.conversation.memory_manager import MemoryManagerCore
+
+    return MemoryManagerCore.get_instance(*args, **kwargs)
+
+
+def _history_edits(action, *args, **kwargs):
+    from . import history_edits, team_history
+
+    return {
+        "persist_member": team_history.persist_member,
+        "label_departing_member": team_history.label_departing_member,
+        "clear_member": team_history.clear_member,
+        "mail_was_responded": team_history.mail_was_responded,
+        "last_assistant_text": team_history.last_assistant_text,
+        "project": history_edits.project_for,
+        "usage": history_edits.usage_for,
+        "metadata": history_edits.metadata_for,
+        "restore": history_edits.restore,
+        "truncate": history_edits.truncate_messages_at_round,
+        "compaction": history_edits.get_session_compaction_info,
+        "save": history_edits.save_or_archive_session,
+        "remove": history_edits.truncate_and_remove_round,
+    }[action](*args, **kwargs)
+
+
+def _session_directory(scope_id, sid):
+    from .clients import by_scope
+
+    client = by_scope(scope_id)
+    if not client or not sid or not client.backend.owns_session(sid):
+        return ""
+    return client.backend.get_session_workdir(sid)
+
+
+def register(services):
+    publish_module = services.local_interfaces(register)
+    services.provide("session_directory", _session_directory)
+    services.provide("history_edits", _history_edits)
+    services.provide("create_team_member", _create_team_member)
+    services.provide("agents", _agents)
+    services.provide("commands", _commands)
+    services.provide("memory", _memory)
+    publish_module(
+        "action_queue",
+        "..core.conversation.action_queue",
+        "add_enqueue_observer",
+        "get_action_queue",
+        "register_immediate_handler",
+        "remove_enqueue_observer",
+        "submit_immediate",
+        "unregister_immediate_handler",
+    )
+    publish_module("agent_policy", "..core.conversation.agent", "Agent", "create_agent_manager")
+    publish_module(
+        "builtin_commands",
+        "..core.commands.builtin_commands",
+        "FunctionCommandHandlers",
+        "commands_registered",
+        "register_all_commands",
+        "reload_agent_commands",
+        "reload_all_commands",
+        "reload_plugin_commands",
+        "set_agent_command_enabled",
+        rebind_command_shortcuts="_rebind_command_shortcuts",
+    )
+    publish_module("chat_engine", "..core.engines.ui", "ChatEngine")
+    publish_module(
+        "chat_session", "..core.conversation.chat_session", "ChatSession", "SessionManager", "is_default_title"
+    )
+    publish_module(
+        "command_parser",
+        "..core.commands.command_manager",
+        "CommandManager",
+        "CommandNeedDegrade",
+        "CommandParameter",
+        "CommandType",
+    )
+    publish_module(
+        "dialogue_engine", "..contracts.dialogue_engine", "ClassEngineFactory", "ENGINE_SLOT_UI", "EngineFactory"
+    )
+    publish_module("engine_registry", "..registries.engine_registry", "EngineRegistry", "create_engine_for_slot")
+    publish_module("message_merge", "..core.conversation.message_merge", "max_message_ts_ms", "merge_worker_messages")
+    publish_module(
+        "messages",
+        "..core.conversation.message_content",
+        "append_text_block",
+        "consolidate_messages",
+        "content_to_markdown",
+        "content_to_text",
+        "counts_as_session_input",
+        "ensure_content_blocks",
+        "extract_reasoning_delta",
+        "extract_subagent_quote_meta",
+        "extract_team_quote_meta",
+        "team_mail_envelope",
+        "team_mail_content",
+        "unanswered_team_mail",
+        "find_turn_index",
+        "get_user_round_ranges",
+        "group_messages_for_display",
+        "make_tool_result_block",
+        "messages_to_responses_input",
+        "normalize_artifact_items",
+        "normalize_message",
+        "normalize_tool_call",
+        "strip_system_reminder",
+        "tools_to_responses",
+        "truncate_messages_at",
+        "user_turn_id",
+        build_api_tool_call="_build_api_tool_call",
+        extract_content_for_api="_extract_content_for_api",
+        extract_responses_content="_extract_responses_content",
+        extract_text_content="_extract_text_content",
+        is_hook_injected_team_mail="_is_hook_injected_team_mail",
+        is_hook_message="_is_hook_message",
+        prune_tool_content_for_api="_prune_tool_content_for_api",
+    )
+    publish_module(
+        "session_hooks",
+        "..core.conversation.backend",
+        "get_session_storage",
+        "reload_global_hooks",
+        format_hook_output="_format_hook_output",
+        put_hook_message="_put_hook_message",
+    )
+    publish_module("clients_api", "..services.clients", "Client")
+    publish_module(
+        "message_content_api",
+        "..core.conversation.message_content",
+        "append_text_block",
+        "consolidate_messages",
+        "content_to_text",
+        "normalize_artifact_items",
+        "normalize_tool_call",
+        "team_mail_content",
+        "team_mail_envelope",
+        "truncate_messages_at",
+    )
+    publish_module(
+        "session_io",
+        "..core.conversation.backend",
+        "ChatBackend",
+        "get_session_storage",
+        internal_ack_hook_messages="_ack_hook_messages",
+        internal_format_hook_output="_format_hook_output",
+        internal_make_hook_message="_make_hook_message",
+        internal_requeue_hook_messages="_requeue_hook_messages",
+    )
+    publish_module("session_options", "..core.conversation.config", "HookPolicy", "PermissionCache")
+    publish_module("subagent_quote_api", "..core.conversation.subagent_quote", "visible_reply")
+    publish_module("command_manager_api", "..core.commands.command_manager", "CommandManager", "CommandType")
+
+
+def _create_team_member(*args, **kwargs):
+    from ..core.conversation.team_member import create_team_member
+
+    return create_team_member(*args, **kwargs)

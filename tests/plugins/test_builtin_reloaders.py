@@ -112,7 +112,7 @@ def test_delete_agents_path_calls_cleanup_not_reload_agent_commands(monkeypatch)
     agent_calls = []
     # 监视提供方，确认仅清理被删除插件的命令
     monkeypatch.setattr(
-        "plugins.conversation_engine.core.commands.builtin_commands.reload_agent_commands",
+        "plugins.session_backend.core.commands.builtin_commands.reload_agent_commands",
         lambda: agent_calls.append(1),
     )
     am = _FakeAgentManager()
@@ -182,7 +182,7 @@ def test_delete_lsp_path_removes_plugin_servers(monkeypatch):
             removed.append(plugin_name)
             return 2  # 假设该插件有 2 个 LSP 服务器
 
-    import plugins.tool_runtime.lsp.lsp_manager as lsp_mod
+    import plugins.tool_backend.lsp.lsp_manager as lsp_mod
 
     monkeypatch.setattr(lsp_mod, "get_lsp_manager", lambda: _FakeLSPManager())
 
@@ -202,7 +202,7 @@ def test_commands_reload_uses_precise_plugin_reload(monkeypatch):
     precise_calls: list[str] = []
 
     monkeypatch.setattr(
-        "plugins.conversation_engine.core.commands.builtin_commands.reload_plugin_commands",
+        "plugins.session_backend.core.commands.builtin_commands.reload_plugin_commands",
         lambda name: precise_calls.append(name) or 0,
     )
     # 全量入口已从本模块 import 中移除（commands reloader 不再触碰全表重建）
@@ -257,8 +257,8 @@ def test_delete_gateways_path_stops_and_unregisters(monkeypatch, bind_im_manager
     watcher = _FakeGatewayWatcher()
     bind_im_manager(mgr)
     monkeypatch.setattr(
-        "plugins.extension_host.loaders.runtime_component_loader.ensure_gateway_watcher",
-        lambda: watcher,
+        "plugins.extension_host.loaders.runtime_component_loader.ensure_runtime_watcher",
+        lambda component: watcher,
     )
     # 注入待清理的 module 引用，验证 _purge_gateway_plugin_modules 生效
     import sys
@@ -282,8 +282,8 @@ def test_update_gateways_path_stops_and_rebuilds(monkeypatch, bind_im_manager):
     watcher = _FakeGatewayWatcher()
     bind_im_manager(mgr)
     monkeypatch.setattr(
-        "plugins.extension_host.loaders.runtime_component_loader.ensure_gateway_watcher",
-        lambda: watcher,
+        "plugins.extension_host.loaders.runtime_component_loader.ensure_runtime_watcher",
+        lambda component: watcher,
     )
 
     class _FakePlugin:
@@ -294,7 +294,7 @@ def test_update_gateways_path_stops_and_rebuilds(monkeypatch, bind_im_manager):
     ok = reg.reload(ReloadContext("gwplug", plugin=_FakePlugin(), component="gateways", is_new_plugin=False))
 
     assert ok is True
-    assert mgr.stopped == [("gwplug", True)]  # 先关闭（wait=True，防旧连接泄漏）
+    assert mgr.stopped == [("gwplug", False)]  # 新握手在平台循环等待旧连接退出。
     assert watcher.reloaded == ["gwplug"], "更新路径应精准 reload_plugin"
     assert watcher.scans == 0, "更新路径不应全量 scan_now"
     assert mgr.rebuilt == [("gwplug", True)]  # 更新路径重建（restart_if_running=True）
@@ -335,7 +335,7 @@ def test_delete_tools_path_calls_unload_not_scan_now(monkeypatch):
     """
     watcher = _FakeToolWatcher()
     monkeypatch.setattr(
-        "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher",
+        "plugins.tool_backend.loaders.plugin_tool_loader.ensure_plugin_tool_watcher",
         lambda: watcher,
     )
 
@@ -357,7 +357,7 @@ def test_update_tools_path_calls_reload_not_scan_now(monkeypatch):
     """
     watcher = _FakeToolWatcher()
     monkeypatch.setattr(
-        "plugins.tool_runtime.loaders.plugin_tool_loader.ensure_plugin_tool_watcher",
+        "plugins.tool_backend.loaders.plugin_tool_loader.ensure_plugin_tool_watcher",
         lambda: watcher,
     )
 

@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication.instance() or QApplication([*sys.argv, "-platform", "offscreen"])
 
-from plugins.conversation_engine.core.conversation.message_content import content_to_markdown, ensure_content_blocks  # noqa: E402
+from plugins.session_backend.core.conversation.message_content import content_to_markdown, ensure_content_blocks# noqa: E402
 from plugins.qt_frontend.widgets.card_render_core import _render_markdown_to_html_cached  # noqa: E402
 from plugins.qt_frontend.widgets.render import RenderCtx, render_message, visible_text  # noqa: E402
 
@@ -34,7 +34,7 @@ CTX = RenderCtx(streaming=False, compact=False)
 
 
 def load_messages():
-    from plugins.session_storage.store.serde import deserialize
+    from plugins.storage_backend.store.serde import deserialize
 
     con = sqlite3.connect(f"{DB.as_uri()}?mode=ro", uri=True)
     cur = con.cursor()

@@ -28,6 +28,8 @@ from pathlib import Path
 def verify(
     artifacts: Path | None = None,
     *,
+    zero_desktop: bool = False,
+    zero_preview: bool = False,
     stream: bool = False,
     stress: bool = False,
     history: bool = False,
@@ -40,7 +42,11 @@ def verify(
     backend_python: str = "",
     scenario=None,
     scenario_timeout: int = 65,
+    scenario_servo: bool = False,
+    application_root: Path | None = None,
 ):
+    if zero_preview and (not scenario or zero_desktop):
+        raise ValueError("隔离预览仅用于独立的空配置验收")
     if sum((stream, stress, history, handoff, subagent, mailbox, team_mail, team, context, scenario is not None)) > 1:
         raise ValueError("不同场景需要分别验证")
     stream = stream or handoff or subagent or mailbox or team_mail or team or context
@@ -48,9 +54,17 @@ def verify(
     with tempfile.TemporaryDirectory(prefix="drifox-zero-") as directory, ExitStack() as stack:
         root = Path(directory).resolve()
         ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".git", "node_modules", ".pytest_cache")
-        shutil.copytree(project / "plugins", root / "plugins", ignore=ignore)
-        shutil.copytree(project / "drifox-zero/drifox_zero", root / "drifox_zero", ignore=ignore)
-        for file in ("main.py", "tools/eol_guard.py", "tools/verify_zero_reload.py"):
+        application = application_root or project
+        shutil.copytree(application / "plugins", root / "plugins", ignore=ignore)
+        # 离屏子进程不能依赖当前环境碰巧安装的可编辑包。性能快照仅含入口和插件，
+        # 缺少的运行时源码从同一个项目补齐，保证两组使用相同的依赖。
+        for relative in ("drifox-zero/drifox_zero", "drifox_coding", "fox-runtime/src/fox_runtime"):
+            package = application / relative
+            if not package.is_dir():
+                package = project / relative
+            shutil.copytree(package, root / package.name, ignore=ignore)
+        shutil.copy2(application / "main.py", root / "main.py")
+        for file in ("tools/eol_guard.py", "tools/verify_zero_reload.py"):
             (root / file).parent.mkdir(exist_ok=True)
             shutil.copy2(project / file, root / file)
         if (project / "native/bin").is_dir():
@@ -64,6 +78,15 @@ def verify(
             (root / path).mkdir()
         from tools.eol_guard import write_text_keep_eol
 
+        if stream or history or scenario is not None:
+            shutil.copy2(project / "tools/verify_zero_components.py", root / "tools")
+            entry = root / "main.py"
+            write_text_keep_eol(entry, entry.read_text().replace(
+                '            return launch("backend", channel)',
+                '            from tools.verify_zero_components import install_backend_probe\n'
+                '            install_backend_probe()\n'
+                '            return launch("backend", channel)',
+            ))
         if scenario is not None:
             # 调用方只在临时副本布置模型连接、项目样本和事件循环中的验收步骤。
             stack.enter_context(scenario(project, root))
@@ -89,7 +112,7 @@ def verify(
             root / "observer/sitecustomize.py",
             (
                 "import os, sys\n"
-                'if os.path.basename(sys.argv[0]) == "main.py" and len(sys.argv) == 1:\n'
+                'if os.path.basename(sys.argv[0]) == "main.py" and sys.argv[1:] in ([], ["--zero-desktop"], ["--zero-preview"]):\n'
                 "    from tools.verify_zero_reload import _observe\n"
                 f"    _observe(stream={stream!r}, stress={stress!r}, history={history!r}, "
                 f"scenario={scenario is not None!r}, timeout={scenario_timeout!r})\n"
@@ -127,9 +150,22 @@ def verify(
             "DRIFOX_SERVO_SWEEP": "0",
             "PYTHONPATH": os.pathsep.join((str(root / "observer"), str(root))),
             "PYTHONUNBUFFERED": "1",
+            "PYTHONUTF8": "1",
         }
+        if (history or mailbox or scenario_servo) and sys.platform == "win32" and not (root / "native/bin").exists():
+            # 未开开发者模式时不能创建目录符号链接。沿用本仓库的 Servo，数据仍写测试目录。
+            servo = project / "native/bin/drifox-servo-host.exe"
+            if servo.is_file():
+                env["DRIFOX_SERVO_HOST"] = str(servo)
+        command = [sys.executable, "main.py"]
+        if zero_preview:
+            command.append("--zero-preview")
+        elif zero_desktop:
+            command.append("--zero-desktop")
+        if scenario:
+            env["DRIFOX_VERIFY_START_NS"] = str(time.perf_counter_ns())
         run = subprocess.run(
-            [sys.executable, "main.py"],
+            command,
             env=env,
             cwd=root,
             stdout=subprocess.PIPE,
@@ -148,7 +184,7 @@ def verify(
             else:
                 result.rename(root / "mailbox-first.json")
             run = subprocess.run(
-                [sys.executable, "main.py"], env=env, cwd=root, stdout=subprocess.PIPE,
+                command, env=env, cwd=root, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, errors="replace", timeout=85,
             )
         if artifacts:
@@ -550,7 +586,7 @@ def _drive(app, root, *, stress=False):
     write_text_keep_eol(paint_file, paint_source)
     yield from change_modules(restore=True)
     yield from apply(source, "发送（Enter）", "restored", report["stages"][0]["send_color"])
-    assert box.height() == 44 and box._agent_combo.width() == 75
+    assert box.height() == report["stages"][0]["height"] and box._agent_combo.width() == report["stages"][0]["width"]
     assert strip.layout().spacing() == 8 and card.layout().contentsMargins().left() == 8
     assert strip.statusTip() == original_tip
     assert inner.layout().spacing() == 2 and inner.styleSheet() == original_style
@@ -712,6 +748,10 @@ def _stress_toolbar(app, chat, source_file, source, live_button, report):
 
 def _drive_sidebar(root, tm, chat, report):
     """原位更新侧栏已有的标签、悬停提示和已连接的普通 Python 槽。"""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+    from PyQt5.QtWidgets import QWidget
+
     from drifox_zero.loaders.live_source import _retry
 
     from plugins.qt_frontend.widgets.simple_hover_tooltip import get_hover_filter
@@ -721,19 +761,29 @@ def _drive_sidebar(root, tm, chat, report):
     target = directory / "widgets/tab_panel.py"
     source = target.read_text(encoding="utf-8")
     panel = tm._tab_panel
-    row, title, button = panel._new_chat_row, panel._new_chat_label, panel._new_more_btn
-    slot = type(panel)._show_new_chat_menu
+    row, title, button = panel._new_chat_row, panel._new_chat_label, panel._history_search_btn
+    slot = type(panel)._open_history_search
     old_code = slot.__code__
     tooltip = get_hover_filter(row)
     states = report["sidebar"] = []
     original_style = title.styleSheet()
 
+    def click_window():
+        # 从离屏顶层窗口分派，直接 button.click() 会绕过整窗遮罩、模态和鼠标抓取。
+        box = chat.input_area
+        box.clearFocus()
+        for target in (button, box.viewport()):
+            pos = target.mapTo(tm, target.rect().center())
+            assert tm.childAt(pos) is target
+            QTest.mouseClick(tm.windowHandle(), Qt.LeftButton, pos=pos)
+        assert box.hasFocus()
+
     def capture(name):
         assert tm._tab_panel is panel and row is panel._new_chat_row
-        assert title is panel._new_chat_label and button is panel._new_more_btn
+        assert title is panel._new_chat_label and button is panel._history_search_btn
         assert title.isVisible() and button.isVisible() and button.isEnabled()
         assert tooltip is not None and tooltip is get_hover_filter(row)
-        assert slot is type(panel)._show_new_chat_menu
+        assert slot is type(panel)._open_history_search
         assert chat.input_area.toPlainText() == "drifox-zero 草稿。"
         assert tm.grab().save(str(root / f"stage-sidebar-{name}.png"))
         states.append(
@@ -758,13 +808,15 @@ def _drive_sidebar(root, tm, chat, report):
 
     capture("original")
     assert title._full_text == row.toolTip() == "新建对话"
-    signature = "    def _show_new_chat_menu(self):\n"
+    signature = "    def _open_history_search(self):\n"
     updated = (
         source.replace('_ElidedLabel("新建对话", self._new_chat_row)', '_ElidedLabel("发起新聊天", self._new_chat_row)')
         .replace(
             'install_hover_tooltip(self._new_chat_row, "新建对话")',
             'install_hover_tooltip(self._new_chat_row, "打开新聊天")',
         )
+        # 从窗口投递的点击还会触发悬停离开，离开时恢复的提示与初值一起改。
+        .replace('self._new_chat_row.setToolTip("新建对话")', 'self._new_chat_row.setToolTip("打开新聊天")')
         .replace(
             "new_row_layout.addWidget(self._new_chat_label, 1)",
             "new_row_layout.addWidget(self._new_chat_label, 1)\n"
@@ -780,10 +832,17 @@ def _drive_sidebar(root, tm, chat, report):
         )
     )
     assert updated.count("zeroSidebarClicks") == 2
+    # 模拟插件在重建时隐藏了仍持有鼠标的旧控件，直到下一轮事件循环仍未销毁。
+    old = QWidget(tm)
+    old.show()
+    old.grabMouse()
+    old.hide()
     write_text_keep_eol(target, updated)
     yield from wait(lambda: row.minimumHeight() == 46)
     assert slot.__code__ is not old_code and "zeroSidebarClicks" in slot.__code__.co_consts
-    button.click()
+    click_window()
+    assert QWidget.mouseGrabber() is not old
+    old.deleteLater()
     capture("live")
     assert states[-1]["text"] == "发起新聊天" and states[-1]["tip"] == "打开新聊天", states
     assert row.layout().spacing() == 16 and states[-1]["styled"] and states[-1]["clicks"] == 1
@@ -791,13 +850,13 @@ def _drive_sidebar(root, tm, chat, report):
     broken = (
         updated.replace("发起新聊天", "应当撤销")
         .replace("#6a45de", "#ee0044")
-        .replace("self._new_more_btn.setFixedSize(24, 24)", 'self._new_more_btn.setFixedSize("无效尺寸", 24)')
+        .replace("self._history_search_btn.setFixedSize(26, 26)", 'self._history_search_btn.setFixedSize("无效尺寸", 26)')
         .replace("or 0) + 1", "or 0) + 5")
     )
     assert broken.count("无效尺寸") == 1
     write_text_keep_eol(target, broken)
     yield from wait(lambda: directory in _retry)
-    button.click()
+    click_window()
     capture("error")
     assert states[-1] == dict(states[-2], name="error", clicks=2)
     write_text_keep_eol(target, source)
@@ -905,6 +964,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path)
+    parser.add_argument("--zero-desktop", action="store_true", help="通过 Zero 桌面入口验证同一场景")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--stress", action="store_true", help="连续更新工具栏并检查旧控件回收和信号次数")
     mode.add_argument("--stream", action="store_true", help="发送消息，在收到回复期间修改输入区，同时验证本机 IM")

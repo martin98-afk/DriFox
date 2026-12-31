@@ -8,8 +8,8 @@
 - providers 插件加载（system 46 家）
 """
 
-from plugins.conversation_engine.loaders.provider_loader import load_providers
-from plugins.conversation_engine.registries.provider_registry import (
+from plugins.model_backend.loaders.provider_loader import load_providers
+from plugins.model_backend.registries.provider_registry import (
     ProviderDef,
     ProviderRegistry,
     QuotaField,
@@ -195,7 +195,8 @@ def test_system_providers_loaded_from_plugins():
     # DeepSeek：icon + 默认 config + 余额 + family 能力
     deepseek = reg.get("DeepSeek")
     assert deepseek.icon == "deepseek"
-    assert deepseek.default_model == "deepseek-chat"
+    assert deepseek.default_model == "deepseek-flash"
+    assert deepseek.default_model in deepseek.models
     assert reg.has_balance_support("DeepSeek") is True
     assert reg.family_capabilities("deepseek")["context_limit"] == 320000
     # SiliconFlow 余额

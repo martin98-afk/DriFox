@@ -7,8 +7,8 @@ from time import perf_counter_ns
 import pytest
 
 from plugins.assistant_hub.tools import schema_filter
-from plugins.tool_runtime.toolkit.tool_loading import fit_tool_budget, project_tools
-from tests.core.test_capability_learning import lab as lab
+from plugins.tool_backend.toolkit.tool_loading import fit_tool_budget, project_tools
+from tests.core.tool_discovery_fixtures import lab as lab
 from tests.core.test_coding_discovery import coding as coding
 from tests.core.test_tools_schema_snapshot import _engine, _FakeAgentMgr
 
@@ -18,15 +18,16 @@ def test_frozen_budget_projection(coding, monkeypatch):
     team_only = coding.reg.team_only_tools()
     available = [s for s in coding.schemas if s["function"]["name"] not in team_only]
     schemas = schema_filter.filter_tools_schema(available, {"ai_capability_management": False})
-    tools = project_tools(schemas, coding.cfg, summarize=True)
-    full = project_tools(available, coding.cfg, summarize=True)
+    tools = project_tools(schemas, coding.cfg)
+    full = project_tools(available, coding.cfg)
 
     def chars(items):
         return len(json.dumps(items, ensure_ascii=False, separators=(",", ":")))
 
     assert [s["function"]["name"] for s in tools] == [s["function"]["name"] for s in full]
-    assert chars(tools) < chars(full)
-    print(f"tools={len(tools)} full_chars={chars(full)} projected_chars={chars(tools)}")
+    assert tools == full  # 查询协议不再随接管开关增删参数。
+    assert chars(tools) < chars(available)
+    print(f"tools={len(tools)} full_chars={chars(available)} projected_chars={chars(tools)}")
     engine = _engine(_FakeAgentMgr(tools))
     snap = dict(tools=tools, pins=set(), hash="frozen")
     monkeypatch.setattr(engine, "_get_tools_snapshot", lambda sid: snap)
@@ -52,8 +53,8 @@ def test_frozen_budget_projection(coding, monkeypatch):
 def test_one_search_delivers_three_complete_definitions(coding, tmp_path):
     import re
 
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from tests.runtime_probe import runtime_port
+    from plugins.tool_backend.execution.resources import ToolResources
     from tests.core.test_coding_discovery import _dispatch
 
     (tmp_path / "source.txt").write_bytes(b"queue=42\n")
@@ -65,13 +66,13 @@ def test_one_search_delivers_three_complete_definitions(coding, tmp_path):
     )
     assert [name for name, _ in blocks] == list(wanted)
     approved = []
-    worker = OpenAIChatWorker(
+    worker = runtime_port(
         [],
         [],
         {},
         tools=[coding.reg.get(name).schema for name in ("tool_search", "tool_execute")],
         session_id="session-A",
-        tool_executor=ToolExecutor(workdir=str(tmp_path)),
+        tool_resources=ToolResources(workdir=str(tmp_path)),
         permission_check_callback=lambda name, args: approved.append(name) or "allow",
     )
     for name, text in blocks:

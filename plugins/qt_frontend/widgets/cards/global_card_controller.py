@@ -2,7 +2,7 @@
 """
 GlobalCardController — Tab 级全局卡片控制器（单例）
 
-负责系统配置卡片 / 服务商编辑 / Hook 编辑 / MCP 编辑四张全局卡片的
+负责系统配置、服务商与 MCP 编辑等全局卡片的
 创建、注册、显隐与保存逻辑。这些卡片不再绑定单个对话窗口，统一托管在
 TabManagerWindow 的全局卡片容器（GLOBAL_WINDOW_ID 作用域）中：
 
@@ -31,13 +31,16 @@ _controller: Optional["GlobalCardController"] = None
 
 def get_global_card_controller() -> Optional["GlobalCardController"]:
     """获取全局卡片控制器单例（依赖 TabManagerWindow 已创建）"""
-    global _controller
-    if _controller is None:
-        from ..tab_manager_window import TabManagerWindow
+    from PyQt5 import sip
 
-        tm = TabManagerWindow.get_instance()
-        if tm is None:
-            return None
+    from ..tab_manager_window import TabManagerWindow
+
+    global _controller
+    # 主窗口重建后旧设置卡和定时器都属于原窗口，不能把跳转请求交给它们。
+    tm = TabManagerWindow.get_instance()
+    if tm is None or sip.isdeleted(tm):
+        _controller = None
+    elif _controller is None or _controller._tab_manager is not tm:
         _controller = GlobalCardController(tm, tm._global_card_container)
     return _controller
 
@@ -53,7 +56,8 @@ class GlobalCardController:
 
         # ── 懒构建的全局卡片实例 ──
         self._settings_popup = None
-        # 构建中标志：LLMSettingsCard 构造链（Hook/MCP 子卡刷新）含
+        self._settings_origin: tuple[str, str] | None = None
+        # 构建中标志：LLMSettingsCard 构造链含
         # QCoreApplication.processEvents()，事件重入可能再次进入 ensure_settings_popup。
         # 若不加保护，会在 _settings_popup 赋值前递归构建多张设置卡（P024：重叠显示）。
         self._settings_popup_building = False
@@ -73,22 +77,12 @@ class GlobalCardController:
         self._provider_origin: str = "picker"
         # 面包屑当前项文本（「添加: xxx」/「编辑: xxx」）
         self._provider_form_title: str = "添加供应商"
-        # ── 服务商卡导航状态（卡内面包屑，单卡双视图）──
-        # "picker" = 卡片墙；"edit" = 编辑表单。同一张卡（card_id="provider_picker"）
-        # 内切换，全流程只占 1 个标题栏 tab。
-        self._provider_view: str = "picker"
-        # 进入编辑视图的来源，决定面包屑祖先项的回退目标：
-        # "picker"   → 卡内切回卡片墙
-        # "settings" → 关卡片 + open_settings("provider")
-        self._provider_origin: str = "picker"
-        self._hook_edit_card = None
         self._mcp_edit_card = None
         self._provider_edit_popup = None
         # 供应商页内编辑态（设置页一页式流程；与全局 provider_picker 卡互不影响）
         self._inline_provider_mode = ""
         self._inline_provider_is_new = False
         self._inline_provider_origin = ""
-        self._hook_edit_popup = None
         self._mcp_edit_popup = None
         self._diff_viewer_card = None
         self._chart_viewer_card = None
@@ -121,7 +115,6 @@ class GlobalCardController:
             self._settings_popup,
             self._provider_edit_card,
             self._provider_picker_card,
-            self._hook_edit_card,
             self._mcp_edit_card,
             self._diff_viewer_card,
             self._chart_viewer_card,
@@ -191,7 +184,7 @@ class GlobalCardController:
 
         卡片内部关闭（关闭按钮/保存后）语义 = 真正关闭编辑卡，必须同步移除 tab。
         仅 hide_card 时，TabManagerWindow 的 120ms 去抖会因 settings 卡片可见
-        而把「关闭」误判为「互斥切换」，导致 tab 残留（hook/provider/mcp 编辑卡）。
+        而把「关闭」误判为「互斥切换」，导致 tab 残留。
         """
         tm = self._tab_manager
         if tm is not None:
@@ -202,7 +195,8 @@ class GlobalCardController:
         self._card_manager.hide_card(card_id, GLOBAL_WINDOW_ID)
         if card_id in ("provider_picker", "provider_edit"):
             self._release_provider_edit_form()
-        if card_id in ("mcp_edit", "hook_edit") and getattr(self, "_ability_page", None):
+        if card_id == "mcp_edit":
+            self._release_mcp_edit_form()
             owner = self._ability_owner()
             if owner is not None and owner is not self._settings_popup:
                 owner.reveal()
@@ -267,6 +261,7 @@ class GlobalCardController:
             self._settings_popup.setVisible(False)
             self._connect_settings_page()
             self._settings_popup.closed.connect(lambda: self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID))
+            self._settings_popup.closed.connect(self._return_to_settings_origin)
             # 注册到 CardManager 与全局容器（system_card=True 仅做全局互斥，不隐藏输入区）
             mgr = self._card_manager
             mgr.register_card(GLOBAL_WINDOW_ID, ContainerType.TOP, "settings", self._settings_popup, system_card=True)
@@ -335,6 +330,22 @@ class GlobalCardController:
         if action is not None:
             action()
 
+    def _remember_settings_origin(self):
+        # 设置与插件页互斥。切换设置子页时保留最初的来源，显式返回才恢复。
+        tm = self._tab_manager
+        tab_id = getattr(getattr(tm, "_tab_panel", None), "active_titlebar_list_id", None)
+        self._settings_origin = (tm._current_scope_key(), tab_id) if tab_id else None
+
+    def _return_to_settings_origin(self):
+        origin, self._settings_origin = self._settings_origin, None
+        if not origin:
+            return
+        scope, tab_id = origin
+        # 在整窗设置交还布局前恢复来源，让主窗口一次完成覆盖层切页与宽度计算。
+        tm = self._tab_manager
+        if tm._current_scope_key() == scope and not tm._tab_panel.active_titlebar_list_id:
+            tm.activate_registered_titlebar_tab(tab_id)
+
     def toggle_settings(self):
         """切换设置卡片的显示"""
         if self._defer_settings_request(self.toggle_settings):
@@ -343,6 +354,8 @@ class GlobalCardController:
         if host is not None and host.isVisible() and self._card_manager.is_card_visible("settings", GLOBAL_WINDOW_ID):
             host.animate(opening=host.closing)
             return
+        if self._settings_popup is None or self._settings_popup.isHidden():
+            self._remember_settings_origin()
         # 首建已同步插件导航，关闭也不需要刷新列表。
         if self._settings_popup is None:
             self.ensure_settings_popup()
@@ -363,6 +376,10 @@ class GlobalCardController:
         if self._defer_settings_request(lambda: self.open_settings(initial_tab)):
             return
         self.ensure_settings_popup()
+        if self._settings_popup.isHidden():
+            self._remember_settings_origin()
+            # 整窗接管推迟到下一帧。先结束旧表单，避免接管时取消本次指定的模板或编辑页。
+            self._settings_popup._reset_inline_on_reopen()
         # 先切页再显示：已打开时切 tab 不闪；show_card 只开不关（原 toggle_card 语义
         # 会在「设置卡已打开」时把跳转点击吞成关闭，用户被迫点两次）
         if initial_tab:
@@ -417,14 +434,15 @@ class GlobalCardController:
         if self._defer_settings_request(self.open_personal_settings):
             return
         self.open_settings("personal")
-        self._settings_popup.personalInfoPage.setFocus()
+        page = self._settings_popup.personalInfoPage
+        page.setFocus()
+        page.reveal_setting("cloud_sync")
 
     def open_secret_settings(self):
         if self._defer_settings_request(self.open_secret_settings):
             return
         self.open_settings("personal")
-        page = self._settings_popup.personalInfoPage
-        page.call_js("openEncryption")
+        self._settings_popup.personalInfoPage.reveal_setting("secret_mode")
 
     def on_settings_config_changed(self):
         """外观设置变更 → 刷新所有窗口的模型列表 + 批量主题刷新"""
@@ -483,7 +501,7 @@ class GlobalCardController:
         self._provider_picker_card.setVisible(False)
         # 关闭按钮（SystemCardFrame 自带 ×）直接 setVisible(False) 会绕过
         # CardManager → 显隐事件不发布 → 标题栏 tab 残留。接 closed 走统一
-        # 关闭链（与 provider_edit/hook_edit 对称）。
+        # 关闭链（与 provider_edit 对称）。
         self._provider_picker_card.closed.connect(self._on_provider_picker_card_closed)
         mgr = self._card_manager
         mgr.register_card(
@@ -880,11 +898,11 @@ class GlobalCardController:
         self._close_edit_card("provider_edit")
 
     # ───────────────────────────────────────────────────────────
-    # Hook 编辑卡片
+    # 能力管理页的 Hook 编辑入口
     # ───────────────────────────────────────────────────────────
 
     def _open_capability_hook_editor(self, hook_id: str = "", hook_data: dict | None = None) -> bool:
-        """Hook 新增/编辑统一走能力管理页的网页内嵌表单（Qt HookEditCard 已在 9c5545ce8 移除）"""
+        """Hook 新增/编辑统一走能力管理页的网页内嵌表单"""
         owner = None
         bound = self._ability_owner()
         if bound is not None and hasattr(bound, "open_hook_editor"):
@@ -935,71 +953,6 @@ class GlobalCardController:
         """显示编辑 Hook 编辑器（跳转到能力管理页内嵌表单）"""
         self._open_capability_hook_editor(hook_id, hook_data or {})
 
-    def _on_hook_edit_saved(self, values: dict):
-        """Hook 保存回调（全局生效 + 广播所有窗口后端重载）"""
-        self._close_edit_card("hook_edit")
-
-        if self._ability_owner() is None:
-            return
-        hook_card = getattr(self._ability_owner(), "hookListCard", None)
-        if hook_card is None:
-            # [懒态守卫 #39b] hooks 页未进入 → 编辑卡无从打开 → 残留回调安全早退
-            self._close_edit_card("hook_edit")
-            return
-        if self._hook_edit_popup is None or not hasattr(self._hook_edit_popup, "get_original_data"):
-            return
-        original = self._hook_edit_popup.get_original_data()
-        hook_id = original.get("id", "") if original else ""
-        hm = hook_card._hook_manager
-
-        # ── inject_agent_identity hook：同步下拉框选择到 Settings.llm_primary_agent ──
-        if hook_id == "builtin_inject_agent_identity" and "agent" in values:
-            try:
-                selected_agent = values["agent"]
-                self.cfg.llm_primary_agent.value = selected_agent
-                for win in self._all_windows():
-                    try:
-                        if win.backend and win.backend.engine_state:
-                            win.backend.invalidate_prompt()
-                    except Exception:
-                        pass
-                logger.info(f"[GlobalCard] llm_primary_agent = {selected_agent}, session cache invalidated")
-            except Exception as e:
-                logger.warning(f"[GlobalCard] Failed to sync llm_primary_agent: {e}")
-
-        if hook_id and hm:
-            hm.edit_hook_by_id(hook_id, values)
-            hm.reload_global_hooks(str(hook_card._hooks_config_file))
-            hook_card._refresh(reload=True)
-        elif hm:
-            add_kwargs = dict(
-                event=values["event"],
-                command=values["command"],
-                matcher=values["matcher"],
-                hook_type=values["type"],
-                enabled=values["enabled"],
-            )
-            if "commandWindows" in values:
-                add_kwargs["commandWindows"] = values["commandWindows"]
-            hook_card._add_hook(**add_kwargs)
-
-        # 广播给所有窗口后端重载 Hook（全局配置已落盘）
-        hooks_file = str(hook_card._hooks_config_file)
-        for win in self._all_windows():
-            try:
-                if win.backend and win.backend.hook_manager:
-                    win.backend.hook_manager.reload_global_hooks(hooks_file)
-            except Exception:
-                pass
-
-    def _on_hook_edit_closed(self):
-        """Hook 编辑关闭回调"""
-        self._close_edit_card("hook_edit")
-
-    def _on_hook_edit_card_closed(self):
-        """Hook 编辑卡片（SystemCardFrame）关闭回调 → 回到设置面板"""
-        self._close_edit_card("hook_edit")
-
     # ───────────────────────────────────────────────────────────
     # MCP 编辑卡片
     # ───────────────────────────────────────────────────────────
@@ -1007,7 +960,7 @@ class GlobalCardController:
     def _ensure_mcp_edit_card(self):
         """确保 MCP 编辑卡片已创建并注册到全局作用域"""
         if self._mcp_edit_card is not None:
-            return
+            return self._mcp_edit_card
         from .settings.base_settings_card import BaseSettingsCard
 
         self._mcp_edit_card = BaseSettingsCard("MCP 服务器", icon_svg="MCP", parent=self._tab_manager)
@@ -1019,116 +972,123 @@ class GlobalCardController:
         mgr = self._card_manager
         mgr.register_card(GLOBAL_WINDOW_ID, ContainerType.TOP, "mcp_edit", self._mcp_edit_card, system_card=True)
         self._global_card_container.add_card("mcp_edit", self._mcp_edit_card)
+        return self._mcp_edit_card
+
+    def _release_mcp_edit_form(self):
+        """关闭或切换编辑对象时只保留外框；旧表单在延迟销毁前不能再保存或关闭新表单。"""
+        form, self._mcp_edit_popup = self._mcp_edit_popup, None
+        if form is None:
+            return
+        form.saved.disconnect(self._on_mcp_edit_saved)
+        form.closed.disconnect(self._on_mcp_edit_closed)
+        form.modeChanged.disconnect(self._refresh_mcp_mode_buttons)
+        shell = self._mcp_edit_card
+        if shell is not None:
+            shell.content_layout.removeWidget(form)
+            shell.clear_save_button()
+            shell.set_mode_buttons([])
+        form.hide()
+        form.deleteLater()
 
     def _show_mcp_add_card(self):
-        """显示添加 MCP 服务器卡片"""
+        self._show_mcp_edit_card("", None)
+
+    def _show_mcp_edit_card(self, name: str, server_data: dict | None):
+        """新增和编辑共用外框，每次都用最新配置构建表单。"""
+        from ...utils.design_tokens import apply_font_size_to_widget
         from .settings.mcp_setting_card import MCPEditCard
 
-        self._ensure_mcp_edit_card()
+        shell = self._ensure_mcp_edit_card()
         self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID)
-        self._mcp_edit_card.set_title("添加 MCP 服务器", icon_svg="MCP")
-        self._mcp_edit_popup = MCPEditCard(server_data=None, parent=self._mcp_edit_card)
-        self._mcp_edit_popup.saved.connect(self._on_mcp_edit_saved)
-        self._mcp_edit_popup.closed.connect(self._on_mcp_edit_closed)
-        while self._mcp_edit_card.content_layout.count():
-            item = self._mcp_edit_card.content_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self._mcp_edit_card.content_layout.addWidget(self._mcp_edit_popup)
-        self._mcp_edit_card.set_save_button_handler(lambda: self._mcp_edit_popup._on_save())
-        self._setup_mcp_edit_mode_buttons()
-        from ...utils.design_tokens import apply_font_size_to_widget
-
-        apply_font_size_to_widget(self._mcp_edit_popup, 14)
+        self._release_mcp_edit_form()
+        shell.set_title("添加 MCP 服务器" if server_data is None else f"编辑: {name}", icon_svg="MCP")
+        data = {} if server_data is None else {**server_data, "name": name}
+        form = self._mcp_edit_popup = MCPEditCard(server_data=data, parent=shell)
+        form.saved.connect(self._on_mcp_edit_saved)
+        form.closed.connect(self._on_mcp_edit_closed)
+        form.modeChanged.connect(self._refresh_mcp_mode_buttons)
+        shell.content_layout.addWidget(form)
+        shell.set_save_button_handler(form._on_save)
+        self._refresh_mcp_mode_buttons(form._json_mode)
+        apply_font_size_to_widget(form, 14)
         self._card_manager.show_card("mcp_edit", GLOBAL_WINDOW_ID)
-
-    def _show_mcp_edit_card(self, name: str, server_data: dict):
-        """显示编辑 MCP 服务器卡片"""
-        from .settings.mcp_setting_card import MCPEditCard
-
-        self._ensure_mcp_edit_card()
-        self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID)
-        self._mcp_edit_card.set_title(f"编辑: {name}", icon_svg="MCP")
-        self._mcp_edit_popup = MCPEditCard(server_data=server_data, parent=self._mcp_edit_card)
-        self._mcp_edit_popup.saved.connect(self._on_mcp_edit_saved)
-        self._mcp_edit_popup.closed.connect(self._on_mcp_edit_closed)
-        while self._mcp_edit_card.content_layout.count():
-            item = self._mcp_edit_card.content_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self._mcp_edit_card.content_layout.addWidget(self._mcp_edit_popup)
-        self._mcp_edit_card.set_save_button_handler(lambda: self._mcp_edit_popup._on_save())
-        self._setup_mcp_edit_mode_buttons()
-        from ...utils.design_tokens import apply_font_size_to_widget
-
-        apply_font_size_to_widget(self._mcp_edit_popup, 14)
-        self._card_manager.show_card("mcp_edit", GLOBAL_WINDOW_ID)
-
-    def _setup_mcp_edit_mode_buttons(self):
-        """设置 MCP 编辑卡头的模式切换按钮"""
-        self._mcp_edit_popup.modeChanged.connect(self._refresh_mcp_mode_buttons)
-        self._refresh_mcp_mode_buttons(self._mcp_edit_popup._json_mode)
 
     def _refresh_mcp_mode_buttons(self, is_json: bool):
         """刷新 MCP 编辑卡头的模式切换按钮状态"""
+        if self._mcp_edit_card is None or self._mcp_edit_popup is None:
+            return
         self._mcp_edit_card.set_mode_buttons(
             [
                 {
                     "label": "表单",
                     "active": not is_json,
-                    "handler": lambda: self._try_toggle_to_form(),
+                    "handler": self._try_toggle_to_form,
                 },
                 {
                     "label": "JSON",
                     "active": is_json,
-                    "handler": lambda: self._try_toggle_to_json(),
+                    "handler": self._try_toggle_to_json,
                 },
             ]
         )
 
     def _try_toggle_to_form(self):
-        if self._mcp_edit_popup and not self._mcp_edit_popup._json_mode:
-            return
-        self._mcp_edit_popup._toggle_mode()
+        if self._mcp_edit_popup and self._mcp_edit_popup._json_mode:
+            self._mcp_edit_popup._toggle_mode()
 
     def _try_toggle_to_json(self):
-        if self._mcp_edit_popup and self._mcp_edit_popup._json_mode:
-            return
-        self._mcp_edit_popup._toggle_mode()
+        if self._mcp_edit_popup and not self._mcp_edit_popup._json_mode:
+            self._mcp_edit_popup._toggle_mode()
 
     def _on_mcp_edit_saved(self, server_data: dict):
         """MCP 编辑保存回调（全局 PluginManager 落盘 + 刷新全局列表）"""
-        self._close_edit_card("mcp_edit")
-        if self._ability_owner() is None:
+        from ...dependencies import mcp_sources
+
+        form = self._mcp_edit_popup
+        if form is None:
             return
+        field = form.jsonEdit if form._json_mode else form.nameEdit
         mcp_card = getattr(self._ability_owner(), "mcpListCard", None)
         if mcp_card is None:
-            # MCP 页懒态守卫（#35）：编辑卡只能从 MCP 页打开，懒态下本回调
-            # 无从触发；防御时序（进页前收到残留回调）不炸
+            form._show_error(field, "MCP 列表已关闭，请重新打开后保存")
             return
-        from ...dependencies import extensions_manager
 
-        pm = extensions_manager()
-        new_name = server_data.get("name", "")
-        original_name = getattr(self._mcp_edit_popup, "_original_name", None)
-        lookup_name = original_name if original_name else new_name
-
-        servers = mcp_card._get_servers()
-        is_edit = any(s.get("name") == lookup_name for s in servers)
-        if is_edit:
-            pm.update_mcp_server(lookup_name, server_data)
-        else:
-            pm.add_mcp_server(new_name, server_data)
-
+        original_name, name = form._original_name, server_data.get("name")
+        if not isinstance(name, str) or not name.strip():
+            form._show_error(field, "请输入服务器名称")
+            return
+        try:
+            sources = {server.get("name"): server.get("_source") for server in mcp_card._get_servers()}
+            if name != original_name and name in sources:
+                form._show_error(field, "已存在同名服务器，请换一个名称")
+                return
+            if original_name:
+                # 编辑过程中配置可能被移除，或被另一插件的同名配置替代。
+                source = form._server_data.get("_source")
+                if original_name not in sources or sources[original_name] != source:
+                    form._show_error(field, "服务器来源已变化，请重新打开后编辑")
+                    return
+                if source:
+                    server_data = {**server_data, "_source": source}
+                saved = mcp_sources.update_mcp_server(original_name, server_data)
+            else:
+                saved = mcp_sources.add_mcp_server(name, server_data)
+        except Exception as exc:
+            logger.warning(f"[GlobalCard] MCP 配置保存失败 ({type(exc).__name__})")
+            saved = False
+        if self._mcp_edit_popup is not form:
+            return
+        if saved is False:  # 新增成功返回 None，更新成功返回 True。
+            form._show_error(field, "未能保存 MCP 配置，请检查文件格式和写入权限")
+            return
+        self._close_edit_card("mcp_edit")
         mcp_card._refresh()
         QTimer.singleShot(500, mcp_card.refresh_connections)
 
     def _on_mcp_edit_closed(self):
         """MCP 编辑关闭回调"""
-        self._close_edit_card("mcp_edit")
-        if self._ability_owner() is None:
-            return
         mcp_card = getattr(self._ability_owner(), "mcpListCard", None)
+        self._close_edit_card("mcp_edit")
         if mcp_card is None:
             # MCP 页懒态守卫（#35）：同 _on_mcp_edit_saved
             return
@@ -1277,7 +1237,7 @@ class GlobalCardController:
     # ───────────────────────────────────────────────────────────
     def hide_all_global_cards(self):
         """隐藏所有全局卡片（供 per-window 系统卡片互斥时调用）"""
-        for cid in ("settings", "provider_edit", "hook_edit", "mcp_edit", "diff_viewer", "sub_agent_session"):
+        for cid in ("settings", "provider_edit", "mcp_edit", "diff_viewer", "sub_agent_session"):
             self._card_manager.hide_card(cid, GLOBAL_WINDOW_ID)
 
     def invalidate_settings_popup(self):

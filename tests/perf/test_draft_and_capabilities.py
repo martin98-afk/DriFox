@@ -119,7 +119,7 @@ def test_remove_one_of_many(qtbot, qapp, tmp_path):
     qtbot.addWidget(host)
     host.resize(740, 200)
     tray._attach_layout = FlowLayout(host)
-    tray._attachments = [str(tmp_path / f"{i}.txt") for i in range(32)]
+    tray._attachments = [str(tmp_path / f"{i}.png") for i in range(32)]
     tray._rebuild_attachment_chips()
     qapp.processEvents()
     samples = []

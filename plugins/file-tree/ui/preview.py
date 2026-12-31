@@ -8,19 +8,24 @@
 - 限流：超大文本只显示前 N 行，超大图片按长边缩放载入，超标文件拒绝预览
 
 设计约束（闭包）：
-- 不导入 plugins.conversation_engine.core / plugins.qt_frontend.widgets 内部的任何模块（与 cards.py / tree_widget.py 同规则）
+- 不导入 plugins.session_backend.core / plugins.qt_frontend.widgets 内部的任何模块（与 cards.py / tree_widget.py 同规则）
 - 纯 PyQt5 + 插件 SDK，文件读写走 stdlib
 """
 
 import base64
 import csv
+import hashlib
 import json
 import math
 import os
 import re
+import stat
 import struct
 import sys
+import tempfile
 import zipfile
+from bisect import bisect_left
+from functools import lru_cache
 from html import escape as _html_escape
 from typing import Callable, Optional, Tuple
 from urllib.parse import quote
@@ -34,6 +39,7 @@ from PyQt5.QtCore import (
     QPointF,
     QRect,
     QRectF,
+    QRegularExpression,
     QSize,
     QSizeF,
     Qt,
@@ -47,15 +53,21 @@ from PyQt5.QtGui import (
     QColor,
     QDesktopServices,
     QFont,
+    QFontDatabase,
     QIcon,
+    QImage,
     QImageReader,
     QKeySequence,
+    QMovie,
     QPainter,
     QPalette,
     QPixmap,
+    QSyntaxHighlighter,
     QTextBlockFormat,
+    QTextCharFormat,
     QTextCursor,
     QTextDocument,
+    QTextLayout,
 )
 from PyQt5.QtWidgets import (
     QFrame,
@@ -63,13 +75,13 @@ from PyQt5.QtWidgets import (
     QGraphicsView,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
     QShortcut,
     QSizePolicy,
     QSlider,
+    QStackedLayout,
     QStackedWidget,
     QStyle,
     QTextBrowser,
@@ -91,9 +103,7 @@ try:
 except Exception:  # pragma: no cover
     QGraphicsVideoItem = None
     QVideoWidget = None
-from drifox_zero.sdk import TransparentToolButton
-from drifox_zero.sdk import AppIcon
-from drifox_zero.sdk import caps_for
+from drifox_zero.sdk import AppIcon, ChoiceSearch, TransparentToolButton, caps_for, pool_for, use
 
 from .diffview import (
     DiffModel,
@@ -105,6 +115,7 @@ from .diffview import (
     diff_for_path,
 )
 from .highlight import CodeHighlighter, analyze
+from .video_cover import VideoCover, read_cover
 
 icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or AppIcon
 
@@ -114,6 +125,8 @@ TEXT_MAX_BYTES = 1024 * 1024  # 超过只读前 1MB
 
 # 查找栏匹配数上限：极多的匹配逐条建 ExtraSelection 会拖慢输入响应
 _FIND_MAX_HITS = 1000
+# 单行长日志若不折行，Qt 在每次移动光标时都要绘制整行。
+_AUTO_WRAP_CHARS = 16 * 1024
 # 编辑入口快捷键：mac 用 ⌘E（Ctrl+E 是系统 emacs 行尾绑定）
 _EDIT_KEY = "Meta+E" if sys.platform == "darwin" else "Ctrl+E"
 _EDIT_KEY_HINT = "⌘E" if sys.platform == "darwin" else "Ctrl+E"
@@ -166,9 +179,9 @@ _MINDMAP_EXTS = {".mm", ".opml", ".xmind"}
 _MD_CYCLE = {"render": "source_hl", "source_hl": "source_plain", "source_plain": "render"}
 # 渲染态走插件 WebView 的类型；媒体只读渲染类型；文本类（可读/可编辑）类型
 _RICH_KINDS = ("markdown", "html", "svg", "csv", "json")
-_MEDIA_KINDS = ("video", "audio", "model", "mindmap", "gif")
+_IMAGE_KINDS = ("image", "gif")
 _PLAYER_KINDS = ("video", "audio")  # QtMultimedia 播放（Servo 无媒体后端）
-_WEB_MEDIA_KINDS = ("model", "mindmap", "gif")  # WebView 渲染的媒体类型
+_WEB_MEDIA_KINDS = ("model", "mindmap")  # WebView 渲染的媒体类型
 _TEXT_KINDS = ("text", "markdown", "html", "svg", "csv", "json")
 
 # 预览页 _content 页索引
@@ -199,7 +212,6 @@ def _image_exts() -> frozenset:
 
 
 _IMAGE_EXTS = _image_exts()
-# GIF 走 WebView 保动画（QImage 只出首帧）
 _GIF_EXTS = {".gif"}
 
 
@@ -215,7 +227,7 @@ def detect_kind(path: str) -> str:
     # SVG 优先于图片：Qt 图片渲染不支持完整 SVG（滤镜/文字/脚本），走 WebView
     if ext in _SVG_EXTS:
         return "svg"
-    # GIF 走 WebView：QImage 只能出首帧，WebView 保留多帧动画
+    # GIF 先于通用图片识别，交给 QMovie 按帧解码。
     if ext in _GIF_EXTS:
         return "gif"
     if ext in _IMAGE_EXTS:
@@ -264,21 +276,77 @@ def _decode_bytes(raw: bytes) -> str:
     return _decode_with_encoding(raw)[0]
 
 
+def _file_version(st, raw):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, hashlib.sha256(raw).digest()
+
+
+def _disk_version(path):
+    with open(path, "rb") as stream:
+        return _file_version(os.fstat(stream.fileno()), stream.read(TEXT_MAX_BYTES + 1))
+
+
+def _commit_text(path, payload, expected):
+    # 写完临时文件再复核版本。沿用链接目标与原权限，写入失败时保留原文件。
+    target = os.path.realpath(path)
+    if not os.access(target, os.W_OK):
+        raise PermissionError("文件不可写")
+    mode = stat.S_IMODE(os.stat(target).st_mode)
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(target), delete=False) as stream:
+            pending = stream.name
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(pending, mode)
+        if os.path.realpath(path) != target or _disk_version(target) != expected:
+            raise OSError("保存期间文件再次发生变化，请核对后重试")
+        os.replace(pending, target)
+        pending = None
+    finally:
+        if pending:
+            try:
+                os.unlink(pending)
+            except OSError as exc:
+                logger.warning(f"[FilePreview] 临时文件清理失败: {exc}")
+
+
+def _restore_line_endings(source, text, eol):
+    """Qt 将段落转成同一种分隔符。仅在原文件混用行尾时按行匹配。"""
+    separators = re.findall(r"\r\n|[\n\r\u2029]", source)
+    if not separators or all(s == eol for s in separators):
+        return text.replace("\n", eol)
+    from difflib import SequenceMatcher
+
+    before = re.split(r"\r\n|[\n\r\u2029]", source)
+    after = text.split("\n")
+    endings = [eol] * len(after)
+    for op, i, j, x, y in SequenceMatcher(None, before, after).get_opcodes():
+        if op in ("equal", "replace"):
+            for offset in range(min(j - i, y - x, len(separators) - i)):
+                endings[x + offset] = separators[i + offset]
+    endings[-1] = ""
+    return "".join(line + ending for line, ending in zip(after, endings, strict=True))
+
+
 def read_text_full(path: str) -> Tuple[str, str, dict]:
     """读文本，返回 ``(内容, 限流提示, 元数据)``；二进制内容抛 ``ValueError``
 
     元数据记录写回所需信息：``encoding``（原编码）/ ``eol``（原行尾）/
     ``truncated``（内容被截断则禁止编辑）/ ``mtime_ns`` / ``size``。
     """
-    st = os.stat(path)
-    size = st.st_size
-    over_bytes = size > TEXT_MAX_BYTES
     with open(path, "rb") as f:
-        raw = f.read(TEXT_MAX_BYTES if over_bytes else size + 1)
+        st = os.fstat(f.fileno())
+        size = st.st_size
+        raw = f.read(TEXT_MAX_BYTES + 1)
+    over_bytes = len(raw) > TEXT_MAX_BYTES or len(raw) != size
+    raw = raw[:TEXT_MAX_BYTES]
     if b"\x00" in raw[:8192]:
         raise ValueError("该文件含二进制内容，无法作为文本预览")
     text, encoding = _decode_with_encoding(raw)
-    eol = "\r\n" if b"\r\n" in raw else "\n"
+    match = re.search(r"\r\n|[\n\r]", text)
+    eol = match[0] if match else "\n"
+    lossy = not over_bytes and text.encode(encoding) != raw
 
     over_lines = False
     total_lines = 0
@@ -299,7 +367,11 @@ def read_text_full(path: str) -> Tuple[str, str, dict]:
         hint = f"文件行数较多，仅显示前 {TEXT_MAX_LINES} 行{tail}"
     else:
         hint = ""
+    if lossy:
+        hint = "文件编码无法无损识别，仅可预览"
     meta = {
+        "version": _file_version(st, raw),
+        "lossy": lossy,
         "encoding": encoding,
         "eol": eol,
         "truncated": bool(over_bytes or over_lines),
@@ -315,8 +387,8 @@ def read_text(path: str) -> Tuple[str, str]:
     return text, hint
 
 
-def read_image(path: str) -> Tuple[QPixmap, str]:
-    """读图片，返回 (pixmap, 缩放提示)。超限或解码失败抛 ``ValueError``。"""
+def _image_reader(path: str) -> Tuple[QImageReader, str]:
+    """静图和动图共用文件大小限制和缩放策略。"""
     size = os.path.getsize(path)
     if size > IMAGE_MAX_BYTES:
         raise ValueError(f"图片过大（{size / 1024 / 1024:.1f} MB），请用默认程序打开")
@@ -331,20 +403,32 @@ def read_image(path: str) -> Tuple[QPixmap, str]:
             scale = IMAGE_MAX_SIDE / float(max(w, h))
             reader.setScaledSize(QSize(max(1, int(w * scale)), max(1, int(h * scale))))
             hint = f"图片尺寸 {w}×{h}，已缩小载入"
+    return reader, hint
+
+
+def read_image(path: str) -> Tuple[QPixmap, str]:
+    """读图片，返回 (pixmap, 缩放提示)。超限或解码失败抛 ``ValueError``。"""
+    reader, hint = _image_reader(path)
     image = reader.read()
     if image.isNull():
         raise ValueError(reader.errorString() or "无法读取该图片")
     return QPixmap.fromImage(image), hint
 
 
+@lru_cache(maxsize=1)
+def _mono_family() -> str:
+    # Qt 在 macOS 遇到缺失的首选字体会同步构建全部别名。按原顺序选已安装的字体。
+    installed = set(QFontDatabase().families())
+    for name in ("Cascadia Mono", "Consolas", "Menlo", "DejaVu Sans Mono", "Courier New"):
+        if name in installed:
+            return name
+    return QFontDatabase.systemFont(QFontDatabase.FixedFont).family()
+
+
 def _mono_font(pixel_size: int) -> QFont:
-    font = QFont()
+    font = QFont(_mono_family())
     font.setStyleHint(QFont.Monospace)
-    try:
-        font.setFamilies(["Cascadia Mono", "Consolas", "Menlo", "DejaVu Sans Mono", "Courier New"])
-    except (AttributeError, TypeError):
-        font.setFamily("Consolas")
-    font.setPixelSize(max(11, int(pixel_size)))
+    font.setPixelSize(max(10, int(pixel_size)))
     return font
 
 
@@ -469,7 +553,7 @@ class _ElidedLabel(QLabel):
         self._update_elide()
 
     def _update_elide(self):
-        avail = max(0, self.width() - 2)
+        avail = max(0, self.contentsRect().width() - 2)
         elided = self.fontMetrics().elidedText(self._full_text, self.elide_mode, avail)
         super().setText(elided)
 
@@ -502,6 +586,7 @@ class _CodeView(QPlainTextEdit):
         super().__init__(parent)
         self.setReadOnly(True)
         self.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self._manual_wrap = False
         self.setFrameShape(QFrame.NoFrame)
         self.setUndoRedoEnabled(False)
         self.setCursorWidth(1)
@@ -516,6 +601,11 @@ class _CodeView(QPlainTextEdit):
         self._source_path = ""
         self._source_text = ""
         self._highlighter = CodeHighlighter(self.document())
+        self._highlight_tasks = None
+        self._highlight_job = None
+        self._highlight_timer = QTimer(self)
+        self._highlight_timer.setSingleShot(True)
+        self._highlight_timer.timeout.connect(self._run_highlight_async)
         self._gutter_bg = QColor(255, 255, 255, 16)
         self._gutter_text = QColor(150, 150, 150)
         self._gutter = _LineNumberArea(self)
@@ -566,7 +656,7 @@ class _CodeView(QPlainTextEdit):
         # 字号与样式分开判定：只改字号不该重设样式表，只改颜色不该重置用户缩放。
         # want_px == _font_px 这道判定不能省：Ctrl+滚轮 set_font_pixel_size 会绕过
         # 签名改字号，只比签名会把缩放后的字号「粘」在新打开的文件上不回默认值。
-        font_changed = want_px != self._font_px
+        font_changed = self._theme_sig is None or want_px != self._font_px
         style_changed = style_sig != self._theme_sig
         if not font_changed and not style_changed:
             return
@@ -586,6 +676,7 @@ class _CodeView(QPlainTextEdit):
                 f"QPlainTextEdit {{"
                 f"  background: transparent; border: none;"
                 f"  color: {text_color.name()};"
+                f"  selection-color: {text_color.name()};"
                 f"  selection-background-color: {selection.name(QColor.HexArgb)};"
                 f"}}"
                 f"{extra_qss}"
@@ -634,20 +725,20 @@ class _CodeView(QPlainTextEdit):
     def show_source(self) -> None:
         """切回源码视图（保留已挂的差异模型与变更行底色）"""
         self._diff_mode = False
-        self._highlighter.clear()
+        self._highlighter.clear(replacing_text=True)
         self._applied_blocks = set()  # setPlainText 抹掉全部块格式
         self.setPlainText(self._source_text)
         self._update_gutter_width()
         self._apply_diff_marks()
-        if self._highlight_on and self._source_text:
-            QTimer.singleShot(0, self._run_highlight_async)
+        self.refresh_highlight()
 
     def _render_diff_model(self) -> None:
         """把 diff 模型的行序列摆进视图（带 +/- 底色）"""
         model = self._diff_model
         if model is None:
             return
-        self._highlighter.clear()  # 差异视图不做语法高亮（底色才是主信息）
+        self.cancel_highlight()
+        self._highlighter.clear(replacing_text=True)  # 差异视图的颜色来自变更标记
         text_lines = []
         self._diff_new_numbers = []
         self._diff_old_numbers = []
@@ -776,6 +867,82 @@ class _CodeView(QPlainTextEdit):
         cr = self.contentsRect()
         self._gutter.setGeometry(QRect(cr.left(), cr.top(), self.line_number_area_width(), cr.height()))
 
+    def paintEvent(self, e):  # noqa: N802
+        # Qt5 在未折行时，即使只移动一次选区也会绘制整行的所有字形。
+        # 只读长日志复用原文档的定位和选区，只把可见列及两侧余量交给绘制器。
+        if self.isReadOnly() and not self.wrap_enabled() and self.blockCount() <= 2 and self._paint_wide_line():
+            return
+        super().paintEvent(e)
+
+    def _paint_wide_line(self) -> bool:
+        doc = self.document()
+        if doc is None or doc.characterCount() <= _AUTO_WRAP_CHARS:
+            return False
+        viewport = self.viewport()
+        block = doc.begin()
+        # 允许日志末尾带一个换行。跨行选择、第二行有内容或底纹时交回原生绘制。
+        if doc.blockCount() == 2:
+            tail = block.next()
+            if (
+                tail.length() != 1
+                or tail.blockFormat().background().style() != Qt.BrushStyle.NoBrush
+                or self.textCursor().selectionEnd() >= tail.position()
+            ):
+                return False
+        layout = block.layout()
+        if (
+            viewport is None
+            or layout is None
+            or layout.lineCount() != 1
+            or block.blockFormat().background().style() != Qt.BrushStyle.NoBrush
+            or layout.formats()
+        ):
+            return False
+        # 制表位、双向文字、语法着色和差异底纹使用完整排版，避免切片改变字形位置。
+        if getattr(self, "_wide_revision", None) != doc.revision():
+            import unicodedata
+
+            self._wide_revision = doc.revision()
+            chars = set(block.text())
+            self._wide_plain = "\t" not in chars and not any(
+                unicodedata.bidirectional(c) in {"R", "AL", "AN", "RLE", "RLO", "RLI"} for c in chars
+            )
+        if not self._wide_plain:
+            return False
+        layout.setCacheEnabled(True)
+        line = layout.lineAt(0)
+        origin = self.blockBoundingGeometry(block).translated(self.contentOffset()).topLeft()
+        left = line.xToCursor(-origin.x() - 64)
+        right = line.xToCursor(viewport.width() - origin.x() + 64)
+        if right <= left:
+            return False
+        cursor = QTextCursor(doc)
+        cursor.setPosition(left)
+        cursor.setPosition(right, QTextCursor.KeepAnchor)
+        # 位置均为 Qt 的 UTF-16 偏移，避免 emoji 后光标与搜索高亮错位。
+        part = QTextLayout(cursor.selectedText(), doc.defaultFont(), viewport)
+        part.setTextOption(layout.textOption())
+        part.beginLayout()
+        visible = part.createLine()
+        visible.setLineWidth(line.width())
+        part.endLayout()
+        start = line.cursorToX(left)[0]
+        if abs(visible.cursorToX(right - left)[0] - (line.cursorToX(right)[0] - start)) > 0.1:
+            return False
+        ctx = self.getPaintContext()
+        highlights = []
+        for selection in ctx.selections:
+            a = max(left, selection.cursor.selectionStart())
+            b = min(right, selection.cursor.selectionEnd())
+            if b > a:
+                region = QTextLayout.FormatRange()
+                region.start, region.length, region.format = a - left, b - a, selection.format
+                highlights.append(region)
+        painter = QPainter(viewport)
+        painter.setPen(ctx.palette.text().color())
+        part.draw(painter, origin + QPointF(start, line.y() + line.ascent() - visible.ascent()), highlights)
+        return True
+
     def paint_line_numbers(self, event):
         painter = QPainter(self._gutter)
         painter.fillRect(event.rect(), self._gutter_bg)
@@ -833,25 +1000,25 @@ class _CodeView(QPlainTextEdit):
     # ── 内容 ──
 
     def set_source(self, path: str, text: str) -> Tuple[str, str]:
-        """载入文本：先出字，语法高亮延后一拍（词法分析是同步 CPU 活）
-
-        实测 1800 行 Python：读取 0.5ms、pygments 176ms、格式化重绘 150ms。
-        串行做会让点开文件有 300ms+ 白屏，先 setPlainText 让内容立刻可读，
-        高亮补上后重绘一次，代价远小于首帧延迟。
-        """
+        """立即显示文本，词法分析放到受管后台任务。"""
         self._source_path = path
         self._source_text = text
-        self._highlighter.clear()  # 先清旧 spans：setPlainText 会触发 rehighlight
+        self._highlighter.clear(replacing_text=True)
         self._diff_mode = False  # 新文件一律回源码态，差异由调用方随后投递
         self._applied_blocks = set()  # setPlainText 抹掉全部块格式
+        # 只改显示，不插入换行符。用户手动切换后，同一预览面板始终沿用其选择。
+        if not self._manual_wrap:
+            long_line = len(text) >= _AUTO_WRAP_CHARS and any(
+                len(line) >= _AUTO_WRAP_CHARS for line in text.splitlines()
+            )
+            if long_line != self.wrap_enabled():
+                self.setLineWrapMode(QPlainTextEdit.WidgetWidth if long_line else QPlainTextEdit.NoWrap)
         self.setPlainText(text)
         self.moveCursor(QTextCursor.Start)
         self._update_gutter_width()
         self._apply_diff_marks()  # setPlainText 抹掉块格式：已挂的变更底色要补回
-        if self._highlight_on and text:
-            QTimer.singleShot(0, self._run_highlight_async)
-        else:
-            self._language = ""
+        self._language = ""
+        self.refresh_highlight()
         return "", "" if self._highlight_on else "off"
 
     def set_editable(self, editable: bool) -> None:
@@ -860,47 +1027,71 @@ class _CodeView(QPlainTextEdit):
         self.setReadOnly(not editable)
         self.setUndoRedoEnabled(editable)
         if editable:
+            self.cancel_highlight()
+            self._highlighter.clear()
             self.setFocus()
 
     def is_editable(self) -> bool:
         return not self.isReadOnly()
 
+    def reset_source(self) -> None:
+        """新文件即将替换旧内容。切到图片或媒体也要停止旧文件的高亮。"""
+        self.cancel_highlight()
+        self._highlighter.clear(replacing_text=True)
+        self._diff_mode = False
+        self._diff_model = None
+        self._line_marks = {}
+        self._source_text = ""
+        self._source_path = ""
+
+    def cancel_highlight(self) -> None:
+        self._highlight_timer.stop()
+        if self._highlight_job is not None:
+            self._highlight_job.cancel()
+            self._highlight_job = None
+
     def refresh_highlight(self) -> None:
-        """保存/退出编辑后按最新文本重算高亮（下一拍异步，不堵保存动作）"""
-        if self._highlight_on and self._source_text:
-            QTimer.singleShot(0, self._run_highlight_async)
+        self.cancel_highlight()
+        if self._highlight_on and self._source_text and not self._diff_mode and not self.is_editable():
+            # 同一次事件内连续切文件，只分析最后一个。
+            self._highlight_timer.start(0)
 
     def _run_highlight_async(self) -> None:
-        """下一拍事件循环里做词法分析（不堵首帧）"""
-        text = self._source_text
-        if not text or not self._highlight_on:
-            return
-        path = self._source_path
-        spans, language, skipped = analyze(path, text)
-        if text is not self._source_text or path != self._source_path:
-            return  # 期间换了文件，旧结果直接丢弃
-        if spans:
-            self._highlighter.set_spans(spans)
-        else:
-            self._highlighter.clear()
+        path, text = self._source_path, self._source_text
+        try:
+            if self._highlight_tasks is None:
+                pool = pool_for("file-tree", surface="ui", host=self.window())
+                if pool is None or "task.background" not in pool:
+                    # 独立预览没有任务宿主时保留原来的本地着色，不创建失管线程。
+                    self._accept_highlight(analyze(path, text))
+                    return
+                self._highlight_tasks = pool.branch("task.background", owner=self)
+            self._highlight_job = self._highlight_tasks["task.background"](
+                lambda handle: analyze(path, text, is_cancelled=handle.cancelled),
+                name="file-tree-highlight",
+                on_done=self._accept_highlight,
+                on_error=self._highlight_failed,
+            )
+        except (KeyError, PermissionError, RuntimeError) as exc:
+            self._highlight_failed(exc)
+
+    def _highlight_failed(self, _exc) -> None:
+        self._accept_highlight(([], "", "failed"))
+
+    def _accept_highlight(self, result) -> None:
+        self._highlight_job = None
+        spans, language, skipped = result
+        self._highlighter.set_spans(spans, self.firstVisibleBlock().blockNumber())
         self._language = language
         self.highlight_ready.emit(language, skipped)
 
-    def _apply_highlight(self) -> Tuple[str, str]:
-        if not self._highlight_on or not self._source_text:
-            self._highlighter.clear()
-            return "", "off"
-        spans, language, skipped = analyze(self._source_path, self._source_text)
-        if spans:
-            self._highlighter.set_spans(spans)
-        else:
-            self._highlighter.clear()
-        self._language = language
-        return language, skipped
-
     def set_highlight_enabled(self, enabled: bool) -> Tuple[str, str]:
         self._highlight_on = bool(enabled)
-        return self._apply_highlight()
+        self.refresh_highlight()
+        if not self._highlight_on:
+            self._highlighter.clear()
+            return "", "off"
+        return self._language, ""
 
     def highlight_enabled(self) -> bool:
         return self._highlight_on
@@ -911,6 +1102,7 @@ class _CodeView(QPlainTextEdit):
     # ── 换行 / 字号 ──
 
     def set_wrap(self, enabled: bool) -> None:
+        self._manual_wrap = True
         self.setLineWrapMode(QPlainTextEdit.WidgetWidth if enabled else QPlainTextEdit.NoWrap)
 
     def wrap_enabled(self) -> bool:
@@ -959,6 +1151,7 @@ class _ImageView(QWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._pixmap = QPixmap()
+        self._movie: Optional[QMovie] = None
         self._zoom = 1.0
         self._offset = QPointF(0.0, 0.0)
         self._drag_origin: Optional[QPoint] = None
@@ -973,7 +1166,46 @@ class _ImageView(QWidget):
 
     # ── 状态 ──
 
+    def set_gif(self, path: str) -> str:
+        reader, hint = _image_reader(path)
+        movie = QMovie(path, b"gif", self)
+        # 逐帧读取，避免长动图的全部解码帧常驻内存。
+        movie.setCacheMode(QMovie.CacheNone)
+        if reader.scaledSize().isValid():
+            movie.setScaledSize(reader.scaledSize())
+        movie.start()
+        first = movie.currentPixmap()
+        if first.isNull():
+            movie.deleteLater()
+            raise ValueError(movie.lastErrorString() or "无法读取该 GIF")
+        self.set_pixmap(first)
+        self._movie = movie
+        movie.frameChanged.connect(self._on_gif_frame)
+        if not self.isVisible():
+            movie.setPaused(True)
+        return hint
+
+    def _on_gif_frame(self, _frame: int) -> None:
+        if self._movie is not None:
+            # 换帧保留用户的缩放和平移。
+            self._pixmap = self._movie.currentPixmap()
+            self.update()
+
+    def hideEvent(self, event):  # noqa: N802
+        if self._movie is not None and self._movie.state() == QMovie.Running:
+            self._movie.setPaused(True)
+        super().hideEvent(event)
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        if self._movie is not None and self._movie.state() == QMovie.Paused:
+            self._movie.setPaused(False)
+
     def set_pixmap(self, pixmap: QPixmap) -> None:
+        if self._movie is not None:
+            self._movie.stop()
+            self._movie.deleteLater()
+            self._movie = None
         self._pixmap = pixmap
         self._zoom = 1.0
         self._offset = QPointF(0.0, 0.0)
@@ -1204,59 +1436,56 @@ class _ImageView(QWidget):
 
 
 class _FindBar(QFrame):
-    """预览页查找栏：输入框 + 匹配计数 + 上一个/下一个 + 关闭
+    """文件树和预览页共用查找栏：输入框 + 匹配计数 + 上一个/下一个 + 关闭
 
-    Enter / ↓ = 下一个，Shift+Enter / ↑ = 上一个，Esc = 关闭。
+    ↑↓ 循环切换，Esc 关闭。文件树允许回车确认当前项。
     """
 
     query_changed = pyqtSignal(str)
     step_requested = pyqtSignal(int)  # +1 下一个 / -1 上一个
     closed = pyqtSignal()
 
-    def __init__(self, parent: Optional[QWidget] = None):
+    def __init__(self, parent: Optional[QWidget] = None, *, placeholder="在文件中查找", confirm=False):
         super().__init__(parent)
         self.setObjectName("file-preview-findbar")
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 4, 6, 4)
-        lay.setSpacing(4)
+        lay.setSpacing(2)
 
-        self._edit = QLineEdit(self)
+        self._confirm = confirm
+        self._edit = ChoiceSearch(placeholder, self)
         self._edit.setObjectName("file-preview-find-input")
-        self._edit.setPlaceholderText("在文件中查找（Enter 下一个，Esc 关闭）")
-        # 不用 QLineEdit 内置清除叉：一个「叉」就够（右侧关闭按钮），窄面板
-        # 下固定宽度控件过多会把关闭按钮挤出可视区，点不到。
-        self._edit.setMinimumWidth(40)
-        self._edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._edit.setToolTip(
+            "↑↓ 切换匹配项，回车查看，Esc 关闭" if confirm else "Enter 查找下一个，Shift+Enter 查找上一个，Esc 关闭"
+        )
         self._edit.textChanged.connect(self.query_changed.emit)
         self._edit.installEventFilter(self)
-
-        self._count = QLabel("", self)
-        self._count.setObjectName("file-preview-find-count")
-        self._count.setMinimumWidth(36)
-        self._count.setAlignment(Qt.AlignCenter)
 
         self._prev_btn = TransparentToolButton(self)
         self._prev_btn.setFixedSize(24, 24)
         self._prev_btn.setAccessibleName("上一个匹配项")
-        self._prev_btn.setToolTip("上一个（Shift+Enter）")
+        self._prev_btn.setToolTip("上一个（↑ / Shift+Enter / Shift+F3）")
         self._prev_btn.clicked.connect(lambda *_: self.step_requested.emit(-1))
 
         self._next_btn = TransparentToolButton(self)
         self._next_btn.setFixedSize(24, 24)
         self._next_btn.setAccessibleName("下一个匹配项")
-        self._next_btn.setToolTip("下一个（Enter）")
+        self._next_btn.setToolTip("下一个（↓ / F3）" if confirm else "下一个（↓ / Enter / F3）")
         self._next_btn.clicked.connect(lambda *_: self.step_requested.emit(1))
 
         self._close_btn = TransparentToolButton(self)
         self._close_btn.setFixedSize(24, 24)
+        self._close_btn.setAccessibleName("关闭查找")
         self._close_btn.setToolTip("关闭查找（Esc）")
         self._close_btn.clicked.connect(self._on_close_clicked)
 
+        for button in (self._prev_btn, self._next_btn, self._close_btn):
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         lay.addWidget(self._edit, 1)
-        lay.addWidget(self._count)
         lay.addWidget(self._prev_btn)
         lay.addWidget(self._next_btn)
         lay.addWidget(self._close_btn)
+        self.set_count(0, 0)
         self.hide()
 
     def _on_close_clicked(self, *_args) -> None:
@@ -1266,8 +1495,22 @@ class _FindBar(QFrame):
     def query(self) -> str:
         return self._edit.text()
 
-    def set_count(self, current: int, total: int) -> None:
-        self._count.setText(f"{current + 1}/{total}" if total else "")
+    def set_count(self, current: int, total: int, truncated: bool = False, *, pending=False, description="") -> None:
+        label = "0" if self.query() else ""
+        status = "未找到匹配项" if label else ""
+        if total:
+            label = f"{current + 1}/{total}" + ("+" if truncated else "")
+            status = f"第 {current + 1} 项，" + (f"仅显示前 {total} 项" if truncated else f"共 {total} 项")
+        # 同一轮匹配内数字区宽度固定，窄面板也给短计数留位置。
+        digits = 2 * len(str(total)) + 1 + int(truncated)
+        if pending:
+            label = label + "…" if total else "…"
+            digits += 1
+        self._edit.set_feedback(
+            label, description or status, digits=digits, progress=(current + 1) / total if total > 1 else 0.0
+        )
+        self._prev_btn.setEnabled(total > 1 or pending)
+        self._next_btn.setEnabled(total > 1 or pending)
 
     def open_bar(self) -> None:
         self.show()
@@ -1275,12 +1518,20 @@ class _FindBar(QFrame):
         self._edit.selectAll()
 
     def eventFilter(self, obj, event):  # noqa: N802
-        if obj is self._edit and event.type() == QEvent.KeyPress:
+        if obj is self._edit and event.type() == QEvent.Type.KeyPress:
             key = event.key()
-            if key in (Qt.Key_Return, Qt.Key_Enter):
-                self.step_requested.emit(-1 if event.modifiers() & Qt.ShiftModifier else 1)
+            mods = event.modifiers()
+            shift = mods & Qt.KeyboardModifier.ShiftModifier
+            if key == Qt.Key.Key_F3 and mods in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier):
+                self.step_requested.emit(-1 if shift else 1)
                 return True
-            if key == Qt.Key_Escape:
+            if self._confirm and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not shift:
+                return False  # QLineEdit.returnPressed 确认当前文件
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Up, Qt.Key.Key_Down):
+                back = key == Qt.Key.Key_Up or (key != Qt.Key.Key_Down and shift)
+                self.step_requested.emit(-1 if back else 1)
+                return True
+            if key == Qt.Key.Key_Escape:
                 self.closed.emit()
                 return True
         return super().eventFilter(obj, event)
@@ -1290,20 +1541,16 @@ class _FindBar(QFrame):
         text_color: QColor,
         secondary: QColor,
         border: QColor,
-        is_dark: bool,
         family: str,
         font_size: int,
     ) -> None:
-        bg = "#2d2d34" if is_dark else "#ffffff"
+        self._edit.setFixedHeight(max(32, font_size + 18))
         border_css = f"rgba({border.red()},{border.green()},{border.blue()},90)"
         self.setStyleSheet(
             f"#file-preview-findbar {{ background: transparent;"
             f"  border-bottom: 1px solid {border_css}; }}"
-            f"#file-preview-find-input {{ background: {bg}; color: {text_color.name()};"
-            f"  border: 1px solid {border_css}; border-radius: 4px; padding: 2px 6px;"
-            f"  font-family: '{family}'; font-size: {max(11, font_size - 2)}px; }}"
-            f"#file-preview-find-count {{ color: {secondary.name()}; background: transparent;"
-            f"  font-family: '{family}'; font-size: {max(11, font_size - 2)}px; }}"
+            f"#file-preview-find-input {{ background: transparent; color: {text_color.name()};"
+            f"  border: none; padding: 4px 0; font-family: '{family}'; font-size: {font_size}px; }}"
             f"#file-preview-findbar QToolButton {{ color: {secondary.name()}; background: transparent;"
             f"  border: none; }}"
         )
@@ -2315,6 +2562,14 @@ def _json_document(
     counter = [0]
     max_nodes = 5000
 
+    def render_container(left: str, items: list[str], right: str) -> str:
+        # 展开时右括号与左括号同级，折叠时由 summary 补上省略号和右括号。
+        return (
+            f'<details open><summary class="j-punct" data-close="{right}">{left}</summary>'
+            f'<div class="j-children">{"".join(items)}</div>'
+            f'<div class="j-punct">{right}</div></details>'
+        )
+
     def render(value) -> str:
         counter[0] += 1
         if counter[0] > max_nodes:
@@ -2331,10 +2586,7 @@ def _json_document(
                     f'<div class="j-row"><span class="j-key">{_html_escape(str(k))}</span>'
                     f'<span class="j-punct">: </span>{render(v)}</div>'
                 )
-            return (
-                '<details open><summary><span class="j-punct">{</span></summary>'
-                f'<div class="j-children">{"".join(items)}</div></details>'
-            )
+            return render_container("{", items, "}")
         if isinstance(value, list):
             if not value:
                 return '<span class="j-punct">[]</span>'
@@ -2344,10 +2596,7 @@ def _json_document(
                     items.append('<div class="j-row"><span class="j-null">…</span></div>')
                     break
                 items.append(f'<div class="j-row">{render(v)}</div>')
-            return (
-                '<details open><summary><span class="j-punct">[</span></summary>'
-                f'<div class="j-children">{"".join(items)}</div></details>'
-            )
+            return render_container("[", items, "]")
         if isinstance(value, bool):
             return f'<span class="j-bool">{"true" if value else "false"}</span>'
         if value is None:
@@ -2367,6 +2616,7 @@ def _json_document(
         + ".j-children{margin-left:14px;padding-left:10px;border-left:1px solid " + border_rgba + ";}"
         + "summary{cursor:pointer;list-style:none;outline:none;}"
         + "summary::-webkit-details-marker{display:none;}"
+        + 'details:not([open])>summary::after{content:"…" attr(data-close);}'
         + ".j-row{white-space:pre-wrap;overflow-wrap:anywhere;}"
         + f".j-key{{color:{accent.name()};}}"
         + f".j-punct{{color:{secondary.name()};}}"
@@ -2381,6 +2631,18 @@ def _json_document(
     )
 
 
+def request_browser(url: QUrl) -> bool:
+    if url.isLocalFile() and not url.toLocalFile().lower().endswith((".htm", ".html", ".xhtml")):
+        return False
+    if url.scheme() not in ("http", "https", "file"):
+        return False
+    try:
+        handler = caps_for("browser.open", surface="ui")
+        return bool(handler and handler(url.toString(QUrl.FullyEncoded)))
+    except (PermissionError, RuntimeError):
+        return False
+
+
 class _MdLinkBridge(QObject):
     """markdown 渲染页的链接桥：JS 拦截 <a> 点击后交给宿主打开"""
 
@@ -2391,6 +2653,10 @@ class _MdLinkBridge(QObject):
     @pyqtSlot(str)
     def openLink(self, href: str) -> None:
         self._page._open_md_link(href)
+
+
+def video_poster(path, *, max_side):
+    return use("service.qt_frontend:video_poster")(path, max_side=max_side)
 
 
 class _SceneVideoView(QGraphicsView):
@@ -2430,6 +2696,13 @@ class _MediaPlayerView(QWidget):
         self._seeking = False
         self._player = None
         self._video_attached = False
+        self._muted = False
+        self._poster_tasks = None
+        self._poster_job = None
+        self._poster_generation = 0
+        self._pending_video = QTimer(self)
+        self._pending_video.setSingleShot(True)
+        self._pending_video.timeout.connect(self._set_media)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -2438,13 +2711,15 @@ class _MediaPlayerView(QWidget):
         layout.setSpacing(0)
 
         self._video_host = QWidget(self)
-        vh = QVBoxLayout(self._video_host)
+        vh = QStackedLayout(self._video_host)
+        vh.setStackingMode(QStackedLayout.StackAll)
         vh.setContentsMargins(0, 0, 0, 0)
+        self._poster = VideoCover(self._video_host)
         self._video = None
         self._video_output = None
         try:
-            if sys.platform == "darwin":
-                # AVFoundation 的 QVideoWidget 播放时会把祖先和兄弟控件转成原生 NSView。
+            if sys.platform in ("win32", "darwin"):
+                # QVideoWidget 会把祖先和兄弟控件转成原生窗口，干扰主界面的鼠标命中。
                 if QGraphicsVideoItem is not None:
                     self._video = _SceneVideoView(self._video_host)
                     self._video_output = self._video.output
@@ -2457,6 +2732,12 @@ class _MediaPlayerView(QWidget):
             self._video.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             self._video_click_target.installEventFilter(self)
             vh.addWidget(self._video)
+            if isinstance(self._video, _SceneVideoView):
+                self._video_output.nativeSizeChanged.connect(self._on_video_size)
+        vh.addWidget(self._poster)
+        vh.setCurrentWidget(self._poster)
+        self._poster.installEventFilter(self)
+        self._poster.hide()
 
         self._audio_card = QFrame(self)
         self._audio_card.setObjectName("media-audio-card")
@@ -2516,8 +2797,11 @@ class _MediaPlayerView(QWidget):
     # ── 公开接口 ──
 
     def load(self, path: str, kind: str) -> None:
+        if not self._stopped:
+            self.stop()
         self._path = path
         self._kind = kind
+        self._pending_video.stop()
         self._stopped = False
         self._error_label.setVisible(False)
         video_mode = kind == "video"
@@ -2529,6 +2813,13 @@ class _MediaPlayerView(QWidget):
         self._slider.setValue(0)
         self._duration = 0
         self._time_label.setText("00:00 / 00:00")
+        try:
+            if os.path.getsize(path) == 0:
+                self._show_error("文件为空（0 字节），请等待写入完成后刷新预览，或重新生成文件")
+                return
+        except OSError as exc:
+            self._show_error(f"无法读取媒体文件：{exc}")
+            return
         player = self._ensure_player()
         if player is None or (video_mode and self._video is None):
             self._show_error("当前环境不支持媒体播放，请用默认程序打开")
@@ -2537,23 +2828,88 @@ class _MediaPlayerView(QWidget):
             player.stop()
             # 同一个页面可从视频切到音频；音频不能继承旧的视频输出。
             if self._video_attached != video_mode:
-                player.setVideoOutput(self._video_output if video_mode else None)
+                output = self._video_output if video_mode else None
+                if video_mode and sys.platform == "win32" and isinstance(self._video, _SceneVideoView):
+                    # QGraphicsVideoItem 首绘才连接表面。封面遮挡时 DirectShow 会因无输出而报 InvalidMedia。
+                    output = output.videoSurface()
+                player.setVideoOutput(output)
                 self._video_attached = video_mode
-            player.setMedia(QMediaContent(QUrl.fromLocalFile(path)))
+            # Windows 后端刚开始解码就同步卸载可能卡住，合并同一轮事件里的视频切换。
+            if video_mode and sys.platform == "win32":
+                self._pending_video.start(0)
+            else:
+                self._set_media()
         except Exception as e:  # noqa: BLE001
             self._show_error(f"媒体加载失败：{e}")
             return
+        if video_mode:
+            self._show_poster()
         self._set_icons()
 
+    def _set_media(self) -> None:
+        try:
+            self._player.setMedia(QMediaContent(QUrl.fromLocalFile(self._path)))
+        except Exception as e:  # noqa: BLE001
+            self._show_error(f"媒体加载失败：{e}")
+
+    def _show_poster(self) -> None:
+        self._poster.set_playing(False)
+        self._poster.show()
+        self._poster.raise_()
+        if not self._poster.image.isNull() or self._poster_job is not None:
+            return
+        path, generation = self._path, self._poster_generation
+
+        def accept(image):
+            if generation == self._poster_generation:
+                self._poster_job = None
+                self._poster.set_image(image)  # 开播后只更新图像，不重新盖住画面
+
+        try:
+            if self._poster_tasks is None:
+                pool = pool_for("file-tree", surface="ui", host=self.window())
+                if pool is None:
+                    return
+                self._poster_tasks = pool.branch("task.background", owner=self)
+            self._poster_job = self._poster_tasks["task.background"](
+                lambda _: read_cover(path, video_poster),
+                name="file-tree-video-poster",
+                on_done=accept,
+                on_error=lambda _: accept(QImage()),
+            )
+        except (KeyError, PermissionError, RuntimeError) as exc:
+            logger.debug(f"[FilePreview] 无法加载视频封面，保留播放入口: {exc}")
+
+    def _on_video_size(self, size) -> None:
+        # AVFoundation 的 PlayingState 早于视频表面就绪，不能在按钮点击时就撤封面。
+        if not size.isEmpty() and self._player and self._player.state() != QMediaPlayer.StoppedState:
+            self._poster.hide()
+
     def stop(self) -> None:
-        """停止并卸下媒体（释放解码器/音频缓冲）；再次显示时重新 setMedia"""
-        if self._player is not None:
-            try:
-                self._player.stop()
-                self._player.setMedia(QMediaContent())
-            except Exception:
-                pass
+        """取消待加载视频与封面，卸下媒体。重新显示时按文件版本取缓存。"""
+        self._pending_video.stop()
         self._stopped = True
+        self._poster_generation += 1
+        if self._poster_job is not None:
+            self._poster_job.cancel()
+            self._poster_job = None
+        self._poster.hide()
+        self._poster.set_image(QImage())
+        player = self._player
+        if player is not None:
+            try:
+                player.stop()
+                player.setMedia(QMediaContent())
+                if self._video_attached and sys.platform == "darwin":
+                    # Qt5 AVFoundation 卸下视频后复用播放器会出现进度在走、表面却不再激活。
+                    self._muted = player.isMuted()
+                    player.blockSignals(True)
+                    player.setVideoOutput(None)
+                    player.deleteLater()
+                    self._player = None
+                    self._video_attached = False
+            except RuntimeError:
+                pass
 
     def is_stopped(self) -> bool:
         return self._stopped
@@ -2598,6 +2954,7 @@ class _MediaPlayerView(QWidget):
         player.error.connect(self._on_error)
         player.stateChanged.connect(self._on_state)
         player.setVolume(self._volume.value())
+        player.setMuted(self._muted)
         self._player = player
         return player
 
@@ -2660,6 +3017,10 @@ class _MediaPlayerView(QWidget):
             self._player.setVolume(int(value))
 
     def _on_position(self, ms: int) -> None:
+        # QVideoWidget 没有 nativeSizeChanged；等播放时钟实际走动后再移除覆盖层。
+        if ms > 0 and not isinstance(self._video, _SceneVideoView) and self._player:
+            if self._player.state() == QMediaPlayer.PlayingState:
+                self._poster.hide()
         if not self._seeking:
             self._slider.setValue(int(ms))
         self._update_time(ms, self._duration)
@@ -2681,8 +3042,12 @@ class _MediaPlayerView(QWidget):
         if self._player is not None:
             self._player.setPosition(self._slider.value())
 
-    def _on_state(self, _state) -> None:
+    def _on_state(self, state) -> None:
         self._set_icons()
+        if self._kind == "video" and not self._poster.isHidden():
+            self._poster.set_playing(state == QMediaPlayer.PlayingState)
+            if isinstance(self._video, _SceneVideoView):
+                self._on_video_size(self._video_output.nativeSize())
 
     def _on_status(self, status) -> None:
         if status == QMediaPlayer.InvalidMedia:
@@ -2690,6 +3055,8 @@ class _MediaPlayerView(QWidget):
         elif status in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia, QMediaPlayer.BufferingMedia):
             self._hide_error()
         elif status == QMediaPlayer.EndOfMedia:
+            if self._kind == "video" and not self._stopped:
+                self._show_poster()
             self._slider.setValue(0)
             self._update_time(0, self._duration)
             self._set_icons()
@@ -2703,7 +3070,11 @@ class _MediaPlayerView(QWidget):
         self._show_error(self._error_text())
 
     def eventFilter(self, obj, event):  # noqa: N802 (Qt 命名)
-        if obj is self._video_click_target and event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+        if (
+            (obj is self._video_click_target or obj is self._poster)
+            and event.type() == QEvent.MouseButtonRelease
+            and event.button() == Qt.LeftButton
+        ):
             self._toggle_play()
             return True
         return super().eventFilter(obj, event)
@@ -2714,6 +3085,20 @@ class _MediaPlayerView(QWidget):
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+class _SpeakerColors(QSyntaxHighlighter):
+    def __init__(self, document, page):
+        super().__init__(document)
+        self._user = QColor("#2DD4BF" if page._is_dark else "#0D9488")
+        self._assistant = page._accent_color
+
+    def highlightBlock(self, text):
+        if text.startswith(("用户: ", "助手: ")):
+            fmt = QTextCharFormat()
+            fmt.setFontWeight(QFont.DemiBold)
+            fmt.setForeground(self._user if text.startswith("用户:") else self._assistant)
+            self.setFormat(0, 3, fmt)
 
 
 class FilePreviewPage(QWidget):
@@ -2728,6 +3113,8 @@ class FilePreviewPage(QWidget):
         super().__init__(parent)
         self._path = ""
         self._kind = ""
+        self._readonly_id = ""
+        self._readonly_source = ""
         self._md_mode = "render"  # markdown 三态：render / source_hl / source_plain
         self._md_text = ""
         self._md_skipped = ""
@@ -2741,7 +3128,7 @@ class FilePreviewPage(QWidget):
         self._md_web_released = False  # 隐藏时已释放 WebView，再次显示需重渲染
         self._md_channel = None
         self._md_bridge = None
-        self._font_family = "Microsoft YaHei"
+        self._font_family = self.font().family()
         self._font_size = 14
         self._text_color = QColor(220, 220, 220)
         self._secondary_color = QColor(150, 150, 150)
@@ -2749,12 +3136,20 @@ class FilePreviewPage(QWidget):
         self._border_color = QColor(255, 255, 255, 30)
         self._is_dark = True
         self._has_opener_icon = False
+        self._opener_ext = None
+        self._opener_job = None
+        self._opener_tasks = None
+        self._opener_timer = QTimer(self)
+        self._opener_timer.setSingleShot(True)
+        self._opener_timer.timeout.connect(self._query_current_opener)
         self._zoom_label_enabled = False  # 卡片内页默认不显示百分比（窄栏让给文件名）
         # ── 编辑 / 查找状态 ──
         self._text_meta: dict = {}
         self._edit_mode = False
         self._edit_allowed = True
-        self._find_ranges: list = []
+        self._find_ranges: list[tuple[int, int]] = []
+        self._find_window = (0, 0)
+        self._find_truncated = False
         self._find_index = -1
         self.prompt_unsaved: Optional[Callable[[str], int]] = None  # 返回 QMessageBox 标准按钮
         self.prompt_overwrite: Optional[Callable[[str], bool]] = None
@@ -2779,7 +3174,9 @@ class FilePreviewPage(QWidget):
 
     def focus_content(self) -> None:
         """把键盘焦点交给当前内容视图，让 ⌘F/⌘E/⌘S 立即可用（快捷预览不调用，保住树上的方向键导航）"""
-        if self._kind in _RICH_KINDS and self._content.currentIndex() == _PAGE_MD:
+        if self._kind == "readonly":
+            self._md_view.setFocus()
+        elif self._kind in _RICH_KINDS and self._content.currentIndex() == _PAGE_MD:
             if self._md_web_ok and self._md_web is not None:
                 self._md_web.setFocus()
             else:
@@ -2842,56 +3239,118 @@ class FilePreviewPage(QWidget):
         btn.setIcon(icons.DIFF.icon(color=self._accent_color if on else self._secondary_color))
         btn.setToolTip("差异视图：开（点击回源码）" if on else "差异视图：关（点击看差异）")
 
-    def load(self, path: str) -> bool:
-        """载入文件并进入对应视图；返回是否载入成功（失败时显示错误提示页）"""
+    def _begin_load(self, path: str, kind: str) -> None:
         self.release_image()
+        self.release_readonly()
         self._reset_edit_state()
         self.close_find(focus=False)
         self._media_view.stop()
         self._text_meta = {}
         self._path = path
-        self._kind = detect_kind(path)
+        self._kind = kind
         self._md_mode = "render"
         self._md_text = ""
         self._md_skipped = ""
         self._md_source_loaded = False
         # 切到不需要 WebView 的文件：释放旧 WebView（关闭共享 Servo 视图，释放页面内存）
-        if self._kind not in _RICH_KINDS and self._kind not in _MEDIA_KINDS:
+        if self._kind not in _RICH_KINDS and self._kind not in _WEB_MEDIA_KINDS:
             self._release_md_web()
             self._md_web_released = False
         # 新文件：旧差异一律作废（差异属于上一个文件），由调用方随后投递
-        self._code_view.set_diff(None)
+        self._code_view.reset_source()
         self._sync_diff_button()
-        text_like = self._kind in _TEXT_KINDS
+        self._set_hint("")
+        self._set_zoom_visible(self._kind in _IMAGE_KINDS)
+        self._set_text_controls_visible(self._kind in _TEXT_KINDS)
+        self._reload_btn.setVisible(bool(path))
+        self._open_with_btn.setVisible(bool(path))
+
+    def load_readonly(self, request: dict) -> None:
+        """文档、布局和高亮仅存在于本地渲染器。引用正文不解释为 HTML。"""
+        self._begin_load("", "readonly")
+        self._readonly_id = request["id"]
+        title = request["title"]
+        self._name_label.setText(title)
+        self._name_label.setToolTip(f"<qt>{_html_escape(title)}</qt>")
+        self._readonly_status.setText(request.get("status", ""))
+        self._readonly_status.show()
+        self._readonly_source = request.get("session_id", "")
+        self._source_btn.setText("打开原会话")
+        self._source_btn.setVisible(bool(self._readonly_source and caps_for("session.focus", surface="ui")))
+        document = QTextDocument(self._md_view)
+        document.setDefaultFont(self._md_view.font())
+        document.setDocumentMargin(18)
+        document.setUndoRedoEnabled(False)
+        if self._readonly_source:
+            document._highlighter = _SpeakerColors(document, self)
+        self._replace_md_document(document)
+        self.update_readonly(self._readonly_id, request["content"])
+        document.contentsChanged.connect(self._refresh_find)
+        self._md_stack.setCurrentWidget(self._md_view)
+        self._content.setCurrentIndex(_PAGE_MD)
+
+    def update_readonly(self, preview_id: str, content: str) -> bool:
+        if self._kind != "readonly" or self._readonly_id != preview_id:
+            return False
+        document = self._md_view.document()
+        document.setPlainText(content)
+        cursor = QTextCursor(document)
+        cursor.select(QTextCursor.Document)
+        fmt = QTextBlockFormat()
+        fmt.setLineHeight(145, QTextBlockFormat.ProportionalHeight)
+        cursor.mergeBlockFormat(fmt)
+        return True
+
+    def release_readonly(self) -> None:
+        if self._kind != "readonly":
+            return
+        self.close_find(focus=False)
+        self._readonly_id = ""
+        self._readonly_source = ""
+        self._source_btn.hide()
+        self._readonly_status.hide()
+        self._name_label.setText("")
+        self._replace_md_document(QTextDocument(self._md_view))
+        self._kind = ""
+
+    def _open_source(self) -> None:
+        if self._readonly_source and (focus := caps_for("session.focus", surface="ui")):
+            focus(session_id=self._readonly_source, reopen=True)
+
+    def load(self, path: str) -> bool:
+        """载入文件并进入对应视图；返回是否载入成功（失败时显示错误提示页）"""
+        self._begin_load(path, detect_kind(path))
         name = os.path.basename(path) or path
         self._name_label.setText(name)
         self._name_label.setToolTip(path)
-        self._set_hint("")
-        self._set_zoom_visible(self._kind == "image")
-        self._set_text_controls_visible(text_like)
         # 诊断：右上角按钮消失问题取证（定位后移除）
         logger.info(
             f"[FilePreview] load {name!r} kind={self._kind} header_w={self._header.width()} "
             f"wrap={self._wrap_btn.isVisible()} hl={self._highlight_btn.isVisible()} "
             f"reload={self._reload_btn.isVisible()} open_with={self._open_with_btn.isVisible()}"
         )
-        # 默认程序图标延迟到下一拍：读注册表 + 取 exe 图标不能堵在首帧渲染上
-        QTimer.singleShot(0, lambda p=path: self._refresh_opener_icon(p))
+        # 系统关联按扩展名查询。切换文件类型时先撤下旧应用的图标和提示。
+        if os.path.splitext(path)[1].lower() != self._opener_ext:
+            if self._opener_ext is not None:
+                self._opener_ext = None
+                self._set_opener_icon(None)
+            if self._opener_job is None:
+                self._opener_timer.start(0)
 
         if self._kind in _PLAYER_KINDS:
-            # 视频/音频：QtMultimedia 播放（Servo 无媒体后端）
-            self._release_md_web()
-            self._md_web_released = False
             self._media_view.load(path, self._kind)
             self._content.setCurrentIndex(_PAGE_PLAYER)
             return True
-        if self._kind == "image":
+        if self._kind in _IMAGE_KINDS:
             try:
-                pixmap, hint = read_image(path)
+                if self._kind == "gif":
+                    hint = self._image_view.set_gif(path)
+                else:
+                    pixmap, hint = read_image(path)
+                    self._image_view.set_pixmap(pixmap)
             except Exception as e:  # noqa: BLE001 — 磁盘/解码异常统一转提示
                 self._show_message(f"⚠️ {e}")
                 return False
-            self._image_view.set_pixmap(pixmap)
             self._content.setCurrentIndex(0)
             self._set_hint(hint)
             return True
@@ -2931,7 +3390,10 @@ class FilePreviewPage(QWidget):
                 self._md_token += 1
                 QTimer.singleShot(0, lambda t=self._md_token: self._render_md_async(t))
                 return True
+            previous_wrap = self._code_view.wrap_enabled()
             language, skipped = self._code_view.set_source(path, text)
+            if previous_wrap != self._code_view.wrap_enabled():
+                self._refresh_control_icons()
             self._content.setCurrentIndex(_PAGE_TEXT)
             self._sync_highlight_button(language, skipped)
             self._set_hint(self._compose_hint(hint, skipped))
@@ -2964,7 +3426,7 @@ class FilePreviewPage(QWidget):
     def set_zoom_label_visible(self, enabled: bool) -> None:
         """百分比标签开关：全局面板开（宽裕），卡片内页关（窄栏优先留给文件名）"""
         self._zoom_label_enabled = bool(enabled)
-        self._zoom_label.setVisible(self._zoom_label_enabled and self._kind == "image")
+        self._zoom_label.setVisible(self._zoom_label_enabled and self._kind in _IMAGE_KINDS)
 
     # ── 缩放（顶栏 / 键盘 / 全局面板共用） ──
 
@@ -3011,6 +3473,8 @@ class FilePreviewPage(QWidget):
 
     def reload_current(self) -> bool:
         """文件被外部修改后重读（卡片刷新按钮在预览态走这里）"""
+        if self._kind == "readonly":
+            return True  # 内存文档没有磁盘版本，刷新不能改变内容或退出预览
         if not self._path or not os.path.isfile(self._path):
             return False
         if not self.confirm_switch():
@@ -3039,8 +3503,11 @@ class FilePreviewPage(QWidget):
             return
         text_like = self._kind in _TEXT_KINDS
         btn.setVisible(text_like and self._edit_allowed)
-        btn.setEnabled(text_like and self._edit_allowed and not self._text_meta.get("truncated"))
-        if self._text_meta.get("truncated"):
+        blocked = self._text_meta.get("truncated") or self._text_meta.get("lossy")
+        btn.setEnabled(bool(text_like and self._edit_allowed and not blocked))
+        if self._text_meta.get("lossy"):
+            btn.setToolTip("文件编码无法无损识别，仅可预览")
+        elif self._text_meta.get("truncated"):
             btn.setToolTip("文件过大（仅显示前部分），不可编辑")
         else:
             btn.setToolTip(f"编辑（{_EDIT_KEY_HINT}）")
@@ -3068,7 +3535,7 @@ class FilePreviewPage(QWidget):
             self._edit_btn.setChecked(False)
 
     def _enter_edit(self) -> bool:
-        if self._kind not in _TEXT_KINDS or not self._edit_allowed:
+        if self._kind not in _TEXT_KINDS or not self._edit_allowed or self._text_meta.get("lossy"):
             return False
         if self._text_meta.get("truncated"):
             self._set_hint("文件过大（仅显示前部分），不可编辑")
@@ -3090,8 +3557,6 @@ class FilePreviewPage(QWidget):
         self._save_btn.setEnabled(False)
         self._highlight_btn.setEnabled(False)
         self._diff_btn.setEnabled(False)
-        # 编辑期间停高亮：spans 按行号索引，改行后错位（保存/退出后重算）
-        self._code_view._highlighter.clear()
         self._set_hint(f"编辑中 · {_SAVE_KEY_HINT} 保存")
         self._refresh_control_icons()
         return True
@@ -3186,42 +3651,47 @@ class FilePreviewPage(QWidget):
         if self._text_meta.get("truncated"):
             self._set_hint("文件过大（仅显示前部分），不可编辑")
             return False
+        path, meta = self._path, self._text_meta
+        if meta.get("lossy"):
+            return False
         try:
-            st = os.stat(self._path)
+            version = _disk_version(path)
         except OSError as e:
             self._set_hint(f"保存失败：{e}")
             return False
-        if st.st_mtime_ns != self._text_meta.get("mtime_ns"):
+        if version != meta.get("version"):
             if not self._ask_overwrite():
                 return False
-        text = self._code_view.toPlainText()
-        eol = self._text_meta.get("eol", "\n")
-        encoding = self._text_meta.get("encoding", "utf-8")
+            # 对话框的嵌套事件循环可能已切换页面或重新载入同一路径。
+            if self._text_meta is not meta or self._path != path or not self._edit_mode:
+                return False
+        plain = self._code_view.document().toRawText().replace("\u2029", "\n")
+        text = _restore_line_endings(self._code_view._source_text, plain, meta.get("eol", "\n"))
+        encoding = meta.get("encoding", "utf-8")
         try:
-            payload = text.replace("\n", eol).encode(encoding)
+            payload = text.encode(encoding)
         except (UnicodeEncodeError, LookupError) as e:
             self._set_hint(f"保存失败：无法按原编码 {encoding} 写回（{e}）")
             return False
         try:
-            with open(self._path, "wb") as f:
-                f.write(payload)
+            _commit_text(path, payload, version)
         except OSError as e:
             self._set_hint(f"保存失败：{e}")
             return False
         try:
             st = os.stat(self._path)
+            self._text_meta["version"] = _file_version(st, payload[:TEXT_MAX_BYTES + 1])
             self._text_meta["mtime_ns"] = st.st_mtime_ns
             self._text_meta["size"] = st.st_size
         except OSError:
             pass
-        self._source_text = text
+        self._code_view._source_text = text
         self._code_view.document().setModified(False)
         if self._kind in _RICH_KINDS:
             self._md_text = text
             self._md_source_loaded = True
         self._save_btn.setEnabled(False)
         self._set_hint("已保存")
-        self._code_view.refresh_highlight()
         self._refresh_control_icons()
         return True
 
@@ -3245,15 +3715,18 @@ class FilePreviewPage(QWidget):
         else:
             self.close_find()
 
+    def _find_view(self):
+        return self._md_view if self._kind == "readonly" else self._code_view
+
     def open_find(self) -> None:
-        if self._kind not in _TEXT_KINDS:
+        if self._kind != "readonly" and self._kind not in _TEXT_KINDS:
             return
         if self._content.currentIndex() == 2:
             return  # 错误提示页
         if self._kind in _RICH_KINDS and self._md_mode == "render":
             self._md_mode = "source_hl"
             self._apply_md_mode()
-        if self._content.currentIndex() != _PAGE_TEXT:
+        if self._kind != "readonly" and self._content.currentIndex() != _PAGE_TEXT:
             self._content.setCurrentIndex(_PAGE_TEXT)
         self._find_bar.open_bar()
         self._refresh_find()
@@ -3263,9 +3736,9 @@ class FilePreviewPage(QWidget):
         self._find_bar.hide()
         self._find_ranges = []
         self._find_index = -1
-        self._code_view.setExtraSelections([])
+        self._find_view().setExtraSelections([])
         if focus:
-            self._code_view.setFocus()
+            self._find_view().setFocus()
 
     def keyPressEvent(self, event):  # noqa: N802 (Qt 命名)
         """查找栏打开时，焦点在内容区按 Esc 也能关闭（否则事件继续冒泡）"""
@@ -3279,72 +3752,131 @@ class FilePreviewPage(QWidget):
         self._find_index = -1
         self._refresh_find()
 
+    def _find_tint(self, current: bool) -> QColor:
+        tint = QColor(self._accent_color)
+        # 原生选区还会叠一层底色。浅色强调色在深色主题里降低透明度，保留字色对比。
+        active_alpha = 65 if self._is_dark and tint.lightness() > 185 else 110
+        tint.setAlpha(active_alpha if current else 45)
+        return tint
+
+    def _scroll_find(self, *_args) -> None:
+        if len(self._find_ranges) > 128 and not self._find_timer.isActive():
+            self._show_find_highlights()
+
+    def _find_cursor(self, index: int) -> QTextCursor:
+        start, end = self._find_ranges[index]
+        cursor = QTextCursor(self._find_view().document())
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.KeepAnchor)
+        return cursor
+
+    def _find_visible_span(self) -> tuple[int, int]:
+        """按屏幕上的位置取范围。单行日志可能比视口宽几百倍，换行后也仍只有一个块。"""
+        view = self._code_view
+        viewport = view.viewport().rect()
+        first = view.firstVisibleBlock()
+        # 复用长行的字形排版，重排与编辑仍由 Qt 负责失效。普通行不占用缓存。
+        if first.length() >= _AUTO_WRAP_CHARS:
+            first.layout().setCacheEnabled(True)
+        last = view.cursorForPosition(viewport.bottomRight()).block()
+        left, right = first.position(), last.position() + last.length()
+        if view.wrap_enabled() or first == last:
+            # 未换行时视口底部可能全是空白，用首行中部的纵坐标，避免 Qt 返回文档末尾。
+            y = min(view.fontMetrics().height() // 2, viewport.bottom())
+            bottom = viewport.bottom() if view.wrap_enabled() else y
+            left = view.cursorForPosition(QPoint(0, y)).position()
+            right = view.cursorForPosition(QPoint(viewport.right(), bottom)).position()
+            left, right = sorted((left, right))
+        hits = self._find_ranges
+        # 左边界可能落在某个命中内部。
+        return max(0, bisect_left(hits, (left,)) - 1), bisect_left(hits, (right + 1,))
+
+    def _visible_columns(self):
+        # 多行横向滚动时，各行可见的命中并不连续。用每行实际布局定位左右边界。
+        view = self._code_view
+        hits = self._find_ranges
+        viewport = view.viewport().rect()
+        offset = view.contentOffset()
+        block = view.firstVisibleBlock()
+        while block.isValid() and block.position() < hits[-1][1]:
+            rect = view.blockBoundingGeometry(block).translated(offset)
+            if rect.top() > viewport.bottom():
+                break
+            y = int(rect.center().y())
+            left = view.cursorForPosition(QPoint(0, y)).position()
+            right = view.cursorForPosition(QPoint(viewport.right(), y)).position()
+            left, right = sorted((left, right))
+            lo = max(bisect_left(hits, (block.position(),)), bisect_left(hits, (left,)) - 1)
+            yield from range(lo, bisect_left(hits, (right + 1,)))
+            block = block.next()
+
+    def _show_find_highlights(self, *, force: bool = False) -> None:
+        hits = self._find_ranges
+        view = self._find_view()
+        # 编辑后到防抖重算前，旧坐标可能已经在文档之外。
+        if self._find_timer.isActive() or (hits and hits[-1][1] >= view.document().characterCount()):
+            return
+        indices = range(len(hits))
+        if view is self._code_view and len(hits) > 128:
+            lo, hi = self._find_visible_span()
+            if not view.wrap_enabled() and hi - lo > 128:
+                self._find_window = (0, 0)
+                indices = self._visible_columns()
+            else:
+                if not force and self._find_window[0] <= lo and hi <= self._find_window[1]:
+                    return
+                self._find_window = max(0, lo - 8), min(len(hits), hi + 8)
+                indices = range(*self._find_window)
+        current, normal = self._find_tint(True), self._find_tint(False)
+        selections = []
+        for i in indices:
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = self._find_cursor(i)
+            selection.format.setBackground(current if i == self._find_index else normal)
+            selections.append(selection)
+        view.setExtraSelections(selections)
+
     def _refresh_find(self) -> None:
         if self._find_bar.isHidden():
             return
+        self._find_timer.stop()
         query = self._find_bar.query()
-        doc = self._code_view.document()
+        doc = self._find_view().document()
+        self._find_truncated = False
         ranges = []
         if query and doc is not None:
-            total = doc.characterCount()
-            pos = 0
-            while pos < total and len(ranges) < _FIND_MAX_HITS:
-                cur = doc.find(query, pos)
-                if cur.isNull():
-                    break
-                start, end = cur.selectionStart(), cur.selectionEnd()
-                if end <= pos:
-                    break  # 防御：避免空匹配/原地循环
-                ranges.append((start, end))
-                pos = end
+            # 与 QTextDocument.find 一样按字面量忽略大小写，NBSP 当普通空格。
+            # Qt 正则直接返回 UTF-16 偏移，避免逐命中重复扫描长行、提前排版屏外游标。
+            literal = QRegularExpression(QRegularExpression.escape(query), QRegularExpression.CaseInsensitiveOption)
+            matches = literal.globalMatch(doc.toRawText().replace("\u00a0", " "))
+            while matches.hasNext() and len(ranges) < _FIND_MAX_HITS:
+                match = matches.next()
+                ranges.append((match.capturedStart(), match.capturedEnd()))
+            self._find_truncated = matches.hasNext()
         self._find_ranges = ranges
         if not ranges:
             self._find_index = -1
         elif self._find_index < 0 or self._find_index >= len(ranges):
             self._find_index = 0
-        self._apply_find_highlights()
         self._select_find_match()
 
     def _step_find(self, step: int) -> None:
-        if not self._find_ranges:
+        if self._find_timer.isActive():
             self._refresh_find()
+        if not self._find_ranges:
             return
         self._find_index = (self._find_index + step) % len(self._find_ranges)
-        self._apply_find_highlights()
         self._select_find_match()
-
-    def _apply_find_highlights(self) -> None:
-        selections = []
-        doc = self._code_view.document()
-        if doc is not None:
-            normal = QColor(255, 210, 0, 70)
-            current = QColor(self._accent_color)
-            current.setAlpha(110)
-            for i, (start, end) in enumerate(self._find_ranges):
-                sel = QTextEdit.ExtraSelection()
-                cursor = QTextCursor(doc)
-                cursor.setPosition(start)
-                cursor.setPosition(end, QTextCursor.KeepAnchor)
-                sel.cursor = cursor
-                sel.format.setBackground(current if i == self._find_index else normal)
-                selections.append(sel)
-        self._code_view.setExtraSelections(selections)
 
     def _select_find_match(self) -> None:
         total = len(self._find_ranges)
-        if total == 0:
-            self._find_bar.set_count(0, 0)
+        self._find_bar.set_count(self._find_index, total, self._find_truncated)
+        if not total:
+            self._find_view().setExtraSelections([])
             return
-        idx = max(0, min(self._find_index, total - 1))
-        self._find_index = idx
-        start, end = self._find_ranges[idx]
-        doc = self._code_view.document()
-        cursor = QTextCursor(doc)
-        cursor.setPosition(start)
-        cursor.setPosition(end, QTextCursor.KeepAnchor)
-        self._code_view.setTextCursor(cursor)
-        self._code_view.ensureCursorVisible()
-        self._find_bar.set_count(idx, total)
+        self._find_view().setTextCursor(self._find_cursor(self._find_index))
+        self._find_view().ensureCursorVisible()
+        self._show_find_highlights(force=True)
 
     # ── 打开方式（默认程序图标 + 下拉） ──
 
@@ -3353,34 +3885,51 @@ class FilePreviewPage(QWidget):
         btn = self._open_with_btn
         return btn.mapToGlobal(QPoint(btn.width(), btn.height()))
 
+    def _query_current_opener(self) -> None:
+        self._refresh_opener_icon(self._path)
+
     def _refresh_opener_icon(self, path: str) -> None:
-        """按系统关联刷新左半边的默认程序图标（载入后延迟一拍调）"""
-        if not path or path != self._path:
+        """应用目录、plist 和注册表查询走受管后台任务，图标仍在 Qt 主线程创建。"""
+        if not path or path != self._path or self._opener_job is not None:
+            return
+        from .openwith import preview_opener
+
+        ext = os.path.splitext(path)[1].lower()
+        if ext == self._opener_ext:
             return
         try:
-            from .openwith import icon_for_exe, list_openers
+            if self._opener_tasks is None:
+                pool = pool_for("file-tree", surface="ui", host=self.window())
+                if pool is None:
+                    return
+                self._opener_tasks = pool.branch("task.background", owner=self)
+            self._opener_job = self._opener_tasks["task.background"](
+                lambda _: preview_opener(path),
+                name="file-tree-default-opener",
+                on_done=lambda result: self._accept_opener(ext, *result),
+                on_error=lambda _: self._accept_opener(ext, None),
+            )
+        except (KeyError, PermissionError, RuntimeError) as exc:
+            logger.debug(f"[FilePreview] 未取得默认应用，保留通用图标: {exc}")
 
-            openers = list_openers(path)
-        except Exception:
-            openers = []
-        opener = next((o for o in openers if o.is_default), None)
-        if opener is None:
-            self._has_opener_icon = False
-            self._open_with_btn.set_icon(
-                icons.APPLICATION.icon(color=self._secondary_color)
-            )
-            self._open_with_btn.set_tooltip("用默认程序打开")
+    def _accept_opener(self, ext: str, opener, image=None) -> None:
+        self._opener_job = None
+        # 首次扫描可能较慢，期间连切多个文件只补查最终类型，不并发重复扫描。
+        if ext != os.path.splitext(self._path)[1].lower():
+            self._opener_timer.start(0)
             return
-        icon = icon_for_exe(opener.exe)
-        if icon.isNull():
-            self._has_opener_icon = False
-            self._open_with_btn.set_icon(
-                icons.APPLICATION.icon(color=self._secondary_color)
-            )
-        else:
-            self._has_opener_icon = True
-            self._open_with_btn.set_icon(icon)
-        self._open_with_btn.set_tooltip(f"用 {opener.label} 打开")
+        self._opener_ext = ext
+        self._set_opener_icon(opener, image)
+
+    def _set_opener_icon(self, opener, image=None) -> None:
+        from .openwith import icon_for_exe
+
+        icon = icon_for_exe(opener.exe, image=image) if opener is not None else QIcon()
+        self._has_opener_icon = not icon.isNull()
+        if not self._has_opener_icon:
+            icon = icons.APPLICATION.icon(color=self._secondary_color)
+        self._open_with_btn.set_icon(icon)
+        self._open_with_btn.set_tooltip(f"用 {opener.label} 打开" if opener else "用默认程序打开")
 
     def set_colors(
         self,
@@ -3391,7 +3940,7 @@ class FilePreviewPage(QWidget):
     ) -> None:
         """应用卡片主题色（字体 / 边框 / 行号 / 选区 / 提示条）"""
         colors = colors or {}
-        family = font_family or colors.get("font_family", "Microsoft YaHei")
+        family = font_family or colors.get("font_family") or self.font().family()
         self._font_family = family
         self._font_size = int(font_size or colors.get("font_size", 14))
         text_color = colors.get("text", QColor(220, 220, 220))
@@ -3401,6 +3950,7 @@ class FilePreviewPage(QWidget):
         is_dark = colors.get("is_dark", True)
         self._text_color = text_color
         self._secondary_color = secondary
+        accent_changed = self._accent_color != accent or self._is_dark != bool(is_dark)
         self._accent_color = accent
         self._border_color = border
         self._is_dark = bool(is_dark)
@@ -3425,6 +3975,16 @@ class FilePreviewPage(QWidget):
             f"color: {text_color.name()}; background: transparent;"
             f"  font-family: '{family}'; font-size: {self._font_size}px;"
         )
+        self._readonly_status.setStyleSheet(
+            f"color: {secondary.name()}; background: transparent; padding-right: 6px;"
+            f"font-family: '{family}'; font-size: {max(11, self._font_size - 2)}px;"
+        )
+        self._source_btn.setStyleSheet(
+            f"QToolButton {{ color: {accent.name()}; background: transparent; border: none;"
+            f" padding: 4px 6px; border-radius: 4px; font-family: '{family}';"
+            f" font-size: {max(12, self._font_size - 1)}px; }}"
+            f"QToolButton:hover, QToolButton:focus {{ background: {gutter_bg.name(QColor.HexArgb)}; }}"
+        )
         self._zoom_label.setStyleSheet(
             f"color: {secondary.name()}; background: transparent;"
             f"  font-family: '{family}'; font-size: {max(11, self._font_size - 3)}px;"
@@ -3448,7 +4008,9 @@ class FilePreviewPage(QWidget):
             extra_qss=scrollbar_qss,
             is_dark=is_dark,
         )
-        self._find_bar.apply_theme(text_color, secondary, border, is_dark, family, self._font_size)
+        self._find_bar.apply_theme(text_color, secondary, border, family, self._font_size)
+        if accent_changed and self._find_ranges:
+            self._show_find_highlights(force=True)
         # markdown 渲染视图：字体/颜色跟主题；文档内联字体是 setMarkdown 时固化的，
         # 主题切换需要重渲染才算真正生效
         self._md_view.setStyleSheet(
@@ -3463,7 +4025,7 @@ class FilePreviewPage(QWidget):
         self._md_view.setPalette(md_palette)
         md_font = QFont(family, self._font_size)
         self._md_view.setFont(md_font)
-        self._md_view.document().setDefaultFont(md_font)
+        self._md_view.document().setDefaultFont(self._md_view.font() if self._kind == "readonly" else md_font)
         # 只有主题/字体真的变了才重渲染：打开新预览时 set_colors 也会走这里，
         # 不加这道判据会把上一个文件白渲染一遍（实测 240ms）
         if self._kind in _RICH_KINDS and self._md_text and self._md_render_key != self._theme_key():
@@ -3477,8 +4039,11 @@ class FilePreviewPage(QWidget):
         """顶栏按钮图标按主题着色；开关类按钮用强调色表示「已开启」"""
         accent = self._accent_color
         inactive = self._secondary_color
+        self._back_btn.setIcon(icons.LEFT_ARROW.icon(color=inactive))
         try:
-            self._wrap_btn.setIcon(icons.WRAP_TEXT.icon(color=accent if self._code_view.wrap_enabled() else inactive))
+            wrapping = self._code_view.wrap_enabled()
+            self._wrap_btn.setIcon(icons.WRAP_TEXT.icon(color=accent if wrapping else inactive))
+            self._wrap_btn.setToolTip(f"自动换行：{'开' if wrapping else '关'}（点击切换）")
         except Exception:
             pass
         try:
@@ -3536,6 +4101,15 @@ class FilePreviewPage(QWidget):
 
         self._name_label = _ElidedLabel("", self._header)
         self._name_label.setMinimumWidth(36)
+        self._name_label.setTextFormat(Qt.PlainText)
+        self._readonly_status = QLabel(self._header)
+        self._readonly_status.setTextFormat(Qt.PlainText)
+        self._readonly_status.hide()
+        self._source_btn = QToolButton(self._header)
+        self._source_btn.setCursor(Qt.PointingHandCursor)
+        self._source_btn.setFocusPolicy(Qt.StrongFocus)
+        self._source_btn.clicked.connect(self._open_source)
+        self._source_btn.hide()
 
         self._zoom_out_btn = TransparentToolButton(icons.ZOOM_OUT, self._header)
         self._zoom_out_btn.setFixedSize(26, 26)
@@ -3604,6 +4178,8 @@ class FilePreviewPage(QWidget):
 
         head.addWidget(self._back_btn)
         head.addWidget(self._name_label, 1)
+        head.addWidget(self._readonly_status)
+        head.addWidget(self._source_btn)
         head.addWidget(self._zoom_label)
         head.addWidget(self._wrap_btn)
         head.addWidget(self._highlight_btn)
@@ -3633,6 +4209,10 @@ class FilePreviewPage(QWidget):
         self._code_view.context_menu_requested.connect(self.context_menu_requested.emit)
         self._code_view.highlight_ready.connect(self._on_highlight_ready)
         self._code_view.document().contentsChanged.connect(self._on_document_changed)
+        self._code_view.verticalScrollBar().valueChanged.connect(self._scroll_find)
+        self._code_view.verticalScrollBar().rangeChanged.connect(self._scroll_find)
+        self._code_view.horizontalScrollBar().valueChanged.connect(self._scroll_find)
+        self._code_view.horizontalScrollBar().rangeChanged.connect(self._scroll_find)
 
         # 快捷键：⌘/Ctrl+F 查找、⌘/Ctrl+S 保存、⌘/Ctrl+E 编辑切换
         self._find_sc = QShortcut(QKeySequence.Find, self)
@@ -3726,8 +4306,7 @@ class FilePreviewPage(QWidget):
 
     def _on_toggle_wrap(self) -> None:
         self._code_view.set_wrap(not self._code_view.wrap_enabled())
-        on = self._code_view.wrap_enabled()
-        self._wrap_btn.setToolTip(f"自动换行：{'开' if on else '关'}（点击切换）")
+        self._scroll_find()
         self._refresh_control_icons()
 
     def _on_toggle_highlight(self) -> None:
@@ -3748,6 +4327,7 @@ class FilePreviewPage(QWidget):
         else:
             self._code_view.show_diff()
         self._sync_diff_button()
+        self._refresh_find()
         self._refresh_control_icons()
 
     # ── markdown 三态 ──
@@ -3853,9 +4433,6 @@ class FilePreviewPage(QWidget):
             return
         web = self._ensure_md_web()
         if web is None:
-            if self._kind == "gif":
-                self._render_gif_static()
-                return
             self._show_message("⚠️ 该文件需要 Servo 渲染（当前环境不可用），请用默认程序打开")
             return
         self._md_stack.setCurrentWidget(web)
@@ -3863,18 +4440,6 @@ class FilePreviewPage(QWidget):
         self._md_web_released = False
         self._md_render_key = self._theme_key()
         web.setHtml(html, QUrl.fromLocalFile(os.path.dirname(path) + os.sep))
-
-    def _render_gif_static(self) -> None:
-        """GIF 兑底：Servo 不可用/渲染失败时用 QImage 显示静态首帧"""
-        try:
-            pixmap, hint = read_image(self._path)
-        except Exception as e:  # noqa: BLE001
-            self._show_message(f"⚠️ {e}")
-            return
-        self._image_view.set_pixmap(pixmap)
-        self._content.setCurrentIndex(0)
-        self._set_zoom_visible(True)
-        self._set_hint(hint)
 
     def _theme_key(self) -> Tuple:
         """影响渲染产出外观的主题要素（判断是否需要重渲染）"""
@@ -3915,13 +4480,11 @@ class FilePreviewPage(QWidget):
 
     def _on_md_web_load_finished(self, ok: bool) -> None:
         """WebView 加载失败（缺 Servo 宿主/进程启动失败）→ 回退 Qt 或提示"""
-        if ok or not self._md_web_ok:
+        # 快速切回预览时，已排队销毁的旧 WebView 仍可能发出失败信号。
+        if ok or not self._md_web_ok or self.sender() is not self._md_web:
             return
         self._md_web_ok = False
         self._md_web_disabled = True
-        if self._kind == "gif":
-            self._render_gif_static()
-            return
         if self._kind in _WEB_MEDIA_KINDS:
             self._show_message("⚠️ 当前环境无法用 Servo 渲染该文件，请用默认程序打开")
             return
@@ -3931,18 +4494,22 @@ class FilePreviewPage(QWidget):
             self._render_rich_qt(self._kind, self._path, self._md_text)
 
     def _open_md_link(self, href: str) -> None:
-        """markdown 渲染页链接点击：外部地址/相对文件交给系统默认程序打开"""
+        """网页和本地 HTML 请求浏览器，其他目标保留系统打开方式"""
         href = (href or "").strip()
         if not href or href.startswith("#"):
             return
         url = QUrl(href)
         if url.scheme() in ("http", "https", "mailto", "file"):
-            QDesktopServices.openUrl(url)
+            if not request_browser(url):
+                QDesktopServices.openUrl(url)
             return
         base = os.path.dirname(self._path)
         target = os.path.normpath(os.path.join(base, href.split("#", 1)[0]))
         if os.path.exists(target):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(target))
+            local = QUrl.fromLocalFile(target)
+            local.setFragment(url.fragment())
+            if not request_browser(local):
+                QDesktopServices.openUrl(local)
 
     def _render_rich(self, kind: str, path: str, text: str) -> None:
         """渲染 markdown/HTML/SVG/CSV/JSON：优先插件 WebView，失败回退 QTextBrowser"""
@@ -4236,7 +4803,7 @@ class QuickPreviewPanel(QWidget):
         self._page_theme = (colors, font_family, font_size, scrollbar_qss)
         if self._page is not None:
             self._page.set_colors(*self._page_theme)
-        family = font_family or colors.get("font_family", "Microsoft YaHei")
+        family = font_family or colors.get("font_family") or self.font().family()
         size = int(font_size or colors.get("font_size", 14))
         secondary = colors.get("text_secondary", QColor(150, 150, 150))
         self.setStyleSheet("#file-tree-quick-preview { background: transparent; }")

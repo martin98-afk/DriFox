@@ -10,6 +10,7 @@ from weakref import ref
 
 from drifox_zero import turns
 from drifox_zero.capabilities import catalog
+from drifox_zero.capabilities.direct import eligible
 from drifox_zero.capabilities.injection import defer_activation, refresh_services
 from drifox_zero.capabilities.pool import CapabilityDenied, CapabilityPool
 from drifox_zero.capabilities.registry import _Entry, _ProviderBatch
@@ -97,6 +98,7 @@ class _Publication:
     """一次提交中的服务共用生命周期。旧池中的代理仅弱引用发布者。"""
 
     trial_entries = None
+    _checked_ceiling: frozenset[str] | None = None
 
     def __init__(self, pool: CapabilityPool, actions: dict[str, Callable[..., Any]]) -> None:
         self.registry = pool._registry
@@ -123,6 +125,7 @@ class _Publication:
             batch.register(cid, provider, owner=self.plugin, surface=self.surface)
             entry = batch.entries[cid, self.surface]
             entry.publication = ref(self)
+            entry.direct = eligible(action)
             if not asynchronous:
                 entry.resolve_service = resolve
         return batch
@@ -196,8 +199,15 @@ class _Publication:
             current = pending.pop()
 
     def _live(self):
+        if self.scope.closed or not self.actions:
+            return False
+        # 服务组只能等键替换。授权上限是不可变集合，收窄后首个访问者重新核对整组。
         ceiling = self.grant.ceiling
-        return not self.scope.closed and bool(self.actions) and (ceiling is None or self.actions.keys() <= ceiling)
+        if ceiling is not None and ceiling is not self._checked_ceiling:
+            if not self.actions.keys() <= ceiling:
+                return False
+            self._checked_ceiling = ceiling
+        return True
 
     def start(self):
         with self.registry._lock:

@@ -4,7 +4,7 @@
 参照自系统插件 welcome_changelog（D:/work/DriFox/plugins/welcome_changelog/ui/__init__.py）。
 
 要点：
-- register_welcome_tab 在欢迎卡片的 SegmentedWidget 上新增一个 tab
+- welcome:tab 槽位 在欢迎卡片的 SegmentedWidget 上新增一个 tab
 - render_func 签名固定为 (ctx: dict) -> str，返回**完整 HTML 片段**
   （可含 <style> / 列表 / <script>），由主程序 markdown 管线拼进 viewer
 - 禁用插件后 tab 自动消失（unload_plugin 清注册项），无需额外处理
@@ -24,9 +24,10 @@ _PLUGIN_NAME = "welcome-tab-example"  # [改名] 与 plugin.json name 一致
 def register_ui(registry) -> None:
     """UIPluginRegistry 加载钩子（被 PluginManager._load_plugin_ui 调用）"""
     try:
-        registry.register_welcome_tab(
-            plugin_name=_PLUGIN_NAME,
-            mode_key=_MODE_KEY,
+        registry["ui.slots"](
+            "register",
+            slot="welcome:tab",
+            entry_id=_MODE_KEY,
             label=_LABEL,
             render_func=render_example,
             priority=100,

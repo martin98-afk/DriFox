@@ -63,13 +63,21 @@ def test_backend_has_no_qt_imports_or_named_frontend_services():
     forbidden = ("PyQt", "PySide", "qtpy", "qframelesswindow", "qfluentwidgets", "plugins.qt_frontend")
     assert not (ROOT / "app").is_dir()
     violations = []
-    directories = ("cli", "conversation_engine", "foundation", "extension_host", "integrations", "tool_runtime",
-                   "session_storage", "system-im/services", "frontend-gateway/services")
+    directories = (
+        "cli", "foundation", "extension_host", "integrations", "system-im/services", "frontend-gateway/services",
+        "session_service", "session_backend", "session_storage", "storage_backend", "session_events", "event_service",
+        "interaction_service", "permission_service", "approval_backend", "tool_service", "tool_backend",
+        "runtime_service", "runtime_bridge", "fox-runtime", "model_service", "model_backend",
+        "context_service", "context_pipeline", "hook_service", "hook_dispatch",
+    )
+    roots = [ROOT / "drifox-zero/drifox_zero", ROOT / "fox-runtime/src/fox_runtime"]
     for folder in directories:
         plugin = ROOT / "plugins" / folder
-        assert plugin.is_dir()
         manifest = (plugin.parent if plugin.name == "services" else plugin) / ".drifox-plugin/plugin.json"
         assert "service.qt_frontend:" not in manifest.read_text(encoding="utf-8")
+        roots.append(plugin)
+    for plugin in roots:
+        assert plugin.is_dir()
         for path in plugin.rglob("*.py"):
             if "deps" in path.parts:
                 continue
@@ -86,11 +94,30 @@ def test_backend_has_no_qt_imports_or_named_frontend_services():
     assert violations == []
 
 
+def test_excerpt_uses_the_open_session_and_never_exposes_internal_messages():
+    from plugins.session_backend.capabilities.session import Frontend
+
+    session = SimpleNamespace(name="标题", messages=[
+        {"role": "system", "content": "系统规则"},
+        {"role": "user", "content": "原文", "_session_snapshots": {"private": "隐藏的会话"}},
+        {"role": "assistant", "content": "回复", "reasoning_content": "推理"},
+        {"role": "tool", "content": "工具返回值"},
+        {"role": "user", "content": "内部事件", "_hook_event": "PreUserMessage"},
+    ])
+    frontend = Frontend(SimpleNamespace(bind_service=lambda: None), "preview-test")
+    frontend.sessions["open"] = SimpleNamespace(session=session)
+    with pytest.raises(PermissionError):
+        frontend.state("closed", query="excerpt")
+    assert frontend.state("open", query="excerpt") == {
+        "session_id": "open", "title": "标题", "content_type": "text/plain", "content": "用户: 原文\n\n助手: 回复",
+    }
+
+
 def test_local_session_adapter_cannot_retrieve_execution_objects(local_session_client):
     client, backend = local_session_client
     for name in ("backend", "engine", "runner", "worker", "window"):
         assert not hasattr(client, name)
-    for name in ("backend", "tool_executor", "window"):
+    for name in ("backend", "tool_resources", "window"):
         with pytest.raises(ValueError):
             client._read(name)
     # 引擎、运行器、worker 可读取数据快照，不能从状态接口取得对象或其方法。
@@ -98,7 +125,7 @@ def test_local_session_adapter_cannot_retrieve_execution_objects(local_session_c
         snapshot = client._read(name, *args)
         assert snapshot is None or isinstance(snapshot, dict)
         json.dumps(snapshot)
-    assert client.tool_executor is None or client.tool_executor is not backend.tool_executor
+    assert client.tool_resources is None or client.tool_resources is not backend.tool_resources
 
 
 def test_local_frontend_reads_subagent_data_via_message_service():
@@ -114,7 +141,7 @@ def test_local_frontend_reads_subagent_data_via_message_service():
 
 
 def test_save_pending_blocks_mutation_after_run_finished(monkeypatch):
-    from plugins.conversation_engine.capabilities.session import Frontend
+    from plugins.session_backend.capabilities.session import Frontend
 
     protocol = import_module("plugins.frontend-gateway.services.protocol")
     monkeypatch.setattr(protocol, "post_to_main", lambda fn: (fn(), True)[1])
@@ -168,7 +195,7 @@ def test_event_replay_covers_reconnect_and_both_limits():
 
 
 def test_session_ownership_requires_explicit_personal_access():
-    from plugins.conversation_engine.capabilities.session import Frontend, public_data
+    from plugins.session_backend.capabilities.session import Frontend, public_data
     frontend = Frontend(SimpleNamespace(bind_service=lambda: None), "alpha")
     def record(owner=None, **extra):
         metadata = {} if owner is None else {"background_owner": owner}
@@ -195,6 +222,7 @@ def test_headless_cli_im_and_independent_clients():
     result = verify()
     assert result["qt_imports"] == 0
     assert result["context"]
+    assert result["detached"] and result["replaced_frontend"]
     assert all(result[key] for key in ("http", "auth", "stdio", "reconnected", "resumed", "cancelled", "cli", "im", "subagent", "mailbox"))
     assert result["question"] and result["permissions"] == 2 and result["text_only"]
 

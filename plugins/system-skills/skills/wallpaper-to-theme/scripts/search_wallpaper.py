@@ -11,9 +11,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
-import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -91,7 +91,6 @@ def search(query: str, limit: int, order: str, wall_type: str) -> list[dict]:
 def item_detail(wid: str) -> dict:
     """filedetails 页拿类型与大小（browse 页不含）"""
     html = fetch(f"https://steamcommunity.com/sharedfiles/filedetails/?id={wid}")
-    t = re.search(r'<div class="rightDetailsBlock">([\s\S]{0,120}?)</div>', html)
     kind = "?"
     if re.search(r'创意工坊物品类型|Workshop Item.*?Video|<div class="detailsStatRight">Video', html, re.I):
         kind = "video"
@@ -138,7 +137,7 @@ def main(argv=None) -> int:
     for it in items:
         print(f"{it['id']:<12} {it.get('size_mb', 0):>6.1f}M  {it['title'][:44]} / {it['author'][:24]}")
         print(f"{'':12} {'':>8}  https://steamcommunity.com/sharedfiles/filedetails/?id={it['id']}")
-    print(f"\n挑中后: --download <id>  或在 Steam 订阅后走 wallpaper-to-theme 迁移")
+    print("\n挑中后: --download <id>  或在 Steam 订阅后走 wallpaper-to-theme 迁移")
     return 0
 
 

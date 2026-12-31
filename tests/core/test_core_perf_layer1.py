@@ -10,8 +10,8 @@
 
 from hashlib import md5
 
-import plugins.conversation_engine.core.context.usage as cu
-from plugins.conversation_engine.core.context.builder import ContextBudgetAllocator
+import plugins.context_pipeline.core.context.usage as cu
+from plugins.context_pipeline.core.context.builder import ContextBudgetAllocator
 
 
 # ============================================================

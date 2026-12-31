@@ -17,11 +17,13 @@
   "type": "system",
   "api_version": 2,
   "capabilities": [
+    "ui.slots",
     "service.fox-runtime:summary",
     "service.history-manager:history",
     "ui.icons",
     "ui.session_preview",
     "session.history",
+    "session.list",
     "task.background",
     "session.history.write",
     "session.manage",

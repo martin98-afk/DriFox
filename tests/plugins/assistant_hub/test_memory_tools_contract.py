@@ -15,7 +15,9 @@ _spec.loader.exec_module(tools)
 
 def test_schema_exposes_id_modes():
     schema = tools._WRITE_SCHEMA
-    props = schema["function"]["parameters"]["properties"]
+    params = schema["function"]["parameters"]
+    props = params["properties"]
+    assert not params.get("required")  # 确认预览时只传 id，无须 scope。
     assert "update" in props["mode"]["description"]
     assert "delete" in props["mode"]["description"]
     assert "id" in props

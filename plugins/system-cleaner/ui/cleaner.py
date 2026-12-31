@@ -2,7 +2,7 @@
 """UI 组件 — 缓存行 + 风格化弹窗
 
 设计约束（闭包）：
-- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
+- 不导入 plugins.session_backend.core 或 plugins.qt_frontend.widgets 内部的任何模块
 """
 
 from typing import Optional
@@ -206,7 +206,6 @@ class _CacheItemRow(QWidget):
     def _update_styles(self):
         ff = self._font_family
         fs = self._font_size
-        checked = self._checkbox.isChecked()
         opacity = 1.0 if self._checkbox.isEnabled() else 0.45
 
         if not hasattr(self, "_is_dark"):
@@ -449,92 +448,6 @@ class _StyledCleanerDialog(MaskDialogBase):
         self.close()
 
 
-class _StyledCleanerInfoDialog(MaskDialogBase):
-    """统一 MaskDialogBase 风格的信息提示弹窗 — 单按钮「知道了」"""
-
-    def __init__(self, parent, title: str, text: str, *, tc, ff, fs, accent_bg, card_bg, border_c):
-        super().__init__(parent)
-        self._init_ui(title, text, tc, ff, fs, accent_bg, card_bg, border_c)
-
-    def _init_ui(self, title, text, tc, ff, fs, accent_bg, card_bg, border_c):
-        self.setShadowEffect(60, (0, 10), QColor(0, 0, 0, 100))
-        self.setClosableOnMaskClicked(True)
-        self.setDraggable(True)
-        self.setMaskColor(QColor(0, 0, 0, 76))
-
-        self.widget.setObjectName("cleanerStyledInfo")
-        self.widget.setStyleSheet(f"""
-            #cleanerStyledInfo {{
-                background-color: {card_bg};
-                border: 1px solid {border_c};
-                border-radius: 8px;
-            }}
-        """)
-
-        layout = QVBoxLayout(self.widget)
-        layout.setContentsMargins(28, 28, 28, 20)
-        layout.setSpacing(0)
-
-        title_lb = BodyLabel(title, self.widget)
-        title_lb.setWordWrap(True)
-        title_lb.setStyleSheet(
-            f"color: {tc}; background: transparent; "
-            f"{f'font-family: "{ff}";' if ff else ''}"
-            f"font-size: {max(8, fs + 2)}px; font-weight: bold;"
-        )
-        layout.addWidget(title_lb)
-
-        layout.addSpacing(12)
-
-        content_lb = BodyLabel(text, self.widget)
-        content_lb.setWordWrap(True)
-        content_lb.setStyleSheet(
-            f"color: {tc}; background: transparent; "
-            f"{f'font-family: "{ff}";' if ff else ''}"
-            f"font-size: {max(8, fs - 1)}px; line-height: 1.6;"
-        )
-        layout.addWidget(content_lb)
-
-        layout.addStretch()
-
-        btn_layout = QHBoxLayout()
-        btn_layout.setSpacing(10)
-
-        ok_btn = TransparentPushButton("知道了", self.widget)
-        ok_btn.setCursor(Qt.PointingHandCursor)
-        ok_btn.setFixedHeight(36)
-        ok_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {accent_bg};
-                color: {_on_accent_text(accent_bg)};
-                border: none;
-                border-radius: 8px;
-                padding: 4px 28px;
-                {f'font-family: "{ff}";' if ff else ""}
-                font-size: {max(8, fs - 1)}px;
-                font-weight: bold;
-            }}
-            QPushButton:hover {{
-                background-color: {accent_bg};
-            }}
-        """)
-        ok_btn.setDefault(True)
-        ok_btn.setFocus()
-        ok_btn.clicked.connect(self.close)
-
-        btn_layout.addStretch()
-        btn_layout.addWidget(ok_btn)
-        layout.addLayout(btn_layout)
-
-        # 布局管理 + 居中：显式 AlignCenter 避免默认无对齐导致的
-        # widget 高度 = layout 高度（dialog 全屏）；勿 removeWidget——
-        # 脱离布局后位置固定 (0,0)，弹窗会钉在主窗口左上角
-        self._hBoxLayout.addWidget(self.widget, 0, Qt.AlignCenter)
-        # 内容自适应：minSize 保底（400×180），maxSize 防撑爆（600×720）
-        self.widget.setMinimumSize(400, 180)
-        self.widget.setMaximumSize(600, 720)
-
-
 # ── 弹窗工厂函数 ──────────────────────────────────────
 
 
@@ -587,39 +500,3 @@ def _styled_cleaner_confirm(
     )
     dialog.exec_()
     return dialog._result
-
-
-def _styled_cleaner_info(parent: QWidget, title: str, text: str, *, color_source: Optional[QWidget] = None):
-    """系统清理插件信息弹窗 — 从父链查找卡片缓存的颜色"""
-    tc = "rgba(255,255,255,0.9)" if isDarkTheme() else "rgba(0,0,0,0.88)"
-    ff = ""
-    fs = 14
-    theme_colors: dict = {}
-
-    p = color_source or parent
-    while p is not None:
-        cached = getattr(p, "_cached_tc", None)
-        if cached is not None:
-            tc = cached
-            ff = getattr(p, "_cached_font_family", "")
-            fs = getattr(p, "_cached_font_size", 14)
-            theme_colors = getattr(p, "_cached_theme_colors", {})
-            break
-        p = p.parent()
-
-    accent_bg = theme_colors.get("accent", "") or ("#62a0ea" if isDarkTheme() else "#2878dc")
-    card_bg = theme_colors.get("content_bg", "#2a2a2e" if isDarkTheme() else "#ffffff")
-    border_c = theme_colors.get("border", "rgba(128,128,128,0.15)")
-
-    dialog = _StyledCleanerInfoDialog(
-        parent,
-        title,
-        text,
-        tc=tc,
-        ff=ff,
-        fs=fs,
-        accent_bg=accent_bg,
-        card_bg=card_bg,
-        border_c=border_c,
-    )
-    dialog.exec_()

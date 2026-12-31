@@ -63,3 +63,43 @@ def test_scrolled_rows_match_full_layout_after_resize_and_fold(qapp, qtbot):
     tree._on_header_toggled("p12")
     qapp.processEvents()
     compare(bar.maximum())
+
+
+def test_only_moving_arrows_check_motion_on_rebuild(qapp, qtbot, monkeypatch):
+    from PyQt5.QtCore import QPropertyAnimation
+
+    from plugins.qt_frontend.utils.design_tokens import Animations
+
+    tree = WorkspaceTree()
+    qtbot.addWidget(tree)
+    specs = []
+    for i in range(12):
+        specs.append(TreeNodeSpec(f"p{i}", KIND_PROJECT, str(i), is_project=True, expanded_by_default=True))
+        specs.append(TreeNodeSpec(f"s{i}", KIND_SESSION, str(i), indent=16))
+    tree.rebuild(specs)
+    tree.show()
+    qapp.processEvents()
+    calls = []
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: calls.append(1) or True)
+    tree.rebuild(specs)
+    assert not calls
+
+    arrow = tree._headers["p0"]._arrow
+    tree._on_header_toggled("p0")
+    assert arrow._anim.state() == QPropertyAnimation.Running
+    # 首帧前反向，角度仍等于展开终点，必须取消旧动画。
+    tree._on_header_toggled("p0")
+    assert arrow._anim.state() == QPropertyAnimation.Stopped
+    assert arrow.get_angle() == 90.0
+
+    tree._on_header_toggled("p0")
+    arrow._anim.setCurrentTime(arrow._anim.duration() // 3)
+    current = arrow.get_angle()
+    assert 0 < current < 90
+    tree._on_header_toggled("p0")
+    assert arrow._anim.startValue() == current
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    tree.rebuild(specs)
+    assert arrow._anim.state() == QPropertyAnimation.Stopped
+    assert arrow.get_angle() == 90.0
+    assert tree._rows["s0"].isVisible()

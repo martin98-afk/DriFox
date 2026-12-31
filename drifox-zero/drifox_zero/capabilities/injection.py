@@ -41,6 +41,14 @@ def defer_injections():
                 logger.exception(f"[Capability] {plugin} 注册后更新依赖失败")
 
 
+def after_deferred_injections(plugin: str, callback: Callable[[], None]) -> None:
+    """在同批已排队依赖激活后、加载锁释放时检查提交结果。"""
+    if (queue := getattr(_deferred, "pending", None)) is not None:
+        queue.append((plugin, callback))
+    else:
+        callback()
+
+
 def defer_activation(effect) -> bool:
     """注册表锁内调用。依赖与服务在组件试载提交后才生效。"""
     pending = effect.scope.pending_setups
@@ -287,8 +295,10 @@ class _Injection:
         try:
             # 直接登记保留同步抛错契约。延迟启动时调用者已经拿到句柄，失败可局部重试。
             self._drain(initial=initial)
-        except Exception:
-            self.dispose()
+        except BaseException:
+            # 同步登记被中断时，调用方还没有拿到可释放订阅的句柄。
+            if initial:
+                self.dispose()
             raise
 
     def _close(self) -> None:
@@ -347,12 +357,14 @@ class _Injection:
             try:
                 if self._update():
                     return  # 等待更下游的依赖先结束，期间 running 仍为 True。
-            except Exception as exc:
-                # 不保留异常或 traceback，避免绑定上旧插件、局部数据和宿主。
-                self.error_type = type(exc).__name__
-                if initial:
-                    with self.registry._lock:
+            except BaseException as exc:
+                # 取消或中断仍需向外传播，先解除更新标志，允许已有订阅重试。
+                propagate = initial or not isinstance(exc, Exception)
+                with self.registry._lock:
+                    self.error_type = type(exc).__name__
+                    if propagate:
                         self.running = False
+                if propagate:
                     raise
                 logger.exception(f"[Capability] {self.plugin} 初始化依赖 {self.ids} 失败")
         # 插件每次启动都替换自己的依赖时，终止反馈循环，避免占满事件线程。
@@ -513,6 +525,8 @@ class _Injection:
 
 class BoundResource:
     """宿主已创建的资源随授权或实现失效而关闭，不会自行重建。"""
+
+    __slots__ = ("plugin", "_registry", "_key", "_check", "_cleanup", "_scope", "close", "__weakref__")
 
     def __init__(self, ctx, cap_id: str, cleanup: Cleanup):
         self.plugin = ctx.plugin

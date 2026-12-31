@@ -3,16 +3,16 @@
 
 覆盖：
 1. ConversationConfig.hook_policy 默认 ALL（UI/Gateway 零影响）
-2. ChatWorker 归一化 hook_policy（None → ALL 兼容旧调用方）
-3. 消息级拦截：policy != ALL 时 _trigger_worker_hook 短路返回 None
+2. RuntimeConnection 归一化 hook_policy（None → ALL 兼容旧调用方）
+3. 消息级拦截：policy != ALL 时 _hook 短路返回 None
 4. 工具级传参：policy NONE → _execute_tool 传 trigger_hooks=False
-5. tool_executor.execute(trigger_hooks=False) 跳过 PreToolUse/PostToolUse
+5. tool_resources.execute(trigger_hooks=False) 跳过 PreToolUse/PostToolUse
 6. EngineSession 契约：默认 hook_policy=NONE、通用 turn() 语义、逃生舱
 """
 
 
 def test_hook_policy_enum_values():
-    from plugins.conversation_engine.core.conversation.config import HookPolicy
+    from plugins.session_backend.core.conversation.config import HookPolicy
 
     assert HookPolicy.ALL.value == "all"
     assert HookPolicy.TOOL_EVENTS_ONLY.value == "tool_events_only"
@@ -21,19 +21,19 @@ def test_hook_policy_enum_values():
 
 def test_conversation_config_default_hook_policy_all():
     """默认 ALL：既有 UI/Gateway 引擎行为零变化"""
-    from plugins.conversation_engine.core.conversation.config import ConversationConfig, HookPolicy
+    from plugins.session_backend.core.conversation.config import ConversationConfig, HookPolicy
 
     config = ConversationConfig()
     assert config.hook_policy == HookPolicy.ALL
 
 
 def test_chat_worker_normalizes_hook_policy():
-    """ChatWorker 构造：None/非法值归一化为 ALL（兼容旧调用方）"""
-    from plugins.conversation_engine.core.conversation.config import HookPolicy
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    """RuntimeConnection 构造：None/非法值归一化为 ALL（兼容旧调用方）"""
+    from plugins.session_backend.core.conversation.config import HookPolicy
+    from tests.runtime_probe import runtime_port
 
     def make(policy):
-        return OpenAIChatWorker(
+        return runtime_port(
             messages=[{"role": "user", "content": "hi"}],
             session_messages=[],
             llm_config={},
@@ -46,18 +46,18 @@ def test_chat_worker_normalizes_hook_policy():
 
 
 def test_worker_hook_blocked_by_policy():
-    """消息级拦截：policy != ALL 时 _trigger_worker_hook 直接返回 None（不触发任何全局 hook）"""
-    from plugins.conversation_engine.core.conversation.config import HookPolicy
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    """消息级拦截：policy != ALL 时 _hook 直接返回 None（不触发任何全局 hook）"""
+    from plugins.session_backend.core.conversation.config import HookPolicy
+    from tests.runtime_probe import runtime_port
 
-    worker = OpenAIChatWorker(
+    worker = runtime_port(
         messages=[{"role": "user", "content": "hi"}],
         session_messages=[],
         llm_config={},
         hook_policy=HookPolicy.NONE,
     )
 
-    # tool_executor 传一个桩，若 hook 未被拦截则会在取 _backend 时走到
+    # tool_resources 传一个桩，若 hook 未被拦截则会在取 _backend 时走到
     # trigger_event——桩上放哨兵验证不会被调用
     class _Sentinel:
         triggered = False
@@ -72,18 +72,18 @@ def test_worker_hook_blocked_by_policy():
     class _TE:
         _backend = _HM()
 
-    worker.tool_executor = _TE()
-    ret = worker._trigger_worker_hook("Stop", [], [])
+    worker.tool_resources = _TE()
+    ret = worker._hook("Stop", {})["reason"]
     assert ret is None
     assert _Sentinel.triggered is False
 
 
-def test_executor_passes_hook_policy_to_worker():
-    """ConversationExecutor 把 config.hook_policy 传进 worker_kwargs"""
+def test_executor_passes_hook_policy_to_worker(monkeypatch):
+    """SessionExecution 把 config.hook_policy 传进 worker_kwargs"""
     from unittest.mock import MagicMock
 
-    from plugins.conversation_engine.core.conversation.config import ConversationConfig, HookPolicy
-    from plugins.conversation_engine.core.conversation.executor import ConversationExecutor
+    from plugins.session_backend.core.conversation.config import ConversationConfig, HookPolicy
+    from plugins.session_backend.core.conversation.execution import SessionExecution
 
     captured = {}
 
@@ -101,22 +101,22 @@ def test_executor_passes_hook_policy_to_worker():
     session.get_context_messages.return_value = []
     core.session_manager.get_current_session.return_value = session
 
-    ex = ConversationExecutor(
+    monkeypatch.setattr("plugins.runtime_bridge.connection.RuntimeConnection", factory)
+    ex = SessionExecution(
         core=core,
         config=ConversationConfig(hook_policy=HookPolicy.NONE),
-        tool_executor=None,
+        tool_resources=None,
         agent_manager=None,
-        worker_factory=factory,
     )
     ex.execute(messages=[], llm_config={}, tools=[])
     assert captured.get("hook_policy") == HookPolicy.NONE
 
 
-def test_tool_executor_trigger_hooks_false_skips_hooks():
+def test_tool_resources_trigger_hooks_false_skips_hooks():
     """trigger_hooks=False：PostToolUse 不触发（enabled 短路 + 无 backend 跳过）"""
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.hook_dispatch.tool_hooks import ToolHooks
 
-    te = ToolExecutor.__new__(ToolExecutor)
+    te = ToolHooks.__new__(ToolHooks)
     calls = []
 
     class _HM:
@@ -130,7 +130,7 @@ def test_tool_executor_trigger_hooks_false_skips_hooks():
 
     te._backend = _Backend()
     te._session_id = ""
-    te._workdir = ""
+    te._resolve_session_workdir = lambda sid: ""
 
     te._trigger_post_tool_use("read", {}, None, enabled=False)
     assert calls == []
@@ -151,7 +151,7 @@ def test_tool_executor_trigger_hooks_false_skips_hooks():
 
 
 def test_chat_result_semantics():
-    from plugins.conversation_engine.core.conversation.engine_session import ChatResult
+    from plugins.session_backend.core.conversation.engine_session import ChatResult
 
     assert ChatResult(text="x").ok is True
     assert ChatResult(error="boom").ok is False
@@ -160,7 +160,7 @@ def test_chat_result_semantics():
 
 
 def test_engine_session_contract_importable():
-    from plugins.conversation_engine.contracts.engine_session import ChatResultLike, EngineSession
+    from plugins.session_backend.contracts.engine_session import ChatResultLike, EngineSession
 
     assert hasattr(EngineSession, "__protocol_attrs__")
     assert hasattr(ChatResultLike, "__protocol_attrs__")
@@ -168,9 +168,9 @@ def test_engine_session_contract_importable():
 
 def test_engine_session_defaults_and_escape_hatch():
     """EngineSession：字符串策略映射 + 逃生舱（core/executor）公开"""
-    from plugins.conversation_engine.core.conversation.config import HookPolicy
-    from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
-    from plugins.conversation_engine.contracts.engine_session import EngineSession
+    from plugins.session_backend.core.conversation.config import HookPolicy
+    from plugins.session_backend.core.conversation.engine_session import EngineSessionImpl
+    from plugins.session_backend.contracts.engine_session import EngineSession
 
     s = EngineSessionImpl(
         engine_name="t",
@@ -190,7 +190,7 @@ def test_engine_session_defaults_and_escape_hatch():
 
 def test_engine_session_turn_requires_messages_or_user():
     """messages 与 user 均为空 → 报错结果"""
-    from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
+    from plugins.session_backend.core.conversation.engine_session import EngineSessionImpl
 
     s = EngineSessionImpl(engine_name="t", get_model_config=lambda: {})
     r = s.turn()
@@ -201,7 +201,7 @@ def test_engine_session_turn_requires_messages_or_user():
 
 def test_engine_session_auto_history_accumulation():
     """auto_history：history 可读写，追加语义由调用方选择"""
-    from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
+    from plugins.session_backend.core.conversation.engine_session import EngineSessionImpl
 
     s = EngineSessionImpl(engine_name="t", get_model_config=lambda: {})
     assert s.history == []

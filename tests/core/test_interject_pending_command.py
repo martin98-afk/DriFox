@@ -6,11 +6,11 @@
   session.metadata["_pending_command"/"_pending_skill"]，再由 PreUserMessage
   的 inject_command_prompt hook 读取并注入（engine.py PreSendWorker 负责 pop）。
 - 繁忙插话经 _hook_message_queue 直通车，不经过 PreSendWorker：
-  chat_worker._trigger_interject_user_hooks 的 pre_ctx 从未读取 pending，
+  model_exchange._trigger_interject_user_hooks 的 pre_ctx 从未读取 pending，
   于是 hook 输出为空（命令提示词不注入），且 metadata 里的 pending 残留下来，
   污染下一轮正常发送（把上一条命令的提示词注进无关提问）。
-- 修复：_interject_entry 在主线程 pop pending 并随消息带 _interject_pending_ctx，
-  worker 侧读出后并入 PreUserMessage ctx，注入前剥净传输键。
+- 修复：延迟派发之前冻结每条请求的提示词，_interject_entry 只携带本条请求的
+  _interject_pending_ctx；worker 并入 PreUserMessage ctx 后剥净传输键。
 """
 
 import inspect
@@ -18,7 +18,7 @@ import queue
 from types import SimpleNamespace
 
 import plugins.qt_frontend.main_widget as mw
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.model_backend.inference.model_exchange import ModelExchange
 
 
 class _FakeHookManager:
@@ -42,17 +42,17 @@ def _make_backend(hook_mgr, session=None):
     session = session or SimpleNamespace(session_id="sess-1", is_temp=False, metadata={})
     return SimpleNamespace(
         hook_manager=hook_mgr,
-        tool_executor=SimpleNamespace(get_workdir=lambda: "/tmp/proj"),
+        tool_resources=SimpleNamespace(get_workdir=lambda: "/tmp/proj"),
         get_current_session=lambda: session,
         _build_worktree_context_dict=lambda: {"worktree_hint": "w"},
     )
 
 
 def _make_worker(backend):
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     worker.session_id = None
     worker._current_session_messages = []
-    worker.tool_executor = SimpleNamespace(_backend=backend)
+    worker.tool_resources = SimpleNamespace(_backend=backend)
     worker.appended = []
     worker._append_to_api_cache = lambda msgs: worker.appended.extend(msgs)
     worker._emit_with_callback = lambda *a, **k: None
@@ -68,11 +68,21 @@ def _consume(worker):
 
 
 def test_interject_entry_carries_pending_ctx():
-    """_interject_entry 必须 pop session.metadata 里的 pending 并挂到消息传输键上"""
-    src = inspect.getsource(mw.OpenAIChatToolWindow._interject_entry)
-    assert "_pending_command" in src, "插话入队必须提取 _pending_command，否则命令提示词无法注入"
-    assert "_pending_skill" in src, "插话入队必须提取 _pending_skill，否则技能内容无法注入"
-    assert "_interject_pending_ctx" in src, "pending 需通过消息传输键带给 worker 侧"
+    """入队时只使用已冻结的提示词，不能消费后来出现的草稿。"""
+    session = SimpleNamespace(session_id="session-a", metadata={"_pending_skill": {"name": "later"}})
+    sent = []
+    widget = SimpleNamespace(
+        session_manager=SimpleNamespace(get_current_session=lambda: session),
+        _interjection_target=lambda session: "run",
+        backend=SimpleNamespace(queue_hook=lambda msg: sent.append(msg) or True),
+        _get_session_model_config=lambda _: {}, _commit_message_change=lambda: None,
+    )
+    prompt = {"command": {"command_name": "review", "prompt_text": "review body"}}
+    assert mw.OpenAIChatToolWindow._interject_entry(widget, {"text": "/review", "turn_prompt": prompt})
+    assert sent[0]["_interject_pending_ctx"] == {"pending_command": prompt["command"]}
+    assert session.metadata["_pending_skill"] == {"name": "later"}
+    assert mw.OpenAIChatToolWindow._interject_entry(widget, {"text": "ordinary"})
+    assert "_interject_pending_ctx" not in sent[1]
 
 
 # ============ 行为：worker 消费插话时把 pending 并入 PreUserMessage ctx ============

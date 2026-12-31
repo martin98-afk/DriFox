@@ -184,7 +184,7 @@ def test_pending_preview_keeps_result_cache_and_custom_fallback(qapp, monkeypatc
         calls.append(blocks)
         return convert(blocks, **options)
 
-    monkeypatch.setattr("plugins.conversation_engine.core.conversation.message_content.content_to_markdown", tracked)
+    monkeypatch.setattr("plugins.session_backend.core.conversation.message_content.content_to_markdown", tracked)
     card.update_tool_streaming("b", "read", {"path": "b.txt"})
     assert card._build_incremental_md() == expected
     assert not calls

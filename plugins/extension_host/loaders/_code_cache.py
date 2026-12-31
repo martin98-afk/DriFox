@@ -49,13 +49,14 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
-import json
 import marshal
 import os
 import sys
 import threading
 from pathlib import Path
+from types import CodeType
 from typing import Any, Dict, Optional, Tuple
 
 from loguru import logger
@@ -66,6 +67,7 @@ from loguru import logger
 _SCHEMA = 2
 _FILENAME = "plugin_tool_code_cache.json"
 _MAX_ENTRIES = 256
+_MAX_ENCODED_BYTES = 8 * 1024 * 1024
 _FLUSH_DELAY = 2.0
 
 _state: Dict[str, Any] = {
@@ -89,6 +91,17 @@ def _cache_path() -> Optional[Path]:
         return None
 
 
+def _trim_entries(entries: dict[str, str]) -> None:
+    """按序逐出旧版本，避免热更新越过上限时所有插件同时冷编译。"""
+    size = sum(map(len, entries.values()))
+    if len(entries) <= _MAX_ENTRIES and size <= _MAX_ENCODED_BYTES:
+        return
+    for key in tuple(entries):
+        size -= len(entries.pop(key))
+        if len(entries) <= _MAX_ENTRIES and size <= _MAX_ENCODED_BYTES:
+            break
+
+
 def _load() -> Dict[str, Any]:
     """按工具加载批次载入。任何异常 → 空表，退化为即时编译。"""
     st = _state
@@ -104,7 +117,17 @@ def _load() -> Dict[str, Any]:
     try:
         import msgspec
 
-        payload = msgspec.json.decode(path.read_bytes())
+        # 只接收一个正常缓存的大小，另留版本、256 个摘要键和 JSON 分隔符的空间。
+        limit = _MAX_ENCODED_BYTES + 64 * 1024
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if size > limit:
+                return st["entries"]
+            data = stream.read(size + 1)
+        if len(data) != size:
+            return st["entries"]
+        payload = msgspec.json.decode(data)
+        del data
         if not isinstance(payload, dict):
             return st["entries"]
         # 版本/解释器不匹配 → 整份作废，不做逐条判断
@@ -112,6 +135,8 @@ def _load() -> Dict[str, Any]:
             return st["entries"]
         entries = payload.get("entries")
         if isinstance(entries, dict):
+            entries = {key: value for key, value in entries.items() if isinstance(value, str)}
+            _trim_entries(entries)
             st["entries"] = entries
     except FileNotFoundError:
         pass
@@ -177,25 +202,38 @@ def get_code(source: str, filename: str) -> Tuple[Any, bool]:
         return compile(source, filename, "exec"), False
     k = _key(source, filename)
     with _lock:
-        return _get_or_compile(source, filename, k)
-
-
-def _get_or_compile(source: str, filename: str, k: str) -> Tuple[Any, bool]:
-    st = _state
-    entries = _load()
-    raw = entries.get(k)
+        entries = _load()
+        raw = entries.get(k)
+        if raw is not None:
+            # 先更新顺序，再在锁外解码。即使中途释放整个批次，局部引用仍然有效。
+            entries[k] = entries.pop(k)
+    del entries  # 只保留正在解码的条目。批次结束后整张旧表可立即释放。
     if raw is not None:
         try:
-            return marshal.loads(base64.b64decode(raw)), True
+            # 直接接收 ASCII 字符串，避免 b64decode 先复制一整份编码文本。
+            code = marshal.loads(binascii.a2b_base64(raw, strict_mode=True))
+            if isinstance(code, CodeType) and code.co_filename == filename:
+                return code, True
         except Exception:
-            # 条目损坏：丢弃后重建，绝不放行可疑对象
-            entries.pop(k, None)
+            pass
+        with _lock:
+            if st["entries"].get(k) is raw:
+                del st["entries"][k]
+        del raw
+
+    # 不让大工具的编译及编码阻塞其他插件读取。批次可能已落盘释放，发布时重新取表。
     code = compile(source, filename, "exec")
     try:
-        if len(entries) >= _MAX_ENTRIES:
-            entries.clear()
-        entries[k] = base64.b64encode(marshal.dumps(code)).decode("ascii")
-        st["dirty"] = True
+        packed = marshal.dumps(code)
+        if (len(packed) + 2) // 3 * 4 > _MAX_ENCODED_BYTES:
+            return code, False
+        encoded = base64.b64encode(packed).decode("ascii")
+        with _lock:
+            if st is _state and st["enabled"]:
+                entries = _load()
+                entries[k] = encoded
+                _trim_entries(entries)
+                st["dirty"] = True
     except Exception:
         pass
     return code, False
@@ -240,9 +278,21 @@ def _write_entries(entries: dict) -> bool:
     tmp = path.with_suffix(f".{os.getpid()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"schema": _SCHEMA, "pyver": sys.version, "entries": entries}
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
+        import msgspec
+
+        # 保持单个 JSON 文档和原键顺序。按块转义，避免大条目同时持有完整的 str 和 bytes。
+        encode = msgspec.json.encode
+        step = 128 * 1024
+        with tmp.open("wb") as stream:
+            stream.write(encode({"schema": _SCHEMA, "pyver": sys.version})[:-1] + b',"entries":{')
+            for index, (key, value) in enumerate(entries.items()):
+                if index:
+                    stream.write(b",")
+                stream.write(encode(key) + b':"')
+                for start in range(0, len(value), step):
+                    stream.write(memoryview(encode(value[start : start + step]))[1:-1])
+                stream.write(b'"')
+            stream.write(b"}}")
         os.replace(tmp, path)
         return True
     except Exception as e:

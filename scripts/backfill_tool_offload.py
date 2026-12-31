@@ -40,13 +40,13 @@ DEFAULT_DB = PROJECT_ROOT / ".drifox" / "sessions.db"
 PERSISTED_PREFIX = "<persisted-output>"
 
 def _load_persister():
-    from plugins.tool_runtime.execution.tool_result_persister import ToolResultPersister
+    from plugins.tool_backend.execution.tool_result_persister import ToolResultPersister
 
     return ToolResultPersister
 
 def _skip_tools() -> frozenset:
     try:
-        from plugins.conversation_engine.core.context.config import offload_skip_tools
+        from plugins.context_pipeline.core.context.config import offload_skip_tools
 
         return frozenset(offload_skip_tools())
     except Exception:
@@ -92,7 +92,7 @@ def _preview_block(persister_cls, original_len: int, file_path: str, text: str) 
         return PERSISTED_PREFIX + "\n" + text[:2000] + "\n" + PERSISTED_PREFIX.replace("<", "</")
 
 def run(db_path: Path, threshold: int, top: int = 5) -> dict:
-    from plugins.session_storage.store.serde import deserialize
+    from plugins.storage_backend.store.serde import deserialize
 
     persister_cls = _load_persister()
     skip = _skip_tools()

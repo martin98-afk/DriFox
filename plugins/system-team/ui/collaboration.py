@@ -5,7 +5,15 @@ from PyQt5 import sip
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout
 
-from drifox_zero.sdk import CheckBox, Colors, ComboBox, FormDialog, Member, RadioButton, font_size_css
+from drifox_zero.sdk import CheckBox, Colors, ComboBox, FormDialog, Member, PushButton, RadioButton, font_size_css
+
+_TEAM_TOOLS = {
+    "team_manage": "团队管理",
+    "team_task": "团队任务清单",
+    "team_send_message": "发送邮件",
+    "team_review_permission": "审批成员工具",
+}
+_TOOL_SETTINGS = "能力管理 → 工具 → 内置团队工具"
 
 
 def _label(text, *, size=13, bold=False, muted=False):
@@ -19,7 +27,7 @@ def _label(text, *, size=13, bold=False, muted=False):
 
 
 class TeamDialog(FormDialog):
-    def __init__(self, parent, sid, state):
+    def __init__(self, parent, sid, state, manage_tools):
         super().__init__(parent)
         self.setObjectName("teamCollaborationDialog")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -30,14 +38,48 @@ class TeamDialog(FormDialog):
         self.cancelButton.setObjectName("teamCancel")
         self.sid = sid
         self.state = state
+        self.manage_tools = manage_tools
+        self.missing = self._missing_tools()
         if state["run_id"]:
             self._exit()
         else:
             self._launch()
 
+    def _missing_tools(self):
+        if self.manage_tools is None:
+            return []
+        return [name for name in _TEAM_TOOLS if not self.manage_tools(name)]
+
     def _title(self, title):
         self.setAccessibleName(title)
         self.viewLayout.addWidget(_label(title, size=17, bold=True))
+        if self.missing:
+            names = "、".join(_TEAM_TOOLS[name] for name in self.missing)
+            self.tool_hint = _label(f"以下工具不可用：{names}。启用后对所有团队生效，成员操作仍需按规则审批。")
+            self.viewLayout.addWidget(self.tool_hint)
+            self.restore = PushButton("启用缺少的团队工具", self.widget)
+            self.restore.setObjectName("teamEnableTools")
+            self.restore.clicked.connect(self._restore_tools)
+            self.viewLayout.addWidget(self.restore)
+
+    def _restore_tools(self):
+        self.restore.setEnabled(False)
+        try:
+            for name in self.missing:
+                # 恢复整组后其余工具通常已注册，无需反复热加载。
+                if not self.manage_tools(name) and not self.manage_tools(name, enabled=True):
+                    break
+            self.missing = self._missing_tools()
+        except Exception:
+            logger.exception("[system-team] 启用团队工具失败")
+        if self.missing:
+            self.tool_hint.setText(f"部分工具仍不可用，请在「{_TOOL_SETTINGS}」中检查。")
+            self.restore.setEnabled(True)
+            return
+        self.restore.hide()
+        self.tool_hint.setText("团队工具已启用。已失败的操作不会自动重试。")
+        if not self.state["run_id"]:
+            self._preview(self.picker.currentIndex())
 
     def _launch(self):
         self._title("智能体团队")
@@ -106,7 +148,7 @@ class TeamDialog(FormDialog):
             column.addWidget(caption)
             self.row.addWidget(group, 1)
         ready = "leader" in roles
-        self.yesButton.setEnabled(ready)
+        self.yesButton.setEnabled(ready and not self.missing)
         self.hint.setText(
             "向队长描述任务，由队长分工、跟进和汇总。" if ready else "这个模板没有队长，请选择包含 leader 的团队。"
         )
@@ -158,6 +200,8 @@ class TeamDialog(FormDialog):
 
     def apply_choice(self, api):
         if not self.state["run_id"]:
+            if self._missing_tools():
+                raise ValueError(f"团队工具不可用，请在「{_TOOL_SETTINGS}」中启用。")
             item = self.templates[self.picker.currentIndex()]
             return api["start"](
                 item["name"], expected_session_id=self.sid, roles=item["roles"], carry_draft=self.draft.isChecked()
@@ -196,7 +240,8 @@ def open_team(context, dialogs):
         state = api["describe"](sid)
         if not state["run_id"] and not state["templates"]:
             return warn("没有可用团队，请启用内置团队模板或保存自己的团队模板。")
-        dialog = TeamDialog(parent, sid, state)
+        manage = pool["plugin.tools.manage"] if "plugin.tools.manage" in pool else None
+        dialog = TeamDialog(parent, sid, state, manage)
     except ValueError as exc:
         return warn(str(exc))
     except Exception:

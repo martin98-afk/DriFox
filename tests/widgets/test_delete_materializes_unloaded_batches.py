@@ -41,7 +41,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 import plugins.qt_frontend.main_widget as mw
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
 from plugins.qt_frontend.widgets.message_card import MessageCard
 
 BATCH_H = 200
@@ -117,7 +117,7 @@ class _Win:
         self._build_card_factories()
 
         # 批次结构：按 session 分组 + 建卡入布局
-        from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
+        from plugins.session_backend.core.conversation.message_content import group_messages_for_display
 
         w._message_batch = group_messages_for_display(session.messages)
         self.cards = []

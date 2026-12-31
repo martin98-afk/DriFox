@@ -92,7 +92,7 @@ def test_five_oauth_providers_registered_with_independent_family():
 
 
 def test_oauth_providers_grouped_as_oauth(monkeypatch):
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
     from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import _group_of
 
     live = ProviderRegistry()
@@ -342,7 +342,7 @@ def test_auth_error_hook_only_on_refreshable_providers():
 
 
 def test_codex_adapter_forces_responses_protocol():
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
     spec = importlib.util.spec_from_file_location(
         "_test_codex_adapter", _ADAPTERS_DIR / "codex_oauth_family.py"
@@ -351,7 +351,7 @@ def test_codex_adapter_forces_responses_protocol():
     spec.loader.exec_module(mod)
 
     reg = ModelAdapterRegistry()
-    mod.register(reg)
+    mod.register({"model.adapter.register": reg.register})
     adapter = reg.resolve({"provider_name": "OpenAI Codex (OAuth)"})
     assert adapter is not None and adapter.id == "codex-oauth-family"
     flags = adapter.protocol_flags({"provider_name": "OpenAI Codex (OAuth)"})
@@ -383,3 +383,67 @@ def test_callback_page_distinguishes_denial_and_pending_exchange():
             assert response.headers["cache-control"] == "no-store"
         finally:
             server.close()
+
+
+def test_open_browser_prefers_host_capability(monkeypatch):
+    from importlib import import_module
+
+    import webbrowser
+
+    client = import_module("plugins.system-providers.providers._oauth_client")
+    seen, system = [], []
+    monkeypatch.setattr(
+        "drifox_zero.sdk.caps_for",
+        lambda cap, **kw: lambda url: seen.append((cap, kw, url)) or True,
+        raising=False,
+    )
+    monkeypatch.setattr(webbrowser, "open", lambda url: system.append(url) or True)
+    assert client.open_browser("https://example.test/login")
+    assert seen == [("browser.open", {"plugin": "system-providers", "surface": "ui"}, "https://example.test/login")]
+    assert system == []
+
+
+def test_open_browser_falls_back_to_system_browser(monkeypatch):
+    from importlib import import_module
+
+    import webbrowser
+
+    client = import_module("plugins.system-providers.providers._oauth_client")
+    system = []
+    monkeypatch.setattr("drifox_zero.sdk.caps_for", lambda cap, **kw: None, raising=False)
+    monkeypatch.setattr(webbrowser, "open", lambda url: system.append(url) or True)
+    assert client.open_browser("https://example.test/login")
+    assert system == ["https://example.test/login"]
+
+
+def test_kimi_usage_success_does_not_repeat_failed_refresh(tmp_path, monkeypatch):
+    from loguru import logger
+
+    plugin = _load("kimi_coding_oauth")
+    oa = _pin_cache(plugin, tmp_path)
+    attempts, queries, warnings = [], [], []
+    cfg = {"API_KEY": "local-test-key"}
+
+    def refresh(*args, **kwargs):
+        attempts.append(1)
+        return 400, {"error": "invalid_grant"}
+
+    def usage(config, access_token=None):
+        queries.append(access_token)
+        return {"rolling": {"percent": 23}}
+
+    monkeypatch.setattr(oa, "request_json", refresh)
+    monkeypatch.setattr(plugin._usage(), "fetch_kimi_usages", usage)
+    sink = logger.add(warnings.append, level="WARNING", filter=lambda r: "Kimi" in r["message"])
+    try:
+        assert plugin._fetch_usage(cfg)["rolling"]["percent"] == 23
+        oa.cache_put("kimi_coding", cfg["API_KEY"], retry_after=time.time() - 10)
+        assert plugin._fetch_usage(cfg)["rolling"]["percent"] == 23
+        assert len(attempts) == 1
+        assert not warnings
+        oa.cache_put("kimi_coding", cfg["API_KEY"], access_token="renewed", expires_at=time.time() + 3600)
+        assert plugin._fetch_usage(cfg)
+        assert queries == [None, None, "renewed"]
+        assert plugin._authorization(cfg) == "Bearer renewed"
+    finally:
+        logger.remove(sink)

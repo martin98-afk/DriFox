@@ -50,11 +50,14 @@ def state(tmp_path_factory):
     """模块级 AppState 隔离：进程缓存置空 + 落盘指向 tmp，结束后还原"""
     from plugins.foundation.utils import app_state
 
-    old_file, old_cache = app_state._state_file, app_state._cache
-    app_state._state_file = lambda: tmp_path_factory.mktemp("pin_state") / "app_state.json"
-    app_state._cache = {}
-    yield app_state
-    app_state._state_file, app_state._cache = old_file, old_cache
+    root = tmp_path_factory.mktemp("pin_state")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(app_state, "get_app_data_dir", lambda: root)
+        patch.setattr(app_state, "_cache", None)
+        patch.setattr(app_state, "_version", None)
+        patch.setattr(app_state, "_pending", {})
+        patch.setattr(app_state, "_submit", None)
+        yield app_state
 
 
 # 测试数据：3 内置命令 + 2 UI 插件命令 + 3 技能 + 2 智能体（描述留空防 tooltip 副作用）
@@ -126,6 +129,7 @@ def test_pinned_items_sort_first(state, card):
 
     # 置顶一个 skill 和一个 agent（置顶区内部按名称序：agent0 < skill1）
     state_mod.set("command_pins", ["skill:skill1", "agent:agent0"])
+    state._cache = None  # 强制从同一个临时文件读回，不能只验证上一次写入的内存值。
     card.load_items("")
     names = [it["name"] for it in card._filtered_items]
     assert names[0] == "agent0" and names[1] == "skill1"

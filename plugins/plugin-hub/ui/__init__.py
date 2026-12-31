@@ -11,28 +11,25 @@
 注册后自动获得 ``/plugin-hub`` 命令（UIPluginRegistry 命令账本联动注册）。
 """
 
-import sys
-
 from loguru import logger
 
 _PLUGIN_NAME = "plugin-hub"
 
 
-def register_ui(registry):
-    """注册 plugin-hub 的 UI 组件"""
-    # 清理旧子模块缓存（热重载兼容，避免沿用旧类的 QWidget 子类）
-    safe_name = "plugin_hub"
-    prefix = f"ui_plugin_{safe_name}."
-    for key in [k for k in sys.modules if k.startswith(prefix)]:
-        del sys.modules[key]
-
+def _create_page(parent=None):
     from .page import PluginHubPage
 
+    return PluginHubPage(parent=parent)
+
+
+def register_ui(registry):
+    """注册 plugin-hub 的 UI 组件"""
     try:
-        registry.register_floating_card(
-            plugin_name=_PLUGIN_NAME,
-            card_id="plugin-hub",
-            widget_class=PluginHubPage,
+        registry["ui.slots"](
+            "register",
+            slot="card:floating",
+            entry_id="plugin-hub",
+            widget_class=_create_page,
             container="left",
             title="插件扩展",
             default_visible=False,
@@ -42,9 +39,10 @@ def register_ui(registry):
         logger.warning(f"[plugin-hub] 注册浮动卡失败（入口将缺失）: {e}")
 
     try:
-        registry.register_sidebar_item(
-            plugin_name=_PLUGIN_NAME,
-            item_id="plugin-hub",
+        registry["ui.slots"](
+            "register",
+            slot="sidebar",
+            entry_id="plugin-hub",
             label="插件扩展",
             group="system",
             card_id="plugin-hub",

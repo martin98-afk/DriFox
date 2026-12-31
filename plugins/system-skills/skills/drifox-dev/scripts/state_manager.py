@@ -622,7 +622,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_focus)
 
     sp = sub.add_parser("decision", help="记录一条架构/技术决策")
-    sp.add_argument("--scope", required=True, help="决策作用域（agent/chat_worker/...）")
+    sp.add_argument("--scope", required=True, help="决策作用域（agent/runtime_service/...）")
     sp.add_argument("--decision", required=True, help="决策内容")
     sp.add_argument("--rationale", required=True, help="决策理由")
     sp.set_defaults(func=cmd_decision)

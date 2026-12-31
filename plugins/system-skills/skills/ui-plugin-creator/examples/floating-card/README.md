@@ -8,14 +8,14 @@
 floating-card/
 ├── .drifox-plugin/plugin.json            # components: { "ui": true }
 └── ui/
-    ├── __init__.py        # register_ui(registry)：热重载清理 + register_floating_card
+    ├── __init__.py        # register_ui(registry)：热重载清理 + card:floating
     └── example_card.py    # 卡片类：QWidget 子类 + parent=None 约定 + destroyed 清理
 ```
 
 ## 何时参照
 
 - 从零写一个**新的浮动卡**（侧边停靠面板类 UI）
-- 忘记 `register_floating_card` 参数（plugin_name / card_id / widget_class / container）
+- 忘记 `card:floating` 参数（plugin_name / card_id / widget_class / container）
 - 卡片改代码后不生效 / 报 NameError → 看 `__init__.py` 里的 sys.modules 清理惯用法
 - 卡片关闭后程序崩溃 → 看 `destroyed.connect(self._cleanup)` 线程清理惯例
 

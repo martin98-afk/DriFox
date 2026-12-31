@@ -13,11 +13,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.conversation.message_merge import merge_worker_messages
-from plugins.conversation_engine.core.conversation.runner import SessionRunner
-from plugins.conversation_engine.core.conversation.service import ConversationService
+from plugins.session_backend.core.conversation.backend import ChatBackend
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.message_merge import merge_worker_messages
+from plugins.session_backend.core.conversation.runner import SessionRunner
+from plugins.session_backend.core.conversation.service import ConversationService
 
 
 @pytest.fixture(autouse=True)
@@ -106,7 +106,7 @@ def test_unattended_next_turn_keeps_history_elapsed_with_ui_identity(qapp):
 
     backend._handle_runner_event("sess-bg", "messages_updated", (snapshot,))
 
-    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
+    from plugins.session_backend.core.conversation.message_content import group_messages_for_display
 
     replies = [batch[-1] for batch in group_messages_for_display(session.messages) if batch[0]["role"] == "assistant"]
     assert len(replies) == 2

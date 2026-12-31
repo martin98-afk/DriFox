@@ -330,6 +330,7 @@ class SettingsWebPage(QWidget):
     _CHANNEL_OBJECT = "settings"
     _CONNECT_FUNCTION = "connectSettings"
     _VIEW_RETENTION_MS = 8000
+    _viewport_scroll = False
 
     def __init__(
         self,
@@ -458,6 +459,10 @@ class SettingsWebPage(QWidget):
         ink = QColor("#ffffff" if _is_dark() else "#0f172a")
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
+        # 骨架不表示空页，直接说明正在加载；文字仍走原来的首帧交接。
+        ink.setAlpha(170)
+        painter.setPen(ink)
+        painter.drawText(QRect(16, 0, self.width() - 32, 30), Qt.AlignLeft | Qt.AlignVCenter, "正在加载设置…")
         painter.setPen(Qt.NoPen)
         for i, y in enumerate((34, 114, 194)):
             ink.setAlpha(13)
@@ -529,6 +534,7 @@ class SettingsWebPage(QWidget):
         if previous is not None:
             bar_old = previous.verticalScrollBar()
             bar_old.valueChanged.disconnect(self._sync_render_visibility)
+            bar_old.rangeChanged.disconnect(self._reveal_search_target)
             for sig in (bar_old.valueChanged, bar_old.rangeChanged):
                 try:
                     sig.disconnect(self._schedule_menu_space)
@@ -540,6 +546,7 @@ class SettingsWebPage(QWidget):
             bar.valueChanged.connect(self._sync_render_visibility)
             bar.valueChanged.connect(self._schedule_menu_space)
             bar.rangeChanged.connect(self._schedule_menu_space)
+            bar.rangeChanged.connect(self._reveal_search_target)
 
     def _sync_render_visibility(self, *_args) -> None:
         """暂停视口外设置页的帧更新，进入视口后恢复。"""
@@ -754,6 +761,10 @@ class SettingsWebPage(QWidget):
             f"{json.dumps(key)}, {json.dumps(text)}, {json.dumps(tone)})"
         )
 
+    def clear_search_target(self) -> None:
+        self._search_target = ""
+        self._run_js("window.__clearSettingSearch && window.__clearSettingSearch()")
+
     def reveal_setting(self, key: str) -> None:
         """首开等页面回报高度，已打开时立即定位。"""
         self._search_target = key
@@ -766,10 +777,18 @@ class SettingsWebPage(QWidget):
         if not key or view is None or not self._committed_height or not self.isVisible():
             return
 
+        # 首次显示时，Servo 已送达内容高度，Qt 外层滚动范围可能要下一帧才生效。
+        # 等 rangeChanged 再定位，避免 setValue 被旧范围钳制到页首。
+        height = self._committed_height
+        outer = self._outer_area()
+        if outer is not None and not self._inner_scroll:
+            if height > outer.viewport().height() + outer.verticalScrollBar().maximum():
+                return
+
         def center(fraction):
             if sip.isdeleted(self) or view is not self._view or self._search_target != key or not self.isVisible():
                 return
-            if not isinstance(fraction, (float, int)):
+            if self._committed_height != height or not isinstance(fraction, (float, int)):
                 return
             self._search_target = ""
             area = self._outer_area()
@@ -781,7 +800,21 @@ class SettingsWebPage(QWidget):
             bar.setValue(bar.value() + offset)
 
         inner = json.dumps(self._inner_scroll)
-        view.runJavaScript(f"window.__revealSetting && window.__revealSetting({json.dumps(key)}, {inner})", center)
+        # 展开折叠分区会同步改变分母（正文高度），新高度回执却可能晚于定位回调。
+        # 只接收和本次 Qt 布局匹配的比例，其余由测高和滚动范围更新后重新定位。
+        view.runJavaScript(
+            f"""(() => {{
+                const fraction = window.__revealSetting?.({json.dumps(key)}, {inner});
+                if (fraction == null) return null;
+                const height = document.getElementById('root').getBoundingClientRect().height;
+                if (Math.ceil(height) !== {self._content_height}) {{
+                    window.__reportHeightNow?.();
+                    return null;
+                }}
+                return fraction;
+            }})()""",
+            center,
+        )
 
     def call_js(self, function: str, *args: Any) -> None:
         """调用页面上的全局函数（增量更新专用，参数按 JSON 序列化）"""
@@ -811,21 +844,30 @@ class SettingsWebPage(QWidget):
             self.call_js("__updateThemeSections", start, end - start, changed, self._values_provider())
 
     def set_swatch_image(self, key: str, value: str, image: str) -> None:
-        """主题预览图异步解码完成后补图：同步 schema 并即时推给页面。
+        self.set_swatch_images(key, [value], image)
 
-        schema 同步更新保证后续 snapshot/重载也带上图；页面已渲染时经
-        ``__setSwatchImage`` 就地补图（不重建文档）。
-        """
+    def set_swatch_images(self, key: str, values: list[str], image: str) -> None:
+        """同一张图只向 Servo 传一次。旧页面沿用单项接口，重载仍从 schema 读到全部预览。"""
+        if not values:
+            return
+        targets = set(values)
         for section in self._schema.get("sections", []):
             for row in section.get("rows", []):
                 if row.get("key") != key:
                     continue
                 for option in row.get("options", []):
-                    if option.get("value") == value:
+                    if option.get("value") in targets:
                         option["image"] = image
+        if len(values) == 1:
+            self._run_js(
+                "window.__setSwatchImage && window.__setSwatchImage("
+                f"{json.dumps(key)}, {json.dumps(values[0])}, {json.dumps(image)})"
+            )
+            return
         self._run_js(
-            "window.__setSwatchImage && window.__setSwatchImage("
-            f"{json.dumps(key)}, {json.dumps(value)}, {json.dumps(image)})"
+            "((key, values, image) => {"
+            "if (window.__setSwatchImage) for (const value of values) window.__setSwatchImage(key, value, image);"
+            f"}})({json.dumps(key)}, {json.dumps(values)}, {json.dumps(image)})"
         )
 
     def set_row_desc(self, key: str, desc: str) -> None:
@@ -911,6 +953,12 @@ class SettingsWebPage(QWidget):
         except Exception:  # noqa: BLE001 - 取不到上限时给个保守值
             return 12000
 
+    def set_viewport_scroll(self, enabled: bool) -> None:
+        """需要吸顶操作栏的表单超过一屏就启用页内滚动，短表单仍贴合内容。"""
+        if self._viewport_scroll != enabled:
+            self._viewport_scroll = enabled
+            self._apply_height()
+
     def _apply_height(self) -> None:
         if self._content_height <= 0 or self._applying_height:
             return
@@ -925,9 +973,8 @@ class SettingsWebPage(QWidget):
         # 测量可能触发延迟导入和旧设置卡回收，入口时存活不代表此时仍存活。
         if sip.isdeleted(self):
             return
-        inner = self._content_height > cap
         viewport = 0
-        if inner:
+        if self._content_height > cap or self._viewport_scroll:
             area = self._outer_area()
             if area is not None:
                 # 扣掉网页区块在页内的顶部偏移（页标题/边距）：让区块正好填满
@@ -937,6 +984,8 @@ class SettingsWebPage(QWidget):
                 viewport = max(320, area.viewport().height() - max(0, top))
             else:
                 viewport = 640
+            if self._viewport_scroll:
+                cap = min(cap, max(320, viewport - 4))
         target, inner = _committed_height_for(self._content_height, cap, viewport)
         self._inner_scroll = inner
         if self._wheel_forwarder is not None:

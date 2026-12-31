@@ -36,14 +36,15 @@ def register_ui(registry) -> None:
         registry: UIPluginRegistry 单例
     """
     try:
-        registry.register_welcome_tab(
-            plugin_name=_PLUGIN_NAME,
-            mode_key=_MODE_KEY,
+        registry["ui.slots"](
+            "register",
+            slot="welcome:tab",
+            entry_id=_MODE_KEY,
             label=_LABEL,
             render_func=render_changelog,
             priority=100,
         )
-        registry.register_welcome_action(plugin_name=_PLUGIN_NAME, action=RETRY_ACTION, handler=retry_fetch)
+        registry["ui.slots"]("register", slot="welcome:action", entry_id=RETRY_ACTION, handler=retry_fetch)
         logger.info(f"[{_PLUGIN_NAME}] 已注册欢迎卡片「{_LABEL}」tab")
     except Exception as e:
         logger.warning(f"[{_PLUGIN_NAME}] 注册欢迎 tab 失败: {e}")

@@ -108,7 +108,7 @@ def test_grep_context_and_truncation_are_not_authority(case, monkeypatch):
     result = ft._grep_impl(ctx, path=p.name, pattern='^a', context=1, max_matches=1)
     ref = result.data['refs'][p.name]
     assert not ft._edit_impl(ctx, path=p.name, ref=ref, oldString='b', newString='c').success
-    monkeypatch.setattr(ft, '_MAX_GREP_CONTENT_LENGTH', 32)
+    monkeypatch.setattr(ft._ops, '_MAX_GREP_CONTENT_LENGTH', 32)
     result = ft._grep_impl(ctx, path=p.name, pattern='1')
     assert '[ref=' not in result.content and not result.data
 

@@ -8,7 +8,7 @@
 == 修复 ==
 四个切换/建会话入口改异步（照抄 _do_post_stream_cleanup 的 flush_async 先例）：
 - _switch_to_session_by_id：flush() → flush_async()
-- _create_branched_session / _create_new_session / _load_session_from_record：
+- _create_branched_session / _create_new_session / _apply_loaded_history：
   _auto_save_current_session() → flush_mode="async"
 
 == 退出兜底（不得误改）==
@@ -22,24 +22,12 @@ AST 源码断言（同 test_session_save_team_welcome.py 风格）。
 
 import ast
 import sys
-from pathlib import Path
 
 import pytest
 
+from tests.main_window_source import method_node as _load_method
+
 pytest.importorskip("PyQt5.QtWidgets")
-
-_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
-
-
-def _load_method(name: str) -> ast.FunctionDef:
-    tree = ast.parse(_SRC_PATH.read_text(encoding="utf-8"), filename=str(_SRC_PATH))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == "OpenAIChatToolWindow":
-            for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name == name:
-                    return item
-    raise AssertionError(f"未找到方法 OpenAIChatToolWindow.{name}")
 
 
 def _source(method: ast.FunctionDef) -> str:
@@ -73,7 +61,7 @@ class TestSwitchSessionFlushAsync:
 
     @pytest.mark.parametrize(
         "method_name",
-        ["_create_branched_session", "_create_new_session", "_load_session_from_record"],
+        ["_create_branched_session", "_create_new_session", "_apply_loaded_history"],
     )
     def test_session_entries_pass_async_flush_mode(self, method_name):
         method = _load_method(method_name)

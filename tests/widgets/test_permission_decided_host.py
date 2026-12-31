@@ -137,14 +137,14 @@ def _make_host(*, delivered=True, raise_exc=False):
 
 
 def _patch_infobar(monkeypatch, host):
-    import plugins.qt_frontend.main_widget as mw
+    from tests.main_window_source import method_module
 
     class _FakeInfoBar:
         @staticmethod
         def warning(title, content, **kwargs):
             host.infobar_log.append((title, content))
 
-    monkeypatch.setattr(mw, "InfoBar", _FakeInfoBar)
+    monkeypatch.setattr(method_module("_notify_permission_decision_lost"), "InfoBar", _FakeInfoBar)
 
 
 # ── 一、决策回传（要求 1：id 自持）──
@@ -252,7 +252,7 @@ def test_cancelled_denies(monkeypatch):
 
 def test_source_classification_sandbox(monkeypatch):
     """命中沙箱 → sandbox 来源（文案含「安全中心」）"""
-    import plugins.tool_runtime.toolkit.sandbox as sandbox_mod
+    import plugins.tool_backend.toolkit.sandbox as sandbox_mod
 
     monkeypatch.setattr(sandbox_mod, "sandbox_check_tool", lambda *a, **k: "confirm")
     monkeypatch.setattr(sandbox_mod, "is_delete_command", lambda c: False)
@@ -264,7 +264,7 @@ def test_source_classification_sandbox(monkeypatch):
 
 def test_source_classification_delete(monkeypatch):
     """沙箱放行但为删除命令 → delete 来源"""
-    import plugins.tool_runtime.toolkit.sandbox as sandbox_mod
+    import plugins.tool_backend.toolkit.sandbox as sandbox_mod
 
     monkeypatch.setattr(sandbox_mod, "sandbox_check_tool", lambda *a, **k: "allow")
     monkeypatch.setattr(sandbox_mod, "is_delete_command", lambda c: c.startswith("rm"))
@@ -276,7 +276,7 @@ def test_source_classification_delete(monkeypatch):
 
 def test_source_classification_policy(monkeypatch):
     """既非沙箱也非删除 → policy 来源"""
-    import plugins.tool_runtime.toolkit.sandbox as sandbox_mod
+    import plugins.tool_backend.toolkit.sandbox as sandbox_mod
 
     monkeypatch.setattr(sandbox_mod, "sandbox_check_tool", lambda *a, **k: "allow")
     monkeypatch.setattr(sandbox_mod, "is_delete_command", lambda c: False)
@@ -288,8 +288,8 @@ def test_source_classification_policy(monkeypatch):
 
 def test_risk_grading_delete_is_danger(monkeypatch):
     """删除类 → danger（红色 + 500ms 防护）"""
-    import plugins.tool_runtime.toolkit.sandbox as sandbox_mod
-    from plugins.tool_runtime.toolkit import registry as registry_mod
+    import plugins.tool_backend.toolkit.sandbox as sandbox_mod
+    from plugins.tool_backend.toolkit import registry as registry_mod
 
     monkeypatch.setattr(sandbox_mod, "is_delete_command", lambda c: True)
     monkeypatch.setattr(registry_mod.ToolRegistry, "get_instance", staticmethod(lambda: _FakeRegistry("safe")))
@@ -306,8 +306,8 @@ def test_risk_grading_dangerous_tool_is_warn_not_danger(monkeypatch):
     「当前会话」作用域 —— 会话级豁免在这些工具上永久不可用。
     danger 档只认真正不可逆的条件（删除类命令）。
     """
-    import plugins.tool_runtime.toolkit.sandbox as sandbox_mod
-    from plugins.tool_runtime.toolkit import registry as registry_mod
+    import plugins.tool_backend.toolkit.sandbox as sandbox_mod
+    from plugins.tool_backend.toolkit import registry as registry_mod
 
     monkeypatch.setattr(sandbox_mod, "is_delete_command", lambda c: False)
     monkeypatch.setattr(registry_mod.ToolRegistry, "get_instance", staticmethod(lambda: _FakeRegistry("dangerous")))
@@ -318,8 +318,8 @@ def test_risk_grading_dangerous_tool_is_warn_not_danger(monkeypatch):
 
 def test_risk_grading_sandbox_is_warn(monkeypatch):
     """沙箱拦截（非危险工具/非删除）→ warn"""
-    import plugins.tool_runtime.toolkit.sandbox as sandbox_mod
-    from plugins.tool_runtime.toolkit import registry as registry_mod
+    import plugins.tool_backend.toolkit.sandbox as sandbox_mod
+    from plugins.tool_backend.toolkit import registry as registry_mod
 
     monkeypatch.setattr(sandbox_mod, "is_delete_command", lambda c: False)
     monkeypatch.setattr(registry_mod.ToolRegistry, "get_instance", staticmethod(lambda: _FakeRegistry("safe")))
@@ -334,8 +334,8 @@ def test_risk_grading_delete_source_is_warn(monkeypatch):
     里二者同源），故实际上会被上面的删除分支先判为 danger；本用例用桩把
     is_delete_command 关掉，单独验证 source 分支本身不遗漏 delete。
     """
-    import plugins.tool_runtime.toolkit.sandbox as sandbox_mod
-    from plugins.tool_runtime.toolkit import registry as registry_mod
+    import plugins.tool_backend.toolkit.sandbox as sandbox_mod
+    from plugins.tool_backend.toolkit import registry as registry_mod
 
     monkeypatch.setattr(sandbox_mod, "is_delete_command", lambda c: False)
     monkeypatch.setattr(registry_mod.ToolRegistry, "get_instance", staticmethod(lambda: _FakeRegistry("safe")))
@@ -344,8 +344,8 @@ def test_risk_grading_delete_source_is_warn(monkeypatch):
 
 
 def test_risk_grading_default_info(monkeypatch):
-    import plugins.tool_runtime.toolkit.sandbox as sandbox_mod
-    from plugins.tool_runtime.toolkit import registry as registry_mod
+    import plugins.tool_backend.toolkit.sandbox as sandbox_mod
+    from plugins.tool_backend.toolkit import registry as registry_mod
 
     monkeypatch.setattr(sandbox_mod, "is_delete_command", lambda c: False)
     monkeypatch.setattr(registry_mod.ToolRegistry, "get_instance", staticmethod(lambda: _FakeRegistry("safe")))
@@ -368,7 +368,7 @@ class _FakeRegistry:
 
 
 def test_impact_delete_paths(monkeypatch):
-    import plugins.tool_runtime.toolkit.sandbox as sandbox_mod
+    import plugins.tool_backend.toolkit.sandbox as sandbox_mod
 
     monkeypatch.setattr(sandbox_mod, "is_delete_command", lambda c: True)
     monkeypatch.setattr(
@@ -384,7 +384,7 @@ def test_impact_delete_paths(monkeypatch):
 
 
 def test_impact_extracts_domains(monkeypatch):
-    import plugins.tool_runtime.toolkit.sandbox as sandbox_mod
+    import plugins.tool_backend.toolkit.sandbox as sandbox_mod
 
     monkeypatch.setattr(sandbox_mod, "is_delete_command", lambda c: False)
     host = _make_host()
@@ -394,7 +394,7 @@ def test_impact_extracts_domains(monkeypatch):
 
 
 def test_impact_empty_for_plain_command(monkeypatch):
-    import plugins.tool_runtime.toolkit.sandbox as sandbox_mod
+    import plugins.tool_backend.toolkit.sandbox as sandbox_mod
 
     monkeypatch.setattr(sandbox_mod, "is_delete_command", lambda c: False)
     host = _make_host()
@@ -478,10 +478,18 @@ def test_hide_all_cards_for_question_includes_permission():
 
 def test_no_text_label_parsing_in_main_widget():
     """权限路径不再产生/消费【label】文本（静默 deny 的根因已消除）"""
-    src = (_REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
-    assert "【允许】" not in src
-    assert "【确认删除】" not in src
-    assert "【本次会话允许】" not in src
+    from tests.main_window_source import method_path
+
+    paths = {_REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"}
+    paths.update(
+        method_path(name)
+        for name in ("_on_permission_approval_requested", "_show_permission_card", "_on_permission_decided")
+    )
+    for path in paths:
+        src = path.read_text(encoding="utf-8")
+        assert "【允许】" not in src
+        assert "【确认删除】" not in src
+        assert "【本次会话允许】" not in src
 
 
 def test_ai_state_question_contract_kept():

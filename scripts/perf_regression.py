@@ -89,7 +89,7 @@ def _counting_fetch(provider_name, config, callback):
     callback(None)
 
 
-import plugins.conversation_engine.registries.coding_plan_fetcher as cpf  # noqa: E402
+import plugins.model_backend.registries.coding_plan_fetcher as cpf  # noqa: E402
 
 cpf.fetch_async = _counting_fetch  # 运行时替换
 

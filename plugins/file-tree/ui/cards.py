@@ -11,22 +11,26 @@
 - 主题色跟随主程序
 
 设计约束（闭包）：
-- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
+- 不导入 plugins.session_backend.core 或 plugins.qt_frontend.widgets 内部的任何模块
 """
 
 import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
+from collections import deque
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple
 
 from loguru import logger
 from PyQt5.QtCore import (
     QEvent,
+    QItemSelection,
     QItemSelectionModel,
     QModelIndex,
     QPoint,
@@ -48,7 +52,6 @@ from PyQt5.QtWidgets import (
     QMenu,
     QMessageBox,
     QProxyStyle,
-    QShortcut,
     QSplitter,
     QStackedWidget,
     QStyle,
@@ -58,12 +61,10 @@ from PyQt5.QtWidgets import (
 from drifox_zero.sdk import (
     Animations,
     BodyLabel,
-    ChoiceSearch,
     MaskDialogBase,
     ScrollArea,
     TransparentPushButton,
     TransparentToolButton,
-    isDarkTheme,
 )
 from drifox_zero.sdk import AppIcon, ThemeIcon
 from drifox_zero.sdk import WorkspaceSelector, caps_for, pool_for
@@ -73,18 +74,27 @@ from .openwith import (
     DEFAULT_SUFFIX,
     icon_for_exe,
     launch,
-    list_folder_openers,
-    list_openers,
+    menu_openers,
 )
 from .quote import quote_to_input
 from .preview import (
     FilePreviewPage,
     QuickPreviewPanel,
     _ElidedLabel,
+    _FindBar,
     _SplitButton,
     detect_kind,
+    request_browser,
 )
-from .scanner import _DirEntry, _TreeScanner, build_name_index, match_name_index
+from .scanner import (
+    NameQuery,
+    _DirEntry,
+    _TreeScanner,
+    _read_directory,
+    build_name_index,
+    match_name_index,
+    scan_directory,
+)
 from .sticky_scroll import StickyScrollOverlay
 from .tree_widget import (
     FileTreeFilterProxy,
@@ -102,6 +112,8 @@ icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or AppIcon
 _EXPAND_WAIT_TIMEOUT_S = 3.0
 # 文件名索引 TTL：过期后先用旧索引即时出结果，后台重建供下次使用
 _NAME_INDEX_TTL_S = 30.0
+# 小索引直接匹配，较大的索引等连续输入停顿后再检索。
+_IMMEDIATE_INDEX_LIMIT = 20000
 # 命中链自动 populate/展开的目录上限（命中过多时限制工作量，继续输入缩窄）
 _SEARCH_AUTO_DIRS = 120
 
@@ -149,6 +161,84 @@ def _path_within(path: str, root: str) -> bool:
         return False
 
 
+class _TransferChanged(OSError):
+    """覆盖确认期间文件发生变化，本批操作需要停止。"""
+
+
+def _unchanged(path: str, expected: os.stat_result, *, renamed: bool = False) -> bool:
+    try:
+        current = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        current.st_dev == expected.st_dev
+        and current.st_ino == expected.st_ino
+        and current.st_mode == expected.st_mode
+        and current.st_size == expected.st_size
+        and current.st_mtime_ns == expected.st_mtime_ns
+        and (renamed or current.st_ctime_ns == expected.st_ctime_ns)
+    )
+
+
+def _cleanup_move(*directories: str) -> None:
+    for folder in directories:
+        if folder:
+            try:
+                shutil.rmtree(folder)
+            except OSError as exc:
+                logger.warning(f"[FileTree] 未能清理备份 {folder}: {exc}")
+
+
+def _move_over_existing(src: str, dst: str, source: os.stat_result, target: os.stat_result) -> None:
+    """新内容齐备才切换目标。跨卷复制期间保留源，失败的恢复路径不能随临时目录清掉。"""
+    if not _unchanged(src, source) or not _unchanged(dst, target):
+        raise _TransferChanged("源或目标已变化，已停止粘贴。请重新核对文件。")
+    folder = tempfile.mkdtemp(prefix=".drifox-move-", dir=os.path.dirname(dst))
+    incoming = os.path.join(folder, "new")
+    backup = os.path.join(folder, "old")
+    source_folder = ""
+    original = ""
+    try:
+        if source.st_dev == os.stat(folder).st_dev:
+            original = incoming
+            shutil.move(src, incoming)
+        else:
+            if stat.S_ISDIR(source.st_mode):
+                shutil.copytree(src, incoming, symlinks=True)
+            else:
+                shutil.copy2(src, incoming, follow_symlinks=False)
+            if not _unchanged(src, source):
+                raise _TransferChanged("复制期间源文件已变化，已停止粘贴。")
+            source_folder = tempfile.mkdtemp(prefix=".drifox-move-", dir=os.path.dirname(src))
+            original = os.path.join(source_folder, "original")
+            os.rename(src, original)
+        if not _unchanged(dst, target):
+            raise _TransferChanged("目标已变化，已停止粘贴。请重新核对文件。")
+        os.rename(dst, backup)
+        if os.path.lexists(dst) or not _unchanged(backup, target, renamed=True):
+            raise _TransferChanged("目标已变化，已停止粘贴。请重新核对文件。")
+        os.replace(incoming, dst)
+    except BaseException as exc:
+        # 移动可能只写入了半成品。源仍在原位时，不得用半成品回写。
+        retained = []
+        for saved, path in ((backup, dst), (original, src)):
+            if not saved or not os.path.lexists(saved):
+                continue
+            if path == src and _unchanged(src, source):
+                continue
+            try:
+                if os.path.lexists(path):
+                    raise FileExistsError(path)
+                os.replace(saved, path)
+            except OSError:
+                retained.append(saved)
+        if retained:
+            raise _TransferChanged(f"未能自动恢复，请保留并检查 {'、'.join(retained)}") from exc
+        _cleanup_move(folder, source_folder)
+        raise
+    _cleanup_move(folder, source_folder)
+
+
 # ── 主题色辅助 ────────────────────────────────────────────
 
 
@@ -163,12 +253,6 @@ def _on_solid(bg: str) -> str:
     return readable_text_on(bg, "#ffffff")
 
 
-def _text_color(secondary: bool = False) -> str:
-    if isDarkTheme():
-        return "rgba(255,255,255,0.55)" if secondary else "rgba(255,255,255,0.9)"
-    return "rgba(0,0,0,0.45)" if secondary else "rgba(0,0,0,0.85)"
-
-
 def _file_tree_context(ctx: dict) -> dict:
     # 工作台页可能比会话窗口长寿。仅保留绘制和目录定位用到的值，
     # backend 只作 WorkbenchPanel 的就绪标志，不持有后端实例。
@@ -176,14 +260,13 @@ def _file_tree_context(ctx: dict) -> dict:
     paths = WorkspaceSelector.roots(
         ctx.get("project_name"), ctx.get("project_root"), ctx.get("backend"), ctx.get("main_widget")
     )
-    return {**{k: ctx[k] for k in fields if k in ctx}, "backend": bool(ctx.get("backend")), "workspace_paths": paths}
-
-
-def _ctx_text_color(ctx: dict, secondary: bool = False) -> str:
-    colors = ctx.get("colors", {})
-    key = "text_secondary" if secondary else "text_primary"
-    val = colors.get(key, "")
-    return val if val else _text_color(secondary)
+    return {
+        **{k: ctx[k] for k in fields if k in ctx},
+        "backend": bool(ctx.get("backend")),
+        "workspace_paths": paths,
+        "is_temp_scope": bool(ctx.get("is_temp_scope")),
+        "can_edit_workspace": "project.workspace_dialog" in (ctx.get("capabilities") or ()),
+    }
 
 
 def _parse_theme_color(color_str: str) -> QColor:
@@ -284,7 +367,7 @@ def _objc_bridge():
         _OBJC_BRIDGE = (lib, msg, msg1)
     return _OBJC_BRIDGE
 
-def _mac_clear_window_bg(widget) -> None:
+def _mac_clear_window_bg(widget: QMenu) -> None:
     """mac：把菜单窗口的 NSWindow.backgroundColor 设为 clearColor
 
     ★ WA_TranslucentBackground 只把窗口标记为非 opaque，
@@ -299,10 +382,17 @@ def _mac_clear_window_bg(widget) -> None:
     """
     if sys.platform != "darwin" or QApplication.platformName() != "cocoa":
         return
+    if not widget.isWindow() or not widget.isVisible():
+        return
+    # 只读已显示菜单的窗口。对子控件调用 QWidget.winId() 会把工作台的祖先和兄弟也变成原生视图。
+    handle = widget.windowHandle()
+    if handle is None:
+        return
     try:
         import ctypes
+
         lib, msg, msg1 = _objc_bridge()
-        view = ctypes.c_void_p(int(widget.winId()))
+        view = ctypes.c_void_p(int(handle.winId()))
         window = ctypes.c_void_p(msg(view, lib.sel_registerName(b"window")))
         nscolor = ctypes.c_void_p(lib.objc_getClass(b"NSColor"))
         clear = ctypes.c_void_p(msg(nscolor, lib.sel_registerName(b"clearColor")))
@@ -453,6 +543,7 @@ def _styled_input_dialog(
     confirm_text: str = "确定",
     cancel_text: str = "取消",
     parent_widget: Optional[QWidget] = None,
+    on_confirm: Optional[Callable[[str], str]] = None,
 ) -> Tuple[str, bool]:
     """创建适配主题色的单行输入弹框 — 统一 MaskDialogBase 风格
 
@@ -530,6 +621,17 @@ def _styled_input_dialog(
             )
             self._edit.returnPressed.connect(self._accept)
             layout.addWidget(self._edit)
+            self._error = QLabel(self.widget)
+            self._error.setWordWrap(True)
+            self._error.setTextFormat(Qt.PlainText)
+            self._error.setStyleSheet(
+                f"color: {'#ff998d' if is_dark else '#b42318'}; background: transparent; padding-top: 6px;"
+                f"font-family: '{ff}'; font-size: {font_size - 1}px;"
+            )
+            self._error.hide()
+            self._edit.textChanged.connect(self._error.hide)
+            self._edit.textChanged.connect(lambda: self._edit.setAccessibleDescription(""))
+            layout.addWidget(self._error)
             layout.addSpacing(16)
 
             btn_layout = QHBoxLayout()
@@ -538,6 +640,7 @@ def _styled_input_dialog(
             def _make_btn(label_text: str, is_primary: bool):
                 btn = TransparentPushButton(label_text, self.widget)
                 btn.setCursor(Qt.PointingHandCursor)
+                btn.setAutoDefault(False)
                 btn.setFixedHeight(36)
                 if is_primary:
                     btn.setStyleSheet(
@@ -565,7 +668,6 @@ def _styled_input_dialog(
             cancel_btn = _make_btn(cancel_text, False)
             cancel_btn.clicked.connect(self.reject)
             confirm_btn = _make_btn(confirm_text, True)
-            confirm_btn.setDefault(True)
             confirm_btn.clicked.connect(self._accept)
             btn_layout.addWidget(cancel_btn)
             btn_layout.addWidget(confirm_btn)
@@ -576,7 +678,18 @@ def _styled_input_dialog(
             self.widget.setMaximumSize(620, 720)
 
         def _accept(self):
-            self._result = self._edit.text()
+            if self._accepted:
+                return
+            text = self._edit.text()
+            if on_confirm is not None:
+                error = on_confirm(text.strip())
+                if error:
+                    self._error.setText(error)
+                    self._error.show()
+                    self._edit.setAccessibleDescription(error)
+                    self._edit.setFocus()
+                    return
+            self._result = text
             self._accepted = True
             self.accept()
 
@@ -586,26 +699,11 @@ def _styled_input_dialog(
             self._edit.selectAll()
 
     dialog = _Dialog(parent_widget)
-    dialog.exec_()
-    return dialog._result, dialog._accepted
-
-
-class _SearchEdit(ChoiceSearch):
-    """保留输入焦点，方向键只移动文件树里的匹配项。"""
-
-    escape_pressed = pyqtSignal()
-    move_requested = pyqtSignal(int)
-
-    def keyPressEvent(self, event):  # noqa: N802
-        if event.key() in (Qt.Key_Up, Qt.Key_Down) and event.modifiers() == Qt.NoModifier and self.text().strip():
-            self.move_requested.emit(1 if event.key() == Qt.Key_Down else -1)
-            event.accept()
-            return
-        if event.key() == Qt.Key_Escape:
-            self.escape_pressed.emit()
-            event.accept()
-            return
-        super().keyPressEvent(event)
+    try:
+        dialog.exec_()
+        return dialog._result, dialog._accepted
+    finally:
+        dialog.deleteLater()
 
 
 class PreviewTabPage(QWidget):
@@ -755,7 +853,7 @@ class FileTreeCard(QWidget):
         self._scanner: Optional[_TreeScanner] = None
         # 扫描串行队列：[(dir, dedup_key, on_done)]。任何时刻只一个扫描在跑，
         # 其余排队 —— 不杀线程（quit 打断不了 os.scandir，wait 会阻塞主线程）
-        self._scan_queue: List[Tuple[str, str, Callable]] = []
+        self._scan_queue: deque[Tuple[str, str, Callable]] = deque()
         self._scan_queued: set = set()  # 已排队/在途的 dedup_key（幂等去重）
         self._scan_gen: int = 0  # 树世代：换根时 +1，在途扫描的旧世代回调作废
         self._colors: dict = {}
@@ -773,9 +871,12 @@ class FileTreeCard(QWidget):
         # 当前展开目录（原路径，实时维护；换项目时并入 _view_state_cache）
         self._live_expanded: set = set()
         # 视图状态恢复队列（整树 reset 后按路径串行还原展开/选中/滚动）
-        self._pending_expand: List[str] = []
+        self._pending_expand: deque[str] = deque()
         self._pending_selected: List[str] = []
         self._pending_scroll: int = 0
+        self._restore_scroll_timer = QTimer(self)
+        self._restore_scroll_timer.setSingleShot(True)
+        self._restore_scroll_timer.timeout.connect(self._restore_scroll)
         # 队首目录扫描请求发起时刻（monotonic）：超时跳过防单层拖死整队
         self._pending_expand_since: float = 0.0
         # 外部投递预览的「待定位路径」：首次打开工作台时页刚构建、根扫描尚未
@@ -853,8 +954,13 @@ class FileTreeCard(QWidget):
         self._placeholder.setWordWrap(True)
         self._ph_page = QWidget()
         _ph_layout = QVBoxLayout(self._ph_page)
-        _ph_layout.setAlignment(Qt.AlignCenter)
+        _ph_layout.setAlignment(Qt.AlignVCenter)
         _ph_layout.addWidget(self._placeholder)
+        self._setup_workspace = TransparentPushButton(icons.FOLDER, "设置工作区", self._ph_page)
+        self._setup_workspace.setCursor(Qt.PointingHandCursor)
+        self._setup_workspace.clicked.connect(self._open_workspace_dialog)
+        self._setup_workspace.hide()
+        _ph_layout.addWidget(self._setup_workspace, 0, Qt.AlignCenter)
         self._new_file = TransparentPushButton(icons.DOCUMENT, "新建文件", self._ph_page)
         self._new_file.clicked.connect(lambda: self._create_new_file(self._project_root))
         self._new_file.hide()
@@ -892,12 +998,13 @@ class FileTreeCard(QWidget):
         self._create_btn.clicked.connect(self._show_create_menu)
         self._create_btn.setEnabled(False)
 
-        # 按文件名筛选（快捷键或点按钮展开输入行）
+        # 搜索文件或路径（快捷键或点按钮展开输入行）
         self._search_btn = TransparentToolButton(icons.SEARCH, self._tree_header)
         self._search_btn.setFixedSize(26, 26)
+        self._search_btn.setCheckable(True)
         shortcut = QKeySequence(QKeySequence.Find).toString(QKeySequence.NativeText)
-        self._search_btn.setToolTip(f"按文件名筛选（{shortcut}）")
-        self._search_btn.setAccessibleName("按文件名筛选")
+        self._search_btn.setToolTip(f"搜索文件或路径（{shortcut}）")
+        self._search_btn.setAccessibleName("搜索文件或路径")
         self._search_btn.clicked.connect(self._toggle_search)
 
         # 快捷预览开关（眼睛）：开启后树下方展开面板，随选中项实时预览
@@ -953,24 +1060,14 @@ class FileTreeCard(QWidget):
         self._split.setStretchFactor(1, 2)
         self._split.setSizes([600, 260])
 
-        self._search_bar = QFrame(self)
-        self._search_bar.setObjectName("file-tree-searchbar")
-        search_row = QVBoxLayout(self._search_bar)
-        search_row.setContentsMargins(10, 4, 10, 4)
-        search_row.setSpacing(6)
-        self._search_edit = _SearchEdit("按文件名筛选（Esc 清除）", self._search_bar)
-        self._search_edit.setObjectName("file-tree-search-input")
-        self._search_edit.set_feedback("", "", digits=7)
-        self._search_edit.textChanged.connect(self._on_search_text_changed)
-        self._search_edit.escape_pressed.connect(self._close_search)
-        self._search_edit.move_requested.connect(self._move_search_result)
+        self._search_bar = _FindBar(self, placeholder="文件名或路径", confirm=True)
+        self._search_edit = self._search_bar._edit
+        self._search_bar.query_changed.connect(self._on_search_text_changed)
+        self._search_bar.closed.connect(self._close_search)
+        self._search_bar.step_requested.connect(self._move_search_result)
         self._search_edit.returnPressed.connect(self._activate_search_result)
-        search_row.addWidget(self._search_edit)
-        self._search_hint = QLabel(self._search_bar)
-        self._search_hint.setWordWrap(True)
+        self._search_hint = _ElidedLabel(self._SEARCH_HELP, self)
         self._search_hint.hide()
-        search_row.addWidget(self._search_hint)
-        self._search_bar.hide()
 
         # 别名索引缓存：整树只扫一次（后台），之后每次输入纯内存匹配；
         # 过期/磁盘变更后重建（重建期间先用旧索引出结果）
@@ -981,21 +1078,30 @@ class FileTreeCard(QWidget):
         self._index_job = None
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
-        self._search_timer.setInterval(180)
+        self._search_timer.setInterval(120)
         self._search_timer.timeout.connect(self._run_tree_search)
         self._search_pattern = ""
-        self._loaded_match_count = 0
+        self._search_state: Optional[dict] = None
+        self._search_hits: list[str] = []
+        self._search_positions: dict[str, int] = {}
+        self._search_chosen = ""
+        self._search_wait_path = ""
+        self._search_row = -1
+        self._search_pending_open = False
+        self._search_pending_step = 0
+        self._search_loading = False
+        self._search_more = False
         self._search_dirs: list[str] = []
         self._expand_timer = QTimer(self)
         self._expand_timer.setSingleShot(True)
         self._expand_timer.timeout.connect(self._advance_search)
 
-        self._search_sc = QShortcut(QKeySequence.Find, self._tree_view)
-        self._search_sc.setContext(Qt.WidgetShortcut)
-        self._search_sc.activated.connect(self._open_search)
+        self._tree_view.installEventFilter(self)
+        self._search_edit.installEventFilter(self)
 
         self._vbox.addWidget(self._tree_header)
         self._vbox.addWidget(self._search_bar)
+        self._vbox.addWidget(self._search_hint)
         self._vbox.addWidget(self._split, 1)
 
     def _on_page_changed(self, index: int) -> None:
@@ -1007,11 +1113,12 @@ class FileTreeCard(QWidget):
         self._tree_header.setVisible(index != _PAGE_PREVIEW)
         # 筛选输入行只在树页显示：进预览时藏起，回来时若正在筛选则恢复
         if index == _PAGE_PREVIEW:
-            self._search_bar.hide()
+            self._set_search_visible(False)
         elif self._search_edit.text().strip():
-            self._search_bar.show()
+            self._set_search_visible(True)
         if index != _PAGE_PREVIEW and self._preview_page is not None:
             self._preview_page.release_image()
+            self._preview_page.release_readonly()
         panel = getattr(self, "_quick_panel", None)
         if panel is None:
             return
@@ -1034,90 +1141,206 @@ class FileTreeCard(QWidget):
         else:
             self._open_search()
 
+    def _set_search_visible(self, visible: bool) -> None:
+        self._search_btn.setChecked(visible)
+        self._search_bar.setVisible(visible)
+        self._search_hint.setVisible(visible)
+
     def _open_search(self) -> None:
-        self._search_bar.show()
-        self._search_edit.setFocus()
-        self._search_edit.selectAll()
+        self._set_search_visible(True)
+        self._search_bar.open_bar()
 
     def _close_search(self) -> None:
         if self._search_edit.text():
             self._search_edit.clear()
-        self._search_bar.hide()
+        self._set_search_visible(False)
         self._tree_view.setFocus()
 
-    _SEARCH_HELP = "↑↓ 选择 · 回车查看 · Esc 退出"
+    _SEARCH_HELP = "输入文件名或路径，回车查看"
+
+    def _set_search_hits(self, hits: list[str], *, loading=False, more=False, keep="") -> None:
+        self._search_hits = hits
+        self._search_positions = {path: i for i, path in enumerate(hits)}
+        self._search_row = self._search_positions.get(keep, 0 if hits else -1)
+        self._search_loading = loading
+        self._search_more = more
+        if hits:
+            if self._search_pending_step:
+                self._search_row = (self._search_row + self._search_pending_step) % len(hits)
+                self._search_chosen = hits[self._search_row]
+                self._search_pending_step = 0
+        elif not loading:
+            self._search_pending_open = False
+            self._search_pending_step = 0
+        self._update_search_feedback()
+
+    def _update_search_feedback(self) -> None:
+        total = len(self._search_hits)
+        if self._search_loading:
+            description = f"已加载内容匹配 {total} 项，正在检索"
+        else:
+            description = f"匹配{'至少' if self._search_more else ''} {total} 项"
+        self._search_bar.set_count(
+            self._search_row, total, self._search_more, pending=self._search_loading, description=description
+        )
+        if total:
+            path = self._search_hits[self._search_row]
+            relative = os.path.relpath(path, self._project_root) if self._project_root else path
+            self._search_hint.setText(f"回车查看 · {relative}")
+        elif self._search_loading:
+            self._search_hint.setText("正在查找文件和文件夹…")
+        else:
+            self._search_hint.setText("已扫描范围内没有匹配项" if self._search_more else "未找到匹配项")
 
     def _move_search_result(self, step: int) -> None:
-        """沿可见顺序跳过仅因子项匹配而出现的父目录。"""
-        tree = self._tree_view
-        current = tree.currentIndex()
-        move = tree.indexBelow if step > 0 else tree.indexAbove
-        # 无选择时从首项开始，不能把路径中的父目录当成文件名命中。
-        if not current.isValid():
-            move = tree.indexBelow
-        index = move(current) if current.isValid() else self._proxy_model.index(0, 0)
-        needle = self._search_pattern.lower()
-        while index.isValid():
-            if needle in (index.data() or "").lower():
-                tree.setCurrentIndex(index)
-                tree.scrollTo(index)
-                return
-            index = move(index)
+        """按树的显示顺序循环选择命中项。尚未加载的分支也能直接跳到。"""
+        self._search_pending_open = False
+        if not self._search_hits or (len(self._search_hits) == 1 and self._search_loading):
+            if self._search_loading:
+                if self._search_hits:
+                    self._search_chosen = self._search_hits[self._search_row]
+                self._search_pending_step += step
+                if self._search_timer.isActive():
+                    self._search_timer.stop()
+                    self._run_tree_search()
+            return
+        self._search_row = (self._search_row + step) % len(self._search_hits)
+        self._search_chosen = self._search_hits[self._search_row]
+        self._update_search_feedback()
+        self._focus_search_hit()
+
+    def _focus_search_hit(self) -> None:
+        if not self._search_hits:
+            return
+        path = self._search_hits[self._search_row]
+        self._search_wait_path = ""
+        if self._source_model.find_node(path) is None:
+            self._search_wait_path = path
+            # 先加载当前项的父链，避免等其他目录全部展开。连按时只追踪最后一次选择。
+            chain = []
+            parent = os.path.dirname(path)
+            while parent and not _same_path(parent, self._project_root):
+                if os.path.dirname(parent) == parent:
+                    break
+                chain.append(parent)
+                parent = os.path.dirname(parent)
+            self._search_dirs = [p for p in self._search_dirs if p not in chain] + chain
+            self._advance_search()
+            return
+        self._select_search_hit(path)
+
+    def _select_search_hit(self, path: str) -> None:
+        if not self._reveal_in_tree(path):
+            return
+        self._search_wait_path = ""
+        if self._search_pending_open:
+            self._search_pending_open = False
+            self._activate_search_result()
 
     def _activate_search_result(self) -> None:
         if not self._search_pattern:
             return
-        tree = self._tree_view
-        if self._search_pattern.lower() not in (tree.currentIndex().data() or "").lower():
-            self._move_search_result(1)
-        path, is_dir = self._selected_tree_path()
-        if not path or self._search_pattern.lower() not in os.path.basename(path).lower():
+        if not self._search_hits or (self._search_loading and self._search_pending_step):
+            if self._search_loading:
+                self._search_pending_open = True
+                if self._search_timer.isActive():
+                    self._search_timer.stop()
+                    self._run_tree_search()
             return
+        target = self._search_hits[self._search_row]
+        self._search_chosen = target
+        path, is_dir = self._selected_tree_path()
+        if path != target:
+            self._search_pending_open = True
+            self._focus_search_hit()
+            return
+        self._search_pending_open = False
         if is_dir:
-            self._close_search()
-            tree.expand(tree.currentIndex())
-            tree.scrollTo(tree.currentIndex())
+            self._locate_search_result(path, expand=True)
         elif detect_kind(path):
             # 筛选框回车只在应用内预览，不意外启动系统程序。
             if not self._open_preview_tab(path) and not self._render_preview(path):
                 self._search_hint.setText("无法预览此文件，可右键选择打开方式")
         else:
-            tree.setFocus()
+            self._tree_view.setFocus()
             self._search_hint.setText("已定位文件，可右键选择打开方式")
+
+    def _locate_search_result(self, path: str, *, expand=False) -> None:
+        self._close_search()
+        self._restore_scroll_timer.stop()
+        self._pending_scroll = 0
+        if self._reveal_in_tree(path) and expand:
+            self._expand_immediately(self._tree_view.currentIndex())
 
     def _cancel_search_expansion(self):
         self._expand_timer.stop()
         self._search_dirs.clear()
+        self._search_wait_path = ""
+
+    def _clear_search_results(self):
+        self._search_hits = []
+        self._search_positions.clear()
+        self._search_row = -1
+        self._search_loading = False
+        self._search_pending_step = 0
+        self._search_pending_open = False
+        self._search_hint.setText(self._SEARCH_HELP)
+        self._search_bar.set_count(0, 0)
+        self._proxy_model.set_search_text("")
+        state, self._search_state = self._search_state, None
+        if state is not None:
+            # 只收起搜索期间增加的目录，原有展开项、选区和滚动位置按快照恢复。
+            original = set(state["expanded"])
+            for path in sorted(self._live_expanded - original, key=len, reverse=True):
+                node = self._source_model.find_node(path)
+                if node is not None:
+                    idx = self._proxy_model.mapFromSource(self._source_model._index_for_node(node))
+                    self._tree_view.collapse(idx)
+                self._live_expanded.discard(path)
+                self._watcher.remove_path(path)
+            self._tree_view.setCurrentIndex(QModelIndex())
+            self._restore_view_state(state)
+            for path in original:
+                self._watcher.schedule_path(path)
 
     def _on_search_text_changed(self, text: str) -> None:
         pattern = text.strip()
         self._search_timer.stop()
         self._cancel_search_expansion()
+        changed = pattern != self._search_pattern
+        if changed:
+            self._search_chosen = ""
+            self._search_pending_step = 0
+            self._search_pending_open = False
         self._search_pattern = pattern
-        self._search_hint.setVisible(bool(pattern))
         if not pattern:
-            self._proxy_model.set_search_text("")
-            self._search_edit.set_feedback("", "", digits=7)
+            self._clear_search_results()
             return
+        if self._search_state is None:
+            self._search_state = self._snapshot_view_state()
         matches, dirs = self._quick_loaded_matches(pattern)
-        self._search_hint.setText(self._SEARCH_HELP if matches else "正在查找文件和文件夹…")
-        self._proxy_model.set_loaded_matches(pattern, matches, dirs)
-        self._loaded_match_count = len(matches)
-        self._search_edit.set_feedback(f"{len(matches)}…", f"已加载内容匹配 {len(matches)} 项，正在检索", digits=7)
-        self._queue_search_dirs(dirs)
-        self._search_timer.start()
+        self._search_positions.clear()
+        self._proxy_model.set_loaded_matches(pattern, set(matches), dirs)
+        self._set_search_hits(matches, loading=True, keep=self._search_chosen)
+        self._queue_search_dirs(dirs, limit=_SEARCH_AUTO_DIRS)
+        if self._name_index is not None and len(self._name_index.get("items", ())) < _IMMEDIATE_INDEX_LIMIT:
+            self._run_tree_search()
+        else:
+            self._search_timer.start()
 
     def _quick_loaded_matches(self, pattern: str):
-        """回溯时每个目录只加入一次，避免为每个文件重复拆分路径。"""
-        needle = pattern.lower()
-        matches: set = set()
+        """按树的实际顺序收集命中项，回溯时每个目录只加入一次。"""
+        query = NameQuery(self._project_root, pattern)
+        matches: list[str] = []
         dirs: set = set()
 
         def walk(nodes):
             found = False
             for node in nodes or ():
-                if needle in node.name.lower():
-                    matches.add(node.path)
+                name = node.name.lower()
+                matched = query.leaf in name if query.simple else query.matches(name, node.path)
+                if matched:
+                    matches.append(node.path)
                     found = True
                 if node.is_dir and node.loaded and walk(node.children):
                     dirs.add(node.path)
@@ -1177,8 +1400,11 @@ class FileTreeCard(QWidget):
 
     def _show_loaded_count(self):
         if self._search_pattern and not self._name_index:
-            count = self._loaded_match_count
-            self._search_edit.set_feedback(str(count), f"已加载内容匹配 {count} 项", digits=7)
+            self._set_search_hits(self._search_hits, keep=self._selected_tree_path()[0])
+            count = len(self._search_hits)
+            self._search_edit.setAccessibleDescription(f"已加载内容匹配 {count} 项")
+            if self._search_pending_open and count:
+                self._activate_search_result()
             if not count:
                 self._search_hint.setText("已加载的文件中没有匹配项")
 
@@ -1199,33 +1425,59 @@ class FileTreeCard(QWidget):
         self._name_index_at = time.monotonic()
         pattern = self._search_edit.text().strip()
         if pattern and pattern == self._search_pattern:
+            self._search_timer.stop()
             self._apply_tree_search(match_name_index(index, pattern))
 
     def _apply_tree_search(self, result: dict) -> None:
         """应用匹配结果：过滤集合 + 限量加载并展开命中目录链"""
         matches = result.get("matches") or []
         dirs = result.get("dirs") or []
-        self._proxy_model.set_match_results(matches, dirs)
-        count = len(matches)
         more = bool(result.get("truncated"))
-        self._search_edit.set_feedback(
-            f"{count}+" if more else str(count), f"匹配{'至少' if more else ''} {count} 项", digits=7
-        )
-        if count:
-            self._search_hint.setText(self._SEARCH_HELP)
-        else:
-            self._search_hint.setText("未找到匹配项，试试更短的文件名" if not more else "已扫描范围内没有匹配项")
+        unchanged = self._proxy_model.can_keep_loaded_matches(matches, dirs, truncated=more)
+        if unchanged:
+            # 相同结果不重筛、不展开用户刚收起的目录，也不移动选中行。
+            self._search_loading = False
+            self._search_more = more
+            self._search_pending_step = 0
+            self._update_search_feedback()
+            if self._search_pending_open and self._search_hits:
+                self._activate_search_result()
+            else:
+                self._search_pending_open = False
+            return
+        if more:
+            # 索引被截断时保留已加载命中与其祖先链。
+            loaded, parents = self._quick_loaded_matches(self._search_pattern)
+            matches = set(loaded).union(matches)
+            dirs = parents.union(dirs)
+        self._search_positions.clear()
+        self._proxy_model.set_match_results(matches, dirs)
+        folders = (self._name_index or {}).get("folders", set())
+
+        def tree_order(path):
+            # 与目录扫描一致：同层目录在前，同组按名称排序，子项紧跟父目录。
+            parent, name = os.path.split(path)
+            node = self._source_model.find_node(path)
+            folder = node.is_dir if node else path in folders
+            parts = parent[len(self._project_root) :].lower().split(os.sep)
+            return (*((0, part) for part in parts), (0 if folder else 1, name.lower()))
+
+        self._set_search_hits(sorted(matches, key=tree_order), more=more, keep=self._search_chosen)
         self._queue_search_dirs(dirs, limit=_SEARCH_AUTO_DIRS)
 
     def _queue_search_dirs(self, dirs, *, limit=None):
         self._cancel_search_expansion()
-        ordered = sorted(dirs, key=lambda p: os.path.normpath(p).count(os.sep))
+        ordered = sorted(dirs, key=lambda p: (p.count(os.sep), p.lower()))
         self._search_dirs = ordered[:limit]
         self._search_dirs.reverse()
-        self._advance_search()
+        self._focus_search_hit()
+        if self._search_dirs and not self._search_wait_path:
+            self._advance_search()
 
     def _advance_search(self):
         """浅层先落地，每次只派一个缺失目录。换词直接替换余下队列。"""
+        if self._search_wait_path and self._source_model.find_node(self._search_wait_path):
+            self._select_search_hit(self._search_wait_path)
         deadline = time.perf_counter() + 0.004
         while self._search_dirs:
             path = self._search_dirs[-1]
@@ -1239,17 +1491,34 @@ class FileTreeCard(QWidget):
             if node and node.is_dir and node.loaded:
                 src = self._source_model._index_for_node(node)
                 idx = self._proxy_model.mapFromSource(src)
-                if idx.isValid() and not self._tree_view.isExpanded(idx):
-                    # 批量展开不叠加 Qt 的整树截图动画；手动开合仍按系统偏好播放。
-                    animated = self._tree_view.isAnimated()
-                    self._tree_view.setAnimated(False)
-                    try:
-                        self._tree_view.expand(idx)
-                    finally:
-                        self._tree_view.setAnimated(animated)
+                tree = self._tree_view
+                if idx.isValid() and not tree.isExpanded(idx):
+                    # 后到的上游目录可能把已定位结果挤出视口。只跟随仍可见的选中行，
+                    # 用户手动滚开或折叠后不抢回位置。
+                    current = tree.currentIndex()
+                    viewport = tree.viewport()
+                    visible = viewport and current.isValid() and viewport.rect().intersects(tree.visualRect(current))
+                    self._expand_immediately(idx)
+                    if visible and viewport and not viewport.rect().contains(tree.visualRect(current)):
+                        tree.scrollTo(current, QAbstractItemView.EnsureVisible)
             if self._search_dirs and time.perf_counter() >= deadline:
                 self._expand_timer.start(0)
                 return
+        if self._search_wait_path:
+            # 目录扫描失败或文件在索引完成后已移动，不能将回车留给下一次刷新。
+            self._search_pending_open = False
+            self._search_wait_path = ""
+            self._search_hint.setText("无法定位此项，请刷新文件树")
+
+    def _expand_immediately(self, index: QModelIndex) -> None:
+        """搜索与项目恢复避免叠加整树截图动画，手动开合仍按系统偏好播放。"""
+        tree = self._tree_view
+        animated = tree.isAnimated()
+        tree.setAnimated(False)
+        try:
+            tree.expand(index)
+        finally:
+            tree.setAnimated(animated)
 
     def _setup_model(self):
         """创建 Model → Proxy → View 链路"""
@@ -1283,6 +1552,7 @@ class FileTreeCard(QWidget):
         self._tree_view.clipboard_paste.connect(self.paste_from_clipboard)
 
         # 目录展开/折叠 — 通过 expanded/collapsed 信号代理
+        self._tree_view.pressed.connect(self._remember_search_choice)
         self._tree_view.expanded.connect(self._on_proxy_expanded)
         self._tree_view.collapsed.connect(self._on_proxy_collapsed)
 
@@ -1331,20 +1601,31 @@ class FileTreeCard(QWidget):
     def _expanded_source_paths(self) -> List[str]:
         """当前展开中的目录 source 路径（BFS，父在子前 —— 恢复时须按此序串行展开）"""
         paths: List[str] = []
-        stack = [QModelIndex()]
-        while stack:
-            parent = stack.pop(0)
-            for row in range(self._source_model.rowCount(parent)):
-                src_idx = self._source_model.index(row, 0, parent)
-                if not src_idx.isValid() or not src_idx.data(FileTreeModel.COL_IS_DIR):
+        queue = deque([self._source_model._root_entries])
+        while queue:
+            for node in queue.popleft():
+                # 未展开的文件和目录不必逐行跨 Qt 查询。保留正在扫描的目录，
+                # 已加载的目录可能已改名或被筛选，最终以视图中的展开态为准。
+                if not node.is_dir or not (node.loaded or node.path in self._live_expanded):
                     continue
-                proxy_idx = self._proxy_model.mapFromSource(src_idx)
+                proxy_idx = self._proxy_model.mapFromSource(self._source_model._index_for_node(node))
                 if not proxy_idx.isValid() or not self._tree_view.isExpanded(proxy_idx):
                     continue
-                path = src_idx.data(FileTreeModel.COL_PATH)
-                if path:
-                    paths.append(path)
-                stack.append(src_idx)
+                paths.append(node.path)
+                if node.children:
+                    queue.append(node.children)
+        return paths
+
+    def _snapshot_selected_paths(self) -> List[str]:
+        """无筛选时按连续选区取路径，全选大目录不必逐行构建 Qt 索引。"""
+        proxy = self._proxy_model
+        if proxy._search_text or proxy.sortColumn() >= 0:
+            return self._tree_view.selected_source_paths()
+        paths = []
+        for span in self._tree_view.selectionModel().selection():
+            parent = proxy.mapToSource(span.parent())
+            rows = parent.internalPointer().children if parent.isValid() else self._source_model._root_entries
+            paths.extend(node.path for node in rows[span.top() : span.bottom() + 1])
         return paths
 
     def _snapshot_view_state(self) -> dict:
@@ -1354,7 +1635,7 @@ class FileTreeCard(QWidget):
         """
         return {
             "expanded": self._expanded_source_paths(),
-            "selected": self._tree_view.selected_source_paths(),
+            "selected": self._snapshot_selected_paths(),
             "scroll": self._tree_view.verticalScrollBar().value(),
         }
 
@@ -1371,9 +1652,13 @@ class FileTreeCard(QWidget):
 
     def _restore_view_state(self, state: dict) -> None:
         """按快照还原视图状态：串行展开 → 选中 → 滚动"""
-        self._pending_expand: List[str] = list(state.get("expanded") or [])
+        self._restore_scroll_timer.stop()
+        self._pending_expand = deque(state.get("expanded") or ())
         self._pending_selected: List[str] = list(state.get("selected") or [])
-        self._pending_scroll: int = int(state.get("scroll") or 0)
+        self._pending_scroll = int(state.get("scroll") or 0)
+        if not self._pending_scroll:
+            # 相同行数的模型 reset 后 Qt 可能沿用上一项目的滚动值。
+            self._tree_view.verticalScrollBar().setValue(0)
         self._pending_expand_since = 0.0
         self._process_expand_queue()
 
@@ -1390,19 +1675,19 @@ class FileTreeCard(QWidget):
             node = self._source_model.find_node(path)
             if node is None or not node.is_dir:
                 logger.debug(f"[FileTree] 恢复队列跳过(节点不存在): {path}")
-                self._pending_expand.pop(0)
+                self._pending_expand.popleft()
                 self._pending_expand_since = 0.0
                 continue  # 路径已不在（换了项目 / 已被删除）
             if self._source_model.node_is_failed(path):
                 logger.debug(f"[FileTree] 恢复队列跳过(已熔断): {path}")
-                self._pending_expand.pop(0)
+                self._pending_expand.popleft()
                 self._pending_expand_since = 0.0
                 continue  # 熔断：不反复重试（用户点刷新可恢复）
             src_idx = self._source_model._index_for_node(node)
             proxy_idx = self._proxy_model.mapFromSource(src_idx)
             if not proxy_idx.isValid():
                 logger.debug(f"[FileTree] 恢复队列跳过(proxy 无效): {path}")
-                self._pending_expand.pop(0)
+                self._pending_expand.popleft()
                 self._pending_expand_since = 0.0
                 continue  # 父级尚未加载，当前不可达
             if not node.loaded:
@@ -1413,7 +1698,7 @@ class FileTreeCard(QWidget):
                 now = time.monotonic()
                 if self._pending_expand_since and now - self._pending_expand_since > _EXPAND_WAIT_TIMEOUT_S:
                     logger.warning(f"[FileTree] 恢复队列等待扫描超时，跳过: {path}")
-                    self._pending_expand.pop(0)
+                    self._pending_expand.popleft()
                     self._pending_expand_since = 0.0
                     self._source_model.clear_loading(path)
                     continue
@@ -1421,15 +1706,48 @@ class FileTreeCard(QWidget):
                     self._pending_expand_since = now
                 self._on_lazy_scan(path)
                 return
-            self._pending_expand.pop(0)
+            self._pending_expand.popleft()
             self._pending_expand_since = 0.0
             if not self._tree_view.isExpanded(proxy_idx):
                 t0 = time.perf_counter()
-                self._tree_view.expand(proxy_idx)
+                self._expand_immediately(proxy_idx)
                 dt = (time.perf_counter() - t0) * 1000
                 if dt > 50:
                     logger.warning(f"[FileTree] 恢复展开慢: {path} expand {dt:.0f}ms")
         self._finish_state_restore()
+
+    def _selection_for_paths(self, paths: List[str]) -> QItemSelection:
+        """只为连续选区的端点构建索引。文件增删后逐一核对路径，不选入中间新增的文件。"""
+        model = self._source_model
+        proxy = self._proxy_model
+        direct = not proxy._search_text and proxy.sortColumn() < 0
+        selection = QItemSelection()
+        start = QModelIndex()
+        siblings = ()
+        next_row = 0
+
+        def finish_range():
+            if start.isValid():
+                end = proxy.index(next_row - 1, 0, start.parent())
+                selection.select(start, end)
+
+        for path in paths:
+            if next_row < len(siblings) and siblings[next_row].path == path:
+                next_row += 1
+                continue
+            node = model.find_node(path)
+            if node is None:
+                continue
+            index = proxy.mapFromSource(model._index_for_node(node))
+            if not index.isValid():
+                continue
+            finish_range()
+            start = index
+            next_row = start.row() + 1
+            if direct:
+                siblings = node.parent_node.children if node.parent_node else model._root_entries
+        finish_range()
+        return selection
 
     def _finish_state_restore(self) -> None:
         """还原选中项与滚动位置（展开队列排空后调用；无恢复任务时为零操作）"""
@@ -1437,31 +1755,19 @@ class FileTreeCard(QWidget):
         self._pending_selected = []
         sm = self._tree_view.selectionModel()
         if selected and sm is not None:
-            sm.clearSelection()
-            first = QModelIndex()
-            for path in selected:
-                node = self._source_model.find_node(path)
-                if node is None:
-                    continue
-                proxy_idx = self._proxy_model.mapFromSource(self._source_model._index_for_node(node))
-                if not proxy_idx.isValid():
-                    continue
-                sm.select(proxy_idx, QItemSelectionModel.Select | QItemSelectionModel.Rows)
-                if not first.isValid():
-                    first = proxy_idx
-            if first.isValid():
-                self._tree_view.setCurrentIndex(first)
+            selection = self._selection_for_paths(selected)
+            sm.select(selection, QItemSelectionModel.ClearAndSelect)
+            if selection:
+                # 只移动键盘焦点，QTreeView.setCurrentIndex 会清空多选。
+                sm.setCurrentIndex(QModelIndex(selection[0].topLeft()), QItemSelectionModel.NoUpdate)
+        if self._pending_scroll > 0:
+            # 等布局重算滚动上限。下一次切换项目时撤销尚未落地的旧位置。
+            self._restore_scroll_timer.start(0)
+
+    def _restore_scroll(self) -> None:
+        """还原滚动位置（钳到当前上限，避免越界跳顶）"""
         scroll = self._pending_scroll
         self._pending_scroll = 0
-        if scroll > 0:
-            # 延后一帧：展开后 scrollBar.maximum 需等布局重算，立即 setValue 会被旧上限截断
-            timer = QTimer(self)
-            timer.setSingleShot(True)
-            timer.timeout.connect(lambda: self._restore_scroll(scroll))
-            timer.start(0)
-
-    def _restore_scroll(self, scroll: int) -> None:
-        """还原滚动位置（钳到当前上限，避免越界跳顶）"""
         if not self._tree_view.isVisible():
             return
         bar = self._tree_view.verticalScrollBar()
@@ -1502,17 +1808,19 @@ class FileTreeCard(QWidget):
 
     def _set_tree_root(self, root: str):
         if self._project_root and not _same_path(root, self._project_root):
-            self._watcher.clear()
             self._invalidate_name_index()
             self._search_edit.clear()
-            self._search_bar.hide()
+            # 清空筛选会恢复原先展开的目录，换根时最后再移除旧项目监听。
+            self._watcher.clear()
+            self._set_search_visible(False)
             self._pending_reveal_path = ""
             self._pending_reveal_scanned.clear()
             if self._stack.currentIndex() != _PAGE_PREVIEW:
                 self._show_placeholder("正在加载文件树...")
                 self._stack.setCurrentIndex(1)
         self._project_root = root
-        self._create_btn.setEnabled(bool(root))
+        if not root:
+            self._set_root_actions(False)
         self._root_label.setText(root)
         self._tree_view.project_root = root
         self._watcher.set_root(root)
@@ -1535,7 +1843,6 @@ class FileTreeCard(QWidget):
         self._root_label.setVisible(len(paths) <= 1)
         self._set_tree_root(self._workspace.set_paths(ctx.get("project_name", ""), paths))
 
-        tc = _ctx_text_color(ctx)
         font_family = self._colors["font_family"]
         font_size = ctx.get("font_size", 14)
 
@@ -1585,13 +1892,6 @@ class FileTreeCard(QWidget):
             f"color: {tc_hex}; background: transparent;"
             f"  font-family: '{font_family}'; font-size: {font_size}px;"
         )
-        search_style = (
-            f"#file-tree-searchbar {{ background: transparent;"
-            f"  border-bottom: 1px solid rgba({border.red()},{border.green()},{border.blue()},90); }}"
-            f"#file-tree-search-input {{ background: transparent;"
-            f"  color: {tc_hex}; border: none; padding: 4px;"
-            f"  font-family: '{font_family}'; font-size: {font_size}px; }}"
-        )
         # 快捷预览分隔条：2px 冷线，悬停延迟点亮为强调色（属性 splitterHot
         # 由主程序全局角点控制器维护；插件侧只写样式，不重复实现延迟逻辑）
         accent = self._colors["accent"]
@@ -1613,9 +1913,16 @@ class FileTreeCard(QWidget):
         # （树 2000+ 行时单次 40-130ms，实测），而主题 / 字体 / 颜色未变时
         # 产出必然不变 —— 跳过后切页路径零成本。
         signature = (
-            tree_style, placeholder_style, header_style, root_style, search_style,
-            split_style, quick_handle_qss,
-            font_family, font_size, self._colors["text_secondary"].rgba(), self._colors["card_bg"].rgba(),
+            tree_style,
+            placeholder_style,
+            header_style,
+            root_style,
+            split_style,
+            quick_handle_qss,
+            font_family,
+            font_size,
+            self._colors["text_secondary"].rgba(),
+            self._colors["card_bg"].rgba(),
         )
         if signature == self._theme_signature:
             return
@@ -1624,11 +1931,10 @@ class FileTreeCard(QWidget):
         self._tree_view.setStyleSheet(tree_style)
         self._tree_header.setStyleSheet(header_style)
         self._root_label.setStyleSheet(root_style)
-        self._search_bar.setStyleSheet(search_style)
-        self._search_edit.setFixedHeight(max(32, font_size + 18))
         secondary = self._colors.get("text_secondary", QColor(150, 150, 150))
+        self._search_bar.apply_theme(self._colors["text"], secondary, border, font_family, font_size)
         self._search_hint.setStyleSheet(
-            f"color: {secondary.name()}; font-size: {max(12, font_size - 2)}px; padding: 0 4px 3px;"
+            f"color: {secondary.name()}; font-size: {max(12, font_size - 2)}px; padding: 3px 8px;"
         )
         self._create_btn.setIcon(icons.ADD.icon(color=secondary))
         self._search_btn.setIcon(icons.SEARCH.icon(color=secondary))
@@ -1662,6 +1968,11 @@ class FileTreeCard(QWidget):
             f"QAbstractButton:pressed {{ background: {accent_tint}; }}"
             f"QAbstractButton:focus {{ border-color: {accent.name()}; }}"
         )
+        self._setup_workspace.setStyleSheet(
+            create_style + f"QAbstractButton {{ color: {tc_hex}; background: {accent_tint}; padding: 7px 15px; }}"
+            f"QAbstractButton:hover {{ border-color: {accent.name()}; }}"
+        )
+        self._setup_workspace.setIcon(icons.FOLDER.icon(color=self._colors["text"]))
         for button, icon in ((self._new_file, icons.DOCUMENT), (self._new_folder, icons.FOLDER_ADD)):
             button.setStyleSheet(create_style)
             button.setIcon(icon.icon(color=self._colors["text"]))
@@ -1700,18 +2011,18 @@ class FileTreeCard(QWidget):
     def _async_load_tree(self, target_dir: Optional[str] = None):
         scan_dir = target_dir or self._project_root
         if not scan_dir or not os.path.isdir(scan_dir):
-            if not target_dir:
-                self._reset_scan_queue()
-            self._show_error("项目目录不存在，请先设置工作目录")
+            if not target_dir or _same_path(scan_dir, self._project_root):
+                self._show_missing_workspace()
             return
 
         if _same_path(scan_dir, self._project_root):
+            self._set_root_actions(True)
             self._request_scan(scan_dir, self._on_root_scan_done, urgent=True)
         else:
             self._request_scan(scan_dir, lambda entries, _d=scan_dir: self._on_child_scan_done(entries, _d))
 
     def _reset_scan_queue(self):
-        self._scan_queue = []
+        self._scan_queue.clear()
         self._scan_queued.clear()
         self._source_model.clear_all_loading()
         self._source_model.clear_failed()  # 重扫重置熔断（点刷新可恢复失败目录）
@@ -1742,7 +2053,7 @@ class FileTreeCard(QWidget):
         self._source_model.mark_loading(scan_dir)  # 入队即占位，覆盖整个生命周期
         item = (scan_dir, key, on_done)
         if urgent:
-            self._scan_queue.insert(0, item)
+            self._scan_queue.appendleft(item)
         else:
             self._scan_queue.append(item)
         self._pump_scan_queue()
@@ -1764,7 +2075,7 @@ class FileTreeCard(QWidget):
         """
         if self._worker_thread is not None or not self._scan_queue:
             return
-        scan_dir, key, on_done = self._scan_queue.pop(0)
+        scan_dir, key, on_done = self._scan_queue.popleft()
         gen = self._scan_gen
         self._current_scan_target = scan_dir
         self._current_dispatch = (gen, key, scan_dir, on_done)
@@ -1815,7 +2126,10 @@ class FileTreeCard(QWidget):
             self._source_model.mark_failed(scan_dir)  # 熔断：不再自动重试
             logger.error(f"[FileTree] 扫描失败: {error_msg}")
             if _same_path(scan_dir, self._project_root):
-                self._show_error("扫描目录时出错")  # 仅根目录失败才报错（子目录失败不空整树）
+                if os.path.isdir(scan_dir):
+                    self._show_error("无法读取工作区，请检查文件夹访问权限后刷新")
+                else:
+                    self._show_missing_workspace()
         if self._worker_thread is not None:
             self._worker_thread.quit()
 
@@ -1875,6 +2189,7 @@ class FileTreeCard(QWidget):
         ★ 初装（model_root 为空）没有旧根，天然落入「不属于旧根」分支，不必再
         单独判 ``is_initial_load``。
         """
+        self._set_root_actions(True)
         model_root = self._source_model.project_root()
         if _same_path(scan_dir, model_root):
             self._source_model.refresh_root(entries)
@@ -1882,15 +2197,14 @@ class FileTreeCard(QWidget):
                 self._flush_pending_reveal()
                 return  # 同根刷新不抢页面（预览中保留当前阅读内容）
         else:
-            self._live_expanded.clear()  # 旧根的实时展开路径不写进新根条目
             self._stash_view_state(model_root)  # 必须先存：reset 后旧状态已不可取
+            self._live_expanded.clear()
             self._source_model.set_project(scan_dir, entries)
             # 换根：旧根的快捷预览内容不再属于当前上下文（同根刷新保留）
             self._quick_timer.stop()
             self._quick_panel.clear()
             cached = self._view_state_cache.get(os.path.normcase(os.path.normpath(scan_dir)))
-            if cached:
-                self._restore_view_state(cached)
+            self._restore_view_state(cached or {})  # 无缓存也要取消旧项目待恢复的目录与滚动
             # 仅当正在预览的文件属于旧根时才退出预览（真串台）；外部投递的内容保留。
             # 旧根为空（初装）→ 无「旧预览」可言，同样保留。
             keep_preview = False
@@ -1905,8 +2219,51 @@ class FileTreeCard(QWidget):
             self._show_placeholder("项目目录为空", allow_create=True)
         self._flush_pending_reveal()
 
-    def _show_placeholder(self, message: str, *, allow_create: bool = False) -> None:
+    def _set_root_actions(self, enabled: bool) -> None:
+        for button in (self._create_btn, self._search_btn, self._quick_btn, self._folder_btn):
+            button.setEnabled(enabled)
+
+    def _show_missing_workspace(self) -> None:
+        self._reset_scan_queue()
+        self._set_root_actions(False)
+        self._search_edit.clear()
+        self._set_search_visible(False)
+        self._quick_btn.setChecked(False)
+        self._watcher.clear()
+        if self._source_model.project_root():
+            self._source_model.set_project("", [])
+        message = "工作区文件夹不可用" if self._project_root else "还没有为项目选择文件夹"
+        self._show_placeholder(message, setup=True)
+        if self._stack.currentIndex() != _PAGE_PREVIEW:
+            self._stack.setCurrentIndex(_PAGE_PLACEHOLDER)
+
+    def _open_workspace_dialog(self) -> None:
+        # 工作台跨会话复用。点击时重新获取当前窗口能力，不能缓存旧窗口的闭包。
+        try:
+            ctx = self._host_context_provider() if self._host_context_provider else {}
+            pool = ctx.get("capabilities") if isinstance(ctx, dict) else None
+            if pool is not None and "project.workspace_dialog" in pool:
+                if pool["project.workspace_dialog"](self._workspace.project):
+                    self.refresh_data()
+                    return
+        except (KeyError, PermissionError, RuntimeError) as exc:
+            logger.warning(f"[FileTree] 打开工作区设置失败: {exc}")
+        self._notify("请切回项目对话，再设置工作区。", title="工作区设置不可用")
+
+    def _show_placeholder(self, message: str, *, allow_create: bool = False, setup: bool = False) -> None:
+        editable = bool(
+            self._workspace.project
+            and self._host_context_provider
+            and self._context.get("can_edit_workspace")
+            and not self._context.get("is_temp_scope")
+        )
+        if setup and not editable:
+            if self._context.get("is_temp_scope") or not self._workspace.project:
+                message = "请先切换到项目对话，再设置工作区"
+            else:
+                message += "\n请在项目菜单中选择「编辑项目」"
         self._placeholder.setText(message)
+        self._setup_workspace.setVisible(editable and (setup or allow_create))
         self._new_file.setVisible(allow_create and bool(self._project_root))
         self._new_folder.setVisible(allow_create and bool(self._project_root))
 
@@ -2020,7 +2377,7 @@ class FileTreeCard(QWidget):
 
     def copy_to_clipboard(self):
         """Ctrl+C — 复制到内部剪贴板"""
-        paths = self._tree_view.selected_source_paths()
+        paths = self._snapshot_selected_paths()
         if not paths:
             return
         self._clipboard = [(p, False) for p in paths]
@@ -2028,11 +2385,12 @@ class FileTreeCard(QWidget):
 
     def cut_to_clipboard(self):
         """Ctrl+X — 剪切到内部剪贴板"""
-        paths = self._tree_view.selected_source_paths()
+        paths = self._snapshot_selected_paths()
         if not paths:
             return
         # 排除项目根目录
-        valid = [p for p in paths if os.path.normpath(p) != os.path.normpath(self._project_root)]
+        root = os.path.normpath(self._project_root)
+        valid = [p for p in paths if os.path.normpath(p) != root]
         if not valid:
             return
         self._clipboard = [(p, True) for p in valid]
@@ -2040,37 +2398,48 @@ class FileTreeCard(QWidget):
 
     def paste_from_clipboard(self):
         """Ctrl+V — 粘贴剪贴板内容"""
-        if not self._clipboard:
+        selection_model = self._tree_view.selectionModel()
+        if not self._clipboard or selection_model is None:
             return
 
-        # 找到目标目录
-        idxs = self._tree_view.selectionModel().selectedRows()
-        if idxs:
-            src_idx = self._proxy_model.mapToSource(idxs[0])
-            target_path = src_idx.data(FileTreeModel.COL_PATH)
-            target_is_dir = src_idx.data(FileTreeModel.COL_IS_DIR)
-            if target_is_dir:
-                dest = target_path
-            else:
-                dest = os.path.dirname(target_path)
-        else:
-            dest = self._project_root
+        # 只取第一个选区的首行，避免全选大目录时构造所有行的索引。
+        selection = selection_model.selection()
+        dest = self._project_root
+        if selection:
+            first = selection[0].topLeft()
+            path = first.data(FileTreeModel.COL_PATH)
+            dest = path if first.data(FileTreeModel.COL_IS_DIR) else os.path.dirname(path)
+        if dest and os.path.isdir(dest):
+            clipboard = self._clipboard
+            moved = self._transfer_entries(clipboard, dest, drop=False)
+            if moved and self._clipboard is clipboard:
+                self._clipboard = [(p, cut) for p, cut in clipboard if not cut or p not in moved]
 
-        if not dest or not os.path.isdir(dest):
-            return
-
-        # 执行操作
-        for src_path, is_cut in self._clipboard:
-            if not os.path.exists(src_path):
-                logger.warning(f"[FileTree] 剪贴板项不存在: {src_path}")
+    def _transfer_entries(self, entries: Iterable[tuple[str, bool]], dest: str, *, drop: bool) -> set[str]:
+        """粘贴与拖放共用磁盘操作。整批完成后只刷新一次，剪切失败的项可重试。"""
+        moved: set[str] = set()
+        replaced: set[str] = set()
+        changed = False
+        for src, move in entries:
+            if not os.path.exists(src):
+                logger.warning(f"[FileTree] 源文件不存在: {src}")
                 continue
-            name = os.path.basename(src_path)
+            name = os.path.basename(os.path.normpath(src))
             dst = os.path.join(dest, name)
-            if os.path.normpath(src_path) == os.path.normpath(dst):
+            if move and _same_path(src, dst):
                 continue
             try:
-                if is_cut:
-                    if os.path.exists(dst):
+                directory = os.path.isdir(src)
+                if directory and _path_within(os.path.realpath(dest), os.path.realpath(src)):
+                    raise ValueError("不能将文件夹复制或移动到自身或子文件夹。")
+                if move:
+                    if os.path.lexists(dst):
+                        if drop:
+                            logger.warning(f"[FileTree] 目标已存在，跳过: {dst}")
+                            continue
+                        if _path_within(os.path.realpath(src), os.path.realpath(dst)):
+                            raise ValueError("目标已包含源文件，无法覆盖。")
+                        source, target = os.lstat(src), os.lstat(dst)
                         reply = _styled_message_box(
                             self._colors,
                             QMessageBox.Warning,
@@ -2080,43 +2449,66 @@ class FileTreeCard(QWidget):
                         )
                         if reply != QMessageBox.Yes:
                             continue
-                        if os.path.isdir(dst):
-                            shutil.rmtree(dst)
-                        else:
-                            os.remove(dst)
-                    shutil.move(src_path, dst)
-                    self._source_model.remove_node(src_path)
-                    logger.info(f"[FileTree] 移动: {src_path} → {dst}")
+                        _move_over_existing(src, dst, source, target)
+                        replaced.add(dst)
+                    else:
+                        shutil.move(src, dst)
+                    moved.add(src)
                 else:
-                    if os.path.exists(dst):
+                    if os.path.lexists(dst):
                         base, ext = os.path.splitext(name)
                         counter = 1
-                        while os.path.exists(dst):
+                        while os.path.lexists(dst):
                             dst = os.path.join(dest, f"{base} ({counter}){ext}")
                             counter += 1
-                    if os.path.isdir(src_path):
-                        shutil.copytree(src_path, dst)
-                    else:
-                        shutil.copy2(src_path, dst)
-                    logger.info(f"[FileTree] 复制: {src_path} → {dst}")
-
-                # 更新目标目录
-                self._refresh_dir_in_model(dest)
+                    (shutil.copytree if directory else shutil.copy2)(src, dst)
+                changed = True
+                logger.info(f"[FileTree] {'移动' if move else '复制'}: {src} → {dst}")
+            except _TransferChanged as exc:
+                self._notify(str(exc), title="已停止粘贴")
+                replaced.add(dst)
+                break
             except Exception as e:
-                logger.error(f"[FileTree] 粘贴失败 {src_path}: {e}")
-                _styled_message_box(
-                    self._colors,
-                    QMessageBox.Critical,
-                    "操作失败",
-                    f"无法粘贴「{name}」:\n{e}",
-                    QMessageBox.Ok,
-                    QMessageBox.Ok,
-                    parent_widget=self.window(),
-                )
+                logger.error(f"[FileTree] 操作失败 {src}: {e}")
+                if not drop:
+                    _styled_message_box(
+                        self._colors,
+                        QMessageBox.Critical,
+                        "操作失败",
+                        f"无法粘贴「{name}」:\n{e}",
+                        QMessageBox.Ok,
+                        QMessageBox.Ok,
+                        parent_widget=self.window(),
+                    )
+        if moved:
+            self._source_model.remove_nodes(moved)
+        for path in replaced:
+            self._reload_replaced_directory(path)
+        if changed or replaced:
+            self._refresh_dir_in_model(dest)
+        return moved
 
-        # 剪切后清空
-        if self._clipboard and self._clipboard[0][1]:
-            self._clipboard.clear()
+    def _reload_replaced_directory(self, path: str) -> None:
+        """父目录增量同步会复用同名目录。旧子树和进行中的旧扫描都不能沿用。"""
+        node = self._source_model.find_node(path)
+        if not node or not node.is_dir:
+            return
+        if self._worker_thread is not None and self._current_dispatch:
+            generation, key, current, _ = self._current_dispatch
+            if generation == self._scan_gen and _path_within(current, path):
+                self._scan_gen += 1
+                self._scan_queued.discard(key)
+                self._source_model.clear_loading(current)
+        directory = os.path.isdir(path)
+        for watched in tuple(self._live_expanded):
+            if _path_within(watched, path):
+                self._watcher.remove_path(watched)
+                if directory and _same_path(watched, path):
+                    self._watcher.schedule_path(watched)
+                else:
+                    self._live_expanded.discard(watched)
+        if directory and (node.loaded or path in self._live_expanded):
+            self._source_model.populate_children(path, scan_directory(path))
 
     # ── 删除 ──
 
@@ -2150,15 +2542,14 @@ class FileTreeCard(QWidget):
         if reply != QMessageBox.Yes:
             return
 
-        deleted = 0
+        deleted = []
         for path in deletable:
             try:
                 if os.path.isdir(path):
                     shutil.rmtree(path)
                 else:
                     os.remove(path)
-                self._source_model.remove_node(path)
-                deleted += 1
+                deleted.append(path)
                 logger.info(f"[FileTree] 已删除: {path}")
             except Exception as e:
                 logger.error(f"[FileTree] 删除失败: {path}: {e}")
@@ -2172,60 +2563,33 @@ class FileTreeCard(QWidget):
                     parent_widget=self.window(),
                 )
 
+        if deleted:
+            self._source_model.remove_nodes(deleted)
+            self._invalidate_name_index()
+            if self._search_pattern:
+                self._on_search_text_changed(self._search_pattern)
+
     # ── 拖拽移动/复制 ──
 
     def _on_move_requested(self, source_paths: List[str], dest_dir: str):
-        names = "\n".join(os.path.basename(p) for p in source_paths)
-        target_name = os.path.basename(dest_dir) or dest_dir
-        reply = _styled_message_box(
-            self._colors,
-            QMessageBox.Question,
-            "确认移动",
-            f"确定要将以下项目移动到「{target_name}」？\n\n{names}",
-            parent_widget=self.window(),
-        )
-        if reply != QMessageBox.Yes:
-            return
-
-        for src in source_paths:
-            dst = os.path.join(dest_dir, os.path.basename(src))
-            if os.path.exists(dst):
-                logger.warning(f"[FileTree] 目标已存在，跳过: {dst}")
-                continue
-            try:
-                shutil.move(src, dst)
-                self._source_model.remove_node(src)
-                logger.info(f"[FileTree] 移动: {src} → {dst}")
-            except Exception as e:
-                logger.error(f"[FileTree] 移动失败 {src}: {e}")
-        self._refresh_dir_in_model(dest_dir)
+        self._confirm_drop(source_paths, dest_dir, move=True)
 
     def _on_copy_drop_requested(self, source_paths: List[str], dest_dir: str):
-        """拖拽复制 — 外部/内部统一确认"""
+        self._confirm_drop(source_paths, dest_dir, move=False)
+
+    def _confirm_drop(self, source_paths: List[str], dest_dir: str, *, move: bool):
+        action = "移动" if move else "复制"
         names = "\n".join(os.path.basename(p) for p in source_paths)
         target_name = os.path.basename(dest_dir) or dest_dir
         reply = _styled_message_box(
             self._colors,
             QMessageBox.Question,
-            "确认复制",
-            f"确定要将以下项目复制到「{target_name}」？\n\n{names}",
+            f"确认{action}",
+            f"确定要将以下项目{action}到「{target_name}」？\n\n{names}",
             parent_widget=self.window(),
         )
-        if reply != QMessageBox.Yes:
-            return
-
-        for src in source_paths:
-            name = os.path.basename(src)
-            dst = os.path.join(dest_dir, name)
-            try:
-                if os.path.isdir(src):
-                    shutil.copytree(src, dst)
-                else:
-                    shutil.copy2(src, dst)
-                logger.info(f"[FileTree] 拖拽复制: {src} → {dst}")
-            except Exception as e:
-                logger.error(f"[FileTree] 拖拽复制失败 {src}: {e}")
-        self._refresh_dir_in_model(dest_dir)
+        if reply == QMessageBox.Yes:
+            self._transfer_entries(((p, move) for p in source_paths), dest_dir, drop=True)
 
     # ── 重命名 ──
 
@@ -2294,6 +2658,27 @@ class FileTreeCard(QWidget):
         from .scanner import _should_show
 
         kind = "文件夹" if directory else "文件"
+
+        def create(name: str) -> str:
+            # 直接尝试独占创建，避免预检与实际写入之间的重名竞争。
+            if not name:
+                return f"请输入{kind}名。"
+            if name in {".", ".."} or "/" in name or "\\" in name or Path(name).drive:
+                return f"请输入单个{kind}名，不要包含路径。"
+            path = Path(parent_path) / name
+            try:
+                if directory:
+                    path.mkdir()
+                else:
+                    path.touch(exist_ok=False)
+            except FileExistsError:
+                return f"「{name}」已存在，请换个名字。"
+            except PermissionError:
+                return "没有权限写入这个文件夹，请选择其他位置。"
+            except (OSError, ValueError) as exc:
+                return f"创建「{name}」失败。{exc}"
+            return ""
+
         name, ok = _styled_input_dialog(
             self._colors,
             f"新建{kind}",
@@ -2301,46 +2686,18 @@ class FileTreeCard(QWidget):
             placeholder=f"请输入{kind}名",
             confirm_text="新建",
             parent_widget=self.window(),
+            on_confirm=create,
         )
+        if not ok:
+            return
         name = name.strip()
-        if not ok or not name:
-            return
-
-        def warn(reason: str):
-            _styled_message_box(
-                self._colors,
-                QMessageBox.Warning,
-                f"无法新建{kind}",
-                reason,
-                QMessageBox.Ok,
-                QMessageBox.Ok,
-                parent_widget=self.window(),
-            )
-
-        if name in {".", ".."} or "/" in name or "\\" in name or Path(name).drive:
-            warn(f"请输入单个{kind}名，不要包含路径。")
-            return
-
         path = Path(parent_path) / name
-        try:
-            if directory:
-                path.mkdir()
-            else:
-                path.touch(exist_ok=False)
-        except FileExistsError:
-            warn(f"「{name}」已存在，请换个名字。")
-            return
-        except PermissionError:
-            warn("没有权限写入这个文件夹，请选择其他位置。")
-            return
-        except (OSError, ValueError) as exc:
-            warn(f"创建「{name}」失败。{exc}")
-            return
-
         self._refresh_dir_in_model(parent_path)
         if not _should_show(name, directory):
             self._notify(f"已创建「{name}」。文件树默认隐藏此项。", kind="info", title="文件树")
-        elif self._search_pattern and self._search_pattern.lower() not in name.lower():
+        elif self._search_pattern and not NameQuery(self._project_root, self._search_pattern).matches(
+            name.lower(), str(path)
+        ):
             self._notify(f"已创建「{name}」。按 Esc 退出筛选后查看。", kind="info", title="文件树")
         else:
             # 右键在尚未展开的目录中新建时，沿用预览定位的逐层加载逻辑。
@@ -2350,20 +2707,10 @@ class FileTreeCard(QWidget):
 
     def _refresh_dir_in_model(self, dir_path: str):
         """刷新模型中的单个目录（同步重扫）"""
-        if not os.path.isdir(dir_path):
-            return
         try:
-            entries: List[_DirEntry] = []
-            with os.scandir(dir_path) as it:
-                from .scanner import _should_show
-
-                for entry in sorted(it, key=lambda e: (not e.is_dir(), e.name.lower())):
-                    try:
-                        if not _should_show(entry.name, entry.is_dir()):
-                            continue
-                        entries.append(_DirEntry(name=entry.name, path=entry.path, is_dir=entry.is_dir()))
-                    except OSError:
-                        continue
+            entries = _read_directory(dir_path)
+            if not entries and not os.path.isdir(dir_path):
+                return
             self._invalidate_name_index()
             self._on_watcher_reload(entries, dir_path)
         except Exception as e:
@@ -2468,9 +2815,18 @@ class FileTreeCard(QWidget):
             action = menu.addAction(_menu_icon(icon, icon_color), text)
             return action
 
+        if self._search_pattern and item_name:
+            locate = _act(icons.SEARCH, "在文件树中定位")
+            if locate:
+                locate.triggered.connect(lambda: self._locate_search_result(item_path))
+
         # 系统操作置顶：打开类动作是右键最高频入口，不再埋到菜单底部
         if item_path:
             if not is_dir:
+                if item_path.lower().endswith((".htm", ".html", ".xhtml")):
+                    _act(icons.VIEW, "在浏览器中打开").triggered.connect(
+                        lambda: self._open_web_page(item_path)
+                    )
                 _act(icons.APPLICATION, "用默认程序打开").triggered.connect(
                     lambda: self._open_file(item_path)
                 )
@@ -2504,7 +2860,7 @@ class FileTreeCard(QWidget):
             menu.addSeparator()
 
         # 剪贴板操作
-        has_selection = bool(self._tree_view.selected_source_paths())
+        has_selection = self._tree_view.selectionModel().hasSelection()
         action_cut = _act(icons.CUT, "剪切")
         action_cut.setEnabled(has_selection)
         action_cut.triggered.connect(self.cut_to_clipboard)
@@ -2631,11 +2987,7 @@ class FileTreeCard(QWidget):
     # ── 打开方式 ──
 
     def _show_open_with_menu(self, path: str, anchor: Optional[QPoint] = None) -> None:
-        """「打开方式」菜单：系统注册的程序 + 系统默认 + 显示位置
-
-        候选来自注册表（与资源管理器右键菜单同源）；非 Windows 或无关联时
-        只剩后两项，不会出现空菜单。
-        """
+        """立即提供系统操作，其他候选及图标由菜单的后台任务补齐。"""
         if not path:
             return
         if not os.path.exists(path):
@@ -2651,28 +3003,43 @@ class FileTreeCard(QWidget):
             return menu.addAction(_menu_icon(icon, icon_color), text)
 
         is_dir = os.path.isdir(path)
-        openers = list_folder_openers(path) if is_dir else list_openers(path)
-        for opener in openers:
-            label = opener.label + (DEFAULT_SUFFIX if opener.is_default else "")
-            action = menu.addAction(icon_for_exe(opener.exe), label)
-            action.triggered.connect(lambda _checked=False, o=opener: self._launch_with(o, path))
-        if is_dir:
-            # 目录候选首项就是文件管理器（默认），再列通用项会重复
-            if not openers:
-                _act(icons.FOLDER, f"在{_FILE_MANAGER}中显示").triggered.connect(
-                    lambda: self._open_in_explorer(path)
-                )
-            menu.exec_(self._menu_position(menu, anchor))
-            return
-        if openers:
-            menu.addSeparator()
+        if not is_dir:
+            _act(icons.APPLICATION, "用系统默认程序打开").triggered.connect(lambda: self._open_file(path))
+        _act(icons.FOLDER, f"在{_FILE_MANAGER}中显示").triggered.connect(lambda: self._open_in_explorer(path))
+        separator = menu.addSeparator()
+        pending = menu.addAction("正在查找其他应用…")
+        pending.setEnabled(False)
+        anchor = anchor or QCursor.pos()
 
-        _act(icons.APPLICATION, "用系统默认程序打开").triggered.connect(
-            lambda: self._open_file(path)
-        )
-        _act(icons.FOLDER, f"在{_FILE_MANAGER}中显示").triggered.connect(
-            lambda: self._open_in_explorer(path)
-        )
+        def apply_choices(choices):
+            menu.removeAction(pending)
+            if not choices:
+                menu.removeAction(separator)
+            for opener, image in choices:
+                label = opener.label + (DEFAULT_SUFFIX if opener.is_default else "")
+                action = menu.addAction(icon_for_exe(opener.exe, image=image), label)
+                action.triggered.connect(lambda _checked=False, o=opener: self._launch_with(o, path))
+            # 菜单展开后同步调整圆角裁剪和屏幕边界，避免新增行被遮住。
+            if menu.isVisible():
+                menu.move(self._menu_position(menu, anchor))
+
+        try:
+            pool = pool_for("file-tree", surface="ui", host=self.window())
+            if pool is None or "task.background" not in pool:
+                apply_choices(menu_openers(path, is_dir, lambda: False))
+            else:
+                tasks = pool.branch("task.background", owner=menu)
+                job = tasks["task.background"](
+                    lambda handle: menu_openers(path, is_dir, handle.cancelled),
+                    name="file-tree-open-with-menu",
+                    on_done=apply_choices,
+                    on_error=lambda _: apply_choices([]),
+                )
+                menu.aboutToHide.connect(job.cancel)
+        except (KeyError, PermissionError, RuntimeError) as exc:
+            logger.debug(f"[FileTree] 未取得打开方式候选: {exc}")
+            apply_choices([])
+        menu.aboutToHide.connect(menu.deleteLater)
         menu.exec_(self._menu_position(menu, anchor))
 
     # ── 树顶栏：根目录打开方式 ──
@@ -2686,12 +3053,14 @@ class FileTreeCard(QWidget):
         """左半：用系统默认程序（资源管理器）打开项目根目录"""
         if self._project_root and os.path.isdir(self._project_root):
             self._open_in_explorer(self._project_root)
+        else:
+            self._show_missing_workspace()
 
     def _show_root_open_with_menu(self):
         """右半：根目录的候选程序列表"""
         root = self._project_root
         if not root or not os.path.isdir(root):
-            self._show_error("项目目录不存在，请先设置工作目录")
+            self._show_missing_workspace()
             return
         self._show_open_with_menu(root, self._root_open_anchor())
 
@@ -2863,7 +3232,7 @@ class FileTreeCard(QWidget):
         """推进「待定位路径」：逐层展开未加载的祖先目录，就绪后定位选中
 
         首次打开工作台时页面刚构建、根扫描尚未落地，树里连目标节点都还没有；
-        深层文件（``plugins/session_storage/store/x.py``）更要逐层扫描才能建出节点。所以定位
+        深层文件（``plugins/storage_backend/store/x.py``）更要逐层扫描才能建出节点。所以定位
         是异步的：这里只推进一层（请求扫描最深未加载的祖先目录），由扫描回调
         ``_on_lazy_scan_done`` 再次推进，直到 ``_reveal_in_tree`` 命中。
 
@@ -2943,7 +3312,10 @@ class FileTreeCard(QWidget):
                     continue
                 proxy_idx = self._proxy_model.mapFromSource(src_idx)
                 if proxy_idx.isValid() and not self._tree_view.isExpanded(proxy_idx):
-                    self._tree_view.expand(proxy_idx)
+                    if self._search_pattern:
+                        self._expand_immediately(proxy_idx)
+                    else:
+                        self._tree_view.expand(proxy_idx)
             src_idx = self._source_model._index_for_node(node)
             if not src_idx.isValid():
                 return False
@@ -2951,7 +3323,8 @@ class FileTreeCard(QWidget):
             if not proxy_idx.isValid():
                 return False
             self._tree_view.setCurrentIndex(proxy_idx)
-            self._tree_view.scrollTo(proxy_idx, QAbstractItemView.PositionAtCenter)
+            position = QAbstractItemView.EnsureVisible if self._search_pattern else QAbstractItemView.PositionAtCenter
+            self._tree_view.scrollTo(proxy_idx, position)
             return True
         except Exception as e:  # 定位失败不影响预览本身
             logger.debug(f"[FileTree] 树内定位失败（忽略）: {path} -> {e}")
@@ -2970,10 +3343,10 @@ class FileTreeCard(QWidget):
             self._close_preview()
             self._open_file(path)
 
-    def _render_preview(self, path: str) -> bool:
-        """把文件渲染进预览页并切到预览态；返回是否成功（不含任何降级动作）"""
+    def _prepare_preview(self) -> Optional[FilePreviewPage]:
+        """文件与只读文档共用同一页；未保存确认取消时不替换内容。"""
         if self._preview_page is not None and not self._preview_page.confirm_switch():
-            return True  # 未保存确认里取消：保持当前内容，不算失败
+            return None
         if self._preview_page is None:
             self._preview_page = FilePreviewPage(self)
             self._preview_page.back_requested.connect(self._close_preview)
@@ -2992,11 +3365,31 @@ class FileTreeCard(QWidget):
                 font_size=self._colors.get("font_size", 0),
                 scrollbar_qss=self._scrollbar_qss,
             )
-        if not self._preview_page.load(path):
+        return self._preview_page
+
+    def _render_preview(self, path: str) -> bool:
+        """把文件渲染进预览页并切到预览态；返回是否成功（不含任何降级动作）"""
+        page = self._prepare_preview()
+        if page is None:
+            return True  # 用户取消，不降级到系统打开
+        if not page.load(path):
             return False
         self._stack.setCurrentIndex(_PAGE_PREVIEW)
-        self._preview_page.focus_content()
+        page.focus_content()
         return True
+
+    def preview_readonly(self, request: dict) -> bool:
+        page = self._prepare_preview()
+        if page is None:
+            return False
+        page.load_readonly(request)
+        self._stack.setCurrentIndex(_PAGE_PREVIEW)
+        page.focus_content()
+        return True
+
+    def update_readonly(self, preview_id: str, content: str) -> bool:
+        page = self._preview_page
+        return bool(page and self._stack.currentWidget() is page and page.update_readonly(preview_id, content))
 
     def _close_preview(self) -> None:
         """返回文件树（树页未销毁，展开 / 选中 / 滚动原样保留）"""
@@ -3169,8 +3562,28 @@ class FileTreeCard(QWidget):
         self._split.setSizes(self._quick_sizes or [600, 260])
         self._load_quick_preview()
 
+    def _remember_search_choice(self, index: QModelIndex) -> None:
+        # 点击已高亮的首项不会触发 currentChanged，索引补齐后也应保留这次选择。
+        if self._search_pattern:
+            path = index.data(FileTreeModel.COL_PATH)
+            if path in self._search_positions:
+                self._search_chosen = path
+                self._search_row = self._search_positions[path]
+                self._search_wait_path = ""
+                self._update_search_feedback()
+            self._search_pending_open = False
+            self._search_pending_step = 0
+
     def _on_tree_current_changed(self, current: QModelIndex, previous: QModelIndex) -> None:
         """树选中项变化 → 防抖刷新快捷预览（连按方向键只加载最后一屏）"""
+        if self._search_positions and current.isValid():
+            row = self._search_positions.get(current.data(FileTreeModel.COL_PATH))
+            if row is not None and row != self._search_row:
+                self._search_row = row
+                self._search_chosen = self._search_hits[row]
+                self._search_wait_path = ""
+                self._search_pending_open = False
+                self._update_search_feedback()
         if not self._quick_preview_on or not self._quick_panel.isVisible():
             return
         if not current.isValid():
@@ -3242,8 +3655,18 @@ class FileTreeCard(QWidget):
                 pass
         return ok
 
+    def _open_web_page(self, path):
+        from PyQt5.QtCore import QUrl
+
+        if not request_browser(QUrl.fromLocalFile(path)):
+            self._open_file(path)
+
     def _on_file_activated(self, path: str) -> None:
         """双击分流：可预览类型 → 独立工作台页签（能力不可用回退卡片内预览），其余仍交系统默认程序"""
+        from PyQt5.QtCore import QUrl
+
+        if request_browser(QUrl.fromLocalFile(path)):
+            return
         if detect_kind(path):
             if not self._open_preview_tab(path):
                 self._open_preview(path)
@@ -3292,9 +3715,37 @@ class FileTreeCard(QWidget):
             self.updateGeometry()
 
     def eventFilter(self, obj, event):
+        if obj in (self._tree_view, self._search_edit) and event.type() in (
+            QEvent.Type.ShortcutOverride,
+            QEvent.Type.KeyPress,
+        ):
+            if event.matches(QKeySequence.Find):
+                # 与主窗口的消息搜索同键。仅在树和搜索框有焦点时优先响应。
+                event.accept()
+                if event.type() == QEvent.Type.KeyPress:
+                    self._toggle_search()
+                return True
+        if obj is self._tree_view and event.type() == QEvent.Type.KeyPress and self._search_bar.isVisible():
+            if event.key() == Qt.Key.Key_Escape:
+                self._close_search()
+                return True
+            if self._search_pattern and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                    self._move_search_result(-1)
+                    return True
+                if self._search_wait_path or self._selected_tree_path()[0] in self._search_positions:
+                    self._activate_search_result()
+                    return True
+            if (
+                self._search_pattern
+                and event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down)
+                and event.modifiers() in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier)
+            ):
+                self._move_search_result(1 if event.key() == Qt.Key.Key_Down else -1)
+                return True
         if obj is self.window() and event.type() == QEvent.Resize:
             self.updateGeometry()
-        elif event.type() == QEvent.Show:
-            # 菜单原生窗口此刻已由 Qt 按 popup 路径正常创建，设底色不干扰其生命周期
+        elif event.type() == QEvent.Show and isinstance(obj, QMenu):
+            # 树、搜索框和宿主窗口也共用这个过滤器，只有菜单需要调整原生窗口底色。
             _mac_clear_window_bg(obj)
         return super().eventFilter(obj, event)

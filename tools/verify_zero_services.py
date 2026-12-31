@@ -99,19 +99,19 @@ def drive_services(root, chat, registry, report):
         results[key] = value
         return value
 
-    from plugins.tool_runtime.execution.workspace import executor_for
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    # 桌面和工具执行器分属不同进程。使用当前桌面的诊断能力查询本进程的热重载状态。
+    from plugins.tool_backend.loaders.plugin_tool_loader import _load_module, _PluginRegistryProxy
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
-    executor = executor_for(chat.backend.tool_executor.scope_id)
-    assert executor is not None
-    entry = ToolRegistry.get_instance().get("plugin_inspect")
-    assert entry is not None and entry.source == "plugin:system-diagnostics"
+    tools = ToolRegistry()
+    module = _load_module("system-diagnostics", root / "plugins/system-diagnostics/tools/plugin_inspect.py", "system")
+    assert module is not None
+    module.register(_PluginRegistryProxy(tools, "system-diagnostics", root / "plugins"))
+    entry = tools.get("plugin_inspect")
+    assert entry is not None and entry.source == "plugin:system-diagnostics" and entry.danger == "safe"
 
     def inspect_consumer(plugin="zero-consumer"):
-        run = executor._execute_registered_tool(
-            entry, {"action": "detail", "plugin": plugin}, chat.backend.selected_session_id
-        )
-        result = run()
+        result = entry.impl({"capabilities": probe}, action="detail", plugin=plugin)
         assert result.success, result.error
         return result.data
 
@@ -146,7 +146,7 @@ def drive_services(root, chat, registry, report):
     write(target, version(1))
     yield from wait(lambda: _DOWNSTREAM in viewer)
     first = viewer[_DOWNSTREAM]
-    assert snapshot("published") == (1, 44, 1, 0)
+    assert snapshot("published") == (1, chat.input_area.height(), 1, 0)
     bound = inspect_consumer()
     assert bound["waiting"] == 0
     # 入口试载失败不会撤销已绑定服务。
@@ -157,12 +157,12 @@ def drive_services(root, chat, registry, report):
         ),
     )
     yield from wait(lambda: directory in _retry)
-    assert first() == snapshot("rejected") == (1, 44, 1, 0)
+    assert first() == snapshot("rejected") == (1, chat.input_area.height(), 1, 0)
     rejected = inspect_consumer("qt_frontend")["reload"]
     assert rejected["state"] == "retained" and rejected["stage"] == "services"
     write(target, version(2))
     yield from wait(lambda: directory not in _retry)
-    assert snapshot("updated") == (2, 44, 2, 1)
+    assert snapshot("updated") == (2, chat.input_area.height(), 2, 1)
     recovered = inspect_consumer("qt_frontend")["reload"]
     assert recovered["state"] == "committed" and recovered["services"]
     assert recovered["generation"] > rejected["generation"]
@@ -175,7 +175,7 @@ def drive_services(root, chat, registry, report):
     # 再次提供后应唤醒同一个等待中的消费者，不能遗留旧的执行分支。
     write(target, version(3))
     yield from wait(lambda: _DOWNSTREAM in viewer)
-    assert snapshot("rebound") == (3, 44, 3, 2)
+    assert snapshot("rebound") == (3, chat.input_area.height(), 3, 2)
     write(target, original)
     yield from wait(lambda: _DOWNSTREAM not in viewer)
     assert directory not in _retry

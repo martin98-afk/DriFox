@@ -1,11 +1,11 @@
 """工具事件批内复用，批间重新查询。"""
 
-from plugins.conversation_engine.contracts.stream_sink import StreamEvent
-from plugins.conversation_engine.core.hooks.hook_manager import Hook, HookManager, HookMatchRule, HookType
-from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
-from plugins.tool_runtime import toolkit
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
-from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
+from plugins.model_backend.contracts.stream_sink import StreamEvent
+from plugins.hook_dispatch.core.hooks.hook_manager import Hook, HookManager, HookMatchRule, HookType
+from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
+from plugins.tool_backend import toolkit
+from plugins.tool_backend.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.tool_name_mapper import ToolNameMapper
 
 
 def test_tool_hooks_share_only_one_event_snapshot(monkeypatch):

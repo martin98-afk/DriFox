@@ -1,9 +1,10 @@
 """在当前 Git 工作树查看回合差异和恢复所选文件。"""
 
+from concurrent.futures import Future
 from datetime import datetime, timezone
 from pathlib import Path
 
-from PyQt5.QtCore import QObject, QSize, Qt, QThreadPool, pyqtSignal
+from PyQt5.QtCore import QSize, Qt, QThreadPool, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFontDatabase, QSyntaxHighlighter, QTextCharFormat
 from PyQt5.QtWidgets import (
     QAbstractItemView, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
@@ -12,10 +13,6 @@ from PyQt5.QtWidgets import (
 from drifox_zero.sdk import CheckBox, ComboBox, AppIcon, PushButton
 
 from drifox_zero.sdk import Colors, TurnSnapshots, get_font_family_css
-
-
-class _Result(QObject):
-    ready = pyqtSignal(object, object)
 
 
 class _PatchColors(QSyntaxHighlighter):
@@ -154,6 +151,9 @@ class TurnChangesPage(QWidget):
         self.restore.clicked.connect(self._ask_restore)
         self.cancel_restore.clicked.connect(self._cancel_restore)
         self.confirm_restore.clicked.connect(self._restore)
+        self._pending_job = None
+        self._job_timer = QTimer(self)
+        self._job_timer.timeout.connect(self._take_result)
         self._job(lambda: TurnSnapshots(workdir), self._opened)
 
     def resizeEvent(self, event):
@@ -170,21 +170,38 @@ class TurnChangesPage(QWidget):
         self.restore.setEnabled(False)
         self.review.setEnabled(False)
         self.status.setText("正在读取工作树…")
-        signal = _Result()
-        signal.ready.connect(self._finished)
-        self._receive = receive
+        self.cancel_pending()
+        # 线程只持有 Python 结果对象。页面销毁时 Qt 自动停止子计时器，
+        # 即使 Git 调用仍在执行，线程也无需触碰窗口或已销毁的信号对象。
+        result = Future()
+        self._pending_job = (result, receive)
 
         def run():
+            if not result.set_running_or_notify_cancel():
+                return
             try:
                 value = fn()
             except Exception as exc:
-                signal.ready.emit(None, str(exc))
+                result.set_result((None, str(exc)))
             else:
-                signal.ready.emit(value, None)
+                result.set_result((value, None))
 
         QThreadPool.globalInstance().start(run)
+        self._job_timer.start(16)
 
-    def _finished(self, value, error):
+    def cancel_pending(self):
+        self._job_timer.stop()
+        if self._pending_job is not None:
+            self._pending_job[0].cancel()
+            self._pending_job = None
+
+    def _take_result(self):
+        if self._pending_job is None or not self._pending_job[0].done():
+            return
+        result, receive = self._pending_job
+        self._job_timer.stop()
+        self._pending_job = None
+        value, error = result.result()
         self.record.setEnabled(hasattr(self, "store"))
         self.turns.setEnabled(True)
         self.files.setEnabled(True)
@@ -192,7 +209,7 @@ class TurnChangesPage(QWidget):
         self.review.setEnabled(bool(self._patch))
         self.status.setText(error or "")
         if error is None:
-            self._receive(value)
+            receive(value)
         elif hasattr(self, "store"):
             self.record.setChecked(self.store.marker.exists())
 
@@ -226,7 +243,8 @@ class TurnChangesPage(QWidget):
     def _select_turn(self, *_):
         self._patch = b""
         turn = self.turns.currentData()
-        self._job(lambda: self.store.files(turn), self._show_files)
+        store = self.store
+        self._job(lambda: store.files(turn), self._show_files)
 
     def _show_files(self, paths):
         self.files.blockSignals(True)
@@ -256,7 +274,8 @@ class TurnChangesPage(QWidget):
         self.preview_title.setText(Path(paths[0]).name if len(paths) == 1 else f"差异预览 · {len(paths)} 个文件")
         self.preview_title.setToolTip("\n".join(paths))
         if paths:
-            self._job(lambda: self.store.changes(turn, paths), self._show_patch)
+            store = self.store
+            self._job(lambda: store.changes(turn, paths), self._show_patch)
         else:
             self.diff.clear()
 

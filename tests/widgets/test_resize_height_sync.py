@@ -18,6 +18,7 @@
 
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -46,6 +47,7 @@ class _FakeViewer:
 
     def __init__(self):
         self._resize_locked = False
+        self._is_js_ready = True
         self._height_report_pending = False
         self.calls = []
 
@@ -214,6 +216,34 @@ class TestL1HeightCommitBatch:
         assert card.viewer.height() == 140
         assert card._last_applied_viewer_height == 140
 
+    def test_unchanged_offscreen_height_does_not_repaint_visible_cards(self, harness, qapp, qtbot):
+        from PyQt5.QtCore import QEvent, QObject
+
+        h = harness([200] * 8, viewport_height=340)
+        qtbot.addWidget(h.scroll_area)
+        h.flush(qapp)
+        paints = []
+
+        class Counter(QObject):
+            def eventFilter(self, a0, a1):
+                if a1 is not None and a1.type() == QEvent.Type.Paint:
+                    paints.append(a0)
+                return False
+
+        counter = Counter()
+        top = h.cards[0]
+        top.installEventFilter(counter)
+        batch = h.batch()
+        batch.begin()
+        batch.submit(h.cards[-1], 200)
+        batch.flush()
+        h.flush(qapp)
+        assert not paints
+        assert h.cards[-1].emitted == [200]
+        top.update()
+        h.flush(qapp)
+        assert paints
+
     def test_batch_applies_all_cards(self, harness, qapp):
         """N 张卡一次 flush 全部生效，且 per-card delta 被清零"""
         h = harness([100, 100, 100, 100])
@@ -262,6 +292,25 @@ class TestL1HeightCommitBatch:
         offset_after = anchor.mapTo(h.container, QPoint(0, 0)).y() - sb.value()
         assert abs(offset_after - offset_before) <= 2
 
+    def test_height_change_behind_header_keeps_first_readable_card_in_place(self, harness):
+        """拖动落在标题下沿时，上一张卡变高不能再把落点向下推。"""
+        h = harness([200, 84, 400], viewport_height=300, scroll_to=166)
+        previous, reading = h.cards[:2]
+        previous.heightChanged.connect(previous.setFixedHeight)
+        batch = HeightCommitBatch(
+            h.scroll_area,
+            h.container,
+            lambda: False,
+            reading_bounds_fn=lambda origin: (origin + 34, origin + 210),
+        )
+        bar = h.scroll_area.verticalScrollBar()
+        assert reading.y() - bar.value() == 34
+        batch.begin()
+        batch.submit(previous, 254)
+        batch.flush()
+        assert previous.height() == 254
+        assert reading.y() - bar.value() == 34
+
     def test_mixed_anchor_survives_estimate_expansion(self, harness):
         """上沿回复从估高落到正文真实高度，已经显示的下一条回复应留在原位。"""
         h = harness([295, 238, 400], viewport_height=300, scroll_to=210)
@@ -274,6 +323,34 @@ class TestL1HeightCommitBatch:
         batch.submit(first, 434)
         batch.flush()
         assert first.height() == 434
+        assert reading.y() - bar.value() == offset
+
+    @pytest.mark.parametrize("real_height", [812, 310])
+    def test_wheel_keeps_reading_card_when_partial_history_row_settles(self, harness, real_height):
+        """上方历史回复已露出一截时，落高不能按它的顶边覆盖滚轮锚点。"""
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+
+        h = harness([500, 365, 85, 812], viewport_height=382, scroll_to=742)
+        previous, reading = h.cards[1], h.cards[3]
+        previous.heightChanged.connect(previous.setFixedHeight)
+        bar = h.scroll_area.verticalScrollBar()
+        host = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+        host.chat_scroll_area = h.scroll_area
+        host.chat_container = h.container
+        host._height_batch = None
+        host._programmatic_scroll_depth = 0
+        host._history_wheel_up = True
+        host._viewport_reading_anchor = (reading, reading.y() - bar.value())
+        batch = host._ensure_height_batch()
+        batch.begin()
+        batch.submit(previous, real_height)
+        # 高度回报后、提交前又收到一拍输入。按最新位置保位，不应锁死旧坐标。
+        bar.setValue(bar.value() - 25)
+        offset = reading.y() - bar.value()
+        assert 0 < offset < h.scroll_area.viewport().height()
+        assert previous.y() < bar.value() < previous.y() + previous.height()
+        batch.flush()
+        assert previous.height() == real_height
         assert reading.y() - bar.value() == offset
 
     def test_follow_bottom_goes_to_maximum(self, harness, qapp):
@@ -416,3 +493,70 @@ class TestL2ResizeOrchestrator:
         qapp.processEvents()
         # 无论此刻 isVisible 是 True 还是 False，都必须完成同步
         assert p1.sync_calls == 1
+
+
+def test_resize_before_document_ready_defers_height():
+    viewer = _FakeViewer()
+    viewer._is_js_ready = False
+    _on_resize_unlock(viewer)
+    assert viewer._height_report_pending
+    assert not viewer.calls
+    viewer._is_js_ready = True
+    _do_resize_check(viewer)
+    assert not viewer._height_report_pending
+    assert viewer.calls == ["reportHeight();"]
+
+
+def test_wheel_combines_history_above_viewport_without_extending_deadline(harness, qapp, qtbot):
+    h = harness([100] * 6, scroll_to=320)
+    batch = h.batch()
+    above, recycled = h.cards[:2]
+    above.viewer._is_history = recycled.viewer._is_history = True
+    batch.begin_wheel(time.monotonic() + 0.6)
+    deadline = batch._wheel_until
+    batch.submit(above, 140)
+    batch.submit(recycled, 120)
+    batch.discard(recycled)
+    batch.begin_wheel(time.monotonic() + 0.6)
+    batch.submit(above, 170)
+    batch.submit(h.cards[3], 115)
+    h.flush(qapp)
+    assert h.cards[3].emitted == [115]
+    assert batch._wheel_until == deadline
+    assert not above.emitted
+    qtbot.waitUntil(lambda: not batch.active, timeout=1000)
+    assert above.emitted == [170]
+    assert not recycled.emitted
+    assert above._queued_height_batch is None
+
+
+@pytest.mark.parametrize("kind", ["visible", "stream", "toggle"])
+def test_wheel_keeps_interactive_height_updates_on_current_frame(harness, qapp, kind):
+    h = harness([100] * 6, scroll_to=320)
+    batch = h.batch()
+    batch.begin_wheel(time.monotonic() + 0.6)
+    card = h.cards[3 if kind == "visible" else 0]
+    card.viewer._is_history = True
+    card.viewer._streaming = kind == "stream"
+    if kind == "toggle":
+        card.viewer._confirmed_toggle_height = 130
+    batch.submit(card, 130)
+    h.flush(qapp)
+    assert card.emitted == [130]
+    batch.end()
+
+
+def test_wheel_commits_pending_card_when_it_enters_viewport(harness, qapp):
+    h = harness([100] * 6, scroll_to=320)
+    batch = h.batch()
+    above = h.cards[1]
+    above.viewer._is_history = True
+    batch.begin_wheel(time.monotonic() + 0.6)
+    batch.submit(above, 130)
+    h.flush(qapp)
+    assert not above.emitted
+    batch.begin_wheel(time.monotonic() + 0.6)
+    h.scroll_area.verticalScrollBar().setValue(120)
+    h.flush(qapp)
+    assert above.emitted == [130]
+    batch.end()

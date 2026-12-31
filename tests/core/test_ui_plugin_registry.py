@@ -29,43 +29,53 @@ def test_initial_state_is_empty():
     reg.reset()  # 清理
 
 
-def test_reset_clears_all_plugin_slots_and_registry_event_subscriptions():
-    """reset 必须清理后续新增扩展点，且不能留下旧 registry 的事件回调"""
-    from plugins.foundation.infra.ui_event_bus import EV_PROJECT_CHANGED, EV_THEME_CHANGED, UIEventBus
+def test_reset_clears_all_plugin_slots_and_registry_event_subscriptions(monkeypatch):
+    """reset 必须撤销已发布的服务和命令，并退订旧 registry 的所有宿主回调。"""
+    from drifox_zero.capabilities.pool import CapabilityDenied
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
+    from plugins.foundation.infra.ui_event_bus import EV_PROJECT_CHANGED, EV_SESSION_BOUND, EV_THEME_CHANGED, UIEventBus
+    from plugins.session_backend.core.commands.command_manager import CommandManager
+
+    UIPluginRegistry.get_instance().reset()
+    bus = UIEventBus()
+    monkeypatch.setattr(UIEventBus, "_instance", bus)
     reg = UIPluginRegistry.get_instance()
-    reg.reset()
-    reg = UIPluginRegistry.get_instance()
-    reg.register_service("test-service", object(), plugin_name="plug-reset")
+    events = (EV_PROJECT_CHANGED, EV_THEME_CHANGED, EV_SESSION_BOUND)
+    assert all(bus.subscriptions().get(event) == 1 for event in events)
+
+    cap_id = "service.plug-reset:test_service"
+    caps = CapabilityRegistry()
+    owner = caps.build_pool(surface="ui", plugin="plug-reset", host=None, declared={cap_id})
+    viewer = caps.build_pool(surface="ui", plugin="viewer", host=None, declared={cap_id})
+    reg.publish_service(cap_id, owner, {"value": 7}, methods=("get",))
+    lookup = viewer[cap_id]
+    assert lookup("get", "value") == 7
+
     reg.register_sync_file("plug-reset", "test-file", object())
     reg.register_workbench_tab("plug-reset", "test-page", "测试", object)
     reg.register_titlebar_widget("plug-reset", "test-slot", lambda _host: object())
-    reg.register_file_opener("plug-reset", "test-opener", lambda _path: True, lambda _path: True)
+    assert reg.register_file_opener("plug-reset", "test-opener", lambda _path: True, lambda _path: True)
     reg.register_ui_module("test-module", lambda: object(), plugin_name="plug-reset")
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
-
+    assert "file:test-file" in reg.registered_sync_files()
+    assert reg.get_workbench_tabs() and reg.get_titlebar_widget("test-slot")
+    assert reg.get_ui_module("test-module") is not None
     command_manager = CommandManager.get_instance()
     assert command_manager.has_command("test-page")
 
-    old_reg = reg
     reg.reset()
-
-    assert old_reg._services == {}
-    assert old_reg._sync_files == {}
-    assert old_reg._workbench_tabs == {}
-    assert old_reg._titlebar_widgets == {}
-    assert old_reg._file_openers == {}
-    assert old_reg._ui_modules == {}
+    assert reg._services == {}
+    assert cap_id not in viewer
+    with pytest.raises(CapabilityDenied):
+        lookup("get", "value")
+    assert reg._sync_files == {}
+    assert not reg.get_workbench_tabs()
+    assert reg.get_titlebar_widget("test-slot") is None
+    assert not reg.get_file_openers()
+    assert not reg.list_ui_module_ids()
     assert not command_manager.has_command("test-page")
-
-    bus = UIEventBus.get_instance()
-    for event in (EV_PROJECT_CHANGED, EV_THEME_CHANGED):
-        for _plugin, callback_ref in bus._subs.get(event, []):
-            try:
-                callback = callback_ref()
-            except TypeError:
-                callback = callback_ref
-            assert getattr(callback, "__self__", None) is not old_reg
+    assert all(event not in bus.subscriptions() for event in events)
+    caps.clear()
 
 
 def test_dataclass_construction():
@@ -201,7 +211,7 @@ def test_floating_card_auto_registers_command():
     """register_floating_card 应自动注册 /card_id 命令（系统插件用短名）"""
     reg = UIPluginRegistry.get_instance()
     reg.reset()
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands.command_manager import CommandManager
 
     cmd_mgr = CommandManager.get_instance()
     # 系统插件（plugin_name == "system"）→ 短名
@@ -220,7 +230,7 @@ def test_floating_card_user_plugin_namespaced_command():
     """非系统插件的浮动卡片应注册为 namespaced 命令"""
     reg = UIPluginRegistry.get_instance()
     reg.reset()
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands.command_manager import CommandManager
 
     cmd_mgr = CommandManager.get_instance()
     # 用户插件 → plugin_name:card_id 形式
@@ -254,10 +264,7 @@ def test_load_plugin_invokes_register_ui(tmp_path):
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 def register_ui(registry: UIPluginRegistry):
-    registry.register_content_renderer(
-        plugin_name='plug-x', type_name='t1',
-        render_func=lambda d, c: 'ok', priority=0
-    )
+    registry["ui.slots"]("register", slot="message:content", entry_id='t1', render_func=lambda d, c: 'ok', priority=0)
 """,
         encoding="utf-8",
     )
@@ -287,7 +294,7 @@ def test_unload_plugin_clears_registrations():
     assert "card1" not in reg.get_floating_cards()
     assert "plug-y" not in reg._loaded_plugins
 
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands.command_manager import CommandManager
 
     cmd_mgr = CommandManager.get_instance()
     assert cmd_mgr.has_command("card1") is False
@@ -420,7 +427,7 @@ def test_show_floating_card_registers_as_system_card():
     assert main_widget.system_card_registered.count("plug-bot") == 1
 
     # 清理
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands.command_manager import CommandManager
 
     cmd_mgr = CommandManager.get_instance()
     cmd_mgr.unregister("plug-bot:plug-bot")
@@ -747,7 +754,7 @@ def test_move_floating_card_switches_container_and_reuses_widget():
     assert card is not None and not card.deleted
 
     # 清理
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands.command_manager import CommandManager
 
     cmd_mgr = CommandManager.get_instance()
     cmd_mgr.unregister("plug-move:plug-move")
@@ -787,7 +794,7 @@ def test_move_floating_card_hidden_card_updates_only_and_bounds():
     assert reg.move_floating_card("not-exist", "top") is False
 
     # 清理
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands.command_manager import CommandManager
 
     cmd_mgr = CommandManager.get_instance()
     cmd_mgr.unregister("plug-move:plug-move")
@@ -831,7 +838,7 @@ def test_show_floating_card_works_without_register_system_card_api():
     assert len(legacy._bottom_card_container.added) == 1
 
     # 清理
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands.command_manager import CommandManager
 
     cmd_mgr = CommandManager.get_instance()
     cmd_mgr.unregister("plug-old:plug-old")
@@ -884,9 +891,10 @@ def greet() -> str:
 from .cards import VERSION, greet
 
 def register_ui(registry):
-    registry.register_content_renderer(
-        plugin_name='hotreload-test',
-        type_name='hotreload-test-t1',
+    registry["ui.slots"](
+        "register",
+        slot="message:content",
+        entry_id='hotreload-test-t1',
         render_func=lambda d, ctx: f"greet()={greet()}, VERSION={VERSION}",
         priority=0,
     )
@@ -974,7 +982,7 @@ def test_reload_plugin_keeps_other_plugins_intact(tmp_path):
     (plugin_a_dir / "ui" / "__init__.py").write_text(
         """
 def register_ui(registry):
-    registry.register_content_renderer('plug-a', 't1', lambda d, c: 'A', priority=0)
+    registry["ui.slots"]("register", slot="message:content", entry_id='t1', render_func=lambda d, c: 'A', priority=0)
 """,
         encoding="utf-8",
     )
@@ -991,7 +999,13 @@ VERSION = "B-v1"
         """
 from .cards import VERSION
 def register_ui(registry):
-    registry.register_content_renderer('plug-b', 't1', lambda d, c: VERSION, priority=0)
+    registry["ui.slots"](
+        "register",
+        slot="message:content",
+        entry_id='other',
+        render_func=lambda d, c: VERSION,
+        priority=0,
+    )
 """,
         encoding="utf-8",
     )
@@ -1008,7 +1022,13 @@ def register_ui(registry):
     (plugin_a_dir / "ui" / "__init__.py").write_text(
         """
 def register_ui(registry):
-    registry.register_content_renderer('plug-a', 't1', lambda d, c: 'A-v2', priority=0)
+    registry["ui.slots"](
+        "register",
+        slot="message:content",
+        entry_id='t1',
+        render_func=lambda d, c: 'A-v2',
+        priority=0,
+    )
 """,
         encoding="utf-8",
     )
@@ -1016,10 +1036,7 @@ def register_ui(registry):
 
     # ── plug-b 的 renderer 应保持不变 ──
     info = reg.get_content_renderer("t1")
-    # 两个插件都注册了 type_name="t1"，render_func 不同，靠 priority 决定哪个生效
-    # plug-a priority=0, plug-b priority=0 → 后注册覆盖
-    # 所以这里无法简单判断，换个验证方式：
-
+    assert reg.get_content_renderer("other").render_func(None, None) == "B-v1"
     # 验证 plug-b 的 cards 子模块仍然在 sys.modules 中
     # （我们的清理只针对被重载插件的前缀）
     b_cards_after = [k for k in sys.modules if "plug_b" in k and k.endswith(".cards")]
@@ -1087,7 +1104,7 @@ def test_load_plugin_only_refreshes_welcome_cards_for_welcome_tab_plugins(tmp_pa
     (plain_ui / "__init__.py").write_text(
         """
 def register_ui(registry):
-    registry.register_content_renderer('plain-plug', 't1', lambda d, c: 'ok', priority=0)
+    registry["ui.slots"]("register", slot="message:content", entry_id='t1', render_func=lambda d, c: 'ok', priority=0)
 """,
         encoding="utf-8",
     )
@@ -1101,9 +1118,13 @@ def register_ui(registry):
     (welcome_ui / "__init__.py").write_text(
         """
 def register_ui(registry):
-    registry.register_welcome_tab(
-        plugin_name='welcome-plug', mode_key='my-welcome', label='My Welcome',
-        render_func=lambda ctx: '<p>hi</p>', priority=0,
+    registry["ui.slots"](
+        "register",
+        slot="welcome:tab",
+        entry_id='my-welcome',
+        label='My Welcome',
+        render_func=lambda ctx: '<p>hi</p>',
+        priority=0,
     )
 """,
         encoding="utf-8",
@@ -1153,7 +1174,7 @@ def test_reload_plugin_ignores_stale_pycache_without_mutating_it(tmp_path):
         ui_dir / "__init__.py",
         "from .cards import VERSION\n"
         "def register_ui(registry):\n"
-        '    registry.register_content_renderer("pycache-test", "t1", lambda d, c: VERSION, 0)\n',
+        '    registry["ui.slots"]("register", slot="message:content", entry_id="t1", render_func=lambda d, c: VERSION)\n',
     )
     pyc = Path(py_compile.compile(str(source), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP))
     original = pyc.read_bytes()

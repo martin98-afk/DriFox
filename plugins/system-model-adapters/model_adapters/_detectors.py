@@ -27,7 +27,7 @@ __all__ = [
 def detect_requires_reasoning(llm_config: Dict[str, Any]) -> bool:
     """thinking 模式下，兼容要求 tool-call assistant 保留 reasoning_content 的 provider。
 
-    （逐字搬运 chat_worker._requires_reasoning_content 注释与逻辑）
+    （逐字搬运 ModelExchange._requires_reasoning_content 注释与逻辑）
     deepseek 系模型（含 opencode.ai 等中转平台承载的 deepseek-v4 系列）在
     thinking mode 下要求 tool_calls assistant 消息必须携带 reasoning_content
     字段（可为空串），否则上游 Console 报 400。

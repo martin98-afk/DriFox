@@ -262,9 +262,9 @@ class WorktreeService:
             return self._sync_session_workdir(mw, session_id, project, worktree_path, session)
 
         # 1+2. 一次语义动作：写库（工作目录持久化）
-        #      + 实例缓存 + tool_executor 同步 + 团队广播 + UI 同步。
+        #      + 实例缓存 + tool_resources 同步 + 团队广播 + UI 同步。
         # 这几步原先在本插件里手拼，并直接摸 backend.memory_manager /
-        # backend.tool_executor / _broadcast_team_workdir，属于宿主内部实现。
+        # backend.tool_resources / _broadcast_team_workdir，属于宿主内部实现。
         if not session_scope:
             # session 作用域不得动项目库：否则新窗口/重启会跟着进工作树，
             # 「会话级隔离」失效。

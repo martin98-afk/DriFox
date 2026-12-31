@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""审计日志去重：防止 _execute_registered_tool / tool_registry_api 的瞬时池刷屏。
+"""审计日志去重：防止 bind_python / tool_registry_api 的瞬时池刷屏。
 
 回归背景：host 无关的调用点（工具实现 / hook / context tier）每次现建池，
 而审计去重原本挂在池实例上（_audited 每池独立）→ 每次调用都记一行，
@@ -78,7 +78,7 @@ def test_audit_logged_once_across_pools(caplog):
 
 def test_tool_registry_api_repeated_call_is_quiet(caplog):
     """tool_registry_api 反复调用不刷屏（回归守卫）。"""
-    from plugins.tool_runtime.sdk_tool_registry import tool_registry_api
+    from plugins.tool_backend.sdk_tool_registry import tool_registry_api
 
     with caplog.at_level(logging.DEBUG, logger="drifox_zero"):
         for _ in range(10):
@@ -97,7 +97,7 @@ def test_audit_attribution_uses_real_plugin_name():
     fake = {
         "__file__": str(Path(".").resolve() / "plugins" / "demo_plug" / "tools" / "x.py")
     }
-    from plugins.tool_runtime.sdk_tool_registry import _caller_plugin
+    from plugins.tool_backend.sdk_tool_registry import _caller_plugin
 
     assert _caller_plugin(fake) == "demo_plug"
     assert _caller_plugin(None) == ""

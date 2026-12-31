@@ -59,7 +59,7 @@ def _project(declared):
 
 
 def test_full_projection_covers_engine_host_keys():
-    from plugins.conversation_engine.contracts.engine_host import EngineHost
+    from plugins.session_backend.contracts.engine_host import EngineHost
 
     # 已退役键：自家插件已全部迁移到命名空间能力，LEGACY_MAP 不再提供投影
     retired = {"get_model_config", "get_provider_config", "get_tools_schema"}
@@ -107,7 +107,7 @@ def test_workdir_write_is_semantic_action():
         _current_project="proj",
         _current_workdir={},
         backend=SimpleNamespace(
-            tool_executor=SimpleNamespace(set_workdir=lambda p: calls.append(("exec", p)))
+            tool_resources=SimpleNamespace(set_workdir=lambda p: calls.append(("exec", p)))
         ),
         _broadcast_team_workdir=lambda p: calls.append(("team", p)),
         _sync_working_directory=lambda: calls.append(("sync", None)),

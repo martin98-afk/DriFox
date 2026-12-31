@@ -69,7 +69,7 @@ plugins/integrations/mcp_oauth/
 
 接线点只有两处：
 
-- `plugins/tool_runtime/toolkit/mcp_tools.py`：新增 `_get_oauth_provider(config)`，在
+- `plugins/tool_backend/toolkit/mcp_tools.py`：新增 `_get_oauth_provider(config)`，在
   `_lifespan_http` 里判断 `auth.type == "oauth"` 时把 provider 传给
   `streamablehttp_client(auth=...)`。非 OAuth 服务器走原 `headers` 路径，行为不变。
 - `plugins/extension_host/managers/plugin_manager.py`：`_build_mcp_entry` 透传 `auth` 字段。

@@ -9,17 +9,32 @@
 """
 
 from typing import Any, Callable, Dict, List, Optional
+from weakref import WeakValueDictionary
 
 from loguru import logger
+
+# 只索引实际装配内置模块的窗口，不延长窗口或控件树的生命周期。
+_mounted_hosts = WeakValueDictionary()
+
+
+def mounted_hosts():
+    return tuple(_mounted_hosts.values())
 
 
 def mount(host: Any, module: Any) -> None:
     """成功构建后在窗口内登记实际模块，热更新不重新构建，也不触及覆盖实现。"""
     module.build(host)
-    if type(module).__module__.startswith(__package__ + ".modules."):
+    if type(module).__module__.startswith(f"{__package__}.modules."):
+        from PyQt5.QtWidgets import QWidget
+
         vars(host).setdefault("_mounted_ui_modules", {})[module.module_id] = module
+        if isinstance(host, QWidget):
+            _mounted_hosts[id(host)] = host
     elif hasattr(host, "__dict__"):
-        vars(host).get("_mounted_ui_modules", {}).pop(getattr(module, "module_id", ""), None)
+        modules = vars(host).get("_mounted_ui_modules", {})
+        modules.pop(getattr(module, "module_id", ""), None)
+        if not modules:
+            _mounted_hosts.pop(id(host), None)
 
 
 def compose(

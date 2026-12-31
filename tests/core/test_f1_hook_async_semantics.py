@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-SRC_ROOT = Path(__file__).resolve().parent.parent.parent / "plugins" / "conversation_engine"
+SRC_ROOT = Path(__file__).resolve().parent.parent.parent / "plugins"
 
 
 def _read_src(rel: str) -> str:
@@ -33,12 +33,12 @@ def test_engine_post_assistant_message_trigger_async_false():
     回归来源：W1 给 trigger_event 默认 trigger_async=True 后，engine.py:803
     未显式传参 → command hook 走后台异步 → 完成回调 `__async__:PostAssistantMessage`
     → on_hook_finished 不匹配 _PRE_DIALOG_EVENTS → 入 _hook_message_queue
-    → chat_worker._inject_pending_hook_messages 无事件名过滤 → 注入 LLM。
+    → model_exchange._inject_pending_hook_messages 无事件名过滤 → 注入 LLM。
     旧行为：同步执行、输出只在返回值（engine 不消费）→ 不注入。
     """
-    src = _read_src("core/engines/ui/engine.py")
+    src = _read_src("hook_dispatch/conversation_hooks.py")
     # 直接检查原始源码（比 ast.unparse 更可靠，避免引号规范化干扰）
-    method_src = src[src.index("def _trigger_post_assistant_message") :]
+    method_src = src[src.index("def _assistant_hook") :]
     # 截取到方法体结束（下一个顶层 def 或类）
     end = method_src.find("\n    def ", 10)
     if end > 0:
@@ -60,7 +60,7 @@ def test_hook_manager_async_event_encodes_session_id():
 
     格式 `__async__:<event>:<sid>`，供 backend 回补注入前校验。
     """
-    src = _read_src("core/hooks/hook_manager.py")
+    src = _read_src("hook_dispatch/core/hooks/hook_manager.py")
     lines = src.splitlines()
     tree = ast.parse(src)
     # 用 AST 拿 _execute_hook 的精确行号范围，再对原始源码切片
@@ -80,8 +80,8 @@ def test_backend_on_hook_finished_parses_and_checks_session_id(monkeypatch, qapp
     """后台回调只能投递给触发时的会话，不能污染后来绑定的窗口。"""
     from unittest.mock import Mock
 
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
-    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+    from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
 
     class CallbackReady(Exception):
         pass
@@ -115,8 +115,8 @@ def test_backend_on_hook_finished_parses_and_checks_session_id(monkeypatch, qapp
 # 行为级：on_hook_finished 校验逻辑（独立模拟）
 # ──────────────────────────────────────────────
 
-from plugins.conversation_engine.core.conversation.backend import _inject_hook_to_session  # noqa: E402
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession  # noqa: E402
+from plugins.session_backend.core.conversation.backend import _inject_hook_to_session# noqa: E402
+from plugins.session_backend.core.conversation.chat_session import ChatSession# noqa: E402
 
 
 def _make_session(sid: str) -> ChatSession:

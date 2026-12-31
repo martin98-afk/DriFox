@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 
 from plugins.extension_host.managers.plugin_manager import PluginInfo, PluginManager
-from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
+from plugins.tool_backend.loaders.plugin_tool_loader import load_plugin_tools
 from drifox_zero.version_gate import check_api_version
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 def test_absent_api_version_passes():

@@ -1,0 +1,45 @@
+{
+  "name": "backend_host",
+  "display_name": {
+    "zh": "独立后端"
+  },
+  "description": "声明桌面执行进程与无窗口服务入口",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "interaction.entry.register",
+    "service.extension_host:host_service",
+    "service.foundation:dispatch",
+    "service.foundation:resources",
+    "service.foundation:paths",
+    "service.foundation:preference_owner",
+    "service.foundation:bind_preferences",
+    "service.session_storage:session_records",
+    "service.session_storage:bind_desktop",
+    "service.frontend-gateway:serve"
+  ],
+  "system_services": {
+    "implements": {
+      "interaction.entries": "register_entries"
+    },
+    "launch_scopes": {
+      "desktop": "desktop",
+      "zero-desktop": "desktop"
+    }
+  },
+  "reload_paths": {
+    "writer_lifetime.py": [
+      "services"
+    ],
+    "serve.py": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ]
+  }
+}

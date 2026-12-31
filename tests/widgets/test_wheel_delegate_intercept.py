@@ -8,6 +8,8 @@ from PyQt5.QtCore import QPoint, QPointF, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtWidgets import QApplication, QWidget
 
+from tests.widgets.card_skeleton_source import skeleton_source
+
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
 
@@ -87,6 +89,7 @@ def test_geometry_from_returned_page_cannot_set_new_wheel_bounds(viewer, monkeyp
     callbacks = []
     page = viewer.page()
     monkeypatch.setattr(page, "runJavaScript", lambda script, *cb: callbacks.extend(cb))
+    viewer._document_loaded = True
     viewer._request_body_geometry()
     (old_result,) = callbacks
     viewer._wheel_inner_armed = True
@@ -142,18 +145,21 @@ def test_height_payload_parses_inner_scrollable_field():
     assert _parse_height_payload("400|0|400|1|123|2")[5] is None
 
 
-def test_inner_scrollable_signal_wired():
-    """静态接线守卫：信号必须连到缓存方法（防断线后折叠框滚轮被抢）。"""
-    import io
-    import os
+def test_inner_scrollable_signal_wired(qtbot):
+    """第六字段必须触发信号并更新滚轮归属，避免折叠框的滚轮被外层抢走。"""
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    src = io.open(os.path.join(root, "plugins", "qt_frontend", "widgets", "card_viewers.py"), encoding="utf-8").read()
-    assert "bodyInnerScrollableChanged" in src, "必须存在内层可滚信号"
-    assert "_on_inner_scrollable_reported" in src, "必须存在缓存方法"
-    assert "_wheel_belongs_to_outer" in src, "兜底判据必须含内层容器可滚性"
-    # JS 侧必须真的回传第 6 字段（探针验证过 tool-content 能滚但 body 几何不动）
-    assert "+ '|' + _ins" in src, "reportHeight 必须携带内层可滚字段"
+    viewer = CodeWebViewer()
+    qtbot.addWidget(viewer)
+    page = viewer.page()
+    reports = []
+    page.bodyInnerScrollableChanged.connect(reports.append)
+    for inner in (True, False):
+        page.javaScriptConsoleMessage(0, f"pywebview_height:400|0|400|0|123|{int(inner)}", 1, "")
+        assert viewer._inner_scrollable is inner
+        assert viewer._wheel_belongs_to_outer(-120) is (not inner)
+    assert reports == [True, False]
+    assert "+ '|' + _ins" in skeleton_source(), "reportHeight 必须携带内层可滚字段"
 
 
 def test_message_card_trackpad_scroll_does_not_send_pinch_or_zoom(viewer, monkeypatch):
@@ -190,3 +196,33 @@ def test_message_card_trackpad_scroll_does_not_send_pinch_or_zoom(viewer, monkey
     for gesture in (Qt.ZoomNativeGesture, Qt.SmartZoomNativeGesture):
         event = QNativeGestureEvent(gesture, device, point, point, point, 0.25, 0, 0)
         assert viewer.event(event) and event.isAccepted()
+
+
+def test_chat_script_only_requests_results_for_callbacks(viewer, monkeypatch):
+    import os
+
+    assert viewer._silent_scripts == (os.name == "nt")
+    monkeypatch.setattr(viewer, "_silent_scripts", True)
+    commands = []
+    monkeypatch.setattr(viewer, "_send", lambda cmd, **fields: commands.append((cmd, fields)))
+    monkeypatch.setattr(viewer, "_request", lambda cmd, cb, **fields: commands.append((cmd, cb, fields)))
+    callback = MagicMock()
+    viewer.page().runJavaScript("paint()")
+    viewer.page().runJavaScript("measure()", callback)
+    assert commands == [
+        ("evaluate", {"id": 0, "script": "paint()", "silent": True}),
+        ("evaluate", callback, {"script": "measure()"}),
+    ]
+
+
+def test_live_scroll_report_wins_over_delayed_geometry(viewer, monkeypatch):
+    callbacks = []
+    viewer._document_loaded = True
+    monkeypatch.setattr(viewer, "isVisible", lambda: True)
+    monkeypatch.setattr(viewer.page(), "runJavaScript", lambda js, cb: callbacks.append(cb))
+    viewer._request_body_geometry()
+    viewer._on_body_geometry_reported(900, 250, 400)
+    viewer._on_inner_scrollable_reported(True)
+    callbacks[0]("900|0|400|0")
+    assert viewer._inner_scroll_range() == (250, 500)
+    assert viewer._inner_scrollable is True

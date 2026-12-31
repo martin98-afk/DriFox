@@ -9,11 +9,10 @@ from __future__ import annotations
 
 import json
 import subprocess
-from pathlib import Path
 
 import pytest
 
-_ROOT = Path(__file__).resolve().parents[2]
+from tests.widgets.card_skeleton_source import rendered_skeleton
 
 _JS_HARNESS = r"""
 // 极简 DOM 桩：只实现 renderWidgetToolbars / _attachChartToolbar 用到的 API
@@ -113,16 +112,14 @@ out.push(runCase('no_duplicate', cp => {
 console.log(JSON.stringify(out));
 """
 
-def _extract_scan_js() -> str:
-    src = (_ROOT / "plugins/qt_frontend/widgets/card_viewers.py").read_text(encoding="utf-8")
+def _extract_scan_js(src: str) -> str:
     marker = "window.renderWidgetToolbars = function(roots) {"
     i = src.find(marker)
     assert i >= 0, "renderWidgetToolbars 未找到"
     j = src.find("window.__fenceLoaded", i)
     assert j > i
     seg = src[i:j]
-    seg = seg[: seg.rfind("};") + 2]
-    return seg.replace("{{", "{").replace("}}", "}")
+    return seg[: seg.rindex("};") + 2]
 
 def _node_available() -> str | None:
     for cand in ("node", "node.exe"):
@@ -134,8 +131,8 @@ def _node_available() -> str | None:
     return None
 
 @pytest.mark.skipif(_node_available() is None, reason="node 不可用")
-def test_render_widget_toolbars_pierces_block_wrapper(tmp_path):
-    js = _JS_HARNESS.replace("__SCAN_JS__", _extract_scan_js())
+def test_render_widget_toolbars_pierces_block_wrapper(tmp_path, qtbot, monkeypatch):
+    js = _JS_HARNESS.replace("__SCAN_JS__", _extract_scan_js(rendered_skeleton(qtbot, monkeypatch)))
     f = tmp_path / "widget_toolbar_harness.js"
     f.write_text(js, encoding="utf-8")
     r = subprocess.run([_node_available(), str(f)], capture_output=True, text=True, timeout=30)

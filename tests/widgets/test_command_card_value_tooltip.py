@@ -313,7 +313,7 @@ class TestValueDescTooltip:
         import html as html_mod
 
         from PyQt5.QtWidgets import QWidget, QVBoxLayout
-        from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandType
+        from plugins.session_backend.core.commands.command_manager import CommandManager, CommandType
         from plugins.qt_frontend.widgets.cards.floating.command_card import CommandCard
 
         parent = QWidget()

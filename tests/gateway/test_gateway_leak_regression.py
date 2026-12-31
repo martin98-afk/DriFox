@@ -22,6 +22,7 @@ def _make_manager() -> PlatformManager:
     mgr = PlatformManager.__new__(PlatformManager)
     mgr._config = MagicMock()
     mgr._adapters = {}
+    mgr._connecting = {}
     mgr._running = False
     mgr._loop = None
     mgr._loop_thread = None

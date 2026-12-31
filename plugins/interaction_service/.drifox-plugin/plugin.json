@@ -1,0 +1,100 @@
+{
+  "name": "interaction_service",
+  "display_name": {
+    "zh": "交互入口管理"
+  },
+  "description": "按启动模式绑定前端，按授权路由网页和文档预览请求",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [],
+  "system_services": {
+    "process_pool": {
+      "exports": {
+        "host": {
+          "ui": [
+            "browser.open",
+            "document.preview"
+          ],
+          "tool": [
+            "browser.open"
+          ]
+        }
+      }
+    },
+    "uses": [
+      "interaction.entries"
+    ],
+    "provides": {
+      "browser.register": {
+        "level": "high",
+        "summary": "注册网页和本地 HTML",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "browser.open": {
+        "level": "high",
+        "summary": "请求网页和本地 HTML",
+        "surfaces": [
+          "ui",
+          "tool"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "document.preview.register": {
+        "level": "high",
+        "summary": "注册只读文档预览",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "document.preview": {
+        "level": "high",
+        "summary": "请求只读文档预览",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "interaction.entry.register": {
+        "level": "high",
+        "summary": "在装配时登记本插件的启动入口",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      }
+    },
+    "entry_router": "launch",
+    "components": {
+      "interaction_entries": 217
+    },
+    "registrations": {
+      "interaction_entries": {
+        "capability": "interaction.entry.register"
+      }
+    }
+  },
+  "reload_paths": {
+    "entries.py": ["services"],
+    "routes.py": [
+      "services"
+    ]
+  }
+}

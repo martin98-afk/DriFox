@@ -21,6 +21,9 @@ def dialog_parent(qapp):
 def overrides(monkeypatch):
     """替换 Settings.llm_model_overrides 为可控假条目，测试后自动还原"""
     from plugins.foundation.utils.config import Settings
+    from plugins.model_backend.registries import transport_registry
+
+    monkeypatch.setattr(transport_registry, "_instance", transport_registry.TransportRegistry())
 
     class _FakeItem:
         def __init__(self, value):
@@ -44,7 +47,7 @@ def _items(combo):
 @pytest.fixture()
 def transports():
     """注册 fake transport 插件（含 openai_responses），测后按 source 清理"""
-    from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+    from plugins.model_backend.registries.transport_registry import TransportRegistry
 
     class _FakeTransport:
         def __init__(self, tid, display_name):

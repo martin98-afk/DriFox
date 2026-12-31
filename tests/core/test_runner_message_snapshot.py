@@ -5,7 +5,7 @@ from collections import defaultdict
 from types import SimpleNamespace
 from typing import cast
 
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
+from plugins.session_backend.core.conversation.backend import ChatBackend
 
 
 def _enqueue(messages):

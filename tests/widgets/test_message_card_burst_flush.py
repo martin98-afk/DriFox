@@ -240,7 +240,9 @@ def test_flush_survives_sip_deleted_viewer(qapp):
 
 def test_history_load_path_passes_immediate_false():
     """历史加载调用点必须传 immediate_render=False（源码锚点断言）。"""
-    src = (PROJECT_ROOT / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
+    from tests.main_window_source import method_source
+
+    src = method_source("_render_message_to_card")
     assert re.search(
         r"render_batch_to_assistant_card\(\s*assistant_card,\s*batch,\s*immediate_render=False\s*\)",
         src,

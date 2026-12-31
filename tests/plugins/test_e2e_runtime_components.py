@@ -80,12 +80,13 @@ def test_reloaders_dispatch_runtime_components(monkeypatch, plugin_reload_host):
 
 
 def test_builtin_reloaders_cover_runtime_types():
-    """内置 reloader 注册表包含三个运行时组件"""
-    from plugins.extension_host.builtin_reloaders import (  # noqa: F401
-        _reload_model_adapters,
-        _reload_loop_policies,
-        _reload_storages,
-    )
+    from drifox_zero.kernel import ComponentReloaderRegistry
+    from drifox_zero.loaders.registration import registrations
+    from plugins.extension_host.builtin_reloaders import register_builtin_reloaders
+
+    registry = ComponentReloaderRegistry()
+    register_builtin_reloaders(registry)
+    assert set(registrations()) <= set(registry.known_components())
 
 
 def test_kernel_known_components_contains_engines():
@@ -111,7 +112,6 @@ def test_builtin_reloaders_cover_engines():
     """内置 reloader 注册表包含 engines — 与四类运行时组件并列"""
     from plugins.extension_host.builtin_reloaders import (  # noqa: F401
         RELOADED_COMPONENTS,
-        _reload_engines,
     )
     from drifox_zero.kernel import ComponentReloaderRegistry
 

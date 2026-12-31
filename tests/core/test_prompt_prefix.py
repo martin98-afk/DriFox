@@ -4,10 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.workers import prompt_prefix
-from plugins.conversation_engine.core.workers.cache_tracker import CacheHitRateTracker
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker, _build_token_usage
-from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+from plugins.model_backend.inference import prompt_prefix
+from plugins.model_backend.inference.cache_tracker import CacheHitRateTracker
+from plugins.model_backend.inference.model_exchange import ModelExchange, _build_token_usage
+from plugins.model_backend.registries.transport_registry import TransportRegistry
 
 
 @pytest.fixture(autouse=True)
@@ -81,7 +81,7 @@ def test_observer_works_without_debug_window(monkeypatch):
         _get_http_client=lambda: None,
         _cap_max_output_tokens=None,
     )
-    bound = OpenAIChatWorker._get_chat_transport(worker, "openai_chat")
+    bound = ModelExchange._get_chat_transport(worker, "openai_chat")
     for n, change in [(1, "first"), (2, "append")]:
         bound.create_stream({}, [{"role": "user", "content": "x"}] * n)
         assert worker._cache_tracker.record_usage_dict({"prompt_tokens": 10}).prefix["change"] == change
@@ -160,3 +160,43 @@ def test_first_difference_identifies_merged_feedback_without_saving_text():
     assert diff["change"] == "history" and diff["shared"] == 0
     assert (diff["old_kind"], diff["new_kind"]) == ("context_tag", "tool_result")
     assert "private" not in repr(prompt_prefix._recent) + repr(diff)
+
+
+def test_compact_prefix_keeps_signed_bits_and_first_difference_after_reload():
+    from dataclasses import replace
+
+    # 模拟旧版回执跨过热更新。相差一个高位的指纹也必须识别。
+    before = prompt_prefix.Prefix(1, 2, 3, (-(1 << 63), 13, 0), 3, 10.0)
+    prompt_prefix._recent[hash("s")] = before
+    after = replace(before, history=(-(1 << 63), 13, 1 << 62), sent=11.0)
+    change = prompt_prefix.compare_and_store("s", after)
+    assert (change["shared"], change["change"]) == (2, "history")
+    assert prompt_prefix.compare_and_store("s", before) == {"change": "out_of_order"}
+    assert prompt_prefix.compare_and_store("s", after)["change"] == "same"
+    shorter = replace(after, history=after.history[:1], length=1, sent=12.0)
+    cut = prompt_prefix.compare_and_store("s", shorter)
+    assert (cut["shared"], cut["new_kind"], cut["change"]) == (1, "end", "history")
+
+
+def test_prefix_storage_is_bounded_and_reports_late_kind_changes():
+    messages = [{"role": "user", "content": str(i)} for i in range(4096)]
+    sample = prompt_prefix.snapshot("openai_chat", {}, {"messages": messages})
+    for i in range(33):
+        assert prompt_prefix.compare_and_store(str(i), sample)["change"] == "first"
+    assert len(prompt_prefix._recent) == 32 and hash("0") not in prompt_prefix._recent
+    baseline = prompt_prefix._recent[hash("32")]
+    assert len(baseline.history) == 8 * 4096 and len(baseline.kinds) == 4096
+    messages[-1] = {"role": "assistant", "content": "different"}
+    diff = record("32", {"messages": messages})
+    assert (diff["shared"], diff["old_kind"], diff["new_kind"]) == (4095, "user", "assistant")
+
+
+def test_prefix_accepts_snapshot_from_previous_module_with_unknown_kind():
+    from dataclasses import fields
+
+    sample = prompt_prefix.snapshot("openai_chat", {}, {"messages": [{"role": "assistant", "content": "first"}]})
+    old = SimpleNamespace(**{field.name: getattr(sample, field.name) for field in fields(sample)})
+    old.history.kinds = ("legacy_tool",)
+    prompt_prefix._recent[hash("s")] = old
+    diff = record("s", {"messages": [{"role": "user", "content": "second"}]})
+    assert (diff["shared"], diff["old_kind"], diff["new_kind"]) == (0, "legacy_tool", "user")

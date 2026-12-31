@@ -10,8 +10,34 @@ class ChangesUndoReview(FileUndoReview):
     restore_label = "还原所选文件"
 
     def __init__(self, host, owner, operations):
-        self.after = {op["file_path"]: Path(op["backup_path"]).with_suffix(".after.bak") for op in operations}
-        super().__init__(host, owner, operations)
+        self.scope_id = getattr(owner, "_window_id", "")
+        self.confirmed_operations = None
+        self.operations = [dict(op) for op in operations]
+        self.after = {op["file_path"]: Path(op["backup_path"]).with_suffix(".after.bak") for op in self.operations}
+        super().__init__(host, owner, self.operations)
+
+    def matches(self, owner, sid, operations):
+        return (
+            self.owner is owner
+            and self.session_id == sid
+            and self.scope_id == getattr(owner, "_window_id", "")
+            and self.operations == operations
+        )
+
+    def sync_owner(self):
+        if self.owner.__dict__.get("_pending_file_undo") is not self:
+            self.close_review()
+        else:
+            super().sync_owner()
+
+    def _checked_versions(self, task, selected, error):
+        # 基类先关闭窗口再同步发送 confirmed。仅在本次校验交付期间允许同一组操作，
+        # 避免已取消的窗口迟到的信号仍能提交。
+        self.confirmed_operations = selected
+        try:
+            super()._checked_versions(task, selected, error)
+        finally:
+            self.confirmed_operations = None
 
     def _state(self, path):
         current, before = super()._state(path)
@@ -29,7 +55,7 @@ class ChangesUndoReview(FileUndoReview):
         return current, before, after
 
     def _submit(self, paths):
-        if self.closed:
+        if self.closed or not paths or any(path not in self.states for path in paths):
             return
         # 打开预览前已改写的同尺寸文件也须保护。按块比较，避免一次载入大文件。
         try:

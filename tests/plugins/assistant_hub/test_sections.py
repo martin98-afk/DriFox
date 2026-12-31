@@ -75,7 +75,9 @@ def test_profile_user_avatar_accepts_path(tmp_path=None, qtbot=None):
     # 断言即「三种入参均不抛异常」；无额外状态可查（RoundAvatar 内部 pixmap 惰性建）
 
 
-def test_about_section_persona_switch(qtbot=None):
+def test_about_section_persona_switch(qtbot):
+    from PyQt5.QtCore import Qt
+
     personas = [
         {"id": "build", "name": "build", "description": "更懂工程的搭档", "tag": "推演"},
         {"id": "hanako", "name": "hanako", "description": "温暖的共鸣者", "tag": "MOOD"},
@@ -87,9 +89,9 @@ def test_about_section_persona_switch(qtbot=None):
     assert len(s._chips) == 3
     got = []
     s.personaChangeRequested.connect(got.append)
-    s._chips[1].mousePressEvent(None)
+    qtbot.mouseClick(s._chips[1], Qt.LeftButton)
     assert got == ["hanako"]
-    s._chips[2].mousePressEvent(None)
+    qtbot.mouseClick(s._chips[2], Qt.LeftButton)
     assert got == ["hanako", "none"]
 
 
@@ -264,12 +266,12 @@ def test_profile_choices_uses_declared_service_and_survives_reload(plugin_reload
 
 def test_subagent_editor_round_trips_external_profile(tmp_path, monkeypatch):
     from plugins.extension_host.registries.contribution_registry import ContributionRegistry
-    from plugins.conversation_engine.registries.subagent_executor_registry import SubAgentExecutorRegistry
+    from plugins.runtime_bridge.registries.subagent_executor_registry import SubAgentExecutorRegistry
 
     page = _load("subagent_page", "subagent_page.py")
     monkeypatch.setattr(page, "_persona_choices", lambda: {"none": "纯净助手"})
     registry = SubAgentExecutorRegistry()
-    registry.register("acp", lambda **kw: None, "demo")
+    registry.register(type("Demo", (), {"id": "acp"}), source="plugin:demo")
     monkeypatch.setattr(SubAgentExecutorRegistry, "get_instance", lambda: registry)
     contributions = ContributionRegistry()
     monkeypatch.setattr(ContributionRegistry, "get_instance", lambda: contributions)

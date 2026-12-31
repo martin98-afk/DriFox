@@ -208,7 +208,7 @@ def _build_tm_instance(windows):
 
 def test_on_team_close_collects_matching_windows_in_reverse(qapp):
     """_on_team_close_requested（会话化）：当前绑定成员走完整离开路径，后台成员解绑。"""
-    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.tool_backend.team import team_manager as tm_mod
     from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     fake_tm = MagicMock()
@@ -242,7 +242,7 @@ def test_on_team_close_collects_matching_windows_in_reverse(qapp):
 
 def test_on_team_close_no_op_for_unknown_team(qapp):
     """未知 team_id（成员表无成员）调用应静默 no-op。"""
-    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.tool_backend.team import team_manager as tm_mod
     from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     fake_tm = MagicMock()
@@ -266,7 +266,7 @@ def test_on_team_close_no_op_for_unknown_team(qapp):
 
 def test_on_team_close_empty_team_id_no_op(qapp):
     """空 team_id 防御：直接 return，不查询成员表。"""
-    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.tool_backend.team import team_manager as tm_mod
     from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     fake_tm = MagicMock()
@@ -288,7 +288,7 @@ def test_on_team_close_falls_back_to_handle_team_leave_or_minimal(qapp):
     """窗口无离开方法时降级：仅调 tm.leave_team(成员 id, save_now=False)。"""
     from types import SimpleNamespace
 
-    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.tool_backend.team import team_manager as tm_mod
     from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     fake_tm = MagicMock()
@@ -311,7 +311,7 @@ def test_on_team_close_falls_back_to_handle_team_leave_or_minimal(qapp):
 
 def test_on_team_close_handles_index_drift_in_reverse(qapp):
     """解散全部成员会话：当前成员 + 其余后台成员逐一解绑，不重不漏。"""
-    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.tool_backend.team import team_manager as tm_mod
     from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
     fake_tm = MagicMock()

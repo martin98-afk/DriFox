@@ -20,8 +20,8 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 import plugins.qt_frontend.main_widget as mw
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
-from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
+from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.session_backend.core.conversation.message_content import group_messages_for_display
 from plugins.qt_frontend.widgets.cards.floating.undo_delete_store import (
     KIND_DELETE_ROUND,
     KIND_UNDO_TO_ROUND,

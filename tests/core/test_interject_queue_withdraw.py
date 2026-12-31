@@ -7,7 +7,7 @@
 根因链：
 1. 插话入队即出用户卡（`_interject_entry`），此刻 session 无对应消息
 2. 中止时 worker 卡在工具执行，`cancel()` 后主循环因 `while not self._is_cancelled`
-   直接退出，不经过循环内 `_cancel_with_stop_hook` 的队列排空
+   直接退出，旧实现未在退出时排空队列
 3. 撤回/删除只删 UI 卡（`_remove_interject_ghost_card`），队列里的 `_interject`
    条目仍在
 4. 下一个 worker 首轮 `_inject_pending_hook_messages` 把它当新插话消费
@@ -16,17 +16,16 @@
 修复契约：
 - `ChatBackend.withdraw_interject(text)`：撤回/删除时从队列摘除对应条目
 - `ChatBackend.reclaim_pending_interjects()`：停止链路立即把队列插话转入 stash
-- `ChatWorker._reclaim_pending_interjects_on_exit()`：取消退出的最后兜底
+- `ModelExchange._reclaim_pending_interjects_on_exit()`：取消退出的最后兜底
 """
 
-import inspect
 import queue
 import threading
 import types
 from types import SimpleNamespace
 
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.session_backend.core.conversation.backend import ChatBackend
+from plugins.model_backend.inference.model_exchange import ModelExchange
 
 # ============ 桩工具 ============
 
@@ -147,9 +146,9 @@ def test_reclaim_pending_interjects_empty_queue_noop():
 
 
 def _make_worker_with_queue(q):
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     worker.session_id = "test-session"
-    worker.tool_executor = SimpleNamespace(_backend=_make_backend(q))
+    worker.tool_resources = SimpleNamespace(_backend=_make_backend(q))
     worker._is_cancelled = True
     return worker
 
@@ -162,27 +161,22 @@ def test_worker_exit_reclaims_interjects():
 
     worker._reclaim_pending_interjects_on_exit()
 
-    backend = worker.tool_executor._backend
+    backend = worker.tool_resources._backend
     assert [m.get("_interject_text") for m in backend.take_recovered_interjects()] == ["卡在工具执行时入队"]
     assert q.qsize() == 0
 
 
-def test_run_finally_calls_reclaim_on_cancel():
-    """源码契约：run() 退出路径（finally）必须兜底回收，且以 _is_cancelled 守卫
-
-    主循环 `while not self._is_cancelled` 直接退出时不会经过
-    `_cancel_with_stop_hook`，这是 2026-10-29 残留插话复活的直接路径。
-    """
-    src = inspect.getsource(OpenAIChatWorker.run)
-    assert "_reclaim_pending_interjects_on_exit" in src, (
-        "run() 退出时必须兜底回收 hook 队列中的插话（取消退出不经过 _cancel_with_stop_hook）"
-    )
-    finally_pos = src.rfind("finally:")
-    assert finally_pos != -1, "run() 应有 finally 收尾块"
-    assert src.find("_reclaim_pending_interjects_on_exit", finally_pos) != -1, (
-        "兜底回收必须放在 finally 块内，覆盖所有退出路径"
-    )
-    assert "_is_cancelled" in src[finally_pos:], "只在取消退出时回收（正常完成路径的队列收尾已有独立语义）"
+def test_runtime_close_reclaims_on_cancel():
+    from tests.runtime_probe import model_probe
+    q=queue.Queue()
+    q.put(_interject("interrupt"))
+    port=_make_worker_with_queue(q)
+    owner=model_probe([],[],{},tool_resources=port.tool_resources)._owner
+    owner.cancel()
+    owner._close()
+    owner._close()
+    assert q.empty()
+    assert len(port.tool_resources._backend.take_recovered_interjects())==1
 
 
 # ============ 端到端：撤回后下一个 worker 不再消费 ============
@@ -194,8 +188,8 @@ def _make_consume_worker(backend):
     queued_user_injected 信号写进实例 __dict__：__new__ 构造的 PyQt 对象读未初始化
     的 C++ 属性会抛 RuntimeError（super-class __init__ never called），__dict__ 优先命中。
     """
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
-    worker.tool_executor = SimpleNamespace(_backend=backend)
+    worker = ModelExchange.__new__(ModelExchange)
+    worker.tool_resources = SimpleNamespace(_backend=backend)
     worker._current_session_messages = []
     worker._api_messages_cache = []
     worker.session_id = "test-session"
@@ -245,9 +239,27 @@ def test_worker_exit_reclaims_only_own_session_interjects():
 
     worker._reclaim_pending_interjects_on_exit()
 
-    backend = worker.tool_executor._backend
+    backend = worker.tool_resources._backend
     assert [m.get("_interject_text") for m in backend.take_recovered_interjects()] == ["我的插话"]
     assert [m.get("content") for m in _drain(q)] == ["别人的插话", "邮件"]
+
+
+def test_recover_turn_removes_only_the_claimed_pending_message():
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+
+    q = queue.Queue()
+    backend = _make_backend(q)
+    session = ChatSession()
+    backend._session_by_id = lambda sid: session
+    for turn in ("sent", "reclaimed"):
+        session.add_user_message("重复", _turn_id=turn, _interject_pending=turn == "reclaimed")
+    q.put(_interject("重复", _turn_id="reclaimed", _delivery_session_id="a"))
+    assert backend.reclaim_pending_interjects("a") == 1
+    assert backend.take_recovered_interjects("b") == []
+    assert len(session.messages) == 2
+    assert backend.take_recovered_interjects("a")[0]["_turn_id"] == "reclaimed"
+    assert [m["_turn_id"] for m in session.messages] == ["sent"]
+    assert q.unfinished_tasks == 0
 
 
 def test_reclaim_pending_interjects_filters_by_session():

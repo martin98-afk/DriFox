@@ -33,8 +33,8 @@ def test_mention_browses_same_named_workspaces_and_preserves_paths(tmp_path):
 
 
 def test_project_context_follows_session_and_excludes_temp_or_independent_worktree(monkeypatch):
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
-    from plugins.conversation_engine.core.conversation.memory_manager import MemoryManagerCore
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.memory_manager import MemoryManagerCore
     from plugins.foundation.utils.git_worktree import GitWorktreeDetector
 
     notes = import_module("plugins.assistant_hub.hooks.project_notes")

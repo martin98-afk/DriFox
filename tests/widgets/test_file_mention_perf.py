@@ -517,9 +517,9 @@ class TestScrollAndFlashRegression:
             def get_all(self, limit=100):
                 return []
 
-        import plugins.conversation_engine.core.conversation.backend as backend_mod
+        from plugins.qt_frontend import dependencies as frontend
 
-        monkeypatch.setattr(backend_mod, "get_session_storage", lambda: FakeStorage())
+        monkeypatch.setattr(frontend, "session_queries", lambda: FakeStorage())
 
         card = self._make_card(10)
         del card._collect_session_items  # 摘除 _make_card 的 mock，走真实方法验证存储层调用
@@ -593,9 +593,9 @@ class TestSessionCacheAsyncRefresh:
             def get_all(self, limit=100):
                 return []
 
-        import plugins.conversation_engine.core.conversation.backend as backend_mod
+        from plugins.qt_frontend import dependencies as frontend
 
-        monkeypatch.setattr(backend_mod, "get_session_storage", lambda: FakeStorage())
+        monkeypatch.setattr(frontend, "session_queries", lambda: FakeStorage())
 
         card = self._make_card()
         self._stale_cache(card)
@@ -630,9 +630,9 @@ class TestSessionCacheAsyncRefresh:
             def get_all(self, limit=100):
                 return []
 
-        import plugins.conversation_engine.core.conversation.backend as backend_mod
+        from plugins.qt_frontend import dependencies as frontend
 
-        monkeypatch.setattr(backend_mod, "get_session_storage", lambda: FakeStorage())
+        monkeypatch.setattr(frontend, "session_queries", lambda: FakeStorage())
 
         card = self._make_card()
         self._stale_cache(card)

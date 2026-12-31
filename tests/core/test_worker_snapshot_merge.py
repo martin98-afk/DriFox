@@ -2,7 +2,7 @@
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import message_merge as merge
+from plugins.session_backend.core.conversation import message_merge as merge
 
 
 def test_merge_keeps_duplicate_order_and_skips_tool_payloads(monkeypatch):
@@ -21,6 +21,23 @@ def test_merge_keeps_duplicate_order_and_skips_tool_payloads(monkeypatch):
     assert result == session
     assert result[1] is tool
     assert "elapsed" not in first and "_identity" not in second
+
+
+def test_user_display_identity_does_not_duplicate_a_legacy_turn():
+    plain = {"role": "user", "content": "再试一次"}
+    stamped = dict(plain, _identity={"name": "用户"})
+    answer = {"role": "assistant", "content": "完成"}
+    assert merge.merge_worker_messages([stamped, answer], [plain]) == [stamped, answer]
+    assert merge.merge_worker_messages([plain, answer], [stamped, plain]) == [stamped, answer, plain]
+    assert "_identity" not in plain
+
+
+def test_confirmed_interjection_keeps_local_identity_without_pending_state():
+    confirmed = {"role": "user", "_turn_id": "step-2", "content": "继续"}
+    pending = dict(confirmed, _identity={"name": "乙"}, _interject_pending=True)
+    result = merge.merge_worker_messages([confirmed], [pending])
+    assert result == [dict(confirmed, _identity={"name": "乙"})]
+    assert "_identity" not in confirmed
 
 
 def test_non_json_metadata_still_matches_by_repr():
@@ -61,3 +78,13 @@ def test_only_newer_partial_survives_without_reply(tail, keep):
     current = [dict(partial, ts_ms=7), partial]
     expected = [*incoming, partial] if keep else incoming
     assert merge.merge_worker_messages(incoming, current) == expected
+
+
+def test_reordered_duplicate_slots_keep_first_unconsumed_metadata():
+    repeat = {"role": "assistant", "content": "重复"}
+    other = {"role": "assistant", "content": "提前匹配"}
+    incoming = [repeat.copy() for _ in range(3)] + [other, repeat]
+    current = [other, *(dict(repeat, elapsed=i) for i in range(4))]
+    result = merge.merge_worker_messages(incoming, current)
+    assert [msg.get("elapsed") for msg in result] == [0, 1, 2, None, 3]
+    assert all("elapsed" not in msg for msg in incoming)

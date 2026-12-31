@@ -34,7 +34,14 @@ class Panel(QWidget):
         self.moves.append(e.pos())
 
 def register_ui(registry):
-    registry.register_floating_card("test-native", "panel", Panel, "bottom", "原生")
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="panel",
+        widget_class=Panel,
+        container="bottom",
+        title="原生",
+    )
 """
 
 WORKER = """
@@ -160,7 +167,7 @@ def test_plain_card_stays_native_and_strict_does_not_import_worker_ui(plugin_rel
     write(manifest, json.dumps({"name": root.name, "version": "1.0.0"}))
     ui = root / "ui"
     ui.mkdir()
-    write(ui / "__init__.py", 'def register_ui(r):\n    r.register_window("test-native", "sample", Example)\n')
+    write(ui / "__init__.py", 'def register_ui(r):\n    r["ui.slots"]("register",slot="window",entry_id="sample",widget_class=Example)\n')
     monkeypatch.delenv("DRIFOX_REQUIRE_ISOLATED_UI", raising=False)
     discovered = manager._scan_one_plugin_dir(root, "user", activate=False)
     assert discovered.has_component("ui") and "ui_process" not in discovered.manifest

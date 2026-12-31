@@ -45,7 +45,7 @@ def test_share_switching(qapp, qtbot):
 
 
 def test_activity_sync(qapp, qtbot):
-    from plugins.conversation_engine.core.conversation.activity import ActivityRow, ActivityState
+    from plugins.session_events.activity import ActivityRow, ActivityState
     from plugins.qt_frontend.widgets.activity_strip import ActivityStrip
     from plugins.qt_frontend.widgets.tab_panel import TabPanel
 

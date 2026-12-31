@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """模型选择器数据构造只收 chat 实例。"""
-from plugins.conversation_engine.core.modelmeta.provider_profile import build_selector_provider_data
+from plugins.model_backend.core.modelmeta.provider_profile import build_selector_provider_data
 
 
 def test_selector_data_excludes_non_chat():

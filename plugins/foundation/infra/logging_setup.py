@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Callable
 
@@ -22,7 +21,7 @@ from loguru import logger
 LOG_FORMAT = "{time:YYYY-MM-DD HH:mm:ss} | {level} | {message}"
 
 # 分文件路由表：(文件名, 包含的模块名前缀, 排除的模块名前缀)。
-# 排除优先于包含（例：plugins.tool_runtime.toolkit 命中 tools.log，但 plugins.tool_runtime.toolkit.mcp_tools 归 mcp.log）。
+# 排除优先于包含（例：plugins.tool_backend.toolkit 命中 tools.log，但 plugins.tool_backend.toolkit.mcp_tools 归 mcp.log）。
 # 排查场景见各条目注释；后续增删子系统只需调整本表。
 LOG_ROUTES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
     # 平台消息收发（QQ/微信/钉钉等网关）
@@ -39,24 +38,24 @@ LOG_ROUTES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
         (),
     ),
     # MCP 连接与工具调用
-    ("mcp.log", ("plugins.tool_runtime.toolkit.mcp_tools",), ()),
+    ("mcp.log", ("plugins.tool_backend.toolkit.mcp_tools",), ()),
     # 语言服务（LSP）
-    ("lsp.log", ("plugins.tool_runtime.lsp",), ()),
+    ("lsp.log", ("plugins.tool_backend.lsp",), ()),
     # 团队协作与子智能体
-    ("team.log", ("plugins.tool_runtime.team", "plugins.tool_runtime.team.team_manager", "plugins.conversation_engine.core.conversation.agent"), ()),
+    ("team.log", ("plugins.tool_backend.team", "plugins.tool_backend.team.team_manager", "plugins.session_backend.core.conversation.agent"), ()),
     # 会话/记忆/用量存储
-    ("store.log", ("plugins.session_storage.store", "plugins.foundation.infra.usage_service"), ()),
+    ("store.log", ("plugins.storage_backend.store", "plugins.foundation.infra.usage_service"), ()),
     # 工具框架与执行（mcp_tools 除外）
     (
         "tools.log",
         (
-            "plugins.tool_runtime.toolkit",
-            "plugins.tool_runtime.execution.tool_executor",
-            "plugins.tool_runtime.execution.tool_permission_controller",
-            "plugins.tool_runtime.execution.tool_result_persister",
-            "plugins.tool_runtime.execution.tool_call_parser",
+            "plugins.tool_backend.toolkit",
+            "plugins.tool_backend.execution.resources",
+            "plugins.tool_backend.execution.tool_permission_controller",
+            "plugins.tool_backend.execution.tool_result_persister",
+            "plugins.tool_backend.execution.tool_call_parser",
         ),
-        ("plugins.tool_runtime.toolkit.mcp_tools",),
+        ("plugins.tool_backend.toolkit.mcp_tools",),
     ),
     # 插件加载/热更/插件宿主/系统插件代码 + 用户插件的运行时模块
     # 后两个前缀是用户插件被 import 后的真实模块名（loader 拼的）：
@@ -94,22 +93,22 @@ LOG_ROUTES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
     (
         "llm.log",
         (
-            "plugins.conversation_engine.core.conversation.backend",
-            "plugins.conversation_engine.core.conversation.chat_session",
-            "plugins.conversation_engine.core.workers",
-            "plugins.conversation_engine.core.conversation",
-            "plugins.conversation_engine.core.engines",
-            "plugins.conversation_engine.core.context.builder",
-            "plugins.conversation_engine.core.context.usage",
-            "plugins.conversation_engine.core.hooks.hook_manager",
-            "plugins.conversation_engine.core.conversation.memory_manager",
+            "plugins.session_backend.core.conversation.backend",
+            "plugins.session_backend.core.conversation.chat_session",
+            "plugins.model_backend.inference",
+            "plugins.session_backend.core.conversation",
+            "plugins.session_backend.core.engines",
+            "plugins.context_pipeline.core.context.builder",
+            "plugins.context_pipeline.core.context.usage",
+            "plugins.hook_dispatch.core.hooks.hook_manager",
+            "plugins.session_backend.core.conversation.memory_manager",
             "plugins.foundation.infra.token_estimator",
-            "plugins.conversation_engine.core.modelmeta.models_dev_sync",
-            "plugins.conversation_engine.core.conversation.message_content",
-            "plugins.conversation_engine.core.modelmeta.model_capabilities",
-            "plugins.conversation_engine.core.modelmeta.provider_profile",
-            "plugins.conversation_engine.core.commands.builtin_commands",
-            "plugins.conversation_engine.core.commands.command_manager",
+            "plugins.model_backend.core.modelmeta.models_dev_sync",
+            "plugins.session_backend.core.conversation.message_content",
+            "plugins.model_backend.core.modelmeta.model_capabilities",
+            "plugins.model_backend.core.modelmeta.provider_profile",
+            "plugins.session_backend.core.commands.builtin_commands",
+            "plugins.session_backend.core.commands.command_manager",
         ),
         (),
     ),
@@ -119,7 +118,7 @@ LOG_ROUTES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
 def _match_prefix(name: str, prefixes: tuple[str, ...]) -> bool:
     """按路径段匹配模块名前缀：精确相等，或以 ``prefix + "."`` 开头。
 
-    避免子串误匹配（如 ``plugins.tool_runtime.runtime.gateway_service`` 不应命中 ``plugins.conversation_engine.core.gateway``）。
+    避免子串误匹配（如 ``plugins.tool_backend.runtime.gateway_service`` 不应命中 ``plugins.session_backend.core.gateway``）。
 
     例外：以 ``_`` 结尾的前缀视为字面前缀（用于插件运行时模块名，如
     ``drifox_rt_gateways_``——插件模块名用下划线拼接，点号分段匹配不到）。
@@ -136,11 +135,19 @@ def _match_prefix(name: str, prefixes: tuple[str, ...]) -> bool:
 def make_module_filter(include: tuple[str, ...], exclude: tuple[str, ...] = ()) -> Callable[[Any], bool]:
     """构造按模块名路由的 loguru filter（排除优先于包含）。"""
 
+    # 日志高峰期每行要经过所有分文件。前缀边界只在安装时展开一次。
+    included = frozenset(include)
+    excluded = frozenset(exclude)
+    starts = tuple(p if p.endswith("_") else p + "." for p in include)
+    stops = tuple(p if p.endswith("_") else p + "." for p in exclude)
+
     def _filter(record: Any) -> bool:
         name = record["name"]
-        if _match_prefix(name, exclude):
-            return False
-        return _match_prefix(name, include)
+        return (
+            isinstance(name, str)
+            and (name in included or name.startswith(starts))
+            and not (name in excluded or name.startswith(stops))
+        )
 
     return _filter
 
@@ -156,7 +163,7 @@ def _install_stdlib_logging_bridge() -> None:
 
     做法：把 root logger 的 handler 换成转发器，逐条转投 loguru。
     - 保留 ``record.name`` 作 loguru 的 ``name`` → 命中 LOG_ROUTES 分文件路由
-      （如 ``plugins.tool_runtime.toolkit.mcp_tools`` 仍进 mcp.log）；不命中任何前缀的第三方库
+      （如 ``plugins.tool_backend.toolkit.mcp_tools`` 仍进 mcp.log）；不命中任何前缀的第三方库
       日志落 all.log，符合本模块「无遗漏」设计目标。
     - 保留原始 levelname 与调用点（filename/lineno），便于溯源。
     - ``logging`` 侧不设级别上限（level=0 / setLevel(NOTSET)），由 loguru sink
@@ -180,7 +187,7 @@ def _install_stdlib_logging_bridge() -> None:
                 if level not in ("TRACE", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
                     level = "INFO"
                 # 用 patch 显式把原 logger 名写进 loguru 记录的 name 字段：
-                # 这样 LOG_ROUTES 的前缀匹配（plugins.tool_runtime.toolkit / plugins 等）对插件与
+                # 这样 LOG_ROUTES 的前缀匹配（plugins.tool_backend.toolkit / plugins 等）对插件与
                 # 第三方库同样生效；不命中任何前缀的记录落 all.log（本模块
                 # 「无遗漏」设计目标）。若不 patch，name 会是本模块名。
                 logger.patch(lambda r: r.update(name=record.name)).opt(exception=record.exc_info).log(
@@ -258,6 +265,60 @@ def _memoize_exception_formatter_lib_dirs() -> None:
     ExceptionFormatter._get_lib_dirs = staticmethod(_cached_lib_dirs)
 
 
+def _thread_file_context():
+    """独立安装日志的桌面进程用有界线程队列将文件输出交给后台。"""
+    from collections import deque
+    from multiprocessing.context import SpawnContext
+    from threading import Condition, Event, Lock
+
+    class FileLine(str):
+        record: dict
+
+    class FileQueue:
+        def __init__(self):
+            self._ready = Condition()
+            self._items = deque()
+            self._bytes = 0
+
+        def put(self, item: Any) -> None:
+            # 文件输出已完成格式化，按天轮转仍须使用日志发生时间。不能把插件对象、
+            # 异常栈或窗口送入后台线程，也不能改动其它 sink 可见的共享记录。
+            size = 0
+            if isinstance(item, str):
+                line = FileLine(item)
+                line.record = {"time": getattr(item, "record")["time"]}
+                item = line
+                size = sys.getsizeof(line)
+            # 保持 complete 和 remove 的控制消息顺序。超大行允许独占队列，不丢日志。
+            with self._ready:
+                while self._items and (len(self._items) >= 256 or self._bytes + size > 1024 * 1024):
+                    self._ready.wait()
+                self._items.append((item, size))
+                self._bytes += size
+                self._ready.notify_all()
+
+        def get(self):
+            with self._ready:
+                while not self._items:
+                    self._ready.wait()
+                item, size = self._items.popleft()
+                self._bytes -= size
+                self._ready.notify_all()
+                return item
+
+    class FileContext(SpawnContext):
+        def SimpleQueue(self) -> Any:
+            return FileQueue()
+
+        def Event(self) -> Any:
+            return Event()
+
+        def Lock(self) -> Any:
+            return Lock()
+
+    return FileContext()
+
+
 def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
     """配置全量日志 + 分系统日志 + 内存诊断日志。
 
@@ -312,10 +373,22 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
     _failed: list[str] = []
     _degraded: list[str] = []
     _skipped: list[str] = []
+    # 默认以 spawn 方式启动的桌面子进程各自安装日志。文件写入无需占用系统
+    # 信号量，也不必让主线程序列化整条记录。显式使用 fork 时仍保留跨进程队列。
+    file_context = None
+    if sys.platform in ("win32", "darwin"):
+        from inspect import signature
+        from multiprocessing import get_start_method
+
+        # 旧版 Loguru 会把未知参数转交给 open，保留其默认队列。
+        if get_start_method(allow_none=True) in (None, "spawn") and "context" in signature(logger.add).parameters:
+            file_context = _thread_file_context()
 
     def _add_sink(name: str, allow_sync: bool = True, **kwargs: Any) -> None:
         kwargs["diagnose"] = False  # 保留调用栈，不展开可能含凭据的局部变量。
         try:
+            if file_context is not None:
+                kwargs["context"] = file_context
             logger.add(**kwargs)
             return
         except Exception as exc:
@@ -328,6 +401,7 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
             _skipped.append(name)
             return
         # 走到这里说明 enqueue=True 不可用，退回同步 sink
+        kwargs.pop("context", None)
         kwargs["enqueue"] = False
         try:
             logger.add(**kwargs)

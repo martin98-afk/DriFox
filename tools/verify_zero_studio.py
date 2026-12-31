@@ -71,7 +71,18 @@ def drive(app, root):
     assert "label" in result["kinds"] and "草稿" not in str(result)
     assert any(node["id"] == "#toolTransparentBg" and node["box"] for node in result["nodes"]), result
     denied = yield from invoke_tool(chat, "qt_design", dict(action="inspect"), session="wrong")
-    assert not denied.success
+    assert not denied.success and "当前会话" in denied.error, denied.error
+    child = yield from invoke_tool(chat, "qt_design", dict(action="inspect"), subagent=True)
+    assert not child.success and "权限" in child.error, child.error
+    from concurrent.futures import ThreadPoolExecutor
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    desktop = CapabilityRegistry.get_instance().process_pool
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        grants = pool.submit(desktop.channel.call, "verify_studio_grants", scope=backend.tool_resources.scope_id)
+        while not grants.done():
+            yield 20
+        assert grants.result(), "其它工具插件未声明工坊操作，不能获得此能力"
     change = [
         dict(
             op="add",
@@ -215,9 +226,32 @@ def drive(app, root):
     box.redo()
     assert box.toPlainText() == draft
     tm.grab().save(str(root / "stage-restored.png"))
+    before_reload = yield from invoke_tool(chat, "qt_design", dict(action="inspect"))
+    assert before_reload.success, before_reload.error
+    # 只撤销前端发布，后端的工具入口仍存在，不能通过旧 capability 继续编辑。
+    assert reg.unload_plugin("desktop-studio")
+    assert reg.get_ui_module("desktop_customization") is None
+    withdrawn = yield from invoke_tool(chat, "qt_design", dict(action="inspect"))
+    assert not withdrawn.success and ("未加载" in withdrawn.error or "权限" in withdrawn.error), withdrawn.error
+    # 同一工具、同一执行器和会话重新接到新发布。旧 revision 不能匹配新 Scene。
+    assert reg.load_plugin("desktop-studio", root / "plugins/desktop-studio")
+    yield from wait(lambda: reg.get_ui_module("desktop_customization") is not None, "未重新加载工坊")
+    fresh = yield from invoke_tool(chat, "qt_design", dict(action="inspect"))
+    assert fresh.success and before_reload.data["revision"] < fresh.data["revision"] < (1 << 53), fresh.error
+    probe_steps = [dict(op="add", id="reload-probe", kind="label", target="desktop", place="float")]
+    stale_reload = yield from invoke_tool(chat, "qt_design", dict(action="apply", revision=before_reload.data["revision"], steps=probe_steps))
+    assert not stale_reload.success and "版本" in stale_reload.error, stale_reload.error
+    authorized = yield from invoke_tool(chat, "qt_design", dict(action="apply", revision=fresh.data["revision"], steps=probe_steps))
+    assert authorized.success and "reload-probe" in authorized.data["added"], authorized.error
+    removed_reload = yield from invoke_tool(chat, "qt_design", dict(action="undo", revision=authorized.data["revision"]))
+    assert removed_reload.success and "reload-probe" not in removed_reload.data["added"], removed_reload.error
+    assert reg.unload_plugin("desktop-studio")
+    assert chat.input_area is box and chat.backend is backend and box.toPlainText() == draft
     write(
         root / "result.json",
         json.dumps(
-            dict(pid=pid, same_process=pid == os.getpid(), native=True, rollback=99, rebuilt=True, design=redone.data)
+            dict(pid=pid, same_process=pid == os.getpid(), native=True, rollback=99, rebuilt=True, design=redone.data,
+                 denied_wrong_session=True, denied_child=True, denied_undeclared=True, denied_withdrawn=True,
+                 denied_stale_generation=True)
         ),
     )

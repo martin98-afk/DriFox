@@ -51,7 +51,7 @@ def test_prewarm_thread_after_models_dev_sync():
 
 def test_resolve_context_limit_importable_and_callable_in_thread():
     """导入路径 smoke：预热调用链在子线程可独立执行（真实函数、真实注册表）。"""
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_context_limit
+    from plugins.model_backend.core.modelmeta.model_capabilities import resolve_context_limit
 
     result = {}
 

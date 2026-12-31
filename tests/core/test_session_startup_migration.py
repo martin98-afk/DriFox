@@ -7,10 +7,10 @@ from contextlib import closing
 import pytest
 from PyQt5.QtCore import QEventLoop, QObject, QTimer
 
-from plugins.session_storage.store import serde
-from plugins.session_storage.store.session_store import SessionStore
+from plugins.storage_backend.store import serde
+from plugins.storage_backend.store.session_store import SessionStore
 from plugins.qt_frontend.utils import preheat
-from plugins.session_storage.utils.db_manager import DatabaseManager
+from plugins.storage_backend.utils.db_manager import DatabaseManager
 
 
 @pytest.fixture
@@ -206,3 +206,23 @@ def test_destroyed_owner_does_not_resume(qapp, monkeypatch):
     QTimer.singleShot(20, loop.quit)
     loop.exec_()
     assert callbacks == []
+
+
+def test_startup_io_falls_back_when_thread_unavailable(qapp, monkeypatch):
+    owner = QObject()
+    events = []
+
+    def refuse_start(thread):
+        assert thread.name == "startup-logging"
+        raise RuntimeError("无法启动工作线程")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", refuse_start)
+        preheat.run_startup_io(
+            owner,
+            lambda: events.append("logging"),
+            lambda: events.append("continue"),
+            lambda: events.append("error"),
+            name="startup-logging",
+        )
+    assert events == ["logging", "continue"]

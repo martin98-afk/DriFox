@@ -24,8 +24,8 @@ import sys
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.conversation.message_content import normalize_message
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.message_content import normalize_message
 from plugins.qt_frontend.widgets.message_card import extract_image_data_uris, plan_image_attachment_sources
 
 
@@ -71,7 +71,7 @@ def test_write_to_render_roundtrip():
     钉死"历史加载"路径的取值点 _render_message_to_card 中
     batch[0].get("_image_attachments")。
     """
-    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
+    from plugins.session_backend.core.conversation.message_content import group_messages_for_display
 
     s = ChatSession(name="t")
     s.add_user_message("看图", _image_attachments=["D:/a.png"])
@@ -171,32 +171,18 @@ def test_plan_invalid_input():
 # ==================== 发送链路：engine_kwargs 透传 ====================
 
 
-def _find_nested_func(class_node: ast.ClassDef, name: str) -> ast.FunctionDef | None:
-    """在类方法体内查找嵌套函数定义（如 _do_deferred_send）"""
-    for node in ast.walk(class_node):
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return node
-    return None
-
-
 def test_deferred_send_passes_image_attachments_to_engine():
     """回归（2026-09-02）：发送时漏传 _image_attachments → session 消息无标记，
     历史加载的会话用户气泡图片预览条永不显示。
 
     _finish_deferred_send 必须把 _image_attachments 放进 engine_kwargs，
-    engine 侧（_PreSendWorker）才能写入 session.add_user_message。
+    engine 侧（InputPreparation）才能写入 session.add_user_message。
     （2026-11-10：赋值自 _do_deferred_send 迁入 _finish_deferred_send
     （提交 71d29a1eb），断言锚点随迁。）
     """
-    from pathlib import Path
+    from tests.main_window_source import method_node
 
-    repo_root = Path(__file__).resolve().parent.parent.parent
-    src = (repo_root / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
-    tree = ast.parse(src, filename="main_widget.py")
-    class_node = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "OpenAIChatToolWindow")
-    finish = _find_nested_func(class_node, "_finish_deferred_send")
-    assert finish is not None, "未找到 _finish_deferred_send 方法"
-
+    finish = method_node("_finish_deferred_send")
     found = False
     for node in ast.walk(finish):
         if (
@@ -214,7 +200,14 @@ def test_deferred_send_passes_image_attachments_to_engine():
     # 链路守卫：_do_deferred_send 的两条出口（有图 emit _deferred_send_ready /
     # 无图直调 _finish_deferred_send）至少存在一条，防止将来再次搬空赋值后
     # 本用例锚点悬空而静默失效
-    deferred = _find_nested_func(class_node, "_do_deferred_send")
+    deferred = next(
+        (
+            node
+            for node in ast.walk(method_node("_on_send_clicked"))
+            if isinstance(node, ast.FunctionDef) and node.name == "_do_deferred_send"
+        ),
+        None,
+    )
     assert deferred is not None, "未找到 _do_deferred_send 嵌套函数"
     linked = any(
         isinstance(node, ast.Attribute) and node.attr in ("_finish_deferred_send", "_deferred_send_ready")

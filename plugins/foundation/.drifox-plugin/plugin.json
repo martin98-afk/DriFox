@@ -15,15 +15,16 @@
     "services": true
   },
   "capabilities": [
-    "service.conversation_engine:context_policy",
-    "service.conversation_engine:provider_profiles",
-    "service.conversation_engine:provider_registry",
-    "service.conversation_engine:request_control",
-    "service.conversation_engine:stream_sink",
+    "service.context_service:context_policy",
+    "service.model_service:provider_profiles",
+    "service.model_service:provider_registry",
+    "service.model_service:request_control",
+    "service.model_service:stream_sink",
     "service.extension_host:contribution_registry",
     "service.extension_host:host",
     "service.extension_host:host_service",
     "service.extension_host:manager",
+    "service.extension_host:apply_component_state",
     "service.extension_host:plugin_config_store",
     "service.extension_host:task_limits",
     "service.integrations:gateway_platform_registry",
@@ -31,9 +32,12 @@
     "service.integrations:provider_vault",
     "service.integrations:repository",
     "service.session_storage:session_records",
-    "service.tool_runtime:registry"
+    "service.tool_service:registry"
   ],
   "system_services": {
+    "process_pool": {
+      "exports": {"host": {"runtime": ["service.foundation:preference_owner"]}}
+    },
     "live_service_descriptors": ["dispatch.Event"],
     "sdk": {
       "DEFAULT_DARK_THEME": "configuration.DEFAULT_DARK_THEME",
@@ -56,6 +60,7 @@
       "estimate_tokens": "tokens.estimate_tokens",
       "extract_project_initials": "project_meta.extract_project_initials",
       "get_app_data_dir": "paths.get_app_data_dir",
+      "OAuthCache": "oauth_cache.OAuthCache",
       "get_local_skills": "resources.get_local_skills",
       "get_project_color": "project_meta.get_project_color",
       "get_skill_by_name": "resources.get_skill_by_name",

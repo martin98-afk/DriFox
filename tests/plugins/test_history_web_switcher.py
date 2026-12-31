@@ -55,6 +55,41 @@ def test_history_switcher(qtbot, monkeypatch):
             search.input.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowDown'}));
     """)
     qtbot.waitUntil(lambda: js("document.querySelector('.key-active')?._item.id") == "s20")
+    # 长列表按可视页移动；输入法组字、带修饰键和普通文本编辑不触发翻页。
+    assert js("""(() => {
+        const press = (key, extra = {}) => search.input.dispatchEvent(new KeyboardEvent('keydown', {key, ...extra}));
+        const before = activePosition, rows = Math.floor(host.clientHeight / rowHeight());
+        press('PageDown', {isComposing:true});
+        press('PageDown', {shiftKey:true});
+        if (activePosition !== before || rows <= 1) return false;
+        press('PageDown');
+        if (activePosition !== before + rows) return false;
+        press('PageUp');
+        return activePosition === before && document.activeElement === search.input;
+    })()""")
+    # 部分宿主只派发组字起止事件，方向键和 Esc 不一定带 isComposing。
+    assert js("""(() => {
+        const field = search.input, seq = contentSearchSeq, key = activeKey;
+        field.dispatchEvent(new Event('compositionstart'));
+        field.value = 'hui';
+        field.dispatchEvent(new Event('input'));
+        for (const k of ['ArrowDown', 'Enter', 'Escape'])
+            field.dispatchEvent(new KeyboardEvent('keydown', {key:k, bubbles:true}));
+        if (field.value !== 'hui' || !search.classList.contains('composing')) return false;
+        field.value = '';
+        field.dispatchEvent(new Event('compositionend'));
+        field.dispatchEvent(new Event('input'));
+        return query === '' && key === activeKey && contentSearchSeq === seq
+            && !search.classList.contains('composing') && document.activeElement === field;
+    })()""")
+    from PyQt5.QtCore import Qt
+
+    # 从 Qt 键盘入口穿过 Servo 宿主，不只验证 JS 分发的合成事件。
+    target = page.view.focusProxy() or page.view
+    qtbot.keyClick(target, Qt.Key_PageDown)
+    qtbot.waitUntil(lambda: js("activePosition > 21"))
+    qtbot.keyClick(target, Qt.Key_PageUp)
+    qtbot.waitUntil(lambda: js("activePosition === 20"))
     page.run_js("""
         search.input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', isComposing:true}));
         search.input.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}));
@@ -82,6 +117,25 @@ def test_history_switcher(qtbot, monkeypatch):
     page.emit("state", {"rows": {"s27": "", "s31": "question"}})
     qtbot.waitUntil(lambda: js("document.querySelector('.key-active')?._item.id") == "s31")
     assert js("list.items.length") == 1
+
+    # 未读和运行状态交叉更新。筛选集合未变时，保留其余行、光标及滚动位置。
+    assert js("""(() => {
+        applyStatePatch({unreadRows:Object.fromEntries(state.rows.map(row => [row.id, true]))});
+        setStatusFilter('unread');
+        for (let i = 0; i < 20; ++i)
+            search.input.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowDown'}));
+        const first = list.items[0], key = activeKey, top = host.scrollTop;
+        applyStatePatch({rows:{s20:'thinking'}, unreadRows:{s20:true}});
+        return [list.items[0] === first, list.items[20].state, activeKey === key, top > 0 && host.scrollTop === top];
+    })()""") == [True, "thinking", True, True]
+    qtbot.waitUntil(lambda: js("!!host.querySelector('.key-active .run-state.running')"))
+    assert js("""(() => {
+        applyStatePatch({unreadRows:{s0:false}});
+        const shifted = list.items[activePosition].id;
+        setStatusFilter('running');
+        applyStatePatch({rows:{s20:'streaming', s19:'error'}, unreadRows:{s20:false}});
+        return [shifted, list.items.length, list.items[0].id, list.items[0].state, list.items[0].unread];
+    })()""") == ["s20", 1, "s20", "streaming", False]
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
@@ -354,3 +408,149 @@ def test_search_refreshes_text_and_patches_offscreen_rows(qtbot, monkeypatch):
     page.emit("state", {"rows": {"s159": "question"}})
     qtbot.waitUntil(lambda: js("list.items[158].state === 'question'"))
     assert js("host.querySelector('.key-active')._item.id") == "s1"
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_search_composition_keeps_results_until_commit(qtbot, monkeypatch):
+    from PyQt5.QtGui import QInputMethodEvent
+    from PyQt5.QtWidgets import QApplication
+
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [{"session_id": f"s{i}", "title": title} for i, title in enumerate(("周报", "文档", "周末安排"))]
+    monkeypatch.setattr(web, "_api", {"session.history": {"list": lambda *args: records}}.get)
+    monkeypatch.setattr(web.HistoryPage, "_snapshot", staticmethod(dict))
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(300, 440)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("!!host.querySelector('.history')"), timeout=10000)
+    page.open_search()
+    qtbot.waitUntil(lambda: js("document.activeElement === search.input && list.items.length === 3"))
+    js("window.current = host.querySelector('.key-active'); window.seq = contentSearchSeq")
+    target = page.view.focusProxy() or page.view
+    for term in ("zh", "zhou"):
+        QApplication.sendEvent(target, QInputMethodEvent(term, []))
+        qtbot.waitUntil(lambda: js(f"search.input.value === '{term}'"))
+        assert js("query === '' && current.isConnected && seq === contentSearchSeq && list.items.length === 3")
+    event = QInputMethodEvent()
+    event.setCommitString("周")
+    QApplication.sendEvent(target, event)
+    qtbot.waitUntil(lambda: js("query === '周' && list.items.length === 2"))
+    assert js("!search.classList.contains('composing') && contentSearchSeq === seq + 1")
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_search_button_toggles_embedded_search(qtbot, monkeypatch):
+    """侧栏搜索按钮：一次点击打开，再点关闭；/ 打开后按钮同样按当前态收起。"""
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [{"session_id": "s0", "title": "会话 0", "preview": "摘要"}]
+    monkeypatch.setattr(web, "_api", {"session.history": {"list": lambda *args: records}}.get)
+    monkeypatch.setattr(web.HistoryPage, "_snapshot", staticmethod(dict))
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(300, 440)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("!!host.querySelector('.history')"), timeout=10000)
+    assert js("[searchTop === null, head.style.display]") == [True, "none"]
+
+    page.open_search()
+    qtbot.waitUntil(lambda: js("searchTop !== null && head.style.display === ''"))
+
+    page.open_search()
+    qtbot.waitUntil(lambda: js("searchTop === null && head.style.display === 'none'"))
+
+    # `/` 直接打开搜索后，再触发侧栏按钮（open-search）应按当前态收起。
+    js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'/'}))")
+    qtbot.waitUntil(lambda: js("searchTop !== null && head.style.display === ''"))
+    page.open_search()
+    qtbot.waitUntil(lambda: js("searchTop === null && head.style.display === 'none'"))
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_history_web_elastic_edges(qapp, qtbot, monkeypatch):
+    """在真实 WebView 上滚动，虚拟列表、搜索栏和归档入口各自保持原来的坐标。"""
+    from PyQt5.QtCore import QPoint, Qt
+    from PyQt5.QtGui import QWheelEvent
+
+    from plugins.qt_frontend.utils.motion import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [{"session_id": f"s{i}", "project": "示例", "title": f"会话 {i}"} for i in range(500)]
+    monkeypatch.setattr(web, "_api", {"session.history": {"list": lambda *a: list(records)}}.get)
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(300, 540)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("list.isVirtual() && !!host.querySelector('.history')"), timeout=10000)
+    view = page.view.focusProxy()
+    pos = view.rect().center()
+
+    def wheel(dy, phase=Qt.ScrollUpdate, *, mouse=False):
+        pixel, angle = (QPoint(), QPoint(0, dy)) if mouse else (QPoint(0, dy), QPoint())
+        event = QWheelEvent(pos, view.mapToGlobal(pos), pixel, angle, Qt.NoButton, Qt.NoModifier, phase, False)
+        qapp.sendEvent(view, event)
+
+    def geometry():
+        return js(
+            "[host.scrollTop, host.scrollHeight, head.getBoundingClientRect().top, foot.getBoundingClientRect().top]"
+        )
+
+    def top():
+        return view._wheel_spring.shift
+
+    js("openSearch(); host.scrollTop=0")
+    qtbot.waitUntil(lambda: js("head.getBoundingClientRect().height > 0 && host.scrollHeight > 5000"))
+    qtbot.wait(180)
+    start, origin = geometry(), top()
+    fixed = js("host.getBoundingClientRect().top")
+    overlay = page._run_state_overlay
+    page.emit("state", {"rows": {"s2": "thinking", "s5": "question"}})
+    qtbot.waitUntil(lambda: len(overlay._items) == 2)
+    # 同一 JS 任务内回位后立即再拉，保证上一次恢复坐标的 RPC 还没回执。
+    # 右栏随页面平移时，Qt 不能在原位同时保留运行环和等待点。
+    js("""
+        host.dispatchEvent(new Event('drifox-elastic-start'));
+        host.dispatchEvent(new Event('drifox-elastic-end'));
+        host.dispatchEvent(new Event('drifox-elastic-start'));
+    """)
+    wheel(60)
+    qtbot.waitUntil(lambda: top() > origin)
+    assert not overlay._items
+    assert geometry() == start
+    assert js("host.getBoundingClientRect().top") == fixed
+    assert view._wheel_spring.rect.top() == round(fixed)
+    assert view._wheel_spring.rect.bottom() < start[-1]
+    wheel(0, Qt.ScrollEnd)
+    qtbot.waitUntil(lambda: top() == origin and len(overlay._items) == 2)
+    wheel(-60)
+    qtbot.waitUntil(lambda: js("host.scrollTop") == 60)
+    js("host.scrollTop=host.scrollHeight")
+    qtbot.wait(200)
+    end = geometry()
+    assert js("host.scrollTop + host.clientHeight >= host.scrollHeight - 1")
+    wheel(-64)
+    qtbot.waitUntil(lambda: top() < origin)
+    assert geometry() == end
+    assert js("host.classList.contains('run-state-scrolling')")
+    pulled = top()
+    wheel(6)
+    qtbot.waitUntil(lambda: top() == pulled + 6)
+    assert geometry() == end
+    wheel(0, Qt.ScrollEnd)
+    qtbot.waitUntil(lambda: top() == origin and js("!host.classList.contains('run-state-scrolling')"))
+    assert top() == origin and geometry() == end
+    wheel(-120, Qt.NoScrollPhase, mouse=True)
+    qtbot.waitUntil(lambda: top() < origin)
+    qtbot.waitUntil(lambda: top() == origin)
+    assert geometry() == end
+    wheel(-50)
+    qtbot.waitUntil(lambda: top() < origin)
+    js("closeSearch()")
+    qtbot.waitUntil(lambda: top() == origin and view._wheel_spring.rect.isEmpty())

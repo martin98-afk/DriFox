@@ -149,8 +149,10 @@ class WebUIPage(QWidget):
     def _create_view(self) -> None:
         self._view = WebView(self)
         self._layout.addWidget(self._view, 1)
-        self._channel = QWebChannel(self)
+        # 通道和桥只属于当前文档。挂起销毁视图时一并释放待发数据。
+        self._channel = QWebChannel(self._view)
         self._bridge = WebUIBridge(self)
+        self._bridge.setParent(self._channel)
         self._channel.registerObject(CHANNEL_OBJECT, self._bridge)
         self._view.page().setWebChannel(self._channel)
         self._view.loadFinished.connect(self._on_load_finished)
@@ -165,8 +167,14 @@ class WebUIPage(QWidget):
         self._loading = False
         self._pending_load = False
         view, self._view = self._view, None
+        if self._bridge is not None:
+            self._bridge.reset()
         self._bridge = None
         self._channel = None
+        try:
+            view.loadFinished.disconnect(self._on_load_finished)
+        except (RuntimeError, TypeError):
+            pass
         try:
             view.setParent(None)
             view.deleteLater()

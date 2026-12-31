@@ -131,3 +131,19 @@ def test_preview_span_does_not_push_badge_to_right(monkeypatch):
     js = page.calls[-1]
     assert "flex: 0 1 auto" in js, "预览 span 应可收缩但不撑满，让徽标紧跟文字"
     assert "flex: 1 1 auto" not in js, "预览 span 不得撑满剩余空间"
+
+
+def test_removed_preview_can_be_injected_again(monkeypatch):
+    card = _make_card(monkeypatch)
+    card.update_tool_streaming(TOOL_ID, "read", {"path": "a"})
+    card.finish_tool_streaming(TOOL_ID, "read", {"path": "a"})
+    card.remove_tool_streaming(TOOL_ID)
+    assert not card._tool_streaming_preview_cache
+    viewer = getattr(card, "viewer", None)
+    assert isinstance(viewer, _ViewerStub)
+    calls = len(viewer.page().calls)
+    card.update_tool_streaming(TOOL_ID, "read", {"path": "a"})
+    assert len(viewer.page().calls) == calls + 1
+    card.update_tool_streaming("other", "read", {"path": "b"})
+    card.append_tool_result(tool_name="read", result="ok", tool_call_id=TOOL_ID)
+    assert set(card._tool_streaming_preview_cache) == {("other", False)}

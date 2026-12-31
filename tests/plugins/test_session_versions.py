@@ -6,14 +6,14 @@ from dataclasses import replace
 import pytest
 
 from drifox_zero import turns
-from plugins.conversation_engine.core.conversation import events as ev
-from plugins.conversation_engine.core.conversation.service import ConversationService
+from plugins.session_events import events as ev
+from plugins.session_backend.core.conversation.service import ConversationService
 from plugins.extension_host.managers.plugin_manager import (
     _assert_writable_plugin_target,
     _resolve_system_plugin_dir,
     _standalone_ui,
 )
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 
@@ -88,7 +88,7 @@ def test_packaged_watch_root_and_read_only_guard_use_real_path(tmp_path, monkeyp
 def test_simple_windows_are_identified_without_import(tmp_path):
     entry = tmp_path / "ui/__init__.py"
     entry.parent.mkdir()
-    source = 'raise RuntimeError()\ndef register_ui(r):\n    r.register_window("x","view",Window,title="Hello")\n'
+    source = 'raise RuntimeError()\ndef register_ui(r):\n    r["ui.slots"]("register",slot="window",entry_id="view",widget_class=Window,title="Hello")\n'
     write(entry, source)
     assert _standalone_ui(tmp_path, "x") == {"windows": [{"id": "view", "title": "Hello"}]}
     write(entry, source + '    r.register_message_factory("x","view",factory)\n')
@@ -139,7 +139,7 @@ def test_ui_startup_yields_on_cumulative_cost(monkeypatch, qapp):
         _release_welcome_build_hold=lambda: None,
     )
     window._load_ui_plugins_step = partial(main_widget.OpenAIChatToolWindow._load_ui_plugins_step, window)
-    monkeypatch.setattr(dependencies, "extensions_manager", lambda: SimpleNamespace(load_ui_if_current=load))
+    monkeypatch.setattr(dependencies, "ui_startup", SimpleNamespace(load=load))
     monkeypatch.setattr(main_widget, "time", SimpleNamespace(perf_counter=lambda: now[0]))
     monkeypatch.setattr(main_widget, "QTimer", SimpleNamespace(singleShot=lambda ms, cb: pending.append(cb)))
     window._load_ui_plugins_step([(i, None) for i in range(5)], 0, 0, lambda: calls.append("done"))
@@ -154,7 +154,7 @@ def test_live_stream_shared_commit_and_rollback(monkeypatch):
 
     from drifox_zero import live
     from drifox_zero.loaders.live_source import ReloadTransaction
-    from plugins.conversation_engine.core.conversation.runtime import SessionStream
+    from plugins.session_backend.core.conversation.runtime import SessionStream
 
     monkeypatch.setattr(live, "_handles", WeakSet())
     service = ConversationService(dispatcher=lambda *_: None)
@@ -199,7 +199,7 @@ def test_stream_writer_waits_for_failed_publication(monkeypatch):
 
     from drifox_zero import live
     from drifox_zero.loaders.live_source import ReloadTransaction
-    from plugins.conversation_engine.core.conversation.runtime import SessionStream
+    from plugins.session_backend.core.conversation.runtime import SessionStream
 
     class Updated(SessionStream):
         LIVE_SCHEMA = 2
@@ -225,8 +225,8 @@ def test_stream_writer_waits_for_failed_publication(monkeypatch):
 
 
 def test_provider_and_agent_versions_respect_revocation(monkeypatch):
-    from plugins.conversation_engine.core.conversation.agent import AgentManager
-    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.session_backend.core.conversation.agent import AgentManager
+    from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
     monkeypatch.setattr(AgentManager, "_load_agents", lambda _: None)
     agents = AgentManager()

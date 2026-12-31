@@ -3,14 +3,14 @@
 
 覆盖式替换：注册 id="openai" 的自定义 serializer（模拟 user 根覆盖 system 默认）
 → messages_to_api 序列化路径走自定义实现；unregister_source 卸载后回退系统默认。
-热重载：serializers reloader 已登记；ensure_serializer_watcher 扫描系统插件目录
+热重载：serializers reloader 已登记；ensure_runtime_watcher 扫描系统插件目录
 注册默认 openai。
 """
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import message_content as mc
-from plugins.conversation_engine.contracts.message_serializer import SerializeContext, SerializeResult
+from plugins.session_backend.core.conversation import message_content as mc
+from plugins.model_backend.contracts.message_serializer import SerializeContext, SerializeResult
 
 
 class _UpperSerializer:
@@ -34,7 +34,7 @@ class _UpperSerializer:
 
 @pytest.fixture()
 def fresh_serializer_registry(monkeypatch):
-    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
+    from plugins.model_backend.registries.serializer_registry import SerializerRegistry
 
     reg = SerializerRegistry()
     monkeypatch.setattr(SerializerRegistry, "get_instance", staticmethod(lambda: reg))
@@ -71,25 +71,27 @@ def test_plugin_overrides_default_serializer(fresh_serializer_registry, fresh_st
 
 
 def test_serializer_watcher_scans_system_plugin(fresh_serializer_registry, fresh_storage_registry):
-    """ensure_serializer_watcher → 扫描 plugins/system-serializers/serializers/ → 注册默认 openai"""
-    from plugins.extension_host.loaders.runtime_component_loader import ensure_serializer_watcher
+    """ensure_runtime_watcher → 扫描 plugins/system-serializers/serializers/ → 注册默认 openai"""
+    from plugins.extension_host.loaders.runtime_component_loader import ensure_runtime_watcher
 
-    watcher = ensure_serializer_watcher()
+    watcher = ensure_runtime_watcher("serializers")
     assert watcher is not None
-    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
+    from plugins.model_backend.registries.serializer_registry import SerializerRegistry
 
     reg = SerializerRegistry.get_instance()
     assert "openai" in reg.serializers()
     # 幂等：二次调用返回同一 watcher
-    assert ensure_serializer_watcher() is watcher
+    assert ensure_runtime_watcher("serializers") is watcher
 
 
 def test_builtin_reloaders_cover_serializers():
     """内置 reloader 注册表包含 serializers（热重载分派链）"""
-    from plugins.extension_host.builtin_reloaders import _reload_serializers  # noqa: F401
-    from plugins.extension_host.builtin_reloaders import RELOADED_COMPONENTS
+    from drifox_zero.kernel import ComponentReloaderRegistry
+    from plugins.extension_host.builtin_reloaders import register_builtin_reloaders
 
-    assert "serializers" in RELOADED_COMPONENTS
+    registry = ComponentReloaderRegistry()
+    register_builtin_reloaders(registry)
+    assert "serializers" in registry.known_components()
 
 
 def test_reloader_dispatch_serializers(plugin_reload_host):

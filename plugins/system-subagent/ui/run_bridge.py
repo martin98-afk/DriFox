@@ -18,13 +18,10 @@ from drifox_zero.sdk import use
 from loguru import logger
 from PyQt5.QtCore import QObject, QTimer
 
-extensions_capabilities = use("service.extension_host:capabilities")
+from .host import _alive, sync_window_bindings
+from .run_panel import register_panel_created_hook, unregister_panel_created_hook
 
-try:  # 无包上下文（测试按单文件加载本模块）时钩子不可用，退回仅运行态投影
-    from .run_panel import register_panel_created_hook, unregister_panel_created_hook
-except ImportError:  # pragma: no cover - 仅单文件加载路径
-    register_panel_created_hook = None  # type: ignore[assignment]
-    unregister_panel_created_hook = None  # type: ignore[assignment]
+extensions_capabilities = use("service.extension_host:capabilities")
 
 PANEL_ID = "subagent_run"
 _SELF_PLUGIN = "system-subagent"
@@ -43,28 +40,17 @@ _PHASE_LABELS = {
 }
 
 
-def _alive(widget: Any) -> bool:
-    """widget 是否存活（已 deleteLater 的 wrapper 一律按不存活处理）"""
-    if widget is None:
-        return False
-    try:
-        from PyQt5 import sip
-
-        return not sip.isdeleted(widget)
-    except Exception:
-        return True
-
-
 class _Binding:
     """单个窗口的 manager 绑定：连接表 + 宿主引用"""
 
-    __slots__ = ("window_id", "main_widget", "manager", "connections")
+    __slots__ = ("window_id", "main_widget", "manager", "connections", "releases")
 
     def __init__(self, window_id: str, main_widget: Any, manager: Any):
         self.window_id = window_id
         self.main_widget = main_widget
         self.manager = manager
         # 管理器与运行中的执行器可以比本次 UI 加载活得更久，按任务单独撤销订阅。
+        self.releases = {}
         self.connections: Dict[str, List[Tuple[Any, str, Any]]] = {}
 
     def connect(self, source, name: str, slot, task_id: str = "") -> None:
@@ -79,6 +65,8 @@ class _Binding:
             logger.warning(f"[system-subagent] 信号连接失败 {signal}")
 
     def disconnect(self, task_id: str) -> None:
+        if release := self.releases.pop(task_id, None):
+            release()
         for source, name, slot in self.connections.pop(task_id, []):
             try:
                 if _alive(source):
@@ -110,9 +98,8 @@ class SubAgentRunBridge(QObject):
 
     def start(self) -> None:
         """启动心跳并立刻做一次扫描（插件在窗口已就绪时加载，别等 1s）。"""
-        if register_panel_created_hook is not None:
-            self._panel_hook = self._wire_panel
-            register_panel_created_hook(self._panel_hook)
+        self._panel_hook = self._wire_panel
+        register_panel_created_hook(self._panel_hook)
         self._sync_windows()
         self._heartbeat.start()
 
@@ -125,7 +112,7 @@ class SubAgentRunBridge(QObject):
         self._tasks.clear()
         self._task_rows.clear()
         hook, self._panel_hook = self._panel_hook, None
-        if hook is not None and unregister_panel_created_hook is not None:
+        if hook is not None:
             unregister_panel_created_hook(hook)
         try:
             self._registry.detach_card_inline_panel(PANEL_ID)
@@ -134,35 +121,18 @@ class SubAgentRunBridge(QObject):
 
     # ── 窗口扫描与绑定 ──
 
-    def _iter_windows(self):
-        """遍历存活窗口：优先用注册表的窗口表（system-timer 同款先例）。"""
-        windows = getattr(self._registry, "_window_main_widgets", None) or {}
-        for window_id, mw in list(windows.items()):
-            if _alive(mw):
-                yield window_id, mw
+    def _sync_window(self, window_id: str, mw: Any) -> None:
+        manager = self._host.manager_for(window_id)
+        binding = self._bindings.get(window_id)
+        if binding is not None:
+            if binding.manager is manager and binding.main_widget is mw:
+                return
+            self._unbind(self._bindings.pop(window_id))
+        if manager is not None:
+            self._bind(window_id, mw, manager)
 
     def _sync_windows(self) -> None:
-        """心跳：窗口增减 / manager 变更时重建绑定。"""
-        seen = set()
-        try:
-            for window_id, mw in self._iter_windows():
-                seen.add(window_id)
-                manager = self._host.manager_for(window_id)
-                binding = self._bindings.get(window_id)
-                if binding is not None and (binding.manager is manager and binding.main_widget is mw):
-                    continue
-                if binding is not None:
-                    self._unbind(binding)
-                    self._bindings.pop(window_id, None)
-                if manager is not None:
-                    self._bind(window_id, mw, manager)
-        except Exception as e:  # noqa: BLE001 - 心跳异常不能打断 UI
-            logger.warning(f"[system-subagent] 运行面板窗口同步失败: {e}")
-
-        # 窗口已关闭：解绑（面板随卡片一起销毁）
-        for window_id in [wid for wid in self._bindings if wid not in seen]:
-            self._unbind(self._bindings.pop(window_id, None))
-
+        sync_window_bindings(self._registry, self._bindings, self._sync_window, self._unbind)
         try:
             self._flush_window_tasks()
         except Exception as e:  # noqa: BLE001 - 补投影异常不能打断心跳
@@ -174,17 +144,7 @@ class SubAgentRunBridge(QObject):
         mw = binding.main_widget if binding is not None else None
         if not _alive(mw):
             return ""
-        backend = getattr(mw, "backend", None)
-        if backend is None:
-            return ""
-        sid = str(getattr(backend, "_ui_session_id", "") or "")
-        if sid:
-            return sid
-        try:
-            session = backend.get_current_session()
-        except Exception:  # noqa: BLE001
-            session = None
-        return str(getattr(session, "session_id", "") or "")
+        return self._host.current_session_id(window_id)
 
     def _flush_window_tasks(self) -> None:
         """心跳补投影：窗口切回任务所属会话后，把挂起的行/完成态补到当前卡片。
@@ -192,24 +152,23 @@ class SubAgentRunBridge(QObject):
         只处理「任务所属会话 == 窗口当前会话」的记录，避免在当前会话卡片上
         无端创建空面板；跨会话完成的记录在此处收尾后出表。
         """
-        for window_id in list(self._bindings):
-            current_sid = self._window_session_id(window_id)
-            if not current_sid:
+        sessions = {}
+        for task_id, rec in list(self._tasks.items()):
+            window_id = rec.get("window_id")
+            if window_id not in self._bindings:
                 continue
-            for task_id, rec in list(self._tasks.items()):
-                if rec.get("window_id") != window_id:
-                    continue
-                if str(rec.get("session_id") or "") != current_sid:
-                    continue
-                panel = self._panel_or_project(window_id, task_id)
-                if panel is None:
-                    continue
-                if rec.get("finished"):
-                    try:
-                        panel.finish_task(self._row_key(task_id), bool(rec.get("success", True)))
-                    except RuntimeError, AttributeError:
-                        pass
-                    self._tasks.pop(task_id, None)
+            if window_id not in sessions:
+                sessions[window_id] = self._window_session_id(window_id)
+            current_sid = sessions[window_id]
+            if not current_sid or str(rec.get("session_id") or "") != current_sid:
+                continue
+            panel = self._panel_or_project(window_id, task_id)
+            if panel is not None and rec.get("finished"):
+                try:
+                    panel.finish_task(self._row_key(task_id), bool(rec.get("success", True)))
+                except RuntimeError, AttributeError:
+                    pass
+                self._tasks.pop(task_id, None)
 
     def _bind(self, window_id: str, main_widget: Any, manager: Any) -> None:
         binding = _Binding(window_id, main_widget, manager)
@@ -229,19 +188,13 @@ class SubAgentRunBridge(QObject):
         logger.debug(f"[system-subagent] 运行面板已绑定窗口 {window_id}")
 
         # 先订阅，再补当前任务。UI 热重载只会创建新桥，不会重发 task_started。
-        for task_id, executor in list(getattr(manager, "_running_tasks", {}).items()):
-            self._on_task_started(
-                window_id,
-                task_id,
-                getattr(executor, "agent_name", ""),
-                getattr(executor, "task_description", ""),
-                restore=True,
-            )
+        for task_id, task in manager.running_snapshot().items():
+            self._on_task_started(window_id, task_id, task["agent"], task["description"], restore=True)
 
     def _unbind(self, binding: Optional[_Binding]) -> None:
         if binding is None:
             return
-        for key in list(binding.connections):
+        for key in binding.connections.keys() | binding.releases.keys():
             binding.disconnect(key)
         for task_id, task in list(self._tasks.items()):
             if task["window_id"] == binding.window_id:
@@ -254,26 +207,6 @@ class SubAgentRunBridge(QObject):
         """task_id → 面板行 key（同子线程续聊沿用 thread_id，缺省 task_id 自身）。"""
         return self._task_rows.get(task_id, task_id)
 
-    def _thread_id_for_task(self, manager: Any, task_id: str) -> str:
-        """任务所属子线程 id；取不到（无 thread_store 的旧路径/替身）回退 task_id。"""
-        mapping = getattr(manager, "_task_thread_ids", None)
-        if mapping is not None:
-            try:
-                tid = str(mapping.get(task_id) or "")
-            except Exception:  # noqa: BLE001 - 映射读取失败按独立线程
-                tid = ""
-            if tid:
-                return tid
-        store = getattr(manager, "thread_store", None)
-        if store is not None:
-            try:
-                tid = str(store.thread_for_turn(task_id) or "")
-            except Exception:  # noqa: BLE001 - 存储查询失败按独立线程
-                tid = ""
-            if tid:
-                return tid
-        return task_id
-
     def _on_task_started(
         self, window_id: str, task_id: str, agent_name: str, task_description: str, *, restore: bool = False
     ) -> None:
@@ -281,23 +214,13 @@ class SubAgentRunBridge(QObject):
         if binding is None or task_id in self._tasks:
             return
         manager = binding.manager
-        executor = getattr(manager, "_running_tasks", {}).get(task_id)
-        if restore and executor is None:
+        task = manager.task_snapshot(task_id, progress=restore)
+        if restore and task is None:
             return
-
-        model_name = ""
-        if executor is not None:
-            llm_cfg = getattr(executor, "llm_config", {}) or {}
-            model_name = str(llm_cfg.get("模型名称", "") or llm_cfg.get("model", "") or "")
-
-        # 任务所属会话：优先任务锁定值（execute_task 写入 executor），拿不到回退窗口当前会话
-        session_id = str(getattr(executor, "_task_session_id", "") or "") if executor is not None else ""
-        if not session_id:
-            session_id = self._window_session_id(window_id)
-
-        # 行身份 = 子线程 id：追问/重试/恢复换 task_id 但沿用 thread_id，
-        # 归到同一行更新状态，不新增子代理行。
-        row_key = self._thread_id_for_task(manager, task_id)
+        task = task or {}
+        model_name = task.get("model", "")
+        session_id = task.get("session") or self._window_session_id(window_id)
+        row_key = task.get("thread") or task_id
         self._task_rows[task_id] = row_key
         if len(self._task_rows) > _MAX_TASK_ROWS:
             for stale in list(self._task_rows)[: _MAX_TASK_ROWS // 2]:
@@ -307,7 +230,7 @@ class SubAgentRunBridge(QObject):
             "window_id": window_id,
             "session_id": session_id,
             "row_key": row_key,
-            "agent_name": getattr(executor, "display_name", "") or agent_name,
+            "agent_name": task.get("agent") or agent_name,
             "description": task_description,
             "model_name": model_name,
             "tool_count": 0,
@@ -318,53 +241,27 @@ class SubAgentRunBridge(QObject):
             "phase_detail": "",
             "status": "",
             # 计时基线（优先 executor 真起点）：迁卡后新行按此回拨，耗时连续不归零
-            "started_at": float(getattr(executor, "start_time", None) or time.time()),
+            "started_at": float(task.get("started") or time.time()),
         }
 
-        if executor is not None:
-            binding.connect(
-                executor,
-                "tool_call_started",
-                lambda tid, name, args: self._on_tool_call(window_id, tid),
+        if task:
+            release = manager.subscribe_task(
                 task_id,
+                tool_call_started=lambda tid, name, args: self._on_tool_call(window_id, tid),
+                token_usage_updated=lambda tid, pt, ct, tt: self._on_token_usage(window_id, tid, tt),
+                retry_status=lambda tid, msg: self._on_retry_status(window_id, tid, msg),
+                activity_updated=lambda tid, phase, detail: self._on_activity_updated(window_id, tid, phase, detail),
             )
-            binding.connect(
-                executor,
-                "token_usage_updated",
-                lambda tid, pt, ct, tt: self._on_token_usage(window_id, tid, tt),
-                task_id,
-            )
-            binding.connect(
-                executor,
-                "retry_status",
-                lambda tid, msg: self._on_retry_status(window_id, tid, msg),
-                task_id,
-            )
-            binding.connect(
-                executor,
-                "activity_updated",
-                lambda tid, phase, detail: self._on_activity_updated(window_id, tid, phase, detail),
-                task_id,
-            )
+            if release:
+                binding.releases[task_id] = release
             if restore:
-                self._restore_progress(task_id, executor)
+                phase, detail = task["phase"], task["detail"]
+                self._tasks[task_id].update(
+                    phase=phase, phase_detail=detail, status=detail or _PHASE_LABELS.get(phase, phase),
+                    tool_count=task["tools"], context=task["context"],
+                )
 
         self._project(window_id, task_id)
-
-    def _restore_progress(self, task_id: str, executor: Any) -> None:
-        """只读取在途任务的摘要，不查询日志或发起新任务。"""
-        rec = self._tasks[task_id]
-        phase = getattr(executor, "_activity_phase", "")
-        detail = getattr(executor, "_activity_detail", "")
-        rec.update(phase=phase, phase_detail=detail, status=detail or _PHASE_LABELS.get(phase, phase))
-        summary = getattr(executor, "get_summary", None)
-        if callable(summary):
-            try:
-                info = summary()
-                rec["tool_count"] = int(info.get("tool_call_count") or 0)
-                rec["context"] = str(info.get("context_usage") or "")
-            except Exception as exc:
-                logger.debug(f"[system-subagent] 恢复运行摘要失败 {task_id}: {exc}")
 
     def _on_tool_call(self, window_id: str, task_id: str) -> None:
         rec = self._tasks.get(task_id)
@@ -435,14 +332,7 @@ class SubAgentRunBridge(QObject):
         binding = self._bindings.get(window_id)
         if binding is not None:
             binding.disconnect(task_id)
-            # 主程序的归档槽（mark_task_finished）会先把 executor 从 _running_tasks
-            # 弹出，槽序在主程序之后时读不到 executor；先查归档表里的 error。
-            entry = getattr(binding.manager, "_finished_tasks", {}).get(task_id) or {}
-            error = entry.get("error")
-            if not error:
-                executor = getattr(binding.manager, "_running_tasks", {}).get(task_id)
-                error = getattr(executor, "_execution_error", None) if executor else None
-            success = not error
+            success = not binding.manager.task_failed(task_id)
         rec["finished"] = True
         rec["success"] = success
         panel = self._panel_or_project(window_id, task_id)

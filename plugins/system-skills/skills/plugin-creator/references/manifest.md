@@ -233,6 +233,29 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 
 | 能力 ID | 说明 | surfaces |
 |---|---|---|
+| `runtime.register` | runtime_service 在 agent_runtimes 入口提供的临时注册方法 | runtime |
+| `context.budget.register` | context_service 在 budget_resolvers 入口提供的临时注册方法 | runtime |
+| `context.tier.register` | context_service 在 context_tiers 入口提供的临时注册方法 | runtime |
+| `session.engine.register` | session_service 在 engines 入口提供的临时注册方法 | runtime |
+| `gateway.register` | integrations 在 gateways 入口提供的临时注册方法 | runtime |
+| `session.implementation.register` | session_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `runtime.implementation.register` | runtime_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `model.implementation.register` | model_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `tool.implementation.register` | tool_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `hook.implementation.register` | hook_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `context.implementation.register` | context_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `event.implementation.register` | event_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `permission.implementation.register` | permission_service 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `storage.implementation.register` | session_storage 仅向声明对应实现契约的系统插件临时开放 | runtime |
+| `hook.policy.register` | hook_service 在 hook_policies 入口提供的临时注册方法 | runtime |
+| `runtime.policy.register` | runtime_service 在 loop_policies 入口提供的临时注册方法 | runtime |
+| `model.adapter.register` | model_service 在 model_adapters 入口提供的临时注册方法 | runtime |
+| `model.provider.register` | model_service 在 providers 入口提供的临时注册方法 | runtime |
+| `model.serializer.register` | model_service 在 serializers 入口提供的临时注册方法 | runtime |
+| `storage.register` | session_storage 在 storages 入口提供的临时注册方法 | runtime |
+| `model.stream.register` | model_service 在 stream_sinks 入口提供的临时注册方法 | runtime |
+| `tool.provider.register` | tool_service 在 tools 入口提供的临时注册方法 | runtime |
+| `model.transport.register` | model_service 在 transports 入口提供的临时注册方法 | runtime |
 | `model.metadata` | 当前模型 provider/名称/上下文/能力元数据 | ui, tool |
 | `model.schema` | 指定 agent 视角的工具 schema | ui, tool |
 | `model.config` | **完整模型配置（含已解密明文 API key）** | ui, tool |
@@ -261,24 +284,37 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `input.subscribe` | 订阅输入框编辑和补全事件 | **ui** |
 | `input.suggest` | 在空输入框提供可采纳的续写建议 | **ui** |
 | `input.write` | 写入输入框文本 | **ui** |
-| `agent.read` | agent 列表/提示词/管理器 | ui, tool |
+| `input.attach` | 向绑定窗口草稿添加已有本地文件，不发送消息 | ui |
+| `agent.read` | 直接使用查询对象，例如 `pool["agent.read"].list_agents()`。查询返回角色定义的副本 | ui, tool |
 | `subagent.run` | 派生子智能体 | tool |
+| `runtime.executor.register` | 在自定义子代理执行器入口登记本插件实现（仅入口有效） | runtime |
+| `runtime.turn.metrics` | 按会话 ID 和轮次 ID 读取脱敏统计快照，找不到时返回 `None` | ui |
+| `runtime.turn.describe` | 按会话 ID 和轮次 ID 查询运行时标识、名称和轮次状态 | ui |
+| `runtime.turn.subscribe` | 订阅单轮统计变化并返回退订函数。收到终态或插件卸载时自动退订 | ui |
+| `runtime.session.metrics` | 按会话 ID 汇总轮次、请求、输出量、工具调用和权限检查次数 | ui |
+| `interaction.entry.register` | 受信随包装配时登记当前插件启动入口（仅入口事务有效） | runtime |
 | `workdir.read` / `workdir.write` | 工作目录读 / 切换 | ui（read 含 tool） |
 | `project.read` / `project.write` | 项目读（当前/清单/元数据/根目录）/ 写（切换·新建·归档·导入导出·拖拽） | ui |
 | `project.roots` | 读取已打开窗口的项目根路径，优先当前窗口 | ui |
+| `project.workspace_dialog` | 打开当前项目的工作区设置，由用户选择并确认路径。临时对话和非当前项目不可用 | ui |
 | `project.workdir` | **写库式**切换项目工作目录（关键文档登记 + 持久化 + 根目录标记恢复）；与 `workdir.write`（会话内）互补 | ui |
 | `branch.refresh` | 失效分支检测缓存并刷新标题栏分支标签 | ui |
 | `theme.read` | 主题 id/名称/配色/字体/字号 | ui |
-| `tool.read` / `tool.execute` | 工具元信息 / 执行任意工具 | ui, tool |
+| `tool.read` | 工具元信息 | ui, tool |
 | `tool.register` / `tool.unregister` | **运行时**注册/注销插件工具（`source` 强制 `plugin:<name>`、`danger` 必填；卸载/重载时宿主按 source 兜底清理） | ui, tool |
 | `tool.inject` | 为本插件登记或移除工具 schema 过滤器，owner 应与清单名相同 | ui / tool |
 | `file.history` | 为当前文件工具提交登记可校验的修改前后版本 | tool |
-| `file.open` | 打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序。`value_style=value` | ui |
+| `file.open` | 打开本地文件与查询接管顺序，接管项通过 ui.slots 的 file:opener 注册。`value_style=value` | ui |
+| `browser.open` / `browser.register` | 请求网页和本地 HTML / 在 UI 作用域登记处理函数（分别高权限授权，撤权后失效） | ui, tool / ui |
+| `document.preview` / `document.preview.register` | 请求只读文档预览 / 在 UI 作用域登记预览处理函数（分别高权限授权） | ui |
 | `capability.manage` | 经用户授权管理常用工具、技能和钩子，高权限 | tool |
+| `session.interaction` | 按会话读取提问和审批，按请求与调用标识提交答复 | ui |
+| `ui.slots` | 查询前端插槽与参数，按插件作用域注册、撤销界面条目 | ui |
 | `ui.panels` | 查询设置与插件面板，新建独立视图嵌入前端容器 | ui |
 | `ui.diff.review` | UI 线程取得准备函数，后台准备补丁，回 UI 线程展示。会话失效取消 | ui |
 | `ui.session_preview` | 传入页面对象创建会话预览卡，随页面销毁，可锚定到列表行 | ui |
 | `ui.post` | 将当前插件的回调投递到 Qt 主线程 | ui |
+| `ui.provider.connect_local` | 为本插件注册的本机服务商同步聊天模型，保留手动连接和已有选择 | ui |
 | `ui.welcome.refresh` | 请求刷新本插件当前显示的欢迎页 | ui |
 | `ui.tray.notify` | 通过系统托盘发送通知 | ui |
 | `ui.icons` | 主题图标集，原生控件也可用 SDK 的 `AppIcon` | ui |
@@ -318,8 +354,9 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `command.read` / `command.reload` | 命令列表 / 命令热重载 | ui |
 | `sync.register` | 注册本地目录进入云同步监控（目录内容打包备份到云端，数据外发） | ui |
 | `team.member.open` | 从当前成员会话切换到同一团队的指定成员会话 | ui |
-| `team.read` / `team.send` | 团队成员与运行状态 / 派发任务邮件（send 仅 tool） | ui, tool / **tool** |
-| `team.manage` / `team.spawn` / `action.queue` | 建队退出加人踢人群发 / 为团队拉起成员窗口 / 窗口动作队列只读（peek） | **tool** / ui, tool / **tool** |
+| `team.dispatch` | 从当前发起会话向现任团队 Leader 投递任务，高权限 | ui |
+| `team.read` / `team.send` | 团队成员与运行状态 / 派发任务邮件（send 仅 tool）；已取得的只读或写入方法随作用域撤销 | ui, tool / **tool** |
+| `team.manage` / `team.spawn` / `action.queue` | 建队退出加人踢人群发 / 为团队拉起成员窗口 / 窗口动作队列只读（peek，旧句柄随作用域撤销） | **tool** / ui, tool / **tool** |
 | `team.session` | 团队历史会话恢复 / 归档 / 进入成员会话（跨窗口开标签页） | ui |
 | `cache.purge` | 清理主程序进程内 LRU 缓存 | ui |
 | `process.start` | 启动后台进程（argv 数组、无 shell，独立于宿主生命周期） | ui, tool |
@@ -346,7 +383,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | 有 `ctx`（浮动卡 / 工作台页 / 输入按钮回调） | `ctx["capabilities"][cap_id]`，或 `ctx["services"][legacy_key]` |
 | **无 ctx（独立弹窗 / 浮动卡壳 / 桥 / 后台线程 / 模块级）** | `from drifox_zero.sdk import caps_for; caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")` |
 
-⚠ **独立弹窗（`register_window`）拿不到 `ctx["services"]`**：`PluginWindow` 只
+⚠ **独立弹窗（`window`）拿不到 `ctx["services"]`**：`PluginWindow` 只
 注入 `context_provider`，不注入 `services` / `capabilities`。弹窗内一律走
 `caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")`（显式传参，别依赖调用栈推断；
 host 由宿主解析：插件绑定窗口 → 活跃窗口）。实测 `caps_for("input.write")` 在弹窗内可取到。
@@ -489,7 +526,7 @@ saved = write is not None and write({"endpoint": endpoint, "api_secret": secret}
 
 ### 什么时候不要用 E1 自动卡
 
-需要可编辑下拉、运行时选项、字段联动、行尾外链或「测试连接」按钮时，写自绘卡并注册 `register_settings_card(..., priority=1)` 覆盖自动卡。布局口径、控件选型、折叠高度、连通性测试范式与审查清单见 [settings-card.md](settings-card.md)。
+需要可编辑下拉、运行时选项、字段联动、行尾外链或「测试连接」按钮时，写自绘卡并注册 `settings:<section> · ..., priority=1` 覆盖自动卡。布局口径、控件选型、折叠高度、连通性测试范式与审查清单见 [settings-card.md](settings-card.md)。
 
 > 覆盖后 `config_schema` 里的 `link` / `action` 字段不再显示，自绘卡必须自己补回这些入口。
 

@@ -1,4 +1,5 @@
 ---
+display_name: 压缩对话上下文
 description: 上下文压缩智能体 - 把长对话压缩成可继续编码的工作摘要，支持用户自定义压缩焦点。
 mode: all
 hidden: true

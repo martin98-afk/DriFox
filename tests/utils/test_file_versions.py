@@ -12,7 +12,7 @@ import pytest
 
 from plugins.foundation.utils import file_operation_recorder as recorder
 from plugins.foundation.utils import file_versions as versions
-from plugins.session_storage.store.file_operation_repository import FileOperationRepository
+from plugins.storage_backend.store.file_operation_repository import FileOperationRepository
 
 
 @pytest.fixture
@@ -232,7 +232,7 @@ def test_same_file_race_does_not_mix_versions(history, tmp_path):
 
 
 def test_sqlite_commit_visible_before_file_change(tmp_path, monkeypatch):
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(DatabaseManager, "_instance", None)
     db = DatabaseManager()

@@ -70,7 +70,7 @@ def ui_capture(qtbot):
 def ui_app(request):
     """session 级：完整主窗口（含插件栈），不 exec_，由 qtbot 泵事件。
 
-    构建链与 main.py 一致：Settings → FakePage → TabManagerWindow →
+    使用真实的窗口父级。Settings → TabManagerWindow →
     OpenAIChatToolWindow → add_window。数据目录已被顶部 DRIFOX_DATA_DIR
     隔离，网关无配置自动跳过（S2 P7 验证）。
     """
@@ -107,50 +107,14 @@ def ui_app(request):
         setTheme(Theme.DARK)
     setFontFamilies([settings.llm_font_family.value])
 
-    from PyQt5.QtWidgets import QWidget
-
-    class _FakePage(QWidget):
-        def __init__(self):
-            super().__init__()
-            self.cfg = settings
-            setFontFamilies([self.cfg.llm_font_family.value])
-
-        def isActiveWindow(self):
-            return True
-
-        @property
-        def workflow_name(self):
-            return "ui_tests"
-
-        @property
-        def global_variables_changed(self):
-            class _FakeSignal:
-                def connect(self, *args, **kwargs):
-                    pass
-
-            return _FakeSignal()
-
-        def setUpdatesEnabled(self, enabled):
-            pass
-
-        def update(self):
-            pass
-
-        def show_splitter(self):
-            pass
-
-        def hide_splitter(self):
-            pass
-
     from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
-    page = _FakePage()
     tm = TabManagerWindow.create_instance()
     tm.complete_construction()
     # 隔离窗口不启动联网更新检查，短测试退出时该 QThread 可能仍在请求中。
     with patch.object(OpenAIChatToolWindow, "_global_auto_update_checked", True):
-        chat_window = OpenAIChatToolWindow(page)
+        chat_window = OpenAIChatToolWindow(tm)
     tm.add_window(chat_window)
     tm.show()
 
@@ -225,3 +189,17 @@ def ui_shot(tmp_path):
         return target
 
     return _shot
+
+
+@pytest.fixture
+def runtime_stats_ui(ui_app):
+    """离屏注入窗口绕过了 desktop 的 UI 插件扫描，按需加载真实插件。"""
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+
+    registry = UIPluginRegistry.get_instance()
+    loaded = registry.get_footer_stat("runtime-elapsed") is not None
+    if not loaded:
+        assert registry.load_plugin("runtime-insights", Path(__file__).resolve().parents[2] / "plugins/runtime-insights")
+    yield
+    if not loaded:
+        registry.unload_plugin("runtime-insights")

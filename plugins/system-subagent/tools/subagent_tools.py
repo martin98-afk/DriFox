@@ -153,55 +153,6 @@ def _preview_subagent_status(tool_args: dict) -> str:
     return "查询子代理状态"
 
 
-def _inject_subagent_result(
-    send,
-    task_id: str,
-    result: str,
-    success: bool,
-    agent_name: str,
-    task_description: str,
-    mode: str = "queue",
-) -> bool:
-    """子代理结果注入（插件所有物）：构建文案并经 session.send 发送。
-
-    由管理器完成链经 ToolRegistry metadata 发现并调用（send 为 session.send
-    裸 callable）。流式中经 mailbox hook 通道静默注入当前对话上下文（worker
-    下一轮消费，不打断）；空闲时宿主直接落隐藏 delivery，不启动普通父轮次。
-    mode 可选 queue/skip/hook。queue 模式在父会话空闲时会启动一轮新对话。
-    """
-    if task_id == "__batch_summary__":
-        content = str(result or "")
-    else:
-        status_icon = "✅" if success else "❌"
-        agent_label = f"[{agent_name}]" if agent_name else ""
-        MAX_RESULT_CHARS = 4096
-        if result and len(result) > MAX_RESULT_CHARS:
-            result = (
-                result[:MAX_RESULT_CHARS] + "\n\n[... 已省略 " + str(len(result) - MAX_RESULT_CHARS) + " 个字符 ...]"
-            )
-        else:
-            result = result or "(无输出)"
-        content = (
-            f"子代理任务完成: {status_icon} {agent_label} {task_description} (id: {task_id})\n执行结果：\n{result}"
-        )
-    # task_id 作为幂等投递 ID。它只用于内部收件箱/worker 去重，
-    # 不再借用用户消息的 _turn_id，内部 delivery 始终保持独立身份。
-    send_kwargs = {"mode": mode, "hook_event": "SubAgentFinished"}
-    if task_id != "__batch_summary__":
-        send_kwargs["event_id"] = task_id
-        send_kwargs["subagent_mail"] = {
-            "kind": "final",
-            "label": str(agent_name or "子代理"),
-            "agent": str(agent_name or ""),
-            "prompt": str(task_description or ""),
-            "body": str(result),
-            "thread_id": "",
-            "turn_id": str(task_id),
-            "event_id": str(task_id),
-        }
-    return bool(send(content, **send_kwargs))
-
-
 _LAUNCH_SCHEMA = {
     "type": "function",
     "function": {
@@ -314,8 +265,7 @@ def register(registry):
         "subagent", _LAUNCH_SCHEMA, impl=dispatch_task, danger="dangerous", icon="设置-subagent",
         cn_name="派发任务", group=GROUP_SUBAGENT, description="启动后台子代理", keep_in_content=True,
         preview=lambda args: str(args.get("task") or "")[:120],
-        metadata={"discovery_intent": "delegate_code", "subagent_task": True, "permission_task": True, "permission_task_agent": True,
-                  "subagent_result_injector": _inject_subagent_result},
+        metadata={"discovery_intent": "delegate_code", "subagent_task": True, "permission_task": True, "permission_task_agent": True},
     )
     registry.register(
         "subagent_list", _LIST_SCHEMA, impl=_list_impl, danger="safe", icon="设置-subagent",

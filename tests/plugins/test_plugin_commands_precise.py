@@ -16,7 +16,7 @@ import pytest
 @pytest.fixture()
 def fresh_cmd_mgr():
     """每用例独立 CommandManager（绕过进程级单例污染）"""
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager, CommandType
+    from plugins.session_backend.core.commands.command_manager import CommandManager, CommandType
 
     mgr = CommandManager()
     return mgr, CommandType
@@ -26,8 +26,8 @@ def fresh_cmd_mgr():
 
 
 def test_reload_plugin_commands_preserves_other_plugin(fresh_cmd_mgr, tmp_path, monkeypatch):
-    from plugins.conversation_engine.core.commands import builtin_commands as bc
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands import builtin_commands as bc
+    from plugins.session_backend.core.commands.command_manager import CommandManager
 
     mgr, CT = fresh_cmd_mgr
     monkeypatch.setattr(CommandManager, "get_instance", classmethod(lambda cls: mgr))
@@ -66,8 +66,8 @@ def test_reload_plugin_commands_preserves_other_plugin(fresh_cmd_mgr, tmp_path, 
 
 def test_reload_plugin_commands_removed_plugin_only_clears(fresh_cmd_mgr, tmp_path, monkeypatch):
     """插件目录已删除：只清不注册，无需调用方特判"""
-    from plugins.conversation_engine.core.commands import builtin_commands as bc
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands import builtin_commands as bc
+    from plugins.session_backend.core.commands.command_manager import CommandManager
 
     mgr, CT = fresh_cmd_mgr
     monkeypatch.setattr(CommandManager, "get_instance", classmethod(lambda cls: mgr))
@@ -101,7 +101,7 @@ def test_unregister_source_same_name_different_type_keeps_other(fresh_cmd_mgr):
     注：``_commands[name][type]`` 是单键结构，同类型下后注册者整体覆盖先注册者
     （含 source），故「同名双 source 删一留一」只在不同 CommandType 间成立。
     """
-    from plugins.conversation_engine.core.commands.command_manager import CommandType
+    from plugins.session_backend.core.commands.command_manager import CommandType
 
     mgr, CT = fresh_cmd_mgr
     mgr.register(name="review", command_type=CT.PROMPT, description="builtin-prompt", source="")
@@ -115,7 +115,7 @@ def test_unregister_source_same_name_different_type_keeps_other(fresh_cmd_mgr):
 
 def test_unregister_source_same_type_overwrite_replaces_source(fresh_cmd_mgr):
     """同类型同名：插件注册整体覆盖内置，卸载后名字一并消失（单键模型）。"""
-    from plugins.conversation_engine.core.commands.command_manager import CommandType
+    from plugins.session_backend.core.commands.command_manager import CommandType
 
     mgr, CT = fresh_cmd_mgr
     mgr.register(name="dup", command_type=CT.FUNCTION, description="builtin", source="")
@@ -126,7 +126,7 @@ def test_unregister_source_same_type_overwrite_replaces_source(fresh_cmd_mgr):
 
 
 def test_unregister_source_removes_name_when_last_source(fresh_cmd_mgr):
-    from plugins.conversation_engine.core.commands.command_manager import CommandType
+    from plugins.session_backend.core.commands.command_manager import CommandType
 
     mgr, CT = fresh_cmd_mgr
     mgr.register(name="only", command_type=CT.FUNCTION, description="x", source="plugin:y")
@@ -137,7 +137,7 @@ def test_unregister_source_removes_name_when_last_source(fresh_cmd_mgr):
 
 def test_names_by_source_dedups_multi_type(fresh_cmd_mgr):
     """同名多类型同 source：names_by_source 只返回一个名字"""
-    from plugins.conversation_engine.core.commands.command_manager import CommandType
+    from plugins.session_backend.core.commands.command_manager import CommandType
 
     mgr, CT = fresh_cmd_mgr
     mgr.register(name="multi", command_type=CT.FUNCTION, description="f", source="plugin:z")
@@ -151,7 +151,7 @@ def test_names_by_source_dedups_multi_type(fresh_cmd_mgr):
 
 def test_register_source_does_not_inherit_old_value(fresh_cmd_mgr):
     """同名覆盖时 source 必须取新值（不走旧值保留逻辑）"""
-    from plugins.conversation_engine.core.commands.command_manager import CommandType
+    from plugins.session_backend.core.commands.command_manager import CommandType
 
     mgr, CT = fresh_cmd_mgr
     mgr.register(name="s", command_type=CT.FUNCTION, description="a", source="plugin:old")
@@ -167,21 +167,21 @@ def test_register_source_does_not_inherit_old_value(fresh_cmd_mgr):
 
 
 def test_plugin_name_of_md_commands_branch():
-    from plugins.conversation_engine.core.commands.builtin_commands import _plugin_name_of_md
+    from plugins.session_backend.core.commands.builtin_commands import _plugin_name_of_md
 
     p = _plugin_name_of_md("D:/plugins/my-plugin/commands/foo.md")
     assert p == "plugin:my-plugin"
 
 
 def test_plugin_name_of_md_agents_branch():
-    from plugins.conversation_engine.core.commands.builtin_commands import _plugin_name_of_md
+    from plugins.session_backend.core.commands.builtin_commands import _plugin_name_of_md
 
     p = _plugin_name_of_md("D:/plugins/my-plugin/agents/bar.md")
     assert p == "plugin:my-plugin"
 
 
 def test_plugin_name_of_md_other_returns_empty():
-    from plugins.conversation_engine.core.commands.builtin_commands import _plugin_name_of_md
+    from plugins.session_backend.core.commands.builtin_commands import _plugin_name_of_md
 
     # 非 commands/agents 父目录 → 主程序内置
     assert _plugin_name_of_md("D:/plugins/my-plugin/README.md") == ""
@@ -202,8 +202,8 @@ def test_cache_roundtrip_preserves_source(tmp_path, monkeypatch):
     元数据）→ _save_cache（生产序列化）→ _try_load_cache → _register_from_cached_*，
     全链路断言 source 存活。
     """
-    from plugins.conversation_engine.core.commands import builtin_commands as bc
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands import builtin_commands as bc
+    from plugins.session_backend.core.commands.command_manager import CommandManager
 
     monkeypatch.setattr(bc, "_get_cache_file", lambda: tmp_path / "commands_cache.json")
 
@@ -278,6 +278,37 @@ def test_cache_roundtrip_preserves_source(tmp_path, monkeypatch):
 
 def test_cache_version_bumped_to_6():
     """_CACHE_VERSION 必须已升（旧缓存无 source 字段，不升会读到脏数据）"""
-    from plugins.conversation_engine.core.commands import builtin_commands as bc
+    from plugins.session_backend.core.commands import builtin_commands as bc
 
     assert bc._CACHE_VERSION == 6
+
+
+@pytest.mark.parametrize("reload", [False, True])
+def test_command_signature_and_registration_share_one_directory_scan(tmp_path, monkeypatch, reload):
+    from unittest.mock import Mock
+
+    from plugins.session_backend.core.commands import builtin_commands as commands
+    from plugins.session_backend.core.commands.command_manager import CommandManager
+    from tools.eol_guard import write_text_keep_eol
+
+    file = tmp_path / "demo" / "commands" / "original.md"
+    file.parent.mkdir(parents=True)
+    write_text_keep_eol(file, "---\ndescription: 示例\ntype: prompt\n---\n正文")
+    sources = Mock(side_effect=[[file]])
+    agents = Mock(side_effect=[[]])
+    manager = CommandManager()
+    monkeypatch.setattr(CommandManager, "_instance", manager)
+    monkeypatch.setattr(commands, "_registered", False)
+    monkeypatch.setattr(commands, "_last_reload_time", 0)
+    monkeypatch.setattr(commands, "_last_source_key", None)
+    monkeypatch.setattr(commands, "_get_command_sources", sources)
+    monkeypatch.setattr(commands, "_get_agent_files", agents)
+    monkeypatch.setattr(commands, "_get_cache_file", lambda: tmp_path / "commands_cache.json")
+    monkeypatch.setattr(commands, "event_bus", Mock())
+    if reload:
+        assert commands.reload_all_commands()
+    else:
+        commands.register_all_commands()
+    sources.assert_called_once_with()
+    agents.assert_called_once_with()
+    assert manager.get_command("original").prompt_text == "正文"

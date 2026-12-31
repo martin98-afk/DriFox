@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from plugins.tool_runtime.toolkit.self_guard import check_self_kill, check_self_kill_argv, guard_tool_call
+from plugins.tool_backend.toolkit.self_guard import check_self_kill, check_self_kill_argv, guard_tool_call
 
 
 def _self_image() -> str:
@@ -184,12 +184,12 @@ def test_check_self_kill_argv():
     assert check_self_kill_argv([]) is None
 
 
-# ══════════════ ToolExecutor：真实入口拦截 ══════════════
+# ══════════════ ToolResources：真实入口拦截 ══════════════
 
 def _bare_executor(monkeypatch):
-    from plugins.tool_runtime.execution import tool_executor as te_mod
+    from plugins.tool_backend.execution import resources as te_mod
 
-    te = te_mod.ToolExecutor.__new__(te_mod.ToolExecutor)
+    te = te_mod.ToolResources.__new__(te_mod.ToolResources)
     te._builtin_tools = object()
     te._backend = None
     te._lock = threading.Lock()
@@ -197,20 +197,20 @@ def _bare_executor(monkeypatch):
     te._call_id = None
     te._workdir = os.getcwd()
     te._file_recorder = None
-    monkeypatch.setattr(te_mod.ToolExecutor, "is_valid", lambda self: True)
+    monkeypatch.setattr(te_mod.ToolResources, "is_valid", lambda self: True)
     return te
 
 
-def test_tool_executor_blocks_self_kill(monkeypatch):
+def test_tool_resources_blocks_self_kill(monkeypatch):
     te = _bare_executor(monkeypatch)
-    result = te.execute("bash", {"command": f"taskkill /F /PID {os.getpid()}"})
+    result = te.bind("bash")({"command": f"taskkill /F /PID {os.getpid()}"})
     assert result.success is False
     assert "已拒绝" in (result.error or "")
 
 
-def test_tool_executor_blocks_by_image_name(monkeypatch):
+def test_tool_resources_blocks_by_image_name(monkeypatch):
     te = _bare_executor(monkeypatch)
-    result = te.execute("bash", {"command": f"taskkill /F /IM {_self_image()}"})
+    result = te.bind("bash")({"command": f"taskkill /F /IM {_self_image()}"})
     assert result.success is False
     assert "已拒绝" in (result.error or "")
 
@@ -220,7 +220,7 @@ def test_tool_executor_blocks_by_image_name(monkeypatch):
 def test_guard_lives_in_host_not_plugin():
     root = Path(__file__).resolve().parents[2]
     plugin_src = (root / "plugins/system-core/tools/terminal_tools.py").read_text(encoding="utf-8")
-    host_src = (root / "plugins/tool_runtime/execution/tool_executor.py").read_text(encoding="utf-8")
+    host_src = (root / "plugins/tool_backend/execution/binding.py").read_text(encoding="utf-8")
     # 插件层不得自己接守卫（否则等于让插件守自己，新插件可绕过）
     assert "self_guard" not in plugin_src
     # 宿主统一闸门必须调用

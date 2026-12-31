@@ -88,11 +88,8 @@ def test_options_and_resize_placeholder_follow_body_after_retry(qtbot, card):
     assert clicked.args == [option]
 
 
-def test_footer_values_arrive_out_of_order_and_reuse_labels(qtbot, monkeypatch):
-    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
-
-    registry = UIPluginRegistry()
-    monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
+def test_footer_values_arrive_out_of_order_and_reuse_labels(qtbot, runtime_footer):
+    registry = runtime_footer
     values = {}
     registry.register_footer_stat("demo", "first", lambda ctx: values.get("first"), priority=2)
     registry.register_footer_stat("demo", "second", lambda ctx: values.get("second"), priority=1)
@@ -113,7 +110,7 @@ def test_footer_values_arrive_out_of_order_and_reuse_labels(qtbot, monkeypatch):
     # 等待首字期间耗时显示在气泡内等待行，footer 计时隐藏
     assert visible_texts() == ["B"]
     card._dismiss_waiting_indicator()
-    assert visible_texts() == ["0s", "·", "B"]
+    assert visible_texts() == ["0s", "·", "— t/s", "·", "B"]
     card.set_model_name("demo")
     values["first"] = {"text": "A"}
     card.set_meta_info(elapsed=3)

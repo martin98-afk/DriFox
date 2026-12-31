@@ -5,7 +5,7 @@ from importlib import import_module
 
 import pytest
 
-from plugins.conversation_engine.core.context.request import RequestContext
+from plugins.model_backend.inference.request import RequestContext
 from benchmarks.harness.semantics import CASES, SETTINGS, fixture, ingest, policies, score, transfer, user
 
 

@@ -7,6 +7,10 @@ def _launch():
     return main()
 
 
+def _register_entries(pool):
+    pool["interaction.entry.register"]("cli", _launch)
+
+
 def register_system(services):
     if services.surface == "runtime":
-        services.provide("launch", _launch)
+        services.provide("register_entries", _register_entries)

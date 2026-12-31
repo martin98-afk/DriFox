@@ -1,0 +1,201 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "model_backend",
+  "display_name": {
+    "zh": "统一模型实现"
+  },
+  "description": "供应商、模型协议、传输与流式响应",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "config_schema": {
+    "title": "模型传输优化",
+    "fields": [
+      {
+        "key": "warm_connections",
+        "type": "bool",
+        "default": true,
+        "label": "提前准备和短时复用模型连接",
+        "description": "同一会话的连接最多空闲 55 秒，可续接的 Codex 连接最多空闲 5 分钟。切换模型、凭据或代理后重新建立。"
+      },
+      {
+        "key": "codex_followup",
+        "type": "bool",
+        "default": true,
+        "label": "Codex 追问只发送新增内容",
+        "description": "仅限同一会话复用官方 Codex 连接。上一轮正常回答且请求设置、历史前缀一致时启用。关闭后追问重发完整历史。"
+      },
+      {
+        "key": "responses_prewarm",
+        "type": "bool",
+        "default": false,
+        "label": "Responses 空请求预热",
+        "description": "仅官方 WebSocket 新连接。额外发送一次空输入 generate=false，可能增加首轮延迟。"
+      },
+      {
+        "key": "prompt_cache_hosts",
+        "type": "text",
+        "default": "",
+        "label": "使用稳定 prompt_cache_key 的主机",
+        "description": "仅填写确认支持此参数的 HTTPS 主机名，逗号分隔。开启会改变缓存路由，已有显式键优先。"
+      },
+      {
+        "key": "responses_websocket",
+        "type": "bool",
+        "default": true,
+        "label": "Responses 增量传输",
+        "description": "OpenAI 官方 Responses 与 Codex OAuth 优先复用连接，连接不可用时回退 HTTP。"
+      },
+      {
+        "key": "websocket_hosts",
+        "type": "text",
+        "default": "",
+        "label": "支持增量 Responses 的其他主机",
+        "placeholder": "gateway.example.com",
+        "description": "仅填写确认支持 WebSocket 和 previous_response_id 的 HTTPS 主机名，逗号分隔。"
+      },
+      {
+        "key": "gzip_hosts",
+        "type": "text",
+        "default": "",
+        "label": "支持 gzip 请求的网关",
+        "placeholder": "gateway.example.com",
+        "description": "仅填写支持 Content-Encoding gzip 的 HTTPS 主机名，逗号分隔。适用于 Chat、Responses 和 Messages。"
+      },
+      {
+        "key": "image_files",
+        "type": "bool",
+        "default": false,
+        "label": "使用供应商 Files API 复用图片",
+        "description": "仅适用于支持的官方 API 密钥线路。会上传图片到供应商文件存储，可能产生费用并在会话结束后保留。关闭时只使用内联图片。"
+      },
+      {
+        "key": "smart_batch_images",
+        "type": "bool",
+        "default": true,
+        "label": "加速 Chat 多图请求",
+        "description": "同一条用户消息内嵌多图达到 1 MiB 时，尝试将较大的不透明 PNG、JPEG 缩至长边 1568 像素以内。仅在节省至少 30% 时发送有损副本，原文件不变。精读小字或像素细节时可关闭。"
+      },
+      {
+        "key": "image_kib",
+        "type": "number",
+        "default": 0,
+        "label": "单张请求图片压缩目标（KiB）",
+        "description": "0 不额外指定单图目标，多图加速由上方开关控制。正值优先使用手动目标，仅改变请求副本，新任务生效。"
+      }
+    ]
+  },
+  "capabilities": [
+    "model.implementation.register",
+    "service.context_service:activity_api",
+    "service.context_service:budget_api",
+    "service.context_service:context_policy_api",
+    "service.context_service:context_policy_registry_api",
+    "service.context_service:pipeline",
+    "service.event_service:session_events_api",
+    "service.extension_host:bind_imports",
+    "service.extension_host:components",
+    "service.extension_host:manager",
+    "service.extension_host:roots",
+    "service.extension_host:plugin_config_store",
+    "service.extension_host:tool_preflight",
+    "service.foundation:configuration",
+    "service.foundation:constants",
+    "service.foundation:dispatch",
+    "service.foundation:event_bus",
+    "service.foundation:http_client",
+    "service.foundation:memory_governor",
+    "service.foundation:model_http",
+    "service.foundation:paths",
+    "service.foundation:perf_jsonl",
+    "service.foundation:settings",
+    "service.foundation:tokens",
+    "service.hook_service:conversation_hooks",
+    "service.hook_service:hook_manager_api",
+    "service.runtime_service:loop_policy",
+    "service.runtime_service:runtime_audit_api",
+    "service.session_service:clients_api",
+    "service.session_service:messages",
+    "service.session_service:session_io",
+    "service.session_storage:image_utils",
+    "service.session_storage:session_files",
+    "service.tool_service:invocations",
+    "service.tool_service:registry",
+    "service.tool_service:results",
+    "service.tool_service:teams",
+    "service.tool_service:tool_call_parser"
+  ],
+  "system_services": {
+    "contract_only": true,
+    "turn_bound": true,
+    "implements": {
+      "model.provider_catalog": "provider_catalog",
+      "model.model_selection": "model_selection",
+      "model.provider_models": "provider_models",
+      "model.model_refresh": "model_refresh",
+      "model.cache_usage": "cache_usage",
+      "model.completion": "completion",
+      "model.transport_choices": "transport_choices",
+      "model.message_serializer": "message_serializer",
+      "model.model_adapter": "model_adapter",
+      "model.model_adapter_registry": "model_adapter_registry",
+      "model.model_catalog": "model_catalog",
+      "model.model_declarations": "model_declarations",
+      "model.model_discovery": "model_discovery",
+      "model.model_meta": "model_meta",
+      "model.model_metadata": "model_metadata",
+      "model.protocol_dispatch": "protocol_dispatch",
+      "model.provider_loader": "provider_loader",
+      "model.provider_profiles": "provider_profiles",
+      "model.provider_registry": "provider_registry",
+      "model.provider_save_plan": "provider_save_plan",
+      "model.request_control": "request_control",
+      "model.selector_data": "selector_data",
+      "model.serializer_registry": "serializer_registry",
+      "model.stream_sink": "stream_sink",
+      "model.stream_sink_registry": "stream_sink_registry",
+      "model.stream_validation": "stream_validation",
+      "model.transport_registry": "transport_registry",
+      "model.selection_api": "selection_api",
+      "model.request_control_api": "request_control_api",
+      "model.tool_requests": "tool_requests",
+      "model.requests": "requests",
+      "model.provider_profile_api": "provider_profile_api",
+      "model.retry_helper_api": "retry_helper_api",
+      "model.model_capabilities_api": "model_capabilities_api",
+      "model.inference": "inference",
+      "model.model_exchange_api": "model_exchange_api",
+      "model.error_handler_api": "error_handler_api",
+      "model.protocol_dispatch_api": "protocol_dispatch_api"
+    }
+  },
+  "reload_paths": {
+    "capabilities": [
+      "services"
+    ],
+    "contracts": [
+      "services"
+    ],
+    "core": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ],
+    "inference": [
+      "services"
+    ],
+    "loaders": [
+      "services"
+    ],
+    "registries": [
+      "services"
+    ]
+  }
+}

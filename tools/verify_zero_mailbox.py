@@ -339,9 +339,10 @@ def drive_mailbox(app, root, chat, tm, wait):
 
     def reloaded():
         view = chat._subagent_service()
-        return view is not None and view is not facade and view.manager is manager
+        return view is not None and view is not facade and view.manager is not None and view.manager._identity == manager._identity
 
     yield from wait(reloaded, "subagent view reloaded")
+    manager = chat._subagent_service().manager
     assert manager.get_running_tasks() == tasks
     # 热重载后，旧消息卡上的运行行须继续展示同一个任务及其已执行的工具。
     panel = first.get_inline_panel("subagent_run")
@@ -458,7 +459,12 @@ def drive_mailbox(app, root, chat, tm, wait):
     assert tm.grab().save(str(root / "stage-turn-running.png"))
     # 第二轮正在等模型返回。连续两次保存服务源码，不得取消任务或留下一条假运行记录。
     registry = CapabilityRegistry.get_instance()
-    old = registry._service_scopes["system-subagent"]
+    assert "system-subagent" not in registry._service_scopes
+
+    def service_status():
+        return registry.process_pool.channel.call("verify_subagent")
+
+    old = service_status()
     service_file = root / "plugins/system-subagent/services/__init__.py"
     source = service_file.read_text(encoding="utf-8")
     running = manager.get_running_tasks()
@@ -466,7 +472,7 @@ def drive_mailbox(app, root, chat, tm, wait):
     for revision in (1, 2):
         write(service_file, source + f"\n# acceptance {revision}\n")
         yield 850
-        assert registry._service_scopes["system-subagent"] is old
+        assert service_status() == old
         assert manager.get_running_tasks() == running
     write(data / "complete", "yes")
     yield from wait(lambda: received(CLOSED) and not chat._is_streaming, "second receipt", 16)
@@ -474,13 +480,17 @@ def drive_mailbox(app, root, chat, tm, wait):
 
     def service_updated():
         view = chat._subagent_service()
-        return old.closed and view is not None and view.manager is not None and view.manager is not manager
+        return (
+            service_status()["closed"] and view is not None and view.manager is not None
+            and view.manager._identity != manager._identity
+        )
 
     yield from wait(service_updated, "deferred service updated", 12)
     from drifox_zero.loaders._service_code import revision as source_revision
 
-    current = registry._service_scopes["system-subagent"]
-    assert current._service_sources[service_file] == source_revision(service_file.read_bytes())
+    current = service_status()
+    assert current["generation"] != old["generation"]
+    assert current["revision"] == source_revision(service_file.read_bytes()).hex()
     assert chat._subagent_service().manager.get_task_logs(running[0])["status"] == "finished"
     yield from visible_turns("已完成", "已完成")
     yield 250

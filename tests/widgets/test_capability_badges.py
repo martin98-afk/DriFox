@@ -198,7 +198,7 @@ def test_web_model_capability_tooltip(monkeypatch):
     from plugins.qt_frontend.widgets.capability_badges import build_capability_tooltip
 
     caps = {"supports_thinking": True, "supports_vision": True, "cost": {"input": 1}}
-    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.model_capabilities.resolve_capabilities_for_model", lambda *args: caps)
+    monkeypatch.setattr("plugins.model_backend.core.modelmeta.model_capabilities.resolve_capabilities_for_model", lambda *args: caps)
     row = selector._model_row("m", "p", False, 0)
     assert row["flags"] == [True, False, True]
     assert build_capability_tooltip(caps) in row["tip"]

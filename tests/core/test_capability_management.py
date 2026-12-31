@@ -7,10 +7,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.tool_runtime.runtime import capability_management as service
-from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
-from plugins.tool_runtime.toolkit.tool_loading import project_tools
+from plugins.tool_backend.runtime import capability_management as service
+from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
+from plugins.tool_backend.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.tool_loading import project_tools
 
 
 @pytest.fixture
@@ -101,16 +101,18 @@ def test_only_ai_paused_tools_can_be_restored(env, monkeypatch):
 
 
 def test_prompt_hook_create_edit_disable_and_reload(env, monkeypatch):
-    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
+    from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
 
     cfg, _, pm = env
     path = pm.get_global_hooks_file()
     hm = HookManager()
     backend = SimpleNamespace(hook_manager=hm)
-    monkeypatch.setattr("plugins.conversation_engine.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,))
+    monkeypatch.setattr(
+        "plugins.session_backend.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,)
+    )
     assert invoke(env, "save", "hook", "tests", body="完成后运行测试").success
     assert invoke(env, "save", "hook", "tests", event="PostToolUse", matcher="Edit", body="检查变更").success
-    hooks = json.loads(path.read_text())["hooks"]
+    hooks = json.loads(path.read_text(encoding="utf-8"))["hooks"]
     assert hooks["SessionStart"] == []
     assert hooks["PostToolUse"][0]["hooks"][0]["prompt"] == "检查变更"
     assert hm.get_all_hooks_grouped()["user"]["PostToolUse"][0]["command"] == "检查变更"
@@ -132,7 +134,7 @@ def test_executable_and_user_hook_is_review_only(env, monkeypatch, kind):
     assert invoke(env, "save", "hook", "mine", body="原文").success
     service.manual_override(env[0], "hook", "ai-mine")
     assert "草稿" in invoke(env, "save", "hook", "mine", body="修改").content
-    assert "原文" in pm.get_global_hooks_file().read_text()
+    assert "原文" in pm.get_global_hooks_file().read_text(encoding="utf-8")
 
 
 def test_corrupt_config_is_never_overwritten(env):
@@ -141,13 +143,13 @@ def test_corrupt_config_is_never_overwritten(env):
     path = env[2].get_global_hooks_file()
     write_text_keep_eol(path, "{invalid")
     assert not invoke(env, "save", "hook", "check", body="检查").success
-    assert path.read_text() == "{invalid"
+    assert path.read_text(encoding="utf-8") == "{invalid"
 
 
 def test_switch_removes_registration_search_alias_and_forwarding(monkeypatch, qapp):
     from pathlib import Path
 
-    from plugins.tool_runtime.loaders import plugin_tool_loader as loader
+    from plugins.tool_backend.loaders import plugin_tool_loader as loader
     from drifox_zero.capabilities.bootstrap import ensure_registered
     from drifox_zero.capabilities.registry import CapabilityRegistry
 
@@ -173,11 +175,12 @@ def test_switch_removes_registration_search_alias_and_forwarding(monkeypatch, qa
     service.set_management_enabled(cfg, True)
     assert cfg.ai_capability_management.value is True
     entry = registry.get("manage_capabilities")
+    assert entry is not None and callable(entry.impl)
     assert entry.source == "plugin:capability-manager" and entry.danger == "dangerous"
     pool = pool_registry.build_pool(surface="tool", host=None, plugin="capability-manager")
     from drifox_zero.capabilities.pool import CapabilityDenied
 
-    # 无宿主直接返回函数，绑定执行器时提供者会返回 partial。两种引用都必须随停用失效。
+    # 无论是否绑定执行器，已获取的管理能力都必须随停用失效。
     bound = pool_registry.build_pool(surface="tool", host=object(), plugin="capability-manager")
     saved = [view["capability.manage"] for view in (pool, bound)]
     for manage in saved:
@@ -227,7 +230,7 @@ def test_manual_hook_edit_on_disk_revokes_ownership(env, monkeypatch):
 
     assert invoke(env, "save", "hook", "tests", body="原始指令").success
     path = env[2].get_global_hooks_file()
-    write_text_keep_eol(path, path.read_text().replace("原始指令", "个人指令"))
+    write_text_keep_eol(path, path.read_text(encoding="utf-8").replace("原始指令", "个人指令"))
     before = path.read_bytes()
     assert "个人指令" not in invoke(env, "list").content
     assert not invoke(env, "remove", "hook", "tests").success
@@ -238,39 +241,44 @@ def test_manual_hook_edit_on_disk_revokes_ownership(env, monkeypatch):
     assert path.read_bytes() == before
 
 
-def test_end_reminder_from_empty_list_to_worker_injection(env, monkeypatch):
+@pytest.fixture(scope="module")
+def reminder_runtime():
+    """先通过真实插件发现解析运行时，避免 env 的能力管理替身接管冷启动扫描。"""
+    from plugins.runtime_service.registries.agent_runtime_registry import resolve_runtime
+
+    return resolve_runtime(None, override="fox-runtime")
+
+
+def test_end_reminder_from_empty_list_to_worker_injection(env, monkeypatch, reminder_runtime):
     from pathlib import Path
 
-    from plugins.conversation_engine.core.hooks.hook_manager import HookManager
-    from plugins.conversation_engine.core.workers import chat_worker
-    from tests.core.test_tool_executor_plugin_dispatch import _new_executor
+    from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
+    from tests.runtime_probe import runtime_port
+    from tests.core.test_tool_resources_plugin_dispatch import _new_resources
 
     path = Path(__file__).resolve().parents[2] / "plugins/capability-manager/.drifox-plugin/plugin.json"
     env[2].get_plugin.return_value = SimpleNamespace(manifest=json.loads(path.read_text(encoding="utf-8")))
     env[2].get_global_hooks_file.return_value = env[2].get_global_hooks_file().parent / "user-custom/hooks/hooks.json"
-    executor = _new_executor()
+    executor = _new_resources()
 
     hm = HookManager()
-    backend = SimpleNamespace(hook_manager=hm, tool_executor=None)
+    backend = SimpleNamespace(hook_manager=hm, tool_resources=None)
     monkeypatch.setattr(
-        "plugins.conversation_engine.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,)
+        "plugins.session_backend.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,)
     )
-    monkeypatch.setattr(chat_worker, "_check_team_member", lambda *args: False)
-    listing = json.loads(executor.execute("manage_capabilities", {"action": "list", "kind": "hook"}).content)
+    listing = json.loads(executor.bind("manage_capabilities")({"action": "list", "kind": "hook"}).content)
     assert listing["自定义钩子"] == [] and "常用技能" not in listing
     request = listing["保存示例"]
     assert request["event"] == "Stop"
-    result = executor.execute("manage_capabilities", request)
+    result = executor.bind("manage_capabilities")(request)
     assert result.success and "已保存" in result.content and "completed" in result.content
-    worker = chat_worker.OpenAIChatWorker.__new__(chat_worker.OpenAIChatWorker)
-    worker.tool_executor = SimpleNamespace(_backend=backend)
-    worker._append_to_api_cache = lambda msgs: None
-    worker._current_session_messages = []
+    worker = runtime_port([], [], {}, agent_runtime=reminder_runtime, tool_resources=SimpleNamespace(_backend=backend))
     for reason in ("cancelled", "error", "completed"):
-        messages = []
+        worker._hook_output.clear()
         check = invoke(env, "check", "hook", request["name"], sample=reason)
         assert json.loads(check.content)["would_run"] == (reason == "completed")
-        worker._trigger_worker_hook("Stop", messages, [], extra_context={"reason": reason})
+        worker._hook("Stop", {"reason": reason})
+        messages = worker._hook_output
         assert len(messages) == int(reason == "completed")
         if messages:
             assert "写日记" in str(messages[0]["content"])
@@ -285,28 +293,12 @@ def test_safe_mode_prevents_loading_user_hooks(env, monkeypatch):
     assert not env[2].get_global_hooks_file().exists()
 
 
-def test_review_only_uses_own_session_and_respects_user_overrides(env):
-    cfg, _, _ = env
-    executor = SimpleNamespace()
-    for _ in range(150):
-        service.record_use(executor, "other", "private", {}, True)
-    for _ in range(2):
-        service.record_use(executor, "main", "skill", {"name": "docs", "secret": "sensitive"}, True)
-        service.record_use(executor, "main", "manage_capabilities", {}, True)
-        service.record_use(executor, "main", "hidden", {}, True)
-    assert len(executor._capability_history) == 128 and "sensitive" not in str(executor._capability_history)
-
-    def review():
-        result = service.manage({"action": "review"}, denied={"hidden"}, session_id="main", executor=executor)
-        return json.loads(result.content)["建议"]
-
-    assert review() == [{"name": "docs", "kind": "skill", "success": 2, "failed": 0, "consider": "pin"}]
-    assert invoke(env, "pin", "skill", "docs").success and not review()
-    for _ in range(3):
-        service.record_use(executor, "main", "skill", {"name": "docs"}, False)
-    assert review()[0]["consider"] == "unpin"
-    service.manual_override(cfg, "skill", "docs")
-    assert not review()
+def test_management_does_not_offer_or_collect_favorite_suggestions(env):
+    cfg, registry, _ = env
+    schema = registry.get("manage_capabilities").schema["function"]
+    assert "review" not in schema["parameters"]["properties"]["action"]["enum"]
+    assert not invoke(env, "review").success
+    assert cfg.pinned_tools.value == []
 
 
 def test_limits_preserve_manual_favorites_and_bound_ai_prompts(env):
@@ -324,23 +316,3 @@ def test_limits_preserve_manual_favorites_and_bound_ai_prompts(env):
     assert not invoke(env, "enable", "hook", "note0").success
     assert len(invoke(env, "list", "hook").content) < 1600
     assert "0" * 1200 in invoke(env, "list", "hook", "note0").content
-
-
-def test_review_does_not_reuse_evidence_after_unpin(env):
-    cfg, _, _ = env
-    executor = SimpleNamespace()
-
-    def apply(action):
-        return service._apply(cfg, {"kind": "skill", "action": action, "name": "docs"}, (), "main", executor)
-
-    def use_twice():
-        for _ in range(2):
-            service.record_use(executor, "main", "skill", {"name": "docs"}, True)
-
-    use_twice()
-    assert json.loads(apply("review"))["建议"]
-    apply("pin")
-    apply("unpin")
-    assert not json.loads(apply("review"))["建议"]
-    use_twice()
-    assert json.loads(apply("review"))["建议"]

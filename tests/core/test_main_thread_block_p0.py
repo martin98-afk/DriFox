@@ -4,10 +4,10 @@
 背景：all.log 中 MainThreadWatchdog 抓到 47 次主线程阻塞（500~695ms），归因出
 三条可修的路径，本文件固定这三条的修复语义：
 
-1. ``chat_worker._compact_process_heap`` 不再裸调 ``gc.collect(2)``，改走
+1. ``model_exchange._compact_process_heap`` 不再裸调 ``gc.collect(2)``，改走
    ``memory_governor`` 的节流版（默认只收年轻代）。原实现每轮对话都在主线程
    付一次全代 stop-the-world（实测最长 695ms）。
-2. ``OpenAIChatWorker._close_http_client`` 在 worker 线程关闭复用 client。
+2. ``ModelExchange._close_http_client`` 在 worker 线程关闭复用 client。
    原实现把 client 引用留到主线程 gc 才析构，openai 的
    ``SyncHttpxClientWrapper.__del__`` 会在主线程同步 close 连接池。
 3. ``HistoryManager._reload_if_db_changed`` 读路径不再同步 flush：有待保存会话
@@ -31,7 +31,7 @@ if str(_REPO_ROOT) not in sys.path:
 def test_compact_process_heap_uses_throttled_governor(monkeypatch):
     """cleanup 路径必须调 memory_governor 的节流版，不得裸调 gc.collect(2)。"""
     import plugins.foundation.infra.memory_governor as mg
-    from plugins.conversation_engine.core.workers import chat_worker as cw
+    from plugins.model_backend.inference import model_exchange as cw
 
     calls = []
     monkeypatch.setattr(mg, "_compact_process_heap_after_cleanup", lambda *a, **k: calls.append(1))
@@ -44,10 +44,23 @@ def test_compact_process_heap_uses_throttled_governor(monkeypatch):
     assert calls == [1], "堆回收必须委托给 memory_governor 的节流实现"
 
 
+def test_repeated_cleanup_never_forces_full_gc(monkeypatch):
+    """跨过旧的八次清理阈值，确认不会在交互线程强制扫描整个堆。"""
+    from types import SimpleNamespace
+
+    from plugins.foundation.infra import memory_governor
+
+    generations = []
+    monkeypatch.setattr(memory_governor, "gc", SimpleNamespace(collect=lambda gen=2: generations.append(gen)))
+    for _ in range(24):
+        memory_governor._compact_process_heap_after_cleanup()
+    assert generations == [0] * 24
+
+
 def test_compact_process_heap_skips_under_pytest(monkeypatch):
     """pytest 环境仍跳过（守卫语义不变，避免拖慢测试套件）。"""
     import plugins.foundation.infra.memory_governor as mg
-    from plugins.conversation_engine.core.workers import chat_worker as cw
+    from plugins.model_backend.inference import model_exchange as cw
 
     calls = []
     monkeypatch.setattr(mg, "_compact_process_heap_after_cleanup", lambda *a, **k: calls.append(1))
@@ -71,9 +84,9 @@ class _FakeClient:
 
 
 def _bare_worker():
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
-    w = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    w = ModelExchange.__new__(ModelExchange)
     w._stream_lock = threading.RLock()
     w._http_client = None
     return w
@@ -128,7 +141,7 @@ class _FakeStore:
 
 
 def _bare_history_manager():
-    from plugins.session_storage.utils.history_manager import HistoryManager
+    from plugins.storage_backend.utils.history_manager import HistoryManager
 
     m = HistoryManager.__new__(HistoryManager)
     m._use_sqlite = True
@@ -138,6 +151,8 @@ def _bare_history_manager():
     m._history_load_lock = threading.Lock()
     m._history_sessions = []
     m._history_loaded = False
+    m._cache_epoch = 0
+    m._failed_records = {}
     m._history_limit = 500
     m._deduplicate_history_sessions = lambda: None
     m._migrate_if_needed = lambda: None

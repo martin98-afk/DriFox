@@ -7,6 +7,7 @@
   "display_name": {
     "zh": "内置团队工具"
   },
+  "keywords": ["团队协作", "多智能体", "组队"],
   "description": "DriFox 内置团队工具：组建和管理团队、派发任务、成员会话与 Leader 工具审批",
   "version": "1.0.0",
   "author": {
@@ -36,9 +37,12 @@
   "capabilities": [
     "plugin.config.read",
     "ui.events",
+    "ui.slots",
     "plugin.control",
+    "plugin.tools.manage",
     "agent.read",
     "team.read",
+    "team.dispatch",
     "service.fox-runtime:permissions",
     "team.member.open",
     "team.session",
@@ -48,6 +52,6 @@
     "team.spawn",
     "conversation.activity",
     "action.queue",
-    "service.conversation_engine:action_queue"
+    "service.session_service:action_queue"
   ]
 }

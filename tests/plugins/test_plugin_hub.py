@@ -461,6 +461,140 @@ def test_hub_search_combines_plugin_id_and_title(hub, qtbot):
     qtbot.waitUntil(lambda: len(js(titles)) == 3)
 
 
+def test_hub_search_by_task_rank_and_empty_actions(hub, qtbot):
+    hub.api["catalog"] = lambda: {
+        "plugins": [
+            {"name": "test-card", "description": "用窗口预览图纸"},
+            {"name": "test-window", "description": "专门解析 CAD 文件"},
+        ]
+    }
+    hub.page.refresh()
+    js = hub.js
+    qtbot.waitUntil(lambda: js("entries.some(e => e.description === '用窗口预览图纸')") is True)
+
+    def query(text):
+        js(f"search.set({json.dumps(text)}); search.input.dispatchEvent(new Event('input'))")
+        return js("Array.from(grid.querySelectorAll('.hub-open .hub-title'), n => n.textContent)")
+
+    assert query("窗口") == ["B 窗口", "A 卡片"]
+    assert query("cad 窗口") == ["B 窗口"]
+    assert query("预览 图纸") == ["A 卡片"]
+    assert not query("找不到的插件")
+    assert js("document.querySelector('.hub-market').hidden")
+    hub.point(".hub-reset", Qt.LeftButton)
+    qtbot.waitUntil(lambda: js("!search.input.value && document.activeElement === search.input"))
+    assert js("grid.querySelectorAll('.hub-open').length") == 3
+    view = hub.page.view.focusProxy()
+    for title in ("A 卡片", "B 窗口", "C 回调"):
+        qtbot.keyClick(view, Qt.Key_Down)
+        qtbot.waitUntil(lambda: js("document.activeElement.getAttribute('aria-label')") == title)
+    qtbot.keyClick(view, Qt.Key_Up)
+    qtbot.waitUntil(lambda: js("document.activeElement.getAttribute('aria-label')") == "B 窗口")
+    qtbot.keyClick(view, Qt.Key_Escape)
+    qtbot.waitUntil(lambda: js("document.activeElement === search.input"))
+    hub.reg.toggle_floating_card.assert_not_called()
+
+
+@pytest.mark.parametrize("group", ["custom", "system"])
+def test_hub_task_aliases_and_market_dispatch(hub, qtbot, group):
+    grouped = {"custom": [], "system": []}
+    for name, title in (("system-cleaner", "系统清理"), ("plugin-marketplace", "插件市场"), ("system-browser", "浏览器")):
+        target = group if name == "plugin-marketplace" else "custom"
+        grouped[target].append({"key": name, "kind": "card", "plugin_name": name, "title": title})
+    hub.api["grouped"] = lambda: grouped
+    hub.api["activate"] = Mock(return_value=True)
+    hub.page.refresh()
+    js = hub.js
+    qtbot.waitUntil(lambda: js("entries.some(e => e.title === '插件市场')") is True)
+    assert js("grid.querySelectorAll('.hub-open').length") == len(grouped["custom"])
+    assert hub.page.rpc_entries()["count"] == len(grouped["custom"])
+    for term, title in [("清缓存", "系统清理"), ("插件商店", "插件市场"), ("上网", "浏览器"), ("未安装", None)]:
+        js(f"search.set({json.dumps(term)}); search.input.dispatchEvent(new Event('input'))")
+        assert js("grid.querySelector('.hub-open .hub-title')?.textContent || null") == title
+    hub.api["activate"].assert_not_called()
+    hub.point(".hub-market", Qt.LeftButton)
+    qtbot.waitUntil(hub.page.isHidden)
+    hub.api["activate"].assert_called_once_with("card", "plugin-marketplace")
+
+
+def test_catalog_layout_plugin_is_clickable_and_plain_ui_plugin_readonly(hub, qtbot):
+    hub.api["catalog"] = lambda: {
+        "plugins": [
+            {
+                "name": "event-deck",
+                "title": "星际观测站",
+                "version": "1.2.0",
+                "description": "在飞船驾驶台里向当前会话发送消息。",
+                "system": False,
+                "enabled": True,
+                "blocked": False,
+                "components": ["ui"],
+                "direct_ui": True,
+                "places": [{"kind": "command", "key": "orion", "label": "命令 /orion"}],
+            },
+            {
+                "name": "settings-plugin",
+                "title": "设置插件",
+                "version": "1.0.0",
+                "description": "",
+                "system": False,
+                "enabled": False,
+                "blocked": False,
+                "components": ["ui"],
+                "direct_ui": False,
+                "places": [{"kind": "sidebar", "label": "左侧栏"}],
+            },
+            {
+                "name": "terminal",
+                "title": "终端",
+                "version": "1.0.0",
+                "description": "",
+                "system": True,
+                "enabled": True,
+                "blocked": False,
+                "components": ["ui", "tools"],
+                "direct_ui": False,
+                "places": [{"kind": "sidebar", "label": "左侧栏"}],
+            },
+        ],
+        "total": 3,
+    }
+    hub.api["activate"] = Mock(return_value=True)
+    hub.page.refresh()
+    js = hub.js
+    qtbot.waitUntil(lambda: js("entries.some(e => e.plugin === 'event-deck')") is True)
+    row = js("JSON.stringify(entries.find(e => e.plugin === 'event-deck'))")
+    info = json.loads(row)
+    assert info["kind"] == "layout" and info["key"] == "orion"
+    assert js("entries.some(e => e.plugin === 'terminal')") is False
+    card = (
+        "(() => {const c = [...document.querySelectorAll('.hub-card')]"
+        ".find(n => n.querySelector('.hub-title')?.textContent === '星际观测站');"
+        "return c ? [c.querySelector('.hub-place')?.textContent || '', c.querySelector('.hub-badge')?.textContent || '', c.dataset.place || ''] : null})()"
+    )
+    assert js(card) == ["直接改界面", "", "直接改界面"]
+    plain = (
+        "(() => {const c = [...document.querySelectorAll('.hub-card')]"
+        ".find(n => n.querySelector('.hub-title')?.textContent === '设置插件');"
+        "return c ? [c.querySelector('.hub-place')?.textContent || '', c.querySelector('.hub-badge')?.textContent || ''] : null})()"
+    )
+    assert js(plain) == ["左侧栏", "已停用"]
+    assert js("document.querySelectorAll('.hub-open').length") == 5
+    click_plain = (
+        "([...document.querySelectorAll('.hub-card')]"
+        ".find(n => n.querySelector('.hub-title')?.textContent === '设置插件')).querySelector('.hub-open').click()"
+    )
+    js(click_plain)
+    assert not hub.api["activate"].called
+    click_deck = (
+        "([...document.querySelectorAll('.hub-card')]"
+        ".find(n => n.querySelector('.hub-title')?.textContent === '星际观测站')).querySelector('.hub-open').click()"
+    )
+    js(click_deck)
+    qtbot.waitUntil(lambda: hub.api["activate"].called)
+    hub.api["activate"].assert_called_once_with("layout", "orion")
+
+
 def test_pin_and_unpin_in_place_including_after_reopening(hub, qtbot, monkeypatch):
     from plugins.foundation.utils import app_state
 
@@ -698,7 +832,7 @@ def test_invalid_qpainter_call_reports_line_and_recovers(studio, qtbot):
     root = track.session.work / "firefly"
     (root / "ui").mkdir(parents=True)
     (root / ".drifox-plugin").mkdir()
-    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": []}
+    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": ["ui.slots"]}
     write(root / ".drifox-plugin/plugin.json", json.dumps(manifest))
     path = root / "ui/__init__.py"
     source = """from PyQt5.QtCore import QRectF
@@ -722,7 +856,7 @@ class Page(QWidget):
         self.jar = Jar(self)
 
 def register_ui(registry):
-    registry.register_floating_card("firefly", "jar", Page, "right")
+    registry["ui.slots"]("register", slot="card:floating", entry_id="jar", widget_class=Page, container="right")
 """
     write(path, source)
     assert page.rpc_trial(track.folder.name)["ok"]
@@ -748,7 +882,7 @@ def test_inline_trial_failure_retry_and_edit_in_place(studio, qtbot):
     root = track.session.work / "draft-ui"
     (root / ".drifox-plugin").mkdir(parents=True)
     (root / "ui").mkdir()
-    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": []}
+    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": ["ui.slots"]}
     write(root / ".drifox-plugin/plugin.json", json.dumps(manifest))
     path = root / "ui/__init__.py"
     write(path, "def register_ui(registry):\n    raise ValueError('登记失败')\n")
@@ -761,7 +895,7 @@ def test_inline_trial_failure_retry_and_edit_in_place(studio, qtbot):
         """from PyQt5.QtWidgets import QLineEdit
 
 def register_ui(registry):
-    registry.register_floating_card("draft-ui", "quick", QLineEdit, "left")
+    registry["ui.slots"]("register", slot="card:floating", entry_id="quick", widget_class=QLineEdit, container="left")
 """,
     )
     page.trial.retry.click()
@@ -997,7 +1131,7 @@ def test_stage_reports_current_render_result_and_hides_premature_trial(studio, q
     root = track.session.work / "stage-check"
     (root / "ui").mkdir(parents=True)
     (root / ".drifox-plugin").mkdir()
-    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": []}
+    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": ["ui.slots"]}
     write(root / ".drifox-plugin/plugin.json", json.dumps(manifest))
     path = root / "ui/__init__.py"
     write(path, "def register_ui(registry):\n    raise ValueError('无法读取便签')\n")
@@ -1022,7 +1156,14 @@ def test_stage_reports_current_render_result_and_hides_premature_trial(studio, q
         """from PyQt5.QtWidgets import QLineEdit
 
 def register_ui(registry):
-    registry.register_floating_card("stage-check", "notes", Editor, "right", title="工作便签")
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="notes",
+        widget_class=Editor,
+        container="right",
+        title="工作便签",
+    )
 
 class Editor(QLineEdit):
     def __init__(self, parent=None):
@@ -1216,7 +1357,7 @@ def test_installed_plugin_annotate_copy_and_continue_after_install(studio, qtbot
     (root / ".drifox-plugin").mkdir()
     write(root / "config.json", '{"private":"retained"}')
     write(root / ".drifox-plugin/plugin.json", json.dumps({
-        "name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": [],
+        "name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": ["ui.slots"],
     }))
     original = """from PyQt5.QtWidgets import QPushButton, QVBoxLayout, QWidget
 
@@ -1228,8 +1369,15 @@ class Editor(QWidget):
         QVBoxLayout(self).addWidget(self.button)
 
 def register_ui(registry):
-    registry.register_floating_card("test-card", "other", QWidget, "right")
-    registry.register_floating_card("test-card", "same", Editor, "left", title="小猫")
+    registry["ui.slots"]("register", slot="card:floating", entry_id="other", widget_class=QWidget, container="right")
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="same",
+        widget_class=Editor,
+        container="left",
+        title="小猫",
+    )
 """
     write(root / "ui/__init__.py", original)
     sender = Mock()

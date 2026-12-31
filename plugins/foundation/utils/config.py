@@ -17,12 +17,12 @@ from copy import deepcopy
 from contextlib import contextmanager
 from enum import Enum
 from typing import Any, Callable, List
-import uuid
 
 import orjson as json
 from loguru import logger
 
 from . import config_items
+from .file_transaction import exclusive, replace_bytes, stamp
 from .secret_store import MODE_KEYRING, MODE_NONE, MODE_PASSWORD
 
 ConfigSerializer = config_items.ConfigSerializer
@@ -38,6 +38,18 @@ class ListDictValidator(config_items.ConfigValidator):
         if isinstance(value, list):
             return value
         return []
+
+
+class ProviderListValidator(config_items.ConfigValidator):
+    """配置加载、云端回填和本机编辑共用同一模型目录规则。"""
+
+    def correct(self, value):
+        if not value:
+            return value
+        from ..dependencies import provider_profiles
+
+        return provider_profiles.clean_provider_lists(value)
+
 
 class OptionalFolderPathValidator(config_items.ConfigValidator):
     """可空目录路径：空 = 用内置默认；非空时按存在性校验，但**不自动建目录**。
@@ -175,11 +187,14 @@ DEFAULT_DARK_THEME = "true-black"
 class Settings(config_items.QConfig):
     _instance = None
     _suppress_since: float | None = None
+    _owner = None
+    _replica = None
+    _baseline = None
     # 类级别关闭标志 — 一旦设置，任何实例的 save() 都会跳过
     _closing_down = False
     # 进程内写盘互斥：token 刷新（同步后台线程）与主线程 UI 可能并发 save，
     # 整文件覆盖非原子，交错写会丢一方变更甚至写坏 JSON；
-    _save_lock = threading.Lock()
+    _save_lock = threading.RLock()
     # 配置是否成功从文件加载（用于外部判断默认值与实际值的区别）
     _config_loaded = False
 
@@ -469,6 +484,35 @@ class Settings(config_items.QConfig):
             return False
         return raw == b"1"
 
+    @classmethod
+    @contextmanager
+    def write_transaction(cls, path):
+        """独立 CLI、同步任务和桌面共用同一把锁。锁文件不会随配置原子替换。"""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with cls._save_lock, exclusive(path.with_suffix(".config.lock")):
+            yield
+
+    def _external_changes(self, current):
+        # 独立进程可能在本次加载之后写入。保持按配置项合并，直至显式重载。
+        if not self._baseline or self._baseline[0] != self.file:
+            return None
+        _, revision, previous = self._baseline
+        if stamp(self.file) == revision or not self.file.is_file():
+            return None
+        latest = json.loads(self.file.read_bytes())
+        if not isinstance(latest, dict):
+            raise ValueError("app.config 需要对象")
+        # 凭据存储模式和服务商内容必须作为整体处理，不能跨模式拼接。
+        credentials = (("General", "SecretMode"), ("General", "SecretKdfSalt"), ("LLM", "SavedProviders"))
+        editing = any(current[g][k] != previous[g][k] for g, k in credentials)
+        if editing and (latest.get("General") or {}).get("SecretMode") != previous["General"]["SecretMode"]:
+            raise RuntimeError("凭据存储模式已更改，请重新加载配置")
+        for group, values in current.items():
+            for key, value in values.items():
+                if value != previous[group][key] or (editing and (group, key) in credentials):
+                    latest.setdefault(group, {})[key] = value
+        return latest, editing
+
     def save(self):
         """save config - 关闭时不写入磁盘，防止覆盖用户粘贴的配置"""
         # 三层防护：类级别关闭标志 | 实例级别关闭标志 | app 正在退出
@@ -482,14 +526,18 @@ class Settings(config_items.QConfig):
         if _suppress:
             logger.debug(f"[Settings] 同步合并写盘期间跳过一次保存: {_suppress}")
             return
-        # 🛡️ 进程内写盘互斥：守卫命中走上方快速 return，不占锁
-        with Settings._save_lock:
-            # 确保目录存在
-            self.file.parent.mkdir(parents=True, exist_ok=True)
+        if self._replica is not None:
+            self._replica.save()
+            return
+        with self.write_transaction(self.file):
+            if self._suppress_save_reason:
+                return
             # toDict() 内层值与 item.value 共享引用，必须深拷贝后剥钥，
             # 否则会污染内存态导致 UI 回显 / API 请求丢 key
-            data = deepcopy(self.toDict())
-            # 旧进程可覆盖整份配置，但不能决定另一进程的绑定状态。
+            logical = deepcopy(self.toDict())
+            external = self._external_changes(logical)
+            data, process_secrets = external if external else (deepcopy(logical), True)
+            # 绑定状态由独立标记决定。
             bound = self.local_cloud_binding()
             if bound is not None:
                 data.setdefault("PersonalInfo", {})["RepoConnected"] = bound
@@ -498,7 +546,10 @@ class Settings(config_items.QConfig):
             try:
                 from .app_state import set as _state_set
 
-                _state_set("selected_model", str(self.llm_selected_model.value or ""))
+                selected = logical["LLM"]["SelectedModel"]
+                previous = self._baseline[2] if self._baseline and self._baseline[0] == self.file else None
+                if previous is None or previous["LLM"]["SelectedModel"] != selected:
+                    _state_set("selected_model", str(selected or ""))
             except Exception:
                 logger.debug("[Settings] 本机模型选择写缓存失败", exc_info=True)
             _llm = data.get("LLM")
@@ -521,7 +572,7 @@ class Settings(config_items.QConfig):
             except Exception:
                 logger.debug("[Settings] 同步元数据落盘失败，沿用内存值", exc_info=True)
             mode = str(self.secret_mode.value or MODE_KEYRING)
-            if mode != MODE_NONE:
+            if process_secrets and mode != MODE_NONE:
                 try:
                     from .secret_store import SecretStore, seal_secrets, strip_secrets
 
@@ -546,9 +597,10 @@ class Settings(config_items.QConfig):
                         logger.exception("[SecretStore] 密钥加密失败，保留原文件")
                         raise
                     logger.exception("[SecretStore] 密钥剥出失败，本次按明文落盘")
-            # 写入文件
-            with open(self.file, "wb") as f:
-                f.write(json.dumps(data, option=json.OPT_INDENT_2))
+            replace_bytes(self.file, json.dumps(data, option=json.OPT_INDENT_2))
+            self._baseline = (self.file, None if external else stamp(self.file), logical)
+        if self._owner is not None:
+            self._owner.publish()
 
     def load(self):
         """load config，加载后按 secret_mode 回填服务商 API_KEY。
@@ -556,8 +608,15 @@ class Settings(config_items.QConfig):
         必须在 _migrate_saved_providers（get_instance 中紧随 load 调用）之前
         完成：config_id 是 (API_URL, API_KEY) 的 hash，回填晚了会算错 hash。
         """
+        if self._replica is not None:
+            self._replica.apply(*self._replica.remote["snapshot"](), full=True)
+            return
         self.clear_pending_cloud_keys()
-        super().load()
+        # 反序列化期间的服务商记录尚未回填密钥，不向执行进程发送中间态。
+        with self.suppress_save("preference-load"), self.write_transaction(self.file):
+            super().load()
+            revision = stamp(self.file)
+        self._baseline = None
         bound = self.local_cloud_binding()
         if bound is not None:
             self.personal_cloud_connected.value = bound
@@ -576,6 +635,10 @@ class Settings(config_items.QConfig):
         except Exception:
             logger.exception("[SecretStore] 密钥回填失败，按文件值继续")
         self._load_local_state_items()
+        if self._baseline is None:
+            self._baseline = (self.file, revision, deepcopy(self.toDict()))
+        if self._owner is not None:
+            self._owner.publish()
 
     def _load_local_state_items(self) -> None:
         """设备本地态配置项：真源在缓存目录，app.config 里的值只用于首次迁移。
@@ -694,7 +757,7 @@ class Settings(config_items.QConfig):
                 return True
         return False
 
-    def _disk_cipher_backup(self) -> Dict[str, str]:
+    def _disk_cipher_backup(self) -> dict[str, str]:
         """磁盘文件里现存的密文（config_id → 密文），作为落盘时的最后兜底。
 
         内存的 ``_cipher_backup`` 只在 load 读到密文时才填充；切模式、跨设备
@@ -923,7 +986,7 @@ class Settings(config_items.QConfig):
     auto_start = config_items.ConfigItem("General", "AutoStart", False, config_items.BoolValidator())
 
     # 版本信息
-    current_version = "v0.8.0"
+    current_version = "v0.8.4"
     # 构建变体：pyqt5 | pyside6。同一 Release 同时挂两套安装包，更新器据此选包，
     # 插件市场据此选官方插件库分支（pyqt5 → main，pyside6 → pyside6）。
     # CI 构建期由 release.yml 的 Inject build_variant 步骤按 matrix 覆写，缺省取本分支值。
@@ -1004,7 +1067,7 @@ class Settings(config_items.QConfig):
 
     # ========== 大模型对话默认配置 ==========
     # 保存的免费/自定义服务商配置
-    llm_saved_providers = config_items.ConfigItem("LLM", "SavedProviders", {})
+    llm_saved_providers = config_items.ConfigItem("LLM", "SavedProviders", {}, ProviderListValidator())
     # 按模型名覆盖的参数（最大Token、温度、思考相关等），key=模型名
     llm_model_overrides = config_items.ConfigItem("LLM", "ModelOverrides", {})
     # 最近选择的模型
@@ -1031,6 +1094,8 @@ class Settings(config_items.QConfig):
     # 主智能体选择（单选，通过 inject_agent_identity hook 注入系统提示词）
     llm_primary_agent = config_items.ConfigItem("LLM", "PrimaryAgent", "")
     llm_agent_runtime = config_items.ConfigItem("LLM", "AgentRuntime", "fox-runtime")
+    # 控制主助手主动制作和展示视觉成果的偏好，不限制用户明确请求的工具。
+    llm_visual_preference = config_items.ConfigItem("LLM", "VisualPreference", True, config_items.BoolValidator())
     # 智能体完成通知
     llm_notify_enabled = config_items.ConfigItem("LLM", "NotifyEnabled", True, config_items.BoolValidator())
     # 窗口在焦点时不触发通知（关闭后窗口在前台也通知）
@@ -1042,7 +1107,7 @@ class Settings(config_items.QConfig):
     llm_notify_sound = config_items.OptionsConfigItem(
         "LLM",
         "NotifySound",
-        "beep",
+        "short",
         config_items.OptionsValidator(config_items.NOTIFICATION_SOUNDS),
     )
     # 繁忙时 Enter 键行为（仅智能体运行时生效；Ctrl+Enter 恒为另一行为）
@@ -1111,6 +1176,8 @@ class Settings(config_items.QConfig):
     ui_message_identity = config_items.ConfigItem("UI", "MessageIdentity", False, config_items.BoolValidator())
 
     ui_startup_animation = config_items.ConfigItem("UI", "StartupAnimation", "system/fox-startup")
+    # 早期版本可能自动保存 FullStartupAnimation=false。仅用户明确选择提前进入才缩短动画。
+    ui_early_entry = config_items.ConfigItem("UI", "EarlyStartupEntry", False, config_items.BoolValidator())
 
     # 系统「减少动态效果」关闭时是否仍播放动效（外观页「始终播放动效」）。
     # 默认 False = 尊重系统辅助功能偏好；True 时不查询系统开关。
@@ -1147,10 +1214,6 @@ class Settings(config_items.QConfig):
 
     # 主对话工具定义的加载偏好，不改变插件开关和执行审批。
     tool_loading = config_items.OptionsConfigItem("Tools", "Loading", "auto", config_items.OptionsValidator(["auto", "full"]))
-    tool_selection = config_items.OptionsConfigItem(
-        "Tools", "Selection", "auto", config_items.OptionsValidator(["fast", "auto", "precise", "deep"])
-    )
-    tool_selection_model = config_items.ConfigItem("Tools", "SelectionModel", "")
     pinned_tools = config_items.ConfigItem("Tools", "Pinned", [])
     ai_capability_management = config_items.ConfigItem("Tools", "AIManagement", False, config_items.BoolValidator())
     ai_capability_state = config_items.ConfigItem("Tools", "AIState", {})

@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LLM Chatter 主入口
-以独立弹窗模式启动
+DriFox 桌面分发入口
 """
 
 import os
@@ -65,10 +64,25 @@ def main():
     from pathlib import Path
     from drifox_zero import configure
 
-    configure(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent, mode="desktop")
+    if "--backend-worker" in sys.argv[1:]:
+        import socket
+
+        with socket.socket(fileno=int(os.environ.pop("ZERO_PROCESS_FD"))) as channel:
+            channel.set_inheritable(False)
+            configure(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent, mode="cli")
+            from drifox_zero.application import launch
+
+            return launch("backend", channel)
+
+    # 分发根选定后不可切换。预览使用自己的配置、历史、插件与单实例锁。
+    preview = "--zero-preview" in sys.argv[1:]
+    mode = "zero-desktop" if preview or "--zero-desktop" in sys.argv[1:] else "desktop"
+    if preview:
+        os.environ["DRIFOX_DATA_DIR"] = str(Path.home() / ".drifox-zero-preview")
+    configure(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent, mode=mode)
     from drifox_zero.application import launch
 
-    return launch("desktop")
+    return launch(mode, preview=preview) if mode == "zero-desktop" else launch(mode)
 
 
 if __name__ == "__main__":

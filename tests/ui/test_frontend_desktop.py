@@ -105,11 +105,7 @@ def test_frontend_plugin_preferences(monkeypatch):
     events = []
     reg = SimpleNamespace(get=lambda name: config)
     store = SimpleNamespace(get=lambda name, key: data[key], set_values=lambda name, fields: not data.update(fields))
-    monkeypatch.setattr(
-        dependencies,
-        "plugin_config_registry",
-        SimpleNamespace(PluginConfigRegistry=SimpleNamespace(get_instance=lambda: reg)),
-    )
+    monkeypatch.setattr(dependencies, "config_schemas", reg)
     monkeypatch.setattr(dependencies, "plugin_config_store", SimpleNamespace(PluginConfigStore=lambda: store))
     monkeypatch.setattr(
         dependencies, "event_bus", lambda: SimpleNamespace(publish=lambda name, **kw: events.append(kw))

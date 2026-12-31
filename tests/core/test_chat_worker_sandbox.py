@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """worker 层接入：sandbox_check_tool 元数据路由 + deny/confirm 语义"""
 
-from plugins.tool_runtime.toolkit import sandbox
-from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
+from plugins.tool_backend.toolkit import sandbox
+from plugins.tool_backend.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
 
 def _cfg(enabled=True):
@@ -62,25 +62,25 @@ def test_command_tool_network_escalates():
 def test_worker_denies_on_registry_failure(monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
-    from plugins.tool_runtime.toolkit import registry as registry_mod
+    from plugins.approval_backend.interaction.session import SessionInteraction
+    from plugins.tool_backend.toolkit import registry as registry_mod
 
     def _boom():
         raise RuntimeError("registry unavailable")
 
     monkeypatch.setattr(registry_mod.ToolRegistry, "get_instance", staticmethod(_boom))
     monkeypatch.setattr(SandboxConfig, "_instance", _cfg())
-    worker = SimpleNamespace(tool_executor=SimpleNamespace(get_workdir=lambda: "."))
-    assert OpenAIChatWorker._sandbox_verdict(worker, "write", {"path": "x"}) == "deny"
+    worker = SimpleNamespace(tool_resources=SimpleNamespace(get_workdir=lambda: "."))
+    assert SessionInteraction._sandbox_verdict(worker, "write", {"path": "x"}) == "deny"
 
 
 # ── 删除垃圾箱钩子（_backup_delete_targets：只看垃圾桶开关，与沙箱/删除审批无关）──
 
 
 def _call_backup(tool_name, arguments):
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.runtime_bridge.connection import RuntimeConnection
 
-    return OpenAIChatWorker._backup_delete_targets(object(), arguments)
+    return RuntimeConnection._backup_delete_targets(object(), arguments)
 
 
 def _make_cfg(tmp_path, trash_enabled, sandbox=False, delete_approval=False):

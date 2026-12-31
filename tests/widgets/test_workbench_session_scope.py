@@ -57,11 +57,14 @@ def add_chat(tm_window, monkeypatch):
     return add
 
 
+@pytest.mark.parametrize("initially_collapsed", [False, True])
 @pytest.mark.parametrize("mode", ["manual", "auto", "hidden"])
-def test_promote_draft_keeps_live_workbench_and_card_ownership(tm_window, qtbot, mode):
+def test_promote_draft_keeps_live_workbench_and_card_ownership(tm_window, qtbot, mode, initially_collapsed, monkeypatch):
     """首发只登记草稿。窄窗不重新分配左右栏，手动关闭和自动收起仍按原意执行。"""
+    from plugins.foundation.utils.config import Settings
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
+    monkeypatch.setattr(Settings.get_instance().ui_sidebar_collapsed, "value", initially_collapsed)
     chat = QWidget()
     chat._window_id = "draft-window"
     session = SimpleNamespace(session_id="")
@@ -80,14 +83,18 @@ def test_promote_draft_keeps_live_workbench_and_card_ownership(tm_window, qtbot,
         assert panel.current_tab_id() == card
         if mode == "hidden":
             tm_window.set_workbench_visible(False, animate=False)
+            qtbot.waitUntil(lambda: tm_window._splitter.sizes()[2] == 0)
         # 补执行一次启动期的延迟恢复，不能覆盖工作台已取得的空间。
         tm_window._apply_restored_panel_width()
         width = tm_window._splitter.sizes()[2]
         collapsed = tm_window._tab_panel._collapsed
-        assert collapsed == (mode != "hidden")
+        assert collapsed == (initially_collapsed or mode != "hidden")
         assert tm_window.is_workbench_visible() == (mode != "hidden")
         session.session_id = "first-message"
         assert tm_window.promote_draft(chat) == 0
+        tm_window._apply_restored_panel_width()
+        assert tm_window._sidebar_collapsed_by_scope[session.session_id] is initially_collapsed
+        assert chat._window_id not in tm_window._sidebar_collapsed_by_scope
         # 首发前排队的窗口缩放回调即使迟到，也不能拿旧宽度盖掉手动展开。
         tm_window._deferred_resize_complete(previous_sizes)
         qtbot.wait(100)

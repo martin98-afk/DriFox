@@ -1,0 +1,66 @@
+{
+  "name": "mobile-remote",
+  "display_name": {
+    "zh": "远程对话",
+    "en": "Remote Chat"
+  },
+  "description": "在手机或电脑浏览器中继续对话、管理共享文件、下载生成的文件和处理授权。支持同一 Wi-Fi、Tailscale 专网和公网。",
+  "version": "0.10.0",
+  "author": {
+    "name": "DriFox Team"
+  },
+  "license": "GPL-3.0-or-later",
+  "type": "system",
+  "min_host_version": "0.8.0",
+  "api_version": 2,
+  "keywords": [
+    "mobile",
+    "remote",
+    "pwa",
+    "chat",
+    "phone"
+  ],
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "capabilities": [
+    "ui.slots",
+    "ui.url.open",
+    "session.list",
+    "project.read",
+    "session.read",
+    "session.send",
+    "provider.list",
+    "model.enumerate",
+    "model.set",
+    "session.interrupt",
+    "session.thread",
+    "session.focus",
+    "service.history-manager:history",
+    "session.history",
+    "conversation.activity",
+    "session.interaction",
+    "permission.control",
+    "question.control",
+    "stream.subscribe",
+    "window.current",
+    "storage.data_dir",
+    "secret.read",
+    "secret.write",
+    "plugin.config.read",
+    "plugin.config.write",
+    "ui.notify"
+  ],
+  "components": {
+    "ui": true
+  },
+  "config_keys": [
+    "enabled",
+    "port",
+    "lan_access",
+    "public_url",
+    "poll_ms",
+    "file_roots"
+  ]
+}

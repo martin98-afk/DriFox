@@ -30,10 +30,11 @@ tests/debug/_probe_stop_loss_and_tool_body.py）：
 
 import re
 import sys
-from pathlib import Path
 
 from PyQt5.QtCore import QObject, Qt, pyqtSignal
 from PyQt5.QtWidgets import QApplication
+
+from tests.widgets.card_skeleton_source import skeleton_source
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
@@ -257,9 +258,7 @@ def test_serve_tool_body_recovers_markdown_text():
 
 def test_fill_tool_body_empty_clears_lazy_body_marker():
     """空 html 时必须清 lazyBody 标记：留着会无限重试空请求且 2s 兜底已失效。"""
-    from plugins.qt_frontend.widgets import card_viewers
-
-    src = Path(card_viewers.__file__).read_text(encoding="utf-8")
+    src = skeleton_source()
     m = re.search(
         r"window\._fillToolBody = function \(callId, b64\) \{\{(.*?)\n\s*\}\};",
         src,

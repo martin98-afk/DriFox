@@ -23,6 +23,7 @@ resize 松手后卡片要从 preview 占位恢复：``set_resize_preview_mode(Fa
     python -m pytest tests/widgets/test_restore_batch_adaptive.py -v
 """
 
+import inspect
 import os
 import sys
 from unittest.mock import MagicMock
@@ -41,6 +42,7 @@ from plugins.qt_frontend.main_widget import (  # noqa: E402
     _RESTORE_BATCH_MIN,
     _RESTORE_BATCH_SLOW_MS,
 )
+from tests.main_window_source import method_module  # noqa: E402
 
 
 class _StubCard(QWidget):
@@ -86,7 +88,7 @@ def _orchestrator_current(monkeypatch):
     """让 ResizeOrchestrator 恒定判定「当前页」，避免跨测试污染。"""
     orch = MagicMock()
     orch.is_current.return_value = True
-    monkeypatch.setattr("plugins.qt_frontend.main_widget.ResizeOrchestrator.get_instance", lambda: orch)
+    monkeypatch.setattr(method_module("_process_restore_batch").ResizeOrchestrator, "get_instance", lambda: orch)
     return orch
 
 
@@ -102,8 +104,10 @@ def test_visible_cards_go_through_queue_not_restored_at_once(qapp, monkeypatch):
     cards = [_StubCard(i * 150) for i in range(12)]
     win = _make_window(cards)
     scheduled = []
-    # 链路用 isinstance(item.widget(), MessageCard) 过滤，桩卡片替换该判据
-    monkeypatch.setattr("plugins.qt_frontend.main_widget.MessageCard", _StubCard)
+    # 布局遍历函数按 MessageCard 过滤，仅替换该函数实际解析的类型。
+    module = inspect.getmodule(method_module("_begin_restore_chain")._chat_message_cards)
+    assert module is not None
+    monkeypatch.setattr(module, "MessageCard", _StubCard)
     monkeypatch.setattr(QTimer, "singleShot", staticmethod(lambda msec, cb: scheduled.append((msec, cb))))
 
     win._begin_restore_chain(0)
@@ -128,7 +132,8 @@ def test_batch_size_shrinks_when_slow(qapp, monkeypatch):
     win = _make_window(cards)
     monkeypatch.setattr(QTimer, "singleShot", staticmethod(lambda msec, cb: None))
     monkeypatch.setattr(
-        "plugins.qt_frontend.main_widget.QElapsedTimer",
+        method_module("_process_restore_batch"),
+        "QElapsedTimer",
         lambda: _FakeTimer(_RESTORE_BATCH_SLOW_MS + 10),
     )
 
@@ -147,7 +152,7 @@ def test_batch_size_grows_when_fast(qapp, monkeypatch):
     cards = [_StubCard(i * 150) for i in range(12)]
     win = _make_window(cards)
     monkeypatch.setattr(QTimer, "singleShot", staticmethod(lambda msec, cb: None))
-    monkeypatch.setattr("plugins.qt_frontend.main_widget.QElapsedTimer", lambda: _FakeTimer(1))
+    monkeypatch.setattr(method_module("_process_restore_batch"), "QElapsedTimer", lambda: _FakeTimer(1))
 
     win._restore_queue = cards
     win._restore_batch_idx = 0

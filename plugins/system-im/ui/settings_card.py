@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Dict, Optional
 
 from loguru import logger
@@ -27,6 +28,7 @@ _POLL_MS = 2000
 
 _STATE_TEXT = {
     "online": "在线",
+    "setup": "待配置",
     "offline": "未连接",
     "paused": "服务已停止",
     "connecting": "连接中",
@@ -98,6 +100,7 @@ class _PlatformRow(QWidget):
 
         self.state_label = CaptionLabel(_STATE_TEXT["unavailable"], self)
         # 错误信息可能较长：允许换行，避免单行撑爆布局把右侧按钮顶出可视区
+        self.state_label.setTextFormat(Qt.PlainText)
         self.state_label.setWordWrap(True)
         self.state_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         layout.addWidget(self.state_label, 1)
@@ -125,6 +128,9 @@ class _PlatformRow(QWidget):
             state, color = "paused", Colors.TEXT_MUTED
         elif not available:
             state, color = "unavailable", Colors.TEXT_MUTED
+        elif enabled and info.get("config_valid") is False:
+            state, color = "setup", Colors.WARNING
+            error = info.get("config_error") or "请检查平台设置"
         elif error:
             state, color = "error", Colors.ERROR
         elif not enabled:
@@ -137,15 +143,22 @@ class _PlatformRow(QWidget):
             state, color = "offline", Colors.TEXT_MUTED
 
         text = _STATE_TEXT[state]
-        if state == "error":
-            text = f"错误：{str(error)[:40]}"
+        if state in ("setup", "error"):
+            text = f"{text}：{str(error)[:40]}"
+        if state == "online" and "last_received" in info:
+            timestamp = info["last_received"]
+            when = datetime.fromtimestamp(timestamp).strftime("%m-%d %H:%M:%S") if timestamp else ""
+            text += f" · 最近收信 {when}" if when else " · 本次连接尚未收信"
         if state == "connecting" and info.get("connecting_seconds"):
             text += f"（已等待 {info['connecting_seconds']} 秒）"
         self.state_label.setText(text)
         # 完整错误放 tooltip，避免截断后丢信息
-        self.state_label.setToolTip(str(error) if state == "error" else "")
+        detail = str(error) if state in ("error", "setup") else ""
+        if state == "online" and "account_scoped" in info:
+            detail = "会话按机器人账号隔离" if info["account_scoped"] else "当前适配器未提供账号标识"
+        self.state_label.setToolTip(detail)
         self.state_label.setStyleSheet(f"color: {color};")
-        self.reconnect_btn.setEnabled(running and available and enabled and not connecting)
+        self.reconnect_btn.setEnabled(running and available and enabled and not connecting and state != "setup")
 
         if self.enable_switch.isChecked() != enabled:
             self.enable_switch.blockSignals(True)
@@ -239,12 +252,37 @@ class ImGatewaySettingsCard(QWidget):
         refresh_btn.clicked.connect(self._refresh)
         footer_layout.addWidget(refresh_btn)
         layout.addWidget(footer)
+        self._data_label = CaptionLabel("", self)
+        self._data_label.setTextFormat(Qt.PlainText)
+        self._data_label.setWordWrap(True)
+        self._data_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._data_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        _hint_style(self._data_label)
+        layout.addWidget(self._data_label)
 
-    def _platform_defs(self) -> list:
+    @staticmethod
+    def search_items():
+        yield {"key": "service_enabled", "path": ["IM 服务", "启用服务"], "keywords": ["网关开关"]}
+        for platform in ImGatewaySettingsCard._platform_defs():
+            name = platform.display_name or platform.platform_id
+            for action, label in (("enable", "启用平台"), ("reconnect", "重新连接")):
+                yield {"key": f"{action}:{platform.platform_id}", "path": ["平台", name, label]}
+
+    def reveal_setting(self, key):
+        if key == "service_enabled":
+            return self._service_switch
+        action, _, pid = key.partition(":")
+        row = self._rows.get(pid)
+        if row is not None:
+            return row.enable_switch if action == "enable" else row.reconnect_btn
+        return None
+
+    @staticmethod
+    def _platform_defs() -> list:
         try:
             from types import SimpleNamespace
 
-            definitions = caps_for("service.system-im:platform_labels", surface="ui")
+            definitions = caps_for("service.system-im:platform_labels", plugin=_PLUGIN_NAME, surface="ui")
             return [SimpleNamespace(platform_id=pid, display_name=title) for pid, title in definitions()] if definitions else []
         except Exception as e:  # noqa: BLE001 - 注册表不可用按无平台展示
             logger.debug(f"[system-im] 平台注册表查询失败: {e}")
@@ -289,6 +327,7 @@ class ImGatewaySettingsCard(QWidget):
             self._service_state.setText("未就绪")
             self._service_switch.setEnabled(False)
             self._session_label.setText("")
+            self._data_label.hide()
             return
         try:
             status = service.get_status() or {}
@@ -313,6 +352,13 @@ class ImGatewaySettingsCard(QWidget):
             f"{len(platforms)} 个平台 · {online} 在线 · {int(status.get('session_count') or 0)} 个会话"
         )
 
+        directory = status.get("data_dir")
+        self._data_label.setVisible(bool(directory))
+        if directory:
+            label = f"{status.get('environment', '当前环境')} · 网关数据目录  {directory}"
+            if label != self._data_label.text():
+                self._data_label.setText(label)
+                self._data_label.setToolTip(str(directory))
         for pid, row in self._rows.items():
             row.update_state({**(platforms.get(pid) or {}), "running": running})
 

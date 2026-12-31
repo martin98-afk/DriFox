@@ -21,9 +21,10 @@
 # ui/__init__.py
 def register_ui(registry):
     from .cards import MyCardWidget
-    registry.register_floating_card(
-        plugin_name="<plugin-name>",
-        card_id="my-card",
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="my-card",
         widget_class=MyCardWidget,
         container="bottom",
         title="我的卡片",
@@ -120,11 +121,12 @@ def _fetch_data(self) -> dict:
 
 ```python
 # ui/__init__.py
-registry.register_floating_card(
-    plugin_name="<plugin-name>",
-    card_id="my-card",
+registry["ui.slots"](
+    "register",
+    slot="card:floating",
+    entry_id="my-card",
     widget_class=MyCardWidget,
-    container="top",  # ← 改这里（可选：bottom / top / left / right / full）
+    container="top",
     title="我的卡片",
 )
 ```

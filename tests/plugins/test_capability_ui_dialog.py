@@ -38,6 +38,7 @@ def test_every_catalog_cap_has_provider_or_is_exempt():
 
     bootstrap.ensure_registered("ui")
     bootstrap.ensure_registered("tool")
+    bootstrap.ensure_runtime()
     reg = CapabilityRegistry.get_instance()
 
     # 暂未提供实现的能力（设计上登记了但还没落地），新增实现后从这里移除

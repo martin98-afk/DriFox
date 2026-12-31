@@ -78,6 +78,21 @@ class SqliteStorageEngine:
         """message_extras 懒读（UI 渲染 / agent_trace Thinking 回看）。"""
         return self._store.load_msg_extras(session_id, idxs)
 
+    def prepare_branch_save(self, messages: list):
+        return self._repo.prepare_branch_save(messages)
+
+    def get_session_header(self, session_id: str) -> dict | None:
+        return self._store.get_session_header(session_id)
+
+    def read_for_archive(self, session_id: str):
+        return self._repo.read_for_archive(session_id) if self._repo is not None else None
+
+    def delete_archived_session(self, session_id: str, version: str, project: str | None = None) -> bool:
+        return self._store.delete_archived_session(session_id, version, project)
+
+    def cleanup_archived_project(self, project, versions):
+        return self._store.force_cleanup_project(project, expected_ids=set(versions), archive_versions=versions)
+
     def get_full_session(self, session_id: str) -> dict | None:
         return self._repo.get_full_session(session_id) if self._repo is not None else None
 
@@ -100,8 +115,13 @@ class SqliteStorageEngine:
     # ---------- 消费方方法（history_manager / memory_manager / session_handler 调用集，
     # 委托 SessionStore 同名方法，行为零变化） ----------
 
-    def append_stream_part(self, session_id: str, field: str, piece: str, model: str, config: str) -> bool:
-        return self._repo.append_stream_part(session_id, field, piece, model, config)
+    supports_stream_version = True
+
+    def append_stream_part(self, session_id, field, piece, model, config, expected_version=None) -> bool:
+        return self._store.append_stream_part(session_id, field, piece, model, config, expected_version)
+
+    def replace_stream_tail(self, session_id, field, piece, model, config, tail, expected_version=None) -> bool:
+        return self._store.replace_stream_tail(session_id, field, piece, model, config, tail, expected_version)
 
     def save_session(self, session: dict) -> bool:
         return self._store.save_session(session)
@@ -129,6 +149,9 @@ class SqliteStorageEngine:
     def delete_session(self, session_id: str) -> bool:
         return self._store.delete_session(session_id)
 
+    def delete_session_in_project(self, session_id: str, project: str) -> bool:
+        return self._store.delete_session_in_project(session_id, project)
+
     def get_session_count(self) -> int:
         return self._store.get_session_count()
 
@@ -150,8 +173,21 @@ class SqliteStorageEngine:
     def archive_sessions_by_project(self, project: str) -> int:
         return self._store.archive_sessions_by_project(project)
 
+    def schedule_subagent_cleanup(self, days: int) -> None:
+        self._store.schedule_subagent_cleanup(days)
+
     def clear_old_subagent_tasks(self, days: int = 7) -> int:
         return self._store.clear_old_subagent_tasks(days)
+
+    @property
+    def project_workdir(self):
+        return self._store.project_workdir
+
+    def project_records(self, project):
+        return self._store.get_sessions_lightweight(limit=-1, project=project)
+
+    def cleanup_project_snapshot(self, project, ids):
+        return self._store.force_cleanup_project(project, expected_ids=set(ids))
 
     def force_cleanup_project(self, project_name: str) -> bool:
         return self._store.force_cleanup_project(project_name)
@@ -181,6 +217,9 @@ class SqliteStorageEngine:
 
     # ---------- 可选能力：标题 / 计数 / 输入历史（委托 SessionStore 同名方法） ----------
 
+    def rename_session(self, session_id: str, title: str, *, manual: bool) -> bool:
+        return self._repo.rename_session(session_id, title, manual=manual)
+
     def update_session_title(self, session_id: str, title: str) -> bool:
         return self._store.update_session_title(session_id, title)
 
@@ -190,14 +229,16 @@ class SqliteStorageEngine:
     def get_input_history(self, limit: int = 50) -> List[Dict[str, Any]]:
         return self._store.get_input_history(limit=limit)
 
-    def add_input_history(self, content: str, attachments: Optional[list] = None) -> bool:
-        return self._store.add_input_history(content, attachments)
+    def add_input_history(self, content: str, attachments: Optional[list] = None, *, session_refs=None) -> bool:
+        return self._store.add_input_history(content, attachments, session_refs=session_refs)
 
 
-def register(registry):
+def register(pool):
     """系统插件注册入口 — 被 runtime_component_loader.scan_roots 调用。
 
     source 由 loader 的 _RegistryProxy 强制为 "plugin:system"，
     本函数不显式传入，保持与 tools/providers 插件约定一致。
     """
-    registry.register(SqliteStorageEngine())
+    # 桌面宿主也会扫描随包组件，但 SQLite 引擎只能在存储所属进程构造。
+    if not getattr(session_records.SessionStore, "remote", False):
+        pool["storage.register"](SqliteStorageEngine())

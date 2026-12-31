@@ -121,8 +121,8 @@ class TestMergeCacheEquivalence:
 
     def test_mirror_matches_sqlite_evolution(self, tmp_path):
         """同一操作序列：真库 add+get_all 演化 == 内存镜像演化。"""
-        from plugins.session_storage.store.session_store import SessionStore
-        from plugins.session_storage.utils.db_manager import DatabaseManager
+        from plugins.storage_backend.store.session_store import SessionStore
+        from plugins.storage_backend.utils.db_manager import DatabaseManager
 
         SessionStore._instance = None
         DatabaseManager._instance = None
@@ -138,6 +138,7 @@ class TestMergeCacheEquivalence:
                 ("hello", None),  # 非相邻重复：两侧都应保留
                 ("  spaced  ", None),  # 空白归一后入账
                 ("spaced", None),  # 与上一条（strip 后）相邻重复：跳过
+                ("", ["D:/photo.png"]),  # 纯媒体消息不需要合成文字
                 ("tail", []),
             ]
             mirror: list = []
@@ -162,6 +163,94 @@ class TestMergeCacheEquivalence:
                     pass
             SessionStore._instance = None
             DatabaseManager._instance = None
+
+
+@pytest.mark.parametrize("initial", ["ready", "unavailable", "raised"])
+def test_scheduled_history_keeps_submission_order_and_first_send(monkeypatch, initial):
+    from threading import Lock
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend.widgets.conversation import attachment_input_mixin as module
+
+    pending = []
+    rows = [{"text": "早期记录", "attachments": []}]
+
+    def read():
+        if initial == "raised":
+            raise RuntimeError("暂时读不到数据")
+        return list(rows) if initial == "ready" else None
+
+    def write(text, paths):
+        rows.insert(0, {"text": text, "attachments": paths})
+        return True
+
+    def thread(*, target, **kwargs):
+        return SimpleNamespace(start=lambda: pending.append(target))
+
+    monkeypatch.setattr(module, "threading", SimpleNamespace(Thread=thread, Lock=Lock))
+    mixin = module.AttachmentInputMixin
+    host = SimpleNamespace(
+        session_store=SimpleNamespace(get_input_history=read, add_input_history=write),
+        input_area=SimpleNamespace(load_history=lambda entries: None),
+        _merge_input_history_cache=mixin._merge_input_history_cache,
+    )
+    mixin._record_input_history(host, "第一条", ["a"])
+    initial = "ready"
+    mixin._record_input_history(host, "第二条", ["b"])
+    # 恢复读取时，写入线程尚未得到调度。
+    mixin._load_input_history(host, retry=1)
+    while pending:
+        pending.pop()()
+    assert [row["text"] for row in rows] == ["第二条", "第一条", "早期记录"]
+    assert host._input_history_cache == rows
+    mixin._record_input_history(host, "第三条", [])
+    pending.pop()()
+    assert host._input_history_cache == rows
+
+
+def test_input_history_sqlite_delayed_writer_keeps_latest_fifty(tmp_path, monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend.widgets.conversation.attachment_input_mixin import AttachmentInputMixin
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
+
+    monkeypatch.setattr(SessionStore, "_instance", None)
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
+    monkeypatch.setattr(SessionStore, "_start_background_maintenance", lambda *_: None)
+    store = SessionStore(str(tmp_path))
+    started, release, completed = Event(), Event(), Event()
+    writes = []
+
+    def delayed_write(text, paths):
+        if text == "0":
+            started.set()
+            release.wait(5)
+        writes.append(store.add_input_history(text, paths))
+        if len(writes) == 60:
+            completed.set()
+        return writes[-1]
+
+    host = SimpleNamespace(
+        session_store=SimpleNamespace(get_input_history=store.get_input_history, add_input_history=delayed_write),
+        input_area=SimpleNamespace(load_history=lambda entries: None),
+        _merge_input_history_cache=AttachmentInputMixin._merge_input_history_cache,
+    )
+    try:
+        for i in range(60):
+            AttachmentInputMixin._record_input_history(host, str(i), [f"{i}.txt"])
+            if not i:
+                assert started.wait(2)
+        assert not writes
+        release.set()
+        assert completed.wait(10)
+        assert all(writes)
+        assert [x["text"] for x in host._input_history_cache] == [str(i) for i in range(59, 9, -1)]
+        assert store.get_input_history() == host._input_history_cache
+    finally:
+        release.set()
+        store.close()
 
 
 if __name__ == "__main__":

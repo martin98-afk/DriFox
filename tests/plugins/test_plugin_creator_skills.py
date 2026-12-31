@@ -168,8 +168,8 @@ def test_example_in_host(tmp_path, example, qapp, monkeypatch):
     assert manifest["api_version"] == 2 and not catalog.unknown_declared(manifest["capabilities"])
     if info.has_component("tools"):
         from plugins.qt_frontend.contracts.tool_result_view import prepare_result_view
-        from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
-        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_backend.loaders.plugin_tool_loader import _run_register
+        from plugins.tool_backend.toolkit.registry import ToolRegistry
 
         registry = ToolRegistry()
         monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
@@ -341,7 +341,7 @@ def test_scaffold_registers_at_requested_location(qapp, tmp_path, position, mode
     assert check.returncode == 0 and "静态检查" in check.stdout, check.stderr
     info = PluginManager.get_instance()._scan_one_plugin_dir(root, "user", activate=False)
     assert info and not info.load_blocked and not info.manifest_warnings
-    assert info.manifest["capabilities"] == []
+    assert info.manifest["capabilities"] == ["ui.slots"]
     registry = UIPluginRegistry()
     try:
         assert registry.load_plugin(name, root)

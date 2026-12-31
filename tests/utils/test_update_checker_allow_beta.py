@@ -92,8 +92,8 @@ def test_prerelease_current_version_forces_beta_check(qapp, monkeypatch):
         allow_beta_update = type("B", (), {"value": False})()
 
     monkeypatch.setattr(uc, "base_settings", lambda: _FakeCfg())
-    uc.UpdateChecker._instance = None
-    uc.UpdateChecker._initialized = False
+    monkeypatch.setattr(uc.UpdateChecker, "_instance", None)
+    monkeypatch.setattr(uc.UpdateChecker, "_initialized", False)
     c = uc.UpdateChecker()
 
     # 捕获 allow_beta 赋值

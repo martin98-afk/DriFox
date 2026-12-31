@@ -30,10 +30,10 @@ def get_auth_type(provider_name: str, saved_auth_type: str = "") -> str:
     Returns:
         认证方式字符串（bearer / bce / none / anthropic …）
     """
-    from ..dependencies import provider_registry
+    from ..dependencies import provider_catalog
 
     try:
-        p = provider_registry.ProviderRegistry.get_instance().get(provider_name)
+        p = provider_catalog.get(provider_name)
     except Exception as e:
         logger.debug(f"[provider_ui_meta] get_auth_type 查注册表失败 provider={provider_name!r}: {e}")
         p = None
@@ -52,10 +52,10 @@ def get_preset_urls(provider_name: str) -> List[str]:
 
     返回的列表已去重且保序（插件声明序），可直接喂给 URL 下拉框。
     """
-    from ..dependencies import provider_registry
+    from ..dependencies import provider_catalog
 
     try:
-        p = provider_registry.ProviderRegistry.get_instance().get(provider_name)
+        p = provider_catalog.get(provider_name)
     except Exception as e:
         logger.debug(f"[provider_ui_meta] get_preset_urls 查注册表失败 provider={provider_name!r}: {e}")
         p = None
@@ -73,13 +73,28 @@ def get_preset_urls(provider_name: str) -> List[str]:
 
 def get_family(provider_name: str) -> str:
     """解析服务商能力族：插件声明 → ""（内置探测链由调用方兜底）。"""
-    from ..dependencies import provider_registry
+    from ..dependencies import provider_catalog
 
     try:
-        p = provider_registry.ProviderRegistry.get_instance().get(provider_name)
+        p = provider_catalog.get(provider_name)
     except Exception as e:
         logger.debug(f"[provider_ui_meta] get_family 查注册表失败 provider={provider_name!r}: {e}")
         p = None
     if p is None:
         return ""
     return str(getattr(p, "family", "") or "")
+
+
+def recover_provider_login(provider_name: str, original: dict, payload: dict, login_key: str) -> None:
+    """只在原服务商、原地址、用户主动保存本次登录结果时尝试原位恢复。"""
+    old = str(original.get("API_KEY") or "").strip()
+    if not old or not login_key or login_key != payload.get("API_KEY") or old == login_key:
+        return
+    if provider_name != original.get("provider_name") or original.get("API_URL") != payload.get("API_URL"):
+        return
+    from ..dependencies import provider_catalog
+
+    provider = provider_catalog.get(provider_name)
+    hook = provider.capabilities.get("recover_login_hook") if provider else None
+    if callable(hook) and hook(old, login_key):
+        payload["API_KEY"] = old

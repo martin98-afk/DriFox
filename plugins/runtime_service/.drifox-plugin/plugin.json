@@ -1,0 +1,179 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "runtime_service",
+  "display_name": {
+    "zh": "智能体运行时管理"
+  },
+  "description": "选择内核、创建执行会话与派发子任务",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "service.extension_host:components",
+    "service.foundation:settings"
+  ],
+  "system_services": {
+    "turn_bound": true,
+    "uses": [
+      "runtime.metrics_archive",
+      "runtime.run_scoped",
+      "runtime.connection",
+      "runtime.loop_policy",
+      "runtime.loop_policy_registry",
+      "runtime.create_executor",
+      "runtime.executor_kinds",
+      "runtime.runtime_audit_api",
+      "runtime.subagent",
+      "runtime.subagent_executor_registry",
+      "runtime.delegation",
+      "runtime.team_review_api"
+    ],
+    "sdk": {
+      "AgentRuntime": "agent_runtime.AgentRuntime",
+      "RuntimeServices": "agent_runtime.RuntimeServices",
+      "RuntimeSession": "agent_runtime.RuntimeSession",
+      "SessionRuntimeProvider": "agent_runtime.SessionRuntimeProvider",
+      "ExternalSubAgentExecutor": "delegation.ExternalSubAgentExecutor",
+      "LoopDecision": "loop_policy.LoopDecision",
+      "LoopState": "loop_policy.LoopState",
+      "MODEL_TIERS": "subagent.MODEL_TIERS",
+      "model_profile_parameter": "subagent.model_profile_parameter",
+      "model_tier_parameter": "subagent.model_tier_parameter",
+      "normalize_model_profiles": "subagent.normalize_model_profiles"
+    },
+    "components": {
+      "loop_policies": 140,
+      "agent_runtimes": 215,
+      "subagent_executors": 216
+    },
+    "provides": {
+      "runtime.policy.register": {
+        "level": "high",
+        "summary": "仅在 loop_policies 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "runtime.register": {
+        "level": "high",
+        "summary": "仅在 agent_runtimes 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "runtime.implementation.register": {
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "runtime.executor.register": {
+        "level": "high",
+        "summary": "在子代理执行器入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "runtime.turn.metrics": {
+        "level": "high",
+        "summary": "按会话和消息轮次读取脱敏统计",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "runtime.turn.describe": {
+        "level": "high",
+        "summary": "查看轮次所属运行时和状态",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "runtime.turn.subscribe": {
+        "level": "high",
+        "summary": "订阅指定轮次的统计变化",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "runtime.session.metrics": {
+        "level": "high",
+        "summary": "汇总指定会话的运行统计",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      }
+    },
+    "registrations": {
+      "loop_policies": {
+        "capability": "runtime.policy.register",
+        "registry": "loop_policy_registry.LoopPolicyRegistry"
+      },
+      "agent_runtimes": {
+        "capability": "runtime.register",
+        "registry": "runtime_registry.AgentRuntimeRegistry"
+      },
+      "subagent_executors": {
+        "capability": "runtime.executor.register",
+        "registry": "subagent_executor_registry.SubAgentExecutorRegistry"
+      }
+    },
+    "registration_port": "runtime.implementation.register",
+    "process_pool": {
+      "exports": {
+        "worker": {
+          "ui": [
+            "runtime.turn.metrics",
+            "runtime.turn.describe",
+            "runtime.turn.subscribe",
+            "runtime.session.metrics"
+          ]
+        }
+      }
+    }
+  },
+  "reload_paths": {
+    "bindings.py": [
+      "services"
+    ],
+    "contracts": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ],
+    "registries": [
+      "services"
+    ]
+  }
+}

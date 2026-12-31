@@ -15,7 +15,7 @@ E2 Task 6（主仓清理）：
   - manager / config 零硬编码「if platform == Platform.X」分支断言
     （inspect.getsource 锁，与 platform 模块所在位置无关）
   - 「6 def 齐备」断言：默认 skip；环境变量 DRIFOX_GATEWAY_PLUGINS2 指向
-    drifox-plugins2 仓根时启用，按各插件的 gateways/ 路径读取定义。
+    社区仓根时启用，读取 services/ 中的平台定义，兼容旧版 gateways/。
 """
 
 from __future__ import annotations
@@ -62,8 +62,14 @@ def _load_all_from_plugins2(plugins2_root: str):
 
     reg = GatewayPlatformRegistry()
     for pid in BUILTIN_IDS:
-        path = Path(plugins2_root) / "plugins" / f"gateway-{pid}" / "gateways" / f"{pid}.py"
-        runpy.run_path(str(path))["register"](reg)
+        plugin = Path(plugins2_root) / "plugins" / f"gateway-{pid}"
+        service = plugin / "services" / f"{pid}.py"
+        if service.is_file():
+            # 只检查平台定义与回调，不读取本机配置，也不启动连接。
+            definition = runpy.run_path(str(service))["definition"]
+            reg.register(definition({}.get, lambda key, value: True), source=plugin.name)
+        else:
+            runpy.run_path(str(plugin / "gateways" / f"{pid}.py"))["register"](reg)
     return reg
 
 

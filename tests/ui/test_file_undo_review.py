@@ -30,9 +30,9 @@ def test_message_file_undo(ui_app, ui_session, qtbot, tmp_path, monkeypatch, act
         (tmp_path / "two.bak").unlink()
 
     recorder = FileOperationRecorder()
-    from plugins.conversation_engine.services.clients import by_scope
+    from plugins.session_backend.services.clients import by_scope
 
-    monkeypatch.setattr(by_scope(owner._window_id).backend.tool_executor, "_file_recorder", recorder)
+    monkeypatch.setattr(by_scope(owner._window_id).backend.tool_resources, "_file_recorder", recorder)
     monkeypatch.setattr(recorder, "get_operations_for_preview", lambda sid, call: [operations[int(call)]])
     monkeypatch.setattr(owner, "_get_all_tool_call_ids_from_round", lambda index: ["0", "1", "2"])
     owner._undo_from_message(card)
@@ -110,9 +110,9 @@ def test_assistant_changes_undo_preserves_messages(ui_app, ui_session, qtbot, tm
     if action == "later_edit":
         path.write_bytes(b"manual")
     recorder = FileOperationRecorder()
-    from plugins.conversation_engine.services.clients import by_scope
+    from plugins.session_backend.services.clients import by_scope
 
-    monkeypatch.setattr(by_scope(owner._window_id).backend.tool_executor, "_file_recorder", recorder)
+    monkeypatch.setattr(by_scope(owner._window_id).backend.tool_resources, "_file_recorder", recorder)
     op = {"file_path": str(path), "backup_path": str(backup)}
     panel = module.FileChangesPanel(owner)
     panel.set_changes(
@@ -146,7 +146,8 @@ def test_versioned_undo_conflict_retry_and_merge(ui_app, ui_session, qtbot, tmp_
     from pathlib import Path
     from types import SimpleNamespace
 
-    from plugins.conversation_engine.services.clients import by_scope
+    from plugins.session_backend.services.clients import by_scope
+    from plugins.tool_backend.execution.file_changes import _read_snapshots
     from plugins.qt_frontend.widgets.ui_helpers import generate_multi_file_diff_html
 
     owner = ui_session
@@ -161,7 +162,7 @@ def test_versioned_undo_conflict_retry_and_merge(ui_app, ui_session, qtbot, tmp_
     )
     rec = FileOperationRecorder(store)
     rec._backup_base_dir = tmp_path / "backups" / "edits"
-    monkeypatch.setattr(by_scope(owner._window_id).backend.tool_executor, "_file_recorder", rec)
+    monkeypatch.setattr(by_scope(owner._window_id).backend.tool_resources, "_file_recorder", rec)
     monkeypatch.setattr(owner, "_get_all_tool_call_ids_from_round", lambda index: ["edit1"])
     target.write_bytes(b"old\nnote\n")
     with rec.edit_transaction(session.session_id, "edit1", "edit", target, target.read_bytes(), b"new\nnote\n"):
@@ -170,7 +171,10 @@ def test_versioned_undo_conflict_retry_and_merge(ui_app, ui_session, qtbot, tmp_
     report = generate_multi_file_diff_html(rows)
     assert str(target) in report.snapshots
     changes = import_module("plugins.system-file-changes.ui.snapshots")
-    assert changes._read_snapshots(rows) == ("old\nnote\n", "new\nnote\n")
+    assert _read_snapshots(rows) == ("old\nnote\n", "new\nnote\n")
+    # 卡片经公开服务审查快照，不得把此后手动编辑的内容算入本回合。
+    task = changes.compute_review_task(changes.compute_file_changes(rows))
+    assert "-old\n+new\n note\n" in task["task_description"]
     owner._undo_from_message(card)
     review = owner._pending_file_undo
     qtbot.waitUntil(review.isVisible)

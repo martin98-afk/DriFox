@@ -435,7 +435,7 @@ class TerminalGroup(QWidget):
         for task in tasks:
             if task.status == "running":
                 running += 1
-            elif task.status == "completed" and task.returncode not in (0, None):
+            elif task.status == "failed" or (task.status == "completed" and task.returncode not in (0, None)):
                 failed += 1
         done = len(tasks) - running - failed
         if running:
@@ -525,7 +525,6 @@ class TerminalGroup(QWidget):
     def _panel_geometry(self):
         top = self.header.geometry().bottom() + 1
         height = max(200, self.height() - top - 12)
-        height = max(200, self.height() - top - 12)
         return QRect(0, top, self.width(), height)
 
     def _layout_task_panel(self):
@@ -555,7 +554,6 @@ class TerminalGroup(QWidget):
         if not opening:
             anim.finished.connect(self._panel_hidden)
         self._panel_anim = anim
-        anim.start()
         anim.start()
 
     def _panel_hidden(self):

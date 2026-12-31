@@ -3,8 +3,8 @@
 
 import pytest
 
-from plugins.conversation_engine.contracts.message_serializer import MessageSerializer, SerializeContext
-from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
+from plugins.model_backend.contracts.message_serializer import MessageSerializer, SerializeContext
+from plugins.model_backend.contracts.model_adapter import ProtocolFlags
 
 
 class _FakeSerializer:
@@ -15,7 +15,7 @@ class _FakeSerializer:
     def serialize(self, messages, ctx: SerializeContext):
         if ctx.flags.use_responses_api:
             input_items, instructions = self.serialize_responses(messages, ctx)
-            from plugins.conversation_engine.contracts.message_serializer import SerializeResult
+            from plugins.model_backend.contracts.message_serializer import SerializeResult
 
             return SerializeResult(input_items=input_items, instructions=instructions)
         return self.serialize_messages(messages, ctx)
@@ -32,7 +32,7 @@ class _FakeSerializer:
 @pytest.fixture()
 def fresh_serializer_registry(monkeypatch):
     """每用例独立 registry（绕过单例状态污染，对齐 test_model_adapter_registry）"""
-    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
+    from plugins.model_backend.registries.serializer_registry import SerializerRegistry
 
     reg = SerializerRegistry()
     monkeypatch.setattr(SerializerRegistry, "get_instance", staticmethod(lambda: reg))
@@ -69,7 +69,7 @@ def test_resolve_empty_falls_back_to_passthrough(fresh_serializer_registry):
     旧契约是抛 RuntimeError（零硬编码兜底）；P3 加固改为降级 passthrough，
     冷启动重载职责已前置到 caller（_resolve_serializer / get_session_storage）。
     """
-    from plugins.conversation_engine.registries._builtin_fallback import BuiltInPassthroughSerializer
+    from plugins.model_backend.registries.fallback import BuiltInPassthroughSerializer
 
     serializer = fresh_serializer_registry.resolve()
     assert isinstance(serializer, BuiltInPassthroughSerializer)
@@ -88,7 +88,7 @@ def test_unregister_source(fresh_serializer_registry):
     """unregister_source 清理后降级内置 passthrough（P3 契约）"""
     fresh_serializer_registry.register(_FakeSerializer("openai"), source="plugin:demo")
     fresh_serializer_registry.unregister_source("plugin:demo")
-    from plugins.conversation_engine.registries._builtin_fallback import BuiltInPassthroughSerializer
+    from plugins.model_backend.registries.fallback import BuiltInPassthroughSerializer
 
     assert isinstance(fresh_serializer_registry.resolve(), BuiltInPassthroughSerializer)
 

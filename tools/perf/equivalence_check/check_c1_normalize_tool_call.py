@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """对拍脚本：候选 1 — normalize_tool_call（等价验证）
 
-reference = 改前实现（2026-11-14 从 plugins/conversation_engine/core/conversation/message_content.py:697
+reference = 改前实现（2026-11-14 从 plugins/session_backend/core/conversation/message_content.py:697
 逐字复制，含 orjson as json 的序列化语义）。
 被测 = 当前产品实现（真导入）。
 
@@ -67,7 +67,7 @@ def reference_normalize_tool_call(tool_call: Any) -> Optional[Dict[str, Any]]:
 
 # ── 被测：当前产品实现 ──────────────────────────────────────────────────────
 def load_current():
-    from plugins.conversation_engine.core.conversation.message_content import normalize_tool_call
+    from plugins.session_backend.core.conversation.message_content import normalize_tool_call
 
     return normalize_tool_call
 
@@ -164,14 +164,14 @@ def _run_one(fn, tc):
 def main() -> int:
     print("=" * 64)
     print("[对拍] 候选 1 — normalize_tool_call")
-    print("reference: plugins/conversation_engine/core/conversation/message_content.py:697 (改前实现内嵌)")
+    print("reference: plugins/session_backend/core/conversation/message_content.py:697 (改前实现内嵌)")
     try:
         current = load_current()
     except Exception:
         print("[SKIP] 被测导入失败，不判定：")
         traceback.print_exc()
         return 2
-    print("被测    : plugins.conversation_engine.core.conversation.message_content.normalize_tool_call (真导入)")
+    print("被测    : plugins.session_backend.core.conversation.message_content.normalize_tool_call (真导入)")
 
     rng = random.Random(20261114)
     total, passed = 1000, 0

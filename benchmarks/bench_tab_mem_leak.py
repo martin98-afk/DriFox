@@ -48,7 +48,7 @@ QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPo
 QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
 QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
 
-import plugins.conversation_engine.registries.coding_plan_fetcher as cpf  # noqa: E402
+import plugins.model_backend.registries.coding_plan_fetcher as cpf  # noqa: E402
 
 # 用量请求计数探针：替换为无网络回调，仅计数（避免真实 fetch）
 _FETCH_CALLS: list[dict] = []

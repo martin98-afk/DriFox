@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
-"""运行时组件加载器 — 扫描 plugins/*/{model_adapters,loop_policies,storages,serializers}/*.py
-的 register(registry) 入口（与 tools/providers 插件完全对称的约定）。
+"""按领域管理插件声明发现组件。register(pool) 仅能取用本领域的登记操作。
 
 插件注册代理强制 source="plugin:<name>"（热重载清理依赖）；
 user 根可覆盖 system 根同名实现（user > system，对齐 provider_loader）。
@@ -20,20 +19,18 @@ from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import CodeType
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 from weakref import ReferenceType, ref
 
 from loguru import logger
 
 from drifox_zero.capabilities.scope import PluginScope
-from drifox_zero.loaders._entrypoint import call_entry, execute_entry
+from drifox_zero.loaders._entrypoint import execute_entry
+from drifox_zero.loaders.registration import contribute, registrations
 from drifox_zero.loaders._source_file import read_source
-from .. import dependencies
 from . import tool_preflight
 from ._roots import (
     _ROOT_KIND_PRIORITY,
-    _ROOT_KIND_SYSTEM,
-    _ROOT_KIND_USER,
     _is_selected_plugin_dir,
     _plugin_roots,
     _root_kind,
@@ -167,12 +164,14 @@ class _Offer(NamedTuple):
     kind: str
     ids: frozenset[str]
     module: str
+    # 同插件不同文件也能提供相同 ID。作用域只跟随本入口实际取得的注册项。
+    claimed: frozenset[str]
 
 
 class _RegistryProxy:
     """注册代理 — 强制 source + 跨根覆盖规则（user > system，对齐 provider_loader）
 
-    插件代码的 `register(registry)` 收到的是本代理而非裸 registry：
+    临时注册能力只绑定本代理的 register，插件不持有注册表。
     - source 强制为 `plugin:<plugin_name>`（热重载清理依赖）
     - 跨根覆盖规则（root_kind 优先级）：
         * 同 kind：已被同根其他插件占用时跳过（先注册者优先）
@@ -189,24 +188,17 @@ class _RegistryProxy:
         lock: threading.Lock,
         component: str = "",
     ):
-        object.__setattr__(self, "_registry", registry)
-        object.__setattr__(self, "_source", f"plugin:{plugin_name}")
-        object.__setattr__(self, "_plugin_name", plugin_name)
-        object.__setattr__(self, "_component", component)
-        object.__setattr__(self, "_kind", kind)
-        object.__setattr__(self, "_occupied", occupied)  # id -> kind
-        object.__setattr__(self, "_lock", lock)
-        # 本次 register 成功占据（含覆盖）的 item id 集——loader 用于精准卸载时
-        # 释放 _occupied 条目（否则低等级根恢复扫描会被残留占用挡住）
-        object.__setattr__(self, "_occupied_items", set())
-        object.__setattr__(self, "_offered_items", {})
-
-    def __getattr__(self, name: str) -> Any:
-        if (self._component, name) in {
-            ("context_tiers", "register_tier"), ("budget_resolvers", "register_budget_resolver"),
-        }:
-            return self.register
-        return getattr(self._registry, name)
+        self._registry = registry
+        self._source = f"plugin:{plugin_name}"
+        self._plugin_name = plugin_name
+        self._component = component
+        self._kind = kind
+        self._occupied = occupied
+        self._lock = lock
+        # 区分本次实际占用的 ID 和所有候选实现，卸载只释放当前来源的占位。
+        self._occupied_items: set[str] = set()
+        self._offered_items: dict[str, Any] = {}
+        self._overrides = False
 
     def register(self, item, source: str = "") -> None:
         item_id = getattr(item, "id", None)
@@ -232,6 +224,7 @@ class _RegistryProxy:
                             f"（held={held}, self={self._kind}），跳过覆盖"
                         )
                         return
+                    self._overrides = True
                 self._occupied[item_id] = self._kind
                 self._occupied_items.add(item_id)
         self._registry.register(item, source=self._source)
@@ -271,7 +264,7 @@ def _publish_registry(registry, before, staged) -> bool:
 
 
 class RuntimeComponentLoader:
-    """一类运行时组件的扫描+注册+清理器（watcher 轮询复用 tools/providers 模式）"""
+    """一类运行时组件的扫描、注册与清理。"""
 
     def __init__(
         self,
@@ -283,10 +276,8 @@ class RuntimeComponentLoader:
         self._comp_dir = comp_dir
         self._registry = registry
         self._register_attr = register_attr
-        self._unregister_attr = unregister_attr or {
-            "context_tiers": "unregister_tiers",
-            "budget_resolvers": "unregister_resolvers",
-        }.get(comp_dir, "unregister_source")
+        spec = registrations().get(comp_dir, (None, {}))[1]
+        self._unregister_attr = unregister_attr or spec.get("remove", "unregister_source")
         self._occupied: Dict[str, str] = {}
         self._sources: Set[str] = set()
         self._lock = threading.Lock()
@@ -296,6 +287,9 @@ class RuntimeComponentLoader:
         self._source_kind: Dict[str, str] = {}
         # 最近一次 scan_roots 的扫描根（精准方法复用；未扫过时回退全局根）
         self._scan_roots_cache: Optional[List[Path]] = None
+        self._before_discovery = False
+        self._scan_incomplete = False
+        self._warming_thread: int | None = None
         # scan_roots 整体互斥：防并发 scan 双重 unregister / 重复注册
         # （对齐 ProviderWatcher.scan_now 的 _scan_lock 模式）
         self._scan_lock = threading.Lock()
@@ -344,6 +338,7 @@ class RuntimeComponentLoader:
         unregister = getattr(self._registry, self._unregister_attr)
         with ExitStack() as cleanup, self._scan_lock, self._scope_session(cleanup):
             self._scan_roots_cache = list(roots)
+            self._scan_incomplete = False
             # 1) 清理上一次扫描记录过的 plugin:* 来源
             sources = set(self._sources)
             self._sources.clear()
@@ -360,7 +355,8 @@ class RuntimeComponentLoader:
 
             pm = PluginManager.get_instance()
             aliases = {}
-            if pm.is_initialized():
+            self._before_discovery = not pm.is_initialized()
+            if not self._before_discovery:
                 for group in getattr(pm, "_discovery_candidates", {}).values():
                     aliases.update({info.path: info.name for info in group.values() if info.path.name != info.name})
                 aliases.update({info.path: info.name for info in pm.list_plugins() if info.path.name != info.name})
@@ -370,8 +366,12 @@ class RuntimeComponentLoader:
                 if not root.is_dir():
                     continue
                 for plugin_dir in _ordered_plugin_dirs(root):
-                    comp = plugin_dir / self._comp_dir
-                    if not comp.is_dir() or comp.is_symlink():
+                    # 大多数插件没有当前组件。先用原生路径检查，按需创建 Path，仍逐次检查链接。
+                    component_path = os.path.join(plugin_dir, self._comp_dir)
+                    if not os.path.isdir(component_path):
+                        continue
+                    comp = Path(component_path)
+                    if comp.is_symlink():
                         continue
                     name = aliases.get(plugin_dir, plugin_dir.name)
                     if not self._selected(plugin_dir, name) or not self._enabled(name):
@@ -379,11 +379,14 @@ class RuntimeComponentLoader:
                     try:
                         entries = _entry_paths(comp)
                     except OSError as exc:
+                        self._scan_incomplete = True
                         logger.warning(f"[RuntimeLoader] 跳过不可读的组件目录 {comp}: {exc}")
                         continue
                     for py in entries:
                         if self._load_module(py, name, kind):
                             loaded.add(name)
+                        else:
+                            self._scan_incomplete = True
             return loaded
 
     def _enabled(self, name: str) -> bool:
@@ -411,9 +414,9 @@ class RuntimeComponentLoader:
             missing = self._occupied.keys() - self._registry.adapters().keys()
             if not missing:
                 return
-            for path, (name, kind, ids, key) in self._offers.items():
+            for path, (name, kind, _, key, claimed) in self._offers.items():
                 source = f"plugin:{name}"
-                owned = ids.intersection(missing, self._occupied_by_source.get(source, ()))
+                owned = claimed.intersection(missing, self._occupied_by_source.get(source, ()))
                 if not owned:
                     continue
                 module = self._modules.get(name, {}).get(key)
@@ -449,7 +452,8 @@ class RuntimeComponentLoader:
         missing = removed.difference(self._occupied)
         if not rank or not missing:
             return
-        for path, (name, kind, ids, key) in tuple(self._offers.items()):
+        for path, offer in tuple(self._offers.items()):
+            name, kind, ids, key, claimed = offer
             if _ROOT_KIND_PRIORITY.get(kind, 0) >= rank or missing.isdisjoint(ids):
                 continue
             if path.is_file() and self._selected(path.parent.parent, name) and self._enabled(name):
@@ -464,6 +468,8 @@ class RuntimeComponentLoader:
                             proxy.register(item)
                     self._detach_owner(name)
                     self._occupied_by_source[f"plugin:{name}"].update(proxy._occupied_items)
+                    if not proxy._occupied_items.issubset(claimed):
+                        self._offers[path] = offer._replace(claimed=claimed | proxy._occupied_items)
                 missing.difference_update(self._occupied)
                 if not missing:
                     return
@@ -526,13 +532,18 @@ class RuntimeComponentLoader:
         if not modules or offer.module not in modules or not offer.ids:
             return
         owned = self._occupied_by_source[f"plugin:{offer.plugin}"]
-        if not any(item in owned and self._occupied.get(item) == offer.kind for item in offer.ids):
+        if not any(item in owned and self._occupied.get(item) == offer.kind for item in offer.claimed):
             self._detach_owner(offer.plugin)
             self._drop_module(offer.module, self._modules[offer.plugin].pop(offer.module))
 
     def reload_plugin(self, plugin_name: str) -> bool:
         """在私有注册表中执行整组 register，成功后在读者共用的锁内发布。"""
-        if not plugin_name or Path(plugin_name).name != plugin_name or plugin_name in (".", "..") or "\\" in plugin_name:
+        if (
+            not plugin_name
+            or Path(plugin_name).name != plugin_name
+            or plugin_name in (".", "..")
+            or "\\" in plugin_name
+        ):
             return False
         with ExitStack() as cleanup, self._scan_lock, self._scope_session(cleanup):
             registry = self._registry
@@ -738,7 +749,7 @@ class RuntimeComponentLoader:
             before, target = _copy_registry(self._registry) if trial else (None, self._registry)
             occupied = self._occupied.copy() if trial else self._occupied
             proxy = _RegistryProxy(target, plugin_name, kind, occupied, self._lock, component=self._comp_dir)
-            call_entry(register, proxy)
+            contribute(self._comp_dir, scope, register, proxy.register)
             if scope.closed or sys.modules.get(mod_name) is not mod:
                 raise RuntimeError("入口已在注册期间卸载或被替换")
             if trial:
@@ -751,15 +762,17 @@ class RuntimeComponentLoader:
                 modules = self._modules.setdefault(plugin_name, {})
                 self._track_module(mod_name, modules.get(mod_name))
                 modules[mod_name] = mod
-                offer = self._offers[py] = _Offer(plugin_name, kind, frozenset(proxy._offered_items), mod_name)
-                retain = len(offer.ids) > 1 or hasattr(self._registry, "restore_missing_adapter")
+                ids = frozenset(proxy._offered_items)
+                claimed = ids if len(ids) == len(proxy._occupied_items) else frozenset(proxy._occupied_items)
+                offer = self._offers[py] = _Offer(plugin_name, kind, ids, mod_name, claimed)
+                retain = len(ids) > 1 or hasattr(self._registry, "restore_missing_adapter")
                 mod.__dict__["__drifox_runtime_items__"] = proxy._offered_items if retain else {}
                 self._sources.add(f"plugin:{plugin_name}")
                 self._occupied_by_source.setdefault(f"plugin:{plugin_name}", set()).update(proxy._occupied_items)
                 self._source_kind[f"plugin:{plugin_name}"] = kind
                 if not proxy._occupied_items:
                     self._retire_shadowed(offer)
-                elif kind == _ROOT_KIND_USER:
+                elif proxy._overrides:
                     for other in self._offers.values():
                         if other.plugin == plugin_name or other.kind == kind:
                             continue
@@ -774,14 +787,13 @@ class RuntimeComponentLoader:
 
 
 class _RuntimeWatcher:
-    """轻量轮询 watcher（签名集变更触发 scan_roots 全量重扫）"""
+    """watchfiles 统一分派，保留原监听器的扫描、重载和卸载接口。"""
+
+    _thread = None
 
     def __init__(self, loader: RuntimeComponentLoader, name: str):
         self._loader = loader
         self._name = name
-        self._sigs: Dict[Path, Tuple[float, int]] = {}
-        self._stop = threading.Event()
-        self._thread: Optional[threading.Thread] = None
 
     def _snapshot(self) -> Dict[Path, Tuple[float, int]]:
         sigs: Dict[Path, Tuple[float, int]] = {}
@@ -801,9 +813,6 @@ class _RuntimeWatcher:
 
     def scan_now(self) -> None:
         self._loader.scan_roots()
-        # 常规启动由 watchfiles 接管，只有轮询线程会消费这份磁盘快照。
-        if self._thread is not None:
-            self._sigs = self._snapshot()
 
     def unload_plugin(self, plugin_name: str) -> None:
         """精准卸载单插件（透传 loader，不触发全量重扫）"""
@@ -813,160 +822,41 @@ class _RuntimeWatcher:
         """精准重载单插件，并向宿主返回注册结果。"""
         return self._loader.reload_plugin(plugin_name)
 
-    def _loop(self) -> None:
-        while not self._stop.wait(5.0):
-            try:
-                new_sigs = self._snapshot()
-                if new_sigs == self._sigs:
-                    continue
-                # 精准重扫：按快照 diff 识别变更文件所属插件，逐个精准重载/卸载，
-                # 不再全量注销+重注册全部插件（避免「改一个插件波及全部同类组件」）
-                old_paths = set(self._sigs)
-                new_paths = set(new_sigs)
-                changed_plugins: Set[str] = set()
-                removed_paths = old_paths - new_paths
-                for p in removed_paths:
-                    name = self._plugin_name_of(p)
-                    if name:
-                        changed_plugins.add(name)
-                for p in old_paths & new_paths:
-                    if self._sigs[p] != new_sigs[p]:
-                        name = self._plugin_name_of(p)
-                        if name:
-                            changed_plugins.add(name)
-                for p in new_paths - old_paths:
-                    name = self._plugin_name_of(p)
-                    if name:
-                        changed_plugins.add(name)
-                for name in changed_plugins:
-                    # 插件目录仍存在 → 精准重载；已删除 → 精准卸载
-                    if any((Path(root) / name).is_dir() for root in _plugin_roots()):
-                        self._loader.reload_plugin(name)
-                    else:
-                        self._loader.unload_plugin(name)
-                    logger.info(f"[RuntimeWatcher:{self._name}] 精准重载插件 {name}")
-                self._sigs = new_sigs
-            except Exception as e:
-                logger.warning(f"[RuntimeWatcher:{self._name}] 轮询异常: {e}")
-
-    @staticmethod
-    def _plugin_name_of(py_path: Path) -> str:
-        """从快照路径提取插件名（结构：<root>/<plugin>/<comp_dir>/*.py）"""
-        try:
-            parts = Path(py_path).parts
-            return parts[-3] if len(parts) >= 3 else ""
-        except Exception:
-            return ""
-
     def start(self) -> None:
-        """[已退役] 轮询线程不再启动。
-
-        runtime 组件（model_adapters/storages/serializers 等）变更改由 backend
-        watchfiles 主链驱动：kernel KNOWN_COMPONENTS 已含全部组件目录名 →
-        _identify_all_components_from_changes 识别 → builtin_reloaders._reload_*
-        调 ensure_*_watcher().reload_plugin/unload_plugin 精准处理。本方法保留
-        是为向后兼容旧调用点，空转即可。scan_now() 语义不变。
-
-        退役原因（原双通道）：轮询线程与主链双通道重载同一变更（主链重载不
-        更新 _sigs，轮询 ≤5s 后 snapshot diff 再重载第二遍），且线程常驻无
-        stop 出口。对齐 provider_loader.ProviderWatcher.start() 退役先例。
-        """
-        return
+        """兼容旧调用方。轮询已退役，不再另起线程重复处理同一批文件。"""
 
 
-_adapters_loader: Optional[RuntimeComponentLoader] = None
-_loop_loader: Optional[RuntimeComponentLoader] = None
-_hook_loader: Optional[RuntimeComponentLoader] = None
-_storage_loader: Optional[RuntimeComponentLoader] = None
-_serializer_loader: Optional[RuntimeComponentLoader] = None
-_gateway_loader: Optional[RuntimeComponentLoader] = None
-_transport_loader: Optional[RuntimeComponentLoader] = None
-_stream_sink_loader: Optional[RuntimeComponentLoader] = None
-_engine_loader: Optional[RuntimeComponentLoader] = None
-_context_tier_loader: Optional[RuntimeComponentLoader] = None
-_budget_resolver_loader: Optional[RuntimeComponentLoader] = None
-# warmup 幂等守卫：4 个调用点（插件宿主延迟队列 + 三处冷启动防御）都会进来，
-# 首轮之后是 11 次全量 scan_roots 的纯浪费（实测每轮 ~460ms）。
-# 锁内置位、锁外执行——scan_roots 自带 _scan_lock，持本锁调用会与
-# ensure_*_watcher 的 _watchers_lock 形成嵌套（watcher 内也调 scan_roots）。
+# 监听器和预热共用首次扫描。锁只保护登记，不在锁内执行插件代码。
 _warmup_component_stamps: Dict[str, ReferenceType[RuntimeComponentLoader]] = {}  # 旧实例释放后 id 可复用
 # perf: (#6b) 组件扫描完成事件：预热线程后台扫、装载段主线程等（wait_done=True）。
 # Event 化顺带修复旧竞态：旧实现主线程拿到 stamp（幂等命中）即返回 None，
 # 可能后台扫描未完成、registry 还是空的，主线程拿空 registry 继续跑
 _warmup_component_done: Dict[str, threading.Event] = {}
 _warmup_once_lock = threading.Lock()
-_adapters_watcher: Optional[_RuntimeWatcher] = None
-_loop_watcher: Optional[_RuntimeWatcher] = None
-_hook_watcher: Optional[_RuntimeWatcher] = None
-_storage_watcher: Optional[_RuntimeWatcher] = None
-_serializer_watcher: Optional[_RuntimeWatcher] = None
-_gateway_watcher: Optional[_RuntimeWatcher] = None
-_transport_watcher: Optional[_RuntimeWatcher] = None
-_stream_sink_watcher: Optional[_RuntimeWatcher] = None
-_engine_watcher: Optional[_RuntimeWatcher] = None
-_context_watcher: Optional[_RuntimeWatcher] = None
+_watchers: dict[str, _RuntimeWatcher] = {}
+_loaders: dict[str, RuntimeComponentLoader] = {}
 _watchers_lock = threading.Lock()
 
 
-# 注册表由提供插件发布。单例被替换后，下次扫描必须重新绑定，不能沿用旧账本。
-_LOADER_SPECS: dict[str, tuple[str, Callable[[], Any]]] = {
-    "model_adapters": ("_adapters_loader", lambda: dependencies.model_adapter_registry.ModelAdapterRegistry.get_instance()),
-    "loop_policies": ("_loop_loader", lambda: dependencies.loop_policy_registry.LoopPolicyRegistry.get_instance()),
-    "hook_policies": ("_hook_loader", lambda: dependencies.hook_policy_registry.HookPolicyRegistry.get_instance()),
-    "storages": ("_storage_loader", lambda: dependencies.storage_storage_registry.StorageRegistry.get_instance()),
-    "serializers": ("_serializer_loader", lambda: dependencies.serializer_registry.SerializerRegistry.get_instance()),
-    "transports": ("_transport_loader", lambda: dependencies.transport_registry.TransportRegistry.get_instance()),
-    "stream_sinks": ("_stream_sink_loader", lambda: dependencies.stream_sink_registry.StreamSinkRegistry.get_instance()),
-    "gateways": ("_gateway_loader", lambda: dependencies.gateway_platform_registry.GatewayPlatformRegistry.get_instance()),
-    "agent_runtimes": ("_agent_runtime_loader", lambda: dependencies.agent_runtimes.AgentRuntimeRegistry.get_instance()),
-    "engines": ("_engine_loader", lambda: dependencies.engine_registry.EngineRegistry.get_instance()),
-    "context_tiers": ("_context_tier_loader", lambda: dependencies.context_policy_registry.ContextPolicyRegistry.get_instance()),
-    "budget_resolvers": ("_budget_resolver_loader", lambda: dependencies.context_policy_registry.ContextPolicyRegistry.get_instance()),
+def _registry_resolver(owner, target):
+    from drifox_zero.application import link
+
+    interface, member = target.split(".")
+    contract = link(f"service.{owner}:{interface}")
+    return lambda: getattr(contract, member).get_instance()
+
+
+# 管理插件声明注册表契约。加载器只拥有扫描、试载和提交事务。
+_LOADER_SPECS = {
+    key: _registry_resolver(owner, spec["registry"])
+    for key, (owner, spec) in registrations().items()
+    if "registry" in spec
 }
 
 
-def _make_adapters_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("model_adapters", _LOADER_SPECS["model_adapters"][1]())
-
-
-def _make_loop_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("loop_policies", _LOADER_SPECS["loop_policies"][1]())
-
-
-def _make_hook_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("hook_policies", _LOADER_SPECS["hook_policies"][1]())
-
-
-def _make_storage_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("storages", _LOADER_SPECS["storages"][1]())
-
-
-def _make_serializer_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("serializers", _LOADER_SPECS["serializers"][1]())
-
-
-def _make_transport_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("transports", _LOADER_SPECS["transports"][1]())
-
-
-def _make_stream_sink_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("stream_sinks", _LOADER_SPECS["stream_sinks"][1]())
-
-
-def _make_gateway_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("gateways", _LOADER_SPECS["gateways"][1]())
-
-
-def _make_engine_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("engines", _LOADER_SPECS["engines"][1]())
-
-
-def _make_context_tier_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("context_tiers", _LOADER_SPECS["context_tiers"][1]())
-
-
-def _make_budget_resolver_loader() -> RuntimeComponentLoader:
-    return RuntimeComponentLoader("budget_resolvers", _LOADER_SPECS["budget_resolvers"][1]())
+def _make_loader(component: str) -> RuntimeComponentLoader:
+    """按管理插件声明创建独立扫描器。宿主日常运行使用持久化扫描器。"""
+    return RuntimeComponentLoader(component, _LOADER_SPECS[component]())
 
 
 # _persistent_loader 的 check-then-act 互斥锁（#29 问题 1）：
@@ -980,119 +870,84 @@ _persistent_loader_lock = threading.Lock()
 def _persistent_loader(comp_dir: str) -> "RuntimeComponentLoader":
     """取（或惰性造）某组件的模块级持久 loader，registry 单例被替换时自动重建。
 
-    与 ``_make_X_loader() or 缓存`` 的差别仅在「registry identity 变了就丢弃旧 loader」：
     旧 loader 的 _occupied/_sources 记录属于废弃 registry，继续复用会让新单例扫出空表。
     """
-    attr, get_registry = _LOADER_SPECS[comp_dir]
-    current = get_registry()
+    current = _LOADER_SPECS[comp_dir]()
     with _persistent_loader_lock:
-        existing = globals().get(attr)
+        existing = _loaders.get(comp_dir)
         if existing is not None and existing._registry is current:
             return existing
         loader = RuntimeComponentLoader(comp_dir, current)
-        globals()[attr] = loader
+        _loaders[comp_dir] = loader
         return loader
 
 
-def _ensure_runtime_watcher(component: str, watcher_attr: str) -> _RuntimeWatcher:
+def ensure_runtime_watcher(component: str) -> _RuntimeWatcher:
     with _watchers_lock:
         loader = _persistent_loader(component)
-        watcher = globals()[watcher_attr]
+        watcher = _watchers.get(component)
         if watcher is None or watcher._loader is not loader:
-            watcher = _RuntimeWatcher(loader, component)
-            if loader._scan_roots_cache is None:
-                watcher.scan_now()
-            globals()[watcher_attr] = watcher
-        return watcher
+            watcher = _watchers[component] = _RuntimeWatcher(loader, component)
+    # 插件注册回调可能再请求监听器，不能持有全局监听器锁执行扫描。
+    if loader._scan_roots_cache is None or loader._warming_thread is not None:
+        _warmup_loader(component, loader, wait_done=True, timeout=2.0, watcher=True)
+    return watcher
 
 
-def ensure_model_adapter_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("model_adapters", "_adapters_watcher")
-
-
-def ensure_loop_policy_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("loop_policies", "_loop_watcher")
-
-
-def ensure_hook_policy_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("hook_policies", "_hook_watcher")
-
-
-def ensure_storage_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("storages", "_storage_watcher")
-
-
-def ensure_serializer_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("serializers", "_serializer_watcher")
-
-
-def ensure_transport_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("transports", "_transport_watcher")
-
-
-def ensure_stream_sink_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("stream_sinks", "_stream_sink_watcher")
-
-
-def ensure_gateway_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("gateways", "_gateway_watcher")
-
-
-def ensure_engine_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("engines", "_engine_watcher")
-
-
-def ensure_context_watcher() -> _RuntimeWatcher:
-    return _ensure_runtime_watcher("context_tiers", "_context_watcher")
-
-
-def warmup_component(
-    comp: str, wait_done: bool = False, timeout: float = 2.0
-) -> Optional[Set[str]]:
-    """单个运行时组件的 warmup（组件级幂等）。
-
-    拆到组件粒度是为了让调用方能在后台线程/分片里逐个预热（原先 11 组件
-    一次扫完 7.4s，主线程无 yield 直接冻结）。返回本次扫到的插件名集合；
-    该组件已用同一 loader 扫过时返回 None（纯重复轮次，跳过）。
-
-    并发语义：判定在 _warmup_once_lock 内，扫描在锁外（scan_roots 自带
-    _scan_lock，锁内调用会与 ensure_*_watcher 的 _watchers_lock 嵌套）。
-
-    perf: (#6b) 新增 wait_done/timeout：预热线程提前预热后，装载段调用方传
-    wait_done=True 等待扫描真正完成（后台已完成则常态秒回）；stamp 未命中
-    （无人扫过）时自己同步扫（兜底自扫，与旧同步语义等价）。默认
-    wait_done=False，行为与旧版完全一致（register_async 后台路径不变）。
-    """
+def warmup_component(comp: str, wait_done: bool = False, timeout: float = 2.0) -> Optional[Set[str]]:
+    """首次扫描返回插件名集合。重复请求按需等待进行中的扫描，返回 None。"""
     if comp not in _LOADER_SPECS:
         raise KeyError(f"未知运行时组件: {comp}")
-    loader = _persistent_loader(comp)
-    need_scan = False
+    return _warmup_loader(comp, _persistent_loader(comp), wait_done, timeout)
+
+
+def _warmup_loader(
+    comp: str, loader: RuntimeComponentLoader, wait_done: bool, timeout: float, *, watcher: bool = False
+) -> Optional[Set[str]]:
+    # 发现完成前只能按 Settings 预读。正式预热要应用已选中的来源和最新启停状态。
+    discovered = False
+    if loader._before_discovery:
+        from ..managers.plugin_manager import PluginManager
+
+        discovered = PluginManager.get_instance().is_initialized()
     with _warmup_once_lock:
         stamp = _warmup_component_stamps.get(comp)
-        if stamp is not None and stamp() is loader:
-            ev = _warmup_component_done[comp]
-        else:
+        ev = _warmup_component_done.get(comp)
+        if (
+            stamp is None
+            or stamp() is not loader
+            or ev is None
+            or (discovered and loader._before_discovery and ev.is_set())
+        ):
             _warmup_component_stamps[comp] = ref(loader)
             # 每代独立的完成事件，上一代的后台扫描结束时不能唤醒新实例的读者。
             ev = _warmup_component_done[comp] = threading.Event()
+            loader._warming_thread = threading.get_ident()
             need_scan = True
+        else:
+            need_scan = False
     if not need_scan:
-        if ev.is_set() or (wait_done and ev.wait(timeout)):
+        if ev.is_set() or (wait_done and loader._warming_thread != threading.get_ident() and ev.wait(timeout)):
             loader.restore_missing_adapters()
         return None
+
     t0 = time.perf_counter()
+    previous_roots = loader._scan_roots_cache
+    loaded = None
     try:
         loaded = loader.scan_roots()
-    except BaseException:
+    finally:
         with _warmup_once_lock:
             if _warmup_component_done.get(comp) is ev:
-                _warmup_component_stamps.pop(comp, None)
-        raise
-    finally:
-        # perf: (#6b) 异常也 set：等待方不能永久阻塞在 Event 上
-        ev.set()
+                loader._warming_thread = None
+                if loaded is None:
+                    loader._scan_roots_cache = previous_roots
+                # 监听器先到时，保留正式预热对失败入口的一次重试。
+                if loaded is None or (watcher and loader._scan_incomplete):
+                    _warmup_component_stamps.pop(comp, None)
+            ev.set()
     cost_ms = (time.perf_counter() - t0) * 1000
-    if cost_ms >= 100:
+    if loaded is not None and cost_ms >= 100:
         logger.debug(f"[RuntimeLoader] warmup {comp} = {cost_ms:.0f}ms (plugins={len(loaded)})")
     return loaded
 
@@ -1120,27 +975,12 @@ def warmup_host_components() -> Dict[str, Set[str]]:
 
 
 def warmup_runtime_components() -> Dict[str, Set[str]]:
-    """启动期一次性加载五类运行时组件（系统插件 plugins/system 提供默认实现）。
-
-    五类运行时组件（model_adapters / loop_policies / storages / serializers / gateways / engines）
-    的默认实现现已迁入系统插件（plugins/system-model-adapters/model_adapters/ 等（拆分前为 plugins/system/），
-    serializers,gateways}/），不再需要 builtin 层兜底。registry 完全由插件目录扫描结果填充。
-
-    [PERF 2026-10-24] loader 复用模块级持久实例（原实现每次 ``_make_X_loader()``
-    造临时实例）：临时实例与 ``ensure_*_watcher`` 的持久实例各持一份 _occupied /
-    _sources / _source_kind 状态，同一 registry 被两套 loader 交替 scan，热重载时
-    互相看不见对方占用的 item id（跨根覆盖判定失真），且多造 11 个 loader 对象。
-
-    ⚠️ 并发语义：多线程同时进入时由 _persistent_loader_lock 串行化构造，但
-    返回空 dict 不代表未加载——可能是其他线程已完成本轮扫描（调用方不应以
-    返回值判定组件是否就绪，需查询对应 registry）。
-    """
+    """仅返回本轮新扫描的组件。空字典也可能表示其他线程已在扫描。"""
     result: Dict[str, Set[str]] = {}
     for comp in _LOADER_SPECS:
         loaded = warmup_component(comp)
         if loaded is not None:
             result[comp] = loaded
-        # 组件之间让出 GIL：即使被同步调用（测试/冷启动防御路径），主线程也能在
-        # 相邻组件的 import 之间推进事件循环，而不是被整段 import 连续占满。
-        time.sleep(0)
+            # 仅在实际导入组件间让出 GIL，幂等调用不触发额外调度。
+            time.sleep(0)
     return result

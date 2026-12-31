@@ -13,8 +13,8 @@
 
 import pytest
 
-from plugins.tool_runtime.toolkit import sandbox
-from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, sandbox_check_tool
+from plugins.tool_backend.toolkit import sandbox
+from plugins.tool_backend.toolkit.sandbox import SandboxConfig, sandbox_check_tool
 
 
 def _cfg():

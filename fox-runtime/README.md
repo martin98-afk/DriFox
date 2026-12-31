@@ -10,6 +10,12 @@ runtime inspects context and capability before acting, records the lineage of
 each run, chooses among tools and agents, and keeps permissions bounded to the
 current task.
 
+Interactive hosts use `ApprovalBroker.request()` for asynchronous decisions.
+A synchronous host can call `begin(request)` before notifying the frontend
+and wait for the returned future. The first decision or cancellation wins.
+Cancel the future on timeout. A host should scope the broker to one worker
+or assign unique request IDs across concurrent runs.
+
 The core loop receives a `ModelPort`, `ToolRegistry`, `PermissionPort`,
 `ContextPort` and `TranscriptStore`. It emits ordered events and returns a
 structured `RunResult` for completion, failure, cancellation, timeout and step
@@ -23,6 +29,23 @@ session = await runtime.create_session("project-1")
 result = await runtime.run(session, user="inspect the failing test")
 ```
 
+## Installation for standalone clients
+
+The shared `drifox-coding` package contains the native file and shell
+implementation and also has only standard-library dependencies. From the
+repository root, install both local packages into the same Python 3.14+
+environment:
+
+```sh
+uv pip install ./drifox_coding ./fox-runtime
+```
+
+An offline wheel installation also needs both matching wheels. For example,
+install the two wheels from a local wheelhouse with `uv pip install --offline`
+and `--no-index --find-links <wheelhouse> drifox-coding fox-runtime`. Existing
+imports such as `fox_runtime.coding.files` remain aliases of the corresponding
+`drifox_coding` modules; they share the same objects and caches.
+
 See the [Fox Runtime product definition](PRODUCT.md)
 for product positioning, design goals and the comparison with pi harness.
 
@@ -35,12 +58,12 @@ the selection at the start of each turn and falls back to the built-in driver
 if the selected plugin is unavailable. Isolated plugin sessions follow the
 same selection with in-memory auditing and their own tool and hook policies.
 
-Each selected turn runs `AgentEngine.run` with a `BoundTurnPort`. Fox drives
-model steps, retries, tool batches and continuations. DriFox retains the live
-conversation, model transport, streaming callbacks, context projection, tool
-arguments, permissions and durable history. The same worker thread serves
-synchronous host calls outside the Fox event loop. This allows tools to start
-their own event loops. Both drivers obey DriFox's step and time budgets.
+The DriFox plugin creates a session for each turn. The session owns execution,
+cancellation, model steps, hooks and tool dispatch. DriFox supplies history,
+streaming events, approvals and scoped model and external tool services.
+Standalone clients can call `create_coding_tools(workspace, names=("read", "edit"))`
+and register the resulting specs with `ToolRegistry`. Only enable trusted tools
+and apply the appropriate permission policy before executing commands.
 
 Bound mode enables run lineage, context ledgers, single-use capability leases
 and an evidence graph for each selected turn. DriFox keeps the transcript and

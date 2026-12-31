@@ -11,7 +11,7 @@
 7. 协议入口读写（同条目、空值删键、旧格式清理）
 """
 
-from plugins.conversation_engine.core.modelmeta.model_declarations import (
+from plugins.model_backend.core.modelmeta.model_declarations import (
     apply_declarations,
     apply_default_effort,
     apply_protocol_entry,

@@ -88,7 +88,7 @@ def main() -> None:
         print("viewer 未就绪")
         return
     viewer._dock_sync_requested = True  # 跳过坞态分支（probe 环境无坞态链）
-    from plugins.conversation_engine.core.conversation.message_content import content_to_markdown
+    from plugins.session_backend.core.conversation.message_content import content_to_markdown
 
     viewer._streaming = True
 

@@ -39,6 +39,7 @@
     },
     "api_version": 2,
     "capabilities": [
+        "ui.slots",
         "mcp.call",
         "input.read",
         "input.write",
@@ -53,7 +54,7 @@
         "plugin.config.read",
         "window.host",
         "window.current",
-        "service.conversation_engine:subagent_executor_registry",
+        "service.runtime_service:executor_kinds",
         "service.extension_host:contribution_registry"
     ]
 }

@@ -16,7 +16,7 @@ import queue
 
 import pytest
 
-from plugins.conversation_engine.core.hooks.hook_manager import (
+from plugins.hook_dispatch.core.hooks.hook_manager import (
     Hook,
     HookManager,
     HookMatchRule,
@@ -82,9 +82,11 @@ class TestMergePluginDiffsNetZero:
     def test_updated_alone_not_zero(self):
         assert merge_plugin_diffs_net_zero([_d(update=["a"])]) is False
 
-    def test_updated_then_removed_cancels(self):
-        """改了描述又卸载：工具没了，净零"""
-        assert merge_plugin_diffs_net_zero([_d(update=["a"]), _d(remove=["a"])]) is True
+    def test_removal_of_existing_tool_is_not_zero(self):
+        """原先就在的工具被卸载，模型需要收到移除通知。"""
+        assert merge_plugin_diffs_net_zero([_d(remove=["a"])]) is False
+        assert merge_plugin_diffs_net_zero([_d(update=["a"]), _d(remove=["a"])]) is False
+        assert merge_plugin_diffs_net_zero([_d(add=["a"]), _d(update=["a"]), _d(remove=["a"])]) is True
 
     def test_mcp_cancels(self):
         assert merge_plugin_diffs_net_zero([_d(mcp_add=["s1"]), _d(mcp_remove=["s1"])]) is True
@@ -154,19 +156,19 @@ class TestCallbackDiffPropagation:
 
 
 class TestWorkerConsumesFiltered:
-    """消费端集成：chat_worker 排空队列时净零批次不入 API 缓存"""
+    """消费端集成：model_exchange 排空队列时净零批次不入 API 缓存"""
 
     @staticmethod
     def _make_worker(q: queue.Queue):
-        worker_cls = pytest.importorskip("plugins.conversation_engine.core.workers.chat_worker").OpenAIChatWorker
+        worker_cls = pytest.importorskip("plugins.model_backend.inference.model_exchange").ModelExchange
         w = worker_cls.__new__(worker_cls)  # 绕过 __init__：仅注入本方法依赖的状态
 
         class _Backend:
             def __init__(self) -> None:
-                self.tool_executor = None
+                self.tool_resources = None
                 self._hook_message_queue = q
 
-        w.tool_executor = type("T", (), {"_backend": _Backend()})()
+        w.tool_resources = type("T", (), {"_backend": _Backend()})()
         w._appended: list = []
         w._append_to_api_cache = lambda msgs, _w=w: _w._appended.extend(msgs)
         w._current_session_messages = []

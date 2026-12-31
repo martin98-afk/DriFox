@@ -23,7 +23,7 @@ def register_ui(registry):
 
 ## 清单与生命周期
 
-- 用 plugin_workspace 的 create，ui="frontend" 创建清单和空 ui 目录。清单 .drifox-plugin/plugin.json 的 name 与目录同名，type 为 user，api_version 为整数 2，components 为 {"ui":true}。常规独立模式只声明四项 capabilities，分别为 service.desktop-studio:layout、session.command、session.state、session.events。仅依赖 PyQt5、标准库和 drifox_zero.sdk。插件内用相对导入。
+- 用 plugin_workspace 的 create，ui="frontend" 创建清单和空 ui 目录。清单 .drifox-plugin/plugin.json 的 name 与目录同名，type 为 user，api_version 为整数 2，components 为 {"ui":true}。常规独立模式声明五项 capabilities，分别为 ui.slots、service.desktop-studio:layout、session.command、session.state、session.events。仅依赖 PyQt5、标准库和 drifox_zero.sdk。插件内用相对导入。
 - 在 ui/__init__.py 使用上方 SDK 入口。命令名不含斜线。输入框、按钮、消息气泡、会话列表都由插件自己创建。禁止移动原控件、查找宿主窗口、直接访问后端、网络、配置或存储。退出使用 api.exit()，视图可实现 retire_live(self) 停定时器，不要从清理函数递归退出。
 - register_chat_frontend 自动从能力池取得已声明的服务，执行 inject 和 mount。不要再包一层。已有自行使用 pool.inject 的插件可以继续用原有方式。
 

@@ -70,6 +70,7 @@ def _make_editor(counter):
     """最小状态集的 SendableTextEdit（跳过重构造，只喂 _on_text_changed 依赖）。"""
     ed = SendableTextEdit.__new__(SendableTextEdit)
     ed.toPlainText = counter  # 实例属性 shadow：绕开胶囊展开重写版
+    ed.hasFocus = lambda: False  # 无 Qt 原生窗口，不触发输入焦点的模型预加载。
     ed.send_btn = _StubSendBtn()
     ed._is_stop_mode = False
     ed._initializing = False

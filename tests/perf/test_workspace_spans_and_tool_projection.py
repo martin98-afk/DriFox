@@ -47,22 +47,41 @@ def test_scroll_across_projects(qapp, qtbot):
 
     assert "62-1" in _measure("128 projects, 80 scroll steps", scroll)
 
+    bar.setValue(0)
+    qapp.processEvents()
+
+    def toggle():
+        tree._on_header_toggled("p0")
+        qapp.processEvents()
+        tree._on_header_toggled("p0")
+        qapp.processEvents()
+        return set(tree._rows)
+
+    assert "0-0" in _measure("128 projects, fold and reopen", toggle)
+
 
 def test_plugin_tool_projection():
-    from plugins.tool_runtime.toolkit.tool_loading import project_tools
+    from plugins.tool_backend.toolkit.tool_loading import project_tools
     from tests.core.test_tool_loading import _config, _schemas
 
-    schemas = _schemas("tool_search", "tool_execute", "mcp_manage", *(f"extra{i:05}" for i in range(4000)))
+    direct = ("tool_search", "tool_execute", "mcp_manage")
+    schemas = _schemas(*direct, *(f"extra{i:05}" for i in range(4000)))
+    detail = "查询记录\n" + "补充说明" * 256
     for schema in schemas[3:]:
-        schema["function"]["description"] = "查询记录\n" + "补充说明" * 256
+        schema["function"]["description"] = detail
     cfg = _config()
-    result = _measure("4000 tools, brief catalog", lambda: project_tools(schemas, cfg))
-    assert len(result) == 3 and "extra00000（查询记录）" in result[0]["function"]["description"]
+    result = _measure("4000 tools, deferred catalog", lambda: project_tools(schemas, cfg))
+    # 按需目录不进入初始前缀。固定某个工具后，只有它的完整定义按原顺序加入。
+    assert result == _schemas(*direct)
     assert "补充说明" not in result[0]["function"]["description"]
+    pinned = _schemas(*direct, "extra00000")
+    pinned[-1]["function"]["description"] = detail
+    assert project_tools(schemas, _config(pins=["extra00000"])) == pinned
+    assert all(schema["function"]["description"] == detail for schema in schemas[3:])
 
 
 def test_pinned_tools_over_budget():
-    from plugins.tool_runtime.toolkit.tool_loading import _fit_tools
+    from plugins.tool_backend.toolkit.tool_loading import _fit_tools
     from tests.core.test_tool_loading import _schemas
 
     tools = _schemas("read", "tool_search", "tool_execute", "pinned", *(f"lookup_{i}" for i in range(600)))
@@ -76,7 +95,7 @@ def test_pinned_tools_over_budget():
 def test_large_file_list():
     import tracemalloc
 
-    from plugins.conversation_engine.core.context.tool_prune import prune_tool_result
+    from plugins.context_pipeline.core.context.tool_prune import prune_tool_result
 
     text = "目录: /demo\n" + "".join(f"  src/modules/module_{i:06}.py  4.2K\n" for i in range(60000))
 

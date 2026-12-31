@@ -23,7 +23,7 @@ def _measure(label, fn, repeat=1):
 
 def test_plugin_registration_reads():
     from drifox_zero import turns
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     registry = ToolRegistry()
     names = [f"entry_{i}" for i in range(2000)]
@@ -78,7 +78,7 @@ def test_diff_changes(qapp):
 
 
 def test_session_lookup():
-    from plugins.session_storage.store.session_search import make_hit
+    from plugins.storage_backend.store.session_search import make_hit
 
     log = "事件 编号 1024，build successful. " * 12000
     for label, content in (("early", "Straße" + log), ("late", log + "Straße"), ("miss", log)):
@@ -90,26 +90,3 @@ def test_session_lookup():
         hit = find()
         assert (hit["match_offset"] if hit else -1) == content.casefold().find("strasse")
         _measure(f"search long message {label}", find)
-
-
-def test_request_steering():
-    from plugins.conversation_engine.core.context.request import _restore_steering, _split_steering
-
-    history = [
-        {"role": "assistant", "tool_calls": [{"id": str(i)}]} if i % 2 else {"role": "tool", "content": str(i)}
-        for i in range(12000)
-    ]
-    projected = history[2000:]
-    note = {"role": "user", "content": "继续", "_turn_steering": True}
-    for label, raw in (
-        ("none", history),
-        ("tail", [*history, note, note]),
-        ("mixed", [*history[:-3], note, *history[-3:], note]),
-    ):
-
-        def run():
-            stable, notes = _split_steering(raw)
-            return _restore_steering(projected, stable, notes) if notes else projected
-
-        assert run() == raw[2000:]
-        _measure(f"12000 messages, steering {label}", run)

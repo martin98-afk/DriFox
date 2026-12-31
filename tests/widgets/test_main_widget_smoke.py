@@ -1,89 +1,26 @@
-# -*- coding: utf-8 -*-
-"""OpenAIChatToolWindow 烟雾测试
-
-测试策略：
-- 不直接实例化 OpenAIChatToolWindow（依赖过多，会崩溃）
-- 使用 AST 静态检查验证类结构和关键方法签名
-- 使用 importlib + __new__ + MagicMock 验证 __init__ 不抛异常
-- 使用 pytest.importorskip / @pytest.mark.skipif 处理 PyQt5/QApplication 不可用情况
-"""
+"""验证桌面主窗口的实际继承链、消息加载和团队操作。"""
 
 import ast
-import importlib.util
-import sys
+import inspect
+import re
+from functools import cache
 from pathlib import Path
-from textwrap import dedent
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
-from plugins.qt_frontend import window_registry
 
-# ─── helpers ───────────────────────────────────────────────────
-
-
-def _ensure_qapp():
-    """确保 QApplication 已创建（返回现有实例，不重复创建）"""
-    from PyQt5.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication(sys.argv)
+from plugins.qt_frontend import dependencies, window_registry
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from tests.main_window_source import method_module, method_node, window_classes
 
 
-# 全局 QApplication 标志（避免重复创建）
-_qapp_ready = None
-
-
-def _qapp():
-    """确保 QApplication 可用，返回实例"""
-    global _qapp_ready
-    if _qapp_ready is None:
-        from PyQt5.QtWidgets import QApplication
-
-        _qapp_ready = QApplication.instance() or QApplication(sys.argv)
-    return _qapp_ready
-
-
-def _get_main_widget_src() -> str:
-    """读取 main_widget.py 源码"""
-    repo_root = Path(__file__).resolve().parent.parent.parent
-    return (repo_root / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
-
-
+@cache
 def _get_target_class() -> ast.ClassDef:
-    """从 AST 中获取 OpenAIChatToolWindow 类节点"""
-    src = _get_main_widget_src()
-    tree = ast.parse(src, filename="main_widget.py")
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == "OpenAIChatToolWindow":
-            return node
-    raise AssertionError("未找到 OpenAIChatToolWindow 类")
-
-
-def _get_method(class_node: ast.ClassDef, name: str) -> ast.FunctionDef | None:
-    """从类节点中查找指定方法"""
-    for node in class_node.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-            return node
-    return None
-
-
-def _get_conversation_mixin_classes() -> list:
-    """读取 plugins/qt_frontend/widgets/conversation/ 下的 Mixin 类节点（拆解后方法所在处）。"""
-    repo_root = Path(__file__).resolve().parent.parent.parent
-    classes = []
-    for path in sorted((repo_root / "plugins" / "qt_frontend" / "widgets" / "conversation").glob("*.py")):
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        except Exception:
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                classes.append(node)
-    return classes
-
-
-# ═══════════════════════════════════════════════════════════════
-# 1. 模块导入测试（无 QApplication 依赖）
-# ═══════════════════════════════════════════════════════════════
+    tree = ast.parse(inspect.getsource(OpenAIChatToolWindow))
+    return next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == OpenAIChatToolWindow.__name__
+    )
 
 
 class TestModuleImport:
@@ -91,27 +28,21 @@ class TestModuleImport:
 
     def test_class_is_importable(self):
         """main_widget 模块可导入，OpenAIChatToolWindow 类存在且名字正确"""
-        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-
         assert OpenAIChatToolWindow.__name__ == "OpenAIChatToolWindow"
 
     def test_inherits_from_tool_window(self):
         """OpenAIChatToolWindow 继承自 ToolWindow"""
-        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, ToolWindow
+        from plugins.qt_frontend.main_widget import ToolWindow
 
         assert issubclass(OpenAIChatToolWindow, ToolWindow)
 
     def test_has_name_class_attribute(self):
         """类有 name 属性（窗口标题）"""
-        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-
         assert hasattr(OpenAIChatToolWindow, "name")
         assert isinstance(OpenAIChatToolWindow.name, str)
 
     def test_has_icon_class_attribute(self):
         """类有 icon 属性"""
-        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-
         assert hasattr(OpenAIChatToolWindow, "icon")
 
 
@@ -121,301 +52,97 @@ class TestModuleImport:
 
 
 class TestClassStructure:
-    """通过 AST 静态分析验证类结构"""
+    """调用方只能通过真实窗口接触方法，未挂入窗口的同名混入不能让断言通过。"""
 
-    def test_class_has_setup_ui_method(self):
-        """类有 setup_ui 实例方法"""
-        cls = _get_target_class()
-        assert _get_method(cls, "setup_ui") is not None, "缺少 setup_ui 方法"
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "setup_ui",
+            "_handle_team_load",
+            "_handle_team_save",
+            "_handle_team_join",
+            "_handle_team_leave",
+            "_handle_team_templates",
+            "_load_all_ui_plugins",
+            "_load_message_batch",
+            "_safe_duplicate_window",
+            "_update_node_preview",
+            "_do_join_team",
+            "_render_message_to_card",
+            "_on_agent_changed",
+        ],
+    )
+    def test_instance_method(self, name):
+        assert inspect.isfunction(inspect.getattr_static(OpenAIChatToolWindow, name))
+        assert method_node(name).name == name
 
-    def test_setup_ui_accepts_no_extra_args(self):
-        """setup_ui 方法签名：self 之外不接受额外参数（初始化时直接调用）"""
-        cls = _get_target_class()
-        method = _get_method(cls, "setup_ui")
-        assert method is not None
-        # 第一个参数是 self，不应再有其他参数
-        assert len(method.args.args) == 1, f"setup_ui 参数过多: {[a.arg for a in method.args.args]}"
-        assert method.args.args[0].arg == "self"
-
-    def test_class_has_handle_team_load_method(self):
-        """类有 _handle_team_load 方法"""
-        cls = _get_target_class()
-        assert _get_method(cls, "_handle_team_load") is not None, "缺少 _handle_team_load 方法"
-
-    def test_handle_team_load_signature(self):
-        """_handle_team_load(self, name: str) 签名正确"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_handle_team_load")
-        assert method is not None
-        args = method.args.args
-        assert len(args) == 2, f"_handle_team_load 参数数量错误: {[a.arg for a in args]}"
-        assert args[0].arg == "self"
-        assert args[1].arg == "name"
-
-    def test_class_has_handle_team_save_method(self):
-        """类有 _handle_team_save 方法"""
-        cls = _get_target_class()
-        assert _get_method(cls, "_handle_team_save") is not None, "缺少 _handle_team_save 方法"
-
-    def test_handle_team_save_signature(self):
-        """_handle_team_save(self, name: str) 签名正确"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_handle_team_save")
-        assert method is not None
-        args = method.args.args
-        assert len(args) == 2, f"_handle_team_save 参数数量错误: {[a.arg for a in args]}"
-        assert args[0].arg == "self"
-        assert args[1].arg == "name"
-
-    def test_class_has_handle_team_join_method(self):
-        """类有 _handle_team_join 方法"""
-        cls = _get_target_class()
-        assert _get_method(cls, "_handle_team_join") is not None, "缺少 _handle_team_join 方法"
-
-    def test_handle_team_join_signature(self):
-        """_handle_team_join(self, agent_name: str) 签名正确"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_handle_team_join")
-        assert method is not None
-        args = method.args.args
-        assert len(args) == 2, f"_handle_team_join 参数数量错误: {[a.arg for a in args]}"
-        assert args[0].arg == "self"
-        assert args[1].arg == "agent_name"
-
-    def test_class_has_handle_team_leave_method(self):
-        """类有 _handle_team_leave 方法"""
-        cls = _get_target_class()
-        assert _get_method(cls, "_handle_team_leave") is not None, "缺少 _handle_team_leave 方法"
-
-    def test_class_has_handle_team_templates_method(self):
-        """类有 _handle_team_templates 方法"""
-        cls = _get_target_class()
-        assert _get_method(cls, "_handle_team_templates") is not None, "缺少 _handle_team_templates 方法"
-
-    def test_class_has_load_all_ui_plugins_method(self):
-        """类有 _load_all_ui_plugins 方法"""
-        cls = _get_target_class()
-        assert _get_method(cls, "_load_all_ui_plugins") is not None, "缺少 _load_all_ui_plugins 方法"
-
-    def test_class_has_load_message_batch_method(self):
-        """类有 _load_message_batch 方法"""
-        cls = _get_target_class()
-        assert _get_method(cls, "_load_message_batch") is not None, "缺少 _load_message_batch 方法"
-
-    def test_load_message_batch_signature(self):
-        """_load_message_batch(self, initial) 签名正确"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_load_message_batch")
-        assert method is not None
-        args = method.args.args
-        assert len(args) == 2, f"_load_message_batch 参数数量错误: {[a.arg for a in args]}"
-        assert args[0].arg == "self"
-        assert args[1].arg == "initial"
-
-    def test_class_has_safe_duplicate_window_method(self):
-        """类有 _safe_duplicate_window 方法（团队模板创建窗口）"""
-        cls = _get_target_class()
-        assert _get_method(cls, "_safe_duplicate_window") is not None, "缺少 _safe_duplicate_window 方法"
-
-    def test_safe_duplicate_window_signature(self):
-        """_safe_duplicate_window(self, branch) 签名正确"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_safe_duplicate_window")
-        assert method is not None
-        args = method.args.args
-        assert len(args) == 2, f"_safe_duplicate_window 参数数量错误: {[a.arg for a in args]}"
-        assert args[0].arg == "self"
-        assert args[1].arg == "branch"
+    @pytest.mark.parametrize(
+        ("name", "extra"),
+        [
+            ("setup_ui", ()),
+            ("_handle_team_load", ("name",)),
+            ("_handle_team_save", ("name",)),
+            ("_handle_team_join", ("agent_name",)),
+            ("_load_message_batch", ("initial",)),
+            ("_safe_duplicate_window", ("branch",)),
+            ("_do_join_team", ("agent_name",)),
+            ("_render_message_to_card", ("batches", "insert_at_top", "batch_offset", "anchor_layout_index")),
+        ],
+    )
+    def test_method_signature(self, name, extra):
+        signature = inspect.signature(getattr(OpenAIChatToolWindow, name))
+        positional = tuple(
+            arg.name for arg in signature.parameters.values() if arg.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+        )
+        assert positional == ("self", *extra)
+        signature.bind(object(), *extra)
 
     def test_class_has_static_methods(self):
-        """@staticmethod 装饰的方法存在（主类或 conversation Mixin 中的静态方法）"""
-        cls = _get_target_class()
-        static_methods = []
-        for c in [cls] + _get_conversation_mixin_classes():
-            for stmt in c.body:
-                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    for d in stmt.decorator_list:
-                        if isinstance(d, ast.Name) and d.id == "staticmethod":
-                            static_methods.append(stmt.name)
-                            break
-        assert any(_get_method(c, "_encode_image_attachments_to_multimodal") for c in _get_conversation_mixin_classes())
-        assert "_count_user_messages" in static_methods
-        assert "_contains_user_text" in static_methods
+        for name in ("_count_user_messages", "_contains_user_text"):
+            assert isinstance(inspect.getattr_static(OpenAIChatToolWindow, name), staticmethod)
+        assert any("_encode_image_attachments_to_multimodal" in vars(cls) for cls in window_classes()[1:])
+        assert callable(OpenAIChatToolWindow._encode_image_attachments_to_multimodal)
 
     def test_class_has_classmethod(self):
-        """@classmethod 装饰的方法存在"""
-        cls = _get_target_class()
-        found = False
-        for stmt in cls.body:
-            if isinstance(stmt, ast.FunctionDef):
-                for d in stmt.decorator_list:
-                    if isinstance(d, ast.Name) and d.id == "classmethod":
-                        if stmt.name == "_execute_batched_theme_refresh":
-                            found = True
-                            break
-        assert found, "缺少 @classmethod _execute_batched_theme_refresh"
+        assert isinstance(inspect.getattr_static(OpenAIChatToolWindow, "_execute_batched_theme_refresh"), classmethod)
+        assert OpenAIChatToolWindow._execute_batched_theme_refresh.__self__ is OpenAIChatToolWindow
 
     def test_no_self_in_class_and_static_methods(self):
-        """@classmethod/@staticmethod 体内禁止出现 self
-
-        回归 b8f685db：_execute_batched_theme_refresh 是 classmethod，
-        体里写了 self._snapshot_theme_transition() → 运行时 NameError，
-        且异常点位于 Colors.refresh() 之前，主题切换整链被跳过。
-        """
-        cls = _get_target_class()
+        """主题刷新曾误用 self 导致切换中断，混入中的静态及类方法也必须检查。"""
         offenders = []
-        for stmt in cls.body:
-            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            decos = {d.id for d in stmt.decorator_list if isinstance(d, ast.Name)}
-            if not decos & {"classmethod", "staticmethod"}:
-                continue
-            for node in ast.walk(stmt):
-                if isinstance(node, ast.Name) and node.id == "self":
-                    offenders.append(f"{stmt.name}@{node.lineno}")
-        assert not offenders, f"classmethod/staticmethod 内引用 self 将 NameError: {offenders}"
-
-    def test_class_has_update_node_preview_method(self):
-        """类有 _update_node_preview 方法"""
-        cls = _get_target_class()
-        assert _get_method(cls, "_update_node_preview") is not None, "缺少 _update_node_preview 方法"
-
-    def test_class_has_do_join_team_method(self):
-        """类有 _do_join_team 方法"""
-        cls = _get_target_class()
-        assert _get_method(cls, "_do_join_team") is not None, "缺少 _do_join_team 方法"
-
-    def test_do_join_team_signature(self):
-        """_do_join_team(self, agent_name: str) 签名正确"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_do_join_team")
-        assert method is not None
-        args = method.args.args
-        assert len(args) == 2, f"_do_join_team 参数数量错误: {[a.arg for a in args]}"
-        assert args[0].arg == "self"
-        assert args[1].arg == "agent_name"
-
-    def test_class_has_render_message_to_card_method(self):
-        """类有 _render_message_to_card 方法"""
-        cls = _get_target_class()
-        assert _get_method(cls, "_render_message_to_card") is not None, "缺少 _render_message_to_card 方法"
-
-    def test_render_message_to_card_signature(self):
-        """_render_message_to_card(self, batches, insert_at_top, batch_offset) 签名正确"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_render_message_to_card")
-        assert method is not None
-        args = method.args.args
-        assert args[-1].arg == "anchor_layout_index"
-        assert len(args) == 5, f"_render_message_to_card 参数数量错误: {[a.arg for a in args]}"
-        assert args[0].arg == "self"
-        assert args[1].arg == "batches"
-        assert args[2].arg == "insert_at_top"
-        assert args[3].arg == "batch_offset"
-
-    def test_class_has_on_agent_changed_method(self):
-        """类有 _on_agent_changed 方法（智能体切换处理）"""
-        cls = _get_target_class()
-        assert _get_method(cls, "_on_agent_changed") is not None, "缺少 _on_agent_changed 方法"
-
-
-# ═══════════════════════════════════════════════════════════════
-# 2e. 实例属性 AST 层检查
-# ═══════════════════════════════════════════════════════════════
+        for cls in window_classes():
+            for name, descriptor in vars(cls).items():
+                if isinstance(descriptor, (classmethod, staticmethod)):
+                    for node in ast.walk(method_node(name)):
+                        if isinstance(node, ast.Name) and node.id == "self":
+                            offenders.append(f"{cls.__name__}.{name}@{node.lineno}")
+        assert not offenders
 
 
 class TestInstanceAttributes:
-    """通过 AST 遍历 __init__ 验证关键实例属性赋值存在"""
-
-    def test_init_sets_is_streaming_false(self):
-        """__init__ 中有 self._is_streaming = False"""
-        cls = _get_target_class()
-        init_method = _get_method(cls, "__init__")
-        assert init_method is not None
-        found = False
-        for node in ast.walk(init_method):
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Attribute)
-                and node.targets[0].attr == "_is_streaming"
-            ):
-                if isinstance(node.value, ast.Constant) and node.value.value is False:
-                    found = True
-                    break
-        assert found, "__init__ 中缺少 self._is_streaming = False"
-
-    def test_init_sets_ai_state_idle(self):
-        """__init__ 中有 self._ai_state = 'idle'"""
-        cls = _get_target_class()
-        init_method = _get_method(cls, "__init__")
-        assert init_method is not None
-        found = False
-        for node in ast.walk(init_method):
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Attribute)
-                and node.targets[0].attr == "_ai_state"
-            ):
-                if isinstance(node.value, ast.Constant) and node.value.value == "idle":
-                    found = True
-                    break
-        assert found, "__init__ 中缺少 self._ai_state = 'idle'"
-
-    def test_init_sets_card_manager(self):
-        """__init__ 中有 self._card_manager = CardManager.get_instance()"""
-        cls = _get_target_class()
-        init_method = _get_method(cls, "__init__")
-        assert init_method is not None
-        found = False
-        for node in ast.walk(init_method):
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Attribute)
-                and node.targets[0].attr == "_card_manager"
-            ):
-                if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute):
-                    if node.value.func.attr == "get_instance":
-                        found = True
-                        break
-        assert found, "__init__ 中缺少 self._card_manager = CardManager.get_instance()"
-
-    def test_init_sets_team_fs_watcher(self):
-        """__init__ 中有 self._team_fs_watcher = QFileSystemWatcher(self)"""
-        cls = _get_target_class()
-        init_method = _get_method(cls, "__init__")
-        assert init_method is not None
-        found = False
-        for node in ast.walk(init_method):
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Attribute)
-                and node.targets[0].attr == "_team_fs_watcher"
-            ):
-                if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
-                    if node.value.func.id == "QFileSystemWatcher":
-                        found = True
-                        break
-        assert found, "__init__ 中缺少 self._team_fs_watcher = QFileSystemWatcher(self)"
-
-
-# ═══════════════════════════════════════════════════════════════
-# 2b. 信号验证
-# ═══════════════════════════════════════════════════════════════
+    @pytest.mark.parametrize(
+        ("attr", "value"),
+        [
+            ("_is_streaming", "False"),
+            ("_ai_state", "'idle'"),
+            ("_card_manager", "CardManager.get_instance()"),
+            ("_team_fs_watcher", "QFileSystemWatcher(self)"),
+        ],
+    )
+    def test_initial_assignment(self, attr, value):
+        assert any(
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and ast.unparse(node.targets[0]) == f"self.{attr}"
+            and ast.unparse(node.value) == value
+            for node in ast.walk(method_node("__init__"))
+        )
 
 
 class TestSignals:
     """验证所有 pyqtSignal 类属性存在"""
 
-    # 所有 pyqtSignal 定义。
-    # 演进记录：`_coding_plan_result_ready` 已移除（main_widget L855 注释）——
-    # coding plan 结果改为进程级单例 UsageService.coding_plan_ready 广播
-    # （L858 `UsageService.get_instance().coding_plan_ready.connect(self._on_coding_plan_result)`，
-    # 接收方法 _on_coding_plan_result L6318）。N tab × 同 provider 只发 1 路请求，
-    # 不再走 per-window 信号桥接。功能无回归，仅信号归属迁移。
+    # 用量由进程级 UsageService 广播，不应为每个窗口重复建立结果信号。
     _EXPECTED_SIGNALS = {
         "insertResponse",
         "createResponse",
@@ -425,32 +152,29 @@ class TestSignals:
         "ai_state_changed",
         "_models_dev_ready",
         "_tool_registry_changed",
-        "_approval_review_ready", "_ctx_usage_ready", "_reload_ctx_ready", "_history_load_ready",
-        "_deferred_send_ready", "_action_enqueued", "_team_spawn_now", "_team_leave_now", "_providers_ready",
+        "_branch_ready",
+        "_ctx_usage_ready",
+        "_reload_ctx_ready",
+        "_history_load_ready",
+        "_deferred_send_ready",
+        "_action_enqueued",
+        "_team_spawn_now",
+        "_team_leave_now",
+        "_providers_ready",
     }
 
     def test_all_signals_defined_in_ast(self):
-        """AST 层面：12 个 pyqtSignal 类属性全部定义"""
+        """类中声明的信号应与调用方预期完全一致。"""
         cls = _get_target_class()
-        signal_names = set()
-        for stmt in cls.body:
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-                if isinstance(stmt.value, ast.Call):
-                    func = stmt.value.func
-                    full_name = ""
-                    if isinstance(func, ast.Attribute):
-                        parts = []
-                        curr = func
-                        while isinstance(curr, ast.Attribute):
-                            parts.append(curr.attr)
-                            curr = curr.value
-                        if isinstance(curr, ast.Name):
-                            parts.append(curr.id)
-                        full_name = ".".join(reversed(parts))
-                    elif isinstance(func, ast.Name):
-                        full_name = func.id
-                    if full_name == "pyqtSignal" or full_name.endswith(".pyqtSignal"):
-                        signal_names.add(stmt.targets[0].id)
+        signal_names = {
+            stmt.targets[0].id
+            for stmt in cls.body
+            if isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.Call)
+            and ast.unparse(stmt.value.func).split(".")[-1] == "pyqtSignal"
+        }
         # 按字母序对比，确保可读性
         missing = self._EXPECTED_SIGNALS - signal_names
         extra = signal_names - self._EXPECTED_SIGNALS
@@ -459,8 +183,6 @@ class TestSignals:
 
     def test_all_signals_accessible_as_class_attribute(self):
         """运行时：所有信号均可通过类属性访问"""
-        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-
         for sig in sorted(self._EXPECTED_SIGNALS):
             assert hasattr(OpenAIChatToolWindow, sig), f"OpenAIChatToolWindow 缺少信号: {sig}"
 
@@ -475,58 +197,44 @@ class TestConstants:
 
     def test_template_join_delay_constant_exists(self):
         """_TEMPLATE_JOIN_DELAY_MS 类常量存在（team 模板延迟）"""
-        cls = _get_target_class()
-        found = False
-        for stmt in cls.body:
-            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                if stmt.target.id == "_TEMPLATE_JOIN_DELAY_MS":
-                    found = True
-                    assert isinstance(stmt.value, ast.Constant)
-                    assert isinstance(stmt.value.value, int)
-                    assert stmt.value.value > 0
-                    break
-        assert found, "缺少 _TEMPLATE_JOIN_DELAY_MS 类常量"
+        delay = next(
+            stmt.value
+            for stmt in _get_target_class().body
+            if isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id == "_TEMPLATE_JOIN_DELAY_MS"
+        )
+        assert isinstance(delay, ast.Constant)
+        assert isinstance(delay.value, int) and delay.value > 0
+        assert delay.value == OpenAIChatToolWindow._TEMPLATE_JOIN_DELAY_MS
 
     def test_system_card_ids_constant_exists(self):
-        """_BASE_SYSTEM_CARD_IDS 类常量存在"""
-        cls = _get_target_class()
-        found = False
-        for stmt in cls.body:
-            if isinstance(stmt, ast.Assign):
-                for target in stmt.targets:
-                    if isinstance(target, ast.Name) and target.id == "_BASE_SYSTEM_CARD_IDS":
-                        if isinstance(stmt.value, ast.Tuple):
-                            if any(
-                                isinstance(s, ast.Constant) and s.value == "model_config" for s in stmt.value.elts
-                            ):
-                                found = True
-                                break
-        assert found, "缺少 _BASE_SYSTEM_CARD_IDS 类常量"
+        cards = OpenAIChatToolWindow._BASE_SYSTEM_CARD_IDS
+        assert isinstance(cards, tuple) and "model_config" in cards
+        assert any(
+            isinstance(stmt, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "_BASE_SYSTEM_CARD_IDS" for target in stmt.targets)
+            and isinstance(stmt.value, ast.Tuple)
+            and any(isinstance(item, ast.Constant) and item.value == "model_config" for item in stmt.value.elts)
+            for stmt in _get_target_class().body
+        )
 
     def test_class_has_name_and_icon(self):
         """类属性 name 和 icon 存在且为字符串"""
-        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-
         assert hasattr(OpenAIChatToolWindow, "name")
         assert isinstance(OpenAIChatToolWindow.name, str)
         assert hasattr(OpenAIChatToolWindow, "icon")
 
     def test_class_has_instances_list(self):
         """窗口实例登记表已外提到 window_registry.window_instances（类级列表）"""
-        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-
         assert isinstance(window_registry.window_instances, list)
 
     def test_class_has_session_manager_class_attr(self):
         """session_manager 类属性存在（延迟初始化）"""
-        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-
         assert hasattr(OpenAIChatToolWindow, "session_manager")
 
     def test_class_has_history_manager_class_attr(self):
         """history_manager 类属性存在（延迟初始化）"""
-        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-
         assert hasattr(OpenAIChatToolWindow, "history_manager")
 
 
@@ -550,17 +258,12 @@ class TestModuleLevel:
 
         assert callable(_compact_process_heap_after_cleanup)
 
-    def test_branch_detect_logic_migrated_to_plugin(self):
+    def test_branch_detect_logic_migrated_to_plugin(self, monkeypatch):
         """分支检测辅助类已随工作树插件化迁入 plugins/worktree-manager（smoke 改查新归属）"""
-        import sys
-        from pathlib import Path
-
-        plugin_ui = Path(__file__).resolve().parents[2] / "plugins" / "worktree-manager" / "ui"
-        if str(plugin_ui) not in sys.path:
-            sys.path.insert(0, str(plugin_ui))
         import importlib
 
-        importlib.invalidate_caches()
+        plugin_ui = Path(__file__).resolve().parents[2] / "plugins" / "worktree-manager" / "ui"
+        monkeypatch.syspath_prepend(str(plugin_ui))
         bc = importlib.import_module("branch_chip")
 
         assert hasattr(bc, "_BranchDetectSignals") or hasattr(bc, "BranchDetectSignals")
@@ -569,142 +272,224 @@ class TestModuleLevel:
 
 
 # ═══════════════════════════════════════════════════════════════
-# 3. 方法源码静态检查（通过 AST unparse）
+# 3. 团队命令和窗口操作
 # ═══════════════════════════════════════════════════════════════
 
 
+class TestTeamCommands:
+    @pytest.fixture
+    def host(self, monkeypatch):
+        from plugins.qt_frontend.qt.info_bar import InfoBar
+        from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+
+        window = MagicMock(_current_session_id="member", _team_run_id="run")
+        window.backend.agent_manager.list_agents.return_value = [SimpleNamespace(name="worker", mode="subagent")]
+        window.session_manager.get_current_session.return_value = None
+        window._get_team_manager.return_value.start_team_run.return_value = "new-run"
+        monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: None)
+        for level in ("info", "warning", "error", "success"):
+            monkeypatch.setattr(InfoBar, level, getattr(window.notice, level))
+        monkeypatch.setattr(dependencies, "templates", window.templates)
+        return window
+
+    def test_handle_team_join_uses_info_bar_for_errors(self, host):
+        host.backend.agent_manager = None
+        OpenAIChatToolWindow._handle_team_join(host, "worker")
+        host.notice.error.assert_called_once()
+        host._do_join_team.assert_not_called()
+
+    @pytest.mark.parametrize("join", [OpenAIChatToolWindow._handle_team_join, OpenAIChatToolWindow._do_join_team])
+    def test_unknown_agent_warns_before_switching(self, host, join):
+        host._do_join_team = OpenAIChatToolWindow._do_join_team.__get__(host)
+        join(host, "missing")
+        host.notice.warning.assert_called_once()
+        assert "missing" in host.notice.warning.call_args.args[1]
+        host._on_agent_changed.assert_not_called()
+        host._get_team_manager.return_value.join_team.assert_not_called()
+
+    def test_handle_team_join_resolves_agents_once_and_registers_member(self, host):
+        host._do_join_team = OpenAIChatToolWindow._do_join_team.__get__(host)
+        OpenAIChatToolWindow._handle_team_join(host, "worker")
+        host.backend.agent_manager.list_agents.assert_called_once_with(include_hidden=False)
+        host._on_agent_changed.assert_called_once_with("worker")
+        registered = host._get_team_manager.return_value.join_team
+        registered.assert_called_once()
+        assert registered.call_args.kwargs["window_id"] == "member"
+        assert registered.call_args.kwargs["agent_name"] == "worker"
+        host.notice.success.assert_called_once()
+        host.notice.error.assert_not_called()
+        host.notice.warning.assert_not_called()
+
+    def test_stop_settles_each_tracked_or_running_mail_once_for_the_requested_session(self, host):
+        current, other = {"mail": {"id": "a"}}, {"mail": {"id": "b"}}
+        host._team_mail_ctx = {"member": current, "other": other}
+        host._team_processing_sessions = {"member", "other"}
+        host._team_injected_by_session = {"member": [current, other, other], "other": [other]}
+        host._get_team_manager.return_value.get_running_tasks.return_value = [
+            current["mail"], other["mail"], {"id": "c"}, {"id": "c"}
+        ]
+        OpenAIChatToolWindow._sync_team_mail_on_stop(host, "member")
+        assert host._finalize_single_team_mail.call_args_list == [
+            call({"id": key}, done_result="用户手动停止", member_id="member") for key in ("a", "b", "c")
+        ]
+        assert host._team_mail_ctx == {"other": other}
+        assert host._team_processing_sessions == {"other"}
+        assert host._team_injected_by_session == {"member": [], "other": [other]}
+
+    @pytest.mark.parametrize("event", ["finished", "stop", "rollback"])
+    def test_settling_mail_cannot_unlock_a_new_delivery(self, host, event):
+        current, replacement = {"mail": {"id": "a"}}, {"mail": {"id": "b"}}
+        host._team_mail_ctx = {"member": current}
+        host._team_processing_sessions = {"member"}
+        manager = host._get_team_manager.return_value
+        manager.get_running_tasks.return_value = [replacement["mail"]]
+
+        def deliver_next(*args, **kwargs):
+            host._team_mail_ctx["member"] = replacement
+            host._team_processing_sessions.add("member")
+            return True
+
+        manager.mark_mail_pending.side_effect = deliver_next
+        host._finalize_single_team_mail.side_effect = deliver_next
+        handler = {
+            "finished": OpenAIChatToolWindow._on_task_stream_finished,
+            "stop": OpenAIChatToolWindow._sync_team_mail_on_stop,
+            "rollback": OpenAIChatToolWindow._rollback_team_mail_processing,
+        }[event]
+        handler(host, "member")
+        assert host._team_mail_ctx.get("member") is replacement
+        assert host._team_processing_sessions == {"member"}
+        if event != "rollback":
+            host._finalize_single_team_mail.assert_called_once()
+
+    def test_handle_team_leave_stops_watcher_then_leaves(self, host, monkeypatch):
+        module = method_module("_handle_team_leave")
+        monkeypatch.setattr(
+            module, "base_settings", lambda: SimpleNamespace(llm_primary_agent=SimpleNamespace(value="build"))
+        )
+        events = Mock()
+        host._stop_team_watcher = events.stop
+        host._get_team_manager.return_value.leave_team = events.leave
+        OpenAIChatToolWindow._handle_team_leave(host, silent=True)
+        assert events.mock_calls == [call.stop(), call.leave("member", save_now=True)]
+        assert host._team_run_id == ""
+
+    def test_handle_team_templates_lists_available(self, host):
+        service = host.templates.return_value
+        service.list_templates.return_value = []
+        OpenAIChatToolWindow._handle_team_templates(host)
+        service.list_templates.assert_called_once_with()
+        host.notice.info.assert_called_once()
+
+    @pytest.mark.parametrize("roles", [("worker",), ("worker", "worker", "reviewer")])
+    def test_save_counts_active_members_and_saves_distinct_roles(self, host, roles):
+        manager = host._get_team_manager.return_value
+        manager.get_members.return_value = [{"agent_name": name} for name in roles]
+        manager.get_template_for_run_id.return_value = {}
+        OpenAIChatToolWindow._handle_team_save(host, "group")
+        manager.get_members.assert_called_once_with(run_id="run")
+        host.templates.return_value.save.assert_called_once()
+        template = host.templates.return_value.save.call_args.args[0]
+        assert template.template_name == "group"
+        assert [agent.agent_name for agent in template.agents] == list(dict.fromkeys(roles))
+        assert f"{len(roles)} 个活跃窗口" in template.description
+        assert f"去重 {len(set(roles))} 个角色" in template.description
+        host.notice.success.assert_called_once()
+
+    @pytest.mark.parametrize("confirmed", [False, True])
+    def test_load_template_waits_for_confirmed_signal(self, host, monkeypatch, confirmed):
+        from plugins.qt_frontend.widgets import common_dialogs
+
+        template = host.templates.return_value.load.return_value
+        template.validate_agent_names.return_value = []
+        template.agents = [SimpleNamespace(agent_name="worker", description="")]
+        template.template_name = "group"
+        dialog = Mock()
+        monkeypatch.setattr(common_dialogs, "ConfirmDialog", dialog)
+        prompt = dialog.return_value
+        if confirmed:
+            prompt.exec_.side_effect = lambda: prompt.confirmed.connect.call_args.args[0]()
+
+        OpenAIChatToolWindow._handle_team_load(host, "group")
+
+        host.templates.return_value.load.assert_called_once_with("group")
+        template.validate_agent_names.assert_called_once_with(["worker"])
+        dialog.assert_called_once()
+        prompt.confirmed.connect.assert_called_once()
+        prompt.exec_.assert_called_once_with()
+        manager = host._get_team_manager.return_value
+        if not confirmed:
+            manager.start_team_run.assert_not_called()
+            host._spawn_team_members.assert_not_called()
+            return
+        manager.start_team_run.assert_called_once_with(force=True)
+        host._spawn_team_members.assert_called_once_with(
+            ["worker"], run_id="new-run", team_label="group", keep_current_active=False, origin_session="member"
+        )
+
+    def test_preconfirmed_team_cannot_load_changed_roles(self, host):
+        template = host.templates.return_value.load.return_value
+        template.validate_agent_names.return_value = []
+        template.agents = [SimpleNamespace(agent_name="worker")]
+        with pytest.raises(ValueError, match="团队成员已变更"):
+            OpenAIChatToolWindow._handle_team_load(host, "group", confirmed_roles=("other",))
+        host._get_team_manager.return_value.start_team_run.assert_not_called()
+        host._spawn_team_members.assert_not_called()
+
+    def test_template_members_created_as_sessions_without_timer(self):
+        source = ast.unparse(method_node("_spawn_team_members"))
+        assert "_create_team_member_session" in source
+        assert not re.search(r"\b300\b", source)
+
+
 class TestMethodSourceLogic:
-    """验证关键方法的源码逻辑（AST unparse 方式）"""
-
-    def test_handle_team_load_uses_confirm_dialog(self):
-        """_handle_team_load 使用 ConfirmDialog"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_handle_team_load")
-        assert method is not None
-        func_src = dedent(ast.unparse(method))
-        assert "ConfirmDialog" in func_src, "_handle_team_load 应使用 ConfirmDialog"
-        assert ".confirmed.connect(" in func_src, "_handle_team_load 应连接 confirmed 信号"
-
-    def test_handle_team_load_uses_constant_delay(self):
-        """会话化：成员创建链路直接建成员会话（无窗口延迟 join / 裸 300 延时）。
-
-        T5 重构后延迟 join 已随窗口模型移除：_spawn_team_members →
-        _create_team_member_session 同步建会话并登记成员。
-        """
-        cls = _get_target_class()
-        method = _get_method(cls, "_spawn_team_members")
-        assert method is not None, "缺少 _spawn_team_members 公共创建方法"
-        func_src = dedent(ast.unparse(method))
-        assert "_create_team_member_session" in func_src
-        import re
-
-        assert not re.search(r"\b300\b", func_src), "_spawn_team_members 应避免裸 300"
-
-    def test_handle_team_save_uses_active_count(self):
-        """_handle_team_save 用 active_count 而非 len(_instances) 统计"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_handle_team_save")
-        assert method is not None
-        func_src = dedent(ast.unparse(method))
-        assert "active_count" in func_src, "_handle_team_save 应使用 active_count 变量"
-
-    def test_handle_team_save_uses_template_manager(self):
-        """_handle_team_save 通过 TemplateManager.save 写入"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_handle_team_save")
-        assert method is not None
-        func_src = dedent(ast.unparse(method))
-        assert "tm = _templates_service()" in func_src, "_handle_team_save 应使用模板服务"
-        assert "tm.save" in func_src, "_handle_team_save 调用 tm.save 写入模板"
-
-    def test_handle_team_join_uses_info_bar_for_errors(self):
-        """_handle_team_join 用 InfoBar 而非 print/logger 报错"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_handle_team_join")
-        assert method is not None
-        func_src = dedent(ast.unparse(method))
-        assert "InfoBar" in func_src, "_handle_team_join 应使用 InfoBar 报错"
-
-    def test_handle_team_leave_stops_watcher_then_leaves(self):
-        """_handle_team_leave 先停止 watcher 再调用 leave_team"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_handle_team_leave")
-        assert method is not None
-        func_src = dedent(ast.unparse(method))
-        assert "leave_team" in func_src, "_handle_team_leave 应调用 leave_team"
-        assert "_stop_team_watcher" in func_src, "_handle_team_leave 应先停止 watcher"
-
     def test_setup_ui_creates_chat_scroll_area(self):
         """setup_ui 方法中应创建 chat_scroll_area"""
-        cls = _get_target_class()
-        method = _get_method(cls, "setup_ui")
-        assert method is not None
-        func_src = dedent(ast.unparse(method))
+        method = method_node("setup_ui")
+        func_src = ast.unparse(method)
         assert "chat_scroll_area" in func_src.lower() or "scroll_area" in func_src.lower()
 
     def test_setup_ui_reuses_card_manager(self):
-        method = _get_method(_get_target_class(), "setup_ui")
+        method = method_node("setup_ui")
         assert "CardManager(" not in ast.unparse(method)
 
-    def test_load_message_batch_uses_initial_flag(self):
-        """_load_message_batch 使用 initial 参数控制 auto_scroll"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_load_message_batch")
-        assert method is not None
-        func_src = dedent(ast.unparse(method))
-        assert "initial" in func_src, "_load_message_batch 应使用 initial 参数"
-        assert "_suspend_auto_scroll" in func_src, "_load_message_batch 应控制自动滚动"
+    @pytest.mark.parametrize("initial", [True, False])
+    def test_load_message_batch_uses_initial_flag(self, initial):
+        host = MagicMock(
+            _visible_batch_start=1,
+            _visible_batch_end=2,
+            _message_batch=["old", "visible", "new"],
+            _pending_lazy_cards=[],
+            _lazy_batch_timer_active=False,
+        )
+        host.session_manager.get_current_session.return_value.session_id = "current"
+        host._first_paint_batch_count.return_value = 0
+        during_render = []
+        host._render_message_to_card.side_effect = lambda *a, **kw: during_render.append(host._suspend_auto_scroll)
+        OpenAIChatToolWindow._load_message_batch(host, initial)
+        host._render_message_to_card.assert_called_once_with(["visible"], batch_offset=1)
+        assert during_render == [not initial]
+        assert host._suspend_auto_scroll is host._loading_session is False
+        assert host._current_session_id == host._displayed_session_id == "current"
 
-    def test_safe_duplicate_window_has_error_handling(self):
-        """_safe_duplicate_window 用 try/BaseException 兜底防止 PyQt5 崩溃"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_safe_duplicate_window")
-        assert method is not None
-        func_src = dedent(ast.unparse(method))
-        assert "try:" in func_src, "_safe_duplicate_window 应使用 try/except 兜底"
-        assert "BaseException" in func_src, "_safe_duplicate_window 应捕获 BaseException"
-        assert "InfoBar.error" in func_src, "_safe_duplicate_window 失败时应显示 InfoBar"
+    def test_render_exception_releases_scroll_guard(self):
+        host = MagicMock(_visible_batch_start=0, _visible_batch_end=1, _message_batch=["visible"])
+        host._render_message_to_card.side_effect = RuntimeError("render failed")
+        with pytest.raises(RuntimeError, match="render failed"):
+            OpenAIChatToolWindow._load_message_batch(host, initial=False)
+        assert host._suspend_auto_scroll is False
 
-    def test_handle_team_templates_lists_available(self):
-        """_handle_team_templates 列出可用模板（包含 template_manager）"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_handle_team_templates")
-        assert method is not None
-        func_src = dedent(ast.unparse(method))
-        assert "_templates_service()" in func_src
+    def test_safe_duplicate_window_has_error_handling(self, monkeypatch):
+        """即使发生 BaseException，也不能传播到 Qt 信号槽。"""
+        from plugins.qt_frontend.qt.info_bar import InfoBar
 
-    def test_handle_team_load_uses_confirmed_callback(self):
-        """_handle_team_load 使用 _confirmed[0] 回调模式"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_handle_team_load")
-        assert method is not None
-        func_src = dedent(ast.unparse(method))
-        assert "_confirmed[0]" in func_src, "_handle_team_load 应使用 _confirmed[0] 回调模式"
-
-    def test_handle_team_load_uses_template_manager_and_load(self):
-        """_handle_team_load 调用 TemplateManager.get_instance() 和 tm.load()"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_handle_team_load")
-        assert method is not None
-        func_src = dedent(ast.unparse(method))
-        assert "tm = _templates_service()" in func_src, "_handle_team_load 应使用模板服务"
-        assert "tm.load" in func_src, "_handle_team_load 应调用 tm.load()"
-
-    def test_handle_team_join_calls_do_join_team(self):
-        """_handle_team_join 调用 self._do_join_team(agent_name)"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_handle_team_join")
-        assert method is not None
-        func_src = dedent(ast.unparse(method))
-        assert "self._do_join_team(agent_name)" in func_src, "_handle_team_join 应调用 self._do_join_team(agent_name)"
-
-    def test_do_join_team_uses_info_bar_for_warnings(self):
-        """_do_join_team 使用 InfoBar.warning 报告未知智能体"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_do_join_team")
-        assert method is not None
-        func_src = dedent(ast.unparse(method))
-        assert "InfoBar" in func_src, "_do_join_team 应使用 InfoBar 报错"
+        host = MagicMock()
+        host._duplicate_window.side_effect = BaseException("duplicate failed")
+        error = Mock()
+        monkeypatch.setattr(InfoBar, "error", error)
+        OpenAIChatToolWindow._safe_duplicate_window(host)
+        host._duplicate_window.assert_called_once_with(branch=False)
+        error.assert_called_once()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -713,95 +498,64 @@ class TestMethodSourceLogic:
 
 
 class TestMockedInit:
-    """通过 __new__ + MagicMock 模拟 __init__，验证构造路径不抛异常"""
+    """使用隐藏的真实 Qt 窗口，隔离窗口表和在线更新检查。"""
 
-    @pytest.fixture(autouse=True)
-    def _ensure_qapp(self):
-        _qapp()
+    @pytest.fixture
+    def window(self, qapp, monkeypatch):
+        from PyQt5.QtCore import QCoreApplication, QEvent
 
-    def test_init_does_not_crash_with_full_mocks(self):
-        """验证直接调用 OpenAIChatToolWindow() 不抛出业务逻辑异常。
-
-        注意：由于 __init__ 依赖大量 PyQt5 C++ 对象，完整 mock 成本极高。
-        这里退化为 smoke test：只验证调用不抛出非 PyQt5 异常。
-        PyQt5 C++ 层检测到 __new__ 绕过 __init__ 时的 RuntimeError 被接受。
-        """
-        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-
-        fake_homepage = MagicMock()
-
-        # 验证 __init__ 不抛出业务逻辑异常
+        monkeypatch.setattr(window_registry, "window_instances", [])
+        monkeypatch.setattr(OpenAIChatToolWindow, "_global_auto_update_checked", True)
+        window = OpenAIChatToolWindow(MagicMock())
         try:
-            OpenAIChatToolWindow(fake_homepage)
-        except RuntimeError:
-            # PyQt5 C++ 层检测到 __init__ 未正确调用（__new__ 绕过）。
-            # 这是 PyQt5 内部机制，与 OpenAIChatToolWindow 逻辑无关。
-            pass
+            yield window
+        finally:
+            window.close()
+            window.deleteLater()
+            QCoreApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+
+    def test_init_does_not_crash_with_full_mocks(self, window):
+        assert window_registry.alive_window_instances() == [window]
+        assert not window._is_destroyed
 
     def test_instances_list_is_a_class_variable(self):
-        """窗口实例登记表已外提到 window_registry.window_instances（模块级列表）"""
-        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-
         assert isinstance(window_registry.window_instances, list)
 
-    def test_mock_instance_has_expected_attrs(self):
-        """mock 构造的实例应具备 __init__ 中设置的关键属性"""
-        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    def test_mock_instance_has_expected_attrs(self, window):
+        from plugins.qt_frontend.widgets.cards.card_manager import CardManager
 
-        fake_homepage = MagicMock()
-        with patch.object(window_registry, "window_instances", []):
-            try:
-                inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
-                inst.__init__(fake_homepage)
-                # 检查 __init__ 设置了关键属性
-                assert hasattr(inst, "backend")
-                assert hasattr(inst, "cfg")
-                assert hasattr(inst, "_window_id")
-                assert hasattr(inst, "_is_destroyed")
-                return  # 成功
-            except RuntimeError:
-                # C++ 层拦截，无法完成构造 —— 跳过
-                pass
-            except Exception:
-                raise
+        assert window.chat_scroll_area is not None
+        assert window._card_manager is CardManager.get_instance()
+        assert hasattr(window, "backend")
+        assert hasattr(window, "cfg")
+        assert hasattr(window, "_window_id")
+        assert hasattr(window, "_is_destroyed")
 
     def test_virtual_scroll_attributes_exist(self):
         """检查单视图初始化，不构造额外窗口或模拟已移除的窗口列表。"""
-        init = _get_method(_get_target_class(), "__init__")
+        init = method_node("__init__")
         assignments = {n.attr for n in ast.walk(init) if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store)}
         assert {"_virtual_scroll_buffer", "_visible_batch_start", "_visible_batch_end"} <= assignments
 
 
 # ─── T5-2R: UI 插件延迟加载 → 共享 Launcher 补挂防回归 ────────────────────────
 def test_deferred_ui_plugins_refresh_shared_launcher(monkeypatch):
-    """_init_ui_plugins_deferred 末尾必须刷新共享 Launcher
+    """插件分批装载完成后再补挂共享启动器，首帧注册表仍为空。"""
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
-    T5-2R 把 _load_all_ui_plugins 移出 setup_ui 后，侧边栏/顶部 tab 在
-    compose 期间基于空 registry 构建；若 deferred 链末尾缺失
-    TabManagerWindow._update_shared_launcher() 补挂，插件项将永久消失
-    （T5-2 翻车点）。
-    """
-    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-
-    win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
-    win._is_destroyed = False
-    win._function_command_handlers = {}
-    # 装载改为「慢插件让出一帧」的分批链，后续步骤挂在 on_done 上：
-    # 桩必须回调 on_done，否则后面的 launcher 补挂永远不会执行
-    win._load_all_ui_plugins = MagicMock(side_effect=lambda on_done=None: on_done() if on_done else None)
-    win._build_plugin_input_buttons = MagicMock()
-
+    win = MagicMock(_is_destroyed=False, _function_command_handlers={})
     reg = MagicMock()
     reg.get_floating_cards.return_value = {}
-    import plugins.qt_frontend.ui_plugin_registry as uir
-
-    monkeypatch.setattr(uir.UIPluginRegistry, "get_instance", lambda *a, **k: reg)
-
     tm = MagicMock()
-    import plugins.qt_frontend.widgets.tab_manager_window as tmw
+    monkeypatch.setattr(UIPluginRegistry, "get_instance", lambda: reg)
+    monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: tm)
+    monkeypatch.setattr(dependencies, "ui_startup", Mock())
 
-    monkeypatch.setattr(tmw.TabManagerWindow, "get_instance", lambda *a, **k: tm)
-
-    win._init_ui_plugins_deferred()
-
+    OpenAIChatToolWindow._init_ui_plugins_deferred(win)
+    tm._update_shared_launcher.assert_not_called()
+    win._load_all_ui_plugins.assert_called_once()
+    win._load_all_ui_plugins.call_args.kwargs["on_done"]()
+    reg.re_register_all_commands.assert_called_once()
+    win._build_plugin_input_buttons.assert_called_once()
     tm._update_shared_launcher.assert_called_once()

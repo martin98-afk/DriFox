@@ -45,7 +45,9 @@ def _analyze_in_worker(engine, filename, module_name, source, old, optimize):
         # 只在此解释器内保留一份语法树。传回宿主的变更节点经序列化，与缓存对象完全分离。
         plan = live_source._analyze(Path(filename), module_name, b"", source, old, tree_cache=live_source._worker_trees)
         edits = [(item.parents, item.name, pack(item.before), pack(item.after)) for item in plan.edits]
-        return marshal.dumps((plan.snapshot, edits, plan.codes, plan.rejection))
+        return marshal.dumps(
+            (plan.snapshot, edits, plan.codes, plan.rejection, plan.rejection_detail, plan.rejection_line)
+        )
     except SyntaxError as exc:
         # 自定义编码可能仅宿主支持，交给原加载路径处理。其它错误只传位置。
         if exc.lineno and exc.lineno > 0 and exc.filename == filename:
@@ -57,6 +59,45 @@ def _analyze_in_worker(engine, filename, module_name, source, old, optimize):
         if collect:
             gc.enable()
             gc.collect()
+
+
+def _imports_in_worker(engine, source, package):
+    """分组也要解析完整源码，放在独立解释器中避免监听线程持有宿主 GIL。"""
+    import marshal
+    import sys
+
+    if getattr(sys, "frozen", False):
+        from drifox_zero.loaders import _reload_groups
+    else:
+        sys.path.insert(0, engine)
+        try:
+            from drifox_zero.loaders import _reload_groups
+        finally:
+            sys.path.pop(0)
+    try:
+        return marshal.dumps(_reload_groups.scan_imports(source, package))
+    except ValueError, ImportError:
+        # 无法证明边界时，宿主仍按整批原子提交。语法异常留给宿主核对编码。
+        return marshal.dumps(False)
+    except SyntaxError, RecursionError:
+        return None
+
+
+def scan_imports(source, package):
+    from drifox_zero.loaders import _reload_groups
+
+    names = _isolated(
+        len(source),
+        _imports_in_worker,
+        str(Path(live_source.__file__).resolve().parents[2]),
+        source,
+        package,
+    )
+    if names is None:
+        return _reload_groups.scan_imports(source, package)
+    if names is False:
+        raise ValueError("无法确认导入的边界")
+    return names
 
 
 def _unpack(value):
@@ -93,7 +134,7 @@ def analyze(path, module_name, previous, source, old):
         return None
     if result[0] == "syntax":
         raise SyntaxError("源码语法错误", (str(path), result[1], result[2], None))
-    snapshot, edits, codes, rejection = result
+    snapshot, edits, codes, rejection, rejection_detail, rejection_line = result
 
     def statement(value):
         node = _unpack(value)
@@ -102,7 +143,17 @@ def analyze(path, module_name, previous, source, old):
         return node
 
     changes = tuple(live_source._Edit(parents, name, statement(a), statement(b)) for parents, name, a, b in edits)
-    return live_source._Prepared(previous, source, snapshot, changes, codes, time.monotonic() + 10, rejection=rejection)
+    return live_source._Prepared(
+        previous,
+        source,
+        snapshot,
+        changes,
+        codes,
+        time.monotonic() + 10,
+        rejection=rejection,
+        rejection_detail=rejection_detail,
+        rejection_line=rejection_line,
+    )
 
 
 def _service_in_worker(engine, source, filename, optimize):

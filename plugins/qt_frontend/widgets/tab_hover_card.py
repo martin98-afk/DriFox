@@ -53,6 +53,8 @@ _GAP_PROJECT = 10
 _GAP_TITLE = 12
 _DIVIDER_BLOCK = 21  # 1px 分隔线 + 上下各 10
 _GAP_INFO = 5
+_GAP_DESC = 5
+_TIME_GAP = 10  # 标题首行右侧为相对时间预留的间距
 
 
 def _card_font(size: int, bold: bool = False) -> QFont:
@@ -67,6 +69,13 @@ def _card_font(size: int, bold: bool = False) -> QFont:
     font.setPixelSize(scale_font_size(size))
     font.setBold(bold)
     return font
+
+
+def _preview_colors() -> dict:
+    try:
+        return current_theme() or {}
+    except Exception:
+        return {}
 
 
 class TabHoverCard(QWidget):
@@ -92,6 +101,10 @@ class TabHoverCard(QWidget):
         self._anchor_tl = QPoint(0, 0)
         self._row_rect = None
         self._lines: List[str] = []
+        self._time_text = ""
+        self._time_w = 0
+        self._desc = ""
+        self._desc_lines: List[str] = []
         self._theme: dict = {}
         self._reveal = 1.0
         self._motion = QVariantAnimation(self)
@@ -103,9 +116,32 @@ class TabHoverCard(QWidget):
 
     # ── 对外接口 ──────────────────────────────────────────
 
+    @staticmethod
+    def git_labels(directory: str, project: str = "") -> tuple[str, str, str]:
+        """返回 (branch, worktree, branch_label)：展开列表与折叠侧栏共用同一口径。"""
+        if not directory:
+            return "", "", "未设置工作目录"
+        import os
+
+        from ..dependencies import git_worktree
+
+        detector = git_worktree.GitWorktreeDetector
+        root = detector.detect_git(directory)
+        if root:
+            branch = detector.get_current_branch(root) or "HEAD"
+            root_name = os.path.basename(str(root).rstrip("/\\")) or str(root)
+            if detector.is_worktree(root):
+                return branch, root_name, ""
+            if not project or root_name.casefold() == str(project).strip().casefold():
+                return branch, "主工作树", ""
+            return branch, f"{root_name} / 主工作树", ""
+        name = os.path.basename(str(directory).rstrip("/\\")) or str(directory)
+        label = "工作目录" if project and name.casefold() == str(project).strip().casefold() else name
+        return "", label, ""
+
     def show_for_row(self, view: QWidget, top: int, bottom: int, payload: dict, directory: str = "") -> None:
         """Web 虚拟列表用视口内的行矩形定位，无需逐行创建 Qt 控件。"""
-        from ..dependencies import git_worktree, project_meta
+        from ..dependencies import project_meta
 
         row = QRect(0, top, view.width(), bottom - top).intersected(view.rect())
         if row.isEmpty() or not view.isVisible():
@@ -115,25 +151,41 @@ class TabHoverCard(QWidget):
         project = data.get("project")
         if project:
             data["color"] = project_meta.get_project_color(project, alpha=255)
-        detector = git_worktree.GitWorktreeDetector
-        if directory and (root := detector.detect_git(directory)):
-            data["branch"] = detector.get_current_branch(root) or "HEAD"
-            data["worktree"] = root if detector.is_worktree(root) else f"{project or root} / 主工作树"
-        elif directory:
-            data["worktree"] = directory
-        else:
-            data["branch_label"] = "未设置工作目录"
+        branch, worktree, branch_label = self.git_labels(directory, str(project or ""))
+        if branch:
+            data["branch"] = branch
+        if worktree:
+            data["worktree"] = worktree
+        if branch_label:
+            data["branch_label"] = branch_label
         self.show_for(view, view, data, row_rect=row)
 
     def show_for(self, anchor: QWidget, panel: QWidget, payload: dict, *, row_rect: QRect | None = None) -> None:
         """在 anchor 行右侧（紧贴 panel 右缘）显示卡片。"""
+        previous = self._payload
         self._row_rect = row_rect
         self._payload = dict(payload or {})
         self._anchor_ref = weakref.ref(anchor)
         self._panel_ref = weakref.ref(panel)
+        visible = self.isVisible()
+        # 历史页会向已打开的预览推送状态。只变状态时复用正文和图标，
+        # 重绘包括项目名在内的整行（状态胶囊宽度变化时，项目名也会重新省略）。
+        if (
+            visible
+            and self._payload == previous | {"state": self._payload.get("state")}
+            and self._theme == _preview_colors()
+            and self._f_title == _card_font(14, bold=True)
+        ):
+            self._place()
+            if self._payload != previous:
+                self.update(0, _SHADOW, self.width(), _PAD + self._project_h + _GAP_PROJECT)
+            return
         self._prepare()
         self._place()
-        if not self.isVisible():
+        if visible:
+            # 相同行数的标题、摘要或时间变化不会触发 resize 或 showEvent。
+            self.update()
+        else:
             # 文字和窗口直接就位。只展开顶部的项目色带，避免透明浮窗牵动整窗合成。
             if retarget(self._motion, 0, 1, duration=Animations.HOVER_MS, curve=Animations.EASE_ENTER):
                 self._set_reveal(0.0)
@@ -162,12 +214,8 @@ class TabHoverCard(QWidget):
     # ── 尺寸与主题 ────────────────────────────────────────
 
     def _prepare(self) -> None:
-        theme: dict = {}
-        try:
-            theme = current_theme() or {}
-        except Exception:
-            theme = {}
-        self._theme = theme
+        theme = _preview_colors()
+        self._theme = dict(theme)
         self._c_bg = parse_color(theme.get("card_bg_solid", Colors.CARD_BG_SOLID))
         self._c_border = parse_color(theme.get("border", Colors.BORDER))
         self._c_text = parse_color(theme.get("text_primary", Colors.TEXT_PRIMARY))
@@ -176,7 +224,22 @@ class TabHoverCard(QWidget):
         self._c_divider = parse_color(theme.get("divider_color", Colors.DIVIDER_COLOR))
 
         self._branch_icon = AppIcon.BRANCH.icon(color=self._c_muted)
-        self._folder_icon = AppIcon.FOLDER.icon(color=self._c_muted) if self._payload.get("worktree") else None
+        self._worktree_icon = None
+        if self._payload.get("worktree"):
+            try:
+                from PyQt5.QtCore import QByteArray
+                from PyQt5.QtSvg import QSvgRenderer
+
+                color = self._c_muted.name()
+                svg = (
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" '
+                    f'fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+                    '<circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/>'
+                    '<path d="M6 9v1c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V9"/><path d="M12 12v3"/></svg>'
+                )
+                self._worktree_icon = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+            except Exception:
+                self._worktree_icon = None
         self._f_title = _card_font(14, bold=True)
         self._f_body = _card_font(11)
         self._f_small = _card_font(10)
@@ -189,7 +252,14 @@ class TabHoverCard(QWidget):
         self._pill_h = max(18, self._fm_small.height() + 2)
 
         self._width = _WIDTH_BASE + max(0, scale_font_size(11) - 11) * 9
+        self._time_text = str(self._payload.get("time") or "").strip()
+        self._time_w = self._fm_body.horizontalAdvance(self._time_text) if self._time_text else 0
+        title = str(self._payload.get("title") or "").strip() or "未命名会话"
+        desc = " ".join(str(self._payload.get("desc") or "").split())
+        # 标题通常由首条消息生成；只有一条消息时摘要等于标题，不再重复展示。
+        self._desc = "" if not desc or desc == title else desc
         self._lines = self._wrap_title()
+        self._desc_lines = self._wrap_desc()
         self.setFixedSize(self._width, self._content_height())
 
     def _content_width(self) -> int:
@@ -198,14 +268,17 @@ class TabHoverCard(QWidget):
     def _content_height(self) -> int:
         h = _PAD + self._project_h + _GAP_PROJECT
         h += len(self._lines) * self._title_line_h()
+        if self._desc_lines:
+            h += _GAP_DESC + len(self._desc_lines) * self._desc_line_h()
         h += _GAP_TITLE + _DIVIDER_BLOCK + self._info_h
-        if (self._payload.get("worktree") or "").strip():
-            h += _GAP_INFO + self._info_h
         h += _PAD
         return h + 2 * _SHADOW
 
     def _title_line_h(self) -> int:
         return self._fm_title.height() + 1
+
+    def _desc_line_h(self) -> int:
+        return self._fm_body.height() + 1
 
     def _wrap_title(self) -> List[str]:
         """标题最多两行：优先在空格 / CJK 边界断开，避免把英文单词劈成两半。"""
@@ -213,7 +286,9 @@ class TabHoverCard(QWidget):
         avail = self._content_width()
         fm = self._fm_title
         full = fm.horizontalAdvance(title)
-        if full <= avail:
+        reserved = self._time_w + _TIME_GAP if self._time_text else 0
+        first_avail = max(1, avail - reserved)
+        if full <= first_avail:
             return [title]
 
         # 一行略放不下时平衡两行，避免末行只剩一两个字。Qt 负责字形簇和标点禁则。
@@ -223,15 +298,38 @@ class TabHoverCard(QWidget):
         layout.setTextOption(option)
         layout.beginLayout()
         line = layout.createLine()
-        line.setLineWidth(avail)
+        line.setLineWidth(first_avail)
         if full < avail * 1.5:
-            line.setLineWidth(full * 0.5)
+            line.setLineWidth(min(first_avail, full * 0.5))
         # QTextLine 位置按 UTF-16 计数，不能直接切 Python 字符串。
         encoded = title.encode("utf-16-le", errors="replace")
         cut = line.textLength() * 2
         if full < avail * 1.5 and fm.horizontalAdvance(encoded[cut:].decode("utf-16-le")) > avail:
-            line.setLineWidth(avail)
+            line.setLineWidth(first_avail)
             cut = line.textLength() * 2
+        layout.endLayout()
+        first = encoded[:cut].decode("utf-16-le").rstrip()
+        rest = encoded[cut:].decode("utf-16-le").strip()
+        return [first, fm.elidedText(rest, Qt.ElideRight, avail)] if rest else [first]
+
+    def _wrap_desc(self) -> List[str]:
+        """摘要最多两行，超长在末行省略号截断。"""
+        text = self._desc
+        if not text:
+            return []
+        avail = self._content_width()
+        fm = self._fm_body
+        if fm.horizontalAdvance(text) <= avail:
+            return [text]
+        layout = QTextLayout(text, self._f_body)
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(option)
+        layout.beginLayout()
+        line = layout.createLine()
+        line.setLineWidth(avail)
+        encoded = text.encode("utf-16-le", errors="replace")
+        cut = line.textLength() * 2
         layout.endLayout()
         first = encoded[:cut].decode("utf-16-le").rstrip()
         rest = encoded[cut:].decode("utf-16-le").strip()
@@ -403,13 +501,29 @@ class TabHoverCard(QWidget):
         )
         y += self._project_h + _GAP_PROJECT
 
-        # ── 标题（1~2 行，主色加粗）──
+        # ── 标题（1~2 行，主色加粗）+ 首行右侧相对时间 ──
+        title_y = y
         painter.setFont(self._f_title)
         painter.setPen(self._c_text)
         line_h = self._title_line_h()
         for line in self._lines:
             painter.drawText(QPointF(x0, y + self._fm_title.ascent()), line)
             y += line_h
+        if self._time_text:
+            painter.setFont(self._f_body)
+            painter.setPen(self._c_muted)
+            time_rect = QRectF(card.right() - _PAD - self._time_w - 1, title_y, self._time_w + 1, line_h)
+            painter.drawText(time_rect, Qt.AlignRight | Qt.AlignVCenter, self._time_text)
+
+        # ── 摘要（最多两行）──
+        if self._desc_lines:
+            y += _GAP_DESC
+            painter.setFont(self._f_body)
+            painter.setPen(self._c_secondary)
+            desc_h = self._desc_line_h()
+            for line in self._desc_lines:
+                painter.drawText(QPointF(x0, y + self._fm_body.ascent()), line)
+                y += desc_h
 
         # ── 分隔线 ──
         y += _GAP_TITLE
@@ -418,32 +532,39 @@ class TabHoverCard(QWidget):
         painter.drawLine(QPointF(x0, div_y + 0.5), QPointF(card.right() - _PAD, div_y + 0.5))
         y += _DIVIDER_BLOCK
 
-        # ── 分支 / 工作树 ──
+        # ── 分支（左）/ 工作树（右）同行 ──
+        row_right = card.right() - _PAD
+        worktree = str(payload.get("worktree") or "").strip()
+        wt_text = ""
+        wt_w = 0.0
+        painter.setFont(self._f_body)
+        if worktree and self._worktree_icon is not None:
+            max_wt_w = max(24, int((row_right - x0) * 0.45))
+            wt_text = self._fm_body.elidedText(worktree, Qt.ElideMiddle, max_wt_w)
+            wt_w = 13 + 7 + self._fm_body.horizontalAdvance(wt_text)
+
         branch = str(payload.get("branch") or "").strip()
         icon_rect = QRectF(x0, y + 2.5, 13, 13)
         self._branch_icon.paint(painter, icon_rect.toRect())
         value_x = icon_rect.right() + 7
-        painter.setFont(self._f_body)
         if branch:
             painter.setPen(self._c_text)
             text = branch
         else:
             painter.setPen(self._c_muted)
             text = payload.get("branch_label") or "非 Git 仓库"
+        branch_w = max(0, int(row_right - value_x - (wt_w + 12 if wt_w else 0)))
         painter.drawText(
             QPointF(value_x, icon_rect.center().y() + self._fm_body.ascent() / 2 - 1),
-            self._fm_body.elidedText(text, Qt.ElideMiddle, int(card.right() - _PAD - value_x)),
+            self._fm_body.elidedText(text, Qt.ElideMiddle, branch_w),
         )
-        y += self._info_h
 
-        worktree = str(payload.get("worktree") or "").strip()
-        if worktree and self._folder_icon is not None:
-            y += _GAP_INFO
-            icon_rect = QRectF(x0, y + 2.5, 13, 13)
-            self._folder_icon.paint(painter, icon_rect.toRect())
-            value_x = icon_rect.right() + 7
+        if wt_w:
+            wt_left = row_right - wt_w
+            icon_rect = QRectF(wt_left, y + 2.5, 13, 13)
+            self._worktree_icon.render(painter, icon_rect)
             painter.setPen(self._c_secondary)
             painter.drawText(
-                QPointF(value_x, icon_rect.center().y() + self._fm_body.ascent() / 2 - 1),
-                self._fm_body.elidedText(worktree, Qt.ElideMiddle, int(card.right() - _PAD - value_x)),
+                QPointF(icon_rect.right() + 7, icon_rect.center().y() + self._fm_body.ascent() / 2 - 1),
+                wt_text,
             )

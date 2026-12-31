@@ -38,7 +38,7 @@ def shell_env(qapp):
 
     calls = {"repair": 0, "ast_guard": 0}
     import drifox_zero.loaders._ast_guard as _guard_mod
-    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.storage_backend.store.session_store import SessionStore
 
     orig_repair = SessionStore._check_and_repair_database
     orig_find = _guard_mod._scan_module_tree
@@ -93,7 +93,7 @@ def test_shell_to_ctor_start_under_budget(shell_env):
 def test_first_ctor_stack_clean_after_preheat(shell_env):
     """preheat 后首窗构造栈不再命中 repair / AST 审计（预热未被绕过）"""
     import drifox_zero.loaders._ast_guard as _guard_mod
-    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.storage_backend.store.session_store import SessionStore
     from plugins.qt_frontend.utils.preheat import preheat_process_level
 
     calls = shell_env["calls"]

@@ -19,12 +19,15 @@ def _card_font_px() -> int:
 
 
 def theme() -> str:
-    from .....utils.design_tokens import Animations
+    from .....utils.design_tokens import Animations, Colors
 
+    # 选模可先于其他设置卡创建。让实底和文字从同一份当前主题取色。
+    Colors.refresh()
     motion = "1" if Animations.motion_enabled() else "0"
-    transitions = "" if motion == "1" else (
-        "body *,body *::before,body *::after { transition:none !important; animation:none !important }"
-    )
+    transitions = "body *,body *::before,body *::after { transition:none !important; animation:none !important }"
+    if motion == "1":
+        # CSS 与参数页的收尾计时器遵守同一设置，避免关闭动画后界面仍等 180ms。
+        transitions = "@media (prefers-reduced-motion:reduce){body{--picker-motion:0!important}" + transitions + "}"
     # 与设置页面和工作台共用当前主题，亮色主题也跟随用户配置的强调色。
     palette = (
         "--paper:var(--surface);--band:var(--sunken);--line:var(--border);--ink:var(--text);"
@@ -77,6 +80,15 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 #count { font-size:.73em; padding:1px 7px; background:var(--band); border-radius:8px;
   font-variant-numeric:tabular-nums; transition:background-color var(--hover-ms) ease-out,color var(--hover-ms) ease-out }
 #count.filtered { color:var(--blue); background:var(--picked) }
+/* 仅在标题栏有足够空间时显示。按钮不改变选中值，价格列保持原位。 */
+#locate { display:inline-flex; align-items:center; gap:4px; padding:0 6px; height:2em;
+  font-size:.8em; font-weight:500; color:var(--muted); flex:none;
+  transition:background-color var(--hover-ms) ease-out,color var(--hover-ms) ease-out }
+#locate:is(:hover,:focus-visible) { color:var(--blue); background:var(--picked) }
+#locate svg { transition:transform var(--hover-ms) ease-out }
+#locate:active svg { transform:scale(.82) }
+#locate svg path { stroke:var(--blue) }
+#locate.icon-only span, .short-title #locate { display:none }
 #unit { margin-left:auto; padding-right:6px; font-size:.78em; color:var(--muted); white-space:nowrap }
 #list { min-height:0; flex:0 0 auto; max-height:368px; overflow-y:auto; overflow-x:hidden; padding:0 }
 .group,#pinned { gap:6px; font-weight:600; min-height:2.3em; padding:2px var(--pad) }
@@ -88,7 +100,9 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .group { width:100%; border-radius:0; position:sticky; top:0; z-index:2;
   /* --band 深色下是半透明的，单铺会透出下面滚动的模型行；先用纸色打底再叠 band */
   background-color:var(--paper); background-image:linear-gradient(var(--band),var(--band)) }
-.group:hover,#pinned:hover { color:var(--blue); background:var(--picked) }
+/* 悬停色也可能是半透明的，吸顶时继续保留实底。 */
+.group:hover,#pinned:hover { color:var(--blue); background-color:var(--paper);
+  background-image:linear-gradient(var(--picked),var(--picked)) }
 .group img,#pinned img { width:24px; height:24px; object-fit:contain; border-radius:5px; padding:3px; background:var(--picked) }
 .group .picon,#pinned .picon { width:24px; height:24px; flex:none; border-radius:5px; display:flex;
   align-items:center; justify-content:center; font-size:.72em; font-weight:650;
@@ -97,7 +111,10 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .arrow { font-size:.83em; color:var(--muted); transition:transform var(--hover-ms) ease-out }
 [aria-expanded=false] .arrow { transform:rotate(-90deg) }
 #pinned { padding-left:6px; color:var(--blue) }
-.count { margin-left:0 }
+.count { margin-left:0; flex:none; font-variant-numeric:tabular-nums; font-size:.8em;
+  padding:1px 6px; border-radius:var(--r-control); background:var(--over);
+  transition:color var(--hover-ms) ease-out, background-color var(--hover-ms) ease-out }
+.group[aria-expanded=false] .count { color:var(--blue); background:var(--picked) }
 .rows { padding:2px 0 4px }
 .windowed .rows { position:relative; padding:0 }
 .windowed .model { position:absolute; left:0; height:2.1em }
@@ -113,18 +130,17 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 @keyframes point-row { from { background-size:3px .55em } to { background-size:3px 1.15em } }
 .model:active { background-color:var(--picked) }
 .model[aria-selected=true] { background-color:var(--picked); color:var(--blue) }
-@media (prefers-reduced-motion:reduce) {
-  #count,.model { transition:none }
-  .model.pointed { animation:none }
-}
 .model[aria-selected=true] .name { font-weight:650 }
 .model .price.missing { opacity:.58; }
 .model[aria-selected=true] .price,.model[aria-selected=true] .badge { color:var(--blue) }
 .name { padding-right:6px; font-size:1em; overflow:hidden; white-space:nowrap }
 .name .text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.short-title .model[aria-selected=true] .name { font-weight:normal }
 .tick,.info,#clear,#close { justify-content:center; flex:none; color:var(--muted) }
 .tick { width:var(--indent); color:var(--blue) }
 .tick svg path { stroke:var(--blue) }
+.model.pointed[aria-selected=true] .tick { animation:locate-check var(--hover-ms) ease-out }
+@keyframes locate-check { from { opacity:.4; transform:scale(.7) } to { opacity:1; transform:none } }
 .price { flex:none; width:var(--cost); text-align:right; font-variant-numeric:tabular-nums;
   color:var(--muted); overflow-wrap:anywhere; font-size:.875em; padding-left:2px }
 .caps { flex:none; width:var(--features); padding:0 6px; color:var(--muted); gap:6px; justify-content:flex-end }
@@ -145,7 +161,6 @@ header > .caps { text-align:right; padding-right:6px }
 .model.pointed .info:empty::before { width:.68em; height:.34em; right:.32em; bottom:.46em }
 .model.pointed .info:empty::after { width:.32em; height:.32em; left:.35em; bottom:.30em; transform:rotate(135deg) }
 @keyframes show-return { from { opacity:.4; transform:translateY(2px) } to { opacity:1; transform:none } }
-@media (prefers-reduced-motion:reduce) { .model.pointed .info:empty { animation:none } }
 .info .help:hover { color:var(--blue) }
 #close,#clear { height:22px }
 #close svg { width:11px; height:11px }
@@ -179,6 +194,12 @@ body:not(.tight) .action span, .setup .action span { display:inline }
 .action:hover { background:var(--picked); color:var(--blue) }
 footer > label { flex:1; min-width:0; padding-right:6px; color:var(--muted) }
 footer > label { transition:border-color var(--hover-ms) ease-out,box-shadow var(--hover-ms) ease-out }
+/* 组合输入沿用焦点色，仅在输入框下缘提示仍在组词，不移动列表和按钮。 */
+footer > label { position:relative }
+footer > label::after { content:""; position:absolute; pointer-events:none; bottom:0; left:8px;
+  right:8px; height:2px; border-radius:1px; background:var(--blue);
+  transform:scaleX(0); transform-origin:left; transition:transform var(--hover-ms) ease-out }
+footer > label.composing::after { transform:scaleX(1) }
 footer > label:focus-within { border-color:var(--blue); box-shadow:0 0 0 3px var(--picked); color:var(--blue) }
 input { flex:1; outline:none; width:100%; height:100%; color:var(--ink) }
 input::placeholder { color:var(--muted) }
@@ -193,7 +214,7 @@ kbd { font:inherit; background:var(--field); padding:1px 5px; border:1px solid v
 .tight #title { font-size:1em }
 .tight .action { padding:0 6px }
 /* 保留三列价格与能力图标，给型号末尾的版本号留出空间。 */
-.compact { --cost:36px; --features:58px; --pad:6px; --indent:15px; --tail:20px }
+.compact { --cost:clamp(36px,11.2vw,42px); --features:58px; --pad:6px; --indent:15px; --tail:20px }
 .compact .caps { gap:2px; padding:0 2px }
 .compact .badge svg { width:16px; height:16px }
 .compact .price { font-size:11px }
@@ -312,7 +333,8 @@ body.in-params > #list { pointer-events:none }
 
 _BODY = """<body>
 <header>
-  <div id="title">选择模型<span id="count"></span><span id="unit">$/M</span></div>
+  <div id="title">选择模型<span id="count"></span>
+    <button id="locate" hidden><span>当前</span></button><span id="unit">$/M</span></div>
   <button id="pinned" hidden></button>
   <span class="price" title="输入 $/M">输入</span><span class="price" title="输出 $/M">输出</span>
   <span class="price" title="缓存读 $/M">缓存读</span>
@@ -352,6 +374,7 @@ const paths = {
     'M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4',
     'M12 5v13', 'M9.2 9.4c.7.3 1.2.9 1.3 1.7', 'M14.8 9.4c-.7.3-1.2.9-1.3 1.7'],
   level:'M5 19v-5M11 19V9M17 19V4',
+  locate:'M12 2v4m0 12v4M2 12h4m12 0h4M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0M14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0',
   back:'M15 5l-7 7 7 7',
   image:'M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2M3 17l5-5 4 4 4-6 5 6M9 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0'
 };
@@ -379,6 +402,8 @@ function icon(node, key) {
 }
 icon(byId('add'),'plus'); icon(byId('params'),'sliders'); icon(input.parentNode,'search');
 icon(byId('clear'),'close'); icon(byId('close'),'close');
+const locate = byId('locate');
+icon(locate,'locate');
 icon(byId('pback'),'back'); icon(byId('pclose'),'close');
 function add(parent, tag, cls, text) {
   const node = document.createElement(tag);
@@ -419,7 +444,12 @@ function reportHeight() {
   if (api) api.height(showEpoch, h);
 }
 function layout(measure = true) {
+  rowLayout = null;
   const width = document.body.clientWidth;
+  // 宽度不足时先收起文字，再收起按钮，给模型计数和价格单位留足空间。
+  const font = parseFloat(getComputedStyle(document.body).fontSize);
+  document.body.classList.toggle('short-title', width < 318 + 15 * font);
+  locate.classList.toggle('icon-only', width < 318 + 17 * font);
   // 按像素判定：em 会随字号漂移，16px 时曾把 482 宽误判成窄档，价格列被压掉。
   document.body.classList.toggle('tight', width < 478);
   document.body.classList.toggle('compact', width < 406);
@@ -447,38 +477,57 @@ function unmountRow(item) {
   recentRows.set(item, row);
   if (recentRows.size > 96) recentRows.delete(recentRows.keys().next().value);
 }
-function mountRows(fromTop = false) {
-  if (!windowed || window.innerWidth <= 1) return;
-  // 搜索总从顶部开始。按列表最大高度和最小字号预留一屏半，
-  // 忽略分组头只会多挂几行，避免先写占位高度再逐组强制测量。
-  let remaining = Math.ceil(1.5 * 368 / (2.1 * 13));
-  const area = fromTop ? null : list.getBoundingClientRect();
-  const ranges = [];
+// 虚拟行绝对定位，挂载变化不影响占位高度。按列表内容坐标记录各组，
+// 仅在目录/筛选/折叠变化或视口/主题重排后重新测量。
+let rowLayout = null;
+function measureRows(scrollTop) {
+  const area = list.getBoundingClientRect();
+  const sections = [];
   for (const g of groups) {
     if (g.section.hidden || g.body.hidden || !g.matches.length) continue;
-    if (fromTop) {
-      const end = Math.min(remaining, g.matches.length);
-      remaining -= end;
-      if (end || g.mounted.size) ranges.push({g, start:0, end});
-      continue;
-    }
     const box = g.body.getBoundingClientRect();
     const step = box.height / g.matches.length;
     if (!step) continue;
-    // 各多留约半屏。位移不超过两行时保持挂载，连续滚动按步补齐，避免攒成大批。
-    const first = Math.floor((area.top - box.top) / step);
-    const last = Math.ceil((area.bottom - box.top) / step);
-    const count = g.matches.length;
     const pad = Math.max(5, Math.ceil(area.height / (2 * step)));
-    let start = Math.min(count, Math.max(0, first - pad));
-    let end = Math.max(0, Math.min(count, last + pad));
-    if (g.range && g.range.start <= Math.max(0, first - pad + 2) && g.range.end >= Math.min(count, last + pad - 2)
-        && end > start && g.range.end - g.range.start <= last - first + 2 * pad + 1) {
-      ({start, end} = g.range);
-    } else g.range = {start, end};
+    sections.push({g, top:box.top - area.top + scrollTop, step, pad});
+  }
+  return {height:area.height, sections, slack:sections.length ? 3.5 * sections[0].step : 0};
+}
+function rowRanges(fromTop) {
+  const ranges = [];
+  if (fromTop) {
+    if (rowLayout) rowLayout.mountedAt = null;
+    // 搜索总从顶部开始。按列表最大高度和最小字号预留一屏半，
+    // 忽略分组头只会多挂几行，避免先写占位高度再逐组强制测量。
+    let remaining = Math.ceil(1.5 * 368 / (2.1 * 13));
+    for (const g of groups) {
+      if (g.section.hidden || g.body.hidden || !g.matches.length) continue;
+      const end = Math.min(remaining, g.matches.length);
+      remaining -= end;
+      if (end || g.mounted.size) ranges.push({g, start:0, end});
+    }
+    return ranges;
+  }
+  const scrollTop = list.scrollTop;
+  if (!rowLayout) rowLayout = measureRows(scrollTop);
+  // 虚拟行等高，最少缓冲五行。累计移动不到四行就复用，留出至少一行防止露白。
+  // 组边界附近也可整批复用，不逐组拆装刚进出缓冲区的行。
+  if (rowLayout.mountedAt != null && Math.abs(scrollTop - rowLayout.mountedAt) <= rowLayout.slack) return ranges;
+  rowLayout.mountedAt = scrollTop;
+  for (const {g, top, step, pad} of rowLayout.sections) {
+    const first = Math.floor((scrollTop - top) / step);
+    const last = Math.ceil((scrollTop + rowLayout.height - top) / step);
+    const count = g.matches.length;
+    if (!g.mounted.size && (last + pad <= 0 || first - pad >= count)) continue;
+    const start = Math.min(count, Math.max(0, first - pad));
+    const end = Math.max(0, Math.min(count, last + pad));
     ranges.push({g, start, end});
   }
-  for (const {g, start, end} of ranges) {
+  return ranges;
+}
+function mountRows(fromTop = false) {
+  if (!windowed || window.innerWidth <= 1) return;
+  for (const {g, start, end} of rowRanges(fromTop)) {
     for (const item of g.mounted) {
       // 保留键盘焦点行，手动滚动后 aria-activedescendant 仍有目标。
       if (item === active || (item.index >= start && item.index < end)) continue;
@@ -494,9 +543,34 @@ function mountRows(fromTop = false) {
     }
   }
 }
+// 虚拟行的高度和起点已由滚动窗口测过。方向键每帧只读一次滚动位置，
+// 分组切换或字体变化沿用 rowLayout 的失效时机。短列表仍逐行测量实际行高。
+function keySection(group) {
+  if (!windowed) return null;
+  if (!rowLayout) rowLayout = measureRows(list.scrollTop);
+  const section = rowLayout.sections.find(s => s.g === group);
+  if (section) section.inset ??= group.head.offsetHeight;
+  return section;
+}
 function reveal(item, center) {
   const g = item.group;
   if (g.body.hidden || g.section.hidden || item.index < 0) return;
+  const section = !center && keySection(g);
+  if (section) {
+    const top = section.top + item.index * section.step;
+    const layout = rowLayout;
+    // 同帧连键时，读取 scrollTop 也会强制上一行的样式落地。移动滚动条时立即失效。
+    if (layout.keyScroll == null) {
+      layout.keyScroll = list.scrollTop;
+      requestAnimationFrame(() => { layout.keyScroll = null; });
+    }
+    const offset = top - layout.keyScroll;
+    if (offset >= section.inset && offset + section.step <= layout.height) return false;
+    layout.keyScroll = null;
+    list.scrollTop = offset < section.inset ? Math.floor(top - section.inset)
+      : Math.ceil(top + section.step - layout.height);
+    return true;
+  }
   const area = list.getBoundingClientRect(), box = g.body.getBoundingClientRect();
   const row = windowed ? null : item.node.getBoundingClientRect();
   const height = row ? row.height : box.height / g.matches.length;
@@ -525,31 +599,45 @@ function point(item, ensureVisible = true, fromTop = false) {
 function matchGroup(g, query, terms) {
   if (g.query === query) return g.matches;
   const modelTerms = terms.filter(term => !g.name.includes(term));
+  // 在原查询后继续输入只会缩小范围，未命中行的 index 已为 -1。
+  const candidates = g.query && query.startsWith(g.query) ? g.matches : g.rows;
   const matches = [];
-  for (const item of g.rows) {
+  let changed = !g.matches;
+  for (const item of candidates) {
     const show = modelTerms.length === 0 || (modelTerms.length === 1
       ? item.key.includes(modelTerms[0]) : modelTerms.every(term => item.key.includes(term)));
     const index = show ? matches.length : -1;
-    if (windowed && item.node && index >= 0 && item.index !== index) item.node.style.top = (index * 2.1) + 'em';
-    item.index = index;
     if (show) matches.push(item);
+    if (item.index === index) continue;
+    changed = true;
+    item.index = index;
+    if (windowed && item.node && index >= 0) item.node.style.top = (index * 2.1) + 'em';
     if (!windowed && item.node.hidden === show) item.node.hidden = !show;
   }
   g.query = query;
-  return matches;
+  return changed ? matches : g.matches;
 }
+let foldedPosition = null;
+let filteredInput = '';
 function filter(reset, center = false) {
-  const query = input.value.trim().toLowerCase();
+  if (rowLayout) rowLayout.keyScroll = null;
+  if (reset) foldedPosition = null;
+  let changed = !reset || center || !reportedH || !groups.length;
+  // 组词期间目录也可能刷新，只使用已提交的搜索词。
+  if (!composing) filteredInput = input.value;
+  const query = filteredInput.trim().toLowerCase();
   const terms = query.split(/\s+/);
   const clear = byId('clear'), count = byId('count'), empty = byId('empty');
-  if (clear.hidden !== !input.value) clear.hidden = !input.value;
-  visible = [];
+  if (clear.hidden !== !filteredInput) clear.hidden = !filteredInput;
   let total = 0;
   for (const g of groups) {
+    const matches = matchGroup(g, query, terms);
+    total += matches.length;
+    if (reset && matches === g.matches && !g.body.hidden) continue;
+    changed = true;
     if (reset && g.body.hidden) g.body.hidden = false;
     const expanded = String(!g.body.hidden);
     if (g.head.getAttribute('aria-expanded') !== expanded) g.head.setAttribute('aria-expanded', expanded);
-    const matches = matchGroup(g, query, terms);
     if (windowed) {
       for (const item of g.mounted) {
         if (item.index < 0 || g.body.hidden) {
@@ -559,11 +647,15 @@ function filter(reset, center = false) {
       if (!g.matches || g.matches.length !== matches.length) g.body.style.height = (matches.length * 2.1) + 'em';
     }
     g.matches = matches;
-    g.range = null;
-    if (!g.body.hidden) for (const item of matches) visible.push(item);
     if (g.section.hidden !== !matches.length) g.section.hidden = !matches.length;
     if (g.count.textContent !== String(matches.length)) g.count.textContent = matches.length;
-    total += matches.length;
+  }
+  if (changed) {
+    rowLayout = null;
+    visible = [];
+    for (const g of groups) {
+      if (!g.body.hidden) for (const item of g.matches) visible.push(item);
+    }
   }
   // 相同结果不重建计数节点。输入框保留焦点，只有筛选状态切换才改变底色。
   if (count.textContent !== String(total)) count.textContent = total;
@@ -574,14 +666,32 @@ function filter(reset, center = false) {
     if (reset) list.scrollTop = 0;
     reveal(selected, true);
   }
-  point(query && reset ? visible[0] : null, false, fromTop);
-  if (fromTop) list.scrollTop = 0;
+  // 连续输入同一批模型的公共前缀时复用当前视口；滚离首屏后继续输入仍回到首个结果。
+  const target = query && reset ? visible[0] || null : null;
+  if (changed || active !== target || (visible.length && list.scrollTop !== 0)) {
+    point(target, false, fromTop);
+    if (fromTop) list.scrollTop = 0;
+  }
   syncHeader();
-  reportHeight();
+  if (changed) reportHeight();
 }
 function fold(group) {
   if (!group) return;
-  group.body.hidden = !group.body.hidden;
+  const previous = foldedPosition;
+  foldedPosition = null;
+  if (group.body.hidden) {
+    const resume = previous?.group === group && list.scrollTop === previous.at;
+    group.body.hidden = false;
+    if (resume) list.scrollTop = previous.scrollTop;
+  } else {
+    // 收起吸顶分组时先把滚动位置退到其自然起点，避免原偏移直接落在下一组中段。
+    const box = group.section.getBoundingClientRect(), top = list.getBoundingClientRect().top;
+    const pinned = box.top < top && box.bottom > top;
+    const scrollTop = list.scrollTop;
+    if (pinned) list.scrollTop = Math.round(scrollTop + box.top - top);
+    group.body.hidden = true;
+    if (pinned) foldedPosition = {group, scrollTop, at:list.scrollTop};
+  }
   filter(false);
 }
 function providerInitial(name) {
@@ -684,13 +794,34 @@ function updateSelection(revision, ids) {
     }
   }
 }
+function syncLocate() {
+  locate.hidden = !selected || (groups.length === 1 && groups[0].rows.length <= 12);
+  const target = selected ? '定位当前模型 · ' + selected.group.head.querySelector('b').textContent
+    + ' / ' + selected.model.name : '';
+  locate.title = target;
+  locate.setAttribute('aria-label', target);
+}
+locate.onclick = () => {
+  if (!selected) return;
+  setComposing(false);
+  if (input.value || filteredInput) {
+    input.value = '';
+    filter(true, true);
+  } else {
+    if (selected.group.body.hidden) fold(selected.group);
+    reveal(selected, true);
+  }
+  point(selected, false);
+  input.focus();
+};
 window.renderPicker = function(revision, providers, reset, emptyProvider, epoch, selection, loading) {
   showEpoch = epoch;
   if (selection) {
     updateSelection(revision, selection);
+    syncLocate();
     if (!reset) return;
   }
-  if (reset) input.value = '';
+  if (reset) { setComposing(false); input.value = ''; }
   const wasEmpty = !groups.length;
   if (providers) {
     selected = null;
@@ -702,9 +833,10 @@ window.renderPicker = function(revision, providers, reset, emptyProvider, epoch,
     input.removeAttribute('aria-activedescendant');
     list.replaceChildren();
     groups = providers.map(build);
+    syncLocate();
     document.body.classList.toggle('setup', !groups.length);
     document.body.classList.toggle('create-provider', !groups.length && !emptyProvider && !loading);
-    if (!groups.length) input.value = '';
+    if (!groups.length) { setComposing(false); input.value = ''; }
     const empty = add(list, 'div', '');
     empty.id = 'empty';
     if (groups.length) {
@@ -730,13 +862,35 @@ function focusPicker() {
   const target = groups.length ? input : list.querySelector('#empty button');
   if (target) target.focus();
 }
-input.oninput = () => filter(true);
-byId('clear').onclick = () => {input.value = ''; filter(true); input.focus()};
+// 拼音中间态可能没有匹配项。保持当前列表、键盘目标和滚动位置，提交时一次筛选。
+let composing = false;
+function setComposing(value) {
+  if (composing === value) return;
+  composing = value;
+  input.parentNode.classList.toggle('composing', value);
+}
+input.addEventListener('compositionstart', () => setComposing(true));
+input.addEventListener('compositionend', () => {
+  if (!composing) return;
+  setComposing(false);
+  if (input.value !== filteredInput) filter(true);
+});
+// 部分输入法在 compositionend 后再派发同值 input，取消组词时也不能重置高亮。
+input.oninput = e => {
+  if (composing || e?.isComposing) return;
+  // 显式重筛（例如折叠后重新查找）仍恢复全部分组。
+  if (!e || input.value !== filteredInput) filter(true);
+};
+byId('clear').onclick = () => {setComposing(false); input.value = ''; filter(true); input.focus()};
 byId('close').onclick = () => api.dismiss();
 byId('add').onclick = () => api.create();
 byId('params').onclick = () => api.params();
 pinned.onclick = () => fold(stuck);
-list.onscroll = () => {syncHeader(); mountRows()};
+list.onscroll = () => {
+  if (rowLayout) rowLayout.keyScroll = null;
+  syncHeader();
+  mountRows();
+};
 window.onresize = layout;
 list.onmouseover = e => {
   const help = e.target.closest('.help, .name .text');
@@ -752,7 +906,7 @@ list.onmouseover = e => {
 };
 list.onmouseout = () => { tip.hidden = true };
 document.onkeydown = e => {
-  if (e.isComposing || !api) return;
+  if (e.isComposing || (composing && e.target === input) || !api) return;
   // 参数页的方向键、回车和斜杠归当前控件。Esc 先收起菜单，再返回原搜索。
   if (document.body.classList.contains('in-params')) {
     if (e.key === 'Escape') {
@@ -778,8 +932,10 @@ document.onkeydown = e => {
     else if (e.key.startsWith('Page')) {
       // 翻页留出吸顶标题和一行上下文，首尾停止。方向键仍可循环，Home/End 留给输入框。
       const group = current.group;
-      const height = group.body.getBoundingClientRect().height / group.matches.length;
-      const size = Math.max(1, Math.floor((list.clientHeight - group.head.offsetHeight) / (height || 1)) - 1);
+      const section = keySection(group);
+      const height = section ? section.step : group.body.getBoundingClientRect().height / group.matches.length;
+      const room = section ? rowLayout.height - section.inset : list.clientHeight - group.head.offsetHeight;
+      const size = Math.max(1, Math.floor(room / (height || 1)) - 1);
       point(visible[Math.max(0, Math.min(visible.length - 1, i + step * size))]);
     } else point(visible[(i + step + visible.length) % visible.length]);
   } else if (e.key === 'Enter' && e.target === input && active) {

@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import pytest
 from PyQt5.QtCore import QMimeData, QPointF, Qt, QTimer
 from PyQt5.QtGui import QImage
@@ -47,8 +45,8 @@ def test_pasted_screenshot_chip_to_annotated_attachment(ui_app, qtbot, monkeypat
     qtbot.waitUntil(lambda: window._attachments != [source], timeout=5000)
     (edited,) = window._attachments
     assert window._attach_container.findChild(AttachmentChip).filepath == edited
-    assert edit.toPlainText() == f"请看这里 [[{Path(edited).name}]] "
-    assert window._build_user_text_with_attachments(edit.toPlainText()) == f"请看这里 {edited}"
+    assert edit.toPlainText() == "请看这里 "
+    assert window._build_user_text_with_attachments(edit.toPlainText()) == f"请看这里\n{edited}"
     assert QImage(edited).pixelColor(100, 60).name() == "#ff453a"
     assert QImage(source).pixelColor(100, 60).name() == "#ffffff"
     window._clear_input_area()

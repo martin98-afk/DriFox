@@ -8,9 +8,9 @@ from time import perf_counter
 import pytest
 from PyQt5.QtCore import QEventLoop, Qt, QTimer
 
-from plugins.conversation_engine.loaders import provider_loader
-from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
-from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+from plugins.model_backend.loaders import provider_loader
+from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
+from plugins.model_backend.registries.provider_registry import ProviderRegistry
 from plugins.extension_host.loaders import runtime_component_loader as runtime
 from plugins.extension_host.loaders import tool_preflight
 from tools.eol_guard import write_text_keep_eol as write
@@ -45,7 +45,7 @@ def test_runtime_save_latency(plugin_reload_host, monkeypatch, qtbot, component,
         )
         if component == "providers":
             source = (
-                "from plugins.conversation_engine.registries.provider_registry import ProviderDef\n"
+                "from plugins.model_backend.registries.provider_registry import ProviderDef\n"
                 f"def register(registry): registry.register(ProviderDef(name='item{index}', default_model=str(VERSION)))\n"
                 + body
             )
@@ -59,7 +59,7 @@ def test_runtime_save_latency(plugin_reload_host, monkeypatch, qtbot, component,
         loader = runtime.RuntimeComponentLoader("loop_policies", registry)
         watcher = runtime._RuntimeWatcher(loader, "loop_policies")
         monkeypatch.setattr(runtime, "_plugin_roots", lambda: [pm._SYSTEM_PLUGIN_DIR])
-        monkeypatch.setattr(runtime, "ensure_loop_policy_watcher", lambda: watcher)
+        monkeypatch.setattr(runtime, "ensure_runtime_watcher", lambda component: watcher)
 
         def policy_versions():
             policies = registry.policies()

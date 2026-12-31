@@ -59,8 +59,8 @@ def test_estimator_after_session_cleanup(qapp):
 
 
 def test_saved_extras_cache_retained_heap(tmp_path, monkeypatch):
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     monkeypatch.setattr(DatabaseManager, "_instance", None)
@@ -90,15 +90,15 @@ def test_saved_extras_cache_retained_heap(tmp_path, monkeypatch):
 
 
 def test_tool_history_process_rss(tmp_path, monkeypatch):
-    from plugins.conversation_engine.core.context.pipeline import ContextPipeline
+    from plugins.context_pipeline.core.context.pipeline import ContextPipeline
     from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
-    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
 
     monkeypatch.setattr(PluginConfigStore, "_path", lambda self, name: tmp_path / name / "config.json")
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     registry = ContextPolicyRegistry()
     for name in ("tool_normalize", "tool_offload", "tool_shape"):
-        import_module(f"plugins.system-context.context_tiers.{name}").register(registry)
+        import_module(f"plugins.system-context.context_tiers.{name}").register({"context.tier.register": registry.register})
     pipeline = ContextPipeline(registry)
 
     def ingest(i):

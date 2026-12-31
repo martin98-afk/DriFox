@@ -1,18 +1,6 @@
 """持久化历史、项目和插件数据库。"""
 
 
-def _store():
-    from ..store.session_store import SessionStore
-
-    return SessionStore.get_instance()
-
-
-def _history():
-    from ..utils.history_manager import shared_history
-
-    return shared_history()
-
-
 def get_session_storage():
     """全局存储门面：返回 StorageRegistry 活跃引擎（非 UI 消费方统一入口）。
 
@@ -21,6 +9,10 @@ def get_session_storage():
     探测：registry 空则幂等触发系统插件扫描再取，确保真实环境拿到 sqlite
     引擎而非 noop（noop 不持久化，会伤用户数据）。
     """
+    from ..connection import uses_gateway, engine
+
+    if uses_gateway():
+        return engine
     from ..registries.storage_registry import StorageRegistry
 
     registry = StorageRegistry.get_instance()
@@ -41,13 +33,39 @@ def get_session_storage():
 
 
 def register_system(services):
+    from drifox_zero.loaders.registration import publish
+
+    from drifox_zero.capabilities.contributions import publish_contracts
+
+    publish_contracts(services, "storage.implementation.register")
+    publish(services)
     if services.surface == "runtime":
         from .api import register as register_api
 
         register_api(services)
-        services.provide("store", _store)
+        from ..bindings import operation
+
+        from .. import connection
+
+        services.provide("bind_desktop", connection.bind_desktop)
+        services.provide("gateway", connection.serve)
+        services.provide("prepare", connection.prepare)
+        services.provide("finish", connection.finish)
+        services.provide("require_local", connection.require_local)
+        services.provide("image_utils", operation("storage.image_utils"))
+        services.provide("legacy_tasks", connection.legacy_tasks)
+        services.provide("queries", lambda: connection.engine)
+        services.provide("history_manager", operation("storage.history_manager"))
+        services.provide("session_auto_archive", operation("storage.session_auto_archive"))
+        services.provide("session_files", operation("storage.session_files"))
+        services.provide("project_transfer", operation("storage.project_transfer"))
+        services.provide("session_preview", operation("storage.session_preview"))
+        services.provide("session_records", connection.session_records)
+        services.provide("token_usage_stats", connection.token_usage_stats)
+        services.provide("store", connection.store)
+        services.provide("history", connection.history)
+
         services.provide("active", get_session_storage)
-        services.provide("history", _history)
         return
 
     if services.surface == "ui":

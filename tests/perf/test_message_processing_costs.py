@@ -55,9 +55,9 @@ def test_runtime_entry_scan(tmp_path, monkeypatch):
 
 
 def test_select_history_extras(tmp_path, monkeypatch):
-    from plugins.session_storage.store import message_log
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store import message_log
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     monkeypatch.setattr(DatabaseManager, "_instance", None)

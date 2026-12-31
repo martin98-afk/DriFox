@@ -9,10 +9,12 @@
   插件无需在 unload_ui 里手动退订（防止悬挂回调引用旧模块）
 """
 
-import inspect
+import threading
 import weakref
+from itertools import count
 from time import perf_counter
-from typing import Any, Callable, Dict, List, Optional
+from types import BuiltinFunctionType, MethodType
+from typing import Any, Callable, Dict, Optional
 
 from loguru import logger
 
@@ -59,42 +61,78 @@ EV_TITLE_REQUEST = "title.request"
 _Callback = Callable[[Dict[str, Any]], None]
 
 
-class _BoundListener(weakref.WeakMethod):
-    """退订时先按宿主筛选，避免给无关监听者逐个重建绑定方法。"""
+class _BoundListener:
+    """分别弱引用宿主和函数，任一释放都立即退订，不需等到下次发布。"""
 
-    __slots__ = ("owner_id",)
+    __slots__ = ("owner_id", "owner", "function")
+
+    def __init__(self, callback, cleanup):
+        self.owner_id = id(callback.__self__)
+        owner = callback.__self__
+        try:
+            self.owner = weakref.ref(owner, cleanup)
+        except TypeError:
+            # 未声明 __weakref__ 的槽对象只能随显式退订或插件卸载释放。
+            self.owner = lambda: owner
+        self.function = weakref.ref(callback.__func__, cleanup)
+
+    def __call__(self):
+        owner, fn = self.owner(), self.function()
+        return MethodType(fn, owner) if owner is not None and fn is not None else None
 
 
-def _resolve_callable(cb_ref):
-    """只解引用 WeakMethod。探测普通回调会误执行无参函数或已撤销的订阅。"""
-    return cb_ref() if isinstance(cb_ref, weakref.WeakMethod) else cb_ref
+class _Listeners:
+    """按登记顺序投递。退订先按宿主查找，只核对同一宿主的回调。"""
+
+    __slots__ = ("pairs", "by_owner")
+
+    def __init__(self):
+        self.pairs: dict[int, tuple] = {}
+        # 多数窗口在同一事件只登记一次，第二次登记才建集合。
+        self.by_owner: dict[int, int | set[int]] = {}
+
+    def __iter__(self):
+        return iter(self.pairs.values())
+
+    def __len__(self):
+        return len(self.pairs)
 
 
-def _is_dead(cb_ref) -> bool:
-    return _resolve_callable(cb_ref) is None
+class _Retire:
+    """宿主和函数共用一个轻量清理回调，不反向持有发布者。"""
+
+    __slots__ = ("bus", "event", "token")
+
+    def __init__(self, bus, event, token):
+        self.bus = weakref.ref(bus)
+        self.event = event
+        self.token = token
+
+    def __call__(self, _):
+        if (bus := self.bus()) is not None:
+            with bus._lock:
+                bus._discard(self.event, self.token)
 
 
-def _same_callable(pair_cb, callback) -> bool:
-    """订阅表里的当前可调用与待退订 callback 是否同一目标。
+def _resolve_callable(target):
+    return target() if isinstance(target, _BoundListener) else target
 
-    绑定方法每次属性访问产生新对象（h.on_theme != h.on_theme），身份比较
-    须按 (__self__, __func__) 对齐；普通函数/lambda 的 __self__ 为 None，
-    仍走 `is` 短路，语义不变。
-    """
-    cur = _resolve_callable(pair_cb)
-    if cur is callback:
-        return True
-    cb_self = getattr(callback, "__self__", None)
-    if cb_self is None:
-        return False
-    # 内建方法没有 __func__。同一对象上的 append 和 extend 必须分别退订。
-    if inspect.isbuiltin(callback):
-        return inspect.isbuiltin(cur) and cur == callback
-    if not inspect.ismethod(callback):
-        return False
-    return (
-        getattr(cur, "__self__", None) is cb_self
-        and getattr(cur, "__func__", None) is getattr(callback, "__func__", None)
+
+def _owner_id(callback):
+    if isinstance(callback, _BoundListener):
+        return callback.owner_id
+    return id(callback.__self__) if isinstance(callback, (MethodType, BuiltinFunctionType)) else id(callback)
+
+
+def _same_callable(target, callback):
+    if isinstance(target, _BoundListener):
+        return (
+            isinstance(callback, MethodType)
+            and target.owner() is callback.__self__
+            and target.function() is callback.__func__
+        )
+    return target is callback or (
+        isinstance(callback, BuiltinFunctionType) and isinstance(target, BuiltinFunctionType) and target == callback
     )
 
 
@@ -104,8 +142,10 @@ class UIEventBus:
     _instance: Optional["UIEventBus"] = None
 
     def __init__(self):
-        # {event: [(plugin_name or None, callback), ...]}
-        self._subs: Dict[str, List[tuple]] = {}
+        self._subs: dict[str, _Listeners] = {}
+        self._plugins: dict[str, dict[int, str]] = {}
+        self._tokens = count()
+        self._lock = threading.RLock()
 
     @classmethod
     def get_instance(cls) -> "UIEventBus":
@@ -118,62 +158,68 @@ class UIEventBus:
         cls._instance = None
 
     def subscribe(self, event: str, callback: _Callback, plugin_name: Optional[str] = None) -> None:
-        """订阅事件；plugin_name 非空时随插件 unload 自动退订
+        """弱持有绑定方法。函数和闭包强持有至手动退订或卸载插件。"""
+        token = next(self._tokens)
+        target = callback
+        if isinstance(callback, MethodType):
+            target = _BoundListener(callback, _Retire(self, event, token))
+        with self._lock:
+            listeners = self._subs.get(event)
+            if listeners is None:
+                listeners = self._subs[event] = _Listeners()
+            listeners.pairs[token] = (plugin_name, target)
+            owner = _owner_id(target)
+            previous = listeners.by_owner.get(owner)
+            if previous is None:
+                listeners.by_owner[owner] = token
+            elif isinstance(previous, int):
+                listeners.by_owner[owner] = {previous, token}
+            else:
+                previous.add(token)
+            if plugin_name is not None:
+                self._plugins.setdefault(plugin_name, {})[token] = event
 
-        [LEAK-FIX P1-6] 绑定方法改 weakref.WeakMethod 弱持有：单例窗口等宿主
-        以绑定方法订阅且无插件名，旧实现 _subs 强引用 callback，宿主销毁后
-        旧窗口整树仍被总线常驻（真实泄漏，详见 ISSUE_LIST P1-6）。弱引用使
-        回调随宿主对象销毁自然失效，publish 沿途惰性清理死引用；普通函数 /
-        lambda / 闭包不可安全弱引用（会提前失效），维持强持有，生命周期仍由
-        unsubscribe_plugin / unsubscribe 手动通道管理。
-        """
-        if inspect.ismethod(callback):
-            target = _BoundListener(callback)
-            target.owner_id = id(callback.__self__)
+    def _discard(self, event, token):
+        """持锁移除单次登记及对应索引。"""
+        listeners = self._subs.get(event)
+        if listeners is None or (pair := listeners.pairs.pop(token, None)) is None:
+            return
+        plugin_name, target = pair
+        owner = _owner_id(target)
+        tokens = listeners.by_owner[owner]
+        if isinstance(tokens, int):
+            del listeners.by_owner[owner]
         else:
-            target = callback
-        self._subs.setdefault(event, []).append((plugin_name, target))
+            tokens.remove(token)
+            if not tokens:
+                del listeners.by_owner[owner]
+        if not listeners.pairs:
+            del self._subs[event]
+        if plugin_name in self._plugins:
+            registrations = self._plugins[plugin_name]
+            registrations.pop(token, None)
+            if not registrations:
+                del self._plugins[plugin_name]
 
     def unsubscribe(self, event: str, callback: _Callback) -> None:
-        """按 callback 退订（主程序对象生命周期管理：widget 销毁时释放悬挂回调）
-
-        ``plugin_name=None`` 的订阅者不走 ``unsubscribe_plugin``，需调用方手动退订
-        防止 callback 引用已销毁对象。
-        """
-        pairs = self._subs.get(event)
-        if not pairs:
-            return
-        if inspect.ismethod(callback):
-            owner_id = id(callback.__self__)
-            # id 仅作预筛。宿主回收后 id 可复用，命中仍核对实际对象及函数。
-            kept = [
-                pair
-                for pair in pairs
-                if not isinstance(pair[1], _BoundListener)
-                or pair[1].owner_id != owner_id
-                or not _same_callable(pair[1], callback)
-            ]
-        elif inspect.isbuiltin(callback):
-            kept = [pair for pair in pairs if not _same_callable(pair[1], callback)]
-        else:
-            kept = [pair for pair in pairs if pair[1] is not callback]
-        if len(kept) == len(pairs):
-            return
-        if kept:
-            self._subs[event] = kept
-        else:
-            del self._subs[event]
+        """同一回调的重复订阅一并撤销。"""
+        with self._lock:
+            listeners = self._subs.get(event)
+            if listeners is None:
+                return
+            tokens = listeners.by_owner.get(_owner_id(callback))
+            if tokens is None:
+                return
+            for token in (tokens,) if isinstance(tokens, int) else tuple(tokens):
+                pair = listeners.pairs.get(token)
+                if pair and _same_callable(pair[1], callback):
+                    self._discard(event, token)
 
     def unsubscribe_plugin(self, plugin_name: str) -> None:
         """退订某插件的全部事件（unload_plugin 调用）"""
-        for event, pairs in list(self._subs.items()):
-            kept = [pair for pair in pairs if pair[0] != plugin_name]
-            if len(kept) == len(pairs):
-                continue
-            if kept:
-                self._subs[event] = kept
-            else:
-                del self._subs[event]
+        with self._lock:
+            for token, event in self._plugins.pop(plugin_name, {}).items():
+                self._discard(event, token)
 
     def publish(self, event: str, **payload: Any) -> None:
         """发布事件；订阅回调异常隔离（吞掉记 warning）
@@ -183,34 +229,20 @@ class UIEventBus:
         秒级）。日志给出事件名 + plugin_name + 回调限定名 + 耗时，可直接
         定位是哪个订阅者吃掉了时间，不用逐个插件猜。
         """
-        pairs = self._subs.get(event)
-        if not pairs:
+        listeners = self._subs.get(event)
+        if not listeners:
             return
-        deliverable: List[tuple] = []
-        for pair in pairs:
-            cb = _resolve_callable(pair[1])
-            if cb is None:
-                continue  # 弱引用宿主已销毁：不投递，顺带惰性清理
-            deliverable.append((pair, cb))
-        if len(deliverable) != len(pairs):
-            # 仅在确实有死引用时重建订阅表。
-            if deliverable:
-                self._subs[event] = [pair for pair, _ in deliverable]
-            else:
-                del self._subs[event]
-
-        # 回调内部可能卸载并立即重装另一个插件。退订会替换列表，只有这时才
-        # 核对原登记的身份。相同回调的新登记留到下一次发布，避免旧实例继续收消息。
-        active = self._subs.get(event)
-        retained = None
-        for pair, callback in deliverable:
-            current = self._subs.get(event)
-            if current is not active:
-                active = current
-                retained = {id(item) for item in current or ()}
-            if retained is not None and id(pair) not in retained:
+        # 只快照登记号。前一个回调可以释放下一个窗口、卸载或重装插件；
+        # 轮到它时才解引用，已撤销的跳过，新登记留到下一轮。
+        pairs = listeners.pairs
+        for token in tuple(pairs):
+            pair = pairs.get(token)
+            if pair is None:
                 continue
-            plugin_name = pair[0]
+            plugin_name, target = pair
+            callback = _resolve_callable(target)
+            if callback is None:
+                continue
             _t0 = perf_counter()
             try:
                 callback(payload)
@@ -221,10 +253,9 @@ class UIEventBus:
                 if _ms >= 50:
                     owner = getattr(callback, "__qualname__", None) or getattr(callback, "__name__", "?")
                     logger.warning(f"[UIEventBus] 慢订阅者 {event}: {plugin_name or 'main'} {owner} = {_ms:.0f}ms")
+                del callback
 
     def subscriptions(self) -> Dict[str, int]:
-        """当前各事件订阅数（调试/测试；已死弱引用不计入）"""
-        return {
-            event: sum(1 for pair in pairs if not _is_dead(pair[1]))
-            for event, pairs in self._subs.items()
-        }
+        """当前各事件订阅数（调试/测试）。"""
+        with self._lock:
+            return {event: len(listeners) for event, listeners in self._subs.items()}

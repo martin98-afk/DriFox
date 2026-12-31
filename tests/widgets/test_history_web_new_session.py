@@ -4,6 +4,8 @@
 from importlib import import_module
 from types import SimpleNamespace
 
+import pytest
+
 
 def _page(web):
     return SimpleNamespace(_result=web.HistoryPage._result)
@@ -52,6 +54,40 @@ def test_new_session_without_project_uses_session_new(monkeypatch):
 
     assert res == {"ok": True}
     assert calls == [("new",)]
+
+
+@pytest.mark.parametrize("value", [None, "", "   ", "__all__", " __all__ ", object()])
+def test_new_session_without_single_project_filter_only_uses_session_manage(monkeypatch, value):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    page = _page(web)
+    page._filter = value
+    calls, capabilities = [], []
+    mapping = _mapping(calls)
+    monkeypatch.setattr(web, "_api", lambda cap: capabilities.append(cap) or mapping.get(cap))
+
+    assert web.HistoryPage.rpc_new_session(page) == {"ok": True}
+    assert capabilities == ["session.manage"]
+    assert calls == [("new",)]
+
+
+@pytest.mark.parametrize(
+    ("filtered", "project", "expected"),
+    [
+        ("DriFox", "", ("new",)),
+        ("DriFox-Servo", "", ("switch", "DriFox-Servo")),
+        ("DriFox-Servo", "DriFox", ("new",)),
+        ("DriFox", "DriFox-Servo", ("switch", "DriFox-Servo")),
+    ],
+)
+def test_new_session_explicit_row_takes_priority_over_filter(monkeypatch, filtered, project, expected):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    page = _page(web)
+    page._filter = filtered
+    calls = []
+    _patch_api(monkeypatch, web, _mapping(calls))
+
+    assert web.HistoryPage.rpc_new_session(page, project=project) == {"ok": True}
+    assert calls == [expected]
 
 
 def test_new_temp_session_uses_capability(monkeypatch):

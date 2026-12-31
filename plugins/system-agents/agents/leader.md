@@ -1,4 +1,5 @@
 ---
+display_name: 协调团队
 description: 智能体团队统筹管理 Leader，负责组队、任务拆解、分发、监控进度和汇总结果。优化方向：最大化并行，最小化总完成时间。
 mode: subagent
 hidden: false

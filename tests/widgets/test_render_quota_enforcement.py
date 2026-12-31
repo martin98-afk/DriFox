@@ -29,12 +29,7 @@ from PyQt5.QtCore import QRect
 from plugins.qt_frontend.widgets.servo_view import ServoView
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
 
-_SRC_PATH = "plugins/qt_frontend/main_widget.py"
-
-
-def _src() -> str:
-    with open(_SRC_PATH, encoding="utf-8") as f:
-        return f.read()
+from tests.main_window_source import method_module, method_source
 
 
 def _make_window(**overrides):
@@ -112,7 +107,7 @@ def test_recycle_path_render_is_counted_toward_quota(monkeypatch):
     （替代旧版源码字符串断言；isinstance 门控经 monkeypatch 模块内
     MessageCard 指向轻量桩类通过，生产代码零改动。）
     """
-    import plugins.qt_frontend.main_widget as mw
+    mw = method_module("_recycle_out_of_view_batches")
 
     class _FakeMessageCard:
         def __init__(self, idx):
@@ -178,9 +173,9 @@ def test_idle_sweep_reclaims_offscreen_cards_after_height_settles():
 
 def test_recount_helper_uses_batch_cards_and_lazy_flag():
     """`_recount_rendered_cards` 是漂移兜底：按实况重算并同步全局计数。"""
-    text = _src()
-    start = text.index("def _recount_rendered_cards(")
-    body = text[start : text.index("def _recycle_lru_batches(", start)]
+    from plugins.qt_frontend.utils import memory_governor
+
+    body = method_source("_recount_rendered_cards")
     assert "_rendered_web_pages(card)" in body
     assert "self._sync_global_rendered_pages(actual)" in body
 
@@ -189,6 +184,9 @@ def test_recount_helper_uses_batch_cards_and_lazy_flag():
     win._rendered_card_count = 0
     win._recount_rendered_cards()
     assert win._rendered_card_count == 2, "只计已渲染卡片，未渲染卡不计"
+    assert memory_governor._global_rendered_pages == 2
+    win._recount_rendered_cards()
+    assert memory_governor._global_rendered_pages == 2, "重复校准不能累加全局配额"
 
 
 # ─── 缺陷 2：保留范围必须基于真实视口 ─────────────────────────
@@ -505,7 +503,7 @@ def test_unload_batch_counts_before_detach_pooled_success(monkeypatch):
     防止后人把统计点挪回 detach 之后——挪回后本用例立即红（递减变 2）。
     pre/post 自检：卸载后强制 recount，pre == post 才算记账与实况一致。
     """
-    import plugins.qt_frontend.main_widget as mw
+    mw = method_module("_unload_batch")
 
     class _PoolableCard:
         def __init__(self, idx):
@@ -575,7 +573,7 @@ def test_above_batches_decrement_on_recycle(monkeypatch):
     pre/post 自检：recount 后计数与实况一致（上方 3 批置 None 后实况只剩
     下方 2 批，初始计数按实况 5 构造）。
     """
-    import plugins.qt_frontend.main_widget as mw
+    mw = method_module("_recycle_out_of_view_batches")
 
     class _FakeMessageCard:
         def __init__(self, idx):
@@ -646,7 +644,7 @@ def test_restore_step_counts_new_cards(monkeypatch):
     计数流验证：初始 3（上方 3 批）→ 重建 +1 = 4 → 上方批次卸载 -3 = 1。
     pre/post 自检：卸载后 recount，计数与实况一致。
     """
-    import plugins.qt_frontend.main_widget as mw
+    mw = method_module("_recycle_out_of_view_batches")
 
     class _FakeLazyCard:
         def __init__(self, idx):
@@ -837,7 +835,7 @@ def test_hard_quota_switch_off_falls_back_to_legacy(monkeypatch):
 
 
 def test_quota_slice_rechecks_current_viewport(monkeypatch):
-    import plugins.qt_frontend.main_widget as main_widget
+    main_widget = method_module("_enforce_render_quota")
 
     win = _make_window()
     win._batch_cards = [[_card()] for _ in range(10)]

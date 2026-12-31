@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from threading import Event
 from typing import Any, Dict, List, Optional
 
 from drifox_zero.sdk import use
@@ -15,6 +16,7 @@ ui_window_services = use("service.qt_frontend:window_services")
 
 SERVICE_KEY = "subagent"
 _PLUGIN_NAME = "system-subagent"
+_RUNTIME = "service.system-subagent:runtime"
 _HEARTBEAT_MS = 1000
 
 
@@ -22,25 +24,55 @@ def _alive(widget: Any) -> bool:
     if widget is None:
         return False
     try:
-        import sip
+        from PyQt5 import sip
 
         return not sip.isdeleted(widget)
     except Exception:
         return True
 
 
+def sync_window_bindings(registry, bindings, refresh, drop) -> None:
+    """只按完整快照解绑已关闭的窗口。单个服务短暂断开时继续同步其他窗口。"""
+    try:
+        windows = {key: mw for key, mw in registry.chat_window_snapshot().items() if _alive(mw)}
+    except Exception as exc:
+        logger.warning(f"[system-subagent] 读取窗口列表失败: {exc}")
+        return
+    for key, widget in windows.items():
+        try:
+            refresh(key, widget)
+        except Exception as exc:
+            logger.warning(f"[system-subagent] 同步窗口 {key} 失败: {exc}")
+    for key in bindings.keys() - windows.keys():
+        try:
+            drop(bindings.pop(key))
+        except Exception as exc:
+            logger.warning(f"[system-subagent] 解绑窗口 {key} 失败: {exc}")
+
+
 class _WindowBinding:
     """单窗口绑定：管理器 + 能力池 + 信号连接表"""
 
-    __slots__ = ("window_id", "main_widget", "manager", "pool", "connections", "facade")
+    __slots__ = ("window_id", "main_widget", "manager", "pool", "connections", "facade", "lookup", "retired")
 
-    def __init__(self, window_id: str, main_widget: Any, manager: Any, pool: Any):
+    def __init__(self, window_id: str, main_widget: Any, manager: Any, pool: Any, lookup: Any):
         self.window_id = window_id
         self.main_widget = main_widget
         self.manager = manager
         self.pool = pool
         self.connections: List[tuple] = []
         self.facade = None
+        self.lookup = lookup
+        self.retired: Event | None = None
+
+    def current(self) -> bool:
+        # 从能力池读取入口不发 IPC。入口更换或撤销时旧订阅立即失效。
+        if _RUNTIME not in self.pool or self.pool[_RUNTIME] is not self.lookup:
+            return False
+        if self.retired is not None:
+            return not self.retired.is_set()
+        # 热更期间旧服务可能尚未升级，沿用逐次查询。
+        return self.lookup(self.window_id) is self.manager
 
 
 class _WindowFacade:
@@ -69,6 +101,9 @@ class _WindowFacade:
 
     def stop_task(self, task_id: str) -> None:
         self._host.stop_task(self._window_id, task_id)
+
+    def current_session_id(self):
+        return self._host.current_session_id(self._window_id)
 
     def show_session(self, task_id: str, agent_name: str) -> None:
         self._host.show_session(self._window_id, task_id, agent_name)
@@ -104,48 +139,51 @@ class SubAgentHost(QObject):
 
     # ── 窗口发现 ──
 
-    def _iter_windows(self):
-        windows = getattr(self._registry, "_window_main_widgets", None) or {}
-        for window_id, mw in list(windows.items()):
-            if _alive(mw):
-                yield window_id, mw
-
     def _sync_windows(self) -> None:
-        seen = set()
-        try:
-            for window_id, mw in self._iter_windows():
-                seen.add(window_id)
-                binding = self._bindings.get(window_id)
-                if binding is not None and binding.main_widget is mw:
-                    if binding.manager is self._manager(binding.pool, window_id):
-                        continue
-                if binding is not None:
-                    self._teardown(binding)
-                    self._bindings.pop(window_id, None)
-                self._attach(window_id, mw)
-        except Exception as e:  # noqa: BLE001 - 心跳异常不能打断 UI
-            logger.warning(f"[system-subagent] 窗口同步失败: {e}")
+        sync_window_bindings(self._registry, self._bindings, self._sync_window, self._teardown)
 
-        for window_id in [wid for wid in self._bindings if wid not in seen]:
-            self._teardown(self._bindings.pop(window_id, None))
+    def _sync_window(self, window_id: str, mw: Any) -> None:
+        binding = self._bindings.get(window_id)
+        if binding is not None:
+            if binding.main_widget is mw and binding.current():
+                return
+            self._teardown(self._bindings.pop(window_id))
+        self._attach(window_id, mw)
 
     def _build_pool(self, mw: Any) -> Any:
         from drifox_zero.sdk import pool_for
 
         return pool_for(surface="ui", host=mw, plugin=_PLUGIN_NAME)
 
-    @staticmethod
-    def _manager(pool, window_id):
-        service = "service.system-subagent:runtime"
-        return pool[service](window_id) if pool is not None and service in pool else None
-
     def _attach(self, window_id: str, mw: Any) -> None:
         pool = self._build_pool(mw)
-        manager = self._manager(pool, window_id)
+        if pool is None or _RUNTIME not in pool:
+            return
+        lookup = pool[_RUNTIME]
+        manager = lookup(window_id)
         if manager is None:
             return
 
-        binding = _WindowBinding(window_id, mw, manager, pool)
+        binding = _WindowBinding(window_id, mw, manager, pool, lookup)
+        signal = getattr(manager, "retired", None)
+        if signal is not None:
+            retired = Event()
+            on_retired = retired.set
+            try:
+                signal.connect(on_retired)
+            except Exception:
+                logger.debug("[system-subagent] 当前服务不支持连接结束通知，保留定期检查")
+            else:
+                binding.connections.append((signal, on_retired))
+                binding.retired = retired
+                # 获取管理器与订阅之间可能已经关窗。仅在建立订阅时复核一次。
+                try:
+                    if binding.lookup(window_id) is not manager or not binding.current():
+                        self._teardown(binding)
+                        return
+                except Exception:
+                    self._teardown(binding)
+                    raise
         for signal, slot in (
             (
                 manager.batch_finished,
@@ -209,22 +247,11 @@ class SubAgentHost(QObject):
         manager = self.manager_for(window_id)
         if manager is None:
             return
-        executor = manager._running_tasks.get(task_id)
-        if executor is None:
-            logger.warning(f"[system-subagent] 停止失败: 任务 {task_id} 不在运行中")
+        info = manager.stop_task(task_id)
+        if not info:
             return
-        agent_name = getattr(executor, "display_name", "") or executor.agent_name
-        description = getattr(executor, "task_description", "")
-        manual_error = "用户已手动中止子代理"
-        try:
-            executor.cancel(manual_error)
-        except TypeError:
-            executor.cancel()
-        executor._execution_error = manual_error
-        try:
-            manager.task_finished.emit(task_id, "")
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"[system-subagent] task_finished.emit 失败 (中止路径): {e}")
+        agent_name = info["agent"]
+        description = info["description"]
         _notify(
             window_id,
             self._bindings,
@@ -232,17 +259,18 @@ class SubAgentHost(QObject):
             f"已手动中止子代理「{agent_name}」: {description[:40]}{'...' if len(description) > 40 else ''}",
         )
 
+    def current_session_id(self, window_id):
+        binding = self._bindings.get(window_id)
+        if not binding or not binding.pool or "session.read" not in binding.pool:
+            return ""
+        return binding.pool["session.read"](identity_only=True).get("session_id", "")
+
     def latest_task(self, window_id: str) -> Dict:
         """该窗口当前会话最近一个任务（会话卡显示时恢复内容）。"""
         binding = self._bindings.get(window_id)
         if binding is None:
             return {"found": False}
-        backend = getattr(binding.main_widget, "backend", None)
-        try:
-            session = backend.get_current_session() if backend is not None else None
-        except Exception:  # noqa: BLE001
-            session = None
-        session_id = str(getattr(session, "session_id", "") or "")
+        session_id = self.current_session_id(window_id)
         try:
             return binding.manager.latest_task_for_session(session_id)
         except Exception as e:  # noqa: BLE001

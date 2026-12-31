@@ -20,13 +20,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.tool_runtime.execution import mcp_lsp_safety
-from plugins.tool_runtime.execution.mcp_lsp_safety import (
+from plugins.tool_backend.execution import mcp_lsp_safety
+from plugins.tool_backend.execution.mcp_lsp_safety import (
     confirm_by_key,
     gate_server_launch,
     is_pending_confirm_by_key,
 )
-from plugins.tool_runtime.toolkit.mcp_tools import _resolve_stdio_command
+from plugins.tool_backend.toolkit.mcp_tools import _resolve_stdio_command
 from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _McpListBridge
 
 

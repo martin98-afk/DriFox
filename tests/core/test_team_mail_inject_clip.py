@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """团队邮件正文限长，并为截断内容提供成员可用的分页读取入口。"""
 
-from plugins.conversation_engine.core.conversation import message_content
+from plugins.session_backend.core.conversation import message_content
 
 MAIL = {"id": "mail_42", "team_name": "default"}
 

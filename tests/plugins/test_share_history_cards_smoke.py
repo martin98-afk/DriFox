@@ -95,7 +95,7 @@ def test_record_item_with_local_file(qt_app, tmp_path):
 
     assert item._open_btn is not None
     assert isinstance(item._open_btn, QPushButton)
-    assert item._open_btn.text() == "打开"
+    assert item._open_btn.text() == "定位"
     assert item._open_btn.icon().isNull() is False
     assert item._copy_btn is not None and item._copy_btn.text() == "复制链接"
     assert item._download_btn is None
@@ -255,7 +255,7 @@ def test_project_url_only_has_import_btn(qt_app):
     assert item._import_btn is not None
 
 def test_download_done_rebuilds_row_inline(qt_app, tmp_path, monkeypatch):
-    """下载完成回调应行内刷新按钮（下载 → 打开）并发出 downloaded 信号"""
+    """下载完成回调应行内刷新按钮（下载 → 定位）并发出 downloaded 信号"""
     cards_mod = _cards()
     _RecordItem = _cards()._RecordItem
 
@@ -272,7 +272,7 @@ def test_download_done_rebuilds_row_inline(qt_app, tmp_path, monkeypatch):
 
     assert got == [(13, str(f))]
     assert item._download_btn is None
-    assert item._open_btn is not None and item._open_btn.text() == "打开"
+    assert item._open_btn is not None and item._open_btn.text() == "定位"
 
 def test_import_done_emits_imported_not_downloaded(qt_app, tmp_path, monkeypatch):
     """导入模式完成应发 imported 信号（不发 downloaded）且行内刷新"""
@@ -291,7 +291,7 @@ def test_import_done_emits_imported_not_downloaded(qt_app, tmp_path, monkeypatch
     item._on_download_done(str(f), 14)
 
     assert got == [("imported", 14, str(f))]
-    assert item._open_btn is not None and item._open_btn.text() == "打开"
+    assert item._open_btn is not None and item._open_btn.text() == "定位"
 
 def test_card_import_dispatches_by_type(qt_app):
     """父卡片按记录类型经能力池分派：session → import，project → drop_file"""

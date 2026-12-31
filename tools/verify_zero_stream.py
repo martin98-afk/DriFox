@@ -15,17 +15,32 @@ from tools.fake_llm import _MODEL, _build_text, _Handler, _split_chunks
 _CHUNKS = 40
 
 
+def _is_follow_up(request):
+    """只识别续写器的完整请求形态。普通对话引用相同提示词仍须计数。"""
+    messages = request.get("messages", [])
+    return (
+        not request.get("tools")
+        and len(messages) >= 4
+        and messages[0].get("role") == "system"
+        and str(messages[0].get("content")).startswith("你是输入框的续写器。")
+        and messages[-2].get("role") == "assistant"
+        and messages[-1].get("role") == "user"
+        and messages[-1].get("content") == '根据上面的对话预测下一条用户输入。仅输出 {"suggestion":"…"} 或 {"suggestion":null}。'
+    )
+
+
 @contextmanager
 def loopback(
     project, root, *, handoff=False, subagent=False, mailbox=False, team_mail=False, team=False,
-    context=False, chunks_count=_CHUNKS
+    context=False, chunks_count=_CHUNKS, handler_class=_Handler
 ):
     """在临时数据目录安装一个普通下游平台。仅监听本机随机端口。"""
     if team or team_mail:
         config = root / "data/plugin_data/system-team/config.json"
         config.parent.mkdir(parents=True, exist_ok=True)
         write(config, json.dumps({"enabled": True}))
-    requests = []
+    posts, requests, follow_ups = [], [], []
+    request_lock = threading.Lock()
     delegate = None
     if context:
         from tools.verify_zero_context import ContextRun
@@ -53,35 +68,37 @@ def loopback(
         delegate = Delegation(project, root)
         shutil.copy2(project / "tools/verify_zero_subagent.py", root / "tools")
 
-    class LocalModel(_Handler):
+    class LocalModel(handler_class):
         chunks = chunks_count
         interval = 0.01 if subagent or context else 4.0 / chunks_count
 
         def tool_request(self, request):
             # 追问推荐会带上原对话，不能让它触发团队操作或覆盖压缩验证的工具回执。
             messages = request.get("messages", [])
-            if any(
-                m.get("role") == "system" and "预测用户最可能输入的下一句话" in str(m.get("content")) for m in messages
-            ):
-                self.reply = "NONE"
+            if _is_follow_up(request):
+                follow_ups.append(self.path)
+                self.reply = '{"suggestion":null}'
                 self.chunks = 1
                 return None
+            # 等真实请求体可用后才推进同步点，避免后台续写提前放行第三条会话。
+            with request_lock:
+                requests.append(self.path)
+                if len(requests) == 2 and delegate is None:
+                    write(root / "both-started", "yes")
+                if len(requests) == 3:
+                    write(root / "third-started", "yes")
             if team:
                 return delegate.tool_request(self, request)
             if delegate is not None:
                 return delegate.tool_request(self, messages)
-            return None
+            return super().tool_request(request)
 
         def do_POST(self):
             if team and (root / "team-model-failure").exists():
                 self.send_error(403, "Local model rejection for team retry test")
                 self.close_connection = True
                 return
-            requests.append(self.path)
-            if len(requests) == 2 and delegate is None:
-                write(root / "both-started", "yes")
-            if len(requests) == 3:
-                write(root / "third-started", "yes")
+            posts.append(self.path)
             return super().do_POST()
 
     for name in ("fake_llm.py", "verify_zero_stream.py", "verify_zero_components.py"):
@@ -114,7 +131,7 @@ def loopback(
         (native / ".drifox-plugin").mkdir(parents=True)
         (native / "ui").mkdir()
         write(native / ".drifox-plugin/plugin.json", json.dumps(dict(
-            name="native-probe", version="1.0.0", components=dict(ui=True),
+            name="native-probe", version="1.0.0", components=dict(ui=True), capabilities=["ui.slots"],
             ui_worker={"actions": ["probe"], "timeout_ms": 1500},
         )))
         write(native / "ui/__init__.py", """from PyQt5.QtWidgets import QWidget
@@ -126,7 +143,7 @@ class Probe(QWidget):
         self.pid = os.getpid()
         port.submit("probe", "ready", self.received.append)
 def register_ui(registry):
-    registry.register_floating_card("native-probe", "native-probe", Probe, "bottom")
+    registry["ui.slots"]("register", slot="card:floating", entry_id="native-probe", widget_class=Probe, container="bottom")
 """)
         write(native / "ui/worker.py", """import os, time
 def probe(action):
@@ -168,6 +185,8 @@ def probe(action):
             thread.join(timeout=3)
     if delegate is None:
         assert requests == ["/v1/chat/completions"] * (5 if handoff else 3), requests
+        # 额外 POST 必须逐一识别，错误路径、格式错误或非流式重试都不能静默漏过。
+        assert posts == ["/v1/chat/completions"] * (len(requests) + len(follow_ups)), posts
 
 
 def resume_in_js(project, root, env, python):
@@ -365,7 +384,7 @@ def drive_stream(app, root):
     # 保持 Python 语法和注册函数合法，只漏掉已声明的会话命令，验证跨入口原子拒绝。
     from drifox_zero.loaders.live_source import reload_status
 
-    engine = "conversation_engine"
+    engine = "session_service"
     entry = root / "plugins" / engine / "services/__init__.py"
     original = entry.read_text(encoding="utf-8")
     incomplete = original.replace('        services.provide("session_command", _command)', "")
@@ -393,7 +412,7 @@ def drive_stream(app, root):
     yield from wait(lambda: reload_status(engine).get("error_type") == "ServiceContractError", "partial entry rejected")
     assert registry._service_modules[engine] is previous and chat._is_streaming
     assert reload_status(engine)["generation"] == generation
-    assert reload_status(engine)["symbol"] == "service.conversation_engine:session_command"
+    assert reload_status(engine)["symbol"] == "service.session_service:session_command"
     write(
         entry,
         original.replace(
@@ -406,17 +425,20 @@ def drive_stream(app, root):
     receipt = reload_status(engine)
     assert receipt["services"] and receipt["prepared"] and registry._service_modules[engine] is not previous
     assert registry._entries["session.background", "ui"] is background
-    assert registry.has("service.conversation_engine:stream_probe", "runtime")
+    assert registry.has("service.session_service:stream_probe", "runtime")
     assert chat._is_streaming and chat._current_assistant_card is card and not (data / "delivered").exists()
-    business = root / "plugins" / engine / "core/workers/chat_worker.py"
-    live = sys.modules["plugins.conversation_engine.core.workers.chat_worker"]
-    assert business in _sources
+    bridge = "runtime_bridge"
+    def bridge_status():
+        return registry.process_pool.channel.call("verify_bridge")
+
+    assert registry.process_pool.process.pid != os.getpid()
+    bridge_generation = bridge_status()["version"]
+    business = root / "plugins" / bridge / "connection.py"
     business_body = business.read_text(encoding="utf-8")
-    live.VERSION_PROOF = set()
-    marker = "    def _finish_turn_snapshot(self):"
+    marker = "    def _close(self, error=\"\"):"
     assert marker in business_body
     write(business, business_body.replace(marker, marker + "\n        VERSION_PROOF.add(self.session_id)"))
-    yield from wait(lambda: reload_status(engine).get("generation", 0) > receipt["generation"], "business changed")
+    yield from wait(lambda: bridge_status()["version"] > bridge_generation, "business changed")
     if frozen:
         import multiprocessing
 
@@ -426,8 +448,8 @@ def drive_stream(app, root):
     if frozen and os.getenv("DRIFOX_PROBE_MIGRATE"):
         from drifox_zero import live as managed
 
-        runtime = sys.modules["plugins.conversation_engine.core.conversation.runtime"]
-        stream_path = root / "plugins" / engine / "core/conversation/runtime.py"
+        runtime = sys.modules["plugins.session_backend.core.conversation.runtime"]
+        stream_path = root / "plugins/session_backend/core/conversation/runtime.py"
         assert stream_path in _sources
         streams = [h for h in list(managed._handles) if type(h._value) is runtime.SessionStream]
         pinned = [(h, h.invoke("snapshot")) for h in streams]
@@ -482,15 +504,15 @@ def drive_stream(app, root):
     for view in probes.values():
         assert len(view.received) == 1
         view.deleteLater()
-    assert session not in live.VERSION_PROOF
+    assert session not in set(bridge_status()["proof"])
     trace("progress", len(partial), len(card._stream_text_snapshot()), box.height())
     tm.grab().save(str(root / "stage-stream-live.png"))
     yield from wait(lambda: not chat._is_streaming, "finish", 18)
     assert card.get_plain_text().strip() == expected
     yield from wait(lambda: worker.snapshot()["generation"] > 1, "isolated service recovered")
     yield from wait(lambda: (data / "delivered").exists(), "IM complete", 18)
-    yield from wait(lambda: extra_id in live.VERSION_PROOF, "new session used new implementation")
-    assert live.VERSION_PROOF == {extra_id}, live.VERSION_PROOF
+    yield from wait(lambda: extra_id in set(bridge_status()["proof"]), "new session used new implementation")
+    assert set(bridge_status()["proof"]) == {extra_id}, set(bridge_status()["proof"])
     # 工作线程进入收尾方法时可能还未投递终态。提前断开订阅会取消尚未完成的请求。
     yield from wait(lambda: any(e["type"] in ("run_finished", "run_stopped") for e in updates), "parallel completion")
     assert updates[-1]["type"] == "run_finished" and updates[-1]["ok"], updates[-1]

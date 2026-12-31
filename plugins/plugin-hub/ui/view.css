@@ -185,7 +185,10 @@ html, body { overflow: hidden; background: transparent; }
 @media (max-width: 233px) {
     .menu.hub-picker { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
-.hub-empty { min-height: 140px; display: grid; place-items: center; text-align: center; color: var(--text-muted); font-size: .94em; padding: 20px; }
+.hub-empty { display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 32px 4px; text-align: center; color: var(--text-muted); font-size: .94em; }
+.hub-empty strong { color: var(--text); font-weight: var(--fw-medium); font-size: 1.1em; }
+.hub-empty-actions { display: flex; justify-content: center; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+.hub-empty-actions .btn { min-height: 32px; }
 .hub-error { color: var(--danger); padding: 16px; }
 .one-column .hub-grid .hub-row { grid-template-columns: minmax(0, 1fr); }
 .compact-tiles .hub-card { --icon: 31px; --gap: 6px; --pad: 7px; }

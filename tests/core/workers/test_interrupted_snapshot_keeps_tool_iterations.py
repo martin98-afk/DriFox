@@ -6,7 +6,7 @@
   → 前一轮全部工具调用 / 大模型调用从对话里消失。
 
 根因链：
-  1. ``ChatWorkerState.session.current_messages`` 只在构造期写入 run 起点
+  1. ``ExchangeState.session.current_messages`` 只在构造期写入 run 起点
      快照，运行中从不随工具迭代推进；
   2. ``_sync_state_from_state()``（每轮 API 调用前的
      ``_clear_pending_response_state`` 以及工具执行后都会调）用
@@ -23,7 +23,7 @@
 本测试使用真实构造器装配状态和模型元数据（不启动线程、不发请求）。
 """
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.model_backend.inference.model_exchange import ModelExchange
 
 _TOOL_CALL_ASSISTANT = {
     "role": "assistant",
@@ -36,7 +36,7 @@ _TOOL_RESULT = {"role": "tool", "tool_call_id": "call_1", "name": "bash", "conte
 
 
 def _make_worker(session_messages):
-    return OpenAIChatWorker(
+    return ModelExchange(
         messages=list(session_messages),
         session_messages=list(session_messages),
         llm_config={"模型名称": "test-model"},

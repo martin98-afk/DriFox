@@ -6,9 +6,8 @@ from __future__ import annotations
 import sys
 
 from loguru import logger
-from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtCore import QTimer, pyqtSignal
 
-from .controller import MarketplaceController
 from .webui import WebUIPage
 
 
@@ -18,9 +17,16 @@ class MarketplacePage(WebUIPage):
     closed = pyqtSignal()
 
     def __init__(self, parent=None):
-        self._ctl = MarketplaceController()
+        # 侧栏注册只需要页面类。真正打开时再装入下载、安装、诊断和审查逻辑。
+        from . import controller, ui_registry
+
+        controller.ui_registry = ui_registry
+        self._ctl = controller.MarketplaceController()
         super().__init__(parent)
-        self._ctl.changed.connect(self._push_state)
+        self._state_timer = QTimer(self)
+        self._state_timer.setSingleShot(True)
+        self._state_timer.timeout.connect(self._push_state)
+        self._ctl.changed.connect(self._queue_state)
         self._ctl.progress.connect(self._on_progress)
         self._ctl.toast.connect(self._on_toast)
         self._ctl.proxy_status.connect(self._on_proxy_status)
@@ -44,7 +50,23 @@ class MarketplacePage(WebUIPage):
         self.setVisible(True)
         self._ctl.show()
 
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        self._queue_state()
+
+    def hideEvent(self, event):  # noqa: N802
+        self._state_timer.stop()
+        self._ctl._kickoff_icons([])
+        super().hideEvent(event)
+
+    def _queue_state(self) -> None:
+        # 一轮事件里的多个变更只计算一次快照。隐藏时由下次显示补发。
+        if self._ready and self.isVisible() and not self._state_timer.isActive():
+            self._state_timer.start(0)
+
     def _push_state(self) -> None:
+        if not self._ready or not self.isVisible():
+            return
         try:
             self.emit("state", self._ctl.snapshot())
         except Exception as e:  # noqa: BLE001
@@ -180,7 +202,7 @@ class MarketplacePage(WebUIPage):
         return {"ok": True}
 
     def _start_pointer_window_drag(self, win) -> None:
-        from PyQt5.QtCore import QTimer, Qt
+        from PyQt5.QtCore import Qt
         from PyQt5.QtGui import QCursor
         from PyQt5.QtWidgets import QApplication
 

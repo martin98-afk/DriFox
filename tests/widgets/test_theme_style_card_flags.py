@@ -5,25 +5,9 @@
 角标必须两种都认，否则新主题在卡片上看不出是动态的。
 """
 
-from plugins.qt_frontend.utils import theme_manager as tm
-from plugins.qt_frontend.widgets.cards.settings.theme_style_card import collect_theme_entries, _has_animation
+from plugins.qt_frontend.widgets.cards.settings.theme_style_card import _has_animation
+from tests.widgets._theme_preview import collect_preview as _collect
 
-_TID = "__card_flag__"
-
-def _entry(backgrounds, mode="dark"):
-    return {
-        "name": "角标测试",
-        "id": _TID,
-        "mode": mode,
-        "window": {"gradient_start": "#111111", "gradient_end": "#222222"},
-        "colors": {"accent": "#66c6ff"},
-        "backgrounds": backgrounds,
-    }
-
-def _collect(monkeypatch, backgrounds, mode="dark"):
-    monkeypatch.setitem(tm.theme_manager._themes, _TID, _entry(backgrounds, mode))
-    entries = collect_theme_entries(mode == "light")
-    return next((e for e in entries if e["id"] == _TID), None)
 
 class TestMediaFlags:
     def test_animation_marks_video(self, monkeypatch):
@@ -54,6 +38,7 @@ class TestMediaFlags:
         )
         assert e["has_video"] is True
         assert e["has_music"] is True
+
 
 class TestHasAnimationHelper:
     def test_chat_and_scene_share_object(self):

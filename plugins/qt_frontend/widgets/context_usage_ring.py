@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import QAbstractButton
 
 from ..utils.design_tokens import Animations, Colors, qcolor_from_token
 from ..utils.motion import retarget
-from .context_usage_tooltip import ContextBreakdownTooltip
+from .context_usage_tooltip import ContextBreakdownTooltip, format_context_percent
 from .usage_feedback import USAGE_RING_RADIUS, USAGE_RING_SIZE, position_usage_tip
 
 
@@ -170,9 +170,11 @@ class ContextUsageRing(QAbstractButton):
     ):
 
         previous_budget = self._budget_tokens
-        self._percent = max(0, min(100, int(percent)))
+        # 大窗口按整百分比绘制会让数千个新增 Token 在圆环上完全不可见。
+        value = used_tokens * 100 / budget_tokens if budget_tokens > 0 else percent
+        self._percent = max(0, min(100, value))
         if budget_tokens:
-            self.setAccessibleDescription(f"已用 {used_tokens} / {budget_tokens} tokens，{self._percent}%")
+            self.setAccessibleDescription(f"已用 {used_tokens} / {budget_tokens} tokens，{format_context_percent(self._percent)}")
         else:
             self.setAccessibleDescription(f"已用 {used_tokens} tokens" if used_tokens else "暂无用量数据")
         self._used_tokens = used_tokens
@@ -553,7 +555,7 @@ class ContextUsageRing(QAbstractButton):
         painter.drawArc(rect, 0, 360 * 16)
 
         total_tokens = self._normal_tokens + self._compacted_tokens
-        total_span = int(360 * 16 * (self._shown_percent / 100.0))
+        total_span = max(int(self._shown_percent > 0), round(360 * 16 * (self._shown_percent / 100.0)))
 
         if total_tokens > 0 and self._compacted_tokens > 0 and total_span > 0:
             # 压缩段按真实比例只占已用弧的极小角（7% × 5% ≈ 1.2°，22px 环上不足

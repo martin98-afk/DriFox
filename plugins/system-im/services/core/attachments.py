@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""出站内容与平台入参的解析工具（自 ``plugins/conversation_engine/core/conversation/backend.py`` 迁入）。
+"""出站内容与平台入参的解析工具（自 ``plugins/session_backend/core/conversation/backend.py`` 迁入）。
 
 - ``_extract_markdown_images`` / ``_extract_markdown_files``：从模型回复的
   Markdown 里摘出本地图片/附件路径并清掉标记，交给平台适配器原生发送；
@@ -14,6 +14,9 @@ import re
 from typing import Any
 
 from drifox_zero.sdk import IMAGE_EXTENSIONS
+
+# 路径可以含多组配对括号，例如「导出 (1)/报告 (2).pdf」，不能吃掉下一条链接。
+_LINK_TARGET = r"\(((?:[^()\r\n]|\([^()\r\n]*\))+)\)"
 
 
 def _extract_markdown_images(content: str) -> tuple[str, list[str]]:
@@ -36,7 +39,7 @@ def _extract_markdown_images(content: str) -> tuple[str, list[str]]:
                 return ""  # 移除图片标记
         return match.group(0)  # 保留原样
 
-    cleaned = re.sub(r"!\[.*?\]\((.+?)\)", _replace_img, content)
+    cleaned = re.sub(r"!\[[^\]\r\n]*\]" + _LINK_TARGET, _replace_img, content)
     return cleaned, image_paths
 
 
@@ -61,8 +64,15 @@ def _extract_markdown_files(content: str) -> tuple[str, list[str]]:
                 return ""  # 移除链接标记
         return match.group(0)  # 保留原样
 
-    cleaned = re.sub(r"(?<!!)\[([^\]]*)\]\((.+?)\)", _replace_link, content)
+    cleaned = re.sub(r"(?<!!)\[([^\]]*)\]" + _LINK_TARGET, _replace_link, content)
     return cleaned, file_paths
+
+
+def split_reply(original: str) -> tuple[str, list[str], list[str]]:
+    """首次投递和重发必须以完全相同的方式分离正文与本地附件。"""
+    text, images = _extract_markdown_images(original)
+    text, files = _extract_markdown_files(text)
+    return (text.strip() if images or files else text), images, files
 
 
 def _gw_str_platform(platform: Any) -> str:

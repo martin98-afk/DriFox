@@ -5,7 +5,7 @@ from plugins.qt_frontend.widgets.cards.settings import model_selector_card as se
 
 def test_cost_display(monkeypatch):
     caps = {}
-    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.model_capabilities.resolve_capabilities_for_model", lambda *args: caps)
+    monkeypatch.setattr("plugins.model_backend.core.modelmeta.model_capabilities.resolve_capabilities_for_model", lambda *args: caps)
     assert selector._model_row("m", "p", True, 0)["prices"] == ["—"] * 3
     caps["cost"] = {"input": 0, "output": 0.41831, "cache_read": 0.003, "cache_write": 0.6}
     row = selector._model_row("m", "p", True, 0)

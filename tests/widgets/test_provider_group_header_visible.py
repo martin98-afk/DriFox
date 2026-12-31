@@ -11,7 +11,7 @@ _refresh_items 重建行发生在卡片树首帧布局前，组头停在 hidden 
 import pytest
 from PyQt5.QtGui import QIcon
 
-from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
 
 @pytest.fixture()

@@ -135,7 +135,7 @@ Select-String -Path "$env:USERPROFILE\.drifox\logs\all.log" -Pattern "Capability
 
 **工具类插件最容易错的地方**：返回值格式。
 
-宿主对返回值的处理（`tool_executor` 的真实逻辑）：
+宿主对返回值的处理（`tool_resources` 的真实逻辑）：
 
 ```python
 if isinstance(result, ToolResult):

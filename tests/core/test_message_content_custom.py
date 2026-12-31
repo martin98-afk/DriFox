@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """message_content custom 块测试"""
 
-from plugins.conversation_engine.core.conversation.message_content import (
+from plugins.session_backend.core.conversation.message_content import (
     content_to_markdown,
     ensure_content_blocks,
     group_messages_for_display,
@@ -153,7 +153,7 @@ def test_content_to_markdown_fallback_for_unregistered_type():
 def test_large_tool_preview_preserves_complete_json_values_inside_first_field():
     import orjson
 
-    from plugins.conversation_engine.core.conversation.message_content import _safe_truncate_json_array_or_object, content_to_markdown
+    from plugins.session_backend.core.conversation.message_content import _safe_truncate_json_array_or_object, content_to_markdown
 
     # 特殊字符都在字符串内，显示预算可能落在引号或转义符中间。
     data = {"rows": [{"label": '键",]}\\', "i": i} for i in range(5000)]}

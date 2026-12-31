@@ -28,8 +28,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession  # noqa: E402
-from plugins.conversation_engine.core.context.builder import ContextBudgetAllocator  # noqa: E402
+from plugins.session_backend.core.conversation.chat_session import ChatSession# noqa: E402
+from plugins.context_pipeline.core.context.builder import ContextBudgetAllocator# noqa: E402
 
 
 class _CountingCompactor:
@@ -73,9 +73,9 @@ def _allocator(compactor):
     为让本测试继续锁定「_send_prep_cache 缓存失效契约」，把假 compactor
     包成单 tier —— compact_calls 计数语义保持不变。
     """
-    from plugins.conversation_engine.core.context.pipeline import ContextPipeline
-    from plugins.conversation_engine.contracts.context_policy import CACHE_NONE, STAGE_SEND, TierOutcome
-    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.context_pipeline.core.context.pipeline import ContextPipeline
+    from plugins.context_pipeline.contracts.context_policy import CACHE_NONE, STAGE_SEND, TierOutcome
+    from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
 
     class _CompactorTier:
         id = "compactor_tier"
@@ -192,7 +192,7 @@ class TestInvalidationOnHookInjection:
     """hook 注入（backend._inject_hook_to_session）必须 miss"""
 
     def test_inject_hook_to_session_misses(self):
-        from plugins.conversation_engine.core.conversation.backend import _inject_hook_to_session
+        from plugins.session_backend.core.conversation.backend import _inject_hook_to_session
 
         compactor = _CountingCompactor()
         alloc = _allocator(compactor)
@@ -341,7 +341,7 @@ def test_same_session_rebuilds_prompt_on_workdir_change(tmp_path):
     calls = []
     alloc = _allocator(_CountingCompactor())
     alloc._agent_manager = ProjectPrompt()
-    alloc.backend = SimpleNamespace(tool_executor=SimpleNamespace(get_workdir=lambda: cwd), current_project="")
+    alloc.backend = SimpleNamespace(tool_resources=SimpleNamespace(get_workdir=lambda: cwd), current_project="")
     session = _session_with(_history())
     config = {"model": "m1", "max_tokens": 8000}
     for _ in range(2):
@@ -351,17 +351,64 @@ def test_same_session_rebuilds_prompt_on_workdir_change(tmp_path):
     assert calls == [str(tmp_path / "first"), cwd]
 
 
-def test_same_window_different_model_or_guidance_reprojects(monkeypatch):
+def test_same_window_different_model_or_output_reprojects(monkeypatch):
     compactor = _CountingCompactor()
     alloc = _allocator(compactor)
     session = _session_with(_history())
     monkeypatch.setattr(alloc, "_allocate_history_budget", lambda *args: 32000)
-    for model, guidance, output, expected in (
-        ("A", "first", 128, 1),
-        ("A", "first", 128, 1),
-        ("B", "first", 128, 2),
-        ("B", "other", 128, 3),
-        ("B", "other", 256, 4),
+    for model, output, expected in (
+        ("A", 128, 1),
+        ("A", 128, 1),
+        ("B", 128, 2),
+        ("B", 256, 3),
     ):
-        alloc.build_messages(session, {"模型名称": model, "最大输出": output}, tool_guidance=guidance)
+        alloc.build_messages(session, {"模型名称": model, "最大输出": output})
         assert compactor.compact_calls == expected
+
+
+def test_same_session_rebuilds_prompt_only_on_agent_change():
+    calls = []
+
+    class Prompt:
+        def get_agent_system_prompt(self, agent, *, is_subagent_call, extra_context):
+            calls.append(agent)
+            return f"rules for {agent}"
+
+    alloc = _allocator(_CountingCompactor())
+    alloc._agent_manager = Prompt()
+    session = _session_with(_history())
+    for agent in ("plan", "plan", "build", "build", None):
+        assert alloc.build_messages(session, {}, current_agent=agent)[0]["content"] == f"rules for {agent}"
+    assert calls == ["plan", "build", None]
+
+
+@pytest.mark.parametrize("full_request", [True, False])
+def test_append_normalizes_only_new_messages_and_discards_incomplete_replies(monkeypatch, full_request):
+    from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.session_backend.core.conversation import message_content
+
+    monkeypatch.setattr(ContextPolicyRegistry, "projects_requests", lambda self: full_request)
+    alloc = ContextBudgetAllocator(_FakeAgentManager()) if full_request else _allocator(_CountingCompactor())
+    session = _session_with(
+        [
+            *_history(100),
+            {"role": "assistant", "content": "流式残段", "_partial": True},
+            {"role": "assistant", "content": "被插话打断", "_interrupted_by_user": True},
+            {"role": "user", "content": "待投递", "_interject_pending": True},
+        ]
+    )
+    alloc.build_messages(session, {})
+    original = message_content.normalize_message
+    seen = []
+
+    def track(message):
+        seen.append(message["content"])
+        return original(message)
+
+    monkeypatch.setattr(message_content, "normalize_message", track)
+    session.add_assistant_message("新回复")
+    session.add_user_message("再问")
+    result = alloc.build_messages(session, {})
+    assert [m["content"] for m in result[-2:]] == ["新回复", "再问"]
+    assert not {"流式残段", "被插话打断", "待投递"}.intersection(m["content"] for m in result)
+    assert seen == ["新回复", "再问"]

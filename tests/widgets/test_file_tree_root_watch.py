@@ -139,6 +139,27 @@ class TestWatcherRootProtection:
         assert str(root) in w.active_paths
         w.clear()
 
+    def test_reopened_path_ignores_retired_worker(self, tmp_path, qtbot, monkeypatch):
+        watcher = _DirWatcher()
+        path = str(tmp_path)
+        # 排队的跨线程回调可能在发送者被释放后才投递，不能依赖 QObject.sender()。
+        monkeypatch.setattr(watcher, "sender", lambda: None)
+        try:
+            watcher.add_path(path)
+            qtbot.waitUntil(lambda: watcher.active_paths == (path,), timeout=2000)
+            old = watcher._worker.token
+            watcher.clear()
+            watcher.add_path(path)
+            qtbot.waitUntil(lambda: watcher.active_paths == (path,), timeout=2000)
+            watcher._on_applied(old, ())
+            watcher._on_watched_change(old, path)
+            assert watcher.active_paths == (path,)
+            assert path not in watcher._debounce_timers
+            (tmp_path / "fresh.txt").touch()
+            qtbot.waitUntil(lambda: path in watcher._debounce_timers, timeout=2000)
+        finally:
+            watcher.clear()
+
     def test_retired_timer_cannot_consume_reopened_path(self, qapp, tmp_path):
         watcher = _DirWatcher()
         path = str(tmp_path)

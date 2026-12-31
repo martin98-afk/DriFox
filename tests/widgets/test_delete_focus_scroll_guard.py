@@ -178,26 +178,25 @@ def test_source_wiring_all_delete_paths():
     单点修复容易漏路径（回收 / 清空会话 / 切会话缓存 / viewer 池化 detach
     是四个不同入口），用源码断言锁全部接线，避免未来某条路径回归。
     """
-    with open("plugins/qt_frontend/widgets/ui_helpers.py", encoding="utf-8") as f:
-        helper_src = f.read()
+    from inspect import getsource
+
+    from plugins.qt_frontend.widgets.message_card import MessageCard
+    from tests.main_window_source import method_source
+
+    helper_src = getsource(delete_widgets_from_layout)
     assert "_detach_focus_from_widgets(widgets_to_remove)" in helper_src, (
         "delete_widgets_from_layout 必须调用 _detach_focus_from_widgets"
     )
 
-    with open("plugins/qt_frontend/main_widget.py", encoding="utf-8") as f:
-        main_src = f.read()
-    assert "_detach_focus_from_widgets(widgets)" in main_src, (
+    assert "_detach_focus_from_widgets(widgets)" in method_source("_clear_chat_area"), (
         "_clear_chat_area 必须调用 _detach_focus_from_widgets"
     )
-    assert "_detach_focus_from_widgets([w])" in main_src, (
+    assert "_detach_focus_from_widgets([w])" in method_source("_take_chat_widgets"), (
         "_take_chat_widgets 必须调用 _detach_focus_from_widgets"
     )
 
-    with open("plugins/qt_frontend/widgets/message_card.py", encoding="utf-8") as f:
-        card_src = f.read()
-    start = card_src.index("def detach_viewer(")
-    body = card_src[start : card_src.index("def ensure_rendered", start)]
-    assert "_detach_focus_from_widgets" in body, (
+    body = getsource(MessageCard.detach_viewer)
+    assert "_detach_focus_from_widgets([viewer])" in body, (
         "MessageCard.detach_viewer 摘 viewer 前必须摘焦点（焦点在 WebEngine delegate 时同源隐患）"
     )
 

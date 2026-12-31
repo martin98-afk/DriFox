@@ -25,25 +25,45 @@ class DemoSettingsCard(QWidget):
 
 def register_ui(registry):
     # 1. 侧边栏项
-    registry.register_sidebar_item(
-        "demo-plugin", "demo-sidebar", "演示侧边栏", group="custom",
+    registry["ui.slots"](
+        "register",
+        slot="sidebar",
+        entry_id="demo-sidebar",
+        label="演示侧边栏",
+        group="custom",
         on_click=lambda ctx: None,
     )
     # 2. 输入区按钮
-    registry.register_input_button(
-        "demo-plugin", "demo-button", tooltip="演示按钮", on_click=lambda ctx: None,
+    registry["ui.slots"](
+        "register",
+        slot="toolbar:input",
+        entry_id="demo-button",
+        tooltip="演示按钮",
+        on_click=lambda ctx: None,
     )
     # 3. 右键菜单项（message_card + tab 各一）
-    registry.register_context_menu_action(
-        "demo-plugin", "demo-menu-msg", target="message_card", label="演示菜单",
+    registry["ui.slots"](
+        "register",
+        slot="menu:message_card",
+        entry_id="demo-menu-msg",
+        label="演示菜单",
         action_func=lambda ctx: True,
     )
-    registry.register_context_menu_action(
-        "demo-plugin", "demo-menu-tab", target="tab", label="演示Tab菜单",
+    registry["ui.slots"](
+        "register",
+        slot="menu:tab",
+        entry_id="demo-menu-tab",
+        label="演示Tab菜单",
         action_func=lambda ctx: True,
     )
     # 4. 设置卡片
-    registry.register_settings_card("demo-plugin", "demo-settings", "演示设置卡", DemoSettingsCard)
+    registry["ui.slots"](
+        "register",
+        slot="settings:plugins",
+        entry_id="demo-settings",
+        title="演示设置卡",
+        widget_class=DemoSettingsCard,
+    )
 '''
 
 
@@ -125,7 +145,7 @@ def test_plugin_reload_updates_registration(fresh_registry, tmp_path):
     fresh_registry.load_plugin("demo-plugin", plugin_dir)
 
     # 修改插件：侧边栏项改名
-    new_code = _PLUGIN_CODE.replace('"demo-sidebar", "演示侧边栏"', '"demo-sidebar", "改名侧边栏"')
+    new_code = _PLUGIN_CODE.replace("演示侧边栏", "改名侧边栏")
     (plugin_dir / "ui" / "__init__.py").write_text(new_code, encoding="utf-8")
     assert fresh_registry.load_plugin("demo-plugin", plugin_dir) is True
 
@@ -150,7 +170,14 @@ class LegacyCard(QWidget):
 
 
 def register_ui(registry):
-    registry.register_floating_card("legacy-plugin", "legacy-card", LegacyCard, container="top", title="存量卡")
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="legacy-card",
+        widget_class=LegacyCard,
+        container="top",
+        title="存量卡",
+    )
 ''',
         encoding="utf-8",
     )

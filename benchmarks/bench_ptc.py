@@ -4,7 +4,7 @@
 
 口径
 ----
-全部走**真实链路**：ToolRegistry 真实插件注册 → ToolExecutor → OpenAIChatWorker
+全部走**真实链路**：ToolRegistry 真实插件注册 → ToolResources → ModelExchange
 审批回调 → programmatic 的 隔离 QuickJS 子进程→ 子工具真实实现。
 不复制算法、不 mock 工具，测量设施只负责发调用、计时、汇总。
 
@@ -49,7 +49,7 @@ if HEAVY_MAIN:
     try:
         from plugins.qt_frontend.qt import setFontFamilies  # noqa: F401
 
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker  # noqa: F401
+        from tests.runtime_probe import runtime_port# noqa: F401
     except Exception as exc:  # 装不上 GUI 栈时降级为轻宿主，并在 meta 里标出来
         HEAVY_MAIN = f"failed: {type(exc).__name__}"
 
@@ -88,18 +88,18 @@ _SKIP_DIRS = frozenset(
 
 
 def build_worker():
-    """真实插件注册 + ToolExecutor + 全放行审批回调的最小 Worker。"""
+    """真实插件注册 + ToolResources + 全放行审批回调的最小 Worker。"""
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
-    import plugins.tool_runtime.toolkit as tools_pkg
+    import plugins.tool_backend.toolkit as tools_pkg
 
     # 避免别名查询触发全局插件 watcher，污染后续测量
     tools_pkg._plugin_tools_loaded = True
 
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _run_register
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.execution.resources import ToolResources
+    from tests.runtime_probe import runtime_port
+    from plugins.tool_backend.loaders.plugin_tool_loader import _run_register
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     try:
         from loguru import logger
@@ -113,21 +113,21 @@ def build_worker():
     root = PROJECT_ROOT / "plugins"
     for plugin, filename in (("system-core", "file_tools"), ("system-ptc", "programmatic")):
         assert _run_register(reg, plugin, root / plugin / "tools" / f"{filename}.py", root, {}), plugin
-    executor = ToolExecutor(workdir=str(PROJECT_ROOT))
+    executor = ToolResources(workdir=str(PROJECT_ROOT))
     names = ("programmatic", "glob", "list", "read", "grep", "write")
-    worker = OpenAIChatWorker(
+    worker = runtime_port(
         [],
         [],
         {},
         tools=[reg.get(n).schema for n in names],
-        tool_executor=executor,
+        tool_resources=executor,
         permission_check_callback=lambda *_: "allow",
     )
     return worker
 
 
 def run_turn(worker, calls: list[tuple[str, dict]]) -> tuple[float, list[dict]]:
-    """一次 Worker 回合：派发 calls，返回 (毫秒, 结果行)。"""
+    """一次 Fox 会话回合：派发 calls，返回 (毫秒, 结果行)。"""
     worker._current_tool_calls = {
         f"c{i}": {
             "id": f"c{i}",
@@ -137,7 +137,8 @@ def run_turn(worker, calls: list[tuple[str, dict]]) -> tuple[float, list[dict]]:
         for i, (name, args) in enumerate(calls)
     }
     t0 = time.perf_counter()
-    rows = worker._execute_all_tools()
+    from tests.runtime_probe import dispatch_calls
+    rows = dispatch_calls(worker)
     return (time.perf_counter() - t0) * 1000.0, rows
 
 

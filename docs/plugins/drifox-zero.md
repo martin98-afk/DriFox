@@ -2,21 +2,31 @@
 
 ## 从哪里开始
 
-`main.py` 与 `cli.py` 负责指定分发根和选择入口。桌面进程在加载插件前还处理 macOS 分配器、日志隐私设置和多进程引导。`drifox_zero.application.launch` 从清单里找到对应的服务入口，调用 `desktop`、`cli` 或 `ui-preview`。运行时只依赖标准库的引擎可以单独安装，见[独立运行示例](../../drifox-zero/README.md)。
+独立开发从 [Zero 命令行](../../drifox-zero/README.md#用-zero-开发一个产品) 开始。安装 `drifox-zero` 后即可创建 Python、JavaScript、TypeScript、Swift 和网页前端插件。入口、依赖和前端可以分开替换。运行示例见 [ServiceProject 和 Pulse](../../drifox-zero/README.md#从一个入口运行多语言项目)。
+
+`python cli.py plugin` 属于 DriFox 的 `plugins/cli`。服务模板、组合、检查、试载、回归用例、类型生成和调用均复用 `drifox_zero.dev`。DriFox 提供分发能力、SDK 导入约束、用户目录保护、Qt、工具、MCP 和安装链接。独立的 `zero inspect DIR` 查询项目服务，DriFox 的 `plugin inspect ID` 查询分发能力。`frontend` 提供标准网页资源和服务请求，DriFox 原生卡片仍使用 UI 扩展点。
+
+跨语言界面可以从 [TypeScript、JavaScript 与 Swift 原生界面示例](managed-extensions.md#用目标语言直接开发界面) 开始。独立引擎负责 stdio 协议，宿主前端负责控件和可信原生视图的生命周期。
+
+`main.py` 与 `cli.py` 负责指定分发根和选择入口。桌面进程在加载插件前还处理 macOS 分配器、日志隐私设置和多进程引导。`drifox_zero.application.launch` 按分发声明找到直接入口或交互管理插件，启动 `desktop`、`zero-desktop`、`cli` 或 `ui-preview`。运行时只依赖标准库的引擎可以单独安装，见[独立运行示例](../../drifox-zero/README.md)。
 
 | 位置 | 负责的工作 |
 | --- | --- |
 | `drifox-zero/drifox_zero/` | 发现、依赖排序、能力池、作用域、事件、撤销、更新事务 |
 | `plugins/foundation/` | 配置、应用路径、日志、状态、线程和事件调度 |
 | `plugins/extension_host/` | 应用插件目录、配置和授权、组件加载器、文件监听、已安装扩展兼容 |
-| `plugins/conversation_engine/` | 对话、会话、模型、上下文、生成任务和相关契约 |
-| `plugins/session_storage/` | 会话存储、历史查询、序列化落盘相关服务 |
-| `plugins/tool_runtime/` | 工具发现和执行、MCP、任务及协作 |
+| `plugins/session_service/`、`plugins/event_service/`、`plugins/permission_service/` | 全局会话、统一事件、权限与审批 |
+| `plugins/runtime_service/`、`plugins/model_service/`、`plugins/context_service/`、`plugins/hook_service/` | 运行时选择、统一模型、上下文与 Hook 管理 |
+| `plugins/session_storage/` | 存储契约、引擎选择和数据库授权，历史与落盘由 `storage_backend` 等实现插件提交 |
+| `plugins/tool_service/` | 工具登记、发现、资源生命周期和单次调用绑定，编排由智能体运行时负责 |
 | `plugins/integrations/` | 外部平台契约、认证、同步和集成 |
 | `plugins/qt_frontend/` | Qt 进程入口、单实例、事件循环适配、窗口与控件、主题、页面、布局、前端服务和现场刷新 |
+| `plugins/interaction_service/` | 收集前端启动入口，路由浏览器和文档预览请求 |
 | `plugins/cli/` | 命令行入口、单次执行和无窗口服务进程 |
 | `plugins/frontend-gateway/` | 会话协议的标准输入输出和本机 HTTP 传输、客户端库 |
 | `plugins/system-im/` | 取用会话能力，管理网关实例，向具体平台插件提供服务 |
+
+高频 Python 操作可在插件激活时取出受保护的服务句柄。独立宿主支持 `ServiceProject.bind`。对不需要调用者身份的可信同步服务，见 [可撤销的直接绑定](../../drifox-zero/README.md#可撤销的直接绑定)。Node 宿主若要让受信的纯函数和宿主同进程运行，须单独授权具体调用链与源码版本。见 [高频调用](../../drifox-zero/README.md#高频调用)。DriFox 默认的跨语言授权只适用于独立进程。
 
 ### 谁可以调用什么
 
@@ -28,6 +38,26 @@
 - 只有启动时指定的分发根下通过路径校验的插件能发布系统接口。第三方插件写入同名清单不会获得这项权限。已安装扩展的旧 SDK 映射由 `extension_host/loaders/legacy_sdk.py` 在该扩展的模块内提供，范围仅限支持的符号。全局解释器不安装旧包或旧路径别名。使用旧日志接口的已安装插件可读 `LOG_ROUTES` 的不可变副本。它由 `extension_host` 通过清单声明的 `service.foundation:log_routes` 获取，不授予初始化宿主日志的权限。
 - `drifox_zero` 中不登记任何应用的具体业务名称。服务、组件类型、入口、能力目录以及各入口的主线程要求都由清单提供。能力池限制接口的使用范围，无法隔离具有进程内执行权限的恶意代码。
 
+### 随包插件按需发布模块成员
+
+随包插件在 `services/api.py` 中逐项选出要公开的模块成员。下面节选了 `approval_backend` 通过权限管理插件提交的两个接口。实际登记时必须提交清单中声明的全部实现，重复或遗漏都会使本次登记失败。
+
+```python
+def register(services):
+    publish_module = services.local_interfaces(register)
+    publish_module("broker_api", "..interaction.broker", "ApprovalBroker")
+    publish_module(
+        "session_interaction_api",
+        "..interaction.session",
+        "SessionInteraction",
+        internal_build_deny_message="_build_deny_message",
+    )
+```
+
+模块路径必须写成字符串字面量。`.helpers` 指当前插件的 `services/helpers.py`，`..interaction.broker` 从当前插件根查找。引擎根据本次登记事务和已加载的入口核对插件身份，拒绝绝对模块名和超出插件的相对路径。登记函数只能在本次同步回调的线程使用。跨插件依赖仍要在清单中声明并经过能力池。
+
+首次读取时才导入实现。每次读取按白名单查询当前属性，关键字左侧是公开名，右侧是实现成员名。需要创建实例、按平台选择实现或动态读取 `__all__` 时，继续用 `services.interface(action, factory)`。修改接口后，热更新会重新登记当前插件。登记失败时保留原批次，停用插件后旧调用也会失效。
+
 ### 目录事务和异步挂载
 
 同批更新时，目录入口若声明了已经就绪的服务依赖，加载器会在候选表中先执行依赖回调。提交前会重新检查源码、清单、依赖实例和授权。入口抛错时继续提供旧服务，已登记的候选清理动作会执行。应使用 `ctx.effect` 推迟外部动作。尚未就绪的依赖和底层 `pool.inject` 仍按提交后的通知启动。
@@ -37,6 +67,8 @@
 独立引擎在清单及启停状态不变时复用依赖顺序。相同目录的单文件快照在提交前仍检查原始内容。候选若必须先申请外部资源，可用 [`ctx.on_rollback` 登记补偿动作](../../drifox-zero/README.md#试载失败时补偿外部操作)。仅撤销该次试载取得的资源，避免覆盖其他实例的改动。
 
 最新结果见[原生 asyncio 与磁盘换代实测](../../benchmarks/zero-speed.md)。此前的复测步骤、失败恢复及适用范围见[异步目录和重启对照](../../benchmarks/zero-next.md)及[上一轮 Cordis 4 对照](../../benchmarks/zero-cordis.md)。
+
+插件挂载、试载和退役时，受管任务不能等待自身更新、重新绑定或卸载。调用前会抛出 RuntimeError，避免等待自身退出。由宿主发起这些操作，插件可通过取消信号完成收尾。普通绑定方法由界面事件总线弱引用。对于不支持弱引用的槽对象，使用插件名登记并随插件卸载退订，或者显式调用 unsubscribe。
 
 ### DriFox 桌面实际使用的能力
 
@@ -52,7 +84,7 @@
 
 按插件名查询、撤权和卸载时，注册表通过弱引用索引找到该插件的常驻、试载、运行时和分支作用域。跨入口取值仍由发起方负责释放。运行 `pytest -s tests/perf/test_scope_lookup.py` 可以对比没有其它插件和另有 4096 个插件、分支及随包清单时的开销。
 
-若同批源码有一份未通过检查，修复后只需保存问题文件。监听器在文件数和字节预算内优先处理本次保存，再处理同批待重试文件。提交前会重新读取内容并核对基线。预检发现已加载模块的结构不兼容时，回执会带有 `reason=incompatible_structure` 和相对文件名。旧实例继续工作，尚未导入的模块保留惰性加载。
+若同批源码有一份未通过检查，修复后只需保存问题文件。监听器在文件数和字节预算内优先处理本次保存，再处理同批待重试文件。提交前会重新读取内容并核对基线。预检发现已加载模块的结构不兼容时，回执会带有 `reason=incompatible_structure`、`reason_detail`（如 `import_changed` / `initialization_changed`）、相对文件名和行号。模块顶层 `from ... import` 与已加载模块的普通 `import` 可按绑定增量更新，不会执行新的导入。旧实例继续工作，尚未导入的模块保留惰性加载。
 
 ### 服务重载时如何处理旧调用
 
@@ -70,13 +102,13 @@
 
 ### 替换前端
 
-入口在首次发现插件前调用 `configure(root, mode=...)`。Qt 插件的 `system_services.modes` 只包含 `desktop` 和 `ui-preview`。命令行以 `cli` 模式启动，即使分发目录保留了 Qt 源码，也不加载该前端。服务声明中的 `ui` 表示能力池的调用范围，后台运行时也可以访问其中的会话和事件服务。
+入口在首次发现插件前调用 `configure(root, mode=...)`。Qt 插件的 `system_services.modes` 包含 `desktop`、`zero-desktop` 和 `ui-preview`。`zero-desktop` 通过两个 Zero 契约装配原生 Qt 与扩展宿主，见[独立预览与验证](zero-desktop.md)。命令行以 `cli` 模式启动，即使分发目录保留了 Qt 源码，也不加载该前端。服务声明中的 `ui` 表示能力池的调用范围，后台运行时也可以访问其中的会话和事件服务。
 
 `foundation` 提供线程、定时器及事件派发。Qt 入口负责安装事件循环适配器，由 `qt_frontend/session_client.py` 将会话事件转为 Qt 信号。无窗口入口依靠同一调度接口等待任务。需要更换客户端时，先看[前端协议和可选角色](frontend.md)。只处理会话的客户端通过 `session.command`、`session.state` 和 `session.events` 即可接入。
 
 ### 会话如何到达 IM
 
-1. `conversation_engine/services/__init__.py` 发布 `session.background`。窗口切换、聚焦和 `session.lifecycle` 由 `qt_frontend` 提供。后台会话可以独立于所有窗口运行。
+1. `session_service/services/__init__.py` 发布 `session.background`。窗口切换、聚焦和 `session.lifecycle` 由 `qt_frontend` 提供。后台会话可以独立于所有窗口运行。
 2. `system-im/services/__init__.py` 用 `pool.inject` 等待 `session.background`、`ui.events` 和 `plugin.config.read`，就绪后由网关管理平台连接。设置卡的重新挂载不需要重建连接。
 3. 平台插件声明所需的 `service.system-im:register_platform` 或 `service.system-im:send` 等具体操作。只有实际使用的操作才需要出现在清单里。
 4. 上游停用时，下游绑定先释放。依赖恢复后使用新一代服务。仅修改 Qt 外观时不重新发布会话和 IM 服务。
@@ -107,7 +139,7 @@ def apply(ctx):
 
 ### 社区插件接入 0.8.0
 
-新插件从 `drifox_zero.sdk` 导入公开类型，直接使用当前回调注入的 `ctx["capabilities"]`。没有回调上下文时，使用 `caps_for` 或 `pool_for` 指明调用入口。能力池中的 `agent.read` 是智能体管理器，`tool.execute` 是取得当前窗口执行器的工厂。
+新插件从 `drifox_zero.sdk` 导入公开类型，直接使用当前回调注入的 `ctx["capabilities"]`。没有回调上下文时，使用 `caps_for` 或 `pool_for` 指明调用入口。能力池中的 `agent.read` 是智能体管理器。使用 `engine.stack` 创建会话时由宿主绑定工具资源，插件不接触执行器。
 
 | 能力 | 入口 | 约束 |
 | --- | --- | --- |
@@ -128,7 +160,95 @@ def apply(ctx):
 
 发布者在 `register_ui` 内调用 `registry.publish_service(cap_id, pool_for(surface="ui"), instance, methods=(...), properties=(...))`。`methods` 列出可调用的方法，`properties` 列出可查询的属性。调用方可用 `caps_for("service.history-manager:history", surface="ui")` 获取操作入口，先检查是否可用，再调用 `history("refresh")`。组件卸载后旧入口失效，长期使用时用 `pool.inject` 订阅或在操作前重新取值。旧版 `register_service` 仅用于兼容没有迁移的 UI 扩展。
 
+## 桌面跨进程能力池
+
+桌面启动时，`backend_host` 通过 `system_services.launch_scopes` 注册生命周期。主进程的 Zero 从随包清单生成一份部署表，用 `socketpair` 将它交给 `--backend-worker`。在打包模式下复用当前可执行文件。两端各有本地注册表和调度器，部署表决定哪些实现对另一端可见。双方先接通调用，再启动后端插件。窗口关闭只撤销所属客户端，桌面进程退出时结束执行进程。
+
+桌面主进程负责加载、迁移和保存 `app.config`，并提交 `cache/app_state.json` 的修改。执行进程在启动插件之前通过 `service.foundation:preference_owner` 获取配置快照，再接收增量。执行进程的 `Settings.save()` 只提交改过的配置项和各项版本，主进程拒绝过期的同项修改，并返回当前值。模型选择等 LLM 配置变更会在保存前通知执行进程。同步元数据、账号绑定和凭据存储策略留在主进程。
+
+临时状态按键提交，读取时检查文件是否已替换。`save=False` 暂存的键在下一次保存时一起提交。独立 CLI 没有桌面连接，写入时与桌面共用文件锁，在锁内合并不同配置项，再原子替换文件。云同步合并、同步元数据落盘和本地备份恢复也使用同一配置文件锁。
+
+### 桌面存储归属
+
+桌面主进程在启动执行进程之前绑定客户端角色。只有执行进程可以打开会话库、迁移旧安装数据、维护 WAL 和写入正常退出标记。主进程通过 `service.session_storage:prepare` 确认就绪，通过 `queries` 和 `history` 获取按值传递的记录。断线后请求失败，客户端不会打开本地库。独立 CLI 和单进程嵌入场景由当前进程持有存储。
+
+常规桌面执行进程在 Qt 单实例检查通过后启动，重复启动仍只通知已有窗口；只有旧安装首次迁移需要在读取配置前完成。单实例开关关闭时保留多个桌面并行模式。各执行进程在数据目录旁登记由操作系统自动释放的租约，在同一短期文件锁下串行迁移和退出标记决策。前端最后一次提交仅负责刷盘，不写正常退出标记；最后一个正常结束且没有异常租约的执行进程才能写标记。异常退出留下租约，下一次无活跃执行进程的启动会清理旧租约并执行完整性检查。退出保留单实例锁直至执行进程收尾。此租约协调仅针对桌面执行进程，不改变独立 CLI 接入方式。
+
+历史、标题、置顶、项目、归档和导入导出操作在后端按会话 ID 或项目名执行。每条桌面连接订阅一次历史版本，窗口收到新版本后刷新投影。手动改名与用户编辑标记一起提交，迟到的自动标题不能覆盖手动标题。项目归档和导出读取完整成员列表，清理时在同一事务核对成员并删除关联记录。成员已变化或查询失败时保留项目，界面按后端返回的结果更新。
+
+插件的 `storage.db` 沿用原有授权和表名前缀检查。后端再次验证操作，前端无法取得连接或仓库对象。内置浏览器通过 `service.system-browser:library` 在后端维护独立的 `browser.db`，仅接受浏览器自己的书签、历史、下载、密码公开索引及路径请求。密码本体仍由系统钥匙串管理。
+
+运行 `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/plugins/test_storage_process.py` 验证桌面和执行进程。测试使用临时用户目录、两个窗口客户端和两次独立启动，检查前端 Python SQLite 连接、数据库文件访问、后端写入进程、版本通知、断线与重启后的数据。
+
+扩展宿主通过 service.foundation:file_transaction 合并插件配置。锁覆盖读取、合并和原子替换。不同进程修改不同键时，两边都能保留。配置迁移保留关闭的开关、零和空集合。损坏文件分别保留，写入失败时原文件保持不变。调用方修改读取结果后仍需显式提交。应用临时状态在读取失败时保留待写入项，下一次保存时重试。
+
+### 会话同步
+
+每个前端进程只转发一次 `session:turn_ended`。同进程运行时直接使用共享的总线和窗口动作队列。双进程回归运行 `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/plugins/test_process_consistency.py`，测试使用临时用户目录、桌面进程和实际的 `--backend-worker`。
+
+业务插件继续使用 `pool[能力名]` 或已声明的 `link`。调用可以嵌套，返回值可以含可撤销的操作。调用方和提供方都检查权限。数据按值传递，回调按引用传递。无需返回值的通知可用 `drifox_zero.application.notification` 标识。关闭分支会释放对端的作用域，提供者被替换后旧引用不能继续调用。断线时撤销远端注册，等待中的调用失败。当前桌面支持一个后端执行进程，连接丢失后需要重启桌面。
+
+重新扫描插件时，执行进程也会复核只在桌面加载的系统入口。已有连接只能保留启动清单与当前可信清单共同声明的能力。入口被禁用、清单无法读取或声明被撤回时，相应授权失效。团队状态上报失败时，桌面仍会继续停止和保存回复。
+
+会话存储的操作清单使用由字符串字面量构成的 `frozenset`，便于热加载器安全核对新旧声明。已打开的窗口在获取操作时检查当前清单，执行端在分派前再次检查。子代理过期任务的清理由存储所属进程调度。由旧版字符串分割声明切换到该格式时，需完整重启一次。
+
+本机 Qt 的会话成员查询使用仅包含 ID 的内部状态，不会为查询列表恢复已释放的历史，也不会把完整会话传入前端；仅当旧代后端尚不认识此操作时回退到原有列表。会话增量保留未发生变化的本地消息前缀，只复制新尾部；存在本地冲突时仍完整回填后端权威消息。版本跳跃继续请求全量快照。
+
+同一前端作用域的 `session.command`、`session.state` 和 `session.events` 共享已打开的会话。跨进程资源按连接、插件、界面和两端作用域代次区分。不同 `branch` 独立，撤权和释放仍按能力检查。连接关闭后禁止使用旧句柄。
+
+桌面与本地 API 通过 `session_service:connect` 连接同一个会话后端。请求明确区分 `command` 和 `state`。渲染对象不能在下一条无关命令中回写。通过 `edit_session` 提交具体操作，消息替换带客户端已确认的版本，只发送变化的尾部。遇到忙碌、会话切换或消息版本冲突时取回权威快照并拒绝本次修改。旧调用格式拒绝非空字段补丁。历史恢复按 ID 在工作进程读取，在途消息优先保留，模型和运行时选择采用历史记录。
+
+本地 HTTP API 显式建会话允许空消息落库；普通空快照保存仍被拒绝。HTTP 流尚未绑定时的停止或客户端断开会取消待执行请求，主线程未认领的超时操作不再迟到执行；已开始的流按明确的请求 ID 停止、过滤事件并释放，终态后的迟到片段不修改最终正文。已经被其他前端接管或正在执行的会话拒绝本地 API 重新接管；本地 API 单轮运行期间也拒绝其他前端替换 runner 或提交不同请求，同一会话可在该轮真正结束后继续操作。不同会话仍按全局并行槽位独立执行。SSE 的 complete 帧包含 ok 与 outcome，停止或失败不视为成功。删除和停止接口只有取得对应结果才返回成功。
+
+连接通过 `context_usage_by_id` 和 `delta_replay` 协商优化。后端保留最多 8 个连续增量，每个 JSON 包最多 64 KiB。前端先校验整条回放链的版本、会话与尾部偏移，忽略迟到的重复通知。缺包时只请求一次全量恢复。此处的版本属于窗口投影，与公开事件游标 `seq`、存储日志版本互相独立。
+
+消息日志追加的是版本变更，事件含替换位置、移除数量和新增消息引用。它支持显式删除、撤销、截断与归并，不能用作永久审计日志。普通桌面保存只指定当前会话和工作区信息，正文取自工作进程。旧存储端口拒绝用较短的快照覆盖较长的历史。排队的后台保存使用按会话发放的票据，新的保存、清空和删除使旧票据失效。执行端在用户消息加入时先提交提问，将流式片段追加到对应的版本，最终消息提交后清理已覆盖的片段。
+
+握手完成后，桌面以异步方式启动后端插件，同时准备窗口。需要回执的操作可用 `drifox_zero.application.submit(operation, done, *args, **kwargs)` 提交。远端操作按同一连接的发送顺序排队，完成或失败后由本地调度器将 Future 交给 `done`。本地实现可能立即完成。提交成功只代表已经发出，收到超时也不能据此自动重发。
+
+引擎调试时可用 `ProcessPool.channel.metrics()` 对比操作前后的累计计数。同步调用数和等待秒数为 `calls`、`wait_seconds`，其中所属主线程等待为 `owner_wait_seconds`。异步次数和耗时为 `async_calls`、`async_seconds`。发送量用 `frames` 和 `bytes` 统计，不记录消息正文。
+
+分发维护者将需要跨进程的契约放在所属管理插件的 `system_services.process_pool` 中。例如工具管理插件可以在 `exports.worker.runtime` 中列出 `service.tool_service:workspace`。由主进程提供的交互能力列在 `exports.host` 的对应调用面。返回服务对象的工厂还要在 `interfaces` 中声明允许调用的方法、信号或子接口。调用方无需登记对端地址，也不能通过任意属性名访问对象。
+
+随包扩展可用 `service_placement.location` 选择服务的执行位置，并在 `service_placement.exports` 中声明自己的服务接口，参见 `system-subagent`。用户目录中的清单不能扩大这个范围。未列入部署表的能力继续使用本地注册规则。独立语言插件的 `service_process`、网关的 HTTP 和 stdio 协议各自保留原有入口。
+
+## 如何调用下游插件的能力
+
+例如在终端工具中打开网页。终端使用 `tool_ctx["capabilities"]` 中的 `browser.open`，Qt 点击链接也请求 `browser.open`。交互管理插件只向当前有效的一个处理函数投递地址，并从调用上下文取得来源。浏览器按配置决定是否接管，只返回是否处理。调用方保留原来的系统打开方式，明确要求系统浏览器和独立认证的流程直接使用系统入口。文件树预览普通文件使用 `file.open` 和 `file:opener` 插槽，展示会话引用使用 `document.preview`，打开网页或 HTML 使用 `browser.open`。
+
+| 请求能力 | 提供方通过能力池取得的注册方法 | 请求来源 |
+| --- | --- | --- |
+| `browser.open` | `browser.register` | UI、工具 |
+| `document.preview` | `document.preview.register` | UI |
+
+提供方在其 UI 作用域内调用 `pool.inject(["browser.register"], lambda ready: ready["browser.register"](open_url))`。注册操作与使用操作分别授权，调用者无需知道提供方的插件名。卸载、撤权后旧处理函数失效，释放旧登记不会误删新登记。管理插件清单中的 `provides` 声明可审查的操作和允许的调用面。增加另一种浏览器只需取得同一个注册能力。增加全新的公共操作时，由负责该领域的管理插件定义操作契约，避免让一个通用转发方法代理所有权限。
+
+### 只读预览的数据契约
+
+`document.preview` 接受一个由字符串字段组成的对象。提供方在自己的界面中创建和释放文档，调用者不传控件、文档实例、窗口或回调。以下示例先显示占位文字，再用同一能力句柄提交一次正文。
+
+```python
+from uuid import uuid4
+
+preview = pool["document.preview"]
+key = uuid4().hex
+accepted = preview({
+    "op": "open", "id": key, "title": "会话摘录", "content_type": "text/plain",
+    "session_id": sid, "status": "当前摘录", "content": "正在读取…",
+})
+if accepted:
+    preview({"op": "update", "id": key, "content": text})
+```
+
+已有完整正文时可直接在 `open` 中提交。每次打开生成新 ID。`session_id` 和 `status` 可省略。延迟更新只能交给接受该请求的同一代提供者。文件树切换到其他文档后会丢弃旧更新。只有用户点击“打开原会话”时，文件树才通过 `session.focus(session_id=sid, reopen=True)` 请求当前前端导航。缺少该能力时仍可阅读文档。独立进程使用[会话协议](frontend.md#前端与后端的进程边界)取数据，自行渲染。
+
+### 启动入口
+
+主程序启动时，随包前端在自己的清单声明 `implements` 中的 `interaction.entries`、`interaction.entry.register` 权限和入口所需的启动模式。前端在注册回调里调用 `pool["interaction.entry.register"](mode, launch)`。管理插件通过 `contribute_all` 收集当次可用入口，重名报错，回调结束后写权限失效。独立 Zero 分发也可声明自己的直接启动入口。
+
 ## 在用户目录开发插件
+
+需要同时生成服务和 UI、试跑一批数据或接入其他语言时，从[用一个函数接上服务和卡片](managed-extensions.md#用一个函数接上服务和卡片)开始。
 
 在仓库根目录执行 `python cli.py plugin --help`。打包的命令行使用 `drifox plugin`。以下命令会新建一个带健康检查的普通服务插件。它发布 `service.echo-demo:ping`，调用返回 `"pong"`。
 
@@ -145,13 +265,13 @@ python cli.py plugin unlink ~/work/echo-demo
 - `link` 按宿主的数据目录解析规则在用户插件目录创建符号链接。源码运行默认使用当前工作目录下的 `.drifox/plugins/`，设置 `DRIFOX_DATA_DIR` 后使用其下的 `plugins/`。链接可能触发运行中宿主的文件监听。与系统插件重名或目标被占用时会拒绝操作。Windows 需要有创建符号链接的权限。
 - `unlink` 传入原始源码目录，只移除指向该目录的链接，保留源码和配置。
 - `check` 读取清单，校验宿主与 API 版本、能力名、组件和 Python 源码。检查 UI 和服务入口时还会检查同步注册函数。静态检查不会导入待测插件，也不验证外部依赖、设备环境或真实运行授权。默认有错误时返回非零退出码，`--strict` 同时将警告视为失败。
-- `test` 会在新的注册表中实际执行指定普通服务插件，检查首次加载、再次发布、注入依赖、声明的服务和资源释放。只对可信源码执行。独立服务会实际启动并检查换代。用 `--with-plugin DIR` 明确指定同级服务依赖，默认不扫描其他插件，也不自动提供真实的宿主能力。UI 插件可用 `preview` 离屏预览。参见[开发验证](managed-extensions.md#不安装插件也能验证)。
+- `test` 会在新的注册表中实际执行指定普通服务插件，检查首次加载、再次发布、注入依赖、声明的服务和资源释放。只对可信源码执行。独立服务会实际启动并检查换代。用 `--with-plugin DIR` 明确指定同级服务依赖，或在可信项目中用 `--with-deps` 解析清单的必需服务。`check` 和 `run` 也支持这两种选择。默认不扫描其他插件，也不自动提供真实的宿主能力。UI 插件可用 `preview` 离屏预览。参见[开发验证](managed-extensions.md#不安装插件也能验证)。
 
 ### 查能力和生成类型
 
 ```bash
 python cli.py plugin capabilities session --surface ui
-python cli.py plugin capabilities --owner conversation_engine --json
+python cli.py plugin capabilities --owner session_service --json
 python cli.py plugin inspect session.command
 python cli.py plugin inspect service.frontend-gateway:serve --json
 python cli.py plugin types --lang python > plugin_types.py
@@ -241,13 +361,22 @@ live_ui_builders = ("_setup_content", "_build_side_nav")
 live_ui_styles = (("_nav_search", "_nav_search_style"), ("_nav_frame", "_nav_frame_style"))
 ```
 
+在两个已加载模块中一起保存新函数和引用它的 `from .helper import format_title` 时，引擎会先安装导出，再绑定导入。若本批新增导入互相依赖，事务会在修改定义前停止。运行监控显示 `import_cycle` 对应的文件、行号和符号。可以把共用定义移到不依赖调用方的已加载模块，或者先单独保存导出。
+
+支持直接使用标准库的 `@contextmanager` 和 `@asynccontextmanager` 新增生成器函数或方法，也支持用有界整数、浮点数字面量的加减乘除和整除定义常量，例如 `BUFFER_LIMIT = 4 * 1024 * 1024`。同名但来自其他来源的装饰器不会被调用。默认参数可引用已导入的枚举成员。
+
 ### 多个文件一起保存时如何隔离失败
 
-默认整个插件的待处理变更一起提交或回滚。随包插件可以在清单顶层用 `reload_groups` 声明经过核对的独立文件组，组名映射到插件内相对路径列表。`reload_paths` 仍决定哪些文件触发更新。当前 Qt 前端登记了隔离视图、上下文用量、输入区和侧栏四组。比如 `loaders/isolated_ui.py` 更换基类被拒绝后，单独保存 `widgets/context_usage_ring.py` 可以刷新旧窗口，隔离视图仍保留上次可用的定义。
+默认整个插件的待处理变更一起提交或回滚。随包插件可以在清单顶层用 `reload_groups` 声明经过核对的独立文件组，组名映射到插件内相对路径列表。`reload_paths` 仍决定哪些文件触发更新。当前 Qt 前端登记了隔离视图、上下文用量、输入区、侧栏和卡片拖拽五组。比如 `loaders/isolated_ui.py` 更换基类被拒绝后，单独保存 `widgets/context_usage_ring.py` 可以刷新旧窗口，隔离视图仍保留上次可用的定义。
 
 - 同组文件一起提交。引擎沿已声明文件的旧版和候选版静态导入关系合并相关组，包括没有修改的中间文件。通过宿主属性、共享状态、注册表等方式关联的代码，需要维护者放进同一组。引擎无法从 Python 源码推断所有运行时依赖。
-- 手动整包刷新、涉及清单、服务入口或未分组文件的批次继续整体处理。缺少基线、声明冲突、发现星号导入或无法确认的动态导入、超过检查预算时也不拆分。
+- 同次保存涉及未分组文件时整批处理。手动整包刷新、涉及清单、服务或包入口、缺少基线、声明冲突或超过检查预算时也不拆分。
+- 若一组控件能在其他模块仍用旧版时独立运行，可把组名加入清单顶层的 `reload_independent_saves` 列表。之后单独保存该组时，其他组和未分组模块之前失败的改动可以继续等待。例如主窗口删除了已连接的方法，随后单独保存 `widgets/cards/card_dock_handle.py`，下一次拖拽就能使用新版预览，主窗口仍用原回调。
+- `qt_frontend` 还开启了 `"reload_independent_modules": true`。单独保存一个已跟踪的未分组普通模块时，可以暂缓无关的失败批次。已分组的模块仍服从原组规则。其他插件默认关闭该选项。
+- 上述独立保存要求新代码兼容旧调用方。引擎检查本组旧版和候选版经已声明成员到达的导入关系，不重新解析等待中的调用方。若本组依赖待修复的代码，发现星号导入、动态导入，或本组与其他文件上次在同一事务中失败，仍一起重试。
 - 独立组失败后，只在该组或关联组再次保存时重试，整包刷新也会重试。一次保存中若有新失败，其他可独立提交的组仍会完成。用 `plugin_inspect` 查看 `qt_frontend` 的 `detail.reload`。部分成功时 `state` 为 `partial`，`applied` 和 `pending` 分别列出本次通过和仍待修复的路径。每个成功的事务单独推进 `generation`。
+
+监听线程预先分析导入关系。引擎按包名与源码内容摘要复用最多 128 份静态导入名集合，不缓存语法树或模块对象。提交时仍核对磁盘内容。见[分组、桌面压力测试与 Cordis 4 对照](../../benchmarks/zero-qt-reload-windows.md)。
 
 ### 已打开窗口的字段和局部控件
 
@@ -282,11 +411,24 @@ capsule_layout.addWidget(host.probe_button)
 - 可在同一个已加载文件中新增简单的 Qt 子类，例如 `class QuickProbe(QPushButton)`，再用 `host.probe_button = QuickProbe()` 创建。允许的直接基类由随包插件的 `system_services.live_type_bases` 指定。类体支持普通方法、文档字符串、`pass`、简单字面量及清单 `live_descriptors` 登记的信号声明，不接受任意装饰器、自定义元类或其他类体调用。构造器仍会执行，避免在其中启动任务、写文件或连接长期存活的外部服务。
 - 单独新建文件、循环或条件分支生成控件、工厂函数和无法定位的布局不保证自动显示。需要运行排列逻辑时可用前文的 `mount_row`，需要业务状态交接时可用下文的迁移或重建协议。自动移除只处理本次运行中由布局更新创建的实例。
 
+要加一个搜索框，先从 `PyQt5.QtWidgets` 导入 `QLineEdit`，再把以下代码加到能定位已有布局的构建方法中。示例中的 `self.search_now` 应为宿主方法。
+
+```python
+self.search = QLineEdit(self)
+self.search.setPlaceholderText("查找")
+self.search.returnPressed.connect(self.search_now)
+layout.addWidget(self.search)
+```
+
+`QLineEdit`、`QPlainTextEdit` 和 `QTextEdit` 需要具名字段和空白初始内容。`QLineEdit` 支持将 `returnPressed`、`textEdited` 或 `editingFinished` 直接连接到宿主方法。保持构造、信号连接和所在布局不变时，修改提示或宽度、调整插入位置都会复用原对象，保留各窗口的草稿、选区和撤销记录。如果移除或重建会丢失任一窗口的非空草稿，这一批会回滚。
+
+已有 `refresh_live` 自行迁移布局的页面可以在类上声明 `live_ui_managed_layouts = ("_build_ui",)`。Qt 仍会更新展示属性，跳过这个方法的通用布局装配。回调要用 `undo` 登记恢复操作，避免两次创建同一组控件。可参考[插件设置页](../../plugins/qt_frontend/widgets/cards/settings/plugin_settings_page.py)。
+
 ### 重建有状态的控件
 
 [局部替换逻辑](../../plugins/qt_frontend/widgets/live_component.py) 沿 Qt 父链查找唯一持有该实例的字段。控件须是父控件布局的直接成员，可通过 `type(widget)(parent)` 创建，提供 `export_live_state()` 导出可深拷贝的业务数据，用 `restore_live_state(state)` 恢复并返回 `True`。符合条件时自动识别。上下文圆环、编码用量圆环和余额控件采用此方式。
 
-对简单叶控件，添加、删除或修改直接声明的 `pyqtSignal()` 或 `pyqtSignal(str)` 等信号会自动触发换类，不在旧类型上直接写描述符。支持未被遮蔽的 `str/int/float/bool/bytes/object` 参数；旧实例必须可以交接，不能安全替换时保留上一代。复杂类可显式升级 `LIVE_SCHEMA`，同样须满足控件交接协议。不要在模块外长期缓存旧类或旧控件引用。
+对简单叶控件，添加、删除或修改直接声明的 `pyqtSignal()` 或 `pyqtSignal(str)` 等信号会自动触发换类，不在旧类型上直接写描述符。支持未被遮蔽的 `str/int/float/bool/bytes/object/list/dict/tuple` 参数；旧实例必须可以交接，不能安全替换时保留上一代。复杂类可显式升级 `LIVE_SCHEMA`，同样须满足控件交接协议。不要在模块外长期缓存旧类或旧控件引用。
 
 构造器只有新增可迁移字段时保留旧实例，其他实质变化默认触发重建。需要维护子控件别名或额外信号时可显式绑定，例如思考强度按钮。
 
@@ -328,7 +470,9 @@ def refresh_live(self, *, undo):
     self.badge.setText(self.current_label())
 ```
 
-同一事务内有语法错误、回调报错或服务入口试载失败时，会还原引擎记录的定义和登记过的界面状态。修复问题文件后重新保存会重试关联变更。在文件顶部可以从已加载模块新增 `from … import …`，例如 `from PyQt5.QtWidgets import QPushButton`，在本次运行里新增的普通方法、函数、不可变字面量常量和此类导入，也可以通过还原源码撤回。如果程序已重新绑定该名称，热重载会保留运行中的绑定。引擎只读取现有模块字典，不调用动态属性。引入尚未加载的模块、替换已有导入、删除原有定义、改变类的基类、信号声明或不兼容的参数列表需要重新装载，涉及现有 Qt 对象时需要重启。已经执行的任意外部副作用无法撤销。
+同一事务内有语法错误、回调报错或服务入口试载失败时，会还原引擎记录的定义和登记过的界面状态。修复问题文件后重新保存会重试关联变更。在文件顶部可以从已加载模块新增 `from … import …`，例如 `from PyQt5.QtWidgets import QPushButton`，在本次运行里新增的普通方法、函数、不可变字面量常量和此类导入，也可以通过还原源码撤回。如果程序已重新绑定该名称，热重载会保留运行中的绑定。引擎只读取现有模块字典，不调用动态属性。[私有声明、缓存和简单辅助类](plugin-reload.md#可以原位发布的常见改动)可在检查通过后原位更新。未受管的新导入、替换已有导入、删除原有公开方法、改变已有类的基类或不兼容的参数列表通常需要重新装载。涉及现有 Qt 对象时，需要适配器支持状态交接或重启。已经执行的任意外部副作用无法撤销。
+
+类中重复定义同名方法时，清理已被覆盖且没有装饰器、默认值或中间引用的普通方法可以在线生效。若同时删掉启动时实际绑定的方法，回执会给出 `definition_removed`、原方法的限定名和**旧版**行号。恢复该定义后保存可以重试，确认要删除则重启应用。
 
 ## 验证
 
@@ -342,15 +486,32 @@ uv run python tools/verify_zero_reload.py --subagent --artifacts /tmp/drifox-sub
 uv run python tools/verify_zero_reload.py --mailbox --artifacts /tmp/drifox-mailbox
 uv run python tools/verify_zero_reload.py --history --artifacts /tmp/drifox-history
 uv run python tools/verify_zero_reload.py --stress --artifacts /tmp/drifox-stress
+uv run python -m tools.verify_zero_workflow --artifacts /tmp/drifox-workflow
+uv run pytest tests/ui/test_zero_development_workflow.py -m ui
 uv run pytest tests/ui/test_zero_live_reload.py tests/ui/test_zero_live_components.py -m ui
 QT_QPA_PLATFORM=offscreen uv run pytest tests/perf/test_zero_reload_focus.py -m perf -s
 ```
+
+[连续开发验收](../../tools/verify_zero_workflow.py)在临时分发副本启动离屏桌面和独立输入窗口。桌面、IM 与后台会话通过本机 HTTP 模型接收不同回复。模型在第 8 和第 24 帧设置同步点，让编辑与故障发生在回合内。窗口、监听器、插件宿主、服务进程、工具执行器和会话存储均走应用的实际路径。
+
+- 在已打开的主窗口新增槽，在同一批文件中添加工具栏搜索框、点击按钮、跨模块导入和实现。向独立视图和隔离服务同时注入故障，核对无关更新仍能生效且旧服务仍可调用。
+- 修复后模拟健康检查失败，再连续原子替换输入模块 12 次，核对两个窗口的最终宽度、独立草稿、选区和撤销记录。尝试移除有内容的搜索框，清空后撤回整个功能，核对五个 Qt 文件的磁盘版本和发布版本一致。
+- 可追加 `--showcase ../drifox-plugins2/plugins/showcase` 验证本机的成果展示社区插件，pytest 使用环境变量 `DRIFOX_TEST_SHOWCASE` 指定同一目录。仅复制该插件清单和工具入口到临时目录。A 版调用尚未结束时发布并调用 B 版，拒绝语法错误的 C 版，修复后再恢复原版。每次都校验工具实际返回的文件和类型。
+- `result.json` 中 `stages` 记录每一步看到的最近一次 Qt 热更新回执，`max_gap_after_ms` 是从该阶段到下一阶段之间的最大心跳间隔。`heartbeat_ms` 由 10 ms 定时器采样，包含流式渲染、文件通知、截图等开销，不能直接当作重载耗时。`rendered` 为真时还核对了 Servo 正文首尾与会话归属。截图和日志随 `--artifacts` 输出。
 
 单独运行 `test_zero_reload_focus.py` 可以测量一个能力提供者变更时对 4097 个池的影响，以及大文件重载时主线程提交耗时和 Qt 心跳间隔。大文件样本取自 `main_widget.py`，只更新临时模块末尾的探针常量，不执行原模块。端到端耗时从提交后台准备任务开始，不含文件监听。要测量保存到控件生效的时间，请看 `--stress` 生成的 `result.json` 中的 `input_reload`。
 
 单独运行 `tests/ui/test_zero_live_components.py` 可在隔离副本中复现隔离视图先报错、圆环新增字段和变更绘制、定时器变更触发重建、发布前健康检查失败以及两组先后恢复。测试还会在运行中加入新按钮，通过工具预览、点击、移动并撤回，验证前端重建回滚、连续重建和单控件重建，核对 Qt 像素、布局、信号、草稿撤销与重做、会话和后端身份。用 `--stream` 检查重建期间桌面、IM 与后台会话的流式输出和落盘结果，用 `--history` 检查原历史页能否继续交互。
 
-验证脚本只编辑临时分发副本。它从桌面入口启动离屏 Qt，等待真实文件事件，依次验证首窗保存、原始界面、只修改默认输入提示并还原、跨文件布局变化、新增辅助方法和按钮、只改常量后的按钮文案与点击、布局失败回滚、首次输入框更新、语法错误、修复重试、回调失败和还原。侧栏部分验证省略标签、提示、布局、样式与既有点击槽的更新，在按钮尺寸无效时检查回滚。设置页部分还会在输入搜索词后修改标题、导航按钮、搜索提示和样式，模拟样式回调出错，恢复源码并点返回按钮。输出包含各阶段截图和 `result.json`。脚本会直接读取窗口截图上的发送按钮像素，检查蓝色、橙色、紫色之间的变化和出错后的回滚。脚本同时检查窗口、输入控件、已挂载模块、后端、会话和 IM 作用域的身份，以及草稿、光标、撤销和信号行为。
+验证脚本只编辑临时分发副本。它从桌面入口启动离屏 Qt，等待真实文件事件，依次验证首窗保存、原始界面、只修改默认输入提示并还原、跨文件布局变化、新增辅助方法和按钮、只改常量后的按钮文案与点击、布局失败回滚、首次输入框更新、语法错误、修复重试、回调失败和还原。侧栏部分验证省略标签、提示、布局、样式与既有点击槽的更新，在按钮尺寸无效时检查回滚。脚本还模拟旧控件隐藏后继续抓取鼠标，在更新和回滚后从离屏顶层窗口点击侧栏与输入框，检查槽调用和输入焦点。设置页部分还会在输入搜索词后修改标题、导航按钮、搜索提示和样式，模拟样式回调出错，恢复源码并点返回按钮。输出包含各阶段截图和 `result.json`。脚本会直接读取窗口截图上的发送按钮像素，检查蓝色、橙色、紫色之间的变化和出错后的回滚。脚本同时检查窗口、输入控件、已挂载模块、后端、会话和 IM 作用域的身份，以及草稿、光标、撤销和信号行为。
+
+排查热更新后页面无法点击时，可按进程号比对日志里的 `[ReloadInput]`。重载后和关闭到后台前会记录三栏容器、模态框、弹出菜单、鼠标抓取者，以及标题栏、侧栏和输入框的 Qt 命中结果。macOS 还记录对应的原生视图类型。日志不含输入内容和指针坐标。网页切换文档时清理旧页对话框，有锚点的单选和多选下拉都使用非模态弹层。
+
+macOS 上若打开文件树时日志从 `shell=ready splitter=ready` 变成 `shell=native splitter=native`，应检查工作台子控件是否调用了 `QWidget.winId()`。这会让祖先和同级控件也创建原生视图，可能影响整个内容区的鼠标事件。文件树的菜单、树视图、搜索框和宿主共用一个事件过滤器，只有顶层 `QMenu` 显示后才通过已有的 `windowHandle()` 设置菜单底色。热更新不会撤销已创建的原生视图，验证修复时请从新进程开始。
+
+如果灰色遮罩已经显示，确认按钮和输入框却都点不动，可检查 `MaskDialogBase` 是否因同级原生控件获得了 `QWindow`。内嵌弹窗由遮罩拦截背景点击，`exec_()` 仍会等待结果。对这种子控件启用窗口级模态会阻断宿主的输入。独立弹窗保留 Qt 的窗口级模态。回归测试见 `tests/widgets/test_native_ui.py`，从窗口句柄投递鼠标事件才能覆盖这条路径。
+
+重载后两分钟内，窗口会核对点击和滚轮事件是否到达内容区控件。`delivered=False` 表示窗口收到了事件，但目标控件未收到。若五秒内两个不同的可用内容控件连续漏收鼠标按下，松开后会将三栏共同父控件隐藏并立即显示一次，保留主窗、会话和输入草稿。正常送达、单个按钮无响应或滚轮丢失不会触发恢复。恢复不会补点，也不会关闭模态框或抢走正在拖动的鼠标。
 
 要在已经打开的窗口中修改默认输入提示，可以编辑 `SendableTextEdit._DEFAULT_INPUT_TIP`。保存时控件会按当前宽度重新计算显示内容。团队收件人提示和正在轮播的提示继续使用各自的内容，草稿和光标位置保持不变。
 

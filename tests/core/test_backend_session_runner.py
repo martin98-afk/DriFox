@@ -13,10 +13,10 @@ import time
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import events as ev
-from plugins.conversation_engine.core.conversation.activity import ActivityState
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.session_events import events as ev
+from plugins.session_events.activity import ActivityState
+from plugins.session_backend.core.conversation.backend import ChatBackend
+from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
 
 
 class _FakeEngine:
@@ -247,6 +247,33 @@ def test_tool_location_uses_live_index_without_loading_streamed_messages(qapp, t
     assert full_reads == [("sess-b", False), ("sess-b", False)]
 
 
+def test_tool_location_outside_index_reads_only_current_header(qapp, tmp_path):
+    backend, _, _, _, _ = _make_backend()
+    path = tmp_path / "worktree"
+    path.mkdir()
+    header = {"project": "first", "worktree_path": str(path)}
+    calls = []
+
+    class History:
+        def peek_session_record(self, sid):
+            return None
+
+        def get_session_header(self, sid):
+            calls.append(sid)
+            return header.copy()
+
+        def get_session_by_session_id(self, *args, **kwargs):
+            pytest.fail("工具定位不应加载消息")
+
+    backend._history_manager = History()
+    assert backend.get_session_workdir("sess-b") == str(path)
+    header.update(project="second", worktree_path="", workdir=str(tmp_path))
+    assert backend.get_session_workdir("sess-b") == str(tmp_path)
+    assert backend.get_session_project("sess-b") == "second"
+    assert backend.get_session_project("foreign") == "默认项目"
+    assert calls == ["sess-b"] * 3
+
+
 class _FakeHistory:
     def __init__(self) -> None:
         self.updated: list = []
@@ -289,6 +316,8 @@ def test_runner_context_usage_is_session_owned_and_survives_without_ui(qapp, exi
     background.add_user_message("start")
     engine.emit("context_updated", 342189, 522500, True)
     assert seen[-1]["type"] == ev.CONTEXT_UPDATED and seen[-1]["from_api"]
+    engine.emit("context_updated", 125, 522500, False)
+    engine.emit("context_updated", 0, 522500, True)
     assert background.last_api_prompt_tokens == 342189
     assert background.last_api_message_count == 1 and background.last_api_prompt_from_usage
     assert foreground.last_api_prompt_tokens == 0
@@ -344,7 +373,8 @@ def test_runner_persist_falls_back_to_save_session(qapp):
     assert hm.saved and hm.saved[-1][1].get("session_id") == "sess-a"
 
 
-def test_runner_persistence_runs_off_ui_thread_and_coalesces_snapshots(qapp):
+@pytest.mark.parametrize("include_request_id", [False, True])
+def test_runner_persistence_runs_off_ui_thread_and_coalesces_snapshots(qapp, include_request_id):
     backend, svc, sa, sb, engines = _make_backend()
 
     class _BlockingHistory(_FakeHistory):
@@ -367,8 +397,14 @@ def test_runner_persistence_runs_off_ui_thread_and_coalesces_snapshots(qapp):
     setattr(backend, "_history_manager", hm)
     backend.send_to_session("sess-a", "hi", session=sa)
     engine = engines["sess-a"]
-    terminal_events: list[tuple[str, str]] = []
-    backend.set_session_terminal_hook(lambda sid, event: terminal_events.append((sid, event)))
+    rid = svc.snapshot("sess-a")["request_id"]
+    assert rid
+    terminal_events = []
+    if include_request_id:
+        backend.set_session_terminal_hook(lambda sid, event, request: terminal_events.append((sid, event, request)),
+                                          include_request_id=True)
+    else:
+        backend.set_session_terminal_hook(lambda sid, event: terminal_events.append((sid, event)))
 
     ui_thread_id = threading.get_ident()
     started = time.monotonic()
@@ -382,7 +418,8 @@ def test_runner_persistence_runs_off_ui_thread_and_coalesces_snapshots(qapp):
     assert terminal_events == [], "terminal callback must wait for the final snapshot to persist"
 
     hm.release_first_write.set()
-    assert _wait_until(lambda: terminal_events == [("sess-a", "stream_finished")])
+    expected = ("sess-a", "stream_finished", rid) if include_request_id else ("sess-a", "stream_finished")
+    assert _wait_until(lambda: terminal_events == [expected])
     assert [thread_id for thread_id in hm.write_threads if thread_id == ui_thread_id] == []
     assert len(hm.updated) == 2, "queued intermediate snapshots should collapse to the newest session state"
     assert hm.updated[-1][1][-1]["content"] == "latest"
@@ -447,12 +484,12 @@ def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qa
     from pathlib import Path
     from shutil import copyfile
 
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
+    from plugins.tool_backend.execution.resources import ToolResources
     from drifox_zero.capabilities.registry import CapabilityRegistry
-    from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
+    from plugins.tool_backend.loaders.plugin_tool_loader import PluginToolWatcher
     from plugins.extension_host.managers.plugin_manager import PluginManager
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
-    from plugins.session_storage.utils.history_manager import HistoryManager
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
+    from plugins.storage_backend.utils.history_manager import HistoryManager
 
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
@@ -484,17 +521,12 @@ def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qa
     watcher = PluginToolWatcher(registry, roots=[root])
     assert watcher.reload_plugin(plugin_name)
     assert {tool.name for tool in registry.list()} == {"create_thread", "read_thread", "wait_threads"}
-    executor = ToolExecutor(workdir=str(tmp_path), backend=backend)
+    executor = ToolResources(workdir=str(tmp_path), backend=backend)
 
     def invoke(name, owner=source, **kwargs):
         tool = registry.get(name)
         assert tool is not None and tool.group == "子代理"
-        return executor.execute(
-            name,
-            kwargs,
-            trigger_hooks=False,
-            hook_context={"session_id": owner.session_id, "_expected_entry": tool, "_cancelled": lambda: False},
-        )
+        return executor.bind(name, context={"session_id": owner.session_id, "_expected_entry": tool, "_cancelled": lambda: False})(kwargs)
 
     created = invoke("create_thread", title="独立验证", prompt="检查日志")
     assert created.success
@@ -573,7 +605,7 @@ def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qa
 def test_independent_worktree_uses_source_head_and_leaves_source_changes(tmp_path):
     import subprocess
 
-    from plugins.conversation_engine.core.conversation.delegated_threads import _create_worktree
+    from plugins.session_backend.core.conversation.delegated_threads import _create_worktree
 
     def git(*args):
         return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()

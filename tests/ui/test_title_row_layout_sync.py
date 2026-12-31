@@ -32,10 +32,17 @@ def test_title_row_right_edge_repositions_within_resize_event(ui_session, qtbot,
 
     was_visible = tm.is_workbench_visible()
     old_title = edit.text()
-    tm.set_workbench_visible(True, animate=False)
-    qtbot.wait(100)
-    sizes = tm._splitter.sizes()
+    original_size = tm.size()
+    original_widths = tm._splitter.sizes()
     try:
+        # 最大化测试还原后可能只剩 800px，工作台已到最小宽度，无法再收起 150px。
+        tm.resize(max(1480, tm.width()), tm.height())
+        tm.set_workbench_visible(True, animate=False)
+        tm._set_wb_width_now(520)
+        qtbot.wait(100)
+        sizes = tm._splitter.sizes()
+        assert sizes[2] >= tm._workbench_frame.minimumWidth() + 150
+
         # macOS 的真实标题栏只覆盖左侧栏，直接切换 _is_mac 会把整行都当作右边距。
         # 模拟收起尾段，固定 Windows 按钮组左缘，让标题行起始时已进入避让范围。
         left = header.mapTo(tm, QPoint(header.width() - 24, 0)).x()
@@ -61,6 +68,7 @@ def test_title_row_right_edge_repositions_within_resize_event(ui_session, qtbot,
             assert btn_right() == after_no_pump, "控件在下一轮布局后位置又漂移"
     finally:
         edit.setText(old_title)
-        tm._splitter.setSizes(sizes)
         tm.set_workbench_visible(was_visible, animate=False)
+        tm.resize(original_size)
+        tm._splitter.setSizes(original_widths)
         header._sync_top_pad()

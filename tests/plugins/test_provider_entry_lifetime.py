@@ -6,8 +6,8 @@ import pytest
 
 from drifox_zero.capabilities.pool import CapabilityDenied
 from drifox_zero.capabilities.registry import CapabilityRegistry
-from plugins.conversation_engine.loaders import provider_loader as loader
-from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+from plugins.model_backend.loaders import provider_loader as loader
+from plugins.model_backend.registries.provider_registry import ProviderRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 _NAME = "entry-lifetime"
@@ -16,7 +16,7 @@ _NAME = "entry-lifetime"
 def _entry(name, version, fail=""):
     return f"""
 from drifox_zero.sdk import pool_for
-from plugins.conversation_engine.registries.provider_registry import ProviderDef
+from plugins.model_backend.registries.provider_registry import ProviderDef
 
 def view():
     return pool_for(surface="tool")

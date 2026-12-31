@@ -1,4 +1,5 @@
 ---
+display_name: 探索代码库
 description: 快速代码探索智能体，用于深入分析代码库、探索项目结构，理解代码逻辑。只能读取文件，不能修改。
 mode: subagent
 hidden: false

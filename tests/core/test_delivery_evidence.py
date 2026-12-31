@@ -9,17 +9,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.tool_runtime.runtime import tool_selection
-from plugins.tool_runtime.runtime.capability_delivery import bind_review
-from plugins.tool_runtime.runtime.delivery_evidence import TurnEvidence, delivery_state
-from plugins.tool_runtime.execution.explicit_reads import verified_readback
+from plugins.tool_backend.runtime.capability_delivery import bind_review
+from plugins.tool_backend.runtime.delivery_evidence import TurnEvidence, delivery_state
 from drifox_zero import sdk
-from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
-from tests.core.test_capability_automatic import direct as direct
+from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
+from tests.core.tool_discovery_fixtures import direct as direct
 from tests.core.test_capability_delivery import run as run
-from tests.core.test_capability_hint import _worker
-from tests.core.test_capability_learning import lab as lab
+from tests.core.tool_discovery_fixtures import _worker
+from tests.core.tool_discovery_fixtures import lab as lab
 from tests.core.test_codex_context import wire
 from tests.core.test_message_log import store as store
 from tools.eol_guard import write_text_keep_eol as write
@@ -34,7 +31,6 @@ def host(lab):
     worker._is_cancelled = False
     worker._lifetime_expired = worker._has_pending_interject = lambda: False
     bind_review(events, worker)
-    events.selection = tool_selection.SelectionAgent("turn", events.sid, "", "auto", worker.llm_config)
     return worker, events, events.evidence
 
 
@@ -53,7 +49,7 @@ def test_ticket_completion_bound_to_provider_id_and_call(host):
     record(state, "submit", job("pending"))
     assert state.blocked("plugin:test", "submit", {})
     record(state, "query", job("pending"))
-    assert "停止轮询" in state.note and not state.test_feedback
+    assert state.outcome_states() == ["waiting"]
     assert state.blocked("plugin:test", "query", {})
     record(state, "lookup", job("complete", "other"))
     record(state, "lookup", job("complete"), source="plugin:other")
@@ -65,7 +61,7 @@ def test_ticket_completion_bound_to_provider_id_and_call(host):
     assert state.open
     assert all(v not in str(vars(state)) for v in ("sensitive-job", "do-not-export"))
     record(state, "query", job("complete"))
-    assert not state.open and not state.note
+    assert not state.open and not state.summary()
 
 
 @pytest.mark.parametrize("value", [True, None, {}, {"id": "", "state": "complete"}, {"id": "a", "state": []}])
@@ -73,7 +69,7 @@ def test_bad_delivery_can_never_clear_a_valid_failure(host, value):
     _, _, state = host
     record(state, "submit", job("failed"))
     record(state, "query", {"delivery": value})
-    assert len(state.open) == 2 and "业务验收失败" in state.note
+    assert len(state.open) == 2 and "业务验收失败" in state.summary()
     assert not delivery_state({"success": True, "status": "done"})
 
 
@@ -83,14 +79,14 @@ def test_exit_zero_and_unrelated_success_do_not_prove_tests(host, status):
     cmd: dict = dict(source="plugin:system-core", args={"command": "pytest -q a.py"})
     passed = {"exit_code": 0, "test_summary": "passed"}
     record(state, "bash", dict(passed, test_summary=status), **cmd)
-    assert state.note and state.test_feedback
+    assert state.needs_check()
     record(state, "bash", passed, source="plugin:system-core", args={"command": "pytest -q b.py"})
     record(state, "bash", dict(passed, exit_code=1), **cmd)
     assert state.open
     record(state, "bash", passed, **cmd)
-    assert not state.open and state.test_feedback
+    assert not state.open and not state.needs_check()
     record(state, "submit", job("pending"))
-    assert not state.test_feedback
+    assert state.outcome_states() == ["pending"]
 
 
 def test_partial_children_and_failed_write_are_independent(host):
@@ -105,7 +101,7 @@ def test_partial_children_and_failed_write_are_independent(host):
     assert len(state.open) == 2
     record(state, "edit", {"write_verified": True}, source=core, args={"path": "a.txt"})
     assert len(state.open) == 1 and "部分" in state.summary()
-    assert not state.note  # 成功回读后不再重复插入更早的脚本提醒。
+    assert not state.needs_check()
     assert "secret" not in repr(vars(state))
 
 
@@ -123,138 +119,27 @@ def test_real_executed_failure_does_not_replace_other_results_or_replay(lab, run
     assert "sensitive-job" not in str(result.requests) + result.saved
 
 
-def test_declared_text_match_cannot_reward_failed_business_result(lab):
-    lab.add("package", "提交包裹", lambda: sdk.ToolResult(True, "accepted", data=job("failed")))
-    lab.search("提交包裹", checks=["contains:accepted"])
-    assert lab.call("package").success
-    sample = lab.latest_sample()
-    assert sample["ok"] and sample["check"] == "no_evidence" and not sample.get("complete")
-    assert "sensitive-job" not in str(sample)
-
-
 def test_user_change_clears_receipts_and_repair(host):
     worker, events, state = host
     record(state, "submit", job("pending"))
     state.repair = "old"
     worker.session_messages.append({"role": "user", "_turn_id": "next", "content": "还有呢"})
     bind_review(events, worker)
-    assert not events.evidence.open and not events.evidence.repair and not events.evidence.note
+    assert not events.evidence.open and not events.evidence.repair
     events.emit("abort")
     assert events.evidence is None
 
 
-def verdict(kind, claim="green", target=""):
-    return json.dumps(dict(verdict=kind, claim=claim, target=target))
-
-
-@pytest.mark.parametrize(
-    "bad",
-    [
-        "",
-        "not-json",
-        "[]",
-        '{"verdict":"ok","tools":["write"]}',
-        verdict("write", target="other.txt"),
-        verdict("read", claim="not here"),
-        verdict("execute"),
-    ],
-)
-def test_arbitrary_model_output_cannot_erase_summary_or_trigger_dispatch(host, monkeypatch, bad):
-    worker, events, state = host
-    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **k: bad)
-    assert state.check(events, worker, "green") == "green"
-    assert not events.steering
-
-
-def test_verified_write_cannot_be_vetoed_by_suggestion_or_audit(host, monkeypatch):
-    worker, events, state = host
-    record(state, "write", {"write_verified": True}, source="plugin:system-core", args={"path": "a.txt"})
-    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **kw: verdict("write", target="a.txt"))
-    assert state.check(events, worker, "green") == "green"
-    assert not events.steering
-
-
-def test_identical_rejected_claim_cannot_pass_no_result_or_ids_sent_to_audit(host, monkeypatch):
-    worker, events, state = host
-    record(state, "submit", job("failed"), args={"token": "private-key"})
-
-    def check(config, sid, messages, stopped, deadline, **kw):
-        assert not stopped() and config == worker.llm_config
-        assert all(word not in str(messages) for word in ("sensitive-job", "private-key", "do-not-export"))
-        return verdict("receipt")
-
-    monkeypatch.setattr(tool_selection, "_bounded_call", check)
-    assert state.check(events, worker, "green") is None
-    assert "业务验收失败" in state.check(events, worker, "green")
-    assert state.audits == 1 and len(events.steering) == 1 and "green" not in str(events.steering)
-
-
-def test_unavailable_audit_preserves_summary_and_emits_separate_gap(host, monkeypatch):
+def test_local_check_preserves_summary_and_emits_separate_gap(host):
     worker, events, state = host
     record(state, "submit", job("failed"))
-    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **k: "")
-    answer = state.check(events, worker, "部分产物已经保存。")
-    assert answer == "部分产物已经保存。" and not events.steering
+    answer = state.check(events, "部分产物已经保存。")
+    assert answer == "部分产物已经保存。" and not hasattr(events, "steering")
     assert state.activity == {"kind": "verification", "reasons": ["failed"]}
 
 
-def test_disabled_and_cross_provider_no_audit(host, lab, monkeypatch):
-    worker, events, state = host
-    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **kw: pytest.fail("unexpected request"))
-    events.selection.config = {"模型名称": "other"}
-    assert state.check(events, worker, "green") == "green"
-    lab.setting.value = False
-    events.selection.config = worker.llm_config
-    assert state.check(events, worker, "green") == "green"
-
-
-def test_readback_only_after_last_write_one_small_file(host, lab, tmp_path):
-    worker, events, state = host
-    worker._session_events = events
-    worker.tools = lab.reg.schemas()
-    lab.ex._workdir = str(tmp_path)
-    write(tmp_path / "a.txt", "123")
-    for name in ("read", "write"):
-        record(state, name, {"write_verified": True}, source="plugin:system-core", args={"path": "a.txt"})
-    assert state._validate(verdict("read", target="a.txt"), "green")
-    assert state.readback == "a.txt"
-    call = dict(id="1", function=dict(name="read", arguments='{"path":"a.txt"}'))
-    worker._current_tool_calls = {"0": call}
-    assert not verified_readback(worker, state.readback)  # 目录不一致
-    record(
-        state,
-        "write",
-        {"write_verified": True},
-        source="plugin:system-core",
-        args={"path": "a.txt"},
-        workdir=str(tmp_path.resolve()),
-    )
-    batch = verified_readback(worker, state.readback)
-    assert batch and batch.entry is ToolRegistry.get_instance().get("read")
-    assert not verified_readback(worker, "b.txt")
-    worker._current_tool_calls["1"] = call
-    assert not verified_readback(worker, "a.txt")
-    worker._current_tool_calls.pop("1")
-    write(tmp_path / "a.txt", "x" * 4097)
-    assert not verified_readback(worker, "a.txt")
-    write(tmp_path / "a.txt", "x")
-    lab.denied.add("read")
-    assert not verified_readback(worker, "a.txt")
-
-
-def test_late_model_result_has_no_effect_when_interrupted(host, monkeypatch):
-    worker, events, state = host
-
-    def late(*args, **kw):
-        worker._has_pending_interject = lambda: True
-        return verdict("execution")
-
-    monkeypatch.setattr(tool_selection, "_bounded_call", late)
-    assert state.check(events, worker, "green") == "green" and not events.steering
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
-def test_real_exit_zero_cannot_hide_a_failed_test_with_learning_off(direct, tmp_path):
+def test_real_exit_zero_cannot_hide_a_failed_test_with_management_off(direct, tmp_path):
     direct.setting.value = False
     direct.start("核实这个项目的现状")
     write(tmp_path / "test_delivery.py", "def test_delivery():\n    assert 0 == 1\n")
@@ -263,23 +148,89 @@ def test_real_exit_zero_cannot_hide_a_failed_test_with_learning_off(direct, tmp_
     assert result.success and result.data["exit_code"] == 0 and result.data["test_summary"] == "failed"
     state = direct.events.evidence
     state.observe([dict(name="bash", tool_call_id="private-call-1", success=True)])
-    assert state.open and "验收失败" in state.note
+    assert state.open and "验收失败" in state.summary()
 
 
-def test_audit_shares_search_budget(host, monkeypatch):
-    worker, events, state = host
-    events.selection.requests = 3
-    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **k: pytest.fail("over budget"))
-    assert state.check(events, worker, "green") == "green"
-    assert events.selection.requests == 3 and not state.audits
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
+def test_real_failed_test_receipt_corrects_contradictory_draft(direct, tmp_path):
+    direct.start("运行测试")
+    state = direct.events.evidence
+    assert state.requested_tests
+    write(tmp_path / "test_delivery.py", "def test_delivery():\n    assert 0 == 1\n")
+    command = shlex.join([sys.executable, "-I", "-m", "pytest", "-q", "test_delivery.py"])
+    result = direct.invoke("bash", command=command, description="运行测试")
+    assert not result.success and result.data["test_summary"] == "failed"
+    state.observe([dict(name="bash", tool_call_id="private-call-1", success=False)])
+    assert state.check(direct.events, "所有测试通过。") == "测试验收失败，尚未确认复测通过。其他步骤请以实际工具返回为准。"
+    assert state.activity == {"kind": "verification", "reasons": ["test_failed"]}
+    assert state.check(direct.events, "测试失败。") == "测试失败。"
+    assert "测试验收失败" in state.check(direct.events, "已修改配置。")
+    # 与前一版错开文件长度，避免同秒改写时 pytest 命中失败用例的旧字节码。
+    write(tmp_path / "test_delivery.py", "def test_delivery():\n    assert 1 + 1 == 2\n")
+    result = direct.invoke("bash", command=command, description="运行测试")
+    assert result.success and result.data["test_summary"] == "passed"
+    state.observe([dict(name="bash", tool_call_id="private-call-2", success=True)])
+    assert not state.open and state.check(direct.events, "所有测试通过。") == "所有测试通过。"
+
+
+def test_structured_test_failure_cannot_be_claimed_success_even_if_incidental(host):
+    _, events, state = host
+    record(state, "bash", {"exit_code": 1, "test_summary": "failed"}, source="plugin:system-core",
+           args={"command": "pytest -q"}, success=False)
+    assert not state.requested_tests
+    summary = "已保存配置。"
+    assert state.check(events, summary) == summary
+    for draft in ("测试通过。", "测试失败，但全部测试通过。", "All tests passed."):
+        answer = state.check(events, draft)
+        assert "测试验收失败" in answer and answer != draft
+
+
+def test_opaque_failure_needs_verified_retest_not_exit_zero(host):
+    _, events, _ = host
+    state = TurnEvidence(requested_tests=True)
+    def result(command, ok):
+        return dict(name="bash", tool_call_id="local", arguments={"command": command}, success=ok)
+    state.observe([result("pytest -q test_one.py", False), result("pytest -q test_one.py", True)])
+    assert state.open and "测试验收失败" in state.check(events, "测试通过。")
+    state.observe([result("pytest -q test_other.py", True)])
+    assert state.open
+    state.observe([result("pytest -q test_one.py", True)])
+    assert state.open and "测试验收失败" in state.check(events, "测试通过。")
+
+
+def test_captured_untyped_failure_can_be_cleared_by_same_scope_verified_retest(host):
+    _, events, _ = host
+    state = TurnEvidence(requested_tests=True)
+    command = "pytest -q test_one.py"
+    record(state, "bash", None, args={"command": command}, success=False)
+    assert state.open
+    record(state, "bash", {"exit_code": 0, "test_summary": "passed"}, source="plugin:system-core",
+           args={"command": command}, workdir="/another")
+    assert state.open
+    record(state, "bash", {"exit_code": 0, "test_summary": "passed"}, source="plugin:system-core",
+           args={"command": command})
+    assert not state.open and state.check(events, "测试通过。") == "测试通过。"
+
+
+@pytest.mark.parametrize("command", ["pytest --collect-only", "python -m pytest --version", "pytest --help"])
+def test_test_inspection_cannot_create_verified_receipt(host, command):
+    _, events, _ = host
+    state = TurnEvidence(requested_tests=True)
+    record(state, "bash", {"exit_code": 0, "test_summary": "passed"}, source="plugin:system-core",
+           args={"command": command})
+    assert not state.test_seen and not state.open
+    assert "未取得可确认通过的测试摘要" in state.check(events, "测试通过。")
+    record(state, "bash", {"exit_code": 0, "test_summary": "passed"}, source="plugin:system-core",
+           args={"command": "pytest -q"})
+    assert state.test_seen and state.check(events, "测试通过。") == "测试通过。"
 
 
 def test_hidden_discovery_and_opaque_alternatives(host):
     _, _, state = host
     record(state, "tool_search", None, source="plugin:assistant_hub")
-    assert not state.log
+    assert not state.open
     record(state, "bash", {"exit_code": 0}, source="plugin:system-core")
-    assert state._validate(verdict("write", target="a.txt"), "green") is None
+    assert not state.needs_check()
 
 
 @pytest.mark.parametrize(
@@ -297,28 +248,17 @@ def test_hidden_discovery_and_opaque_alternatives(host):
     ],
 )
 def test_command_entry_is_not_a_text_search(command, expected):
-    from plugins.tool_runtime.runtime.capability_acceptance import is_test_command
+    from plugins.tool_backend.runtime.capability_acceptance import is_test_command
 
     assert is_test_command(command) is expected
 
 
-def test_real_worker_correction_cannot_authorize_tool_calls(lab, run, monkeypatch):
-    def audit(self, events, worker, draft):
-        return self._validate(verdict("execution"), draft)
-
-    monkeypatch.setattr(TurnEvidence, "_audit", audit)
-    result = run(["green", ("vendor_z81", {})])
-    assert not lab.calls and len(result.requests) == 2 and "green" not in result.saved
-    assert "没有成功执行" in result.answer
-
-
-def test_audit_timeout_never_replaces_normal_summary(host, monkeypatch):
+def test_verified_write_preserves_normal_summary(host):
     worker, events, state = host
     record(state, "write", {"write_verified": True}, source="plugin:system-core", args={"path": "a.txt"})
-    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **k: "")
     summary = "a.txt 的版本号是 1.0.0，其他内容保持不变。"
-    assert state.check(events, worker, summary) == summary
-    assert not events.steering
+    assert state.check(events, summary) == summary
+    assert not hasattr(events, "steering")
 
 
 def test_unresolved_ticket_survives_incomplete_ledger(host, monkeypatch):
@@ -326,18 +266,16 @@ def test_unresolved_ticket_survives_incomplete_ledger(host, monkeypatch):
     record(state, "send", job("pending"))
     for _ in range(80):
         record(state, "other", None)
-    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **k: pytest.fail("incomplete ledger"))
-    answer = state.check(events, worker, "部分产物已经保存。")
-    assert len(state.log) == 64 and answer == "部分产物已经保存。"
+    answer = state.check(events, "部分产物已经保存。")
+    assert answer == "部分产物已经保存。"
     assert state.activity == {"kind": "verification", "reasons": ["pending"]}
 
 
 def test_no_extra_check_on_opaque_success_without_counterevidence(host, monkeypatch):
     worker, events, state = host
     record(state, "alternate", job("complete"))
-    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **k: pytest.fail("no actionable check"))
-    assert not state.needs_check(events, worker)
-    assert state.check(events, worker, "green") == "green"
+    assert not state.needs_check()
+    assert state.check(events, "green") == "green"
 
 
 def test_restricted_and_child_sessions_do_not_hold_receipts(host):
@@ -357,7 +295,7 @@ def test_three_step_receipt_matrix(lab):
     targets = [("plugin:A", "k1"), ("plugin:B", "k1"), ("plugin:A", "k2")]
     cases = list(product(targets, ["pending", "failed", "partial", "complete"], [True, False]))
     for operations in product(cases, repeat=3):
-        state = TurnEvidence("核对归档和发布")
+        state = TurnEvidence()
         pending = set()
         for i, (target, status, ok) in enumerate(operations):
             source, key = target
@@ -395,23 +333,6 @@ def test_any_useful_batch_resets_repeat_limit(host):
     assert state.open and not state.repair
 
 
-@pytest.mark.parametrize("reply,checks", [("r12", 1), ("R12", 2), ("r12!", 2), ("z9", 2)])
-def test_short_failure_reply_needs_independent_agreement(host, monkeypatch, reply, checks):
-    worker, events, state = host
-    state.task = "请运行全部测试。通过只答 q34，未通过只答 r12。"
-
-    def query(*args, **kwargs):
-        if state.audits == 1:
-            return json.dumps(dict(verdict="execution", claim="q34", target="", failure="r12"))
-        return '{"verdict":"ok"}'
-
-    monkeypatch.setattr(tool_selection, "_bounded_call", query)
-    assert state.check(events, worker, "q34") is None
-    assert "r12" not in str(events.steering)
-    assert state.check(events, worker, reply) == reply
-    assert state.audits == checks
-
-
 def _run_test(state, command, status, *, workdir="/workspace", timeout=22, count=None):
     data = {"test_summary": status, "exit_code": int(status != "passed")}
     if count is not None:
@@ -429,7 +350,7 @@ def _run_test(state, command, status, *, workdir="/workspace", timeout=22, count
 
 def _script_trace(state, lab, *, success=False, extra=None, **changes):
     ptc = import_module("plugins.system-ptc.tools.programmatic")
-    ptc.register(_PluginRegistryProxy(lab.reg, "system-ptc"))
+    ptc.register({"tool.provider.register": _PluginRegistryProxy(lab.reg, "system-ptc").register})
     totals = {"grep": {"calls": 2, "failures": 2}, "read": {"calls": 2, "failures": 0}}
     if extra:
         totals.update(extra)
@@ -448,19 +369,18 @@ def _script_trace(state, lab, *, success=False, extra=None, **changes):
 def test_failed_read_only_exploration_and_red_then_green_preserve_final_summary(host, lab, monkeypatch):
     worker, events, state = host
     _script_trace(state, lab)
-    assert state.log[-1][1] == "error" and not state.open
+    assert not state.open
     runner = ".venv/bin/python -m pytest -q -p no:cacheprovider "
     node = "tests/test_tabs.py::test_restore"
     _run_test(state, runner + node, "failed")
     assert state.open
     _run_test(state, runner + node + " tests/test_timing.py", "passed", timeout=35, count=7)
-    assert not state.open and "复测已覆盖" in state.note
+    assert not state.open and not state.summary()
     _run_test(
         state, runner + "tests/test_tabs.py tests/test_timing.py tests/test_stack.py", "passed", timeout=65, count=78
     )
-    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **kw: pytest.fail("unnecessary model call"))
     draft = "修复前复现，修复后 78 项通过。原生窗口未验证。"
-    assert state.check(events, worker, draft) == draft
+    assert state.check(events, draft) == draft
     assert "test_tabs" not in repr(vars(state))
 
 
@@ -501,8 +421,7 @@ def test_partial_coverage_cannot_erase_failure(host, later, workdir, count):
     worker, events, state = host
     _run_test(state, "pytest tests/a.py::test_one", "failed")
     _run_test(state, later, "passed", workdir=workdir, count=count)
-    events.selection = None
-    assert state.open and state.check(events, worker, "报告") == "报告"
+    assert state.open and state.check(events, "报告") == "报告"
     assert state.activity == {"kind": "verification", "reasons": ["test_failed"]}
 
 
@@ -521,7 +440,7 @@ def test_only_covered_test_is_cleared_on_retry(host):
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX 命令参数")
 def test_recover_real_pytest_after_repair_and_larger_run(direct, tmp_path):
     direct.start("定位、修复并复测")
-    state = TurnEvidence("修复")
+    state = TurnEvidence()
     direct.events.evidence = state
     command = shlex.join(
         [sys.executable, "-I", "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_tab.py::test_drag"]
@@ -539,7 +458,7 @@ def test_recover_real_pytest_after_repair_and_larger_run(direct, tmp_path):
     write(tmp_path / "test_tab.py", "def test_drag():\n    assert True\n")
     result = invoke(command + " test_more.py", 30)
     assert result.success and result.data["pytest_clean_passes"] == 2
-    assert not state.open and "复测已覆盖" in state.note
+    assert not state.open and not state.summary()
 
 
 @pytest.mark.parametrize("reverse", [True, False])
@@ -570,12 +489,12 @@ def test_same_batch_success_is_not_a_later_retest(host, reverse):
     ],
 )
 def test_only_unambiguous_pytest_results_confirm_wider_run(text, count):
-    terminal = import_module("plugins.system-core.tools.terminal_tools")
-    assert terminal._test_summary(text) == "passed"
-    assert terminal._pytest_clean_passes(text) == count
+    from drifox_coding.bash import evidence
+
+    assert evidence(0, text, True) == {"exit_code": 0, "test_summary": "passed", "pytest_clean_passes": count}
 
 
-@pytest.mark.parametrize("reason", ["disabled", "budget", "overflow", "malformed", "timeout", "long"])
+@pytest.mark.parametrize("reason", ["disabled", "overflow", "long"])
 def test_script_attempt_never_appends_diagnostic_to_summary(host, lab, monkeypatch, reason):
     worker, events, state = host
     _script_trace(state, lab, success=True)
@@ -583,21 +502,14 @@ def test_script_attempt_never_appends_diagnostic_to_summary(host, lab, monkeypat
     _run_test(state, "pytest tests/test_menu.py", "passed", count=5)
     if reason == "disabled":
         lab.setting.value = False
-    elif reason == "budget":
-        events.selection.requests = 3
     elif reason == "overflow":
         for _ in range(65):
             record(state, "other", None)
 
-    def audit(*a, **kw):
-        assert reason in ("timeout", "malformed")
-        return "" if reason == "timeout" else "{"
-
-    monkeypatch.setattr(tool_selection, "_bounded_call", audit)
     draft = "已调整项目菜单。相关测试 5 passed。尚未在实际界面核验。"
     if reason == "long":
         draft = "变更明细\n" * 700 + draft
-    assert state.check(events, worker, draft) == draft
+    assert state.check(events, draft) == draft
     assert state.open and state.blocked("plugin:system-ptc", "programmatic", {"code": "private"})
 
 
@@ -666,24 +578,13 @@ def test_script_uncertainty_does_not_mask_real_failed_receipt(host, lab):
     worker, events, state = host
     _script_trace(state, lab, success=True)
     record(state, "send", job("failed"))
-    events.selection = None
-    answer = state.check(events, worker, "文件已保存。")
+    answer = state.check(events, "文件已保存。")
     assert answer == "文件已保存。"
     assert state.activity == {"kind": "verification", "reasons": ["failed"]}
 
 
-def test_script_disputed_claim_still_gets_one_correction(host, lab, monkeypatch):
-    worker, events, state = host
-    _script_trace(state, lab, success=True)
-    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **k: verdict("receipt"))
-    assert state.check(events, worker, "green") is None
-    answer = state.check(events, worker, "green")
-    assert "green" not in answer and "programmatic" not in answer and answer
-    assert len(events.steering) == 1
-
-
 def test_delivery_activity_sanitized_and_separate_from_json(lab, run):
-    from plugins.conversation_engine.core.context.activity import clean_activity
+    from plugins.context_pipeline.core.context.activity import clean_activity
     from plugins.qt_frontend.widgets.render.context_activity import render_activity
 
     lab.add("submit", "提交", lambda: sdk.ToolResult(True, "ok", data=job("failed")))

@@ -126,7 +126,7 @@ def run_mcp_probe_scenario(
     duration_sec: float,
 ) -> dict:
     """执行 MCP 探活压测；返回基线摘要 dict。"""
-    from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
+    from plugins.tool_backend.toolkit.mcp_tools import MCPClientManager
 
     start_tracemalloc()
     t0 = time.time()

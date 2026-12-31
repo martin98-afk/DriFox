@@ -78,8 +78,8 @@ def main() -> int:
             print(f"FAIL: {e}")
         return 1
 
-    print(f"PASS: structure_status=artifact_consistent")
-    print(f"  SKILL.md 路由面完整")
+    print("PASS: structure_status=artifact_consistent")
+    print("  SKILL.md 路由面完整")
     print(f"  references: {sorted(refs)}")
     print(f"  evals: {len(json.loads(eval_path.read_text(encoding='utf-8'))['trigger_cases'])} 用例（含正反例）")
     return 0

@@ -25,7 +25,7 @@ def _make_session(messages, system_prompt="你是一个有帮助的 AI 助手"):
 
 def _make_engine_with_session(messages, system_prompt=""):
     """构造最小可用的 UIEngine 以调用 get_context_usage_snapshot。"""
-    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+    from plugins.session_backend.core.engines.ui.engine import UIEngine
 
     session = _make_session(messages, system_prompt)
 
@@ -43,7 +43,7 @@ def _make_engine_with_session(messages, system_prompt=""):
     # tools schema 缓存预填（会话快照冻结，_aggregate_tools 不再触达 agent_manager）
     engine._tools_snapshot = {"key": ("", "build", False), "tools": [], "hash": "empty"}
     engine._tools_schema_cache = {"timestamp": 1e18, "tools": [], "tokens": 0}
-    engine._tool_executor = None
+    engine._tool_resources = None
     engine._backend = None
     return engine
 
@@ -133,8 +133,8 @@ def test_snapshot_100_messages_under_50ms():
 
 def test_snapshot_with_summary_message():
     """compaction.active 路径：compacted_tokens = per_message_tokens(summary_msg)。"""
-    from plugins.conversation_engine.core.context.pipeline import ContextPipeline
-    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.context_pipeline.core.context.pipeline import ContextPipeline
+    from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
 
     messages = [
         {"role": "user", "content": "问题"},

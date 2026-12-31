@@ -38,7 +38,7 @@ def _fresh_consolidate_cache():
     测试间列表对象被 GC 后 id 可能复用 → 不同 diff 内容却命中旧缓存。
     清空保证每个测试拿到独立规范化结果。
     """
-    from plugins.conversation_engine.core.conversation.message_content import _get_consolidate_cache
+    from plugins.session_backend.core.conversation.message_content import _get_consolidate_cache
 
     _get_consolidate_cache()["_entries"].clear()
     yield
@@ -47,7 +47,7 @@ def _fresh_consolidate_cache():
 def _make_window():
     """构造绕过 __init__ 的轻量窗口实例，仅提供 _show_diff_from_messages_in_round 依赖。"""
     inst = SimpleNamespace()
-    inst.backend = SimpleNamespace(tool_executor=MagicMock(), file_recorder=MagicMock())
+    inst.backend = SimpleNamespace(tool_resources=MagicMock(), file_recorder=MagicMock())
     # 生产代码 InfoBar 引导的 parent 参数计算 `TabManagerWindow.get_instance() or self.window()`，
     # __new__ 绕过基类初始化后 QWidget.window() 不可用 → 提供 stub（T8 修复）
     inst.window = lambda: None
@@ -229,7 +229,7 @@ class TestCardDiffFallbackSimulation:
         recorder.get_all_operations_for_session.return_value = [
             {"file_path": "x.py", "backup_path": "backup_x", "tool_name": "write"}
         ]
-        win.backend.file_recorder = recorder
+        monkeypatch.setattr("plugins.tool_backend.execution.file_changes.executor_for", lambda scope: SimpleNamespace(file_recorder=recorder))
 
         # round 内 tool 消息无 diff（subagent 汇总消息不保留 diff）→ fallback False
         session = _make_session(_BASE_MSGS + [_tool_msg("sub_call_1", diff=None)])
@@ -345,7 +345,7 @@ class TestCardDiffEndToEnd:
         recorder.get_all_operations_for_session.return_value = [
             {"file_path": "x.py", "backup_path": "backup_x", "tool_name": "write"}
         ]
-        win.backend = SimpleNamespace(tool_executor=MagicMock(), file_recorder=recorder)
+        monkeypatch.setattr("plugins.tool_backend.execution.file_changes.executor_for", lambda scope: SimpleNamespace(file_recorder=recorder))
 
         captured = {}
         info_msgs = []

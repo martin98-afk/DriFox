@@ -89,11 +89,12 @@ def test_publish_project_changed_dedupes(monkeypatch):
     assert published[0][1]["window_id"] == "win_1"
 
 
-def test_workbench_panel_dispatches_current_page(monkeypatch):
+def test_workbench_panel_dispatches_current_page(qapp, monkeypatch):
     """面板只对当前页派发；非当前页由切页 refresh_data 补刷"""
     import plugins.qt_frontend.widgets.workbench_panel as wbp
 
-    panel = wbp.WorkbenchPanel.__new__(wbp.WorkbenchPanel)  # 不跑 __init__，避免真实控件
+    panel = wbp.WorkbenchPanel.__new__(wbp.WorkbenchPanel)
+    wbp.QWidget.__init__(panel)  # 保留有效 Qt 对象，只省略工作台的业务初始化
     calls = []
 
     class _Page:
@@ -114,11 +115,12 @@ def test_workbench_panel_dispatches_current_page(monkeypatch):
     assert calls == [("page", "项目B")]
 
 
-def test_workbench_panel_skips_background_window(monkeypatch):
+def test_workbench_panel_skips_background_window(qapp, monkeypatch):
     """非活跃窗口的变更不派发（切回该窗口时由显示路径补刷）"""
     import plugins.qt_frontend.widgets.workbench_panel as wbp
 
     panel = wbp.WorkbenchPanel.__new__(wbp.WorkbenchPanel)
+    wbp.QWidget.__init__(panel)  # 保留有效 Qt 对象，只省略工作台的业务初始化
     calls = []
 
     class _Page:
@@ -135,6 +137,20 @@ def test_workbench_panel_skips_background_window(monkeypatch):
 
     wbp.WorkbenchPanel._on_project_changed_event(panel, {"project": "项目B", "window_id": "w2"})
     assert calls == []
+
+
+def test_workbench_panel_ignores_queued_event_after_destruction(qapp, monkeypatch):
+    """销毁后队列里残留的事件不能触碰原来的页面栈。"""
+    from PyQt5 import sip
+
+    import plugins.qt_frontend.widgets.workbench_panel as wbp
+
+    panel = wbp.WorkbenchPanel.__new__(wbp.WorkbenchPanel)
+    wbp.QWidget.__init__(panel)
+    monkeypatch.setattr(wbp.project_changed, "is_active_window", lambda _wid: True)
+    sip.delete(panel)
+    assert sip.isdeleted(panel)
+    panel._on_project_changed_event({"project": "项目B", "window_id": "w1"})
 
 
 def test_registry_dispatches_only_visible_cards(monkeypatch):

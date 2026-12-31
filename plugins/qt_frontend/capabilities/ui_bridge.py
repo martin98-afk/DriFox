@@ -15,7 +15,7 @@ surface，原因是工具执行在工作线程，直接摸 QWidget 违反「UI �
 
 线程模型：
 - 调用方在主线程（ui surface 的 host 就是 MainWidget）→ 直接执行
-- 调用方在工作线程（tool surface 的 ToolExecutor）→ 经 _Dispatcher 单例
+- 调用方在工作线程（tool surface 的 ToolResources）→ 经 _Dispatcher 单例
   信号投递（Auto→Queued），threading.Event 同步等待，超时 5s 抛 TimeoutError
   （防主线程卡死时把工具线程永久挂住）
 - 无 QApplication（headless / 纯测试）→ RuntimeError，调用方按「暂无界面」降级
@@ -283,7 +283,7 @@ def _ui_control(host: Any):
     """ui.control 的 provider：返回 {动作名: 可调用} 白名单字典。
 
     host 参数按 provider 签名约定保留（ui surface 传 MainWidget，tool surface
-    传 ToolExecutor），实现统一走解析 + 线程投递，不依赖 host 类型。
+    传 ToolResources），实现统一走解析 + 线程投递，不依赖 host 类型。
 
     线程语义：
     - snapshot：同步等结果（只读宿主属性，无锁风险）

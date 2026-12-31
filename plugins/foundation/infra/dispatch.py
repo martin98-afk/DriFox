@@ -12,6 +12,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from types import MethodType
+from typing import overload
 
 from loguru import logger
 
@@ -22,9 +23,9 @@ def is_owner_thread() -> bool:
     return threading.current_thread() is threading.main_thread()
 
 
-def _deliver(callback):
+def _deliver(callback, *args):
     try:
-        callback()
+        callback(*args)
     except Exception:
         logger.exception("主线程回调失败")
 
@@ -55,6 +56,7 @@ class MainLoop:
         self._condition = threading.Condition()
         self._ready = deque()
         self._timers = []
+        self._compact_at = 128
         self._sequence = itertools.count()
         self._adapter = None
 
@@ -66,11 +68,21 @@ class MainLoop:
             if self._adapter is not None:
                 raise RuntimeError("主线程事件处理器已安装")
             self._adapter = adapter
-            while self._ready:
-                adapter.post(self._ready.popleft())
-            while self._timers:
-                due, _, callback = heapq.heappop(self._timers)
-                adapter.schedule(max(0, round((due - time.monotonic()) * 1000)), callback)
+            # 部分投递后适配器也可能报错。两边保留同一个一次性句柄，重试不会重复执行。
+            try:
+                self._ready = deque(
+                    callback if isinstance(callback, Deadline) else Deadline(callback) for callback in self._ready
+                )
+                for callback in self._ready:
+                    adapter.post(callback)
+                for due, _, callback in sorted(self._timers):
+                    if callback.active:
+                        adapter.schedule(max(0, round((due - time.monotonic()) * 1000)), callback)
+            except BaseException:
+                self._adapter = None
+                raise
+            self._ready.clear()
+            self._timers.clear()
 
         def detach():
             with self._condition:
@@ -96,6 +108,12 @@ class MainLoop:
             if self._adapter is not None:
                 self._adapter.schedule(max(0, int(delay_ms)), handle)
             else:
+                # 防抖任务反复重排时，已取消的长定时器可能在堆中停留数小时。
+                # 堆增长一倍才检查一次，不限制仍有效的定时器数量。
+                if len(self._timers) >= self._compact_at:
+                    self._timers = [entry for entry in self._timers if entry[2].active]
+                    heapq.heapify(self._timers)
+                    self._compact_at = max(128, 2 * len(self._timers))
                 due = time.monotonic() + max(0, delay_ms) / 1000
                 heapq.heappush(self._timers, (due, next(self._sequence), handle))
                 self._condition.notify()
@@ -107,19 +125,26 @@ class MainLoop:
             raise RuntimeError("只有主线程能驱动事件循环")
         if ready():
             return True
-        if self._adapter is not None:
-            return self._adapter.wait(ready, timeout_ms)
         deadline = None if timeout_ms is None else time.monotonic() + timeout_ms / 1000
         while not ready():
+            # 本轮回调也可能安装桌面适配器。继续驱动接管后的队列，保留原始超时。
+            if self._adapter is not None:
+                remaining = None if deadline is None else max(0, round((deadline - time.monotonic()) * 1000))
+                return self._adapter.wait(ready, remaining)
             with self._condition:
                 now = time.monotonic()
                 if deadline is not None and deadline <= now:
                     return False
-                while self._timers and self._timers[0][0] <= now:
-                    self._ready.append(heapq.heappop(self._timers)[2])
+                while self._timers:
+                    due, _, handle = self._timers[0]
+                    if handle.active and due > now:
+                        break
+                    heapq.heappop(self._timers)
+                    if handle.active:
+                        self._ready.append(handle)
                 if not self._ready:
                     # 信号处理器或外部 stop_event 也能结束空闲中的服务。
-                    delay = min(0.1, deadline-now) if deadline is not None else 0.1
+                    delay = min(0.1, deadline - now) if deadline is not None else 0.1
                     if self._timers:
                         delay = min(delay, self._timers[0][0] - now)
                     self._condition.wait(delay)
@@ -131,6 +156,13 @@ class MainLoop:
     def alive(self, owner):
         return self._adapter is None or self._adapter.alive(owner)
 
+    def watch_destroyed(self, owner, callback):
+        bind = getattr(self._adapter, "watch_destroyed", None)
+        if bind is not None:
+            bind(owner, callback)
+        else:
+            owner.destroyed.connect(callback)
+
 
 main_loop = MainLoop()
 post = main_loop.post
@@ -138,6 +170,7 @@ call_later = main_loop.later
 wait_for = main_loop.wait
 attach = main_loop.attach
 alive = main_loop.alive
+watch_destroyed = main_loop.watch_destroyed
 
 
 class Event:
@@ -145,6 +178,12 @@ class Event:
 
     def __set_name__(self, owner, name):
         self._name = name
+
+    @overload
+    def __get__(self, instance: None, owner: type) -> Event: ...
+
+    @overload
+    def __get__(self, instance: object, owner: type) -> Channel: ...
 
     def __get__(self, instance, owner):
         if instance is None:
@@ -205,10 +244,17 @@ class Subscription:
         else:
             self._function = callback
 
+    def _retire(self):
+        # 已投递的通知只保留句柄，不应继续保活闭包捕获的窗口和会话。
+        self.active = False
+        self._function = None
+        self._target = None
+
     def resolve(self):
-        if self._target is None or self._function is None:
-            return self._function
-        owner, fn = self._target(), self._function()
+        target, function = self._target, self._function
+        if target is None or function is None:
+            return function
+        owner, fn = target(), function()
         return MethodType(fn, owner) if owner is not None and fn is not None else None
 
     def deliver(self, args):
@@ -242,27 +288,30 @@ class Channel:
         with self._lock:
             if isinstance(target, Subscription):
                 if target in self._listeners:
-                    target.active = False
                     del self._listeners[target]
+                    target._retire()
                 return
             # 解析弱方法时可能同步触发接收者析构和撤销。
             for sub in tuple(self._listeners):
                 fn = sub.resolve()
                 if target is None or fn is None or fn == target:
-                    sub.active = False
                     self._listeners.pop(sub, None)
+                    sub._retire()
 
     def emit(self, *args):
         with self._lock:
             listeners = tuple(self._listeners)
+        if not listeners:
+            return
+        on_owner = is_owner_thread()
         for sub in listeners:
-            if sub.resolve() is None:
-                self.disconnect(sub)
+            if not sub.active:
                 continue
-            if sub.mode == "queued" or (sub.mode == "auto" and sub.owner_thread and not is_owner_thread()):
+            # 绑定方法随接收者销毁自动退订，直到实际投递时才解析一次。
+            if sub.mode == "queued" or (sub.mode == "auto" and sub.owner_thread and not on_owner):
                 post(partial(sub.deliver, args))
             else:
-                _deliver(partial(sub.deliver, args))
+                _deliver(sub.deliver, args)
 
 
 class Timer:
@@ -317,28 +366,38 @@ class Worker:
 
     started = Event()
     finished = Event()
+    # 热重载前已创建的实例没有新字段，仍需串行化启动。
+    _worker_start_lock = threading.Lock()
 
     def __init__(self):
         self._worker_stop = threading.Event()
+        self._worker_start_lock = threading.Lock()
         self.mark_active()
         self._worker_thread = None
         self._worker_running = False
 
     def start(self):
-        if self._worker_running:
-            return
-        self._worker_stop.clear()
-        self._worker_running = True
-        version = turns.current()
-        self._worker_thread = threading.Thread(
-            target=version.run if version else self._execute, args=(self._execute,) if version else (),
-            name=type(self).__name__, daemon=True,
-        )
-        try:
-            self._worker_thread.start()
-        except BaseException:
-            self._worker_running = False
-            raise
+        with self._worker_start_lock:
+            if self._worker_running:
+                return
+            version = turns.current()
+            thread = threading.Thread(
+                target=version.run if version else self._execute,
+                args=(self._execute,) if version else (),
+                name=type(self).__name__,
+                daemon=True,
+            )
+            previous = self._worker_thread
+            self._worker_stop.clear()
+            self._worker_thread = thread
+            self._worker_running = True
+            try:
+                thread.start()
+            except BaseException:
+                # 不发布未启动的线程，否则退出路径的 wait() 会对它调用 join()。
+                self._worker_thread = previous
+                self._worker_running = False
+                raise
 
     def mark_active(self):
         self.last_active = time.monotonic()
@@ -355,7 +414,8 @@ class Worker:
         raise NotImplementedError
 
     def wait(self, timeout_ms=None):
-        thread = self._worker_thread
+        with self._worker_start_lock:
+            thread = self._worker_thread
         if thread is None:
             return True
         if thread is threading.current_thread():

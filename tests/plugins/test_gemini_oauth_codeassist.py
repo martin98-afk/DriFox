@@ -7,16 +7,34 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-_PLUGIN_ROOT = Path(__file__).resolve().parent.parent.parent / "plugins" / "gemini-oauth"
+
+def _source_root(project: Path, env) -> Path | None:
+    """优先使用显式指定的受信任源码，避免混用不同版本的插件模块。"""
+    if direct := env.get("DRIFOX_GEMINI_OAUTH_SOURCE"):
+        return Path(direct).expanduser()
+    roots = []
+    if community := env.get("DRIFOX_COMMUNITY_SOURCE"):
+        roots.append(Path(community).expanduser())
+    roots.extend((project / ".drifox", project))
+    return next((path for root in roots if (path := root / "plugins" / "gemini-oauth").is_dir()), None)
 
 
-def _load(rel_path: str, module_name: str):
-    spec = importlib.util.spec_from_file_location(module_name, _PLUGIN_ROOT / rel_path)
+def _load(rel_path: Path, module_name: str):
+    root = _source_root(Path(__file__).resolve().parents[2], os.environ)
+    if root is None:
+        pytest.skip("未安装可选插件 gemini-oauth，可设置 DRIFOX_GEMINI_OAUTH_SOURCE 指向该插件源码目录")
+    path = root / rel_path
+    # 明确指定的路径错误、已安装但文件不全、模块导入失败均应报错。
+    if not path.is_file():
+        pytest.fail(f"gemini-oauth 源码不完整，缺少 {path}")
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    assert spec and spec.loader, f"无法加载 {path}"
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -38,14 +56,9 @@ def adapter(adapter_module):
     return adapter_module.GeminiCodeAssistAdapter()
 
 
-@pytest.fixture(scope="module")
-def adapter_module():
-    return _load(Path("model_adapters") / "codeassist.py", "codeassist_adapter_module_test")
-
-
 def _serialize(serializer, messages):
-    from plugins.conversation_engine.contracts.message_serializer import SerializeContext
-    from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
+    from plugins.model_backend.contracts.message_serializer import SerializeContext
+    from plugins.model_backend.contracts.model_adapter import ProtocolFlags
 
     return serializer.serialize(messages, SerializeContext(supports_vision=True, flags=ProtocolFlags()))
 
@@ -265,14 +278,6 @@ def test_adapter_flags_declare_codeassist_protocol(adapter):
     assert "project" not in flags.extra
 
 
-def test_adapter_flags_declare_codeassist_protocol(adapter):
-    flags = adapter.protocol_flags({"API_KEY": ""})  # 无 token → ensure_project 静默跳过
-    assert flags.protocol == "codeassist"
-    assert flags.serializer_id == "codeassist"
-    assert flags.is_gemini is True
-    assert "project" not in flags.extra
-
-
 def test_adapter_flags_extra_carries_project_and_transport(adapter, adapter_module, monkeypatch):
     class _FakeProvider:
         @staticmethod
@@ -284,7 +289,7 @@ def test_adapter_flags_extra_carries_project_and_transport(adapter, adapter_modu
     flags = adapter.protocol_flags({"API_KEY": "rt-abc"})
     assert flags.extra["project"] == "proj-1"
     # transport 随 flags 携带（worker 分派唯一依据），且满足 ProtocolTransport 契约
-    from plugins.conversation_engine.contracts.protocol_transport import ProtocolTransport
+    from plugins.session_backend.contracts.protocol_transport import ProtocolTransport
 
     transport = flags.extra["transport"]
     assert isinstance(transport, ProtocolTransport)
@@ -502,7 +507,7 @@ def test_callback_handler_state_mismatch_rejected():
 @pytest.fixture(scope="module")
 def registered_serializer(serializer):
     """transport.build_request 内部经 registry resolve serializer——预先注册，结束后清理"""
-    from plugins.conversation_engine.registries.serializer_registry import SerializerRegistry
+    from plugins.model_backend.registries.serializer_registry import SerializerRegistry
 
     registry = SerializerRegistry.get_instance()
     registry.register(serializer)
@@ -551,3 +556,22 @@ def test_build_request_assembles_codeassist_body(adapter_module, registered_seri
     assert request_payload["contents"][0] == {"role": "user", "parts": [{"text": "hi"}]}
     assert request_payload["systemInstruction"]["parts"] == [{"text": "sys"}]
     assert request_payload["tools"][0]["functionDeclarations"][0]["name"] == "t1"
+
+
+def test_select_codeassist_source(tmp_path):
+    project = tmp_path / "host"
+    community = tmp_path / "community"
+    assert _source_root(project, {}) is None
+    bundled = project / "plugins" / "gemini-oauth"
+    local = project / ".drifox" / "plugins" / "gemini-oauth"
+    shared = community / "plugins" / "gemini-oauth"
+    for path in (bundled, local, shared):
+        path.mkdir(parents=True)
+        assert _source_root(project, {"DRIFOX_COMMUNITY_SOURCE": str(community)}) == path
+    assert _source_root(project, {}) == local
+
+
+def test_explicit_codeassist_source_never_silently_skips(tmp_path, monkeypatch):
+    monkeypatch.setenv("DRIFOX_GEMINI_OAUTH_SOURCE", str(tmp_path))
+    with pytest.raises(pytest.fail.Exception, match="codeassist.py"):
+        _load(Path("serializers/codeassist.py"), "missing_codeassist_test")

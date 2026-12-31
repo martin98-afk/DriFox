@@ -1,0 +1,464 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "session_service",
+  "display_name": {
+    "zh": "全局会话管理"
+  },
+  "description": "客户端、会话状态、生命周期与历史",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": ["service.session_service:worker_directory", "service.session_service:observe_members", "service.session_service:open_client", "service.session_service:chat_session", "service.session_service:agent_policy", "service.session_service:action_queue", "service.session_service:activity", "service.foundation:event_bus", "service.tool_service:workspace"],
+  "system_services": {
+    "process_pool": {
+      "exports": {
+        "worker": {
+          "ui": [
+            "session.background",
+            "session.command",
+            "session.events",
+            "session.interrupt",
+            "session.invalidate",
+            "session.library",
+            "session.list",
+            "session.new",
+            "session.persist",
+            "session.read",
+            "session.send",
+            "session.state",
+            "session.thread",
+            "session.write"
+          ],
+          "runtime": [
+            "service.session_service:observe_members", "service.session_service:open_client",
+            "service.session_service:worker_directory",
+            "service.session_service:activity"
+          ]
+        }
+      }
+    },
+    "turn_bound": true,
+    "uses": [
+      "session.session_directory",
+      "session.history_edits",
+      "session.create_team_member",
+      "session.action_queue",
+      "session.activity",
+      "session.agent_policy",
+      "session.agents",
+      "session.builtin_commands",
+      "session.chat_engine",
+      "session.chat_session",
+      "session.clients_api",
+      "session.command_manager_api",
+      "session.command_parser",
+      "session.commands",
+      "session.dialogue_engine",
+      "session.engine_registry",
+      "session.memory",
+      "session.message_content_api",
+      "session.message_merge",
+      "session.messages",
+      "session.session_command",
+      "session.observe_members", "session.open_client",
+      "session.session_hooks",
+      "session.session_io",
+      "session.session_options",
+      "session.session_state",
+      "session.session_subscribe",
+      "session.subagent_quote_api",
+      "session.tool_action_queue",
+      "session.tool_agent_read",
+      "session.tool_get_agent_prompt",
+      "session.tool_session_handoff",
+      "session.tool_session_interrupt",
+      "session.tool_session_new",
+      "session.tool_session_read",
+      "session.tool_session_send",
+      "session.tool_session_thread",
+      "session.tool_session_write",
+      "session.ui_agent_read",
+      "session.ui_engine_session",
+      "session.ui_engine_session_resume",
+      "session.ui_engine_stack",
+      "session.ui_get_agent_prompt",
+      "session.ui_session_background",
+      "session.ui_session_command",
+      "session.ui_session_events",
+      "session.ui_session_interrupt",
+      "session.ui_session_invalidate",
+      "session.ui_session_library",
+      "session.ui_session_list",
+      "session.ui_session_new",
+      "session.ui_session_persist",
+      "session.ui_session_read",
+      "session.ui_session_send",
+      "session.ui_session_state",
+      "session.ui_session_thread",
+      "session.ui_session_write"
+    ],
+    "sdk": {
+      "ChatEngine": "chat_engine.ChatEngine",
+      "ClassEngineFactory": "dialogue_engine.ClassEngineFactory",
+      "CommandNeedDegrade": "command_parser.CommandNeedDegrade",
+      "ENGINE_SLOT_UI": "dialogue_engine.ENGINE_SLOT_UI",
+      "EngineFactory": "dialogue_engine.EngineFactory",
+      "FunctionCommandHandlers": "builtin_commands.FunctionCommandHandlers",
+      "append_text_block": "messages.append_text_block",
+      "consolidate_messages": "messages.consolidate_messages",
+      "create_agent_manager": "agent_policy.create_agent_manager",
+      "extract_reasoning_delta": "messages.extract_reasoning_delta",
+      "find_turn_index": "messages.find_turn_index",
+      "get_user_round_ranges": "messages.get_user_round_ranges",
+      "messages_to_responses_input": "messages.messages_to_responses_input",
+      "normalize_artifact_items": "messages.normalize_artifact_items",
+      "normalize_message": "messages.normalize_message",
+      "tools_to_responses": "messages.tools_to_responses"
+    },
+    "provides": {
+      "session.read": {
+        "level": "medium",
+        "summary": "会话消息与状态（UI 可按 window_id 和 session_id 只读运行状态与实时正文）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "session.write": {
+        "level": "medium",
+        "summary": "消息写回当前会话（入库 + 刷 UI + 发事件；可按 window_id 定向）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "legacy": [
+          "save_messages_to_session"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "session.list": {
+        "level": "medium",
+        "summary": "会话列表与元数据，支持按窗口仅读取打开会话的标题、项目与模型",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "session.invalidate": {
+        "level": "medium",
+        "summary": "失效所有窗口的会话 system_prompt 缓存（跨窗口副作用）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "session.interrupt": {
+        "level": "medium",
+        "summary": "停止当前流式输出（入队，本轮结束后执行）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "session.background": {
+        "level": "high",
+        "summary": "创建、恢复与驱动插件所属的后台会话（消耗 token）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard",
+          "factory"
+        ]
+      },
+      "session.handoff": {
+        "level": "medium",
+        "summary": "将当前工具会话的文档和继续指令一次性交给新会话",
+        "surfaces": [
+          "tool"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "session.new": {
+        "level": "medium",
+        "summary": "新建会话（入队，停流后执行）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "session.thread": {
+        "level": "high",
+        "summary": "创建独立后台会话，工具端读取委派结果，UI 端可在后台恢复个人会话",
+        "surfaces": [
+          "ui",
+          "tool"
+        ],
+        "style": "value"
+      },
+      "session.send": {
+        "level": "medium",
+        "summary": "发消息驱动一轮对话（入队；ephemeral 不写会话不渲染；可按 window_id 定向）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "session.persist": {
+        "level": "medium",
+        "summary": "把会话快照落库（不依赖窗口，headless 会话用）",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "agent.read": {
+        "style": "value",
+        "level": "low",
+        "summary": "读取智能体列表、定义与提示词",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "legacy": [
+          "get_agent_manager",
+          "get_agent_prompt"
+        ]
+      },
+      "engine.session": {
+        "level": "high",
+        "summary": "创建对话引擎会话（消耗 token）",
+        "surfaces": [
+          "ui"
+        ],
+        "legacy": [
+          "create_engine_session"
+        ]
+      },
+      "engine.session.resume": {
+        "level": "high",
+        "summary": "按 session_id 恢复已有会话的对话引擎（IM 等 headless 会话续用）",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "engine.stack": {
+        "level": "high",
+        "summary": "对话执行栈工厂",
+        "surfaces": [
+          "ui"
+        ],
+        "legacy": [
+          "conversation_stack"
+        ]
+      },
+      "action.queue": {
+        "level": "low",
+        "summary": "窗口动作队列只读（peek 待执行动作）",
+        "surfaces": [
+          "tool"
+        ],
+        "flags": [
+          "guard",
+          "factory"
+        ]
+      },
+      "session.command": {
+        "contract": {
+          "version": 1,
+          "signature": "(action, **params)",
+          "thread": "Qt 主线程",
+          "examples": {
+            "open": "pool['session.command']('open', title='新对话')",
+            "send": "pool['session.command']('send', session_id=sid, text='你好')",
+            "stop": "pool['session.command']('stop', session_id=sid, request_id=rid)",
+            "answer": "pool['session.command']('answer', session_id=sid, request_id=rid, call_id=call, answer=text)",
+            "permission": "pool['session.command']('permission', session_id=sid, request_id=rid, call_id=call, decision='deny')",
+            "configure": "pool['session.command']('configure', session_id=sid, agent=agent)",
+            "clear": "pool['session.command']('clear', session_id=sid)",
+            "close": "pool['session.command']('close', session_id=sid)",
+            "rename": "pool['session.command']('rename', session_id=sid, title='项目进度')",
+            "move": "pool['session.command']('move', session_id=sid, project=project)",
+            "pin": "pool['session.command']('pin', session_id=sid, pinned=True)",
+            "branch": "pool['session.command']('branch', session_id=sid, count=count, expected_seq=seq)",
+            "truncate": "pool['session.command']('truncate', session_id=sid, count=count, expected_seq=seq)",
+            "undo": "pool['session.command']('undo', session_id=sid, expected_seq=seq)",
+            "interject": "pool['session.command']('interject', session_id=sid, request_id=rid, text=text, turn_id=turn_id)",
+            "withdraw": "pool['session.command']('withdraw', session_id=sid, request_id=rid, text=text, turn_id=turn_id)"
+          },
+          "actions": [
+            "open",
+            "send",
+            "stop",
+            "answer",
+            "permission",
+            "configure",
+            "clear",
+            "close",
+            "rename",
+            "move",
+            "pin",
+            "branch",
+            "truncate",
+            "undo",
+            "interject",
+            "withdraw"
+          ],
+          "example": "pool[\"session.command\"](\"open\")"
+        },
+        "level": "high",
+        "summary": "按会话 ID 提交消息、取消、回答提问和处理审批",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard",
+          "factory"
+        ]
+      },
+      "session.state": {
+        "contract": {
+          "version": 1,
+          "signature": "(session_id=\"\", *, query=\"snapshot\", provider=\"\")",
+          "thread": "Qt 主线程",
+          "examples": {
+            "options": "pool['session.state'](query='options', provider=provider)",
+            "sessions": "pool['session.state'](query='sessions')",
+            "snapshot": "pool['session.state'](sid)",
+            "excerpt": "pool['session.state'](sid, query='excerpt')",
+            "status": "pool['session.state'](sid, query='status')",
+            "protocol": "pool['session.state'](query='protocol')"
+          },
+          "queries": [
+            "protocol",
+            "options",
+            "sessions",
+            "status",
+            "snapshot",
+            "excerpt"
+          ],
+          "example": "pool[\"session.state\"](query=\"protocol\")"
+        },
+        "level": "high",
+        "summary": "获取前端协议、模型选项、会话列表及当前快照",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard",
+          "factory"
+        ]
+      },
+      "session.events": {
+        "contract": {
+          "version": 1,
+          "signature": "(session_id, callback)",
+          "returns": "取消订阅的可调用对象",
+          "example": "unsubscribe = pool[\"session.events\"](session_id, on_event)"
+        },
+        "level": "high",
+        "summary": "订阅当前客户端已打开会话的有序数据事件",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard",
+          "factory"
+        ]
+      },
+      "session.library": {
+        "contract": {
+          "version": 1,
+          "signature": "()",
+          "example": "pool[\"session.library\"]()"
+        },
+        "level": "high",
+        "summary": "连接当前用户的普通历史会话，排除其他插件及 IM 的专属会话",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard",
+          "factory"
+        ]
+      },
+      "session.engine.register": {
+        "level": "high",
+        "summary": "仅在 engines 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "session.implementation.register": {
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      }
+    },
+    "components": {
+      "agents": 10,
+      "commands": 30,
+      "engines": 210
+    },
+    "stable": [
+      "FunctionCommandHandlers",
+      "append_text_block",
+      "create_agent_manager",
+      "extract_reasoning_delta",
+      "messages_to_responses_input",
+      "normalize_artifact_items",
+      "tools_to_responses"
+    ],
+    "extensions": {
+      "pool.session_reader": "session_reader"
+    },
+    "registrations": {
+      "engines": {
+        "capability": "session.engine.register",
+        "registry": "engine_registry.EngineRegistry"
+      }
+    },
+    "registration_port": "session.implementation.register"
+  },
+  "reload_paths": {
+    "connection.py": [
+      "services"
+    ],
+    "bindings.py": [
+      "services"
+    ],
+    "capabilities": [
+      "services"
+    ]
+  }
+}

@@ -49,6 +49,15 @@ def _plugin_control(host: Any, ctx: Any = None):
                 timeout=timeout,
             )
 
+        def reload_ui(name: str, *, timeout=15.0) -> bool:
+            from ..dependencies import extensions_manager, frontend_plugins
+
+            def apply():
+                plugin = extensions_manager().get_plugin(name)
+                return bool(plugin and plugin.has_component("ui") and frontend_plugins.reload(name, plugin.path))
+
+            return bool(frontend_plugins) and plugin_host.dispatch_control(ctx, apply, wait=True, timeout=timeout)
+
         def unload_ui(name: str, *, timeout=15.0) -> bool:
             from ..dependencies import frontend_plugins
 
@@ -71,6 +80,7 @@ def _plugin_control(host: Any, ctx: Any = None):
             ),
             "resume_watcher": lambda: extensions_host.resume_plugin_watcher(scope=scope),
             "reload": reload,
+            "reload_ui": reload_ui,
             "unload_ui": unload_ui,
             "stop_gateways": stop_gateways,
             "dependencies": lambda plugin="": ctx.registry.dependency_snapshot(plugin),
@@ -153,13 +163,16 @@ def _plugin_log(host: Any, ctx: Any):
 
 
 def _cache_purge(host: Any):
-    """清理主程序进程内 LRU 缓存（HTML 渲染 / token 估算 / grep 编译等）。"""
+    """显式释放各工作线程的会话缓存，并通知已安装的前端释放渲染缓存。"""
 
     def purge() -> bool:
         try:
-            from ..infra.memory_governor import _cleanup_global_lru_caches
+            from ..dependencies import appearance
+            from ..infra.token_estimator import clear_session_token_caches
 
-            _cleanup_global_lru_caches()
+            clear_session_token_caches(all_threads=True)
+            if appearance and (clear := getattr(appearance, "clear_render_caches", None)):
+                clear()
             return True
         except Exception as e:
             logger.warning(f"[Capability] 清理进程内缓存失败: {e}")
@@ -439,6 +452,8 @@ def _net_http(host: Any, ctx: Any):
         data: Any = None,
         timeout: float = 30.0,
         max_bytes: int = _NET_HTTP_MAX_BYTES,
+        *,
+        binary: bool = False,
     ) -> dict:
         target = str(url or "").strip()
         if not target.lower().startswith(("http://", "https://")):
@@ -468,13 +483,13 @@ def _net_http(host: Any, ctx: Any):
                         buf.extend(chunk)
                         if len(buf) >= limit:
                             break
-                    text = bytes(buf[:limit]).decode(resp.encoding or "utf-8", errors="replace")
+                    body = bytes(buf[:limit])
                     return {
                         "ok": True,
                         "status": resp.status_code,
                         "headers": dict(resp.headers),
-                        "text": text,
                         "truncated": len(buf) >= limit,
+                        **({"body": body} if binary else {"text": body.decode(resp.encoding or "utf-8", errors="replace")}),
                     }
         except Exception as e:  # noqa: BLE001 - 网络失败由调用方降级
             logger.warning(f"[Capability] net.http 请求失败 {target}: {e}")

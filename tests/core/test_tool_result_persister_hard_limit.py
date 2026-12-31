@@ -20,9 +20,9 @@ from pathlib import Path
 
 import pytest
 
-from plugins.conversation_engine.core.context.view import ContextView
-from plugins.tool_runtime.execution import tool_result_persister as trp
-from plugins.tool_runtime.execution.tool_result_persister import ToolResultPersister
+from plugins.context_pipeline.core.context.view import ContextView
+from plugins.tool_backend.execution import tool_result_persister as trp
+from plugins.tool_backend.execution.tool_result_persister import ToolResultPersister
 
 PS_FAIL_HEAD = "[Error] PowerShell 退出码 1:\n"
 BASH_FAIL_HEAD = "[Error] Command exited with code 1:\n"

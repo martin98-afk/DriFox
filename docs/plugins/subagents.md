@@ -81,9 +81,20 @@ subagent(agent="<创建返回的预设 ID>", task="检查跨模块事务的一�
 
 ## 外部执行器与 ACP
 
+从插件市场安装「本地 ACP 助手」（需支持运行时执行器注册的版本），可以复用已经安装并登录的本地助手。先让「本地 ACP 连接检查」检查握手，再用「本地 ACP 助手」派发任务。连接检查不会把当前对话发给外部助手，不能证明账号登录或模型额度有效。
+
+默认优先复用 Codex、Claude Code，然后按设置列表依次识别本机程序。要固定使用 Gemini CLI、OpenCode 等助手，打开插件设置的「本地助手」下拉框即可。工具进度、取消、超时和历史回放由插件处理。已有 `codex-external` 和 `codex-check` 预设继续可用。参考[插件说明](https://github.com/martin98-afk/drifox-plugins/tree/main/plugins/codex-acp)。
+
 DriFox 主程序只开放通用执行器接口。ACP SDK、版本约束、CLI 和其他运行依赖由具体插件声明、安装和升级。协议协商、鉴权、权限请求、外部会话、取消和进程清理也归插件管理。主程序与其他子代理均可在没有安装 ACP 的环境下运行。
 
-在插件清单中声明 `components.ui`，在 `ui/__init__.py` 中导出 `register_ui(registry)`。通过 `registry.register_subagent_executor(插件名, kind, 工厂)` 注册唯一的小写执行器标识。宿主在插件卸载时清除其注册。需要随插件提供预设时，同时声明 `components.agents`，在 `agents/*.md` 的 YAML 头中配置：
+在插件清单中声明 `components.subagent_executors` 为 `true`，在 `capabilities` 中加入 `runtime.executor.register`。把执行器类和注册入口放在 `subagent_executors/*.py`。例如，类 `EchoExecutor` 使用唯一的小写标识 `id = "acp-echo"`，模块入口如下。
+
+```python
+def register(pool):
+    pool["runtime.executor.register"](EchoExecutor)
+```
+
+执行器登记随运行时组件卸载而清理。旧插件需将执行器注册从 UI 入口迁移到该组件。需要随插件提供预设时，同时声明 `components.agents`，在 `agents/*.md` 的 YAML 头中配置：
 
 ```yaml
 mode: subagent

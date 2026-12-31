@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 from PyQt5.QtCore import Qt
 
-from plugins.conversation_engine.core.conversation.memory_manager import MemoryManagerCore
+from plugins.session_backend.core.conversation.memory_manager import MemoryManagerCore
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 from plugins.qt_frontend.widgets.workspace_selector import WorkspaceSelector
 

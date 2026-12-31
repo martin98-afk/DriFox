@@ -13,7 +13,7 @@ from benchmarks.bench_edit_recovery import BASE, versions
 
 
 def repeated_pairs(database):
-    from plugins.session_storage.store.message_log import read_messages, revision
+    from plugins.storage_backend.store.message_log import read_messages, revision
 
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")

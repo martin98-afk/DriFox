@@ -57,7 +57,7 @@ def test_all_capability_providers_build():
 
 def test_facet_methods_exist_on_target():
     """facet 声明的每个方法名必须在目标类上真实存在（typo 直接炸 CI）。"""
-    from plugins.tool_runtime.capabilities.facets import FACETS
+    from plugins.tool_backend.capabilities.facets import FACETS
 
     missing = []
     for facet_id, spec in FACETS.items():
@@ -75,7 +75,7 @@ def test_facet_registered_and_in_catalog():
     from drifox_zero.capabilities.bootstrap import ensure_registered
     from drifox_zero.capabilities.registry import CapabilityRegistry
 
-    from plugins.tool_runtime.capabilities.facets import FACETS
+    from plugins.tool_backend.capabilities.facets import FACETS
 
     reg = CapabilityRegistry.get_instance()
     for surface in ("tool", "ui"):
@@ -89,7 +89,7 @@ def test_facet_registered_and_in_catalog():
 
 def test_team_read_facade_hides_write_methods():
     """team.read 门面只给只读方法，写操作（send_task / leave_team）一律 AttributeError。"""
-    from plugins.tool_runtime.capabilities.facets import build_facet
+    from plugins.tool_backend.capabilities.facets import build_facet
 
     facade = build_facet("team.read")()
     assert callable(facade.get_members)
@@ -101,7 +101,7 @@ def test_team_read_facade_hides_write_methods():
 
 def test_team_send_facet_exposes_only_send_task():
     """team.send 只给派单入口，不泄漏只读查询。"""
-    from plugins.tool_runtime.capabilities.facets import build_facet
+    from plugins.tool_backend.capabilities.facets import build_facet
 
     facade = build_facet("team.send")()
     assert callable(facade.send_task)
@@ -124,7 +124,7 @@ def test_facade_degrades_when_target_lacks_method():
 
 def test_facet_resolve_supports_module_factory():
     """#4：FacetSpec.resolve 支持模块级工厂函数形态（inspect.isfunction 显式分支）。"""
-    from plugins.tool_runtime.capabilities.facets import FACETS
+    from plugins.tool_backend.capabilities.facets import FACETS
 
     spec = FACETS["action.queue"]
     obj = spec.resolve()
@@ -133,7 +133,7 @@ def test_facet_resolve_supports_module_factory():
 
 def test_facet_cannot_resolve_arbitrary_module_paths():
     """能力面只允许预先声明的服务，不能将模块路径当作授权。"""
-    from plugins.tool_runtime.capabilities.facets import FacetSpec
+    from plugins.tool_backend.capabilities.facets import FacetSpec
 
     spec = FacetSpec(target="builtins:dict", methods=())
     with pytest.raises(KeyError):

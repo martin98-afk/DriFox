@@ -207,3 +207,129 @@ def test_model_refresh_preserves_switch_and_updates_candidates(model_list):
     """) == "pe:model:restore:omega"
     js("candidateHead.click(); applyList(true, [])")
     assert js("candidateHead.getAttribute('aria-expanded') === 'false' && !chips().length")
+
+
+def test_large_candidate_pages_filter_restore_and_refresh(model_list):
+    js = model_list
+    js("""
+        window.choices = Array.from({length:4000}, (_,i) => ({name:'model-'+i, reason:'可恢复'}));
+        window.headButton = document.querySelector('.models-cand-head');
+        window.chips = () => [...document.querySelectorAll('.models-cand-chip')];
+        __setModels([], choices);
+        headButton.click();
+    """)
+    assert js("chips().length") == 48
+    js("""
+        window.pager = document.querySelector('.models-cand-nav');
+        window.findChoice = pager.querySelector('input');
+        window.buttons = pager.querySelectorAll('button');
+        window.filterChoices = q => {
+            findChoice.value = q;
+            findChoice.dispatchEvent(new Event('input'));
+        };
+    """)
+    assert js("buttons[0].disabled && !buttons[1].disabled")
+    assert js("buttons[1].click(); chips()[0].textContent") == "model-48"
+    assert js("filterChoices('MODEL-3999'); chips().length") == 1
+    assert js("chips()[0].textContent") == "model-3999"
+    assert js("buttons[0].disabled && buttons[1].disabled")
+    assert (
+        js("""(() => {
+        const original = bridge;
+        let action;
+        try {
+            bridge = {invoke(value) { action = value; }};
+            findChoice.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter',cancelable:true}));
+            if (document.activeElement !== chips()[0]) return 'focus';
+            chips()[0].click();
+        } finally { bridge = original; }
+        return action;
+    })()""")
+        == "pe:model:restore:model-3999"
+    )
+    assert js("__setModels([], choices.slice(0,-1)); chips().length") == 0
+    assert js("pager.textContent.includes('未找到')")
+    assert js("""
+        findChoice.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',cancelable:true}));
+        findChoice.value === '' && chips().length === 48
+    """)
+    assert js("buttons[1].click(); __setModels([], choices.slice(0,49)); chips()[0].textContent") == "model-48"
+    assert js("__setModels([], choices.slice(0,3)); pager.hidden && chips().length===3")
+    assert js("headButton.click(); __setModels([], choices); pager.hidden && !chips().length")
+
+
+def test_catalog_window_tracks_scroll_selection_and_filter(model_list, qtbot):
+    js = model_list
+    js("""
+        window.models = Array.from({length:1200}, (_,i) => ({
+            name:'model-' + String(i).padStart(4,'0'), enabled:i % 3 !== 0, meta:'128K'
+        }));
+        __setModels(models);
+        window.listBox = document.querySelector('.models-list');
+        window.startHeight = listBox.offsetHeight;
+        window.checkedCount = () => document.querySelector('.models-batch-count').textContent;
+    """)
+    assert js("rows().length < 60 && rows()[0].dataset.model === 'model-0000'")
+    js("rows()[2].click(); window.scrollTo(0, document.body.scrollHeight)")
+    qtbot.waitUntil(lambda: js("rows().at(-1).dataset.model === 'model-1199'"))
+    assert js("listBox.offsetHeight === startHeight && rows().length < 60")
+    assert js("rows().at(-1).getBoundingClientRect().bottom <= innerHeight + 1")
+    js("rows().at(-1).dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:true}))")
+    assert js("checkedCount()") == "已选 1198 项"
+    js("window.scrollTo(0, 0)")
+    qtbot.waitUntil(lambda: js("rows()[0].dataset.model === 'model-0000'"))
+    assert js("rows()[2].dataset.selected === 'true' && rows()[0].dataset.selected === 'false'")
+    js("document.querySelector('.model-head-check').click()")
+    assert js("checkedCount()") == "已选 1200 项"
+    js("search.value='1199'; search.dispatchEvent(new Event('input'))")
+    qtbot.waitUntil(lambda: js("names()") == "model-1199")
+    assert js("!checkedCount() && listBox.offsetHeight < 150 && !!rows()[0].querySelector('mark')")
+    js("document.querySelector('.plugins-clear').click();toggle.click()")
+    assert js("rows()[0].dataset.model==='model-0001' && rows().length < 60")
+    js("document.querySelector('.model-head-check').click()")
+    assert js("checkedCount()") == "已选 800 项"
+    js("rows()[0].querySelector('.switch').click()")
+    assert js("checkedCount()") == "已选 799 项"
+
+
+def test_catalog_search_keys_do_not_toggle_models(model_list, qtbot):
+    js = model_list
+    js("""
+        window.key = (target,key) => target.dispatchEvent(new KeyboardEvent(
+            'keydown', {key, bubbles:true, cancelable:true}));
+        search.focus();
+        search.value = 'a';
+        search.dispatchEvent(new Event('input'));
+        key(search, 'ArrowDown');
+    """)
+    assert js("document.activeElement === rows()[0].querySelector('.model-check')")
+    js("key(document.activeElement,'ArrowDown')")
+    assert js("document.activeElement === rows()[1].querySelector('.model-check')")
+    js("key(document.activeElement, 'Escape')")
+    assert js("document.activeElement === search && search.value === 'a'")
+    js("key(search,'Escape')")
+    assert js("!search.value && !document.querySelector('.model-row[data-selected=true]')")
+    assert js("!document.querySelector('.switch[aria-checked=false]')")
+
+
+def test_model_state_update_skips_refit_but_respects_filter_and_sort(model_list):
+    js = model_list
+    js("""
+        beta.click();
+        window.control = beta.querySelector('.switch');
+        control.focus();
+        window.fitCount = 0;
+        window.fit = fitAll;
+        fitAll = (...args) => { ++fitCount; return fit(...args); };
+        __setModels([{name:'beta',enabled:false},{name:'alpha',enabled:true},{name:'gamma',enabled:true}]);
+        __setModelStates(['alpha'], false);
+        fitAll = fit;
+    """)
+    assert js("fitCount") == 0
+    assert js("document.activeElement === control && beta.dataset.selected === 'false'")
+    assert js("document.querySelector('.models-batch-bar').hidden && beta.dataset.enabled === 'false'")
+    assert js("document.querySelector('.plugins-summary').textContent.includes('停用 2 个')")
+    assert js("toggle.click(); __setModelStates(['beta'], true); names()") == "beta,gamma"
+    js("toggle.click(); document.querySelector('.model-head-tail').click()")
+    assert js("names()") == "alpha,beta,gamma"
+    assert js("__setModelStates(['gamma'], false); names()") == "alpha,gamma,beta"

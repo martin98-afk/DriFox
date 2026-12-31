@@ -142,7 +142,7 @@ def test_send_text_carries_source_title(tmp_path, monkeypatch):
 def test_prefers_tool_pool_over_global_caps(tmp_path, monkeypatch):
     """能力池优先：caps_for 的 tool host 是「最后创建的主窗口」，多标签下会指错窗口。
 
-    工具池由 ToolExecutor 建（host=本窗口执行器），window_id 天然正确。这里断言
+    工具池由 ToolResources 建（host=本窗口执行器），window_id 天然正确。这里断言
     动作全部取自 tool_ctx["capabilities"]，且完全不回退到全局 caps_for。
     """
     mod = _load_tool()

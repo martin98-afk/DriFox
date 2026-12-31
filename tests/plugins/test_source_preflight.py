@@ -67,6 +67,7 @@ def test_isolated_preflight_does_not_run_module_and_rechecks_at_commit(tmp_path,
                     commit()
             receipt = live_source.reload_status("sample")
             assert receipt["reason"] == "incompatible_structure" and receipt["file"] == "panel.py"
+            assert receipt["reason_detail"] == "definition_changed"
             assert receipt["prepared"] == 1 and instance.title == "改版"
             write_text_keep_eol(file, source + "\nif (")
             worker.submit(prepare).result()
@@ -207,12 +208,48 @@ def test_replacement_during_read_rejects_mixed_revision(tmp_path, monkeypatch):
     assert reads == 2
 
 
+@pytest.mark.skipif(sys.platform != "darwin" or getattr(sys, "frozen", False), reason="macOS 源码启动")
+def test_macos_compiler_does_not_reload_desktop_entry_or_leave_helper(tmp_path):
+    """后台只编译源码，不能重新执行启动脚本或留下资源跟踪进程。"""
+    import subprocess
+
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    entry = tmp_path / "隔离启动.py"
+    write_text_keep_eol(entry, """
+import marshal, os, sys
+from pathlib import Path
+import psutil
+
+if __name__ != '__main__':
+    Path('loaded-twice').touch()
+else:
+    sys.path.insert(0, sys.argv[1])
+    from plugins.extension_host.loaders import tool_preflight as prep
+    me = psutil.Process()
+    initial = {p.pid for p in me.children()}
+    compiler = prep._FrozenCompiler()
+    try:
+        assert compiler.process.pid != os.getpid()
+        data = compiler.call(prep._compile_bytes, b"sentinel = 1", "fixture.py", sys.flags.optimize)
+        assert marshal.loads(data).co_filename == "fixture.py"
+    finally:
+        compiler.close()
+    assert not Path('loaded-twice').exists()
+    assert not [p.name() for p in me.children() if p.pid not in initial]
+""")
+    subprocess.run([sys.executable, str(entry), root], cwd=tmp_path, check=True, timeout=15)
+    assert not (tmp_path / "loaded-twice").exists()
+
+
 def test_process_preflight_stays_out_of_watchdog_frames(tmp_path, monkeypatch):
     """与看门狗同时抓栈时，宿主只能看到预处理请求，不能持有编译器的 Python 帧。"""
     from concurrent import interpreters
 
-    if sys.platform != "win32":
+    if sys.platform not in ("win32", "darwin"):
         monkeypatch.setattr(tool_preflight, "_use_process", lambda: True)
+    assert tool_preflight._use_process()
     monkeypatch.setattr(interpreters, "create", lambda: pytest.fail("预处理不应创建子解释器"))
     path = tmp_path / "panel.py"
     source = b"def value(): return 1\n" + b"# test\n" * 8000
@@ -290,6 +327,29 @@ def test_packaged_analyzer_spawns_without_executing_module(tmp_path):
     finally:
         compiler.close()
     assert not compiler.process.is_alive()
+
+
+def test_import_scan_isolated_and_fallback_agree(tmp_path, monkeypatch):
+    from drifox_zero.loaders import _reload_groups
+
+    marker = tmp_path / "ran"
+    source = f"open({str(marker)!r}, 'x').close()\nfrom . import sibling\n".encode() + b"# test\n" * 8000
+    package = "plugins.sample.widgets"
+    expected = _reload_groups.scan_imports(source, package)
+    assert source_preflight.scan_imports(source, package) == expected
+
+    def unexpected(*args):
+        pytest.fail("大文件不应在宿主解释器解析导入")
+
+    monkeypatch.setattr(_reload_groups, "scan_imports", unexpected)
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            assert pool.submit(source_preflight.scan_imports, source, package).result() == expected
+            with pytest.raises(ValueError):
+                pool.submit(source_preflight.scan_imports, source + b"__import__('sys')\n", package).result()
+        finally:
+            pool.submit(tool_preflight.close_compiler).result()
+    assert not marker.exists()
 
 
 def test_analyzer_exits_cleanly_when_parent_closes_between_requests():

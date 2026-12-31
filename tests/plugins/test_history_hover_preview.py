@@ -16,7 +16,7 @@ pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 
 
 def test_session_preview_follows_web_row(qtbot, monkeypatch, qapp, tmp_path):
     web = import_module("plugins.history-manager.ui.history_web_page")
-    repo = tmp_path / "项目"
+    repo = tmp_path / "DriFox"
     (repo / ".git" / "refs").mkdir(parents=True)
     (repo / ".git" / "objects").mkdir()
     (repo / ".git" / "HEAD").write_bytes(b"ref: refs/heads/dev\n")
@@ -26,6 +26,15 @@ def test_session_preview_follows_web_row(qtbot, monkeypatch, qapp, tmp_path):
         for i in range(160)
     ]
     records[1]["worktree_path"] = str(repo)
+    records[1]["preview"] = "检查会话切换时的滚动位置和消息渲染，避免列表滚动后位置错乱"
+    records[1]["last_user_ts"] = "2026-12-20 03:00:00"
+    records[1]["last_time"] = "2026-12-01 01:00:00"
+    web._RELATIVE_TIME_CACHE.clear()
+    monkeypatch.setattr(
+        web,
+        "format_relative_time",
+        lambda value: "3 周前" if value == "2026-12-20 03:00:00" else f"时间:{value}",
+    )
     roots = []
     apis = {
         "session.history": {"list": lambda *a: records},
@@ -65,7 +74,10 @@ def test_session_preview_follows_web_row(qtbot, monkeypatch, qapp, tmp_path):
     qtbot.waitUntil(lambda: page._session_preview is not None and page._session_preview.isVisible(), timeout=3000)
     card = page._session_preview
     assert card._payload["title"] == titles[1] and card._payload["state"] == "streaming"
-    assert card._payload["branch"] == "dev" and card._payload["worktree"] == "DriFox / 主工作树"
+    assert card._payload["desc"] == records[1]["preview"]
+    assert card._payload["time"] == "3 周前"
+    assert card._desc_lines and card._time_text == "3 周前"
+    assert card._payload["branch"] == "dev" and card._payload["worktree"] == "主工作树"
     assert not roots
     assert abs(card.frameGeometry().center().y() - Cursor.pos().y()) <= 2
     assert card.x() + tab_hover_card._SHADOW == view.mapToGlobal(QPoint(view.width(), 0)).x() + tab_hover_card._GAP
@@ -89,3 +101,4 @@ def test_session_preview_follows_web_row(qtbot, monkeypatch, qapp, tmp_path):
     qtbot.waitUntil(lambda: card.isVisible(), timeout=3000)
     page.hide()
     assert not card.isVisible() and not card._guard.isActive()
+    web._RELATIVE_TIME_CACHE.clear()

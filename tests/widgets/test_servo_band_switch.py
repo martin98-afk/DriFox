@@ -61,6 +61,65 @@ def test_short_page_coverage_needs_exact_frame(field, value):
     assert not view._covers_static_view()
 
 
+def test_stream_surface_survives_tool_clock_switch_and_respects_exact_geometry(qapp):
+    from PyQt5.QtWidgets import QWidget
+
+    window = QWidget()
+    window.resize(900, 720)
+    view = _viewer_stub(
+        _full_card_height=True, _stream_surface=True, _streaming=True, _is_history=False, _band_pending=None,
+        width=lambda: 800, height=lambda: 257, window=lambda: window, devicePixelRatioF=lambda: 2,
+    )
+    view._stream_rows = True
+    rows = view._surface_height()
+    assert 257 < rows and (rows - 257) * 2 * 1600 * 4 <= 1024 * 1024
+    del view._stream_rows
+    for height in range(257, rows + 1):
+        view.height = lambda h=height: h
+        assert view._surface_height() == rows
+    view.height = lambda: 259
+    for key, value in (
+        ("_has_charts", True), ("_exporting_image", True), ("_band_pending", 1), ("_paint_y", 8),
+        ("_confirmed_toggle_height", 259), ("_streaming", False), ("_is_history", True),
+    ):
+        old = view.__dict__.get(key)
+        setattr(view, key, value)
+        assert view._surface_height() == 259
+        setattr(view, key, old)
+
+
+def test_long_shared_card_reuses_band_during_window_resize(qapp):
+    from PyQt5.QtWidgets import QWidget
+
+    window = QWidget()
+    view = _viewer_stub(
+        _shared_canvas=True,
+        _full_card_height=True,
+        width=lambda: 800,
+        height=lambda: 45000,
+        window=lambda: window,
+        devicePixelRatioF=lambda: 1.0,
+    )
+    heights = []
+    for height in range(800, 873, 3):
+        window.resize(1200, height)
+        rows = view._surface_height()
+        assert height * 1.5 <= rows <= height * 2
+        heights.append(rows)
+    assert set(heights) == {1600}
+    window.resize(1200, 768)
+    assert view._surface_height() == 1400
+    assert view.height() == 45000
+    view.height = lambda: 580
+    assert view._surface_height() == 580
+    view.height = lambda: 45000
+    view._has_charts = True
+    assert view._surface_height() == 2 * window.height()
+    view._has_charts = False
+    view._exporting_image = True
+    assert view._surface_height() == 2 * window.height()
+
+
 def test_stream_progress_cannot_cross_document_or_geometry():
     page = SimpleNamespace(_dom_text_len=2)
     view = _viewer_stub(
@@ -544,3 +603,35 @@ def test_interrupt_keeps_last_complete_tail_until_compositor_has_new_layout(qapp
     tag = bytes((213, 192 + ((target >> 6) & 63), 192 + (target & 63), 255))
     view._present_frame(tag, 708, 1600, generation=3)
     assert commits == [True] and not view.__dict__.get("_stop_band_height")
+
+
+@pytest.mark.parametrize("reply", [True, "svg"])
+def test_band_waits_for_position_before_timing_composition(qtbot, monkeypatch, reply):
+    view = CodeWebViewer()
+    qtbot.addWidget(view)
+    callbacks = []
+    monkeypatch.setattr(view, "runJavaScript", lambda js, cb=None: callbacks.append(cb))
+    view._request_band(400)
+    timer = view._band_guard_timer
+    assert timer.isActive() and timer.interval() > view._BAND_GUARD_MS
+    callbacks[0](reply)
+    assert timer.interval() == (2000 if reply == "svg" else view._BAND_GUARD_MS)
+    view._cancel_band_switch()
+    callbacks[0](True)
+    assert not timer.isActive()
+
+
+def test_band_marker_before_script_reply_keeps_clean_frame_guard(qtbot, monkeypatch):
+    view = CodeWebViewer()
+    qtbot.addWidget(view)
+    callbacks = []
+    monkeypatch.setattr(view, "runJavaScript", lambda js, cb=None: callbacks.append(cb))
+    monkeypatch.setattr(view, "_send", lambda *args, **kwargs: None)
+    view._request_band(400)
+    marker = view._band_pending
+    view._present_frame(marker + bytes(252), 8, 8, first=0, end=8, generation=0)
+    assert view._band_marker_seen
+    assert view._band_guard_timer.interval() == view._BAND_GUARD_MS
+    callbacks[0](False)
+    assert view._band_pending == marker
+    assert view._band_guard_timer.isActive()

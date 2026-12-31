@@ -3,7 +3,7 @@
 
 契约：tools 是请求前缀最外层，服务端 prompt cache 按前缀匹配；
 会话内必须完全冻结，插件工具增删改、热重载、MCP 启停均不得改动当前会话的
-工具定义（新工具由 PluginChanged hook 注入 schema + tool_execute 中转调用）。
+工具定义（新工具由 tool_search 按需查询定义 + tool_execute 中转调用）。
 换代条件只有：换会话 / 换 agent / 进出团队。
 """
 
@@ -31,13 +31,13 @@ def _tool(name: str, desc: str = "d") -> dict:
 
 
 def _engine(mgr):
-    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+    from plugins.session_backend.core.engines.ui.engine import UIEngine
 
     engine = UIEngine.__new__(UIEngine)
     engine._agent_manager = mgr
     engine._get_agent_manager = lambda: mgr
     engine._current_agent = "build"
-    engine._tool_executor = None
+    engine._tool_resources = None
     engine._tools_snapshot = None
     engine._tools_snapshot_lock = threading.Lock()
     return engine
@@ -108,11 +108,11 @@ def test_snapshot_returned_copy_is_isolated():
 def test_plugin_tool_changes_never_rotate_snapshot(monkeypatch):
     """插件工具增删改一律不换代：tools 前缀永远稳定
 
-    新工具由 PluginChanged hook 注入 schema + tool_execute 中转调用；
-    移除工具调用时由 ToolExecutor 返 Unknown tool。
+    新工具由 tool_search 按需查询定义 + tool_execute 中转调用；
+    移除工具调用时由 ToolResources 返 Unknown tool。
     """
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
-    from plugins.conversation_engine.core.hooks import hook_manager
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+    from plugins.hook_dispatch.core.hooks import hook_manager
 
     mgr = _FakeAgentMgr([_tool("bash")])
     engine = _engine(mgr)
@@ -134,18 +134,18 @@ def test_plugin_tool_changes_never_rotate_snapshot(monkeypatch):
 
 
 def test_presend_worker_uses_tools_provider():
-    """发送路径：_PreSendWorker 优先走注入的快照提供方，跳过自身聚合"""
+    """发送路径：InputPreparation 优先走注入的快照提供方，跳过自身聚合"""
     from unittest.mock import MagicMock
 
-    from plugins.conversation_engine.core.engines.ui.engine import _PreSendWorker
+    from plugins.session_backend.core.engines.ui.engine import InputPreparation
 
     session = MagicMock(session_id="s1")
     calls = []
-    worker = _PreSendWorker(
+    worker = InputPreparation(
         hook_mgr=None, session=session, user_text="hi", content_to_store="hi",
         user_prompt_ctx=None, pre_user_ctx=None, post_user_ctx=None, llm_config={},
         adapter=MagicMock(), current_agent="build", window_workdir=".", agent_manager=MagicMock(),
-        tool_executor=MagicMock(), tools_provider=lambda sid: calls.append(sid) or [{"sentinel": True}],
+        tool_resources=MagicMock(), tools_provider=lambda sid: calls.append(sid) or [{"sentinel": True}],
     )
     worker.run()
 
@@ -157,7 +157,7 @@ def test_presend_worker_uses_tools_provider():
 def test_restart_restores_order_but_never_restores_a_stale_tool():
     import json
     from types import SimpleNamespace
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     def request(session, tools, agent="build"):
         engine = _engine(_FakeAgentMgr(tools))
@@ -181,7 +181,7 @@ def test_restart_restores_order_but_never_restores_a_stale_tool():
 
 
 def test_budget_projection_reuses_only_same_frozen_catalog_and_effective_limit(monkeypatch):
-    from plugins.tool_runtime.toolkit import tool_loading
+    from plugins.tool_backend.toolkit import tool_loading
 
     tools = [_tool("tool_search"), _tool("tool_execute"), _tool("read"), _tool("bash", "word " * 4000)]
     engine = _engine(_FakeAgentMgr(tools))
@@ -209,3 +209,33 @@ def test_budget_projection_reuses_only_same_frozen_catalog_and_effective_limit(m
     assert len(fits) == 4 and fits[-1][1] > fits[-2][1]
     snapshots["b"]["pins"].add("bash")
     assert len(engine.get_session_tools_schema("b", small)) == 4 and len(fits) == 5
+
+
+def test_only_new_auto_sessions_start_with_compact_tool_prefix(monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.session_backend import dependencies
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+
+    cfg = SimpleNamespace(
+        tool_loading=SimpleNamespace(value="auto"),
+        mcp_enabled=SimpleNamespace(value=True),
+        pinned_tools=SimpleNamespace(value=[]),
+    )
+    monkeypatch.setattr(dependencies, "base_settings", lambda: cfg)
+    catalog = [_tool(name) for name in ("tool_search", "show_artifacts", "read", "tool_execute")]
+
+    def request(session, tools):
+        engine = _engine(_FakeAgentMgr(tools))
+        engine._session_manager = SimpleNamespace(get_current_session=lambda: session)
+        return engine.get_session_tools_schema(session.session_id)
+
+    history = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "ok"}]
+    old = ChatSession(messages=history)
+    assert request(old, catalog) == catalog
+    fresh = ChatSession(messages=history[:1])
+    first = request(fresh, catalog)
+    assert first == [catalog[0], *catalog[2:]]
+    fresh.messages = history
+    resumed = ChatSession.from_dict(fresh.to_dict())
+    assert request(resumed, catalog[::-1]) == first

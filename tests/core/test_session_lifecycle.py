@@ -4,7 +4,7 @@ import importlib.util
 
 
 def test_action_queue():
-    from plugins.conversation_engine.core.conversation.action_queue import WindowActionQueue
+    from plugins.session_backend.core.conversation.action_queue import WindowActionQueue
 
     queue = WindowActionQueue()
     assert queue.enqueue("win", "send", {"expected_session_id": "B", "text": "B-only"})
@@ -35,8 +35,8 @@ def test_handoff_file(tmp_path, monkeypatch):
 
 def test_queued_runner():
     from types import SimpleNamespace
-    from plugins.conversation_engine.core.conversation import events
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_events import events
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = ConversationService()
     started = []
@@ -51,8 +51,8 @@ def test_queued_runner():
 
 
 def test_pending_interaction():
-    from plugins.conversation_engine.core.conversation import events
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_events import events
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = ConversationService()
     service.send("A", "first")
@@ -64,8 +64,8 @@ def test_pending_interaction():
 
 
 def test_queue_order():
-    from plugins.conversation_engine.core.conversation import events
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_events import events
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = ConversationService()
     service.policy.max_parallel_runs = 1
@@ -79,7 +79,7 @@ def test_queue_order():
 
 
 def test_failed_action_preserves_other_sessions():
-    from plugins.conversation_engine.core.conversation.action_queue import WindowActionQueue
+    from plugins.session_backend.core.conversation.action_queue import WindowActionQueue
 
     q = WindowActionQueue()
     q.enqueue("w", "new", {"expected_session_id": "a"})
@@ -95,8 +95,8 @@ def test_failed_action_preserves_other_sessions():
 
 
 def test_empty_queue_reclaimed_and_seq_survives_until_removal():
-    from plugins.conversation_engine.core.conversation import events
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_events import events
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = ConversationService()
     for i in range(100):
@@ -110,8 +110,8 @@ def test_empty_queue_reclaimed_and_seq_survives_until_removal():
 
 
 def test_duplicate_active_request_does_not_leave_empty_queue():
-    from plugins.conversation_engine.core.conversation import events
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_events import events
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = ConversationService()
     rid = service.send("a", "once")
@@ -121,8 +121,8 @@ def test_duplicate_active_request_does_not_leave_empty_queue():
 
 
 def test_removal_revokes_subscriptions_and_owned_messages(qapp):
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = ConversationService()
     backend = ChatBackend(window_id="forget")
@@ -141,7 +141,7 @@ def test_removal_revokes_subscriptions_and_owned_messages(qapp):
 
 
 def test_backend_submission_requires_live_runner():
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.session_backend.core.conversation.service import ConversationService
 
     service = ConversationService()
     service.send("missing", "must fail", require_runner=True)
@@ -150,18 +150,118 @@ def test_backend_submission_requires_live_runner():
     assert row and row.state.value == "error"
 
 
-def test_handoff_waits_for_matching_success_and_drops_cancelled_content():
-    from plugins.conversation_engine.core.conversation.action_queue import WindowActionQueue
+def test_handoff_waits_for_matching_success_and_drops_cancelled_content(monkeypatch):
+    from plugins.session_backend.core.conversation import action_queue
+    from plugins.session_backend.core.conversation.service import ConversationService, ev
 
-    q = WindowActionQueue()
-    for sid in ("a", "b"):
-        q.enqueue("w", "handoff", {"expected_session_id": sid, "source_request_id": "id", "content": sid})
-    assert all("content" not in item["payload"] for item in q.peek("w"))
-    q.settle_handoff("w", "a", "old", completed=True)
+    q = action_queue.WindowActionQueue()
+    monkeypatch.setattr(action_queue, "_QUEUE", q)
+    service = ConversationService()
+    for sid in ("a", "b", "c"):
+        rid = service.send(sid, "start")
+        args = dict(title="test", content=sid, text="continue")
+        assert not service.stage_handoff(sid, "old", "w", **args)
+        assert service.stage_handoff(sid, rid, "w", **args)
+        assert not service.stage_handoff(sid, rid, "w", **args)
+        service.publish(sid, ev.RUN_FINISHED, {"request_id": "old"})
+        assert not q.peek("w")
+        if sid == "a":
+            service.stop(sid)
+        elif sid == "b":
+            service.forget_session(sid)
+        service.publish(sid, ev.RUN_FINISHED, {"request_id": rid})
+    assert q.peek("w") == [{"action": "handoff", "payload": {"expected_session_id": "c"}}]
     delivered = []
-    assert not q.drain("w", {"handoff": delivered.append})
-    q.settle_handoff("w", "a", "id", completed=False)
-    q.settle_handoff("w", "b", "id", completed=True)
     assert q.drain("w", {"handoff": delivered.append}) == 1
-    assert delivered == [{"expected_session_id": "b", "content": "b"}]
+    assert delivered == [dict(expected_session_id="c", title="test", content="c", text="continue")]
     assert not q.peek("w")
+
+
+def test_handoff_cancellation_wins_over_synchronous_finish(monkeypatch):
+    from plugins.session_backend.core.conversation import action_queue
+    from plugins.session_backend.core.conversation.service import ConversationService, ev
+
+    queue = action_queue.WindowActionQueue()
+    monkeypatch.setattr(action_queue, "_QUEUE", queue)
+    args = dict(title="test", content="pending", text="continue")
+    results = []
+
+    def finish(sid, rid):
+        results.append(service.stage_handoff(sid, rid, "w", **args))
+        results.append(service.publish(sid, ev.RUN_FINISHED, dict(request_id=rid, ok=True))["type"])
+
+    service = ConversationService(stopper=finish)
+    for sid in ("stop", "cancel"):
+        rid = service.send(sid, "start")
+        assert service.stage_handoff(sid, rid, "w", **args)
+        if sid == "stop":
+            assert service.stop(sid)
+        else:
+            assert service.cancel_request(sid, rid)
+        assert not queue.peek("w")
+        assert service.publish(sid, ev.RUN_FINISHED, dict(request_id=rid))["stale"]
+    assert results == [False, ev.RUN_STOPPED] * 2
+
+
+def test_handoff_terminal_observer_clears_target_generation(monkeypatch):
+    from plugins.session_backend.core.conversation import action_queue
+    from plugins.session_backend.core.conversation.service import ConversationService, ev
+
+    q = action_queue.WindowActionQueue()
+    monkeypatch.setattr(action_queue, "_QUEUE", q)
+    service = ConversationService()
+    args = dict(title="test", content="not for a closed window", text="continue")
+    other = service.send("other", "start")
+    assert service.stage_handoff("other", other, "w2", **args)
+    for mode in ("window", "session"):
+        sid = f"sid-{mode}"
+        rid = service.send(sid, "start")
+        assert service.stage_handoff(sid, rid, "w", **args)
+
+        def close_target(_, event):
+            if event["type"] != ev.RUN_FINISHED:
+                return
+            if mode == "window":
+                q.clear("w")
+            else:
+                q.clear_for_session("w", sid)
+            assert not q.peek("w")
+
+        sub = service.subscribe(sid, close_target)
+        service.publish(sid, ev.RUN_FINISHED, {"request_id": rid, "ok": True})
+        assert not q.take_pending("w")
+        sub.unsubscribe()
+    service.publish("other", ev.RUN_FINISHED, {"request_id": other, "ok": True})
+    assert q.take_pending("w2") == [{"action": "handoff", "payload": dict(expected_session_id="other", **args)}]
+
+    # 窗口 ID 重用时，新阶段仍能交接，旧代际不能恢复。
+    rid = service.send("last", "start")
+    assert service.stage_handoff("last", rid, "w", **args)
+    service.publish("last", ev.RUN_FINISHED, {"request_id": rid, "ok": True})
+    assert len(q.take_pending("w")) == 1
+    assert not q._handoff_guards
+
+
+def test_handoff_source_forgotten_during_terminal_or_after_queue(monkeypatch):
+    from plugins.session_backend.core.conversation import action_queue
+    from plugins.session_backend.core.conversation.service import ConversationService, ev
+
+    q = action_queue.WindowActionQueue()
+    monkeypatch.setattr(action_queue, "_QUEUE", q)
+    service = ConversationService()
+    args = dict(title="test", content="removed session contents", text="continue")
+    sid = "forgotten"
+    rid = service.send(sid, "start")
+    assert service.stage_handoff(sid, rid, "w", **args)
+    sub = service.subscribe(sid, lambda sid, e: service.forget_session(sid) if e["type"] == ev.RUN_FINISHED else None)
+    service.publish(sid, ev.RUN_FINISHED, {"request_id": rid, "ok": True})
+    assert not q.take_pending("w")
+    assert not sub.active
+
+    rid = service.send(sid, "reopen")
+    assert service.stage_handoff(sid, rid, "w", **args)
+    service.publish(sid, ev.RUN_FINISHED, {"request_id": rid, "ok": True})
+    assert q.peek("w")
+    assert q.enqueue("w", "send", {"expected_session_id": "other", "text": "keep"})
+    service.forget_session(sid)
+    assert q.take_pending("w") == [{"action": "send", "payload": {"expected_session_id": "other", "text": "keep"}}]

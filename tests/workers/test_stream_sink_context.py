@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.workers.stream_sink_context import StreamSinkContext
+from plugins.model_backend.inference.stream_sink_context import StreamSinkContext
 
 
 def test_stream_context_reads_current_worker_state():
@@ -38,3 +38,35 @@ def test_stream_context_supports_worker_without_dict():
     ctx = StreamSinkContext(worker)
     ctx.is_cancelled = True
     assert worker._is_cancelled is ctx.is_cancelled is True
+
+
+def test_stream_usage_retains_split_counters_and_ignores_zero_placeholders():
+    import time
+    from unittest.mock import Mock
+
+    from plugins.model_backend.inference.session import SessionModel
+
+    model = SessionModel.__new__(SessionModel)
+    model._prices = {}
+    model._last_usage = None
+    model._owner = Mock()
+    model._llm_req_t0 = time.monotonic() - 1
+    model._last_ttft_ms = 100
+    ctx = StreamSinkContext(model)
+    ctx.last_usage = {"prompt_tokens": 1234, "completion_tokens": 0}
+    ctx.last_usage = {"prompt_tokens": 0, "completion_tokens": 20}
+    ctx.last_usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    assert ctx.last_usage == {"prompt_tokens": 1234, "completion_tokens": 20}
+    assert model._owner.request_usage.call_count == 2
+    assert model._owner.request_usage.call_args.args[0] == ctx.last_usage
+
+
+def test_request_pricing_uses_cache_rates_and_preserves_explicit_zero():
+    from plugins.model_backend.inference.cache_tracker import request_cost_usd
+
+    usage = dict(prompt_tokens=1000, completion_tokens=100, cache_read=500, cache_write_5m=100)
+    prices = dict(input=2, output=8, cache_read=0.25, cache_write=2.5)
+    assert request_cost_usd(usage, prices) == pytest.approx((400 * 2 + 100 * 8 + 500 * 0.25 + 100 * 2.5) / 1e6)
+    assert request_cost_usd(usage, {}) is None
+    assert request_cost_usd(usage, dict.fromkeys(prices, 0)) == 0
+    assert request_cost_usd(dict(usage, cache_read=1001), prices) is None

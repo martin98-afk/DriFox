@@ -15,6 +15,9 @@
     "ui": true,
     "tools": true
   },
+  "tool_entry_capabilities": {
+    "design": ["service.qt_frontend:studio_edit"]
+  },
   "service_contracts": {
     "service.desktop-studio:layout": {
       "summary": "整窗接管、布置和撤回原生界面",
@@ -26,11 +29,13 @@
     }
   },
   "capabilities": [
+    "ui.slots",
     "window.host",
     "window.active",
     "window.current",
     "plugin.config.read",
     "plugin.config.write",
+    "service.qt_frontend:studio_edit",
     "service.desktop-studio:edit",
     "service.desktop-studio:layout"
   ],

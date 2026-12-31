@@ -228,16 +228,18 @@ def test_session_card_registered_as_workbench_tab():
 
     tree = ast.parse(src)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "register_floating_card":
+        if isinstance(node, ast.Call) and any(
+            k.arg == "slot" and getattr(k.value, "value", None) == "card:floating" for k in node.keywords
+        ):
             kw = {
                 k.arg: getattr(k.value, "id", None) or getattr(k.value, "value", None)
                 for k in node.keywords
-                if k.arg in ("card_id", "container")
+                if k.arg in ("entry_id", "container")
             }
-            assert kw.get("card_id") in (CARD_ID, "CARD_ID")
+            assert kw.get("entry_id") in (CARD_ID, "CARD_ID")
             assert kw.get("container") == "right"
             return
-    pytest.fail("未找到 register_floating_card 声明")
+    pytest.fail("未找到 card:floating 声明")
 
 
 class _FakeFacade:
@@ -484,6 +486,54 @@ def test_thread_card_sends_to_current_thread_and_rejects_session_switch(card, mo
     card._message.returnPressed.emit()
     assert len(calls) == 1
     assert card._message.text() == "new message"
+
+
+def test_unsent_followup_belongs_to_turn_and_session(card, monkeypatch, qtbot):
+    from types import SimpleNamespace
+
+    from PyQt5.QtCore import Qt
+
+    session = "parent"
+    calls = []
+
+    def control(sid, action, thread, **kwargs):
+        calls.append((sid, action, thread, kwargs))
+        return {"task_ids": ["new"], "turn_id": "new"}
+
+    def load(turn, name="coder"):
+        card.load(turn, name, [], {"status": "finished"})
+
+    facade = SimpleNamespace(
+        thread_store=SimpleNamespace(find_turn=lambda *args: {"thread_id": "thread"}),
+        control_thread=control,
+        show_session=load,
+    )
+    monkeypatch.setattr(_session_card_mod, "_current_facade", lambda: (facade, session))
+    load("first")
+    card.resize(460, 450)
+    card.show()
+    qtbot.keyClicks(card._message, "review patch")
+    load("second")
+    assert not card._message.text()
+    card._action.setCurrentIndex(card._action.findData("fork"))
+    qtbot.keyClicks(card._message, "new plan")
+    # 临时查看非文本操作，回来后不得把分叉草稿改为对原任务的追问。
+    card._action.setCurrentIndex(card._action.findData("retry"))
+    load("first")
+    assert card._message.text() == "review patch"
+    assert card._action.currentData() == "send"
+    session = "another"
+    load("first")
+    assert not card._message.text()
+    session = "parent"
+    load("first")
+    qtbot.keyClick(card._message, Qt.Key_Return)
+    assert calls == [("parent", "send", "thread", {"message": "review patch"})]
+    assert card._task_id == "new" and not card._message.text()
+    load("first")
+    assert not card._message.text()
+    load("second")
+    assert card._action.currentData() == "fork" and card._message.text() == "new plan"
 
 
 def test_card_theme_controls_and_targeted_reply(card, monkeypatch):

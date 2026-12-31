@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """垃圾桶软删除：delete.trash_enabled + stash_delete_targets_to_trash"""
 
-from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, stash_delete_targets_to_trash
+from plugins.tool_backend.toolkit.sandbox import SandboxConfig, stash_delete_targets_to_trash
 
 
 def _cfg(tmp_path):
@@ -51,7 +51,7 @@ def test_stash_noop_for_non_delete(tmp_path):
 
 def test_stash_survives_failure(tmp_path, monkeypatch):
     """单个目标移动失败不阻断其余目标（快照同款语义）"""
-    import plugins.tool_runtime.toolkit.sandbox as sandbox_mod
+    import plugins.tool_backend.toolkit.sandbox as sandbox_mod
 
     workdir = tmp_path / "proj"
     workdir.mkdir()

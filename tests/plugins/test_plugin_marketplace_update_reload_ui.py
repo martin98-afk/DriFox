@@ -39,17 +39,15 @@ def test_update_reload_reloads_plugin_ui(monkeypatch):
         def get_plugin(self, name):
             return self.plugin
 
-    class FakeRegistry:
-        def load_plugin(self, name, path):
-            calls.append(("load", name, str(path)))
+    installer = import_module("plugins.plugin-marketplace.ui.installer")
+    monkeypatch.setattr(installer, "plugin_control", lambda: {"reload_ui": lambda name: calls.append(("load", name))})
 
     monkeypatch.setattr(pm_mod.PluginManager, "get_instance", staticmethod(lambda: FakePM()))
-    monkeypatch.setattr(controller_mod, "ui_registry", FakeRegistry())
 
     card = MarketplaceController.__new__(MarketplaceController)
     card._reload_plugin_ui_on_gui("demo")
 
-    assert calls == [("rescan", "demo"), ("load", "demo", "plugin-path")], (
+    assert calls == [("rescan", "demo"), ("load", "demo")], (
         f"更新后未重载 UI，实际调用: {calls}"
     )
 
@@ -77,12 +75,10 @@ def test_update_reload_skips_ui_without_ui_component(monkeypatch):
         def get_plugin(self, name):
             return self.plugin
 
-    class FakeRegistry:
-        def load_plugin(self, name, path):
-            calls.append(("load", name, str(path)))
+    installer = import_module("plugins.plugin-marketplace.ui.installer")
+    monkeypatch.setattr(installer, "plugin_control", lambda: {"reload_ui": lambda name: calls.append(("load", name))})
 
     monkeypatch.setattr(pm_mod.PluginManager, "get_instance", staticmethod(lambda: FakePM()))
-    monkeypatch.setattr(controller_mod, "ui_registry", FakeRegistry())
 
     card = MarketplaceController.__new__(MarketplaceController)
     card._reload_plugin_ui_on_gui("demo")

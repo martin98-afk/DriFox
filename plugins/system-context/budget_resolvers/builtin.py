@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from hashlib import md5
+from sys import getsizeof
+from threading import Lock
 from typing import Any, Dict
 
 from drifox_zero.sdk import cfg_ratio, count_messages_tokens
@@ -33,9 +35,9 @@ class BuiltInBudgetResolver:
 
     def __init__(self) -> None:
         self._system_tokens_cache: "OrderedDict[str, int]" = OrderedDict()
-        # 身份短路哨兵：(id, len) → token 值；system_content 会话内多为同一
-        # 对象，命中免掉每轮全量 encode+md5（先例 token_estimator P1 指纹缓存）
-        self._st_fast: tuple[tuple[int, int], int] | None = None
+        # 只保留一份有大小上限的提示。只比较对象地址和长度会在地址复用时命中旧值。
+        self._st_fast: tuple[str, int] | None = None
+        self._lock = Lock()
 
     def resolve(self, llm_config: Dict[str, Any], system_content: str = "") -> BudgetResult:
         llm_config = llm_config or {}
@@ -69,31 +71,26 @@ class BuiltInBudgetResolver:
         return BudgetResult(budget=history_budget, target_tokens=max(1, int(history_budget * target_ratio)))
 
     def _cached_system_tokens(self, content: str) -> int:
-        # 前置身份短路：(id, len) 双重校验命中直接返回，miss 才付 encode+md5。
-        # id 复用且等长的脏命中（新串复用旧串 id、长度相同）会持续沿用旧值——
-        # 直到 len 变化或旧串被 GC 后 id 被再次复用为止；与 md5 指纹缓存口径一致
-        # （key 为内容 md5，内容不变则值恒真），脏命中仅影响预算比例，不丢数据
-        ident = (id(content), len(content))
         fast = self._st_fast
-        if fast is not None and fast[0] == ident:
+        if fast is not None and fast[0] == content:
             return fast[1]
         key = md5(content.encode("utf-8")).hexdigest()
-        cached = self._system_tokens_cache.get(key)
-        if cached is not None:
+        tokens = self._system_tokens_cache.get(key)
+        if tokens is None:
+            try:
+                tokens = count_messages_tokens([{"role": "system", "content": content}])
+            except Exception:
+                tokens = 0
+        # 计量留在锁外。并发回填可能已淘汰旧键，先写入再调整 LRU。
+        with self._lock:
+            self._system_tokens_cache[key] = tokens
             self._system_tokens_cache.move_to_end(key)
-            self._st_fast = (ident, cached)
-            return cached
-        try:
-            tokens = count_messages_tokens([{"role": "system", "content": content}])
-        except Exception:
-            tokens = 0
-        self._system_tokens_cache[key] = tokens
-        if len(self._system_tokens_cache) > 64:
-            self._system_tokens_cache.popitem(last=False)
-        self._st_fast = (ident, tokens)
+            if len(self._system_tokens_cache) > 64:
+                self._system_tokens_cache.popitem(last=False)
+            self._st_fast = (content, tokens) if getsizeof(content) <= 256 * 1024 else None
         return tokens
 
 
 def register(registry):
     """系统插件注册入口 — 被 runtime_component_loader.scan_roots 调用。"""
-    registry.register(BuiltInBudgetResolver())
+    registry["context.budget.register"](BuiltInBudgetResolver())

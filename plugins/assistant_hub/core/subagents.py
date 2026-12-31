@@ -6,7 +6,7 @@
 
 与 Agent 的关系
 ===============
-``plugins.conversation_engine.core.conversation.agent.Agent`` 仍是执行期的权威描述（谁跑、什么工具、
+``plugins.session_backend.core.conversation.agent.Agent`` 仍是执行期的权威描述（谁跑、什么工具、
 什么权限）。本模块负责**实体持久化**，构造时产出 Agent 兼容字段，供
 ``AgentManager`` 消费。字段同名同义，不做第二套语义。
 

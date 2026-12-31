@@ -12,6 +12,7 @@ Token 估算模块 - 提供精确的 token 计数功能
 
 import re
 import threading
+import weakref
 from functools import lru_cache
 from operator import eq
 from typing import Dict, List, Optional
@@ -21,10 +22,7 @@ from ..dependencies import context_policy
 # tiktoken 优先，否则降级
 try:
     import tiktoken
-
-    _TIKTOKEN_AVAILABLE = True
 except ImportError:
-    _TIKTOKEN_AVAILABLE = False
     tiktoken = None
 
 
@@ -202,7 +200,7 @@ def _get_encoding_name(model: str = "gpt-4") -> str:
 @lru_cache(maxsize=8)
 def _get_encoder(encoding_name: str):
     """获取编码器实例 (带缓存)"""
-    if not _TIKTOKEN_AVAILABLE:
+    if tiktoken is None:
         return None
 
     try:
@@ -300,20 +298,37 @@ _MAX_TOKEN_CACHE_ENTRIES = 4
 _token_count_cache_local = threading.local()
 
 
+class _TokenState:
+    """每个存活的线程一份。登记表不延长工作线程及其缓存的生命周期。"""
+
+    def __init__(self):
+        self.cache = []
+        self.cursors = {}
+
+
+_token_states: weakref.WeakValueDictionary[int, _TokenState] = weakref.WeakValueDictionary()
+_token_lock = threading.RLock()
+_release_version = 0
+
+
+def _token_state() -> _TokenState:
+    state = getattr(_token_count_cache_local, "state", None)
+    if state is None:
+        state = _token_count_cache_local.state = _TokenState()
+        with _token_lock:
+            _token_states[id(state)] = state
+    return state
+
+
 def _get_token_cache() -> list:
-    """获取 thread-local 的 is 列表缓存"""
-    cache = getattr(_token_count_cache_local, "cache", None)
-    if cache is None:
-        cache = []
-        _token_count_cache_local.cache = cache
-    return cache
+    return _token_state().cache
 
 
 def _content_sig(messages: list, model: str = "") -> tuple:
     """内容敏感签名：消息数 + 末条消息对象身份 + 末条内容指纹（与
     usage.py:_snapshot_sig 同法）。
 
-    is 身份缓存的正确性补丁：同列表对象 in-place 累积（chat_worker 的
+    is 身份缓存的正确性补丁：同列表对象 in-place 累积（运行时 的
     current_messages 跨工具迭代 extend）时对象身份不变、内容已变，仅靠 `is`
     判定会恒命中首轮旧值 → 圆环/token_usage 全程旧值（2026-11-17 诊断证实）。
     [B4] 第三维末条 raw：原地改写（流式更新同对象同 id，len 也不变）
@@ -326,13 +341,18 @@ def _content_sig(messages: list, model: str = "") -> tuple:
     )
 
 
-def _set_token_cache(messages: list, model: str, tools_sig: int, result: int, *, last_raw: int | None = None, ratio: float | None = None):
-    """写入 is 列表缓存；超上限时逐出最旧条目"""
-    cache = _get_token_cache()
-    # 移除同一对象的旧条目（若有）
-    cache[:] = [e for e in cache if e[0] is not messages]
-    sig = _content_sig(messages, model) if last_raw is None else (len(messages), id(messages[-1]), last_raw)
-    cache.append((messages, model, tools_sig, sig, result, ratio))
+def _set_token_cache(cache: list, messages: list, model: str, tools_sig: int, result: int, last_raw: int, ratio: float):
+    """调用方持锁。连续追加通常只需替换最近一项，不复制整张表。"""
+    sig = (len(messages), id(messages[-1]), last_raw)
+    entry = (messages, model, tools_sig, sig, result, ratio)
+    if cache and cache[-1][0] is messages:
+        cache[-1] = entry
+        return
+    for index, previous in enumerate(cache):
+        if previous[0] is messages:
+            cache.pop(index)
+            break
+    cache.append(entry)
     if len(cache) > _MAX_TOKEN_CACHE_ENTRIES:
         cache.pop(0)
 
@@ -346,14 +366,17 @@ def _lookup_token_cache(messages: list, model: str, tools_sig: int, ratio: float
     if ratio is None:
         ratio = _get_model_token_ratio(model)
     cache = _get_token_cache()
-    for index, entry in enumerate(cache):
-        obj, m, ts, sig, result, cached_ratio = entry
-        if obj is messages and m == model and ts == tools_sig and cached_ratio == ratio:
-            if _content_sig(messages, model) != sig:
-                return None
-            # 命中后移到末尾保活（LRU）
-            cache.append(cache.pop(index))
-            return result
+    with _token_lock:
+        for index, entry in enumerate(cache):
+            obj, m, ts, sig, result, cached_ratio = entry
+            if obj is messages and m == model and ts == tools_sig and cached_ratio == ratio:
+                cache.append(cache.pop(index))
+                break
+        else:
+            return None
+    # 分词和插件调用都在锁外。释放缓存时不等待大段文本的估算。
+    if _content_sig(messages, model) == sig:
+        return result
     return None
 
 
@@ -361,9 +384,9 @@ def _lookup_token_cache(messages: list, model: str, tools_sig: int, ratio: float
 
 
 # ========== [B4] 前缀游标增量估算（无 usage 供应商场景）==========
-# 现状（T3-C）：chat_worker 每轮 extend 后 content_sig 必 MISS → 每轮 O(全部
+# 现状（T3-C）：运行时 每轮 extend 后 content_sig 必 MISS → 每轮 O(全部
 # 消息) 重分词，已算前缀无增量复用（MiniMax 类不返 usage 的供应商每轮付出）。
-# 方案（T4f）：按「已计前缀 id 元组 + raw 累计」记游标，新请求前缀一致时仅对
+# 方案（T4f）：按「已计前缀 id 列表 + raw 累计」记游标，新请求前缀一致时仅对
 # 新增段增量分词；缩短/前缀位变化/末条被原地改写（id 不变内容变——流式更新
 # 场景，用「末条重算对比游标值」检测）一律全量重算兜底。
 # 等价性红线：游标存 ratio 应用前、tools 之外的 raw 前缀和——与全量路径同一
@@ -371,50 +394,46 @@ def _lookup_token_cache(messages: list, model: str, tools_sig: int, ratio: float
 # tools tokens 每次重算（有 P1 指纹缓存，廉价）。
 # 已知边界：非末条的原地改写检测不到（append-only 场景不存在该形态，
 # T4g 定论接受）；游标挂 estimator 内部 thread-local，对调用方透明，
-# chat_worker / subagent_worker 的全量估算调用点自动受益。
-_prefix_cursor_cache_local = threading.local()
+# 运行时 / SubAgentExecutor 的全量估算调用点自动受益。
 _PREFIX_CURSOR_MAX_ENTRIES = 4  # 活跃 messages 列表数少，与 is 缓存同级
 
 
 def _get_prefix_cursors() -> dict:
-    """thread-local 游标表：键 (id(messages), model, tools_sig) → (ids 元组, raw 前缀和, 末条 raw)"""
-    c = getattr(_prefix_cursor_cache_local, "cursors", None)
-    if c is None:
-        c = {}
-        _prefix_cursor_cache_local.cursors = c
-    return c
+    """thread-local 游标表：键 (id(messages), model, tools_sig) → (ids 列表, raw 前缀和, 末条 raw)"""
+    return _token_state().cursors
 
 
-def discard_message_tokens(message_ids: set[int]) -> None:
-    """会话释放时同步丢弃当前线程中对应列表的强引用和前缀游标。"""
-    cache = getattr(_token_count_cache_local, "cache", None)
-    if cache:
-        cache[:] = [entry for entry in cache if id(entry[0]) not in message_ids]
-    cursors = getattr(_prefix_cursor_cache_local, "cursors", None)
-    if cursors:
-        for key in list(cursors):
-            if key[0] in message_ids:
-                del cursors[key]
+def discard_message_tokens(message_ids: set[int], *, all_threads: bool = False) -> None:
+    """普通逐出只操作当前线程。显式释放会话时同步摘除空闲线程的引用。"""
+    _retire_message_tokens(message_ids, all_threads)
 
 
-def clear_session_token_caches(*, keep_text_estimates: bool = False) -> None:
-    """释放会话消息引用和游标，可保留跨会话复用的文本估算。"""
-    _get_token_cache().clear()
-    _get_prefix_cursors().clear()
+def _retire_message_tokens(message_ids: set[int] | None, all_threads: bool) -> None:
+    global _release_version
+    # 不在共享锁内析构长消息表和游标。无关线程也无需重新分配整张缓存。
+    retired = []
+    with _token_lock:
+        if all_threads:
+            _release_version += 1
+            states = tuple(_token_states.values())
+        else:
+            local = getattr(_token_count_cache_local, "state", None)
+            states = (local,) if local is not None else ()
+        for state in states:
+            cache = state.cache
+            for index in range(len(cache) - 1, -1, -1):
+                if message_ids is None or id(cache[index][0]) in message_ids:
+                    retired.append(cache.pop(index))
+            for key in tuple(state.cursors):
+                if message_ids is None or key[0] in message_ids:
+                    retired.append(state.cursors.pop(key))
+
+
+def clear_session_token_caches(*, keep_text_estimates: bool = False, all_threads: bool = False) -> None:
+    """会话切换只清理本线程，显式清理还可释放空闲工作线程的消息引用和游标。"""
+    _retire_message_tokens(None, all_threads)
     if not keep_text_estimates:
         _estimate_tokens_cached.cache_clear()
-
-
-def _prefix_cursor_store(messages: list, model: str, tools_sig: int, raw_total: int, last_raw: int) -> None:
-    """全量重算后建/刷新游标（FIFO 有界，与 is 缓存同法）。"""
-    cursors = _get_prefix_cursors()
-    cursors[(id(messages), model, tools_sig)] = (
-        tuple(map(id, messages)),
-        raw_total,
-        last_raw,
-    )
-    while len(cursors) > _PREFIX_CURSOR_MAX_ENTRIES:
-        cursors.pop(next(iter(cursors)))
 
 
 def _prefix_cursor_lookup(
@@ -431,7 +450,8 @@ def _prefix_cursor_lookup(
         None = 任一兜底条件命中（缩短/前缀位变化/末条改写/无游标），
                调用方走全量重算并由全量路径重建游标。
     """
-    cursors = _get_prefix_cursors()
+    state = _token_state()
+    cursors = state.cursors
     key = (id(messages), model, tools_sig)
     cur = cursors.get(key)
     if cur is None:
@@ -459,10 +479,14 @@ def _prefix_cursor_lookup(
     if tools:
         total_raw += count_tools_tokens(tools, model, ratio)
     result = max(0, int(total_raw * ratio))
-    # 游标推进（新增段拼接 + raw 累计；无新增时末条未变，last_raw 保持）
+    # 游标推进（只在计数成功后追加新增段 + raw 累计；无新增时末条未变，last_raw 保持）
     if added_ids:
-        cursors[key] = (ids + tuple(added_ids), raw_total, last_raw)
-        _set_token_cache(messages, model, tools_sig, result, last_raw=last_raw, ratio=ratio)
+        with _token_lock:
+            # 估算期间会话可能已释放。结果仍交给调用方，但不能把旧游标装回缓存。
+            if cursors.get(key) is cur:
+                ids.extend(added_ids)
+                cursors[key] = (ids, raw_total, last_raw)
+                _set_token_cache(state.cache, messages, model, tools_sig, result, last_raw, ratio)
     return result
 
 
@@ -659,6 +683,7 @@ def count_messages_tokens(
     # 多入口 is 缓存：身份比较，彻底防 id 复用脏命中
     # 循环内 [msg] 临时列表每次全新对象 → 必然 MISS → 正确
     # P1：指纹经 is 身份缓存，同一 tools 列表对象不再每轮 str() 全量序列化
+    version = _release_version
     tools_sig = _tools_signature(tools)
     # [B4] 游标先于 is 缓存：content_sig（len+id(last)）检测不到末条原地
     # 改写（流式更新同对象同 id），游标的末条重算对比能兜住该盲区；
@@ -694,9 +719,15 @@ def count_messages_tokens(
 
     # 确保返回值非负（防御性编程）
     result = max(0, total)
-    _set_token_cache(messages, model, tools_sig, result, last_raw=last_raw, ratio=ratio)
-    # [B4] 全量重算后重建游标（增量路径的基线）
-    _prefix_cursor_store(messages, model, tools_sig, raw_msgs_total, last_raw)
+    ids = list(map(id, messages))
+    with _token_lock:
+        if version == _release_version:
+            state = _token_state()
+            _set_token_cache(state.cache, messages, model, tools_sig, result, last_raw, ratio)
+            cursors = state.cursors
+            cursors[(id(messages), model, tools_sig)] = (ids, raw_msgs_total, last_raw)
+            while len(cursors) > _PREFIX_CURSOR_MAX_ENTRIES:
+                cursors.pop(next(iter(cursors)))
     return result
 
 
@@ -816,7 +847,7 @@ class TokenCounter:
 
     def __init__(self, model: str = "gpt-4"):
         self.model = model
-        self._cache: Dict[str, int] = {}
+        self._cache: Dict[int, int] = {}
         self._cache_enabled = True
         self._miss_count = 0
         self._hit_count = 0

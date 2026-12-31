@@ -5,9 +5,9 @@
 """
 from __future__ import annotations
 
-from plugins.conversation_engine.core.conversation import events as ev
-from plugins.conversation_engine.core.conversation.runtime import RuntimePolicy
-from plugins.conversation_engine.core.conversation.service import ConversationService
+from plugins.session_events import events as ev
+from plugins.session_backend.core.conversation.runtime import RuntimePolicy
+from plugins.session_backend.core.conversation.service import ConversationService
 
 
 class _Clock:

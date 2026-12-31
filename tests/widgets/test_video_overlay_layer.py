@@ -125,8 +125,15 @@ def test_brightness_boost_parses_css_rgba(layer):
 
 def test_loop_replays_on_end_of_media(layer):
     plays = []
+    layer._player.setMedia = lambda *args: None
     layer._player.play = lambda: plays.append(1)
+    layer.apply_config({"video": "loop.mp4"})
+    plays.clear()
     layer._on_status(QMediaPlayer.EndOfMedia)
     assert len(plays) == 1
     layer._on_status(QMediaPlayer.LoadedMedia)
+    assert len(plays) == 1
+    # 主题卸载后到达的旧回调不能重新开始播放。
+    layer.stop_video()
+    layer._on_status(QMediaPlayer.EndOfMedia)
     assert len(plays) == 1

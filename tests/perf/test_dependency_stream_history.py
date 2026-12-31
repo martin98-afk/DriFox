@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from drifox_zero import plugin_deps
-from plugins.conversation_engine.contracts.message_serializer import SerializeContext
-from plugins.conversation_engine.contracts.model_adapter import ProtocolFlags
+from plugins.model_backend.contracts.message_serializer import SerializeContext
+from plugins.model_backend.contracts.model_adapter import ProtocolFlags
 from plugins.qt_frontend.widgets import stream_scan
 
 pytestmark = pytest.mark.perf

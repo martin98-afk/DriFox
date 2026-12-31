@@ -30,7 +30,7 @@ def test_resolve_plugin_declarations(monkeypatch):
 
     root = Path(__file__).resolve().parents[2] / "plugins"
     plugins = {}
-    for name in ("qt_frontend", "conversation_engine", "system-team", "system-providers"):
+    for name in ("qt_frontend", "session_service", "system-team", "system-providers"):
         path = root / name
         manifest = json.loads((path / ".drifox-plugin/plugin.json").read_bytes())
         plugins[name] = SimpleNamespace(path=path, manifest=manifest)
@@ -89,9 +89,9 @@ def test_long_tool_reply(qapp):
 
 
 def test_save_reasoning(tmp_path, monkeypatch):
-    from plugins.session_storage.store.serde import deserialize, serialize
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.serde import deserialize, serialize
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     monkeypatch.setattr(DatabaseManager, "_instance", None)
@@ -121,7 +121,7 @@ def test_save_reasoning(tmp_path, monkeypatch):
 def test_large_message_decode():
     from random import Random
 
-    from plugins.session_storage.store.serde import deserialize, serialize
+    from plugins.storage_backend.store.serde import deserialize, serialize
 
     message = {"content": "测试" + Random(11).randbytes(1024 * 1024).hex()}
     blob = serialize(message)

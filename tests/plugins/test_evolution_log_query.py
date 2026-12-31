@@ -12,33 +12,27 @@ from pathlib import Path
 import pytest
 
 
-def _load_module():
-    p = (
-        Path(__file__).parent.parent.parent
-        / ".drifox"
-        / "plugins"
-        / "self-evolver"
-        / "tools"
-        / "evolution_log_query.py"
-    )
-    if source := os.environ.get("DRIFOX_COMMUNITY_SOURCE"):
-        p = Path(source) / "plugins/self-evolver/tools/evolution_log_query.py"
-    spec = importlib.util.spec_from_file_location("evolution_log_query", p)
-    assert spec and spec.loader, f"无法加载 evolution_log_query: {p}"
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
-    return m
+@pytest.fixture(scope="module")
+def log_query_module():
+    """显式指定社区源码时只测该版本，否则沿用仓库本地安装的插件。"""
+    source = os.environ.get("DRIFOX_COMMUNITY_SOURCE")
+    root = Path(source).expanduser() if source else Path(__file__).resolve().parents[2] / ".drifox"
+    path = root / "plugins/self-evolver/tools/evolution_log_query.py"
+    assert path.is_file(), f"找不到 {path}，请将 DRIFOX_COMMUNITY_SOURCE 设为可信的 DriFoxPlugins 仓库根目录"
+    spec = importlib.util.spec_from_file_location("evolution_log_query", path)
+    assert spec and spec.loader, f"无法加载 evolution_log_query: {path}"
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 @pytest.fixture
-def lq(tmp_path):
-    """加载模块 + 注入 tmp_path 日志目录 + 清空 journal 副作用。"""
-    mod = _load_module()
+def lq(log_query_module, tmp_path, monkeypatch):
     log_dir = tmp_path / "logs"
-    log_dir.mkdir(parents=True)
-    mod._logs_dir = lambda: log_dir  # type: ignore[assignment]
-    mod._read_journal = lambda: []  # type: ignore[assignment]
-    return mod
+    log_dir.mkdir()
+    monkeypatch.setattr(log_query_module, "_logs_dir", lambda: log_dir)
+    monkeypatch.setattr(log_query_module, "_read_journal", lambda: [])
+    return log_query_module
 
 
 def _write_log(log_dir: Path, name: str, lines: list[str]) -> Path:
@@ -286,7 +280,7 @@ def test_context_invalid_line_no(lq, fake_logs):
 def test_triage_detects_error_and_loop(lq):
     """triage 必须命中 ERROR 行 + 工具调用循环（独立构造数据）。"""
     log_dir = lq._logs_dir()
-    lines = ["2026-08-28 10:00:00 | INFO | core.x | [ToolExecutor] Executing tool: evolution_journal"] * 10 + [
+    lines = ["2026-08-28 10:00:00 | INFO | core.x | [ToolResources] Executing tool: evolution_journal"] * 10 + [
         "2026-08-28 10:01:00 | ERROR | core.x | boom"
     ]
     _write_log(log_dir, "all.log", lines)
@@ -307,12 +301,12 @@ def test_triage_missing_log(lq):
 
 def test_impl_routes_list(lq):
     r = lq._impl({}, operation="list")
-    assert r is not None
+    assert r is not None and r.success and "无 .log 文件" in r.content
 
 
 def test_impl_routes_unknown_op(lq):
     r = lq._impl({}, operation="bogus")
-    assert r is not None
+    assert r is not None and not r.success
     err = getattr(r, "error", "")
     assert "可用 list/query/context/triage" in err
 
@@ -322,9 +316,9 @@ def test_impl_returns_for_each_op(lq):
     _write_log(
         log_dir,
         "all.log",
-        ["2026-08-28 10:00:00 | INFO | x | [ToolExecutor] Executing tool: demo"] * 9
+        ["2026-08-28 10:00:00 | INFO | x | [ToolResources] Executing tool: demo"] * 9
         + ["2026-08-28 10:01:00 | ERROR | x | boom"],
     )
-    for op in ("list", "query", "context", "triage"):
-        r = lq._impl({}, operation=op)
-        assert r is not None, f"{op} 未返回结果"
+    for op, marker in (("list", "all.log"), ("query", "[query]"), ("context", "←"), ("triage", "工具调用循环")):
+        r = lq._impl({}, operation=op, line_no=1)
+        assert r is not None and r.success and marker in r.content, (op, r)

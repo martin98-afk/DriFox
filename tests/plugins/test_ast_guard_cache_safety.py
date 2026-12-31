@@ -258,3 +258,43 @@ def test_cold_and_cached_compile_inputs_match(tmp_path):
     compiled = compile(tree, str(path), "exec")
     assert compiled == compile(text, str(path), "exec")
     assert compiled.co_filename == str(path)
+
+
+def test_cache_turnover_only_drops_oldest_analysis(monkeypatch, tmp_path):
+    monkeypatch.setattr(g, "_GUARD_CACHE_MAX", 3)
+    monkeypatch.setattr(g, "_schedule_flush", lambda: None)
+    monkeypatch.setitem(g._disk_cache_state, "dirty", False)
+    path = tmp_path / "entry.py"
+    for i in range(3):
+        assert g.guard_plugin_source(f"def register(r): return {i}", path)[0].ok
+    memory = list(g._guard_cache)
+    disk = list(g._disk_cache_state["entries"])
+    assert g.guard_plugin_source("def register(r): return 3", path)[0].ok
+    assert len(g._guard_cache) == len(g._disk_cache_state["entries"]) == 3
+    assert list(g._guard_cache)[:2] == memory[1:]
+    assert list(g._disk_cache_state["entries"])[:2] == disk[1:]
+
+
+def test_flush_preserves_updates_during_write(monkeypatch, tmp_path):
+    import json
+
+    path = tmp_path / "cache.json"
+    monkeypatch.setattr(g, "_disk_cache_path", lambda: path)
+    state = dict(g._disk_cache_state, loaded=True, enabled=True, entries={})
+    monkeypatch.setattr(g, "_disk_cache_state", state)
+    analysis = g._SourceAnalysis([], True, [], False)
+    g._disk_cache_store("first", analysis)
+    dump = json.dump
+
+    def update_during_dump(*args, **kwargs):
+        g._disk_cache_store("second", analysis)
+        return dump(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "dump", update_during_dump)
+        g.flush_disk_cache()
+    assert state["dirty"]
+    assert list(json.loads(path.read_text(encoding="utf-8"))["entries"]) == ["first"]
+    g.flush_disk_cache()
+    assert not state["dirty"]
+    assert list(json.loads(path.read_text(encoding="utf-8"))["entries"]) == ["first", "second"]

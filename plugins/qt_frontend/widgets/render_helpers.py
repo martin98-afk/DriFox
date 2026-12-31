@@ -472,17 +472,30 @@ _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+),?\d* \+(\d+),?\d* @@(.*)")
 _DIFF_HEADERS = re.compile(r"\n(?:--- |\+\+\+ )[^\n]*")
 
 
-def _summarize_diff(diff_text: str) -> dict:
-    """按行首计数，仅为文件头分配字符串。兼容 splitlines 支持的其它行分隔符。"""
-    if "\r" in diff_text:
+def _normalize_diff_lines(diff_text: str, *, counts_only: bool = False) -> str:
+    # 只读行首时 CRLF 的 LF 已足够定位，无需复制整个差异。
+    if "\r" in diff_text and (not counts_only or diff_text.count("\r") != diff_text.count("\r\n")):
         diff_text = diff_text.replace("\r\n", "\n").replace("\r", "\n")
     if any(sep in diff_text for sep in "\v\f\x1c\x1d\x1e\x85\u2028\u2029"):
         diff_text = "\n".join(diff_text.splitlines())
+    return diff_text
+
+
+def _diff_counts(diff_text: str) -> tuple[int, int]:
+    """按已规范化的行首计数，跳过文件头。"""
 
     def count_changes(sign: str) -> int:
         marker = sign * 3
         first = diff_text.startswith(sign) and not diff_text.startswith(marker)
         return first + diff_text.count("\n" + sign) - diff_text.count("\n" + marker)
+
+    return count_changes("+"), count_changes("-")
+
+
+def _summarize_diff(diff_text: str) -> dict:
+    """按行首计数，仅为文件头分配字符串。兼容 splitlines 支持的其它行分隔符。"""
+    diff_text = _normalize_diff_lines(diff_text)
+    added, deleted = _diff_counts(diff_text)
 
     def headers():
         if diff_text.startswith(("--- ", "+++ ")):
@@ -505,7 +518,7 @@ def _summarize_diff(diff_text: str) -> dict:
                 files[display] = None
             pending_old = ""
 
-    return {"added": count_changes("+"), "deleted": count_changes("-"), "files": list(files)}
+    return {"added": added, "deleted": deleted, "files": list(files)}
 
 
 def _diff_preview_lines(text: str, limit: int = 500) -> tuple[list, int]:
@@ -1114,7 +1127,7 @@ def _render_text_output(
     """将工具结果以格式化 <pre> 文本块渲染
 
     渲染完全由工具插件决定：优先调用插件注册的 render 闭包
-    （如 bash 终端风格 / question 弹窗 / screenshot 图片 / codegraph 结构化），
+    （如 bash 终端风格 / question 弹窗 / screenshot 图片），
     未注册闭包时回退通用等宽 <pre> 兜底。允许延迟注入时，None 表示有正文但可延后构造。
     """
     if not isinstance(result, str):

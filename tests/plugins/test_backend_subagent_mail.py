@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.backend import ChatBackend
-from plugins.conversation_engine.core.conversation.message_merge import merge_worker_messages
+from plugins.session_backend.core.conversation.backend import ChatBackend
+from plugins.session_backend.core.conversation.message_merge import merge_worker_messages
 
 
 def _env_payload(body="进展正文", event_id="ev-b1"):
@@ -145,7 +145,7 @@ def test_idle_deliver_persists_and_envelope_survives_merge():
 
 
 def test_busy_mail_waits_for_model_boundary_even_if_session_is_reopened():
-    from plugins.conversation_engine.core.conversation.message_content import group_messages_for_display
+    from plugins.session_backend.core.conversation.message_content import group_messages_for_display
 
     b, sess, q = _mk_backend()
     body, hk, _, mail = _env_payload()
@@ -167,7 +167,7 @@ def test_busy_mail_waits_for_model_boundary_even_if_session_is_reopened():
 
 
 def _route_parent(monkeypatch, backend):
-    from plugins.conversation_engine.capabilities import ui_core
+    from plugins.session_backend.capabilities import ui_core
 
     host = SimpleNamespace(backend=backend, _window_id="w")
     monkeypatch.setattr(ui_core, "_live_session", lambda *_: host)
@@ -232,7 +232,7 @@ def test_owner_can_resume_evicted_parent_without_taking_over_other_windows(monke
 def test_answer_receipt_replaces_only_its_quote_and_survives_old_worker_snapshot():
     from copy import deepcopy
 
-    from plugins.conversation_engine.core.conversation.subagent_quote import public_delivery
+    from plugins.session_backend.core.conversation.subagent_quote import public_delivery
 
     b, sess, _ = _mk_backend(False)
     body, hk, _, mail = _env_payload()
@@ -256,8 +256,8 @@ def test_answer_receipt_replaces_only_its_quote_and_survives_old_worker_snapshot
 def test_idle_retry_respects_explicit_stop_until_next_send(monkeypatch, reason):
     from unittest.mock import Mock
 
-    from plugins.conversation_engine.contracts.loop_policy import LoopDecision
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.runtime_bridge.contracts.loop_policy import LoopDecision
+    from plugins.model_backend.inference.model_exchange import ModelExchange
     from plugins.foundation.infra.dispatch import Worker
 
     b, sess, q = _mk_backend()
@@ -267,9 +267,14 @@ def test_idle_retry_respects_explicit_stop_until_next_send(monkeypatch, reason):
     assert deliver()
     foreign = {"_delivery_id": "e2", "_delivery_session_id": "s2", "_subagent_mail": {"kind": "report"}}
     q.put(dict(foreign))
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    from plugins.runtime_bridge.execution.rounds import RuntimeRounds
+
+    class Probe(RuntimeRounds, ModelExchange):
+        pass
+
+    worker = Probe.__new__(Probe)
     Worker.__init__(worker)
-    worker.tool_executor = SimpleNamespace(_backend=b)
+    worker.tool_resources = SimpleNamespace(_backend=b)
     worker.session_id = "s1"
     worker._is_cancelled = reason == "cancel"
     worker._loop_round_count = 1
@@ -278,7 +283,7 @@ def test_idle_retry_respects_explicit_stop_until_next_send(monkeypatch, reason):
         max_rounds=lambda _: 1 if reason == "quota" else None,
         should_continue=lambda _: LoopDecision.STOP,
     )
-    assert not worker._drain_pending_hooks_before_exit([])
+    assert not worker._drain_pending_hooks_before_exit(worker, [])
     b._internal_delivery_is_busy = lambda sid: False
     assert deliver() and deliver()
     b.send_to_session.assert_not_called()

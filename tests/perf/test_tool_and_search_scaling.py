@@ -20,7 +20,7 @@ def _measure(label, run):
 
 
 def test_tool_catalog(monkeypatch):
-    from plugins.tool_runtime import toolkit
+    from plugins.tool_backend import toolkit
 
     def schema(i):
         params = {
@@ -93,8 +93,8 @@ def test_native_cached_prose(qapp):
 
 
 def test_history_search(tmp_path, monkeypatch):
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(SessionStore, "_instance", None)

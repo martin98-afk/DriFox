@@ -43,3 +43,12 @@ class ContractSearchTest(TestCase):
         metadata._public_index.cache_clear()
         self.assertEqual(metadata.describe("history.read"), {})
         self.assertEqual(metadata.search("get")[0]["id"], "new")
+
+    def test_limit_applies_after_ranking_and_surface_filter(self):
+        index = {f"x{i:04}": _entry(f"x{i:04}", "read", []) for i in reversed(range(1000))}
+        index["read"] = _entry("read", "", ["ui"])
+        index["read.next"] = _entry("read.next", "", [])
+        self.load.return_value = index
+        result = metadata.search("read", limit=3, surface="tool")
+        self.assertEqual([item["id"] for item in result], ["read.next", "x0000", "x0001"])
+        self.assertEqual(metadata.search("read", limit=1)[0]["id"], "read")

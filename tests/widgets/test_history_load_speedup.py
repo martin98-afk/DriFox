@@ -15,8 +15,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import plugins.qt_frontend.main_widget as mw
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from tests.main_window_source import method_module
 
 
 class _FakeCard:
@@ -29,7 +29,7 @@ class _FakeCard:
 
 @pytest.fixture
 def fake_message_card(monkeypatch):
-    monkeypatch.setattr(mw, "MessageCard", _FakeCard)
+    monkeypatch.setattr(method_module("_render_message_to_card"), "MessageCard", _FakeCard)
     return _FakeCard
 
 
@@ -37,7 +37,9 @@ def fake_message_card(monkeypatch):
 def no_qt_timer(monkeypatch):
     """隔离 QTimer.singleShot，收集 (delay, fn) 调用供断言"""
     calls = []
-    monkeypatch.setattr(mw.QTimer, "singleShot", staticmethod(lambda ms, fn: calls.append((ms, fn))))
+    timer = MagicMock()
+    timer.singleShot.side_effect = lambda ms, fn: calls.append((ms, fn))
+    monkeypatch.setattr(method_module("_render_message_to_card"), "QTimer", timer)
     return calls
 
 

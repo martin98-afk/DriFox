@@ -80,8 +80,8 @@ def test_tool_component_index(monkeypatch, tmp_path):
 
 
 def test_tool_ingest():
-    from plugins.conversation_engine.core.context.pipeline import ContextPipeline
-    from plugins.conversation_engine.core.context.view import ContextView
+    from plugins.context_pipeline.core.context.pipeline import ContextPipeline
+    from plugins.context_pipeline.core.context.view import ContextView
 
     normalize = import_module("plugins.system-context.context_tiers.tool_normalize")
     shape = import_module("plugins.system-context.context_tiers.tool_shape")
@@ -121,9 +121,9 @@ def test_tool_ingest():
 
 def test_tool_output_cards(qapp, monkeypatch):
     from plugins.qt_frontend.widgets import render_helpers as renderer
-    from plugins.tool_runtime import toolkit
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
-    from plugins.tool_runtime.toolkit.tool_name_mapper import ToolNameMapper
+    from plugins.tool_backend import toolkit
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.tool_name_mapper import ToolNameMapper
 
     monkeypatch.setattr(toolkit, "_plugin_tools_loaded", True)
     monkeypatch.setattr(ToolNameMapper, "_alias_snapshot", None)

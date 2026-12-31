@@ -29,6 +29,8 @@ from typing import Dict, List, Optional, Tuple
 
 from loguru import logger
 
+from drifox_zero.loaders.registration import registrations
+
 
 @dataclass(frozen=True)
 class ComponentItem:
@@ -46,21 +48,7 @@ class ComponentItem:
 # 细项来源分类：同一类目录结构共用一套枚举策略
 _MD_SUBDIRS = frozenset({"commands", "agents", "skills", "themes"})
 _YAML_SUBDIRS = frozenset({"team_templates"})
-_PY_SUBDIRS = frozenset(
-    {
-        "providers",
-        "model_adapters",
-        "loop_policies",
-        "hook_policies",
-        "storages",
-        "serializers",
-        "gateways",
-        "engines",
-        "agent_runtimes",
-        "context_tiers",
-        "budget_resolvers",
-    }
-)
+_PY_SUBDIRS = frozenset(registrations()) - {"tools"}
 # 整体开关、不支持细分的组件（ui 是插件的一个 __init__ 入口，内部槽位
 # 由插件自己 register_* 决定，切分没有稳定 id）
 _ATOMIC_COMPONENTS = frozenset({"ui"})
@@ -184,13 +172,16 @@ def _items_json_keys(json_path: Optional[Path], wrapper: str = "") -> List[Compo
 
 
 @lru_cache(maxsize=64)
-def _md_labels(header: str) -> tuple[str, str]:
+def _md_labels(header: str, agent: bool = False) -> tuple[str, str]:
     import yaml
 
     meta = yaml.safe_load(header)
     if not isinstance(meta, dict):
         return "", ""
-    return str(meta.get("name") or ""), _shorten(str(meta.get("description") or ""))
+    # 智能体的 display_name 只用于展示，用户开关和调用仍以文件名为准。
+    label = meta.get("display_name") if agent else None
+    label = label.strip() if isinstance(label, str) else ""
+    return label or str(meta.get("name") or ""), _shorten(str(meta.get("description") or ""))
 
 
 def _parse_md_frontmatter(path: Path) -> tuple[str, str]:
@@ -201,15 +192,15 @@ def _parse_md_frontmatter(path: Path) -> tuple[str, str]:
             end = content.find("---", 3)
             header = content[3:end] if end >= 0 else content[3:]
             if getsizeof(header) > 8192:
-                return _md_labels.__wrapped__(header)
-            return _md_labels(header)
+                return _md_labels.__wrapped__(header, path.parent.name == "agents")
+            return _md_labels(header, path.parent.name == "agents")
     except Exception:
         pass
     return "", ""
 
 
 def _items_md(directory: Optional[Path], pattern: str = "*.md") -> List[ComponentItem]:
-    """按文件名 stem 枚举 md 目录，并从 frontmatter 取 name / description
+    """按文件名 stem 枚举 md 目录，并从 frontmatter 取显示名、名称与描述
 
     智能体 / 命令等 md 组件的说明写在 frontmatter 的 description 里，
     只取文件名的话设置页细项行就没有任何可辨认信息。

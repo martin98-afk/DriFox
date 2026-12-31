@@ -25,9 +25,11 @@
   "tool_entry_capabilities": {
     "file_tools": ["state.kv", "file.history"],
     "task_tools": ["state.kv"],
-    "terminal_tools": ["process.start", "workdir.read"]
+    "terminal_tools": ["process.start", "workdir.read", "browser.open"]
   },
   "capabilities": [
+    "ui.slots",
+    "browser.open",
     "file.history",
     "lsp.query",
     "process.start",

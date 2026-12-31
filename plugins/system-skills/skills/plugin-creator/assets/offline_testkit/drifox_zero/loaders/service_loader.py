@@ -254,6 +254,10 @@ def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, curre
                 spec = plugin.manifest.get("service_process")
                 if not isinstance(spec, dict) or spec.get("sandbox") != worker.sandbox:
                     raise PermissionError("不能在线取消服务资源限制")
+            if worker is not None and getattr(worker, "stdio", None) is not None:
+                spec = plugin.manifest.get("service_process")
+                if not isinstance(spec, dict) or spec.get("stdio") != worker.manifest["service_process"]["stdio"]:
+                    raise PermissionError("不能在线切换外部服务运行时或入口")
             if worker is not None and "service_process" not in plugin.manifest:
                 raise PermissionError("不能在线将独立服务降为进程内插件")
             if (
@@ -267,7 +271,10 @@ def _batch_steps(reg, plugins, *, standalone=False, remove=(), owner=None, curre
                 reuse = worker
     if reuse is not None:
         if runtime is None:
-            reuse.reload()
+            if getattr(reuse, "stdio", None):
+                reuse.reload(plugins[0])
+            else:
+                reuse.reload()
         else:
             # 等待试载时不得持有注册表锁。失败会中止目录版本提交，保留原代理和旧服务。
             yield lambda: runtime.reload_process(reuse, plugins[0])
@@ -420,6 +427,8 @@ def reload_services(name: str, plugin, *, manager=None, source_paths: tuple[Path
         return True
     manager = manager or get_manager()
     reg = CapabilityRegistry.get_instance()
+    if reg.process_pool is not None and not reg.process_pool.owns_services(name):
+        return True
     enabled = (
         plugin is not None
         and not plugin_inactive(plugin)

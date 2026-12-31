@@ -93,3 +93,18 @@ def test_unknown_attr_raises_attribute_error():
     )
     assert r.returncode != 0
     assert "NO_SUCH_THING" in (r.stderr or "")
+
+
+def test_main_window_import_leaves_unused_styles_lazy():
+    """启动主窗口也不能隐式读取三份不使用的样式。"""
+    source = """
+from pathlib import Path
+import drifox_zero
+drifox_zero.configure(Path.cwd())
+from plugins.qt_frontend.widgets import ui_helpers
+import plugins.qt_frontend.main_widget
+styles = {"TITLE_STYLE", "MODEL_BTN_STYLE", "MODEL_BTN_TEXT_STYLE"}
+assert not styles.intersection(vars(ui_helpers)), sorted(styles.intersection(vars(ui_helpers)))
+"""
+    result = subprocess.run([sys.executable, "-c", source], capture_output=True, cwd=REPO, timeout=60, text=True)
+    assert result.returncode == 0, result.stderr[-800:]

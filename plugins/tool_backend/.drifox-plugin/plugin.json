@@ -1,0 +1,180 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "tool_backend",
+  "display_name": {
+    "zh": "外部工具实现"
+  },
+  "description": "工具注册与执行、MCP、团队和工作区",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [
+    "service.extension_host:config_schemas",
+    "service.context_service:budget",
+    "service.context_service:context_policy",
+    "service.context_service:context_settings",
+    "service.context_service:pipeline",
+    "service.event_service:session_events",
+    "service.extension_host:bind_imports",
+    "service.extension_host:capabilities",
+    "service.extension_host:code_cache",
+    "service.extension_host:host",
+    "service.extension_host:host_service",
+    "service.extension_host:manager",
+    "service.extension_host:plugin_config_store",
+    "service.extension_host:plugin_management",
+    "service.extension_host:roots",
+    "service.extension_host:tool_preflight",
+    "service.foundation:dispatch",
+    "service.foundation:event_bus",
+    "service.foundation:events",
+    "service.foundation:file_operation_recorder",
+    "service.foundation:paths",
+    "service.foundation:resources",
+    "service.foundation:safe_mode",
+    "service.foundation:settings",
+    "service.foundation:tokens",
+    "service.hook_service:hook_events",
+    "service.integrations:oauth",
+    "service.integrations:provider",
+    "service.integrations:sync",
+    "service.model_service:completion",
+    "service.model_service:model_metadata",
+    "service.model_service:selector_data",
+    "service.permission_service:rules",
+    "service.session_service:action_queue",
+    "service.session_service:agents",
+    "service.session_service:messages",
+    "service.session_service:session_hooks",
+    "service.system-subagent:runtime",
+    "service.tool_service:teams",
+    "tool.implementation.register"
+  ],
+  "system_services": {
+    "contract_only": true,
+    "turn_bound": true,
+    "implements": {
+      "tool.file_changes": "file_changes",
+      "tool.scoped": "scoped",
+      "tool.settings_action": "settings_action",
+      "tool.catalog": "catalog",
+      "tool.mcp_clients": "mcp_clients",
+      "tool.registry": "registry",
+      "tool.sandbox_config": "sandbox_config",
+      "tool.teams": "teams",
+      "tool.templates": "templates",
+      "tool.subscribe_reloads": "subscribe_reloads",
+      "tool.capability_delivery": "capability_delivery",
+      "tool.capability_embeddings": "capability_embeddings",
+      "tool.capability_index": "capability_index",
+      "tool.capability_management": "capability_management",
+      "tool.command_runtime": "command_runtime",
+      "tool.command_safety": "command_safety",
+      "tool.delivery_evidence": "delivery_evidence",
+      "tool.resources": "resources",
+      "tool.facets": "facets",
+      "tool.invocations": "invocations",
+      "tool.local_mcp_gateway": "local_mcp_gateway",
+      "tool.lsp_manager": "lsp_manager",
+      "tool.lsp_settings": "lsp_settings",
+      "tool.mcp": "mcp",
+      "tool.mcp_lsp_safety": "mcp_lsp_safety",
+      "tool.mcp_recovery": "mcp_recovery",
+      "tool.mcp_sdk_bootstrap": "mcp_sdk_bootstrap",
+      "tool.plugin_tool_loader": "plugin_tool_loader",
+      "tool.process_job": "process_job",
+      "tool.process_registry": "process_registry",
+      "tool.results": "results",
+      "tool.sandbox": "sandbox",
+      "tool.security_settings": "security_settings",
+      "tool.schemas": "schemas",
+      "tool.sdk_tool_registry": "sdk_tool_registry",
+      "tool.team_members": "team_members",
+      "tool.template_manager": "template_manager",
+      "tool.template_types": "template_types",
+      "tool.tool_arg_lines": "tool_arg_lines",
+      "tool.tool_call_parser": "tool_call_parser",
+      "tool.tool_classifier": "tool_classifier",
+      "tool.tool_loading": "tool_loading",
+      "tool.tool_metadata": "tool_metadata",
+      "tool.tool_names": "tool_names",
+      "tool.tool_permission_controller": "tool_permission_controller",
+      "tool.tool_result_persister": "tool_result_persister",
+      "tool.turn_snapshot": "turn_snapshot",
+      "tool.usage_hint": "usage_hint",
+      "tool.workspace": "workspace",
+      "tool.child_session": "child_session",
+      "tool.ui_subagent_run": "ui_subagent_run",
+      "tool.ui_workdir_read": "ui_workdir_read",
+      "tool.ui_workdir_write": "ui_workdir_write",
+      "tool.ui_project_workdir": "ui_project_workdir",
+      "tool.ui_branch_refresh": "ui_branch_refresh",
+      "tool.ui_sync_working_directory": "ui_sync_working_directory",
+      "tool.ui_tool_read": "ui_tool_read",
+      "tool.ui_tool_register": "ui_tool_register",
+      "tool.ui_tool_unregister": "ui_tool_unregister",
+      "tool.ui_tool_inject": "ui_tool_inject",
+      "tool.ui_team_dispatch": "ui_team_dispatch",
+      "tool.ui_team_read": "ui_team_read",
+      "tool.ui_process_policy": "ui_process_policy",
+      "tool.ui_process_start": "ui_process_start",
+      "tool.tool_workdir_read": "tool_workdir_read",
+      "tool.tool_tool_read": "tool_tool_read",
+      "tool.tool_capability_manage": "tool_capability_manage",
+      "tool.tool_tool_register": "tool_tool_register",
+      "tool.tool_tool_unregister": "tool_tool_unregister",
+      "tool.tool_tool_inject": "tool_tool_inject",
+      "tool.tool_team_read": "tool_team_read",
+      "tool.tool_team_send": "tool_team_send",
+      "tool.tool_team_manage": "tool_team_manage",
+      "tool.tool_team_spawn": "tool_team_spawn",
+      "tool.tool_lsp_query": "tool_lsp_query",
+      "tool.tool_mcp_call": "tool_mcp_call",
+      "tool.tool_subagent_run": "tool_subagent_run",
+      "tool.tool_process_policy": "tool_process_policy",
+      "tool.tool_process_start": "tool_process_start",
+      "tool.ui_mcp_register": "ui_mcp_register"
+    },
+    "uses": [
+      "frontend.hook_draft",
+      "frontend.mcp",
+      "frontend.process_confirmation",
+      "frontend.subagent"
+    ]
+  },
+  "reload_paths": {
+    "capabilities": [
+      "services"
+    ],
+    "dependencies.py": [
+      "services"
+    ],
+    "execution": [
+      "services"
+    ],
+    "loaders": [
+      "services"
+    ],
+    "lsp": [
+      "services"
+    ],
+    "runtime": [
+      "services"
+    ],
+    "sdk_tool_registry.py": [
+      "services"
+    ],
+    "team": [
+      "services"
+    ],
+    "toolkit": [
+      "services"
+    ]
+  }
+}

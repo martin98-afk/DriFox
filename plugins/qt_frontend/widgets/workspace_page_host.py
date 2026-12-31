@@ -19,7 +19,7 @@ class WorkspacePageHost:
         self._loaded: Dict[str, Tuple[Any, Any, dict]] = {}  # page_id -> (info, widget, context)
         self._sidebar_item_ids: List[str] = []
         self._derived_tab_ids: List[Tuple[str, str]] = []  # (plugin_name, tab_id) primary_entry 派生
-        self._command_names: List[str] = []  # 已注册的 FUNCTION 命令名（用于卸载清理）
+        self._command_names: dict[str, None] = {}  # 已注册的 FUNCTION 命令名（用于卸载清理）
 
     # ── 接入 ──
 
@@ -66,7 +66,7 @@ class WorkspacePageHost:
         # 3. 注销旧命令（避免被卸载页面残留命令可调用）
         self._unregister_page_commands()
         # 4. 注册新 sidebar 入口（hide_sidebar=True 不进入口）
-        for info in reg.get_workspace_pages():
+        for info in current_pages.values():
             if info.metadata.get("hide_sidebar"):
                 continue
             item_id = f"wp:{info.page_id}"
@@ -83,10 +83,10 @@ class WorkspacePageHost:
             except Exception as e:
                 logger.warning(f"[WorkspacePageHost] sidebar register failed ({item_id}): {e}")
         # 5. 注册命令
-        self._register_page_commands(reg)
+        self._register_page_commands(reg, current_pages)
         # 6. 注册 primary_entry 派生标题栏 tab（kind=titlebar；sidebar 语义已由步骤 4 自动覆盖，
         #    声明 sidebar 反而会与自动侧栏项重复，故不支持）
-        for info in reg.get_workspace_pages():
+        for info in current_pages.values():
             entry = (info.metadata or {}).get("primary_entry")
             if not entry:
                 continue
@@ -131,9 +131,12 @@ class WorkspacePageHost:
 
     def remember_team_view(self):
         """切换会话前保存可见页面的轻量状态，控件与邮箱数据不进入记忆。"""
+        if not self._team_views or self._tab_window is None:
+            return
+        current = self._tab_window._content_area.currentWidget()
         for pid, (info, widget, context) in self._loaded.items():
             wid = context.get("window_id")
-            if wid in self._team_views and info.metadata.get("team_only") and self._tab_window._content_area.currentWidget() is widget:
+            if wid in self._team_views and info.metadata.get("team_only") and current is widget:
                 capture = getattr(widget, "view_state", None)
                 self._team_views[wid] = (pid, context["team_run_id"], capture() if capture else {})
 
@@ -146,8 +149,10 @@ class WorkspacePageHost:
         for key in list(self._parked):
             if key[1] == window_id:
                 self._discard_widget(self._parked.pop(key)[1])
-        for pid, (info, _, context) in list(self._loaded.items()):
+        for pid, (info, widget, context) in list(self._loaded.items()):
             if info.metadata.get("team_only") and context.get("window_id") == window_id:
+                if self._tab_window is not None and self._tab_window._content_area.currentWidget() is widget:
+                    self._tab_window._show_conversation_view()
                 self._destroy_page(pid)
 
     def sync_return_action(self):
@@ -171,6 +176,8 @@ class WorkspacePageHost:
 
     def sync_team_pages(self, run_id: Optional[str]) -> None:
         """离开当前团队立即清理其页面，避免切到其他会话时复用上一团队的数据。"""
+        if self._tab_window is None:
+            return
         wid = self._scope_id() or None
         for pid, (info, widget, context) in list(self._loaded.items()):
             if info.metadata.get("team_only") and (context.get("team_run_id") != run_id or context.get("window_id") != wid):
@@ -202,9 +209,9 @@ class WorkspacePageHost:
         if info is None:
             logger.warning(f"[WorkspacePageHost] unknown page {page_id}")
             return
-        team_only = info.metadata.get("team_only")
-        run_id = self.team_scope() if team_only else None
-        if team_only:
+        team_view = None
+        if info.metadata.get("team_only"):
+            run_id = self.team_scope()
             self.sync_team_pages(run_id)
             if run_id is None:
                 return
@@ -213,6 +220,7 @@ class WorkspacePageHost:
             state = saved[2] if saved and saved[:2] == (page_id, run_id) else {}
             self._tab_window._show_conversation_view()
             self._team_views[wid] = (page_id, run_id, state)
+            team_view = (wid, run_id, state)
             parked = self._parked.pop((page_id, wid, run_id), None)
             if parked:
                 self._loaded[page_id] = parked
@@ -221,9 +229,10 @@ class WorkspacePageHost:
             self.forget_team_view(self._scope_id(active))
         if page_id not in self._loaded:
             context = self._tab_window._build_ui_context()
-            if team_only:
+            if team_view is not None:
                 from ..dependencies import teams
 
+                wid, run_id, state = team_view
                 label = teams().get_team_label_by_run(run_id) if run_id else ""
                 if not label or label == run_id:
                     label = getattr(self._tab_window.get_current_window(), "_team_name", "")
@@ -239,10 +248,10 @@ class WorkspacePageHost:
             widget = self._loaded[page_id][1]
             if UIPluginRegistry.get_instance().take_docked_widget(widget):
                 self._tab_window._content_area.addWidget(widget)
-        if team_only:
+        if team_view is not None:
             self.sync_return_action()
         self._tab_window._content_area.setCurrentWidget(self._loaded[page_id][1])
-        if team_only:
+        if team_view is not None:
             self._tab_window.titleBar.set_active_tab(f"wp-tab:{page_id}")
         # 切页补刷外观：工作区页不在 WorkbenchPanel 的派发范围内（独立宿主），
         # 主题切换期间它不可见 → 只置脏，这里补到当前纪元。
@@ -255,6 +264,7 @@ class WorkspacePageHost:
 
     def destroy_page(self, page_id: str) -> bool:
         """销毁已加载的页面实例（下次打开重建）；未加载时返回 False。"""
+        self._team_views = {k: v for k, v in self._team_views.items() if v[0] != page_id}
         destroyed = False
         for key in [k for k in self._parked if k[0] == page_id]:
             self._discard_widget(self._parked.pop(key)[1])
@@ -262,7 +272,6 @@ class WorkspacePageHost:
         pair = self._loaded.get(page_id)
         if pair is not None:
             widget = pair[1]
-            self._team_views = {k: v for k, v in self._team_views.items() if v[0] != page_id}
             if self._tab_window is not None:
                 try:
                     if self._tab_window._content_area.currentWidget() is widget:
@@ -336,12 +345,13 @@ class WorkspacePageHost:
             from ..ui_plugin_registry import UIPluginRegistry
 
             UIPluginRegistry.get_instance().take_docked_widget(widget)
-            self._tab_window._content_area.removeWidget(widget)
+            if self._tab_window is not None:
+                self._tab_window._content_area.removeWidget(widget)
             widget.deleteLater()
         except Exception:
             pass
 
-    def _register_page_commands(self, reg: Any) -> None:
+    def _register_page_commands(self, reg: Any, current_pages: dict) -> None:
         """把工作区页命令登记进 UIPluginRegistry 命令账本
 
         ★ 不再直接写 CommandManager：``builtin_commands.register_all_commands()``
@@ -350,7 +360,7 @@ class WorkspacePageHost:
         清空后永久消失（症状：插件页命令在命令面板中查不到）。
         登记进账本后由 ``re_register_all_commands()`` 统一重放恢复。
         """
-        for info in reg.get_workspace_pages():
+        for info in current_pages.values():
             cmd_name = (
                 info.page_id
                 if ":" in info.page_id or info.plugin_name in ("system",)
@@ -363,8 +373,7 @@ class WorkspacePageHost:
                     lambda args, pid=info.page_id: self.show_page(pid),
                     owner=info.plugin_name,
                 )
-                if cmd_name not in self._command_names:
-                    self._command_names.append(cmd_name)
+                self._command_names[cmd_name] = None
             except Exception as e:
                 logger.warning(f"[WorkspacePageHost] command register failed ({cmd_name}): {e}")
 
@@ -377,4 +386,4 @@ class WorkspacePageHost:
                 reg.unregister_ui_command(name)
             except Exception:
                 pass
-        self._command_names = []
+        self._command_names = {}

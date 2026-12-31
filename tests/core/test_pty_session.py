@@ -13,7 +13,7 @@ import time
 
 import pytest
 
-from plugins.tool_runtime.toolkit.pty_session import PtyShellSession
+from plugins.tool_backend.toolkit.pty_session import PtyShellSession
 
 
 @pytest.mark.skipif(not PtyShellSession.is_supported(), reason="需要 Windows + pywinpty")

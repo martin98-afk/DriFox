@@ -48,7 +48,7 @@ class DownloadsFetcher:
         to_fetch: List[str] = []
         now = time.time()
 
-        for n in names:
+        for n in dict.fromkeys(names):
             if n in self._cache and now - self._cache[n][1] < TTL:
                 result[n] = self._cache[n][0]
             elif n in self._fail_ts and now - self._fail_ts[n] < FAIL_TTL:

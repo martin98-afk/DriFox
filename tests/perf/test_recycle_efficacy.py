@@ -104,6 +104,8 @@ from pathlib import Path
 import psutil
 import pytest
 
+from tests.perf.recycle_probe import drain_quota, feed_cards
+
 # 必须早于 QApplication 与任何 app.* 导入（pytest 收集期即执行）
 os.environ.setdefault("DRIFOX_DATA_DIR", str(Path(__file__).resolve().parents[2] / ".drifox-test"))
 from PyQt5.QtCore import QCoreApplication, Qt  # noqa: E402
@@ -127,94 +129,6 @@ def _rss_mb() -> float:
     return _PROC.memory_info().rss / 1048576
 
 
-@pytest.fixture(scope="module")
-def bench_window(qapp):
-    """每个模块使用一个完整的离屏窗口，在 Qt 应用退出前销毁。"""
-    from PyQt5.QtCore import QEvent
-    from PyQt5.QtWidgets import QWidget
-
-    from plugins.foundation.utils.config import Settings
-    from plugins.qt_frontend.qt import Theme, setTheme
-
-    setTheme(Theme.DARK)
-    class _FakePage(QWidget):
-        def __init__(self):
-            super().__init__()
-            self.cfg = Settings.get_instance()
-
-        def isActiveWindow(self):
-            return True
-
-        @property
-        def workflow_name(self):
-            return "recycle_bench"
-
-    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
-
-    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-
-    home = _FakePage()
-    manager = TabManagerWindow.create_instance()
-    manager.complete_construction()
-    win = OpenAIChatToolWindow(home)
-    manager.add_window(win)
-    manager.resize(1200, 900)
-    manager.show()
-    yield win
-    manager.cleanup()
-    manager.deleteLater()
-    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-
-
-@pytest.fixture()
-def window(bench_window, qtbot, monkeypatch):
-    monkeypatch.setenv("DRIFOX_QT_RENDERER", "1")
-    qtbot.waitUntil(lambda: not bench_window._initialization_in_progress, timeout=30000)
-    bench_window._clear_chat_area()
-    bench_window._batch_cards = []
-    bench_window._message_batch = []
-    return bench_window
-
-
-def _feed_cards(win, registry: weakref.WeakSet, n: int, start_index: int = 0) -> int:
-    """往真实容器灌 n 张卡片，登记进 _batch_cards；返回新建张数。
-
-    防污染：卡片只经 WeakSet 登记，局部变量用完即 del，测试代码零强引用。
-
-    每批登记可用于重建的消息，并模拟 300px 的落定高度。
-    """
-    from plugins.qt_frontend.widgets.message_card import MessageCard
-    from plugins.qt_frontend.widgets.servo_view import ServoView
-
-    made = 0
-    for i in range(n):
-        card = MessageCard("assistant")
-        card.resize(900, 300)
-        win.chat_layout.addWidget(card)
-        # [E11-#11] 手工几何：布局未激活（不 show、不泵事件）时 addWidget 的
-        # 子项 geometry 全部重叠在 (0,0)，viewport 扫描会判「全部可见」→
-        # 全批保护 → 淘汰空转（第二拦截点）。纵向排开模拟布局结果：
-        # 出屏窗口视口 ~900px 只覆盖前 3 张，远端批次距离判定才可信。
-        card.setGeometry(0, (start_index + i) * 300, 900, 300)
-        card._message_index = start_index + i
-        card._lazy_rendered = True
-        # 只验证配额和占位，不导航。每卡持有一个真实的网页控件，但不启动宿主。
-        card.viewer = ServoView(card)
-        card.viewer.setFixedHeight(300)
-        card._viewer_async_height = False
-        win._message_batch.append([{"role": "assistant", "content": str(start_index + i)}])
-        win._batch_cards.append([card])
-        registry.add(card)
-        del card  # 不持有强引用
-        made += 1
-    # 队列排空：已手工置位 _lazy_rendered，无需懒渲染（不改业务代码，只清本实例队列）
-    win._pending_lazy_cards.clear()
-    win._recount_rendered_cards()
-    win._visible_batch_end = len(win._batch_cards)
-    win._visible_batch_start = max(0, win._visible_batch_end - win._initial_visible_batch_count)
-    return made
-
-
 def _stream_acc_bytes(registry: weakref.WeakSet) -> int:
     """统计存活卡片上 _stream_text_acc 的残留字节数（leader 提供的真实洞）。"""
     total = 0
@@ -229,9 +143,9 @@ def _settle(times: int = 5) -> None:
 
 
 # ── 场景 1 + 2：真实容器累积曲线 + 稳态存活数 vs 配额 ─────────────────
-def test_perf_recycle_accumulation_curve(window):
+def test_perf_recycle_accumulation_curve(recycle_window):
     """灌入远超配额的卡片，每 SAMPLE_EVERY 张采样 RSS 与存活卡片数。"""
-    win = window
+    win = recycle_window
     quota = win._effective_max_rendered_cards()
     registry: weakref.WeakSet = weakref.WeakSet()
     print(f"[RECY] 配额 _effective_max_rendered_cards()={quota}", flush=True)
@@ -240,7 +154,7 @@ def test_perf_recycle_accumulation_curve(window):
     rss0 = _rss_mb()
     samples: list[tuple[int, float, int]] = []
     for upto in range(SAMPLE_EVERY, FEED_CARDS + 1, SAMPLE_EVERY):
-        _feed_cards(win, registry, SAMPLE_EVERY, start_index=len(registry))
+        feed_cards(win, registry, SAMPLE_EVERY, start_index=len(registry))
         _settle()
         samples.append((len(registry), _rss_mb() - rss0, len(registry)))
         print(
@@ -260,13 +174,13 @@ def test_perf_recycle_accumulation_curve(window):
 
 
 # ── 场景 3：淘汰链前后对比 ────────────────────────────────────────────
-def test_perf_recycle_unload_before_after(window):
+def test_perf_recycle_unload_before_after(recycle_window):
     """手动触发 _recycle_lru_batches，对比淘汰前后 RSS 与存活卡片数。"""
-    win = window
+    win = recycle_window
     quota = win._effective_max_rendered_cards()
     registry: weakref.WeakSet = weakref.WeakSet()
 
-    _feed_cards(win, registry, FEED_CARDS)
+    feed_cards(win, registry, FEED_CARDS)
     _settle()
 
     before_rss = _rss_mb()
@@ -282,16 +196,7 @@ def test_perf_recycle_unload_before_after(window):
         flush=True,
     )
 
-    # 真实淘汰链：温和层 LRU → 内部调 _unload_batch
-    # 正常窗口按每帧时间预算分批卸载。此基准不泵事件，直接推进后续回收拍。
-    for _ in range(FEED_CARDS):
-        previous = win._rendered_card_count
-        win._recycle_lru_batches()
-        # 基准手工排布卡片，换入的占位也放回对应几何位置。
-        for idx, placeholder in win._batch_placeholders.items():
-            placeholder.setGeometry(0, idx * 300, 900, 300)
-        if win._rendered_card_count <= quota or win._rendered_card_count == previous:
-            break
+    drain_quota(win, quota)
     _settle(times=10)
 
     after_rss = _rss_mb()
@@ -330,21 +235,21 @@ def test_perf_recycle_unload_before_after(window):
 
 
 # ── 场景 4：跨会话复用度 ──────────────────────────────────────────────
-def test_perf_recycle_cross_group_reuse(window):
+def test_perf_recycle_cross_group_reuse(recycle_window):
     """两批各灌 GROUP_CARDS 张，看总存活数是 ≈2×配额（复用）还是全量常驻。"""
-    win = window
+    win = recycle_window
     quota = win._effective_max_rendered_cards()
     registry: weakref.WeakSet = weakref.WeakSet()
 
     gc.collect()
     rss0 = _rss_mb()
-    _feed_cards(win, registry, GROUP_CARDS)
+    feed_cards(win, registry, GROUP_CARDS)
     _settle()
     after_g1 = len(registry)
     print(f"[RECY] 批次1 灌入={GROUP_CARDS} 张, 存活卡片={after_g1} 张", flush=True)
 
     # 第二批：模拟切会话后新会话的卡片进同一容器
-    _feed_cards(win, registry, GROUP_CARDS, start_index=len(registry))
+    feed_cards(win, registry, GROUP_CARDS, start_index=len(registry))
     win._recycle_lru_batches()
     _settle()
 

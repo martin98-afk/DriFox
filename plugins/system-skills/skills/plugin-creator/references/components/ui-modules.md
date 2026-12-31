@@ -1,10 +1,10 @@
 ---
-description: UI 模块级替换（register_ui_module）——三层扩展模型、UIModule 契约 build/teardown 铁律、内置槽位、覆盖风险与不明文档契约的处置
+description: UI 模块级替换（module）——三层扩展模型、UIModule 契约 build/teardown 铁律、内置槽位、覆盖风险与不明文档契约的处置
 ---
 
-# UI 模块级替换（`register_ui_module`）
+# UI 模块级替换（`module`）
 
-这是 UI 扩展的**第三层强度**，比 `register_slot_entry`（往区域加条目）和 `register_floating_card`（独立卡片）都要激进：**替换整个区域的装配实现**。
+这是 UI 扩展的**第三层强度**，比 `自定义区域`（往区域加条目）和 `card:floating`（独立卡片）都要激进：**替换整个区域的装配实现**。
 
 ### 三层扩展模型
 
@@ -12,10 +12,10 @@ description: UI 模块级替换（register_ui_module）——三层扩展模型�
 
 | 层级 | 机制 | 你做什么 | 风险 |
 |---|---|---|---|
-| 条目级 | `register_slot_entry(region_id, ...)` | 往既有区域加条目 | 低 |
-| 卡片级 | `register_floating_card(...)` | 独立面板，不动宿主布局 | 低 |
-| **模块级** | `register_ui_module(module_id, factory, ...)` | **替换整个区域的装配** | **高** |
-| 页面级 | `register_workspace_page(...)` | 提供全新页面 | 中 |
+| 条目级 | `自定义区域 · region_id, ...` | 往既有区域加条目 | 低 |
+| 卡片级 | `card:floating · ...` | 独立面板，不动宿主布局 | 低 |
+| **模块级** | `module · entry_id, factory, ...` | **替换整个区域的装配** | **高** |
+| 页面级 | `workspace:page · ...` | 提供全新页面 | 中 |
 
 ### 契约
 
@@ -53,12 +53,7 @@ class MyChatArea(UIModule):
         setattr(host, "chat_area", w)      # ← 必须与原属性名一致
 
 def register_ui(registry):
-    registry.register_ui_module(
-        module_id="chat_area",
-        factory=lambda: MyChatArea(),      # 延迟构造，get_ui_module 时才调
-        plugin_name="my-plugin",
-        priority=200,                      # ≥100 才能覆盖系统实现
-    )
+    registry["ui.slots"]("register", slot="module", entry_id="chat_area", factory=lambda: MyChatArea(), priority=200)
 ```
 
 **解析规则**（`UIPluginRegistry.get_ui_module`）：
@@ -75,7 +70,7 @@ def register_ui(registry):
 | module_id / 前缀 | 用途 |
 |---|---|
 | `chat_area` | 对话区装配 |
-| `message_output:` + `<id>` | 消息输出方式（由 `register_output_mode` 内部占用，**别直接注册这个前缀**） |
+| `message_output:` + `<id>` | 消息输出方式（由 `message:output` 内部占用，**别直接注册这个前缀**） |
 | `message_output_selection` | 当前选中的输出方式 id（**单值槽，见下**） |
 | `ui_host:` 前缀 | 宿主相关 |
 
@@ -97,14 +92,14 @@ def register_ui(registry):
 | priority 冲突 | 两个插件都注册同槽时高者胜，低者静默失效 |
 | 与主题系统冲突 | 自绘控件不吃 QSS，主题切换后颜色不对 |
 
-**降级建议**：能用卡片层解决就别用模块层。90% 的「我想改对话区」需求，`register_floating_card(container="bottom")` 或 `register_output_mode(view_factory=...)` 就够。
+**降级建议**：能用卡片层解决就别用模块层。90% 的「我想改对话区」需求，`card:floating · container="bottom"` 或 `message:output · view_factory=...` 就够。
 
 ### 单值槽的坑：`message_output_selection`
 
 这类槽只存一个值，多个插件都注册会互相顶掉：
 
 ```python
-registry.register_ui_module("message_output_selection", current_provider, plugin_name=NAME)
+registry["ui.slots"]("register", slot="module", entry_id="message_output_selection", factory=current_provider)
 ```
 
 `selected_mode()`（`message_layout.py:177`）读这个槽拿 mode_id。两个插件都注册，priority 高的赢，低的静默失效，**而且没有 warning**。
@@ -126,6 +121,6 @@ registry.register_ui_module("message_output_selection", current_provider, plugin
 
 - 界面契约通过 `drifox_zero.sdk.UIModule` 导出。
 - 用当前前端公开的模块标识定位插槽。
-- `register_ui(registry)` 传入的注册表提供 `register_ui_module` 和 `get_ui_module`。
+- `register_ui(registry)` 传入的注册表提供 `module` 和 `get_ui_module`。
 - 全量扩展点：`ui.md` 的「UI 扩展点总表」
 - metadata 键：`metadata-keys.md`

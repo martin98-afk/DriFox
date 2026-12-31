@@ -1,0 +1,13 @@
+[project]
+name = "drifox-coding"
+version = "0.1.0"
+requires-python = ">=3.14"
+license = { text = "GPL-3.0-or-later" }
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["drifox_coding"]
+package-dir = {drifox_coding = "."}

@@ -11,9 +11,10 @@
 静默销毁，无 on_close 通知；插件侧如需清理，在其 widget 析构中自理。
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
-from PyQt5.QtGui import QIcon
+from PyQt5.QtCore import QPoint
+from PyQt5.QtGui import QGuiApplication, QIcon
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 from qframelesswindow import FramelessWindow
 
@@ -29,7 +30,9 @@ _DEFAULT_TITLE = "插件窗口"
 class PluginWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     """插件独立弹窗壳：CustomTitleBar(minimal=True) + 内容页填满客户区"""
 
-    def __init__(self, window_info, context: Optional[Dict[str, Any]] = None, registry=None):
+    def __init__(
+        self, window_info, context: Optional[Dict[str, Any]] = None, registry=None, *, on_close=None
+    ):
         """创建插件弹窗
 
         Args:
@@ -37,10 +40,13 @@ class PluginWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                          icon_path/几何/context_provider）
             context: open_window 传入的可选宿主上下文（仅存供查询，不绑定生命周期）
             registry: UIPluginRegistry 实例（closeEvent 摘除引用用）
+            on_close: 临时弹窗的关闭回调。由宿主迁入现有页面，不在此构造插件控件。
         """
         super().__init__()
         self._info = window_info
         self._registry = registry
+        self._on_close = on_close
+        self._content = None
         self.plugin_context: Dict[str, Any] = dict(context or {})
 
         # 无边框 + 精简标题栏（无侧栏开关/tab/工作台开关）
@@ -54,8 +60,6 @@ class PluginWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 内容页：插件 widget_class 实例填满客户区（构造契约对齐浮动卡：
         # 优先 parent= 关键字，TypeError 回退位置参数；context provider 注入
         # 对齐 _show_floating_card 的 set_context_provider/set_context/_card_context）
-        content = self._build_content(window_info.widget_class, window_info.context_provider)
-        self._content = content
         # ⚠️ FramelessWindow 的 titleBar 是浮动子控件（不参与布局，靠 resizeEvent
         # 定位在顶部）——布局顶部必须留出标题栏高度，否则内容覆盖标题栏区域；
         # 且 content 晚于 titleBar 创建、z-order 更高，必须再 raise_ 一次，
@@ -63,8 +67,8 @@ class PluginWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, self.titleBar.height(), 0, 0)
         lay.setSpacing(0)
-        lay.addWidget(content)
-        self.titleBar.raise_()
+        if on_close is None:
+            self.attach_content(self._build_content(window_info.widget_class, window_info.context_provider))
 
         # 几何
         self.resize(max(int(window_info.width), 1), max(int(window_info.height), 1))
@@ -79,6 +83,29 @@ class PluginWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             theme_manager.register_refresh_target(self)
         except Exception:
             pass
+
+    def attach_content(self, widget: QWidget) -> None:
+        """挂载页面并保证浮动标题栏在其上方。"""
+        self._content = widget
+        self.layout().addWidget(widget)
+        self.titleBar.raise_()
+
+    def present(self, position: QPoint | None = None) -> None:
+        """落点靠近标题栏中央，并限制在所在屏幕的可用区域。"""
+        content = self._content
+        if content is not None and content.parentWidget() is self:
+            content.show()
+        if position is not None:
+            self.layout().activate()
+            screen = QGuiApplication.screenAt(position) or QGuiApplication.primaryScreen()
+            if screen is not None:
+                area = screen.availableGeometry()
+                x = max(area.left(), min(position.x() - self.width() // 2, area.right() - self.width() + 1))
+                y = max(area.top(), min(position.y() - self.titleBar.height() // 2, area.bottom() - self.height() + 1))
+                self.move(x, y)
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
     # ── 内部 ──
 
@@ -115,7 +142,7 @@ class PluginWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if icon is not None:
             self.titleBar.set_window_icon(icon)
 
-    def _build_content(self, widget_class: type, context_provider=None) -> QWidget:
+    def _build_content(self, widget_class: type | Callable[..., QWidget], context_provider=None) -> QWidget:
         """创建内容页；widget_class 初始化失败时退回空 QWidget（不炸弹窗）
 
         context_provider: 可选拉模型上下文提供者（无参回调），构造后按
@@ -207,6 +234,12 @@ class PluginWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     def closeEvent(self, event) -> None:
         """手动关闭：从 registry 摘除实例（与 close_window 幂等）"""
+        if self._on_close is not None:
+            if self._on_close() is False:
+                event.ignore()
+                return
+            super().closeEvent(event)
+            return
         reg = self._registry
         if reg is not None and getattr(self, "_info", None) is not None:
             try:

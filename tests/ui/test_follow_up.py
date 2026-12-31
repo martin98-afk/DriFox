@@ -16,7 +16,7 @@ pytestmark = pytest.mark.ui
 
 @pytest.fixture()
 def suggestions(flow, monkeypatch, request, tmp_path):
-    from plugins.conversation_engine.services.clients import by_scope
+    from plugins.session_backend.services.clients import by_scope
     from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
@@ -49,11 +49,14 @@ def suggestions(flow, monkeypatch, request, tmp_path):
     mw.session_manager.set_current_session(session)
     sid = session.session_id
     flow["seeded"].add(sid)
-    session.messages = [{"role": "user", "content": "算法"}, {"role": "assistant", "content": "请继续"}]
+    messages = [{"role": "user", "content": "算法"}, {"role": "assistant", "content": "请继续"}]
+    mw.backend.edit_session(session, "replace_messages", messages=messages)
+    assert backend.get_current_session().messages == session.messages
+    assert [row["content"] for row in session.messages] == ["算法", "请继续"]
     mw.history_manager.save_session(messages=session.messages, title="模型推荐", session_id=sid, project="UI测试项目")
     mw.history_manager.flush()
     mw._display_current_session()
-    backend.bind_ui_session(sid, session)
+    mw.backend.bind_ui_session(sid, session)
     registry = UIPluginRegistry.get_instance()
     name = "system-follow-up"
     assert registry.load_plugin(name, Path(__file__).resolve().parents[2] / "plugins" / name)
@@ -65,10 +68,12 @@ def suggestions(flow, monkeypatch, request, tmp_path):
         assert backend.send_message_to_engine("对比这两种方案")
         engine = flow["engines"][sid]
         answer = "两种方案都能工作，第二种占用更少内存。"
-        session.messages.extend(
-            [{"role": "user", "content": "对比这两种方案"}, {"role": "assistant", "content": answer}]
-        )
         engine.emit("content_received", answer)
+        engine.emit(
+            "messages_updated",
+            [*session.messages, {"role": "user", "content": "对比这两种方案"}, {"role": "assistant", "content": answer}],
+        )
+        assert backend.get_current_session().messages[-1]["content"] == session.messages[-1]["content"] == answer
         engine.emit("stream_finished", answer)
         return engine, answer
 
@@ -262,7 +267,7 @@ def test_catch_up_restores_cached_prediction_and_remembers_escape(flow, suggesti
 def test_switch_during_prediction_keeps_request_and_restores_cache(flow, suggestions, qtbot, monkeypatch):
     import json
 
-    from plugins.conversation_engine.contracts.request_control import current_request
+    from plugins.model_backend.contracts.request_control import current_request
 
     area, calls, release, _, reply = suggestions
     controls = []
@@ -304,6 +309,37 @@ def test_switch_during_prediction_keeps_request_and_restores_cache(flow, suggest
     qtbot.wait(200)
     assert len(calls) == calls_before_back
     assert not controls[0].cancelled()
+
+
+def test_follow_up_switch_blocks_new_and_history_requests(flow, suggestions, qtbot, monkeypatch):
+    import json
+
+    from plugins.extension_host.contracts.plugin_config import parse_config_schema
+    from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+    from plugins.qt_frontend.widgets.cards.settings.plugin_config_form import PluginConfigForm
+
+    area, calls, _, _, reply = suggestions
+    name = "system-follow-up"
+    manifest = Path(__file__).resolve().parents[2] / "plugins" / name / ".drifox-plugin/plugin.json"
+    registry = PluginConfigRegistry()
+    registry.register(parse_config_schema(name, json.loads(manifest.read_text())["config_schema"]))
+    monkeypatch.setattr(PluginConfigRegistry, "get_instance", lambda: registry)
+    form = PluginConfigForm(name)
+    qtbot.addWidget(form)
+    switch = form._rows["follow_up_enabled"]
+    assert switch.isChecked()
+    switch.setChecked(False)
+    reply()
+    qtbot.wait(300)
+    _open_history(flow, "ui-predict-off")
+    qtbot.wait(850)
+    assert not calls and not area._suggestion_text
+    switch.setChecked(True)
+    _open_history(flow, "ui-predict-on")
+    qtbot.waitUntil(lambda: bool(area._suggestion_text))
+    switch.setChecked(False)
+    qtbot.waitUntil(lambda: not area._suggestion_text)
+    assert len(calls) == 1
 
 
 def test_history_prediction_opt_out_does_not_disable_live(flow, suggestions, qtbot):

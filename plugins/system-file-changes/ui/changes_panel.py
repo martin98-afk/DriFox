@@ -32,13 +32,33 @@ from drifox_zero.sdk import (
     qcolor_from_token,
     retarget,
 )
-from drifox_zero.sdk import DiffReportQueue
 
-from .snapshots import compute_review_task
-from .undo import ChangesUndoReview
+from .snapshots import Changes, compute_review_task
 
 
 _REVIEW_HINT = "使用 code-reviewer 子代理审查本回合改动"
+
+
+def _row_operations(row, sid):
+    """单个文件的版本链必须完整。缺失任一环时仅展示统计或已有补丁。"""
+    ops = row.get("operations")
+    if not ops or not isinstance(ops, (list, tuple)):
+        return ()
+    path = row.get("path")
+    if not isinstance(path, str) or not path:
+        return ()
+    for op in ops:
+        if not isinstance(op, dict) or op.get("file_path") != path or op.get("session_id", sid) != sid:
+            return ()
+        backup = op.get("backup_path")
+        if not isinstance(backup, str) or not backup or not Path(backup).name:
+            return ()
+    return ops
+
+
+def _iter_operations(rows, sid):
+    for row in rows:
+        yield from _row_operations(row, sid)
 
 
 def _write_receipts(pool, session_id, rows):
@@ -47,7 +67,7 @@ def _write_receipts(pool, session_id, rows):
     try:
         if pool is None or key not in pool:
             return ""
-        ids = list(dict.fromkeys(op["call_id"] for row in rows for op in row["operations"] if op.get("call_id")))
+        ids = list(dict.fromkeys(op["call_id"] for op in _iter_operations(rows, session_id) if op.get("call_id")))
         stats = pool[key](session_id, ids) if ids else None
         if stats:
             matched, verified = int(stats["matched"]), int(stats["verified"])
@@ -294,8 +314,8 @@ class FileChangesPanel(QFrame):
         self.footer.addWidget(self.more, 0, 0, Qt.AlignLeft | Qt.AlignTop)
         self._stacked_actions = None
 
-        self.actions = QWidget(self)
-        actions = QHBoxLayout(self.actions)
+        self._action_bar = QWidget(self)
+        actions = QHBoxLayout(self._action_bar)
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(4)
         actions.addStretch(1)
@@ -319,7 +339,7 @@ class FileChangesPanel(QFrame):
             actions.addWidget(button)
         self.diff.setToolTip("查看本回合所有文件的合并差异（点击单行可只看该文件）")
         self.review.setToolTip(_REVIEW_HINT)
-        self.footer.addWidget(self.actions, 0, 1, Qt.AlignRight)
+        self.footer.addWidget(self._action_bar, 0, 1, Qt.AlignRight)
         self.reviewReady.connect(self._review_ready, Qt.QueuedConnection)
         self.refresh_style()
 
@@ -350,14 +370,14 @@ class FileChangesPanel(QFrame):
         style = Qt.ToolButtonIconOnly if width < self._label_width + more_width else Qt.ToolButtonTextBesideIcon
         for button, *_ in self._actions:
             button.setToolButtonStyle(style)
-        stacked = width < self.actions.sizeHint().width() + more_width + 22
+        stacked = width < self._action_bar.sizeHint().width() + more_width + 22
         if stacked != self._stacked_actions:
             self._stacked_actions = stacked
-            self.footer.removeWidget(self.actions)
+            self.footer.removeWidget(self._action_bar)
             if stacked:
-                self.footer.addWidget(self.actions, 1, 0, 1, 2, Qt.AlignRight)
+                self.footer.addWidget(self._action_bar, 1, 0, 1, 2, Qt.AlignRight)
             else:
-                self.footer.addWidget(self.actions, 0, 1, Qt.AlignRight)
+                self.footer.addWidget(self._action_bar, 0, 1, Qt.AlignRight)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -372,14 +392,28 @@ class FileChangesPanel(QFrame):
         rebound = self.host is not host or self.session_id != sid
         if rebound and self._reports is not None:
             self._reports.clear()
+        # 相等的行对象也可能被原地修改，先比对打开撤销时的操作副本。
+        review = self.undo_view
+        if review is not None and (
+            rebound
+            or sip.isdeleted(review)
+            or review.closed
+            or not review.matches(host, sid, list(_iter_operations(rows, sid)))
+        ):
+            self._close_undo()
         self.host, self.session_id = host, sid
         note = _write_receipts(pool_for("system-file-changes", surface="ui", host=host), sid, rows)
         self.review.setToolTip(_REVIEW_HINT + ("\n" + note if note else ""))
+        snapshots = any(_row_operations(row, sid) for row in rows)
+        partial = any(row.get("inline_diff") for row in rows)
+        self._action_bar.setEnabled(snapshots or partial)
+        self.undo.setEnabled(snapshots)
         if not rebound and self.rows == rows:
             return
         if rebound or len(rows) <= 3:
             self._stop_files()
         self.rows = rows
+        self.undo.setToolTip("仅有工具差异的文件没有快照，无法撤销" if partial else "撤销")
         self.summaryChanged.emit()
         self._render_rows()
 
@@ -402,10 +436,13 @@ class FileChangesPanel(QFrame):
             f'<span style="color: {self._added_color}">+{additions}</span>'
             f'&nbsp; <span style="color: {self._removed_color}">−{deletions}</span>'
         )
+        cumulative = sum("inline_diff" in row for row in self.rows)
+        label = ("按次累计 " if cumulative == count else "含累计值 ") if cumulative else ""
+        diff = label + diff
         return {
             "html": f"{count} 个文件&nbsp;&nbsp; {diff}",
             "diff": diff,
-            "description": f"{count} 个文件，新增 {additions} 行，删除 {deletions} 行",
+            "description": f"{count} 个文件，{label}新增 {additions} 行，删除 {deletions} 行",
         }
 
     def toggle_files(self):
@@ -469,8 +506,8 @@ class FileChangesPanel(QFrame):
         """按面板归属会话取工作目录；后台会话不能用窗口当前会话的目录。"""
         if self.host is None:
             return ""
-        getter = getattr(getattr(self.host, "backend", None), "get_session_workdir", None)
-        if callable(getter) and self.session_id:
+        getter = Changes(self.host).directory
+        if self.session_id:
             try:
                 path = getter(self.session_id)
             except Exception:
@@ -553,38 +590,66 @@ class FileChangesPanel(QFrame):
         )
 
     def _operations(self):
-        return [op for row in self.rows for op in row["operations"]]
+        return list(_iter_operations(self.rows, self.session_id))
 
     def _open_row_diff(self, change):
         """单行点击：只渲染该文件的回合净差异。"""
-        self._queue_diff(change["operations"], Path(change["path"]).name)
+        self._queue_diff([change], Path(change["path"]).name)
 
     def view_changes(self):
-        self._queue_diff(self._operations(), "差异审阅")
+        self._queue_diff(self.rows, "差异审阅")
 
-    def _queue_diff(self, operations, title):
+    def _queue_diff(self, rows, title):
         if not self._is_current():
             return
+        operations = list(_iter_operations(rows, self.session_id))
+        patches = tuple(row["inline_diff"] for row in rows if row.get("inline_diff"))
+        if not operations and not patches:
+            return
         if self._reports is None:
+            from drifox_zero.sdk import DiffReportQueue
+
             self._reports = DiffReportQueue(self)
-        self._reports.request(self.host, self.session_id, operations, title=title)
+        self._reports.request(self.host, self.session_id, operations, title=title, patches=patches)
+
+    def _close_undo(self):
+        review, self.undo_view = self.undo_view, None
+        if review is not None and not sip.isdeleted(review):
+            review.close_review()
 
     def undo_changes(self):
-        if not self._is_current():
+        if not self._is_current() or not self.undo.isEnabled():
+            return
+        from .undo import ChangesUndoReview
+
+        operations = self._operations()
+        if not operations:
             return
         pending = self.host.__dict__.get("_pending_file_undo")
         if pending is not None:
             pending.close_review()
-        review = ChangesUndoReview(TabManagerWindow.get_instance(), self.host, self._operations())
+        review = ChangesUndoReview(TabManagerWindow.get_instance(), self.host, operations)
         review.confirmed.connect(self._restore)
         self.undo_view = review
         self.host._pending_file_undo = review
         review.open()
 
     def _restore(self, selected):
-        if self._is_current() and selected:
-            result = self.host.backend.file_recorder.rollback_operations(selected, keep_backups=True)
-            self.host._show_undo_result(result)
+        # 旧窗口的信号不得消耗新窗口的授权。
+        review = self.undo_view
+        if review is None or self.sender() is not review or not review.closed:
+            return
+        self.undo_view = None
+        if (
+            selected
+            and selected == review.confirmed_operations
+            and self.undo.isEnabled()
+            and self._is_current()
+            and self.host.__dict__.get("_pending_file_undo") is None
+            and review.matches(self.host, self.session_id, self._operations())
+        ):
+            result = Changes(review.owner).rollback(selected)
+            review.owner._show_undo_result(result)
 
     def start_review(self):
         if not self._is_current() or not self.review.isEnabled():
@@ -596,7 +661,9 @@ class FileChangesPanel(QFrame):
         def compute():
             result, error = None, ""
             try:
-                result = compute_review_task(rows)
+                result = compute_review_task(
+                    [row for row in rows if row.get("inline_diff") or _row_operations(row, sid)]
+                )
                 result["source"] = (sid, rows)
             except Exception as exc:
                 error = str(exc)
@@ -651,6 +718,5 @@ class FileChangesPanel(QFrame):
         self._stop_files()
         if self._reports is not None:
             self._reports.clear()
-        if self.undo_view is not None and not sip.isdeleted(self.undo_view):
-            self.undo_view.close_review()
+        self._close_undo()
         self.host = None

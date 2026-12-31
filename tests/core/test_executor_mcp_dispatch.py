@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ToolExecutor MCP 分发测试
+ToolResources MCP 分发测试
 
 覆盖（T2 计划 P10）：
 - _try_recover_mcp_prefix：唯一命中补全前缀 / 歧义放弃返回 None / 已有前缀原样 / 未连接返回 None
@@ -22,7 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 pytestmark = pytest.mark.usefixtures("isolated_tools")
@@ -59,7 +59,7 @@ class _FakeBuiltinTools:
 
     @property
     def mcp_manager(self):
-        # [bc697c93 补防] 对齐生产守卫语义：tool_executor 走 property 访问
+        # [bc697c93 补防] 对齐生产守卫语义：tool_resources 走 property 访问
         return self._mcp_manager
 
 
@@ -67,7 +67,7 @@ def _new_executor(mcp_manager):
     from types import SimpleNamespace
 
     bt = _FakeBuiltinTools(mcp_manager)
-    ex = object.__new__(__import__("plugins.tool_runtime.execution.tool_executor", fromlist=["ToolExecutor"]).ToolExecutor)
+    ex = object.__new__(__import__("plugins.tool_backend.execution.resources", fromlist=["ToolResources"]).ToolResources)
     ex._builtin_tools = bt
     ex._backend = None
     ex._lock = threading.Lock()
@@ -137,17 +137,17 @@ class TestExecuteMcpRouting:
         """未连接 → MCP 未连接错误"""
         mgr = _FakeMcpManager(connected=False)
         ex = _new_executor(mgr)
-        r = ex.execute("mcp__srv__tool", {})
+        r = ex.bind("mcp__srv__tool")({})
         assert not r.success
         assert "MCP 未连接" in r.error
 
     def test_connected_dispatches_and_returns_result(self):
         """连接成功 → call_tool_sync 透传 ToolResult"""
-        from plugins.tool_runtime.toolkit.result import ToolResult
+        from plugins.tool_backend.toolkit.result import ToolResult
 
         mgr = _FakeMcpManager(connected=True, call_result=ToolResult(True, content="mcp-ok"))
         ex = _new_executor(mgr)
-        r = ex.execute("mcp__srv__tool", {"q": 1})
+        r = ex.bind("mcp__srv__tool")({"q": 1})
         assert r.success
         assert r.content == "mcp-ok"
 
@@ -155,6 +155,6 @@ class TestExecuteMcpRouting:
         """call_tool_sync 抛异常 → 执行异常错误"""
         mgr = _FakeMcpManager(connected=True, call_result=RuntimeError("mcp boom"))
         ex = _new_executor(mgr)
-        r = ex.execute("mcp__srv__tool", {})
+        r = ex.bind("mcp__srv__tool")({})
         assert not r.success
         assert "MCP" in r.error or "异常" in r.error

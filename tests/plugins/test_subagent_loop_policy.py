@@ -9,13 +9,13 @@
 
 import pytest
 
-from plugins.conversation_engine.contracts.loop_policy import LoopDecision, LoopState
+from plugins.runtime_bridge.contracts.loop_policy import LoopDecision, LoopState
 
 
 @pytest.fixture()
 def fresh_loop_policy(monkeypatch):
     from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     warmup_runtime_components()
     reg = LoopPolicyRegistry.get_instance()
@@ -73,7 +73,7 @@ def test_registry_subagent_slot_default(fresh_loop_policy):
 
 
 def _make_worker(**attrs):
-    mod = pytest.importorskip("plugins.conversation_engine.core.workers.subagent_worker")
+    mod = pytest.importorskip("plugins.runtime_bridge.execution.delegation")
     w = mod.SubAgentExecutor.__new__(mod.SubAgentExecutor)
     w._loop_policy_obj = None
     w.llm_config = {}
@@ -95,7 +95,7 @@ def test_worker_resolve_round_limit_policy_fallback(fresh_loop_policy):
 
 def test_worker_resolve_round_limit_policy_exception(fresh_loop_policy):
     """策略 max_rounds 异常时回退 30，不炸"""
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     class _Boom:
         id = "boom-sub"
@@ -123,8 +123,8 @@ def test_worker_final_summary_from_policy(fresh_loop_policy):
 
 def test_worker_final_summary_fallback_constant(fresh_loop_policy):
     """策略无 final_summary_prompt 时回退模块级内置文案（与原文案等价）"""
-    import plugins.conversation_engine.core.workers.subagent_worker as sw
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    import plugins.runtime_bridge.execution.delegation as sw
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     class _Bare:
         """只实现协议必需方法，不带 final_summary_prompt"""

@@ -9,8 +9,8 @@ monkeypatch 拦 subprocess 语义：本组用例只测门禁判定函数（gate_
 import pytest
 from loguru import logger
 
-from plugins.tool_runtime.execution import mcp_lsp_safety
-from plugins.tool_runtime.execution.mcp_lsp_safety import (
+from plugins.tool_backend.execution import mcp_lsp_safety
+from plugins.tool_backend.execution.mcp_lsp_safety import (
     _SYSTEM_PLUGIN_ROOT,
     config_hash,
     confirm_by_key,
@@ -227,24 +227,31 @@ def test_lsp_gate_key_uses_args_attribute(monkeypatch):
     """R-G1 P2-A 回归：LSP gate key 读 cfg.args（曾误写 argsTemplate
     恒 None → 指纹与 gate 不一致 → 待确认/放行按钮永不出现）。
 
-    LSP 列表页已迁能力管理：原 LspListSettingCard._gate_key_for → CapabilityActions._lsp_gate_key。
+    从工具插件的设置服务读取状态，Qt 不接触客户端。
     """
-    from types import SimpleNamespace
+    from unittest.mock import Mock
 
-    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import CapabilityActions
+    from plugins.tool_backend.lsp.lsp_config import LspServerConfig
+    from plugins.tool_backend.lsp.lsp_manager import LspManager
 
-    cfg = SimpleNamespace(
-        command="pyright-langserver", args=["--stdio"], plugin_name="my-lsp-plug", name="pyright"
-    )
-    client = SimpleNamespace(config=cfg)
-    actions = CapabilityActions.__new__(CapabilityActions)  # 纯逻辑方法，不需要 Qt 控件树
+    cfg = LspServerConfig(command="pyright-langserver", args=["--stdio"], plugin_name="my-lsp-plug", name="pyright")
+    manager = LspManager()
+    manager._clients[cfg.name] = Mock(config=cfg, is_running=False)
+    confirmed = Mock()
+    monkeypatch.setattr(mcp_lsp_safety, "confirm_by_key", confirmed)
 
     # 预置 pending（与 gate 调用点同款指纹：args 含 command 本体），应命中返回非空 key
     chash = config_hash("pyright-langserver", ["pyright-langserver", "--stdio"])
     key = server_key("lsp", "my-lsp-plug", "pyright", chash)
     mcp_lsp_safety._PENDING_CONFIRM.add(key)
     try:
-        got = actions._lsp_gate_key(client)
+        got = manager.server_status()[0]["pending_key"]
+        cfg.args = ["--changed"]
+        assert not manager.approve_pending(key)
+        confirmed.assert_not_called()
+        cfg.args = ["--stdio"]
+        assert manager.approve_pending(key)
+        confirmed.assert_called_once_with(key, allow=True)
         assert got == key, f"应返回与 gate 一致的指纹 key，实际 {got!r}"
     finally:
         mcp_lsp_safety._PENDING_CONFIRM.discard(key)

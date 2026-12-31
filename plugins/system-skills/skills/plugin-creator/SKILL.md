@@ -109,6 +109,8 @@ your-plugin/
 ├── storages/*.py                ← 会话存储引擎（register(registry)）
 ├── serializers/*.py             ← 消息序列化器（register(registry)）
 ├── agent_runtimes/*.py          ← 主智能体推理循环（register(registry)）
+├── subagent_executors/*.py      ← 自定义子代理执行器（入口注册能力）
+├── interaction_entries/*.py     ← 随包交互启动入口（受信装配）
 ├── engines/*.py                 ← 对话引擎替换（进阶）
 ├── gateways/*.py                ← 消息网关平台适配器
 ├── model_adapters/*.py          ← 模型协议适配器
@@ -140,6 +142,8 @@ your-plugin/
 | Hook Policies | `hook_policies: true` | 引擎声明 hook_policy_id 生效 |
 | Loop Policies | `loop_policies: true` | 引擎声明 loop_policy_id / 全局 set_active |
 | Agent Runtimes | `agent_runtimes: true` | 驱动宿主提供的推理、工具执行与回复步骤 |
+| Subagent Executors | `subagent_executors: true` | 智能体 kind 匹配已授权执行器入口，见 references/components/agents.md |
+| Interaction Entries | `interaction_entries: true` | 随包交互启动入口；需受信装配契约，普通插件不能越权注册 |
 | Engines | `engines: true` | 替换主窗口对话引擎（进阶） |
 | Storages | `storages: true` | 设置卡选择存储后端 |
 | Serializers | `serializers: true` | ModelAdapter 的 serializer_id 命中 |

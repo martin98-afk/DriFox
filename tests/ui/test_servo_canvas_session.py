@@ -204,14 +204,34 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             monkeypatch.setattr(CodeWebViewer, "_accept_geometry_report", geometry)
             monkeypatch.setattr(CodeWebViewer, "_present_frame", received)
 
+        # 独立于抓屏时钟，按视图和几何代次统计首程提交、验收及首次进入视口。
+        track_handoff = os.getenv("DRIFOX_CANVAS_HANDOFF") == "1"
+        handoffs = {}
+        if track_handoff:
+            assert not probe, "交接计时需要单独运行，不能混入抓图和时钟探针"
+            on_frame = CodeWebViewer._present_frame
+
+            def track_frame(viewer, *args, **kwargs):
+                key = viewer._view_id, viewer._geometry_epoch
+                result = on_frame(viewer, *args, **kwargs)
+                if key in handoffs and viewer.__dict__.get("_history_frame_verified"):
+                    handoffs[key].setdefault("verified_ms", round(1000 * (time.perf_counter() - start), 3))
+                return result
+
+            monkeypatch.setattr(CodeWebViewer, "_present_frame", track_frame)
+
         script_batches = []
-        if probe == "all":
+        if probe == "all" or track_handoff:
             flush = CodeWebViewer._flush_history_scripts
 
             def count_batch(viewer):
                 if scripts := viewer.__dict__.get("_history_scripts"):
                     script_batches.append(len(scripts))
-                    if os.getenv("DRIFOX_CANVAS_TIMELINE"):
+                    if track_handoff and not phases["return"]:
+                        handoffs.setdefault((viewer._view_id, viewer._geometry_epoch), dict(
+                            submit_step=tick, submit_ms=round(1000 * (time.perf_counter() - start), 3),
+                        ))
+                    elif not track_handoff and os.getenv("DRIFOX_CANVAS_TIMELINE"):
                         sent[viewer._view_id, viewer._geometry_epoch] = time.perf_counter()
                         if os.getenv("DRIFOX_CANVAS_CLOCK"):
                             print("积压", viewer._view_id, viewer._process.bytesToWrite())
@@ -271,6 +291,53 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
 
             monkeypatch.setattr(HistoryCardCover, "dismiss", compare)
 
+        def apply_viewport_mask(image, rect):
+            # 全高消息列伸到标题栏和输入框后方，渐隐按整个视口的坐标插值。
+            # 用完整尺寸合成后再裁剪，避免在小图上重算渐变导致边缘舍入差异。
+            effect = viewport.graphicsEffect()
+            if effect is None or not effect.isEnabled():
+                return image
+            ratio = viewport.devicePixelRatioF()
+            surface = QImage(viewport.size() * ratio, QImage.Format_ARGB32_Premultiplied)
+            surface.setDevicePixelRatio(ratio)
+            surface.fill(0)
+            image.setDevicePixelRatio(ratio)
+            painter = QPainter(surface)
+            painter.drawImage(rect.topLeft(), image)
+            painter.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+            painter.fillRect(viewport.rect(), effect.opacityMask())
+            painter.end()
+            return surface.copy(QRect(rect.topLeft() * ratio, rect.size() * ratio))
+
+        def check_question_tail(widget):
+            # 短问题的文字可能已经滚出顶边，只剩气泡下沿。此时改验整个可见气泡的原始像素。
+            from plugins.qt_frontend.widgets.session_scene import StaticQuestion
+
+            scene = body.__dict__.get("_session_scene")
+            if scene is None or not isinstance(widget, HistorySpan):
+                return False
+            item = scene.store.items.get(id(widget))
+            if not isinstance(item, StaticQuestion) or item.slot() is not widget:
+                return False
+            index = next((i for i, handle in scene.active.items() if handle() is widget), None)
+            if index is None or not item.matches(widget, chat._message_batch[index][0]):
+                return False
+            top = body.mapTo(viewport, QPoint(item.x, widget.y())) + item.rect.topLeft()
+            clip = QRect(top, item.rect.size()).intersected(viewport.rect())
+            if top.y() >= 0 or clip.isEmpty():
+                return False
+            original = item.body.decode(item.size, ratio=item.ratio)
+            # 完整原图必须有内容，不能让一张空白缓存自行证明正确。
+            gray = original.convertToFormat(QImage.Format_Grayscale8)
+            pixels = gray.constBits().asstring(gray.sizeInBytes())
+            assert max(pixels) - min(pixels) >= 32
+            part = QRect((clip.topLeft() - top) * item.ratio, clip.size() * item.ratio)
+            expected = original.copy(part).convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            raw = body.grab(clip.translated(-body.pos())).toImage().convertToFormat(expected.format())
+            actual = viewport.grab(clip).toImage().convertToFormat(expected.format())
+            assert raw == expected and actual == apply_viewport_mask(expected, clip)
+            return True
+
         def blank(widget):
             nonlocal samples, empty, waiting_pixels
             rect = QRect(widget.mapTo(viewport, QPoint()), widget.size()).intersected(viewport.rect())
@@ -279,7 +346,11 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             # 采集实际视口内的中部，排除卡片边框。合成语料均为纯正文。
             rect.adjust(32, 4, -32, -4)
             rect.setWidth(rect.width() // 4 * 4)
-            pixmap = viewport.grab(rect)
+            # 先看消息列本身是否画出文字。遮罩处理后低对比度的边缘还要与真实视口逐像素核对。
+            pixmap = body.grab(rect.translated(-body.pos()))
+            if probe == "all" and viewport.graphicsEffect() is not None and viewport.graphicsEffect().isEnabled():
+                actual = viewport.grab(rect).toImage().convertToFormat(QImage.Format_ARGB32_Premultiplied)
+                assert actual == apply_viewport_mask(pixmap.toImage(), rect)
             # 离屏平台的聊天区域可能透明。先合成背景，否则深色文字和透明黑无法区分。
             surface = QImage(pixmap.size(), QImage.Format_RGB32)
             surface.setDevicePixelRatio(pixmap.devicePixelRatioF())
@@ -293,6 +364,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             base = gray[0]
             uniform = bytes(1 if abs(i - base) < 32 else 0 for i in range(256))
             if b"\0" in gray.translate(uniform):
+                return False
+            if probe == "all" and check_question_tail(widget):
                 return False
             if probe == "all" and isinstance(widget, CodeWebViewer):
                 print("近单色网页", len(gaps) + 1, widget._view_id, widget.visibleRegion().boundingRect(),
@@ -341,6 +414,19 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             pinned = anchors() if probe == "all" else None
             qtbot.wait(16)
             last_paint = (paint_end[-1] - before) * 1000 if paint_end else None
+            if track_handoff and dy > 0 and not phases["return"]:
+                for i, batch in enumerate(chat._batch_cards):
+                    if not batch or batch[0].role != "assistant" or (v := batch[0].viewer) is None:
+                        continue
+                    item = handoffs.get((v._view_id, v._geometry_epoch))
+                    if item is None or "visible_step" in item:
+                        continue
+                    y = v.mapTo(viewport, QPoint()).y()
+                    if y + v.height() >= 0 and y <= viewport.height():
+                        item.update(index=i, visible_step=tick, ready=bool(
+                            not v._image.isNull() and v.__dict__.get("_history_frame_verified")
+                            and "verified_ms" in item
+                        ))
             if pinned:
                 # 不计滚轮本身的位移。只看仍然可见且尺寸未变的同一张已验收卡。
                 for index, (identity, height, y) in anchors().items():
@@ -351,6 +437,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                             print("锚点漂移", len(gaps) + 1, index, old[2], y, height, bar.value(), bar.maximum(),
                                   chat._viewport_batch_range(), flush=True)
             gaps.append((time.perf_counter() - before) * 1000)
+            if (active_scene := body.__dict__.get("_session_scene")) and (rows := active_scene.cache):
+                assert rows.used <= rows.budget <= rows._limit
             y, limit = bar.value(), bar.maximum()
             if y != previous_y:
                 phase = direction
@@ -396,7 +484,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                         original = item.body.decode(item.rect.size() * item.ratio, ratio=item.ratio)
                         part = QRect((clip.topLeft() - top) * item.ratio, clip.size() * item.ratio)
                         expected = original.copy(part).convertToFormat(actual.format())
-                        session_checks[index] = actual == expected
+                        raw = body.grab(clip.translated(-body.pos())).toImage().convertToFormat(actual.format())
+                        session_checks[index] = raw == expected and actual == apply_viewport_mask(expected, clip)
                         if not session_checks[index] and len(session_checks) < 3:
                             print("会话像素不同", index, actual.size(), expected.size(), hex(actual.pixel(0, 0)),
                                   hex(expected.pixel(0, 0)), flush=True)
@@ -412,6 +501,13 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                 memory.append(footprint())
         qtbot.wait(450)
         assert max(offsets) > 2000 and bar.maximum() - bar.value() <= 2
+        if track_handoff:
+            seen = [item for item in handoffs.values() if "visible_step" in item]
+            print("首程交接", json.dumps(seen), flush=True)
+            assert seen and all(item["ready"] for item in seen)
+            print("提交至验收中位毫秒", statistics.median(
+                item["verified_ms"] - item["submit_ms"] for item in seen
+            ), flush=True)
         return dict(
             seconds=round(time.perf_counter() - start, 3),
             max_offset=max(offsets),
@@ -459,7 +555,14 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             print("GPU_RESULT", json.dumps(replies[0]["gpu_stats"]), flush=True)
         slots = [slot for slot in replies[0]["views"] if slot["shared_canvas"]]
         if enabled and "canvas_count" in replies[0]:
-            assert slots and all(slot["canvas_capacity"] == 4 for slot in slots)
+            assert slots
+            for slot in slots:
+                if slot.get("raster_canvas"):
+                    assert slot["canvas_capacity"] == slot["canvas_admission_limit"] == 1
+                    assert slot["surface_owner"] == slot["view_id"]
+                    assert sum(row["surface_owner"] == slot["view_id"] for row in slots) == 1
+                else:
+                    assert slot["canvas_capacity"] == 4
             if body.__dict__.get("_servo_paired_surface"):
                 groups = replies[0]["canvas_count"]
                 surfaces = replies[0]["surface_count"]
@@ -478,6 +581,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             budget=body.__dict__.get("_frame_budget"),
             reserve=body.__dict__.get("_seed_reserve"),
             members=len(slots),
+            software=sum(bool(slot.get("raster_canvas")) for slot in slots),
             paused=sum(slot["paused"] for slot in slots),
             recycling=sum(slot.get("canvas_admission_limit", 4) < slot.get("canvas_capacity", 4) for slot in slots),
         )
@@ -510,8 +614,10 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             cache = scene.cache
             scroll["rows"] = dict(hits=cache.hits, misses=cache.misses, peak=cache.peak, retained=cache.used,
                                   image_hits=cache.image_hits, bypasses=cache.bypasses)
-            assert not cache.images
-            assert not cache.used and cache.peak <= cache.budget
+            # 滚动时预算按需增长，停稳时 clear() 已还原初始预算，峰值保留。
+            assert not cache.images and not cache.rows and not cache.used
+            assert cache.budget == cache._initial
+            assert cache.peak <= cache._limit
         users = scene.store.users
         scroll["resources"] = dict(
             references=sum(users.values()), unique=len(users),
@@ -576,6 +682,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         print("混排断点复用次数", stream["mixed_reuse"], flush=True)
     final_canvas = canvas_stats()
     stream["direct_acks_total"] = final_canvas["direct_acks"]
+    stream["software"] = final_canvas["software"]
     if stream["separate"]:
         assert body.__dict__.get("_servo_paired_surface") and not view._paired_surface
         assert final_canvas["surfaces"] >= 2

@@ -25,7 +25,6 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 from typing import Any, List, Optional
 
 import pytest
@@ -33,12 +32,13 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
+from tests.widgets.card_skeleton_source import skeleton_source
+
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
 from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx
 
-_SRC_VIEWERS = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
 
 def _ensure_qapp():
     return QApplication.instance() or QApplication(sys.argv)
@@ -173,7 +173,7 @@ def test_partial_patch_wraps_anchor_capture_restore(monkeypatch):
 
 @pytest.fixture(scope="module")
 def src() -> str:
-    return _SRC_VIEWERS.read_text(encoding="utf-8")
+    return skeleton_source()
 
 def test_skeleton_defines_scroll_helpers(src: str):
     assert "window._v2ScrollSave = function" in src
@@ -201,3 +201,26 @@ def test_patch_blocks_freezes_collapsible_transition(src: str):
     body = src[i : src.index("dest.insertBefore(frag, anchor)", i)]
     assert "freezeCollapseTransitions(made)" in body
     assert "freezeCollapseTransitions([container])" in src
+
+
+def test_theme_change_keeps_streamed_code_until_font_change(monkeypatch, qapp):
+    blocks = [
+        {"type": "text", "text": "```python\ndef value():\n    return 42\n```\n"},
+        {"type": "text", "text": "继续解释"},
+    ]
+    ctx = RenderCtx(streaming=True, pygments_style="dracula", icon_prefix="qrc:/icons", code_font_size=13)
+    viewer = _make_viewer(monkeypatch, blocks)
+    page = viewer._page
+    assert isinstance(page, _StubPage)
+    monkeypatch.setattr(CodeWebViewer, "_v2_render_ctx", lambda self: ctx)
+    assert viewer._perform_update_v2()
+    page.js_calls.clear()
+    viewer._needs_full_render = False
+    ctx = RenderCtx(streaming=True, pygments_style="friendly", icon_prefix="qrc:/icons_light", code_font_size=13)
+    blocks[-1]["text"] += "，下一行"
+    assert viewer._perform_update_v2()
+    assert "_c1.innerHTML=''" not in "".join(page.js_calls)
+    page.js_calls.clear()
+    ctx = RenderCtx(streaming=True, pygments_style="friendly", icon_prefix="qrc:/icons_light", code_font_size=17)
+    assert viewer._perform_update_v2()
+    assert "_c1.innerHTML=''" in "".join(page.js_calls)

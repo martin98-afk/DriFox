@@ -23,12 +23,12 @@ def measure(action, expected, repeat):
 def run():
     from loguru import logger
 
-    from plugins.tool_runtime import toolkit
-    from plugins.tool_runtime.execution.nested_calls import NestedCalls
-    from plugins.tool_runtime.execution.tool_call_parser import smart_parse_arguments
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
-    from plugins.tool_runtime.toolkit.usage_hint import build_usage_hint
+    from plugins.tool_backend import toolkit
+    from plugins.runtime_bridge.execution.nested_calls import NestedCalls
+    from plugins.tool_backend.execution.tool_call_parser import smart_parse_arguments
+    from plugins.tool_backend.execution.resources import ToolResources
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.usage_hint import build_usage_hint
 
     logger.remove()
     toolkit._plugin_tools_loaded = True
@@ -55,7 +55,7 @@ def run():
                 raise RuntimeError("工具未注册")
             tools.append({"function": {"name": name if i % 2 else f"Op{i}"}})
 
-    executor = ToolExecutor(workdir=os.getcwd())
+    executor = ToolResources(workdir=os.getcwd())
     hooks = SimpleNamespace(has_event_rules=lambda _: False, trigger_event=lambda *a, **kw: [])
     executor._backend = SimpleNamespace(hook_manager=hooks, session_manager=None)
     executor._get_context_usage_info = lambda _: (0, 0)
@@ -67,7 +67,7 @@ def run():
         metrics[f"visible_{count}_us"] = measure(bridge._visible, {f"op_{i}" for i in range(count)}, 200)
 
     def invoke():
-        result = executor.execute("op_0", {"key0": 42})
+        result = executor.bind("op_0")({"key0": 42})
         return result.success, result.content
 
     metrics["dispatch_us"] = measure(invoke, (True, "42"), 100)

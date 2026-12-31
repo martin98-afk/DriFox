@@ -16,7 +16,7 @@ import ast
 import difflib
 import re
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import orjson as json
 from loguru import logger
@@ -101,115 +101,39 @@ class DiffHunkMerger:
 
     @classmethod
     def merge_file_hunks(cls, lines: List[str]) -> List[str]:
-        if not lines:
-            return lines
-        hunks = cls._split_hunks(lines)
-        if len(hunks) <= 1:
-            return lines
-        merged = [hunks[0]]
-        for h in hunks[1:]:
-            prev = merged[-1]
-            gap = cls._hunk_gap(prev, h)
-            if gap is not None and 0 < gap <= cls.MERGE_THRESHOLD:
-                merged[-1] = cls._merge_pair(prev, h)
-            else:
-                merged.append(h)
+        """顺序累积正文计数，仅在一组结束时改写合并后的头，保留其余行原文。"""
         result: List[str] = []
-        for h in merged:
-            result.extend(h)
-        return result
+        header = None
+        merged = False
+        old_start = new_start = old_count = new_count = 0
 
-    @classmethod
-    def _split_hunks(cls, lines: List[str]) -> List[List[str]]:
-        hunks: List[List[str]] = []
-        current: List[str] = []
+        def finish():
+            if merged and header is not None:
+                result[header] = f"@@ -{old_start},{old_count} +{new_start},{new_count} @@"
+
         for line in lines:
-            if line.startswith("@@") and current:
-                hunks.append(current)
-                current = [line]
-            else:
-                current.append(line)
-        if current:
-            hunks.append(current)
-        return hunks
-
-    @classmethod
-    def _hunk_gap(cls, hunk_a: List[str], hunk_b: List[str]) -> Optional[int]:
-        header_a = None
-        for line in reversed(hunk_a):
             if line.startswith("@@"):
-                header_a = line
-                break
-        if not header_a:
-            return None
-        match_a = _HUNK_HEADER_PATTERN.search(header_a)
-        if not match_a:
-            return None
-        old_start_a = int(match_a.group(1))
-        new_start_a = int(match_a.group(2))
-        old_off, new_off = cls._count_hunk_lines(hunk_a)
-
-        header_b = None
-        for line in hunk_b:
-            if line.startswith("@@"):
-                header_b = line
-                break
-        if not header_b:
-            return None
-        match_b = _HUNK_HEADER_PATTERN.search(header_b)
-        if not match_b:
-            return None
-        old_start_b = int(match_b.group(1))
-        new_start_b = int(match_b.group(2))
-
-        gap_old = old_start_b - (old_start_a + old_off)
-        gap_new = new_start_b - (new_start_a + new_off)
-        if gap_old >= 0 and gap_new >= 0:
-            return max(gap_old, gap_new)
-        return None
-
-    @classmethod
-    def _count_hunk_lines(cls, hunk: List[str]) -> tuple:
-        old = 0
-        new = 0
-        for line in hunk:
-            if line.startswith("@@"):
-                continue
-            if line.startswith("-") and not line.startswith("---"):
-                old += 1
-            elif line.startswith("+") and not line.startswith("+++"):
-                new += 1
-            elif line.startswith(" ") or (not line.startswith(("-", "+"))):
-                old += 1
-                new += 1
-        return old, new
-
-    @classmethod
-    def _merge_pair(cls, hunk_a: List[str], hunk_b: List[str]) -> List[str]:
-        match_a = None
-        for line in hunk_a:
-            m = _HUNK_HEADER_PATTERN.search(line)
-            if m:
-                match_a = m
-                break
-        match_b = None
-        for line in hunk_b:
-            m = _HUNK_HEADER_PATTERN.search(line)
-            if m:
-                match_b = m
-                break
-        if not match_a or not match_b:
-            return hunk_a + hunk_b
-        old_start = int(match_a.group(1))
-        new_start = int(match_a.group(2))
-        old_total, new_total = cls._count_hunk_lines(hunk_a)
-        old_total_b, new_total_b = cls._count_hunk_lines(hunk_b)
-        old_count = old_total + old_total_b
-        new_count = new_total + new_total_b
-        new_header = f"@@ -{old_start},{old_count} +{new_start},{new_count} @@"
-        body_a = [l for l in hunk_a if not l.startswith("@@")]
-        body_b = [l for l in hunk_b if not l.startswith("@@")]
-        return [new_header] + body_a + body_b
+                match = _HUNK_HEADER_PATTERN.search(line)
+                starts = (int(match[1]), int(match[2])) if match else None
+                if header is not None and starts is not None:
+                    old_gap = starts[0] - old_start - old_count
+                    new_gap = starts[1] - new_start - new_count
+                    if min(old_gap, new_gap) >= 0 and 0 < max(old_gap, new_gap) <= cls.MERGE_THRESHOLD:
+                        merged = True
+                        continue
+                finish()
+                merged = False
+                header = len(result) if starts is not None else None
+                if starts is not None:
+                    old_start, new_start = starts
+                    old_count = new_count = 0
+            elif header is not None and not line.startswith("\\"):
+                # hunk 内的 ---、+++ 也是增删正文，缺失末尾换行的提示不占源码行号。
+                old_count += not line.startswith("+")
+                new_count += not line.startswith("-")
+            result.append(line)
+        finish()
+        return result if len(result) != len(lines) else lines
 
 
 # ==========================================================================
@@ -284,6 +208,18 @@ __ROOT_VARS__
     .ds-pair.add .ds-side:last-child .ds-num { color:var(--green); }
     .ds-pair.mod .ds-side:first-child .ds-num { color:var(--red); }
     .ds-pair.mod .ds-side:last-child .ds-num { color:var(--green); }
+
+    /* 客户端着色按主题复用规则，长行中每个词元无需单独解析内联样式。 */
+    .hl-comment {color:#6e7781;}
+    .hl-string {color:#0a3069;}
+    .hl-number {color:#0550ae;}
+    .hl-key {color:#cf222e;}
+    .hl-call {color:#8250df;}
+    :root[data-theme=dark] .hl-comment {color:#6272A4;}
+    :root[data-theme=dark] .hl-string {color:#F1FA8C;}
+    :root[data-theme=dark] .hl-number {color:#BD93F9;}
+    :root[data-theme=dark] .hl-key {color:#FF79C6;}
+    :root[data-theme=dark] .hl-call {color:#50FA7B;}
 
     /* ---- Fold button ---- */
     .fold-btn {
@@ -441,32 +377,6 @@ def _detect_light_theme() -> bool:
         return False
 
 
-# 客户端语法高亮配色（与 CSS 主题同步；深色用 Dracula 系，浅色用 GitHub Light 系）
-_HL_COLORS_DARK = {
-    "__HL_COM__": "#6272A4",
-    "__HL_STR__": "#F1FA8C",
-    "__HL_NUM__": "#BD93F9",
-    "__HL_KW__": "#FF79C6",
-    "__HL_FN__": "#50FA7B",
-}
-_HL_COLORS_LIGHT = {
-    "__HL_COM__": "#6e7781",
-    "__HL_STR__": "#0a3069",
-    "__HL_NUM__": "#0550ae",
-    "__HL_KW__": "#cf222e",
-    "__HL_FN__": "#8250df",
-}
-
-
-def _build_highlight_js(light: bool) -> str:
-    """替换 JS 高亮配色占位符，返回符合当前主题的客户端高亮脚本"""
-    colors = _HL_COLORS_LIGHT if light else _HL_COLORS_DARK
-    js = DIFF_HIGHLIGHT_JS
-    for k, v in colors.items():
-        js = js.replace(k, v)
-    return js
-
-
 # ==========================================================================
 # 客户端语法高亮脚本（注入到 DiffHtmlGenerator 生成的 <script> 内，
 # 叠加在 word-diff 之上，统一处理 Python 预渲染与 JS 懒加载两条路径）
@@ -479,36 +389,39 @@ function hlTok(src, lang){
   if(!src) return '';
   src=String(src);
   if(lang==='other'||lang==='') return esc(src);
-  var out='', i=0, n=src.length;
+  var out='', i=0, plain=0, n=src.length;
   var lineC = (lang==='py'||lang==='ruby'||lang==='rb'||lang==='sh'||lang==='bash'||lang==='yaml'||lang==='yml'||lang==='toml'||lang==='r'||lang==='sql'||lang==='lua') ? '#' : '//';
-  var C_COM='__HL_COM__', C_STR='__HL_STR__', C_NUM='__HL_NUM__', C_KW='__HL_KW__', C_FN='__HL_FN__';
-  function span(col, t){ out += '<span style="color:'+col+'">'+esc(t)+'</span>'; }
+  function span(kind,end){
+    if(plain<i) out+=esc(src.slice(plain,i));
+    out+='<span class="hl-'+kind+'">'+esc(src.slice(i,end))+'</span>';
+    plain=i=end;
+  }
   while(i<n){
-    if(src[i]==='/'&&src[i+1]==='*'){ var j=src.indexOf('*/',i+2); j=(j<0)?n:(j+2); span(C_COM,src.slice(i,j)); i=j; continue; }
-    if(lineC==='//'&&src[i]==='/'&&src[i+1]==='/'){ var e=src.indexOf('\n',i); e=(e<0)?n:e; span(C_COM,src.slice(i,e)); i=e; continue; }
-    if(lineC==='#'&&src[i]==='#'){ var e=src.indexOf('\n',i); e=(e<0)?n:e; span(C_COM,src.slice(i,e)); i=e; continue; }
+    if(src[i]==='/'&&src[i+1]==='*'){ var j=src.indexOf('*/',i+2); j=(j<0)?n:(j+2); span('comment',j); continue; }
+    if(lineC==='//'&&src[i]==='/'&&src[i+1]==='/'){ var e=src.indexOf('\n',i); e=(e<0)?n:e; span('comment',e); continue; }
+    if(lineC==='#'&&src[i]==='#'){ var e=src.indexOf('\n',i); e=(e<0)?n:e; span('comment',e); continue; }
     var c=src[i];
     if(c==='"'||c==="'"||c==='`'){
       var q=c, j=i+1;
       if((q==='"'||q==="'")&&src[i+1]===q&&src[i+2]===q){ q=src.substr(i,3); j=i+3; }
       while(j<n){ if(src[j]==='\\'){ j+=2; continue; } if(src.substr(j,q.length)===q){ j+=q.length; break; } j++; }
-      span(C_STR,src.slice(i,j)); i=j; continue;
+      span('string',j); continue;
     }
     if((c>='0'&&c<='9')||(c==='.'&&src[i+1]>='0'&&src[i+1]<='9')){
       var j=i; while(j<n&&/[0-9a-fA-FxXoObBeE._]/.test(src[j])) j++;
-      span(C_NUM,src.slice(i,j)); i=j; continue;
+      span('number',j); continue;
     }
     if(/[A-Za-z_$]/.test(c)){
       var j=i; while(j<n&&/[A-Za-z0-9_$]/.test(src[j])) j++;
       var w=src.slice(i,j); var k=j; while(k<n&&src[k]===' ') k++;
-      if(HL_KW.has(w)) span(C_KW,w);
-      else if(src[k]==='(') span(C_FN,w);
-      else out+=esc(w);
-      i=j; continue;
+      if(HL_KW.has(w)) span('key',j);
+      else if(src[k]==='(') span('call',j);
+      else i=j;
+      continue;
     }
-    out+=esc(c); i++;
+    i++;
   }
-  return out;
+  return out+esc(src.slice(plain));
 }
 
 """
@@ -558,7 +471,6 @@ class DiffHtmlGenerator:
         set_diff_highlight_style("friendly" if light else "dracula")
         theme = "light" if light else "dark"
         theme_css = _build_theme_css(light)
-        highlight_js = _build_highlight_js(light)
 
         files = cls._parse_diff(diff_output)
         total_files = len(files)
@@ -570,10 +482,27 @@ class DiffHtmlGenerator:
         preload_lines = 48 if lazy_load else 120
         files_meta = cls._gen_files_meta(files)
 
+        toolbar = ""
+        if files:
+            # 与导航索引一致，连续的增删行算作一处改动。
+            changes = 0
+            in_change = False
+            for line in files[0]["lines"]:
+                changed = bool(line) and line[0] in "+-"
+                if changed and not in_change:
+                    changes += 1
+                in_change = changed
+            toolbar = review_toolbar(files[0], default_view, changes)
+
         for i, fi in enumerate(files):
             fid = f"file-{i}"
             tree_items.append(cls._tree_item(fi, fid))
-            if (not lazy_load or i == 0) and len(fi["lines"]) <= preload_lines:
+            # 压缩后的源码可能单行就有数万词元，同样交给客户端按当前布局着色。
+            if (
+                (not lazy_load or i == 0)
+                and len(fi["lines"]) <= preload_lines
+                and sum(map(len, fi["lines"])) <= 48 * 1024
+            ):
                 blocks.append(cls._file_block(fi, fid, default_view))
             else:
                 hidden = " hidden" if i else ""
@@ -583,25 +512,16 @@ class DiffHtmlGenerator:
                 )
                 lines_json = json.dumps(fi["lines"]).decode("utf-8").replace("<", "\\u003C")
                 blocks.append(f'<script type="application/json" id="ld-{fid}">{lines_json}</script>')
+                del lines_json
+            # 解析记录只在本方法内使用，拼接大文档前释放已序列化的行。
+            del fi["lines"]
 
         tree_html = "".join(tree_items)
         blocks_html = "".join(blocks)
-
-        toolbar = ""
+        del blocks
         if not files:
             blocks_html = """<div class="empty-state"><div class="icon" aria-hidden="true"></div>
                 <h2>没有可显示的文件差异</h2></div>"""
-        else:
-            # 与导航索引一致，连续的增删行算作一处改动。
-            lines = files[0]["lines"]
-            changes = 0
-            in_change = False
-            for line in lines:
-                changed = bool(line) and line[0] in "+-"
-                if changed and not in_change:
-                    changes += 1
-                in_change = changed
-            toolbar = review_toolbar(files[0], default_view, changes)
         dv = json.dumps(default_view).decode("utf-8")
 
         return f"""<!DOCTYPE html>
@@ -704,7 +624,7 @@ document.addEventListener('mouseout',function(e){{
 }});
 var _lastTipEl=null;
 
-{highlight_js}
+{DIFF_HIGHLIGHT_JS}
 </script>
 {REVIEW_CONTROLS}
 </body></html>"""
@@ -774,7 +694,7 @@ var _lastTipEl=null;
                     status = "added"
                 elif line.startswith("deleted file mode "):
                     status = "deleted"
-                elif line.startswith(("Binary files ", "old mode ")):
+                elif line.startswith(("Binary files ", "old mode ", "rename from ", "copy from ")):
                     status = "modified"
                 else:
                     continue
@@ -867,95 +787,69 @@ var _lastTipEl=null;
         """生成统一视图和分列视图的行 HTML。核心逻辑：块状聚合。"""
         lines = fi["lines"]
         lexer = _get_diff_lexer(fi["path"])
-        _h = lambda t: cls._pyg_highlight_line(t, lexer)  # noqa: E731
-        _wd = lambda o, n: cls._pyg_word_diff(o, n, lexer)  # noqa: E731
+        highlight, compare = cls._pyg_highlight_line, cls._pyg_word_diff
+        paired: dict[int, str] = {}
         u = []
         s = []
-        oln = 1
-        nln = 1
+        oln = nln = 1
         i = 0
 
         while i < len(lines):
             ln = lines[i]
 
             if ln.startswith("@@"):
-                m = _HUNK_HEADER_PATTERN.search(ln)
-                if m:
-                    oln = int(m.group(1))
-                    nln = int(m.group(2))
+                if m := _HUNK_HEADER_PATTERN.search(ln):
+                    oln, nln = int(m[1]), int(m[2])
                 u.append('<div class="du-row hh" data-type="hunk-header"></div>')
                 s.append('<div class="ds-pair hh" data-type="hunk-header"></div>')
                 i += 1
 
             elif ln.startswith("-"):
-                # 收集删除块
-                del_texts = []
-                del_nums = []
+                # 删除段对应的新增行先在并排视图中着色，读到新增段时复用到单栏。
+                start = i
                 while i < len(lines) and lines[i].startswith("-"):
-                    del_texts.append(lines[i][1:])
-                    del_nums.append(oln)
-                    oln += 1
                     i += 1
-                dc = len(del_texts)
-
-                # 收集紧随的新增块
-                add_texts = []
-                add_nums = []
-                while i < len(lines) and lines[i].startswith("+"):
-                    add_texts.append(lines[i][1:])
-                    add_nums.append(nln)
-                    nln += 1
-                    i += 1
-                ac = len(add_texts)
-                pc = min(dc, ac)
-
-                # 单栏先删后增，并排按位置配对。相同文本只做一次词级比较和着色。
-                pairs = [_wd(del_texts[k], add_texts[k]) for k in range(pc)]
-                for k, number in enumerate(del_nums):
-                    old = pairs[k][0] if k < pc else _h(del_texts[k])
+                for index in range(start, i):
+                    text = lines[index][1:]
+                    following = i + len(paired)
+                    if following < len(lines) and lines[following].startswith("+"):
+                        old, new = compare(text, lines[following][1:], lexer)
+                        kind, change, number = "mod", "modified", nln + len(paired)
+                        paired[following] = new
+                    else:
+                        old = highlight(text, lexer)
+                        kind, change, number, new = "del", "deleted", "", ""
                     u.append(
                         f'<div class="du-row" data-type="deleted">'
-                        f'<span class="du-num">{number}</span><span class="du-num"></span>'
+                        f'<span class="du-num">{oln}</span><span class="du-num"></span>'
                         f'<span class="du-code">{old}</span></div>'
                     )
-                    kind, change = ("mod", "modified") if k < pc else ("del", "deleted")
-                    new_number, new = (add_nums[k], pairs[k][1]) if k < pc else ("", "")
                     s.append(
                         f'<div class="ds-pair {kind}" data-type="{change}">'
-                        f'<div class="ds-side"><span class="ds-num">{number}</span><span class="ds-code">{old}</span></div>'
-                        f'<div class="ds-side"><span class="ds-num">{new_number}</span><span class="ds-code">{new}</span></div></div>'
+                        f'<div class="ds-side"><span class="ds-num">{oln}</span><span class="ds-code">{old}</span></div>'
+                        f'<div class="ds-side"><span class="ds-num">{number}</span><span class="ds-code">{new}</span></div></div>'
                     )
-                for k, number in enumerate(add_nums):
-                    new = pairs[k][1] if k < pc else _h(add_texts[k])
-                    u.append(
-                        f'<div class="du-row" data-type="added">'
-                        f'<span class="du-num"></span><span class="du-num">{number}</span>'
-                        f'<span class="du-code">{new}</span></div>'
-                    )
-                    if k >= pc:
-                        s.append(
-                            '<div class="ds-pair add" data-type="added">'
-                            '<div class="ds-side"><span class="ds-num"></span><span class="ds-code"></span></div>'
-                            f'<div class="ds-side"><span class="ds-num">{number}</span><span class="ds-code">{new}</span></div></div>'
-                        )
+                    oln += 1
 
             elif ln.startswith("+"):
-                new = _h(ln[1:])
+                new = paired.pop(i, None)
+                if new is None:
+                    new = highlight(ln[1:], lexer)
+                    s.append(
+                        '<div class="ds-pair add" data-type="added">'
+                        '<div class="ds-side"><span class="ds-num"></span><span class="ds-code"></span></div>'
+                        f'<div class="ds-side"><span class="ds-num">{nln}</span><span class="ds-code">{new}</span></div></div>'
+                    )
                 u.append(
                     f'<div class="du-row" data-type="added">'
                     f'<span class="du-num"></span><span class="du-num">{nln}</span>'
                     f'<span class="du-code">{new}</span></div>'
                 )
-                s.append(
-                    f'<div class="ds-pair add" data-type="added">'
-                    f'<div class="ds-side"><span class="ds-num"></span><span class="ds-code"></span></div>'
-                    f'<div class="ds-side"><span class="ds-num">{nln}</span><span class="ds-code">{new}</span></div></div>'
-                )
                 nln += 1
                 i += 1
 
             elif ln.startswith(" "):
-                ct = _h(ln[1:] if ln else "")
+                ct = highlight(ln[1:], lexer)
                 u.append(
                     f'<div class="du-row" data-type="context">'
                     f'<span class="du-num">{oln}</span><span class="du-num">{nln}</span>'
@@ -971,7 +865,7 @@ var _lastTipEl=null;
                 i += 1
 
             else:
-                esc = _h(ln)
+                esc = highlight(ln, lexer)
                 u.append(
                     f'<div class="du-row" data-type="context">'
                     f'<span class="du-num"></span><span class="du-num"></span>'

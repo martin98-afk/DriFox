@@ -17,7 +17,7 @@ import pytest
 
 def _make_engine(messages=None, system_prompt="sys", budget_fn=None):
     """最小 UIEngine 装配（绕过 Qt/Backend 初始化，只留快照计算所需依赖）"""
-    from plugins.conversation_engine.core.engines.ui.engine import UIEngine
+    from plugins.session_backend.core.engines.ui.engine import UIEngine
 
     session = SimpleNamespace()
     session.messages = messages or [{"role": "user", "content": "你好"}]
@@ -39,7 +39,7 @@ def _make_engine(messages=None, system_prompt="sys", budget_fn=None):
     # 工具快照冻结：键与 _tools_snapshot_key("s1") 一致，避免触达 agent_manager
     engine._tools_snapshot = {"key": ("s1", "build", False), "tools": [], "hash": "empty"}
     engine._tools_schema_cache = {"key": None, "timestamp": 0.0, "tokens": None}
-    engine._tool_executor = None
+    engine._tool_resources = None
     engine._backend = None
     return engine, session
 
@@ -56,7 +56,7 @@ def _cfg(context_limit):
 @pytest.fixture()
 def budget_from_config():
     """预算按 llm_config 实际算（走真实 resolve_context_budget）"""
-    from plugins.conversation_engine.core.context.budget import resolve_context_budget
+    from plugins.context_pipeline.core.context.budget import resolve_context_budget
 
     return resolve_context_budget
 
@@ -87,6 +87,117 @@ def test_budget_change_back_and_forth(budget_from_config):
     back = engine.get_context_usage_snapshot(session, _cfg(128000))["budget_tokens"]
 
     assert back == first, f"改回原值应回到原预算 {first}，实际 {back}"
+
+
+def test_runtime_preview_uses_generic_events_and_waits_for_matching_tool_results():
+    from tests.runtime_probe import runtime_port
+
+    port = runtime_port([], [], {}, session_id="s1", agent_runtime=SimpleNamespace(id="other"))
+    port._emit({"type": "reasoning", "text": "正在检查"})
+    port._emit({"type": "delta", "text": "这是正文"})
+    assert port.context_preview() == (
+        None, {"role": "assistant", "content": "这是正文", "reasoning_content": "正在检查"}
+    )
+    port._session_events = MagicMock(turn_id="turn", review=None)
+    port._runtime_audit = lambda: None
+    updates = []
+    port.context_updated.connect(lambda *args: updates.append(args), mode="direct")
+    port._emit({
+        "type": "assistant", "calls": [{"id": "a", "name": "read", "arguments": {}}],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0}, "limit": 950000,
+    })
+    assert not updates
+    assert port.context_preview() == (None, None)
+    port._calls.clear()
+    port._batch["a"] = {"role": "tool", "tool_call_id": "a", "content": "结果"}
+    assert port.context_preview() == (None, None)
+    port._current_session_messages.append(port._batch.pop("a"))
+    history, partial = port.context_preview()
+    assert len(history) == 2 and partial is None
+    assert history is not port._current_session_messages
+    port._closed.set()
+    assert port.context_preview() is None
+
+
+def test_ring_preview_tracks_uncommitted_tools_and_stream_without_mutating_history(budget_from_config):
+    engine, session = _make_engine(budget_fn=budget_from_config)
+    config = _cfg(128000)
+    initial = engine.get_context_usage_snapshot(session, config)
+    history = [
+        *session.messages,
+        {"role": "assistant", "content": "检查", "tool_calls": [
+            {"id": "read1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "read1", "content": "文件内容" * 100},
+    ]
+    preview = MagicMock(return_value=(history, None))
+    worker = SimpleNamespace(session_id=session.session_id, context_preview=preview)
+    engine._conversation_executor = SimpleNamespace(_current_worker=worker)
+    tools = engine.get_context_usage_snapshot(session, config)
+    assert tools["used_tokens"] > initial["used_tokens"]
+    assert any(row["key"] == "tool" for row in tools["breakdown"])
+    previous = tools["used_tokens"]
+    for size in (20, 200):
+        preview.return_value = history, {"role": "assistant", "content": "流式输出" * size}
+        current = engine.get_context_usage_snapshot(session, config)
+        assert current["input_tokens"] == tools["used_tokens"]
+        assert current["used_tokens"] > previous
+        assert current["used_tokens"] == current["normal_tokens"] + current["compacted_tokens"]
+        previous = current["used_tokens"]
+    preview.return_value = history, None
+    assert engine.get_context_usage_snapshot(session, config) == tools
+    assert len(session.messages) == 1
+    worker.session_id = "other"
+    assert engine.get_context_usage_snapshot(session, config) == initial
+
+
+def test_ring_prompt_boundary_excludes_already_counted_tool_iterations(budget_from_config):
+    engine, session = _make_engine(budget_fn=budget_from_config)
+    config = _cfg(128000)
+    last = {"role": "assistant", "content": "最终回复", "token_usage": {"input": 6000}}
+    before = list(session.messages)
+    session.messages = [*before, last]
+    expected = engine.get_context_usage_snapshot(session, config, 6000, 1, True)
+    session.messages = [*before, {"role": "assistant", "content": "上轮" * 100}, last]
+    actual = engine.get_context_usage_snapshot(session, config, 6000, 1, True)
+    assert actual["used_tokens"] == expected["used_tokens"] == 6000
+    assert actual["projected_tokens"] == expected["projected_tokens"] > 6000
+
+    preview = MagicMock()
+    worker = SimpleNamespace(session_id=session.session_id, context_preview=preview)
+    engine._conversation_executor = SimpleNamespace(_current_worker=worker)
+    projected = actual["projected_tokens"]
+    for size in (20, 200):
+        preview.return_value = session.messages, {"role": "assistant", "content": "流式输出" * size}
+        live = engine.get_context_usage_snapshot(session, config, 6000, 1, True)
+        assert live["used_tokens"] == 6000
+        assert live["projected_tokens"] > projected
+        projected = live["projected_tokens"]
+
+
+def test_live_ring_coalesces_updates_and_discards_old_session_callback(monkeypatch):
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, QTimer
+
+    window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    window.context_usage_ring = object()
+    window._is_streaming = True
+    window._displayed_session_id = "a"
+    window._refresh_context_usage_indicator = MagicMock()
+    pending = []
+    monkeypatch.setattr(QTimer, "singleShot", lambda _, callback: pending.append(callback))
+    for _ in range(50):
+        window._schedule_live_context_usage()
+    assert len(pending) == 1
+    window._displayed_session_id = "b"
+    window._schedule_live_context_usage()
+    pending.pop(0)()
+    window._refresh_context_usage_indicator.assert_not_called()
+    pending.pop(0)()
+    window._refresh_context_usage_indicator.assert_called_once_with(force=True)
+    window._schedule_live_context_usage()
+    window._is_streaming = False
+    pending.pop()()
+    window._refresh_context_usage_indicator.assert_called_once()
 
 
 def test_same_config_still_hits_cache(budget_from_config):
@@ -122,7 +233,7 @@ def test_resolve_context_limit_reads_declaration():
     resolve_context_limit——两者口径不一致时，用户在弹窗里填的值只改标签
     不改实际预算。
     """
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_context_limit
+    from plugins.model_backend.core.modelmeta.model_capabilities import resolve_context_limit
 
     cfg = {"模型名称": "custom-model", "provider_name": "Custom", "声明_上下文长度": 500000}
     assert resolve_context_limit(cfg) == 500000
@@ -130,7 +241,7 @@ def test_resolve_context_limit_reads_declaration():
 
 def test_declaration_beats_explicit_saved_value():
     """声明层高于 saved_providers 的「上下文长度」（用户在弹窗显式声明的意图更强）"""
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_context_limit
+    from plugins.model_backend.core.modelmeta.model_capabilities import resolve_context_limit
 
     cfg = {
         "模型名称": "custom-model",
@@ -144,7 +255,7 @@ def test_declaration_beats_explicit_saved_value():
 
 def test_invalid_declaration_falls_through():
     """声明值非法（非数字/非正）→ 跳过该层，不抛错，回落到普通链"""
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_context_limit
+    from plugins.model_backend.core.modelmeta.model_capabilities import resolve_context_limit
 
     for bad in ("abc", 0, -1):
         cfg = {"模型名称": "custom-model", "provider_name": "Custom", "上下文长度": 128000, "声明_上下文长度": bad}
@@ -153,7 +264,7 @@ def test_invalid_declaration_falls_through():
 
 def test_declaration_flows_into_budget():
     """声明经预算链落到 budget_tokens（端到端，与圆环同源）"""
-    from plugins.conversation_engine.core.context.budget import resolve_context_budget
+    from plugins.context_pipeline.core.context.budget import resolve_context_budget
 
     budget = resolve_context_budget(
         {"模型名称": "custom-model", "provider_name": "Custom", "声明_上下文长度": 500000}
@@ -265,7 +376,7 @@ def test_overrides_callback_skips_destroyed_window():
 
 @pytest.mark.parametrize("change", ["usage", "checkpoint", "history", "session", "force"])
 def test_ring_rejects_obsolete_snapshot(change, monkeypatch):
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, QTimer
 
     window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
@@ -348,7 +459,7 @@ def test_new_session_resets_cache_and_keeps_initial_snapshot(qtbot, budget_from_
 
 
 def test_local_usage_waits_for_calibrated_snapshot(monkeypatch):
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, QTimer
 
     session = ChatSession()
@@ -368,7 +479,7 @@ def test_local_usage_waits_for_calibrated_snapshot(monkeypatch):
 
 def test_empty_snapshot_does_not_paint_zero_and_retries(monkeypatch):
     """切到被回收的会话：engine 未就绪返回空快照 → 不得画 0%，补刷等引擎就绪。"""
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, QTimer
 
     window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
@@ -400,7 +511,7 @@ def test_empty_snapshot_does_not_paint_zero_and_retries(monkeypatch):
 
 def test_empty_snapshot_retry_is_bounded(monkeypatch):
     """engine 始终不就绪时空快照补刷必须限次，防无限 singleShot 循环。"""
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow, QTimer
 
     window = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)

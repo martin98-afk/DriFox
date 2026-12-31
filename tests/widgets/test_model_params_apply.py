@@ -18,7 +18,7 @@ def window(qapp, monkeypatch):
         item.value = value
 
     caps = {"supports_thinking": True, "thinking_param": "reasoning_effort", "reasoning_effort_values": ["low", "high"]}
-    monkeypatch.setattr("plugins.conversation_engine.core.modelmeta.model_capabilities.resolve_capabilities_for_model", lambda *args: caps)
+    monkeypatch.setattr("plugins.model_backend.core.modelmeta.model_capabilities.resolve_capabilities_for_model", lambda *args: caps)
     monkeypatch.setattr(UsageService, "get_instance", Mock())
     win = main_widget.OpenAIChatToolWindow.__new__(main_widget.OpenAIChatToolWindow)
     QWidget.__init__(win)
@@ -57,7 +57,7 @@ def test_apply_updates_current_config_and_input_effort(window):
 
 @pytest.mark.parametrize("fields", [{"最大Token": "500000"}, {"最大Token": 500000, "声明_上下文长度": 200000}])
 def test_apply_context_from_picker_or_card(window, fields):
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_context_limit
+    from plugins.model_backend.core.modelmeta.model_capabilities import resolve_context_limit
 
     window.cfg.llm_model_overrides.value["Test||model"]["声明_上下文长度"] = 200000
     assert window._model_config_payload()[1]["最大Token"] == 200000
@@ -81,7 +81,7 @@ def test_query_model_config_keeps_model_overrides(window):
     漏合并 llm_model_overrides 时上下文长度回落服务商默认（CodeBuddy 8k），
     子代理预算按 8k 计算，直接触发「系统指令与工具定义已占满输入预算」。
     """
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_context_limit
+    from plugins.model_backend.core.modelmeta.model_capabilities import resolve_context_limit
 
     window._valid_configs["id"].update(
         {"display_name": "Test", "模型名称": "model", "最大Token": 8192, "模型列表": ["model"]}
@@ -178,7 +178,8 @@ def test_servo_session_runtime_is_immediate_and_separate_from_model(window, qtbo
         return results[0]
 
     try:
-        for value in ("fox-runtime", "builtin", ""):
+        assert "builtin" not in window._session_runtime_field()["labels"]
+        for value in ("fox-runtime", ""):
             label = js(f"""
                 const button = document.getElementById('pf_agent_runtime');
                 button.click();
@@ -187,7 +188,7 @@ def test_servo_session_runtime_is_immediate_and_separate_from_model(window, qtbo
             """)
             qtbot.waitUntil(lambda: session.metadata.get("agent_runtime", "") == value)
             assert label == window._session_runtime_field()["labels"][value]
-        assert window._save_current_session_to_history.call_count == 3
+        assert window._save_current_session_to_history.call_count == 2
         assert window.cfg.llm_agent_runtime.value == "builtin"
         window._set_session_runtime("test-b", "fox-runtime")
         assert session.metadata == {"model": {"model_name": "model"}}

@@ -65,7 +65,7 @@ def test_four_providers_registered_api_key_versions_untouched(plugin):
 def test_oauth_uses_independent_family_and_group(plugin, monkeypatch):
     """独立 family 防串味；不声明 list_group 才会落到 OAuth 自动判据。"""
     from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import _group_of
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     reg = _Registry()
     plugin.register(reg)
@@ -100,7 +100,7 @@ def test_coding_plan_fetcher_only_on_go_variants(plugin, monkeypatch):
     coding_plan_fetcher，仍归 OAuth 组而非 Coding Plan。
     """
     from plugins.qt_frontend.widgets.cards.settings.provider_setting_card import _group_of
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     reg = _Registry()
     plugin.register(reg)
@@ -223,7 +223,6 @@ def test_refresh_rotates_access_token_and_stable_cache_key(plugin, monkeypatch):
         return {"access_token": "fresh", "refresh_token": "rt-2-rotated", "expires_in": 3600}
 
     monkeypatch.setattr(oa, "device_token", _fake_device_token)
-    oa._REFRESH_LOCK = __import__("threading").Lock()
 
     access, org = oa.get_auth_context({"API_KEY": "rt-2"})
     assert (access, org) == ("fresh", "org-2")
@@ -407,8 +406,8 @@ def test_resolve_extra_headers_oauth_vs_api_key_isolation(plugin, monkeypatch, t
     OAuth 配置 → 动态 Authorization + org + session 头；
     API Key 版 Zen → 只有 session 头，绝不带动态 Authorization（独立 family 的意义）。
     """
-    from plugins.conversation_engine.core.modelmeta.provider_profile import resolve_extra_headers
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.core.modelmeta.provider_profile import resolve_extra_headers
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     reg = ProviderRegistry()
     plugin.register(reg)
@@ -472,8 +471,8 @@ def test_org_header_omitted_for_go_endpoint_and_missing_workspace(plugin):
 
 def test_resolve_extra_headers_omits_none_valued_header(plugin, monkeypatch, tmp_path):
     """callable 返回 None → 该头不出现（而非空串）：Go OAuth 端到端回归。"""
-    from plugins.conversation_engine.core.modelmeta.provider_profile import resolve_extra_headers
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.core.modelmeta.provider_profile import resolve_extra_headers
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     reg = ProviderRegistry()
     plugin.register(reg)
@@ -527,13 +526,12 @@ def _seed_cache(oa, api_key, *, access="at-1", expires_in=30 * 24 * 3600):
         expires_at=time.time() + expires_in,
         org_id="org-1",
     )
-    return oa._MEM[api_key]
 
 def test_fresh_refreshes_after_local_ttl_cap(plugin, monkeypatch):
     """本地 TTL 上限：签发超 1 小时即换新，即使服务端说还有 30 天。"""
     oa = plugin._load_oauth()
-    entry = _seed_cache(oa, "rt-ttl")
-    entry["issued_at"] = time.time() - oa.ACCESS_MAX_TTL_SEC - 1
+    _seed_cache(oa, "rt-ttl")
+    oa.cache_put("rt-ttl", issued_at=time.time() - oa.ACCESS_MAX_TTL_SEC - 1)
     calls = []
 
     def _fake_device_token(body, timeout=None):
@@ -556,8 +554,8 @@ def test_fresh_keeps_token_within_local_ttl(plugin, monkeypatch):
 def test_force_refresh_ignores_expires_at(plugin, monkeypatch):
     """401 自愈：即使本地认为 token 还有 30 天，也强制换新。"""
     oa = plugin._load_oauth()
-    entry = _seed_cache(oa, "rt-force", access="at-old")
-    entry["issued_at"] = time.time() - 60  # 超出 10 秒去重窗口
+    _seed_cache(oa, "rt-force", access="at-old")
+    oa.cache_put("rt-force", issued_at=time.time() - 60)
     calls = []
 
     def _fake_device_token(body, timeout=None):
@@ -581,8 +579,8 @@ def test_force_refresh_dedupes_within_10s(plugin, monkeypatch):
 def test_force_refresh_invalid_grant_hook_returns_false(plugin, monkeypatch):
     """整链已废：刷新抛错，钩子吞掉异常返回 False（执行层按原 401 抛出）。"""
     oa = plugin._load_oauth()
-    entry = _seed_cache(oa, "rt-dead", access="at-dead")
-    entry["issued_at"] = time.time() - 60
+    _seed_cache(oa, "rt-dead", access="at-dead")
+    oa.cache_put("rt-dead", issued_at=time.time() - 60)
     monkeypatch.setattr(oa, "device_token", lambda body, timeout=None: {"error": "invalid_grant"})
     with pytest.raises(RuntimeError):
         oa.force_refresh({"API_KEY": "rt-dead"})
@@ -596,8 +594,8 @@ def test_auth_error_hook_registered_on_both_oauth_variants(plugin):
 
 def test_resolve_auth_error_hook_reads_registry(plugin, monkeypatch):
     """通用解析入口：OAuth family 有钩子，API Key family 无。"""
-    from plugins.conversation_engine.core.modelmeta.provider_profile import resolve_auth_error_hook
-    from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+    from plugins.model_backend.core.modelmeta.provider_profile import resolve_auth_error_hook
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
     reg = ProviderRegistry()
     plugin.register(reg)
@@ -630,7 +628,6 @@ def test_cache_get_backfills_issued_at_from_mtime(plugin):
     path.write_text(json.dumps(data), encoding="utf-8")
     old = time.time() - 7200
     os.utime(path, (old, old))
-    oa._MEM.pop("rt-legacy", None)
 
     entry = oa.cache_get("rt-legacy")
     assert abs(entry["issued_at"] - old) < 2

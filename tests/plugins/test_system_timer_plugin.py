@@ -340,8 +340,8 @@ def test_real_load_registers_timer_tool(plugin_enabled, monkeypatch):
 
     验证 manifest components/门禁/loader/register 全链路，"timer" 真实进注册表。
     """
-    from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.loaders.plugin_tool_loader import load_plugin_tools
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     # 隔离真实目录扫描，退出时还原上一份已经预热过的注册表。
     monkeypatch.setattr(ToolRegistry, "_instance", None)
@@ -501,3 +501,46 @@ def test_list_loop_shows_seconds_instead_of_zero_minutes(monkeypatch):
     monkeypatch.setattr(mod, "_resolve_scheduler", lambda: fake)
     result = mod._timer_impl(_CTX, action="list")
     assert result.success and "还有 2 秒" in result.content
+
+
+def test_wall_clock_transition_uses_elapsed_time(monkeypatch):
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    try:
+        local = ZoneInfo("America/New_York")
+    except ZoneInfoNotFoundError:
+        import pytest
+
+        pytest.skip("当前平台没有时区数据库")
+
+    # 使用真实时区规则，但不改测试进程的默认时区。
+    class LocalClock(datetime):
+        @classmethod
+        def now(cls):
+            return current
+
+        def timestamp(self):
+            return datetime.timestamp(self.replace(tzinfo=local))
+
+        @classmethod
+        def fromtimestamp(cls, seconds):
+            return super().fromtimestamp(seconds, local).replace(tzinfo=None)
+
+    mod = _load_tool()
+    monkeypatch.setattr(mod, "datetime", LocalClock)
+    current = LocalClock(2026, 3, 8, 1, 30)
+    assert mod._parse_fire_at("03:30")[0] == 3600
+    assert mod._parse_fire_at("2026-03-08T03:30:00")[0] == 3600
+    current = LocalClock(2026, 11, 1, 0, 30)
+    assert mod._parse_fire_at("02:30")[0] == 10800
+    current = LocalClock(2026, 11, 1, 1, 45, fold=0)
+    # 第一次 01:30 已过，第二次 01:30 仍在 45 分钟后。
+    for requested in ("01:30", "2026-11-01 01:30"):
+        delay, target, error = mod._parse_fire_at(requested)
+        assert not error and delay == 2700 and target.fold == 1
+    current = LocalClock(2026, 3, 8, 1, 30)
+    for requested in ("02:30", "2026-03-08 02:30"):
+        delay, target, error = mod._parse_fire_at(requested)
+        assert error and delay is None and target is None
+    current = LocalClock(2026, 3, 8, 4)
+    assert mod._parse_fire_at("02:30")[0] == 81000

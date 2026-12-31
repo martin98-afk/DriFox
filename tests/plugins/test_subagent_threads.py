@@ -28,7 +28,7 @@ tools = load_module("tools/subagent_tools.py")
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     from plugins.session_storage.capabilities.db_guard import PluginDBProxy
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(DatabaseManager, "_instance", None)
     db = DatabaseManager()
@@ -104,7 +104,7 @@ def test_recovery_isolation_and_concurrent_turns(store, tmp_path):
         start(store, "overlap", "first")
     other_window = AgentThreadStore(store.db, store.owner)
     assert other_window.lookup("session", "first")["status"] == "running"
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     db = DatabaseManager()
     db.close()
@@ -307,7 +307,7 @@ def test_tool_pairs_survive_fork(manager, store, monkeypatch):
 
     monkeypatch.setattr(worker, "_make_api_call", respond)
     monkeypatch.setattr(
-        worker, "_execute_tools", lambda *args: ([{"role": "tool", "content": "file", "tool_call_id": "call"}], [])
+        worker, "_call_child_tool", lambda *args: {"role": "tool", "content": "file", "tool_call_id": "call"}
     )
     assert manager.execute_task("source", "explore", "read", session_id="session")
     assert store.lookup("session", "source")["status"] == "finished"
@@ -366,8 +366,8 @@ def test_parent_chat_branch_follows_only_inherited_dispatch(manager, store, monk
 
 
 def test_mail_survives_session_switch_and_restart(store, manager, tmp_path, monkeypatch):
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     history = SessionStore(str(tmp_path)).session_repo
@@ -408,7 +408,7 @@ def test_mail_survives_session_switch_and_restart(store, manager, tmp_path, monk
 
 
 def _prepare_delivery(store, manager, tmp_path, monkeypatch, terminal="error", event_age=None, messages=None):
-    from plugins.session_storage.store.session_store import SessionStore
+    from plugins.storage_backend.store.session_store import SessionStore
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     history = SessionStore(str(tmp_path)).session_repo
@@ -614,7 +614,7 @@ def test_multi_wait_report_question_and_targeted_answer(store, manager, monkeypa
         assert name == "send_parent"
         return tools._send_parent_impl({"parent_messenger": hook_context["parent_messenger"]}, **args)
 
-    manager._tool_executor.execute = execute
+    manager._tool_resources.bind = lambda name, context, **kw: lambda args: execute(name,args,hook_context=context)
     # 使用真实的子任务授权边界。这里的模拟 agent 默认没有任何工具，只给本例需要的通道。
     monkeypatch.setattr(
         manager._agent_manager,
@@ -673,8 +673,8 @@ def test_multi_wait_report_question_and_targeted_answer(store, manager, monkeypa
 
 def test_busy_delivery_checks_session_and_deduplicates_on_consume(monkeypatch):
     from queue import Queue
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
-    from plugins.conversation_engine.capabilities import ui_core
+    from plugins.model_backend.inference.model_exchange import ModelExchange
+    from plugins.session_backend.capabilities import ui_core
 
     backend = SimpleNamespace(chat_engine=SimpleNamespace(is_streaming=True), _hook_message_queue=Queue())
     host = SimpleNamespace(_window_id="w", backend=backend)
@@ -689,11 +689,11 @@ def test_busy_delivery_checks_session_and_deduplicates_on_consume(monkeypatch):
     worker = SimpleNamespace(
         session_id="B", messages=visible, _live_session_messages=visible, _append_to_api_cache=lambda msgs: None
     )
-    OpenAIChatWorker._append_injected_messages(worker, messages)
+    ModelExchange._append_injected_messages(worker, messages)
     assert not visible
     worker.session_id = "A"
-    OpenAIChatWorker._append_injected_messages(worker, messages)
-    OpenAIChatWorker._append_injected_messages(worker, messages)
+    ModelExchange._append_injected_messages(worker, messages)
+    ModelExchange._append_injected_messages(worker, messages)
     assert visible == [
         {"role": "user", "_delivery_id": "report-1", "_hook_event": "SubAgentMessage",
          "_hook_injected": True, "content": "progress"}
@@ -719,7 +719,7 @@ def test_lost_queue_replayed_after_restart(store, manager):
 
 def test_subagent_delivery_id_is_not_a_user_turn(manager):
     """父会话投递 ID 只负责回执幂等，不占用户轮次或撤销定位。"""
-    from plugins.conversation_engine.core.conversation.message_content import (
+    from plugins.session_backend.core.conversation.message_content import (
         consolidate_messages, counts_as_session_input, find_turn_index, group_messages_for_display,
     )
 
@@ -740,14 +740,15 @@ def test_subagent_delivery_id_is_not_a_user_turn(manager):
 
 
 def test_parent_tool_registration_and_worker_only_context(monkeypatch):
-    from plugins.tool_runtime.execution.tool_executor import ToolExecutor
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.execution.python_provider import bind_python
+    from plugins.tool_backend.execution.resources import ToolResources
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     registry = ToolRegistry()
-    from plugins.tool_runtime.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
 
     tools.register(_PluginRegistryProxy(registry, "system-subagent"))
-    from plugins.tool_runtime.toolkit import compact_tool_schemas
+    from plugins.tool_backend.toolkit import compact_tool_schemas
 
     monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
     full = registry.schemas()
@@ -758,15 +759,15 @@ def test_parent_tool_registration_and_worker_only_context(monkeypatch):
         assert registry.get(removed) is None
     from plugins.qt_frontend.widgets.cards.settings.plugin_components_card import _estimate_tools_tokens
 
-    monkeypatch.setattr("plugins.tool_runtime.toolkit._ensure_plugin_tools_loaded", lambda: None)
+    monkeypatch.setattr("plugins.tool_backend.toolkit._ensure_plugin_tools_loaded", lambda: None)
     _, registered_count, visible_count = _estimate_tools_tokens("system-subagent")
     assert (registered_count, visible_count) == (5, 4)
-    from plugins.conversation_engine.core.conversation.agent import Agent, AgentManager
+    from plugins.session_backend.core.conversation.agent import Agent, AgentManager
 
     agent_manager = AgentManager()
     agent = Agent.from_dict({"name": "test", "mode": "all"})
     monkeypatch.setattr(agent_manager, "get_agent", lambda name: agent)
-    monkeypatch.setattr("plugins.tool_runtime.toolkit.get_builtin_tools_schema", lambda *args, **kwargs: full)
+    monkeypatch.setattr("plugins.tool_backend.toolkit.get_builtin_tools_schema", lambda *args, **kwargs: full)
     for child, expected in [(False, visible), (True, {"send_parent"})]:
         schemas = agent_manager.get_agent_tools_schema("test", is_subagent_call=child)
         assert {tool["function"]["name"] for tool in schemas} == expected
@@ -774,10 +775,10 @@ def test_parent_tool_registration_and_worker_only_context(monkeypatch):
     assert thread is not None
     assert "close" in thread.schema["function"]["parameters"]["properties"]["action"]["enum"]
     sender = registry.get("send_parent")
-    executor = ToolExecutor()
-    assert not executor._execute_registered_tool(sender, {"message": "test"}, "parent")().success
+    executor = ToolResources()
+    assert not bind_python(executor, sender, {"message": "test"}, "parent")().success
     context = {"is_subagent_call": True, "parent_messenger": lambda kind, body: (kind, body)}
-    assert executor._execute_registered_tool(sender, {"message": "test"}, "session", context)().content == (
+    assert bind_python(executor, sender, {"message": "test"}, "session", context)().content == (
         "report",
         "test",
     )
@@ -797,7 +798,7 @@ def test_restart_answer_resumes_checkpoint_and_does_not_reanswer(store, manager,
         return "done", [], ""
 
     monkeypatch.setattr(worker, "_make_api_call", respond)
-    manager._tool_executor.get_workdir = lambda: ""
+    manager._tool_resources.get_workdir = lambda: ""
     manager._model_config_for = lambda name: {"model": name}
     result = manager.control_thread("session", "send", "first", question_id=question, message="main.py")
     assert result["answered"] == question and result["thread_id"] == "first"
@@ -872,7 +873,7 @@ def test_card_and_parallel_tool_send_share_active_turn(manager, store, monkeypat
     start(store)
     store.checkpoint("first", [{"role":"user","content":"initial"}, {"role":"assistant","content":"done"}])
     store.finish_if_drained("first", "done")
-    manager._tool_executor.get_workdir = lambda: ""
+    manager._tool_resources.get_workdir = lambda: ""
     manager._model_config_for = lambda model: {"model": model}
     # 捕获确实创建的执行器；保持这一轮运行，以便核对并发输入的投递位置。
     launched = []
@@ -902,7 +903,7 @@ def test_send_at_completion_boundary(manager, store, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(store, "status", lambda *args: None)
         assert store.finish_if_drained("first","done")
-    manager._tool_executor.get_workdir = lambda: ""
+    manager._tool_resources.get_workdir = lambda: ""
     manager._model_config_for = lambda model: {"model":model}
     monkeypatch.setattr(runtime.SubAgentExecutor, "start", lambda self: None)
     sent = manager.control_thread("session","send","first",message="more")
@@ -940,8 +941,8 @@ def test_public_lifecycle_uses_current_turn_and_session(store, manager, monkeypa
 
 
 def test_external_executor_dispatch_without_local_model(store, manager, monkeypatch):
-    from plugins.conversation_engine.core.conversation.agent import Agent
-    from plugins.conversation_engine.registries.subagent_executor_registry import SubAgentExecutorRegistry
+    from plugins.session_backend.core.conversation.agent import Agent
+    from plugins.runtime_bridge.registries.subagent_executor_registry import SubAgentExecutorRegistry
 
     agent = Agent.from_dict({"name": "remote", "executor": {"kind": "acp", "provider": "fixture"}})
     manager._agent_manager.get_agent = lambda name: agent
@@ -953,7 +954,8 @@ def test_external_executor_dispatch_without_local_model(store, manager, monkeypa
         return runtime.SubAgentExecutor(**kwargs)
 
     reg = SubAgentExecutorRegistry.get_instance()
-    reg.register("acp", factory, "fixture")
+    factory.id = "acp"
+    reg.register(factory, source="plugin:fixture")
     monkeypatch.setattr(runtime.SubAgentExecutor, "start", lambda self: None)
     ctx = {"session_id": "session", "sub_agent_manager": manager}
     try:
@@ -965,27 +967,37 @@ def test_external_executor_dispatch_without_local_model(store, manager, monkeypa
     assert not failure.success and "acp" in failure.error
 
 
-def test_adapter_plugin_lifecycle_and_followup(store, manager, tmp_path, monkeypatch):
-    from plugins.conversation_engine.core.conversation.agent import Agent
-    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
-    from plugins.conversation_engine.registries.subagent_executor_registry import SubAgentExecutorRegistry
+def test_adapter_plugin_lifecycle_and_followup(store, manager, tmp_path, monkeypatch, plugin_enabled, request):
+    request.addfinalizer(plugin_enabled("fixture-adapter"))
+    from plugins.session_backend.core.conversation.agent import Agent
+    from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
+    from plugins.runtime_bridge.registries.subagent_executor_registry import SubAgentExecutorRegistry
 
-    plugins = UIPluginRegistry()
+    from tools.eol_guard import write_text_keep_eol
     registry = SubAgentExecutorRegistry()
     monkeypatch.setattr(SubAgentExecutorRegistry, "get_instance", lambda: registry)
-    source = tmp_path / "ui" / "__init__.py"
-    source.parent.mkdir()
+    plugins = RuntimeComponentLoader("subagent_executors", registry)
+    root = tmp_path / "fixture-adapter"
+    source = root / "subagent_executors" / "remote.py"
+    source.parent.mkdir(parents=True)
+    (root / ".drifox-plugin").mkdir()
+    write_text_keep_eol(root / ".drifox-plugin/plugin.json", json.dumps({
+        "name": root.name, "version": "1.0.0", "components": {"subagent_executors": True},
+        "capabilities": ["runtime.executor.register"]
+    }))
     code = """from drifox_zero.sdk import ExternalSubAgentExecutor
 
 class Remote(ExternalSubAgentExecutor):
+    id = "acp"
     def execute_turn(self, messages, model):
         return f"{self.executor_spec['provider']}/{model}/{len(messages)}"
 
-def register_ui(registry):
-    registry.register_subagent_executor("fixture-adapter", "acp", Remote)
+def register(pool):
+    pool["runtime.executor.register"](Remote)
 """
-    source.write_text(code, encoding="utf-8")
-    assert plugins.load_plugin("fixture-adapter", tmp_path)
+    write_text_keep_eol(source, code)
+    plugins.scan_roots([tmp_path])
+    assert registry.kinds() == ["acp"]
     try:
         agent = Agent.from_dict({"name": "remote", "model": "demo", "executor": {"kind": "acp", "provider": "test"}})
         manager._agent_manager.get_agent = lambda name: agent
@@ -999,8 +1011,8 @@ def register_ui(registry):
         follow = tools._subagent_thread_impl(ctx, thread_id=thread, action="send", message="second")
         assert follow.success, follow.error
         assert store.messages(follow.content["turn_id"])[-1]["content"] == "test/demo/5"
-        source.write_text(code.replace('"acp"', '"replacement"'), encoding="utf-8")
-        assert plugins.reload_plugin("fixture-adapter", tmp_path)
+        write_text_keep_eol(source, code.replace('"acp"', '"replacement"'))
+        assert plugins.reload_plugin("fixture-adapter")
         assert registry.kinds() == ["replacement"]
         assert not tools.dispatch_task(ctx, "remote", "third").success
     finally:
@@ -1008,22 +1020,26 @@ def register_ui(registry):
     assert registry.kinds() == []
 
 
-def test_acp_stdio_echo_from_plugin(store, manager, monkeypatch, tmp_path):
+def test_acp_stdio_echo_from_plugin(store, manager, monkeypatch, tmp_path, plugin_enabled, request):
+    request.addfinalizer(plugin_enabled("acp-echo"))
     pytest.importorskip("acp", reason="通过 uv run --with agent-client-protocol 安装可选协议测试依赖")
-    from plugins.conversation_engine.core.conversation.agent import AgentManager
-    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.session_backend.core.conversation.agent import AgentManager
+    from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
 
     demo = Path(__file__).parent / "e2e" / "acp-echo"
-    registry = UIPluginRegistry()
+    from plugins.runtime_bridge.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+    registry = RuntimeComponentLoader("subagent_executors", SubAgentExecutorRegistry.get_instance())
     manifest = json.loads((demo / ".drifox-plugin/plugin.json").read_text(encoding="utf-8"))
-    assert manifest["components"]["ui"] and manifest["components"]["agents"]
-    assert registry.load_plugin(manifest["name"], demo)
+    assert manifest["components"]["subagent_executors"] and manifest["components"]["agents"]
+    registry.scan_roots([demo.parent])
+    assert SubAgentExecutorRegistry.get_instance().has(manifest["name"])
     try:
         agent = AgentManager(str(demo / "agents")).get_agent("acp-echo")
         assert agent is not None and agent.is_external()
         manager._agent_manager.get_agent = lambda name: agent
         manager._get_llm_config = lambda: pytest.fail("ACP 派发读取了本地凭据")
-        manager._tool_executor.get_workdir = lambda: str(tmp_path)
+        manager._tool_resources.get_workdir = lambda: str(tmp_path)
         ref = {}
         assert manager.execute_task("echo", "acp-echo", "你好", session_id="session", executor_ref=ref)
         assert ref["executor"].wait(20000)
@@ -1036,7 +1052,7 @@ def test_acp_stdio_echo_from_plugin(store, manager, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("tier", ["top", "high", "medium", "basic"])
 def test_tiered_dispatch_from_plugin_settings(manager, store, monkeypatch, tier):
-    from plugins.conversation_engine.core.conversation.agent import Agent
+    from plugins.session_backend.core.conversation.agent import Agent
 
     settings = {"tiered_models": True, "subagent_model": "Common:shared", f"model_{tier}": f"Provider:{tier}"}
     pool = {
@@ -1046,7 +1062,7 @@ def test_tiered_dispatch_from_plugin_settings(manager, store, monkeypatch, tier)
     }
     profile = Agent.from_dict({"name": "review", "model_tier": "high"})
     manager._agent_manager.get_agent = lambda name: profile
-    backend = SimpleNamespace(agent_manager=manager._agent_manager, tool_executor=manager._tool_executor)
+    backend = SimpleNamespace(agent_manager=manager._agent_manager, tool_resources=manager._tool_resources)
     managed = runtime.create_manager(backend, caps=pool)
     managed.thread_store = store
     seen = []
@@ -1074,7 +1090,7 @@ def test_tiered_dispatch_from_plugin_settings(manager, store, monkeypatch, tier)
 
 
 def test_preset_discovery_searches_full_catalog_before_paging(manager):
-    from plugins.conversation_engine.core.conversation.agent import Agent
+    from plugins.session_backend.core.conversation.agent import Agent
 
     agents = [
         Agent.from_dict({"name": f"role-{i:03}", "description": "常规分析" * 80, "mode": "subagent"})
@@ -1107,12 +1123,12 @@ def test_preset_discovery_searches_full_catalog_before_paging(manager):
     assert not tools._list_impl(ctx, limit="6").success
 
     from importlib import import_module
-    from plugins.conversation_engine.core.context.pipeline import ContextPipeline
-    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.context_pipeline.core.context.pipeline import ContextPipeline
+    from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
 
     tiers = ContextPolicyRegistry()
     for name in ("tool_normalize", "tool_offload", "tool_shape", "codex_tool_output"):
-        import_module(f"plugins.system-context.context_tiers.{name}").register(tiers)
+        import_module(f"plugins.system-context.context_tiers.{name}").register({"context.tier.register": tiers.register})
     pipeline = ContextPipeline(tiers)
 
     def project(payload):
@@ -1148,7 +1164,7 @@ def test_dispatch_name_snapshot_and_legacy_history(manager, monkeypatch):
 
 
 def test_checkpoint_only_appends_changed_interval_and_cursor(store):
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     start(store)
     conn = DatabaseManager()._conn
@@ -1209,7 +1225,7 @@ def test_legacy_checkpoint_and_retry_after_failed_insert(store, monkeypatch):
 def test_stream_chunks_commit_before_the_deferred_write_window(store, tmp_path, monkeypatch):
     import sqlite3
 
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(DatabaseManager, "COMMIT_DELAY_SECONDS", 30)
     start(store)
@@ -1231,7 +1247,7 @@ def test_stream_recovery_after_disconnect_keeps_retries_separate(store, manager,
     store.checkpoint("first", prompt)
     executor = runtime.SubAgentExecutor(
         task_id="first", agent_name="explore", task_description="test",
-        llm_config={}, agent_manager=None, tool_executor=None,
+        llm_config={}, agent_manager=None, tool_resources=None,
     )
     executor.thread_store = store
 
@@ -1275,7 +1291,7 @@ def test_stream_recovery_after_disconnect_keeps_retries_separate(store, manager,
 
 
 def test_task_snapshot_dedup_and_event_log_projection(store, manager):
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     start(store)
     task = manager._task_store
@@ -1312,7 +1328,7 @@ import os
 import psutil
 import sys
 from plugins.session_storage.capabilities.db_guard import PluginDBProxy
-from plugins.session_storage.utils.db_manager import DatabaseManager
+from plugins.storage_backend.utils.db_manager import DatabaseManager
 
 spec = importlib.util.spec_from_file_location('thread_store', sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
@@ -1505,3 +1521,24 @@ def test_unwritten_live_receipt_retries_storage_only_when_idle(store, manager):
     assert attempts == [("session", key)] * 2
     manager.deliver_parent_events()
     assert not store.deliveries("session") and len(attempts) == 2
+
+
+def test_runtime_manifest_only_offers_callable_methods_and_real_signals():
+    manager = runtime.SubAgentManager(None, None, dict)
+    exports = json.loads((PLUGIN / ".drifox-plugin/plugin.json").read_text())["service_placement"]["exports"]
+    spec = exports["service.system-subagent:runtime"]
+    assert [name for name in spec["methods"] if not callable(getattr(manager, name, None))] == []
+    for name in spec["signals"]:
+        assert callable(getattr(manager, name).connect)
+
+
+def test_active_turn_lookup_is_newest_first_and_does_not_read_executors():
+    manager = runtime.SubAgentManager(None, None, dict)
+    manager._running_tasks.update(dict.fromkeys(["one", "other", "two"], object()))
+    manager._task_thread_ids.update({"one": "thread", "two": "thread"})
+    assert manager.list_active_tasks() == [
+        {"task_id": "two", "thread_id": "thread"},
+        {"task_id": "other", "thread_id": "other"},
+        {"task_id": "one", "thread_id": "thread"},
+    ]
+    assert manager.get_running_tasks() == ["one", "other", "two"]

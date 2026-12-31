@@ -37,6 +37,7 @@ class PersonalInfoPage(SettingsWebPage):
                      "secretToggle": self._on_secret_toggle},
             actions={"gitee": lambda: self._login("Gitee"), "github": lambda: self._login("GitHub"),
                      "disconnect": self._disconnect, "sync": self._sync, "cancel": self._abort,
+                     "retryUsage": self._retry_usage,
                      "secretKeyring": lambda: self._on_secret_mode("keyring"),
                      "secretPasswordMode": lambda: self._on_secret_mode("password"),
                      "secretPassword": self._on_secret_password, "secretForget": self._on_forget_secret_password},
@@ -145,7 +146,7 @@ class PersonalInfoPage(SettingsWebPage):
             "authorizing": self._cancel is not None, "cancelling": bool(self._cancel and self._cancel.is_set()),
             "status": self.service._state, "message": self._message,
             "lastSync": self._last_sync,
-            "tokenUsage": self._token_usage,
+            "tokenUsage": self._token_usage, "usageLoading": self._usage_loading,
         }}
 
     def _refresh(self, _value=None):
@@ -164,6 +165,12 @@ class PersonalInfoPage(SettingsWebPage):
         self._usage_started = True
         self._usage_loading = True
         threading.Thread(target=self._load_token_usage, name="TokenUsageStats", daemon=True).start()
+
+    def _retry_usage(self):
+        if self._usage_loading or not (self._token_usage or {}).get("stale"):
+            return
+        self._usage_started = False
+        self._refresh()  # 构造快照时启动统计，保留原图表与展开状态。
 
     def _load_token_usage(self):
         data = None
@@ -207,7 +214,7 @@ class PersonalInfoPage(SettingsWebPage):
 
     def _save_nickname(self, text):
         self.cfg.set(self.cfg.personal_nickname, text.strip()[:40], save=True)
-        self._notify("本机昵称已保存。")
+        self._refresh()  # 昵称在封面直接回显，不覆盖云同步结果。
 
     def _toggle_auto(self, value):
         enabled = value == "true"
@@ -220,7 +227,7 @@ class PersonalInfoPage(SettingsWebPage):
             self.service.request_sync()
         else:
             names = " 或 ".join(name for name, ready in self._logins.items() if ready)
-            self._notify(f"请先选择 {names} 登录，再点击立即同步。" if names else "当前版本尚未启用浏览器授权。")
+            self._notify(f"请先选择 {names} 登录，授权后会自动开始首次同步。" if names else "当前版本尚未启用浏览器授权。")
 
     def _abort(self):
         if self._cancel:

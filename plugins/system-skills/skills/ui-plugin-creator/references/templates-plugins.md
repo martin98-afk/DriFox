@@ -18,7 +18,7 @@
     },
     "type": "user",
     "api_version": 2,
-    "capabilities": [],
+    "capabilities": ["ui.slots"],
     "components": {
         "ui": true
     }
@@ -63,18 +63,19 @@ def register_ui(registry):
     # 注册浮动卡片（自动注册对应命令 /<card-id>）
     # container="bottom"：与系统配置卡片一致，显示在 chat_layout 下方并隐藏输入区
     # container="full"：完整覆盖对话区（与系统配置卡片一致，走覆盖层）
-    registry.register_floating_card(
-        plugin_name="<plugin-name>",
-        card_id="<card-id>",
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="<card-id>",
         widget_class=MyCardWidget,
-        container="bottom",          # "bottom" | "top" | "left" | "right" | "full"
+        container="bottom",
         title="卡片标题",
         default_visible=False,
     )
 
     # 注册内容块渲染器（可选）
     # from .renderers import render_my_content
-    # registry.register_content_renderer(...)
+    # registry["ui.slots"]("register", slot="message:content", entry_id="my-type", render_func=render)
 
     logger.info("[<plugin-name>] UI components registered")
 ```

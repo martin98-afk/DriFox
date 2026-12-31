@@ -5,30 +5,19 @@
 用户看到的是「一直正在运行中」。修复后 executor.progress_updated（含重试
 文案）经 RunBridge 投影到面板行提示位；完成后必须清空，不残留重试文案。
 """
-import importlib.util
-from pathlib import Path
+from importlib import import_module
 
 import pytest
-
-_PLUGIN_DIR = Path(__file__).resolve().parents[2] / "plugins" / "system-subagent" / "ui"
-
-
-def _load(module_name: str, filename: str):
-    spec = importlib.util.spec_from_file_location(module_name, _PLUGIN_DIR / filename)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 @pytest.fixture(scope="module")
 def row_cls():
-    return _load("test_subagent_agent_row", "agent_row.py").AgentTaskRow
+    return import_module("plugins.system-subagent.ui.agent_row").AgentTaskRow
 
 
 @pytest.fixture(scope="module")
 def bridge_cls():
-    return _load("test_subagent_run_bridge", "run_bridge.py").SubAgentRunBridge
+    return import_module("plugins.system-subagent.ui.run_bridge").SubAgentRunBridge
 
 
 class TestAgentRowStatusHint:

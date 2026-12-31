@@ -7,12 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from plugins.session_storage.store import message_log
-from plugins.session_storage.store.serde import serialize
-from plugins.session_storage.store.session_store import SessionStore
+from plugins.storage_backend.store import message_log
+from plugins.storage_backend.store.serde import serialize
+from plugins.storage_backend.store.session_store import SessionStore
 from plugins.session_storage.registries.storage_registry import StorageRegistry
-from plugins.session_storage.utils.db_manager import DatabaseManager
-from plugins.session_storage.utils.history_manager import HistoryManager
+from plugins.storage_backend.utils.db_manager import DatabaseManager
+from plugins.storage_backend.utils.history_manager import HistoryManager
 
 
 @pytest.fixture
@@ -26,7 +26,7 @@ def history(tmp_path, monkeypatch):
     registry = StorageRegistry()
     monkeypatch.setattr(StorageRegistry, "get_instance", staticmethod(lambda: registry))
     plugin = Path(__file__).resolve().parents[2] / "plugins/system-storages/storages/sqlite.py"
-    runpy.run_path(str(plugin))["register"](registry)
+    runpy.run_path(str(plugin))["register"]({"storage.register": registry.register})
     manager = HistoryManager()
     assert manager._session_store is registry.get_active()
     try:
@@ -88,7 +88,7 @@ def test_index_uses_current_occurrence_and_scope_without_scanning(history, monke
 
 
 def test_dense_search_validates_candidates_before_returning_latest(history, monkeypatch):
-    from plugins.session_storage.store import session_search
+    from plugins.storage_backend.store import session_search
 
     messages = [msg(f"主题归档 {i}") for i in range(160)]
     put(history, "old", messages)
@@ -181,7 +181,7 @@ def test_broad_match_keeps_late_hits_and_newest_only(history, monkeypatch):
 
 
 def test_sparse_search_aligns_keys_and_prefers_latest_occurrence():
-    from plugins.session_storage.store.session_search import _positions
+    from plugins.storage_backend.store.session_search import _positions
 
     size = message_log.DIGEST_SIZE
     a, b, c = [bytes([byte]) * size for byte in range(1, 4)]
@@ -209,9 +209,21 @@ def test_sparse_search_verifies_fts_candidates_after_undo(history):
     assert hits[0]["snippet"] == older["content"]
 
 
-@pytest.mark.parametrize("needle", ["ss中", "🦊strasse", "i\u0307", "不存在", "x", pytest.param("x" * 4300, id="long")])
-def test_long_search_folded_offsets_and_snippets(needle):
-    from plugins.session_storage.store.session_search import make_hit
+@pytest.mark.parametrize(
+    ("needle", "literal"),
+    [
+        ("ss中", "ß中"),
+        ("s中", "ß中"),
+        ("🦊strasse", "🦊Straße"),
+        ("🦊stras", "🦊Straß"),
+        ("i\u0307", "İ"),
+        ("不存在", None),
+        ("x", "x"),
+        pytest.param("x" * 4300, "x" * 4300, id="long"),
+    ],
+)
+def test_long_search_folded_offsets_and_snippets(needle, literal):
+    from plugins.storage_backend.store.session_search import make_hit
 
     # 第一块末尾的 ß 会扩展成 ss，第二处命中跨过下一块边界。
     text = "ß" * 16384 + "中" + "x" * 16382 + "🦊Straßeİ" + "尾" * 500
@@ -221,13 +233,16 @@ def test_long_search_folded_offsets_and_snippets(needle):
         assert hit is None
         return
     assert hit is not None and hit["match_offset"] == offset
-    start, end = max(0, offset - 80), min(len(text), offset + len(needle) + 120)
+    # 对外偏移仍按折叠文本计数，但截取范围按原文中第一次命中的字符计算。
+    position = text.index(literal)
+    start, end = max(0, position - 80), min(len(text), position + len(literal) + 120)
+    assert literal in hit["snippet"]
     assert hit["snippet"] == ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
 
 @pytest.mark.parametrize("count, pending", [(12, False), (160, False), (12, True)])
 def test_repeated_search_candidates_read_each_body_once(history, monkeypatch, count, pending):
-    from plugins.session_storage.store import session_search
+    from plugins.storage_backend.store import session_search
 
     false_positives = [msg(f"abc bcd cde def {i}") for i in range(count)]
     target = msg("精确匹配 abcdef")

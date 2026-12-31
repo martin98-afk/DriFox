@@ -33,6 +33,43 @@ def test_repeated_callback_binds_destroyed_once():
         resolve.forget_host("same-host")
 
 
+def test_deferred_tab_deletion_keeps_replacement_and_uses_one_native_slot(qapp):
+    from PyQt5.QtCore import QCoreApplication, QEvent
+    from PyQt5.QtWidgets import QWidget
+
+    old, current = QWidget(), QWidget()
+    baseline = old.receivers(old.destroyed)
+    resolve.note_host("switching", old)
+    resolve.note_host("closing", old)
+    connections = old.receivers(old.destroyed) - baseline
+    resolve.note_host("switching", current)
+    old.deleteLater()
+    QCoreApplication.sendPostedEvents(old, QEvent.DeferredDelete)
+    assert "closing" not in resolve._plugin_hosts
+    assert resolve._plugin_hosts["switching"] is current
+    current.deleteLater()
+    QCoreApplication.sendPostedEvents(current, QEvent.DeferredDelete)
+    assert "switching" not in resolve._plugin_hosts
+    assert connections == 1
+
+
+def test_background_binding_cleans_up_if_tab_closes_before_delivery(qapp):
+    from threading import Thread
+
+    from PyQt5.QtCore import QCoreApplication, QEvent
+    from PyQt5.QtWidgets import QWidget
+
+    old = QWidget()
+    worker = Thread(target=resolve.note_host, args=("late-bind", old))
+    worker.start()
+    worker.join(timeout=3)
+    assert not worker.is_alive() and resolve._plugin_hosts["late-bind"] is old
+    old.deleteLater()
+    QCoreApplication.sendPostedEvents(old, QEvent.DeferredDelete)
+    qapp.processEvents()
+    assert "late-bind" not in resolve._plugin_hosts
+
+
 def test_explicit_name_cannot_borrow_a_second_plugins_manifest(tmp_path, monkeypatch):
     reg = CapabilityRegistry()
     reg.register("session.read", lambda _: "allowed", surface="tool")
@@ -105,8 +142,8 @@ async def test_sensitive_async_function_rechecks_on_await():
 
 
 def test_tool_trial_publishes_only_on_success_and_retires_outside_lock(plugin_reload_host, monkeypatch):
-    from plugins.tool_runtime.loaders import plugin_tool_loader as tools
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.loaders import plugin_tool_loader as tools
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
     from tools.eol_guard import write_text_keep_eol
 
     pm, svc = plugin_reload_host
@@ -199,7 +236,7 @@ def test_tool_trial_observes_concurrent_unload_or_revocation(monkeypatch, releas
 
 
 def test_tool_publish_detects_concurrent_removal():
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     reg = ToolRegistry()
     reg.register(
@@ -213,7 +250,7 @@ def test_tool_publish_detects_concurrent_removal():
 
 @pytest.mark.parametrize("target", [None, "ab", (123, {}), ("mcp__test__demo", "invalid")])
 def test_bad_tool_forwarding_result_stays_with_its_entry(target):
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     reg = ToolRegistry()
     reg.register(

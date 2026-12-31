@@ -37,7 +37,7 @@ def run(cards: int, switch_sessions: int, switches: int) -> dict:
 
 
 
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.backend import ChatBackend
     from plugins.qt_frontend.widgets.message_card import MessageCard
 
     backend = ChatBackend(window_id="bench-longrun")

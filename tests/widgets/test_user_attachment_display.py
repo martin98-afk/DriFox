@@ -6,8 +6,8 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage, QTextCursor
 from PyQt5.QtWidgets import QApplication, QScrollArea, QWidget
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.conversation_engine.core.conversation.message_content import normalize_message
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.session_backend.core.conversation.message_content import normalize_message
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow as Window
 from plugins.qt_frontend.widgets.bottom_input_area import (
     _FILE_MENTION_PATH_PROP,
@@ -113,14 +113,84 @@ def test_inline_attachment_renders_as_pill(qtbot, tmp_path):
             it += 1
         block = block.next()
     assert pills == [path]
-    # 气泡里胶囊文件名最大宽度放宽（输入框 148px）
-    assert card.viewer._mention_object._MAX_TEXT_WIDTH > FileMentionObject._MAX_TEXT_WIDTH
+    # 输入框默认完整显示文件名（不设上限），气泡仍限制宽度避免顶开排版
+    assert FileMentionObject()._MAX_TEXT_WIDTH is None
+    assert card.viewer._mention_object._MAX_TEXT_WIDTH == PlainTextViewer.MENTION_MAX_TEXT_WIDTH
     # 选中复制：胶囊展开为文件名，不留 U+FFFC
     cursor = card.viewer.text_edit.textCursor()
     cursor.select(QTextCursor.Document)
     card.viewer.text_edit.setTextCursor(cursor)
     card.viewer._copy_to_clipboard()
     assert QApplication.clipboard().text() == "看下 截图_1224_204114.png 这个效果"
+
+
+def test_inline_attachment_survives_collection_during_native_paint():
+    """原生绘制期间销毁窗口会使 QPainter 悬空，用独立进程保留原生崩溃堆栈。"""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    probe = """
+from pathlib import Path
+from tests._desktop_isolation import isolate_desktop
+isolate_desktop()
+from drifox_zero import configure
+configure(Path.cwd())
+from tests.widgets.test_user_attachment_display import _paint_while_collecting
+_paint_while_collecting()
+"""
+    subprocess.run(
+        [sys.executable, "-X", "faulthandler", "-c", probe],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+        timeout=30,
+    )
+
+
+def _paint_while_collecting():
+    import gc
+    import weakref
+
+    from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
+
+    app = QApplication([])
+    FileMentionObject()  # 先加载主题，避免首次导入持有窗口构造时的栈帧。
+
+    def collect(*args, **kwargs):
+        gc.collect()
+        alive.append(window() is not None)
+        return FileMentionObject._measure(handler, *args, **kwargs)
+
+    for composer in (False, True):
+        owner = QWidget()
+        if composer:
+            edit = SendableTextEdit(owner)
+            edit.insert_file_mention("file.py")
+            handler = edit._file_mention_object
+        else:
+            viewer = PlainTextViewer(owner)
+            viewer.set_text("file.py", segments=[("file.py", "file.py")])
+            edit = viewer.text_edit
+            handler = viewer._mention_object
+        owner.show()
+        app.processEvents()
+        assert edit is not None and handler is not None
+        # 触发重排，让原生 paintEvent 同时经过 intrinsicSize 和 drawObject。
+        doc, viewport = edit.document(), edit.viewport()
+        assert doc is not None and viewport is not None
+        doc.markContentsDirty(0, doc.characterCount())
+        handler._measure = collect
+        alive = []
+        # 模拟事件队列里还留着重绘，顶层窗口已仅剩循环引用。将回收精确安排在绘制中间。
+        gc.disable()
+        owner.loop = owner
+        window = weakref.ref(owner)
+        del owner
+        viewport.repaint()
+        gc.enable()
+        assert alive and all(alive)
+        gc.collect()
+        assert window() is None
 
 
 def test_mixed_images_decode_failure_and_wrap(qtbot, tmp_path):
@@ -132,7 +202,13 @@ def test_mixed_images_decode_failure_and_wrap(qtbot, tmp_path):
     card = _card(qtbot, "看下", paths, "看下\n" + "\n".join(paths), paths[:2])
     qtbot.waitUntil(lambda: not card._thumbnail_jobs, timeout=5000)
     assert card.viewer.get_plain_text() == "看下"
-    assert card._image_strip_lay.count() == 2
+    # 流式布局只包含图片，损坏的图片仍走下方文件标签。
+    layout = card._image_strip_lay
+    assert layout is not None and layout.count() == 1
+    item = layout.itemAt(0)
+    assert item is not None
+    thumb = item.widget()
+    assert thumb is not None and thumb.toolTip() == paths[0]
     assert {c.toolTip() for c in card._file_chips} == set(paths[1:])
     card.resize(285, 360)
     qtbot.wait(30)
@@ -156,19 +232,47 @@ def test_queue_edit_replaces_stale_snapshot():
     assert not entry.get("input_meta")
 
 
-def test_interject_snapshot_reaches_worker_and_card():
-    messages = []
+def test_interject_snapshot_reaches_worker_and_card(local_session_client):
+    from queue import Queue
+
+    from plugins.session_backend.core.conversation.interjection import InterjectionGate
+
+    client, backend = local_session_client
+    session = ChatSession()
+    session.session_id = "s1"
+    gate = InterjectionGate("active")
+    backend._hook_message_queue = Queue()
+    backend._session_manager = SimpleNamespace(get_all_sessions=lambda: [session])
+    backend._service_instance = lambda: SimpleNamespace(snapshot=lambda sid: {"running": True, "request_id": "active"})
+    backend.session_runner = lambda sid: SimpleNamespace(interjections=gate)
+
     shown = []
-    host = SimpleNamespace(
-        _get_session_model_config=lambda sid: {}, session_manager=None,
-        backend=SimpleNamespace(queue_hook=lambda message: messages.append(message) is None),
-        _append_user_message=lambda text, **kwargs: shown.append(kwargs), _should_follow_bottom=lambda: False,
-    )
+    host = Window.__new__(Window)
+    host._window_id = "attachment-interjection"
+    host.backend = client
+    host.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    host.history_manager = SimpleNamespace(writes_message_log=True)
+    host._get_session_model_config = lambda sid: {}
+    host._append_user_message = lambda text, **kwargs: shown.append(kwargs)
+    host._should_follow_bottom = lambda: False
     meta = {"_input_attachments": ["file.pdf"], "_raw_input_text": ""}
-    Window._interject_entry(host, {"text": "file.pdf", "input_meta": meta}, show_user_card=True)
+    entry = {"text": "file.pdf", "input_meta": meta}
+    # 延迟投递不能把旧任务的附件发到当前任务，也不能提前展示卡片或预写历史。
+    stale = dict(entry, id="queued", expected_request_id="previous")
+    assert not host._interject_entry(stale, show_user_card=True)
+    assert backend._hook_message_queue.empty() and not shown and not session.messages
+
+    assert host._interject_entry(entry, show_user_card=True)
+    messages = list(backend._hook_message_queue.queue)
+    assert len(messages) == len(session.messages) == len(shown) == 1
+    assert messages[0]["_delivery_request_id"] == "active"
+    assert messages[0]["_delivery_session_id"] == "s1"
     assert messages[0]["content"] == "file.pdf"
     assert messages[0]["_input_attachments"] == ["file.pdf"]
     assert shown[0]["input_meta"] == meta
+    assert session.messages[0]["_input_attachments"] == ["file.pdf"]
+    assert session.messages[0]["_turn_id"] == messages[0]["_turn_id"]
+    gate.close()
 
 
 def test_sent_reflow(qtbot, tmp_path, monkeypatch):
@@ -215,3 +319,42 @@ def test_sent_reflow(qtbot, tmp_path, monkeypatch):
             label = chip._label
             assert label.text().startswith(f"元素 {i}")
             assert label.fontMetrics().horizontalAdvance(label.text()) <= label.contentsRect().width()
+
+
+def test_file_links_keep_unreferenced_attachments_and_ignore_drag(qapp, qtbot, tmp_path):
+    from PyQt5.QtCore import QEvent, QPoint, QPointF
+    from PyQt5.QtGui import QMouseEvent
+
+    folder = str(tmp_path / "nox_controller") + "/"
+    extra = str(tmp_path / "记录.md")
+    raw = "核对 [[nox_controller]] 目录"
+    card = _card(qtbot, raw, [folder, extra], raw.replace("[[nox_controller]]", folder))
+    assert [chip.filepath for chip in card._file_chips] == [extra]
+    assert isinstance(card.viewer, PlainTextViewer)
+    assert card.viewer.get_plain_text() == "核对 nox_controller 目录"
+    opened = []
+    card._on_open_file_requested = opened.append
+    edit = card.viewer.text_edit
+    assert edit is not None
+    view, doc = edit.viewport(), edit.document()
+    assert doc is not None and view is not None
+    rect = edit.cursorRect(doc.find(chr(65532)))
+    hit = QPoint(rect.x() - 4, rect.center().y())
+    qtbot.mouseClick(view, Qt.MouseButton.LeftButton, pos=hit)
+    assert opened == [str(tmp_path / "nox_controller")]
+    qtbot.mouseClick(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, pos=hit)
+    qtbot.mousePress(view, Qt.MouseButton.LeftButton, pos=hit)
+    end = QPoint(5, hit.y())
+    drag = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPointF(end),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    qapp.sendEvent(view, drag)
+    qtbot.mouseRelease(view, Qt.MouseButton.LeftButton, pos=end)
+    assert len(opened) == 1 and edit.textCursor().hasSelection()
+    card.viewer._copy_to_clipboard()
+    clipboard = QApplication.clipboard()
+    assert clipboard is not None and clipboard.text() == "核对 nox_controller"

@@ -1,6 +1,6 @@
 """空会话的页签跟随输入区，正文仍由原欢迎卡片负责。"""
 
-from PyQt5.QtCore import QEvent, QPoint, Qt, QVariantAnimation
+from PyQt5.QtCore import QEvent, QMetaObject, QObject, QPoint, Qt, QVariantAnimation
 from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import QGraphicsOpacityEffect, QSizePolicy, QSpacerItem, QVBoxLayout, QWidget
 
@@ -45,6 +45,7 @@ class WelcomeFooter(QWidget):
         self._composer = composer
         self._normal_width = composer.maximumWidth()
         self._card = None
+        self._layout_connection: QMetaObject.Connection | None = None
         self._home: bool | None = None  # None 为会话，True 为原生首页，False 为插件页
         self._suspended = False
         self._box = QVBoxLayout(self)
@@ -84,7 +85,7 @@ class WelcomeFooter(QWidget):
         tabs.installEventFilter(self)
         card.installEventFilter(self)
         self._mode = card._welcome_mode
-        card.welcomeLayoutChanged.connect(self._switch_page)
+        self._layout_connection = card.welcomeLayoutChanged.connect(self._switch_page)
         self._settle()
 
     def detach(self, *, animate=False, keep_space=False):
@@ -100,9 +101,12 @@ class WelcomeFooter(QWidget):
         animate = animate and self.isVisible() and Animations.motion_enabled()
         frame = _OutgoingPage(self._window.chat_scroll_area) if animate else None
         self._card = None
+        # 卡片可能已先清理全部信号。按连接句柄释放可重复调用，也不影响其它订阅。
+        if self._layout_connection is not None:
+            QObject.disconnect(self._layout_connection)
+            self._layout_connection = None
         self._sync_completion()
         card.removeEventFilter(self)
-        card.welcomeLayoutChanged.disconnect(self._switch_page)
         tabs = card._welcome_tab_host
         tabs.removeEventFilter(self)
         leaving_tabs = tabs.grab() if animate and tabs.isVisible() else None
@@ -132,7 +136,9 @@ class WelcomeFooter(QWidget):
     def _sync_completion(self):
         container = getattr(self._window, "_completion_container", None)
         if container is not None:
-            container.anchor_home(self._composer, self._card._viewer_container if self.showing_home else None)
+            card = self._card
+            viewer = card._viewer_container if card is not None and self.showing_home else None
+            container.anchor_home(self._composer, viewer)
 
     def _transition(self, outgoing):
         # 连点时从当前帧续接，抓图包含尚未完全退场的上一页。

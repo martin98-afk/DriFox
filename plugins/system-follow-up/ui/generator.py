@@ -107,6 +107,7 @@ class Controller(QObject):
             subscribe("tab_switched", self._schedule)
             subscribe("session:turn_ended", self.ended.emit)
             subscribe("session_removed", self._removed)
+            subscribe("plugin.config.changed", self._config_changed)
 
         self._bridge = _EventBridge()
         self._bridge.session_event.connect(self._on_backend_session_event, Qt.QueuedConnection)
@@ -118,6 +119,20 @@ class Controller(QObject):
             sid = getattr(win, "_current_session_id", "")
             if sid and sid in self._cache:
                 self._schedule({"window_id": wid, "session_id": sid})
+
+    def _config_changed(self, event):
+        if self._closed or event.get("plugin_name") != _PLUGIN or event.get("key") != "follow_up_enabled":
+            return
+        pool = _pool_for()
+        if pool is None or pool["plugin.config.read"]("follow_up_enabled", True):
+            return
+        # 已发出的请求可能稍后返回，关闭后不再展示旧结果或占用 Tab。
+        for info in self._inflight.values():
+            info["cancelled"].set()
+        self._inflight.clear()
+        for wid, _sid in list(self._leases):
+            self._safe_dismiss_area(self._owned_windows().get(wid))
+        self._leases.clear()
 
     def stop(self):
         self._closed = True
@@ -201,19 +216,25 @@ class Controller(QObject):
         return pool
 
     def _ui_session_of_window(self, wid: str) -> str:
-        win = self._owned_windows().get(str(wid or ""))
-        if win is None:
-            # 离线/测试池不带真实窗口时从能力池快照读当前会话编号。
-            pool = self._pool(wid)
-            if pool is not None and "session.read" in pool:
-                try:
-                    return str((pool["session.read"]() or {}).get("session_id") or "")
-                except Exception:
-                    return ""
-            return ""
-        backend = getattr(win, "backend", None)
-        selected = str(getattr(backend, "selected_session_id", "") or "") if backend is not None else ""
-        return selected or str(getattr(win, "_current_session_id", "") or "")
+        pool = self._pool(wid)
+        if pool is not None and "session.read" in pool:
+            try:
+                return str((pool["session.read"](identity_only=True) or {}).get("session_id") or "")
+            except TypeError:
+                return str((pool["session.read"]() or {}).get("session_id") or "")
+            except (PermissionError, RuntimeError):
+                return ""
+        return ""
+
+    def _busy(self, wid, sid):
+        for _, pool in self._session_read_candidates(wid):
+            try:
+                state = pool["session.read"](session_id=sid, runtime_only=True)
+            except (TypeError, PermissionError, RuntimeError):
+                continue
+            if state and state.get("session_id") == sid:
+                return bool(state.get("running") or state.get("queued") or (state.get("pending") or {}).get("type"))
+        return False
 
     def _window_for_session(self, sid: str, hint_wid: str = "") -> str:
         sid = str(sid or "")
@@ -257,16 +278,12 @@ class Controller(QObject):
             bridge.session_event.emit(str(sid or ""), str(name or ""), _wid, dict(payload or {}))
 
         def on_chunk(piece, _wid=wid):
-            owner_sid = str(getattr(getattr(win, "backend", None), "selected_session_id", "") or "")
-            if not owner_sid:
-                owner_sid = str(getattr(win, "_current_session_id", "") or "")
+            owner_sid = self._ui_session_of_window(_wid)
             if owner_sid:
                 bridge.chunk.emit(owner_sid, piece if isinstance(piece, str) else str(piece or ""))
 
         def on_tool(kind, _wid=wid):
-            owner_sid = str(getattr(getattr(win, "backend", None), "selected_session_id", "") or "")
-            if not owner_sid:
-                owner_sid = str(getattr(win, "_current_session_id", "") or "")
+            owner_sid = self._ui_session_of_window(_wid)
             if owner_sid:
                 bridge.tool.emit(owner_sid, kind)
 
@@ -570,7 +587,7 @@ class Controller(QObject):
             return
 
         pool = self._pool(window_id) or self._pool("")
-        if pool is None or "model.complete" not in pool:
+        if pool is None or "model.complete" not in pool or not pool["plugin.config.read"]("follow_up_enabled", True):
             return
         model = self._model_name(pool)
         key = _turn_key(sid, model, turns)
@@ -578,7 +595,7 @@ class Controller(QObject):
         # 实时终态、后台终态和重新打开会话均以当前轮为准。旧请求不能挡住最新结果。
         if catch_up and sid in self._run_sids:
             win = self._owned_windows().get(window_id)
-            if win is None or getattr(win, "_is_streaming", False) or win.backend.session_snapshot(sid).get("running"):
+            if win is None or getattr(win, "_is_streaming", False) or self._busy(window_id, sid):
                 return
         self._run_sids.pop(sid, None)
         self._latest_keys[sid] = key
@@ -699,15 +716,9 @@ class Controller(QObject):
         if win is not None:
             if str(getattr(win, "_current_session_id", "") or "") != sid or getattr(win, "_is_destroyed", False):
                 return
-            backend = getattr(win, "backend", None)
-            if backend is not None and hasattr(backend, "session_snapshot"):
-                try:
-                    snap = backend.session_snapshot(sid) or {}
-                except Exception:
-                    snap = {}
-                if any(snap.get(k) for k in ("running", "queued", "pending")) or getattr(win, "_is_streaming", False):
-                    self._arm_show_retry(wid, sid, allow_draft)
-                    return
+            if self._busy(wid, sid) or getattr(win, "_is_streaming", False):
+                self._arm_show_retry(wid, sid, allow_draft)
+                return
 
         entry = self._cache.get(sid)
         if not entry or entry[0] is None or not entry[1]:
@@ -720,7 +731,7 @@ class Controller(QObject):
             return
 
         pool = self._pool(wid)
-        if pool is None or "input.suggest" not in pool:
+        if pool is None or "input.suggest" not in pool or not pool["plugin.config.read"]("follow_up_enabled", True):
             return
 
         slot = (wid, sid)
@@ -897,7 +908,7 @@ class Controller(QObject):
         if self._closed or sid not in self._run_sids:
             return
         pool = self._pool(wid)
-        if pool is None or "model.complete" not in pool:
+        if pool is None or "model.complete" not in pool or not pool["plugin.config.read"]("follow_up_enabled", True):
             return
 
         draft = self._drafts.get(sid, "")

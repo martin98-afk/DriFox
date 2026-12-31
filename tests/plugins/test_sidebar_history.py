@@ -10,6 +10,12 @@ from plugins.qt_frontend.widgets.servo_view import servo_host_path
 from plugins.qt_frontend.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabItem, TabPanel
 
 
+@pytest.fixture(autouse=True)
+def release_history(fresh_registry):
+    yield
+    fresh_registry._remove_services()
+
+
 @pytest.fixture
 def panel(qtbot, fresh_registry):
     with patch("plugins.integrations.sync.config_sync.ConfigSyncService.resume_if_bound"):
@@ -32,7 +38,16 @@ def _register_history(registry):
         return page
 
     service.bind_page_factory(create)
-    registry.register_service("history", service, plugin_name="test-history")
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    cid = "service.history-manager:history"
+    registry._remove_services("history-manager")
+    pool = CapabilityRegistry.get_instance().build_pool(
+        surface="ui", plugin="history-manager", host=None, declared={cid}
+    )
+    registry.publish_service(
+        cid, pool, service, methods=("create_page", "pages", "visible_page", "refresh", "sidebar_data", "sidebar_script")
+    )
     return service
 
 
@@ -56,7 +71,7 @@ def test_history_service_changes_without_sidebar_button_changes(panel, fresh_reg
         assert replacement.pages() == [panel._history_page]
         assert panel._history_host.layout().count() == 1
 
-        fresh_registry.unload_plugin("test-history")
+        fresh_registry.unload_plugin("history-manager")
         panel.refresh_ui_plugins()
         assert panel._history_page is None
         assert not panel._history_host.isVisibleTo(panel)
@@ -118,7 +133,9 @@ def test_embedded_history_owns_expanded_sidebar(panel, fresh_registry, qtbot, mo
     monkeypatch.setattr(web, "_api", apis.get)
     monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(dict))
     monkeypatch.setattr(web.HistoryPage, "_relative_time", staticmethod(str))
-    import_module("plugins.history-manager.ui").register_ui(fresh_registry)
+    from plugins.qt_frontend.capabilities.ui_entry import UIEntry
+
+    import_module("plugins.history-manager.ui").register_ui(UIEntry(fresh_registry, "history-manager"))
     # 真实服务的生命周期挂在能力池，测试结束也要注销。
     request.addfinalizer(lambda: fresh_registry.unload_plugin("history-manager"))
     panel.resize(310, 560)
@@ -168,7 +185,7 @@ def test_history_unload_restores_latest_rows_and_animation(panel, fresh_registry
             _register_history(fresh_registry)
             panel.refresh_ui_plugins()
             layout.assert_not_called()
-            fresh_registry.unload_plugin("test-history")
+            fresh_registry.unload_plugin("history-manager")
             panel.refresh_ui_plugins()
             layout.assert_called_once()
         row = panel._items[0]

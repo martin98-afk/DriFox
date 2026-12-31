@@ -93,7 +93,7 @@ body {
         border-color var(--hover-ms) ease-out;
 }
 .row + .row { margin-top: 8px; }
-.section-body .search-target {
+#root .search-target {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
     background: var(--selected);
@@ -282,7 +282,9 @@ body {
 .menu li[aria-selected="true"] { color: var(--accent); font-weight: 600; }
 /* 字体项用字体自己渲染，选之前就能看出字形 */
 .menu li.font-item { font-size: 1.05em; padding: 7px 10px; }
-/* 与 Qt 的 ChoiceList 同步，左缘短线指向键盘目标，右侧对勾标记已选项。 */
+/* 与 Qt 的 ChoiceList 同步，左缘短线指向键盘目标，右侧对勾标记已选项。
+   Servo 存储绝对定位伪元素的 transform 时会撑大祖先 scrollHeight（可见高 51px 报成 ~837px），
+   一旦菜单限高再 focus 选中项就会滚进大片空白；这里用 calc 垂直居中 + clip-path 画勾，不用 transform。 */
 .menu.choices li {
     position: relative; border-radius: var(--r-control);
     padding: 7px 30px 7px 13px;
@@ -290,16 +292,17 @@ body {
 }
 .menu.choices li:focus { background: var(--selected); outline: none; }
 .menu.choices li::before {
-    content: ""; position: absolute; left: 3px; top: 24%; bottom: 24%;
-    width: 3px; border-radius: 2px; background: var(--accent);
-    opacity: 0; transform: scaleY(.5);
-    transition: opacity var(--hover-ms, 120ms) ease-out, transform var(--hover-ms, 120ms) ease-out;
+    content: ""; position: absolute; left: 3px; top: calc(50% - 6px); bottom: auto;
+    width: 3px; height: 12px; border-radius: 2px; background: var(--accent);
+    opacity: 0;
+    transition: opacity var(--hover-ms, 120ms) ease-out;
 }
-.menu.choices li:focus::before { opacity: 1; transform: scaleY(1); }
+.menu.choices li:focus::before { opacity: 1; }
 .menu.choices li[aria-selected="true"]::after {
-    content: ""; position: absolute; right: 12px; top: 50%; width: 5px; height: 10px;
-    border: solid var(--accent); border-width: 0 2px 2px 0;
-    transform: translateY(-62%) rotate(45deg);
+    content: ""; position: absolute; right: 10px; top: calc(50% - 7px);
+    width: 14px; height: 14px; background: var(--accent);
+    -webkit-clip-path: polygon(14.3% 53.6%, 28.6% 42.9%, 42.9% 71.4%, 85.7% 21.4%, 100% 35.7%, 42.9% 100%, 0% 67.9%);
+    clip-path: polygon(14.3% 53.6%, 28.6% 42.9%, 42.9% 71.4%, 85.7% 21.4%, 100% 35.7%, 42.9% 100%, 0% 67.9%);
 }
 .menu.long-options { width: min(320px, calc(100vw - 24px)); }
 .menu.long-options::before { content: ""; display: block; height: var(--options-height); }
@@ -2065,8 +2068,8 @@ function insertSections(root, sections, before = null) {
         let previous = null;
         for (const row of section.rows) {
             const node = makeRow(row);
-            if (row.key) node.dataset.setting = row.key;
-            if (restore && row.key === restore) {
+            if (row.key || row.action) node.dataset.setting = row.key || row.action;
+            if (restore && node.dataset.setting === restore) {
                 restore = null;
                 searchRow = node;
                 node.classList.add('search-target');
@@ -2124,15 +2127,29 @@ window.__updateThemeSections = function (start, count, sections, values) {
 };
 
 // 普通页面由 Qt 外层滚动，超长页面由浏览器内滚。定位不改变输入焦点。
+window.__clearSettingSearch = clearSearchRow;
 window.__revealSetting = function (key, inner) {
     const row = Array.from(document.querySelectorAll('[data-setting]')).find(n => n.dataset.setting === key);
-    if (!row) return null;
     clearSearchRow();
-    if (row.parentElement.hidden) {
-        // 展开会重新上报高度。让宿主在新布局生效后再次定位。
-        row.closest('section').querySelector('.section-toggle').click();
-        return null;
+    if (!row) return null;
+    // 输入框可能被提示文字和多层折叠面板包裹。只展开导航容器，不改变业务开关。
+    let expanded = false;
+    for (let parent = row.parentElement; parent; parent = parent.parentElement) {
+        if (parent.matches('details:not([open])')) {
+            parent.open = true;
+            expanded = true;
+        } else if (parent.matches('.models-add-row[hidden]')) {
+            parent.hidden = false;
+            expanded = true;
+        } else if (parent.matches('.section-body[hidden]')) {
+            const toggle = parent.closest('section')?.querySelector('.section-toggle');
+            if (toggle) {
+                toggle.click();
+                expanded = true;
+            }
+        }
     }
+    if (expanded) reportHeight();
     row.classList.add('search-target');
     searchRow = row;
     searchTimer = setTimeout(clearSearchRow, 2400);

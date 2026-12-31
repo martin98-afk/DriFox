@@ -105,7 +105,7 @@ def _pct(vals: list[float], q: float) -> float:
 
 def _make_tool_block(round_idx: int) -> dict:
     """构造一条大工具结果消息（走真实 make_tool_result_block 链路）。"""
-    from plugins.conversation_engine.core.conversation.message_content import make_tool_result_block
+    from plugins.session_backend.core.conversation.message_content import make_tool_result_block
 
     return {
         "role": "tool",
@@ -132,14 +132,11 @@ def _fill_session(session, rounds: int) -> int:
 def _ensure_context_chain() -> bool:
     """扫描加载 system-context 的 tier 链（幂等）。返回链是否非空。"""
     try:
-        from plugins.extension_host.loaders.runtime_component_loader import (
-            _make_budget_resolver_loader,
-            _make_context_tier_loader,
-        )
+        from plugins.extension_host.loaders.runtime_component_loader import _make_loader
 
-        _make_context_tier_loader().scan_roots()
-        _make_budget_resolver_loader().scan_roots()
-        from plugins.conversation_engine.core.context.pipeline import ContextPipeline
+        _make_loader("context_tiers").scan_roots()
+        _make_loader("budget_resolvers").scan_roots()
+        from plugins.context_pipeline.core.context.pipeline import ContextPipeline
 
         return len(ContextPipeline()._chain("send")) > 0
     except Exception as e:  # pragma: no cover - 环境缺插件时的防御分支
@@ -170,7 +167,7 @@ def test_perf_single_session_steady_rss():
 
 
 def _measure_single_session_steady_rss():
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     gc.collect()
     rss0 = _rss_mb()
@@ -200,7 +197,7 @@ def test_perf_multi_session_linearity():
 
 
 def _measure_multi_session_linearity():
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     gc.collect()
     rss0 = _rss_mb()
@@ -239,7 +236,7 @@ def test_perf_turn_incremental_rss():
 
 
 def _measure_turn_incremental_rss():
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     gc.collect()
     rss0 = _rss_mb()
@@ -273,12 +270,12 @@ def test_perf_context_projection_cost():
     if not _ensure_context_chain():
         pytest.skip("system-context tier 链为空，跳过上下文投影耗时采集（需先加载插件）")
 
-    from plugins.conversation_engine.core.context.pipeline import ContextPipeline
+    from plugins.context_pipeline.core.context.pipeline import ContextPipeline
 
     pipe = ContextPipeline()
     llm_config = {"model": "gpt-4o"}
     # 构造一份会触发 tier 的负载：长文本 + 大工具结果
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
 
     session = ChatSession(name="bench-ctx")
     _fill_session(session, 60)

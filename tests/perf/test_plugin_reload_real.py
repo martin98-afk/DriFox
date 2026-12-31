@@ -7,10 +7,10 @@ from time import perf_counter
 import pytest
 from PyQt5.QtCore import QEventLoop, QTimer
 
-from plugins.tool_runtime.loaders import plugin_tool_loader as tools
+from plugins.tool_backend.loaders import plugin_tool_loader as tools
 from plugins.extension_host.loaders import runtime_component_loader as runtime
-from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -41,7 +41,7 @@ def test_plugin_reload_real(change, plugin_reload_host, monkeypatch, record_prop
     loader = runtime.RuntimeComponentLoader("loop_policies", LoopPolicyRegistry())
     monkeypatch.setattr(runtime, "_plugin_roots", lambda: [pm._SYSTEM_PLUGIN_DIR])
     runtime_watcher = runtime._RuntimeWatcher(loader, "loop_policies")
-    monkeypatch.setattr(runtime, "ensure_loop_policy_watcher", lambda: runtime_watcher)
+    monkeypatch.setattr(runtime, "ensure_runtime_watcher", lambda component: runtime_watcher)
     timings, stalls, counts = [], [], []
     modules = 0
     load_tool = tools._load_module

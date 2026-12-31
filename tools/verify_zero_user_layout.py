@@ -54,7 +54,7 @@ def prepare(project, root):
     reader = root / "data/plugins/layout-reader"
     (reader / ".drifox-plugin").mkdir(parents=True)
     (reader / "ui").mkdir()
-    write(reader / ".drifox-plugin/plugin.json", json.dumps(dict(manifest, name="layout-reader", capabilities=["task.background"])))
+    write(reader / ".drifox-plugin/plugin.json", json.dumps(dict(manifest, name="layout-reader", capabilities=["ui.slots", "task.background"])))
     write(
         reader / "ui/__init__.py",
         """from drifox_zero.sdk import pool_for
@@ -63,9 +63,9 @@ def register_ui(registry):
     pool = pool_for(surface="ui")
     def check():
         cap = "service.desktop-studio:layout"
-        return cap not in pool and registry.get_service(cap) is None
-    registry.register_ui_module("probe_permission", check, plugin_name="layout-reader")
-    registry.register_ui_module("probe_job", lambda: pool["task.background"], plugin_name="layout-reader")
+        return cap not in pool and not hasattr(registry, "get_service")
+    registry["ui.slots"]("register", slot="module", entry_id="probe_permission", factory=check)
+    registry["ui.slots"]("register", slot="module", entry_id="probe_job", factory=lambda: pool["task.background"])
 """,
     )
     shutil.copy2(Path(__file__), root / "tools/verify_zero_scenario.py")
@@ -204,11 +204,24 @@ def drive(app, root):
     write(entry, ENTRY + "\nif broken syntax\n")
     yield 1600
     assert probe() is old and old.isVisible()
+    # 语法合法、register_ui 正常返回，却在延迟依赖激活的 QWidget 构造阶段失败。
+    broken = ENTRY.replace('"first"', '"bad"').replace(
+        '        self.setObjectName("userProbe")',
+        '        self.setObjectName("userProbe")\n        raise ValueError("布局构造失败")',
+    )
+    write(entry, broken)
+    yield from wait(
+        lambda: sip.isdeleted(old) and (p := probe()) is not None and p.text() == "first" and p.isVisible(),
+        "构造失败后未恢复旧用户布局",
+    )
+    restored = probe()
+    assert restored is not None and restored.parentWidget() is source.parentWidget() is not parent
+    assert len(studio.layers) == 1 and box.toPlainText() == draft
     write(entry, ENTRY.replace('"first"', '"second"'))
     yield from wait(lambda: (p := probe()) and p.text() == "second", "修正后未热替换")
     latest = probe()
     yield 200
-    assert latest and sip.isdeleted(old) and len(studio.layers) == 1
+    assert latest and sip.isdeleted(restored) and len(studio.layers) == 1
     folder.rename(root / "withdrawn")
     yield from wait(lambda: sip.isdeleted(latest) and manager.get_plugin(NAME) is None, "用户插件未卸载")
     assert not studio.layers and source.parentWidget() is parent and source.isVisible()
@@ -251,4 +264,4 @@ def drive(app, root):
     assert not done
     release.set()
     yield from wait(lambda: done == [True], "其他插件的后台任务受到影响")
-    write(root / "result.json", json.dumps(dict(pid=pid, user=True, click=True, rollback=True, restored=True, background=True)))
+    write(root / "result.json", json.dumps(dict(pid=pid, user=True, click=True, rollback=True, constructor_rollback=True, restored=True, background=True)))

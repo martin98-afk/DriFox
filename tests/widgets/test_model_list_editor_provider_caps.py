@@ -17,8 +17,8 @@ import pytest
 from PyQt5.QtCore import QCoreApplication, Qt
 from PyQt5.QtWidgets import QApplication
 
-import plugins.conversation_engine.core.modelmeta.model_capabilities as mc
-from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+import plugins.model_backend.core.modelmeta.model_capabilities as mc
+from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 
 _PROVIDER = "PerModel Test Provider"
 

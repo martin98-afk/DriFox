@@ -24,6 +24,13 @@
     "title": "标题生成设置",
     "fields": [
       {
+        "key": "title_enabled",
+        "label": "用模型生成会话标题",
+        "type": "bool",
+        "default": true,
+        "description": "较长的首条消息会额外调用模型生成标题。关闭后直接使用首条消息的开头。"
+      },
+      {
         "key": "title_model",
         "label": "标题生成模型",
         "type": "model",

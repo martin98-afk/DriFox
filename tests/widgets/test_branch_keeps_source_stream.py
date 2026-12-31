@@ -33,7 +33,7 @@ def _make_win(*, running: bool, streaming: bool):
     win._session_is_running = MagicMock(return_value=running)
     win.backend = MagicMock()
     win.backend.chat_engine = MagicMock()
-    win.backend.tool_executor = MagicMock()
+    win.backend.tool_resources = MagicMock()
     win._batch_cards = []
     win._message_batch = []
     win._virtual_scroll_timer = MagicMock()

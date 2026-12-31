@@ -19,6 +19,7 @@
     "storages": true
   },
   "capabilities": [
+    "storage.register",
     "service.session_storage:session_records"
   ]
 }

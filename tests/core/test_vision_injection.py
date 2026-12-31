@@ -33,7 +33,7 @@ def _stub_tool_registry(monkeypatch):
     （异常回退用例内部会再覆盖此 stub。）
     """
     monkeypatch.setattr(
-        "plugins.tool_runtime.toolkit.registry.ToolRegistry.get_instance",
+        "plugins.tool_backend.toolkit.registry.ToolRegistry.get_instance",
         lambda: type("FakeReg", (), {
             "provides_image_tools": lambda self: frozenset({"read"})
         })(),
@@ -41,10 +41,10 @@ def _stub_tool_registry(monkeypatch):
 
 
 def _make_vision_worker(model: str):
-    """轻量构造 OpenAIChatWorker（__new__ 绕过 __init__，仅初始化视觉注入路径依赖）。"""
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    """轻量构造 ModelExchange（__new__ 绕过 __init__，仅初始化视觉注入路径依赖）。"""
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
-    w = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    w = ModelExchange.__new__(ModelExchange)
     w.llm_config = {"模型名称": model}
     w._current_session_messages = []
     w._api_messages_cache = None
@@ -135,17 +135,17 @@ class TestRegistryExceptionFallback:
 
     def test_fallback_set_still_injects(self, monkeypatch):
         """registry 异常 → 保守回退生效 → read image_data 仍注入"""
-        from plugins.conversation_engine.core.workers import chat_worker as cw_mod
+        from plugins.model_backend.inference import model_exchange as cw_mod
 
         def _boom():
             raise RuntimeError("registry down")
 
         monkeypatch.setattr(
-            "plugins.tool_runtime.toolkit.registry.ToolRegistry.provides_image_tools", _boom
+            "plugins.tool_backend.toolkit.registry.ToolRegistry.provides_image_tools", _boom
         )
         # 同时保证 _try_inject_vision_content 内部从 registry 读取时也抛
         monkeypatch.setattr(
-            "plugins.tool_runtime.toolkit.registry.ToolRegistry.get_instance",
+            "plugins.tool_backend.toolkit.registry.ToolRegistry.get_instance",
             lambda: type("FakeReg", (), {"provides_image_tools": _boom})(),
         )
 
@@ -162,7 +162,7 @@ class TestRegistryExceptionFallback:
     def test_fallback_covers_screenshot_tool(self, monkeypatch):
         """保守回退集含 screenshot → screenshot 结果也可注入"""
         monkeypatch.setattr(
-            "plugins.tool_runtime.toolkit.registry.ToolRegistry.get_instance",
+            "plugins.tool_backend.toolkit.registry.ToolRegistry.get_instance",
             lambda: type("FakeReg", (), {
                 "provides_image_tools": lambda self: (_ for _ in ()).throw(RuntimeError("down"))
             })(),
@@ -270,9 +270,9 @@ class TestVisionNoticeSuppression:
 
     @staticmethod
     def _make_worker(model: str):
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
-        w = OpenAIChatWorker.__new__(OpenAIChatWorker)
+        w = ModelExchange.__new__(ModelExchange)
         w.llm_config = {"模型名称": model}
         w._take_tool_phases = lambda call_id: {}
         return w
@@ -280,7 +280,7 @@ class TestVisionNoticeSuppression:
     @staticmethod
     def _fake_registry(monkeypatch):
         monkeypatch.setattr(
-            "plugins.tool_runtime.toolkit.registry.ToolRegistry.get_instance",
+            "plugins.tool_backend.toolkit.registry.ToolRegistry.get_instance",
             lambda: type("FakeReg", (), {
                 "provides_image_tools": lambda self: frozenset({"read"})
             })(),
@@ -288,7 +288,7 @@ class TestVisionNoticeSuppression:
 
     @staticmethod
     def _set_caps(monkeypatch, supports_vision: bool):
-        import plugins.conversation_engine.core.modelmeta.model_capabilities as mc
+        import plugins.model_backend.core.modelmeta.model_capabilities as mc
 
         # P1-9 批 d 后视觉判定走 resolve_model_capabilities（内部两参调 caps）
         monkeypatch.setattr(
@@ -307,7 +307,7 @@ class TestVisionNoticeSuppression:
 
     def test_read_text_no_vision_notice(self, monkeypatch):
         """视觉模型 + read 文本（无图像载荷）→ 不追加 Vision Notice"""
-        from plugins.tool_runtime.toolkit.result import ToolResult
+        from plugins.tool_backend.toolkit.result import ToolResult
 
         result = self._build(monkeypatch, ToolResult(True, content="#File: x.txt\nhello"))
         assert "Vision Notice" not in result["content"]
@@ -315,7 +315,7 @@ class TestVisionNoticeSuppression:
 
     def test_read_image_has_vision_notice(self, monkeypatch):
         """视觉模型 + read 图片（image_data 协议 B）→ 追加 Vision Notice"""
-        from plugins.tool_runtime.toolkit.result import ToolResult
+        from plugins.tool_backend.toolkit.result import ToolResult
 
         obj = ToolResult(True, content="[图片: a.png]", image_data={"mime": "image/png", "data": "aGk="})
         result = self._build(monkeypatch, obj)
@@ -323,7 +323,7 @@ class TestVisionNoticeSuppression:
 
     def test_protocol_a_path_has_vision_notice(self, monkeypatch):
         """视觉模型 + 协议 A（content dict 带 absolute_path）→ 追加 Vision Notice"""
-        from plugins.tool_runtime.toolkit.result import ToolResult
+        from plugins.tool_backend.toolkit.result import ToolResult
 
         obj = ToolResult(True, content={"absolute_path": "C:/tmp/shot.png"})
         result = self._build(monkeypatch, obj)
@@ -331,7 +331,7 @@ class TestVisionNoticeSuppression:
 
     def test_non_vision_model_image_notice(self, monkeypatch):
         """非视觉模型 + read 图片 → 追加不支持视觉提示（而非 Vision Notice）"""
-        from plugins.tool_runtime.toolkit.result import ToolResult
+        from plugins.tool_backend.toolkit.result import ToolResult
 
         obj = ToolResult(True, content="[图片: a.png]", image_data={"mime": "image/png", "data": "aGk="})
         result = self._build(monkeypatch, obj, model="minimax-m2.5", vision=False)
@@ -401,18 +401,18 @@ class TestMcpImageInjection:
 
     def test_vision_notice_for_mcp_image(self, monkeypatch):
         """_build_result_dict 对非白名单 MCP 工具的图片结果也追加 Vision Notice。"""
-        from plugins.tool_runtime.toolkit.result import ToolResult
+        from plugins.tool_backend.toolkit.result import ToolResult
 
-        from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+        from plugins.model_backend.inference.model_exchange import ModelExchange
 
-        w = OpenAIChatWorker.__new__(OpenAIChatWorker)
+        w = ModelExchange.__new__(ModelExchange)
         w.llm_config = {"模型名称": "gpt-4o"}
         w._take_tool_phases = lambda call_id: {}
         monkeypatch.setattr(
-            "plugins.tool_runtime.toolkit.registry.ToolRegistry.get_instance",
+            "plugins.tool_backend.toolkit.registry.ToolRegistry.get_instance",
             lambda: type("FakeReg", (), {"provides_image_tools": lambda self: frozenset({"read"})})(),
         )
-        import plugins.conversation_engine.core.modelmeta.model_capabilities as mc
+        import plugins.model_backend.core.modelmeta.model_capabilities as mc
 
         monkeypatch.setattr(mc, "resolve_model_capabilities",
                             lambda cfg, provider_name="", sources=None: {"supports_vision": True})
@@ -425,7 +425,7 @@ class TestVisionTotalBudget:
     """多图总量超 8MB 时压缩后丢末尾，文本写明省略数。"""
 
     def test_budget_drops_tail_and_annotates(self, monkeypatch):
-        import plugins.conversation_engine.core.workers.chat_worker as cw
+        import plugins.model_backend.inference.model_exchange as cw
 
         # 压缩体返回原 URI（模拟压不动），触发丢末尾分支
         monkeypatch.setattr(cw, "compress_data_uri", lambda du: du)
@@ -490,7 +490,7 @@ class TestVisionPersistToImageRef:
         def _boom(*_a, **_k):
             raise RuntimeError("disk full")
 
-        monkeypatch.setattr("plugins.session_storage.store.session_repository._persist_vision_image_blocks_impl", _boom)
+        monkeypatch.setattr("plugins.storage_backend.store.session_repository._persist_vision_image_blocks_impl", _boom)
         w = _make_vision_worker("gpt-4o")
         w.session_id = "sess_t8f"
         raw = b"\x89PNG" + b"\x01" * 64
@@ -506,7 +506,7 @@ class TestVisionPersistToImageRef:
     def test_budget_omitted_images_not_persisted(self, monkeypatch, tmp_path):
         """T17 minor-3：8MB 预算省略的图不落盘（守护「预算判定先于 persist」时序契约）"""
         monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
-        import plugins.conversation_engine.core.workers.chat_worker as cw
+        import plugins.model_backend.inference.model_exchange as cw
         # 压缩恒等（模拟压不动），132B + 5MB 虽 <8MB 预算不省略；改用两张 5MB
         monkeypatch.setattr(cw, "compress_data_uri", lambda du: du)
         w = _make_vision_worker("gpt-4o")

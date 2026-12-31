@@ -12,7 +12,7 @@
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.config import ConversationConfig, HookPolicy
+from plugins.session_backend.core.conversation.config import ConversationConfig, HookPolicy
 
 
 # ── 缺陷 1：_alive_worker 忽略 isRunning() 返回值 ──────────────────
@@ -25,7 +25,7 @@ class _FakeWorker:
 
     def isRunning(self):
         if self._destroyed:
-            raise RuntimeError("wrapped C/C++ object of type OpenAIChatWorker has been deleted")
+            raise RuntimeError("wrapped C/C++ object of type ModelExchange has been deleted")
         return self._running
 
 
@@ -36,33 +36,33 @@ def test_alive_worker_false_when_thread_exited():
     finished 信号在 daemon 线程里丢失 → 线程退出但 executor 仍标记 streaming →
     _alive_worker 误判存活 → _reset_stale_streaming 不复位 → execute() 全拒绝。
     """
-    from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
+    from plugins.session_backend.core.conversation.engine_session import EngineSessionImpl
 
     assert EngineSessionImpl._alive_worker(_FakeWorker(running=False)) is False
 
 
 def test_alive_worker_true_when_running():
-    from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
+    from plugins.session_backend.core.conversation.engine_session import EngineSessionImpl
 
     assert EngineSessionImpl._alive_worker(_FakeWorker(running=True)) is True
 
 
 def test_alive_worker_false_when_cpp_destroyed():
-    from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
+    from plugins.session_backend.core.conversation.engine_session import EngineSessionImpl
 
     # deleteLater 生效后访问 isRunning() 抛 RuntimeError → 视为不存活
     assert EngineSessionImpl._alive_worker(_FakeWorker(destroyed=True)) is False
 
 
 def test_alive_worker_none():
-    from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
+    from plugins.session_backend.core.conversation.engine_session import EngineSessionImpl
 
     assert EngineSessionImpl._alive_worker(None) is False
 
 
 def test_reset_stale_streaming_clears_when_thread_exited():
     """线程已退出 → is_streaming / current_worker 复位 + worker 被回收。"""
-    from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
+    from plugins.session_backend.core.conversation.engine_session import EngineSessionImpl
 
     class _FakeExecutor:
         def __init__(self):
@@ -96,7 +96,7 @@ def test_reset_stale_streaming_clears_when_thread_exited():
 
 def test_reset_stale_streaming_keeps_when_running():
     """worker 真在跑 → 不复位（避免打断进行中的 turn）。"""
-    from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
+    from plugins.session_backend.core.conversation.engine_session import EngineSessionImpl
 
     class _FakeExecutor:
         def __init__(self):
@@ -128,12 +128,12 @@ def test_reset_stale_streaming_keeps_when_running():
 
 def _build_session(**kwargs) -> "ConversationConfig":
     """构造最小 EngineSessionImpl，返回其 ConversationConfig（不启动任何 worker）。"""
-    from plugins.conversation_engine.core.conversation.engine_session import EngineSessionImpl
+    from plugins.session_backend.core.conversation.engine_session import EngineSessionImpl
 
     sess = EngineSessionImpl(
         engine_name="test-hook-policy",
         get_model_config=lambda: {"模型名称": "m"},
-        tool_executor=None,
+        tool_resources=None,
         agent_manager=None,
         backend=None,
         **kwargs,
@@ -186,7 +186,7 @@ def test_explicit_hook_policy_id_not_overwritten():
 def test_translated_hook_policy_id_is_resolvable():
     """翻译出来的 id 必须能在 HookPolicyRegistry 里取到对象（否则 worker 会 warning 回落）。"""
     from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
-    from plugins.conversation_engine.registries.hook_policy_registry import HookPolicyRegistry
+    from plugins.hook_dispatch.registries.hook_policy_registry import HookPolicyRegistry
 
     warmup_runtime_components()
     registry = HookPolicyRegistry.get_instance()

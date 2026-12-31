@@ -129,7 +129,7 @@ ui_probe(plugin_name="my-plugin", open_card=true, click_button="刷新")
 | `不在已发现列表` | 目录/plugin.json 有问题 | 看 `plugins.log` 的 traceback |
 | `已启用: False` | 装了但没启用 | 软件设置里启用它 |
 | `被门禁拦截: True` | api_version 太高或平台不符 | 看 manifest 警告 |
-| `浮动卡: 无` | `register_floating_card` 没被调到 | 检查 `ui/__init__.py` 的 `register_ui` |
+| `浮动卡: 无` | `card:floating` 没被调到 | 检查 `ui/__init__.py` 的 `register_ui` |
 | `卡片未创建` | 开了但构造失败 | 看 `plugins.log` 构造期异常 |
 | `零尺寸可见控件` | 布局没生效 | 检查 `setLayout` / sizeHint |
 | `主线程执行超时` | 界面卡住了 | 检查你的代码有没有阻塞主线程 |

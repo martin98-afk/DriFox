@@ -4,14 +4,14 @@ import sys
 
 import pytest
 
-from plugins.conversation_engine.loaders import provider_loader as loader
-from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+from plugins.model_backend.loaders import provider_loader as loader
+from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
 from tools.eol_guard import write_text_keep_eol
 
 
 def _source(name, version):
     return (
-        "from plugins.conversation_engine.registries.provider_registry import ProviderDef\n"
+        "from plugins.model_backend.registries.provider_registry import ProviderDef\n"
         f"def register(registry):\n    registry.register(ProviderDef(name={name!r}, default_model={version!r}))\n"
     )
 

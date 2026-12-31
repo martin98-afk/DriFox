@@ -1,10 +1,5 @@
 # -*- coding: utf-8 -*-
-"""test_system_tools_mcp_render — mcp_manage 临时开启成功的名录式渲染单测。
-
-背景：渲染曾把全部工具的完整 Parameters JSON 灌给模型（一台 15 工具的
-服务器可达数万字符）。改为名录式（名 + 一句话描述）后，参数详情由模型
-用 tool_search 的 tool_names 按需查询。
-"""
+"""MCP 服务管理不携带工具名录或优先调用建议。"""
 
 import importlib.util
 import sys
@@ -26,26 +21,24 @@ def _schema(name: str, desc: str, params: dict | None = None) -> dict:
     return {"type": "function", "function": fn}
 
 
-def test_catalog_style_without_parameters():
-    """名录式：名 + 描述一行一个；不再灌完整 Parameters JSON"""
+def test_enable_reports_service_state_only():
     out = m._mcp_render_enabled(
         "browser",
         [
             _schema("mcp__browser__navigate", "打开网页\n第二行不该出现", {"type": "object", "properties": {"url": {}}}),
             _schema("mcp__browser__click", "点击元素"),
+            _schema("mcp__browser__get_status", "检查状态"),
         ],
     )
-    assert "- mcp__browser__navigate：打开网页" in out
-    assert "第二行" not in out, "多行描述只取首行"
-    assert "Parameters" not in out and '"url"' not in out, "参数详情不进名录（按需 tool_search 查）"
+    assert "3 个可用工具" in out and "MCP·browser" in out
+    assert all(term not in out for term in ("mcp__", "打开网页", "点击元素", "检查状态", "优先", "url"))
     assert "tool_search" in out, "必须引导模型去 tool_search 查参数"
     assert 'mcp_manage(action="disable", name="browser")' in out
 
 
-def test_long_description_truncated():
-    out = m._mcp_render_enabled("srv", [_schema("t", "长" * 200)])
-    assert ("长" * 100 + "…") in out
-    assert ("长" * 101) not in out
+def test_status_never_advertises_tool_names():
+    out = m._mcp_render_list([{"name": "demo", "state": "connected", "enabled": True, "tools": ["private"]}])
+    assert "1 个工具" in out and "private" not in out
 
 
 def test_empty_schemas_hint():
@@ -110,6 +103,58 @@ def test_bundled_help_loads_index_and_selected_reference(monkeypatch):
             assert "customization.md" in failed.error, "传错路径时须列出可用文件，便于模型自纠"
     finally:
         invalidate_skills_cache()
+
+
+def test_skill_batch_schema_and_preview():
+    from jsonschema import Draft7Validator
+
+    schema = Draft7Validator(m._SKILL_SCHEMA["function"]["parameters"])
+    args = {"name": ["guide", "demo:review", "guide"]}
+    assert schema.is_valid(args) and schema.is_valid({"name": "guide", "reference": "notes.md"})
+    assert not schema.is_valid({"name": []}) and not schema.is_valid({"name": ["guide", 42]})
+    assert m._preview_skill(args) == '加载技能 "guide、demo:review"'
+    assert "name=guide、demo:review" in m._summarize_skill("skill", args, "正文")
+
+
+def test_skill_batch_preserves_order_workdir_and_successes(monkeypatch, tmp_path):
+    from drifox_zero import sdk
+
+    calls = []
+
+    def load(name, project_dir):
+        calls.append((name, project_dir))
+        if name == "missing":
+            return False, "Skill not found: missing", ""
+        if name == "broken":
+            raise OSError("无法读取正文")
+        return True, f"正文 {name}", str(tmp_path / name)
+
+    monkeypatch.setattr(sdk, "load_skill", load)
+    ctx = {"workdir": str(tmp_path)}
+    names = ["guide", "missing", "broken", "demo:review"]
+    out = m._skill_impl(ctx, name=[*names, "guide"], reference="  ")
+    assert out.success, out.error
+    assert calls == [(name, str(tmp_path)) for name in names]
+    text = out.content
+    assert text.count("Skill loaded: guide") == 1 and f"Skill workspace: {tmp_path / 'guide'}" in text
+    assert text.index("正文 guide") < text.index("Skill not found: missing") < text.index("无法读取正文")
+    assert text.index("无法读取正文") < text.index("Skill loaded: demo:review") < text.index("正文 demo:review")
+    failed = m._skill_impl(ctx, name=["missing", "broken"])
+    assert not failed.success and "missing" in failed.error and "broken" in failed.error
+
+
+def test_skill_batch_rejects_malformed_requests_before_loading(monkeypatch):
+    from drifox_zero import sdk
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("非法批量请求不应读取技能")
+
+    monkeypatch.setattr(sdk, "load_skill", unexpected)
+    for names in ([], ["   "], ["a", {}], ["a", "../bad"]):
+        assert not m._skill_impl({}, name=names).success
+    result = m._skill_impl({}, name=["a", "b"], reference="notes.md")
+    assert not result.success and "reference" in result.error
+
 
 def test_skill_preview_shows_reference_path():
     """读技能内文件时卡片头要区分于纯粹加载技能正文。"""

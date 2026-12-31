@@ -54,7 +54,7 @@ from .overlays import _dialog_btn
 from .sections import _btn_style
 from .sections import _host_window as _dialog_parent
 
-subagent_executor_registry = use("service.conversation_engine:subagent_executor_registry")
+executor_kinds = use("service.runtime_service:executor_kinds")
 
 _MANAGER_MODULE_NAME = "assistant_hub_manager"
 
@@ -327,7 +327,7 @@ class _Editor(MaskDialogBase):
         kind = str(spec.get("kind") or "builtin").strip().lower() or "builtin"
         self.cb_executor = ComboBox(self.widget)
         self.cb_executor.addItem("内置模型", userData="builtin")
-        for registered in subagent_executor_registry.SubAgentExecutorRegistry.get_instance().kinds():
+        for registered in executor_kinds():
             self.cb_executor.addItem(registered, userData=registered)
         if self.cb_executor.findData(kind) < 0:
             self.cb_executor.addItem(f"{kind}（插件未启用）", userData=kind)

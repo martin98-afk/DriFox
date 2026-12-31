@@ -22,7 +22,9 @@
     "provider.list",
     "model.enumerate",
     "model.config_for",
-    "service.tool_runtime:tool_result_persister"
+    "service.tool_service:tool_result_persister",
+    "context.tier.register",
+    "context.budget.register"
   ],
   "components": {
     "context_tiers": true,

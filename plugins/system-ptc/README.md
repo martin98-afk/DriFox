@@ -94,7 +94,7 @@ emit({head: a.text.slice(0, 80), hits: b.text.length});
 
 ## 调用示例
 
-`description` 写目的，`code` 是 JavaScript 函数体（支持 `await`），`timeout` 可选，默认 20 秒、范围 1–120 秒。输出用 `emit(value)`、`text(str)` 或 `return value`；`image(blockOrDataUri)` 把图片带回消息；`artifact(path, description?)` 把已存在文件加入本次调用的成果栏（相对路径按工作目录解析，非普通文件忽略，可多次调用）。`tools.artifact(path, description)` 和 `tools.artifact({path, description})` 等价。批量登记可用已启用的 `tools.show_artifacts({items})`。
+`description` 写目的，`code` 是 JavaScript 函数体（支持 `await`），`timeout` 可选，默认 20 秒、范围 1–120 秒。输出用 `emit(value)`、`text(str)` 或 `return value`；`image(blockOrDataUri)` 把图片带回消息；`artifact(path, description?)` 把已存在文件加入本次调用的成果栏（相对路径按工作目录解析，非普通文件忽略，可多次调用）。`tools.artifact(path, description)` 和 `tools.artifact({path, description})` 等价。若已启用成果栏工具，批量登记并返回可在正文引用的图片和视频路径可用 `return tools.show_artifacts({items}).text`，每项含 `path` 和 `description`。无需再调用 `artifact()`。
 
 `emit` 和 `text` 共用一个输出位置，优先于 `return`。调用一次直接返回该值；多次调用按顺序追加为 JSON 数组，例如 `emit('a'); emit({b:1})` 返回 `["a",{"b":1}]`。Agent Trace 的 PTC 明细显示子调用数、失败数、最大并行度、工具调用预算用量、目录查询数、工具耗时、桥接请求与回传字节数、拒绝回传字节数、最终输出字节数、emit 快照大小和压缩估算。输出和快照大小均按 UTF-8 字节计量。
 

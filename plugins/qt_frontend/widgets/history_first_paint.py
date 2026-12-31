@@ -32,11 +32,12 @@ import os
 import time
 from typing import Any, Callable, Dict, Optional
 
-from PyQt5.QtCore import QObject, Qt, QTimer, QVariantAnimation
+from PyQt5 import sip
+from PyQt5.QtCore import QEvent, QObject, Qt, QTimer, QVariantAnimation
 from PyQt5.QtGui import QPainter, QPixmap
 from PyQt5.QtWidgets import QLabel, QWidget
 
-from ..utils.design_tokens import Colors, qcolor_from_token, scale_font_size
+from ..utils.design_tokens import Colors, opaque_surface_color, qcolor_from_token, scale_font_size
 from ..utils.motion import Animations, retarget
 from .waiting_dots import DOTS_WIDTH, PERIOD_MS, paint_waiting_dots
 
@@ -44,8 +45,8 @@ from .waiting_dots import DOTS_WIDTH, PERIOD_MS, paint_waiting_dots
 POLL_INTERVAL_MS = 25
 # 慢加载才出提示文字：快加载（一个静默保持周期内就绪，约 250ms）不该闪一行字
 HINT_TEXT_DELAY_MS = 320
-# 有旧画面时让过渡覆盖屏外排版的 450ms 静默窗口，避免就绪前短暂闪出加载文字。
-FRAME_FADE_MS = 500
+# 旧文字尽早退出，避免新旧段落叠在一起。慢加载提示独立计时。
+FRAME_FADE_MS = 240
 _MAX_FRAME_PIXELS = 8 * 1024 * 1024
 # 硬超时：慢卡 / 渲染失败不得永久遮挡聊天区
 MAX_WAIT_MS = 1500
@@ -81,7 +82,11 @@ def _cover_background() -> str:
             base = chat_area.get("color")
     except Exception:
         base = None
-    return base or Colors.CONTENT_BG
+    base = base or Colors.CONTENT_BG
+    if qcolor_from_token(base).alpha() != 255:
+        return base
+    # 与 chatFrame 及 apply_chat_surface_opaque 的实底一致，避免切换时闪出一块窗口底色。
+    return opaque_surface_color(Colors.CARD_BG.format(alpha=255), 150, base).name()
 
 
 def _hint_color() -> str:
@@ -142,7 +147,7 @@ class _FirstPaintCover(QLabel):
             return
         anim = self._frame_anim = QVariantAnimation(self)
         anim.valueChanged.connect(self._set_frame_opacity)
-        if not retarget(anim, 1.0, 0.0, duration=FRAME_FADE_MS, curve=Animations.EASE_IN_OUT, epsilon=0.01):
+        if not retarget(anim, 1.0, 0.0, duration=FRAME_FADE_MS, curve=Animations.EASE_EXIT, epsilon=0.01):
             self._set_frame_opacity(0.0)
 
     def _stop_frame_animation(self) -> None:
@@ -210,8 +215,7 @@ class _FirstPaintCover(QLabel):
         # 新会话就绪即允许操作。直接绘制淡出，不再为每一帧申请全屏临时表面。
         self._stop_frame_animation()
         # 正文已就绪，不把旧的加载文案叠到新会话上。仅淡去底色，缩短这段过渡。
-        had_hint = bool(self.text())
-        if had_hint:
+        if self.text():
             self._hint_opacity = 0.0
             self.update()
         # 从淡出的第一帧起就需要下层正文参与合成。
@@ -244,13 +248,15 @@ class _FirstPaintCover(QLabel):
             self._frame = composite
             self._composited = True
             self._frame_opacity = 1.0
+        # 只有新正文排版、定位完成后才会撤罩。此时按点击反馈时长交接，
+        # 减少全视口混合次数，加载期的旧帧淡出和慢提示仍独立计时。
         anim = self._fade_anim = QVariantAnimation(self)
         anim.valueChanged.connect(self._set_opacity)
         if not retarget(
             anim,
             1.0,
             0.0,
-            duration=Animations.PRESS_MS if had_hint else Animations.HOVER_MS,
+            duration=Animations.PRESS_MS,
             curve=Animations.EASE_EXIT,
             epsilon=1 / 255,
             on_finished=finished,
@@ -285,6 +291,10 @@ class _FirstPaintCover(QLabel):
             self.setText(text)
 
 
+def _live_cover(cover: _FirstPaintCover | None) -> _FirstPaintCover | None:
+    return cover if cover is not None and not sip.isdeleted(cover) else None
+
+
 class HistoryFirstPaintGate(QObject):
     """历史重建期的首屏揭示状态机。
 
@@ -314,12 +324,12 @@ class HistoryFirstPaintGate(QObject):
         self._session_id: Optional[str] = None
         self._token = 0
         self._started_at = 0.0
-        self._hint_delay_ms = HINT_TEXT_DELAY_MS
         self._last_visible_sig: Any = None
         self._last_layout_height: Any = None
         self._layout_quiet_since = 0.0
         self._visible_stable_samples = 0
         self._settled_bottom_viewport = False
+        self._settled_reading_viewport = False
         self._hint_visible = False
 
     # ── 观测（测试 / 诊断用） ──────────────────────────────
@@ -332,33 +342,17 @@ class HistoryFirstPaintGate(QObject):
         return self._session_id
 
     def cover_visible(self) -> bool:
-        cover = self._cover
-        if cover is None:
-            return False
-        try:
-            # 用 isHidden 而非 isVisible：父窗口未 show（离屏/未激活标签页）时
-            # isVisible 恒 False，但遮罩确实已挂在视口上，会在首绘时生效。
-            return not cover.isHidden()
-        except RuntimeError:
-            return False
+        # 未激活的标签页也需要在首绘时上罩，只判断遮罩自身是否隐藏。
+        cover = _live_cover(self._cover)
+        return cover is not None and not cover.isHidden()
 
     def hint_text(self) -> str:
-        cover = self._cover
-        if cover is None:
-            return ""
-        try:
-            return cover.text()
-        except RuntimeError:
-            return ""
+        cover = _live_cover(self._cover)
+        return cover.text() if cover is not None else ""
 
     def cover_style(self) -> str:
-        cover = self._cover
-        if cover is None:
-            return ""
-        try:
-            return cover.styleSheet()
-        except RuntimeError:
-            return ""
+        cover = _live_cover(self._cover)
+        return cover.styleSheet() if cover is not None else ""
 
     # ── 生命周期 ─────────────────────────────────────────
     def begin(self, session_id: Optional[str], previous_frame: QPixmap | None = None) -> None:
@@ -367,7 +361,6 @@ class HistoryFirstPaintGate(QObject):
         self._token += 1
         self._session_id = session_id
         self._started_at = time.monotonic()
-        self._hint_delay_ms = FRAME_FADE_MS if previous_frame is not None else HINT_TEXT_DELAY_MS
         self._last_visible_sig = None
         self._last_layout_height = None
         self._layout_quiet_since = self._started_at
@@ -419,7 +412,7 @@ class HistoryFirstPaintGate(QObject):
 
     def on_theme_changed(self) -> None:
         """主题切换：等待中的遮罩就地重刷配色。"""
-        cover = self._cover
+        cover = _live_cover(self._cover)
         if cover is not None:
             cover.apply_theme()
         if self._fading is not None:
@@ -440,6 +433,7 @@ class HistoryFirstPaintGate(QObject):
                 cover.show_previous_frame(previous_frame, ready=ready)
             cover.show()
             cover.raise_()
+            parent.installEventFilter(self)
         except RuntimeError, AttributeError, TypeError:
             return False
         self._cover = cover
@@ -463,6 +457,9 @@ class HistoryFirstPaintGate(QObject):
             self._fading = None
         # 取消时先停掉帧回调。保留父子关系，事件循环退出时也能随视口一起销毁。
         try:
+            parent = cover.parentWidget()
+            if parent is not None:
+                parent.removeEventFilter(self)
             for anim in cover.findChildren(QVariantAnimation):
                 anim.stop()
             cover.hide()
@@ -470,17 +467,19 @@ class HistoryFirstPaintGate(QObject):
         except RuntimeError:
             pass
 
-    def _sync_cover_geometry(self) -> None:
-        cover = self._cover
-        if cover is None:
-            return
-        try:
-            parent = cover.parentWidget()
-            if parent is not None:
-                cover.setGeometry(parent.rect())
-            cover.raise_()
-        except RuntimeError:
-            pass
+    def eventFilter(self, a0: QObject | None, a1: QEvent | None) -> bool:
+        # 输入框换高、工作台开合会在两次采样之间改变视口，下一次绘制前必须盖满。
+        if a1 is None or a1.type() != QEvent.Type.Resize or not isinstance(a0, QWidget):
+            return False
+        cover, fading = _live_cover(self._cover), _live_cover(self._fading)
+        if cover is not None and a0 is cover.parentWidget():
+            cover.setGeometry(a0.rect())
+            self._last_visible_sig = None
+            self._settled_bottom_viewport = False
+        elif fading is not None and a0 is fading.parentWidget():
+            # 正文已经就绪。旧尺寸的图既不能拉伸，也不能留在新布局上。
+            self._finish_fade(fading)
+        return False
 
     def _read_state(self) -> Optional[Dict[str, Any]]:
         try:
@@ -497,11 +496,19 @@ class HistoryFirstPaintGate(QObject):
         if not self._waiting:
             self._timer.stop()
             return
-        self._sync_cover_geometry()
         elapsed = self._elapsed_ms()
+        token = self._token
         state = self._read_state()
+        # 采集几何时宿主可能重入并切换会话。旧采样不能取消或揭示新一轮等待。
+        if token != self._token:
+            return
+        if _live_cover(self._cover) is None:
+            self.cancel()
+            return
         if state is None:
             self._settled_bottom_viewport = False
+            self._settled_reading_viewport = False
+            self._last_visible_sig = None
             # 几何不可用（窗口未布局/最小化/宿主属性缺失）：只等硬超时
             if elapsed >= MAX_WAIT_MS:
                 self.reveal(stick_bottom=True)
@@ -542,6 +549,9 @@ class HistoryFirstPaintGate(QObject):
         # 两拍均为完整尾屏且屏幕坐标未变，屏外布局可以在既有贴底跟随下继续。
         bottom_ready = bottom_viewport and self._settled_bottom_viewport
         self._settled_bottom_viewport = bottom_viewport
+        reading_viewport = settled and at_reading_position and bool(state.get("settled_reading_viewport"))
+        reading_ready = reading_viewport and self._settled_reading_viewport
+        self._settled_reading_viewport = reading_viewport
         # 冷启动可能用完布局的整个期限。只给带原图交接标记的混排首组单独计启动期。
         # 进入首个可执行文档后开始算排版时间，卡死时总等待仍有界，手动滚动始终优先。
         opening = state.get("opening_pending", False)
@@ -554,7 +564,7 @@ class HistoryFirstPaintGate(QObject):
             # 只允许一次交接。一直没有文档的进程不会获得这段额外等待。
             ready_cap = launch_cap + MAX_WAIT_MS if self._opening_launch else launch_cap
             self._launch_wait_ms = min(elapsed, ready_cap) if opening else 0
-        if settled and visible_stable and (bottom_ready or (not opening and quiet_ms >= hold_ms)):
+        if settled and visible_stable and (bottom_ready or reading_ready or (not opening and quiet_ms >= hold_ms)):
             self.reveal(stick_bottom=not at_reading_position, animate=True)
             return
 
@@ -566,11 +576,11 @@ class HistoryFirstPaintGate(QObject):
             self.reveal(stick_bottom=not at_reading_position)
             return
 
-        if elapsed >= self._hint_delay_ms and self._cover is not None:
+        if elapsed >= HINT_TEXT_DELAY_MS and self._cover is not None:
             try:
                 if not self._hint_visible:
                     self._hint_visible = True
                     self._cover.set_hint_visible(True)
-                self._cover.advance_hint(elapsed - self._hint_delay_ms)
+                self._cover.advance_hint(elapsed - HINT_TEXT_DELAY_MS)
             except RuntimeError:
                 pass

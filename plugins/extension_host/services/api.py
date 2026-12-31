@@ -9,17 +9,80 @@ def _host_service(*args, **kwargs):
     return PluginHostService.get_instance(*args, **kwargs)
 
 
-def _builtin_reloaders():
-    from .. import builtin_reloaders
+def _config_schemas():
+    from . import desktop_plugins
 
-    return exports(builtin_reloaders, "register_builtin_reloaders")
+    return exports(desktop_plugins, "list_schemas", get="get_schema")
 
 
-def _capabilities():
-    from ..capabilities import resolve
+def _plugin_management():
+    from ..managers import plugin_manager
 
-    return exports(
-        resolve,
+    return exports(plugin_manager, "core_plugin_names", "runtime_snapshots", has_tool_register="_has_tool_register")
+
+
+def _bind_imports(module, directory):
+    from ..loaders.legacy_sdk import bind_imports
+
+    bind_imports(module, directory)
+
+
+def register(services):
+    publish_module = services.local_interfaces(register)
+    publish_module(
+        "ui_catalog",
+        ".desktop_plugins",
+        "list_plugins",
+        "get_plugin",
+        "is_enabled",
+        "get_enabled_plugins",
+        "is_initialized",
+        "is_safe_mode",
+        "runtime_snapshot",
+        "runtime_snapshots",
+        "get_global_hooks_file",
+        "get_skills_with_plugin",
+        "is_component_enabled",
+        "disabled_items",
+    )
+    publish_module(
+        "component_switches",
+        ".desktop_plugins",
+        "get_enabled_plugins",
+        "disabled_keys",
+        "disabled_items",
+        "is_component_enabled",
+        "is_item_enabled",
+        "item_filter",
+        "set_component_enabled",
+        "set_item_enabled",
+    )
+    publish_module(
+        "mcp_sources",
+        ".desktop_plugins",
+        "is_initialized",
+        "get_mcp_servers",
+        "add_mcp_server",
+        "update_mcp_server",
+        "remove_mcp_server",
+    )
+    publish_module(
+        "ui_control",
+        ".desktop_plugins",
+        "subscribe",
+        "on_plugin_component_toggled",
+        "on_plugin_item_toggled",
+        "retry_plugin",
+        "reload_plugin_targeted",
+        "watcher_pause",
+        "stop",
+    )
+    services.provide("bind_imports", _bind_imports)
+    services.provide("host_service", _host_service)
+    publish_module("builtin_reloaders", "..builtin_reloaders", "register_builtin_reloaders")
+    publish_module(
+        "capabilities",
+        "..capabilities.resolve",
         "active_main_widget",
         "caps_for",
         "capability_help",
@@ -28,104 +91,55 @@ def _capabilities():
         "host_alive",
         "note_host",
         "pool_for",
+        "service_caller",
         "session_listener_grants",
         caller_target="_caller_target",
         plugin_hosts="_plugin_hosts",
         pool_for_caller="_pool_for_caller",
     )
-
-
-def _code_cache():
-    from ..loaders import _code_cache
-
-    return exports(_code_cache, "get_code", "schedule_flush")
-
-
-def _component_items():
-    from .. import component_items
-
-    return exports(
-        component_items,
+    publish_module("code_cache", "..loaders._code_cache", "get_code", "schedule_flush")
+    publish_module(
+        "component_items",
+        "..component_items",
         "ComponentItem",
         "build_item_index",
         "invalidate_item_index",
         "list_component_items",
         "supports_items",
     )
-
-
-def _components():
-    from ..loaders import runtime_component_loader
-
-    return exports(
-        runtime_component_loader,
-        "ensure_engine_watcher",
+    publish_module(
+        "components",
+        "..loaders.runtime_component_loader",
+        "ensure_runtime_watcher",
         "warmup_component",
         "warmup_runtime_components",
         is_item_enabled="_is_item_enabled",
         persistent_loader="_persistent_loader",
     )
-
-
-def _contribution_registry():
-    from ..registries import contribution_registry
-
-    return exports(contribution_registry, "ContributionRegistry")
-
-
-def _host():
-    from .. import host
-
-    return exports(host, "PluginHostService", "resume_plugin_watcher", "run_on_main_thread", "suppress_plugin_watcher")
-
-
-def _permission_review():
-    from ..capabilities import permission_review
-
-    return exports(permission_review, "review_manifest_permissions", "footprint", "grant_issue")
-
-
-def _plugin_config():
-    from ..contracts import plugin_config
-
-    return exports(plugin_config, "PluginConfigValues")
-
-
-def _plugin_config_registry():
-    from ..registries import plugin_config_registry
-
-    return exports(plugin_config_registry, "PluginConfigRegistry", "get_instance")
-
-
-def _plugin_config_store():
-    from ..managers import plugin_config_store
-
-    return exports(plugin_config_store, "PluginConfigStore")
-
-
-def _plugin_display():
-    from ..contracts import plugin_display
-
-    return exports(plugin_display, "plugin_display_name")
-
-
-def _plugin_management():
-    from ..managers import plugin_manager
-
-    return exports(plugin_manager, "PluginManager", has_tool_register="_has_tool_register")
-
-
-def _public():
-    from .. import public
-
-    return exports(public, "html_escape")
-
-
-def _roots():
-    from ..loaders import _roots
-
-    return exports(
-        _roots,
+    publish_module("contribution_registry", "..registries.contribution_registry", "ContributionRegistry")
+    publish_module(
+        "host", "..host", "PluginHostService", "resume_plugin_watcher", "run_on_main_thread", "suppress_plugin_watcher"
+    )
+    publish_module(
+        "permission_review",
+        "..capabilities.permission_review",
+        "review_manifest_permissions",
+        "footprint",
+        "grant_issue",
+        "grant_changes",
+    )
+    publish_module("plugin_config", "..contracts.plugin_config", "PluginConfigValues")
+    services.interface("config_schemas", _config_schemas)
+    publish_module(
+        "plugin_config_registry", "..registries.plugin_config_registry", "PluginConfigRegistry", "get_instance"
+    )
+    publish_module("plugin_config_store", "..managers.plugin_config_store", "PluginConfigStore")
+    publish_module("plugin_display", "..contracts.plugin_display", "plugin_display_name")
+    services.interface("plugin_management", _plugin_management)
+    publish_module("public", "..public", "html_escape")
+    publish_module(
+        "roots",
+        "..loaders._roots",
         "plugin_roots",
         ROOT_KIND_PRIORITY="_ROOT_KIND_PRIORITY",
         ROOT_KIND_SYSTEM="_ROOT_KIND_SYSTEM",
@@ -136,36 +150,21 @@ def _roots():
         ordered_plugin_dirs="_ordered_plugin_dirs",
         root_kind="_root_kind",
     )
-
-
-def _tool_preflight():
-    from ..loaders import tool_preflight
-
-    return exports(tool_preflight, "take_child_code", "take_code", "take_tool_code", "split_tool")
-
-
-def _bind_imports(module, directory):
-    from ..loaders.legacy_sdk import bind_imports
-
-    bind_imports(module, directory)
-
-
-def register(services):
-    services.provide("bind_imports", _bind_imports)
-    services.provide("host_service", _host_service)
-    services.interface("builtin_reloaders", _builtin_reloaders)
-    services.interface("capabilities", _capabilities)
-    services.interface("code_cache", _code_cache)
-    services.interface("component_items", _component_items)
-    services.interface("components", _components)
-    services.interface("contribution_registry", _contribution_registry)
-    services.interface("host", _host)
-    services.interface("permission_review", _permission_review)
-    services.interface("plugin_config", _plugin_config)
-    services.interface("plugin_config_registry", _plugin_config_registry)
-    services.interface("plugin_config_store", _plugin_config_store)
-    services.interface("plugin_display", _plugin_display)
-    services.interface("plugin_management", _plugin_management)
-    services.interface("public", _public)
-    services.interface("roots", _roots)
-    services.interface("tool_preflight", _tool_preflight)
+    publish_module(
+        "tool_preflight", "..loaders.tool_preflight", "take_child_code", "take_code", "take_tool_code", "split_tool"
+    )
+    publish_module("desktop_runtime", ".desktop_runtime", "steps", "reload_idle_ms", "prepare_indexes")
+    publish_module(
+        "ui_startup", ".ui_startup", "plan", "load", "hold", "preview", "finish_watcher_baseline", "replay_config_cards"
+    )
+    publish_module(
+        "ui_sources",
+        ".ui_sources",
+        "animation_options",
+        "animation_entry",
+        "resolve_animation",
+        "validate_trial",
+        "bundled_exists",
+        "studio_resource",
+        "theme_paths",
+    )

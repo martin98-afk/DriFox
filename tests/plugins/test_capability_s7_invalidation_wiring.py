@@ -72,11 +72,11 @@ def _patch_capability_registry(monkeypatch) -> list:
 
 def _patch_subsystem_reloads(monkeypatch):
     """替换 _reload_all_subsystems 里 commands/themes/LSP/MCP 的真实副作用。"""
-    import plugins.conversation_engine.core.commands.builtin_commands as bc_mod
+    import plugins.session_backend.core.commands.builtin_commands as bc_mod
     import plugins.qt_frontend.utils.theme_manager as tm_mod
     import plugins.foundation.utils.config as cfg_mod
-    import plugins.tool_runtime.lsp.lsp_manager as lsp_mod
-    import plugins.tool_runtime.toolkit.mcp_tools as mcp_mod
+    import plugins.tool_backend.lsp.lsp_manager as lsp_mod
+    import plugins.tool_backend.toolkit.mcp_tools as mcp_mod
 
     monkeypatch.setattr(bc_mod, "reload_all_commands", lambda: None)
     monkeypatch.setattr(tm_mod.theme_manager, "reload", lambda: None)
@@ -158,7 +158,7 @@ def test_force_full_reload_replaces_services_forgets_hosts_clears_all(monkeypatc
 
 def test_enable_disable_routes_through_pm_delegate(monkeypatch):
     """M4-D3：启停经 pm 委托 invalidate_capability_declared → registry.invalidate_declared。"""
-    from plugins.tool_runtime.capabilities.process_registry import ProcessRegistry
+    from plugins.tool_backend.capabilities.process_registry import ProcessRegistry
     from drifox_zero.capabilities.registry import CapabilityRegistry
     from plugins.extension_host.managers.plugin_manager import PluginManager
 
@@ -271,7 +271,7 @@ class _ReloadFakePM(_FakePM):
 
 def test_release_plugin_resources_still_disconnects_subscriptions(monkeypatch):
     """M4-F1：直调卸载资源回收，订阅 disconnect 不得回归（现状无 invalidate，不钉它）。"""
-    import plugins.tool_runtime.capabilities.process_registry as pr_mod
+    import plugins.tool_backend.capabilities.process_registry as pr_mod
     import drifox_zero.capabilities.registry as cap_reg_mod
     import plugins.extension_host.registries.contribution_registry as contrib_mod
     from plugins.foundation.infra.ui_event_bus import UIEventBus

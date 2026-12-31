@@ -6,7 +6,7 @@ from typing import Any
 
 
 def _artifacts_show(host: Any):
-    """tool surface 的成果推送：host 是 ToolExecutor，无窗口引用。
+    """tool surface 的成果推送：host 是 ToolResources，无窗口引用。
 
     经 UIPluginRegistry 解析活跃 MainWidget 后复用 ui_core 同名实现；
     取不到窗口返回恒 0 的空实现（后台工具无窗口是正常状态，非错误）。
@@ -60,6 +60,12 @@ def _rebuild(host):
     return rebuild_for_executor(host)
 
 
+def _studio_edit(host, ctx):
+    from ..live_preview import studio_for_executor
+
+    return studio_for_executor(host, ctx)
+
+
 def _card_show(host, ctx):
     """工具只允许展开自己的卡片并投递数据。所有窗口解析与控件操作均在主线程。"""
     from .ui_bridge import _dispatch
@@ -96,5 +102,6 @@ def register(registry) -> None:
     registry.register("ui.card.show", _card_show, surface="tool", owner="qt_frontend")
     registry.register("service.qt_frontend:live_rebuild", _rebuild, surface="tool", owner="qt_frontend")
     registry.register("service.qt_frontend:live_preview", _preview, surface="tool", owner="qt_frontend")
+    registry.register("service.qt_frontend:studio_edit", _studio_edit, surface="tool", owner="qt_frontend")
     registry.register("service.qt_frontend:inspect", _inspect, surface="tool", owner="qt_frontend")
     registry.register("ui.artifacts.show", _artifacts_show, surface="tool", owner="qt_frontend")

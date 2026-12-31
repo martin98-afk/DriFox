@@ -23,6 +23,20 @@ plugins/<name>/
 - 热重载：ProviderWatcher 后台轮询（path, mtime, size），变更全量重扫；
   user 插件可覆盖 system 同名服务商
 
+### 模型版本与刷新
+
+同一供应商内，内置模型、用户插件和动态目录合并后按系列保留最近两个可用版本。
+例如 GPT 6.3 和 6.2 属于两个版本，6.2 的 Sol 和 Astra 规格均可保留。
+Claude Opus、Sonnet、Haiku 各自计算。版本按数字比较，原始请求 ID 和排列顺序不变。
+同一规格有稳定别名时优先使用别名，只有日期快照时保留最新一份。
+供应商只提供旧型号时仍保留可选项。私有命名空间、未知系列和已选模型不参与淘汰。
+自动刷新时，如果接口漏列私有部署或无法识别的型号，会将这些本地条目保留在列表末尾。
+
+目录逻辑在 `plugins/model_backend/core/modelmeta/model_catalog.py`。
+自动刷新、手动获取、加载配置和云端回填共用规则。保留历史模型的能力元数据，
+避免旧对话丢失上下文和费用信息。插件请声明当前可用的 `default_model` 与离线候选，
+并让 `models_hook` 继续返回账号真实可用的原始型号。
+
 ## 2. 文件结构
 
 每个文件暴露 `register(registry)` 入口，内部调用
@@ -30,7 +44,7 @@ plugins/<name>/
 
 ```python
 # plugins/system-providers/providers/deepseek.py
-from app.plugins.registries.provider_registry import (
+from drifox_zero.sdk import (
     ProviderDef,
     make_bearer_balance_fetcher,
 )
@@ -43,10 +57,10 @@ def register(registry):
             icon="deepseek",                    # 图标 key（icons/ 目录文件名或 qrc）
             api_url="https://api.deepseek.com",
             auth_type="bearer",                 # bearer / bce / none / anthropic
-            default_model="deepseek-chat",
+            default_model="deepseek-flash",
             default_params={"温度": 0.7, "最大Token": 200000, "思考等级": "high"},
             register_url="https://platform.deepseek.com/api_keys",
-            models=["deepseek-v4-flash", "deepseek-v4-pro"],
+            models=["deepseek-flash", "deepseek-v4-pro"],
             models_dev_id="deepseek",           # models.dev provider id（可选）
             family="deepseek",                  # 能力族（detect 探测同 key）
             capabilities={                      # family 能力（可覆盖默认）

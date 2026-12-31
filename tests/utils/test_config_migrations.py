@@ -44,7 +44,7 @@ class _FakeInstance:
 
 def _migration_ready_providers():
     """已迁移形态：key 与 value.config_id 一致（走 apply_provider_save 应无变化）"""
-    from plugins.conversation_engine.core.modelmeta.provider_profile import compute_provider_config_id
+    from plugins.model_backend.core.modelmeta.provider_profile import compute_provider_config_id
 
     info = {
         "provider_name": "DeepSeek",

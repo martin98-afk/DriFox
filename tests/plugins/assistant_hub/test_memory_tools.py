@@ -701,7 +701,7 @@ def test_write_dry_run_does_not_persist(monkeypatch, tmp_path):
     mgr = _patch(monkeypatch, tmp_path)
     mgr.sections = _SECTIONS
     mgr.write_global_memory("build", "## 工程方法论\n- 旧\n")
-    r = m._write_impl(_ctx("/proj"), scope="global", content="## 工程方法论\n- 新\n", dry_run=True)
+    r = m._write_impl(_ctx(str(tmp_path)), scope="global", content="## 工程方法论\n- 新\n", dry_run=True)
     assert r.success and "dry_run" in r.content
     assert "- 旧" in mgr._g["build"] and "- 新" not in mgr._g["build"]
     assert mgr.snapshots == []
@@ -710,7 +710,7 @@ def test_write_dry_run_does_not_persist(monkeypatch, tmp_path):
 def test_write_dry_run_still_reports_invalid(monkeypatch, tmp_path):
     mgr = _patch(monkeypatch, tmp_path)
     mgr.sections = _SECTIONS
-    r = m._write_impl(_ctx("/proj"), scope="global", content="## 乱写\n- X\n", dry_run=True)
+    r = m._write_impl(_ctx(str(tmp_path)), scope="global", content="## 乱写\n- X\n", dry_run=True)
     assert not r.success and "乱写" in r.error
 
 

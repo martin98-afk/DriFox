@@ -6,7 +6,7 @@
 端到端降级（CONFIRM→ALLOW）、豁免外删除仍审批、删除目标解析明细。
 """
 
-from plugins.tool_runtime.toolkit.sandbox import SandboxConfig, delete_exempt, delete_targets, sandbox_check_tool
+from plugins.tool_backend.toolkit.sandbox import SandboxConfig, delete_exempt, delete_targets, sandbox_check_tool
 
 
 def _make_cfg(tmp_path, exempt):
@@ -124,7 +124,7 @@ def test_sandbox_check_tool_still_confirms_outside_delete(tmp_path):
 
 def test_relative_exempt_entry_resolved_against_workdir(tmp_path, monkeypatch):
     """相对豁免条目（tests/）按当前有效 workdir 解析"""
-    from plugins.tool_runtime.toolkit import sandbox as sb
+    from plugins.tool_backend.toolkit import sandbox as sb
 
     tests_dir = tmp_path / "tests"
     tests_dir.mkdir()

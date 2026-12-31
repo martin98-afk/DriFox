@@ -124,7 +124,7 @@ class TestRenderToolBlockLazy:
 
     def test_no_collapse_is_also_lazy(self, monkeypatch):
         """无折叠态块（render_mode=expand）同样懒化：工具区折叠时也不可见。"""
-        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.tool_backend.toolkit.registry import ToolRegistry
 
         monkeypatch.setattr(ToolRegistry.get_instance(), "get_render_mode", lambda _name: "expand")
         html = render_tool_block(
@@ -269,8 +269,8 @@ class TestWiringGuards:
 class TestContentToMarkdownSlim:
     def test_inline_tool_payload_omitted(self):
         """inline 形态（read 类）的 result/diff/echarts 不进渲染源 markdown。"""
-        from plugins.conversation_engine.core.conversation.message_content import content_to_markdown
-        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.session_backend.core.conversation.message_content import content_to_markdown
+        from plugins.tool_backend.toolkit.registry import ToolRegistry
 
         reg = ToolRegistry.get_instance()
         try:
@@ -298,8 +298,8 @@ class TestContentToMarkdownSlim:
 
     def test_expand_tool_payload_kept(self):
         """非 inline 形态（有 body）的结果仍进渲染源。"""
-        from plugins.conversation_engine.core.conversation.message_content import content_to_markdown
-        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        from plugins.session_backend.core.conversation.message_content import content_to_markdown
+        from plugins.tool_backend.toolkit.registry import ToolRegistry
 
         try:
             if ToolRegistry.get_instance().get_render_mode("bash") == "inline":

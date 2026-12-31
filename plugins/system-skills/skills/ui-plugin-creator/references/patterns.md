@@ -385,7 +385,7 @@ def register_ui(registry):
         del sys.modules[k]
 
     from .cards import MyCard
-    registry.register_floating_card(...)
+    registry["ui.slots"]("register", slot="card:floating", entry_id=card_id, **options)
 ```
 
 ### 4.2 关于 `__pycache__/`

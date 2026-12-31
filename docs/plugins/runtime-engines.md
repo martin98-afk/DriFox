@@ -1,70 +1,89 @@
 # 对话引擎（UIEngine）插件开发指南
 
-桌面渲染、卡片和信号接线由 `engines` 负责。只需更换主对话循环时，注册
+先读[四层插件架构](backend-layers.md)。桌面渲染、卡片和信号接线由 `engines` 负责。只需更换主对话循环时，注册
 `agent_runtimes` 即可保留原有界面、工具、审批和会话。
 
 ## 切换主 Agent 运行时
 
-- 全局从「设置 → 通用 → 消息与输入 → 主智能体运行时」选择。配置项是 `LLM.AgentRuntime`，初始值为 `fox-runtime`。已有设置会保留，包括显式选定的 `builtin`。
-- 单个会话从底部模型选择器打开「模型参数 → 当前会话 → 主智能体运行时」，选「跟随全局」、DriFox 内置或 Fox Runtime。会话覆盖保存在 `metadata.agent_runtime`，跟随全局时删除此键。临时对话仍不落库。
-- 主对话在创建工作线程时绑定一次选择。切换、卸载或热更新对下一次发送生效。已选插件不可用时，本轮使用内置并保留原选择。执行中出错按原有错误路径保存部分回复，禁止回退重跑。
+- 全局从「设置 → 通用 → 消息与输入 → 主智能体运行时」选择。配置项是 `LLM.AgentRuntime`，初始值为 `fox-runtime`。旧配置中的 `builtin` 兼容解析为 Fox，不再加载内置驱动。
+- 单个会话从底部模型选择器打开「模型参数 → 当前会话 → 主智能体运行时」，选「跟随全局」、Fox Runtime 或当前已注册的运行时插件。会话覆盖保存在 `metadata.agent_runtime`，跟随全局时删除此键。临时对话仍不落库。
+- 主对话在准备输入时绑定一次选择。切换、卸载或热更新对下一次发送生效。已选插件不可用时，本轮临时使用 Fox 并保留原选择。没有可用驱动时报告错误并结束该轮。执行中出错按原有错误路径保存部分回复，禁止回退重跑。
 - 桌面和 CLI 主对话共用选择逻辑。团队成员按自己的会话选择运行时。原生子代理按所属会话在任务启动时绑定驱动，保留子代理的轮数策略。外部执行器继续使用其自有循环。
 
 前台和后台交接时，目标会话只继承源会话显式设置的运行时。源会话跟随全局时，目标会话也跟随全局。交接文本不能指定运行时或传递审批。
 
-插件通过 `engine.session` 和 `engine.session.resume` 创建的工作线程按调用参数 `agent_runtime`、会话元数据、全局配置依次选择驱动。工具列表、超时、权限和 Hook 仍由调用方设置。独立任务使用本轮内存审计，不向其他插件广播运行数据，不读写主对话学习库，也不会触发 Fox 的额外预读和纠正请求。
+插件通过 `engine.session` 和 `engine.session.resume` 创建的会话按调用参数 `agent_runtime`、会话元数据、全局配置依次选择驱动。工具列表、超时、权限和 Hook 仍由调用方设置。独立任务使用本轮内存审计，不向其他插件广播运行数据，不读写主对话学习库，也不会触发 Fox 的额外预读和纠正请求。
 
-通过 `engine.stack` 自建执行栈的插件，可以用 `stack.create_config(permission_strategy="auto_deny", hook_policy_id="none")` 创建同样隔离的配置。传入 `agent_runtime="builtin"` 可指定内置驱动。传入无效权限策略会报错，省略整个执行器配置时默认拒绝工具。可用 `stack.filter_tools(tools, permission_strategy="auto_allow")` 过滤非交互任务不支持的工具。原有自定义配置保留原选择。
+通过 `engine.stack` 自建执行栈的插件，可以用 `stack.create_config(permission_strategy="auto_deny", hook_policy_id="none")` 创建同样隔离的配置。传入 `agent_runtime="fox-runtime"` 可指定 Fox。传入无效权限策略会报错，省略整个执行器配置时默认拒绝工具。可用 `stack.filter_tools(tools, permission_strategy="auto_allow")` 过滤非交互任务不支持的工具。原有自定义配置保留原选择。
 
-### 注册主循环
+### 注册会话运行时
 
-在 `.drifox-plugin/plugin.json` 中声明 `"components": {"agent_runtimes": true}`。
-在 `agent_runtimes/driver.py` 中注册无状态实例。实例可能同时服务多个会话，每轮状态必须留在 `run` 内。
+在清单中声明 `"components": {"agent_runtimes": true}` 和 `"capabilities": ["runtime.register"]`，在 `agent_runtimes/driver.py` 注册提供者。提供者可以同时服务多个会话，每次发送创建独立的执行实例。公开契约见 `drifox_zero.sdk` 的 `SessionRuntimeProvider`、`RuntimeSession` 和 `RuntimeServices`。
 
 ```python
-from drifox_zero.sdk import AgentTurn
-
-
 class Example:
     id = "example"
     label = "示例运行时"
+    native_tools = ()
 
-    def run(self, turn: AgentTurn) -> None:
-        while not turn.cancelled:
-            step = turn.infer()
-            if step is None:
-                return
-            if step.kind == "tools" and not turn.execute_tools():
-                return
-            if step.kind == "answer" and not turn.finish():
-                return
-            # retry 表示待补参数或重试，直接进入下一次推理。
+    def create_session(self, config, services):
+        from .session import Session
+
+        return Session(config, services)
 
 
-def register(registry):
-    registry.register(Example())
+def register(pool):
+    pool["runtime.register"](Example())
 ```
 
-`builtin` 是保留标识。公开类型 `AgentRuntime`、`AgentTurn` 和 `AgentStep` 均由
-`drifox_zero.sdk` 导出。每轮只能在原工作线程同步驱动。每次推理只允许提交一次对应的工具批次或回复。
-`AgentStep` 提供调用 ID、名称、数字用量和上下文计数。原始工具参数、权限决策、发送协议、
-消息历史及流式回调都留在宿主。工具和回复操作返回真表示有后续步骤，包含 Stop 钩子与排队消息。
-宿主沿用原有轮数、寿命限制和取消策略。
+实现 `Session.start()`、`interrupt()` 和 `dispose()`。启动必须迅速返回，插件管理线程、进程或异步任务，负责模型请求顺序、工具批次、重试、Hook 和停止。中断时终止正在执行的操作，释放时清理资源。结束时在 finally 调用一次 `services.close(error)`，成功传空串。执行开始后不切换内核重跑。
 
-[Fox 插件](../../plugins/fox-runtime/agent_runtimes/fox.py) 使用本地 `fox-runtime` 包。
-从源码更新时用项目的 `uv sync` 同步依赖。每回合由 `AgentEngine.run` 驱动，借助 `BoundTurnPort`
-提交一次宿主操作后再取下一步。对话历史仍由 DriFox 会话库存储。发送投影和工具执行都由宿主完成，Fox 通过运行时观察器给出选择。
+- 配置包含 `session_id`、`turn_id`、`cwd`、`messages`、`tools`、`native`、`temporary` 和会话私有的 `state`。工具定义采用函数名、描述和参数 schema。延迟工具名由主会话的 `deferred` 提供。只可使用本次授权的工具，不能缓存跨轮次的 services。
+- Fox 和 Pi 都调用 `services.complete(messages, tools)` 获得单次推理结果。返回 retry 时由插件决定是否继续。调用 `services.model_info()` 获取模型标识、上下文预算和输出上限。模型服务直接发送实时增量，运行时只需提交一次完整 assistant 事件。
+- 通过 `services.emit(event)` 上报 thinking、reasoning、delta、assistant 和 result。流式文本放在 text 中。assistant 的 calls 按顺序提供 id、name、arguments，每次调用必须配对一个带 id、ok 和 text 的 result，拒绝或失败也要配对。宿主负责历史、投影、事件分发和审批归属。CLI、Qt 和 Web 共用全局会话，按会话 ID 订阅并回应提问与审批。
+- 插件可实现 `prepare_input(prepare)`，安排调用 `prepare(("UserPromptSubmit", "PreUserMessage", "PostUserMessage"))`。在推理前后通过 `services.hook` 调度 PreAssistantMessage 和 PostAssistantMessage。调用工具前先报 assistant，再调用 `services.hook("PreToolUse", {"id": cid})`，尊重 blocked 和 target。只有 native 集合中的目标可以经 `services.authorize(cid, name, args)` 取得一次许可后由插件执行。其余调用通过 `services.invoke(cid, name, args)` 转给 Python、MCP 等工具提供者。执行后调用 PostToolUse，按返回内容回传结果。原生执行需要遵守沙箱、角色和工作目录限制。第三方同名工具沿用其注册实现。
+- 通过 `services.cancelled()` 检查取消，`services.pending()` 领取会话排队消息与 Hook 输出。完成或取消时由运行时触发 Stop，运行时限制续轮次数。审批、提问、取消和新输入均按会话隔离。
+
+[Fox 插件](../../plugins/fox-runtime/agent_runtimes/fox.py) 使用本地 fox-runtime 包的 AgentEngine、HookRegistry 和 create_coding_tools。源码环境用 `uv sync` 同步依赖。可通过[独立回放插件](../../benchmarks/harness/reference_driver.py)对照最小实现。联调至少覆盖交错的两个会话、流式输出、工具失败、审批拒绝、停止与释放。
+
+### 模型服务与供应商适配
+
+运行时选择和模型选择可以分别绑定。前端提交会话选择并展示统一事件，供应商的鉴权、协议、请求序列化和流式解析由模型服务实现。使用 DriFox 模型服务时，单次推理依次使用模型适配器、序列化器、传输和流式解析器。更换供应商无需改动前端或工具注册。
+
+只有运行时显式声明 `prefetch_reads = True` 且工具参数兼容时，才可使用宿主首轮文件预读。Fox 启用预读，Pi 自行决定何时调用原生工具。
+
+Fox 和 Pi 默认共用 DriFox 单次推理服务。Pi 通过 SDK 注册自定义模型提供者，把上下文和原生工具定义传给 services.complete。流式增量直接到会话事件流，完整推理结果回到 Pi 决定工具和下一步。供应商地址和密钥留在模型适配层，无需本地 HTTP 代理。接入其他模型提供者时仍需确认工具调用、图像和推理字段支持情况。
+
+### 运行中的用户插话
+
+桌面插话和 `session.command` 的 `interject` 都校验目标会话、活动请求 `request_id` 和本条消息的 `turn_id`。前两者决定谁能接收，后者用于去重、撤回和预写确认。投递被拒时保留输入。普通排队消息仍在当前任务结束后发送。
+
+每次运行有独立的投递许可。收到插话时，宿主唤醒当前推理的网络读写或退避等待。运行时通过 `services.complete(messages, tools)` 获得新指令下的结果，无需处理内部转向或重新提交旧计划。已显示的半截回答留在对话中并标记为 `_interrupted_by_user`，后续请求跳过它。尚未完成的工具参数不会产生工具调用。恢复时依次处理多条输入，保留附件和用户消息钩子。
+
+运行时应继续在工具批次结束及收尾前调用 `services.pending()`，并按原协议处理调用许可和结果配对。在用户插话时，等待中的工具审批以拒绝结束，宿主在开始执行和授权后复核消息。已启动的外部操作可能继续执行，保留它们的真实结果。主动停止优先于插话。未消费的输入可撤回，关闭时只回收该请求剩余的输入。
+
+接入自有网络连接的运行时仍需自行唤醒其阻塞调用。使用宿主传输时，阻塞读写绑定单次请求控制器，响应归还连接池后解除绑定。验证入口为 `tests/plugins/test_runtime_interjection.py`、`tests/plugins/test_session_protocol_process.py` 和 `tests/ui/test_interjection_flow.py`。指定 `DRIFOX_TEST_PI_PLUGIN` 为本地 Pi 插件目录可同时验证真实 Pi SDK。
 
 ### 团队和原生子代理
 
 模板组队和工具组队都继承发起会话的显式选择。后续加人优先读队长的会话选择。未指定时仍跟随全局，成员可以在自己的会话中单独切换。团队开启新任务时保留各成员的选择。成员身份、队长审批、沙箱、工作目录校验与消息路由继续使用 DriFox 的既有机制。
 
-原生子代理在宿主的工作线程上调用运行时可选的 `delegate(session_id, task_id, role, allowed)` 和 `run_child(turn, grant)`。Fox 为每个子任务运行独立的 `AgentEngine.run`，主任务的许可无法沿用。模型调用、暂停与取消、消息检查点、追问、工具执行与最终回传仍经原端口。子任务仅在内存留存本轮观察数据，不占用主会话的持久化记录和策略样本。第三方自建执行器未实现这些端口时继续自行执行。
+子任务使用同一 create_session 契约，配置增加 role 和可选的 grant。宿主按角色筛选工具并保存检查点。提供者可以实现 delegate(session_id, task_id, role, allowed) 创建委派授权，主任务许可不能沿用。Fox 为子任务创建独立引擎。子任务工具通过受委派的调用端口执行。
+
+### Fox Runtime 的工具并发
+
+Fox 默认并发调度同一次模型回复中的全部工具调用，包含原生命令、文件读写、外部插件和延迟加载的工具。单次调用不额外创建线程。并发批次中的同步操作使用事件循环的线程池，原生命令使用异步子进程。每项单独执行钩子、权限校验和结果配对。界面按实际完成时间更新，历史和下一次模型请求按调用顺序排列。
+
+同一路径的文件读写、共用答复通道的交互、主会话中声明 `ordered_calls` 的同名工具仍按序处理。命令之间以及命令与文件工具之间的依赖无法自动推断，依赖前一步结果时应分轮调用。已启动的同步插件需要自行响应取消。
+
+脚本内部的并行规则见 [脚本调用](../../plugins/system-ptc/README.md)。`tool.read` 的 `dispatch_info(name)` 只返回名称、注册身份和默认脚本并行资格。注册身份随工具换代而变化，资格在执行前重新检查。
 
 ### Fox Runtime 的四项能力
 
-选中 Fox 后四项同时启用。插件在第一次推理之前用 `AgentTurn.bind_audit` 绑定本轮观察器。
-宿主沿用原有的消息显示、工具注册、用户审批与取消逻辑。内置运行时不写 Fox 审计库。
+选中 Fox 后四项同时启用。Fox 会话在第一次推理之前创建本轮观察器。
+宿主负责消息显示、工具注册、沙箱判定、队长审核和授权范围。进入交互审批后，会话连接通过 `permission_service` 取得 `approval_backend` 提供的 `ApprovalBroker`，等待一次决定。不同运行时沿用同一审批机制，审核超时和人工回退由对话服务协调。其它驱动不写 Fox 专属审计库。
+
+每个会话连接单独持有 broker。先注册调用再通知前端，避免快速回复丢失。前端经会话层核实归属、轮次和调用编号，批准、拒绝与取消只有第一个有效。提前停止或子工具超时时撤销挂起请求，拒绝原因只随本次结果返回。原始参数留在宿主内存，不进入审计服务。提问继续使用独立的问答通道，前端可以通过 [session.interaction](capabilities.md) 统一读取并回应两类请求。
 
 | 能力 | 可检查的记录和执行规则 |
 | --- | --- |
@@ -94,7 +113,7 @@ def register(registry):
 
 ### Fox 可选服务与 Hook
 
-从 0.4.0 起，Fox 通过能力池发布下列服务。消费方在自己的清单里逐个声明用到的 ID，前缀统一为 `service.fox-runtime:`。服务可用与当前会话是否选用 Fox 是两件事。读到的是这个会话最近一轮 Fox 的记录，切回内置不会生成新记录。缺少授权、未加载、临时对话、尚未运行或没有匹配任务时，消费方保留原功能。
+从 0.4.0 起，Fox 通过能力池发布下列服务。消费方在自己的清单里逐个声明用到的 ID，前缀统一为 `service.fox-runtime:`。服务可用与当前会话是否选用 Fox 是两件事。读到的是这个会话最近一轮 Fox 的记录，切至其他运行时不会生成新的 Fox 记录。缺少授权、未加载、临时对话、尚未运行或没有匹配任务时，消费方保留原功能。
 
 | 名称 | 用途 |
 | --- | --- |
@@ -145,14 +164,14 @@ DRIFOX_COMMUNITY_SOURCE=/path/to/DriFoxPlugins QT_QPA_PLATFORM=offscreen \
 
 ### 选中 Fox 后自动启用的六项策略
 
-Fox 0.5.0 沿用宿主的会话、模型、审批、工具卡和历史消息。以下行为只在选择了 Fox 的会话内生效。切换回内置后，新回合不读取或写入 Fox 的学习记录。
+Fox 0.5.0 沿用宿主的会话、模型、审批、工具卡和历史消息。以下行为只在选择了 Fox 的会话内生效。切换至其他运行时后，新回合不读取或写入 Fox 的学习记录。
 
 | 方向 | 何时生效 | 边界 |
 | --- | --- | --- |
 | 避免重复执行 | 同一回合并发或连续读取同一小文件时共享快照。相同参数的已失败编辑先核对原文再重试 | 仍检查每次调用的权限、文件身份、当前引用和元数据。只缓存完整普通文本读取，文件不超过 64 KiB，最多 16 项。写入、插话后失效 |
 | 上下文选择 | 在用户明确点名输入的合并、按规则修改等任务里，可先通过工具调度器读取至多 4 个、合计不超过 4096 字节的文件。发送时折叠仍在同一请求里可见的重复结果，保留文件引用 | 只使用用户消息里的明确路径。权限、工具来源、工作区、预算或读取范围不符合时交给原模型循环。模型看到的副本可以变化，原始历史和 UI 仍保留完整结果 |
 | 完成验收 | 匹配到明确的写入或运行测试要求，检查原生工具的回读字节、最后一次改动后的测试摘要与退出码。明确限定单整数时同时检查格式 | 已写入只能证明落盘。格式正确也可能算错。对明确要求保留原返回值的部分 Python 单行条件表达式，写入前额外比较常量分支。不会执行待编辑源码 |
-| 失败纠正 | 识别原文不唯一、快照失效、找不到文件、等值替换等情况，给下一次请求补充处理提示。缺少回执且草稿声称完成时最多要求一次补验 | 普通回复正常流式显示。需要验收时，暂缓发布草稿。补验沿用授权，只能读取、补缺失的目标或运行受支持的测试。已提交的写入不得重放，仍无法证明时提示缺口 |
+| 本轮核对 | 对写入和测试回执进行本地核对，不追加临时纠正提示 | 需要验收时暂缓发布草稿。部分工具失败或被拒时，执行过程保留调用结果，不因附带记忆写入等失败追加通用警告。明确委托的测试步骤按本轮回执核对，只查询帮助、版本、收集用例或没有可信测试摘要的成功命令不能证明通过，未执行或未确认通过时标明缺口，拒绝将未结清测试写为通过；附带测试已有失败回执时也拒绝矛盾的成功声明。仍核对仅回复“已完成”等简短确认，不自动重放操作 |
 | 子 Agent 隔离 | 宿主子任务使用独立工具清单和一次性许可，校验所属会话、任务、角色、工具、参数与目标 | 仍经过原有的沙箱及审批。换目标、重复使用或任务结束后拒绝执行。第三方自建执行器需自行实现隔离 |
 | 历史策略学习 | 比较预读并精简发送副本与由模型选工具两种策略。按工作区、角色、模型配置和任务结构区分样本 | 只更新本机策略记录，不更新模型权重，不修改代码，不从其他项目或模型借用成绩 |
 
@@ -206,7 +225,7 @@ my-engine/
 
 ## 2. `EngineFactory` 契约
 
-`plugins/conversation_engine/contracts/dialogue_engine.py` 定义：
+`plugins/session_backend/contracts/dialogue_engine.py` 定义：
 
 ```python
 @runtime_checkable
@@ -217,7 +236,7 @@ class EngineFactory(Protocol):
 
 | 槽位常量 | 值 | 说明 |
 |---|---|---|
-| `ENGINE_SLOT_UI` | `"ui"` | 主程序 `ChatEngine`（plugins/conversation_engine/core/engines/ui/engine.py） |
+| `ENGINE_SLOT_UI` | `"ui"` | 主程序 `ChatEngine`（plugins/session_backend/core/engines/ui/engine.py） |
 | `ENGINE_SLOT_GATEWAY` | `"gateway"` | 仅保留旧常量。IM 通过 `session.background` 复用宿主会话 |
 
 UI 引擎处理用户发送时，将 `send_message` 收到的 `_turn_id` 透传给 `ChatSession.add_user_message`。该字段随用户消息保存，供历史刻度、撤销和文件更改统计定位提问。没有传入标识时，会话会为新提问分配 UUID。旧消息和书签继续使用原有定位方式。
@@ -263,12 +282,11 @@ class MyEngine(ChatEngine):
             yield chunk
 
 
-def register(registry):
-    registry.register(ClassEngineFactory(ENGINE_SLOT_UI, MyEngine))
+def register(pool):
+    pool["session.engine.register"](ClassEngineFactory(ENGINE_SLOT_UI, MyEngine))
 ```
 
-启动期一次性扫描：插件目录命中 → `register(registry)` 经 `_RegistryProxy`
-强制 `source="plugin:<name>"` 入表。`ChatBackend._deferred_create_engines` 与
+加载器通过 `session.engine.register` 登记实现，来源固定为 `plugin:<name>`。`ChatBackend._deferred_create_engines` 与
 `IsolatedContext.create_chat_engine` 通过 `create_engine_for_slot("ui", ChatEngine, ...)`
 拿到实例 —— 无插件时直接 `ChatEngine(...)`，行为不变。
 
@@ -278,7 +296,7 @@ def register(registry):
 
 引擎 / 长任务插件拿到 `ctx["services"]` 后，可以（且推荐）经
 `services["conversation_stack"]()` 拿到对话执行栈工厂，按契约产 `ConversationCore`
-/ `ConversationExecutor`，不再 `from plugins.conversation_engine.core.conversation import ...` 做模块级
+/ `SessionExecution`，不再 `from plugins.session_backend.core.conversation import ...` 做模块级
 deep import：
 
 ```python
@@ -288,17 +306,17 @@ core = stack.create_core(policy=..., tools=..., config=...)
 executor = stack.create_executor(core=core, permission=...)
 ```
 
-契约声明见 `plugins/conversation_engine/contracts/conversation_stack.py`（`ConversationStackFactory`
+契约声明见 `plugins/session_backend/contracts/conversation_stack.py`（`ConversationStackFactory`
 Protocol，`create_core` / `create_executor` 签名），`tests/plugins/test_conversation_stack_contract.py`
-防签名漂移。`EngineHost` Protocol（`plugins/conversation_engine/contracts/engine_host.py`）的
+防签名漂移。`EngineHost` Protocol（`plugins/session_backend/contracts/engine_host.py`）的
 `conversation_stack()` 方法已声明，插件作者以 Protocol 为准做静态类型检查。
 
-**为什么走 services**：避免插件 `import plugins.conversation_engine.core.conversation.*` 把主程序内部
+**为什么走 services**：避免插件 `import plugins.session_backend.core.conversation.*` 把主程序内部
 模块绑死——主程序对话栈重构 / 内部类迁移时插件不必跟改；同时便于主程序统一
 注入（如未来按窗口 / SessionLease 限定栈实例）。
 
 **autoloop 已消费**：详见 `drifox-plugins2/plugins/autoloop/autoloop_core/worker.py`
-与 `adapter.py`，撤掉了 `ConversationCore` / `ConversationExecutor` 两类模块级
+与 `adapter.py`，撤掉了 `ConversationCore` / `SessionExecution` 两类模块级
 import，改为栈工厂调用。
 
 ---
@@ -357,8 +375,8 @@ class MyFactory:
         return ChatEngine(**kwargs, _extra_marker="my-engine")
 
 
-def register(registry):
-    registry.register(MyFactory())
+def register(pool):
+    pool["session.engine.register"](MyFactory())
 ```
 
 ### 5.2 多槽位
@@ -368,7 +386,7 @@ def register(registry):
 
 | 槽位 | 创建入口 | fallback 内置类 |
 |---|---|---|
-| `ui` | `ChatBackend._deferred_create_engines` / `IsolatedContext.create_chat_engine` | `plugins.conversation_engine.core.engines.ui.ChatEngine` |
+| `ui` | `ChatBackend._deferred_create_engines` / `IsolatedContext.create_chat_engine` | `plugins.session_backend.core.engines.ui.ChatEngine` |
 未来新增槽位（如独立流式引擎）会在 `dialogue_engine.py` 加新常量 +
 `engine_registry.create_engine_for_slot` 多分支，插件按需切换 `factory.id`。
 
@@ -388,19 +406,16 @@ def register(registry):
 ### 5.5 kwargs 契约
 
 `create_engine_for_slot("ui", ChatEngine, **kwargs)` 的 kwargs 与
-`ChatEngine.__init__` 完全一致。当前主程序两个调用点（`backend.py` /
-`isolated_context.py`）传入的字段：
+`ChatEngine.__init__` 完全一致。当前主程序唯一调用点（`backend.py`）传入的字段：
 
 | kwargs | 来源 | 说明 |
 |---|---|---|
-| `session_manager` | `ChatBackend` / `IsolatedContext` | 会话管理器（必填） |
+| `session_manager` | `ChatBackend` | 会话管理器（必填） |
 | `get_model_config` | 同上 | 模型配置回调 |
-| `tool_executor` | 同上 | 工具执行器（必填，400ms 批延迟创建） |
+| `tool_resources` | 同上 | 宿主绑定的会话工具资源，插件使用 `engine.stack` 时由工厂注入 |
 | `agent_manager` | 同上 | Agent 管理器 |
-| `get_chat_cards` | `ChatBackend` | 聊天卡片上下文；`IsolatedContext` 传 `None` |
-| `get_memory_context` | `IsolatedContext` | 记忆上下文；`ChatBackend` 不传 |
-| `worker_callbacks` | `IsolatedContext` | 流式回调；`ChatBackend` 走 `_flush_pending_engine_callbacks` |
-| `api_mode` | `IsolatedContext` | API 模式开关 |
+| `get_chat_cards` | `ChatBackend` | 从可选文本回调构建卡片上下文，未提供时返回空字符串 |
+| `worker_callbacks` | `ChatBackend` | 走 `_flush_pending_engine_callbacks`（本地 API 已改经会话服务驱动 `ChatBackend`） |
 | `backend` | `ChatBackend` | 后端引用 |
 
 替换类的 `__init__` 必须接受这些 kwargs（多余的用 `**kwargs` 兜底或显式 `super().__init__(**kwargs)`）。
@@ -439,7 +454,9 @@ def register(registry):
 
 主对话和子代理在下一次调用内置传输器时检查系统和环境代理设置。代理地址或绕过列表发生变化时，旧连接池会关闭。同一端口切换节点后，如果发生可重试的网络错误，也会重新建连。正在传输的请求不会因为代理切换而自动重发。
 
-主对话最多发送三次，含首发、鉴权刷新和参数降级。网络故障后的 TCP 连接和 TLS 握手各最多等待 10 秒，首发和模型响应读取超时不变。Qt 重试条先显示退避倒计时，再显示本次重试已用时间。切回后台会话会恢复当前进度。若显示“代理连接失败（503）”，表示代理未能建立到目标的隧道，应检查代理线路。
+主对话和子代理每次模型请求最多发送 6 次（首发 + 最多 5 次重试），鉴权刷新和参数降级也占用发送次数；重发和退避共用 600 秒总时限。收到成功响应头后，遇到 `RemoteProtocolError`（例如 `incomplete chunked read`）或 `ReadError` 会重新发送当前请求，不是从断点续传，服务商可能再次计费。读取超时、主动停止、配额耗尽不因此重发，上传超时仍最多补发一次。
+
+网络故障后的 TCP 连接和 TLS 握手各最多等待 10 秒，首发和模型响应读取超时不变。Qt 重试条先显示退避倒计时，再显示本次重试已用时间。切回后台会话会恢复当前进度。若显示“代理连接失败（503）”，表示代理未能建立到目标的隧道，应检查代理线路。
 
 ## 上下文插件如何组合
 
@@ -448,6 +465,8 @@ def register(registry):
 同时启用内置上下文处理和会话上下文管理插件时，工具结果入库先执行通用规范化和长结果落盘，再按单条预算裁剪工具输出。`replaces` 仅在该层生效时替换内置 JSON 骨架化和截断，避免同一结果被重复处理。发送和用量预览共用历史压缩及消息规范化，只有发送可以请求模型摘要。
 
 压缩后的会话会保存最近一次完成回复时的输入用量、计量范围和原文指纹。续问时先校验模型、系统提示、工具预算及已计量的消息，匹配后以服务端输入用量加新增消息估算判断压缩线。缺少有效计量时按重放摘要后的消息估算。超过硬预算时仍需收缩。前置步骤补齐或过滤工具消息时，压缩层与原始会话分别校验各自的消息范围。
+
+上下文圆环在工具批次完成、思考或正文流入时按秒合并刷新。后端只读当前会话的运行时快照，完整工具批次参与上下文投影，尚未提交的流式片段只计入返回副本。等待审批时不轮询。圆环展示已用上下文占有效窗口的比例，和页脚的本轮输出量分开统计。
 
 上下文圆环和用量钩子只展示已经生效的压缩结果。历史压缩插件收到 `view.replay_only` 时应仅复用有效检查点，不能提前生成下一轮摘要。设置页试跑仍可预览压缩效果。百分比压缩线按原始窗口计算，圆环占比按有效窗口计算。
 
@@ -460,6 +479,10 @@ def register(registry):
 历史记录视图会从会话压缩检查点生成一条只用于展示的折叠卡片，区分模型摘要、本地摘录与仅保留近期上下文，并显示收纳的旧消息数。该卡片不写入会话原文，也不会作为新消息发送给模型。执行过程中的压缩状态行会显示正在生成或最终采用摘要的模型名。
 
 统一会话服务在接受 `run_finished` 或 `run_stopped` 终态后，通过 UI 事件总线发布 `session:turn_ended`，载荷含 `session_id`、请求对应的 `turn_id`、`reason`、`ok` 与错误摘要。请求 ID 不匹配的迟到事件和队列丢弃通知不触发该事件。
+
+Handoff 正文由执行端按来源会话和请求 ID 暂存，每轮只接受一次。只有匹配请求成功结束，才将交接动作发送给目标窗口。停止时先标记取消，再调用运行时的停止方法，防止同步返回的结束信号误发交接。失败、取消或删除会话时丢弃正文。后台目标会话的启动钩子执行后，回执会带回注入后的消息，供前端保存历史，当前会话保持不变。
+
+`session.invalidate` 在执行端清除指定会话或所有会话的系统提示词缓存，包括后台运行器仍在持有的会话。
 
 `session.history` 能力提供 `message_window(session_id, before_index, limit, content_limit)`。新消息日志按位置索引重放消息引用，只查询窗口内的正文对象和附加字段，返回 `message_index`、带位置的 `message_id`、`has_more_before` 与下一页游标。带位置的 ID 能区分相同内容的重复消息，在当前转录版本内可精确寻址。旧版整块消息记录继续走兼容读取路径。该接口是有限页读取基础，现有完整会话编辑和恢复链尚未切换到分页会话模型。
 
@@ -517,7 +540,7 @@ def preview_sample(self, stage):
 
 支持请求观察的通道在同一进程内按会话对比最近两次有用量回执的请求。可在 `token_usage.cache_prefix` 或 `[PromptCache]` 日志中查看变化。`append` 表示只追加内容，`route`、`tools`、`system`、`history` 分别标记模型或服务配置、工具、系统指令、历史内容的变化。`first` 表示本次没有比较基准，`partial` 表示超过了 4096 条历史的比较上限。指纹只在进程内保留，诊断字段不含提示词正文和认证信息。前缀一致也可能因服务端缓存状态而未命中。
 
-Anthropic 官方 API 和 Claude 订阅直连 `api.anthropic.com` 时，默认使用 5 分钟提示缓存。工具定义、系统提示和当前输入末尾分别设置断点。若本轮有临时提示（如工具推荐），还会在第一条临时提示前设置断点，便于下一轮移除提示后复用历史。其他情况优先保留上一条 user 消息的末块，包括工具结果。兼容端点沿用原有策略，显式关闭「提示缓存」后不发断点。
+Anthropic 官方 API 和 Claude 订阅直连 `api.anthropic.com` 时，默认使用 5 分钟提示缓存。工具定义、系统提示和当前输入末尾分别设置断点。另一个断点优先保留上一条 user 消息的末块，包括工具结果。兼容端点沿用原有策略，显式关闭「提示缓存」后不发断点。
 
 排查时先看 `token_usage.cache_prefix.breakpoints`。它记录 Anthropic 最后一次实际发送的显式断点数，0 表示未发送断点（例如端点拒绝后降级重试）。超过 4096 条历史时省略这个字段。`change` 中的 `thinking` 表示思考配置或强度发生变化。再对照 `interval_s`、`cache_read` 和 `cache_write_5m`，判断是否间隔过长、输入有变化，或本次新增内容较多。首轮写入和后续读取分开计数。断点可匹配的范围、最短前缀和有效期见 [Anthropic 提示缓存说明](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)。
 
@@ -546,19 +569,41 @@ SQLite 引擎实现 `SessionStreamCapability.append_stream_part(session_id, fiel
 
 | 文件 | 职责 |
 |---|---|
-| `plugins/conversation_engine/contracts/dialogue_engine.py` | `EngineFactory` Protocol + `ClassEngineFactory` + `ENGINE_SLOT_UI` |
-| `plugins/conversation_engine/registries/engine_registry.py` | `EngineRegistry` + `create_engine_for_slot`（含 isinstance 安全网） |
+| `plugins/session_backend/contracts/dialogue_engine.py` | `EngineFactory` Protocol + `ClassEngineFactory` + `ENGINE_SLOT_UI` |
+| `plugins/session_backend/registries/engine_registry.py` | `EngineRegistry` + `create_engine_for_slot`（含 isinstance 安全网） |
 | `plugins/extension_host/loaders/runtime_component_loader.py` | `_make_engine_loader` + `ensure_engine_watcher`（五类运行时组件统一入口） |
 | `plugins/extension_host/builtin_reloaders.py` | `_reload_engines`（删除/更新路径） |
-| `plugins/conversation_engine/core/engines/ui/engine.py` | 内置 `ChatEngine`（替换类的基类） |
-| `plugins/conversation_engine/core/conversation/backend.py` | `ChatBackend._deferred_create_engines`（工厂化创建点之一） |
-| `plugins/integrations/local_service/isolated_context.py` | `IsolatedContext.create_chat_engine`（工厂化创建点之二） |
+| `plugins/session_backend/core/engines/ui/engine.py` | 内置 `ChatEngine`（替换类的基类） |
+| `plugins/session_backend/core/conversation/backend.py` | `ChatBackend._deferred_create_engines`（工厂化创建点） |
 | `plugins/foundation/utils/config.py` | 引擎槽位相关 `ConfigItem` 预留（当前无选择 UI，见 §7） |
 | `drifox-zero/drifox_zero/kernel.py` | `KNOWN_COMPONENTS` / `COMPONENT_ORDER` 含 `engines` 登记 |
-| `plugins/conversation_engine/contracts/engine_host.py` | `EngineHost` Protocol（`ctx["services"]` 19 键的语义锚点，含 `conversation_stack` / `get_provider_config`） |
-| `plugins/conversation_engine/contracts/conversation_stack.py` | `ConversationStackFactory` Protocol（`create_core` / `create_executor`） |
+| `plugins/session_backend/contracts/engine_host.py` | `EngineHost` Protocol（`ctx["services"]` 19 键的语义锚点，含 `conversation_stack` / `get_provider_config`） |
+| `plugins/session_backend/contracts/conversation_stack.py` | `ConversationStackFactory` Protocol（`create_core` / `create_executor`） |
 | `plugins/qt_frontend/main_widget.py` | `_build_ui_services()` 注入 services dict（含 `conversation_stack` 入口） |
 | `tests/plugins/test_e2e_engine_plugin.py` | 端到端测试（扫描/替换/安全网/卸载） |
 | `tests/plugins/test_engine_registry.py` | 注册表单测（register/unregister/create_engine_for_slot） |
 | `tests/plugins/test_engine_host_contract.py` | `EngineHost` 契约守卫（含 `conversation_stack` 服务满足 `ConversationStackFactory`） |
 | `tests/plugins/test_conversation_stack_contract.py` | `ConversationStackFactory` 契约单测（防签名漂移） |
+
+## 运行时观测
+
+运行时插件通过 `runtime.register` 注册驱动。管理插件 `runtime_service` 在执行开始时绑定驱动的 `id` 和 `label`。查询键为 `session_id` 和消息的 `message_turn_id`，缺少后者时采用执行 `turn_id`。同一会话中不同轮次可以属于不同驱动。
+
+| UI 能力 | 返回值 |
+| --- | --- |
+| `runtime.turn.metrics(session_id, turn_id)` | 当前或已归档的轮次快照，找不到时返回 `None` |
+| `runtime.turn.describe(session_id, turn_id)` | 本轮 `runtime_id`、`runtime_label`、`status` |
+| `runtime.turn.subscribe(session_id, turn_id, callback)` | 返回退订函数，运行时请求、流式用量更新、助手输出落定、权限检查、工具结果和终态触发快照推送。收到终态或插件作用域释放时自动断开 |
+| `runtime.session.metrics(session_id, *, exclude_turn_id=None)` | 合并当前运行、近期缓存与通用存档，按消息轮次去重。含运行时列表、轮次、请求、累计输出、美元费用、工具、失败工具和权限检查数。可排除已经订阅的轮次 |
+
+按需在清单中申请上述能力。流式消费者先订阅再读初始快照，按 `revision` 忽略迟到的结果。回调只应投递通知，避免阻塞推理。正文增量仍走会话事件流。示例见 [runtime-insights](../../plugins/runtime-insights/README.md)。
+
+使用统一模型服务和标准助手、工具事件的驱动无需额外实现。`context` 中 `sends` 统计逻辑请求，`last_request_tokens` 为最后一次输入，`limit` 为上下文预算，`output_tokens` 为整轮输出，`input_is_estimate` 和 `output_is_estimate` 标记估算。`ttft_ms` 为首次有效首字延迟，`timed_tokens` 和 `generation_ms` 只累加有有效计时的请求。`evidence.results` 和 `evidence.failed` 记录工具结果与失败数，`permissions.requested` 包含自动权限检查。
+
+流式用量是单次请求内的累计值。`request_output_tokens` 是本次请求的实测输出，已包含在本轮 `output_tokens` 中。`measured_input_tokens` 是最近一次实测输入。上下文圆环采用实测输入，自动压缩仍可使用含未发送增量的 `projected_tokens`。
+
+单次请求可在 `usage` 中提供 `cost_usd`，明确上报的金额同时标注 `cost_reported=true`。模型层按供应商目录和缓存用量计算的金额属于估算。轮次的 `context` 和会话汇总都提供 `cost_usd`、`cost_is_estimate`、`priced_requests` 和 `unpriced_requests`。无计价请求时不显示零费用。流式快照只合并最新累计值，结算时计入一次。消息的 `token_usage.turn_cost` 保留截至该条回复的本轮累计金额，历史页脚直接取最后一条。
+
+自有推理可在 `assistant` 事件上报 `usage`、`limit`、`ttft_ms`、`elapsed_ms`。驱动可选实现 `get_turn_metrics(session_id, turn_id)` 在收尾时补齐公共端口缺失的标准计数。迁移前已有独立存档的驱动可实现 `get_archived_turn_metrics(session_id, turn_id)`，仅在通用记录缺失时精确回读单轮，不参与会话总计。两种方法均返回上表的快照结构或 `None`，不接受驱动覆盖轮次归属、终态或传入审计原文。
+
+`runtime_bridge` 通过 `runtime.metrics_archive` 契约保存脱敏投影，临时会话只留在有界内存缓存。存档键使用会话和轮次标识的摘要，不保存消息、参数、授权、异常正文或密钥。

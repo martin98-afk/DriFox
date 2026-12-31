@@ -200,6 +200,22 @@ def fetch_copilot_token(github_token: str, timeout: float = DEFAULT_TIMEOUT) -> 
     return data
 
 
+def _open_browser(url: str) -> bool:
+    """打开授权页：优先走宿主浏览器打开能力，不可用时回退系统浏览器。"""
+    try:
+        from drifox_zero.sdk import caps_for
+
+        handler = caps_for("browser.open", plugin="system-providers", surface="ui")
+        if handler is not None and handler(url):
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(webbrowser.open(url))
+    except Exception:
+        return False
+
+
 def login(
     timeout_sec: float = LOGIN_TIMEOUT, open_browser: bool = True, cancel_event: Any = None
 ) -> Dict[str, Any]:
@@ -218,7 +234,7 @@ def login(
         f"{verification_uri}?user_code={urllib.parse.quote(user_code)}"
     )
     if open_browser:
-        webbrowser.open(verification_uri_complete)
+        _open_browser(verification_uri_complete)
     _copy_to_clipboard(user_code)
     github_token = poll_access_token(flow.get("device_code", ""), timeout_sec=timeout_sec, cancel_event=cancel_event)
     return {"github_token": github_token, "user_code": user_code, "verification_uri": verification_uri_complete}

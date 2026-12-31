@@ -29,12 +29,17 @@ from ....qt.controls import ScrollArea, TransparentToolButton
 from ....dependencies import command_parser
 from ....ui_plugin_registry import UIPluginRegistry
 from ....dependencies import base_state
-from ....utils.design_tokens import CardStyles, Colors, font_size_css, get_unified_scrollbar_style, make_scroll_content_opaque
+from ....utils.design_tokens import Colors, font_size_css, make_scroll_content_opaque
 from ....utils.scroll_tuning import install_fast_wheel
+from ....utils.theme_manager import is_light_theme
+from ....utils.theme_style import apply_theme_qss
 from ....utils.appearance import get_font_family_css, get_icon
 from ....dependencies import base_resources
 from ..card_container import CardContainer
+from .command_skills import browse_skills, command_catalog, plugin_icon, skill_search_terms
+from .completion_panel import CompletionPanel
 from .completion_row import CompletionKey, CompletionRow
+from ...command_filters import category_suggestions, parse_type_filter
 from ...elided_label import _ElidedLabel
 
 ITEM_HEIGHT = 36  # 每个 item 高度
@@ -44,6 +49,7 @@ MAX_VISIBLE_ITEMS = 8  # 最多同时显示 item 数
 # 置顶状态存 app_state.json 的 command_pins 键（元素为 "type:name" 复合键），
 # 与历史会话卡置顶同范式：置顶项排在列表最前，独立分区，图标常显。
 PIN_STATE_KEY = "command_pins"  # AppState 存储键
+_NAVIGATION_TYPES = ("skill_group", "category")
 
 
 def _pin_key(item: Dict[str, str]) -> str:
@@ -247,13 +253,12 @@ class CommandItemWidget(CompletionRow):
     hovered = pyqtSignal(object)  # 鼠标悬停时发射自身引用
     pinToggled = pyqtSignal(object)  # 置顶按钮点击时发射自身引用（点击按钮不触发执行）
 
-    def __init__(self, item_data: Dict[str, str], query: str, parent=None):
+    def __init__(self, item_data: Dict[str, str], query: str, parent=None, *, pins=None):
         super().__init__(parent)
-        self._data = item_data
-        self._query = query
         self.setFixedHeight(ITEM_HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
         self._setup_ui()
+        self.reuse(item_data, query, pins=pins)
 
     def _setup_ui(self):
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -278,8 +283,7 @@ class CommandItemWidget(CompletionRow):
         layout.addWidget(self._name_label)
 
         # 描述标签（Elided，空间不够时省略，仅技能显示描述）
-        desc = self._data.get("description", "")
-        self._desc_label = _ElidedLabel(desc)
+        self._desc_label = _ElidedLabel(elide_mode=Qt.ElideRight)
         self._desc_label.setObjectName("descLabel")
         self._desc_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._desc_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -317,30 +321,18 @@ class CommandItemWidget(CompletionRow):
         self._tag_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._tag_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
         layout.addWidget(self._tag_label)
-        self._update_tag_visibility()
 
-        # 快捷键文本（仅 command 类型且有快捷键时显示）
-        # UI 插件命令不显示快捷键
-        shortcut = self._data.get("shortcut", "")
-        item_type = self._data["type"]
-        is_ui_plugin = item_type == "command" and self._data.get("subtype") == "ui_plugin"
-        if item_type == "command" and shortcut and not is_ui_plugin:
-            self._shortcut_label.setText(shortcut)
-            self._shortcut_label.setVisible(True)
-        else:
-            self._shortcut_label.setVisible(False)
-
-        self._apply_style()
-        self._update_display()
-        self._refresh_pin_state()
-
-    def _refresh_pin_state(self):
+    def _refresh_pin_state(self, pins=None):
         """按当前数据 + AppState 同步置顶状态与按钮显隐
 
         显隐策略（与历史会话卡同范式）：已置顶常显；未置顶仅 hover 浮现。
         未置顶且非 hover 时隐藏按钮，保留占位以免描述在鼠标经过时反复缩放。
         """
-        self._pinned = _pin_key(self._data) in get_pinned_keys()
+        if self._data["type"] in _NAVIGATION_TYPES:
+            self._pinned = False
+            self._pin_btn.hide()
+            return
+        self._pinned = _pin_key(self._data) in (get_pinned_keys() if pins is None else pins)
         # 已置顶显示带右下划线的「取消置顶」图标，直观表达「点击=取消」
         self._pin_btn.setIcon(get_icon("取消置顶" if self._pinned else "置顶"))
         self._pin_btn.setToolTip("取消置顶" if self._pinned else "置顶")
@@ -350,14 +342,15 @@ class CommandItemWidget(CompletionRow):
         self.pinToggled.emit(self)
 
     def _sync_hint(self):
-        self._enter.set_action()
         item_type = self._data["type"]
+        self._enter.setVisible(item_type != "skill_group")
+        self._enter.set_action()
         is_ui_plugin = item_type == "command" and self._data.get("subtype") == "ui_plugin"
 
         # 标签颜色（根据类型 + 选中状态）
         if is_ui_plugin:
             tag_fg = Colors.TAG_GREEN if not self._selected else Colors.TAG_GREEN_TEXT
-        elif item_type == "skill":
+        elif item_type in ("skill", "skill_group"):
             tag_fg = Colors.TAG_ACCENT if not self._selected else Colors.TAG_ACCENT_TEXT
         elif item_type == "agent":
             tag_fg = Colors.TAG_PURPLE if not self._selected else Colors.TAG_PURPLE_TEXT
@@ -398,31 +391,21 @@ class CommandItemWidget(CompletionRow):
             self.setStyleSheet(sheet)
         self._sync_hint()
 
-    @staticmethod
-    def _all_highlight_queries(text: str, query: str) -> List[str]:
-        """从多关键字 query 中提取所有能匹配到 text 的关键字"""
-        if not query or not text:
-            return []
-        text_lower = text.lower()
-        if query.lower() in text_lower:
-            return [query]
-        found = []
-        for or_term in query.split("|"):
-            or_term = or_term.strip()
-            if not or_term:
-                continue
-            for and_part in or_term.split("&"):
-                and_part = and_part.strip()
-                if and_part and and_part.lower() in text_lower and and_part not in found:
-                    found.append(and_part)
-        return found
-
-    def _update_display(self, *, update_icon=True):
-        """更新名称显示（含多关键字查询高亮）
-
-        注意：display_text 中的 & < > " 等字符须 html.escape，
-        否则混入 HTML 会破坏渲染导致卡片消失。
-        """
+    def _update_icon(self):
+        if self._data.get("parent_group"):
+            self._icon.clear()
+            self._icon.setFixedWidth(30)
+            return
+        self._icon.setFixedWidth(18)
+        if self._data["type"] == "category":
+            self._icon.setPixmap(get_icon(self._data["icon"]).pixmap(16, 16))
+            return
+        path = self._data.get("icon_light" if is_light_theme() else "icon_dark")
+        if path:
+            pixmap = plugin_icon(path).pixmap(16, 16)
+            if not pixmap.isNull():
+                self._icon.setPixmap(pixmap)
+                return
         name = self._data["name"]
         icon = {
             "branch": "分支",
@@ -435,62 +418,94 @@ class CommandItemWidget(CompletionRow):
             "project_selector": "folder",
             "settings": "setting",
             "share": "share-2",
-        }.get(name, "plug" if self._data.get("subtype") == "ui_plugin" else "shell")
-        if update_icon:
-            self._icon.setPixmap(get_icon(icon).pixmap(16, 16))
-        display_name = self._data.get("display_name", name)
+        }.get(name, "shell")
+        if self._data.get("subtype") == "ui_plugin":
+            icon = "plug"
+        icon = {
+            "skill": "技能",
+            "skill_group": "技能",
+            "agent": "智能体",
+            "prompt": "message-square-text",
+        }.get(self._data["type"], icon)
+        self._icon.setPixmap(get_icon(icon).pixmap(16, 16))
+
+    @staticmethod
+    def _highlighted_html(text: str, query: str) -> str:
+        """先在原文定位再逐段转义，避免把 amp、quot 等颜色标记插进 HTML 实体。"""
+        terms = CompletionRow._all_highlight_queries(text, query)
+        if not terms:
+            return html.escape(text)
+        folded = text.lower()
+        # 少数 Unicode 字符转小写后会展开成多个码点，需要映射回原字符位置。
+        indices = None
+        if len(folded) != len(text):
+            indices = [index for index, char in enumerate(text) for _ in char.lower()]
+        spans = []
+        for term in terms:
+            lower = term.lower()
+            start = folded.index(lower)
+            end = start + len(lower)
+            if indices is not None:
+                start, end = indices[start], indices[end - 1] + 1
+            spans.append((start, end))
+        merged = []
+        for start, end in sorted(spans):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+            else:
+                merged.append((start, end))
+        parts = []
+        previous = 0
+        for start, end in merged:
+            parts.append(html.escape(text[previous:start]))
+            parts.append(
+                f'<span style="color: {Colors.SEARCH_HIGHLIGHT}; font-weight: bold;">{html.escape(text[start:end])}</span>'
+            )
+            previous = end
+        parts.append(html.escape(text[previous:]))
+        return "".join(parts)
+
+    def _update_display(self, *, update_icon=True):
+        """更新名称显示（含多关键字查询高亮）
+
+        注意：display_text 中的 & < > " 等字符须 html.escape，
+        否则混入 HTML 会破坏渲染导致卡片消失。
+        """
+        name = self._data["name"]
         item_type = self._data["type"]
-        display_text = f"/{display_name}" if item_type == "command" else display_name
+        if update_icon:
+            self._update_icon()
+            self._name_label.setMinimumWidth(
+                self._name_label.fontMetrics().horizontalAdvance("#prompt  ") if item_type == "category" else 0
+            )
+        display_name = self._data.get("display_name", name)
+        title = self._data.get("title") or display_name
+        display_text = f"/{display_name}" if item_type == "command" else title
         query = self._query
 
-        # 先 HTML 转义纯文本，防止 & 等字符破坏 HTML 渲染
-        safe_text = html.escape(display_text)
-
-        if query:
-            hls = self._all_highlight_queries(display_text, query)
-            if hls:
-                # 在 safe_text（已 escape）中定位每个关键字，从原文一次构建 HTML
-                lower_safe = safe_text.lower()
-                spans = []
-                for hl in hls:
-                    escaped_hl = html.escape(hl)
-                    lower_hl = escaped_hl.lower()
-                    idx = lower_safe.find(lower_hl)
-                    if idx >= 0:
-                        spans.append((idx, idx + len(escaped_hl)))
-                if spans:
-                    spans.sort()
-                    merged = [spans[0]]
-                    for s in spans[1:]:
-                        if s[0] <= merged[-1][1]:
-                            merged[-1] = (merged[-1][0], max(merged[-1][1], s[1]))
-                        else:
-                            merged.append(s)
-                    # 从 safe_text 一次构建：普通部分直接拼接，匹配部分加 <span>
-                    parts = []
-                    pos = 0
-                    for start, end in merged:
-                        if pos < start:
-                            parts.append(safe_text[pos:start])
-                        parts.append(
-                            f'<span style="color: {Colors.SEARCH_HIGHLIGHT}; font-weight: bold;">'
-                            f"{safe_text[start:end]}</span>"
-                        )
-                        pos = end
-                    if pos < len(safe_text):
-                        parts.append(safe_text[pos:])
-                    self._name_label.setText("".join(parts))
-                else:
-                    self._name_label.setText(safe_text)
-            else:
-                self._name_label.setText(safe_text)
-        else:
-            self._name_label.setText(safe_text)
+        self._name_label.setText(self._highlighted_html(display_text, query))
 
         # 描述标签也应用多关键字搜索高亮
         desc = self._data.get("description", "")
+        brief = self._data.get("short_description")
+        if brief and not (query and self._all_highlight_queries(desc, query)):
+            desc = brief
+        if item_type == "category":
+            desc = self._data["label"].ljust(5, "　") + desc
+        if item_type == "skill":
+            parts = []
+            if title != display_name:
+                parts.append(display_name)
+            if category := self._data.get("category"):
+                parts.append(category)
+            elif query and (source := self._data.get("plugin_title")) and source not in (title, display_name):
+                parts.append(source)
+            desc = "  ·  ".join(filter(None, [*parts, desc]))
         hls = self._all_highlight_queries(desc, query)
         self._desc_label.set_highlighted_text(desc, hls, Colors.SEARCH_HIGHLIGHT if hls else "")
+        # 宿主限制补全面板高度时不显示独立气泡，短说明仍可悬停查看全文。
+        full = self._data.get("description", "")
+        self.setToolTip(f"<qt>{html.escape(full)}</qt>" if brief and full and brief != full else "")
 
     def _update_tag_visibility(self):
         """根据 item 类型和 subtype 更新标签文本和可见性"""
@@ -498,6 +513,9 @@ class CommandItemWidget(CompletionRow):
         is_ui_plugin = item_type == "command" and self._data.get("subtype") == "ui_plugin"
         if is_ui_plugin:
             self._tag_label.setText("UI")
+            self._tag_label.setVisible(True)
+        elif item_type == "skill_group":
+            self._tag_label.setText(f"{self._data['count']} 个技能  {self._data['arrow']}")
             self._tag_label.setVisible(True)
         elif item_type == "skill":
             self._tag_label.setText("技能")
@@ -522,7 +540,7 @@ class CommandItemWidget(CompletionRow):
             self._query = query
             self._update_display(update_icon=False)
 
-    def reuse(self, item_data: dict, query: str):
+    def reuse(self, item_data: dict, query: str, *, pins=None):
         """复用 widget，重置状态并更新数据
 
         防止前一次鼠标悬停/选中状态残留到新生命周期。
@@ -545,11 +563,19 @@ class CommandItemWidget(CompletionRow):
         else:
             self._shortcut_label.setVisible(False)
         self._apply_style()
-        self._refresh_pin_state()
+        self._refresh_pin_state(pins)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._data.get("parent_group"):
+            painter = QPainter(self)
+            painter.setPen(_qcolor_from_rgba(Colors.DIVIDER_COLOR))
+            painter.drawLine(20, 0, 20, self.height())
+            painter.end()
 
     def enterEvent(self, event):
         self._hovered = True
-        self._pin_btn.setVisible(True)  # hover 浮现置顶按钮
+        self._pin_btn.setVisible(self._data["type"] not in _NAVIGATION_TYPES)
         # hover 即选中：通知父卡片同步选中索引到此 widget
         self.hovered.emit(self)
         super().enterEvent(event)
@@ -736,20 +762,28 @@ class ValueItemWidget(CompletionRow):
         layout.setContentsMargins(12, 0, 12, 0)
         layout.setSpacing(0)
 
-        self._text_label = QLabel(self._value)
+        self._text_label = _ElidedLabel(self._value)
         self._text_label.setObjectName("valueLabel")
         self._text_label.setTextFormat(Qt.PlainText)
         self._text_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self._text_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        layout.addWidget(self._text_label)
+        self._text_label.setMinimumWidth(0)
+        layout.addWidget(self._text_label, 1)
+        self._tab_hint = CompletionKey(self, 38)
+        layout.addWidget(self._tab_hint)
 
         self._apply_style()
+
+    def set_selected(self, selected: bool, *, animate=True):
+        if self._selected != selected:
+            super().set_selected(selected, animate=animate)
+            self._tab_hint.set_action(tab=True)
 
     def bind(self, entry, selected: bool):
         self._value, self._description = _split_value_entry(entry)
         self._text_label.setText(self._value)
         self._selected = selected
         self._sync_selection()
+        self._tab_hint.set_action(tab=True)
 
     def _apply_style(self):
         self._text_label.setStyleSheet(
@@ -780,10 +814,11 @@ class ValueItemWidget(CompletionRow):
         return self._description
 
 
-class CommandCard(QWidget):
+class CommandCard(CompletionPanel):
     """斜杠命令卡片"""
 
     commandSelected = pyqtSignal(str, str)  # name, display_type（"command"/"prompt"/"agent"/"skill"/""）
+    categorySelected = pyqtSignal(str)  # 只回填筛选前缀，保持输入框可编辑
     dismissed = pyqtSignal()  # 卡片被关闭
     parameterSelected = pyqtSignal(str, str)  # param_name, param_type — 参数项被点击
     parameterDeselected = pyqtSignal(str, str)  # param_name, param_type — 已激活参数被再次点击（取消选中）
@@ -799,6 +834,7 @@ class CommandCard(QWidget):
         self._ui_cmds_version: int = -1
         # 动态技能源缓存维度：workdir 变化（切标签页/项目）即置脏
         self._cache_workdir: str = ""
+        self._expanded_plugin = ""
         self._filtered_items: List[Dict[str, str]] = []
         self._pinned_keys: set = set()  # 置顶键集合（load_items 时从 AppState 刷新）
         self._selected_index = 0
@@ -821,7 +857,6 @@ class CommandCard(QWidget):
         self._group_starts: list[int] = []
         self._rendered_pins: frozenset[str] = frozenset()
         self._rendered_items = None  # 上次排布的条目引用，目录刷新后重新绑定
-        self._dummy_item: Dict[str, str] = {"name": "", "description": "", "type": "command"}
         self._bound_content_width: int = -1  # 上次同步给池 widget 的内容宽度（宽度变化时全量同步）
         self._visible = False
         self._current_query = ""
@@ -861,12 +896,7 @@ class CommandCard(QWidget):
     def _setup_ui(self):
         # 自身填充父容器宽度
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        # 自定义 QWidget 子类不设 WA_StyledBackground 时，QSS 写的背景/边框/圆角
-        # 一行都不会绘制（见 CardStyles.floating 说明）。
-        self.setAttribute(Qt.WA_StyledBackground, True)
-
         Colors.refresh()
-        self._apply_self_style()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -893,14 +923,8 @@ class CommandCard(QWidget):
         self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         Colors.refresh()
-        self._scroll_area.setStyleSheet(f"""
-            QScrollArea, QScrollArea * {{
-                background: transparent;
-                border: none;
-                padding: 0;
-                margin: 0;
-            }}
-{get_unified_scrollbar_style(8)}
+        self._scroll_area.setStyleSheet("""
+            QScrollArea, QScrollArea * { background: transparent; border: none; padding: 0; margin: 0; }
         """)
 
         self._scroll_content = QWidget()
@@ -937,80 +961,27 @@ class CommandCard(QWidget):
         self._detail_container.setStyleSheet("background: transparent; border: none;")
         layout.addWidget(self._detail_container)
 
-    def _apply_self_style(self):
-        """应用 CommandCard 自身的表面样式（背景/边框/圆角）。
-
-        统一走 CardStyles.floating：旧写法用 REALTIME_BG 底 + REALTIME_BORDER
-        饱和蓝描边 + 上圆角 8 / 下直角，浅色主题下底色与对话区几乎同色、
-        而容器已留 8px 内边距使卡片底部悬空，直角反而割裂。
-
-        抽出为独立方法以便主题切换时重新调用。
-        """
-        Colors.refresh()
-        style = CardStyles.floating("CommandCard", alpha=255, border="rgba(128,128,128,0.32)")
-        self.setStyleSheet(style + "CommandCard {border-radius: 16px;}")
-
     def _apply_content_surface(self):
-        """主列表内容层不透明实底（滚动 blit 前置条件，视觉等价）
+        """主列表内容层保持不透明，允许滚动时复用像素。"""
+        make_scroll_content_opaque(self._scroll_content, Colors.CARD_BG.format(alpha=255), 250, Colors.CONTENT_BG)
 
-        卡片表面是 CardStyles.floating 的 alpha=250 CARD_BG，下层为浮层承托底。
-        """
-        make_scroll_content_opaque(
-            self._scroll_content, Colors.CARD_BG.format(alpha=255), 250, Colors.CONTENT_BG
-        )
-
-    def _apply_scroll_area_styles(self, scroll_area: "ScrollArea"):
-        """应用列表/参数/值三个滚动区的统一样式（滚动条 + viewport）
-
-        Args:
-            scroll_area: 目标 QScrollArea（_detail_params_scroll / _detail_value_scroll）
-        """
-        Colors.refresh()
-        scroll_area.setStyleSheet(f"""
-            QScrollArea {{ background: transparent; border: none; }}
-{get_unified_scrollbar_style(4)}
-        """)
+    @staticmethod
+    def _apply_scroll_area_styles(scroll_area: "ScrollArea"):
+        scroll_area.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         scroll_area.viewport().setStyleSheet("background: transparent; border: none;")
 
     def refresh_style(self):
-        """响应主题切换：刷新 CommandCard 内所有主题相关的样式
-
-        覆盖范围：
-        - CommandCard 自身（背景 / 边框 / 圆角）
-        - detail 容器内的静态 widget（描述 / 位置参数提示 / 静态 hint）
-        - detail 滚动区（参数列表 + 值选择列表）
-        - 命令列表 widget（CommandItemWidget._apply_style）
-        - 参数列表 widget（ParameterItemWidget.refresh_style）
-        - 值选择列表项（按当前选中状态）
-        - 分隔线（如有，刷新颜色）
-        """
-        Colors.refresh()
-        # 1. CommandCard 自身
-        self._apply_self_style()
-        # 1.1 主列表内容层实底同步（随主题重算）
+        """同步面板、命令、参数和值选择行，保留当前输入和选中状态。"""
+        self._refresh_surface(self._scroll_area)
         self._apply_content_surface()
-        # 1.4 主命令列表滚动区（滚动条颜色随主题，保持原始 8px 宽度）
-        if hasattr(self, "_scroll_area") and self._scroll_area is not None:
-            self._scroll_area.setStyleSheet(f"""
-                QScrollArea, QScrollArea * {{
-                    background: transparent;
-                    border: none;
-                    padding: 0;
-                    margin: 0;
-                }}
-                {get_unified_scrollbar_style(8)}
-            """)
         # 1.5 列表顶部描述 tooltip（主题感知）
         self._apply_desc_tooltip_style()
         # 2. detail 容器内的静态 widget
         self._apply_detail_desc_style()
         self._apply_detail_positional_hint_style()
         self._apply_detail_hint_style()
-        # 3. detail 滚动区
-        if hasattr(self, "_detail_params_scroll") and self._detail_params_scroll is not None:
-            self._apply_scroll_area_styles(self._detail_params_scroll)
-        if hasattr(self, "_detail_value_scroll") and self._detail_value_scroll is not None:
-            self._apply_scroll_area_styles(self._detail_value_scroll)
+        for area in (self._detail_params_scroll, self._detail_value_scroll):
+            apply_theme_qss(area.verticalScrollBar())
         # 参数和值列表与主列表共用浮动卡底色。
         for content in (self._detail_params_content, self._detail_value_content):
             make_scroll_content_opaque(content, Colors.CARD_BG.format(alpha=255), 250, Colors.CONTENT_BG)
@@ -1103,9 +1074,7 @@ class CommandCard(QWidget):
         self._detail_value_layout.setSpacing(0)
         self._detail_value_scroll.setWidget(self._detail_value_content)
         self._detail_value_scroll.verticalScrollBar().valueChanged.connect(self._bind_value_window)
-        make_scroll_content_opaque(
-            self._detail_value_content, Colors.CARD_BG.format(alpha=255), 250, Colors.CONTENT_BG
-        )
+        make_scroll_content_opaque(self._detail_value_content, Colors.CARD_BG.format(alpha=255), 250, Colors.CONTENT_BG)
         detail_layout.addWidget(self._detail_value_scroll)
 
         # 回退：静态参数提示（命令无 parameters 时显示）
@@ -1307,45 +1276,13 @@ class CommandCard(QWidget):
                 item = self._filtered_items[self._selected_index]
             else:
                 item = None
-        desc = (item or {}).get("description", "") if item else ""
+        desc = item.get("description", "") if item and item["type"] != "category" else ""
         if not desc.strip():
             # 空描述：隐藏（不显示空白气泡）；气泡独立窗口，无布局高度需刷新
             self._has_tooltip_text = False
             lbl.setVisible(False)
             return
-        # HTML 转义 + 多关键字高亮（与 _ElidedLabel._update_display 对齐）
-        safe = html.escape(desc)
-        if self._current_text_query:
-            hls = CommandItemWidget._all_highlight_queries(desc, self._current_text_query)
-            if hls:
-                lower_safe = safe.lower()
-                spans = []
-                for hl in hls:
-                    escaped_hl = html.escape(hl)
-                    lower_hl = escaped_hl.lower()
-                    idx = lower_safe.find(lower_hl)
-                    if idx >= 0:
-                        spans.append((idx, idx + len(escaped_hl)))
-                if spans:
-                    spans.sort()
-                    merged = [spans[0]]
-                    for s in spans[1:]:
-                        if s[0] <= merged[-1][1]:
-                            merged[-1] = (merged[-1][0], max(merged[-1][1], s[1]))
-                        else:
-                            merged.append(s)
-                    parts = []
-                    pos = 0
-                    for start, end in merged:
-                        if pos < start:
-                            parts.append(safe[pos:start])
-                        parts.append(
-                            f'<span style="color: {Colors.SEARCH_HIGHLIGHT}; font-weight: bold;">{safe[start:end]}</span>'
-                        )
-                        pos = end
-                    if pos < len(safe):
-                        parts.append(safe[pos:])
-                    safe = "".join(parts)
+        safe = CommandItemWidget._highlighted_html(desc, self._current_text_query)
         # QLabel AutoText 只认字面 < 与 "& "，不认 &quot; 等 HTML 实体：
         # escape 后不含 < 的文本会被判定为 PlainText，实体字面显示（&quot; 问题）。
         # 显式强制 RichText，让实体在渲染时被解析为真实字符。
@@ -1430,10 +1367,12 @@ class CommandCard(QWidget):
         item_count = len(self._filtered_items)
         divider_count = self._divider_count
         total_items = item_count + divider_count
-        if total_items == 0:
-            self.setFixedHeight(0)
-            return
+        # 直接输入完整命令时没有主列表，窗口缩放也不能覆盖参数区的高度。
         if self._detail_mode:
+            return
+        if total_items == 0:
+            self._card_target_height = 0
+            self.setFixedHeight(0)
             return
 
         if self._completion_budget is not None:
@@ -1693,7 +1632,6 @@ class CommandCard(QWidget):
             cursor_pos: 光标位置（供自动检测 --model= 值选择模式用）
         """
         cmd_mgr = command_parser.CommandManager.get_instance()
-        self._data_provider = dict(data_provider or {})
 
         # 确定使用哪个类型：优先传入参数，其次当前选中项类型
         use_type = selected_type or self._current_selected_type or ""
@@ -1709,7 +1647,11 @@ class CommandCard(QWidget):
             # 会被命令参数覆盖，因为下方兜底逻辑 `if not cmd and entries` 会抢走 cmd
             skill = base_resources.get_skill_by_name(cmd_name)
         elif use_type:
-            type_map = {"command": command_parser.CommandType.FUNCTION, "prompt": command_parser.CommandType.PROMPT, "agent": command_parser.CommandType.AGENT}
+            type_map = {
+                "command": command_parser.CommandType.FUNCTION,
+                "prompt": command_parser.CommandType.PROMPT,
+                "agent": command_parser.CommandType.AGENT,
+            }
             preferred = type_map.get(use_type)
             if preferred and preferred in entries:
                 cmd = entries[preferred]
@@ -1724,14 +1666,21 @@ class CommandCard(QWidget):
         if not cmd and not skill:
             return
 
-        # 已在此命令的 detail 模式，跳过 UI 重新渲染
-        # （data_provider 已在本方法开头更新，不影响值选择列表的实时性）
-        if self._visible and self._detail_mode and self._detail_cmd_name == cmd_name:
-            return
+        # 同名命令、技能和提示词的参数不同。只有类型也相同才可复用详情。
+        kind = cmd.type.name.lower() if cmd else "skill"
+        if kind == "function":
+            kind = "command"
+        if self._detail_mode:
+            if self._visible and self._detail_cmd_name == cmd_name and self._detail_selected_type == kind:
+                if data_provider is not None:
+                    self._data_provider = dict(data_provider)
+                return
+            self._reset_detail_mode()
 
+        self._data_provider = dict(data_provider or {})
         self._detail_mode = True
         self._detail_cmd_name = cmd_name
-        self._detail_selected_type = cmd.type.name.lower() if cmd else "skill"
+        self._detail_selected_type = kind
         self._value_selection_mode = False
 
         # 更新描述
@@ -1757,9 +1706,13 @@ class CommandCard(QWidget):
             enabled_skills = cfg.llm_enabled_skills.value or []
             is_enabled = skill.get("name") in enabled_skills
             if is_enabled:
-                skill_params = [command_parser.CommandParameter(name="--disable", description="禁用技能（从系统提示词中移除）")]
+                skill_params = [
+                    command_parser.CommandParameter(name="--disable", description="禁用技能（从系统提示词中移除）")
+                ]
             else:
-                skill_params = [command_parser.CommandParameter(name="--enable", description="启用技能（添加到系统提示词）")]
+                skill_params = [
+                    command_parser.CommandParameter(name="--enable", description="启用技能（添加到系统提示词）")
+                ]
 
         has_params = bool(cmd and cmd.parameters) or bool(skill_params)
         self._detail_has_params = has_params
@@ -2001,106 +1954,49 @@ class CommandCard(QWidget):
 
     # ---- 自动检测 --model 触发值选择 / 实时搜索 ----
 
+    def _parameter_at_cursor(self, text: str, cursor_pos: int) -> str:
+        """只查一次光标左侧的参数。前文和光标右侧可能有同名参数。"""
+        end = len(text) if cursor_pos < 0 else min(cursor_pos, len(text))
+        start = text.rfind(" --", 0, end) + 1
+        for separator in ("\t--", "\n--"):
+            start = max(start, text.rfind(separator, start, end) + 1)
+        if not text.startswith("--", start, end) or self._cursor_past_param_value(text, start, end):
+            return ""
+        return text[start:end].rstrip()
+
     def _auto_switch_to_value_selection(self, text: str, cursor_pos: int = -1):
-        """检测文本中完整的 value 参数名（含 =），自动进入/刷新值选择模式
-
-        行为：
-        - 只匹配完整的参数名 + =（如 --language=），不匹配前缀
-        - 文本中有多个完整参数时取最后一个（最近输入的）
-        - 不论参数当前是否可见（active 的参数会被隐藏但文本仍在）
-        - 已在值选择模式时，根据光标前内容实时过滤
-        - cursor_pos=-1 时按"到下一个空格/末尾"取搜索关键字
-
-        注意：绝不通过前缀匹配触发值选择——值列表会顶掉参数列表，
-        只有在参数全名 + 等号（--model=）时才应进入值选择模式。
-        """
-        import re
-
-        # 1. 收集所有带 value_options 的 value 参数（不论显隐，靠文本来匹配）
-        #    动态源（_DYNAMIC_VALUE_PROVIDERS）或静态 value_options 任一即可
-        candidate_params = []
-        for w in self._param_widgets:
-            if w.param_type != "value":
-                continue
-            if w.param_name in _DYNAMIC_VALUE_PROVIDERS or w._param.value_options:
-                candidate_params.append(w)
-
-        if not candidate_params:
-            return
-
-        # 2. 查找文本中完整的参数名（含 =），取最后一个匹配
-        #    同时检查光标位置：如果光标已越过参数值后的空格（用户已输入下一个参数），
-        #    则跳过此参数，不再弹出枚举列表。
-        best_match = None  # (match_end, widget, query)
-
-        for w in candidate_params:
-            param_clean = w.param_name.rstrip("=")
-            m = re.search(re.escape(param_clean) + r"=", text)
-            if m and (best_match is None or m.end() > best_match[0]):
-                token_end = m.end()
-                # 光标位置检查：如果光标已越过参数值后的第一个空格，
-                # 说明用户已离开此参数，不应再触发值选择
-                if self._cursor_past_param_value(text, token_end, cursor_pos):
-                    continue  # 用户已离开此参数，跳过
-                query = self._extract_value_query(text, token_end, cursor_pos)
-                best_match = (m.end(), w, query)
-
-        if best_match is None:
-            return
-
-        _, target_widget, query = best_match
-
-        # 3. 已在值选择模式且是同一个参数：仅刷新过滤
-        if self._value_selection_mode and self._value_selection_param == target_widget.param_name:
-            self._refresh_value_list(query)
-            return
-
-        # 3.5 选择完成回声抑制：程序化选择退出值选择模式后的首次防抖同步
-        # 会带完整值再次命中同一参数；用户 100ms 内不可能有物理编辑，
-        # 视为回声直接跳过，不再弹回枚举列表。参数不同（用户已切到别的参数）
-        # 则清除标记正常放行。
-        echo_param = self._value_just_selected_param
-        if echo_param:
-            self._value_just_selected_param = ""
-            if target_widget.param_name == echo_param:
+        """按当前完整的参数名选择数据源，过滤词只取到光标。"""
+        name, equals, query = self._parameter_at_cursor(text, cursor_pos).partition("=")
+        target = None
+        if equals:
+            for widget in self._param_widgets:
+                if (
+                    widget.param_type == "value"
+                    and widget.param_name.rstrip("=") == name
+                    and (widget.param_name in _DYNAMIC_VALUE_PROVIDERS or widget._param.value_options)
+                ):
+                    target = widget
+                    break
+        if self._value_selection_mode:
+            if target and self._value_selection_param == target.param_name:
+                self._refresh_value_list(query)
                 return
+            self._exit_value_selection()
 
-        # 4. 切到值选择模式
-        self._switch_to_value_selection(target_widget, query=query)
+        # 选中枚举后插入完整值和空格引发一次防抖回声，仅忽略同一参数的这一次触发。
+        echo, self._value_just_selected_param = self._value_just_selected_param, ""
+        if target and target.param_name != echo:
+            self._switch_to_value_selection(target, query=query)
 
     def _cursor_past_param_value(self, text: str, token_end: int, cursor_pos: int) -> bool:
-        """判断光标是否已越过参数值后的第一个空格（即离开此参数）
-
-        用于决定是否退出或跳过值选择模式。
-        注意：行尾空格（空格后无实质内容，用户刚打完值）**不算已离开**，
-        否则手打 `/subagent --model=gpt ` 会因末尾空格被误判为离开，
-        导致枚举列表永不弹出（与 Tab 选择路径行为不一致）。
-        只有空格后还有其它内容且光标越过该空格时才判定为离开。
-
-        参数值在末尾（无空格）或紧跟另一参数名时，
-        cursor_pos 不会 > space_after，不会误判为"已离开"。
-        """
+        """值后还有其他内容且光标已越过分隔符时才算离开，保留行尾空白的补全。"""
         if cursor_pos < 0:
             return False
-        space_after = text.find(" ", token_end)
-        if space_after < 0:
-            return False
-        # 行尾空格（空格后只剩空白，用户刚打完值）：不算已离开，
-        # 与 Tab 路径（_execute_param_selection → _switch_to_value_selection）对齐
-        if not text[space_after + 1 :].strip():
-            return False
-        return cursor_pos > space_after
-
-    def _extract_value_query(self, text: str, after_token_end: int, cursor_pos: int) -> str:
-        """提取 value 参数 = 之后到光标前/下一个空格前的子串作为搜索关键字"""
-        if cursor_pos < 0 or cursor_pos > len(text):
-            cursor_pos = len(text)
-        # 右边界 = min(光标, 下一个空格)
-        right = cursor_pos
-        space_pos = text.find(" ", after_token_end)
-        if space_pos >= 0 and space_pos < right:
-            right = space_pos
-        return text[after_token_end:right].lower()
+        for separator in (" ", "\t", "\n"):
+            offset = text.find(separator, token_end, cursor_pos)
+            if offset >= 0 and text[offset + 1 :].strip():
+                return True
+        return False
 
     def _filter_value_options(self, options: list, query: str) -> list:
         """按子串过滤选项（不区分大小写）；空 query 返回全部
@@ -2155,11 +2051,26 @@ class CommandCard(QWidget):
         first = max(0, min(remaining, offset // ITEM_HEIGHT - VIRTUAL_BUFFER_SLOTS))
         if not force and first == self._value_window_start:
             return
+        delta = first - self._value_window_start
         self._value_window_start = first
         self._detail_value_layout.setContentsMargins(0, first * ITEM_HEIGHT, 0, (remaining - first) * ITEM_HEIGHT)
-        for index, row in enumerate(self._value_widgets, first):
-            row.bind(self._value_entries[index], index == self._selected_value_index)
-            row.show()
+        rows = self._value_widgets
+        # 仅移动离开视口的行，保留重叠区的排版与选中动效。池顺序随布局一起更新，
+        # 以便随后缩小搜索结果时仍从首行开始显示。
+        if not force and 0 < abs(delta) < count:
+            for _ in range(abs(delta)):
+                old, new = (0, count - 1) if delta > 0 else (count - 1, 0)
+                row = rows.pop(old)
+                rows.insert(new, row)
+                self._detail_value_layout.insertWidget(new, row)
+            self._value_pool[:count] = rows
+            changed = range(count - delta, count) if delta > 0 else range(-delta)
+        else:
+            changed = range(count)
+        for offset in changed:
+            index = first + offset
+            rows[offset].bind(self._value_entries[index], index == self._selected_value_index)
+            rows[offset].show()
         self._detail_value_layout.activate()
 
     def _selected_value_entry(self):
@@ -2208,53 +2119,15 @@ class CommandCard(QWidget):
         # 避免刚选中枚举值的描述残留显示到下次切换/关闭。
         self._update_desc_tooltip()
 
-    def _extract_param_filter(self, full_text: str) -> str:
-        """从输入文本提取用户当前正在输入的部分参数名
-
-        用于参数列表过滤：当用户在输入框中输入 `--q` 时，
-        参数列表只显示以 `--q` 开头的参数（如 --quick）。
-
-        规则：
-        - 如果不是 detail 模式或没有命令名 → 返回空
-        - 提取命令名后的文本，取最后一个 --xxx 部分
-        - 包含 = → 已进入值选择模式，不过滤
-        - 末尾空格 → 刚完成一个参数，不过滤
-        - -- 后至少有一个字符才过滤
-
-        Returns:
-            过滤前缀（如 "--q"），空字符串表示不应用过滤
-        """
+    def _extract_param_filter(self, full_text: str, cursor_pos: int = -1) -> str:
+        """只按正在输入的参数名前缀筛选，前面已完成的值不影响下一个参数。"""
         if not full_text or not self._detail_cmd_name:
             return ""
-
-        cmd_prefix = f"/{self._detail_cmd_name} "
-        idx = full_text.find(cmd_prefix)
-        if idx < 0:
+        end = len(full_text) if cursor_pos < 0 else min(cursor_pos, len(full_text))
+        if not end or full_text[end - 1].isspace():
             return ""
-
-        after_cmd = full_text[idx + len(cmd_prefix) :]
-
-        # 包含 = → 在输入值列表，不过滤参数列表
-        if "=" in after_cmd:
-            return ""
-
-        # 末尾空格 → 刚完成一个参数
-        if after_cmd.endswith(" "):
-            return ""
-
-        # 取最后一个 --xxx 单词
-        import re
-
-        tokens = re.findall(r"(?<!\S)(--[\w-]+)", after_cmd)
-        if not tokens:
-            return ""
-
-        last = tokens[-1]
-        # 至少 --x 三个字符
-        if len(last) < 3:
-            return ""
-
-        return last
+        param = self._parameter_at_cursor(full_text, end)
+        return param if len(param) > 2 and "=" not in param else ""
 
     def update_active_params(self, active: set, full_text: str = "", cursor_pos: int = -1):
         """根据输入中已存在的参数名列表，显隐参数项
@@ -2285,117 +2158,46 @@ class CommandCard(QWidget):
             if not self._param_widgets:
                 return
 
-        # 值选择模式：检查对应的参数是否还在输入中，以及光标是否已离开
-        if self._value_selection_mode and self._value_selection_param:
-            param_clean = self._value_selection_param.rstrip("=")
-            # value 参数必须有 = 才算激活（防止 --xxx 裸名也被算作激活）
-            still_active = any("=" in a and a.rstrip("=") == param_clean for a in active)
-            # 光标位置检查：如果光标已越过参数值后的第一个空格，说明用户已离开
-            should_exit = False
-            if still_active and cursor_pos >= 0 and full_text:
-                # 用正则查找最后一个匹配（与 _auto_switch_to_value_selection 一致）
-                import re
+        param_filter = self._extract_param_filter(full_text, cursor_pos)
+        # 统一归一化一次，避免每个参数都遍历整份激活列表。带等号的值参数必须写全。
+        names = {param.rstrip("=") for param in active}
+        values = {param.rstrip("=") for param in active if "=" in param}
+        active_groups = set()
+        states = []
+        for widget in self._param_widgets:
+            key = widget.param_name.rstrip("=")
+            needs_value = widget.param_type == "value" and widget.param_name.endswith("=")
+            selected = key in (values if needs_value else names)
+            group = getattr(widget._param, "mutex_group", "")
+            if selected and group:
+                active_groups.add(group)
+            states.append((widget, key, selected, group))
 
-                matches = list(re.finditer(re.escape(param_clean) + r"=", full_text))
-                if matches:
-                    last_match = matches[-1]
-                    token_end = last_match.end()
-                    if self._cursor_past_param_value(full_text, token_end, cursor_pos):
-                        should_exit = True
-            if not still_active or should_exit:
-                # 参数已被删掉 或 光标已离开 → 退出值选择模式，回到参数列表
-                self._exit_value_selection()
+        # 父滚动区曾被隐藏时 isVisible() 对所有子项都为假，按本轮筛选结果确定键盘目标。
+        first = -1
+        selected_index = -1
+        for index, (widget, key, selected, group) in enumerate(states):
+            widget.set_active(selected)
+            visible = selected or (group not in active_groups and key.startswith(param_filter))
+            widget.setVisible(visible)
+            if visible:
+                if first < 0:
+                    first = index
+                if index == self._selected_param_index:
+                    selected_index = index
+        self._selected_param_index = selected_index if selected_index >= 0 else first
 
-        # 提取输入前缀过滤（用户正在输入的 --xxx 部分）
-        param_filter = self._extract_param_filter(full_text)
-
-        # ---- 第一遍：检测互斥组激活状态 ----
-        mutex_active_groups: set = set()  # 已有激活参数的互斥组名
-        for w in self._param_widgets:
-            mg = getattr(w._param, "mutex_group", "")
-            if not mg:
-                continue
-            param_clean = w.param_name.rstrip("=")
-            if w.param_type == "value" and w.param_name.endswith("="):
-                is_active = any("=" in a and a.rstrip("=") == param_clean for a in active)
-            else:
-                is_active = any(a.rstrip("=") == param_clean for a in active)
-            if is_active:
-                mutex_active_groups.add(mg)
-
-        # ---- 第二遍：根据激活状态 + 互斥规则 + 输入前缀过滤 设置可见性 ----
-        any_visible = False
-        for w in self._param_widgets:
-            param_key = w.param_name
-            param_clean = param_key.rstrip("=")
-            if w.param_type == "value" and param_key.endswith("="):
-                is_active = any("=" in a and a.rstrip("=") == param_clean for a in active)
-            else:
-                is_active = any(a.rstrip("=") == param_clean for a in active)
-
-            # 激活态：保持可见但标记为已激活（让用户能读到参数说明）
-            # 不再隐藏已选中的参数
-            w.set_active(is_active)
-
-            # 互斥规则：如果此参数属于某个已被激活的互斥组，
-            # 则同组非激活参数全部隐藏（防止冲突）
-            mg = getattr(w._param, "mutex_group", "")
-            if mg and mg in mutex_active_groups and not is_active:
-                w.setVisible(False)
-                continue
-
-            # 输入前缀过滤：正在输入参数名部分时，只显示以此前缀开头的参数
-            # 已激活的参数不受前缀过滤影响（始终可见，方便读描述）
-            if not is_active and param_filter:
-                if not param_clean.startswith(param_filter):
-                    w.setVisible(False)
-                    continue
-
-            w.setVisible(True)
-            any_visible = True
-
-        # 调整选中索引：如果当前选中的参数已被隐藏，跳到第一个可见参数
-        # 注意：此时还未切换 _detail_params_scroll 的可见性（见下方统一处理），
-        # 但 _update_param_selection 内部的 ensureWidgetVisible 对隐藏 widget 是 noop。
-        if not any_visible:
-            self._selected_param_index = -1
-        elif (
-            self._selected_param_index < 0
-            or self._selected_param_index >= len(self._param_widgets)
-            or not self._param_widgets[self._selected_param_index].isVisible()
-        ):
-            new_idx = -1
-            for i, w in enumerate(self._param_widgets):
-                if w.isVisible():
-                    new_idx = i
-                    break
-            self._selected_param_index = new_idx
-        self._update_param_selection()
-
-        # 自动检测枚举参数：进入/刷新值选择模式（实时搜索）
-        # 注意：此方法只匹配完整参数名 + =（如 --model=），不做前缀匹配。
-        # 不依赖参数列表可见性：手输参数时，前缀过滤可能暂时隐藏列表项，
-        # 但完整的 value 参数仍应立即触发枚举列表。
         if full_text:
             self._auto_switch_to_value_selection(full_text, cursor_pos)
+        elif self._value_selection_mode and self._value_selection_param.rstrip("=") not in values:
+            self._exit_value_selection()
 
-        # 统一根据值选择模式决定参数/值列表的可见性
-        # 必须在 _auto_switch_to_value_selection 之后调用：
-        # 该方法在 refresh 分支（同参数 + 已值选择模式）只调 _refresh_value_list，
-        # 不会隐藏参数列表；如果此时仍按 any_visible 显示参数列表，
-        # 会导致参数列表与值列表同时可见的 UI bug。
-        if self._value_selection_mode:
-            self._detail_params_scroll.setVisible(False)
-            self._detail_value_scroll.setVisible(True)
-        else:
-            self._detail_params_scroll.setVisible(any_visible)
-            # 确保值列表隐藏（避免退出值选择模式后残留）
-            self._detail_value_scroll.setVisible(False)
-            if any_visible:
-                self._detail_params_content.setVisible(True)
-                # 从隐藏恢复时，确保 scroll area 及其 viewport 被唤醒
-                self._detail_params_scroll.show()
-                self._detail_params_content.show()
+        any_visible = first >= 0 and not self._value_selection_mode
+        self._detail_value_scroll.setVisible(self._value_selection_mode)
+        self._detail_params_scroll.setVisible(any_visible)
+        if any_visible:
+            self._detail_params_content.show()
+        self._update_param_selection()
 
         # 重算高度
         self._adjust_detail_height()
@@ -2417,7 +2219,9 @@ class CommandCard(QWidget):
             w.set_selected(i == self._selected_param_index)
         # 滚动到可见
         if 0 <= self._selected_param_index < len(self._param_widgets):
-            self._detail_params_scroll.ensureWidgetVisible(self._param_widgets[self._selected_param_index], 0, 0)
+            target = self._param_widgets[self._selected_param_index]
+            if target.isVisible():
+                self._detail_params_scroll.ensureWidgetVisible(target, 0, 0)
 
     def _update_value_selection(self, *, scroll_into_view=True):
         """按逻辑索引导航，滚动触发重绑后再更新行内选中反馈。"""
@@ -2507,17 +2311,8 @@ class CommandCard(QWidget):
         cmd_mgr = command_parser.CommandManager.get_instance()
         commands = cmd_mgr.get_all_commands()
 
-        # 标记 UI 插件命令（用于排序、分区和标签显示）
-        ui_cmd_names = UIPluginRegistry.get_instance().get_ui_command_names()
-        for cmd in commands:
-            if cmd["name"] in ui_cmd_names:
-                cmd["subtype"] = "ui_plugin"
-
-        skills = [
-            {"name": s["name"], "description": s.get("description", ""), "type": "skill"}
-            for s in base_resources.get_local_skills(project_dir=_cur_wd or None)
-        ]
-        self._all_items = commands + skills
+        skills = base_resources.get_local_skills(project_dir=_cur_wd or None)
+        self._all_items = command_catalog(commands, skills, UIPluginRegistry.get_instance())
 
         # 检测跨类型重名，添加 display_name 后缀以区分
         # 同名不同类型的项（如 "tdd" 同时是技能和提示词）各自加后缀
@@ -2571,10 +2366,17 @@ class CommandCard(QWidget):
         rows = []
         for (section, _, _), items_in_section in groupby(sorted(items, key=sort_key), search_group):
             entries = [
-                (item, (item["name"] + " " + item.get("display_name", item["name"]) + " " + item["description"]).lower())
+                (
+                    item,
+                    (item["name"] + " " + item.get("display_name", item["name"]) + " " + item["description"]).lower(),
+                )
                 for item in items_in_section
             ]
-            rows.append((section, entries))
+            # 插件名、中文别名只补充命中，不能挤到原先按名称和完整描述命中的结果前面。
+            extra = []
+            if entries[0][0]["type"] == "skill":
+                extra = [(item, text + " " + terms) for item, text in entries if (terms := skill_search_terms(item))]
+            rows.append((section, entries, extra))
         self._section_index = (items, len(items), frozenset(self._pinned_keys), rows)
         return rows
 
@@ -2614,68 +2416,9 @@ class CommandCard(QWidget):
             return True
         return False
 
-    @staticmethod
-    def _parse_type_filter(query: str):
-        """从 query 中提取 type:xxx 或 #xxx 过滤器
+    _parse_type_filter = staticmethod(parse_type_filter)
 
-        例如：
-          "type:skill tdd"      → ({"skill"}, "tdd")
-          "#agent"               → ({"agent"}, "")
-          "#cmd find"            → ({"command"}, "find")
-          "#ui"                  → ({"ui"}, "")
-          "type:skill|type:ui"  → ({"skill","ui"}, "")
-          "find"                 → (None, "find")
-
-        支持简写：cmd→command
-        支持 OR：type:skill|type:agent → {"skill","agent"}
-        注："ui" 类别不是 item.type 的字面值，匹配 type="command" 且 subtype="ui_plugin" 的项
-        """
-        if not query:
-            return None, query
-
-        type_set = set()
-        clean_tokens = []
-        type_map = {
-            "cmd": "command",
-            "skill": "skill",
-            "技能": "skill",
-            "agent": "agent",
-            "智能体": "agent",
-            "prompt": "prompt",
-            "提示词": "prompt",
-            "ui": "ui",
-        }
-
-        for token in query.split():
-            if token.startswith("type:"):
-                tf = token[5:].strip()
-                for t in tf.split("|"):
-                    t = t.strip()
-                    # 兼容 "type:skill|type:agent" 写法：第二段可能仍带 type: 前缀
-                    if t.startswith("type:"):
-                        t = t[5:].strip()
-                    if t in type_map:
-                        type_set.add(type_map[t])
-            elif token.startswith("#"):
-                # #skill, #agent, #prompt, #cmd 简写
-                # 支持 #agent|search、#agent&search 等无空格分隔的写法：
-                # 按 | 和 & 拆分，第一部分识别为类型过滤器，其余为搜索关键字
-                rest = token[1:]
-                parts = [p.strip() for p in rest.replace("&", "|").split("|") if p.strip()]
-                if parts and parts[0] in type_map:
-                    type_set.add(type_map[parts[0]])
-                    # 剩余部分是搜索关键字（如 #agent|search → "search"）
-                    for part in parts[1:]:
-                        clean_tokens.append(part)
-                else:
-                    # 不是有效的类型过滤器（如 #|search、##agent 等）→ 作为普通搜索关键字
-                    clean_tokens.append(token)
-            else:
-                clean_tokens.append(token)
-
-        return type_set if type_set else None, " ".join(clean_tokens)
-
-    def load_items(self, query: str = "", incremental: bool = False):
+    def load_items(self, query: str = "", incremental: bool = False, *, focus_group: str = ""):
         """根据 query 筛选并渲染列表（多关键字 + 类别过滤）
 
         支持多关键字语法：
@@ -2701,19 +2444,33 @@ class CommandCard(QWidget):
         query = query.strip().lower()
         type_filter, text_query = self._parse_type_filter(query)
         self._pinned_keys = get_pinned_keys()
-        matches = []
-        starts = []
+        matches = category_suggestions(query)
+        starts = [0] if matches else []
         previous = None
-        for section, entries in self._search_catalog():
+        first_original = None
+        if query:
+            self._expanded_plugin = ""
+        sections = () if matches else self._search_catalog()
+        for section, entries, extra in sections:
             # 先按类型跳过整组。命中行仍按显示分区合并，保持原有分隔线和导航位置。
             if type_filter and not self._matches_type_filter(entries[0][0], type_filter):
                 continue
             group = self._filter_text(entries, text_query)
+            # 已置顶的同插件技能可能只命中插件名。保留原本回车会选中的结果。
+            if text_query and group and first_original is None:
+                first_original = len(matches)
+            if text_query and extra:
+                found = {item["name"] for item in group}
+                group.extend(item for item in self._filter_text(extra, text_query) if item["name"] not in found)
+            elif not query and section == 2:
+                group = browse_skills(group, self._expanded_plugin)
             if group:
                 if section != previous:
                     starts.append(len(matches))
                     previous = section
                 matches.extend(group)
+        if self._expanded_plugin and not any(row.get("parent_group") for row in matches):
+            self._expanded_plugin = ""
         self._filtered_items = matches
 
         self._last_query = query
@@ -2723,7 +2480,11 @@ class CommandCard(QWidget):
 
         # 绑定复用行前确定新选中项，避免旧位置先点亮再淡出。
         self._last_selected_index = -1
-        self._selected_index = 0
+        self._selected_index = first_original or 0
+        if focus_group:
+            self._selected_index = next(
+                (i for i, row in enumerate(matches) if row["type"] == "skill_group" and row["name"] == focus_group), 0
+            )
         self._render(incremental=incremental, starts=starts)
 
         if self._filtered_items:
@@ -2757,7 +2518,7 @@ class CommandCard(QWidget):
                         if w.item_data is new_items[item_idx]:
                             w.update_query(self._current_text_query)
                         else:
-                            w.reuse(new_items[item_idx], self._current_text_query)
+                            w.reuse(new_items[item_idx], self._current_text_query, pins=self._pinned_keys)
                         w.set_selected(item_idx == self._selected_index, animate=False)
                     except RuntimeError:
                         continue
@@ -2822,7 +2583,7 @@ class CommandCard(QWidget):
             return 1
         if t == "command":
             return 0
-        if t == "skill":
+        if t in ("skill", "skill_group"):
             return 2
         return 3  # agent/prompt
 
@@ -2907,12 +2668,12 @@ class CommandCard(QWidget):
                 self._slot_widgets[slot] = div
                 div.show()
             else:
+                item = self._filtered_items[item_idx]
                 if self._free_item_widgets:
                     w = self._free_item_widgets.pop()
+                    w.reuse(item, self._current_text_query, pins=self._pinned_keys)
                 else:
-                    # 池耗尽（理论上缓冲保证不会）：新建并记录到 _item_pool
-                    # （调试/统计用，正常路径下数量恒 ≤ VIRTUAL_POOL_SIZE）
-                    w = CommandItemWidget(self._dummy_item, self._current_text_query, self._scroll_content)
+                    w = CommandItemWidget(item, self._current_text_query, self._scroll_content, pins=self._pinned_keys)
                     w.clicked.connect(self._on_item_clicked)
                     w.hovered.connect(self._on_item_hovered)
                     w.pinToggled.connect(self._on_item_pin_toggled)
@@ -2922,7 +2683,6 @@ class CommandCard(QWidget):
                 w.setFixedWidth(content_w)
                 self._slot_widgets[slot] = w
                 try:
-                    w.reuse(self._filtered_items[item_idx], self._current_text_query)
                     w.set_selected(item_idx == self._selected_index, animate=False)
                 except RuntimeError:
                     continue
@@ -2963,6 +2723,8 @@ class CommandCard(QWidget):
         """
         item_idx = self._slot_to_item_index(widget)
         if item_idx is None or item_idx >= len(self._filtered_items):
+            return
+        if self._filtered_items[item_idx]["type"] in _NAVIGATION_TYPES:
             return
         key = _pin_key(self._filtered_items[item_idx])
         pins = get_pinned_keys()
@@ -3064,7 +2826,8 @@ class CommandCard(QWidget):
 
         # 记录当前选中项的 display_type（用于 detail 模式显示/执行）
         if 0 <= self._selected_index < len(self._filtered_items):
-            self._current_selected_type = self._filtered_items[self._selected_index].get("type", "")
+            kind = self._filtered_items[self._selected_index].get("type", "")
+            self._current_selected_type = "" if kind in _NAVIGATION_TYPES else kind
         else:
             self._current_selected_type = ""
 
@@ -3197,6 +2960,12 @@ class CommandCard(QWidget):
         # 列表模式：选中命令/技能
         if 0 <= self._selected_index < len(self._filtered_items):
             item = self._filtered_items[self._selected_index]
+            if item["type"] == "category":
+                self.categorySelected.emit(item["completion"])
+                return
+            if item["type"] == "skill_group":
+                self._toggle_skill_group(item["name"])
+                return
             insert_name = item.get("display_name", item["name"])
             self.commandSelected.emit(insert_name, item["type"])
             # 如果 emit 触发了 textChanged → _on_slash_trigger_check → detail 模式，
@@ -3204,8 +2973,40 @@ class CommandCard(QWidget):
             if not self._detail_mode:
                 self.dismiss()
 
+    def _toggle_skill_group(self, owner):
+        self._expanded_plugin = "" if owner == self._expanded_plugin else owner
+        self.load_items("", focus_group=owner)
+        if self._expanded_plugin:
+            # 位于视口底部的组展开时至少露出首个子项，同时保留父行。
+            visible = self._scroll_area.viewport().height() // ITEM_HEIGHT
+            if visible >= 2:
+                count = int(self._filtered_items[self._selected_index]["count"])
+                self._scroll_to_item(self._selected_index + min(count, visible - 1))
+
+    def navigate_skill_group(self, key) -> bool:
+        """仅在分组相关行消费左右键。搜索和参数输入保留编辑器默认行为。"""
+        if self._detail_mode or not 0 <= self._selected_index < len(self._filtered_items):
+            return False
+        row = self._filtered_items[self._selected_index]
+        if key == Qt.Key_Escape and self._expanded_plugin:
+            self._toggle_skill_group(self._expanded_plugin)
+            return True
+        if key == Qt.Key_Left and row.get("parent_group"):
+            self._selected_index -= 1
+            while self._selected_index > 0 and self._filtered_items[self._selected_index].get("parent_group"):
+                self._selected_index -= 1
+            self._update_selection()
+            return True
+        if row["type"] == "skill_group":
+            opened = row["name"] == self._expanded_plugin
+            if (key == Qt.Key_Right and not opened) or (key == Qt.Key_Left and opened):
+                self._toggle_skill_group(row["name"])
+                return True
+        return False
+
     def dismiss(self):
         """关闭卡片（清理状态并隐藏自身）"""
+        self._expanded_plugin = ""
         self._reset_detail_mode()
         self._visible = False
         self.setVisible(False)
@@ -3225,7 +3026,8 @@ class CommandCard(QWidget):
         Colors.refresh()
         was_detail = self._reset_detail_mode()  # 回到列表模式
         self._current_query = query
-        self._refresh_data()
+        if query != "#":
+            self._refresh_data()
         # 从 detail 回列表时强制全量刷新，避免首次高度异常
         self.load_items(query, incremental=incremental and not was_detail)
         has_items = len(self._filtered_items) > 0
@@ -3275,11 +3077,8 @@ class CommandCard(QWidget):
             return
         # 列表模式：用当前 query 重新加载（非增量以保证排序/分组准确）
         self.load_items(self._current_query, incremental=False)
-        # 热重载后确保卡片可见：load_items 不会自动调用 setVisible，
-        # 若卡片因外部原因（如其他卡片互斥切换）被隐藏但 _visible 仍为 True，
-        # 新数据渲染后需显式恢复可见性。
-        if len(self._filtered_items) > 0:
-            self.setVisible(True)
+        self._visible = bool(self._filtered_items)
+        self.setVisible(self._visible)
 
     def _refresh_detail_view(self):
         """重建 detail 模式的参数视图（命令元数据变更后调用）
@@ -3291,15 +3090,11 @@ class CommandCard(QWidget):
         cmd_name = self._detail_cmd_name
         if not cmd_name:
             return
-        # 临时退出 detail 模式，绕过 show_command_detail 的"已在此命令则跳过"逻辑
-        # 然后立即重新进入，触发完整重建
-        # 注意：_reset_detail_mode 会清空 _detail_cmd_name，需要先备份
-        saved_cmd_name = self._detail_cmd_name
-        saved_selected_type = self._detail_selected_type
+        # 退出详情会清空动态选项。保留本次打开的快照或尚未求值的数据提供者。
+        provider = self._data_provider.copy()
+        selected_type = self._detail_selected_type
         self._reset_detail_mode()
-        # 恢复 _detail_mode=False 已被 _reset_detail_mode 设置，
-        # show_command_detail 会重新设置 _detail_mode=True
-        self.show_command_detail(saved_cmd_name, saved_selected_type)
+        self.show_command_detail(cmd_name, selected_type, provider)
 
     @property
     def is_card_visible(self) -> bool:

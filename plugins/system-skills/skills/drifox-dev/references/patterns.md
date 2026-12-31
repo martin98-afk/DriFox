@@ -43,9 +43,9 @@
 
 | 维度 | 策略 |
 |------|------|
-| 窗口级实例 | ChatBackend、ToolExecutor —— 每窗口独立 |
+| 窗口级实例 | ChatBackend、ToolResources —— 每窗口独立 |
 | 全局单例 | Registry、Manager 类 —— 共享只读 |
-| 工作目录 | 每个 ToolExecutor 独立 workdir；团队场景按 run_id 存，不共用单槽 |
+| 工作目录 | 每个 ToolResources 独立 workdir；团队场景按 run_id 存，不共用单槽 |
 | 窗口登记 | `plugins/qt_frontend/window_registry.py` |
 
 不要假设跨窗口共享状态。延迟刷新类任务要带序号，过期作废（P047）。

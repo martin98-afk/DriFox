@@ -14,10 +14,10 @@ _NEW_CAPS = frozenset({"storage.db", "model.config_for", "config.write"})
 
 @pytest.fixture(scope="module")
 def registry():
-    from plugins.conversation_engine.capabilities import tool_core as models_tool, ui_core as models_ui
+    from plugins.model_service.capabilities import tool_core as models_tool, ui_core as models_ui
     from plugins.foundation.capabilities import ui_core as config
     from plugins.session_storage.capabilities import tool_core as db_tool, ui_core as db_ui
-    from plugins.tool_runtime.capabilities import tool_core, ui_core
+    from plugins.tool_service.capabilities import tool_core, ui_core
     from drifox_zero.capabilities.registry import CapabilityRegistry
 
     reg = CapabilityRegistry()

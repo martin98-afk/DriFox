@@ -32,7 +32,7 @@ def describe(items):
                 _lookup = cap()['get'] if cap else None
             registration = _lookup(item.name) if _lookup else None
             cn = registration.cn_name if registration else ''
-            file_target = bool(registration and registration.metadata.get('permission_arg') == 'filePath')
+            file_target = bool(registration and registration.permission_arg == 'filePath')
             labels[item.name] = (cn or item.name or '工具', bool(cn), file_target)
         actions.setdefault(labels[item.name], []).append(item)
     if not actions:

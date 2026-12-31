@@ -381,7 +381,7 @@ def main() -> int:
             if d > 0:
                 print(f"  +{d:>4d}  {k}")
 
-    print(f"\n=== 退化斜率（ms/百轮）===")
+    print("\n=== 退化斜率（ms/百轮）===")
     print(f"  switch : {sw_slope:+.3f}  R²={sw_r2}")
     print(f"  scroll : {sc_slope:+.3f}  R²={sc_r2}")
     print(f"  hb_p95 : {hb_slope:+.3f}  R²={hb_r2}")

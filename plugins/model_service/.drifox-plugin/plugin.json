@@ -1,0 +1,274 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "model_service",
+  "display_name": {
+    "zh": "统一模型管理"
+  },
+  "description": "供应商、模型协议、传输与流式响应",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [],
+  "system_services": {
+    "turn_bound": true,
+    "uses": [
+      "model.cache_usage",
+      "model.completion",
+      "model.error_handler_api",
+      "model.inference",
+      "model.message_serializer",
+      "model.model_adapter",
+      "model.model_adapter_registry",
+      "model.model_capabilities_api",
+      "model.model_catalog",
+      "model.model_declarations",
+      "model.model_discovery",
+      "model.model_exchange_api",
+      "model.model_meta",
+      "model.model_metadata",
+      "model.model_refresh",
+      "model.model_selection",
+      "model.protocol_dispatch",
+      "model.protocol_dispatch_api",
+      "model.provider_catalog",
+      "model.provider_loader",
+      "model.provider_models",
+      "model.provider_profile_api",
+      "model.provider_profiles",
+      "model.provider_registry",
+      "model.provider_save_plan",
+      "model.request_control",
+      "model.request_control_api",
+      "model.tool_requests",
+      "model.requests",
+      "model.retry_helper_api",
+      "model.selection_api",
+      "model.selector_data",
+      "model.serializer_registry",
+      "model.stream_sink",
+      "model.stream_sink_registry",
+      "model.stream_validation",
+      "model.tool_model_complete",
+      "model.tool_model_config",
+      "model.tool_model_config_for",
+      "model.tool_model_enumerate",
+      "model.tool_model_metadata",
+      "model.tool_model_schema",
+      "model.tool_provider_list",
+      "model.transport_choices",
+      "model.transport_registry",
+      "model.ui_model_complete",
+      "model.ui_model_config",
+      "model.ui_model_config_for",
+      "model.ui_model_enumerate",
+      "model.ui_model_metadata",
+      "model.ui_model_schema",
+      "model.ui_provider_list"
+    ],
+    "sdk": {
+      "ProtocolFlags": "model_adapter.ProtocolFlags",
+      "ProviderDef": "provider_registry.ProviderDef",
+      "QuotaField": "provider_registry.QuotaField",
+      "ResponseTimeout": "request_control.ResponseTimeout",
+      "SerializeContext": "message_serializer.SerializeContext",
+      "SerializeResult": "message_serializer.SerializeResult",
+      "SinkContext": "stream_sink.SinkContext",
+      "StreamEvent": "stream_sink.StreamEvent",
+      "StreamInterruptedError": "stream_sink.StreamInterruptedError",
+      "TransportHTTPError": "request_control.TransportHTTPError",
+      "UploadTimeout": "request_control.UploadTimeout",
+      "cache_read_tokens": "cache_usage.cache_read_tokens",
+      "current_request": "request_control.current_request",
+      "detect_provider_family": "provider_profiles.detect_provider_family",
+      "get_model_capabilities": "model_metadata.get_model_capabilities",
+      "get_provider_profile": "provider_profiles.get_provider_profile",
+      "make_bearer_balance_fetcher": "provider_registry.make_bearer_balance_fetcher",
+      "normalize_reasoning_effort": "model_metadata.normalize_reasoning_effort",
+      "require_stream_finish": "stream_validation.require_stream_finish",
+      "resolve_context_limit": "model_metadata.resolve_context_limit",
+      "resolve_extra_headers": "provider_profiles.resolve_extra_headers",
+      "resolve_max_output_tokens": "model_metadata.resolve_max_output_tokens",
+      "resolve_model_capabilities": "model_metadata.resolve_model_capabilities",
+      "resolve_transport_target": "protocol_dispatch.resolve_transport_target",
+      "usage_field_value": "cache_usage.field_value"
+    },
+    "provides": {
+      "model.metadata": {
+        "level": "low",
+        "summary": "当前模型的 provider/名称/上下文长度/能力元数据",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.schema": {
+        "level": "low",
+        "summary": "指定 agent 视角的工具 schema",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.config": {
+        "level": "high",
+        "summary": "完整模型配置（含已解密明文 API key）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.config_for": {
+        "level": "high",
+        "summary": "按 query（模型名 / 供应商 / 供应商:模型名）解析出可执行的完整模型配置（含明文 key）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "provider.list": {
+        "level": "low",
+        "summary": "已配置供应商清单（id/名称/模型数，不含密钥与 URL）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.enumerate": {
+        "level": "low",
+        "summary": "指定供应商的可选模型列表（含视觉/思考能力标记）",
+        "surfaces": [
+          "tool",
+          "ui"
+        ]
+      },
+      "model.complete": {
+        "level": "medium",
+        "summary": "用当前或指定模型做一次性补全，可显式传入纯文本历史，不带工具，消耗 token",
+        "surfaces": [
+          "tool",
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "model.provider.register": {
+        "level": "high",
+        "summary": "仅在 providers 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "model.adapter.register": {
+        "level": "high",
+        "summary": "仅在 model_adapters 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "model.serializer.register": {
+        "level": "high",
+        "summary": "仅在 serializers 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "model.transport.register": {
+        "level": "high",
+        "summary": "仅在 transports 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "model.stream.register": {
+        "level": "high",
+        "summary": "仅在 stream_sinks 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "model.implementation.register": {
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      }
+    },
+    "components": {
+      "providers": 110,
+      "model_adapters": 130,
+      "serializers": 170,
+      "transports": 190,
+      "stream_sinks": 200
+    },
+    "stable": [
+      "detect_provider_family",
+      "get_model_capabilities",
+      "get_provider_profile",
+      "normalize_reasoning_effort",
+      "resolve_context_limit",
+      "resolve_extra_headers",
+      "resolve_max_output_tokens",
+      "resolve_model_capabilities"
+    ],
+    "manifest_fields": {
+      "independent_providers": "bool"
+    },
+    "registrations": {
+      "providers": {
+        "turn_bound": false,
+        "capability": "model.provider.register"
+      },
+      "model_adapters": {
+        "capability": "model.adapter.register",
+        "registry": "model_adapter_registry.ModelAdapterRegistry"
+      },
+      "serializers": {
+        "capability": "model.serializer.register",
+        "registry": "serializer_registry.SerializerRegistry"
+      },
+      "transports": {
+        "capability": "model.transport.register",
+        "registry": "transport_registry.TransportRegistry"
+      },
+      "stream_sinks": {
+        "capability": "model.stream.register",
+        "registry": "stream_sink_registry.StreamSinkRegistry"
+      }
+    },
+    "registration_port": "model.implementation.register"
+  },
+  "reload_paths": {
+    "bindings.py": [
+      "services"
+    ],
+    "capabilities": [
+      "services"
+    ]
+  }
+}

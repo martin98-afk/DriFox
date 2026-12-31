@@ -1,0 +1,130 @@
+{
+  "icon": {
+    "light": "icon.svg",
+    "dark": "icon_dark.svg"
+  },
+  "name": "context_service",
+  "display_name": {
+    "zh": "上下文管理"
+  },
+  "description": "预算、分层策略与上下文投影",
+  "version": "1.0.0",
+  "type": "system",
+  "api_version": 2,
+  "components": {
+    "services": true
+  },
+  "capabilities": [],
+  "system_services": {
+    "turn_bound": true,
+    "uses": [
+      "context.activity_api",
+      "context.budget",
+      "context.budget_api",
+      "context.builder_api",
+      "context.context",
+      "context.context_activity",
+      "context.context_editor",
+      "context.context_policy",
+      "context.context_policy_api",
+      "context.context_policy_registry",
+      "context.context_policy_registry_api",
+      "context.context_settings",
+      "context.pipeline",
+      "context.session_reference",
+      "context.session_reference_api",
+      "context.tool_prune",
+      "context.tool_prune_api",
+      "context.usage",
+      "context.usage_api"
+    ],
+    "sdk": {
+      "BudgetResult": "context_policy.BudgetResult",
+      "CACHE_INVALIDATE": "context_policy.CACHE_INVALIDATE",
+      "CACHE_NONE": "context_policy.CACHE_NONE",
+      "CACHE_PRESERVE": "context_policy.CACHE_PRESERVE",
+      "STAGE_INGEST": "context_policy.STAGE_INGEST",
+      "STAGE_SEND": "context_policy.STAGE_SEND",
+      "STAGE_UI": "context_policy.STAGE_UI",
+      "SummaryCandidates": "context_policy.SummaryCandidates",
+      "SummaryRequest": "context_policy.SummaryRequest",
+      "TextTransformMemo": "context.TextTransformMemo",
+      "TierOutcome": "context_policy.TierOutcome",
+      "build_referenced_context": "session_reference.build_referenced_context",
+      "cfg_int": "context_settings.cfg_int",
+      "cfg_ratio": "context_settings.cfg_ratio",
+      "checkpoint_matches": "context_policy.checkpoint_matches",
+      "needs_tool_projection": "context_policy.needs_tool_projection",
+      "offload_skip_tools": "context_settings.offload_skip_tools",
+      "prefix_digest": "context_policy.prefix_digest",
+      "prune_skip_tools": "context_settings.prune_skip_tools",
+      "prune_tool_result": "tool_prune.prune_tool_result",
+      "resolve_tool_result_max_len": "tool_prune.resolve_tool_result_max_len",
+      "user_text": "context_policy.user_text"
+    },
+    "components": {
+      "context_tiers": 220,
+      "budget_resolvers": 230
+    },
+    "stable": [
+      "cfg_int",
+      "cfg_ratio",
+      "offload_skip_tools",
+      "prune_skip_tools",
+      "prune_tool_result",
+      "resolve_tool_result_max_len"
+    ],
+    "provides": {
+      "context.tier.register": {
+        "level": "high",
+        "summary": "仅在 context_tiers 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "context.budget.register": {
+        "level": "high",
+        "summary": "仅在 budget_resolvers 子插件入口登记当前插件实现",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      },
+      "context.implementation.register": {
+        "level": "high",
+        "summary": "随包实现按契约提交当前领域的服务",
+        "surfaces": [
+          "runtime"
+        ],
+        "flags": [
+          "entry_only"
+        ]
+      }
+    },
+    "registrations": {
+      "context_tiers": {
+        "capability": "context.tier.register",
+        "registry": "context_policy_registry.ContextPolicyRegistry",
+        "alias": "register_tier",
+        "remove": "unregister_tiers"
+      },
+      "budget_resolvers": {
+        "capability": "context.budget.register",
+        "registry": "context_policy_registry.ContextPolicyRegistry",
+        "alias": "register_budget_resolver",
+        "remove": "unregister_resolvers"
+      }
+    },
+    "registration_port": "context.implementation.register"
+  },
+  "reload_paths": {
+    "bindings.py": [
+      "services"
+    ]
+  }
+}

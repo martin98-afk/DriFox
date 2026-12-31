@@ -153,13 +153,10 @@ def _ensure_context_tiers_loaded():
     行为的用例（如 tool 结果截断集成测试）拿到非空链。
     """
     try:
-        from plugins.extension_host.loaders.runtime_component_loader import (
-            _make_budget_resolver_loader,
-            _make_context_tier_loader,
-        )
+        from plugins.extension_host.loaders.runtime_component_loader import _make_loader
 
-        _make_context_tier_loader().scan_roots()
-        _make_budget_resolver_loader().scan_roots()
+        _make_loader("context_tiers").scan_roots()
+        _make_loader("budget_resolvers").scan_roots()
     except Exception:
         pass
 
@@ -288,13 +285,34 @@ def local_session_client(qapp):
     """经实际能力池连接桌面适配器与引擎。测试可在引擎侧单独替换模型或执行器。"""
     from uuid import uuid4
 
-    from plugins.conversation_engine.services.clients import by_scope
+    from plugins.session_backend.services import clients
     from plugins.qt_frontend.session_client import SessionClient
 
     scope = uuid4().hex
-    client = SessionClient(scope, None)
-    backend = by_scope(scope).backend
+    client = SessionClient(scope, None, transport=clients)
+    backend = clients.by_scope(scope).backend
     try:
         yield client, backend
     finally:
         client.cleanup()
+
+
+@pytest.fixture
+def optional_trace_ui(monkeypatch):
+    """显式指定社区插件源码目录时，额外验证 Agent Trace。"""
+    from importlib import import_module
+
+    root = os.environ.get("DRIFOX_TEST_PLUGINS")
+    if not root:
+        return None
+    monkeypatch.syspath_prepend(root)
+    return import_module("agent-trace.ui")
+
+
+@pytest.fixture
+def trace_collector_class(optional_trace_ui):
+    from importlib import import_module
+
+    if optional_trace_ui is None:
+        pytest.skip("需设置 DRIFOX_TEST_PLUGINS 以测试社区插件 Agent Trace")
+    return import_module("agent-trace.ui.trace_collector").TraceCollector

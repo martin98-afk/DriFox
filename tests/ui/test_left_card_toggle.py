@@ -513,10 +513,11 @@ def test_history_header_actions_receive_clicks(ui_app, qtbot, ui_capture):
     registry = UIPluginRegistry.get_instance()
     card_id = "history-manager"
     plugin = Path(__file__).resolve().parents[2] / "plugins" / card_id
+    loaded = registry.is_loaded(card_id)
     assert registry.ensure_plugin_loaded(card_id, plugin)
-    registry.hide_floating_card_globally(card_id)
-    registry.toggle_floating_card(card_id, main_widget=chat)
     try:
+        registry.hide_floating_card_globally(card_id)
+        registry.toggle_floating_card(card_id, main_widget=chat)
         page = registry.get_floating_card_widget(card_id, main_widget=chat)
         assert page is not None
         qtbot.waitUntil(page.isVisible, timeout=10000)
@@ -542,3 +543,7 @@ def test_history_header_actions_receive_clicks(ui_app, qtbot, ui_capture):
         qtbot.waitUntil(lambda: not page.isVisible())
     finally:
         registry.hide_floating_card_globally(card_id)
+        # 隐藏浮动卡后，已加载的历史服务仍会在下一次刷新时接管共享侧栏。
+        if not loaded:
+            registry.unload_plugin(card_id)
+            tm._update_shared_launcher()

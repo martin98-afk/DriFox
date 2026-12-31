@@ -25,7 +25,6 @@
 
 import os
 import sys
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -34,8 +33,7 @@ from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 from plugins.qt_frontend.widgets.message_card import MessageCard
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SRC_PATH = REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
+from tests.main_window_source import method_source
 
 
 def _make_window(qapp):
@@ -177,10 +175,7 @@ def test_occupied_predicate_covers_placeholders():
     行为测只覆盖一种时序；这条守住语义本身不被后续重构删掉
     （删掉后行为测仍可能因 break 防线而通过，但卸载批的语义再次失守）。
     """
-    src = SRC_PATH.read_text(encoding="utf-8")
-    start = src.index("def _fix_new_card_message_index(")
-    end = src.index("def _restore_meta_from_batch(", start)
-    body = src[start:end]
+    body = method_source("_fix_new_card_message_index")
 
     assert "placeholders" in body and "assigned_batch_indices.add(batch_idx)" in body, (
         "占用判据必须把「已卸载但留占位」的批次算作已占用（B9 语义：数据还在，不是空位）"

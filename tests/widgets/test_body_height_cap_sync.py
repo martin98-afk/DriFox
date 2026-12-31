@@ -35,6 +35,8 @@ from PyQt5.QtCore import QPoint, QPointF, QSize, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtWidgets import QApplication, QWidget
 
+from tests.widgets.card_skeleton_source import rendered_skeleton
+
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
 
@@ -220,17 +222,11 @@ def test_wheel_handed_to_page_at_outer_top(qtbot, viewer):
 # ── 静态接线守卫（资产变更必须同步 bump 骨架版本号）──
 
 
-def test_skeleton_assets_wired():
-    import io
-    import os
+def test_skeleton_assets_wired(qtbot, monkeypatch):
+    from plugins.qt_frontend.widgets.card_render_core import _BODY_HEIGHT_CAP_JS, _SKELETON_CACHE_VERSION
 
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    src = io.open(os.path.join(root, "plugins", "qt_frontend", "widgets", "card_viewers.py"), encoding="utf-8").read()
-    assert "max-height: var(--dfx-body-max-h," in src, "body max-height 必须走 CSS 变量"
-    assert "{_BODY_HEIGHT_CAP_JS}" in src, "骨架必须注入 _dfxSetBodyMaxH"
-
-    core = io.open(os.path.join(root, "plugins", "qt_frontend", "widgets", "card_render_core.py"), encoding="utf-8").read()
-    assert "window._dfxSetBodyMaxH = function" in core
-    from plugins.qt_frontend.widgets.card_render_core import _SKELETON_CACHE_VERSION
-
+    html = rendered_skeleton(qtbot, monkeypatch)
+    assert "max-height: var(--dfx-body-max-h," in html, "body max-height 必须走 CSS 变量"
+    assert "window._dfxSetBodyMaxH = function" in _BODY_HEIGHT_CAP_JS
+    assert _BODY_HEIGHT_CAP_JS in html, "骨架必须注入 _dfxSetBodyMaxH"
     assert _SKELETON_CACHE_VERSION >= 46, "骨架 CSS/JS 资产变更后必须 +1 版本号"

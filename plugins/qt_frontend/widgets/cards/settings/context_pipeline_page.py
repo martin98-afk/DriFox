@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import json
 import shutil
 from dataclasses import replace
@@ -12,7 +11,7 @@ from typing import Any
 from PyQt5.QtCore import QTimer
 from loguru import logger
 
-from ....dependencies import context_policy_registry
+from ....dependencies import context_editor
 from .web_settings_page import SettingsWebPage, _document
 
 
@@ -393,7 +392,7 @@ function renderSteps(){
   const candidates=addable.length?'<div class="cpw-group-title blocked">可加入的模块</div>'+candRows(addable):'';
   const unavailable=blocked.length?'<details><summary>暂不可用 · '+blocked.length+'</summary>'+candRows(blocked)+'</details>':'';
   const samples=preview.samples||[];
-  const samplePicker=samples.length?'<div class="cpw-row-between"><b>试跑样例</b>'+
+  const samplePicker=samples.length?'<div class="cpw-row-between" data-setting="sample"><b>试跑样例</b>'+
     picker('preview_sample',preview.sample_choice,samples,'试跑样例')+'</div>':'';
   const hint=stage==='ingest'?'用一份 JSON 报告和一段带颜色的测试日志模拟工具入库。':
     '用包含工具报告、测试日志和一次中断调用的完整对话独立试跑。';
@@ -427,9 +426,9 @@ function renderBudget(){
   }).join(''):'<div class="cpw-empty">没有插件声明阈值字段。</div>';
   const fieldsHtml=group?group.fields.map(f=>{
     if(f.type==='select'){
-      return `<div class="cpw-field"><span>${esc(f.label)}</span>${picker(f.key,f.value,f.options||[],f.label)}</div>`;
+      return `<div class="cpw-field" data-setting="${esc(f.key)}"><span>${esc(f.label)}</span>${picker(f.key,f.value,f.options||[],f.label)}</div>`;
     }
-    return `<label class="cpw-field"><span>${esc(f.label)}</span><input type="number" data-field="${esc(f.key)}" value="${esc(f.percent_value)}" min="1" max="100"><span class="cpw-unit">%</span></label>`;
+    return `<label class="cpw-field" data-setting="${esc(f.key)}"><span>${esc(f.label)}</span><input type="number" data-field="${esc(f.key)}" value="${esc(f.percent_value)}" min="1" max="100"><span class="cpw-unit">%</span></label>`;
   }).join(''):'<div class="cpw-empty">选择一个阈值模块查看字段。</div>';
   const resolverPicker=picker('resolver',state.resolver||'',resolvers.map(r=>({value:r.id,label:r.label+(r.missing?' · 缺少 '+r.missing:'')})),'预算策略');
   const ordered=lines.slice().sort((a,b)=>a.tokens-b.tokens);
@@ -444,7 +443,7 @@ function renderBudget(){
     `</section>`+
     `<div class="cpw-main" style="margin-top:10px">`+
       `<section class="cpw-card"><div class="cpw-row-between"><div class="cpw-card-title">阈值模块 <span class="cpw-count">${groups.length}</span></div><div class="cpw-muted">选中高亮 · 轴上拖拽刻度线改阈值</div></div><div class="cpw-list" id="budgetList">${groupRows}</div>`+
-        `<div class="cpw-muted" style="margin-top:10px">预算策略</div><div class="cpw-field" style="margin-top:6px"><span>策略</span>${resolverPicker}</div>`+
+        `<div class="cpw-muted" style="margin-top:10px">预算策略</div><div class="cpw-field" data-setting="resolver" style="margin-top:6px"><span>策略</span>${resolverPicker}</div>`+
         `<div class="cpw-note">${esc(state.reason||'')}</div>`+
       `</section>`+
       `<section class="cpw-card"><div class="cpw-row-between"><div class="cpw-card-title">${group?esc(group.label):'阈值字段'}</div><div class="cpw-muted">${group?esc(group.source):''}</div></div><div class="cpw-fields">${fieldsHtml}</div>`+
@@ -463,13 +462,13 @@ function render(s){
   const tabs=pages.map(p=>{
     const active=p.id==='budget'?page==='budget':(page!=='budget'&&stage===p.id);
     const attr=p.id==='budget'?'data-page="budget"':`data-stage="${p.id}"`;
-    return `<button class="cpw-ptab${active?' active':''}" ${attr}>${p.label}</button>`;
+    return `<button data-setting="${p.id==='budget'?'page:budget':'stage:'+p.id}" class="cpw-ptab${active?' active':''}" ${attr}>${p.label}</button>`;
   }).join('');
   root.innerHTML=`<main class="cpw">`+
     `<header class="cpw-head"><div class="cpw-sub">调整顺序和开关后自动试跑，应用更改后影响后续请求。</div>`+
     `<div class="cpw-head-actions"><span class="cpw-state${dirty?' dirty':''}">${dirty?'草稿待应用':'已同步'}</span>`+
-    `<button class="cpw-btn" data-action="reset" title="撤销本页尚未应用的流水线和阈值改动" ${dirty?'':'disabled'}>撤销更改</button>`+
-    `<button class="cpw-btn primary" data-action="apply" ${dirty?'':'disabled'}>应用更改</button></div></header>`+
+    `<button class="cpw-btn" data-action="reset" data-setting="reset" title="撤销本页尚未应用的流水线和阈值改动" ${dirty?'':'disabled'}>撤销更改</button>`+
+    `<button class="cpw-btn primary" data-action="apply" data-setting="apply" ${dirty?'':'disabled'}>应用更改</button></div></header>`+
     `<div class="cpw-ptabs">${tabs}</div>`+
     (state.message?`<div class="cpw-msg" role="status">${esc(state.message)}</div>`:'')+
     (page==='budget'?renderBudget():renderSteps())+
@@ -636,10 +635,10 @@ class ContextPipelinePage(SettingsWebPage):
 
     def __init__(self, settings_card, parent=None):
         self.settings_card = settings_card
-        self.registry = context_policy_registry.ContextPolicyRegistry.get_instance()
+        self.registry = context_editor
         self.page = "steps"
         self.stage = "ingest"
-        self.draft = self.registry.layout
+        self.draft = self.registry.get_layout()
         self.selected_tier = ""
         self._sample_choice = "auto"
         self._comparison_sample = ""
@@ -665,20 +664,16 @@ class ContextPipelinePage(SettingsWebPage):
     def _threshold_groups() -> list[dict[str, Any]]:
         """从已启用插件的 config_schema 收集带 pipeline 声明的字段，按 group 分组。"""
         try:
-            from ....dependencies import extensions_manager
-            from ....dependencies import plugin_config_registry
+            from ....dependencies import config_schemas, plugin_catalog
 
-            manager = extensions_manager()
-            schemas = plugin_config_registry.get_instance()
+            plugins = plugin_catalog.get_enabled_plugins()
+            schemas = {schema.plugin_name: schema for schema in config_schemas.list_schemas()}
         except Exception as exc:
             logger.warning(f"[ContextPipelinePage] 读取插件配置声明失败: {exc}")
             return []
         groups: list[dict[str, Any]] = []
-        for plugin in manager.list_plugins():
-            try:
-                if not manager.is_enabled(plugin.name) or getattr(plugin, "load_blocked", False):
-                    continue
-            except Exception:
+        for plugin in plugins:
+            if getattr(plugin, "load_blocked", False):
                 continue
             schema = schemas.get(plugin.name)
             if schema is None:
@@ -812,8 +807,23 @@ class ContextPipelinePage(SettingsWebPage):
     def snapshot(self):
         return {"sections": [], "values": self._state()}
 
+    def reveal_setting(self, key: str) -> None:
+        # 搜索只切换展示页。应用和撤销等动作只高亮，保留原来的草稿。
+        if key in {"stage:ingest", "stage:send", "page:budget"}:
+            self._action(key)
+        elif key == "sample":
+            self._action("stage:ingest")
+        elif key == "resolver" or "::" in key:
+            if "::" in key:
+                plugin, _, field = key.partition("::")
+                for group in self._threshold_groups():
+                    if group["plugin"] == plugin and any(f.key == field for f in group["fields"]):
+                        self.selected_group = group["id"]
+                        break
+            self._action("page:budget")
+        super().reveal_setting(key)
+
     def refresh_runtime(self):
-        self.registry = context_policy_registry.ContextPolicyRegistry.get_instance()
         if not self._dirty():
             self._draft_values = self._load_settings()
             self._saved_values = dict(self._draft_values)
@@ -829,9 +839,9 @@ class ContextPipelinePage(SettingsWebPage):
             if label and label != plugin_name:
                 return label
         try:
-            from ....dependencies import extensions_manager
+            from ....dependencies import plugin_catalog
 
-            plugin = extensions_manager().get_plugin(plugin_name)
+            plugin = plugin_catalog.get_plugin(plugin_name)
             if plugin is not None:
                 label = plugin_display.plugin_display_name(plugin.manifest)
                 if label and label != plugin_name:
@@ -856,9 +866,9 @@ class ContextPipelinePage(SettingsWebPage):
         for resolver, _source in plan.resolvers.values():
             labels[resolver.id] = getattr(resolver, "label", "") or "上下文预算策略"
         try:
-            from ....dependencies import extensions_manager
+            from ....dependencies import plugin_catalog
 
-            for plugin in extensions_manager().list_plugins():
+            for plugin in plugin_catalog.list_plugins():
                 labels[plugin.name] = self._plugin_label(plugin.name, plugin.manifest)
         except Exception:
             pass
@@ -882,9 +892,9 @@ class ContextPipelinePage(SettingsWebPage):
         """列出未由所属插件提供的已安装层，并说明加载状态或 ID 冲突。"""
         try:
             from ....dependencies import component_items
-            from ....dependencies import extensions_manager
+            from ....dependencies import plugin_catalog
 
-            manager = extensions_manager()
+            manager = plugin_catalog
             registered_tiers = self.registry.tiers()
             modules = []
             for plugin in manager.list_plugins():
@@ -1216,24 +1226,12 @@ class ContextPipelinePage(SettingsWebPage):
         return system, messages, options, choice, note
 
     def _project_sample(self, plan):
-        from ....dependencies import pipeline as _pipeline_service
-
         config = dict(self._llm_config() or {"模型名称": "gpt-4", "context_limit": 8192})
         system, messages, options, choice, sample_note = self._trial_input(plan, config)
-        pipeline = _pipeline_service.ContextPipeline(self.registry)
         ingest = self.stage == "ingest"
-        # 入库只处理本批工具结果，预览统计也保持相同范围。
-        sample = [m for m in messages if m["role"] == "tool"] if ingest else messages
-        chain = [t for t in plan.chain if getattr(t, "preview_safe", not ingest) is True]
-        safe_ids = {t.id for t in chain}
-        view = pipeline._build_view(
-            copy.deepcopy(sample), config, self.stage, system_content="" if ingest else system, resolver=plan.resolver
+        sample, safe_ids, view = context_editor.preview(
+            self.stage, plan, messages, config, system, self._new_preview_artifact_root() if ingest else None
         )
-        view.step_outputs = {}
-        if ingest:
-            view.session_id = "context-preview"
-            view.artifact_root = self._new_preview_artifact_root()
-        pipeline.run(view, chain)
 
         stats = {stat.tier_id: stat for stat in view.stats}
         initial = previous = _message_cards("" if ingest else system, sample)
@@ -1332,7 +1330,7 @@ class ContextPipelinePage(SettingsWebPage):
             }
 
     def _dirty(self):
-        return self.draft != self.registry.layout or self._draft_values != self._saved_values
+        return self.draft != self.registry.get_layout() or self._draft_values != self._saved_values
 
     def _update_js(self):
         timer = self.__dict__.get("_reorder_refresh_timer")
@@ -1400,7 +1398,7 @@ class ContextPipelinePage(SettingsWebPage):
         if key not in plan.tiers:
             return self.draft
         tier = plan.tiers[key][0]
-        ordered = context_policy_registry.ordered_tiers([*plan.chain, tier], active)
+        ordered = context_editor.ordered_tiers([*plan.chain, tier], active)
         return replace(
             self.draft,
             excluded=tuple(k for k in self.draft.excluded if k != key),
@@ -1469,7 +1467,7 @@ class ContextPipelinePage(SettingsWebPage):
                     self._reorder_refresh_timer.start(220)
                     return
         elif action == "reset":
-            self.draft = self.registry.layout
+            self.draft = self.registry.get_layout()
             self._draft_values = dict(self._saved_values)
             self.selected_tier = ""
             self._message = "已撤销未应用的改动。"

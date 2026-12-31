@@ -18,7 +18,7 @@ from contextlib import AbstractContextManager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial, update_wrapper
-from types import CoroutineType, FunctionType, MethodType
+from types import CoroutineType, FunctionType, MappingProxyType, MethodType
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set
 
 from drifox_zero.capabilities import catalog
@@ -148,6 +148,20 @@ def _factory_result(value, check):
 # 异步服务可以经注入代理、会话路由和其它服务转发。只传递复核函数，不给插件增加保留参数。
 _dispatch_checks: ContextVar[tuple[Callable, ...]] = ContextVar("service_dispatch_checks", default=())
 
+# 服务调用者的插件名栈。调用方池在真正进入插件服务前压入自身身份，服务实现（例如
+# 界面工坊的挂载）据此把产生的位置归属到对应插件，不需要插件在调用参数里自报身份。
+_service_caller: ContextVar[str] = ContextVar("service_caller", default="")
+
+
+def current_service_caller() -> str:
+    """当前正在执行的插件服务调用方插件名（最内层消费方）；不在服务调用中时返回空串。
+
+    在服务调用期间派生的后台任务/协程会继承该上下文，服务实现内应只在当前
+    调用栈内读取，不应长期缓存返回值。
+    """
+    # ContextVar 的 token 已保留上一层调用者，退出时自动恢复，异步任务仍有独立上下文。
+    return _service_caller.get()
+
 
 def check_dispatch() -> None:
     """在真正发送跨进程请求前重新核对调用链上的消费方、授权和依赖。"""
@@ -156,12 +170,16 @@ def check_dispatch() -> None:
 
 
 class _DeferredCall:
-    """同步包装器已经创建了协程。外层 Task 若在首拍前取消，也要关闭尚未交付的内层协程。"""
+    """同步包装器已经创建了协程。外层 Task 若在首拍前取消，也要关闭尚未交付的内层协程。
 
-    __slots__ = ("pending",)
+    ``caller`` 只在 ``published`` 路径（服务调用）生效，与调用方池压栈的语义一致。
+    """
 
-    def __init__(self, pending):
+    __slots__ = ("pending", "caller")
+
+    def __init__(self, pending, caller: str = ""):
         self.pending = pending
+        self.caller = caller
 
     def __del__(self):
         if self.pending is not None:
@@ -182,16 +200,19 @@ class _DeferredCall:
         if published:
             token = _dispatch_checks.set((*_dispatch_checks.get(), check))
             try:
-                result = await pending
-                check(deferred=True)
-                return result
+                with _service_caller.set(self.caller) if self.caller else nullcontext():
+                    result = await pending
+                    check(deferred=True)
+                    return result
             finally:
                 _dispatch_checks.reset(token)
         result = await pending
         return _factory_result(result, check) if factory else result
 
 
-def _guard_call(fn, check: Callable[..., None], *, factory: bool = False, published: bool = False, resolve=None):
+def _guard_call(
+    fn, check: Callable[..., None], *, factory: bool = False, published: bool = False, resolve=None, caller: str = ""
+):
     """同步命令、异步命令及返回协程的同步包装器共用同一代授权。"""
     if published:
         asynchronous = bool(fn.__code__.co_flags & inspect.CO_COROUTINE)
@@ -210,10 +231,11 @@ def _guard_call(fn, check: Callable[..., None], *, factory: bool = False, publis
             if published:
                 token = _dispatch_checks.set((*_dispatch_checks.get(), check))
                 try:
-                    result = await fn(*args, **kwargs)
-                    # 从执行器返回到事件循环之间也可能撤权。只丢弃结果，不重试操作。
-                    check(deferred=True)
-                    return result
+                    with _service_caller.set(caller) if caller else nullcontext():
+                        result = await fn(*args, **kwargs)
+                        # 从执行器返回到事件循环之间也可能撤权。只丢弃结果，不重试操作。
+                        check(deferred=True)
+                        return result
                 finally:
                     _dispatch_checks.reset(token)
             result = await fn(*args, **kwargs)
@@ -226,10 +248,14 @@ def _guard_call(fn, check: Callable[..., None], *, factory: bool = False, publis
         # 同步服务直接解析本代操作，省去第二层可变参数转发。解析器只弱引用发布者，
         # 每次仍在锁内检查代际、授权、依赖和回合版本，释放锁后再执行用户代码。
         action = resolve() if resolve is not None else fn
-        result = action(*args, **kwargs) if kwargs else action(*args)
+        if caller:
+            with _service_caller.set(caller):
+                result = action(*args, **kwargs) if kwargs else action(*args)
+        else:
+            result = action(*args, **kwargs) if kwargs else action(*args)
         if isinstance(result, CoroutineType) and inspect.getcoroutinestate(result) == inspect.CORO_CREATED:
             # 只接管尚未执行的原生协程。外部 Task/Future 的调度和取消仍由原调用方管理。
-            return _DeferredCall(result).run(check, factory, published)
+            return _DeferredCall(result, caller).run(check, factory, published)
         return _factory_result(result, check) if factory else result
 
     return invoke if published else update_wrapper(invoke, fn)
@@ -279,7 +305,8 @@ class CapabilityPool(Mapping):
         self._ceiling = None
         self._surface_version = registry._surface_versions.get(surface, 0) if registry is not None else 0
         self._values: Dict[str, Any] = {}
-        self._audited: Set[str] = set()
+        # 有注册表时审计已跨池去重，仅独立构造的池需要自己的集合。
+        self._audited: set[str] | None = set() if registry is None else None
 
     # ── Mapping 协议 ──
 
@@ -312,6 +339,7 @@ class CapabilityPool(Mapping):
         if self._scope is not None and (
             self._limit is not None
             or cap_id in _GUARDED_ACTIONS
+            or (self._registry is not None and (hub := self._registry.process_pool) is not None and hub.imports(cap_id, self._surface))
             or ((spec := catalog.get(cap_id)) and spec.level is CapabilityLevel.HIGH)
         ):
             check = self._access_check(legacy, cap_id, binding)
@@ -329,7 +357,7 @@ class CapabilityPool(Mapping):
                 assert check is not None
                 # runtime 额外包有会话版本路由，保留其完整调用路径。
                 resolve = getattr(binding, "resolve_service", None) if self._surface != "runtime" else None
-                value = _guard_call(value, check, published=True, resolve=resolve)
+                value = _guard_call(value, check, published=True, resolve=resolve, caller=self._plugin)
             elif _function(value):
                 check = check or self._access_check(legacy, cap_id, binding)
                 value = _guard_call(value, check, factory=cap_id in _GUARDED_FACTORIES)
@@ -343,6 +371,10 @@ class CapabilityPool(Mapping):
             current = self._legacy_providers.get(legacy) if legacy else self._providers.get(cap_id)
             if current is not binding:
                 raise CapabilityDenied(self._plugin, cap_id, self._declared, reason="replaced")
+            if not legacy and self._registry is not None and getattr(binding, "direct", False) and check is not None:
+                from .direct import bind
+
+                value = bind(self, cap_id, binding, value, check)
             return self._values.setdefault(key, value)
 
     def _access_check(self, legacy: str, cap_id: str, binding) -> Callable[[], None]:
@@ -416,8 +448,14 @@ class CapabilityPool(Mapping):
         if dispose is None:
             raise RuntimeError("只能主动关闭 branch 创建的子作用域")
         dispose()
+        self._retire()
+
+    def _retire(self) -> None:
+        # 已关闭的池可能仍由插件持有，不能靠下一次惰性刷新释放旧实现和宿主。
         self._values.clear()
-        self._host = None
+        self._host = self._spec = None
+        self._declared = self._allowed_set = _NO_IDS
+        self._providers = self._legacy_providers = _NO_ALIASES
 
     def _derive(self, cap_ids, *, branch: bool):
         reg = self._registry
@@ -570,8 +608,9 @@ class CapabilityPool(Mapping):
     def search(self, query: str, *, limit: int = 12) -> list[dict]:
         from .metadata import search
 
-        return [{**item, "status": self.status(item["id"])}
-                for item in search(query, surface=self._surface, limit=limit)]
+        return [
+            {**item, "status": self.status(item["id"])} for item in search(query, surface=self._surface, limit=limit)
+        ]
 
     def example(self, cap_id: str, operation: str = "") -> str:
         contract = self.describe(cap_id).get("contract", {})
@@ -598,6 +637,10 @@ class CapabilityPool(Mapping):
         权限判定统一走 cap_id：旧键只是 API 形状，不是权限单位。
         """
         allowed = self._allowed()
+        if not self._plugin and self._registry is not None:
+            network = self._registry.process_pool
+            if network is not None and network.imports(cap_id, self._surface):
+                return None
         provider = self._legacy_providers.get(key)
         if provider is None:
             # 共享规格只保存已获准的别名。其它能力占用该名称时，不能错误回退到调用方指定的主实现。
@@ -621,9 +664,8 @@ class CapabilityPool(Mapping):
         if reg is None:
             return self._allowed_set
         if scope is not None and scope.closed:
-            self._values.clear()
-            self._declared = frozenset()
-            return frozenset()
+            self._retire()
+            return _NO_IDS
         # 绝大部分注册变化只影响其它声明。未命中的池保持无锁读取。
         stale = (
             self._spec.stale
@@ -638,9 +680,7 @@ class CapabilityPool(Mapping):
         with reg._lock:
             declared = self._declared
             if scope is not None and scope.closed:
-                self._values.clear()
-                self._allowed_set = frozenset()
-                self._declared = frozenset()
+                self._retire()
                 return
             if self._grant is not None and self._grant.ceiling is not None:
                 self._ceiling = self._grant.ceiling
@@ -652,7 +692,8 @@ class CapabilityPool(Mapping):
             spec = reg._spec_locked((self._plugin, self._surface, declared))
             self._surface_version = reg._surface_versions.get(self._surface, 0)
             self._declared = declared
-            if spec.providers is self._providers:
+            # 不同声明可共享空实现表。换代依据规格身份，不能漏掉后续新增的提供者。
+            if spec is self._spec:
                 return
             # 只保留同一次注册的惰性实例，跨池共享的索引本身从不就地修改。
             retained = {}
@@ -691,20 +732,24 @@ class CapabilityPool(Mapping):
             if key in reg._audited:
                 return
             reg._audited.add(key)
-            self._audited.add(cap_id)
-        elif cap_id in self._audited:
-            return
         else:
+            assert self._audited is not None
+            if cap_id in self._audited:
+                return
             self._audited.add(cap_id)
+        if self._surface == "runtime":
+            return  # 进程组装在日志初始化前发生。权限审计保留在 registry._audited。
         spec = catalog.get(cap_id)
         level = spec.level.value if spec else "unknown"
         msg = f"[CapabilityAudit] plugin={self._plugin or '(builtin)'} cap={cap_id} level={level}"
-        if self._surface == "runtime":
-            return  # 进程组装在日志初始化前发生。权限审计保留在 registry._audited。
         if spec is not None and spec.level is CapabilityLevel.HIGH:
             logger.warning(msg)
         else:
             logger.info(msg)
+
+
+_NO_IDS: frozenset[str] = frozenset()
+_NO_ALIASES: Mapping[str, Any] = MappingProxyType({})
 
 
 class _ServiceView(CapabilityPool):
@@ -715,15 +760,23 @@ class _ServiceView(CapabilityPool):
         registry._ensure_open()
         scope.has_service_grants = True
         surface = scope.surface
+        declared = frozenset(ids)
+        providers = {cid: entry for cid in ids if (entry := registry._entries.get((cid, surface))) is not None}
+        # 表在锁内新建且只属于当前视图。全部可用时直接复用声明集合，缺项仍须保留以便后续热加载。
+        allowed = declared
+        if len(providers) != len(declared):
+            allowed = frozenset(providers) if providers else _NO_IDS
         return cls(
             plugin=scope.plugin,
             surface=surface,
             host=None,
             registry=registry,
             scope=scope,
-            declared=frozenset(ids),
-            ungated=frozenset(),
-            providers={cid: entry for cid in ids if (entry := registry._entries.get((cid, surface))) is not None},
+            declared=declared,
+            ungated=_NO_IDS,
+            providers=providers,
+            allowed=allowed,
+            legacy_providers=_NO_ALIASES,
         )
 
     def _refresh(self, reg, scope) -> None:

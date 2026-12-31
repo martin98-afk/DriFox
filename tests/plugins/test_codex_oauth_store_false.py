@@ -87,7 +87,7 @@ def test_codex_transport_thinking_on_keeps_summary(transport):
 
 def test_codex_by_provider_name_without_api_url_or_registry(transport, monkeypatch):
     """不传 API_URL 且 adapter 注册表未初始化时，按 provider_name 仍能识别 Codex backend"""
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
     empty_reg = ModelAdapterRegistry()
     monkeypatch.setattr(ModelAdapterRegistry, "get_instance", staticmethod(lambda: empty_reg))
@@ -109,7 +109,7 @@ def test_generic_openai_responses_unaffected(transport):
 
 
 def test_create_stream_applies_store_false_via_process_flags(transport, codex_adapter):
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 
     captured = {}
 
@@ -146,7 +146,7 @@ def test_provider_default_models_are_retired_free(codex_provider):
 
     codex_provider.register(_Reg())
     p = captured[0]
-    assert p.default_model == "gpt-6.1-sol"
-    assert "gpt-6.1-sol" in p.models
+    assert p.default_model == "gpt-6.2-sol"
+    assert p.models == ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"]
     for legacy in ("gpt-5.3-codex", "gpt-5.2", "gpt-5.4", "gpt-5.5"):
         assert legacy not in p.models

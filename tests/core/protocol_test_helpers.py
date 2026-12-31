@@ -2,7 +2,7 @@
 """worker 协议通道测试辅助 — 为 mock worker 注入假 transport / sink。
 
 背景（2026-09 协议插件化）：chat/completions 的请求组装与响应解析已从
-chat_worker 下沉到 system-transports + system-stream-sinks 插件。此前测试直接
+model_exchange 下沉到 system-transports + system-stream-sinks 插件。此前测试直接
 mock worker 的 `_build_api_request_kwargs` / `_process_response` / `_get_http_client`
 （实现细节），迁移后这些属性不再被读取，故测试改为**经注册表注入假实现**——
 测的仍是行为（重试次数、返回值语义），只是注入点从内部方法变为插件契约。
@@ -65,8 +65,8 @@ class TemporaryChannel:
     """注册假实现并在退出时还原（防止污染其他测试）"""
 
     def __init__(self, transport, sink=None) -> None:
-        from plugins.conversation_engine.registries.stream_sink_registry import StreamSinkRegistry
-        from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+        from plugins.model_backend.registries.stream_sink_registry import StreamSinkRegistry
+        from plugins.model_backend.registries.transport_registry import TransportRegistry
 
         # unregister_source 只能删除测试源，同 ID 被覆盖的系统通道不会自动回来。
         with ExitStack() as temporary:

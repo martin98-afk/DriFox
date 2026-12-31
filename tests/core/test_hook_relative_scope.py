@@ -29,7 +29,7 @@ from pathlib import Path
 import pytest
 from loguru import logger
 
-from plugins.conversation_engine.core.hooks.hook_manager import Hook, HookWorker
+from plugins.hook_dispatch.core.hooks.hook_manager import Hook, HookWorker
 
 _IS_WIN = sys.platform == "win32"
 

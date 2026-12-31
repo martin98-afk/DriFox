@@ -11,6 +11,8 @@ description: 插件组件文档索引——按组件加载对应文件
 |------|------|
 | [Commands（斜杠命令）](components/commands.md) | `commands.md` |
 | [Agents（@智能体）](components/agents.md) | `agents.md` |
+| [子代理执行器](components/subagent-executors.md) | `subagent-executors.md` |
+| [交互启动入口](components/interaction-entries.md) | `interaction-entries.md` |
 | [Skills（AI 技能）](components/skills.md) | `skills.md` |
 | [Hooks（事件钩子）](components/hooks.md) | `hooks.md` |
 | [MCP（服务器配置）](components/mcp.md) | `mcp.md` |

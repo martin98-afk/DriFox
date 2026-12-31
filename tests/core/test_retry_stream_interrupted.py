@@ -12,8 +12,8 @@
 
 import pytest
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
-from plugins.conversation_engine.contracts.stream_sink import StreamInterruptedError
+from plugins.model_backend.inference.model_exchange import ModelExchange
+from plugins.model_backend.contracts.stream_sink import StreamInterruptedError
 from tests.core.protocol_test_helpers import FakeStreamSink
 
 class _SignalStub:
@@ -53,14 +53,14 @@ def _make_worker(transport, monkeypatch):
         "API_URL": "https://api.openai.com/v1",
         "模型名称": "gpt-4o",
     }
-    worker = OpenAIChatWorker(messages=[], session_messages=[], llm_config=cfg)
+    worker = ModelExchange(messages=[], session_messages=[], llm_config=cfg)
     worker.retry_resolved = _SignalStub()
     worker.retry_status = _SignalStub()
     worker._http_client = None
     worker._chat_transport = transport
     worker._stream_sink_override = FakeStreamSink(result=(True, True))
     # 加速：重试等待不真睡（真实逻辑中每 0.5s 检查一次取消标志）
-    monkeypatch.setattr("plugins.conversation_engine.core.workers.chat_worker.time.sleep", lambda s: None)
+    monkeypatch.setattr("plugins.model_backend.inference.model_exchange.time.sleep", lambda s: None)
     return worker
 
 
@@ -87,7 +87,7 @@ def test_worker_snapshot_tracks_retry_until_connection_recovers(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    from plugins.conversation_engine.services.clients import _worker_state
+    from plugins.session_backend.services.clients import _worker_state
 
     transport = _InterruptingTransport(StreamInterruptedError("temporary error", retryable=True))
     worker = _make_worker(transport, monkeypatch)
@@ -118,9 +118,9 @@ def test_worker_snapshot_tracks_retry_until_connection_recovers(monkeypatch):
     worker.retry_resolved.emit = capture
     assert worker._make_api_call([{"role": "user", "content": "hi"}]) == (True, True)
     assert snapshots == [
-        (("ServerOverload", 1, 2, 5), None),
-        (("ServerOverload", 1, 2, 2), None),
-        (("ServerOverload", 1, 2, -2), None),
+        (("ServerOverload", 1, 5, 5), None),
+        (("ServerOverload", 1, 5, 2), None),
+        (("ServerOverload", 1, 5, -2), None),
         (None, None),
     ]
 

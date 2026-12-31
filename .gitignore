@@ -25,6 +25,7 @@ logs/
 .DS_Store
 Thumbs.db
 /.drifox*/
+/..drifox.backend-writers/
 /.drifox/app.config
 .workbuddy/
 
@@ -39,6 +40,7 @@ docs/perf/*
 !docs/perf/session-storage.md
 docs/plugins/*
 !docs/plugins/drifox-zero.md
+!docs/plugins/zero-desktop.md
 !docs/plugins/desktop-studio.md
 !docs/plugins/managed-extensions.md
 !docs/plugins/frontend.md
@@ -49,6 +51,7 @@ docs/plugins/*
 !docs/plugins/ui-slots.md
 !docs/plugins/ui-workspace.md
 !docs/plugins/mcp-oauth.md
+!docs/plugins/oauth-renewal.md
 !docs/plugins/capabilities.md
 !docs/plugins/assistant-memory.md
 !docs/plugins/plugin-reload.md
@@ -126,3 +129,7 @@ $RECYCLE.BIN/
 # 探针输出（体积可达 GB 级，禁止入库）
 tests/debug/_*.txt
 tests/debug/*.log
+/tests/debug/_probe_data*/
+
+# drifox-dev 的运行时状态锁
+/plugins/system-skills/skills/drifox-dev/state/state.json.lock

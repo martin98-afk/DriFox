@@ -10,7 +10,7 @@ error 时 get_all 把失败静默转成空列表 []，宿主把空列表装进�
 from unittest.mock import MagicMock
 
 def _make_repo():
-    from plugins.session_storage.store.input_history_repo import InputHistoryRepository
+    from plugins.storage_backend.store.input_history_repo import InputHistoryRepository
 
     db = MagicMock()
     db.is_connected = True

@@ -10,7 +10,7 @@ messages.setter 释放/替换消息体后，worker 线程 TLS 里的旧列表投
 import gc
 import tracemalloc
 
-from plugins.conversation_engine.core.conversation.message_content import (
+from plugins.session_backend.core.conversation.message_content import (
     _get_consolidate_cache,
     _pending_invalidate,
     consolidate_messages,
@@ -64,7 +64,7 @@ class TestInvalidateReleaseFreesTlsProjection:
 
     def test_pending_registry_capacity_capped(self):
         """登记表容量封顶，工作线程错过窗口时会主动清理。"""
-        from plugins.conversation_engine.core.conversation.message_content import _PENDING_INVALIDATE_MAX
+        from plugins.session_backend.core.conversation.message_content import _PENDING_INVALIDATE_MAX
 
         _pending_invalidate.clear()
         lists = [[{"role": "user", "content": str(i)}] for i in range(_PENDING_INVALIDATE_MAX + 10)]
@@ -92,7 +92,7 @@ def test_each_thread_consumes_an_invalidation_once():
 
 
 def test_release_only_drops_matching_message_and_token_caches():
-    from plugins.conversation_engine.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
     from plugins.foundation.infra import token_estimator as te
 
     kept = ChatSession(messages=_big_messages(4))
@@ -112,7 +112,7 @@ def test_release_only_drops_matching_message_and_token_caches():
 
 
 def test_missed_invalidation_window_drops_stale_projection():
-    from plugins.conversation_engine.core.conversation.message_content import _PENDING_INVALIDATE_MAX
+    from plugins.session_backend.core.conversation.message_content import _PENDING_INVALIDATE_MAX
 
     messages = _big_messages(40)
     first = consolidate_messages(messages)
@@ -129,7 +129,7 @@ def test_missed_invalidation_window_drops_stale_projection():
 
 
 def test_evicted_projection_does_not_pin_token_cache():
-    from plugins.conversation_engine.core.conversation.message_content import _MAX_CONSOLIDATE_ENTRIES
+    from plugins.session_backend.core.conversation.message_content import _MAX_CONSOLIDATE_ENTRIES
     from plugins.foundation.infra import token_estimator as te
 
     lists = [_big_messages(i + 3) for i in range(_MAX_CONSOLIDATE_ENTRIES + 1)]
@@ -140,3 +140,37 @@ def test_evicted_projection_does_not_pin_token_cache():
         consolidate_messages(other)
     assert te._lookup_token_cache(first, "gpt-4", 0) is None
     assert (id(first), "gpt-4", 0) not in te._get_prefix_cursors()
+
+
+def test_release_follows_projections_across_idle_threads():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from plugins.foundation.infra import token_estimator as te
+
+    def project(rows):
+        result = consolidate_messages(rows)
+        te.count_messages_tokens(result)
+        return result
+
+    # 让下游线程先登记，且把上游原始表重新命中到 LRU 末端。释放不能取决于遍历顺序。
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        kept = _big_messages(2)
+        keep_view = pool.submit(project, kept).result()
+        messages = _big_messages(5)
+        first = project(messages)
+        second = pool.submit(project, first).result()
+        third = project(second)
+        assert consolidate_messages(messages) is first
+        invalidate_consolidate_cache(messages, release=True)
+        retired = {id(messages), id(first), id(second), id(third)}
+
+        def check():
+            assert all(key[0] not in retired for key in _get_consolidate_cache()["_entries"])
+            assert all(id(entry[0]) not in retired for entry in te._get_token_cache())
+            assert all(key[0] not in retired for key in te._get_prefix_cursors())
+
+        check()
+        pool.submit(check).result()
+        assert pool.submit(project, kept).result() is keep_view
+        assert first == second == third
+        invalidate_consolidate_cache(kept, release=True)

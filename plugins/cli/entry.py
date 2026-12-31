@@ -250,12 +250,12 @@ def main():
         if code := run(args):
             parser.exit(code)
     elif subcommand == "serve":
-        from .serve import run
+        from .dependencies import backend_serve
 
         if args.port is not None and (args.stdio or not 0 <= args.port <= 65535):
             parser.error("--port 需要 0 到 65535 之间的整数，不能与 --stdio 同用")
         try:
-            run(args)
+            backend_serve(port=args.port, stdio=args.stdio)
         except (RuntimeError, ValueError, OSError) as exc:
             parser.exit(1, f"{exc}\n")
     elif subcommand == "turns":
@@ -335,6 +335,7 @@ def _run_chat(args):
         model_override=args.model,
         api_base_override=args.api_base,
         api_key_override=args.api_key,
+        prepare_request=bool(args.oneshot),
     )
     if not backend:
         if args.jsonl:
@@ -361,12 +362,26 @@ def _run_chat(args):
         backend.cleanup()
 
 
+class _PreloadOpenAI:
+    """只加载模块，客户端仍由请求线程按最终模型、代理和凭据创建。"""
+
+    def run(self) -> None:
+        try:
+            from .dependencies import http_client
+
+            http_client.preload_openai_resources()
+        except Exception:
+            logger.debug("[CLI] 模型 SDK 预加载失败，首次请求时重试")
+
+
 def _init_headless_backend(
     workdir: Optional[str] = None,
     provider_override: Optional[str] = None,
     model_override: Optional[str] = None,
     api_base_override: Optional[str] = None,
     api_key_override: Optional[str] = None,
+    *,
+    prepare_request: bool = False,
 ):
     """初始化无头后端
 
@@ -389,9 +404,7 @@ def _init_headless_backend(
         pm = extensions_manager()
         if not pm.is_initialized():
             pm.initialize(base_paths.get_app_data_dir())
-        extensions_components.warmup_runtime_components()
         cwd = os.path.abspath(workdir or os.getcwd())
-
 
         def get_model_config():
             """从配置构建模型配置"""
@@ -439,7 +452,7 @@ def _init_headless_backend(
                 "provider_name": cfg.get("provider_name", "openai"),
                 "模型名称": final_model,
                 "API_KEY": api_key,
-                # NOTE: chat_worker 读取的是 "API_URL" 而非 "APIBase"
+                # NOTE: 运行时 读取的是 "API_URL" 而非 "APIBase"
                 "API_URL": base_url,
                 # 窗口缺省时交由模型能力解析器决定，max_tokens 只约束输出。
                 **{key: cfg[key] for key in (
@@ -453,6 +466,16 @@ def _init_headless_backend(
                 "思考等级": cfg.get("思考等级"),
             }
 
+        # 单次聊天已有输入，允许 SDK 冷导入与组件发现重叠。交互待机和自选服务商保持惰性加载。
+        if prepare_request and not provider_override:
+            try:
+                # 供应商显示名可由用户自定。原生协议和未识别的认证方式不做推测。
+                auth = str(get_model_config()["认证方式"] or "bearer").strip().lower()
+                if auth in {"bearer", "bce", "none"}:
+                    dispatch.tasks.start(_PreloadOpenAI())
+            except Exception:
+                logger.debug("[CLI] 跳过模型 SDK 预加载，首次请求按原路径初始化")
+        extensions_components.warmup_runtime_components()
         return SessionClient(cwd, get_model_config)
     except Exception as e:
         print(f"后端初始化失败: {e}", file=sys.stderr)
@@ -544,7 +567,7 @@ def _run_repl(backend, args):
             if not user_input.strip():
                 continue
 
-            if user_input.strip() == "/quit":
+            if user_input.strip() in ("/quit", "/exit"):
                 if _streaming[0]:
                     _pending_exit[0] = True
                     backend.stop_streaming()
@@ -577,7 +600,7 @@ def _show_repl_help():
 可用命令:
   /help      显示此帮助
   /clear     重置当前会话
-  /quit      退出 CLI
+  /quit      退出 CLI（也可用 /exit）
 \033[0m""")
 
 
@@ -650,9 +673,9 @@ def _run_status():
             print(f"Base URL:  {cfg.get('API_URL', '未设置')}")
             print(f"API Key:   {'已设置' if cfg.get('API_KEY') else '未设置'}")
         else:
-            print(f"当前模型:  {settings.llm_selected_model.value or '未设置'}")
-            print(f"Base URL:  {"" or '未设置'}")
-            print(f"API Key:   {'已设置' if "" else '未设置'}")
+            print(f"当前模型:  {selected or '未设置'}")
+            print("Base URL:  未设置")
+            print("API Key:   未设置")
     except Exception as e:
         print(f"配置读取失败: {e}")
 
@@ -662,7 +685,7 @@ def _run_status():
 def _run_providers(args):
     """列出已配置的模型供应商"""
     try:
-        from .dependencies import provider_registry
+        from .dependencies import provider_catalog
         from .dependencies import base_settings
 
         settings = base_settings()
@@ -691,10 +714,10 @@ def _run_providers(args):
             print("  (暂无已保存的供应商配置)")
             print()
             print("  可用内置供应商:")
-            registry = provider_registry.ProviderRegistry.get_instance()
-            for pname in registry.names():
-                default_model = registry.get(pname).default_model
-                print(f"    \033[33m{pname}\033[0m  \033[90m({default_model})\033[0m")
+            # 一次快照，避免逐项跨服务查询时遇到服务商热卸载。
+            for provider in sorted(provider_catalog.all(), key=lambda item: item.name):
+                default_model = (provider.default_model or "").strip() or "未设默认模型"
+                print(f"    \033[33m{provider.name}\033[0m  \033[90m({default_model})\033[0m")
             print()
             print("  使用方式: drifox chat -p \"供应商名称\" -z \"你好\"")
             print()

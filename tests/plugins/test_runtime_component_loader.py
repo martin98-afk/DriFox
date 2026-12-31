@@ -14,13 +14,13 @@ def test_scan_and_register_engine_plugin(tmp_path, plugin_enabled):
     与 LoopPolicy 测试同构：临时插件目录 → scan_roots → 断言 factories() 含工厂 → 删除插件目录重扫 → 断言清理。
     """
     from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
-    from plugins.conversation_engine.registries.engine_registry import EngineRegistry
+    from plugins.session_backend.registries.engine_registry import EngineRegistry
 
     plugin_dir = tmp_path / "demo-engine-plugin"
     (plugin_dir / "engines").mkdir(parents=True)
     (plugin_dir / "engines" / "minimal.py").write_text(
         "# -*- coding: utf-8 -*-\n"
-        "from plugins.conversation_engine.contracts.dialogue_engine import ENGINE_SLOT_UI\n\n"
+        "from plugins.session_backend.contracts.dialogue_engine import ENGINE_SLOT_UI\n\n"
         "class MinimalEngineFactory:\n"
         '    id = ENGINE_SLOT_UI  # 槽位 = "ui"\n'
         '    tag = "minimal"\n\n'
@@ -57,14 +57,14 @@ def test_scan_and_register_engine_plugin(tmp_path, plugin_enabled):
 
 def test_scan_and_register_loop_policy_plugin(tmp_path, plugin_enabled):
     from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     # 造一个插件目录：loop_policies/minimal.py
     plugin_dir = tmp_path / "demo-plugin"
     (plugin_dir / "loop_policies").mkdir(parents=True)
     (plugin_dir / "loop_policies" / "minimal.py").write_text(
         "# -*- coding: utf-8 -*-\n"
-        "from plugins.conversation_engine.contracts.loop_policy import LoopDecision\n\n"
+        "from plugins.runtime_bridge.contracts.loop_policy import LoopDecision\n\n"
         "class MinimalLoopPolicy:\n"
         '    id = "minimal"\n\n'
         "    def should_continue(self, state):\n"
@@ -104,7 +104,7 @@ def test_warmup_component_is_idempotent_per_component(monkeypatch, tmp_path):
     """
     from plugins.extension_host.loaders import runtime_component_loader as rcl
 
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     # 同一进程的其他宿主测试可能已预热真实注册表。给首轮使用独立的加载器和扫描根。
     loader = rcl.RuntimeComponentLoader("loop_policies", LoopPolicyRegistry())
@@ -135,8 +135,8 @@ def test_warmup_registers_system_builtin_first():
     from plugins.extension_host.loaders.runtime_component_loader import warmup_runtime_components
 
     warmup_runtime_components()
-    from plugins.conversation_engine.registries.model_adapter_registry import ModelAdapterRegistry
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
     from plugins.session_storage.registries.storage_registry import StorageRegistry
 
     adapters = ModelAdapterRegistry.get_instance().adapters()
@@ -149,7 +149,7 @@ def test_cross_root_user_overrides_system(tmp_path, monkeypatch, plugin_enabled)
     """跨根覆盖：两个 tmp 根（伪造 system / user），同 id 注册，后者覆盖前者。"""
     from plugins.extension_host.loaders import runtime_component_loader as rcl
     from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     system_root = tmp_path / "system"
     user_root = tmp_path / "user"
@@ -160,7 +160,7 @@ def test_cross_root_user_overrides_system(tmp_path, monkeypatch, plugin_enabled)
     # system 插件：基线实现
     (system_root / "shared-plugin" / "loop_policies" / "shared.py").write_text(
         "# -*- coding: utf-8 -*-\n"
-        "from plugins.conversation_engine.contracts.loop_policy import LoopDecision\n\n"
+        "from plugins.runtime_bridge.contracts.loop_policy import LoopDecision\n\n"
         "class SystemSharedLoopPolicy:\n"
         '    id = "shared"\n'
         '    tag = "system"\n\n'
@@ -175,7 +175,7 @@ def test_cross_root_user_overrides_system(tmp_path, monkeypatch, plugin_enabled)
     # user 插件：同名 id 但 tag 标记为 user（用于断言 user 胜出）
     (user_root / "shared-plugin" / "loop_policies" / "shared.py").write_text(
         "# -*- coding: utf-8 -*-\n"
-        "from plugins.conversation_engine.contracts.loop_policy import LoopDecision\n\n"
+        "from plugins.runtime_bridge.contracts.loop_policy import LoopDecision\n\n"
         "class UserSharedLoopPolicy:\n"
         '    id = "shared"\n'
         '    tag = "user"\n\n'
@@ -216,13 +216,13 @@ def test_cross_root_user_overrides_system(tmp_path, monkeypatch, plugin_enabled)
 def test_module_registered_in_sys_modules(tmp_path, plugin_enabled):
     """加载后 sys.modules 含 drifox_rt_<comp_dir>_<plugin>_<stem> 模块名。"""
     from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     plugin_dir = tmp_path / "demo-plugin"
     (plugin_dir / "loop_policies").mkdir(parents=True)
     (plugin_dir / "loop_policies" / "minimal.py").write_text(
         "# -*- coding: utf-8 -*-\n"
-        "from plugins.conversation_engine.contracts.loop_policy import LoopDecision\n\n"
+        "from plugins.runtime_bridge.contracts.loop_policy import LoopDecision\n\n"
         "class MinimalLoopPolicy:\n"
         '    id = "minimal"\n\n'
         "    def should_continue(self, state):\n"
@@ -254,13 +254,13 @@ def test_module_registered_in_sys_modules(tmp_path, plugin_enabled):
 def test_scan_lock_concurrent(tmp_path, plugin_enabled, monkeypatch):
     """两线程并发 scan_roots → 最终状态稳定，无重复 / 无遗漏。"""
     from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     plugin_dir = tmp_path / "demo-plugin"
     (plugin_dir / "loop_policies").mkdir(parents=True)
     (plugin_dir / "loop_policies" / "minimal.py").write_text(
         "# -*- coding: utf-8 -*-\n"
-        "from plugins.conversation_engine.contracts.loop_policy import LoopDecision\n\n"
+        "from plugins.runtime_bridge.contracts.loop_policy import LoopDecision\n\n"
         "class MinimalLoopPolicy:\n"
         '    id = "minimal"\n\n'
         "    def should_continue(self, state):\n"
@@ -317,7 +317,7 @@ def test_unload_plugin_precise_no_other_plugin_touched(tmp_path, monkeypatch, pl
     """unload_plugin 精准卸载单插件组件，不波及他插件（含跨根覆盖恢复）"""
     from plugins.extension_host.loaders import runtime_component_loader as rcl
     from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     system_root = tmp_path / "system"
     user_root = tmp_path / "user"
@@ -326,7 +326,7 @@ def test_unload_plugin_precise_no_other_plugin_touched(tmp_path, monkeypatch, pl
         (system_root / name / "loop_policies").mkdir(parents=True)
     (system_root / "shared-plugin" / "loop_policies" / "shared.py").write_text(
         "# -*- coding: utf-8 -*-\n"
-        "from plugins.conversation_engine.contracts.loop_policy import LoopDecision\n\n"
+        "from plugins.runtime_bridge.contracts.loop_policy import LoopDecision\n\n"
         "class S:\n"
         '    id = "shared"\n'
         '    tag = "system"\n\n'
@@ -340,7 +340,7 @@ def test_unload_plugin_precise_no_other_plugin_touched(tmp_path, monkeypatch, pl
     )
     (system_root / "other-plugin" / "loop_policies" / "other.py").write_text(
         "# -*- coding: utf-8 -*-\n"
-        "from plugins.conversation_engine.contracts.loop_policy import LoopDecision\n\n"
+        "from plugins.runtime_bridge.contracts.loop_policy import LoopDecision\n\n"
         "class O:\n"
         '    id = "other"\n\n'
         "    def should_continue(self, state):\n"
@@ -355,7 +355,7 @@ def test_unload_plugin_precise_no_other_plugin_touched(tmp_path, monkeypatch, pl
     (user_root / "shared-plugin" / "loop_policies").mkdir(parents=True)
     (user_root / "shared-plugin" / "loop_policies" / "shared.py").write_text(
         "# -*- coding: utf-8 -*-\n"
-        "from plugins.conversation_engine.contracts.loop_policy import LoopDecision\n\n"
+        "from plugins.runtime_bridge.contracts.loop_policy import LoopDecision\n\n"
         "class U:\n"
         '    id = "shared"\n'
         '    tag = "user"\n\n'
@@ -405,13 +405,13 @@ def test_reload_plugin_precise_no_other_plugin_touched(tmp_path, monkeypatch, pl
     """reload_plugin 精准重载单插件（更新路径），不波及他插件"""
     from plugins.extension_host.loaders import runtime_component_loader as rcl
     from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
-    from plugins.conversation_engine.registries.loop_policy_registry import LoopPolicyRegistry
+    from plugins.runtime_bridge.registries.loop_policy_registry import LoopPolicyRegistry
 
     plugin_dir = tmp_path / "demo-plugin"
     (plugin_dir / "loop_policies").mkdir(parents=True)
     (plugin_dir / "loop_policies" / "minimal.py").write_text(
         "# -*- coding: utf-8 -*-\n"
-        "from plugins.conversation_engine.contracts.loop_policy import LoopDecision\n\n"
+        "from plugins.runtime_bridge.contracts.loop_policy import LoopDecision\n\n"
         "class MinimalLoopPolicy:\n"
         '    id = "minimal"\n'
         '    tag = "v1"\n\n'
@@ -438,7 +438,7 @@ def test_reload_plugin_precise_no_other_plugin_touched(tmp_path, monkeypatch, pl
     # 热更新：tag 改 v2 + 新增 second 实现
     (plugin_dir / "loop_policies" / "minimal.py").write_text(
         "# -*- coding: utf-8 -*-\n"
-        "from plugins.conversation_engine.contracts.loop_policy import LoopDecision\n\n"
+        "from plugins.runtime_bridge.contracts.loop_policy import LoopDecision\n\n"
         "class MinimalLoopPolicy:\n"
         '    id = "minimal"\n'
         '    tag = "v2"\n\n'
@@ -473,16 +473,15 @@ def test_ensure_watcher_starts_no_polling_thread():
     退役后（对齐 ProviderWatcher.start 先例）冷启动不得残留 rt-watcher 线程。
     """
     from plugins.extension_host.loaders.runtime_component_loader import (
-        ensure_model_adapter_watcher,
-        ensure_transport_watcher,
+        ensure_runtime_watcher,
     )
 
     before = {t.name for t in threading.enumerate() if t.name.startswith("rt-watcher-")}
     assert not before, f"进入测试前不应存在 rt-watcher 线程（残留: {before}）"
 
-    for ensure in (ensure_model_adapter_watcher, ensure_transport_watcher):
-        watcher = ensure()
-        assert watcher is not None, f"{ensure.__name__} 应返回 watcher 实例"
+    for component in ("model_adapters", "transports"):
+        watcher = ensure_runtime_watcher(component)
+        assert watcher is not None, f"{component} 应返回 watcher 实例"
         # scan_now 仍可用（重载链与冷启动预热依赖）
         watcher.scan_now()
 
@@ -492,9 +491,9 @@ def test_ensure_watcher_starts_no_polling_thread():
 
 def test_watcher_start_retired_noop():
     """[双通道拆除回归] _RuntimeWatcher.start() 已退役：显式调用也不创建线程。"""
-    from plugins.extension_host.loaders.runtime_component_loader import _RuntimeWatcher, _make_transport_loader
+    from plugins.extension_host.loaders.runtime_component_loader import _RuntimeWatcher, _make_loader
 
-    watcher = _RuntimeWatcher(_make_transport_loader(), "transports")
+    watcher = _RuntimeWatcher(_make_loader("transports"), "transports")
     watcher.start()  # 旧调用点兼容：空转
     assert watcher._thread is None, "退役后 start() 不得创建轮询线程"
     rt = [t for t in threading.enumerate() if t.name.startswith("rt-watcher-")]

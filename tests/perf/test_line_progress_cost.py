@@ -6,7 +6,7 @@ from time import perf_counter_ns
 
 import pytest
 
-from plugins.tool_runtime.execution.tool_arg_lines import StreamingLineCounter
+from plugins.tool_backend.execution.tool_arg_lines import StreamingLineCounter
 
 
 class _Snapshot:

@@ -2,7 +2,7 @@
 """真实构造全链复现：空闲期 PluginChanged 入队 → 下次对话补注入。
 
 与 test_plugin_changed_idle_reinject.py（__new__ 桩）不同：本测试走真实
-OpenAIChatWorker.__init__ + 真实序列化器插件 + 真实 run() 主循环，只 mock 网络
+ModelExchange.__init__ + 真实序列化器插件 + 真实 run() 主循环，只 mock 网络
 transport/sink。用于定位「同一次运行内丢失」的真实断点。
 """
 
@@ -53,7 +53,7 @@ def fake_plugins(monkeypatch):
 def test_real_worker_injects_idle_plugin_changed(fake_plugins):
     """空闲入队的 PluginChanged 消息 → 真实 worker run() 第一轮注入 API 请求。"""
     client, captured = fake_plugins
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from tests.runtime_probe import drive, model_probe
 
     hook_q = queue.Queue()
     hook_q.put(
@@ -65,9 +65,9 @@ def test_real_worker_injects_idle_plugin_changed(fake_plugins):
     )
 
     backend_stub = type("B", (), {"_hook_message_queue": hook_q, "_window_id": None})()
-    tool_executor = type("T", (), {"_backend": backend_stub})()
+    tool_resources = type("T", (), {"_backend": backend_stub})()
 
-    worker = OpenAIChatWorker(
+    worker = model_probe(
         messages=[{"role": "user", "content": "你好"}],
         session_messages=[{"role": "user", "content": "你好"}],
         llm_config={
@@ -77,11 +77,11 @@ def test_real_worker_injects_idle_plugin_changed(fake_plugins):
             "provider_name": "",
         },
         tools=[],
-        tool_executor=tool_executor,
+        tool_resources=tool_resources,
         session_id="sess_idle_inject",
     )
 
-    worker.run()
+    drive(worker)
 
     assert client.calls >= 1, "应至少发起一次 API 调用"
     api_msgs = captured.get("messages") or []

@@ -159,13 +159,13 @@ def test_narrow_terminal_help_and_resize(qtbot, tmp_path):
 
 
 def test_background_task_from_tool_to_terminal(qtbot, tmp_path, monkeypatch):
-    from plugins.tool_runtime.loaders.plugin_tool_loader import load_plugin_tools
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.loaders.plugin_tool_loader import load_plugin_tools
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
     from tools.eol_guard import write_text_keep_eol
 
     plugins = Path(__file__).resolve().parents[2] / "plugins"
+    # 私有注册表直接传给加载器。覆盖单例会让启动扫描把「已加载」标记留给空的全局注册表。
     tools = ToolRegistry()
-    monkeypatch.setattr(ToolRegistry, "get_instance", lambda: tools)
     load_plugin_tools(registry=tools, plugin_roots=[plugins])
     entry = tools.get("background_task")
     assert entry and entry.source == "plugin:terminal"

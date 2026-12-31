@@ -1,14 +1,13 @@
 # -*- coding: utf-8 -*-
 """
 全局唯一托盘图标管理器（单例）
-所有 ToolPopupDialog 共享同一个 QSystemTrayIcon，避免多个托盘图标。
+主界面和独立窗口共享同一个 QSystemTrayIcon。
 """
 
 import ctypes
-import math
 import platform
 import time
-import uuid
+import weakref
 from pathlib import Path
 
 from loguru import logger
@@ -97,6 +96,7 @@ class TrayManager(QObject):
 
     _instance = None
     _reply_toaster = None
+    _exit_started = None
     _hotkey_generation = 0
 
     @classmethod
@@ -109,23 +109,17 @@ class TrayManager(QObject):
     def window_count(self) -> int:
         """返回当前活跃窗口数量"""
         # 过滤掉已销毁的窗口引用
-        valid_windows = [w for w in self._windows if self._is_window_valid(w)]
-        return len(valid_windows)
+        return sum(self._is_window_valid(w) for w in self._windows)
 
-    def _is_window_valid(self, w) -> bool:
-        """检查窗口是否仍然有效（C++ 对象是否存活）
-
-        通过调用 isVisible() 验证底层 QWidget 是否已被销毁，
-        与 _prune_dead_windows 使用相同模式。
-        """
-        try:
-            if w is None:
-                return False
-            # 已销毁的 C++ 对象调用 isVisible 会抛 RuntimeError
-            w.isVisible()
-            return True
-        except Exception:
+    @staticmethod
+    def _is_window_valid(window) -> bool:
+        if window is None:
             return False
+        try:
+            window.isVisible()
+            return True
+        except RuntimeError:
+            return False  # 窗口的 Qt 对象已释放。
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -133,8 +127,8 @@ class TrayManager(QObject):
             raise RuntimeError("TrayManager 是单例，请使用 get_instance() 获取")
         TrayManager._instance = self
 
-        self._windows: list = []  # 已注册的 ToolPopupDialog 列表
-        self._pending_notification: dict = {}  # 当前待处理的托盘通知 {notification_id: window}
+        self._windows: list = []  # 仍由调用方显式登记的独立窗口
+        self._notification_target: weakref.ReferenceType | None = None
         self._last_notification_tab_index: int = -1  # 最近通知关联的 tab 索引（旧窗口级模式回退）
         self._last_notification_session_id: str = ""  # 最近通知关联的会话 id（会话级跳转）
         self._chat_notification_activated.connect(self._on_chat_notification, Qt.QueuedConnection)
@@ -185,15 +179,6 @@ class TrayManager(QObject):
         self._hotkey_health_timer.timeout.connect(self._health_check_hotkey)
         if self._desktop_hotkeys_enabled:
             self._hotkey_health_timer.start(300000)  # 5分钟
-
-        # ========== 多窗口选中管理 ==========
-        self._selected_windows: list = []  # 当前选中的 ToolPopupDialog 列表
-
-        # ========== 排布模式 ==========
-        # 0=网格(grid) / 1=竖列横排(horizontal) / 2=折叠(stack)
-        # Ctrl+Shift+G 依次循环
-        self._arrange_mode: int = 0
-        self._ARRANGE_MODES = ("网格", "竖列", "折叠")
 
         # ========== Tab 管理器支持 ==========
         self._tab_manager_window = None  # Tab 模式开启时指向 TabManagerWindow
@@ -274,15 +259,22 @@ class TrayManager(QObject):
 
         return menu
 
-    def _show_main_window(self) -> None:
-        """显示并激活主界面（Tab 管理器窗口）"""
-        window = self._tab_manager_window
-        if not self._is_window_valid(window):
-            return
+    def _target_windows(self) -> list:
+        """优先恢复主界面。若主窗口被重建，丢弃失效的旧引用。"""
+        if not self._is_window_valid(self._tab_manager_window):
+            from .widgets.tab_manager_window import TabManagerWindow
 
-        window.show()
-        window.activateWindow()
-        window.raise_()
+            main = TabManagerWindow._instance
+            self._tab_manager_window = main if self._is_window_valid(main) else None
+        if self._tab_manager_window is not None:
+            return [self._tab_manager_window]
+        self._windows[:] = [window for window in self._windows if self._is_window_valid(window)]
+        return self._windows.copy()
+
+    def _show_main_window(self) -> None:
+        for window in self._target_windows():
+            if self._show_window(window):
+                return
 
     @staticmethod
     def _current_version() -> str:
@@ -332,258 +324,27 @@ class TrayManager(QObject):
         """交给系统默认程序 / 文件管理器打开"""
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
-    # ========== 多窗口选中管理 ==========
-
-    def _select_window(self, window) -> None:
-        """添加窗口到选中列表"""
-        if window not in self._selected_windows:
-            self._selected_windows.append(window)
-            self._update_selection_visuals()
-
-    def _update_selection_visuals(self) -> None:
-        """同步窗口选中标记，忽略已释放的 Qt 实例。"""
-        for w in self._windows:
-            try:
-                if hasattr(w, "set_selection_indicator"):
-                    w.set_selection_indicator(w in self._selected_windows)
-            except RuntimeError:
-                pass
-
-    _SNAP_THRESHOLD = 15  # 吸附阈值（像素）
-    _TITLE_BAR_HEIGHT = 28  # 窗口标题栏高度（与 ToolWindowTitleBar.setFixedHeight(28) 一致）
-
-
-    def arrange_selected_windows_grid(self) -> None:
-        """智能网格模式：右下锚定，自适应列数
-
-        - 列数根据屏幕宽高比 + 窗口数计算(让网格尽量贴近屏幕比例)
-        - 窗口目标尺寸独立从屏幕和列数推算,不读窗口当前尺寸,避免模式间互相影响
-        - 第 1 个窗口始终在右下角,作为视觉重心
-        """
-        self._prune_dead_windows()  # 防御性:剔除已销毁引用,避免按旧数量排布
-        if len(self._selected_windows) < 1:
-            return
-
-        available = self._get_screen_geometry()
-        if available is None:
-            return
-
-        n = len(self._selected_windows)
-        margin = 16  # 统一边距
-
-        # === 智能列数 ===
-        # 目标:让网格整体宽高比接近屏幕宽高比
-        # cols/rows ≈ aspect → cols ≈ sqrt(n * aspect)
-        avail_w = max(1, available.width())
-        avail_h = max(1, available.height())
-        aspect = avail_w / avail_h
-        cols = max(1, round(math.sqrt(n * aspect)))
-        if n >= 2:
-            cols = max(2, min(n, cols))
-        rows = math.ceil(n / cols)
-
-        # === 单格可用区域 ===
-        cell_w = (avail_w - margin * (cols + 1)) / cols
-        cell_h = (avail_h - margin * (rows + 1)) / rows
-
-        # === 独立计算目标尺寸(不读窗口当前尺寸) ===
-        # 单格宽高比决定窗口宽高比
-        cell_aspect = cell_w / max(1.0, cell_h)
-        if cell_aspect >= 1.0:
-            # 偏宽 → 窗口以宽度为基准
-            win_w = cell_w * 0.95
-            win_h = win_w / cell_aspect
-        else:
-            # 偏高 → 窗口以高度为基准
-            win_h = cell_h * 0.95
-            win_w = win_h * cell_aspect
-
-        # 最小尺寸保护
-        win_w = max(260, min(win_w, cell_w))
-        win_h = max(200, min(win_h, cell_h))
-
-        for i, w in enumerate(self._selected_windows):
-            try:
-                col = i % cols  # 0 = 最右列
-                row = i // cols  # 0 = 最底行
-                # 从右下角开始填充(右下为视觉重心)
-                new_x = available.right() - margin - win_w - col * (win_w + margin)
-                new_y = available.bottom() - margin - win_h - row * (win_h + margin)
-                w.setGeometry(int(new_x), int(new_y), int(win_w), int(win_h))
-            except RuntimeError:
-                pass
-
-    def arrange_selected_windows_horizontal(self) -> None:
-        """竖列横排模式：右向左排列,右下为视觉重心
-
-        N 个窗口从右向左并排排列(第 1 个在最右),每个窗口高度 ≈ 屏幕高,
-        宽度按窗口数等分。窗口尺寸独立从屏幕推算。
-        """
-        self._prune_dead_windows()  # 防御性:剔除已销毁引用,避免按旧数量排布
-        if len(self._selected_windows) < 1:
-            return
-
-        available = self._get_screen_geometry()
-        if available is None:
-            return
-
-        n = len(self._selected_windows)
-        margin = 12
-
-        # === 独立计算目标尺寸 ===
-        win_h = available.height() - margin * 2
-        win_w = (available.width() - margin * 2) / max(1, n)
-        # 最小宽度保护
-        win_w = max(180, win_w)
-
-        for i, w in enumerate(self._selected_windows):
-            try:
-                # 从右向左:第 1 个在最右(右下锚定)
-                new_x = available.right() - margin - win_w - i * win_w
-                new_y = available.top() + margin
-                # 边界保护:不能超出左边界,允许溢出但不调整(用户能看到每个窗口的左边缘)
-                if new_x < available.left() + margin:
-                    new_x = available.left() + margin
-                w.setGeometry(int(new_x), int(new_y), int(win_w), int(win_h))
-            except RuntimeError:
-                pass
-
-    def arrange_selected_windows_stack(self) -> None:
-        """折叠模式:自适应 cascade,右下锚定,层次清晰
-
-        第 1 个窗口在屏幕右下角,后续窗口依次向左上偏移,形成经典 Windows
-        cascade 视觉效果。两个关键优化:
-
-        1. 窗口尺寸自适应:目标尺寸 = min(屏幕宽30%, 屏幕高55%),并保证
-           所有窗口放下后仍不超出屏幕左/上边界
-        2. 偏移量自适应:默认 dx=40, dy=32(略大于标题栏高度,层次更明显);
-           窗口数多时自动缩小偏移,保证每个窗口的标题栏都能露出
-        """
-        self._prune_dead_windows()  # 防御性:剔除已销毁引用,避免按旧数量排布
-        if len(self._selected_windows) < 1:
-            return
-
-        available = self._get_screen_geometry()
-        if available is None:
-            return
-
-        n = len(self._selected_windows)
-        margin = 20  # 略大的边距,让 cascade 更舒展
-        avail_w = available.width()
-        avail_h = available.height()
-
-        # === 目标窗口尺寸(基于屏幕比例,不读窗口当前尺寸) ===
-        # 目标:宽 = 屏幕30%, 高 = 屏幕55%(保持纵向略高的视觉比例)
-        target_w = int(avail_w * 0.30)
-        target_h = int(avail_h * 0.55)
-        target_side = min(target_w, target_h)
-
-        # === 自适应偏移量 ===
-        # 目标偏移量略大于标题栏高度,层次更清晰
-        target_dx = 40
-        target_dy = 32
-        # 最小偏移量(保证视觉错开)
-        min_dx = 20
-        min_dy = 15
-
-        if n > 1:
-            # 约束 1:总 x 偏移不能太大,否则最后一个窗口飞出屏幕
-            max_dx_for_screen = max(min_dx, (avail_w - 2 * margin - target_side) // (n - 1))
-            # 约束 2:总 y 偏移不能太大,否则最后一个窗口飞出屏幕
-            max_dy_for_screen = max(min_dy, (avail_h - 2 * margin - target_side) // (n - 1))
-            dx = min(target_dx, max_dx_for_screen)
-            dy = min(target_dy, max_dy_for_screen)
-        else:
-            dx = target_dx
-            dy = target_dy
-
-        # === 窗口尺寸(根据最终 dx, dy 微调) ===
-        # 如果偏移缩小了,窗口可以适当放大(因为有更多空间)
-        win_w = target_side
-        win_h = target_side
-        # 适配屏幕
-        if win_w > avail_w - 2 * margin:
-            win_w = avail_w - 2 * margin
-        if win_h > avail_h - 2 * margin:
-            win_h = avail_h - 2 * margin
-        # 保持接近正方形(以宽度为基准)
-        if win_w < win_h:
-            win_h = win_w
-        # 最小保护
-        win_w = max(180, int(win_w))
-        win_h = max(140, int(win_h))
-
-        # === Cascade 偏移 ===
-        for i, w in enumerate(self._selected_windows):
-            try:
-                step = i
-                new_x = available.right() - margin - win_w - step * dx
-                new_y = available.bottom() - margin - win_h - step * dy
-                # 边界保护(即使 dx/dy 已自适应,仍保留兜底)
-                if new_x < available.left() + margin:
-                    new_x = available.left() + margin
-                if new_y < available.top() + margin:
-                    new_y = available.top() + margin
-                w.setGeometry(int(new_x), int(new_y), int(win_w), int(win_h))
-            except RuntimeError:
-                pass
-
-    def _get_screen_geometry(self):
-        """获取第一个选中窗口所在屏幕的可用区域,失败返回 None
-
-        统一封装,供三种排布模式共享。
-        """
-        if not self._selected_windows:
-            return None
-        ref = self._selected_windows[0]
-        try:
-            screen = ref.screen()
-            if not screen:
-                return None
-            return screen.availableGeometry()
-        except RuntimeError:
-            return None
-
-
-    def _prune_dead_windows(self) -> None:
-        """清理已销毁的窗口引用(C++ 对象已被 deleteLater 销毁)
-
-        通过 try/except isVisible() 检查每个引用是否还有效,无效的从列表移除。
-        作为 unregister_window 的兜底:即使某些路径未走 unregister_window,
-        排布时也能自动剔除无效引用,避免按旧窗口数量排布。
-        """
-        alive = []
-        for w in self._selected_windows:
-            try:
-                _ = w.isVisible()  # 已销毁对象会抛 RuntimeError
-                alive.append(w)
-            except Exception:
-                continue
-        if len(alive) != len(self._selected_windows):
-            self._selected_windows = alive
-            self._update_selection_visuals()
-
     def register_window(self, window) -> None:
-        """注册一个窗口到托盘管理器"""
         if window not in self._windows:
             self._windows.append(window)
-            logger.debug(f"窗口已注册到 TrayManager: {window.windowTitle()}")
 
     def unregister_window(self, window) -> None:
-        """窗口销毁时注销"""
         if window in self._windows:
             self._windows.remove(window)
-        # 同步从选中列表移除,避免关闭窗口后残留引用导致排布按旧窗口数量计算
-        if window in self._selected_windows:
-            self._selected_windows.remove(window)
-            self._update_selection_visuals()
-        logger.debug(f"窗口已从 TrayManager 注销: {window.windowTitle()}")
+        if self._notification_target is not None and self._notification_target() is window:
+            self._notification_target = None
+
+    def _can_notify(self) -> bool:
+        try:
+            return self._tray_icon is not None and self._tray_icon.isVisible()
+        except RuntimeError:
+            return False
 
     def notify_chat_completion(
         self, title: str, message: str, chat, session_id: str, *, allow_reply: bool = True
     ) -> bool:
         """原生快捷回复不可用时，交由调用方发送普通托盘通知。"""
-        if platform.system() != "Windows" or not self._tray_icon.isVisible():
+        if platform.system() != "Windows" or not self._can_notify():
             return False
         try:
             if self._reply_toaster is None:
@@ -639,7 +400,7 @@ class TrayManager(QObject):
         self,
         title: str,
         message: str,
-        window: QObject = None,
+        window: QObject | None = None,
         tab_index: int = -1,
         session_id: str = "",
     ) -> None:
@@ -652,144 +413,42 @@ class TrayManager(QObject):
             tab_index: 旧窗口级模式下关联的标签页索引（-1 表示不跳转）
             session_id: 会话级模式下通知关联的会话 id，点击通知时绑定该会话
         """
-        if self._tray_icon.isVisible():
-            # 生成唯一 ID 关联通知和窗口
-            notification_id = str(uuid.uuid4())
-            self._pending_notification[notification_id] = window or self._get_first_valid_window()
-            # 保存到实例属性，供 messageClicked 信号处理器使用
-            self._last_notification_window = self._pending_notification.get(notification_id)
-            self._last_notification_tab_index = tab_index
-            self._last_notification_session_id = session_id
-            self._tray_icon.showMessage(title, message, QSystemTrayIcon.MessageIcon(1), 4000)
-            # 4秒后清理（与 showMessage 的显示时长一致）
-            QTimer.singleShot(4500, lambda: self._pending_notification.pop(notification_id, None))
-
-
-    def _get_first_valid_window(self):
-        # D3: dead code — _windows 恒空（Tab 模式），保留作回退兜底
-        """获取第一个有效的窗口"""
-        for w in self._windows:
-            if self._is_window_valid(w):
-                return w
-        return None
-
-    def _show_window(self, window) -> None:
-        # D3: dead code — _windows 恒空（Tab 模式），保留作回退兜底
-        """显示指定的窗口（如果已隐藏则显示，如果最小化则还原）
-
-        支持传入嵌入式Widget：自动获取其所属的顶层窗口再操作。
-        """
-        if window is None:
-            logger.warning("[_show_window] 窗口为空")
+        if not self._can_notify():
             return
+        # messageClicked 不带通知 ID，只能定位最近一次。窗口关闭后不应因通知延迟析构。
+        self._notification_target = weakref.ref(window) if window is not None else None
+        self._last_notification_tab_index = tab_index
+        self._last_notification_session_id = session_id
+        self._tray_icon.showMessage(title, message, QSystemTrayIcon.MessageIcon(1), 4000)
 
-        # 如果传入的是嵌入式Widget（如OpenAIChatToolWindow），取其顶层窗口
-        top_window = window.window() if hasattr(window, "window") and callable(window.window) else window
-        if top_window is None:
-            top_window = window
-
+    @staticmethod
+    def _show_window(window) -> bool:
+        """还原顶层窗口，兼容嵌入式聊天页和已经销毁的 Qt 包装对象。"""
+        if window is None:
+            return False
         try:
-            # 普通最小化窗口仍然是 visible，必须先解除最小化；否则后续
-            # activateWindow/raise_ 只会激活任务栏项，不会把窗口恢复到前台。
-            if top_window.isMinimized():
-                logger.info("[_show_window] 从最小化恢复窗口")
-                top_window.showNormal()
-            if top_window.isHidden():
-                logger.info("[_show_window] 显示窗口")
-                top_window.show()
-            top_window.raise_()
-            top_window.activateWindow()
-        except RuntimeError as e:
-            logger.error(f"[_show_window] 窗口操作失败: {e}")
+            top = window.window() if callable(getattr(window, "window", None)) else window
+            if top is None:
+                top = window
+            if top.isMinimized():
+                top.showNormal()
+            elif not top.isVisible():
+                top.show()
+            top.raise_()
+            top.activateWindow()
+            return True
+        except RuntimeError:
+            return False
 
     def _on_message_clicked(self) -> None:
-        """处理托盘通知被点击的事件"""
-        logger.debug("[_on_message_clicked] 通知被点击")
-        # 显示最近一次通知关联的窗口
-        window = getattr(self, "_last_notification_window", None)
-        if window:
-            self._show_window(window)
-        else:
-            # 没有记录时，显示任意一个窗口
-            window = self._get_first_valid_window()
-            if window:
-                self._show_window(window)
-
-        # Tab 模式：跳转到通知对应的标签页
-        # 会话级：按通知关联的 session_id 绑定会话；旧模式回退标签页索引
-        session_id = getattr(self, "_last_notification_session_id", "")
-        if self._tab_manager_window is not None and (session_id or self._last_notification_tab_index >= 0):
-            try:
-                logger.debug(f"[_on_message_clicked] 跳转到会话 {session_id or self._last_notification_tab_index}")
-                self._activate_session(session_id, self._last_notification_tab_index)
-            except Exception as e:
-                logger.warning(f"[_on_message_clicked] 跳转会话失败: {e}")
+        target = self._notification_target() if self._notification_target is not None else None
+        if not self._show_window(target):
+            self._show_main_window()
+        self._activate_session(self._last_notification_session_id, self._last_notification_tab_index)
 
     def _on_tray_activated(self, reason):
-        """Windows 托盘图标点击处理"""
-        # QSystemTrayIcon.Trigger = 单击, DoubleClick = 双击
         if reason == QSystemTrayIcon.Trigger:
-            self._show_or_create_window()
-
-    def _show_or_create_window(self) -> None:
-        """显示所有窗口或创建新窗口"""
-        logger.info(f"[_show_or_create] windows count: {len(self._windows)}")
-
-        # Tab 模式：即使没有独立窗口也要恢复 TabManagerWindow
-        if self._tab_manager_window is not None:
-            try:
-                # ★ 修复：先检查最小化状态。Qt5 在 Windows 上对最小化窗口
-                # isVisible() == True，若仅走可见分支→activateWindow/raise_ 不取消
-                # 最小化，导致"点任务栏图标无法从最小化恢复"的 bug。
-                if self._tab_manager_window.isMinimized():
-                    self._tab_manager_window.showNormal()
-                elif not self._tab_manager_window.isVisible():
-                    self._tab_manager_window.show()
-                self._tab_manager_window.activateWindow()
-                self._tab_manager_window.raise_()
-                return
-            except RuntimeError:
-                # C++ 对象已销毁，重建引用
-                self._tab_manager_window = None
-
-        # 防御性：从单例恢复 _tab_manager_window 引用
-        if self._tab_manager_window is None:
-            try:
-                from .widgets.tab_manager_window import TabManagerWindow as _TMW
-
-                if _TMW._instance is not None:
-                    self._tab_manager_window = _TMW._instance
-                    self._tab_manager_window.show()
-                    self._tab_manager_window.activateWindow()
-                    self._tab_manager_window.raise_()
-                    return
-            except Exception:
-                self._tab_manager_window = None
-
-        if not self._windows:
-            logger.warning("[_show_or_create] 没有已注册的窗口")
-            return
-
-        # 找到所有有效的窗口（包括隐藏的）
-        valid_windows = [w for w in self._windows if self._is_window_valid(w)]
-
-        if not valid_windows:
-            logger.warning("[_show_or_create] 没有有效窗口")
-            return
-
-        # 显示第一个有效窗口
-        w = valid_windows[0]
-        try:
-            logger.info(f"[_show_or_create] 显示窗口: {w.windowTitle()}")
-            # 普通最小化窗口仍然可见，必须先解除最小化，再激活到前台。
-            if w.isMinimized():
-                w.showNormal()
-            elif w.isHidden():
-                w.show()
-            w.raise_()
-            w.activateWindow()
-        except Exception as e:
-            logger.error(f"[_show_or_create] 显示窗口失败: {e}")
+            self._show_main_window()
 
     # ========== 全局热键支持（一键隐藏/显示所有窗口） ==========
 
@@ -1176,87 +835,22 @@ class TrayManager(QObject):
         except Exception as exc:
             logger.warning(f"[TrayManager] 安装 WM_HOTKEY 过滤器失败: {exc}")
 
-    def _toggle_all_windows(self):
-        """切换所有窗口的隐藏/显示状态
-
-        任意窗口可见 → 全部隐藏
-        全部已隐藏 → 全部显示并激活
-        """
-        # 防重复触发（全局热键 + QShortcut 兜底同时触发时）
+    def _toggle_all_windows(self) -> None:
+        """任意窗口正常可见时全部隐藏，全部隐藏或最小化时还原。"""
         now = time.perf_counter()
         if now - self._last_toggle_time < _TRAY_TOGGLE_DEBOUNCE_MS / 1000.0:
             return
         self._last_toggle_time = now
-
-        # ── 恢复可能丢失的 Tab 管理器引用（仅 Tab 模式下）──
-        # _enable_mode 已确保引用注册，但以防 C++ 对象重建或异常导致引用丢失，
-        # 此处安全兜底：仅在无独立窗口（Tab 模式特征）时恢复引用，不自动显示。
-        if self._tab_manager_window is None and not self._windows:
-            try:
-                from .widgets.tab_manager_window import TabManagerWindow as _TMW
-
-                if _TMW._instance is not None:
-                    self._tab_manager_window = _TMW._instance
-            except Exception:
-                self._tab_manager_window = None
-
-        # ── Tab 模式分支 ──
-        if self._tab_manager_window is not None:
-            try:
-                if self._tab_manager_window.isVisible():
-                    self._tab_manager_window.hide()
-                else:
-                    self._tab_manager_window.show()
-                    self._tab_manager_window.activateWindow()
-                    self._tab_manager_window.raise_()
-                    # 从最小化状态恢复
-                    if self._tab_manager_window.isMinimized():
-                        self._tab_manager_window.showNormal()
-            except RuntimeError:
-                self._tab_manager_window = None
-                # C++ 对象已销毁，降级到独立窗口逻辑
-            else:
-                return  # Tab 模式正常完成，跳过独立窗口逻辑
-
-        try:
-            # 过滤有效窗口，同时剔除已销毁的 C++ 对象
-            valid_windows = []
-            for w in self._windows:
+        windows = self._target_windows()
+        hide = any(w.isVisible() and not w.isMinimized() for w in windows)
+        for window in windows:
+            if hide:
                 try:
-                    if w is None:
-                        continue
-                    # 验证 C++ 对象存活；已销毁对象会抛 RuntimeError
-                    w.isVisible()
-                    valid_windows.append(w)
-                except Exception:
-                    continue
-
-            if not valid_windows:
-                return
-
-            # 检查是否有任何窗口可见
-            any_visible = any(w.isVisible() for w in valid_windows)
-
-            if any_visible:
-                # 全部隐藏
-                for w in valid_windows:
-                    try:
-                        w.hide()
-                    except RuntimeError:
-                        pass
+                    window.hide()
+                except RuntimeError:
+                    pass  # 隐藏其他窗口时该窗口可能已被联动销毁。
             else:
-                # 全部显示并激活最后一个窗口
-                for w in valid_windows:
-                    try:
-                        w.show()
-                        w.activateWindow()
-                        if w.isMinimized():
-                            w.showNormal()
-                        w.raise_()
-                    except RuntimeError:
-                        pass
-        except Exception as e:
-            logger.error(f"[TrayManager] _toggle_all_windows 异常: {e}")
+                self._show_window(window)
 
     def _ensure_listener_alive(self):
         """检测 keyboard 库监听线程是否存活，若死亡则尝试重启
@@ -1398,8 +992,27 @@ class TrayManager(QObject):
             "Drifox", "重启失败：无法拉起新进程", QSystemTrayIcon.MessageIcon(3), 4000
         )
 
+    @classmethod
+    def hide_for_exit(cls) -> float:
+        """只在真正退出时隐藏界面，保留窗口对象供后续 closeEvent 完整保存。"""
+        started = cls._exit_started or time.perf_counter()
+        tray = cls._instance
+        if tray is not None and tray._tray_icon is not None:
+            try:
+                tray._tray_icon.hide()
+            except RuntimeError:
+                pass
+        for window in QApplication.topLevelWidgets():
+            try:
+                if window.isVisible():
+                    window.hide()
+            except RuntimeError:
+                pass
+        return started
+
     def _quit_application(self) -> None:
-        """退出应用：强制关闭所有窗口后退出"""
+        """退出应用：先从屏幕撤下窗口和托盘，再让 Qt 驱动完整清理。"""
+        TrayManager._exit_started = self.hide_for_exit()
         # 停止定时器
         try:
             self._hotkey_health_timer.stop()

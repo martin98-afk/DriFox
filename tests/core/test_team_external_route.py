@@ -17,12 +17,12 @@ import pytest
 @pytest.fixture()
 def route_env(monkeypatch):
     tmp = Path(tempfile.mkdtemp(prefix="drifox_route_test_"))
-    from plugins.tool_runtime.team import team_manager as tmm
+    from plugins.tool_backend.team import team_manager as tmm
 
     monkeypatch.setattr(tmm.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp))
     tmm.TeamManager.reset_instance()
 
-    from plugins.tool_runtime.capabilities.facets import build_facet
+    from plugins.tool_backend.capabilities.facets import build_facet
     import drifox_zero.sdk as sdk
 
     def fake_caps_for(cap_id, plugin="", surface=""):

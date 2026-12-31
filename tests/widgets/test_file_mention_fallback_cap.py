@@ -74,9 +74,9 @@ def _make_card():
 
 
 def _patch_storage(monkeypatch, engine):
-    from plugins.conversation_engine.core.conversation import backend as backend_mod
+    from plugins.qt_frontend import dependencies as frontend
 
-    monkeypatch.setattr(backend_mod, "get_session_storage", lambda: engine)
+    monkeypatch.setattr(frontend, "session_queries", lambda: engine)
 
 
 def test_light_hit_does_not_call_get_all(monkeypatch):

@@ -27,7 +27,10 @@ def _startup_stderr_write(line: str) -> None:
     """P3 底层直写（守卫见上）。供壳前打点与 main() 内 _smark 共用。"""
     if not _startup_stderr_enabled():
         return
-    os.write(2, line.encode("utf-8", "replace"))
+    try:
+        os.write(2, line.encode("utf-8", "replace"))
+    except OSError:
+        pass  # 启动器已关闭管道时仍能进入桌面
 
 def _startup_mark_stderr(label: str) -> None:
     global _SM_SEG
@@ -87,16 +90,7 @@ from .utils.render_env import apply_render_env, default_config_path
 RENDER_SETTINGS = apply_render_env(default_config_path())
 _startup_mark_stderr("shell_render_env")
 
-# ========== [C2] 数据迁移前置 ==========
-# 原在壳显示后的 _setup_early_forensics 内执行（保留幂等二次调用）。迁移必须先于后续任何数据目录 I/O
-# （渲染配置、日志、会话库），避免迁移期间读到旧路径。失败不阻断启动（forensics 二次调用兜底）。
-try:
-    from .dependencies import base_resources
-
-    base_resources.migrate_app_data_if_needed()
-except Exception:
-    pass
-_startup_mark_stderr("shell_migrate_app_data")
+# 安装目录迁移由后端在绑定配置前完成。
 _FRESH_INSTALL = not os.path.isfile(default_config_path())
 
 # 防御：QSG_RHI* 残留会让场景图走 RHI D3D11 合成，WebEngine 的 GL 纹理接不上 → 整块黑。
@@ -122,11 +116,11 @@ except Exception:
 # 唯一救生索是 excepthook 被显式覆盖。现提前到 import 段后立即安装，三个钩子：
 #   sys.excepthook        主线程未捕获异常
 #   sys.unraisablehook    __del__ 中的被忽略异常
-#   threading.excepthook  子线程未捕获异常（chat_worker/subagent_worker 等，
+#   threading.excepthook  子线程未捕获异常（运行时/SubAgentExecutor 等，
 #                         此前完全未兜，与本轮稳定性直接相关）
 # _deferred_startup 内不再重复定义（合并为同一函数，行为一致：打日志、不退进程）。
 import threading
-import traceback as _exc_tb
+import traceback
 
 from loguru import logger as _hook_logger
 
@@ -151,17 +145,15 @@ def _pyqt_exception_hook(exc_type, exc_val, exc_tb):
                 fault(node.tb_frame.f_locals.get("self"), exc_type.__name__)
         except Exception:
             _hook_logger.exception("撤回异常视图失败")
-        _hook_logger.error("".join(_exc_tb.format_exception(exc_type, exc_val, tb)))
+        _hook_logger.error("".join(traceback.format_exception(exc_type, exc_val, tb)))
         return
     try:
-        import threading as _th_mod
-
-        _main_tid = _th_mod.main_thread().ident
-        _frame = sys._current_frames().get(_main_tid)
+        _main_tid = threading.main_thread().ident
+        _frame = sys._current_frames().get(_main_tid) if _main_tid is not None else None
         if _frame is not None:
             _hook_logger.error(
                 "[no-tb] traceback 缺失（C 层异常），主线程当前栈:\n"
-                + "".join(_exc_tb.format_stack(_frame))
+                + "".join(traceback.format_stack(_frame))
             )
         else:
             _hook_logger.error("[no-tb] traceback 缺失且无法获取主线程栈")
@@ -181,7 +173,7 @@ def _unraisable_hook(unraisable):
 def _threading_excepthook_hook(args):
     thread_name = args.thread.name if args.thread is not None else "?"
     _hook_logger.error(f"[ThreadUnhandledException] {args.exc_type.__name__}: {args.exc_value} in thread {thread_name}")
-    _hook_logger.error("".join(_exc_tb.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
+    _hook_logger.error("".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
 
 
 def _install_global_exception_hooks() -> None:
@@ -228,8 +220,25 @@ if os.name == "nt":
         pass  # 捕获器失败绝不阻塞启动
 
 
-def main():
-    """启动 LLM Chatter"""
+def _warm_windows_platform():
+    # qframelesswindow 首窗构造时用 platform() 判断 Win7。提前在后台填充标准库
+    # 缓存，避免 Win32 的 WMI 查询占用绘制时段。首窗无需等待，也不改原生行为。
+    try:
+        import platform
+
+        platform.platform()
+    except Exception:
+        pass
+
+
+def main(*, runtime, instance="Drifox"):
+    """启动 DriFox 桌面。"""
+
+    if sys.platform == "win32":
+        try:
+            threading.Thread(target=_warm_windows_platform, daemon=True, name="windows-platform").start()
+        except RuntimeError:
+            pass
 
     # ========== 环境清理：避免与已安装 Drifox.app 的 Qt 冲突 ==========
     # macOS 上如果通过 Login Items 启动了已打包的 Drifox.app，其启动脚本可能
@@ -246,16 +255,14 @@ def main():
 
     # 启动分段打点：壳前各段（巨型 import / 主窗口构造）历史上有累计 ~3s
     # 的无日志空窗，逐段 DEBUG 打点便于定位后续优化目标（行为零变更）
-    import time as _sm_time
-
     # [PERF PROBE] 探针句柄：main() 内一次性取得，供 _smark 同步分段耗时。
     # 导入失败（诊断设施不得阻断启动）时降级为 None，_smark 静默跳过。
     try:
         from .dependencies import perf_probe
     except Exception:  # noqa: BLE001
-        _perf_probe = None
+        perf_probe = None
 
-    _sm_seg = _sm_time.perf_counter()
+    _sm_seg = time.perf_counter()
 
     def _smark(label: str, level: str = "debug") -> None:
         """启动分段打点。
@@ -265,7 +272,7 @@ def main():
         无需开 DEBUG。
         """
         nonlocal _sm_seg
-        _now = _sm_time.perf_counter()
+        _now = time.perf_counter()
         msg = f"[StartupMark] {label} 耗时 {(_now - _sm_seg) * 1000:.0f}ms"
         # [MEM] 附真实物理占用（源码运行默认开，DRIFOX_STARTUP_PROBE=0 可关）。
         # 局部 import：_smark 的定义早于 main() 内的探针导入；诊断绝不能阻断启动。
@@ -300,16 +307,42 @@ def main():
 
     # DPI 缩放设置
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_EnableHighDpiScaling)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_UseHighDpiPixmaps)
     # Qt 窗口的 OpenGL 属性在 QApplication 构造前生效。
     if RENDER_SETTINGS.get("use_open_gles", True):
-        QApplication.setAttribute(Qt.AA_UseOpenGLES)
+        QApplication.setAttribute(Qt.ApplicationAttribute.AA_UseOpenGLES)
     if RENDER_SETTINGS.get("share_gl_contexts", True):
-        QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+        QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
 
     # 创建应用 — 尽早创建 QApplication，让 Qt 事件循环尽快就绪
     app = QApplication(sys.argv)
+
+    # 比插件、窗口和各个 QProcess 的退出槽更早接入。系统退出和托盘退出共用。
+    exit_started = None
+    exiting_mcp = None
+
+    def _begin_shutdown():
+        nonlocal exit_started, exiting_mcp
+        if exit_started is not None:
+            return
+        exit_started = time.perf_counter()
+        try:
+            from .tray_manager import TrayManager
+
+            exit_started = TrayManager.hide_for_exit()
+            logger.info(f"[Exit] 已隐藏窗口和托盘，耗时 {(time.perf_counter() - exit_started) * 1000:.1f}ms")
+        except Exception:
+            logger.exception("[Exit] 隐藏窗口失败")
+        try:
+            from .dependencies import mcp_clients
+
+            exiting_mcp = mcp_clients()
+            exiting_mcp.begin_shutdown()
+        except Exception:
+            logger.exception("[Exit] 无法启动 MCP 回收")
+
+    app.aboutToQuit.connect(_begin_shutdown)
     from .dispatch import install_dispatcher
 
     install_dispatcher()
@@ -347,8 +380,7 @@ def main():
 
     # 🐕 主线程阻塞看门狗：后台线程在阻塞持续期抓主线程栈，指名「让帧后等待」
     # 类警告背后的真正占用者（心跳 QTimer 阻塞期不跳，主线程自证不可能）。
-    # 仓库版（源码运行）默认开启；打包版默认关闭：200ms 心跳 QTimer + 50ms
-    # 监控线程是常驻开销，生产环境不做观测。打包版排障时 DRIFOX_WATCHDOG=1 强开。
+    # 仓库版（源码运行）默认开启，打包版排障时 DRIFOX_WATCHDOG=1 强开。
     _watchdog_packaged = getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS")
     _watchdog_forced = os.environ.get("DRIFOX_WATCHDOG", "").strip().lower() in ("1", "true", "on", "yes")
     if not _watchdog_packaged or _watchdog_forced:
@@ -403,36 +435,11 @@ def main():
     # 补齐 ⌘⌫/⌘⌦/⌃K/⌥⌦（按视觉行，软换行一致）。详见 plugins/qt_frontend/utils/mac_text_keys.py。
     from .utils.mac_text_keys import install_guard as _install_mac_text_keys
     _install_mac_text_keys(app)
-    # [T24] openai 资源预导入**不**在此处启动：预热线程会与主线程随后的
-    # main_widget 级联 import 争 Python import 锁，实测拖慢主线程 26%
-    # （首窗就绪 1948ms → 1433ms）。现推迟到首窗就绪之后启动，见 _show_popup
-    # 内 singleShot(0) 处。预热仅影响首次 LLM 调用快慢，晚启动无正确性代价。
 
-    # ========== 延迟启动的非关键 I/O 操作 ==========
-    # 以下操作不阻塞首帧渲染，放到一次性定时器中执行
-
-    # [T24 R4] 日志 + 原生崩溃捕获前置（壳显示后立即执行；幂等）。
-    # 背景：setup_logging / faulthandler 原在 _deferred_startup 中（事件循环后），
-    # 而 T7 把 main_widget 级联 import 移进了 _show_popup —— 壳已显示但 import
-    # 期间（~3s）若崩溃，既无日志也无 dump，构成取证盲窗。现在提前到 tm.show()
-    # 之后立即执行；_deferred_startup 中保留同函数调用（幂等，覆盖其它路径）。
+    # 日志和崩溃捕获在首窗组件加载之前安装，保留独立启动路径的同步兜底。
     _early_forensics_state = {"done": False}
 
-    def _setup_early_forensics():
-        """启用日志与 faulthandler（幂等）。
-
-        顺序：数据迁移 → 日志 → 崩溃捕获。迁移必须先于日志——打包版迁移会
-        rmtree 目标目录后重建，若日志先开，句柄会指向被删除的文件。
-        """
-        if _early_forensics_state["done"]:
-            return
-        _early_forensics_state["done"] = True
-        try:
-            from .dependencies import base_resources
-
-            base_resources.migrate_app_data_if_needed()
-        except Exception:
-            logger.exception("[EarlyForensics] migrate_app_data_if_needed 失败")
+    def _prepare_log_files():
         try:
             from .dependencies import logging_setup
             from .dependencies import base_paths
@@ -443,8 +450,6 @@ def main():
             # POSIX semaphore 耗尽（Errno 28），setup_logging 抛出后被这里的
             # pass 吞掉 → 应用照常运行但零日志，事后完全无证据可查。
             # 落 stderr（打包版由 bootloader 转发）+ 数据目录留痕。
-            import traceback
-
             _tb = traceback.format_exc()
             sys.stderr.write(f"[EarlyForensics] setup_logging 失败:\n{_tb}\n")
             sys.stderr.flush()
@@ -457,6 +462,14 @@ def main():
                     _df.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n{_tb}")
             except Exception:
                 pass
+
+    def _setup_early_forensics(*, logs_ready=False):
+        """在主线程安装崩溃捕获和 Qt 消息钩子，保留独立启动路径的同步兜底。"""
+        if _early_forensics_state["done"]:
+            return
+        _early_forensics_state["done"] = True
+        if not logs_ready:
+            _prepare_log_files()
         try:
             from .utils import crash_handler
             from .dependencies import base_paths
@@ -469,13 +482,11 @@ def main():
         """在事件循环启动后执行的非关键初始化"""
         # 分段计时：本函数整体在主线程串行执行，任一步骤拖慢都会顺延后续步骤
         # （历史上 openai resources 预导入独占 ~4s 无从察觉），逐段打点便于定位
-        import time as _time
-
-        _seg_t = _time.perf_counter()
+        _seg_t = time.perf_counter()
 
         def _mark(label: str) -> None:
             nonlocal _seg_t
-            _now = _time.perf_counter()
+            _now = time.perf_counter()
             logger.debug(f"[DeferredStartup] {label} 耗时 {(_now - _seg_t) * 1000:.0f}ms")
             _seg_t = _now
 
@@ -531,13 +542,11 @@ def main():
                 logger.exception("[DeferredStartup] 备份容量清理失败")
 
         try:
-            import threading
-
-            _bk_t0 = _time.perf_counter()
+            _bk_t0 = time.perf_counter()
             _bk_thread = threading.Thread(target=_cleanup_backups, daemon=True)
             _bk_thread.start()
             logger.debug(
-                f"[DeferredStartup] 备份清理已派发后台线程（派发耗时 {(_time.perf_counter() - _bk_t0) * 1000:.1f}ms）"
+                f"[DeferredStartup] 备份清理已派发后台线程（派发耗时 {(time.perf_counter() - _bk_t0) * 1000:.1f}ms）"
             )
         except Exception:
             logger.exception("[DeferredStartup] 启动备份清理线程失败")
@@ -555,6 +564,10 @@ def main():
         try:
             from .dependencies import base_settings
 
+            from .contracts.message_layout import selected_mode
+
+            # 首次解析可能迁移旧版布局配置，避免在点击发送时同步落盘。
+            selected_mode()
             if base_settings().qt_message_renderer.value:
                 from .widgets.message_card import prewarm_markdown_block_viewer
 
@@ -607,8 +620,6 @@ def main():
                 logger.debug("[DeferredStartup] resolve_context_limit 预热失败（忽略）")
 
         try:
-            import threading
-
             threading.Thread(target=_prewarm_context_limit, daemon=True).start()
         except Exception:
             logger.exception("[DeferredStartup] 启动 context-limit 预热线程失败")
@@ -621,17 +632,16 @@ def main():
             logger.warning("[CrashHandler] DRIFOX_CRASH_TEST=1，3 秒后触发测试性段错误")
             import faulthandler as _fh
 
-            _fh._sigsegv()
+            getattr(_fh, "_sigsegv")()
 
     # 禁用 Qt 的 qFatal 默认行为（abort），改为记录 ERROR 日志
-    from loguru import logger as _logger
     from PyQt5.QtCore import QtMsgType, qInstallMessageHandler
 
     def _qt_message_handler(msg_type, msg_context, msg_text):
         if msg_type == QtMsgType.QtFatalMsg:
-            _logger.error(f"[QtFatal] {msg_text}")
+            logger.error(f"[QtFatal] {msg_text}")
         elif msg_type == QtMsgType.QtCriticalMsg:
-            _logger.error(f"[QtCritical] {msg_text}")
+            logger.error(f"[QtCritical] {msg_text}")
 
     qInstallMessageHandler(_qt_message_handler)
 
@@ -647,43 +657,8 @@ def main():
     from .dependencies import startup_probe
     from .dependencies import base_settings
 
-    # [T24 R2] 二次启动 show 请求的接入口必须在拿到单实例锁后**立即**注册。
-    # 此前注册在 _show_popup 末尾（首窗 add_window 之后）：T7 把 main_widget
-    # 级联 import（~3s）后移到该点之前，窗口期内的二次启动请求会因
-    # show_requested 无接收者而静默丢弃（用户感知：双击图标无反应）。
-    # 现在改为：锁即注册；窗口未就绪时先记 pending，首窗就绪后补激活。
-    _show_window_state: dict = {"window": None, "wanted": False}
-
-    def _activate_window(window):
-        """激活窗口：显示 + 置前 + 还原"""
-        window.show()
-        window.activateWindow()
-        window.raise_()
-        if window.isMinimized():
-            window.showNormal()
-
-    def _on_show_requested():
-        """二次启动 show 请求：窗口就绪则激活，未就绪先记 pending（T24 R2）。"""
-        win = _show_window_state["window"]
-        if win is None:
-            _show_window_state["wanted"] = True
-
-            # [T36 P5] pending 超时兜底：首窗构造异常（如渲染环境崩溃）时，
-            # 二次启动请求会一直挂在 wanted 上被静默丢弃 → 用户双击图标无反应。
-            # 30s 后仍未就绪则清 wanted + 告警（对应 T24 R2 的"窗口期"上限）。
-            def _expire_pending() -> None:
-                if _show_window_state["window"] is None and _show_window_state["wanted"]:
-                    _show_window_state["wanted"] = False
-                    logger.warning("[Main] 二次启动 show 请求超时（30s 内首窗未就绪），已放弃")
-
-            QTimer.singleShot(30000, _expire_pending)
-            return
-        if animation is not None:
-            animation.reveal()
-        _activate_window(win)
-
     # 离屏进程的 IPC 名称独立，避免把用户正在使用的窗口唤到前台。
-    instance_name = f"Drifox-offscreen-{os.getpid()}" if app.platformName() == "offscreen" else "Drifox"
+    instance_name = f"Drifox-offscreen-{os.getpid()}" if app.platformName() == "offscreen" else instance
     _guard = single_instance.SingleInstanceGuard(instance_name)
     # 开关关闭时不取锁，允许多实例并行（改动重启生效）
     if base_settings().enable_single_instance.value and not _guard.try_lock():
@@ -691,9 +666,26 @@ def main():
         _guard.cleanup()
         return
 
-    # [T24 R2] 锁就绪 → 立即接上 show 请求入口，覆盖后续 import 窗口期
-    _guard.show_requested.connect(_on_show_requested)
+    # 锁就绪后立即接收二次唤起请求，不等首窗模块加载完毕。
+    from .utils.preheat import StartupActivation, StartupReady, run_startup_steps, warm_chat_bytecode
 
+    activation = StartupActivation()
+    _guard.show_requested.connect(activation.request)
+
+    # 通过单实例检查后才启动执行进程；重复启动只唤起已经运行的窗口。
+    from .dependencies import activate_desktop, stop_desktop
+
+    try:
+        activate_desktop()
+    except BaseException:
+        _guard.cleanup()
+        raise
+
+    chat_bytecode = StartupReady(app)
+    if warm_chat_bytecode(ready=chat_bytecode) is None:
+        chat_bytecode.set()
+    else:
+        QTimer.singleShot(3000, Qt.TimerType.PreciseTimer, chat_bytecode.set)
     animation = None
     try:
         from .startup_animation import start_animation
@@ -745,54 +737,13 @@ def main():
         # 由 Colors.refresh() 在主题加载后用主题色统一设置。
         # 见 design_tokens.py: Colors.refresh() step 5。
         # 创建并显示窗口
-        logger.info("LLM Chatter 启动中...")
+        logger.info("DriFox 启动中...")
 
         QTimer.singleShot(1, _show_popup)
 
-    from PyQt5.QtWidgets import QWidget
-
     _smark("pre_import（单实例/主题/字体）")
 
-    class FakePage(QWidget):
-        def __init__(self):
-            super().__init__()
-            self.cfg = base_settings()
-
-        def isActiveWindow(self):
-            return True
-
-        @property
-        def workflow_name(self):
-            return "standalone_llm_chatter"
-
-        @property
-        def global_variables_changed(self):
-            class FakeSignal:
-                def connect(self, *args, **kwargs):
-                    pass
-
-            return FakeSignal()
-
-        def setUpdatesEnabled(self, enabled):
-            pass
-
-        def update(self):
-            pass
-
-        def show_splitter(self):
-            pass
-
-        def hide_splitter(self):
-            pass
-
-    fake_page = None
-
     def _show_popup():
-        nonlocal fake_page
-        fake_page = FakePage()
-        _smark("fake_page")
-        from .dependencies import base_settings
-
         # 多窗口模式已暂时下线：无论配置如何，一律以 Tab 管理器模式启动。
         # 配置项 enable_tab_manager 与 ToolPopupDialog 路径暂保留，便于未来回退。
         settings = base_settings()
@@ -803,6 +754,10 @@ def main():
 
         # ── Tab 模式 ──
         from .ui_plugin_registry import UIPluginRegistry  # noqa: F401
+
+        QTimer.singleShot(1, _import_tab_manager)
+
+    def _import_tab_manager():
         from .widgets.tab_manager_window import TabManagerWindow, _apply_window_topmost
 
         _smark("import_tab_manager")
@@ -816,7 +771,7 @@ def main():
         # 未 show 时改 flags 不触发重建，后续 tm.show() 一次性显示。
         _apply_window_topmost(tm)
         # 批5 壳先行：先显示壳窗口（空态占位「正在准备会话…」）→ 应用级服务启动
-        # → 进程级预热（SessionStore/StorageRegistry/内置工具链）→ 首窗构造 → add_window。
+        # → 进程级预热（后端存储就绪确认和查询服务绑定）→ 首窗构造 → add_window。
         # [PERF 2026-09-14] GatewayService/PluginHostService.ensure_started() 从
         # TabManagerWindow.__init__ 挪到此处：插件发现 + tools/agents/hooks 注册
         # 实测 ~1.1s，不再挡在壳窗口出现之前。时序约束不变：首个 ChatWindow 仍
@@ -857,18 +812,35 @@ def main():
     def _open_store_after_shell(tm):
         if not tm._opening_database:
             return
-        # [T24 R4] 壳已可见 → 立即启用日志与崩溃捕获，缩小 import 期的取证盲窗
-        _setup_early_forensics()
+        from .utils.preheat import run_startup_io
+
+        # 保持日志 → 崩溃捕获 → 会话库的顺序，文件系统慢时仍可处理绘制和关闭事件。
+        def resume():
+            if tm._opening_database:
+                _open_store_after_logging(tm)
+
+        run_startup_io(tm, _prepare_log_files, resume, resume, name="startup-logging")
+
+    def _open_store_after_logging(tm):
+        _setup_early_forensics(logs_ready=True)
         _smark("early_forensics")
         # [T29 C1] 关键分界点：壳可见 + 日志/崩溃捕获已就绪（import 盲窗已消除）。
         # info 级别：普通用户日志即可看到「壳可见 → 首窗就绪」的耗时分布。
         _smark("shell_visible_after_logging" if tm.isVisible() else "shell_prepared_after_logging", level="info")
-        from .utils.preheat import open_session_store_async
+        from .utils.preheat import open_session_store_async, run_startup_io, warm_render_imports
+
+        store_ready = StartupReady(tm)
+
+        def _database_ready():
+            if tm._opening_database:
+                _smark("session_store_ready", level="info")
+                tm.set_boot_status("正在准备会话…")
+                store_ready.set()
 
         def _open_database():
             tm._opening_database = True
             tm.set_boot_status("正在打开会话数据库…")
-            open_session_store_async(tm, lambda: _finish_startup(tm), _database_error)
+            open_session_store_async(tm, _database_ready, _database_error)
 
         def _database_error():
             from PyQt5.QtWidgets import QMessageBox
@@ -885,62 +857,85 @@ def main():
                 QMessageBox.Retry | QMessageBox.Close,
                 QMessageBox.Retry,
             )
-            if choice == QMessageBox.Retry:
+            if choice == QMessageBox.Retry and tm._opening_database:
                 _open_database()
             else:
                 app.quit()
 
         _open_database()
 
-    def _finish_startup(tm):
-        # 首窗和延迟任务都必须等数据库就绪。升级期间让 Qt 正常派发绘制与输入事件。
-        if not tm._opening_database:
-            return
-        _smark("session_store_ready", level="info")
-        tm.set_boot_status("正在准备会话…")
-        from .dependencies import host_service
-
+        # 扫描与渲染准备可与存储并行。数据库重试只放行同一条启动序列。
         _smark("import_services", level="info")
-        # IM 网关服务由 system-im 插件在其 ui 组件加载时自行启动（受设置卡总开关约束），
-        # 宿主不再直接拉取。
-        steps = host_service().desktop_steps()
+        render_ready = StartupReady(tm)
+        run_startup_io(tm, warm_render_imports, render_ready.set, render_ready.set, name="render-imports")
+        run_startup_steps(tm, _prepare_shell_modules(render_ready, store_ready), lambda: _complete_shell(tm))
 
-        def advance():
-            if not tm._opening_database:
-                steps.close()
-                return
-            deadline = _sm_time.monotonic() + 0.006
-            for delay in steps:
-                if delay or _sm_time.monotonic() >= deadline:
-                    QTimer.singleShot(delay or 1, advance)
-                    return
-            _smark("app_services_start")
-            QTimer.singleShot(1, lambda: _prepare_shell_modules(tm))
+    def _prepare_shell_modules(render_ready, store_ready):
+        yield from runtime.steps(store_ready)
+        if not store_ready():
+            yield store_ready.when_ready
+        _smark("app_services_start")
+        # 慢磁盘下继续派发事件，不在 GUI 线程等待另一个线程的导入锁。
+        if not render_ready():
+            yield render_ready.when_ready
+        # 保持消息卡和侧栏的加载次序，在每个耗时模块之后检查同一时间片。
+        yield None
+        from .widgets import card_render_core  # noqa: F401
 
-        QTimer.singleShot(1, advance)
+        yield None
+        from .widgets import card_viewers, webview_pool, history_scene  # noqa: F401
 
-    def _prepare_shell_modules(tm):
-        if not tm._opening_database:
-            return
-        # 空状态页首次使用的模块会一并导入消息卡。将模块装载与 Qt 控件构建分帧。
+        yield None
         from .widgets import ui_helpers  # noqa: F401
 
-        QTimer.singleShot(1, lambda: _complete_shell(tm))
+        yield None
+        from .widgets import tab_panel  # noqa: F401
+
+        yield None
+        from .widgets import workbench_panel  # noqa: F401
+
+        # 字体度量必须在 GUI 线程进行。给冷启动单独的时间片，侧栏构造时复用缓存。
+        yield None
+        from .widgets.cards.settings.personal_account_row import warmup_avatar_text
+
+        warmup_avatar_text()
 
     def _complete_shell(tm):
         if not tm._opening_database:
             return
         tm.complete_construction()
         _smark("tab_manager_complete")
-        QTimer.singleShot(0, lambda: _prepare_chat(tm))
+        run_startup_steps(tm, _prepare_chat_widgets(), lambda: _import_chat(tm))
 
-    def _prepare_chat(tm):
-        if not tm._opening_database:
-            return
+    def _prepare_chat_widgets():
+        if not chat_bytecode():
+            yield chat_bytecode.when_ready
         from .utils.preheat import preheat_process_level
 
-        preheat_process_level()
+        preheat_process_level(store_ready=True)
         _smark("preheat_process")
+        yield None
+        # 首窗必经的控件按原导入顺序分批加载，类定义和后续构造都留在 GUI 线程。
+        from .widgets import bottom_input_area  # noqa: F401
+
+        yield None
+        from .widgets import chat_viewport, question_edge_navigator  # noqa: F401
+
+        yield None
+        from .widgets.cards.settings import base_settings_card  # noqa: F401
+
+        yield None
+        from .widgets.conversation import history_first_paint_mixin  # noqa: F401
+
+        yield None
+        from .widgets.conversation import attachment_input_mixin  # noqa: F401
+
+        yield None
+        from .widgets.cards.floating import undo_delete_store  # noqa: F401
+
+    def _import_chat(tm):
+        if not tm._opening_database:
+            return
         # [PERF T7] 巨型 import 后移：main_widget 级联 import（message_card/cards/
         # tab_manager_window/界面控件，历史实测 ~3s）原在顶层，挡住启动壳；
         # 现移到壳显示 + 应用级服务启动 + 进程级预热之后、首窗构造前。
@@ -950,21 +945,44 @@ def main():
         from .main_widget import OpenAIChatToolWindow
 
         _smark("import_main_widget", level="info")
-        QTimer.singleShot(0, lambda: _create_chat(tm, OpenAIChatToolWindow))
+        run_startup_steps(tm, _prepare_layout_modules(), lambda: _create_chat(tm, OpenAIChatToolWindow))
+
+    def _prepare_layout_modules():
+        # 这里只加载内置布局的定义。模块注册、覆盖选择和控件装配仍由原服务负责。
+        try:
+            from .widgets.modules import bottom_toolbar_module, chat_area_module  # noqa: F401
+
+            yield None
+            from .widgets.modules import input_card_module, system_cards_module, title_bar_module  # noqa: F401
+
+            yield None
+            from .widgets import ui_composition  # noqa: F401
+
+            yield None
+            from .widgets.cards.floating import queue_message_card  # noqa: F401
+
+            yield None
+            from .widgets import live_row  # noqa: F401
+        except Exception:
+            # 插件可以覆盖默认布局。可选模块异常时仍由实际装配路径决定是否需要它。
+            logger.debug("[Preheat] 内置布局预热失败，沿用窗口装配路径", exc_info=True)
 
     def _create_chat(tm, window_class):
         if not tm._opening_database:
             return
         tm._opening_database = False
-        from .dependencies import host_service
 
-        chat_window = window_class(fake_page)
+        chat_window = window_class(tm)
+        # 首窗构造时注册了脏会话保存，须先于注销窗口和断开 SessionClient。
+        app.aboutToQuit.connect(_teardown_tab_windows)
         chat_window.enable_first_run_guide(_FRESH_INSTALL)
         _smark("first_chat_window", level="info")
         # 启动首窗挂为唯一新建页草稿：左侧标签列表先空着，发送首条消息才生成标签页
         tm.adopt_draft_window(chat_window)
         tm.remove_boot_placeholder()
         tm._mark_first_window_ready()
+        if animation is not None:
+            animation.desktop_ready()
         startup_probe.dump()
         # openai SDK 不在启动期预导入：build_openai_client 首次构造客户端时
         # 在同一把锁下按固定顺序加载 resources（防多线程首导死锁），
@@ -972,63 +990,15 @@ def main():
 
         # 首窗就绪后在后台准备插件和技能索引，首次展示直接复用结果。
         # MCP 传输 SDK 由连接线程按需加载，未启用服务器时无需预热。
-        def _preload_heavy_imports():
-            # provider 插件 warmup：plugin_host 的 register_async 通道 delay 2s，
-            # 窗口 deferred 段的 _load_model_configs 更早消费 provider_default_config
-            # → ensure_loaded 首调落在主线程，冷加载全部 provider 插件 ~500ms
-            # （MainThreadWatchdog 实证 2026-10-30 19:52:04）。此处提前后台加载，
-            # 与该通道经 ensure_loaded 的 _loading/_load_done 互斥语义协调，
-            # 谁先到谁加载，后到者等待或直接命中 _warmup_done。
+        def _preload_indexes():
+            # 服务商与上下文已由启动序列加载，窗口只通知宿主准备首屏之后的索引。
             try:
-                from .dependencies import provider_registry
-
-                provider_registry.ProviderRegistry.get_instance().ensure_loaded()
-            except Exception:
-                logger.exception("[Startup] provider 插件预热失败（非致命）")
-            # perf: (#6b) 上下文组件预热：context_tiers / budget_resolvers 是对话
-            # 主链路依赖（tier 截断），原在 UI 装载段主线程同步扫（~0.5s，
-            # MainThreadWatchdog 实证）。迁到本预热线程提前扫，装载段改为
-            # wait_done 等待（常态秒回）；与装载段调用经 _warmup_component_done
-            # Event 互斥，谁先到谁扫。
-            try:
-                from .dependencies import extensions_components
-
-                extensions_components.warmup_component("context_tiers")
-                extensions_components.warmup_component("budget_resolvers")
-            except Exception:
-                logger.exception("[Startup] 上下文组件预热失败（非致命）")
-            # skills 索引预热仅在 PluginManager 已初始化时做：未初始化时
-            # get_local_skills 只能扫到 fallback 路径，写入的残缺缓存会被
-            # 后续 key（含插件目录）判 miss，预热白做还污染 key TTL。
-            try:
-                from .dependencies import extensions_manager
-
-                if extensions_manager().is_initialized():
-                    from .dependencies import base_resources
-
-                    base_resources.get_local_skills()
+                runtime.prepare_indexes()
             except Exception:
                 logger.exception("[Startup] skills 索引预热失败（非致命）")
 
-            # [T11] card_viewers/markdown 级联预热：import 级联下沉后该树退出
-            # 启动路径，首卡渲染（首个 ChatWindow 的 markdown 渲染链）时才冷导入。
-            # 后台线程预填充 sys.modules，首卡渲染时全命中，不把下沉转嫁为首卡卡顿
-            # （照本函数 mcp/skills 预热先例；与主线程 import 在锁上互让，时序上
-            # 预热先跑）。
-            try:
-                from .widgets import card_viewers  # noqa: F401
-                import markdown  # noqa: F401
-            except Exception:
-                logger.exception("[Startup] card_viewers/markdown 预导入失败（非致命）")
-        QTimer.singleShot(0, lambda: threading.Thread(target=_preload_heavy_imports, daemon=True, name="heavy-import-preload").start())
-        # [T24 R2] 窗口就绪 → 登记到共享状态；若 import 窗口期已有二次启动请求
-        # （_on_show_requested 记了 pending），此处立即补激活，不再静默丢失。
-        _show_window_state["window"] = tm
-        if _show_window_state["wanted"]:
-            if animation is not None:
-                animation.reveal()
-            _show_window_state["wanted"] = False
-            _activate_window(tm)
+        QTimer.singleShot(0, lambda: threading.Thread(target=_preload_indexes, daemon=True, name="heavy-import-preload").start())
+        activation.attach(tm, animation)
         logger.info("DriFox 以 Tab 管理器模式启动（壳先行 + 进程级预热）")
 
         # 延迟检测上次原生崩溃 dump：主窗口就绪 8s 后逐条以 InfoBar 提示，不抢首帧。
@@ -1048,23 +1018,20 @@ def main():
         QTimer.singleShot(8000, _check_last_crash)
         from .utils import startup_idle
 
-        startup_idle.StartupFreezeTimer(tm, _freeze_startup_objects, reload_idle_ms=host_service().reload_idle_ms)
+        startup_idle.StartupFreezeTimer(tm, _freeze_startup_objects, reload_idle_ms=runtime.reload_idle_ms)
         QTimer.singleShot(1500, _preheat_svg_icons)
         QTimer.singleShot(8000, _auto_start_config_sync)
         QTimer.singleShot(0, _deferred_startup)
 
-    # 应用退出时清理
-    app.aboutToQuit.connect(_guard.cleanup)
-    from .dependencies import session_records
-
-    app.aboutToQuit.connect(session_records.SessionStore.mark_clean_shutdown)
+    # 单实例锁保留到最后一次会话提交完成，避免新实例先读到旧快照。
+    from .dependencies import finish_history
 
     # ── M2 修复：全 app 退出（托盘退出等）不走任何 MainWidget.closeEvent ──
     # _quit_application 直接 quit()，TabManagerWindow.cleanup() 从未被执行：
     # 各 tab 的完整清理链（流式中断消息 finalize 收集落库 / backend 收尾 /
     # 桌宠停止）全部跳过，仅靠 _on_app_about_to_quit 的脏会话保存兜底。
     # 此处显式驱动 cleanup()（幂等）：逐窗 close() 走完整 closeEvent 链。
-    # 尽力而为语义：finalize 为 daemon 线程自同步落盘，不等 join。
+    # 数据库最终提交放到 Qt 所有退出槽执行完之后。
     def _teardown_tab_windows():
         try:
             from .widgets.tab_manager_window import TabManagerWindow
@@ -1078,7 +1045,12 @@ def main():
         except Exception:
             logger.warning("[M2] 退出时驱动 TabManagerWindow.cleanup 失败", exc_info=True)
 
-    app.aboutToQuit.connect(_teardown_tab_windows)
+    # 在首次会话创建前退出时同样要清理壳窗口。cleanup 会清空单例，重复调用安全。
+    def _teardown_unfinished_shell():
+        if activation.window is None:
+            _teardown_tab_windows()
+
+    app.aboutToQuit.connect(_teardown_unfinished_shell)
 
     # ── 插件独立弹窗：应用退出统一销毁（随主窗口关闭销毁的生命周期）──
     def _teardown_plugin_windows():
@@ -1104,7 +1076,9 @@ def main():
     app.aboutToQuit.connect(_teardown_model_refresh)
 
     # 调度：主窗口先创建 → 再弹窗 → 最后执行延迟启动
-    QTimer.singleShot(0, _prepare_appearance)
+    from .utils.preheat import prepare_appearance_async
+
+    QTimer.singleShot(0, lambda: prepare_appearance_async(app, _prepare_appearance))
 
     # 启动期常驻对象移入永久代（gc.freeze）：全代 GC 的成本与扫描对象数
     # 成正比，本仓启动后 13 万对象全代 10.8ms，用户长时间使用后对象图上
@@ -1138,7 +1112,7 @@ def main():
 
             icon = AppIcon.SEND.icon(color=QColor("#ffffff"))
             pm = QPixmap(23, 23)
-            pm.fill(Qt.transparent)
+            pm.fill(Qt.GlobalColor.transparent)
             painter = QPainter(pm)
             try:
                 icon.paint(painter, 0, 0, 23, 23)
@@ -1182,4 +1156,30 @@ def main():
             logger.warning(f"[ui-test-server] 启动失败（跳过）: {exc}")
     # ── UI 测试服务接线结束 ──
 
-    sys.exit(app.exec_())
+    code = app.exec_()
+    qt_done = time.perf_counter()
+    try:
+        try:
+            if not finish_history():
+                code = code or 1
+        except Exception:
+            logger.exception("[Exit] 最后一次会话提交失败")
+            code = code or 1
+        saved = time.perf_counter()
+        if exiting_mcp is not None:
+            exiting_mcp.shutdown()
+        mcp_done = time.perf_counter()
+    finally:
+        # 保留桌面单实例锁，直到执行进程完成最后提交和退出。
+        try:
+            stop_desktop()
+        finally:
+            _guard.cleanup()
+    end = time.perf_counter()
+    logger.info(
+        f"[Exit] Qt收尾={(qt_done - (exit_started or qt_done)) * 1000:.1f}ms "
+        f"最终提交={(saved - qt_done) * 1000:.1f}ms 等待MCP={(mcp_done - saved) * 1000:.1f}ms "
+        f"执行进程收尾={(end - mcp_done) * 1000:.1f}ms "
+        f"合计={(end - (exit_started or qt_done)) * 1000:.1f}ms code={code}"
+    )
+    sys.exit(code)

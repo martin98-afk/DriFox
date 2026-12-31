@@ -148,7 +148,7 @@ def _two_windows(monkeypatch):
 
     host_a = _Host(target=("cfg-a", "model-a"), window_id="w-a")
     win_b = _Host(target=("cfg-b", "model-b"), window_id="w-b")
-    from plugins.conversation_engine.services import clients
+    from plugins.session_backend.services import clients
 
     tm = _Tm([host_a, win_b])
     monkeypatch.setattr(clients, "by_scope", {"w-a": host_a, "w-b": win_b}.get)
@@ -176,7 +176,7 @@ def test_model_set_unknown_window(qapp, monkeypatch):
 
 
 def test_session_send_redirects_to_window_id(qapp, monkeypatch):
-    import plugins.conversation_engine.core.conversation.action_queue as aq
+    import plugins.session_backend.core.conversation.action_queue as aq
 
     host_a, win_b = _two_windows(monkeypatch)
     q = _Queue()
@@ -209,3 +209,54 @@ def test_session_write_redirects_to_window_id(qapp, monkeypatch):
     write = _pool(host_a, declared={"session.write"})["session.write"]
     write([{"role": "user", "content": "x"}], window_id="w-b")
     assert calls == [([{"role": "user", "content": "x"}], "")]
+
+
+def test_model_set_background_keeps_front_model(qapp, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend.capabilities.conversation import ui_core
+
+    session = SimpleNamespace(session_id="b", metadata={})
+    from functools import partial
+    from plugins.session_backend.services.clients import set_session_model
+
+    backend = SimpleNamespace(owns_session=lambda sid: sid == "b", _session_by_id=lambda sid: session)
+    backend.set_session_model = partial(set_session_model, backend)
+    host = _Host(backend=backend, target=("new", "chat"), window_id="w")
+    host._valid_configs = {"new": {"provider_name": "demo"}}
+    host.session_manager = SimpleNamespace(get_current_session=lambda: object(), get_all_sessions=lambda: [session])
+    backend.get_current_session = host.session_manager.get_current_session
+    monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: host)
+    choose = _pool(host)["model.set"]
+    assert not choose(model="chat", window_id="w", session_id="closed")["ok"]
+    assert not session.metadata
+    assert choose(model="chat", window_id="w", session_id="b")["ok"]
+    assert session.metadata["model"] == dict(model_name="chat", config_id="new", provider_name="demo")
+    assert host._current_model_name == "old-model" and host.btn_refreshed == 0
+
+
+def test_model_set_before_window_index_is_ready(qapp, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend.capabilities.conversation import ui_core, ui_windows
+
+    session = SimpleNamespace(session_id="front", metadata={})
+    from functools import partial
+    from plugins.session_backend.services.clients import set_session_model
+
+    backend = SimpleNamespace(owns_session=lambda sid: sid == "front", _session_by_id=lambda sid: session)
+    backend.set_session_model = partial(set_session_model, backend)
+    host = _Host(backend=backend, target=("new", "chat"), window_id="w")
+    host._valid_configs = {"new": {"provider_name": "demo"}}
+    host.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: None)
+    backend.get_current_session = host.session_manager.get_current_session
+    monkeypatch.setattr(ui_windows, "alive_window_instances", lambda: [host])
+    choose = _pool(host)["model.set"]
+    target = dict(model="chat", window_id="w", session_id="front")
+    assert not choose(config_id="different", **target)["ok"]
+    assert session.metadata == {}
+    assert choose(config_id="new", **target)["ok"]
+    assert session.metadata["model"]["config_id"] == "new"
+    assert host._current_model_name == "chat" and host.btn_refreshed == 1
+    assert host._user_manually_selected_model and host._session_dirty

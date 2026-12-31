@@ -48,11 +48,35 @@ def _notify(host: Any) -> None:
 # ──────────────────── 历史会话（读） ────────────────────
 
 
+def settle_pinned_draft(host: Any, session: Any) -> bool:
+    """首问由权威执行端保存；只在已收到含正文的历史记录后清除本地草稿标记。"""
+    if (
+        getattr(session, "pin_on_first_save", False) is not True
+        or getattr(session, "is_temp", False)
+        or not session.messages
+    ):
+        return False
+    header_reader = getattr(getattr(host, "history_manager", None), "get_session_header", None)
+    if not callable(header_reader):
+        return False
+    try:
+        header = header_reader(session.session_id, allow_full_read=False)
+    except (OSError, RuntimeError, LookupError):
+        # 写入失败或 worker 暂未就绪时保留意图，不能按收到 UI 事件猜测成功。
+        return False
+    if not header or not header.get("message_count", 0):
+        return False
+    session.pin_on_first_save = False
+    return True
+
+
 def _pinned_draft_id(host: Any) -> str:
     manager = getattr(host, "session_manager", None)
     session = manager.get_current_session() if manager else None
     if getattr(session, "pin_on_first_save", False) is True and not getattr(session, "is_temp", False):
-        return str(session.session_id)
+        # 首问写入时可能在后台；切回后用权威记录收敛已完成的本地意图。
+        if not settle_pinned_draft(host, session):
+            return str(session.session_id)
     return ""
 
 
@@ -74,8 +98,17 @@ def _session_history(host: Any):
     def list_sessions(project: str = None, merge_team: bool = False) -> list:
         return list(_history().get_history_list(project, merge_team=merge_team) or [])
 
+    def sidebar():
+        history = _history()
+        if callable(getattr(type(history), "sidebar", None)):
+            return history.sidebar()
+        return list_sessions(None, True), list_projects()
+
     def list_archived() -> list:
         return list(_history().get_archived_sessions() or [])
+
+    def list_archived_with_metadata() -> list:
+        return list(_history().get_archived_sessions(include_metadata=True) or [])
 
     def list_projects() -> list:
         return list(_history().get_project_list() or [])
@@ -133,7 +166,9 @@ def _session_history(host: Any):
 
     return {
         "list": list_sessions,
+        "sidebar": sidebar,
         "archived": list_archived,
+        "archived_with_metadata": list_archived_with_metadata,
         "projects": list_projects,
         "find_index": find_index,
         "session": get_session,
@@ -475,6 +510,20 @@ def _project_read(host: Any):
     }
 
 
+def _project_workspace_dialog(host: Any):
+    """仅提供用户确认的工作区设置入口，不授予项目改名、归档或删除权限。"""
+
+    def show(project: str) -> bool:
+        if not project or project != getattr(host, "_current_project", "") or getattr(host, "_is_temp_scope", False):
+            return False
+        edit = getattr(host, "_on_edit_project", None)
+        if not callable(edit):
+            return False
+        return edit(project, workspaces_only=True) is not None
+
+    return show
+
+
 def _project_write(host: Any):
     """项目写面。
 
@@ -736,6 +785,7 @@ def register(registry) -> None:
     registry.register("session.history.write", _session_history_write, surface="ui", owner="qt_frontend")
     registry.register("session.manage", _session_manage, surface="ui", owner="qt_frontend")
     registry.register("project.read", _project_read, surface="ui", owner="qt_frontend")
+    registry.register("project.workspace_dialog", _project_workspace_dialog, surface="ui", owner="qt_frontend")
     registry.register("project.write", _project_write, surface="ui", owner="qt_frontend")
     registry.register("team.member.open", _team_member_open, surface="ui", owner="qt_frontend")
     registry.register("team.session", _team_session, surface="ui", owner="qt_frontend")

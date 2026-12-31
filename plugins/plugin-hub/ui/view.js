@@ -14,12 +14,25 @@ search.append(el('kbd', 'hub-key', '/'));
 const close = kit.button('', {variant:'ghost', icon:'close', title:'关闭插件扩展', size:'sm', onClick:() => call('close')});
 const body = el('div', 'hub-body');
 const grid = el('div', 'hub-grid');
-const empty = el('div', 'hub-empty', '没有匹配的插件');
+const empty = el('div', 'hub-empty');
+const emptyTitle = el('strong');
+const emptyHint = el('span');
+const reset = kit.button('查看全部', {variant:'ghost', onClick:() => search.querySelector('.clear').click()});
+const market = kit.button('打开插件市场', {onClick:() => {
+    const entry = marketEntry();
+    if (entry) call('activate', {kind:entry.kind, key:entry.key});
+}});
+reset.classList.add('hub-reset');
+market.classList.add('hub-market');
+const emptyActions = el('div', 'hub-empty-actions');
+emptyActions.append(reset, market);
+empty.append(emptyTitle, emptyHint, emptyActions);
 empty.hidden = true;
 body.append(grid, empty);
 head.append(search, count, close);
 root.append(head, body);
 let entries = [];
+let regularCount = 0;
 // 停靠栏首帧可能只有几像素宽。Servo 恢复隐藏视图时媒体查询会滞后，
 // 用同一份可见宽度决定分列、卡片动作和创作框，跨断点才改 class。
 function syncWidth() {
@@ -48,20 +61,43 @@ const list = kit.list(grid, {
 });
 
 function sameTile(a, b) {
-    return Boolean(a && b && a.id === b.id && a.title === b.title && a.plugin === b.plugin &&
-        a.kind === b.kind && a.launcher === b.launcher && a.editable === b.editable && a.container === b.container && a.badge === b.badge && a.icon === b.icon);
+    return Boolean(a && b && a.id === b.id && a.key === b.key && a.title === b.title && a.plugin === b.plugin &&
+        a.kind === b.kind && a.searchOnly === b.searchOnly && a.launcher === b.launcher && a.editable === b.editable && a.container === b.container && a.badge === b.badge && a.icon === b.icon &&
+        (a.places || []).join('|') === (b.places || []).join('|'));
 }
 function sameRow(a, b) {
     return Boolean(a && b && a.tiles.length === b.tiles.length &&
         a.tiles.every((tile, i) => sameTile(tile, b.tiles[i]) && tile.pinned === b.tiles[i].pinned));
 }
+// 内置功能的常用叫法。第三方插件可通过清单描述和界面位置参与搜索。
+const aliases = new Map([
+    ['system-cleaner', '清缓存 清除缓存 清理缓存 清理垃圾 释放内存 磁盘空间'],
+    ['plugin-marketplace', '插件商店 应用商店 安装插件 下载插件 更新插件'],
+    ['system-browser', '上网 打开网页 浏览网页 网址'],
+    ['assistant_hub', '新建助手 切换助手 人格 角色 记忆 子代理'],
+    ['worktree-manager', 'git 分支 工作目录 worktree'],
+    ['agent-trace', 'agent_trace 运行记录 执行过程 调用记录'],
+]);
+function marketEntry() {
+    return entries.find(item => item.plugin === 'plugin-marketplace' && item.kind === 'card');
+}
 function tiles() {
+    const create = {id:'create-plugin', create:true, title:'创建插件'};
+    if (!query) return [create, ...entries.filter(item => !item.searchOnly)];
     const words = query.split(/\s+/);
-    const visible = !query ? entries : entries.filter(item => {
-        const text = [item.title, item.plugin, item.kind].join(' ').toLowerCase();
-        return words.every(word => text.includes(word));
-    });
-    return [{id:'create-plugin', create:true, title:'创建插件'}, ...visible];
+    const matches = [];
+    for (const item of entries) {
+        const title = item.title.toLowerCase();
+        const identity = [title, item.plugin].join(' ').toLowerCase();
+        const details = [identity, aliases.get(item.plugin), item.kind, item.badge,
+            placement(item), ...(item.places || []), item.description].join(' ').toLowerCase();
+        if (!words.every(word => details.includes(word))) continue;
+        // 清单描述也可能提及另一个插件。回车优先打开名称直接匹配的结果。
+        const rank = title === query ? 0 : words.every(word => identity.includes(word)) ? 1 : 2;
+        matches.push({item, rank});
+    }
+    matches.sort((a, b) => a.rank - b.rank);
+    return [create, ...matches.map(match => match.item)];
 }
 function groupedRows(items) {
     // 创建入口独占首行，宽栏只把插件条目分成两列。
@@ -75,11 +111,16 @@ function render() {
     dismissActions();
     const items = tiles();
     const shown = items.length - 1;
-    searchHint.textContent = entries.length && window.innerWidth >= 310 ? `搜索 ${entries.length} 个插件` : '搜索插件';
-    count.textContent = query ? `${shown} / ${entries.length}` : '';
+    searchHint.textContent = regularCount && window.innerWidth >= 310 ? `搜索 ${regularCount} 个插件` : '搜索插件';
+    count.textContent = !query ? '' : regularCount === entries.length ? `${shown} / ${regularCount}` : `${shown} 项`;
     count.hidden = !query;
-    count.title = '匹配的插件 / 全部插件';
-    empty.textContent = entries.length === 0 ? '还没有安装额外插件' : '没有找到匹配的插件';
+    count.title = regularCount === entries.length ? '匹配的插件 / 全部插件' : '搜索结果包含常驻的插件市场';
+    if (!shown) {
+        emptyTitle.textContent = query ? '没有找到匹配的插件' : '还没有安装额外插件';
+        emptyHint.textContent = query ? '试试插件名称、用途或所在位置' : '可以从上方创建第一个插件';
+        reset.hidden = !query;
+        market.hidden = !marketEntry();
+    }
     empty.hidden = shown > 0;
     list.update(groupedRows(items));
 }
@@ -112,6 +153,8 @@ const positions = [
     ['bottom', '下方'], ['left', '左侧'], ['right', '右侧'], ['full', '替换聊天区'],
 ];
 function placement(tile) {
+    if (tile.kind === 'layout') return '直接改界面';
+    if (tile.kind === 'plugin') return (tile.places || []).join(' · ') || '无界面入口';
     if (tile.launcher) return '新标签页';
     if (tile.kind === 'window' && !tile.container) return '独立窗口';
     if (tile.kind === 'sidebar' && !tile.container) return '点击执行';
@@ -128,6 +171,7 @@ function canAnnotate(tile) {
 }
 function entryActions(tile) {
     const {key, kind} = tile;
+    if (kind === 'plugin' || kind === 'layout') return [];
     const actions = [];
     if (kind === 'card' || kind === 'window' || (kind === 'sidebar' && tile.container)) {
         for (const [container, label] of positions) {
@@ -178,9 +222,18 @@ const PLACE_TINTS = Object.freeze({
     '点击执行':  '#64748b',  // 点击执行 · 石板灰（区别于一切页面容器色）
     '新标签页':  '#d946ef',  // 新标签页 · 洋红
     '选择位置':  '#64748b',  // 兜底中性色
+    '聊天区浮层': '#06b6d4', // 聊天区浮层 · 青
+    '聊天区覆盖': '#06b6d4', // 聊天区覆盖 · 青
+    '桌面覆盖':   '#8b5cf6', // 桌面覆盖 · 紫
+    '桌面浮层':   '#8b5cf6', // 桌面浮层 · 紫
+    '桌面':       '#64748b',
+    '界面布局':   '#64748b',
+    '无界面入口': '#64748b',
+    '直接改界面': '#6366f1', // 直接改界面 · 靛蓝
 });
 function tileTint(tile) {
-    return PLACE_TINTS[placement(tile)] || PLACE_TINTS['左侧'];
+    const place = placement(tile);
+    return PLACE_TINTS[place] || PLACE_TINTS[place.split(' · ')[0]] || PLACE_TINTS['左侧'];
 }
 
 // 位置入口停留后可直接选，点击则立即展开并保持。指针经过其他卡片时不弹菜单。
@@ -392,11 +445,14 @@ function renderTile(tile) {
     if (tile.create) return createTile();
     const card = el('div', 'hub-card');
     card.style.setProperty('--tint', tileTint(tile));
-    card.dataset.place = placement(tile);
+    const place = placement(tile);
+    card.dataset.place = place;
     const open = el('button', 'hub-open');
     open.type = 'button';
     open.title = tile.title;
-    if (tile.launcher) open.title += ' · 拖动新建标签页，移动已有网页请拖页面顶部的抓手';
+    if (tile.kind === 'plugin') open.title += ' · ' + (place === '无界面入口' ? '没有独立界面入口' : place + '（仅展示，无独立入口）');
+    else if (tile.kind === 'layout') open.title += ' · 直接改界面' + (tile.places && tile.places.length ? ' · ' + tile.places.join(' · ') : '') + (tile.key ? ' · 点击打开' : '');
+    else if (tile.launcher) open.title += ' · 拖动新建标签页，移动已有网页请拖页面顶部的抓手';
     else if (tile.kind === 'sidebar' && !tile.container) open.title += ' · 仅执行操作，没有可移动的页面';
     open.setAttribute('aria-label', tile.title);
     let holdTimer = 0;
@@ -406,7 +462,7 @@ function renderTile(tile) {
     const cancelHold = () => { clearTimeout(holdTimer); holdTimer = 0; };
     function beginDrag() {
         cancelHold();
-        if (!open.isConnected || held) return;
+        if (!open.isConnected || held || tile.searchOnly || tile.kind === 'plugin' || tile.kind === 'layout') return;
         held = true;
         call('begin_drag', {key:tile.key, kind:tile.kind});
     }
@@ -430,6 +486,11 @@ function renderTile(tile) {
     open.onmouseup = open.onmouseleave = open.onblur = open.onwheel = cancelHold;
     open.onclick = event => {
         if (held && event.detail !== 0) return;
+        if (tile.kind === 'plugin' || (tile.kind === 'layout' && !tile.key)) {
+            if (tile.badge) kit.toast(tile.title + ' ' + tile.badge + '，请在系统设置的「插件设置」中查看。');
+            else kit.toast(place === '无界面入口' ? '此插件没有独立界面。' : '使用位置 · ' + place);
+            return;
+        }
         call('activate', {key:tile.key, kind:tile.kind});
     };
     const image = el('span', 'hub-icon');
@@ -448,15 +509,14 @@ function renderTile(tile) {
     name.append(title);
     if (tile.badge) name.append(el('span', 'hub-badge', tile.badge));
     label.append(name);
-    const place = placement(tile);
     if (place) {
         const subtitle = el('span', 'hub-place', place);
-        subtitle.title = place;
+        subtitle.title = tile.kind === 'layout' && tile.places && tile.places.length ? tile.places.join(' · ') : place;
         label.append(subtitle);
     }
     open.append(image, label);
     card.append(open);
-    appendActions(card, open, tile);
+    if (!tile.searchOnly) appendActions(card, open, tile);
     return card;
 }
 
@@ -478,6 +538,15 @@ document.addEventListener('keydown', event => {
         event.preventDefault();
         if (event.key === 'Enter') first.click();
         else first.focus();
+    } else if (event.target.matches('.hub-open') && ['ArrowDown', 'ArrowUp', 'Escape'].includes(event.key)) {
+        event.preventDefault();
+        const buttons = Array.from(grid.querySelectorAll('.hub-open'));
+        const next = buttons.indexOf(event.target) + (event.key === 'ArrowDown' ? 1 : -1);
+        if (event.key === 'Escape' || next < 0) search.focus();
+        else if (buttons[next]) {
+            buttons[next].focus();
+            buttons[next].scrollIntoView({block:'nearest'});
+        }
     }
 });
 
@@ -489,7 +558,7 @@ window.addEventListener('blur', window.dismissHubInteraction);
 window.addEventListener('resize', () => {
     dismissActions();
     const next = syncWidth();
-    searchHint.textContent = entries.length && window.innerWidth >= 310 ? '搜索 '+entries.length+' 个插件' : '搜索插件';
+    searchHint.textContent = regularCount && window.innerWidth >= 310 ? '搜索 '+regularCount+' 个插件' : '搜索插件';
     search.querySelector('.hub-key').hidden = window.innerWidth < 310;
     if (columns !== next) { columns = next; render(); }
 });
@@ -1286,6 +1355,7 @@ drifox.on('entries', data => {
     const targets = data.targets || [];
     const editable = new Set(targets.map(item => item.plugin));
     entries = (data.entries || []).map(item => ({...item, editable:editable.has(item.plugin)}));
+    regularCount = entries.filter(item => !item.searchOnly).length;
     studio.setTargets(targets);
     render();
 });

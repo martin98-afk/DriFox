@@ -157,7 +157,7 @@ executor:
     sandbox: true
 ```
 
-`kind` 指向某个插件用 `register_subagent_executor(plugin_name, kind, factory)` 注册的实现。`"builtin"` 是保留值，不可覆盖。
+`kind` 指向某个插件在 `subagent_executors/*.py` 的 `register(pool)` 中用 `pool["runtime.executor.register"](Executor)` 注册的执行器类，`Executor.id` 与 `kind` 相同。清单声明 `components.subagent_executors` 和 `runtime.executor.register` 权限。`"builtin"` 是保留值，不可覆盖。
 
 同 kind 后注册覆盖先注册。智能体配置里写了未注册的 kind 时，运行时 `create_executor` 抛 `ValueError`，UI 侧显示「xxx（插件未启用）」。
 

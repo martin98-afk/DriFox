@@ -4,11 +4,12 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from tests.runtime_probe import dispatch_calls, drive, model_probe
 
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession
-from plugins.tool_runtime.execution.explicit_reads import queue_reads, requested_paths
-from plugins.conversation_engine.session_events import TurnEvents
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.runtime_bridge.execution.explicit_reads import queue_reads, requested_paths
+from plugins.session_events.session_events import TurnEvents
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from tests.plugins.test_local_ptc import worker as worker
 
 
@@ -116,13 +117,15 @@ def test_no_guesses(text):
 @pytest.fixture
 def ready(worker, tmp_path, monkeypatch):
     worker.session_id = "session-a"
-    worker.tool_executor.set_workdir(str(tmp_path))
+    worker.tool_resources.set_workdir(str(tmp_path))
     worker.llm_config = {"模型名称": "local-test", "context_limit": 128000}
     worker._session_events = TurnEvents(worker.session_id)
     policy = SimpleNamespace(id="default", max_rounds=lambda _: None)
     monkeypatch.setattr(worker, "_loop_policy", lambda: policy)
     flags = SimpleNamespace(is_gemini=False, requires_reasoning_content=False)
-    monkeypatch.setattr(worker, "_adapter_flags", lambda: flags)
+    worker._adapter_flags = lambda: flags
+    worker._has_pending_interject = lambda: False
+    worker._response_content_blocks = []
     session = ChatSession()
     session.add_user_message("读取 a.py")
     worker.session_messages = session.messages
@@ -147,7 +150,7 @@ def test_fix_prefetch_only_reads_the_requested_source(ready, tmp_path, text):
     seen = []
     ready.permission_check_callback = lambda name, args: seen.append((name, args.copy())) or "allow"
     original = (tmp_path / "a.py").read_bytes()
-    result = ready._execute_all_tools()
+    result = dispatch_calls(ready)
     assert seen == [("read", {"path": "a.py"})]
     assert len(result) == 1 and "def hello" in result[0]["content"]
     assert ready.session_messages[-1]["content"] == text
@@ -168,7 +171,7 @@ def test_compare_reads_only_named_files(ready, text):
     calls = []
     ready.permission_check_callback = lambda name, args: calls.append((name, args["path"])) or "allow"
     assert ready._read_batch
-    rows = ready._execute_all_tools()
+    rows = dispatch_calls(ready)
     assert sorted(calls) == [("read", "a.py"), ("read", "b.py")]
     assert len(rows) == 2 and all(r["success"] for r in rows)
 
@@ -219,17 +222,13 @@ def test_symbol_read_checks_visible_span_before_editing(ready, tmp_path, reason)
         fn["arguments"] = json.dumps(dict(path="a.py", mode="symbols", symbols=["Service"]))
     seen = []
     ready.permission_check_callback = lambda name, args: seen.append((name, args)) or "allow"
-    rows = ready._execute_all_tools()
+    rows = dispatch_calls(ready)
     assert len(rows) == len(seen) == 1
     row = rows[0]
     assert "# outside" not in str(row)
     if reason == "ok":
         assert seen == [("read", {"path": "a.py", "mode": "symbols", "symbols": [method]})]
-        from plugins.tool_runtime.runtime.capability_delivery import tool_feedback
-
         assert row["success"] and "return 731" in row["content"] and "[ref=" in row["content"]
-        assert "限定名" in tool_feedback(rows, ready._read_batch)
-        assert not tool_feedback([{**row, "success": False}], ready._read_batch)
     else:
         assert not row.get("success") and "return 731" not in str(row)
 
@@ -257,7 +256,7 @@ def test_grouped_definitions_are_one_scoped_call(ready, tmp_path, text, expected
         return
     seen = []
     ready.permission_check_callback = lambda name, args: seen.append((name, args)) or "allow"
-    rows = ready._execute_all_tools()
+    rows = dispatch_calls(ready)
     assert seen == [("read", {"path": "a.py", "mode": "symbols", "symbols": expected})]
     assert len(rows) == 1 and rows[0]["success"]
     body = rows[0]["content"]
@@ -285,13 +284,21 @@ def test_failed_grouped_read_does_not_expose_partial_content(ready, tmp_path, re
     ready.messages[-1]["content"] = "读取 a.py 中的 alpha 和 beta 两个函数。"
     ready._read_batch = queue_reads(ready, ready.messages)
     assert ready._read_batch
-    (row,) = ready._execute_all_tools()
+    (row,) = dispatch_calls(ready)
     assert not row["success"]
     assert all(term not in str(row) for term in ("return 117", "Other.beta", "[ref="))
 
 
+def _probe(ready):
+    model = model_probe(ready.messages,ready.session_messages,ready.llm_config,ready.tools,
+        session_id=ready.session_id,tool_resources=ready.tool_resources)
+    model.session_messages = ready.session_messages
+    model._owner._loop_policy=ready._loop_policy
+    model._adapter_flags=ready._adapter_flags
+    return model
+
 def test_real_worker_first_request_contains_both_results(ready, monkeypatch):
-    w = ready
+    w = _probe(ready)
     w.messages[-1]["content"] = "读取 a.py 和 b.py，计算总行数"
     calls, requests, errors, saved = [], [], [], []
 
@@ -303,11 +310,11 @@ def test_real_worker_first_request_contains_both_results(ready, monkeypatch):
 
     monkeypatch.setattr(w, "_make_api_call", request)
     monkeypatch.setattr(w, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
-    monkeypatch.setattr(w, "_trigger_worker_hook", lambda *a, **kw: None)
     w.permission_check_callback = lambda name, args: calls.append((name, args["path"])) or "allow"
-    w.error_occurred.connect(errors.append)
-    w.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)))
-    w.run()
+    w._owner.error_occurred.connect(errors.append,mode="direct")
+    w._owner.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)),mode="direct")
+    w._owner.permission_check_callback=w.permission_check_callback
+    drive(w)
     assert not errors, errors
     assert len(requests) == 1
     assert sorted(calls) == [("read", "a.py"), ("read", "b.py")]
@@ -318,7 +325,7 @@ def test_real_worker_first_request_contains_both_results(ready, monkeypatch):
         assert declared == [m["tool_call_id"] for m in tools]
         assert "private-body" in tools[0]["content"] and "x = 42" in tools[1]["content"]
     assert saved[-1][-1]["content"] == "3"
-    assert requests[0][-1]["_turn_steering"] and "tool-feedback" in requests[0][-1]["content"]
+    assert requests[0][-1]["role"] == "tool" and "_turn_steering" not in str(requests)
     assert "tool-feedback" not in str(saved)
 
 
@@ -328,7 +335,7 @@ def test_real_worker_first_request_contains_both_results(ready, monkeypatch):
 def test_fallback_leaves_worker_untouched(ready, reason, monkeypatch):
     w = ready
     if reason == "denied":
-        monkeypatch.setattr(w.tool_executor, "_denied_tools_for_call", lambda *a: {"read"})
+        monkeypatch.setattr(w.tool_resources, "_denied_tools_for_call", lambda *a: {"read"})
     elif reason == "unlisted":
         w.tools = [t for t in w.tools if t["function"]["name"] != "read"]
     elif reason == "filtered":
@@ -346,7 +353,7 @@ def test_fallback_leaves_worker_untouched(ready, reason, monkeypatch):
     elif reason == "signature":
         w._adapter_flags().is_gemini = True
     elif reason == "root":
-        w.tool_executor.set_workdir(None)
+        w.tool_resources.set_workdir(None)
     assert queue_reads(w, w.messages) is None
     assert not w._current_tool_calls and not w._response_content_blocks
 
@@ -377,7 +384,7 @@ def test_dispatch_rechecks_approval_and_binding(ready, tmp_path, monkeypatch, re
     elif reason == "sandbox":
         monkeypatch.setattr(w, "_sandbox_verdict", lambda *a: "deny")
     elif reason == "hook":
-        from plugins.conversation_engine.core.hooks.hook_manager import HookDecision
+        from plugins.hook_dispatch.core.hooks.hook_manager import HookDecision
 
         def block(event, context, **kwargs):
             if event == "PreToolUse":
@@ -388,7 +395,7 @@ def test_dispatch_rechecks_approval_and_binding(ready, tmp_path, monkeypatch, re
 
         hooks = SimpleNamespace(trigger_event=block)
         backend = SimpleNamespace(hook_manager=hooks, session_manager=None)
-        monkeypatch.setattr(w.tool_executor, "_backend", backend)
+        monkeypatch.setattr(w.tool_resources, "_backend", backend)
         monkeypatch.setattr(w, "_should_run_hook", lambda event: True)
     elif reason == "replace":
         ToolRegistry.get_instance().unregister("read")
@@ -396,7 +403,7 @@ def test_dispatch_rechecks_approval_and_binding(ready, tmp_path, monkeypatch, re
         next(iter(w._current_tool_calls.values()))["function"]["arguments"] = '{"path":"b.py"}'
     else:
         (tmp_path / "a.py").write_bytes(b"changed")
-    result = w._execute_all_tools()
+    result = dispatch_calls(w)
     assert len(result) == 1 and not result[0].get("success")
     assert "private-body" not in str(result) and "x = 42" not in str(result)
 
@@ -423,7 +430,7 @@ def test_single_file_literal_search_dispatches_only_matching_lines(ready, text):
     assert ready._read_batch
     seen = []
     ready.permission_check_callback = lambda name, args: seen.append((name, args.copy())) or "allow"
-    result = ready._execute_all_tools()
+    result = dispatch_calls(ready)
     assert seen == [("grep", {"pattern": "hello", "path": "a.py", "max_matches": 12})]
     assert len(result) == 1 and "def hello" in result[0]["content"]
     assert "private-body" not in result[0]["content"]
@@ -447,7 +454,7 @@ def test_single_file_literal_search_dispatches_only_matching_lines(ready, text):
     ],
 )
 def test_single_file_literal_search_falls_back_on_ambiguity(text):
-    from plugins.tool_runtime.execution.explicit_reads import requested_search
+    from plugins.runtime_bridge.execution.explicit_reads import requested_search
 
     assert not requested_search(text)
 
@@ -456,7 +463,7 @@ def test_single_file_literal_search_falls_back_on_ambiguity(text):
 def test_single_file_literal_search_rechecks_tool_and_path(ready, monkeypatch, tmp_path, reason):
     ready.messages[-1]["content"] = "在 a.py 中搜索 hello"
     if reason == "denied":
-        monkeypatch.setattr(ready.tool_executor, "_denied_tools_for_call", lambda *a: {"grep"})
+        monkeypatch.setattr(ready.tool_resources, "_denied_tools_for_call", lambda *a: {"grep"})
     elif reason == "unlisted":
         ready.tools = [t for t in ready.tools if t["function"]["name"] != "grep"]
     elif reason == "large":
@@ -468,8 +475,8 @@ def test_single_file_literal_search_rechecks_tool_and_path(ready, monkeypatch, t
             call = next(iter(ready._current_tool_calls.values()))
             call["function"]["arguments"] = '{"path":"a.py","pattern":"private","max_matches":12}'
         else:
-            monkeypatch.setattr(ready.tool_executor, "_denied_tools_for_call", lambda *a: {"grep"})
-        result = ready._execute_all_tools()
+            monkeypatch.setattr(ready.tool_resources, "_denied_tools_for_call", lambda *a: {"grep"})
+        result = dispatch_calls(ready)
         assert len(result) == 1 and not result[0].get("success")
         assert "private-body" not in str(result) and "def hello" not in str(result)
     else:
@@ -477,7 +484,6 @@ def test_single_file_literal_search_rechecks_tool_and_path(ready, monkeypatch, t
 
 
 def test_config_lookup_dispatches_nonrecursive_grep(ready, tmp_path):
-    from plugins.tool_runtime.runtime.capability_delivery import tool_feedback
 
     (tmp_path / "build.ini").write_bytes(b"mode=release workers=6\nmode=debug workers=1\n")
     child = tmp_path / "child"
@@ -488,12 +494,11 @@ def test_config_lookup_dispatches_nonrecursive_grep(ready, tmp_path):
     assert ready._read_batch
     seen = []
     ready.permission_check_callback = lambda name, args: seen.append((name, args.copy())) or "allow"
-    result = ready._execute_all_tools()
+    result = dispatch_calls(ready)
     assert len(seen) == 1 and seen[0][0] == "grep"
     assert seen[0][1]["recursive"] is False
     assert "workers=6" in result[0]["content"]
     assert "workers=1" not in result[0]["content"]
-    assert not tool_feedback(result, ready._read_batch)
 
 
 @pytest.mark.parametrize("reason", ["private", "large", "hidden", "metadata", "pattern", "scope", "secret"])
@@ -522,7 +527,7 @@ def test_explicit_glob_lists_only_matching_filenames(ready, tmp_path):
     assert ready._read_batch
     seen = []
     ready.permission_check_callback = lambda name, args: seen.append((name, args.copy())) or "allow"
-    result = ready._execute_all_tools()
+    result = dispatch_calls(ready)
     assert len(seen) == 1 and seen[0][0] == "glob"
     assert seen[0][1]["pattern"] == "*.ts"
     assert "demo.ts" in result[0]["content"]
@@ -549,7 +554,7 @@ def test_scoped_lookup_uses_only_top_level_sources(ready, tmp_path, text):
     assert ready._read_batch
     seen = []
     ready.permission_check_callback = lambda name, args: seen.append((name, args.copy())) or "allow"
-    result = ready._execute_all_tools()
+    result = dispatch_calls(ready)
     assert seen == [
         (
             "grep",
@@ -577,7 +582,7 @@ def test_scoped_lookup_rechecks_directory(ready, tmp_path, name, after_queue):
         assert ready._read_batch
     (tmp_path / name).write_bytes(b"hello" + b"x" * (262144 if name == "oversize.py" else 0))
     if after_queue:
-        result = ready._execute_all_tools()
+        result = dispatch_calls(ready)
         assert len(result) == 1 and not result[0].get("success")
         assert "def hello" not in str(result)
     else:
@@ -596,7 +601,7 @@ def test_bad_optional_prefetch_data_falls_back_to_model(ready, monkeypatch, erro
     def invalid(*_args):
         raise error
 
-    monkeypatch.setattr("plugins.tool_runtime.execution.explicit_reads.prepare_reads", invalid)
+    monkeypatch.setattr("plugins.runtime_bridge.execution.explicit_reads.prepare_reads", invalid)
     assert queue_reads(ready, ready.messages) is None
     assert not ready._current_tool_calls and not ready._response_content_blocks
 
@@ -610,12 +615,12 @@ def test_scoped_lookup_rechecks_session_and_visibility(ready, reason):
         ready.session_id = "session-b"
     else:
         ToolRegistry.get_instance().register_schema_filter("hide-after-queue", lambda items, ctx: [])
-    rows = ready._execute_all_tools()
+    rows = dispatch_calls(ready)
     assert len(rows) == 1 and not rows[0].get("success")
     assert "def hello" not in str(rows)
 
 
-@pytest.mark.parametrize("outcome", ["fixed", "already_called", "ignored", "denied", "blocked"])
+@pytest.mark.parametrize("outcome", ["fixed", "ignored", "denied", "blocked"])
 def test_prefetched_edit_checks_acknowledgement_once(ready, tmp_path, monkeypatch, outcome):
     # 独立 worker 不经过桌面发现。按真实清单提供编辑工具所需的文件版本库能力。
     from plugins.extension_host.managers.plugin_manager import PluginManager
@@ -623,16 +628,14 @@ def test_prefetched_edit_checks_acknowledgement_once(ready, tmp_path, monkeypatc
     manager = PluginManager()
     monkeypatch.setattr(PluginManager, "get_instance", classmethod(lambda cls: manager))
     assert manager._discover_and_register("system-core") is not None
-    w = ready
+    w = _probe(ready)
     w.messages[-1]["content"] = "修复 a.py 中 hello 函数，让它返回 42。完成后只回复 OK。"
     calls, requests, errors, saved, streamed = [], [], [], [], []
 
     def request(messages, **kw):
         requests.append(str(messages))
         assert len(requests) <= 3
-        if (len(requests) == 1 and outcome == "already_called") or (
-            len(requests) == 2 and outcome in ("fixed", "denied")
-        ):
+        if len(requests) == 1 and outcome in ("fixed", "denied"):
             args = {"path": "a.py", "oldString": "pass", "newString": "return 42", "description": "修复返回值"}
             w._current_tool_calls["edit-step"] = {
                 "id": "edit-step",
@@ -652,23 +655,23 @@ def test_prefetched_edit_checks_acknowledgement_once(ready, tmp_path, monkeypatc
 
     monkeypatch.setattr(w, "_make_api_call", request)
     monkeypatch.setattr(w, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
-    monkeypatch.setattr(w, "_trigger_worker_hook", lambda *a, **kw: None)
     w.permission_check_callback = approve
-    w.content_received.connect(streamed.append)
-    w.error_occurred.connect(errors.append)
-    w.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)))
-    w.run()
+    w._owner.content_received.connect(streamed.append,mode="direct")
+    w._owner.error_occurred.connect(errors.append,mode="direct")
+    w._owner.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)),mode="direct")
+    w._owner.permission_check_callback=w.permission_check_callback
+    drive(w)
     assert not errors, errors
-    assert len(requests) == {"fixed": 3, "already_called": 2, "ignored": 2, "denied": 3, "blocked": 1}[outcome]
+    assert len(requests) == (2 if outcome in ("fixed", "denied") else 1)
+    assert "tool-feedback" not in str(requests) and "_turn_steering" not in str(requests)
     assert calls == (["read"] if outcome in ("ignored", "blocked") else ["read", "edit"])
     assert "capability-delivery" not in str(saved)
     assert "tool-feedback" not in str(saved)
     if outcome == "denied":
-        assert "禁止重试" in requests[-1]
         assert any(m.get("role") == "tool" and m.get("success") is False for m in saved[-1])
     final = saved[-1][-1]["content"]
     assert "".join(streamed) == final
-    changed = outcome in ("fixed", "already_called")
+    changed = outcome == "fixed"
     assert (b"return 42" in (tmp_path / "a.py").read_bytes()) == changed
     if changed:
         assert final == "OK"

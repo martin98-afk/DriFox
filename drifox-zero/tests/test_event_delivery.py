@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+import weakref
 from inspect import isawaitable
 
 from drifox_zero import Context
@@ -32,6 +33,21 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         remove = self.root.on("tick", lambda: self.fail("removed"))
         self.assertEqual(self.root.emit("tick"), ["first", None])
         self.assertEqual(self.root.emit("tick"), ["new"])
+
+    async def test_completed_cascade_releases_arguments_without_cyclic_gc(self):
+        class Payload:
+            pass
+
+        for event in ("empty", "handled", "stopped"):
+            if event == "handled":
+                self.root.on(event, lambda payload, proceed: proceed())
+            elif event == "stopped":
+                self.root.on(event, lambda payload, proceed: 7)
+            payload = Payload()
+            ref = weakref.ref(payload)
+            self.assertEqual(self.root.cascade(event, payload, lambda: 7), 7)
+            del payload
+            self.assertIsNone(ref())
 
     async def test_parallel_waits_for_every_listener_and_aggregates_errors(self):
         seen = []

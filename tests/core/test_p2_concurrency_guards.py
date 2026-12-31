@@ -12,8 +12,8 @@ from types import SimpleNamespace
 
 
 def _make_backend_with_session():
-    from plugins.conversation_engine.core.conversation.backend import ChatBackend
-    from plugins.conversation_engine.core.conversation.chat_session import SessionManager
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+    from plugins.session_backend.core.conversation.chat_session import SessionManager
 
     b = ChatBackend(window_id="p2-test")
     sm = SessionManager()
@@ -50,7 +50,7 @@ def test_ensure_session_runner_is_thread_safe_single_instance():
     assert b._session_runners[sid] is results[0]
     # 清理单例服务里的运行时
     try:
-        from plugins.conversation_engine.core.conversation.service import ConversationService
+        from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance().forget_session(sid)
     except Exception:
@@ -96,7 +96,7 @@ def test_manager_default_session_id_prefers_active_session():
     spec = importlib.util.spec_from_file_location("test_p2_default_sid_manager", p)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    mgr = mod.SubAgentManager(agent_manager=None, tool_executor=None, get_llm_config=lambda: {})
+    mgr = mod.SubAgentManager(agent_manager=None, tool_resources=None, get_llm_config=lambda: {})
 
     mgr._active_session_id = lambda: "sess-cur"
     assert mgr._default_session_id() == "sess-cur"

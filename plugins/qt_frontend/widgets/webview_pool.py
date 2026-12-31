@@ -8,18 +8,13 @@ import os
 import time
 from typing import Dict, List, Optional, Set
 
-from PyQt5.QtCore import QTimer, Qt
+from PyQt5 import sip
+from PyQt5.QtCore import Qt, QTimer
 from loguru import logger
 
 
 def _load_max_idle_per_bucket() -> int:
-    """[A3-3] 池容量实验开关：DRIFOX_POOL_MAX_IDLE（1/2/4/6 churn 对比用）。
-
-    容量上限 2/桶；实测稳态常驻 1 个（light 桶 welcome viewer），
-    full 桶常态 0 —— 收益估算勿按「viewer 数 × 常量」线性外推。
-    非法值 / 缺失 / <1 回退 2 —— 与 fd440524f 逐字节等价。
-    注意：import 期读取固化，进程内不热变（实验按进程设 env 启动）。
-    """
+    """每个桶默认保留两页，覆盖往返滚动。无效的容量设置回退到默认值。"""
     try:
         v = int(os.environ.get("DRIFOX_POOL_MAX_IDLE", ""))
         if v >= 1:
@@ -28,85 +23,32 @@ def _load_max_idle_per_bucket() -> int:
         pass
     return 2
 
-try:  # 仅用于剔除已销毁对象，缺失时退化为不清理
-    import sip
-except Exception:  # pragma: no cover
-    sip = None
 
-# 每个桶（light / full）保留的空闲 viewer 上限。
-# 空闲 Servo 页面仍占用内存，直接占用内存，不宜过大；
-# 2 个足以覆盖上下滚动时的一进一出（顺/逆序各一次）。
-# [MEM] 4 → 2：每桶 4 个 = 两桶共 8 个常驻 renderer（实测每个 renderer 常驻
-# 50MB 起，高分屏上还挂着页面级 JS 堆），而滚动方向的复用需求本来就只有
-# 「一进一出」两次 —— 多的那 4 个是纯内存成本。命中率下降时退化为新建实例，
-# 有 100-500ms 代价（见模块头），但只发生在快速来回滚动时。
-MAX_IDLE_PER_BUCKET = _load_max_idle_per_bucket()
+def _enabled_by_default(key: str) -> bool:
+    return os.environ.get(key, "").strip().lower() not in ("0", "false", "no")
 
-# 连续失败多少次后整池停用（防止在异常环境里反复做无效尝试）
-MAX_CONSECUTIVE_FAILURES = 3
-
-def _load_idle_gc_enabled() -> bool:
-    """[MEM #26] 池内 idle renderer 延迟清池总开关：DRIFOX_WEBVIEW_POOL_IDLE_GC。
-
-    背景：关 tab 后 viewer 入池保活，池内 renderer 进程（单个 65~217MB）
-    原本只有关闭最后一个 tab 才清池 → 「关闭对话后内存不回落」。开时，
-    release 入池后挂延迟单发 QTimer，到点仍无复用则 clear() 清池。
-
-    默认开；设 0/false/no（不分大小写）关闭 → 完全回现状（不清池）。
-    import 期读取固化，进程内不热变（实验按进程设 env 启动），
-    与 _load_max_idle_per_bucket 同一先例。
-    """
-    raw = os.environ.get("DRIFOX_WEBVIEW_POOL_IDLE_GC", "")
-    return raw.strip().lower() not in ("0", "false", "no")
-
-# import 期固化（与 MAX_IDLE_PER_BUCKET 同一先例）
-_IDLE_GC_ENABLED = _load_idle_gc_enabled()
-
-def _idle_gc_enabled() -> bool:
-    return _IDLE_GC_ENABLED
 
 def _load_idle_gc_delay_ms() -> int:
-    """Return the short default lifetime for an unused Servo page.
-
-    A pooled page still owns a Servo WebView and its DOM/JS/rendering state.  A
-    long cache lifetime therefore keeps the shared host's working set high even
-    after the message card has left the UI.  Keep a small reuse window for fast
-    scroll-back, while making reclamation prompt by default.
-    """
+    """空闲页仍保留 DOM 和绘图上下文，默认仅保留五秒。"""
     raw = os.environ.get("DRIFOX_WEBVIEW_POOL_IDLE_SECONDS", "5")
     try:
         seconds = float(raw)
         if not math.isfinite(seconds):
             raise ValueError
-    except (OverflowError, ValueError):
+    except OverflowError, ValueError:
         seconds = 5.0
     # 配置上限为 300 秒，先按秒限制范围，再换算成 Qt 定时器的毫秒。
     return int(max(0, min(300, seconds)) * 1000)
 
 
-# The old value was 180s.  That made a hidden tab retain renderer pages for
-# minutes and was the main reason Windows working set appeared to only grow.
+# 配置在进程启动时读取。连续归还失败时停用复用，调用方会新建页面。
+MAX_IDLE_PER_BUCKET = _load_max_idle_per_bucket()
+MAX_CONSECUTIVE_FAILURES = 3
 _IDLE_GC_DELAY_MS = _load_idle_gc_delay_ms()
 _IDLE_GC_DELAY_S = _IDLE_GC_DELAY_MS / 1000.0
-
-# [O4] 池命中率周期日志：60s 一行 INFO（字段与 stats() 一致 + hit_rate 派生值）。
+_IDLE_GC_ENABLED = _enabled_by_default("DRIFOX_WEBVIEW_POOL_IDLE_GC")
+_STATS_LOG_ENABLED = _enabled_by_default("DRIFOX_WEBVIEW_POOL_STATS")
 _STATS_LOG_INTERVAL_MS = 60_000
-
-
-def _load_stats_log_enabled() -> bool:
-    """[O4] 周期统计日志开关：DRIFOX_WEBVIEW_POOL_STATS=0/false/no 关闭（默认开）。
-
-    60s 一行的量级远低于日志轮转阈值，默认开以便线上直接观察池命中率；
-    需要安静时可即时用 env 关闭。与 _load_idle_gc_enabled 同一先例：
-    import 期读取固化，进程内不热变。
-    """
-    raw = os.environ.get("DRIFOX_WEBVIEW_POOL_STATS", "")
-    return raw.strip().lower() not in ("0", "false", "no")
-
-
-_STATS_LOG_ENABLED = _load_stats_log_enabled()
-
-# 总开关：出现问题时可在运行时整体关闭，回退到"每次新建"的既有行为
 _ENABLED = True
 
 
@@ -121,7 +63,7 @@ class WebViewPool:
         self._failures = 0
         # perf: #26 延迟清池单发 QTimer（挂 host；本类非 QObject 勿 self 挂）
         self._idle_gc_timer = None
-        # [O4] 池命中率周期日志 QTimer（挂 QCoreApplication，见 _ensure_stats_timer）
+        # 周期日志定时器由池持有，热更新淘汰旧池时一并释放。
         self._stats_timer = None
         self._stats: Dict[str, int] = {
             "acquire": 0,
@@ -155,7 +97,7 @@ class WebViewPool:
         return dict(self._stats)
 
     def size(self, light: bool = False, kind: str = "chat") -> int:
-        return len(self._bucket(kind, light))
+        return len(self._idle.get((kind, bool(light)), ()))
 
     def _bucket(self, kind: str, light: bool) -> List:
         return self._idle.setdefault((kind, bool(light)), [])
@@ -167,50 +109,56 @@ class WebViewPool:
         process = getattr(chat_owner, "_chat_servo_process", None)
         return process is not None and getattr(viewer, "_process", None) is process
 
-    def can_reuse_chat(self, chat_owner):
-        return any(
-            self._matches_owner(viewer, chat_owner) and self._is_usable(viewer)
-            for viewer in self._bucket("chat", False)
-        )
+    def _find(self, kind, light, chat_owner, allow_raster, *, take):
+        """探测和借用共用有效性检查。先排除已析构的 Qt 对象，再读取页面属性。"""
+        key = (kind, bool(light))
+        bucket = self._idle.get(key)
+        if not bucket:
+            return None
+        found = None
+        for viewer in tuple(bucket):
+            if not self._is_usable(viewer):
+                bucket.remove(viewer)
+                self._stats["evicted"] += 1
+                self._safe_delete(viewer)
+            elif (allow_raster or not viewer.__dict__.get("_raster_canvas")) and self._matches_owner(
+                viewer, chat_owner
+            ):
+                found = viewer
+                if take:
+                    bucket.remove(viewer)
+                break
+        if not bucket:
+            self._idle.pop(key, None)
+            if not any(self._idle.values()):
+                self._cancel_idle_gc()
+        return found
 
-    # ── 借出 / 归还 ─────────────────────────────────────────────────
+    def can_reuse_chat(self, chat_owner, *, allow_raster=False):
+        return self.enabled and self._find("chat", False, chat_owner, allow_raster, take=False) is not None
 
-    def acquire(self, light: bool = False, *, chat_owner=None, kind: str = "chat"):
+    def acquire(self, light: bool = False, *, chat_owner=None, kind: str = "chat", allow_raster=False):
         """从池里取一个可复用的 viewer；没有则返回 None（调用方新建）。"""
         if not self.enabled:
             return None
         self._ensure_stats_timer()
         self._stats["acquire"] += 1
-        bucket = self._bucket(kind, light)
-        for viewer in list(bucket):
-            if not self._matches_owner(viewer, chat_owner):
-                continue
-            bucket.remove(viewer)
-            if not self._is_usable(viewer):
-                self._stats["evicted"] += 1
-                self._safe_delete(viewer)
-                continue
-            self._failures = 0
-            self._stats["hit"] += 1
-            # perf(memory): 取用即复位回收抑制标志（兜底）——正常时序中置位后
-            # kill 成功的实例走上方 evict 分支销毁、kill 失败的已回滚，此处覆盖
-            # 未来新增置位路径遗漏回滚的情况，保证复用行为与未回收实例一致
-            viewer.__dict__.pop("_transfer_in_pool", None)
-            viewer._heal_suppressed = False
-            # [R2 #13] 新卡接管时通道开关重评（同 reset_for_reuse 归还路径，此处
-            # 兜底覆盖池外遗留置 False 的情况）。惰性 import：本模块被启动链
-            # （memory_governor 等）惰性引用，顶层引 card_viewers 会连带重模块。
-            # 插件池没有卡片通道开关，跳过。
-            if kind == "chat":
-                from .card_viewers import _render_v2_enabled
-                viewer._render_v2 = _render_v2_enabled()
-            # 空闲窗口内重开 tab 取走 viewer → 取消清池，保留复用收益
-            # 仅全池取空才取消；其他桶或本桶剩余页面仍需到期释放。
-            if not any(self._idle.values()):
-                self._cancel_idle_gc()
-            return viewer
-        self._stats["miss"] += 1
-        return None
+        viewer = self._find(kind, light, chat_owner, allow_raster, take=True)
+        if viewer is None:
+            self._stats["miss"] += 1
+            return None
+        self._failures = 0
+        self._stats["hit"] += 1
+        viewer.__dict__.pop("_transfer_in_pool", None)
+        viewer.__dict__.pop("_pool_idle_since", None)
+        viewer.__dict__.pop("_pool_held", None)
+        viewer._heal_suppressed = False
+        if kind == "chat":
+            # 新卡接管时重评通道开关，插件视图不加载卡片模块。
+            from .card_viewers import _render_v2_enabled
+
+            viewer._render_v2 = _render_v2_enabled()
+        return viewer
 
     def release(self, viewer, light: bool = False, *, chat_owner=None, kind: str = "chat") -> bool:
         """归还一个 viewer 到池。返回是否成功入池（失败则调用方负责销毁）。"""
@@ -230,15 +178,17 @@ class WebViewPool:
         if view_id and chat_owner is not None and getattr(viewer, "_process", None) is not process:
             self._stats["rejected"] += 1
             return False
-        bucket = self._bucket(kind, light)
         try:
             host = self._ensure_host()
             if host is None:
                 return False
+            # 归还期间也可能重入。重复归还不能把同一网页放进两个桶，或延长回收期限。
+            if viewer.__dict__.get("_pool_held"):
+                return True
+            viewer._pool_held = True
+            viewer._pool_idle_since = time.time()
             viewer.setParent(host)
             viewer.setUpdatesEnabled(False)
-            # 按本页归还时间计算到期时间。
-            viewer._pool_idle_since = time.time()
             # 复位为"干净实例"：清空文档与卡片相关状态，避免复用时残留旧内容
             viewer.reset_for_reuse()
             # 入池后旧帧已无用途。立即释放共享映射，避免迟到的帧重新填满图像缓存。
@@ -258,16 +208,14 @@ class WebViewPool:
                     QTimer.singleShot(0, expire)
                 else:
                     viewer.setFramesPaused(True)
-        except RuntimeError:
-            self._note_failure()
-            self._stats["rejected"] += 1
-            return False
         except Exception:
-            # 兜底：任何非预期异常都不让池化影响主流程
+            viewer.__dict__.pop("_pool_idle_since", None)
+            viewer.__dict__.pop("_pool_held", None)
             self._note_failure()
             self._stats["rejected"] += 1
             return False
 
+        bucket = self._bucket(kind, light)
         if len(bucket) >= MAX_IDLE_PER_BUCKET:
             oldest = bucket.pop(0)
             self._stats["evicted"] += 1
@@ -277,14 +225,30 @@ class WebViewPool:
         self._schedule_idle_gc()
         self._stats["release"] += 1
         self._failures = 0
+        if view_id and kind == "chat" and _IDLE_GC_ENABLED:
+            retire = getattr(process, "retire_if_all_pooled", None)
+            if retire is not None and retire(host):
+                self._discard_host_pages(process)
         return True
+
+    def _discard_host_pages(self, process) -> None:
+        # 只移除该进程的空闲视图，插件和其他宿主沿用自己的回收期限。
+        for key, bucket in tuple(self._idle.items()):
+            for page in tuple(bucket):
+                if page.__dict__.get("_process") is process:
+                    bucket.remove(page)
+                    self._stats["evicted"] += 1
+                    self._safe_delete(page)
+            if not bucket:
+                del self._idle[key]
+        if not self._idle:
+            self._cancel_idle_gc()
 
     def clear(self) -> None:
         """清空池并销毁视图，每个 ServoView 负责释放自己的进程。"""
         self._cancel_idle_gc()
         viewers = [viewer for bucket in self._idle.values() for viewer in bucket]
-        for bucket in self._idle.values():
-            bucket.clear()
+        self._idle.clear()
         self._dispose_idle(viewers)
 
     def _dispose_idle(self, viewers) -> None:
@@ -295,7 +259,7 @@ class WebViewPool:
 
     def _schedule_idle_gc(self, delay_ms: int = _IDLE_GC_DELAY_MS) -> None:
         """单个定时器守候最早到期的页面，新归还的视图不延长已有等待。"""
-        if not _idle_gc_enabled():
+        if not _IDLE_GC_ENABLED:
             return
         host = self._ensure_host()
         if host is None:
@@ -321,17 +285,20 @@ class WebViewPool:
         now = time.time()
         expired = []
         next_delay = None
-        for bucket in self._idle.values():
+        for key, bucket in tuple(self._idle.items()):
             keep = []
             for viewer in bucket:
-                since = getattr(viewer, "_pool_idle_since", 0) or 0
+                since = viewer.__dict__.get("_pool_idle_since") or 0
                 remaining = _IDLE_GC_DELAY_S - (now - since)
-                if remaining <= 0:
+                if remaining <= 0 or not math.isfinite(remaining) or not self._is_alive(viewer):
                     expired.append(viewer)
                 else:
                     keep.append(viewer)
                     next_delay = remaining if next_delay is None else min(next_delay, remaining)
-            bucket[:] = keep
+            if keep:
+                bucket[:] = keep
+            else:
+                del self._idle[key]
         self._dispose_idle(expired)
         if next_delay is not None:
             # A test or a restored object can carry a timestamp slightly beyond
@@ -342,12 +309,7 @@ class WebViewPool:
     # ── [O4] 池命中率周期日志 ──────────────────────────────────
 
     def _ensure_stats_timer(self) -> None:
-        """首次使用时启动 60s 周期统计日志。
-
-        QTimer 挂 ``QCoreApplication.instance()``：本类非 QObject，self 挂不了；
-        app 与进程同生命周期，timer 随 app 销毁，无需显式 stop/deleteLater。
-        无事件循环（早于 QApplication / 纯脚本）时静默跳过，下次 acquire 再试。
-        """
+        """只在应用事件循环可用时启动，计时器寿命与当前池一致。"""
         if not _STATS_LOG_ENABLED or self._stats_timer is not None:
             return
         try:
@@ -356,7 +318,8 @@ class WebViewPool:
             app = QCoreApplication.instance()
             if app is None:
                 return
-            timer = QTimer(app)
+            timer = QTimer()
+            app.aboutToQuit.connect(timer.stop)
             timer.setInterval(_STATS_LOG_INTERVAL_MS)  # >=60s，低频
             timer.timeout.connect(self._log_stats)
             timer.start()
@@ -373,9 +336,18 @@ class WebViewPool:
             logger.info(
                 "[WebViewPool] acquire={} hit={} miss={} release={} rejected={} evicted={} "
                 "hit_rate={} idle_light={} idle_full={} idle_plugin={} enabled={} failures={}",
-                st["acquire"], st["hit"], st["miss"], st["release"],
-                st["rejected"], st["evicted"], hit_rate,
-                self.size(True), self.size(False), self.size(kind="plugin"), self.enabled, self._failures,
+                st["acquire"],
+                st["hit"],
+                st["miss"],
+                st["release"],
+                st["rejected"],
+                st["evicted"],
+                hit_rate,
+                self.size(True),
+                self.size(False),
+                self.size(kind="plugin"),
+                self.enabled,
+                self._failures,
             )
         except Exception:
             pass  # 观测日志不得反噬池主流程
@@ -401,8 +373,8 @@ class WebViewPool:
             from PyQt5.QtWidgets import QWidget
 
             host = QWidget()
-            host.setAttribute(Qt.WA_DontShowOnScreen, True)
-            host.setWindowFlags(Qt.Tool)
+            host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            host.setWindowFlags(Qt.WindowType.Tool)
             host.resize(600, 400)
             self._host = host
             return host
@@ -412,32 +384,23 @@ class WebViewPool:
 
     @staticmethod
     def _is_alive(widget) -> bool:
-        if widget is None:
+        try:
+            return widget is not None and not sip.isdeleted(widget)
+        except RuntimeError, TypeError:
             return False
-        if sip is not None:
-            try:
-                if sip.isdeleted(widget):
-                    return False
-            except Exception:
-                return False
-        return True
 
     def _is_usable(self, viewer) -> bool:
         """viewer 是否还能复用：未销毁、page 仍在、渲染上下文未丢失。"""
-        if not self._is_alive(viewer):
+        if not self._is_alive(viewer) or viewer.__dict__.get("_closed"):
             return False
         try:
-            if getattr(viewer, "_view_id", 0) and (not self._is_alive(viewer._process) or viewer._process.retiring):
-                return False
-            if viewer.page() is None:
-                return False
-            if getattr(viewer, "_context_lost", False):
-                return False
-        except RuntimeError:
-            return False
+            process = viewer.__dict__.get("_process")
+            if process is not None or getattr(viewer, "_view_id", 0):
+                if not self._is_alive(process) or process.retiring:
+                    return False
+            return viewer.page() is not None and not getattr(viewer, "_context_lost", False)
         except Exception:
             return False
-        return True
 
     @staticmethod
     def _safe_delete(viewer) -> None:

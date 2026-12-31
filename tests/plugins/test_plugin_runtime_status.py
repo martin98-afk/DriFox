@@ -276,7 +276,7 @@ def test_previous_failure_does_not_survive_explicit_component_reenable(plugin_re
 
 
 def test_host_observes_already_warmed_components_without_rescanning(plugin_reload_host, monkeypatch):
-    from plugins.conversation_engine.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
     from plugins.extension_host.loaders import runtime_component_loader as runtime
 
     pm, host = plugin_reload_host
@@ -319,12 +319,8 @@ def test_startup_observes_registrations_without_guessing_from_manifest(plugin_re
         write(root / folder / "entry.py", "def register(registry): pass")
     pm.rescan_plugin(NAME)
     host._pm_for_deferred = pm
-    watcher = SimpleNamespace(scan_now=lambda **kw: None, _loaded={NAME: {"test"}})
-    providers = SimpleNamespace(ensure_loaded=lambda: None, provider_sources=lambda: [f"plugin:{NAME}"])
-    monkeypatch.setattr(dependencies, "plugin_tool_loader", SimpleNamespace(ensure_plugin_tool_watcher=lambda: watcher))
-    monkeypatch.setattr(dependencies, "provider_loader", SimpleNamespace(ensure_provider_watcher=lambda: watcher))
-    provider_type = SimpleNamespace(get_instance=lambda: providers)
-    monkeypatch.setattr(dependencies, "provider_registry", SimpleNamespace(ProviderRegistry=provider_type))
+    for loader in ("plugin_tool_loader", "provider_loader"):
+        monkeypatch.setattr(dependencies, loader, SimpleNamespace(align_enabled=lambda: {NAME}))
     monkeypatch.setattr(runtime_component_loader, "warmup_runtime_components", lambda: {"model_adapters": {NAME}})
     host._deferred_rescan_plugin_tools()
     host._deferred_warmup_providers()

@@ -16,7 +16,6 @@ API Key 字段存长效 refresh_token，聊天请求自动换取短效 access_to
 独立 family：动态 Authorization / x-api-key 只作用于本配置，不串到 API Key 版。
 """
 
-import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -38,7 +37,6 @@ CLAUDE_CLI_UA = "claude-cli/2.1.251"
 
 _CACHE_NAME = "anthropic"
 _REFRESH_SKEW_SEC = 5 * 60
-_REFRESH_LOCK = threading.Lock()
 _SHARED = None
 
 
@@ -59,21 +57,9 @@ def _shared():
 # ── 凭据缓存与刷新 ─────────────────────────────────────────────
 
 
-def _fresh(llm_config):
-    api_key = str((llm_config or {}).get("API_KEY", "") or "").strip()
-    if not api_key:
-        return ""
-    entry = _shared().cache_get(_CACHE_NAME, api_key)
-    access = str(entry.get("access_token") or "")
-    if access and float(entry.get("expires_at") or 0) > time.time() + _REFRESH_SKEW_SEC:
-        return access
-    return ""
-
-
-def _do_refresh(api_key):
+def _do_refresh(api_key, store, entry):
     oa = _shared()
-    entry = oa.cache_get(_CACHE_NAME, api_key)
-    refresh = str(entry.get("refresh_token") or api_key)
+    refresh = store.renewal_key(api_key, entry)
     status, data = oa.request_json(
         TOKEN_URL,
         json_body={"grant_type": "refresh_token", "client_id": CLIENT_ID, "refresh_token": refresh},
@@ -81,31 +67,19 @@ def _do_refresh(api_key):
         allow_error=True,
     )
     if status != 200 or not isinstance(data, dict) or not data.get("access_token"):
-        err = data.get("error") if isinstance(data, dict) else "HTTP %s" % status
-        raise RuntimeError(f"Anthropic 令牌刷新失败：{err or status}，请重新登录")
+        raise oa.refresh_error("Anthropic", status, data)
     access = str(data["access_token"])
-    oa.cache_put(
-        _CACHE_NAME,
+    return store.put(
         api_key,
         access_token=access,
         refresh_token=str(data.get("refresh_token") or refresh),
-        expires_at=time.time() + float(data.get("expires_in") or 3600) - _REFRESH_SKEW_SEC,
+        expires_at=time.time() + float(data.get("expires_in") or 3600),
     )
-    return access
 
 
 def _get_access(llm_config):
-    access = _fresh(llm_config)
-    if access:
-        return access
-    api_key = str((llm_config or {}).get("API_KEY", "") or "").strip()
-    if not api_key:
-        return ""
-    with _REFRESH_LOCK:
-        access = _fresh(llm_config)
-        if access:
-            return access
-        return _do_refresh(api_key)
+    entry = _shared().session(_CACHE_NAME, llm_config, _do_refresh, _REFRESH_SKEW_SEC)
+    return str(entry.get("access_token") or "")
 
 
 def _authorization(llm_config):
@@ -133,22 +107,7 @@ def _x_api_key(llm_config):
 
 
 def _force_refresh(llm_config):
-    """401 自愈：忽略本地过期时间强制换新 access_token。"""
-    from loguru import logger
-
-    api_key = str((llm_config or {}).get("API_KEY", "") or "").strip()
-    if not api_key:
-        return False
-    with _REFRESH_LOCK:
-        entry = _shared().cache_get(_CACHE_NAME, api_key)
-        if time.time() - float(entry.get("issued_at") or 0) < 10:
-            return bool(entry.get("access_token"))
-        try:
-            _do_refresh(api_key)
-            return True
-        except Exception as e:
-            logger.warning(f"[Anthropic OAuth] 401 后强制刷新失败：{e}")
-            return False
+    return _shared().force_refresh(_CACHE_NAME, llm_config, _do_refresh, _REFRESH_SKEW_SEC)
 
 
 _EXTRA_HEADERS = {
@@ -266,7 +225,7 @@ def _do_login(oa, cancel_event):
         api_key,
         access_token=access,
         refresh_token=refresh,
-        expires_at=time.time() + float(data.get("expires_in") or 3600) - _REFRESH_SKEW_SEC,
+        expires_at=time.time() + float(data.get("expires_in") or 3600),
     )
     return api_key
 
@@ -328,7 +287,8 @@ def register(registry):
                 "claude-haiku-5-5",
                 "claude-fable-5-2",
                 "claude-fable-5-1",
-                "claude-opus-5",
+                "claude-opus-5-6",
+                "claude-sonnet-5-6",
             ],
             models_dev_id="anthropic",
             family="anthropic_oauth",

@@ -23,9 +23,11 @@ import re
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, List, Optional
+from uuid import uuid4
 
 from drifox_zero.sdk import ToolResult
 
@@ -452,7 +454,8 @@ def _section_diag_text(diag: dict, mode: str = "replace") -> str:
     if unknown:
         lines.append("清单外标题（需重分配或删除其条目）：")
         for u in unknown:
-            lines.append(f"  ## {u.get('title')}（{u.get('count')} 条）")
+            line = f"第 {u['line_no']} 行：" if u.get("line_no") else ""
+            lines.append(f"  {line}## {u.get('title')}（{u.get('count')} 条）")
             for p in u.get("preview") or []:
                 lines.append(f"    {p}")
     hb = diag.get("header_in_block") or []
@@ -489,6 +492,131 @@ def _counts_text(diag: dict) -> str:
 # ── memory_write ─────────────────────────────────────────
 
 
+_PREVIEW_PREFIX = "dryrun_"
+_PREVIEW_TTL = 600
+_PREVIEW_LIMIT = 128
+_DRAFT_MAX_BYTES = 1024 * 1024
+_preview_lock = threading.Lock()
+
+
+@dataclass
+class _Draft:
+    owner: tuple
+    path: Path
+    base: str
+    expires: float
+    timer: threading.Timer
+    consolidate: bool = False
+    approved: bytes | None = None
+
+
+_previews: dict[str, _Draft] = {}
+
+
+def _discard_draft(draft_id):
+    draft = _previews.pop(draft_id)
+    draft.timer.cancel()
+    try:
+        if draft.path.parent.resolve() == draft.path.parent:
+            draft.path.unlink(missing_ok=True)
+    except (OSError, RuntimeError):
+        pass
+
+
+def _expire_draft(draft_id):
+    with _preview_lock:
+        if draft_id in _previews:
+            _discard_draft(draft_id)
+
+
+def _draft_result(result, draft_id, draft):
+    retry = ("正式记忆版本已变：请读取新版本，基于新版本重新创建草稿。"
+             if not result.success and result.error.startswith("版本冲突")
+             else f'用 edit / multi_edit 修改草稿后调用 memory_write(id="{draft_id}", dry_run=true) 复检。')
+    data = {"id": draft_id, "path": str(draft.path)}
+    detail = f"\n草稿 ID：{draft_id}（创建后 10 分钟有效）\n草稿文件：{draft.path}\n{retry}"
+    if not result.success:
+        return ToolResult(False, error=result.error + detail, data=data)
+    confirm = f'确认写入（含上述删除）时调用 memory_write(id="{draft_id}")，只传 id。'
+    return ToolResult(True, content=result.content + detail + "\n" + confirm, data=data)
+
+
+def _run_draft(tool_ctx, mgr, aid, kw):
+    wd = _workdir(tool_ctx)
+    owner = (mgr, aid, str((tool_ctx or {}).get("session_id") or ""), wd)
+    draft_id = str(kw.get("id") or "").strip()
+    existing = draft_id.startswith(_PREVIEW_PREFIX)
+    recheck = kw.get("dry_run") is True
+    if existing and set(kw) - ({"id", "dry_run"} if recheck else {"id"}):
+        return ToolResult(False, error="确认只传 id；复检传 id 和 dry_run=true，不要重传正文或 base。")
+    if not existing:
+        scope = str(kw.get("scope") or "").strip().lower()
+        mode = str(kw.get("mode") or "replace").strip().lower()
+        if scope != "global" or mode != "replace" or set(kw) - {
+            "scope", "mode", "content", "dry_run", "base", "confirm", "consolidate"
+        }:
+            return ToolResult(False, error="新建 dry_run 草稿仅支持 global replace 参数。")
+        text = str(kw.get("content") or "").strip()
+        if any(_SECRET.search(str(value)) for value in kw.values()):
+            return ToolResult(False, error="检测到疑似明文凭据，未创建草稿。请先去除敏感值。")
+        raw = text.encode("utf-8")
+        if len(raw) > _DRAFT_MAX_BYTES:
+            return ToolResult(False, error="草稿超过 1 MiB，未创建草稿。")
+        if not wd or not Path(wd).is_dir():
+            return ToolResult(False, error="dry_run 草稿需要有效的会话工作目录。")
+
+    with _preview_lock:
+        now = time.monotonic()
+        for key in [key for key, item in _previews.items() if item.expires <= now]:
+            _discard_draft(key)
+        if existing:
+            draft = _previews.get(draft_id)
+            if draft is None or draft.owner != owner:
+                return ToolResult(False, error="草稿 ID 无效、已过期或已使用，请在当前会话重新 dry_run。")
+        else:
+            if len(_previews) >= _PREVIEW_LIMIT:
+                return ToolResult(False, error="待处理草稿过多，请先完成已有草稿或等待过期。")
+            base = str(kw.get("base") or "").strip() or mgr.memory_fingerprint(aid, "global")
+            draft_id = _PREVIEW_PREFIX + uuid4().hex
+            folder = Path(wd).resolve() / ".drifox-memory-drafts"
+            if folder.resolve() != folder:
+                return ToolResult(False, error="草稿目录不能重定向到其他路径。")
+            folder.mkdir(mode=0o700, exist_ok=True)
+            path = folder / f"{draft_id}.md"
+            with path.open("xb") as stream:
+                stream.write(raw)
+            timer = threading.Timer(_PREVIEW_TTL, _expire_draft, args=(draft_id,))
+            timer.daemon = True
+            draft = _Draft(owner, path, base, now + _PREVIEW_TTL, timer, bool(kw.get("consolidate")))
+            _previews[draft_id] = draft
+            timer.start()
+        if recheck:
+            draft.approved = None
+        if draft.path.resolve() != draft.path:
+            draft.approved = None
+            return ToolResult(False, error="草稿路径已重定向，请重新创建草稿。")
+        with draft.path.open("rb") as stream:
+            raw = stream.read(_DRAFT_MAX_BYTES + 1)
+        if len(raw) > _DRAFT_MAX_BYTES:
+            draft.approved = None
+            return _draft_result(ToolResult(False, error="草稿超过 1 MiB。"), draft_id, draft)
+        if not recheck and (draft.approved is None or draft.approved != raw):
+            draft.approved = None
+            return _draft_result(ToolResult(False, error="草稿未通过预检或通过后已修改，不能写入。"), draft_id, draft)
+        try:
+            content = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return _draft_result(ToolResult(False, error="草稿必须使用 UTF-8 编码。"), draft_id, draft)
+        result = _write_memory(tool_ctx, mgr, aid, scope="global", mode="replace", content=content,
+                               base=draft.base, dry_run=recheck, confirm=True, consolidate=draft.consolidate)
+        if recheck and result.success:
+            draft.approved = raw
+        if not recheck and result.success:
+            _discard_draft(draft_id)
+            return result
+        return _draft_result(result, draft_id, draft)
+
+
 def _write_impl(tool_ctx, **kw) -> ToolResult:
     mgr = _get_manager()
     if mgr is None:
@@ -500,6 +628,16 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
     if not _enabled_or_reload(mgr, aid, a):
         return _paused()
 
+    draft_id = str(kw.get("id") or "").strip()
+    if kw.get("dry_run") or draft_id.startswith(_PREVIEW_PREFIX):
+        try:
+            return _run_draft(tool_ctx, mgr, aid, kw)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return ToolResult(False, error=f"草稿操作失败：{exc}")
+    return _write_memory(tool_ctx, mgr, aid, **kw)
+
+
+def _write_memory(tool_ctx, mgr, aid, **kw) -> ToolResult:
     scope = str(kw.get("scope") or "").strip().lower()
     content = str(kw.get("content") or "").strip()
     if any(_SECRET.search(str(value)) for value in kw.values()):
@@ -639,8 +777,14 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                     content=f"已删除「{del_section}」第 {del_index} 条（{r.get('id')}）：{r.get('removed')}。",
                 )
             # 全局记忆分区：schema 非空时强制归属（空 = 自由格式，全部跳过）
+            dry_run = bool(kw.get("dry_run"))
+            base = str(kw.get("base") or "").strip()
+            if dry_run:
+                current_base = mgr.memory_fingerprint(aid, "global")
+                if base and base != current_base:
+                    return ToolResult(False, error="版本冲突：请先 memory_read(scope=global)，基于最新版本重新 dry_run。")
+                base = current_base
             sections = mgr.memory_sections(aid) if scope == "global" else []
-            dry_run = bool(kw.get("dry_run")) and scope == "global" and mode == "replace"
             counts = "自由格式"
             if sections:
                 names = [str(s.get("name") or "") for s in sections]
@@ -729,10 +873,17 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                     ),
                 )
             if dry_run:
+                impact = ""
+                if hasattr(mgr, "preview_global_memory_replace"):
+                    review = mgr.preview_global_memory_replace(aid, content, base)
+                    if not review.get("ok"):
+                        if review.get("error") == "conflict":
+                            return ToolResult(False, error="版本冲突：请基于最新版本重新 dry_run。")
+                        return ToolResult(False, error=f"预览失败：{review.get('error')}")
+                    impact = f"预计新增 {review['added']} 条、修改 {review['updated']} 条、删除 {review['deleted']} 条。"
                 return ToolResult(
-                    True, content=f"分区校验通过（dry_run，未落盘）。{counts}，预计 {projected}/{lim} 字。"
+                    True, content=f"校验通过（dry_run，未写入记忆）。{counts}，预计 {projected}/{lim} 字。{impact}"
                 )
-            base = str(kw.get("base") or "").strip()
             consolidate = bool(kw.get("consolidate"))
             if scope == "global" and hasattr(mgr, "replace_global_memory"):
                 r = _retry(
@@ -947,7 +1098,7 @@ _WRITE_SCHEMA = {
             "properties": {
                 "scope": {
                     "type": "string",
-                    "description": "daily/project/global",
+                    "description": "daily/project/global；只有按预览 id 确认时省略 scope",
                 },
                 "content": {
                     "type": "string",
@@ -1013,7 +1164,7 @@ _WRITE_SCHEMA = {
                 },
                 "dry_run": {
                     "type": "boolean",
-                    "description": "global replace 仅校验分区",
+                    "description": "首次传 global replace 正文创建草稿，成功或失败均返回 id 和可编辑文件路径。编辑后只传 id 和 dry_run=true 复检。",
                 },
                 "base": {
                     "type": "string",
@@ -1037,7 +1188,7 @@ _WRITE_SCHEMA = {
                 },
                 "id": {
                     "type": "string",
-                    "description": "全局 ID，项目 L行号，日志反馈 YYYY-MM-DD#序号",
+                    "description": "复检传草稿 id 和 dry_run=true；预检通过后只传草稿 id 提交。其余操作用条目 ID、项目 L行号或日志 YYYY-MM-DD#序号。",
                 },
                 "ids": {
                     "type": "array",
@@ -1058,7 +1209,6 @@ _WRITE_SCHEMA = {
                     "description": "global 批量 update/delete/move/pin；各带 id 及 content/无/section/pinned",
                 },
             },
-            "required": ["scope"],
         },
     },
 }

@@ -7,6 +7,7 @@
     "display_name": {
         "zh": "子代理"
     },
+    "keywords": ["子智能体", "子助手", "子任务模型"],
     "description": "子代理 — assistant 消息卡末尾展示任务运行区（旋转图标、工具计数、上下文用量、进入会话/停止），并提供 /subagents 命令与会话卡",
     "version": "0.2.0",
     "author": {
@@ -16,6 +17,52 @@
     "license": "GPL-3.0-or-later",
     "type": "system",
     "api_version": 2,
+    "service_placement": {
+        "location": "worker",
+        "exports": {
+            "service.system-subagent:runtime": {
+                "methods": [
+                    "cancel_task",
+                    "control_thread",
+                    "execute_task",
+                    "get_all_active_tasks_with_details",
+                    "get_finished_tasks",
+                    "get_running_tasks",
+                    "get_task_logs",
+                    "get_tasks_status_with_details",
+                    "inherited_turn",
+                    "latest_task_for_session",
+                    "list_active_tasks",
+                    "list_model_profiles",
+                    "list_profiles",
+                    "respond_permission",
+                    "running_snapshot",
+                    "stop_task",
+                    "subscribe_task",
+                    "task_failed",
+                    "task_snapshot"
+                ],
+                "signals": [
+                    "batch_finished",
+                    "permission_requested",
+                    "task_started",
+                    "task_finished",
+                    "delivery_status",
+                    "retired"
+                ],
+                "children": {
+                    "thread_store": [
+                        "find_turn",
+                        "history",
+                        "log_headers",
+                        "log_page",
+                        "thread_for_turn",
+                        "turn_headers"
+                    ]
+                }
+            }
+        }
+    },
     "components": {
         "commands": true,
         "tools": true,
@@ -28,6 +75,7 @@
         "subagent_tools": ["subagent.run"]
     },
     "capabilities": [
+        "ui.slots",
         "service.system-subagent:subagent_session",
         "ui.icons",
         "config.read",
@@ -48,16 +96,16 @@
         "ui.events",
         "ui.notify",
         "ui.card.show",
-        "service.conversation_engine:subagent_executor_registry",
-        "service.conversation_engine:subagent_worker",
+        "service.runtime_service:create_executor",
+        "service.runtime_service:delegation",
         "service.extension_host:capabilities",
         "service.qt_frontend:registry",
         "service.qt_frontend:window_services",
-        "service.session_storage:databases",
-        "service.tool_runtime:registry",
+        "service.session_storage:legacy_tasks",
+        "service.tool_service:catalog",
         "service.system-subagent:runtime",
         "service.fox-runtime:hooks",
-        "service.tool_runtime:child_session"
+        "service.tool_service:child_session"
     ],
     "config_schema": {
         "title": "子代理模型",

@@ -5,12 +5,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.conversation_engine.core.conversation.message_content import (
+from plugins.session_backend.core.conversation.message_content import (
     group_messages_for_display,
     normalize_message,
 )
-from plugins.conversation_engine.core.conversation.subagent_quote import public_delivery
-from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+from plugins.session_backend.core.conversation.subagent_quote import public_delivery
+from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
 
 @pytest.mark.parametrize("end_tool", [False, True])
@@ -18,7 +18,7 @@ def test_child_reasoning_stays_in_its_log_and_checkpoint(monkeypatch, end_tool):
     manager = Mock()
     manager.get_agent.return_value = SimpleNamespace(inherit_history=False)
     manager.get_agent_system_prompt.return_value = "检查目录"
-    manager.get_agent_tools_schema.return_value = []
+    manager.get_agent_tools_schema.return_value = [{"function": {"name": "finish"}}] if end_tool else []
     worker = SubAgentExecutor("turn", "build", "复核", {}, agent_manager=manager)
     store = worker.thread_store = Mock()
     store.pending.return_value = ([], 0)
@@ -27,10 +27,10 @@ def test_child_reasoning_stays_in_its_log_and_checkpoint(monkeypatch, end_tool):
 
     def finish_tool(_calls):
         worker._end_turn_requested = True
-        return [{"role": "tool", "tool_call_id": "end", "content": "ok"}], []
+        return {"role": "tool", "tool_call_id": "end", "content": "ok"}
 
     monkeypatch.setattr(worker, "_make_api_call", lambda *_: ("核对完成", calls, "测试专用思考"))
-    monkeypatch.setattr(worker, "_execute_tools", finish_tool)
+    monkeypatch.setattr(worker, "_call_child_tool", finish_tool)
     finished = []
     worker.finished_with_result.connect(lambda _, text: finished.append(text))
     worker.run()

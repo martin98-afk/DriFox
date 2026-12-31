@@ -19,7 +19,7 @@ import threading
 
 import pytest
 
-from plugins.tool_runtime.toolkit.mcp_tools import (
+from plugins.tool_backend.toolkit.mcp_tools import (
     MCPClientManager,
     MCPServerConnection,
     MCPState,

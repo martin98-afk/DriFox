@@ -3,7 +3,7 @@
 
 ## 背景
 subagent 每轮 _make_api_call 对完整 current_messages 全量 revive+serialize+revoke
-（O(全历史)）。B1 对齐 chat_worker 模式引入 _api_messages_cache：
+（O(全历史)）。B1 对齐 model_exchange 模式引入 _api_messages_cache：
 - loop 基线一次性 set，写点（续命/assistant/pending/tool+hook/hook 注入）增量 append
 - _make_api_call 命中直接用 cache，跳过每轮全量序列化
 - _materialize_for_send P4 直通：标志明确无图时返回原引用零拷贝
@@ -13,9 +13,10 @@ cache 内容与 vision 标志严格同步，拿不准回退拷贝，绝不把 im
 """
 
 import copy
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from plugins.conversation_engine.core.workers.subagent_worker import SubAgentExecutor
+from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
 
 def _build_executor() -> SubAgentExecutor:
@@ -26,7 +27,7 @@ def _build_executor() -> SubAgentExecutor:
         task_description="test",
         llm_config={"API_KEY": "sk-test", "模型名称": "gpt-4o", "API_URL": "https://api.openai.com/v1"},
         agent_manager=None,
-        tool_executor=None,
+        tool_resources=None,
     )
 
 
@@ -169,7 +170,7 @@ def test_make_api_call_hits_cache_without_full_serialize(monkeypatch):
 
     def _fake_create(**kwargs):
         captured.update(kwargs)
-        return iter([])
+        return iter([SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop")])])
 
     client = MagicMock()
     client.chat.completions.create.side_effect = _fake_create
@@ -190,7 +191,9 @@ def test_projected_summary_bypasses_original_cache(monkeypatch):
     ex._request_context = MagicMock()
     ex._request_context.project.return_value = projected
     client = MagicMock()
-    client.chat.completions.create.return_value = iter([])
+    client.chat.completions.create.return_value = (
+        iter([SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop")])])
+    )
     monkeypatch.setattr("plugins.foundation.utils.http_client.build_openai_client", lambda **kw: client)
 
     ex._make_api_call(original, llm_config=dict(ex.llm_config))

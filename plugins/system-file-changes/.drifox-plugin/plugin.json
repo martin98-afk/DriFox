@@ -16,11 +16,12 @@
   "api_version": 2,
   "license": "GPL-3.0-or-later",
   "capabilities": [
+    "ui.slots",
     "service.fox-runtime:receipts",
     "subagent.run",
     "ui.events",
-    "service.foundation:file_operation_recorder",
-    "service.tool_runtime:registry"
+    "service.session_service:session_directory",
+    "service.tool_service:file_changes"
   ],
   "components": {
     "ui": true

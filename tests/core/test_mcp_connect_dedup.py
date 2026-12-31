@@ -21,7 +21,7 @@ import time
 
 import pytest
 
-from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager, MCPServerConnection, MCPState
+from plugins.tool_backend.toolkit.mcp_tools import MCPClientManager, MCPServerConnection, MCPState
 
 
 @pytest.fixture
@@ -51,7 +51,7 @@ class TestConnectAllBlocksServerBackground:
         # 拦截线程启动，同步验证登记逻辑（避免 _worker 异步时序竞态）
         started = []
         monkeypatch.setattr(
-            "plugins.tool_runtime.toolkit.mcp_tools.threading.Thread",
+            "plugins.tool_backend.toolkit.mcp_tools.threading.Thread",
             lambda *a, **kw: type("FakeThread", (), {"start": lambda self: started.append(True)})(),
         )
         mgr.connect_all_background([_server("a"), _server("b", enabled=False), _server("c")])

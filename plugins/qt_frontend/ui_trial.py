@@ -27,7 +27,7 @@ from PyQt5.QtWidgets import QWidget
 from drifox_zero.capabilities import catalog
 from drifox_zero.loaders._ast_guard import guard_plugin_module
 from .loaders.webview_imports import bind_ui_webview_imports, compile_ui_entry
-from .dependencies import extensions_manager
+from .dependencies import plugin_catalog, ui_sources
 from .ui_plugin_registry import UIPluginRegistry
 from .dependencies import base_paths
 from .dependencies import safe_mode
@@ -75,53 +75,44 @@ def _materialize(files: dict[Path, bytes], dest: Path) -> None:
 class _Entries:
     """按正式签名绑定参数，仅收集本次试用的页面工厂。"""
 
-    _keys = {
-        "register_floating_card": "card_id",
-        "register_window": "window_id",
-        "register_workbench_tab": "page_id",
-        "register_workspace_page": "page_id",
-    }
+    _keys = ("card:floating", "window", "workbench:page", "workspace:page")
 
     def __init__(self, name: str):
         self.name = name
         self.pages: dict[str, type] = {}
         self.details: dict[str, tuple[str, str]] = {}
 
-    def __getattr__(self, method: str):
-        if not method.startswith("register_") or not hasattr(UIPluginRegistry, method):
-            raise AttributeError(method)
+    def __getitem__(self, key):
+        if key != "ui.slots":
+            raise KeyError(key)
+        return self.slots
 
-        def collect(*args, **kwargs):
-            bound = inspect.signature(getattr(UIPluginRegistry, method)).bind(self, *args, **kwargs).arguments
-            if bound.get("plugin_name") != self.name:
-                raise ValueError("register_ui 中的 plugin_name 与清单不一致")
-            if method in self._keys:
-                key = bound[self._keys[method]]
-                if not isinstance(key, str) or not key or key in self.pages:
-                    raise ValueError(f"无效或重复的试用入口 {key}")
-                live = UIPluginRegistry.get_instance()
-                if method == "register_floating_card":
-                    if bound["container"] not in ("top", "bottom", "left", "right", "full", "completion"):
-                        raise ValueError(f"入口 {key} 的显示位置无效")
-                    if bound["container"] == "completion" and key in {"command", "file_mention"}:
-                        raise ValueError(f"入口 {key} 为系统保留名称")
-                    current = live.get_floating_cards().get(key)
-                elif method == "register_window":
-                    current = live.get_window_info(key)
-                else:
-                    pages = (
-                        live.get_workbench_tabs() if method == "register_workbench_tab" else live.get_workspace_pages()
-                    )
-                    current = next((p for p in pages if p.page_id == key), None)
-                if current is not None and current.plugin_name != self.name:
-                    raise ValueError(f"入口 {key} 已由 {current.plugin_name} 使用，请另取标识")
-                self.pages[key] = bound["widget_class"]
-                self.details[key] = (
-                    str(bound.get("title") or self.name),
-                    str(bound.get("container") or method.removeprefix("register_")),
-                )
+    def slots(self, action, *, slot="", entry_id="", **options):
+        from .capabilities.slots import _catalog, _describe
 
-        return collect
+        live = UIPluginRegistry.get_instance()
+        bindings = _catalog(live, self.name)
+        if action == "list":
+            return [_describe(key, bindings[key]) for key in self._keys]
+        if action != "register" or slot not in bindings:
+            raise ValueError("不支持的试用槽位")
+        binding = bindings[slot]
+        inspect.signature(binding.register).bind(self.name, entry_id, **dict(binding.fixed), **options)
+        if slot not in self._keys:
+            return False
+        if not isinstance(entry_id, str) or not entry_id or entry_id in self.pages:
+            raise ValueError(f"无效或重复的试用入口 {entry_id}")
+        if slot == "card:floating":
+            if options["container"] not in ("top", "bottom", "left", "right", "full", "completion"):
+                raise ValueError(f"入口 {entry_id} 的显示位置无效")
+            if options["container"] == "completion" and entry_id in {"command", "file_mention"}:
+                raise ValueError(f"入口 {entry_id} 为系统保留名称")
+        current = binding.index.get(entry_id)
+        if current is not None and current.plugin_name != self.name:
+            raise ValueError(f"入口 {entry_id} 已由 {current.plugin_name} 使用，请另取标识")
+        self.pages[entry_id] = options["widget_class"]
+        self.details[entry_id] = (str(options.get("title") or self.name), str(options.get("container") or slot))
+        return True
 
 
 _CHOICE = Path("ui/studio-choice.json")
@@ -239,8 +230,8 @@ def _studio_api() -> str:
     rows = [
         "# 当前 DriFox 的 UI 插件公开接口",
         "",
-        "在 ui/__init__.py 里定义 register_ui(registry)。注册方法的第一个参数由宿主绑定。",
-        "浮动卡通过 container 选择 left、right、bottom、full、completion。独立窗口使用 register_window。",
+        "在 ui/__init__.py 里定义 register_ui(registry)。清单申请 ui.slots，使用 registry['ui.slots']('register', slot=槽位, entry_id=标识, widget_class=页面类, ...) 。",
+        "浮动卡通过 container 选择 left、right、bottom、full、completion。浮动卡使用 card:floating，独立窗口使用 window。",
         "页面为 PyQt5 QWidget，接受 parent=None。保留生成入口、closed 信号、show_card、set_context_provider 和主题刷新。",
         "主题颜色从上下文 colors 或 theme_manager.get_current_colors() 取，使用 theme_manager.is_light_theme() 判断主题。",
         "Web 页面保留生成的 webui 桥。页面 build 用 self.emit 发送状态，JS 用 drifox.on 接收，drifox.rpc 调用 rpc_ 方法。",
@@ -249,10 +240,12 @@ def _studio_api() -> str:
         "复用行的事件从当前节点读取 ID，测试快滚后点击、离屏行更新和切回。旧插件先核对自带 webui 的方法。",
         "",
     ]
-    for method in _Entries._keys:
-        signature = inspect.signature(getattr(UIPluginRegistry, method))
-        bound = signature.replace(parameters=list(signature.parameters.values())[1:])
-        rows.append(f"- registry.{method}{bound}")
+    from .capabilities.slots import _catalog, _describe
+
+    bindings = _catalog(UIPluginRegistry.get_instance(), "")
+    for key in _Entries._keys:
+        desc = _describe(key, bindings[key])
+        rows.append(f"- {key} 必填 {desc['required']}，选填 {desc['optional']}")
     rows.extend(
         [
             "",
@@ -327,7 +320,7 @@ class UITrial:
         if plugin:
             _check_name(plugin)
             live = self._target(plugin)
-            info = extensions_manager().get_plugin(plugin)
+            info = plugin_catalog.get_plugin(plugin)
             originals = self._installed_files(info, live)
             self.baseline = _fingerprint(originals)
             # 真实配置只在确认更新时原样带回，不复制进试制区。
@@ -558,12 +551,7 @@ class UITrial:
 
     @staticmethod
     def _resource(relative: str) -> Path:
-        # 只从随应用发布的系统技能取资源，绝不从试制区或用户覆盖目录加载助手脚本。
-        skills = extensions_manager()._SYSTEM_PLUGIN_DIR / "system-skills/skills"
-        path = skills / relative
-        if not path.is_file() or not path.resolve().is_relative_to(skills.resolve()):
-            raise ValueError(f"缺少内置制作资源 {path.name}，请修复或更新 DriFox 安装包")
-        return path
+        return ui_sources.studio_resource(relative)
 
     def _create_draft(self, data: dict) -> None:
         name, title = data.get("name"), data.get("title")
@@ -577,7 +565,7 @@ class UITrial:
         helpers = runpy.run_path(str(script))
         if position not in helpers["POSITIONS"] or mode not in helpers.get("UI_MODES", ("native", "web")):
             raise ValueError("请指定有效的 position 和 ui 类型 native、web 或 web-list")
-        if self._target(name).exists() or extensions_manager().get_plugin(name):
+        if self._target(name).exists() or plugin_catalog.get_plugin(name):
             raise ValueError("插件名已占用，请另取名称")
         helpers["scaffold"](self.work / name, title.strip(), position, mode)
 
@@ -693,7 +681,7 @@ class UITrial:
         if not self.plugin or self.baseline is None:
             return False
         try:
-            self._installed_files(extensions_manager().get_plugin(self.plugin), self._target(self.plugin))
+            self._installed_files(plugin_catalog.get_plugin(self.plugin), self._target(self.plugin))
             return True
         except OSError, ValueError:
             return False
@@ -764,12 +752,7 @@ class UITrial:
         problems = runpy.run_path(str(checker))["check"](root)
         if problems:
             raise ValueError("\n".join(problems[:8]))
-        info = extensions_manager()._scan_one_plugin_dir(root, "user", activate=False)
-        if not info or info.load_blocked or info.manifest_warnings:
-            reason = (info.manifest_warnings or info.api_reason or info.version_reason) if info else "清单无效"
-            raise ValueError(f"宿主检查未通过 {reason}")
-        if set(info.components) != {"ui"}:
-            raise ValueError("灵感位只安装 UI 插件，不能连带启用其他组件")
+        ui_sources.validate_trial(root)
         self.plugin = source.name
         choice = StudioChoice.parse(files[_CHOICE]) if _CHOICE in files else None
         return Revision(root, files, entry, capabilities, choice=choice)
@@ -869,6 +852,8 @@ class UITrial:
             bind_ui_webview_imports(module, path.parent)
             module.__drifox_webview_imports__.trial = True
             exec(code, module.__dict__)
+            if "ui.slots" not in catalog.expand(revision.capabilities):
+                raise ValueError("试用页面需要声明 ui.slots")
             registry = _Entries(self.plugin)
             module.register_ui(registry)
             if not revision.entry and len(registry.pages) == 1:
@@ -961,7 +946,7 @@ class UITrial:
 
     def install(self) -> None:
         """只安装用户正在试用的快照。安装时重新检查两边有无外部改动。"""
-        from .dependencies import host_service, extensions_host
+        from .dependencies import ui_control
 
         from .dependencies import builtin_reloaders
         from drifox_zero.kernel import get_reloader_registry
@@ -976,13 +961,13 @@ class UITrial:
         if _tree(revision.root) != revision.files or _tree(self.work / name) != revision.files:
             raise ValueError("源码已改变，重新加载并试用后才能安装")
         target = self._target(name)
-        pm = extensions_manager()
+        pm = plugin_catalog
         info = pm.get_plugin(name)
         update = self.baseline is not None
         originals = {}
         if update:
             originals = self._installed_files(info, target)
-        elif info or target.exists() or target.is_symlink() or (pm._SYSTEM_PLUGIN_DIR / name).exists():
+        elif info or target.exists() or target.is_symlink() or ui_sources.bundled_exists(name):
             raise ValueError("已有同名插件，请另取名称")
         if pm.is_safe_mode() or not pm.is_initialized():
             raise RuntimeError("插件管理器尚未就绪")
@@ -999,9 +984,9 @@ class UITrial:
         if config in originals:
             install_files[config] = originals[config]
         _materialize(install_files, pending)
-        reload_plugin = host_service().reload_plugin_targeted
+        reload_plugin = ui_control.reload_plugin_targeted
         builtin_reloaders.register_builtin_reloaders(get_reloader_registry())
-        extensions_host.suppress_plugin_watcher()
+        resume = ui_control.watcher_pause()
         moved = False
         try:
             if update:
@@ -1020,7 +1005,7 @@ class UITrial:
                 reload_plugin(name, action="updated" if update else "uninstalled")
             raise
         finally:
-            extensions_host.resume_plugin_watcher()
+            resume()
         self.mark_ready()
         self.baseline = _fingerprint(install_files)
         self.installed = True

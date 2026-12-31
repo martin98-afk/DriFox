@@ -42,7 +42,7 @@ class _IdleBackend:
     _hook_message_queue = None
 
 
-class _ToolExecutor:
+class _ToolResources:
     def __init__(self, backend):
         self._backend = backend
 
@@ -75,7 +75,7 @@ class _FakeExecutor:
 def _make_manager():
     mgr = SubAgentManager(
         agent_manager=None,
-        tool_executor=_ToolExecutor(_IdleBackend()),
+        tool_resources=_ToolResources(_IdleBackend()),
         get_llm_config=lambda: {},
     )
     injected = []

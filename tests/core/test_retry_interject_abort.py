@@ -2,7 +2,7 @@
 """回归测试：用户插话打断 API 自动重试
 
 背景：
-- chat_worker._make_api_call 内部有 15 次退避重试（5/10/15…s，累计最长 600s）。
+- model_exchange._make_api_call 内部有 15 次退避重试（5/10/15…s，累计最长 600s）。
 - 修复前：重试期间 worker 阻塞在该函数内，_hook_message_queue 只在每轮 API 调用
   前由 _inject_pending_hook_messages 消费 → 插话要等重试全部结束才生效，
   表现为「发了消息 AI 长时间无响应」。
@@ -15,9 +15,10 @@ import queue
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from openai import APIError
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+from plugins.model_backend.inference.model_exchange import ModelExchange
 
 
 class _SignalStub:
@@ -59,7 +60,7 @@ class _FakeClient:
 
 def _make_worker(fake_client, hook_queue, monkeypatch):
     """构造最小可用的 ChatWorker（绕过 __init__），驱动 _make_api_call 重试路径。"""
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker = ModelExchange.__new__(ModelExchange)
     worker.llm_config = {
         "API_KEY": "test-key",
         "API_URL": "https://api.openai.com/v1",
@@ -79,7 +80,7 @@ def _make_worker(fake_client, hook_queue, monkeypatch):
     worker.retry_resolved = _SignalStub()
     worker.retry_status = _SignalStub()
     worker._http_client = None
-    worker.tool_executor = SimpleNamespace(_backend=SimpleNamespace(_hook_message_queue=hook_queue))
+    worker.tool_resources = SimpleNamespace(_backend=SimpleNamespace(_hook_message_queue=hook_queue))
     # 协议通道已插件化：直接把假 transport/sink 挂到 worker（原 _build_api_request_kwargs /
     # _get_http_client / _process_response 的 mock 点已不存在）。
     # 不走注册表：session 级 warmup 会在跨文件运行时注册真插件，注册顺序不可控。
@@ -88,8 +89,30 @@ def _make_worker(fake_client, hook_queue, monkeypatch):
     worker._chat_transport = FakeChatTransport(fake_client)
     worker._stream_sink_override = FakeStreamSink(result=(True, True))
     # 加速：重试退避不真睡（真实逻辑每 0.5s 检查一次取消/插话标志）
-    monkeypatch.setattr("plugins.conversation_engine.core.workers.chat_worker.time.sleep", lambda s: None)
+    monkeypatch.setattr("plugins.model_backend.inference.model_exchange.time.sleep", lambda s: None)
     return worker
+
+
+def test_session_model_distinguishes_interjection_from_cancel_and_restores_partial():
+    from plugins.model_backend.inference.session import SessionModel
+
+    client = SessionModel.__new__(SessionModel)
+    client._owner = SimpleNamespace(_cancelled=lambda: False)
+    client._read_batch = None
+    client.retry_resolved = _SignalStub()
+    client._partial_content_backup = {"response_chunks": ["已经收到的片段"]}
+    client._response_content_blocks = []
+    client._response_chunks = []
+    client._make_api_call = lambda *args, **kwargs: client._abort_retry_for_interject()
+    assert client.complete([]) == dict(retry=True, interjected=True, partial="已经收到的片段")
+    # 下一次普通中止不能误用上次的插话状态。即使同时插话，主动停止仍优先。
+    client._make_api_call = lambda *args, **kwargs: (None, None)
+    with pytest.raises(InterruptedError):
+        client.complete([])
+    client._owner._cancelled = lambda: True
+    client._make_api_call = lambda *args, **kwargs: client._abort_retry_for_interject()
+    with pytest.raises(InterruptedError):
+        client.complete([])
 
 
 def test_interject_before_request_aborts_api_call(monkeypatch):

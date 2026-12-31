@@ -68,7 +68,7 @@ class Panel(QWidget):
         Path({str(mark)!r}).write_bytes(b"hidden")
 
 def register_ui(registry):
-    registry.register_floating_card("isolated", "isolated", Panel)
+    registry["ui.slots"]("register", slot="card:floating", entry_id="isolated", widget_class=Panel, container="right")
 """,
     )
     registry = UIPluginRegistry()
@@ -206,7 +206,7 @@ def panel():
 
 
 def register_ui(registry):
-    registry.register_floating_card("qt-label", "qt-label", panel)
+    registry["ui.slots"]("register", slot="card:floating", entry_id="qt-label", widget_class=panel)
 """,
     )
     registry = UIPluginRegistry()

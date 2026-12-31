@@ -32,11 +32,29 @@ def needs_queue(groups):
     return False
 
 
+def needs_source_queue(events):
+    """复杂随包源码批次在宿主合并保存后准备，单文件仍使用监听线程快速路径。"""
+    sizes = []
+    for kind, path in events:
+        if kind == 3 or not str(path).endswith(".py"):
+            continue
+        try:
+            sizes.append(Path(path).lstat().st_size)
+        except OSError:
+            continue
+    return len(sizes) > 1 and sum(sizes) >= 256 * 1024
+
+
+class _Files(dict):
+    # 大小由监听线程判断，Qt 线程不增加磁盘访问。
+    parallel = False
+
+
 def collect(root: Path, group, components):
     """每个目标只携带少量源码路径。目录和安装产物不进编译队列。"""
     from .tool_preflight import _MAX_BATCH_FILES
 
-    files = {}
+    files = _Files()
     for component in components:
         events = group[component]
         if len(events) > _MAX_BATCH_FILES:
@@ -48,6 +66,17 @@ def collect(root: Path, group, components):
                 paths.add(str(path))
         if paths:
             files[component] = paths
+    if len(files) == 1 and set(files) <= {"ui", "tools"}:
+        paths = next(iter(files.values()))
+        if len(paths) == 1:
+            try:
+                # 两份独立的大入口最多占用现有 2 MiB 候选缓存。
+                from .tool_preflight import _MAX_BATCH_BYTES
+
+                size = Path(next(iter(paths))).lstat().st_size
+                files.parallel = 16 * 1024 <= size <= _MAX_BATCH_BYTES
+            except OSError:
+                pass
     return files
 
 
@@ -66,11 +95,11 @@ def prepare_group(name, root, components, group):
 
         try:
             if name in bundled():
-                from .source_preflight import analyze
+                from .source_preflight import analyze, scan_imports
 
                 paths = {Path(path) for _, path in group["services"]}
                 unchanged = live_source.prepare_changes(
-                    name, distribution_root() / "plugins" / name, paths, analyze=analyze
+                    name, distribution_root() / "plugins" / name, paths, analyze=analyze, scan_imports=scan_imports
                 )
             else:
                 from ..managers.plugin_manager import PluginManager
@@ -109,16 +138,20 @@ def prepare(name, root, files, *, helper=None):
     remaining = _MAX_PENDING_BYTES
     count = _MAX_BATCH_FILES
     for part, paths in sorted(files.items()):
+        # 随包源码由 live_source 单独核对路径、快照和批次预算。若先扣工具缓存额度，
+        # 一起保存主窗口与消息视图时，第二个大模块会被迫在 Qt 线程重新解析。
+        bundled_source = part == "services" and name in bundled()
         for p in sorted(map(Path, paths)):
             if not count or not p.is_relative_to(root) or ".." in p.parts or p.suffix != ".py":
                 continue
-            try:
-                size = p.lstat().st_size
-            except OSError:
-                continue
-            if size > remaining:
-                continue
-            remaining -= size
+            if not bundled_source:
+                try:
+                    size = p.lstat().st_size
+                except OSError:
+                    continue
+                if size > remaining:
+                    continue
+                remaining -= size
             count -= 1
             group.setdefault(part, []).append((2, str(p)))
     if "services" in group and name not in bundled():
@@ -144,7 +177,7 @@ def prepare(name, root, files, *, helper=None):
 
 
 class BatchCompiler:
-    """主线程一次只提交一个目标，避免提前编译的候选互相挤出缓存。"""
+    """一个队列对应一条串行编译线程，空闲后自行回收。"""
 
     def __init__(self, *, parallel=True):
         self._parallel = parallel
@@ -160,7 +193,7 @@ class BatchCompiler:
             self._jobs.put((name, root, files, done))
 
     def close(self):
-        # 不在 Qt 线程 join。最后一次编译完成后，由创建者关闭自己的解释器。
+        """取消排队任务及尚未派发的通知。正在运行的编译自行收尾，不阻塞 Qt。"""
         with self._lock:
             if self._jobs is not None:
                 self._jobs.put(None)
@@ -182,7 +215,8 @@ class BatchCompiler:
                         if self._jobs is jobs:
                             self._jobs = None
                         return
-                if job is None:
+                # close 后可以立即重启。同一实例上的旧队列不能向新监听器派发结果。
+                if job is None or self._jobs is not jobs:
                     return
                 name, root, files, done = job
                 try:
@@ -195,7 +229,12 @@ class BatchCompiler:
                 except Exception:
                     logger.exception("[PluginHost] {} 预处理失败，回到常规加载", name)
                 finally:
-                    done()
+                    # 不持锁调用外部回调，允许重入提交。已投递的通知由宿主再核对批次。
+                    if self._jobs is jobs:
+                        try:
+                            done()
+                        except Exception:
+                            logger.exception("[PluginHost] {} 预处理通知失败，继续处理后续任务", name)
                 del job, done, files
         finally:
             if helper is not None:

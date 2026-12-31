@@ -5,17 +5,14 @@
 核心优化：
   1. ThemeVersion：全局版本号，同一主题幂等跳过
   2. JSCache：按主题版本缓存 MessageCard CSS 变量 JS 字符串
-  3. BGCache：按 (image_path, opacity) 缓存背景 QPixmap，LRU 淘汰
-  4. 计时日志：debug 级别统计各阶段耗时（DRIFOX_DEBUG_THEME_PERF 环境变量控制）
+  3. 计时日志：debug 级别统计各阶段耗时（DRIFOX_DEBUG_THEME_PERF 环境变量控制）
 """
 
-from functools import lru_cache
 import logging
 import os
 import threading
 import time
-
-from PyQt5.QtGui import QPixmap
+from functools import lru_cache
 
 from .design_tokens import readable_text_on, resolve_tool_title_colors
 
@@ -62,10 +59,7 @@ class ThemeRefreshCoordinator:
     _version: int = 0
 
     # ── JS 缓存 ──
-    _js_cache: dict[int, str] = {}
-
-    # ── 背景图片缓存 ──
-    _bg_cache: dict[str, QPixmap] = {}
+    _js_cache: str | None = None
 
     # ── 计时 ──
     _phase_starts: dict[str, float] = {}
@@ -94,7 +88,10 @@ class ThemeRefreshCoordinator:
     @staticmethod
     def pending_window_scope(window, scope: str | None) -> str | None:
         """不同的待刷项合并为全量；同类变更仍只刷一次。"""
-        if getattr(window, "_theme_needs_refresh", False) and window._theme_needs_refresh_scope != scope:
+        if (
+            getattr(window, "_theme_needs_refresh", False)
+            and getattr(window, "_theme_needs_refresh_scope", None) != scope
+        ):
             return None
         return scope
 
@@ -109,26 +106,24 @@ class ThemeRefreshCoordinator:
 
     @classmethod
     def should_skip(cls, theme_id: str) -> bool:
-        """检查主题是否与上次刷新相同。
-
-        Returns:
-            True:  主题未变，应跳过本次刷新
-            False: 主题已变，已自动推进版本号
-        """
-        with cls._lock:
-            if cls._current_theme_id == theme_id:
-                return True
-        cls.on_theme_changed(theme_id)
-        return False
+        """主题未变时跳过，同一 ID 的并发通知只推进一次版本。"""
+        return not cls._advance_theme(theme_id, force=False)
 
     @classmethod
-    def on_theme_changed(cls, new_theme_id: str):
-        """主题确实变更时调用：推进版本 + 清缓存"""
+    def on_theme_changed(cls, new_theme_id: str) -> None:
+        """同一主题的内容被热更新时也必须使旧缓存失效。"""
+        cls._advance_theme(new_theme_id, force=True)
+
+    @classmethod
+    def _advance_theme(cls, theme_id: str, *, force: bool) -> bool:
         with cls._lock:
-            cls._current_theme_id = new_theme_id
+            if not force and cls._current_theme_id == theme_id:
+                return False
+            cls._current_theme_id = theme_id
             cls._version = (cls._version + 1) % _VERSION_MAX
-            cls._js_cache.clear()
-        _perf_log(f"[ThemeRefreshCoordinator] 主题变更 → v{cls._version}: {new_theme_id}")
+            cls._js_cache = None
+        _perf_log(f"[ThemeRefreshCoordinator] 主题变更 → v{cls._version}: {theme_id}")
+        return True
 
     @classmethod
     def get_version(cls) -> int:
@@ -170,18 +165,16 @@ class ThemeRefreshCoordinator:
         """
         with cls._lock:
             v = cls._version
-            if v in cls._js_cache:
-                return cls._js_cache[v]
+            if cls._js_cache is not None:
+                return cls._js_cache
 
         js = _build_css_var_js(theme, is_light)
         with cls._lock:
-            cls._js_cache[v] = js
+            # 构建期间若发生换肤，旧结果只返回本次调用，不能重新写进缓存。
+            if cls._version == v:
+                cls._js_cache = js
         _perf_log(f"[ThemeRefreshCoordinator] JS 缓存构建 v{v} ({len(js)} 字节)")
         return js
-
-    # ══════════════════════════════════════════════════════════════
-    #  背景缓存（LRU 淘汰，防止内存泄漏）
-    # ══════════════════════════════════════════════════════════════
 
     # ══════════════════════════════════════════════════════════════
     #  计时工具
@@ -250,6 +243,19 @@ def welcome_icon_css(secondary, muted):
     return "".join(rules)
 
 
+def accent_rgba(accent: str | None, alpha: float) -> str:
+    """消息首帧、图表与换肤脚本共用的边框和微光颜色。"""
+    h = (accent or "").strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) == 6:
+        try:
+            return f"rgba({int(h[0:2], 16)}, {int(h[2:4], 16)}, {int(h[4:6], 16)}, {alpha})"
+        except ValueError:
+            pass
+    return f"rgba(100, 198, 255, {alpha})"  # 解析失败兜底：原 midnight 色
+
+
 def _build_css_var_js(theme: dict, is_light: bool) -> str:
     """构建更新 :root CSS 变量的 JS 代码
 
@@ -274,18 +280,6 @@ def _build_css_var_js(theme: dict, is_light: bool) -> str:
         if s is None:
             return ""
         return s.replace("\\", "\\\\").replace("'", "\\'")
-
-    def _accent_rgba(v: str | None, alpha: float) -> str:
-        """#rrggbb → rgba(...)，与 card_render_core._accent_rgba / 骨架同语义"""
-        h = (v or "").strip().lstrip("#")
-        if len(h) == 3:
-            h = "".join(c * 2 for c in h)
-        if len(h) == 6:
-            try:
-                return "rgba(%d, %d, %s)" % (int(h[0:2], 16), int(h[2:4], 16), alpha)
-            except ValueError:
-                pass
-        return f"rgba(100, 198, 255, {alpha})"  # 解析失败兜底：原 midnight 色
 
     _tt = resolve_tool_title_colors(theme, is_light)
 
@@ -314,8 +308,8 @@ def _build_css_var_js(theme: dict, is_light: bool) -> str:
         f"r.style.setProperty('--accent-text','{_js_str(theme.get('accent'))}');"
         f"r.style.setProperty('--accent-soft','{_js_str(theme.get('hover_bg'))}');"
         f"r.style.setProperty('--accent-soft-strong','{_js_str(theme.get('selected_bg'))}');"
-        f"r.style.setProperty('--accent-border-weak','{_accent_rgba(theme.get('accent'), 0.22)}');"
-        f"r.style.setProperty('--accent-glow','{_accent_rgba(theme.get('accent'), 0.10)}');"
+        f"r.style.setProperty('--accent-border-weak','{accent_rgba(theme.get('accent'), 0.22)}');"
+        f"r.style.setProperty('--accent-glow','{accent_rgba(theme.get('accent'), 0.10)}');"
         f"r.style.setProperty('--accent-on','{_js_str(readable_text_on(theme.get('accent') or ''))}');"
         f"r.style.setProperty('--row-alt','{'rgba(15, 23, 42, 0.03)' if is_light else 'rgba(255, 255, 255, 0.02)'}');"
         f"r.style.setProperty('--row-hover','{'rgba(15, 23, 42, 0.05)' if is_light else 'rgba(255, 255, 255, 0.05)'}');"

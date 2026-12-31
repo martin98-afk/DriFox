@@ -28,6 +28,8 @@
 import ast
 from pathlib import Path
 
+from tests.main_window_source import method_node
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SRC = (REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "message_card.py").read_text(encoding="utf-8")
 _TREE = ast.parse(SRC, filename="message_card.py")
@@ -40,21 +42,21 @@ def _class(name: str, tree=_TREE) -> ast.ClassDef:
     raise AssertionError(f"未找到类 {name}")
 
 
-def _method(cls: ast.ClassDef, name: str) -> ast.FunctionDef:
+def _method(cls: ast.ClassDef, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
     for node in cls.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
             return node
     raise AssertionError(f"类 {cls.name} 未找到方法 {name}")
 
 
-def _nested_func(method: ast.FunctionDef, name: str) -> ast.FunctionDef:
+def _nested_func(method: ast.FunctionDef | ast.AsyncFunctionDef, name: str) -> ast.FunctionDef:
     for node in method.body:
         if isinstance(node, ast.FunctionDef) and node.name == name:
             return node
     raise AssertionError(f"方法 {method.name} 内未找到嵌套函数 {name}")
 
 
-def _method_text(method: ast.AST) -> str:
+def _method_text(method: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return "\n".join(SRC.splitlines()[method.lineno - 1: method.end_lineno])
 
 
@@ -209,11 +211,6 @@ def test_effectively_visible_all_stacked_layers_must_pass(qapp):
 # ══════════════════════════════════════════════════════════
 
 
-def _method_src(cls: ast.ClassDef, name: str) -> str:
-    m = _method(cls, name)
-    return _method_text(m)
-
-
 def test_invalidate_welcome_card_hides_before_setparent_none(qapp):
     """失效欢迎卡片时，必须在 setParent(None) 之前 hide()。
 
@@ -240,8 +237,7 @@ def test_invalidate_welcome_card_hides_before_setparent_none(qapp):
 
 def test_invalidate_welcome_card_ast_hide_before_setparent(qapp):
     """AST：_invalidate_welcome_card 必须在 setParent(None) 之前调用 hide()。"""
-    src = _get_main_widget_src_ast()
-    text = _extract_method_text(src, "OpenAIChatToolWindow", "_invalidate_welcome_card")
+    text = ast.unparse(method_node("_invalidate_welcome_card"))
     idx_hide = text.find("cached.hide()")
     idx_setparent = text.find("cached.setParent(None)")
     assert idx_hide != -1, "_invalidate_welcome_card 缺少 hide() 调用"
@@ -251,28 +247,10 @@ def test_invalidate_welcome_card_ast_hide_before_setparent(qapp):
 
 def test_clear_chat_area_hides_before_setparent(qapp):
     """AST：_clear_chat_area 的删除分支必须在 setParent(None) 之前 hide()。"""
-    src = _get_main_widget_src_ast()
-    text = _extract_method_text(src, "OpenAIChatToolWindow", "_clear_chat_area")
+    text = ast.unparse(method_node("_clear_chat_area"))
     # 删除分支（delete_widgets=True）中 hide 必须先于 setParent(None)
     idx_hide = text.find("widget.hide()")
     idx_setparent = text.find("widget.setParent(None)")
     assert idx_hide != -1, "_clear_chat_area 缺少 widget.hide() 调用"
     assert idx_setparent != -1, "_clear_chat_area 缺少 widget.setParent(None)"
     assert idx_hide < idx_setparent, "setParent(None) 必须在 hide() 之后（防白窗一闪）"
-
-
-def _extract_method_text(src: str, class_name: str, method_name: str) -> str:
-    """从源码文本中提取指定类方法体（含装饰器/签名），按 AST 行号切片。"""
-    tree = ast.parse(src, filename="main_widget.py")
-    lines = src.splitlines()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == class_name:
-            for child in node.body:
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == method_name:
-                    return "\n".join(lines[child.lineno - 1: child.end_lineno])
-    raise AssertionError(f"未找到 {class_name}.{method_name}")
-
-
-def _get_main_widget_src_ast() -> str:
-    repo_root = Path(__file__).resolve().parent.parent.parent
-    return (repo_root / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")

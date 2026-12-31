@@ -1,14 +1,5 @@
 # -*- coding: utf-8 -*-
-"""内置组件 reloader — 从 backend._reload_single_plugin 8 分支原样迁入。
-
-迁移原则（零行为变化）：函数体逐字搬运 backend.py:2014-2113 的分支逻辑，
-仅做三处机械变换：
-1. if component == "xxx": → def _reload_xxx(ctx):
-2. result["xxx"] = ...   → return ...
-3. plugin / plugin_name  → ctx.plugin / ctx.plugin_name
-其余（注释、子进程调用、日志）原样保留。多组件联动（agents→hooks→commands）
-放在单个 reloader 内完成，与现状一致。
-"""
+"""注册组件重载入口。使用管理插件声明的组件清单，特殊生命周期单独处理。"""
 
 from __future__ import annotations
 
@@ -16,9 +7,10 @@ from typing import Any
 
 from loguru import logger
 
-from .dependencies import builtin_commands
 from drifox_zero.kernel import KNOWN_COMPONENTS, ComponentReloaderRegistry, ReloadContext
-from .dependencies import base_resources
+from drifox_zero.loaders.registration import registrations
+
+from .dependencies import base_resources, builtin_commands
 
 # 本模块注册的组件全集 —— 单一事实源为 kernel.KNOWN_COMPONENTS（继承全集：
 # 新增组件类型只需在 kernel 登记即自动出现在此处，避免双份漂移）。
@@ -167,17 +159,12 @@ def _reload_tools(ctx: ReloadContext) -> Any:
     """
     from .dependencies import plugin_tool_loader
 
-    watcher = plugin_tool_loader.ensure_plugin_tool_watcher()
-    if watcher is None:
-        return False
-    if ctx.plugin is None:
-        watcher.unload_plugin(ctx.plugin_name)
-    else:
-        options = {"incremental": True} if getattr(ctx, "incremental", False) else {}
-        if watcher.reload_plugin(ctx.plugin_name, **options) is False:
-            return False
-        watcher._notify_reloaded()
-    return True
+    return plugin_tool_loader.change_plugin(
+        ctx.plugin_name,
+        ctx.plugin is not None,
+        incremental=getattr(ctx, "incremental", False),
+        notify=True,
+    )
 
 
 def _reload_providers(ctx: ReloadContext) -> Any:
@@ -189,14 +176,7 @@ def _reload_providers(ctx: ReloadContext) -> Any:
     """
     from .dependencies import provider_loader
 
-    watcher = provider_loader.ensure_provider_watcher()
-    if watcher is None:
-        return False
-    if ctx.plugin is None:
-        watcher.unload_plugin(ctx.plugin_name)
-    else:
-        return watcher.reload_plugin(ctx.plugin_name) is not False
-    return True
+    return provider_loader.change_plugin(ctx.plugin_name, ctx.plugin is not None)
 
 
 def _reload_team_templates(ctx: ReloadContext) -> Any:
@@ -211,134 +191,6 @@ def _reload_team_templates(ctx: ReloadContext) -> Any:
     return True
 
 
-def _reload_model_adapters(ctx: ReloadContext) -> Any:
-    """model_adapters 分支：精准卸载/重载单插件（删除路径靠精准注销，不触发全量重扫）"""
-    try:
-        from .loaders.runtime_component_loader import ensure_model_adapter_watcher
-
-        watcher = ensure_model_adapter_watcher()
-        if watcher is not None:
-            if ctx.plugin is None:
-                watcher.unload_plugin(ctx.plugin_name)
-                return True
-            return watcher.reload_plugin(ctx.plugin_name) is not False
-    except Exception as e:
-        logger.warning(f"[builtin_reloaders] model_adapters 重载失败: {e}")
-    return False
-
-
-def _reload_loop_policies(ctx: ReloadContext) -> Any:
-    """loop_policies 分支：同 model_adapters（精准卸载/重载单插件）"""
-    try:
-        from .loaders.runtime_component_loader import ensure_loop_policy_watcher
-
-        watcher = ensure_loop_policy_watcher()
-        if watcher is not None:
-            if ctx.plugin is None:
-                watcher.unload_plugin(ctx.plugin_name)
-                return True
-            return watcher.reload_plugin(ctx.plugin_name) is not False
-    except Exception as e:
-        logger.warning(f"[builtin_reloaders] loop_policies 重载失败: {e}")
-    return False
-
-
-def _reload_hook_policies(ctx: ReloadContext) -> Any:
-    """hook_policies 分支：同 model_adapters（精准卸载/重载单插件）"""
-    try:
-        from .loaders.runtime_component_loader import ensure_hook_policy_watcher
-
-        watcher = ensure_hook_policy_watcher()
-        if watcher is not None:
-            if ctx.plugin is None:
-                watcher.unload_plugin(ctx.plugin_name)
-                return True
-            return watcher.reload_plugin(ctx.plugin_name) is not False
-    except Exception as e:
-        logger.warning(f"[builtin_reloaders] hook_policies 重载失败: {e}")
-    return False
-
-
-def _reload_transports(ctx: ReloadContext) -> Any:
-    """transports 分支：同 serializers（精准卸载/重载单插件）"""
-    try:
-        from .loaders.runtime_component_loader import ensure_transport_watcher
-
-        watcher = ensure_transport_watcher()
-        if watcher is not None:
-            if ctx.plugin is None:
-                watcher.unload_plugin(ctx.plugin_name)
-                return True
-            return watcher.reload_plugin(ctx.plugin_name) is not False
-    except Exception as e:
-        logger.warning(f"[builtin_reloaders] transports 重载失败: {e}")
-    return False
-
-
-def _reload_stream_sinks(ctx: ReloadContext) -> Any:
-    """stream_sinks 分支：同 serializers（精准卸载/重载单插件）"""
-    try:
-        from .loaders.runtime_component_loader import ensure_stream_sink_watcher
-
-        watcher = ensure_stream_sink_watcher()
-        if watcher is not None:
-            if ctx.plugin is None:
-                watcher.unload_plugin(ctx.plugin_name)
-                return True
-            return watcher.reload_plugin(ctx.plugin_name) is not False
-    except Exception as e:
-        logger.warning(f"[builtin_reloaders] stream_sinks 重载失败: {e}")
-    return False
-
-
-def _reload_storages(ctx: ReloadContext) -> Any:
-    """storages 分支：同 model_adapters（精准卸载/重载单插件）"""
-    try:
-        from .loaders.runtime_component_loader import ensure_storage_watcher
-
-        watcher = ensure_storage_watcher()
-        if watcher is not None:
-            if ctx.plugin is None:
-                watcher.unload_plugin(ctx.plugin_name)
-                return True
-            return watcher.reload_plugin(ctx.plugin_name) is not False
-    except Exception as e:
-        logger.warning(f"[builtin_reloaders] storages 重载失败: {e}")
-    return False
-
-
-def _reload_serializers(ctx: ReloadContext) -> Any:
-    """serializers 分支：同 model_adapters（精准卸载/重载单插件）"""
-    try:
-        from .loaders.runtime_component_loader import ensure_serializer_watcher
-
-        watcher = ensure_serializer_watcher()
-        if watcher is not None:
-            if ctx.plugin is None:
-                watcher.unload_plugin(ctx.plugin_name)
-                return True
-            return watcher.reload_plugin(ctx.plugin_name) is not False
-    except Exception as e:
-        logger.warning(f"[builtin_reloaders] serializers 重载失败: {e}")
-    return False
-
-
-def _reload_engines(ctx: ReloadContext) -> Any:
-    """engines 分支：同 model_adapters（精准卸载/重载单插件）"""
-    try:
-        from .loaders.runtime_component_loader import ensure_engine_watcher
-
-        watcher = ensure_engine_watcher()
-        if watcher is not None:
-            if ctx.plugin is None:
-                watcher.unload_plugin(ctx.plugin_name)
-                return True
-            return watcher.reload_plugin(ctx.plugin_name) is not False
-    except Exception as e:
-        logger.warning(f"[builtin_reloaders] engines 重载失败: {e}")
-    return False
-
-
 def _purge_gateway_plugin_modules(plugin_name: str) -> None:
     """从 sys.modules 摘除 gateway runtime loader 加载的模块及其依赖引用
 
@@ -351,8 +203,9 @@ def _purge_gateway_plugin_modules(plugin_name: str) -> None:
     # 新版模块由 RuntimeComponentLoader 按对象身份清理。这里只处理旧入口遗留的引用，
     # 避免插件名含下划线时误删邻居，也不要为了单个插件在事件线程做全堆回收。
     prefix = f"drifox_rt_gateways_{plugin_name}"
+    prefixes = (prefix + "_", prefix + ".")
     for name, module in sys.modules.copy().items():
-        if name != prefix and not name.startswith((prefix + "_", prefix + ".")):
+        if name != prefix and not name.startswith(prefixes):
             continue
         if getattr(module, "__drifox_runtime_owner__", None) is not None:
             continue
@@ -370,15 +223,17 @@ def _reload_gateways(ctx: ReloadContext) -> Any:
     """兼容 gateways/ 组件。连接生命周期由订阅插件处理。"""
     try:
         from .dependencies import event_bus
-        from .loaders.runtime_component_loader import ensure_gateway_watcher
+        from .loaders.runtime_component_loader import ensure_runtime_watcher
 
         bus = event_bus()
-        bus.publish("plugin.component.stopping", component=ctx.component, plugin_name=ctx.plugin_name, wait=True)
+        bus.publish(
+            "plugin.component.stopping", component=ctx.component, plugin_name=ctx.plugin_name, wait=ctx.plugin is None
+        )
         if ctx.plugin is None:
             _purge_gateway_plugin_modules(ctx.plugin_name)
 
         # 3. 精准注销/重载：删除路径 unload_plugin；更新路径 reload_plugin
-        watcher = ensure_gateway_watcher()
+        watcher = ensure_runtime_watcher(ctx.component)
         if watcher is None:
             return False
         ok = True
@@ -397,13 +252,17 @@ def _reload_gateways(ctx: ReloadContext) -> Any:
 
 def _reload_runtime_component(ctx: ReloadContext) -> Any:
     """按组件各自替换，仅整插件卸载时由宿主分别派发清理。"""
-    from .loaders.runtime_component_loader import _persistent_loader
+    from .loaders.runtime_component_loader import ensure_runtime_watcher
 
-    loader = _persistent_loader(ctx.component)
-    if ctx.plugin is None:
-        loader.unload_plugin(ctx.plugin_name)
-        return True
-    return loader.reload_plugin(ctx.plugin_name)
+    try:
+        watcher = ensure_runtime_watcher(ctx.component)
+        if ctx.plugin is None:
+            watcher.unload_plugin(ctx.plugin_name)
+            return True
+        return watcher.reload_plugin(ctx.plugin_name) is not False
+    except Exception as exc:
+        logger.warning(f"[builtin_reloaders] {ctx.component} 重载失败: {exc}")
+        return False
 
 
 # 运行时句柄：backend 初始化后注入（避免循环 import — reloader 不能 import backend）
@@ -439,18 +298,10 @@ def register_builtin_reloaders(registry: ComponentReloaderRegistry) -> None:
         "tools": _reload_tools,
         "providers": _reload_providers,
         "team_templates": _reload_team_templates,
-        "model_adapters": _reload_model_adapters,
-        "loop_policies": _reload_loop_policies,
-        "hook_policies": _reload_hook_policies,
-        "storages": _reload_storages,
-        "serializers": _reload_serializers,
+        **{key: _reload_runtime_component for key, (_, spec) in registrations().items() if "registry" in spec},
         "gateways": _reload_gateways,
-        "transports": _reload_transports,
-        "stream_sinks": _reload_stream_sinks,
-        "engines": _reload_engines,
-        "agent_runtimes": _reload_runtime_component,
-        "context_tiers": _reload_runtime_component,
-        "budget_resolvers": _reload_runtime_component,
+        # 交互入口在每次查询或启动时重新收集，热重载无需重启当前桌面。
+        "interaction_entries": lambda ctx: True,
         # 发现结果已由 PluginManager 刷新。绘制入口只在下次启动的独立进程加载。
         "startup_animation": lambda ctx: True,
     }

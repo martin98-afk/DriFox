@@ -30,7 +30,7 @@ def isolated_app_data(monkeypatch):
 
 @pytest.fixture()
 def clean_cmd_manager():
-    from plugins.conversation_engine.core.commands.command_manager import CommandManager
+    from plugins.session_backend.core.commands.command_manager import CommandManager
 
     mgr = CommandManager.get_instance()
     saved = dict(mgr._commands)
@@ -50,7 +50,7 @@ def clean_registry():
 
 def test_yield_same_source_marks_ui_name(isolated_app_data, clean_cmd_manager, clean_registry):
     """让位同源时命令名进 _ui_command_names（列表按 UI 命令展示）"""
-    from plugins.conversation_engine.core.commands.command_manager import CommandType
+    from plugins.session_backend.core.commands.command_manager import CommandType
 
     clean_cmd_manager.register(
         name="dup-id",
@@ -71,7 +71,7 @@ def test_yield_same_source_marks_ui_name(isolated_app_data, clean_cmd_manager, c
 
 def test_unregister_clears_ui_name_for_yielded_command(isolated_app_data, clean_cmd_manager, clean_registry):
     """卸载 UI 组件后摘掉 UI 标记，但命令本体（md 注册的）必须保留"""
-    from plugins.conversation_engine.core.commands.command_manager import CommandType
+    from plugins.session_backend.core.commands.command_manager import CommandType
 
     clean_cmd_manager.register(
         name="dup-id",
@@ -96,7 +96,7 @@ def test_unregister_clears_ui_name_for_yielded_command(isolated_app_data, clean_
 
 def test_unregister_keeps_foreign_command_untouched(isolated_app_data, clean_cmd_manager, clean_registry):
     """让位给别的插件/内置命令时，注销不得删对方命令"""
-    from plugins.conversation_engine.core.commands.command_manager import CommandType
+    from plugins.session_backend.core.commands.command_manager import CommandType
 
     clean_cmd_manager.register(
         name="ext-id",

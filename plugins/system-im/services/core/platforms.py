@@ -41,7 +41,7 @@ class Platforms:
                 del self._items[pid]
             manager = service.get_manager()
             if manager:
-                manager.remove_adapters([pid], wait=True)
+                manager.remove_adapters([pid], wait=False)
 
         try:
             manager = service.get_manager()

@@ -36,6 +36,7 @@ from pathlib import Path
 from PyQt5.QtWidgets import QApplication
 
 from plugins.qt_frontend.widgets.message_card import MessageCard
+from tests.widgets.card_skeleton_source import skeleton_source
 
 
 def _ensure_qapp():
@@ -246,7 +247,7 @@ def test_reorganize_content_uses_data_order():
     修复"JS 注入工具块（不在本次 blocks）getPos 无 posMap → 1e9 → 恒排最后"
     导致的思考/工具不交错问题（方案 D 核心）。
     """
-    src = _extract_src("card_viewers.py")
+    src = skeleton_source()
     # reorganizeContent 函数体内的 getPos 必须读取 data-order 并 parseFloat
     assert re.search(r"getAttribute\(['\"]data-order['\"]\)", src), (
         "reorganizeContent 的 getPos 必须读取 data-order 属性"
@@ -460,7 +461,7 @@ def test_reorganize_content_assigns_data_order_for_markdown_blocks():
     tool-call-id）缺 data-order，插入循环会绕过它们 → 工具块 appendChild 沉底，
     "思考在前、工具在后"。修复：move 后按 posMap + 排在前流式工具数补齐 data-order。
     """
-    src = _extract_src("card_viewers.py")
+    src = skeleton_source()
     assert "getAttribute('data-streaming')" in src and "setAttribute('data-order'" in src, (
         "reorganizeContent 必须读取流式标志并补齐 data-order"
     )
@@ -526,7 +527,7 @@ def test_reorganize_content_merges_pending_stream_floors():
     在坞态归位瞬间恢复"排在其前的流式工具数"修正，统一 sort 与 restore
     插入的 data-order 尺度。
     """
-    src = _extract_src("card_viewers.py")
+    src = skeleton_source()
     assert "(window.__pendingStreamFloors || []).slice()" in src, (
         "_streamFloors 必须初始化为 window.__pendingStreamFloors 副本（再合并 DOM 收集）"
     )
@@ -626,7 +627,7 @@ def test_reorganize_content_force_sort_after_data_order_assign():
     save/restore 后键序列与 __lastOrder 相同 → diff 误判跳过 sort，但物理顺序
     已被 restore/迁移打乱 → 折叠框内"思考在前、工具在后"（方案 G）。
     """
-    src = _extract_src("card_viewers.py")
+    src = skeleton_source()
     assert "_assignedDataOrder = false" in src, "必须声明 _assignedDataOrder 标志"
     assert "_assignedDataOrder = true" in src, "补齐 data-order 时必须置位标志"
     assert "_orderChanged = _assignedDataOrder ||" in src, (
@@ -662,7 +663,7 @@ def test_reorganize_content_force_sort_on_data_order_descent():
     无块缺 data-order）→ 末轮工具完成框沉底固化。物理 data-order 倒序必须
     强制 sort。
     """
-    src = _extract_src("card_viewers.py")
+    src = skeleton_source()
     assert "var _prevOd = -Infinity" in src, "必须存在 data-order 单调性检查（_prevOd 起点 -Infinity）"
     assert "_mv < _prevOd" in src, "发现 data-order 倒序必须置 _orderChanged = true"
     # 检查必须位于键序列 diff 之后、sort 执行之前
@@ -690,7 +691,7 @@ def test_lazy_card_keeps_detached_blocks_and_renders_only_on_mount(qapp, monkeyp
     card = mc.MessageCard(role="assistant")
     card._lazy_rendered = False
     render = Mock(wraps=mc.engine_messages.content_to_markdown)
-    monkeypatch.setattr("plugins.conversation_engine.core.conversation.message_content.content_to_markdown", render)
+    monkeypatch.setattr("plugins.session_backend.core.conversation.message_content.content_to_markdown", render)
     source = [{"type": "tool_result", "name": "bulk", "arguments": {"rows": ["<tool>visible"]}}]
     card.set_content(source)
     source[0]["arguments"]["rows"][0] = "caller mutation"

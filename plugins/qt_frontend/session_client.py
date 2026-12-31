@@ -10,7 +10,7 @@ from PyQt5 import sip
 from PyQt5.QtCore import QObject, pyqtSignal
 
 from .dependencies import (
-    active_storage, agents, engine_memory, shared_history, session_command, session_state, session_subscribe, tool_workspace,
+    session_queries, agents, engine_memory, shared_history, backend_connect,
 )
 
 
@@ -43,6 +43,15 @@ class SessionList:
     def get_all_sessions(self):
         return list(self.client._read("sessions"))
 
+    def get_session_ids(self):
+        try:
+            return tuple(self.client._read("session_ids"))
+        except ValueError as exc:
+            # 桌面与执行进程分别热更新，只有旧后端不认识此只读操作时才回退。
+            if str(exc) != "未知会话状态":
+                raise
+            return tuple(session.session_id for session in self.get_all_sessions())
+
     def set_current_session(self, session):
         self.client.set_current_session(session)
 
@@ -50,12 +59,20 @@ class SessionList:
         return self.client.create_session(trigger_hook=False)
 
 
+def session_ids(manager):
+    """纯成员查询走轻量状态；保留其它本机会话管理器的旧接口。"""
+    if isinstance(manager, SessionList):
+        return manager.get_session_ids()
+    return tuple(session.session_id for session in manager.get_all_sessions() or ())
+
+
 class Workspace:
-    def __init__(self, scope_id):
+    def __init__(self, scope_id, transport):
+        self.transport = transport
         self.scope_id = scope_id
 
     def _invoke(self, name, *args, **kwargs):
-        return tool_workspace(self.scope_id, name, *args, **kwargs)
+        return self.transport.workspace(self.scope_id, name, *args, **kwargs)
 
     set_current_project = partialmethod(_invoke, "set_current_project")
     get_workdir = partialmethod(_invoke, "get_workdir")
@@ -92,13 +109,15 @@ class SessionClient(QObject):
     error_occurred = pyqtSignal(str)
     conversation_error = pyqtSignal(dict)
     context_updated = pyqtSignal(int, int)
-    tool_executor_ready = pyqtSignal()
+    tool_resources_ready = pyqtSignal()
     hook_status_changed = pyqtSignal(str, str, bool)
 
-    def __init__(self, window_id, parent):
+    def __init__(self, window_id, parent, *, transport=None):
         super().__init__(parent)
-        self._key = session_command("", "attach", scope_id=window_id)
-        self._workspace = Workspace(window_id)
+        self._transport = transport = transport or backend_connect()
+        self._controller = None
+        self._key = transport.command("", "attach", scope_id=window_id)
+        self._workspace = Workspace(window_id, transport)
         self.session_manager = SessionList(self)
         self._bindings = {}
         key = self._key
@@ -109,8 +128,8 @@ class SessionClient(QObject):
             if key:
                 token, key = key, ""
                 try:
-                    session_command(token, "detach")
-                except (LookupError, PermissionError):
+                    transport.command(token, "detach")
+                except (LookupError, PermissionError, ConnectionError, TimeoutError):
                     # 退出时服务作用域可能已经撤销。
                     pass
 
@@ -119,17 +138,20 @@ class SessionClient(QObject):
         owner = ref(self)
 
         def relay(name):
+            text_signal = name in ("stream_chunk", "reasoning_content", "stream_finished")
+
             def emit(*values):
                 target = owner()
-                if target is not None and not sip.isdeleted(target):
-                    getattr(target, name).emit(*values)
+                if key and target is not None and not sip.isdeleted(target):
+                    signal = getattr(target, name)
+                    # 主窗口通过 turn 接收正文。没有额外订阅者时跳过整段 QString 转换。
+                    if not text_signal or target.receivers(signal):
+                        signal.emit(*values)
+
             return emit
 
         try:
-            for name in (
-                "ui_session_event", "session_run_finished", "background_session_created", "service_question_event", "session_created", "session_changed", "session_event", "session_deleted", "messages_updated", "model_input_captured", "stream_started", "stream_chunk", "stream_finished", "reasoning_content", "tool_call_started", "tool_result_received", "background_tool_result", "permission_requested", "error_occurred", "conversation_error", "context_updated", "tool_executor_ready", "hook_status_changed",
-            ):
-                self._listen(name, relay(name))
+            self._listen("notices", {name: relay(name) for name in _NOTICES})
         except BaseException:
             self.cleanup()
             raise
@@ -138,18 +160,27 @@ class SessionClient(QObject):
         old = self._bindings.pop(name, None)
         if old:
             old()
-        self._bindings[name] = session_subscribe(self._key, name, callback)
+        self._bindings[name] = self._transport.subscribe(self._key, name, callback)
 
-    def initialize(self, *, get_model_config, get_session_model_config, workdir):
-        self._listen("model", _slot(get_model_config))
-        self._listen("session_model", _slot(get_session_model_config))
+    def initialize(self, *, workdir, prepare_attachments=None):
         self._send("initialize", workdir=workdir)
+        if prepare_attachments:
+            self._listen("prepare_attachments", _slot(prepare_attachments))
 
-    def set_internal_delivery_persistor(self, fn):
-        self._listen("persist", _slot(fn))
-
-    def set_session_terminal_hook(self, fn):
-        self._listen("terminal", _slot(fn))
+    def set_session_terminal_hook(self, fn, *, include_request_id=False):
+        # 热重载前后可能更换订阅版本，先释放旧版本，不能让其撤销新订阅。
+        for name in ("terminal", "terminal_with_request"):
+            if close := self._bindings.pop(name, None):
+                close()
+        callback = _slot(fn)
+        if include_request_id:
+            try:
+                self._listen("terminal_with_request", callback)
+                return
+            except ValueError as exc:
+                if str(exc) != "未知会话事件":
+                    raise
+        self._listen("terminal", callback)
 
     def set_all_callbacks(self, callbacks):
         self._listen("turn", {key: _slot(fn) for key, fn in callbacks.items()})
@@ -161,11 +192,14 @@ class SessionClient(QObject):
             self._detach()
 
     def _send(self, action, *args, **kwargs):
-        return session_command(self._key, action, *args, **kwargs)
+        if action in ("send_message_to_engine", "send_to_session", "deliver_internal_message", "execute_skill"):
+            if self._controller is not None:
+                self._transport.command(self._key, "permissions", self._controller.snapshot())
+        return self._transport.command(self._key, action, *args, **kwargs)
 
     def _read(self, name, *args, **kwargs):
         if self._key:
-            return session_state(self._key, name, *args, **kwargs)
+            return self._transport.state(self._key, name, *args, **kwargs)
 
     selected_session_id = property(lambda self: self._read("selected"))
     owned_session_ids = property(lambda self: self._read("owned"))
@@ -175,8 +209,8 @@ class SessionClient(QObject):
     agent_manager = property(lambda self: agents())
     memory_manager = property(lambda self: engine_memory() if self._read("memory_ready") else None)
     history_manager = property(lambda self: shared_history())
-    session_store = property(lambda self: active_storage())
-    tool_executor = property(lambda self: self._workspace if self._read("tools_ready") else None)
+    session_store = property(lambda self: session_queries())
+    tool_resources = property(lambda self: self._workspace if self._read("tools_ready") else None)
     file_recorder = property(lambda self: self._workspace if self._read("recorder_ready") else None)
     hook_manager = property(lambda self: self if self._read("hooks_ready") else None)
 
@@ -192,12 +226,22 @@ class SessionClient(QObject):
     def worker_state(self, sid="", **kwargs):
         return self._read("worker", sid, **kwargs)
 
+    def apply_agent_permissions(self, name):
+        applied = self._send("apply_agent_permissions", name)
+        if applied and self._controller is not None:
+            self._controller.restore_snapshot(self._read("permissions"))
+        return applied
+
+    set_session_model = partialmethod(_send, "set_session_model")
     bind_ui_session = partialmethod(_send, "select")
     ensure_session_runner = partialmethod(_send, "ensure_runner")
     reload_global_hooks = partialmethod(_send, "reload_hooks")
-    trigger_event = partialmethod(_send, "trigger_hook")
+    ensure_team_start = partialmethod(_send, "ensure_team_start")
     tools_schema = partialmethod(_read, "schema")
-    set_tool_permission_controller = partialmethod(_send, "set_tool_permission_controller")
+    def set_tool_permission_controller(self, controller):
+        self._controller = controller
+        self._send("permissions", controller.snapshot())
+
     ensure_deferred_components = partialmethod(_send, "ensure_deferred_components")
     create_session = partialmethod(_send, "create_session")
     create_detached_session = partialmethod(_send, "create_detached_session")
@@ -210,7 +254,34 @@ class SessionClient(QObject):
     set_session_context = partialmethod(_send, "set_session_context")
     reset_project_context_dedup = partialmethod(_send, "reset_project_context_dedup")
     send_to_session = partialmethod(_send, "send_to_session")
-    send_message_to_engine = partialmethod(_send, "send_message_to_engine")
+
+    persist_session = partialmethod(_send, "persist_session")
+
+    def edit_session(self, session, operation, **values):
+        return self._send("edit_session", session.session_id, operation, **values)
+
+    edit_queued = partialmethod(_send, "edit_queued")
+
+    def queue_message(self, sid, request_id, text, options, *, _settled):
+        policy = self._controller.snapshot() if self._controller is not None else None
+        self._transport.command(
+            self._key, "queue_message", _settled, sid, request_id, text, options, _permission_snapshot=policy
+        )
+
+    def send_message_to_engine(self, text, *, _settled=None, **kwargs):
+        if _settled is None:
+            return self._send("send_message_to_engine", text, **kwargs)
+        if self._controller is not None:
+            kwargs["_permission_snapshot"] = self._controller.snapshot()
+        self._transport.command(self._key, "submit_message", _settled, text, **kwargs)
+        return None
+
+    def stop_background_view(self, sid):
+        current = self.session_manager.get_current_session()
+        if current is None or current.session_id != sid or not current.metadata.get("background_owner"):
+            return False
+        return self._send("stop_background_view", sid)
+
     deliver_internal_message = partialmethod(_send, "deliver_internal_message")
     save_messages_to_session = partialmethod(_send, "save_messages_to_session")
     forget_internal_delivery = partialmethod(_send, "forget_internal_delivery")
@@ -240,15 +311,24 @@ class SessionClient(QObject):
     get_current_session = partialmethod(_read, "get_current_session")
     get_primary_agents = partialmethod(_read, "get_primary_agents")
     get_agent = partialmethod(_read, "get_agent")
+    create_team_member = partialmethod(_send, "create_team_member")
     active_view = partialmethod(_read, "active_view")
     session_snapshot = partialmethod(_read, "session_snapshot")
+    approval_state = partialmethod(_read, "approval_state")
     session_removal_busy = partialmethod(_read, "session_removal_busy")
     get_session_project = partialmethod(_read, "get_session_project")
     get_session_workdir = partialmethod(_read, "get_session_workdir")
     get_context_usage_snapshot = partialmethod(_read, "get_context_usage_snapshot")
     get_last_cache_stats = partialmethod(_read, "get_last_cache_stats")
+
+    def restore_history(self, sid, *, ticket=None):
+        return self._send("restore_history", sid, ticket=ticket)
+
     resolve_session_for_runner = partialmethod(_read, "resolve_session_for_runner")
     session_by_id = partialmethod(_read, "session_by_id")
     is_session_pinned = partialmethod(_read, "is_session_pinned")
     internal_delivery_is_busy = partialmethod(_read, "internal_delivery_is_busy")
-    build_session_context = partialmethod(_read, "build_session_context")
+
+
+# 只取本适配器声明的后端通知，排除 QObject 自带信号和子类私有信号。
+_NOTICES = tuple(name for name, value in vars(SessionClient).items() if isinstance(value, pyqtSignal))

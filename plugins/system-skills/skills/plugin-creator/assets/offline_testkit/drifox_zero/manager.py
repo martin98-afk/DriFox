@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import cache, wraps
 from pathlib import Path
 from threading import Lock
+from types import MappingProxyType
 
 from .capabilities.catalog import service_owner
 from .context import Context, _same_config
@@ -27,6 +28,7 @@ class PluginInfo:
     blocked_reason: str = ""
     revision: bytes = b""
     _manifest_digest: bytes = field(default=b"", repr=False, compare=False)
+    _runtimes: Mapping[tuple[Path, str], str] | None = field(default=None, repr=False, compare=False)
 
     @property
     def load_blocked(self):
@@ -42,6 +44,11 @@ class PluginInfo:
 
 # 每批最多保留 2 MiB 的清单和服务源码，提交后不跨事务复用。
 _BATCH_SOURCE_LIMIT = 2 * 1024 * 1024
+
+
+def _uses_stdio(manifest):
+    process = manifest.get("service_process")
+    return isinstance(process, dict) and "stdio" in process
 
 
 def _source_revision(files):
@@ -76,10 +83,27 @@ def _exclusive_update(method):
 
 
 class PluginManager:
-    """发现并加载 <root>/<name>/services/__init__.py，支持精确更新和幂等释放。"""
+    """发现并加载 <root>/<name>/services 下的 Python 或独立服务，支持精确更新和幂等释放。"""
 
-    def __init__(self, directory: str | Path | None = None, *, surface: str = "default"):
+    def __init__(
+        self,
+        directory: str | Path | None = None,
+        *,
+        surface: str = "default",
+        runtimes: Mapping[tuple[str, str], str | Path] | None = None,
+    ):
+        """runtimes 按 (插件名, 运行时标识) 授权本实例。传入时不继承进程环境中的授权。"""
         self.directory = Path(directory).resolve() if directory is not None else None
+        self._runtimes = None
+        if runtimes is not None:
+            if self.directory is None:
+                raise ValueError("指定运行时需要插件根目录")
+            grants = {}
+            for (name, runtime), executable in runtimes.items():
+                if not name or service_owner(f"service.{name}:check") != name:
+                    raise ValueError("运行时授权需要有效的插件名")
+                grants[self.directory / name, runtime] = str(executable)
+            self._runtimes = MappingProxyType(grants)
         self.ctx = Context(surface=surface)
         self._updating = Lock()
         self._directory_runtime = None
@@ -121,7 +145,7 @@ class PluginManager:
             snapshot = FlatSnapshot.capture(path, remaining)
         if snapshot is None:
             manifest = path / ".drifox-plugin/plugin.json"
-            if not path.is_dir() or not manifest.is_file() or not (path / "services/__init__.py").is_file():
+            if not path.is_dir() or not manifest.is_file():
                 return None
             if path.is_symlink() or not manifest.resolve().is_relative_to(path) or (path / "services").is_symlink():
                 raise ValueError(f"插件路径超出指定目录 {name}")
@@ -131,6 +155,10 @@ class PluginManager:
         if len(raw) > 256 * 1024:
             raise ValueError(f"服务清单太大 {name}")
         info = json.loads(raw)
+        # 独立服务入口在制作快照时复核。保存期间短暂缺失不能误判为卸载。
+        if snapshot is None and not (isinstance(info, dict) and _uses_stdio(info)):
+            if not (path / "services/__init__.py").is_file():
+                return None
         if not isinstance(info, dict) or info.get("name") != name or "system_services" in info:
             raise ValueError(f"无效的普通插件清单 {name}")
         if "ui_process" in info or "ui_worker" in info:
@@ -144,11 +172,18 @@ class PluginManager:
 
         # 同秒等长保存也需要重载。独立服务同时追踪原生扩展和随包数据。
         def sources():
+            if "frontend" in info:
+                from .frontend import Frontend
+
+                view = Frontend(path, info["frontend"])
+                for key, digest in view.digests.items():
+                    yield "frontend/" + key, digest
             if "service_process" in info:
                 from .loaders.process_service import snapshot_files
 
                 settings = info["service_process"]
-                files = snapshot_files(path, private=isinstance(settings, dict) and settings.get("sandbox") == "wasi")
+                private = _uses_stdio(info) or (isinstance(settings, dict) and settings.get("sandbox") == "wasi")
+                files = snapshot_files(path, private=private)
             elif snapshot is not None and capture is not None:
                 capture[name] = snapshot
                 if snapshot.children:
@@ -171,6 +206,7 @@ class PluginManager:
             disabled_by_user=name in self._disabled,
             revision=_source_revision(sources()),
             _manifest_digest=hashlib.blake2b(raw, digest_size=16).digest(),
+            _runtimes=self._runtimes,
         )
 
     @staticmethod
@@ -300,8 +336,10 @@ class PluginManager:
             raise RuntimeError("未指定插件目录")
         if snapshots is None:
             snapshots = {}
-        names = (file.parent.parent.name for file in sorted(self.directory.glob("*/services/__init__.py")))
-        return {name: info for name, info in self._read_batch(names, snapshots) if info is not None}
+        names = {path.parent.name for path in self.directory.glob("*/services")}
+        # 已发布的跨语言服务即使整个组件目录被替换，也要先复核清单。
+        names.update(name for name, info in self._plugins.items() if _uses_stdio(info.manifest))
+        return {name: info for name, info in self._read_batch(sorted(names), snapshots) if info is not None}
 
     @_exclusive_update
     def start(self):

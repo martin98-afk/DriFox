@@ -5,7 +5,7 @@ import pytest
 
 
 def test_event_types_are_closed_set():
-    from plugins.conversation_engine.contracts.stream_sink import EVENT_TYPES
+    from plugins.model_backend.contracts.stream_sink import EVENT_TYPES
 
     assert EVENT_TYPES == {
         "content_delta",
@@ -19,21 +19,21 @@ def test_event_types_are_closed_set():
 
 
 def test_event_rejects_unknown_type():
-    from plugins.conversation_engine.contracts.stream_sink import StreamEvent
+    from plugins.model_backend.contracts.stream_sink import StreamEvent
 
     with pytest.raises(ValueError, match="未知流式事件类型"):
         StreamEvent(type="not_a_type")
 
 
 def test_event_defaults():
-    from plugins.conversation_engine.contracts.stream_sink import StreamEvent
+    from plugins.model_backend.contracts.stream_sink import StreamEvent
 
     ev = StreamEvent(type="content_delta", text="hi")
     assert ev.tool_call_id == "" and ev.usage == {} and ev.thought_signature == ""
 
 
 def test_sink_protocol_shape():
-    from plugins.conversation_engine.contracts.stream_sink import StreamEventSink
+    from plugins.model_backend.contracts.stream_sink import StreamEventSink
 
     class Fake:
         id = "x"
@@ -46,7 +46,7 @@ def test_sink_protocol_shape():
 
 
 def test_transport_protocol_includes_new_capabilities():
-    from plugins.conversation_engine.contracts.protocol_transport import ProtocolTransport
+    from plugins.session_backend.contracts.protocol_transport import ProtocolTransport
 
     class Fake:
         id = "t"
@@ -63,21 +63,21 @@ def test_transport_protocol_includes_new_capabilities():
 
 def test_transport_registry_resolve_falls_back_then_none():
     """独立实例（不依赖全局单例状态）：无任何注册时 resolve 返回 None"""
-    from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+    from plugins.model_backend.registries.transport_registry import TransportRegistry
 
     reg = TransportRegistry()
     assert reg.resolve("not-exist") is None
 
 
 def test_stream_sink_registry_resolve_falls_back_then_none():
-    from plugins.conversation_engine.registries.stream_sink_registry import StreamSinkRegistry
+    from plugins.model_backend.registries.stream_sink_registry import StreamSinkRegistry
 
     reg = StreamSinkRegistry()
     assert reg.resolve("not-exist") is None
 
 
 def test_transport_registry_register_and_unregister():
-    from plugins.conversation_engine.registries.transport_registry import TransportRegistry
+    from plugins.model_backend.registries.transport_registry import TransportRegistry
 
     reg = TransportRegistry()
 
@@ -91,7 +91,7 @@ def test_transport_registry_register_and_unregister():
 
 
 def test_stream_sink_registry_register_and_unregister():
-    from plugins.conversation_engine.registries.stream_sink_registry import StreamSinkRegistry
+    from plugins.model_backend.registries.stream_sink_registry import StreamSinkRegistry
 
     reg = StreamSinkRegistry()
 
@@ -115,7 +115,7 @@ def test_create_stream_accepts_per_request_resources():
     """
     import inspect
 
-    from plugins.conversation_engine.contracts.protocol_transport import ProtocolTransport
+    from plugins.session_backend.contracts.protocol_transport import ProtocolTransport
 
     params = inspect.signature(ProtocolTransport.create_stream).parameters
     assert "client" in params
@@ -128,7 +128,7 @@ def test_worker_signature_probe_detects_new_and_old_impls():
     探测用签名而非 hasattr：兼容期实现可能同时保留 set_* 方法，
     hasattr 无法区分「支持新入参」与「只支持旧注入」。
     """
-    from plugins.conversation_engine.core.workers.chat_worker import _accepts_per_request_client
+    from plugins.model_backend.inference.model_exchange import _accepts_per_request_client
 
     class NewImpl:
         def create_stream(

@@ -26,16 +26,17 @@ BRIDGED = (
 )
 
 
-def observe(generation, audit, child):
+def observe(generation, audit, child, message_turn_id=None):
     # Resolve the same service generation as the caller's capability pool, including reload trials.
     with _lock:
         views = _instances.get(generation)
     if views is not None:
-        views.attach(audit, child)
+        return views.attach(audit, child, message_turn_id)
 
 
 class _Run:
     def __init__(self, audit, child):
+        self.turn = audit.turn
         self.lock = RLock()
         self.summary = dict(run_id="", status="running", steps=0, child=child)
         self.lineage = dict(parent_run_id=audit.parent)
@@ -63,8 +64,29 @@ class _Run:
                 if event["stage"] == "send":
                     self.context["sends"] += 1
                     tokens = audit.ledgers[event["ledger"]][2].request_tokens
+                    # 工具结果到达与下一次请求投影是两个事件。读者用此计数排除旧快照。
+                    self.context["results_at_send"] = self.evidence["results"]
+                    self.context["prior_output_tokens"] = self.context.get("output_tokens", 0)
                     self.context["last_request_tokens"] = tokens
                     self.context["estimated_request_tokens"] += tokens
+            elif kind == "usage":
+                usage = event["reported"]
+                elapsed = usage.get("elapsed_ms", 0)
+                ttft = usage.get("ttft_ms", 0)
+                if ttft > 0:
+                    self.context.setdefault("ttft_ms", ttft)
+                prompt = usage.get("prompt_tokens")
+                if type(prompt) is int and prompt > 0:
+                    self.context["last_request_tokens"] = self.context["measured_input_tokens"] = prompt
+                output = usage.get("completion_tokens")
+                if (type(output) is not int or output <= 0) and usage.get("estimated_output", 0) > 0:
+                    output = usage["estimated_output"]
+                    self.context["output_is_estimate"] = True
+                if isinstance(output, int) and output > 0:
+                    self.context["output_tokens"] = self.context.get("output_tokens", 0) + output
+                    if elapsed > ttft > 0:
+                        self.context["timed_tokens"] = self.context.get("timed_tokens", 0) + output
+                        self.context["generation_ms"] = self.context.get("generation_ms", 0) + elapsed - ttft
             elif kind == "verification" and event["category"] == "write":
                 key = event["call"]
                 # A reused tool id is ambiguous, so never present it as a verified write.
@@ -103,6 +125,17 @@ class _Run:
                     self.evicted_seq = self.hooks[0]["seq"]
                 step = event["step"] + int(hook == "before_model")
                 self.hooks.append(dict(event=hook, seq=event["seq"], step=step, us=event["us"]))
+
+    def metrics(self):
+        """One coherent snapshot with no messages, tool arguments, grants or hook payloads."""
+        with self.lock:
+            return dict(
+                **self.summary,
+                context=self.context.copy(),
+                permissions=self.permissions.copy(),
+                evidence=self.evidence.copy(),
+                strategy=self.strategy.copy(),
+            )
 
     def read(self, section, after, run_id):
         with self.lock:
@@ -184,12 +217,14 @@ class RuntimeViews:
                     return dict(matched=len(matches), verified=sum(matches))
         return None
 
-    def attach(self, audit, child):
+    def attach(self, audit, child, message_turn_id=None):
         key = (audit.session, audit.turn if child else "")
         with self.lock:
             if self.closed:
                 return
             view = self.runs[key] = _Run(audit, child)
+            if message_turn_id and not child:
+                view.turn = reference(message_turn_id)
             self.runs.move_to_end(key)
             if len(self.runs) > 128:
                 self.runs.popitem(last=False)
@@ -213,6 +248,14 @@ class RuntimeViews:
                                 self.parents.popitem(last=False)
 
             audit.observer = update
+            return view
+
+    def turn(self, session_id, turn_id):
+        with self.lock:
+            view = self.runs.get((reference(session_id), ""))
+            if view and turn_id and view.turn == reference(turn_id):
+                return view.metrics()
+        return None
 
     def reader(self, section):
         if section not in SECTIONS:

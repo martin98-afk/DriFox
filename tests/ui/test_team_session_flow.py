@@ -16,8 +16,10 @@
 from __future__ import annotations
 
 import pytest
-from plugins.conversation_engine.services.clients import by_scope
+from plugins.session_backend.services.clients import by_scope
 from PyQt5.QtCore import QObject, pyqtSignal
+
+from tests.main_window_source import method_module
 
 pytestmark = pytest.mark.ui
 
@@ -56,8 +58,8 @@ def _wait_idle_init(mw, qtbot) -> None:
 
 
 def test_team_load_creates_member_sessions(ui_app, qtbot, tmp_path, monkeypatch):
-    from plugins.tool_runtime.team import team_manager as tm_mod
-    from plugins.conversation_engine.core.conversation.service import ConversationService
+    from plugins.tool_backend.team import team_manager as tm_mod
+    from plugins.session_backend.core.conversation.service import ConversationService
     import plugins.qt_frontend.widgets.common_dialogs as dialogs_mod
 
     tm = ui_app["tm"]
@@ -133,9 +135,9 @@ def test_team_load_creates_member_sessions(ui_app, qtbot, tmp_path, monkeypatch)
         assert mw._current_agent == "plan"
 
         # 6) 工具 schema：成员会话暴露团队工具，普通会话不暴露
-        import plugins.conversation_engine.core.conversation.agent as agent_mod
-        from plugins.conversation_engine.core.conversation.agent import Agent
-        from plugins.tool_runtime.toolkit.registry import ToolRegistry
+        import plugins.session_backend.core.conversation.agent as agent_mod
+        from plugins.session_backend.core.conversation.agent import Agent
+        from plugins.tool_backend.toolkit.registry import ToolRegistry
 
         am = mw.backend.agent_manager
         for n in ("leader", "plan", "build", "review"):
@@ -149,7 +151,7 @@ def test_team_load_creates_member_sessions(ui_app, qtbot, tmp_path, monkeypatch)
                 {"type": "function", "function": {"name": "read", "description": "", "parameters": {}}},
             ]
 
-        monkeypatch.setattr("plugins.tool_runtime.toolkit.get_builtin_tools_schema", _fake_builtin_schema)
+        monkeypatch.setattr("plugins.tool_backend.toolkit.get_builtin_tools_schema", _fake_builtin_schema)
         monkeypatch.setattr(ToolRegistry, "team_only_tools", lambda self: {"team_manage", "team_send_message"})
 
         member_tools = {t["function"]["name"] for t in am.get_agent_tools_schema("plan", session_id=by_agent["plan"])}
@@ -201,9 +203,9 @@ def test_team_load_creates_member_sessions(ui_app, qtbot, tmp_path, monkeypatch)
 def test_team_role_permissions_do_not_leak_to_normal_sessions(ui_app, qtbot, tmp_path, monkeypatch):
     """团队会话的窗口级角色/权限不得泄漏到普通会话（切回存活 runner / 新建会话）。"""
     import plugins.qt_frontend.widgets.common_dialogs as dialogs_mod
-    from plugins.conversation_engine.core.conversation.agent import Agent
-    from plugins.conversation_engine.core.conversation.service import ConversationService
-    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.session_backend.core.conversation.agent import Agent
+    from plugins.session_backend.core.conversation.service import ConversationService
+    from plugins.tool_backend.team import team_manager as tm_mod
 
     tm = ui_app["tm"]
     mw = ui_app["chat_window"]
@@ -294,7 +296,7 @@ def test_team_role_permissions_do_not_leak_to_normal_sessions(ui_app, qtbot, tmp
         except Exception:
             pass
         tm_mod.TeamManager.reset_instance()
-        from plugins.conversation_engine.core.conversation.service import ConversationService
+        from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
 
@@ -302,7 +304,7 @@ def test_team_role_permissions_do_not_leak_to_normal_sessions(ui_app, qtbot, tmp
 def test_team_switch_new_chat_click_member_and_archive_reset(ui_app, qtbot, tmp_path, monkeypatch):
     """团队切换链路：新建会话不再 no-op、点 0 消息成员可切换、解散/归档清团队身份。"""
     import plugins.qt_frontend.widgets.common_dialogs as dialogs_mod
-    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.tool_backend.team import team_manager as tm_mod
 
     tm = ui_app["tm"]
     mw = ui_app["chat_window"]
@@ -376,7 +378,7 @@ def test_team_switch_new_chat_click_member_and_archive_reset(ui_app, qtbot, tmp_
         except Exception:
             pass
         tm_mod.TeamManager.reset_instance()
-        from plugins.conversation_engine.core.conversation.service import ConversationService
+        from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
 
@@ -388,7 +390,7 @@ def test_team_handoff_keeps_member_in_team(ui_app, qtbot, tmp_path, monkeypatch)
     TeamManager，导致交接把成员弹出当前团队（UI 脱离团队、旧成员仍留在表里）。
     """
     import plugins.qt_frontend.widgets.common_dialogs as dialogs_mod
-    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.tool_backend.team import team_manager as tm_mod
 
     mw = ui_app["chat_window"]
     _wait_idle_init(mw, qtbot)
@@ -460,7 +462,7 @@ def test_team_handoff_keeps_member_in_team(ui_app, qtbot, tmp_path, monkeypatch)
         except Exception:
             pass
         tm_mod.TeamManager.reset_instance()
-        from plugins.conversation_engine.core.conversation.service import ConversationService
+        from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
 
@@ -469,7 +471,7 @@ def test_team_restore_reuses_original_run_and_members(ui_app, qtbot, tmp_path, m
     """恢复团队会话必须复用原 run_id 与既有成员会话（不得在列表新建团队会话）。"""
     import plugins.qt_frontend.widgets.common_dialogs as dialogs_mod
     from unittest.mock import patch
-    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.tool_backend.team import team_manager as tm_mod
 
     mw = ui_app["chat_window"]
     _wait_idle_init(mw, qtbot)
@@ -508,7 +510,7 @@ def test_team_restore_reuses_original_run_and_members(ui_app, qtbot, tmp_path, m
         assert not tmgr.get_members(run_id=run_id)
         assert mw._team_run_id == ""
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar"):
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             mw._on_team_restore_requested(run_id)
         qtbot.wait(250)
 
@@ -538,7 +540,7 @@ def test_team_restore_reuses_original_run_and_members(ui_app, qtbot, tmp_path, m
         except Exception:
             pass
         tm_mod.TeamManager.reset_instance()
-        from plugins.conversation_engine.core.conversation.service import ConversationService
+        from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
 
@@ -550,7 +552,7 @@ def test_team_member_model_selection_isolated_and_persisted(ui_app, qtbot, tmp_p
     metadata["model"] 不落库；切走再切回按旧模型恢复 → 会话间模型不隔离。
     """
     import plugins.qt_frontend.widgets.common_dialogs as dialogs_mod
-    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.tool_backend.team import team_manager as tm_mod
     from types import SimpleNamespace
 
     tm = ui_app["tm"]
@@ -614,7 +616,7 @@ def test_team_member_model_selection_isolated_and_persisted(ui_app, qtbot, tmp_p
         except Exception:
             pass
         tm_mod.TeamManager.reset_instance()
-        from plugins.conversation_engine.core.conversation.service import ConversationService
+        from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
 
@@ -628,7 +630,7 @@ def test_team_restore_keeps_member_model_over_stale_runner(ui_app, qtbot, tmp_pa
     各成员模型选择丢失。
     """
     import plugins.qt_frontend.widgets.common_dialogs as dialogs_mod
-    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.tool_backend.team import team_manager as tm_mod
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -678,7 +680,7 @@ def test_team_restore_keeps_member_model_over_stale_runner(ui_app, qtbot, tmp_pa
             tmgr.leave_team(m["window_id"])
 
         # 构造 plan 的旧 runner（后台运行中 + 旧 metadata=model-a），模拟 runner.session 落后于 DB
-        from plugins.conversation_engine.core.conversation.chat_session import ChatSession as _CS
+        from plugins.session_backend.core.conversation.chat_session import ChatSession as _CS
 
         old_plan = _CS()
         old_plan.session_id = by_agent["plan"]
@@ -695,7 +697,7 @@ def test_team_restore_keeps_member_model_over_stale_runner(ui_app, qtbot, tmp_pa
 
         by_scope(mw._window_id).backend._session_runners[by_agent["plan"]] = _BusyRunner(old_plan)
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar"):
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             mw._on_team_restore_requested(run_id)
         qtbot.wait(250)
 
@@ -720,7 +722,7 @@ def test_team_restore_keeps_member_model_over_stale_runner(ui_app, qtbot, tmp_pa
         except Exception:
             pass
         tm_mod.TeamManager.reset_instance()
-        from plugins.conversation_engine.core.conversation.service import ConversationService
+        from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
 
@@ -733,7 +735,7 @@ def test_team_sync_active_keeps_db_members(ui_app, qtbot, tmp_path, monkeypatch)
     members / team_members 快照清理并删除邮箱目录。
     """
     import plugins.qt_frontend.widgets.common_dialogs as dialogs_mod
-    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.tool_backend.team import team_manager as tm_mod
     from types import SimpleNamespace
 
     tm = ui_app["tm"]
@@ -792,7 +794,7 @@ def test_team_sync_active_keeps_db_members(ui_app, qtbot, tmp_path, monkeypatch)
         except Exception:
             pass
         tm_mod.TeamManager.reset_instance()
-        from plugins.conversation_engine.core.conversation.service import ConversationService
+        from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
 
@@ -805,7 +807,7 @@ def test_team_new_task_fallback_leader(ui_app, qtbot, tmp_path, monkeypatch):
     移交等全部退化。
     """
     import plugins.qt_frontend.widgets.common_dialogs as dialogs_mod
-    from plugins.tool_runtime.team import team_manager as tm_mod
+    from plugins.tool_backend.team import team_manager as tm_mod
     from types import SimpleNamespace
 
     tm = ui_app["tm"]
@@ -862,6 +864,6 @@ def test_team_new_task_fallback_leader(ui_app, qtbot, tmp_path, monkeypatch):
         except Exception:
             pass
         tm_mod.TeamManager.reset_instance()
-        from plugins.conversation_engine.core.conversation.service import ConversationService
+        from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()

@@ -6,13 +6,15 @@ import hashlib
 import re
 import threading
 import unicodedata
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache
+from itertools import chain, islice
 
 AUTO_CHARS = 800
 AUTO_DAYS = 30
 AUTO_ENTRIES = 400
+_FULLWIDTH = re.compile(r"[\uff01-\uff5e]")
 _WORD = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*|[\u3400-\u9fff]+")
 _IGNORE = frozenset(
     "the and for are this that what how please with from can you should would have about "
@@ -24,6 +26,9 @@ _HISTORY = re.compile(r"之前|上次|当时|以前|历史|记录|回顾|日志|
 
 
 def _fold(text: str) -> str:
+    # 全角 ASCII 兼容分解后再规范化，避免中文标点令整段正文走慢速重组。
+    if not text.isascii():
+        text = _FULLWIDTH.sub(lambda m: chr(ord(m[0]) - 0xFEE0), text)
     return unicodedata.normalize("NFKC", text).casefold()
 
 
@@ -119,25 +124,33 @@ def _active_records(manager, aid, version):
     return tuple(global_records(manager.memory_state(aid)))
 
 
-@lru_cache(maxsize=48)
-def _recent_day(store, path, version):
-    raw, distilled = store.daily_contents(path)
-    entries = store.parse_daily_entries(raw)
-    return tuple(_log_records(path.stem, entries, distilled, AUTO_ENTRIES))
+_recent = OrderedDict()
+_manual = OrderedDict()
 
 
-def _log_records(day, entries, distilled, limit):
-    for pos in range(len(entries) - 1, max(-1, len(entries) - limit - 1), -1):
-        entry = entries[pos]
-        label = f"{day} #{pos + 1} p{pos // 20 + 1}"
-        if distilled:
-            label += " 已归档"
-        title = entry["summary"] if entry["body"] else ""
-        text = entry["body"] or entry["summary"]
-        level = entry["level"]
-        if level:
-            label += f" {level}"
-        yield Record("daily", label, text, title, stamp=f"{day}.{pos:09d}")
+def _cached(cache, key, version, limit, read):
+    # 同一键只留当前版本。读取、分词和打分不能占用会话锁。
+    with _lock:
+        if (hit := cache.get(key)) and hit[0] == version:
+            cache.move_to_end(key)
+            return hit[1]
+    result = read()
+    with _lock:
+        cache[key] = version, result
+        cache.move_to_end(key)
+        if len(cache) > limit:
+            cache.popitem(last=False)
+    return result
+
+
+def _log_record(day, pos, entry, distilled):
+    label = f"{day} #{pos + 1} p{pos // 20 + 1}"
+    if distilled:
+        label += " 已归档"
+    if level := entry["level"]:
+        label += f" {level}"
+    title = entry["summary"] if entry["body"] else ""
+    return Record("daily", label, entry["body"] or entry["summary"], title, stamp=f"{day}.{pos:09d}")
 
 
 def log_by_ref(store, wd, aid, ref):
@@ -147,31 +160,69 @@ def log_by_ref(store, wd, aid, ref):
     if not store.is_date_name(day):
         return None
     raw, distilled = store.daily_contents(store.daily_path(wd, aid, day))
-    entries = store.parse_daily_entries(raw)
-    n = int(number)
-    if n < 1 or n > len(entries):
-        return None
-    return next(_log_records(day, entries[:n], distilled, 1))
+    pos = int(number) - 1
+    block = next(islice(store._daily_blocks(raw), pos, pos + 1), None)
+    return _log_record(day, pos, store._parse_entry(block), distilled) if block else None
 
 
-def _logs(store, wd, aid, auto):
+def _day_records(store, path, limit, terms):
+    raw, distilled = store.daily_contents(path)
+    if terms:
+        # 仅纯词法查询可跳过整天。关系证据和语义命中未必包含关键词。
+        folded = _fold(raw)
+        if not any(term in folded for term in terms):
+            return
+    # 从头编号，自动召回只解析最后一批，避免为一天数万条日志创建全部字典。
+    for pos, block in reversed(deque(enumerate(store._daily_blocks(raw)), maxlen=limit)):
+        yield _log_record(path.stem, pos, store._parse_entry(block), distilled)
+
+
+def _logs(store, wd, aid, auto, terms=()):
     dates = store.daily_dates(wd, aid)
     if auto:
         dates = dates[-AUTO_DAYS:]
     left = AUTO_ENTRIES
     for date in reversed(dates):
-        path = store.daily_path(wd, aid, date)
-        if auto:
-            version = store.memory_fingerprint(path), store.memory_fingerprint(store.distilled_daily_path(path))
-            rows = _recent_day(store, path, version)
-            yield from rows[:left]
-            left -= len(rows)
-            if left <= 0:
-                break
-        else:
-            raw, distilled = store.daily_contents(path)
-            entries = store.parse_daily_entries(raw)
-            yield from _log_records(date, entries, distilled, len(entries))
+        path = store.daily_path(wd, aid, date).absolute()
+        if not auto:
+            yield from _day_records(store, path, None, terms)
+            continue
+        rows = _cached(
+            _recent,
+            (store, path),
+            store._daily_version(path),
+            48,
+            lambda path=path: tuple(_day_records(store, path, AUTO_ENTRIES, ())),
+        )
+        yield from rows[:left]
+        left -= len(rows)
+        if left <= 0:
+            break
+
+
+def _weighted(score, record, weights):
+    delta = weights.get(record.binding_key.hex(), 0) if weights else 0
+    return max(1, score + delta), record
+
+
+def _manual_logs(store, wd, aid, needle, terms, weights):
+    """重复查询只复用日志前 12 名。每次复核归档和补记，不缓存问题原文。"""
+
+    def read():
+        hits = []
+        for row in _logs(store, wd, aid, False, terms):
+            if score := _match(row, needle, terms, False):
+                hits.append(_weighted(score, row, weights))
+                if len(hits) > 200:
+                    hits = _top(hits, 40)
+        return _top(hits, 12)
+
+    folder = store.project_dir(wd, aid).absolute()
+    stamps = sorted((file.name, store._log_stamp(file)) for file, _, _ in store.daily_files(wd, aid))
+    if not stamps:
+        return ()
+    version = _digest(repr(stamps)), weights
+    return _cached(_manual, (store, folder, _digest(needle)), version, 8, read)
 
 
 @dataclass
@@ -281,11 +332,10 @@ def _rank(manager, aid, workdir, query, *, auto, limit, version=""):
 
     def add(score, record):
         if score:
-            delta = weights.get(record.binding_key.hex(), 0) if weights else 0
-            ranked.append((max(1, score + delta), record))
+            ranked.append(_weighted(score, record, weights))
 
     def hybrid(row, score):
-        if sim := dense.get(row.key):
+        if dense and (sim := dense.get(row.key)):
             if not score:
                 row = replace(row, note=f"语义相似 {sim:.2f}")
             score += round(20 * sim)
@@ -326,11 +376,15 @@ def _rank(manager, aid, workdir, query, *, auto, limit, version=""):
             add(score, replace(target, note=path))
             evidence.update((token, target) for token in bindings[target.key]["evidence"].values())
 
-    if workdir and (not auto or (not conflict and ((not ranked and not inactive_match) or history))):
+    if workdir and not auto and not (semantic.configured() or replaced or evidence):
+        ranked.extend(_manual_logs(store, workdir, aid, needle, terms, weights))
+    elif (
+        workdir
+        and (terms or evidence)
+        and (not auto or (not conflict and ((not ranked and not inactive_match) or history)))
+    ):
         logs = _logs(store, workdir, aid, auto)
         if semantic.configured() and terms:
-            from itertools import chain, islice
-
             recent = list(islice(logs, AUTO_ENTRIES))
             dense = semantic.scores(needle, recent, auto)
             logs = chain(recent, logs)
@@ -397,10 +451,11 @@ def search(manager, aid, workdir, query, *, session_id="", limit=6, track_id="",
             lines.append("以下全局条目的旧版已失效，勿沿用，按需重新读取：" + "、".join(changed[:10]))
             for ref in changed:
                 del session.active[ref]
-        if session.project is not None and session.project != _digest(project):
+        revision = _digest(project)
+        if session.project is not None and session.project != revision:
             lines.append("项目记忆已更新，旧约定需重新核对。")
             session.shown.clear()
-        session.project = _digest(project)
+        session.project = revision
         remaining -= sum(len(line) + 1 for line in lines)
         for record in rows:
             if record.display_key in session.shown or (

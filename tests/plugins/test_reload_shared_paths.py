@@ -7,7 +7,7 @@ import threading
 import pytest
 
 from drifox_zero.contracts.manifest_schema import validate_manifest
-from plugins.tool_runtime.loaders import plugin_tool_loader
+from plugins.tool_backend.loaders import plugin_tool_loader
 from tools.eol_guard import write_text_keep_eol
 
 
@@ -44,6 +44,25 @@ def test_shared_code_uses_longest_directory_and_component_union(plugin_reload_ho
     assert emit("core/api.py", "ui/theme.css") == [("probe", "ui"), ("probe", "tools")]
     assert emit("core2/api.py", "README.md", "core/stats.json") == []
     assert emit("core/api.py", ".drifox-plugin/plugin.json") == [("probe", "__manifest__")]
+
+
+def test_shared_ui_assets_refresh_only_the_declared_view(plugin_reload_host):
+    root = _setup(plugin_reload_host)
+    pm, svc = plugin_reload_host
+    plugin = pm.get_plugin("probe")
+    paths = plugin.manifest["reload_paths"]
+    paths["core/theme.json"] = ["ui"]
+    paths["core/private"] = ["tools"]
+    seen = []
+    svc._hot_reload_requested.connect(lambda name, c: seen.append((name, c)))
+    index = svc._build_plugin_path_index()
+    for path in ("core/views/style.qss", "core/script.JS", "core/image.svg", "core/theme.json"):
+        assert svc._emit_precise_known_changes([(2, str(root / path))], index)
+    assert seen == [("probe", "ui")] * 4
+    seen.clear()
+    for path in ("core/stats.json", "core/private/style.css", "core2/body.html", "core/secret.env"):
+        svc._emit_precise_known_changes([(2, str(root / path))], index)
+    assert not seen
 
 
 def test_invalid_shared_paths_cannot_route_control_events():
@@ -108,7 +127,7 @@ def test_prepared_tool_rechecks_runtime_ownership(plugin_reload_host, monkeypatc
 
 
 def test_shared_change_refreshes_a_registered_tool(plugin_reload_host, monkeypatch):
-    from plugins.tool_runtime.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     pm, svc = plugin_reload_host
     root = _setup(plugin_reload_host)
@@ -184,3 +203,67 @@ def test_watcher_skips_only_proven_identical_shared_source(plugin_reload_host, m
     write_text_keep_eol(path, "value = 1")
     emit(1)
     assert seen == ["services"] * 3 and notes == ["probe"] * 3
+
+
+def test_bundled_python_sources_are_routed_to_services(plugin_reload_host, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from drifox_zero.distribution import bundled
+    from plugins.extension_host import reload_events
+
+    pm, _ = plugin_reload_host
+    root = Path(__file__).resolve().parents[2] / "plugins"
+    for name, manifest in bundled().items():
+        folder = root / name
+        data, _ = validate_manifest(manifest)
+        plugin = SimpleNamespace(name=name, path=folder, manifest=data, components={"services": True})
+        monkeypatch.setattr(pm, "get_plugin", lambda key, current=plugin: current)
+        paths = [
+            file
+            for file in folder.rglob("*.py")
+            if file != folder / "__init__.py"
+            and not set(file.relative_to(folder).parts) & {"tests", "deps", "__pycache__"}
+        ]
+        if not paths:
+            continue
+        events = [(2, str(path)) for path in paths]
+        groups, unknown = reload_events.partition(events, reload_events.PathIndex([plugin], None))
+        assert not unknown
+        assert set(groups[name].get("services", [])) == set(events), name
+        if name == "tool_backend":
+            config = (2, str(folder / ".lsp.json"))
+            source = (2, str(folder / "lsp/lsp_client.py"))
+            groups, _ = reload_events.partition([config, source], {folder: name})
+            assert groups[name] == {"lsp": [config], "services": [source]}
+
+
+def test_ordinary_shipped_plugins_route_their_shared_python_modules(plugin_reload_host, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from drifox_zero.kernel import KNOWN_COMPONENTS
+    from plugins.extension_host import reload_events
+
+    pm, _ = plugin_reload_host
+    root = Path(__file__).resolve().parents[2] / "plugins"
+    for manifest in root.glob("*/.drifox-plugin/plugin.json"):
+        data, _ = validate_manifest(json.loads(manifest.read_bytes()))
+        if data.get("system_services"):
+            continue
+        folder = manifest.parent.parent
+        shared = [
+            (2, str(file))
+            for file in folder.rglob("*.py")
+            if file != folder / "__init__.py"
+            and file.relative_to(folder).parts[0] not in KNOWN_COMPONENTS
+            and not set(file.relative_to(folder).parts) & {"tests", "deps", "assets", "__pycache__"}
+        ]
+        if not shared:
+            continue
+        name = data["name"]
+        plugin = SimpleNamespace(name=name, path=folder, manifest=data, components=data.get("components", {}))
+        monkeypatch.setattr(pm, "get_plugin", lambda key, current=plugin: current)
+        groups, unknown = reload_events.partition(shared, reload_events.PathIndex([plugin], None))
+        assert not unknown
+        assert {event for batch in groups[name].values() for event in batch} == set(shared), name

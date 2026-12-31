@@ -5,7 +5,7 @@
 回答，旧逻辑把带 tool_calls 的消息整条剔除，引用后只剩用户第一条问题。
 """
 
-from plugins.conversation_engine.core.context.session_reference import condense_history_session
+from plugins.context_pipeline.core.context.session_reference import condense_history_session
 
 
 def _call(name: str, arguments):
@@ -94,7 +94,7 @@ def test_plain_dialog_unchanged():
 
 
 def test_multipart_excerpt_keeps_whitespace_at_boundaries():
-    from plugins.conversation_engine.core.context.session_reference import _content_to_text
+    from plugins.context_pipeline.core.context.session_reference import _content_to_text
 
     for size in (0, 1, 1598, 1599, 1600, 1601, 3200):
         for tail in ("", " \n ", "🦊", "  \t末尾", "空白\n" * 500):
@@ -113,7 +113,7 @@ def test_multipart_excerpt_keeps_whitespace_at_boundaries():
 
 
 def test_reference_hint_whitespace_and_ellipsis():
-    from plugins.conversation_engine.core.context.session_reference import _tool_args_hint
+    from plugins.context_pipeline.core.context.session_reference import _tool_args_hint
 
     for text in ("ab  cd\tEF" * 800, " " * 500 + "短命令", "🦊" * 60 + " \n", "a" * 60 + "\n\n后续"):
         flat = " ".join(text.split())

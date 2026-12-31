@@ -22,19 +22,19 @@
 ### 决策树：何时用哪一层
 
 ```
-需要往侧边栏/输入区/菜单加一条？           → 条目级（register_sidebar_item 等）
-需要替换某区域（消息卡片/输入区）整套实现？ → 模块级（register_ui_module）
-需要提供完整的非对话主页面（看板/仪表盘）？  → 页面级（register_workspace_page）✓ 本期
+需要往侧边栏/输入区/菜单加一条？           → 条目级（sidebar 等）
+需要替换某区域（消息卡片/输入区）整套实现？ → 模块级（module）
+需要提供完整的非对话主页面（看板/仪表盘）？  → 页面级（workspace:page）✓ 本期
 ```
 
 | 场景 | 推荐层级 | 说明 |
 |---|---|---|
-| 加一个浮动设置卡片 | 条目级 | `register_floating_card` |
-| 在侧边栏加一个图标入口 | 条目级 | `register_sidebar_item` |
-| 给消息卡片加自定义按钮 | 条目级 | `register_input_button` |
-| 替换整个消息渲染逻辑 | 模块级 | `register_ui_module("message_card", ...)` |
-| 做一个独立的"看板"页面 | **页面级** | `register_workspace_page` |
-| 做一个"数据库浏览器"主页面 | **页面级** | `register_workspace_page` |
+| 加一个浮动设置卡片 | 条目级 | `card:floating` |
+| 在侧边栏加一个图标入口 | 条目级 | `sidebar` |
+| 给消息卡片加自定义按钮 | 条目级 | `toolbar:input` |
+| 替换整个消息渲染逻辑 | 模块级 | `module · "message_card", ...` |
+| 做一个独立的"看板"页面 | **页面级** | `workspace:page` |
+| 做一个"数据库浏览器"主页面 | **页面级** | `workspace:page` |
 
 ---
 
@@ -44,17 +44,23 @@
 
 按住窗口顶行的空白处或会话标题可拖动窗口，双击可在最大化与还原之间切换。在会话标题行右端的「⋯」中选择「重命名会话」可打开行内编辑框。有消息的会话在中栏顶部显示项目和可编辑的会话标题。Windows 上，工作台开关和最小化、最大化、关闭按钮沿用左栏折叠开关的主题图标与圆角悬停样式，整个按钮区域都可以点击。工作台收起时，「⋯」位于工作台开关左侧。展开工作台后，「⋯」随会话标题留在中栏右端，右栏在窗口按钮下方显示工作台页签和内容。工作台展开和收起时，消息都可以滚过会话标题，在渐变下方透出。左右拖动左侧分隔条时，左栏页签随可用宽度切换图标和文字，会话标题和渐变同步贴合中栏边缘。
 
-插件沿用 `register_titlebar_tab` 或 `primary_entry.kind="titlebar"` 注册入口。页签优先采用入口的 `icon_path`，缺省时使用插件清单中的当前主题图标。
+插件沿用 `titlebar:tab` 或 `primary_entry.kind="titlebar"` 注册入口。页签优先采用入口的 `icon_path`，缺省时使用插件清单中的当前主题图标。
 
 Windows 上，内置左侧卡片的标题行可按住拖动主窗口，双击切换最大化和还原。标题栏按钮仍支持单击，拖动超过系统阈值时会取消按钮点击。
 
-展开侧栏后，点击「新建对话」旁的放大镜即可搜索会话，也可以从「⋯」进入。输入关键词后按 Enter 打开匹配会话，按 Esc 退出搜索。项目还没有会话时，点击「在此项目中新建会话」即可在该项目下开始对话。
+展开侧栏后，点击「新建对话」旁的放大镜即可搜索会话，也可以从「⋯」进入。输入关键词后按 Enter 打开匹配会话，按 Esc 退出搜索。浅色空心文件夹表示项目暂无会话。将鼠标移到项目名上，点击右侧的「新建会话」即可开始对话。右键项目，在「更多操作」中可归档聊天或移除项目。
 
 左侧会话列表的折叠状态和宽度由整个窗口共享。右侧工作台按会话记住展开状态、选中的页签以及手动拖出的宽度。新会话使用标准宽度，窗口暂时变窄不会改写记忆。新会话沿用最近一次手动开关工作台的偏好，首次使用默认收起。
+
+将本地文件拖到对话区的任意位置，包括欢迎页、消息和两侧留白。看到「松开即可添加附件」后放下，文件会加入当前草稿。左侧历史列表和右侧工作台不接收对话附件。
+
+将文件夹拖到左侧历史会话列表，看到「松开新建项目」后放下，即可打开「创建项目」窗口。首个文件夹会填入项目名称并设为主工作区，其他文件夹会列为附加工作区。确认后才创建项目，取消会保留原对话和草稿。
 
 输入框会根据可用宽度和字号切换长短提示，放宽窗口后恢复完整提示。给团队成员发消息时，输入框固定显示收件人，长名称只在显示时省略中间部分。
 
 首次发送时如果还没有配置供应商，点击提示中的「添加供应商」即可打开模板页。如果已有供应商但尚未选定模型，点击「选择模型」即可查找模型。支持用空格分隔供应商名和模型名进行组合搜索。返回聊天后会保留草稿和附件，确认后再手动发送。
+
+主窗口重建后，全局设置卡由当前窗口重新创建。Bot 缺少模型时，点「配置供应商」打开设置，再点「返回对话」回到草稿。选好模型后仍需手动发送。
 
 欢迎页可选「稍后设置」。选择「添加供应商」后，可以按账号登录、API Key 或编程套餐筛选现有模板。没有匹配项时，点「在全部模板中搜索」保留原关键词。系统设置可用 ↑、↓ 浏览搜索结果，按回车才会切换页面。搜索「自动归档」「对话字体」「文件黑名单」等具体设置时，会自动展开分组，滚动到目标行并短暂高亮。独立供应商卡片支持 Tab 聚焦和回车、空格确认，按住鼠标移出卡片再松开可取消。
 
@@ -62,7 +68,9 @@ Windows 上，内置左侧卡片的标题行可按住拖动主窗口，双击切
 
 欢迎页「更新」加载失败时，可直接点「重新加载」。过期的版本说明在重试期间仍可阅读，输入草稿会保留。
 
-工作台「分享记录」支持用空格组合标题、项目名、日期和格式，按 Esc 清空搜索并返回原位置。筛选时隐藏「清空全部记录」。删除前会核对确认时的记录，如果目标已变化，请刷新后重试。删除记录会保留本地文件，已分享的链接需另行撤销。
+历史会话列表平时把行宽留给标题。指针停在会话上时显示可用操作，拖动分栏时操作按钮和状态标记贴紧右侧，移开后标题恢复原宽度。
+
+工作台「分享记录」显示文件名，悬停可查看完整路径。「定位」在文件夹中选中文件，「复制路径」复制本地路径，「复制链接」复制分享地址。文件移走后，有链接的记录可重新下载。搜索支持粘贴链接，也可用空格组合标题、文件名、项目名、日期、格式和「有链接」。按 Esc 清空搜索并返回原位置。筛选时隐藏「清空全部记录」。删除前会核对确认时的记录，如果目标已变化，请刷新后重试。删除记录会保留本地文件，已分享的链接需另行撤销。
 
 工作台开始页与「插件扩展」都可以用空格分隔关键词，组合搜索插件名称和插件 ID，顺序不限。开始页上所有插件都被隐藏时，点击「选择要显示的插件」即可逐个恢复。
 
@@ -124,7 +132,7 @@ Qt 标注记录控件类型、层级、同级序号、对象名和范围，可�
 
 在「插件扩展」里，悬停或点击卡片下方的「位置」即可展开选项。指向选项时会预览布局，点击才会移动。也可以右键选择位置，或长按卡片直接拖到目标位置。布丁这类独立窗口能移入主窗，选择「弹出」可回到原窗口。浏览器入口每次创建新标签页，拖动入口只指定新页的位置，要移动已经打开的网页，请拖网页顶部的抓手。
 
-侧栏项通过 `register_sidebar_item(..., card_id=...)` 绑定同一插件的卡片。可以同时传 `on_click`，单击运行自定义回调，拖动直接定位卡片。启动器通过 `metadata.launcher_command` 注册同插件命令，拖放时该命令同步创建的第一个前台工作台页签会停靠到目标位置。没有绑定页面的操作入口显示「点击执行」，拖动不会触发操作。
+侧栏项通过 `sidebar · ..., card_id=...` 绑定同一插件的卡片。可以同时传 `on_click`，单击运行自定义回调，拖动直接定位卡片。启动器通过 `metadata.launcher_command` 注册同插件命令，拖放时该命令同步创建的第一个前台工作台页签会停靠到目标位置。没有绑定页面的操作入口显示「点击执行」，拖动不会触发操作。
 
 普通插件也能拖到「输入框上方」，与输入框下方的底部停靠区分开。普通插件沿用原实例，按会话记住是否显示。原本注册在输入框上方的插件仍按会话分别保留编辑内容。来自独立窗口的插件可拖到顶部「关闭」右侧的「独立窗口」按钮返回。独立窗口和原生输入框插件也可按 Home 返回原位。内置的 `/` 命令、`@` 文件提示和嵌在消息里的控件跟随原界面。
 
@@ -140,11 +148,14 @@ Qt 标注记录控件类型、层级、同级序号、对象名和范围，可�
 
 ```python
 def register_ui(registry):
-    registry.register_floating_card(
-        "my-plugin", "file-tree", FileTreeWidget,
-        container=ContainerType.LEFT,  # 仅 LEFT/RIGHT 生效
+    registry["ui.slots"](
+        "register",
+        slot="card:floating",
+        entry_id="file-tree",
+        widget_class=FileTreeWidget,
+        container=ContainerType.LEFT,
         title="文件树",
-        metadata={"stack": True},      # ← 关键：声明停靠区堆叠
+        metadata={"stack": True},
     )
 ```
 
@@ -187,15 +198,16 @@ def register_ui(registry):
 from drifox_zero.sdk import WorkspacePageInfo
 
 def register_ui(registry):
-    registry.register_workspace_page(
-        plugin_name="my-plugin",
-        page_id="kanban",            # 唯一 ID（同时作为命令名）
-        title="看板",                 # 侧边栏入口文本
-        widget_class=KanbanPage,     # 页面 widget 类
-        icon_path="icons/kanban.svg", # 深色主题图标（可选）
-        icon_light_path="icons/kanban-light.svg",  # 浅色主题图标（可选）
-        order_hint=500,              # 排序权重（小者在前；系统 <100，插件默认 500）
-        metadata={"hide_sidebar": False},  # True 时不进入侧边栏入口
+    registry["ui.slots"](
+        "register",
+        slot="workspace:page",
+        entry_id="kanban",
+        title="看板",
+        widget_class=KanbanPage,
+        icon_path="icons/kanban.svg",
+        icon_light_path="icons/kanban-light.svg",
+        order_hint=500,
+        metadata={"hide_sidebar": False},
     )
 ```
 
@@ -226,9 +238,30 @@ class KanbanPage(QWidget):
 `order_hint` 升序 → 同 `order_hint` 按注册顺序。例如：
 
 ```python
-registry.register_workspace_page("system", "chat", "对话", ChatPage, order_hint=10)
-registry.register_workspace_page("plugin-a", "kanban", "看板", KanbanPage, order_hint=500)
-registry.register_workspace_page("plugin-b", "docs", "文档", DocsPage, order_hint=500)
+registry["ui.slots"](
+    "register",
+    slot="workspace:page",
+    entry_id="chat",
+    title="对话",
+    widget_class=ChatPage,
+    order_hint=10,
+)
+registry["ui.slots"](
+    "register",
+    slot="workspace:page",
+    entry_id="kanban",
+    title="看板",
+    widget_class=KanbanPage,
+    order_hint=500,
+)
+registry["ui.slots"](
+    "register",
+    slot="workspace:page",
+    entry_id="docs",
+    title="文档",
+    widget_class=DocsPage,
+    order_hint=500,
+)
 ```
 
 输出顺序：`chat, kanban, docs`（系统在前，插件按注册序 tiebreak）。
@@ -275,8 +308,14 @@ class KanbanPage(QWidget):
 
 
 def register_ui(registry):
-    registry.register_workspace_page(
-        "workspace-demo", "kanban", "看板", KanbanPage, order_hint=10, icon_path=""
+    registry["ui.slots"](
+        "register",
+        slot="workspace:page",
+        entry_id="kanban",
+        title="看板",
+        widget_class=KanbanPage,
+        order_hint=10,
+        icon_path="",
     )
 ```
 
@@ -292,7 +331,7 @@ def register_ui(registry):
 
 ## 5. FAQ
 
-### 何时用 `register_floating_card` vs `register_workspace_page`？
+### 何时用 `card:floating` vs `workspace:page`？
 
 | 场景 | 用 | 理由 |
 |---|---|---|
@@ -318,7 +357,7 @@ def register_ui(registry):
 不能（设计约束）。系统卡互斥逻辑零改动是三期强约束（`docs/superpowers/plans/2026-08-23-ui-dock-workspace-phase3.md` Global Constraints 第一条）。如需多卡堆叠在 TOP/BOTTOM，改用 LEFT/RIGHT 容器。
 ## 差异审阅临时标签
 
-插件调用 `register_card_inline_panel` 时传入 `title` 和可选的主题图标名 `icon`，宿主会创建统一标题、右对齐摘要、折叠箭头和高度动画。内容控件可以是普通 Qt 控件，挂载接口返回插件自己的内容控件，历史数据也回填到这个控件。省略 `title` 的已有插件继续使用原布局。
+插件调用 `message:inline` 时传入 `title` 和可选的主题图标名 `icon`，宿主会创建统一标题、右对齐摘要、折叠箭头和高度动画。内容控件可以是普通 Qt 控件，挂载接口返回插件自己的内容控件，历史数据也回填到这个控件。省略 `title` 的已有插件继续使用原布局。
 
 ```python
 from PyQt5.QtCore import pyqtSignal
@@ -335,7 +374,14 @@ class ReportPanel(QLabel):
         self.setText(text)
         self.summaryChanged.emit()
 
-registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title="报告", icon="Search")
+registry["ui.slots"](
+    "register",
+    slot="message:inline",
+    entry_id="my-report",
+    widget_class=ReportPanel,
+    title="报告",
+    icon="Search",
+)
 ```
 
 宿主在挂载、主题刷新及收到 `summaryChanged()` 时读取可选的 `panel_summary()`。可返回纯文本，或返回含 `html` 和无障碍纯文本 `description` 的字典。富文本中的动态文本由插件转义。历史加载器首次创建的标准面板默认收起，后续数据刷新保留用户的展开状态。
@@ -346,7 +392,9 @@ registry.register_card_inline_panel("my-plugin", "my-report", ReportPanel, title
 - **撤销** 打开还原预览，确认后只还原勾选的文件，保留聊天记录。文件已被后续修改、缺少后置快照，或旧备份无法区分新建与原有空文件时，可跳过该文件。
 - **快速审查** 将这些文件的统一差异交给当前会话的 `code-reviewer` 子代理，最多传入 60,000 个字符。
 
-插件订阅 UI 事件 `assistant_card.tool_result`（`host, card, tool_call_id, tool_name`）和 `assistant_card.restored`（`host, card, messages`），并注册卡片内嵌面板与回复右键菜单。卸载时摘除已显示的更改栏并取消订阅。
+Fox 的原生写入、编辑和批量编辑在文件提交前保存前后快照。流式回复每收到一次工具结果，更改栏就按窗口、会话和本卡调用 ID 从后台读取记录，在界面进程的线程池中计算净变化。同一文件改回原样后不再列出。旧回复中只有工具差异的文件仍可查看和审查，增删行数按次累计，无法撤销。混合清单中的撤销操作只包含有快照的文件。
+
+插件订阅 UI 事件 `assistant_card.tool_result`（`host, card, tool_call_id, tool_name`）和 `assistant_card.restored`（`host, card, messages`），并注册卡片内嵌面板与回复右键菜单。切回仍在生成的会话时，`assistant_card.restored` 携带 `streaming=True` 和正文使用的本轮完整消息。更改栏按调用 ID 合并切走前、后台执行和切回后的编辑，保留已有面板的展开状态。卸载时摘除已显示的更改栏并取消订阅。
 
 输入 `/diff` 可以审阅本会话记录过的文件从首次编辑到当前磁盘内容的改动。从工具卡或回复卡打开「查看差异」，右侧工作台会展开「差异审阅」。在「工作树 → 回合改动」中选好文件后，点「在右侧审阅」可打开所选回合的快照。相同会话重复打开同一份报告会回到原标签，点标签上的 × 可关闭。
 
@@ -479,8 +527,11 @@ HTTP(S) 页面可用 `back()`、`forward()` 以及 `history().canGoBack() / canG
 项目绑定多个目录后，文件树、工作树管理页和输入区分支菜单都会显示工作区选择器。主目录标有「主」，同名目录按绑定顺序编号。展开菜单后可搜索目录名或路径。长路径中间省略，悬停可查看完整路径。单目录、临时会话与独立工作树沿用单目录视图。
 
 - **文件树** 切换视图只改变浏览、搜索和文件操作的根目录。外部打开文件时优先定位到包含它的最深工作区。引用其他目录的代码时以会话主目录为基准，主目录之外的文件使用绝对路径。
+- **目录吸顶** 滚动文件树时，顶部最多保留 5 层已展开的目录。空间不足时优先保留离当前文件最近的目录，只显示完整行。点击箭头可折叠目录，点击名称可定位。吸顶区域和列表共用固定的容器高度，切换目录层级时保持列表的屏幕位置。
 - **新建文件** 点击文件树顶栏的「＋」可在当前工作区根目录新建文件或文件夹。需要指定子目录时，右键该目录选择新建。空目录也能直接点击居中的新建按钮。创建成功后会定位并选中新项。如果文件树默认隐藏了它，或当前筛选条件把它排除在外，界面会给出提示。遇到重名或无写入权限时会说明原因，并保留原文件。
-- **按文件名筛选** 点击放大镜，或在文件树内按 ⌘F（Windows 和 Linux 为 Ctrl+F）。用 ↑↓ 选择匹配项，回车在应用内预览文件或展开目录。无法预览的文件只会被选中，可右键选择打开方式。按 Esc 退出筛选。刷新或收到目录变更后会重新匹配当前关键词。
+- **搜索文件或路径** 点击放大镜，或在文件树内按 ⌘F（Windows 和 Linux 为 Ctrl+F）。输入文件名、路径片段（如 `file-tree/ui/prev`）或用空格组合目录名和文件名（如 `file-tree preview`）。默认选中首项，输入框显示当前位置和匹配总数，下方显示相对路径。点击查找栏的上、下箭头或按 ↑↓ 可循环切换，回车在应用内预览文件或展开目录。无法预览的文件可右键选择打开方式。右键「在文件树中定位」可退出搜索并保留目标。清空输入、按 Esc 或点击关闭会恢复搜索前的展开、选中和滚动位置。刷新或收到目录变更后会重新匹配当前关键词。
+- **编辑和保存文本** 文件树预览保留原编码、已有行的混合换行及不换行空格。内容截断或解码有损时只允许预览。外部修改需要确认，确认期间文件再次改变或页面切换会中止保存。保存先写入同目录的临时文件，提交失败时可以留在编辑器内重试。
+- **媒体预览** GIF 在图片视图中逐帧播放，支持缩放和拖动。隐藏预览时暂停，切换文件时释放解码器。GIF 和静图共用 50 MiB 文件大小上限。空的音视频文件会提示 0 字节，跳过解码。WebM、MP4 等视频打开时不会自动播放，后台提取封面，开头是黑场时尝试后续帧。点击画面或按空格可播放或暂停，播放结束后恢复封面。封面提取依赖 macOS 原生解码或本机 FFmpeg，取不到封面时仍可点击播放。播放使用 Qt 播放器，支持的编码取决于系统媒体服务。Windows 和 macOS 在 Qt 场景中绘制视频，避免原生视频子窗口影响主界面点击。发行包需显式收集 `PyQt5.QtMultimedia` 和 `PyQt5.QtMultimediaWidgets`。
 - **项目抽屉的分支菜单** 可按名称搜索当前工作区的本地分支。文件夹图标表示已有工作树，点击进入对应目录，勾选标记表示当前工作树。分支图标表示尚未检出的本地分支，在主仓库里点击或按回车可原地切换，无需新建工作树。切换成功后，抽屉上的分支名随即更新，尚未发送消息的新建对话也会同步。在子工作树里可以查看和搜索这些分支，切换前请先回到主仓库。
 - **工作树** 选择工作区后查看该目录的仓库、分支和回合改动。更换附加目录、创建或切换其工作树只替换对应绑定，其他目录顺序和会话工作目录不变。主目录不是 Git 仓库时仍可从「工作区」进入分支菜单。
 - **工具** `manage_worktree` 的 `list` 和 `create` 可传 `path` 指定工作区。`switch` 使用目标工作树路径，项目级切换按仓库匹配绑定，遇到多个候选时请使用管理页明确选择。仍绑定的附加工作树不能通过工具删除。`scope=session` 仍只切换发起会话。
@@ -488,6 +539,10 @@ HTTP(S) 页面可用 `back()`、`forward()` 以及 `history().canGoBack() / canG
 UI 插件可通过 SDK 的 `WorkspaceSelector.roots(project, root, backend, host)` 获取当前会话可见目录，再用 `set_paths(project, paths)` 更新选择器。工具通过注册元数据 `project_workspaces=True` 按需接收发起会话的 `project` 和可选的 `additional_workspaces`。只编辑附加目录也会触发 `on_project_changed`，此时主目录路径可能保持不变。
 
 ## 桌面操作与数据保护
+
+### 本地时间提醒
+
+定时任务的 `fire_at` 按本地时钟解析。只给时分时选择下一次出现的时刻。在夏令时回拨期间，同一时刻可能出现两次，选择尚未过去的第一次。若目标落入跳时产生的空档，会提示重新选时间。按秒延迟和循环任务仍按实际经过的时间计算。
 
 ### 提示与下一步操作
 
@@ -505,7 +560,11 @@ UI 插件可通过 SDK 的 `WorkspaceSelector.roots(project, root, backend, host
 
 偏好同步发生冲突时，本地版本逐次保存在同步记录旁的 `conflicts` 目录。无法保存备份时停止合并，检查目录权限和剩余空间后重试。
 
-在设置中点供应商可设为默认。已打开的对话保留各自的选择，切换当前对话需点击输入框下方的模型名称。服务地址与 API Key 同时重复时，保存窗口提示已有的配置名，不展示密钥。保存被拒绝后保留原配置 ID，连续提交同一份草稿也不能覆盖其他配置。
+在设置的供应商列表中，未搜索时点击一行可设为默认。搜索后点击结果进入编辑，切换默认供应商请点「设为默认」。供应商名与模型名可以用空格组合，按回车可打开唯一匹配项，有多个结果时先聚焦首项。搜索命中模型时，编辑页直接定位到对应模型。无结果时可沿用关键词搜索供应商模板。按 Esc 清空搜索。
+
+编辑页用「显示停用的模型」可以取消「仅启用」筛选。「手动添加模型」会带入搜索词，核对后按回车添加。表单滚动时保留顶部操作区，视口不足 400 像素高时让出空间。表单内可用 Ctrl+S 或 ⌘S 保存。
+
+已打开的对话保留各自的选择，切换当前对话需点击输入框下方的模型名称。发送时若会话原模型已停用，草稿和附件会保留。有其他模型可用时点「选择模型」，该供应商没有可用模型时点「去启用模型」进入原配置。服务地址与 API Key 同时重复时，保存窗口提示已有的配置名，不展示密钥。保存被拒绝后保留原配置 ID，连续提交同一份草稿也不能覆盖其他配置。
 
 在插件设置的子代理页，新建档案可直接填写名称、用途和模型。档案 ID 自动生成，创建后固定。回车保存，重复 ID 会被选中以便修改。删除前确认，至少保留一个档案。
 
@@ -523,9 +582,11 @@ UI 插件可通过 SDK 的 `WorkspaceSelector.roots(project, root, backend, host
 - 事件提醒显示中文触发原因，模板里的 `{event}` 仍使用原事件标识。同一会话准备发送新一轮时，上一轮的延迟结束事件不能移除新一轮。
 - Markdown 和 HTML 遵循会话的内部消息隐藏规则。独立投递的提醒仍会显示。导出前应检查用户消息、工具结果和附件中的个人信息。
 - JSON 用于完整备份与导入，保留内部上下文。保存时未填扩展名会自动补齐，补齐后遇到同名文件会询问是否替换。
-- 分享记录支持按文件名、格式、项目、标题和日期组合查找。导入前确认，删除分享记录不删除本地文件，也不撤销已发出的链接。
+- 分享记录支持按文件名、格式、项目、标题、日期和链接组合查找。导入前确认，删除分享记录不删除本地文件，也不撤销已发出的链接。
 
 ### 能力与工作台
+
+- 在「能力管理」的 Hooks 页内新增和编辑钩子。列表预览通过 SDK 的 `hook_effective_command` 读取脚本函数、请求地址或提示词，旧配置仍可从 `command` 读取。
 
 - 源码版支持在输入框运行 `/selftest all`。用 `/selftest status` 看进度，`/selftest stop` 停止，`/selftest report` 查看最近的报告。
 - 视频光影使用本机媒体后端。若解码失败，优先使用视频旁同名的 PNG 遮罩，例如 `leaves.mp4` 对应 `leaves.png`。切换区域或关闭主题后停止旧视频并清除画面。

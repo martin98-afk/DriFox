@@ -1,13 +1,13 @@
 """只在同一个历史占位的交接期复用真实 Servo 像素。"""
 
+from collections import OrderedDict
 from copy import copy
-from weakref import WeakKeyDictionary, ref
+from weakref import ref
 
 from PyQt5.QtGui import QImage
 
 from ..utils.design_tokens import Colors, chat_font_family, scale_font_size
 from .history_scene import RasterScene, scroll_encoder
-from .servo_features import session_rows_enabled
 
 try:
     from compression import zstd as codec
@@ -24,9 +24,17 @@ class FrameStore:
     """按占位生命期结算。替换、取走和对象销毁只归还当前记录的字节。"""
 
     def __init__(self, budget):
-        self.items = {}
+        self.items = OrderedDict()
         self.used = 0
         self.budget = budget
+        # 弱引用的回调也不能强持有缓存，否则整个帧池要等循环 GC 才能释放。
+        owner = ref(self)
+
+        def discard(key):
+            if (store := owner()) is not None:
+                store._discard(key)
+
+        self._on_collect = discard
 
     def _discard(self, key):
         frame = self.items.pop(key, None)
@@ -35,15 +43,16 @@ class FrameStore:
         return frame
 
     def put(self, slot, frame):
-        key = ref(slot, self._discard)
+        key = ref(slot, self._on_collect)
         self._discard(key)
         charge = len(frame.data)
-        if charge >= self.budget:
-            return
-        while self.used + charge > self.budget:
-            self._discard(next(iter(self.items)))
-        self.items[key] = frame
-        self.used += charge
+        if charge < self.budget:
+            self.items[key] = frame
+            self.used += charge
+        # 预算可能在运行中收紧，超限的新帧不入池，旧帧仍需完成淘汰。
+        while self.items and self.used > self.budget:
+            _, old = self.items.popitem(last=False)
+            self.used -= len(old.data)
 
     def get(self, slot):
         return self.items.get(ref(slot))
@@ -53,7 +62,13 @@ class FrameStore:
         return default if frame is None else frame
 
 
-_frames = FrameStore(_LIMIT) if session_rows_enabled() else WeakKeyDictionary()
+_frames = FrameStore(_LIMIT)
+
+
+def _body_text(message):
+    if message.get("tool_calls") or message.get("reasoning_content") or message.get("_output_phase"):
+        return None
+    return message.get("content")
 
 
 def _style():
@@ -72,10 +87,9 @@ class HistoryFrame:
         if view is None or not view.__dict__.get("_shared_script_thread"):
             return None
         msg = batch[0]
-        text = msg.get("content")
+        text = _body_text(msg)
         if (
             msg.get("role") != "assistant" or not isinstance(text, str) or not text
-            or msg.get("tool_calls") or msg.get("reasoning_content") or msg.get("_output_phase")
             or view._streaming or view._band_pending is not None or view._image_y
             or not view.__dict__.get("_history_frame_verified", True)
             or view.__dict__.get("_has_charts") or view.__dict__.get("_exporting_image")
@@ -130,6 +144,9 @@ class HistoryFrame:
             self.size.setHeight(rows)
         self.style = _style()
         self.text = text
+        # 外部 32 位缓冲可能有行尾填充，两个回放路径都按紧凑像素行解码。
+        if image.bytesPerLine() != self.size.width() * 4 and image.depth() == 32:
+            image = image.copy(0, 0, self.size.width(), self.size.height())
         pixels = image.constBits()
         pixels.setsize(image.bytesPerLine() * self.size.height())
         self.data = (
@@ -142,34 +159,28 @@ class HistoryFrame:
         )
 
     def store(self, slot):
-        if isinstance(_frames, FrameStore):
-            # 进程额度可在运行中收紧，下一次存入按当前值执行淘汰。
-            _frames.budget = _LIMIT
-            _frames.put(slot, self)
-            return
-        if len(self.data) >= _LIMIT:
-            return
-        total = sum(len(item.data) for item in _frames.values())
-        while total + len(self.data) > _LIMIT and _frames:
-            total -= len(_frames.pop(next(iter(_frames))).data)
-        _frames[slot] = self
+        _frames.budget = _LIMIT
+        _frames.put(slot, self)
+
+    def _matches_message(self, message):
+        return (
+            self.text is not None and message.get("role", "assistant") == "assistant"
+            and self.text == _body_text(message) and self.style == _style()
+        )
 
     @staticmethod
     def available(slot, message, width, ratio):
         """预判行进方向是否可回放，不取走占位的唯一成品。曝光时仍须重新核对尺寸。"""
         frame = _frames.get(slot)
         return bool(
-            frame and isinstance(frame.data, RasterScene) and frame.text == message.get("content")
-            and frame.style == _style() and frame.ratio == ratio
-            and frame.size.width() == round(width * ratio)
+            frame and isinstance(frame.data, RasterScene) and frame.ratio == ratio
+            and frame.size.width() == round(width * ratio) and frame._matches_message(message)
         )
 
     @staticmethod
     def take(slot, message):
         frame = _frames.pop(slot, None)
-        if frame is not None and frame.text == message.get("content") and frame.style == _style():
-            return frame
-        return None
+        return frame if frame is not None and frame._matches_message(message) else None
 
     def matches(self, target):
         return (

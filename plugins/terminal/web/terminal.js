@@ -6,11 +6,28 @@ function attachScrollbar(term) {
     let travel = 0;
     let grip = 0;
     let scrollTimer;
+    let scrollFrame = null;
+    let lastBase = -1, lastY = -1, lastRows = -1;
 
     function sync() {
+        if (scrollFrame !== null) {
+            cancelAnimationFrame(scrollFrame);
+            scrollFrame = null;
+            rail.classList.add("scrolling");
+            clearTimeout(scrollTimer);
+            scrollTimer = setTimeout(() => rail.classList.remove("scrolling"), 700);
+        }
+        // 光标和选区重绘不影响历史范围。尺寸变化由 ResizeObserver 单独通知。
         const { baseY, viewportY } = term.buffer.active;
+        if (baseY === lastBase && viewportY === lastY && term.rows === lastRows) return;
+        lastBase = baseY;
+        lastY = viewportY;
+        lastRows = term.rows;
         rail.hidden = baseY === 0;
-        if (!baseY) return;
+        if (!baseY) {
+            travel = 0;
+            return;
+        }
         const height = rail.clientHeight;
         const size = Math.min(height, Math.max(24, height * term.rows / (baseY + term.rows)));
         travel = height - size;
@@ -27,6 +44,7 @@ function attachScrollbar(term) {
     rail.onpointerdown = event => {
         if (event.button !== 0) return;
         event.preventDefault();
+        sync();
         const rect = thumb.getBoundingClientRect();
         const offset = event.clientY - rect.top;
         grip = offset >= 0 && offset <= rect.height ? offset : rect.height / 2;
@@ -53,15 +71,16 @@ function attachScrollbar(term) {
         event.preventDefault();
         term.scrollLines(delta);
     };
+    // 同一批输出可能触发多次滚动。优先随 xterm 绘制提交，单独滚动则在下一帧兜底。
     term.onScroll(() => {
-        sync();
-        rail.classList.add("scrolling");
-        clearTimeout(scrollTimer);
-        scrollTimer = setTimeout(() => rail.classList.remove("scrolling"), 700);
+        if (scrollFrame === null) scrollFrame = requestAnimationFrame(sync);
     });
     term.onRender(sync);
     term.onResize(sync);
-    new ResizeObserver(sync).observe(rail);
+    new ResizeObserver(() => {
+        lastRows = -1;
+        sync();
+    }).observe(rail);
 }
 
 function attachTerminal(bridge) {

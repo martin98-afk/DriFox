@@ -29,15 +29,27 @@ export class Sessions {
   list() { return this.call("session.state", { query: "sessions" }) }
   options(provider = "") { return this.call("session.state", { query: "options", provider }) }
   status(session_id, signal) { return this.call("session.state", { query: "status", session_id }, signal) }
+  excerpt(session_id, signal) { return this.call("session.state", { query: "excerpt", session_id }, signal) }
   state(session_id, signal) { return this.call("session.state", { session_id }, signal) }
   open(options = {}) { return this.call("session.command", { ...options, action: "open" }) }
   command(session_id, action, options = {}) {
     return this.call("session.command", { ...options, session_id, action })
   }
 
-  send(session_id, text, request_id = "") {
-    return this.command(session_id, "send", { text, request_id, features: this.features })
+  send(session_id, text, request_id = "", attachments = []) {
+    const params = { text, request_id, features: this.features }
+    if (attachments.length) params.attachments = attachments
+    return this.command(session_id, "send", params)
   }
+
+  rename(id, title) { return this.command(id, "rename", { title }) }
+  move(id, project) { return this.command(id, "move", { project }) }
+  pin(id, pinned) { return this.command(id, "pin", { pinned }) }
+  branch(id, count, expected_seq, title) { return this.command(id, "branch", { count, expected_seq, title }) }
+  truncate(id, count, expected_seq) { return this.command(id, "truncate", { count, expected_seq }) }
+  undo(id, expected_seq) { return this.command(id, "undo", { expected_seq }) }
+  interject(id, request_id, turn_id, text) { return this.command(id, "interject", { request_id, turn_id, text }) }
+  withdraw(id, request_id, turn_id, text) { return this.command(id, "withdraw", { request_id, turn_id, text }) }
 
   configure(session_id, selection) { return this.command(session_id, "configure", selection) }
   clear(session_id) { return this.command(session_id, "clear") }
@@ -54,13 +66,14 @@ export class Sessions {
   async *events(session_id, after = 0, { signal, wait = 10000 } = {}) {
     while (!signal?.aborted) {
       const batch = await this.call("session.events", { session_id, after, wait_ms: wait }, signal)
-      if (batch.resync) {
+      const fresh = batch.events.filter(event => event.seq > after)
+      if (batch.resync || fresh.some((event, i) => event.seq !== after + i + 1 || event.session_id !== session_id)) {
         const snapshot = await this.state(session_id, signal)
         after = snapshot.seq
         yield { type: "snapshot", session_id, seq: after, snapshot }
         continue
       }
-      for (const event of batch.events) {
+      for (const event of fresh) {
         if (signal?.aborted) return
         after = event.seq
         yield event

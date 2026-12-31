@@ -12,6 +12,18 @@ try { localStorage.getItem("test"); } catch {
 }
 window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSections, drawer, chatSearch, newChat, markdown, mentionMarkup, readable, transcriptNavigation, select, refresh, render, invoke, contextAction, notice, getState, getSelection, ready}) {
   const side = window.driSide;
+  // mount 在所有样式表落地前隐藏容器。桥就绪或 loadFinished 都不代表可见内容已绘制。
+  const container = app.parentElement;
+  const visible = () => {
+    if (container.style.visibility === "hidden" || !container.getClientRects().length) return;
+    observer.disconnect();
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      window.pluginBridge.invoke("drifox.presentation").catch(() => {});
+    }));
+  };
+  const observer = new MutationObserver(visible);
+  observer.observe(container, { attributes: true, attributeFilter: ["style"] });
+  visible();
   if (!side) installBotSelects(app, shadow, icon);
   const byId = id => shadow.getElementById(id);
   const css = document.createElement("style");
@@ -94,9 +106,21 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
   tools.id = "dri-tools";
   tools.textContent = "工具";
   tools.className = "bt-round";
-  if (!side) app.querySelector(".pi-header-actions")?.prepend(tools);
+  const skip = document.createElement("button");
+  skip.type = "button";
+  skip.id = "dri-skip-approval";
+  skip.textContent = "免授权";
+  skip.setAttribute("role", "switch");
+  skip.setAttribute("aria-label", "Bot 免授权");
+  skip.onclick = () => invoke("drifox.skipApproval", {}).catch(error => notice(error.message));
+  if (!side) app.querySelector(".pi-header-actions")?.prepend(skip, tools);
   window.driSelected = s => {
     if (!s) return;
+    const enabled = !!getState().skipApproval;
+    if (skip.getAttribute("aria-checked") !== String(enabled)) {
+      skip.setAttribute("aria-checked", String(enabled));
+      skip.title = enabled ? "已开启免授权，点击恢复逐次确认" : "开启免授权，适用于本机所有 Bot 私聊和群聊的手动任务";
+    }
     const review = !!getState().waiting?.includes(s.id);
     if (!side && app.hasAttribute("data-review") !== review) app.toggleAttribute("data-review",review);
     if (selected === s.id) return;
@@ -318,12 +342,15 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
   const aside = document.createElement("button");
   aside.type = "button";
   aside.id = "dri-aside";
+  aside.setAttribute("role", "menuitem");
+  const asideLabel = document.createElement("span");
+  aside.append(icon("ReplyIcon"), asideLabel);
   aside.title = "临时侧问，不写入主对话上下文";
   aside.setAttribute("aria-label",aside.title);
   function asideMode() {
     const active = /^\/(?:btw|side)(?:\s|$)/i.test(byId("content").value);
-    aside.textContent = active ? "退出侧问" : "侧问";
-    const clock = byId("dri-schedule");
+    asideLabel.textContent = active ? "退出侧问" : "侧问";
+    const clock = byId("schedule");
     if (clock) {
       const scheduleDraft = !active && byId("content").value.trim() && byId("attachments-draft").hidden;
       clock.title = scheduleDraft ? "把这段草稿设为定时任务" : "查看和新建定时任务";
@@ -339,9 +366,21 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
     input.focus();
     input.setSelectionRange(input.value.length,input.value.length);
   };
-  byId("submit").before(aside);
+  byId("plus-menu").append(aside);
   installComposerSelection(byId("content"));
   installBotTasks({app, byId, icon, invoke, getSelection, chatSearch, notice});
+  window.driFillMaterial = (roomId, template) => {
+    if (getSelection()?.id !== roomId) select("room", roomId);
+    if (getSelection()?.id !== roomId) return;
+    const input = byId("content");
+    if (!input.value.trim() && byId("attachments-draft").hidden) {
+      input.value = template.trim() + "\n";
+      input.dispatchEvent(new Event("input", {bubbles:true}));
+    } else if (input.value.trim() !== template.trim()) {
+      notice("已保留当前草稿，请先处理草稿后再补充材料。");
+    }
+    focusChat();
+  };
   window.driAsideMode = asideMode;
   asideMode();
   tools.onclick = async () => {
@@ -383,7 +422,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
       directory.title = workspace;
       directory.className = "dri-directory";
       const scope = document.createElement("p");
-      scope.textContent = "在对话底部确认调用。可为本次任务允许工作目录内的常用只读操作。宿主文件工具和终端可访问目录外的路径，受系统权限限制。";
+      scope.textContent = "这里只选择该成员能使用的工具。所有成员共用面板右上角的「免授权」开关。";
       dlg.querySelector("header").append(scope);
       const options = dlg.querySelector(".dri-options");
       function category(title) {

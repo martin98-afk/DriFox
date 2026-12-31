@@ -5,7 +5,7 @@
   },
   "name": "system-loop-policies",
   "display_name": {
-      "zh": "内置循环策略"
+    "zh": "内置循环策略"
   },
   "description": "DriFox 内置循环策略：default / minimal / subagent",
   "version": "1.0.0",
@@ -17,5 +17,8 @@
   "type": "system",
   "components": {
     "loop_policies": true
-  }
+  },
+  "capabilities": [
+    "runtime.policy.register"
+  ]
 }

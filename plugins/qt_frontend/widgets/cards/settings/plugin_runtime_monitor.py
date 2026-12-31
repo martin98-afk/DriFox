@@ -338,14 +338,22 @@ def _describe(data):
         stages = {"source": "源码检查", "definitions": "定义替换", "views": "视图刷新", "services": "服务发布"}
         if receipt["state"] == "committed":
             result = "已提交"
+        elif receipt["state"] == "partial":
+            result = "部分更新已生效"
         else:
             stage = stages.get(receipt["stage"], receipt["stage"])
             result = f"{stage}失败（{receipt['error_type']}），仍用旧版"
         lines.append(f"热更新 · 第 {receipt['generation']} 代 · {result}")
+        if receipt["state"] == "partial":
+            lines.append("已更新 · " + "、".join(receipt["applied"]))
+            lines.append("仍用旧版 · " + "、".join(receipt["pending"]))
         if receipt.get("file"):
             location = receipt["file"]
             if receipt.get("line"):
-                location += f":{receipt['line']}"
+                if receipt.get("reason") == "definition_removed":
+                    location += f"（旧版第 {receipt['line']} 行）"
+                else:
+                    location += f":{receipt['line']}"
             lines.append(f"失败位置：{location} {receipt.get('symbol', '')}".rstrip())
             reasons = {
                 "unsupported_initializer": "不支持在线执行该初始化表达式",
@@ -353,8 +361,10 @@ def _describe(data):
                 "dataclass_field_changed": "数据类字段已改变，构造函数仍使用旧版。请重启后加载新定义。",
                 "closure_changed": "回调捕获的变量已改变。请恢复原闭包，或重启后加载新定义。",
                 "definition_rejected": "定义不兼容或运行时绑定已改变",
+                "definition_removed": "运行中的定义已从源码删除。恢复后保存可重试，或重启以加载新版。",
                 "syntax_error": "源码存在语法错误",
                 "import_unavailable": "依赖模块或导出尚未加载",
+                "import_cycle": "本批新增导入互相依赖。请拆开循环依赖后保存，相关文件将一起重试。",
                 "missing_service": f"{receipt.get('surface', '')} 入口缺少已发布的能力或旧键，请补齐注册后保存。",
             }
             if receipt.get("reason") in reasons:

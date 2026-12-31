@@ -282,6 +282,10 @@ class _TreeArrow(QWidget):
         ``stop()`` 后以当前实测角度为新起点，进度不丢、方向立刻跟上。
         """
         target = 90.0 if expanded else 0.0
+        # 折叠一个项目会同步整棵树。其他已落定的箭头不必再查动效配置或重绘。
+        # 连点反向时旧动画可能还没走出第一帧，此时仍需停止它。
+        if self._angle == target and self._anim.state() == QPropertyAnimation.Stopped:
+            return
         if not animate or not self.isVisible() or not Animations.motion_enabled():
             self._anim.stop()
             self.set_angle(target)
@@ -425,8 +429,10 @@ class _NodeHeader(QFrame):
         if self._title.text() != spec.title:
             self._title.setText(spec.title)
         tip = spec.tooltip or spec.title
-        self.setToolTip(tip)
-        self._title.setToolTip(tip)
+        if self.toolTip() != tip:
+            self.setToolTip(tip)
+        if self._title.toolTip() != tip:
+            self._title.setToolTip(tip)
         self._active_count = int(spec.active_count or 0)
         num_text = str(self._active_count) if self._active_count > 0 else ""
         if self._active_num.text() != num_text:
@@ -434,7 +440,9 @@ class _NodeHeader(QFrame):
         self._sync_badges()
         if spec.icon != self._icon_name:
             self._icon_name = spec.icon
-        self._new_btn.setToolTip(f"在「{spec.title}」下新建对话页")
+        new_tip = f"在「{spec.title}」下新建对话页"
+        if self._new_btn.toolTip() != new_tip:
+            self._new_btn.setToolTip(new_tip)
         self._spec_bold = spec.bold
         is_project = bool(spec.is_project)
         if is_project != self._is_project:
@@ -740,8 +748,10 @@ class _SessionRow(QFrame):
         if self._title._full_text != title:
             self._title.setText(title)
         tip = spec.tooltip or title
-        self.setToolTip(tip)
-        self._title.setToolTip(tip)
+        if self.toolTip() != tip:
+            self.setToolTip(tip)
+        if self._title.toolTip() != tip:
+            self._title.setToolTip(tip)
         sub = str(spec.subtitle or "")
         if self._sub._full_text != sub:
             self._sub.setText(sub)

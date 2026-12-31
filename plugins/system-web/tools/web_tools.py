@@ -33,19 +33,22 @@ _NEWLINE_PATTERN = re.compile(r"\n{3,}")
 
 # 共享 httpx 客户端（连接池复用）
 _http_client: "Optional[httpx.Client]" = None
+_client_lock = threading.Lock()
+_migration_lock = threading.Lock()
 
 
 def _get_client() -> "httpx.Client":
     import httpx
 
     global _http_client
-    if _http_client is None:
-        _http_client = httpx.Client(
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DriFox/1.0"},
-            follow_redirects=True,
-            timeout=15,
-        )
-    return _http_client
+    with _client_lock:
+        if _http_client is None:
+            _http_client = httpx.Client(
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DriFox/1.0"},
+                follow_redirects=True,
+                timeout=15,
+            )
+        return _http_client
 
 
 # ── E1 插件配置契约：schema 声明在 plugin.json（config_schema），存储走 PluginConfigStore ──
@@ -109,7 +112,8 @@ def _api_key(tool_ctx, name: str) -> str:
 
     取值链由宿主 PluginConfigStore 实现，插件不直连该模块。
     """
-    _ensure_migrated()
+    with _migration_lock:
+        _ensure_migrated()
     from drifox_zero.sdk import caps_for
 
     key = "tavily_api_key" if name == "TAVILY_API_KEY" else "tinyfish_api_key"

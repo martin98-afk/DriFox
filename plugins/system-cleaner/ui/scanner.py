@@ -2,7 +2,7 @@
 """数据层 — 缓存目录扫描 + 大小计算 + 异步 Workers
 
 设计约束（闭包）：
-- 不导入 plugins.conversation_engine.core 或 plugins.qt_frontend.widgets 内部的任何模块
+- 不导入 plugins.session_backend.core 或 plugins.qt_frontend.widgets 内部的任何模块
 - 所有文件操作通过 os/shutil/stdlib 完成
 """
 
@@ -89,7 +89,7 @@ CACHE_DEFS: List[CleanerItem] = [
     CleanerItem("logs", "file", "日志文件", "logs", False, True, "运行日志，排查问题时有用"),
     CleanerItem("cache", "database", "应用缓存", "cache", True, False, "可重建的离线缓存"),
     CleanerItem("screenshots", "camera", "截图文件", "screenshots", False, False, "删除本地截图，历史消息中的图片可能无法打开"),
-    CleanerItem("archived", "archive", "归档会话", "archived", False, False),
+    CleanerItem("archived", "archive", "归档会话", "archived", False, False, "删除后无法从「已归档」恢复对话"),
     CleanerItem("share_sessions", "upload", "分享会话文件", "share/sessions", False, False),
     CleanerItem("projects", "wrench", "工具执行结果", "projects", True, False, "清除后，历史会话将无法读取已保存的完整工具输出"),
 ]

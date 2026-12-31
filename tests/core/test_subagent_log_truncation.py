@@ -8,7 +8,7 @@
   （截断只发生在 _add_log 入口，不触碰工具消息流）
 """
 
-from plugins.conversation_engine.core.workers.subagent_worker import (
+from plugins.runtime_bridge.execution.delegation import (
     _LOG_ARGS_PREVIEW_CHARS,
     _LOG_RESULT_PREVIEW_CHARS,
     SubAgentExecutor,
@@ -22,7 +22,7 @@ def _make_executor() -> SubAgentExecutor:
         task_description="H5 截断回归",
         llm_config={},
         agent_manager=object(),
-        tool_executor=None,
+        tool_resources=None,
     )
 
 
@@ -124,7 +124,7 @@ def test_tool_call_args_total_cap_for_many_items():
 def test_cap_args_tree_does_not_mutate_caller_input():
     """[T25] 锁死：_cap_args_tree 必须新建容器，不得原地修改调用方入参——
     否则会污染真实执行参数（raw_result 用的同一 dict）。"""
-    from plugins.conversation_engine.core.workers.subagent_worker import _cap_args_tree
+    from plugins.runtime_bridge.execution.delegation import _cap_args_tree
 
     args = {"path": "f.py", "content": "z" * 10_000, "items": ["w" * 5_000, "ok"]}
     snapshot = orjson.dumps(args).decode() if False else repr(args)
@@ -183,7 +183,7 @@ class _StoreH5:
 
 
 def _make_mgr_h5(store):
-    mgr = SubAgentManagerH5(agent_manager=None, tool_executor=None, get_llm_config=lambda: {})
+    mgr = SubAgentManagerH5(agent_manager=None, tool_resources=None, get_llm_config=lambda: {})
     mgr.set_task_store(store)
     return mgr
 
@@ -192,7 +192,7 @@ def _seed_finished_h5(store, mgr, task_id="t-h5", result_text="R" * 100_000):
     store.save(task_id, "build", "H5", "running", "", "", [], {"tool_call_count": 1}, session_id="s1")
     ex = SubAgentExecutor(
         task_id=task_id, agent_name="build", task_description="H5",
-        llm_config={}, agent_manager=None, tool_executor=None,
+        llm_config={}, agent_manager=None, tool_resources=None,
     )
     ex._last_result = result_text
     ex._task_session_id = "s1"
@@ -217,7 +217,7 @@ def test_get_finished_tasks_fallback_archive_capped():
     mgr = _make_mgr_h5(store)
     ex = SubAgentExecutor(
         task_id="t-fb", agent_name="build", task_description="兜底归档",
-        llm_config={}, agent_manager=None, tool_executor=None,
+        llm_config={}, agent_manager=None, tool_resources=None,
     )
     ex._last_result = "F" * 100_000
     ex._task_session_id = "s1"

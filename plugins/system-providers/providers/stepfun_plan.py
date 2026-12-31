@@ -81,8 +81,6 @@ def register(registry):
                 "step-5",
                 "step-router-v1",
                 "step-3.7-flash",
-                "step-3.5-flash-2603",
-                "step-3.5-flash",
             ],
             models_dev_id="stepfun-step-plan",
             family="stepfun",

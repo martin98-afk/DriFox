@@ -22,9 +22,9 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 import plugins.qt_frontend.main_widget as mw
-from plugins.conversation_engine.core.context.builder import ContextBudgetAllocator
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
-from plugins.conversation_engine.core.conversation.message_content import consolidate_messages
+from plugins.context_pipeline.core.context.builder import ContextBudgetAllocator
+from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.session_backend.core.conversation.message_content import consolidate_messages
 
 
 def _make_widget(initial_messages: list, *, is_streaming: bool = True, is_temp: bool = False):
@@ -190,3 +190,23 @@ def test_partial_messages_excluded_from_send_context():
     roles_contents = [(m.get("role"), m.get("content")) for m in messages]
     assert not any("半截回复" in str(c) for _, c in roles_contents), f"残缺回复不得进入发送上下文：{roles_contents}"
     assert any(m.get("role") == "user" for m in messages), "用户消息必须保留"
+
+
+def test_exit_saves_latest_partial_without_waiting_for_interval(monkeypatch):
+    from plugins.qt_frontend import tray_manager, window_registry
+
+    widget, session = _make_widget([{"role": "user", "content": "问题"}])
+    widget.history_manager.writes_message_log = False
+    widget._current_assistant_card = _FakeCard([{"type": "text", "text": "已收到"}])
+    widget._maybe_flush_partial_reply()
+    widget._current_assistant_card = _FakeCard([{"type": "text", "text": "已收到的尾部"}])
+    saved = []
+    widget._auto_save_current_session = lambda: saved.append((widget._session_dirty, session.messages[-1]["content"]))
+    monkeypatch.setattr(window_registry, "alive_window_instances", lambda: [widget])
+    monkeypatch.setattr(tray_manager.TrayManager, "get_instance", lambda: MagicMock())
+    monkeypatch.setattr(mw.OpenAIChatToolWindow, "stop_subagent_log_cleanup", lambda: None)
+    monkeypatch.setattr(mw.OpenAIChatToolWindow, "stop_auto_archive_timer", lambda: None)
+    mw.OpenAIChatToolWindow._on_app_about_to_quit()
+    assert saved == [(True, "已收到的尾部")]
+    assert len(session.messages) == 2
+    widget.history_manager.flush_async.assert_called_once()

@@ -6,7 +6,7 @@ from time import perf_counter
 import os
 import pytest
 
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 from plugins.assistant_hub.tools import tool_search_tools as search
 
 
@@ -58,7 +58,7 @@ def test_discovery_scale(monkeypatch, size):
 @pytest.mark.skipif(not os.environ.get("DRIFOX_CAPABILITY_ENCODER"), reason="需要本地多语言句向量模型")
 def test_multilingual_dense_retrieval():
     """需要本地 MiniLM 模型。仅凭默认词法和意图原型无法召回这些跨语言表达。"""
-    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+    from plugins.tool_backend.toolkit.capability_index import CapabilityIndex
 
     rows = {
         "travel": "Find routes between two addresses and estimate travel time.",
@@ -86,7 +86,7 @@ def test_multilingual_dense_retrieval():
 def test_dense_build_in_background():
     from time import sleep
 
-    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+    from plugins.tool_backend.toolkit.capability_index import CapabilityIndex
 
     corpus = CapabilityIndex(
         ("tool", f"test{i}", (), "", "Look up exchange rates and currency conversion." if i == 158 else "天气记录")
@@ -103,7 +103,7 @@ def test_dense_build_in_background():
 @pytest.mark.perf
 def test_selective_intersection_matches_full_scoring(monkeypatch):
     """相同目录和排序器，只关闭倒排表跳读，逐项核对候选次序与浮点分数。"""
-    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+    from plugins.tool_backend.toolkit.capability_index import CapabilityIndex
 
     monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
 
@@ -126,7 +126,7 @@ def test_selective_intersection_matches_full_scoring(monkeypatch):
     def run(query, strict):
         relevance = {}
         order = local.rank(
-            query, remote, strict=strict, relevance=relevance, feedback={("mcp", "item_00001"): 0.3}, use_dense=False
+            query, remote, strict=strict, relevance=relevance, use_dense=False
         )
         return order, relevance
 
@@ -202,8 +202,8 @@ def test_idle_index_memory(monkeypatch):
 
     import psutil
 
-    from plugins.tool_runtime.loaders import _deferred_tools as lazy
-    from plugins.tool_runtime.toolkit.capability_index import CapabilityIndex
+    from plugins.tool_backend.loaders import _deferred_tools as lazy
+    from plugins.tool_backend.toolkit.capability_index import CapabilityIndex
 
     monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
     monkeypatch.setattr(lazy, "_IDLE_SECONDS", 0.3)

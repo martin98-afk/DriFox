@@ -308,6 +308,14 @@ class _FakeExecutor(QObject):
 
 
 class _FakeManager(QObject):
+    from importlib import import_module
+
+    _manager = import_module("plugins.system-subagent.manager").SubAgentManager
+    running_snapshot = _manager.running_snapshot
+    task_snapshot = _manager.task_snapshot
+    task_failed = _manager.task_failed
+    subscribe_task = _manager.subscribe_task
+
     task_started = pyqtSignal(str, str, str)
     task_finished = pyqtSignal(str, str)
     batch_finished = pyqtSignal(str, int)
@@ -315,6 +323,7 @@ class _FakeManager(QObject):
 
     def __init__(self):
         super().__init__()
+        self._task_thread_ids = {}
         self._running_tasks = {}
         self._finished_tasks = {}
 
@@ -323,9 +332,13 @@ class _FakeSubAgentHost:
     """假窗口宿主：按 window_id 提供管理器 + 记录动作（替代真实 SubAgentHost）。"""
 
     def __init__(self):
+        self.windows = {}
         self.managers = {}
         self.entered = []
         self.stopped = []
+
+    def current_session_id(self, window_id):
+        return getattr(self.windows[window_id].backend, "_ui_session_id", "")
 
     def manager_for(self, window_id: str):
         return self.managers.get(window_id)
@@ -347,6 +360,7 @@ class _FakeHost(QObject):
         self._find_latest_assistant_card = lambda: self._current_assistant_card
         self.subagent = sub or _FakeSubAgentHost()
         self.subagent.managers[window_id] = manager
+        self.subagent.windows[window_id] = self
         self.entered = self.subagent.entered
         self.stopped = self.subagent.stopped
         self.backend = None
@@ -693,7 +707,9 @@ def test_bridge_still_migrates_within_same_session(bridge_env, qapp):
 def test_register_ui_registers_panel_slot(fresh_registry):
     pkg = sys.modules[_PKG]
 
-    pkg.register_ui(fresh_registry)
+    from plugins.qt_frontend.capabilities.ui_entry import UIEntry
+
+    pkg.register_ui(UIEntry(fresh_registry, "system-subagent"))
     try:
         info = fresh_registry.get_card_inline_panel(PANEL_ID)
         assert info is not None
@@ -1112,3 +1128,158 @@ def test_task_columns_and_compact_retry(panel, qapp):
     assert a.model_label.isVisible() and a.status_label.isVisible()
     assert a.time_label.geometry().right() == b.time_label.geometry().right()
     assert a._stop_btn.x() == b._stop_btn.x()
+
+
+def test_inline_task_stays_readable_beside_workbench(qtbot, qapp):
+    row = _run_panel_mod.AgentTaskRow(
+        "build", "build", "实现音效引擎并写入代码文件", "deepseek-v4.1-flash", inline=True
+    )
+    qtbot.addWidget(row)
+    row.set_status_hint("正在输出")
+    row.resize(438, 36)
+    row.show()
+    unit = row.desc_label.fontMetrics().horizontalAdvance("字")
+    assert row.desc_label.width() >= 7 * unit
+    assert row.model_name in row._header_widget.accessibleDescription()
+    assert row.time_label.isVisible() and row._stop_btn.isVisible()
+    row.set_context_info("123.4k / 256k tokens")
+    row.set_status_hint("模型请求失败，正在重试")
+    for width in range(438, 821, 12):
+        row.resize(width, 36)
+        qapp.processEvents()
+        assert row.desc_label.width() >= 4 * unit and row.status_label.isVisible(), width
+    assert row.model_label.isVisible()
+    assert row.desc_label.width() >= 8 * unit
+    assert row.model_label.geometry().right() < row.status_label.x()
+
+
+def test_idle_bridge_does_not_read_remote_sessions(bridge_env, monkeypatch):
+    bridge, _, widget, _, _ = bridge_env
+    reads = []
+    monkeypatch.setattr(widget.subagent, "current_session_id", reads.append)
+    for _ in range(50):
+        bridge._sync_windows()
+    assert reads == []
+    bridge._tasks.update({str(i): {"window_id": "w1", "session_id": "background"} for i in range(25)})
+    bridge._flush_window_tasks()
+    assert reads == ["w1"]
+
+
+def test_window_binding_tracks_retirement_and_service_replacement(fresh_registry, monkeypatch, qapp):
+    from unittest.mock import Mock
+
+    services = importlib.import_module("plugins.system-subagent.services")
+    ui = importlib.import_module(f"{_PKG}.host")
+
+    class Manager(_FakeManager):
+        retired = pyqtSignal()
+
+    first, second, third = Manager(), Manager(), Manager()
+    widget = QObject()
+    fresh_registry._window_main_widgets["w1"] = widget
+    owner = ui.SubAgentHost(fresh_registry)
+    key = "service.system-subagent:runtime"
+    get = Mock(return_value=first)
+    pool = {key: get}
+    monkeypatch.setattr(owner, "_build_pool", lambda host: pool)
+    try:
+        owner._sync_windows()
+        assert owner.manager_for("w1") is first
+        get.reset_mock()
+        for _ in range(120):
+            owner._sync_windows()
+        get.assert_not_called()
+
+        # 父会话关闭后窗口对象仍在，下一拍须取得同一窗口的新连接。
+        lifetime = object.__new__(services.Managers)
+        lifetime._holds = {}
+        lifetime.delivery = Mock()
+        lifetime.active = {"w1": (first, Mock())}
+        first.cancel_all = Mock()
+        get.return_value = second
+        lifetime.drop("w1")
+        owner._sync_windows()
+        assert owner.manager_for("w1") is second
+        assert first.receivers(first.retired) == 0
+        assert first.receivers(first.batch_finished) == 0
+
+        # 已撤销的插件可能无法再发信号。能力换代时也必须解绑。
+        pool[key] = Mock(return_value=third)
+        owner._sync_windows()
+        assert owner.manager_for("w1") is third
+        assert second.receivers(second.retired) == 0
+        pool.clear()
+        owner._sync_windows()
+        assert owner.manager_for("w1") is None
+        assert third.receivers(third.retired) == 0
+    finally:
+        owner.stop()
+        owner.deleteLater()
+        fresh_registry._window_main_widgets.clear()
+        widget.deleteLater()
+
+
+def test_legacy_manager_without_retirement_still_rebinds(fresh_registry, monkeypatch, qapp):
+    ui = importlib.import_module(f"{_PKG}.host")
+    widget = QObject()
+    fresh_registry._window_main_widgets["w1"] = widget
+    owner = ui.SubAgentHost(fresh_registry)
+    manager = _FakeManager()
+    pool = {"service.system-subagent:runtime": lambda window_id: manager}
+    monkeypatch.setattr(owner, "_build_pool", lambda host: pool)
+    try:
+        owner._sync_windows()
+        assert owner.manager_for("w1") is manager
+        manager = _FakeManager()
+        owner._sync_windows()
+        assert owner.manager_for("w1") is manager
+    finally:
+        owner.stop()
+        owner.deleteLater()
+        fresh_registry._window_main_widgets.clear()
+        widget.deleteLater()
+
+
+@pytest.mark.parametrize("broken", ["registry", "window"])
+def test_failed_window_probe_preserves_other_bindings_and_pending_rows(fresh_registry, monkeypatch, qapp, broken):
+    ui = importlib.import_module(f"{_PKG}.host")
+    windows = fresh_registry._window_main_widgets
+    windows.update({"w1": QObject(), "w2": QObject()})
+    managers = {key: _FakeManager() for key in windows}
+    owner = ui.SubAgentHost(fresh_registry)
+    bridge = SubAgentRunBridge(fresh_registry, owner)
+    pool = {"service.system-subagent:runtime": managers.get}
+    monkeypatch.setattr(owner, "_build_pool", lambda host: pool)
+
+    def fail(*args):
+        raise RuntimeError("暂时不可用")
+
+    try:
+        owner._sync_windows()
+        bridge._sync_windows()
+        old = bridge._bindings["w2"]
+        bridge._tasks["pending"] = {"window_id": "w2", "session_id": "background"}
+        with monkeypatch.context() as patch:
+            if broken == "registry":
+                patch.setattr(fresh_registry, "chat_window_snapshot", fail)
+            else:
+                get = owner.manager_for
+                pool["service.system-subagent:runtime"] = lambda wid: fail() if wid == "w1" else managers[wid]
+                patch.setattr(owner, "manager_for", lambda wid: fail() if wid == "w1" else get(wid))
+            owner._sync_windows()
+            bridge._sync_windows()
+            assert owner.manager_for("w2") is managers["w2"]
+            assert bridge._bindings["w2"] is old
+            assert "pending" in bridge._tasks
+        windows.pop("w2").deleteLater()
+        owner._sync_windows()
+        bridge._sync_windows()
+        assert "w2" not in bridge._bindings and "pending" not in bridge._tasks
+    finally:
+        bridge.stop()
+        owner.stop()
+        bridge.deleteLater()
+        owner.deleteLater()
+        for widget in windows.values():
+            widget.deleteLater()
+        windows.clear()

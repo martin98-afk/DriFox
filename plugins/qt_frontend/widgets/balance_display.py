@@ -115,9 +115,9 @@ class BalanceDisplay(QWidget):
     def _has_balance_support(self, provider_name: str) -> bool:
         """服务商是否支持余额查询（providers 插件声明 balance_fetcher）"""
         try:
-            from ..dependencies import provider_registry
+            from ..dependencies import provider_catalog
 
-            return provider_registry.ProviderRegistry.get_instance().has_balance_support(provider_name)
+            return provider_catalog.has_balance_support(provider_name)
         except Exception:
             return False
 

@@ -5,7 +5,7 @@
 1. 插件声明侧 —— ProviderDef 注册、伪装身份头四件套（capabilities["extra_headers"]）
 2. family 探测 —— copilot.tencent.com 必须判为 codebuddy（其模型池含
    glm-*/deepseek-* 系，按模型名前缀会误判成 zhipu/deepseek 族，回归点）
-3. worker 注入侧 —— chat_worker._provider_extra_headers 端到端注入静态头
+3. worker 注入侧 —— model_exchange._provider_extra_headers 端到端注入静态头
 """
 
 import importlib.util
@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from plugins.conversation_engine.core.modelmeta.provider_profile import detect_provider_family, get_provider_profile
-from plugins.conversation_engine.registries.provider_registry import ProviderRegistry
+from plugins.model_backend.core.modelmeta.provider_profile import detect_provider_family, get_provider_profile
+from plugins.model_backend.registries.provider_registry import ProviderRegistry
 
 _PROVIDER_FILE = Path("plugins/system-providers/providers/codebuddy.py")
 
@@ -53,7 +53,7 @@ def test_declares_codebuddy_provider(fresh_provider_registry):
 
 
 def test_free_model_vision_is_specific_and_overridable(fresh_provider_registry):
-    from plugins.conversation_engine.core.modelmeta.model_capabilities import resolve_model_capabilities
+    from plugins.model_backend.core.modelmeta.model_capabilities import resolve_model_capabilities
 
     _load_codebuddy_plugin().register(fresh_provider_registry)
     config={"模型名称":"hy4flash-free","provider_name":"CodeBuddy"}
@@ -111,7 +111,7 @@ def test_profile_aggregates_extra_headers(fresh_provider_registry):
 
 # ── worker 注入侧 ───────────────────────────────────────
 
-from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker as ChatWorker  # noqa: E402
+from plugins.model_backend.inference.model_exchange import ModelExchange  # noqa: E402
 
 
 def _headers_from_profile(profile: dict, session_id: str = "") -> dict:
@@ -129,7 +129,7 @@ def _headers_from_profile(profile: dict, session_id: str = "") -> dict:
 class _StubWorker:
     """只挂被测方法的轻量 stub（绕开 QThread 实例化）"""
 
-    _provider_extra_headers = ChatWorker._provider_extra_headers
+    _provider_extra_headers = ModelExchange._provider_extra_headers
 
     def __init__(self, llm_config, session_id):
         self.llm_config = llm_config
@@ -142,7 +142,7 @@ def patched_profile(monkeypatch):
 
     def _install(profile):
         monkeypatch.setattr(
-            "plugins.conversation_engine.core.workers.chat_worker.resolve_extra_headers",
+            "plugins.model_backend.inference.model_exchange.resolve_extra_headers",
             lambda cfg, session_id="": _headers_from_profile(profile, session_id),
         )
         return _StubWorker

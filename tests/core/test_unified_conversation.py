@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import pytest
 
-from plugins.conversation_engine.core.conversation import events as ev
-from plugins.conversation_engine.core.conversation.activity import ActivityState
-from plugins.conversation_engine.core.conversation.runtime import RuntimePolicy
-from plugins.conversation_engine.core.conversation.service import ConversationService
+from plugins.session_events import events as ev
+from plugins.session_events.activity import ActivityState
+from plugins.session_backend.core.conversation.runtime import RuntimePolicy
+from plugins.session_backend.core.conversation.service import ConversationService
 
 
 class _Clock:
@@ -279,3 +279,88 @@ def test_default_policy_supports_32_parallel_runs():
     svc.publish("s0", ev.RUN_FINISHED, {"ok": True})
     assert len(dispatched) == 33 and dispatched[-1][0] == "s32"
     assert svc.activity("s32") is not None
+
+
+def test_followup_edit_withdraw_and_dispatch_are_atomic():
+    svc, dispatches, stops = _make_service()
+    first = svc.send("a", "initial")
+    second = svc.send("a", "private-text", followup=True)
+    third = svc.send("a", "remove", followup=True)
+    assert svc.snapshot("a")["pending_turn_ids"] == [second, third]
+    assert "private-text" not in str(svc.snapshot("a"))
+    assert not svc.edit_followup("b", second, "wrong")
+    assert not svc.edit_followup("a", first)
+    assert svc.edit_followup("a", second, "edited")
+    assert svc.edit_followup("a", third)
+    svc.publish("a", ev.RUN_FINISHED, {"request_id": first, "ok": True})
+    assert dispatches == [("a", first, "initial"), ("a", second, "edited")]
+    assert svc.snapshot("a")["followup"]
+    assert not svc.edit_followup("a", second)
+    assert not stops
+
+
+@pytest.mark.parametrize("event", [ev.RUN_FINISHED, ev.RUN_STOPPED])
+def test_unsuccessful_turn_does_not_dispatch_followup(event):
+    svc, dispatches, _ = _make_service()
+    first = svc.send("a", "initial")
+    svc.send("a", "followup", followup=True)
+    other = svc.send("a", "independent")
+    assert not svc.edit_followup("a", other)
+    svc.publish("a", event, {"request_id": first, "ok": False})
+    assert dispatches == [("a", first, "initial"), ("a", other, "independent")]
+    assert not svc.snapshot("a")["pending_turn_ids"]
+
+
+@pytest.mark.parametrize("sync_finish", [False, True])
+def test_targeted_cancel_keeps_other_accepted_followups(sync_finish):
+    svc, dispatches, stopped = _make_service()
+    received = []
+    svc.subscribe("a", lambda sid, event: received.append(event))
+    first = svc.send("a", "initial")
+    followup = svc.send("a", "other frontend message", followup=True)
+    another = svc.send("a", "independent")
+    withdrawn = svc.send("a", "cancel queued", followup=True)
+    assert svc.cancel_request("a", withdrawn)
+    if sync_finish:
+        def stop(sid, rid):
+            stopped.append((sid, rid))
+            svc.publish(sid, ev.RUN_FINISHED, {"request_id": rid, "ok": True})
+        svc.stopper = stop
+    assert svc.cancel_request("a", first)
+    assert stopped == [("a", first)]
+    assert dispatches == [("a", first, "initial"), ("a", followup, "other frontend message")]
+    assert svc.is_pending("a", followup) and svc.is_pending("a", another)
+    assert svc.publish("a", ev.RUN_FINISHED, {"request_id": first, "ok": True})["stale"]
+    svc.publish("a", ev.RUN_FINISHED, {"request_id": followup, "ok": True})
+    assert dispatches[-1] == ("a", another, "independent")
+    stopped_events = [e for e in received if e["type"] == ev.RUN_STOPPED]
+    assert [(e["request_id"], bool(e.get("dropped"))) for e in stopped_events] == [(withdrawn, True), (first, False)]
+
+
+def test_session_stop_still_clears_all_accepted_followups():
+    svc, dispatches, stopped = _make_service()
+    first = svc.send("a", "initial")
+    followup = svc.send("a", "followup", followup=True)
+    assert svc.stop("a")
+    assert not svc.is_pending("a", followup)
+    assert dispatches == [("a", first, "initial")]
+    assert stopped == [("a", first)]
+
+
+def test_activity_listener_cancelling_finished_request_cannot_release_next_run():
+    svc, dispatched, stopped = _make_service()
+    first = svc.send("s", "first")
+    second = svc.send("s", "second")
+    events = []
+    svc.subscribe("s", lambda sid, event: events.append(event["type"]))
+    svc.add_activity_listener(lambda sid, row: svc.cancel_request(sid, first) if row is None else None)
+    svc.publish("s", ev.RUN_FINISHED, {"request_id": first, "ok": True})
+    try:
+        assert svc.snapshot("s")["request_id"] == svc.activity("s").request_id == second
+        assert events == [ev.RUN_FINISHED, ev.RUN_STARTED]
+        assert not stopped
+        svc.send("s", "third")
+        assert [item[-1] for item in dispatched] == ["first", "second"]
+        assert svc.pending_count("s") == 1
+    finally:
+        svc.stop("s")

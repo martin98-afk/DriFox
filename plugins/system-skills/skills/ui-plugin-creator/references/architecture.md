@@ -13,7 +13,7 @@
 │ └── __init__.py        │───────▶│ .json 的 components.ui   │
 │     def register_ui(   │        │ → 发现有 ui/ 目录        │
 │         registry):     │        │ → import ui/__init__.py  │
-│       registry.xxx(...)│        │ → 调你的 register_ui()   │
+│       registry["ui.slots"]│        │ → 调你的 register_ui()   │
 └────────────────────────┘        └───────────┬──────────────┘
                                               │
                                               ▼
@@ -52,9 +52,10 @@ def my_context_provider():
         "services": {...},       # 宿主注入
     }
 
-registry.register_floating_card(
-    plugin_name="my-plugin",
-    card_id="my-card",
+registry["ui.slots"](
+    "register",
+    slot="card:floating",
+    entry_id="my-card",
     widget_class=MyCard,
     container="right",
     context_provider=my_context_provider,
@@ -70,7 +71,7 @@ registry.register_floating_card(
 ### 2.1 浮动卡片（FloatingCard）
 
 **用途**：像系统设置卡片一样，在聊天界面下方/上方弹出的独立面板。
-**注册**：`registry.register_floating_card(...)` → 自动注册命令 `/card-id`；
+**注册**：`registry["ui.slots"]("register", slot="card:floating", entry_id=card_id, **options)` → 自动注册命令 `/card-id`；
 metadata 里声明 `"primary_entry": {"kind": "titlebar" | "sidebar", ...}` 可自动派生
 标题栏 tab / 侧栏项常驻入口（一处注册、多处分发；详见 templates-entries.md §10）
 **容器**：
@@ -95,7 +96,7 @@ metadata 里声明 `"primary_entry": {"kind": "titlebar" | "sidebar", ...}` 可�
 ### 2.2 内容块渲染器（ContentRenderer）
 
 **用途**：在消息卡片内以 HTML 渲染自定义内容。
-**注册**：`registry.register_content_renderer(...)`
+**注册**：`registry["ui.slots"]("register", slot="message:content", entry_id="my-type", render_func=render)`
 **调用链**：
 ```
 AI 工具返回 {"type": "custom", "custom_type": "xxx", "data": {...}}
@@ -107,7 +108,7 @@ AI 工具返回 {"type": "custom", "custom_type": "xxx", "data": {...}}
 ### 2.3 消息元素工厂（MessageFactory）
 
 **用途**：替换整个消息气泡 widget（高级用法）。
-**注册**：`registry.register_message_factory(...)`
+**注册**：`message:factory`
 **调用链**：
 ```
 消息到达 → 遍历工厂列表（按 priority 降序）
@@ -119,7 +120,7 @@ AI 工具返回 {"type": "custom", "custom_type": "xxx", "data": {...}}
 ### 2.4 欢迎卡片插件 tab（WelcomeTab）
 
 **用途**：在欢迎卡片（会话初始卡片）新增一个 tab，内容为纯 HTML 片段。
-**注册**：`registry.register_welcome_tab(plugin_name, mode_key, label, render_func)`
+**注册**：`welcome:tab`
 **调用链**：
 ```
 欢迎卡片构建 → _build_welcome_mode_tabs() 把插件 tab 追加到 SegmentedWidget
@@ -133,11 +134,11 @@ AI 工具返回 {"type": "custom", "custom_type": "xxx", "data": {...}}
 `ctx["is_dark"]`（跟随 Qt 主题），prefers-color-scheme 仅作 ctx 缺失兜底。
 完整模板见 `templates-welcome-tab.md`。
 
-### 2.5 独立弹窗（PluginWindow，register_window）
+### 2.5 独立弹窗（PluginWindow，window）
 
 **用途**：可脱离主窗的独立顶级窗口（工具窗/面板），壳复用主程序
 `FramelessWindow` + `CustomTitleBar`（无边框/标题栏/拖动缩放/主题/生命周期全由主程序提供）。
-**注册**：`registry.register_window(...)` → 自动注册命令 `/<window_id>`，
+**注册**：`window` → 自动注册命令 `/<window_id>`，
 窗口条目自动入左侧插件栏（点击开/关切换、右键「弹出」重开）。
 **打开**：`registry.open_window(window_id)`（单例：已开→前置）。
 **上下文**：由插件在注册时的 `context_provider` 提供（推荐读主题 token，见 §四）。
@@ -148,7 +149,7 @@ AI 工具返回 {"type": "custom", "custom_type": "xxx", "data": {...}}
 
 **用途**：消息卡片上的插件入口——按钮（助手页脚/用户气泡操作行，`role` 分流）
 与页脚信息项（字数/速率等，provider 拉模型）。
-**注册**：`registry.register_footer_action(...)` / `registry.register_footer_stat(...)`。
+**注册**：`footer:action` / `footer:stat`。
 完整模板见 `templates-card-slots.md`。
 
 ---
@@ -159,9 +160,9 @@ AI 工具返回 {"type": "custom", "custom_type": "xxx", "data": {...}}
 
 | 机制 | 谁负责 | 你能做什么 |
 |------|--------|-----------|
-| 注册表 | `register_ui(registry)` 的参数 | 在入口里调用对应的 `register_*` 方法 |
+| 前端门面 | `register_ui(registry)` 的参数 | 从 `registry["ui.slots"]` 获取统一插槽能力 |
 | 插件扫描 | 宿主根据 `components` 发现组件 | 查询插件信息前声明 `plugin.read` 并通过能力池取用 |
-| 卡片容器与状态 | CardManager 管理显示/隐藏/互斥/停靠 | 插件不直接调它，用 `register_floating_card` 声明的 `container`；运行时切换方位走 `toggle_floating_card` |
+| 卡片容器与状态 | CardManager 管理显示/隐藏/互斥/停靠 | 插件不直接调它，用 `card:floating` 声明的 `container`；运行时切换方位走 `toggle_floating_card` |
 | 卡片展开/折叠 | 容器自带动画 | 卡片控件自己实现 `set_compact(bool)` 可自绘折叠态 |
 | 上下文注入 | 注册表在卡片显示时调你的 `context_provider` | 返回 dict 给卡片；用 `ctx["capabilities"]` 取能力 |
 | 消息内容归一化 | 宿主把消息转成统一 block 列表 | 你的渲染器/输出方式拿到的就是 block 列表，不用自己解析原始消息 |
@@ -192,7 +193,7 @@ UIPluginRegistry 为每个插件卡片创建 context_provider 闭包
 - `plugin_name`: str
 - `card_id`: str
 
-**独立弹窗场景**：窗口的 provider 由插件在 `register_window(context_provider=...)` 提供
+**独立弹窗场景**：窗口的 provider 由插件在 `window · context_provider=...` 提供
 （浮动卡是主程序自动注入；弹窗没有自动注入主程序业务上下文）。
 常用写法是每次调用现取主题 token：
 

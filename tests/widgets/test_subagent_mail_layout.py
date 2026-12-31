@@ -20,7 +20,7 @@ def test_subagent_mail_layout_and_independent_actions(qtbot, request):
         "event_id": "mail-1",
         "turn_id": "turn-1",
         "kind": "question",
-        "body": "任务 " + "1" * 36 + " 需要检查 `" + "long_path_" * 5 + "/conversation_engine/subagent_quote.py`。",
+        "body": "任务 " + "1" * 36 + " 需要检查 `" + "long_path_" * 5 + "/session_service/subagent_quote.py`。",
     }
     second = dict(mail, kind="final", event_id="mail-2", body="完成\n一\n二\n三\n四")
     view = CodeWebViewer()

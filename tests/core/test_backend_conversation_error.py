@@ -6,7 +6,7 @@ backend error 转发点在旧 error_occurred(str) 之外补发 conversation_erro
 """
 from unittest.mock import MagicMock
 
-from plugins.conversation_engine.core.conversation.backend import ChatBackend, _classify_error_text
+from plugins.session_backend.core.conversation.backend import ChatBackend, _classify_error_text
 
 
 def test_classify_error_text():

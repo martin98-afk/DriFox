@@ -10,7 +10,7 @@
 
 import pytest
 
-from plugins.conversation_engine.core.context.view import ContextView, _msg_fingerprint
+from plugins.context_pipeline.core.context.view import ContextView, _msg_fingerprint
 from plugins.foundation.infra.token_estimator import count_messages_tokens
 
 def _base_messages(n=20):
@@ -170,3 +170,17 @@ def test_sparse_updates_recount_only_changed_entries(token_spy):
     view.replace_messages(messages)
     assert token_spy["n"] == 4
     assert view.used_tokens == count_messages_tokens(messages)
+
+
+def test_malformed_tool_function_does_not_zero_entire_context(token_spy):
+    messages = [
+        {"role": "user", "content": "历史正文" * 1000},
+        {"role": "assistant", "tool_calls": [{"id": "call", "function": "legacy"}]},
+    ]
+    view = ContextView(messages=messages)
+    assert view.used_tokens == count_messages_tokens(messages) > 0
+    token_spy["n"] = 0
+    messages[-1]["tool_calls"][0]["function"] = {"name": "read", "arguments": "文件" * 50}
+    view.replace_messages(messages.copy())
+    assert view.used_tokens == count_messages_tokens(messages.copy())
+    assert token_spy["n"] == 1

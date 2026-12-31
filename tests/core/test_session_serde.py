@@ -8,7 +8,7 @@ from threading import Barrier, local
 import orjson
 import pytest
 
-from plugins.session_storage.store import serde
+from plugins.storage_backend.store import serde
 
 
 def _reference(data, level):

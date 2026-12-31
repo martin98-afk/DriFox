@@ -265,6 +265,23 @@ def _make_aligned_win(area, container, away=True):
     return win
 
 
+def test_shrink_to_one_screen_repositions_last_card(qapp, qtbot):
+    """滚动范围归零后，即使没有下一条消息触发布局，末卡也应贴底。"""
+    area, container, card = _build_area(qapp)
+    qtbot.addWidget(area)
+    win = _make_aligned_win(area, container, away=False)
+    bar = area.verticalScrollBar()
+    win._align_chat_messages(bar.minimum(), bar.maximum())
+    bar.setValue(bar.maximum())
+    qapp.processEvents()
+    assert bar.maximum() > 0
+
+    card.setFixedHeight(100)
+    qtbot.waitUntil(lambda: bar.maximum() == 0)
+    qapp.processEvents()
+    assert card.y() + card.height() == area.viewport().height()
+
+
 def test_content_fits_viewport_releases_hold_and_aligns_bottom(qapp):
     """收缩后内容不足一屏：垫高必须释放，列表回到底部对齐。
 
@@ -321,3 +338,31 @@ def test_content_still_overflows_keeps_hold_and_top_align(qapp):
     assert container.minimumHeight() == hold_h
     assert int(win.chat_layout.alignment()) & int(Qt.AlignTop)
     area.close()
+
+
+def test_multistep_shrink_does_not_accumulate_hold_growth(qapp):
+    """回归：非跟底时同一阅读位置多次保位（多拍收缩回调），垫高目标不得逐拍自增。
+
+    旧公式 `base = max(natural, container.minimumHeight()) + over_px` 把上一轮
+    已垫入的最小高度当成基数再叠加本轮收缩量：后续高度回调每来一次，
+    容器最小高度都被垫得更高，在消息列表底部制造一片死白。
+    """
+    area, container, big = _build_area(qapp, content_h=20000, viewport_h=400)
+    win = _make_aligned_win(area, container)
+    bar = area.verticalScrollBar()
+    bar.setValue(18000)
+    win._history_wheel_up = False
+    win._user_intentionally_away_from_bottom = True
+    qapp.processEvents()
+
+    # 同一阅读点多次触发保位回调
+    keep_value = 17800
+    win._hold_viewport_on_shrink(200, keep_value)
+    heights = [container.minimumHeight()]
+    for step in range(1, 6):
+        over = 200 - step * 15
+        win._hold_viewport_on_shrink(over, keep_value)
+        heights.append(container.minimumHeight())
+
+    # 首轮已建立目标，后续同等/更小收缩不得在上面继续叠加垫高
+    assert max(heights[1:]) <= heights[0] + 2, f"保位 minimumHeight 随收缩回调越垫越高: {heights}"

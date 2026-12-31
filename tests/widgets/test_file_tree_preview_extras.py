@@ -112,7 +112,7 @@ class TestCodeViewToggles:
         return view
 
     @pytest.mark.skipif(not _HAS_PYGMENTS, reason="环境无 pygments")
-    def test_set_source_highlights_and_toggle_clears(self, tmp_path):
+    def test_set_source_highlights_and_toggle_clears(self, tmp_path, qtbot):
         p = tmp_path / "b.py"
         text = "def f():\n    return 1\n"
         p.write_text(text, encoding="utf-8")
@@ -120,12 +120,11 @@ class TestCodeViewToggles:
         try:
             _lang, skipped = view.set_source(str(p), text)
             assert skipped == ""
-            _QAPP.processEvents()  # 高亮在下一拍异步补上
-            assert view._highlighter.has_spans()
+            qtbot.waitUntil(view._highlighter.has_spans)
             view.set_highlight_enabled(False)
             assert not view._highlighter.has_spans()
             view.set_highlight_enabled(True)
-            assert view._highlighter.has_spans()
+            qtbot.waitUntil(view._highlighter.has_spans)
         finally:
             view.deleteLater()
 
@@ -576,6 +575,76 @@ class TestMediaAndRichKinds:
             page.deleteLater()
             QApplication.processEvents()
 
+    def test_gif_animates_in_image_view_and_releases_on_switch(self, tmp_path):
+        from PyQt5.QtGui import QMovie
+        from PyQt5.QtTest import QSignalSpy
+
+        # 两帧循环 GIF，无需 Pillow 或 Servo。
+        path = tmp_path / "动图 #1.GIF"
+        path.write_bytes(
+            bytes.fromhex(
+                "4749463839610200020081000012ab3400000000000000000021ff0b4e45545343415045322e300301000000"
+                "21f904000c0000002c000000000200020000080600010804101000"
+                "21f904010c0001002c000000000200020081be41760000000000000000000806000108041010003b"
+            )
+        )
+        page = self._page()
+        try:
+            assert page.load(str(path))
+            view = page._image_view
+            assert page._content.currentWidget() is view and page._md_web is None
+            movie = view._movie
+            assert movie.cacheMode() == QMovie.CacheNone
+            assert movie.state() == QMovie.Paused
+            page.show()
+            view.zoom_in()
+            first = view._pixmap.toImage().pixelColor(0, 0)
+            assert QSignalSpy(movie.frameChanged).wait(1500)
+            assert view._pixmap.toImage().pixelColor(0, 0) != first
+            assert view.zoom == 1.25
+            page.hide()
+            assert movie.state() == QMovie.Paused
+            page.show()
+            assert movie.state() == QMovie.Running
+            static = tmp_path / "frame.png"
+            assert view._pixmap.save(str(static))
+            assert page.load(str(static))
+            assert movie.state() == QMovie.NotRunning
+            assert view._movie is None and view.has_image()
+        finally:
+            page.close()
+            page.deleteLater()
+
+    def test_bad_or_oversized_gif_shows_error(self, tmp_path, monkeypatch):
+        path = tmp_path / "bad.gif"
+        path.write_bytes(b"invalid")
+        page = self._page()
+        try:
+            assert not page.load(str(path))
+            assert page._content.currentWidget().isAncestorOf(page._msg_label)
+            assert page._image_view._movie is None
+            monkeypatch.setattr(preview_mod, "IMAGE_MAX_BYTES", 1)
+            assert not page.load(str(path))
+            assert "图片过大" in page._msg_label.text()
+            assert page._image_view._movie is None
+        finally:
+            page.deleteLater()
+
+    def test_empty_webm_skips_decoder(self, tmp_path):
+        video = tmp_path / "empty.webm"
+        video.touch()
+        page = self._page()
+        try:
+            assert page.load(str(video))
+            view = page._media_view
+            assert view._player is None
+            assert "0 字节" in view._error_label.text()
+            assert not view._error_label.isHidden()
+            assert view._controls.isHidden()
+        finally:
+            page.deleteLater()
+            QApplication.processEvents()
+
     def test_video_and_audio_use_qt_player(self, tmp_path):
         video = tmp_path / "clip.mp4"
         video.write_bytes(b"\x00" * 64)
@@ -609,8 +678,9 @@ class TestMediaAndRichKinds:
             page.deleteLater()
             QApplication.processEvents()
 
-    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS 原生视频输出回归")
-    def test_media_playback_keeps_macos_video_in_qt_scene(self, tmp_path, monkeypatch):
+    @pytest.mark.skipif(sys.platform not in ("darwin", "win32"), reason="原生视频输出回归")
+    @pytest.mark.parametrize("extension", ["webm", "mp4"])
+    def test_media_playback_keeps_video_in_qt_scene(self, tmp_path, monkeypatch, extension):
         from PyQt5.QtMultimediaWidgets import QGraphicsVideoItem
 
         active_outputs = []
@@ -635,17 +705,21 @@ class TestMediaAndRichKinds:
         try:
             player_view = page._media_view
             a = tmp_path / "sample.wav"
-            v = tmp_path / "sample.mp4"
+            v = tmp_path / f"sample.{extension}"
             for path in (a, v):
-                path.touch()
+                path.write_bytes(b"mock media")
             for path in (a, v, a):
                 assert page.load(str(path))
                 QApplication.processEvents()
                 assert player_view._play_btn.isVisible()
+                assert not player_view.testAttribute(Qt.WA_NativeWindow)
                 QTest.mouseClick(player_view._play_btn, Qt.LeftButton)
             assert len(plays) == 3
             assert plays[0] is None
-            assert isinstance(plays[1], QGraphicsVideoItem)
+            item = player_view._video_output
+            assert isinstance(item, QGraphicsVideoItem)
+            # Windows 必须在场景首绘前连接已有表面，切回音频仍应解绑。
+            assert plays[1] is (item.videoSurface() if sys.platform == "win32" else item)
             assert plays[2] is None
             assert active_outputs == [plays[1], None]
             assert page.load(str(v))
@@ -659,6 +733,7 @@ class TestMediaAndRichKinds:
 
     def test_svg_csv_json_render_via_webview(self, tmp_path, monkeypatch):
         import drifox_zero.sdk as sdk
+        from PyQt5.QtGui import QTextDocument
 
         monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
         page = self._page()
@@ -677,11 +752,15 @@ class TestMediaAndRichKinds:
             QApplication.processEvents()
             assert "<table>" in page._md_web.html and "<th>name</th>" in page._md_web.html
             json_path = tmp_path / "data.json"
-            json_path.write_text('{"a": [1, true, null], "b": "x"}', encoding="utf-8")
+            json_path.write_text('{"a": [1, true, null, {"b": "x"}, {}, []]}', encoding="utf-8")
             assert page.load(str(json_path))
             QApplication.processEvents()
             html = page._md_web.html
             assert "<details open>" in html and "j-key" in html
+            # 展开的嵌套容器要逐层闭合，空容器仍然只显示一对括号。
+            doc = QTextDocument()
+            doc.setHtml(html)
+            assert "".join(c for c in doc.toPlainText() if c in "{}[]") == "{[{}{}[]]}"
             page._on_code_button()
             assert page._md_mode == "source_hl"
         finally:
@@ -714,6 +793,28 @@ class TestMediaAndRichKinds:
         finally:
             page.deleteLater()
             QApplication.processEvents()
+
+    def test_reopened_preview_ignores_failure_from_released_view(self, qtbot, monkeypatch):
+        import drifox_zero.sdk as sdk
+
+        monkeypatch.setattr(sdk, "WebView", _FakeWebView, raising=False)
+        page = self._page()
+        qtbot.addWidget(page)
+        page.show()
+        page._kind, page._path = "markdown", "note.md"
+        page._render_rich(page._kind, page._path, "# 内容")
+        first = page._md_web
+        # 同一轮隐藏后立即重开，旧 WebView 的 deleteLater 尚未执行。
+        page.hide()
+        page.show()
+        current = page._md_web
+        assert isinstance(current, _FakeWebView) and current is not first
+        first.loadFinished.emit(False)
+        assert page._md_web_ok and not page._md_web_disabled
+        assert page._md_stack.currentWidget() is current
+        current.loadFinished.emit(False)
+        assert not page._md_web_ok and page._md_web_disabled
+        assert page._md_stack.currentWidget() is not current
 
     def test_switch_to_text_releases_webview(self, tmp_path, monkeypatch):
         import drifox_zero.sdk as sdk

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""test_arc_stack.py — 弧形卡片堆叠冒烟测试（QApplication 必需）。"""
+"""test_arc_stack.py — 助手选择与新建交互测试（QApplication 必需）。"""
 
 import importlib.util
 import os
@@ -54,13 +54,10 @@ def test_stack_build_and_signals(qtbot=None):
     )
     assert len(stack._cards) == 3
     assert stack._add_card is not None
-    # 收起态位置计算：3 张卡互不重叠完全
-    pos = stack._positions(False)
-    assert len(pos) == 3
-    expanded = stack._positions(True)
-    # 展开态横向均布
-    xs = [p[0] for p in expanded]
+    # 首次绘制即显示名称和独立的新建按钮，不依赖指针悬停。
+    xs = [c.x() for c in [*stack._cards, stack._add_card]]
     assert xs[1] - xs[0] == m.SPREAD_STEP == xs[2] - xs[1]
+    assert xs[-1] - xs[-2] >= m.CARD_W
     # 信号
     got = []
     stack.selectionChanged.connect(got.append)
@@ -79,29 +76,89 @@ def test_card_states():
     assert card._selected and card._primary
 
 
-def test_expand_wrap_and_clamp(qtbot=None):
-    """展开态放不下自动换行 + 容器动态增高；收起态多卡弧宽钳制不横向溢出。"""
-    stack = m.ArcCardStack()
-    stack.resize(360, m.CONTAINER_H)
-    stack.set_assistants([{"id": f"a{i}", "name": f"助手{i}", "color": "#7C3AED", "avatar_path": ""} for i in range(7)])
-    # 360 宽容 4 卡/行：7 助手 + 新建 = 8 项 → 两行，容器动态增高一行
-    stack._expanded = True
-    stack._relayout(animate=False)
-    assert stack._expanded_rows() == 2
-    assert stack.height() == m.CONTAINER_H + (m.CARD_SIZE + m.ROW_GAP)
-    # 卡片控件含 PAD 绘制余量（选中光环/名字画出内容区不被控件边界裁剪）
-    card = stack._cards[0]
-    assert (card.width(), card.height()) == (m.CARD_W, m.CARD_H)
-    # 行内步长固定 SPREAD_STEP，两行 y 只有两种取值
-    xs = [c.pos().x() for c in stack._cards[:4]]
-    assert xs[1] - xs[0] == m.SPREAD_STEP == xs[2] - xs[1]
-    assert len({c.pos().y() for c in stack._cards}) == 2
+def test_narrow_stack_keeps_selection_and_add_reachable(qtbot):
+    from PyQt5.QtCore import Qt
 
-    # 收起态：极窄容器塞 20 卡，钳角后整体不超出容器左右边界
-    stack2 = m.ArcCardStack()
-    stack2.resize(260, m.CONTAINER_H)
-    stack2.set_assistants([{"id": f"b{i}", "name": f"n{i}", "color": "#7C3AED", "avatar_path": ""} for i in range(20)])
-    stack2._expanded = False
-    stack2._relayout(animate=False)
-    assert min(c.pos().x() for c in stack2._cards) >= 0
-    assert max(c.pos().x() + c.width() for c in stack2._cards) <= stack2.width()
+    stack = m.ArcCardStack()
+    qtbot.addWidget(stack)
+    stack.resize(360, m.CONTAINER_H)
+    stack.set_assistants([{"id": f"a{i}", "name": f"助手{i}"} for i in range(20)])
+    stack.show()
+    qtbot.waitUntil(lambda: stack.verticalScrollBar().maximum() > 0)
+    assert stack.height() <= m.CONTAINER_H + m.CARD_H
+    cards = [*stack._cards, stack._add_card]
+    for i, card in enumerate(cards):
+        assert card.x() >= 0 and card.geometry().right() < stack.viewport().width()
+        assert all(not card.geometry().intersects(other.geometry()) for other in cards[:i])
+        if i:
+            assert card.y() >= cards[i - 1].y()
+    stack.set_selected("a19")
+    selected = stack._cards[-1]
+    assert selected.visibleRegion().contains(selected.rect().center())
+    stack.resize(260, stack.height())
+    qtbot.waitUntil(lambda: selected.visibleRegion().contains(selected.rect().center()))
+    stack.set_name("a19", "很长的助手名字也能完整查看")
+    assert selected.accessibleName() == selected.toolTip() == selected.name
+    assert stack._add_card.accessibleName() == "新建助手"
+    with qtbot.waitSignal(stack.createRequested):
+        qtbot.keyClick(stack._add_card, Qt.Key_Return)
+    with qtbot.waitSignal(stack.selectionChanged) as picked:
+        qtbot.keyClick(stack._cards[1], Qt.Key_Space)
+    assert picked.args == ["a1"]
+    stack.set_assistants([{"id": "only", "name": "唯一助手"}])
+    qtbot.waitUntil(lambda: stack.verticalScrollBar().maximum() == 0)
+    assert stack.height() == m.CONTAINER_H
+
+
+def test_new_assistant_rejects_empty_name_and_submits_once(qtbot):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QPushButton, QWidget
+
+    owner = QWidget()
+    qtbot.addWidget(owner)
+    owner.resize(680, 480)
+    owner.show()
+    dlg = _load("rename_dialog", "rename_dialog.py").RenameDialog("新建助手", parent=owner)
+    dlg.show()
+    confirm = next(b for b in dlg.findChildren(QPushButton) if b.isDefault())
+    names = []
+    dlg.confirmed.connect(names.append)
+    dlg._input.setText("   ")
+    assert not confirm.isEnabled()
+    qtbot.keyClick(dlg._input, Qt.Key_Return)
+    assert dlg.isVisible() and not names
+    dlg._input.setText("  翻译官  ")
+    assert confirm.isEnabled()
+    qtbot.keyClick(dlg._input, Qt.Key_Return)
+    qtbot.waitUntil(dlg.isHidden)
+    assert names == ["翻译官"]
+
+
+def test_stack_avoids_wrapping_only_the_add_button(qtbot):
+    stack = m.ArcCardStack()
+    qtbot.addWidget(stack)
+    stack.resize(510, m.CONTAINER_H)
+    stack.set_assistants([{"id": str(i), "name": f"助手{i}"} for i in range(5)])
+    stack.show()
+    qtbot.waitUntil(lambda: stack.isVisible())
+    assert stack.height() == m.CONTAINER_H
+    assert stack._add_card.y() == stack._cards[0].y()
+    assert stack._cards[-1].geometry().right() < stack._add_card.x()
+    assert stack._add_card.geometry().right() < stack.viewport().width()
+
+
+def test_reduced_motion_interrupts_avatar_animation(qtbot, monkeypatch):
+    from PyQt5.QtCore import QAbstractAnimation
+
+    card = m._AgentCard("test", "测试", "#123456", "")
+    qtbot.addWidget(card)
+    card.show()
+    monkeypatch.setattr(m.Animations, "motion_enabled", lambda: True)
+    card.set_selected(True)
+    card.set_hover_lift(True)
+    assert card.scale_anim.state() == card.lift_anim.state() == QAbstractAnimation.Running
+    monkeypatch.setattr(m.Animations, "motion_enabled", lambda: False)
+    card.set_selected(False)
+    card.set_hover_lift(False)
+    assert card.scale_anim.state() == card.lift_anim.state() == QAbstractAnimation.Stopped
+    assert (card._scale, card._lift) == (1.0, 0)

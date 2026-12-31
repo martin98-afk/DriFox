@@ -21,84 +21,100 @@ deleteLater() 只把销毁事件排进队列，**不立即执行**，所以中�
 与跨线程无关——切勿再往"加主线程守卫"方向修。
 """
 
-import ast
-from pathlib import Path
+from unittest.mock import DEFAULT, MagicMock, patch
 
 import pytest
+from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-SRC_MAIN = Path("plugins/qt_frontend/main_widget.py")
-
-
-def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
+from tests.main_window_source import method_module
 
 
 class TestInvalidateMarksPendingDelete:
-    def test_invalidate_sets_pending_delete_flag(self):
-        """_invalidate_welcome_card 必须在 deleteLater 前打 _pending_delete"""
-        tree = ast.parse(_read(SRC_MAIN))
-        fn = None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_invalidate_welcome_card":
-                fn = node
-                break
-        assert fn is not None, "_invalidate_welcome_card 不存在"
-        src = ast.unparse(fn)
-        assert "_pending_delete" in src, "_invalidate_welcome_card 必须打 _pending_delete 标记"
-        assert "deleteLater" in src
+    @pytest.fixture()
+    def invalidated(self, qapp):
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
-    def test_invalidate_removes_from_chat_layout(self):
-        """必须先 removeWidget 再 setParent(None)，否则 takeAt 仍能取到"""
-        tree = ast.parse(_read(SRC_MAIN))
-        fn = None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_invalidate_welcome_card":
-                fn = node
-                break
-        src = ast.unparse(fn)
-        assert "chat_layout.removeWidget" in src, "必须先从 chat_layout 摘除 item"
-        # removeWidget 必须早于 setParent(None)
-        assert src.index("chat_layout.removeWidget") < src.index("setParent(None)")
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        card = QWidget()
+        layout.addWidget(card)
+        window = MagicMock(_window_id="old", _welcome_card_cache={"old": card}, chat_layout=layout)
+        events = MagicMock()
+        # 按真实发生顺序记录布局摘除、隐藏、脱离父窗口和排队销毁。
+        for obj, name in ((layout, "removeWidget"), (card, "hide"), (card, "setParent"), (card, "deleteLater")):
+            spy = MagicMock(wraps=getattr(obj, name))
+            setattr(obj, name, spy)
+            events.attach_mock(spy, name)
+        pending = []
 
-    def test_pending_delete_set_before_deletelater(self):
-        """标记必须在 deleteLater 之前（排队期间就要可被下游识别）"""
-        tree = ast.parse(_read(SRC_MAIN))
-        fn = None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_invalidate_welcome_card":
-                fn = node
-                break
-        src = ast.unparse(fn)
-        # 只比较赋值语句与调用语句的位置，避开 docstring / 注释里的同名文本
-        assign_at = src.index("cached._pending_delete = True")
-        call_at = src.index("cached.deleteLater()")
-        assert assign_at < call_at
+        def record_pending():
+            pending.append(getattr(card, "_pending_delete", False))
+            return DEFAULT
+
+        events.deleteLater.side_effect = record_pending
+        OpenAIChatToolWindow._invalidate_welcome_card(window)
+        assert not window._welcome_card_cache
+        yield card, layout, events, pending
+        host.deleteLater()
+
+    def test_invalidate_sets_pending_delete_flag(self, invalidated):
+        card, _, _, _ = invalidated
+        assert card._pending_delete is True
+        card.deleteLater.assert_called_once_with()
+
+    def test_invalidate_removes_from_chat_layout(self, invalidated):
+        card, layout, events, _ = invalidated
+        layout.removeWidget.assert_called_once_with(card)
+        assert layout.count() == 0 and card.parent() is None
+        card.setParent.assert_called_once_with(None)
+        assert [event[0] for event in events.mock_calls] == ["removeWidget", "hide", "setParent", "deleteLater"]
+
+    def test_pending_delete_set_before_deletelater(self, invalidated):
+        """在排队瞬间读取标记，事后补标无效。"""
+        _, _, _, pending = invalidated
+        assert pending == [True]
 
 
 class TestClearChatAreaSkipsPendingDelete:
-    def test_clear_skips_pending_delete_widgets(self):
-        """_clear_chat_area 必须剔除 _pending_delete widget，不进入 hide"""
-        tree = ast.parse(_read(SRC_MAIN))
-        fn = None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_clear_chat_area":
-                fn = node
-                break
-        assert fn is not None
-        src = ast.unparse(fn)
-        assert "_pending_delete" in src, "_clear_chat_area 必须跳过已标记待删的 widget"
+    @pytest.fixture(params=[False, True], ids=["reuse", "delete"])
+    def cleared(self, qapp, request):
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
-    def test_clear_skips_before_focus_detach(self):
-        """剔除必须早于 _detach_focus_from_widgets（它也会碰 widget）"""
-        tree = ast.parse(_read(SRC_MAIN))
-        fn = None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_clear_chat_area":
-                fn = node
-                break
-        src = ast.unparse(fn)
-        assert "_pending_delete" in src and "_detach_focus_from_widgets" in src
-        assert src.index("_pending_delete") < src.index("_detach_focus_from_widgets")
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        old, current = QWidget(), QWidget()
+        old._pending_delete = True
+        for card in (old, current):
+            layout.addWidget(card)
+            card.hide = MagicMock(wraps=card.hide)
+        old.setParent = MagicMock(wraps=old.setParent)
+        old.deleteLater = MagicMock(wraps=old.deleteLater)
+        window = MagicMock(chat_layout=layout)
+        window._defer_destroy_enabled.return_value = False
+        owner = method_module("_clear_chat_area")
+        # 记录调用时的卡片，防止后续原地删改列表掩盖先后顺序错误。
+        detach = MagicMock()
+        with (
+            patch.object(owner, "_detach_focus_from_widgets", lambda cards: detach(list(cards))),
+            patch.object(owner, "clear_global_render_cache"),
+            patch.object(owner, "QTimer"),
+        ):
+            OpenAIChatToolWindow._clear_chat_area(window, delete_widgets=request.param)
+        assert layout.count() == 0
+        yield old, current, detach
+        host.deleteLater()
+
+    def test_clear_skips_pending_delete_widgets(self, cleared):
+        old, current, _ = cleared
+        old.hide.assert_not_called()
+        old.setParent.assert_not_called()
+        old.deleteLater.assert_not_called()
+        current.hide.assert_called_once_with()
+
+    def test_clear_skips_before_focus_detach(self, cleared):
+        """焦点处理时就必须滤除待删卡片。"""
+        _, current, detach = cleared
+        detach.assert_called_once_with([current])
 
 
 class TestBehavioralWithRealQt:
@@ -115,8 +131,6 @@ class TestBehavioralWithRealQt:
 
     def test_getattr_on_deleted_widget_returns_default(self, qapp):
         """对已 deleteLater 的 widget getattr(_pending_delete) 不抛异常"""
-        from PyQt5.QtCore import QTimer
-        from PyQt5.QtWidgets import QWidget
 
         w = QWidget()
         w._pending_delete = True
@@ -126,7 +140,6 @@ class TestBehavioralWithRealQt:
 
     def test_removeWidget_empties_layout(self, qapp):
         """removeWidget 后 takeAt 取不到该 widget"""
-        from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
         host = QWidget()
         lay = QVBoxLayout(host)
@@ -150,7 +163,6 @@ class TestBehavioralWithRealQt:
         widget 在 setParent(None) 后 parent() 为 None，但 sip 对象未删除。
         """
         from PyQt5 import sip
-        from PyQt5.QtWidgets import QWidget
 
         parent = QWidget()
         w = QWidget(parent)
@@ -158,6 +170,5 @@ class TestBehavioralWithRealQt:
         w.setParent(None)
         assert w.parent() is None
         # 关键：此刻 sip.isdeleted 仍为 False → 现有存活探测拦不住
-        from PyQt5 import sip
 
         assert sip.isdeleted(w) is False

@@ -34,7 +34,7 @@ class _Strip:
         # 相邻停放页可能共用完全相同的行带。只借用仍存活且未被改写的原图，
         # 返回时立即拷入目标图，不额外常驻一份解码数据。
         if self.source is not None:
-            owner, key, start, length = self.source
+            (owner, key, _), start, length = self.source
             image = owner()
             if size == length and image is not None and image.cacheKey() == key:
                 pixels = image.constBits()
@@ -53,21 +53,28 @@ _strips = WeakValueDictionary()
 
 
 class RowCache:
-    """只在滚动期间保留共享行带的解码结果。借用的图像指针不得存入缓存。"""
+    """仅滚动期间复用解码行带。外借图像不入缓存，显式预算始终是硬上限。"""
 
-    def __init__(self, users, budget=2 * 1024 * 1024, *, adaptive=False):
+    _BASE = 2 * 1024 * 1024
+    _LIMIT = 8 * 1024 * 1024
+
+    def __init__(self, users, budget=None, *, adaptive=False):
         self.users = users
         self.adaptive = adaptive
         self.images = {}
         self.image_hits = self.bypasses = 0
-        self.budget = budget
+        self._initial = self.budget = self._BASE if budget is None else budget
+        self._limit = self._LIMIT if adaptive and budget is None else self.budget
+        self._recent = OrderedDict()
         self.rows = OrderedDict()
         self.used = self.peak = self.hits = self.misses = 0
 
     def clear(self):
         self.images.clear()
         self.rows.clear()
+        self._recent.clear()
         self.used = 0
+        self.budget = self._initial
 
     def read(self, resource, size):
         if resource in self.rows:
@@ -76,7 +83,20 @@ class RowCache:
             return None, self.rows[resource]
         owner, data = resource.borrowed_rows(size)
         self.misses += 1
-        if owner is None and self.users[resource] > 1 and size <= self.budget:
+        if owner is not None or size > self._limit:
+            return owner, data
+        repeated = False
+        if self.adaptive:
+            # 一次扫过的正文不保留。最近再次曝光才允许扩容，弱引用不阻碍场景回收。
+            key = ref(resource)
+            repeated = key in self._recent
+            self._recent[key] = None
+            self._recent.move_to_end(key)
+            if len(self._recent) > 64:
+                self._recent.popitem(last=False)
+            if repeated and self.used + size > self.budget:
+                self.budget = min(self._limit, self.used + size)
+        if (repeated or self.users[resource] > 1) and size <= self.budget:
             while self.used + size > self.budget:
                 old = next(iter(self.rows))
                 # 共享率与解码字节同时占优时保留热行。低频大行只借用一次，不挤走常用外框。
@@ -119,7 +139,8 @@ class RowEncoder:
 
     def compress(self, strip):
         if self.encoder is None:
-            self.encoder = codec.ZstdCompressor(level=1)
+            # 滚动时优先缩短同步交接。快速档仍是独立无损帧，按压缩后的实际大小计费。
+            self.encoder = codec.ZstdCompressor(level=-3)
         try:
             return self.encoder.compress(strip, self.encoder.FLUSH_FRAME)
         except Exception:
@@ -157,7 +178,7 @@ class RasterScene:
         # 一张原图只申请一次压缩工作区。每个行带单独结束帧，仍可乱序解码。
         encoder = (workspace or RowEncoder()) if incremental and hasattr(codec, "ZstdCompressor") else None
         stride = width * 4
-        self.commands = []
+        commands = []
         self.length = 0
         # 行带不跨像素行。按缓存占用限制单次解码的峰值。
         # 窄边在一条指令内完成，正文保留按曝光带解码与旧帧复用的粒度。
@@ -174,8 +195,9 @@ class RasterScene:
             if resource is None:
                 resource = _Strip(data)
                 _strips[data] = resource
-            self.commands.append((y, end, resource))
+            commands.append((y, end, resource))
             self.length += len(data) + 128
+        self.commands = tuple(commands)
 
     def __len__(self):
         return self.length
@@ -184,22 +206,17 @@ class RasterScene:
         """只有每条指令都指向同一张未变化的原图时，才借出只读 Qt 副本。"""
         if not self.commands or not (source := self.commands[0][2].source):
             return None
-        owner, key, _, _ = source
-        image = owner()
+        # 同一资源可能出现在多行，最后一次登记的位置无法代表整幅图。
+        # 核对原图对应的完整指令序列，任意一行的位置或资源变化都不能整图借用。
+        (owner, key, origin), _, _ = source
+        image, scene = owner(), origin()
         if (
             image is None or image.cacheKey() != key or image.size() != size
+            or scene is None or scene.commands != self.commands
             or image.devicePixelRatioF() != ratio or image.format() != self.image_format
             or image.bytesPerLine() != size.width() * 4
         ):
             return None
-        stride = image.bytesPerLine()
-        for y, end, strip in self.commands:
-            entry = strip.source
-            if (
-                not entry or entry[0]() is not image or entry[1] != key
-                or entry[2] != y * stride or entry[3] != (end - y) * stride
-            ):
-                return None
         return QImage(image)
 
     def decode(self, size, *, share_rows=False, ratio=1, recycled=None, immutable=False):
@@ -233,9 +250,9 @@ class RasterScene:
             else:
                 bits[y * stride : end * stride] = resource.decompress((end - y) * stride)
         if share_rows:
-            owner, key = ref(image), image.cacheKey()
+            origin = ref(image), image.cacheKey(), ref(self)
             for y, end, resource in self.commands:
-                resource.source = owner, key, y * stride, (end - y) * stride
+                resource.source = origin, y * stride, (end - y) * stride
         return image
 
     def paint(self, painter, rect, width, ratio, cache=None):
@@ -258,14 +275,29 @@ class RasterScene:
             painter.drawImage(QRectF(0, y / ratio, width / ratio, (end - y) / ratio), image)
 
 
-def can_reserve(message):
+def can_reserve(message, *, text_limit=2048):
     text = message.get("content")
     return (
-        message.get("role") == "assistant" and isinstance(text, str) and 0 < len(text) < 2048
+        message.get("role") == "assistant" and isinstance(text, str) and 0 < len(text) < text_limit
         and not message.get("tool_calls") and not message.get("reasoning_content") and not message.get("_output_phase")
         and not message.get("_image_attachments")
         and not any(tag in text for tag in ("<", "](", "![", "://", "```", "~~~", "$", "|"))
     )
+
+
+def raster_history(card):
+    """只给本地已落定的短正文申请独立软件画布，流式输出和富媒体保留原生上下文。"""
+    import os
+    import sys
+
+    if (
+        sys.platform != "darwin" or os.getenv("DRIFOX_SERVO_HOST")
+        or os.getenv("DRIFOX_SWGL") == "0" or os.getenv("DRIFOX_CANVAS_GL_READ") == "1"
+        or card is None or card.__dict__.get("_streaming") or card.__dict__.get("_separate_stream")
+    ):
+        return False
+    source = card.__dict__.get("_source_message")
+    return isinstance(source, dict) and can_reserve(source)
 
 
 def mixed_rows(batches):

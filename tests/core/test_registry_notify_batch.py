@@ -3,7 +3,7 @@
 
 import pytest
 
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 pytestmark = pytest.mark.usefixtures("isolated_tools")

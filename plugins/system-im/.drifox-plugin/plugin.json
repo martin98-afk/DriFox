@@ -16,12 +16,16 @@
     "license": "GPL-3.0-or-later",
     "type": "system",
     "api_version": 2,
+    "service_placement": {
+        "location": "host"
+    },
     "components": {
         "services": true,
         "ui": true
     },
     "config_keys": ["service_enabled"],
     "capabilities": [
+        "ui.slots",
         "service.system-im:register_platform",
         "service.system-im:send",
         "service.system-im:platforms",

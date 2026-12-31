@@ -22,7 +22,7 @@ def test_plugin_tabs_refresh(qtbot, monkeypatch, qapp):
     path = Path(__file__).resolve().parents[2] / "plugins/file-tree/icon.svg"
     plugin = SimpleNamespace(icon_config={"light": str(path)})
     manager = SimpleNamespace(get_plugin=lambda name: plugin)
-    monkeypatch.setattr(dependencies, "extensions_manager", lambda: manager)
+    monkeypatch.setattr(dependencies, "plugin_catalog", manager)
     for i in range(60):
         panel.open_card_tab(str(i), f"文档 {i}", QWidget(), activate=False, plugin_name="file-tree")
     host.show()

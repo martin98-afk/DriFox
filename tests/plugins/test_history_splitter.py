@@ -1,4 +1,4 @@
-"""历史侧栏调整宽度时，标题原尺寸裁切，时间与按钮组独立贴右。"""
+"""历史侧栏调整宽度时，标题原尺寸裁切，状态与悬停操作独立贴右。"""
 
 from importlib import import_module
 
@@ -46,6 +46,9 @@ def _make_splitter(qtbot, monkeypatch, *, embedded):
 
 
 def test_splitter_preserves_title_and_time_pixels(qtbot, monkeypatch):
+    # 时间已移入预览。用具有不同右栏宽度的两行校验图像拼接。
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    monkeypatch.setattr(web.HistoryPage, "_runtime_states", staticmethod(lambda *args: {"0": "error"}))
     splitter, page = _make_splitter(qtbot, monkeypatch, embedded=True)
     view = page._servo_view
     rows = view._resize_columns[:2]
@@ -105,13 +108,10 @@ def test_splitter_tracks_hover_buttons_and_toolbar(qtbot, qapp, monkeypatch, sel
 
     before = hovered()
     _move_pointer(qapp, view, y)
+    qtbot.waitUntil(lambda: hovered() is not None and hovered() != before, timeout=3000)
     if selector == ".history":
-        qtbot.waitUntil(
-            lambda: js("getComputedStyle(document.querySelector('.history .chat-actions')).visibility") == "visible"
-        )
-        assert hovered() is not None and hovered() == before
-    else:
-        qtbot.waitUntil(lambda: hovered() is not None and hovered() != before, timeout=3000)
+        width = js("document.querySelector('.history .chat-actions').offsetWidth")
+        assert width > 0 and before and abs(hovered()[2] - before[2] - width) <= 1
     _assert_resize_pixels(qtbot, splitter, view, [toolbar, hovered()])
 
 
@@ -134,14 +134,16 @@ def test_history_hover_preserves_caption_and_badge(qtbot, qapp, monkeypatch, sta
         const badge = testRow.querySelector('.run-state, .unread-dot');
         return [caption.width, badge ? badge.getBoundingClientRect().left : 0];
     })()"""
-    visibility = "getComputedStyle(testRow.querySelector('.chat-actions')).visibility"
+    action_width = "testRow.querySelector('.chat-actions').offsetWidth"
     before = js(metrics)
     assert bool(before[1]) == bool(state)
-    assert js(visibility) == "hidden"
+    assert js(action_width) == 0
     y = js("testRow.getBoundingClientRect().top + testRow.offsetHeight / 2")
     _move_pointer(qapp, view, y)
-    qtbot.waitUntil(lambda: js(visibility) == "visible")
-    assert js(metrics) == before
+    qtbot.waitUntil(lambda: js(action_width) > 0)
+    available, badge_left = js(metrics)
+    assert abs(before[0] - available - js(action_width)) <= 1
+    assert badge_left == before[1]
     assert js("""(() => {
         const pin = testRow.querySelector('.row-action');
         const rect = pin.getBoundingClientRect();
@@ -149,7 +151,7 @@ def test_history_hover_preserves_caption_and_badge(qtbot, qapp, monkeypatch, sta
     })()""")
     assert js("testRow.querySelector('.archive-action').offsetWidth > 0") == (state not in ("streaming", "question"))
     _move_pointer(qapp, view, y + 32)
-    qtbot.waitUntil(lambda: js(visibility) == "hidden")
+    qtbot.waitUntil(lambda: js(action_width) == 0)
     assert js(metrics) == before
 
 

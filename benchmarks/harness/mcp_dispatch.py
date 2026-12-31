@@ -9,9 +9,9 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from plugins.assistant_hub.tools import tool_search_tools as search
-from plugins.tool_runtime.execution.tool_executor import ToolExecutor
-from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager, MCPServerConnection
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.execution.resources import ToolResources
+from plugins.tool_backend.toolkit.mcp_tools import MCPClientManager, MCPServerConnection
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 def measure(label, count, operation, verify, repeats):
@@ -37,7 +37,7 @@ def main():
     mgr._lock = threading.Lock()
     mgr._ephemeral = set()
     mgr._connected = True
-    executor = ToolExecutor.__new__(ToolExecutor)
+    executor = ToolResources.__new__(ToolResources)
     executor._builtin_tools = cast(Any, SimpleNamespace(_mcp_manager=mgr))
     with patch.object(ToolRegistry, "_instance", registry), patch.object(search, "_tool_api", return_value={}):
         for size in (100, 10000):

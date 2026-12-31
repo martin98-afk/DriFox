@@ -38,8 +38,9 @@ class _StubPanel:
         self._collapsed_min_width = _COLLAPSED_PANEL_WIDTH
         self.sync_calls = 0
 
-    def set_animating(self, animating: bool):
+    def set_animating(self, animating: bool, *, reveal_width: int = 0):
         self._animating = animating
+        self.reveal_width = reveal_width
 
     def sync_collapsed_ui(self):
         self.sync_calls += 1
@@ -109,6 +110,7 @@ def test_collapsing_animation_does_not_switch_ui_midway(win):
     assert anim is not None
     # 收起方向：起始即标记"已切换" → 跨阈值分支永不执行
     assert win._sidebar_anim_ui_switched is True
+    assert win._tab_panel.reveal_width == _DEFAULT_PANEL_WIDTH
 
     # 逐帧喂值（模拟动画从 201 收到 60），中途不得触发形态同步
     for w in range(start, end - 1, -10):
@@ -118,6 +120,7 @@ def test_collapsing_animation_does_not_switch_ui_midway(win):
     # 动画结束：形态切换此时才发生，且只发生一次
     TabManagerWindow._on_sidebar_anim_finished(win)
     assert win._tab_panel.sync_calls == 1, "收起形态须在动画结束后切换一次"
+    assert win._tab_panel.reveal_width == 0
     anim.stop()
 
 
@@ -138,7 +141,10 @@ def test_expanding_animation_still_switches_ui_at_expand_line(win):
     TabManagerWindow._on_sidebar_anim_value(win, float(end))
     TabManagerWindow._on_sidebar_anim_value(win, float(end))
     assert win._tab_panel.sync_calls == 1
-    anim.stop()
+    assert win._tab_panel.reveal_width == _DEFAULT_PANEL_WIDTH
+    anim.setCurrentTime(anim.duration())
+    assert win._tab_panel.sync_calls == 1
+    assert win._tab_panel.reveal_width == 0
 
 
 def test_collapse_without_motion_still_lands_compact_ui(win):
@@ -148,4 +154,21 @@ def test_collapse_without_motion_still_lands_compact_ui(win):
 
     with patch("plugins.qt_frontend.widgets.tab_manager_window.Animations.motion_enabled", return_value=False):
         TabManagerWindow._start_sidebar_anim(win, start, end, collapsing=True)
-    assert win._tab_panel.sync_calls >= 1, "无动效路径仍须落地紧凑形态"
+    assert win._tab_panel.sync_calls == 1, "无动效路径仍须落地紧凑形态"
+    assert win._tab_panel.reveal_width == 0
+    assert not win._tab_panel._animating
+
+
+def test_sidebar_short_travel_has_shorter_duration(win, monkeypatch):
+    from plugins.qt_frontend.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    end = _COLLAPSED_PANEL_WIDTH + _FRAME_PADDING_X
+    durations = []
+    for distance in (20, 260, 900):
+        TabManagerWindow._start_sidebar_anim(win, end + distance, end, collapsing=True)
+        anim = win._sidebar_anim
+        durations.append(anim.duration())
+        anim.setCurrentTime(anim.duration())
+        assert win.applied_left_widths[-1] == end
+    assert Animations.PRESS_MS <= durations[0] < durations[1] < durations[2] <= Animations.ENTER_MS

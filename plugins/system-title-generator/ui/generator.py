@@ -2,7 +2,7 @@
 """会话标题生成控制器：订阅 title.request，纯生成并提交。
 
 宿主已判完「该不该生成」，本模块只负责生成什么标题。从
-plugins/conversation_engine/core/workers/topic_summary.py 迁入两套 prompt、JSON 提取、失败回退。
+plugins/model_backend/inference/topic_summary.py 迁入两套 prompt、JSON 提取、失败回退。
 提交前用 session.read 比对 session_id 实现取消（切会话 / 关页丢弃结果）。
 """
 from __future__ import annotations
@@ -97,12 +97,7 @@ class _TitleController:
                 "输出JSON（注意：topic_summary 必须是非空字符串，主题不变则填入原标题）：\n"
                 f'```json\n{{\n  "topic_summary": "{safe}"\n}}\n```'
             )
-        return (
-            head
-            + "同时用 tool_queries 推荐本轮需要的工具用途，每项写动作和对象，最多3项，每项48字内。"
-            "如远程登录可填列出已保存的 SSH 连接、建立 SSH 连接。不要猜工具名、输出参数、地址或凭据。无需工具则填空数组。\n"
-            '只输出 JSON，topic_summary 须非空。格式为 {"topic_summary":"标题","tool_queries":[]}'
-        )
+        return head + '只输出 JSON，topic_summary 须非空。格式为 {"topic_summary":"标题"}'
 
     @staticmethod
     def extract_json(text: str) -> Optional[dict]:
@@ -154,7 +149,12 @@ class _TitleController:
                 return
             self._inflight.add((window_id, session_id))
         self._refresh_pool()
-        model_query = str(self._pool["plugin.config.read"]("title_model", "") or "")
+        read = self._pool["plugin.config.read"]
+        if not read("title_enabled", True):
+            title = " ".join(str(payload.get("fallback") or "").split())
+            self._on_result(window_id, session_id, title)
+            return
+        model_query = str(read("title_model", "") or "")
         threading.Thread(
             target=self._generate,
             args=(
@@ -170,14 +170,6 @@ class _TitleController:
     def _generate(self, window_id: str, session_id: str, messages: list,
                   fallback: str, model_query: str) -> None:
         title = ""
-        parsed = None
-        job = None
-        try:
-            from drifox_zero.sdk import title_job
-
-            job = title_job(session_id, messages)
-        except Exception as exc:
-            logger.debug(f"[system-title-generator] 跳过推荐 {type(exc).__name__}")
         try:
             raw = self._pool["model.complete"](
                 self.build_prompt(messages),
@@ -195,12 +187,6 @@ class _TitleController:
                 self._inflight.discard((window_id, session_id))
             return
         self._emit(window_id, session_id, title)
-        # 先交付标题，工具检索留在原后台线程，不等待也不另发模型请求。
-        if job and isinstance(parsed, dict):
-            try:
-                job(parsed.get("tool_queries"))
-            except Exception as exc:
-                logger.debug(f"[system-title-generator] 忽略异常推荐 {type(exc).__name__}")
 
     def _emit(self, window_id: str, session_id: str, title: str) -> None:
         """信号桥包一层：单测 monkeypatch 本方法即可断言生成结果。"""
@@ -211,12 +197,19 @@ class _TitleController:
     def _on_result(self, window_id: str, session_id: str, title: str) -> None:
         with self._lock:
             self._inflight.discard((window_id, session_id))
+        if not title:
+            return
         try:
             # 定向到发起窗口 + 发起会话：无参会解析到全局活跃窗口，切会话后误杀/误写结果。
             current = self._pool["session.read"](window_id, session_id=session_id) or {}
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - 读取失败放弃本次提交
+            logger.warning(f"[system-title-generator] 提交前读取会话失败 sid={session_id[:8]}: {exc}")
             return
         if str(current.get("session_id") or "") != session_id:
+            logger.warning(
+                f"[system-title-generator] 丢弃过期标题：sid={session_id[:8]} "
+                f"当前={str(current.get('session_id') or '')[:8]}"
+            )
             return
         self._pool["session.title.commit"](window_id, title, session_id=session_id)
 

@@ -120,6 +120,13 @@ def test_platform_row_state_mapping():
     row.update_state({**info, "running": False})
     assert row.state_label.text() == "服务已停止"
     assert not row.reconnect_btn.isEnabled(), info
+    row.update_state({**info, "config_valid": False, "config_error": "请扫码登录"})
+    assert row.state_label.text() == "待配置：请扫码登录" and not row.reconnect_btn.isEnabled()
+    online = {**info, "connected": True, "connecting": False, "last_received": None}
+    row.update_state(online)
+    assert "尚未收信" in row.state_label.text()
+    row.update_state({**online, "last_received": 1700000000})
+    assert "最近收信" in row.state_label.text()
 
 
 def test_platform_row_forwards_toggle_and_reconnect(monkeypatch):
@@ -155,10 +162,8 @@ def test_session_provider_controls_platform_services_independently_of_settings(q
     monkeypatch.setattr(svc, "shutdown", lambda: calls.append("shutdown"))
     reg.register("plugin.config.read", lambda _: lambda k, default: default, surface="ui", owner="core:ui")
 
-    class Registry:
-        def register_settings_card(self, *args, **kwargs):
-            assert args[:2] == ("system-im", "im_gateway")
-            assert kwargs["section"] == "plugins"
+    def slots(action, *, slot, entry_id, **kwargs):
+        assert (action, slot, entry_id) == ("register", "settings:plugins", "im_gateway")
 
     cid = "service.system-im:register_platform"
     consumer = reg.build_pool(plugin="test-adapter", surface="ui", host=None, declared={cid})
@@ -169,7 +174,7 @@ def test_session_provider_controls_platform_services_independently_of_settings(q
     handle = consumer.inject(cid, attach)
     try:
         assert handle.snapshot()["status"] == "waiting"
-        ui.register_ui(Registry())
+        ui.register_ui({"ui.slots": slots})
         assert calls == []
         register_services(caps)
         assert calls == ["start"]
@@ -190,17 +195,17 @@ def test_session_provider_controls_platform_services_independently_of_settings(q
         assert not hasattr(controls, "get_adapter")
         controls.rebuild_plugin_platforms("sample", restart_if_running=True)
         manager.rebuild_plugin_platforms.assert_called_once_with("sample", restart_if_running=True)
-        ui.register_ui(Registry())
+        ui.register_ui({"ui.slots": slots})
         assert calls == ["start"]
-        assert reload_system("conversation_engine", enabled=False)
+        assert reload_system("session_service", enabled=False)
         assert calls == ["start", "shutdown"]
-        manager.remove_adapters.assert_called_once_with(["sample"], wait=True)
+        manager.remove_adapters.assert_called_once_with(["sample"], wait=False)
         assert get_platform_manager() is None
         assert platforms.get("sample") is None
         assert handle.snapshot()["status"] == "waiting"
         with pytest.raises(PermissionError):
             old("test-adapter", None)
-        assert reload_system("conversation_engine")
+        assert reload_system("session_service")
         assert platforms.get("sample")
         manager.activate_platform.assert_called_once_with("sample")
         handle()
@@ -228,6 +233,8 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch, qtbot):
         {
             "running": True,
             "session_count": 2,
+            "environment": "安装版",
+            "data_dir": "/tmp/mock/gateway",
             "platforms": {
                 "wecom": {"enabled": True, "connected": True, "available": True, "error": None},
                 "feishu": {"enabled": True, "connected": False, "available": True, "error": None},
@@ -256,6 +263,7 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch, qtbot):
         card._refresh()
         assert card._service_switch.isChecked() is True
         assert card._service_state.text() == "运行中"
+        assert "安装版" in card._data_label.text() and "/tmp/mock/gateway" in card._data_label.text()
         assert set(card._rows) >= {"wecom", "feishu"}
         assert card._rows["wecom"].state_label.text() == "在线"
         assert card._rows["feishu"].state_label.text() == "连接中"

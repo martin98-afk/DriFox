@@ -83,7 +83,7 @@ def test_shape_ignores_large_json_container_with_short_strings():
 def test_shape_memo_id_reuse_stale_entry(monkeypatch):
     """id 复用防线：过期条目（orig is not text）不返回 stale 产物。"""
     text = _big_json()
-    monkeypatch.setattr("plugins.conversation_engine.core.context.text_memo.id", lambda _: 1, raising=False)
+    monkeypatch.setattr("plugins.context_pipeline.core.context.text_memo.id", lambda _: 1, raising=False)
     _shape_mod._shape_memo.put("unrelated", "STALE")
     out = shape_json_text(text)
     assert out != "STALE"
@@ -143,7 +143,7 @@ def test_normalize_memo_miss_and_idempotent():
 def test_normalize_memo_id_reuse_stale_entry(monkeypatch):
     """id 复用防线：过期条目不返回 stale 产物。"""
     dirty = "\x1b[31mred\x1b[0m and trailing   \n" * 30
-    monkeypatch.setattr("plugins.conversation_engine.core.context.text_memo.id", lambda _: 1, raising=False)
+    monkeypatch.setattr("plugins.context_pipeline.core.context.text_memo.id", lambda _: 1, raising=False)
     _norm_mod._norm_memo.put("unrelated", "STALE")
     out = normalize_text(dirty)
     assert out != "STALE"
@@ -160,7 +160,7 @@ def test_normalize_memo_lru_bound():
 
 
 def test_byte_budget_counts_shared_text_once_and_keeps_hot_entries():
-    from plugins.conversation_engine.core.context import TextTransformMemo
+    from plugins.context_pipeline.core.context import TextTransformMemo
 
     texts = [str(i) + "正文" * 80 for i in range(4)]
     memo = TextTransformMemo(max_entries=8, max_bytes=2 * sys.getsizeof(texts[0]))

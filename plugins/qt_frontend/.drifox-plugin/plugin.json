@@ -15,61 +15,65 @@
     "services": true
   },
   "capabilities": [
+    "service.tool_service:file_changes",
+    "service.session_service:history_edits",
+    "interaction.entry.register",
+    "service.tool_service:settings_action",
     "model.enumerate",
     "provider.list",
-    "service.conversation_engine:action_queue",
-    "service.conversation_engine:activity",
-    "service.conversation_engine:activity_feed",
-    "service.conversation_engine:agents",
-    "service.conversation_engine:agent_runtimes",
-    "service.conversation_engine:approval_review",
-    "service.conversation_engine:builtin_commands",
-    "service.conversation_engine:chat_session",
-    "service.conversation_engine:chat_worker",
-    "service.conversation_engine:command_parser",
-    "service.conversation_engine:commands",
-    "service.conversation_engine:context_activity",
-    "service.conversation_engine:context_policy_registry",
-    "service.conversation_engine:conversation_activity",
-    "service.conversation_engine:hook_events",
-    "service.conversation_engine:memory",
-    "service.conversation_engine:message_merge",
-    "service.conversation_engine:messages",
-    "service.conversation_engine:model_catalog",
-    "service.conversation_engine:model_declarations",
-    "service.conversation_engine:model_discovery",
-    "service.conversation_engine:model_meta",
-    "service.conversation_engine:model_metadata",
-    "service.conversation_engine:model_refresh",
-    "service.conversation_engine:model_selection",
-    "service.conversation_engine:pipeline",
-    "service.conversation_engine:protocol_dispatch",
-    "service.conversation_engine:provider_models",
-    "service.conversation_engine:provider_profiles",
-    "service.conversation_engine:provider_registry",
-    "service.conversation_engine:provider_save_plan",
-    "service.conversation_engine:run_events",
-    "service.conversation_engine:selector_data",
-    "service.conversation_engine:session_command",
-    "service.conversation_engine:session_events",
-    "service.conversation_engine:session_hooks",
-    "service.conversation_engine:session_state",
-    "service.conversation_engine:session_subscribe",
-    "service.conversation_engine:subagent_executor_registry",
-    "service.conversation_engine:transport_registry",
+    "session.invalidate",
+    "service.session_service:action_queue",
+    "service.session_service:client_activity",
+    "service.event_service:activity_feed",
+    "service.session_service:agents",
+    "service.runtime_service:agent_runtimes",
+    "service.permission_service:approval_review",
+    "service.session_service:builtin_commands",
+    "service.session_service:chat_session",
+    "service.session_service:command_parser",
+    "service.session_service:commands",
+    "service.context_service:context_activity",
+    "service.context_service:context_editor",
+    "service.event_service:conversation_activity",
+    "service.hook_service:hook_events",
+    "service.session_service:memory",
+    "service.session_service:message_merge",
+    "service.session_service:messages",
+    "service.model_service:model_catalog",
+    "service.model_service:model_declarations",
+    "service.model_service:model_discovery",
+    "service.model_service:model_meta",
+    "service.model_service:model_metadata",
+    "service.model_service:model_refresh",
+    "service.model_service:model_selection",
+    "service.model_service:protocol_dispatch",
+    "service.model_service:provider_models",
+    "service.model_service:provider_profiles",
+    "service.model_service:provider_catalog",
+    "service.model_service:provider_save_plan",
+    "service.event_service:run_events",
+    "service.model_service:selector_data",
+    "service.session_service:connect",
+    "service.event_service:session_events",
+    "service.session_service:session_hooks",
+    "service.model_service:transport_choices",
     "service.extension_host:bind_imports",
     "service.extension_host:builtin_reloaders",
     "service.extension_host:capabilities",
     "service.extension_host:component_items",
-    "service.extension_host:components",
-    "service.extension_host:host",
-    "service.extension_host:host_service",
+    "service.extension_host:desktop_runtime",
+    "service.backend_host:activate_desktop",
+    "service.backend_host:stop_desktop",
+    "service.extension_host:component_switches",
+    "service.extension_host:ui_control",
     "service.extension_host:inspect",
-    "service.extension_host:manager",
-    "service.extension_host:plugin_config_registry",
+    "service.extension_host:ui_catalog",
+    "service.extension_host:mcp_sources",
+    "service.extension_host:ui_sources",
+    "service.extension_host:ui_startup",
+    "service.extension_host:config_schemas",
     "service.extension_host:plugin_config_store",
     "service.extension_host:plugin_display",
-    "service.extension_host:plugin_management",
     "service.extension_host:tool_preflight",
     "service.foundation:ca_bundle",
     "service.foundation:config_items",
@@ -81,6 +85,7 @@
     "service.foundation:events",
     "service.foundation:file_operation_recorder",
     "service.foundation:git_worktree",
+    "service.foundation:http_client",
     "service.foundation:identities",
     "service.foundation:info_bar_guard",
     "service.foundation:logging_setup",
@@ -114,50 +119,63 @@
     "service.integrations:session_handler",
     "service.integrations:sync",
     "service.qt_frontend:modules",
-    "service.session_storage:active",
+    "service.session_storage:queries",
     "service.session_storage:history",
     "service.session_storage:history_manager",
+    "service.session_storage:image_utils",
+    "service.session_storage:project_transfer",
     "service.session_storage:session_auto_archive",
     "service.session_storage:session_files",
     "service.session_storage:session_preview",
-    "service.session_storage:session_records",
-    "service.session_storage:store",
+    "service.session_storage:prepare",
+    "service.session_storage:finish",
     "service.session_storage:token_usage_stats",
     "service.system-subagent:profile_model",
     "service.system-subagent:subagent_session",
-    "service.tool_runtime:delivery_evidence",
-    "service.tool_runtime:local_mcp_gateway",
-    "service.tool_runtime:lsp_manager",
-    "service.tool_runtime:mcp",
-    "service.tool_runtime:mcp_clients",
-    "service.tool_runtime:mcp_lsp_safety",
-    "service.tool_runtime:mcp_recovery",
-    "service.tool_runtime:plugin_tool_loader",
-    "service.tool_runtime:registry",
-    "service.tool_runtime:results",
-    "service.tool_runtime:sandbox",
-    "service.tool_runtime:sandbox_config",
-    "service.tool_runtime:schemas",
-    "service.tool_runtime:team_members",
-    "service.tool_runtime:teams",
-    "service.tool_runtime:template_manager",
-    "service.tool_runtime:template_types",
-    "service.tool_runtime:templates",
-    "service.tool_runtime:tool_arg_lines",
-    "service.tool_runtime:tool_classifier",
-    "service.tool_runtime:tool_metadata",
-    "service.tool_runtime:tool_names",
-    "service.tool_runtime:tool_permission_controller",
-    "service.tool_runtime:workspace",
+    "service.tool_service:delivery_evidence",
+    "service.tool_service:local_mcp_gateway",
+    "service.tool_service:lsp_settings",
+    "service.tool_service:mcp",
+    "service.tool_service:mcp_clients",
+    "service.tool_service:mcp_lsp_safety",
+    "service.tool_service:mcp_recovery",
+    "service.tool_service:subscribe_reloads",
+    "service.tool_service:catalog",
+    "service.tool_service:results",
+    "service.tool_service:sandbox",
+    "service.tool_service:sandbox_config",
+    "service.tool_service:schemas",
+    "service.tool_service:security_settings",
+    "service.tool_service:team_members",
+    "service.tool_service:teams",
+    "service.tool_service:report_member_activity",
+    "service.tool_service:template_manager",
+    "service.tool_service:template_types",
+    "service.tool_service:templates",
+    "service.tool_service:tool_arg_lines",
+    "service.tool_service:tool_classifier",
+    "service.tool_service:tool_metadata",
+    "service.tool_service:tool_names",
+    "service.tool_service:tool_permission_controller",
     "service.worktree-manager:worktree",
+    "browser.open",
+    "file.open",
+    "document.preview",
     "session.title.commit"
   ],
   "system_services": {
-    "modes": ["desktop", "ui-preview"],
-    "entries": {
-      "desktop": "launch",
-      "ui-preview": "preview"
+    "process_pool": {
+      "exports": {
+        "host": {
+          "tool": [
+            "service.qt_frontend:live_preview",
+            "service.qt_frontend:live_rebuild",
+            "service.qt_frontend:studio_edit"
+          ]
+        }
+      }
     },
+    "modes": ["desktop", "ui-preview", "zero-desktop"],
     "sdk": {
       "register_chat_frontend": "frontend_binding.register_chat_frontend",
       "Action": "menus.Action",
@@ -335,6 +353,16 @@
           "guard"
         ]
       },
+      "input.attach": {
+        "level": "medium",
+        "summary": "向绑定窗口的草稿添加本地文件，不发送消息",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
       "input.write": {
         "level": "medium",
         "summary": "写入输入框文本",
@@ -347,7 +375,7 @@
       },
       "file.open": {
         "level": "medium",
-        "summary": "打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序",
+        "summary": "打开本地文件与查询接管顺序，接管项通过 ui.slots 的 file:opener 注册",
         "surfaces": [
           "ui"
         ],
@@ -399,7 +427,17 @@
       },
       "ui.url.open": {
         "level": "medium",
-        "summary": "使用系统浏览器打开 HTTP 或 HTTPS 链接",
+        "summary": "打开 HTTP 或 HTTPS 链接，内置浏览器未接管时使用系统浏览器",
+        "surfaces": [
+          "ui"
+        ],
+        "flags": [
+          "guard"
+        ]
+      },
+      "ui.provider.connect_local": {
+        "level": "high",
+        "summary": "为插件自身注册的本机服务商同步聊天模型，不覆盖手动连接或切换已有选择",
         "surfaces": [
           "ui"
         ],
@@ -595,6 +633,18 @@
           "example": "pool['plugin.preferences']('list', plugin='system-context')"
         }
       },
+      "ui.slots": {
+        "level": "high",
+        "summary": "发现当前前端的界面槽位，登记或撤回本插件的界面条目",
+        "surfaces": ["ui"],
+        "flags": ["guard", "factory"],
+        "contract": {
+          "version": 1,
+          "signature": "(action, *, slot='', entry_id='', **options)",
+          "actions": ["list", "register", "update", "unregister"],
+          "example": "pool['ui.slots']('list')"
+        }
+      },
       "ui.panels": {
         "level": "high",
         "summary": "枚举设置页和已注册插件视图，按需在独立前端容器中创建新面板",
@@ -692,7 +742,7 @@
       },
       "plugin.entries": {
         "level": "low",
-        "summary": "侧栏插件条目快照（已分组常驻/插件扩展弹窗）+ 激活 + 方位迁移 + 弹出独立窗口 + 固定标记读写",
+        "summary": "侧栏插件条目快照（已分组常驻/插件扩展弹窗）+ 全量插件与界面位置清单（catalog）+ 激活 + 方位迁移 + 弹出独立窗口 + 固定标记读写",
         "surfaces": [
           "ui"
         ]
@@ -734,7 +784,7 @@
       },
       "model.set": {
         "level": "high",
-        "summary": "设置窗口的供应商与模型（只改窗口实例态，不写全局默认；可按 window_id 定向指定窗口）",
+        "summary": "设置供应商与模型（可按 window_id 和 session_id 指定会话，不写全局默认）",
         "surfaces": [
           "ui"
         ]
@@ -809,6 +859,13 @@
           "ui"
         ]
       },
+      "project.workspace_dialog": {
+        "level": "medium",
+        "summary": "弹出当前项目的工作区设置，由用户选择并确认文件夹，不允许插件指定路径或更改项目名",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "project.write": {
         "level": "high",
         "summary": "切换/新建/归档/导入导出项目与根目录绑定（破坏性，含团队广播）",
@@ -873,11 +930,16 @@
     ],
     "refresh": "refresh_views",
     "live_descriptors": ["PyQt5.QtCore:pyqtSignal"],
+    "live_cache_decorators": ["plugins.qt_frontend.utils.render_cache:render_cache"],
+    "live_enum_owners": ["PyQt5.QtCore:QEvent"],
     "live_type_bases": [
+      "PyQt5.QtCore:QObject",
       "PyQt5.QtWidgets:QWidget", "PyQt5.QtWidgets:QLabel", "PyQt5.QtWidgets:QPushButton",
       "PyQt5.QtWidgets:QToolButton", "PyQt5.QtWidgets:QCheckBox", "PyQt5.QtWidgets:QFrame"
     ],
     "implements": {
+      "interaction.entries": "register_entries",
+      "frontend.desktop": "run_desktop",
       "frontend.plugins": "frontend_plugins",
       "frontend.appearance": "frontend_appearance",
       "frontend.identity": "identity",
@@ -894,13 +956,19 @@
       "frontend.mcp": "mcp_confirm_bar"
     }
   },
+  "reload_independent_modules": true,
   "reload_groups": {
     "isolated_views": ["loaders/isolated_ui.py", "loaders/_view_frame.py"],
     "context_usage": ["widgets/context_usage_ring.py", "widgets/context_usage_tooltip.py", "widgets/usage_feedback.py", "widgets/coding_plan_ring.py", "widgets/balance_display.py"],
     "composer": ["widgets/bottom_input_area.py", "widgets/stop_button.py", "widgets/composer_buttons.py", "widgets/modules/bottom_toolbar_module.py"],
-    "sidebar": ["widgets/tab_panel.py"]
+    "sidebar": ["widgets/tab_panel.py"],
+    "docking": ["widgets/cards/card_dock_handle.py"]
   },
+  "reload_independent_saves": ["docking", "isolated_views", "context_usage", "composer", "sidebar"],
   "reload_paths": {
+    "links.py": [
+      "services"
+    ],
     "capabilities": [
       "services"
     ],
@@ -970,6 +1038,8 @@
     "frontend.py": [
       "services"
     ],
+    "plugin_places.py": ["services"],
+    "ui_services.py": ["services"],
     "live_preview.py": ["services"],
     "live_frontend.py": ["services"],
     "dispatch.py": [

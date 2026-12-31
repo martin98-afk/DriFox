@@ -10,7 +10,7 @@ description: metadata 键总表——register_* 各扩展点支持的附加元�
 
 ---
 
-## 1. 浮动卡片（`register_floating_card`）
+## 1. 浮动卡片（`card:floating`）
 
 | 键 | 类型 | 消费位置 | 语义 |
 |---|---|---|---|
@@ -23,11 +23,11 @@ description: metadata 键总表——register_* 各扩展点支持的附加元�
 | `sidebar_badge` | int \| str \| dict | `ui_slots.parse_sidebar_badge`、`tab_panel.py` `_apply_plugin_badges`、`tab_manager_window.py` `_sync_replace_tab_titles` | 侧栏行与标题栏 tab 的行尾胶囊。`int`/`str` = 文本；`{"text", "tooltip", "tone", "dot", "color", "bg"}` 自定义：`tone` ∈ `muted`（默认灰）/`accent`/`success`/`warning`/`danger`，`dot=True` 只画圆点不显示文字，`color`/`bg` 直接给 `#rrggbb` 覆盖 tone。值为 `0`/空串 = 不显示。改它只更新胶囊文本，不重建侧栏行 |
 | `full_card` | bool | **无消费方** | ⚠️ 见下方「常见误区」 |
 
-**`container` 与 `full_card` 的关系**：实际判据是 `info.container == "full"`（`tab_manager_window.py:4611`）。`full_card=True` 是历史遗留键，全仓零读取（已用 `grep full_card` 核实：只在 `plugins/agent_trace`、`plugins/assistant_hub` 的注册处出现，无任何消费方）。新代码只写 `container="full"`。
+**`container` 与 `full_card` 的关系**：实际判据是 `info.container == "full"`（`tab_manager_window.py:4611`）。`full_card=True` 是历史遗留键，全仓零读取（已用 `grep full_card` 核实：只在 社区插件 `agent-trace`、`plugins/assistant_hub` 的注册处出现，无任何消费方）。新代码只写 `container="full"`。
 
 ---
 
-## 2. 工作区页面（`register_workspace_page`）
+## 2. 工作区页面（`workspace:page`）
 
 | 键 | 类型 | 消费位置 | 语义 |
 |---|---|---|---|
@@ -72,9 +72,9 @@ metadata={"protect": True, "ui_managed": True, "no_offload": True}
 
 | 扩展点 | 键 | 语义 |
 |---|---|---|
-| `register_window` | `group`（方法参数，非 metadata） | `"system"` / `"custom"` / 空（跟随插件归属） |
-| `register_sidebar_item` | `group`（方法参数） | 同上 |
-| `register_footer_stat` | `label` | 统计项显示名 |
+| `window` | `group`（方法参数，非 metadata） | `"system"` / `"custom"` / 空（跟随插件归属） |
+| `sidebar` | `group`（方法参数） | 同上 |
+| `footer:stat` | `label` | 统计项显示名 |
 | 会话对象 `session.metadata` | `_pending_session_refs` | **内部键，插件不要读写**。宿主用它暂存待注入的会话引用（`main_widget.py:7689`、`engine.py:527`） |
 
 ---
@@ -95,7 +95,7 @@ metadata={"protect": True, "ui_managed": True, "no_offload": True}
 
 **4. 以为 `metadata` 有 schema 校验**
 
-没有。键名拼错、类型写错都是静默失效。改完在 `plugins/agent_trace/ui/__init__.py` 的注册里对照一遍有没有对应消费方。
+没有。键名拼错、类型写错都是静默失效。改完在 [Agent Trace 注册代码](https://github.com/martin98-afk/drifox-plugins/blob/main/plugins/agent-trace/ui/__init__.py) 的注册里对照一遍有没有对应消费方。
 
 ---
 

@@ -67,3 +67,33 @@ def test_large_strip_preserves_native_pixels_and_multi_frame_decode():
         assert _Strip(both).decompress(len(pixels) + 3) == pixels + b"end"
         with pytest.raises(codec.ZstdError):
             _Strip(encoded[:-1]).decompress(len(pixels))
+
+
+def test_adaptive_scroll_reuses_only_recent_rows_and_respects_limits():
+    from plugins.qt_frontend.widgets.history_scene import _Strip, codec
+
+    size = 512 * 1024
+    resources = [_Strip(codec.compress(bytes([n]) * size)) for n in range(20)]
+    users = Counter(resources)
+    cache = RowCache(users, adaptive=True)
+    for row in resources:
+        cache.read(row, size)
+    assert not cache.rows and cache.used == 0
+    for row in resources:
+        cache.read(row, size)
+    assert cache.budget == cache.used == 8 * 1024 * 1024
+    for row in resources[-10:]:
+        assert cache.read(row, size)[1][0] == resources.index(row)
+    assert cache.hits == 10
+    cache.clear()
+    assert cache.budget == 2 * 1024 * 1024
+    assert not cache.rows and not cache.images and cache.used == 0
+    cache.read(resources[-1], size)
+    assert not cache.rows
+
+    small = RowCache(users, budget=size, adaptive=True)
+    for row in resources * 2:
+        small.read(row, size)
+    assert small.peak == small.budget == size
+    small.clear()
+    assert small.budget == size

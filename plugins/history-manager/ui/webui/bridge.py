@@ -24,6 +24,50 @@ from PyQt5.QtCore import QObject, QTimer, pyqtSlot
 from loguru import logger
 
 CHANNEL_OBJECT = "webui"
+_HISTORY_FIELD_COUNT = 13
+
+
+def _fast_json(value):
+    """自定义对象仍交给原来的 default=str，避免更改日期或数据类的显示。"""
+    import orjson
+
+    options = orjson.OPT_PASSTHROUGH_DATACLASS | orjson.OPT_PASSTHROUGH_DATETIME | orjson.OPT_PASSTHROUGH_SUBCLASS
+    return orjson.dumps(value, option=options).decode()
+
+
+def _event_payload(name, data):
+    """大列表的普通行只传可变字段。特殊行及未知结构保持原样。"""
+    if name != "data" or not isinstance(data, dict) or data.get("tab") != "history":
+        return data
+    rows = data.get("rows")
+    if type(rows) is not list or len(rows) < 200 or "packed" in data:
+        return data
+    packed = []
+    for row in rows:
+        # 自定义数组会与紧凑行的表示冲突，原样传整个快照。
+        if type(row) is not dict:
+            return data
+        # 下方完整读取 13 个键。长度相等且全部命中就没有扩展字段，无需为每行比较键集合。
+        try:
+            if (
+                len(row) == _HISTORY_FIELD_COUNT
+                and row["team"] == ""
+                and type(row["members"]) is list
+                and not row["members"]
+                and row["branch"] == ""
+                and row["selected"] is False
+                and row["pinned"] is False
+                and row["state"] == ""
+                and row["unread"] is False
+                and row["session_id"] == row["id"]
+            ):
+                packed.append((row["id"], row["title"], row["desc"], row["project"], row["meta"]))
+                continue
+        except KeyError:
+            pass
+        packed.append(row)
+    return {**data, "rows": packed, "packed": True}
+
 
 class WebUIBridge(QObject):
     """JS ↔ Python 通道。方法名与 `kit_js` 里的 `drifox` 对应。"""
@@ -48,7 +92,22 @@ class WebUIBridge(QObject):
             if not isinstance(payload, dict):
                 raise TypeError("RPC 参数必须是对象")
             value = self._page.rpc(method, payload)
-            return json.dumps({"ok": True, "value": value}, ensure_ascii=False, default=str)
+            compact = False
+            if method in ("data", "switch_tab", "filter_project"):
+                snapshot = _event_payload("data", value)
+                compact = snapshot is not value
+                value = snapshot
+            elif method == "select" and isinstance(value, dict) and "data" in value:
+                snapshot = _event_payload("data", value["data"])
+                compact = snapshot is not value["data"]
+                value = {**value, "data": snapshot}
+            reply = {"ok": True, "value": value}
+            if compact:
+                try:
+                    return _fast_json(reply)
+                except (ImportError, TypeError):
+                    pass
+            return json.dumps(reply, ensure_ascii=False, default=str)
         except Exception as e:  # noqa: BLE001 - 任何失败都要回到 JS，否则 Promise 悬空
             logger.warning(f"[WebUI] RPC {method} 失败: {e}")
             return json.dumps({"ok": False, "error": str(e) or type(e).__name__}, ensure_ascii=False)
@@ -73,11 +132,22 @@ class WebUIBridge(QObject):
             self._queue.pop("delta", None)
         elif event == "delta":
             previous = self._queue.get("delta", {})
-            if previous.get("edits"):
-                merged = dict(previous["edits"])
+            if previous.get("reload") or len(previous.get("fronts", ())) + len(payload.get("fronts", ())) > 64:
+                # 页面挂起期间只记一次重取，避免连续新建会话让前插队列无限增长。
+                payload = {"rev": payload["rev"], "reload": True}
+            elif previous.get("edits") or previous.get("fronts"):
+                payload = dict(payload)
+                merged = dict(previous.get("edits", {}))
+                for change in payload.get("fronts", ()):
+                    # 新插入的是完整行，旧标题补丁不能盖回去。
+                    merged.pop(change["row"]["id"], None)
+                    merged.pop(change["drop"], None)
                 for sid, fields in payload.get("edits", {}).items():
                     merged[sid] = {**merged.get(sid, {}), **fields}
-                payload = {**payload, "edits": merged}
+                if merged:
+                    payload["edits"] = merged
+                if previous.get("fronts"):
+                    payload["fronts"] = previous["fronts"] + payload.get("fronts", [])
                 if "base" in previous:
                     payload["base"] = previous["base"]
         if event == "state" and isinstance(payload, dict):
@@ -109,13 +179,14 @@ class WebUIBridge(QObject):
         if self._page.view is None:
             # 页面已挂起：留着，等 resume 后 ready 再发，丢了用户就看不到最新状态
             return
-        batch = [[name, self._queue[name]] for name in self._queue]
+        batch = [[name, _event_payload(name, data)] for name, data in self._queue.items()]
         self._queue.clear()
-        payload = json.dumps(batch, ensure_ascii=False, default=str)
-        # 直接内联 JS 对象字面量时 Servo 解析 200KB 级 payload 要 ~75ms（大列表每次
-        # 刷新都卡在这里）；字符串字面量 + JSON.parse 只要 ~12ms。json.dumps 默认
-        # ensure_ascii=True 把字符串转成全 ASCII 字面量，避免行分隔符等转义坑。
-        self._page.run_js(
-            "window.__drifoxEvents && window.__drifoxEvents(JSON.parse("
-            + json.dumps(payload) + "))"
-        )
+        # Servo 解析字符串再 JSON.parse 比大对象字面量快。保留中文原文，转义 JS 行分隔符。
+        try:
+            # 外层是单个长字符串，标准库转义避免为最坏情况预留数倍输出缓冲。
+            quoted = json.dumps(_fast_json(batch), ensure_ascii=False)
+            quoted = quoted.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+        except (ImportError, TypeError):
+            # 历史数据中可能有孤立代理项、超大整数，沿用兼容编码。
+            quoted = json.dumps(json.dumps(batch, ensure_ascii=False, default=str))
+        self._page.run_js(f"window.__drifoxEvents && window.__drifoxEvents(JSON.parse({quoted}))")

@@ -27,7 +27,7 @@ def register(registry):
             models=[
                 "deepseek-ai/DeepSeek-V4.1-Flash-1214-spot",
                 "deepseek-ai/DeepSeek-V4.1-Flash-1214-fast",
-                "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                "deepseek-ai/DeepSeek-V4.1-Flash",
                 "stepfun-ai/Step-5",
                 "thinkingmachines/Inkling-2-Small",
                 "tencent/Hy4",

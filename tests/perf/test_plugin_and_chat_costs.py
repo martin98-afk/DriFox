@@ -9,7 +9,7 @@ from time import perf_counter_ns
 import pytest
 
 from drifox_zero.loaders import _ast_guard
-from plugins.conversation_engine.core.conversation.message_merge import merge_worker_messages
+from plugins.session_backend.core.conversation.message_merge import merge_worker_messages
 from plugins.qt_frontend.widgets.render import block_render
 from plugins.qt_frontend.widgets.render.blocks import RenderCtx
 
@@ -88,3 +88,47 @@ def test_worker_merge(size):
         print(f"merge peak={tracemalloc.get_traced_memory()[1] / 1024:.1f} KiB")
     finally:
         tracemalloc.stop()
+
+
+def test_long_plain(qapp):
+    ctx = RenderCtx(streaming=True)
+    for prefix in ("", "- "):
+        sep = "\n" if prefix else "\n\n"
+        source = sep.join(f"{prefix}第 {i} 项，中文 English 123。  " for i in range(1500))
+        expected = block_render._thread_markdown().reset().convert(source)
+        assert _measure(f"plain {prefix!r}", lambda: block_render._convert(source, ctx)) == expected
+
+
+def test_analysis_turnover(monkeypatch, tmp_path):
+    guard = _ast_guard
+    monkeypatch.setattr(guard, "_guard_cache", {})
+    monkeypatch.setattr(
+        guard, "_disk_cache_state", dict(guard._disk_cache_state, loaded=True, enabled=False, entries={})
+    )
+    monkeypatch.setattr(guard, "_schedule_flush", lambda: None)
+    path = tmp_path / "entry.py"
+    sources = [f"def register(registry):\n    return {i}\n" for i in range(480 + 12 * 3)]
+
+    def load(source):
+        return guard.guard_plugin_source(source, path, plugin_dir=tmp_path)[0].ok
+
+    for source in sources[:480]:
+        assert load(source)
+    versions = iter(sources[480:])
+    misses = 0
+    analyze = guard._analyze_source
+
+    def track(source, names):
+        nonlocal misses
+        misses += 1
+        return analyze(source, names)
+
+    monkeypatch.setattr(guard, "_analyze_source", track)
+
+    def reload_batch():
+        assert all(load(next(versions)) for _ in range(3))
+        return sum(load(source) for source in sources[320:480])
+
+    assert _measure("3 updates + 160 revisits", reload_batch) == 160
+    print(f"retained analyses={len(guard._guard_cache)} misses={misses}")
+    assert misses == len(sources) - 480

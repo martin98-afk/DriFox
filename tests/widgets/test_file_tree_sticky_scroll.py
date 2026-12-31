@@ -6,17 +6,19 @@
 直接折叠当前文件夹。
 
 实现：``plugins/file-tree/ui/sticky_scroll.py`` 的 ``StickyScrollOverlay``
-—— 纯覆盖式自绘浮层，不改 model / proxy / delegate。
+—— 独立占位的自绘吸顶条，不改 model / proxy / delegate。
 
 覆盖：
 1. 滚到最顶部不吸顶（顶部行本身可见，不该白占一行盖住内容）
 2. 滚动后祖先链逐层出现（浅→深）
-3. 5 行上限 + 视口半高上限
+3. 5 行上限 + 容器高度限制
 4. 点箭头折叠 / 点行定位
 5. 滚轮必须转发到 viewport（否则鼠标停在吸顶区滚不动树）
 6. model reset / rowsRemoved 同步清空持有的索引（否则重绘解引用野指针 → 原生崩溃）
 7. eventFilter 不碰 tree（树析构期 viewport 已是悬空指针 → 0xC0000005）
+8. 矮面板、跨子树和增量删除后，滚动值与吸顶目录必须稳定
 """
+
 import importlib.util
 import os
 import sys
@@ -239,9 +241,7 @@ class TestAncestorChain:
         for frac in (0.2, 0.4, 0.6, 0.8, 1.0):
             tree.scroll_to(int(bar.maximum() * frac))
             for idx in tree.overlay.rows():
-                assert tree.view.isExpanded(idx), (
-                    f"折叠目录 {idx.data()} 不应出现在吸顶区"
-                )
+                assert tree.view.isExpanded(idx), f"折叠目录 {idx.data()} 不应出现在吸顶区"
 
     def test_all_sticky_rows_are_expanded(self, tree):
         """全量扫描：任意滚动位置下，吸顶行必须都是展开态"""
@@ -262,14 +262,13 @@ class TestRowLimit:
             tree.scroll_to(int(bar.maximum() * frac))
             assert len(tree.overlay.rows()) <= sticky_mod.MAX_ROWS
 
-    def test_limited_by_half_viewport(self, tmp_path):
+    def test_only_full_rows_fit_short_viewport(self, tmp_path):
         """视口很矮时也不允吸顶条吃掉整屏（行数上限之外的高度兜底）"""
         t = _Tree(tmp_path, viewport_h=90)
         try:
             t.scroll_to(t.view.verticalScrollBar().maximum() // 3)
-            if t.overlay.isHidden():
-                pytest.skip("该滚动位置无吸顶内容")
-            assert t.overlay.height() <= t.view.height()
+            assert t.overlay.rows_height() <= t.view.height()
+            assert t.overlay.rows_height() == (0 if t.overlay.isHidden() else t.overlay.height())
         finally:
             t.teardown()
 
@@ -320,6 +319,7 @@ class TestInteraction:
 
 # ── 4.5 内嵌不遮挡（不碰滚动值） ─────────────────────────
 
+
 class TestEmbeddedNoScrollMutation:
     """吸顶条必须「真实占位」而不是覆盖层 + setViewportMargins
 
@@ -354,9 +354,9 @@ class TestEmbeddedNoScrollMutation:
         tree.scroll_to(bar.maximum() // 3)
         if tree.overlay.isHidden():
             pytest.skip("该滚动位置无吸顶内容")
-        assert tree.overlay.height() == (
-            tree.overlay.row_height() * len(tree.overlay.rows())
-        ), "吸顶条高度必须恰好等于内容行数 × 行高"
+        assert tree.overlay.height() == (tree.overlay.row_height() * len(tree.overlay.rows())), (
+            "吸顶条高度必须恰好等于内容行数 × 行高"
+        )
         # 树顶（在父容器坐标系里）应位于吸顶条下方
         host = tree.overlay.parent()
         assert tree.view.geometry().top() >= tree.overlay.geometry().bottom()
@@ -371,7 +371,9 @@ class TestEmbeddedNoScrollMutation:
         assert bar.value() < bar.maximum(), "往上滚必须能离开底部"
         assert bar.value() >= 0
 
+
 # ── 4.6 抖动回归（条高振荡 / 补偿失配） ─────────────────
+
 
 class TestNoJitter:
     """单向滚动时吸顶高度不得回缩，条高变化必须与滚动值等量同步
@@ -416,24 +418,26 @@ class TestNoJitter:
         assert not rises, f"向上滚动条高出现回涨：{rises[:5]}（全序列 {heights}）"
 
     def test_sibling_switch_keeps_height(self, tree):
-        """第二层兄弟目录切换时条高不得掉档
-
-        历史 bug（用户实测「两个吸顶文件夹切换很难受」）：旧目录已完全滚出、
-        新目录还没完全滚出，中间一帧只剩上层 → 条高 34→17→34。
-        修法：同深度旧行保留到新行接手。
-        """
-        bar = tree.view.verticalScrollBar()
+        """在两个都展开的同级目录间往返，不能在交接时短暂丢掉最下层。"""
+        first = tree.index_for_path(tree.deep)
+        sibling = _item("t1", "/root/d0/s0/t1", True)
+        for j in range(30):
+            sibling.appendRow(_item(f"g{j}", f"/root/d0/s0/t1/g{j}", False))
+        tree.model.itemFromIndex(first.parent()).appendRow(sibling)
+        tree.view.expand(sibling.index())
+        tree.view.doItemsLayout()
         _pump(5)
-        tree.scroll_to(0)
-        rh = tree.overlay._measure_row_height()
-        deep = tree.index_for_path(tree.deep)  # t0（d0 的最后一层）
-        last = deep.child(tree.model.rowCount(deep) - 1, 0)
-        edge = tree.view.visualRect(last).top() + rh + bar.value()  # 滚过 t0 末尾
-        start = max(0, edge - 3 * rh)
-        seq = self._scan(tree, start, 6 * rh, +1)
-        heights = [h for _, h in seq]
-        drops = [(a, b) for a, b in zip(heights, heights[1:]) if b < a]
-        assert not drops, f"兄弟切换时条高掉档：{drops[:5]}（全序列 {heights}）"
+
+        bar = tree.view.verticalScrollBar()
+        rh = tree.overlay.row_height()
+        edge = tree.view.visualRect(sibling.index()).top()
+        tree.scroll_to(edge - 5 * rh)
+        assert tree.names() == ["d0", "s0", "t0"]
+        for direction, target in ((1, "t1"), (-1, "t0")):
+            for _ in range(5 * rh):
+                tree.scroll_to(bar.value() + direction)
+                assert tree.overlay.height() == 3 * rh, (direction, bar.value(), tree.names())
+            assert tree.names() == ["d0", "s0", target]
 
     def test_scroll_compensates_height_one_to_one(self, tree):
         """条高每变 d，滚动值必须同步变 d（``S - h`` 恒定 = 内容屏幕零位移）
@@ -452,6 +456,136 @@ class TestNoJitter:
         assert not bad, f"条高变化未与滚动值等量同步：{bad[:5]}"
 
 
+@pytest.fixture
+def nested_tree(tmp_path):
+    """预先填好两个同级的五层目录，让实际代理、树视图和吸顶条一起参与布局。"""
+
+    def entry(path, is_dir=True):
+        return scanner_mod._DirEntry(name=path.name, path=str(path), is_dir=is_dir)
+
+    host = QWidget()
+    view = tree_widget_mod.FileTreeView(host)
+    view.setAnimated(False)
+    view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+    sticky = StickyScrollOverlay(view, host)
+    layout = QVBoxLayout(host)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    layout.addWidget(sticky)
+    layout.addWidget(view, 1)
+    model = FileTreeModel(view)
+    proxy = FileTreeFilterProxy(view)
+    proxy.setSourceModel(model)
+    view.setModel(proxy)
+    sticky.bind_model(proxy)
+    roots = [tmp_path / "a", tmp_path / "b"]
+    model.set_project(str(tmp_path), [entry(path) for path in roots])
+    for path in roots:
+        for name in ("one", "two", "three", "four"):
+            model.populate_children(str(path), [entry(path / name)])
+            path /= name
+        model.populate_children(str(path), [entry(path / f"{i:02}.py", False) for i in range(40)])
+
+    host.resize(360, 550)
+    host.show()
+    view.expandAll()
+    view.doItemsLayout()
+    _pump(8)
+    try:
+        yield host, view, sticky
+    finally:
+        sticky.bind_model(None)
+        view.setModel(None)
+        host.close()
+        host.deleteLater()
+        _pump()
+
+
+class TestStickySettles:
+    """一次输入后继续逐轮观察，避免只采偶数帧漏掉两种状态间的振荡。"""
+
+    @staticmethod
+    def _assert_settled(bar, sticky):
+        _pump(6)
+        frames = []
+        for _ in range(8):
+            _pump(1)
+            frames.append((bar.value(), sticky.height(), sticky.rows_height(), tuple(r.data() for r in sticky.rows())))
+        assert len(set(frames)) == 1, frames
+        assert sticky.height() == sticky.rows_height()
+        assert not sticky._pending.isActive()
+
+    def test_short_panel_with_deep_folders(self, nested_tree):
+        host, view, sticky = nested_tree
+        rh = sticky.row_height()
+        # 高度恰好容纳 12 行时，按剩余树高计算上限会在 4、5 行间振荡。
+        host.resize(360, 12 * rh)
+        _pump(6)
+        bar = view.verticalScrollBar()
+        bar.setValue(12 * rh)
+        self._assert_settled(bar, sticky)
+        assert [idx.data() for idx in sticky.rows()] == ["one", "two", "three", "four"]
+        assert bar.value() - sticky.height() == 12 * rh
+
+        host.resize(360, 15 * rh)
+        self._assert_settled(bar, sticky)
+        assert len(sticky.rows()) == 5
+        assert bar.value() - sticky.height() == 12 * rh
+
+    def test_resize_paints_sticky_and_tree_together(self, nested_tree):
+        host, view, sticky = nested_tree
+        rh = sticky.row_height()
+        view.verticalScrollBar().setValue(12 * rh)
+        _pump(8)
+        frames = []
+
+        class PaintSpy(QObject):
+            def eventFilter(self, obj, event):  # noqa: N802
+                if event.type() == QEvent.Paint:
+                    frames.append((sticky.height(), sticky.rows_height(), view.y()))
+                return False
+
+        spy = PaintSpy()
+        sticky.installEventFilter(spy)
+        view.viewport().installEventFilter(spy)
+        try:
+            for lines in (12, 16, 11):
+                host.resize(360, lines * rh)
+                _pump(8)
+        finally:
+            sticky.removeEventFilter(spy)
+            view.viewport().removeEventFilter(spy)
+        assert frames
+        assert all(actual == target == tree_y for actual, target, tree_y in frames), frames
+
+    def test_cross_subtree_end_one_pixel_at_a_time(self, nested_tree):
+        host, view, sticky = nested_tree
+        bar = view.verticalScrollBar()
+        bar.setValue(12 * sticky.row_height())
+        _pump(6)
+        assert len(sticky.rows()) == 5
+        sibling = view.model().index(1, 0)
+        bar.setValue(bar.value() + view.visualRect(sibling).top() - 1)
+        self._assert_settled(bar, sticky)
+        before = view.mapTo(host, view.visualRect(sibling).topLeft()).y()
+        bar.setValue(bar.value() + 1)
+        self._assert_settled(bar, sticky)
+        assert [idx.data() for idx in sticky.rows()] == ["a", "one", "two", "three"]
+        assert view.mapTo(host, view.visualRect(sibling).topLeft()).y() == before - 1
+
+    def test_removing_unrelated_file_keeps_position(self, nested_tree, tmp_path):
+        _, view, sticky = nested_tree
+        bar = view.verticalScrollBar()
+        bar.setValue(12 * sticky.row_height())
+        _pump(6)
+        before = bar.value(), sticky.row_paths()
+        assert before[1]
+        view.model().sourceModel().remove_node(str(tmp_path / "b/one/two/three/four/39.py"))
+        assert not sticky.rows()  # 模型删除仍须同步丢弃失效索引
+        self._assert_settled(bar, sticky)
+        assert (bar.value(), sticky.row_paths()) == before
+
+
 # ── 4.7 背景透明（与文件树背景对齐） ─────────────────────
 
 
@@ -459,9 +593,7 @@ class TestBackgroundAlignment:
     """吸顶条不自己填背景：留白区下方就是卡片背景，自填会叠成两层"""
 
     def test_no_opaque_paint_attribute(self, tree):
-        assert not tree.overlay.testAttribute(
-            Qt.WA_OpaquePaintEvent
-        ), "不能声明整块不透明，否则透明处留残留像素"
+        assert not tree.overlay.testAttribute(Qt.WA_OpaquePaintEvent), "不能声明整块不透明，否则透明处留残留像素"
 
     def test_background_not_filled_by_overlay(self, tree):
         """paintEvent 不填背景：抓图后角落像素应保持透明"""
@@ -471,17 +603,19 @@ class TestBackgroundAlignment:
         img = tree.overlay.grab().toImage()
         # 控件最右侧空白区（文字/图标/边框之外）必须仍是透明
         corner = img.pixelColor(max(0, img.width() - 3), 1)
-        assert (
-            corner.alpha() == 0
-        ), f"吸顶条背景应透明（露出卡片底色），实测 corner alpha={corner.alpha()}"
+        assert corner.alpha() == 0, f"吸顶条背景应透明（露出卡片底色），实测 corner alpha={corner.alpha()}"
 
 
 # ── 5. 滚轮转发 ───────────────────────────────────────────
 
 
 class TestWheelForwarding:
-    def test_wheel_reaches_viewport(self, tree, monkeypatch):
+    def test_wheel_reaches_viewport(self, tree, qtbot):
         """吸顶条盖住视口顶部：不转发滚轮，鼠标停在这里就滚不动树"""
+        from plugins.qt_frontend.utils.scroll_tuning import ensure_wheel_filter
+
+        # 应用守卫会在第一次滚轮事件中安装过滤器，先安装再观察，避免监听顺序依赖。
+        assert ensure_wheel_filter(tree.view) is not None
         received = []
         spy = _WheelSpy(received)
         tree.view.viewport().installEventFilter(spy)
@@ -498,8 +632,11 @@ class TestWheelForwarding:
             Qt.NoScrollPhase,
             False,
         )
+        bar = tree.view.verticalScrollBar()
+        initial = bar.value()
         tree.overlay.wheelEvent(ev)
-        assert received, "滚轮事件必须投递到 viewport（install_fast_wheel 装在那里）"
+        assert len(received) == 1, "滚轮事件必须恰好投递到 viewport 一次"
+        qtbot.waitUntil(lambda: bar.value() > initial)
 
     def test_wheel_not_swallowed_when_no_viewport(self, tree):
         """viewport 缺失时不能崩，且事件要放行"""

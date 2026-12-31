@@ -21,7 +21,7 @@
 
 import pytest
 
-from plugins.conversation_engine.core.hooks.hook_manager import Hook, HookManager, HookMatchRule, HookType
+from plugins.hook_dispatch.core.hooks.hook_manager import Hook, HookManager, HookMatchRule, HookType
 
 
 @pytest.fixture

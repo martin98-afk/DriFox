@@ -22,9 +22,9 @@ def qapp():
 
 
 def _make_worker(qapp, api_key):
-    from plugins.conversation_engine.core.workers.chat_worker import OpenAIChatWorker
+    from plugins.model_backend.inference.model_exchange import ModelExchange
 
-    return OpenAIChatWorker(
+    return ModelExchange(
         messages=[{"role": "user", "content": "hi"}],
         session_messages=[],
         llm_config={"API_URL": "https://api.deepseek.com", "API_KEY": api_key, "模型名称": "deepseek-chat"},

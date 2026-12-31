@@ -59,7 +59,13 @@ def test_stop_keeps_reply_tail_at_footer(flow, compact_output_plugin, monkeypatc
     def position():
         footer = card._footer_bar.mapTo(viewport, QPoint()).y()
         tail = viewer.mapTo(viewport, QPoint(0, viewer.height())).y()
-        return viewport.height() - footer, viewport.height() - tail, bar.maximum() - bar.value()
+        # 停止过程可能同时收起插件卡片和输入托盘。相对于实际可阅读区逐帧检查。
+        bottom = min(
+            widget.y()
+            for widget in (chat._bottom_card_container, chat._completion_container, chat._bottom_input_container)
+            if widget.isVisible() and widget.height()
+        ) - viewport.mapTo(chat, QPoint()).y()
+        return bottom - footer, bottom - tail, bar.maximum() - bar.value()
 
     frames = []
 

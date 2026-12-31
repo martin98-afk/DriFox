@@ -2,8 +2,8 @@
 
 import pytest
 
-from plugins.conversation_engine.loaders import provider_loader
-from plugins.tool_runtime.loaders import plugin_tool_loader as tools
+from plugins.model_backend.loaders import provider_loader
+from plugins.tool_backend.loaders import plugin_tool_loader as tools
 from tools.eol_guard import write_text_keep_eol as write
 
 

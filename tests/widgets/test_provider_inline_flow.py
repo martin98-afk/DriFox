@@ -47,7 +47,7 @@ class _DummyBridge:
 
 
 def _provider_card(monkeypatch, provider_info=None):
-    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
     from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
     reg = ProviderRegistry()
@@ -65,6 +65,8 @@ def _provider_card(monkeypatch, provider_info=None):
     class _FakeSettings:
         def __init__(self):
             self.llm_model_overrides = SimpleNamespace(value={})
+            self.llm_font_family = SimpleNamespace(value="")
+            self.ui_font_family = SimpleNamespace(value="")
             self.saved = 0
 
         def set(self, item, value, save=False):
@@ -258,7 +260,7 @@ def test_model_batch_actions_refresh_candidates_only_when_membership_changes(qtb
     monkeypatch.setattr(card, "_caps_for", lambda name: {})
     card._dispatch('pe:model:batch:disable:["keep","missing"]')
     assert "keep" in card._disabled and "missing" not in card._disabled
-    assert card._section.events[-1][1][1] is None
+    assert card._section.events[-1] == ("__setModelStates", (["keep"], False))
     card._dispatch('pe:model:batch:delete:["old","keep"]')
     assert card._models == ["old"]
     assert "keep" not in card._disabled
@@ -271,7 +273,7 @@ def test_model_batch_actions_refresh_candidates_only_when_membership_changes(qtb
 def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
     """页内编辑表单复用统一 Web 页，不创建独立 SettingsWebPage / Qt 页。"""
     from plugins.foundation.utils.config import Settings
-    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
     from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
     reg = ProviderRegistry()
@@ -319,6 +321,15 @@ def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
     card.dispose()
 
 
+def test_fetch_prunes_legacy_models_across_both_lists(qapp, monkeypatch):
+    card, _fake = _provider_card(monkeypatch)
+    card._models = ["gpt-4", "gpt-5", "team/gpt-4"]
+    card._on_fetch_success(["gpt-4", "gpt-6", "gpt-6.1"])
+    assert card._models == ["gpt-6.1", "gpt-6", "team/gpt-4"]
+    assert "gpt-4" not in card._fetched_models
+    card.dispose()
+
+
 def test_fetch_success_merges_to_model_list(qapp, monkeypatch):
     import plugins.qt_frontend.qt as desktop_ui
 
@@ -351,6 +362,10 @@ class _FakeWeb:
         self._suspended = False
         self.events = []
         self._form_payloads = []
+        self.viewport_scroll = False
+
+    def set_viewport_scroll(self, enabled):
+        self.viewport_scroll = enabled
 
     def call_js(self, fn, *args):
         self.events.append((fn, args))
@@ -416,6 +431,7 @@ def test_settings_card_web_views_switch_in_same_document(qapp):
     host.open_provider_form(form)
     assert form.activated == 1
     assert host.is_provider_inline_active() is True
+    assert host.providerWebSection.viewport_scroll
 
     host.providerWebSection.events.clear()
     host.providerWebSection._form_payloads.clear()
@@ -427,6 +443,7 @@ def test_settings_card_web_views_switch_in_same_document(qapp):
 
     host.show_provider_wall()
     assert form.disposed == 1
+    assert not host.providerWebSection.viewport_scroll
     assert host._active_provider_form is None
     assert host._provider_view_request == "wall"
     assert ("__setProviderView", ("wall",)) in host.providerWebSection.events
@@ -444,7 +461,7 @@ def test_settings_card_web_views_switch_in_same_document(qapp):
 
 
 def test_settings_card_provider_schema_has_wall_and_catalog(qapp, monkeypatch):
-    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
     from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     reg = ProviderRegistry()
@@ -482,7 +499,7 @@ def test_settings_card_provider_schema_has_wall_and_catalog(qapp, monkeypatch):
 
 
 def test_model_catalog_payload_and_manual_refresh(qapp, monkeypatch):
-    from plugins.conversation_engine.core.modelmeta import models_dev_sync as mds
+    from plugins.model_backend.core.modelmeta import models_dev_sync as mds
     from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
     class _Host(QObject):
@@ -606,7 +623,7 @@ def test_provider_page_frontend_contracts():
         assert token in mjs
     # 整行可点即切换勾选（非互斥），Shift 范围勾选
     assert "selectModelRow" in mjs
-    assert "setSelected(line, !selection.has(line))" in mjs
+    assert "setSelected(item, !selection.has(item))" in mjs
     assert "const multi = !!" not in mjs
     assert "rows) r.dataset.selected = 'false';" not in mjs
     assert "e.shiftKey" in mjs
@@ -637,6 +654,7 @@ function makeStub(tag) {
     node.classList = {
         add(c) { if (!node.cls.split(' ').includes(c)) node.cls = (node.cls + ' ' + c).trim(); },
         contains(c) { return node.cls.split(' ').includes(c); },
+        toggle(c, add) { if (add) this.add(c); else node.cls = node.cls.split(' ').filter(x => x !== c).join(' '); },
     };
     Object.defineProperty(node, 'innerHTML', { get: () => '', set: () => {} });
     Object.defineProperties(node, {
@@ -658,6 +676,7 @@ function makeStub(tag) {
         return c;
     };
     node.appendChild = c => node.insertBefore(c, null);
+    node.append = (...children) => children.forEach(child => node.appendChild(child));
     node.setAttribute = (k, v) => { node.attrs[k] = String(v); };
     node.getAttribute = k => (k in node.attrs ? node.attrs[k] : null);
     node.addEventListener = (ev, fn) => { (node.listeners[ev] || (node.listeners[ev] = [])).push(fn); };
@@ -706,6 +725,8 @@ function makeStub(tag) {
 }
 
 global.window = global;
+global.addEventListener = () => {};
+global.ResizeObserver = class { observe() {} };
 global.document = { createElement: makeStub, querySelector: () => null, addEventListener() {}, removeEventListener() {} };
 global.SEARCH_ICON = '';
 const bridge = { calls: [], invoke(a) { this.calls.push(a); }, setValue() {} };
@@ -840,8 +861,12 @@ def test_provider_list_move_only_within_same_group(monkeypatch, qapp):
         "b": {"provider_name": "Moonshot"},
     }
 
+    class ProviderItem(QObject):
+        valueChanged = pyqtSignal(object)
+        value = providers
+
     class _FakeCfg:
-        llm_saved_providers = SimpleNamespace(value=providers)
+        llm_saved_providers = ProviderItem()
 
     monkeypatch.setattr(Settings, "get_instance", classmethod(lambda cls: _FakeCfg()))
     monkeypatch.setattr(
@@ -1098,7 +1123,7 @@ def test_model_selector_card_jumps_to_unified_provider_page(monkeypatch, qapp):
 
 def test_provider_url_field_offers_preset_endpoint_combo(qapp, monkeypatch):
     """添加预置供应商：API URL 不再锁死，多端点走下拉切换，单端点仍是普通输入框。"""
-    from plugins.conversation_engine.registries.provider_registry import ProviderDef, ProviderRegistry
+    from plugins.model_backend.registries.provider_registry import ProviderDef, ProviderRegistry
     from plugins.foundation.utils.config import Settings
     from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
@@ -1165,3 +1190,49 @@ def test_provider_url_field_offers_preset_endpoint_combo(qapp, monkeypatch):
     solo = _url_row("单端供应商")
     assert not solo.get("suggestions")
     assert not solo.get("readonly")
+
+
+def test_login_status_and_save_wait_for_desktop_confirmation(qtbot, monkeypatch):
+    from plugins.qt_frontend.qt.info_bar import InfoBar
+
+    for kind in ("warning", "success", "error", "info"):
+        monkeypatch.setattr(InfoBar, kind, lambda *a, **kw: None)
+    card, _ = _provider_card(monkeypatch)
+    qtbot.addWidget(card)
+    saved = []
+    card.saved.connect(lambda _, data: saved.append(data["API_KEY"]))
+    card._login_running = True
+    card._on_save()
+    assert not saved
+    card._accept_login(card._login_generation, "", "代理连接失败（503）")
+    assert "503" in card._values()["pe:login_result"]
+    assert card._form["api_key"] == "sk-test"
+    card._login_running = True
+    card._accept_login(card._login_generation, "fresh", "已授权")
+    assert "保存" in card._values()["pe:login_result"]
+    card._on_save()
+    assert saved == ["fresh"]
+
+
+def test_reauth_only_commits_interactive_login_on_explicit_save(qtbot, monkeypatch):
+    from plugins.model_backend.registries.provider_registry import ProviderRegistry
+    from plugins.qt_frontend.qt.info_bar import InfoBar
+
+    monkeypatch.setattr(InfoBar, "success", lambda *a, **k: None)
+    card, _ = _provider_card(monkeypatch)
+    qtbot.addWidget(card)
+    calls = []
+    provider = ProviderRegistry.get_instance().get("DeepSeek")
+    provider.capabilities["recover_login_hook"] = lambda old, new: calls.append((old, new)) or True
+    saved = []
+    card.saved.connect(lambda _, data: saved.append(data["API_KEY"]))
+    card._login_running = True
+    card._accept_login(card._login_generation, "fresh", "ok")
+    assert calls == []
+    card._on_save()
+    assert calls == [("sk-test", "fresh")]
+    assert saved == ["sk-test"]
+    card._write_value("pe:field:api_key", "pasted")
+    card._on_save()
+    assert len(calls) == 1
+    assert saved[-1] == "pasted"

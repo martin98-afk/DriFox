@@ -57,7 +57,7 @@ def _active(scope, session):
     if tm is None or chat is None or tm.get_current_window() is not chat:
         raise RuntimeError("没有活动的对话窗口")
     backend = chat.backend
-    if not scope or scope != backend.tool_executor.scope_id or session != (backend.selected_session_id or ""):
+    if not scope or scope != backend.tool_resources.scope_id or session != (backend.selected_session_id or ""):
         raise PermissionError("仅允许操作调用工具的当前会话")
     return tm, chat
 
@@ -127,7 +127,7 @@ def preview(tm, chat, target, image=True):
 
 
 def for_executor(host):
-    scope = getattr(getattr(host, "_backend", None), "_window_id", "")
+    scope = getattr(host, "_window_id", "") or getattr(getattr(host, "_backend", None), "_window_id", "")
 
     def invoke(*, session, target, image=True):
         return _on_main(lambda: preview(*_active(scope, session), target, image))
@@ -136,11 +136,34 @@ def for_executor(host):
 
 
 def rebuild_for_executor(host):
-    scope = getattr(getattr(host, "_backend", None), "_window_id", "")
+    scope = getattr(host, "_window_id", "") or getattr(getattr(host, "_backend", None), "_window_id", "")
 
     def invoke(*, session, target, generation, frontend_generation):
         from .live_frontend import rebuild
 
         return _on_main(lambda: rebuild(*_active(scope, session), target, generation, frontend_generation))
+
+    return invoke
+
+
+def studio_for_executor(host, ctx):
+    """The stable tool port discovers the studio only after its actual UI publication."""
+    scope = getattr(host, "_window_id", "") or getattr(getattr(host, "_backend", None), "_window_id", "")
+
+    def invoke(*, session, action, **args):
+        def edit():
+            # This is a specific desktop-studio tool bridge, not a generic remote UI gateway.
+            if ctx.plugin != "desktop-studio" or ctx.check_access is None:
+                raise PermissionError("当前调用没有桌面工坊权限")
+            ctx.check_access()
+            _, chat = _active(scope, session)
+            pool = ctx.registry.build_pool(surface="ui", host=chat, plugin=ctx.plugin)
+            service = "service.desktop-studio:edit"
+            if service not in pool:
+                raise PermissionError("桌面工坊尚未加载或未授权")
+            # The frontend's window id and backend's executor scope are distinct identifiers.
+            return pool[service]("submit", chat._window_id, session, action, **args)
+
+        return _on_main(edit)
 
     return invoke

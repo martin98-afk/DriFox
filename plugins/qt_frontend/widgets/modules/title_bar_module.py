@@ -34,7 +34,7 @@ from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QMenu, QPushButto
 
 from ...contracts.ui_module import UIModule
 from ...utils.app_icon import AppIcon
-from ...utils.design_tokens import Colors, font_size_css, opaque_surface_color
+from ...utils.design_tokens import Colors, font_size_css
 from ...utils.scroll_tuning import scroll_wheel_to
 from ...utils.appearance import get_font_family_css, get_icon, get_unified_font
 
@@ -47,7 +47,7 @@ class _ProjectChip(QPushButton):
     （BranchChip）本就由托盘与标题栏共用，所以托盘、标题栏两处的项目/分支
     观感一致。
 
-    点击 = 展开/收起项目选择面板。
+    点击 = 向下弹出项目菜单（与新建会话页项目入口同一浮层）。
     """
 
     _MAX_TEXT_W = 220
@@ -105,21 +105,9 @@ class _ProjectChip(QPushButton):
 
 
 class SessionBar(QWidget):
-    """chat 区顶部的会话标题条（布局内实体控件）。
+    """会话标题始终由页面布局定位。正式会话在下层铺满消息，首页只留拖拽带。"""
 
-    历史实现由两层独立顶层窗组成（渐变 backdrop + 透明 surface），靠全局事件
-    过滤器跟踪几何、按遮挡区域裁剪遮罩、持有 WebEngine 合成表面，并在
-    WM_SIZING 里手动平移浮层。这些机制每帧都要重算几何与遮罩，窗口 resize
-    还要等 Qt relayout 后才对齐，体感就是额外开销与跟手延迟。
-
-    改为布局内的普通控件后：父布局把它放在滚动区正上方，resize 由 Qt 布局
-    一次完成；标题不再覆盖内容，滚动消息不会从它下面穿过，遮罩、表面持有与
-    WM_SIZING 同步全部删除。
-
-    保留两处让位：
-    - 右上窗口按钮压住标题行时，title_row 右留白止于按钮组左界（标题下拉不被盖住）；
-    - macOS 主窗沿用原生标题栏中间槽（title_row 借出，本控件高度归零）。
-    """
+    viewport_item = None
 
     #: 标题行下方呼吸留白。行内控件高度是对齐契约的一部分（28px 时图标
     #: 中线落在 18~19，与右上 36×38 窗口按钮同带），不能再放大；标题条
@@ -267,10 +255,12 @@ class SessionBar(QWidget):
             self._base_color = QColor(container.palette().color(container.backgroundRole()))
         else:
             self._base_color = None
+        if self.viewport_item is not None:
+            self.viewport_item.sync_fade()
         self.update()
 
     def paintEvent(self, event):
-        if self._base_color is None:
+        if self._base_color is None or (self.viewport_item is not None and not self._welcome_active):
             return
         painter = QPainter(self)
         painter.fillRect(self.rect(), self._base_color)
@@ -335,8 +325,10 @@ class SessionBar(QWidget):
 
     @property
     def message_overlap(self) -> int:
-        """标题条不覆盖消息区：阅读跳转不再需要垫偏移。"""
-        return 0
+        """让主动跳转的消息落在标题渐变结束处。"""
+        if self.viewport_item is None or self._welcome_active:
+            return 0
+        return self.viewport_item.top + self.viewport_item.TOP_FADE
 
     # ── 显隐 / 平台 ───────────────────────────────────────
 
@@ -359,11 +351,9 @@ class SessionBar(QWidget):
         self.updateGeometry()
 
     def _sync_message_inset(self) -> None:
-        """欢迎页让欢迎卡贴视口顶（顶留白归零），回到会话页恢复原基线。
-
-        实心标题条不覆盖消息区，但欢迎页沿用旧口令：视口顶距与消息 layout
-        top margin 同时清零，欢迎卡才能从滚动区 y=0 开始。
-        """
+        """独立使用标题模块时保留原始边距，全高视口统一管理上下留白。"""
+        if self.viewport_item is not None:
+            return
         area = self._scroll_area
         if area is None:
             return
@@ -444,9 +434,6 @@ class TitleBarModule(UIModule):
     module_id = "title_bar"
 
     def build(self, host) -> None:
-        from PyQt5.QtCore import Qt
-        from PyQt5.QtWidgets import QFrame, QHBoxLayout
-        from ...utils.appearance import get_font_family_css
         from ..ui_helpers import TitleEditWidget, font_size_css
         from ..balance_display import BalanceDisplay
         from ..coding_plan_ring import CodingPlanRing
@@ -454,8 +441,7 @@ class TitleBarModule(UIModule):
 
         # host 弱耦合回调/属性（主程序路径解析为真实方法，测试 stub 缺失则兜底）
         _current_project = getattr(host, "_current_project", "")
-        on_project_toggle = getattr(host, "_toggle_project_selector_panel", None)
-        refresh_branch_widget_style = getattr(host, "_refresh_branch_widget_style", lambda: None)
+        on_project_toggle = getattr(host, "_toggle_project_menu", None)
         refresh_project_branch_style = getattr(host, "_refresh_project_branch_style", lambda: None)
         is_duplicate_window = getattr(host, "_is_duplicate_window", False)
         source_window = getattr(host, "_source_window", None)

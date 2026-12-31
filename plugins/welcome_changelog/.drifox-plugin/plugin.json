@@ -17,7 +17,7 @@
     "type": "system",
     "api_version": 2,
   "min_host_version": "0.7.2",
-    "capabilities": ["ui.events", "net.http"],
+    "capabilities": ["ui.slots", "ui.events", "net.http"],
     "components": {
         "ui": true
     }

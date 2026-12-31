@@ -13,11 +13,18 @@ from .title_core import _session_title_commit
 
 
 def _session_focus(host: Any):
-    def focus(window_id: str, session_id: str, *, reopen: bool = False) -> bool:
-        if not window_id or not session_id:
+    def focus(window_id: str = "", session_id: str = "", *, reopen: bool = False) -> bool:
+        if not isinstance(session_id, str) or not session_id.strip() or (not window_id and not reopen):
             return False
-        win = ui_core._live_session(window_id, session_id)
         tm = ui_core._resolve_tab_window()
+        if not window_id:
+            # 只给出会话标识时按当前前端的历史导航处理，保留延后切换行为。
+            current = tm.get_current_window() if tm else None
+            if current is None or getattr(current, "_is_destroyed", False):
+                return False
+            current.handle_recommended_question(session_id, "session")
+            return True
+        win = ui_core._live_session(window_id, session_id)
         if win is None and reopen:
             from drifox_zero.application import service as _service
 
@@ -87,6 +94,7 @@ def _conversation_activity(host: Any, ctx: Any):
                         "session_id": session.session_id,
                         "title": session.name,
                         "state": win._ai_state,
+                        "initializing": bool(getattr(win, "_initialization_in_progress", False)),
                         "question_id": win._question_tool_call_id or "",
                         "permission_id": win.__dict__.get("_manual_permission_id") or "",
                     }
@@ -173,7 +181,11 @@ def _command_reload(host: Any):
 
         from .. import ui_plugin_registry as ui_entries
 
-        return {"reload": reload_all, "save_shortcut": ui_entries.save_ui_command_shortcut}
+        return {
+            "reload": reload_all,
+            "save_shortcut": ui_entries.save_ui_command_shortcut,
+            "save_shortcuts": ui_entries.update_ui_command_shortcuts,
+        }
 
     return api
 
@@ -183,14 +195,20 @@ def _model_set(host: Any):
 
     解析复用宿主 ``_resolve_history_model_target``（config_id 直查 → provider
     反查 → 模型名唯一匹配；多匹配不明确返回 None），该函数是纯解析，复用安全。
-    成功后刷新模型按钮与上下文用量；不置 ``_user_manually_selected_model``
-    （插件选择不视为手动选择）、不写 ``cfg.llm_selected_model``。
+    指定前台会话时标为手动选择，避免被延迟初始化覆盖；后台会话只写自己的元数据。
+    旧式只指定窗口的调用不改变手动选择标记。
     流式中调用允许：本轮 worker 已持有 llm_config，下一轮生效。
     """
 
-    def set_model(model: str = "", provider: str = "", config_id: str = "", window_id: str = "") -> dict:
+    def set_model(
+        model: str = "", provider: str = "", config_id: str = "", window_id: str = "", *, session_id: str = ""
+    ) -> dict:
         target_host = host
-        if str(window_id or "").strip():
+        if session_id:
+            target_host = ui_core._live_session(window_id, session_id)
+            if target_host is None or not target_host.backend.owns_session(session_id):
+                return {"ok": False, "error": "session_not_found"}
+        elif str(window_id or "").strip():
             target_host = ui_core._resolve_window_by_id(str(window_id))
             if target_host is None:
                 return {"ok": False, "error": "window_not_found", "detail": f"窗口不存在: {window_id}"}
@@ -205,6 +223,20 @@ def _model_set(host: Any):
         if not target:
             return {"ok": False, "error": "not_found", "detail": "无法解析到唯一的供应商/模型组合"}
         resolved_cid, resolved_model = target
+        if session_id:
+            # 新调用方精确指定会话。后台会话只写自己的模型，不能改动前台的模型按钮。
+            if config_id and resolved_cid != config_id:
+                return {"ok": False, "error": "not_found"}
+            info = target_host._valid_configs.get(resolved_cid) or {}
+            selected = target_host.backend.set_session_model(
+                session_id, resolved_cid, resolved_model, str(info.get("provider_name") or "")
+            )
+            if selected is None:
+                return {"ok": False, "error": "session_not_found"}
+            if not selected:
+                return {"ok": True, "config_id": resolved_cid, "model": resolved_model}
+            target_host._user_manually_selected_model = True
+            target_host._session_dirty = True
         target_host._current_provider_name = resolved_cid
         target_host._current_model_name = resolved_model
         refresh_btn = getattr(target_host, "_update_model_selector_btn", None)

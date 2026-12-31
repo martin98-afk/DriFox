@@ -116,7 +116,7 @@ class Assistant:
     memory_tone_ratio: int = 30
     # 对用户的称呼（{{userName}} 模板变量覆盖）：空 = 跟随系统用户名
     user_addressing: str = ""
-    # ── 子代理实体字段（与 plugins.conversation_engine.core.conversation.agent.Agent 同名同义）──
+    # ── 子代理实体字段（与 plugins.session_backend.core.conversation.agent.Agent 同名同义）──
     # 角色：primary（只能做主助手）/ subagent（只能被派发）/ all（两者皆可）
     mode: str = "primary"
     # 工具权限：与 Agent.permission 同结构（{"write": "deny", "*": "allow"}）
@@ -547,11 +547,15 @@ class AssistantManager:
         ]
         try:
             for name, display, yuan, primary, memory, experience in seeds:
-                a = self.create(display, id=name, yuan=yuan)
+                # 默认值准备好再写入，避免冷启动每个助手重复序列化和原子替换。
+                a = Assistant.new(name=display, id=name)
+                a.yuan = yuan
+                a.primary = primary
                 if memory is not None:
                     a.memory_enabled = bool(memory)
                 if experience is not None:
                     a.experience_enabled = bool(experience)
+                self._create_files(a)
                 # 人格头像 → 助手头像
                 try:
                     reg = self.persona_registry()
@@ -560,9 +564,6 @@ class AssistantManager:
                         self.save_avatar_from_bytes(a.id, pap.read_bytes(), pap.suffix.lstrip("."))
                 except Exception as e:
                     logger.debug(f"[assistant_hub] seed 头像复制失败 ({name}): {e}")
-                if primary:
-                    a.primary = True
-                self.update(a)
             logger.info("[assistant_hub] 已预置默认助手: build / hanako / pure / viper")
         except Exception as e:
             logger.warning(f"[assistant_hub] 预置助手失败: {e}")
@@ -585,9 +586,11 @@ class AssistantManager:
         """创建新助手并落盘（人格走 PersonaRegistry，不落盘身份/提示词文件）"""
         a = Assistant.new(name=name, id=id)
         a.yuan = yuan or a.yuan
+        self._create_files(a)
+        return a
+
+    def _create_files(self, a: Assistant) -> None:
         self._assistants[a.id] = a
-        self._ensure_dir(self._assistant_dir(a.id))
-        # 写 yaml
         self._write_yaml(a)
         ppath = self._public_md_path(a.id)
         if not ppath.exists():
@@ -597,7 +600,6 @@ class AssistantManager:
             )
         self._ensure_dir(self._avatar_dir(a.id))
         logger.info(f"[assistant_hub] 创建助手: {a.id} ({a.name})")
-        return a
 
     def delete(self, aid: str) -> bool:
         """删除助手（连同目录），不存在或唯一助手时返回 False"""
@@ -1883,7 +1885,7 @@ class AssistantManager:
 
     @_memory_transaction
     def replace_global_memory(
-        self, aid: str, content: str, confirm: bool = False, base: str = "", *, require_base: bool = False
+        self, aid: str, content: str, confirm: bool = False, base: str = "", *, require_base: bool = False, dry_run: bool = False
     ) -> Dict[str, Any]:
         """整篇替换：解析为条目 diff，默认拒绝大量删除。"""
         self._ensure_migrated(aid)
@@ -1903,6 +1905,8 @@ class AssistantManager:
         projected = view_mod.parsed_cost(plan["kept"] + plan["updated"] + plan["added"])
         if error := self._check_global_change(aid, view_mod.state_cost(state), projected):
             return error
+        if dry_run:
+            return {"ok": True, "added": len(plan["added"]), "updated": len(plan["updated"]), "deleted": len(plan["removed"])}
         total = len(mod.active_entries(state)) or 1
         deleted = len(plan["removed"])
         if not confirm and deleted / total > 0.3:
@@ -1936,6 +1940,9 @@ class AssistantManager:
             "added": len(plan["added"]),
             "deleted": len(plan["removed"]),
         }
+
+    def preview_global_memory_replace(self, aid: str, content: str, base: str) -> Dict[str, Any]:
+        return self.replace_global_memory(aid, content, base=base, require_base=True, dry_run=True)
 
     def read_global_section(self, aid: str, name: str) -> str:
         """取全局记忆里某个分区的块（UI 点卡片查看用）；无此分区返回空串。"""
@@ -2184,22 +2191,9 @@ class AssistantManager:
         lims = self.memory_max_chars(aid)
         g_chars = int(self.memory_usage_chars(aid)["global"])
         p_text = store.read_project_memory(workdir, aid).strip() if workdir else ""
-        stale_days = 0
-        last_distill = ""
-        if workdir:
-            pdir = store.project_dir(workdir, aid)
-            if pdir.exists():
-                undistilled = store.undistilled_before(workdir, aid)
-                if undistilled:
-                    d0 = datetime.strptime(undistilled[0], "%Y-%m-%d").date()
-                    stale_days = (datetime.now().date() - d0).days
-                newest = ""
-                for f in pdir.glob("*.md"):
-                    parsed = store.parse_daily_stem(f.stem)
-                    if parsed and parsed[1] and parsed[0] > newest:
-                        newest = parsed[0]
-                last_distill = newest
+        daily_days, stale_days, last_distill = store.daily_overview(workdir, aid)
         return {
+            "daily_days": daily_days,
             "stale_days": stale_days,
             "over_limit": {
                 "global": g_chars > lims["global"],

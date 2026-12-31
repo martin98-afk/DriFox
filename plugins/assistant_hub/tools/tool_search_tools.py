@@ -93,6 +93,11 @@ def _visible(entry, denied, in_team, allow=None):
     )
 
 
+def _discovery_reader(api):
+    """旧版只读面仍可用 list 构建索引。完整参数始终按实际候选单独读取。"""
+    return api["discovery"] if "discovery" in api else api["list"]
+
+
 @lru_cache(maxsize=1)
 def _alias_index(read, version):
     """缓存本代的名称映射，绝不缓存权限、注册项或定义。"""
@@ -133,10 +138,9 @@ def _exact_local(api, names, denied, in_team, allow):
     if not missing:
         return found
 
-    read = api["list"]
     version = api["version"] if "version" in api else None
     if get and callable(version):
-        index = _alias_index(read, version())
+        index = _alias_index(_discovery_reader(api), version())
         matches = {}
         for key in missing:
             targets = index.get(key, ())
@@ -144,7 +148,7 @@ def _exact_local(api, names, denied, in_team, allow):
                 matches[target] = None
         candidates = (get(name) for name in matches)
     else:
-        candidates = read()
+        candidates = api["list"]()
     aliases = {}
     for entry in candidates:
         if entry is None:
@@ -177,19 +181,22 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
     from drifox_zero.sdk import CapabilityIndex
 
     api = _tool_api("read")
-    read = api["list"] if api else lambda: []
     version = api["version"] if api and "version" in api else None
     get = api["get"] if api and "get" in api else None
     if callable(version) and get:
-        local = CapabilityIndex.local(read, version())
+        local = CapabilityIndex.local(_discovery_reader(api), version())
     else:
-        entries = {entry.name: entry for entry in read()}
+        entries = {entry.name: entry for entry in api["list"]()} if api else {}
         get = entries.get
         local = CapabilityIndex.from_entries(entries.values())
 
-    def allowed(name):
-        entry = get(name)
-        return entry is not None and _visible(entry, denied, in_team, ctx.get("allow_deferred"))
+    summary = api["discovery"] if api and "discovery" in api else get
+
+    def lookup(name, *, full=False):
+        entry = (get if full else summary)(name)
+        if entry is not None and _visible(entry, denied, in_team, ctx.get("allow_deferred")):
+            return entry
+        return None
 
     rows = []
     items = {}
@@ -222,7 +229,7 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
         rows.append((kind, name, tuple(a for a in aliases if isinstance(a, str)), group, desc[:512]))
         items[kind, name] = {"function": {"name": name, "description": desc[:160]}, "_route": route}
 
-    if allowed("skill"):
+    if lookup("skill"):
         try:
             from drifox_zero.sdk import get_local_skills
 
@@ -241,7 +248,7 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
             logger.debug(f"[tool_search] 技能目录暂不可用: {type(exc).__name__}")
 
     pool = ctx.get("capabilities") or {}
-    if allowed("subagent") and "subagent_list" not in denied and "agent.read" in pool:
+    if lookup("subagent") and "subagent_list" not in denied and "agent.read" in pool:
         try:
             manager = pool["agent.read"]
             for agent in manager.list_subagents(include_hidden=False) if manager else ():
@@ -258,7 +265,7 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
 
     # 待连接服务的旧工具名和摘要只参与召回，不返回参数、旧描述或连接配置。
     mcp = (ctx.get("services") or {}).get("mcp")
-    if discover and mcp is not None and "mcp" not in denied and allowed("mcp_manage"):
+    if discover and mcp is not None and "mcp" not in denied and lookup("mcp_manage"):
         try:
             status = getattr(mcp, "get_discovery_status", None) or mcp.get_status
             for row in status():
@@ -278,133 +285,28 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
                 add("service", name, metadata, "MCP 服务", "", route)
         except Exception as exc:
             logger.debug(f"[tool_search] 待连接服务目录暂不可用: {type(exc).__name__}")
-    return local, CapabilityIndex.dynamic(tuple(rows)), get, items
+    return local, CapabilityIndex.dynamic(tuple(rows)), lookup, items
 
 
-def _surface_alternative(ranked, relevance, learning, size, get, resolve, skip):
-    """单步检索保留首选与分页顺序，只调整一个备选位置。"""
+def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, size, *, leaders=None):
+    local, dynamic, lookup, items = _search_sources(ctx, schemas, denied, in_team, discover)
 
-    def eligible(name):
-        return name not in skip and getattr(get(name), "danger", None) == "safe" and resolve(("tool", name))
-
-    chosen = learning.advice.unfamiliar(ranked, relevance, eligible, learning.rotation)
-    if not chosen:
-        return
-    visible = []
-    for key in ranked[:64]:
-        if key[1] not in skip and resolve(key):
-            visible.append(key)
-            if len(visible) == size:
-                break
-    if len(visible) == size and chosen not in visible and visible[0] in learning.advice.weights[0]:
-        ranked.remove(chosen)
-        ranked.insert(ranked.index(visible[-1]), chosen)
-        learning.advice.alternative = chosen
-
-
-def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, size, checks, *, leaders=None):
-    local, dynamic, get, items = _search_sources(ctx, schemas, denied, in_team, discover)
-
-    def resolve(key):
+    def visible(key):
         kind, name = key
-        if kind == "tool":
-            entry = get(name)
-            if entry is None or not _visible(entry, denied, in_team, ctx.get("allow_deferred")):
-                return None
-            return getattr(entry, "source", ""), entry.description, entry.schema.get("function")
-        if kind in ("mcp", "agent", "skill") and key in items:
-            return items[key]["function"]
-        return None
+        if kind != "tool":
+            return key in items
+        return lookup(name) is not None
 
-    prepare = ctx.get("prepare_discovery")
-    learning = prepare(steps, resolve, checks) if prepare else None
-    if checks is not None and not learning:
-        raise ValueError("本轮未启用验收，请去掉 checks 搜索并自行核验结果。")
-    select = ctx.get("select_candidates") if not skip else None
+    # 只按本次查询和当前目录匹配，不读历史、发起模型请求或记录选择。
     rankings = []
-    scores = []
-    for i, step in enumerate(steps):
-        weights = learning.advice.weights[i] if learning else None
-        explore = bool(
-            learning and discover and weights and size >= 2 and len(steps) == 1 and not learning.advice.recipe
-        )
-        relevance = {} if explore or select else None
-        ranked = local.rank(step, dynamic, strict=not discover, feedback=weights, relevance=relevance)
-        if explore:
-            _surface_alternative(ranked, relevance, learning, size, get, resolve, skip)
-        # 只在没有可见结果时扩大一次。精确名不参与回退，不把近似命中当成定义。
-        # 离线服务只能提示连接，不能当可执行工具交给学习器。其有效命中也不能被拼写回退丢弃。
-        if discover and not any((key[0] == "service" and key in items) or resolve(key) for key in ranked):
+    for i, step in enumerate(steps, 1):
+        ranked = local.rank(step, dynamic, strict=not discover)
+        if discover and not any(map(visible, ranked)):
             ranked = list(dict.fromkeys((*local.expanded(step), *dynamic.expanded(step))))
-        rankings.append(ranked)
-        scores.append(relevance)
-
-    preferred = []
-    if select:
-
-        def shortlist(step, keys, relevance, limit):
-            # 与普通搜索共用可见性检查，经验只给权重，不传历史任务、参数和结果。
-            rows = []
-            weights = learning.advice.weights[step - 1] if learning else {}
-            for key in keys:
-                kind, name = key
-                if kind == "tool":
-                    entry = get(name)
-                    if not entry or not _visible(entry, denied, in_team, ctx.get("allow_deferred")):
-                        continue
-                    fn = entry.schema["function"]
-                    risk = getattr(entry, "danger", "")
-                elif key in items:
-                    fn = items[key]["function"]
-                    risk = ""
-                else:
-                    continue
-                rows.append((step, kind, fn, risk, relevance.get(key, 0), weights.get(key, 0)))
-                if len(rows) == limit:
-                    break
-            return rows
-
-        def recall(step, query):
-            # 追加检索只访问同一份索引，不能递归委派、建连或执行插件。
-            relevance = {}
-            keys = local.rank(query, dynamic, relevance=relevance)
-            return shortlist(step, keys, relevance, 4)
-
-        try:
-            rows = []
-            for i, ranked in enumerate(rankings):
-                rows.extend(shortlist(i + 1, ranked, scores[i], max(1, 8 // len(steps))))
-            selected = select(steps, rows, recall, page=page, discover=discover)
-            if selected is None:
-                ctx["selection_uncertain"] = True
-            for step, kind, name in selected or ():
-                key = kind, name
-                if (kind == "tool" and not resolve(key)) or (kind != "tool" and key not in items):
-                    continue
-                preferred.append(step)
-                # 放在分页前，后续翻页仍沿用同一轮的选择。去重由原来的 seen 统一处理。
-                rankings[step - 1].insert(0, key)
-        except Exception as exc:
-            logger.debug(f"[tool_search] 保留本地候选 {type(exc).__name__}")
-    rankings = [(i + 1, iter(ranked)) for i, ranked in enumerate(rankings)]
-    if preferred and not discover:
-        # search 的 queries 可以是同一目标的多种表述，优先把选中的候选展开为完整定义。
-        rankings.sort(key=lambda pair: preferred.index(pair[0]) if pair[0] in preferred else len(preferred))
+        rankings.append((i, iter(ranked)))
     start = (page - 1) * size
     results = []
     seen = set()
-
-    def finish(more):
-        if not learning:
-            return results, more, ()
-        try:
-            learning.offer(results)
-            if discover:
-                learning.mark_suggestions(learning.advice)
-            return results, more, learning.advice
-        except Exception as exc:
-            logger.debug(f"[tool_search] 跳过候选记录 {type(exc).__name__}")
-            return results, more, ()
 
     first_pass = True
     # 每个任务步骤优先获得一个候选；下一圈补充备选，同一能力只展示一次。
@@ -419,8 +321,9 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
                     leading = False
                     continue
                 if kind == "tool":
-                    entry = get(name)
-                    if entry is None or not _visible(entry, denied, in_team, ctx.get("allow_deferred")):
+                    # 跳过的页和探测下一页只需复核可见性，不复制完整参数树。
+                    entry = lookup(name, full=start <= len(seen) < start + size)
+                    if entry is None:
                         continue
                     schema = entry.schema
                 else:
@@ -428,7 +331,7 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
                 seen.add(key)
                 if len(seen) > start:
                     if len(results) >= size:
-                        return finish(True)
+                        return results, True
                     if leading and leaders is not None and kind in ("tool", "mcp"):
                         leaders.add(len(results))
                     results.append((step, kind, schema))
@@ -436,11 +339,10 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
                 break
         first_pass = False
         rankings = pending
-    return finish(False)
+    return results, False
 
 
-def _discover_result(matches, more, page, steps, advice=None):
-    recipe = advice.recipe if advice else ()
+def _discover_result(matches, more, page, steps):
     if not matches:
         return ToolResult(True, content="未找到可用能力。请拆分任务、换关键词或用 mode=list 查看目录。")
     lines = [
@@ -450,13 +352,6 @@ def _discover_result(matches, more, page, steps, advice=None):
     remaining = 800 if page == 1 else 0
     additions = []
     labels = {"tool": "工具", "mcp": "MCP", "skill": "技能", "agent": "子代理", "service": "待连接"}
-    visible = {(step, kind, schema["function"]["name"]) for step, kind, schema in matches}
-    reuse = recipe and all((1 if len(steps) == 1 else i, *key) in visible for i, key in enumerate(recipe, 1))
-    if reuse and advice:
-        evidence = {"verified": "曾通过各步验收", "execution": "仅调用成功，未确认交付质量"}
-        lines.append(f"★ 过往组合{evidence[advice.grade]}。本次仍须核验。")
-    if advice and advice.reflection and page == 1:
-        lines.append(advice.reflection)
     for i, step in enumerate(steps, 1):
         candidates = [(kind, schema) for n, kind, schema in matches if i == n]
         if len(steps) > 1:
@@ -472,15 +367,7 @@ def _discover_result(matches, more, page, steps, advice=None):
                 lines.append(f"[{labels[kind]}] 名称过长，请用 search 查询")
                 continue
             desc = _brief_desc(fn.get("description"))[: max(0, 220 - len(target))]
-            mark = ""
-            if reuse and (kind, name) in recipe:
-                mark = f"★{recipe.index((kind, name)) + 1} " if len(steps) == 1 else "★ "
-            if advice and (i - 1, (kind, name)) in advice.choices and not mark:
-                sample = advice.choices[i - 1, (kind, name)][1]
-                desc = ("人工优先 · " if sample["_mode"] == "prefer" else "多次通过验收 · ") + desc
-            if advice and advice.alternative == (kind, name):
-                desc = "同类经验较少 · " + desc
-            lines.append(f"{mark}[{labels[kind]}] {target} {desc}".rstrip())
+            lines.append(f"[{labels[kind]}] {target} {desc}".rstrip())
             params = fn.get("parameters")
             if (
                 index == 0
@@ -630,8 +517,9 @@ def _mcp_server_of(name: str) -> str:
 
 def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1, in_team=False, allow=None) -> str:
     """mode=list：列出全部可用工具名录（分组 + 名称 + 一句话描述，不含参数）。"""
-    _api = _tool_api("read")
-    entries = [r for r in (_api["list"]() if _api else []) if _visible(r, denied, in_team, allow)]
+    api = _tool_api("read")
+    rows = _discovery_reader(api)() if api else ()
+    entries = [r for r in rows if _visible(r, denied, in_team, allow)]
     mcp_schemas = (
         []
         if "mcp" in denied
@@ -751,20 +639,19 @@ def _search_impl(tool_ctx=None, **kw):
     except TypeError, ValueError, OverflowError:
         return ToolResult(False, error="page 必须是正整数")
     discover = mode == "discover"
-    # 部分模型会补齐所有可选字段。全空占位等同省略，混合数组必须保留原始步骤下标。
+    if mode not in ("search", "discover", "list"):
+        return ToolResult(False, error="mode 仅支持 search、discover 或 list。")
+    # 旧快照可能仍列出已移除的可选项。拒绝实参，不能让调用方误以为已执行验收。
     checks = kw.get("checks")
-    if isinstance(checks, str):
-        if not checks.strip():
-            checks = None
-        elif checks.lstrip().startswith("["):
-            try:
-                checks = json.loads(checks)
-            except ValueError:
-                pass  # 非法格式交给原有校验，不能当作省略
-    if isinstance(checks, list) and all(isinstance(item, str) and not item.strip() for item in checks):
-        checks = None
-    if checks is not None and not discover:
-        return ToolResult(False, error="checks 仅用于 discover。")
+    if isinstance(checks, str) and checks.strip().startswith("["):
+        try:
+            checks = json.loads(checks)
+        except ValueError:
+            pass
+    if isinstance(checks, list):
+        checks = any(not isinstance(item, str) or item.strip() for item in checks)
+    if (checks.strip() if isinstance(checks, str) else checks) or str(kw.get("experience_id") or "").strip():
+        return ToolResult(False, error="工具查询不支持 checks 或 experience_id，请只传查询条件。")
     tool_names = _as_str_list(kw.get("tool_names"))
     path = kw.get("schema_path") or ""
     if isinstance(path, str) and not path.strip():
@@ -781,14 +668,6 @@ def _search_impl(tool_ctx=None, **kw):
     if len(queries) > 8 or any(len(q) > 512 for q in queries):
         return ToolResult(False, error="每次最多 8 条查询，每条不超过 512 字符，请分批搜索。")
     top_k = _clamp_top_k(kw.get("top_k"))
-    if mode == "experience" or (mode == "search" and str(kw.get("experience_id") or "").strip()):
-        lookup = (tool_ctx or {}).get("lookup_experience")
-        if not lookup:
-            return ToolResult(True, content="当前会话未开启经验检索。请按本次要求选择工具。")
-        reference = str(kw.get("experience_id") or "").strip()
-        if not queries and not reference:
-            return ToolResult(False, error="用 queries 描述当前任务，或传入检索返回的 experience_id。")
-        return ToolResult(True, content=lookup(queries, reference, page, min(top_k, 3)))
     if discover and not queries:
         return ToolResult(False, error="请用 queries 描述任务，多个步骤按顺序填写。")
     if not queries and not tool_names:
@@ -835,11 +714,9 @@ def _search_impl(tool_ctx=None, **kw):
     detail_count = len(results)
     extra_details = set()
     more = False
-    caution = ""
     if queries:
         from drifox_zero.sdk import CapabilityIndex
 
-        search_ctx = dict(tool_ctx or {})
         leaders = set() if not discover and page == 1 and len(queries) > 1 else None
         steps = CapabilityIndex.intents(queries) if discover else queries
         if len(steps) > 8:
@@ -847,8 +724,8 @@ def _search_impl(tool_ctx=None, **kw):
         if discover and kw.get("top_k") is None:
             top_k = max(top_k, len(steps))
         try:
-            matches, more, advice = _ranked_page(
-                search_ctx,
+            matches, more = _ranked_page(
+                tool_ctx or {},
                 mcp_schemas,
                 steps,
                 denied,
@@ -857,19 +734,15 @@ def _search_impl(tool_ctx=None, **kw):
                 {_fname(x) for x in results},
                 page,
                 min(top_k, 8) if discover else top_k,
-                checks,
                 leaders=leaders,
             )
         except ValueError as exc:
             return ToolResult(False, error=str(exc))
-        if matches and search_ctx.get("selection_uncertain"):
-            caution = "子代理未确认匹配。以下仅为本地候选，请核对用途和参数后再决定。\n"
         if discover:
-            output = _discover_result(matches, more, page, steps, advice)
-            return ToolResult(True, content=caution + output.content) if caution else output
+            return _discover_result(matches, more, page, steps)
         if matches:
-            # 精确项优先。翻页及选择器不确定时沿用只展开首条的策略。
-            if leaders and not caution:
+            # 精确项优先。多用途查询尽量各展开一份定义。
+            if leaders:
                 extra_details = {detail_count + i for i in leaders if i > 0}
             detail_count += 1
             results.extend(schema for _, _, schema in matches)
@@ -877,8 +750,8 @@ def _search_impl(tool_ctx=None, **kw):
             # 短关键词 AND 落空后，使用跨类型语义检索，只返回小页供核对。
             steps = CapabilityIndex.intents(queries)[:8]
             if steps:
-                matches, more, advice = _ranked_page(
-                    {**(tool_ctx or {}), "select_candidates": None},
+                matches, more = _ranked_page(
+                    tool_ctx or {},
                     mcp_schemas,
                     steps,
                     denied,
@@ -887,10 +760,9 @@ def _search_impl(tool_ctx=None, **kw):
                     set(),
                     1,
                     min(top_k, 3),
-                    None,
                 )
                 if matches:
-                    output = _discover_result(matches, more, 1, steps, advice)
+                    output = _discover_result(matches, more, 1, steps)
                     return ToolResult(
                         True,
                         content="未精确匹配，以下是扩展候选。请核对用途，翻页用 mode=discover。\n" + output.content,
@@ -903,7 +775,7 @@ def _search_impl(tool_ctx=None, **kw):
         )
 
     # 已经精确查全的定义无需再提示单查，避免诱导模型重复检索。
-    header = caution + "已列工具直接调用，其余用 tool_execute。"
+    header = "已列工具直接调用，其余用 tool_execute。"
     if (queries and (len(results) > detail_count + len(extra_details) or more)) or candidates:
         header += "缺参数用 tool_names 一次查齐。"
     sections = [header, hint] if hint else [header]
@@ -1004,19 +876,13 @@ _SCHEMA = {
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["search", "discover", "list", "experience"],
-                    "description": "默认 search，discover 找组合，list 列目录，experience 查历史",
+                    "enum": ["search", "discover", "list"],
+                    "description": "默认 search，discover 按步骤检索，list 列目录",
                 },
-                "experience_id": {"type": "string", "description": "按 ID 加载经验与验证依据"},
                 "queries": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "按序给出用途，至多8步",
-                },
-                "checks": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": '自动核验，接管时 discover 可补充 contains:文本、json:/status="ready"、answer:/total（回复含原值）、bash 用 exit_zero 或 write 用 written，空串跳过。',
                 },
                 "tool_names": {
                     "type": "array",

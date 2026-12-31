@@ -1,19 +1,20 @@
 """通过 SDK 与真实 provider 验证旧动作、跨插件归属和停用后的资源。"""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from drifox_zero.capabilities import bootstrap
 from plugins.extension_host.capabilities import resolve
-from plugins.tool_runtime.capabilities.facets import FACETS
+from plugins.tool_backend.capabilities.facets import FACETS
 from drifox_zero.capabilities.facets import ReadOnlyFacade
 from drifox_zero.capabilities.pool import CapabilityDenied
 from plugins.foundation.capabilities import ui_core
 from plugins.session_storage.capabilities.db_guard import PluginDBProxy
 from drifox_zero.capabilities.registry import CapabilityRegistry
 from plugins.extension_host.managers.plugin_manager import PluginManager
-from plugins.tool_runtime.toolkit.registry import ToolRegistry
+from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture
@@ -170,11 +171,14 @@ def test_ui_filter_registered_via_sdk_is_released_with_ui(env, plugin_reload_hos
         "from drifox_zero.sdk import tool_registry_api\n"
         "def register_ui(registry):\n"
         "    api = tool_registry_api('inject')\n"
-        "    registry.saved = api['register_schema_filter']\n"
-        "    registry.saved('one', lambda rows, ctx: rows + [1])\n",
+        "    from _test_ui_filter import callbacks\n"
+        "    callbacks['saved'] = api['register_schema_filter']\n"
+        "    callbacks['saved']('one', lambda rows, ctx: rows + [1])\n",
     )
     assert pm.rescan_plugin("one")
     ui = UIPluginRegistry()
+    callbacks = {}
+    monkeypatch.setitem(sys.modules, "_test_ui_filter", SimpleNamespace(callbacks=callbacks))
     try:
         assert ui.load_plugin("one", root)
         assert tools.apply_schema_filters([]) == [1]
@@ -182,11 +186,11 @@ def test_ui_filter_registered_via_sdk_is_released_with_ui(env, plugin_reload_hos
         ui.unload_plugin("one")
     assert not tools._schema_filters
     with pytest.raises(CapabilityDenied):
-        ui.saved("one", lambda *_: [])
+        callbacks["saved"]("one", lambda *_: [])
 
 
 def test_filter_only_tool_trial_failure_and_replacement_use_real_sdk(env, plugin_reload_host, monkeypatch):
-    from plugins.tool_runtime.loaders.plugin_tool_loader import PluginToolWatcher
+    from plugins.tool_backend.loaders.plugin_tool_loader import PluginToolWatcher
     from tools.eol_guard import write_text_keep_eol as write
 
     _, tools = env

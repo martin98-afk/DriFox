@@ -25,7 +25,11 @@ def browser(ui_app, qtbot, monkeypatch, tmp_path):
     from ui_plugin_system_browser import browser_window, data, paths
     from ui_plugin_system_browser.control_server import _run_js_sync
 
-    monkeypatch.setattr(data, "data_dir", lambda: tmp_path)
+    from importlib import import_module
+
+    service = import_module("plugins.system-browser.services")
+    monkeypatch.setattr(service.library, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(data, "library", service.execute)
     monkeypatch.setattr(paths, "data_dir", lambda: tmp_path)
     monkeypatch.setattr(browser_window, "_CURRENT_CARD", None)
     card = browser_window.BrowserWindowCard()
@@ -53,6 +57,14 @@ def browser(ui_app, qtbot, monkeypatch, tmp_path):
     yield card, shell
     card.deleteLater()
     qtbot.waitUntil(lambda: sip.isdeleted(card))
+
+    # 已接收的历史写入在卡片关闭后仍可能完成。必须在还原本场景的
+    # data_dir / library 桩前排空，否则迟到写入会使用下一场景的数据目录。
+    def writes_drained():
+        with data._history_write_lock:
+            return not data._history_writes and not data._history_write_running
+
+    qtbot.waitUntil(writes_drained, timeout=5000)
 
 
 def _call(name, **args):
@@ -192,7 +204,8 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
     qtbot.waitUntil(card._notice.isVisible)
     assert card._stack.geometry().contains(card._notice.geometry())
     draft = chat.input_area.toPlainText()
-    assert draft == "现有问题\n请解释"
+    assert draft.startswith("现有问题\n请解释[[选文")
+    assert chat.input_area.inline_file_paths() == chat._attachments
     expanded = chat._build_user_text_with_attachments(draft)
     assert "选中的一段文字" in expanded
     assert str(tmp_path / "screenshots") in expanded
@@ -230,11 +243,11 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
     assert "正在批注 · 1" in toolbar_text
     _run_js_sync(view, "document.querySelector('.drifox-annot-send').click()")
     qtbot.waitUntil(lambda: len(chat._attachments) == 2)
-    assert chat.input_area.toPlainText() == draft
-    first, second = (chat._attach_layout.itemAt(i).widget() for i in range(2))
-    assert first._label.text().startswith("选文")
-    assert second._label.text().startswith("页面批注")
-    expanded = chat._build_user_text_with_attachments(draft)
+    first, second = chat._attachments
+    assert chat.input_area.inline_file_paths() == [first, second]
+    assert Path(first).stem.startswith("选文") and Path(second).stem.startswith("页面批注")
+    assert chat._attach_container.isHidden()
+    expanded = chat._build_user_text_with_attachments(chat.input_area.toPlainText())
     assert "button#run" in expanded
     assert "测试按钮" in expanded
     assert "备注：按钮改大" in expanded
@@ -242,16 +255,16 @@ def test_chat_context_and_picker(browser, ui_app, qtbot, tmp_path):
     assert "done" not in _call("read")["text"]
     card.escape()
     assert not card._design_mode.is_active()
-    first._close_btn.click()
+    chat._remove_attachment(first)
     assert len(chat._attachments) == 1
     expanded = chat._build_user_text_with_attachments(draft)
     assert "选中的一段文字" not in expanded
     assert str(tmp_path / "screenshots") not in expanded
     assert "button#run" in expanded
-    chat._attach_layout.itemAt(0).widget()._close_btn.click()
+    chat._remove_attachment(second)
     assert chat._attachments == []
-    assert chat.input_area.toPlainText() == draft
-    assert chat._build_user_text_with_attachments(draft) == draft
+    assert chat.input_area.toPlainText() == "现有问题\n请解释"
+    assert chat._build_user_text_with_attachments(chat.input_area.toPlainText()) == "现有问题\n请解释"
     chat.input_area.clear()
 
 
@@ -277,17 +290,19 @@ def test_context_overflow_remove_and_restore(ui_app, qtbot, tmp_path):
         assert str(regular) in sent and "普通附件不应读取正文" not in sent
         assert "引用 12 [[raw]]" in sent
         assert len(set(chat._attachments)) == 14
-        page_one, more = chat._rendered_chips()
-        assert len(page_one) == 12
-        qtbot.mouseClick(more, Qt.LeftButton)
-        page_two, more = chat._rendered_chips()
-        assert page_two == chat._attachments[12:]
-        chat._attach_layout.itemAt(1).widget()._close_btn.click()
+        assert chat._rendered_chips() == ([], None)
+        assert area.inline_file_paths() == chat._attachments
+        # 同名引用按真实对象删除，不能错误移除第一份。
+        cursor = area.textCursor()
+        cursor.movePosition(cursor.End)
+        cursor.movePosition(cursor.Left, cursor.KeepAnchor, 2)
+        cursor.removeSelectedText()
+        assert len(chat._attachments) == 13
         sent = chat._build_user_text_with_attachments(draft)
         assert "引用 12 [[raw]]" not in sent and "引用 11 [[raw]]" in sent
         assert area._file_mention_at(0) == str(regular)
-        chat._attach_layout.itemAt(0).widget()._close_btn.click()
-        assert chat._rendered_chips() == (page_one, None)
+        chat._remove_attachment(chat._attachments[-1])
+        assert area.inline_file_paths() == chat._attachments
         paths = chat._attachments.copy()
         chat._clear_attachments()
         chat._on_history_attachments_restored(paths)
@@ -303,8 +318,8 @@ def test_browser_mcp_discovery_and_tool_execution(browser, qtbot, monkeypatch):
     from types import SimpleNamespace
 
     from plugins.extension_host.managers.plugin_manager import PluginManager
-    from plugins.tool_runtime.toolkit import get_builtin_tools_schema
-    from plugins.tool_runtime.toolkit.mcp_tools import MCPClientManager
+    from plugins.tool_backend.toolkit import get_builtin_tools_schema
+    from plugins.tool_backend.toolkit.mcp_tools import MCPClientManager
 
     card, _ = browser
     root = Path(__file__).resolve().parents[2] / "plugins/system-browser"
@@ -348,7 +363,7 @@ def test_browser_mcp_discovery_and_tool_execution(browser, qtbot, monkeypatch):
         assert not call("click", selector="#run").success
 
 
-def test_password_prompt_after_login_submit(browser, qtbot, monkeypatch):
+def test_password_prompt_after_login_submit(browser, qtbot, monkeypatch, tmp_path):
     """登录表单提交后应出现保存提示，密码不得进入开发工具输出。"""
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -424,7 +439,7 @@ def test_password_prompt_after_login_submit(browser, qtbot, monkeypatch):
         card._save_password(prompt_id)
         rows = data.query_saved_passwords(card._origin(view.url().toString()))
         assert len(rows) == 1 and rows[0]["username"] == "alice"
-        assert b"secret" not in (data.data_dir() / "browser.db").read_bytes()
+        assert b"secret" not in (tmp_path / "browser.db").read_bytes()
         card._fill_password(rows[0]["id"])
         filled = _run_js_sync(
             view, "[document.getElementById('username').value,document.getElementById('password').value]"
@@ -448,12 +463,11 @@ def test_password_prompt_after_login_submit(browser, qtbot, monkeypatch):
         thread.join(timeout=2)
 
 
-def test_devtools_shows_remote_dom_console_and_network(browser, qtbot):
-    """开发工具在远程页显示 DOM、控制台和请求数据。"""
+@pytest.fixture
+def remote_page():
+    """只在回环地址提供远程网页与请求测试资源。"""
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
-
-    from ui_plugin_system_browser.control_server import _run_js_sync
 
     html = b"""<!doctype html><meta charset=utf-8><title>Inspector demo</title>
     <main id=inspect-me>DOM probe content</main>"""
@@ -472,32 +486,136 @@ def test_devtools_shows_remote_dom_console_and_network(browser, qtbot):
     server = HTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    card, shell = browser
     try:
-        card._navigate_to_url(f"http://127.0.0.1:{server.server_port}/")
-        qtbot.waitUntil(lambda: not card._entry["loading"])
-        view = card._current_view()
-        card.open_devtools()
-        qtbot.waitUntil(
-            lambda: "DOM probe content" in _run_js_sync(card._shell, "document.getElementById('source').textContent"),
-            timeout=5000,
-        )
-        _run_js_sync(view, "console.warn('devtools-probe')")
-        qtbot.waitUntil(
-            lambda: "devtools-probe" in _run_js_sync(card._shell, "document.getElementById('console').textContent"),
-            timeout=5000,
-        )
-        _run_js_sync(view, "fetch('/asset').then(() => true)")
-        qtbot.waitUntil(
-            lambda: "/asset" in _run_js_sync(card._shell, "document.getElementById('network').textContent"),
-            timeout=5000,
-        )
-        card.open_devtools()
-        qtbot.waitUntil(lambda: not card._tools)
+        yield f"http://127.0.0.1:{server.server_port}/"
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_devtools_shows_remote_dom_console_and_network(browser, qtbot, remote_page):
+    """开发工具在远程页显示 DOM、控制台和请求数据。"""
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    card, shell = browser
+    card._navigate_to_url(remote_page)
+    qtbot.waitUntil(lambda: not card._entry["loading"])
+    view = card._current_view()
+    card.open_devtools()
+    qtbot.waitUntil(
+        lambda: "DOM probe content" in _run_js_sync(card._shell, "document.getElementById('source').textContent"),
+        timeout=5000,
+    )
+    _run_js_sync(view, "console.warn('devtools-probe')")
+    qtbot.waitUntil(
+        lambda: "devtools-probe" in _run_js_sync(card._shell, "document.getElementById('console').textContent"),
+        timeout=5000,
+    )
+    _run_js_sync(view, "fetch('/asset').then(() => true)")
+    qtbot.waitUntil(
+        lambda: "/asset" in _run_js_sync(card._shell, "document.getElementById('network').textContent"),
+        timeout=5000,
+    )
+    card.open_devtools()
+    qtbot.waitUntil(lambda: not card._tools)
+
+
+def test_devtools_preserves_console_and_marks_unknown_status(browser, qtbot, remote_page):
+    """原生控制台只记录一次，不额外调用页面的序列化钩子。"""
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    card, shell = browser
+    card._navigate_to_url(remote_page)
+    qtbot.waitUntil(lambda: not card._entry["loading"])
+    view = card._current_view()
+    _run_js_sync(view, "window.originalLog = console.log; true")
+    card.open_devtools()
+    qtbot.waitUntil(lambda: "DOM probe content" in shell("document.getElementById('source').textContent"))
+    assert _run_js_sync(view, "console.log === window.originalLog") is True
+    assert _run_js_sync(view, """(() => {
+        let calls = 0;
+        console.log('single-probe', {toJSON(){ calls++; return 'unused' }});
+        return calls;
+    })()""") == 0
+    console = "document.getElementById('console').textContent"
+    qtbot.waitUntil(lambda: "single-probe" in shell(console))
+    card._inspector.diagnostic("network", "data:text/plain,inline-probe")
+    card._inspector._network_item({"url": remote_page + "no-status"})
+    network = "document.getElementById('network').textContent"
+    qtbot.waitUntil(lambda: "no-status" in shell(network))
+    assert "状态未知" in shell(network)
+    assert "inline-probe" not in shell(console)
+    assert shell(console).count("single-probe") == 1
+    card.open_devtools()
+
+
+def test_turnstile_external_keeps_route_only_on_click(browser, qtbot, monkeypatch, remote_page):
+    """动态加载的验证框只提示用户，离开注册界面时还原地址栏。"""
+    from ui_plugin_system_browser import external_open
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    opened = []
+    monkeypatch.setattr(external_open, "_shell_open", lambda url: opened.append(url) or True)
+    card, shell = browser
+    url = remote_page + "?lang=zh#/submit/q-abc"
+    card._navigate_to_url(url)
+    qtbot.waitUntil(lambda: not card._entry["loading"] and card.current_url() == url)
+    view = card._current_view()
+    button = "document.getElementById('external')"
+    assert shell(button + ".textContent") == ""
+    _run_js_sync(view, """
+        window.turnstile = {};
+        const field = document.createElement('input');
+        field.type = 'hidden';
+        field.name = 'cf-turnstile-response';
+        Object.defineProperty(field, 'value', {get() {window.readField = true; return ''}});
+        document.body.append(field);
+    """)
+    qtbot.waitUntil(lambda: shell(button + ".textContent") == "系统打开", timeout=3500)
+    assert "登录状态" in shell(button + ".title")
+    assert _run_js_sync(view, "!!window.readField") is False
+    assert opened == []
+    shell(button + ".click()")
+    qtbot.waitUntil(lambda: opened == [url])
+    card.resize(320, 500)
+    qtbot.waitUntil(lambda: shell("window.innerWidth") == 320)
+    assert shell("document.getElementById('menu').getBoundingClientRect().right <= innerWidth")
+    assert shell("document.getElementById('address').clientWidth > 40")
+    _run_js_sync(view, "document.getElementsByName('cf-turnstile-response')[0].remove()")
+    qtbot.waitUntil(lambda: shell(button + ".textContent") == "")
+    _run_js_sync(view, "document.body.classList.add('cf-turnstile')")
+    qtbot.waitUntil(lambda: shell(button + ".textContent") == "系统打开")
+    card._open_in_place()
+    qtbot.waitUntil(lambda: shell(button + ".disabled") and not shell(button + ".textContent"))
+    assert opened == [url]
+
+
+def test_turnstile_console_explains_only_exact_error_codes(browser, qtbot, remote_page):
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    card, shell = browser
+    card._navigate_to_url(remote_page)
+    qtbot.waitUntil(lambda: not card._entry["loading"])
+    view = card._current_view()
+    card.open_devtools()
+    console = "document.getElementById('console').textContent"
+    qtbot.waitUntil(lambda: "DOM probe content" in shell("document.getElementById('source').textContent"))
+    _run_js_sync(view, "console.warn('[Cloudflare Turnstile] Error: 600010. extra')")
+    qtbot.waitUntil(lambda: "600010. extra" in shell(console))
+    assert "通用验证失败" not in shell(console)
+    _run_js_sync(view, "console.warn('[Cloudflare Turnstile] Error: 600010.')")
+    qtbot.waitUntil(lambda: "通用验证失败" in shell(console), timeout=3500)
+    assert "600010.  通用验证失败" in shell(console)
+    assert "debug.challenges.cloudflare.com" in shell(console)
+    assert "系统浏览器" not in shell(console)
+    assert card.current_url() == remote_page
+    _run_js_sync(view, "console.warn('[Cloudflare Turnstile] Error: 110200.')")
+    qtbot.waitUntil(lambda: "域名" in shell(console))
+    _run_js_sync(view, "console.error('[Cloudflare Turnstile] Error: 200500')")
+    qtbot.waitUntil(lambda: "challenges.cloudflare.com" in shell(console))
+    assert "系统打开" not in shell("document.getElementById('external').textContent")
+    card.open_devtools()
 
 
 def test_narrow_browser_and_keyboard_history(browser, qtbot, monkeypatch, ui_capture):
@@ -553,11 +671,40 @@ def test_narrow_browser_and_keyboard_history(browser, qtbot, monkeypatch, ui_cap
     assert not shell("document.getElementById('address').hasAttribute('aria-activedescendant')")
 
 
-def test_retry_download_after_not_found_preserves_existing_file(browser, tmp_path, qtbot, monkeypatch):
-    import threading
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+def test_history_filter_keyboard_opens_local_page(browser, qtbot, tmp_path, ui_capture):
+    from ui_plugin_system_browser import data
 
-    from PyQt5.QtWidgets import QFileDialog
+    card, shell = browser
+    for name in ("alpha", "beta"):
+        page = tmp_path / f"{name}.html"
+        write_text_keep_eol(page, f"<!doctype html><title>guide-{name}</title>")
+        data.record_history(page.as_uri(), f"guide-{name}")
+    card.open_panel("history")
+    qtbot.waitUntil(lambda: shell("document.activeElement.id") == "filter")
+    qtbot.waitUntil(lambda: shell("document.getElementById('panel').textContent.includes('guide-beta')"))
+    editor = card._shell.focusProxy() or card._shell
+    qtbot.waitUntil(lambda: editor.testAttribute(Qt.WA_InputMethodEnabled))
+    qtbot.keyClicks(editor, "guide")
+    qtbot.waitUntil(lambda: shell("document.querySelectorAll('#panel .item').length") == 2)
+    qtbot.keyClick(editor, Qt.Key_Down)
+    qtbot.keyClick(editor, Qt.Key_Up)
+    qtbot.waitUntil(lambda: shell("document.querySelectorAll('#panel .item')[1].classList.contains('key-active')"))
+    ui_capture(card, "browser-history-keyboard")
+    assert shell("document.getElementById('filter').value") == "guide"
+    qtbot.keyClicks(editor, "-beta")
+    qtbot.waitUntil(lambda: shell("document.querySelectorAll('#panel .item').length") == 1)
+    assert not shell("document.getElementById('filter').hasAttribute('aria-activedescendant')")
+    qtbot.keyClick(editor, Qt.Key_Return)
+    qtbot.waitUntil(lambda: card._current_view().title() == "guide-beta")
+    assert not card._panel
+
+
+def test_retry_download_after_not_found_preserves_existing_file(browser, tmp_path, qtbot, monkeypatch):
+    import gc
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from PyQt5.QtWidgets import QFileDialog, QWidget
 
     from ui_plugin_system_browser import data, downloads
 
@@ -565,23 +712,55 @@ def test_retry_download_after_not_found_preserves_existing_file(browser, tmp_pat
     target = tmp_path / "note.txt"
     target.write_bytes(b"old")
     payload = b"recovered" * 40000
+    cancelled_payload = b"must-not-overwrite" * 40000
+    partial_started = threading.Event()
+    release_partial = threading.Event()
+
+    class DownloadServer(ThreadingHTTPServer):
+        # Qt 可以建立连接后在发送完整请求前取消。单线程 HTTPServer 会
+        # 在该连接上阻塞 shutdown；每条测试连接必须自行有界退出。
+        daemon_threads = False
+
+        def get_request(self):
+            conn, address = super().get_request()
+            conn.settimeout(4.0)
+            return conn, address
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if not self.server.available:
                 self.send_error(404)
                 return
+            body = cancelled_payload if self.server.hold_partial else payload
             self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(payload)
+            try:
+                if self.server.hold_partial:
+                    self.wfile.write(body[:65536])
+                    self.wfile.flush()
+                    partial_started.set()
+                    if not release_partial.wait(5):
+                        return
+                    self.wfile.write(body[65536:])
+                else:
+                    self.wfile.write(body)
+            except OSError:
+                # 被测试的取消操作允许对端在发送余下数据时关闭连接。
+                pass
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
+    server = DownloadServer(("127.0.0.1", 0), Handler)
     server.available = False
+    server.hold_partial = False
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    owner = None
     try:
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (str(target), ""))
-        downloads.save_link(card, f"http://127.0.0.1:{server.server_port}/note.txt")
+        url = f"http://127.0.0.1:{server.server_port}/note.txt"
+        downloads.save_link(card, url)
+        # 原生请求尚未回调时，包装和局部函数仍须存活。
+        gc.collect()
         card.open_panel("downloads")
         retry = """document.querySelector('[aria-label="重新下载 note.txt"]')"""
         qtbot.waitUntil(lambda: shell("!!" + retry))
@@ -592,7 +771,28 @@ def test_retry_download_after_not_found_preserves_existing_file(browser, tmp_pat
         qtbot.waitUntil(lambda: target.read_bytes() == payload)
         qtbot.waitUntil(lambda: shell("document.querySelector('.record').textContent.includes('完成')"))
         assert [row["state"] for row in data.query_downloads()] == ["finished", "interrupted"]
+        qtbot.waitUntil(lambda: not card._network_manager._active_downloads)
+
+        # 关窗取消另一个未完成的下载，不能覆盖已有文件，也不能回调已销毁的窗口。
+        server.hold_partial = True
+        owner = QWidget(card)
+        downloads.save_link(owner, url)
+        pending = owner._network_manager._active_downloads
+        assert len(pending) == 1
+        received = threading.Event()
+        next(iter(pending.values())).readyRead.connect(received.set)
+        qtbot.waitUntil(lambda: partial_started.is_set() and received.is_set(), timeout=3000)
+        assert target.read_bytes() == payload
+        sip.delete(owner)
+        assert not pending and target.read_bytes() == payload
+        rows = data.query_downloads()
+        assert [row["state"] for row in rows] == ["interrupted", "finished", "interrupted"]
+        assert 0 < rows[0]["bytes_received"] < len(cancelled_payload)
     finally:
+        if owner is not None and not sip.isdeleted(owner):
+            sip.delete(owner)
+        release_partial.set()
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+        assert not thread.is_alive()

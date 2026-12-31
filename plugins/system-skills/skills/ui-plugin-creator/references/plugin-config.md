@@ -48,7 +48,7 @@ description: UI 插件声明式配置（config_schema）——插件要设置项
 ```
 
 字段类型以 [插件清单说明](../../plugin-creator/references/manifest.md) 的配置契约为准。
-PluginManager 扫描 schema 后自动 `register_settings_card(...)`，设置页出现「<title>」折叠卡。
+PluginManager 扫描 schema 后自动 `settings:<section> · ...`，设置页出现「<title>」折叠卡。
 
 ## 2. 字段类型全表（FIELD_TYPES）
 

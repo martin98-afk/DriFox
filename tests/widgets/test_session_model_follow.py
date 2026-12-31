@@ -11,24 +11,10 @@
 """
 
 import ast
-from pathlib import Path
 
 import pytest
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
-
-
-def _tree() -> ast.Module:
-    return ast.parse(_SRC_PATH.read_text(encoding="utf-8"), filename=str(_SRC_PATH))
-
-
-def _method(name: str) -> ast.FunctionDef:
-    tree = _tree()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return node
-    raise AssertionError(f"未找到方法 {name}")
+from tests.main_window_source import method_node as _method
 
 
 def _make_stub(valid_configs=None):

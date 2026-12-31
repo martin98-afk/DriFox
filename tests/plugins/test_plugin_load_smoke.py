@@ -112,7 +112,7 @@ def isolated_app_data(monkeypatch, tmp_path):
 
 @pytest.fixture()
 def loader():
-    return importlib.import_module("plugins.tool_runtime.loaders.plugin_tool_loader")
+    return importlib.import_module("plugins.tool_backend.loaders.plugin_tool_loader")
 
 
 def _set_disk_guard(monkeypatch, enabled: bool):

@@ -30,6 +30,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.widgets.card_skeleton_source import skeleton_source
+
 _SOURCES = [
     Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_render_core.py",
     Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py",
@@ -39,10 +41,9 @@ _SOURCES = [
 
 @pytest.fixture(scope="module")
 def src_text() -> str:
-    # [T22] 符号已跨文件分布：JS 资产与注入点在 card_render_core / card_viewers，
-    # 卡方法（finish_streaming/_update_height 等）在 message_card / card_viewers。
-    # 拼接供 src_text.find 系断言统一检索。
-    return "\n".join(p.read_text(encoding="utf-8") for p in _SOURCES)
+    # 卡片方法和 JS 资产分布在多个模块，注入点取实际挂载的骨架。
+    sources = [p.read_text(encoding="utf-8") for p in _SOURCES]
+    return "\n".join([*sources, skeleton_source()])
 
 
 def _func_body(src: str, header: str) -> str:

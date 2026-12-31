@@ -30,7 +30,7 @@ _TIMER_SCHEMA = {
     "function": {
         "name": "timer",
         "description": (
-            "定时或事件触发当前会话新一轮对话。仅存内存，重启或切会话失效。定时三选一：delay_seconds/fire_at/interval_minutes；事件用 trigger=event + event，可定 watch。"
+            "定时或事件触发当前会话新一轮对话。仅存内存，切换会话后仍有效，重启或移除会话后失效。定时三选一：delay_seconds/fire_at/interval_minutes；事件用 trigger=event + event，可定 watch。"
         ),
         "parameters": {
             "type": "object",
@@ -47,17 +47,13 @@ _TIMER_SCHEMA = {
                 },
                 "fire_at": {
                     "type": "string",
-                    "description": (
-                        "YYYY-MM-DD HH:MM[:SS]（过去则拒绝）或 HH:MM[:SS]（过去则明天）"
-                    ),
+                    "description": ("YYYY-MM-DD HH:MM[:SS]（过去则拒绝）或 HH:MM[:SS]（过去则明天）"),
                 },
                 "interval_minutes": {"type": "integer", "description": "循环间隔（分钟）"},
                 "mode": {
                     "type": "string",
                     "enum": ["queue", "skip", "hook"],
-                    "description": (
-                        "queue 排队（默认）/skip 跳过/hook 静默注入"
-                    ),
+                    "description": ("queue 排队（默认）/skip 跳过/hook 静默注入"),
                 },
                 "task_id": {"type": "string", "description": "取消目标 ID"},
                 "all": {"type": "boolean", "description": "取消当前会话全部任务"},
@@ -75,15 +71,11 @@ _TIMER_SCHEMA = {
                         "error_occurred",
                         "session_changed",
                     ],
-                    "description": (
-                        "事件触发必填"
-                    ),
+                    "description": ("事件触发必填"),
                 },
                 "watch": {
                     "type": "string",
-                    "description": (
-                        "默认当前会话；session:<id>/window:<id>/agent:<角色名>[@窗口ID]/*"
-                    ),
+                    "description": ("默认当前会话；session:<id>/window:<id>/agent:<角色名>[@会话短ID]/*"),
                 },
                 "repeat": {
                     "type": "boolean",
@@ -127,16 +119,26 @@ def _resolve_scheduler():
 
 
 def _session_id_of(tool_ctx: Optional[dict]) -> str:
-    return str((tool_ctx or {}).get("session_id") or "")
+    return str((tool_ctx or {}).get("session_id") or "").strip()
 
 
-def _as_positive_int(value: Any) -> Optional[int]:
+def _as_bool(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return {"true": True, "false": False}.get(value.strip().lower())
+    return None
+
+
+def _as_positive_int(value: Any, *, scale: int = 1) -> Optional[int]:
     """归一为正整数；无法解析或非正数返回 None（视同未提供）。"""
     try:
         if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
             return None
         num = int(value)
-    except (TypeError, ValueError, OverflowError):
+        if not math.isfinite(float(num) * scale):
+            return None
+    except TypeError, ValueError, OverflowError:
         return None
     return num if num > 0 else None
 
@@ -159,21 +161,36 @@ def _parse_fire_at(value: Any) -> tuple[Optional[int], Optional[datetime], str]:
             break
         except ValueError:
             continue
-    if target is None:
+    time_only = target is None
+    if time_only:
         for fmt in ("%H:%M:%S", "%H:%M"):
             try:
                 hhmm = datetime.strptime(text, fmt)
             except ValueError:
                 continue
             target = now.replace(hour=hhmm.hour, minute=hhmm.minute, second=hhmm.second, microsecond=0)
-            if target <= now:
-                target += timedelta(days=1)
             break
     if target is None:
         return None, None, f"无法解析 fire_at：{text}，支持 'YYYY-MM-DD HH:MM[:SS]' 或 'HH:MM[:SS]'"
-    if target <= now:
-        return None, None, f"fire_at 指定的时刻 {target:%Y-%m-%d %H:%M:%S} 已过去"
-    return max(1, math.ceil((target - now).total_seconds())), target, ""
+    # 本地钟表可能跳过一小时，或在回拨时同一时刻出现两次。只向单调时钟提交实际秒差。
+    now_stamp = now.timestamp()
+    for day in range(2 if time_only else 1):
+        wall = target + timedelta(days=day)
+        valid = False
+        for fold in (0, 1):
+            candidate = wall.replace(fold=fold)
+            try:
+                stamp = candidate.timestamp()
+                if datetime.fromtimestamp(stamp) != wall:
+                    continue
+            except (OSError, OverflowError, ValueError):
+                continue
+            valid = True
+            if stamp > now_stamp:
+                return math.ceil(stamp - now_stamp), candidate, ""
+        if not valid and not (time_only and wall <= now):
+            return None, None, f"fire_at 指定的本地时刻 {wall:%Y-%m-%d %H:%M:%S} 不存在或超出系统范围"
+    return None, None, f"fire_at 指定的时刻 {target:%Y-%m-%d %H:%M:%S} 已过去"
 
 
 def _timer_impl(tool_ctx, **kwargs) -> ToolResult:
@@ -185,6 +202,8 @@ def _timer_impl(tool_ctx, **kwargs) -> ToolResult:
     if scheduler is None:
         return ToolResult(False, error="定时调度器未就绪（ui 组件未加载或已停用）")
 
+    if not _session_id_of(tool_ctx):
+        return ToolResult(False, error="拿不到当前会话 session_id，无法管理定时任务")
     if action == "create":
         return _create(scheduler, tool_ctx, kwargs)
     if action == "list":
@@ -197,8 +216,6 @@ def _create(scheduler, tool_ctx, kwargs: dict) -> ToolResult:
     if not prompt:
         return ToolResult(False, error="创建定时任务必须提供 prompt（到期后发送的触发消息）")
     session_id = _session_id_of(tool_ctx)
-    if not session_id:
-        return ToolResult(False, error="拿不到当前会话 session_id，无法创建定时任务")
 
     mode_val = str(kwargs.get("mode") or "queue").strip().lower()
     if mode_val not in ("queue", "skip", "hook"):
@@ -211,7 +228,7 @@ def _create(scheduler, tool_ctx, kwargs: dict) -> ToolResult:
         return _create_event(scheduler, session_id, prompt, kwargs, mode_val, window_id)
 
     delay_val = _as_positive_int(kwargs.get("delay_seconds"))
-    interval_val = _as_positive_int(kwargs.get("interval_minutes"))
+    interval_val = _as_positive_int(kwargs.get("interval_minutes"), scale=60)
     for key, value in (("delay_seconds", delay_val), ("interval_minutes", interval_val)):
         if kwargs.get(key) is not None and value is None:
             return ToolResult(False, error=f"{key} 必须是正整数")
@@ -274,16 +291,22 @@ def _create_event(
         if kwargs.get(name) not in (None, ""):
             return ToolResult(False, error=f"事件任务不能用 {name}，请去掉时间触发参数")
 
-    resolve = getattr(scheduler, "resolve_watch", None)
-    if not callable(resolve):
+    if not callable(getattr(scheduler, "resolve_watch", None)):
         return ToolResult(False, error="调度器不支持事件任务（组件版本不匹配，请重载插件）")
-    watch_kind, watch_value, watch_label, watch_err = resolve(kwargs.get("watch"), session_id)
+    watch_kind, watch_value, watch_label, watch_err = scheduler.resolve_watch(kwargs.get("watch"), session_id)
     if watch_err:
         return ToolResult(False, error=watch_err)
 
-    repeat = bool(kwargs.get("repeat"))
-    cooldown = _as_positive_int(kwargs.get("cooldown_seconds")) or 5
-    max_fires = min(_as_positive_int(kwargs.get("max_fires")) or 100, 1000)
+    repeat = _as_bool(kwargs.get("repeat", False))
+    if repeat is None:
+        return ToolResult(False, error="repeat 必须是 true 或 false")
+    cooldown = _as_positive_int(kwargs.get("cooldown_seconds", 5))
+    if cooldown is None:
+        return ToolResult(False, error="cooldown_seconds 必须是正整数")
+    max_fires = _as_positive_int(kwargs.get("max_fires", 100))
+    if max_fires is None:
+        return ToolResult(False, error="max_fires 必须是正整数")
+    max_fires = min(max_fires, 1000)
     task = scheduler.add_event_task(
         session_id=session_id,
         prompt=prompt,
@@ -310,7 +333,7 @@ def _create_event(
 
 def _list(scheduler, tool_ctx) -> ToolResult:
     session_id = _session_id_of(tool_ctx)
-    tasks = [t for t in scheduler.list_tasks() if not session_id or t["session_id"] == session_id]
+    tasks = [t for t in scheduler.list_tasks() if t["session_id"] == session_id]
     if not tasks:
         return ToolResult(True, content="当前会话没有定时任务")
     lines = [f"共 {len(tasks)} 个定时任务："]
@@ -332,7 +355,11 @@ def _list(scheduler, tool_ctx) -> ToolResult:
 def _cancel(scheduler, tool_ctx, kwargs: dict) -> ToolResult:
     session_id = _session_id_of(tool_ctx)
     task_id = str(kwargs.get("task_id") or "").strip()
-    cancel_all = bool(kwargs.get("all"))
+    cancel_all = _as_bool(kwargs.get("all", False))
+    if cancel_all is None:
+        return ToolResult(False, error="all 必须是 true 或 false")
+    if task_id and cancel_all:
+        return ToolResult(False, error="task_id 和 all=true 只能指定一个")
     if not task_id and not cancel_all:
         return ToolResult(False, error="取消任务需要提供 task_id，或 all=true 取消当前会话全部任务")
     removed = scheduler.cancel(task_id=task_id, all_tasks=cancel_all, session_id=session_id)

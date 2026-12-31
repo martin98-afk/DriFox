@@ -16,18 +16,19 @@
 运行: uv run pytest tests/widgets/test_undo_to_empty_sentinel.py -v
 """
 
-import inspect
-import re
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
+
+import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 import plugins.qt_frontend.main_widget as mw
-from plugins.conversation_engine.core.conversation.chat_session import ChatSession, SessionManager
+from plugins.qt_frontend.widgets.ui_helpers import is_session_empty
+from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
 
 
 def _make_widget(initial_messages: list) -> mw.OpenAIChatToolWindow:
@@ -38,6 +39,7 @@ def _make_widget(initial_messages: list) -> mw.OpenAIChatToolWindow:
     widget.session_manager.current_index = 0
     widget._is_destroyed = False
     widget._notify_history_data_changed = MagicMock()
+    widget._report_history_write_failure = MagicMock()
     widget._refresh_chat_tree = MagicMock()
     widget.history_manager = MagicMock()
     widget.history_manager.flush = MagicMock()
@@ -92,27 +94,49 @@ def test_old_worker_finalize_blocked_after_undo_to_empty():
     )
 
 
-def test_undo_from_message_sets_sentinel_before_stop():
-    """F1（源码契约）：_undo_from_message 中哨兵设置必须先于 _on_stop_clicked
+def test_old_worker_cannot_restore_an_undone_turn_during_history_write():
+    kept = [{"role": "user", "content": "保留", "params": {}}]
+    original = [*kept, {"role": "user", "content": "已撤销"}]
+    widget = _make_widget(kept)
+    session = widget.session_manager.get_current_session()
+    applied = []
 
-    防止 stop 触发的 deferred finalize 在撤销确认面板的嵌套事件循环期间
-    到达时无哨兵保护（此时截断尚未发生，_persist_session_after_mutation 未执行）。
-    """
-    src = inspect.getsource(mw.OpenAIChatToolWindow._undo_from_message)
-    stop_pos = src.find("self._on_stop_clicked()")
-    sentinel_pos = src.find("self._truncation_sentinel = {")
-    assert stop_pos != -1, "_undo_from_message 应包含 _on_stop_clicked 调用"
-    assert sentinel_pos != -1, "_undo_from_message 应在 stop 前设置截断哨兵"
-    assert sentinel_pos < stop_pos, "哨兵设置必须领先于 _on_stop_clicked（对齐 _delete_message）"
+    def store(*args, **kwargs):
+        applied.append(widget._apply_interrupted_messages_to_session(original))
+        return True
+
+    widget.history_manager.update_session_by_id.side_effect = store
+    widget._persist_session_after_mutation()
+    assert applied == [False]
+    assert session.messages == kept
+    assert widget._truncation_sentinel["messages_len"] == 1
+    assert not widget._session_dirty
 
 
-def test_undo_interrupted_replayed_turn_and_restore(qapp):
+def test_rejected_truncation_stays_dirty_and_protected_until_retry():
+    widget = _make_widget([{"role": "user", "content": "保留"}])
+    session = widget.session_manager.get_current_session()
+    history = widget.history_manager
+    history.update_session_by_id.return_value = False
+    history.save_session.side_effect = [False, True]
+    widget._persist_session_after_mutation()
+    assert widget._session_dirty
+    assert widget._current_session_id == session.session_id
+    widget._report_history_write_failure.assert_called_once()
+    assert widget._truncation_sentinel["session_id"] == session.session_id
+    widget._persist_session_after_mutation()
+    assert history.save_session.call_count == 2
+    assert not widget._session_dirty
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_undo_interrupted_replayed_turn_and_restore(qapp, streaming):
     """中止快照重复同一提问时，撤销、迟到快照和恢复都以一次输入为准。"""
     from types import SimpleNamespace
 
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-    from plugins.conversation_engine.core.conversation.message_content import find_turn_index, group_messages_for_display
+    from plugins.session_backend.core.conversation.message_content import find_turn_index, group_messages_for_display
 
     earlier = {"role": "user", "content": "继续", "_turn_id": "earlier"}
     hook = {"role": "user", "content": "本轮上下文", "_hook_event": "PreUserMessage"}
@@ -139,8 +163,16 @@ def test_undo_interrupted_replayed_turn_and_restore(qapp):
     card.get_plain_text = lambda: "继续"
     widget._message_batch = group_messages_for_display(session.messages)
     widget._batch_cards = [[before], [card], [reply]]
-    widget._is_streaming = False
-    widget.backend = SimpleNamespace(tool_executor=None)
+    widget._is_streaming = streaming
+    stopped = []
+
+    def stop():
+        stopped.append((widget._truncation_sentinel, len(session.messages)))
+        assert not widget._apply_interrupted_messages_to_session(snapshot)
+        widget._is_streaming = False
+
+    widget._on_stop_clicked = stop
+    widget.backend = SimpleNamespace(tool_resources=None)
     widget._finalize_local_session_mutation = MagicMock()
     widget._show_undo_delete_card = MagicMock()
     widget._restore_input_after_undo = MagicMock()
@@ -148,6 +180,11 @@ def test_undo_interrupted_replayed_turn_and_restore(qapp):
     widget._build_user_prefix_cache()
     widget._undo_from_message(card)
 
+    assert len(stopped) == int(streaming)
+    if streaming:
+        guard, original_length = stopped[0]
+        assert guard["session_id"] == session.session_id
+        assert guard["messages_len"] == original_length > 1
     assert widget.chat_layout.count() == 1 and widget.chat_layout.itemAt(0).widget() is before
     assert [msg.get("_turn_id") for msg in session.messages] == ["earlier"]
     widget._restore_input_after_undo.assert_called_once()
@@ -175,8 +212,8 @@ def test_last_question_cleanup_retries_and_cannot_be_saved_by_late_finalize():
     remove.side_effect = [False, True]
 
     widget._persist_session_after_mutation()
-    assert not mw.is_session_empty(ChatSession(messages=[{"role": "assistant", "content": "答复"}]))
-    assert mw.is_session_empty(session)
+    assert not is_session_empty(ChatSession(messages=[{"role": "assistant", "content": "答复"}]))
+    assert is_session_empty(session)
     assert widget._session_dirty
     assert widget._auto_save_current_session() is None
     assert remove.call_count == 2
@@ -191,9 +228,9 @@ def test_last_question_cleanup_retries_and_cannot_be_saved_by_late_finalize():
 
 
 def test_clear_removes_sqlite_history_and_restore_reuses_session_id(tmp_path, monkeypatch, qapp):
-    from plugins.session_storage.store.session_store import SessionStore
-    from plugins.session_storage.utils import history_manager
-    from plugins.session_storage.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils import history_manager
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     monkeypatch.setattr(DatabaseManager, "_instance", None)
@@ -267,3 +304,21 @@ def test_clear_removes_sqlite_history_and_restore_reuses_session_id(tmp_path, mo
         assert store.get_session("other")["messages"][0]["content"] == "提问"
     finally:
         store.close()
+
+
+
+def test_rejected_restore_does_not_publish_a_nonexistent_history():
+    widget = _make_widget([{"role": "user", "content": "恢复"}])
+    widget._session_dirty = True
+    widget._get_current_worktree_path = lambda: ""
+    session = widget.session_manager.get_current_session()
+    history = widget.history_manager
+    history.update_session_by_id.return_value = False
+    history.save_session.side_effect = [False, True]
+    widget._persist_restored_session(session)
+    assert widget._session_dirty
+    widget._report_history_write_failure.assert_called_once()
+    widget._notify_history_data_changed.assert_not_called()
+    widget._persist_restored_session(session)
+    assert not widget._session_dirty
+    widget._notify_history_data_changed.assert_called_once()
