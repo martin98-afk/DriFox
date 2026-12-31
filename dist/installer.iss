@@ -4,7 +4,7 @@
 
 #define MyAppName "Drifox"
 #ifndef MyAppVersion
-  #define MyAppVersion "v0.8.2"
+  #define MyAppVersion "v0.8.3"
 #endif
 #ifndef MyAppSuffix
   #define MyAppSuffix "dev"
