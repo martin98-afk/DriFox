@@ -34,6 +34,7 @@ from .bridge import select_session as _select_session
 from .bridge import send as _send_message
 from .bridge import steer as _steer
 from .bridge import DEFAULT_TAIL, snapshot
+from .files import handle_files
 from .uploads import MAX_BYTES, UploadError, send_files
 
 PLUGIN_NAME = "mobile-remote"
@@ -44,6 +45,8 @@ MAX_FILE_BODY = (MAX_BYTES + 2) // 3 * 4 + MAX_BODY
 
 _STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
+    "/files.js": ("files.js", "application/javascript; charset=utf-8"),
+    "/files.css": ("files.css", "text/css; charset=utf-8"),
     "/chat.js": ("chat.js", "application/javascript; charset=utf-8"),
     "/pair.js": ("pair.js", "application/javascript; charset=utf-8"),
     "/work.js": ("work.js", "application/javascript; charset=utf-8"),
@@ -160,9 +163,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; frame-ancestors 'none'; "
+            "default-src 'self'; frame-ancestors 'self'; "
             "style-src 'self' 'unsafe-inline'; object-src 'none'; "
-            "base-uri 'none'; form-action 'self'",
+            "img-src 'self' blob:; media-src blob:; frame-src blob:; base-uri 'none'; form-action 'self'",
         )
         self.end_headers()
         self.wfile.write(body)
@@ -377,6 +380,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         if not self._authed():
+            return
+        if route.startswith("/api/files/"):
+            handle_files(self, route.removeprefix("/api/files/"))
             return
         body = self._body(MAX_FILE_BODY if route == "/api/send-files" else MAX_BODY)
         if body is None:

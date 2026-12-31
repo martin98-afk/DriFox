@@ -187,6 +187,54 @@ def test_web_tab(bot, qtbot, monkeypatch):
         TabManagerWindow._instance = None
 
 
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_collapse_toggle_keeps_avatar_nodes(bot, qtbot):
+    c = bot.controller()
+    c.current["name"] = "Chief"
+    for name in ("小林", "墨墨"):
+        c.api.invoke("team.bot.save", dict(name=name))
+    c.api.invoke("team.room.save", dict(name="项目讨论组", members=[b["id"] for b in c.data["bots"]]))
+    side = bot.webview.Sidebar()
+    qtbot.addWidget(side)
+    side.resize(280, 640)
+    side.show()
+    wait_web(qtbot, side)
+    qtbot.waitUntil(
+        lambda: bool(
+            evaluate(
+                qtbot, side, "return !!root.querySelector('.bt-tile .bt-mark') && !!root.querySelector('.pi-section-toggle')"
+            )
+        )
+    )
+    evaluate(
+        qtbot,
+        side,
+        "window.__tileMark = root.querySelector('.bt-tile .bt-mark');"
+        "window.__rowMarks = [...root.querySelectorAll('#list .bt-row > :is(.bt-mark,.bt-cluster)')];"
+        "window.__rows = [...root.querySelectorAll('#list .bt-row')];return true",
+    )
+    kept = (
+        "return root.querySelector('.bt-tile .bt-mark') === window.__tileMark"
+        " && [...root.querySelectorAll('#list .bt-row > :is(.bt-mark,.bt-cluster)')].every(n => window.__rowMarks.includes(n))"
+        " && [...root.querySelectorAll('#list .bt-row')].every(n => window.__rows.includes(n))"
+    )
+    section = "root.querySelector('.pi-sidebar-section')"
+    evaluate(qtbot, side, "root.querySelector('.pi-section-toggle').click();return true")
+    qtbot.waitUntil(lambda: bool(evaluate(qtbot, side, f"return {section}.hasAttribute('data-collapsed')")))
+    assert evaluate(qtbot, side, kept)
+    assert (
+        evaluate(qtbot, side, f"return {section}.querySelector('.pi-section-toggle').getAttribute('aria-expanded')")
+        == "false"
+    )
+    evaluate(qtbot, side, "root.querySelector('.pi-section-toggle').click();return true")
+    qtbot.waitUntil(lambda: bool(evaluate(qtbot, side, f"return !{section}.hasAttribute('data-collapsed')")))
+    assert evaluate(qtbot, side, kept)
+    assert (
+        evaluate(qtbot, side, f"return {section}.querySelector('.pi-section-toggle').getAttribute('aria-expanded')")
+        == "true"
+    )
+
+
 def test_migration(bot, tmp_path):
     root = tmp_path / "plugin_data" / "pi-bot-lite"
     root.mkdir(parents=True)
@@ -583,8 +631,12 @@ def test_long_chat_scroll_and_stream(bot, qtbot, monkeypatch):
     qtbot.waitUntil(bottom)
     js("""const t=root.getElementById('content');t.value='多行草稿\\n'.repeat(4);
         t.dispatchEvent(new Event('input',{bubbles:true}));return true""")
-    qtbot.waitUntil(lambda: bool(js("""const box=root.getElementById('send').getBoundingClientRect();
-        return box.height>105 && rows[23].getBoundingClientRect().bottom<=box.top""")))
+    qtbot.waitUntil(
+        lambda: bool(
+            js("""const box=root.getElementById('send').getBoundingClientRect();
+        return box.height>105 && rows[23].getBoundingClientRect().bottom<=box.top""")
+        )
+    )
     qtbot.waitUntil(bottom)
     js("""const t=root.getElementById('content');t.value='';
         t.dispatchEvent(new Event('input',{bubbles:true}));return true""")
@@ -745,7 +797,8 @@ def test_web_interactive_tools(bot, qtbot, monkeypatch):
     def js(code):
         return evaluate(qtbot, chat, code)
 
-    assert c.start(c.current, "旅行")
+    c.set_skip_approval(True)
+    assert c.start(c.current, "旅行", manual=True)
     qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('[data-question-id]')")))
     assert not c.api._snapshot_locked()["state"]["waiting"]
     js("""const input=root.getElementById('content');input.value='杭州';input.dispatchEvent(new Event('input'));
@@ -1633,8 +1686,12 @@ def test_web_storage_and_starters(bot, qtbot, tmp_path, monkeypatch):
           root.getElementById('submit').getBoundingClientRect().left>input.getBoundingClientRect().right &&
           plus.getBoundingClientRect().right<input.getBoundingClientRect().left""")
     js("root.getElementById('plus').click();return true")
-    qtbot.waitUntil(lambda: bool(js("""const m=root.getElementById('plus-menu').getBoundingClientRect();
-        return m.height>160 && m.top>=0 && m.bottom<root.getElementById('send').getBoundingClientRect().top""")))
+    qtbot.waitUntil(
+        lambda: bool(
+            js("""const m=root.getElementById('plus-menu').getBoundingClientRect();
+        return m.height>160 && m.top>=0 && m.bottom<root.getElementById('send').getBoundingClientRect().top""")
+        )
+    )
     assert js("return root.querySelectorAll('.dri-starters button').length") == 3
     js("input.value='已有内容';root.querySelector('.dri-starters button').click();return true")
     qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-file')")))
@@ -2178,6 +2235,45 @@ def test_bot_interactive_group_routine_tools(bot, qtbot, monkeypatch, tmp_path):
     qtbot.waitUntil(lambda: chat.approval is not None)
     assert chat.approval.request["name"] == "list"
     chat.approval.stop()
+
+
+def test_bot_skip_approval_is_local_and_rechecks_policy(bot, qtbot, monkeypatch, tmp_path):
+    from plugins.tool_backend.execution import scoped
+
+    c = bot.controller()
+    b = c.current
+    b.update(workDir=str(tmp_path), hostTools=["list"])
+    c.api.invoke("team.prefs", {"skipApproval": True})
+    assert not c.skip_approval and not c.store.skip_approval()
+    assert not c.api._snapshot_locked()["state"]["skipApproval"]
+    (c.store.home / "approval.json").write_bytes(b'{"enabled":1}')
+    assert not c.store.skip_approval()
+    history = []
+    verdict = "allow"
+
+    def stream(cfg, messages, *rest):
+        if messages[-1]["role"] == "tool":
+            history.append(messages[-1]["content"])
+            yield StreamEvent("content_delta", text="结束")
+        else:
+            yield StreamEvent("tool_call_done", tool_call_id="ls", name="list", arguments='{"path":"."}')
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    monkeypatch.setattr(scoped.sandbox, "sandbox_check_tool", lambda *args, **kwargs: verdict)
+    assert c.start(b, "列出文件", manual=True)
+    qtbot.waitUntil(lambda: bool(c.pending.get(b["id"])))
+    verdict = "deny"
+    c.set_skip_approval(True)
+    qtbot.waitUntil(lambda: not c.active)
+    assert "权限已变更" in history[0]
+    verdict = "confirm"
+    assert c.start(b, "再次查看", manual=True)
+    qtbot.waitUntil(lambda: bool(c.pending.get(b["id"])))
+    request = c.pending[b["id"]][0]
+    assert not request["optional"] and request["readScope"] is None
+    c.answer(b["id"], request, False)
+    qtbot.waitUntil(lambda: not c.active)
+    assert "拒绝" in history[-1]
 
 
 def test_terminal_grant_per_member_and_turn(bot, qtbot, monkeypatch, tmp_path):

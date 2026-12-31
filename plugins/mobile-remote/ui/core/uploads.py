@@ -17,6 +17,17 @@ class UploadError(ValueError):
     """可直接在手机端展示的附件校验错误。"""
 
 
+def valid_filename(name: str) -> bool:
+    return (
+        isinstance(name, str)
+        and bool(name.strip())
+        and not name.endswith((".", " "))
+        and not _INVALID_NAME.search(name)
+        and not _RESERVED.match(name)
+        and len(name.encode("utf-8")) <= 255
+    )
+
+
 def send_files(data_dir: Path, files: list, enqueue) -> bool:
     if not isinstance(files, list) or not 1 <= len(files) <= MAX_FILES:
         raise UploadError("每条消息可添加 1 至 8 个附件")
@@ -29,14 +40,7 @@ def send_files(data_dir: Path, files: list, enqueue) -> bool:
     try:
         for index, file in enumerate(files):
             name = file.get("name") if isinstance(file, dict) else None
-            if (
-                not isinstance(name, str)
-                or not name.strip()
-                or name.endswith((".", " "))
-                or _INVALID_NAME.search(name)
-                or _RESERVED.match(name)
-                or len(name.encode("utf-8")) > 240
-            ):
+            if not valid_filename(name) or len(name.encode("utf-8")) > 240:
                 raise UploadError("附件文件名无效，请重命名后再选")
             try:
                 data = base64.b64decode(file.get("data"), validate=True)

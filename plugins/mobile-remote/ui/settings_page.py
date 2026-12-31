@@ -16,13 +16,14 @@ from .core.tailscale import DOWNLOAD, login_url
 from .appearance import apply_theme
 from .connection import render_connection
 from .devices import DeviceActions
+from .shares import ShareActions
 from .settings_layout import build_page
 
 logger = logging.getLogger(__name__)
 _LOOKUP_RETRY = 3
 
 
-class MobileRemoteSettingsPage(QScrollArea, DeviceActions):
+class MobileRemoteSettingsPage(QScrollArea, DeviceActions, ShareActions):
     _applied = pyqtSignal(bool, str)
     _found = pyqtSignal(int, int, list)
 
@@ -83,7 +84,7 @@ class MobileRemoteSettingsPage(QScrollArea, DeviceActions):
         pad = 16 if narrow else 26
         self._hero.setContentsMargins(pad, 20, pad, 20)
         self._art.setVisible(self._qr.isHidden() and not narrow)
-        for tile in (self._lock_tile, self._phone_tile, self._gear_tile):
+        for tile in (self._lock_tile, self._phone_tile, self._folder_tile, self._gear_tile):
             tile.setVisible(width >= 460)
         self._layout_actions()
 

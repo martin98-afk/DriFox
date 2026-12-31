@@ -335,6 +335,23 @@
       wrap.append(header, body);
       list.append(wrap);
     }
+    // 折叠状态只改分区自身的属性：重建行会换掉头像节点，上层浮动的管理员头像会闪一下。
+    function collapseSignature(query = "") {
+      const flag = (id) => (!query && collapsed(id) ? 1 : 0);
+      return [flag(null), ...config().departments.map((d) => d.id + ":" + flag(d.id))].join(",");
+    }
+    function applyCollapsed(query = "") {
+      if (closed) return;
+      for (const wrap of list.querySelectorAll(".pi-sidebar-section")) {
+        const key = wrap.dataset.sectionKey || "groups", isCollapsed = !query && collapsed(key === "groups" ? null : key);
+        if (wrap.hasAttribute("data-collapsed") !== isCollapsed) wrap.toggleAttribute("data-collapsed", isCollapsed);
+        const toggle3 = wrap.querySelector(".pi-section-toggle");
+        if (!toggle3) continue;
+        const next = (isCollapsed ? "展开" : "收起") + (wrap.querySelector(".pi-section-name")?.textContent || "");
+        if (toggle3.getAttribute("aria-expanded") !== String(!isCollapsed)) toggle3.setAttribute("aria-expanded", String(!isCollapsed));
+        if (toggle3.getAttribute("aria-label") !== next) toggle3.setAttribute("aria-label", next);
+      }
+    }
     function render(entries, { query = "" }) {
       const departments = config().departments, known = new Set(departments.map((d) => d.id));
       const unassigned = entries.filter((entry2) => !known.has(entry2.item.departmentId));
@@ -346,12 +363,7 @@
         if (query && !items.length) continue;
         section2(department.name, department.id, items, department);
       }
-      if (query) for (const wrap of list.querySelectorAll(".pi-sidebar-section")) {
-        wrap.removeAttribute("data-collapsed");
-        const toggle3 = wrap.querySelector(".pi-section-toggle");
-        toggle3.setAttribute("aria-expanded", "true");
-        toggle3.setAttribute("aria-label", "收起" + wrap.querySelector(".pi-section-name").textContent);
-      }
+      applyCollapsed(query);
     }
     const preventDragClick = (event) => {
       if (Date.now() < suppressClickUntil) {
@@ -360,7 +372,7 @@
       }
     };
     list.addEventListener("click", preventDragClick, true);
-    return { render, openMove, dragging: () => Boolean(drag), reveal(kind, id) {
+    return { render, applyCollapsed, collapseSignature, openMove, dragging: () => Boolean(drag), reveal(kind, id) {
       const item = (kind === "room" ? getState().rooms : getState().bots).find((item2) => item2.id === id);
       if (!item || kind === "bot" && item.role === "Administrator") return;
       const sectionId = item.departmentId || null;
@@ -825,7 +837,7 @@
     let transcriptSelection = "";
     let streamShape = "";
     const beginTranscript = window.driTranscript($("transcript"));
-    let state = { bots: [], rooms: [], jobs: [] }, selected2 = null, refreshing = null, closed = false, chatKey = "", animationSelection = "", seenLines = /* @__PURE__ */ new Set(), listKey = "", titleKey = "", chosenAvatar = "", booting = true;
+    let state = { bots: [], rooms: [], jobs: [] }, selected2 = null, refreshing = null, closed = false, chatKey = "", animationSelection = "", seenLines = /* @__PURE__ */ new Set(), listKey = "", collapseKey = "", titleKey = "", chosenAvatar = "", booting = true;
     try {
       selected2 = JSON.parse(localStorage.getItem("pi-bot.selection") || "null");
     } catch {
@@ -950,10 +962,7 @@
     $("list").before(listArea);
     listArea.append($("list"));
     const stopUnread = sidebarUnread($("list"));
-    const sidebarSections = createSidebarSections({ app, list: $("list"), getState: () => state, row: row3, openRowMenu, save: (input3) => rosterMutation(() => call("team.sidebar.sections", input3)), onChange: () => {
-      listKey = "";
-      render();
-    }, notice });
+    const sidebarSections = createSidebarSections({ app, list: $("list"), getState: () => state, row: row3, openRowMenu, save: (input3) => rosterMutation(() => call("team.sidebar.sections", input3)), onChange: () => render(), notice });
     const relayStrip = el("div", "", "pi-relay-strip");
     relayStrip.hidden = true;
     const relayCopy = el("span"), relayContinue = el("button", "继续", "bt-soft bt-soft-sm");
@@ -1400,11 +1409,13 @@
           ...state.rooms.map(item => ({kind:"room",item}))].filter(e => (query || !e.item.hidden) && e.item.name.toLowerCase().includes(query));
         entries.sort(compareSidebarEntries);
         const nextList = JSON.stringify([chiefs.map(b=>b.id),entries.map(e=>[e.item.id,e.item.departmentId]),
-          state.sidebarSections, Boolean(query)]);
+          (state.sidebarSections?.departments || []).map(d => [d.id, d.name]), Boolean(query)]);
         const restructure = nextList !== listKey;
-        const beforeList = restructure ? listMotion.before() : null;
+        const collapse = sidebarSections.collapseSignature(query), collapseChanged = collapse !== collapseKey;
+        const beforeList = restructure || collapseChanged ? listMotion.before() : null;
         if (restructure) {
           listKey = nextList;
+          collapseKey = collapse;
           $("list").replaceChildren();
           if (chiefs.length && !query) {
             const wrap = el("div", "", "bt-tile-wrap");
@@ -1412,6 +1423,9 @@
             $("list").append(wrap);
           }
           sidebarSections.render(entries, {query});
+        } else if (collapseChanged) {
+          collapseKey = collapse;
+          sidebarSections.applyCollapsed(query);
         }
         const byId = new Map(entries.map(e=>[e.item.id,e]));
         for (const item of chiefs) byId.set(item.id,{kind:"bot",item});
@@ -1431,7 +1445,7 @@
             if (dot.title !== tip) dot.title = tip;
           } else dot?.remove();
         }
-        if (restructure) listMotion.after(beforeList);
+        if (restructure || collapseChanged) listMotion.after(beforeList);
       }
       window.driSelected?.(selected2);
       if (window.driSide) return;

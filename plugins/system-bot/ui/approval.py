@@ -17,8 +17,8 @@ class EnableSkip(QFrame):
         title.setObjectName("skipTitle")
         layout.addWidget(title)
         text = QLabel(
-            "本机所有私聊和群聊的手动任务将直接使用已启用的工具，包括正在等待的请求。"
-            "成员可以修改文件、执行命令、联网和调用 MCP。宿主安全规则仍生效。"
+            "本机所有私聊和群聊的手动任务都将免授权，待批请求也会继续。"
+            "成员可用已启用的工具修改文件、执行命令、联网和调用 MCP。宿主安全规则仍生效。"
         )
         text.setWordWrap(True)
         layout.addWidget(text)
@@ -40,7 +40,8 @@ class EnableSkip(QFrame):
             QFrame#botSkipApproval {{background:{p["card"]}; border:1px solid {p["border"]}; border-radius:16px}}
             QLabel {{color:{p["text"]}; font-size:13px; background:transparent}}
             QLabel#skipTitle {{font-size:15px; font-weight:600}}
-            QPushButton {{background:transparent; color:{p["text"]}; padding:6px 12px; border:none; border-radius:13px}}
+            QPushButton {{background:transparent; color:{p["text"]}; padding:6px 12px;
+                border:none; border-radius:13px; font-size:13px}}
             QPushButton:hover, QPushButton:focus {{background:{p["bg"]}}}
             QPushButton#enableSkip {{background:{p["text"]}; color:{p["card"]}}}
         """)

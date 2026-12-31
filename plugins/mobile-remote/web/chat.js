@@ -153,7 +153,7 @@ function appendReply(container, text) {
       const quote = line.match(/^>\s+(.+)$/);
       const paragraph = node(heading ? 'h3' : quote ? 'blockquote' : 'div', null, item ? 'bullet' : '');
       const value = heading?.[1] || item?.[1] || quote?.[1] || line;
-      for (const part of value.split(/(\*\*[^*]+\*\*|\x60[^\x60]+\x60|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g)) {
+      for (const part of value.split(/(!?\[[^\]]*\]\((?:[^()\n]|\([^()\n]*\))+\)|\*\*[^*]+\*\*|\x60[^\x60]+\x60)/g)) {
         const link = part.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
         if (link) {
           const a = node('a',link[1]);
@@ -161,6 +161,8 @@ function appendReply(container, text) {
           a.target = '_blank';
           a.rel = 'noopener noreferrer';
           paragraph.append(a);
+        } else if (window.remoteFiles?.appendLink(paragraph, part)) {
+          continue;
         } else if (part.startsWith('**') && part.endsWith('**')) paragraph.append(node('strong', part.slice(2,-2)));
         else if (/^\x60.+\x60$/.test(part)) paragraph.append(node('code', part.slice(1,-1)));
         else paragraph.append(document.createTextNode(part));
@@ -806,6 +808,7 @@ function logout(message = '') {
   draftOwner = '';
   $('input').value = '';
   $('sheet').close();
+  window.remoteFiles?.reset();
   $('modelSheet').close();
   $('workSheet').close();
   windows = [];
@@ -1101,6 +1104,11 @@ wide.addEventListener('change', () => {
 });
 
 const paths = {
+  upload:'M4 16v4h16v-4 M12 16V4 M6 10l6-6 6 6',
+  download:'M4 16v4h16v-4 M12 3v12 M6 9l6 6 6-6',
+  back:'M15 5l-7 7 7 7',
+  document:'M5 3h9l5 5v13H5z M13 3v6h6 M9 13h6 M9 17h4',
+  photo:'M3 5h18v14H3z M3 16l5-5 5 5 3-3 5 5 M15 9h.1',
   layers:'M12 3 2 8l10 5 10-5z M3 12l9 5 9-5 M3 16l9 5 9-5',
   search:'M18 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M16 15l5 6',
   close:'M6 6l12 12M6 18 18 6', plus:'M12 5v14M5 12h14', right:'m9 6 6 6-6 6',
@@ -1129,6 +1137,7 @@ for (const el of document.querySelectorAll('[data-icon]')) {
   if (el.dataset.icon === 'close') el.onclick = () => el.closest('dialog').close();
 }
 for (const panel of document.querySelectorAll('dialog')) {
+  if (panel.id === 'fileSheet') continue;
   panel.addEventListener('click', e => {
     if (e.target !== panel) return;
     const rect = panel.getBoundingClientRect();

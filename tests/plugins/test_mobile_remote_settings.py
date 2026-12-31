@@ -103,7 +103,7 @@ def test_mobile_settings_tab_one_click_and_pairing(ui, monkeypatch):
     package = importlib.import_module("plugins.mobile-remote.ui")
     manifest = json.loads((ROOT / "mobile-remote/.drifox-plugin/plugin.json").read_text())
     assert "config_schema" not in manifest
-    assert set(manifest["config_keys"]) == {"enabled", "port", "lan_access", "public_url", "poll_ms"}
+    assert set(manifest["config_keys"]) == {"enabled", "port", "lan_access", "public_url", "poll_ms", "file_roots"}
     service = MagicMock()
     service.config.return_value = dict(port=8766, poll_ms=200, enabled=False, lan_access=False, public_url="")
     service.running.return_value = False
@@ -430,3 +430,36 @@ def test_route_picker_uses_effective_selection_and_preserves_input(ui, monkeypat
     QTest.keyClick(menu, Qt.Key_Escape)
     assert not menu.isVisible() and chosen == ["auto", "lan"]
     service.write_fields.assert_not_called()
+
+
+def test_desktop_folder_sharing_controls(ui, tmp_path, monkeypatch):
+    package = importlib.import_module("plugins.mobile-remote.ui")
+    module = importlib.import_module("plugins.mobile-remote.ui.settings_page")
+    shares = importlib.import_module("plugins.mobile-remote.ui.shares")
+    svc = MagicMock()
+    config = dict(port=8766, poll_ms=400, public_url="")
+    svc.config.return_value = config
+    svc.write_fields.side_effect = lambda fields: config.update(fields) or True
+    svc.running.return_value = False
+    svc.tunnel.snapshot.return_value = (False, "", "")
+    svc.auth.pairing_mode.return_value = "once"
+    svc.auth.devices.return_value = []
+    svc.auth.data_dir.return_value = tmp_path / "data"
+    project = tmp_path.resolve() / "project"
+    project.mkdir()
+    monkeypatch.setattr(package, "get_service", lambda: svc)
+    monkeypatch.setattr(shares, "project_folder", lambda: str(project))
+    page = show(module.MobileRemoteSettingsPage(), width=480)
+    def click(text):
+        btn = next(b for b in page.findChildren(QPushButton) if b.text() == text and b.isVisible())
+        QTest.mouseClick(btn, Qt.LeftButton)
+        ui.processEvents()
+    click("选择文件夹")
+    click("添加当前项目")
+    assert config["file_roots"] == [{"path": str(project), "write": False}]
+    click("允许编辑")
+    assert config["file_roots"][0]["write"]
+    click("改为只读")
+    assert not config["file_roots"][0]["write"]
+    click("移除")
+    assert config["file_roots"] == []

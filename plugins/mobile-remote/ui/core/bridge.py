@@ -345,6 +345,15 @@ def change_model(window_id: str, session_id: str, provider: str, model: str) -> 
     return {"ok": True, "model": model, "provider": provider}
 
 
+def project_folder(name: str = "") -> str:
+    """只借项目映射定位相对路径，是否共享由文件服务单独判断。"""
+    project = _cap("project.read")
+    if not project:
+        return ""
+    name = name or project["current"]()
+    return str((project["root_dirs"]([name]) or {}).get(name) or "") if name else ""
+
+
 def projects() -> List[str]:
     hist = _cap("session.history")
     return list(hist["projects"]()) if hist and hist.get("projects") else []

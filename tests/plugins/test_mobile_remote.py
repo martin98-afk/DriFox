@@ -6,6 +6,7 @@ import importlib
 import threading
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 import pytest
@@ -29,18 +30,24 @@ def remote(monkeypatch, tmp_path):
     thread.start()
     token = svc.auth.pair(svc.auth.pair_code())["token"]
 
-    def request(path, data=None):
+    def request(path, data=None, *, upload=None, binary=False):
         body = json.dumps(data).encode() if data is not None else None
+        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+        if upload:
+            folder, filename, body = upload
+            headers.update({"X-Folder": quote(str(folder)), "X-Filename": quote(filename)})
         req = Request(
             f"http://127.0.0.1:{server.server_port}{path}",
             data=body,
-            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+            headers=headers,
         )
         try:
             response = urlopen(req, timeout=3)
         except HTTPError as exc:
             response = exc
         with response:
+            if binary:
+                return response.status, response.headers, response.read()
             return json.load(response)
 
     yield svc, request
@@ -1068,3 +1075,101 @@ def test_sidebar_uses_host_projection_and_never_activates_on_select(remote, monk
     assert calls == ["sidebar_data"]
     assert request("/api/session/focus", target)["ok"]
     assert calls[-1] == ("w", "b")
+
+
+def test_browser_file_round_trip_and_stale_edit(remote, tmp_path):
+    svc, request = remote
+    roots = request("/api/files/list", {})["items"]
+    folder = tmp_path.resolve() / "收发箱"
+    assert roots == [dict(name="收发箱", path=str(folder), dir=True, write=True)]
+    original = b"\xef\xbb\xbfhello\r\nworld\r\n"
+    name = "分析 报告.txt"
+    path = folder / name
+    assert request("/api/files/upload", upload=(folder, name, original))["ok"]
+    assert not request("/api/files/upload", upload=(folder, name, b"lost"))["ok"]
+    listing = request("/api/files/list", {"path": str(folder)})
+    assert listing["write"] and listing["items"][0]["name"] == name
+    target = {"path": str(path)}
+    preview = request("/api/files/preview", target)
+    assert preview["text"] == "hello\r\nworld\r\n"
+    change = {**target, "revision": preview["revision"], "text": "已修改\n"}
+    assert request("/api/files/save", change)["ok"]
+    assert not request("/api/files/save", change)["ok"]
+    status, headers, raw = request("/api/files/download", target, binary=True)
+    assert status == 200 and quote(name) in headers["Content-Disposition"]
+    assert raw == path.read_bytes() == "已修改\r\n".encode("utf-8-sig")
+    assert headers["Cache-Control"] == "no-store"
+    svc.auth.revoke_all()
+    for action in ("list", "download", "preview", "save"):
+        assert request("/api/files/" + action, target, binary=True)[0] == 401
+    assert not request("/api/files/upload", upload=(folder, "new", original))["ok"]
+
+
+def test_desktop_share_permissions_and_project_download(remote, monkeypatch, tmp_path):
+    svc, request = remote
+    project = tmp_path.resolve() / "workspace"
+    project.mkdir()
+    data = project / ".drifox" / "plugin_data" / "mobile-remote"
+    data.mkdir(parents=True)
+    monkeypatch.setattr(svc.auth, "data_dir", lambda: data)
+    monkeypatch.setattr(bridge, "_cap", {"project.read": {"root_dirs": lambda names: {names[0]: str(project)}}}.get)
+    config = {"file_roots": [{"path": str(project), "write": False}]}
+    monkeypatch.setattr(svc, "config", lambda: config)
+    sub = project / "输出"
+    sub.mkdir()
+    target = sub / "报表.xlsx"
+    target.write_bytes(b"PK\x03\x04")
+    body = {"path": "输出/报表.xlsx", "project": "季度计划"}
+    assert request("/api/files/download", body, binary=True)[2] == target.read_bytes()
+    assert not request("/api/files/preview", {"path": str(target)})["ok"]
+    listing = request("/api/files/list", {"path": str(sub)})
+    assert not listing["write"] and listing["crumbs"][-1]["name"] == "输出"
+    assert not request("/api/files/upload", upload=(sub, "draft.md", b"work"))["ok"]
+    assert not request("/api/files/save", {"path": str(target), "text": "lost"})["ok"]
+    config["file_roots"][0]["write"] = True
+    assert request("/api/files/upload", upload=(sub, "draft.md", b"work"))["ok"]
+    config["file_roots"].clear()
+    assert request("/api/files/download", body, binary=True)[0] == 403
+
+
+def test_browser_files_hidden_and_unshared_paths(remote, tmp_path):
+    _, request = remote
+    folder = Path(request("/api/files/list", {})["items"][0]["path"])
+    hidden = folder / ".env"
+    hidden.write_bytes(b"private")
+    other = tmp_path.resolve() / "private.txt"
+    other.write_bytes(b"outside")
+    for path in (hidden, other, folder / ".." / other.name):
+        assert request("/api/files/download", {"path": str(path)}, binary=True)[0] == 403
+    for name in (".env", "../private.txt", "a/b", "a\\b", "foo:bar", "CON.txt"):
+        assert not request("/api/files/upload", upload=(folder, name, b"overwrite"))["ok"]
+    assert request("/api/files/list", {"path": str(folder)})["items"] == []
+    assert other.read_bytes() == b"outside"
+    try:
+        (folder / "link").symlink_to(other)
+        (folder / "nested").symlink_to(other.parent, target_is_directory=True)
+    except OSError:
+        pytest.skip("当前平台无法创建测试链接")
+    for path in (folder / "link", folder / "nested" / other.name):
+        assert request("/api/files/download", {"path": str(path)}, binary=True)[0] == 403
+    assert not request("/api/files/upload", upload=(folder / "nested", "new", b"none"))["ok"]
+    assert not (other.parent / "new").exists()
+
+
+def test_browser_file_preview_formats_and_limits(remote, monkeypatch):
+    _, request = remote
+    files = importlib.import_module(_CORE + ".files")
+    folder = Path(request("/api/files/list", {})["items"][0]["path"])
+    monkeypatch.setattr(files, "UPLOAD_LIMIT", 4)
+    assert not request("/api/files/upload", upload=(folder, "big", b"12345"))["ok"]
+    assert not (folder / "big").exists()
+    for name, mime in (("曲目.mp3", "audio/mpeg"), ("封面.png", "image/png"), ("合同.pdf", "application/pdf")):
+        target = folder / name
+        target.write_bytes(b"content")
+        status, headers, raw = request("/api/files/preview", {"path": str(target)}, binary=True)
+        assert status == 200 and headers["Content-Type"] == mime and raw == b"content"
+    monkeypatch.setattr(files, "TEXT_LIMIT", 4)
+    target = folder / "big.txt"
+    target.write_bytes(b"12345")
+    assert not request("/api/files/preview", {"path": str(target)})["ok"]
+    assert request("/api/files/download", {"path": str(target)}, binary=True)[2] == b"12345"

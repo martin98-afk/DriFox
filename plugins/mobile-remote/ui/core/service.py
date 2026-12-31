@@ -107,6 +107,7 @@ class RemoteService:
         if not isinstance(values, dict):
             values = {}
         return {
+            "file_roots": values.get("file_roots", []),
             "enabled": bool(values.get("enabled", False)),
             "port": int(values.get("port") or self._default_port),
             "auto_port": not values.get("port") and not values.get("public_url"),

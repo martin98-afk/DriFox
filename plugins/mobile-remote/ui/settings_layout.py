@@ -143,6 +143,14 @@ def build_page(page):
     page._devices_box.hide()
     rows.addWidget(page._devices_box)
     rule(rows)
+    page._folder_tile, _ = section(
+        page, rows, "monitor", "文件共享", label("所有已配对设备可读写收发箱，其他文件夹需单独添加"),
+        button("选择文件夹", page._toggle_shares),
+    )
+    page._shares, page._share_rows = box()
+    page._shares.hide()
+    rows.addWidget(page._shares)
+    rule(rows)
     page._advanced_btn = button("展开  ▾", page._toggle_advanced)
     page._advanced_hint = label("端口、固定公网地址和刷新间隔")
     page._gear_tile, _ = section(page, rows, "adjust", "高级设置", page._advanced_hint, page._advanced_btn)
