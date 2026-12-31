@@ -25,9 +25,9 @@ from ...servo_view import ServoView, chat_servo_owner
 
 def _provider_icon_uri(name: str) -> str:
     # 输入区初始化时不提前加载整套供应商编辑页。
-    from .provider_edit_web_card import _provider_icon_uri as resolve_icon
+    from .provider_display import provider_icon_uri
 
-    return resolve_icon(name)
+    return provider_icon_uri(name, 32)
 
 
 def _format_cost_number(value) -> str:
@@ -217,11 +217,13 @@ class _PickerBridge(QObject):
 
     @pyqtSlot()
     def create(self):
-        self.card.addRequested.emit()
+        if self is self.card._bridge:
+            self.card.addRequested.emit()
 
     @pyqtSlot()
     def params(self):
-        self.card.paramsRequested.emit()
+        if self is self.card._bridge:
+            self.card.paramsRequested.emit()
 
     @pyqtSlot(str, str)
     def runtimeChosen(self, session_id, runtime_id):
@@ -240,7 +242,8 @@ class _PickerBridge(QObject):
 
     @pyqtSlot()
     def dismiss(self):
-        self.card.closeRequested.emit()
+        if self is self.card._bridge:
+            self.card.closeRequested.emit()
 
     @pyqtSlot(int, int)
     def height(self, epoch, value):

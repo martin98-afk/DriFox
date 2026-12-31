@@ -7,10 +7,12 @@ from PyQt5.QtWidgets import QLabel
 
 
 def test_personal_page_and_guide(qtbot, monkeypatch):
+    from plugins.foundation.utils.config import Settings
     from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
     from plugins.qt_frontend.widgets.first_run_guide import FirstRunGuide
 
     monkeypatch.setattr("plugins.integrations.sync.repository.login_available", lambda _: True)
+    monkeypatch.setattr(Settings.get_instance().llm_saved_providers, "value", {})
     settings = LLMSettingsCard()
     qtbot.addWidget(settings)
     settings.resize(960, 690)

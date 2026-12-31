@@ -216,3 +216,16 @@ class TestBuildMessagesPrune:
         )
         tool_msgs = [m for m in projected_msgs if m.get("role") == "tool"]
         assert tool_msgs and tool_msgs[0]["content"] == long_content
+
+
+@pytest.mark.parametrize("prefix", ["", "#File: demo.txt (Lines 1-502 of 502)\n", "匹配文件: demo.txt\n"])
+@pytest.mark.parametrize("keep", [0, -1])
+def test_nonpositive_keep_excludes_requested_side(prefix, keep):
+    content = prefix + "HEAD\n" + "line\n" * 500 + "TAIL"
+    head = prune_tool_result(content, max_len=200, head_keep=100, tail_keep=keep)
+    tail = prune_tool_result(content, max_len=200, head_keep=keep, tail_keep=100)
+    assert head.startswith(prefix + "HEAD")
+    assert "TAIL" not in head
+    assert tail.endswith("TAIL")
+    assert "HEAD" not in tail
+    assert max(len(head), len(tail)) < len(content)

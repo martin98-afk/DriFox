@@ -202,25 +202,33 @@ def expire_prepared():
                     del _prepared[path]
 
 
-def track(name: str, directory: Path, *, epoch=None) -> None:
+def track(name: str, directory: Path, *, epoch=None, store: SnapshotStore | None = None) -> None:
     """在文件监听开始前留存源码。没有源码的冻结分发包只支持替换服务入口。"""
     if name not in bundled() or not trusted_path(directory):
         return
     epoch = _epoch if epoch is None else epoch
     directory = directory.resolve()
-    store = SnapshotStore()
+    if store is None:
+        store = SnapshotStore()
     paths = (*bundled()[name].get("reload_paths", {}), "services")
     for item in paths:
         base = directory / item
-        files = base.rglob("*.py") if base.is_dir() else (base,)
+        folder = base.is_dir()
+        if not folder and (base.suffix != ".py" or base in _sources or base.is_symlink()):
+            continue
+        # 每个声明根只规范化一次。读取句柄仍须核对普通文件、路径链接和读前读后身份。
+        try:
+            base = base.resolve(strict=True)
+        except OSError:
+            continue
+        if not base.is_relative_to(directory):
+            continue
+        files = base.rglob("*.py") if folder else (base,)
         for path in files:
             try:
-                if path.suffix != ".py" or not path.is_file() or path.is_symlink():
+                if path.suffix != ".py" or path in _sources:
                     continue
-                path = path.resolve()
-                if not path.is_relative_to(directory) or path in _sources:
-                    continue
-                data = store.store(pack_source(_read_source(path)))
+                data = store.store(pack_source(_read_source(path, confined=True)))
                 with _lock:
                     if epoch is not _epoch:
                         return
@@ -268,11 +276,12 @@ def track_sources(*, refresh_only: bool = False) -> None:
     with _lock:
         if not getattr(sys, "frozen", False) and _TurnFinder not in sys.meta_path and PathFinder in sys.meta_path:
             sys.meta_path.insert(sys.meta_path.index(PathFinder), _TurnFinder)
+    store = SnapshotStore()
     for name, manifest in bundled().items():
         if epoch is not _epoch:
             return
         if not refresh_only or manifest["system_services"].get("refresh"):
-            track(name, root() / "plugins" / name, epoch=epoch)
+            track(name, root() / "plugins" / name, epoch=epoch, store=store)
 
 
 def _source_changed(path: Path, previous: Snapshot) -> bool:
@@ -416,113 +425,39 @@ def _other_change(before, after):
     return "initialization_changed", None
 
 
-def _argument_names(args):
-    names = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
-    if args.vararg is not None:
-        names.add(args.vararg.arg)
-    if args.kwarg is not None:
-        names.add(args.kwarg.arg)
-    return names
+def _check_import_removals(path, source, tree, edits):
+    removed = {
+        e.name: e.before for e in edits if e.after is None and isinstance(e.before, (ast.Import, ast.ImportFrom))
+    }
+    if not removed or not any(isinstance(node, ast.Name) and node.id in removed for node in ast.walk(tree)):
+        return
+    import symtable
 
+    # 同批删除的导入共用一份编译器符号表。嵌套函数、推导式和模式匹配的绑定不能污染外层作用域。
+    used = set()
+    scopes = [symtable.symtable(source, str(path), "exec")]
+    while scopes:
+        scope = scopes.pop()
+        for name in removed.keys() & scope.get_identifiers():
+            symbol = scope.lookup(name)
+            if symbol.is_global() and symbol.is_referenced():
+                used.add(name)
+        scopes.extend(scope.get_children())
 
-def _scope_bindings(body, names=()):
-    """收集当前作用域绑定的名字，不进入嵌套函数 / 类 / 推导式作用域。"""
-    bound = set(names)
-    declared_global = set()
-    stack = list(body)
-    while stack:
-        node = stack.pop()
-        if isinstance(node, ast.Global):
-            declared_global.update(node.names)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            bound.add(node.name)
-        elif isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            continue
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                bound.add(alias.asname or alias.name.split(".", 1)[0])
-        elif isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if alias.name != "*":
-                    bound.add(alias.asname or alias.name)
-        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            bound.add(node.id)
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            bound.add(node.name)
-        stack.extend(ast.iter_child_nodes(node))
-    return bound - declared_global
-
-
-class _ModuleNameUse(ast.NodeVisitor):
-    """移除模块级导入时，检查剩余代码是否仍从模块作用域读取该名字。"""
-
-    def __init__(self, name):
-        self.name = name
-        self.found = False
-        self.scopes = []
-
-    def _shadowed(self):
-        return any(self.name in names for _, names in self.scopes)
-
-    def visit_Name(self, node):
-        if (
-            not self.found
-            and isinstance(node.ctx, ast.Load)
-            and node.id == self.name
-            and not self._shadowed()
-        ):
-            self.found = True
-
-    def _visit_outer_parts(self, parts):
-        for part in parts:
-            if part is not None:
-                self.visit(part)
-
-    def _visit_function(self, node):
-        defaults = (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None))
-        annotations = [arg.annotation for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)]
-        if node.args.vararg is not None:
-            annotations.append(node.args.vararg.annotation)
-        if node.args.kwarg is not None:
-            annotations.append(node.args.kwarg.annotation)
-        annotations.append(node.returns)
-        self._visit_outer_parts((*node.decorator_list, *defaults, *annotations))
-        outer = self.scopes
-        # 类作用域不会成为方法的闭包；方法体内的名字只向上找函数作用域或模块。
-        self.scopes = [entry for entry in outer if entry[0] == "function"]
-        self.scopes.append(("function", _scope_bindings(node.body, _argument_names(node.args))))
-        for stmt in node.body:
-            self.visit(stmt)
-        self.scopes = outer
-
-    def visit_FunctionDef(self, node):
-        self._visit_function(node)
-
-    def visit_AsyncFunctionDef(self, node):
-        self._visit_function(node)
-
-    def visit_ClassDef(self, node):
-        self._visit_outer_parts((*node.decorator_list, *node.bases, *(kw.value for kw in node.keywords)))
-        self.scopes.append(("class", _scope_bindings(node.body)))
-        for stmt in node.body:
-            self.visit(stmt)
-        self.scopes.pop()
-
-    def visit_Lambda(self, node):
-        outer = self.scopes
-        self.scopes = [entry for entry in outer if entry[0] == "function"]
-        self.scopes.append(("function", _argument_names(node.args)))
-        self.visit(node.body)
-        self.scopes = outer
-
-
-def _references_module_name(name, statements):
-    finder = _ModuleNameUse(name)
-    for stmt in statements:
-        finder.visit(stmt)
-        if finder.found:
-            return True
-    return False
+    # 推迟求值的注解不进入符号表，但解析类型提示时仍需要原导入。
+    if any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "__future__"
+        and any(alias.name == "annotations" for alias in node.names)
+        for node in tree.body
+    ):
+        for node in ast.walk(tree):
+            annotation = getattr(node, "annotation", None) or getattr(node, "returns", None)
+            if annotation is not None:
+                used.update(part.id for part in ast.walk(annotation) if isinstance(part, ast.Name))
+    for name, node in removed.items():
+        if name in used:
+            raise _StructureRejected(f"移除的导入仍在使用 {name}", "import_in_use", getattr(node, "lineno", None))
 
 
 def _import_changes(module_name, package, old_other, new_other, definitions):
@@ -774,12 +709,7 @@ def _diff(module_name, package, before, after, parents=(), *, lines=None):
             detail, line = _other_change(old_other, new_other)
             raise _StructureRejected(f"{parents[-1]} 的初始化语句改变，需要重新加载插件", detail, line)
         definitions = {key[0] for key in old.keys() | new.keys()}
-        for change in _import_changes(module_name, package, old_other, new_other, definitions):
-            if change.after is None and _references_module_name(change.name, after):
-                raise _StructureRejected(
-                    f"移除的导入仍在使用 {change.name}", "import_in_use", getattr(change.before, "lineno", None)
-                )
-            yield change
+        yield from _import_changes(module_name, package, old_other, new_other, definitions)
     for key in old:
         if key in new:
             continue
@@ -1474,6 +1404,8 @@ def _analyze(path, module_name, previous, source, old, *, tree_cache=None):
         before = ast.parse(old, str(path))
     try:
         edits = tuple(_diff(module_name, package, before.body, tree.body, lines=lines))
+        del before, lines  # 作用域检查仅需候选树和差异定义。
+        _check_import_removals(path, source, tree, edits)
         _check_removals(tree, edits)
     except ValueError as exc:
         # 仅缓存纯语法比较的结论，不缓存运行时归属检查。避免失败后主线程再次解析整份大模块。
@@ -1578,7 +1510,7 @@ def prepare_changes(name, directory, paths, *, analyze=None, scan_imports=None) 
             identical.pop(path, None)
             previous = _sources.get(path)
             limit = min(_MAX_BYTES, read_budget)
-            if previous is None or not path.is_file() or path.stat().st_size > limit:
+            if previous is None or path.stat().st_size > limit:
                 continue
             source = _read_source(path, limit + 1)
             read_budget = max(0, read_budget - len(source))
@@ -1647,17 +1579,14 @@ def _plan(name, directory, paths, record, checked):
         if not path.is_relative_to(directory):
             raise PermissionError(f"源码路径超出插件目录 {path}")
         previous = _sources.get(path)
-        if previous is None and not path.exists():
-            continue
-        if not path.exists():
-            # 已跟踪的源码被删除（如临时副本）：不读磁盘、不中断整批，也不丢弃旧基线。
-            # 删除被提交后不再留在待重试路径里；文件重新出现时仍按旧基线正常比较更新。
+        source = _read_source(path) if path.exists() else None
+        if checked and source != checked.get(path):
+            raise RuntimeError(f"分组后源码再次改变 {path.name}")
+        if source is None:
+            # 分组前已删除的文件保留旧基线。若在验证导入关系后才删除，上方检查会要求重试。
             with _prepare_lock:
                 _prepared.pop(path, None)
             continue
-        source = _read_source(path)
-        if checked and source != checked.get(path):
-            raise RuntimeError(f"分组后源码再次改变 {path.name}")
         with _prepare_lock:
             plan = _prepared.get(path)
             if plan and (plan.previous is not previous or plan.source != source or plan.expires <= time.monotonic()):

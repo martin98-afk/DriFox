@@ -1,30 +1,16 @@
 # -*- coding: utf-8 -*-
-"""团队邮件消息视为真实用户问题（触发标题生成 + 历史问题卡片显示）
+"""普通团队邮件计入历史保存、归档、提问导航和用户轮次，流式注入不另起一轮。
 
-回归 bug：commit 04578388 给团队邮件打 _hook_event="TeamMail" 标记（意图仅
-让"首问预览/标题回退"跳过邮件），但 main_widget.py 中 4 处
-`not msg.get("_hook_event")` 过滤是**为过滤 SessionStart / vision_inject 等
-真正非用户消息**而设，邮件被一并排除。
-
-R6 修复：4 处过滤条件改为"跳过非 TeamMail 的 hook 事件"，邮件
-（_hook_event="TeamMail"）视为真实用户问题。
-
-本测试覆盖：
-- ① mail-only session 的 user_msg_count==1 → 触发标题生成
-- ② 标题生成守卫对 mail 会话不提前 return（user_messages 非空）
-- ③ 历史问题卡片包含 TeamMail 邮件
-- ④ 非邮件 hook（SessionStart 等）仍跳过
-- ⑤ 徽章计数含邮件
-
-测试风格参考 test_team_mail_hook_event.py（mock 风格 + 过滤逻辑直接验证）。
-
-注：4 处过滤逻辑的"内容"（_on_send_clicked / 标题生成守卫 /
-_toggle_history_questions_popup / _update_history_questions_badge）在 main_widget.py
-中被各种 GUI / 业务逻辑包裹。本测试聚焦过滤条件本身（核心修复点），避免依赖
-重型 main_widget 初始化（OpenAIChatToolWindow.__init__ 涉及 PyQt5 C++ + 重依赖）。
+团队邮件正文可以触发标题生成，带信封前缀的投递头不能作为标题。
 """
 
-import pytest
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow as Window
+from plugins.qt_frontend.widgets.question_edge_navigator import question_previews
+from plugins.session_backend.core.conversation.message_content import counts_as_session_input
 
 
 # ── 测试辅助 ─────────────────────────────────────────
@@ -51,44 +37,36 @@ def _mail_msg(body: str = "请完成登录功能", hook_event: str = "TeamMail")
     )
 
 
-# ── 共用过滤函数（与 main_widget.py R6 修复后 4 处一致） ─────────
-#
-# R6 修复后 4 处条件统一为：
-#   m.get("role") == "user"
-#   and (not m.get("_hook_event") or m.get("_hook_event") == "TeamMail")
-#
-# 本测试用 _is_real_user_question 表达此逻辑，验证 main_widget.py 中的实现
-# 行为与本函数一致（任何一处偏离都会触发测试失败）。
+def _has_history(messages):
+    return Window._session_has_history_to_save(SimpleNamespace(), SimpleNamespace(messages=messages))
 
 
-def _is_real_user_question(m: dict) -> bool:
-    """R6 修复后的过滤逻辑（4 处统一）
+def _request_title(monkeypatch, messages):
+    from plugins.qt_frontend import dependencies
 
-    Returns:
-        True 当 m 是真实用户问题（无 _hook_event 或 _hook_event == "TeamMail"）
-    """
-    if m.get("role") != "user":
-        return False
-    hook_event = m.get("_hook_event")
-    return not hook_event or hook_event == "TeamMail"
-
-
-# ── ① _on_send_clicked 触发判定：mail-only 会话 user_msg_count==1 ─────
+    bus, commit, extensions = Mock(), Mock(), Mock()
+    extensions.pool_for.return_value = {"session.title.commit": commit}
+    monkeypatch.setattr(dependencies, "extensions_capabilities", extensions)
+    monkeypatch.setattr(dependencies, "event_bus", lambda: bus)
+    Window._publish_title_request(
+        SimpleNamespace(_window_id="window"), SimpleNamespace(session_id="session", messages=messages)
+    )
+    return bus.publish, commit
 
 
 class TestOnSendClickedMailCount:
-    """mail-only 会话的 user_msg_count 应 == 1（包含 TeamMail）→ 触发标题生成"""
+    """普通任务邮件和用户提问均记入用户轮次。"""
 
     def test_mail_only_session_count_is_one(self):
         """纯邮件会话：1 条 TeamMail → user_msg_count 应为 1"""
         messages = [_mail_msg()]
-        user_msg_count = sum(1 for m in messages if _is_real_user_question(m))
+        user_msg_count = Window._count_user_messages(messages)
         assert user_msg_count == 1, "TeamMail 应计入用户问题数（标题生成触发条件）"
 
     def test_real_user_question_only(self):
         """纯真实用户问题（无 _hook_event）→ count == 1（基线行为不变）"""
         messages = [_user_msg(content="真实问题")]
-        user_msg_count = sum(1 for m in messages if _is_real_user_question(m))
+        user_msg_count = Window._count_user_messages(messages)
         assert user_msg_count == 1
 
     def test_non_mail_hook_skipped(self):
@@ -98,7 +76,7 @@ class TestOnSendClickedMailCount:
             _user_msg(content="vision", hook_event="vision_inject"),
             _user_msg(content="SubAgent", hook_event="SubAgentFinished"),
         ]
-        user_msg_count = sum(1 for m in messages if _is_real_user_question(m))
+        user_msg_count = Window._count_user_messages(messages)
         assert user_msg_count == 0, "非 TeamMail hook 必须被排除"
 
     def test_mail_plus_real_question(self):
@@ -107,7 +85,7 @@ class TestOnSendClickedMailCount:
             _mail_msg(),
             _user_msg(content="真实问题"),
         ]
-        user_msg_count = sum(1 for m in messages if _is_real_user_question(m))
+        user_msg_count = Window._count_user_messages(messages)
         assert user_msg_count == 2
 
 
@@ -117,93 +95,53 @@ class TestOnSendClickedMailCount:
 class TestMaybeGenerateTopicSummaryMailPath:
     """标题生成守卫对 mail-only 会话：user_messages 非空（不提前 return）"""
 
-    def test_mail_only_yields_user_messages(self):
+    def test_mail_only_yields_user_messages(self, monkeypatch):
         """mail-only 会话 → user_messages 应非空（避免'No user messages found, skipping'）"""
         messages = [_mail_msg()]
-        user_messages = [m for m in messages if _is_real_user_question(m)]
+        user_messages = [m for m in messages if counts_as_session_input(m)]
         assert len(user_messages) == 1, "mail-only 会话应能找到用户消息（否则跳过标题生成）"
         assert user_messages[0]["_hook_event"] == "TeamMail"
 
-    def test_non_mail_hook_yields_empty(self):
+        # 普通邮件正文应触发标题请求，带信封前缀的投递头另有防污染规则。
+        messages = [_user_msg(content="请检查登录请求产生超时的具体原因", hook_event="TeamMail")]
+        publish, commit = _request_title(monkeypatch, messages)
+        publish.assert_called_once()
+        assert publish.call_args.args == ("title.request",)
+        assert publish.call_args.kwargs["messages"] == messages
+        commit.assert_not_called()
+
+    def test_non_mail_hook_yields_empty(self, monkeypatch):
         """非邮件 hook 仍应被排除 → user_messages 为空 → 触发跳过"""
         messages = [
             _user_msg(content="系统消息", hook_event="SessionStart"),
             _user_msg(content="vision", hook_event="vision_inject"),
         ]
-        user_messages = [m for m in messages if _is_real_user_question(m)]
+        user_messages = [m for m in messages if counts_as_session_input(m)]
         assert len(user_messages) == 0
+        publish, commit = _request_title(monkeypatch, messages)
+        publish.assert_not_called()
+        commit.assert_not_called()
 
 
 # ── ③ 历史问题卡片：含 TeamMail 邮件 ────────────────
 
 
 class TestHistoryQuestionsPopupContainsMail:
-    """_toggle_history_questions_popup：TeamMail 邮件应出现在 questions 列表"""
+    """历史提问导航应显示普通团队邮件，跳过内部事件。"""
 
     def test_mail_in_questions_list(self):
-        """mail-only 会话：1 个 TeamMail → questions 含该邮件"""
-        from plugins.session_backend.core import content_to_text
-
-        messages = [_mail_msg()]
-        questions = []
-        for msg in messages:
-            if msg.get("role") == "user":
-                hook_event = msg.get("_hook_event")
-                if hook_event and hook_event != "TeamMail":
-                    continue
-                text = content_to_text(msg.get("content", ""))
-                if len(text) > 60:
-                    text = text[:60] + "…"
-                questions.append((len(questions), text))
-
-        assert len(questions) == 1, "TeamMail 邮件应进入历史问题卡片列表"
-        assert "📨" in questions[0][1] or "任务邮件" in questions[0][1]
+        questions = question_previews([_mail_msg()])
+        assert len(questions) == 1
+        assert "📨" in questions[0].title or "任务邮件" in questions[0].title
 
     def test_non_mail_hook_still_skipped(self):
-        """非 TeamMail hook 仍跳过（SessionStart 等不进 questions）"""
-        from plugins.session_backend.core import content_to_text
-
-        messages = [
-            _user_msg(content="系统消息", hook_event="SessionStart"),
-            _user_msg(content="vision", hook_event="vision_inject"),
-            _user_msg(content="SubAgent", hook_event="SubAgentFinished"),
-        ]
-        questions = []
-        for msg in messages:
-            if msg.get("role") == "user":
-                hook_event = msg.get("_hook_event")
-                if hook_event and hook_event != "TeamMail":
-                    continue
-                text = content_to_text(msg.get("content", ""))
-                if len(text) > 60:
-                    text = text[:60] + "…"
-                questions.append((len(questions), text))
-
-        assert len(questions) == 0
+        events = ("SessionStart", "vision_inject", "SubAgentFinished")
+        assert not question_previews([_user_msg(content=event, hook_event=event) for event in events])
 
     def test_mail_mixed_with_real_question(self):
-        """邮件 + 真实问题：两者都进 questions"""
-        from plugins.session_backend.core import content_to_text
-
-        messages = [
-            _mail_msg(),
-            _user_msg(content="真实的用户提问"),
-        ]
-        questions = []
-        for msg in messages:
-            if msg.get("role") == "user":
-                hook_event = msg.get("_hook_event")
-                if hook_event and hook_event != "TeamMail":
-                    continue
-                text = content_to_text(msg.get("content", ""))
-                if len(text) > 60:
-                    text = text[:60] + "…"
-                questions.append((len(questions), text))
-
+        questions = question_previews([_mail_msg(), _user_msg(content="真实的用户提问")])
         assert len(questions) == 2
-
-
-# ── ④ _update_history_questions_badge：徽章计数含邮件 ─────────
+        assert questions[1].title == "真实的用户提问"
 
 
 class TestBadgeCountContainsMail:
@@ -212,13 +150,13 @@ class TestBadgeCountContainsMail:
     def test_mail_only_badge_count_one(self):
         """mail-only 会话 → badge count == 1（之前误伤为 0，徽章不显示）"""
         messages = [_mail_msg()]
-        count = sum(1 for m in messages if _is_real_user_question(m))
+        count = len(question_previews(messages))
         assert count == 1, "TeamMail 应计入徽章"
 
     def test_badge_count_zero_when_only_non_mail_hook(self):
         """只有非邮件 hook → count == 0（徽章隐藏，与基线一致）"""
         messages = [_user_msg(content="系统消息", hook_event="SessionStart")]
-        count = sum(1 for m in messages if _is_real_user_question(m))
+        count = len(question_previews(messages))
         assert count == 0
 
     def test_badge_mixed_count(self):
@@ -228,7 +166,7 @@ class TestBadgeCountContainsMail:
             _user_msg(content="真实问题"),
             _user_msg(content="系统消息", hook_event="SessionStart"),
         ]
-        count = sum(1 for m in messages if _is_real_user_question(m))
+        count = len(question_previews(messages))
         assert count == 2
 
 
@@ -236,36 +174,29 @@ class TestBadgeCountContainsMail:
 
 
 class TestConsistencyAcrossAllFourSites:
-    """同一组消息在所有过滤点应产出相同结果
-
-    R6 修复 4 处（标题生成/历史问题卡片）+ R7 修复 5 处（自动保存/归档/worker
-    识别），共 9 处 user 消息过滤点必须统一为"含 TeamMail"逻辑，避免一处修复
-    而其他遗漏。
-
-    关键回归保护：用 AST 解析 main_widget.py 精确统计过滤点数量，
-    而不是复制过滤代码到测试（复制等于测自己的复制）。
-    """
+    """对照真实会话计数、可保存状态和提问导航。"""
 
     def test_question_edge_uses_displayable_users_and_version_cache(self, qapp):
-        from types import SimpleNamespace
-        from unittest.mock import Mock
-        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
         from plugins.qt_frontend.widgets.question_edge_navigator import QuestionEdgeNavigator
         from PyQt5.QtWidgets import QWidget
 
         viewport = QWidget()
         edge = QuestionEdgeNavigator(viewport)
-        session = SimpleNamespace(session_id="s", _messages_version=1, messages=[
-            {"role": "user", "content": "第一问"},
-            {"role": "user", "content": "内部通知", "_hook_event": "SessionStart"},
-            {"role": "user", "content": "团队邮件", "_hook_event": "TeamMail"},
-        ])
+        session = SimpleNamespace(
+            session_id="s",
+            _messages_version=1,
+            messages=[
+                {"role": "user", "content": "第一问"},
+                {"role": "user", "content": "内部通知", "_hook_event": "SessionStart"},
+                {"role": "user", "content": "团队邮件", "_hook_event": "TeamMail"},
+            ],
+        )
         host = SimpleNamespace(_question_edge=edge, session_manager=Mock())
         host.session_manager.get_current_session.return_value = session
-        OpenAIChatToolWindow._update_history_questions_badge(host)
+        Window._update_history_questions_badge(host)
         assert [row.title for row in edge.rows] == ["第一问", "团队邮件"]
         before = edge.rows
-        OpenAIChatToolWindow._update_history_questions_badge(host)
+        Window._update_history_questions_badge(host)
         assert edge.rows is before
         host._message_batch = [[session.messages[0]], [session.messages[2]]]
         host.chat_layout = Mock()
@@ -273,215 +204,109 @@ class TestConsistencyAcrossAllFourSites:
         host._visible_batch_start = len(host._message_batch)
         host._locate_and_scroll_to_batch = Mock(return_value=False)
         host._scroll_to_target_node_index = Mock()
-        OpenAIChatToolWindow._jump_to_history_question(host, 1)
+        Window._jump_to_history_question(host, 1)
         host._scroll_to_target_node_index.assert_called_once_with(1, 1, question_key=edge.rows[1].key)
 
     def test_no_bare_hook_event_filter_remains(self):
-        """main_widget.py 不应残留裸 `not msg.get("_hook_event")` 的 **user 消息** 过滤
-
-        显示/round 侧统一用 `_is_hook_message`（区分流式注入邮件与非流式普通邮件）；
-        保存/标题侧的 4 处 `not _hook_event or _hook_event == "TeamMail"` 是数据
-        语义（邮件触发的对话要保存/触发标题），不属于显示过滤，允许保留。
-        """
+        """检查窗口和所有前端 mixin，防止裸 hook 过滤条件漏掉 TeamMail。"""
+        import inspect
         import re
         from pathlib import Path
 
-        src = Path("plugins/qt_frontend/main_widget.py").read_text(encoding="utf-8")
-        # 裸 user 过滤（role == "user" + not _hook_event，无 TeamMail 例外）
-        bare_user_patterns = re.findall(r'msg\.get\("role"\) == "user" and not msg\.get\("_hook_event"\)', src)
-        assert len(bare_user_patterns) == 0, (
-            f"存在裸 user 过滤：{len(bare_user_patterns)} 处；"
-            "显示/round 路径应改用 _is_hook_message（区分注入邮件与普通邮件）"
+        from tests.main_window_source import method_path
+
+        paths = {
+            Path(inspect.getfile(cls)) for cls in Window.__mro__ if cls.__module__.startswith("plugins.qt_frontend.")
+        }
+        assert method_path("_update_history_questions_badge") in paths
+        assert method_path("_publish_title_request") in paths
+        bare_filter = re.compile(
+            r"""(\w+)\.get\(["']role["']\)\s*==\s*["']user["']\s+and\s+not\s+\1\.get\(["']_hook_event["']\)"""
         )
+        for path in paths:
+            assert not bare_filter.search(path.read_text(encoding="utf-8")), f"{path} 过滤了所有带 hook 的用户消息"
 
     def test_all_four_sites_agree_on_mail_session(self):
-        """mail-only session：所有过滤点一致认为有 1 个真实用户问题"""
         messages = [_mail_msg()]
-
-        # 用统一规范函数验证（_is_real_user_question 与 main_widget.py 过滤逻辑一致）
-        user_msg_count = sum(1 for m in messages if _is_real_user_question(m))
-        user_messages = [m for m in messages if _is_real_user_question(m)]
-        count = sum(1 for m in messages if _is_real_user_question(m))
-
-        assert user_msg_count == 1
-        assert len(user_messages) == 1
-        assert count == 1
+        assert Window._count_user_messages(messages) == 1
+        assert Window._contains_user_text(messages, messages[0]["content"])
+        assert len(question_previews(messages)) == 1
+        assert _has_history(messages)
 
     def test_all_four_sites_agree_on_non_mail_session(self):
-        """仅 SessionStart hook 的 session：所有过滤点一致认为是 0 个用户问题"""
         messages = [_user_msg(content="SessionStart", hook_event="SessionStart")]
+        assert Window._count_user_messages(messages) == 0
+        assert not Window._contains_user_text(messages, "SessionStart")
+        assert not question_previews(messages)
+        assert not _has_history(messages)
 
-        user_msg_count = sum(1 for m in messages if _is_real_user_question(m))
-        user_messages = [m for m in messages if _is_real_user_question(m)]
-        count = sum(1 for m in messages if _is_real_user_question(m))
-
-        assert user_msg_count == 0
-        assert len(user_messages) == 0
-        assert count == 0
-
-
-# ── ⑥ 阻断 #1：_auto_save_current_session 判定 ─────────
+    def test_streaming_injection_does_not_add_a_user_turn(self):
+        messages = [dict(_mail_msg(), _hook_injected=True)]
+        assert Window._count_user_messages(messages) == 0
+        assert not Window._contains_user_text(messages, messages[0]["content"])
+        assert not question_previews(messages)
 
 
 class TestAutoSaveCurrentSessionMailPath:
-    """mail-only 会话 _auto_save_current_session 应判定为"有用户消息"（可保存）"""
-
     def test_mail_only_has_user_message_true(self):
-        """mail-only 会话：has_user_message 应为 True（R7 修复后可保存）"""
-        messages = [_mail_msg()]
-        has_user_message = any(
-            msg.get("role") == "user" and (not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail")
-            for msg in messages
-        )
-        assert has_user_message is True, "mail-only 会话应判定为有用户消息（否则永不保存到历史）"
+        assert _has_history([_mail_msg()])
 
     def test_only_session_start_hook_has_user_message_false(self):
-        """仅 SessionStart hook：has_user_message 应为 False（空会话仍不保存）"""
-        messages = [_user_msg(content="系统消息", hook_event="SessionStart")]
-        has_user_message = any(
-            msg.get("role") == "user" and (not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail")
-            for msg in messages
-        )
-        assert has_user_message is False, "仅 SessionStart hook 的会话不应保存（保持基线行为）"
+        assert not _has_history([_user_msg(content="系统消息", hook_event="SessionStart")])
 
     def test_mail_plus_real_has_user_message_true(self):
-        """邮件 + 真实问题：has_user_message 为 True"""
-        messages = [_mail_msg(), _user_msg(content="真实问题")]
-        has_user_message = any(
-            msg.get("role") == "user" and (not msg.get("_hook_event") or msg.get("_hook_event") == "TeamMail")
-            for msg in messages
-        )
-        assert has_user_message is True
-
-
-# ── ⑦ 归档 message_count 含 mail ────────────────
+        assert _has_history([_mail_msg(), _user_msg(content="真实问题")])
 
 
 class TestArchiveMessageCountContainsMail:
-    """归档会话 message_count 计算应包含 TeamMail（历史列表不显示 0 条）"""
+    @staticmethod
+    def _archived_count(tmp_path, message):
+        from plugins.storage_backend.utils.history_manager import _ArchiveScanTask
 
-    def test_mail_only_archive_count_one(self):
-        """mail-only 会话归档：message_count 应为 1（含 TeamMail）"""
-        messages = [_mail_msg()]
-        msg_count = len(
-            [
-                m
-                for m in messages
-                if m.get("role") == "user" and (not m.get("_hook_event") or m.get("_hook_event") == "TeamMail")
-            ]
-        )
-        assert msg_count == 1, "归档 message_count 应含 TeamMail（否则历史列表显示 0 条消息）"
+        path = tmp_path / "session.json"
+        path.write_bytes(json.dumps({"messages": [message]}).encode())
+        return _ArchiveScanTask._read_and_parse(path)["message_count"]
 
-    def test_archive_count_zero_for_only_hook(self):
-        """仅 SessionStart hook：归档 message_count 为 0（基线行为）"""
-        messages = [_user_msg(content="系统消息", hook_event="SessionStart")]
-        msg_count = len(
-            [
-                m
-                for m in messages
-                if m.get("role") == "user" and (not m.get("_hook_event") or m.get("_hook_event") == "TeamMail")
-            ]
-        )
-        assert msg_count == 0
+    def test_mail_only_archive_count_one(self, tmp_path):
+        assert self._archived_count(tmp_path, _mail_msg()) == 1
 
-
-# ── ⑧ worker 识别：_count_user_messages / _contains_user_text ─────
+    def test_archive_count_zero_for_only_hook(self, tmp_path):
+        assert self._archived_count(tmp_path, _user_msg(content="系统消息", hook_event="SessionStart")) == 0
 
 
 class TestWorkerUserMessageIdentification:
-    """worker 截断后新旧消息识别应包含 TeamMail"""
-
     def test_count_user_messages_includes_mail(self):
-        """_count_user_messages 应含 TeamMail（mail 计入比对基数）"""
-        messages = [_mail_msg(), _user_msg(content="真实问题")]
-        count = sum(
-            1
-            for m in messages
-            if m.get("role") == "user" and (not m.get("_hook_event") or m.get("_hook_event") == "TeamMail")
-        )
-        assert count == 2, "worker 用户消息数应含 TeamMail"
+        assert Window._count_user_messages([_mail_msg(), _user_msg(content="真实问题")]) == 2
 
     def test_contains_user_text_includes_mail(self):
-        """_contains_user_text 应对 TeamMail 内容命中"""
-        mail_body = "请完成登录功能"
-        messages = [_mail_msg(body=mail_body)]
-        found = False
-        for msg in messages:
-            if msg.get("role") != "user":
-                continue
-            if msg.get("_hook_event") and msg.get("_hook_event") != "TeamMail":
-                continue
-            content = msg.get("content", "")
-            if isinstance(content, str) and content == msg.get("content"):
-                found = True
-                break
-        assert found is True, "TeamMail 内容应参与文本指纹比对"
+        mail = _mail_msg(body="请完成登录功能")
+        assert Window._contains_user_text([mail], mail["content"])
+        assert not Window._contains_user_text([mail], "其他用户问题")
 
     def test_contains_user_text_skips_non_mail_hook(self):
-        """_contains_user_text 应跳过非 TeamMail hook"""
         messages = [_user_msg(content="系统消息", hook_event="SessionStart")]
-        found = False
-        for msg in messages:
-            if msg.get("role") != "user":
-                continue
-            if msg.get("_hook_event") and msg.get("_hook_event") != "TeamMail":
-                continue
-            found = True
-            break
-        assert found is False, "非 TeamMail hook 不应参与文本指纹比对"
-
-
-# ── ⑨ _fallback_user_question：TeamMail 不跳过 ─────────
+        assert not Window._contains_user_text(messages, "系统消息")
 
 
 class TestFallbackUserQuestionMailPath:
-    """topic_summary._fallback_user_question 对 TeamMail 不跳过（mail-only LLM 失败可回退）"""
+    """短标题直接提交，前缀为投递头的团队邮件应避免污染标题。"""
 
-    @staticmethod
-    def _fallback(messages):
-        """复刻 topic_summary.py _fallback_user_question 的过滤逻辑（R7 修复后）"""
-        for msg in messages:
-            if msg.get("role") != "user":
-                continue
-            if msg.get("_hook_event") and msg.get("_hook_event") != "TeamMail":
-                continue
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                texts = [item.get("text", "") for item in content if item.get("type") == "text"]
-                content = "\n".join(texts)
-            if not content:
-                continue
-            if str(content).startswith("📨 **来自"):
-                continue  # R3 防御：未打标旧邮件仍跳过
-            return str(content)[:15]
-        return ""
+    def test_mail_envelope_is_not_used_for_title(self, monkeypatch):
+        publish, commit = _request_title(monkeypatch, [_mail_msg()])
+        publish.assert_not_called()
+        commit.assert_not_called()
 
-    def test_mail_only_fallback_returns_mail_text(self):
-        """mail-only 会话：_fallback_user_question 应返回邮件文本（LLM 失败可回退标题）"""
-        body = "请完成登录功能"
-        messages = [_mail_msg(body=body)]
-        fallback = self._fallback(messages)
-        # TeamMail 有 _hook_event → 不再被 `if _hook_event: continue` 跳过；
-        # 但 R3 防御对 "📨 **来自" 前缀仍跳过 → 返回空串（保持标题不被邮件污染）
-        assert fallback == "", (
-            "TeamMail 回退：有 _hook_event 例外但 R3 防御仍跳过 📨 前缀邮件。"
-            "标题生成失败时回退不应取邮件文本（防污染）；标题生成本身由 user_messages 判定触发。"
-        )
+    def test_real_question_fallback_works(self, monkeypatch):
+        publish, commit = _request_title(monkeypatch, [_user_msg(content="如何优化登录性能")])
+        publish.assert_not_called()
+        commit.assert_called_once_with("window", "如何优化登录性能", session_id="session")
 
-    def test_real_question_fallback_works(self):
-        """真实用户问题：_fallback_user_question 正常返回"""
-        messages = [_user_msg(content="如何优化登录性能")]
-        fallback = self._fallback(messages)
-        assert fallback == "如何优化登录性能"
+    def test_non_mail_hook_still_skipped(self, monkeypatch):
+        publish, commit = _request_title(monkeypatch, [_user_msg(content="系统消息", hook_event="SessionStart")])
+        publish.assert_not_called()
+        commit.assert_not_called()
 
-    def test_non_mail_hook_still_skipped(self):
-        """非 TeamMail hook：_fallback_user_question 仍跳过"""
-        messages = [_user_msg(content="系统消息", hook_event="SessionStart")]
-        fallback = self._fallback(messages)
-        assert fallback == ""
-
-    def test_mail_without_hook_prefix_skipped_by_r3(self):
-        """TeamMail 无 📨 前缀但带 _hook_event：R6/R7 例外生效，可回退"""
-        msg = {"role": "user", "content": "完成代码审查", "_hook_event": "TeamMail"}
-        fallback = self._fallback([msg])
-        assert fallback == "完成代码审查", "带 _hook_event=TeamMail 且无 📨 前缀的消息应可回退"
+    def test_mail_without_envelope_commits_short_title(self, monkeypatch):
+        publish, commit = _request_title(monkeypatch, [_user_msg(content="完成代码审查", hook_event="TeamMail")])
+        publish.assert_not_called()
+        commit.assert_called_once_with("window", "完成代码审查", session_id="session")

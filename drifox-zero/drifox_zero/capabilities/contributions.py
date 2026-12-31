@@ -1,11 +1,21 @@
 """随包实现只从本次装配池取得管理插件公开的注册方法。候选服务随批次原子提交。"""
 
+import sys
+from functools import partial
+from importlib import import_module
 from threading import get_ident
 
 from drifox_zero.distribution import bundled
 from drifox_zero.loaders._entrypoint import call_entry
 
-from .pool import CapabilityPool
+
+def local_module_path(source):
+    if type(source) is not str or not source.startswith("."):
+        raise ValueError("接口需要插件内相对模块")
+    path = source[2:] if source.startswith("..") else source[1:]
+    if not all(map(str.isidentifier, path.split("."))):
+        raise ValueError(f"无效的插件内模块 {source!r}")
+    return source
 
 
 class _Submission:
@@ -16,6 +26,40 @@ class _Submission:
     def check(self, plugin):
         if self.thread != get_ident() or self.services is None or self.services.plugin != plugin:
             raise PermissionError("无效的实现注册事务")
+
+    def local_interfaces(self, plugin, register, interface=None):
+        """相对路径只能基于当前登记事务的随包插件，查找成员时才加载实现。"""
+        from drifox_zero.application import _module_owner, exports
+
+        self.check(plugin)
+        package = f"plugins.{plugin}.services"
+        module = sys.modules.get(f"{package}.api")
+        if (
+            module is None
+            or vars(module).get("register") is not register
+            or getattr(register, "__globals__", None) is not vars(module)
+            or _module_owner(vars(module)) != plugin
+        ):
+            raise PermissionError("只能从本插件的接口入口登记模块")
+
+        def load(source, /, *names, **aliases):
+            return exports(import_module(source, package), *names, **aliases)
+
+        def publish_module(action, source, /, *names, **aliases):
+            self.check(plugin)
+            submit = self.services.interface if interface is None else interface
+            submit(action, partial(load, local_module_path(source), *names, **aliases))
+
+        return publish_module
+
+
+def publish_services(module, services):
+    """管理插件的局部模块接口也只允许在当前同步登记事务中发布。"""
+    transaction = services._submission = _Submission(services)
+    try:
+        call_entry(module.register_system, services)
+    finally:
+        transaction.services = services._submission = None
 
 
 class _Registrar:
@@ -33,6 +77,9 @@ class _Registrar:
         services = self._transaction.services
         (services.interface if interface else services.provide)(action, callback)
         self._remaining.remove(action)
+
+    def local_interfaces(self, register):
+        return self._transaction.local_interfaces(self._plugin, register, self.interface)
 
     def interface(self, action, factory):
         self._submit(action, factory, True)
@@ -86,6 +133,8 @@ def required_registration_ports(name):
 
 
 def contribute(module, services, batches, registry):
+    from .pool import CapabilityPool
+
     if services.surface != "runtime":
         return
     manifest = bundled()[services.plugin]
@@ -118,9 +167,9 @@ def contribute(module, services, batches, registry):
             plugin=services.plugin,
             surface="runtime",
             host=transaction,
-            declared=providers,
+            declared=frozenset(providers),
             providers=providers,
-            ungated=(),
+            ungated=frozenset(),
         )
         call_entry(module.register_system, pool)
         missing = {

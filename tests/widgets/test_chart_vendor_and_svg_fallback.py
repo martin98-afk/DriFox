@@ -15,15 +15,14 @@ JS 侧逻辑注入在 WebEngine，pytest 无法直接执行；按项目既有做
 """
 
 import re
-from pathlib import Path
 
 import pytest
 
-from plugins.qt_frontend.widgets import card_render_core, card_viewers
+from plugins.qt_frontend.widgets import card_render_core
 from plugins.qt_frontend.widgets.card_render_core import _render_render_fence
 from build import bundle_data
+from tests.widgets.card_skeleton_source import skeleton_source
 
-_CARD_VIEWERS_SRC = Path(card_viewers.__file__).read_text(encoding="utf-8")
 
 
 # ============ 一、SVG 围栏：style 前置仍应透传 ============
@@ -73,7 +72,7 @@ def test_echarts_load_error_resets_loading_flag_and_queue():
     """
     m = re.search(
         r"function _echLoadScript\(src, onOk\) \{(.*?)\n                \}\}",
-        _CARD_VIEWERS_SRC,
+        skeleton_source(),
         re.S,
     )
     assert m, "未找到 _echLoadScript 定义"
@@ -89,7 +88,7 @@ def test_echarts_load_error_marks_containers_visible():
     """加载失败不能只 console.error：要把容器标成失败态，让用户看到原因。"""
     m = re.search(
         r"function _echLoadScript\(src, onOk\) \{(.*?)\n                \}\}",
-        _CARD_VIEWERS_SRC,
+        skeleton_source(),
         re.S,
     )
     err = m.group(1)
@@ -99,10 +98,10 @@ def test_echarts_load_error_marks_containers_visible():
 
 def test_echarts_failed_css_has_hint_text():
     """失败态 CSS 必须给出可读提示；现有文案是「等待生成」会误导成仍会出图。"""
-    assert ".echarts-container.echarts-failed::before" in _CARD_VIEWERS_SRC
+    assert ".echarts-container.echarts-failed::before" in skeleton_source()
     m = re.search(
         r"\.echarts-container\.echarts-failed::before \{\{(.*?)\}\}",
-        _CARD_VIEWERS_SRC,
+        skeleton_source(),
         re.S,
     )
     assert m and "加载失败" in m.group(1), "失败提示未区分「数据不全」与「资源加载失败」"
@@ -112,7 +111,7 @@ def test_echarts_ensure_bails_when_lib_failed():
     """库加载失败后再次遇到图表不应重新排队（CDN 已断，重试只会再空一帧）。"""
     m = re.search(
         r"function _echartsEnsure\(cb\) \{(.*?)\n                \}\}",
-        _CARD_VIEWERS_SRC,
+        skeleton_source(),
         re.S,
     )
     assert m, "未找到 _echartsEnsure 定义"

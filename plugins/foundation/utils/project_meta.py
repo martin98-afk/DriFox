@@ -15,6 +15,7 @@
 import colorsys
 import re
 import zlib
+from functools import lru_cache
 
 # ── 主题感知配色的定标常量 ──────────────────────────────────
 # 定标来源：扫描 plugins/system-themes/themes/*/*.yaml 全部主题，把 card_bg
@@ -34,9 +35,11 @@ _DARK_TARGET_CONTRAST = 3.2  # 图形元素（色块）：WCAG AA 3:1，留 0.2 
 #   浅色档 cap_lum=0.153（4.7:1 定标）→ 白字 ≥5.1:1
 #   深色档 cap 到 _DARK_CAP_LUM → 白字 ≥3.5:1（粗体大字，饱和彩底观感可读）
 _DARK_CAP_LUM = 0.25
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+_WORD_BOUNDARY = re.compile(r"\||(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
-
+@lru_cache(maxsize=512)
 def extract_project_initials(name: str) -> str:
     """从项目名提取最多 2 个字符的缩写
 
@@ -52,16 +55,10 @@ def extract_project_initials(name: str) -> str:
     Returns:
         1-2 个字符的缩写字符串
     """
-    if not name:
+    if not name or not name.strip("_- "):
         return "??"
-
-    # ── 中文：首个汉字 ──
-    has_cjk = any("\u4e00" <= c <= "\u9fff" for c in name)
-    if has_cjk:
-        for c in name:
-            if "\u4e00" <= c <= "\u9fff":
-                return c
-        return name[0]
+    if not name.isascii() and (match := _CJK.search(name)):
+        return match[0]
 
     # ── 分隔符拆分（下划线/中划线/空格）──
     # 取第一个段的第一个字母 + 最后一个段的第一个字母
@@ -74,20 +71,9 @@ def extract_project_initials(name: str) -> str:
             name = parts[0]
             break
 
-    # ── 驼峰/帕斯卡：拆分为词 ──
-    # 处理连写缩写：OpenAIChat → Open|AI|Chat
-    s = re.sub(r"([a-z0-9])([A-Z])", r"\1|\2", name)
-    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1|\2", s)
-    words = [w for w in s.split("|") if w]
-
-    if len(words) >= 2:
-        # 取首词首字母 + 末词首字母
-        return (words[0][0] + words[-1][0]).upper()
-
-    # ── 普通单词：前 2 字母大写 ──
-    if len(name) >= 2:
-        return name[:2].upper()
-    return name.upper()
+    # 按大小写交界拆词（OpenAIChat → Open|AI|Chat），避免在连续大写串上反复回溯。
+    words = [word for word in _WORD_BOUNDARY.split(name) if word]
+    return (words[0][0] + words[-1][0]).upper() if len(words) >= 2 else name[:2].upper()
 
 
 def _relative_luminance(rgb: tuple[int, int, int]) -> float:
@@ -145,18 +131,6 @@ def _is_light_theme() -> bool:
         return False
 
 
-
-
-# 配色结果缓存：key = (项目名, alpha, 是否浅色主题)
-# 主题求解含二分（28 轮色彩空间换算），列表滚动 / 自绘 paintEvent 会反复
-# 命中同一名字；项目数有限，超限整体清空即可。
-#
-# 注：目标亮度取自「全部主题的最严苛承载底」固定常量，故结果只依赖
-# is_light 两档 —— 同档内换主题（crema → lumia）颜色不变，切主题无需重算。
-_COLOR_CACHE: dict[tuple[str, int, bool], str] = {}
-_COLOR_CACHE_MAX = 512
-
-
 def get_project_color(name: str, alpha: int = 255) -> str:
     """根据项目名计算固定颜色（HSL 全空间哈希 + 主题感知明度）
 
@@ -184,12 +158,12 @@ def get_project_color(name: str, alpha: int = 255) -> str:
     Returns:
         RGBA 颜色字符串，如 "rgba(33, 139, 255, 255)"
     """
-    is_light = _is_light_theme()
-    cache_key = (name, alpha, is_light)
-    cached = _COLOR_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    return _project_color(name, alpha, _is_light_theme())
 
+
+@lru_cache(maxsize=512)
+def _project_color(name: str, alpha: int, is_light: bool) -> str:
+    """按深浅主题分桶。逐项淘汰避免注册新项目时清空所有常用颜色。"""
     crc = zlib.crc32(name.encode("utf-8"))
     # 三个分量取自 CRC32 不同 bit 段，相关性低
     h = crc % 360  # 0-359°  色相
@@ -211,22 +185,12 @@ def get_project_color(name: str, alpha: int = 255) -> str:
             l = _l_for_target_luminance(h, s, _DARK_CAP_LUM)
 
     r, g, b = _hsl_to_rgb8(h, s, l)
-    result = f"rgba({r}, {g}, {b}, {alpha})"
-
-    if len(_COLOR_CACHE) >= _COLOR_CACHE_MAX:
-        _COLOR_CACHE.clear()
-    _COLOR_CACHE[cache_key] = result
-    return result
+    return f"rgba({r}, {g}, {b}, {alpha})"
 
 
 def invalidate_color_cache() -> None:
-    """清空配色缓存（主题切换后调用，防御性）
-
-    缓存 key 含 ``is_light`` 分桶，且目标亮度是「全部主题最严苛底」的固定
-    常量（同档内换主题颜色不变），故正常路径下无需清空。保留本入口供
-    未来调整定标常量或强制重算使用。
-    """
-    _COLOR_CACHE.clear()
+    """清空按主题区分的配色缓存。"""
+    _project_color.cache_clear()
 
 
 def _alpha_tint(rgba: str, ratio: float, fallback: str = "transparent") -> str:

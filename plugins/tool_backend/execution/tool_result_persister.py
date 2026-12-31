@@ -107,7 +107,9 @@ _DIAGNOSTIC = re.compile(
 
 def _command_failure_preview(content: str, file_path: str) -> str:
     first = _LINE_BREAK.search(content)
-    header = content[: first.start()] if first else content
+    # 某些工具把失败原因和几 MB 的原始响应写在同一行，首行也必须限长。
+    header_len = first.start() if first else len(content)
+    header = content[:256] + "…" if header_len > 256 else content[:header_len]
     middle = ""
     if first and (error := _DIAGNOSTIC.search(content, first.end())):
         # 从出错行前两行起，保留到出错行后六行；不重复第一行的命令状态。
@@ -208,6 +210,12 @@ class PersistStats:
         }
 
 
+def _freeze_key(result: dict) -> str | int:
+    # 缺失或结构异常的 ID 不能用作字典键，也不能让两份无关结果复用同一路径。
+    key = result.get("tool_call_id")
+    return key if isinstance(key, (str, int)) else ""
+
+
 class ToolResultPersister:
     """工具结果持久化器 (单例, 按 session_id 隔离)"""
 
@@ -222,7 +230,7 @@ class ToolResultPersister:
         self._root_dir.mkdir(parents=True, exist_ok=True)
         # 替换决策冻结表: {tool_call_id: persisted_file_path}
         # 后续每轮 LLM 调用都用同一份预览重新注入, 保证前缀字节级稳定
-        self._frozen: Dict[str, str] = {}
+        self._frozen: Dict[str | int, str] = {}
         logger.info(f"[Persist] 工具结果持久化目录: {self._root_dir}")
 
     def process(
@@ -256,115 +264,45 @@ class ToolResultPersister:
         if not tool_results:
             return tool_results, stats
 
-        # 0) 统计处理前大小 (规整为 str, 避免非字符串类型让 len 报错)
+        # 单条阈值与整批预算共用同一个替换入口。原始长度只统计一次。
         for r in tool_results:
             content = r.get("content", "")
             if not isinstance(content, str):
                 content = str(content) if content is not None else ""
                 r["content"] = content
-            stats.total_chars_before += len(content)
+            size = len(content)
+            stats.total_chars_before += size
+            stats.total_chars_after += size
+            if not size or _PERSISTED_PREFIX.match(content):
+                continue
 
-        # 1) 第一轮: 单结果截断
-        #    把 > 50K 的结果替换为 <persisted-output>
-        for r in tool_results:
-            name = r.get("name", "")
-            content = r.get("content", "") or ""
-
-            # 跳过规则: 失败结果 / 跳过工具 / 空内容（兜底阈值例外，见 needs_persist）
             success = r.get("success", True)
-            content_len = len(content)
-            stats.total_chars_after += content_len
-
-            # 1) 防递归：已是固化块的内容不再套一层（异常超长块也不例外）
-            if _PERSISTED_PREFIX.match(content):
-                stats.kept_count += 1
+            command_failure = command_error_threshold is not None and is_command_failure(r)
+            forced = size > _HARD_PERSIST_LIMIT or (success is False and size > _FAILURE_PERSIST_LIMIT)
+            if not forced and (r.get("name", "") in SKIP_TOOLS or (not success and not command_failure)):
                 continue
+            command_error = command_failure and command_error_threshold is not None and size > command_error_threshold
+            if _freeze_key(r) in self._frozen or needs_persist(size, success, single_threshold, command_error):
+                self._offload(r, stats, failure=command_failure or (forced and success is False))
 
-            is_cf = command_error_threshold is not None and is_command_failure(r)
-            hit_cf = is_cf and command_error_threshold is not None and content_len > command_error_threshold
-            # 2) 兜底：>200K 任意结果 / 失败结果 >50K —— 绕过 SKIP_TOOLS 与失败跳过。
-            #    适用范围：完整链路上 SKIP_TOOLS 已由 tool_offload.apply 的 indices
-            #    前置排除（同源集合，实测 same set），此处的绕过只在直接调 process
-            #    的路径（测试/脚本/其他调用方）生效；保留是为了表达「>200K 优先于名单」。
-            forced = content_len > _HARD_PERSIST_LIMIT or (success is False and content_len > _FAILURE_PERSIST_LIMIT)
-            if not forced:
-                # 3/4/5) 跳过工具 / 空内容 / 非 bash 格式的失败结果
-                if name in SKIP_TOOLS or content_len == 0:
-                    stats.kept_count += 1
-                    continue
-                if not success and not is_cf:
-                    stats.kept_count += 1
-                    continue
-
-            tc_id = r.get("tool_call_id", "")
-            # 已冻结的结果复用路径和预览。
-            if tc_id in self._frozen or needs_persist(content_len, success, single_threshold, hit_cf):
-                try:
-                    persisted_path = self._frozen.get(tc_id) or self._persist(r, content)
-                except Exception as e:
-                    logger.exception(f"[Persist] 持久化失败, 保留原结果: {e}")
-                    stats.kept_count += 1
-                    continue
-                new_content = (
-                    _command_failure_preview(content, persisted_path)
-                    if is_cf or (forced and success is False)
-                    else self._render_persisted_block(content_len, persisted_path, content)
-                )
-                if tc_id:
-                    self._frozen[tc_id] = persisted_path
-                stats.saved_chars += content_len - len(new_content)
-                r["content"] = new_content
-                stats.total_chars_after += len(new_content) - content_len
-                stats.persisted_count += 1
-                stats.file_paths.append(persisted_path)
-                continue
-
-            stats.kept_count += 1
-
-        # 2) 第二轮: 消息级预算
-        #    总和超阈值时, 把"最大且未持久化"的几条再持久化
-        total_after = sum(len(str(r.get("content", "") or "")) for r in tool_results)
-        if total_after > total_threshold:
-            # 按"原始长度"降序, 取仍然超限的 (跳过已持久化的)
-            candidates = sorted(
-                [
-                    r
-                    for r in tool_results
-                    if r.get("name") not in SKIP_TOOLS
-                    and r.get("success", True)
-                    and r.get("tool_call_id", "") not in self._frozen
-                    and not _PERSISTED_PREFIX.match(str(r.get("content", "") or ""))
-                ],
-                key=lambda r: len(str(r.get("content", "") or "")),
-                reverse=True,
+        # 仅在合计仍超预算时排序，优先保留原本就短的结果。
+        if stats.total_chars_after > total_threshold:
+            candidates = (
+                r
+                for r in tool_results
+                if len(r.get("content", "")) >= 1000
+                and r.get("name") not in SKIP_TOOLS
+                and r.get("success", True)
+                and _freeze_key(r) not in self._frozen
+                and not _PERSISTED_PREFIX.match(r["content"])
             )
-            for r in candidates:
-                if total_after <= total_threshold:
+            for r in sorted(candidates, key=lambda row: len(row["content"]), reverse=True):
+                if stats.total_chars_after <= total_threshold:
                     break
-                content = r.get("content", "") or ""
-                content_len = len(content)
-                if content_len < 1000:  # 太小的就别持久化了
-                    continue
-                try:
-                    persisted_path = self._persist(r, content)
-                except Exception as e:
-                    logger.exception(f"[Persist] 消息级持久化失败: {e}")
-                    continue
-                new_content = self._render_persisted_block(
-                    original_len=content_len,
-                    file_path=persisted_path,
-                    preview_text=content,
-                )
-                self._frozen[r.get("tool_call_id", "")] = persisted_path
-                saved = content_len - len(new_content)
-                stats.saved_chars += saved
-                total_after -= saved
-                stats.persisted_count += 1
-                stats.file_paths.append(persisted_path)
-                r["content"] = new_content
+                self._offload(r, stats, by_budget=True)
 
-        # 3) 最终统计
-        stats.total_chars_after = sum(len(str(r.get("content", "") or "")) for r in tool_results)
+        stats.kept_count = len(tool_results) - stats.persisted_count
+        stats.saved_chars = stats.total_chars_before - stats.total_chars_after
 
         if stats.persisted_count > 0:
             logger.info(
@@ -378,6 +316,32 @@ class ToolResultPersister:
         return tool_results, stats
 
     # ============== 私有方法 ==============
+
+    def _offload(self, result: dict, stats: PersistStats, *, failure: bool = False, by_budget: bool = False) -> None:
+        content = result["content"]
+        size = len(content)
+        # 纯 ASCII 短文本会被预览完整复制，写盘反而使消息变长。结构化 JSON 仍可缩短。
+        if by_budget and size <= PREVIEW_BYTES and content.isascii() and not _JSON_PREFIX.match(content):
+            return
+        call_id = _freeze_key(result)
+        try:
+            # 合计预算的候选已排除冻结项。同批次重复 ID 的候选仍须按各自内容计算路径。
+            previous = None if by_budget else self._frozen.get(call_id)
+            path = previous or self._persist(result, content)
+        except Exception as exc:
+            logger.exception(f"[Persist] 持久化失败, 保留原结果: {exc}")
+            return
+        block = (
+            _command_failure_preview(content, path) if failure else self._render_persisted_block(size, path, content)
+        )
+        if by_budget and len(block) >= size:
+            return
+        if call_id:
+            self._frozen[call_id] = path
+        result["content"] = block
+        stats.total_chars_after += len(block) - size
+        stats.persisted_count += 1
+        stats.file_paths.append(path)
 
     @staticmethod
     def _try_format_content(content: str, wrap_width: int = _WRAP_WIDTH) -> str:
@@ -503,7 +467,7 @@ class ToolResultPersister:
                     lines.append(f"  ... and {remaining} more keys")
                     break
                 val_str = _shorten_value(v, 120)
-                lines.append(f'  "{k}": {val_str}')
+                lines.append(f'  "{k[:max_chars]}": {val_str}')
         elif isinstance(parsed, list):
             lines.append(f"JSON Array with {len(parsed)} items:")
             for i, item in enumerate(parsed):
@@ -538,39 +502,20 @@ class ToolResultPersister:
         """
         size_kb = original_len / 1024
 
-        # 尝试生成 JSON 结构化预览
-        json_preview = self._render_json_preview(preview_text, max_chars=PREVIEW_BYTES)
-
-        if json_preview:
-            # JSON 结构化预览
-            block = (
-                f"<persisted-output>\n"
-                f"Output too large ({size_kb:.1f} KB). "
-                f"Full output saved to: {file_path}\n"
-                f"\n"
-                f"Preview (structured):\n"
-                f"{json_preview}\n"
-                f"</persisted-output>\n"
-                f"\n"
-                f"The full content was truncated due to size limits. "
-                f"Use the file path above to read it if needed."
-            )
+        preview = self._render_json_preview(preview_text, max_chars=PREVIEW_BYTES)
+        if preview:
+            label = "structured"
         else:
-            # UTF-8 的每个字符至少占一字节。保留原字节截断规则，跨字符边界仍使用替换符。
+            # UTF-8 的每个字符至少占一字节。跨字符边界仍使用替换符。
+            label = f"first {PREVIEW_BYTES} B"
             preview_bytes = preview_text[:PREVIEW_BYTES].encode("utf-8", errors="replace")[:PREVIEW_BYTES]
-            preview = preview_bytes.decode("utf-8", errors="replace")
-            block = (
-                f"<persisted-output>\n"
-                f"Output too large ({size_kb:.1f} KB). "
-                f"Full output saved to: {file_path}\n"
-                f"\n"
-                f"Preview (first {PREVIEW_BYTES} B):\n"
-                f"{preview}\n"
-                f"...\n"
-                f"</persisted-output>\n"
-                f"\n"
-                f"The full content was truncated due to size limits. "
-                f"Use the file path above to read it if needed."
-            )
-
-        return block
+            preview = preview_bytes.decode("utf-8", errors="replace") + "\n..."
+        return (
+            f"<persisted-output>\n"
+            f"Output too large ({size_kb:.1f} KB). "
+            f"Full output saved to: {file_path}\n\n"
+            f"Preview ({label}):\n{preview}\n"
+            "</persisted-output>\n\n"
+            "The full content was truncated due to size limits. "
+            "Use the file path above to read it if needed."
+        )

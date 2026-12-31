@@ -17,6 +17,30 @@ def _begin(store, name="first", sid="private-session", tid="private-card", **opt
     return store.begin(driver, dict(session_id=sid, turn_id="execution", message_turn_id=tid, **options))
 
 
+def test_stream_usage_is_cumulative_per_request_and_settled_once():
+    store = Observations(Mock())
+    turn = _begin(store, temporary=True)
+    turn.request(30, 4096)
+    turn.stream_usage({"prompt_tokens": 50, "completion_tokens": 12}, 700, 200)
+    assert turn.snapshot()["context"]["output_tokens"] == 12
+    usage = {"completion_tokens": 24, "prompt_tokens": 50}
+    turn.stream_usage(usage, 1200, 200)
+    turn.stream_usage(usage, 1200, 200)
+    ctx = turn.snapshot()["context"]
+    assert ctx["output_tokens"] == ctx["timed_tokens"] == 24 and ctx["generation_ms"] == 1000
+    turn.reply(dict(usage=usage, elapsed_ms=1200, ttft_ms=200))
+    turn.assistant({"text": "answer"})
+    turn.request(80, 4096)
+    ctx = turn.snapshot()["context"]
+    assert ctx["output_tokens"] == 24 and ctx["request_output_tokens"] == 0
+    assert ctx["measured_input_tokens"] == 50 and ctx["last_request_tokens"] == 80
+    turn.stream_usage({"completion_tokens": 15}, 600, 100)
+    turn.finish("cancelled")
+    ctx = turn.snapshot()["context"]
+    assert ctx["output_tokens"] == ctx["timed_tokens"] == 39 and ctx["generation_ms"] == 1500
+    assert not ctx["output_is_estimate"]
+
+
 def test_turn_statistics_survive_runtime_switch_and_restart(tmp_path, monkeypatch):
     path = tmp_path / "metrics.sqlite3"
     archive = partial(metrics_archive, path=path)

@@ -207,6 +207,45 @@ def test_get_by_team_run_id_returns_only_that_team(store):
         assert r["agent_name"] in ("build", "plan")
 
 
+def test_team_restore_preserves_metadata_and_prompt_without_loading_messages(store):
+    sample = _sample_session(team=True)
+    sample.update(metadata={"model": {"model_name": "choice"}}, system_prompt="团队规则")
+    assert store.save_session(sample)
+    (team,) = store.get_sessions_by_team_run_id(sample["team_run_id"])
+    (recent,) = store.get_sessions_lightweight()
+    assert team["metadata"] == recent["metadata"] == sample["metadata"]
+    assert team["system_prompt"] == sample["system_prompt"]
+    assert recent["system_prompt"] is None
+    assert team["messages"] == recent["messages"] == []
+
+
+def test_lightweight_queries_share_repeated_text_only_within_the_result(store):
+    sample = _sample_session(team=True)
+    snapshot = '[{"agent_name": "build", "window_id": "w1"}]'
+    sample.update(team_members=snapshot, system_prompt="相同提示" * 100, metadata={"model": {"model_name": "m"}})
+    for sid in ("a", "c", "b"):
+        members = snapshot.replace("w1", "w2") if sid == "c" else snapshot
+        assert store.save_session(dict(sample, session_id=sid, team_members=members))
+
+    team = store.get_sessions_by_team_run_id(sample["team_run_id"])
+    for rows in (team, store.get_sessions_lightweight()):
+        a, b, c = sorted(rows, key=lambda row: row["session_id"])
+        assert a["team_members"] is b["team_members"]
+        assert a["team_members"] == snapshot
+        assert c["team_members"] == snapshot.replace("w1", "w2")
+        if rows is team:
+            assert a["system_prompt"] is b["system_prompt"]
+        a["metadata"]["model"]["model_name"] = "changed"
+        a["messages"].append({})
+        a["compaction_state"]["test"] = True
+        assert b["metadata"] == sample["metadata"]
+        assert b["messages"] == [] and b["compaction_state"] == {}
+
+    # 数据库连接的默认行类型不能被轻量查询改变。
+    assert store._db._conn.execute("SELECT 1 AS n").fetchone()["n"] == 1
+    assert store.get_session("a")["metadata"] == sample["metadata"]
+
+
 def test_get_by_team_run_id_empty_for_unknown(store):
     """不存在的 run_id 返回空列表（不抛异常）。"""
     assert store.get_sessions_by_team_run_id("no-such-run") == []

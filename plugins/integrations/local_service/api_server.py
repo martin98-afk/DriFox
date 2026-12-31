@@ -18,15 +18,9 @@ Gateway 本地微服务 - HTTP API 服务
 import threading
 from typing import Any, Dict, Optional
 
-import orjson as json
-
-# 注册 QProcess::ExitStatus 元类型，解决跨线程信号连接问题
-try:
-    qRegisterMetaType("QProcess::ExitStatus")
-except NameError:
-    pass
-
 from loguru import logger
+
+from .session_handler import _sse
 
 # 全局服务实例
 _llm_api_service: Optional["LLMAPIService"] = None
@@ -204,7 +198,7 @@ class LLMAPIService:
                         yield event
                 except Exception as e:
                     logger.exception(f"[GatewayLocal] chat_stream 错误: {e}")
-                    yield f"data: {json.dumps({'error': str(e)})}\n\n"
+                    yield _sse({"error": str(e)})
 
             return StreamingResponse(
                 event_generator(),
@@ -230,27 +224,17 @@ class LLMAPIService:
             return {"success": True, "message": "已停止流式请求"}
 
         @self.app.get("/config")
-        async def get_config():
-            """获取当前 LLM 配置"""
-            widget = None
+        def get_config():
+            """读取当前窗口公开的模型参数。同步路由由 FastAPI 放在线程池，避免阻塞 SSE。"""
+            handler = self.get_session_handler()
             if handler is not None:
-                current = getattr(handler, "_current_widget", None)
-                if callable(current):
-                    try:
-                        widget = current()
-                    except Exception:  # noqa: BLE001
-                        widget = None
-            if widget is not None:
                 try:
-                    config = widget._get_current_model_config()
+                    config = handler.public_model_config()
+                except Exception as exc:
+                    logger.error(f"[GatewayLocal] get_config 失败: {type(exc).__name__}")
+                else:
                     if config:
-                        safe_config = {**config}
-                        if safe_config.get("API_KEY"):
-                            safe_config["API_KEY"] = "***" + safe_config["API_KEY"][-4:]
-                        return {"config": safe_config}
-                except Exception as e:
-                    logger.error(f"[GatewayLocal] get_config 失败: {e}")
-
+                        return {"config": config}
             raise HTTPException(status_code=503, detail="配置不可用")
 
         # ==================== 锁屏远程 ====================

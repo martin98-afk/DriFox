@@ -45,7 +45,7 @@ from typing import Any, Dict, List, Optional
 
 from PyQt5.QtCore import (
     QAbstractAnimation, QEvent, QEasingCurve, QMargins, QPointF, QPropertyAnimation, QRectF,
-    QSize, Qt, QThreadPool, QUrl, pyqtSignal,
+    QSize, Qt, QUrl, pyqtSignal,
 )
 from PyQt5.QtGui import (
     QColor, QDesktopServices, QFontMetrics, QImageReader, QMouseEvent, QMovie, QPainter,
@@ -109,7 +109,7 @@ _KIND_LABEL = {
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"}
 _VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".ogv"}
-_GALLERY_KINDS = {"image", "video"}
+_GALLERY_ACTIONS = {"image": "单击预览", "video": "单击播放"}
 _HTML_EXTS = {".html", ".htm"}
 _TEXT_EXTS = {".md", ".txt", ".json", ".csv", ".log", ".py", ".js", ".ts", ".yaml", ".yml"}
 
@@ -128,17 +128,22 @@ def _normalize_item(raw: Any) -> Optional[Dict[str, Any]]:
     kind = str(raw.get("kind") or "").strip().lower()
     if kind not in _KIND_META:
         kind = _kind_from_ext(path)
-    return {
+    caption = str(raw.get("caption") or "").strip()
+    item: dict[str, Any] = {
         "path": path,
         "kind": kind,
         "name": str(raw.get("name") or os.path.basename(path)),
-        "width": raw.get("width"),
-        "height": raw.get("height"),
-        "size": raw.get("size"),
-        "caption": str(raw.get("caption") or "").strip(),
-        "description": str(raw.get("description") or raw.get("caption") or "").strip()[:300],
-        "meta": dict(raw["meta"]) if isinstance(raw.get("meta"), dict) else {},
+        "description": str(raw.get("description") or caption).strip()[:300],
     }
+    # 历史里普通文件居多，缺省字段和空元数据不必逐份分配。
+    if caption:
+        item["caption"] = caption
+    for key in ("width", "height", "size"):
+        if raw.get(key) is not None:
+            item[key] = raw[key]
+    if isinstance(raw.get("meta"), dict) and raw["meta"]:
+        item["meta"] = dict(raw["meta"])
+    return item
 
 
 def _kind_from_ext(path: str) -> str:
@@ -157,14 +162,13 @@ def _kind_from_ext(path: str) -> str:
 def _human_size(size: Any) -> str:
     try:
         n = int(size)
-    except (TypeError, ValueError):
-        return ""
-    if n <= 0:
-        return ""
-    for unit in ("B", "KB", "MB", "GB"):
-        if n < 1024 or unit == "GB":
-            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
-        n /= 1024
+        if n > 0:
+            for unit in ("B", "KB", "MB", "GB"):
+                if n < 1024 or unit == "GB":
+                    return f"{n}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+                n /= 1024
+    except TypeError, ValueError, OverflowError:
+        pass
     return ""
 
 
@@ -240,7 +244,6 @@ def _rounded_cover(pix: QPixmap, w: int, h: int, radius: int, dpr: float = 1.0) 
     scaled = pix.scaled(tw, th, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
     x = max(0, (scaled.width() - tw) // 2)
     y = max(0, (scaled.height() - th) // 2)
-    cropped = scaled.copy(x, y, tw, th)
     out = QPixmap(tw, th)
     out.fill(Qt.transparent)
     painter = QPainter(out)
@@ -249,7 +252,8 @@ def _rounded_cover(pix: QPixmap, w: int, h: int, radius: int, dpr: float = 1.0) 
     rr = max(0.0, radius * dpr)
     path.addRoundedRect(0, 0, tw, th, rr, rr)
     painter.setClipPath(path)
-    painter.drawPixmap(0, 0, cropped)
+    # 指定源、目标物理像素区域，防止 @2x 文件自带的 DPR 再缩小一遍。
+    painter.drawPixmap(0, 0, tw, th, scaled, x, y, tw, th)
     painter.end()
     out.setDevicePixelRatio(dpr)
     return out
@@ -367,40 +371,10 @@ class _BorderedThumbLabel(_GalleryKeys, ImagePreview):
 class _VideoThumb(_BorderedThumbLabel):
     """后台只读一帧，封面回到界面线程后再创建 QPixmap。"""
 
-    poster_ready = pyqtSignal(bytes)
-
-    def __init__(self, parent, duration=""):
+    def __init__(self, parent, item):
         super().__init__(parent)
-        self._duration = duration
-        self.poster_ready.connect(self._set_poster, Qt.QueuedConnection)
-
-    def load_poster(self, path, cache, key):
-        self._cache = cache
-        self._key = key
-        ref = weakref.ref(self)
-
-        def read():
-            if ref() is None:
-                return
-            try:
-                data = video_poster(path)
-            except Exception:
-                # 可选的系统解码器出错时保留播放按钮，不让异常退出 Qt 工作线程。
-                return
-            if data and (label := ref()) is not None:
-                try:
-                    label.poster_ready.emit(data)
-                except RuntimeError:
-                    pass  # 已切换会话或重排画廊
-
-        QThreadPool.globalInstance().start(read)
-
-    def _set_poster(self, data):
-        pix = QPixmap()
-        if pix.loadFromData(data):
-            cover = _rounded_cover(pix, self.width(), self.height(), self._radius, self.devicePixelRatioF())
-            self._cache[self._key] = cover
-            self.setPixmap(cover)
+        duration = (item.get("meta") or {}).get("duration")
+        self._duration = f"{duration}s" if duration else ""
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -528,17 +502,19 @@ class _ClampedTextLabel(QWidget):
             if len(spans) > self._max_lines:
                 break
         layout.endLayout()
+        if len(spans) <= 1:
+            return [self._text]
         overflow = len(spans) > self._max_lines
         if overflow:
-            spans = spans[: self._max_lines]
-        if not spans:
-            return [self._text]
-        if not overflow:
-            return [self._text[start : start + length] for start, length in spans]
-        lines = [self._text[start : start + length] for start, length in spans[:-1]]
-        last_start = spans[-1][0]
-        rest = self._text[last_start:]
-        lines.append(self.fontMetrics().elidedText(rest, Qt.ElideRight, max(1, width)))
+            spans.pop()
+        # QTextLayout 的起点和长度按 UTF-16 码元计算。说明含 emoji 时不能直接切 Python 字符串。
+        encoded = self._text.encode("utf-16-le", "surrogatepass")
+        lines = [
+            encoded[start * 2 : (start + length) * 2].decode("utf-16-le", "surrogatepass") for start, length in spans
+        ]
+        if overflow:
+            rest = encoded[spans[-1][0] * 2 :].decode("utf-16-le", "surrogatepass")
+            lines[-1] = self.fontMetrics().elidedText(rest, Qt.ElideRight, max(1, width))
         return lines
 
     def _relayout(self, width: int) -> None:
@@ -603,18 +579,26 @@ class _ArtifactHeader(InlinePanelHeader):
         self.add_accessory(self._options_btn)
 
 
+def _discard(widget):
+    widget.hide()
+    widget.setParent(None)
+    widget.deleteLater()
+
+
+def _take_widgets(layout):
+    # 从末尾拆除，避免按首项反复移动整个长列表。
+    for index in reversed(range(layout.count())):
+        yield layout.takeAt(index).widget()
+
+
 def _sync_grid(layout, items, columns, variant, build, alignment=Qt.Alignment()):
     """排序和换列只移动布局项，保留未改变的行、按钮焦点和在途解码。"""
     reusable = {}
-    while layout.count():
-        widget = layout.takeAt(0).widget()
+    for widget in _take_widgets(layout):
         if data := getattr(widget, "_artifact_item", None):
             reusable[data["path"]] = widget
         else:
-            # 末行的“展开其余”按钮随当前数量和列跨度更新。
-            widget.hide()
-            widget.setParent(None)
-            widget.deleteLater()
+            _discard(widget)
     for i, item in enumerate(items):
         previous = reusable.get(item["path"])
         if previous is not None and previous._variant == variant and previous._artifact_item == item:
@@ -625,9 +609,7 @@ def _sync_grid(layout, items, columns, variant, build, alignment=Qt.Alignment())
             widget._variant = variant
         layout.addWidget(widget, i // columns, i % columns, alignment)
     for widget in reusable.values():
-        widget.hide()
-        widget.setParent(None)
-        widget.deleteLater()
+        _discard(widget)
 
 
 class _ArtifactGridLayout(QGridLayout):
@@ -663,13 +645,18 @@ class InlineArtifactPanel(QWidget):
         self._show_all = False  # 点过「还有 N 项」后不再截断
         self._sort_mode = "added"
         self._items: List[Dict[str, Any]] = []
+        self._positions: dict[str, int] = {}
+        # 仅存位置。说明、大小等增量变化不会使排列失效，也不会滞留旧条目。
+        self._order: list[int] = []
+        self._media: list[int] = []
+        self._files: list[int] = []
+        self._has_video = False
+        self._rendered_rows = None
         # [A3-2] 有界 LRU（32 ≈ 384KB 上界 @64x48 RGBA 12KB/条）：面板随卡片
         # 存活、无确定性收尾点，上限是唯一可靠边界；命中触碰热序。
         # key 带 (path, 尺寸)：折叠画廊与展开列表请求不同尺寸，不互相污染
         self._thumb_pixmaps = BoundedLRUCache(32)
-        # 左键拖拽导出（拖到资源管理器/聊天软件即引用该文件）
-        self._drag_press_pos = None
-        self._drag_started = False
+        self._drag_origin = None
         # 折叠画廊当前可见槽位数：宽度变化只在槽位数变化时重建（防逐像素重排/重解码）
         self._gallery_expanded = False
         self._strip_slot_count = -1
@@ -677,7 +664,6 @@ class InlineArtifactPanel(QWidget):
         self._list_cols = 1
         # 展开动画状态：动画中宿主按钳后的 sizeHint 补偿（见 sizeHint 重写）
         self._list_anim: Optional[QPropertyAnimation] = None
-        self._list_natural_h = 0
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -739,19 +725,23 @@ class InlineArtifactPanel(QWidget):
     def inline_tab(self):
         if self._items:
             count = len(self._items)
-            has_media = any(item["kind"] in _GALLERY_KINDS for item in self._items)
-            return dict(title="成果", icon="upload-file", count=str(count), summary=f"{count} 项成果", open=has_media)
+            return dict(
+                title="成果", icon="upload-file", count=str(count), summary=f"{count} 项成果", open=bool(self._media)
+            )
 
-    def set_tabbed(self, tabbed):
-        """共用标题后直接展示清单，排序入口移到文件右键菜单。"""
-        self._tabbed = tabbed
+    def _stop_list_animation(self):
         if self._list_anim is not None:
             self._list_anim.stop()
             self._list_anim.deleteLater()
             self._list_anim = None
+        self._list_wrap.setMaximumHeight(_QWIDGETSIZE_MAX)
+
+    def set_tabbed(self, tabbed):
+        """共用标题后直接展示清单，排序入口移到文件右键菜单。"""
+        self._stop_list_animation()
+        self._tabbed = tabbed
         self._collapsed = not tabbed
         self._header.setVisible(not tabbed)
-        self._list_wrap.setMaximumHeight(_QWIDGETSIZE_MAX)
         self._gallery_expanded = False
         self._list_wrap.hide()
         self._header._options_btn.hide()
@@ -825,24 +815,14 @@ class InlineArtifactPanel(QWidget):
         EXIT_MS+OutQuad（OutCubic 收起尾段拖尾）；逐帧 emit heightChanged
         让宿主卡片高度跟随。
         """
+        if not Animations.motion_enabled() or self.parentWidget() is None:
+            self._on_list_anim_done(expanding)
+            return
         wrap = self._list_wrap
         old = self._list_anim
         if old is not None:
             old.stop()
             old.deleteLater()
-        if not Animations.motion_enabled() or self.parentWidget() is None:
-            self._collapse_btn.set_progress(float(expanding))
-            # reduced-motion / 未挂载：跳过补间直落终值（收尾回调幂等）
-            self._list_anim = None
-            self._list_natural_h = 0
-            if expanding:
-                wrap.setMaximumHeight(_QWIDGETSIZE_MAX)
-            else:
-                wrap.hide()
-                self._show_strip_after_collapse()
-                wrap.setMaximumHeight(_QWIDGETSIZE_MAX)
-            self._emit_height_chain()
-            return
         if expanding:
             start = start if start is not None else self._strip_visual_height()
             target = max(wrap.sizeHint().height(), 1)
@@ -850,7 +830,6 @@ class InlineArtifactPanel(QWidget):
             start = wrap.maximumHeight() if old is not None else max(wrap.height(), 1)
             wrap.setMaximumHeight(start)
             target = self._thumb_strip.height() if self._strip_layout.count() > 0 else 0
-        self._list_natural_h = max(wrap.sizeHint().height(), 1)
         anim = QPropertyAnimation(wrap, b"maximumHeight", self)
         self._list_anim = anim
         anim.setDuration(Animations.ENTER_MS if expanding else Animations.EXIT_MS)
@@ -869,19 +848,11 @@ class InlineArtifactPanel(QWidget):
         anim.start()
 
     def _on_list_anim_done(self, expanding: bool) -> None:
-        anim = self._list_anim
-        self._list_anim = None
-        if anim is not None:
-            anim.deleteLater()
         self._collapse_btn.set_progress(float(expanding))
-        self._list_natural_h = 0
-        wrap = self._list_wrap
-        if expanding:
-            wrap.setMaximumHeight(_QWIDGETSIZE_MAX)  # 放开限高不二次跳变
-        else:
-            wrap.hide()
-            wrap.setMaximumHeight(_QWIDGETSIZE_MAX)
+        if not expanding:
+            self._list_wrap.hide()
             self._show_strip_after_collapse()
+        self._stop_list_animation()
         self._emit_height_chain()
 
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt 命名
@@ -944,7 +915,7 @@ class InlineArtifactPanel(QWidget):
     def _strip_needs_rebuild(self) -> bool:
         if not (self._collapsed or self._tabbed):
             return False
-        count = sum(1 for it in self._items if it["kind"] in _GALLERY_KINDS)
+        count = len(self._media)
         if not count:
             return False
         return (
@@ -954,141 +925,139 @@ class InlineArtifactPanel(QWidget):
 
     # ── 数据 ──
 
-    def update_items(self, items: List[Dict[str, Any]]) -> None:
-        """宿主通用契约：增量合并推送（同路径原位更新、新路径追加、保序）
+    def _index_item(self, pos: int) -> None:
+        kind = self._items[pos]["kind"]
+        self._order.append(pos)
+        if kind in _GALLERY_ACTIONS:
+            self._media.append(pos)
+            self._has_video |= kind == "video"
+        else:
+            self._files.append(pos)
 
-        ★ 不替换：同轮多次工具产出与异步回填每次只带增量，整体替换会把先到
-        的条目顶掉（2026-11 修）。空列表不清空，显式清空走 ``clear_artifacts``。
-        """
-        if not items:
-            return
-        merged = self._merge_items(self._items, items)
-        self.update_artifacts(merged)
+    def _reindex(self) -> None:
+        self._order.clear()
+        self._media.clear()
+        self._files.clear()
+        self._has_video = False
+        positions = self._positions.values()
+        if self._sort_mode == "name":
+            positions = sorted(positions, key=lambda i: self._items[i]["name"].casefold())
+        for pos in positions:
+            self._index_item(pos)
+
+    def update_items(self, items: List[Dict[str, Any]]) -> None:
+        """增量推送只处理当批条目。同路径原位替换，批内末次更新生效。"""
+        incoming = {item["path"]: item for raw in items or [] if (item := _normalize_item(raw))}
+        changed = reorder = False
+        for path, item in incoming.items():
+            pos = self._positions.get(path)
+            if pos is None:
+                pos = self._positions[path] = len(self._items)
+                self._items.append(item)
+                if self._sort_mode == "name":
+                    reorder = True
+                elif not reorder:
+                    self._index_item(pos)
+            else:
+                old = self._items[pos]
+                if old == item:
+                    continue
+                self._items[pos] = item
+                if old["kind"] != item["kind"] or (self._sort_mode == "name" and old["name"] != item["name"]):
+                    reorder = True
+            changed = True
+        if changed:
+            if reorder:
+                self._reindex()
+            self._publish()
 
     def restore_items(self, items: List[Dict[str, Any]]) -> None:
         """宿主通用契约：会话重载历史回填（从 tool 消息的 artifacts 字段重建）"""
         self.update_items(items)
 
-    @staticmethod
-    def _merge_items(current, incoming) -> List[Dict[str, Any]]:
-        """按 path 合并：同路径原位替换，新路径追加（保持首次出现顺序）"""
-        merged = list(current or [])
-        index = {}
-        for i, item in enumerate(merged):
-            if isinstance(item, dict) and item.get("path"):
-                index[str(item["path"])] = i
-        for raw in incoming or []:
-            if not isinstance(raw, dict):
-                continue
-            path = str(raw.get("path") or "").strip()
-            if not path:
-                continue
-            item = dict(raw)
-            item["path"] = path
-            pos = index.get(path)
-            if pos is None:
-                index[path] = len(merged)
-                merged.append(item)
-            else:
-                merged[pos] = item
-        return merged
-
     def update_artifacts(self, items: List[Dict[str, Any]]) -> None:
-        """刷新成果列表（幂等：同签名跳过；同路径去重保序；坏条目静默丢弃）"""
-        normalized: List[Dict[str, Any]] = []
-        seen_paths: set = set()
+        """整体替换保留同路径首项，与增量推送的末次覆盖语义不同。"""
+        normalized = []
+        positions = {}
         for raw in items or []:
             item = _normalize_item(raw)
-            if item is None:
-                continue
-            key = item["path"]
-            if key in seen_paths:
-                continue
-            seen_paths.add(key)
-            normalized.append(item)
+            if item is not None and item["path"] not in positions:
+                positions[item["path"]] = len(normalized)
+                normalized.append(item)
         if not normalized:
             self.clear_artifacts()
-            return
-        # 归一化后的条目已包含尺寸和视频时长，直接比对也不会遗漏仅元数据变化的推送。
-        if normalized == self._items:
-            return
-        self._items = normalized
+        elif normalized != self._items:
+            self._items = normalized
+            self._positions = positions
+            self._reindex()
+            self._publish()
+
+    def _publish(self) -> None:
         self._rebuild()
         self.show()
-        self._header.set_extra(f"{len(normalized)} 项")
-        lay = self.layout()
-        if lay is not None:
-            lay.invalidate()
-        self.updateGeometry()
-        self.heightChanged.emit()
+        self._header.set_extra(f"{len(self._items)} 项")
+        self._emit_height_chain()
 
     def clear_artifacts(self) -> None:
         """清空（实例保留，仅隐藏——面板随卡片存活，重建时直接复用）"""
+        self.hide()
+        self._stop_list_animation()
+        self._list_wrap.setVisible(not self._tabbed and not self._collapsed)
+        self._collapse_btn.set_progress(float(not self._collapsed))
         self._items = []
+        self._positions.clear()
+        self._reindex()
+        self._rendered_rows = None
         self._thumb_pixmaps.clear()
+        self._drag_origin = None
         self._show_all = False
         self._gallery_expanded = False
-        self._clear_items()
+        for widget in _take_widgets(self._list_layout):
+            _discard(widget)
         self._clear_strip()
         self._thumb_strip.setVisible(False)
         self._header.set_extra("")
-        self.hide()
         self.heightChanged.emit()
 
-    def _clear_items(self) -> None:
-        """彻底摘除旧条目（setParent(None) 防残影，同 InlineTodoPanel._clear_items）"""
-        while self._list_layout.count():
-            item = self._list_layout.takeAt(0)
-            w = item.widget()
-            if w is None:
-                continue
-            w.hide()
-            w.setParent(None)
-            w.deleteLater()
-
-    def _list_available_width(self) -> int:
-        """展开列表内容宽：卡片左右各 8px 内边距"""
-        return max(0, self.width() - 16)
-
-    def _list_column_count(self) -> int:
-        """按可用宽算网格列数：列宽不低于 _LIST_MIN_COL_W，最多 _LIST_MAX_COLS"""
-        width = self._list_available_width()
+    def _list_shape(self):
+        """共用面板仅列普通文件。独立面板左右各留 8px，网格列数不超过可见条目数。"""
+        order = self._files if self._tabbed else self._order
+        count = len(order) if self._show_all else min(len(order), MAX_VISIBLE_ITEMS)
+        if self._tabbed:
+            return order, count, 1, self.width() < 260 + 8 * scale_font_size(Style.DETAIL)
+        width = max(0, self.width() - 16)
         cols = (width + _LIST_COL_GAP) // (_LIST_MIN_COL_W + _LIST_COL_GAP)
-        return max(1, min(_LIST_MAX_COLS, int(cols)))
-
-    def _visible_item_count(self) -> int:
-        n = len(self._display_items())
-        return n if self._show_all else min(n, MAX_VISIBLE_ITEMS)
-
-    def _effective_list_cols(self, item_count: Optional[int] = None) -> int:
-        """实际使用列数不超过可见条目数：单个成果铺满整行"""
-        if item_count is None:
-            item_count = self._visible_item_count()
-        if self._tabbed or item_count <= 0:
-            return 1
-        return max(1, min(self._list_column_count(), item_count))
+        cols = max(1, min(cols, count, _LIST_MAX_COLS))
+        return order, count, cols, cols > 1
 
     def _rebuild(self) -> None:
         self._rebuild_thumb_strip()
         self._rebuild_rows()
 
     def _needs_list_reflow(self):
-        cols = self._effective_list_cols()
-        return cols != self._list_cols or self._compact_actions != self._use_icon_actions(cols)
-
-    def _use_icon_actions(self, cols):
-        return cols > 1 or (self._tabbed and self.width() < 260 + 8 * scale_font_size(Style.DETAIL))
+        _, _, cols, compact = self._list_shape()
+        return cols != self._list_cols or compact != self._compact_actions
 
     def _rebuild_rows(self) -> None:
-        """按当前宽度重排展开行：窄时单列，宽时多列网格；单条铺满整行"""
-        display_items = self._display_items()
+        """只更新可见条目。数据仍按原始顺序保留，展开时取最新值。"""
+        order, count, cols, compact = self._list_shape()
+        visible = [self._items[i] for i in (order if count == len(order) else order[:count])]
+        overflow = len(order) - count
+        shape = self._tabbed, compact, cols, count, bool(overflow)
+        more_text = f"展开其余 {overflow} 项成果" if self._tabbed else f"… 还有 {overflow} 项，点击展开全部"
+        previous = self._rendered_rows
+        self._rendered_rows = shape, visible
         if self._tabbed:
-            display_items = [item for item in display_items if item["kind"] not in _GALLERY_KINDS]
-            self._list_wrap.setVisible(bool(display_items))
-        visible = display_items if self._show_all else display_items[:MAX_VISIBLE_ITEMS]
-        cols = self._effective_list_cols(len(visible))
+            self._list_wrap.setVisible(bool(visible))
+        if previous and previous[0] == shape and self._refresh_existing_rows(previous[1], visible):
+            if not overflow:
+                return
+            slot = self._list_layout.itemAt(count)
+            if slot is not None and isinstance(more := slot.widget(), (QPushButton, QLabel)):
+                more.setText(more_text)
+                return
         self._list_cols = cols
-        self._compact_actions = self._use_icon_actions(cols)
+        self._compact_actions = compact
         for c in range(_LIST_MAX_COLS):
             self._list_layout.setColumnStretch(c, 1 if c < cols else 0)
         _sync_grid(
@@ -1098,14 +1067,13 @@ class InlineArtifactPanel(QWidget):
             (self._tabbed, self._compact_actions),
             lambda item: self._build_row(item, compact=self._compact_actions),
         )
-        overflow = len(display_items) - len(visible)
         if overflow > 0:
             if self._tabbed:
-                more = QPushButton(f"展开其余 {overflow} 项成果", self._list_wrap)
+                more = QPushButton(more_text, self._list_wrap)
                 Style.style_more(more, False)
                 more.clicked.connect(self._expand_all)
             else:
-                more = QLabel(f"… 还有 {overflow} 项，点击展开全部", self._list_wrap)
+                more = QLabel(more_text, self._list_wrap)
                 more.setStyleSheet(f"QLabel {{ {Style.text_css(secondary=True)} border: none; padding: 4px 12px; }}")
                 more.mousePressEvent = lambda _ev: self._expand_all()
             more.setCursor(Qt.PointingHandCursor)
@@ -1118,18 +1086,8 @@ class InlineArtifactPanel(QWidget):
         if self._show_all:
             return
         self._show_all = True
-        self._rebuild()
-        lay = self.layout()
-        if lay is not None:
-            lay.invalidate()
-        self.updateGeometry()
-        self.heightChanged.emit()
-
-    def _display_items(self) -> List[Dict[str, Any]]:
-        """返回当前选项对应的展示顺序，保留原始成果顺序作为默认。"""
-        if self._sort_mode == "name":
-            return sorted(self._items, key=lambda item: str(item.get("name") or "").casefold())
-        return list(self._items)
+        self._rebuild_rows()
+        self._emit_height_chain()
 
     def _show_options_menu(self) -> None:
         """打开成果列表选项菜单，切换排序方式并立即刷新当前列表。"""
@@ -1157,23 +1115,17 @@ class InlineArtifactPanel(QWidget):
         if mode not in ("added", "name") or mode == self._sort_mode:
             return
         self._sort_mode = mode
+        self._reindex()
         self._rebuild()
-        self.updateGeometry()
-        self.heightChanged.emit()
+        self._emit_height_chain()
 
     # ── 折叠态缩略图带 ──
 
     def _clear_strip(self) -> None:
         self._strip_layout.removeWidget(self._gallery_more)
         self._gallery_more.hide()
-        while self._strip_layout.count():
-            item = self._strip_layout.takeAt(0)
-            w = item.widget()
-            if w is None:
-                continue
-            w.hide()
-            w.setParent(None)
-            w.deleteLater()
+        for widget in _take_widgets(self._strip_layout):
+            _discard(widget)
 
     def _strip_content_width(self) -> int:
         """画廊容器去掉左右内边距后的可用内容宽"""
@@ -1198,11 +1150,10 @@ class InlineArtifactPanel(QWidget):
         """图片、动图和视频共享画廊尺寸、拖拽和右键菜单。"""
         path = item["path"]
         side = self._strip_block_side()
-        desc = str(item.get("description") or "").strip()
+        desc = item["description"]
         kind = item["kind"]
         if kind == "video":
-            duration = (item.get("meta") or {}).get("duration")
-            thumb = _VideoThumb(self._thumb_strip, f"{duration}s" if duration else "")
+            thumb = _VideoThumb(self._thumb_strip, item)
         elif path.lower().endswith(".gif"):
             thumb = _GifThumb(self._thumb_strip, path)
         else:
@@ -1214,8 +1165,7 @@ class InlineArtifactPanel(QWidget):
         tip = item["name"]
         if desc:
             tip += f"\n{desc}"
-        action = "单击播放" if kind == "video" else "单击预览"
-        tip += f"\n{_KIND_LABEL[kind]} · {action}，左键拖拽可引用到其他应用"
+        tip += f"\n{_KIND_LABEL[kind]} · {_GALLERY_ACTIONS[kind]}，左键拖拽可引用到其他应用"
         thumb.setToolTip(tip)
         if kind != "video":
             thumb.setText("…")
@@ -1223,9 +1173,7 @@ class InlineArtifactPanel(QWidget):
         thumb.setAccessibleName(item["name"])
         thumb.setFocusPolicy(Qt.StrongFocus)
         thumb.activated.connect(lambda: self._on_row_activate(path, kind))
-        thumb.mousePressEvent = lambda ev: self._on_row_press(ev, path, kind, thumb)
-        thumb.mouseReleaseEvent = lambda ev: self._on_row_release(ev, path, kind, thumb)
-        thumb.mouseMoveEvent = lambda ev: self._on_row_move(ev, path, thumb)
+        self._bind_pointer_events(thumb, path, kind)
         return thumb
 
     def _toggle_gallery(self) -> None:
@@ -1239,7 +1187,7 @@ class InlineArtifactPanel(QWidget):
 
     def _rebuild_thumb_strip(self) -> None:
         """独立面板折叠时保留一排大图，共用面板可原地展开多排。"""
-        media = [it for it in self._display_items() if it["kind"] in _GALLERY_KINDS]
+        media = self._media
         if not media:
             self._clear_strip()
             self._gallery_expanded = False
@@ -1255,13 +1203,18 @@ class InlineArtifactPanel(QWidget):
         more = self._gallery_more
         self._strip_layout.removeWidget(more)
         _sync_grid(
-            self._strip_layout, media[:visible], columns, (side, self._dpr()), self._build_strip_thumb, Qt.AlignVCenter
+            self._strip_layout,
+            (self._items[i] for i in media[:visible]),
+            columns,
+            (side, self._dpr()),
+            self._build_strip_thumb,
+            Qt.AlignVCenter,
         )
         if overflow:
             rest = len(media) - visible
             more.setText(f"+{rest}" if rest else "收起")
             more.setFixedSize(side, side)
-            unit = "项媒体" if any(it["kind"] == "video" for it in media) else "张图片"
+            unit = "项媒体" if self._has_video else "张图片"
             more.setToolTip(f"还有 {rest} {unit}，点击展开全部" if rest else "收起")
             more.setAccessibleName(f"展开其余 {rest} {unit}" if rest else "收起画廊")
             self._strip_layout.addWidget(more, visible // columns, visible % columns, Qt.AlignVCenter)
@@ -1276,11 +1229,53 @@ class InlineArtifactPanel(QWidget):
 
     # ── 条目行 ──
 
+    def _row_tip(self, item, size_text):
+        action = _GALLERY_ACTIONS.get(item["kind"], "双击打开")
+        tip = f"{item['path']}\n（{action}，左键拖拽可引用到其他应用，右键更多操作）"
+        if self._tabbed:
+            details = [size_text]
+            if item.get("width") and item.get("height"):
+                details.append(f"{item['width']}×{item['height']}")
+            if any(details):
+                tip = " · ".join(filter(None, details)) + "\n" + tip
+        return f"{item['description']}\n{tip}" if item["description"] else tip
+
+    def _refresh_existing_rows(self, previous, visible):
+        """共用面板文件行结构不变时只更新文字，保留按钮和键盘焦点。"""
+        for index, (old, item) in enumerate(zip(previous, visible, strict=True)):
+            if old == item:
+                continue
+            if not self._tabbed or old["path"] != item["path"] or old["kind"] != item["kind"]:
+                return False
+            slot = self._list_layout.itemAt(index)
+            if slot is None or (row := slot.widget()) is None:
+                return False
+            size = _human_size(item.get("size"))
+            if not self._compact_actions:
+                note = row.findChild(QLabel, "artifactDescription")
+                meta = row.findChild(QLabel, "artifactMeta")
+                if bool(note) != bool(item["description"]) or bool(meta) != bool(size):
+                    return False
+                if note is not None and old["description"] != item["description"]:
+                    note.setText(item["description"])
+                    note.setToolTip("")
+                if meta is not None:
+                    meta.setText(size)
+            if old["name"] != item["name"]:
+                name = row.findChild(QLabel, "artifactName")
+                if name is None:
+                    return False
+                name.setText(item["name"])
+                name.setToolTip("")
+            row.setToolTip(self._row_tip(item, size))
+            setattr(row, "_artifact_item", item)
+        return True
+
     def _build_row(self, item: Dict[str, Any], compact: bool = False) -> QFrame:
         row = QFrame(self._list_wrap)
         row.setObjectName("artifactItem")
         row.setProperty("artifactKind", item["kind"])
-        desc_text = str(item.get("description") or "").strip()
+        desc_text = item["description"]
         lay = QHBoxLayout(row)
         if self._tabbed:
             Style.layout_row(lay, Style.LEADING)
@@ -1298,23 +1293,14 @@ class InlineArtifactPanel(QWidget):
         path = item["path"]
 
         # 合并后预览和状态图标共用左侧列，独立画廊仍用原图尺寸。
-        duration = ""
         side = Style.LEADING if self._tabbed else _THUMB_W
-        if kind == "image":
-            thumb = ImagePreview(row)
+        if kind in _GALLERY_ACTIONS:
+            thumb = _VideoThumb(row, item) if kind == "video" else ImagePreview(row)
             thumb.setObjectName("artifactRowThumb")
             thumb.setFixedSize(side, side)
             thumb.setAlignment(Qt.AlignCenter)
-            thumb.setText("…")
-            thumb.bind(self, item)
-        elif kind == "video":
-            meta = item.get("meta") or {}
-            if meta.get("duration"):
-                duration = f"{meta['duration']}s"
-            thumb = _VideoThumb(row, duration)
-            thumb.setObjectName("artifactRowThumb")
-            thumb.setFixedSize(side, side)
-            thumb.setAlignment(Qt.AlignCenter)
+            if kind == "image":
+                thumb.setText("…")
             thumb.bind(self, item)
         elif self._tabbed:
             thumb = QLabel(row)
@@ -1385,22 +1371,12 @@ class InlineArtifactPanel(QWidget):
             button.clicked.connect(action)
             lay.addWidget(button)
 
-        details = [size_text, duration]
-        if item.get("width") and item.get("height"):
-            details.append(f"{item['width']}×{item['height']}")
-        tip = f"{path}\n（双击打开，左键拖拽可引用到其他应用，右键更多操作）"
-        if self._tabbed and any(details):
-            tip = " · ".join(filter(None, details)) + "\n" + tip
-        if desc_text:
-            tip = f"{desc_text}\n{tip}"
-        row.setToolTip(tip)
+        row.setToolTip(self._row_tip(item, size_text))
         row.setCursor(Qt.PointingHandCursor)
 
-        if kind not in _GALLERY_KINDS:
+        if kind not in _GALLERY_ACTIONS:
             row.mouseDoubleClickEvent = lambda ev, p=path, k=kind: self._on_row_activate(p, k)
-        row.mousePressEvent = lambda ev, p=path, k=kind, r=row: self._on_row_press(ev, p, k, r)
-        row.mouseReleaseEvent = lambda ev, p=path, k=kind, r=row: self._on_row_release(ev, p, k, r)
-        row.mouseMoveEvent = lambda ev, p=path, r=row: self._on_row_move(ev, p, r)
+        self._bind_pointer_events(row, path, kind)
         row.setContextMenuPolicy(Qt.CustomContextMenu)
         self._style_row(row)
         if desc_text and not self._tabbed:
@@ -1449,39 +1425,44 @@ class InlineArtifactPanel(QWidget):
         if self._list_wrap.isVisible():
             self.heightChanged.emit()
 
-    def _on_row_press(self, ev: QMouseEvent, path: str, kind: str, row: QFrame) -> None:
-        """左键按下只记拖拽起点；单击预览改到抬起（否则一按就预览，拖不走）"""
-        if ev.button() == Qt.LeftButton:
-            self._drag_press_pos = ev.pos()
-            self._drag_started = False
-        elif ev.button() == Qt.RightButton:
-            self._show_context_menu(ev.globalPos(), path, kind)
-
-    def _on_row_release(self, ev: QMouseEvent, path: str, kind: str, row: QFrame) -> None:
-        started = self._drag_started
-        self._drag_press_pos = None
-        self._drag_started = False
-        if ev.button() == Qt.LeftButton and not started and kind in _GALLERY_KINDS:
-            self._on_row_activate(path, kind)
-
-    def _on_row_move(self, ev: QMouseEvent, path: str, row: QWidget) -> None:
-        """左键按住移动超阈值 → 起拖（mime urls，可拖到资源管理器/聊天窗口）"""
-        if self._drag_press_pos is None or not (ev.buttons() & Qt.LeftButton):
-            return
+    def _bind_pointer_events(self, widget, path, kind):
+        """拖拽或跨行抬起都不能触发预览。弱引用让移除后的行和缩略图立即释放。"""
         from PyQt5.QtWidgets import QApplication
 
-        if (ev.pos() - self._drag_press_pos).manhattanLength() < QApplication.startDragDistance():
-            return
-        # 只起拖一次：清空起点后，同一手势内的后续 move 全部短路
-        self._drag_press_pos = None
-        drag = self._make_drag(path, row)
-        if drag is None:
-            return
-        self._drag_started = True
-        try:
-            drag.exec_(Qt.CopyAction)
-        except RuntimeError:
-            pass
+        target = weakref.ref(widget)
+
+        def pointer(ev: QMouseEvent):
+            event = ev.type()
+            if event == QEvent.Type.MouseButtonPress:
+                self._drag_origin = (target, ev.pos()) if ev.button() == Qt.MouseButton.LeftButton else None
+                if ev.button() == Qt.MouseButton.RightButton:
+                    self._show_context_menu(ev.globalPos(), path, kind)
+                return
+            origin = self._drag_origin
+            if event == QEvent.Type.MouseButtonRelease:
+                self._drag_origin = None
+            if origin is None or origin[0] is not target or (row := target()) is None:
+                return
+            if event == QEvent.Type.MouseButtonRelease:
+                if (
+                    ev.button() == Qt.MouseButton.LeftButton
+                    and kind in _GALLERY_ACTIONS
+                    and row.rect().contains(ev.pos())
+                ):
+                    self._on_row_activate(path, kind)
+                return
+            if (ev.buttons() & Qt.MouseButton.LeftButton) != Qt.MouseButton.LeftButton:
+                return
+            if (ev.pos() - origin[1]).manhattanLength() < QApplication.startDragDistance():
+                return
+            self._drag_origin = None
+            if (drag := self._make_drag(path, row)) is not None:
+                try:
+                    drag.exec_(Qt.DropAction.CopyAction)
+                except RuntimeError:
+                    pass
+
+        widget.mousePressEvent = widget.mouseReleaseEvent = widget.mouseMoveEvent = pointer
 
     def _make_drag(self, path: str, row: QWidget):
         """构造文件拖拽对象（独立方法，便于单测直接校验 mimeData）"""
@@ -1615,7 +1596,7 @@ class InlineArtifactPanel(QWidget):
 
     # ── 缩略图 ──
 
-    def _request_thumb(self, label, path):
+    def _request_thumb(self, label):
         dpr = self._dpr()
         radius = int((BorderRadius.MD if isinstance(label, _BorderedThumbLabel) else BorderRadius.SM).rstrip("px"))
         key = label.preview_key(dpr, radius)
@@ -1626,11 +1607,7 @@ class InlineArtifactPanel(QWidget):
             label.setPixmap(pix)
             label._loaded_key = key
         elif label.isVisible():
-            if isinstance(label, _VideoThumb):
-                if label.__dict__.get("_key") != key:
-                    label.load_poster(path, self._thumb_pixmaps, key)
-            else:
-                label.start_read(dpr)
+            label.start_read(dpr, video_poster if isinstance(label, _VideoThumb) else None)
 
     def _apply_thumb(self, label: QLabel, path: str, w: int = _THUMB_W, h: int = _THUMB_H, *, image=None) -> None:
         """只在界面线程创建小尺寸 QPixmap，失效文件保留说明。"""
@@ -1642,7 +1619,7 @@ class InlineArtifactPanel(QWidget):
             label._loaded_key = key
             if getattr(label, "_movie", None) is None:
                 label.setPixmap(pix)
-        else:
+        elif not isinstance(label, _VideoThumb):
             label.setText(_KIND_META["image"][0])
             f = label.font()
             f.setPixelSize(scale_font_size(10))

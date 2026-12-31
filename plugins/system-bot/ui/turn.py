@@ -5,6 +5,7 @@ import json
 import platform
 import re
 import time
+from copy import deepcopy
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Event
@@ -50,6 +51,15 @@ def attachment_blocks(home, files):
     return blocks
 
 
+def _history_row(row):
+    """后台只读模型需要的字段，保留附件与引用的独立副本，不复制工具记录、思考过程和分工状态。"""
+    item = {key: row[key] for key in ("id", "who", "botId", "text") if key in row}
+    for key in ("attachments", "references"):
+        if values := row.get(key):
+            item[key] = deepcopy(values)
+    return item
+
+
 def messages_for(history, bot, system, blocks):
     messages: list[dict] = [dict(role="system", content=system)]
     for row in history:
@@ -73,15 +83,43 @@ def messages_for(history, bot, system, blocks):
     return messages
 
 
-def visible_plan(raw):
-    """规划阶段只显示 reply 字段，未闭合的转义序列留到下个分片。"""
-    match = re.search(r'"reply"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
-    if not match:
-        return ""
-    try:
-        return json.loads('"' + match[1] + '"')
-    except ValueError:
-        return ""
+class _PlanReply:
+    """每个模型请求只投递 reply 的增量，最终分派仍由 plan_from 校验完整原文。"""
+
+    _header = re.compile(r'"reply"\s*(?::\s*("|\Z)|\Z)')
+    # 一次匹配完整 JSON 字符，代理对必须一起解码，不能向快照写入孤立的高代理项。
+    _body = re.compile(
+        r'(?:[^"\\\x00-\x1f]+|\\["\\/bfnrt]|'
+        r"\\u(?![dD][89a-fA-F])[0-9a-fA-F]{4}|"
+        r"\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2})*"
+    )
+    pending = ""
+    started = False
+    closed = False
+
+    def feed(self, delta):
+        if self.closed:
+            return ""
+        if self.started and not self.pending and '"' not in delta and "\\" not in delta and delta.isprintable():
+            return delta
+        raw = self.pending + delta
+        if not self.started:
+            match = self._header.search(raw)
+            if not match:
+                self.pending = raw[-6:]  # "reply" 可能跨分片
+                return ""
+            if not match[1]:
+                self.pending = '"reply":' if ":" in match[0] else '"reply"'
+                return ""
+            self.started = True
+            raw = raw[match.end() :]
+        match = self._body.match(raw)
+        body = match[0] if match else ""
+        self.pending = raw[len(body) :]
+        if self.pending and (not self.pending.startswith("\\") or len(self.pending) >= 12):
+            self.closed = True
+            self.pending = ""
+        return json.loads('"' + body + '"') if "\\" in body else body
 
 
 def tool_context(tools, host, workspace):
@@ -111,7 +149,7 @@ class Turn:
     def __init__(self, home, target, history, members, configs, job, aside=False):
         self.home = home
         self.target = target
-        self.history = history
+        self.history = [_history_row(row) for row in history if not row.get("aside")]
         self.members = members
         self.configs = configs
         self.job = job
@@ -137,7 +175,9 @@ class Turn:
                     raise ValueError("评审附件无法完整读取，请改用不超过 1 MB 的 UTF-8 文本或受支持的图片。")
             elif not self.job.get("scheduleId") and (self.job.get("userId") or "question" in self.job):
                 # 追问和侧问沿用上一条用户消息的附件。定时执行、技能复盘不重发旧文件。
-                previous = next((row for row in reversed(self.history[:-1]) if row.get("who") == "User"), None)
+                earlier = reversed(self.history)
+                next(earlier)
+                previous = next((row for row in earlier if row.get("who") == "User"), None)
                 if previous and previous.get("attachments"):
                     for file in previous["attachments"]:
                         try:
@@ -234,7 +274,7 @@ class Turn:
         rid = row["id"]
         self.send("begin", row)
         began = time.monotonic()
-        exchange = model.requests.ToolStream()
+        exchange = model.requests.ToolStream.for_session()
         answer = ""
         last_failures = set()
         closing = ""
@@ -271,19 +311,18 @@ class Turn:
                     + "。现在不能调用工具或分派。根据已有结果交付，说明缺口，不能声称未完成的操作已成功。",
                 )
             started = time.monotonic()
-            last = plan = ""
+            plan = _PlanReply() if kind == "plan" else None
+            first = True
 
             def text(delta):
-                nonlocal plan, last
+                nonlocal first
                 self.token.check()
-                if kind == "plan":
-                    plan += delta
-                    shown = visible_plan(plan)
-                    if shown and shown != last:
-                        self.send("replace", rid, shown)
-                        last = shown
-                else:
+                if plan is None:
                     self.send("delta", rid, delta)
+                elif shown := plan.feed(delta):
+                    # 工具回合后的新计划替换旧前缀，其余分片沿用聊天的增量合并。
+                    self.send("replace" if first else "delta", rid, shown)
+                    first = False
 
             response = exchange.complete(
                 current,

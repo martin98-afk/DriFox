@@ -846,50 +846,8 @@ class HistoryManager:
         # 保留旧的团队、置顶、用量和模型等字段只需查询一次会话信息，不应为此重新解压消息。
         preserve_pin = pinned is None
         preserve_project = project is None
-        _existing_shared = self.get_session_header(session_id) if session_id else None
-        if _existing_shared and preserve_project:
-            project = _existing_shared.get("project")
-
-        # 🛡️ None→保留现值：与 update_session 语义对齐，避免 save 分支
-        # （会话被挤出 _history_limit 后走 INSERT OR REPLACE）用空串覆盖
-        # 团队元数据，导致团队会话从历史分组消失（数据损坏，不可逆）。
-        if team_run_id is None or team_name is None or agent_name is None or team_members is None:
-            existing = None
-            if session_id:
-                existing = _existing_shared  # perf: 复用合并查询（原为重复查询）
-            if existing:
-                if team_run_id is None:
-                    team_run_id = existing.get("team_run_id", "") or ""
-                if team_name is None:
-                    team_name = existing.get("team_name", "") or ""
-                if agent_name is None:
-                    agent_name = existing.get("agent_name", "") or ""
-                if team_members is None:
-                    team_members = existing.get("team_members", "") or ""
-            else:
-                # 无现有记录（全新会话）：None 回落空串（与新会话默认一致）
-                team_run_id = team_run_id or ""
-                team_name = team_name or ""
-                agent_name = agent_name or ""
-                team_members = team_members or ""
-
-        # pinned「None→保留现值」：与团队元数据同范式，防止重存丢置顶
-        if pinned is None:
-            existing_for_pin = None
-            if session_id:
-                existing_for_pin = _existing_shared  # perf: 复用合并查询（原为重复查询）
-            pinned = bool(existing_for_pin.get("pinned", False)) if existing_for_pin else False
-
-        # metadata「None→保留现值」：调用方未提供时沿用会话现有元数据（如模型选择），
-        # 防止高频保存链不带 metadata 时把已存的选择清零
-        if metadata is None:
-            existing_for_metadata = None
-            if session_id:
-                existing_for_metadata = _existing_shared
-            metadata = dict((existing_for_metadata or {}).get("metadata") or {})
-
-        # API 用量字段「None→保留现值」：高频保存路径不带这些字段时，沿用会话
-        # 现有值（旧实现默认 0，每次保存都把 API 权威值抹掉）。
+        existing = (self.get_session_header(session_id) if session_id else None) or {}
+        # 只有 None 继承旧值，显式传入空字符串、False 或空字典时允许清空。
         _usage_provided = {
             "last_api_prompt_tokens": last_api_prompt_tokens,
             "last_api_message_count": last_api_message_count,
@@ -897,41 +855,28 @@ class HistoryManager:
             "token_calibration": token_calibration,
             "token_calibration_model": token_calibration_model,
         }
-        _existing_for_usage = None
-        if any(v is None for v in _usage_provided.values()) and session_id:
-            _existing_for_usage = _existing_shared  # perf: 复用合并查询（原为重复查询）
-        _usage = self._resolve_api_usage_fields(_usage_provided, _existing_for_usage)
-
-        merged_messages = merge_session_messages(messages)
-        # partial 尾巴跳过 token 全量估算时用的占位值（见 _build_session_record）。
-        # 这条路径只在会话被挤出内存后走到，partial 撞上的概率极低，仍然
-        # 沿用库里现值，避免占用显示被清零。
-        _ctx_hint = None
-        if merged_messages and merged_messages[-1].get("_partial") and session_id:
-            if _existing_shared:
-                _ctx_hint = _existing_shared.get("context_usage", 0)
         session_record = self._build_session_record(
-            merged_messages,
+            merge_session_messages(messages),
             title,
             session_id,
             compaction_state=compaction_state,
             compaction_cache=compaction_cache,
             system_prompt=system_prompt,
-            project=project,
+            project=existing.get("project") if preserve_project else project,
             worktree_path=worktree_path,
-            **_usage,
-            team_run_id=team_run_id,
-            team_name=team_name,
-            agent_name=agent_name,
-            team_members=team_members,
-            pinned=pinned,
-            metadata=metadata,
-            context_usage_hint=_ctx_hint,
+            **self._resolve_api_usage_fields(_usage_provided, existing),
+            team_run_id=team_run_id if team_run_id is not None else existing.get("team_run_id", ""),
+            team_name=team_name if team_name is not None else existing.get("team_name", ""),
+            agent_name=agent_name if agent_name is not None else existing.get("agent_name", ""),
+            team_members=team_members if team_members is not None else existing.get("team_members", ""),
+            pinned=existing.get("pinned", False) if preserve_pin else pinned,
+            metadata=metadata if metadata is not None else existing.get("metadata"),
+            context_usage_hint=existing.get("context_usage", 0),
         )
         session_record["user_edited_title"] = bool(user_edited_title)
-        if _existing_shared and _existing_shared.get("user_edited_title"):
+        if existing.get("user_edited_title"):
             session_record["user_edited_title"] = True
-            session_record["title"] = _existing_shared["title"]
+            session_record["title"] = existing["title"]
         new_session_id = session_record["session_id"]
 
         # 更新内存缓存（结构锁内完成查找+替换，防并发插入导致误删他条记录）
@@ -950,10 +895,7 @@ class HistoryManager:
                     session_record["project"] = current.get("project") or "默认项目"
                 # 更新现有会话时，移动到列表开头以保持与 SQLite ORDER BY updated_at DESC 一致
                 self._history_sessions.pop(existing_index)
-                self._history_sessions.insert(0, session_record)
-            else:
-                self._history_sessions.insert(0, session_record)
-
+            self._history_sessions.insert(0, session_record)
             self._history_by_id[new_session_id] = session_record
             evicted = self._history_sessions[self._history_limit:]
             if evicted:
@@ -1031,7 +973,7 @@ class HistoryManager:
         agent_name: str = "",
         team_members: str = "",
         pinned: bool = False,
-        metadata: Dict = None,
+        metadata: Optional[Dict] = None,
         context_usage_hint: Optional[int] = None,
     ) -> Dict:
         now = datetime.now()
@@ -1595,8 +1537,8 @@ class HistoryManager:
             if snap and snap not in group["_snapshots"]:
                 group["_snapshots"].add(snap)
                 for rec in parse_team_members_snapshot(snap):
-                    key = (rec["agent_name"], rec["window_id"], rec["model_profile"])
-                    group["_snapshot_members"].setdefault(key, rec)
+                    # 历史列表按角色和窗口展示，同一窗口切换模型后仍是同一个成员。
+                    group["_snapshot_members"][rec["agent_name"], rec["window_id"]] = None
 
         # 为每个团队组填充 preview（团队首问，仍按 run_id 查，跨 project 组共享）
         for (run_id, _project), group in team_groups.items():
@@ -1610,48 +1552,29 @@ class HistoryManager:
             #    member_count 与展开区行数一致（F3 手动成员可见）。
             # member_count 语义 = 成员数：同角色异 wid 各算 1（T3 决策）。
             del group["_snapshots"]
-            snap_members = group.pop("_snapshot_members").values()
+            snap_members = group.pop("_snapshot_members")
             unbound = group.pop("_member_index")
-            represented = set(unbound)
-            for rec in snap_members:
-                if not rec["window_id"]:
-                    continue
-                agent = rec["agent_name"]
-                represented.add(agent)
-                # 一个真实会话只能补一次窗口 ID，后续同名窗口独立展示。
-                index = unbound.pop(agent, None)
-                if index is not None:
-                    group["members"][index]["window_id"] = rec["window_id"]
-                else:
-                    group["members"].append(
-                        {
-                            "agent_name": agent,
-                            "window_id": rec["window_id"],
-                            "session_id": "",
-                            "title": "",
-                            "last_time": "",
-                            "saved_at": "",
-                            "team_run_id": run_id,
-                        }
-                    )
-            for rec in snap_members:
-                if rec["window_id"]:
-                    continue
-                name = rec["agent_name"]
-                group["agent_names"][name] = None
-                if name not in represented:
-                    represented.add(name)
-                    group["members"].append(
-                        {
-                            "agent_name": name,
-                            "window_id": "",
-                            "session_id": "",
-                            "title": "",
-                            "last_time": "",
-                            "saved_at": "",
-                            "team_run_id": run_id,
-                        }
-                    )
+            # 先绑定窗口，再补仅有角色名的旧格式，避免同一人显示两次。
+            for with_window in (True, False):
+                for name, window_id in snap_members:
+                    if bool(window_id) != with_window or (not window_id and name in group["agent_names"]):
+                        continue
+                    group["agent_names"][name] = None
+                    index = unbound.pop(name, None)
+                    if index is not None:
+                        group["members"][index]["window_id"] = window_id
+                    else:
+                        group["members"].append(
+                            {
+                                "agent_name": name,
+                                "window_id": window_id,
+                                "session_id": "",
+                                "title": "",
+                                "last_time": "",
+                                "saved_at": "",
+                                "team_run_id": run_id,
+                            }
+                        )
             group["agent_names"] = list(group["agent_names"])
             group["member_count"] = len(group["members"])
             result.append(group)
@@ -3042,6 +2965,8 @@ class HistoryManager:
                     return results
                 window = self.get_session_message_window(sid, before_index=before_index, limit=page_size)
                 for message in reversed(window.get("messages") or []):
+                    if is_cancelled and is_cancelled():
+                        return results
                     hit = make_hit(sid, message.get("message_index"), message.get("message_id"), message, needle)
                     if hit:
                         results.append(hit)

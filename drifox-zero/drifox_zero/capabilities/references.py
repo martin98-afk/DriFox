@@ -5,10 +5,12 @@ from __future__ import annotations
 import threading
 import weakref
 from concurrent.futures import Future
+from contextlib import ExitStack
 from dataclasses import fields, is_dataclass
 from enum import Enum
+from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
+from types import FunctionType, SimpleNamespace
 from typing import cast
 from uuid import uuid4
 
@@ -65,9 +67,12 @@ class RemoteCall:
         self.release = weakref.finalize(self, table.release, key)
 
     def __call__(self, *args, **kwargs):
+        return self._invoke("", *args, **kwargs)
+
+    def _invoke(self, member, /, *args, **kwargs):
         if self.check:
             self.check()
-        return self.table.invoke(self.key, "", args, kwargs, self.check, self.notify)
+        return self.table.invoke(self.key, member, args, kwargs, self.check, self.notify)
 
 
 class Signal:
@@ -78,12 +83,18 @@ class Signal:
 
     def connect(self, callback):
         stop = self.target._invoke(self.name, notification(callback))
-        self.slots[callback] = stop
+        try:
+            self.slots.setdefault(callback, []).append(stop)
+        except BaseException:
+            stop()
+            raise
         return callback
 
     def disconnect(self, callback):
-        if stop := self.slots.pop(callback, None):
-            stop()
+        # 同一槽可重复连接，任一退订失败也要继续释放其余连接。
+        with ExitStack() as cleanup:
+            for stop in self.slots.pop(callback, ()):
+                cleanup.callback(stop)
 
 
 class Interface:
@@ -91,20 +102,16 @@ class Interface:
 
     def __init__(self, table, key, contract, check):
         self._call = RemoteCall(table, key, False, check)
+        self._invoke = self._call._invoke
         self._methods = frozenset(contract.get("methods", ()))
         for name in contract.get("signals", ()):
             setattr(self, name, Signal(self, name))
         for name, members in contract.get("children", {}).items():
             setattr(self, name, SimpleNamespace(**{m: self._method(f"{name}.{m}") for m in members}))
 
-    def _invoke(self, name, *args, **kwargs):
-        target = self._call
-        if target.check:
-            target.check()
-        return target.table.invoke(target.key, name, args, kwargs, target.check)
-
     def _method(self, name):
-        return lambda *a, **kw: self._invoke(name, *a, **kw)
+        # 子接口的方法只持有远端调用句柄，避免与父接口互相引用。
+        return partial(self._invoke, name)
 
     def __getattr__(self, name):
         if name not in self._methods:
@@ -112,10 +119,16 @@ class Interface:
         return self._method(name)
 
 
+def _check_key(check):
+    # 普通函数本身按身份比较，不另存整数。其它可调用对象可能自定义相等性或不可哈希。
+    return check if type(check) is FunctionType else id(check)
+
+
 class References:
     def __init__(self, channel):
         self.channel = channel
         self.entries = {}
+        self._by_check: dict[object, str | set[str]] = {}
         self.identities = {}
         self.proxies = weakref.WeakValueDictionary()
         self.lock = threading.RLock()
@@ -149,7 +162,17 @@ class References:
     def drop(self, key):
         with self.lock:
             entry = self.entries.pop(key, None)
-            if entry is not None and entry[2]:
+            if entry is None:
+                return
+            owner = _check_key(entry[1])
+            keys = self._by_check[owner]
+            if isinstance(keys, str):
+                del self._by_check[owner]
+            else:
+                keys.remove(key)
+                if len(keys) == 1:
+                    self._by_check[owner] = next(iter(keys))
+            if entry[2]:
                 identity = self.identities[id(entry[0])]
                 identity[1].discard(key)
                 if not identity[1] and identity[2] is None:
@@ -157,13 +180,17 @@ class References:
 
     def discard(self, check):
         with self.lock:
-            for key, entry in tuple(self.entries.items()):
-                if entry[1] is check:
+            keys = self._by_check.get(_check_key(check))
+            if isinstance(keys, str):
+                self.drop(keys)
+            elif keys:
+                for key in tuple(keys):
                     self.drop(key)
 
     def clear(self):
         with self.lock:
             self.entries.clear()
+            self._by_check.clear()
             self.identities.clear()
 
     def invoke(self, key, member, args, kwargs, check, notify=False):
@@ -194,8 +221,14 @@ class References:
                     signal.disconnect(callback)
 
                 scope = getattr(check, "scope", None)
-                stop = scope.on_dispose(disconnect) if scope is not None else disconnect
-                return self.encode(stop, check)
+                stop = disconnect
+                try:
+                    if scope is not None:
+                        stop = scope.on_dispose(disconnect)
+                    return self.encode(stop, check)
+                except BaseException:
+                    stop()
+                    raise
             if member in interface.get("methods", ()):
                 target = getattr(target, member)
             else:
@@ -247,7 +280,11 @@ class References:
                 return {f.name: pack(getattr(obj, f.name)) for f in fields(obj) if not f.name.startswith("_")}
             raise TypeError(f"未声明的数据类型 {type(obj).__name__}")
 
-        payload = pack(value, interface, result)
+        try:
+            payload = pack(value, interface, result)
+        finally:
+            # 递归闭包也持有待提交引用。即使中途失败也要解除自引用，不能等循环 GC。
+            del pack
         if staged:
             with self.lock:
                 # 不借用对象相等性。即使两个对象的值相等，调用也应到达各自实例。
@@ -256,6 +293,16 @@ class References:
                     handles.add(ref["key"])
                     ref["identity"] = token
                 self.entries.update(staged)
+                # entries 持有 check，最后一个键移除前其对象标识不会被复用。
+                # 单操作不建集合，出现第二个引用时才扩展。
+                owner = _check_key(check)
+                keys = self._by_check.get(owner)
+                if keys is None:
+                    self._by_check[owner] = next(iter(staged)) if len(staged) == 1 else set(staged)
+                elif isinstance(keys, str):
+                    self._by_check[owner] = {keys, *staged}
+                else:
+                    keys.update(staged)
         return payload
 
     def decode(self, value, check=None):
@@ -267,12 +314,17 @@ class References:
             tag = obj.get(_TAG)
             if tag == "ref":
                 if api := obj.get("interface"):
-                    token = (obj["identity"], check)
-                    if proxy := self.proxies.get(token):
+                    token = (obj["identity"], _check_key(check))
+                    with self.lock:
+                        proxy = self.proxies.get(token)
+                        if proxy is None:
+                            proxy = Interface(self, obj["key"], api, check)
+                            proxy._identity = obj["identity"]
+                            self.proxies[token] = proxy
+                            return proxy
+                    # 同一消息重复解码时仍在使用原键，只释放对端新建的多余引用。
+                    if proxy._call.key != obj["key"]:
                         self.release(obj["key"])
-                        return proxy
-                    self.proxies[token] = proxy = Interface(self, obj["key"], api, check)
-                    proxy._identity = obj["identity"]
                     return proxy
                 return RemoteCall(self, obj["key"], obj["notify"], check)
             if tag == "pairs":
@@ -281,4 +333,7 @@ class References:
                 return (tuple if tag == "tuple" else set)(unpack(v) for v in obj["values"])
             return {k: unpack(v) for k, v in obj.items()}
 
-        return unpack(value)
+        try:
+            return unpack(value)
+        finally:
+            del unpack

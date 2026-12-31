@@ -47,6 +47,12 @@
     }
   },
   "reload_paths": {
+    "conversation_hooks.py": [
+      "services"
+    ],
+    "tool_hooks.py": [
+      "services"
+    ],
     "contracts": [
       "services"
     ],

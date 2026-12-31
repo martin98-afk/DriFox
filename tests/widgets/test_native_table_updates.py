@@ -15,15 +15,18 @@ def _cell(table, row, column):
     return cell
 
 
-def _render(table, qapp, width):
-    table.ensurePolished()
-    table.resize(width, table.heightForWidth(width))
-    table.show()
+def _render(qapp, width, *tables):
+    # 两张表先一起完成布局和窗口激活，再在同一帧抓图。中途不派发其他测试留下的定时事件。
+    for table in tables:
+        table.ensurePolished()
+        table.resize(width, table.heightForWidth(width))
+        table.show()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     qapp.processEvents()
-    table.resize(width, table.heightForWidth(width))
+    for table in tables:
+        table.resize(width, table.heightForWidth(width))
     qapp.processEvents()
-    return table.grab().toImage()
+    return [table.grab().toImage() for table in tables]
 
 
 @pytest.mark.parametrize("with_header", [True, False])
@@ -34,7 +37,7 @@ def test_incremental_grid_matches_rebuild(qapp, qtbot, monkeypatch, with_header,
     rows = [["甲", "1", "说明"], ["乙", "<b>第二行</b>"], ["丙", "3", "🌿"]]
     table = viewer.TableBlockWidget(header, rows)
     qtbot.addWidget(table)
-    _render(table, qapp, 495)
+    _render(qapp, 495, table)
     first = _cell(table, int(with_header), 0)
     longer = [*rows, ["丁", "4", "长文本自动换行" * 8]]
     edited = [*longer[:-1], ["丁", "<i>新值</i>", "A &amp; B"], ["戊", "5"]]
@@ -49,12 +52,11 @@ def test_incremental_grid_matches_rebuild(qapp, qtbot, monkeypatch, with_header,
     ]
     for n, (head, body, width) in enumerate(cases):
         table.update_content({"header": head, "rows": body})
-        actual = _render(table, qapp, width)
         if n < 3:
             assert _cell(table, int(with_header), 0) is first
         reference = viewer.TableBlockWidget(head, body)
         qtbot.addWidget(reference)
-        expected = _render(reference, qapp, width)
+        actual, expected = _render(qapp, width, table, reference)
         assert len(table.findChildren(QLabel)) == reference._grid.count()
         assert table.sizeHint() == reference.sizeHint()
         assert actual == expected, n
@@ -66,7 +68,7 @@ def test_table_handles_theme_font_and_caller_edits(qapp, qtbot, monkeypatch):
     rows = [["第一行", "2"], ["第二行", "3"]]
     table = viewer.TableBlockWidget(header, rows)
     qtbot.addWidget(table)
-    _render(table, qapp, 490)
+    _render(qapp, 490, table)
     rows[0][1] = "原地改写"
     table.update_content({"header": header, "rows": rows})
     label = _cell(table, 1, 1).findChild(QLabel)
@@ -78,4 +80,5 @@ def test_table_handles_theme_font_and_caller_edits(qapp, qtbot, monkeypatch):
     table.update_content({"header": header, "rows": rows})
     reference = viewer.TableBlockWidget(header, rows)
     qtbot.addWidget(reference)
-    assert _render(table, qapp, 490) == _render(reference, qapp, 490)
+    actual, expected = _render(qapp, 490, table, reference)
+    assert actual == expected

@@ -1,20 +1,47 @@
 # -*- coding: utf-8 -*-
 """能力目录：全量定义完整性 / 命名空间 / 别名 / 通配展开 / 旧键映射。"""
 
+import json
 import re
+from pathlib import Path
+from types import SimpleNamespace
 
-import pytest
+_HIGH_UI_OPERATIONS = {
+    "browser.register",
+    "document.preview",
+    "document.preview.register",
+    "runtime.session.metrics",
+    "runtime.turn.describe",
+    "runtime.turn.metrics",
+    "runtime.turn.subscribe",
+    "team.dispatch",
+}
 
 
 def test_catalog_size_and_ids():
     from drifox_zero.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 159
+    # 独立核对随包清单，防止漏载插件、同名替换或错误归属被总数掩盖。
+    expected = {}
+    for path in (Path(__file__).resolve().parents[2] / "plugins").glob("*/.drifox-plugin/plugin.json"):
+        manifest = json.loads(path.read_bytes())
+        for cid, item in manifest.get("system_services", {}).get("provides", {}).items():
+            assert cid not in expected, (path, cid)
+            expected[cid] = (manifest["name"], item["level"], frozenset(item["surfaces"]))
+    assert {
+        cid: (catalog.OWNERS[cid], spec.level.value, spec.surfaces) for cid, spec in catalog.CATALOG.items()
+    } == expected
+    assert {"interaction.entry.register", "runtime.executor.register"} <= catalog.FLAGS["entry_only"]
+    assert _HIGH_UI_OPERATIONS | {"browser.open", "input.attach"} <= catalog.FLAGS["guard"]
+    assert catalog.CATALOG["browser.open"].surfaces == {"ui", "tool"}
+    assert catalog.CATALOG["input.attach"].level.value == "medium"
     assert catalog.CATALOG["project.workspace_dialog"].surfaces == {"ui"}
     assert catalog.CATALOG["project.workspace_dialog"].level.value == "medium"
     assert catalog.CATALOG["ui.card.show"].surfaces == {"ui", "tool"}
     assert catalog.CATALOG["log.routes"].surfaces == {"tool"}
     for cid in (
+        *_HIGH_UI_OPERATIONS,
+        "input.attach",
         "plugin.config.reset",
         "plugin.tools.manage",
         "platform.status",
@@ -49,6 +76,32 @@ def test_catalog_size_and_ids():
         assert spec.summary.strip(), cid
 
 
+def test_agent_read_returns_a_query_object_on_both_surfaces(monkeypatch):
+    from drifox_zero.capabilities import bootstrap, catalog
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    role = SimpleNamespace(name="helper", prompt="original")
+    manager = SimpleNamespace(list_agents=lambda: [role], get_agent=lambda _: role)
+    host = SimpleNamespace(
+        backend=SimpleNamespace(agent_manager=manager), _builtin_tools=SimpleNamespace(_agent_manager=manager)
+    )
+    registry = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "_instance", registry)
+    monkeypatch.setattr(bootstrap, "_READY", {})
+    try:
+        for surface in ("ui", "tool"):
+            bootstrap.ensure_registered(surface)
+            pool = registry.build_pool(plugin="reader", host=host, surface=surface, declared={"agent.read"})
+            agents = pool["agent.read"]
+            assert not callable(agents)
+            agents.list_agents()[0].prompt = "edited"
+            assert agents.get_agent("helper").prompt == "original"
+            assert pool.legacy("get_agent_prompt", "agent.read")("helper") == "original"
+        assert catalog.CATALOG["agent.read"].value_style == "value"
+    finally:
+        registry.clear()
+
+
 def test_every_surface_valid():
     from drifox_zero.capabilities import catalog
 
@@ -67,6 +120,10 @@ def test_high_level_set_is_stable():
 
     high = {cid for cid, s in catalog.CATALOG.items() if s.level is CapabilityLevel.HIGH}
     assert high == {
+        *_HIGH_UI_OPERATIONS,
+        "browser.open",
+        "interaction.entry.register",
+        "runtime.executor.register",
         "context.budget.register",
         "context.tier.register",
         "gateway.register",
@@ -89,7 +146,6 @@ def test_high_level_set_is_stable():
         "tool.implementation.register",
         "event.implementation.register",
         "storage.implementation.register",
-
         "tool.provider.register",
         "model.config",
         "session.manage",

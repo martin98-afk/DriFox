@@ -47,29 +47,32 @@ def install_event_guard(app: QObject, kind: int, guard: QObject) -> None:
 
 def observe_events(app: QObject, kinds: Iterable[int], observer: QObject) -> Callable[[], None]:
     """复用应用级过滤器。弱引用不延长窗口寿命，显式停止与 Qt 析构均可注销。"""
+    from ..dispatch import _OwnerCleanup
+
     # 回调只持有订阅表，不保活窗口和路由。
     observers = _router(app).observers
-    target = ref(observer)
     events = frozenset(kinds)
-    active = True
 
     def observe(obj, event):
-        guard = target()
-        return active and guard is not None and guard.eventFilter(obj, event)
+        guard = target() if target is not None else None
+        return guard is not None and guard.eventFilter(obj, event)
 
-    def remove():
-        nonlocal active
-        if not active:
+    def remove(_=None):
+        nonlocal target
+        if target is None:
             return
-        active = False
+        target = None
         for kind in events:
-            rest = tuple(handler for handler in observers[kind] if handler is not observe)
+            # 退出时路由表可能已先于观察者被清空，仍要继续清理其余事件。
+            rest = tuple(handler for handler in observers.get(kind, ()) if handler is not observe)
             if rest:
                 observers[kind] = rest
             else:
-                del observers[kind]
+                observers.pop(kind, None)
 
+    # 父窗口整体延迟销毁时，子对象的 Python 包装可能早于 Qt 销毁信号释放。
+    target = ref(observer, remove)
     for kind in events:
         observers[kind] = (observe, *observers.get(kind, ()))
-    observer.destroyed.connect(remove)
+    _OwnerCleanup(observer, remove)
     return remove

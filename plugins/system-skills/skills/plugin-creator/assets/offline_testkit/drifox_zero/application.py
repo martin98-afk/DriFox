@@ -39,7 +39,10 @@ def _require_engine(frame):
 
 
 def _consumer(frame) -> str:
-    namespace = frame.f_globals
+    return _module_owner(frame.f_globals)
+
+
+def _module_owner(namespace) -> str:
     module = namespace.get("__name__", "")
     parts = module.split(".")
     loaded = sys.modules.get(module)

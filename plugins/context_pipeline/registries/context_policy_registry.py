@@ -37,7 +37,7 @@ class PipelineLayout:
         if isinstance(raw, str):
             try:
                 raw = json.loads(raw)
-            except (json.JSONDecodeError, TypeError):
+            except json.JSONDecodeError, TypeError:
                 raw = {}
         if not isinstance(raw, dict):
             return cls()
@@ -59,31 +59,41 @@ class PipelinePlan:
     resolvers: dict
 
 
+def component_snapshot_key(component):
+    """预算或处理层未提供稳定可哈希值时，只让本次投影跳过缓存。"""
+    try:
+        getter = getattr(component, "snapshot_key", None)
+        value = getter() if callable(getter) else None
+        hash(value)
+        return value
+    except Exception:
+        return object()
+
+
 def tier_snapshot_key(chain: list) -> tuple:
     """插件热重载、顺序或处理参数改变时让历史和用量缓存同时失效。"""
-    keys = []
-    for tier in chain:
-        try:
-            getter = getattr(tier, "snapshot_key", None)
-            value = getter() if callable(getter) else None
-            hash(value)
-        except Exception:
-            # 未提供稳定可哈希值时，本次不复用缓存。
-            value = object()
-        keys.append((tier.id, id(tier), value))
-    return tuple(keys)
+    return tuple((tier.id, id(tier), component_snapshot_key(tier)) for tier in chain)
 
 
 def ordered_tiers(chain, order):
-    """只为尚无位置的步骤选择默认插入点，保留用户排好的相对顺序。"""
+    """保留手动顺序，自动步骤按阶段、顺序插到首个更晚阶段之前。"""
     remaining = {tier.id: tier for tier in chain}
-    ordered = [remaining.pop(key) for key in order if key in remaining]
-    for tier in sorted(remaining.values(), key=lambda item: item.order):
+    manual = [remaining.pop(key) for key in order if key in remaining]
+    if not remaining:
+        return manual
+    automatic = sorted(remaining.values(), key=lambda item: (getattr(item, "pipeline_phase", 0), item.order))
+    if not manual:
+        return automatic
+    # 手动步骤的阶段不要求递增。逐个消耗较早的自动步骤，避免每次从头查找插入位置。
+    ordered = []
+    index = 0
+    for tier in manual:
         phase = getattr(tier, "pipeline_phase", 0)
-        index = next(
-            (i for i, other in enumerate(ordered) if getattr(other, "pipeline_phase", 0) > phase), len(ordered)
-        )
-        ordered.insert(index, tier)
+        while index < len(automatic) and getattr(automatic[index], "pipeline_phase", 0) < phase:
+            ordered.append(automatic[index])
+            index += 1
+        ordered.append(tier)
+    ordered.extend(automatic[index:])
     return ordered
 
 
@@ -115,9 +125,7 @@ class ContextPolicyRegistry:
             prev = self._tiers.get(tier.id)
             self._tiers[tier.id] = (tier, source)
         if prev is not None and prev[1] != source:
-            logger.info(
-                f"[ContextPolicyRegistry] tier '{tier.id}' 由 {prev[1] or '内置'} 切换为 {source or '内置'}"
-            )
+            logger.info(f"[ContextPolicyRegistry] tier '{tier.id}' 由 {prev[1] or '内置'} 切换为 {source or '内置'}")
 
     def register_budget_resolver(self, resolver: ContextBudgetResolver, source: str = "") -> None:
         with self._lock:
@@ -159,7 +167,9 @@ class ContextPolicyRegistry:
         from ..dependencies import plugin_config_store
 
         serialized = json.dumps(asdict(layout), ensure_ascii=False)
-        if not plugin_config_store.PluginConfigStore().set_values("system-context", {"context_pipeline_layout": serialized}):
+        if not plugin_config_store.PluginConfigStore().set_values(
+            "system-context", {"context_pipeline_layout": serialized}
+        ):
             return False
         with self._lock:
             self._layout = layout

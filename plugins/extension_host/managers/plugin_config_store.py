@@ -29,13 +29,14 @@ from ..registries.plugin_config_registry import PluginConfigRegistry
 # RLock 因 set_values 的 read-modify-write 需在锁内嵌套调用 _read_raw/_write_raw
 _IO_LOCK = threading.RLock()
 
-# [E7-A] 读盘进程级缓存：键=path，值=(mtime_ns, dict 快照)。
-# 命中免 read_text+json.loads（tier 投影每轮 10~20 次 cfg 读盘的主成本，
-# 键含 mtime：外部改文件自动 miss）。缓存值只读，出缓存一律浅拷贝——
-# set_values 的 read-modify-write 会修改 _read_raw 返回值，不能回写缓存。
-# 容量上限防异常场景膨胀（插件数有限，正常永不触发逐出）。
+# 原子替换可能保留文件时间和长度，缓存还要比较文件身份与状态变更时间。
 _READ_CACHE_MAX = 128
-_read_cache: Dict[Path, tuple[int, Dict[str, Any]]] = {}
+_read_cache: dict[Path, tuple[tuple[int, ...], dict[str, Any]]] = {}
+
+
+def _version(path: Path) -> tuple[int, ...]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 def _read_cache_invalidate(path: Path) -> None:
@@ -89,47 +90,41 @@ class PluginConfigStore:
         return new_path
 
     def _read_raw(self, plugin_name: str) -> Dict[str, Any]:
-        # path 计算放在 try 外：_path 若抛异常，下方 except 的 .corrupt 分支引用
-        # path 会 NameError 穿透（防御性修，R-G1 P3）
+        return self._read_for_update(plugin_name) or {}
+
+    def _read_for_update(self, plugin_name: str) -> dict[str, Any] | None:
+        """未配置返回空字典，无法安全合并时返回 None，避免重写尚未读出的键。"""
         path = self._path(plugin_name)
-        try:
-            with _IO_LOCK:
+        with _IO_LOCK:
+            try:
                 try:
-                    mtime_ns = path.stat().st_mtime_ns
+                    version = _version(path)
                 except FileNotFoundError, NotADirectoryError:
                     _read_cache_invalidate(path)
                     return {}
-                except OSError:
-                    mtime_ns = 0
                 cached = _read_cache.get(path)
-                if cached is not None and cached[0] == mtime_ns and mtime_ns:
-                    return dict(cached[1])
-                if mtime_ns or path.exists():
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                    if isinstance(data, dict):
-                        if mtime_ns == 0:
-                            try:
-                                mtime_ns = path.stat().st_mtime_ns
-                            except OSError:
-                                mtime_ns = 0
-                        _read_cache[path] = (mtime_ns, data)
-                        if len(_read_cache) > _READ_CACHE_MAX:
-                            _read_cache.pop(next(iter(_read_cache)))
-                        return dict(data)
-        except Exception as e:
-            # 半截 JSON（进程被杀/断电）不再无限吞：改名 .corrupt 保留现场供排查，
-            # 之后读取按空处理（回退 schema 默认值），下次写入重建干净文件
-            try:
-                with _IO_LOCK:
-                    _read_cache_invalidate(path)
-                    corrupt = path.with_suffix(".json.corrupt")
-                    if corrupt.exists():
-                        corrupt.unlink()
-                    path.rename(corrupt)
-                logger.warning(f"[PluginConfigStore] {plugin_name} 配置损坏已改名 .corrupt 保留现场: {e}")
-            except OSError:
-                logger.warning(f"[PluginConfigStore] {plugin_name} 配置读取失败（按空处理）: {e}")
-        return {}
+                if cached is not None and cached[0] == version:
+                    return cached[1].copy()
+
+                _read_cache_invalidate(path)
+                try:
+                    data = json.loads(path.read_bytes())
+                except json.JSONDecodeError, UnicodeDecodeError:
+                    # 只有确认读到的坏文件仍在原位才隔离，临时访问错误不能移走有效配置。
+                    if version != _version(path):
+                        raise OSError("读取期间配置已变化，稍后重试") from None
+                    path.replace(path.with_suffix(".json.corrupt"))
+                    logger.warning(f"[PluginConfigStore] {plugin_name} 配置损坏已改名 .corrupt 保留现场")
+                    return {}
+                if not isinstance(data, dict):
+                    raise ValueError("配置根节点必须是对象")
+                _read_cache[path] = (version, data)
+                if len(_read_cache) > _READ_CACHE_MAX:
+                    _read_cache.pop(next(iter(_read_cache)))
+                return data.copy()
+            except (OSError, ValueError, RecursionError) as exc:
+                logger.warning(f"[PluginConfigStore] {plugin_name} 配置读取失败: {exc}")
+                return None
 
     def _write_raw(self, plugin_name: str, data: Dict[str, Any]) -> bool:
         """原子写：先写 .json.tmp 再 os.replace，避免进程被杀/并发写留下半截 JSON"""
@@ -182,9 +177,15 @@ class PluginConfigStore:
         if not stored:
             return ""
         with _IO_LOCK:
-            data = self._read_raw(plugin_name)
+            data = self._read_for_update(plugin_name)
+            if data is None:
+                return stored
+            current = data.get(key)
+            if isinstance(current, str) and current:
+                return current
             data[key] = stored
-            self._write_raw(plugin_name, data)
+            if not self._write_raw(plugin_name, data):
+                return stored
         try:
             store.delete(self._secret_account(plugin_name, key))
         except Exception:  # noqa: BLE001 - 删失败静默：条目已无人读取，无害
@@ -278,31 +279,39 @@ class PluginConfigStore:
         残留条目（失败静默，无害）。
         """
         schema = self._schema(plugin_name)
-        plain_vals: Dict[str, Any] = {}
-        secret_keys = []
-        for key, val in values.items():
-            plain_vals[key] = val
-            field = schema.get_field(key) if schema else None
-            if self._is_secret_field(field):
-                secret_keys.append(key)
-
-        for key in secret_keys:
-            store = self._secret_store()
-            if store is None or not store.available:
-                break
-            try:
-                store.delete(self._secret_account(plugin_name, key))
-            except Exception:  # noqa: BLE001 - 清理失败不影响本次写入
-                pass
-
-        with _IO_LOCK:  # read-modify-write 整体互斥，防并发互相覆盖
-            raw = self._read_raw(plugin_name)
-            for key, val in plain_vals.items():
-                if val is None or val == "":
-                    raw.pop(key, None)
+        with _IO_LOCK:
+            raw = self._read_for_update(plugin_name)
+            if raw is None:
+                return False
+            changed = not raw
+            for key, value in values.items():
+                if value is None or value == "":
+                    if key in raw:
+                        del raw[key]
+                        changed = True
                 else:
-                    raw[key] = val
-            return self._write_raw(plugin_name, raw)
+                    # JSON 的 true 和 1 在 Python 中相等；嵌套对象不按浅层相等跳过。
+                    current = raw.get(key)
+                    if type(value) in (str, bool, int) and type(current) is type(value) and current == value:
+                        continue
+                    raw[key] = value
+                    changed = True
+            if changed and not self._write_raw(plugin_name, raw):
+                return False
+
+        # 只有持久化成功后才能清理旧记录。
+        if schema:
+            for key in values:
+                if not self._is_secret_field(schema.get_field(key)):
+                    continue
+                store = self._secret_store()
+                if store is None or not store.available:
+                    break
+                try:
+                    store.delete(self._secret_account(plugin_name, key))
+                except Exception:
+                    pass
+        return True
 
     def reset(self, plugin_name: str) -> bool:
         """删除存储文件（全部回默认）"""
@@ -329,10 +338,8 @@ class PluginConfigStore:
         if not legacy.exists():
             return False
         target = self._path(plugin_name)
-        if target.exists():
-            existing = self._read_raw(plugin_name)
-            if existing:
-                return False
+        if target.exists() and self._read_for_update(plugin_name) != {}:
+            return False
         try:
             data = json.loads(legacy.read_text(encoding="utf-8"))
         except Exception as e:

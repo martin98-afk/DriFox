@@ -132,13 +132,14 @@ class _APIStream:
 class APIHistoryManager:
     """API 专用历史管理器 - 固化到 SQLite"""
 
-    def __init__(self, ui_history_manager):
-        self._ui_history_manager = ui_history_manager
+    def __init__(self, ui_history_manager=None, *, preload=True):
+        # 兼容原有构造参数。API 只使用存储端口，不能让窗口随 HTTP 服务常驻。
         self._history_port = None
         self._session_store = None
         self._init_sqlite()
         self._api_sessions: List[Dict[str, Any]] = []
-        self._load_from_sqlite()
+        if preload:
+            self._load_from_sqlite()
 
     def _init_sqlite(self):
         """初始化 SQLite 存储（经 backend 门面获取活跃引擎，行为等价 SessionStore）"""
@@ -234,29 +235,42 @@ class APIHistoryManager:
     def get_history_list(self) -> List[Dict]:
         return sorted(self._api_sessions, key=lambda x: x.get("last_time", ""), reverse=True)
 
+    def get_session_header(self, session_id: str) -> Optional[Dict]:
+        """流式请求只确认会话存在。后端会自行载入正文。"""
+        store = self._session_store
+        if store is not None:
+            header = getattr(store, "get_session_header", None)
+            if callable(header):
+                try:
+                    return header(session_id)
+                except (AttributeError, NotImplementedError):
+                    pass  # 旧存储插件可能仅由代理声明了可选接口
+            return store.get_session(session_id)
+        return next((row for row in self._api_sessions if row.get("session_id") == session_id), None)
+
     def get_session_by_session_id(self, session_id: str) -> Optional[Dict]:
-        for s in self._api_sessions:
-            if s.get("session_id") == session_id:
-                # 💡 轻量模式：messages 为空时从 SQLite 懒回源全量（同 HistoryManager 模式）
-                if not s.get("messages") and self._session_store and self._session_store.is_initialized:
-                    full = self._session_store.get_session(session_id)
-                    if full:
-                        messages = self._full_messages(session_id, full.get("messages", []))
-                        s["messages"] = messages
-                        s["message_count"] = full.get("message_count", len(messages))
-                        # system_prompt 轻量列表不加载（None 哨兵），借全量查询回填
-                        if s.get("system_prompt") is None:
-                            s["system_prompt"] = full.get("system_prompt", "")
-                result = self._materialize_session_messages(s)
-                self._revive_session_images(result)
-                return result
-        if self._session_store and self._session_store.is_initialized:
-            s = self._session_store.get_session(session_id)
-            if s is not None:
-                s["messages"] = self._full_messages(session_id, s.get("messages", []))
-                self._revive_session_images(s)
-            return s
-        return None
+        """按 ID 查询最新会话，避免为详情刷新整个列表或常驻图片和历史消息。"""
+        store = self._session_store
+        if store is not None:
+            reader = getattr(store, "get_full_session", None)
+            if callable(reader):
+                try:
+                    record = reader(session_id)
+                except (AttributeError, NotImplementedError):
+                    pass
+                else:
+                    if record is not None:
+                        self._revive_session_images(record)
+                    return record
+            record = store.get_session(session_id)
+            if record is not None:
+                record["messages"] = self._full_messages(session_id, record.get("messages", []))
+        else:
+            row = self.get_session_header(session_id)
+            record = self._materialize_session_messages(row) if row is not None else None
+        if record is not None:
+            self._revive_session_images(record)
+        return record
 
     def _full_messages(self, session_id: str, messages: List[Dict]) -> List[Dict]:
         """读取含剥离字段的完整消息；存储不支持完整读时按 extras 表补回。"""
@@ -274,25 +288,15 @@ class APIHistoryManager:
         return messages
 
     def get_session_by_index(self, idx: int) -> Optional[List[Dict]]:
-        if 0 <= idx < len(self._api_sessions):
-            session = self._api_sessions[idx]
-            # 💡 轻量模式：messages 为空时按 session_id 委托懒回源（同 HistoryManager）
-            if not session.get("messages"):
-                session_id = session.get("session_id")
-                if session_id:
-                    full_session = self.get_session_by_session_id(session_id)
-                    if full_session:
-                        session = full_session
-            from ..dependencies import session_files
-
-            try:
-                record = self._materialize_session_messages(session)
-                msgs = session_files.revive_vision_image_refs(record["messages"])
-            except Exception as e:  # noqa: BLE001 — revive 失败按原消息
-                logger.warning(f"[APIHistoryManager] revive 失败: {e}")
-                msgs = session.get("messages", [])
-            return msgs
-        return None
+        if not 0 <= idx < len(self._api_sessions):
+            return None
+        row = self._api_sessions[idx]
+        if not row.get("messages") and (sid := row.get("session_id")):
+            session = self.get_session_by_session_id(sid)
+            return session.get("messages", []) if session is not None else None
+        record = self._materialize_session_messages(row)
+        self._revive_session_images(record)
+        return record["messages"]
 
     def find_index_by_session_id(self, session_id: str) -> int:
         for i, s in enumerate(self._api_sessions):
@@ -371,7 +375,7 @@ class APISessionHandler:
         self._closed = False
         # API 列表保留独立投影，桌面写操作由后端历史服务处理。
         self._api_history_manager: Optional[APIHistoryManager] = None
-        self._api_history_manager_widget_id: Optional[int] = None
+        self._history_lock = threading.Lock()
 
     # ========== 窗口 / 历史 ==========
 
@@ -387,25 +391,32 @@ class APISessionHandler:
             return None
         return w
 
-    def _get_api_history_manager(self) -> APIHistoryManager:
-        """惰性获取 APIHistoryManager：首次调用或活跃窗口切换时重建（按 widget id 缓存）。
+    def public_model_config(self) -> dict:
+        """只在主线程查询当前窗口，避免向 HTTP 客户端透传自定义请求头等私有配置。"""
 
-        APIHistoryManager 跨窗口共享同一个 API 通道的列表投影。
-        UI history_manager 仅在窗口切换时重新包装一次；provider 返回 None 时保留上次包装。
-        """
-        w = self._current_widget()
-        wid = id(w) if w is not None else None
-        if self._api_history_manager is None or self._api_history_manager_widget_id != wid:
-            ui_hm = getattr(w, 'history_manager', None) if w is not None else None
-            try:
-                self._api_history_manager = APIHistoryManager(ui_hm)
-                self._api_history_manager_widget_id = wid
-            except Exception as e:
-                logger.error(f"[APISessionHandler] APIHistoryManager 初始化失败: {e}")
-                if self._api_history_manager is None:
-                    self._api_history_manager = APIHistoryManager(None)
-                self._api_history_manager_widget_id = wid
-        return self._api_history_manager
+        def read():
+            widget = self._current_widget()
+            if widget is None:
+                return {}
+            cfg = widget._get_current_model_config() or {}
+            fields = (
+                "provider", "provider_name", "config_id", "model", "模型名称", "温度", "最大令牌数",
+                "上下文窗口", "思考模式", "思考等级", "思考预算", "temperature", "max_tokens", "top_p",
+            )
+            public = {key: cfg[key] for key in fields if isinstance(cfg.get(key), (str, int, float, bool))}
+            key = cfg.get("API_KEY")
+            if key:
+                public["API_KEY"] = "***" + (key[-4:] if isinstance(key, str) and len(key) > 4 else "")
+            return public
+
+        return self._on_main(read)
+
+    def _get_api_history_manager(self) -> APIHistoryManager:
+        """会话历史独立于前台窗口。HTTP 线程不查询或保留 Qt 对象。"""
+        with self._history_lock:
+            if self._api_history_manager is None:
+                self._api_history_manager = APIHistoryManager(preload=False)
+            return self._api_history_manager
 
     @property
     def session_manager(self):
@@ -473,48 +484,22 @@ class APISessionHandler:
 
     # ========== 历史查询 / 会话管理 ==========
 
-    def _reload_history(self) -> None:
-        hm = self.history_manager
-        if hm is not None:
-            try:
-                hm._load_from_sqlite()
-            except Exception as exc:  # noqa: BLE001
-                logger.debug(f"[GatewayLocal] API 历史刷新失败: {exc}")
-
     def _session_record(self, session_id: str) -> Optional[Dict[str, Any]]:
-        hm = self.history_manager
-        if not hm:
-            return None
-        # 会话消息由 ChatBackend 直接落库，读前刷新轻量列表，避免用旧消息副本续聊。
-        self._reload_history()
-        return hm.get_session_by_session_id(session_id)
+        return self.history_manager.get_session_header(session_id)
 
     def list_sessions(self) -> List[Dict[str, Any]]:
         try:
-            if self.history_manager:
-                # 会话由 ChatBackend 保存，内存列表可能滞后一轮，先刷新再列。
-                self._reload_history()
-                sessions = self.history_manager.get_history_list()
-                return [
-                    {
-                        "id": s.get("session_id", ""),
-                        "title": s.get("title", "未命名"),
-                        "created_at": s.get("created_at", ""),
-                        "updated_at": s.get("last_time") or s.get("updated_at", ""),
-                        "message_count": s.get("message_count", 0),
-                    }
-                    for s in sessions
-                ]
-            sessions = self.session_manager.list_sessions()
+            manager = self.history_manager
+            manager._load_from_sqlite()
             return [
                 {
-                    "id": s.id,
-                    "title": s.topic_summary or s.name or "未命名",
-                    "created_at": s.created_at,
-                    "updated_at": s.last_updated,
-                    "message_count": len(s.messages),
+                    "id": s.get("session_id", ""),
+                    "title": s.get("title", "未命名"),
+                    "created_at": s.get("created_at", ""),
+                    "updated_at": s.get("last_time") or s.get("updated_at", ""),
+                    "message_count": s.get("message_count", 0),
                 }
-                for s in sessions
+                for s in manager.get_history_list()
             ]
         except Exception as e:
             logger.error(f"[GatewayLocal] list_sessions 失败: {e}")
@@ -522,21 +507,7 @@ class APISessionHandler:
 
     def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
         try:
-            if self.history_manager:
-                session_data = self._session_record(session_id)
-                if session_data:
-                    return session_data
-            if self.history_manager:
-                idx = self.history_manager.find_index_by_session_id(session_id)
-                if idx >= 0:
-                    session_data = self.history_manager.get_session_by_index(idx)
-                    if session_data:
-                        return {
-                            "id": session_id,
-                            "title": self.history_manager.get_current_title(idx),
-                            "messages": session_data,
-                        }
-            return None
+            return self.history_manager.get_session_by_session_id(session_id)
         except Exception as e:
             logger.error(f"[GatewayLocal] get_session 失败: {e}")
             return None
@@ -795,8 +766,7 @@ class APISessionHandler:
     async def chat_stream(self, session_id: str, message: str, context_params=None) -> AsyncGenerator[str, None]:
         stream_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
-        record = self._session_record(session_id)
-        if not record:
+        if not await asyncio.to_thread(self._session_record, session_id):
             yield _sse({"error": f"会话 {session_id} 不存在"})
             return
         stream = _APIStream(stream_id, session_id, loop)

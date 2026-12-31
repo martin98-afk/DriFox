@@ -33,6 +33,9 @@ class BuiltinTools:
     for every tool method.
     """
 
+    _mcp_lock = RLock()
+    _closed = False
+
     def __init__(self, homepage=None, workdir: str | None = None):
         super().__init__()
         self.homepage = homepage
@@ -92,7 +95,7 @@ class BuiltinTools:
         （调用方自行处理），不再无条件付出 mcp SDK import 成本。单例加载后
         后续访问短路，幂等。
         """
-        if self._mcp_manager is None:
+        if self._mcp_manager is None and not self._closed:
             try:
                 from ..dependencies import base_settings
                 from ..dependencies import extensions_manager
@@ -106,8 +109,12 @@ class BuiltinTools:
                 pass
             from .mcp_tools import MCPClientManager
 
-            self._mcp_manager = MCPClientManager.get_instance()
-            self._mcp_manager.acquire()
+            # 读配置期间窗口可能已关闭，或并发调用已取得同一份共享连接。
+            with self._mcp_lock:
+                if self._mcp_manager is None and not self._closed:
+                    manager = MCPClientManager.get_instance()
+                    manager.acquire()
+                    self._mcp_manager = manager
         return self._mcp_manager
 
     @property
@@ -174,14 +181,15 @@ class BuiltinTools:
         self._team_agent_name = agent_name
 
     def cleanup(self):
-        """
-        彻底清理 BuiltinTools 的所有缓存，防止内存泄漏。
-        应该在对话结束后或切换会话时调用。
-        """
-        # 释放 MCP 引用（引用计数归零时才真正断开）；惰性加载后可能从未
-        # acquire（未配置 MCP），None 检查保持 acquire/release 配对平衡
-        if self._mcp_manager is not None:
-            self._mcp_manager.release()
+        """关闭窗口后仅释放已借用的 MCP 引用。断开连接可能阻塞，不能持锁等待。"""
+        with self._mcp_lock:
+            self._closed = True
+            manager, self._mcp_manager = self._mcp_manager, None
+        # 工具的异步回调可能继续持有此对象，断开其到窗口和后端的引用。
+        self.homepage = self._tool_resources = self._agent_manager = self._memory_manager = None
+        self._get_llm_config = self._get_session_messages = self._set_stage_callback = None
+        if manager is not None:
+            manager.release()
 
     def set_memory_manager(self, memory_manager):
         self._memory_manager = memory_manager
@@ -211,8 +219,6 @@ class BuiltinTools:
         logger.info(f"[BuiltinTools] Workdir updated to: {self.workdir}")
 
 
-
-
 # Tool schema definitions - keep separate from class
 # Each tool module can provide its own schema in the future
 
@@ -240,63 +246,50 @@ _startup_scan = None
 _scan_lock = RLock()
 
 
-def startup_tool_steps():
-    """桌面冷启动分片注册。同步消费者提前到达时接管同一迭代器，避免重复执行入口。"""
-    global _startup_scan, _plugin_tools_loaded, _plugin_tools_last_fail_ts
+def _register_plugin_tools():
     from ..loaders.plugin_tool_loader import _load_steps, ensure_plugin_tool_watcher
 
+    yield from _load_steps({})
+    ensure_plugin_tool_watcher()
+
+
+def startup_tool_steps():
+    """桌面分片和同步请求接力同一轮扫描。注册回调重入时不能再次执行入口。"""
+    global _startup_scan, _plugin_tools_loaded, _plugin_tools_last_fail_ts
     with _scan_lock:
         if _plugin_tools_loaded:
             return
         if _startup_scan is None:
-            _startup_scan = _load_steps({})
+            if (
+                _plugin_tools_last_fail_ts
+                and time.monotonic() - _plugin_tools_last_fail_ts < _PLUGIN_TOOLS_RETRY_INTERVAL
+            ):
+                return
+            _startup_scan = _register_plugin_tools()
         scan = _startup_scan
     while True:
         with _scan_lock:
-            if _startup_scan is not scan or scan.gi_running:
+            if _startup_scan is not scan or getattr(scan, "gi_running", False):
                 return
             try:
                 next(scan)
             except StopIteration:
                 _startup_scan = None
-                ensure_plugin_tool_watcher()
                 _plugin_tools_loaded = True
                 return
             except Exception:
                 _startup_scan = None
                 _plugin_tools_last_fail_ts = time.monotonic()
-                logger.exception("[BuiltinTools] 启动工具装载失败")
+                logger.exception("[BuiltinTools] 启动工具装载失败（60s 后可重试）")
                 return
         yield None
 
 
 def _ensure_plugin_tools_loaded() -> None:
-    """确保系统插件工具已加载（幂等；失败不置位，60s 节流重试）
-
-    [T17-2] 原实现在 try 前置位：首次加载失败（插件文件瞬时锁/半写、门禁异常等）
-    后进程内永不重试，工具永久缺失。改为成功才置位；失败记时间戳，60s 内直接
-    返回（消费方每次读 registry 都会进来，节流避免频繁真扫盘）。
-    """
-    global _plugin_tools_loaded, _plugin_tools_last_fail_ts
-    if _plugin_tools_loaded:
-        return
-    if _startup_scan is not None:
+    """同步消费者取完剩余步骤，已加载时不分配迭代器、不加锁。"""
+    if not _plugin_tools_loaded:
         for _ in startup_tool_steps():
             pass
-        return
-    import time as _time
-
-    if _time.monotonic() - _plugin_tools_last_fail_ts < _PLUGIN_TOOLS_RETRY_INTERVAL:
-        return
-    try:
-        from ..loaders.plugin_tool_loader import ensure_plugin_tool_watcher, load_plugin_tools
-
-        load_plugin_tools()
-        ensure_plugin_tool_watcher()
-        _plugin_tools_loaded = True
-    except Exception as e:
-        _plugin_tools_last_fail_ts = _time.monotonic()
-        logger.warning(f"[BuiltinTools] 插件工具加载失败（60s 后可重试）: {e}")
 
 
 def plugin_tools_ready() -> bool:
@@ -308,11 +301,12 @@ def plugin_tools_ready() -> bool:
     """
     return _plugin_tools_loaded
 
+
 def _invalidate_schema_cache(version: int) -> None:
     """ToolRegistry 变更监听：registry 版本变化时失效 get_builtin_tools_schema 缓存"""
-    global _CACHE_RESULT
+    global _CACHE_RESULT, _CACHE_AGENT_REF
     with _CACHE_LOCK:
-        _CACHE_RESULT = None
+        _CACHE_RESULT = _CACHE_AGENT_REF = None
 
 
 # 注册缓存失效钩子（模块加载时；立即回调一次用于初始化）

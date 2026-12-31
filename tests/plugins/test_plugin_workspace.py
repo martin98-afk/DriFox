@@ -93,6 +93,41 @@ else:
     assert not (base / "plugins").exists() and not list(Path.cwd().iterdir())
 
 
+def test_registration_guides_respect_entry_ownership(deployed, tmp_path, plugin_reload_host):
+    from plugins.extension_host.loaders.runtime_component_loader import RuntimeComponentLoader
+    from plugins.interaction_service import entries
+    from plugins.runtime_bridge.registries.subagent_executor_registry import SubAgentExecutorRegistry
+
+    run = runpy.run_path(str(deployed / "skills/plugin-creator/scripts/workspace.py"))["workspace"]
+    keys = ["subagent_executors", "interaction_entries"]
+    run(tmp_path, "create", "local-entries", keys)
+    draft = tmp_path / "plugin-drafts/local-entries"
+    for key in keys:
+        guide = run(tmp_path, "guide", components=[key])
+        write(draft / key / "example.py", guide.split("```python", 1)[1].split("```", 1)[0])
+    path = draft / ".drifox-plugin/plugin.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["capabilities"] = ["runtime.executor.register", "interaction.entry.register"]
+    write(path, json.dumps(manifest))
+    assert "尚未运行或安装" in run(tmp_path, "check", draft.name)
+
+    before = entries.available()
+    manager, _ = plugin_reload_host
+    info = manager._scan_one_plugin_dir(draft, "user", activate=False)
+    assert info and not info.load_blocked and set(info.components) == set(keys)
+    manager._plugins[info.name] = info
+    registry = SubAgentExecutorRegistry()
+    loader = RuntimeComponentLoader("subagent_executors", registry)
+    try:
+        assert loader.scan_roots([draft.parent]) == {draft.name}
+        assert registry.kinds() == ["local-echo"]
+        # 普通插件可以提供执行器，启动入口仍由受信服务装配。
+        assert entries.available() == before and draft.name not in before.values()
+    finally:
+        loader.unload_plugin(draft.name)
+    assert not registry.kinds()
+
+
 def test_workspace_real_tool_without_shell(deployed, tmp_path, monkeypatch):
     from drifox_zero import sdk
 

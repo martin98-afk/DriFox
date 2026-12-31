@@ -1,26 +1,30 @@
 """按需公开契约成员，保留实例和注册表的所有权。"""
 
-from drifox_zero.application import exports
 
-
-def _hook_events():
-    from ..core.hooks import hook_manager
-
-    return exports(
-        hook_manager,
+def register(services):
+    publish_module = services.local_interfaces(register)
+    publish_module(
+        "conversation_hooks",
+        "..conversation_hooks",
+        "ConversationHooks",
+        "interject",
+        "session_event",
+        member="_check_team_member",
+        leader="_check_team_leader",
+    )
+    publish_module("tool_hooks", "..tool_hooks", "ToolHooks")
+    publish_module(
+        "hook_events",
+        "..core.hooks.hook_manager",
         "HookDecision",
         "HookManager",
         "HookMatchRule",
         "HOOK_EVENT_ORDER",
         "trigger_plugin_changed_hook",
     )
-
-
-def _hook_policy():
-    from ..contracts import hook_policy
-
-    return exports(
-        hook_policy,
+    publish_module(
+        "hook_policy",
+        "..contracts.hook_policy",
         "HookDecision",
         "HookEvent",
         "BuildSystemPromptEvent",
@@ -35,31 +39,18 @@ def _hook_policy():
         "StopEvent",
         "TeamMailEvent",
     )
-
-
-def _hook_policy_registry():
-    from ..registries import hook_policy_registry
-
-    return exports(hook_policy_registry, "HookPolicyRegistry")
-
-
-def _hook_manager_api():
-    from ..core.hooks import hook_manager
-
-    return exports(
-        hook_manager,
+    publish_module("hook_policy_registry", "..registries.hook_policy_registry", "HookPolicyRegistry")
+    publish_module(
+        "hook_manager_api",
+        "..core.hooks.hook_manager",
         "HookDecision",
         "HookManager",
         "merge_plugin_diffs_net_zero",
         internal_is_ui_thread="_is_ui_thread",
     )
-
-
-def _hook_policy_api():
-    from ..contracts import hook_policy
-
-    return exports(
-        hook_policy,
+    publish_module(
+        "hook_policy_api",
+        "..contracts.hook_policy",
         "BuildSystemPromptEvent",
         "HookDecision",
         "HookEvent",
@@ -75,32 +66,3 @@ def _hook_policy_api():
         "SessionStartEvent",
         "StopEvent",
     )
-
-
-def _conversation_hooks():
-    from .. import conversation_hooks
-
-    return exports(
-        conversation_hooks,
-        "ConversationHooks",
-        "interject",
-        "session_event",
-        member="_check_team_member",
-        leader="_check_team_leader",
-    )
-
-
-def _tool_hooks():
-    from .. import tool_hooks
-
-    return exports(tool_hooks, "ToolHooks")
-
-
-def register(services):
-    services.interface("conversation_hooks", _conversation_hooks)
-    services.interface("tool_hooks", _tool_hooks)
-    services.interface("hook_events", _hook_events)
-    services.interface("hook_policy", _hook_policy)
-    services.interface("hook_policy_registry", _hook_policy_registry)
-    services.interface("hook_manager_api", _hook_manager_api)
-    services.interface("hook_policy_api", _hook_policy_api)

@@ -443,7 +443,7 @@ class TeamBoard(QWidget):
                 if timeline is not None:
                     self._accept(timeline)
                 self._clear_summary()
-                self._timer.setInterval(50 if self._load_more else 1000)
+                self._timer.setInterval(50 if self._load_more and self.tabs.currentIndex() else 1000)
                 return
             if self._api is None:
                 factory = caps_for("team.read", plugin="team-board", surface="ui")
@@ -489,9 +489,11 @@ class TeamBoard(QWidget):
 
     def _accept(self, update):
         follow = self._near_bottom()
-        lanes, reset, replace, changed, self._has_older = update
+        lanes, reset, replace, changed, has_older = update
         self.older_button.setEnabled(True)
-        self.older_button.setVisible(bool(self.tabs.currentIndex()) and self._has_older)
+        if has_older != self._has_older:
+            self._has_older = has_older
+            self._sync_filters()
         key = self._event_key
         if self.flow_model.apply(lanes, reset, replace, changed):
             self._layout_lanes()

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
+from typing import TYPE_CHECKING
+
 from loguru import logger
-from PyQt5.QtCore import QRect, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QRect, Qt, QTimer, pyqtBoundSignal, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QIcon, QPainter
 from PyQt5.QtWidgets import (
     QHBoxLayout,
@@ -9,18 +11,25 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from ....qt.config import ConfigItem, qconfig
-from ....qt.cards import ExpandSettingCard
-from ....qt.icon import IconWidget
-from ....qt.controls import PushButton, SearchLineEdit, ToolButton
-from ....utils.app_icon import AppIcon
 
-from ....dependencies import provider_save_plan
-from ....dependencies import provider_catalog
+from ....dependencies import provider_catalog, provider_save_plan
+from ....qt.cards import ExpandSettingCard
+from ....qt.config import ConfigItem, qconfig
+from ....qt.controls import PushButton, SearchLineEdit, ToolButton
+from ....qt.icon import IconWidget
+from ....utils.app_icon import AppIcon
+from ....utils.appearance import get_font_family_css, get_unified_font
 from ....utils.design_tokens import ButtonStyles, Colors, Sizes, font_size_css, scale_font_size, scale_icon_size
 from ....utils.provider_icons import get_provider_icon
-from ....utils.appearance import get_font_family_css, get_unified_font
 from .expand_height_mixin import DynamicHeightExpandCardMixin
+from .provider_display import (
+    _GROUP_COLORS,
+    _group_of as _group_of,
+    capability_sections_for_wall as capability_sections_for_wall,
+    provider_color,
+    provider_letter,
+    saved_provider_groups,
+)
 
 
 class ProviderIconWidget(IconWidget):
@@ -39,19 +48,7 @@ class ProviderIconWidget(IconWidget):
             self.setIcon(icon)
             self._text = ""  # 清空回退文本，避免 paintEvent 在图标模式下走自定义绘制
             return
-        # 字母回退：取每个有内容 part 的首个字母/汉字字符，
-        # 跳过 #/&/数字 等非字母字符，避免出现 "C#"/"A&" 之类难看的首字母
-        letters = ""
-        for part in self.provider_name.split():
-            if not part or part in ("(", ")", "（", "）"):
-                continue
-            for ch in part:
-                if ch.isalpha():  # 涵盖 ASCII 字母 + 中文/日文/韩文 等 Unicode letter
-                    letters += ch
-                    break
-            if len(letters) >= 2:
-                break
-        self._text = letters
+        self._text = provider_letter(self.provider_name)
 
     def refresh_style(self):
         """随系统字号缩放图标大小"""
@@ -77,17 +74,7 @@ class ProviderIconWidget(IconWidget):
         painter.drawText(QRect(0, 0, self.width(), self.height()), Qt.AlignCenter, self._text)
 
     def _get_color(self):
-        colors = [
-            "#0078d4",
-            "#e74c3c",
-            "#2ecc71",
-            "#9b59b6",
-            "#f39c12",
-            "#1abc9c",
-            "#34495e",
-        ]
-        hash_val = sum(ord(c) for c in self.provider_name)
-        return colors[hash_val % len(colors)]
+        return provider_color(self.provider_name)
 
 
 class ProviderItem(QWidget):
@@ -106,23 +93,13 @@ class ProviderItem(QWidget):
         self.suffix_index = provider_info.get("_suffix_index", 0)
         self._is_selected = is_default  # 选中态标记，供 refresh_style 恢复高亮
         self._setup_ui()
-        # 保存默认样式用于 highlight/恢复切换
-        self._default_style = self.styleSheet()
         self._connect_signals()
 
     def _setup_ui(self):
         self.setFixedHeight(56)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.setCursor(Qt.PointingHandCursor)
-        self.setStyleSheet(f"""
-            ProviderItem {{
-                background-color: transparent;
-                border-radius: 8px;
-            }}
-            ProviderItem:hover {{
-                background-color: {Colors.HOVER_BG};
-            }}
-        """)
+        self._apply_selection_style()
 
         main_layout = QHBoxLayout(self)
         main_layout.setContentsMargins(12, 8, 12, 8)
@@ -270,100 +247,30 @@ class ProviderItem(QWidget):
             f"color: {Colors.TEXT_PRIMARY}; {font_size_css(14)} font-weight: 500; {get_font_family_css()}"
         )
         self.modelLabel.setStyleSheet(f"color: {Colors.TEXT_MUTED}; {font_size_css(12)}; {get_font_family_css()}")
-        self.setStyleSheet(f"""
-            ProviderItem {{
-                background-color: transparent;
-                border-radius: 8px;
-            }}
-            ProviderItem:hover {{
-                background-color: {Colors.HOVER_BG};
-            }}
-        """)
-        # 如果是选中态，重新应用高亮样式
-        if getattr(self, "_is_selected", False):
-            indicator_style = f"""
-                ProviderItem {{
-                    background-color: transparent;
-                    border-radius: 8px;
-                    border-left: 3px solid {Colors.SYSTEM_ACCENT};
-                }}
-                ProviderItem:hover {{
-                    background-color: {Colors.HOVER_BG};
-                }}
-            """
-            self.setStyleSheet(indicator_style)
+        self._apply_selection_style()
         # 同步刷新服务商图标大小
         if hasattr(self.iconWidget, "refresh_style"):
             self.iconWidget.refresh_style()
 
-
-# 服务商列表分组顺序（首个命中判据即归该组）
-_GROUP_ORDER = ("OAuth", "Coding Plan", "本地", "API")
-_GROUP_COLORS = {
-    "OAuth": "#9b59b6",
-    "Coding Plan": "#f39c12",
-    "本地": "#2ecc71",
-    "API": "#0078d4",
-}
-
-# 能力类型 → 中文组头文案。只是显示名映射，不是白名单：任意新字符串自动成组。
-_CAPABILITY_LABELS = {
-    "image_generation": "图像生成",
-    "video_generation": "视频生成",
-    "speech_generation": "语音合成",
-    "speech_recognition": "语音识别",
-}
-
-
-def capability_sections_for_wall() -> list:
-    """[(capability_type, 组头文案)]，来自注册表动态收集；未知值原样显示。
-
-    直接引用模块级 ProviderRegistry（勿函数内 re-import：那会绑定到 registries
-    模块的真实类，绕过测试对模块属性的 monkeypatch）。
-    """
-    try:
-        types = provider_catalog.capability_types()
-    except Exception as e:
-        logger.warning(f"capability_sections_for_wall 异常，能力组降级为空: {e}")
-        return []
-    return [(t, _CAPABILITY_LABELS.get(t, t)) for t in types]
-
-
-def _group_of(provider_name: str, info: dict) -> str:
-    """判定一条服务商配置所属分组
-
-    判据全部来自插件声明（零服务商硬编码）：
-      ⓪ 显式声明  ← capabilities["list_group"] ∈ 分组名（优先，覆盖自动判据；
-                    用于「有用量查询但非订阅制」的服务商，如 OpenCode Zen）
-      ① OAuth       ← capabilities["login_hook"] 存在
-      ② Coding Plan ← coding_plan_fetcher 非空，或名称含 "-coding"（自定义命名兜底）
-      ③ 本地        ← 认证方式 none 或 API_URL 含 localhost
-      ④ API         ← 其余
-    """
-    try:
-        p = provider_catalog.get(provider_name)
-    except Exception:
-        p = None
-    if p is not None:
-        declared = str(p.capabilities.get("list_group", "") or "")
-        if declared in _GROUP_ORDER:
-            return declared
-    if p is not None and p.capabilities.get("login_hook"):
-        return "OAuth"
-    if (p is not None and p.coding_plan_fetcher) or "-coding" in str(provider_name or "").lower():
-        return "Coding Plan"
-    api_url = str(info.get("API_URL", "") or "").lower()
-    if str(info.get("认证方式", "") or "").lower() == "none" or "localhost" in api_url:
-        return "本地"
-    return "API"
+    def _apply_selection_style(self):
+        accent = f"border-left: 3px solid {Colors.SYSTEM_ACCENT};" if self._is_selected else ""
+        self.setStyleSheet(f"""
+            ProviderItem {{background-color: transparent; border-radius: 8px; {accent}}}
+            ProviderItem:hover {{background-color: {Colors.HOVER_BG};}}
+        """)
 
 
 class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
-    providerChanged = pyqtSignal(dict)
-    defaultProviderChanged = pyqtSignal(str)
-    # 新增信号：用于触发卡片显示
-    showAddProviderCard = pyqtSignal()  # 显示添加服务商卡片
-    showEditProviderCard = pyqtSignal(str, dict)  # config_id, provider_info
+    if TYPE_CHECKING:
+        providerChanged: pyqtBoundSignal
+        defaultProviderChanged: pyqtBoundSignal
+        showAddProviderCard: pyqtBoundSignal
+        showEditProviderCard: pyqtBoundSignal
+    else:
+        providerChanged = pyqtSignal(dict)
+        defaultProviderChanged = pyqtSignal(str)
+        showAddProviderCard = pyqtSignal()
+        showEditProviderCard = pyqtSignal(str, dict)  # config_id, provider_info
 
     # 重入屏障：防止 qconfig.set() → valueChanged → _refresh_items 重入同一对象
     _is_deleting = False
@@ -374,7 +281,7 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         configItem: ConfigItem,
         defaultProviderItem: ConfigItem,
         title: str,
-        content: str = None,
+        content: str | None = None,
         parent=None,
         home=None,
     ):
@@ -384,8 +291,6 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         self.configItem = configItem
         self.defaultProviderItem = defaultProviderItem
         self.addProviderButton = PushButton(AppIcon.ADD, "添加", self)
-        self.providers = qconfig.get(configItem).copy() if isinstance(qconfig.get(configItem), dict) else {}
-        self.default_provider = qconfig.get(defaultProviderItem) or ""
         # 搜索关键词（空 = 不过滤）与无匹配空态标签（惰性创建）
         self._keyword = ""
         self._empty_label = None
@@ -433,76 +338,32 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         # 真正的刷新由 _remove_provider 的 finally 块在 _is_deleting 恢复后调度
         if self._is_deleting:
             return
-        self.providers = qconfig.get(self.configItem).copy() if isinstance(qconfig.get(self.configItem), dict) else {}
+        providers = qconfig.get(self.configItem)
+        self.providers = providers.copy() if isinstance(providers, dict) else {}
         self.default_provider = qconfig.get(self.defaultProviderItem) or ""
-        self._rebuild_rows(self._compute_suffix_map())
+        self._rebuild_rows()
 
-    def _rebuild_rows(self, suffix_map: dict[str, int]):
-        """清空并按「关键词过滤 → 四组分组」重建全部服务商行"""
-        # 搜索框 / 空态标签是常驻控件，重建时复用（takeAt 会把它们从布局摘下）
-        for i in range(self.viewLayout.count()):
-            w = self.viewLayout.itemAt(i).widget()
-            if w is None or w is self._search_bar or w is self._empty_label or w is self.addProviderButton:
-                continue
-            w.deleteLater()
-        while self.viewLayout.count() > 0:
-            self.viewLayout.takeAt(0)
-        # 搜索框常驻列表首位
+    def _rebuild_rows(self, suffix_map=None):
+        """仅在配置变更时重建。搜索不销毁服务商行，避免重新加载图标与模型统计。"""
+        self._search_timer.stop()
+        while self.viewLayout.count():
+            widget = self.viewLayout.takeAt(0).widget()
+            if widget is not None and widget not in (self._search_bar, self._empty_label, self.addProviderButton):
+                widget.hide()
+                widget.deleteLater()
         self.viewLayout.addWidget(self._search_bar)
-        if self._empty_label is not None:
-            self._empty_label.hide()
         self._group_headers.clear()
-
-        # 过滤 + 按组归集（保持配置字典插入序）。非 chat 能力实例另收能力组，
-        # 不进凭据四组（凭据分组判据只对 chat 有意义）
-        from ....dependencies import provider_profiles
-
-        grouped: dict[str, list[tuple[str, dict]]] = {}
-        capability_rows: dict[str, list[tuple[str, dict]]] = {}
-        for config_id, info in self.providers.items():
-            # 附加后缀索引到 info（供 ProviderItem 显示使用，不持久化到配置）
-            display_info = dict(info)
-            display_info["_suffix_index"] = suffix_map.get(config_id, 0)
-            if not self._match_keyword(display_info, config_id):
-                continue
-            cap = provider_profiles.resolve_capability_type(info)
-            if cap != "chat":
-                capability_rows.setdefault(cap, []).append((config_id, display_info))
-                continue
-            group = _group_of(info.get("provider_name", config_id), info)
-            grouped.setdefault(group, []).append((config_id, display_info))
-
-        if not grouped and not capability_rows:
-            self._show_empty_state()
-            self._adjust_view_size()
-            return
-
-        for group in _GROUP_ORDER:
-            rows = grouped.get(group)
-            if not rows:
-                continue
-            self.viewLayout.addWidget(self._make_group_header(group, len(rows)))
-            for config_id, display_info in rows:
-                # 判断是否为默认服务商：比较配置 ID 或服务商名称
-                info = self.providers[config_id]
-                is_default = (config_id == self.default_provider) or (
-                    info.get("provider_name") == self.default_provider
-                )
-                self._add_provider_item(config_id, display_info, is_default)
-
-        # 能力组（按注册表动态收集，非 chat 实例），排在凭据四组之后
-        for cap_type, label in capability_sections_for_wall():
-            rows = capability_rows.get(cap_type)
-            if not rows:
-                continue
-            self.viewLayout.addWidget(self._make_group_header(label, len(rows)))
-            for config_id, display_info in rows:
-                info = self.providers[config_id]
-                is_default = (config_id == self.default_provider) or (
-                    info.get("provider_name") == self.default_provider
-                )
-                self._add_provider_item(config_id, display_info, is_default)
-        self._adjust_view_size()
+        self._row_groups = []
+        for _, label, _, rows in saved_provider_groups(self.providers):
+            header = self._make_group_header(label, len(rows))
+            self.viewLayout.addWidget(header)
+            items = []
+            for cid, info, suffix, _ in rows:
+                display = dict(info, _suffix_index=suffix_map.get(cid, suffix) if suffix_map else suffix)
+                selected = cid == self.default_provider or info.get("provider_name") == self.default_provider
+                items.append(self._add_provider_item(cid, display, selected))
+            self._row_groups.append((label, self._group_headers[-1], items))
+        self._apply_filter()
 
     def _build_search_bar(self):
         """搜索框：按显示名 / 服务商名 / 模型名过滤（150ms 防抖，与技能卡同款）"""
@@ -521,22 +382,24 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         self._search_timer.start()
 
     def _apply_filter(self):
-        """防抖到期：按当前关键词重建列表"""
-        self._rebuild_rows(self._compute_suffix_map())
-
-    def _compute_suffix_map(self) -> dict[str, int]:
-        """同名配置的后缀索引映射（与 _refresh_items 同一口径）"""
-        name_groups: dict[str, list[str]] = {}
-        for cid, info in self.providers.items():
-            name_groups.setdefault(info.get("provider_name", cid), []).append(cid)
-        suffix_map: dict[str, int] = {}
-        for cids in name_groups.values():
-            if len(cids) == 1:
-                suffix_map[cids[0]] = 0
-            else:
-                for idx, cid in enumerate(cids):
-                    suffix_map[cid] = idx
-        return suffix_map
+        any_match = False
+        for group, label, items in self._row_groups:
+            count = 0
+            for item in items:
+                match = item.config_id in self.providers and self._match_keyword(item.provider_info, item.config_id)
+                if match == item.isHidden():
+                    item.setVisible(match)
+                count += match
+            header = label.parentWidget()
+            header.setVisible(bool(count))
+            if count:
+                label.setText(f"{group}（{count}）")
+                any_match = True
+        if not any_match:
+            self._show_empty_state()
+        elif self._empty_label is not None:
+            self._empty_label.hide()
+        self._adjust_view_size()
 
     def _match_keyword(self, info: dict, config_id: str) -> bool:
         """关键词命中：显示名 / 服务商名 / 模型名称（大小写不敏感子串）"""
@@ -547,7 +410,11 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         display_name = str(info.get("name", "") or pname)
         if info.get("_suffix_index", 0) >= 1:
             display_name = f"{display_name} #{info['_suffix_index'] + 1}"
-        return kw in display_name.lower() or kw in pname.lower() or kw in str(info.get("模型名称", "") or "").lower()
+        if kw in display_name.lower() or kw in pname.lower() or kw in str(info.get("模型名称", "") or "").lower():
+            return True
+        # 设置页也应能找到非当前模型，包括已关闭的模型，便于重新启用。
+        models = info.get("模型列表")
+        return isinstance(models, list) and any(isinstance(name, str) and kw in name.lower() for name in models)
 
     def _make_group_header(self, group: str, count: int) -> QWidget:
         """组头：左色条 + 组名（数量）"""
@@ -597,38 +464,22 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             self._empty_label.setText(f"未找到匹配「{self._keyword}」的供应商")
         else:
             self._empty_label.setText("暂无供应商")
-        self.viewLayout.addWidget(self._empty_label)
+        if self.viewLayout.indexOf(self._empty_label) < 0:
+            self.viewLayout.addWidget(self._empty_label)
         self._empty_label.show()
 
     def _add_provider_item(self, config_id: str, info: dict, is_default: bool):
         item = ProviderItem(config_id, info, is_default, self.view)
         item.removed.connect(self._show_confirm_dialog)
-        item.selected.connect(lambda i: self._select_provider(i))
-        # editRequested 信号传递 config_id 和 provider_info
-        item.editRequested.connect(lambda n, i: self._show_edit_dialog(n, i, item))
-        # 如果是默认服务商，立即应用选中样式
-        if is_default and hasattr(item, "_default_style"):
-            indicator_style = f"""
-                ProviderItem {{
-                    background-color: transparent;
-                    border-radius: 8px;
-                    border-left: 3px solid {Colors.SYSTEM_ACCENT};
-                }}
-                ProviderItem:hover {{
-                    background-color: {Colors.HOVER_BG};
-                }}
-            """
-            item.setStyleSheet(indicator_style)
+        item.selected.connect(self._select_provider)
+        item.editRequested.connect(self.showEditProviderCard)
         self.viewLayout.addWidget(item)
         item.show()
+        return item
 
     def _show_add_dialog(self):
         # 发送信号，让主窗口处理卡片显示
         self.showAddProviderCard.emit()
-
-    def _show_edit_dialog(self, config_id: str, info: dict, item: ProviderItem):
-        # 发送信号，让主窗口处理卡片显示，传递配置 ID 和配置信息
-        self.showEditProviderCard.emit(config_id, info)
 
     def _show_confirm_dialog(self, item: ProviderItem):
         from ...common_dialogs import ConfirmDialog
@@ -660,6 +511,11 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             del self.providers[item.config_id]
             qconfig.set(self.configItem, self.providers, save=True)
             self.viewLayout.removeWidget(item)
+            for _, _, rows in self._row_groups:
+                if item in rows:
+                    rows.remove(item)
+                    break
+            item.hide()
             item.deleteLater()
             self._adjust_view_size()
             # 同步清理该条目的凭证库残留（历史上只删配置，keyring 条目永久驻留）
@@ -705,30 +561,11 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             logger.warning(f"[ProviderList] 清理凭证库失败 config_id={config_id}: {e}")
 
     def _select_provider(self, item: ProviderItem):
-        # 取消旧选中项的样式标记
-        for i in range(self.viewLayout.count()):
-            w = self.viewLayout.itemAt(i).widget()
-            if isinstance(w, ProviderItem) and w != item:
-                if hasattr(w, "_is_selected"):
-                    w._is_selected = False
-                if hasattr(w, "_default_style"):
-                    w.setStyleSheet(w._default_style)
-        # 标记新选中项
-        item._is_selected = True
-        # 为新选中项添加标记样式（左边框高亮）
-        if not hasattr(item, "_default_style"):
-            item._default_style = item.styleSheet()
-        indicator_style = f"""
-            ProviderItem {{
-                background-color: transparent;
-                border-radius: 8px;
-                border-left: 3px solid {Colors.SYSTEM_ACCENT};
-            }}
-            ProviderItem:hover {{
-                background-color: {Colors.HOVER_BG};
-            }}
-        """
-        item.setStyleSheet(indicator_style)
+        for _, _, rows in self._row_groups:
+            for row in rows:
+                if row._is_selected != (row is item):
+                    row._is_selected = row.is_default = row is item
+                    row._apply_selection_style()
         # 默认服务商使用配置 ID
         self.default_provider = item.config_id
         qconfig.set(self.defaultProviderItem, self.default_provider, save=True)
@@ -760,7 +597,7 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         first_item = None
         for i in range(self.viewLayout.count()):
             w = self.viewLayout.itemAt(i).widget()
-            if not isinstance(w, ProviderItem):
+            if not isinstance(w, ProviderItem) or w.isHidden():
                 continue
             if first_item is None:
                 first_item = w

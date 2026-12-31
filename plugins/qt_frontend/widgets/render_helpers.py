@@ -1127,7 +1127,7 @@ def _render_text_output(
     """将工具结果以格式化 <pre> 文本块渲染
 
     渲染完全由工具插件决定：优先调用插件注册的 render 闭包
-    （如 bash 终端风格 / question 弹窗 / screenshot 图片 / codegraph 结构化），
+    （如 bash 终端风格 / question 弹窗 / screenshot 图片），
     未注册闭包时回退通用等宽 <pre> 兜底。允许延迟注入时，None 表示有正文但可延后构造。
     """
     if not isinstance(result, str):

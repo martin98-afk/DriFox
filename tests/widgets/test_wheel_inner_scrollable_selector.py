@@ -19,16 +19,16 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
+
+from tests.widgets.card_skeleton_source import skeleton_source
 
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
 from plugins.qt_frontend.widgets.card_viewers import _BODY_GEOM_READ_JS, CodeWebViewer
 
-_SRC = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
 
 def test_geom_read_js_includes_content_placeholder():
     """轮询/校准直读表达式必须把坞态正文容器算进内层可滚判据。"""
@@ -37,7 +37,7 @@ def test_geom_read_js_includes_content_placeholder():
 
 def test_report_height_ins_includes_content_placeholder():
     """reportHeight 第 6 字段（_ins）同源修复，否则 console 链持续回传 0。"""
-    src = _SRC.read_text(encoding="utf-8")
+    src = skeleton_source()
     i = src.find("var _ins = 0;")
     assert i > 0
     body = src[i : i + 900]

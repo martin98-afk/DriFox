@@ -13,7 +13,11 @@ def _page_for_row(row_type: str):
         from . import personal
 
         return personal
-    if row_type in ("plugins", "groups"):
+    if row_type == "groups":
+        from . import groups
+
+        return groups
+    if row_type == "plugins":
         from . import plugins
 
         return plugins
@@ -55,6 +59,12 @@ def build_document_parts(schema: dict) -> tuple:
             types.add(row.get("type"))
     styles = [base.STYLE, web_drag_sort.STYLE]
     scripts = [base.SCRIPT, web_drag_sort.SCRIPT]
+    if types.intersection(("plugins", "groups", "hooks", "mcp")):
+        from . import search_list
+
+        scripts.append(search_list.SCRIPT)
+        if "plugins" in types or "groups" in types:
+            styles.append(search_list.COMPACT_STYLE)
     seen = {base.NAME}
     for row_type in sorted(t for t in types if t):
         module = _page_for_row(row_type)

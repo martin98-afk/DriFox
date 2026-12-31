@@ -17,11 +17,10 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
-_ROOT = Path(__file__).resolve().parents[2]
+from tests.widgets.card_skeleton_source import rendered_skeleton
 
 
 # ── Python 模型（与骨架 JS 的规则一一对应）──────────────────────────
@@ -218,15 +217,11 @@ console.log(JSON.stringify(out));
 """
 
 
-def _extract_patch_js() -> str:
-    src = (_ROOT / "plugins/qt_frontend/widgets/card_viewers.py").read_text(encoding="utf-8")
+def _extract_patch_js(src: str) -> str:
     i = src.find("function _applyBlockMeta")
     j = src.find("// ===== B1 差量渲染：未闭合尾部行内渲染")
-    seg = src[i:j]
-    # f-string 双花括号还原成 JS 单花括号
-    from plugins.qt_frontend.utils.motion import Animations
-
-    return seg.replace("{Animations.HOVER_MS}", str(Animations.HOVER_MS)).replace("{{", "{").replace("}}", "}")
+    assert 0 <= i < j
+    return src[i:j]
 
 
 def _node_available() -> str | None:
@@ -240,10 +235,10 @@ def _node_available() -> str | None:
 
 
 @pytest.mark.skipif(_node_available() is None, reason="node 不可用")
-def test_js_patchblocks_matches_model(tmp_path):
+def test_js_patchblocks_matches_model(tmp_path, qtbot, monkeypatch):
     import json
 
-    js = _JS_HARNESS.replace("__PATCH_JS__", _extract_patch_js())
+    js = _JS_HARNESS.replace("__PATCH_JS__", _extract_patch_js(rendered_skeleton(qtbot, monkeypatch)))
     f = tmp_path / "harness.js"
     f.write_text(js, encoding="utf-8")
     r = subprocess.run([_node_available(), str(f)], capture_output=True, text=True, timeout=30)

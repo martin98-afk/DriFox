@@ -18,8 +18,6 @@ def test_revisit_large_file_query(qapp, qtbot, tmp_path, monkeypatch):
     qtbot.addWidget(card)
     card.resize(640, 380)
     root = str(tmp_path)
-    # 合成清单与物理目录无关，避免监视器刷新覆盖本次样本。
-    monkeypatch.setattr(card, "_update_fs_watcher", lambda: None)
     card.set_root_dir(root)
     card._cache_dirty = False
     card._file_cache = [

@@ -156,7 +156,6 @@ class ProcessPool:
                 except OSError:
                     pass
 
-        dispose = lifetime.on_dispose(release)
         try:
             result = self.channel.call(
                 "bind",
@@ -169,8 +168,10 @@ class ProcessPool:
             )
             check()
             value = self.refs.decode(result, check)
+            # 收到绑定回复后再登记撤销，避免消费方并发退出时 retire 先于 bind 到达。
+            dispose = lifetime.on_dispose(release)
         except BaseException:
-            dispose()
+            release()
             raise
         # 临时池取出的最后一个操作释放时，同步撤回对端作用域。
         weakref.finalize(check, dispose)
@@ -210,17 +211,21 @@ class ProcessPool:
             check = pool._access_check("", cid, pool._providers[cid])
             setattr(check, "scope", pool._scope)
             result = self.refs.encode(value, check, result=self.local[cid, surface])
-            self.leases[lease] = pool, check
-            return result
         except BaseException:
             pool.close()
             raise
+        self.leases[lease] = pool, check
+        # 提供方可在绑定过程中重入并关闭通道。断开回调可能已经清理过旧租约。
+        if self.channel.closed.is_set():
+            self._retire(lease)
+            raise ConnectionError("进程连接已断开")
+        return result
 
     def receive(self, op, **data):
         if op == "start" and self.worker and self._startup is not None:
             start, self._startup = self._startup, None
             start()
-            self.ready = True
+            self.ready = not self.channel.closed.is_set()
             return self.available()
         if op == "bind":
             return self._export(**data)
@@ -251,6 +256,7 @@ class ProcessPool:
             return
         self.stopped.set()
         self.ready = False
+        self._startup = None
         for lease in tuple(self.leases):
             self._retire(lease)
         self.refs.clear()

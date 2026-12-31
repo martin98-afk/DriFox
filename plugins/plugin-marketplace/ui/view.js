@@ -20,7 +20,7 @@ let searchTimer = null;
 let submittedQuery = null;
 let returnToSearch = false;
 let proxySig = '';
-let cardMap = new Map();
+const cardMap = new Map();
 
 /* ── 小工具 ─────────────────────────────────────────────── */
 
@@ -1243,11 +1243,54 @@ function cardNode(p) {
     return card;
 }
 
+// 翻页和图标回填都保留已有卡片及其键盘焦点。只对新建节点重新测量文字。
+function syncGrid(grid, plugins) {
+    const changed = [];
+    let index = 0;
+    for (const p of plugins) {
+        if (!p) continue;
+        const sig = JSON.stringify([
+            state.query, p.name, p.display, p.author, p.version, p.downloads, p.description,
+            (p.tags || []).slice(0, 2), p.status, p.busy, p.cancellable, p.plat_ok, p.version_ok,
+            p.plat_reason, p.has_update, p.installed, p._checking_install, p.initial, p.color,
+        ]);
+        let card = grid.children[index++];
+        if (!card || card._sig !== sig) {
+            const node = cardNode(p);
+            node._sig = sig;
+            node._icon = p.icon;
+            if (card) grid.replaceChild(node, card);
+            else grid.appendChild(node);
+            card = node;
+            changed.push(card);
+        } else {
+            if (card._icon !== p.icon) {
+                card.querySelector('.mk-ic').replaceWith(iconNode(p, false));
+                card._icon = p.icon;
+            }
+            if (card._syncProgress) card._syncProgress(p);
+        }
+        // 多个精选分组可能同时展示同一个插件。
+        if (!cardMap.has(p.name)) cardMap.set(p.name, []);
+        cardMap.get(p.name).push(card);
+    }
+    while (grid.children.length > index) grid.lastElementChild.remove();
+    for (const node of changed) kit.fitAll(node);
+}
+
 function renderBrowseContent() {
-    browseContent.textContent = '';
-    cardMap = new Map();
+    cardMap.clear();
     if (!state) return;
     const q = state.query || '';
+    const sections = state.explore || [];
+    const pagePlugins = state.plugins || [];
+    const total = state.matched_total != null ? state.matched_total : pagePlugins.length;
+    const layout = state.filter === 'featured'
+        ? (state.has_market_data && sections.length ? JSON.stringify(sections) : '')
+        : (total && pagePlugins.length ? 'list' : '');
+    const reuse = layout && layout === browseContent._layout;
+    browseContent._layout = layout;
+    if (!reuse) browseContent.textContent = '';
 
     if (state.filter === 'featured') {
         if (!state.has_market_data) {
@@ -1261,7 +1304,6 @@ function renderBrowseContent() {
             }
             return;
         }
-        const sections = state.explore || [];
         if (!sections.length) {
             browseContent.appendChild(emptyNode(
                 'star', '暂无精选分组', '在「市场源」里添加或刷新市场源。',
@@ -1269,9 +1311,16 @@ function renderBrowseContent() {
             ));
             return;
         }
+        const grids = reuse ? browseContent.querySelectorAll('.mk-grid') : null;
+        let index = 0;
         for (const sec of sections) {
             const names = sec.plugins || [];
             if (!names.length) continue;
+            const plugins = names.map(name => pluginMap.get(name));
+            if (grids) {
+                syncGrid(grids[index++], plugins);
+                continue;
+            }
             const head = el('div', 'mk-section-head');
             head.appendChild(el('span', 'mk-section-title', sec.title || ''));
             head.appendChild(el('span', 'mk-section-count', (sec.count || 0) + ' 个'));
@@ -1283,21 +1332,12 @@ function renderBrowseContent() {
             }
             browseContent.appendChild(head);
             const grid = el('div', 'mk-grid');
-            for (const name of names) {
-                const p = pluginMap.get(name);
-                if (!p) continue;
-                const card = cardNode(p);
-                cardMap.set(p.name, card);
-                grid.appendChild(card);
-            }
             browseContent.appendChild(grid);
+            syncGrid(grid, plugins);
         }
-        kit.fitAll(browseContent);
         return;
     }
 
-    const pagePlugins = state.plugins || [];
-    const total = state.matched_total != null ? state.matched_total : pagePlugins.length;
     if (!total || !pagePlugins.length) {
         if (state.loading && !(state.matched || []).length) {
             browseContent.appendChild(kit.loading('正在加载…'));
@@ -1333,13 +1373,10 @@ function renderBrowseContent() {
         }
         return;
     }
-    const grid = el('div', 'mk-grid');
-    for (const p of pagePlugins) {
-        const card = cardNode(p);
-        cardMap.set(p.name, card);
-        grid.appendChild(card);
-    }
-    browseContent.appendChild(grid);
+    const grid = reuse ? browseContent.firstElementChild : el('div', 'mk-grid');
+    if (reuse) browseContent.lastElementChild.remove(); // 旧分页条
+    else browseContent.appendChild(grid);
+    syncGrid(grid, pagePlugins);
 
     const more = el('div', 'mk-pager');
     more.appendChild(el('span', 'mk-pager-text', '已显示 ' + pagePlugins.length + ' / ' + total + ' 个'));
@@ -1349,7 +1386,6 @@ function renderBrowseContent() {
         more.appendChild(moreBtn);
     }
     browseContent.appendChild(more);
-    kit.fitAll(browseContent);
 }
 
 function onMore(tag) {
@@ -1769,8 +1805,9 @@ function applyProgress(pl) {
         p.cancellable = !!pl.cancellable;
         p.queued = !!pl.queued;
     }
-    const card = cardMap.get(pl.name);
-    if (card && card._syncProgress) card._syncProgress(p || pl);
+    for (const card of cardMap.get(pl.name) || []) {
+        if (card._syncProgress) card._syncProgress(p || pl);
+    }
     if (detailName === pl.name && drawerProg) drawerProg.sync(p || pl);
 }
 
@@ -1799,9 +1836,9 @@ function applyState() {
         if (app.setTab) app.setTab(activeTab);
     }
 
-    applyBrowse();
-    renderSources();
-    applyProxy();
+    if (activeTab === 'browse') applyBrowse();
+    if (activeTab === 'markets') renderSources();
+    if (activeTab === 'proxy') applyProxy();
     if (detailName) renderDrawer();
     showSubmittedResult();
 }

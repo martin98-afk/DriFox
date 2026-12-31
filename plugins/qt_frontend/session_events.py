@@ -3,6 +3,8 @@
 import logging
 import threading
 from contextlib import contextmanager
+from functools import partial
+from weakref import ref
 
 from .dependencies import action_queue, engine_session_events, event_bus
 
@@ -15,10 +17,12 @@ def sid_of(window):
 
 
 def notice(window, text):
-    from .qt import info_bar
-
     if text:
-        info_bar.InfoBar.info("会话", str(text), parent=window.window(), duration=6500, position=info_bar.InfoBarPosition.BOTTOM)
+        from .qt import info_bar
+
+        info_bar.InfoBar.info(
+            "会话", str(text), parent=window.window(), duration=6500, position=info_bar.InfoBarPosition.BOTTOM
+        )
 
 
 def dispatch_command(window, command, args):
@@ -35,18 +39,12 @@ def dispatch_command(window, command, args):
 def schedule(window):
     from PyQt5.QtCore import QTimer
 
-
-    available = list(engine_session_events.listeners())
-    if not available:
-        return
-    sid = sid_of(window)
-    if not sid:
+    available = [(name, cb) for name, cb, caps in engine_session_events.listeners() if "session.send" in caps]
+    if not available or not (sid := sid_of(window)):
         return
     token = getattr(window, "_reply_token", None)
     candidates = []
-    for name, cb, caps in available:
-        if "session.send" not in caps:
-            continue
+    for name, cb in available:
         out = engine_session_events.invoke(cb, "pending", session_id=sid)
         notice(window, out.get("notice"))
         if out.get("key") is not None:
@@ -54,44 +52,62 @@ def schedule(window):
     if not candidates:
         return
 
-    def attempt():
-        if getattr(window, "_is_destroyed", False) or token is not window._reply_token or sid != sid_of(window):
-            return
-        entries_for = getattr(window, "_pending_entries_for", None)
-        own_pending = entries_for(sid) if callable(entries_for) else window._pending_message_queue
-        if window._is_streaming or window._deferred_send_pending or own_pending:
-            return
-        if getattr(window, "_pending_history_load", None) or getattr(window, "_pending_close_after_leave", False):
-            return
-        for ticket in candidates:
-            if not engine_session_events.valid(ticket, sid):
-                continue
-            actions = action_queue.get_action_queue().peek(window._window_id)
-            if window._worker_actually_busy() or any(
-                item["payload"].get("expected_session_id") in (None, "", sid) for item in actions
-            ):
-                QTimer.singleShot(100, attempt)
-                return
-            name, cb, _, key = ticket
-            out = engine_session_events.invoke(cb, "idle", session_id=sid, key=key)
-            if not out.get("text"):
-                continue
-            try:
-                window._on_send_clicked(
-                    "SessionIdle",
-                    hook_event="SessionIdle",
-                    preserve_input=True,
-                    ephemeral=True,
-                    session_ticket=ticket,
-                    session_input=engine_session_events.context_messages(name, out["text"], out.get("untrusted")),
-                )
-            except Exception:
-                log.exception("空闲会话动作启动失败: %s", name)
-            if not window._is_streaming:
-                engine_session_events.invoke(cb, "rejected", session_id=sid, key=key)
-            break
+    # 同一窗口只保留一次重试。新请求可提前结束等待，销毁窗口时由 Qt 一起取消。
+    timer = getattr(window, "_session_idle_timer", None)
+    if timer is None:
+        timer = window._session_idle_timer = QTimer(window)
+        timer.setSingleShot(True)
+        timer.timeout.connect(partial(_attempt_idle, ref(window)))
+    window._pending_session_idle = token, sid, candidates
+    if not timer.isActive() or timer.interval():
+        timer.start(0)
 
-    QTimer.singleShot(0, attempt)
+
+def _attempt_idle(owner):
+    window = owner()
+    if window is None:
+        return
+    timer = window._session_idle_timer
+    token, sid, candidates = window._pending_session_idle
+    window._pending_session_idle = None
+    if getattr(window, "_is_destroyed", False) or token is not window._reply_token or sid != sid_of(window):
+        return
+    entries_for = getattr(window, "_pending_entries_for", None)
+    own_pending = entries_for(sid) if callable(entries_for) else window._pending_message_queue
+    if window._is_streaming or window._deferred_send_pending or own_pending:
+        return
+    if getattr(window, "_pending_history_load", None) or getattr(window, "_pending_close_after_leave", False):
+        return
+    for ticket in candidates:
+        if not engine_session_events.valid(ticket, sid):
+            continue
+        if window._worker_actually_busy() or any(
+            item["payload"].get("expected_session_id") in (None, "", sid)
+            for item in action_queue.get_action_queue().peek(window._window_id)
+        ):
+            # 校验期间可能再次唤醒，不要覆盖更新的票据。
+            if window._pending_session_idle is None:
+                window._pending_session_idle = token, sid, candidates
+                timer.start(100)
+            return
+        name, cb, _, key = ticket
+        out = engine_session_events.invoke(cb, "idle", session_id=sid, key=key)
+        if not out.get("text"):
+            continue
+        try:
+            window._on_send_clicked(
+                "SessionIdle",
+                hook_event="SessionIdle",
+                preserve_input=True,
+                ephemeral=True,
+                session_ticket=ticket,
+                session_input=engine_session_events.context_messages(name, out["text"], out.get("untrusted")),
+            )
+        except Exception:
+            log.exception("空闲会话动作启动失败: %s", name)
+        if not window._is_streaming:
+            engine_session_events.invoke(cb, "rejected", session_id=sid, key=key)
+        break
 
 
 _shortcut_batch = threading.local()
@@ -128,7 +144,7 @@ def _rebind_command_shortcuts(_):
     # try/except 拦不住——必须在任何 Qt 对象构造前返回。
     from PyQt5.QtWidgets import QApplication
 
-    if QApplication.instance() is None:
+    if not isinstance(QApplication.instance(), QApplication):
         log.debug("[Commands] 无 QApplication（headless 环境），跳过快捷键重绑定")
         return
     try:

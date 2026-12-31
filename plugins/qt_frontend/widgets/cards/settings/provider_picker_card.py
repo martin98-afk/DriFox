@@ -14,7 +14,7 @@
 - 左键在卡片内松开或用键盘确认时选择，移出卡片松开可取消。
 
 数据源：``ProviderRegistry``（providers 插件声明的 ``ProviderDef``），零硬编码。
-分组复用 ``provider_setting_card._group_of``，配色复用 ``_GROUP_COLORS``。
+原生和网页界面共用 ``provider_display.provider_wall_groups``。
 """
 
 from typing import Dict, List, Optional
@@ -254,66 +254,12 @@ class ProviderPickerCard(QWidget):
         self._build()
 
     def _build(self):
-        from ....dependencies import provider_catalog
-        from .provider_setting_card import _GROUP_COLORS, _GROUP_ORDER, _group_of
+        from .provider_display import provider_wall_groups
 
-        try:
-            providers = provider_catalog.all()
-        except Exception:
-            providers = []
-
-        # 按分组归集（保持注册表返回序）
-        # ⚠ 必须用 ProviderDef 的真实字段构造伪 info 喂给 _group_of：「本地」组的
-        # 判据是「认证方式 none 或 api_url 含 localhost」，而插件声明的这两项都在
-        # ProviderDef 上（auth_type / api_url）—— 传空 dict 会让本地类服务商
-        # （Ollama / LM Studio）永远落不进「本地」组。
-        grouped: Dict[str, list] = {}
-        for p in providers:
-            # 非 chat 能力实例（图像/视频/语音等）不进凭据四组，走后面动态能力组
-            if getattr(p, "capability_type", "chat") != "chat":
-                continue
-            pseudo_info = {
-                "认证方式": getattr(p, "auth_type", "") or "",
-                "API_URL": getattr(p, "api_url", "") or "",
-            }
-            group = _group_of(p.name, pseudo_info)
-            grouped.setdefault(group, []).append(p)
-
-        first_group = True
-        for group in _GROUP_ORDER:
-            items = grouped.get(group)
-            if not items:
-                continue
-            self._add_group_header(group, len(items), _GROUP_COLORS[group], first=first_group)
-            first_group = False
+        for i, (_, label, color, items) in enumerate(provider_wall_groups()):
+            self._add_group_header(label, len(items), color or None, first=i == 0)
             self._add_flow_row(
-                [
-                    (
-                        p.name,
-                        _provider_caption(getattr(p, "api_url", ""), getattr(p, "family", ""), group),
-                    )
-                    for p in items
-                ]
-            )
-
-        # 动态能力组（按注册表 capability_type 收集），排在凭据四组之后。
-        # color=None → 跟随主题 TEXT_MUTED（能力组无固定色，与「其他」组一致）
-        from .provider_setting_card import capability_sections_for_wall
-
-        for cap_type, label in capability_sections_for_wall():
-            caps = [p for p in providers if getattr(p, "capability_type", "chat") == cap_type]
-            if not caps:
-                continue
-            self._add_group_header(label, len(caps), None, first=first_group)
-            first_group = False
-            self._add_flow_row(
-                [
-                    (
-                        p.name,
-                        _provider_caption(getattr(p, "api_url", ""), getattr(p, "family", ""), label),
-                    )
-                    for p in caps
-                ]
+                [(p.name, _provider_caption(getattr(p, "api_url", ""), getattr(p, "family", ""), label)) for p in items]
             )
 
         # 「+ 自定义」入口（固定末位）。color=None → 用主题 TEXT_MUTED（refresh 时重算）

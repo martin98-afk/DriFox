@@ -7,10 +7,13 @@
 
 线程安全：所有变更走内部 RLock；监听器在锁外回调，异常不打断状态推进。
 """
+
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass, replace
+from collections import deque
+from contextvars import copy_context
+from dataclasses import dataclass
 from enum import StrEnum
 from time import time
 from typing import Callable, Optional
@@ -52,6 +55,21 @@ class ActivityRow:
         }
 
 
+# 只为改变活动行的事件取锁。成功结束和停止时移除，失败结束在投递时转为 ERROR。
+_TRANSITIONS = {
+    ev.RUN_STARTED: ActivityState.RUNNING,
+    ev.STREAM_STARTED: ActivityState.RUNNING,
+    ev.PERMISSION_REQUESTED: ActivityState.WAITING_ANSWER,
+    ev.QUESTION_REQUESTED: ActivityState.WAITING_ANSWER,
+    ev.PERMISSION_DECIDED: ActivityState.RUNNING,
+    ev.QUESTION_ANSWERED: ActivityState.RUNNING,
+    ev.ERROR: ActivityState.ERROR,
+    ev.RUN_FINISHED: None,
+    ev.RUN_STOPPED: None,
+}
+_EMPTY_ROW = ActivityRow("", ActivityState.RUNNING)
+
+
 class ActivityTable:
     """活跃会话表。
 
@@ -66,21 +84,23 @@ class ActivityTable:
 
     def __init__(self) -> None:
         self._rows: dict[str, ActivityRow] = {}
-        self._listeners: list[ActivityListener] = []
+        self._listeners: tuple[ActivityListener, ...] = ()
+        self._delivery = threading.local()
         self._lock = threading.RLock()
 
     # ── 监听 ──
     def add_listener(self, listener: ActivityListener) -> None:
         with self._lock:
             if listener not in self._listeners:
-                self._listeners.append(listener)
+                self._listeners += (listener,)
 
     def remove_listener(self, listener: ActivityListener) -> None:
         with self._lock:
             try:
-                self._listeners.remove(listener)
+                index = self._listeners.index(listener)
             except ValueError:
-                pass
+                return
+            self._listeners = self._listeners[:index] + self._listeners[index + 1 :]
 
     # ── 读取 ──
     def get(self, session_id: str) -> Optional[ActivityRow]:
@@ -113,85 +133,43 @@ class ActivityTable:
         ts: Optional[float] = None,
     ) -> bool:
         """按事件推进状态；返回是否产生了对 UI 可见的变化。"""
-        # 高频内容事件不改变活动状态，无需读时钟、争用表锁或分配临时对象。
-        if not session_id or event_type == ev.STREAM_CHUNK or event_type == ev.REASONING:
+        if not session_id or event_type not in _TRANSITIONS:
             return False
+        state = _TRANSITIONS[event_type]
         payload = payload or {}
+        if payload.get("dropped") and event_type in (ev.RUN_STOPPED, ev.RUN_FINISHED, ev.ERROR):
+            # 排队请求的终态只通知该请求的订阅者，不覆盖正在运行或等候回答的会话。
+            return False
+        if event_type == ev.RUN_FINISHED and not payload.get("ok", True):
+            state = ActivityState.ERROR
+        if state is None:
+            return self.remove(session_id)
+
         now = time() if ts is None else ts
-
         with self._lock:
-            prev = self._rows.get(session_id)
-            prev_seq = prev.seq if prev else 0
-            new_row: Optional[ActivityRow] = None
-            removed = False
-
-            if event_type in (ev.RUN_STARTED, ev.STREAM_STARTED):
-                new_row = ActivityRow(
-                    session_id=session_id,
-                    state=ActivityState.RUNNING,
-                    title=str(payload.get("title") or (prev.title if prev else "")),
-                    project=str(payload.get("project") or (prev.project if prev else "")),
-                    request_id=str(payload.get("request_id") or (prev.request_id if prev else "")),
-                    error="",
-                    updated_at=now,
-                    seq=max(seq, prev_seq),
-                )
-            elif event_type in (ev.PERMISSION_REQUESTED, ev.QUESTION_REQUESTED):
-                base = prev or ActivityRow(
-                    session_id=session_id, state=ActivityState.RUNNING, updated_at=now, seq=seq
-                )
-                new_row = replace(base, state=ActivityState.WAITING_ANSWER, updated_at=now, seq=max(seq, base.seq))
-            elif event_type in (ev.PERMISSION_DECIDED, ev.QUESTION_ANSWERED):
-                if prev is None or prev.state != ActivityState.WAITING_ANSWER:
-                    return False
-                new_row = replace(prev, state=ActivityState.RUNNING, updated_at=now, seq=max(seq, prev.seq))
-            elif event_type == ev.ERROR:
-                base = prev or ActivityRow(
-                    session_id=session_id, state=ActivityState.RUNNING, updated_at=now, seq=seq
-                )
-                new_row = replace(
-                    base,
-                    state=ActivityState.ERROR,
-                    error=str(payload.get("message") or payload.get("error") or ""),
-                    updated_at=now,
-                    seq=max(seq, base.seq),
-                )
-            elif event_type == ev.RUN_STOPPED:
-                if payload.get("dropped"):
-                    # 排队请求被丢弃（不是 running 的 run 结束）：活动表不动
-                    return False
-                if prev is None:
-                    return False
-                removed = True
-            elif event_type == ev.RUN_FINISHED:
-                if payload.get("ok", True):
-                    if prev is None:
-                        return False
-                    removed = True
-                else:
-                    # 失败结束：保留在活动表（ERROR），直到用户确认 / 新 run / 删除
-                    base = prev or ActivityRow(
-                        session_id=session_id, state=ActivityState.RUNNING, updated_at=now, seq=seq
-                    )
-                    new_row = replace(
-                        base,
-                        state=ActivityState.ERROR,
-                        error=str(payload.get("error") or base.error or "运行失败"),
-                        updated_at=now,
-                        seq=max(seq, base.seq),
-                    )
-            else:
+            prev = self._rows.get(session_id, _EMPTY_ROW)
+            if (
+                event_type in (ev.PERMISSION_DECIDED, ev.QUESTION_ANSWERED)
+                and prev.state != ActivityState.WAITING_ANSWER
+            ):
                 return False
+            title, project, request_id, error = prev.title, prev.project, prev.request_id, prev.error
+            if event_type in (ev.RUN_STARTED, ev.STREAM_STARTED):
+                title = str(payload.get("title") or title)
+                project = str(payload.get("project") or project)
+                request_id = str(payload.get("request_id") or request_id)
+                error = ""
+            elif event_type == ev.ERROR:
+                error = str(payload.get("message") or payload.get("error") or "")
+            elif event_type == ev.RUN_FINISHED:
+                error = str(payload.get("error") or error or "运行失败")
 
-            if removed:
-                del self._rows[session_id]
-            else:
-                assert new_row is not None
-                if prev == new_row:
-                    return False
-                self._rows[session_id] = new_row
+            row = ActivityRow(session_id, state, title, project, request_id, error, now, max(seq, prev.seq))
+            if row == prev:
+                return False
+            self._rows[session_id] = row
 
-        self._notify(session_id, None if removed else new_row)
+        self._notify(session_id, row)
         return True
 
     def dismiss_error(self, session_id: str) -> bool:
@@ -215,8 +193,26 @@ class ActivityTable:
 
     # ── 通知 ──
     def _notify(self, session_id: str, row: Optional[ActivityRow]) -> None:
-        with self._lock:
-            listeners = list(self._listeners)
+        listeners = self._listeners
+        if not listeners:
+            return
+        # 监听器可能同步确认错误。排在当前通知之后，避免后续监听器先看到移除再看到旧错误。
+        # 只排本线程的嵌套通知，保留各自的会话版本和订阅快照。
+        pending = getattr(self._delivery, "pending", None)
+        if pending is not None:
+            pending.append((copy_context(), listeners, session_id, row))
+            return
+        self._delivery.pending = pending = deque()
+        try:
+            self._deliver(listeners, session_id, row)
+            while pending:
+                context, targets, sid, update = pending.popleft()
+                context.run(self._deliver, targets, sid, update)
+        finally:
+            del self._delivery.pending
+
+    @staticmethod
+    def _deliver(listeners: tuple[ActivityListener, ...], session_id: str, row: Optional[ActivityRow]) -> None:
         for listener in listeners:
             try:
                 listener(session_id, row)

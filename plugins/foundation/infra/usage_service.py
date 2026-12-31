@@ -7,7 +7,7 @@ N tab × 同一 provider 会发起 N 路重复请求（N 路线程 + N 路 HTTP�
 本服务把请求按 (provider_name, config_id) 聚合为**全局 1 路**：
 - 缓存命中直接广播（所有窗口共享同一结果）
 - 未命中由单例后台线程抓取，写缓存后广播
-- active key 注册后由单例 定时器 统一轮询（TTL 过期重拉）
+- active key 由单例定时器统一轮询，窗口主动查询时复用 TTL 内的缓存
 
 关键约定：
 - 缓存不缓存 None（失败不污染缓存，下次请求自动重试）
@@ -24,12 +24,13 @@ from __future__ import annotations
 
 import threading
 import time
+from functools import partial
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from loguru import logger
-from . import dispatch
 
 from ..dependencies import provider_registry
+from . import dispatch
 
 
 class UsageService:
@@ -41,6 +42,10 @@ class UsageService:
     balance_ready = dispatch.Event()
 
     _instance: Optional["UsageService"] = None
+
+    # 主线程负责轮询与配置快照，后台线程只在此锁内提交结果。
+    _lock = threading.Lock()
+    _poll_timer: Optional[dispatch.Timer] = None
 
     # 轮询周期与缓存 TTL（秒）
     POLL_INTERVAL_MS = 60000
@@ -63,23 +68,17 @@ class UsageService:
         self._balance_cache: Dict[Tuple[str, str], Tuple[float, Any]] = {}
         # config_id → config 快照（dict copy，不持窗口引用）
         self._configs: Dict[str, dict] = {}
-        # 正在轮询的 plan key（有数据后注册，供 _on_poll_tick 重发）
+        # 首次请求即注册，慢请求跨过第一次 tick 时仍能继续轮询。
         self._active_plan_keys: set = set()
         # 正在轮询的 balance key（与 plan 同源 timer 统一驱动，60s 抓一次）
         self._active_balance_keys: set = set()
-        # 并发去重：正在抓取的 key（plan / balance 分集合：key 同为
-        # (provider_name, config_id)，共用会互相阻塞——_update_balance_display
-        # 先发 balance 再发 plan，plan 被判 in_flight 直接丢弃，圆环停在旧模型值）
-        self._in_flight_plan: set = set()
-        self._in_flight_balance: set = set()
-        self._poll_timer: Optional[dispatch.Timer] = None
-
-    # ========== 套餐用量 ==========
-
+        # 每次请求持有独立标记。配置失效后，即使同名请求已重发，旧回执也不会覆盖它。
+        self._in_flight_plan: dict[tuple[str, str], object] = {}
+        self._in_flight_balance: dict[tuple[str, str], object] = {}
 
     @staticmethod
     def _resolve_fetcher(provider_name: str) -> Optional[Callable]:
-        """套餐用量 fetcher：优先精确匹配，回退按 family 前缀匹配（注册表替身。
+        """套餐用量 fetcher：优先精确匹配，回退按 family 前缀匹配。
 
         服务商插件通过 ProviderDef.coding_plan_fetcher 注册；
         无插件声明时返回 None。
@@ -88,127 +87,90 @@ class UsageService:
         return registry._resolve_coding_plan_fetcher(provider_name)
 
     def request_coding_plan(self, provider_name: str, config_id: str, config: dict, force: bool = False) -> None:
-        """请求套餐用量：缓存命中→广播缓存；in_flight→跳过；否则后台抓取后广播。
-
-        无 fetcher 时同步 emit None（通知窗口隐藏圆环）。
-        结果写缓存 + 注册 active key（供单例轮询）。
-
-        force=True（轮询 tick 使用）：跳过缓存命中，每轮强制重拉。否则缓存
-        TTL(60s) 与 tick 周期(60s) 相同，抓取耗时导致 tick 时缓存年龄恒 < TTL，
-        永远命中旧值 → 实际每 2 轮（120s）才真刷新。
-        """
-        key = (provider_name, config_id)
-        if config_id:
-            self._configs[config_id] = dict(config or {})
-
-        fetcher = self._resolve_fetcher(provider_name)
-        if fetcher is None:
-            self.coding_plan_ready.emit(provider_name, config_id, None)
-            return
-
-        hit = self._plan_cache.get(key)
-        if not force and hit and time.monotonic() - hit[0] < self.PLAN_TTL_S:
-            # 缓存命中：key 有抓取资格，恢复/保持 active 注册，确保 singleShot
-            # 轮询 timer 存活（unregister 后新窗口命中缓存也要继续轮询）
-            self._active_plan_keys.add(key)
-            self.coding_plan_ready.emit(provider_name, config_id, hit[1])
-            self._ensure_poll_timer()
-            return
-
-        # A2 惰性回收：条目已过 TTL 且无活跃注册者 → 读取时顺手丢弃，
-        # 防长会话/unregister 残留条目无限累积（有 active 的过期条目保留，
-        # 由 tick force 重拉覆盖）
-        if hit is not None and key not in self._active_plan_keys:
-            self._plan_cache.pop(key, None)
-
-        if key in self._in_flight_plan:
-            # 并发去重：同一 key 已有一路在抓取，保持轮询 timer 存活等下一轮
-            # 补注册 active key 兜底轮询（抓取完成会广播，但轮询集合不能漏）
-            self._active_plan_keys.add(key)
-            self._ensure_poll_timer()
-            return  # 抓取完成会自行广播
-
-        self._in_flight_plan.add(key)
-
-        def _run():
-            try:
-                result = fetcher(dict(config or {}))
-            except Exception as e:
-                logger.warning(f"[UsageService] coding plan fetch error: {e}")
-                result = None
-            if result is not None:
-                self._plan_cache[key] = (time.monotonic(), result)
-            # 无论成败都注册 active key：失败不写缓存（不污染），但必须进入
-            # 轮询集合让 60s tick 持续重试——否则首次抓取失败后 key 永远不在
-            # 集合里，轮询 timer 因集合为空而死亡，圆环停止更新直到新建标签页。
-            self._active_plan_keys.add(key)
-            self._in_flight_plan.discard(key)
-            # 订阅者在主线程注册，回调也在主线程执行
-            self.coding_plan_ready.emit(provider_name, config_id, result)
-
-        threading.Thread(target=_run, daemon=True, name="usage-plan-fetch").start()
-        self._ensure_poll_timer()
-
-    # ========== 余额 ==========
+        """套餐用量。未注册时同步通知窗口隐藏圆环，轮询强制刷新。"""
+        self._request((provider_name, config_id), config, force, balance=False)
 
     def request_balance(self, provider_name: str, config_id: str, config: dict, force: bool = False) -> None:
-        """请求余额：缓存命中→广播缓存；in_flight→跳过；否则后台抓取后广播。
+        """余额和用量的在途请求独立，同一配置可同时查询两者。"""
+        self._request((provider_name, config_id), config, force, balance=True)
 
-        非白名单服务商同步 emit None（窗口隐藏余额组件）。
-        抓到有效结果（含 hide）即注册 active key，由单例 _poll_timer 统一
-        60s 轮询，与套餐用量共用同一 timer，UI 自动刷新。
+    def _request(self, key, config, force, *, balance):
+        provider_name, config_id = key
+        if balance:
+            signal = self.balance_ready
+            registry = provider_registry.ProviderRegistry.get_instance()
+            fetcher = (
+                partial(self._fetch_balance_sync, provider_name)
+                if registry.has_balance_support(provider_name)
+                else None
+            )
+            cache, ttl = self._balance_cache, self.BALANCE_TTL_S
+            active, pending = self._active_balance_keys, self._in_flight_balance
+        else:
+            signal = self.coding_plan_ready
+            fetcher = self._resolve_fetcher(provider_name)
+            cache, ttl = self._plan_cache, self.PLAN_TTL_S
+            active, pending = self._active_plan_keys, self._in_flight_plan
+        if fetcher is None:
+            signal.emit(provider_name, config_id, None)
+            return
 
-        force=True（轮询 tick 使用）：跳过缓存命中，每轮强制重拉（同
-        request_coding_plan 的 TTL/tick 同长竞态说明）。
-        """
-        key = (provider_name, config_id)
+        snapshot = dict(config or {})
         if config_id:
-            self._configs[config_id] = dict(config or {})
-
-        if not provider_registry.ProviderRegistry.get_instance().has_balance_support(provider_name):
-            self.balance_ready.emit(provider_name, config_id, None)
-            return
-
-        hit = self._balance_cache.get(key)
-        if not force and hit and time.monotonic() - hit[0] < self.BALANCE_TTL_S:
-            # 缓存命中：注册 active key 保证轮询 timer 存活（与 plan 同步）
-            self._active_balance_keys.add(key)
-            self.balance_ready.emit(provider_name, config_id, hit[1])
-            self._ensure_poll_timer()
-            return
-
-        # A2 惰性回收：过期且无活跃注册者的条目丢弃（同 plan 路径语义）
-        if hit is not None and key not in self._active_balance_keys:
-            self._balance_cache.pop(key, None)
-
-        if key in self._in_flight_balance:
-            # 并发去重：保持 timer 存活等抓取完成
-            # 补注册 active key 兜底轮询（对齐 plan 路径）
-            self._active_balance_keys.add(key)
-            self._ensure_poll_timer()
-            return
-
-        self._in_flight_balance.add(key)
+            self._configs[config_id] = snapshot
         self._ensure_poll_timer()
+        token = object()
+        with self._lock:
+            hit = None if force else cache.get(key)
+            if hit is not None and time.monotonic() - hit[0] >= ttl:
+                hit = None
+            if hit is None:
+                if key not in active:
+                    cache.pop(key, None)
+                if key in pending:
+                    return
+                pending[key] = token
+            active.add(key)
+        if hit is not None:
+            signal.emit(provider_name, config_id, hit[1])
+            return
 
-        def _run():
+        def finish(result):
+            with self._lock:
+                if pending.get(key) is not token:
+                    return
+                if result is not None:
+                    cache[key] = (time.monotonic(), result)
+
+            # 窗口可能在回执已排队、尚未投递时更换配置。只给主线程投递一次，
+            # 到达后再验证请求身份，避免旧广播覆盖新值。
+            def publish():
+                with self._lock:
+                    if pending.get(key) is not token:
+                        return
+                    del pending[key]
+                signal.emit(provider_name, config_id, result)
+
+            if dispatch.is_owner_thread() or not signal.has_listeners():
+                publish()
+            else:
+                dispatch.post(publish)
+
+        kind = "balance" if balance else "plan"
+
+        def run():
             try:
-                result = self._fetch_balance_sync(provider_name, dict(config or {}))
-            except Exception as e:
-                logger.warning(f"[UsageService] balance fetch error: {e}")
+                result = fetcher(snapshot.copy())
+            except Exception as exc:
+                logger.warning(f"[UsageService] {kind} fetch error: {exc}")
                 result = None
-            if result is not None:
-                # 后台线程只读写内存态（GIL 原子）；定时器 保活统一由主线程
-                # request_balance 路径 / tick 兜底负责，禁止跨线程操作 定时器。
-                self._balance_cache[key] = (time.monotonic(), result)
-            # 同 plan：失败也注册 active key，由 60s 轮询持续重试（防首次
-            # 失败后 key 脱离轮询集合、timer 死亡、余额显示永久停止更新）
-            self._active_balance_keys.add(key)
-            self._in_flight_balance.discard(key)
-            # 订阅者在主线程注册，回调也在主线程执行
-            self.balance_ready.emit(provider_name, config_id, result)
+            finish(result)
 
-        threading.Thread(target=_run, daemon=True, name="usage-balance-fetch").start()
+        try:
+            threading.Thread(target=run, daemon=True, name=f"usage-{kind}-fetch").start()
+        except RuntimeError as exc:
+            logger.warning(f"[UsageService] {kind} worker unavailable: {exc}")
+            finish(None)
 
     def _fetch_balance_sync(self, provider_name: str, config: dict) -> Optional[dict]:
         """同步查询余额（worker 线程执行，fetcher 由 providers 插件提供）。
@@ -219,12 +181,7 @@ class UsageService:
         - None                                                 非白名单/无 API key
         """
         result = provider_registry.ProviderRegistry.get_instance().balance_fetch(provider_name, config)
-        if result is None:
-            return None
-        if isinstance(result, dict) and "balance" in result:
-            result = dict(result)
-            result.setdefault("provider", provider_name)
-        elif isinstance(result, dict):
+        if isinstance(result, dict):
             result = dict(result)
             result.setdefault("provider", provider_name)
         return result
@@ -232,41 +189,31 @@ class UsageService:
     # ========== 生命周期 ==========
 
     def invalidate(self, config_id: str) -> None:
-        """配置变更时失效该 config 的用量/余额缓存（下次请求强制重拉）。
-
-        由 main_widget 在服务商配置保存后调用（invalidate 幂等，可重复调用）。
-        只删缓存条目与 config 快照，不影响 in_flight（进行中的请求结果
-        下次轮询自然覆盖）。
-        """
-        if not config_id:
-            return
-        for cache in (self._plan_cache, self._balance_cache):
-            for key in [k for k in cache if k[1] == config_id]:
-                cache.pop(key, None)
-        for active in (self._active_plan_keys, self._active_balance_keys):
-            for key in [k for k in active if k[1] == config_id]:
-                active.discard(key)
-        self._configs.pop(config_id, None)
+        """配置变更后立即撤销缓存、在途请求及轮询，下次请求使用新配置。"""
+        self._release(config_id, invalidate=True)
 
     def unregister(self, config_id: str) -> None:
-        """窗口关闭时清理该 config 的轮询注册与 config 快照。
+        """最后一个窗口关闭时退出轮询，缓存未过期的结果供新窗口复用。"""
+        self._release(config_id, invalidate=False)
 
-        缓存条目保留（供其它窗口复用）；仅停掉该 config 的 active key 轮询
-        与快照引用，避免已关闭窗口的配置持续触发后台请求。
-        """
+    def _release(self, config_id, *, invalidate):
         if not config_id:
             return
-        for active in (self._active_plan_keys, self._active_balance_keys):
-            for key in [k for k in active if k[1] == config_id]:
-                active.discard(key)
-        # A2 惰性回收：已过 TTL 的条目在他窗无复用价值，unregister 时直接
-        # 丢弃；未过期条目保留（他窗/重开窗口可复用，语义不变）
-        now = time.monotonic()
-        for cache, ttl in ((self._plan_cache, self.PLAN_TTL_S), (self._balance_cache, self.BALANCE_TTL_S)):
-            for key in [k for k in cache if k[1] == config_id]:
-                if now - cache[key][0] >= ttl:
-                    cache.pop(key, None)
         self._configs.pop(config_id, None)
+        now = time.monotonic()
+        with self._lock:
+            for active in (self._active_plan_keys, self._active_balance_keys):
+                active.difference_update([key for key in active if key[1] == config_id])
+            for pending in (getattr(self, "_in_flight_plan", {}), getattr(self, "_in_flight_balance", {})):
+                for key in tuple(pending):
+                    if key[1] == config_id:
+                        del pending[key]
+            for cache, ttl in ((self._plan_cache, self.PLAN_TTL_S), (self._balance_cache, self.BALANCE_TTL_S)):
+                for key in tuple(cache):
+                    if key[1] == config_id and (invalidate or now - cache[key][0] >= ttl):
+                        del cache[key]
+        if self._poll_timer and not (self._active_plan_keys or self._active_balance_keys):
+            self._poll_timer.stop()
 
     # ========== 轮询 ==========
 
@@ -278,35 +225,19 @@ class UsageService:
             self._poll_timer.start(self.POLL_INTERVAL_MS)
 
     def _on_poll_tick(self) -> None:
-        """轮询 tick：遍历 active keys 重发请求（缓存 TTL 过期则后台重拉）。
+        """每个 active key 每轮强制刷新一次，仍在途的请求由 _request 去重。"""
+        for active, request in (
+            (self._active_plan_keys, self.request_coding_plan),
+            (self._active_balance_keys, self.request_balance),
+        ):
+            for key in tuple(active):
+                provider_name, config_id = key
+                config = self._configs.get(config_id)
+                if config is None:
+                    active.discard(key)
+                else:
+                    request(provider_name, config_id, config, force=True)
 
-        同源 timer 驱动 plan + balance 两类 active keys，N tab × 同 provider
-        只发 1 路请求。balance 与 plan 各自的 request_* 内部会在命中 / 抓取
-        完成后调用 _ensure_poll_timer() 重启 timer。
-        """
-        keys = list(self._active_plan_keys)
-        for key in keys:
-            provider_name, config_id = key
-            config = self._configs.get(config_id)
-            if config is None:
-                # 窗口已 unregister，清理残留 key
-                self._active_plan_keys.discard(key)
-                continue
-            # force=True：tick 语义是「到期重拉」，跳过缓存命中，每轮必重拉
-            self.request_coding_plan(provider_name, config_id, config, force=True)
-
-        balance_keys = list(self._active_balance_keys)
-        for key in balance_keys:
-            provider_name, config_id = key
-            config = self._configs.get(config_id)
-            if config is None:
-                # 窗口已 unregister，清理残留 key
-                self._active_balance_keys.discard(key)
-                continue
-            # force=True：同 plan，每轮必重拉
-            self.request_balance(provider_name, config_id, config, force=True)
-
-        # 兜底：tick 内所有路径（命中/in_flight/无 fetcher）都会 return 不重启
-        # timer，这里保证只要还有 active key，轮询就继续下一轮
+        # 插件重载期间 fetcher 可能暂时缺席，轮询仍需续期。
         if self._active_plan_keys or self._active_balance_keys:
             self._ensure_poll_timer()

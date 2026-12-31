@@ -147,9 +147,11 @@ class HistoryFirstPaintMixin:
             container = area.widget()
             layout_height = int(container.height()) if container is not None else 0
         except (AttributeError, RuntimeError, TypeError):
+            container = None
             layout_height = 0
 
         from ..history_span import HistorySpan
+        from .reading_position_mixin import _chat_layout_widgets
 
         visible_placeholder = False
         visible_cards = 0
@@ -162,12 +164,13 @@ class HistoryFirstPaintMixin:
         signature = []
         card_cls = _message_card_cls()
         try:
-            for index in range(layout.count()):
-                item = layout.itemAt(index)
-                widget = item.widget() if item is not None else None
+            for widget in _chat_layout_widgets(
+                layout, viewport_top, viewport_bottom - 1, self.__dict__.get("_batch_placeholders")
+            ):
                 if isinstance(widget, HistorySpan):
                     # 只算与视口有实际交集的占位。屏外历史继续按需加载。
-                    if widget.y() < viewport_bottom and widget.y() + widget.height() > viewport_top:
+                    top = widget.y()
+                    if top < viewport_bottom and top + widget.height() > viewport_top and not widget.isHidden():
                         visible_placeholder = True
                         pending_cards += 1
                         unrendered_cards += 1
@@ -190,9 +193,9 @@ class HistoryFirstPaintMixin:
                         opening_launch = (
                             isinstance(process, QProcess) and not sip.isdeleted(process)
                             and not getattr(process, "remote", False) and not getattr(process, "retiring", False)
-                            and process.state() in (QProcess.Starting, QProcess.Running)
+                            and process.state() in (QProcess.ProcessState.Starting, QProcess.ProcessState.Running)
                         )
-                if top + height < viewport_top or top > viewport_bottom:
+                if top + height <= viewport_top or top >= viewport_bottom:
                     if not offscreen_pending:
                         offscreen_pending = not widget.is_layout_height_settled()
                     continue  # 不等这张卡；仅防止误把分批落高之间的间隙当成静止
@@ -270,7 +273,8 @@ class HistoryFirstPaintMixin:
         fills_reading = False
         if (
             isinstance(layout, ChatMessageLayout) and at_reading_position
-            and reading_target == viewport_top and pinned.parentWidget() is container
+            and reading_target == viewport_top and pinned is not None
+            and container is not None and pinned.parentWidget() is container
             and 0 < viewport_top < bar.maximum() == layout_height - viewport_height
             and signature and pending_cards == 0
             and not opening_pending and not self.__dict__.get("_loading_session")

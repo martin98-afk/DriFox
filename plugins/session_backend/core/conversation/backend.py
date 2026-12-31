@@ -707,7 +707,10 @@ class ChatBackend:
                 self._take_pending_delivery(session_id, delivery_id)
                 self._internal_delivery_pending.discard(delivery_id)
                 if pending:
+                    from .message_content import invalidate_consolidate_cache
+
                     existing.remove(previous)
+                    invalidate_consolidate_cache(existing)
                     session.bump_messages_version()
 
             def notify_subscribers(item):
@@ -846,12 +849,22 @@ class ChatBackend:
                 if not isinstance(meta, dict) or meta.get("kind") != "question" or meta.get("answered"):
                     return
                 updated = {**message, "_subagent_mail": {**meta, "answered": True}}
-                session.messages[index] = updated
-                session.bump_messages_version()
+                ChatBackend._replace_mail(session, index, updated)
                 self._persist_internal_delivery(session)
                 if self._service and (payload := public_delivery(updated)):
                     self._service.publish(session_id, ev.SUBAGENT_MAIL_UPDATED, {"payload": payload})
                 return
+
+    @staticmethod
+    def _replace_mail(session, index, message):
+        # 来信可能已在增量缓存的尾部校验窗口之外。
+        from .message_content import _TAIL_CHECK_W, invalidate_consolidate_cache
+
+        messages = session.messages
+        messages[index] = message
+        if index < len(messages) - _TAIL_CHECK_W:
+            invalidate_consolidate_cache(messages)
+        session.bump_messages_version()
 
     @staticmethod
     def _set_mail_pending(session, delivery_id, pending):
@@ -864,8 +877,7 @@ class ChatBackend:
                 mail["pending"] = True
             else:
                 mail.pop("pending", None)
-            session.messages[index] = {**message, "_subagent_mail": mail}
-            session.bump_messages_version()
+            ChatBackend._replace_mail(session, index, {**message, "_subagent_mail": mail})
             return
 
     def persist_mail_receipt(self, session_id: str, receipt_id: str) -> bool:
@@ -1227,7 +1239,7 @@ class ChatBackend:
 
         组件与语义不变：
         - 0ms:   MemoryManagerCore（全局单例，ToolResources 依赖）→ N16
-        - 200ms: ToolResources（plugins/tool_backend/toolkit 级联 import 8 模块 + LSP + codegraph）→ N17
+        - 200ms: ToolResources→ N17
         - 400ms: ChatEngine（依赖 tool_resources）→ N18
         - 600ms: SubAgentManager + MCP 连接 + git 缓存预热 → N19
 
@@ -2169,39 +2181,32 @@ class ChatBackend:
             messages = args[0] if args else None
             if not isinstance(messages, list) or not messages:
                 return
+        else:
+            # 终态可能先于最后一批 messages_updated 到达，优先使用事件携带的快照。
+            messages = next(
+                (
+                    arg for arg in args or ()
+                    if isinstance(arg, list) and arg and isinstance(arg[0], dict) and "role" in arg[0]
+                ),
+                None,
+            )
+
+        current = getattr(session, "messages", None)
+        if messages is not None:
             from .message_merge import merge_worker_messages
 
-            current = list(getattr(session, "messages", None) or [])
             merged = merge_worker_messages(messages, current)
-            merged = self._stamp_runner_elapsed(runner, merged)
-            session.set_messages(merged, preserve_compaction=False)
+            session.set_messages(self._stamp_runner_elapsed(runner, merged), preserve_compaction=False)
             if foreground:
                 if durable:
                     self._persist_runner_session(session, asynchronous=True)
                 return
         else:
-            # [并发] stream_finished/error 可能先于最后一批 messages_updated 到达：
-            # 事件参数里若带 worker 消息快照（list[dict]），落盘前同样合并，避免丢最后回复。
-            for arg in args or ():
-                if (
-                    isinstance(arg, list)
-                    and arg
-                    and isinstance(arg[0], dict)
-                    and "role" in arg[0]
-                ):
-                    from .message_merge import merge_worker_messages
-
-                    current = list(getattr(session, "messages", None) or [])
-                    merged = merge_worker_messages(arg, current)
-                    merged = self._stamp_runner_elapsed(runner, merged)
-                    session.set_messages(merged, preserve_compaction=False)
-                    break
-            else:
-                # 终态不带消息快照（如 finished_with_content 只有文本）：也要把最终耗时落盘。
-                current = list(getattr(session, "messages", None) or [])
-                stamped = self._stamp_runner_elapsed(runner, current)
-                if stamped is not current:
-                    session.set_messages(stamped, preserve_compaction=False)
+            # 只有最终正文时仍需记录本轮耗时。
+            current = list(current or ())
+            stamped = self._stamp_runner_elapsed(runner, current)
+            if stamped is not current:
+                session.set_messages(stamped, preserve_compaction=False)
         terminal_event = name if name in ("stream_finished", "error") else ""
         if terminal_event:
             self._runner_partial_persist_at.pop(session_id, None)
@@ -2783,8 +2788,10 @@ class ChatBackend:
             from_api = bool(args[2]) if len(args) > 2 else False
             runner = self._session_runners.get(sid)
             session = runner.session if runner else self._session_by_id(sid)
-            if session is not None:
-                session.record_prompt_usage(count, from_api)
+            if session is not None and count > 0:
+                # 不让后到的本地预估覆盖本会话的实测值。撤回、清空和摘要换代会显式失效。
+                if from_api or not session.last_api_prompt_tokens or session.last_api_prompt_from_usage is False:
+                    session.record_prompt_usage(count, from_api)
             svc.publish(sid, ev.CONTEXT_UPDATED, {"token_count": count, "limit": limit, "from_api": from_api})
         elif name == "context_activity":
             from ...dependencies import activity_api

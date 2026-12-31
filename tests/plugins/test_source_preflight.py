@@ -208,6 +208,41 @@ def test_replacement_during_read_rejects_mixed_revision(tmp_path, monkeypatch):
     assert reads == 2
 
 
+@pytest.mark.skipif(sys.platform != "darwin" or getattr(sys, "frozen", False), reason="macOS 源码启动")
+def test_macos_compiler_does_not_reload_desktop_entry_or_leave_helper(tmp_path):
+    """后台只编译源码，不能重新执行启动脚本或留下资源跟踪进程。"""
+    import subprocess
+
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    entry = tmp_path / "隔离启动.py"
+    write_text_keep_eol(entry, """
+import marshal, os, sys
+from pathlib import Path
+import psutil
+
+if __name__ != '__main__':
+    Path('loaded-twice').touch()
+else:
+    sys.path.insert(0, sys.argv[1])
+    from plugins.extension_host.loaders import tool_preflight as prep
+    me = psutil.Process()
+    initial = {p.pid for p in me.children()}
+    compiler = prep._FrozenCompiler()
+    try:
+        assert compiler.process.pid != os.getpid()
+        data = compiler.call(prep._compile_bytes, b"sentinel = 1", "fixture.py", sys.flags.optimize)
+        assert marshal.loads(data).co_filename == "fixture.py"
+    finally:
+        compiler.close()
+    assert not Path('loaded-twice').exists()
+    assert not [p.name() for p in me.children() if p.pid not in initial]
+""")
+    subprocess.run([sys.executable, str(entry), root], cwd=tmp_path, check=True, timeout=15)
+    assert not (tmp_path / "loaded-twice").exists()
+
+
 def test_process_preflight_stays_out_of_watchdog_frames(tmp_path, monkeypatch):
     """与看门狗同时抓栈时，宿主只能看到预处理请求，不能持有编译器的 Python 帧。"""
     from concurrent import interpreters

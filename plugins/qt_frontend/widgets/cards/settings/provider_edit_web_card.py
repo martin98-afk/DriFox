@@ -6,52 +6,23 @@
 对外保留同名信号与 ``_on_save`` 接口，controller 侧无需改动调用方式。
 """
 
-import threading
+import weakref
 
 from loguru import logger
-from PyQt5.QtCore import pyqtSignal
-from PyQt5.QtWidgets import QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QVBoxLayout
 
-from ....dependencies import constants, provider_profiles
-from ....dependencies import provider_catalog
-from ....utils.provider_ui_meta import get_auth_type, get_preset_urls, recover_provider_login
+from ....dependencies import constants, model_metadata, provider_catalog, provider_profiles
+from ....utils.provider_ui_meta import get_auth_type, get_preset_urls
+from ...capability_badges import effort_values_of
+from .provider_display import provider_icon_uri
+from .provider_form import ProviderForm
 from .web_settings_page import SettingsWebPage
 
-_PROVIDER_ICON_CACHE: dict = {}
 _CUSTOM_PROVIDER = "自定义（OpenAI 兼容）"
 
 
 def _provider_icon_uri(provider_name: str) -> str:
-    """服务商图标 → PNG data URI（取不到返回空，网页不渲染图标）"""
-    try:
-        from ....qt.config import isDarkTheme
-
-        key = (provider_name, bool(isDarkTheme()))
-    except Exception:  # noqa: BLE001
-        key = (provider_name, False)
-    if key in _PROVIDER_ICON_CACHE:
-        return _PROVIDER_ICON_CACHE[key]
-    uri = ""
-    try:
-        from ....utils.provider_icons import get_provider_icon
-
-        icon = get_provider_icon(provider_name)
-        if icon is not None and not icon.isNull():
-            import base64
-
-            from PyQt5.QtCore import QBuffer, QIODevice
-
-            pix = icon.pixmap(32, 32)
-            if not pix.isNull():
-                buf = QBuffer()
-                buf.open(QIODevice.WriteOnly)
-                if pix.save(buf, "PNG"):
-                    uri = "data:image/png;base64," + base64.b64encode(bytes(buf.data())).decode("ascii")
-                buf.close()
-    except Exception:  # noqa: BLE001
-        uri = ""
-    _PROVIDER_ICON_CACHE[key] = uri
-    return uri
+    return provider_icon_uri(provider_name, 32)
 
 
 class _EmbeddedProviderSection:
@@ -63,8 +34,7 @@ class _EmbeddedProviderSection:
 
     def __init__(self, page, form) -> None:
         self._page = page
-        self._form = form
-        self.schema = None
+        self._form = weakref.proxy(form)
 
     @property
     def _view(self):
@@ -88,7 +58,6 @@ class _EmbeddedProviderSection:
         pass
 
     def set_schema(self, schema: dict) -> None:
-        self.schema = schema
         self._page.call_js("__setProviderForm", self._payload(schema))
 
     def _payload(self, schema: dict) -> dict:
@@ -97,11 +66,7 @@ class _EmbeddedProviderSection:
             title = f"添加: {form.preset_provider}" if form.preset_provider else "添加供应商"
             back_to = "wall"
         else:
-            display = (
-                form.provider_info.get("name")
-                or form.provider_name
-                or form._provider_def_name()
-            )
+            display = form.provider_info.get("name") or form.provider_name or form._provider_def_name()
             title = f"编辑: {display}"
             back_to = "list"
         return {
@@ -113,45 +78,21 @@ class _EmbeddedProviderSection:
         }
 
 
-class ProviderEditWebCard(QWidget):
+class ProviderEditWebCard(ProviderForm):
     """服务商编辑卡片（WebView 版）"""
-
-    saved = pyqtSignal(str, dict)  # provider_name, provider_info
-    closed = pyqtSignal()
-    _fetchDone = pyqtSignal(int, list, list, str)
-    fetchSuccess = pyqtSignal(list)
-    fetchFailed = pyqtSignal(str)
-    _loginDone = pyqtSignal(int, str, str)
-    loginSuccess = pyqtSignal(str, str)  # api_key, info
-    loginFailed = pyqtSignal(str)
 
     def __init__(
         self,
         provider_name: str = "",
-        provider_info: dict = None,
+        provider_info: dict | None = None,
         is_new: bool = True,
         parent=None,
         preset_provider: str = "",
         embedded_page=None,
     ):
-        super().__init__(parent)
-        self._disposed = False
+        super().__init__(provider_name, provider_info, is_new, parent, preset_provider)
         self._embedded_page = embedded_page
-        self.provider_name = provider_name
-        self.provider_info = (provider_info or {}).copy()
-        self.is_new = is_new
-        self.preset_provider = str(preset_provider or "")
-        self._original_info = (provider_info or {}).copy()
-        self._fetched_models = []
-        self._filtered_out_models = []
-        self._fetch_meta = {}
-        self._fetch_generation = 0
-        self._fetch_running = False
         self._login_result = ""
-        self._login_key = ""
-        self._login_generation = 0
-        self._login_running = False
-        self._login_cancel = None
         self._caps_cache = {}
         self._init_state()
 
@@ -169,13 +110,6 @@ class ProviderEditWebCard(QWidget):
                 parent=self,
             )
             layout.addWidget(self._section)
-
-        self._fetchDone.connect(self._accept_fetch)
-        self.fetchSuccess.connect(self._on_fetch_success)
-        self.fetchFailed.connect(self._on_fetch_failed)
-        self._loginDone.connect(self._accept_login)
-        self.loginSuccess.connect(self._on_login_success)
-        self.loginFailed.connect(self._on_login_failed)
 
     def activate_embedded(self) -> None:
         """内嵌到统一供应商页后：推送当前表单。"""
@@ -204,10 +138,8 @@ class ProviderEditWebCard(QWidget):
                 self._provider_type = _CUSTOM_PROVIDER
                 template = {}
         else:
-            self._provider_type = str(
-                self.provider_info.get("provider_name") or self.provider_name or ""
-            )
-            template = constants.provider_default_config(self.provider_name) or self.provider_info
+            self._provider_type = str(self.provider_info.get("provider_name") or self.provider_name or "")
+            template = constants.provider_default_config(self._provider_type) or self.provider_info
 
         self._template = template or {}
         current_model = self.provider_info.get("模型名称", self._template.get("模型名称", ""))
@@ -218,10 +150,8 @@ class ProviderEditWebCard(QWidget):
             key = self._provider_type
             if key in merged:
                 models = list(merged[key])
-            elif not self.is_new and constants.provider_default_config(self.provider_name) is not None:
-                dm = (constants.provider_default_config(self.provider_name) or {}).get("模型名称", "")
-                if dm:
-                    models = [dm]
+            elif not self.is_new and self._template.get("模型名称"):
+                models = [self._template["模型名称"]]
         if current_model and current_model not in models:
             models.append(current_model)
         self._disabled = set(str(m) for m in (self.provider_info.get("模型关闭列表") or []))
@@ -278,8 +208,7 @@ class ProviderEditWebCard(QWidget):
                     "key": "pe:field:provider_type",
                     "title": "供应商",
                     "options": [
-                        {"value": n, "label": n}
-                        for n in dict.fromkeys([_CUSTOM_PROVIDER, *provider_catalog.names()])
+                        {"value": n, "label": n} for n in dict.fromkeys([_CUSTOM_PROVIDER, *provider_catalog.names()])
                     ],
                 }
             )
@@ -407,32 +336,40 @@ class ProviderEditWebCard(QWidget):
         return {"sections": sections}
 
     def _model_items(self) -> list:
-        from ....dependencies import model_metadata
-
-        # 一轮建表共享服务商档案和能力目录，逐项保留模型声明与价格。
-        with model_metadata.model_display_batch():
-            return self._build_model_rows()
+        # 仅缓存当前目录，删除再恢复的模型要读取新的声明和价格。
+        cache = self._caps_cache
+        if cache and (removed := cache.keys() - self._models):
+            self._caps_cache = cache = {k: v for k, v in cache.items() if k not in removed}
+        provider = self._provider_def_name()
+        with model_metadata.model_display_batch() as resolve:
+            for name in self._models:
+                if name in cache:
+                    continue
+                try:
+                    cache[name] = resolve(name, provider) or {}
+                except Exception:  # 单项查询失败只影响这次展示
+                    continue
+        return self._build_model_rows()
 
     def _build_model_rows(self) -> list:
+        def fmt(v):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+                return ""
+            return f"${v:.2f}"
+
         items = []
         for name in self._models:
             caps = self._caps_for(name)
-            cost = caps.get("cost") if isinstance(caps.get("cost"), dict) else {}
-
-            def fmt(v):
-                if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
-                    return ""
-                return f"${v:.2f}"
+            cost = caps.get("cost")
+            if not isinstance(cost, dict):
+                cost = {}
 
             items.append(
                 {
                     "name": name,
                     "enabled": name not in self._disabled,
                     "meta": self._model_meta(caps),
-                    "prices": {
-                        k: fmt(cost.get(k))
-                        for k in ("input", "output", "cache_read", "cache_write")
-                    },
+                    "prices": {k: fmt(cost.get(k)) for k in ("input", "output", "cache_read", "cache_write")},
                     # 排序用数值（prices 是格式化字符串，拿它比大小永远是 null）
                     "cost": cost,
                     "badges": self._model_badges(caps),
@@ -443,16 +380,7 @@ class ProviderEditWebCard(QWidget):
         return items
 
     def _caps_for(self, name: str) -> dict:
-        if name not in self._caps_cache:
-            try:
-                from ....dependencies import model_metadata
-
-                self._caps_cache[name] = (
-                    model_metadata.resolve_capabilities_for_model(name, self._provider_def_name()) or {}
-                )
-            except Exception:  # noqa: BLE001 - 能力查询失败不影响列表
-                self._caps_cache[name] = {}
-        return self._caps_cache[name]
+        return self._caps_cache.get(name, {})
 
     @staticmethod
     def _model_meta(caps: dict) -> str:
@@ -467,8 +395,6 @@ class ProviderEditWebCard(QWidget):
         if caps.get("supports_think_toggle"):
             badges.append({"text": "开关思考", "tone": "think"})
         try:
-            from ...capability_badges import effort_values_of
-
             values = effort_values_of(caps)
             if values:
                 badges.append({"text": "/".join(values), "tone": "effort"})
@@ -519,12 +445,13 @@ class ProviderEditWebCard(QWidget):
                 self._form[field] = str(value).lower() == "true"
                 return
             if field in ("api_key", "api_url", "capability") and self._form.get(field) != value:
-                self._fetch_generation += 1
-                self._set_fetch_running(False)
+                if field == "capability":
+                    self._invalidate_fetch()
+                else:
+                    if self._login_result and not self._login_running:
+                        self._set_login_result("")
+                    self._connection_changed()
                 self._section.call_js("__setStatus", "pe:fetch_result", "")
-                self._fetch_meta = {}
-                if field in ("api_key", "api_url") and self._login_result and not self._login_running:
-                    self._set_login_result("")
             self._form[field] = value
             return
         if key.startswith("pe:extra:"):
@@ -550,16 +477,11 @@ class ProviderEditWebCard(QWidget):
             self._abort_login()
         self._login_result = ""
         self._form["api_key"] = ""
-        self._fetch_generation += 1
-        self._set_fetch_running(False)
-        self._fetch_meta = {}
+        self._invalidate_fetch()
         self._form["api_url"] = template.get("API_URL", "")
         self._form["config_name"] = name
         self._form["capability"] = self._provider_capability()
-        self._form["extra"] = {
-            f.key: str(self.provider_info.get(f.key, "") or "")
-            for f in self._extra_fields_of(name)
-        }
+        self._form["extra"] = {f.key: str(self.provider_info.get(f.key, "") or "") for f in self._extra_fields_of(name)}
         merged = [] if custom else constants.get_merged_provider_models().get(name, []) or []
         models = list(merged)
         default_model = template.get("模型名称", "")
@@ -568,8 +490,6 @@ class ProviderEditWebCard(QWidget):
         self._models = provider_profiles.recent_models([str(m) for m in models if m])
         self._disabled = set()
         self._caps_cache.clear()
-        self._fetched_models = []
-        self._filtered_out_models = []
         self._section.set_schema(self._schema())
 
     # ── 动作分发 ────────────────────────────────────
@@ -616,7 +536,8 @@ class ProviderEditWebCard(QWidget):
     def _remove_model(self, name: str) -> None:
         if name in self._models:
             self._models.remove(name)
-            self._disabled.discard(name)
+            if name not in self._models:
+                self._disabled.discard(name)
             self._refresh_models_js()
 
     def _restore_model(self, name: str) -> None:
@@ -631,10 +552,10 @@ class ProviderEditWebCard(QWidget):
         tail = action.split(":", 3)[3] if action.count(":") >= 3 else ""
         op, _, raw_names = tail.partition(":")
         try:
-            names = [str(n) for n in json.loads(raw_names)] if raw_names else []
-        except Exception:  # noqa: BLE001
+            names = json.loads(raw_names)
+        except ValueError, RecursionError:
             return
-        if not op or not names:
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
             return
         if op in ("enable", "disable"):
             enabled = op == "enable"
@@ -659,7 +580,7 @@ class ProviderEditWebCard(QWidget):
                 else:
                     kept.append(name)
             self._models[:] = kept
-            self._disabled.difference_update(names)
+            self._disabled.difference_update(set(names).difference(kept))
         else:
             return
         self._refresh_models_js()
@@ -678,7 +599,9 @@ class ProviderEditWebCard(QWidget):
             settings = base_settings()
             overrides = dict(settings.llm_model_overrides.value or {})
             updated = model_declarations.apply_declarations(overrides, self._provider_def_name(), name, dialog.declared)
-            updated = model_declarations.apply_protocol_entry(updated, self._provider_def_name(), name, dialog.protocol_entry)
+            updated = model_declarations.apply_protocol_entry(
+                updated, self._provider_def_name(), name, dialog.protocol_entry
+            )
             settings.set(settings.llm_model_overrides, updated, save=True)
             self._caps_cache.pop(name, None)
             self._refresh_models_js(update_candidates=False)
@@ -701,74 +624,24 @@ class ProviderEditWebCard(QWidget):
         if self._disposed or self._fetch_running:
             return
         self._section.call_js("__setStatus", "pe:fetch_result", "")
-        api_url = str(self._form["api_url"] or "").strip()
-        api_key = str(self._form["api_key"] or "").strip()
-        provider_name = self._provider_type
-        self._fetch_generation += 1
-        generation = self._fetch_generation
+        self._request_models(
+            self._provider_type,
+            str(self._form["api_url"] or "").strip(),
+            str(self._form["api_key"] or "").strip(),
+            self._auth_type(),
+            str(self._form["capability"] or "chat"),
+        )
 
-        p = provider_catalog.get(provider_name)
-        hook = p.capabilities.get("models_hook") if p else None
-        if hook is not None:
-            self._set_fetch_running(True)
-            hook_config = {
-                "API_URL": api_url,
-                "API_KEY": api_key,
-                "模型名称": str(self.provider_info.get("模型名称", "") or ""),
-                "认证方式": get_auth_type(provider_name, self.provider_info.get("认证方式", "")),
-            }
-            threading.Thread(
-                target=self._do_fetch_thread, args=(generation, hook, hook_config), daemon=True
-            ).start()
-            return
-
-        fetch_auth = self._auth_type()
-        if not api_url or (not api_key and fetch_auth.lower() != "none"):
-            missing = "API URL" if not api_url else "API Key"
-            self._section.call_js("__setStatus", "pe:fetch_result", f"请先填写 {missing}，再获取模型列表。")
-            return
-
-        self._set_fetch_running(True)
-        fetch_capability = str(self._form["capability"] or "chat")
-
-        def do_fetch():
-            from .provider_edit_card import fetch_provider_models
-
-            return fetch_provider_models(api_url, api_key, provider_name, fetch_auth, fetch_capability)
-
-        threading.Thread(target=self._do_fetch_thread, args=(generation, do_fetch), daemon=True).start()
-
-    def _do_fetch_thread(self, generation: int, fetch_func, *args) -> None:
-        try:
-            result = fetch_func(*args)
-            if isinstance(result, tuple):
-                models, removed = list(result[0]), list(result[1]) if len(result) > 1 else []
-            else:
-                models, removed = list(result), []
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[ProviderEditWeb] 获取模型列表失败: {e}")
-            self._emit_if_alive("_fetchDone", generation, [], [], str(e))
-            return
-        self._emit_if_alive("_fetchDone", generation, models, removed, "")
-
-    def _accept_fetch(self, generation: int, models: list, removed: list, error: str) -> None:
-        # 回到界面线程后再核对，切换供应商或修改连接时丢弃上一请求的结果。
-        if self._disposed or generation != self._fetch_generation:
-            return
-        self._set_fetch_running(False)
-        self._filtered_out_models = removed
-        if models:
-            self.fetchSuccess.emit(models)
-        else:
-            self.fetchFailed.emit(error)
+    def _missing_fetch_field(self, field):
+        self._section.call_js("__setStatus", "pe:fetch_result", f"请先填写 {field}，再获取模型列表。")
 
     def _on_fetch_success(self, models: list) -> None:
         if self._disposed:
             return
         fetched = [str(m) for m in (models or []) if m]
-        keep = set(provider_profiles.recent_models(
-            self._models + fetched, self.provider_info.get("模型名称"), self._disabled
-        ))
+        keep = set(
+            provider_profiles.recent_models(self._models + fetched, self.provider_info.get("模型名称"), self._disabled)
+        )
         self._models[:] = [m for m in self._models if m in keep]
         self._fetched_models = [m for m in fetched if m in keep]
         from ....dependencies import model_discovery
@@ -777,7 +650,9 @@ class ProviderEditWebCard(QWidget):
         added = len(self._prepend_models(self._fetched_models))
         self._refresh_models_js()
         detail = f"新增 {added} 个，已置顶" if added else "列表中已有全部模型"
-        self._section.call_js("__setStatus", "pe:fetch_result", f"获取到 {len(self._fetched_models)} 个模型，{detail}。")
+        self._section.call_js(
+            "__setStatus", "pe:fetch_result", f"获取到 {len(self._fetched_models)} 个模型，{detail}。"
+        )
 
     def _on_fetch_failed(self, reason: str = "") -> None:
         if self._disposed:
@@ -790,147 +665,16 @@ class ProviderEditWebCard(QWidget):
 
     # ── 登录（OAuth 类）─────────────────────────────
 
-    def _open_register_url(self) -> None:
-        cfg = constants.provider_default_config(self._provider_type)
-        url = (cfg or {}).get("获取地址", "")
-        if url:
-            from ....links import open_link
+    def _set_login_busy(self, busy: bool):
+        self._section.call_js("__setLoginState", busy)
 
-            open_link(url)
+    def _fill_login_key(self, api_key: str):
+        self._write_value("pe:field:api_key", api_key)
+        self._section.push_value("pe:field:api_key", api_key)
 
     def _set_login_result(self, text: str) -> None:
         self._login_result = text
         self._section.call_js("__setStatus", "pe:login_result", text)
-
-    def _on_auto_login(self) -> None:
-        if self._login_running:
-            self._abort_login()
-            return
-        p = provider_catalog.get(self._provider_type)
-        hook = p.capabilities.get("login_hook") if p else None
-        if hook is None:
-            logger.warning(
-                f"[ProviderEditWeb] provider={self._provider_type!r} 无 login_hook，登录不可用"
-            )
-            return
-        logger.info(f"[ProviderEditWeb] 发起登录 provider={self._provider_type}")
-        self._login_generation += 1
-        gen = self._login_generation
-        self._login_running = True
-        cancel_event = threading.Event()
-        self._login_cancel = cancel_event
-        self._section.call_js("__setLoginState", True)
-        self._set_login_result("正在等待授权结果。浏览器完成后，请等此处显示授权成功再保存。")
-        from ....qt.info_bar import InfoBar, InfoBarPosition
-        from ...tab_manager_window import TabManagerWindow
-
-        parent = TabManagerWindow.get_instance() or self.window()
-        hint = (
-            str(p.capabilities.get("login_hint", "") or "")
-            or "已打开浏览器等待授权，完成后自动回填（可点「中止」退出，最长等待 5 分钟）"
-        )
-        InfoBar.info(
-            "登录", hint, parent=parent, duration=10000, position=InfoBarPosition.BOTTOM
-        )
-        threading.Thread(
-            target=self._do_login_thread, args=(hook, gen, cancel_event), daemon=True
-        ).start()
-
-    def _abort_login(self) -> None:
-        self._login_generation += 1
-        self._login_running = False
-        if self._login_cancel is not None:
-            self._login_cancel.set()
-            self._login_cancel = None
-        self._reset_login_btn()
-        self._set_login_result("登录已中止，未更新凭据。")
-        from ....qt.info_bar import InfoBar, InfoBarPosition
-        from ...tab_manager_window import TabManagerWindow
-
-        parent = TabManagerWindow.get_instance() or self.window()
-        InfoBar.info(
-            "已中止登录", "登录已中止，可随时重新发起。", parent=parent, duration=3000,
-            position=InfoBarPosition.BOTTOM,
-        )
-
-    def _reset_login_btn(self) -> None:
-        self._login_running = False
-        self._login_cancel = None
-        self._section.call_js("__setLoginState", False)
-
-    @staticmethod
-    def _hook_accepts_cancel(hook) -> bool:
-        import inspect
-
-        try:
-            params = inspect.signature(hook).parameters
-        except (TypeError, ValueError):
-            return False
-        if "cancel_event" in params:
-            return True
-        return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-
-    def _do_login_thread(self, hook, gen: int = 0, cancel_event=None) -> None:
-        logger.info(
-            f"[ProviderEditWeb] 登录钩子开始 provider={self._provider_type} "
-            f"accepts_cancel={self._hook_accepts_cancel(hook)}"
-        )
-        try:
-            if self._hook_accepts_cancel(hook):
-                result = hook(cancel_event=cancel_event)
-            else:
-                result = hook()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[ProviderEditWeb] 登录钩子失败: {e}")
-            self._emit_if_alive("_loginDone", gen, "", str(e))
-            return
-        if gen != self._login_generation:
-            return
-        if not result or not result.get("api_key"):
-            logger.warning("[ProviderEditWeb] 登录结果为空")
-            self._emit_if_alive("_loginDone", gen, "", "登录结果为空")
-            return
-        self._emit_if_alive("_loginDone", gen, result["api_key"], result.get("info") or "")
-
-    def _accept_login(self, generation: int, api_key: str, info: str) -> None:
-        # 旧授权可能已排入 Qt 事件队列，此时用户已切换模板并发起新授权。
-        if self._disposed or not self._login_running or generation != self._login_generation:
-            return
-        if api_key:
-            self.loginSuccess.emit(api_key, info)
-        else:
-            self.loginFailed.emit(info)
-
-    def _on_login_success(self, api_key: str, info: str) -> None:
-        if self._disposed or not self._login_running:
-            return
-        self._reset_login_btn()
-        self._write_value("pe:field:api_key", api_key)
-        self._section.push_value("pe:field:api_key", api_key)
-        self._login_key = api_key
-        self._set_login_result("授权成功，DriFox 已收到新凭据。请点击「保存」使其生效。")
-        from ....qt.info_bar import InfoBar, InfoBarPosition
-        from ...tab_manager_window import TabManagerWindow
-
-        parent = TabManagerWindow.get_instance() or self.window()
-        InfoBar.success(
-            "登录成功", info or "API Key 已回填，请保存配置", parent=parent, duration=4000,
-            position=InfoBarPosition.BOTTOM,
-        )
-
-    def _on_login_failed(self, reason: str) -> None:
-        if self._disposed:
-            return
-        self._reset_login_btn()
-        self._set_login_result(f"登录失败，未更新凭据。{reason[:120]}")
-        from ....qt.info_bar import InfoBar, InfoBarPosition
-        from ...tab_manager_window import TabManagerWindow
-
-        parent = TabManagerWindow.get_instance() or self.window()
-        InfoBar.error(
-            "登录失败", reason[:120], parent=parent, duration=5000,
-            position=InfoBarPosition.BOTTOM,
-        )
 
     # ── 保存 / 关闭 ─────────────────────────────────
 
@@ -970,35 +714,7 @@ class ProviderEditWebCard(QWidget):
             disabled_models=[m for m in self._models if m in self._disabled],
         )
 
-        if plan["confirm_clear"]:
-            from ...common_dialogs import ConfirmDialog
-            from ...tab_manager_window import TabManagerWindow
-
-            parent = TabManagerWindow.get_instance() or self.window()
-            dialog = ConfirmDialog(
-                title="清空模型列表",
-                content="模型列表已清空。保存后该供应商将没有可选模型，确定继续？",
-                confirm_text="清空并保存",
-                cancel_text="返回修改",
-                parent=parent,
-            )
-            confirmed = {}
-            dialog.confirmed.connect(lambda: confirmed.update(yes=True))
-            dialog.exec_()
-            if not confirmed.get("yes"):
-                return
-
-        if not self.is_new and self._login_key:
-            try:
-                recover_provider_login(self._provider_type, self._original_info, plan["payload"], self._login_key)
-            except Exception as exc:
-                from ....qt.info_bar import InfoBar
-
-                logger.warning(f"保存授权失败（{type(exc).__name__}）")
-                InfoBar.error("未保存", "无法更新本机授权，请检查存储后重试。", parent=self.window())
-                return
-        self.provider_info = plan["payload"]
-        self.saved.emit(self._provider_type, self.provider_info)
+        self._save_plan(self._provider_type, plan)
 
     def refresh_after_catalog_update(self) -> None:
         """模型目录缓存更新：清能力缓存并刷新行内模型能力展示。"""
@@ -1014,20 +730,3 @@ class ProviderEditWebCard(QWidget):
         section = self.__dict__.get("_section")
         if section is not None:
             section.refresh_style()
-
-    def dispose(self) -> None:
-        if self._disposed:
-            return
-        self._disposed = True
-        self._login_generation += 1
-        if self._login_cancel is not None:
-            self._login_cancel.set()
-        self.deleteLater()
-
-    def _emit_if_alive(self, signal_name: str, *args) -> None:
-        if self._disposed:
-            return
-        try:
-            getattr(self, signal_name).emit(*args)
-        except RuntimeError:
-            pass

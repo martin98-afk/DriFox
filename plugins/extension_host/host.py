@@ -434,7 +434,8 @@ class PluginHostService:
                         yield 4
                 # 服务可能立即读取存储，只允许无副作用的发现和编译提前执行。
                 while ready and not ready():
-                    yield 8
+                    # 支持通知的前端直接登记恢复回调。旧前端仍按原间隔检查。
+                    yield getattr(ready, "when_ready", 8)
                 yield from service_startup_steps(pm)
                 # 工具加载器首次解析运行时依赖时会逐项核对分发路径。
                 # 避免与上下文扫描同时争抢导入锁，并给已发布的服务一次事件派发机会。
@@ -453,7 +454,9 @@ class PluginHostService:
 
                     providers = provider_registry.ProviderRegistry.get_instance()
                     if not providers.is_ready():
-                        threading.Thread(target=providers.ensure_loaded, name="runtime-providers", daemon=True).start()
+                        # 执行进程须在发布 runtime.ready 前完成注册。与工具扫描并发导入
+                        # 会争用导入锁，且首批模型查询可能拿到不完整的服务商表。
+                        providers.ensure_loaded()
 
             # 首个会话开始前必须注册 hooks。只在同步加载失败时安排一次重试。
             self._retry_agents = False

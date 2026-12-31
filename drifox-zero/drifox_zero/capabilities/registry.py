@@ -446,8 +446,6 @@ class CapabilityRegistry:
                 for key in tuple(self._direct_calls):
                     if key[1] in full:
                         revoke(self._direct_calls.pop(key, None))
-        if self.process_pool is not None:
-            self.process_pool.changed(changed)
         self._entries_version += 1
         for surface, ids in changed.items():
             if not ids.isdisjoint(self.UNGATED):
@@ -480,6 +478,10 @@ class CapabilityRegistry:
             for sig in tuple(self._cache_users.get(key, ())):
                 self._evict_spec(sig)
 
+        # 投递可能同步重入。先发布入口版本并失效旧规格，再让接收者查找或撤销本次绑定。
+        if self.process_pool is not None:
+            self.process_pool.changed(changed)
+
     def _evict_spec(self, sig: tuple) -> None:
         self._pool_specs.pop(sig, None)
         self._hostless_pools.pop(sig, None)
@@ -502,10 +504,10 @@ class CapabilityRegistry:
     def unregister(self, cap_id: str, *, surface: Optional[str] = None) -> None:
         with self._lock:
             affected = set()
-            keys = tuple(self._entries) if surface is None else ((cap_id, surface),)
-            for key in keys:
-                if key[0] == cap_id and self._entries.pop(key, None) is not None:
-                    affected.add(key[1])
+            # 每个发布过的入口都有版本戳，按入口查键即可覆盖自定义入口和跨入口注册。
+            for side in tuple(self._surface_versions) if surface is None else (surface,):
+                if self._entries.pop((cap_id, side), None) is not None:
+                    affected.add(side)
             for key in tuple(self._aliases_by_id.get(cap_id, ())):
                 if surface is None or surface == key[1]:
                     self._remove_alias(key)

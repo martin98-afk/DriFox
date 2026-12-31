@@ -107,9 +107,9 @@ def _prune_line_indexed(content: str, head_keep: int, tail_keep: int) -> Optiona
     total = content.count("\n") + 1
     if total <= 6:
         return None
-    avg_line_len = len(content) / max(1, total)
-    head_lines = max(3, int(head_keep / max(1.0, avg_line_len)))
-    tail_lines = max(2, int(tail_keep / max(1.0, avg_line_len)))
+    avg_line_len = max(1.0, len(content) / total)
+    head_lines = max(3, int(head_keep / avg_line_len)) if head_keep else 0
+    tail_lines = max(2, int(tail_keep / avg_line_len)) if tail_keep else 0
     if head_lines + tail_lines >= total:
         return None
     # 只找保留部分的边界，省略的数万条匹配不必各自生成字符串。
@@ -124,7 +124,7 @@ def _prune_line_indexed(content: str, head_keep: int, tail_keep: int) -> Optiona
         f"（{dropped} 个条目）。如需查看被省略内容，请重新调用工具并缩小范围"
         f"（更精确的 path/pattern/include）]...\n"
     )
-    return content[:left] + marker + content[right + 1 :]
+    return (content[:left] if head_lines else "") + marker + content[right + 1 :]
 
 
 def _prune_read_result(content: str, head_keep: int, tail_keep: int) -> Optional[str]:
@@ -141,7 +141,7 @@ def _prune_read_result(content: str, head_keep: int, tail_keep: int) -> Optional
     if dropped <= 0:
         return content[:head_keep]
     head = content[:head_keep]
-    tail = content[-tail_keep:]
+    tail = content[-tail_keep:] if tail_keep else ""
     # head 内完整内容行数（去掉 header 行）
     head_content_lines = max(0, head.count("\n") - 1)
     # tail 内行数（从尾部起）
@@ -164,7 +164,7 @@ def _prune_generic(content: str, head_keep: int, tail_keep: int) -> str:
         # 阈值配置异常（head+tail >= len），保底只留 head
         return content[:head_keep]
     head = content[:head_keep]
-    tail = content[-tail_keep:]
+    tail = content[-tail_keep:] if tail_keep else ""
     marker = TOOL_RESULT_ELLIPSIS.format(dropped=dropped, head=head_keep, tail=tail_keep)
     # 追加可操作指引：让 LLM 知道如何取回完整内容，避免盲目重查
     marker += "如需完整内容，可重新调用该工具并缩小输出范围（指定 path/pattern/行号）。"
@@ -191,8 +191,9 @@ def prune_tool_result(
     limit = max_len if max_len is not None else resolve_tool_result_max_len(llm_config)
     if len(content) <= limit:
         return content
-    head = head_keep if head_keep is not None else TOOL_RESULT_HEAD_KEEP
-    tail = tail_keep if tail_keep is not None else TOOL_RESULT_TAIL_KEEP
+    # 非正值表示不保留此侧，避免 Python 的 [-0:] 或负长度切片重新附上整段原文。
+    head = max(0, head_keep) if head_keep is not None else TOOL_RESULT_HEAD_KEEP
+    tail = max(0, tail_keep) if tail_keep is not None else TOOL_RESULT_TAIL_KEEP
 
     # B: 行式条目结果 → 按行保索引（条目区间 + 重查指引）
     if _is_line_indexed_result(content):

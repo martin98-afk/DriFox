@@ -16,6 +16,8 @@ import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
+from tests.widgets.card_skeleton_source import skeleton_source
+
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
 
@@ -266,11 +268,7 @@ class TestBlankContentCollapse:
         assert 'display: none' in t.split(selector)[1][:200]
 
     def test_report_height_maintains_blank_flag(self):
-        from pathlib import Path
-
-        t = (
-            Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets" / "card_viewers.py"
-        ).read_text(encoding="utf-8")
+        t = skeleton_source()
         assert "cp-blank" in t, "reportHeight 未维护 cp-blank"
         # 必须有实体内容白名单（图片/公式/表格/图表/代码块），否则只有图片的正文会被误折叠
         assert "img,video,canvas,table,pre,svg" in t

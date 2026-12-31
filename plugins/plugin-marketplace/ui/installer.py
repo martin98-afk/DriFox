@@ -39,6 +39,7 @@ from .archive_downloader import (
 )
 from .data import compare_versions
 from .deps_installer import DepsInstaller
+from .paths import _drifox_dir
 from .proxy import get_proxy_config
 
 extensions_manager = use("service.extension_host:manager")
@@ -310,37 +311,6 @@ def _rmtree_relocate(installer: "PluginInstaller", path: Path, failures_out: Opt
     return False
 
 
-# ── 环境检测 ──────────────────────────────────────────────
-
-
-def _drifox_dir() -> Path:
-    """获取应用数据目录（与 plugins.foundation.utils.utils.get_app_data_dir 保持一致）
-
-    开发环境: 当前目录/.drifox
-    PyInstaller打包: ~/.drifox（用户 home 目录，可写）
-    macOS .app: ~/Library/Application Support/Drifox/.drifox
-    """
-    if override := os.environ.get("DRIFOX_DATA_DIR"):
-        return Path(override).resolve()
-    if not hasattr(sys, "_MEIPASS") and not getattr(sys, "frozen", False):
-        return Path(".drifox")
-    if sys.platform == "darwin":
-        try:
-            from AppKit import NSApplicationSupportDirectory, NSFileManager, NSUserDomainMask
-
-            paths = NSFileManager.defaultManager().URLsForDirectory_inDomains_(
-                NSApplicationSupportDirectory, NSUserDomainMask
-            )
-            if paths:
-                app_support_path = paths[0].fileSystemRepresentation().decode("utf-8")
-                app_support = Path(app_support_path) / "Drifox"
-                app_support.mkdir(parents=True, exist_ok=True)
-                return app_support / ".drifox"
-        except Exception:
-            pass
-    return Path.home() / ".drifox"
-
-
 def _resolve_github_url(repo: str) -> str:
     """将 owner/repo 格式解析为 GitHub HTTPS URL"""
     return f"https://github.com/{repo}.git"
@@ -380,6 +350,7 @@ class PluginInstaller:
         # 已安装插件状态缓存（{name: version|None}），TTL 防频繁磁盘扫描
         self._inst_map_cache: Optional[dict] = None
         self._inst_map_ts: float = 0.0
+        self._user_status_cache: dict | None = None
         # 插件状态缓存（{name: "enabled"|"disabled"|"system"|"builtin_enabled"|"builtin_disabled"}）
         self._status_map_cache: Optional[dict] = None
         self._status_map_ts: float = 0.0
@@ -427,6 +398,19 @@ class PluginInstaller:
                 and now - self._status_map_ts < self._INST_MAP_TTL
             )
 
+    def _user_manifests(self):
+        for base, status in ((self._plugins_dir, "enabled"), (self._disabled_dir, "disabled")):
+            try:
+                with os.scandir(base) as entries:
+                    for entry in entries:
+                        if not entry.is_dir():
+                            continue
+                        version, manifest = self._read_version_full(Path(entry.path))
+                        if manifest is not None:  # 无有效清单的卸载残留不算已安装插件
+                            yield entry.name, status, version, manifest
+            except OSError:
+                continue
+
     def get_installed_map(self, use_cache: bool = True) -> dict:
         """批量扫描已安装插件，返回 {插件名: 版本号或 None}
 
@@ -447,21 +431,11 @@ class PluginInstaller:
 
         result: dict = {}
         manifest_cache: dict = {}
-        for base in (self._plugins_dir, self._disabled_dir):
-            if base.is_dir():
-                try:
-                    for entry in os.scandir(base):
-                        if not entry.is_dir():
-                            continue
-                        version, manifest = self._read_version_full(Path(entry.path))
-                        if manifest is None:
-                            # 非插件目录（卸载残留/无关文件夹）：无 plugin.json
-                            # 不视为已安装插件，避免市场显示"禁用/卸载"残留。
-                            continue
-                        result[entry.name] = version
-                        manifest_cache[entry.name] = manifest
-                except OSError:
-                    pass
+        user_status = {}
+        for name, status, version, manifest in self._user_manifests():
+            result[name] = version
+            manifest_cache[name] = manifest
+            user_status[name] = status
         # 系统插件（项目根 plugins/）：与用户插件重名时跳过。
         # getattr 兜底：兼容测试用 __new__ 手赋属性的构造（无 _system_dir 时跳过）。
         system_dir = getattr(self, "_system_dir", None)
@@ -482,6 +456,8 @@ class PluginInstaller:
             self._manifest_cache = manifest_cache
             self._inst_map_cache = result
             self._inst_map_ts = now
+            self._user_status_cache = user_status
+            self._status_map_cache = None
         return result
 
     def get_status_map(self, use_cache: bool = True) -> dict:
@@ -498,22 +474,17 @@ class PluginInstaller:
         with self._cache_lock:
             if use_cache and self._status_map_cache is not None and now - self._status_map_ts < self._INST_MAP_TTL:
                 return self._status_map_cache
+            # 版本扫描已区分启用、禁用目录。只查状态或显式绕过缓存时才单独扫描。
+            cached = getattr(self, "_user_status_cache", None)
+            if use_cache and cached is not None and now - self._inst_map_ts < self._INST_MAP_TTL:
+                result = cached.copy()
+                scanned_at = self._inst_map_ts
+            else:
+                result = None
+                scanned_at = now
 
-        result: dict = {}
-        if self._plugins_dir.is_dir():
-            try:
-                for entry in os.scandir(self._plugins_dir):
-                    if entry.is_dir() and self._read_manifest_at(Path(entry.path)) is not None:
-                        result[entry.name] = "enabled"
-            except OSError:
-                pass
-        if self._disabled_dir.is_dir():
-            try:
-                for entry in os.scandir(self._disabled_dir):
-                    if entry.is_dir() and self._read_manifest_at(Path(entry.path)) is not None:
-                        result[entry.name] = "disabled"
-            except OSError:
-                pass
+        if result is None:
+            result = {name: status for name, status, _, _ in self._user_manifests()}
         # getattr 兜底：兼容测试用 __new__ 手赋属性的构造（无 _system_dir 时跳过）。
         system_dir = getattr(self, "_system_dir", None)
         if system_dir is not None and system_dir.is_dir():
@@ -533,8 +504,10 @@ class PluginInstaller:
                 pass
 
         with self._cache_lock:
-            self._status_map_cache = result
-            self._status_map_ts = now
+            # 状态计算期间若有新一轮扫描完成，不能再写回上一轮的数据。
+            if cached is getattr(self, "_user_status_cache", None):
+                self._status_map_cache = result
+                self._status_map_ts = scanned_at
         return result
 
     @staticmethod
@@ -542,18 +515,11 @@ class PluginInstaller:
         """不可禁用的插件由宿主决定，市场只读取名单。"""
         return set(extensions_plugin_management.core_plugin_names())
 
-    @staticmethod
-    def _read_version_full(plugin_dir: Path) -> Tuple[Optional[str], Optional[dict]]:
+    @classmethod
+    def _read_version_full(cls, plugin_dir: Path) -> Tuple[Optional[str], Optional[dict]]:
         """读取版本号 + manifest（一次 IO，供版本与图标/详情复用）"""
-        for sub in (".drifox-plugin", ".claude-plugin"):
-            mp = plugin_dir / sub / "plugin.json"
-            if mp.exists():
-                try:
-                    manifest = json.loads(mp.read_text(encoding="utf-8"))
-                    return manifest.get("version"), manifest
-                except Exception:
-                    return None, None
-        return None, None
+        manifest = cls._read_manifest_at(plugin_dir)
+        return (manifest.get("version"), manifest) if isinstance(manifest, dict) else (None, None)
 
     @staticmethod
     def _read_manifest_at(plugin_dir: Path) -> Optional[dict]:
@@ -631,7 +597,7 @@ class PluginInstaller:
         调用方均为后台安装/更新/卸载 worker 线程（install/update/remove/
         disable/enable 成功路径）。清空后立刻在本线程触发一次全量扫描填充
         TTL 缓存：主线程完成回调（_on_install_done → _refresh_row_states）
-        在 3s TTL 窗口内命中缓存，跳过全量磁盘扫描（消灭安装/卸载后
+        在 TTL 窗口内命中缓存，跳过全量磁盘扫描（消灭安装/卸载后
         主线程 os.scandir + 逐插件读 manifest 的卡顿根因）。
 
         若未来有主线程调用本方法，重填扫描会在主线程同步执行——
@@ -640,6 +606,7 @@ class PluginInstaller:
         with self._cache_lock:
             self._inst_map_cache = None
             self._inst_map_ts = 0.0
+            self._user_status_cache = None
             self._status_map_cache = None
             self._status_map_ts = 0.0
             self._manifest_cache = {}
@@ -648,7 +615,7 @@ class PluginInstaller:
         # 有 TTL miss 兜底自行扫描）。
         try:
             self.get_installed_map(use_cache=False)
-            self.get_status_map(use_cache=False)
+            self.get_status_map()
         except Exception as e:
             logger.warning(f"[Installer] 缓存预填充失败（主线程回调将兜底扫描）: {e}")
 

@@ -10,6 +10,7 @@ UI 与落库全走宿主通用链路：``ToolResult.artifacts`` → 运行时 �
 """
 
 import os
+import stat
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -124,21 +125,18 @@ def _show_impl(tool_ctx, **kwargs):
     for p, desc in entries:
         try:
             full = _resolve(workdir, p).absolute()
+            info = full.stat()
         except OSError, RuntimeError, ValueError:
             skipped.append(p)
             continue
-        if not full.is_file():
+        if not stat.S_ISREG(info.st_mode):
             skipped.append(p)
             continue
-        try:
-            size = full.stat().st_size
-        except OSError:
-            size = None
         item: Dict[str, Any] = {"path": str(full)}
         if desc:
             item["description"] = desc
-        if size:
-            item["size"] = size
+        if info.st_size:
+            item["size"] = info.st_size
         items.append(item)
 
     if not items:

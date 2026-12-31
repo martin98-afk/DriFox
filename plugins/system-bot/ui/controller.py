@@ -110,7 +110,8 @@ class Controller(QObject):
 
     def members(self, target):
         if "members" in target:
-            return [self.store.get(key) for key in target["members"]]
+            by_id = {bot["id"]: bot for bot in self.data["bots"]}
+            return [by_id[key] for key in target["members"]]
         group = [target]
         if target.get("role") == "Administrator" and target.get("agentMode") == "planner":
             group.extend(b for b in self.data["bots"] if b != target and not b.get("private"))
@@ -201,8 +202,7 @@ class Controller(QObject):
         log = lines(target)
         snapshot = {k: v for k, v in target.items() if k not in ("chat", "log", "sessions")}
         context = [] if review else recovery["context"] if recovery else log
-        history = [m for m in context if not m.get("aside")]
-        history.append(user)
+        history = [*context, user]
         if aside:
             card = dict(
                 id=uid(),
@@ -219,7 +219,7 @@ class Controller(QObject):
             if not self.save():
                 self.data["asides"].pop()
                 return False
-            turn = Turn(self.store.home, deepcopy(snapshot), deepcopy(history), participants, configs, card, True)
+            turn = Turn(self.store.home, deepcopy(snapshot), history, participants, configs, card, True)
             self.sides[key] = turn
             return self.launch(turn)
         log.append(user)
@@ -257,7 +257,7 @@ class Controller(QObject):
             if recovery:
                 recovery["job"].pop("dismissed", None)
             return False
-        turn = Turn(self.store.home, deepcopy(snapshot), deepcopy(history), participants, configs, job, aside)
+        turn = Turn(self.store.home, deepcopy(snapshot), history, participants, configs, job, aside)
         if recovery:
             turn.resume = deepcopy(recovery.get("plan"))
         self.active[key] = turn

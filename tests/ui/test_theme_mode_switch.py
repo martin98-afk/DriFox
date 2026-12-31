@@ -20,6 +20,66 @@ from tools.ui_driver import place_offscreen
 pytestmark = pytest.mark.ui
 
 
+@pytest.fixture(params=("native", "history"))
+def startup_window(ui_app, qtbot, monkeypatch, request):
+    """在同一个已有窗口验证原生列表和插件历史页，隔离共享窗口的上次选择。"""
+    from PyQt5.QtCore import QCoreApplication, QEvent
+
+    from plugins.qt_frontend.widgets.cards.global_card_controller import get_global_card_controller
+    from plugins.qt_frontend.widgets.tab_panel import PANEL_MODE_LIST
+
+    tm, chat = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    popup = chat._settings_popup
+    if popup is not None:
+        controller = get_global_card_controller()
+        assert controller is not None
+        controller.invalidate_settings_popup()
+        QCoreApplication.sendPostedEvents(popup, QEvent.Type.DeferredDelete)
+
+    panel = tm._tab_panel
+    size, widths = tm.size(), tm._splitter.sizes()
+    collapsed, mode, custom = panel._collapsed, panel.current_mode(), panel.active_titlebar_list_id
+    registry = UIPluginRegistry.get_instance()
+    plugin = "history-manager"
+    loaded = registry.is_loaded(plugin)
+    web = request.param == "history"
+    try:
+        with monkeypatch.context() as sidebar:
+            if web:
+                assert registry.ensure_plugin_loaded(plugin, Path(__file__).resolve().parents[2] / "plugins" / plugin)
+                tm._update_shared_launcher()
+            elif loaded:
+                # 只隔离可选的 Web 页入口，保留先前已加载的服务和页面实例。
+                sidebar.setattr(panel, "_ensure_history_page", lambda *, allow_create: None)
+            tm.resize(1350, 800)
+            panel.show_conversation_list()
+            if panel._collapsed:
+                panel.set_collapsed(False)
+                tm._on_sidebar_toggled(False, animate=False, auto=True)
+            panel.set_mode(PANEL_MODE_LIST, persist=False)
+            tm._splitter.setSizes(tm._splitter_sizes_with_left(320))
+            if web:
+                page = panel._history_page
+                assert page is not None
+                qtbot.waitUntil(lambda: page._ready and page.isVisible() and page._frame_received, timeout=15000)
+            yield chat, web
+    finally:
+        if web and not loaded:
+            registry.unload_plugin(plugin)
+            tm._update_shared_launcher()
+        if panel._collapsed != collapsed:
+            panel.set_collapsed(collapsed)
+            tm._on_sidebar_toggled(collapsed, animate=False, auto=True)
+        with monkeypatch.context() as restore:
+            restore.setattr(panel, "_warn_tree_mode_in_dev", lambda: None)
+            panel.set_mode(mode, persist=False)
+        if custom is not None:
+            assert panel.show_titlebar_list(custom)
+        tm.resize(size)
+        tm._splitter.setSizes(widths)
+
+
 @pytest.mark.parametrize(
     "backdrop,remote_mode,local_probe,start_light,expected_light",
     [
@@ -30,7 +90,7 @@ pytestmark = pytest.mark.ui
     ],
 )
 def test_startup_preferences_refresh_existing_window_without_settings(
-    ui_app, qtbot, tmp_path, monkeypatch, backdrop, remote_mode, local_probe, start_light, expected_light
+    ui_app, startup_window, qtbot, tmp_path, monkeypatch, backdrop, remote_mode, local_probe, start_light, expected_light
 ):
     """启动同步时按本机模式和主题背景刷已有窗口，并落盘最终深浅。"""
     import json
@@ -39,8 +99,7 @@ def test_startup_preferences_refresh_existing_window_without_settings(
     from plugins.integrations.sync.provider_vault import ProviderVault
     from plugins.integrations.sync.repository import preferences
 
-    chat = ui_app["chat_window"]
-    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    chat, web = startup_window
     cfg = chat.cfg
     svc = ConfigSyncService.get_instance()
     monkeypatch.setattr(svc, "_drive", object())
@@ -77,14 +136,32 @@ def test_startup_preferences_refresh_existing_window_without_settings(
         # 等旧主题淡出快照撤下，避免把动画中的中间帧判作旧背景。
         qtbot.waitUntil(lambda: getattr(chat, "_theme_fade_overlay", None) is None)
         viewport = panel._scroll_area.viewport()
+        if web:
+            assert not viewport.isVisible()
+            viewport = panel._history_page
+            assert viewport is not None and viewport.view.isVisible() and viewport._frame_received
         assert viewport.isVisible() and viewport.width() > 30 and viewport.height() > 30
+        xs = (12, viewport.width() // 2, viewport.width() - 14)
+        if web:
+            # 网页底栏有归档入口，取其下方透明留白。
+            y = viewport.height() - 1
+        else:
+            # 共享窗口可能仍有未读会话。按控件命中找空白行，避免采到头像和闪烁的未读环。
+            y = next(
+                (
+                    row
+                    for row in range(viewport.height() - 12, 0, -1)
+                    if all(viewport.childAt(x, row) is panel._list_widget for x in xs)
+                ),
+                None,
+            )
+            assert y is not None, "没有可采样的原生列表背景"
         pixmap = tm.grab()
         image = pixmap.toImage()
         dpr = pixmap.devicePixelRatio()
         expected = QColor(backdrop_colors[light]) if backdrop else surface
-        # 空列表视口下方，避开边框、文字、图标和滚动条。
-        for dx in (12, viewport.width() // 2, viewport.width() - 14):
-            point = viewport.mapTo(tm, QPoint(dx, viewport.height() - 12))
+        for dx in xs:
+            point = viewport.mapTo(tm, QPoint(dx, y))
             actual = image.pixelColor(round(point.x() * dpr), round(point.y() * dpr))
             assert actual == expected, (backdrop, light, actual.getRgb(), expected.getRgb())
 

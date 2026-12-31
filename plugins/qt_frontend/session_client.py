@@ -138,39 +138,20 @@ class SessionClient(QObject):
         owner = ref(self)
 
         def relay(name):
+            text_signal = name in ("stream_chunk", "reasoning_content", "stream_finished")
+
             def emit(*values):
                 target = owner()
-                if target is not None and not sip.isdeleted(target):
-                    getattr(target, name).emit(*values)
+                if key and target is not None and not sip.isdeleted(target):
+                    signal = getattr(target, name)
+                    # 主窗口通过 turn 接收正文。没有额外订阅者时跳过整段 QString 转换。
+                    if not text_signal or target.receivers(signal):
+                        signal.emit(*values)
+
             return emit
 
         try:
-            notices = (
-                "ui_session_event",
-                "session_run_finished",
-                "background_session_created",
-                "service_question_event",
-                "session_created",
-                "session_changed",
-                "session_event",
-                "session_deleted",
-                "messages_updated",
-                "model_input_captured",
-                "stream_started",
-                "stream_chunk",
-                "stream_finished",
-                "reasoning_content",
-                "tool_call_started",
-                "tool_result_received",
-                "background_tool_result",
-                "permission_requested",
-                "error_occurred",
-                "conversation_error",
-                "context_updated",
-                "tool_resources_ready",
-                "hook_status_changed",
-            )
-            self._listen("notices", {name: relay(name) for name in notices})
+            self._listen("notices", {name: relay(name) for name in _NOTICES})
         except BaseException:
             self.cleanup()
             raise
@@ -347,3 +328,7 @@ class SessionClient(QObject):
     session_by_id = partialmethod(_read, "session_by_id")
     is_session_pinned = partialmethod(_read, "is_session_pinned")
     internal_delivery_is_busy = partialmethod(_read, "internal_delivery_is_busy")
+
+
+# 只取本适配器声明的后端通知，排除 QObject 自带信号和子类私有信号。
+_NOTICES = tuple(name for name, value in vars(SessionClient).items() if isinstance(value, pyqtSignal))

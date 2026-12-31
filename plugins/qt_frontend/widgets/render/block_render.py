@@ -24,6 +24,8 @@ import threading
 import time
 from typing import Any, Dict, List, Sequence
 
+from markdown.blockprocessors import BlockProcessor
+from markdown.preprocessors import Preprocessor
 from markdown.treeprocessors import Treeprocessor
 from pygments.formatters import HtmlFormatter
 from pygments.token import Name, Punctuation, Text, Whitespace
@@ -74,32 +76,29 @@ CHAR_COUNT_HTML = _CHAR_COUNT_HTML
 _tls = threading.local()
 
 
-class _SingleLineParagraphs:
+class _SingleLineParagraphs(BlockProcessor):
     """连续单行正文和 HTML 占位符共用一次分派，保留原行内和后处理链。"""
 
     # 只接受无缩进的单行，排除标题、引用、列表、分隔线和引用定义的起始字符。
     _line = re.compile(r"\n?[^\s\d#>+*\[\-_][^\n]*\Z")
 
-    def __init__(self, parser):
-        self._parser = parser
-
     def test(self, parent, block):
         # 列表处理器已拆出每一项。单行正文直接交回原段落处理器，保留紧凑列表、
         # 松散列表和嵌套子节点的不同语义。空行与缩进代码仍走完整解析。
         if parent.tag == "li":
-            return not block.startswith("\n") and self._line.match(block)
-        if parent is not self._parser.root or self._parser.state:
+            return not block.startswith("\n") and self._line.match(block) is not None
+        if parent is not self.parser.root or self.parser.state:
             return False
         # 原 EmptyBlockProcessor 会把段前空行补入上一个缩进代码块。
         if block.startswith("\n") and len(parent) and parent[-1].tag == "pre":
             return False
-        return self._line.match(block)
+        return self._line.match(block) is not None
 
     def run(self, parent, blocks):
         from xml.etree.ElementTree import SubElement
 
         if parent.tag == "li":
-            self._parser.blockprocessors["paragraph"].run(parent, blocks)
+            self.parser.blockprocessors["paragraph"].run(parent, blocks)
             return
         count = 0
         for block in blocks:
@@ -110,18 +109,15 @@ class _SingleLineParagraphs:
         del blocks[:count]
 
 
-class _SimpleBulletList:
+class _SimpleBulletList(BlockProcessor):
     """顶层每项一行的紧凑列表。保留后续行内解析，复杂块交给标准列表处理器。"""
 
     _item = re.compile(r"^[-+*] [^\s\d#>+*\[\-_]")
 
-    def __init__(self, parser):
-        self._parser = parser
-
     def test(self, parent, block):
         return (
-            parent is self._parser.root
-            and not self._parser.state
+            parent is self.parser.root
+            and not self.parser.state
             and (not len(parent) or parent[-1].tag not in ("ol", "ul"))
             and block.startswith(("- ", "+ ", "* "))
             and "|" not in block
@@ -141,10 +137,11 @@ class _SimpleBulletList:
         return True
 
 
-class _BatchedFences:
+class _BatchedFences(Preprocessor):
     """原生围栏处理器每替换一处都复制整篇。长文按完整围栏分批，仍共用同一份 HTML 存储。"""
 
     def __init__(self, processor):
+        super().__init__(processor.md)
         self._processor = processor
 
     def run(self, lines):
@@ -342,8 +339,7 @@ def _render_tool_block(block: Dict[str, Any], ctx: RenderCtx) -> str:
     if view is not None:
         from ..render_helpers import _render_inline_tool
 
-        return _render_inline_tool(block["name"], block["arguments"], block["success"],
-                                  block.get("tool_call_id"), view)
+        return _render_inline_tool(block["name"], block["arguments"], block["success"], block.get("tool_call_id"), view)
     proto = content_to_markdown([block])
     if not proto.strip():
         return ""
@@ -440,7 +436,7 @@ def block_key(block: Dict[str, Any], ctx: RenderCtx, completed: bool) -> tuple[s
             and len(prior) == 4
             and prior[1] is block.get("text")
             and prior[3] == ctx.compact
-            and (prior[2] is None or prior[2] == len(ctx.tool_fingerprints))
+            and (prior[2] is None or prior[2] == ctx.tool_signature)
         ):
             return cached[0]
     sig = _bk_sig(block, ctx)
@@ -451,6 +447,7 @@ def block_key(block: Dict[str, Any], ctx: RenderCtx, completed: bool) -> tuple[s
     # 等长替换也必然失效，不会漏判。
     block["_bk"] = (key, completed, sig)
     return key
+
 
 def _bk_sig(block: Dict[str, Any], ctx: RenderCtx) -> tuple:
     """驻留失据快照：与 key 的全部指纹输入一一对应。
@@ -478,9 +475,12 @@ def _bk_sig(block: Dict[str, Any], ctx: RenderCtx) -> tuple:
         name = block.get("name", "")
         preview = block.get("preview", "")
         return (
-            id(tcid), tcid,
-            id(name), name,
-            id(preview), preview,
+            id(tcid),
+            tcid,
+            id(name),
+            name,
+            id(preview),
+            preview,
             bool(block.get("completed", False)),
             int(block.get("char_count", 0) or 0),
             int(block.get("add_lines", 0) or 0),
@@ -492,8 +492,10 @@ def _bk_sig(block: Dict[str, Any], ctx: RenderCtx) -> tuple:
         tcid = block.get("tool_call_id", "")
         name = block.get("name", "")
         return (
-            id(tcid), tcid,
-            id(name), name,
+            id(tcid),
+            tcid,
+            id(name),
+            name,
             bool(block.get("success", True)),
             ctx.compact,
         )
@@ -511,9 +513,10 @@ def _bk_sig(block: Dict[str, Any], ctx: RenderCtx) -> tuple:
 
     # text 与未知类型统一按文本处理（与 ensure_content_blocks 的兜底语义一致）
     text = str(block.get("text", "") or "")
-    # 尚无工具结果时不扫描正文。首个结果出现后仅含协议标记的块继续跟踪集合大小。
-    size = len(ctx.tool_fingerprints)
-    return (id(text), text, size if not size or "<tool>" in text else None, ctx.compact)
+    # 无工具时不扫描正文。首个结果出现后仅含协议标记的块继续跟踪工具集合。
+    signature = ctx.tool_signature if not ctx.tool_fingerprints or "<tool>" in text else None
+    return (id(text), text, signature, ctx.compact)
+
 
 def _block_key_uncached(block: Dict[str, Any], ctx: RenderCtx, completed: bool) -> tuple[str, str]:
     """逐字重算 (kind, key)（block_key 的驻留未命中路径）。"""
@@ -563,13 +566,12 @@ def _block_key_uncached(block: Dict[str, Any], ctx: RenderCtx, completed: bool) 
     # text 与未知类型统一按文本处理（与 ensure_content_blocks 的兜底语义一致）
     text = str(block.get("text", "") or "")
     # 协议段占位框抑制集合（ctx.tool_fingerprints）只影响含 <tool> 的 text 块。
-    # 把「当前抑制规模」折进该块的 key：指纹变化时 diff 只替换这些块，其余节点
+    # 把已完成工具集合折进该块的 key：指纹变化时 diff 只替换这些块，其余节点
     # （含用户展开/折叠的工具与思考框）一律不动。此前指纹是 _v2_ctx_sig 的一个
     # 维度，每完成一个工具就整页重建一次 → 流式中用户展开的折叠框反复被销毁，
     # 表现为「自己合上」「展开的不是原来那个」（2026-10-30 用户实测）。
-    fp_tag = str(len(ctx.tool_fingerprints)) if (ctx.tool_fingerprints and "<tool>" in text) else ""
-    if fp_tag:
-        return KIND_TEXT, fingerprint("text", text, completed, ctx.compact, fp_tag)
+    if ctx.tool_fingerprints and "<tool>" in text:
+        return KIND_TEXT, fingerprint("text", text, completed, ctx.compact, ctx.tool_signature)
     return KIND_TEXT, fingerprint("text", text, completed, ctx.compact)
 
 
@@ -813,6 +815,8 @@ def _split_protocol_text(
             base = len(prefix.text)
             flip_offset = prefix.next_offset
 
+    if not out and prefix is not None and isinstance(cache, BlockCache):
+        cache.clear_prefix()
     stable_len, segs = _extract_closed_segments(text, start=base)
     if not stable_len:
         return []
@@ -834,7 +838,7 @@ def _split_protocol_text(
         # data-block-key 重复 → 后续 patch 定位到错误的节点。
         key = fingerprint("text-seg", start, seg, ctx.compact)
         # flip 序号不同时产物不同（data-flip-key），缓存必须带上 offset
-        cache_key = f"{key}@{flip_offset}" if flip_offset else key
+        cache_key = f"{key}@{flip_offset}" if flip_offset and "<think>" in seg else key
         if remember:
             keys.append(cache_key)
         cached = cache.get(cache_key) if cache is not None else None
@@ -844,7 +848,7 @@ def _split_protocol_text(
             html, count = _render_text_block(seg, ctx, True, flip_offset)
             item = BlockRender(
                 kind=KIND_TEXT,
-                key=key,
+                key=cache_key if count else key,
                 html=html,
                 home=HOME_CONTENT,
                 think_count=count,
@@ -861,10 +865,12 @@ def _split_protocol_text(
     tail = text[stable_len:]
     if tail:
         html, count = _render_text_block(tail, ctx, False, flip_offset)
+        # 原文相同时，工具结束会移除接收提示，前置思考块变动会改变折叠编号。
+        key = fingerprint("text-tail", tail, ctx.compact, ctx.tool_signature if "<tool>" in tail else "")
         out.append(
             BlockRender(
                 kind=KIND_TEXT,
-                key=fingerprint("text-tail", tail, ctx.compact),
+                key=f"{key}@{flip_offset}" if count and flip_offset else key,
                 html=html,
                 home=HOME_CONTENT,
                 think_count=count,
@@ -899,8 +905,7 @@ def render_blocks(
             后续 diff 不会重传它，DOM 由调用方的增量通道维护。
         live_html: 活动块首帧的纯文本 HTML。
     """
-    if not ctx.streaming and isinstance(cache, BlockCache):
-        cache.prefix = None
+    split = False
     out: List[BlockRender] = []
     flip_offset = 0
     for idx, block in enumerate(blocks):
@@ -927,6 +932,7 @@ def render_blocks(
             if _text_has_protocol_tag(active_text) or _safe_to_split(active_text):
                 pieces = _split_protocol_text(active_text, ctx, flip_offset, cache, previous, len(out))
                 if pieces:
+                    split = True
                     out.extend(pieces)
                     flip_offset += sum(p.think_count for p in pieces)
                     continue
@@ -956,4 +962,6 @@ def render_blocks(
                 cache.put(cache_key, item)
         flip_offset += item.think_count
         out.append(item)
+    if not split and isinstance(cache, BlockCache) and cache.prefix is not None:
+        cache.clear_prefix()
     return out

@@ -69,20 +69,40 @@ def _cap_str(value, limit, tag):
     return value
 
 
-def _cap_args_tree(obj, limit, depth=0):
-    """递归截断 args（dict/list）中的超长字符串值，保持容器类型不变
-    （UI 读侧对 args 做 orjson.dumps，类型契约不可破坏）。"""
+def _cap_args_tree(obj, limit, depth=0, omitted=None):
+    """复制参数容器并截断长文本，按需记录可用于还原 JSON 原长的差值。"""
     if depth > 4:
         return obj
-    if isinstance(obj, str):
-        if len(obj) > limit:
-            return obj[:limit] + f"…（参数已截断，全文 {len(obj)} 字符）"
-        return obj
+    if isinstance(obj, str) and len(obj) > limit:
+        suffix = f"…（参数已截断，全文 {len(obj)} 字符）"
+        if omitted is not None:
+            omitted.append((obj, len(suffix)))
+        return obj[:limit] + suffix
     if isinstance(obj, dict):
-        return {k: _cap_args_tree(v, limit, depth + 1) for k, v in obj.items()}
+        return {k: _cap_args_tree(v, limit, depth + 1, omitted) for k, v in obj.items()}
     if isinstance(obj, list):
-        return [_cap_args_tree(v, limit, depth + 1) for v in obj]
+        return [_cap_args_tree(v, limit, depth + 1, omitted) for v in obj]
     return obj
+
+
+def _log_args(args):
+    """单值、总量两级预览。多文件编辑只序列化一次预览，避免另建整包原文及解码副本。"""
+    limit = _LOG_ARGS_PREVIEW_CHARS
+    omitted = []
+    capped = _cap_args_tree(args, limit, omitted=omitted)
+    try:
+        preview = orjson.dumps(capped).decode()
+        size = len(preview)
+        if size <= limit * 2:
+            return capped
+        # 截断标记不含转义字符。按块补计被替换的原文，去掉单独编码时的首尾引号。
+        for value, suffix_size in omitted:
+            size -= suffix_size
+            for offset in range(limit, len(value), 8192):
+                size += len(orjson.dumps(value[offset : offset + 8192]).decode()) - 2
+        return {"_truncated": True, "_original_len": size, "_preview": preview[:limit]}
+    except Exception:
+        return capped  # 插件的非 JSON 值保持逐值截断结果。
 
 
 def _in_flight(method):
@@ -390,18 +410,9 @@ class SubAgentExecutor:
         selected_messages = []
         for msg in history_messages:
             content = msg.get("content", "")
-            # 带 tool_calls 声明的 assistant 不可因空 content 跳过——
-            # 否则其 tool 结果悬空，provider 直接 400（配对合法性优先于清洗）
-            has_declarations = bool(msg.get("tool_calls"))
-            if isinstance(content, list):
-                # multimodal（图文混合）原样保留
-                pass
-            elif isinstance(content, str):
-                if not content and not has_declarations:
-                    continue
-            else:
-                if not content and not has_declarations:
-                    continue
+            # 保留空的多模态列表及带工具声明的空回复，避免工具结果失去配对。
+            if not isinstance(content, list) and not content and not msg.get("tool_calls"):
+                continue
 
             # [请求合法性] 浅拷贝原消息**整体**透传（role/content/tool_calls/
             # tool_call_id/thought_signature 等协议字段全保留）。旧实现重建
@@ -413,8 +424,6 @@ class SubAgentExecutor:
 
     def _add_log(self, log_type: str, content: str, extra: dict = None):
         """记录日志"""
-        import time
-
         now = time.time()
         # [H5-2 补漏] ai_response/thinking 截 10000、tool_call 参数截 3000：
         # 与 session_card.py UI 显示上限逐字对齐，用户看到的内容不变；
@@ -427,22 +436,9 @@ class SubAgentExecutor:
             "timestamp": now,
         }
         if extra:
-            if log_type == "tool_call" and isinstance(extra.get("args"), dict):
-                capped = _cap_args_tree(extra["args"], _LOG_ARGS_PREVIEW_CHARS)
-                # [T25] 单值截 3000 不够：multi_edit.edits 20 项 / subagent_para.tasks[]
-                # 等多项容器叠加仍可几十 KB。总量判定：序列化超 2×3000 则整体替换
-                # 为占位 dict（保持 JSON 可序列化，UI orjson.dumps 契约不破）。
-                try:
-                    if len(orjson.dumps(capped).decode()) > _LOG_ARGS_PREVIEW_CHARS * 2:
-                        capped = {
-                            "_truncated": True,
-                            "_original_len": len(orjson.dumps(extra["args"]).decode()),
-                            "_preview": orjson.dumps(capped).decode()[:_LOG_ARGS_PREVIEW_CHARS],
-                        }
-                except Exception:
-                    pass  # 序列化兜底：极端不可序列化值保持逐值截断结果
-                extra["args"] = capped
             log_entry.update(extra)
+            if log_type == "tool_call" and isinstance(extra.get("args"), dict):
+                log_entry["args"] = _log_args(extra["args"])
         # [H5] tool_result 全文驻留是日志膨胀主因：日志侧只存 2KB 级预览 +
         # 原始长度字段（便于定位最重工具）。执行链消息（raw_result）与此独立，
         # 模型拿到的仍是全文，子智能体行为不变；UI 完整视图本就只显示前
@@ -459,22 +455,23 @@ class SubAgentExecutor:
             self.thread_store.event(self.task_id, log_type, log_entry)
         # 每次输出日志都刷新活跃时间（供外部 stall 检测）
         self._last_activity_time = now
-        # 实时保存到数据库
-        log_callback = getattr(self, "_log_store_callback", None)
-        if log_callback:
+        self._save_log("running")
+
+    def _save_log(self, status: str, result: str | None = None, error: str | None = None) -> None:
+        if callback := getattr(self, "_log_store_callback", None):
             try:
-                log_callback(
+                callback(
                     self.task_id,
                     self.agent_name,
                     self.task_description,
-                    "running",
-                    None,
-                    None,
+                    status,
+                    result,
+                    error,
                     self._logs,
                     self.get_summary(),
                 )
-            except Exception as e:
-                logger.warning(f"[SubAgentExecutor] 实时保存日志失败: {e}")
+            except Exception as exc:
+                logger.warning(f"[SubAgentExecutor] 保存任务日志失败 ({status}): {exc}")
 
     def get_logs(self) -> List[Dict]:
         """获取日志（有界窗口：最多尾部 200 条，见 _logs 初始化注释）。"""
@@ -482,8 +479,6 @@ class SubAgentExecutor:
 
     def get_summary(self) -> dict:
         """获取任务摘要"""
-        import time
-
         elapsed = int(time.time() - self._start_time) if self._start_time else 0
         # 从 llm_config 提取模型名称
         _model = ""
@@ -549,9 +544,8 @@ class SubAgentExecutor:
     quit = requestInterruption
 
     def run(self):
-        import time
-
         from ..dependencies import session_events_api
+
         TurnEvents = session_events_api.TurnEvents
 
         self._session_events = TurnEvents(getattr(self, "_task_session_id", ""), child=True)
@@ -703,42 +697,14 @@ class SubAgentExecutor:
                     f"[SubAgentExecutor] Task {self.task_id} ({self.agent_name}) cancelled "
                     f"({cancel_error}), emitting error_occurred"
                 )
-                if self._log_store_callback:
-                    try:
-                        self._log_store_callback(
-                            self.task_id,
-                            self.agent_name,
-                            self.task_description,
-                            "cancelled",
-                            "",
-                            cancel_error,
-                            self._logs,
-                            self.get_summary(),
-                        )
-                    except Exception as e:
-                        logger.warning(f"[SubAgentExecutor] 保存取消状态失败: {e}")
+                self._save_log("cancelled", "", cancel_error)
                 self.error_occurred.emit(self.task_id, cancel_error)
                 return
 
             # 直接使用执行结果（迭代结束时已自动总结）
             self._last_result = result
 
-            # 任务完成，保存最终状态
-            if self._log_store_callback:
-                try:
-                    self._log_store_callback(
-                        self.task_id,
-                        self.agent_name,
-                        self.task_description,
-                        "finished",
-                        self._last_result,
-                        None,
-                        self._logs,
-                        self.get_summary(),
-                    )
-                except Exception as e:
-                    logger.warning(f"[SubAgentExecutor] 保存完成状态失败: {e}")
-
+            self._save_log("finished", self._last_result)
             self.finished_with_result.emit(self.task_id, self._last_result)
 
         except Exception as e:
@@ -746,23 +712,11 @@ class SubAgentExecutor:
             # 与旧文案保持一致（会话卡/注入链路的历史识别口径含该前缀），
             # 同时作为 _execution_error 唯一真值：完成链靠它判失败。
             self._execution_error = f"执行出错: {e}"
-            # 任务出错，保存错误状态
-            if self._log_store_callback:
-                try:
-                    self._log_store_callback(
-                        self.task_id,
-                        self.agent_name,
-                        self.task_description,
-                        "error",
-                        None,
-                        self._execution_error,
-                        self._logs,
-                        self.get_summary(),
-                    )
-                except Exception as e:
-                    logger.warning(f"[SubAgentExecutor] 保存错误状态失败: {e}")
+            self._save_log("error", error=self._execution_error)
             self.error_occurred.emit(self.task_id, self._execution_error)
         finally:
+            self._invalidate_api_cache()
+            self.__dict__.pop("_request_context", None)
             if grant := getattr(self, "_runtime_grant", None):
                 grant.close()
             if self.thread_store is not None and (self._is_cancelled or self._execution_error):
@@ -1213,13 +1167,13 @@ class SubAgentExecutor:
         只转换新增段并追加，避免每轮重处理整个列表；vision 标志仅按新增段
         增量维护（True/None 不降级，None 由 materialize 惰性快筛收敛）。
         """
+        added = self._serialize_for_api(new_messages).messages
         if self._api_messages_cache is None:
-            self._set_api_messages_cache(self._serialize_for_api(new_messages).messages)
+            self._set_api_messages_cache(added)
             return
-        for api_msg in self._serialize_for_api(new_messages).messages:
-            self._api_messages_cache.append(api_msg)
-            if self._api_cache_has_vision_refs is False and self._scan_vision_refs([api_msg]):
-                self._api_cache_has_vision_refs = True
+        self._api_messages_cache.extend(added)
+        if self._api_cache_has_vision_refs is False:
+            self._api_cache_has_vision_refs = self._scan_vision_refs(added)
 
     def _invalidate_api_cache(self) -> None:
         """[B1] 防御性失效：置空 cache 与 vision 标志，下一轮全量重建。
@@ -1294,19 +1248,6 @@ class SubAgentExecutor:
         ContextPolicyRegistry = context_policy_registry_api.ContextPolicyRegistry
 
         project_request = ContextPolicyRegistry.get_instance().projects_requests()
-        api_messages: Optional[List[Dict]] = None
-        if not project_request:
-            from ..dependencies import pipeline_api
-            ContextPipeline = pipeline_api.ContextPipeline
-
-            filtered = ContextPipeline().filter_request(messages, config)
-            if filtered is not messages:
-                api_messages = self._serialize_for_api(filtered, config).messages
-            elif self._api_messages_cache is not None:
-                api_messages = self._api_messages_cache
-            else:
-                api_messages = self._serialize_for_api(messages, config).messages
-                self._set_api_messages_cache(api_messages)
         if project_request:
             from ..dependencies import requests
             RequestContext = requests.RequestContext
@@ -1328,13 +1269,19 @@ class SubAgentExecutor:
             )
             if self._is_cancelled:
                 return "", [], ""
-            # 投影没有改写输入时才能复用增量缓存。裁剪、摘要和过滤结果单独序列化。
-            if projected is messages and self._api_messages_cache is not None:
-                api_messages = self._api_messages_cache
-            else:
-                api_messages = self._serialize_for_api(projected, config).messages
         else:
+            from ..dependencies import pipeline_api
+
             self.__dict__.pop("_request_context", None)
+            projected = pipeline_api.ContextPipeline().filter_request(messages, config)
+
+        # 只复用原始历史的投影，裁剪、摘要和过滤结果必须独立序列化。
+        if projected is messages and self._api_messages_cache is not None:
+            api_messages = self._api_messages_cache
+        else:
+            api_messages = self._serialize_for_api(projected, config).messages
+            if projected is messages and not project_request:
+                self._set_api_messages_cache(api_messages)
         if api_messages is None:
             raise RuntimeError("上下文投影未生成子代理 API 消息")
         from . import runtime_audit

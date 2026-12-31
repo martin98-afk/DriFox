@@ -67,6 +67,37 @@ def _compiler_handlers():
     return {fn.__name__: fn for fn in handlers}
 
 
+def _mac_source_compiler(child):
+    """源码版只需一个已继承的连接，不要在编译进程中重新导入桌面入口。"""
+    import subprocess
+
+    class CompilerProcess(subprocess.Popen):
+        def is_alive(self):
+            return self.poll() is None
+
+        def join(self, timeout):
+            try:
+                self.wait(timeout)
+            except subprocess.TimeoutExpired:
+                pass  # 保持 Process.join 语义，超时由上层统一回收。
+
+    # -I 排除当前目录和环境注入，两个导入根取自已加载的宿主与引擎。目标源码只走原管道。
+    program = (
+        "import sys,os; from multiprocessing.connection import Connection; "
+        "fd=int(sys.argv[3]); os.set_inheritable(fd,False); sys.path[:0]=sys.argv[1:3]; "
+        "from plugins.extension_host.loaders.tool_preflight import _analyzer; _analyzer(Connection(fd))"
+    )
+    root = Path(__file__).resolve().parents[3]
+    engine = Path(_ast_guard.__file__).resolve().parents[2]
+    fd = child.fileno()
+    return CompilerProcess(
+        [sys.executable, "-I", *(["-O"] * sys.flags.optimize), "-c", program, str(root), str(engine), str(fd)],
+        pass_fds=(fd,),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+    )
+
+
 class _FrozenCompiler:
     """Windows、macOS 源码版和打包版共用的编译进程。只接收固定的分析任务。"""
 
@@ -76,9 +107,12 @@ class _FrozenCompiler:
         context = multiprocessing.get_context("spawn")
         self.pipe, child = context.Pipe()
         self._ready = False
-        self.process = context.Process(target=_analyzer, args=(child,), name="source-analysis", daemon=True)
         try:
-            self.process.start()
+            if sys.platform == "darwin" and not getattr(sys, "frozen", False):
+                self.process = _mac_source_compiler(child)
+            else:
+                self.process = context.Process(target=_analyzer, args=(child,), name="source-analysis", daemon=True)
+                self.process.start()
         except BaseException:
             self.pipe.close()
             raise

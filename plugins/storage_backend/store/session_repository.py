@@ -28,6 +28,13 @@ from .serde import deserialize, serialize
 # 将来 UI 需要更长预览时不必重新回扫 messages BLOB。
 FIRST_USER_MSG_STORE_LIMIT = 500
 
+# 列表与团队恢复共用投影，避免新增的会话字段只在其中一路生效。
+_LIGHTWEIGHT_COLUMNS = (
+    "session_id title project message_count user_edited_title worktree_path preview context_usage created_at updated_at "
+    "last_api_prompt_tokens last_api_message_count last_api_prompt_from_usage token_calibration token_calibration_model "
+    "team_run_id team_name agent_name team_members pinned last_user_ts metadata"
+).split()
+
 # ============================================================
 # message_extras：UI 态字段剥离（specs/2026-09-07-message-extras-offload-design.md）
 # ============================================================
@@ -68,7 +75,7 @@ def _to_sql_bool_or_null(value: Any) -> Optional[int]:
 
 def _parse_session_metadata(raw: Any) -> Dict:
     """解析 sessions.metadata 列（JSON TEXT，容忍旧行/坏数据 → {}）。"""
-    if not raw:
+    if not raw or raw == "{}":
         return {}
     try:
         data = deserialize(raw)
@@ -1961,31 +1968,9 @@ class SessionRepository:
             return None
 
         try:
-            # 🚀 只选轻量列表展示所需的字段，跳过 compaction_state/cache
-            # 等重量级 BLOB 列，减少 SQLite I/O 和传输开销。
-            where_sql = ""
-            params: list = []
-            if project:
-                where_sql = "WHERE project = ? "
-                params.append(project)
-            success, rows = self._execute(
-                # 内存优化：不再 SELECT system_prompt。该列均值约 10KB/条，
-                # 5000 条常驻内存约 50MB，而会话列表渲染完全用不到它。
-                # 需要时通过 get_system_prompt(session_id) 单列回查。
-                f"SELECT session_id, title, project, "
-                f"message_count, user_edited_title, worktree_path, "
-                f"preview, context_usage, created_at, updated_at, "
-                f"last_api_prompt_tokens, last_api_message_count, last_api_prompt_from_usage, "
-                f"token_calibration, token_calibration_model, "
-                f"team_run_id, team_name, agent_name, team_members, "
-                f"pinned, last_user_ts, metadata "
-                f"FROM {self.TABLE_NAME} {where_sql}ORDER BY updated_at DESC LIMIT ? OFFSET ?",
-                (*params, limit, offset),
-            )
-            if success:
-                return [self._row_to_session_lightweight(row) for row in rows]
-            logger.warning(f"[SessionRepository] get_all_lightweight SQL 失败: {rows}")
-            return None
+            where = "WHERE project = ? " if project else ""
+            params = (project, limit, offset) if project else (limit, offset)
+            return self._read_lightweight(f"{where}ORDER BY updated_at DESC LIMIT ? OFFSET ?", params)
         except Exception as e:
             logger.error(f"[SessionRepository] get_all_lightweight 异常: {e}")
             return None
@@ -2036,63 +2021,65 @@ class SessionRepository:
             logger.error(f"[SessionRepository] get_system_prompt 异常: {e}")
         return ""
 
-    def _row_to_session_lightweight(self, row) -> Dict:
-        """将数据库行转换为不含 messages 的轻量会话字典"""
-        if not row:
-            return {}
+    def _read_lightweight(self, clause: str, params: tuple, *, with_prompt: bool = False) -> List[Dict]:
+        # 普通历史按需回查提示词。团队恢复保留原提示词，重复的快照和提示词仅在单次查询内共享。
+        columns = [*_LIGHTWEIGHT_COLUMNS, "system_prompt"] if with_prompt else _LIGHTWEIGHT_COLUMNS
+        shared: dict[str, str] = {}
+        last_snapshot = last_prompt = ""
 
-        if hasattr(row, "keys"):
-            d = {k: row[k] for k in row.keys()}
-        elif isinstance(row, dict):
-            d = dict(row)
-        else:
-            return {}
+        def make_row(_cursor, values):
+            nonlocal last_snapshot, last_prompt
+            row = dict(zip(columns, values, strict=True))
+            # 同组成员通常相邻。先比较上一条，避免反复计算数万字节长文本的哈希。
+            if snapshot := row["team_members"]:
+                if snapshot != last_snapshot:
+                    last_snapshot = shared.setdefault(snapshot, snapshot)
+                row["team_members"] = last_snapshot
+            if with_prompt and (prompt := row["system_prompt"]):
+                if prompt != last_prompt:
+                    last_prompt = shared.setdefault(prompt, prompt)
+                row["system_prompt"] = last_prompt
+            return row
 
-        # 🚀 性能优化：跳过 compaction_state/cache 的 zstd 解压+反序列化。
-        # 轻量列表展示中不使用这两个字段，全量加载在 get_session() 中才做。
-        # 省掉 500 条记录的 zstd 解压 + orjson.loads，可节省大量 CPU。
-        raw_title = d.get("title", "") or ""
-        return {
-            "session_id": d.get("session_id", ""),
-            "name": raw_title,
-            "title": raw_title,
-            "topic_summary": raw_title,
-            "project": d.get("project", "默认项目"),
-            "messages": [],  # 懒加载：不在启动时加载
-            # 未 SELECT 该列时为 None —— 哨兵表示"未加载"，区别于真实空串。
-            # 消费方（HistoryManager）据此决定是否需要回查，不可当成空值写回。
-            "system_prompt": d.get("system_prompt"),
-            "compaction_state": {},
-            "compaction_cache": {},
-            "message_count": d.get("message_count", 0),
-            "preview": d.get("preview", "") or "",  # 从 DB 读取预览文本
-            "created_at": d.get("created_at", ""),
-            "updated_at": d.get("updated_at", ""),
-            "worktree_path": d.get("worktree_path", "") or "",
-            "context_usage": d.get("context_usage", 0),
-            # API 权威上下文占用（历史会话加载后据此显示，缺失则退回本地估算）
-            "last_api_prompt_tokens": d.get("last_api_prompt_tokens", 0) or 0,
-            "last_api_message_count": d.get("last_api_message_count", 0) or 0,
-            # 未 SELECT / 老行 → None（未知），绝不落成 False（会丢弃权威值）
-            "last_api_prompt_from_usage": d.get("last_api_prompt_from_usage", None),
-            "token_calibration": d.get("token_calibration", 0) or 0,
-            "token_calibration_model": d.get("token_calibration_model", "") or "",
-            # 团队元数据（方案 A 团队会话恢复基础，非团队会话为空串）
-            "team_run_id": d.get("team_run_id", "") or "",
-            "team_name": d.get("team_name", "") or "",
-            "agent_name": d.get("agent_name", "") or "",
-            # 团队成员快照（F3：JSON 字符串，恢复时找回无会话记录的手动成员）
-            "team_members": d.get("team_members", "") or "",
-            "last_user_ts": d.get("last_user_ts", "") or "",
-            "last_time": d.get("updated_at", ""),
-            "saved_at": d.get("created_at", ""),
-            "user_edited_title": d.get("user_edited_title", False),
-            # 会话置顶标记：轻量加载必须带上，否则启动重建内存列表后置顶丢失，
-            # 且后续 save_session 的「None→保留现值」读到的现值恒为 False（写库清零）
-            "pinned": bool(d.get("pinned", 0)),
-            # 会话级扩展元数据（模型选择等，切会话恢复用）
-            "metadata": _parse_session_metadata(d.get("metadata")),
-        }
+        ok, rows = self._db.execute_sql(
+            f"SELECT {', '.join(columns)} FROM {self.TABLE_NAME} {clause}", params, row_factory=make_row
+        )
+        if not ok:
+            raise RuntimeError(rows)
+        # 每行都是本次查询独占的新字典。释放数据库锁后再逐行解析、补齐展示字段。
+        for row in rows:
+            self._row_to_session_lightweight(row)
+        return rows
+
+    @staticmethod
+    def _row_to_session_lightweight(row: Dict) -> Dict:
+        """原地补齐轻量列表的别名和懒加载占位，不改写数据库中的三态标记。"""
+        row["name"] = row["topic_summary"] = row["title"] = row["title"] or ""
+        row["last_time"] = row["updated_at"]
+        row["saved_at"] = row["created_at"]
+        row["messages"] = []
+        # 未 SELECT 为 None，区别于用户保存的真实空串。按需回查后才可写回。
+        row.setdefault("system_prompt", None)
+        row["compaction_state"] = {}
+        row["compaction_cache"] = {}
+        row["pinned"] = bool(row["pinned"])
+        row["metadata"] = _parse_session_metadata(row["metadata"])
+        for key in ("last_api_prompt_tokens", "last_api_message_count", "token_calibration"):
+            if not row[key]:
+                row[key] = 0
+        for key in (
+            "preview",
+            "worktree_path",
+            "token_calibration_model",
+            "team_run_id",
+            "team_name",
+            "agent_name",
+            "team_members",
+            "last_user_ts",
+        ):
+            if not row[key]:
+                row[key] = ""
+        return row
 
     def get_by_project(self, project: str, limit: int = 100) -> List[Dict]:
         """获取指定项目的会话列表"""
@@ -2124,22 +2111,7 @@ class SessionRepository:
             return []
 
         try:
-            # 与 get_all_lightweight 相同的轻量字段投影，避免反序列化重量级 BLOB
-            success, rows = self._execute(
-                f"SELECT session_id, title, project, system_prompt, "
-                f"message_count, user_edited_title, worktree_path, "
-                f"preview, context_usage, created_at, updated_at, "
-                f"last_api_prompt_tokens, last_api_message_count, last_api_prompt_from_usage, "
-                f"token_calibration, token_calibration_model, "
-                f"team_run_id, team_name, agent_name, team_members, "
-                f"pinned, last_user_ts "
-                f"FROM {self.TABLE_NAME} WHERE team_run_id = ? "
-                f"ORDER BY updated_at DESC",
-                (run_id,),
-            )
-            if success:
-                return [self._row_to_session_lightweight(row) for row in rows]
-            return []
+            return self._read_lightweight("WHERE team_run_id = ? ORDER BY updated_at DESC", (run_id,), with_prompt=True)
         except Exception as e:
             logger.error(f"[SessionRepository] get_by_team_run_id 异常: {e}")
             return []

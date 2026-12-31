@@ -11,8 +11,6 @@
 注册后自动获得 ``/plugin-hub`` 命令（UIPluginRegistry 命令账本联动注册）。
 """
 
-import sys
-
 from loguru import logger
 
 _PLUGIN_NAME = "plugin-hub"
@@ -26,12 +24,6 @@ def _create_page(parent=None):
 
 def register_ui(registry):
     """注册 plugin-hub 的 UI 组件"""
-    # 清理旧子模块缓存（热重载兼容，避免沿用旧类的 QWidget 子类）
-    safe_name = "plugin_hub"
-    prefix = f"ui_plugin_{safe_name}."
-    for key in [k for k in sys.modules if k.startswith(prefix)]:
-        del sys.modules[key]
-
     try:
         registry["ui.slots"](
             "register",

@@ -8,146 +8,91 @@ Tab 面板的项目图标；而新建项目（_on_new_project_created）曾缺�
 """
 
 import ast
-from pathlib import Path
+from unittest.mock import MagicMock, call
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-MAIN_WIDGET_PATH = REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
-
-
-def _get_method_src(method_name: str) -> ast.FunctionDef:
-    """读取 main_widget.py 中指定方法的方法体 AST"""
-    src = MAIN_WIDGET_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename="main_widget.py")
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == "OpenAIChatToolWindow":
-            for stmt in node.body:
-                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == method_name:
-                    return stmt
-    raise AssertionError(f"未找到方法 OpenAIChatToolWindow.{method_name}")
+from tests.main_window_source import method_module, method_node
 
 
-def _method_contains_call(method: ast.FunctionDef, call_name: str) -> bool:
-    """检查方法体内是否存在对 call_name 的调用"""
-    for node in ast.walk(method):
-        if isinstance(node, ast.Call):
-            func = node.func
-            if isinstance(func, ast.Name) and func.id == call_name:
-                return True
-            if isinstance(func, ast.Attribute) and func.attr == call_name:
-                return True
-    return False
+def _change_project(monkeypatch, *, archive=False, tabs=True):
+    """执行真实窗口方法，归档时手动交付后台完成通知，记录工作区、会话和图标的先后顺序。"""
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from plugins.qt_frontend.widgets import tab_manager_window
+
+    method = "_on_archive_project" if archive else "_on_new_project_created"
+    project = method_module(method)
+    host = MagicMock(_current_project="旧项目", _is_streaming=False, _is_destroyed=False, _is_temp_scope=False)
+    host._archiving_projects = set()
+    host.cfg.enable_tab_manager.value = tabs
+    host.cfg.enable_tab_manager.__bool__.return_value = True
+    manager = MagicMock(_windows=[object(), host])
+    events = MagicMock()
+    host._sync_working_directory = events.sync
+    host._create_new_session = events.create
+    monkeypatch.setattr(project, "base_state", MagicMock())
+    monkeypatch.setattr(project.TabManagerWindow, "get_instance", lambda: manager)
+    monkeypatch.setattr(tab_manager_window, "_update_tab_icon", events.icon)
+    if archive:
+        monkeypatch.setattr(project, "_bottom_notice", MagicMock())
+        OpenAIChatToolWindow._on_archive_project(host, "旧项目")
+        submit = host.history_manager.archive_project_async
+        submit.assert_called_once()
+        events.icon.assert_not_called()
+        submit.call_args.kwargs["on_done"]([], True)
+        assert host._current_project == "默认项目"
+    else:
+        OpenAIChatToolWindow._on_new_project_created(host, "新项目")
+        assert host._current_project == "新项目"
+    return events
+
+
+def test_only_refresh_registered_tabs_and_ignore_stale_index(monkeypatch):
+    from plugins.qt_frontend.widgets import tab_manager_window
+
+    project = method_module("_on_new_project_created")
+    host = MagicMock()
+    host.cfg.enable_tab_manager.value = True
+    tabs = MagicMock(_windows=[object(), host], _window_to_index={id(host): 0})
+    icon = MagicMock()
+    monkeypatch.setattr(project.TabManagerWindow, "get_instance", lambda: tabs)
+    monkeypatch.setattr(tab_manager_window, "_update_tab_icon", icon)
+    project._refresh_project_icon(host, "项目")
+    icon.assert_called_once_with(1, "项目")
+    tabs._windows.remove(host)
+    project._refresh_project_icon(host, "不再显示")
+    icon.assert_called_once()
 
 
 class TestNewProjectSyncsTabIcon:
-    """新建项目必须像切换项目一样显式同步 Tab 项目图标"""
+    """新建项目必须像切换项目一样显式同步 Tab 项目图标。"""
 
-    def test_on_new_project_created_calls_update_tab_icon(self):
-        """_on_new_project_created 方法体必须包含 _update_tab_icon 调用
+    def test_on_new_project_created_calls_update_tab_icon(self, monkeypatch):
+        events = _change_project(monkeypatch)
+        events.icon.assert_called_once_with(1, "新项目")
 
-        修复前：新建项目不更新 Tab 图标（仅靠 windowTitleChanged 兜底）。
-        修复后：与 _on_project_selected 对齐，显式调用 _update_tab_icon。
-        """
-        method = _get_method_src("_on_new_project_created")
-        assert _method_contains_call(method, "_update_tab_icon"), (
-            "新建项目缺少 Tab 项目图标同步：_on_new_project_created 未调用 _update_tab_icon"
-        )
+    def test_on_new_project_created_icon_sync_inside_tab_mode_guard(self, monkeypatch):
+        events = _change_project(monkeypatch, tabs=False)
+        events.icon.assert_not_called()
 
-    def test_on_new_project_created_icon_sync_inside_tab_mode_guard(self):
-        """图标同步必须位于 enable_tab_manager 守卫内（与切换项目写法一致）"""
-        method = _get_method_src("_on_new_project_created")
-        # 找到 _update_tab_icon 调用所在的最小包含链，向上必须经过
-        # cfg.enable_tab_manager.value 的判断
-        found = False
-        for node in ast.walk(method):
-            if isinstance(node, ast.Call):
-                func = node.func
-                is_update = (isinstance(func, ast.Name) and func.id == "_update_tab_icon") or (
-                    isinstance(func, ast.Attribute) and func.attr == "_update_tab_icon"
-                )
-                if not is_update:
-                    continue
-                # 向上回溯父链
-                parent = _find_parent(method, node)
-                while parent is not None:
-                    if isinstance(parent, ast.If):
-                        test_src = ast.dump(parent.test)
-                        if "enable_tab_manager" in test_src or "cfg" in test_src:
-                            found = True
-                            break
-                    parent = _find_parent(method, parent)
-                if found:
-                    break
-        assert found, "_update_tab_icon 调用必须位于 enable_tab_manager 守卫内"
-
-    def test_project_context_ready_before_new_session(self):
+    def test_project_context_ready_before_new_session(self, monkeypatch):
         """工作区必须先同步，避免新会话以旧项目目录初始化。"""
-        method = _get_method_src("_on_new_project_created")
-        calls = [
-            node.value.func.attr
-            for node in method.body
-            if isinstance(node, ast.Expr)
-            and isinstance(node.value, ast.Call)
-            and isinstance(node.value.func, ast.Attribute)
-        ]
-        assert calls.index("_sync_working_directory") < calls.index("_create_new_session")
+        events = _change_project(monkeypatch)
+        events.assert_has_calls([call.sync(), call.create(close_history=True, project_switch=True)])
 
-    def test_new_session_before_tab_icon(self):
+    def test_new_session_before_tab_icon(self, monkeypatch):
         """新建会话后才刷新图标，不能依赖已经下线的关键文档页。"""
-        method = _get_method_src("_on_new_project_created")
-        calls = [node for node in ast.walk(method) if isinstance(node, ast.Call)]
-        new_session = next(
-            node for node in calls if isinstance(node.func, ast.Attribute) and node.func.attr == "_create_new_session"
-        )
-        icon = next(node for node in calls if isinstance(node.func, ast.Name) and node.func.id == "_update_tab_icon")
-        assert new_session.lineno < icon.lineno
+        events = _change_project(monkeypatch)
+        events.assert_has_calls([call.create(close_history=True, project_switch=True), call.icon(1, "新项目")])
+        method = method_node("_on_new_project_created")
         assert not any(isinstance(node, ast.Name) and node.id == "TAB_KEY_DOCUMENTS" for node in ast.walk(method))
 
 
-def _find_parent(root: ast.AST, target: ast.AST):
-    """查找 target 在 root 中的直接父节点"""
-    for node in ast.walk(root):
-        for child in ast.iter_child_nodes(node):
-            if child is target:
-                return node
-    return None
-
-
 class TestArchiveProjectSyncsTabIcon:
-    """归档当前项目必须像切换/新建项目一样显式同步 Tab 项目图标
+    """归档当前项目切回默认项目时，发送方也需要刷新自己的标签页图标。"""
 
-    背景：_on_archive_project 归档当前项目会切回默认项目，但曾缺失
-    _update_tab_icon 调用，导致左侧 tab_panel 的项目 icon / 团队框 header
-    icon 停留在被归档项目（团队模式下 _broadcast_team_project 只同步其他
-    成员窗口，发送方自身依赖此处刷新，与 _on_project_selected 对齐）。
-    """
+    def test_on_archive_project_calls_update_tab_icon(self, monkeypatch):
+        events = _change_project(monkeypatch, archive=True)
+        events.icon.assert_called_once_with(1, "默认项目")
 
-    def test_on_archive_project_calls_update_tab_icon(self):
-        """_on_archive_project 方法体必须包含 _update_tab_icon 调用"""
-        method = _get_method_src("_on_archive_project")
-        assert _method_contains_call(method, "_update_tab_icon"), (
-            "归档当前项目缺少 Tab 项目图标同步：_on_archive_project 未调用 _update_tab_icon"
-        )
-
-    def test_on_archive_project_icon_sync_inside_tab_mode_guard(self):
-        """图标同步必须位于 enable_tab_manager 守卫内（与切换/新建项目写法一致）"""
-        method = _get_method_src("_on_archive_project")
-        found = False
-        for node in ast.walk(method):
-            if isinstance(node, ast.Call):
-                func = node.func
-                is_update = (isinstance(func, ast.Name) and func.id == "_update_tab_icon") or (
-                    isinstance(func, ast.Attribute) and func.attr == "_update_tab_icon"
-                )
-                if not is_update:
-                    continue
-                parent = _find_parent(method, node)
-                while parent is not None:
-                    if isinstance(parent, ast.If):
-                        test_src = ast.dump(parent.test)
-                        if "enable_tab_manager" in test_src or "cfg" in test_src:
-                            found = True
-                            break
-                    parent = _find_parent(method, parent)
-                if found:
-                    break
-        assert found, "_update_tab_icon 调用必须位于 enable_tab_manager 守卫内"
+    def test_on_archive_project_icon_sync_inside_tab_mode_guard(self, monkeypatch):
+        events = _change_project(monkeypatch, archive=True, tabs=False)
+        events.icon.assert_not_called()

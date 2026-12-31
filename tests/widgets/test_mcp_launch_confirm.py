@@ -106,8 +106,11 @@ def test_recovery_button_authorizes_or_opens_configured_page(qapp, qtbot, monkey
     registry.get_floating_card_widget.return_value = page
     monkeypatch.setattr("plugins.qt_frontend.ui_plugin_registry.UIPluginRegistry.get_instance", lambda: registry)
     monkeypatch.setattr("plugins.foundation.utils.config.Settings.get_instance", lambda: settings)
-    opened = Mock()
-    monkeypatch.setattr("webbrowser.open", opened)
+    from plugins.qt_frontend import links
+
+    opened = Mock(return_value=True)
+    handler = Mock(return_value=opened)
+    monkeypatch.setattr(links, "caps_for", handler)
     saved = Mock(return_value=True)
     monkeypatch.setattr("plugins.tool_backend.toolkit.mcp_tools.set_credential", saved)
     oauth = Mock()
@@ -135,6 +138,7 @@ def test_recovery_button_authorizes_or_opens_configured_page(qapp, qtbot, monkey
             manager.enable_ephemeral.assert_not_called()
             return
         if flow=="key":
+            handler.assert_called_once_with("browser.open", surface="ui")
             opened.assert_called_once_with("https://keys.example/apply")
             manager.enable_ephemeral.assert_not_called()
             card._write_credential("docs","test-only")

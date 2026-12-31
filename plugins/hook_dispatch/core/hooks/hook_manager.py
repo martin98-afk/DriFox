@@ -18,7 +18,7 @@ import re
 import subprocess
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, wait as futures_wait
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -34,6 +34,8 @@ _SCRIPT_EXTENSIONS = r"cmd|bat|ps1|sh|bash|py"
 # 全局共享的并行执行器（延迟初始化，避免模块加载时创建线程）
 _PARALLEL_EXECUTOR: Optional[ThreadPoolExecutor] = None
 _PARALLEL_MAX_WORKERS = 4
+_PARALLEL_WORKER = threading.local()
+_PARALLEL_LOCK = threading.Lock()
 
 
 HOOK_EVENT_ORDER = (
@@ -51,14 +53,21 @@ HOOK_EVENT_ORDER = (
 )
 
 
+def _init_parallel_worker() -> None:
+    _PARALLEL_WORKER.active = True
+
+
 def _get_parallel_executor() -> ThreadPoolExecutor:
     """获取全局共享的 ThreadPoolExecutor，用于并行执行 hook"""
     global _PARALLEL_EXECUTOR
     if _PARALLEL_EXECUTOR is None:
-        _PARALLEL_EXECUTOR = ThreadPoolExecutor(
-            max_workers=_PARALLEL_MAX_WORKERS,
-            thread_name_prefix="hook_parallel",
-        )
+        with _PARALLEL_LOCK:
+            if _PARALLEL_EXECUTOR is None:
+                _PARALLEL_EXECUTOR = ThreadPoolExecutor(
+                    max_workers=_PARALLEL_MAX_WORKERS,
+                    thread_name_prefix="hook_parallel",
+                    initializer=_init_parallel_worker,
+                )
     return _PARALLEL_EXECUTOR
 
 
@@ -717,6 +726,10 @@ class HookExecutionResult:
         # 对应 Hook.add_output_to_context，由 _execute_hook 传递
         self.add_to_context = add_to_context
 
+    @classmethod
+    def timed_out(cls) -> "HookExecutionResult":
+        return cls(success=False, output="Parallel hook execution timed out", add_to_context=False)
+
 
 class HookWorkerSignals:
     """Worker 信号，用于执行完后回调"""
@@ -728,6 +741,8 @@ class HookWorkerSignals:
 class HookWorker:
     """异步执行 Hook 的 Worker"""
 
+    _registered_functions: Optional[Dict[str, Callable]] = None
+
     def __init__(
         self,
         hook: Hook,
@@ -735,8 +750,10 @@ class HookWorker:
         signals: HookWorkerSignals,
         event_name: str = "",
         context: Dict[str, Any] = None,
+        registered_functions: Optional[Dict[str, Callable]] = None,
     ):
         super().__init__()
+        self._registered_functions = registered_functions
         self.hook = hook
         self.cwd = cwd
         self.signals = signals
@@ -1104,16 +1121,14 @@ class HookWorker:
             # 解析函数路径中的内联参数（?key=val 语法）
             clean_function, inline_params = _parse_function_params(self.hook.function)
 
-            # 解析函数路径 (module.path:function_name)
-            parts = clean_function.rsplit(":", 1)
-            if len(parts) != 2:
+            # 与同步路径一致，执行时再查表，排队期间卸载的函数不会被闭包保留。
+            func = self._registered_functions.get(clean_function) if self._registered_functions else None
+            module_path, separator, func_name = clean_function.rpartition(":")
+            if func is None and not separator:
                 return f"Invalid function path: {self.hook.function}", False
 
-            module_path, func_name = parts
-
             # 相对路径：基于 hooks.json 目录解析
-            func = None
-            if module_path.startswith(".") and self.hook.config_file:
+            if func is None and module_path.startswith(".") and self.hook.config_file:
                 func = HookWorker._import_relative_function(clean_function, self.hook.config_file)
 
             # 标准路径：importlib.import_module（A2：白名单校验，拒绝任意模块导入）
@@ -2088,151 +2103,97 @@ class HookManager:
         self,
         future_to_idx: Dict[Future, int],
         results: List[Optional[HookExecutionResult]],
+        expired: Optional[threading.Event] = None,
     ):
-        """等待 futures 完成并收集结果。
-
-        UI 线程：QEventLoop 保活驱动事件循环（界面不冻结）+ 5 分钟兜底超时。
-        其他线程：直接阻塞等待。
-        末尾统一兜底填充因异常未能赋值的结果 slot。
-        """
+        """主线程驱动事件循环，其余线程阻塞等待。按注册位置收集结果。"""
+        timed_out = False
         if _is_ui_thread():
-            self._wait_futures_ui_safe(future_to_idx, results)
-        else:
-            done, _ = futures_wait(future_to_idx)
-            for future in done:
-                idx = future_to_idx[future]
-                try:
-                    results[idx] = future.result()
-                except Exception as e:
-                    logger.error(f"[HookManager] Parallel hook failed: {e}")
-                    results[idx] = HookExecutionResult(success=False, output=str(e))
-        # 兜底：填充因异常未能赋值的结果 slot（正常情况下不触发）
-        for i, r in enumerate(results):
-            if r is None:
-                results[i] = HookExecutionResult(success=False, output="Unknown parallel hook error")
+            timed_out = not self._wait_futures_ui_safe(future_to_idx)
+            if timed_out:
+                if expired is not None:
+                    expired.set()
+                logger.warning("[HookManager] Parallel hook timeout")
+
+        # 后台线程逐个取结果即可。任务都已提交，且 result() 能直接识别尚未出队的取消任务。
+        for future, idx in future_to_idx.items():
+            if timed_out and not future.done():
+                future.cancel()
+                results[idx] = HookExecutionResult.timed_out()
+                continue
+            try:
+                results[idx] = future.result()
+            except Exception as e:
+                logger.error(f"[HookManager] Parallel hook failed: {e}")
+                results[idx] = HookExecutionResult(success=False, output=str(e))
 
     def _execute_hooks_parallel(
-        self, hooks: List[Hook], context: Dict[str, Any], trigger_async: bool = False,
+        self,
+        hooks: List[Hook],
+        context: Dict[str, Any],
+        trigger_async: bool = False,
         skip_finished_callback: bool = False,
     ) -> List[HookExecutionResult]:
-        """并行执行多个 Hook（非 PROMPT 类型），返回结果列表（顺序与输入一致）
-
-        每个 hook 获得独立的 context 浅拷贝，避免并发读写竞争。
-        内部通过 ThreadPoolExecutor 调度，所有 hook 完成后统一返回。
-
-        Args:
-            trigger_async: True 时（如 UI 线程触发 SessionStart 预对话事件），
-                command 类型及非注入型 http/python hook 改走后台异步执行
-                （HookWorker + finished 回调回补注入，主线程不等待）；
-                其余注入型 hook 仍线程池执行并等待。
-
-        UI 线程安全：若当前在 UI 线程，等待期间会持续处理 Qt 事件循环，
-        避免界面冻结。
-
-        并发安全性说明：
-        - 每个 hook 使用 dict(context) 浅拷贝，hook 之间无共享可变状态
-        - self._registered_functions 是只读的（运行期不修改），并发安全
-        - self._cwd_resolve_cache 由 Python GIL 保护单操作原子性，最坏情况缓存未命中重算
-        - 回调 self._on_finished_callback 等使用 queue.Queue（线程安全）+ Qt 信号跨线程发射
-        """
+        """后台 Hook 通过完成回调回补。其余 Hook 各取独立上下文，按注册顺序返回。"""
         n = len(hooks)
-        if n == 0:
+        if not n:
             return []
-        if n == 1:
-            hook = hooks[0]
-            if trigger_async and self._can_async_execute(hook):
-                # 🛡️ W1：单条可后台 hook（如 SessionStart 的 command）：后台异步
-                # 执行，立即返回占位结果，输出由 finished 回调回补，主线程不阻塞。
-                return [self._execute_hook(hook, dict(context), trigger_async=True)]
-            if trigger_async:
-                # 请求异步但该 hook 不可后台（http/python 注入型）：线程池执行 +
-                # UI 线程事件循环保活等待（最长 hook.timeout，界面不冻结）。
-                executor = _get_parallel_executor()
-                future = executor.submit(self._execute_hook, hook, dict(context), trigger_async=False,
-                                         skip_finished_callback=skip_finished_callback)
-                results: List[Optional[HookExecutionResult]] = [None]
-                self._collect_futures({future: 0}, results)
-                return results  # type: ignore[return-value]
-            # 非异步请求：保持历史语义，在调用线程同步执行（减少线程调度开销）
-            return [self._execute_hook(hook, dict(context), trigger_async=False,
-                                       skip_finished_callback=skip_finished_callback)]
-
-        logger.trace(f"[HookManager] Executing {n} hooks in parallel")
         results: List[Optional[HookExecutionResult]] = [None] * n
-
-        executor = _get_parallel_executor()
         future_to_idx = {}
+        executor = None
+        expired = None
+        # PluginChanged 广播本身就在此池运行。池满时，嵌套提交再等待会让所有线程互等。
+        inline = (n == 1 and not trigger_async) or getattr(_PARALLEL_WORKER, "active", False)
         for i, hook in enumerate(hooks):
             if trigger_async and self._can_async_execute(hook):
-                # 🛡️ W1：可后台 hook（command / 非注入型）直接异步，立即返回占位
-                # 结果，输出由 finished 回调回补；其余 hook 线程池执行并等待。
                 results[i] = self._execute_hook(hook, dict(context), trigger_async=True)
+            elif inline:
+                results[i] = self._execute_hook(
+                    hook, dict(context), trigger_async=False, skip_finished_callback=skip_finished_callback
+                )
             else:
-                # 浅拷贝 context：保证每个 hook 有自己的 context 副本，
-                # _execute_hook 中的 context["skill_root"] = ... 等写入不影响其他 hook
-                future = executor.submit(self._execute_hook, hook, dict(context), trigger_async=False,
-                                         skip_finished_callback=skip_finished_callback)
+                if executor is None:
+                    executor = _get_parallel_executor()
+                    expired = threading.Event()
+                future = executor.submit(
+                    self._execute_hook,
+                    hook,
+                    dict(context),
+                    trigger_async=False,
+                    skip_finished_callback=skip_finished_callback,
+                    expired=expired,
+                )
                 future_to_idx[future] = i
 
         if future_to_idx:
-            self._collect_futures(future_to_idx, results)
-
-        # 兜底：填充因异常未能赋值的结果 slot
-        for i, r in enumerate(results):
-            if r is None:
-                results[i] = HookExecutionResult(success=False, output="Unknown parallel hook error")
+            self._collect_futures(future_to_idx, results, expired)
         return results  # type: ignore[return-value]
 
-    def _wait_futures_ui_safe(
-        self,
-        future_to_idx: Dict[Future, int],
-        results: List[Optional[HookExecutionResult]],
-    ):
-        """在 UI 线程安全地等待 Future 完成：循环检查 + QEventLoop 保活
+    @staticmethod
+    def _wait_futures_ui_safe(future_to_idx: Dict[Future, int]) -> bool:
+        """只在最后一个任务结束时唤醒主线程，整批共用一次事件循环和五分钟超时。"""
+        pending = [future for future in future_to_idx if not future.done()]
+        if not pending:
+            return True
 
-        不阻塞 UI 事件处理，用户操作（缩放/滚动/输入）仍然响应。
-        内置 5 分钟超时保护，防止挂起 hook 无限阻塞。
+        ready = threading.Event()
+        lock = threading.Lock()
+        remaining = len(pending)
+        post = dispatch.post
 
-        Perf（团队加载 2026-08-23）：原实现「先跑满 50ms QEventLoop 再查 done」
-        使 0.16ms 完成的 hook 也要白等 50ms（5 窗并发 → backend_create 375-2085ms）。
-        现改为：每轮先查 done（快路径，常见情况零等待直接返回），
-        轮询间隔 50ms→5ms，等待地板从 50ms 降到 ~5ms。
-        """
+        # Future 会保留完成回调，闭包只持有计数和通知对象，不捕获结果、窗口或其他任务。
+        def completed(_future):
+            nonlocal remaining
+            with lock:
+                remaining -= 1
+                if remaining == 0 and not ready.is_set():
+                    post(ready.set)
 
-        pending = set(future_to_idx.keys())
-        check_interval = 5  # 每 5ms 检查一次（原 50ms：等待地板 50ms，团队加载瓶颈）
-        timeout_ms = 300_000  # 5 分钟总超时
-        elapsed = 0
-
-        while pending:
-            # 快路径：hook 往往已完成（常见情况），先查后等，避免整轮白等
-            done = {f for f in pending if f.done()}
-            if done:
-                for future in done:
-                    idx = future_to_idx[future]
-                    try:
-                        results[idx] = future.result()
-                    except Exception as e:
-                        logger.error(f"[HookManager] Parallel hook failed: {e}")
-                        results[idx] = HookExecutionResult(success=False, output=str(e))
-                pending -= done
-                if not pending:
-                    return
-
-            # 超时保护：取消未完成 futures 并标记失败
-            if elapsed >= timeout_ms:
-                for future in pending:
-                    idx = future_to_idx[future]
-                    future.cancel()
-                    results[idx] = HookExecutionResult(
-                        success=False,
-                        output="Parallel hook execution timed out",
-                    )
-                logger.warning("[HookManager] Parallel hook timeout, cancelled remaining futures")
-                break
-
-            dispatch.wait_for(lambda: any(f.done() for f in pending), check_interval)
-            elapsed += check_interval
+        for future in pending:
+            future.add_done_callback(completed)
+        try:
+            return dispatch.wait_for(ready.is_set, 300_000)
+        finally:
+            ready.set()  # 超时后忽略迟到的唤醒。
 
     @staticmethod
     def _can_async_execute(hook: "Hook") -> bool:
@@ -2253,12 +2214,17 @@ class HookManager:
         context: Dict[str, Any],
         trigger_async: bool = True,
         skip_finished_callback: bool = False,
+        expired: Optional[threading.Event] = None,
     ) -> HookExecutionResult:
         """执行单个 Hook
 
         skip_finished_callback=True 时同步路径不调用完成回调（不同步入队）：
         调用方已通过返回值自行注入消息列表（见 trigger_event 参数说明）。
         """
+        # 超时取消与线程池取任务可能并发，已过期的任务不能再启动。
+        if expired is not None and expired.is_set():
+            return HookExecutionResult.timed_out()
+
         # cwd: 智能解析（显式设置 > 从命令脚本路径推导 > 默认项目根目录）
         cwd = self._resolve_command_cwd(hook, context)
 
@@ -2286,7 +2252,7 @@ class HookManager:
 
         if can_async:
             signals = HookWorkerSignals()
-            worker = HookWorker(hook, cwd, signals, context.get("event_name", ""), context)
+            worker = HookWorker(hook, cwd, signals, context.get("event_name", ""), context, self._registered_functions)
 
             # 连接完成回调（携带 status_message）
             if hook.add_output_to_context and self._on_finished_callback:
@@ -2321,11 +2287,15 @@ class HookManager:
                     )
                 )
 
-            self._thread_pool.start(worker)
-
-            # 发出执行开始状态
+            # 工作线程可能在 start 返回前就完成，先发开始状态才能保证顺序。
             if status_message and self._on_status_callback:
                 self._on_status_callback(context.get("event_name", ""), status_message, True)
+            try:
+                self._thread_pool.start(worker)
+            except Exception:
+                if status_message and self._on_status_callback:
+                    self._on_status_callback(context.get("event_name", ""), status_message, False)
+                raise
 
             logger.debug(
                 f"[HookManager] Hook triggered (async): {context.get('event_name')} "
@@ -2401,8 +2371,8 @@ class HookManager:
                         clean_function, inline_params = _parse_function_params(hook.function)
 
                         # 注册函数表也用清理后的路径查找
-                        if clean_function in self._registered_functions:
-                            func = self._registered_functions[clean_function]
+                        func = self._registered_functions.get(clean_function)
+                        if func is not None:
                             args = dict(inline_params)
                             args.update(hook.function_args or {})
                             args.update({"event": context.get("event_name"), "context": context})
@@ -2485,13 +2455,19 @@ class HookManager:
                 except json.JSONDecodeError:
                     pass
 
-                # 触发决策回调
-                if decision != HookDecision.CONTINUE and self._on_decision_callback:
+                # 超时只能取消排队中的任务，已运行的任务仍需结束状态，但不再投递决策或输出。
+                if (
+                    decision != HookDecision.CONTINUE
+                    and self._on_decision_callback
+                    and (expired is None or not expired.is_set())
+                ):
                     self._on_decision_callback(context.get("event_name", ""), decision)
 
                 # 发出执行结束状态
                 if status_message and self._on_status_callback:
                     self._on_status_callback(context.get("event_name", ""), status_message, False)
+                if expired is not None and expired.is_set():
+                    return HookExecutionResult.timed_out()
 
                 # 触发完成回调（skip_finished_callback=True 时跳过：调用方已用返回值注入）
                 if hook.add_output_to_context and self._on_finished_callback and not skip_finished_callback:
@@ -2523,6 +2499,8 @@ class HookManager:
                 # 发出执行结束状态（失败）
                 if status_message and self._on_status_callback:
                     self._on_status_callback(context.get("event_name", ""), status_message, False)
+                if expired is not None and expired.is_set():
+                    return HookExecutionResult.timed_out()
 
                 if hook.add_output_to_context and self._on_finished_callback and not skip_finished_callback:
                     callback_event = context.get("event_name", "")

@@ -149,7 +149,12 @@ function treeRows() {
     const filtered = state.filter !== state.filterAll;
     const merged = prefs.layout === 'merged';
     const folded = id => prefs.collapsed.includes(id);
-    const projects = filtered ? [state.filter] : state.projects.filter(p => !prefs.hidden.includes(p));
+    // 本轮投影共用偏好索引。筛选单个项目时保留显式指定的隐藏项目。
+    const hidden = new Set(prefs.hidden);
+    const foldedProjects = new Set(prefs.folded);
+    const pinnedProjects = new Set(prefs.pinned);
+    const projects = filtered ? [state.filter]
+        : hidden.size ? state.projects.filter(p => !hidden.has(p)) : state.projects.slice();
     orderedKeys(projects, prefs.order, Infinity);
     const groups = new Map(projects.map(name => [name, []]));
     const countsByProject = projectStateCounts();
@@ -159,7 +164,7 @@ function treeRows() {
     for (const section of prefs.sections) {
         for (const key of section.items) placements.set(key, section.id);
     }
-    for (const name of prefs.pinned) placements.set(projectKey(name), 'pins');
+    for (const name of pinnedProjects) placements.set(projectKey(name), 'pins');
     const mixed = new Map(['pins', ...prefs.sections.map(s => s.id)].map(id => [id, []]));
     if (prefs.sort !== 'title') titleOrders.clear();
     const recent = [], temp = [];
@@ -204,6 +209,26 @@ function treeRows() {
             row.sectionId = id;
             result.push(row);
         }
+    }
+    function pushProjectRows(result, project, rows, counts) {
+        const folded = foldedProjects.has(project);
+        // 置顶或移入分区的会话不在 rows 中，但仍有项目计数桶。
+        result.push({id:project, kind:'project', folded, empty:!counts, title:nameOf(project),
+            pinned:pinnedProjects.has(project),
+            runCount: counts ? counts.running : 0, waitCount: counts ? counts.waiting : 0,
+            errCount: counts ? counts.error : 0});
+        if (!rows.length || (folded && !folds.has(projectKey(project)))) return;
+        const limit = Math.max(4, expanded.get(project) || 4);
+        const full = limit >= rows.length;
+        const visible = full ? rows : rows.slice(0, limit);
+        if (!full) {
+            limitedProjects.set(project, new Set(visible.map(r => r.id)));
+            const current = rows.find(r => r.selected);
+            if (current && !visible.includes(current)) visible[visible.length - 1] = current;
+        }
+        pushChatRows(result, visible);
+        if (rows.length > 4) result.push({id:project, kind:'more', full, count:visible.length,
+            remaining:rows.length-visible.length});
     }
     function addProject(rows, key) {
         const project = key.slice(8);
@@ -254,22 +279,3 @@ function treeRows() {
     }
     return result;
 }
-
-function pushProjectRows(result, project, rows, counts) {
-    const folded = prefs.folded.includes(project);
-    // 置顶或移入分区的会话不在 rows 中，但仍有项目计数桶。
-    result.push({id:project, kind:'project', folded, empty:!counts, title:nameOf(project), pinned:prefs.pinned.includes(project),
-        runCount: counts ? counts.running : 0, waitCount: counts ? counts.waiting : 0,
-        errCount: counts ? counts.error : 0});
-    if (!rows.length || (folded && !folds.has(projectKey(project)))) return;
-    const limit = Math.max(4, expanded.get(project) || 4);
-    const full = limit >= rows.length;
-    const visible = rows.slice(0, limit);
-    if (!full) limitedProjects.set(project, new Set(visible.map(r => r.id)));
-    const current = rows.find(r => r.selected);
-    if (current && !visible.includes(current)) visible[visible.length - 1] = current;
-    pushChatRows(result, visible);
-    if (rows.length > 4) result.push({id:project, kind:'more', full, count:visible.length,
-        remaining:rows.length-visible.length});
-}
-

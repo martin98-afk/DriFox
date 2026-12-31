@@ -265,8 +265,8 @@ def _memoize_exception_formatter_lib_dirs() -> None:
     ExceptionFormatter._get_lib_dirs = staticmethod(_cached_lib_dirs)
 
 
-def _windows_file_context():
-    """Windows 子进程独立安装日志，文件写线程使用有界进程内队列。"""
+def _thread_file_context():
+    """独立安装日志的桌面进程用有界线程队列将文件输出交给后台。"""
     from collections import deque
     from multiprocessing.context import SpawnContext
     from threading import Condition, Event, Lock
@@ -373,15 +373,16 @@ def setup_logging(log_dir: Path, mem_diag_enabled: bool = False) -> None:
     _failed: list[str] = []
     _degraded: list[str] = []
     _skipped: list[str] = []
-    # Windows 的 SimpleQueue.put 会在调用线程同步 pickle、写管道、等待写线程。
-    # 保留其它平台 fork 后父子进程共用文件队列的语义。
+    # 默认以 spawn 方式启动的桌面子进程各自安装日志。文件写入无需占用系统
+    # 信号量，也不必让主线程序列化整条记录。显式使用 fork 时仍保留跨进程队列。
     file_context = None
-    if sys.platform == "win32":
+    if sys.platform in ("win32", "darwin"):
         from inspect import signature
+        from multiprocessing import get_start_method
 
         # 旧版 Loguru 会把未知参数转交给 open，保留其默认队列。
-        if "context" in signature(logger.add).parameters:
-            file_context = _windows_file_context()
+        if get_start_method(allow_none=True) in (None, "spawn") and "context" in signature(logger.add).parameters:
+            file_context = _thread_file_context()
 
     def _add_sink(name: str, allow_sync: bool = True, **kwargs: Any) -> None:
         kwargs["diagnose"] = False  # 保留调用栈，不展开可能含凭据的局部变量。

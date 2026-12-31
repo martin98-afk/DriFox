@@ -1,5 +1,6 @@
 """让共享画布只给视口附近的聊天卡片分配像素区域。"""
 
+from collections.abc import MutableMapping
 from time import monotonic
 from weakref import WeakKeyDictionary, WeakSet, ref
 
@@ -8,9 +9,51 @@ from PyQt5.QtCore import QEvent, QObject, QPoint, QTimer
 from PyQt5.QtGui import QImage
 from PyQt5.QtWidgets import QAbstractScrollArea, QApplication
 
+
+class _SnapshotBudget(MutableMapping[QObject, int]):
+    """停放、解码和回收都只结算这一页的差额，不逐页复制并扫描全局弱表。"""
+
+    def __init__(self):
+        self._costs: dict[ref[QObject], int] = {}
+        self._total = 0
+
+        # 所有弱引用共享一个回调，不为每张历史卡保留绑定方法。
+        def expire(key, handle=ref(self)):
+            if (budget := handle()) is not None:
+                budget._total -= budget._costs.pop(key, 0)
+
+        self._expire = expire
+
+    def fits(self, owner, size):
+        return self._total + size - self._costs.get(ref(owner), 0) <= _CACHE_BYTES
+
+    def __contains__(self, owner):
+        return ref(owner) in self._costs
+
+    def __setitem__(self, owner, size):
+        key = ref(owner, self._expire)
+        self._total += size - self._costs.get(key, 0)
+        self._costs[key] = size
+
+    def __getitem__(self, owner):
+        return self._costs[ref(owner)]
+
+    def __delitem__(self, owner):
+        size = self._costs.pop(ref(owner))
+        self._total -= size
+
+    def __len__(self):
+        return len(self._costs)
+
+    def __iter__(self):
+        for key in tuple(self._costs):
+            if (owner := key()) is not None:
+                yield owner
+
+
 # 只复用 Qt 已经持有的成品帧，按进程计量。长绘制带和未落定帧不占用缓存。
-_SNAPSHOTS = WeakKeyDictionary()
 _CACHE_BYTES = 64 * 1024 * 1024
+_SNAPSHOTS = _SnapshotBudget()
 
 
 class _ScrollWatch(QObject):
@@ -281,6 +324,7 @@ class CanvasVisibility(QObject):
         self._idle.stop()
         self._awaiting_generation = None
         self._frozen = self._decoded = None
+        self._release_transient_frame()
         if _SNAPSHOTS.pop(self, 0) and (view := self._view()) is not None and not sip.isdeleted(view):
             view._image = QImage()
         for widget in self._watched:
@@ -492,6 +536,7 @@ class CanvasVisibility(QObject):
         if not self._parked or view is None or sip.isdeleted(view) or not view.isVisible():
             return
         self.thaw(view)
+        self.__dict__.pop("_transient_frame_key", None)
         if self._decoded and self._scroll is not None:
             self._scroll.decoded.discard(self)
         self._decoded = None
@@ -541,8 +586,9 @@ class CanvasVisibility(QObject):
                     # 停放页短暂曝光并未恢复网页。保留压缩源，滑过后不用再次编码。
                     if view.__dict__.get("_sparse_canvas"):
                         cost = image.sizeInBytes() + len(frozen.data)
-                        if sum(_SNAPSHOTS.values()) - _SNAPSHOTS.get(self, 0) + cost > _CACHE_BYTES:
+                        if not _SNAPSHOTS.fits(self, cost):
                             # 当前图仍能立即显示，但不能再留作停放缓存。安排恢复真实页面。
+                            self._transient_frame_key = image.cacheKey()
                             _SNAPSHOTS.pop(self, None)
                             self._scroll.uncovered.add(self)
                             self.schedule()
@@ -557,6 +603,14 @@ class CanvasVisibility(QObject):
                 if self._scroll is not None and self._parked:
                     self._scroll.uncovered.add(self)
                     self.schedule()
+
+    def _release_transient_frame(self):
+        # 预算已满时只借用解码图绘制当前页。快速划走或解绑时不能留下未计费的整图。
+        key = self.__dict__.pop("_transient_frame_key", None)
+        if key is not None:
+            view = self._view()
+            if view is not None and not sip.isdeleted(view) and view._image.cacheKey() == key:
+                view._image = QImage()
 
     def _release_decoded(self, *, transfer=False):
         view = self._view()
@@ -630,40 +684,43 @@ class CanvasVisibility(QObject):
             view.__dict__.get("_sparse_canvas") and view.__dict__.get("_history_frame_verified")
             and not view.__dict__.get("_has_charts") and not view.__dict__.get("_image_y")
             and not view.__dict__.get("_paint_y") and not view.__dict__.get("_plane_active")
-            and view._image.devicePixelRatioF() == view.devicePixelRatioF()
         ):
             from .history_frame import MAX_HISTORY_IMAGE_BYTES
 
             return MAX_HISTORY_IMAGE_BYTES
         return 3 * 1024 * 1024
 
-    def _can_cache_frame(self, view, *, trim_reserved=False):
+    def _cacheable_rows(self, view, *, trim_reserved):
         image = view._image
         ratio = view.devicePixelRatioF()
         rows = round(view.height() * ratio)
         if (
             image.isNull()
+            or image.devicePixelRatioF() != ratio
             or image.width() != round(view.width() * ratio)
             or view.__dict__.get("_history_frame_verified") is False
             or view._image_generation != view._frame_generation
         ):
-            return False
+            return 0
         # 停滚时按已验证的正文行核算预算。预判不改原图，真正停放时才剪掉预留尾行。
         if rows != image.height() and not (
-            trim_reserved and 0 < rows < image.height() and image.devicePixelRatioF() == ratio
+            trim_reserved and 0 < rows < image.height()
             and view.__dict__.get("_retained_frontier") and view.__dict__.get("_reserve_rows")
             and view.__dict__.get("_history_frame_verified") and not view.__dict__.get("_has_charts")
             and not view.__dict__.get("_image_y") and not view.__dict__.get("_paint_y")
         ):
-            return False
+            return 0
         cost = rows * image.bytesPerLine()
-        return cost <= self._snapshot_limit(view) and sum(_SNAPSHOTS.values()) + cost <= _CACHE_BYTES
+        return rows if cost <= self._snapshot_limit(view) and _SNAPSHOTS.fits(self, cost) else 0
+
+    def _can_cache_frame(self, view, *, trim_reserved=False):
+        return bool(self._cacheable_rows(view, trim_reserved=trim_reserved))
 
     def _cache_frame(self, view):
-        if not self._can_cache_frame(view, trim_reserved=True):
+        rows = self._cacheable_rows(view, trim_reserved=True)
+        if not rows:
             return False
         image = view._image
-        rows = round(view.height() * view.devicePixelRatioF())
         if rows != image.height():
             cropped = image.copy(0, 0, image.width(), rows)
             if cropped.isNull():
@@ -756,8 +813,11 @@ class CanvasVisibility(QObject):
             or view.__dict__.get("_exporting_image")
             or view.__dict__.get("_image_export")
         )
-        if park and settled and self._parked and self._decoded is not None:
-            self._release_decoded()
+        if park and self._parked:
+            if "_transient_frame_key" in self.__dict__ and view._frames_paused and not view._preserve_hidden_frame:
+                self._release_transient_frame()
+            if settled and self._decoded is not None:
+                self._release_decoded()
         if park and not view._frames_paused:
             # 短正文正按同一个物理槽连续交接，中途停放会使整组几何失效。
             # 只保护有行数配额的活跃滚动，停下后仍按真实距离回收。
@@ -825,8 +885,9 @@ class CanvasVisibility(QObject):
                 self in _SNAPSHOTS
                 and not settled
                 and not view._streaming
-                and view._image.width() == round(view.width() * view.devicePixelRatioF())
-                and view._image.height() == round(view.height() * view.devicePixelRatioF())
+                and view._image.devicePixelRatioF() == (ratio := view.devicePixelRatioF())
+                and view._image.width() == round(view.width() * ratio)
+                and view._image.height() == round(view.height() * ratio)
             ):
                 self._idle.start(90)
                 return

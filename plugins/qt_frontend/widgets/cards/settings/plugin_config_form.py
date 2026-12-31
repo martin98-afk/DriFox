@@ -20,7 +20,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Tuple
+from typing import Dict, Tuple
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
@@ -151,20 +151,21 @@ def evaluate_config_status(plugin_name: str, schema=None) -> Tuple[str, list]:
     if schema is None:
         return ("none", [])
     fields = schema.form_fields
-    if not fields:
+    # bool/link/action 无「空值」语义。纯开关等表单无需读盘判断完整度。
+    required = [f for f in fields if f.required and f.type not in ("bool", "link", "action")]
+    checked = required or [f for f in fields if f.type in ("text", "password", "textarea")]
+    if not checked:
         return ("ok", [])
     try:
         values = plugin_config_store.PluginConfigStore().effective_values(plugin_name)
     except Exception as e:  # noqa: BLE001 - 状态判定失败按正常处理，不阻断表单
         logger.debug(f"[PluginConfigForm] {plugin_name} 配置状态判定失败: {e}")
         return ("ok", [])
-    # bool/link/action 无「空值」语义：布尔没有必填概念，后两者不落存储
-    requires = [f for f in fields if getattr(f, "required", False) and f.type not in ("bool", "link", "action")]
-    if requires:
-        missing = [f.label for f in requires if not str(values.get(f.key) or "").strip()]
-        return ("missing", missing) if missing else ("ok", [])
-    fillable = [f for f in fields if f.type in ("text", "password", "textarea")]
-    if fillable and all(not str(values.get(f.key) or "").strip() for f in fillable):
+    # 数字默认值 0 有效，不能用真值判断空缺。
+    missing = [f.label for f in checked if values.get(f.key) is None or not str(values[f.key]).strip()]
+    if required and missing:
+        return ("missing", missing)
+    if len(missing) == len(checked):
         return ("unconfigured", [])
     return ("ok", [])
 
@@ -179,7 +180,6 @@ class PluginConfigForm(QWidget):
         self._plugin_name = plugin_name
         self._rows: Dict[str, QWidget] = {}
         self._search_controls: dict[str, QWidget] = {}
-        self._bool_switches: Dict[str, SwitchButton] = {}
         self._model_tree = None
         self._groups: Dict[str, Tuple[TransparentToolButton, QVBoxLayout]] = {}
         self._search_expanded: set[str] = set()
@@ -194,9 +194,7 @@ class PluginConfigForm(QWidget):
         self._layout = layout
 
         schema = config_schemas.get(plugin_name)
-        if schema is None:
-            return
-        self._form_fields = schema.form_fields
+        self._form_fields = schema.form_fields if schema else []
         for f in self._form_fields:
             self._build_field(f)
         self.echo()
@@ -268,7 +266,6 @@ class PluginConfigForm(QWidget):
     def _build_field(self, f) -> None:
         if f.type == "bool":
             switch = SwitchButton(self)
-            self._bool_switches[f.key] = switch
             self._rows[f.key] = switch
             switch.setOnText("")
             switch.setOffText("")
@@ -293,8 +290,11 @@ class PluginConfigForm(QWidget):
             self._add_field_row(f, picker)
         elif f.type == "number":
             spin = SpinBox(self)
-            spin.setRange(f.min if f.min is not None else 0, f.max if f.max is not None else 2147483647)
-            spin.setSingleStep(max(1, f.step))
+            # Qt 的范围、步长和值均为有符号 32 位整数。
+            lower = 0 if f.min is None else min(2147483647, max(-2147483648, f.min))
+            upper = 2147483647 if f.max is None else min(2147483647, max(-2147483648, f.max))
+            spin.setRange(lower, upper)
+            spin.setSingleStep(min(2147483647, max(1, f.step)))
             spin.valueChanged.connect(lambda *_a, _k=f.key: self._on_field_changed(_k))
             self._rows[f.key] = spin
             self._add_field_row(f, spin)
@@ -307,7 +307,11 @@ class PluginConfigForm(QWidget):
             # 动作按钮：点击弹窗执行声明式工具编排（通用机制，见 ToolActionDialog），
             # 无存储值不参与保存/回显
             btn = PrimaryPushButton(f.placeholder or f.label, self)
-            btn.clicked.connect(lambda _c, _f=f, _btn=btn: self._open_action_dialog(_f, _btn))
+            from .plugin_config_card import ToolActionDialog
+
+            btn.clicked.connect(
+                lambda: ToolActionDialog.open_for(self, self._plugin_name, f.label, f.action, config_card=self)
+            )
             self._add_field_row(f, btn)
         elif f.type == "textarea":
             edit = _PlainEdit(self)
@@ -347,18 +351,12 @@ class PluginConfigForm(QWidget):
             return []
 
     @staticmethod
-    def _style_hint(label: CaptionLabel) -> None:
-        """说明文字：比正文小一号、用主题次要色、限宽换行
-
-        CaptionLabel 自带颜色是纯黑/纯白（不随自定义主题），必须显式覆盖；
-        字号也不能跟正文同级，否则整张表单没有层级。
-        """
+    def hint_style_sheet() -> str:
+        """初次构建与主题刷新使用同一份说明文字样式。"""
         from ....utils.design_tokens import Colors, get_ui_font_size, scale_font_size
 
         px = scale_font_size(max(11, get_ui_font_size() - 3))
-        label.setObjectName("configHint")
-        label.setStyleSheet(f"color: {Colors.TEXT_SECONDARY}; font-size: {px}px;")
-        label.setMaximumWidth(760)
+        return f"color: {Colors.TEXT_SECONDARY}; font-size: {px}px;"
 
     def _add_field_row(self, f, control: QWidget) -> None:
         """同一字段的名称和说明共用左列，编辑控件靠右；长文本编辑器占整行。"""
@@ -379,7 +377,9 @@ class PluginConfigForm(QWidget):
         if f.description:
             hint = CaptionLabel(f.description, block)
             hint.setWordWrap(True)
-            self._style_hint(hint)
+            hint.setObjectName("configHint")
+            hint.setStyleSheet(self.hint_style_sheet())
+            hint.setMaximumWidth(760)
             text.addWidget(hint)
         self._search_controls[f.key] = control
         control.setAccessibleName(f.label)
@@ -393,20 +393,27 @@ class PluginConfigForm(QWidget):
 
     # ── 回显与保存 ────────────────────────────────────────
 
+    def detach(self) -> None:
+        """实例已卸载，先解绑编辑器再触发失焦，避免旧值写入同名新插件。"""
+        self._rows.clear()
+        self.setEnabled(False)
+
+    def _echo(self):
+        """工具动作可能一次改写多个字段。空键通知外层重新判断完整度。"""
+        self.echo()
+        self.valueChanged.emit("")
+
     def echo(self) -> None:
-        """回显当前生效值（默认兜底可见）；程序化设值期间置 _echoing 阻断信号循环"""
-        store = plugin_config_store.PluginConfigStore()
+        """整张表单共享当前配置快照，避免逐字段读盘和重复查找 schema。"""
         schema = config_schemas.get(self._plugin_name)
-        if schema is None:
+        if not self._rows or schema is None or schema.form_fields != self._form_fields:
             return
+        values = plugin_config_store.PluginConfigStore().effective_values(self._plugin_name)
         self._echoing = True
         try:
-            for f in schema.fields:
-                control = self._rows.get(f.key)
-                if control is None:
-                    continue
-                val = store.get(self._plugin_name, f.key)
-                self._apply_value(control, f, val)
+            for field in self._form_fields:
+                if field.key in self._rows and field.key in values:
+                    self._apply_value(self._rows[field.key], field, values[field.key])
         finally:
             self._echoing = False
 
@@ -416,21 +423,20 @@ class PluginConfigForm(QWidget):
             control.setChecked(bool(val))
         elif f.type in ("select", "model"):
             control.setCurrentData(val)
-            self._echoed[f.key] = control.currentData()
         elif f.type == "number":
             try:
-                control.setValue(int(val))
-            except (TypeError, ValueError):
-                control.setValue(f.min if f.min is not None else 0)
-            self._echoed[f.key] = str(control.value())
+                control.setValue(min(control.maximum(), max(control.minimum(), int(val))))
+            except TypeError, ValueError, OverflowError:
+                control.setValue(control.minimum())
         elif f.type == "textarea":
             text = str(val if val is not None else "")
             control.setPlainText(text)
-            self._echoed[f.key] = text
+            # Qt 将 CRLF 等换行规范化为 LF，基线必须与控件回读值一致。
+            self._echoed[f.key] = control.toPlainText()
         else:
             text = str(val if val is not None else "")
             control.setText(text)
-            self._echoed[f.key] = text
+            self._echoed[f.key] = control.text()
 
     def _on_field_changed(self, key: str) -> None:
         """单字段即时保存：空文本=清除（回默认），保存后刷新回显。
@@ -443,15 +449,11 @@ class PluginConfigForm(QWidget):
         """
         if self._echoing:
             return
-        store = plugin_config_store.PluginConfigStore()
         schema = config_schemas.get(self._plugin_name)
-        if schema is None:
-            return
-        target_field = next((f for f in schema.fields if f.key == key), None)
-        if target_field is None:
-            return
+        target_field = schema.get_field(key) if schema else None
         control = self._rows.get(key)
-        if control is None:
+        # 换代后旧控件可能在失焦时发信号，禁止写入已经变更的字段。
+        if control is None or target_field is None or target_field not in self._form_fields:
             return
         if target_field.type == "bool":
             value: object = control.isChecked()
@@ -459,44 +461,26 @@ class PluginConfigForm(QWidget):
             value = control.currentData()
         elif target_field.type == "number":
             value = str(control.value())
-        elif target_field.type == "textarea":
-            value = control.toPlainText().strip()
         else:
-            value = control.text().strip()
-            # 无变化 → 跳过写盘：editingFinished 在聚焦→失焦（未修改）时也会触发，
-            # 若输入框内容与回显基线一致（用户没真正编辑），写回会覆盖
-            # 外部/其他实例对 config.json 的手动修改（双实例共享配置场景）。
-            if value == self._echoed.get(key, ""):
+            text = control.toPlainText() if target_field.type == "textarea" else control.text()
+            # 先比较实际显示的原文。未编辑就失焦时，保留外部改动和原有空白。
+            if text == self._echoed.get(key, ""):
                 return
-        if not store.set_values(self._plugin_name, {key: value}):
-            self._echo_field(key)
+            value = text.strip()
+        store = plugin_config_store.PluginConfigStore()
+        saved = store.set_values(self._plugin_name, {key: value})
+        # 包括开关在内，写入失败或环境变量覆盖时恢复实际生效值。
+        self._echoing = True
+        try:
+            self._apply_value(control, target_field, store.get(self._plugin_name, key))
+        finally:
+            self._echoing = False
+        if not saved:
             return
-        # 非 bool 字段保存后回显（清除 -> 默认值显式可见）
-        if target_field.type != "bool":
-            self._echo_field(key)
         from ....dependencies import event_bus
 
         event_bus().publish("plugin.config.changed", plugin_name=self._plugin_name, key=key)
         self.valueChanged.emit(key)
-
-    def _echo_field(self, key: str) -> None:
-        """单字段回显（保存后刷新显示；_echoing 阻断信号循环）"""
-        store = plugin_config_store.PluginConfigStore()
-        schema = config_schemas.get(self._plugin_name)
-        if schema is None:
-            return
-        target_field = next((f for f in schema.fields if f.key == key), None)
-        if target_field is None or target_field.type == "bool":
-            return
-        control = self._rows.get(key)
-        if control is None:
-            return
-        val = store.get(self._plugin_name, key)
-        self._echoing = True
-        try:
-            self._apply_value(control, target_field, val)
-        finally:
-            self._echoing = False
 
     # ── 状态判定与搜索 ────────────────────────────────────
 

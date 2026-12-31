@@ -49,26 +49,12 @@ SCRIPT = """
 // MCP 列表更新器注册表：Python 侧推新数据后按 key 重渲染列表
 const MCP_RENDERERS = {};
 function makeMcp(row) {
-    const box = el('div', 'plugins');
-    box.dataset.key = row.key;
-
-    const toolbar = el('div', 'plugins-toolbar');
-    const search = el('div', 'plugins-search');
-    const input = el('input', 'input');
-    input.type = 'text';
-    input.spellcheck = false;
-    input.placeholder = row.search_placeholder || '搜索';
-    input.setAttribute('aria-label', row.search_placeholder || '搜索');
-    search.appendChild(input);
-    const clear = el('button', 'plugins-clear');
-    clear.type = 'button';
-    clear.setAttribute('aria-label', '清空搜索');
-    clear.hidden = true;
-    search.appendChild(clear);
-    toolbar.appendChild(search);
-    const summary = el('div', 'plugins-summary', row.summary || '');
+    let keyword = '';
+    const {box, toolbar, summary, list, empty} = makeSearchList(row, '暂无 MCP 服务器', value => {
+        keyword = value;
+        render();
+    });
     summary.setAttribute('data-mcp-summary', '');
-    toolbar.appendChild(summary);
     if (row.global_key) {
         toolbar.appendChild(el('span', 'mcp-global-label', row.global_label || 'MCP 总开关'));
         toolbar.appendChild(
@@ -81,39 +67,13 @@ function makeMcp(row) {
         add.addEventListener('click', () => bridge && bridge.invoke(row.add_action));
         toolbar.appendChild(add);
     }
-    box.appendChild(toolbar);
-
-    const list = el('div', 'plugins-list');
-    box.appendChild(list);
-    const empty = el('div', 'plugins-empty', row.empty || '暂无 MCP 服务器');
-    empty.hidden = true;
-    box.appendChild(empty);
 
     let groups = row.groups || [];
     let emptyText = row.empty || '暂无 MCP 服务器';
-    let keyword = '';
-    let timer = null;
-
-    const matches = (text, q) => (text || '').toLowerCase().includes(q);
-
-    const filter = () => {
-        const q = keyword.trim().toLowerCase();
-        if (!q) return groups.map(group => ({ group, items: group.items || [] }));
-        const out = [];
-        for (const group of groups) {
-            const hitGroup = matches(group.label, q);
-            const items = hitGroup
-                ? group.items || []
-                : (group.items || []).filter(it => matches(it.search, q));
-            if (items.length) out.push({ group, items });
-        }
-        return out;
-    };
 
     const render = () => {
-        const visible = filter();
+        const visible = filterListGroups(groups, keyword);
         list.textContent = '';
-        let count = 0;
         for (const entry of visible) {
             const group = entry.group;
             const section = el('section', 'plugin-group');
@@ -129,7 +89,6 @@ function makeMcp(row) {
 
             const rows = el('div', 'plugin-rows');
             for (const item of entry.items) {
-                count += 1;
                 const line = el('div', 'mcp-row');
                 line.dataset.key = item.key;
 
@@ -238,30 +197,6 @@ function makeMcp(row) {
         reportHeight();
     };
 
-    input.addEventListener('input', () => {
-        clear.hidden = !input.value;
-        if (timer) clearTimeout(timer);
-        timer = setTimeout(() => {
-            keyword = input.value;
-            render();
-        }, 150);
-    });
-    const reset = () => {
-        input.value = '';
-        clear.hidden = true;
-        keyword = '';
-        render();
-    };
-    input.addEventListener('keydown', (e) => {
-        if (e.key !== 'Escape' || !input.value) return;
-        e.preventDefault();
-        reset();
-    });
-    clear.addEventListener('click', () => {
-        reset();
-        input.focus();
-    });
-
     MCP_RENDERERS[row.key] = function (next) {
         groups = next.groups || [];
         if (next.empty) emptyText = next.empty;
@@ -326,9 +261,5 @@ window.addEventListener('scroll', () => {
     }, 200);
 }, { passive: true });
 
-registerPage('mcp', function (row) {
-    const wrap = el('div', 'row stacked plain');
-    wrap.appendChild(makeMcp(row));
-    return wrap;
-});
+registerListPage('mcp', makeMcp);
 """

@@ -25,6 +25,7 @@ logs/
 .DS_Store
 Thumbs.db
 /.drifox*/
+/..drifox.backend-writers/
 /.drifox/app.config
 .workbuddy/
 

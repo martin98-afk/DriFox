@@ -121,11 +121,13 @@ class DraftLayout(QTimer):
         edit = self._edit
         bar = edit.verticalScrollBar()
         doc = edit.document()
-        assert doc is not None and bar is not None
+        viewport = edit.viewport()
+        assert doc is not None and bar is not None and viewport is not None
         layout = doc.documentLayout()
         assert layout is not None
-        # Qt 调宽后可能先给出估计高度。仅排完保留的视口和光标区，再补偿位置。
-        layout.blockBoundingRect(doc.lastBlock())
+        # 窄窗换行后，Qt 可能要到下一拍才把估算范围换成实际高度。
+        # 此时仅视口和光标区参与排版，先同步范围，避免文末定位被旧上限截断。
+        bar.setMaximum(max(0, layout.documentSize().toSize().height() - viewport.height()))
         if anchor.atEnd():
             bar.setValue(bar.maximum())
         else:

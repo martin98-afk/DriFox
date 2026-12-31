@@ -30,14 +30,16 @@ def test_context_activity_in_execution_group(ui_app, qtbot, ui_capture, monkeypa
     card.start_streaming_anim()
     monkeypatch.setattr(window, "_current_assistant_card", card)
     monkeypatch.setattr(window, "_is_streaming", True)
+    # 空卡先显示占位，正文下一帧才挂载。首条事件允许先进入缓存，再检查真实 DOM。
+    card.append_tool_result("read", {"path": "build.log"}, "E-913", True, tool_call_id="read-log")
+    window._on_context_activity({"kind": "running", "model": "small:7b"})
+    qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready), timeout=10000)
     viewer = card.viewer
     js = viewer._run_js_sync
 
     def wait_for(expression):
         qtbot.waitUntil(lambda: bool(viewer._is_js_ready and js(expression)), timeout=10000)
 
-    card.append_tool_result("read", {"path": "build.log"}, "E-913", True, tool_call_id="read-log")
-    window._on_context_activity({"kind": "running", "model": "small:7b"})
     wait_for("document.querySelector('.dfx-group-items .dfx-context-activity')?.offsetHeight > 0")
     assert js("document.querySelector('.dfx-group-overview').textContent") == "执行过程 · 1 次操作"
     assert js("document.querySelector('.dfx-group-items').lastElementChild.dataset.blockKind") == "context_activity"

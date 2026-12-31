@@ -9,12 +9,6 @@ def _mcp_clients(*args, **kwargs):
     return MCPClientManager.get_instance(*args, **kwargs)
 
 
-def _scoped():
-    from ..execution import scoped
-
-    return exports(scoped, "available", "Session", "ToolFailure", "workspace_path")
-
-
 def _catalog():
     from .catalog import catalog
 
@@ -51,126 +45,10 @@ def _templates(*args, **kwargs):
     return TemplateManager.get_instance(*args, **kwargs)
 
 
-def _capability_delivery():
-    from ..runtime import capability_delivery
-
-    return exports(capability_delivery, "DeliveryReview", "bind_review", "non_action", "is_test_command")
-
-
-def _capability_embeddings():
-    from ..toolkit import capability_embeddings
-
-    return exports(capability_embeddings, "local_sentence_vectors")
-
-
-def _capability_index():
-    from ..toolkit import capability_index
-
-    return exports(capability_index, "CapabilityIndex")
-
-
-def _capability_management():
-    from ..runtime import capability_management
-
-    return exports(capability_management, "manual_override", "set_management_enabled")
-
-
-def _command_runtime():
-    from ..toolkit import command_runtime
-
-    return exports(
-        command_runtime,
-        "create_quota_job",
-        prepare_windows_encoding="_prepare_windows_encoding",
-        smart_decode="_smart_decode",
-    )
-
-
-def _command_safety():
-    from ..toolkit import command_safety
-
-    return exports(command_safety, "classify_command", "needs_shell", "run_safe", "run_with_shell")
-
-
-def _delivery_evidence():
-    from ..runtime import delivery_evidence
-
-    return exports(delivery_evidence, "DELIVERY_REASONS", "TurnEvidence")
-
-
-def _resources():
-    from ..execution import resources
-
-    return exports(resources, "open_resources")
-
-
-
-def _facets():
-    from ..capabilities import facets
-
-    return exports(facets, "build_facet")
-
-
-def _invocations():
-    from ..execution import execution_context
-
-    return exports(execution_context, "activate_tool_context", "get_active_tool_context")
-
-
-def _local_mcp_gateway():
-    from ..runtime import local_mcp_gateway
-
-    return exports(local_mcp_gateway, "get_gateway")
-
-
 def _lsp_settings():
     from ..lsp.lsp_manager import get_lsp_manager
 
     return exports(get_lsp_manager(), "server_status", "install_hint", "approve_pending", "shutdown")
-
-
-def _lsp_manager():
-    from ..lsp import lsp_manager
-
-    return exports(lsp_manager, "get_lsp_manager")
-
-
-def _mcp():
-    from ..toolkit import mcp_tools
-
-    return exports(mcp_tools, "MCPClientManager", "MCPState", "discover_and_merge", "get_credential", "set_credential")
-
-
-def _mcp_lsp_safety():
-    from ..execution import mcp_lsp_safety
-
-    return exports(
-        mcp_lsp_safety,
-        "config_hash",
-        "confirm_by_key",
-        "derive_gate_key",
-        "is_pending_confirm_by_key",
-        "is_session_denied",
-        "server_key",
-    )
-
-
-def _mcp_recovery():
-    from ..toolkit import mcp_recovery
-
-    return exports(mcp_recovery, "key_page")
-
-
-def _mcp_sdk_bootstrap():
-    from ..runtime import mcp_sdk_bootstrap
-
-    return exports(mcp_sdk_bootstrap, "mark_deps_ready", "mcp_sdk_available", "start_warmup", "wait_warmup")
-
-
-def _plugin_tool_loader():
-    from ..loaders import plugin_tool_loader
-
-    return exports(plugin_tool_loader, "startup_steps", "registered_plugins", "align_enabled", "change_plugin")
 
 
 def _subscribe_reloads(callback):
@@ -179,37 +57,96 @@ def _subscribe_reloads(callback):
     return subscribe_reloads(callback)
 
 
-def _process_job():
-    from ..toolkit import process_job
+def _file_changes(action, *args, **kwargs):
+    from ..execution.file_changes import invoke
 
-    return exports(process_job, "ProcessJob")
-
-
-def _process_registry():
-    from ..capabilities import process_registry
-
-    return exports(process_registry, "ProcessRegistry")
+    return invoke(action, *args, **kwargs)
 
 
-def _results():
-    from ..toolkit import result
-
-    return exports(result, "ToolResult", "as_image_list")
-
-
-def _security_settings():
-    from ..toolkit import security_settings
-
-    return exports(
-        security_settings, "set_execution_mode", "set_approval", "snapshot_dir", "snapshot_stats", "clear_snapshots"
+def register(services):
+    publish_module = services.local_interfaces(register)
+    services.provide("file_changes", _file_changes)
+    publish_module("scoped", "..execution.scoped", "available", "Session", "ToolFailure", "workspace_path")
+    services.provide("settings_action", _settings_action)
+    services.provide("catalog", _catalog)
+    services.provide("mcp_clients", _mcp_clients)
+    services.provide("registry", _registry)
+    services.provide("sandbox_config", _sandbox_config)
+    services.provide("teams", _teams)
+    services.provide("templates", _templates)
+    services.provide("subscribe_reloads", _subscribe_reloads)
+    publish_module(
+        "capability_delivery",
+        "..runtime.capability_delivery",
+        "DeliveryReview",
+        "bind_review",
+        "non_action",
+        "is_test_command",
     )
-
-
-def _sandbox():
-    from ..toolkit import sandbox
-
-    return exports(
-        sandbox,
+    publish_module("capability_embeddings", "..toolkit.capability_embeddings", "local_sentence_vectors")
+    publish_module("capability_index", "..toolkit.capability_index", "CapabilityIndex")
+    publish_module(
+        "capability_management", "..runtime.capability_management", "manual_override", "set_management_enabled"
+    )
+    publish_module(
+        "command_runtime",
+        "..toolkit.command_runtime",
+        "create_quota_job",
+        prepare_windows_encoding="_prepare_windows_encoding",
+        smart_decode="_smart_decode",
+    )
+    publish_module(
+        "command_safety", "..toolkit.command_safety", "classify_command", "needs_shell", "run_safe", "run_with_shell"
+    )
+    publish_module("delivery_evidence", "..runtime.delivery_evidence", "DELIVERY_REASONS", "TurnEvidence")
+    publish_module("resources", "..execution.resources", "open_resources")
+    publish_module("facets", "..capabilities.facets", "build_facet")
+    publish_module("invocations", "..execution.execution_context", "activate_tool_context", "get_active_tool_context")
+    publish_module("local_mcp_gateway", "..runtime.local_mcp_gateway", "get_gateway")
+    publish_module("lsp_manager", "..lsp.lsp_manager", "get_lsp_manager")
+    services.interface("lsp_settings", _lsp_settings)
+    publish_module(
+        "mcp",
+        "..toolkit.mcp_tools",
+        "MCPClientManager",
+        "MCPState",
+        "discover_and_merge",
+        "get_credential",
+        "set_credential",
+    )
+    publish_module(
+        "mcp_lsp_safety",
+        "..execution.mcp_lsp_safety",
+        "config_hash",
+        "confirm_by_key",
+        "derive_gate_key",
+        "is_pending_confirm_by_key",
+        "is_session_denied",
+        "server_key",
+    )
+    publish_module("mcp_recovery", "..toolkit.mcp_recovery", "key_page")
+    publish_module(
+        "mcp_sdk_bootstrap",
+        "..runtime.mcp_sdk_bootstrap",
+        "mark_deps_ready",
+        "mcp_sdk_available",
+        "start_warmup",
+        "wait_warmup",
+    )
+    publish_module(
+        "plugin_tool_loader",
+        "..loaders.plugin_tool_loader",
+        "startup_steps",
+        "registered_plugins",
+        "align_enabled",
+        "change_plugin",
+    )
+    publish_module("process_job", "..toolkit.process_job", "ProcessJob")
+    publish_module("process_registry", "..capabilities.process_registry", "ProcessRegistry")
+    publish_module("results", "..toolkit.result", "ToolResult", "as_image_list")
+    publish_module(
+        "sandbox",
+        "..toolkit.sandbox",
         "check_restricted_write",
         "delete_exempt",
         "delete_targets",
@@ -223,31 +160,29 @@ def _sandbox():
         "stash_delete_targets_to_trash",
         current_workdir="_current_workdir",
     )
-
-
-def _schemas():
-    from .. import toolkit
-
-    return exports(
-        toolkit,
+    publish_module(
+        "security_settings",
+        "..toolkit.security_settings",
+        "set_execution_mode",
+        "set_approval",
+        "snapshot_dir",
+        "snapshot_stats",
+        "clear_snapshots",
+    )
+    publish_module(
+        "schemas",
+        "..toolkit",
         "compact_tool_schemas",
         "copy_tool_schemas",
         "get_builtin_tools_schema",
         ensure_plugin_tools_loaded="_ensure_plugin_tools_loaded",
     )
-
-
-def _sdk_tool_registry():
-    from .. import sdk_tool_registry
-
-    return exports(sdk_tool_registry, "RegistryProxy", "normalize_tool_name", "tool_registry_api")
-
-
-def _team_members():
-    from ..team import team_manager
-
-    return exports(
-        team_manager,
+    publish_module(
+        "sdk_tool_registry", "..sdk_tool_registry", "RegistryProxy", "normalize_tool_name", "tool_registry_api"
+    )
+    publish_module(
+        "team_members",
+        "..team.team_manager",
         "check_team_member",
         "member_ident_matches",
         "member_label",
@@ -255,25 +190,11 @@ def _team_members():
         "session_team_meta",
         "set_session_team_meta",
     )
-
-
-def _template_manager():
-    from ..team import template_manager
-
-    return exports(template_manager, "TemplateError", "TemplateManager")
-
-
-def _template_types():
-    from ..team import template_schema
-
-    return exports(template_schema, "Template", "TemplateAgent", "TemplateError")
-
-
-def _tool_arg_lines():
-    from ..execution import tool_arg_lines
-
-    return exports(
-        tool_arg_lines,
+    publish_module("template_manager", "..team.template_manager", "TemplateError", "TemplateManager")
+    publish_module("template_types", "..team.template_schema", "Template", "TemplateAgent", "TemplateError")
+    publish_module(
+        "tool_arg_lines",
+        "..execution.tool_arg_lines",
         "LINE_ESTIMATE_STEP",
         "StreamingLineCounter",
         "build_progress_payload",
@@ -281,25 +202,18 @@ def _tool_arg_lines():
         "extract_partial_path",
         "should_emit_progress",
     )
-
-
-def _tool_call_parser():
-    from ..execution import tool_call_parser
-
-    return exports(tool_call_parser, "smart_parse_arguments")
-
-
-def _tool_classifier():
-    from ..toolkit import tool_classifier
-
-    return exports(tool_classifier, "DANGER_SAFE", "classify_tool_danger", "get_all_tools", "get_default_toggles")
-
-
-def _tool_loading():
-    from ..toolkit import tool_loading
-
-    return exports(
-        tool_loading,
+    publish_module("tool_call_parser", "..execution.tool_call_parser", "smart_parse_arguments")
+    publish_module(
+        "tool_classifier",
+        "..toolkit.tool_classifier",
+        "DANGER_SAFE",
+        "classify_tool_danger",
+        "get_all_tools",
+        "get_default_toggles",
+    )
+    publish_module(
+        "tool_loading",
+        "..toolkit.tool_loading",
         "can_defer",
         "can_discover",
         "conversation_tools",
@@ -307,102 +221,27 @@ def _tool_loading():
         "pinned_names",
         "project_tools",
     )
-
-
-def _tool_metadata():
-    from ..toolkit import registry
-
-    return exports(registry, "DANGER_DANGEROUS", "DEFAULT_FALLBACK_ICON", "make_summarize_from_preview")
-
-
-def _tool_names():
-    from ..toolkit import tool_name_mapper
-
-    return exports(tool_name_mapper, "ToolNameMapper")
-
-
-def _tool_permission_controller():
-    from ..execution import tool_permission_controller
-
-    return exports(tool_permission_controller, "ToolPermissionController", "resolve_tool_off_policy")
-
-
-def _tool_result_persister():
-    from ..execution import tool_result_persister
-
-    return exports(
-        tool_result_persister,
+    publish_module(
+        "tool_metadata",
+        "..toolkit.registry",
+        "DANGER_DANGEROUS",
+        "DEFAULT_FALLBACK_ICON",
+        "make_summarize_from_preview",
+    )
+    publish_module("tool_names", "..toolkit.tool_name_mapper", "ToolNameMapper")
+    publish_module(
+        "tool_permission_controller",
+        "..execution.tool_permission_controller",
+        "ToolPermissionController",
+        "resolve_tool_off_policy",
+    )
+    publish_module(
+        "tool_result_persister",
+        "..execution.tool_result_persister",
         "ToolResultPersister",
         "is_command_failure",
         "needs_persist",
         HARD_PERSIST_LIMIT="_HARD_PERSIST_LIMIT",
     )
-
-
-def _turn_snapshot():
-    from ..execution import turn_snapshot
-
-    return exports(turn_snapshot, "TurnSnapshots")
-
-
-def _usage_hint():
-    from ..toolkit import usage_hint
-
-    return exports(usage_hint, "build_usage_hint")
-
-
-def _file_changes(action, *args, **kwargs):
-    from ..execution.file_changes import invoke
-
-    return invoke(action, *args, **kwargs)
-
-
-def register(services):
-    services.provide("file_changes", _file_changes)
-    services.interface("scoped", _scoped)
-    services.provide("settings_action", _settings_action)
-    services.provide("catalog", _catalog)
-    services.provide("mcp_clients", _mcp_clients)
-    services.provide("registry", _registry)
-    services.provide("sandbox_config", _sandbox_config)
-    services.provide("teams", _teams)
-    services.provide("templates", _templates)
-    services.provide("subscribe_reloads", _subscribe_reloads)
-    services.interface("capability_delivery", _capability_delivery)
-    services.interface("capability_embeddings", _capability_embeddings)
-    services.interface("capability_index", _capability_index)
-    services.interface("capability_management", _capability_management)
-    services.interface("command_runtime", _command_runtime)
-    services.interface("command_safety", _command_safety)
-    services.interface("delivery_evidence", _delivery_evidence)
-    services.interface("resources", _resources)
-    services.interface("facets", _facets)
-    services.interface("invocations", _invocations)
-    services.interface("local_mcp_gateway", _local_mcp_gateway)
-    services.interface("lsp_manager", _lsp_manager)
-    services.interface("lsp_settings", _lsp_settings)
-    services.interface("mcp", _mcp)
-    services.interface("mcp_lsp_safety", _mcp_lsp_safety)
-    services.interface("mcp_recovery", _mcp_recovery)
-    services.interface("mcp_sdk_bootstrap", _mcp_sdk_bootstrap)
-    services.interface("plugin_tool_loader", _plugin_tool_loader)
-    services.interface("process_job", _process_job)
-    services.interface("process_registry", _process_registry)
-    services.interface("results", _results)
-    services.interface("sandbox", _sandbox)
-    services.interface("security_settings", _security_settings)
-    services.interface("schemas", _schemas)
-    services.interface("sdk_tool_registry", _sdk_tool_registry)
-    services.interface("team_members", _team_members)
-    services.interface("template_manager", _template_manager)
-    services.interface("template_types", _template_types)
-    services.interface("tool_arg_lines", _tool_arg_lines)
-    services.interface("tool_call_parser", _tool_call_parser)
-    services.interface("tool_classifier", _tool_classifier)
-    services.interface("tool_loading", _tool_loading)
-    services.interface("tool_metadata", _tool_metadata)
-    services.interface("tool_names", _tool_names)
-    services.interface("tool_permission_controller", _tool_permission_controller)
-    services.interface("tool_result_persister", _tool_result_persister)
-    services.interface("turn_snapshot", _turn_snapshot)
-    services.interface("usage_hint", _usage_hint)
+    publish_module("turn_snapshot", "..execution.turn_snapshot", "TurnSnapshots")
+    publish_module("usage_hint", "..toolkit.usage_hint", "build_usage_hint")

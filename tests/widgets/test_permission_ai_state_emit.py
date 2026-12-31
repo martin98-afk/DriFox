@@ -11,79 +11,54 @@
 question 状态，静默审核路径无需触发人工等待提示。
 """
 
-import ast
-import os
-import sys
-from pathlib import Path
+from functools import partial
+from unittest.mock import MagicMock, patch
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
+from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from tests.main_window_source import method_module
 
 
-def _load_module_ast() -> ast.Module:
-    return ast.parse(_SRC_PATH.read_text(encoding="utf-8"), filename=str(_SRC_PATH))
-
-
-def _get_class(tree: ast.Module, class_name: str) -> ast.ClassDef:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == class_name:
-            return node
-    raise AssertionError(f"未找到类 {class_name}")
-
-
-def _get_method(cls: ast.ClassDef, name: str) -> ast.FunctionDef:
-    for node in cls.body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return node
-    raise AssertionError(f"未找到方法 {cls.name}.{name}")
-
-
-def _calls_set_ai_state_question(method: ast.FunctionDef) -> bool:
-    """方法体任何位置出现 ``self._set_ai_state("question")`` 即视为通过
-
-    使用 BFS 遍历整棵 AST 子树，避免遗漏被 if/for 包裹或 ast.Try 内的情况。
-    """
-    target = "question"
-
-    def _is_call(node: ast.AST) -> bool:
-        if not isinstance(node, ast.Call):
-            return False
-        func = node.func
-        # 形如 self._set_ai_state("question")
-        if isinstance(func, ast.Attribute) and func.attr == "_set_ai_state" and node.args:
-            arg0 = node.args[0]
-            return isinstance(arg0, ast.Constant) and arg0.value == target
-        return False
-
-    for sub in ast.walk(method):
-        if _is_call(sub):
-            return True
-    return False
+def _host():
+    host = MagicMock(_is_destroyed=False, _current_session_id="session", _window_id="window")
+    events = []
+    host._set_ai_state.side_effect = lambda state: events.append(("state", state))
+    host._card_manager.show_card.side_effect = lambda card, window: events.append(("show", card, window))
+    host._show_permission_card = MagicMock(wraps=partial(OpenAIChatToolWindow._show_permission_card, host))
+    return host, events
 
 
 def test_on_permission_approval_requested_emits_question_state():
-    """人工审批路径必须显示权限卡，在等待用户操作时同步侧栏。"""
-    tree = _load_module_ast()
-    cls = _get_class(tree, "OpenAIChatToolWindow")
-    method = _get_method(cls, "_on_permission_approval_requested")
-    assert any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_show_permission_card"
-        for node in ast.walk(method)
-    )
-    assert _calls_set_ai_state_question(_get_method(cls, "_show_permission_card"))
+    """人工审批必须先通知侧栏，再显示权限卡。"""
+    host, events = _host()
+    host.backend.approval_state.return_value = {"manual": True, "workdir": "/workspace"}
+    host._classify_permission_source.return_value = ("policy", "手动确认")
+    with patch.object(method_module("_show_permission_card"), "QTimer"):
+        OpenAIChatToolWindow._on_permission_approval_requested(host, "call", "read", {})
+    host._show_permission_card.assert_called_once_with("call", "read", {}, "/workspace", extra_note="")
+    assert events == [("state", "question"), ("show", "permission", "window")]
+
+
+def test_automatic_review_does_not_enter_manual_question_state():
+    host, events = _host()
+    host.backend.approval_state.return_value = {"manual": False}
+    OpenAIChatToolWindow._on_permission_approval_requested(host, "call", "read", {})
+    host._notify_ai_review_started.assert_called_once_with("read")
+    host._show_permission_card.assert_not_called()
+    assert not events
 
 
 def test_on_question_asked_still_emits_question_state():
-    """保护 _on_question_asked 不被回归（保持对比例参照）"""
-    tree = _load_module_ast()
-    cls = _get_class(tree, "OpenAIChatToolWindow")
-    method = _get_method(cls, "_on_question_asked")
-    assert _calls_set_ai_state_question(method), "_on_question_asked 缺少 _set_ai_state('question')，原有功能被回归。"
+    """普通提问与人工审批都必须在显示卡片前切换等待状态。"""
+    host, events = _host()
+    question = [{"question": "选哪个文件？"}]
+    with patch.object(method_module("_on_question_asked"), "QTimer"):
+        OpenAIChatToolWindow._on_question_asked(host, "call", question)
+    host._question_floating_widget.show_question.assert_called_once_with(question)
+    assert events == [("state", "question"), ("show", "question", "window")]
 
 
 if __name__ == "__main__":
     test_on_permission_approval_requested_emits_question_state()
+    test_automatic_review_does_not_enter_manual_question_state()
     test_on_question_asked_still_emits_question_state()
     print("[permission-ai-state-emit] all passed")

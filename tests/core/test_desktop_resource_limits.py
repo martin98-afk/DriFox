@@ -72,13 +72,40 @@ def test_preheat_disabled_or_cannot_spawn(tmp_path, monkeypatch):
     assert preheat.warm_chat_bytecode() is None
 
 
+def test_spawn_desktop_keeps_split_logging_when_system_queues_fail(tmp_path):
+    """macOS 启动时信号量短缺，仍应保有分类日志和后台队列。"""
+    script = """
+import multiprocessing
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from loguru import logger
+from plugins.foundation.infra.logging_setup import setup_logging
+
+multiprocessing.set_start_method("spawn", force=True)
+logger.remove()
+with patch.object(sys, "platform", "darwin"), patch.object(
+    multiprocessing, "SimpleQueue", side_effect=OSError(28, "no semaphore")
+) as ipc:
+    setup_logging(Path(sys.argv[1]))
+    logger.patch(lambda r: r.update(name="plugins.qt_frontend.widgets.example")).bind(value=lambda: 1).info("标记")
+    logger.complete()
+    logger.remove()
+    ipc.assert_not_called()
+"""
+    subprocess.run([sys.executable, "-c", script, str(tmp_path)], timeout=15, check=True)
+    for name in ("all.log", "ui.log"):
+        assert (tmp_path / name).read_text("utf-8").count("标记") == 1
+    assert "标记" not in (tmp_path / "store.log").read_text("utf-8")
+
+
 def test_file_queue_only_keeps_formatted_text_and_rotation_time():
-    from plugins.foundation.infra.logging_setup import _windows_file_context
+    from plugins.foundation.infra.logging_setup import _thread_file_context
 
     class Message(str):
         record = {"time": object(), "extra": {"plugin": object()}}
 
-    q = _windows_file_context().SimpleQueue()
+    q = _thread_file_context().SimpleQueue()
     msg = Message("已经格式化的行")
     q.put(msg)
     q.put(True)
@@ -95,13 +122,13 @@ def test_file_queue_drains_large_lines_and_multiple_writers(tmp_path):
 
     from loguru import logger
 
-    from plugins.foundation.infra.logging_setup import _windows_file_context
+    from plugins.foundation.infra.logging_setup import _thread_file_context
 
     path = tmp_path / "q.log"
     token = object()
     sink = logger.add(
         path,
-        context=_windows_file_context(),
+        context=_thread_file_context(),
         enqueue=True,
         format="{message}",
         filter=lambda r: r["extra"].get("batch") is token,

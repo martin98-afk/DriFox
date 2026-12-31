@@ -49,21 +49,41 @@ def test_sendable_text_edit_close_event_disables_drops(qapp):
     assert edit.acceptDrops() is False
 
 
-def test_project_selector_card_close_event_disables_all_drops(qapp):
-    from importlib import import_module
+def test_project_selector_card_close_event_disables_all_drops(qtbot, monkeypatch):
+    """项目投放已由主窗口接管，关窗必须注销历史、原生列表和工作区三处热区。"""
+    from plugins.qt_frontend import dependencies
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
+    from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
-    # 卡片本体已迁入 history-manager 插件（目录带连字符，走 import_module）
-    _card_mod = import_module("plugins.history-manager.ui.project_selector_card")
-    content = _card_mod.ProjectSelectorCardContent()
-    assert content.acceptDrops() is True, "前置：卡本体接受拖放"
-    assert content._content_widget.acceptDrops() is True
-    assert content._scroll_area.acceptDrops() is True
-
-    content.closeEvent(_close_event())
-
-    assert content.acceptDrops() is False
-    assert content._content_widget.acceptDrops() is False
-    assert content._scroll_area.acceptDrops() is False
+    panel = TabPanel(defer_content=True)
+    qtbot.addWidget(panel)
+    assert panel._scroll_area is not None and panel._tree_scroll is not None
+    history, native, tree = panel._history_host, panel._scroll_area.viewport(), panel._tree_scroll.viewport()
+    assert history is not None and native is not None and tree is not None
+    targets = (history, native, tree)
+    assert panel._project_drop_targets == targets
+    assert all(target.acceptDrops() for target in targets)
+    # 真正执行退出流程，用替身隔离进程级服务并记录关闭瞬间各热区的状态。
+    for service in ("ui_control", "lsp_settings", "local_service", "sync"):
+        monkeypatch.setattr(dependencies, service, MagicMock())
+    monkeypatch.setattr(WebViewPool, "get_instance", MagicMock())
+    monkeypatch.setattr(TabManagerWindow, "_instance", None)
+    closed = []
+    host = MagicMock(
+        spec=TabManagerWindow,
+        _tab_panel=panel,
+        _windows=[],
+        _window_to_index={},
+        _splitter_corners=None,
+        close=lambda: closed.append(tuple(target.acceptDrops() for target in targets)),
+    )
+    release = MagicMock(wraps=panel.release_project_drop_targets)
+    monkeypatch.setattr(panel, "release_project_drop_targets", release)
+    TabManagerWindow.cleanup(host)
+    release.assert_called_once_with()
+    assert closed == [(False, False, False)]
+    assert not any(target.acceptDrops() for target in targets)
 
 
 def test_model_list_editor_does_not_register_drop_target(qapp):

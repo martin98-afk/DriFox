@@ -18,7 +18,10 @@ import time
 import weakref
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, NamedTuple, Optional
+from typing import TYPE_CHECKING, Dict, NamedTuple, Optional, Protocol, TypeGuard
+
+if TYPE_CHECKING:
+    from PyQt5.QtWidgets import QWidget
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +64,23 @@ class _ThemeCatalog(NamedTuple):
     themes: dict[str, dict] | None
 
 
+class _RefreshTarget(Protocol):
+    def refresh_theme(self) -> None: ...
+
+
+class _RefreshTab(_RefreshTarget, Protocol):
+    _theme_needs_refresh: bool
+    _theme_needs_refresh_scope: str | None
+
+    def isVisible(self) -> bool: ...
+    def window(self) -> QWidget | None: ...
+
+
+def _supports_deferred_refresh(widget: object) -> TypeGuard[_RefreshTab]:
+    """标签页用此标记声明自己能在再次显示时补刷主题。"""
+    return hasattr(widget, "_theme_needs_refresh")
+
+
 class ThemeManager:
     """主题管理器 - 单例，纯文件驱动"""
 
@@ -77,6 +97,8 @@ class ThemeManager:
             return
         self._initialized = True
         self._themes: Dict[str, dict] = {}
+        # 按身份保留登记顺序，控件释放时直接移除，避免下次换肤前积累失效弱引用。
+        self._refresh_targets: weakref.WeakValueDictionary[int, _RefreshTarget] = weakref.WeakValueDictionary()
         # 延迟加载：首次访问主题数据时再扫描，避免 import 时触发文件 I/O
         self._themes_loaded = False
         # 🚀 P5c：主题源目录 mtime 指纹缓存（reload 短路用，None=未计算）
@@ -505,13 +527,13 @@ class ThemeManager:
     # 缓存：上次检测的 theme_id 和结果
     _cached_light_check: tuple = (None, None)
 
-    def is_light_theme(self, theme_id: str = None) -> bool:
+    def is_light_theme(self, theme_id: str | None = None) -> bool:
         """判断指定主题（或当前主题）是否为浅色模式。
 
         优先级：
         1. 主题 YAML 显式声明 `mode: light` → True
         2. 主题 YAML 显式声明 `mode: dark` → False
-        3. 自动检测：text_primary 的亮度 > 128 → 浅色模式
+        3. 自动检测：text_primary 的亮度 < 128 → 浅色模式
 
         结果会被缓存（按 theme_id），主题切换时自动失效。
         """
@@ -533,26 +555,16 @@ class ThemeManager:
             self._cached_light_check = (theme_id, False)
             return False
 
-        # 2. 自动检测：text_primary 亮度
-        colors = theme.get("colors", {})
-        text_primary = colors.get("text_primary", "#ffffff")
+        # 沿用旧主题无 # 的六位十六进制写法，其余格式交给 Qt 统一解析。
+        from .color_parse import parse_color
 
-        m = re.match(r"rgba?\((\d+),\s*(\d+),\s*(\d+)", text_primary)
-        if m:
-            r, g, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        else:
-            # hex 格式
-            text_primary_hex = text_primary.lstrip("#")
-            if len(text_primary_hex) == 6:
-                r = int(text_primary_hex[0:2], 16)
-                g = int(text_primary_hex[2:4], 16)
-                b = int(text_primary_hex[4:6], 16)
-            else:
-                # fallback
-                r, g, b = 255, 255, 255
-
+        colors = theme.get("colors")
+        text = colors.get("text_primary") if isinstance(colors, dict) else None
+        if isinstance(text, str) and re.fullmatch(r"[a-fA-F0-9]{6}", text):
+            text = "#" + text
+        color = parse_color(text, fallback="#ffffff")
         # 相对亮度公式 (感知亮度)
-        luminance = 0.299 * r + 0.587 * g + 0.114 * b
+        luminance = 0.299 * color.red() + 0.587 * color.green() + 0.114 * color.blue()
         result = luminance < 128  # 暗文字 = 浅色模式
         self._cached_light_check = (theme_id, result)
         return result
@@ -605,63 +617,30 @@ class ThemeManager:
         if callback not in self._reload_callbacks:
             self._reload_callbacks.append(callback)
 
+    def register_refresh_target(self, widget: _RefreshTarget) -> None:
+        """登记实现 refresh_theme() 的控件。同一对象只刷新一次。"""
+        self._refresh_targets.setdefault(id(widget), widget)
 
-    # ── 统一刷新目标注册 ──────────────────────────────────
-    # 使用弱引用防止阻止垃圾回收
-    _refresh_targets: list = []
-
-    def register_refresh_target(self, widget) -> None:
-        """注册需要接收主题刷新的 widget（自动去重）
-
-        Args:
-            widget: 实现了 refresh_theme() 方法的 QWidget 实例
-        """
-        ref = weakref.ref(widget)
-        # 去重
-        for existing in self._refresh_targets:
-            if existing() is widget:
-                return
-        self._refresh_targets.append(ref)
-
-    def unregister_refresh_target(self, widget) -> None:
+    def unregister_refresh_target(self, widget: object) -> None:
         """取消注册 widget"""
-        self._refresh_targets = [ref for ref in self._refresh_targets if ref() is not widget]
+        self._refresh_targets.pop(id(widget), None)
 
     def on_theme_changed(self):
-        """主题切换后调用：清除浅色检测缓存。
-
-        图标适配由 _ThemeIconEngine 自动处理（QIconEngine.key 随主题变化），
-        无需手动清图标缓存。
-
-        另：推进一次外观纪元（``ThemeRefreshCoordinator.bump_appearance_epoch``）。
-        这是"一次外观变更 = 一个纪元"的唯一定义点——batched 路径每次主题/字体/
-        字号变更都无条件调本方法一次，插件页据此判定自己是否落后（隐藏期只置脏，
-        显示时 ``ensure_theme_fresh`` 补刷）。放这里而不是 ``begin_refresh_cycle``：
-        后者每窗口进一次，会在一轮内推进 N 次，先把可见页刷新再判它落后。
-        """
+        """各窗口共用一次外观纪元。只有主题切换才推进消息卡 CSS 版本。"""
         self._cached_light_check = (None, None)
+        theme_id = self.get_current_theme_id()
         try:
             from .theme_refresh import ThemeRefreshCoordinator
 
             ThemeRefreshCoordinator.bump_appearance_epoch()
+            ThemeRefreshCoordinator.should_skip(theme_id)
         except Exception:
             pass
-        # 🐛 推进 ThemeRefreshCoordinator 版本号：使消息卡正文 CSS 变量注入
-        # 的幂等短路失效。此前 should_skip / on_theme_changed 从未被调用，
-        # 版本号恒为 0，导致 CodeWebViewer.refresh_theme 只在首次切换注入一次
-        # CSS 变量，之后所有主题切换正文/思考块颜色不刷新。
-        try:
-            from .theme_refresh import ThemeRefreshCoordinator
-
-            ThemeRefreshCoordinator.should_skip(self.get_current_theme_id())
-        except Exception:
-            pass
-        # Phase E：发布主题切换事件（供插件订阅刷新自定义 UI）
         try:
             from ..dependencies import base_events, event_bus
 
-            theme_id = self.get_current_theme_id()
-            theme_obj = self.get_current_theme() or {}
+            # 版本、名称、深浅必须来自同一项，避免连续切换时跨两次读取混用主题。
+            theme_obj = self.get_theme(theme_id) or {}
             is_dark = not self.is_light_theme(theme_id)
             event_bus().publish(
                 base_events.EV_THEME_CHANGED,
@@ -673,32 +652,11 @@ class ThemeManager:
             pass
 
     def dispatch_refresh(self) -> None:
-        """向所有已注册的 widget 分发 refresh_theme() 调用
-
-        由 reload() 或外部触发（配置变更）调用。
-        已失效的弱引用会被自动清理。
-
-        🛡️ 可见性过滤（T2-R7）：tab 内非 active 页窗口不执行全量 refresh_theme
-        （N 窗 × M 卡 findChildren + runJavaScript 成本），仅标记
-        _theme_needs_refresh 待刷；切回可见时由窗口自身补刷链路
-        （main_widget._on_tab_selected 检查 _theme_needs_refresh 后调用
-        _apply_runtime_ui_settings，见 main_widget.py:8064-8077 同机制）自动
-        补刷，不丢主题更新。可见窗口行为与原先完全一致（立即 refresh_theme）；
-        无补刷链路的 target 保守不跳过（全量刷新），避免主题更新永久丢失。
-        """
+        """先对齐全局颜色和图标模式，再按登记顺序刷新控件。"""
         from .design_tokens import Colors
 
         Colors.refresh()
-
-        # 🐛 先同步全局主题再分发（与 main_widget
-        # _execute_batched_theme_refresh 全局段同款：清缓存 → setTheme → EV）。
-        # 此前 setTheme 只存在于 OpenAIChatToolWindow._apply_runtime_ui_settings
-        # 的 is_color 块内，而本方法按注册顺序分发 target：TabPanel /
-        # TabManagerWindow / WorkbenchPanel 排在 main_widget 之前，刷新时全局
-        # 主题还是旧值，其中的 AppIcon 按旧主题渲染后无人补刷 → 侧栏弹窗
-        # 兜底切换后侧栏/标题区 icon 反色。
-        # 清缓存必须在 setTheme 之前：reload() 热改主题 mode 时 theme_id 未变，
-        # is_light_theme() 会命中旧缓存。
+        # 热改 mode 时主题 ID 不变。先清缓存，避免侧栏先按旧模式绘制图标。
         self._cached_light_check = (None, None)
         try:
             from ..qt.config import Theme, setTheme
@@ -708,61 +666,41 @@ class ThemeManager:
             pass
 
         self.on_theme_changed()
-
         self.refresh_registered_targets()
 
     def refresh_registered_targets(self, *, exclude=()) -> None:
         """刷新本轮尚未处理的登记目标，保留回调期间的注册与注销。"""
+        from PyQt5 import sip
+
         from .theme_refresh import ThemeRefreshCoordinator
 
         excluded = {id(widget) for widget in exclude}
-        self._refresh_targets = [ref for ref in self._refresh_targets if ref() is not None]
-        for ref in tuple(self._refresh_targets):
+        targets = self._refresh_targets
+        # 快照不持有控件。回调里新增的目标留到下轮，已注销或已销毁的本轮即跳过。
+        for ref in targets.valuerefs():
             widget = ref()
-            if widget is None or id(widget) in excluded:
+            if widget is None or id(widget) in excluded or id(widget) not in targets:
                 continue
-            # 🛡️ 可见性过滤：仅跳过"tab 内非 active 页"窗口——自身隐藏 + 顶层
-            # 窗口可见 + 有 _theme_needs_refresh 补刷链路（main_widget 系窗口），
-            # 标记待刷；切回 tab 时由 _on_tab_selected 检查标志后调
-            # _apply_runtime_ui_settings（见 main_widget.py:8064-8077 同机制）
-            # 自动补刷，不丢主题更新。
-            #
-            # 边界对齐（devil-advocate 审查确认）：
-            # - 不用朴素 isVisible——TabManager 整体隐藏（最小化到托盘）时子窗口
-            #   isVisible 全为 False，朴素跳过无补刷链路导致主题不更新；故要求
-            #   顶层可见才跳过，与 _execute_batched_theme_refresh 的 _tab_active_win
-            #   语义对齐（顶层不可见时仍全量刷新）。
-            # - 无 _theme_needs_refresh 属性的 target 保守不跳过
-            #   ——避免隐藏期间主题更新永久丢失（无补刷链路时跳过=不可恢复）。
+            if isinstance(widget, sip.wrapper) and sip.isdeleted(widget):
+                targets.pop(id(widget), None)
+                continue
+            # 只推迟有补刷入口的后台标签。整窗最小化或隐藏到托盘时仍需正常刷新。
             try:
-                if (
-                    hasattr(widget, "isVisible")
-                    and not widget.isVisible()
-                    and hasattr(widget, "_theme_needs_refresh")
-                ):
-                    top_visible = False
-                    try:
-                        top = widget.window()
-                        top_visible = bool(top.isVisible()) if hasattr(top, "isVisible") else False
-                    except Exception:
-                        top_visible = False
-                    if top_visible:
+                if _supports_deferred_refresh(widget) and not widget.isVisible():
+                    window = widget.window()
+                    if window is not None and window.isVisible():
                         widget._theme_needs_refresh_scope = ThemeRefreshCoordinator.pending_window_scope(widget, "theme")
                         widget._theme_needs_refresh = True
                         logger.debug("[ThemeManager] dispatch_refresh: hidden tab target marked _theme_needs_refresh")
                         continue
             except Exception:
-                pass  # isVisible 异常（如已销毁的 C++ 对象）→ 按可见处理走原刷新路径
+                pass  # 自定义可见性检测失败时保守执行刷新
             try:
-                if hasattr(widget, "refresh_theme"):
-                    widget.refresh_theme()
-                    # 刷新后清除待刷标志（与 batched 路径 main_widget.py:8148 对齐，
-                    # 避免残留 True 导致下次切回重复全量刷新）
-                    if hasattr(widget, "_theme_needs_refresh"):
-                        try:
-                            widget._theme_needs_refresh = False
-                        except Exception:
-                            pass
+                refresh = getattr(widget, "refresh_theme", None)
+                if refresh is not None:
+                    refresh()
+                    if _supports_deferred_refresh(widget):
+                        widget._theme_needs_refresh = False
             except Exception as e:
                 logger.warning(f"[ThemeManager] dispatch_refresh error: {e}")
 

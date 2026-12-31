@@ -1,12 +1,9 @@
 # -*- coding: utf-8 -*-
 """setup_ui 模块化收敛验证：五模块注册齐 + 顺序 + 加载"""
 
-import pytest
-
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
 ORDER = ["title_bar", "chat_area", "system_cards", "input_card", "bottom_toolbar"]
-
 
 
 def test_system_modules_registered(fresh_registry):
@@ -17,10 +14,15 @@ def test_system_modules_registered(fresh_registry):
     from plugins.qt_frontend.widgets.modules.system_cards_module import SystemCardsModule
     from plugins.qt_frontend.widgets.modules.title_bar_module import TitleBarModule
 
-    from plugins.qt_frontend.main_widget import _SYSTEM_MODULE_ORDER, _register_system_ui_modules
+    from plugins.qt_frontend.main_widget import _register_system_ui_modules
 
     _register_system_ui_modules()
-    assert list(_SYSTEM_MODULE_ORDER) == ORDER
+    registered = [
+        mid
+        for mid, slots in fresh_registry._ui_modules.items()
+        if any(plugin == "qt_frontend" for plugin, _, _ in slots)
+    ]
+    assert registered == ORDER
     assert isinstance(fresh_registry.get_ui_module("chat_area"), ChatAreaModule)
     assert isinstance(fresh_registry.get_ui_module("title_bar"), TitleBarModule)
     assert isinstance(fresh_registry.get_ui_module("system_cards"), SystemCardsModule)

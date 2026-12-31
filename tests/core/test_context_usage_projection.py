@@ -167,3 +167,52 @@ class TestSnapshotPruneProjection:
         assert seen["ctx"].get("session_id") == "s2-test"
         assert session.system_prompt == "SYS-OK"
         assert snap["used_tokens"] > 0
+
+
+@pytest.mark.parametrize("switch_during_warmup", [False, True])
+def test_snapshot_prompt_cache_tracks_agent_through_first_send(switch_during_warmup):
+    from plugins.context_pipeline.core.context.builder import ContextBudgetAllocator
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+
+    session = ChatSession(messages=[{"role": "user", "content": "问题"}])
+    engine = _engine(session)
+    calls = []
+
+    class Manager(_FakeAgentMgr):
+        def get_agent_system_prompt(self, agent_name, *, is_subagent_call, extra_context):
+            calls.append(agent_name)
+            if switch_during_warmup:
+                engine._current_agent = "plan"
+            return f"rules for {agent_name}"
+
+    manager = Manager()
+    engine._get_agent_manager = lambda: manager
+    engine._conversation_core.context_builder = ContextBudgetAllocator(manager)
+    snapshot = engine.get_context_usage_snapshot()
+    if switch_during_warmup:
+        assert not session.system_prompt
+        assert not any(row["key"] == "system" for row in snapshot["breakdown"])
+    else:
+        assert session._system_prompt_agent == "build"
+        assert engine._build_messages(session, engine._get_model_config())[0]["content"] == "rules for build"
+        assert calls == ["build"]
+        engine._current_agent = "plan"
+    assert engine._build_messages(session, engine._get_model_config())[0]["content"] == "rules for plan"
+    assert calls == ["build", "plan"]
+
+
+def test_empty_live_history_keeps_only_the_preview_without_reusing_saved_usage():
+    from types import SimpleNamespace
+
+    session = _FakeSession([{"role": "user", "content": "旧历史" * 100}], system_prompt="rules")
+    engine = _engine(session)
+    saved = engine.get_context_usage_snapshot()
+    partial = {"role": "assistant", "content": "在途正文"}
+    worker = SimpleNamespace(session_id=session.session_id, context_preview=lambda: ([], partial))
+    engine._conversation_executor = SimpleNamespace(_current_worker=worker)
+    for _ in range(2):
+        live = engine.get_context_usage_snapshot()
+        assert {row["key"] for row in live["breakdown"]} == {"system", "assistant"}
+        assert live["used_tokens"] == live["input_tokens"] + per_message_tokens(partial)
+    engine._conversation_executor = None
+    assert engine.get_context_usage_snapshot() == saved

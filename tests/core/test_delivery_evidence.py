@@ -165,7 +165,8 @@ def test_real_failed_test_receipt_corrects_contradictory_draft(direct, tmp_path)
     assert state.activity == {"kind": "verification", "reasons": ["test_failed"]}
     assert state.check(direct.events, "测试失败。") == "测试失败。"
     assert "测试验收失败" in state.check(direct.events, "已修改配置。")
-    write(tmp_path / "test_delivery.py", "def test_delivery():\n    assert 1 == 1\n")
+    # 与前一版错开文件长度，避免同秒改写时 pytest 命中失败用例的旧字节码。
+    write(tmp_path / "test_delivery.py", "def test_delivery():\n    assert 1 + 1 == 2\n")
     result = direct.invoke("bash", command=command, description="运行测试")
     assert result.success and result.data["test_summary"] == "passed"
     state.observe([dict(name="bash", tool_call_id="private-call-2", success=True)])

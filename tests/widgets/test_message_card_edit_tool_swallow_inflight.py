@@ -26,6 +26,8 @@ import json
 import re
 import sys
 
+import pytest
+import quickjs
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
@@ -324,3 +326,73 @@ def test_restore_judgement_is_dom_presence(monkeypatch):
     assert "if(!_isFinished&&" not in js, "判据不得再前置 !_isFinished（否则 HTML 缺块时块永久消失）"
     assert '"done_x"' in js, "已完成集合仍需注入（供 data-restored-finished 排查标记）"
     assert "data-restored-finished" in js, "恢复的已完成块应带排查标记，便于定位来源"
+
+
+@pytest.mark.parametrize("dirty,finished", [(True, False), (False, True), (False, False)])
+def test_render_does_not_rewrite_code_or_call_ids(monkeypatch, dirty, finished):
+    monkeypatch.setattr(cv.sip, "isdeleted", lambda o: False)
+    viewer = _viewer_cls()()
+    viewer._streaming = True
+    viewer._tool_dom_dirty = dirty
+    call_id = "run-})();-1"
+    if finished:
+        viewer._restore_finished_ids.add(call_id)
+    html = '<pre><code>(()=&gt;{const s="})();";})();</code></pre>'
+    viewer._apply_render_result(viewer._render_seq, html)
+    (script,) = viewer.page().calls
+    ids, landed = _analyze_landing_js(script)
+    assert landed == html
+    assert ids == ([call_id] if finished else [])
+
+
+def test_late_result_cannot_cancel_current_render_probe(monkeypatch):
+    monkeypatch.setattr(cv.sip, "isdeleted", lambda o: False)
+    viewer = _viewer_cls()()
+    probes = []
+    viewer._arm_render_watchdog = lambda restart=False: probes.append(restart)
+    viewer._render_seq = 7
+    viewer._apply_render_result(6, "<p>旧</p>")
+    viewer._apply_render_result(7, None)
+    assert not probes
+    viewer._apply_render_result(7, "<p>新</p>")
+    assert probes == [True]
+
+
+def test_scroll_error_does_not_disable_future_user_scroll(monkeypatch):
+    monkeypatch.setattr(cv.sip, "isdeleted", lambda o: False)
+    viewer = _viewer_cls()()
+    viewer._streaming = True
+    viewer._apply_render_result(viewer._render_seq, "<p>新</p>")
+    context = quickjs.Context()
+    context.eval("""
+        var window = globalThis;
+        var document = { body: { set scrollTop(value) { throw new Error("detached"); } } };
+        function updateContent(html) {}
+    """)
+    with pytest.raises(quickjs.JSException, match="detached"):
+        context.eval(viewer.page().calls[0])
+    assert context.eval("window._suppressScrollEvent") is False
+
+
+@pytest.mark.parametrize("top,expected", [(120, 120), (121, 200)])
+def test_stream_restore_respects_reader_until_near_bottom(monkeypatch, top, expected):
+    monkeypatch.setattr(cv.sip, "isdeleted", lambda o: False)
+    viewer = _viewer_cls()()
+    viewer._streaming = viewer._tool_dom_dirty = True
+    html = "<pre>(()=&gt;{})();</pre>"
+    viewer._apply_render_result(viewer._render_seq, html)
+    context = quickjs.Context()
+    context.eval("""
+        var window = globalThis, performance = {now: () => 37}, _userScrolledWithin = true;
+        var body = {scrollHeight: 420, clientHeight: 220,
+                    set scrollTop(y) { this.y = Math.min(200, y); }, get scrollTop() { return this.y; }};
+        var document = { body, getElementById: () => null, querySelectorAll: () => [] };
+        function updateContent(value) { window.landed = value; }
+    """)
+    context.eval(f"body.scrollTop={top};")
+    context.eval(viewer.page().calls[0])
+    assert context.eval("landed") == html
+    assert context.eval("body.scrollTop") == context.eval("_prevScrollTop") == expected
+    assert context.eval("_userScrolledWithin") is (expected == top)
+    assert context.eval("_autoScrollTime") == 37
+    assert context.eval("_suppressScrollEvent") is False

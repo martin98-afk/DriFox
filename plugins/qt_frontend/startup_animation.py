@@ -41,6 +41,9 @@ class StartupAnimation:
         self._full = full
         self._show = None
         self._process = QProcess(app)
+        # 只通过标准输入通知播放进程。避免将插件打印的全部内容缓存在应用进程直到退出。
+        self._process.setStandardOutputFile(QProcess.nullDevice())
+        self._process.setStandardErrorFile(QProcess.nullDevice())
         self._process.finished.connect(self.reveal)
         self._process.errorOccurred.connect(self.reveal)
         self._timeout = QTimer(self._process)

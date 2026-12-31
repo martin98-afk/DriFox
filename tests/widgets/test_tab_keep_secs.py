@@ -12,7 +12,6 @@
 __new__ 最小实例（与 test_virtual_scroll_recycle_rebuild_loop 同法，不触 WebEngine）。
 """
 import os
-from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -224,21 +223,13 @@ def test_clear_chat_area_no_attribute_error_without_lazy_field(win):
     未流过式的实例没有它——_clear_chat_area/_expire_kept_session 必须防御式
     读取，否则切会话即 AttributeError → 会话加载中断 → 欢迎卡不渲染。
     本用例刻意不预置该字段，复现生产初始化路径。"""
-    from unittest.mock import MagicMock
+    from tests.main_window_source import method_source
 
-    # 删掉 fixture 预置的字段，回到真实「未流式」实例状态
-    # （__dict__ 直查直删：hasattr 会触发 Qt 属性机制在 __new__ 实例上炸）
     win.__dict__.pop("_tool_card_map", None)
     assert "_tool_card_map" not in win.__dict__
-    # 载体限制：__new__ 实例无 C++ 包装，属性缺失抛 RuntimeError（生产完整
-    # 实例抛 AttributeError，getattr 默认值只兜后者）——故运行时路径在此不可
-    # 直测，改用锚点断言锁住防御式读取（两处 clear 均为 getattr+None 兜底）。
-    src = (Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
-    assert "self._tool_card_map: dict = {}" in src, (
-        "__init__ 缺少 _tool_card_map 初始化（懒初始化会让未流式窗口 AttributeError）"
-    )
-    assert src.count("self._tool_card_map.clear()") >= 2, "两处清理锚点丢失"
-    # _expire 路径在槽为 None 时直接返回，同样不触属性（运行时安全）
+    assert "self._tool_card_map: dict = {}" in method_source("__init__")
+    for entry in ("_clear_chat_area", "_on_stream_started", "_resume_session_stream_ui", "closeEvent"):
+        assert "self._tool_card_map.clear()" in method_source(entry), entry
     win._expire_kept_session()
 
 

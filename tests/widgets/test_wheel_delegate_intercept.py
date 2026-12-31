@@ -8,6 +8,8 @@ from PyQt5.QtCore import QPoint, QPointF, Qt
 from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtWidgets import QApplication, QWidget
 
+from tests.widgets.card_skeleton_source import skeleton_source
+
 QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
 
 
@@ -143,18 +145,21 @@ def test_height_payload_parses_inner_scrollable_field():
     assert _parse_height_payload("400|0|400|1|123|2")[5] is None
 
 
-def test_inner_scrollable_signal_wired():
-    """静态接线守卫：信号必须连到缓存方法（防断线后折叠框滚轮被抢）。"""
-    import io
-    import os
+def test_inner_scrollable_signal_wired(qtbot):
+    """第六字段必须触发信号并更新滚轮归属，避免折叠框的滚轮被外层抢走。"""
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    src = io.open(os.path.join(root, "plugins", "qt_frontend", "widgets", "card_viewers.py"), encoding="utf-8").read()
-    assert "bodyInnerScrollableChanged" in src, "必须存在内层可滚信号"
-    assert "_on_inner_scrollable_reported" in src, "必须存在缓存方法"
-    assert "_wheel_belongs_to_outer" in src, "兜底判据必须含内层容器可滚性"
-    # JS 侧必须真的回传第 6 字段（探针验证过 tool-content 能滚但 body 几何不动）
-    assert "+ '|' + _ins" in src, "reportHeight 必须携带内层可滚字段"
+    viewer = CodeWebViewer()
+    qtbot.addWidget(viewer)
+    page = viewer.page()
+    reports = []
+    page.bodyInnerScrollableChanged.connect(reports.append)
+    for inner in (True, False):
+        page.javaScriptConsoleMessage(0, f"pywebview_height:400|0|400|0|123|{int(inner)}", 1, "")
+        assert viewer._inner_scrollable is inner
+        assert viewer._wheel_belongs_to_outer(-120) is (not inner)
+    assert reports == [True, False]
+    assert "+ '|' + _ins" in skeleton_source(), "reportHeight 必须携带内层可滚字段"
 
 
 def test_message_card_trackpad_scroll_does_not_send_pinch_or_zoom(viewer, monkeypatch):

@@ -197,11 +197,12 @@ def test_template_sources_honor_component_switch(pm_memory, monkeypatch, tmp_pat
     # 让真实的目录枚举、组件开关与归属判断都参与测试，不依赖用户的启用配置。
     name = "system-team-templates"
     plugin = PluginInfo(name, {"components": {"team_templates": True}}, SYSTEM_TEMPLATES, "system")
-    monkeypatch.setattr(pm, "is_initialized", lambda: True)
+    # 还原单例上的绑定方法会留下同名实例属性，导致后续类更新失效。
+    monkeypatch.setattr(pm, "_initialized", True)
     monkeypatch.setattr(pm, "_plugins", {name: plugin, "user-custom": PluginInfo("user-custom", {}, tmp_path)})
-    monkeypatch.setattr(pm, "_get_enabled_set", lambda: {name, "user-custom"})
+    monkeypatch.setitem(vars(pm), "_get_enabled_set", lambda: {name, "user-custom"})
     tm = TemplateManager.get_instance()
-    monkeypatch.setattr(tm, "_get_user_dir", lambda: tmp_path)
+    monkeypatch.setitem(vars(tm), "_get_user_dir", lambda: tmp_path)
     assert tm._template_sources() == [
         (tmp_path, tm.SOURCE_USER, "user-custom"),
         (SYSTEM_TEMPLATES / "team_templates", tm.SOURCE_SYSTEM, name),

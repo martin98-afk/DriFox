@@ -1,37 +1,23 @@
 """本插件发布的进程内接口。实现按需加载，跨插件只能取得逐项列出的成员。"""
 
-from drifox_zero.application import exports
 
-
-def _databases():
-    from ..utils import db_manager
-
-    return exports(db_manager, "DatabaseManager")
-
-
-def _history_manager():
-    from ..utils import history_manager
-
-    return exports(history_manager, "parse_team_members_snapshot")
-
-
-def _session_auto_archive():
-    from ..utils import session_auto_archive
-
-    return exports(session_auto_archive, "resolve_auto_archive_days")
-
-
-def _project_transfer():
-    from ..utils import project_transfer
-
-    return exports(project_transfer, "download", "restore_files", "restore_target")
-
-
-def _session_files():
-    from ..store import session_repository
-
-    return exports(
-        session_repository,
+def register(services):
+    publish_module = services.local_interfaces(register)
+    publish_module(
+        "image_utils",
+        "..utils.image_utils",
+        "compress_data_uri",
+        "compress_image_bytes",
+        "compress_image_payload",
+        "iter_decoded_image",
+        "revoke_vision_blocks",
+    )
+    publish_module("databases", "..utils.db_manager", "DatabaseManager")
+    publish_module("history_manager", "..utils.history_manager", "parse_team_members_snapshot")
+    publish_module("session_auto_archive", "..utils.session_auto_archive", "resolve_auto_archive_days")
+    publish_module(
+        "session_files",
+        "..store.session_repository",
         "SEND_IMAGE_TOTAL_BUDGET_BYTES",
         "merge_extras_into",
         "persist_image_chunks",
@@ -39,46 +25,9 @@ def _session_files():
         omitted_image_placeholder="_omitted_image_placeholder",
         persist_vision_image_blocks_impl="_persist_vision_image_blocks_impl",
     )
-
-
-def _session_preview():
-    from ..utils import session_preview
-
-    return exports(session_preview, "format_relative_time", "get_message_preview", "get_reply_preview")
-
-
-def _session_records():
-    from ..store import session_store
-
-    return exports(session_store, "SessionStore")
-
-
-def _token_usage_stats():
-    from ..utils import token_usage_stats
-
-    return exports(token_usage_stats, "load_daily_usage")
-
-
-def _image_utils():
-    from ..utils import image_utils
-
-    return exports(
-        image_utils,
-        "compress_data_uri",
-        "compress_image_bytes",
-        "compress_image_payload",
-        "iter_decoded_image",
-        "revoke_vision_blocks",
+    publish_module("project_transfer", "..utils.project_transfer", "download", "restore_files", "restore_target")
+    publish_module(
+        "session_preview", "..utils.session_preview", "format_relative_time", "get_message_preview", "get_reply_preview"
     )
-
-
-def register(services):
-    services.interface("image_utils", _image_utils)
-    services.interface("databases", _databases)
-    services.interface("history_manager", _history_manager)
-    services.interface("session_auto_archive", _session_auto_archive)
-    services.interface("session_files", _session_files)
-    services.interface("project_transfer", _project_transfer)
-    services.interface("session_preview", _session_preview)
-    services.interface("session_records", _session_records)
-    services.interface("token_usage_stats", _token_usage_stats)
+    publish_module("session_records", "..store.session_store", "SessionStore")
+    publish_module("token_usage_stats", "..utils.token_usage_stats", "load_daily_usage")

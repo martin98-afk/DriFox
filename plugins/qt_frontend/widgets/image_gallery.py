@@ -19,8 +19,8 @@ import os
 import re
 import types
 
-from PyQt5.QtCore import QByteArray, QObject, QThreadPool, Qt, QUrl, pyqtSignal
-from PyQt5.QtGui import QImage, QImageReader, QPixmap
+from PyQt5.QtCore import QBuffer, QByteArray, QIODevice, QObject, QSize, QThreadPool, Qt, QUrl, pyqtSignal
+from PyQt5.QtGui import QImage, QImageIOHandler, QImageReader, QPixmap
 
 from ..dependencies import constants
 from .attachment_media import is_video
@@ -90,34 +90,55 @@ class PreviewImage:
         return None if image.isNull() else QPixmap.fromImage(image)
 
 
-def read_preview_image(path: str | None, data_uri: str | None) -> QImage:
+def _inline_image_bytes(data_uri: str, offset: int) -> bytes | QByteArray:
+    """原图与缩略图共享分块解码，避免大图切片和 ASCII 副本同时驻留。"""
+    size = len(data_uri) - offset
+    if size <= 128 * 1024:
+        return base64.b64decode(data_uri[offset:].encode("ascii", "ignore"))
+    from ..dependencies import image_utils
+
+    raw = QByteArray()
+    raw.reserve(size // 4 * 3)
+    for chunk in image_utils.iter_decoded_image(data_uri, offset, errors="ignore"):
+        raw.append(chunk)
+    return raw
+
+
+def _read_oriented(reader: QImageReader, height: int) -> QImage:
+    reader.setAutoTransform(True)
+    if height:
+        # Qt 先按原始方向缩放再应用 EXIF。90° 和 270° 的照片要按原始宽度计算图高。
+        size = reader.size()
+        rotate = int(reader.transformation() & QImageIOHandler.Transformation.TransformationRotate90) != 0
+        if rotate:
+            size.transpose()
+        if size.isValid() and size.height() > height:
+            target = QSize(max(1, round(size.width() * height / size.height())), height)
+            reader.setScaledSize(target.transposed() if rotate else target)
+    return reader.read()
+
+
+def read_preview_image(path: str | None, data_uri: str | None, *, thumbnail_height: int = 0) -> QImage:
     """只访问本地文件或内嵌数据。工作线程不持有预览控件或 QPixmap。"""
     if path:
         reader = QImageReader(path)
-        reader.setAutoTransform(True)
-        image = reader.read()
-        if not image.isNull():
+        image = _read_oriented(reader, thumbnail_height)
+        if not image.isNull() or thumbnail_height:
             return image
         if not data_uri:
             raise OSError(reader.errorString())
     if data_uri:
         offset = data_uri.find(",") + 1
-        if not offset:
+        if not offset and not thumbnail_height:
             return QImage()
+        buffer = QBuffer()
         try:
-            size = len(data_uri) - offset
-            if size <= 128 * 1024:
-                return QImage.fromData(base64.b64decode(data_uri[offset:].encode("ascii", "ignore")))
-            from ..dependencies import image_utils
-
-            # 只保留 Qt 解码所需的一份连续原图。预览沿用忽略非 ASCII 字符的旧语义。
-            raw = QByteArray()
-            raw.reserve(size // 4 * 3)
-            for chunk in image_utils.iter_decoded_image(data_uri, offset, errors="ignore"):
-                raw.append(chunk)
-            return QImage.fromData(raw)
+            buffer.setData(_inline_image_bytes(data_uri, offset))
         except ValueError:
-            pass
+            # 旧消息可能省略结尾的填充，缩略图与打开原图均保留 Qt 的宽松解码兜底。
+            buffer.setData(QByteArray.fromBase64(data_uri[offset:].encode("ascii", "ignore")))
+        buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+        return _read_oriented(QImageReader(buffer), thumbnail_height)
     return QImage()
 
 
@@ -132,6 +153,11 @@ class PreviewRead(QObject):
         self.path = path
         self.data_uri = data_uri
         self.error = ""
+        self.cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+        self.data_uri = None
 
     def start(self, receive):
         self.finished.connect(receive, Qt.QueuedConnection)
@@ -139,14 +165,14 @@ class PreviewRead(QObject):
 
     def _run(self):
         try:
-            image = read_preview_image(self.path, self.data_uri)
-            if not image.isNull():
+            image = QImage() if self.cancelled else read_preview_image(self.path, self.data_uri)
+            if not self.cancelled and not image.isNull():
                 fmt = QImage.Format_ARGB32_Premultiplied if image.hasAlphaChannel() else QImage.Format_RGB32
                 image = image.convertToFormat(fmt)
         except Exception as exc:
             self.error = str(exc)
             image = QImage()
-        self.finished.emit(image)
+        self.finished.emit(QImage() if self.cancelled else image)
 
 
 def _resolve_local_path(raw: str, workdir: str | None = None) -> str | None:

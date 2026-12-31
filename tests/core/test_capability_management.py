@@ -107,7 +107,9 @@ def test_prompt_hook_create_edit_disable_and_reload(env, monkeypatch):
     path = pm.get_global_hooks_file()
     hm = HookManager()
     backend = SimpleNamespace(hook_manager=hm)
-    monkeypatch.setattr("plugins.session_backend.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,))
+    monkeypatch.setattr(
+        "plugins.session_backend.core.conversation.backend.ChatBackend.active_instances", lambda: (backend,)
+    )
     assert invoke(env, "save", "hook", "tests", body="完成后运行测试").success
     assert invoke(env, "save", "hook", "tests", event="PostToolUse", matcher="Edit", body="检查变更").success
     hooks = json.loads(path.read_text(encoding="utf-8"))["hooks"]
@@ -173,6 +175,7 @@ def test_switch_removes_registration_search_alias_and_forwarding(monkeypatch, qa
     service.set_management_enabled(cfg, True)
     assert cfg.ai_capability_management.value is True
     entry = registry.get("manage_capabilities")
+    assert entry is not None and callable(entry.impl)
     assert entry.source == "plugin:capability-manager" and entry.danger == "dangerous"
     pool = pool_registry.build_pool(surface="tool", host=None, plugin="capability-manager")
     from drifox_zero.capabilities.pool import CapabilityDenied
@@ -238,7 +241,15 @@ def test_manual_hook_edit_on_disk_revokes_ownership(env, monkeypatch):
     assert path.read_bytes() == before
 
 
-def test_end_reminder_from_empty_list_to_worker_injection(env, monkeypatch):
+@pytest.fixture(scope="module")
+def reminder_runtime():
+    """先通过真实插件发现解析运行时，避免 env 的能力管理替身接管冷启动扫描。"""
+    from plugins.runtime_service.registries.agent_runtime_registry import resolve_runtime
+
+    return resolve_runtime(None, override="fox-runtime")
+
+
+def test_end_reminder_from_empty_list_to_worker_injection(env, monkeypatch, reminder_runtime):
     from pathlib import Path
 
     from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
@@ -261,7 +272,7 @@ def test_end_reminder_from_empty_list_to_worker_injection(env, monkeypatch):
     assert request["event"] == "Stop"
     result = executor.bind("manage_capabilities")(request)
     assert result.success and "已保存" in result.content and "completed" in result.content
-    worker = runtime_port([], [], {}, tool_resources=SimpleNamespace(_backend=backend))
+    worker = runtime_port([], [], {}, agent_runtime=reminder_runtime, tool_resources=SimpleNamespace(_backend=backend))
     for reason in ("cancelled", "error", "completed"):
         worker._hook_output.clear()
         check = invoke(env, "check", "hook", request["name"], sample=reason)

@@ -33,6 +33,7 @@ class _Reply(QObject):
         self.blocks = [{"type": "text", "text": body}]
         self._block_cache = BlockCache()
         self.slices = []
+        self.watchdog_restarts = []
         self.result = None
         # PyQt5 自带的存根漏掉了 connect 的第二个参数。保持和生产环境相同的队列连接。
         self.historyTextDone.connect(self._receive, Qt.ConnectionType.QueuedConnection)  # pyright: ignore[reportCallIssue]
@@ -42,6 +43,9 @@ class _Reply(QObject):
         self._on_history_text_done(future)
         self.returned = perf_counter()
         self.slices.append(1000 * (self.returned - start))
+
+    def _arm_render_watchdog(self, restart=False):
+        self.watchdog_restarts.append(restart)
 
     def _v2_render_ctx(self):
         return RenderCtx()
@@ -72,6 +76,7 @@ def test_reply_main_thread_slices(qtbot, history, kind):
         reply._perform_update()
         if reply.result is None:
             qtbot.waitUntil(lambda: reply.result is not None, timeout=10000)
+            assert reply.watchdog_restarts == [True]
         totals.append((reply.returned - started) * 1000)
         peaks.append(max(reply.slices))
         assert reply.result == render_blocks(reply.blocks, reply._v2_render_ctx())

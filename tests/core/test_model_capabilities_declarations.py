@@ -342,23 +342,41 @@ def test_openai_chat_transport_drops_declaration_keys():
     assert "max_tokens" not in extra_body, "声明_最大输出不是「最大输出」键，不得触发 max_tokens"
 
 
-def test_subagent_worker_pattern_blocks_chinese():
-    """subagent_worker 同款第二挡：中文键正则不匹配（与 openai_chat 同一 pattern 源）"""
-    from plugins.runtime_bridge.execution.delegation import _VALID_IDENTIFIER_PATTERN as sub_pattern
+def test_subagent_worker_pattern_blocks_chinese(monkeypatch):
+    """子代理通过模型服务发送请求。验证真实传输收到的参数与最终 SDK 调用。"""
+    from unittest.mock import Mock
 
-    transport_pattern = _load_transport_module()._VALID_IDENTIFIER_PATTERN
+    from plugins.model_backend.inference import tool_request
+    from plugins.runtime_bridge.execution.delegation import tool_requests
 
-    for decl_key in (
-        "声明_上下文长度",
-        "声明_最大输出",
-        "声明_支持图像",
-        "声明_支持思考",
-        "声明_思考参数",
-        "声明_思考强度",
-    ):
-        assert not sub_pattern.match(decl_key), f"{decl_key} 不应匹配标识符正则（第二挡失效）"
-        assert not transport_pattern.match(decl_key)
-        assert PARAM_SCHEMA.get(decl_key, {}).get("api_param") is None, f"{decl_key} 不得配 api_param（第一挡失效）"
+    module = _load_transport_module()
+    transport = module.OpenAIChatTransport()
+    declarations = {
+        "声明_上下文长度": 32000,
+        "声明_最大输出": 4000,
+        "声明_支持图像": True,
+        "声明_支持思考": True,
+        "声明_思考参数": "thinking",
+        "声明_思考强度": "high",
+    }
+    for key in declarations:
+        assert not module._VALID_IDENTIFIER_PATTERN.match(key)
+        assert PARAM_SCHEMA.get(key, {}).get("api_param") is None
+    client = Mock()
+    monkeypatch.setattr(tool_request, "_transport", lambda config, flags: transport)
+    monkeypatch.setattr(tool_request, "_client", lambda *args: client)
+    config = {"模型名称": "test", "温度": 0.7, **declarations}
+    channel = tool_requests.ToolRequest().bind(config, "test", lambda: False)
+    try:
+        channel.consume([], [], lambda stream: None, lambda *args: None, lambda: None)
+        create = client.chat.completions.create
+        create.assert_called_once()
+        body = create.call_args.kwargs
+        assert body["temperature"] == 0.7
+        assert declarations.keys().isdisjoint(body)
+        assert declarations.keys().isdisjoint(body.get("extra_body", {}))
+    finally:
+        channel.close()
 
 
 # ── 批 d：声明值经 resolve 链影响发送侧 ────────────────────

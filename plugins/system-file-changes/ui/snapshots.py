@@ -1,5 +1,6 @@
 """只持有卡片所属窗口的标识，不持有执行器或记录器。"""
 
+import re
 from functools import partial
 from types import SimpleNamespace
 
@@ -11,6 +12,10 @@ compute_file_changes = partial(file_changes, "changes")
 compute_review_task = partial(file_changes, "review")
 
 
+# 只匹配两行文件头，避免 split("\n", 2) 复制整个补丁正文。
+_FILE_HEADERS = re.compile(r"--- ([^\n]*)\n\+\+\+ ([^\n]*)\n@@ ")
+
+
 def append_message_diffs(rows, operations, diffs):
     """旧回合只有工具差异时按文件汇总，禁止用工作区现状补造可撤销快照。"""
     # 即使本轮净变化为零，也不能用中间编辑的差异把它重新加回来。
@@ -18,14 +23,11 @@ def append_message_diffs(rows, operations, diffs):
     paths = {op.get("file_path") for op in operations}
     patches = {}
     for key, diff in diffs.items():
-        if key in recorded:
+        if key in recorded or not (header := _FILE_HEADERS.match(diff)):
             continue
-        headers = diff.split("\n", 2)
-        if len(headers) != 3 or not headers[1].startswith("+++ ") or not headers[2].startswith("@@ "):
-            continue
-        path = headers[1][4:].split("\t", 1)[0].rstrip("\r")
+        path = header[2].partition("\t")[0].rstrip("\r")
         if path == "/dev/null":
-            path = headers[0][4:].split("\t", 1)[0].rstrip("\r")
+            path = header[1].partition("\t")[0].rstrip("\r")
         if path and path not in paths:
             patches.setdefault(path, []).append(diff)
     for path, parts in patches.items():

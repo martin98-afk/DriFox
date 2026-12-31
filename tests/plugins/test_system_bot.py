@@ -1,6 +1,5 @@
 """系统 Bot 通过真实 UI 插件入口挂载。模型和数据均隔离。"""
 
-import importlib
 import json
 import sys
 import threading
@@ -26,6 +25,47 @@ def bot(qtbot, tmp_path, monkeypatch):
     monkeypatch.setattr(ui.model, "resolve", lambda bot: {"模型名称": bot["name"]})
     yield ui
     reg.unload_plugin("system-bot")
+
+
+def test_bundled_avatar_inventory():
+    from PIL import Image
+
+    assets = ROOT / "web/assets/avatars"
+    for filename in [*(f"{n:02}.png" for n in range(1, 36)), *(f"custom-{n:03}.webp" for n in range(1, 80))]:
+        with Image.open(assets / filename) as avatar:
+            assert avatar.size == (256, 256)
+            avatar.verify()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_first_show_decodes_local_avatars_without_inlining_panel(bot, qtbot, monkeypatch):
+    sizes = []
+    web = bot.webview.WebView
+    original = web.setHtml
+
+    def record(view, html, base):
+        sizes.append(len(html))
+        return original(view, html, base)
+
+    monkeypatch.setattr(web, "setHtml", record)
+    c = bot.controller()
+    c.current["avatar"] = {"shape": "pi-cloud"}
+    c.data["bots"].append(bot.store.new_bot("B"))
+    c.data["bots"][-1]["avatar"] = {"shape": "pi-custom-079"}
+    side = bot.webview.Sidebar()
+    qtbot.addWidget(side)
+    side.resize(280, 640)
+    side.show()
+    wait_web(qtbot, side)
+    qtbot.waitUntil(
+        lambda: bool(evaluate(qtbot, side, """
+            const images = [...root.querySelectorAll('img.bt-raster')];
+            return ['01.png', 'custom-079.webp'].every(name => images.some(
+                image => image.src.endsWith('/assets/avatars/' + name) && image.naturalWidth === 256
+            ));
+        """))
+    )
+    assert sizes and max(sizes) < 64 * 1024
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
@@ -446,13 +486,10 @@ def test_openai_sse(bot, qtbot, monkeypatch, tmp_path):
                 release.wait(5)
             self.wfile.write(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
 
-    for reg, mod in (
-        (TransportRegistry, "plugins.system-transports.transports.openai_chat"),
-        (SerializerRegistry, "plugins.system-serializers.serializers.openai"),
-    ):
-        instance = reg()
-        importlib.import_module(mod).register({"model.transport.register": instance.register, "model.serializer.register": instance.register})
-        monkeypatch.setattr(reg, "get_instance", staticmethod(lambda i=instance: i))
+    # 桌面首次直接向 Chief 发消息时，普通会话可能还没有加载协议组件。
+    transports, serializers = TransportRegistry(), SerializerRegistry()
+    monkeypatch.setattr(TransportRegistry, "get_instance", staticmethod(lambda: transports))
+    monkeypatch.setattr(SerializerRegistry, "get_instance", staticmethod(lambda: serializers))
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
@@ -463,7 +500,10 @@ def test_openai_sse(bot, qtbot, monkeypatch, tmp_path):
             (tmp_path / "sse-check.txt").write_bytes(b"ok")
             c.start(c.current, "开始")
             key = c.current["id"]
-            qtbot.waitUntil(lambda: bool(c.pending.get(key)), timeout=8000)
+            qtbot.waitUntil(lambda: bool(c.pending.get(key)) or not c.active, timeout=8000)
+            assert c.pending.get(key), c.current["chat"][-1]["text"]
+            assert "openai_chat" in transports.transports()
+            assert "openai" in serializers.serializers()
             req = c.pending[key][0]
             assert req["name"] == "list" and len(requests) == 1
             c.answer(key, req, True)
@@ -1297,8 +1337,9 @@ def skill_library(bot, monkeypatch, tmp_path):
     bot.api.hosttools.available("preview")
     pm = PluginManager.get_instance()
     sources = [dict(path=ROOT.parent / "system-skills" / "skills", plugin_name="system-skills", is_system=True)]
-    monkeypatch.setattr(pm, "is_initialized", lambda: True)
-    monkeypatch.setattr(pm, "get_skills_with_plugin", lambda: sources)
+    # 还原单例上的绑定方法会留下同名实例属性，导致后续类更新失效。
+    monkeypatch.setattr(pm, "_initialized", True)
+    monkeypatch.setitem(vars(pm), "get_skills_with_plugin", lambda: sources)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     invalidate_skills_cache()
     yield sources

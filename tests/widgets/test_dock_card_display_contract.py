@@ -76,7 +76,7 @@ class TestFloatingCardShowContract:
     """停靠区浮动卡的 ``show_card()`` 必须自己把卡片显示出来"""
 
     def test_history_page_show_card_calls_set_visible_true(self):
-        tree = _parse("plugins/history-manager/ui/history_page.py")
+        tree = _parse("plugins/history-manager/ui/history_web_page.py")
         cls = _get_class(tree, "HistoryPage")
         method = _get_method(cls, "show_card")
 
@@ -92,7 +92,7 @@ class TestFloatingCardShowContract:
         )
 
     def test_history_page_show_card_refreshes(self):
-        tree = _parse("plugins/history-manager/ui/history_page.py")
+        tree = _parse("plugins/history-manager/ui/history_web_page.py")
         cls = _get_class(tree, "HistoryPage")
         method = _get_method(cls, "show_card")
         assert _find_calls(method, "refresh"), "HistoryPage.show_card 需在显示时刷新列表数据"

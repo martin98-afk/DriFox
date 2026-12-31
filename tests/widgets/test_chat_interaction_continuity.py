@@ -6,6 +6,7 @@ from PyQt5.QtWidgets import QScrollArea, QToolButton, QVBoxLayout, QWidget
 from plugins.qt_frontend.utils.design_tokens import Animations
 from plugins.qt_frontend.widgets.message_card import MessageCard
 from plugins.qt_frontend.widgets.ui_helpers import delete_widgets_from_layout
+from tests.main_window_source import method_module
 
 
 def test_small_removal_does_not_read_every_slot(qtbot):
@@ -81,7 +82,6 @@ def test_layout_snapshot_tracks_replacements_and_uses_live_geometry(qtbot, qapp)
 
 
 def test_idle_cleanup_yields_and_rechecks_after_scroll(qtbot, monkeypatch):
-    from plugins.qt_frontend import main_widget
     from tests.widgets.test_recycle_rendered_guard import _make_restore_win
 
     win = _make_restore_win((4, 5))
@@ -97,7 +97,7 @@ def test_idle_cleanup_yields_and_rechecks_after_scroll(qtbot, monkeypatch):
     scheduled = []
     win._schedule_restore_continuation = lambda: scheduled.append(True)
     now = [0.0]
-    monkeypatch.setattr(main_widget.time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(method_module("_recycle_outside_buffer").time, "perf_counter", lambda: now[0])
 
     def detach(card, **kw):
         now[0] += 0.012
@@ -119,7 +119,6 @@ def test_idle_cleanup_yields_and_rechecks_after_scroll(qtbot, monkeypatch):
 
 
 def test_idle_render_prioritizes_reading_position_and_yields_after_a_slow_card(qapp, monkeypatch):
-    from plugins.qt_frontend import main_widget
     from tests.widgets.test_render_quota_enforcement import _make_window
 
     clock = [0.0]
@@ -138,9 +137,10 @@ def test_idle_render_prioritizes_reading_position_and_yields_after_a_slow_card(q
             clock[0] += 0.010
             self._lazy_rendered = self.index != 1  # 隐藏卡交给 showEvent，不能自行无限重试。
 
-    monkeypatch.setattr(main_widget, "MessageCard", Card)
-    monkeypatch.setattr(main_widget, "_rendered_web_pages", lambda c: int(c._lazy_rendered))
-    monkeypatch.setattr(main_widget.time, "perf_counter", lambda: clock[0])
+    batches = method_module("_recycle_out_of_view_batches")
+    monkeypatch.setattr(batches, "MessageCard", Card)
+    monkeypatch.setattr(batches, "_rendered_web_pages", lambda c: int(c._lazy_rendered))
+    monkeypatch.setattr(batches.time, "perf_counter", lambda: clock[0])
     win = _make_window(
         _batch_cards=[[Card(i)] for i in range(4)],
         _rendered_card_count=1,

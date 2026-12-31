@@ -9,6 +9,8 @@ from .card_manager import CardManager, ContainerType
 
 
 TRANSPARENT_OVERLAY_PROP = "transparentOverlay"
+_RESIZE = QEvent.Type.Resize
+_HIDE = QEvent.Type.Hide
 
 
 class _BottomRevealLayout(QVBoxLayout):
@@ -786,57 +788,33 @@ class CardContainer(QWidget):
             self._schedule_expand()
 
     def _schedule_expand(self, source: str = ""):
-        """防抖调度：有可见卡片则展开，否则折叠
-
-        注意：不在"已展开"时早 return。
-        子卡片（如 CommandCard 切 detail 模式）可能在已展开容器内
-        通过 setFixedHeight 改变自身高度，需要容器重新跑 _do_expand
-        以动画到新高度。_do_expand 内部会用 sizeHint 差异判断避免无谓动画。
-
-        性能优化：source="resize" 时走 timer 路径防抖，避免布局级联中
-        连续触发 _do_expand（每次都会 activate 布局 → 级联 Resize → 再触发）。
-        卡片 show/hide 事件仍立即展开，防止父容器高度为 0 时卡片不可见。
-        """
-        # 移动窗口只节流连续的几何变化。显隐和卸载是一次性事件，
-        # 松手不会再收到 Resize，丢弃它们会让停靠区永久占用空槽。
-        try:
+        """显式打开需要立即分配高度，连续几何通知只在事件循环末尾计算一次布局。"""
+        if source == "resize":
+            if self._expand_timer is not None and self._expand_timer.isActive():
+                return
             from ...utils.window_drag_state import any_window_dragging
 
-            if any_window_dragging and source == "resize":
+            if any_window_dragging:
                 return
-        except ImportError:
-            pass
-        # not isHidden()：兼容停靠模式下容器自身处于 hide() 状态的场景
-        has_visible = any(not w.isHidden() for w in self._cards.values())
-        # 取消上次未执行的防抖
-        if self._expand_timer:
-            self._expand_timer.stop()
-        else:
+            # 动画会逐帧触发 Resize，重启动画会使容器宽度无法收敛。
+            anim = self._expand_animation
+            if anim is not None and anim.state() == QPropertyAnimation.Running:
+                if any(not card.isHidden() for card in self._cards.values()):
+                    return
+        elif any(not card.isHidden() for card in self._cards.values()):
+            if self._expand_timer is not None:
+                self._expand_timer.stop()
+            self._do_expand()
+            return
+        self._queue_expand()
+
+    def _queue_expand(self):
+        if self._expand_timer is None:
             self._expand_timer = QTimer(self)
             self._expand_timer.setSingleShot(True)
-            self._expand_timer.setInterval(0)
             self._expand_timer.timeout.connect(self._flush_expand)
-
-        if has_visible:
-            if source == "resize":
-                # [T33] 动画运行中的 Resize 是动画自身的级联副作用（容器宽度
-                # 逐帧变化），此时重启 _do_expand 会 stop 并重启动画，形成
-                # "动画→Resize→打断→重启→Resize→..." 的自激循环：每轮都从
-                # 动画中间值重新出发，永不收敛（拖窄恢复实测 width 卡在
-                # 44/129/182，_do_expand 被调用 1867 次）。丢弃本次 resize
-                # 驱动，让当前动画跑完（on_finished 的 _release_to_splitter
-                # 做最终归位）。真实窗口缩放不受影响：下一帧 Resize 会在
-                # 动画结束后正常触发。
-                if self._expand_animation is not None and self._expand_animation.state() == QPropertyAnimation.Running:
-                    return
-                # Resize 事件防抖：走 timer 路径，连续 Resize 只触发一次展开
-                self._expand_timer.start()
-            else:
-                # 卡片 show/hide：立即展开，防止父容器高度为 0 时卡片不可见
-                self._do_expand()
-        else:
-            # 无可见卡片：通过 timer 折叠（延迟一点没关系）
-            self._expand_timer.start()
+        if not self._expand_timer.isActive():
+            self._expand_timer.start(0)
 
     def _flush_expand(self):
         # setSizes 会同步触发 Resize，排队时动画可能尚未 start。
@@ -1242,6 +1220,9 @@ class CardContainer(QWidget):
         for key, card in list(self._cards.items()):
             if sip.isdeleted(card):
                 del self._cards[key]
+                if self._card_manager is not None and self._window_id:
+                    self._card_manager.unregister_card(key, self._window_id, expected_widget=card)
+                self._queue_expand()
 
     def remove_card(self, card_id: str):
         """从容器移除卡片"""
@@ -1272,30 +1253,21 @@ class CardContainer(QWidget):
     def eventFilter(self, obj, event):
         # 先判事件类型再访问属性：__new__ 构造 / 未走完 __init__ 的容器
         # （测试或析构中）可能尚无 _dock_splitter / _cards 属性，用 getattr 防御。
-        dock_sp = getattr(self, "_dock_splitter", None)
-        if obj is dock_sp and event.type() == QEvent.Resize:
+        kind = event.type()
+        if kind != _RESIZE and kind != _HIDE:
+            return super().eventFilter(obj, event)
+        if kind == _RESIZE and obj is getattr(self, "_dock_splitter", None):
             # 宿主 splitter 几何变化（窗口缩放 / 对话区变化）。容器自身尺寸可能未
             # 变（空间被对话区吸收）故其 resizeEvent 不触发；此处对齐驱动
             # _ensure_splitter_fits：溢出压缩 + 空间富余时恢复 dock 记忆尺寸。
             self._schedule_fit(event)
             return False
         if obj in getattr(self, "_cards", {}).values():
-            if event.type() == QEvent.Hide:
-                # 卡片被隐藏（无论经 CardManager 与否，如 todo 关闭按钮/空列表
-                # 直接 setVisible(False)）→ 触发重算：无可见卡片则折叠并释放
-                # A3 min 锁，避免容器仍占 natural_h 空间、对话区不恢复。
-                # 不能仅依赖 _on_card_hidden 回调：调用方可能未连接卡片
-                # closed 信号（todo），CardManager 状态不同步时该回调不触发。
-                # 延迟到下一事件循环执行：hide 事件传播链中同步调用 _schedule_expand
-                # 可能在对象销毁阶段重入崩溃；延迟后由事件循环串行处理，
-                # 且 QTimer 随容器销毁自动失效，不会在析构后回调。
-                if self._host_animates:
-                    # 与 CardManager 的隐藏通知合并，直接隐藏控件时仍能独立收起。
-                    self._schedule_expand(source="resize")
-                else:
-                    QTimer.singleShot(0, self._schedule_expand)
+            if kind == _HIDE:
+                # 直接 hide() 不经过管理器。延迟到事件传播结束再收起，与隐藏通知共用一个定时器。
+                self._queue_expand()
                 return False
-            if event.type() == QEvent.Resize:
+            if kind == _RESIZE:
                 if self._host_animates:
                     return False  # 宿主已按终宽分配，子卡几何变化不是新的展开请求
                 # 动画运行时，卡片 Resize 是动画自身级联副作用（容器撑大 → 卡片撑大），
@@ -1446,14 +1418,14 @@ class CompletionCardContainer(CardContainer):
 
     def eventFilter(self, obj, event):
         if (
-            event.type() == QEvent.KeyPress
-            and event.key() == Qt.Key_Escape
+            event.type() == QEvent.Type.KeyPress
+            and event.key() == Qt.Key.Key_Escape
             and self._plugin_id
-            and obj is self.parentWidget().input_area
+            and obj is getattr(self.parentWidget(), "input_area", None)
         ):
             self._close_plugin()
             return True
-        if obj is getattr(self, "_composer", None) and event.type() in (QEvent.Move, QEvent.Resize):
+        if obj is getattr(self, "_composer", None) and event.type() in (QEvent.Type.Move, _RESIZE):
             if self._open or any(not card.isHidden() for card in self._cards.values()):
                 self._do_expand()
         return super().eventFilter(obj, event)

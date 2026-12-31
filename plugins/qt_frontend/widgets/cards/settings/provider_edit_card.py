@@ -3,11 +3,8 @@
 服务商编辑卡片 - 将弹窗改为卡片形式（保留文字标签）
 """
 
-import threading
-
-import requests
-from loguru import logger
-from PyQt5.QtCore import Qt, pyqtSignal
+import requests as requests
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -15,98 +12,50 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from ....qt.controls import BodyLabel, LineEdit, PrimaryPushButton
-from ....qt.info_bar import InfoBarPosition
 
-from ....dependencies import constants, provider_profiles
-from ....dependencies import provider_catalog
+from ....dependencies import constants, provider_catalog, provider_models, provider_profiles
+from ....qt.controls import BodyLabel, LineEdit, PrimaryPushButton
+from ....utils.appearance import get_font_family_css
 from ....utils.design_tokens import Colors, font_size_css
 from ....utils.provider_icons import get_provider_icon
-from ....utils.provider_ui_meta import get_auth_type, get_preset_urls, recover_provider_login
-from ....utils.appearance import get_font_family_css
-from .provider_setting_card import ProviderIconWidget
+from ....utils.provider_ui_meta import get_auth_type, get_preset_urls
 from ...model_list_edit_dialog import ModelListEditorWidget
 from ...searchable_editable_combobox import SearchableEditableComboBox
-
-
-from ....dependencies import provider_models
+from .provider_form import ProviderForm
+from .provider_setting_card import ProviderIconWidget
 
 _is_text_chat_model = provider_models.is_text_chat_model
 filter_fetched_models = provider_models.filter_fetched_models
 fetch_provider_models = provider_models.fetch_provider_models
 
 
-class ProviderEditCard(QWidget):
+class ProviderEditCard(ProviderForm):
     """服务商编辑卡片 - 紧凑设计"""
-
-    # 信号
-    saved = pyqtSignal(str, dict)  # provider_name, provider_info
-    closed = pyqtSignal()
-    fetchSuccess = pyqtSignal(list)  # 获取成功信号
-    fetchFailed = pyqtSignal(str)  # 获取失败信号（失败原因，空串=无内容）
-    loginSuccess = pyqtSignal(str, str)  # 登录成功（api_key, info）
-    loginFailed = pyqtSignal(str)  # 登录失败（原因）
 
     def __init__(
         self,
         provider_name: str = "",
-        provider_info: dict = None,
+        provider_info: dict | None = None,
         is_new: bool = True,
         parent=None,
         preset_provider: str = "",
     ):
-        super().__init__(parent)
-        self._disposed = False
-        self.provider_name = provider_name
-        self.provider_info = (provider_info or {}).copy()
-        self.is_new = is_new
-        # 预置服务商（卡片墙选中的服务商名）：is_new 下用它锁定服务商与预填参数，
-        # 用户只需补 API_KEY。空串 = 走原手工表单流程。
-        self.preset_provider = str(preset_provider or "")
-        self._original_info = (provider_info or {}).copy()
-        self._fetched_models = []
-        self._filtered_out_models = []
-        # 手动刷新的状态元数据（ts/status），保存时随 payload 落盘供列表行状态点用
-        self._fetch_meta: dict = {}
+        super().__init__(provider_name, provider_info, is_new, parent, preset_provider)
         self._auto_config_name = ""
-        # 登录世代号：点「中止」或重新登录时自增，旧线程回来时据此丢弃结果。
-        # 另配 threading.Event 传给 login_hook（声明支持的钩子用它提前退出轮询）；
-        # 不支持参数的旧钩子退回「世代号丢弃结果」语义，同样不必等超时。
-        self._login_key = ""
-        self._login_generation = 0
-        self._login_running = False
-        self._login_cancel: threading.Event | None = None
         # 收集 SearchableEditableComboBox 引用用于刷新
         self._searchable_combos = []
         self._init_ui()
 
-        # 连接信号
-        self.fetchSuccess.connect(self._on_fetch_success)
-        self.fetchFailed.connect(self._on_fetch_failed)
-        self.loginSuccess.connect(self._on_login_success)
-        self.loginFailed.connect(self._on_login_failed)
+        self.apiKeyEdit.textChanged.connect(self._connection_changed)
+        self.apiUrlCombo.currentTextChanged.connect(self._connection_changed)
+        self.capabilityCombo.currentTextChanged.connect(self._invalidate_fetch)
 
     def dispose(self):
-        """表单结束后取消后台交付并销毁，不让模型行和旧回调常驻。"""
-        if self._disposed:
-            return
-        self._disposed = True
-        self._login_generation += 1
-        if self._login_cancel is not None:
-            self._login_cancel.set()
-        timer = self.modelListEditor._row_build_timer
-        if timer is not None:
-            timer.stop()
-        self.deleteLater()
-
-    def _emit_if_alive(self, signal_name, *args):
-        """后台线程可能晚于表单关闭返回，不向已析构的 QObject 发信号。"""
-        if self._disposed:
-            return
-        try:
-            getattr(self, signal_name).emit(*args)
-        except RuntimeError:
-            pass
+        if not self._disposed:
+            timer = self.modelListEditor._row_build_timer
+            if timer is not None:
+                timer.stop()
+        super().dispose()
 
     def _static_provider_row(self, provider_name: str) -> QWidget:
         """预置态的静态服务商展示行：图标 + 加粗名 + 「预置服务商」小标。
@@ -185,7 +134,6 @@ class ProviderEditCard(QWidget):
 
         # 连接配置区域
         # 服务商名称行
-        current_provider = self.provider_name if not self.is_new else None
         template_url = ""
         if self.is_new:
             name_row = QHBoxLayout()
@@ -244,16 +192,13 @@ class ProviderEditCard(QWidget):
                 template_url = template.get("API_URL", "")
             current_provider = first_provider
         else:
-            if constants.provider_default_config(self.provider_name) is not None:
-                template = constants.provider_default_config(self.provider_name) or {}
-            else:
-                template = self.provider_info
-            current_provider = self.provider_name
+            current_provider = self._provider_def_name()
+            template = constants.provider_default_config(current_provider) or self.provider_info
             template_url = template.get("API_URL", "")
             name_row = QHBoxLayout()
             name_row.addWidget(BodyLabel("供应商:"))
-            name_row.addWidget(self._icon_boxed(self.provider_name, 24))
-            name_row.addWidget(BodyLabel(self.provider_name))
+            name_row.addWidget(self._icon_boxed(current_provider, 24))
+            name_row.addWidget(BodyLabel(current_provider))
             name_row.addStretch(1)
             main_layout.addLayout(name_row)
 
@@ -420,13 +365,11 @@ class ProviderEditCard(QWidget):
         if not initial_models:
             # 无存档列表 → 取词典（插件声明 + models.dev），与旧 combo 行为一致
             merged_provider_models = constants.get_merged_provider_models()
-            key = self.nameCombo.currentText() if self.is_new else self.provider_name
+            key = self._provider_def_name()
             if key in merged_provider_models:
                 initial_models = list(merged_provider_models[key])
-            elif not self.is_new and constants.provider_default_config(self.provider_name) is not None:
-                dm = (constants.provider_default_config(self.provider_name) or {}).get("模型名称", "")
-                if dm:
-                    initial_models = [dm]
+            elif not self.is_new and template.get("模型名称"):
+                initial_models = [template["模型名称"]]
         if current_model and current_model not in initial_models:
             initial_models.append(current_model)
         initial_models = provider_profiles.recent_models(
@@ -494,7 +437,8 @@ class ProviderEditCard(QWidget):
 
         # 新建时调用一次初始化
         if self.is_new:
-            self._on_provider_changed(self.nameCombo.currentText())
+            self._configured_provider = self.nameCombo.currentText()
+            self._on_provider_changed(self._configured_provider)
         else:
             # 编辑模式无 provider 切换，直接按当前服务商联动三按钮显隐
             self._sync_login_btn()
@@ -550,7 +494,7 @@ class ProviderEditCard(QWidget):
             except RuntimeError:
                 pass
 
-    def _load_preset_urls(self, provider_name: str = None, template_url: str = ""):
+    def _load_preset_urls(self, provider_name: str | None = None, template_url: str = ""):
         """加载预设的 API URL 端点
 
         候选来源单一化：全部走 plugins.qt_frontend.utils.provider_ui_meta.get_preset_urls
@@ -572,8 +516,10 @@ class ProviderEditCard(QWidget):
         if self._login_running:
             self._abort_login()
         self._login_status.hide()
-        # 过滤缓存属于上一个服务商，切换后作废
-        self._filtered_out_models = []
+        self._invalidate_fetch()
+        if self.is_new and name != self._configured_provider:
+            self._configured_provider = name
+            self.apiKeyEdit.clear()
         if self.is_new and hasattr(self, "configNameEdit"):
             current_config_name = self.configNameEdit.text()
             if not current_config_name.strip() or current_config_name == self._auto_config_name:
@@ -617,7 +563,7 @@ class ProviderEditCard(QWidget):
         """根据当前服务商名称显示/隐藏套餐配置区（字段由插件声明）"""
         if not hasattr(self, "_extra_config_section"):
             return
-        provider = self.nameCombo.currentText() if self.is_new else self.provider_name
+        provider = self._provider_def_name()
 
         # 当前服务商的额外字段定义（providers 插件）
         current_fields = {}
@@ -654,7 +600,7 @@ class ProviderEditCard(QWidget):
         隐藏「获取模型列表」（无 /models REST，用内置模型表）；普通类只显「获取 API KEY」"""
         if not hasattr(self, "loginBtn"):
             return
-        provider = self.nameCombo.currentText() if self.is_new else self.provider_name
+        provider = self._provider_def_name()
         p = provider_catalog.get(provider)
         has_login = bool(p and p.capabilities.get("login_hook"))
         self.loginBtn.setVisible(has_login)
@@ -666,168 +612,17 @@ class ProviderEditCard(QWidget):
             has_models_hook = bool(p and p.capabilities.get("models_hook"))
             fetch_btn.setVisible(has_models_hook or not has_login)
 
-    def _open_register_url(self):
-        """打开当前服务商的注册/取 Key 页面"""
-        name = self.nameCombo.currentText() if self.is_new else self.provider_name
-        self._open_help_url(name)
-
-    def _on_auto_login(self):
-        """登录按钮三态分发：登录中 → 中止；否则发起登录"""
-        if self._login_running:
-            self._abort_login()
-            return
-        provider = self.nameCombo.currentText() if self.is_new else self.provider_name
-        p = provider_catalog.get(provider)
-        hook = p.capabilities.get("login_hook") if p else None
-        if hook is None:
-            return
-        self._login_generation += 1
-        gen = self._login_generation
-        self._login_running = True
-        # 每次登录一个新 Event：旧线程持有旧 Event，不会误接新的取消
-        cancel_event = threading.Event()
-        self._login_cancel = cancel_event
-        # 按钮保持可点，文案改「中止」：不等超时也能退出（用户实测痛点：
-        # 关了授权页就只能干等 5 分钟）。两字文案不会像「授权中」那样被截字。
-        self.loginBtn.setText("中止")
-        self._login_status.setText("正在等待授权结果。请等此处显示授权成功再保存。")
-        self._login_status.show()
-        self.loginBtn.setToolTip("正在等待浏览器授权，点击中止")
-        from ....qt.info_bar import InfoBar
-        from ...tab_manager_window import TabManagerWindow
-
-        parent = TabManagerWindow.get_instance() or self.window()
-        # 提示文案可由服务商声明（如 Copilot：告知 user_code 在剪贴板，
-        # 避免「浏览器开了但不知道填什么」的断片——用户实测踩过）
-        hint = (
-            str(p.capabilities.get("login_hint", "") or "")
-            or "已打开浏览器等待授权，完成后自动回填（可点「中止」退出，最长等待 5 分钟）"
-        )
-        InfoBar.info(
-            "登录",
-            hint,
-            parent=parent,
-            duration=10000,
-            position=InfoBarPosition.BOTTOM,
-        )
-        threading.Thread(target=self._do_login_thread, args=(hook, gen, cancel_event), daemon=True).start()
-
-    def _abort_login(self):
-        """中止登录：置位取消信号 + 世代号自增，按钮立即回到「登录」"""
-        self._login_generation += 1
-        self._login_running = False
-        if self._login_cancel is not None:
-            self._login_cancel.set()
-            self._login_cancel = None
-        self._reset_login_btn()
-        self._login_status.setText("登录已中止，未更新凭据。")
-        from ....qt.info_bar import InfoBar
-        from ...tab_manager_window import TabManagerWindow
-
-        parent = TabManagerWindow.get_instance() or self.window()
-        InfoBar.info(
-            "已中止登录",
-            "登录已中止，可随时重新发起。",
-            parent=parent,
-            duration=3000,
-            position=InfoBarPosition.BOTTOM,
-        )
-
-    def _reset_login_btn(self):
-        """登录按钮恢复成默认「登录」可点态"""
-        self._login_running = False
-        self._login_cancel = None
-        self.loginBtn.setText("登录")
-        self.loginBtn.setToolTip("")
+    def _set_login_busy(self, busy: bool):
+        self.loginBtn.setText("中止" if busy else "登录")
+        self.loginBtn.setToolTip("正在等待浏览器授权，点击中止" if busy else "")
         self.loginBtn.setEnabled(True)
 
-    @staticmethod
-    def _hook_accepts_cancel(hook) -> bool:
-        """login_hook 是否接受 cancel_event 关键字参数
+    def _set_login_result(self, text: str):
+        self._login_status.setText(text)
+        self._login_status.show()
 
-        必须用签名检查而不是 try/except TypeError：hook 内部的网络代码完全可能
-        自己抛 TypeError，那种情况下按「不支持参数」兜底重跑一次会二次发起授权。
-        """
-        import inspect
-
-        try:
-            params = inspect.signature(hook).parameters
-        except (TypeError, ValueError):
-            return False
-        if "cancel_event" in params:
-            return True
-        return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-
-    def _do_login_thread(self, hook, gen: int = 0, cancel_event: threading.Event | None = None):
-        """后台执行 login_hook（可长阻塞：轮询浏览器授权结果）
-
-        gen 与当前世代号不符说明用户已中止或重新发起，结果直接丢弃。
-        cancel_event 传给声明支持的钩子（CodeBuddy / Copilot），让它们的轮询
-        立即退出；不支持该参数的旧钩子按无参调用。
-        """
-        try:
-            if self._hook_accepts_cancel(hook):
-                result = hook(cancel_event=cancel_event)
-            else:
-                result = hook()
-        except Exception as e:  # noqa: BLE001 —— 失败原因需透传到 UI
-            if gen == self._login_generation:
-                self._emit_if_alive("loginFailed", str(e))
-            return
-        if gen != self._login_generation:
-            return
-        if not result or not result.get("api_key"):
-            self._emit_if_alive("loginFailed", "登录结果为空")
-            return
-        self._emit_if_alive("loginSuccess", result["api_key"], result.get("info", ""))
-
-    def _on_login_success(self, api_key: str, info: str):
-        """登录成功（主线程）：回填 API Key 输入框，保存时走原生加密链"""
-        if self._disposed:
-            return
-        self._reset_login_btn()
+    def _fill_login_key(self, api_key: str):
         self.apiKeyEdit.setText(api_key)
-        self._login_key = api_key
-        self._login_status.setText("授权成功，DriFox 已收到新凭据。请点击「保存」使其生效。")
-        from ....qt.info_bar import InfoBar
-        from ...tab_manager_window import TabManagerWindow
-
-        parent = TabManagerWindow.get_instance() or self.window()
-        InfoBar.success(
-            "登录成功",
-            info or "API Key 已回填，请保存配置",
-            parent=parent,
-            duration=4000,
-            position=InfoBarPosition.BOTTOM,
-        )
-
-    def _on_login_failed(self, reason: str):
-        """登录失败（主线程）"""
-        if self._disposed:
-            return
-        self._reset_login_btn()
-        self._login_status.setText(f"登录失败，未更新凭据。{reason[:120]}")
-        from ....qt.info_bar import InfoBar
-        from ...tab_manager_window import TabManagerWindow
-
-        parent = TabManagerWindow.get_instance() or self.window()
-        InfoBar.error(
-            "登录失败",
-            reason[:120],
-            parent=parent,
-            duration=5000,
-            position=InfoBarPosition.BOTTOM,
-        )
-
-    def _open_help_url(self, name: str):
-        """打开帮助链接"""
-        default_cfg = constants.provider_default_config(name)
-        if default_cfg:
-            from ....links import open_link
-
-            url = default_cfg.get("获取地址", "")
-            if url:
-                open_link(url)
 
     def _current_capability_type(self) -> str:
         """当前生效的能力类型（保存与拉取共用同一取值策略）。
@@ -842,98 +637,38 @@ class ProviderEditCard(QWidget):
         return (combo.currentText().strip() if combo is not None else "") or "chat"
 
     def _on_fetch_models(self):
-        """获取模型列表"""
-        from ....qt.info_bar import InfoBar
-        from ...tab_manager_window import TabManagerWindow
+        """在主线程取齐本次请求使用的连接与能力类型。"""
+        provider = self._provider_def_name()
+        self._request_models(
+            provider,
+            self.apiUrlCombo.currentText().strip(),
+            self.apiKeyEdit.text().strip(),
+            get_auth_type(provider, self.provider_info.get("认证方式", "")),
+            self._current_capability_type(),
+        )
 
-        parent = TabManagerWindow.get_instance() or self.window()
-        api_url = self.apiUrlCombo.currentText().strip()
-        api_key = self.apiKeyEdit.text().strip()
-        provider_name = self.nameCombo.currentText() if self.is_new else self.provider_name
+    def _missing_fetch_field(self, field):
+        self._notify("warning", "提示", f"请先填写 {field}", 2000)
 
-        # capabilities["models_hook"]：服务商自定义获取（不依赖输入框 URL，
-        # 但需要当前表单值——如 CodeBuddy 按 API_KEY 里的 refresh_token 换 token）
-        p = provider_catalog.get(provider_name)
-        hook = p.capabilities.get("models_hook") if p else None
-        if hook is not None:
-            self.fetchBtn.setEnabled(False)
-            InfoBar.info("获取中", "正在获取模型列表...", parent=parent, duration=3000, position=InfoBarPosition.BOTTOM)
-            hook_config = {
-                "API_URL": api_url,
-                "API_KEY": api_key,
-                # 星标退役后无编辑态默认模型；hook 拿存档值即可（换 token 类钩子不消费它）
-                "模型名称": str(self.provider_info.get("模型名称", "") or ""),
-                # 认证方式问插件声明（百度千帆是 bce），写死 bearer 会让签名走错分支；
-                # 未注册的服务商回落到存档值，再兜底 bearer
-                "认证方式": get_auth_type(provider_name, self.provider_info.get("认证方式", "")),
-            }
-            threading.Thread(target=self._do_fetch_thread, args=(hook, hook_config), daemon=True).start()
+    def _set_fetch_running(self, busy):
+        if self._fetch_running == busy:
             return
-
-        if not api_url or (not api_key and str(self.provider_info.get("认证方式", "") or "").lower() != "none"):
-            # 本地服务商（认证方式 none，如 Ollama / LM Studio）不需要 key，
-            # 只要求 URL；其余服务商仍必须两者齐全。
-            InfoBar.warning(
-                "提示", "请先填写 API URL 和 Key", parent=parent, duration=2000, position=InfoBarPosition.BOTTOM
-            )
-            return
-
-        self.fetchBtn.setEnabled(False)
-        InfoBar.info("获取中", "正在获取模型列表...", parent=parent, duration=3000, position=InfoBarPosition.BOTTOM)
-
-        # 两个参数必须在主线程求值成局部变量：do_fetch 在 daemon 子线程执行，
-        # 闭包内再调 self._current_capability_type()（读 capabilityCombo）属 Qt 跨线程违规
-        # 认证方式问插件声明（百度千帆是 bce），写死 bearer 会让签名走错分支
-        fetch_auth = get_auth_type(provider_name, self.provider_info.get("认证方式", ""))
-        # 能力类型决定过滤分流：非 chat 全量放行（生成类模型不被文本规则误滤）
-        fetch_capability = self._current_capability_type()
-
-        def do_fetch():
-            return fetch_provider_models(api_url, api_key, provider_name, fetch_auth, fetch_capability)
-
-        thread = threading.Thread(target=self._do_fetch_thread, args=(do_fetch,))
-        thread.daemon = True
-        thread.start()
-
-    def _do_fetch_thread(self, fetch_func, *args):
-        """在后台线程中获取模型。
-
-        异常必须转成 fetchFailed 信号：线程内异常若逃逸会静默杀死线程，
-        fetchBtn 停在禁用态且无任何提示（表现为「一直卡住」）。
-        """
-        import time
-
-        time.sleep(0.1)
-        try:
-            result = fetch_func(*args)
-        except Exception as e:  # noqa: BLE001 —— 失败原因需透传到 UI
-            logger.warning(f"[ProviderEditCard] 获取模型列表失败: {e}")
-            self._emit_if_alive("fetchFailed", str(e))
-            return
-        if self._disposed:
-            return
-        # 内置 fetch 返回 (models, filtered_out) 元组；插件 models_hook 返回纯列表
-        if isinstance(result, tuple):
-            models, removed = (list(result[0]), list(result[1]) if len(result) > 1 else [])
-        else:
-            models, removed = list(result), []
-        self._fetched_models = models
-        self._filtered_out_models = removed
-        if models:
-            self._emit_if_alive("fetchSuccess", models)
-        else:
-            self._emit_if_alive("fetchFailed", "")
+        self._fetch_running = busy
+        self.fetchBtn.setEnabled(not busy)
+        if busy:
+            self._notify("info", "获取中", "正在获取模型列表...", 3000)
 
     def _on_fetch_success(self, models: list):
         """获取成功后直接合入主列表，保留已有模型和开关状态。"""
         if self._disposed:
             return
-        self.fetchBtn.setEnabled(True)
         fetched = [str(m) for m in (models or []) if m]
         existing = self.modelListEditor.get_models()
-        keep = set(provider_profiles.recent_models(
-            existing + fetched, self.provider_info.get("模型名称"), self.modelListEditor.get_disabled_models()
-        ))
+        keep = set(
+            provider_profiles.recent_models(
+                existing + fetched, self.provider_info.get("模型名称"), self.modelListEditor.get_disabled_models()
+            )
+        )
         if any(m not in keep for m in existing):
             self.modelListEditor.set_models([m for m in existing if m in keep])
         self._fetched_models = [m for m in fetched if m in keep]
@@ -948,35 +683,10 @@ class ProviderEditCard(QWidget):
         self._fetch_meta = {"ts": model_discovery.now_ts_str(), "status": model_discovery.STATUS_OK}
 
         if not self._fetched_models:
-            try:
-                from ....qt.info_bar import InfoBar, InfoBarPosition
-                from ...tab_manager_window import TabManagerWindow
-
-                parent = TabManagerWindow.get_instance() or self.window()
-                InfoBar.info(
-                    "未获取到模型",
-                    "接口返回为空，请检查供应商配置",
-                    parent=parent,
-                    duration=3000,
-                    position=InfoBarPosition.BOTTOM,
-                )
-            except Exception:
-                pass
-            return
-        try:
-            from ....qt.info_bar import InfoBar, InfoBarPosition
-            from ...tab_manager_window import TabManagerWindow
-
-            parent = TabManagerWindow.get_instance() or self.window()
-            InfoBar.success(
-                "已获取",
-                f"新增 {added} 个模型，已置顶" if added else "列表中已有全部模型",
-                parent=parent,
-                duration=3000,
-                position=InfoBarPosition.BOTTOM,
-            )
-        except Exception:
-            pass
+            self._notify("info", "未获取到模型", "接口返回为空，请检查供应商配置", 3000)
+        else:
+            detail = f"新增 {added} 个模型，已置顶" if added else "列表中已有全部模型"
+            self._notify("success", "已获取", detail, 3000)
 
     def _apply_fetched(self, models: list, mode: str = "replace"):
         """兼容入口：把拉取结果写入主列表（旧三选弹窗的合并/替换语义）。
@@ -987,29 +697,18 @@ class ProviderEditCard(QWidget):
         new_list = list(models or [])
         if mode == "merge":
             existing = self.modelListEditor.get_models()
-            new_list = existing + [m for m in new_list if m not in existing]
+            new_list = list(dict.fromkeys(existing + new_list))
         self.modelListEditor.set_models(provider_profiles.recent_models(new_list, self.provider_info.get("模型名称")))
 
     def _on_fetch_failed(self, reason: str = ""):
         """获取失败（主线程）；reason 为插件抛出的原因，空串走通用提示"""
         if self._disposed:
             return
-        self.fetchBtn.setEnabled(True)
         # 失败状态同样随保存携带（供列表行状态点显示红/灰点）
         from ....dependencies import model_discovery
 
         self._fetch_meta = {"ts": model_discovery.now_ts_str(), "status": model_discovery.STATUS_UNREACHABLE}
-        from ....qt.info_bar import InfoBar
-        from ...tab_manager_window import TabManagerWindow
-
-        parent = TabManagerWindow.get_instance() or self.window()
-        InfoBar.error(
-            "失败",
-            reason[:150] if reason else "获取模型列表失败，请检查配置",
-            parent=parent,
-            duration=5000,
-            position=InfoBarPosition.BOTTOM,
-        )
+        self._notify("error", "失败", reason[:150] if reason else "获取模型列表失败，请检查配置", 5000)
 
     def _on_manage_models(self):
         """（已废弃）旧「编辑列表」按钮的展开/收起逻辑。
@@ -1030,11 +729,14 @@ class ProviderEditCard(QWidget):
         """
         from ....dependencies import provider_save_plan
 
+        if self._fetch_running:
+            self._notify("info", "尚未保存", "正在获取模型列表，请等列表更新后再保存。", 3000)
+            return
         if self._login_running:
-            self._login_status.setText("尚未收到授权结果，未保存。请等待授权成功，或点击「中止」。")
+            self._set_login_result("尚未收到授权结果，未保存。请等待授权成功，或点击「中止」。")
             return
 
-        provider_name = self.nameCombo.currentText() if self.is_new else self.provider_name
+        provider_name = self._provider_def_name()
         # 单一数据源：编辑器（「模型列表」= 全部行；「模型关闭列表」= 关开关的行）
         current_models = self.modelListEditor.get_models()
         disabled_models = self.modelListEditor.get_disabled_models()
@@ -1070,36 +772,7 @@ class ProviderEditCard(QWidget):
             disabled_models=disabled_models,
         )
 
-        if plan["confirm_clear"]:
-            # 用户清空了列表但旧列表非空：确认后才允许存空（旧逻辑会静默恢复旧数据）
-            from ...common_dialogs import ConfirmDialog
-            from ...tab_manager_window import TabManagerWindow
-
-            parent = TabManagerWindow.get_instance() or self.window()
-            dialog = ConfirmDialog(
-                title="清空模型列表",
-                content="模型列表已清空。保存后该供应商将没有可选模型，确定继续？",
-                confirm_text="清空并保存",
-                cancel_text="返回修改",
-                parent=parent,
-            )
-            confirmed = {}
-            dialog.confirmed.connect(lambda: confirmed.update(yes=True))
-            dialog.exec_()
-            if not confirmed.get("yes"):
-                return
-
-        if not self.is_new and self._login_key:
-            try:
-                recover_provider_login(provider_name, self._original_info, plan["payload"], self._login_key)
-            except Exception as exc:
-                from ....qt.info_bar import InfoBar
-
-                logger.warning(f"保存授权失败（{type(exc).__name__}）")
-                InfoBar.error("未保存", "无法更新本机授权，请检查存储后重试。", parent=self.window())
-                return
-        self.provider_info = plan["payload"]
-        self.saved.emit(provider_name, self.provider_info)
+        self._save_plan(provider_name, plan)
 
     def _on_cancel(self):
         """取消"""

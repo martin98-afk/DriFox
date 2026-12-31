@@ -10,6 +10,7 @@ import pytest
 
 from plugins.extension_host.registries.contribution_registry import ContributionRegistry
 from plugins.storage_backend.store.file_operation_repository import FileOperationRepository
+from tests.widgets.history_web_harness import history as history
 from tests.widgets.test_history_pinned_split import _load_module
 
 pytestmark = pytest.mark.perf
@@ -45,34 +46,40 @@ def test_plugin_contributions():
     assert sources[-1][0][0] == "plugin-000"
 
 
-def test_history_queues(qtbot):
-    card = _load_module().HistoryCard()
-    qtbot.addWidget(card)
+def test_history_queues(history):
+    """同样验证 6000 条记录的首屏工作量。虚拟列表只挂载视口和预留行。"""
     today = date.today()
     rows = [
-        {"session_id": str(i), "path": str(i), "last_time": f"{today - timedelta(days=i % 28)} 12:00:00"}
+        {"session_id": str(i), "path": f"{i}.jsonl.zst", "last_time": f"{today - timedelta(days=i % 28)} 12:00:00"}
         for i in range(6000)
     ]
-    card._archived_sessions = rows
-    card._all_history = rows
+    history.page._preferences["layout"] = "merged"
+    history.records[:] = rows
+    history.js("host.clientHeight=960")
 
     def prepare():
-        card._render_queue = []
-        card._prepare_archived_render_queue()
-        return card._render_queue, card._remaining_count
+        history.page._rows_cache = None
+        data = history.page._data()
+        # 每次送一份新快照，模拟首次绘制的完整数据投影。
+        history.js("state.rev=undefined")
+        history.emit("data", data)
+        return history.js("""(() => {
+            const rows = nodes().filter(n=>n._item.kind===state.tab);
+            const first = rows.slice(0,30).map(n=>n._item.id);
+            return [first,state.rows.length-first.length,rows.length,list.isVirtual()];
+        })()""")
 
-    queue, remaining = _measure("6000 archived, first page", prepare)
-    assert remaining == 5970 and sum(item[0] == "archived" for item in queue) == 30
+    history.page._tab = "archived"
+    first, remaining, mounted, virtual = _measure("6000 archived, first page", prepare)
+    assert first == [f"{i}.jsonl.zst" for i in range(30)]
+    assert virtual and remaining == 5970 and 30 <= mounted <= 36
+
+    history.page._tab = "history"
     for i, row in enumerate(rows):
         row["last_time"] = f"{today - timedelta(days=i % 7)} 12:00:00"
-
-    def history():
-        card._render_queue = []
-        card._prepare_history_render_queue()
-        return card._render_queue, card._remaining_count
-
-    queue, remaining = _measure("6000 recent, first page", history)
-    assert remaining == 5970 and sum(item[0] == "session" for item in queue) == 30
+    first, remaining, mounted, virtual = _measure("6000 recent, first page", prepare)
+    assert first == [str(i) for i in range(30)]
+    assert virtual and remaining == 5970 and 30 <= mounted <= 36
 
 
 @pytest.mark.parametrize("count", [1, 200])
@@ -144,7 +151,6 @@ def test_web_compressed_archive(tmp_path, monkeypatch, qapp):
 
 
 def test_native_pinyin(qapp):
-    pytest.importorskip("pypinyin")
     match = _load_module()._matches_search
     rows = [{"title": f"历史记录{i}", "preview": "查找项目文件与代码", "session_id": str(i)} for i in range(180)]
 

@@ -224,17 +224,17 @@ def test_restore_input_skips_missing_files(qapp, monkeypatch):
     inst.input_area.convert_placeholders_to_mentions.assert_called_once_with([r"D:\alive"])
 
 
-def test_restore_input_fallback_without_metadata(qapp):
+def test_restore_input_fallback_without_metadata(qapp, monkeypatch):
     """旧消息无标记 → 降级纯文本回填（旧行为）"""
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
-    import plugins.qt_frontend.main_widget as mw
+    from tests.main_window_source import method_module
 
     inst = _make_undo_instance()
     card = MagicMock()
-    with pytest.MonkeyPatch.context() as m:
-        m.setattr(mw, "restore_input_from_card", MagicMock())
-        OpenAIChatToolWindow._restore_input_after_undo(inst, card)
-        mw.restore_input_from_card.assert_called_once_with(inst.input_area, card)
+    restore = MagicMock()
+    monkeypatch.setattr(method_module("_restore_input_after_undo"), "restore_input_from_card", restore)
+    OpenAIChatToolWindow._restore_input_after_undo(inst, card)
+    restore.assert_called_once_with(inst.input_area, card)
     inst._rebuild_attachment_chips.assert_not_called()
 
 

@@ -961,6 +961,7 @@ function showSessionPreview() {
     const row = {id:item.id, title:item.title, project:item.project, state:item.state,
         desc:item.desc || '', time:item.meta || '',
         role:item.kind === 'member' ? '团队成员' : item.team ? '团队' : item.kind === 'archived' ? '已归档' : ''};
+    if (item.team && item.rounds != null) row.role += ' · ' + item.rounds + '轮';
     drifox.rpc('session_preview', {row, top, bottom}).catch(report);
 }
 function scheduleSessionPreview(node) {
@@ -2369,7 +2370,8 @@ drifox.on('menu-choice', ({id,index}) => {
 });
 
 function settingsMenu(anchor) {
-    const allClosed = state.projects.every(p => prefs.folded.includes(p));
+    const folded = new Set(prefs.folded);
+    const allClosed = state.projects.every(p => folded.has(p));
     const sorting = [['recent','最近对话'],['oldest','最早对话'],['title','按标题']];
     menu(anchor,[
         createSectionItem([], 'projects'),
@@ -2404,10 +2406,11 @@ function pinSortMenu(anchor) {
 function markReadItems(project, section) {
     const ids = [];
     const scope = project ?? state.filter;
+    const hidden = scope === state.filterAll ? new Set(prefs.hidden) : null;
     for (const row of state.rows) {
         if (!row.unread || archiving.has(row.id)) continue;
         if (section && (placements.get(row.id) || placements.get(projectKey(row.project))) !== section) continue;
-        if (scope === state.filterAll ? prefs.hidden.includes(row.project) : row.project !== scope) continue;
+        if (hidden ? hidden.has(row.project) : row.project !== scope) continue;
         for (const entry of [row, ...row.members]) {
             if (entry.unread && entry.session_id) ids.push(entry.session_id);
         }

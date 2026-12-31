@@ -28,17 +28,15 @@ def test_providers_describe_missing_default_model(monkeypatch, capsys):
         llm_saved_providers=SimpleNamespace(value={}),
         llm_selected_model=SimpleNamespace(value=""),
     )
-    providers = {"custom": SimpleNamespace(default_model=""), "local": SimpleNamespace(default_model="demo")}
-    registry = SimpleNamespace(names=providers.keys, get=providers.get)
+    providers = [SimpleNamespace(name="local", default_model="demo"), SimpleNamespace(name="custom", default_model="")]
+    catalog = SimpleNamespace(all=Mock(return_value=providers))
     monkeypatch.setattr(dependencies, "base_settings", lambda: settings)
-    monkeypatch.setattr(
-        dependencies,
-        "provider_registry",
-        SimpleNamespace(ProviderRegistry=SimpleNamespace(get_instance=lambda: registry)),
-    )
+    monkeypatch.setattr(dependencies, "provider_catalog", catalog)
 
     entry._run_providers(SimpleNamespace(json=False))
 
     output = capsys.readouterr().out
     assert "未设默认模型" in output and "()" not in output
     assert "(demo)" in output
+    assert output.index("custom") < output.index("local")
+    catalog.all.assert_called_once_with()

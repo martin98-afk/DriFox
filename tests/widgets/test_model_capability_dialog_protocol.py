@@ -21,6 +21,9 @@ def dialog_parent(qapp):
 def overrides(monkeypatch):
     """替换 Settings.llm_model_overrides 为可控假条目，测试后自动还原"""
     from plugins.foundation.utils.config import Settings
+    from plugins.model_backend.registries import transport_registry
+
+    monkeypatch.setattr(transport_registry, "_instance", transport_registry.TransportRegistry())
 
     class _FakeItem:
         def __init__(self, value):

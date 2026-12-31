@@ -111,10 +111,10 @@ class _Cleanup:
         self.waiter = None
 
     async def __call__(self):
-        if self.owner is None:
+        run = self.owner
+        if run is None:
             return
         if not self.running:
-            run = self.owner
             # 从逆序栈移入任务表。卸载会等待这些任务，不会强行取消清理器。
             options: dict[str, Any] = {"eager_start": False}
             task = asyncio.create_task(self.drain(), **options)
@@ -129,13 +129,20 @@ class _Cleanup:
         elif self.waiter is None:
             # 卸载正在原地清理时，只有并发等待者才需要额外的 Future。
             self.waiter = asyncio.get_running_loop().create_future()
-        await asyncio.shield(self.waiter)
+        if (error := await asyncio.shield(self.waiter)) is not None:
+            run.stack.pop(self, None)
+            raise error
 
     async def drain(self):
         self.running = asyncio.current_task()
         try:
             await invoke(self.callback)
         except BaseException as exc:
+            # 卸载中提前释放时仍在逆序栈上。等待者若已取消，由卸载方接收失败。
+            owner = self.owner
+            if owner is not None and self in owner.stack and isinstance(exc, (Exception, asyncio.CancelledError)):
+                owner.stack[self] = exc
+                return exc
             if self.waiter is not None and self.waiter is not self.running:
                 self.waiter.set_exception(exc)
                 self.waiter.exception()
@@ -154,7 +161,7 @@ class Execution:
         self.ctx = ctx
         self.signal = asyncio.Event()
         self.tasks = {}
-        self.stack: dict[_Cleanup, None] = {}
+        self.stack: dict[_Cleanup, BaseException | None] = {}
         self.batch: Any = None
         self.errors = []
         self.dependencies = set()
@@ -170,16 +177,21 @@ class Execution:
                     source.dependents.add(self)
 
     def task(self, work, *, cancel=True):
+        # 工厂和立即启动的协程都可能重入卸载。前者返回的协程尚可关闭，后者需取消任务。
+        if callable(work) and not self.signal.is_set():
+            work = work()
         if self.signal.is_set():
             if inspect.iscoroutine(work):
                 work.close()
             raise RuntimeError("插件正在卸载")
-        coroutine = work() if callable(work) else work
-        if not inspect.iscoroutine(coroutine):
+        if not inspect.iscoroutine(work):
             raise TypeError("task 需要协程或返回协程的函数")
-        task = asyncio.create_task(coroutine)
+        task = asyncio.create_task(work)
         self.tasks[task] = bool(cancel)
         task.add_done_callback(self._done)
+        if self.ctx is None or self.signal.is_set():
+            task.cancel()
+            raise RuntimeError("插件已卸载")
         if sys.platform == "darwin" and self.ctx._scope.pending_setups is not None:
             wake_ready(task.get_loop())
         return task
@@ -191,7 +203,7 @@ class Execution:
             self.errors.append(error)
 
     def register(self, cleanup):
-        if self.ctx.closed:
+        if self.ctx is None or self.ctx.closed:
             raise RuntimeError("插件已卸载")
         if not callable(cleanup):
             raise TypeError("异步资源需要可调用的清理函数")
@@ -200,10 +212,13 @@ class Execution:
         return release.__call__
 
     async def close(self):
+        ctx = self.ctx
+        if ctx is None:
+            return
         self.signal.set()
         try:
             if self.batch is not None and any(s.publications for s in self.batch.scopes):
-                self.batch.withdraw(self.ctx.registry)
+                self.batch.withdraw(ctx.registry)
             if self.tasks:
                 # 任务已收尾时，不再额外等待一轮。
                 if any(not task.done() for task in self.tasks):
@@ -224,7 +239,9 @@ class Execution:
             failures = []
             while self.stack:
                 try:
-                    item = self.stack.popitem()[0]
+                    item, error = self.stack.popitem()
+                    if error is not None:
+                        raise error
                     if item.running:
                         await item()
                     elif item.owner is not None:
@@ -241,12 +258,14 @@ class Execution:
                 raise ExceptionGroup("插件清理失败", self.errors + failures)
         finally:
             try:
-                if self.ctx._async_forks:
-                    await self.ctx.adispose()
+                if ctx._async_forks:
+                    await ctx.adispose()
                 else:
-                    self.ctx.dispose()
+                    ctx.dispose()
             finally:
-                self.ctx._scope.execution = None
+                ctx._scope.execution = None
+                # 旧上下文仍可读取取消信号，执行对象与清理异常的回溯都不反向持有它。
+                self.ctx = ctx = None
                 for source in self.dependencies:
                     source.dependents.discard(self)
                 self.dependencies.clear()
@@ -285,7 +304,7 @@ class AsyncFork:
         self._watch = self._handle = None
         self._waiters = []
         self._scheduling = False
-        self._driver = self._loading = self._active = None
+        self._driver = self._loading = self._active = self._transition_run = None
         self._change = self._applying = None
         self._target = None
         self._disposed = False
@@ -398,8 +417,13 @@ class AsyncFork:
                 return
             ctx = self.parent._child(self.name)
             ctx._scope.source_bindings += self._target
-            trial = ctx._execution = Execution(ctx)
-            retiring = old.batch.scopes if old.batch is not None else (old.ctx._scope,)
+            trial = self._transition_run = ctx._execution = Execution(ctx)
+            if old.batch is not None:
+                retiring = old.batch.scopes
+            elif old.ctx is not None:
+                retiring = (old.ctx._scope,)
+            else:
+                raise RuntimeError("插件已卸载")
             with ctx._registration(retiring=retiring, commit_hook=commit) as batch:
                 trial.batch = batch
                 result = await invoke(self.callback, ctx, change.config)
@@ -422,16 +446,31 @@ class AsyncFork:
                 if epoch != self._epoch and not self._disposed and self._change is None and not change.cancelled:
                     self.config, self._baseline = change.config, change.snapshot
             if trial is not None:
-                retiring_run = old if change.committed else trial
                 try:
-                    await retiring_run.close()
-                    if retiring_run.errors:
-                        raise ExceptionGroup("插件任务失败", retiring_run.errors)
+                    await self._retire(old if change.committed else trial)
                 except Exception as exc:
                     if change.error is None:
                         change.error = exc
                     else:
                         change.error = ExceptionGroup("插件更新与清理均失败", [change.error, exc])
+
+    def _owns_task(self, task):
+        # 试载和退役的任务也由本次挂载等待，不能让它们反向卸载自己或父级。
+        return (
+            task is self._driver
+            or task is self._loading
+            or (self._active is not None and task in self._active.tasks)
+            or (self._transition_run is not None and task in self._transition_run.tasks)
+        )
+
+    async def _retire(self, run, message="插件任务失败"):
+        self._transition_run = run
+        try:
+            await run.close()
+            if run.errors:
+                raise ExceptionGroup(message, run.errors)
+        finally:
+            self._transition_run = None
 
     def _clear_cancel(self):
         assert self._loading is not None
@@ -451,9 +490,7 @@ class AsyncFork:
                 self.status = "unloading"
                 run, self._active = self._active, None
                 try:
-                    await run.close()
-                    if run.errors:
-                        self.error = ExceptionGroup("插件任务失败", run.errors)
+                    await self._retire(run)
                 except Exception as exc:
                     self.error = exc
             if self._disposed:
@@ -496,9 +533,7 @@ class AsyncFork:
                 return
             self._active = None
             try:
-                await run.close()
-                if run.errors:
-                    raise ExceptionGroup("候选插件任务失败", run.errors)
+                await self._retire(run, "候选插件任务失败")
             except Exception as exc:
                 self.error = ExceptionGroup("插件初始化与回滚均失败", [self.error, exc])
             if epoch == self._epoch:
@@ -523,7 +558,9 @@ class AsyncFork:
     async def settle(self) -> str:
         while self._driver is not None:
             current = self._driver
-            if current is asyncio.current_task():
+            task = asyncio.current_task()
+            run = self._transition_run
+            if current is task or (run is not None and run.signal.is_set() and task in run.tasks):
                 raise RuntimeError("插件不能等待自身的生命周期")
             if not current.done():
                 waiter = self._loop.create_future()
@@ -574,40 +611,66 @@ class AsyncFork:
             raise RuntimeError("插件已卸载")
         self._revision += 1
         revision = self._revision
-        decided = asyncio.Event()
-        validator = self._loop.create_task(invoke(self._validate, config)) if self._validate else None
-        self._updates[revision] = validator, decided
+        # 验证器可能由任务工厂立即执行并触发更新。先占位，保证字典按版本号排序。
+        self._updates[revision] = None, None
         try:
-            if validator is not None:
+            if self._validate is not None:
+                validator = self._loop.create_task(invoke(self._validate, config))
+                self._updates[revision] = validator, self._updates[revision][1]
+                if self._disposed or self._accepted > revision:
+                    validator.cancel()
                 try:
                     config = await validator
                 except asyncio.CancelledError:
                     if not self._disposed and self._accepted < revision:
                         raise
-            while self._updates and (latest := max(self._updates)) > revision:
-                await self._updates[latest][1].wait()
+            # 已被取代的请求不再等待其他验证。只有重叠更新才需要分配事件。
+            while (
+                not self._disposed
+                and self._accepted < revision
+                and (latest := next(reversed(self._updates))) > revision
+            ):
+                task, decided = self._updates[latest]
+                if decided is None:
+                    decided = asyncio.Event()
+                    self._updates[latest] = task, decided
+                await decided.wait()
             if self._disposed:
                 raise RuntimeError("插件已卸载")
             if self._accepted > revision:
                 raise UpdateSupersededError("已有更晚的有效配置")
-            self._accepted = revision
-            for number, (task, _) in self._updates.items():
-                if number < revision and task is not None:
+            # 旧验证器可能仍在 finally 内释放资源，后续配置不能再次打断它。
+            previous, self._accepted = self._accepted, revision
+            for number, (task, decided) in reversed(self._updates.items()):
+                if number <= previous:
+                    break
+                if number == revision:
+                    continue
+                if task is not None:
                     task.cancel()
+                if decided is not None:
+                    decided.set()
             snapshot = _config_snapshot(config)
             changed = _changed_keys(self._baseline, config)
             if changed == set() and self.status not in ("failed", "updating"):
                 return self.status
             change = None
-            if self.status in ("active", "updating") and self._active is not None and not self._active.signal.is_set():
-                callbacks = self._active.ctx._accept_callbacks(changed)
+            active = self._active
+            if (
+                self.status in ("active", "updating")
+                and active is not None
+                and not active.signal.is_set()
+                and active.ctx is not None
+            ):
+                callbacks = active.ctx._accept_callbacks(changed)
                 change = _Change(callbacks, config, snapshot)
             else:
                 self.config, self._baseline = config, snapshot
             self._request(self._target, change)
         finally:
-            del self._updates[revision]
-            decided.set()
+            _, decided = self._updates.pop(revision)
+            if decided is not None:
+                decided.set()
         try:
             status = await self.settle()
         except asyncio.CancelledError:
@@ -632,7 +695,7 @@ class AsyncFork:
             self._notify(None)
 
     async def dispose(self) -> None:
-        if self._active is not None and asyncio.current_task() in self._active.tasks:
+        if self._owns_task(asyncio.current_task()):
             raise RuntimeError("受管任务不能等待自身卸载")
         self._detach()
         await self.settle()

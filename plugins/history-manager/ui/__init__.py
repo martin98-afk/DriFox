@@ -38,6 +38,9 @@ class HistoryService:
         return self._page_factory(parent, context)
 
     def bind_page(self, page) -> None:
+        # 页面销毁时立即移除缓存引用，不等待用户下次打开侧栏。
+        if page not in self._pages and (destroyed := getattr(page, "destroyed", None)) is not None:
+            destroyed.connect(self._live_pages)
         self._page = page
         self._pages = [p for p in self._pages if p is not page]
         self._pages.append(page)
@@ -55,15 +58,15 @@ class HistoryService:
                 pass
             live.append(page)
         self._pages = live
+        if self._page not in live:
+            self._page = live[0] if live else None
         return live
 
     @property
     def page(self):
         """主页面：优先首个存活页面（侧栏嵌入页先于浮动卡页创建）。"""
-        live = self._live_pages()
-        if self._page is not None and self._page in live:
-            return self._page
-        return live[0] if live else None
+        self._live_pages()
+        return self._page
 
     @staticmethod
     def sidebar_script() -> str:

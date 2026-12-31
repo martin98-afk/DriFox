@@ -27,6 +27,14 @@ from .simple_hover_tooltip import _PREVIEW_MAX_SIDE, load_preview_image
 _pool: QThreadPool | None = None
 
 
+def _file_stamp(path):
+    try:
+        stat = os.stat(path)
+        return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+    except OSError:
+        return None
+
+
 class _PreviewRead(QObject):
     ready = pyqtSignal(object, object)
 
@@ -59,6 +67,8 @@ class _PreviewRead(QObject):
             else:
                 image = load_preview_image(self.path)
             if not self.cancelled:
+                # 文件可能在排队或解码期间被替换。后台校验版本，避免缓存旧图。
+                self.stamp = _file_stamp(self.path)
                 self.ready.emit(self, image)
 
 
@@ -94,11 +104,7 @@ class AttachmentPreview(QLabel):
         return f"drifox.attachment:{self._stamp}:{self._path}"
 
     def refresh(self, *, force=False):
-        try:
-            stat = os.stat(self._path)
-            stamp = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
-        except OSError:
-            stamp = None
+        stamp = _file_stamp(self._path)
         if stamp == self._stamp and not force:
             return
         self._cancel()
@@ -128,7 +134,12 @@ class AttachmentPreview(QLabel):
         if job is not self._job:
             return
         self._job = None
+        if getattr(job, "stamp", self._stamp) != self._stamp:
+            self._stamp = None
+            self.refresh()
+            return
         if image is None or image.isNull():
+            self._stamp = None  # 临时读失败后仍可刷新相同版本
             return
         pixmap = QPixmap.fromImage(image)
         QPixmapCache.insert(self._cache_key(), pixmap)

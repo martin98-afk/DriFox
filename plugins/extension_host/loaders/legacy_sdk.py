@@ -65,11 +65,11 @@ def _store(owner):
 
 def _select(get_instance, *members, owner=None, aliases=None):
     """旧调用只取得实际使用的操作，不再交出完整的可写宿主单例。"""
-    aliases = aliases or {}
+    renames = aliases or {}
 
     class View:
         def __getattr__(self, key):
-            name = aliases.get(key, key)
+            name = renames.get(key, key)
             if name not in members:
                 raise AttributeError(key)
             value = getattr(get_instance(), name)
@@ -184,9 +184,9 @@ def _importer(directory, original, consumer):
         if not level and isinstance(name, str) and name.startswith("app."):
             path = name[4:]
             module = ModuleType(name)
-            module.__getattr__ = lambda key: _member(owner, path, key)
+            module.__dict__["__getattr__"] = lambda key: _member(owner, path, key)
             if path == "plugins.sdk":
-                module.__all__ = sdk.__all__
+                module.__dict__["__all__"] = sdk.__all__
             if not fromlist:
                 if path == "plugins.sdk":
                     return SimpleNamespace(plugins=SimpleNamespace(sdk=module))
@@ -280,11 +280,24 @@ class _Helpers:
         """跟随辅助包之间的导入。只把名称快照交给文件监听器，不持有入口或插件对象。"""
         with self.lock:
             edges = self.consumers.get(directory, {})
-            return {key: self._dependents(edges, key) & KNOWN_COMPONENTS for key in edges}
+            if len(edges) < 2:
+                # 没有其它辅助包，只有直接依赖。
+                return {source: consumers & KNOWN_COMPONENTS for source, consumers in edges.items()}
+            # 从实际消费组件逆向访问各自的依赖。长链和环中的每条边每个组件只访问一次。
+            imports = {}
+            routes = {source: set() for source in edges}
+            for source, consumers in edges.items():
+                for consumer in consumers:
+                    imports.setdefault(consumer, []).append(source)
+            for component in KNOWN_COMPONENTS.intersection(imports):
+                for source in self._dependents(imports, (component,)):
+                    if source in routes:
+                        routes[source].add(component)
+            return routes
 
     @staticmethod
-    def _dependents(edges, source):
-        seen, todo = set(), [source]
+    def _dependents(edges, sources):
+        seen, todo = set(), list(sources)
         while todo:
             current = todo.pop()
             if current not in seen:
@@ -366,9 +379,8 @@ class _Helpers:
         with self.lock:
             edges = self.consumers.get(directory, {})
             members = self.members.get(directory, {})
-            targets = set(members) if release else set()
-            for source in changed:
-                targets.update(self._dependents(edges, source))
+            # 一批文件共用已访问集合，避免为每个变化都重走整条依赖链。
+            targets = set(members) if release else self._dependents(edges, changed)
             for source in targets:
                 if not release and source in self.explicit.get(directory, ()):
                     # 宿主已按清单清理子模块。自动推导不能扩大范围并清掉持有业务状态的父包。

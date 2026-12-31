@@ -86,14 +86,11 @@ def save_or_archive_session(
     if isinstance(getattr(session, "metadata", None), dict):
         save_kwargs["metadata"] = metadata_for(session)
 
-    if target_session_id:
-        if history_manager.update_session_by_id(target_session_id, session.messages, **save_kwargs):
-            return target_session_id
-        history_manager.save_session(session.messages, session_id=target_session_id, **save_kwargs)
+    if target_session_id and history_manager.update_session_by_id(target_session_id, session.messages, **save_kwargs):
         return target_session_id
-    # 无任何可用 id（理论不可达）：交给 history_manager 生成新 id
-    history_manager.save_session(session.messages, session_id=None, **save_kwargs)
-    return getattr(session, "session_id", "") or ""
+    if history_manager.save_session(session.messages, session_id=target_session_id or None, **save_kwargs) is False:
+        raise OSError("截断后的会话未能保存")
+    return target_session_id or getattr(session, "session_id", "") or ""
 
 
 def truncate_and_remove_round(session, round_index, round_ranges, remove_cards_func=None) -> tuple:
@@ -180,8 +177,8 @@ def restore(history, session, sid, project, worktree):
         "metadata": metadata_for(session),
     }
     created = not history.update_session_by_id(target, session.messages, **fields)
-    if created:
-        history.save_session(
-            session.messages, session_id=target, project=project_for(history, target, project, session), **fields
-        )
+    if created and history.save_session(
+        session.messages, session_id=target, project=project_for(history, target, project, session), **fields
+    ) is False:
+        raise OSError("恢复的会话未能保存")
     return target, created

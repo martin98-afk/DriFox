@@ -19,6 +19,8 @@ import pytest
 from plugins.session_backend.services.clients import by_scope
 from PyQt5.QtCore import QObject, pyqtSignal
 
+from tests.main_window_source import method_module
+
 pytestmark = pytest.mark.ui
 
 
@@ -508,7 +510,7 @@ def test_team_restore_reuses_original_run_and_members(ui_app, qtbot, tmp_path, m
         assert not tmgr.get_members(run_id=run_id)
         assert mw._team_run_id == ""
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar"):
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             mw._on_team_restore_requested(run_id)
         qtbot.wait(250)
 
@@ -695,7 +697,7 @@ def test_team_restore_keeps_member_model_over_stale_runner(ui_app, qtbot, tmp_pa
 
         by_scope(mw._window_id).backend._session_runners[by_agent["plan"]] = _BusyRunner(old_plan)
 
-        with patch("plugins.qt_frontend.main_widget.InfoBar"):
+        with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
             mw._on_team_restore_requested(run_id)
         qtbot.wait(250)
 

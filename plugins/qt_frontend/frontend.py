@@ -138,6 +138,13 @@ def reload_themes():
         theme_manager.reload()
 
 
+def clear_render_caches():
+    if available():
+        from .utils.memory_governor import _cleanup_global_lru_caches
+
+        _cleanup_global_lru_caches(include_tokens=False)
+
+
 def refresh_theme():
     if available():
         from .utils.theme_manager import theme_manager

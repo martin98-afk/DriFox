@@ -661,19 +661,20 @@ def test_history_rail_first_question_then_scroll_to_middle(ui_app, qtbot):
 
 
 def test_hidden_timeline_builds_current_session_when_shown(ui_app, qtbot, monkeypatch):
-    from plugins.qt_frontend import main_widget
+    from tests.main_window_source import method_module
 
     mw = ui_app["chat_window"]
     preview = mw.node_preview
     preview.hide()
     built = []
-    build = main_widget.build_node_preview_from_session
+    navigation = method_module("_update_node_preview")
+    build = navigation.build_node_preview_from_session
 
     def record_build(session, *args, **kwargs):
         built.append(session.session_id)
         return build(session, *args, **kwargs)
 
-    monkeypatch.setattr(main_widget, "build_node_preview_from_session", record_build)
+    monkeypatch.setattr(navigation, "build_node_preview_from_session", record_build)
     try:
         for rounds in (4, 7):
             sid = _seed_history(mw, _make_messages(rounds, False), f"timeline-{rounds}")

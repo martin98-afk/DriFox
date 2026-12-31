@@ -11,7 +11,7 @@ from types import ModuleType
 from drifox_zero.capabilities import catalog
 from drifox_zero.capabilities.registry import CapabilityRegistry, _ProviderBatch
 from drifox_zero.distribution import bundled, read_system, root, runtime_contracts, surfaces
-from drifox_zero.loaders._entrypoint import call_entry, check_health, execute_entry
+from drifox_zero.loaders._entrypoint import check_health, execute_entry
 from drifox_zero.loaders._source_file import read_source
 
 _lock = RLock()
@@ -25,6 +25,7 @@ class SystemServices:
         self.plugin = plugin
         self.surface = surface
         self.batch = _ProviderBatch()
+        self._submission = None
 
     def register(self, cap_id, provider, *, surface=None, legacy_key="", owner=None):
         surface = surface or self.surface
@@ -40,6 +41,11 @@ class SystemServices:
         if (legacy_key or cap_id, surface) in (self.batch.aliases if legacy_key else self.batch.entries):
             raise ValueError(f"{self.plugin} 重复注册 {legacy_key or cap_id}")
         self.batch.register(cap_id, provider, surface=surface, owner=self.plugin, legacy_key=legacy_key)
+
+    def local_interfaces(self, register):
+        if self._submission is None:
+            raise PermissionError("模块接口只能在登记事务中发布")
+        return self._submission.local_interfaces(self.plugin, register)
 
     def interface(self, action, factory):
         """只导出具名成员。每一代只初始化一次，工厂不得返回完整实现模块。"""
@@ -166,7 +172,9 @@ def _prepare(module, name, surface, batches=None):
 
         contribute(module, context, batches or {}, CapabilityRegistry.get_instance())
     else:
-        call_entry(module.register_system, context)
+        from .contributions import publish_services
+
+        publish_services(module, context)
         if (
             surface == "runtime"
             and (port := spec.get("registration_port"))

@@ -787,6 +787,24 @@ def test_tool_loop_updates_without_hover_or_body_and_stops_reading(qtbot, regist
     assert label.text() == "9.0 t/s  72 tok"
 
 
+def test_reported_live_usage_overrides_text_estimate(qtbot):
+    from importlib import import_module
+
+    plugin = import_module("plugins.runtime-insights.ui").Insights({})
+    card = _card(qtbot)
+    ctx = dict(card=card, streaming=True, live_text="x" * 8000, live_gen_s=2, completed_tools=0)
+    plugin.sample(ctx)
+    plugin.samples[card].record = dict(
+        status="running",
+        context=dict(request_output_tokens=60, output_tokens=75, timed_tokens=75, generation_ms=1500,
+                     measured_input_tokens=14000),
+    )
+    for size in (8000, 16000):
+        stats = plugin.sample(dict(ctx, live_text="x" * size))
+        assert stats["speed"] == "50.0" and stats["output"] == "75"
+        assert stats["context"] == 14000 and not stats["projected"]
+
+
 def test_runtime_subscription_updates_visible_card_and_ignores_stale_snapshot(qtbot):
     from importlib import import_module
 

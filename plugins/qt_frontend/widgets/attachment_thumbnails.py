@@ -4,9 +4,6 @@ from typing import cast
 
 from loguru import logger
 from PyQt5.QtCore import (
-    QBuffer,
-    QByteArray,
-    QIODevice,
     QObject,
     QRectF,
     QSize,
@@ -15,7 +12,7 @@ from PyQt5.QtCore import (
     pyqtBoundSignal,
     pyqtSignal,
 )
-from PyQt5.QtGui import QImage, QImageReader, QPainter, QPainterPath, QPixmap
+from PyQt5.QtGui import QImage, QPainter, QPainterPath, QPixmap
 from PyQt5.QtWidgets import QLabel
 
 from ..utils.design_tokens import ControlMetrics
@@ -24,24 +21,27 @@ from .attachment_preview import paint_preview_focus
 from .card_viewers import iter_image_attachment_sources
 
 _pool: QThreadPool | None = None
+_HEIGHT = 80
+_MAX_WIDTH = 180
+
+
+def _visible_strip(image: QImage) -> QImage:
+    # 缩略图始终居中。对称裁掉不可见区域，保留双线性插值所需的边缘采样点。
+    trim = (image.width() - image.height() * _MAX_WIDTH // _HEIGHT - 4) // 2
+    return image.copy(trim, 0, image.width() - 2 * trim, image.height()) if trim > 0 else image
 
 
 def _read_thumbnail(source, data_uri, dpr: float) -> QImage:
-    if source:
-        reader = QImageReader(source)
-    else:
-        encoded = data_uri.split("base64,", 1)[-1]
-        buffer = QBuffer()
-        buffer.setData(QByteArray.fromBase64(encoded.encode("ascii")))
-        buffer.open(QIODevice.OpenModeFlag.ReadOnly)
-        reader = QImageReader(buffer)
-    height = max(1, int(80 * dpr))
-    size = reader.size()
-    if size.isValid() and size.height() > height:
-        reader.setScaledSize(QSize(max(1, round(size.width() * height / size.height())), height))
-    image = reader.read()
+    from .image_gallery import read_preview_image
+
+    height = max(1, int(_HEIGHT * dpr))
+    image = read_preview_image(source, data_uri, thumbnail_height=height)
     if not image.isNull() and image.height() != height:
+        # 一像素高的分隔线直接放大会生成数十万像素宽的中间图，超过 Qt 光栅坐标范围。
+        if image.width() * height > 32767 * image.height():
+            image = _visible_strip(image)
         image = image.scaledToHeight(height, Qt.TransformationMode.SmoothTransformation)
+    image = _visible_strip(image)
     image.setDevicePixelRatio(dpr)
     return image
 
@@ -56,7 +56,7 @@ class SentThumbnail(QLabel):
         self._source = source
         self._data_uri = data_uri
         self.setPixmap(QPixmap.fromImage(image))
-        self.setFixedHeight(80)
+        self.setFixedHeight(_HEIGHT)
         self.setToolTip(label)
         self.setAccessibleName(f"预览图片 {label}")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -65,10 +65,10 @@ class SentThumbnail(QLabel):
         self._pressed = False
 
     def sizeHint(self):
-        return QSize(max(40, min(180, super().sizeHint().width())), 80)
+        return QSize(max(40, min(_MAX_WIDTH, super().sizeHint().width())), _HEIGHT)
 
     def minimumSizeHint(self):
-        return QSize(1, 80)
+        return QSize(1, _HEIGHT)
 
     def set_width_limit(self, width):
         if self.maximumWidth() != width:

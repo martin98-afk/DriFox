@@ -76,11 +76,8 @@ def _caps(cap_id):
 
 
 def _open_dialog(dlg) -> int:
-    """统一弹窗入口：直接 exec_（对齐 plugin-marketplace 模式，零几何干预）。
-
-    ⚠ 不要对 MaskDialog 做 setGeometry / widget.move：MaskDialogBase 的
-    _hBox 布局是卡片位置的权威，手动干预会与布局互相覆盖导致卡片漂移。
-    """
+    """单次弹窗不随主窗口长期保留，退出后释放正文及其子控件。"""
+    dlg.finished.connect(dlg.deleteLater)
     return dlg.exec_()
 
 
@@ -618,7 +615,6 @@ class AssistantCardWidget(QWidget):
             self._memory.set_limits(a.global_memory_max_chars, a.project_memory_max_chars)
             self._apply_memory_sections(aid_capture)
             self._memory.set_tone_ratio(mgr.memory_tone_ratio(aid_capture))
-            self._memory.set_section_quotas(mgr.memory_section_quotas(aid_capture))
             self._pinned.reload_pins(mgr.read_pinned(aid_capture))
             self._refresh_memory(aid_capture)
             self._experience.set_enabled(a.experience_enabled)
@@ -627,30 +623,23 @@ class AssistantCardWidget(QWidget):
 
         QTimer.singleShot(0, _do_bind)
 
-    def _memory_status(self, aid: str) -> str:
-        """记忆用量摘要：上限内联（全局 1469/4000），不含健康段（后者单独给）。"""
+    def _refresh_memory(self, aid: str) -> None:
+        """一次读取状态和健康数据。全局用量仍按当前 Markdown 视图显示。"""
         try:
             wd = self._mgr._current_workdir(self._ctx_caps_pool())
-            lims = self._mgr.memory_max_chars(aid)
-            g = len((self._mgr.read_global_memory(aid) or "").strip())
-            p = len((self._mgr.read_project_memory(aid, wd) or "").strip()) if wd else 0
-            days = len(self._mgr.list_daily(aid, wd, limit=999)) if wd else 0
-            if not g and not p and not days:
-                return "暂无记忆"
-            parts = [f"全局 {g}/{lims['global']}", f"项目 {p}/{lims['project']}"]
+            g = len(self._mgr.read_global_memory(aid).strip())
+            health = self._mgr.memory_health(aid, wd)
+            usage = health["usage"]
+            p, limit = usage["project"]
+            days = health["daily_days"]
+            parts = [f"全局 {g}/{usage['global'][1]}", f"项目 {p}/{limit}"]
             if days:
                 parts.append(f"日志 {days} 天")
-            return " · ".join(parts)
+            status = " · ".join(parts) if g or p or days else "暂无记忆"
         except Exception:
-            return "暂无记忆"
-
-    def _refresh_memory(self, aid: str) -> None:
-        """记忆状态 + 健康行统一刷新（状态字数 + 健康/漂移）。"""
-        self._memory.set_status(self._memory_status(aid))
-        try:
-            self._memory.set_health(self._mgr.memory_health(aid, self._mgr._current_workdir(self._ctx_caps_pool())))
-        except Exception:
-            self._memory.set_health(None)
+            health, status = None, "暂无记忆"
+        self._memory.set_status(status)
+        self._memory.set_health(health)
 
     def _on_restore_memory(self) -> None:
         if not self._active_aid:
@@ -862,11 +851,9 @@ class AssistantCardWidget(QWidget):
         统一从这里取盘上值，避免各处自己拼参数。
         """
         try:
-            self._memory.set_sections(
-                self._mgr.memory_sections(aid),
-                self._mgr.memory_section_chars(aid),
-                self._mgr.memory_section_quotas(aid),
-            )
+            quotas = self._mgr.memory_section_quotas(aid)
+            self._memory.set_sections(self._mgr.memory_sections(aid), self._mgr.memory_section_chars(aid), quotas)
+            self._memory.set_section_quotas(quotas)
         except Exception as e:
             logger.warning(f"[assistant_hub] 刷新分区卡片失败: {e}")
 
@@ -876,7 +863,6 @@ class AssistantCardWidget(QWidget):
             return
         default = self._mgr.default_memory_sections()
         self._on_memory_sections_changed(default)
-        self._apply_memory_sections(self._active_aid)
 
     def _on_memory_sections_changed(self, sections: list) -> None:
         """分区定义变更：落盘（改名时同步改写 MEMORY.md 旧标题）+ 刷新状态。"""
@@ -895,7 +881,6 @@ class AssistantCardWidget(QWidget):
             self._notify(f"分区已更新（{r.get('count', 0)} 个）")
         # 增删分区会改变同侧平分，卡片角标与标题行摘要都要跟着刷
         self._apply_memory_sections(aid)
-        self._memory.set_section_quotas(self._mgr.memory_section_quotas(aid))
 
     def _on_memory_limits(self, global_chars: int, project_chars: int) -> None:
         """记忆字符上限变更：存助手配置（工具拦截/注入截断即时生效）。"""

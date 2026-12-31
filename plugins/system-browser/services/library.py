@@ -61,15 +61,14 @@ def _ensure_db() -> None:
     """确保数据库文件与表结构存在（线程安全，幂等）"""
     with _lock:
         try:
-            data_dir().mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(_db_path()), timeout=5)
-            conn.executescript(_SCHEMA)
-            # 轻量迁移：旧库补 icon 列（收藏栏 favicon）
-            cols = {row[1] for row in conn.execute("PRAGMA table_info(bookmarks)")}
-            if "icon" not in cols:
-                conn.execute("ALTER TABLE bookmarks ADD COLUMN icon TEXT NOT NULL DEFAULT ''")
-            conn.commit()
-            conn.close()
+            path = _db_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(str(path), timeout=5)) as conn, conn:
+                conn.executescript(_SCHEMA)
+                # 轻量迁移：旧库补 icon 列（收藏栏 favicon）
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(bookmarks)")}
+                if "icon" not in cols:
+                    conn.execute("ALTER TABLE bookmarks ADD COLUMN icon TEXT NOT NULL DEFAULT ''")
         except Exception as e:
             logger.error(f"[browser] 数据库初始化失败: {e}")
 
@@ -81,146 +80,93 @@ def _get_conn() -> sqlite3.Connection:
     return conn
 
 
-def save_password_index(identifier: str, origin: str, username: str) -> bool:
-    """只保存密码管理器的公开索引；密码本身单独进入系统钥匙串。"""
+def _write(label: str, sql: str, params: tuple[str | int, ...] = ()) -> int | None:
+    """事务成功后返回影响行数。零行也算成功，执行或提交失败返回 None。"""
+    _ensure_db()
+    try:
+        with closing(_get_conn()) as conn, conn:
+            return conn.execute(sql, params).rowcount
+    except Exception as e:
+        logger.error(f"[browser] {label}失败: {e}")
+        return None
+
+
+def _query(label: str, sql: str, params: tuple[str | int, ...]) -> List[dict]:
     _ensure_db()
     try:
         with closing(_get_conn()) as conn:
-            with conn:
-                conn.execute(
-                    "INSERT INTO saved_passwords(id, origin, username) VALUES(?, ?, ?) "
-                    "ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, username=excluded.username, "
-                    "updated_at=datetime('now', 'localtime')",
-                    (identifier, origin, username),
-                )
-        return True
+            return [dict(row) for row in conn.execute(sql, params)]
     except Exception as e:
-        logger.error(f"[browser] 保存密码索引失败: {e}")
-        return False
+        logger.error(f"[browser] {label}失败: {e}")
+        return []
+
+
+def save_password_index(identifier: str, origin: str, username: str) -> bool:
+    """只保存密码管理器的公开索引；密码本身单独进入系统钥匙串。"""
+    affected = _write(
+        "保存密码索引",
+        "INSERT INTO saved_passwords(id, origin, username) VALUES(?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, username=excluded.username, "
+        "updated_at=datetime('now', 'localtime')",
+        (identifier, origin, username),
+    )
+    return affected is not None
+
+
+_PASSWORD_INDEX = "SELECT id, origin, username, updated_at FROM saved_passwords"
 
 
 def query_saved_passwords(origin: str | None = None, limit: int = 500) -> List[dict]:
     """列出已保存的站点与用户名，不读取或返回密码。"""
-    _ensure_db()
-    try:
-        with closing(_get_conn()) as conn:
-            if origin:
-                rows = conn.execute(
-                    "SELECT id, origin, username, updated_at FROM saved_passwords "
-                    "WHERE origin=? ORDER BY updated_at DESC LIMIT ?",
-                    (origin, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT id, origin, username, updated_at FROM saved_passwords ORDER BY updated_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
-        return [dict(row) for row in rows]
-    except Exception as e:
-        logger.error(f"[browser] 读取密码索引失败: {e}")
-        return []
+    sql = _PASSWORD_INDEX + (" WHERE origin=?" if origin else "") + " ORDER BY updated_at DESC LIMIT ?"
+    return _query("读取密码索引", sql, (origin, limit) if origin else (limit,))
 
 
 def get_saved_password_index(identifier: str) -> dict | None:
     """按不透明 ID 读取一条不含密码的索引记录。"""
-    _ensure_db()
-    try:
-        with closing(_get_conn()) as conn:
-            row = conn.execute(
-                "SELECT id, origin, username, updated_at FROM saved_passwords WHERE id=?",
-                (identifier,),
-            ).fetchone()
-        return dict(row) if row else None
-    except Exception as e:
-        logger.error(f"[browser] 读取密码索引失败: {e}")
-        return None
+    rows = _query("读取密码索引", _PASSWORD_INDEX + " WHERE id=?", (identifier,))
+    return rows[0] if rows else None
 
 
 def remove_saved_password_index(identifier: str) -> bool:
-    _ensure_db()
-    try:
-        with closing(_get_conn()) as conn:
-            with conn:
-                conn.execute("DELETE FROM saved_passwords WHERE id=?", (identifier,))
-        return True
-    except Exception as e:
-        logger.error(f"[browser] 删除密码索引失败: {e}")
-        return False
-
-
-# ══════════════════════════════════════════════════════════
-# 写操作（同步，快速）
-# ══════════════════════════════════════════════════════════
+    return _write("删除密码索引", "DELETE FROM saved_passwords WHERE id=?", (identifier,)) is not None
 
 
 def add_bookmark(url: str, title: str = "", folder: str = "", icon: str = "") -> bool:
-    """添加/更新收藏（url 为主键，upsert），返回是否成功。
-
-    icon 为 favicon 的 base64 PNG；空值时保留已有图标（避免旧收藏被清空）。
-    """
-    _ensure_db()
-    try:
-        conn = _get_conn()
-        conn.execute(
-            "INSERT INTO bookmarks(url, title, folder, icon) VALUES(?, ?, ?, ?) "
-            "ON CONFLICT(url) DO UPDATE SET title=excluded.title, folder=excluded.folder, "
-            "  icon=CASE WHEN excluded.icon!='' THEN excluded.icon ELSE bookmarks.icon END",
-            (url, title, folder, icon),
-        )
-        conn.commit()
-        conn.close()
-        return True
-    except Exception as e:
-        logger.error(f"[browser] 添加收藏失败: {e}")
-        return False
+    """添加或更新收藏，空图标保留已有 favicon。"""
+    affected = _write(
+        "添加收藏",
+        "INSERT INTO bookmarks(url, title, folder, icon) VALUES(?, ?, ?, ?) "
+        "ON CONFLICT(url) DO UPDATE SET title=excluded.title, folder=excluded.folder, "
+        "icon=CASE WHEN excluded.icon!='' THEN excluded.icon ELSE bookmarks.icon END",
+        (url, title, folder, icon),
+    )
+    return affected is not None
 
 
 def update_bookmark_icon(url: str, icon: str) -> None:
     """回填收藏 favicon（仅当该收藏存在且此前无图标，幂等）"""
-    if not icon:
-        return
-    _ensure_db()
-    try:
-        conn = _get_conn()
-        conn.execute("UPDATE bookmarks SET icon=? WHERE url=? AND icon=''", (icon, url))
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        logger.error(f"[browser] 更新收藏图标失败: {e}")
+    if icon:
+        _write("更新收藏图标", "UPDATE bookmarks SET icon=? WHERE url=? AND icon=''", (icon, url))
 
 
 def remove_bookmark(url: str) -> bool:
-    _ensure_db()
-    try:
-        conn = _get_conn()
-        conn.execute("DELETE FROM bookmarks WHERE url=?", (url,))
-        conn.commit()
-        conn.close()
-        return True
-    except Exception as e:
-        logger.error(f"[browser] 删除收藏失败: {e}")
-        return False
+    return _write("删除收藏", "DELETE FROM bookmarks WHERE url=?", (url,)) is not None
 
 
 def record_history(url: str, title: str = "") -> bool:
     """记录访问历史（url 主键，visit_count 累加），返回实际提交结果。"""
-    if not url or url in ("about:blank",):
+    if not url or url == "about:blank":
         return False
-    _ensure_db()
-    try:
-        with closing(_get_conn()) as conn, conn:
-            conn.execute(
-                "INSERT INTO history(url, title, visited_at) VALUES(?, ?, datetime('now', 'localtime')) "
-                "ON CONFLICT(url) DO UPDATE SET "
-                "  title=CASE WHEN excluded.title!='' THEN excluded.title ELSE history.title END, "
-                "  visited_at=excluded.visited_at, "
-                "  visit_count=history.visit_count + 1",
-                (url, title),
-            )
-        return True
-    except Exception as e:
-        logger.error(f"[browser] 记录历史失败: {e}")
-        return False
+    affected = _write(
+        "记录历史",
+        "INSERT INTO history(url, title, visited_at) VALUES(?, ?, datetime('now', 'localtime')) "
+        "ON CONFLICT(url) DO UPDATE SET "
+        "title=CASE WHEN excluded.title!='' THEN excluded.title ELSE history.title END, "
+        "visited_at=excluded.visited_at, visit_count=history.visit_count + 1",
+        (url, title),
+    )
+    return affected is not None
 
 
 def upsert_download(
@@ -230,58 +176,34 @@ def upsert_download(
     bytes_received: int = 0,
     bytes_total: int = 0,
 ) -> int:
-    """记录下载项，返回 id（url+path 维度 upsert）"""
+    """记录下载项，返回新行 id，失败时返回 0。"""
     _ensure_db()
     try:
-        conn = _get_conn()
-        cur = conn.execute(
-            "INSERT INTO downloads(url, path, state, bytes_received, bytes_total) "
-            "VALUES(?, ?, ?, ?, ?) "
-            "ON CONFLICT(id) DO NOTHING",
-            (url, path, state, bytes_received, bytes_total),
-        )
-        conn.commit()
-        new_id = cur.lastrowid
-        conn.close()
-        return new_id or 0
+        with closing(_get_conn()) as conn, conn:
+            cur = conn.execute(
+                "INSERT INTO downloads(url, path, state, bytes_received, bytes_total) "
+                "VALUES(?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                (url, path, state, bytes_received, bytes_total),
+            )
+            return cur.lastrowid or 0
     except Exception as e:
         logger.error(f"[browser] 记录下载失败: {e}")
         return 0
 
 
 def update_download_state(download_id: int, state: str, bytes_received: int, bytes_total: int) -> None:
-    _ensure_db()
-    try:
-        conn = _get_conn()
-        conn.execute(
-            "UPDATE downloads SET state=?, bytes_received=?, bytes_total=? WHERE id=?",
-            (state, bytes_received, bytes_total, download_id),
-        )
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        logger.error(f"[browser] 更新下载状态失败: {e}")
-
-
-# ══════════════════════════════════════════════════════════
-# 读操作（供 worker / 补全 / 管理面板）
-# ══════════════════════════════════════════════════════════
+    _write(
+        "更新下载状态",
+        "UPDATE downloads SET state=?, bytes_received=?, bytes_total=? WHERE id=?",
+        (state, bytes_received, bytes_total, download_id),
+    )
 
 
 def query_history(limit: int = 200) -> List[dict]:
     """查询历史（按访问时间倒序）"""
-    _ensure_db()
-    try:
-        conn = _get_conn()
-        rows = conn.execute(
-            "SELECT url, title, visited_at, visit_count FROM history ORDER BY visited_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        conn.close()
-        return [dict(r) for r in rows]
-    except Exception as e:
-        logger.error(f"[browser] 查询历史失败: {e}")
-        return []
+    return _query(
+        "查询历史", "SELECT url, title, visited_at, visit_count FROM history ORDER BY visited_at DESC LIMIT ?", (limit,)
+    )
 
 
 def recent_web_pages() -> List[dict]:
@@ -299,83 +221,42 @@ def recent_web_pages() -> List[dict]:
 
 def query_bookmarks(limit: int = 500) -> List[dict]:
     """查询收藏（按创建时间倒序）"""
-    _ensure_db()
-    try:
-        conn = _get_conn()
-        rows = conn.execute(
-            "SELECT url, title, folder, created_at, icon FROM bookmarks ORDER BY created_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        conn.close()
-        return [dict(r) for r in rows]
-    except Exception as e:
-        logger.error(f"[browser] 查询收藏失败: {e}")
-        return []
+    return _query(
+        "查询收藏",
+        "SELECT url, title, folder, created_at, icon FROM bookmarks ORDER BY created_at DESC LIMIT ?",
+        (limit,),
+    )
 
 
 def query_downloads(limit: int = 100) -> List[dict]:
     """查询下载记录（按创建时间倒序）"""
-    _ensure_db()
-    try:
-        conn = _get_conn()
-        rows = conn.execute(
-            "SELECT id, url, path, state, bytes_received, bytes_total, created_at "
-            "FROM downloads ORDER BY created_at DESC, id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        conn.close()
-        return [dict(r) for r in rows]
-    except Exception as e:
-        logger.error(f"[browser] 查询下载失败: {e}")
-        return []
+    return _query(
+        "查询下载记录",
+        "SELECT id, url, path, state, bytes_received, bytes_total, created_at "
+        "FROM downloads ORDER BY created_at DESC, id DESC LIMIT ?",
+        (limit,),
+    )
 
 
 def clear_downloads() -> int:
     """清空下载记录，返回删除条数"""
-    _ensure_db()
-    try:
-        conn = _get_conn()
-        cur = conn.execute("DELETE FROM downloads")
-        conn.commit()
-        n = cur.rowcount
-        conn.close()
-        return n
-    except Exception as e:
-        logger.error(f"[browser] 清空下载失败: {e}")
-        return 0
+    return _write("清空下载", "DELETE FROM downloads") or 0
 
 
 def query_suggestions(limit: int = 50) -> List[Tuple[str, str]]:
-    """地址栏补全数据：历史 + 收藏 合并，按权重排序
-
-    权重 = visit_count（历史）或固定 100（收藏），保证收藏靠前。
-    Returns: [(url, title)]
-    """
+    """按网址合并地址栏补全项。先列最近收藏，再按访问次数补足历史。"""
     _ensure_db()
     try:
-        conn = _get_conn()
-        rows = conn.execute(
-            "SELECT url, title, visit_count FROM history ORDER BY visit_count DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        hist = [(r["url"], r["title"]) for r in rows]
-
-        rows = conn.execute(
-            "SELECT url, title FROM bookmarks ORDER BY created_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        bm = [(r["url"], r["title"]) for r in rows]
-        conn.close()
-
-        # 合并去重（收藏优先）
-        seen = set()
-        merged: List[Tuple[str, str]] = []
-        for url, title in bm + hist:
-            if url in seen or not url:
-                continue
-            seen.add(url)
-            merged.append((url, title))
-        return merged[:limit]
+        merged: dict[str, str] = {}
+        with closing(_get_conn()) as conn:
+            for sql in (
+                "SELECT url, title FROM bookmarks ORDER BY created_at DESC LIMIT ?",
+                "SELECT url, title FROM history ORDER BY visit_count DESC LIMIT ?",
+            ):
+                for url, title in conn.execute(sql, (limit,)):
+                    if url:
+                        merged.setdefault(url, title)
+        return list(merged.items())[:limit]
     except Exception as e:
         logger.error(f"[browser] 查询补全失败: {e}")
         return []
@@ -383,29 +264,15 @@ def query_suggestions(limit: int = 50) -> List[Tuple[str, str]]:
 
 def search_history(keyword: str, limit: int = 100) -> List[dict]:
     """按关键词搜索历史"""
-    _ensure_db()
-    try:
-        conn = _get_conn()
-        rows = conn.execute(
-            "SELECT url, title, visited_at, visit_count FROM history "
-            "WHERE url LIKE ? OR title LIKE ? "
-            "ORDER BY visited_at DESC LIMIT ?",
-            (f"%{keyword}%", f"%{keyword}%", limit),
-        ).fetchall()
-        conn.close()
-        return [dict(r) for r in rows]
-    except Exception as e:
-        logger.error(f"[browser] 搜索历史失败: {e}")
-        return []
+    pattern = f"%{keyword}%"
+    return _query(
+        "搜索历史",
+        "SELECT url, title, visited_at, visit_count FROM history "
+        "WHERE url LIKE ? OR title LIKE ? ORDER BY visited_at DESC LIMIT ?",
+        (pattern, pattern, limit),
+    )
 
 
 def clear_history() -> int | None:
     """清空历史，返回已提交删除条数；None 表示没有确认完成。"""
-    _ensure_db()
-    try:
-        with closing(_get_conn()) as conn, conn:
-            n = conn.execute("DELETE FROM history").rowcount
-        return n
-    except Exception as e:
-        logger.error(f"[browser] 清空历史失败: {e}")
-        return None
+    return _write("清空历史", "DELETE FROM history")

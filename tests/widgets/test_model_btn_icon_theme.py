@@ -20,12 +20,13 @@
 """
 
 import sys
-import types
 
 import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QIcon, QPixmap
 from PyQt5.QtWidgets import QApplication, QLabel
+
+from tests.main_window_source import method_module
 
 
 def _ensure_qapp():
@@ -62,7 +63,7 @@ def _set_stale_red_pixmap(label: QLabel) -> None:
 class TestProviderIconPixmapRefresh:
     def test_refresh_replaces_stale_pixmap(self, monkeypatch):
         """重新调用必须替换掉旧 pixmap（静态位图不会自动更新的本质是没人重设）"""
-        import plugins.qt_frontend.main_widget as mw
+        mw = method_module("_refresh_provider_icon_pixmap")
 
         icon = QIcon("icons/大模型.svg")
         assert not icon.isNull(), "测试依赖的大模型 svg 加载失败"
@@ -82,7 +83,7 @@ class TestProviderIconPixmapRefresh:
 
     def test_provider_name_resolved_from_valid_configs(self, monkeypatch):
         """icon 按 provider_name 查（不按 UUID config_id 查）"""
-        import plugins.qt_frontend.main_widget as mw
+        mw = method_module("_refresh_provider_icon_pixmap")
 
         calls = []
         monkeypatch.setattr(
@@ -96,7 +97,7 @@ class TestProviderIconPixmapRefresh:
 
     def test_unknown_provider_falls_back_to_generic_icon(self, monkeypatch):
         """注册表查不到（自定义服务商）→ 回退「大模型」图标，绝不清空"""
-        import plugins.qt_frontend.main_widget as mw
+        mw = method_module("_refresh_provider_icon_pixmap")
 
         monkeypatch.setattr(mw, "get_provider_icon", lambda pname: QIcon())  # 空 icon
 
@@ -110,7 +111,7 @@ class TestProviderIconPixmapRefresh:
 
     def test_fallback_icon_follows_theme(self, monkeypatch):
         """回退图标走 get_icon（_ThemeIconEngine），深浅主题下像素颜色不同"""
-        import plugins.qt_frontend.main_widget as mw
+        mw = method_module("_refresh_provider_icon_pixmap")
         from plugins.qt_frontend.utils.appearance import _is_current_theme_light
 
         monkeypatch.setattr(mw, "get_provider_icon", lambda pname: QIcon())

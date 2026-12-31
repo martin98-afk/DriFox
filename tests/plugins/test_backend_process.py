@@ -160,6 +160,7 @@ def test_view_merges_incremental_messages_and_recovers_version_gap(monkeypatch):
     )
     views._refresh("a", dict(version=1, sid=sid, record=record))
     assert session.name == "本地编辑" and len(session.messages) == 1
+    assert session.message_count == views.views["a"][sid][1]["message_count"] == 1
     assert views._accept("a", "sessions", [], {}, ([record], {}, None)) == [session]
     assert session.messages[0]["content"] == "问题" and not snapshots
     views._refresh("a", dict(version=4, sid=sid, changes={}))
@@ -253,6 +254,7 @@ def test_delta_reuses_unchanged_prefix_and_preserves_authoritative_conflicts(mon
     tail = [{"role": "assistant", "content": "新回复", "data": {"items": [1, 2]}}]
     views._refresh("a", dict(version=2, sid=sid, changes={}, tail=(2, tail)))
     assert session.messages is not before and len(before) == 2
+    assert session.message_count == views.views["a"][sid][1]["message_count"] == 3
     assert session.messages[0] is prefix and session._messages_version == version + 1
     base = views.views["a"][sid][1]["messages"]
     assert session.messages == base and session.messages[-1] is not base[-1]
@@ -263,6 +265,7 @@ def test_delta_reuses_unchanged_prefix_and_preserves_authoritative_conflicts(mon
     assert base[0]["params"]["nested"] == ["原始"]
     views._refresh("a", dict(version=3, sid=sid, changes={}, tail=(2, [])))
     assert session.messages == base and len(session.messages) == 2
+    assert session.message_count == views.views["a"][sid][1]["message_count"] == 2
     assert session.messages[0]["params"]["nested"] == ["原始"]
     # 空变更不重建列表；重复的版本不再应用。
     before, version = session.messages, session._messages_version
@@ -445,12 +448,27 @@ def test_switched_views_release_history_without_losing_live_identity(monkeypatch
     original.add_user_message("切走后的更新")
     assert select(42, original) is held
     assert held.messages[-1]["content"] == "切走后的更新"
+    assert held.message_count == len(held.messages) == 1
     assert views.views["a"][held.session_id][1]["messages"] == held.messages
     held.metadata["_pending_skill"] = {"name": "未发送的技能"}
     select(43, ChatSession("另一个窗口内的会话"))
     del held
     gc.collect()
     assert select(44, original).metadata["_pending_skill"]["name"] == "未发送的技能"
+
+    # 分组草稿与置顶互斥。切走后仅窗口里保存分组，清空后才允许回收。
+    draft = ChatSession("分组草稿")
+    select(45, draft).sidebar_section_draft = "项目"
+    select(46, original)
+    gc.collect()
+    restored = select(47, draft)
+    assert restored.sidebar_section_draft == "项目"
+    restored.sidebar_section_draft = ""
+    released = ref(restored)
+    del restored
+    select(48, original)
+    gc.collect()
+    assert released() is None
 
 
 def test_listing_does_not_pin_inactive_messages(monkeypatch):
@@ -475,3 +493,70 @@ def test_listing_does_not_pin_inactive_messages(monkeypatch):
     del items
     gc.collect()
     assert held() is None
+
+
+@pytest.mark.parametrize("lookup", ["session_by_id", "get_current_session", "sessions"])
+def test_background_read_reuses_live_view_and_releases_unheld_history(monkeypatch, lookup):
+    import gc
+    from weakref import ref
+
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_service import connection
+
+    monkeypatch.setattr(connection, "chat_session", SimpleNamespace(ChatSession=ChatSession))
+    copies = []
+
+    class Payload(list):
+        def __deepcopy__(self, memo):
+            copies.append(True)
+            return Payload(self)
+
+    current = ChatSession("当前")
+    history = ChatSession("后台", messages=[{"role": "user", "content": "问题", "params": {"ids": Payload([1])}}])
+    record = history.to_dict(consolidated=False)
+    sid = history.session_id
+
+    def request(**options):
+        if options["name"] == "context_usage_by_id":
+            assert options["args"] == [sid, {}]
+            return (True, {"used_tokens": 23}), {}, None
+        if options["name"] == "get_context_usage_snapshot":
+            assert options["args"][0]["session_id"] == sid
+            return {"used_tokens": 99}, {}, None
+        assert options["name"] == lookup
+        return [record] if lookup == "sessions" else record, {}, None
+
+    views = connection.SessionViews()
+    views.clients["a"] = {"exchange": request, "context_usage_by_id": True}
+    views.views["a"] = {}
+    views._refresh("a", dict(version=1, sid=current.session_id, record=current.to_dict(consolidated=False)))
+
+    def read():
+        return views.state("a", lookup)[0] if lookup == "sessions" else views.state("a", lookup, sid)
+
+    item = read()
+    assert item.messages == history.messages
+    assert len(copies) == 1  # 仅给可编辑对象独立副本，后台会话不需要增量基线。
+    assert read() is item and len(copies) == 1
+    # 查看后台会话的用量仍应优先传 ID，旧后端走完整记录也不能重新钉住该会话。
+    assert views.state("a", "get_context_usage_snapshot", item, {}) == {"used_tokens": 23}
+    views.clients["a"].pop("context_usage_by_id")
+    assert views.state("a", "get_context_usage_snapshot", item, {}) == {"used_tokens": 99}
+    assert len(copies) == 1
+    item.messages[0]["params"]["ids"].append(2)
+    assert history.messages[0]["params"]["ids"] == [1]
+    assert read() is item and item.messages == history.messages
+    assert views.state("a", "get_context_usage_snapshot", item, {}) == {"used_tokens": 99}
+    held = ref(item)
+    del item
+    gc.collect()
+    assert held() is None
+
+    # 真正切换到该会话后，需要独立基线来处理增量和本地编辑冲突。
+    item = read()
+    views._refresh("a", dict(version=2, sid=sid, record=record))
+    assert views.state("a", "get_current_session") is item
+    item.messages[0]["params"]["ids"].append(2)
+    views._refresh("a", dict(version=3, sid=sid, changes={}, tail=(1, [{"role": "assistant", "content": "回复"}])))
+    assert item.messages[0]["params"]["ids"] == [1]
+    assert item.messages[1]["content"] == "回复"

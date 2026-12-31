@@ -714,10 +714,10 @@ def _run_providers(args):
             print("  (暂无已保存的供应商配置)")
             print()
             print("  可用内置供应商:")
-            registry = provider_catalog
-            for pname in registry.names():
-                default_model = (registry.get(pname).default_model or "").strip() or "未设默认模型"
-                print(f"    \033[33m{pname}\033[0m  \033[90m({default_model})\033[0m")
+            # 一次快照，避免逐项跨服务查询时遇到服务商热卸载。
+            for provider in sorted(provider_catalog.all(), key=lambda item: item.name):
+                default_model = (provider.default_model or "").strip() or "未设默认模型"
+                print(f"    \033[33m{provider.name}\033[0m  \033[90m({default_model})\033[0m")
             print()
             print("  使用方式: drifox chat -p \"供应商名称\" -z \"你好\"")
             print()

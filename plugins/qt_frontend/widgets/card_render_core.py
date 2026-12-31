@@ -4397,7 +4397,8 @@ _SKELETON_CACHE_MAX = 48
 # v186：已显示的正文在完成时平滑接续末包，并遵循应用的动效偏好。
 # v187：慢帧下分摊单次长回复的揭示额度，避免首包或末包跳字。
 # v188：慢帧下留出末包的补帧时间，页面挂起后仍及时追上正文。
-_SKELETON_CACHE_VERSION = 188
+# v189：按容器校验流式块，复用富文本追加与实体计数。
+_SKELETON_CACHE_VERSION = 190
 
 
 def _js_literal(value) -> str:
@@ -5344,6 +5345,23 @@ _TYPEWRITER_JS = """
                     st._boost = false;
                 };
 """
+
+
+@lru_cache(maxsize=3)
+def _stream_follow_js(action: str) -> str:
+    """共用阅读位置判断。action 只传固定脚本，消息和工具数据始终由调用方独立编码。"""
+    return (
+        "window._suppressScrollEvent=true;"
+        "try{"
+        f"if(!window._userScrolledWithin){{{action};}}"
+        "else if(Math.abs(document.body.scrollHeight-document.body.scrollTop-document.body.clientHeight)"
+        f"<{AUTO_SCROLL_THRESHOLD}){{{action};window._userScrolledWithin=false;}}"
+        "window._prevScrollTop=document.body.scrollTop;"
+        "window._autoScrollTime=performance.now();"
+        "}finally{window._suppressScrollEvent=false;}"
+    )
+
+
 _STREAM_APPEND_HELPERS_JS = f"""
             (function() {{
                 // ── 流式占位提示（渲染型 fence 未闭合期间唯一可见反馈）──
@@ -5480,20 +5498,7 @@ _STREAM_APPEND_HELPERS_JS = f"""
                 // 防止用户一次滚轮操作后永久丧失粘性滚底能力。
                 // 用 scrollTop 差值识别用户滚动（替代原 200ms 时间窗，避免
                 // 快速流式时时间窗永不过期导致用户滚轮被永久忽略）。
-                window._suppressScrollEvent = true;
-                if (!window._userScrolledWithin) {{
-                    _autoScrollStreamingBody();
-                }} else {{
-                    var wasAtBottom = Math.abs(document.body.scrollHeight - document.body.scrollTop - document.body.clientHeight) < {AUTO_SCROLL_THRESHOLD};
-                    if (wasAtBottom) {{
-                        _autoScrollStreamingBody();
-                        window._userScrolledWithin = false;
-                    }}
-                }}
-                // 同步 _prevScrollTop，使 delta 检测有正确的基线
-                window._prevScrollTop = document.body.scrollTop;
-                window._autoScrollTime = performance.now();
-                window._suppressScrollEvent = false;
+                {_stream_follow_js("_autoScrollStreamingBody()")}
                 // skipReport：打字机揭示按帧调用，由队列侧节流（见 _twStep）
                 if (!skipReport) reportHeightDebounced();
                 }};  // ── _dfxAppendStreamText 定义结束 ──
@@ -6317,70 +6322,14 @@ def _resolve_image_src(html_content: str) -> str:
 
 
 def _accent_rgba(accent: str, alpha: float) -> str:
-    """主题 accent hex → 指定 alpha 的 rgba() 字符串。
+    from ..utils.theme_refresh import accent_rgba
 
-    供消息卡 CSS 派生色（边框/微光）使用，随主题切换自动取色，
-    替代历史上按 midnight 深色主题硬编码的 rgba(100,198,255,*)。
-    """
-    h = (accent or "").strip().lstrip("#")
-    if len(h) == 3:
-        h = "".join(c * 2 for c in h)
-    if len(h) == 6:
-        try:
-            return f"rgba({int(h[0:2], 16)}, {int(h[2:4], 16)}, {int(h[4:6], 16)}, {alpha})"
-        except ValueError:
-            pass
-    return f"rgba(100, 198, 255, {alpha})"  # 解析失败兜底：原 midnight 色
+    return accent_rgba(accent, alpha)
 
 
 # ======== 本地 Vendor JS 脚本（离线优先，CDN 降级） ========
 # 图表放大/导出通道 payload b64 上限（与 chart_viewer_card._MAX_PAYLOAD_B64 一致）
 _MAX_CHART_PAYLOAD_B64 = 8 * 1024 * 1024
-_vendor_script_tags_cache: Optional[str] = None
-
-
-def _get_vendor_script_tags() -> str:
-    """构建本地 vendor JS 脚本标签（离线优先，CDN 降级）。
-
-    优先引用本地 plugins/qt_frontend/resources/web/vendor/ 下的 JS 库（离线可用），
-    本地文件缺失时降级为 CDN，确保离线环境 echarts 可用。
-    结果做模块级缓存，避免每次 _load_skeleton 都做文件系统检查。
-    """
-    global _vendor_script_tags_cache
-    if _vendor_script_tags_cache is not None:
-        return _vendor_script_tags_cache
-
-    # PyInstaller 打包后资源可能在 _MEIPASS 下
-    base_dirs = [_PROJECT_ROOT]
-    if (bundle := getattr(sys, "_MEIPASS", None)) is not None:
-        base_dirs.append(bundle)
-
-    vendor_libs = [
-        ("plugins/qt_frontend/resources/web/vendor/echarts.min.js", "https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"),
-        (
-            "plugins/qt_frontend/resources/web/vendor/echarts-wordcloud.min.js",
-            "https://cdn.jsdelivr.net/npm/echarts-wordcloud@2/dist/echarts-wordcloud.min.js",
-        ),
-    ]
-
-    tags = []
-    for rel_path, cdn_url in vendor_libs:
-        local_found = False
-        for base in base_dirs:
-            candidate = os.path.join(base, rel_path)
-            if os.path.isfile(candidate):
-                # 用绝对 file:/// URL，确保任何 baseUrl 下都能加载
-                local_url = QUrl.fromLocalFile(candidate).toString()
-                tags.append(f'<script src="{local_url}"></script>')
-                local_found = True
-                break
-        if not local_found:
-            tags.append(f'<script src="{cdn_url}"></script>')
-
-    _vendor_script_tags_cache = "\n        ".join(tags)
-    return _vendor_script_tags_cache
-
-
 _mermaid_vendor_urls_cache: Optional[tuple] = None
 
 
@@ -6421,7 +6370,6 @@ def _get_katex_urls() -> tuple:
 
     css 与 js 必须同源：katex.min.css 用相对路径 url(fonts/...) 引字体，
     混用本地 css + CDN js（或反之）会导致字体路径错位。
-    不并入 `_get_vendor_script_tags()`（骨架缓存会让每条消息都背上 vendor），
     由 JS 侧 `_katexEnsure` 首次遇到公式时动态加载，与 mermaid 同策略。
     """
     global _katex_vendor_urls_cache
@@ -6454,11 +6402,7 @@ _echarts_vendor_urls_cache: tuple[str, str] | None = None
 def _get_echarts_vendor_urls() -> tuple:
     """返回 (echarts_url, wordcloud_url)，本地优先、缺失时降级 CDN。
 
-    与 mermaid / KaTeX 同策略：**不并入骨架**。原实现由 `_get_vendor_script_tags()`
-    把 echarts.min.js(1MB) + wordcloud 写进骨架 HTML，而骨架被 `_skeleton_cache`
-    缓存并在卡片间共享 → 每条消息都背上 1MB 的解析与内存开销，哪怕整篇没有一个
-    图表。改为 JS 侧首次遇到 `.echarts-container` 时动态加载，见 `_echartsEnsure`。
-
+    由 `_echartsEnsure` 在首次遇到图表时加载，避免普通消息重复解析脚本。
     wordcloud 是 echarts 插件，必须在 echarts 本体之后加载（顺序强依赖）。
     """
     global _echarts_vendor_urls_cache

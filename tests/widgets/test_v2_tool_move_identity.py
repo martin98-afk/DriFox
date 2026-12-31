@@ -17,15 +17,14 @@
 """
 
 import re
-from pathlib import Path
 
-from plugins.qt_frontend.widgets import card_viewers
 from plugins.qt_frontend.widgets.card_render_core import _SKELETON_CACHE_VERSION
+from tests.widgets.card_skeleton_source import skeleton_source
 
 
 def _after_patch_block() -> str:
     """截取 _v2AfterPatch 定义体（到下一个顶层 window 赋值或骨架串尾）"""
-    src = Path(card_viewers.__file__).read_text(encoding="utf-8")
+    src = skeleton_source()
     start = src.find("window._v2AfterPatch = function")
     assert start >= 0, "未找到 _v2AfterPatch 定义"
     # 骨架串在同一 f-string 内，按下一个 window.* 赋值切段更稳

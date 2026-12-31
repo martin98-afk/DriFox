@@ -99,7 +99,7 @@ def drive_context(app, root, chat, tm, wait):
     from PyQt5.QtCore import Qt
     from PyQt5.QtTest import QTest
 
-    from plugins.extension_host.managers.plugin_manager import PluginManager
+    from drifox_zero.capabilities.registry import CapabilityRegistry
     from plugins.qt_frontend.dependencies import plugin_config_store
 
     box = chat.input_area
@@ -138,8 +138,12 @@ def drive_context(app, root, chat, tm, wait):
     current = chat.backend.get_current_session()
     original = current.messages
     ring = chat.context_usage_ring
-    components = PluginManager.get_instance().runtime_snapshot("system-context")["components"]
-    assert components["context_tiers"] == components["budget_resolvers"] == "active"
+    # 上下文组件在后端执行，桌面进程只有清单，不能据此判断是否加载。
+    desktop = CapabilityRegistry.get_instance().process_pool
+    assert desktop is not None, "桌面端没有连接后端"
+    components = desktop.channel.call("verify_context_components")
+    assert isinstance(components, dict), "后端没有返回组件状态"
+    assert components["context_tiers"] == components["budget_resolvers"] == "active", components
     inputs = [m["token_usage"]["input"] for m in original if m.get("token_usage")]
     assert inputs == [12000, 342189, 14125]
     proof.update(

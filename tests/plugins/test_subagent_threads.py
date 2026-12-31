@@ -1521,3 +1521,24 @@ def test_unwritten_live_receipt_retries_storage_only_when_idle(store, manager):
     assert attempts == [("session", key)] * 2
     manager.deliver_parent_events()
     assert not store.deliveries("session") and len(attempts) == 2
+
+
+def test_runtime_manifest_only_offers_callable_methods_and_real_signals():
+    manager = runtime.SubAgentManager(None, None, dict)
+    exports = json.loads((PLUGIN / ".drifox-plugin/plugin.json").read_text())["service_placement"]["exports"]
+    spec = exports["service.system-subagent:runtime"]
+    assert [name for name in spec["methods"] if not callable(getattr(manager, name, None))] == []
+    for name in spec["signals"]:
+        assert callable(getattr(manager, name).connect)
+
+
+def test_active_turn_lookup_is_newest_first_and_does_not_read_executors():
+    manager = runtime.SubAgentManager(None, None, dict)
+    manager._running_tasks.update(dict.fromkeys(["one", "other", "two"], object()))
+    manager._task_thread_ids.update({"one": "thread", "two": "thread"})
+    assert manager.list_active_tasks() == [
+        {"task_id": "two", "thread_id": "thread"},
+        {"task_id": "other", "thread_id": "other"},
+        {"task_id": "one", "thread_id": "thread"},
+    ]
+    assert manager.get_running_tasks() == ["one", "other", "two"]

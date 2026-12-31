@@ -525,7 +525,6 @@ class TerminalGroup(QWidget):
     def _panel_geometry(self):
         top = self.header.geometry().bottom() + 1
         height = max(200, self.height() - top - 12)
-        height = max(200, self.height() - top - 12)
         return QRect(0, top, self.width(), height)
 
     def _layout_task_panel(self):

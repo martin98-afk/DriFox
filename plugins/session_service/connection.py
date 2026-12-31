@@ -145,24 +145,35 @@ class SessionViews:
 
         return stop
 
-    def _retire_views(self, token, selected):
+    def _retire_views(self, token, session_ids):
         # 只有前台会话接收消息增量。切走后由界面持有需要复用的对象，连接不再钉住两份长历史。
         views, client = self.views[token], self.clients[token]
         if "inactive" not in client:
             client["inactive"] = WeakValueDictionary(), WeakKeyDictionary()
         sessions, baselines = client["inactive"]
-        for sid in views.keys() - {selected}:
+        for sid in session_ids:
             session, base = views[sid]
-            if session.is_temp or getattr(session, "pin_on_first_save", False):
-                continue
-            if "_pending_command" in session.metadata or "_pending_skill" in session.metadata:
-                continue
             base["messages"] = []
+            if (
+                session.is_temp
+                or getattr(session, "pin_on_first_save", False)
+                or getattr(session, "sidebar_section_draft", "")
+                or "_pending_command" in session.metadata
+                or "_pending_skill" in session.metadata
+            ):
+                continue
             sessions[sid] = session
             baselines[session] = base
             del views[sid]
 
-    def _mirror(self, token, record):
+    def _known_session(self, token, sid):
+        if view := self.views[token].get(sid):
+            return view[0]
+        if inactive := self.clients[token].get("inactive"):
+            return inactive[0].get(sid)
+        return None
+
+    def _mirror(self, token, record, *, history=False):
         if not record:
             return None
         sid = record["session_id"]
@@ -175,7 +186,11 @@ class SessionViews:
                 views[sid] = session, baselines.pop(session)
         if sid not in views:
             session = chat_session.ChatSession.from_dict(deepcopy(record))
-            views[sid] = session, deepcopy(session.to_dict(consolidated=False))
+            base = session.to_dict(consolidated=False)
+            # 非当前会话只收到完整记录，等切回前台再建立独立的消息基线。
+            if history:
+                base["messages"] = []
+            views[sid] = session, deepcopy(base)
             return session
         session, base = views[sid]
         # 在界面编辑期间到达的旧快照不能覆盖本地编辑。只合并未改动的字段。
@@ -185,6 +200,10 @@ class SessionViews:
                 continue
             if current[key] != record[key] and (key in ("messages", "metadata") or current[key] == base[key]):
                 setattr(session, key, _view_value(session, key, record[key]))
+            if key == "messages":
+                session.message_count = base["message_count"] = len(record[key])
+                if history:
+                    continue
             if base[key] != record[key]:
                 base[key] = deepcopy(record[key])
         return session
@@ -254,7 +273,7 @@ class SessionViews:
             self._mirror(token, delta["record"])
             if sid != self.current.get(token):
                 self.clients[token]["selected_since"] = version
-                self._retire_views(token, sid)
+                self._retire_views(token, self.views[token].keys() - {sid})
             self.current[token] = sid
             self.stats.pop(token, None)
         else:
@@ -266,6 +285,7 @@ class SessionViews:
             if "tail" in delta:
                 offset, tail = delta["tail"]
                 base["messages"][offset:] = deepcopy(tail)
+                session.message_count = base["message_count"] = len(base["messages"])
                 local = session.messages
                 if local != base["messages"]:
                     # 保留会话自己持有且未变化的前缀，只复制新尾部。基线仍独立，
@@ -296,8 +316,9 @@ class SessionViews:
                         group[index] = session.session_id
                         continue
                     group[index] = session.to_dict(consolidated=False)
-                    if session.session_id not in self.views[token]:
-                        self.views[token][session.session_id] = session, deepcopy(group[index])
+                    sid = session.session_id
+                    if sid not in self.views[token] and self._known_session(token, sid) is not session:
+                        self.views[token][sid] = session, deepcopy(group[index])
         # 只压缩调用者明确提交的消息替换，不探测窗口对象或隐式附带其它字段。
         if client.get("exchange") and name == "edit_session" and args == [self.current.get(token), "replace_messages"]:
             previous = self.views[token][args[0]][1]["messages"]
@@ -375,19 +396,25 @@ class SessionViews:
             # 列表没有版本信息，不能覆盖当前会话的增量或未提交编辑。
             current = self.current.get(token)
             items = [
-                self.views[token][current][0] if item["session_id"] == current else self._mirror(token, item)
+                self.views[token][current][0]
+                if item["session_id"] == current
+                else self._mirror(token, item, history=True)
                 for item in result
             ]
-            self._retire_views(token, current)
+            self._retire_views(token, self.views[token].keys() - {current})
             return items
+        if name in ("get_current_session", "session_by_id"):
+            # 按 ID 读取后台历史和列表读取使用相同的弱引用策略，避免查询一次就钉住整段历史。
+            session = self._mirror(token, result, history=True)
+            if session:
+                self._retire_views(token, (session.session_id,))
+            return session
         if name in (
             "restore_history",
             "create_session",
             "create_team_member",
             "create_detached_session",
-            "get_current_session",
             "resolve_session_for_runner",
-            "session_by_id",
         ):
             return self._mirror(token, result)
         if name == "forget_session" and args:
@@ -474,8 +501,7 @@ class SessionViews:
             and self.clients[token].get("context_usage_by_id")
         ):
             session = args[0]
-            view = self.views[token].get(session.session_id)
-            if view is not None and view[0] is session:
+            if self._known_session(token, session.session_id) is session:
                 reply = self._request("state", token, "context_usage_by_id", (session.session_id, *args[1:]), kwargs)
                 if reply is not None and reply[0]:
                     return reply[1]

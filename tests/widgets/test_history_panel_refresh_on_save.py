@@ -26,40 +26,20 @@
 
 import ast
 import sys
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
+from tests.main_window_source import method_node
 
 
-# 三处保存路径
+# 四处保存路径
 TARGET_METHODS = (
     "_save_current_session_to_history",
     "_auto_save_current_session",
     "_create_new_session",
     "_create_branched_session",
 )
-
-
-def _load_module_ast() -> ast.Module:
-    return ast.parse(_SRC_PATH.read_text(encoding="utf-8"), filename=str(_SRC_PATH))
-
-
-def _get_class(tree: ast.Module, class_name: str) -> ast.ClassDef:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == class_name:
-            return node
-    raise AssertionError(f"未找到类 {class_name}")
-
-
-def _get_method(cls: ast.ClassDef, name: str) -> ast.FunctionDef:
-    for node in cls.body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return node
-    raise AssertionError(f"未找到方法 {cls.name}.{name}")
 
 
 def _find_calls(method: ast.FunctionDef, name: str) -> list:
@@ -85,17 +65,15 @@ def _find_calls(method: ast.FunctionDef, name: str) -> list:
 
 
 class TestRefreshHistoryPanelOnSavePaths:
-    """三个保存路径末尾必须刷新历史面板"""
+    """四个保存路径末尾必须刷新历史面板"""
 
     @pytest.mark.parametrize("method_name", TARGET_METHODS)
     def test_must_call_notify_history_data_changed(self, method_name: str):
         """保存方法体内必须出现 _notify_history_data_changed(...) 调用（统一入口）"""
-        tree = _load_module_ast()
-        cls = _get_class(tree, "OpenAIChatToolWindow")
-        method = _get_method(cls, method_name)
+        method = method_node(method_name)
         if method_name == "_save_current_session_to_history":
             assert _find_calls(method, "_write_session_history")
-            method = _get_method(cls, "_write_session_history")
+            method = method_node("_write_session_history")
         calls = _find_calls(method, "_notify_history_data_changed")
         assert calls, (
             f"{method_name} 末尾必须调用 _notify_history_data_changed(...)，"
@@ -108,9 +86,7 @@ class TestRefreshHistoryPanelOnSavePaths:
         - self._invalidate_welcome_card()
         - self._broadcast_history_data_changed()
         """
-        tree = _load_module_ast()
-        cls = _get_class(tree, "OpenAIChatToolWindow")
-        method = _get_method(cls, "_notify_history_data_changed")
+        method = method_node("_notify_history_data_changed")
 
         refresh_calls = _find_calls(method, "_refresh_history_page_if_active")
         assert refresh_calls, (

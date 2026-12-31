@@ -18,12 +18,14 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections import deque
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple
 
 from loguru import logger
 from PyQt5.QtCore import (
@@ -84,7 +86,15 @@ from .preview import (
     detect_kind,
     request_browser,
 )
-from .scanner import NameQuery, _DirEntry, _TreeScanner, build_name_index, match_name_index
+from .scanner import (
+    NameQuery,
+    _DirEntry,
+    _TreeScanner,
+    _read_directory,
+    build_name_index,
+    match_name_index,
+    scan_directory,
+)
 from .sticky_scroll import StickyScrollOverlay
 from .tree_widget import (
     FileTreeFilterProxy,
@@ -149,6 +159,84 @@ def _path_within(path: str, root: str) -> bool:
         return os.path.commonpath([path_n, root_n]) == root_n
     except (OSError, ValueError):
         return False
+
+
+class _TransferChanged(OSError):
+    """覆盖确认期间文件发生变化，本批操作需要停止。"""
+
+
+def _unchanged(path: str, expected: os.stat_result, *, renamed: bool = False) -> bool:
+    try:
+        current = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        current.st_dev == expected.st_dev
+        and current.st_ino == expected.st_ino
+        and current.st_mode == expected.st_mode
+        and current.st_size == expected.st_size
+        and current.st_mtime_ns == expected.st_mtime_ns
+        and (renamed or current.st_ctime_ns == expected.st_ctime_ns)
+    )
+
+
+def _cleanup_move(*directories: str) -> None:
+    for folder in directories:
+        if folder:
+            try:
+                shutil.rmtree(folder)
+            except OSError as exc:
+                logger.warning(f"[FileTree] 未能清理备份 {folder}: {exc}")
+
+
+def _move_over_existing(src: str, dst: str, source: os.stat_result, target: os.stat_result) -> None:
+    """新内容齐备才切换目标。跨卷复制期间保留源，失败的恢复路径不能随临时目录清掉。"""
+    if not _unchanged(src, source) or not _unchanged(dst, target):
+        raise _TransferChanged("源或目标已变化，已停止粘贴。请重新核对文件。")
+    folder = tempfile.mkdtemp(prefix=".drifox-move-", dir=os.path.dirname(dst))
+    incoming = os.path.join(folder, "new")
+    backup = os.path.join(folder, "old")
+    source_folder = ""
+    original = ""
+    try:
+        if source.st_dev == os.stat(folder).st_dev:
+            original = incoming
+            shutil.move(src, incoming)
+        else:
+            if stat.S_ISDIR(source.st_mode):
+                shutil.copytree(src, incoming, symlinks=True)
+            else:
+                shutil.copy2(src, incoming, follow_symlinks=False)
+            if not _unchanged(src, source):
+                raise _TransferChanged("复制期间源文件已变化，已停止粘贴。")
+            source_folder = tempfile.mkdtemp(prefix=".drifox-move-", dir=os.path.dirname(src))
+            original = os.path.join(source_folder, "original")
+            os.rename(src, original)
+        if not _unchanged(dst, target):
+            raise _TransferChanged("目标已变化，已停止粘贴。请重新核对文件。")
+        os.rename(dst, backup)
+        if os.path.lexists(dst) or not _unchanged(backup, target, renamed=True):
+            raise _TransferChanged("目标已变化，已停止粘贴。请重新核对文件。")
+        os.replace(incoming, dst)
+    except BaseException as exc:
+        # 移动可能只写入了半成品。源仍在原位时，不得用半成品回写。
+        retained = []
+        for saved, path in ((backup, dst), (original, src)):
+            if not saved or not os.path.lexists(saved):
+                continue
+            if path == src and _unchanged(src, source):
+                continue
+            try:
+                if os.path.lexists(path):
+                    raise FileExistsError(path)
+                os.replace(saved, path)
+            except OSError:
+                retained.append(saved)
+        if retained:
+            raise _TransferChanged(f"未能自动恢复，请保留并检查 {'、'.join(retained)}") from exc
+        _cleanup_move(folder, source_folder)
+        raise
+    _cleanup_move(folder, source_folder)
 
 
 # ── 主题色辅助 ────────────────────────────────────────────
@@ -2310,37 +2398,48 @@ class FileTreeCard(QWidget):
 
     def paste_from_clipboard(self):
         """Ctrl+V — 粘贴剪贴板内容"""
-        if not self._clipboard:
+        selection_model = self._tree_view.selectionModel()
+        if not self._clipboard or selection_model is None:
             return
 
-        # 找到目标目录
-        idxs = self._tree_view.selectionModel().selectedRows()
-        if idxs:
-            src_idx = self._proxy_model.mapToSource(idxs[0])
-            target_path = src_idx.data(FileTreeModel.COL_PATH)
-            target_is_dir = src_idx.data(FileTreeModel.COL_IS_DIR)
-            if target_is_dir:
-                dest = target_path
-            else:
-                dest = os.path.dirname(target_path)
-        else:
-            dest = self._project_root
+        # 只取第一个选区的首行，避免全选大目录时构造所有行的索引。
+        selection = selection_model.selection()
+        dest = self._project_root
+        if selection:
+            first = selection[0].topLeft()
+            path = first.data(FileTreeModel.COL_PATH)
+            dest = path if first.data(FileTreeModel.COL_IS_DIR) else os.path.dirname(path)
+        if dest and os.path.isdir(dest):
+            clipboard = self._clipboard
+            moved = self._transfer_entries(clipboard, dest, drop=False)
+            if moved and self._clipboard is clipboard:
+                self._clipboard = [(p, cut) for p, cut in clipboard if not cut or p not in moved]
 
-        if not dest or not os.path.isdir(dest):
-            return
-
-        # 执行操作
-        for src_path, is_cut in self._clipboard:
-            if not os.path.exists(src_path):
-                logger.warning(f"[FileTree] 剪贴板项不存在: {src_path}")
+    def _transfer_entries(self, entries: Iterable[tuple[str, bool]], dest: str, *, drop: bool) -> set[str]:
+        """粘贴与拖放共用磁盘操作。整批完成后只刷新一次，剪切失败的项可重试。"""
+        moved: set[str] = set()
+        replaced: set[str] = set()
+        changed = False
+        for src, move in entries:
+            if not os.path.exists(src):
+                logger.warning(f"[FileTree] 源文件不存在: {src}")
                 continue
-            name = os.path.basename(src_path)
+            name = os.path.basename(os.path.normpath(src))
             dst = os.path.join(dest, name)
-            if os.path.normpath(src_path) == os.path.normpath(dst):
+            if move and _same_path(src, dst):
                 continue
             try:
-                if is_cut:
-                    if os.path.exists(dst):
+                directory = os.path.isdir(src)
+                if directory and _path_within(os.path.realpath(dest), os.path.realpath(src)):
+                    raise ValueError("不能将文件夹复制或移动到自身或子文件夹。")
+                if move:
+                    if os.path.lexists(dst):
+                        if drop:
+                            logger.warning(f"[FileTree] 目标已存在，跳过: {dst}")
+                            continue
+                        if _path_within(os.path.realpath(src), os.path.realpath(dst)):
+                            raise ValueError("目标已包含源文件，无法覆盖。")
+                        source, target = os.lstat(src), os.lstat(dst)
                         reply = _styled_message_box(
                             self._colors,
                             QMessageBox.Warning,
@@ -2350,43 +2449,66 @@ class FileTreeCard(QWidget):
                         )
                         if reply != QMessageBox.Yes:
                             continue
-                        if os.path.isdir(dst):
-                            shutil.rmtree(dst)
-                        else:
-                            os.remove(dst)
-                    shutil.move(src_path, dst)
-                    self._source_model.remove_node(src_path)
-                    logger.info(f"[FileTree] 移动: {src_path} → {dst}")
+                        _move_over_existing(src, dst, source, target)
+                        replaced.add(dst)
+                    else:
+                        shutil.move(src, dst)
+                    moved.add(src)
                 else:
-                    if os.path.exists(dst):
+                    if os.path.lexists(dst):
                         base, ext = os.path.splitext(name)
                         counter = 1
-                        while os.path.exists(dst):
+                        while os.path.lexists(dst):
                             dst = os.path.join(dest, f"{base} ({counter}){ext}")
                             counter += 1
-                    if os.path.isdir(src_path):
-                        shutil.copytree(src_path, dst)
-                    else:
-                        shutil.copy2(src_path, dst)
-                    logger.info(f"[FileTree] 复制: {src_path} → {dst}")
-
-                # 更新目标目录
-                self._refresh_dir_in_model(dest)
+                    (shutil.copytree if directory else shutil.copy2)(src, dst)
+                changed = True
+                logger.info(f"[FileTree] {'移动' if move else '复制'}: {src} → {dst}")
+            except _TransferChanged as exc:
+                self._notify(str(exc), title="已停止粘贴")
+                replaced.add(dst)
+                break
             except Exception as e:
-                logger.error(f"[FileTree] 粘贴失败 {src_path}: {e}")
-                _styled_message_box(
-                    self._colors,
-                    QMessageBox.Critical,
-                    "操作失败",
-                    f"无法粘贴「{name}」:\n{e}",
-                    QMessageBox.Ok,
-                    QMessageBox.Ok,
-                    parent_widget=self.window(),
-                )
+                logger.error(f"[FileTree] 操作失败 {src}: {e}")
+                if not drop:
+                    _styled_message_box(
+                        self._colors,
+                        QMessageBox.Critical,
+                        "操作失败",
+                        f"无法粘贴「{name}」:\n{e}",
+                        QMessageBox.Ok,
+                        QMessageBox.Ok,
+                        parent_widget=self.window(),
+                    )
+        if moved:
+            self._source_model.remove_nodes(moved)
+        for path in replaced:
+            self._reload_replaced_directory(path)
+        if changed or replaced:
+            self._refresh_dir_in_model(dest)
+        return moved
 
-        # 剪切后清空
-        if self._clipboard and self._clipboard[0][1]:
-            self._clipboard.clear()
+    def _reload_replaced_directory(self, path: str) -> None:
+        """父目录增量同步会复用同名目录。旧子树和进行中的旧扫描都不能沿用。"""
+        node = self._source_model.find_node(path)
+        if not node or not node.is_dir:
+            return
+        if self._worker_thread is not None and self._current_dispatch:
+            generation, key, current, _ = self._current_dispatch
+            if generation == self._scan_gen and _path_within(current, path):
+                self._scan_gen += 1
+                self._scan_queued.discard(key)
+                self._source_model.clear_loading(current)
+        directory = os.path.isdir(path)
+        for watched in tuple(self._live_expanded):
+            if _path_within(watched, path):
+                self._watcher.remove_path(watched)
+                if directory and _same_path(watched, path):
+                    self._watcher.schedule_path(watched)
+                else:
+                    self._live_expanded.discard(watched)
+        if directory and (node.loaded or path in self._live_expanded):
+            self._source_model.populate_children(path, scan_directory(path))
 
     # ── 删除 ──
 
@@ -2420,15 +2542,14 @@ class FileTreeCard(QWidget):
         if reply != QMessageBox.Yes:
             return
 
-        deleted = 0
+        deleted = []
         for path in deletable:
             try:
                 if os.path.isdir(path):
                     shutil.rmtree(path)
                 else:
                     os.remove(path)
-                self._source_model.remove_node(path)
-                deleted += 1
+                deleted.append(path)
                 logger.info(f"[FileTree] 已删除: {path}")
             except Exception as e:
                 logger.error(f"[FileTree] 删除失败: {path}: {e}")
@@ -2442,60 +2563,33 @@ class FileTreeCard(QWidget):
                     parent_widget=self.window(),
                 )
 
+        if deleted:
+            self._source_model.remove_nodes(deleted)
+            self._invalidate_name_index()
+            if self._search_pattern:
+                self._on_search_text_changed(self._search_pattern)
+
     # ── 拖拽移动/复制 ──
 
     def _on_move_requested(self, source_paths: List[str], dest_dir: str):
-        names = "\n".join(os.path.basename(p) for p in source_paths)
-        target_name = os.path.basename(dest_dir) or dest_dir
-        reply = _styled_message_box(
-            self._colors,
-            QMessageBox.Question,
-            "确认移动",
-            f"确定要将以下项目移动到「{target_name}」？\n\n{names}",
-            parent_widget=self.window(),
-        )
-        if reply != QMessageBox.Yes:
-            return
-
-        for src in source_paths:
-            dst = os.path.join(dest_dir, os.path.basename(src))
-            if os.path.exists(dst):
-                logger.warning(f"[FileTree] 目标已存在，跳过: {dst}")
-                continue
-            try:
-                shutil.move(src, dst)
-                self._source_model.remove_node(src)
-                logger.info(f"[FileTree] 移动: {src} → {dst}")
-            except Exception as e:
-                logger.error(f"[FileTree] 移动失败 {src}: {e}")
-        self._refresh_dir_in_model(dest_dir)
+        self._confirm_drop(source_paths, dest_dir, move=True)
 
     def _on_copy_drop_requested(self, source_paths: List[str], dest_dir: str):
-        """拖拽复制 — 外部/内部统一确认"""
+        self._confirm_drop(source_paths, dest_dir, move=False)
+
+    def _confirm_drop(self, source_paths: List[str], dest_dir: str, *, move: bool):
+        action = "移动" if move else "复制"
         names = "\n".join(os.path.basename(p) for p in source_paths)
         target_name = os.path.basename(dest_dir) or dest_dir
         reply = _styled_message_box(
             self._colors,
             QMessageBox.Question,
-            "确认复制",
-            f"确定要将以下项目复制到「{target_name}」？\n\n{names}",
+            f"确认{action}",
+            f"确定要将以下项目{action}到「{target_name}」？\n\n{names}",
             parent_widget=self.window(),
         )
-        if reply != QMessageBox.Yes:
-            return
-
-        for src in source_paths:
-            name = os.path.basename(src)
-            dst = os.path.join(dest_dir, name)
-            try:
-                if os.path.isdir(src):
-                    shutil.copytree(src, dst)
-                else:
-                    shutil.copy2(src, dst)
-                logger.info(f"[FileTree] 拖拽复制: {src} → {dst}")
-            except Exception as e:
-                logger.error(f"[FileTree] 拖拽复制失败 {src}: {e}")
-        self._refresh_dir_in_model(dest_dir)
+        if reply == QMessageBox.Yes:
+            self._transfer_entries(((p, move) for p in source_paths), dest_dir, drop=True)
 
     # ── 重命名 ──
 
@@ -2613,20 +2707,10 @@ class FileTreeCard(QWidget):
 
     def _refresh_dir_in_model(self, dir_path: str):
         """刷新模型中的单个目录（同步重扫）"""
-        if not os.path.isdir(dir_path):
-            return
         try:
-            entries: List[_DirEntry] = []
-            with os.scandir(dir_path) as it:
-                from .scanner import _should_show
-
-                for entry in sorted(it, key=lambda e: (not e.is_dir(), e.name.lower())):
-                    try:
-                        if not _should_show(entry.name, entry.is_dir()):
-                            continue
-                        entries.append(_DirEntry(name=entry.name, path=entry.path, is_dir=entry.is_dir()))
-                    except OSError:
-                        continue
+            entries = _read_directory(dir_path)
+            if not entries and not os.path.isdir(dir_path):
+                return
             self._invalidate_name_index()
             self._on_watcher_reload(entries, dir_path)
         except Exception as e:

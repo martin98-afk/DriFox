@@ -74,44 +74,7 @@ class ToolWindowTitleBar(QWidget):
         layout.addWidget(self._min_btn)
         layout.addWidget(self._popup_btn)
 
-        font_name = _get_global_font()
-
-        # 使用主题颜色
-        from ..utils.design_tokens import Colors
-
-        Colors.refresh()
-        title_color = Colors.TEXT_PRIMARY
-        btn_hover = Colors.HOVER_BG
-        border_color = Colors.BORDER
-
-        self.setStyleSheet(f"""
-            ToolWindowTitleBar {{
-                background-color: {Colors.CONTENT_BG};
-                border-bottom: 1px solid {border_color};
-            }}
-            #titleLabel {{
-                color: {title_color};
-                font-size: {scale_font_size(13)}px;
-                font-weight: bold;
-                font-family: "{font_name}";
-                padding: 0 3px;
-            }}
-            #actionContainer {{
-                background-color: transparent;
-            }}
-            ToolButton {{
-                background-color: transparent;
-                border: none;
-                border-radius: 3px;
-                padding: 1px;
-            }}
-            ToolButton:hover {{
-                background-color: {btn_hover};
-            }}
-            ToolButton:pressed {{
-                background-color: {btn_hover};
-            }}
-        """)
+        self.refresh_style()
 
     def set_icon(self, icon):
         self._icon_widget.setIcon(icon)

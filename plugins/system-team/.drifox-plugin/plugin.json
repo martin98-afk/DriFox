@@ -39,6 +39,7 @@
     "ui.events",
     "ui.slots",
     "plugin.control",
+    "plugin.tools.manage",
     "agent.read",
     "team.read",
     "team.dispatch",

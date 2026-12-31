@@ -157,6 +157,10 @@ class TestTokenStore:
 # ═══════════════════════════════════════════════════
 
 
+# 这些请求只发往下面启动的临时回环服务器，不能经由系统 HTTP 代理。
+_open_loopback = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+
+
 class TestCallbackServer:
     def test_start_returns_redirect_uri_with_port(self):
         server = CallbackServer()
@@ -186,7 +190,7 @@ class TestCallbackServer:
             target = f"{server.redirect_uri}?code=THE_CODE&state=THE_STATE"
             # 在新线程发请求，主线程等待结果
             threading.Thread(
-                target=lambda: urllib.request.urlopen(target, timeout=5).read(),
+                target=lambda: _open_loopback(target, timeout=5).read(),
                 daemon=True,
             ).start()
 
@@ -203,7 +207,7 @@ class TestCallbackServer:
             server.start()
             target = f"{server.redirect_uri}?error=access_denied&error_description=user+refused"
             try:
-                urllib.request.urlopen(target, timeout=5).read()
+                _open_loopback(target, timeout=5).read()
             except urllib.error.HTTPError:
                 pass  # 400 是预期
 
@@ -219,7 +223,7 @@ class TestCallbackServer:
         try:
             server.start()
             try:
-                urllib.request.urlopen(server.redirect_uri, timeout=5).read()
+                _open_loopback(server.redirect_uri, timeout=5).read()
             except urllib.error.HTTPError:
                 pass
 
@@ -234,7 +238,7 @@ class TestCallbackServer:
         try:
             server.start()
             with pytest.raises(urllib.error.HTTPError) as exc:
-                urllib.request.urlopen(f"http://127.0.0.1:{server.port}/other", timeout=5)
+                _open_loopback(f"http://127.0.0.1:{server.port}/other", timeout=5)
             assert exc.value.code == 404
         finally:
             server.close()
@@ -262,7 +266,7 @@ class TestCallbackServer:
         port = server.port
         server.close()
         with pytest.raises(Exception):
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/callback", timeout=2)
+            _open_loopback(f"http://127.0.0.1:{port}/callback", timeout=2)
 
 
 # ═══════════════════════════════════════════════════
@@ -559,7 +563,7 @@ class TestAuthorizationDrive:
 
         def _fake_browser_open(url, *a, **k):
             callback_url = holder["uri"] + "?code=real-code&state=any"
-            with urllib.request.urlopen(callback_url, timeout=5):
+            with _open_loopback(callback_url, timeout=5):
                 pass
             return True
 

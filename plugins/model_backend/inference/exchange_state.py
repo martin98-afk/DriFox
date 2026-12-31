@@ -122,10 +122,10 @@ class ExchangeState:
         messages: List[Dict],
         session_messages: List[Dict],
         llm_config: Dict,
-        tools: List[Dict],
+        tools: Optional[List[Dict]],
         event_bus: Any,
         tool_resources: Any,
-        initial_compaction_cache: Dict,
+        initial_compaction_cache: Optional[Dict],
     ) -> "ExchangeState":
         """从构造函数参数构建状态"""
         return cls(
@@ -198,8 +198,13 @@ class ExchangeState:
         （用旧会话的消息浪费 tokens）。保持取消标志不变确保 worker
         恢复后立刻退出循环。
         """
-        # 重置工具调用
-        self.tool_call = ToolCallState()
+        # 构造时借用调用方的消息和配置，只释放引用，不原地清空。
+        self.initial_messages = []
+        self.initial_session_messages = []
+        self.llm_config = {}
+        self.tool_resources = None
+        self.compaction = CompactionState()
+        self.tool_call = ToolCallState(execution_cancelled=self.tool_call.execution_cancelled)
 
         # 重置响应内容
         self.response = ResponseContentState()

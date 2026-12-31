@@ -383,9 +383,11 @@ class ProviderRegistry:
         incoming = {n: p for n, p in candidate.snapshot().items() if p.source == source}
         with self._lock:
             current = {n for n, p in self._providers.items() if p.source == source}
-            if current != owned or any(self._providers.get(n) is not before.get(n) for n in owned | incoming.keys()):
+            affected = owned | incoming.keys()
+            if current != owned or any(self._providers.get(n) is not before.get(n) for n in affected):
                 raise RuntimeError(f"{source} 重载期间服务商注册发生变化")
-            if owned and any(incoming.get(n) is not before[n] for n in owned):
+            # 新插件首次跨根覆盖时也会替换旧定义，原有会话仍需保留旧入口。
+            if any(n in before and incoming.get(n) is not before[n] for n in affected):
                 snapshot = turns.preserve_registry(self, ("_providers", "_entry_scopes"))
                 if snapshot is not None:
                     snapshot._warmup_done = True
@@ -399,17 +401,21 @@ class ProviderRegistry:
         retired, published = [], []
         with self._lock:
             self._entry_scopes.update(pending)
+            snapshots = None
             for scope, entries in tuple(self._entry_scopes.items()):
                 live = {k: v for k, v in entries.items() if self._providers.get(k) is v}
-                if not live and not scope.closed and any(
-                    any(snapshot._providers.get(k) is v for k, v in entries.items())
-                    for snapshot in turns.snapshots(self)
-                ):
-                    del self._entry_scopes[scope]
-                    turns.retire_when_unused(
-                        self, lambda table: any(table._providers.get(k) is v for k, v in entries.items()), scope.close
-                    )
-                    continue
+                if not live and not scope.closed and entries:
+                    # 同一批发布只需查一次历史表，实际保留期限仍按每个入口分别判断。
+                    if snapshots is None:
+                        snapshots = turns.snapshots(self)
+
+                    def uses_entry(table, definitions=entries):
+                        return any(table._providers.get(k) is v for k, v in definitions.items())
+
+                    if any(map(uses_entry, snapshots)):
+                        del self._entry_scopes[scope]
+                        turns.retire_when_unused(self, uses_entry, scope.close)
+                        continue
                 if scope.closed or not live:
                     del self._entry_scopes[scope]
                     scope.closed = True
@@ -425,8 +431,11 @@ class ProviderRegistry:
         with self._lock:
             for table in turns.snapshots(self):
                 for scope, entries in tuple(table._entry_scopes.items()):
-                    if scope not in self._entry_scopes and any(entry.source == source for entry in entries.values()):
-                        scope.closed = True
+                    if any(entry.source == source for entry in entries.values()):
+                        # 同一入口的定义都来自同一插件。快照的入口表也要释放对旧定义的引用。
+                        del table._entry_scopes[scope]
+                        if scope not in self._entry_scopes:
+                            scope.closed = True
                 table._providers = {n: p for n, p in table._providers.items() if p.source != source}
             for name in [n for n, p in self._providers.items() if p.source == source]:
                 del self._providers[name]
@@ -547,18 +556,21 @@ class ProviderRegistry:
             # 同步模块异常时不影响主程序，直接回退到插件模型
             return static
 
-        merged: Dict[str, List[str]] = {}
-        for provider_name, static_models in static.items():
-            merged_models: List[str] = list(static_models)
-            seen_lower = {m.strip().lower() for m in merged_models}
-            dynamic_models = dynamic_providers.get(provider_name, [])
+        # 注册时已精简静态目录，provider_models() 返回独立列表，仅有新增型号时才需再次筛选。
+        for provider_name, models in static.items():
+            dynamic_models = dynamic_providers.get(provider_name)
+            if not dynamic_models:
+                continue
+            original_count = len(models)
+            seen_lower = {m.strip().lower() for m in models}
             for model in dynamic_models:
                 key = model.strip().lower()
                 if key and key not in seen_lower:
-                    merged_models.append(model)
+                    models.append(model)
                     seen_lower.add(key)
-            merged[provider_name] = recent_models(merged_models)
-        return merged
+            if len(models) != original_count:
+                static[provider_name] = recent_models(models)
+        return static
 
     # ── 查询执行（余额 / 套餐用量）─────────────────────────
 

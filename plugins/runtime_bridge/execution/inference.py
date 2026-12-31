@@ -10,7 +10,7 @@ from . import explicit_reads
 def complete(owner, client, messages, tools, policy):
     # 预算约束所有驱动，在准备请求（包括可能触发的摘要）前检查。
     if owner._check_loop_round_limit():
-        raise RuntimeError("已达到会话运行预算（最大循环轮数）")
+        raise RuntimeError("[budget_exhausted] 已达到会话运行预算（最大循环轮数）")
     prepared = client.prepare(messages, tools, review=policy is not None)
     if policy is None:
         return client.complete(prepared)

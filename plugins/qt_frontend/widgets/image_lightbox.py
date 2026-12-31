@@ -182,9 +182,9 @@ class ImageLightbox(QDialog):
     def _loaded(self, image):
         job = self._loading
         self._loading = None
-        if self._target == self.index:
+        if job is None or self._target == self.index:
             return
-        if job.index == self._target:
+        if not job.cancelled and job.index == self._target:
             if not image.isNull():
                 self._display(QPixmap.fromImage(image))
                 return
@@ -204,6 +204,9 @@ class ImageLightbox(QDialog):
         self.fit()
 
     def hideEvent(self, event):
+        if self._loading is not None:
+            # 取消排队中的整图解码。即使马上重新打开同一页，也不能采用旧任务的结果。
+            self._loading.cancel()
         self._zoom_motion.stop()
         self._load_hint.stop()
         self._target = self.index

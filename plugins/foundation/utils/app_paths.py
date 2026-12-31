@@ -91,13 +91,17 @@ def normalize_workspace_paths(paths: list[str]) -> list[str]:
 
 def workspace_labels(roots):
     """同名目录按绑定顺序编号，浏览和手动输入使用同一套路径。"""
-    used_names = set()
+    # 名称不会在遍历中释放，同名目录从上次编号继续，同时避开原本带编号的目录。
+    next_number = {}
     for root in roots:
         base = os.path.basename(os.path.normpath(root)) or os.path.splitdrive(root)[0] or "工作区"
+        key = base.casefold()
         name = base
-        number = 2
-        while name.casefold() in used_names:
+        if key in next_number:
+            number = next_number[key]
+            while f"{key} ({number})" in next_number:
+                number += 1
             name = f"{base} ({number})"
-            number += 1
-        used_names.add(name.casefold())
+            next_number[key] = number + 1
+        next_number[name.casefold()] = 2
         yield name, root

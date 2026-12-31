@@ -22,24 +22,12 @@ AST 源码断言（同 test_session_save_team_welcome.py 风格）。
 
 import ast
 import sys
-from pathlib import Path
 
 import pytest
 
+from tests.main_window_source import method_node as _load_method
+
 pytest.importorskip("PyQt5.QtWidgets")
-
-_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
-
-
-def _load_method(name: str) -> ast.FunctionDef:
-    tree = ast.parse(_SRC_PATH.read_text(encoding="utf-8"), filename=str(_SRC_PATH))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == "OpenAIChatToolWindow":
-            for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name == name:
-                    return item
-    raise AssertionError(f"未找到方法 OpenAIChatToolWindow.{name}")
 
 
 def _source(method: ast.FunctionDef) -> str:

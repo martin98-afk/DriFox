@@ -6,7 +6,7 @@ import pytest
 from PyQt5 import sip
 from PyQt5.QtCore import QCoreApplication, QEvent
 
-from plugins.qt_frontend import main_widget
+from plugins.qt_frontend.widgets.conversation import message_batches_mixin
 from tests.ui.test_history_first_paint import _make_messages, _seed_history
 
 pytestmark = pytest.mark.ui
@@ -47,7 +47,7 @@ def test_first_frame_matches_final_draft_and_home_layout(ui_app, qtbot, monkeypa
     composer = chat._bottom_input_container
     toolbar = chat._bottom_toolbar_strip
     delays = []
-    schedule = main_widget._schedule_lazy_batch
+    schedule = message_batches_mixin._schedule_lazy_batch
 
     def track(host, delay):
         if host is chat and gate.is_waiting:
@@ -57,7 +57,7 @@ def test_first_frame_matches_final_draft_and_home_layout(ui_app, qtbot, monkeypa
     def geometry():
         return vp.size(), chat._session_bar.geometry(), composer.geometry(), toolbar.geometry()
 
-    monkeypatch.setattr(main_widget, "_schedule_lazy_batch", track)
+    monkeypatch.setattr(message_batches_mixin, "_schedule_lazy_batch", track)
     tall = _seed_history(chat, _make_messages(3, False), "frames-tall")
     short = _seed_history(chat, _make_messages(2, False), "frames-short")
     draft = "多行草稿" + "\n下一行" * 7

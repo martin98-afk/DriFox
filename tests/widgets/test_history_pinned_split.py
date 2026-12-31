@@ -1,19 +1,22 @@
 # -*- coding: utf-8 -*-
 """置顶/非置顶拆分纯函数测试（不依赖 Qt 实例）"""
 
-import importlib.util
-import sys
-from pathlib import Path
+from collections import OrderedDict
+from importlib import import_module
 
-_MODULE = Path(__file__).resolve().parents[2] / "plugins" / "history-manager" / "ui" / "history_card.py"
+from tests.widgets.history_web_harness import history as history
 
 
 def _load_module():
-    spec = importlib.util.spec_from_file_location("history_card_mod", str(_MODULE))
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("history_card_mod", mod)
-    spec.loader.exec_module(mod)
-    return mod
+    return import_module("plugins.history-manager.ui.history_card")
+
+
+def test_preview_exports_keep_the_sdk_contract():
+    from drifox_zero.sdk import format_relative_time, get_message_preview
+
+    module = _load_module()
+    assert module.format_relative_time is format_relative_time
+    assert module.get_message_preview is get_message_preview
 
 
 def _entry(i, sid, pinned=False, last_time="2026-09-12 00:00:00"):
@@ -52,35 +55,51 @@ def test_split_empty():
     assert mod.split_pinned_entries([]) == ([], [])
 
 
-def test_group_dates_are_local_to_each_history_refresh(qtbot, monkeypatch):
-    mod = _load_module()
-    card = mod.HistoryCard()
-    qtbot.addWidget(card)
+def test_group_dates_are_local_to_each_history_refresh(history, monkeypatch):
+    """相同时间戳按分钟缓存，不跨刷新桶复用。历史与归档顺序、时间和选中行均须正确。"""
+    web = history.web
     calls = []
-    classify = card._get_date_category
-    monkeypatch.setattr(card, "_get_date_category", lambda stamp: calls.append(stamp) or classify(stamp))
-    card._all_history = [
-        _entry(0, "a", last_time="2000-03-01 11:10:00")[1],
-        _entry(1, "b", last_time="2002-03-01 11:10:00")[1],
-        _entry(2, "c", last_time="2002-03-01 12:00:00")[1],
+    clock = [60]
+    monkeypatch.setattr(web, "_RELATIVE_TIME_CACHE", OrderedDict())
+    monkeypatch.setattr(web, "time", type("Clock", (), {"time": lambda: clock[0]}))
+    monkeypatch.setattr(web, "format_relative_time", lambda stamp: calls.append(stamp) or stamp[:4] + "年")
+    older, newer = "2000-03-01 11:10:00", "2002-03-01 11:10:00"
+    rows = [
+        {"session_id": sid, "last_time": stamp, "path": sid + ".jsonl.zst"}
+        for sid, stamp in (("b", newer), ("c", newer), ("a", older))
     ]
-    card._current_index = 2
-    card._prepare_history_render_queue()
-    assert len(calls) == 2
-    assert [item[1:] for item in card._render_queue if item[0] == "header"] == [("2002年", 2), ("2000年", 1)]
-    assert [item[2:] for item in card._render_queue if item[0] == "session"] == [(1, False), (2, True), (0, False)]
+    history.refresh(rows, "c")
+    assert calls == [newer, older]
+    assert history.js("state.rows.map(r=>[r.id,r.meta,r.selected])") == [
+        ["b", "2002年", False],
+        ["c", "2002年", True],
+        ["a", "2000年", False],
+    ]
     calls.clear()
-    card._render_queue.clear()
-    card._archived_sessions = [{"saved_at": row["last_time"], "path": row["session_id"]} for row in card._all_history]
-    card._prepare_archived_render_queue()
-    assert len(calls) == 2
-    assert [item[1]["path"] for item in card._render_queue if item[0] == "archived"] == ["a", "b", "c"]
+    clock[0] += 60
+    history.records[:] = [rows[2], rows[0], rows[1]]
+    history.emit("data", history.page.rpc_switch_tab("archived"))
+    assert calls == [older, newer]
+    assert history.js("list.items.filter(r=>r.kind==='archived').map(r=>[r.path,r.meta])") == [
+        ["a.jsonl.zst", "2000年"],
+        ["b.jsonl.zst", "2002年"],
+        ["c.jsonl.zst", "2002年"],
+    ]
+
+
+def test_pinned_sessions_have_one_current_row_and_reappear_if_collapsed(history):
+    history.refresh([{"session_id": sid, "pinned": sid != "b"} for sid in ("c", "b", "a")], "a")
+    assert history.js("list.items.filter(r=>r.zone==='pins').map(r=>r.id)") == ["c", "a"]
+    assert history.js("list.items.filter(r=>r.selected).map(r=>r.id)") == ["a"]
+    assert history.js("list.items.filter(r=>r.zone==='recent').map(r=>r.id)") == ["b"]
+    history.js("toggleSectionFold('pins')")
+    assert history.js("list.items.filter(r=>r.zone==='recent').map(r=>r.id)") == ["c", "b", "a"]
+    assert history.js("list.items.filter(r=>r.selected).map(r=>r.id)") == ["a"]
 
 
 def test_search_reuses_syllables_for_full_spelling_and_initials(monkeypatch):
-    import pytest
+    import pypinyin as pinyin
 
-    pinyin = pytest.importorskip("pypinyin")
     match = _load_module()._matches_search
     calls = []
     original = pinyin.lazy_pinyin
@@ -91,3 +110,20 @@ def test_search_reuses_syllables_for_full_spelling_and_initials(monkeypatch):
     assert match(session, "GUI DANG", cache)
     assert not match(session, "missing", cache)
     assert calls == ["归档", "历史记录"]
+
+
+def test_search_does_not_reuse_stale_spelling_after_rename():
+    match = _load_module()._matches_search
+    session = {"title": "归档", "session_id": "s1"}
+    cache = {}
+    assert match(session, "gui dang", cache)
+    session["title"] = "会议"
+    assert not match(session, "gui dang", cache)
+    assert match(session, "hui yi", cache)
+
+
+def test_search_uses_projected_text_for_non_string_fields():
+    match = _load_module()._matches_search
+    assert match({"title": ("会议",), "preview": None}, "会议")
+    assert match({"title": None, "preview": ("预览",)}, "预览")
+    assert not match({"title": None, "preview": None}, "none")

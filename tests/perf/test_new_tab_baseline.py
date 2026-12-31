@@ -1,50 +1,32 @@
 # -*- coding: utf-8 -*-
-"""新建标签页基准测试（性能基线 + 功能安全网）。
+"""单窗口新建会话性能基线与功能回归。
 
-测量对象：TabManagerWindow.spawn_tab(source, new_session=True) 完整链路，
-即用户点击「新建标签页」后的全部主线程工作：
-    window_init    OpenAIChatToolWindow.__init__（整套 UI/卡片/后端创建）
-    add_window     TabManagerWindow.add_window（QStackedWidget + Tab 面板 + showEvent 同步段）
-    create_session QTimer(0) → _create_new_session（会话创建，含 [Perf-CreateSession] 4 子段日志）
-    welcome_render 欢迎卡片创建（QWebEngineView，同步段）
-    workdir_sync   QTimer(500) → _sync_working_directory（工作目录就绪）
-    total          spawn_tab 调用 → 全部哨兵齐（窗口可交互）
-
-打点方式：pytest 进程内 monkeypatch 类方法计时 + loguru 捕获业务内建
-[Perf-CreateSession] 日志，不修改任何业务代码。
-
-数据落点：cwd=仓库根的 .drifox/（已 gitignore）。测试会创建若干空会话，
-属预期副作用。
-
-运行：
-    cd <仓库根> && python -m pytest tests/perf/test_new_tab_baseline.py -v -s
-注意：本测试创建真实 Qt 窗口（桌面平台短暂闪现），需图形会话；不能 offscreen
-（QtWebEngine 在 offscreen 下原生层 0xC0000409 崩溃）。
+在 Qt 离屏环境先构造真实窗口，单独记录首次工作目录同步和延迟提示安装。
+随后测量 spawn_tab 调用到新会话绑定且欢迎卡和目录就绪，按轮记录各阶段。
+复用窗口或工作目录时，对应的未执行阶段记为 null。基线 JSON 写入 pytest 临时目录。
 """
 
 import json
 import os
 import re
 import statistics
+import sys
 import time
 from datetime import datetime
-from pathlib import Path
 
 import pytest
 
 # ── Qt 属性必须在 QApplication 创建前设置（与 main.py 对齐）──────────────────
-from PyQt5.QtCore import Qt, QEventLoop, QTimer
+from PyQt5.QtCore import QCoreApplication, QEvent, QEventLoop, Qt, QTimer
 from PyQt5.QtWidgets import QApplication, QWidget
 
-QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
-QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
-QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
-QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+if QApplication.instance() is None:
+    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_EnableHighDpiScaling)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_UseHighDpiPixmaps)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
 
-# QtWebEngine 类必须在 QCoreApplication 实例化前导入（main.py 同款约束）
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-N_ROUNDS = 25  # 基线重复次数（P25/中位数/最大值；25 轮使 P25 运行间偏差 <5%）
+N_ROUNDS = 25
 SPAWN_TIMEOUT_S = 20.0  # 单轮哨兵等待上限
 
 
@@ -81,10 +63,10 @@ class FakePage(QWidget):
 
         return FakeSignal()
 
-    def setUpdatesEnabled(self, enabled):
+    def setUpdatesEnabled(self, enable):
         pass
 
-    def update(self):
+    def update(self, *args, **kwargs):
         pass
 
     def show_splitter(self):
@@ -100,108 +82,67 @@ _ss_frames = {}  # {(file, funcname): count}（批2 重复链验证门）
 
 
 def _install_ss_counter(mp):
-    """包装 QWidget/QFrame/QLabel/QPushButton.setStyleSheet 统计调用次数与来源帧"""
-    import os
-    import traceback
+    """QFrame、QLabel 和 QPushButton 都继承这个方法，逐层包装会重复计数。"""
+    original = QWidget.setStyleSheet
 
-    from PyQt5.QtWidgets import QFrame, QLabel, QPushButton, QWidget
-
-    def _wrap(cls):
-        orig = cls.setStyleSheet
-
-        def counted(self, style_sheet):
-            if _ss_counter["on"]:
-                _ss_counter["sync"] += 1
-                for fr in reversed(traceback.extract_stack()[:-1]):
-                    fn = os.path.basename(fr.filename)
-                    if fn.startswith("Qt") or fn in (
-                        "test_new_tab_baseline.py",
-                        "coding_plan_ring.py",
-                    ) and False:
-                        continue
-                    if fn == "test_new_tab_baseline.py":
-                        continue
-                    # 跳过 qfw 内部 style_sheet 等转发帧，取第一个业务帧
-                    _ss_frames[(fn, fr.name)] = _ss_frames.get((fn, fr.name), 0) + 1
+    def counted(self, sheet):
+        if _ss_counter["on"]:
+            _ss_counter["sync"] += 1
+            # 仅读最近的业务调用帧，避免测量期间为每次改样式生成完整调用栈。
+            frame = sys._getframe(1)
+            while frame is not None:
+                code = frame.f_code
+                filename = os.path.basename(code.co_filename)
+                if not filename.startswith("Qt") and code.co_filename != __file__:
+                    key = filename, code.co_name
+                    _ss_frames[key] = _ss_frames.get(key, 0) + 1
                     break
+                frame = frame.f_back
+        return original(self, sheet)
 
-            return orig(self, style_sheet)
+    mp.setattr(QWidget, "setStyleSheet", counted)
 
-        mp.setattr(cls, "setStyleSheet", counted, raising=True)
-
-    for _cls in (QWidget, QFrame, QLabel, QPushButton):
-        _wrap(_cls)
-
-
-# ── 计时打点存储：{id(win): {stage: [ms, ...]}} ─────────────────────────────
-_stages: dict = {}
-_sync_done_at: dict = {}  # {id(win): sync 完成的 perf_counter 时刻（真实打点）}
-_create_session_totals: list = []  # 每窗口 create_session 整体耗时（ms）
-_perf_log_lines: list = []  # [Perf-CreateSession] 日志原文
 
 _PERF_LOG_RE = re.compile(
     r"auto_save=(\d+)ms\s+cache_cards=(\d+)ms\s+backend_create=(\d+)ms\s+ui_cleanup=(\d+)ms\s+total=(\d+)ms"
 )
 
 
-def _rec(win, key: str, ms: float) -> None:
-    _stages.setdefault(id(win), {}).setdefault(key, []).append(ms)
-
-
 def _install_timing_hooks(monkeypatch):
-    """类级计时包装（monkeypatch 自动 restore，不改业务代码）"""
+    """记录当前轮各阶段，按窗口分开，避免后台视图的回调混入。"""
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
     from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
 
-    def _wrap(cls, name):
-        orig = cls.__dict__[name]
+    stages = {}
 
-        if name == "add_window":
+    def wrap(cls, name, key):
+        original = getattr(cls, name)
 
-            def timed_add(self, window, *args, **kwargs):
-                t0 = time.perf_counter()
-                result = orig(self, window, *args, **kwargs)
-                ms = (time.perf_counter() - t0) * 1000
-                _rec(window, "add_window", ms)  # 记到被添加窗口，与其它阶段同轴
+        def timed(self, *args, **kwargs):
+            start = time.perf_counter()
+            result = original(self, *args, **kwargs)
+            end = time.perf_counter()
+            win = self
+            if name == "add_window":
+                win = args[0] if args else kwargs["window"]
+            if name == "_sync_working_directory" and not _workdir_ready(win):
                 return result
+            record = stages.setdefault(id(win), {})
+            record.setdefault(key, round((end - start) * 1000, 3))
+            if name == "_create_new_session":
+                record["session_id"] = self._current_session_id
+            elif name == "_sync_working_directory":
+                record.setdefault("workdir_ready_at", end)
+            return result
 
-            wrapper = timed_add
-        elif name == "__init__":
+        monkeypatch.setattr(cls, name, timed)
 
-            def timed_init(self, *args, **kwargs):
-                t0 = time.perf_counter()
-                orig(self, *args, **kwargs)
-                _rec(self, "window_init", (time.perf_counter() - t0) * 1000)
-
-            wrapper = timed_init
-        else:
-
-            def timed(self, *args, **kwargs):
-                t0 = time.perf_counter()
-                result = orig(self, *args, **kwargs)
-                _ms = (time.perf_counter() - t0) * 1000
-                _rec(self, name, _ms)
-                if name == "_sync_working_directory":
-                    _sync_done_at[id(self)] = time.perf_counter()
-                return result
-
-            wrapper = timed
-
-        monkeypatch.setattr(cls, name, wrapper, raising=True)
-
-    _wrap(OpenAIChatToolWindow, "__init__")
-    _wrap(OpenAIChatToolWindow, "_create_new_session")
-    _wrap(OpenAIChatToolWindow, "_show_initial_welcome")
-    _wrap(OpenAIChatToolWindow, "_sync_working_directory")
-    _wrap(TabManagerWindow, "add_window")
-
-
-def _install_log_capture():
-    """捕获业务内建 [Perf-CreateSession] 分阶段日志（INFO 级）"""
-    from loguru import logger
-
-    sink_id = logger.add(lambda m: _perf_log_lines.append(str(m)), level="INFO")
-    return sink_id  # 调用方 logger.remove(sink_id)
+    wrap(OpenAIChatToolWindow, "__init__", "window_init_ms")
+    wrap(OpenAIChatToolWindow, "_create_new_session", "create_session_ms")
+    wrap(OpenAIChatToolWindow, "_show_initial_welcome", "welcome_render_ms")
+    wrap(OpenAIChatToolWindow, "_sync_working_directory", "workdir_sync_ms")
+    wrap(TabManagerWindow, "add_window", "add_window_ms")
+    return stages
 
 
 def _median_safe(vals):
@@ -215,89 +156,71 @@ def _p25(vals):
     return statistics.quantiles(vals, n=4, method="inclusive")[0]
 
 
-def _stage(win, key: str):
-    vals = _stages.get(id(win), {}).get(key)
-    return vals[0] if vals else None
+def _workdir_ready(win):
+    resources = win.backend.tool_resources
+    workdir = win._get_current_workdir() if resources is not None else ""
+    return bool(workdir) and resources.get_workdir() == workdir
 
 
-def _parse_create_session_breakdown():
-    """取最新一条 [Perf-CreateSession] 的 4 子段明细"""
-    for line in reversed(_perf_log_lines):
-        m = _PERF_LOG_RE.search(line)
-        if m:
-            return {
-                "auto_save": int(m.group(1)),
-                "cache_cards": int(m.group(2)),
-                "backend_create": int(m.group(3)),
-                "ui_cleanup": int(m.group(4)),
-                "sum_total": int(m.group(5)),
-            }
-    return {}
+def _welcome_ready(win):
+    card = win._welcome_card_cache.get(win._window_id)
+    return (
+        card is not None
+        and not getattr(win, "_welcome_render_pending", False)
+        and win.chat_layout.indexOf(card) >= 0
+        and card.isVisible()
+    )
 
 
 def _wait_new_tab_ready(win, timeout_s: float = SPAWN_TIMEOUT_S):
-    """等待新标签页两个就绪哨兵：welcome 卡片创建 + workdir 同步完成"""
+    """按实际挂载的欢迎卡片和当前工作目录判断就绪，允许复用已有控件。"""
     deadline = time.perf_counter() + timeout_s
-    while time.perf_counter() < deadline:
-        _drain(20)
-        if _stage(win, "_show_initial_welcome") is not None and _stage(win, "_sync_working_directory") is not None:
-            return True
-    return False
+    while not (_welcome_ready(win) and _workdir_ready(win)):
+        if time.perf_counter() >= deadline:
+            return False
+        _drain(10)
+    return True
 
 
-def _spawn_and_measure(tm, source):
-    """一轮：新建标签页 + 全链计时，返回该轮结构化数据"""
+def _spawn_and_measure(tm, source, stages, detail):
+    """逐轮清空阶段和日志，计入 spawn 同步段并等待本轮新会话真正就绪。"""
+    previous = source._current_session_id
+    stages.clear()
+    detail.clear()
     _ss_counter["sync"] = 0
     _ss_frames.clear()
-    t0s = time.perf_counter()
+    start = time.perf_counter()
     _ss_counter["on"] = True
-    win = tm.spawn_tab(source, new_session=True)
-    _ss_counter["on"] = False
-    ss_sync = _ss_counter["sync"]
-    sync_wall_ms = (time.perf_counter() - t0s) * 1000  # spawn_tab 调用墙钟（同步段）
-    assert win is not None, "spawn_tab 返回 None（创建失败）"
-    t0 = time.perf_counter()
-    # b) 异步完成链哨兵：workdir_sync 就绪时刻
-    while time.perf_counter() - t0 < SPAWN_TIMEOUT_S:
-        _drain(20)
-        if _stage(win, "_sync_working_directory") is not None:
-            break
-    else:
-        pytest.fail("20s 内 workdir_sync 未执行")
-    async_chain_ms = (time.perf_counter() - t0) * 1000
-    # c) 完整口径哨兵：welcome 也就绪
-    while time.perf_counter() - t0 < SPAWN_TIMEOUT_S:
-        _drain(20)
-        if _stage(win, "_show_initial_welcome") is not None:
-            break
-    else:
-        pytest.fail("20s 内 welcome 未渲染")
-    total_ms = (time.perf_counter() - t0) * 1000
-
-    detail = _parse_create_session_breakdown()
-    init_ms = _stage(win, "window_init")
+    try:
+        win = tm.spawn_tab(source, new_session=True)
+    finally:
+        _ss_counter["on"] = False
+    returned = time.perf_counter()
+    assert win is source and win._current_session_id != previous
+    deadline = start + SPAWN_TIMEOUT_S
+    while not _workdir_ready(win):
+        if time.perf_counter() >= deadline:
+            pytest.fail("20s 内工作目录未就绪")
+        _drain(10)
+    workdir_ready = time.perf_counter()
+    assert _wait_new_tab_ready(win, deadline - workdir_ready), "20s 内欢迎卡片未挂载"
+    ready = time.perf_counter()
+    assert ready <= deadline
+    assert win.backend.selected_session_id == win._current_session_id
+    record = stages[id(win)]
+    assert record["session_id"] == win._current_session_id, "计时记录必须来自本轮会话"
+    assert detail, "本轮没有收到会话创建日志"
     return {
-        "window_init_ms": round(init_ms, 1) if init_ms is not None else None,
-        "sync_ms": round(sync_wall_ms, 1),  # a) 同步段（spawn_tab 墙钟，含 window_init+add_window）
-        "create_session_ms": (
-            round(_stage(win, "_create_new_session"), 1)
-            if _stage(win, "_create_new_session") is not None
-            else None
-        ),
-        "create_session_detail": detail,
-        "welcome_render_ms": (
-            round(_stage(win, "_show_initial_welcome"), 1)
-            if _stage(win, "_show_initial_welcome") is not None
-            else None
-        ),
-        "workdir_sync_ms": (
-            round(_stage(win, "_sync_working_directory"), 1)
-            if _stage(win, "_sync_working_directory") is not None
-            else None
-        ),
-        "async_chain_ms": round(async_chain_ms, 1),  # b) spawn → workdir 就绪
-        "total_ms": round(total_ms, 1),  # c) spawn → workdir+welcome 全就绪
-        "setstylesheet_sync": ss_sync,
+        "window_init_ms": record.get("window_init_ms"),
+        "add_window_ms": record.get("add_window_ms"),
+        "sync_ms": round((returned - start) * 1000, 3),
+        "create_session_ms": record["create_session_ms"],
+        "create_session_detail": dict(detail),
+        "welcome_render_ms": record.get("welcome_render_ms"),
+        "workdir_sync_ms": record.get("workdir_sync_ms"),
+        "async_chain_ms": round((workdir_ready - returned) * 1000, 3),
+        "total_ms": round((ready - start) * 1000, 3),
+        "setstylesheet_sync": _ss_counter["sync"],
         "session_id": win._current_session_id,
     }
 
@@ -307,16 +230,17 @@ def _spawn_and_measure(tm, source):
 
 @pytest.fixture(scope="module")
 def tab_env():
+    from loguru import logger
+
     from plugins.qt_frontend.utils.render_env import apply_render_env, default_config_path
 
     # 渲染环境 → 环境变量（QT_OPENGL=angle 等，绕开 Intel OpenGL ICD 崩溃路径）
     apply_render_env(default_config_path())
     for _k in ("QSG_RHI", "QSG_RHI_BACKEND"):
-        import os
-
         os.environ.pop(_k, None)
 
     app = QApplication.instance() or QApplication([])
+    assert isinstance(app, QApplication)
     app.setStyle("Fusion")
 
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
@@ -324,36 +248,70 @@ def tab_env():
 
     # module 级手动 monkeypatch（monkeypatch fixture 是 function 级，scope 冲突）
     mp = pytest.MonkeyPatch()
-    _install_timing_hooks(mp)
+    stages = _install_timing_hooks(mp)
     _install_ss_counter(mp)
-    sink_id = _install_log_capture()
 
+    detail = {}
+
+    def capture(message):
+        if match := _PERF_LOG_RE.search(message):
+            fields = ("auto_save", "cache_cards", "backend_create", "ui_cleanup", "sum_total")
+            detail.update(zip(fields, map(int, match.groups())))
+
+    sink_id = logger.add(capture, level="INFO", filter=lambda rec: "[Perf-CreateSession]" in rec["message"])
     tm = TabManagerWindow.create_instance()
     tm.complete_construction()
 
     # stub 网络类延迟预热（与新建标签页链路无关，避免污染计时/引入抖动）
     mp.setattr(OpenAIChatToolWindow, "_start_models_dev_sync", lambda self: None, raising=False)
 
-    # 预热窗口 w0：吃掉全局首次开销（Qt 组件/WebEngine profile/插件系统）
+    # 工具栏构造时已捕获函数。先接入探针并执行原函数，保留真实延迟安装。
+    from plugins.qt_frontend.widgets import simple_hover_tooltip as tips
+
+    calls = []
+    install = tips.batch_install_hover_tooltips
+
+    def track_install(host, *args, **kwargs):
+        install(host, *args, **kwargs)
+        calls.append(id(host))
+
+    mp.setattr(tips, "batch_install_hover_tooltips", track_install)
     fake_page = FakePage()
     w0 = OpenAIChatToolWindow(fake_page)
+    probe = QWidget(w0)
+    probe.hide()
+    tips.set_initial_hover_text(probe, "启动提示")
+    installed_early = bool(calls) or id(probe) in tips._filters
+    already_ready = w0.backend.tool_resources is not None
+    resources_ready = []
+    w0.backend.tool_resources_ready.connect(lambda: resources_ready.append(time.perf_counter()))
+    shown_at = time.perf_counter()
     tm.add_window(w0)
     tm.show()
     _drain(2500)
     assert w0._current_session_id, "预热窗口会话未初始化"
-
-    yield {"tm": tm, "w0": w0}
-
-    from loguru import logger
-
-    from PyQt5.QtCore import QCoreApplication, QEvent
+    installed = id(probe) in tips._filters
+    probe.deleteLater()
+    yield {
+        "tm": tm,
+        "w0": w0,
+        "stages": stages,
+        "detail": detail,
+        "startup": dict(stages[id(w0)]),
+        "shown_at": shown_at,
+        "resources_ready": tuple(resources_ready),
+        "already_ready": already_ready,
+        "tooltip_calls": calls,
+        "tooltip_early": installed_early,
+        "tooltip_installed": installed,
+    }
 
     # 在 QApplication 仍存活时释放窗口和动画计时器，避免退出时跨 Qt 析构。
     try:
         tm.cleanup()
     finally:
         tm.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         logger.remove(sink_id)
         mp.undo()
 
@@ -362,65 +320,70 @@ def tab_env():
 
 
 def test_workdir_ready_without_fixed_delay(tab_env):
-    """新建标签页后工作目录应在 tool_resources 就绪事件驱动下早期同步。
-
-    修复前：showEvent 硬注册 QTimer.singleShot(500, _sync_working_directory)，
-    workdir 就绪恒 ≥500ms → 本用例失败（RED）。
-    修复后：tool_resources 就绪信号驱动，≈300ms 内完成（GREEN）。
-    注：循环采样仅为测量就绪时刻，业务链路仍是事件驱动非轮询。
-    """
-    tm, w0 = tab_env["tm"], tab_env["w0"]
-
-    win = tm.spawn_tab(w0, new_session=True)
-    assert win is not None
-
-    # 语义断言（负载免疫）：executor 就绪信号 → sync 完成 的间隔必须 <150ms。
-    # 事件驱动：信号后经 singleShot(0) 即同步；若固定 500ms 定时器回归，
-    # 间隔 ≈500ms - 就绪时刻 ≈300ms+，必被抓到。墙钟仅作 2s 防悬挂上限。
-    ready_at = []
-    win.backend.tool_resources_ready.connect(lambda: ready_at.append(time.perf_counter()))
-
-    t0 = time.perf_counter()
-    elapsed = None
-    while time.perf_counter() - t0 < 2.0:
-        _drain(40)
-        if _stage(win, "_sync_working_directory") is not None:
-            elapsed = (time.perf_counter() - t0) * 1000
-            break
-    assert elapsed is not None, "2s 内 workdir_sync 未执行（tool_resources 就绪链断裂）"
-    assert win.backend.tool_resources is not None, "sync 已执行但 executor 为空（状态矛盾）"
+    """工作目录同步发生在首次显示。复用同一窗口新建会话时目录必须仍就绪。"""
+    win = tab_env["w0"]
+    ready_at = tab_env["resources_ready"]
+    done_at = tab_env["startup"]["workdir_ready_at"]
+    assert done_at - tab_env["shown_at"] < 2, "2s 内首次工作目录同步未完成"
+    assert ready_at or tab_env["already_ready"], "工具资源初始未就绪且未收到就绪通知"
     if ready_at:
-        # 用 sync 真实执行打点（非轮询发现时刻），剔除采样粒度与事件循环拥塞
-        gap_ms = (_sync_done_at[id(win)] - ready_at[-1]) * 1000
-        assert gap_ms < 400, (
-            f"executor 就绪→sync 执行间隔 {gap_ms:.0f}ms ≥400ms：固定 500ms 延迟回归或事件驱动失效"
-        )
-    # ready_at 为空 = executor 在 connect 前已就绪（同步兜底路径），无固定延迟可言
+        gap_ms = (done_at - ready_at[0]) * 1000
+        assert gap_ms < 400, f"工具就绪后等待了 {gap_ms:.0f}ms 才同步工作目录"
+    assert _workdir_ready(win)
+    previous = win._current_session_id
+    assert tab_env["tm"].spawn_tab(win, new_session=True) is win
+    assert win._current_session_id != previous and _workdir_ready(win)
 
 
 # ── 测试 1：性能基线 ───────────────────────────────────────────────────────
 
 
-def test_new_tab_performance_baseline(tab_env):
+def test_style_counter_counts_inherited_calls_once(tab_env):
+    """标签样式写入只算一次，防止同时拦截自身、父类和祖先类。"""
+    from PyQt5.QtWidgets import QFrame, QLabel, QPushButton
+
+    for cls in (QWidget, QFrame, QLabel, QPushButton):
+        widget = cls()
+        before = _ss_counter["sync"]
+        _ss_counter["on"] = True
+        try:
+            widget.setStyleSheet("color: red")
+        finally:
+            _ss_counter["on"] = False
+        assert _ss_counter["sync"] == before + 1 and widget.styleSheet() == "color: red"
+
+
+def test_new_tab_performance_baseline(tab_env, tmp_path):
     """新建标签页全链耗时基线：N 轮，输出中位数/最大值/明细，写 JSON 基线文件"""
     tm, w0 = tab_env["tm"], tab_env["w0"]
 
     rounds = []
-    for i in range(N_ROUNDS):
-        _drain(200)  # 轮间排水：让上轮 WebEngine 异步任务落地，避免挤进本轮计时
-        rounds.append(_spawn_and_measure(tm, w0))
+    peak_calls = {}
+    for _ in range(N_ROUNDS):
+        _drain(200)  # 等待上一轮的异步任务落地，避免挤进本轮计时
+        rounds.append(_spawn_and_measure(tm, w0, tab_env["stages"], tab_env["detail"]))
+        for key, count in _ss_frames.items():
+            peak_calls[key] = max(peak_calls.get(key, 0), count)
 
     totals = [r["total_ms"] for r in rounds]
     chains = [r["async_chain_ms"] for r in rounds]
+    sync = [r["sync_ms"] for r in rounds]
     summary = {
         "captured_at": datetime.now().isoformat(timespec="seconds"),
         "n_rounds": N_ROUNDS,
-        # P25 为稳定性基准口径：进程内窗口累积使每轮耗时单调上漂（每窗一组
-        # WebEngine 卡片），median 随漂移斜率跨运行漂移；P25 代表低负载下的
-        # 边际成本，跨运行偏差 <5%。
-        "total_ms": {"p25": round(_p25(totals), 1), "median": round(statistics.median(totals), 1), "max": round(max(totals), 1), "min": round(min(totals), 1)},
-        "async_chain_ms": {"p25": round(_p25(chains), 1), "median": round(statistics.median(chains), 1), "max": round(max(chains), 1)},
-        "sync_ms": {"p25": round(_p25([r["sync_ms"] for r in rounds]), 1), "median": round(statistics.median([r["sync_ms"] for r in rounds]), 1)},
+        "startup": {key: value for key, value in tab_env["startup"].items() if key.endswith("_ms")},
+        "total_ms": {
+            "p25": round(_p25(totals), 1),
+            "median": round(statistics.median(totals), 1),
+            "max": round(max(totals), 1),
+            "min": round(min(totals), 1),
+        },
+        "async_chain_ms": {
+            "p25": round(_p25(chains), 1),
+            "median": round(statistics.median(chains), 1),
+            "max": round(max(chains), 1),
+        },
+        "sync_ms": {"p25": round(_p25(sync), 1), "median": round(statistics.median(sync), 1)},
         "window_init_ms": {"median": _median_safe([r["window_init_ms"] for r in rounds])},
         "create_session_ms": {"median": _median_safe([r["create_session_ms"] for r in rounds])},
         "welcome_render_ms": {"median": _median_safe([r["welcome_render_ms"] for r in rounds])},
@@ -429,26 +392,24 @@ def test_new_tab_performance_baseline(tab_env):
         "rounds": rounds,
     }
 
-    out_dir = REPO_ROOT / "tests" / "perf" / "baselines"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "new_tab_baseline.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    output = tmp_path / "new_tab_baseline.json"
+    output.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print("\n===== 新建标签页基线 =====")
     for r in rounds:
         print(
             f"  total={r['total_ms']:>7.1f}ms  chain={r['async_chain_ms']:>6.1f}  sync={r['sync_ms']:>5.1f}"
             f"  init={r['window_init_ms']}"
-            f"  session={r['create_session_ms']:>5.1f}  welcome={r['welcome_render_ms']:>5.1f}"
-            f"  workdir={r['workdir_sync_ms']:>4.1f}"
+            f"  session={r['create_session_ms']:>5.1f}  welcome={r['welcome_render_ms']}"
+            f"  workdir={r['workdir_sync_ms']}"
         )
     print(
         f"  中位数: sync={summary['sync_ms']['median']}ms  async_chain={summary['async_chain_ms']['median']}ms"
         f"  total={summary['total_ms']['median']}ms (max {summary['total_ms']['max']}ms)"
     )
-    print(f"  create_session 子段（中位轮）: {summary['rounds'][len(rounds) // 2]['create_session_detail']}")
-    print(f"  基线 JSON → {out_dir / 'new_tab_baseline.json'}")
+    median_round = sorted(rounds, key=lambda row: row["total_ms"])[len(rounds) // 2]
+    print(f"  create_session 子段（中位轮）: {median_round['create_session_detail']}")
+    print(f"  基线 JSON → {output}")
 
     # 防呆上限：同步段样式调用暴涨检测
     ss_med = summary["setstylesheet_sync"]["median"]
@@ -456,48 +417,37 @@ def test_new_tab_performance_baseline(tab_env):
     assert ss_med <= 500, f"同步段 setStyleSheet {ss_med} 次，异常暴涨"
 
     # 批2 验证门：重复刷新链 ≤2 次/项（按来源帧统计）
-    for (fn, func), n in sorted(_ss_frames.items()):
+    for (fn, func), n in sorted(peak_calls.items()):
         if n >= 2:
             print(f"  [frames] {fn}:{func} = {n}")
-    assert _ss_frames.get(("coding_plan_ring.py", "_apply_sheet"), 0) <= 2, "ring 容器样式重复 set"
-    assert _ss_frames.get(("coding_plan_ring.py", "_build_ui"), 0) == 0, "ring 循环内逐 QLabel set 回归"
-    assert _ss_frames.get(("branch_chip.py", "_apply_style"), 0) <= 2, "branch chip 样式重复刷"
-    assert _ss_frames.get(("main_widget.py", "_refresh_project_branch_style"), 0) <= 6, "项目分支样式重复刷（>6）"
+    assert peak_calls.get(("coding_plan_ring.py", "_apply_sheet"), 0) <= 2, "ring 容器样式重复 set"
+    assert peak_calls.get(("coding_plan_ring.py", "_build_ui"), 0) == 0, "ring 循环内逐 QLabel set 回归"
+    assert peak_calls.get(("branch_chip.py", "_apply_style"), 0) <= 2, "branch chip 样式重复刷"
+    assert peak_calls.get(("main_widget.py", "_refresh_project_branch_style"), 0) <= 6, "项目分支样式重复刷（>6）"
 
     # 防呆上限（非优化目标）：单轮 20s 哨兵内完成；窗口/会话真实创建
     assert all(r["session_id"] for r in rounds)
+    assert len({r["session_id"] for r in rounds}) == N_ROUNDS
+    assert all(r["total_ms"] >= r["sync_ms"] for r in rounds)
+    assert all(r["window_init_ms"] is None and r["add_window_ms"] is None for r in rounds)
     assert summary["total_ms"]["median"] < 5000, f"中位数 {summary['total_ms']['median']}ms 异常偏离基线量级"
 
 
 # ── 测试 2：新建后 UI 元素存在且可用（重构安全网）───────────────────────────
 
 
-def test_new_tab_ui_elements_present(tab_env, monkeypatch):
-    """新建后：输入框/消息列表/标题栏存在、可用、可输入；两卡 ensure 链真实可用；
-    hover tooltip 延迟安装（同步段不发生）"""
+def test_new_tab_ui_elements_present(tab_env):
+    """初建时延迟安装提示，新建会话时复用工具栏，输入框和懒创建卡片仍可用。"""
     tm, w0 = tab_env["tm"], tab_env["w0"]
-
-    # 批1 断言：batch_install_hover_tooltips 不在窗口同步构造段内执行
-    # （build 内为函数级 from-import，须 patch 源模块属性）
-    import plugins.qt_frontend.widgets.simple_hover_tooltip as _sht
-
-    calls = []
-    monkeypatch.setattr(_sht, "batch_install_hover_tooltips", lambda h: calls.append(1))
+    assert not tab_env["tooltip_early"], "构造阶段同步安装了提示"
+    assert tab_env["tooltip_installed"], "延迟补装未覆盖原有提示文本"
+    calls = tab_env["tooltip_calls"]
+    assert calls.count(id(w0)) == 1
+    previous = w0._current_session_id
     win = tm.spawn_tab(w0, new_session=True)
-    assert not calls, "batch_install_hover_tooltips 在 spawn 同步段内执行（延迟安装失效）"
-    assert win is not None
-    assert _wait_new_tab_ready(win), "新标签页未在超时内就绪"
-
-    # 跨窗广播（_notify_history_data_changed）会 invalidate+重调度本窗 welcome
-    # 卡（延迟槽位重建），断言必须等「无 pending 且卡已回布局」的稳定态，
-    # 否则恰好落在已摘除/未重建窗口期会误报。
-    deadline = time.perf_counter() + 5.0
-    while time.perf_counter() < deadline:
-        if win.chat_layout.count() >= 1 and not getattr(win, "_welcome_render_pending", False):
-            break
-        _drain(50)
-    else:
-        pytest.fail("5s 内 welcome 卡片未达稳定态")
+    assert win is w0 and win._current_session_id != previous
+    assert win.backend.selected_session_id == win._current_session_id
+    assert _wait_new_tab_ready(win, 5), "5s 内欢迎卡片和工作目录未就绪"
 
     # 输入框：SendableTextEdit，可用且能输入
     input_area = win.input_area
@@ -523,9 +473,8 @@ def test_new_tab_ui_elements_present(tab_env, monkeypatch):
     assert win._tool_control_card is not None
     assert win._question_floating_widget is not None
 
-    # 延迟 tooltip 安装最终发生（singleShot(100)）
     _drain(400)
-    assert calls, "batch_install_hover_tooltips 延迟安装未发生"
+    assert calls.count(id(win)) == 1, "复用窗口重复执行了全量提示安装"
 
 
 # ── 测试 3：双标签页上下文互相独立（重构安全网）─────────────────────────────
@@ -554,75 +503,114 @@ def test_hidden_welcome_pauses_and_reuses_native_viewer(tab_env, qtbot):
     assert card.viewer is original
 
 
-def test_two_tabs_context_independence(tab_env):
-    """改 A 的 项目/模型/工作目录/工具权限，B 不受影响（反向亦然）"""
-    tm, w0 = tab_env["tm"], tab_env["w0"]
+def test_two_tabs_context_independence(tab_env, qtbot, tmp_path):
+    """单窗口只登记一个视图。另建独立组件验证窗口级设置不会互相广播。"""
+    from plugins.foundation.utils import app_state
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
-    win_a = tm.spawn_tab(w0, new_session=True)
-    _drain(150)
-    win_b = tm.spawn_tab(w0, new_session=True)
-    assert win_a is not None and win_b is not None and win_a is not win_b
+    tm, win_b = tab_env["tm"], tab_env["w0"]
+    assert tm.spawn_tab(win_b, new_session=True) is win_b
+    page = FakePage()
+    qtbot.addWidget(page)
+    win_a = OpenAIChatToolWindow(page)
+    qtbot.addWidget(win_a)
+    win_a.show()
     assert _wait_new_tab_ready(win_a) and _wait_new_tab_ready(win_b)
+    assert tm._single_view() is win_b and win_a is not win_b
 
-    # _on_project_selected 依赖历史插件卡片（set_current_project），
-    # 主程序中该入口只能从已创建的历史浮动卡触发；测试先按侧栏点击同款
-    # 链路（toggle_floating_card）把卡建出来，复现此前置。
-    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    def snapshot(win):
+        return (
+            win._current_project,
+            win.backend.current_project,
+            win._current_provider_name,
+            win._current_model_name,
+            dict(win._current_workdir),
+            win.backend.tool_resources.get_workdir(),
+            dict(win._tool_permission_controller.get_toggles()),
+            win._current_session_id,
+        )
 
-    UIPluginRegistry.get_instance().toggle_floating_card("history-manager", main_widget=win_a)
-    _drain(500)
-    if win_a._history_popup_card is None:
-        pytest.skip("history 浮动卡未能创建（_history_popup_card 为 None）")
-
-    baseline_project = win_b._current_project
-    baseline_model = (win_b._current_provider_name, win_b._current_model_name)
-    baseline_toggles = dict(win_b._tool_permission_controller.get_toggles())
-    baseline_workdirs = dict(win_b._current_workdir)
-
-    # ── A：改项目（真实入口 _on_project_selected，会触发其自身新建会话）──
-    proj_a = f"PerfIsolationA-{int(time.time())}"
-    win_a._on_project_selected(proj_a)
-    _drain(1200)  # 排水：A 的新建会话链 + workdir 同步落地
-
-    # ── A：改模型（实例级字段，多窗口隔离契约的核心状态）──
-    win_a._current_provider_name = "prov-isolation-A"
-    win_a._current_model_name = "model-isolation-A"
-
-    # ── A：改工作目录（实例级缓存 {project: path}）──
-    win_a._current_workdir[proj_a] = str(REPO_ROOT / ".drifox" / "perf_isolation_workdir_a")
-
-    # ── A：改工具权限（真实 API：关掉一个当前开启的工具）──
-    toggles_a = win_a._tool_permission_controller.get_toggles()
-    target_tool = next((k for k, v in toggles_a.items() if v), None)
-    assert target_tool, "找不到已开启的工具可供切换"
-    win_a._tool_permission_controller.set_user_toggle(target_tool, False)
-
-    _drain(300)
-
-    # ── 断言 A：改动生效 ──
-    assert win_a._current_project == proj_a
-    assert win_a._current_provider_name == "prov-isolation-A"
-    assert win_a._current_workdir[proj_a].endswith("perf_isolation_workdir_a")
-    assert win_a._tool_permission_controller.get_toggles()[target_tool] is False
-
-    # ── 断言 B：全部不受影响 ──
-    assert win_b._current_project == baseline_project, "B 的项目被 A 污染"
-    assert (win_b._current_provider_name, win_b._current_model_name) == baseline_model, "B 的模型被 A 污染"
-    assert win_b._current_workdir == baseline_workdirs, "B 的工作目录被 A 污染"
-    assert win_b._tool_permission_controller.get_toggles()[target_tool] is True, "B 的工具权限被 A 污染"
-    assert dict(win_b._tool_permission_controller.get_toggles()) == baseline_toggles
-
-    # ── 会话独立：两窗口 _current_session_id 不同且保持 ──
-    assert win_a._current_session_id != win_b._current_session_id
-
-    # 清理：_on_project_selected 会把项目写进全局状态（app_state.json），
-    # 残留会污染后续进程的默认项目（w0 继承脏值）。恢复为基线项目。
+    initial_b = snapshot(win_b)
+    ctrl_a = win_a._tool_permission_controller
+    ctrl_b = win_b._tool_permission_controller
+    assert ctrl_a is not ctrl_b
+    enabled_b = ctrl_b.get_toggles()
+    enabled = [tool for tool, on in ctrl_a.get_toggles().items() if on and enabled_b.get(tool)]
+    assert enabled, "找不到可验证隔离的已开启工具"
+    target = enabled[0]
+    project = "PerfIsolationA"
+    origin = app_state.get("current_project", win_b._current_project)
     try:
-        from plugins.foundation.utils import app_state
+        # 历史弹窗可选；项目入口直接同步当前会话和工具执行目录。
+        old_sid = win_a._current_session_id
+        win_a._current_workdir[project] = str(tmp_path)
+        win_a._on_project_selected(project)
+        win_a._current_provider_name = "prov-isolation-A"
+        win_a._current_model_name = "model-isolation-A"
+        ctrl_a.set_user_toggle(target, False)
+        _drain(300)
 
-        app_state.set("current_project", baseline_project)
-    except Exception:
-        pass
+        assert win_a._current_project == win_a.backend.current_project == project
+        assert win_a._current_session_id and win_a._current_session_id != old_sid
+        assert win_a._current_session_id != win_b._current_session_id
+        assert (win_a._current_provider_name, win_a._current_model_name) == ("prov-isolation-A", "model-isolation-A")
+        assert win_a._current_workdir[project] == win_a.backend.tool_resources.get_workdir() == str(tmp_path)
+        assert not ctrl_a.get_toggles()[target] and ctrl_b.get_toggles()[target]
+        assert snapshot(win_b) == initial_b
+
+        changed_a = snapshot(win_a)
+        assert tm.spawn_tab(win_b, new_session=True) is win_b
+        assert win_b._current_session_id != initial_b[-1]
+        assert snapshot(win_a) == changed_a
+    finally:
+        ctrl_a.set_user_toggle(target, True)
+        app_state.set("current_project", origin)
+
+
+def test_single_view_restores_two_sessions(tab_env, tmp_path, monkeypatch):
+    """经实际项目入口、新建和历史绑定，往返验证两个会话的项目、目录、模型和消息。"""
+    from plugins.foundation.utils import app_state
+
+    tm, view = tab_env["tm"], tab_env["w0"]
+    original = view._current_project
+    configs = {k: {"provider_name": k, "模型名称": f"model-{k}"} for k in ("project-A", "project-B")}
+    monkeypatch.setattr(view, "_valid_configs", configs)
+    monkeypatch.setattr(view, "_load_model_configs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(view, "_update_balance_display", lambda: None)
+    monkeypatch.setattr(view.cfg, "set", lambda *args, **kwargs: None)
+    provider, model = view._current_provider_name, view._current_model_name
+    ids = {}
+    try:
+        for project, config in configs.items():
+            root = tmp_path / project
+            root.mkdir()
+            monkeypatch.setitem(view._current_workdir, project, str(root))
+            assert tm.spawn_tab(view, new_session=True, project=project) is view
+            session = view.session_manager.get_current_session()
+            sid = ids[project] = session.session_id
+            assert sid and sid == view._current_session_id == view.backend.selected_session_id
+            view.backend.edit_session(session, "location", project=project, workdir=str(root))
+            view.backend.edit_session(session, "replace_messages", messages=[{"role": "user", "content": project}])
+            view._on_model_selected_from_popup(project, config["模型名称"])
+            view.history_manager.flush()
+            assert view.history_manager.get_session_by_session_id(sid)
+        assert len(set(ids.values())) == 2
+
+        for project, sid in ids.items():
+            assert tm.spawn_tab(view, session_record={"session_id": sid}) is view
+            assert tm._windows == [view]
+            current = view.session_manager.get_current_session()
+            assert current.session_id == view._current_session_id == view.backend.selected_session_id == sid
+            assert view._current_project == view.backend.current_project == project
+            assert view._get_current_workdir() == view.backend.tool_resources.get_workdir() == str(tmp_path / project)
+            assert (view._current_provider_name, view._current_model_name) == (project, configs[project]["模型名称"])
+            assert [m["content"] for m in current.messages if m["role"] == "user"] == [project]
+    finally:
+        view._current_provider_name, view._current_model_name = provider, model
+        tm.spawn_tab(view, new_session=True, project=original)
+        app_state.set("current_project", original)
+        for sid in ids.values():
+            view.history_manager.delete_history_by_id(sid, missing_ok=True)
 
 
 def test_tree_refresh_debounce_under_spawn_burst(tab_env, monkeypatch):

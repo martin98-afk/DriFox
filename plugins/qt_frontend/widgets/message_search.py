@@ -59,6 +59,10 @@ _LITERAL_QUERY = re.compile(
 )
 
 
+_FOLD_CHARS = 8 * 1024
+_SEARCH_BLOCK_CHARS = 128 * 1024
+
+
 def count_query_matches(text: str, query: str) -> int:
     """统计不重叠的大小写不敏感命中数。"""
     if not query:
@@ -66,10 +70,10 @@ def count_query_matches(text: str, query: str) -> int:
     source = str(text or "")
     if _LITERAL_QUERY.fullmatch(query):
         return source.count(query)
-    return source.casefold().count(query.casefold())
-
-
-_SEARCH_BLOCK_CHARS = 128 * 1024
+    needle = query.casefold()
+    if len(source) <= _FOLD_CHARS:
+        return source.casefold().count(needle)
+    return sum(count for _, count in _search_blocks(source, needle, False))
 
 
 def _unmatched_start(source: str, needle: str, left: int, end: int, count: int) -> int:
@@ -84,9 +88,13 @@ def _unmatched_start(source: str, needle: str, left: int, end: int, count: int) 
     return start + bisect_left(range(start, end + 1), count, key=lambda stop: source.count(needle, left, stop))
 
 
-def _search_blocks(text: str, needle: str, literal: bool):
-    """按原文分段、折叠后计数。只把可能横跨边界的未命中后缀带到下一段。"""
-    size = max(_SEARCH_BLOCK_CHARS, len(needle))
+def _fold_block(text: str, left: int, size: int) -> str:
+    return text[left : left + size].casefold()
+
+
+def _match_blocks(text: str, needle: str, literal: bool, size: int):
+    """计数和定位共用分段边界，跨界命中记在后一段，保留其在前段占用的折叠码位数。"""
+    size = max(size, len(needle))
     start = 0
     tail = ""
     for limit in range(size, len(text) + size, size):
@@ -94,18 +102,26 @@ def _search_blocks(text: str, needle: str, literal: bool):
         if literal:
             # 中文等字面量直接读原文范围，不复制整块。
             count = text.count(needle, start, end)
-            yield end / len(text), count
+            yield start, end, count, None, 0
             start = _unmatched_start(text, needle, start, end, count)
             continue
 
         # 折叠后码位数可能变化。接缝两侧各取不足一个词，至多有一处跨界命中。
-        block = text[start:end].casefold()
-        start = end
+        block = _fold_block(text, start, size)
         cross = (tail + block[: len(needle) - 1]).find(needle) if tail else -1
-        left = cross + len(needle) - len(tail) if cross >= 0 else 0
+        head = len(tail) - cross if cross >= 0 else 0
+        left = len(needle) - head if head else 0
         count = block.count(needle, left)
-        yield end / len(text), count + (cross >= 0)
+        yield start, end, count + bool(head), block, head
         tail = block[_unmatched_start(block, needle, left, len(block), count) :]
+        start = end
+
+
+def _search_blocks(text: str, needle: str, literal: bool):
+    # 混排正文 casefold 的临时分配较大。纯字面匹配不复制正文，ASCII 也无需多字节展开。
+    size = _SEARCH_BLOCK_CHARS if literal or text.isascii() else min(_FOLD_CHARS, _SEARCH_BLOCK_CHARS)
+    for _, end, count, _, _ in _match_blocks(text, needle, literal, size):
+        yield end / len(text), count
 
 
 def _search_parts(content: list, needle: str, literal: bool):
@@ -161,6 +177,19 @@ class MessageSearchIndex:
 
     def scan(self, batches: list, *, start: int = 0):
         """按批次和消息内进度让出事件循环。首条超长日志也能立即响应取消。"""
+        previous = len(self._ranges)
+        while True:
+            for row, batch, idx, message, part in self._scan(batches, start):
+                yield (row + (idx + part) / len(batch)) / len(batches)
+                # 让出事件循环期间可能删掉或替换了当前消息。只重建本次扫描的结果。
+                if row >= len(batches) or batches[row] is not batch or idx >= len(batch) or batch[idx] is not message:
+                    del self._ranges[previous:]
+                    del self._ends[previous:]
+                    break
+            else:
+                return
+
+    def _scan(self, batches: list, start: int):
         deadline = time.perf_counter() + 0.004
         first_slice = True
         for row, batch in enumerate(batches):
@@ -178,7 +207,7 @@ class MessageSearchIndex:
                     for progress, matches in steps:
                         count += matches
                         if progress < 1 and (first_slice or time.perf_counter() >= deadline):
-                            yield (row + (message_index + progress) / len(batch)) / len(batches)
+                            yield row, batch, message_index, message, progress
                             first_slice = False
                             deadline = time.perf_counter() + 0.004
                 else:
@@ -191,7 +220,7 @@ class MessageSearchIndex:
                     if not is_tool:
                         offset += count
                 if time.perf_counter() >= deadline:
-                    yield (row + (message_index + 1) / len(batch)) / len(batches)
+                    yield row, batch, message_index, message, 1
                     first_slice = False
                     deadline = time.perf_counter() + 0.004
 
@@ -269,7 +298,7 @@ def _use_folded_index(text: str, query: str) -> bool:
     return len(text) > _FIND_CHARS and not _LITERAL_QUERY.fullmatch(query) and _can_fold_ascii(text, query)
 
 
-def _fold_block(text: str, left: int, size: int) -> str:
+def _fold_ascii_block(text: str, left: int, size: int) -> str:
     if text.isascii():
         return text[left : left + size].lower()
     # UTF-8 的非 ASCII 字节均 >= 128。bytes.lower 不会改变它们，也不会展开码位。
@@ -285,17 +314,17 @@ class _FoldedIndex:
     size: int
 
     @classmethod
-    def scan(cls, text: str, needle: str, *, through: int | None = None):
+    def scan(cls, text: str, needle: str):
         size = max(_FIND_CHARS, len(needle) * 2)
         starts = []
         left = total = 0
         while left < len(text):
-            block = _fold_block(text, left, size)
+            block = _fold_ascii_block(text, left, size)
             count = block.count(needle)
             if count:
                 starts.append((total, left))
                 total += count
-            if left + size >= len(text) or (through is not None and total > through):
+            if left + size >= len(text):
                 break
             left += _unmatched_start(block, needle, 0, len(block), count)
         return cls(starts, total, size)
@@ -304,7 +333,7 @@ class _FoldedIndex:
         base, left = self.starts[bisect_right(self.starts, (first, len(text))) - 1]
         if first - base <= 512:
             return left, base
-        pos, skipped = _match_start(_fold_block(text, left, self.size), needle, first - base)
+        pos, skipped = _match_start(_fold_ascii_block(text, left, self.size), needle, first - base)
         return left + pos, base + skipped
 
 
@@ -868,25 +897,80 @@ class MessageSearchBar(QFrame):
         )
 
 
-def _tool_match_excerpt(text: str, query: str, index: int) -> tuple[str, str, str] | None:
+class _ToolMatchWindow:
+    """向前按需扫描，只记录有命中的分段。回看时只折叠目标段，连续跳转共用同一段。"""
+
+    def __init__(self, text: str, needle: str):
+        self.text = text
+        self.needle = needle
+        self.literal = bool(_LITERAL_QUERY.fullmatch(needle))
+        self.expanded_from: int | None = None
+        self._scan = _match_blocks(text, needle, self.literal, _FOLD_CHARS)
+        self._starts: list[tuple[int, int, int, int]] = []
+        self._total = 0
+        self._current = -1
+        self._block = ""
+        self._skip = 0
+
+    def span(self, index: int) -> tuple[int, int] | None:
+        block = None
+        if index >= self._total:
+            for start, end, count, block, head in self._scan:
+                if self.expanded_from is None and block is not None and len(block) != end - start:
+                    # 仅在折叠展开时复核序号，避免正文有 Straße 时连无关的 log 都只能看摘录。
+                    raw = self.text[max(0, start - head) : end]
+                    lower = raw.lower()
+                    if len(lower) != len(raw) or lower.count(self.needle) != count:
+                        self.expanded_from = self._total
+                if count:
+                    self._starts.append((self._total, start, end, head))
+                    self._total += count
+                    if index < self._total:
+                        break
+            else:
+                return None
+
+        row = bisect_right(self._starts, index, key=lambda entry: entry[0]) - 1
+        first, start, end, head = self._starts[row]
+        origin = max(0, start - head)
+        if row != self._current:
+            if block is None:
+                block = self.text[start:end] if self.literal else _fold_block(self.text, start, end - start)
+            # 接缝可能落在 ß → ss 的两个 s 之间。保留相应原文，跳过已匹配的前缀。
+            self._skip = len(self.text[origin:start].casefold()) - head
+            self._block = self.needle[:head] + block
+            self._current = row
+
+        pos, skipped = _match_start(self._block, self.needle, index - first)
+        matches = re.compile(re.escape(self.needle)).finditer(self._block, pos)
+        hit = next(islice(matches, index - first - skipped, None))
+        if end - origin == len(self._block) + self._skip:
+            return origin + hit.start(), origin + hit.end()
+
+        # 仅当折叠改变了长度才需反查原文。一个字符展开出的多个命中都选中该字符。
+        def folded_length(stop):
+            return len(self.text[origin:stop].casefold()) - self._skip
+
+        cuts = range(origin, end + 1)
+        left = bisect_right(cuts, hit.start(), key=folded_length) - 1
+        right = bisect_left(cuts, hit.end(), key=folded_length)
+        return origin + left, origin + right
+
+
+def _tool_match_excerpt(text: str, query: str, index: int, *, state=None) -> tuple[str, str, str] | None:
     """只传当前命中附近的原文，供单行工具或截短的结果预览补显。"""
+    window = state.pop("_search_tool_window", None) if state else None
     if not text or not query or index < 0:
         return None
-    if index > 512 and _use_folded_index(text, query):
-        # 工具预览只需要当前命中，不必为长日志扫描余下的所有段落。
-        needle = query.lower()
-        folded = _FoldedIndex.scan(text, needle, through=index)
-        if index >= folded.total:
-            return None
-        start, skipped = folded.locate(text, needle, index)
-    else:
-        literal = _literal_find_source(text, query) if index > 512 else None
-        start, skipped = _match_start(*literal, index) if literal else (0, 0)
-    matches = re.compile(re.escape(query), re.IGNORECASE).finditer(text, start)
-    match = next(islice(matches, index - skipped, None), None)
-    if match is None:
+    needle = query.casefold()
+    if not isinstance(window, _ToolMatchWindow) or window.text is not text or window.needle != needle:
+        window = _ToolMatchWindow(text, needle)
+    span = window.span(index)
+    if span is None:
         return None
-    left, right = match.span()
+    if state is not None:
+        state["_search_tool_window"] = window
+    left, right = span
     # 多行日志只留相邻行，切换命中时不会额外撑开几屏。
     before = "\n".join(text[max(0, left - 80) : left].rsplit("\n", 2)[-2:])
     after = "\n".join(text[right : right + 80].split("\n", 2)[:2])
@@ -894,11 +978,19 @@ def _tool_match_excerpt(text: str, query: str, index: int) -> tuple[str, str, st
         before = "…" + before
     if right + len(after) < len(text):
         after += "…"
-    return before, match.group(), after
+    return before, text[left:right], after
 
 
-def search_highlight_script(query: str, index: int, tool_call_id: str | int | None = None, tool_text: str = "") -> str:
-    excerpt = _tool_match_excerpt(tool_text, query, index) if tool_call_id is not None else None
+def search_highlight_script(
+    query: str, index: int, tool_call_id: str | int | None = None, tool_text: str = "", *, owner=None
+) -> str:
+    state = getattr(owner, "__dict__", {})
+    excerpt = _tool_match_excerpt(tool_text if tool_call_id is not None else "", query, index, state=state)
+    if excerpt:
+        # JS 正则无法表示 ß → ss 等多码位折叠。此后即便命中文字相同，序号也可能已错位。
+        window = state["_search_tool_window"]
+        if len(query) != len(window.needle) or (window.expanded_from is not None and index >= window.expanded_from):
+            excerpt = (*excerpt, True)
     return f"{_SEARCH_JS}({json.dumps(query)}, {index}, {json.dumps(tool_call_id)}, {json.dumps(excerpt)})"
 
 
@@ -913,8 +1005,21 @@ FIND_COLORS_CSS = (
 _SEARCH_JS = r"""((q, index, toolId, excerpt) => {
     const root = document.body;
     if (!root) return null;
+    const cache = root._dfxFindWindow;
+    const intact = cache && !cache.observer.takeRecords().length;
+    let first = Math.max(0, index - 128), headCount = 0;
     if (root._dfxFindExcerpt) {
-        root._dfxFindExcerpt.remove();
+        const line = root._dfxFindExcerpt;
+        const saved = intact && cache.excerpt;
+        // 连续定位尚未呈现的日志时，只换摘录。真实正文到达或被动高亮范围变化后重新查找。
+        if (saved && excerpt && cache.query === q && cache.tool === toolId && index >= saved.count
+                && Math.min(first, saved.count + 1) === saved.first) {
+            saved.mark.textContent = excerpt[1];
+            line.replaceChildren(excerpt[0], saved.mark, excerpt[2]);
+            cache.observer.takeRecords();
+            return position(saved.mark);
+        }
+        line.remove();
         delete root._dfxFindExcerpt;
         if (typeof reportGroupHeightAfterLayout === 'function') reportGroupHeightAfterLayout();
     }
@@ -935,13 +1040,15 @@ _SEARCH_JS = r"""((q, index, toolId, excerpt) => {
         else mark.removeAttribute('data-dfx-find-active');
     }
     // 同一条回复内反复查找时只移动当前高亮。新文本、工具正文或整卡替换后作废。
-    const cache = root._dfxFindWindow;
     let previous = null;
     if (cache) {
         // 切出回复只撤掉当前强调。首轮批量标记和切回时的首次定位也可共用这一组节点。
-        const next = index < 0 ? null : cache.hits.get(index);
-        const intact = !cache.observer.takeRecords().length;
-        if (intact && cache.query === q && cache.tool === toolId && next !== undefined) {
+        let next = index < 0 ? null : cache.hits.get(index);
+        // 网页正则与正文 casefold 的命中顺序可能不同，不能把下一项当成当前项。
+        if (next && excerpt && (excerpt[3] || next.map(mark => mark.textContent).join('') !== excerpt[1])) {
+            next = undefined;
+        }
+        if (intact && !cache.excerpt && cache.query === q && cache.tool === toolId && next !== undefined) {
             if (next !== cache.current) {
                 if (cache.current) for (const mark of cache.current) highlight(mark, false);
                 if (next) for (const mark of next) highlight(mark, true);
@@ -1035,11 +1142,12 @@ _SEARCH_JS = r"""((q, index, toolId, excerpt) => {
         if (body) body.append(line);
         else target.after(line);
         root._dfxFindExcerpt = line;
+        if (index >= count) remember({mark, count, first: Math.min(first, count + 1)});
         return position(mark);
     }
 
     // 同一个段落内允许跨链接、强调和代码着色节点，块之间不能拼出命中。
-    const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+    const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let node, lastBlock, text = '';
     const parts = [];
@@ -1103,8 +1211,9 @@ _SEARCH_JS = r"""((q, index, toolId, excerpt) => {
     // 常见单字在长日志里可能出现数万次。仅构造一小段标记，仍逐项计数，
     // 当前项跨越多个内联元素时，保留其所有片段。
     let count = 0, painted = 0, active = null, match = re.exec(text);
+    const hits = new Map(), marks = [];
+    let pieces = [], plain = null;
     if (!match) return showExcerpt();
-    let first = Math.max(0, index - 128), headCount = 0;
     // 单段日志首尾回绕时复用同一批标记。总数仍限 256，工具及跨节点命中按连续片段处理。
     if (parts.length === 1 && !target && parts[0].eligible) {
         if (index >= 256) {
@@ -1121,8 +1230,6 @@ _SEARCH_JS = r"""((q, index, toolId, excerpt) => {
             }
         }
     }
-    const hits = new Map(), marks = [];
-    let pieces = [], plain = null;
     // 同一批命中复用样式，避免每个标记在 Servo 中重复解析颜色。
     const passive = document.createElement('mark');
     passive.className = 'dfx-find-hit';
@@ -1151,7 +1258,7 @@ _SEARCH_JS = r"""((q, index, toolId, excerpt) => {
             }
             const from = Math.max(0, match.index - start);
             const to = Math.min(source.length, re.lastIndex - start);
-            const selected = eligible && count === index;
+            const selected = eligible && count === index && (!excerpt || (!excerpt[3] && match[0] === excerpt[1]));
             if (!selected && (painted >= 256 || (count >= headCount && count < first))) {
                 pieces = []; // 上限可能刚好落在一个跨节点匹配的中间。
                 if (re.lastIndex > end) break;
@@ -1215,7 +1322,8 @@ _SEARCH_JS = r"""((q, index, toolId, excerpt) => {
         }
         node.replaceWith(replacement);
     }
-    if (hits.size && (index < 0 || hits.has(index)) && typeof MutationObserver === 'function') {
+    function remember(excerpt = null) {
+        if (typeof MutationObserver !== 'function') return;
         // 一旦内容发生变化就释放节点引用，不能把流式更新前的旧 DOM 留到下一次查找。
         const observer = new MutationObserver(() => {
             observer.disconnect();
@@ -1223,9 +1331,10 @@ _SEARCH_JS = r"""((q, index, toolId, excerpt) => {
         });
         observer.observe(root, {
             subtree:true, childList:true, characterData:true, attributes:true,
-            attributeFilter:['class', 'aria-hidden', 'data-tool-call-id', 'data-lazy-body']
+            attributeFilter:['class', 'aria-hidden', 'data-block-kind', 'data-tool-call-id', 'data-lazy-body']
         });
-        root._dfxFindWindow = {query:q, tool:toolId, hits, marks, current:hits.get(index) || null, observer, plain};
+        root._dfxFindWindow = {query:q, tool:toolId, hits, marks, current:hits.get(index) || null, observer, plain, excerpt};
     }
+    if (hits.size && (index < 0 || (active && hits.has(index)))) remember();
     return active ? position(active) : showExcerpt();
 })""".replace("__DFX_FIND_COLORS__", json.dumps(FIND_COLORS_CSS))

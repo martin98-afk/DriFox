@@ -289,6 +289,8 @@ def test_runner_context_usage_is_session_owned_and_survives_without_ui(qapp, exi
     background.add_user_message("start")
     engine.emit("context_updated", 342189, 522500, True)
     assert seen[-1]["type"] == ev.CONTEXT_UPDATED and seen[-1]["from_api"]
+    engine.emit("context_updated", 125, 522500, False)
+    engine.emit("context_updated", 0, 522500, True)
     assert background.last_api_prompt_tokens == 342189
     assert background.last_api_message_count == 1 and background.last_api_prompt_from_usage
     assert foreground.last_api_prompt_tokens == 0

@@ -18,9 +18,8 @@ register_settings_card(..., make_card_class(plugin_name))，插件零 UI 代码�
 from __future__ import annotations
 
 import base64
-from typing import Optional
 
-from PyQt5.QtCore import Qt, QThread, pyqtSignal
+from PyQt5.QtCore import QObject, Qt, QThreadPool, pyqtSignal
 from PyQt5.QtGui import QIcon, QPixmap
 from PyQt5.QtWidgets import QDialog, QHBoxLayout, QLabel, QVBoxLayout
 from ....qt.controls import BodyLabel, IndeterminateProgressBar
@@ -70,6 +69,7 @@ class PluginConfigCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         self._form = PluginConfigForm(plugin_name, self.view)
         self.viewLayout.addWidget(self._form)
         self._rows = self._form._rows  # 兼容既有测试/调用方
+        self._form.valueChanged.connect(self._refresh_header_hint)
         self._refresh_header_hint()
 
     def _resync_height(self) -> None:
@@ -107,15 +107,12 @@ class PluginConfigCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         回退目录名，保证任何情况下副标题都有内容。
         """
         try:
-            from ....dependencies import plugin_catalog
+            from ....dependencies import plugin_catalog, plugin_display
 
-            pm = plugin_catalog
-            if pm.is_initialized():
-                plugin = pm.get_plugin(self._plugin_name)
+            if plugin_catalog.is_initialized():
+                plugin = plugin_catalog.get_plugin(self._plugin_name)
                 if plugin is not None:
-                    name = str(plugin.manifest.get("display_name") or plugin.name or "").strip()
-                    if name:
-                        return name
+                    return plugin_display.plugin_display_name(plugin.manifest) or self._plugin_name
         except Exception:
             pass
         return self._plugin_name
@@ -132,9 +129,7 @@ class PluginConfigCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             hint = ""
         if hint:
             text = f"{text} · {hint}" if text else hint
-        label = getattr(self, "contentLabel", None)
-        if label is not None and text:
-            label.setText(text)
+        self.setContent(text)
 
     def _echo(self):
         """回显当前生效值（表单实现，供 action 弹窗完成后刷新使用）"""
@@ -168,16 +163,16 @@ def make_card_class(plugin_name: str) -> type:
 # 宿主只实现这套通用编排；扫码登录等具体语义完全由插件 schema + 工具定义。
 
 
-class _ToolActionWorker(QThread):
+class _ToolActionWorker(QObject):
     """后台执行工具调用 + 轮询循环（同步 impl 跑在子线程，不阻塞 UI）"""
 
     result_ready = pyqtSignal(object)  # ToolResult（每轮：初始/轮询各发一次）
     finished_state = pyqtSignal(str, str)  # (终态, 说明)：done/error/stopped
 
-    def __init__(self, plugin_name: str, spec, parent=None):
+    def __init__(self, plugin_name: str, spec):
         from threading import Event
 
-        super().__init__(parent)
+        super().__init__()
         self._plugin = plugin_name
         self._spec = spec
         self._cancelled = Event()
@@ -212,7 +207,7 @@ class ToolActionDialog(QDialog):
         if spec.dialog_height:
             self.setMinimumHeight(spec.dialog_height)
         self._image_width = spec.image_width
-        self._worker: Optional[_ToolActionWorker] = None
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -237,15 +232,19 @@ class ToolActionDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
         self._close_btn = PushButton("关闭", self)
-        self._close_btn.clicked.connect(self._on_close)
+        self._close_btn.clicked.connect(self.accept)
         btn_row.addWidget(self._close_btn)
         layout.addLayout(btn_row)
 
-        # 启动 worker
-        self._worker = _ToolActionWorker(plugin_name, spec, self)
+        # 轮询归线程池执行。弹窗或父表单销毁时只请求取消，不销毁正在运行的线程。
+        self._worker = _ToolActionWorker(plugin_name, spec)
+        self.finished.connect(self._worker.cancel)
+        self.destroyed.connect(self._worker.cancel)
         self._worker.result_ready.connect(self._on_result)
         self._worker.finished_state.connect(self._on_finished)
-        self._worker.start()
+        pool = QThreadPool.globalInstance()
+        assert pool is not None
+        pool.start(self._worker.run)
 
     # ── 事件 ──
 
@@ -280,10 +279,6 @@ class ToolActionDialog(QDialog):
                 self._config_card._echo()
         except Exception:
             pass
-    def _on_close(self) -> None:
-        if self._worker and self._worker.isRunning():
-            self._worker.cancel()
-        self.accept()
 
     # ── 入口 ──
 
@@ -296,5 +291,5 @@ class ToolActionDialog(QDialog):
                 return
         dlg = cls(plugin_name, title, spec, parent, config_card=config_card)
         cls._instances.append(dlg)
-        dlg.finished.connect(lambda *_: cls._instances.remove(dlg) if dlg in cls._instances else None)
+        dlg.destroyed.connect(lambda *_: cls._instances.remove(dlg) if dlg in cls._instances else None)
         dlg.show()

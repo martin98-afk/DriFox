@@ -235,6 +235,7 @@
         ]
       },
       "agent.read": {
+        "style": "value",
         "level": "low",
         "summary": "读取智能体列表、定义与提示词",
         "surfaces": [
@@ -296,8 +297,16 @@
             "answer": "pool['session.command']('answer', session_id=sid, request_id=rid, call_id=call, answer=text)",
             "permission": "pool['session.command']('permission', session_id=sid, request_id=rid, call_id=call, decision='deny')",
             "configure": "pool['session.command']('configure', session_id=sid, agent=agent)",
+            "clear": "pool['session.command']('clear', session_id=sid)",
             "close": "pool['session.command']('close', session_id=sid)",
-            "clear": "pool['session.command']('clear', session_id=sid)"
+            "rename": "pool['session.command']('rename', session_id=sid, title='项目进度')",
+            "move": "pool['session.command']('move', session_id=sid, project=project)",
+            "pin": "pool['session.command']('pin', session_id=sid, pinned=True)",
+            "branch": "pool['session.command']('branch', session_id=sid, count=count, expected_seq=seq)",
+            "truncate": "pool['session.command']('truncate', session_id=sid, count=count, expected_seq=seq)",
+            "undo": "pool['session.command']('undo', session_id=sid, expected_seq=seq)",
+            "interject": "pool['session.command']('interject', session_id=sid, request_id=rid, text=text, turn_id=turn_id)",
+            "withdraw": "pool['session.command']('withdraw', session_id=sid, request_id=rid, text=text, turn_id=turn_id)"
           },
           "actions": [
             "open",
@@ -307,7 +316,15 @@
             "permission",
             "configure",
             "clear",
-            "close"
+            "close",
+            "rename",
+            "move",
+            "pin",
+            "branch",
+            "truncate",
+            "undo",
+            "interject",
+            "withdraw"
           ],
           "example": "pool[\"session.command\"](\"open\")"
         },
@@ -330,6 +347,7 @@
             "options": "pool['session.state'](query='options', provider=provider)",
             "sessions": "pool['session.state'](query='sessions')",
             "snapshot": "pool['session.state'](sid)",
+            "excerpt": "pool['session.state'](sid, query='excerpt')",
             "status": "pool['session.state'](sid, query='status')",
             "protocol": "pool['session.state'](query='protocol')"
           },
@@ -338,7 +356,8 @@
             "options",
             "sessions",
             "status",
-            "snapshot"
+            "snapshot",
+            "excerpt"
           ],
           "example": "pool[\"session.state\"](query=\"protocol\")"
         },
@@ -432,6 +451,9 @@
     "registration_port": "session.implementation.register"
   },
   "reload_paths": {
+    "connection.py": [
+      "services"
+    ],
     "bindings.py": [
       "services"
     ],

@@ -12,7 +12,7 @@ from plugins.context_pipeline.core.context.builder import ContextBudgetAllocator
 from plugins.session_backend.core.conversation.adapters.ui import UIConversationAdapter
 from plugins.session_backend.core.conversation.chat_session import ChatSession
 from plugins.session_backend.core.engines.ui.engine import UIEngine, InputPreparation
-from plugins.model_backend.inference.model_exchange import ModelExchange
+from tests.runtime_probe import drive, model_probe
 from drifox_zero import sdk
 from plugins.foundation.utils.config import Settings
 from tests.core.tool_discovery_fixtures import lab as lab
@@ -26,6 +26,7 @@ def _prepare(lab, task):
     base = "请根据实际情况帮助用户完成任务。"
     session.system_prompt = base
     session._system_prompt_workdir = ""
+    session._system_prompt_agent = "build"
     config = {"模型名称": "gpt-4", "context_limit": 8192}
     cfg = Settings.get_instance()
     cfg.tool_loading = SimpleNamespace(value="auto")
@@ -109,7 +110,7 @@ def _run(lab, monkeypatch, tmp_path, size, request, *, case="normal"):
         dict(name=fn["name"], description=fn["description"], input_schema=fn["parameters"])
         for fn in (t["function"] for t in tools)
     ]
-    worker = ModelExchange(
+    worker = model_probe(
         messages=prepared,
         session_messages=session.get_context_messages(),
         session_id=session.session_id,
@@ -176,9 +177,9 @@ def _run(lab, monkeypatch, tmp_path, size, request, *, case="normal"):
 
     monkeypatch.setattr(worker, "_make_api_call", model)
     monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
-    worker.finished_with_messages.connect(session.set_messages)
-    worker.error_occurred.connect(errors.append)
-    worker.run()
+    worker._owner.finished_with_messages.connect(session.set_messages, mode="direct")
+    worker._owner.error_occurred.connect(errors.append, mode="direct")
+    drive(worker)
     assert not errors, errors
     found = any(
         m["role"] == "tool" and m["name"] == "tool_search" and target in str(m["content"]) for m in session.messages

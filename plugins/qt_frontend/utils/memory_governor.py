@@ -1,18 +1,10 @@
 # -*- coding: utf-8 -*-
-"""内存/生命周期治理 — 自 main_widget.py 尾部迁出（2026-09-29 拆分步骤 1）
-
-职责：
-- ``_is_sip_deleted``：PyQt C++ 对象销毁防御守卫
-- GC 钩子（T9）：防抖触发全局渲染缓存清理 + Python 堆回收
-- Servo 页面配额与内存压力下的离屏回收
-
-所有权说明：可变全局 ``_global_rendered_pages`` / ``_gc_hook_pending`` 归本模块。
-窗口只提交本次页数变化，所有读写都落在同一份计数上。
-"""
+"""桌面页面配额、内存压力下的离屏回收、启动冻结与渲染缓存清理。"""
 
 import contextlib
 import gc
-import time
+import math
+from itertools import compress
 from weakref import WeakSet
 
 from loguru import logger
@@ -22,10 +14,6 @@ from ..dependencies import dispatch
 
 def _is_sip_deleted(obj) -> bool:
     return not dispatch.alive(obj)
-
-
-# GC 钩子（T9）：模块级防抖标志，150ms 内多次触发只执行一次。
-_gc_hook_pending = False
 
 
 # 配额按页面计数。共享宿主的多个页面各占一个名额。
@@ -59,71 +47,40 @@ def effective_render_quota(base: int = _MAX_RENDERED_CARDS, dpr: float = 1.0) ->
     """
     try:
         dpr = float(dpr)
-    except (TypeError, ValueError):
-        dpr = 1.0
-    if dpr <= 1.0:
+    except TypeError, ValueError, OverflowError:
+        return base
+    if dpr <= 1.0 or not math.isfinite(dpr):
         return base
     return max(_DPR_QUOTA_MIN, int(round(base / dpr)))
 
 
-def _run_gc_hook():
-    """GC 钩子执行体：清理全局渲染缓存 + 回收进程堆。
+def _cleanup_global_lru_caches(*, include_tokens: bool = True):
+    """释放已加载的渲染缓存，避免清理时反而导入整套聊天控件。图标按主题单独维护。"""
+    from .. import utils, widgets
 
-    由 _schedule_gc_hook 防抖合并后调用（150ms singleShot），
-    全 try/except 吞异常，不影响主流程。
-    """
-    global _gc_hook_pending
-    _gc_hook_pending = False
-    try:
-        from ..widgets import card_render_core
+    if include_tokens:
+        try:
+            from ..dependencies import base_tokens
 
-        card_render_core.clear_global_render_cache()
-    except Exception:
-        pass
-    try:
-        _compact_process_heap_after_cleanup()
-    except Exception:
-        pass
+            base_tokens.clear_session_token_caches()
+        except (ImportError, AttributeError) as e:
+            logger.warning(f"[memory_governor] token 估算缓存清理失败: {e}")
 
+    core = vars(widgets).get("card_render_core")
+    message_card = vars(widgets).get("message_card")
+    if core is not None:
+        with contextlib.suppress(Exception):
+            core.clear_global_render_cache()
+    if message_card is not None:
+        # 热更新后旧别名可能指向另一份缓存，正常情况下只需清一次。
+        with contextlib.suppress(Exception):
+            if message_card._render_tool_block_content is not getattr(core, "_render_tool_block_content", None):
+                message_card._render_tool_block_content.cache_clear()
+    if "render_helpers" in vars(widgets) or "diff_highlight" in vars(utils):
+        with contextlib.suppress(Exception):
+            from ..widgets import render_helpers
 
-def _cleanup_global_lru_caches():
-    """清理全局 LRU 缓存，释放旧会话渲染/估算占用的内存。
-
-    在新建会话、切换会话时调用，避免缓存的 HTML 渲染结果和 token 估算值累积。
-    """
-    try:
-        from ..widgets import card_render_core
-
-        card_render_core.clear_global_render_cache()
-    except Exception:
-        pass
-    try:
-        from ..dependencies import base_tokens
-
-        base_tokens.clear_session_token_caches()
-    except (ImportError, AttributeError) as e:
-        logger.warning(f"[memory_governor] token 估算缓存清理失败: {e}")
-    try:
-        from ..widgets import message_card
-
-        message_card._render_tool_block_content.cache_clear()
-    except Exception:
-        pass
-    try:
-        from ..widgets import render_helpers
-
-        render_helpers.invalidate_render_caches()
-    except Exception:
-        pass
-    # [E2-R] 图标缓存（utils._ICON_CACHE / provider_icons._ICON_CACHE）不再随会话清理：
-    # 两者键空间均与会话无关（前者键=图标名且 QIcon 持主题感知 engine，后者键含
-    # provider 名与主题位），切会话清掉只会导致图标重载；主题切换由键/engine 自行适配。
-
-
-def _compact_process_heap_after_cleanup():
-    from ..dependencies import heap
-
-    heap.compact_process_heap_after_cleanup()
+            render_helpers.invalidate_render_caches()
 
 
 _frozen_ui_packages = WeakSet()
@@ -185,16 +142,24 @@ def _gate_soft_unload(host, active: bool) -> int:
     if not batch_cards:
         return 0
     viewport = host._resolve_viewport_range()
-    cands = []
-    for idx, cards in enumerate(batch_cards):
-        if not cards or host._batch_must_stay_loaded(idx):
-            continue
-        dist = host._batch_distance(idx, viewport)
-        if dist >= min_off:
-            cands.append((dist, idx))
-    cands.sort(reverse=True)  # 最远的先卸
+    # 距视口最远的非空批次一定在两端。平距取较大下标，与原倒序排序一致。
+    # 用原列表作筛选器，跳过占位，不物化全部候选。未落高、受保护的卡不占释放名额。
+    indices = range(len(batch_cards))
+    left = compress(indices, batch_cards)
+    right = compress(reversed(indices), reversed(batch_cards))
+    lo, hi = next(left, len(batch_cards)), next(right, -1)
     done = 0
-    for _, idx in cands[:_MAX_PRESSURE_BATCHES]:
+    while lo <= hi and done < _MAX_PRESSURE_BATCHES:
+        low_dist = host._batch_distance(lo, viewport)
+        high_dist = host._batch_distance(hi, viewport)
+        if low_dist < min_off and high_dist < min_off:
+            break
+        if low_dist > high_dist:
+            idx, lo = lo, next(left, len(batch_cards))
+        else:
+            idx, hi = hi, next(right, -1)
+        if host._batch_must_stay_loaded(idx):
+            continue
         try:
             host._unload_batch(idx)  # 保数据：只卸 UI，_message_batch 原样保留
             if not batch_cards[idx]:

@@ -16,7 +16,9 @@ def run_child(task, messages, tools, llm_config):
     history = list(messages)
     task._vision_session_ids = task._collect_vision_session_ids(history)
     task._end_turn_requested = False
-    task._set_api_messages_cache(task._serialize_for_api(history).messages)
+    # 检查点前保留图片恢复与回收语义。纯文本等运行时给出实际请求后再序列化。
+    if task._scan_vision_refs(history):
+        task._serialize_for_api(history)
     if store is not None:
         store.checkpoint(task.task_id, history)
 
@@ -26,6 +28,7 @@ def run_child(task, messages, tools, llm_config):
     allowed = {fn["name"] for fn in schemas}
     calls = {}
     batch = {}
+    batch_lock = threading.Lock()
     used = set()
     queue = []
     done = threading.Event()
@@ -73,17 +76,21 @@ def run_child(task, messages, tools, llm_config):
                 )
             history.append(row)
         elif kind == "result":
-            name, _ = calls.pop(event["id"])
-            row = dict(role="tool", tool_call_id=event["id"], name=name, success=event["ok"], content=event["text"])
+            cid = event["id"]
+            name, _ = calls[cid]
+            row = dict(role="tool", tool_call_id=cid, name=name, success=event["ok"], content=event["text"])
             if grant := getattr(task, "_runtime_grant", None):
                 from .runtime_audit import result
 
-                result(grant.audit, event["id"], name, event["ok"], event["text"])
-            batch[event["id"]] = row
-            if calls:
-                return
-            history.extend(batch.values())
-            batch.clear()
+                result(grant.audit, cid, name, event["ok"], event["text"])
+            # 审计可并发，完成标记与结果必须同时发布，避免检查点写入空占位。
+            with batch_lock:
+                batch[cid] = row
+                calls.pop(cid)
+                if calls:
+                    return
+                history.extend(batch.values())
+                batch.clear()
         else:
             return
         if store is not None and not calls:
@@ -157,12 +164,16 @@ def run_child(task, messages, tools, llm_config):
     def complete(current, schemas):
         nonlocal llm_config
         llm_config = task.llm_config = window.refresh(llm_config)
-        task._set_api_messages_cache(task._serialize_for_api(current).messages)
         from .runtime_audit import active_turn
 
-        with active_turn.set(session):
-            text, raw, reasoning = task._make_api_call(current, None if summary else tools, llm_config)
-        task._revoke_vision_after_send(current)
+        try:
+            task._set_api_messages_cache(task._serialize_for_api(current).messages)
+            with active_turn.set(session):
+                text, raw, reasoning = task._make_api_call(current, None if summary else tools, llm_config)
+        finally:
+            # 每次请求都由所选运行时提供独立历史；传输失败也不能驻留整轮副本。
+            task._invalidate_api_cache()
+            task._revoke_vision_after_send(current)
         found = []
         for item in raw or ():
             fn = item["function"]

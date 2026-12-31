@@ -4,11 +4,14 @@ import collections
 import re
 import threading
 import weakref
+from copy import deepcopy
 from itertools import islice
 from sys import intern
 from typing import Any, Dict, List, Optional
 
 import orjson as json
+
+from .subagent_quote import is_pending_mail
 
 # ========== Gemini thought_signature 适配 ==========
 # Gemini 2.5+/3 在多轮工具调用时，要求把模型返回 functionCall 时携带的
@@ -115,24 +118,12 @@ def _weak_owner_ref(owner: Any) -> Optional["weakref.ReferenceType"]:
         return None
 
 
-def _msg_feature(msg: Any):
-    """单条消息的缓存特征（Bug9 防脏命中：覆盖原地可变的元数据字段 + 内容长度）。
-
-    [PERF] 全部取值均为 O(1)，不复制长文本。
-
-    ⚠️ 为什么要带内容长度：只按元数据取特征时，「整表替换成等长但内容不同的
-    列表」在 id 地址被复用后会脏命中 —— 实测 `test_tool_result_pruner.py::
-    test_short_tool_result_untouched_in_context` 就是这条路径：前一个用例留下
-    content=50000 字符的历史，本用例新建 content="ok" 的列表恰好拿到同一地址，
-    元数据特征全同 → 被误判为「纯追加」而复用了旧结果。
-    加入内容长度后等长替换之外的场景都能被检出。
-    """
+def _msg_feature(msg: Any, tail: bool = False):
+    """尾部直接比较不可变正文，避免等长改写漏检。首部用作字典键，不哈希长文本。"""
     if isinstance(msg, dict):
         content = msg.get("content")
-        if isinstance(content, (str, bytes, list)):
-            content_len = len(content)
-        else:
-            content_len = None
+        reasoning = msg.get("reasoning_content")
+        identity = msg.get("_identity")
         return (
             msg.get("role", ""),
             user_turn_id(msg),
@@ -158,7 +149,16 @@ def _msg_feature(msg: Any):
             msg.get("config_id", ""),
             msg.get("elapsed"),
             msg.get("_context_ingested", False),
-            content_len,
+            (
+                bool(msg.get("_partial")),
+                phase if isinstance(phase := msg.get("_output_phase"), str) else None,
+                identity.copy() if isinstance(identity, dict) else None,
+                reasoning if isinstance(reasoning, str) else None,
+                content if isinstance(content, str) else id(content),
+                len(content) if isinstance(content, (bytes, list)) else None,
+            )
+            if tail
+            else (id(content), len(content) if isinstance(content, (list, bytes)) else None, id(reasoning), id(identity)),
         )
     return None
 
@@ -186,7 +186,7 @@ def _msg_tail_features(messages: list, end: int, count: int = _TAIL_CHECK_W) -> 
     start = end - count
     if start < 0:
         start = 0
-    return tuple(_msg_feature(m) for m in messages[start:end])
+    return tuple(_msg_feature(m, True) for m in messages[start:end])
 
 
 def _get_consolidate_cache() -> dict:
@@ -200,7 +200,37 @@ def _get_consolidate_cache() -> dict:
     return cache
 
 
-def _set_consolidate_cache(cache_key: tuple, list_len: int, result: list, tail_features: tuple, owner_ref=None):
+class _BlockSnapshots:
+    """可变内容块另按原始索引检查，图片正文不参与缓存键哈希。"""
+
+    __slots__ = ("blocks", "version")
+
+    def __init__(self, blocks: list[tuple[int, list]], version: int | None):
+        self.blocks = blocks
+        self.version = version
+
+    def matches(self, messages: list, version: int | None) -> bool:
+        checks = self.blocks
+        if version is not None and version == self.version and len(checks) > _TAIL_CHECK_W + 2:
+            # 会话未报告修改时只验证首尾窗口。无宿主或版本变化时完整核对所有块。
+            checks = checks[:2] + checks[-_TAIL_CHECK_W:]
+        for index, blocks in checks:
+            msg = messages[index]
+            if not isinstance(msg, dict) or msg.get("content") != blocks:
+                return False
+        self.version = version
+        return True
+
+
+def _set_consolidate_cache(
+    cache_key: tuple,
+    list_len: int,
+    result: list,
+    tail_features: tuple,
+    owner_ref,
+    first_pending: int,
+    block_lists: _BlockSnapshots | None,
+):
     """写入 LRU 缓存；超上限时逐出最久未命中条目
 
     [B1] ``owner_ref``：宿主探针（weakref.ref，可 None）。主表宿主释放后
@@ -213,6 +243,8 @@ def _set_consolidate_cache(cache_key: tuple, list_len: int, result: list, tail_f
         result: 归一化结果
         tail_features: 写入时列表尾部窗口特征（下次命中校验用）
         owner_ref: 宿主弱引用探针（可 None）
+        first_pending: 规范消息中第一条未消费来信或插话的位置，无占位时为 -1
+        block_lists: 原始消息索引与可变内容块快照，复用已分离的多模态投影
     """
     cache = _get_consolidate_cache()
     entries = cache["_entries"]
@@ -223,7 +255,7 @@ def _set_consolidate_cache(cache_key: tuple, list_len: int, result: list, tail_f
         previous = entries.pop(cache_key, None)
         if len(entries) >= _MAX_CONSOLIDATE_ENTRIES:
             _, previous = entries.popitem(last=False)
-        entries[cache_key] = (list_len, tail_features, result, owner_ref)
+        entries[cache_key] = (list_len, tail_features, result, owner_ref, first_pending, block_lists)
     if previous is not None:
         # 追加、重算或淘汰后，旧投影不再能通过会话列表定位，立即移除估算器中的引用。
         from ...dependencies import base_tokens
@@ -305,6 +337,9 @@ def _sanitize_rendering_string(text: str) -> str:
     return _SANITIZE_PATTERN.sub("", text)
 
 
+_IMAGE_BLOCK_TYPES = ("image_url", "input_image", "image", "image_ref")
+
+
 def _has_image_content(content: Any) -> bool:
     """检查内容中是否包含图片块
 
@@ -314,7 +349,7 @@ def _has_image_content(content: Any) -> bool:
     """
     if isinstance(content, list):
         for block in content:
-            if isinstance(block, dict) and block.get("type") in ("image_url", "input_image", "image", "image_ref"):
+            if isinstance(block, dict) and block.get("type") in _IMAGE_BLOCK_TYPES:
                 return True
     return False
 
@@ -337,13 +372,7 @@ def _extract_content_for_api(content: Any, supports_vision: bool = True) -> Any:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        # 是否有图片块？
-        has_image = any(
-            isinstance(b, dict)
-            and b.get("type") in ("image_url", "input_image", "image", "image_ref")
-            for b in content
-        )
-        if not has_image:
+        if not _has_image_content(content):
             # 纯文本块，合并为字符串
             return _extract_text_content(content)
         # 含图片块但不支持视觉 → 将图片块替换为 [图片] 文本
@@ -369,7 +398,7 @@ def _strip_image_blocks(content: list) -> str:
             text = str(block.get("text", ""))
             if text:
                 parts.append(text)
-        elif btype in ("image_url", "input_image", "image", "image_ref"):
+        elif btype in _IMAGE_BLOCK_TYPES:
             parts.append("[图片]")
     return "\n".join(parts) if parts else ""
 
@@ -387,11 +416,9 @@ def _clean_multimodal_blocks(blocks: List[Dict]) -> List[Dict]:
             text = str(block.get("text", ""))
             if text:
                 cleaned.append({"type": "text", "text": text})
-        elif btype in ("image_url", "input_image", "image", "image_ref"):
-            cleaned.append(dict(block))
         else:
-            # 其他类型保留
-            cleaned.append(dict(block))
+            # 图片引用等嵌套元数据不能与已交付的快照共享。不可变的图片正文仍按引用复用。
+            cleaned.append(deepcopy(dict(block)))
     return cleaned
 
 
@@ -582,7 +609,7 @@ def ensure_content_blocks(content: Any) -> List[Dict[str, Any]]:
                         if item.get("_output_phase") in ("process", "final", "stop_continuation"):
                             block["_output_phase"] = item["_output_phase"]
                         blocks.append(block)
-                elif item_type in ("image_url", "input_image", "image", "image_ref"):
+                elif item_type in _IMAGE_BLOCK_TYPES:
                     # 图片块直接透传（含方案 1 落盘引用块，导出链不丢图）
                     blocks.append(dict(item))
                 elif item_type == "reasoning":
@@ -705,7 +732,7 @@ def content_to_text(
             text = str(block.get("text", ""))
             if text:
                 texts.append(text)
-        elif include_image_placeholder and block_type in ("image_url", "input_image", "image", "image_ref"):
+        elif include_image_placeholder and block_type in _IMAGE_BLOCK_TYPES:
             # 图片块输出占位符（导出/纯文本视图不丢图）。
             # include_image_placeholder=False：语义消费者（如审批弹窗的
             # user_goal）只要目标文本，占位符反而污染断言/展示（C2-3）。
@@ -744,7 +771,7 @@ def content_to_markdown(content: Any, *, render_custom=None) -> str:
             reasoning_content = str(block.get("content", "") or "")
             if reasoning_content:
                 parts.append(f"<think>{reasoning_content}</think>")
-        elif block_type in ("image_url", "input_image", "image", "image_ref"):
+        elif block_type in _IMAGE_BLOCK_TYPES:
             # 图片块转为 markdown 图片引用（image_ref 无 url 走 [图片] 占位）
             image_url = ""
             if block_type == "image_url":
@@ -1291,7 +1318,21 @@ def _purge_invalidated(cache: dict) -> None:
         base_tokens.discard_message_tokens(stale)
 
 
-def consolidate_messages(messages: List[Dict[str, Any]], *, owner: Any = None) -> List[Dict[str, Any]]:
+def _without_pending(messages: list, first: int) -> list:
+    """规范化时已记录第一条占位，发送时只筛选它之后的消息。"""
+    if first < 0:
+        return messages
+    ready = messages[:first]
+    for index in range(first + 1, len(messages)):
+        item = messages[index]
+        if not item.get("_interject_pending") and not is_pending_mail(item):
+            ready.append(item)
+    return ready
+
+
+def consolidate_messages(
+    messages: List[Dict[str, Any]], *, owner: Any = None, exclude_pending: bool = False
+) -> List[Dict[str, Any]]:
     """
     保持消息列表平坦，不再合并。
     每个 assistant 消息只包含自己的内容和 tool_calls。
@@ -1305,7 +1346,7 @@ def consolidate_messages(messages: List[Dict[str, Any]], *, owner: Any = None) -
     条目挂 weakref 探针，宿主释放后条目自动失效（下次访问即剔除），消除
     worker 线程 TLS 里的旧会话投影滞留。不传时行为与旧实现完全一致。
 
-    详见模块顶部 ``_MAX_CONSOLIDATE_ENTRIES`` 处的缓存策略说明。
+    ``exclude_pending``：仅请求上下文跳过尚未交付的插话和子代理来信，持久化仍保留全部消息。
     """
     if messages is None:
         return []
@@ -1322,16 +1363,25 @@ def consolidate_messages(messages: List[Dict[str, Any]], *, owner: Any = None) -
         if cached_owner_ref is not None and cached_owner_ref() is None:
             # 由 _set_consolidate_cache 在重算后统一移除旧投影和相应的估算缓存。
             cached = None
+    # 等长替换及深层图片引用编辑无法仅通过地址或长度识别。
+    if cached is not None and cached[5] is not None and n >= cached[0]:
+        same_owner = cached[3] is not None and cached[3]() is owner and getattr(owner, "_messages", None) is messages
+        version = getattr(owner, "_messages_version", None) if same_owner else None
+        if not cached[5].matches(messages, version):
+            cached = None
+
     start = 0
+    first_pending = -1
+    block_lists = []
     normalized: List[Dict[str, Any]] = []
     if cached is not None and n >= cached[0]:
-        cached_n, cached_tail, cached_norm, owner_ref = cached
+        cached_n, cached_tail, cached_norm, owner_ref, pending, cached_blocks = cached
         if _msg_tail_features(messages, cached_n) == cached_tail:
             if n == cached_n:
                 with _invalidate_lock:
                     if entries.get(cache_key) is cached:
                         entries.move_to_end(cache_key)
-                return cached_norm
+                return _without_pending(cached_norm, pending) if exclude_pending else cached_norm
             start = cached_n
             normalized = list(cached_norm)
         elif (
@@ -1346,15 +1396,28 @@ def consolidate_messages(messages: List[Dict[str, Any]], *, owner: Any = None) -
             # 不修改此前发给工作线程的快照。有无效消息被过滤时，原始位置不能直接用于切片。
             start = cached_n - _TAIL_CHECK_W
             normalized = cached_norm[:start]
+        if 0 <= pending < len(normalized):
+            first_pending = pending
+        if start and cached_blocks:
+            block_lists = [entry for entry in cached_blocks.blocks if entry[0] < start]
 
-    for message in messages[start:] if start else messages:
+    for index, message in enumerate(messages[start:] if start else messages, start):
         item = normalize_message(message)
+        if isinstance(message, dict) and isinstance(raw_blocks := message.get("content"), list):
+            projected = item.get("content") if item else None
+            block_lists.append((index, projected if projected == raw_blocks else deepcopy(raw_blocks)))
         if item:
+            if first_pending < 0 and (
+                "_interject_pending" in item or ("_subagent_mail" in item and is_pending_mail(item))
+            ):
+                first_pending = len(normalized)
             normalized.append(item)
 
-    _set_consolidate_cache(cache_key, n, normalized, _msg_tail_features(messages, n), _weak_owner_ref(owner))
-
-    return normalized
+    snapshots = _BlockSnapshots(block_lists, getattr(owner, "_messages_version", None)) if block_lists else None
+    _set_consolidate_cache(
+        cache_key, n, normalized, _msg_tail_features(messages, n), _weak_owner_ref(owner), first_pending, snapshots
+    )
+    return _without_pending(normalized, first_pending) if exclude_pending else normalized
 
 
 def truncate_messages_at(messages: List[Dict[str, Any]], index: int) -> List[Dict[str, Any]]:
@@ -1384,53 +1447,59 @@ def truncate_messages_at(messages: List[Dict[str, Any]], index: int) -> List[Dic
     if not messages:
         return []
     index = max(0, min(int(index), len(messages) - 1))
-    cut = messages[: index + 1]
-
-    # 截断结果里已有的 tool_call 声明 / 结果
-    declared = set()
-    answered = set()
-    malformed = False
-    for msg in cut:
-        role = msg.get("role")
-        if role == "assistant":
-            for tc in msg.get("tool_calls") or ():
-                if isinstance(tc, dict) and tc.get("id"):
-                    declared.add(str(tc["id"]))
-                else:
-                    malformed = True
-        elif role == "tool":
-            tid = str(msg.get("tool_call_id") or "")
-            if tid:
-                answered.add(tid)
-
-    # 已配对的前缀直接返回独立切片。缺失 ID 的声明仍需走清理逻辑。
-    if not malformed and declared == answered:
-        return cut
-
-    # 同一遍过滤孤立结果和悬空声明，只复制需要修改的消息。
+    # 调用 ID 可能跨轮复用，只在当前助手的调用组内配对。保留组内交错的 hook。
     out: List[Dict[str, Any]] = []
-    for msg in cut:
+    declared: dict[str, dict] = {}
+    answered: set[str] = set()
+    active = -1
+
+    def close_group():
+        message = out[active]
+        if len(answered) != len(message["tool_calls"]):
+            kept = [call for tid, call in declared.items() if tid in answered]
+            if kept:
+                out[active] = {**message, "tool_calls": kept}
+            elif message.get("content") or message.get("reasoning_content"):
+                out[active] = dict(message)
+                del out[active]["tool_calls"]
+            else:
+                del out[active]
+        declared.clear()
+        answered.clear()
+
+    single = ""
+    for msg in islice(messages, index + 1):
         role = msg.get("role")
         if role == "tool":
             tid = str(msg.get("tool_call_id") or "")
-            if tid and tid not in declared:
+            if single and tid == single:
+                single = ""
+                active = -1
+            elif tid in declared and tid not in answered:
+                answered.add(tid)
+            else:
                 continue
-        if role != "assistant" or not msg.get("tool_calls"):
-            out.append(msg)
-            continue
-        kept_calls = [tc for tc in msg["tool_calls"] if isinstance(tc, dict) and str(tc.get("id") or "") in answered]
-        if len(kept_calls) == len(msg["tool_calls"]):
-            out.append(msg)  # 无悬空，原样保留（不做无谓拷贝）
-            continue
-        trimmed = dict(msg)
-        if kept_calls:
-            trimmed["tool_calls"] = kept_calls
-        else:
-            trimmed.pop("tool_calls", None)
-        # 全剥光且没有正文 / 思维链 → 整条丢弃（空 assistant 会污染上下文）
-        if not trimmed.get("tool_calls") and not trimmed.get("content") and not trimmed.get("reasoning_content"):
-            continue
-        out.append(trimmed)
+        elif role == "assistant" or (active >= 0 and role == "user" and not _is_hook_message(msg)):
+            if active >= 0:
+                close_group()
+                active = -1
+                single = ""
+            if role == "assistant" and (calls := msg.get("tool_calls")):
+                if not isinstance(calls, (list, tuple)):
+                    if msg.get("content") or msg.get("reasoning_content"):
+                        out.append({key: value for key, value in msg.items() if key != "tool_calls"})
+                    continue
+                active = len(out)
+                # 最常见的单个调用直接消费，无需建表或回看助手消息。
+                if len(calls) == 1 and isinstance(calls[0], dict):
+                    single = str(calls[0].get("id") or "")
+                else:
+                    for call in calls:
+                        if isinstance(call, dict) and call.get("id"):
+                            declared.setdefault(str(call["id"]), call)
+        out.append(msg)
+    if active >= 0:
+        close_group()
     return out
 
 
@@ -1735,7 +1804,6 @@ def group_messages_for_display(
     from .subagent_quote import (
         QUOTE_HOOK_EVENTS as _SUBAGENT_QUOTE_HOOK_EVENTS,
         make_quote_projection as _subagent_quote_projection,
-        is_pending_mail,
     )
 
     canonical_messages = messages if consolidated else consolidate_messages(messages or [])
@@ -2087,17 +2155,10 @@ def _extract_responses_content(content: Any, supports_vision: bool = True) -> Li
         for block in content:
             if not isinstance(block, dict):
                 continue
-            if block.get("type") == "text":
-                text = str(block.get("text", ""))
-                if text:
-                    parts.append({"type": "input_text", "text": text})
-            elif block.get("type") in ("image_url", "input_image", "image"):
-                if supports_vision:
-                    part = _block_to_responses_content(block)
-                    if part:
-                        parts.append(part)
-                else:
-                    parts.append({"type": "input_text", "text": "[图片]"})
+            if not supports_vision and block.get("type") in _IMAGE_BLOCK_TYPES:
+                parts.append({"type": "input_text", "text": "[图片]"})
+            elif part := _block_to_responses_content(block):
+                parts.append(part)
         return parts
     text = str(content)
     return [{"type": "input_text", "text": text}] if text else []

@@ -172,7 +172,8 @@ def normalize(data):
         for entry in lines(target):
             if not isinstance(entry, dict) or not isinstance(entry.get("text"), str):
                 raise ValueError("无效的历史消息")
-            entry.setdefault("id", uid())
+            if "id" not in entry:
+                entry["id"] = uid()
             close_pending(entry, "interrupted")
     for card in data["questions"] + data["views"]:
         if card.get("status") == "pending":

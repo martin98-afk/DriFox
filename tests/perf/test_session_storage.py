@@ -27,7 +27,7 @@ def test_session_storage_search_and_window(tmp_path, monkeypatch):
     registry = StorageRegistry()
     monkeypatch.setattr(StorageRegistry, "get_instance", staticmethod(lambda: registry))
     plugin = Path(__file__).resolve().parents[2] / "plugins/system-storages/storages/sqlite.py"
-    runpy.run_path(str(plugin))["register"](registry)
+    runpy.run_path(str(plugin))["register"]({"storage.register": registry.register})
     manager = HistoryManager()
     engine: Any = cast(Any, registry.get_active())
 

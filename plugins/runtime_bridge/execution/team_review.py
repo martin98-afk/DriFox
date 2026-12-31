@@ -25,7 +25,7 @@ def review_member_tool(executor, member, tool_name, arguments, *, cancelled, dea
     """只有普通会话与 Leader 返回 None，由调用方保留原审批逻辑。"""
     if not member:
         return None
-    from ..dependencies import dispatch, sandbox, teams, tools_team_members
+    from ..dependencies import dispatch, sandbox, teams, tools_registry, tools_team_members
     from ..dependencies import session_io
     _format_hook_output = session_io.internal_format_hook_output
 
@@ -85,7 +85,13 @@ def review_member_tool(executor, member, tool_name, arguments, *, cancelled, dea
 
             def on_owner():
                 try:
-                    if not cancelled() and not send(token, leader, run, role):
+                    if cancelled():
+                        return
+                    reviewer = tools_registry().get("team_review_permission")
+                    if reviewer is None or reviewer.source != "plugin:system-team" or not callable(reviewer.impl):
+                        fail("队长无法审批，请在「能力管理 → 工具 → 内置团队工具」中启用「审批成员工具」后重试")
+                        return
+                    if not send(token, leader, run, role):
                         fail("未能将权限请求送达 Leader")
                 except Exception as exc:
                     logger.warning(f"[TeamPermission] 审批投递失败: {type(exc).__name__}")

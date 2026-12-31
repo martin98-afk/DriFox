@@ -1,15 +1,31 @@
 """应用进程的双向请求、应答和单向通知。复用独立服务的限长 JSON 帧。"""
 
+import heapq
 import itertools
 import queue
-import time
 import socket
 import threading
+import time
+from collections import deque
 from concurrent.futures import Future
 
 from .loaders._service_worker import encode, receive
 
 _ERRORS = {cls.__name__: cls for cls in (ValueError, KeyError, TypeError, PermissionError, LookupError, RuntimeError)}
+
+
+class _Reply(queue.SimpleQueue):
+    """同步调用只有一个等待者。先发布结果再唤醒，不分配 Future 的锁和回调表。"""
+
+    outcome = None
+
+    def set_result(self, value):
+        self.outcome = value, None
+        self.put(None)
+
+    def set_exception(self, error):
+        self.outcome = None, error
+        self.put(None)
 
 
 class DuplexChannel:
@@ -27,7 +43,11 @@ class DuplexChannel:
         # 弱引用清理可在任意分配点发送撤销帧，统计不得再获取请求表的锁。
         self.writing = threading.RLock()
         self.measuring = threading.RLock()
-        self.incoming = queue.SimpleQueue()
+        self.incoming, self._notifications = deque(), deque()
+        self._wake = None
+        self._timeouts = threading.Condition(self.lock)
+        self._deadlines = []
+        self._timer = None
         self._metrics = {}
         self.owner = threading.current_thread()
         self.reader = threading.Thread(target=self._read, name="zero-duplex-reader", daemon=True)
@@ -36,8 +56,9 @@ class DuplexChannel:
         self.reader.start()
 
     def join(self):
-        if self.reader.is_alive() and self.reader is not threading.current_thread():
-            self.reader.join(timeout=2)
+        for thread in (self.reader, self._timer):
+            if thread and thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=2)
 
     def close(self):
         with self.lock:
@@ -45,6 +66,9 @@ class DuplexChannel:
                 return
             self.closed.set()
             pending, self.pending = self.pending, {}
+            self.incoming, self._notifications = deque(), deque()
+            self._deadlines.clear()
+            self._timeouts.notify()
         try:
             self.socket.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -70,75 +94,100 @@ class DuplexChannel:
         with self.measuring:
             return dict(self._metrics)
 
+    def _track(self, future):
+        with self.lock:
+            if self.closed.is_set():
+                raise ConnectionError("进程连接已断开")
+            request = next(self.sequence)
+            self.pending[request] = future
+            return request
+
+    def _expire(self):
+        # 每条通道共享一个计时线程。堆里只放编号和操作名，完成通知在锁外投递。
+        while True:
+            with self._timeouts:
+                if self.closed.is_set():
+                    return
+                if not self._deadlines:
+                    self._timeouts.wait()
+                    continue
+                when, request, operation = self._deadlines[0]
+                if request in self.pending and (delay := when - time.monotonic()) > 0:
+                    self._timeouts.wait(min(delay, threading.TIMEOUT_MAX))
+                    continue
+                heapq.heappop(self._deadlines)
+                future = self.pending.pop(request, None)
+            if future is not None:
+                future.set_exception(TimeoutError(f"等待操作 {operation} 超时"))
+                del future
+
+    def _schedule(self, request, operation, timeout):
+        with self._timeouts:
+            if request not in self.pending or timeout is None:
+                return
+            deadline = (time.monotonic() + timeout, request, operation)
+            heapq.heappush(self._deadlines, deadline)
+            if self._timer is None:
+                timer = threading.Thread(target=self._expire, name="zero-duplex-timeout", daemon=True)
+                timer.start()
+                self._timer = timer
+            elif self._deadlines[0] is deadline:
+                self._timeouts.notify()
+
     def submit(self, operation, done, *, timeout=30, **data):
         # 和同步调用共用发送队列，避免取消、切换会话等后续命令越过本次提交。
-        request = next(self.sequence)
         future = Future()
         started = time.monotonic()
 
-        def expire():
-            with self.lock:
-                pending = self.pending.pop(request, None)
-            if pending is not None:
-                pending.set_exception(TimeoutError(f"等待操作 {operation} 超时"))
-
-        deadline = threading.Timer(timeout, expire)
-        deadline.daemon = True
-
         def deliver(result):
-            deadline.cancel()
             self._record("async_seconds", time.monotonic() - started)
             self.post(lambda: done(result))
 
         future.add_done_callback(deliver)
-        with self.lock:
-            if self.closed.is_set():
-                raise ConnectionError("进程连接已断开")
-            self.pending[request] = future
+        request = self._track(future)
         self._record("async_calls", 1)
         try:
             self.send(request=request, op=operation, data=data)
+            self._schedule(request, operation, timeout)
         except Exception as exc:
             with self.lock:
                 pending = self.pending.pop(request, None)
             if pending is not None:
                 pending.set_exception(exc)
-        else:
-            deadline.start()
         return request
 
     def call(self, operation, *, timeout=30, **data):
-        request = next(self.sequence)
-        future = Future()
+        reply = _Reply()
         started = time.monotonic()
         self._record("calls", 1)
-        # 两个主线程可能同时调用对方。等待时只派发对端的请求，不运行 UI 和通知队列。
-        inbox = self.incoming if threading.current_thread() is self.owner else None
-        if inbox is not None:
-            future.add_done_callback(lambda _: inbox.put(None))
-        with self.lock:
-            if self.closed.is_set():
-                raise ConnectionError("进程连接已断开")
-            self.pending[request] = future
+        request = self._track(reply)
+        # 只有主线程会在等待回复时派发对端请求。每层嵌套独立唤醒，普通派发不能取走唤醒信号。
+        owner = threading.current_thread() is self.owner
+        previous = self._wake if owner else None
+        if owner:
+            self._wake = reply
         try:
             self.send(request=request, op=operation, data=data)
-            if inbox is None:
-                return future.result(timeout)
-            deadline = time.monotonic() + timeout
-            while not future.done():
-                try:
-                    frame = inbox.get(timeout=max(0, deadline - time.monotonic()))
-                except queue.Empty:
-                    raise TimeoutError from None
-                if frame is not None:
-                    self._deliver(frame)
-            return future.result()
-        except TimeoutError:
+            deadline = time.monotonic() + timeout if timeout is not None else None
+            while (outcome := reply.outcome) is None:
+                remaining = deadline - time.monotonic() if deadline is not None else None
+                if remaining is not None and remaining <= 0:
+                    raise TimeoutError
+                if owner and self.incoming:
+                    self._dispatch_request()
+                else:
+                    reply.get(timeout=remaining)
+            value, error = outcome
+            if error is not None:
+                raise error
+            return value
+        except TimeoutError, queue.Empty:
             raise TimeoutError(f"等待操作 {operation} 超时") from None
         finally:
             elapsed = time.monotonic() - started
             self._record("wait_seconds", elapsed)
-            if inbox is not None:
+            if owner:
+                self._wake = previous
                 self._record("owner_wait_seconds", elapsed)
             with self.lock:
                 self.pending.pop(request, None)
@@ -146,45 +195,63 @@ class DuplexChannel:
     def _read(self):
         try:
             while not self.closed.is_set():
-                frame = receive(self.socket, limit=self.limit)
-                if "reply" not in frame:
-                    if frame.get("request"):
-                        self.incoming.put(frame)
-                        self.post(self._dispatch_request)
-                    else:
-                        self.post(lambda packet=frame: self._deliver(packet))
-                    continue
-                with self.lock:
-                    future = self.pending.pop(frame["reply"], None)
-                if future is not None:
-                    if error := frame.get("error"):
-                        future.set_exception(_ERRORS.get(error, RuntimeError)(frame["message"]))
-                    else:
-                        future.set_result(frame["result"])
+                # 在下一次阻塞读取前释放上一帧及 Future，空闲时不保留大回复。
+                self._accept(receive(self.socket, limit=self.limit))
         except OSError, ValueError, EOFError:
             pass
         finally:
             self.close()
 
-    def _dispatch_request(self):
-        try:
-            frame = self.incoming.get_nowait()
-            while frame is None:
-                frame = self.incoming.get_nowait()
-        except queue.Empty:
+    def _accept(self, frame):
+        if "reply" not in frame:
+            # 事件循环只持有派发方法。关闭时换掉队列，即使已停止派发也能释放消息。
+            request = frame.get("request")
+            inbox = self.incoming if request else self._notifications
+            if self.closed.is_set():
+                return
+            inbox.append(frame)
+            if request and (wake := self._wake) is not None:
+                wake.put(None)
+            self.post(self._dispatch_request if request else self._dispatch_notification)
             return
-        self._deliver(frame)
+        with self.lock:
+            future = self.pending.pop(frame["reply"], None)
+            # 长超时请求排在堆顶时，限制后续已完成请求积累的失效条目。
+            if len(self._deadlines) > 2 * len(self.pending) + 32:
+                self._deadlines = [entry for entry in self._deadlines if entry[1] in self.pending]
+                heapq.heapify(self._deadlines)
+        if future is None:
+            return
+        error = frame.get("error")
+        if not error and "result" in frame:
+            future.set_result(frame["result"])
+        elif isinstance(error, str) and "message" in frame:
+            future.set_exception(_ERRORS.get(error, RuntimeError)(frame["message"]))
+        else:
+            future.set_exception(ValueError("进程应答不完整"))
 
-    def _deliver(self, frame):
+    def _dispatch_request(self):
+        self._deliver(self.incoming)
+
+    def _dispatch_notification(self):
+        self._deliver(self._notifications)
+
+    def _deliver(self, inbox):
         if self.closed.is_set():
+            return
+        try:
+            frame = inbox.popleft()
+        except IndexError:
             return
         request = frame.get("request")
         try:
             result = self.handler(frame["op"], **frame["data"])
-            if request:
+            if request and not self.closed.is_set():
                 self.send(reply=request, result=result)
         except Exception as exc:
             if not request:
                 raise
+            if self.closed.is_set():
+                return
             error = next((cls.__name__ for cls in type(exc).__mro__ if cls.__name__ in _ERRORS), "RuntimeError")
             self.send(reply=request, error=error, message=str(exc))

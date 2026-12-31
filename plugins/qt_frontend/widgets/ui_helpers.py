@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 from loguru import logger
 from PyQt5.QtCore import QEvent, QRect, Qt, QTimer, QVariantAnimation, pyqtSignal
-from PyQt5.QtGui import QFontMetrics, QPainter, QPixmap
+from PyQt5.QtGui import QFontMetrics, QPainter
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QWidget
 
 from ..dependencies import file_changes, history_edits
@@ -53,21 +53,14 @@ __all__ = [
     "MODEL_BTN_STYLE",  # noqa: F822
     "MODEL_BTN_TEXT_STYLE",  # noqa: F822
     # UI 辅助函数
-    "setup_background_label",
     "is_widget_alive",
     "sanitize_user_message_for_display",
     "get_default_timestamp",
-    "filter_alive_cards",
     "cleanup_stale_card_cache",
     # 卡片管理辅助
     "normalize_lines",
-    "truncate_text",
     "collect_tool_call_ids",
     "format_file_list",
-    # 动作颜色辅助
-    "ACTION_COLORS",
-    "DEFAULT_ACTION_COLOR",
-    "get_action_color",
     # Diff 辅助
     "read_backup_files",
     "generate_diff_html",
@@ -75,13 +68,9 @@ __all__ = [
     # Node Preview 辅助
     "build_node_preview_data",
     # 卡片删除辅助
-    "find_widgets_to_remove_for_round",
-    "find_widgets_to_remove_from_round",
     "deduplicate_operations",
     "find_last_assistant_card",
     "count_user_cards_in_layout",
-    "collect_message_cards_from_layout",
-    "collect_user_card_widgets",
     "create_session_from_record",
     "collect_operations_for_round",
     "get_round_message_indices",
@@ -346,34 +335,6 @@ _USER_MESSAGE_PATTERN = re.compile(
 # ==================== UI 辅助函数 ====================
 
 
-def setup_background_label(viewport: QLabel, parent: Optional[object] = None) -> QLabel:
-    """
-    创建背景图片标签
-
-    Args:
-        viewport: 父控件的 viewport
-        parent: 父对象
-
-    Returns:
-        配置好的背景标签
-    """
-    from PyQt5.QtWidgets import QGraphicsOpacityEffect
-
-    bg_label = QLabel(viewport)
-    bg_label.setPixmap(QPixmap(":/icons/fox_bg.png"))
-    bg_label.setScaledContents(True)
-
-    opacity_effect = QGraphicsOpacityEffect(bg_label)
-    opacity_effect.setOpacity(0.1)
-    bg_label.setGraphicsEffect(opacity_effect)
-    bg_label.lower()
-    bg_label.setAttribute(Qt.WA_TransparentForMouseEvents)
-    bg_label.resize(viewport.size())
-    bg_label.show()
-
-    return bg_label
-
-
 def is_widget_alive(widget: Optional[object]) -> bool:
     """检查 widget 是否仍然存活"""
     if widget is None:
@@ -400,18 +361,6 @@ def sanitize_user_message_for_display(content: str) -> str:
 def get_default_timestamp() -> str:
     """获取默认时间戳"""
     return datetime.now().strftime("%Y-%m-%d %H:%M")
-
-
-def filter_alive_cards(cards: List[Any]) -> Tuple[List[Any], bool]:
-    """
-    过滤存活的卡片
-
-    Returns:
-        (存活的卡片列表, 是否有卡片被移除)
-    """
-    alive = [c for c in cards if is_widget_alive(c)]
-    removed = len(alive) != len(cards)
-    return alive, removed
 
 
 # ==================== 卡片管理辅助 ====================
@@ -475,22 +424,6 @@ def cleanup_stale_card_cache(session_card_cache: dict, all_session_ids: set, max
 
 
 normalize_lines = _partial(file_changes, "lines")
-
-
-def truncate_text(text: str, max_length: int = 300) -> str:
-    """
-    截断过长的文本
-
-    Args:
-        text: 原始文本
-        max_length: 最大长度
-
-    Returns:
-        截断后的文本
-    """
-    if len(text) <= max_length:
-        return text
-    return text[:max_length] + "..."
 
 
 _BULK_JSON_ITEMS = 256
@@ -695,23 +628,6 @@ def format_file_list(files: list, max_count: int = 5) -> str:
     return result
 
 
-# ==================== 动作颜色辅助 ====================
-
-ACTION_COLORS = {
-    "jump": "#FFA500",
-    "create": "#9370DB",
-    "generate": "#32CD32",
-    "ask": "#FF6347",
-    "view": "#4169E1",
-}
-DEFAULT_ACTION_COLOR = "#888888"
-
-
-def get_action_color(action: str) -> str:
-    """获取动作对应的颜色"""
-    return ACTION_COLORS.get(action.lower(), DEFAULT_ACTION_COLOR)
-
-
 # ==================== Diff 辅助 ====================
 
 
@@ -896,109 +812,6 @@ def build_node_preview_data(messages: list, content_getter: Optional[Callable] =
 # ==================== 卡片删除辅助 ====================
 
 
-def find_widgets_to_remove_for_round(
-    chat_layout,
-    round_index: int,
-    user_card_count: int,
-) -> list:
-    """
-    找出指定 round 需要删除的消息卡片
-
-    Args:
-        chat_layout: 聊天布局
-        round_index: 目标 round 索引
-        user_card_count: 用户消息卡片总数
-
-    Returns:
-        需要删除的卡片列表
-    """
-    if round_index >= user_card_count:
-        return []
-
-    widgets_to_remove = []
-    user_card_idx = 0
-    removing = False
-
-    for i in range(chat_layout.count()):
-        item = chat_layout.itemAt(i)
-        if not item or not item.widget():
-            continue
-        widget = item.widget()
-
-        if not hasattr(widget, "role"):
-            continue
-        if getattr(widget, "_is_welcome", False):
-            continue
-        if widget.role not in ("user", "assistant"):
-            continue
-
-        if widget.role == "user":
-            if user_card_idx == round_index:
-                widgets_to_remove.append(widget)
-                removing = True
-            else:
-                removing = False
-            user_card_idx += 1
-        elif widget.role == "assistant" and removing:
-            widgets_to_remove.append(widget)
-
-    return widgets_to_remove
-
-
-def find_widgets_to_remove_from_round(
-    chat_layout,
-    round_index: int,
-    cards_to_remove_hint: int = 0,
-) -> list:
-    """
-    找出从指定 round 到末尾的所有消息卡片（用于撤销操作）
-
-    Args:
-        chat_layout: 聊天布局
-        round_index: 起始 round 索引
-        cards_to_remove_hint: 预期删除的卡片数量（来自 session 数据）
-
-    Returns:
-        需要删除的卡片列表
-    """
-    from loguru import logger
-
-    widgets_to_remove = []
-    user_card_idx = 0
-    removing = False
-
-    for i in range(chat_layout.count()):
-        item = chat_layout.itemAt(i)
-        if not item or not item.widget():
-            continue
-        widget = item.widget()
-
-        if not hasattr(widget, "role"):
-            continue
-        if getattr(widget, "_is_welcome", False):
-            continue
-        if widget.role not in ("user", "assistant"):
-            continue
-
-        if widget.role == "user":
-            if user_card_idx >= round_index:
-                widgets_to_remove.append(widget)
-                removing = True
-            user_card_idx += 1
-        elif widget.role == "assistant" and removing:
-            widgets_to_remove.append(widget)
-
-    # 关键修复：检查删除数量是否与预期相符
-    if cards_to_remove_hint > 0 and len(widgets_to_remove) < cards_to_remove_hint:
-        logger.warning(
-            f"[UNDO] Partial card removal: found {len(widgets_to_remove)} cards, "
-            f"expected {cards_to_remove_hint}. round_index={round_index}. "
-            f"This may indicate some cards are not in current layout (lazy loaded)."
-        )
-
-    return widgets_to_remove
-
-
 deduplicate_operations = _partial(file_changes, "unique")
 
 
@@ -1049,61 +862,6 @@ def count_user_cards_in_layout(chat_layout) -> int:
         if isinstance(widget, MessageCard) and widget.role == "user" and not getattr(widget, "_is_welcome", False):
             count += 1
     return count
-
-
-def collect_message_cards_from_layout(
-    chat_layout,
-    filter_func=None,
-) -> list:
-    """
-    从布局中收集消息卡片
-
-    Args:
-        chat_layout: 聊天布局
-        filter_func: 可选的过滤函数，接受 (widget) 返回 True/False
-
-    Returns:
-        卡片列表
-    """
-    # 延迟导入避免循环依赖
-
-    cards = []
-    for i in range(chat_layout.count()):
-        item = chat_layout.itemAt(i)
-        if not item or not item.widget():
-            continue
-        widget = item.widget()
-        if not isinstance(widget, MessageCard):
-            continue
-        if getattr(widget, "_is_welcome", False):
-            continue
-        if filter_func and not filter_func(widget):
-            continue
-        cards.append(widget)
-    return cards
-
-
-def collect_user_card_widgets(chat_layout) -> list:
-    """
-    收集布局中的用户消息卡片 widgets
-
-    Args:
-        chat_layout: 聊天布局
-
-    Returns:
-        用户卡片 widget 列表
-    """
-    # 延迟导入避免循环依赖
-
-    widgets = []
-    for i in range(chat_layout.count()):
-        item = chat_layout.itemAt(i)
-        if not item or not item.widget():
-            continue
-        widget = item.widget()
-        if isinstance(widget, MessageCard) and widget.role == "user":
-            widgets.append(widget)
-    return widgets
 
 
 def create_session_from_record(session_record: dict, messages: list, title: str = None) -> Any:
@@ -1606,27 +1364,6 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
     assistant_card.finish_streaming(history=True, immediate=immediate_render)
 
 
-_scroll_last_time = [0.0]  # 使用 list 实现可变闭包
-
-
-def scroll_to_bottom_if_streaming(scroll_area, is_streaming: bool, suppress: bool = False) -> None:
-    """
-    如果正在流式输出则滚动到底部（带时间防抖，最高 20fps）
-
-    Args:
-        scroll_area: 滚动区域
-        is_streaming: 是否正在流式输出
-        suppress: True 时跳过滚底——用户已主动滚离底部（阅读历史），
-            流式增量不得把视口拽回（位置保持）
-    """
-    if is_streaming and not suppress:
-        now = time.time()
-        if now - _scroll_last_time[0] < 0.05:
-            return
-        _scroll_last_time[0] = now
-        scroll_area.verticalScrollBar().setValue(scroll_area.verticalScrollBar().maximum())
-
-
 def log_deletion_stats(round_index: int, ui_deleted: bool, old_count: int, new_count: int) -> None:
     """
     记录删除操作的统计信息
@@ -1825,30 +1562,6 @@ def find_user_round_index(
             return contains[0]
 
     return -1
-
-
-def clear_and_show_welcome(
-    session, session_card_cache, clear_chat_func, clear_preview_func, get_welcome_func, add_widget_func
-) -> None:
-    """
-    清空聊天并显示欢迎卡片
-
-    Args:
-        session: 当前会话
-        session_card_cache: 会话卡片缓存
-        clear_chat_func: 清空聊天区域的函数
-        clear_preview_func: 清空预览的函数
-        get_welcome_func: 获取欢迎卡片的函数
-        add_widget_func: 添加 widget 的函数
-    """
-    if session:
-        session_card_cache.pop(session.session_id, None)
-    clear_chat_func()
-    clear_preview_func()
-    if session:
-        session.clear()
-    welcome_card = get_welcome_func()
-    add_widget_func(welcome_card)
 
 
 def init_new_session_after_archive(
@@ -2100,7 +1813,7 @@ def create_assistant_card_widget(
     round_index: int,
     model_name: str = None,
     provider_name: str = None,
-    config_id: str = None,
+    config_id: Optional[str] = None,
     on_action=None,
     on_context_action=None,
     on_open_file=None,

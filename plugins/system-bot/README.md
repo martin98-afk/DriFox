@@ -101,8 +101,12 @@ DriFox 将原对话入口命名为「编码」。选择「Bot」可使用智能�
 
 ## 实现与验证
 
-插件位于 plugins/system-bot。ui/ 为 Python 后端，web/panel.js 基于用户提供的 PI Bot 0.3.110 渲染器，web/host.js、tasks.js、layout.css 和 transcript.js 负责分栏、任务入口、宿主交互和增量渲染。来源与许可证见 web/NOTICE.txt、web/Apache-2.0.txt 和 web/assets 下的说明。
+插件位于 `plugins/system-bot`，`ui/` 为 Python 后端。`web/` 基于用户提供的 PI Bot 0.3.110 渲染器。`host.js`、`tasks.js`、`layout.css` 和 `transcript.js` 负责分栏、任务入口、宿主交互和增量渲染。
+
+左右页面各自按顺序加载四个本地脚本。`panel-controls.js` 提供控件、头像和附件处理，`panel-settings.js` 管理设置、技能与备份，`panel-conversation.js` 管理对话交互、消息和表单，最后由 `panel.js` 组装界面。草稿和渲染缓存按页面隔离，两个页面通过同一个 Python 控制器同步会话。
+
+内置头像按需从 `web/assets/avatars/` 加载。形状编号与原 PNG、WebP 内容一一对应，存档仍只记录形状 ID。来源与许可证见 web/NOTICE.txt、web/Apache-2.0.txt 和 web/assets 下的说明。
 
 流式正文和思考内容只传递增量。网页发现缺段时重新读取快照。工具与分工状态变化只更新对应行，同一批控制器事件合并写入一次。测试 `test_bot_progress_batch_cost` 覆盖长上下文下的消息传输和快照次数，`test_stream_resync_after_missed_patch` 覆盖中途丢帧后的恢复。
 
-在项目根目录执行 `QT_QPA_PLATFORM=offscreen .venv/bin/pytest tests/plugins/test_system_bot.py tests/widgets/test_titlebar_replace_cards.py -q`。网页测试使用隔离目录、模拟流及本地 SSE 服务，缺少 Servo 宿主时跳过相应测试。
+在项目根目录执行 `QT_QPA_PLATFORM=offscreen .venv/bin/pytest tests/plugins/test_system_bot.py tests/plugins/test_system_bot_modules.py tests/widgets/test_titlebar_replace_cards.py -q`。网页测试使用隔离目录、模拟流及本地 SSE 服务，缺少 Servo 宿主时跳过相应测试。

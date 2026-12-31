@@ -38,7 +38,9 @@ def test_release_idle_pool_keeps_cache_while_any_window_visible(monkeypatch):
     from plugins.qt_frontend.widgets.webview_pool import WebViewPool
 
     cleared = []
-    monkeypatch.setattr(WebViewPool, "clear", lambda self: cleared.append(True))
+    pool = WebViewPool()
+    monkeypatch.setattr(WebViewPool, "_instance", pool)
+    monkeypatch.setattr(pool, "clear", lambda: cleared.append(True))
     monkeypatch.setattr(
         window_registry,
         "alive_window_instances",

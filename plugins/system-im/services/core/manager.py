@@ -51,6 +51,8 @@ class PlatformManager:
         self._last_received = {}
         self._recoveries = set()
         self._running = False
+        self._want_running = False
+        self._stopping = None
         self._closing = False
         self._stops = []
         self._connecting = {}  # platform_id -> (adapter, task, started_at)
@@ -68,22 +70,17 @@ class PlatformManager:
             self._loop.call_soon_threadsafe(self._loop.stop)
             raise RuntimeError("平台事件循环启动超时")
 
-        # 消息处理器
         self._hold_reload = hold_reload
         self._message_handler: Optional[MessageHandler] = None
-        if process_message_callback and send_message_callback:
-            self._message_handler = MessageHandler(
-                session_manager=self._session_manager,
-                process_message_callback=process_message_callback,
-                send_message_callback=send_message_callback,
-                hold_reload=hold_reload,
-            )
-
-        # 状态回调
         self._status_callbacks: List[Callable] = []
-
-        # 加载适配器
-        self._load_adapters()
+        try:
+            if process_message_callback and send_message_callback:
+                self.set_process_callback(process_message_callback, send_message_callback)
+            self._load_adapters()
+        except Exception:
+            # 平台目录不可用时，未发布的实例仍须关闭线程和路由数据库。
+            self.shutdown()
+            raise
 
     def _run_loop(self) -> None:
         """持久事件循环"""
@@ -106,95 +103,66 @@ class PlatformManager:
 
     def _run_coro(self, coro) -> Any:
         """在后台事件循环上执行协程，返回结果"""
-        import concurrent.futures
-
-        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        if threading.current_thread() is self._loop_thread:
+            coro.close()
+            logger.error("[PlatformManager] 平台线程不能同步等待自身任务")
+            return False
+        future = self._schedule_coro(coro)
+        if future is None:
+            return False
         try:
             return future.result(timeout=30)
-        except concurrent.futures.TimeoutError:
+        except TimeoutError:
             logger.error("[PlatformManager] Coroutine timeout")
             return False
 
-    def _schedule_coro(self, coro) -> None:
-        """在后台事件循环上调度协程，不等待结果。
-
-        loop 已停/已关时 run_coroutine_threadsafe 不会执行协程，也不报错，
-        调用方以为「已启动」但平台永远连不上（启动后平台没起来、开关插件
-        无反应的根因之一）。这里显式检查并留痕。
-        """
+    def _schedule_coro(self, coro):
+        """循环已停或在投递途中关闭时，释放尚未提交的协程。"""
         loop = self._loop
-        if loop is None or loop.is_closed() or not loop.is_running():
-            logger.error(
-                "[PlatformManager] 后台事件循环不可用（closed={} running={}），任务丢弃",
-                None if loop is None else loop.is_closed(),
-                None if loop is None else loop.is_running(),
-            )
+        if loop is not None and loop.is_running():
             try:
-                coro.close()
-            except Exception:
+                return asyncio.run_coroutine_threadsafe(coro, loop)
+            except RuntimeError:
                 pass
-            return
-        asyncio.run_coroutine_threadsafe(coro, loop)
+        coro.close()
+        logger.error("[PlatformManager] 后台事件循环不可用，任务丢弃")
+        return None
 
     def _load_adapters(self) -> None:
-        """加载平台适配器（Phase E / E2 Task 5：纯 registry 分派，无内置回退段）"""
+        for definition in catalog.list_platforms():
+            adapter = self._new_adapter(definition)
+            if adapter is not None:
+                self._adapters[definition.platform_id] = adapter
 
-        for d in catalog.list_platforms():
-            try:
-                if not d.check_requirements():
-                    logger.info(f"[PlatformManager] {d.display_name} adapter skipped (missing dependencies)")
-                    continue
-                self._adapters[d.platform_id] = d.adapter_factory()
-                logger.info(f"[PlatformManager] {d.display_name} adapter loaded (plugin)")
-            except Exception as e:
-                logger.warning(f"[PlatformManager] {d.display_name} 插件加载失败: {e}")
+    @staticmethod
+    def _new_adapter(definition):
+        try:
+            if definition.check_requirements():
+                return definition.adapter_factory()
+            logger.info("[PlatformManager] {} 依赖不满足，跳过加载", definition.display_name)
+        except Exception as exc:
+            logger.warning("[PlatformManager] {} 插件加载失败: {}", definition.display_name, exc)
+        return None
 
     def _ensure_adapter(self, platform: str) -> Optional[BasePlatformAdapter]:
-        """确保某平台 adapter 已加载到 _adapters；缺失或配置已失效时按 registry def 加载/重建。
-
-        解决“热安装/热注册平台晚于 manager 单例创建”时 _adapters 不更新、
-        start 静默失败（必须重启 manager 才生效）的根因：启用即加载即启动。
-        adapter 已存在且未在运行时直接返回；已存在但配置无效（validate_config
-        不过，如扫码后 token 才写入、旧实例持空配置）则重建，避免开关启用
-        仍连旧空配置。
-        """
+        """热注册时按需加载；失效的配置补齐后，先断开旧轮询再允许新实例连接。"""
         existing = self._adapters.get(platform)
-        if existing is not None:
-            if existing.is_connected or not getattr(existing, "_running", False):
-                if existing.is_connected:
-                    return existing
-            # 未连接：校验当前配置是否仍有效；无效（如 token 后写入）则重建
-            if not existing.is_connected:
-                try:
-
-                    d0 = catalog.get(platform)
-                    if d0 is not None and d0.validate is not None:
-                        ok0, _ = d0.validate()
-                        if ok0 and existing._last_error:
-                            # 配置已补齐：丢弃旧实例走重建（先停旧实例，防
-                            # poll/listen task 泄漏导致同平台双收重发）
-                            logger.info(f"[PlatformManager] {platform} 配置已更新，重建 adapter")
-                            old = self._adapters.pop(platform, None)
-                            if old is not None:
-                                self._schedule_coro(self._stop_adapter_async(old))
-                        else:
-                            return existing
-                    else:
-                        return existing
-                except Exception:
-                    return existing
-
+        if existing is not None and (existing.is_connected or not getattr(existing, "_last_error", None)):
+            return existing
         d = catalog.get(platform)
+        if existing is not None:
+            try:
+                if d is None or d.validate is None or not d.validate()[0]:
+                    return existing
+            except Exception:
+                return existing
+            self.remove_adapters([platform], wait=False)
+
         if d is None:
             logger.warning(f"[PlatformManager] {platform} 未注册，无法动态加载 adapter")
             return None
-        if not d.check_requirements():
-            logger.warning(f"[PlatformManager] {platform} 依赖不满足，跳过加载")
-            return None
-        try:
-            adapter = d.adapter_factory()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[PlatformManager] {platform} adapter 动态加载失败: {e}")
+        adapter = self._new_adapter(d)
+        if adapter is None:
             return None
         if self._message_handler is not None:
             self._bind_receiver(platform, adapter)
@@ -214,6 +182,11 @@ class PlatformManager:
         if isinstance(platform, BasePlatformAdapter):
             return platform
         return None
+
+    @property
+    def running(self) -> bool:
+        """供服务控制面读取开关，不触发所有适配器的配置校验。"""
+        return self._running
 
     @property
     def adapters(self) -> Dict[str, BasePlatformAdapter]:
@@ -322,10 +295,12 @@ class PlatformManager:
 
     async def _start_all_async(self) -> Dict[str, bool]:
         """后台启动所有启用的平台（registry 驱动，无平台 if-elif）"""
-        if self._closing:
+        self._want_running = True
+        if self._stopping is not None:
+            await self._stopping.wait()
+        if self._closing or not self._want_running:
             return {}
         if self._running:
-            logger.warning("[PlatformManager] Already running")
             return {p: True for p in self._adapters}
 
         self._running = True
@@ -337,29 +312,27 @@ class PlatformManager:
                     enabled.append(definition.platform_id)
             except Exception:
                 logger.exception(f"[PlatformManager] 无法读取 {definition.platform_id} 启用状态")
-        results = await asyncio.gather(*(self._start_platform_async(pid) for pid in enabled))
+        results = await asyncio.gather(*(self._start_platform_async(pid, while_running=True) for pid in enabled))
         self._notify_status()
         return dict(zip(enabled, results))
 
     async def _stop_all_async(self) -> None:
-        """后台停止所有平台
-
-        无条件 stop（不查 is_connected）：泄漏实例（_connected=False 但
-        poll/listen task 仍活着）也必须走 stop 清理；base.stop 幂等。
-        """
-        if not self._running:
+        """停用时等待旧轮询结束。断开中再次切换时，以最后一次请求为准。"""
+        self._want_running = False
+        # 单独登录或手动启动的平台也要断开，仅合并正在进行的停用。
+        if not self._running and self._stopping is not None:
             return
-
         self._running = False
-
-        for platform, adapter in list(self._adapters.items()):
-            try:
-                await self._cancel_connect(platform, adapter)
-                await adapter.stop()
-                logger.info(f"[PlatformManager] {platform} stopped")
-            except Exception as e:
-                logger.error(f"[PlatformManager] {platform} stop error: {e}", exc_info=True)
-
+        self._stopping = asyncio.Event()
+        try:
+            # 固定实例快照，各平台独立断开，不让一个慢轮询挡住其余平台。
+            await asyncio.gather(
+                *(self._stop_adapter_async(pid, adapter) for pid, adapter in self.adapters.items()),
+                return_exceptions=True,
+            )
+        finally:
+            self._stopping.set()
+            self._stopping = None
         self._notify_status()
 
     def start_platform(self, platform: Any) -> bool:
@@ -407,15 +380,14 @@ class PlatformManager:
     def remove_adapters(self, pids, *, wait):
         futures = []
         for pid in pids:
-            self._last_received.pop(pid, None)
             adapter = self._adapters.pop(pid, None)
             if adapter is not None:
                 try:
-                    # 无条件调度 stop（不再检查 is_connected）：历史 bug 泄漏实例
-                    # _running/_connected=False 但连接线程还活着，is_connected 前置
-                    # 检查会跳过 stop → 连接永久泄漏；stop 内部幂等（_running 防护
-                    # + disconnect 幂等），对干净实例无副作用。
-                    future = asyncio.run_coroutine_threadsafe(self._retire_adapter(pid, adapter), self._loop)
+                    # 未连接的实例也可能仍在轮询。和热重载共用同平台的断开屏障。
+                    future = self._schedule_coro(self._retire_adapter(pid, adapter))
+                    if future is None:
+                        continue
+                    self._last_received.pop(pid, None)
                     self._stops = [f for f in self._stops if not f.done()]
                     self._stops.append(future)
                     BasePlatformAdapter.track_disconnect(pid, future)
@@ -424,39 +396,31 @@ class PlatformManager:
                     logger.warning(f"[PlatformManager] stop {pid} 失败: {e}")
         if pids:
             logger.info(f"[PlatformManager] 已摘除并调度停止 {len(pids)} 个平台: {pids}")
-        if wait:
+        if wait and threading.current_thread() is not self._loop_thread:
             for fut in futures:
                 try:
                     fut.result(timeout=8)
                 except Exception as e:  # noqa: BLE001
                     logger.warning(f"[PlatformManager] 等待平台 stop 超时/失败: {e}")
 
-    async def _cancel_connect(self, pid, adapter) -> None:
-        # 第一次长轮询持有启停锁，等待上代断开的新连接也要响应用户的停用操作。
+    async def _retire_adapter(self, pid, adapter) -> None:
+        try:
+            async with asyncio.timeout(10):
+                await self._stop_adapter_async(pid, adapter)
+        except TimeoutError:
+            logger.warning(f"[PlatformManager] {pid} 断开超时")
+        self._notify_status()
+
+    async def _stop_adapter_async(self, pid, adapter: BasePlatformAdapter) -> None:
+        """只取消同一实例的握手。断线重试中的适配器也要停止轮询。"""
         pending = self._connecting.get(pid)
         if pending and pending[0] is adapter:
             pending[1].cancel()
             await asyncio.gather(pending[1], return_exceptions=True)
-
-    async def _retire_adapter(self, pid, adapter) -> None:
-        try:
-            async with asyncio.timeout(10):
-                await self._cancel_connect(pid, adapter)
-                await self._stop_adapter_async(adapter)
-        except TimeoutError:
-            logger.warning(f"[PlatformManager] {pid} 断开超时")
-
-    async def _stop_adapter_async(self, adapter: BasePlatformAdapter) -> None:
-        """停止单个 adapter 实例（引用已捕获，不查 _adapters，避免 pop 竞态）
-
-        无条件调 stop（不查 is_connected）：泄漏实例（_running=False 但连接/线程
-        还活着）也必须走 stop 清理；base.stop 幂等，重复调用无害。
-        """
         try:
             await adapter.stop()
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"[PlatformManager] adapter stop error: {e}")
-        self._notify_status()
+        except Exception as exc:
+            logger.error("[PlatformManager] {} 断开失败: {}", pid, exc)
 
     def rebuild_plugin_platforms(self, plugin_name: str, restart_if_running: bool = True) -> None:
         """用 registry 当前 def 重建某插件的 adapter（热更新后用新 adapter_factory）
@@ -481,16 +445,16 @@ class PlatformManager:
         if restart_if_running and self._running and definition.is_enabled():
             self.start_platform_async(pid)
 
-    async def _start_platform_async(self, platform: str) -> bool:
+    async def _start_platform_async(self, platform: str, *, while_running: bool = False) -> bool:
         """同一适配器并发启动只等待一次握手，重载后的新实例独立启动。"""
-        if self._closing:
+        if self._closing or (while_running and not self._running):
             return False
         adapter = self._ensure_adapter(platform)
         if adapter is None:
             return False
         pending = self._connecting.get(platform)
         if pending and pending[0] is adapter:
-            return await asyncio.shield(pending[1])
+            return await self._handshake_result(asyncio.shield(pending[1]))
         if adapter.is_connected:
             return True
 
@@ -529,68 +493,55 @@ class PlatformManager:
         task = asyncio.create_task(connect())
         pending = self._connecting[platform] = (adapter, task, monotonic())
         try:
-            return await task
-        except asyncio.CancelledError:
-            # 停用只取消子任务，不应连带取消其他平台的启动结果。
-            if asyncio.current_task().cancelling():
-                raise
-            return False
+            return await self._handshake_result(task)
         finally:
             if self._connecting.get(platform) is pending:
                 self._connecting.pop(platform)
             self._notify_status()
 
-    async def _stop_platform_async(self, platform: str) -> None:
-        """在后台事件循环上停止平台
+    @staticmethod
+    async def _handshake_result(task):
+        try:
+            return await task
+        except asyncio.CancelledError:
+            # 停用平台时所有握手等待者都应收到 False，保留调用方自己的取消。
+            if asyncio.current_task().cancelling():
+                raise
+            return False
 
-        无条件 stop（不查 is_connected）：泄漏实例（_connected=False 但
-        poll/listen task 仍活着，如长轮询退避重试中）也必须走 stop 清理；
-        base.stop 幂等，重复调用无害。与 stop_plugin_platforms 的修复对齐
-        （历史同款 bug：is_connected 前置检查跳过 stop → 连接永久泄漏）。
-        """
+    async def _stop_platform_async(self, platform: str) -> None:
         adapter = self._adapters.get(platform)
         if adapter is not None:
-            await self._cancel_connect(platform, adapter)
-            await self._stop_adapter_async(adapter)
-        else:
-            self._notify_status()
+            await self._stop_adapter_async(platform, adapter)
+        self._notify_status()
 
     def get_status(self) -> Dict[str, Any]:
-        """
-        获取状态
-
-        Returns:
-            状态信息
-        """
+        """从同一份平台注册快照读取连接状态。"""
         platforms = {}
-
-        # 启动列表 = registry（不再硬编码 7 项）
-
-        all_platforms = [d.platform_id for d in catalog.list_platforms()]
-
-        for platform in all_platforms:
+        for d in catalog.list_platforms():
+            platform = d.platform_id
             adapter = self._adapters.get(platform)
-            d = catalog.get(platform)
             pending = self._connecting.get(platform)
             connecting = bool(pending and pending[0] is adapter and not pending[1].done())
             try:
-                enabled = bool(d and d.is_enabled())
+                enabled = bool(d.is_enabled())
                 error = adapter.last_error if adapter else None
             except Exception as exc:
                 enabled, error = False, f"读取平台状态失败（{type(exc).__name__}）"
             valid, reason = None, ""
-            if enabled and d and d.validate:
+            if enabled and d.validate:
                 try:
                     valid, reason = d.validate()
                 except Exception:
                     valid, reason = False, "无法读取配置，请检查平台设置"
             received = self._last_received.get(platform)
-            current = received and received[0] is adapter and received[1] == account_of(adapter)
+            account = account_of(adapter)
+            current = received and received[0] is adapter and received[1] == account
             platforms[platform] = {
                 "config_valid": valid,
                 "config_error": reason if valid is False else "",
                 "last_received": received[2] if current else None,
-                "account_scoped": bool(account_of(adapter)),
+                "account_scoped": bool(account),
                 "enabled": enabled,
                 "connecting": connecting,
                 "connecting_seconds": int(monotonic() - pending[2]) if connecting else 0,

@@ -64,13 +64,20 @@ def test_plugin_tool_projection():
     from plugins.tool_backend.toolkit.tool_loading import project_tools
     from tests.core.test_tool_loading import _config, _schemas
 
-    schemas = _schemas("tool_search", "tool_execute", "mcp_manage", *(f"extra{i:05}" for i in range(4000)))
+    direct = ("tool_search", "tool_execute", "mcp_manage")
+    schemas = _schemas(*direct, *(f"extra{i:05}" for i in range(4000)))
+    detail = "查询记录\n" + "补充说明" * 256
     for schema in schemas[3:]:
-        schema["function"]["description"] = "查询记录\n" + "补充说明" * 256
+        schema["function"]["description"] = detail
     cfg = _config()
-    result = _measure("4000 tools, brief catalog", lambda: project_tools(schemas, cfg))
-    assert len(result) == 3 and "extra00000（查询记录）" in result[0]["function"]["description"]
+    result = _measure("4000 tools, deferred catalog", lambda: project_tools(schemas, cfg))
+    # 按需目录不进入初始前缀。固定某个工具后，只有它的完整定义按原顺序加入。
+    assert result == _schemas(*direct)
     assert "补充说明" not in result[0]["function"]["description"]
+    pinned = _schemas(*direct, "extra00000")
+    pinned[-1]["function"]["description"] = detail
+    assert project_tools(schemas, _config(pins=["extra00000"])) == pinned
+    assert all(schema["function"]["description"] == detail for schema in schemas[3:])
 
 
 def test_pinned_tools_over_budget():

@@ -165,19 +165,27 @@ def _delete_records(records: list[dict], removed: list[dict]) -> bool:
         return False
 
 
+def _matching_index(records: list[dict], record_id: int, expected: dict | None) -> int | None:
+    # 同步可能复用编号。删除和下载都只能更新仍与原快照一致的唯一记录。
+    matched = None
+    for index, row in enumerate(records):
+        if row["id"] == record_id:
+            if matched is not None or (expected is not None and _display_record(row) != expected):
+                return None
+            matched = index
+    return matched
+
+
 def delete_record(record_id: int, *, expected: dict | None = None) -> bool:
     """删除单条分享记录"""
     with records_lock(get_records_path()):
         records = _load_records()
         if records is None:
             return False
-        # 同步可能复用编号，只有唯一且仍与弹窗一致的记录可以删除。
-        matches = [i for i, row in enumerate(records) if row.get("id") == record_id]
-        if len(matches) != 1:
+        index = _matching_index(records, record_id, expected)
+        if index is None:
             return False
-        removed = records.pop(matches[0])
-        if expected is not None and _display_record(removed) != expected:
-            return False
+        removed = records.pop(index)
         ok = _delete_records(records, [removed])
         if ok:
             logger.debug(f"[ShareRecords] 删除记录 id={record_id}")
@@ -215,16 +223,16 @@ def clear_all_records(*, expected: list[dict] | None = None) -> bool:
         return _delete_records([], records)
 
 
-def update_record_file_path(record_id: int, file_path: str) -> bool:
+def update_record_file_path(record_id: int, file_path: str, *, expected: dict | None = None) -> bool:
     with records_lock(get_records_path()):
         records = _load_records()
         if records is None:
             return False
-        for row in records:
-            if row["id"] == record_id:
-                row["file_path"] = file_path
-                return _save_records(records)
-        return False
+        index = _matching_index(records, record_id, expected)
+        if index is None:
+            return False
+        records[index]["file_path"] = file_path
+        return _save_records(records)
 
 
 def records_signature() -> tuple[int, int] | None:

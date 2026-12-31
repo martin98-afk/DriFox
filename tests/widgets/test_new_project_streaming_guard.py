@@ -13,26 +13,13 @@ spawn_tab(project=新项目) 开新标签页，项目上下文只落到新窗口
 """
 
 import ast
-from pathlib import Path
+import sys
 from types import MethodType
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-MAIN_WIDGET_PATH = REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
-
-
-def _get_method_src(method_name: str) -> ast.FunctionDef:
-    """读取 main_widget.py 中指定方法的方法体 AST"""
-    src = MAIN_WIDGET_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename="main_widget.py")
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == "OpenAIChatToolWindow":
-            for stmt in node.body:
-                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == method_name:
-                    return stmt
-    raise AssertionError(f"未找到方法 OpenAIChatToolWindow.{method_name}")
+from tests.main_window_source import method_module, method_node
 
 
 def _find_streaming_if(method: ast.FunctionDef) -> ast.If:
@@ -63,14 +50,14 @@ class TestNewProjectStreamingGuardStructure:
 
     def test_streaming_guard_branch_exists(self):
         """_on_new_project_created 必须包含判断 _is_streaming 的流式保护分支"""
-        method = _get_method_src("_on_new_project_created")
+        method = method_node("_on_new_project_created")
         assert _find_streaming_if(method) is not None, (
             "_on_new_project_created 缺少流式保护：流式中新建项目会污染当前对话的项目归属"
         )
 
     def test_streaming_guard_spawns_tab_with_project(self):
         """流式保护分支内必须 spawn_tab 且携带 project 参数（项目上下文只给新窗口）"""
-        method = _get_method_src("_on_new_project_created")
+        method = method_node("_on_new_project_created")
         guard = _find_streaming_if(method)
         assert guard is not None
         found = False
@@ -89,7 +76,7 @@ class TestNewProjectStreamingGuardStructure:
 
     def test_streaming_guard_never_assigns_current_project(self):
         """流式保护分支内禁止改写 _current_project（含 backend），原窗口项目必须保持"""
-        method = _get_method_src("_on_new_project_created")
+        method = method_node("_on_new_project_created")
         guard = _find_streaming_if(method)
         assert guard is not None
         assert not _body_assigns_project(guard), (
@@ -115,6 +102,7 @@ def _make_stub(streaming: bool):
     inst._current_workdir = {}
     inst.backend = MagicMock()
     inst.backend._current_project = "旧项目"
+    inst.backend.current_project = "旧项目"
     inst._project_label = MagicMock()
     inst._refresh_project_branch_style = MagicMock()
     inst._update_branch = MagicMock()
@@ -142,27 +130,33 @@ def _call_with_tm(stub, project, tm_cls_mock, **kwargs):
     return fake_tm, fake_new
 
 
+@pytest.fixture
+def tm_cls_mock(monkeypatch):
+    project = method_module("_on_new_project_created")
+    manager = MagicMock()
+    monkeypatch.setattr(project, "TabManagerWindow", manager)
+    monkeypatch.setattr(project, "base_state", MagicMock())
+    return manager
+
+
 class TestNewProjectStreamingBehavior:
     """行为验证：流式中新建项目，项目上下文只落到新窗口"""
 
-    @patch("plugins.qt_frontend.main_widget.TabManagerWindow")
     def test_streaming_spawns_tab_with_new_project(self, tm_cls_mock):
         """流式中新建项目 → spawn_tab(project=新项目)，且携带 new_session=True"""
         stub = _make_stub(streaming=True)
         fake_tm, fake_new = _call_with_tm(stub, "新项目", tm_cls_mock)
         fake_tm.spawn_tab.assert_called_once_with(stub, new_session=True, project="新项目")
 
-    @patch("plugins.qt_frontend.main_widget.TabManagerWindow")
     def test_streaming_keeps_source_window_project(self, tm_cls_mock):
         """流式中新建项目 → 原窗口 _current_project / backend._current_project 保持不变"""
         stub = _make_stub(streaming=True)
         fake_tm, fake_new = _call_with_tm(stub, "新项目", tm_cls_mock)
         assert stub._current_project == "旧项目", "原窗口项目被污染"
-        assert stub.backend._current_project == "旧项目", "原窗口 backend 项目被污染"
+        assert stub.backend._current_project == stub.backend.current_project == "旧项目", "原窗口 backend 项目被污染"
         stub._project_label.setText.assert_not_called(), "原窗口项目标签不得变更"
         stub._create_new_session.assert_not_called(), "原窗口不得触发新建会话"
 
-    @patch("plugins.qt_frontend.main_widget.TabManagerWindow")
     def test_streaming_registers_workdir_on_new_window(self, tm_cls_mock):
         """流式中新建项目 → 新窗口必须同步工作目录（含临时目录创建 + DB 注册）"""
         stub = _make_stub(streaming=True)
@@ -170,7 +164,6 @@ class TestNewProjectStreamingBehavior:
         fake_new._sync_working_directory.assert_called_once(), "新窗口未同步工作目录"
         stub._sync_working_directory.assert_not_called(), "原窗口不得同步工作目录"
 
-    @patch("plugins.qt_frontend.main_widget.TabManagerWindow")
     def test_streaming_with_root_dir_binds_on_new_window(self, tm_cls_mock):
         """流式 + 导入文件夹建项目 → 根目录只绑定到新窗口（instance 缓存 + 工作目录持久化）"""
         stub = _make_stub(streaming=True)
@@ -180,14 +173,12 @@ class TestNewProjectStreamingBehavior:
         fake_new.backend.memory_manager.set_working_directory.assert_called_once_with("新项目", folder)
         fake_tm.open_workbench_memory.assert_not_called()  # 新建项目不再自动展开工作台
 
-    @patch("plugins.qt_frontend.main_widget.TabManagerWindow")
     def test_streaming_broadcasts_team_with_prev_project(self, tm_cls_mock):
         """流式中新建项目 → 团队广播以旧项目为 prev（发送方保持旧项目，接收方校验一致）"""
         stub = _make_stub(streaming=True)
         fake_tm, fake_new = _call_with_tm(stub, "新项目", tm_cls_mock)
         stub._broadcast_team_project.assert_called_once_with("新项目", "旧项目")
 
-    @patch("plugins.qt_frontend.main_widget.TabManagerWindow")
     def test_not_streaming_keeps_original_behavior(self, tm_cls_mock):
         """非流式中新建项目 → 原地切项目（原行为保留），不 spawn_tab"""
         stub = _make_stub(streaming=False)

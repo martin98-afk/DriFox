@@ -27,6 +27,12 @@ def install_backend_probe():
     original = Server.receive
 
     def receive(self, op, **data):
+        if op == "verify_context_components":
+            from plugins.extension_host.managers.plugin_manager import PluginManager
+
+            snapshot = PluginManager.get_instance().runtime_snapshot("system-context")
+            assert snapshot is not None, "上下文插件没有运行快照"
+            return snapshot["components"]
         if op == "verify_history_state":
             from pathlib import Path
 
@@ -106,7 +112,9 @@ def invoke_tool(chat, name, args, *, session=None, subagent=False):
         )
         while not future.done():
             yield 20
-        return ToolResult(**future.result())
+        result = future.result()
+        assert isinstance(result, dict), "后端没有返回工具结果"
+        return ToolResult(**result)
 
 
 def drive(app, root):
@@ -391,7 +399,7 @@ class BottomToolbarModule(""",
         assert chat.input_area is box and chat.backend is backend and chat.backend.selected_session_id == session
         assert chat.context_usage_ring is not old_ring
         assert tm._content_area.currentWidget() is chat and not tm.grab().isNull()
-        assert tm._activity_strip._panel is tm._tab_panel
+        assert tm._activity_strip is not None and tm._activity_strip._panel is tm._tab_panel
         assert tm._content_area.indexOf(workspace) > 0 and not sip.isdeleted(workspace)
         assert workbench is tm.workbench_panel and tm._workbench_frame.isAncestorOf(workbench)
         assert counts == (tm.receivers(tm.activeTabChanged), tm.receivers(tm.teamMembershipChanged))

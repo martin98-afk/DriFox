@@ -16,6 +16,16 @@ from ...dependencies import base_tokens
 from ...contracts.context_policy import SummaryCandidates, SummaryRequest, user_text_parts
 
 
+def _tool_call_fingerprint(call: Any) -> tuple[str, str] | None:
+    if not isinstance(call, dict):
+        return None
+    function = call.get("function")
+    # 与计量器一致：缺失或旧格式的 function 只计调用开销，不能拖累整段历史。
+    if not isinstance(function, dict):
+        return "", ""
+    return str(function.get("name") or ""), str(function.get("arguments") or "")
+
+
 def _msg_fingerprint(msg: Any) -> Tuple:
     """单条消息的轻量内容指纹：仅覆盖 token 计算消费的字段。
 
@@ -40,15 +50,7 @@ def _msg_fingerprint(msg: Any) -> Tuple:
         c_sig = None
     tool_calls = msg.get("tool_calls")
     if tool_calls and isinstance(tool_calls, list):
-        tc_sig = tuple(
-            (
-                str((tc.get("function") or {}).get("name") or ""),
-                str((tc.get("function") or {}).get("arguments") or ""),
-            )
-            if isinstance(tc, dict)
-            else None
-            for tc in tool_calls
-        )
+        tc_sig = tuple(map(_tool_call_fingerprint, tool_calls))
     else:
         tc_sig = None
     return (

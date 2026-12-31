@@ -126,7 +126,7 @@ def _impl(tool_ctx, **kwargs):
     #   workdir     当前工作目录
     #   session_id / call_id   会话上下文
     #   env         api_keys / app_data_dir / desktop_automation_enabled
-    #   services    平台能力接口（todo/terminal/subagent/team/lsp/codegraph/
+    #   services    平台能力接口（todo/terminal/subagent/team/lsp/
     #               mcp/ask_user/skills/diagnostics）— 仅平台工具需要
     ...
 ```

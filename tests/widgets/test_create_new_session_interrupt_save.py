@@ -30,31 +30,11 @@
 
 import ast
 import sys
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
-
-
-def _load_module_ast() -> ast.Module:
-    return ast.parse(_SRC_PATH.read_text(encoding="utf-8"), filename=str(_SRC_PATH))
-
-
-def _get_class(tree: ast.Module, class_name: str) -> ast.ClassDef:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == class_name:
-            return node
-    raise AssertionError(f"未找到类 {class_name}")
-
-
-def _get_method(cls: ast.ClassDef, name: str) -> ast.FunctionDef:
-    for node in cls.body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return node
-    raise AssertionError(f"未找到方法 {cls.name}.{name}")
+from tests.main_window_source import method_module, method_node
 
 
 def _method_calls(method: ast.FunctionDef, attr: str, arg: str = None) -> bool:
@@ -90,9 +70,7 @@ class TestCreateNewSessionStreamingBranch:
 
     def test_must_set_ai_state_idle(self):
         """_create_new_session 必须调用 _set_ai_state('idle')"""
-        tree = _load_module_ast()
-        cls = _get_class(tree, "OpenAIChatToolWindow")
-        method = _get_method(cls, "_create_new_session")
+        method = method_node("_create_new_session")
         assert _method_calls(method, "_set_ai_state", "idle"), (
             "_create_new_session 停止流式后必须调用 _set_ai_state('idle')，"
             "否则 TabPanel 边框动画停留在 streaming（切换项目后仍显示'正在对话'）。"
@@ -100,9 +78,7 @@ class TestCreateNewSessionStreamingBranch:
 
     def test_must_apply_interrupted_messages(self):
         """_create_new_session 必须接收 stop_streaming 返回值并应用中断消息"""
-        tree = _load_module_ast()
-        cls = _get_class(tree, "OpenAIChatToolWindow")
-        method = _get_method(cls, "_create_new_session")
+        method = method_node("_create_new_session")
         # 检查 stop_streaming 返回值被赋值（interrupted = self.backend.stop_streaming()）
         found_assign = False
         for sub in ast.walk(method):
@@ -124,9 +100,7 @@ class TestCreateNewSessionStreamingBranch:
 
     def test_stop_streaming_before_session_switch(self):
         """中断消息应用必须在 _session_switched 哨兵置位之前（时序守卫）"""
-        tree = _load_module_ast()
-        cls = _get_class(tree, "OpenAIChatToolWindow")
-        method = _get_method(cls, "_create_new_session")
+        method = method_node("_create_new_session")
 
         def _pos(pred) -> tuple:
             """返回 (lineno, col_offset)；用源码坐标判断先后，避免 ast.walk 乱序"""
@@ -316,7 +290,7 @@ def test_finishing_an_earlier_startup_hook_does_not_release_the_new_tab_send(qtb
     # 保留 15 秒兜底，用可控单调时钟跨过截止时间。
     clock = MagicMock()
     clock.monotonic.side_effect = [10.0, 26.0]
-    monkeypatch.setattr(mw, "time", clock)
+    monkeypatch.setattr(method_module("_schedule_session_send"), "time", clock)
     sent = MagicMock()
     mw.OpenAIChatToolWindow._schedule_session_send(host, current, None, None, sent)
     qtbot.waitUntil(lambda: sent.called)
@@ -337,8 +311,9 @@ def test_empty_tab_cleanup_does_not_schedule_process_wide_gc(qapp, monkeypatch):
     )
     clear_cache = MagicMock()
     schedule = MagicMock()
-    monkeypatch.setattr(mw, "clear_global_render_cache", clear_cache)
-    monkeypatch.setattr(mw.QTimer, "singleShot", schedule)
+    batches = method_module("_clear_chat_area")
+    monkeypatch.setattr(batches, "clear_global_render_cache", clear_cache)
+    monkeypatch.setattr(batches.QTimer, "singleShot", schedule)
     mw.OpenAIChatToolWindow._clear_chat_area(host)
     assert host._deferred_send_pending == 0
     clear_cache.assert_not_called()

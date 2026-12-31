@@ -28,7 +28,15 @@ from plugins.tool_backend.loaders.plugin_tool_loader import load_plugin_tools, u
 @pytest.fixture(autouse=True)
 def fresh_registry(monkeypatch):
     """隔离每个测试的注册/撤销，恢复整个应用已经预热的工具。"""
+    from plugins.tool_backend import toolkit
+    from plugins.tool_backend.loaders import plugin_tool_loader
+
     monkeypatch.setattr(ToolRegistry, "_instance", None)
+    # 临时注册表的加载完成标记、迭代器和 watcher 必须一起还原。
+    monkeypatch.setattr(toolkit, "_plugin_tools_loaded", False)
+    monkeypatch.setattr(toolkit, "_plugin_tools_last_fail_ts", 0.0)
+    monkeypatch.setattr(toolkit, "_startup_scan", None)
+    monkeypatch.setattr(plugin_tool_loader, "_plugin_watcher", None)
 
 
 @pytest.fixture
@@ -154,6 +162,23 @@ class TestRegistry:
         assert versions[1] == 1
 
 
+@pytest.mark.parametrize("kind", ["missing", "empty", "no_register"])
+def test_empty_plugin_root_does_not_register_tools(tmp_path, kind):
+    from tools.eol_guard import write_text_keep_eol
+
+    root = tmp_path / "plugins"
+    if kind == "empty":
+        root.mkdir()
+    elif kind == "no_register":
+        tools = root / "incomplete" / "tools"
+        tools.mkdir(parents=True)
+        write_text_keep_eol(tools / "incomplete.py", "x = 1\n")
+    registry = ToolRegistry()
+    loaded = load_plugin_tools(registry=registry, plugin_roots=[root])
+    assert not any(loaded.values())
+    assert not registry.names()
+
+
 class TestSystemPluginTools:
     """系统插件工具（plugins/system-*/tools/，2026-11 由 system-tools 拆分）"""
 
@@ -162,9 +187,6 @@ class TestSystemPluginTools:
         reg = ToolRegistry.get_instance()
         load_plugin_tools(registry=reg)
         names = set(reg.names())
-        # 系统插件固定 27 个工具（bg_start/bg_stop/bg_logs/bg_list 已合并为
-        # background_task，旧四名不再注册）；codegraph_explore 来自社区插件
-        # codegraph-tools（引擎插件化后迁出系统插件，未安装时不注册），单独按可用性断言。
         expected = {
             "read",
             "write",
@@ -191,9 +213,6 @@ class TestSystemPluginTools:
             "mcp_manage",
         }
         assert expected <= names, f"缺失: {expected - names}"
-        # codegraph_explore：依赖 .drifox/plugins/codegraph-tools/ 社区插件（可能未安装）
-        if "codegraph_explore" in names:
-            assert reg.get_danger("codegraph_explore") == DANGER_SAFE
 
     def test_danger_classification(self):
         reg = ToolRegistry.get_instance()
@@ -965,19 +984,27 @@ class TestRenderLinkage:
 class TestPermissionLinkage:
     """权限联动：权限控制器 / 卡片从 registry 驱动"""
 
-    def test_permission_controller(self, qt_app):
-        from plugins.tool_backend.toolkit.registry import ToolRegistry
-        from plugins.tool_backend.execution.tool_permission_controller import ToolPermissionController
+    def test_permission_controller(self, qt_app, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
 
-        ToolRegistry.reset_instance()
-        reg = ToolRegistry.get_instance()
-        load_plugin_tools(registry=reg)
+        from plugins.tool_backend import toolkit
+        from plugins.tool_backend.execution import tool_permission_controller as control
 
-        pc = ToolPermissionController()
+        # 已有配置时，控制器应保留用户选择，清理失效工具，并补全本次新注册的工具。
+        preferences = SimpleNamespace(
+            tool_toggles=SimpleNamespace(value={"read": True, "write": False, "obsolete": True}),
+            tool_off_behavior=SimpleNamespace(value="deny"),
+            tool_permission_policy=SimpleNamespace(value={}),
+            save=Mock(),
+        )
+        monkeypatch.setattr(control, "base_settings", lambda: preferences)
+        pc = control.ToolPermissionController()
+        assert pc.get_toggles() == preferences.tool_toggles.value
+        toolkit._ensure_plugin_tools_loaded()
+        assert toolkit.plugin_tools_ready()
         toggles = pc.get_toggles()
         # 语义：控制器应为「当前注册的全部工具」各产出一个开关，并清理已删除工具的残留。
-        # 工具总数随装了哪些插件而变（workbuddy / codegraph-tools / workflow / win-powershell
-        # 等都会各自贡献工具），硬编码数字必然过期——直接对齐注册表判定。
         from plugins.tool_backend.toolkit.tool_classifier import get_all_tools
 
         registered = set(get_all_tools())
@@ -987,6 +1014,8 @@ class TestPermissionLinkage:
             f"仅注册表 {sorted(registered - set(toggles))}"
         )
         assert toggles["read"] is True
+        assert toggles["write"] is False
+        assert "obsolete" not in toggles
         pc.close()
         qt_app.processEvents()
 
@@ -1887,11 +1916,19 @@ class TestSelfContained:
         ToolRegistry.reset_instance()
         load_plugin_tools()
         reg = ToolRegistry.get_instance()
-        # codegraph 社区插件注册了 render 闭包（未安装 codegraph-tools 时跳过该子断言）
-        if reg.get("codegraph_explore") is not None:
-            assert reg.get_render("codegraph_explore") is not None
-            html = _render_text_output("### 标题\n📄 文件.py", "codegraph_explore", {})
-            assert "58a6ff" in html  # 插件闭包标题蓝
+        from plugins.tool_backend.toolkit.tool_name_mapper import ToolNameMapper
+
+        def render(result, name, args, success):
+            return f"{name}/{args['type']}/{success}/{result.content}"
+
+        name = "fixture_report"
+        schema = {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
+        assert reg.register(
+            name, schema, render=render, danger=DANGER_SAFE, source="plugin:sample", aliases=["FixtureReport"]
+        )
+        assert reg.get_danger(name) == DANGER_SAFE
+        assert ToolNameMapper.to_native("FixtureReport") == name
+        assert _render_text_output("原文", name, {"type": "txt"}) == "fixture_report/txt/True/原文"
         # 未注册 render 的工具走默认渲染
         assert reg.get_render("read") is None
         html2 = _render_text_output("普通输出", "read", {"path": "x"})
@@ -2244,6 +2281,38 @@ class TestPluginLoadFaultTolerance:
 
 class TestToolCardRebuildAndListener:
     """P1-1 回归 + P2-3 弱引用：show_content 吸收排队不丢变更 / listener 不泄漏"""
+
+    def test_newer_registry_change_survives_group_snapshot(self, qt_app, monkeypatch):
+        """首次显示已取出分组之后注册的工具，留到下一次重建。"""
+        from plugins.qt_frontend.widgets.cards.settings.tool_control_card import ToolControlCardContent
+
+        registry = ToolRegistry.get_instance()
+        card = ToolControlCardContent()
+        snapshot = card._get_groups
+
+        def add_after_snapshot():
+            groups = snapshot()
+            registry.register(
+                "after_snapshot",
+                {"type": "function", "function": {"name": "after_snapshot"}},
+                impl=lambda **kw: "ok",
+                danger="safe",
+                group="测试组",
+                source="plugin:test",
+            )
+            return groups
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(card, "_get_groups", add_after_snapshot)
+                card.show_content()
+            assert "after_snapshot" not in card._toggle_widgets
+            assert card._rebuild_pending and card._rebuild_timer.isActive()
+            card.show_content()
+            assert "after_snapshot" in card._toggle_widgets
+            assert not card._rebuild_pending and not card._rebuild_timer.isActive()
+        finally:
+            card.deleteLater()
 
     def test_show_content_absorbs_queued_change_rebuilds(self, qt_app):
         """P1-1：隐藏期间 registry 变更排队 → 立即显示必须重建（新工具不丢失）"""

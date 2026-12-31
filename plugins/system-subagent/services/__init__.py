@@ -111,11 +111,14 @@ class Managers:
         pair = self.active.pop(scope_id, None)
         if pair:
             manager, disconnect = pair
-            disconnect()
             try:
+                disconnect()
                 manager.cancel_all("父会话连接已关闭", persist=persist)
             finally:
-                self._release(scope_id)
+                try:
+                    manager.retired.emit()
+                finally:
+                    self._release(scope_id)
         if not self.active:
             self.delivery.stop()
 

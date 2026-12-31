@@ -3,6 +3,7 @@
 import ast
 import inspect
 from collections import Counter
+from types import MemberDescriptorType
 
 
 class MigrationError(ValueError):
@@ -102,22 +103,36 @@ def instance_plan(changes):
     return defaults, changed, required
 
 
+def _unseed(fields, names):
+    for name in reversed(names):
+        fields.pop(name, None)
+
+
 def seed_fields(instance, defaults, undo):
     """按实例复制，绝不覆盖已有字段或触发描述符。"""
+    if not defaults:
+        return
     fields = getattr(instance, "__dict__", None)
     if fields is None:
         return
+    added = []
     for name, value in defaults.items():
         if name in fields or any(name in vars(cls) for cls in type(instance).__mro__):
             continue
-        undo.callback(fields.pop, name, None)
-        fields[name] = ast.literal_eval(value)
-        count(undo, "fields_migrated")
+        if not added:
+            undo.callback(_unseed, fields, added)
+        added.append(name)
+        fields[name] = value.value if isinstance(value, ast.Constant) else ast.literal_eval(value)
+    if added:
+        count(undo, "fields_migrated", len(added))
 
 
 def check_fields(instance, required):
     for name, (change, _) in required.items():
         try:
-            inspect.getattr_static(instance, name)
+            field = inspect.getattr_static(instance, name)
+            # 未初始化的槽位也有类级描述符。只检查内建槽位，不能执行用户属性。
+            if isinstance(field, MemberDescriptorType) and field is inspect.getattr_static(type(instance), name, None):
+                field.__get__(instance)
         except AttributeError:
             raise MigrationError(change, "missing_instance_field", name) from None

@@ -231,9 +231,10 @@ class DatabaseManager:
             except Exception as e:
                 return False, str(e)
 
-    def execute_sql(self, sql: str, params: tuple = ()) -> Tuple[bool, Any]:
+    def execute_sql(self, sql: str, params: tuple = (), *, row_factory=None) -> Tuple[bool, Any]:
         """
         执行 SQL 并返回 (success, result)。
+        可选 row_factory 只用于当前读游标，在连接锁内逐行转换，不能执行慢操作。
 
         性能设计：读操作（SELECT/PRAGMA）使用共享读锁，
         写操作使用排他写锁，实现读写并发。
@@ -299,6 +300,10 @@ class DatabaseManager:
                     # DDL / VACUUM 等：立即提交（部分语句不能留在事务中）
                     self._conn.commit()
                     return True, int(cursor.rowcount)
+                if row_factory is not None:
+                    # 仅当前查询使用专用行转换，保持连接和其他游标的 sqlite3.Row 语义。
+                    cursor.row_factory = row_factory
+                    return True, cursor.fetchall()
                 rows = cursor.fetchall()
                 return True, [dict(row) for row in rows]
             except Exception as e:

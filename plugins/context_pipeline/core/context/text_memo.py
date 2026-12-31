@@ -23,20 +23,19 @@ class TextTransformMemo:
             return entry[1]
 
     def put(self, text: str, result: str) -> str:
-        size = getsizeof(text)
-        if result is not text:
-            size += getsizeof(result)
-        if size <= self._max_bytes:
-            key = id(text)
-            with self._lock:
-                previous = self._entries.pop(key, None)
-                if previous is not None:
-                    self._used_bytes -= previous[2]
-                self._entries[key] = (text, result, size)
-                self._used_bytes += size
-                while len(self._entries) > self._max_entries or self._used_bytes > self._max_bytes:
-                    _, evicted = self._entries.popitem(last=False)
-                    self._used_bytes -= evicted[2]
+        size = getsizeof(text) + (0 if result is text else getsizeof(result))
+        key = id(text)
+        with self._lock:
+            # 即使替换结果超出预算，也不能继续返回被替换的旧投影。
+            if previous := self._entries.pop(key, None):
+                self._used_bytes -= previous[2]
+            if self._max_entries <= 0 or size > self._max_bytes:
+                return result
+            self._entries[key] = (text, result, size)
+            self._used_bytes += size
+            while len(self._entries) > self._max_entries or self._used_bytes > self._max_bytes:
+                _, evicted = self._entries.popitem(last=False)
+                self._used_bytes -= evicted[2]
         return result
 
     def clear(self) -> None:

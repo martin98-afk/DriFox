@@ -364,3 +364,51 @@ def test_same_window_different_model_or_output_reprojects(monkeypatch):
     ):
         alloc.build_messages(session, {"模型名称": model, "最大输出": output})
         assert compactor.compact_calls == expected
+
+
+def test_same_session_rebuilds_prompt_only_on_agent_change():
+    calls = []
+
+    class Prompt:
+        def get_agent_system_prompt(self, agent, *, is_subagent_call, extra_context):
+            calls.append(agent)
+            return f"rules for {agent}"
+
+    alloc = _allocator(_CountingCompactor())
+    alloc._agent_manager = Prompt()
+    session = _session_with(_history())
+    for agent in ("plan", "plan", "build", "build", None):
+        assert alloc.build_messages(session, {}, current_agent=agent)[0]["content"] == f"rules for {agent}"
+    assert calls == ["plan", "build", None]
+
+
+@pytest.mark.parametrize("full_request", [True, False])
+def test_append_normalizes_only_new_messages_and_discards_incomplete_replies(monkeypatch, full_request):
+    from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
+    from plugins.session_backend.core.conversation import message_content
+
+    monkeypatch.setattr(ContextPolicyRegistry, "projects_requests", lambda self: full_request)
+    alloc = ContextBudgetAllocator(_FakeAgentManager()) if full_request else _allocator(_CountingCompactor())
+    session = _session_with(
+        [
+            *_history(100),
+            {"role": "assistant", "content": "流式残段", "_partial": True},
+            {"role": "assistant", "content": "被插话打断", "_interrupted_by_user": True},
+            {"role": "user", "content": "待投递", "_interject_pending": True},
+        ]
+    )
+    alloc.build_messages(session, {})
+    original = message_content.normalize_message
+    seen = []
+
+    def track(message):
+        seen.append(message["content"])
+        return original(message)
+
+    monkeypatch.setattr(message_content, "normalize_message", track)
+    session.add_assistant_message("新回复")
+    session.add_user_message("再问")
+    result = alloc.build_messages(session, {})
+    assert [m["content"] for m in result[-2:]] == ["新回复", "再问"]
+    assert not {"流式残段", "被插话打断", "待投递"}.intersection(m["content"] for m in result)
+    assert seen == ["新回复", "再问"]

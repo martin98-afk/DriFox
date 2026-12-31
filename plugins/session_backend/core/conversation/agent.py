@@ -14,15 +14,13 @@ from loguru import logger
 
 from drifox_zero import turns
 
-from ..commands.builtin_commands import _generate_tool_restriction_text
+from ..commands.builtin_commands import _generate_tool_restriction_text, _source_file_version
 from ...dependencies import hook_manager_api
 HookManager = hook_manager_api.HookManager
 from ...dependencies import schemas
 from ...dependencies import permission_rules, tool_names
 
-# 文件级 mtime 缓存：{插件名/目录: {文件路径: (mtime, Agent)}}
-# 增量重载时未变更文件不重新 parse，直接复用缓存中的 Agent 对象重新登记，
-# 避免「新增 1 个 agent → 插件全量重解析所有 agent 文件」的热重载开销。
+# 插件名或目录 → 文件路径 → (版本, 解析结果)
 _agent_file_cache: Dict[str, Dict[str, tuple]] = {}
 
 
@@ -353,7 +351,7 @@ class AgentManager:
         for table in (*turns.snapshots(self), self):
             names = table._plugin_agents.get(plugin_name, set())
             for key in tuple(names) if name is None else (name,):
-                if key in names or (name and table is self):
+                if key in names:
                     table._agents.pop(key, None)
                     table._hidden_agents.pop(key, None)
                     names.discard(key)
@@ -452,21 +450,23 @@ class AgentManager:
             logger.info(f"[AgentManager] Agent item disabled: {agent_name} (plugin={plugin_name})")
             return True
 
-        # 启用方向：优先从文件级 mtime 缓存取解析好的对象登记回（零 parse）。
-        # 缓存与注册无关：组件停用期间 reload 只卸载注册、不清 _agent_file_cache，
-        # 所以「总关→单开」也能从这里拿到对象。
-        cached = _agent_file_cache.get(plugin_name, {})
-        agent = next((e[1] for e in cached.values() if e[1] is not None and e[1].name == agent_name), None)
-        if agent is not None:
-            target_dict = self._hidden_agents if agent.is_hidden() else self._agents
-            # 同名占用防御：对齐加载语义（先到先得），不覆盖其他来源的同名智能体
-            if agent_name not in target_dict:
-                target_dict[agent_name] = agent
+        if not _plugin_agent_item_enabled(plugin_name, agent_name):
+            return False
+        # 停用期间文件仍可能被改写、删除。只有磁盘版本一致时才免解析恢复。
+        for path, (version, agent) in _agent_file_cache.get(plugin_name, {}).items():
+            if agent.name != agent_name:
+                continue
+            try:
+                if _source_file_version(Path(path)) != version:
+                    break
+            except OSError:
+                break
+            target = self._hidden_agents if agent.is_hidden() else self._agents
+            if agent_name not in target:
+                target[agent_name] = agent
                 self._plugin_agents.setdefault(plugin_name, set()).add(agent_name)
-            logger.info(f"[AgentManager] Agent item enabled: {agent_name} (plugin={plugin_name})")
-            return True
+            return agent_name in self._plugin_agents.get(plugin_name, set())
 
-        # 缓存未命中（新文件/从未来过）：回退全量 reload
         self.reload_plugin_agents(plugin_name)
         return agent_name in self._plugin_agents.get(plugin_name, set())
 
@@ -548,7 +548,7 @@ class AgentManager:
     def cleanup_plugin_artifacts(self, plugin_name: str):
         """插件被删除时，清理该插件在 AgentManager/HookManager 中的残留数据
 
-        包括：智能体、hidden 智能体、插件来源跟踪、hooks 注册、文件级 mtime 缓存。
+        包括：智能体、hidden 智能体、插件来源跟踪、hooks 注册、文件版本缓存。
         不碰命令和主题（由 backend._reload_single_plugin 统一处理）。
         """
         # 1. 清理智能体
@@ -558,7 +558,7 @@ class AgentManager:
         if self._hook_manager is not None:
             self._hook_manager.unregister_skill_hooks(plugin_name)
 
-        # 3. 清理文件级 mtime 缓存（防止插件重装时复用已删除插件的旧 Agent 对象）
+        # 3. 清理文件版本缓存（防止插件重装时复用已删除插件的旧 Agent 对象）
         _agent_file_cache.pop(plugin_name, None)
 
         logger.info(f"[AgentManager] Cleaned up artifacts for removed plugin: {plugin_name}")
@@ -582,7 +582,7 @@ class AgentManager:
     def _load_agents_from_dir(self, agents_dir: Path, source_plugin: str = None):
         """从指定目录加载所有智能体
 
-        带文件级 mtime 缓存：解析前比对文件 mtime，未变更的文件不重新 parse，
+        带文件版本缓存：解析前比对文件版本，未变更的文件不重新 parse，
         直接复用缓存中的 Agent 对象重新登记（保证 _plugin_agents / _agents 不丢注册）。
 
         Args:
@@ -602,83 +602,41 @@ class AgentManager:
         # 改为循环后聚合一次 emit：内容不变，管道往返从 N 次降到 1 次。
         loaded_log_lines: list[str] = []
 
-        for md_file in agents_dir.glob("*.md"):
-            try:
-                fpath = str(md_file)
+        for pattern, parse in (("*.md", self._parse_markdown_agent), ("*.yaml", self._parse_yaml_agent)):
+            for path in agents_dir.glob(pattern):
+                fpath = str(path)
                 stale.discard(fpath)
                 try:
-                    mtime = md_file.stat().st_mtime
-                except OSError:
-                    mtime = 0.0
-                cached = file_cache.get(fpath)
-                if cached is not None and cached[0] == mtime:
-                    # 文件未变更：复用缓存对象，不重新 parse（不打印 Loaded）
-                    agent = cached[1]
-                else:
-                    agent = self._parse_markdown_agent(md_file)
-                    if agent:
-                        file_cache[fpath] = (mtime, agent)
-                        loaded_log_lines.append(
-                            f"{agent.name} (mode={agent.mode}, hidden={agent.hidden})"
-                        )
-                if agent:
-                    # 同名智能体去重：先加载的（系统插件优先）保留，后续的跳过
-                    target_dict = self._hidden_agents if agent.is_hidden() else self._agents
-                    if agent.name in target_dict:
-                        logger.debug(
-                            f"[AgentManager] Skip duplicate agent: {agent.name} (already loaded, source={md_file})"
-                        )
-                        continue
-                    # D10 细项级停用：设置卡里单独关掉的智能体不注册（不进
-                    # _plugin_agents / _agents，也就不注入 prompt、不计 token）
-                    if source_plugin and not _plugin_agent_item_enabled(source_plugin, agent.name):
-                        logger.debug(f"[AgentManager] Skip disabled agent item: {agent.name} (plugin={source_plugin})")
+                    cached = file_cache.get(fpath)
+                    version = _source_file_version(path)
+                    if cached is not None and cached[0] == version:
+                        agent = cached[1]
+                    else:
+                        # 即使解析返回空或抛错，细项开关也不能重新启用上个版本。
+                        file_cache.pop(fpath, None)
+                        agent = parse(path)
+                        if not agent:
+                            continue
+                        file_cache[fpath] = (version, agent)
+                        loaded_log_lines.append(f"{agent.name} (mode={agent.mode}, hidden={agent.hidden})")
+
+                    # 同名保留先注册项。停用项保留文件缓存，重新开启时不必解析。
+                    target = self._hidden_agents if agent.is_hidden() else self._agents
+                    if agent.name in target:
+                        logger.debug(f"[AgentManager] Skip duplicate agent: {agent.name} (source={path})")
                         continue
                     if source_plugin:
+                        if not _plugin_agent_item_enabled(source_plugin, agent.name):
+                            logger.debug(f"[AgentManager] Skip disabled agent item: {agent.name} (plugin={source_plugin})")
+                            continue
                         self._plugin_agents.setdefault(source_plugin, set()).add(agent.name)
-                    target_dict[agent.name] = agent
-            except Exception as e:
-                logger.error(f"[AgentManager] Failed to load {md_file}: {e}")
+                    target[agent.name] = agent
+                except Exception as e:
+                    file_cache.pop(fpath, None)
+                    logger.error(f"[AgentManager] Failed to load {path}: {e}")
 
         if loaded_log_lines:
-            logger.debug(
-                f"[AgentManager] Loaded agents ({len(loaded_log_lines)}):\n  "
-                + "\n  ".join(loaded_log_lines)
-            )
-
-        for yaml_file in agents_dir.glob("*.yaml"):
-            try:
-                fpath = str(yaml_file)
-                stale.discard(fpath)
-                try:
-                    mtime = yaml_file.stat().st_mtime
-                except OSError:
-                    mtime = 0.0
-                cached = file_cache.get(fpath)
-                if cached is not None and cached[0] == mtime:
-                    # 文件未变更：复用缓存对象，不重新 parse（不打印 Loaded）
-                    agent = cached[1]
-                else:
-                    agent = self._parse_yaml_agent(yaml_file)
-                    if agent:
-                        file_cache[fpath] = (mtime, agent)
-                        logger.info(f"[AgentManager] Loaded agent (yaml): {agent.name}")
-                if agent:
-                    target_dict = self._hidden_agents if agent.is_hidden() else self._agents
-                    if agent.name in target_dict:
-                        logger.debug(
-                            f"[AgentManager] Skip duplicate agent: {agent.name} (already loaded, source={yaml_file})"
-                        )
-                        continue
-                    # D10 细项级停用：同 md 分支
-                    if source_plugin and not _plugin_agent_item_enabled(source_plugin, agent.name):
-                        logger.debug(f"[AgentManager] Skip disabled agent item: {agent.name} (plugin={source_plugin})")
-                        continue
-                    if source_plugin:
-                        self._plugin_agents.setdefault(source_plugin, set()).add(agent.name)
-                    target_dict[agent.name] = agent
-            except Exception as e:
-                logger.error(f"[AgentManager] Failed to load {yaml_file}: {e}")
+            logger.debug(f"[AgentManager] Loaded agents ({len(loaded_log_lines)}):\n  " + "\n  ".join(loaded_log_lines))
 
         # 两类文件都扫描完再释放已删除或改名的旧条目，保留仍在目录中的停用项。
         for path in stale:

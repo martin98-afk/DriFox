@@ -102,6 +102,7 @@ class CommandDefinition:
     shortcut: str = ""           # 快捷键，如 "Ctrl+Shift+B"
     prompt_sections: Dict[str, str] = field(default_factory=dict)  # 参数→提示词分段映射（按需加载）
     source: str = ""              # 归属来源：""=主程序内置；"plugin:<name>"=插件提供（按来源精准卸载用）
+    from_agent_file: bool = False  # agents/ 来源。commands/ 中 type: agent 仍归命令目录重载。
 
     def to_display_dict(self) -> Dict[str, str]:
         """返回供 CommandCard 显示用的字典"""
@@ -123,6 +124,22 @@ def _pick_first_entry(entries: Dict[CommandType, "CommandDefinition"]) -> "Comma
             return entries[t]
     # 兜底：取第一个注册的类型
     return next(iter(entries.values()))
+
+
+# 同一参数边界供编辑提示、分段选择和执行使用。允许输入时尚未闭合的引号。
+_OPTION = re.compile(r"""(?<!\S)(--[\w-]+)(?:=("[^"]*"?|'[^']*'?|\S*))?(?!\S)""")
+
+
+def _option_value(raw: str) -> str:
+    if raw.startswith(("'", '"')):
+        return raw[1:].removesuffix(raw[0])
+    return raw.rstrip("'\"")
+
+
+def _command_remainder(text: str) -> str:
+    text = text.strip()
+    separator = re.search(r"\s", text)
+    return text[separator.end() :] if separator else ""
 
 
 class CommandManager:
@@ -163,6 +180,8 @@ class CommandManager:
         shortcut: str = "",
         prompt_sections: Optional[Dict[str, str]] = None,
         source: str = "",
+        *,
+        from_agent_file: bool = False,
     ):
         """注册一个内置命令
 
@@ -175,14 +194,15 @@ class CommandManager:
             parameters: 可交互参数列表（用于 detail 模式参数补全）
             shortcut: 快捷键，如 "Ctrl+Shift+B"
             prompt_sections: 参数→提示词分段映射（用于按需加载，如 {"--create=": "提示词模板", "common": "通用提示词"}）
+            from_agent_file: 是否来自 agents/ 目录，决定单目录重载时的清理范围。
             source: 归属来源（""=内置，"plugin:<name>"=插件提供）。同名覆盖时
                 **不**沿用旧值——热重载场景旧 source 会让新条目查不到归属。
 
-        同名命令覆盖时：若新旧类型相同且新注册缺少参数/提示词，则保留旧定义中的对应字段。
+        同源同类型的快捷键更新保留原参数和提示词。不同插件同名时不混用两份定义。
         这确保用户通过 ShortcutManager 分配自定义快捷键时不会丢失原始的 parameters/argument_hint。
         """
-        if name in self._commands and command_type in self._commands[name]:
-            existing = self._commands[name][command_type]
+        existing = self._commands.get(name, {}).get(command_type)
+        if existing and (not source or existing.source == source):
             if not parameters:
                 parameters = existing.parameters
             if not argument_hint:
@@ -204,13 +224,16 @@ class CommandManager:
             shortcut=shortcut,
             prompt_sections=prompt_sections or {},
             source=source,
+            from_agent_file=from_agent_file,
         )
 
     def unregister(self, name: str):
         """取消注册一个命令（移除该名称下的所有类型）"""
         self._commands.pop(name, None)
 
-    def unregister_typed(self, name: str, command_type) -> bool:
+    def unregister_typed(
+        self, name: str, command_type, *, source: str | None = None, agent_files_only: bool = False
+    ) -> bool:
         """取消注册指定名称+类型的命令（同名其他类型/来源保留）
 
         细项级停用智能体时精准摘 /agent 命令用：unregister 粒度太粗，
@@ -220,12 +243,15 @@ class CommandManager:
             是否确有该类型条目被移除
         """
         entries = self._commands.get(name)
-        if entries is None:
+        if not entries or command_type not in entries:
             return False
-        removed = entries.pop(command_type, None) is not None
+        command = entries[command_type]
+        if (source is not None and command.source != source) or (agent_files_only and not command.from_agent_file):
+            return False
+        del entries[command_type]
         if not entries:
-            self._commands.pop(name, None)
-        return removed
+            del self._commands[name]
+        return True
 
     def names_by_source(self, source: str) -> List[str]:
         """返回指定 source 注册的全部命令名（按名称去重，稳定顺序）
@@ -239,7 +265,7 @@ class CommandManager:
                 names.append(name)
         return names
 
-    def unregister_source(self, source: str) -> List[str]:
+    def unregister_source(self, source: str, *, keep_agent_files: bool = False) -> List[str]:
         """取消注册某个 source 的全部命令，返回被移除的命令名列表。
 
         只删该 source 的类型条目：同名命令还有其他来源时保留剩余条目
@@ -250,7 +276,13 @@ class CommandManager:
             entries = self._commands.get(name)
             if entries is None:
                 continue
-            kept = {t: cmd for t, cmd in entries.items() if cmd.source != source}
+            kept = {
+                kind: cmd
+                for kind, cmd in entries.items()
+                if cmd.source != source or (keep_agent_files and cmd.from_agent_file)
+            }
+            if len(kept) == len(entries):
+                continue
             if kept:
                 self._commands[name] = kept
             else:
@@ -327,70 +359,27 @@ class CommandManager:
 
     @staticmethod
     def parse_active_params(text: str) -> Set[str]:
-        r"""从输入文本中提取已存在的参数名
-
-        匹配规则：
-        - --key=value → "--key="
-        - --flag      → "--flag"
-
-        使用 (?<!\S) 和 (?!\S) 作为词边界，比 \s 更可靠：
-        - 不会把 --quick--thorough 拆成两个（无空格粘连的情况）
-        - 正确处理字符串开头/结尾的 flag 参数
-
-        Args:
-            text: 输入框文本
-
-        Returns:
-            参数名集合，如 {"--with-context", "--model="}
-        """
-        if not text or not text.strip():
-            return set()
-
+        """提取独立的 --flag 或 --name=，带值参数覆盖同名开关。"""
         result: Set[str] = set()
-
-        # 1. --key=value 形式的完整参数（如 --model=gpt-4o → "--model="）
-        for m in re.finditer(r'--[\w-]+=', text):
-            result.add(m.group())
-
-        # 2. 独立 --flag 形式的参数（用负向断言代替 ^|\s 和 \s|$，更健壮）
-        for m in re.finditer(r'(?<!\S)(--[\w-]+)(?!\S)', text):
-            flag = m.group(1)
-            if flag + "=" not in result:  # 排除已被 --key= 覆盖的
-                result.add(flag)
-
+        if text and "--" in text:
+            for match in _OPTION.finditer(text):
+                name, value = match.groups()
+                if value is not None:
+                    result.discard(name)
+                    result.add(name + "=")
+                elif name + "=" not in result:
+                    result.add(name)
         return result
 
     @staticmethod
     def parse_param_value(text: str, param_name: str) -> Optional[str]:
-        """从文本中提取 --key=value 参数的实际值
-
-        Args:
-            text: 参数字符串（如 "--language=python --list"）
-            param_name: 参数名（如 "--language="）
-
-        Returns:
-            参数值（如 "python"），未找到返回 None
-
-        支持带引号的值：--model="Azure OpenAI:gpt-4o"
-        """
-        if not text or not param_name:
-            return None
-
-        clean_name = param_name.rstrip("=")
-        # 匹配 --key= 开头的参数值段
-        pattern = re.escape(clean_name) + r'=(\S+)'
-        m = re.search(pattern, text)
-        if not m:
-            return None
-
-        raw_val = m.group(1)
-        # 去掉尾部紧跟的 "、'、空格（处理 --key="value" 或 --key=value"）
-        raw_val = raw_val.rstrip('"\'')
-        # 如果值以引号开头，去掉首尾引号
-        if raw_val.startswith('"') or raw_val.startswith("'"):
-            raw_val = raw_val[1:].rstrip('"\'')
-        return raw_val
-
+        """按参数名提取首个值，保留单引号和双引号内的空格。"""
+        if text and param_name:
+            name = param_name.rstrip("=")
+            for match in _OPTION.finditer(text):
+                if match[1] == name and match[2]:
+                    return _option_value(match[2])
+        return None
 
     def is_known_command_name(self, name: str) -> bool:
         """根据命令名判断是否为内置命令（不含 /，任一类型存在即可）"""
@@ -465,12 +454,7 @@ class CommandManager:
             cmd = _pick_first_entry(entries)
 
         # 提取命令后的用户输入（保留部分）
-        remainder = ""
-        text_stripped = text.strip()
-        if text_stripped.startswith("/"):
-            first_space = text_stripped.find(" ")
-            if first_space > 0:
-                remainder = text_stripped[first_space + 1:]
+        remainder = _command_remainder(text)
 
         if cmd.type == CommandType.FUNCTION:
             return CommandResult(
@@ -480,12 +464,11 @@ class CommandManager:
             )
 
         # PROMPT / AGENT：检查 --subagent 参数
-        if cmd.type in (CommandType.AGENT, CommandType.PROMPT) and remainder:
-            subagent_match = remainder.find("--subagent")
-            if subagent_match >= 0:
-                # 解析 --subagent 参数
-                before_subagent = remainder[:subagent_match].rstrip()
-                after_subagent = remainder[subagent_match + len("--subagent"):].lstrip()
+        if cmd.type in (CommandType.AGENT, CommandType.PROMPT) and "--subagent" in remainder:
+            subagent_match = next((match for match in _OPTION.finditer(remainder) if match[0] == "--subagent"), None)
+            if subagent_match:
+                before_subagent = remainder[: subagent_match.start()].rstrip()
+                after_subagent = remainder[subagent_match.end() :].lstrip()
 
                 # 解析子智能体 flag：--with-context, --model=xxx
                 text_for_task, subagent_with_context, subagent_model_value = (
@@ -561,12 +544,7 @@ class CommandManager:
             return None
         if (d.get("display_type") or "prompt") != "prompt":
             return None
-        text_stripped = text.strip()
-        remainder = ""
-        if text_stripped.startswith("/"):
-            first_space = text_stripped.find(" ")
-            if first_space > 0:
-                remainder = text_stripped[first_space + 1:]
+        remainder = _command_remainder(text)
         replacement = str(d.get("prompt_text") or "")
         if remainder:
             replacement = f"{replacement}\n\n用户参数：\n{remainder}"
@@ -681,34 +659,20 @@ class CommandManager:
         with_context = False
         model_value = ""
 
-        while text:
-            text = text.lstrip()
-            if text.startswith("--with-context"):
+        pos = 0
+        while pos < len(text):
+            if text[pos].isspace():
+                pos += 1
+                continue
+            match = _OPTION.match(text, pos)
+            if match is None:
+                break
+            if match[0] == "--with-context":
                 with_context = True
-                text = text[len("--with-context"):].lstrip()
-            elif text.startswith("--model="):
-                eq_pos = text.find("=")
-                after_eq = text[eq_pos + 1:]
-
-                # 支持带引号的值：--model="Azure OpenAI gpt-4o"
-                if after_eq.startswith('"'):
-                    close_quote = after_eq.find('"', 1)
-                    if close_quote >= 0:
-                        model_value = after_eq[1:close_quote]
-                        text = after_eq[close_quote + 1:].lstrip()
-                    else:
-                        # 没有闭合引号，取到末尾
-                        model_value = after_eq[1:]
-                        text = ""
-                else:
-                    space_pos = after_eq.find(" ")
-                    if space_pos < 0:
-                        model_value = after_eq
-                        text = ""
-                    else:
-                        model_value = after_eq[:space_pos]
-                        text = after_eq[space_pos:].lstrip()
+            elif match[1] == "--model" and match[2] is not None:
+                model_value = _option_value(match[2])
             else:
                 break
+            pos = match.end()
 
-        return text, with_context, model_value
+        return text[pos:], with_context, model_value

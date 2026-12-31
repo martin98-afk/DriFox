@@ -126,7 +126,7 @@ def test_selective_intersection_matches_full_scoring(monkeypatch):
     def run(query, strict):
         relevance = {}
         order = local.rank(
-            query, remote, strict=strict, relevance=relevance, feedback={("mcp", "item_00001"): 0.3}, use_dense=False
+            query, remote, strict=strict, relevance=relevance, use_dense=False
         )
         return order, relevance
 

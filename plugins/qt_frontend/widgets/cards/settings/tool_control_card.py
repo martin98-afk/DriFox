@@ -396,6 +396,11 @@ class ToolControlCardContent(QWidget):
         if self._controller:
             toggles.update(self._controller.get_toggles())
         groups = self._get_groups()
+        # 首次读取也可能同步装载工具。只吸收这份分组已包含的变更，后到的版本仍须排队。
+        if self._rebuild_pending and self._queued_version <= self._groups_cache_version:
+            self._rebuild_timer.stop()
+            self._rebuild_pending = False
+            self._rebuild_reschedule = 0
         active = dict(groups)
         if self._rendered != self._details:
             self._close_all_combo_menus()
@@ -654,30 +659,8 @@ class ToolControlCardContent(QWidget):
         self._controller.set_user_toggles(new_toggles)
 
     def show_content(self):
-        """卡片显示时刷新(从 controller 拉取最新状态)
-
-        惰性构建:首次显示才全量 _rebuild(),后续走 _apply_toggles 轻量更新。
-        避免每次打开卡片都重建 33 个 SwitchButton 导致 ~200ms 卡顿。
-        隐藏期间收到 registry 变更(_needs_rebuild)时,显示时补一次重建。
-
-        ★ 性能修复（2026-08-16）：若此刻已有排队的 registry 变更
-        （_rebuild_pending），取消排队、吸收进本次重建——避免「打开卡片
-        重建一次 → 紧随其后的变更再重建一次」的二次卡顿。
-        """
-        if self._rebuild_pending:
-            # 有排队中的 registry 变更：stop 掉已排队的 _do_rebuild（成员 QTimer
-            # 可取消，singleShot 不行）并吸收进本次重建——否则排队的 _do_rebuild
-            # 会在事件循环里再执行一次全量 rebuild（打开卡片 = 两次 ~200ms 重建）
-            self._rebuild_timer.stop()
-            self._rebuild_pending = False
-            self._queued_built = True
-            if self._built:
-                # P1-1 边界兜底：卡片已构建过时，吸收的变更必须在本
-                # 次显示重建——否则 show_content 走 _apply_toggles 轻量
-                # 路径，隐藏期间的新增/删除工具不会出现在卡片上
-                self._needs_rebuild = True
-        if not self._built or self._needs_rebuild:
-            self._needs_rebuild = False
+        """首次显示或工具变化时读取最新分组，其余情况只更新开关。"""
+        if not self._built or self._needs_rebuild or self._rebuild_pending:
             self._rebuild()
         else:
             self._apply_toggles()

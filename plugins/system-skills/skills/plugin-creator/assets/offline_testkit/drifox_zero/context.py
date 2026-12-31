@@ -265,9 +265,7 @@ class Context:
             return
         forks = tuple(self._async_forks)
         current = asyncio.current_task()
-        if any(
-            f._driver is current or f._loading is current or (f._active and current in f._active.tasks) for f in forks
-        ):
+        if any(fork._owns_task(current) for fork in forks):
             raise RuntimeError("插件不能等待自身卸载")
         self.dispose()
         errors = await asyncio.gather(*(f.settle() for f in forks), return_exceptions=True)

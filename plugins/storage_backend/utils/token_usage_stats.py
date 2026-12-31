@@ -572,7 +572,7 @@ def load_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_DAYS
     ok, rows = db.execute_sql(
         "SELECT model, SUM(total) AS total, SUM(input) AS input, SUM(output) AS output "
         "FROM token_usage_daily_models "
-        "WHERE day >= ? AND day <= ? GROUP BY model HAVING total > 0 "
+        "WHERE day >= ? AND day <= ? GROUP BY model HAVING SUM(total) > 0 "
         "ORDER BY total DESC, model ASC LIMIT 5",
         (result["start"], result["end"]),
     )

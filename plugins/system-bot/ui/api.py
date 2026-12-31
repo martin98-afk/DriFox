@@ -167,7 +167,7 @@ class Api(Services):
         if ch in {"team.private.send", "team.group.send", "team.btw.start", "team.group.continue"}:
             t = self._room(p["roomId"]) if p.get("roomId") else self._bot(p["botId"])
             client = p.get("clientMessageId", "")
-            if client and any(m.get("clientMessageId") == client for m in [*lines(t), *self.data["asides"]]):
+            if client and any(m.get("clientMessageId") == client for m in chain(lines(t), self.data["asides"])):
                 return dict(accepted=True, clientMessageId=client)
             text = p.get("content") or p.get("question") or ("继续" if ch == "team.group.continue" else "")
             prefix = re.match(r"^/(?:btw|side)(?:\s+|$)", text, re.I)
@@ -446,7 +446,7 @@ class Api(Services):
                 ),
             )
             job = dict(id=uid(), botId=key, answer="")
-            turn = Turn(self.c.store.home, profile, deepcopy(history), [profile], {key: model.resolve(bot)}, job, True)
+            turn = Turn(self.c.store.home, profile, history, [profile], {key: model.resolve(bot)}, job, True)
             self.c.reviews[key] = turn
             self.c.launch(turn)
             return dict(busy=False)
@@ -525,11 +525,19 @@ class Api(Services):
                     self._save_locked()
                     return True
             raise ValueError("任务状态已变化，请刷新后重试。")
-        groups = {"needs": [], "issues": [], "done": []}
+        counts = {"needs": 0, "issues": 0, "done": 0}
+        requested = p.get("category", "needs")
+        start = max(0, p.get("offset", 0))
+        end = start + 20
+        rows = []
         for category, t, j in self.reports():
             if j.get("seen"):
                 continue
-            groups[category].append(
+            index = counts[category]
+            counts[category] += 1
+            if category != requested or not start <= index < end:
+                continue
+            rows.append(
                 dict(
                     j,
                     category=category,
@@ -541,14 +549,12 @@ class Api(Services):
                     detail=j.get("error") or {"needs": "等待确认", "done": "已完成", "issues": "执行中断"}[category],
                 )
             )
-        rows = groups[p.get("category", "needs")]
-        start = p.get("offset", 0)
-        end = start + 20
+        total = counts[requested]
         return dict(
-            counts={k: len(v) for k, v in groups.items()},
-            total=len(rows),
-            next=end if end < len(rows) else None,
-            rows=rows[start:end],
+            counts=counts,
+            total=total,
+            next=end if end < total else None,
+            rows=rows,
             note="工具请求请在原聊天里逐项确认。已查看的异常仍可在任务恢复中心找到。",
         )
 

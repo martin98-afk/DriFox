@@ -11,6 +11,73 @@ from ..chat_viewport import reading_bounds
 from ..message_card import MessageCard
 
 
+def _chat_layout_widgets(layout, lower, upper, placeholders):
+    """原生布局只跳过已验证的屏外占位块，卡片与自定义布局仍按顺序读取。"""
+    if callable(getattr(type(layout), "message_widgets", None)):
+        nearby = getattr(type(layout), "widgets_near", None)
+        return nearby(layout, lower, upper, placeholders) if nearby else layout.message_widgets()
+    items = (layout.itemAt(i) for i in range(layout.count()))
+    return (item.widget() for item in items if item)
+
+
+def _chat_layout_geometry(layout, lower, upper, placeholders, *, reading=False):
+    """实时读取几何，先过滤离屏项，避免逐项跨生成器传递。
+
+    布局传播期间位置可能乱序，不能在首个越界项停止。找到有高度的批次前
+    保留离屏项，让调用者仍能区分全零布局和仅可视范围内的零高批次。
+    """
+    ph_by_widget = None
+    native = callable(getattr(type(layout), "message_widgets", None))
+    # 阅读定位不判断整张表是否零高，首个屏外项也可以跳过。
+    has_height = reading
+    for widget in _chat_layout_widgets(layout, lower, upper, placeholders):
+        if widget is None:
+            continue
+        if native or reading:
+            top = widget.y()
+            if has_height and top > upper:
+                continue
+            height = widget.height()
+        else:
+            # 插件自定义布局沿用原有 Qt geometry 口径。
+            rect = widget.geometry()
+            top, height = rect.top(), rect.height()
+            if has_height and top > upper:
+                continue
+        if has_height and top + height <= lower:
+            continue
+        idx = None
+        if placeholders and not (native and type(widget) is MessageCard):
+            # 原生消息卡的序号来自卡片本身，不能为它反向扫描整份占位表。
+            # 批次前插、撤销和驻留恢复都可能改变编号。只接受当前表确认的提示，
+            # 旧控件及自定义布局仍按对象身份查找，几何始终实时读取。
+            hint = getattr(widget, "_placeholder_batch_hint", None) if native else None
+            if hint is not None and placeholders.get(hint) is widget:
+                idx = hint
+            else:
+                if ph_by_widget is None:
+                    ph_by_widget = {id(w): i for i, w in placeholders.items()}
+                idx = ph_by_widget.get(id(widget))
+                if idx is not None and native and hint is not None:
+                    widget._placeholder_batch_hint = idx
+        if idx is None and (not reading or isinstance(widget, MessageCard)):
+            idx = getattr(widget, "_message_index", None)
+        if idx is not None and height > 0:
+            has_height = True
+        yield widget, top, height, idx
+
+
+def _visible_card_top(host, card, top, bottom):
+    """过滤已回收、驻留隐藏或离屏的卡片，锚点和下一批候选共用同一口径。"""
+    try:
+        if host._is_widget_alive(card) and card.parentWidget() is host.chat_container and card.isVisible():
+            y = card.y()
+            if y < bottom and y + card.height() > top:
+                return y
+    except RuntimeError:
+        pass
+
+
 class ReadingPositionMixin:
 
     def _mixed_scroll_body(self):
@@ -54,10 +121,8 @@ class ReadingPositionMixin:
         ):
             for card in reversed(self.__dict__.get("_scroll_anchor_candidates") or ()):
                 if (
-                    not self._is_widget_alive(card) or card.parentWidget() is not body
-                    or card.role != "assistant" or not card.isVisible()
-                    or card.y() >= bottom or card.y() + card.height() <= top
-                    or not card.is_layout_height_settled() or card._streaming
+                    (y := _visible_card_top(self, card, top, bottom)) is None
+                    or card.role != "assistant" or not card.is_layout_height_settled() or card._streaming
                 ):
                     continue
                 view = card.viewer
@@ -70,39 +135,21 @@ class ReadingPositionMixin:
                 if reading is None or reading[0] is not card:
                     self._forget_reading_offset()
                     card.installEventFilter(self)
-                self._viewport_reading_anchor = (card, card.y() - origin)
+                self._viewport_reading_anchor = (card, y - origin)
                 return
         if reading is not None:
             card = reading[0]
-            try:
-                if (
-                    self._is_widget_alive(card)
-                    and card.parentWidget() is self.chat_container
-                    and card.y() + card.height() > top
-                    and card.y() < bottom
-                ):
-                    self._viewport_reading_anchor = (card, card.y() - origin)
-                    return
-            except RuntimeError:
-                pass
+            if (y := _visible_card_top(self, card, top, bottom)) is not None:
+                self._viewport_reading_anchor = (card, y - origin)
+                return
             self._forget_reading_offset()
 
-        candidates = self.__dict__.get("_scroll_anchor_candidates", ()) or ()
-        ordered = reversed(candidates) if prefer_bottom else candidates
-        for card in ordered:
-            try:
-                if (
-                    self._is_widget_alive(card)
-                    and card.parentWidget() is self.chat_container
-                    and card.isVisible()
-                    and card.y() + card.height() > top
-                    and card.y() < bottom
-                ):
-                    self._viewport_reading_anchor = (card, card.y() - origin)
-                    card.installEventFilter(self)
-                    return
-            except RuntimeError:
-                continue
+        candidates = self.__dict__.get("_scroll_anchor_candidates") or ()
+        for card in reversed(candidates) if prefer_bottom else candidates:
+            if (y := _visible_card_top(self, card, top, bottom)) is not None:
+                card.installEventFilter(self)
+                self._viewport_reading_anchor = (card, y - origin)
+                return
 
         # 首次进入视口或快速跨过缓存候选时，偶尔全量找一次。后续输入会复用
         # 当前锚点，滚动同步拍再刷新候选列表。
@@ -133,26 +180,22 @@ class ReadingPositionMixin:
         """按当前布局读取视口第一条消息及其相对上沿的偏移，含未拆开的占位。"""
         origin = self.chat_scroll_area.verticalScrollBar().value()
         top, bottom = reading_bounds(self, origin)
-        placeholders = {w: idx for idx, w in self._batch_placeholders.items()}
-        for i in range(self.chat_layout.count()):
-            widget = self.chat_layout.itemAt(i).widget()
-            if widget is None or not widget.isVisible():
+        if bottom <= top:
+            return
+        for widget, y, _, idx in _chat_layout_geometry(
+            self.chat_layout, top, bottom - 1, self._batch_placeholders, reading=True
+        ):
+            if idx is None or not widget.isVisible():
                 continue
-            y = widget.y()
-            if y + widget.height() <= top or y >= bottom:
-                continue
-            if isinstance(widget, MessageCard):
-                idx = getattr(widget, "_message_index", None)
-            else:
-                idx = placeholders.get(widget)
-                span = widget.__dict__.get("_history_span")
-                if idx is not None and span:
-                    count, step = span
-                    # 上沿落在行尾间距时，下一条消息才是首个可见批次。
-                    gap = max(0, self.chat_layout.spacing())
-                    row = min(count - 1, max(0, (top - y + gap) // step))
-                    idx += row
-                    y += row * step
+            if span := widget.__dict__.get("_history_span"):
+                count, step = span
+                # 上沿落在行尾间距时，下一条消息才是首个可见批次。
+                gap = max(0, self.chat_layout.spacing())
+                row = min(count - 1, max(0, (top - y + gap) // step))
+                idx += row
+                y += row * step
+                if y >= bottom:
+                    continue
             if isinstance(idx, int) and 0 <= idx < len(self._message_batch) and self._message_batch[idx]:
                 return idx, y - origin
 

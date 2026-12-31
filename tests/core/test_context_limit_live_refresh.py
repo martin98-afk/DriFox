@@ -160,7 +160,19 @@ def test_ring_prompt_boundary_excludes_already_counted_tool_iterations(budget_fr
     expected = engine.get_context_usage_snapshot(session, config, 6000, 1, True)
     session.messages = [*before, {"role": "assistant", "content": "上轮" * 100}, last]
     actual = engine.get_context_usage_snapshot(session, config, 6000, 1, True)
-    assert actual["used_tokens"] == expected["used_tokens"] > 6000
+    assert actual["used_tokens"] == expected["used_tokens"] == 6000
+    assert actual["projected_tokens"] == expected["projected_tokens"] > 6000
+
+    preview = MagicMock()
+    worker = SimpleNamespace(session_id=session.session_id, context_preview=preview)
+    engine._conversation_executor = SimpleNamespace(_current_worker=worker)
+    projected = actual["projected_tokens"]
+    for size in (20, 200):
+        preview.return_value = session.messages, {"role": "assistant", "content": "流式输出" * size}
+        live = engine.get_context_usage_snapshot(session, config, 6000, 1, True)
+        assert live["used_tokens"] == live["input_tokens"] == 6000
+        assert live["projected_tokens"] > projected
+        projected = live["projected_tokens"]
 
 
 def test_live_ring_coalesces_updates_and_discards_old_session_callback(monkeypatch):

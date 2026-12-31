@@ -250,7 +250,7 @@ _SRC = {
     "card": "plugins/qt_frontend/widgets/cards/card_container.py",
     "stop_btn": "plugins/qt_frontend/widgets/stop_button.py",
     "arc": "plugins/assistant_hub/ui/arc_stack.py",
-    "subagent": "plugins/qt_frontend/widgets/cards/floating/sub_agent_compact_widget.py",
+    "subagent": "plugins/system-subagent/ui/run_panel.py",
 }
 
 

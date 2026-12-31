@@ -22,10 +22,7 @@ from ..dependencies import context_policy
 # tiktoken 优先，否则降级
 try:
     import tiktoken
-
-    _TIKTOKEN_AVAILABLE = True
 except ImportError:
-    _TIKTOKEN_AVAILABLE = False
     tiktoken = None
 
 
@@ -203,7 +200,7 @@ def _get_encoding_name(model: str = "gpt-4") -> str:
 @lru_cache(maxsize=8)
 def _get_encoder(encoding_name: str):
     """获取编码器实例 (带缓存)"""
-    if not _TIKTOKEN_AVAILABLE:
+    if tiktoken is None:
         return None
 
     try:
@@ -408,6 +405,10 @@ def _get_prefix_cursors() -> dict:
 
 def discard_message_tokens(message_ids: set[int], *, all_threads: bool = False) -> None:
     """普通逐出只操作当前线程。显式释放会话时同步摘除空闲线程的引用。"""
+    _retire_message_tokens(message_ids, all_threads)
+
+
+def _retire_message_tokens(message_ids: set[int] | None, all_threads: bool) -> None:
     global _release_version
     # 不在共享锁内析构长消息表和游标。无关线程也无需重新分配整张缓存。
     retired = []
@@ -421,18 +422,16 @@ def discard_message_tokens(message_ids: set[int], *, all_threads: bool = False) 
         for state in states:
             cache = state.cache
             for index in range(len(cache) - 1, -1, -1):
-                if id(cache[index][0]) in message_ids:
+                if message_ids is None or id(cache[index][0]) in message_ids:
                     retired.append(cache.pop(index))
             for key in tuple(state.cursors):
-                if key[0] in message_ids:
+                if message_ids is None or key[0] in message_ids:
                     retired.append(state.cursors.pop(key))
 
 
-def clear_session_token_caches(*, keep_text_estimates: bool = False) -> None:
-    """释放会话消息引用和游标，可保留跨会话复用的文本估算。"""
-    with _token_lock:
-        _get_token_cache().clear()
-        _get_prefix_cursors().clear()
+def clear_session_token_caches(*, keep_text_estimates: bool = False, all_threads: bool = False) -> None:
+    """会话切换只清理本线程，显式清理还可释放空闲工作线程的消息引用和游标。"""
+    _retire_message_tokens(None, all_threads)
     if not keep_text_estimates:
         _estimate_tokens_cached.cache_clear()
 
@@ -848,7 +847,7 @@ class TokenCounter:
 
     def __init__(self, model: str = "gpt-4"):
         self.model = model
-        self._cache: Dict[str, int] = {}
+        self._cache: Dict[int, int] = {}
         self._cache_enabled = True
         self._miss_count = 0
         self._hit_count = 0

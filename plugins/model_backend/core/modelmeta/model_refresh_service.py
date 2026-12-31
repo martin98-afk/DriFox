@@ -126,6 +126,7 @@ class ModelRefreshService:
         self._in_flight: Set[str] = set()
         self._timer = None
         self._stopped = False
+        self._settings_source = None
         # ⚠ 跨线程信号：后台线程 emit → Qt 队列投递 → 主线程槽执行落盘。
         # 默认 AutoConnection 在同线程时是直连（会变成后台线程里落盘），故显式声明
         # QueuedConnection 保证落盘恒在主线程（QConfig 非线程安全）。
@@ -137,12 +138,24 @@ class ModelRefreshService:
     # 注册 / 生命周期（主线程）
     # ══════════════════════════════════════════════════════════
 
-    def sync_from_config(self, saved_providers: Optional[Dict[str, dict]] = None) -> None:
-        """全量重建 active 集（双开关任一为 True 的条目）。
+    def start(self) -> None:
+        """桌面窗口共用一次配置订阅。关闭全部窗口后仍可继续刷新。"""
+        if self._settings_source is not None:
+            return
+        from ...dependencies import base_settings
 
-        由主程序在启动与「服务商保存」后调用（保存回调里先 invalidate 再
-        调本方法，让新配置的快照生效）。
-        """
+        source = base_settings().llm_saved_providers
+        source.valueChanged.connect(self._settings_changed)
+        self._settings_source = source
+        self._stopped = False
+        self.sync_from_config(source.value)
+
+    def _settings_changed(self, *_):
+        if self._settings_source is not None:
+            self.sync_from_config(self._settings_source.value)
+
+    def sync_from_config(self, saved_providers: Optional[Dict[str, dict]] = None) -> None:
+        """从当前配置重建需要模型列表或健康状态刷新的条目。"""
         if saved_providers is None:
             try:
                 from ...dependencies import base_settings
@@ -152,27 +165,16 @@ class ModelRefreshService:
                 logger.warning(f"[ModelRefresh] 读取服务商配置失败，跳过本次 sync: {e}")
                 return
 
-        active: Set[str] = set()
-        configs: Dict[str, dict] = {}
-        for config_id, info in (saved_providers or {}).items():
-            if not isinstance(info, dict):
-                continue
-            auto = bool(info.get(KEY_AUTO_REFRESH))
-            health = bool(info.get(KEY_HEALTH_CHECK))
-            if not (auto or health):
-                continue
-            active.add(config_id)
-            configs[config_id] = dict(info)
-
-        # 丢掉已不在活跃集的条目（开关被关掉 / 条目被删）
-        for gone in set(self._configs) - set(configs):
-            self._configs.pop(gone, None)
-        self._active = active
-        self._configs = configs
-
-        if active:
+        self._configs = {
+            cid: dict(info)
+            for cid, info in (saved_providers or {}).items()
+            if isinstance(info, dict) and (info.get(KEY_AUTO_REFRESH) or info.get(KEY_HEALTH_CHECK))
+        }
+        self._active = set(self._configs)
+        if self._active:
             self._ensure_timer()
-        logger.debug(f"[ModelRefresh] sync 完成，{len(active)} 个服务商参与定时刷新")
+        else:
+            self._cancel_timer()
 
     def invalidate(self, config_id: str) -> None:
         """条目被编辑/删除：清快照，避免用旧配置继续抓。"""
@@ -189,10 +191,16 @@ class ModelRefreshService:
     def stop(self) -> None:
         """退出前停表（aboutToQuit 调用；线程为 daemon，不阻塞退出）"""
         self._stopped = True
-        if self._timer is not None:
+        if self._settings_source is not None:
+            self._settings_source.valueChanged.disconnect(self._settings_changed)
+            self._settings_source = None
+        self._cancel_timer()
+
+    def _cancel_timer(self) -> None:
+        timer, self._timer = self._timer, None
+        if timer is not None:
             try:
-                self._timer.cancel()
-                self._timer = None
+                timer.cancel()
             except RuntimeError:
                 pass
 
@@ -229,7 +237,7 @@ class ModelRefreshService:
     # ══════════════════════════════════════════════════════════
 
     def _ensure_timer(self) -> None:
-        if self._stopped:
+        if self._stopped or not self._active:
             return
         if self._timer is None:
             self._timer = dispatch.call_later(TICK_MS, self._on_tick)

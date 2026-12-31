@@ -120,6 +120,11 @@ class StreamSinkContext:
     def __setattr__(self, name: str, value: Any) -> None:
         mapped = _ATTR_MAP.get(name)
         if mapped is not None:
+            if name == "last_usage" and isinstance(value, dict):
+                record = getattr(self._worker, "record_stream_usage", None)
+                if callable(record):
+                    record(value)
+                    return
             setattr(self._worker, mapped, value)
             return
         if name in ("_worker", "_runtime"):

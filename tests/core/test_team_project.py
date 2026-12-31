@@ -15,53 +15,18 @@
 风格对齐 tests/core/test_team_run_id.py：
 - fresh_tm fixture（tmp_path + monkeypatch 隔离 TeamManager）
 - 窗口行为用例用 object.__new__ 轻量实例 + mock 窗口注册表，避免完整 UI 初始化
-- 注入点静态校验读 main_widget.py 源码文本
+- 防循环检查沿窗口继承链定位实际方法，成员加入和创建执行真实代码
 """
 
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import pytest
-
-
-_MAIN_WIDGET = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
-
+from tests.core._team_window import connect_member_service, team_window, window_calls
 
 
 def _team_file(tm, team_name: str) -> Path:
     return tm._team_file(team_name)
-
-
-def _method_body(text: str, method_name: str) -> str:
-    """提取 main_widget 中指定方法的源码文本（对齐 test_team_run_id.py 风格）。"""
-    start = text.find(f"    def {method_name}(")
-    assert start >= 0, f"main_widget 缺少方法 {method_name}"
-    body_end = len(text)
-    for probe in ("\n    def ", "\n    class "):
-        idx = text.find(probe, start + 10)
-        if idx >= 0:
-            body_end = min(body_end, idx)
-    return text[start:body_end]
-
-
-def _method_calls(method_name: str) -> set:
-    """AST 解析 main_widget 指定方法体内的函数调用名集合（忽略 docstring 文本）。"""
-    import ast
-
-    tree = ast.parse(_MAIN_WIDGET.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.FunctionDef) or node.name != method_name:
-            continue
-        calls = set()
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Call):
-                if isinstance(sub.func, ast.Name):
-                    calls.add(sub.func.id)
-                elif isinstance(sub.func, ast.Attribute):
-                    calls.add(sub.func.attr)
-        return calls
-    return set()
 
 
 class TestTeamProjectDataLayer:
@@ -150,7 +115,10 @@ class TestTeamProjectBroadcast:
         for w in (sender, member1, member2, other_team):
             fresh_tm.join_team(w._window_id, w._team_agent_name)
 
-        with patch("plugins.qt_frontend.window_registry.alive_window_instances", return_value=[sender, member1, member2, other_team, nonmember]):
+        with patch(
+            "plugins.qt_frontend.window_registry.alive_window_instances",
+            return_value=[sender, member1, member2, other_team, nonmember],
+        ):
             sender._broadcast_team_project("P1")
 
         # 团队级 project 已写入（#5a-fix Plan C：按 run_id 粒度）
@@ -195,7 +163,10 @@ class TestTeamProjectBroadcast:
         for w in (sender, member_same, member_diff):
             fresh_tm.join_team(w._window_id, w._team_agent_name)
 
-        with patch("plugins.qt_frontend.window_registry.alive_window_instances", return_value=[sender, member_same, member_diff]):
+        with patch(
+            "plugins.qt_frontend.window_registry.alive_window_instances",
+            return_value=[sender, member_same, member_diff],
+        ):
             sender._broadcast_team_project("P1", prev_project="P0")
 
         # 团队级 project 已写入（#5a-fix Plan C：按 run_id 粒度）
@@ -214,7 +185,10 @@ class TestTeamProjectBroadcast:
         for w in (sender, member_same, member_diff):
             fresh_tm.join_team(w._window_id, w._team_agent_name)
 
-        with patch("plugins.qt_frontend.window_registry.alive_window_instances", return_value=[sender, member_same, member_diff]):
+        with patch(
+            "plugins.qt_frontend.window_registry.alive_window_instances",
+            return_value=[sender, member_same, member_diff],
+        ):
             # 不传 prev_project → 兜底 sender._current_project == "P0"
             sender._broadcast_team_project("P1")
 
@@ -295,34 +269,35 @@ class TestTeamProjectApply:
 
 
 class TestTeamProjectInjectPoints:
-    """A4/A9 注入点静态校验（读 main_widget.py 源码，对齐 test_team_run_id 风格）"""
+    """A4/A9 广播结构与真实会话归属"""
 
     def test_broadcast_has_no_forward_call(self):
         """A4: _broadcast_team_project 方法体内无递归/转发调用（AST 精确解析）。"""
-        calls = _method_calls("_broadcast_team_project")
+        calls = window_calls("_broadcast_team_project")
         assert "_broadcast_team_project" not in calls, "广播方法不应递归调用自身"
         assert "_apply_team_project" in calls, "广播应调用接收方 _apply_team_project"
 
     def test_apply_has_no_broadcast_or_new_session(self):
         """A9: _apply_team_project 不含广播转发，也不调用 _create_new_session。"""
-        calls = _method_calls("_apply_team_project")
+        calls = window_calls("_apply_team_project")
         assert "_broadcast_team_project" not in calls, "接收方不应转发广播（防循环）"
         assert "_create_new_session" not in calls, "接收方不得触发新建会话"
 
-    def test_team_load_applies_team_project(self):
-        """团队加载路径：成员会话创建时按 run 读取团队项目并写入会话归属（会话化）。
+    def test_team_load_applies_team_project(self, monkeypatch):
+        """成员创建与手动加入都须沿用该 run 的项目，不能继承发起窗口的其他项目。"""
+        manager = Mock()
+        manager.resolve_run_id_for_project.return_value = "run-1"
+        manager.get_template_for_run_id.return_value = {"name": "demo"}
+        manager.get_project_for_run_id.return_value = "团队项目"
+        win = team_window(monkeypatch, manager)
+        (session,) = connect_member_service(win, "member")
+        assert win._create_team_member_session("build", run_id="run-1") is session
+        win.backend.create_team_member.assert_called_once()
+        manager.get_project_for_run_id.assert_called_once_with("run-1")
+        assert session.originating_project == "团队项目"
+        assert win.backend.history_manager.save_session.call_args.kwargs["project"] == "团队项目"
 
-        会话化：成员 = 会话，不再建窗口 → 团队项目写入会话 originating_project /
-        历史记录 project；加入已有团队路径（_do_join_team）仍直接应用团队项目。
-        """
-        text = _MAIN_WIDGET.read_text(encoding="utf-8")
-        create_body = _method_body(text, "_create_team_member_session")
-        assert "return self.backend.create_team_member(" in create_body
-        create_body = (_MAIN_WIDGET.parents[1] / "session_backend/core/conversation/team_member.py").read_text(encoding="utf-8")
-        assert "get_project_for_run_id" in create_body, "_create_team_member_session 未读取团队 project"
-        assert "originating_project" in create_body, "_create_team_member_session 未写入会话项目归属"
-        join_body = _method_body(text, "_do_join_team")
-        assert "get_project_for_run_id" in join_body or "get_team_project" in join_body, (
-            "_do_join_team 未读取团队 project"
-        )
-        assert "_apply_team_project" in join_body, "_do_join_team 未应用团队 project"
+        win._do_join_team("review")
+        manager.get_project_for_run_id.assert_called_with("run-1", team_name="demo")
+        manager.get_team_project.assert_not_called()
+        win._apply_team_project.assert_called_once_with("团队项目")

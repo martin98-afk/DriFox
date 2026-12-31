@@ -285,9 +285,13 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `input.suggest` | 在空输入框提供可采纳的续写建议 | **ui** |
 | `input.write` | 写入输入框文本 | **ui** |
 | `input.attach` | 向绑定窗口草稿添加已有本地文件，不发送消息 | ui |
-| `agent.read` | agent 列表/提示词/管理器 | ui, tool |
+| `agent.read` | 直接使用查询对象，例如 `pool["agent.read"].list_agents()`。查询返回角色定义的副本 | ui, tool |
 | `subagent.run` | 派生子智能体 | tool |
 | `runtime.executor.register` | 在自定义子代理执行器入口登记本插件实现（仅入口有效） | runtime |
+| `runtime.turn.metrics` | 按会话 ID 和轮次 ID 读取脱敏统计快照，找不到时返回 `None` | ui |
+| `runtime.turn.describe` | 按会话 ID 和轮次 ID 查询运行时标识、名称和轮次状态 | ui |
+| `runtime.turn.subscribe` | 订阅单轮统计变化并返回退订函数。收到终态或插件卸载时自动退订 | ui |
+| `runtime.session.metrics` | 按会话 ID 汇总轮次、请求、输出量、工具调用和权限检查次数 | ui |
 | `interaction.entry.register` | 受信随包装配时登记当前插件启动入口（仅入口事务有效） | runtime |
 | `workdir.read` / `workdir.write` | 工作目录读 / 切换 | ui（read 含 tool） |
 | `project.read` / `project.write` | 项目读（当前/清单/元数据/根目录）/ 写（切换·新建·归档·导入导出·拖拽） | ui |

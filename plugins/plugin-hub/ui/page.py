@@ -5,14 +5,16 @@ from __future__ import annotations
 
 import base64
 import mimetypes
+import stat
 import weakref
-from pathlib import Path
 from contextlib import suppress
+from os import PathLike
+from pathlib import Path
 
 from PyQt5.QtCore import QEvent, QFileSystemWatcher, Qt, pyqtSignal
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from drifox_zero.sdk import EV_PLUGIN_ENTRIES_CHANGED, EV_THEME_CHANGED, caps_for
+from drifox_zero.sdk import EV_PLUGIN_ENTRIES_CHANGED, EV_THEME_CHANGED, caps_for, pool_for
 
 from .entries import hub_entries
 from .preview import PreviewTrack, TrialPanel
@@ -38,7 +40,7 @@ class PluginHubPage(WebUIPage):
         self._events = None
         self._watching = False
         self._studio_draft = None
-        self._icons: dict[str, tuple[str, str]] = {}
+        self._icons: dict[str, tuple[tuple, str]] = {}
         self._restored_projects = False
         self._track: PreviewTrack | None = None
         self._projects: dict[str, PreviewTrack] = {}
@@ -117,68 +119,59 @@ class PluginHubPage(WebUIPage):
         except Exception:
             return {}
 
-    def _entries(self, api: dict, *, include_market: bool = False) -> list[dict]:
-        grouped = api.get("grouped")
-        if not callable(grouped):
-            return []
+    @staticmethod
+    def _grouped(api: dict) -> dict | None:
         try:
-            snapshot = grouped()
-            entries = hub_entries(snapshot)
-            if include_market:
-                # 市场也可能在常驻区。只提供搜索和打开，不改变原有分组与固定状态。
-                for entry in snapshot.get("system") or ():
-                    if (
-                        entry.get("plugin_name") == "plugin-marketplace"
-                        and entry.get("kind") == "card"
-                        and entry.get("key") == "plugin-marketplace"
-                        and not entry.get("pinned")
-                    ):
-                        entries.append({**entry, "search_only": True})
-                        break
-            return entries
+            snapshot = api["grouped"]()
+            return snapshot if isinstance(snapshot, dict) else None
         except Exception:
-            return []
+            return None
 
     @staticmethod
-    def _icon_data(entry: dict, api: dict) -> str:
-        resolver = api.get("icon_path")
-        if not callable(resolver):
-            return ""
-        try:
-            path = Path(str(resolver(entry.get("plugin_name") or "") or ""))
-            if not path.is_file() or path.is_symlink():
-                return ""
-            raw = path.read_bytes()
-            if len(raw) > 256 * 1024:
-                return ""
-            mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-            return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
-        except OSError, ValueError, TypeError:
-            return ""
+    def _entries(snapshot: dict | None, *, include_market: bool = False) -> list[dict]:
+        if not snapshot:
+            return []
+        entries = hub_entries(snapshot)
+        if include_market:
+            # 市场也可能在常驻区。只提供搜索和打开，不改变原有分组与固定状态。
+            for entry in snapshot.get("system") or ():
+                if (
+                    entry.get("plugin_name") == "plugin-marketplace"
+                    and entry.get("kind") == "card"
+                    and entry.get("key") == "plugin-marketplace"
+                    and not entry.get("pinned")
+                ):
+                    entries.append({**entry, "search_only": True})
+                    break
+        return entries
 
     def _icon_for(self, api: dict, plugin: str) -> str:
-        """按插件图标路径取 data URL；路径或 mtime 变化才重读文件。"""
+        """每个插件复用未改变的图标。先检查文件类型和大小，再读取有限字节。"""
         resolver = api.get("icon_path")
         if not callable(resolver) or not plugin:
             return ""
         try:
-            path = Path(str(resolver(plugin) or ""))
+            resolved = resolver(plugin)
+            if not isinstance(resolved, (str, PathLike)) or not resolved:
+                return ""
+            path = Path(resolved)
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 256 * 1024:
+                return ""
+            stamp = (path, info.st_mtime_ns, info.st_size, info.st_ino)
+            hit = self._icons.get(plugin)
+            if hit is not None and hit[0] == stamp:
+                return hit[1]
+            with path.open("rb") as stream:
+                raw = stream.read(info.st_size + 1)
+            if len(raw) != info.st_size:
+                return ""
+            mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            data = f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+            self._icons[plugin] = stamp, data
+            return data
         except (OSError, ValueError, TypeError):
             return ""
-        if not str(path):
-            return ""
-        cache = self._icons
-        try:
-            stamp = str(path.stat().st_mtime_ns) if path.is_file() and not path.is_symlink() else ""
-        except OSError:
-            stamp = ""
-        key = str(path)
-        hit = cache.get(key)
-        if hit is not None and hit[0] == stamp:
-            return hit[1]
-        data = self._icon_data({"plugin_name": plugin}, api)
-        cache[key] = (stamp, data)
-        return data
 
     def _catalog(self, api: dict) -> list[dict]:
         """全部已安装插件及其界面位置（能力池 plugin.entries.catalog）。"""
@@ -218,7 +211,8 @@ class PluginHubPage(WebUIPage):
                 descriptions[name] = str(item.get("description") or "")
         rows = []
         covered: set[str] = set()
-        for entry in self._entries(api, include_market=True):
+        grouped = self._grouped(api)
+        for entry in self._entries(grouped, include_market=True):
             key = str(entry.get("key") or "")
             if not key or key == _CARD_ID:
                 continue
@@ -238,7 +232,6 @@ class PluginHubPage(WebUIPage):
                     "title": str(entry.get("title") or key),
                     "badge": "•" if getattr(badge, "dot", False) else str(getattr(badge, "text", badge) or ""),
                     "pinned": bool(entry.get("pinned")),
-                    "icon": self._icon_for(api, plugin_name),
                     "searchOnly": bool(entry.get("search_only")),
                     "description": descriptions.get(plugin_name, ""),
                     "places": places_by_plugin.get(plugin_name, []),
@@ -276,12 +269,20 @@ class PluginHubPage(WebUIPage):
                     "title": str(item.get("title") or name),
                     "badge": badge_text,
                     "pinned": False,
-                    "icon": self._icon_for(api, name),
                     "description": descriptions.get(name, ""),
                     "places": places_by_plugin.get(name, []),
                 }
             )
-        targets = self._targets(api)
+        icons = {}
+        for row in rows:
+            plugin = row["plugin"]
+            if plugin not in icons:
+                icons[plugin] = self._icon_for(api, plugin)
+            row["icon"] = icons[plugin]
+        for old in list(self._icons):
+            if not icons.get(old):
+                del self._icons[old]
+        targets = self._targets(api, grouped)
         return {
             "entries": rows,
             "count": sum(not row.get("searchOnly") for row in rows),
@@ -558,11 +559,11 @@ class PluginHubPage(WebUIPage):
         self.refresh()
         return {"ok": True}
 
-    def _targets(self, api: dict) -> list[dict]:
+    def _targets(self, api: dict, grouped: dict | None = None) -> list[dict]:
         try:
             factory = caps_for("plugin.read", plugin=_PLUGIN, surface="ui")
             reader = factory() if callable(factory) else None
-            return editable_entries(api, reader) if isinstance(reader, dict) else []
+            return editable_entries(api, reader, grouped) if isinstance(reader, dict) else []
         except Exception:
             return []
 
@@ -590,17 +591,20 @@ class PluginHubPage(WebUIPage):
         self.refresh()
 
     def _subscribe_events(self) -> None:
+        pool = pool_for(_PLUGIN, surface="ui")
+        if pool is None or "ui.events" not in pool:
+            return
         try:
-            factory = caps_for("ui.events", plugin=_PLUGIN, surface="ui")
-            events = factory() if callable(factory) else None
-            subscribe = events.get("subscribe") if isinstance(events, dict) else None
-            if callable(subscribe):
-                subscribe(EV_PLUGIN_ENTRIES_CHANGED, self._on_entries_changed)
-                subscribe(EV_THEME_CHANGED, self._on_theme_changed)
-                subscribe("plugin.edit_draft_created", self._on_edit_draft_created)
-                self._events = events
+            # 相同插件可以关闭再打开多个页面，订阅只活到本页销毁。
+            self._events = pool.branch("ui.events", owner=self)
+            subscribe = self._events["ui.events"]()["subscribe"]
+            subscribe(EV_PLUGIN_ENTRIES_CHANGED, self._on_entries_changed)
+            subscribe(EV_THEME_CHANGED, self._on_theme_changed)
+            subscribe("plugin.edit_draft_created", self._on_edit_draft_created)
         except Exception:
-            self._events = None
+            if self._events is not None:
+                self._events.close()
+                self._events = None
 
     def _on_edit_draft_created(self, payload) -> None:
         folder = payload.get("folder")
@@ -628,7 +632,7 @@ class PluginHubPage(WebUIPage):
         return next(
             (
                 e
-                for e in self._entries(api, include_market=include_market)
+                for e in self._entries(self._grouped(api), include_market=include_market)
                 if e.get("key") == key and (not kind or e.get("kind") == kind)
             ),
             None,

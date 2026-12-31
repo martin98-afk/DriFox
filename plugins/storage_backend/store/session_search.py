@@ -15,33 +15,64 @@ from .serde import deserialize
 _SEARCH_BLOCK = 16 * 1024
 
 
-def _find_folded(text: str, needle: str) -> int:
-    """在折叠后的文本中定位首个命中，长日志按块处理并保留跨块匹配。"""
-    block = _SEARCH_BLOCK
-    offset = 0
-    tail = ""
-    for start in range(0, len(text), block):
-        part = tail + text[start : start + block].casefold()
-        pos = part.find(needle)
-        if pos >= 0:
-            return offset + pos
-        # ß 等字符折叠后会扩展，偏移与重叠长度均以折叠后的字符数计算。
-        tail = part[1 - len(needle) :] if len(needle) > 1 else ""
-        offset += len(part) - len(tail)
-    return -1
+def _source_index(text: str, offset: int) -> int:
+    """把命中块中的折叠字符定位到原字符，例如 ss 的两位都映射到 ß。"""
+    left, right = 0, min(len(text), offset + 1)
+    while right - left > 1:
+        middle = (left + right) // 2
+        width = len(text[left:middle].casefold())
+        if offset < width:
+            right = middle
+        else:
+            left = middle
+            offset -= width
+    return left
+
+
+def _find_folded(text: str, needle: str) -> tuple[int, int, int] | None:
+    """返回折叠后的偏移和原文区间。每块额外读取足以覆盖跨界匹配的原字符。"""
+    size = len(needle)
+    if len(text) <= _SEARCH_BLOCK or not size:
+        raw = text
+        folded = text.casefold()
+        pos = folded.find(needle)
+        if pos < 0:
+            return None
+        offset = start = 0
+    else:
+        if text.isascii():
+            if not needle.isascii() or size > len(text):
+                return None
+            if needle.lower() == needle.upper():
+                pos = text.find(needle)
+                return (pos, pos, pos + size) if pos >= 0 else None
+        block = max(_SEARCH_BLOCK, 4 * size)
+        offset = 0
+        for start in range(0, len(text), block):
+            raw = text[start : start + block + size - 1]
+            folded = raw.casefold()
+            pos = folded.find(needle)
+            if pos >= 0:
+                break
+            # 排除与下一块重叠的部分。折叠扩展按实际字符数累计，保持 match_offset 契约。
+            offset += block if len(folded) == len(raw) else len(folded) - len(raw[block:].casefold())
+        else:
+            return None
+    if len(folded) == len(raw) or not size:
+        return offset + pos, start + pos, start + pos + size
+    first = start + _source_index(raw, pos)
+    last = start + _source_index(raw, pos + size - 1)
+    return offset + pos, first, last + 1
 
 
 def make_hit(sid: str, index: int, message_id: str | None, msg: dict, needle: str) -> dict | None:
     text = message_log.searchable_text(msg.get("content"))
-    # ASCII 的整段折叠已有快速路径。超长查询也整段查找，避免块间重叠过大。
-    if len(text) <= _SEARCH_BLOCK or text.isascii() or len(needle) > _SEARCH_BLOCK // 4:
-        offset = text.casefold().find(needle)
-    else:
-        offset = _find_folded(text, needle)
-    if offset < 0:
+    match = _find_folded(text, needle)
+    if match is None:
         return None
-    start = max(0, offset - 80)
-    end = min(len(text), offset + len(needle) + 120)
+    offset, first, stop = match
+    start = max(0, first - 80)
+    end = min(len(text), stop + 120)
     return {
         "session_id": sid,
         "message_index": index,
@@ -123,6 +154,8 @@ def _latest(conn, sid, raw, keys, streaming, needle, cancelled, *, tail=None):
     if not head:
         messages = deserialize(raw) or []
         for index in islice(range(len(messages) - 1, -1, -1), tail):
+            if cancelled():
+                return None
             msg = messages[index]
             if isinstance(msg, dict) and (hit := make_hit(sid, index, None, msg, needle)):
                 hit["message_id"] = message_log.stable_message_id(index, message_log.digest(msg))
@@ -184,13 +217,29 @@ def _collect(conn, needle, candidates, limit, cancelled, live, hits, *, tail=Non
     return results
 
 
+def _scoped_rows(conn, needle, wanted, rows):
+    # 稀有词直接遍历。若大量候选都不在请求范围内，改为让 SQLite 过滤。
+    # 已读过的部分可能再次返回，调用方以摘要集合或位图去重。
+    outside = 0
+    for row in rows:
+        yield row
+        if row[0] not in wanted:
+            outside += 1
+            if outside == 128:
+                yield from message_log.search_candidates(conn, needle, session_ids=wanted)
+                return
+
+
 def _search(conn, needle, ids, limit, cancelled):
     wanted = set(ids)
     live = {row[0] for row in conn.execute("SELECT DISTINCT session_id FROM session_stream_parts")}
     scan = {row[0] for row in conn.execute("SELECT session_id FROM session_search_pending")}
     hits: dict[str, set[bytes] | bytearray] = {}
     prefix_budget = 256  # 每份 8 KiB，单次搜索最多 2 MiB，超出后仍可反向扫描。
-    for n, (sid, key) in enumerate(message_log.search_candidates(conn, needle), 1):
+    rows = message_log.search_candidates(conn, needle)
+    if len(wanted) <= 8:
+        rows = _scoped_rows(conn, needle, wanted, rows)
+    for n, (sid, key) in enumerate(rows, 1):
         if n == 512:
             # 高频词优先核对前 limit 个会话的尾部，全部命中才能提前结束。
             top = ids[:limit]

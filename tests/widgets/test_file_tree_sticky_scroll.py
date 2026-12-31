@@ -610,8 +610,12 @@ class TestBackgroundAlignment:
 
 
 class TestWheelForwarding:
-    def test_wheel_reaches_viewport(self, tree, monkeypatch):
+    def test_wheel_reaches_viewport(self, tree, qtbot):
         """吸顶条盖住视口顶部：不转发滚轮，鼠标停在这里就滚不动树"""
+        from plugins.qt_frontend.utils.scroll_tuning import ensure_wheel_filter
+
+        # 应用守卫会在第一次滚轮事件中安装过滤器，先安装再观察，避免监听顺序依赖。
+        assert ensure_wheel_filter(tree.view) is not None
         received = []
         spy = _WheelSpy(received)
         tree.view.viewport().installEventFilter(spy)
@@ -628,8 +632,11 @@ class TestWheelForwarding:
             Qt.NoScrollPhase,
             False,
         )
+        bar = tree.view.verticalScrollBar()
+        initial = bar.value()
         tree.overlay.wheelEvent(ev)
-        assert received, "滚轮事件必须投递到 viewport（install_fast_wheel 装在那里）"
+        assert len(received) == 1, "滚轮事件必须恰好投递到 viewport 一次"
+        qtbot.waitUntil(lambda: bar.value() > initial)
 
     def test_wheel_not_swallowed_when_no_viewport(self, tree):
         """viewport 缺失时不能崩，且事件要放行"""

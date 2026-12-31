@@ -6,6 +6,7 @@ from unittest.mock import Mock
 from plugins.session_backend.core.conversation.chat_session import ChatSession
 from plugins.qt_frontend import main_widget
 from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
+from tests.main_window_source import method_module
 
 
 class _Host:
@@ -21,8 +22,9 @@ def test_each_key_saves_draft_but_only_rescans_changed_messages(qtbot, monkeypat
     host.session_manager = SimpleNamespace(get_current_session=lambda: session)
     host._current_session_id = session.session_id
     host._current_project = "demo"
-    scan = Mock(wraps=main_widget.is_session_empty)
-    monkeypatch.setattr(main_widget, "is_session_empty", scan)
+    drafts = method_module("_input_draft_key")
+    scan = Mock(wraps=drafts.is_session_empty)
+    monkeypatch.setattr(drafts, "is_session_empty", scan)
     editor = SendableTextEdit()
     qtbot.addWidget(editor)
     editor.draftTextChanged.connect(host._on_input_draft_text_changed)

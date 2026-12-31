@@ -22,7 +22,6 @@ from loguru import logger
 
 from ...dependencies import activity_api
 handoff_content_from_message = activity_api.handoff_content_from_message
-from .subagent_quote import is_pending_mail
 from .message_content import (
     _is_hook_message,
     consolidate_messages,
@@ -98,6 +97,8 @@ class ChatSession:
         self.originating_project: str = ""
         # 临时会话标记：临时对话页内新建的会话不落盘、不进历史
         self.is_temp: bool = False
+        # 本轮是否逐批回传工具结果，仅供执行时使用，不持久化。
+        self.checkpoint_tools: bool = False
         # 仅当前空白草稿有效，首次保存后以历史库中的 pinned 为准。
         self.pin_on_first_save: bool = False
         self.sidebar_section_draft: str = ""
@@ -144,12 +145,8 @@ class ChatSession:
 
     @messages.setter
     def messages(self, value: Optional[List[Dict]]) -> None:
-        # [TLS] 旧列表的 consolidate 投影登记失效：各线程下次入口自清，
-        # 防 worker TLS 钉住已替换的消息体（单会话可达数十 MB）。getattr 防御
-        # __init__ 首次赋值（self._messages 尚不存在）。
-        old = getattr(self, "_messages", None)
-        if old:
-            invalidate_consolidate_cache(old, release=True)
+        if hasattr(self, "_messages"):
+            self._discard_message_caches()
         self._messages = value or []
         self._messages_released = False
         # [PERF T33] 赋值路径统一失效（覆盖 set_messages 之外的直写点，
@@ -188,7 +185,9 @@ class ChatSession:
             self._reload_messages()
 
     def _discard_message_caches(self) -> None:
-        """会话退出管理器时只解除派生缓存的引用，外部仍可继续使用原消息。"""
+        """完整替换或释放后，旧列表的增量游标和首问判断都已失效。"""
+        self.__dict__.pop("_provider_backfill_upto", None)
+        self.__dict__.pop("_has_user_message_cached", None)
         if self._messages:
             invalidate_consolidate_cache(self._messages, release=True)
         self._send_prep_cache = None
@@ -269,11 +268,8 @@ class ChatSession:
         return owned
 
     def get_context_messages(self) -> List[Dict[str, str]]:
-        messages = consolidate_messages(self.messages, owner=self)
-        # 预处理与来信可能并发。占位既不能提前进请求，也不能占用 worker 的投递号。
-        if any(is_pending_mail(m) or m.get("_interject_pending") for m in messages):
-            return [m for m in messages if not is_pending_mail(m) and not m.get("_interject_pending")]
-        return messages
+        # 待消费的插话和子代理来信仍需持久化，但不能提前发给模型。
+        return consolidate_messages(self.messages, owner=self, exclude_pending=True)
 
     def set_messages(self, messages: List[Dict], preserve_compaction: bool = False):
         # 赋值经 property setter，已自带 bump_messages_version（T33）
@@ -381,11 +377,13 @@ class ChatSession:
 
     def _update_timestamp(self):
         self.last_updated = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self.message_count = len(self.messages)
-        # 增量模式下避免每次 append 都遍历全量消息算 token；
-        # context_usage 在 save 时由持久化层统一计算
-        if self.context_usage == 0 and self.messages:
-            self.context_usage = base_tokens.count_messages_tokens(self.messages)
+        messages = self.messages
+        self.message_count = len(messages)
+        # 后续追加的用量在保存时统一计算，清空时立即解除旧估算。
+        if not messages:
+            self.context_usage = 0
+        elif self.context_usage == 0:
+            self.context_usage = base_tokens.count_messages_tokens(messages)
 
     def set_topic_summary(self, summary: str):
         self.topic_summary = summary
@@ -438,7 +436,9 @@ class ChatSession:
         return self.messages[-count:] if self.messages else []
 
     def clear(self):
-        self.messages.clear()
+        # 清空无需把已经释放的历史重新读回，也不能让工作线程继续缓存旧正文。
+        self._discard_message_caches()
+        self._messages.clear()
         self._messages_released = False
         self.bump_messages_version()
         self.topic_summary = ""

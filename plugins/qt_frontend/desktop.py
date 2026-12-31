@@ -27,7 +27,10 @@ def _startup_stderr_write(line: str) -> None:
     """P3 底层直写（守卫见上）。供壳前打点与 main() 内 _smark 共用。"""
     if not _startup_stderr_enabled():
         return
-    os.write(2, line.encode("utf-8", "replace"))
+    try:
+        os.write(2, line.encode("utf-8", "replace"))
+    except OSError:
+        pass  # 启动器已关闭管道时仍能进入桌面
 
 def _startup_mark_stderr(label: str) -> None:
     global _SM_SEG
@@ -117,7 +120,7 @@ except Exception:
 #                         此前完全未兜，与本轮稳定性直接相关）
 # _deferred_startup 内不再重复定义（合并为同一函数，行为一致：打日志、不退进程）。
 import threading
-import traceback as _exc_tb
+import traceback
 
 from loguru import logger as _hook_logger
 
@@ -142,17 +145,15 @@ def _pyqt_exception_hook(exc_type, exc_val, exc_tb):
                 fault(node.tb_frame.f_locals.get("self"), exc_type.__name__)
         except Exception:
             _hook_logger.exception("撤回异常视图失败")
-        _hook_logger.error("".join(_exc_tb.format_exception(exc_type, exc_val, tb)))
+        _hook_logger.error("".join(traceback.format_exception(exc_type, exc_val, tb)))
         return
     try:
-        import threading as _th_mod
-
-        _main_tid = _th_mod.main_thread().ident
-        _frame = sys._current_frames().get(_main_tid)
+        _main_tid = threading.main_thread().ident
+        _frame = sys._current_frames().get(_main_tid) if _main_tid is not None else None
         if _frame is not None:
             _hook_logger.error(
                 "[no-tb] traceback 缺失（C 层异常），主线程当前栈:\n"
-                + "".join(_exc_tb.format_stack(_frame))
+                + "".join(traceback.format_stack(_frame))
             )
         else:
             _hook_logger.error("[no-tb] traceback 缺失且无法获取主线程栈")
@@ -172,7 +173,7 @@ def _unraisable_hook(unraisable):
 def _threading_excepthook_hook(args):
     thread_name = args.thread.name if args.thread is not None else "?"
     _hook_logger.error(f"[ThreadUnhandledException] {args.exc_type.__name__}: {args.exc_value} in thread {thread_name}")
-    _hook_logger.error("".join(_exc_tb.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
+    _hook_logger.error("".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
 
 
 def _install_global_exception_hooks() -> None:
@@ -254,16 +255,14 @@ def main(*, runtime, instance="Drifox"):
 
     # 启动分段打点：壳前各段（巨型 import / 主窗口构造）历史上有累计 ~3s
     # 的无日志空窗，逐段 DEBUG 打点便于定位后续优化目标（行为零变更）
-    import time as _sm_time
-
     # [PERF PROBE] 探针句柄：main() 内一次性取得，供 _smark 同步分段耗时。
     # 导入失败（诊断设施不得阻断启动）时降级为 None，_smark 静默跳过。
     try:
         from .dependencies import perf_probe
     except Exception:  # noqa: BLE001
-        _perf_probe = None
+        perf_probe = None
 
-    _sm_seg = _sm_time.perf_counter()
+    _sm_seg = time.perf_counter()
 
     def _smark(label: str, level: str = "debug") -> None:
         """启动分段打点。
@@ -273,7 +272,7 @@ def main(*, runtime, instance="Drifox"):
         无需开 DEBUG。
         """
         nonlocal _sm_seg
-        _now = _sm_time.perf_counter()
+        _now = time.perf_counter()
         msg = f"[StartupMark] {label} 耗时 {(_now - _sm_seg) * 1000:.0f}ms"
         # [MEM] 附真实物理占用（源码运行默认开，DRIFOX_STARTUP_PROBE=0 可关）。
         # 局部 import：_smark 的定义早于 main() 内的探针导入；诊断绝不能阻断启动。
@@ -308,13 +307,13 @@ def main(*, runtime, instance="Drifox"):
 
     # DPI 缩放设置
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_EnableHighDpiScaling)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_UseHighDpiPixmaps)
     # Qt 窗口的 OpenGL 属性在 QApplication 构造前生效。
     if RENDER_SETTINGS.get("use_open_gles", True):
-        QApplication.setAttribute(Qt.AA_UseOpenGLES)
+        QApplication.setAttribute(Qt.ApplicationAttribute.AA_UseOpenGLES)
     if RENDER_SETTINGS.get("share_gl_contexts", True):
-        QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+        QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
 
     # 创建应用 — 尽早创建 QApplication，让 Qt 事件循环尽快就绪
     app = QApplication(sys.argv)
@@ -381,8 +380,7 @@ def main(*, runtime, instance="Drifox"):
 
     # 🐕 主线程阻塞看门狗：后台线程在阻塞持续期抓主线程栈，指名「让帧后等待」
     # 类警告背后的真正占用者（心跳 QTimer 阻塞期不跳，主线程自证不可能）。
-    # 仓库版（源码运行）默认开启；打包版默认关闭：200ms 心跳 QTimer + 50ms
-    # 监控线程是常驻开销，生产环境不做观测。打包版排障时 DRIFOX_WATCHDOG=1 强开。
+    # 仓库版（源码运行）默认开启，打包版排障时 DRIFOX_WATCHDOG=1 强开。
     _watchdog_packaged = getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS")
     _watchdog_forced = os.environ.get("DRIFOX_WATCHDOG", "").strip().lower() in ("1", "true", "on", "yes")
     if not _watchdog_packaged or _watchdog_forced:
@@ -437,19 +435,8 @@ def main(*, runtime, instance="Drifox"):
     # 补齐 ⌘⌫/⌘⌦/⌃K/⌥⌦（按视觉行，软换行一致）。详见 plugins/qt_frontend/utils/mac_text_keys.py。
     from .utils.mac_text_keys import install_guard as _install_mac_text_keys
     _install_mac_text_keys(app)
-    # [T24] openai 资源预导入**不**在此处启动：预热线程会与主线程随后的
-    # main_widget 级联 import 争 Python import 锁，实测拖慢主线程 26%
-    # （首窗就绪 1948ms → 1433ms）。现推迟到首窗就绪之后启动，见 _show_popup
-    # 内 singleShot(0) 处。预热仅影响首次 LLM 调用快慢，晚启动无正确性代价。
 
-    # ========== 延迟启动的非关键 I/O 操作 ==========
-    # 以下操作不阻塞首帧渲染，放到一次性定时器中执行
-
-    # [T24 R4] 日志 + 原生崩溃捕获前置（壳显示后立即执行；幂等）。
-    # 背景：setup_logging / faulthandler 原在 _deferred_startup 中（事件循环后），
-    # 而 T7 把 main_widget 级联 import 移进了 _show_popup —— 壳已显示但 import
-    # 期间（~3s）若崩溃，既无日志也无 dump，构成取证盲窗。现在提前到 tm.show()
-    # 之后立即执行；_deferred_startup 中保留同函数调用（幂等，覆盖其它路径）。
+    # 日志和崩溃捕获在首窗组件加载之前安装，保留独立启动路径的同步兜底。
     _early_forensics_state = {"done": False}
 
     def _prepare_log_files():
@@ -463,8 +450,6 @@ def main(*, runtime, instance="Drifox"):
             # POSIX semaphore 耗尽（Errno 28），setup_logging 抛出后被这里的
             # pass 吞掉 → 应用照常运行但零日志，事后完全无证据可查。
             # 落 stderr（打包版由 bootloader 转发）+ 数据目录留痕。
-            import traceback
-
             _tb = traceback.format_exc()
             sys.stderr.write(f"[EarlyForensics] setup_logging 失败:\n{_tb}\n")
             sys.stderr.flush()
@@ -497,13 +482,11 @@ def main(*, runtime, instance="Drifox"):
         """在事件循环启动后执行的非关键初始化"""
         # 分段计时：本函数整体在主线程串行执行，任一步骤拖慢都会顺延后续步骤
         # （历史上 openai resources 预导入独占 ~4s 无从察觉），逐段打点便于定位
-        import time as _time
-
-        _seg_t = _time.perf_counter()
+        _seg_t = time.perf_counter()
 
         def _mark(label: str) -> None:
             nonlocal _seg_t
-            _now = _time.perf_counter()
+            _now = time.perf_counter()
             logger.debug(f"[DeferredStartup] {label} 耗时 {(_now - _seg_t) * 1000:.0f}ms")
             _seg_t = _now
 
@@ -559,13 +542,11 @@ def main(*, runtime, instance="Drifox"):
                 logger.exception("[DeferredStartup] 备份容量清理失败")
 
         try:
-            import threading
-
-            _bk_t0 = _time.perf_counter()
+            _bk_t0 = time.perf_counter()
             _bk_thread = threading.Thread(target=_cleanup_backups, daemon=True)
             _bk_thread.start()
             logger.debug(
-                f"[DeferredStartup] 备份清理已派发后台线程（派发耗时 {(_time.perf_counter() - _bk_t0) * 1000:.1f}ms）"
+                f"[DeferredStartup] 备份清理已派发后台线程（派发耗时 {(time.perf_counter() - _bk_t0) * 1000:.1f}ms）"
             )
         except Exception:
             logger.exception("[DeferredStartup] 启动备份清理线程失败")
@@ -639,8 +620,6 @@ def main(*, runtime, instance="Drifox"):
                 logger.debug("[DeferredStartup] resolve_context_limit 预热失败（忽略）")
 
         try:
-            import threading
-
             threading.Thread(target=_prewarm_context_limit, daemon=True).start()
         except Exception:
             logger.exception("[DeferredStartup] 启动 context-limit 预热线程失败")
@@ -653,17 +632,16 @@ def main(*, runtime, instance="Drifox"):
             logger.warning("[CrashHandler] DRIFOX_CRASH_TEST=1，3 秒后触发测试性段错误")
             import faulthandler as _fh
 
-            _fh._sigsegv()
+            getattr(_fh, "_sigsegv")()
 
     # 禁用 Qt 的 qFatal 默认行为（abort），改为记录 ERROR 日志
-    from loguru import logger as _logger
     from PyQt5.QtCore import QtMsgType, qInstallMessageHandler
 
     def _qt_message_handler(msg_type, msg_context, msg_text):
         if msg_type == QtMsgType.QtFatalMsg:
-            _logger.error(f"[QtFatal] {msg_text}")
+            logger.error(f"[QtFatal] {msg_text}")
         elif msg_type == QtMsgType.QtCriticalMsg:
-            _logger.error(f"[QtCritical] {msg_text}")
+            logger.error(f"[QtCritical] {msg_text}")
 
     qInstallMessageHandler(_qt_message_handler)
 
@@ -679,41 +657,6 @@ def main(*, runtime, instance="Drifox"):
     from .dependencies import startup_probe
     from .dependencies import base_settings
 
-    # [T24 R2] 二次启动 show 请求的接入口必须在拿到单实例锁后**立即**注册。
-    # 此前注册在 _show_popup 末尾（首窗 add_window 之后）：T7 把 main_widget
-    # 级联 import（~3s）后移到该点之前，窗口期内的二次启动请求会因
-    # show_requested 无接收者而静默丢弃（用户感知：双击图标无反应）。
-    # 现在改为：锁即注册；窗口未就绪时先记 pending，首窗就绪后补激活。
-    _show_window_state: dict = {"window": None, "wanted": False}
-
-    def _activate_window(window):
-        """激活窗口：显示 + 置前 + 还原"""
-        window.show()
-        window.activateWindow()
-        window.raise_()
-        if window.isMinimized():
-            window.showNormal()
-
-    def _on_show_requested():
-        """二次启动 show 请求：窗口就绪则激活，未就绪先记 pending（T24 R2）。"""
-        win = _show_window_state["window"]
-        if win is None:
-            _show_window_state["wanted"] = True
-
-            # [T36 P5] pending 超时兜底：首窗构造异常（如渲染环境崩溃）时，
-            # 二次启动请求会一直挂在 wanted 上被静默丢弃 → 用户双击图标无反应。
-            # 30s 后仍未就绪则清 wanted + 告警（对应 T24 R2 的"窗口期"上限）。
-            def _expire_pending() -> None:
-                if _show_window_state["window"] is None and _show_window_state["wanted"]:
-                    _show_window_state["wanted"] = False
-                    logger.warning("[Main] 二次启动 show 请求超时（30s 内首窗未就绪），已放弃")
-
-            QTimer.singleShot(30000, _expire_pending)
-            return
-        if animation is not None:
-            animation.reveal()
-        _activate_window(win)
-
     # 离屏进程的 IPC 名称独立，避免把用户正在使用的窗口唤到前台。
     instance_name = f"Drifox-offscreen-{os.getpid()}" if app.platformName() == "offscreen" else instance
     _guard = single_instance.SingleInstanceGuard(instance_name)
@@ -723,8 +666,11 @@ def main(*, runtime, instance="Drifox"):
         _guard.cleanup()
         return
 
-    # [T24 R2] 锁就绪 → 立即接上 show 请求入口，覆盖后续 import 窗口期
-    _guard.show_requested.connect(_on_show_requested)
+    # 锁就绪后立即接收二次唤起请求，不等首窗模块加载完毕。
+    from .utils.preheat import StartupActivation, StartupReady, run_startup_steps, warm_chat_bytecode
+
+    activation = StartupActivation()
+    _guard.show_requested.connect(activation.request)
 
     # 通过单实例检查后才启动执行进程；重复启动只唤起已经运行的窗口。
     from .dependencies import activate_desktop, stop_desktop
@@ -735,10 +681,11 @@ def main(*, runtime, instance="Drifox"):
         _guard.cleanup()
         raise
 
-    from .utils.preheat import run_startup_steps, warm_chat_bytecode
-
-    chat_bytecode = warm_chat_bytecode()
-    bytecode_deadline = time.monotonic() + 3.0
+    chat_bytecode = StartupReady(app)
+    if warm_chat_bytecode(ready=chat_bytecode) is None:
+        chat_bytecode.set()
+    else:
+        QTimer.singleShot(3000, Qt.TimerType.PreciseTimer, chat_bytecode.set)
     animation = None
     try:
         from .startup_animation import start_animation
@@ -880,9 +827,9 @@ def main(*, runtime, instance="Drifox"):
         # [T29 C1] 关键分界点：壳可见 + 日志/崩溃捕获已就绪（import 盲窗已消除）。
         # info 级别：普通用户日志即可看到「壳可见 → 首窗就绪」的耗时分布。
         _smark("shell_visible_after_logging" if tm.isVisible() else "shell_prepared_after_logging", level="info")
-        from .utils.preheat import open_session_store_async
+        from .utils.preheat import open_session_store_async, run_startup_io, warm_render_imports
 
-        store_ready = threading.Event()
+        store_ready = StartupReady(tm)
 
         def _database_ready():
             if tm._opening_database:
@@ -910,7 +857,7 @@ def main(*, runtime, instance="Drifox"):
                 QMessageBox.Retry | QMessageBox.Close,
                 QMessageBox.Retry,
             )
-            if choice == QMessageBox.Retry:
+            if choice == QMessageBox.Retry and tm._opening_database:
                 _open_database()
             else:
                 app.quit()
@@ -919,24 +866,18 @@ def main(*, runtime, instance="Drifox"):
 
         # 扫描与渲染准备可与存储并行。数据库重试只放行同一条启动序列。
         _smark("import_services", level="info")
-        from .utils.preheat import warm_render_imports
+        render_ready = StartupReady(tm)
+        run_startup_io(tm, warm_render_imports, render_ready.set, render_ready.set, name="render-imports")
+        run_startup_steps(tm, _prepare_shell_modules(render_ready, store_ready), lambda: _complete_shell(tm))
 
-        # 与插件发现重叠。后台只装载不依赖 Qt 的解析模块，控件仍由 GUI 线程创建。
-        worker = threading.Thread(target=warm_render_imports, name="render-imports", daemon=True)
-        try:
-            worker.start()
-        except RuntimeError:
-            logger.debug("无法预热渲染模块，沿用同步导入", exc_info=True)
-        run_startup_steps(tm, _prepare_shell_modules(worker, store_ready), lambda: _complete_shell(tm))
-
-    def _prepare_shell_modules(worker, store_ready):
-        yield from runtime.steps(store_ready.is_set)
-        while not store_ready.is_set():
-            yield 8
+    def _prepare_shell_modules(render_ready, store_ready):
+        yield from runtime.steps(store_ready)
+        if not store_ready():
+            yield store_ready.when_ready
         _smark("app_services_start")
         # 慢磁盘下继续派发事件，不在 GUI 线程等待另一个线程的导入锁。
-        while worker.is_alive():
-            yield 4
+        if not render_ready():
+            yield render_ready.when_ready
         # 保持消息卡和侧栏的加载次序，在每个耗时模块之后检查同一时间片。
         yield None
         from .widgets import card_render_core  # noqa: F401
@@ -964,21 +905,16 @@ def main(*, runtime, instance="Drifox"):
             return
         tm.complete_construction()
         _smark("tab_manager_complete")
-        QTimer.singleShot(0, lambda: _prepare_chat(tm))
-
-    def _prepare_chat(tm):
-        if not tm._opening_database:
-            return
-        if chat_bytecode is not None and chat_bytecode.is_alive() and time.monotonic() < bytecode_deadline:
-            QTimer.singleShot(8, lambda: _prepare_chat(tm))
-            return
-        from .utils.preheat import preheat_process_level
-
-        preheat_process_level()
-        _smark("preheat_process")
         run_startup_steps(tm, _prepare_chat_widgets(), lambda: _import_chat(tm))
 
     def _prepare_chat_widgets():
+        if not chat_bytecode():
+            yield chat_bytecode.when_ready
+        from .utils.preheat import preheat_process_level
+
+        preheat_process_level(store_ready=True)
+        _smark("preheat_process")
+        yield None
         # 首窗必经的控件按原导入顺序分批加载，类定义和后续构造都留在 GUI 线程。
         from .widgets import bottom_input_area  # noqa: F401
 
@@ -1054,32 +990,15 @@ def main(*, runtime, instance="Drifox"):
 
         # 首窗就绪后在后台准备插件和技能索引，首次展示直接复用结果。
         # MCP 传输 SDK 由连接线程按需加载，未启用服务器时无需预热。
-        def _preload_heavy_imports():
+        def _preload_indexes():
             # 服务商与上下文已由启动序列加载，窗口只通知宿主准备首屏之后的索引。
             try:
                 runtime.prepare_indexes()
             except Exception:
                 logger.exception("[Startup] skills 索引预热失败（非致命）")
 
-            # [T11] card_viewers/markdown 级联预热：import 级联下沉后该树退出
-            # 启动路径，首卡渲染（首个 ChatWindow 的 markdown 渲染链）时才冷导入。
-            # 后台线程预填充 sys.modules，首卡渲染时全命中，不把下沉转嫁为首卡卡顿
-            # （照本函数 mcp/skills 预热先例；与主线程 import 在锁上互让，时序上
-            # 预热先跑）。
-            try:
-                from .widgets import card_viewers, webview_pool, history_scene  # noqa: F401
-                import markdown  # noqa: F401
-            except Exception:
-                logger.exception("[Startup] card_viewers/markdown 预导入失败（非致命）")
-        QTimer.singleShot(0, lambda: threading.Thread(target=_preload_heavy_imports, daemon=True, name="heavy-import-preload").start())
-        # [T24 R2] 窗口就绪 → 登记到共享状态；若 import 窗口期已有二次启动请求
-        # （_on_show_requested 记了 pending），此处立即补激活，不再静默丢失。
-        _show_window_state["window"] = tm
-        if _show_window_state["wanted"]:
-            if animation is not None:
-                animation.reveal()
-            _show_window_state["wanted"] = False
-            _activate_window(tm)
+        QTimer.singleShot(0, lambda: threading.Thread(target=_preload_indexes, daemon=True, name="heavy-import-preload").start())
+        activation.attach(tm, animation)
         logger.info("DriFox 以 Tab 管理器模式启动（壳先行 + 进程级预热）")
 
         # 延迟检测上次原生崩溃 dump：主窗口就绪 8s 后逐条以 InfoBar 提示，不抢首帧。
@@ -1128,7 +1047,7 @@ def main(*, runtime, instance="Drifox"):
 
     # 在首次会话创建前退出时同样要清理壳窗口。cleanup 会清空单例，重复调用安全。
     def _teardown_unfinished_shell():
-        if _show_window_state["window"] is None:
+        if activation.window is None:
             _teardown_tab_windows()
 
     app.aboutToQuit.connect(_teardown_unfinished_shell)
@@ -1193,7 +1112,7 @@ def main(*, runtime, instance="Drifox"):
 
             icon = AppIcon.SEND.icon(color=QColor("#ffffff"))
             pm = QPixmap(23, 23)
-            pm.fill(Qt.transparent)
+            pm.fill(Qt.GlobalColor.transparent)
             painter = QPainter(pm)
             try:
                 icon.paint(painter, 0, 0, 23, 23)

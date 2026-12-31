@@ -68,3 +68,51 @@ def test_discovery_only_publishes_enabled_unblocked_paths_after_scan(monkeypatch
             steps.close()
         assert finished.wait(5)
         assert prepared == ([] if cancel else [tmp_path / "y"])
+
+
+def test_backend_ready_waits_for_provider_registration(monkeypatch, tmp_path):
+    """模型路由可在就绪回调里立即查表，不能观察到还在构造的注册表。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    from drifox_zero.loaders import service_loader
+    from plugins.extension_host import dependencies
+    from plugins.extension_host.loaders import runtime_component_loader
+    from plugins.extension_host.managers.plugin_manager import PluginManager
+
+    entered, finish, registered, announced = (threading.Event() for _ in range(4))
+    observed = []
+
+    def load():
+        entered.set()
+        if finish.wait(5):
+            registered.set()
+
+    def ready():
+        observed.append(registered.is_set())
+        announced.set()
+
+    pm = Mock()
+    pm.get_enabled_plugins.return_value = []
+    pm.list_plugins.return_value = []
+    monkeypatch.setattr(PluginManager, "get_instance", lambda: pm)
+    monkeypatch.setitem(vars(dependencies), "base_paths", SimpleNamespace(get_app_data_dir=lambda: tmp_path))
+    provider = SimpleNamespace(ensure_loaded=load, is_ready=registered.is_set)
+    monkeypatch.setitem(
+        vars(dependencies),
+        "provider_registry",
+        SimpleNamespace(ProviderRegistry=SimpleNamespace(get_instance=lambda: provider)),
+    )
+    monkeypatch.setattr(tool_preflight, "prepare_startup", lambda paths: None)
+    monkeypatch.setattr(service_loader, "start_services", lambda pm: None)
+    monkeypatch.setattr(runtime_component_loader, "warmup_host_components", lambda: None)
+    runtime = Mock(_agent_manager=None, _stopped_registry=None, _notify_runtime_ready=ready)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        boot = pool.submit(lambda: list(host.PluginHostService._startup_steps(runtime, eager=True)))
+        try:
+            assert entered.wait(2)
+            assert not announced.wait(0.05)
+        finally:
+            finish.set()
+            boot.result(3)
+    assert observed == [True]

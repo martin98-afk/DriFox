@@ -1,73 +1,110 @@
-# -*- coding: utf-8 -*-
-"""项目选择卡片迁入 history-manager 插件 + 浮动卡最小宽度（回归守卫）
+"""现行历史页的项目选择、折叠几何与宿主新建会话链路。保留迁移前回归用例编号。"""
 
-背景（三项改动）：
-1. 历史会话浮动卡（左侧停靠区）被拖窄时内容挤压 → 卡片需要最小宽度下限；
-2. 项目选择卡片（原宿主 TOP 容器卡片）整体迁入 history-manager 插件，成为
-   会话列表上方的可折叠面板，复用 ``ProjectSelectorCardContent``（首行「全部项目」）；
-3. 宿主标题栏项目 icon 点击 → 打开插件并展开面板（经 ``HistoryService`` 入口），
-   项目增删 / 切换 / 导入导出等窗口态操作仍由宿主 MainWidget 实现（插件只转发）。
-
-本文件用静态源码守卫（真实 UI 交互太重，断言源码结构即可防回归）。
-"""
-
+from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from tests.main_window_source import method_module, method_path, method_source
+from tests.widgets.history_web_harness import history as history
 
 _ROOT = Path(__file__).resolve().parents[2]
-_PAGE = _ROOT / "plugins" / "history-manager" / "ui" / "history_page.py"
-_PLUGIN_INIT = _ROOT / "plugins" / "history-manager" / "ui" / "__init__.py"
-_CARD = _ROOT / "plugins" / "history-manager" / "ui" / "project_selector_card.py"
-_MAIN = _ROOT / "plugins" / "qt_frontend" / "main_widget.py"
+_UI = _ROOT / "plugins" / "history-manager" / "ui"
+_PLUGIN_INIT = _UI / "__init__.py"
 _CARDS_MODULE = _ROOT / "plugins" / "qt_frontend" / "widgets" / "modules" / "system_cards_module.py"
+_CSS = (_UI / "view.css").read_text(encoding="utf-8")
+_PROJECT = "回归测试项目"
+_NEW = "button(row('label','recent').querySelector('.label-actions'),'新建会话').click()"
+_NEW_ROW = "button(row('project'),'新建会话').click()"
 
 
-def _read(path: Path) -> str:
+def _read(path):
     return path.read_text(encoding="utf-8")
 
 
-def _load_card_module():
-    """导入插件自包含的项目选择卡片模块（插件目录带连字符，走 import_module）"""
-    from importlib import import_module
+def _menu(history, script):
+    history.js(script)
+    [(method, payload)] = history.js("calls.splice(0)")
+    assert method == "menu"
+    return payload
 
-    return import_module("plugins.history-manager.ui.project_selector_card")
+
+@pytest.fixture
+def tree(history):
+    history.refresh([{"project": _PROJECT, "session_id": str(i), "title": f"聊天{i}"} for i in range(4)])
+    history.js("""
+        const project = row('project');
+        const toggleProject = () => project.querySelector('.project-name').click();
+        const movingHeights = () => movingRows.map(r=>parseFloat(r.node.style['--fold-height']));
+        const fold = () => folds.get(projectKey(project._item.id));
+    """)
+    return history
 
 
 def test_floating_card_declares_min_width():
-    """历史插件卡片声明最小宽度并落到 setMinimumWidth（左侧停靠区拖窄保底）"""
-    src = _read(_PAGE)
-    assert "_CARD_MIN_WIDTH = 240" in src
-    assert "self.setMinimumWidth(_CARD_MIN_WIDTH)" in src
+    """240px 的浮窗下限由分隔条统一分配，嵌入侧栏不受此下限约束。"""
+    from plugins.qt_frontend.widgets import tab_manager_window as tm
+
+    assert tm._LEFT_CARD_MIN_VISIBLE_WIDTH == 240
+    base = tm._COLLAPSED_PANEL_WIDTH + tm._FRAME_PADDING_X
+    window = SimpleNamespace(_splitter=SimpleNamespace(sizes=lambda: [base, 600, 240]))
+    assert tm.TabManagerWindow._left_card_frame_target(window, 450) == base + 240
 
 
-def test_project_panel_reuses_selector_card_with_all_entry():
-    """插件面板复用插件自包含的项目选择卡片，聚合行「全部项目」在面板首行工具条自建"""
-    page = _read(_PAGE)
-    assert "from .project_selector_card import" in page
-    assert "ProjectSelectorCardContent(body)" in page
-    assert 'ProjectItem("全部项目", False, body, is_all_entry=True)' in page
-    assert "collapse_project_selector" in page
-    card = _read(_CARD)
-    assert "allProjectsSelected = pyqtSignal()" in card
-    assert "is_all_entry" in card
+def test_project_panel_reuses_selector_card_with_all_entry(tree):
+    assert "from .history_web_page import HistoryPage" in _read(_PLUGIN_INIT)
+    tree.page.isVisible = lambda: True
+    tree.page.open_project_selector()
+    [(method, menu)] = tree.js("calls.splice(0)")
+    assert method == "menu"
+    assert menu["items"] == [
+        {"label": "全部项目", "checked": True, "index": 0},
+        None,
+        {"label": _PROJECT, "checked": False, "index": 1},
+    ]
+    tree.page.collapse_project_selector()
+    assert tree.js("calls") == []
 
 
 def test_host_no_longer_owns_project_card():
     """宿主不再注册 / 持有项目选择卡片（迁移完成，避免双份 UI）"""
-    main = _read(_MAIN)
-    assert "_project_selector_card_content" not in main
-    assert "self._project_selector_card" not in main
-    assert "self._project_new_edit" not in main
+    for path in {method_path("__init__"), method_path("_open_project_selector_panel")}:
+        source = _read(path)
+        assert "_project_selector_card_content" not in source
+        assert "self._project_selector_card" not in source
+        assert "self._project_new_edit" not in source
     assert "_project_selector_card_content" not in _read(_CARDS_MODULE)
 
 
-def test_host_project_icon_opens_plugin_panel():
-    """标题栏项目 icon 点击 → 打开插件并展开面板（命令入口同样指向新入口）"""
-    main = _read(_MAIN)
-    assert "def _open_project_selector_panel" in main
-    assert "def _collapse_project_selector_panel" in main
-    assert "tm.open_workbench_history()" in main
-    assert "svc.open_project_selector()" in main
-    assert '"project_selector": ("选择项目", self._open_project_selector_panel)' in main
+def test_host_project_icon_opens_plugin_panel(monkeypatch):
+    """运行「选择项目」命令，确保已打开的浮动卡不会被再次切换关闭。"""
+    from plugins.qt_frontend import dependencies
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+
+    manager, service, commands = MagicMock(), MagicMock(), MagicMock()
+    project = method_module("_open_project_selector_panel")
+    monkeypatch.setattr(project.TabManagerWindow, "get_instance", lambda: manager)
+    monkeypatch.setattr(dependencies, "engine_commands", lambda: commands)
+    commands.has_command.return_value = False
+    host = MagicMock(_function_command_handlers={})
+    host._open_project_selector_panel = lambda: OpenAIChatToolWindow._open_project_selector_panel(host)
+    host._history_service.return_value = service
+    OpenAIChatToolWindow._register_system_card_commands(host)
+    registered = {call.kwargs["name"]: call.kwargs["description"] for call in commands.register.call_args_list}
+    assert registered["project_selector"] == "选择项目"
+    select = host._function_command_handlers["project_selector"]
+    service.visible_page.return_value = None
+    select("")
+    manager.open_workbench_history.assert_called_once_with()
+    service.open_project_selector.assert_called_once_with()
+    service.visible_page.return_value = object()
+    select("")
+    manager.open_workbench_history.assert_called_once_with()
+    assert service.open_project_selector.call_count == 2
+    OpenAIChatToolWindow._collapse_project_selector_panel(host)
+    service.collapse_project_selector.assert_called_once_with()
 
 
 def test_close_history_panel_hides_history_floating_card():
@@ -77,8 +114,7 @@ def test_close_history_panel_hides_history_floating_card():
     （工作台页签集合已无 history-manager 页，旧页签切换为 no-op）——本用例
     锁定让位动作走 registry 公开隐藏通道；旧页签切换保留兜底。
     """
-    main = _read(_MAIN)
-    body = main[main.index("def _close_history_panel") : main.index("def _refresh_history_page_if_active")]
+    body = method_source("_close_history_panel")
     assert 'hide_floating_card_globally("history-manager")' in body
     assert "panel.apply_default_landing()" in body
 
@@ -89,474 +125,424 @@ def test_service_exposes_project_panel_entry():
     for name in ("open_project_selector", "collapse_project_selector", "refresh_project_selector_data"):
         assert f"def {name}(self)" in src, f"HistoryService 缺少 {name}"
 
-def test_web_page_provides_set_current_project():
-    """web 历史页须实现宿主切项目时调用的 ``set_current_project``
-
-    宿主 ``_on_project_selected`` / ``_apply_team_project`` /
-    ``_on_history_project_selected`` 三处直接调
-    ``self._history_popup_card.set_current_project(project)``。插件页从 QWidget
-    版换成 Web 版后缺少该方法 → 整条 ``_on_project_selected`` 在「新建会话」
-    之前抛 AttributeError 中断（前端弹「操作未生效，请刷新后重试」，
-    实测 2026-12-15 复现于项目行内「新建会话」按钮）。
-    """
-    web = _read(_ROOT / "plugins" / "history-manager" / "ui" / "history_web_page.py")
-    assert "def set_current_project(self" in web, "web 历史页缺少 set_current_project（宿主切项目链路会中断）"
-    assert "_history_popup_card.set_current_project(" in _read(_MAIN), "宿主切项目调用点消失，守卫需同步更新"
-
-
-def test_sub_tabs_own_first_row():
-    """第一行只有子页签（历史会话 / 归档），项目选择 + 搜索在第二行"""
-    src = _read(_PAGE)
-    assert src.index("行1：子页签（居中，单独一行）") < src.index("行2：项目选择")
-    assert src.index("self._sub_buttons: List[CustomTabButton] = []") < src.index(
-        "self._project_header = _ProjectSelectorHeader(self)"
-    )
-    # 子页签行内不再放导入 / 新建按钮
-    tabs_row = src[src.index("tabs_row.addStretch(1)") : src.index("layout.addLayout(tabs_row)")]
-    assert "self._import_btn" not in tabs_row
-    assert "self._new_session_btn" not in tabs_row
-
-
-def test_import_left_of_new_session_in_filter_row():
-    """第三行右端顺序：导入（左）→ 新建会话（右）"""
-    src = _read(_PAGE)
-    assert 'get_icon("新会话")' in src
-    assert 'self._new_session_btn.setToolTip("新建会话")' in src
-    row = src[src.index("filter_row = QHBoxLayout()") : src.index("layout.addLayout(filter_row)")]
-    assert row.index("filter_row.addWidget(self._import_btn)") < row.index(
-        "filter_row.addWidget(self._new_session_btn)"
-    )
-
-
-def test_filter_row_controls_are_enlarged():
-    """项目选择 / 搜索框 / 按钮整行放大（搜索框 30px 高，折叠头 32px，名称 12px 字号）
-
-    折叠头 32px（原 30px）：容纳 16px 旋转 chevron + 更明显的块面（底色/
-    描边/左侧项目色条），比同行搜索框高 2px 以形成"入口行"的视觉重量。
-    """
-    src = _read(_PAGE)
-    assert "self.setFixedHeight(32)" in src  # 折叠头
-    assert "self._search_input.setFixedHeight(30)" in src
-    assert "self._import_btn.setFixedSize(30, 30)" in src
-    assert "self._new_session_btn.setFixedSize(30, 30)" in src
-    assert "size=22" in src  # 项目 icon
-
-
-def test_project_header_shows_full_name():
-    """折叠头显示完整项目名（不做省略 / 不设宽度上限）"""
-    src = _read(_PAGE)
-    header = src[src.index("class _ProjectSelectorHeader") : src.index("def _history_api")]
-    assert "_ElidedLabel" not in header
-    assert "setMaximumWidth" not in header
-    assert "self._name_label = QLabel(" in header
-
-
-def test_new_session_switches_to_filtered_project():
-    """新建会话：筛选到具体项目（非当前）时切到该项目；全部项目 / 当前项目保持原项目"""
-    src = _read(_PAGE)
-    body = src[src.index("def _on_new_session_clicked") : src.index("def _on_new_project_submitted")]
-    assert "_PROJECT_ALL" in body and "_PROJECT_CURRENT" in body
-    assert 'self._project_action("switch", target)' in body
-    assert 'self._session_action("new")' in body
-
-
-def test_project_row_click_is_filter_only():
-    """项目行点击只做会话筛选：不切窗口项目（否则会连带新建会话）"""
-    src = _read(_PAGE)
-    body = src[src.index("def _on_project_row_selected") : src.index("def _on_all_projects_selected")]
-    assert "_on_project_selected" not in body
-    assert "self._set_tab_filter(project" in body  # 按标签页分桶写筛选记忆
-
-
-def test_panel_expand_takes_full_height():
-    """面板展开时让出会话列表区域，占满切换区高度（不再限高；走交叉动画）
-
-    ★ 面板与列表区同挂 ``_swap_host``、stretch 皆为 1：展开态面板占满 host，
-    收起态列表占满 host。动画期间由 ``setFixedHeight`` 硬控（min=max），
-    stretch 抢不走。
-    """
-    src = _read(_PAGE)
-    assert "_PROJECT_PANEL_MAX_HEIGHT" not in src
-    assert "layout.addWidget(self._swap_host, 1)" in src
-    assert "swap_lay.addWidget(self._project_panel, 1)" in src
-    # 展开/收起走交叉动画
-    body = src[src.index("def _set_project_panel_visible") : src.index("def _sync_list_visibility")]
-    assert "QParallelAnimationGroup" in body
-    assert "_PANEL_EXPAND_MS" in body
-    assert "Animations.motion_enabled()" in body  # 减少动效时直置终值
-
-
-def test_panel_crossfade_total_comes_from_host_height():
-    """★ 交叉总量取「切换区实际高度」，既不是内容高度也不是卡片高度估算
-
-    三条硬约束（各自对应一次实测故障）：
-    1. 按内容 sizeHint 定高 → 项目少时面板只占约 100px，下方一大片空白；
-    2. 按「卡片高度 − 常量行高」估算（旧 ``_available_panel_height``）→
-       行高常量与真实布局脱节，面板比可用区差几像素 → 内容被挤出或留缝；
-    3. 按「面板高 + 列表高」→ **隐藏端不被布局更新、残留上次高度**
-       （实测初始 panel=30 而 shell=626，和 656 远大于可用 626）。
-    """
-    src = _read(_PAGE)
-    assert "_measure_panel_height" not in src
-    assert "_TAB_ROW_H" not in src and "_FILTER_ROW_H" not in src
-    body = src[src.index("def _set_project_panel_visible") : src.index("def _sync_list_visibility")]
-    assert "self._swap_host.height()" in body
-    assert "sizeHint" not in body
-
-
-def test_panel_and_list_swap_via_crossfade():
-    """★ 面板与列表区必须「交叉过渡」，不得「先冻结列表再长面板」
-
-    旧实现在动画第 0 帧就 ``_scroll_area.setVisible(False)``（列表凭空消失）、
-    收起时又在末帧才显示（列表凭空出现）→ 两次硬切，这是展开难看的主因。
-    现在是两端同帧反向缩放：面板 0↔A、列表区 A↔0。
-
-    守恒前提：两端同挂 ``_swap_host`` 且内部 spacing=0 → 隐藏端不吃外层
-    spacing，「面板高 + 列表高」恒等于 host 高度。
-    """
-    src = _read(_PAGE)
-    assert "self._swap_host = QWidget(self)" in src
-    assert "swap_lay.setSpacing(0)" in src
-    body = src[src.index("def _set_project_panel_visible") : src.index("def _sync_list_visibility")]
-    assert "self._cross_driver.set_total(total)" in body
-    assert 'QPropertyAnimation(self._cross_driver, b"value"' in body
-    # 不得再走「冻结列表区」老路
-    assert "self._scroll_area.setVisible(False)" not in body
-
-
-def test_panel_is_clipping_shell_over_fixed_body():
-    """★ 两端都必须是「裁剪外壳 + 钉住内容」两层结构
-
-    若内容直接挂在面板上，逐帧 ``setFixedHeight`` 时面板内 ``QVBoxLayout`` 会
-    **压缩子控件**（内嵌滚动区自带 ``setMinimumHeight(40)``）→ 视觉上「内容被
-    挤扁往中间缩」。故内容挂在 body，动画期间 body 高度钉死、只被外壳裁剪。
-    列表区（``_list_shell`` > ``_list_body``）同构，否则交叉过渡的一侧会重排。
-    """
-    src = _read(_PAGE)
-    assert "self._project_panel_body = body" in src
-    assert "self._list_body = QWidget(self._list_shell)" in src
-    # 动画期间两侧内容体都被钉住（setFixedHeight），而非随外壳收缩
-    body = src[src.index("def _set_project_panel_visible") : src.index("def _sync_list_visibility")]
-    assert "body.setFixedHeight(max(total, 1))" in body  # 展开：面板内容钉终高
-    assert "body.setFixedHeight(max(panel_from, 1))" in body  # 收起：面板内容钉住
-    assert "list_body.setFixedHeight(max(total, 1))" in body  # 列表内容同样钉住
-
-
-def test_panel_height_driver_uses_fixed_height_not_maximum():
-    """★ 动画驱动必须是逐帧 ``setFixedHeight``，不是 ``maximumHeight``
-
-    ``maximumHeight`` 只给父布局一个上限，控件实际高度仍由布局施舍；面板内有
-    最小高度约束的子控件时每帧重排 → 双向收缩。正解是驱动对象逐帧
-    ``setFixedHeight``（与宿主 ``expand_height_mixin._CardHeightDriver`` 同机制）。
-    """
-    src = _read(_PAGE)
-    assert "class _PanelHeightDriver(QObject)" in src
-    driver = src[src.index("class _PanelHeightDriver") : src.index("class _CrossHeightDriver")]
-    assert "setFixedHeight(self._value)" in driver
-    assert "pyqtProperty(int" in driver
-    anim_body = src[src.index("def _set_project_panel_visible") : src.index("def _sync_list_visibility")]
-    assert 'QPropertyAnimation(self._cross_driver, b"value"' in anim_body
-    # 不得用 maximumHeight 属性做动画（docstring 里的对比说明不算）
-    assert 'QPropertyAnimation(self._project_panel, b"maximumHeight")' not in anim_body
-
-
-def test_cross_driver_sets_both_ends_in_one_pass():
-    """★ 两端高度必须由**同一个**驱动互补计算，不能各跑一条动画
-
-    两条独立插值各自取整会累积误差：实测中间帧 411 + 214 = 625，而可用高度是
-    626 → 过渡途中底部露 1px 缝。同一驱动 ``head = v, tail = total − v``
-    = 严格守恒。
-    """
-    src = _read(_PAGE)
-    driver = src[src.index("class _CrossHeightDriver") : src.index("class _TopPadDriver")]
-    assert "self._head.value = head" in driver
-    assert "self._tail.value = max(self._total - head, 0)" in driver
-    assert "def set_total(self, total: int)" in driver
-
-
-def test_panel_anim_interrupt_keeps_height_for_takeover():
-    """动画被打断（快速连点）保留当前高度供反向续接，不跳回 0
-
-    旧实现 stop 后立刻 ``_release_panel_area()`` 补齐终态 → 连点时先跳到终态
-    再从反向起点动（「跳一下再动」）。
-    """
-    src = _read(_PAGE)
-    stop = src[src.index("def _stop_project_panel_anim") : src.index("def _on_project_panel_anim_finished")]
-    assert "group.stop()" in stop
-    assert "self._release_panel_area()" not in stop  # 不再补齐终态（保留高度续接）
-    # 起点从当前可见端的高度续接（隐藏端按 0 计，避免残留旧高度）
-    body = src[src.index("def _set_project_panel_visible") : src.index("def _sync_list_visibility")]
-    assert "self._cross_driver.value = panel_from" in body
-    assert "if panel.isVisible() else 0" in body
-
-
-def test_panel_release_clears_both_min_and_max():
-    """动画终态必须同时放开 min/max（两端都要）
-
-    动画期间走的是 ``setFixedHeight``（min 与 max 被同时收紧）；只放开
-    maximumHeight 的话面板会永久卡死在动画末值高度。
-    """
-    src = _read(_PAGE)
-    release = src[src.index("def _release_panel_area") : src.index("def _stop_project_panel_anim")]
-    assert "w.setMinimumHeight(0)" in release
-    assert "w.setMaximumHeight(_PANEL_H_UNLIMITED)" in release
-    # 两端四个 widget 都要放开（漏掉列表区 → 收起后列表卡在 0 高）
-    for name in ("self._project_panel_body", "self._list_body", "self._project_panel", "self._list_shell"):
-        assert name in release, f"终态漏放开 {name}"
-
-
-def test_project_header_is_visually_prominent():
-    """折叠头视觉强化：左侧项目色条 + 展开态/收起态可辨 + 旋转箭头动画"""
-    src = _read(_PAGE)
-    header = src[src.index("class _HeaderChevron") : src.index("def _history_api")]
-    assert "border-left: 3px solid" in header  # 左侧项目色条
-    assert "BORDER_ACCENT" in header  # 展开/hover 描边强调色
-    assert "CARD_BG" in header or "HOVER_BG_STRONG" in header  # 更实的底色
-    assert "QPropertyAnimation" in header  # 箭头旋转动画
-    assert "bind_theme_qss" in src[: src.index("class _HeaderChevron")] or "bind_theme_qss" in header
-
-
-# ── 真实几何（离屏）：源码守卫挡不住「布局与逐帧 setFixedHeight 打架」 ──
-
-
-def _load_page_module():
-    """按文件路径导入 history_page（插件目录带连字符，不能走普通 import）"""
-    import importlib
-
-    return importlib.import_module("plugins.history-manager.ui.history_page")
-
-
-def test_panel_crossfade_height_is_conserved_and_monotonic(qapp):
-    """展开/收起全程：「面板高 + 列表高」恒等于切换区高度，且高度单调
-
-    这是本文件唯一跑真实布局的用例，覆盖源码断言抓不到的一类回归：
-    - 中间帧高度非单调抖动（布局 stretch 与逐帧 setFixedHeight 互抢）；
-    - 两端各自取整导致的总和掉 1px（过渡途中底部露缝）。
-
-    动画用 ``pause()`` + ``setCurrentTime`` 手动步进，排除真实时钟干扰。
-    """
-    mod = _load_page_module()
-    page = mod.HistoryPage()
-    try:
-        page.resize(300, 700)
-        page.show()
-        qapp.processEvents()
-        total = page._swap_host.height()
-        if total <= 0:  # 无显示环境 / 尚未布局：跳过几何断言
-            return
-        panel, shell = page._project_panel, page._list_shell
-
-        for visible, duration in ((True, mod._PANEL_EXPAND_MS), (False, mod._PANEL_COLLAPSE_MS)):
-            page._set_project_panel_visible(visible)
-            group = page._panel_anim
-            group.pause()
-            prev = None
-            for i in range(13):
-                group.setCurrentTime(int(duration * i / 12))
-                qapp.processEvents()
-                p, s = panel.height(), shell.height()
-                assert p + s == total, f"交叉不守恒：{p} + {s} != {total}"
-                if prev is not None:
-                    assert (p >= prev) if visible else (p <= prev), f"高度非单调：{prev} -> {p}"
-                prev = p
-            group.setCurrentTime(duration)
-            qapp.processEvents()
-        # 收起终态：面板让位、列表区拿回全部高度
-        assert panel.height() == 0
-        assert shell.height() == total
-    finally:
-        page.hide()
-        page.setParent(None)
-        page.deleteLater()
-
-
-def test_project_list_stretch_added_once_not_per_row():
-    """★ 项目列表的末尾弹簧只能加一次（列表重建完成后），不能逐行加
-
-    ``_ensure_item_signals`` 被每个项目行调用（``_attach`` → 每行一次）；
-    若把 ``addStretch(1)`` 写在里面，N 个项目 = N 个弹簧夹在行与行之间，
-    剩余空间被平分 → 历史面板展开后项目行被均匀撒开（首行悬在中部、
-    末行沉底，2026-10-10 实测截图）。弹簧必须在 ``_refresh_project_list``
-    全部行挂完后加一次。
-    """
-    src = _read(_CARD)
-    ensure = src[src.index("def _ensure_item_signals") : src.index("def _on_project_item_clicked")]
-    assert "addStretch" not in ensure
-    refresh = src[src.index("def _refresh_project_list") : src.index("def _ensure_item_signals")]
-    assert refresh.count("layout.addStretch(1)") == 1
-
-
-def test_project_row_swaps_archive_btn_for_new_session_and_more():
-    """项目行右侧：旧「归档」单按钮 → 「新建会话 + 更多」按钮组（hover 浮现）
-
-    归档从行内移到「更多」菜单（与右键菜单同构），行内保留高频动作（新建会话）。
-    按钮组整体显隐：QToolButton 是行内子控件，鼠标移上按钮时父行不派发
-    leaveEvent，若按单个按钮显隐会出现「移到按钮上按钮消失」的抖动。
-    """
-    src = _read(_CARD)
-    item_cls = src[src.index("class ProjectItem") : src.index("class ProjectSelectorCardContent")]
-    setup = item_cls[item_cls.index("def _setup_ui") : item_cls.index("def _apply_name_style")]
-    assert "_archive_btn" not in item_cls, "行内归档按钮应已移除"
-    assert 'get_icon("新会话")' in setup
-    assert 'get_icon("更多")' in setup
-    assert "self._row_btns.hide()" in setup
-    # hover 显隐以按钮组为单位，且聚合行除外
-    enter = item_cls[item_cls.index("def enterEvent") : item_cls.index("def leaveEvent")]
-    assert "self._row_btns.show()" in enter
-    assert "_is_all_entry" in enter
-    leave = item_cls[item_cls.index("def leaveEvent") :]
-    assert "self._row_btns.hide()" in leave
-
-
-def test_more_menu_and_context_menu_share_builder():
-    """「更多」按钮菜单与右键菜单同构（同一个 ``_build_project_menu``）"""
-    src = _read(_CARD)
-    assert "def _build_project_menu" in src
-    builder = src[src.index("def _build_project_menu") : src.index("def _show_more_menu")]
-    for label in ("归档此项目", "导出项目压缩包", "打开项目根目录"):
-        assert label in builder, f"菜单缺少「{label}」"
-    assert "def _show_more_menu" in src
-    more = src[src.index("def _show_more_menu") : src.index("def contextMenuEvent")]
-    assert "self._build_project_menu()" in more
-    ctx = src[src.index("def contextMenuEvent") : src.index("def mousePressEvent")]
-    assert "self._build_project_menu()" in ctx
-
-
-def test_row_new_session_targets_row_project():
-    """行内「新建会话」以**行所属项目**为目标（不同于顶部按钮的跟随筛选语义）"""
-    page = _read(_PAGE)
-    assert "newSessionRequested" in page  # 插件页接线
-    card = _read(_CARD)
-    assert "newSessionRequested = pyqtSignal(str)" in card
-    assert "item.newSessionClicked" in card  # 信号在 _ensure_item_signals 里重连
-    body = page[page.index("def _on_row_new_session") : page.index("def _on_new_project_submitted")]
-    assert '_project_action("switch", project_name)' in body
-    assert '_session_action("new")' in body
-    # 项目选择跟随窗口新项目（折叠头/列表/勾选与新项目一致）
-    assert "self.follow_window_project()" in body
-    # 新建会话 = 真切换：隐藏历史会话卡片（与卡片 × 关闭同一 registry 通道）
-    assert "self.closed.emit()" in body
-
-
-def test_row_new_session_hides_history_card(qapp, monkeypatch):
-    """实机：行内「新建会话」→ 切项目 + 项目选择跟随 + 历史卡让位隐藏"""
-    mod = _load_page_module()
-    page = mod.HistoryPage()
-    try:
-        calls = []
-        page._project_action = page._session_action = lambda name, *a: calls.append((name, a))
-        hidden = []
-        page.closed.connect(lambda: hidden.append(True))
-
-        page._on_row_new_session("项目X")
-        # 非当前项目（无活跃窗口 → current 为 None）→ 宿主切项目
-        assert ("switch", ("项目X",)) in calls, calls
-        assert hidden == [True], "新建会话后应隐藏历史会话卡片"
-        # 项目选择跟随窗口项目（筛选记忆清为跟随）
-        assert page._get_tab_filter() == mod._PROJECT_CURRENT
-
-        # 同项目分支：目标 == 窗口当前项目 → 直接新建（不再走宿主切项目）
-        calls.clear()
-        hidden.clear()
-        read = mod._caps
-        monkeypatch.setattr(
-            mod, "_caps", lambda key: {"current": lambda: "项目X"} if key == "project.read" else read(key)
-        )
-        page._on_row_new_session("项目X")
-        assert calls == [("new", ())]
-        assert hidden == [True]
-    finally:
-        page.hide()
-        page.setParent(None)
-        page.deleteLater()
-
-
-def test_top_new_session_hides_history_card(qapp):
-    """实机：顶部「新建会话」→ 新建 + 历史卡让位隐藏（与行内按钮一致）"""
-    mod = _load_page_module()
-    page = mod.HistoryPage()
-    try:
-        calls = []
-        page._session_action = lambda name, *a: calls.append((name, a))
-        hidden = []
-        page.closed.connect(lambda: hidden.append(True))
-
-        page._on_new_session_clicked()
-        assert calls == [("new", ())]
-        assert hidden == [True], "新建会话后应隐藏历史会话卡片"
-    finally:
-        page.hide()
-        page.setParent(None)
-        page.deleteLater()
-
-
-def test_project_row_buttons_real_widget(qapp):
-    """实机：两按钮存在、「更多」菜单含归档项、新建会话信号携带行所属项目名"""
-    ProjectItem = _load_card_module().ProjectItem
-
-    item = ProjectItem("回归测试项目")
-    try:
-        assert item._new_session_btn.toolTip() == "新建会话"
-        assert item._more_btn.toolTip() == "更多"
-        assert not item._row_btns.isVisible(), "静止态按钮组隐藏"
-
-        labels = [a.text() for a in item._build_project_menu().actions()]
-        assert labels == ["归档此项目", "导出项目压缩包"], f"无根目录时菜单项：{labels}"
-
-        item.set_root_dir("D:/tmp/proj")
-        labels = [a.text() for a in item._build_project_menu().actions()]
-        assert labels == ["归档此项目", "导出项目压缩包", "打开项目根目录"], f"有根目录时菜单项：{labels}"
-
-        fired = []
-        item.newSessionClicked.connect(fired.append)
-        item._emit_new_session()
-        assert fired == ["回归测试项目"], "新建会话应携带行所属项目名"
-    finally:
-        item.deleteLater()
-
-
-def test_all_entry_row_has_no_row_buttons(qapp):
-    """聚合行（「全部项目」）无单项目操作：hover 也不浮现按钮组"""
+
+def test_web_page_provides_set_current_project(tree, window, monkeypatch):
+    """显式切项目和团队同步都应通知已聚焦项目的历史页，前者还要能继续新建会话。"""
+    from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+
+    host, _, _ = window
+    host._is_destroyed = False
+    tree.page._filter = "本项目"
+    changed = MagicMock(wraps=tree.page.set_current_project)
+    monkeypatch.setattr(tree.page, "set_current_project", changed)
+    monkeypatch.setattr(tree.page, "refresh", MagicMock())
+    host._on_project_selected(_PROJECT)
+    changed.assert_called_once_with(_PROJECT)
+    assert tree.page._filter == _PROJECT
+    host._create_new_session.assert_called_once_with(close_history=True, project_switch=True)
+    changed.reset_mock()
+    OpenAIChatToolWindow._apply_team_project(host, "团队项目")
+    changed.assert_called_once_with("团队项目")
+    assert tree.page._filter == "团队项目"
+    host._create_new_session.assert_called_once()
+
+
+def test_sub_tabs_own_first_row(tree):
+    """归档切换独占底栏，搜索与筛选留在顶部，新建和导入不挤占切换行。"""
+    assert tree.js("root.children.map(n=>n.className)") == ["tree-head", "search-info", "tree-body list", "tree-foot"]
+    assert tree.js("foot.children.map(b=>b.title)") == ["已归档"]
+    assert tree.js("head.children.slice(1).map(b=>b.title)") == ["按会话状态筛选", "项目纵览", "关闭"]
+    tree.emit("data", tree.page.rpc_switch_tab("archived"))
+    assert tree.js("foot.children.map(b=>b.title)") == ["全部聊天"]
+    assert tree.js("search.querySelector('.hint').textContent") == "搜索归档"
+
+
+def test_import_left_of_new_session_in_filter_row(tree):
+    """项目区左侧菜单保留两种导入，右侧提供新建入口。"""
+    controls = "row('label','projects').querySelector('.label-actions')"
+    assert tree.js(f"{controls}.children.map(n=>n.title)") == ["筛选与整理项目", "新建项目"]
+    menu = _menu(tree, f"{controls}.firstElementChild.click()")
+    assert [item["label"] for item in menu["items"][-2:]] == ["导入项目包…", "导入会话 JSON…"]
+    tree.emit("menu-choice", {"id": menu["id"], "index": menu["items"][-1]["index"]})
+    assert tree.js("calls") == [["import_sessions", {}]]
+    assert tree.js("row('label','recent').querySelector('.label-actions').lastChild.title") == "新建会话"
+
+
+def test_filter_row_controls_are_enlarged(tree):
+    """现行主题给工具按钮、筛选框和整行保留明确的点击区域。"""
+    assert tree.js("rowHeight()") >= 32
+    assert "height: var(--row-height)" in _CSS
+    assert ".tree-head .search input { height: 28px;" in _CSS
+    tool = _CSS.split("#root .tool {", 1)[1].split("}", 1)[0]
+    assert "width: 22px;" in tool and "height: 22px;" in tool
+    assert "flex: none;" in tool
+
+
+def test_project_header_shows_full_name(history):
+    name = "项目名很长但完整保留" * 10
+    history.refresh([{"session_id": "s1", "project": name}])
+    assert history.js("row('project').querySelector('.project-name').title") == name
+    assert history.js("row('project').querySelector('.caption-text').textContent") == name
+    assert history.js("row('project').querySelector('.caption-text').dataset.fade") == ""
+    assert history.js("typeof row('project').onmouseenter") == "function"
+
+
+@pytest.mark.parametrize(
+    ("filtered", "action"), [(_PROJECT, ("switch", _PROJECT)), ("本项目", ("new",)), ("__all__", ("new",))]
+)
+def test_new_session_switches_to_filtered_project(tree, filtered, action):
+    calls = []
+    tree.api["project.read"] = {"current": lambda: "本项目"}
+    tree.api["project.write"] = {"switch": lambda name: calls.append(("switch", name)) or True}
+    tree.api["session.manage"] = {"new": lambda: calls.append(("new",)) or True}
+    tree.emit("data", tree.page.rpc_filter_project(filtered))
+    assert tree.dispatch(_NEW)["ok"]
+    assert calls == [action]
+
+
+def test_project_row_click_is_filter_only(tree):
+    """在项目选择器中筛选只更新视图，不能误切窗口或新建会话。"""
+    menu = _menu(tree, "menu(project,projectChoices())")
+    switch = MagicMock()
+    tree.api["project.write"] = {"switch": switch}
+    tree.api["session.manage"] = {"new": switch}
+    tree.emit("menu-choice", {"id": menu["id"], "index": 1})
+    data = tree.dispatch("void 0")
+    assert data["filter"] == _PROJECT
+    switch.assert_not_called()
+    tree.emit("data", data)
+    assert tree.js("row('label','projects').querySelector('.reset-filter').textContent") == _PROJECT
+
+
+def test_panel_expand_takes_full_height(tree):
+    """选择器在独立浮层显示，不得向下挤压或替换会话列表。"""
+    body = _CSS.split(".tree-body {", 1)[1].split("}", 1)[0]
+    assert all(rule in body for rule in ("flex: 1", "min-height: 0", "overflow: auto"))
+    tree.js("const mounted = nodes()")
+    tree.page.isVisible = lambda: True
+    tree.page.open_project_selector()
+    assert tree.js("calls[0][0]") == "menu"
+    assert tree.js("nodes().length===mounted.length && mounted.every((n,i)=>nodes()[i]===n)")
+
+
+def test_panel_crossfade_total_comes_from_host_height(tree):
+    """虚拟列表切页面时裁剪整个视口，目标高度只取实际可用高度。"""
+    tree.page._preferences["layout"] = "merged"
+    tree.refresh([{"session_id": str(i)} for i in range(150)])
+    assert tree.js("list.isVirtual()")
+    tree.js("""
+        state.motion = true;
+        host.clientHeight = 391;
+        let frame;
+        requestAnimationFrame = callback => {frame=callback;return 1};
+        startTabExpand(list.items,rowHeight());
+        frame(90);
+    """)
+    assert tree.js("tabCurtainView.style.height") == f"{round(391 * 0.75)}px"
+    assert tree.js("tabCurtainView.style.overflow") == "hidden"
+    tree.js("frame(180)")
+    assert tree.js("tabCurtainView === null")
+    assert not tree.js("host.querySelector('.viewport').style.height")
+
+
+def test_panel_and_list_swap_via_crossfade(tree):
+    """项目折叠启动后不瞬间摘掉原列表，最后一帧才移除已折叠成员。"""
+    tree.js("state.motion = true; toggleProject()")
+    assert tree.js("movingHeights()") == [32] * 4
+    tree.js("stepFolds(75)")
+    assert tree.js("movingHeights()") == [32, 0, 0, 0]
+    assert tree.js("nodes().filter(n=>n._item.foldProject).length") == 4
+    tree.js("stepFolds(150)")
+    assert tree.js("nodes().filter(n=>n._item.foldProject).length") == 0
+    assert tree.js("nodes().filter(n=>n._item.zone==='recent').length") == 4
+
+
+def test_panel_is_clipping_shell_over_fixed_body(tree):
+    tree.js("state.motion=true; toggleProject(); stepFolds(37)")
+    assert tree.js("movingHeights().filter(h=>h>0 && h<rowHeight()).length") == 1
+    assert "height: var(--fold-height);" in _CSS and "align-items: flex-start;" in _CSS
+    assert ".list-item[data-folding] > * {" in _CSS
+    children = _CSS.split(".list-item[data-folding] > * {", 1)[1].split("}", 1)[0]
+    assert "height: var(--row-height);" in children
+    assert "overflow: hidden;" in _CSS.split(".tree-body .list-item {", 1)[1].split("}", 1)[0]
+
+
+def test_panel_height_driver_uses_fixed_height_not_maximum(tree):
+    tree.js("state.motion=true; toggleProject(); stepFolds(50)")
+    assert tree.js("movingRows.every(r=>!r.node.style.maxHeight)")
+    assert tree.js("movingHeights()") == pytest.approx([32, 32 * 7 / 9, 0, 0])
+    assert tree.js("movingRows.every(r=>r.node.getAttribute('data-folding')==='')")
+
+
+def test_cross_driver_sets_both_ends_in_one_pass(tree):
+    """用同一进度分配行高，边缘不得逐行取整积累误差。"""
+    tree.js("state.motion=true; toggleProject()")
+    for ms in range(1, 150, 7):
+        tree.js(f"stepFolds({ms})")
+        assert tree.js("movingRows.every(r=>r.project===fold())")
+        assert sum(tree.js("movingHeights()")) == pytest.approx(128 * (1 - ms / 150) ** 2)
+
+
+def test_panel_anim_interrupt_keeps_height_for_takeover(tree):
+    tree.js("state.motion=true; toggleProject(); stepFolds(50)")
+    before = tree.js("fold().value")
+    assert 0 < before < 1
+    assert tree.js("toggleProject(); fold().from") == before
+    assert tree.js("fold().duration") == pytest.approx(150 * (1 - before))
+
+
+def test_panel_release_clears_both_min_and_max(tree):
+    tree.js("state.motion=true; toggleProject(); stepFolds(150); toggleProject(); stepFolds(150)")
+    assert tree.js("movingRows.length === 0 && folds.size === 0")
+    assert tree.js("""nodes().every(n=>!n.style.minHeight && !n.style.maxHeight &&
+        !n.style['--fold-height'] && n.getAttribute('data-folding')===undefined)""")
+    assert tree.js("nodes().filter(n=>n._item.foldProject).length") == 4
+
+
+def test_project_header_is_visually_prominent(tree):
+    assert ".tree-body .project-name { font-weight: 600; }" in _CSS
+    assert ".tree-body .project.pointer-hover { background: var(--hover); }" in _CSS
+    assert "transition: transform var(--dur-hover) var(--ease-hover);" in _CSS
+    assert tree.js("project.querySelector('.folder-glyph').classList.contains('open')")
+    tree.js("toggleProject()")
+    assert tree.js("project.querySelector('.folder-glyph').classList.contains('folded')")
+    assert tree.js("project.querySelector('.project-name').getAttribute('aria-expanded')") == "false"
+    assert tree.js("folds.size") == 0  # 关闭动效应直接落到终值
+
+
+def test_panel_crossfade_height_is_conserved_and_monotonic(tree):
+    """逐帧双向推进实际 Web 动效，展开与收起始终只裁切边界行。"""
+    tree.js("state.motion=true")
+    for opening in (False, True):
+        tree.js("toggleProject()")
+        previous = 0 if opening else 128
+        for frame in range(13):
+            tree.js(f"stepFolds({150 * frame / 12})")
+            heights = tree.js("""nodes().filter(n=>n._item.foldProject)
+                .map(n=>parseFloat(n.style['--fold-height'] ?? rowHeight()))""")
+            total = sum(heights)
+            assert total >= previous if opening else total <= previous
+            assert sum(0 < h < 32 for h in heights) <= 1
+            progress = 1 - (1 - frame / 12) ** 2
+            assert total == pytest.approx(128 * (progress if opening else 1 - progress))
+            previous = total
+        assert tree.js("nodes().filter(n=>n._item.foldProject).length") == (4 if opening else 0)
+
+
+def test_project_list_stretch_added_once_not_per_row(tree, qtbot):
+    """离屏显示实际 Qt 选择器。过滤前后行距一致，列表和面板同时收放。"""
     from PyQt5.QtCore import QPoint
-    from PyQt5.QtGui import QEnterEvent
 
-    ProjectItem = _load_card_module().ProjectItem
+    menus = import_module("plugins.history-manager.ui.tree_menu")
+    entries = [{"label": f"项目{i:02}", "index": i} for i in range(20)]
+    popup = menus.build_menu(tree.page, entries)
+    assert isinstance(popup, menus.PickerPopup)
+    popup._anchor = QPoint(5, 5)
+    popup._reposition()
+    popup.show()
+    qtbot.waitUntil(popup.isVisible)
+    height = popup.height()
+    owner = tree.page.geometry()
+    for i in range(9):
+        rect = popup.list.visualItemRect(popup.list.item(i))
+        assert rect.top() == i * popup._row_height
+        assert rect.height() == popup._row_height
+    popup.search.setText("项目03")
+    assert popup.list.currentItem().text() == "项目03"
+    assert popup.list.height() == popup._row_height + 2
+    assert popup.height() < height
+    popup.search.clear()
+    assert popup.height() == height
+    assert tree.page.geometry() == owner
+    popup.close()
 
-    all_item = ProjectItem("全部项目", is_all_entry=True)
+
+def test_project_row_swaps_archive_btn_for_new_session_and_more(tree):
+    assert tree.js("project.querySelectorAll('.tool').map(n=>n.title)") == ["更多项目操作", "新建会话"]
+    assert "display: none;" in _CSS.split(".project > .tool {", 1)[1].split("}", 1)[0]
+    assert ".project:hover > .tool," in _CSS and ".project.pointer-hover > .tool," in _CSS
+    assert "display: flex;" in _CSS.split(".project:focus-within > .tool {", 1)[1].split("}", 1)[0]
+
+
+def test_more_menu_and_context_menu_share_builder(tree):
+    menu = _menu(tree, "button(project,'更多项目操作').click()")
+    context = _menu(tree, "project.oncontextmenu({clientX:1,clientY:2,preventDefault(){},stopPropagation(){}})")
+    assert menu["items"] == context["items"]
+    labels = [i["label"] for i in menu["items"] if i]
+    assert ("在 Finder 中显示" if tree.js("state.finder") else "打开项目目录") in labels
+    actions = [item["label"] for item in menu["items"][-1]["children"] if item]
+    assert actions == ["复制项目路径", "导出项目包", "归档聊天", "移除项目"]
+
+
+def test_row_new_session_targets_row_project(tree):
+    tree.api["project.read"] = {"current": lambda: "本项目"}
+    tree.api["session.manage"] = {"new": MagicMock()}
+    targets = []
+    tree.api["project.write"] = {"switch": lambda project: targets.append(project) or True}
+    assert tree.dispatch(_NEW_ROW)["ok"]
+    assert targets == [_PROJECT]
+    tree.api["session.manage"]["new"].assert_not_called()
+
+
+@pytest.fixture
+def window(tree, monkeypatch):
+    """驱动真实宿主能力与窗口动作，截断存储写入、窗口创建和工作目录切换。"""
+    from plugins.qt_frontend import main_widget as main
+    from plugins.qt_frontend.capabilities import history_core
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+
+    manager = MagicMock()
+    monkeypatch.setattr(main.TabManagerWindow, "get_instance", lambda: manager)
+    monkeypatch.setattr(method_module("_on_project_selected"), "base_state", MagicMock())
+    registry = MagicMock()
+    monkeypatch.setattr(UIPluginRegistry, "get_instance", lambda: registry)
+    host = MagicMock(
+        _is_streaming=False, _is_temp_scope=False, _current_project="本项目", _history_popup_card=tree.page
+    )
+    host.cfg.enable_tab_manager.value = False
+    host._on_project_selected = lambda name: main.OpenAIChatToolWindow._on_project_selected(host, name)
+    host._new_chat_action = lambda: main.OpenAIChatToolWindow._new_chat_action(host)
+    host._close_history_panel = lambda: main.OpenAIChatToolWindow._close_history_panel(host)
+    host._create_new_session.side_effect = lambda **kwargs: kwargs["close_history"] and host._close_history_panel()
+    tree.api["session.manage"] = history_core._session_manage(host)
+    tree.api["project.write"] = history_core._project_write(host)
+    tree.api["project.read"] = {"current": lambda: host._current_project}
+    return host, manager, registry.hide_floating_card_globally
+
+
+def test_row_new_session_hides_history_card(tree, window):
+    host, manager, hide = window
+    assert tree.dispatch(_NEW_ROW)["ok"]
+    host._create_new_session.assert_called_once_with(close_history=True, project_switch=True)
+    hide.assert_called_once_with("history-manager")
+    assert host._current_project == _PROJECT
+    assert tree.page._filter == tree.web._FILTER_ALL
+    hide.reset_mock()
+    assert tree.dispatch(_NEW_ROW)["ok"]
+    manager.enter_new_chat.assert_called_once_with(temp_scope=False)
+    host._create_new_session.assert_called_once()
+    hide.assert_called_once_with("history-manager")
+
+
+def test_top_new_session_hides_history_card(tree, window):
+    host, manager, hide = window
+    assert tree.dispatch(_NEW)["ok"]
+    manager.enter_new_chat.assert_called_once_with(temp_scope=False)
+    host._create_new_session.assert_not_called()
+    hide.assert_called_once_with("history-manager")
+
+
+def test_project_row_buttons_real_widget(tree, monkeypatch, tmp_path):
+    """从实际菜单选择打开目录。无根目录时提示，有目录时只能打开本行的目录。"""
+    from plugins.qt_frontend import main_widget as main
+    from plugins.qt_frontend.capabilities import history_core
+
+    menus = import_module("plugins.history-manager.ui.tree_menu")
+    host = MagicMock()
+    host._on_open_project_folder = lambda name, path: main.OpenAIChatToolWindow._on_open_project_folder(
+        host, name, path
+    )
+    tree.api["project.write"] = history_core._project_write(host)
+    warning = MagicMock()
+    opening = MagicMock(return_value=True)
+    project = method_module("_on_open_project_folder")
+    monkeypatch.setattr(project.InfoBar, "warning", warning)
+    monkeypatch.setattr(project.QDesktopServices, "openUrl", opening)
+
+    def choose(menu, _point):
+        labels = [a.text() for a in menu.actions()]
+        assert "更多操作" in labels
+        return next(a for a in menu.actions() if a.text() in ("在 Finder 中显示", "打开项目目录"))
+
+    monkeypatch.setattr(menus.QMenu, "exec_", choose)
+    for roots in ({}, {_PROJECT: str(tmp_path)}):
+        host._build_project_root_dir_map.return_value = roots
+        menu = _menu(tree, "button(project,'更多项目操作').click()")
+        tree.page.rpc_menu(**menu)
+        assert tree.dispatch("void 0")["ok"]
+        host._build_project_root_dir_map.assert_called_with([_PROJECT])
+        if not roots:
+            warning.assert_called_once()
+            assert warning.call_args.kwargs["title"] == "未设置项目目录"
+            opening.assert_not_called()
+    opening.assert_called_once()
+    assert Path(opening.call_args.args[0].toLocalFile()) == tmp_path
+    warning.assert_called_once()
+
+
+def test_all_entry_row_has_no_row_buttons(tree):
+    menu = _menu(tree, "menu(project,projectChoices())")
+    assert menu["items"][0] == {"label": "全部项目", "checked": True, "index": 0}
+    tree.emit("menu-choice", {"id": menu["id"], "index": 0})
+    assert tree.js("calls") == [["filter_project", {"value": "__all__"}]]
+    assert not tree.js("!!row('project','全部项目')")
+
+
+def test_panel_takeover_from_mid_animation_does_not_jump(tree):
+    tree.js("state.motion=true; toggleProject(); stepFolds(49)")
+    old = tree.js("movingHeights()")
+    assert 0 < sum(old) < 128
+    tree.js("toggleProject(); stepFolds(0)")
+    assert tree.js("movingHeights()") == pytest.approx(old)
+    tree.js("stepFolds(20)")
+    assert sum(tree.js("movingHeights()")) > sum(old)
+
+
+def test_registered_history_retries_web_view_after_renderer_failure(qapp, monkeypatch):
+    """浮窗与内嵌页共用插件工厂。引擎无法启动时保留同一页面，允许手动重试。"""
+    from PyQt5.QtCore import QCoreApplication, QEvent, pyqtSignal
+    from PyQt5.QtWidgets import QPushButton, QWidget
+
+    from drifox_zero import sdk
+
+    ui = import_module("plugins.history-manager.ui")
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    base = import_module("plugins.history-manager.ui.webui.page")
+
+    class View(QWidget):
+        controlWheel = pyqtSignal()
+        loadFinished = pyqtSignal(bool)
+        renderProcessTerminated = pyqtSignal(int, int)
+
+        def page(self):
+            return self
+
+        def setWebChannel(self, channel):
+            self.channel = channel
+
+        def setHtml(self, document):
+            self.document = document
+
+    registry = MagicMock()
+    monkeypatch.setattr(sdk, "pool_for", lambda **kwargs: {})
+    monkeypatch.setattr(base, "WebView", View)
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(dict))
+    ui.register_ui(registry)
+    floating = registry["ui.slots"].call_args.kwargs
+    service = registry.publish_service.call_args.args[2]
+    assert floating["entry_id"] == "history-manager" and floating["container"] == "left"
+    assert issubclass(floating["widget_class"], web.HistoryPage)
+    page = service.create_page(context={"embedded": True})
     try:
-        all_item.enterEvent(QEnterEvent(QPoint(5, 5), QPoint(5, 5), QPoint(5, 5)))
-        assert not all_item._row_btns.isVisible(), "聚合行不应浮现行内按钮"
+        assert type(page) is floating["widget_class"]
+        assert service.card is page and service.pages() == [page]
+        page.isVisible = lambda: True
+        for _ in range(page._MAX_RECOVERY_ATTEMPTS):
+            view = page.view
+            view.renderProcessTerminated.emit(1, 1)
+            assert page.view is None and page._recovery_timer.isActive()
+            page._recovery_timer.stop()
+            page._retry_view()
+            assert isinstance(page.view, View) and page.view is not view
+        page.view.loadFinished.emit(False)
+        assert page.view is None and page._recovery_placeholder is not None
+        retry = page._recovery_placeholder.findChild(QPushButton)
+        assert retry.text() == "重试"
+        retry.click()
+        assert page._recovery_placeholder is None and page._recovery_attempts == 0
+        assert "function treeRows()" in page.view.document
+        assert service.page is page
     finally:
-        all_item.deleteLater()
-
-
-def test_panel_takeover_from_mid_animation_does_not_jump(qapp):
-    """连点反向：从当前高度续接，不先跳回 0 / 终值再动"""
-    mod = _load_page_module()
-    page = mod.HistoryPage()
-    try:
-        page.resize(300, 700)
-        page.show()
-        qapp.processEvents()
-        total = page._swap_host.height()
-        if total <= 0:
-            return
-        panel = page._project_panel
-
-        page._set_project_panel_visible(True)
-        group = page._panel_anim
-        group.pause()
-        group.setCurrentTime(mod._PANEL_EXPAND_MS // 3)
-        qapp.processEvents()
-        mid = panel.height()
-        assert 0 < mid < total, f"中途高度应在 (0, {total}) 区间，实际 {mid}"
-
-        page._set_project_panel_visible(False)  # 反向接管
-        page._panel_anim.pause()
-        page._panel_anim.setCurrentTime(0)
-        qapp.processEvents()
-        assert abs(panel.height() - mid) <= 1, f"反向起点跳变：{mid} -> {panel.height()}"
-    finally:
-        page.hide()
-        page.setParent(None)
         page.deleteLater()
+        QCoreApplication.sendPostedEvents(page, QEvent.DeferredDelete)
+    assert service.pages() == [] and service.card is None

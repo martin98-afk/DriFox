@@ -877,16 +877,25 @@ def drain_pending_search(conn: Connection, stop: Event | None = None) -> None:
             logger.warning(f"会话 {sid} 索引回填失败，保留分页查询: {exc}")
 
 
-def search_candidates(conn: Connection, query: str):
+def search_candidates(conn: Connection, query: str, *, session_ids: set[str] | None = None):
     """无位置索引只做必要条件筛选，长词均匀取样，最终以原文校验。"""
     needle = query.casefold().replace(chr(0), " ")
     step = max(1, (len(needle) - 2 + 15) // 16)
     grams = dict.fromkeys(needle[i : i + 3] for i in range(0, len(needle) - 2, step))
     match = " AND ".join('"' + word.replace('"', '""') + '"' for word in grams)
+    sql = f"""SELECT k.session_id,k.digest FROM {FTS_TABLE} AS f
+              JOIN session_search_keys AS k ON k.id=f.rowid WHERE {FTS_TABLE} MATCH ?"""
+    if session_ids is None:
+        return conn.execute(sql, (match,))
+    # 小范围高频词查询用覆盖索引确定行号区间。交错写入的其他会话仍须按 ID 过滤。
+    marks = ",".join("?" * len(session_ids))
+    first, last = conn.execute(
+        f"SELECT min(id),max(id) FROM session_search_keys WHERE session_id IN ({marks})", tuple(session_ids)
+    ).fetchone()
+    if first is None:
+        return ()
     return conn.execute(
-        f"""SELECT k.session_id,k.digest FROM {FTS_TABLE} AS f
-            JOIN session_search_keys AS k ON k.id=f.rowid WHERE {FTS_TABLE} MATCH ?""",
-        (match,),
+        f"{sql} AND f.rowid BETWEEN ? AND ? AND k.session_id IN ({marks})", (match, first, last, *session_ids)
     )
 
 

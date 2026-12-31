@@ -1462,6 +1462,9 @@ def test_switch_back_uses_worker_copy_when_messages_updated_still_queued(flow):
         _current_session_messages=round_messages,
         _response_content_blocks=[{"type": "text", "text": "最终正文"}],
         _get_reasoning_content=lambda: "当前思考",
+        message_turn_id="active-card",
+        model_name="active-model",
+        model_config_id="active-config",
     )
     engine_a.get_current_worker = lambda: worker
 
@@ -1470,6 +1473,7 @@ def test_switch_back_uses_worker_copy_when_messages_updated_still_queued(flow):
     qtbot.wait(120)
     card = mw._current_assistant_card
     assert card is not None
+    assert card._turn_id == "active-card" and card.model_name == "active-model"
     types = _block_types(card)
     assert types.count("tool_result") == 2, f"队列窗口工具完成框丢失: {types}"
     assert types.count("reasoning") >= 2, f"队列窗口思考完成框丢失: {types}"

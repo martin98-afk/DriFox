@@ -93,6 +93,11 @@ def _visible(entry, denied, in_team, allow=None):
     )
 
 
+def _discovery_reader(api):
+    """旧版只读面仍可用 list 构建索引。完整参数始终按实际候选单独读取。"""
+    return api["discovery"] if "discovery" in api else api["list"]
+
+
 @lru_cache(maxsize=1)
 def _alias_index(read, version):
     """缓存本代的名称映射，绝不缓存权限、注册项或定义。"""
@@ -133,10 +138,9 @@ def _exact_local(api, names, denied, in_team, allow):
     if not missing:
         return found
 
-    read = api["list"]
     version = api["version"] if "version" in api else None
     if get and callable(version):
-        index = _alias_index(read, version())
+        index = _alias_index(_discovery_reader(api), version())
         matches = {}
         for key in missing:
             targets = index.get(key, ())
@@ -144,7 +148,7 @@ def _exact_local(api, names, denied, in_team, allow):
                 matches[target] = None
         candidates = (get(name) for name in matches)
     else:
-        candidates = read()
+        candidates = api["list"]()
     aliases = {}
     for entry in candidates:
         if entry is None:
@@ -177,19 +181,22 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
     from drifox_zero.sdk import CapabilityIndex
 
     api = _tool_api("read")
-    read = api["list"] if api else lambda: []
     version = api["version"] if api and "version" in api else None
     get = api["get"] if api and "get" in api else None
     if callable(version) and get:
-        local = CapabilityIndex.local(read, version())
+        local = CapabilityIndex.local(_discovery_reader(api), version())
     else:
-        entries = {entry.name: entry for entry in read()}
+        entries = {entry.name: entry for entry in api["list"]()} if api else {}
         get = entries.get
         local = CapabilityIndex.from_entries(entries.values())
 
-    def allowed(name):
-        entry = get(name)
-        return entry is not None and _visible(entry, denied, in_team, ctx.get("allow_deferred"))
+    summary = api["discovery"] if api and "discovery" in api else get
+
+    def lookup(name, *, full=False):
+        entry = (get if full else summary)(name)
+        if entry is not None and _visible(entry, denied, in_team, ctx.get("allow_deferred")):
+            return entry
+        return None
 
     rows = []
     items = {}
@@ -222,7 +229,7 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
         rows.append((kind, name, tuple(a for a in aliases if isinstance(a, str)), group, desc[:512]))
         items[kind, name] = {"function": {"name": name, "description": desc[:160]}, "_route": route}
 
-    if allowed("skill"):
+    if lookup("skill"):
         try:
             from drifox_zero.sdk import get_local_skills
 
@@ -241,7 +248,7 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
             logger.debug(f"[tool_search] 技能目录暂不可用: {type(exc).__name__}")
 
     pool = ctx.get("capabilities") or {}
-    if allowed("subagent") and "subagent_list" not in denied and "agent.read" in pool:
+    if lookup("subagent") and "subagent_list" not in denied and "agent.read" in pool:
         try:
             manager = pool["agent.read"]
             for agent in manager.list_subagents(include_hidden=False) if manager else ():
@@ -258,7 +265,7 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
 
     # 待连接服务的旧工具名和摘要只参与召回，不返回参数、旧描述或连接配置。
     mcp = (ctx.get("services") or {}).get("mcp")
-    if discover and mcp is not None and "mcp" not in denied and allowed("mcp_manage"):
+    if discover and mcp is not None and "mcp" not in denied and lookup("mcp_manage"):
         try:
             status = getattr(mcp, "get_discovery_status", None) or mcp.get_status
             for row in status():
@@ -278,18 +285,17 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
                 add("service", name, metadata, "MCP 服务", "", route)
         except Exception as exc:
             logger.debug(f"[tool_search] 待连接服务目录暂不可用: {type(exc).__name__}")
-    return local, CapabilityIndex.dynamic(tuple(rows)), get, items
+    return local, CapabilityIndex.dynamic(tuple(rows)), lookup, items
 
 
 def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, size, *, leaders=None):
-    local, dynamic, get, items = _search_sources(ctx, schemas, denied, in_team, discover)
+    local, dynamic, lookup, items = _search_sources(ctx, schemas, denied, in_team, discover)
 
     def visible(key):
         kind, name = key
         if kind != "tool":
             return key in items
-        entry = get(name)
-        return entry is not None and _visible(entry, denied, in_team, ctx.get("allow_deferred"))
+        return lookup(name) is not None
 
     # 只按本次查询和当前目录匹配，不读历史、发起模型请求或记录选择。
     rankings = []
@@ -315,8 +321,9 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
                     leading = False
                     continue
                 if kind == "tool":
-                    entry = get(name)
-                    if entry is None or not _visible(entry, denied, in_team, ctx.get("allow_deferred")):
+                    # 跳过的页和探测下一页只需复核可见性，不复制完整参数树。
+                    entry = lookup(name, full=start <= len(seen) < start + size)
+                    if entry is None:
                         continue
                     schema = entry.schema
                 else:
@@ -510,8 +517,9 @@ def _mcp_server_of(name: str) -> str:
 
 def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1, in_team=False, allow=None) -> str:
     """mode=list：列出全部可用工具名录（分组 + 名称 + 一句话描述，不含参数）。"""
-    _api = _tool_api("read")
-    entries = [r for r in (_api["list"]() if _api else []) if _visible(r, denied, in_team, allow)]
+    api = _tool_api("read")
+    rows = _discovery_reader(api)() if api else ()
+    entries = [r for r in rows if _visible(r, denied, in_team, allow)]
     mcp_schemas = (
         []
         if "mcp" in denied

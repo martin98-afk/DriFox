@@ -10,6 +10,16 @@ from ._source_snapshot import unpack_source
 
 
 def _imports(tree, package):
+    writers = set()
+    if package.endswith(".services"):
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Attribute)
+                and node.value.func.attr == "local_interfaces"
+            ):
+                writers.update(target.id for target in node.targets if isinstance(target, ast.Name))
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -24,6 +34,14 @@ def _imports(tree, package):
                 }:
                     raise ValueError("无法确认间接导入的边界")
                 yield f"{base}.{alias.name}"
+        elif writers and isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in writers:
+            from drifox_zero.capabilities.contributions import local_module_path
+
+            if len(node.args) < 2 or not isinstance(node.args[1], ast.Constant):
+                raise ValueError("模块接口需要字面量相对路径")
+            target = resolve_name(local_module_path(node.args[1].value), package)
+            yield target.rpartition(".")[0]
+            yield target
         elif isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) in {
             "__import__",
             "import_module",

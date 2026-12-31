@@ -17,12 +17,6 @@ TeamManager 用 tmp_path 隔离真实 teams 目录。
 """
 
 from types import MethodType, SimpleNamespace
-from unittest.mock import MagicMock
-
-import pytest
-
-from plugins.tool_backend.team import team_manager as tm_mod
-
 
 
 def _drop_mail(tm, window_id, mail_id="mail_1", status="pending"):
@@ -171,9 +165,7 @@ class TestTeamMailLockRelease:
         mail_id = _drop_mail(team_manager, "win_02")
         # 拦截兜底 QTimer（避免测试排队执行 guard）
         with patch.object(QTimer, "singleShot"):
-            fake._process_team_task(
-                {"id": mail_id, "body": "任务内容", "from_agent": "alice", "from_window": "win_01"}
-            )
+            fake._process_team_task({"id": mail_id, "body": "任务内容", "from_agent": "alice", "from_window": "win_01"})
 
         assert fake._team_processing is True, "正常进入流式时锁应保持（流式结束释放）"
         mails = team_manager.get_mailbox_mails("win_02")
@@ -271,20 +263,16 @@ class TestTaskStreamFinishedFinalize:
 class TestCloseEventSyncsTeamMail:
     def test_close_event_calls_sync_team_mail_on_stop(self):
         """closeEvent 方法体必须调用 _sync_team_mail_on_stop（流式中关闭不卡 running）"""
-        from pathlib import Path
+        import ast
 
-        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
-        text = src.read_text(encoding="utf-8")
-        start = text.find("    def closeEvent(self, event):")
-        assert start >= 0
-        body_end = len(text)
-        for probe in ("\n    def ", "\n    class "):
-            idx = text.find(probe, start + 10)
-            if idx >= 0:
-                body_end = min(body_end, idx)
-        body = text[start:body_end]
-        assert "_sync_team_mail_on_stop" in body, "closeEvent 未调用 _sync_team_mail_on_stop（Bug5）"
-        # 收尾必须发生在停 watcher 之前（否则邮箱目录被移除后收尾丢失事件语义）
-        assert body.find("_sync_team_mail_on_stop") < body.find("_stop_team_watcher"), (
-            "收尾应在停 watcher 之前执行"
+        from tests.main_window_source import method_node
+
+        calls = sorted(
+            (node.lineno, node.func.attr)
+            for node in ast.walk(method_node("closeEvent"))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        )
+        names = [name for _, name in calls]
+        assert names.index("_sync_team_mail_on_stop") < names.index("_stop_team_watcher"), (
+            "关闭时必须先结束邮件处理，再停 watcher"
         )

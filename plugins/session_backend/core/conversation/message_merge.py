@@ -71,36 +71,37 @@ def worker_message_key(message: Dict[str, Any]):
     return None
 
 
-def worker_message_fingerprint(message: Dict[str, Any]):
-    """为没有稳定 ID 的消息生成可比较指纹。
+_Fingerprint = bytes | str | tuple[str | None, str | None, bytes]
 
-    前台会补写助手耗时，以及用户和助手的身份。切到后台后 worker
-    快照可能没有这些字段，匹配时忽略，合并时再保留会话侧的值。
-    """
+
+def worker_message_fingerprint(message: Dict[str, Any]) -> _Fingerprint:
+    """无稳定 ID 的消息忽略前台补写的身份、耗时和规范化补入的空参数。"""
+    role = message.get("role")
+    comparable = dict(message)
+    if role in ("assistant", "user"):
+        comparable.pop("_identity", None)
+        if role == "assistant":
+            comparable.pop("elapsed", None)
+        elif comparable.get("params") == {}:
+            comparable.pop("params", None)
+    # 字符串不可变，可直接比较原文，不必为每条历史回复和推理再分配 UTF-8 副本。
+    # SQLite 重载后 str 子类会变回原生 str。绕开插件自定义的显示转换和哈希。
+    content = str.__str__(comparable.pop("content")) if isinstance(comparable.get("content"), str) else None
+    reasoning = (
+        str.__str__(comparable.pop("reasoning_content"))
+        if isinstance(comparable.get("reasoning_content"), str)
+        else None
+    )
     try:
-        # ChatSession.normalize_message 会为普通 user 补上 params={}，
-        # worker 快照可能没有该键。比较时只忽略这个规范化无关差异。
-        role = message.get("role")
-        strip_params = role == "user" and message.get("params") == {}
-        strip_elapsed = role == "assistant" and "elapsed" in message
-        strip_identity = "_identity" in message and role in ("assistant", "user")
-        if strip_params or strip_elapsed or strip_identity or type(message) is not dict:
-            comparable = dict(message)
-            if strip_params:
-                comparable.pop("params", None)
-            if strip_elapsed:
-                comparable.pop("elapsed", None)
-            if strip_identity:
-                comparable.pop("_identity", None)
-        else:
-            comparable = message
-        return orjson.dumps(comparable, option=orjson.OPT_SORT_KEYS)
-    except Exception:
-        return repr(message)
+        extra = orjson.dumps(comparable, option=orjson.OPT_SORT_KEYS)
+    except TypeError:
+        # 插件的非 JSON 元数据也要遵守同样的字段过滤规则。
+        return repr((content, reasoning, comparable))
+    return (content, reasoning, extra) if content is not None or reasoning is not None else extra
 
 
 def merge_worker_messages(
-    worker_messages: List[Dict[str, Any]], current_messages: List[Dict[str, Any]]
+    worker_messages: List[Dict[str, Any]], current_messages: List[Dict[str, Any]] | None
 ) -> List[Dict[str, Any]]:
     """合并 worker 快照与快照期间已写入会话的消息。
 
@@ -111,39 +112,35 @@ def merge_worker_messages(
     匹配到同一条助手或用户消息时，保留会话侧已记录的身份，补回助手缺失的
     整轮耗时，避免续轮或后台落盘覆盖历史页脚。
     """
-    incoming = list(worker_messages or [])
-    current = list(current_messages or [])
-    if not incoming:
-        return current
+    merged = list(worker_messages or ())
+    current = list(current_messages or ())
+    if not merged or not current:
+        return merged or current
 
-    if not current:
-        return incoming
-
-    incoming_keys = {}
-    # 重复 ID 取最后一项。无 ID 的匹配按需前进，只为错位的消息保留指纹。
-    for index, message in enumerate(incoming):
+    # 已有稳定 ID 的消息只走索引，不能把图片附件再序列化进无 ID 消息的错位表。
+    keyed: dict[tuple[str, str], int | None] = {}
+    candidates = []
+    for index, message in enumerate(merged):
         if (key := worker_message_key(message)) is not None:
-            incoming_keys[key] = index
+            keyed[key] = index
+        elif isinstance(message, dict) and (message.get("role") in ("user", "assistant") or message.get("_partial")):
+            candidates.append(index)
 
-    remaining = enumerate(incoming)
-    skipped: dict[bytes | str, int | deque[int]] = {}
+    remaining = iter(candidates)
+    skipped: dict[_Fingerprint, int | deque[int]] = {}
 
-    def find_slot(target: bytes | str) -> int | None:
-        slots = skipped.get(target)
-        if isinstance(slots, int):
-            del skipped[target]
-            return slots
-        if slots is not None:
+    def find_slot(target: _Fingerprint) -> int | None:
+        # 顺序一致时不计算长文本哈希。错位时按出现顺序逐个消费相同的消息。
+        if skipped and (slots := skipped.get(target)) is not None:
+            if isinstance(slots, int):
+                del skipped[target]
+                return slots
             index = slots.popleft()
             if not slots:
                 del skipped[target]
             return index
-        for index, candidate in remaining:
-            if not isinstance(candidate, dict):
-                continue
-            if candidate.get("role") not in ("user", "assistant") and not candidate.get("_partial"):
-                continue
-            fingerprint = worker_message_fingerprint(candidate)
+        for index in remaining:
+            fingerprint = worker_message_fingerprint(merged[index])
             if fingerprint == target:
                 return index
             # orjson 短结果也可能持有数 KiB 缓冲区，仅在需要驻留时复制。
@@ -151,6 +148,8 @@ def merge_worker_messages(
             if previous is None:
                 if isinstance(fingerprint, bytes):
                     fingerprint = memoryview(fingerprint).tobytes()
+                elif isinstance(fingerprint, tuple):
+                    fingerprint = (fingerprint[0], fingerprint[1], memoryview(fingerprint[2]).tobytes())
                 skipped[fingerprint] = index
             elif isinstance(previous, int):
                 skipped[fingerprint] = deque((previous, index))
@@ -158,28 +157,27 @@ def merge_worker_messages(
                 previous.append(index)
         return None
 
-    incoming_max_ts = max_message_ts_ms(incoming)
-    worker_has_reply = _worker_has_reply_after_latest_user(incoming)
-    merged = list(incoming)
-    appended_keys = set(incoming_keys)
+    incoming_max_ts = max_message_ts_ms(merged)
+    worker_has_reply = _worker_has_reply_after_latest_user(merged)
 
     for message in current:
         if not isinstance(message, dict):
             continue
         key = worker_message_key(message)
-        if key is not None and key in appended_keys:
+        if key is not None and key in keyed:
+            index = keyed[key]
+            if index is None:  # 本次合并已追加的并发输入
+                continue
             # 答复可能在工作线程取得消息副本后才确认。保持回执单向推进，不修改 worker 原件。
             mail = message.get("_subagent_mail")
-            if isinstance(mail, dict) and key in incoming_keys:
-                index = incoming_keys[key]
+            if isinstance(mail, dict):
                 received = merged[index].get("_subagent_mail")
                 if not isinstance(received, dict):
                     merged[index] = {**merged[index], "_subagent_mail": {**mail, "pending": False}}
                 elif mail.get("answered") and not received.get("answered"):
                     merged[index] = {**merged[index], "_subagent_mail": {**received, "answered": True}}
             # 插话确认以 worker 正文为准，只补回窗口记录的发送者，不能带回 pending 标记。
-            if key[0] == "turn" and key in incoming_keys and (identity := message.get("_identity")):
-                index = incoming_keys[key]
+            if key[0] == "turn" and (identity := message.get("_identity")):
                 if not merged[index].get("_identity"):
                     merged[index] = {**merged[index], "_identity": identity}
             continue
@@ -187,13 +185,13 @@ def merge_worker_messages(
         role = message.get("role")
         if role not in ("user", "assistant") and not message.get("_partial"):
             continue
-        matched_index = find_slot(worker_message_fingerprint(message))
+        matched_index = find_slot(worker_message_fingerprint(message)) if key is None else None
         if matched_index is not None:
             # 没有稳定 ID 的历史消息按出现次数匹配。这样两条正文相同
             # 的独立用户消息不会因为同一个 fallback key 被吞掉。
             is_assistant = role == "assistant"
             if is_assistant or (role == "user" and message.get("_identity")):
-                matched = incoming[matched_index]
+                matched = merged[matched_index]
                 meta = {}
                 elapsed = message.get("elapsed") if is_assistant else None
                 if elapsed is not None and matched.get("elapsed") is None:
@@ -220,10 +218,8 @@ def merge_worker_messages(
 
         if not keep:
             continue
-        if key is not None and key in appended_keys:
-            continue
         merged.append(message)
         if key is not None:
-            appended_keys.add(key)
+            keyed[key] = None
 
     return merged

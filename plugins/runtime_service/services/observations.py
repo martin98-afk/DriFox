@@ -2,7 +2,6 @@
 
 from collections import OrderedDict
 from collections.abc import Callable
-from copy import deepcopy
 from hashlib import sha256
 from threading import RLock
 from time import monotonic
@@ -51,6 +50,8 @@ def _empty(driver) -> dict[str, Any]:
             results_at_send=0,
             prior_output_tokens=0,
             last_request_tokens=0,
+            measured_input_tokens=0,
+            request_output_tokens=0,
             limit=0,
             output_tokens=0,
             timed_tokens=0,
@@ -64,10 +65,19 @@ def _empty(driver) -> dict[str, Any]:
     )
 
 
+def _copy_row(row):
+    # 只有这三组是可变容器，其余字段和组内值均为标量。
+    return dict(
+        row, context=row["context"].copy(), evidence=row["evidence"].copy(), permissions=row["permissions"].copy()
+    )
+
+
 class Turn:
     def __init__(self, store, key, driver, temporary):
         self.store, self.key, self.temporary = store, key, temporary
         self.started = monotonic()
+        self._next_usage = 0.0
+        self._live_ms = 0.0
         self.row = _empty(driver)
         self.pending = {}
         self.supplement: Callable[[], dict | None] | None = None
@@ -75,9 +85,16 @@ class Turn:
 
     def snapshot(self):
         with self.lock:
-            data = deepcopy(self.row)
+            data = _copy_row(self.row)
             if data["status"] == "running":
                 data["elapsed_ms"] = round((monotonic() - self.started) * 1000)
+                # 流中只在副本合并，assistant 到达后才把本次请求记入累计值。
+                ctx = data["context"]
+                if ctx.get("request_output_tokens"):
+                    ctx["output_tokens"] = ctx["prior_output_tokens"] + ctx["request_output_tokens"]
+                if self._live_ms:
+                    ctx["timed_tokens"] += ctx["request_output_tokens"]
+                    ctx["generation_ms"] += self._live_ms
             return data
 
     def request(self, estimated_input=0, limit=0):
@@ -85,7 +102,9 @@ class Turn:
             ctx = self.row["context"]
             self.row["revision"] += 1
             self.pending = {}
+            self._next_usage = self._live_ms = 0.0
             ctx.update(
+                request_output_tokens=0,
                 sends=ctx["sends"] + 1,
                 results_at_send=self.row["evidence"]["results"],
                 prior_output_tokens=ctx["output_tokens"],
@@ -93,6 +112,32 @@ class Turn:
                 input_is_estimate=True,
                 limit=_positive(limit),
             )
+        self.store.publish(self)
+
+    def stream_usage(self, usage, elapsed_ms, ttft_ms):
+        """透传当前请求的累计用量，密集上报时限制跨进程通知频率。"""
+        prompt = _positive(usage.get("prompt_tokens"))
+        output = _positive(usage.get("completion_tokens"))
+        with self.lock:
+            if self.row["status"] != "running":
+                return
+            ctx = self.row["context"]
+            new_prompt = prompt and (ctx["input_is_estimate"] or ctx["last_request_tokens"] != prompt)
+            new_output = output and ctx["request_output_tokens"] != output
+            if not (new_prompt or new_output):
+                return
+            if new_prompt:
+                ctx.update(last_request_tokens=prompt, measured_input_tokens=prompt, input_is_estimate=False)
+            first = new_output and not ctx["request_output_tokens"]
+            if new_output:
+                ctx["request_output_tokens"] = output
+                self._live_ms = elapsed_ms - ttft_ms if 0 < ttft_ms < elapsed_ms else 0
+                ctx["ttft_ms"] = ctx["ttft_ms"] or _positive(ttft_ms)
+            self.row["revision"] += 1
+            now = monotonic()
+            if not first and not new_prompt and now < self._next_usage:
+                return
+            self._next_usage = now + 0.2
         self.store.publish(self)
 
     def reply(self, result):
@@ -122,6 +167,10 @@ class Turn:
             prompt = _positive(usage.get("prompt_tokens")) or reply.get("prompt_tokens")
             output = _positive(usage.get("completion_tokens")) or reply.get("completion_tokens")
             estimate = _positive(event.get("estimated_input")) or ctx["last_request_tokens"]
+            ctx["request_output_tokens"] = output or 0
+            self._live_ms = 0.0
+            if prompt:
+                ctx["measured_input_tokens"] = prompt
             ctx["last_request_tokens"] = prompt or estimate
             ctx["input_is_estimate"] = not prompt
             ctx["limit"] = _positive(event.get("limit")) or reply.get("limit") or ctx["limit"]
@@ -170,6 +219,13 @@ class Turn:
                     for key, value in extra[group].items():
                         if not self.row[group][key] and value:
                             self.row[group][key] = value
+            ctx = self.row["context"]
+            # 部分响应被取消时仍保留已收到的 API 用量，不重复累加已落定的请求。
+            if ctx["request_output_tokens"]:
+                ctx["output_tokens"] = ctx["prior_output_tokens"] + ctx["request_output_tokens"]
+                if self._live_ms:
+                    ctx["timed_tokens"] += ctx["request_output_tokens"]
+                    ctx["generation_ms"] += self._live_ms
             self.row["elapsed_ms"] = round((monotonic() - self.started) * 1000)
             self.row["status"] = status
             self.row["revision"] += 1
@@ -212,7 +268,7 @@ class Observations:
             self.recent[turn.key] = row
             if len(self.recent) > 256:
                 self.recent.popitem(last=False)
-        self.publish(turn)
+        self.publish(turn, finished=row)
         if not turn.temporary:
             try:
                 self._archive(*turn.key, save=row)
@@ -232,7 +288,7 @@ class Observations:
             if turn := self.active.get(key):
                 return turn.snapshot()
             if row := self.recent.get(key):
-                return deepcopy(row)
+                return _copy_row(row)
         if row := self._read_archive(*key).get(key[1]):
             return row
         return _provider_metrics(session_id, turn_id)
@@ -277,7 +333,10 @@ class Observations:
 
             def disconnect():
                 with self.lock:
-                    self.listeners.pop(token, None)
+                    if group := self.listeners.get(key):
+                        group.pop(token, None)
+                        if not group:
+                            del self.listeners[key]
 
             scope = ctx.scope
             if isinstance(callback, RemoteCall):
@@ -286,11 +345,12 @@ class Observations:
                 callback.notify = True
                 scope = getattr(callback.check, "scope", None) or scope
             with self.lock:
-                self.listeners[token] = (key, callback, disconnect)
+                group = self.listeners.setdefault(key, {})
+                group[token] = (callback, disconnect)
                 try:
                     stop = scope.on_dispose(disconnect) if scope else disconnect
-                    if token in self.listeners:
-                        self.listeners[token] = (key, callback, stop)
+                    if token in group:
+                        group[token] = (callback, stop)
                     return stop
                 except BaseException:
                     disconnect()
@@ -298,17 +358,32 @@ class Observations:
 
         return subscribe
 
-    def publish(self, turn):
+    def publish(self, turn, *, finished=None):
         with self.lock:
-            targets = [item for item in self.listeners.values() if item[0] == turn.key]
-        for _, callback, stop in targets:
+            group = self.listeners.get(turn.key)
+            if not group:
+                return
+            # 同一消息重新生成后，旧驱动的迟到通知不能覆盖新轮次或断开它的订阅。
+            if finished is None:
+                if self.active.get(turn.key) is not turn:
+                    return
+            elif self.recent.get(turn.key) is not finished:
+                return
+            targets = tuple(group.items())
+            # 先固定版本，避免第一个监听者的重入操作改写后面监听者看到的事件。
+            row = turn.snapshot() if finished is None else finished
+        shared = finished is not None or len(targets) > 1
+        for token, (callback, stop) in targets:
+            # 前面的回调可能在投递中主动退订或卸载整个插件。
+            if token not in group:
+                continue
             try:
-                data = turn.snapshot()
-                callback(data)
-                if data["status"] != "running":
-                    stop()
+                callback(_copy_row(row) if shared else row)
             except Exception:
                 stop()
+            else:
+                if finished is not None:
+                    stop()
 
 
 def _projection(driver, reader, session_id, turn_id):

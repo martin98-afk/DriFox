@@ -20,6 +20,7 @@
           "get_agent_prompt"
         ],
         "level": "low",
+        "style": "value",
         "summary": "读取智能体列表、定义与提示词",
         "surfaces": [
           "tool",
@@ -786,6 +787,46 @@
           "runtime"
         ]
       },
+      "runtime.session.metrics": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "汇总指定会话的运行统计",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "runtime.turn.describe": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "查看轮次所属运行时和状态",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "runtime.turn.metrics": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "按会话和消息轮次读取脱敏统计",
+        "surfaces": [
+          "ui"
+        ]
+      },
+      "runtime.turn.subscribe": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "订阅指定轮次的统计变化",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "secret.read": {
         "flags": [
           "guard"
@@ -884,18 +925,34 @@
             "permission",
             "configure",
             "clear",
-            "close"
+            "close",
+            "rename",
+            "move",
+            "pin",
+            "branch",
+            "truncate",
+            "undo",
+            "interject",
+            "withdraw"
           ],
           "example": "pool[\"session.command\"](\"open\")",
           "examples": {
             "answer": "pool['session.command']('answer', session_id=sid, request_id=rid, call_id=call, answer=text)",
+            "branch": "pool['session.command']('branch', session_id=sid, count=count, expected_seq=seq)",
             "clear": "pool['session.command']('clear', session_id=sid)",
             "close": "pool['session.command']('close', session_id=sid)",
             "configure": "pool['session.command']('configure', session_id=sid, agent=agent)",
+            "interject": "pool['session.command']('interject', session_id=sid, request_id=rid, text=text, turn_id=turn_id)",
+            "move": "pool['session.command']('move', session_id=sid, project=project)",
             "open": "pool['session.command']('open', title='新对话')",
             "permission": "pool['session.command']('permission', session_id=sid, request_id=rid, call_id=call, decision='deny')",
+            "pin": "pool['session.command']('pin', session_id=sid, pinned=True)",
+            "rename": "pool['session.command']('rename', session_id=sid, title='项目进度')",
             "send": "pool['session.command']('send', session_id=sid, text='你好')",
-            "stop": "pool['session.command']('stop', session_id=sid, request_id=rid)"
+            "stop": "pool['session.command']('stop', session_id=sid, request_id=rid)",
+            "truncate": "pool['session.command']('truncate', session_id=sid, count=count, expected_seq=seq)",
+            "undo": "pool['session.command']('undo', session_id=sid, expected_seq=seq)",
+            "withdraw": "pool['session.command']('withdraw', session_id=sid, request_id=rid, text=text, turn_id=turn_id)"
           },
           "signature": "(action, **params)",
           "thread": "Qt 主线程",
@@ -1107,6 +1164,7 @@
         "contract": {
           "example": "pool[\"session.state\"](query=\"protocol\")",
           "examples": {
+            "excerpt": "pool['session.state'](sid, query='excerpt')",
             "options": "pool['session.state'](query='options', provider=provider)",
             "protocol": "pool['session.state'](query='protocol')",
             "sessions": "pool['session.state'](query='sessions')",
@@ -1118,7 +1176,8 @@
             "options",
             "sessions",
             "status",
-            "snapshot"
+            "snapshot",
+            "excerpt"
           ],
           "signature": "(session_id=\"\", *, query=\"snapshot\", provider=\"\")",
           "thread": "Qt 主线程",

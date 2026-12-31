@@ -163,13 +163,16 @@ def _plugin_log(host: Any, ctx: Any):
 
 
 def _cache_purge(host: Any):
-    """清理主程序进程内 LRU 缓存（HTML 渲染 / token 估算 / grep 编译等）。"""
+    """显式释放各工作线程的会话缓存，并通知已安装的前端释放渲染缓存。"""
 
     def purge() -> bool:
         try:
-            from ..infra.memory_governor import _cleanup_global_lru_caches
+            from ..dependencies import appearance
+            from ..infra.token_estimator import clear_session_token_caches
 
-            _cleanup_global_lru_caches()
+            clear_session_token_caches(all_threads=True)
+            if appearance and (clear := getattr(appearance, "clear_render_caches", None)):
+                clear()
             return True
         except Exception as e:
             logger.warning(f"[Capability] 清理进程内缓存失败: {e}")

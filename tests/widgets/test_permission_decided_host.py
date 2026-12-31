@@ -137,14 +137,14 @@ def _make_host(*, delivered=True, raise_exc=False):
 
 
 def _patch_infobar(monkeypatch, host):
-    import plugins.qt_frontend.main_widget as mw
+    from tests.main_window_source import method_module
 
     class _FakeInfoBar:
         @staticmethod
         def warning(title, content, **kwargs):
             host.infobar_log.append((title, content))
 
-    monkeypatch.setattr(mw, "InfoBar", _FakeInfoBar)
+    monkeypatch.setattr(method_module("_notify_permission_decision_lost"), "InfoBar", _FakeInfoBar)
 
 
 # ── 一、决策回传（要求 1：id 自持）──
@@ -478,10 +478,18 @@ def test_hide_all_cards_for_question_includes_permission():
 
 def test_no_text_label_parsing_in_main_widget():
     """权限路径不再产生/消费【label】文本（静默 deny 的根因已消除）"""
-    src = (_REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
-    assert "【允许】" not in src
-    assert "【确认删除】" not in src
-    assert "【本次会话允许】" not in src
+    from tests.main_window_source import method_path
+
+    paths = {_REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"}
+    paths.update(
+        method_path(name)
+        for name in ("_on_permission_approval_requested", "_show_permission_card", "_on_permission_decided")
+    )
+    for path in paths:
+        src = path.read_text(encoding="utf-8")
+        assert "【允许】" not in src
+        assert "【确认删除】" not in src
+        assert "【本次会话允许】" not in src
 
 
 def test_ai_state_question_contract_kept():

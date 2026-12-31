@@ -195,7 +195,8 @@ class GlobalCardController:
         self._card_manager.hide_card(card_id, GLOBAL_WINDOW_ID)
         if card_id in ("provider_picker", "provider_edit"):
             self._release_provider_edit_form()
-        if card_id == "mcp_edit" and getattr(self, "_ability_page", None):
+        if card_id == "mcp_edit":
+            self._release_mcp_edit_form()
             owner = self._ability_owner()
             if owner is not None and owner is not self._settings_popup:
                 owner.reveal()
@@ -959,7 +960,7 @@ class GlobalCardController:
     def _ensure_mcp_edit_card(self):
         """确保 MCP 编辑卡片已创建并注册到全局作用域"""
         if self._mcp_edit_card is not None:
-            return
+            return self._mcp_edit_card
         from .settings.base_settings_card import BaseSettingsCard
 
         self._mcp_edit_card = BaseSettingsCard("MCP 服务器", icon_svg="MCP", parent=self._tab_manager)
@@ -971,116 +972,123 @@ class GlobalCardController:
         mgr = self._card_manager
         mgr.register_card(GLOBAL_WINDOW_ID, ContainerType.TOP, "mcp_edit", self._mcp_edit_card, system_card=True)
         self._global_card_container.add_card("mcp_edit", self._mcp_edit_card)
+        return self._mcp_edit_card
+
+    def _release_mcp_edit_form(self):
+        """关闭或切换编辑对象时只保留外框；旧表单在延迟销毁前不能再保存或关闭新表单。"""
+        form, self._mcp_edit_popup = self._mcp_edit_popup, None
+        if form is None:
+            return
+        form.saved.disconnect(self._on_mcp_edit_saved)
+        form.closed.disconnect(self._on_mcp_edit_closed)
+        form.modeChanged.disconnect(self._refresh_mcp_mode_buttons)
+        shell = self._mcp_edit_card
+        if shell is not None:
+            shell.content_layout.removeWidget(form)
+            shell.clear_save_button()
+            shell.set_mode_buttons([])
+        form.hide()
+        form.deleteLater()
 
     def _show_mcp_add_card(self):
-        """显示添加 MCP 服务器卡片"""
+        self._show_mcp_edit_card("", None)
+
+    def _show_mcp_edit_card(self, name: str, server_data: dict | None):
+        """新增和编辑共用外框，每次都用最新配置构建表单。"""
+        from ...utils.design_tokens import apply_font_size_to_widget
         from .settings.mcp_setting_card import MCPEditCard
 
-        self._ensure_mcp_edit_card()
+        shell = self._ensure_mcp_edit_card()
         self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID)
-        self._mcp_edit_card.set_title("添加 MCP 服务器", icon_svg="MCP")
-        self._mcp_edit_popup = MCPEditCard(server_data=None, parent=self._mcp_edit_card)
-        self._mcp_edit_popup.saved.connect(self._on_mcp_edit_saved)
-        self._mcp_edit_popup.closed.connect(self._on_mcp_edit_closed)
-        while self._mcp_edit_card.content_layout.count():
-            item = self._mcp_edit_card.content_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self._mcp_edit_card.content_layout.addWidget(self._mcp_edit_popup)
-        self._mcp_edit_card.set_save_button_handler(lambda: self._mcp_edit_popup._on_save())
-        self._setup_mcp_edit_mode_buttons()
-        from ...utils.design_tokens import apply_font_size_to_widget
-
-        apply_font_size_to_widget(self._mcp_edit_popup, 14)
+        self._release_mcp_edit_form()
+        shell.set_title("添加 MCP 服务器" if server_data is None else f"编辑: {name}", icon_svg="MCP")
+        data = {} if server_data is None else {**server_data, "name": name}
+        form = self._mcp_edit_popup = MCPEditCard(server_data=data, parent=shell)
+        form.saved.connect(self._on_mcp_edit_saved)
+        form.closed.connect(self._on_mcp_edit_closed)
+        form.modeChanged.connect(self._refresh_mcp_mode_buttons)
+        shell.content_layout.addWidget(form)
+        shell.set_save_button_handler(form._on_save)
+        self._refresh_mcp_mode_buttons(form._json_mode)
+        apply_font_size_to_widget(form, 14)
         self._card_manager.show_card("mcp_edit", GLOBAL_WINDOW_ID)
-
-    def _show_mcp_edit_card(self, name: str, server_data: dict):
-        """显示编辑 MCP 服务器卡片"""
-        from .settings.mcp_setting_card import MCPEditCard
-
-        self._ensure_mcp_edit_card()
-        self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID)
-        self._mcp_edit_card.set_title(f"编辑: {name}", icon_svg="MCP")
-        self._mcp_edit_popup = MCPEditCard(server_data=server_data, parent=self._mcp_edit_card)
-        self._mcp_edit_popup.saved.connect(self._on_mcp_edit_saved)
-        self._mcp_edit_popup.closed.connect(self._on_mcp_edit_closed)
-        while self._mcp_edit_card.content_layout.count():
-            item = self._mcp_edit_card.content_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self._mcp_edit_card.content_layout.addWidget(self._mcp_edit_popup)
-        self._mcp_edit_card.set_save_button_handler(lambda: self._mcp_edit_popup._on_save())
-        self._setup_mcp_edit_mode_buttons()
-        from ...utils.design_tokens import apply_font_size_to_widget
-
-        apply_font_size_to_widget(self._mcp_edit_popup, 14)
-        self._card_manager.show_card("mcp_edit", GLOBAL_WINDOW_ID)
-
-    def _setup_mcp_edit_mode_buttons(self):
-        """设置 MCP 编辑卡头的模式切换按钮"""
-        self._mcp_edit_popup.modeChanged.connect(self._refresh_mcp_mode_buttons)
-        self._refresh_mcp_mode_buttons(self._mcp_edit_popup._json_mode)
 
     def _refresh_mcp_mode_buttons(self, is_json: bool):
         """刷新 MCP 编辑卡头的模式切换按钮状态"""
+        if self._mcp_edit_card is None or self._mcp_edit_popup is None:
+            return
         self._mcp_edit_card.set_mode_buttons(
             [
                 {
                     "label": "表单",
                     "active": not is_json,
-                    "handler": lambda: self._try_toggle_to_form(),
+                    "handler": self._try_toggle_to_form,
                 },
                 {
                     "label": "JSON",
                     "active": is_json,
-                    "handler": lambda: self._try_toggle_to_json(),
+                    "handler": self._try_toggle_to_json,
                 },
             ]
         )
 
     def _try_toggle_to_form(self):
-        if self._mcp_edit_popup and not self._mcp_edit_popup._json_mode:
-            return
-        self._mcp_edit_popup._toggle_mode()
+        if self._mcp_edit_popup and self._mcp_edit_popup._json_mode:
+            self._mcp_edit_popup._toggle_mode()
 
     def _try_toggle_to_json(self):
-        if self._mcp_edit_popup and self._mcp_edit_popup._json_mode:
-            return
-        self._mcp_edit_popup._toggle_mode()
+        if self._mcp_edit_popup and not self._mcp_edit_popup._json_mode:
+            self._mcp_edit_popup._toggle_mode()
 
     def _on_mcp_edit_saved(self, server_data: dict):
         """MCP 编辑保存回调（全局 PluginManager 落盘 + 刷新全局列表）"""
-        self._close_edit_card("mcp_edit")
-        if self._ability_owner() is None:
-            return
-        mcp_card = getattr(self._ability_owner(), "mcpListCard", None)
-        if mcp_card is None:
-            # MCP 页懒态守卫（#35）：编辑卡只能从 MCP 页打开，懒态下本回调
-            # 无从触发；防御时序（进页前收到残留回调）不炸
-            return
         from ...dependencies import mcp_sources
 
-        pm = mcp_sources
-        new_name = server_data.get("name", "")
-        original_name = getattr(self._mcp_edit_popup, "_original_name", None)
-        lookup_name = original_name if original_name else new_name
+        form = self._mcp_edit_popup
+        if form is None:
+            return
+        field = form.jsonEdit if form._json_mode else form.nameEdit
+        mcp_card = getattr(self._ability_owner(), "mcpListCard", None)
+        if mcp_card is None:
+            form._show_error(field, "MCP 列表已关闭，请重新打开后保存")
+            return
 
-        servers = mcp_card._get_servers()
-        is_edit = any(s.get("name") == lookup_name for s in servers)
-        if is_edit:
-            pm.update_mcp_server(lookup_name, server_data)
-        else:
-            pm.add_mcp_server(new_name, server_data)
-
+        original_name, name = form._original_name, server_data.get("name")
+        if not isinstance(name, str) or not name.strip():
+            form._show_error(field, "请输入服务器名称")
+            return
+        try:
+            sources = {server.get("name"): server.get("_source") for server in mcp_card._get_servers()}
+            if name != original_name and name in sources:
+                form._show_error(field, "已存在同名服务器，请换一个名称")
+                return
+            if original_name:
+                # 编辑过程中配置可能被移除，或被另一插件的同名配置替代。
+                source = form._server_data.get("_source")
+                if original_name not in sources or sources[original_name] != source:
+                    form._show_error(field, "服务器来源已变化，请重新打开后编辑")
+                    return
+                if source:
+                    server_data = {**server_data, "_source": source}
+                saved = mcp_sources.update_mcp_server(original_name, server_data)
+            else:
+                saved = mcp_sources.add_mcp_server(name, server_data)
+        except Exception as exc:
+            logger.warning(f"[GlobalCard] MCP 配置保存失败 ({type(exc).__name__})")
+            saved = False
+        if self._mcp_edit_popup is not form:
+            return
+        if saved is False:  # 新增成功返回 None，更新成功返回 True。
+            form._show_error(field, "未能保存 MCP 配置，请检查文件格式和写入权限")
+            return
+        self._close_edit_card("mcp_edit")
         mcp_card._refresh()
         QTimer.singleShot(500, mcp_card.refresh_connections)
 
     def _on_mcp_edit_closed(self):
         """MCP 编辑关闭回调"""
-        self._close_edit_card("mcp_edit")
-        if self._ability_owner() is None:
-            return
         mcp_card = getattr(self._ability_owner(), "mcpListCard", None)
+        self._close_edit_card("mcp_edit")
         if mcp_card is None:
             # MCP 页懒态守卫（#35）：同 _on_mcp_edit_saved
             return

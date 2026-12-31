@@ -30,8 +30,9 @@ def _content_to_text(content: Any, limit: int | None = None) -> str:
     if isinstance(content, str):
         if limit is None:
             return content
-        text = content.strip()
-        return text[:limit] + " …" if len(text) > limit else text
+        if len(content) <= limit:
+            return content.strip()
+        content = [content]
     if not isinstance(content, list):
         return ""
     parts: List[str] = []
@@ -48,21 +49,24 @@ def _content_to_text(content: Any, limit: int | None = None) -> str:
         else:
             continue
         if limit is not None:
+            start = 0
             if not parts:
-                txt = txt.lstrip()
-                if not txt:
+                # 只找起点，不用 lstrip 复制可能长达数 MB 的剩余正文。
+                first = _NONSPACE.search(txt)
+                if first is None:
                     continue
+                start = first.start()
             else:
                 length += 1
             # 只在上限之外确有非空白字符时添加省略号，保留截断位置处的空白。
-            room = max(0, limit - length)
-            if len(txt) > room and _NONSPACE.search(txt, room):
+            end = start + max(0, limit - length)
+            if len(txt) > end and _NONSPACE.search(txt, end):
                 if length <= limit:
-                    parts.append(txt[:room])
+                    parts.append(txt[start:end])
                 return "\n".join(parts) + " …"
             if length > limit:
                 continue
-            txt = txt[:room]
+            txt = txt[start:end]
             length += len(txt)
         parts.append(txt)
     text = "\n".join(parts)
@@ -72,15 +76,20 @@ def _content_to_text(content: Any, limit: int | None = None) -> str:
 def _clip_text(text: str, limit: int) -> str:
     """压成单行并截断到 limit 字符"""
     text = str(text)
-    # 前缀压平后已确定超长时，后缀不可能改变前 limit 个字符。
-    end = 2 * (limit + 1)
-    if limit >= 0 and len(text) > end:
-        prefix = " ".join(text[:end].split())
-        if len(prefix) > limit:
-            return prefix[:limit] + " …"
-    flat = " ".join(text.split())
-    if len(flat) > limit:
-        return flat[:limit] + " …"
+    if len(text) <= limit or limit < 0:
+        flat = " ".join(text.split())
+        return flat[:limit] + " …" if limit < 0 else flat
+    # 按需压平片段，跳过缩进和大段空白，避免 split 为整个命令分配单词列表。
+    flat = ""
+    pos = 0
+    while match := _NONSPACE.search(text, pos):
+        start = match.start()
+        if flat and text[start - 1].isspace():
+            flat += " "
+        pos = start + 2 * (limit + 1)
+        flat += " ".join(text[start:pos].split())
+        if len(flat) > limit:
+            return flat[:limit] + " …"
     return flat
 
 
@@ -106,26 +115,31 @@ def _tool_args_hint(raw: Any) -> str:
     return ""
 
 
-def _summarize_tool_calls(msg: Dict[str, Any]) -> str:
+def _summarize_tool_calls(msg: Dict[str, Any], limit: int = _MAX_SESSION_CHARS) -> str:
     """把一条 assistant 的 tool_calls 压成「[工具] 名称（要点）」一行摘要"""
     calls = msg.get("tool_calls")
     if not isinstance(calls, list):
         return ""
     parts: List[str] = []
+    length = len("[工具] ")
     for tc in calls:
         if not isinstance(tc, dict):
             continue
         function = tc.get("function")
         fn = function if isinstance(function, dict) else {}
-        name = str(fn.get("name") or tc.get("name") or "").strip()
+        name = _content_to_text(str(fn.get("name") or tc.get("name") or ""), limit)
         raw = fn.get("arguments")
         if raw is None:
             raw = tc.get("arguments")
         hint = _tool_args_hint(raw)
-        if name and hint:
-            parts.append(f"{name}（{hint}）")
-        elif name or hint:
-            parts.append(name or hint)
+        if not (name or hint):
+            continue
+        part = f"{name}（{hint}）" if name and hint else name or hint
+        length += len(part) + bool(parts)
+        parts.append(part)
+        # 保留越界的这一项供外层统一裁切，后续并行调用无需解析参数。
+        if length > limit:
+            break
     return "[工具] " + "；".join(parts) if parts else ""
 
 
@@ -141,8 +155,15 @@ def condense_history_session(session: Dict[str, Any]) -> str:
         return ""
     messages = session.get("messages") or []
     lines: List[str] = []
-    total = 0
+    remaining = _MAX_SESSION_CHARS
     rounds = 0
+
+    def append_line(line: str) -> bool:
+        nonlocal remaining
+        remaining -= len(line) + (2 if lines else 0)
+        lines.append(line)
+        return remaining >= 0
+
     for msg in messages:
         if not isinstance(msg, dict):
             continue
@@ -157,25 +178,23 @@ def condense_history_session(session: Dict[str, Any]) -> str:
         text = _content_to_text(msg.get("content"), _MAX_ENTRY_CHARS)
         if text:
             if rounds >= _MAX_ROUNDS:
-                lines.append("…（后续轮次已省略）")
+                append_line("…（后续轮次已省略）")
                 break
             rounds += 1
-            lines.append(f"{speaker}: {text}")
-            total += len(text)
-            if total >= _MAX_SESSION_CHARS:
-                lines.append("…（后续内容已省略）")
+            if not append_line(f"{speaker}: {text}"):
                 break
 
         # 带 tool_calls 的轮次补一行摘要（有正文时跟在正文后）；
         # 工具摘要不占对话轮数上限，仍受整体字符预算约束
-        tool_summary = _summarize_tool_calls(msg) if role == "assistant" and "tool_calls" in msg else ""
-        if tool_summary:
-            lines.append(f"{speaker}: {tool_summary}")
-            total += len(tool_summary)
-            if total >= _MAX_SESSION_CHARS:
-                lines.append("…（后续内容已省略）")
+        if role == "assistant" and "tool_calls" in msg:
+            tool_summary = _summarize_tool_calls(msg, remaining)
+            if tool_summary and not append_line(f"{speaker}: {tool_summary}"):
                 break
-    return "\n\n".join(lines)
+    excerpt = "\n\n".join(lines)
+    if remaining < 0:
+        suffix = "\n\n…（后续内容已省略）"
+        return excerpt[: _MAX_SESSION_CHARS - len(suffix)] + suffix
+    return excerpt
 
 
 class ReferencedContext(str):
@@ -199,6 +218,7 @@ def build_referenced_context(session_ids: List[str]) -> str:
         return ""
     try:
         from ...dependencies import session_io
+
         get_session_storage = session_io.get_session_storage
 
         storage = get_session_storage()

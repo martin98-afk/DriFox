@@ -8,20 +8,22 @@ from tests.core.test_tool_loading import _config, _schemas
 
 
 @pytest.mark.parametrize("final", ["", "\n", "\n\n"])
-@pytest.mark.parametrize("head,tail", [(0, 0), (12, 8), (28, 16), (90, 90)])
+@pytest.mark.parametrize("head,tail", [(0, 0), (0, 8), (12, 0), (1, 1), (12, 8), (28, 16), (90, 90)])
 def test_pruned_lines_match_split_and_join(final, head, tail):
     text = "目录: x\r\n" + "空\n\n文件.py\r\n" * 10 + final
     lines = text.split("\n")
     total = len(lines)
     avg = max(1.0, len(text) / total)
-    first, last = max(3, int(head / avg)), max(2, int(tail / avg))
+    # 显式关闭一侧时不能泄漏该侧内容。正预算仍保留最少 3 条头部和 2 条尾部。
+    first = max(3, int(head / avg)) if head else 0
+    last = max(2, int(tail / avg)) if tail else 0
     result = _prune_line_indexed(text, head, tail)
     if first + last >= total:
         assert result is None
     else:
         assert result is not None
         assert result.startswith("\n".join(lines[:first]) + "\n...[")
-        assert result.endswith("]...\n" + "\n".join(lines[-last:]))
+        assert result.endswith("]...\n" + "\n".join(lines[total - last :]))
         assert f"共 {total} 行，已省略中间第 {first + 1}-{total - last} 行" in result
 
 

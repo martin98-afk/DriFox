@@ -817,18 +817,23 @@ class UIEngine(BaseEngine):
                             extra_context["session_id"] = sid
                     except Exception:
                         pass
+                    prompt_agent = self._current_agent
                     system_prompt = (
                         am.get_agent_system_prompt(
-                            self._current_agent,
+                            prompt_agent,
                             is_subagent_call=False,
                             extra_context=extra_context,
                         )
                         or ""
                     )
-                    # 缓存回 session，与 context_builder.build_messages 行为一致
-                    if system_prompt and not getattr(session, "system_prompt", ""):
+                    # 构建期间可能切换助手或由发送线程先填充缓存，快照与缓存必须使用同一份提示。
+                    current_prompt = getattr(session, "system_prompt", "") or ""
+                    if prompt_agent != self._current_agent or current_prompt:
+                        system_prompt = current_prompt
+                    elif system_prompt:
                         try:
                             session._system_prompt_workdir = str(extra_context.get("project_root") or "")
+                            session._system_prompt_agent = prompt_agent or ""
                             session.system_prompt = system_prompt
                         except Exception:
                             pass
@@ -887,19 +892,6 @@ class UIEngine(BaseEngine):
         # 声明_上下文长度），与消息版本、模型名、系统提示都不挂钩。漏掉会让改配置后
         # 未发新消息时永久命中旧快照，圆环预算停在旧值，只有新建标签页（新 engine →
         # 空缓存）才恢复（2026-11-16 用户实测）。
-        _cache_key = (
-            id(session),
-            getattr(session, "_messages_version", 0),
-            model,
-            api_prompt_tokens,
-            from_api,
-            api_message_count,
-            tools_key,
-            len(session.messages),
-            hash(system_prompt),
-            budget_tokens,
-            ratio,
-        )
         # [B3] 命中读走 hooks/UI 统一 store（键与 usage.py 同构）：同状态
         # 的 hook 取用不再迫使 UI 侧失效重算，反之亦然。
         from ....dependencies import usage_api
@@ -919,7 +911,7 @@ class UIEngine(BaseEngine):
             tools_key=tools_key,
         )
         if live_history is not None:
-            _unified_key += ("live", id(connection), len(history), id(history[-1]))
+            _unified_key += ("live", id(connection), len(history), id(history[-1]) if history else 0)
         # 正文不进入历史快照缓存键。每次只在返回的副本上补齐正在生成的消息。
         extra = base_tokens.per_message_tokens(partial, model, ratio) if partial else 0
         _cached = _unified_snap_store.get(_unified_key)
@@ -1028,39 +1020,27 @@ class UIEngine(BaseEngine):
 
         breakdown = [b for b in breakdown if b["tokens"] > 0]
 
-        # ---- 确定上下文占用量 ----
-        # 优先使用 API 返回的精确 prompt_tokens 作为权威值；
-        # 若有 message_count 且新增了消息，估算增量：API值 + 新增消息估算
-        # 若无 API 返回值（冷启动、无活跃对话），回退到本地估算。
-        # ⚠️ from_api=False 表示 api_prompt_tokens 来自本地估算
-        #   （count_messages_tokens），其覆盖口径（built_messages 的压缩子集）
-        #   与 api_message_count（len(session.messages) 全量）不匹配，
-        #   此时 delta 增量路径会导致严重低估甚至越来越小，直接跳过。
-        # ⚠️ from_api=None 表示"未知"（历史会话老记录未持久化该标记）→ 按可用
-        #   处理：那些值本来就是为了跨会话复用才落库的，判 False 会让它们被
-        #   丢弃、退回本地重算（与真实差几倍）。
+        # 圆环显示最近一次 API 输入用量。新增消息的估算只供 Hook 预判下一次请求，
+        # 不叠加到已计量的输入上。旧记录的来源 None 沿用原有可用语义。
+        projected_tokens = None
         if api_prompt_tokens > 0 and from_api is not False:
-            if api_message_count > 0 and current_msg_count > api_message_count:
+            used_tokens = api_prompt_tokens
+            projected_tokens = used_tokens
+            if 0 < api_message_count < current_msg_count:
                 if reported_tokens is not None:
-                    used_tokens = reported_tokens
+                    projected_tokens = reported_tokens
                 else:
-                    new_msgs = history[api_message_count:]
-                    delta = sum(per_message(m, model, ratio) for m in new_msgs)
-                    used_tokens = api_prompt_tokens + int(delta * calibration)
-            else:
-                used_tokens = api_prompt_tokens
-                # 同覆盖校准：消息数与上次 API 调用**完全一致**时，本地估算与 API
-                # 值覆盖的是同一份内容，二者比值才可作为校准因子（EMA 平滑后写回
-                # session，随保存落库）。消息数不等说明覆盖了不同上下文，比值无意义
-                # （此时若强行校准会把因子带偏，后续估算越算越歪）。
-                if (
-                    from_api is True
-                    and live_history is None
-                    and est_raw > 0
-                    and api_message_count > 0
-                    and current_msg_count == api_message_count
-                ):
-                    self._update_token_calibration(session, model, api_prompt_tokens / est_raw)
+                    delta = sum(per_message(m, model, ratio) for m in history[api_message_count:])
+                    projected_tokens += int(delta * calibration)
+            elif (
+                from_api is True
+                and live_history is None
+                and est_raw > 0
+                and api_message_count > 0
+                and current_msg_count == api_message_count
+            ):
+                # 只有完全相同的消息边界才能校准估算器。
+                self._update_token_calibration(session, model, api_prompt_tokens / est_raw)
             # 按最终总量与本地估算的比例，等比缩放 breakdown 分量，
             # 保持视觉占比关系不变，总量锚定最终值。
             if est_total > 0:
@@ -1106,6 +1086,8 @@ class UIEngine(BaseEngine):
             "breakdown": breakdown,
             "pruned_tokens": pruned_tokens,
         }
+        if projected_tokens is not None:
+            snapshot["projected_tokens"] = projected_tokens
         # [B3] 写入统一 store（engine 旧 _ctx_usage_cache 退役）：hooks 侧
         # 同键取用直接复用本产物。
         _store_snapshot(_unified_key, snapshot)
@@ -1122,7 +1104,9 @@ class UIEngine(BaseEngine):
         result = dict(snapshot or {})
         result["compaction"] = dict(result.get("compaction") or {})
         rows = result["breakdown"] = [dict(b) for b in result.get("breakdown") or []]
-        if extra > 0:
+        if extra > 0 and "projected_tokens" in result:
+            result["projected_tokens"] += extra
+        elif extra > 0:
             result["input_tokens"] = result["used_tokens"]
             result["used_tokens"] += extra
             result["normal_tokens"] += extra

@@ -1,31 +1,16 @@
-# -*- coding: utf-8 -*-
-"""preheat — 进程级预热（批5 壳先行配套）。
-
-壳先行（TabManagerWindow.show() 先于首窗构造）把「可见但未就绪」窗口期拉长
-到数百 ms，此间首窗构造的重头 I/O 会集中爆发。本模块把其中**进程级、无 UI
-依赖**的两项提前到壳显示之后、首窗构造之前执行，缩短首窗构造阻塞：
-
-- 等待后端确认会话存储就绪
-- 会话查询服务绑定
-
-曾经的第三项 `tool_classifier.get_all_tools()`（插件 tools 全量注册）已移出：
-它会级联加载全部插件 tools/*.py（含 bs4 ~230ms，实测占 preheat 449~903ms
-主体），现改由首窗后 DeferredTaskQueue 的 register_plugin_tools 任务执行
-（main_widget，排在 create_new_session 之后），ToolRegistry.on_change 事件
-自动补刷工具计数 UI。
-
-此处只确认存储就绪，历史投影在窗口订阅时按需初始化。
-
-幂等：模块级 `_done` 标志，进程内只执行一次。
-"""
+"""首窗分批预热。文件 I/O 在后台执行，控件装配和进度回调留在 GUI 线程。"""
 
 import sys
 import threading
 import time
 from collections.abc import Callable, Generator
+from functools import partial
 from pathlib import Path
+from weakref import ref
 
 from loguru import logger
+from PyQt5 import sip
+from PyQt5.QtCore import QMetaObject, QObject, Qt, QTimer, pyqtSignal, pyqtSlot
 
 _done = False
 
@@ -79,7 +64,64 @@ def _compile_chat_source(*sources: Path) -> None:
         logger.debug("[Preheat] 预编译不可用，沿用同步导入", exc_info=True)
 
 
-def warm_chat_bytecode() -> threading.Thread | None:
+class StartupActivation:
+    """首窗创建期间的唤起请求合并一次，超时从最后一次请求算起。"""
+
+    window = None
+    _pending: QTimer | None = None
+
+    def request(self):
+        window = self.window
+        if window is None:
+            if self._pending is None:
+                self._pending = QTimer()
+                self._pending.setSingleShot(True)
+                self._pending.timeout.connect(
+                    lambda: logger.warning("[Main] 二次启动 show 请求超时（30s 内首窗未就绪），已放弃")
+                )
+            self._pending.start(30000)
+            return
+        if self._animation is not None:
+            self._animation.reveal()
+        window.show()
+        window.activateWindow()
+        window.raise_()
+        if window.isMinimized():
+            window.showNormal()
+
+    def attach(self, window, animation):
+        self.window, self._animation = window, animation
+        timer, self._pending = self._pending, None
+        if timer is not None and timer.isActive():
+            timer.stop()
+            self.request()
+
+
+class StartupReady(QObject):
+    """GUI 线程上的一次性就绪通知。保留布尔查询，亦可在空闲时挂起启动序列。"""
+
+    _released = pyqtSignal()
+    _ready = False
+
+    def __call__(self) -> bool:
+        return self._ready
+
+    def when_ready(self, resume: Callable[[], None]) -> None:
+        if self._ready:
+            QTimer.singleShot(0, resume)
+        else:
+            self._released.connect(resume)
+
+    @pyqtSlot()
+    def set(self) -> None:
+        if not self._ready:
+            self._ready = True
+            if self.receivers(self._released):
+                QMetaObject.invokeMethod(self, "_released", Qt.ConnectionType.QueuedConnection)
+            self.deleteLater()
+
+
+def warm_chat_bytecode(*, ready: StartupReady | None = None) -> threading.Thread | None:
     if (
         getattr(sys, "frozen", False)
         or hasattr(sys, "_MEIPASS")
@@ -99,7 +141,18 @@ def warm_chat_bytecode() -> threading.Thread | None:
         widgets / "message_card.py",
         root / "main_widget.py",
     )
-    thread = threading.Thread(target=_compile_chat_source, args=sources, daemon=True, name="chat-bytecode")
+
+    def prepare():
+        try:
+            _compile_chat_source(*sources)
+        finally:
+            if ready is not None:
+                try:
+                    QMetaObject.invokeMethod(ready, "set", Qt.ConnectionType.QueuedConnection)
+                except RuntimeError:
+                    pass  # 已超时或退出，接收器已释放
+
+    thread = threading.Thread(target=prepare, daemon=True, name="chat-bytecode")
     try:
         thread.start()
     except RuntimeError:
@@ -108,7 +161,7 @@ def warm_chat_bytecode() -> threading.Thread | None:
 
 
 def prepare_appearance_async(parent, ready: Callable[[], None]) -> None:
-    """在主线程获取主题来源，后台读取文件和系统版本，首次应用配色仍在主线程。"""
+    """在主线程获取主题来源，后台读取文件，首次应用配色仍在主线程。"""
     from .theme_manager import theme_manager
 
     try:
@@ -120,21 +173,16 @@ def prepare_appearance_async(parent, ready: Callable[[], None]) -> None:
 
     def read():
         nonlocal catalog
-        if sys.platform == "win32":
-            # qframelesswindow 首窗会调用 platform()。先在后台填充标准库缓存，避免 UI 线程等 WMI。
-            import platform
-
-            try:
-                platform.platform()
-            except Exception:
-                logger.debug("[Preheat] 系统版本预读不可用", exc_info=True)
         if roots is not None:
             catalog = theme_manager._read_catalog(roots, force=True)
 
     def publish():
         # 若预读期间已有同步访问或显式刷新，不能用早先的快照覆盖。
         if catalog is not None and not theme_manager._themes_loaded:
-            theme_manager._apply_catalog(catalog)
+            try:
+                theme_manager._apply_catalog(catalog)
+            except Exception:
+                logger.debug("[Preheat] 主题预读结果不可用，沿用首次访问加载", exc_info=True)
         ready()
 
     run_startup_io(parent, read, publish, ready, name="startup-appearance")
@@ -150,27 +198,47 @@ def warm_render_imports() -> None:
         logger.debug("[Preheat] 解析模块预热失败", exc_info=True)
 
 
-def run_startup_steps(parent, steps: Generator[int | None, None, None], on_ready: Callable[[], None]) -> None:
-    """在主线程分批导入和初始化。窗口中途关闭时也要释放正在等待的发现任务。"""
-    from PyQt5 import sip
-    from PyQt5.QtCore import QTimer
+def run_startup_steps(
+    parent,
+    steps: Generator[int | None | Callable[[Callable[[], None]], None], None, None],
+    on_ready: Callable[[], None],
+) -> None:
+    """每个时间片最多 6ms。异步步骤可直接登记恢复回调，关窗后不继续装载。"""
+    QTimer.singleShot(1, partial(_advance, parent, steps, on_ready))
 
-    def advance():
+
+def _advance(parent, steps, on_ready):
+    if sip.isdeleted(parent) or not parent._opening_database:
+        steps.close()
+        return
+    deadline = time.monotonic() + 0.006
+    for delay in steps:
         if sip.isdeleted(parent) or not parent._opening_database:
             steps.close()
             return
-        deadline = time.monotonic() + 0.006
-        for delay in steps:
-            if delay or time.monotonic() >= deadline:
-                QTimer.singleShot(delay or 1, advance)
-                return
-        QTimer.singleShot(1, finish)
+        if callable(delay):
+            from ..dispatch import _OwnerCleanup
+
+            # 等待期间没有下一次定时检查，关窗必须主动关闭尚未完成的发现序列。
+            cleanup = _OwnerCleanup(parent, steps.close)
+
+            def resume():
+                if not sip.isdeleted(parent):
+                    parent.destroyed.disconnect(cleanup.run)
+                    cleanup.deleteLater()
+                    _advance(parent, steps, on_ready)
+
+            delay(resume)
+            return
+        if delay or time.monotonic() >= deadline:
+            QTimer.singleShot(delay or 1, partial(_advance, parent, steps, on_ready))
+            return
 
     def finish():
         if not sip.isdeleted(parent) and parent._opening_database:
             on_ready()
 
-    QTimer.singleShot(1, advance)
+    QTimer.singleShot(1, finish)
 
 
 def _preheat_session_store():
@@ -186,7 +254,7 @@ def _preheat_session_storage():
     session_queries()
 
 
-def preheat_process_level() -> None:
+def preheat_process_level(*, store_ready: bool = False) -> None:
     """进程级预热入口（主线程调用；进程内幂等）。"""
     global _done
     if _done:
@@ -194,12 +262,13 @@ def preheat_process_level() -> None:
     _done = True
     t0 = time.perf_counter()
     try:
-        _preheat_session_store()
+        # 桌面已在后台确认开库成功，避免在首窗前同步再发一次 IPC。
+        if not store_ready:
+            _preheat_session_store()
         _preheat_session_storage()
-        logger.info(
-            f"[Preheat] 进程级预热完成 {(time.perf_counter() - t0) * 1000:.0f}ms（会话存储与查询）"
-        )
+        logger.info(f"[Preheat] 进程级预热完成 {(time.perf_counter() - t0) * 1000:.0f}ms（会话存储与查询）")
     except Exception:  # noqa: BLE001
+        _done = False
         # 预热失败不阻塞启动（首窗构造路径会自然重建这些单例）
         logger.exception("[Preheat] 进程级预热失败（降级为首窗构造路径）")
 
@@ -216,6 +285,35 @@ def open_session_store_async(parent, on_ready: Callable[[], None], on_error: Cal
     )
 
 
+class _StartupIO(QTimer):
+    """进度提示与接收槽共用一个生命周期。类定义不捕获单次启动的回调和窗口。"""
+
+    finished = pyqtSignal(bool)
+
+    def __init__(self, parent, on_ready, on_error, status):
+        super().__init__(parent)
+        self._callbacks = (on_error, on_ready)
+        self.finished.connect(self.resume)
+        if status and hasattr(parent, "set_boot_status"):
+            self._status = status
+            self.setSingleShot(True)
+            self.timeout.connect(self._progress)
+            self.start(1000)
+
+    def _progress(self):
+        parent = self.parent()
+        update = getattr(parent, "set_boot_status", None)
+        if update and getattr(parent, "_opening_database", True):
+            update(self._status)
+
+    @pyqtSlot(bool)
+    def resume(self, success: bool) -> None:
+        self.stop()
+        self.deleteLater()
+        if getattr(self.parent(), "_opening_database", True):
+            self._callbacks[success]()
+
+
 def run_startup_io(
     parent,
     work: Callable[[], None],
@@ -226,28 +324,8 @@ def run_startup_io(
     status: str = "",
 ) -> None:
     """串行启动中的单项 I/O。完成信号只投递给仍存活的启动窗口。"""
-    from PyQt5.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
-
-    class Startup(QObject):
-        finished = pyqtSignal(bool)
-
-        @pyqtSlot(bool)
-        def resume(self, success: bool) -> None:
-            timer.stop()
-            self.deleteLater()
-            if success:
-                on_ready()
-            else:
-                on_error()
-
-    startup = Startup(parent)
-    # 接收槽属于 GUI 线程，默认 AutoConnection 会把工作线程发出的信号排入该线程。
-    startup.finished.connect(startup.resume)
-    timer = QTimer(startup)
-    if status and hasattr(parent, "set_boot_status"):
-        timer.setSingleShot(True)
-        timer.timeout.connect(lambda: parent.set_boot_status(status))
-        timer.start(1000)
+    # Qt 父链持有接收器。任务即使仍在等待 I/O，也不应在关窗后保留窗口回调。
+    receiver = ref(_StartupIO(parent, on_ready, on_error, status))
 
     def execute():
         try:
@@ -258,7 +336,8 @@ def run_startup_io(
         else:
             success = True
         try:
-            startup.finished.emit(success)
+            if startup := receiver():
+                startup.finished.emit(success)
         except RuntimeError:
             # 关闭启动窗口后，父对象与接收槽可能已被 Qt 销毁。
             return

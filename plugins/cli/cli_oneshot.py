@@ -59,13 +59,22 @@ def _run_turn(backend, args):
     source = args.resume or args.fork
     record = {}
     if source:
-        record = storage.get(source)
+        # 完整读取失败可能只返回 None，不能退回轻量消息继续写入。
+        complete = isinstance(storage, _storage_service.SessionFullReadCapability)
+        record = storage.get_full_session(source) if complete else storage.get(source)
         if not record:
-            raise ValueError(f"未找到会话 {source}")
+            raise ValueError(f"未找到会话 {source} 或无法完整读取历史")
         data = dict(record)
-        full = getattr(storage, "get_full_messages", None)
-        if callable(full):
+        if not complete and callable(full := getattr(storage, "get_full_messages", None)):
+            # 旧插件可能用空列表表示读取失败，完整历史至少应包含预览中的消息。
             data["messages"] = full(source)
+        messages, preview = data.get("messages"), record.get("messages")
+        if (
+            not isinstance(messages, list)
+            or (not messages and record.get("message_count"))
+            or (isinstance(preview, list) and len(messages) < len(preview))
+        ):
+            raise ValueError(f"无法完整读取会话 {source} 的历史")
         if args.fork:
             data["session_id"] = backend.get_current_session().session_id
         backend.set_current_session(chat_session.ChatSession.from_dict(data))
@@ -149,10 +158,17 @@ def _run_turn(backend, args):
         "permission_approval_requested": lambda call_id, *_: backend.deny_tool_permission(call_id, "非交互式运行"),
     })
     event("turn.started")
-    if not backend.send_message_to_engine(prompt):
-        failed("无法发送消息")
-    if not finished:
-        dispatch.wait_for(lambda: finished)
+    previous = getattr(session, "checkpoint_tools", False)
+    if journal:
+        session.checkpoint_tools = True
+    try:
+        if not backend.send_message_to_engine(prompt):
+            failed("无法发送消息")
+        if not finished:
+            dispatch.wait_for(lambda: finished)
+    finally:
+        if journal:
+            session.checkpoint_tools = previous
     if not error and validator is not None:
         try:
             validator.validate(json.loads(final))

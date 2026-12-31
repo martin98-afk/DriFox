@@ -1,10 +1,11 @@
 """消息统计消费卡片快照，工具结果到达或展开详情时按会话和轮次异步查询运行时。"""
 
 from collections import deque
+from concurrent.futures import Future
 from dataclasses import dataclass
 from threading import Thread
 from time import monotonic
-from weakref import WeakKeyDictionary, WeakSet, ref
+from weakref import WeakKeyDictionary, WeakSet, finalize, ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
@@ -54,8 +55,21 @@ def elapsed_info(ctx):
     return {"text": text, "tooltip": f"回复耗时 {elapsed:.2f} 秒"}
 
 
-@dataclass(slots=True)
+def _unsubscribe(pending):
+    # 退订可能跨进程，卡片销毁和插件卸载不应阻塞 UI。
+    def stop():
+        try:
+            disconnect = pending.result()
+            disconnect()
+        except Exception:
+            pass  # 服务端终态或插件卸载也会释放订阅
+
+    Thread(target=stop, daemon=True, name="runtime-unsubscribe").start()
+
+
+@dataclass(slots=True, weakref_slot=True, eq=False)
 class _Sample:
+    card: ref
     length: int = 0
     byte_count: int = 0
     seconds: float = 0
@@ -74,11 +88,29 @@ class _Sample:
     attempts: int = 0
     timed_tokens: int = 0
     timed_ms: float = 0.0
+    cancel: finalize | None = None
+
+    def accept(self, record):
+        if not record or record == self.record:
+            return False
+        if self.record and record.get("revision", 0) <= self.record.get("revision", -1):
+            return False
+        self.record = record
+        return True
+
+    def close(self):
+        self.watching = self.reading = False
+        if self.cancel is not None:
+            self.cancel()
+            self.cancel = None
+            card = self.card()
+            if isinstance(card, QObject) and not sip.isdeleted(card):
+                card.destroyed.disconnect(self.close)
 
 
 class Insights(QObject):
     tool_ready = pyqtSignal(object, object, object)
-    changed = pyqtSignal(object, object, object, object)
+    changed = pyqtSignal(object, object, object, bool)
 
     def __init__(self, pool):
         super().__init__()
@@ -96,37 +128,49 @@ class Insights(QObject):
         if not sid or not tid:
             return
         sample.attempted = sample.watching = True
-        card = ref(ctx["card"])
         refresh = ctx.get("refresh_stats")
+        # 卡片可能在 subscribe 返回前已被替换。无论谁先完成，只退订一次。
+        pending = Future()
+        cancel = sample.cancel = finalize(ctx["card"], pending.add_done_callback, _unsubscribe)
+        cancel.atexit = False
+        if isinstance(ctx["card"], QObject):
+            ctx["card"].destroyed.connect(sample.close)
 
-        def deliver(row):
-            self.changed.emit(card, sample, row, refresh)
+        def deliver(row, initial=False):
+            if sample.watching:
+                self.changed.emit(sample, row, refresh, initial)
 
         def watch():
             try:
-                # 先订阅后读取，避免两次调用中间错过工具完成。终态由服务端自动释放。
-                stop = self.pool["runtime.turn.subscribe"](sid, tid, deliver)
+                # 先订阅后读取，避免两次调用中间错过工具完成。
+                pending.set_result(self.pool["runtime.turn.subscribe"](sid, tid, deliver))
+                if not cancel.alive:
+                    return
                 row = self._read_turn(sid, tid)
                 if row:
-                    deliver(row)
-                    if row["status"] != "running":
-                        stop()
+                    deliver(row, initial=True)
             except Exception:
+                cancel()
                 deliver(None)
 
         Thread(target=watch, daemon=True, name="runtime-subscribe").start()
 
-    @pyqtSlot(object, object, object, object)
-    def _changed(self, card, sample, row, refresh):
-        target = card()
-        if target is None or self.samples.get(target) is not sample:
+    @pyqtSlot(object, object, object, bool)
+    def _changed(self, sample, row, refresh, initial):
+        target = sample.card()
+        if target is None or not sample.watching or self.samples.get(target) is not sample:
             return
         if not row:
             sample.watching = False
             return
-        if sample.record and row.get("revision", 0) <= sample.record.get("revision", -1):
+        if not sample.accept(row):
             return
-        sample.record = row
+        if row.get("status") != "running" and sample.cancel:
+            # 先验证版本，迟到的旧终态不能退订新流。推送的终态由服务端释放。
+            if initial:
+                sample.cancel()
+            else:
+                sample.cancel.detach()
         tip = self._visible_tip(target)
         if tip and tip.streaming:
             tip.revision += 1
@@ -142,11 +186,11 @@ class Insights(QObject):
 
     @pyqtSlot(object, object, object)
     def _receive_tool_context(self, sample, record, refresh):
-        sample.reading = False
-        if not record or record == sample.record:
+        card = sample.card()
+        if not sample.reading or card is None or (isinstance(card, QObject) and sip.isdeleted(card)):
             return
-        sample.record = record
-        if refresh:
+        sample.reading = False
+        if sample.accept(record) and refresh:
             refresh()
 
     def _tool_context(self, ctx, sample):
@@ -166,8 +210,8 @@ class Insights(QObject):
             sample.next_read = 0.0
             sample.attempts = 0
         tip = self._visible_tip(ctx["card"])
-        if tip and tip.record and not sample.watching:
-            sample.record = tip.record
+        if tip and not sample.watching:
+            sample.accept(tip.record)
         record = sample.record or {}
         context = record.get("context", {})
         covered = context.get("results_at_send", record.get("evidence", {}).get("results", 0))
@@ -187,10 +231,16 @@ class Insights(QObject):
         return context.get("last_request_tokens")
 
     def _visible_tip(self, card):
-        return next((
-            tip for tip in self.tips
-            if tip.card_id == id(card) and not sip.isdeleted(tip) and tip.isVisible()
-        ), None)
+        if self.tips:
+            for tip in self.tips:
+                if tip.card_id == id(card) and not sip.isdeleted(tip) and tip.isVisible():
+                    return tip
+        return None
+
+    def _rates(self, card):
+        if (rates := self.rates.get(card)) is None:
+            rates = self.rates[card] = deque(maxlen=80)
+        return rates
 
     def _timed_rate(self, card, sample, metrics):
         """各次已完成请求独立计时，不能被卡片里残留的正文屏蔽。"""
@@ -200,7 +250,7 @@ class Insights(QObject):
             return None
         if tokens > sample.timed_tokens and elapsed_ms > sample.timed_ms:
             rate = (tokens - sample.timed_tokens) * 1000 / (elapsed_ms - sample.timed_ms)
-            rates = self.rates.setdefault(card, deque(maxlen=80))
+            rates = self._rates(card)
             # 迟到的实测时间替换超出本次请求区间的本地采样点。
             while rates and rates[-1][0] >= elapsed_ms / 1000:
                 rates.pop()
@@ -208,7 +258,7 @@ class Insights(QObject):
             sample.timed_tokens, sample.timed_ms = tokens, elapsed_ms
         return tokens * 1000 / elapsed_ms
 
-    def sample(self, ctx):
+    def sample(self, ctx, *, include_series=True):
         usage = ctx.get("token_usage") or {}
         seconds = (usage.get("generation_ms") or 0) / 1000
         output = usage.get("output")
@@ -218,15 +268,19 @@ class Insights(QObject):
         sample = None
         metrics = {}
         timed_rate = None
+        card = ctx["card"]
+        if not live and self.samples and (previous := self.samples.pop(card, None)):
+            previous.close()
         if live:
             text = ctx.get("live_text") or ""
             delta = ctx.get("live_text_delta")
-            card = ctx["card"]
             sample = self.samples.get(card)
             key = ctx.get("session_id"), ctx.get("turn_id")
             if sample is None or sample.key != key or len(text) < sample.length:
+                if sample is not None:
+                    sample.close()
                 self.rates.pop(card, None)
-                sample = self.samples[card] = _Sample(key=key)
+                sample = self.samples[card] = _Sample(card=ref(card), key=key)
             self._watch(sample, ctx)
             # 会话快照可能已包含前一段正文。换基准后只估算新到达的部分。
             projected = self._tool_context(ctx, sample)
@@ -246,17 +300,22 @@ class Insights(QObject):
             if sample.context:
                 new_bytes = max(0, sample.byte_count - sample.snapshot_bytes)
                 context = sample.context + (new_bytes + 3) // 4
-            # 计速只用本次请求的新正文，前面请求的文字已计入 运行时 累计值。
+            # 只估算尚未返回用量的正文，已计量时使用运行时的累计计数和计时。
             output = (max(0, sample.byte_count - sample.tool_bytes) + 3) // 4
             seconds = ctx.get("live_gen_s") or 0
             metrics = (sample.record or {}).get("context", {})
-            if sample.tools:
+            if metrics.get("request_output_tokens"):
+                timed_rate = self._timed_rate(card, sample, metrics)
+                output = metrics["output_tokens"]
+                estimate = bool(metrics.get("output_is_estimate"))
+                seconds = 0
+            elif sample.tools:
                 timed_rate = self._timed_rate(card, sample, metrics)
                 if sample.tool_seconds is None and output:
                     sample.tool_seconds = seconds
                 seconds = max(0, seconds - (sample.tool_seconds or 0)) if output else 0
             if seconds - sample.seconds >= 0.1 and output > sample.output:
-                rates = self.rates.setdefault(card, deque(maxlen=80))
+                rates = self._rates(card)
                 rates.append((sample.timed_ms / 1000 + seconds, (output - sample.output) / (seconds - sample.seconds)))
                 sample.seconds, sample.output = seconds, output
             elif not seconds:
@@ -267,7 +326,9 @@ class Insights(QObject):
         speed = output / duration if output and duration and duration >= 0.1 else None
         output_label = ("≈" if estimate else "") + f"{output:,}" if output else "—"
         ttft = usage.get("ttft_ms") or metrics.get("ttft_ms")
-        if sample and sample.tools:
+        if metrics.get("request_output_tokens"):
+            speed = timed_rate
+        elif sample and sample.tools:
             approximate = bool(metrics.get("output_is_estimate"))
             if not speed and timed_rate:
                 speed, estimate = timed_rate, approximate
@@ -282,11 +343,11 @@ class Insights(QObject):
             speed=("≈" if estimate else "") + f"{speed:.1f}" if speed else "—",
             output=output_label,
             ttft_ms=ttft,
-            context=context,
-            series=tuple(self.rates.get(ctx["card"], ())),
+            context=metrics.get("measured_input_tokens") or context,
+            series=tuple(self.rates.get(card, ())) if include_series else (),
             limit=(usage.get("live_limit") if live else None) or usage.get("limit"),
             tool_phase=bool(live and ctx.get("completed_tools") and not output),
-            projected=bool(live) or not usage.get("input"),
+            projected=not (metrics.get("measured_input_tokens") or (not live and usage.get("input"))),
             average=not live and not seconds,
             estimate=estimate,
         )
@@ -294,8 +355,9 @@ class Insights(QObject):
     def footer(self, ctx):
         if ctx.get("role") != "assistant":
             return None
-        stats = self.sample(ctx)
-        if tip := self._visible_tip(ctx["card"]):
+        tip = self._visible_tip(ctx["card"])
+        stats = self.sample(ctx, include_series=tip is not None)
+        if tip:
             tip.refresh(ctx, stats)
             if tip.streaming and not ctx["streaming"]:
                 # 落定优先，迟到的流式读数由 revision 丢弃。
@@ -354,6 +416,10 @@ class Insights(QObject):
 
     def close(self):
         self.blockSignals(True)
+        for sample in list(self.samples.values()):
+            sample.close()
+        self.samples.clear()
+        self.rates.clear()
         for tip in list(self.tips):
             try:
                 tip.close()

@@ -937,8 +937,6 @@ class _ChatServoProcess(_ServoProcess):
             self._route_packets(finishing=True)
         self.buffer.clear()
         for view in self._live_views():
-            view._page_created = view._ready = False
-            view._screenshot_id = None
             view._stderr = self.stderr
             view._finished(code, status)
 
@@ -974,17 +972,7 @@ class _ChatServoProcess(_ServoProcess):
                 del self.buffer[:end]
                 continue
             payload, self.buffer = _take_packet(self.buffer, self._header.size, end, bool(width))
-            try:
-                if width:
-                    view._receive_pixels(payload, width, height)
-                elif payload and not payload[0] and view.__dict__.get("_frame_notice_requested"):
-                    # 仍走原来的换代、帧带、映射容量和回执检查，不能直接使用通知里的坐标。
-                    view._dispatch(_decode_frame_notice(payload))
-                else:
-                    # 仅大像素帧移交内存视图，控制包仍是 bytearray，直接解析无需复制。
-                    view._dispatch(json.loads(cast(bytearray, payload)))
-            except (ValueError, TypeError, KeyError) as exc:
-                view._fail(f"Servo 渲染协议错误（{exc}）")
+            view._consume_packet(payload, width, height)
 
 
 class ServoView(QWidget):
@@ -1450,30 +1438,54 @@ class ServoView(QWidget):
         if error == QProcess.FailedToStart:
             self._fail(self._process.errorString())
 
+    def _reset_frame_state(self):
+        # 进程退出和主动关闭都可能早于控件销毁。旧截图标记也不能吞掉重启后的第一帧。
+        self._page_created = self._ready = self._early_ready = False
+        self._screenshot_id = None
+        self._buffer.clear()
+        if self._resize_coalesce_timer is not None:
+            self._resize_coalesce_timer.stop()
+        self._release_frame_mapping()
+
     def _finished(self, code, status):
         if (timer := self.__dict__.get("_packet_timer")) is not None and timer.isActive():
             timer.stop()
             self._read(finishing=True)
-        self._buffer.clear()
+        self._reset_frame_state()
         termination = 2 if status == QProcess.CrashExit else int(code != 0)
         self.renderProcessTerminated.emit(termination, code)
-        if not self._error:
+        if self._error:
+            # 页面曾报错后仍可发起请求。退出时结清后续回调，不重复投递失败事件。
+            self._discard_page()
+            self._cancel_requests()
+        else:
             self._fail(self._stderr.strip() or f"Servo 渲染进程退出（{code}）")
 
-    def _fail(self, error):
+    def _discard_page(self):
         self._release_pointer()
         self._reset_controls()
         self.can_go_back = self.can_go_forward = False
-        self._error = error
         self._cancel_resize_preview()
         self._close_surface_stream()
         self._image = QImage()
-        callbacks, self._callbacks = self._callbacks, {}
+
+    def _fail(self, error):
+        self._error = error
+        self._discard_page()
         self.update()
-        self.loadFinished.emit(False)
-        self.renderFailed.emit(error)
+        self._cancel_requests(error)
+
+    def _cancel_requests(self, error=None):
+        callbacks, self._callbacks = self._callbacks, {}
+        if error is not None:
+            self.loadFinished.emit(False)
+            self.renderFailed.emit(error)
+        # 一页的旧回调可能还指向已销毁的 Qt 控件，不能打断其余请求或共享宿主的清理。
         for callback in callbacks.values():
-            callback(None)
+            try:
+                callback(None)
+            except Exception as exc:
+                logger.warning("Servo 取消未完成请求时回调异常 {}", exc)
 
     def _read(self, *, finishing=False):
         if self._closed or (timer := self.__dict__.get("_packet_timer")) is not None and timer.isActive():
@@ -1502,11 +1514,15 @@ class ServoView(QWidget):
         try:
             if width:
                 self._receive_pixels(payload, width, height)
+            elif payload and not payload[0] and self.__dict__.get("_frame_notice_requested"):
+                # 共享画布的二进制通知仍需经过换代、帧带、映射容量和回执检查。
+                self._dispatch(_decode_frame_notice(payload))
             else:
-                self._dispatch(json.loads(payload))
+                self._dispatch(json.loads(cast(bytearray, payload)))
         except (ValueError, TypeError, KeyError) as exc:
             self._fail(f"Servo 渲染协议错误（{exc}）")
-            self._process.kill()
+            if not self._view_id:
+                self._process.kill()
 
     def _receive_pixels(self, pixels, width, height):
         if self._screenshot_id is not None:
@@ -2092,6 +2108,8 @@ class ServoView(QWidget):
             painter.setCompositionMode(QPainter.CompositionMode_Source)
             painter.drawImage(QPoint(first_col, first), image)
             painter.end()
+            # framePresented 可能同步切换映射，先释放临时 QImage 借用的 mmap。
+            del image
         if full_width and first == 0 and end == height:
             self._image.setDevicePixelRatio(ratio)
             # 预览只在控件变动和交接时画，收到中间帧无需重复缩放同一张图。
@@ -2117,17 +2135,15 @@ class ServoView(QWidget):
         process = self._process
         if self._closed:
             return
-        self._release_pointer()
         self._closed = True
-        self._cancel_resize_preview()
         self._disconnect_display()
-        self._reset_controls()
+        self._discard_page()
         self._callbacks.clear()
+        self._user_content = ([], [])
+        self.__dict__.pop("_history_scripts", None)
         if (timer := self.__dict__.get("_packet_timer")) is not None:
             timer.stop()
-        self._buffer.clear()
-        self._close_surface_stream()
-        self._release_frame_mapping()
+        self._reset_frame_state()
         if self._view_id:
             process.detach(self._view_id)
             return

@@ -439,10 +439,13 @@ def _read_stamp(path, owner):
 
 
 def _read_impl(tool_ctx, **kwargs):
-    if tool_ctx.get("_read_memo") and set(kwargs) == {"path"} and isinstance(kwargs["path"], str):
+    path = kwargs.get("path")
+    if not isinstance(path, (str, os.PathLike)) or not path:
+        return ToolResult(False, error="read 需要非空 path 参数，列出工作目录请指定 .")
+    if tool_ctx.get("_read_memo") and set(kwargs) == {"path"} and isinstance(path, str):
         try:
             root = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
-            lock = _edit_engine.lock(_resolve(root, kwargs["path"]))
+            lock = _edit_engine.lock(_resolve(root, path))
         except OSError, RuntimeError, ValueError:
             return _read_text_or_media(tool_ctx, **kwargs)
         with lock:

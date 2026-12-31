@@ -8,12 +8,12 @@
 
 机制：
 - 主线程心跳：QTimer 每 200ms 更新一次 monotonic 时间戳（事件循环活着就跳）。
-- 后台监控线程：50ms 粒度检查时间戳；间隙 ≥ 阈值且未报告 → sys._current_frames()
+- 后台监控线程：等待最早可能超时的时刻；间隙 ≥ 阈值且未报告 → sys._current_frames()
   抓主线程当前栈写 WARNING（同一次阻塞只报一次，心跳恢复后复位）。
 - 首次心跳到来前不检测：main() 的 exec_() 前是同步初始化段，没有事件循环，
   心跳本来就不跳，不计入（那段已有各自日志）。
 
-纯观测不改行为；daemon 线程随进程退出，无需显式停。
+监控线程在退出或计时器销毁时停止，避免把正常收尾当成界面阻塞。
 """
 
 import linecache
@@ -25,14 +25,17 @@ import tokenize
 import traceback
 from collections import deque
 from itertools import islice
+from math import inf
+from weakref import ref
 
 from loguru import logger
+from PyQt5 import sip
 from PyQt5.QtCore import QTimer
 
 from ..dependencies import perf_jsonl
+from ..dispatch import _OwnerCleanup
 
 _HEARTBEAT_INTERVAL_MS = 200  # 心跳间隔：事件循环正常调度抖动远小于此
-_CHECK_INTERVAL_S = 0.05  # 监控线程检查粒度
 _MAX_STACK_FRAMES = 30  # 单次报告栈帧上限（防日志爆炸）
 # 裸栈判定：主线程 Python 栈帧数 ≤ 该值（只剩 exec_ 前的壳）＝阻塞在
 # 原生代码（Qt/Chromium）或等 GIL，Python 栈自证不了元凶
@@ -59,12 +62,6 @@ _IDLE_TOP_LINE_RE = re.compile(
     r"(queue\.get\(|\.get\(block=|\.get\(timeout=|\.wait\(|\.acquire\(|"
     r"\.recv\(|\.poll\(|\.select\(|\.join\(|time\.sleep\(|"
     r"WaitForMultipleObjects|\.recv_bytes\(|\.send_bytes\()"
-)
-# 顶帧源码行命中这些模式即视为阻塞在等待原语（补充函数名判定）。
-# 不用裸 ``\.get\(``：dict.get 这类非阻塞调用会误伤，只认队列/事件/超时形态。
-_IDLE_TOP_LINE_RE = re.compile(
-    r"(queue\.get\(|\.get\(block=|\.get\(timeout=|\.wait\(|\.acquire\(|"
-    r"\.recv\(|\.poll\(|\.select\(|\.join\(|time\.sleep\()"
 )
 # 全线程 dump 每线程帧数上限
 _BARE_DUMP_FRAMES_PER_THREAD = 8
@@ -151,7 +148,16 @@ class MainThreadWatchdog:
         self._bare_count = 0
         self._total_reports = 0
 
+        self._changed = threading.Condition()
+        self._stopped = False
         self._timer = QTimer(parent)
+        owner = ref(self)
+
+        def stop_monitor():
+            if monitor := owner():
+                monitor._stop_monitor()
+
+        _OwnerCleanup(self._timer, stop_monitor)
         self._timer.setInterval(_HEARTBEAT_INTERVAL_MS)
         self._timer.timeout.connect(self._tick)
 
@@ -170,9 +176,13 @@ class MainThreadWatchdog:
             # 减心跳本底：静置时只剩调度抖动，否则 p95 恒 ≈200ms 全是噪音。
             # 首次心跳不采样（构造到首跳的间隔含启动期同步段，不是 EL 延迟）。
             self._el_samples.append(round((now - self._last_tick) * 1000.0 - _HEARTBEAT_INTERVAL_MS, 1))
-        self._last_tick = now
-        self._heartbeating = True
-        self._reported = False
+        with self._changed:
+            # 正常心跳只会推迟截止时间，不需要唤醒监控线程。
+            if not self._heartbeating or self._reported:
+                self._changed.notify()
+            self._last_tick = now
+            self._heartbeating = True
+            self._reported = False
 
     def set_suspended(self, value: bool) -> None:
         """暂停/恢复阻塞判定（主线程或任意线程调用均可）。
@@ -180,29 +190,48 @@ class MainThreadWatchdog:
         恢复时重置心跳基线：暂停期间心跳 QTimer 可能长时间未跳，
         不重置会把暂停期整段计入 gap 造成恢复后误报一次。
         """
-        self._suspended = value
-        if not value:
-            self._last_tick = time.monotonic()
-            self._reported = False
+        with self._changed:
+            self._suspended = value
+            if not value:
+                self._last_tick = time.monotonic()
+                self._reported = False
+            self._changed.notify()
+
+    def _stop_monitor(self):
+        with self._changed:
+            self._stopped = True
+            self._changed.notify()
+
+    def stop(self):
+        """在主线程停止检测。唤醒后台线程即可，无需在退出时等待抓栈结束。"""
+        if not sip.isdeleted(self._timer):
+            self._timer.stop()
+        self._stop_monitor()
 
     def _monitor_loop(self) -> None:
         while True:
-            time.sleep(_CHECK_INTERVAL_S)
-            # [O2b] 指标落盘放在监控线程：写盘 I/O 不占主线程（5min 一次）。
-            if _EL_METRICS_ENABLED:
+            with self._changed:
+                if self._stopped:
+                    return
+                armed = self._heartbeating and not self._suspended and not self._reported
+                report_at = self._last_tick + self._threshold_s if armed else inf
+                metrics_at = self._el_last_report + _EL_REPORT_INTERVAL_S if _EL_METRICS_ENABLED else inf
+                deadline = min(report_at, metrics_at)
                 now = time.monotonic()
-                if now - self._el_last_report >= _EL_REPORT_INTERVAL_S:
+                if now < deadline:
+                    self._changed.wait(None if deadline == inf else min(deadline - now, threading.TIMEOUT_MAX))
+                    continue
+                if report_at <= metrics_at:
+                    self._reported = True
+                    gap_s = now - self._last_tick
+                else:
                     self._el_last_report = now
-                    self._emit_metrics()
-            if self._suspended:
-                continue
-            if not self._heartbeating or self._reported:
-                continue
-            gap_s = time.monotonic() - self._last_tick
-            if gap_s < self._threshold_s:
-                continue
-            self._reported = True
-            self._report(gap_s)
+                    gap_s = None
+            # 采集与写盘不持有心跳锁，主线程可以随时继续报到。
+            if gap_s is not None:
+                self._report(gap_s)
+            else:
+                self._emit_metrics()
 
     def _report(self, gap_s: float) -> None:
         stack_lines = []
@@ -347,7 +376,10 @@ def install_watchdog(threshold_ms: int = 500) -> None:
         return
     from PyQt5.QtWidgets import QApplication
 
-    _watchdog = MainThreadWatchdog(threshold_ms=threshold_ms, parent=QApplication.instance())
+    app = QApplication.instance()
+    _watchdog = MainThreadWatchdog(threshold_ms=threshold_ms, parent=app)
+    if app is not None:
+        app.aboutToQuit.connect(_watchdog.stop)
     _watchdog.start()
 
 def suspend_reporting() -> None:

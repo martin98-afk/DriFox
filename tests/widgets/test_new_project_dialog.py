@@ -5,6 +5,8 @@ from unittest.mock import MagicMock, patch
 
 from PyQt5.QtWidgets import QApplication, QWidget
 
+from tests.main_window_source import method_module
+
 
 def _host():
     host = getattr(_host, "_instance", None)
@@ -227,8 +229,10 @@ class TestNewProjectEntry:
 
         host = MagicMock()
         paths = ["/tmp/demo", "/tmp/api"]
-        with patch("plugins.qt_frontend.main_widget.InfoBar"):
+        with patch.object(method_module("_on_project_created_from_dialog"), "InfoBar") as notice:
             OpenAIChatToolWindow._on_project_created_from_dialog(host, "demo", paths)
+        notice.success.assert_called_once()
+        notice.error.assert_not_called()
         host.backend.memory_manager.set_project_workspaces.assert_called_once_with("demo", paths)
         host._on_new_project_created.assert_called_once_with("demo", root_dir=paths[0])
         host.backend.tool_resources.set_workdir.assert_not_called()

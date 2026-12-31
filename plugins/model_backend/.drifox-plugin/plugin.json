@@ -43,7 +43,7 @@
     "service.runtime_service:loop_policy",
     "service.runtime_service:runtime_audit_api",
     "service.session_service:clients_api",
-    "service.session_service:message_content_api",
+    "service.session_service:messages",
     "service.session_service:session_io",
     "service.session_storage:image_utils",
     "service.session_storage:session_files",
@@ -51,8 +51,7 @@
     "service.tool_service:registry",
     "service.tool_service:results",
     "service.tool_service:teams",
-    "service.tool_service:tool_call_parser",
-    "service.tool_service:tool_result_persister"
+    "service.tool_service:tool_call_parser"
   ],
   "system_services": {
     "contract_only": true,

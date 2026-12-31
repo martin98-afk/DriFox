@@ -11,6 +11,7 @@ finished_with_content 尚未派发）。此时按「繁忙」处理会把消息�
 """
 
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+from tests.main_window_source import method_module
 
 
 def _make_widget(*, ui_streaming: bool, engine_streaming):
@@ -54,8 +55,6 @@ class TestScheduleBusySend:
         PySide6 的 singleShot 只接受 (msec, receiver, callable)，业务参数直传会抛
         「singleShot expected at most 4 arguments, got 6」——必须包在 lambda/partial 内。
         """
-        import plugins.qt_frontend.main_widget as mw
-
         captured: dict = {}
 
         def fake_single_shot(msec, callable_obj=None, *extra):
@@ -63,7 +62,8 @@ class TestScheduleBusySend:
             captured["fn"] = callable_obj
             captured["extra"] = extra
 
-        monkeypatch.setattr(mw, "QTimer", type("FakeQTimer", (), {"singleShot": staticmethod(fake_single_shot)}))
+        timer = type("FakeQTimer", (), {"singleShot": staticmethod(fake_single_shot)})
+        monkeypatch.setattr(method_module("_schedule_busy_send"), "QTimer", timer)
         w = _make_widget(ui_streaming=True, engine_streaming=True)
 
         OpenAIChatToolWindow._schedule_busy_send(w, "文本", ["a.png"], "queue", True)
@@ -146,7 +146,6 @@ def test_busy_team_mail_keeps_task_identity_in_authoritative_followup_queue(monk
     from contextlib import nullcontext
     from types import SimpleNamespace
 
-    import plugins.qt_frontend.main_widget as mw
     from plugins.session_backend.core.conversation.backend import ChatBackend
     from plugins.session_backend.core.conversation.service import ConversationService
     from plugins.session_events import events as ev
@@ -179,7 +178,9 @@ def test_busy_team_mail_keeps_task_identity_in_authoritative_followup_queue(monk
             return runner
 
     warnings = []
-    monkeypatch.setattr(mw.InfoBar, "warning", lambda **kwargs: warnings.append(kwargs))
+    monkeypatch.setattr(
+        method_module("_dispatch_busy_send").InfoBar, "warning", lambda **kwargs: warnings.append(kwargs)
+    )
     host = SimpleNamespace(
         backend=Backend(), _current_session_id=sid, _pending_message_queue=[],
         _refresh_queue_card=lambda: None, _worker_actually_busy=lambda: True, _deferred_send_pending=0,
@@ -236,7 +237,6 @@ def test_busy_prompts_are_frozen_per_request_and_retry_keeps_identity(monkeypatc
     from contextlib import nullcontext
     from types import SimpleNamespace
 
-    import plugins.qt_frontend.main_widget as mw
     from plugins.session_backend.core.conversation.backend import ChatBackend
     from plugins.session_backend.core.conversation.chat_session import ChatSession
     from plugins.session_backend.core.conversation.service import ConversationService
@@ -275,8 +275,10 @@ def test_busy_prompts_are_frozen_per_request_and_retry_keeps_identity(monkeypatc
             return ChatBackend.queue_message(self, *args, **kwargs)
 
     callbacks, warnings = [], []
-    monkeypatch.setattr(mw.QTimer, "singleShot", lambda _, fn: callbacks.append(fn))
-    monkeypatch.setattr(mw.InfoBar, "warning", lambda **kwargs: warnings.append(kwargs))
+    monkeypatch.setattr(method_module("_schedule_busy_send").QTimer, "singleShot", lambda _, fn: callbacks.append(fn))
+    monkeypatch.setattr(
+        method_module("_dispatch_busy_send").InfoBar, "warning", lambda **kwargs: warnings.append(kwargs)
+    )
     host = SimpleNamespace(
         backend=Backend(), session_manager=SimpleNamespace(get_current_session=lambda: session),
         _current_session_id=sid, _pending_message_queue=[], _refresh_queue_card=lambda: None,

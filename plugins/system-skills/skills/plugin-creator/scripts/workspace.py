@@ -27,6 +27,8 @@ _REGISTER = {
     "stream_sinks",
     "engines",
     "agent_runtimes",
+    "subagent_executors",
+    "interaction_entries",
     "context_tiers",
     "budget_resolvers",
 }

@@ -10,15 +10,27 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import time
 import uuid
-import json
+from bisect import bisect_right
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from operator import attrgetter
 from typing import Any, Mapping
 
-from .events import EngineEvent, EventType
 from .approval import ApprovalRequest
-from .context_audit import AuditLevel, ContextProjection, HeuristicTokenizer, TokenRoute, TokenSpan, TokenizerPort, build_ledger
+from .context_audit import (
+    AuditLevel,
+    ContextProjection,
+    HeuristicTokenizer,
+    TokenRoute,
+    TokenSpan,
+    TokenizerPort,
+    build_ledger,
+    token_count,
+)
+from .events import EngineEvent, EventType
 from .hooks import HookContext, HookDispatch, HookEventName, HookRegistry
 from .models import Message, ModelRequest, RunResult, RunStatus, ToolCall, ToolResult
 from .ports import (
@@ -72,7 +84,7 @@ class AgentSession:
 
     def events_since(self, sequence: int = 0) -> list[EngineEvent]:
         """Return an immutable-order copy for reconnecting subscribers."""
-        return [event for event in self.events if event.sequence > sequence]
+        return self.events[bisect_right(self.events, sequence, key=attrgetter("sequence")) :]
 
 
 class AgentEngine:
@@ -132,8 +144,10 @@ class AgentEngine:
             session.metadata["parent_run_id"] = parent_run_id
             started = time.monotonic()
             result = RunResult(run_id, RunStatus.FAILED, error="run did not start", messages=list(session.messages))
-            await self._emit(on_event, EventType.RUN_STARTED, session, run_id, {"message_count": len(request_messages)})
             try:
+                await self._emit(
+                    on_event, EventType.RUN_STARTED, session, run_id, {"message_count": len(request_messages)}
+                )
                 start_dispatch = await self._dispatch_hook(
                     HookEventName.RUN_START,
                     session,
@@ -146,20 +160,16 @@ class AgentEngine:
                 else:
                     coroutine = self._run_locked(session, run_id, request_messages, run_metadata, cancel_event, on_event, parent_run_id)
                     result = await asyncio.wait_for(coroutine, timeout=timeout) if timeout else await coroutine
-            except asyncio.TimeoutError:
-                cancel_event.set()
-                result = RunResult(run_id, RunStatus.TIMED_OUT, error=f"run timed out after {timeout}s", messages=list(session.messages))
-                await self._emit(on_event, EventType.RUN_FAILED, session, run_id, {"status": result.status.value, "error": result.error})
             except asyncio.CancelledError:
                 cancel_event.set()
                 result = RunResult(run_id, RunStatus.CANCELLED, error="run cancelled", messages=list(session.messages))
             except Exception as exc:
-                result = RunResult(
-                    run_id,
-                    RunStatus.FAILED,
-                    error=str(exc),
-                    messages=list(session.messages),
-                )
+                status, error = RunStatus.FAILED, str(exc)
+                if isinstance(exc, TimeoutError):
+                    cancel_event.set()
+                    status = RunStatus.TIMED_OUT
+                    error = error or (f"run timed out after {timeout}s" if timeout else "run timed out")
+                result = RunResult(run_id, status, error=error, messages=list(session.messages))
                 await self._emit(
                     on_event,
                     EventType.RUN_FAILED,
@@ -200,56 +210,45 @@ class AgentEngine:
         steps = 0
         usage: dict[str, Any] = {}
         audits: list[dict[str, Any]] = []
-        while steps < self.max_steps:
-            if cancel_event.is_set():
-                return RunResult(run_id, RunStatus.CANCELLED, steps=steps, messages=list(session.messages), usage=usage, audits=audits)
-            context_dispatch = await self._dispatch_hook(
-                HookEventName.BEFORE_CONTEXT,
-                session,
-                run_id,
-                parent_run_id,
-                step=steps,
-                payload={"messages": list(session.messages), "stage": "send", "metadata": metadata},
+
+        def dispatch(event: HookEventName, **payload: Any) -> Awaitable[HookDispatch]:
+            return self._dispatch_hook(event, session, run_id, parent_run_id, step=steps, payload=payload)
+
+        def finish(status: RunStatus, *, text: str = "", error: str | None = None) -> RunResult:
+            history = list(session.messages)
+            return RunResult(
+                run_id, status, text=text, error=error, steps=steps, messages=history, usage=usage, audits=audits
+            )
+
+        async def record(stage: str, projection: ContextProjection, count: int) -> None:
+            audit = projection.to_dict()
+            audits.append(audit)
+            if stage == "send":
+                metadata["context_audit"] = audit
+            data = {"stage": stage, "message_count": count, "audit": audit}
+            await self._emit(on_event, EventType.CONTEXT_PROJECTED, session, run_id, data)
+
+        while steps < self.max_steps and not cancel_event.is_set():
+            context_dispatch = await dispatch(
+                HookEventName.BEFORE_CONTEXT, messages=list(session.messages), stage="send", metadata=metadata
             )
             if context_dispatch.blocked:
-                return RunResult(run_id, RunStatus.BLOCKED, error=context_dispatch.reason, steps=steps, messages=list(session.messages), usage=usage, audits=audits)
+                return finish(RunStatus.BLOCKED, error=context_dispatch.reason)
             context_messages = list(context_dispatch.patch.get("messages", session.messages))
-            projected, ledger, step_ledgers = await self._project_context(context_messages, stage="send", metadata=metadata)
-            after_context = await self._dispatch_hook(
-                HookEventName.AFTER_CONTEXT,
-                session,
-                run_id,
-                parent_run_id,
-                step=steps,
-                payload={"messages": projected, "stage": "send", "metadata": metadata},
+            projection = await self._project_context(context_messages, stage="send", metadata=metadata)
+            after_context = await dispatch(
+                HookEventName.AFTER_CONTEXT, messages=projection.messages, stage="send", metadata=metadata
             )
             if after_context.blocked:
-                return RunResult(run_id, RunStatus.BLOCKED, error=after_context.reason, steps=steps, messages=list(session.messages), usage=usage, audits=audits)
-            projected = list(after_context.patch.get("messages", projected))
+                return finish(RunStatus.BLOCKED, error=after_context.reason)
+            projected = list(after_context.patch.get("messages", projection.messages))
             tool_schemas = [tool.schema() for tool in self.tools.list()]
-            self._add_tool_schema_audit(ledger, tool_schemas, metadata)
-            audit = ledger.to_dict()
-            audit["steps"] = [step.to_dict() for step in step_ledgers]
-            audits.append(audit)
-            metadata["context_audit"] = audit
-            await self._emit(
-                on_event,
-                EventType.CONTEXT_PROJECTED,
-                session,
-                run_id,
-                {"stage": "send", "message_count": len(projected), "audit": audit},
-            )
-            request = ModelRequest(messages=list(projected), tools=tool_schemas, metadata=metadata)
-            model_dispatch = await self._dispatch_hook(
-                HookEventName.BEFORE_MODEL,
-                session,
-                run_id,
-                parent_run_id,
-                step=steps,
-                payload={"request": request},
-            )
+            self._add_tool_schema_audit(projection.ledger, tool_schemas, metadata)
+            await record("send", projection, len(projected))
+            request = ModelRequest(messages=projected, tools=tool_schemas, metadata=metadata)
+            model_dispatch = await dispatch(HookEventName.BEFORE_MODEL, request=request)
             if model_dispatch.blocked:
-                return RunResult(run_id, RunStatus.BLOCKED, error=model_dispatch.reason, steps=steps, messages=list(session.messages), usage=usage, audits=audits)
+                return finish(RunStatus.BLOCKED, error=model_dispatch.reason)
             request = ModelRequest(
                 messages=list(model_dispatch.patch.get("messages", request.messages)),
                 tools=list(model_dispatch.patch.get("tools", request.tools)),
@@ -257,54 +256,42 @@ class AgentEngine:
             )
             await self._emit(on_event, EventType.MODEL_STARTED, session, run_id, {"step": steps + 1})
             response = await self.model.complete(request, cancel_event=cancel_event)
-            await self._dispatch_hook(
-                HookEventName.AFTER_MODEL,
-                session,
-                run_id,
-                parent_run_id,
-                step=steps,
-                payload={"request": request, "response": response},
-            )
+            await dispatch(HookEventName.AFTER_MODEL, request=request, response=response)
             if cancel_event.is_set():
-                return RunResult(run_id, RunStatus.CANCELLED, steps=steps, messages=list(session.messages), usage=usage, audits=audits)
+                return finish(RunStatus.CANCELLED)
             usage.update(response.usage)
             assistant = Message(role="assistant", content=response.content, tool_calls=list(response.tool_calls), metadata=response.metadata)
             session.messages.append(assistant)
             await resolve(self.store.append(session.session_id, [assistant], metadata=metadata))
-            await self._emit(on_event, EventType.ASSISTANT_COMPLETED, session, run_id, {"step": steps + 1, "text": _text(response.content), "tool_calls": len(response.tool_calls)})
+            text = _text(response.content)
+            data = {"step": steps + 1, "text": text, "tool_calls": len(response.tool_calls)}
+            await self._emit(on_event, EventType.ASSISTANT_COMPLETED, session, run_id, data)
             if not response.tool_calls:
-                return RunResult(run_id, RunStatus.COMPLETED, text=_text(response.content), steps=steps + 1, messages=list(session.messages), usage=usage, audits=audits)
+                steps += 1
+                return finish(RunStatus.COMPLETED, text=text)
             results = await self._execute_tools(session, run_id, response.tool_calls, metadata, cancel_event, on_event, parent_run_id, steps)
             raw_tool_messages = [result.to_message() for result in results]
-            ingested, ledger, step_ledgers = await self._project_context(raw_tool_messages, stage="ingest", metadata=metadata)
-            audit = ledger.to_dict()
-            audit["steps"] = [step.to_dict() for step in step_ledgers]
-            audits.append(audit)
-            await self._emit(
-                on_event,
-                EventType.CONTEXT_PROJECTED,
-                session,
-                run_id,
-                {"stage": "ingest", "message_count": len(ingested), "audit": audit},
-            )
+            projection = await self._project_context(raw_tool_messages, stage="ingest", metadata=metadata)
+            ingested = projection.messages
+            await record("ingest", projection, len(ingested))
             session.messages.extend(ingested)
             await resolve(self.store.append(session.session_id, ingested, metadata=metadata))
             steps += 1
-        return RunResult(run_id, RunStatus.MAX_STEPS, error=f"maximum steps reached ({self.max_steps})", steps=steps, messages=list(session.messages), usage=usage, audits=audits)
+        if cancel_event.is_set():
+            return finish(RunStatus.CANCELLED)
+        return finish(RunStatus.MAX_STEPS, error=f"maximum steps reached ({self.max_steps})")
 
-    async def _project_context(self, messages: list[Message], *, stage: str, metadata: dict[str, Any]) -> tuple[list[Message], Any, list[Any]]:
+    async def _project_context(
+        self, messages: list[Message], *, stage: str, metadata: dict[str, Any]
+    ) -> ContextProjection:
         value = await resolve(self.context.project(list(messages), stage=stage, metadata=metadata))
         if isinstance(value, ContextProjection):
-            projected = list(value.messages)
-            ledger = value.ledger
-            step_ledgers = list(value.steps)
+            projected, ledger, steps = list(value.messages), value.ledger, tuple(value.steps)
         else:
-            projected = list(value or [])
-            ledger = None
-            step_ledgers = []
+            projected, ledger, steps = list(value or []), None, ()
         if ledger is None:
             ledger = build_ledger(
-                list(messages),
+                messages,
                 projected,
                 session_id=str(metadata.get("session_id", "")),
                 stage=stage,
@@ -312,22 +299,25 @@ class AgentEngine:
                 tokenizer=self.tokenizer,
                 model=str(metadata.get("model", "")),
             )
-        return projected, ledger, step_ledgers
+        elif stage == "send":
+            # 追加本次工具声明时，不能改写上下文端缓存或其他会话共享的账本。
+            ledger = replace(ledger, request_routes=list(ledger.request_routes))
+        return ContextProjection(projected, ledger, steps)
 
     def _add_tool_schema_audit(self, ledger: Any, tools: list[dict[str, Any]], metadata: dict[str, Any]) -> None:
         """Register tool declaration tokens as generated request input."""
         text = json.dumps(tools, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        sequence = self.tokenizer.tokenize(text, model=str(metadata.get("model", "")))
-        ledger.request_tokens += sequence.count
+        count, exact = token_count(self.tokenizer, text, model=str(metadata.get("model", "")))
+        ledger.request_tokens += count
         ledger.add_request_route(
             TokenRoute(
                 route_id="request-route:tool-schema",
                 stage="send",
                 transformation="tool-schema",
                 policy_id=str(metadata.get("context_policy_id", "runtime")),
-                level=AuditLevel.EXACT if sequence.exact else AuditLevel.ESTIMATED,
-                sources=(TokenSpan("generated:tool-schema", 0, sequence.count),),
-                destinations=(TokenSpan("request:tools", 0, sequence.count),),
+                level=AuditLevel.EXACT if exact else AuditLevel.ESTIMATED,
+                sources=(TokenSpan("generated:tool-schema", 0, count),),
+                destinations=(TokenSpan("request:tools", 0, count),),
                 reason="tool declarations generated by active registry",
             )
         )
@@ -366,13 +356,19 @@ class AgentEngine:
         return results
 
     async def _execute_one(self, session: AgentSession, run_id: str, call: ToolCall, metadata: dict[str, Any], cancel_event: asyncio.Event, on_event: EventSink | None, parent_run_id: str, step: int, *, parallel: bool = False) -> ToolResult:
-        async def rejected(reason):
-            await self._emit(
-                on_event, EventType.TOOL_COMPLETED, session, run_id,
-                {"tool": call.name, "call_id": call.id, "is_error": True, "content": reason,
-                 "arguments": dict(call.arguments)},
-            )
-            return ToolResult(call.id, call.name, reason, is_error=True)
+        async def report(result: ToolResult) -> ToolResult:
+            data = {
+                "tool": call.name,
+                "call_id": call.id,
+                "is_error": result.is_error,
+                "content": result.content,
+                "arguments": dict(call.arguments),
+            }
+            await self._emit(on_event, EventType.TOOL_COMPLETED, session, run_id, data)
+            return result
+
+        def rejected(reason: str) -> Awaitable[ToolResult]:
+            return report(ToolResult(call.id, call.name, reason, is_error=True))
 
         tool_dispatch = await self._dispatch_hook(
             HookEventName.BEFORE_TOOL,
@@ -386,47 +382,44 @@ class AgentEngine:
             return await rejected(tool_dispatch.reason)
         call = ToolCall(call.id, call.name, dict(tool_dispatch.patch.get("arguments", call.arguments)))
         decision = PermissionDecision(await resolve(self.permissions.decide(call.name, call.arguments, metadata=metadata)))
+        fields = {"tool": call.name, "call_id": call.id}
         if decision is PermissionDecision.ASK and self.approvals is not None:
-            request_id = f"{run_id}:{call.id}"
-            await self._emit(
-                on_event,
-                EventType.PERMISSION_REQUESTED,
-                session,
-                run_id,
-                {"tool": call.name, "call_id": call.id, "request_id": request_id, "arguments": call.arguments},
-            )
+            request_id = fields["request_id"] = f"{run_id}:{call.id}"
+            # 先让审批端登记，再通知前端。同步回复也能命中正在等待的请求。
             approval_task = asyncio.create_task(
                 self.approvals.request(ApprovalRequest(request_id, call.name, call.arguments, metadata))
             )
-            cancel_task = asyncio.create_task(cancel_event.wait())
-            done, pending = await asyncio.wait({approval_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            if cancel_task in done and cancel_event.is_set():
-                approval_task.cancel()
+            tasks = (approval_task, asyncio.create_task(cancel_event.wait()))
+            try:
+                await asyncio.sleep(0)
+                if not cancel_event.is_set():
+                    data = {**fields, "arguments": call.arguments}
+                    await self._emit(on_event, EventType.PERMISSION_REQUESTED, session, run_id, data)
+                    await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                # 外部取消、超时或通知抛错时，同样要等审批端撤销请求并释放回合上下文。
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            if cancel_event.is_set():
                 return await rejected("approval cancelled")
             decision = approval_task.result()
-            await self._emit(
-                on_event,
-                EventType.PERMISSION_RESOLVED,
-                session,
-                run_id,
-                {"tool": call.name, "call_id": call.id, "request_id": request_id, "decision": decision.value},
-            )
         else:
             await self._emit(
-                on_event,
-                EventType.PERMISSION_REQUESTED,
-                session,
-                run_id,
-                {"tool": call.name, "call_id": call.id, "arguments": call.arguments},
+                on_event, EventType.PERMISSION_REQUESTED, session, run_id, {**fields, "arguments": call.arguments}
             )
-            await self._emit(on_event, EventType.PERMISSION_RESOLVED, session, run_id, {"tool": call.name, "call_id": call.id, "decision": decision.value})
+        await self._emit(
+            on_event, EventType.PERMISSION_RESOLVED, session, run_id, {**fields, "decision": decision.value}
+        )
         if decision is not PermissionDecision.ALLOW:
             return await rejected(f"tool call {decision.value}: {call.name}")
+        if cancel_event.is_set():
+            return await rejected("tool execution cancelled")
         tool = self.tools.get(call.name)
         if tool is None:
             return await rejected(f"unknown tool: {call.name}")
+        if tool.execute is None:
+            return await rejected(f"tool has no executor: {call.name}")
         await self._emit(
             on_event,
             EventType.TOOL_STARTED,
@@ -437,7 +430,7 @@ class AgentEngine:
         try:
             execute = tool.execute
             if execute is None:
-                return ToolResult(call.id, call.name, f"tool has no executor: {call.name}", is_error=True)
+                raise RuntimeError(f"tool has no executor: {call.name}")
             info = {**metadata, "call_id": call.id, "parallel_batch": parallel}
             if cancel_event.is_set():
                 raise InterruptedError("tool execution cancelled")
@@ -449,19 +442,7 @@ class AgentEngine:
             result = ToolResult(call.id, call.name, value)
         except Exception as exc:
             result = ToolResult(call.id, call.name, str(exc), is_error=True)
-        await self._emit(
-            on_event,
-            EventType.TOOL_COMPLETED,
-            session,
-            run_id,
-            {
-                "tool": call.name,
-                "call_id": call.id,
-                "is_error": result.is_error,
-                "content": result.content,
-                "arguments": dict(call.arguments),
-            },
-        )
+        await report(result)
         await self._dispatch_hook(
             HookEventName.AFTER_TOOL,
             session,

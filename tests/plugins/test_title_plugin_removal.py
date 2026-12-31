@@ -1,43 +1,50 @@
 # -*- coding: utf-8 -*-
 """宿主标题编排：三处触发收敛 + 旧符号清零。"""
+
 import ast
 from pathlib import Path
+
+import pytest
+
+from tests.main_window_source import window_paths
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_title_request_event_contract():
+@pytest.fixture(scope="module")
+def window_sources():
+    """覆盖主模块与实际挂载的会话混入，包含模块级遗留代码。"""
+    return [path.read_text(encoding="utf-8") for path in window_paths()]
+
+
+def test_title_request_event_contract(window_sources):
     """三处触发点统一调 _publish_title_request，publish 只有一处。"""
-    src = (ROOT / "plugins/qt_frontend/main_widget.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    calls = [
-        n for n in ast.walk(tree)
-        if isinstance(n, ast.Call)
-        and isinstance(n.func, ast.Attribute)
-        and n.func.attr == "_publish_title_request"
-    ]
-    assert len(calls) == 3
-    publishes = [
-        n for n in ast.walk(tree)
-        if isinstance(n, ast.Call)
-        and isinstance(n.func, ast.Attribute)
-        and n.func.attr == "publish"
-        and n.args
-        and isinstance(n.args[0], ast.Constant)
-        and n.args[0].value == "title.request"
-    ]
+    triggers = 0
+    publishes = []
+    for source in window_sources:
+        for node in ast.walk(ast.parse(source)):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            if node.func.attr == "_publish_title_request":
+                triggers += 1
+            elif (
+                node.func.attr == "publish"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == "title.request"
+            ):
+                publishes.append({kw.arg for kw in node.keywords})
+    assert triggers == 3
     assert len(publishes) == 1
-    for call in publishes:
-        kws = {kw.arg for kw in call.keywords}
-        assert {"window_id", "session_id", "messages", "fallback"} <= kws
+    assert {"window_id", "session_id", "messages", "fallback"} <= publishes[0]
 
 
 def test_topic_summary_module_removed():
     assert not (ROOT / "plugins/model_backend/inference/topic_summary.py").exists()
 
 
-def test_main_widget_no_legacy_title_symbols():
-    src = (ROOT / "plugins/qt_frontend/main_widget.py").read_text(encoding="utf-8")
+def test_main_widget_no_legacy_title_symbols(window_sources):
+    src = "\n".join(window_sources)
     for symbol in (
         "_maybe_generate_topic_summary",
         "_on_topic_summary_generated",
@@ -59,5 +66,5 @@ def test_config_key_removed():
     assert "llm_title_gen_default_model" not in src
 
 
-def test_title_gen_command_unregistered():
-    assert '"title-gen"' not in (ROOT / "plugins/qt_frontend/main_widget.py").read_text(encoding="utf-8")
+def test_title_gen_command_unregistered(window_sources):
+    assert all('"title-gen"' not in src for src in window_sources)

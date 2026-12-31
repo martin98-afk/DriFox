@@ -4,7 +4,6 @@
 """
 
 
-import concurrent.futures
 from contextlib import nullcontext
 import gc
 import math
@@ -15,19 +14,11 @@ import socket
 import threading
 import time
 
-# 可选依赖：psutil 用于内存诊断（不强制）
-try:
-    import psutil as _psutil
-
-    _HAS_PSUTIL = True
-except ImportError:
-    _HAS_PSUTIL = False
-    _psutil = None
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from loguru import logger
-from ..dependencies import conversation_hooks, session_events_api
+from ..dependencies import conversation_hooks, engine_messages, session_events_api
 
 from ..dependencies import constants
 PARAM_SCHEMA = constants.PARAM_SCHEMA
@@ -38,6 +29,7 @@ from ..contracts.request_control import (
     MAX_SENDS,
     RequestCancelled,
     RequestControl,
+    RequestDeadline,
     current_request,
     TransportHTTPError,
     UploadTimeout,
@@ -147,9 +139,6 @@ from ..dependencies import budget_api
 ContextBudgetError = budget_api.ContextBudgetError
 check_request_budget = budget_api.check_request_budget
 resolve_context_budget = budget_api.resolve_context_budget
-from ..dependencies import message_content_api
-append_text_block = message_content_api.append_text_block
-consolidate_messages = message_content_api.consolidate_messages
 
 from ..core.modelmeta.model_capabilities import (
     ABSOLUTE_FALLBACK_CEILING,
@@ -162,24 +151,12 @@ from ..core.modelmeta.model_refresh_service import (
     STATUS_UNREACHABLE,
 )
 from ..core.modelmeta.provider_profile import get_provider_profile, resolve_extra_headers
-from ..dependencies import tool_result_persister
 from ..dependencies import perf_jsonl
 from ..dependencies import base_tokens
 from .cache_tracker import AggregatedCacheStats, CacheHitRateTracker
 from .exchange_state import ExchangeState
 from .request_events import WorkerEvent, WorkerEventBus
 
-# ========== 模块级共享线程池 ==========
-# 复用而非每次并行工具执行都新建 ThreadPoolExecutor，消除重复创建/销毁开销
-# max_workers=8：与原始单次池上限一致，lazy 创建线程（未使用的线程不实际分配）
-# thread_name_prefix 便于调试/性能分析时识别池来源
-_SHARED_TOOL_POOL = concurrent.futures.ThreadPoolExecutor(
-    max_workers=min(8, os.cpu_count() or 4),
-    thread_name_prefix="tool_parallel",
-)
-
-# 预编译正则表达式
-_VALID_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 _CONTEXT_OVERFLOW_RE = re.compile(
     r"(?P<actual>[\d,]+)\s*tokens?\s*(?:>|exceed(?:s|ed)?|over)\s*(?P<limit>[\d,]+)",
     re.IGNORECASE,
@@ -191,6 +168,14 @@ _CONTEXT_LIMIT_RE = re.compile(
     r"(?:\s+is|\s+of)?[\s:=]*(?P<limit>\d[\d,]*)\b",
     re.IGNORECASE,
 )
+
+
+def _normalize_snapshot(messages: List[Dict]) -> List[Dict]:
+    """请求和中断快照没有长期宿主。沿用会话规范化规则，避免线程缓存滞留一次性正文。"""
+    if not messages:
+        return []
+    normalize = engine_messages.normalize_message
+    return [item for msg in messages if (item := normalize(msg))]
 
 
 def _provider_limit(error: str) -> int:
@@ -499,18 +484,18 @@ class ModelExchange(session_events_api.TurnSignals):
         messages: List[Dict],
         session_messages: List[Dict],
         llm_config: Dict,
-        tools: List[Dict] = None,
+        tools: Optional[List[Dict]] = None,
         stream: bool = True,
         tool_resources=None,
         tool_start_callback=None,
         get_stage_prompt=None,
         stage_changed_callback=None,
-        initial_compaction_cache: Dict = None,
+        initial_compaction_cache: Optional[Dict] = None,
         session_id: str = "",
     ):
         super().__init__()
         self.messages = messages
-        self.session_messages = consolidate_messages(session_messages or [])
+        self.session_messages = _normalize_snapshot(session_messages)
         self.llm_config = llm_config
         self.tools = tools or []
         self.stream = stream
@@ -560,9 +545,6 @@ class ModelExchange(session_events_api.TurnSignals):
         self._cached_api_config: Optional[Dict[str, Any]] = None  # 缓存的 API 配置
         self._max_param_retry_count = 10  # 最多重试10次（每收到一个 chunk 重试一次）
         self._cache_tracker = CacheHitRateTracker()  # 缓存命中率追踪器
-        # ========== 工具结果持久化 (懒加载, 按 session_id 隔离) ==========
-        self._result_persister: Optional["tool_result_persister.ToolResultPersister"] = None
-        self._last_persist_stats: Optional[Dict[str, Any]] = None
         # 同步设置模型名称，用于模型感知的成本计算
         model_name = str(self.llm_config.get("模型名称", "") or "")
         self._cached_model_name = model_name  # 缓存，避免 _build_response_message_sequence 重复 get
@@ -587,11 +569,6 @@ class ModelExchange(session_events_api.TurnSignals):
             except Exception as e:
                 logger.debug(f"[CacheTracker] 注入服务商 usage 钩子失败（回退内置解析）: {e}")
 
-        # ========== 性能优化：API 消息缓存 ==========
-        # 直接回调模式（API 层使用，已迁移到事件总线）
-        # 保留以兼容旧的直接回调接口
-        self._legacy_direct_callbacks: Dict[str, Callable] = {}
-
         # ========== HTTP 流式响应引用（供 cancel() 关闭连接）==========
         self._current_response: Any = None
         # 🛡️ 流式响应跨线程安全三件套（修复取消时的 Windows access violation）：
@@ -607,9 +584,6 @@ class ModelExchange(session_events_api.TurnSignals):
         self._stream_idle_aborted = False
 
         # ========== 内存诊断 ==========
-        self._mem_diag_logged = False  # 防止重复日志刷屏
-        self._mem_diag_iter_count = 0  # 诊断计数器（工具迭代轮次）
-        self._mem_last_rss = 0.0  # 上一步 RSS 基线（MB）
         self._mem_total_chunks_logged = 0  # 累计记录的流式 chunk 数
         # 环境变量控制：DRIFOX_MEM_DIAG=1 启用内存诊断（默认关闭）
         # env_flag 自带打包版门卫：sys.frozen/_MEIPASS 为真时恒 False，不随发布版流出。
@@ -617,25 +591,6 @@ class ModelExchange(session_events_api.TurnSignals):
         # tracemalloc 深度追踪（DRIFOX_MEM_TRACE=1 时启用，用于定位单步大分配）
         self._mem_trace_enabled = perf_jsonl.env_flag("DRIFOX_MEM_TRACE")
         self._mem_trace_snapshot = None
-
-    def _get_persister(self) -> Optional["tool_result_persister.ToolResultPersister"]:
-        """
-        懒加载工具结果持久化器 (按 session_id 隔离)
-
-        Returns:
-            ToolResultPersister 实例, 或 None (初始化失败时)
-        """
-        if self._result_persister is None:
-            try:
-                # 优先用 worker 当前 session_id, 兜底用 "default"
-                session_id = (
-                    getattr(self, "_current_session_id", None) or getattr(self, "session_id", None) or "default"
-                )
-                self._result_persister = tool_result_persister.ToolResultPersister(session_id=str(session_id))
-            except Exception as e:
-                logger.exception(f"[Persist] 初始化失败: {e}")
-                return None
-        return self._result_persister
 
     def _mem_take_trace(self):
         """在 before_api_call / after_api_call 之间采集 tracemalloc 快照"""
@@ -671,100 +626,15 @@ class ModelExchange(session_events_api.TurnSignals):
                             f.write(
                                 f"{stat.size_diff / 1024 / 1024:>7.1f}M {stat.size / 1024 / 1024:>7.1f}M {stat.count_diff:>4}  {loc}:{frame.lineno}\n"
                             )
-                            for i, fr in enumerate(stat.traceback[:4]):
-                                f.write(
-                                    f"   {'├─' if i < 3 else '└─'} {fr.filename.split(os.sep)[-1]}:{fr.lineno} {fr.name}\n"
-                                )
+                            # tracemalloc.Frame 只提供 filename 和 lineno。
+                            frames = stat.traceback[:4]
+                            for i, fr in enumerate(frames, 1):
+                                tail = "└─" if i == len(frames) else "├─"
+                                f.write(f"   {tail} {os.path.basename(fr.filename)}:{fr.lineno}\n")
                     logger.warning(f"[MEM-TRACE] 发现 {len(large)} 个大分配热点 → {log_path}")
             self._mem_trace_snapshot = snap
         except Exception as e:
             logger.debug(f"[MEM-TRACE] skip: {e}")
-
-    def _mem_snapshot(self, step_name: str, **extra):
-        """
-        在关键步骤捕获实时内存快照并记录日志。
-
-        在 `run()` 每个关键过渡点调用，定位内存异常增长发生在哪个阶段。
-
-        Args:
-            step_name: 步骤标识（如 start, before_api_call, after_streaming,
-                      before_tool_exec, after_tool_exec, end_iter）
-            **extra: 步骤特定的附加度量（如 msg_count=N, tool_count=N）
-
-        日志格式（info级别，可用 ` | findstr "[MEM]"` 过滤）：
-            [MEM] step=before_api_call iter=3 rss=245.6MB (Δ+2.3MB) \
-                  chunks=150 msg=5 api_cache=10 tool_calls=2
-
-        异常检测（warning级别）：
-            - 单步 RSS 增长 > 50MB
-            - _response_chunks 数量 > 10000 且未被清理
-            - 总数据结构估算大小 > 500MB
-        """
-        if not self._mem_diag_enabled:
-            return
-
-        if _HAS_PSUTIL:
-            try:
-                rss_mb = _psutil.Process(os.getpid()).memory_info().rss / 1024 / 1024
-            except Exception:
-                rss_mb = 0.0
-        else:
-            rss_mb = 0.0
-
-        # 计算 RSS 增量（与上次快照相比）
-        if self._mem_last_rss > 0 and rss_mb > 0:
-            delta = rss_mb - self._mem_last_rss
-            delta_str = f"{delta:+.1f}" if abs(delta) >= 0.1 else "~0"
-        else:
-            delta_str = "init"
-
-        # _response_chunks 的字符串总长度（[T28 L4] 增量计数器替代每拍 sum）
-        chunks_total_len = self._chunks_total_len
-
-        # 基础度量
-        parts = [
-            f"step={step_name}",
-            f"iter={self._mem_diag_iter_count}",
-            f"rss={rss_mb:.1f}MB",
-            f"Δ={delta_str}MB",
-            f"chunks#{len(self._response_chunks)}",
-            f"chunks~{chunks_total_len // 1024}KB" if chunks_total_len > 1024 else f"chunks~{chunks_total_len}B",
-            f"blocks#{len(self._response_content_blocks)}",
-            f"calls@{len(self._current_tool_calls)}",
-            f"buf@{len(self._tool_calls_buffer)}",
-        ]
-
-        if extra:
-            for k, v in extra.items():
-                if isinstance(v, float):
-                    parts.append(f"{k}={v:.1f}")
-                else:
-                    parts.append(f"{k}={v}")
-
-        logger.info(f"[MEM] {' '.join(parts)}")
-
-        # === 异常检测 ===
-        issues = []
-        if rss_mb > 0 and self._mem_last_rss > 0:
-            if rss_mb - self._mem_last_rss > 50:
-                issues.append(f"单步RSS增长>{rss_mb - self._mem_last_rss:.0f}MB")
-        if len(self._response_chunks) > 10000:
-            issues.append(f"_response_chunks={len(self._response_chunks)}>10000")
-        if chunks_total_len > 50 * 1024 * 1024:  # 50MB
-            issues.append(f"_response_chunks累计文本>{chunks_total_len // 1024 // 1024}MB")
-
-        if issues:
-            logger.warning(f"[MEM-LEAK] step={step_name}: {'; '.join(issues)}")
-
-        # 异常大分配时触发 tracemalloc 深度追踪（MEM_TRACE=1）
-        if issues and step_name in ("after_api_call", "after_tool_exec"):
-            self._mem_take_trace()
-        elif step_name == "before_api_call":
-            # 在每个 API 调用前采集基准快照
-            self._mem_take_trace()
-
-        self._mem_last_rss = rss_mb
-        self._mem_diag_logged = True
 
     def _sync_state_from_state(self):
         """
@@ -849,8 +719,22 @@ class ModelExchange(session_events_api.TurnSignals):
         from ..contracts.message_serializer import SerializeContext
         from ..registries.serializer_registry import SerializerRegistry
 
-        # [方案 1] image_ref → data:image 读侧恢复（persist 的逆操作）；
-        # 缺失文件降级 text 占位块，不抛错
+        flags = self._adapter_flags()
+        if flags.use_responses_api:
+            flags = replace(flags, use_responses_api=False)
+        serializer = SerializerRegistry.get_instance().resolve(flags.serializer_id)
+        ctx = SerializeContext(supports_vision=supports_vision, flags=flags)
+
+        # 仅具体类显式声明支持引用透传时才跳过读盘、编码和反向还原，子类需重新声明。
+        # 同 ID 的第三方实现、无会话的图片、直接取发送体、含内嵌图片的输入仍走原链。
+        if (
+            revoke_after
+            and supports_vision
+            and vars(type(serializer)).get("preserves_image_refs") is True
+            and not self._scan_vision_refs(messages, skip_user_refs=bool(self.session_id))
+        ):
+            return serializer.serialize(messages, ctx)
+
         try:
             from ..dependencies import session_files
 
@@ -858,11 +742,7 @@ class ModelExchange(session_events_api.TurnSignals):
         except Exception as e:  # noqa: BLE001 — revive 失败不阻断发送
             logger.warning(f"[ModelExchange] revive image_refs 失败（按原消息发送）: {e}")
 
-        flags = self._adapter_flags()
-        if flags.use_responses_api:
-            flags = replace(flags, use_responses_api=False)
-        serializer = SerializerRegistry.get_instance().resolve(flags.serializer_id)
-        result = serializer.serialize(messages, SerializeContext(supports_vision=supports_vision, flags=flags))
+        result = serializer.serialize(messages, ctx)
         if revoke_after:
             # [方案 A] 产出即回收：产物与入参双扫（passthrough 直通时二者同引用，
             # 幂等重复扫零害；拷贝型序列化器两份都可能持有 data URI）
@@ -889,7 +769,7 @@ class ModelExchange(session_events_api.TurnSignals):
     _live_session_messages: Optional[List[Dict[str, Any]]] = None
 
     @staticmethod
-    def _scan_vision_refs(messages: List[Any]) -> bool:
+    def _scan_vision_refs(messages: List[Any], *, skip_user_refs: bool = False) -> bool:
         """块级快筛 cache 是否含 vision 引用块（image_ref 或未回收的 data:image）。
 
         与 persist/revive 的命中条件一致（session_repository 同款判定）；
@@ -905,6 +785,8 @@ class ModelExchange(session_events_api.TurnSignals):
                 if not isinstance(block, dict):
                     continue
                 if block.get("type") == "image_ref":
+                    if skip_user_refs and msg.get("role") == "user":
+                        continue
                     return True
                 if block.get("type") == "image_url":
                     img = block.get("image_url")
@@ -913,10 +795,10 @@ class ModelExchange(session_events_api.TurnSignals):
                         return True
         return False
 
-    def _set_api_messages_cache(self, msgs: List[Dict[str, Any]]) -> None:
+    def _set_api_messages_cache(self, msgs: Optional[List[Dict[str, Any]]]) -> None:
         """写入 API 消息缓存并同步 vision 引用标志（唯一授权写入口，防漏记）。"""
         self._api_messages_cache = msgs
-        self._api_cache_has_vision_refs = self._scan_vision_refs(msgs)
+        self._api_cache_has_vision_refs = self._scan_vision_refs(msgs) if msgs is not None else None
         # 同步回 state：_sync_state_from_state 会从 state 回读覆盖实例。漏同步时
         # 错误重试路径（_clear_pending_response_state）会把 cache 回退到 run 起点
         # 快照——视觉注入重建的列表（含新图）、自愈修复后的列表全丢，重试请求
@@ -937,24 +819,16 @@ class ModelExchange(session_events_api.TurnSignals):
         （纯文字会话此前 100% 为无效功）。标志惰性快筛兜底 + 增量维护，
         miss/未知一律回退本拷贝路径。
         """
-        flag = self._api_cache_has_vision_refs
+        # 投影、预算收缩及自愈后的消息可能与追加缓存不同，只有同一列表才能读写缓存标志。
+        cached = messages is self.__dict__.get("_api_messages_cache")
+        flag = self._api_cache_has_vision_refs if cached else None
         if flag is None:
-            # 未知（state 同步恢复/外部改写）→ 首次快筛后固定，稳态零扫描
             flag = self._scan_vision_refs(messages)
-            self._api_cache_has_vision_refs = flag
+            if cached:
+                self._api_cache_has_vision_refs = flag
         if not flag:
             return messages
-        out: List[Dict[str, Any]] = []
-        for msg in messages:
-            if not isinstance(msg, dict):
-                out.append(msg)
-                continue
-            m2 = dict(msg)
-            content = msg.get("content")
-            if isinstance(content, list):
-                # content 必须拷贝：revive 就地按索引替换块，会污染共享列表
-                m2["content"] = [dict(b) if isinstance(b, dict) else b for b in content]
-            out.append(m2)
+        out = _copy_messages_with_content(messages)
         try:
             from ..dependencies import session_files
 
@@ -975,9 +849,10 @@ class ModelExchange(session_events_api.TurnSignals):
             return self._api_messages_cache
 
         # 首次构建：处理所有历史消息
-        self._set_api_messages_cache(self._serialize_for_api(self.messages).messages)
+        cache = self._serialize_for_api(self.messages).messages
+        self._set_api_messages_cache(cache)
         self._api_messages_built = True
-        return self._api_messages_cache
+        return cache
 
     def _append_to_api_cache(self, new_messages: List[Dict[str, Any]]) -> None:
         """
@@ -1019,13 +894,10 @@ class ModelExchange(session_events_api.TurnSignals):
         if any("_delivery_session_id" in m for m in msgs):
             live_session_messages = self.__dict__.get("_live_session_messages")
             fallback_messages = self.__dict__.get("session_messages") or self.__dict__.get("messages") or []
-            existing_messages = live_session_messages if isinstance(live_session_messages, list) else fallback_messages
+            history = live_session_messages if isinstance(live_session_messages, list) else fallback_messages
             session_id = self.__dict__.get("session_id", "")
-            existing = {
-                m.get("_delivery_id")
-                for m in existing_messages
-                if m.get("_delivery_id")
-            }
+            delivery_ids = {m.get("_delivery_id") for m in msgs if m.get("_delivery_id")}
+            existing = {key for m in history if (key := m.get("_delivery_id")) in delivery_ids}
             accepted = []
             for msg in msgs:
                 if "_delivery_session_id" in msg:
@@ -1042,17 +914,6 @@ class ModelExchange(session_events_api.TurnSignals):
             msgs = accepted
             if not msgs:
                 return
-        # 注入消息可能已经由生产者预写入会话（例如可靠插话）。先识别稳定
-        # 身份，在动 API cache 和其它消息列表前决定是否追加，避免回滚不完整。
-        targets = []
-        for target in (
-            self.__dict__.get("_live_messages"),
-            self.__dict__.get("_live_session_messages"),
-            self.__dict__.get("_current_session_messages"),
-            session_messages_target,
-        ):
-            if isinstance(target, list) and all(id(target) != id(existing) for existing in targets):
-                targets.append(target)
 
         def message_key(message):
             if not isinstance(message, dict):
@@ -1063,98 +924,86 @@ class ModelExchange(session_events_api.TurnSignals):
                 return ("turn", message["_turn_id"])
             return None
 
-        live_messages = self.__dict__.get("_live_messages")
-        live_keys = {key for key in (message_key(item) for item in live_messages or []) if key is not None}
-        accepted = []
-        api_msgs = []
+        # 无稳定 ID 的普通 hook 全部追加，不遍历历史。插话和可靠投递只索引本批涉及的 ID。
+        batch = []
         batch_keys = set()
         for msg in msgs:
             key = message_key(msg)
-            if key is not None and key in batch_keys:
-                continue
-            accepted.append(msg)
-            if key is None or key not in live_keys:
-                api_msgs.append(msg)
             if key is not None:
-                batch_keys.add(key)
-        msgs = accepted
-        if not msgs:
-            return
-        if api_msgs:
-            self._append_to_api_cache(api_msgs)
-
-        seen = set()
-        pending_to_clear = []
-        for target in targets:
-            # The same list is often supplied as both the live request target and
-            # session target. Extend each object once.
-            if id(target) in seen:
-                continue
-            seen.add(id(target))
-            existing_keys = {message_key(item) for item in target}
-            for msg in msgs:
-                key = message_key(msg)
-                if key is not None and key in existing_keys:
-                    # 此消息可能已经在会话/镜像中。保留已有字段和位置，只清
-                    # 除临时状态，避免覆盖生产者写入的附件或元数据。
-                    for existing_item in target:
-                        if message_key(existing_item) == key and existing_item.get("_interject_pending") is True:
-                            pending_to_clear.append((existing_item, msg))
-                            break
+                if key in batch_keys:
                     continue
-                target.append(msg)
-                if key is not None:
-                    existing_keys.add(key)
-        for message, injected in pending_to_clear:
-            if "_session_snapshots" in injected:
-                message["_session_snapshots"] = injected["_session_snapshots"]
-            message.pop("_interject_pending", None)
+                batch_keys.add(key)
+            batch.append((key, msg))
+        if not batch:
+            return
 
-    def _append_injected_messages_transactional(
-        self, msgs: List[Dict[str, Any]], session_messages_target: Optional[List[Dict[str, Any]]] = None
-    ) -> None:
-        """向请求缓存和会话副本原子追加一批消息，失败时回滚已写入部分。"""
+        def existing_messages(target):
+            # 键存在代表已投递，值指向需要清除临时标记的第一条预写入消息。
+            found = {}
+            if batch_keys:
+                for item in target:
+                    key = message_key(item)
+                    if key in batch_keys and found.get(key) is None:
+                        found[key] = item if item.get("_interject_pending") is True else None
+            return found
+
+        live = self.__dict__.get("_live_messages")
+        targets = {
+            id(target): (target, len(target))
+            for target in (
+                live,
+                self.__dict__.get("_live_session_messages"),
+                self.__dict__.get("_current_session_messages"),
+                session_messages_target,
+            )
+            if isinstance(target, list)
+        }
+        live_keys = existing_messages(live or ())
+        api_msgs = [msg for key, msg in batch if key not in live_keys]
         old_cache = self.__dict__.get("_api_messages_cache")
         old_cache_len = len(old_cache) if isinstance(old_cache, list) else 0
         old_vision_flag = self.__dict__.get("_api_cache_has_vision_refs")
-        targets = [
-            self.__dict__.get("_live_messages"),
-            self.__dict__.get("_live_session_messages"),
-            self.__dict__.get("_current_session_messages"),
-            session_messages_target,
-        ]
-        target_lengths = {}
-        pending_states = []
-        for target in targets:
-            if isinstance(target, list):
-                target_lengths.setdefault(id(target), (target, len(target)))
-                pending_states.extend(
-                    (item, item.get("_interject_pending"))
-                    for item in target
-                    if isinstance(item, dict) and "_interject_pending" in item
-                )
+        pending = []
+        missing = object()
         try:
-            self._append_injected_messages(msgs, session_messages_target)
+            if api_msgs:
+                self._append_to_api_cache(api_msgs)
+            for target, _ in targets.values():
+                existing = live_keys if target is live else existing_messages(target)
+                for key, msg in batch:
+                    if key not in existing:
+                        target.append(msg)
+                    elif (item := existing[key]) is not None:
+                        pending.append((item, msg, item.get("_session_snapshots", missing)))
+
+            # 所有列表写入成功后再确认插话。保持预写入消息的位置、附件和其他元数据。
+            for item, msg, _ in pending:
+                if "_session_snapshots" in msg:
+                    item["_session_snapshots"] = msg["_session_snapshots"]
+                item.pop("_interject_pending", None)
         except Exception:
-            for target, length in target_lengths.values():
+            for target, length in targets.values():
                 del target[length:]
-            current_cache = self.__dict__.get("_api_messages_cache")
-            if current_cache is old_cache and isinstance(current_cache, list):
-                del current_cache[old_cache_len:]
+            if self.__dict__.get("_api_messages_cache") is old_cache and isinstance(old_cache, list):
+                del old_cache[old_cache_len:]
             self._api_messages_cache = old_cache
             self._api_cache_has_vision_refs = old_vision_flag
             state = self.__dict__.get("_state")
             if state is not None:
                 state.api_cache.cache = old_cache
-            for item, pending in pending_states:
-                if pending is None:
-                    item.pop("_interject_pending", None)
+            for item, _, snapshots in pending:
+                item["_interject_pending"] = True
+                if snapshots is missing:
+                    item.pop("_session_snapshots", None)
                 else:
-                    item["_interject_pending"] = pending
+                    item["_session_snapshots"] = snapshots
             raise
 
+    # 所有注入统一事务提交，保留原入口供队列消费和插件调用。
+    _append_injected_messages_transactional = _append_injected_messages
+
     def _inject_pending_hook_messages(
-        self, session_messages_target: List = None, include_team_mail: bool = True
+        self, session_messages_target: Optional[List] = None, include_team_mail: bool = True
     ) -> None:
         """消费 backend 队列中的 PostToolUse 等 hook 消息并注入到 API 缓存。
 
@@ -1179,6 +1028,7 @@ class ModelExchange(session_events_api.TurnSignals):
                 邮件保持 pending，由流结束后的 _check_and_process_pending
                 走非流式 _process_team_task 正常处理。
         """
+        q = queue_messages = None
         try:
             backend = getattr(self.tool_resources, "_backend", None)
             if not backend:
@@ -1190,14 +1040,8 @@ class ModelExchange(session_events_api.TurnSignals):
             queue_messages = _take_session_hooks(
                 q, getattr(self, "session_id", ""), request_id=getattr(self, "_delivery_request_id", "")
             )
+            # 用副本处理 PluginChanged 净零合并。确认原队列全部条目，避免 queue.join 永久等待。
             msgs = list(queue_messages)
-            # 即使 PluginChanged 净零合并后不再注入，也必须确认所有已取出的
-            # queue 项。这里不能用过滤后的 msgs 长度，否则 queue.join 永远
-            # 等待被净零删除的条目。
-            queue_count = len(queue_messages)
-            committed = False
-
-            # PluginChanged 净零合并提前判定，以原队列索引跟踪消费确认。
             try:
                 from ..dependencies import hook_manager_api
                 merge_plugin_diffs_net_zero = hook_manager_api.merge_plugin_diffs_net_zero
@@ -1260,13 +1104,11 @@ class ModelExchange(session_events_api.TurnSignals):
             if injected:
                 self._append_injected_messages_transactional(injected, session_messages_target)
                 logger.debug(f"[HookManager] Injected {len(injected)} hook msgs from queue")
-            # API 请求缓存和会话列表已全部写入后才确认出队。净零过滤掉的
-            # PluginChanged 也包含在 queue_count 中，统一完成 queue 计数。
+            # 提交成功后解除原件引用。后续事件出错也不能将已投递的消息重新入队。
             from ..dependencies import session_io
-            _ack_hook_messages = session_io.internal_ack_hook_messages
 
-            _ack_hook_messages(q, queue_count)
-            committed = True
+            session_io.internal_ack_hook_messages(q, len(queue_messages))
+            queue_messages = None
             if interject_count:
                 logger.info(
                     f"[Interject] 消费插话 {interject_count} 条 session={str(self.session_id)[:8]} "
@@ -1279,11 +1121,9 @@ class ModelExchange(session_events_api.TurnSignals):
             if not include_team_mail:
                 return
             from ..dependencies import teams
-            from ..dependencies import session_io
             _format_hook_output = session_io.internal_format_hook_output
-            from ..dependencies import message_content_api
-            team_mail_content = message_content_api.team_mail_content
-            team_mail_envelope = message_content_api.team_mail_envelope
+            team_mail_content = engine_messages.team_mail_content
+            team_mail_envelope = engine_messages.team_mail_envelope
 
             # 同一后台可并行运行多个成员，不能消费前台会话或同窗口其他成员的邮件。
             sid = str(getattr(self, "session_id", "") or "")
@@ -1316,23 +1156,21 @@ class ModelExchange(session_events_api.TurnSignals):
                 raise
             logger.info(f"[TeamMail] Worker 注入团队邮件: #{mail['id']} → {member[:8]}")
         except Exception as e:
-            if 'q' in locals() and 'queue_messages' in locals() and not committed:
+            if q is not None and queue_messages:
                 from ..dependencies import session_io
-                _requeue_hook_messages = session_io.internal_requeue_hook_messages
 
-                _requeue_hook_messages(q, queue_messages)
+                session_io.internal_requeue_hook_messages(q, queue_messages)
             logger.exception(f"[HookManager] 注入待处理消息失败，未确认的消息已留队重试: {e}")
 
-    def _inject_pending_pretool_messages(self, session_messages_target: List = None) -> None:
+    def _inject_pending_pretool_messages(self, session_messages_target: Optional[List] = None) -> None:
         """消费 backend 的 PreToolUse 消息队列，在 tool result 之前注入。
 
         与 _inject_pending_hook_messages 使用不同的队列，确保 PreToolUse
         在 tool result 之前、PostToolUse 在 tool result 之后出现。
         """
+        q = msgs = None
         try:
             backend = getattr(self.tool_resources, "_backend", None)
-            if not backend:
-                return
             q = getattr(backend, "_pre_tool_message_queue", None)
             if q is None:
                 return
@@ -1342,19 +1180,20 @@ class ModelExchange(session_events_api.TurnSignals):
             )
             if msgs:
                 # 传输字段只从副本移除，事务失败时队列仍保留原始路由。
-                own = [{k: v for k, v in msg.items() if k != "_delivery_session_id"} for msg in msgs]
+                own = [
+                    {k: v for k, v in msg.items() if k not in ("_delivery_session_id", "_delivery_request_id")}
+                    for msg in msgs
+                ]
                 self._append_injected_messages_transactional(own, session_messages_target)
                 logger.debug(f"[HookManager] Injected {len(own)} pretool msgs from queue")
             from ..dependencies import session_io
-            _ack_hook_messages = session_io.internal_ack_hook_messages
 
-            _ack_hook_messages(q, len(msgs))
+            session_io.internal_ack_hook_messages(q, len(msgs))
         except Exception as e:
-            if 'q' in locals() and 'msgs' in locals():
+            if q is not None and msgs:
                 from ..dependencies import session_io
-                _requeue_hook_messages = session_io.internal_requeue_hook_messages
 
-                _requeue_hook_messages(q, msgs)
+                session_io.internal_requeue_hook_messages(q, msgs)
             logger.exception(f"[HookManager] PreToolUse 注入失败，消息保留待重试: {e}")
 
     def _defer_unread_mail(self) -> None:
@@ -1380,8 +1219,8 @@ class ModelExchange(session_events_api.TurnSignals):
             回收的插话条数
         """
         backend = getattr(self.tool_resources, "_backend", None)
-        q = getattr(backend, "_hook_message_queue", None) if backend is not None else None
-        if q is None:
+        q = getattr(backend, "_hook_message_queue", None)
+        if backend is None or q is None:
             return 0
         from ..dependencies import session_io
         _ack_hook_messages = session_io.internal_ack_hook_messages
@@ -1844,7 +1683,7 @@ class ModelExchange(session_events_api.TurnSignals):
             for msg in partial_sequence:
                 if msg not in snapshot:
                     snapshot.append(msg)
-        return consolidate_messages(snapshot)
+        return _normalize_snapshot(snapshot)
 
     def _clear_pending_response_state(self):
         """
@@ -1963,40 +1802,26 @@ class ModelExchange(session_events_api.TurnSignals):
         # worker 退出后不再复用压缩检查点和投影副本。
         self.__dict__.pop("_request_context", None)
         self._partial_content_backup = None
+        self._mem_trace_snapshot = None
         # 清理消息引用（非 state 管理的）
         self.messages = []
         self.session_messages = []
         self._current_api_messages = []
         self._current_system_prompt = ""
 
-        # 使用 ExchangeState 清理所有状态
+        # 常规同步会把实例上的最新会话和压缩状态写回 state。清理时先解除这两个旧引用。
+        self._live_messages = self._live_session_messages = None
         self._state.full_cleanup()
+        self._current_session_messages = self._state.session.current_messages
+        self._last_compaction_state = self._state.compaction.last_state
         self._sync_state_from_state()
-        # [T28 L4] 与 full_cleanup 换新 deque 对齐
         self._chunks_total_len = 0
-
-        # 清理问题/回答状态
-
-        # 清理会话缓存
-        self._current_session_messages = []
 
         # 清理 HTTP 客户端和流式响应引用
         with self._stream_lock:
             self._http_client = None
             self._cached_api_config = None
             self._current_response = None
-
-        # 🔧 修复：清空 EventBus 订阅者，防止 handler 闭包引用残留
-        # 如果不清理，EventBus 的 _handlers 字典中保留所有订阅的 lambda 闭包，
-        # 这些闭包捕获了 worker 自身的引用，形成循环引用阻止 GC。
-        try:
-            if hasattr(self, "_event_bus") and self._event_bus is not None:
-                self._event_bus.clear()
-                self._event_bus = None
-        except Exception:
-            pass
-        if hasattr(self, "_state") and self._state is not None:
-            self._state.event_bus = None
 
         # 🔧 修复：主动压缩进程堆，让 Python 分配器归还空闲 arena 给 OS
         # 防止 RSS 在多次对话间持续增长不下降
@@ -2307,11 +2132,14 @@ class ModelExchange(session_events_api.TurnSignals):
             msg["provider_name"] = self._cached_provider_name
         return msg
 
-    def _make_assistant_msg(self, content, model_name, reasoning_content, timestamp):
-        """构建 assistant 消息 dict（消除 3 处重复构造）"""
-        # ts_ms：毫秒级时间戳。timestamp 只有秒级精度，同轮内连发的多条
-        # assistant/tool 消息排不出先后（轨迹分析需要顺序与间隔）。
-        msg = {"role": "assistant", "timestamp": timestamp, "ts_ms": int(time.time() * 1000)}
+    def _make_assistant_msg(self, content, model_name, reasoning_content, timestamp, *, tool_call=None):
+        """组装助手消息，工具声明和末尾回复共用耗时、思考和模型元数据。"""
+        msg = {"role": "assistant", "timestamp": timestamp}
+        if tool_call:
+            msg["tool_calls"] = [tool_call]
+        else:
+            # 工具结果另有执行层记录的 ts_ms。仅为正文补记生成时间。
+            msg["ts_ms"] = int(time.time() * 1000)
         # 本次 LLM 调用耗时（毫秒，来自 _make_api_call 前后打点）。落盘 →
         # 重新加载会话后仍然看得到（实时信号测出来的耗时重启即丢）。
         elapsed_ms = getattr(self, "_last_llm_elapsed_ms", 0.0) or 0.0
@@ -2366,10 +2194,7 @@ class ModelExchange(session_events_api.TurnSignals):
         # 预缓存：避免循环内重复调用
         model_name = self._cached_model_name
         reasoning_content = self._get_reasoning_content()
-        has_reasoning = bool(reasoning_content)
-        has_model_name = bool(model_name)
-
-        # ---- Phase 1: 构建 tool_call_map（三合一） ----
+        # 先读取响应中声明的工具。
         tool_call_map = {}
         # 来源1: _current_tool_calls
         for tc in (self._current_tool_calls or {}).values():
@@ -2405,12 +2230,15 @@ class ModelExchange(session_events_api.TurnSignals):
                 "thought_signature": buf.get("thought_signature"),
             }
 
-        # 来源3: tool_results 中未记录的回填
-        for item in tool_results or []:
+        # 与结果同时回填缺失声明，保留已经从流中获取的参数和签名。
+        tool_result_map = {}
+        for item in tool_results or ():
             if not isinstance(item, dict):
                 continue
             tc_id = item.get("tool_call_id")
-            if tc_id and tc_id not in tool_call_map:
+            if not tc_id:
+                continue
+            if tc_id not in tool_call_map:
                 tool_call_map[tc_id] = {
                     "id": tc_id,
                     "type": "function",
@@ -2419,158 +2247,93 @@ class ModelExchange(session_events_api.TurnSignals):
                         "arguments": item.get("arguments", "{}"),
                     },
                 }
+            tool_result_map[tc_id] = {
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "name": item.get("name", "tool"),
+                "arguments": item.get("arguments", {}),
+                "content": item.get("content", ""),
+                "success": item.get("success", True),
+                "round_id": item.get("round_id"),
+                "timestamp": item.get("timestamp", now_ts),
+                "diff": item.get("diff"),
+                "anchors": item.get("anchors"),
+                "echarts": item.get("echarts"),
+                "lsp_diagnostic": item.get("lsp_diagnostic"),
+            }
+            if item.get("_context_ingested"):
+                tool_result_map[tc_id]["_context_ingested"] = True
+            # 成果条目：与 ts_ms 同理，重建 dict 时漏掉 → 重开会话成果栏丢失
+            if item.get("artifacts"):
+                tool_result_map[tc_id]["artifacts"] = item["artifacts"]
+            # ⚠️ 轨迹计时字段必须透传：ts_ms / trace_phases 由执行层
+            # _build_result_dict 写入，是 agent_trace 在**重载会话后**恢复
+            # 真实耗时的唯一数据源（运行时 timing 表只存在于内存）。
+            # 这里重建 dict 时漏掉 → 重载后所有工具条目耗时退化成
+            # 「下一条起点 − 本条起点」并封顶显示 ≥3.00 s。
+            _ts_ms = item.get("ts_ms")
+            if isinstance(_ts_ms, (int, float)) and not isinstance(_ts_ms, bool) and _ts_ms > 0:
+                tool_result_map[tc_id]["ts_ms"] = int(_ts_ms)
+            _phases = item.get("trace_phases")
+            if isinstance(_phases, dict) and _phases:
+                tool_result_map[tc_id]["trace_phases"] = dict(_phases)
+            _ptc = item.get("ptc_trace")
+            if isinstance(_ptc, dict):
+                tool_result_map[tc_id]["ptc_trace"] = dict(_ptc)
 
-        # ---- Phase 2: 构建 tool_result_map ----
-        tool_result_map = {}
-        if tool_results:
-            for item in tool_results:
-                if not isinstance(item, dict):
-                    continue
-                tc_id = item.get("tool_call_id")
-                if not tc_id:
-                    continue
-                tool_result_map[tc_id] = {
-                    "role": "tool",
-                    "tool_call_id": tc_id,
-                    "name": item.get("name", "tool"),
-                    "arguments": item.get("arguments", {}),
-                    "content": item.get("content", ""),
-                    "success": item.get("success", True),
-                    "round_id": item.get("round_id"),
-                    "timestamp": item.get("timestamp", now_ts),
-                    "diff": item.get("diff"),
-                    "anchors": item.get("anchors"),
-                    "echarts": item.get("echarts"),
-                    "lsp_diagnostic": item.get("lsp_diagnostic"),
-                }
-                if item.get("_context_ingested"):
-                    tool_result_map[tc_id]["_context_ingested"] = True
-                # 成果条目：与 ts_ms 同理，重建 dict 时漏掉 → 重开会话成果栏丢失
-                if item.get("artifacts"):
-                    tool_result_map[tc_id]["artifacts"] = item["artifacts"]
-                # ⚠️ 轨迹计时字段必须透传：ts_ms / trace_phases 由执行层
-                # _build_result_dict 写入，是 agent_trace 在**重载会话后**恢复
-                # 真实耗时的唯一数据源（运行时 timing 表只存在于内存）。
-                # 这里重建 dict 时漏掉 → 重载后所有工具条目耗时退化成
-                # 「下一条起点 − 本条起点」并封顶显示 ≥3.00 s。
-                _ts_ms = item.get("ts_ms")
-                if isinstance(_ts_ms, (int, float)) and not isinstance(_ts_ms, bool) and _ts_ms > 0:
-                    tool_result_map[tc_id]["ts_ms"] = int(_ts_ms)
-                _phases = item.get("trace_phases")
-                if isinstance(_phases, dict) and _phases:
-                    tool_result_map[tc_id]["trace_phases"] = dict(_phases)
-                _ptc = item.get("ptc_trace")
-                if isinstance(_ptc, dict):
-                    tool_result_map[tc_id]["ptc_trace"] = dict(_ptc)
-
-        # ---- Phase 3: 过滤无结果的 tool_call（原地 del，避免重建 dict） ----
+        # 有结果时过滤未能配对的声明。
         if tool_result_map:
             orphan_ids = [tc_id for tc_id in tool_call_map if tc_id not in tool_result_map]
             for tc_id in orphan_ids:
                 logger.warning(f"[ToolCall预防] 过滤了无结果的 tool_call: {tc_id[:20]}...")
                 del tool_call_map[tc_id]
 
-        # ---- Phase 4: 构建 sequence + 用 set 跟踪已添加的 tool_result ----
+        # 已交付的调用及结果从映射移除。重复标记不能重复声明相同 ID 或拆断正文。
         sequence = []
-        added_tool_ids = set()
-        pending_text_blocks = []
+        pending_text = []
+        recorded = 0
 
-        response_blocks = self._response_content_blocks
-        if response_blocks:
-            for block in response_blocks:
-                if not isinstance(block, dict):
-                    continue
-                block_type = block.get("type")
+        def append_call(tc_id, text=""):
+            call = tool_call_map.pop(tc_id)
+            sequence.append(self._make_assistant_msg(text, model_name, reasoning_content, now_ts, tool_call=call))
+            if result := tool_result_map.pop(tc_id, None):
+                sequence.append(result)
 
-                if block_type == "text":
-                    text = str(block.get("text", ""))
-                    if text:
-                        pending_text_blocks = append_text_block(pending_text_blocks, text)
-                    continue
-
-                if block_type != "tool_call_marker":
-                    continue
-
-                tc_id = str(block.get("tool_call_id") or "")
-                tool_call = tool_call_map.get(tc_id)
-
-                # assistant 消息
-                asst_msg = {"role": "assistant", "timestamp": now_ts}
-                if pending_text_blocks:
-                    asst_msg["content"] = pending_text_blocks[0].get("text")
-                if tool_call:
-                    asst_msg["tool_calls"] = [tool_call]
-                if has_reasoning:
-                    asst_msg["reasoning_content"] = reasoning_content
-                if has_model_name:
-                    asst_msg["model_name"] = model_name
-                self._attach_model_meta(asst_msg)
-                # ⚠️ tool_calls assistant 也要落盘本次 API 调用耗时（含 thinking）：
-                # 纯文本回复走 _make_assistant_msg 已带 elapsed_ms，这里漏了
-                # 会导致「思考+决定调工具」的条目在轨迹里耗时为 0 / 拿整轮顶替。
-                _llm_ms = getattr(self, "_last_llm_elapsed_ms", 0.0) or 0.0
-                if _llm_ms > 0:
-                    asst_msg["elapsed_ms"] = round(float(_llm_ms), 1)
-                _ttft = getattr(self, "_last_ttft_ms", 0.0) or 0.0
-                if _ttft > 0:
-                    asst_msg["ttft_ms"] = round(float(_ttft), 1)
-                if asst_msg.get("content") or asst_msg.get("tool_calls"):
-                    sequence.append(asst_msg)
-
-                pending_text_blocks = []
-
-                tool_result = tool_result_map.get(tc_id)
-                if tool_result:
-                    sequence.append(tool_result)
-                    added_tool_ids.add(tc_id)
-
-        # ---- Phase 5: Orphan tool_result（用集合查找替代 O(n*m) 循环） ----
-        for tc_id, tool_result in tool_result_map.items():
-            if tc_id in added_tool_ids:
+        for block in self._response_content_blocks or ():
+            if not isinstance(block, dict):
                 continue
-            # ⚠️ 必须从 tool_call_map 取声明结构（含 id/function.name/arguments）。
-            # 修复前误取 tool_result_map：tool 结果 dict 无 id/function 键，
-            # 塞进 tool_calls 后序列化出 {id:"", function:{name:null}} 的畸形声明，
-            # 后续 tool result 的真实 id 在服务端找不到声明 → MiniMax 2013 错误。
-            tool_call = tool_call_map.get(tc_id)
-            asst_msg = {"role": "assistant", "timestamp": now_ts}
-            if has_reasoning:
-                asst_msg["reasoning_content"] = reasoning_content
-            if has_model_name:
-                asst_msg["model_name"] = model_name
-            self._attach_model_meta(asst_msg)
-            if tool_call:
-                asst_msg["tool_calls"] = [tool_call]
-            _llm_ms = getattr(self, "_last_llm_elapsed_ms", 0.0) or 0.0
-            if _llm_ms > 0:
-                asst_msg["elapsed_ms"] = round(float(_llm_ms), 1)
-            _ttft = getattr(self, "_last_ttft_ms", 0.0) or 0.0
-            if _ttft > 0:
-                asst_msg["ttft_ms"] = round(float(_ttft), 1)
-            if asst_msg.get("tool_calls"):
-                sequence.append(asst_msg)
-            sequence.append(tool_result)
+            if block.get("type") == "text":
+                chunk = str(block.get("text", ""))
+                pending_text.append(chunk)
+                recorded += len(chunk)
+            elif block.get("type") == "tool_call_marker":
+                tc_id = str(block.get("tool_call_id") or "")
+                if tc_id in tool_call_map:
+                    append_call(tc_id, "".join(pending_text))
+                    pending_text.clear()
 
-        # ---- Phase 6: 尾部文本 / 兜底 ----
-        if pending_text_blocks:
-            sequence.append(
-                self._make_assistant_msg(
-                    pending_text_blocks[0].get("text"), model_name, reasoning_content if has_reasoning else None, now_ts
-                )
-            )
-        elif not sequence and self.full_response:
-            text = append_text_block([], self.full_response)[0].get("text")
-            sequence.append(
-                self._make_assistant_msg(text, model_name, reasoning_content if has_reasoning else None, now_ts)
-            )
+        # 无标记的结果仍需先声明，再附带对应工具输出。
+        for tc_id in list(tool_result_map):
+            append_call(tc_id)
+
+        # 片段可能已写入原始缓冲，但尚未达到流式块的冲刷阈值。
+        text = "".join(pending_text)
+        if self._response_chunks and (not recorded or self._chunks_total_len > recorded):
+            raw = "".join(self._response_chunks)
+            prefix = "".join(row.get("content", "") for row in sequence if row["role"] == "assistant")
+            # 仅补同一回复尚未入块的尾部。工具结果和已经拆分的文本不能重复写入。
+            if raw.startswith(prefix) and raw.startswith(text, len(prefix)):
+                text = raw[len(prefix):]
+        if not sequence and not text:
+            text = self.full_response
+        if text:
+            sequence.append(self._make_assistant_msg(text, model_name, reasoning_content, now_ts))
         elif not sequence:
             empty = {"role": "assistant", "content": [], "timestamp": now_ts}
-            if has_model_name:
-                empty["model_name"] = model_name
             self._attach_model_meta(empty)
             sequence.append(empty)
 
-        # ---- Phase 7: token_usage 注入 ----
+        # 本次请求的使用量只记入第一条助手消息。
         usage = None
         if self._last_usage:
             usage = _build_token_usage(self._last_usage, self._cache_tracker.get_last_stats())
@@ -2698,10 +2461,7 @@ class ModelExchange(session_events_api.TurnSignals):
         if artifacts:
             # 成果条目随 tool 消息一起落库：重开会话时卡片成果栏据此重建
             # （旧行为只在内存里挂栏，切会话/重启后成果不可追溯）
-            from ..dependencies import message_content_api
-            normalize_artifact_items = message_content_api.normalize_artifact_items
-
-            clean_artifacts = normalize_artifact_items(artifacts)
+            clean_artifacts = engine_messages.normalize_artifact_items(artifacts)
             if clean_artifacts:
                 result["artifacts"] = clean_artifacts
         if isinstance(raw_content,(dict,list)):
@@ -2709,26 +2469,11 @@ class ModelExchange(session_events_api.TurnSignals):
         return result
 
     def _try_inject_vision_content(
-        self, tool_results, current_messages, session_messages: Optional[List[Dict]] = None
+        self, tool_results, current_messages, session_messages: Optional[List[Dict]] = None, *, rebuild_cache: bool = True
     ) -> bool:
-        """
-        截图/read 图片工具结果在视觉模型 → 将图片以 base64 注入到最后一个用户消息。
+        """将本批视觉工具的图片作为一条独立用户消息写入请求与会话，返回是否已注入。
 
-        触发条件：
-        1. 本轮工具执行结果中有成功的 screenshot 工具，或
-        2. 有成功的 read 工具且读取的是图片文件（返回了 image_data）
-        3. 当前模型支持视觉（supports_vision=True）
-
-        注入方式：
-        在最后一条 user 消息的 content 中追加 image_url 块（multimodal list 格式）。
-        这样 LLM 在下一轮 API 调用时就能看到图片内容。
-        支持同轮注入多张图片（如同时截图 + 读取图片）。
-
-        同时也会注入到 session_messages（如果传入），确保注入的图片在会话历史中持久化，
-        跨多轮对话不会丢失。
-
-        Returns:
-            bool: True 表示成功注入了图片（调用方应跳过后续的 _append_to_api_cache）
+        SessionModel 在下一次 prepare 才拥有完整请求，允许它延迟重建协议缓存。
         """
         if not tool_results or not current_messages:
             return False
@@ -2767,13 +2512,9 @@ class ModelExchange(session_events_api.TurnSignals):
                     "You cannot see images. Only describe what you know from the text.\n"
                     "</system-reminder>"
                 )
-                for msg in current_messages:
-                    if msg.get("role") == "tool" and msg.get("name") in _non_vision_tools:
-                        existing = msg.get("content", "")
-                        if isinstance(existing, str) and _nv_hint not in existing:
-                            msg["content"] = existing + _nv_hint
-                if session_messages is not None:
-                    for msg in session_messages:
+                targets = (current_messages, None if session_messages is current_messages else session_messages)
+                for target in targets:
+                    for msg in target or ():
                         if msg.get("role") == "tool" and msg.get("name") in _non_vision_tools:
                             existing = msg.get("content", "")
                             if isinstance(existing, str) and _nv_hint not in existing:
@@ -2847,13 +2588,7 @@ class ModelExchange(session_events_api.TurnSignals):
         if omitted:
             logger.info(f"[Vision] 总量超预算，已省略末尾 {omitted} 张图片")
 
-        # ---- 用 hook 注入模式插入一条 user 消息承载图片 ----
-        # 根因：之前将图片注入到旧 user message，LLM 无法将图片与工具调用关联。
-        # LLM 调用 read/screenshot 后看到工具结果是文本描述，认为"任务未完成"，
-        # 继续循环调用工具。即使图片已注入旧消息，LLM 也不把它视为工具调用结果。
-        # 修复方案：新建一条 user 消息用标准 image_url 格式承载图片，采用与 hook
-        # 相同的注入模式（仅加入 API 缓存和 session_messages，不加 current_messages），
-        # 避免被 UI 渲染为多余卡片，同时让 LLM 以常规方式看到图片。
+        # 单独注入工具图片，保留它与产生图片的工具结果之间的顺序。
         tool_names_str = ", ".join(r.get("name", "") for r in tool_results if isinstance(r, dict) and r.get("success"))
         omission_hint = f" 已省略 {omitted} 张图片（总量超预算）。" if omitted else ""
         vision_content: List[Dict] = [
@@ -2898,37 +2633,31 @@ class ModelExchange(session_events_api.TurnSignals):
             "_hook_event": "vision_inject",
         }
 
-        # hook 注入模式：与 _inject_pending_hook_messages 一致的流程
-        # 1) API 缓存（LLM 可见） 2) _current_session_messages（持久化）
-        # 3) session_messages（UI 回调） 4) current_messages（后续轮次可见）
-        self._append_to_api_cache([vision_msg])
-        self._current_session_messages.append(vision_msg)
-        if session_messages is not None:
-            session_messages.append(dict(vision_msg))
+        # 会话、镜像和请求可能共享列表，每个对象只写一次。
         current_messages.append(vision_msg)
+        if self._current_session_messages is not current_messages:
+            self._current_session_messages.append(vision_msg)
+        if (
+            session_messages is not None
+            and session_messages is not self._current_session_messages
+            and session_messages is not current_messages
+        ):
+            session_messages.append(dict(vision_msg))
 
         logger.info(
             f"[Vision] Injected {len(data_uris)} image(s) via hook pattern for {model_name} (tools: {tool_names_str}) "
             f"persist 成功 {persist_ok} / 降级 {persist_fallback}"
         )
 
-        # 重建 API 缓存：current_messages 已被修改（含 image_url），
-        # 但 _api_messages_cache 仍是旧版本（无图片）。
-        # 此处立即重建完整缓存，确保后续 append 操作在正确基线上增量更新。
-        try:
-            self._set_api_messages_cache(self._serialize_for_api(current_messages).messages)
-            self._api_messages_built = True
-        except Exception as cache_e:
-            logger.warning(f"[Vision] Failed to rebuild API cache: {cache_e}")
-            self._api_messages_cache = None
-            # state 同步置空（与实例一致）：否则 _sync_state_from_state 回读旧列表，
-            # 「置空让下轮全量重建」的意图失效，重试请求继续用缺图旧 cache
-            _state = self.__dict__.get("_state")
-            if _state is not None:
-                _state.api_cache.cache = None
-            self._api_messages_built = False
-            self._api_cache_has_vision_refs = None  # cache 置空 → 标志同步回到未知
-        return True  # 重建了完整缓存，调用方应跳过 _append_to_api_cache
+        cache = None
+        if rebuild_cache:
+            try:
+                cache = self._serialize_for_api(current_messages).messages
+            except Exception as cache_e:
+                logger.warning(f"[Vision] Failed to rebuild API cache: {cache_e}")
+        self._set_api_messages_cache(cache)
+        self._api_messages_built = cache is not None
+        return True
 
     def _fix_tool_result_order(self, messages: List[Dict]) -> tuple[List[Dict], bool]:
         """
@@ -3312,7 +3041,7 @@ class ModelExchange(session_events_api.TurnSignals):
         """是否走 responses 协议（``_resolve_transport_id`` 的布尔投影）。"""
         return self._resolve_transport_id(llm_config) == "openai_responses"
 
-    def _make_api_call(self, messages: List[Dict], use_cache: bool = True) -> (bool, bool):
+    def _make_api_call(self, messages: List[Dict], use_cache: bool = True) -> tuple[bool | None, bool | None]:
         control = RequestControl(lambda: self._is_cancelled or self._lifetime_expired())
         gate = self.__dict__.get("_interjections")
         listener = gate.listening(control.interrupt, self._has_pending_interject) if gate else nullcontext()
@@ -3379,7 +3108,7 @@ class ModelExchange(session_events_api.TurnSignals):
 
                 self.context_checkpoint.emit(checkpoint)
                 self._emit_compaction_status(checkpoint.get("state", {}))
-                event = checkpoint_activity(previous, checkpoint, summary_started is not None)
+                event: dict | None = checkpoint_activity(previous, checkpoint, summary_started is not None)
                 previous = checkpoint
                 if summary_started is not None:
                     event = event or {"kind": "interrupted"}
@@ -3455,21 +3184,12 @@ class ModelExchange(session_events_api.TurnSignals):
             if messages is not source_messages:
                 use_cache = False
 
-        # 性能优化：使用缓存的 API 消息。cache 常驻轻量 image_ref 形态（出口已
-        # 回收），发送前 _materialize_for_send 物化出 data URI 副本（请求作用域）
-        # [T-C] responses 模式跳过 chat 形态序列化：transport 只消费内部 messages
-        # （自己序列化 input_items），chat 形态 api_messages 对它无效——白付
-        # revive/revoke 双扫 + 全量序列化 + 缓存物化，每轮工具迭代 O(N) 纯开销。
-        # 判据必须用原始 flags（_serialize_for_api 内部强制 False 后不可判）。
-        # 安全性：2013/missing_args 自愈带 not _is_responses_transport 守卫，不受
-        # api_messages=None 影响；hook 注入基座 run() 的 cache 初始化保留不动。
-        _responses_mode = False
-        try:
-            _responses_mode = bool(self._adapter_flags().use_responses_api)
-        except Exception:
-            _responses_mode = False
-
-        if _responses_mode:
+        # 以最终选中的传输器为准，覆盖手动选择协议与适配器默认值不一致的情况。
+        # Responses 直接从内部消息生成 input，必须物化这份副本，否则 image_ref 会被静默丢弃。
+        active_transport = self._get_chat_transport(self._resolve_transport_id(self.llm_config))
+        _is_responses_transport = getattr(active_transport, "id", "") == "openai_responses"
+        if _is_responses_transport:
+            messages = self._materialize_for_send(messages)
             api_messages = None
         elif use_cache and self._api_messages_cache is not None:
             api_messages = self._materialize_for_send(self._api_messages_cache)
@@ -3490,15 +3210,6 @@ class ModelExchange(session_events_api.TurnSignals):
         auth_headers = self._build_auth_headers()
 
         max_retries = MAX_SENDS
-        # 协议分派（Phase 3：responses 也是 transport 插件，worker 只认 id）：
-        # 1) 手选 transport:<id> / 旧键 responses / 协议入口 responses
-        # 2) adapter 声明（flags.protocol / extra["transport"]）
-        # 3) 注册表默认（openai_chat）
-        transport_id = self._resolve_transport_id(self.llm_config)
-        active_transport = self._get_chat_transport(transport_id)
-        # 自愈（tool_order / missing_args）修的是 chat 形态 api_messages；
-        # responses 由 transport 自己从内部消息序列化，chat 形态修复对它无效
-        _is_responses_transport = getattr(active_transport, "id", "") == "openai_responses"
         if active_transport is not None and not self._transport_supports_streaming(active_transport):
             self.stream = False
         # sink 配对校验：transport 声明的 sink_id 缺失时提前报错（否则静默用错 sink 解析响应）
@@ -3533,6 +3244,7 @@ class ModelExchange(session_events_api.TurnSignals):
                 # 沿用上一次的 ttft 会出现 ttft>elapsed（生成秒为负）。
                 self._llm_req_t0 = time.monotonic()
                 self._last_ttft_ms = 0.0
+                self._last_usage = None  # 新连接的累计用量不能混入失败请求的计数
                 # 新一次请求 = 新连接：空闲计时与「已输出」判定都要从零开始，
                 # 否则上一次已产出内容会让本轮首字前就用窄档阈值（90s 而非 180s）。
                 self._stream_saw_output = False
@@ -3600,8 +3312,11 @@ class ModelExchange(session_events_api.TurnSignals):
                             else:
                                 retry = None
                             if retry and retry != messages:
-                                fresh = None if _is_responses_transport else self._serialize_for_api(retry).messages
-                                payload = self._materialize_for_send(fresh) if fresh is not None else None
+                                if _is_responses_transport:
+                                    retry = self._materialize_for_send(retry)
+                                    payload = None
+                                else:
+                                    payload = self._materialize_for_send(self._serialize_for_api(retry).messages)
                                 check_request_budget(
                                     payload if payload is not None else retry, self.tools, retry_config, strict=True
                                 )
@@ -3620,7 +3335,7 @@ class ModelExchange(session_events_api.TurnSignals):
                         or "tool_calls" in error_str.lower()
                     )
 
-                    if is_tool_call_order_error and may_resend and not _is_responses_transport:
+                    if is_tool_call_order_error and may_resend and api_messages is not None:
                         # 自动修复 tool result 顺序问题
                         logger.warning("[API] 检测到 tool call result 顺序错误 (2013)，尝试自动修复...")
                         # 🛡️ 仅调用一次修复：api_messages 与 messages 的 tool_call_id 集合等价
@@ -3650,7 +3365,7 @@ class ModelExchange(session_events_api.TurnSignals):
                         "Missing required arguments" in error_str or "missing a required argument" in error_str.lower()
                     )
 
-                    if is_missing_args_error and may_resend and not _is_responses_transport:
+                    if is_missing_args_error and may_resend and api_messages is not None:
                         logger.warning("[API] 检测到工具参数丢失错误，尝试从历史消息中恢复...")
 
                         # 尝试从历史消息中恢复 tool_calls 的参数
@@ -3671,8 +3386,8 @@ class ModelExchange(session_events_api.TurnSignals):
                             logger.warning("[API] 无法恢复工具参数，保持现有消息")
 
                     # 其他 BadRequestError 继续抛出
-                    if hasattr(e, "response") and e.response is not None:
-                        resp_body = getattr(e.response, "text", "") or ""
+                    if (error_response := getattr(e, "response", None)) is not None:
+                        resp_body = getattr(error_response, "text", "") or ""
                         logger.error(f"[API] Error response body: {resp_body[:500]}")
                     raise
                 error_str = str(e)
@@ -3897,6 +3612,7 @@ class ModelExchange(session_events_api.TurnSignals):
                 # 构建包含已接收内容的 partial 消息，避免内容丢失。
                 self._restore_partial_content_backup()
                 raise
+        raise RequestDeadline("模型请求已达到发送次数上限")
 
     def _cap_max_output_tokens(self, model: str, requested: int) -> int:
         return cap_output_tokens(model, requested, self.llm_config)

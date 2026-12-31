@@ -474,3 +474,35 @@ def test_live_old_quote_uses_worker_rules_for_nested_and_incomplete_thoughts():
     rendered = plugin.render_subagent_mail_quote({"body": body})
     assert "片段" not in rendered and "前缀公开答复" in rendered
     assert "无执行结果" in plugin.render_subagent_mail_quote({"body": "<THINK>只返回思考"})
+
+
+@pytest.mark.parametrize(
+    ("token", "expected"),
+    [
+        ("thread", ["thread", "newest"]),
+        ('{"thread_id":"thread"}', ["thread", "newest"]),
+        ('{"thread_id":"thread","turn_id":"gone"}', ["gone", "thread", "newest"]),
+        ('{"thread_id":"thread","turn_id":"saved"}', ["saved"]),
+        ("missing", ["missing"]),
+    ],
+)
+def test_quote_resolves_only_matching_active_turn(token, expected):
+    mod = _load_from(SUBAGENT_DIR / "ui" / "mail_quote.py")
+    seen, shown = [], []
+
+    def logs(key):
+        seen.append(key)
+        return {"found": key in ("unrelated", "newest", "saved")}
+
+    manager = SimpleNamespace(
+        get_task_logs=logs,
+        list_active_tasks=lambda: [
+            {"thread_id": "different", "task_id": "unrelated"},
+            {"thread_id": "thread", "task_id": "newest"},
+        ],
+    )
+    mod._caps_for = lambda *a, **k: lambda method, **kw: shown.append(kw["task_id"])
+    mw = SimpleNamespace(_subagent_service=lambda: manager)
+    mod.handle_open_session(token, {"window_id": "w1", "main_widget": mw})
+    assert seen == expected
+    assert shown == ([] if token == "missing" else expected[-1:])

@@ -56,36 +56,59 @@ def test_subagent_args():
 
 
 def test_task_status(qapp, qtbot):
-    from PyQt5 import sip
+    from importlib import import_module
 
-    from plugins.qt_frontend.widgets.cards.floating.sub_agent_compact_widget import SubAgentCompactFloatingWidget
+    from PyQt5 import sip
+    from PyQt5.QtGui import QPixmap
+
+    from drifox_zero.sdk import RotatingIcon
     from plugins.qt_frontend.widgets.render_helpers import _ensure_qrc_registered
 
     _ensure_qrc_registered()
-    card = SubAgentCompactFloatingWidget()
+    panel_type = import_module("plugins.system-subagent.ui").SubAgentRunPanel
+    card = panel_type()
     qtbot.addWidget(card)
     for i in range(12):
         card.add_task(str(i), "检查", "核对项目文件")
-    card._stop_rotation()
-    assert card._task_rows["0"]._rotating_icon._renderer.isValid()
+    card._stop_ticks()
+    nodes = [row._rotating_icon for row in card._rows.values()]
+    frame = QPixmap(nodes[0].size())
+    initial = nodes[0].grab().toImage()
+    card._tick_rotation()
+    assert not initial.isNull() and initial != nodes[0].grab().toImage()
 
     def rotate():
+        start = card._rotation_angle
         for _ in range(45):
-            card._update_all_rotations()
-        return card._rotation_angle
+            card._tick_rotation()
+            for node in nodes:
+                node.render(frame)
+        return [(node._angle - start) % 360 for node in nodes]
 
-    _measure("12 rows x 45 frames", rotate)
+    assert _measure("12 rows x 45 frames", rotate) == [180] * 12
+
+    # 任务看板仍通过 SDK 使用原 SVG 动画，单独保留 12 行同帧复用基准。
+    icons = [RotatingIcon(":/icons/执行中.svg", parent=card) for _ in range(12)]
+    assert all(icon._renderer.isValid() for icon in icons)
+
+    def rotate_svg():
+        for i in range(1, 46):
+            for icon in icons:
+                icon.set_angle(i * 32 % 360)
+        return [icon._angle for icon in icons]
+
+    assert _measure("12 shared SVGs x 45 frames", rotate_svg) == [0] * 12
 
     def history():
-        other = SubAgentCompactFloatingWidget()
+        other = panel_type()
         try:
             for i in range(8):
                 other.show_completed_task(str(i), "检查", "核对项目文件", tool_call_count=1000)
-            return [row.tool_count_label.text() for row in other._task_rows.values()]
+            return [row.metrics_label.text() for row in other._rows.values()]
         finally:
             sip.delete(other)
 
-    assert _measure("8 completed tasks x 1000 calls", history) == ["🔧1000"] * 8
+    assert _measure("8 completed tasks x 1000 calls", history) == ["工具 1000"] * 8
 
 
 def test_chat_stream():

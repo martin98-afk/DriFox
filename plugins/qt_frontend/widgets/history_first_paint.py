@@ -32,6 +32,7 @@ import os
 import time
 from typing import Any, Callable, Dict, Optional
 
+from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QObject, Qt, QTimer, QVariantAnimation
 from PyQt5.QtGui import QPainter, QPixmap
 from PyQt5.QtWidgets import QLabel, QWidget
@@ -290,6 +291,10 @@ class _FirstPaintCover(QLabel):
             self.setText(text)
 
 
+def _live_cover(cover: _FirstPaintCover | None) -> _FirstPaintCover | None:
+    return cover if cover is not None and not sip.isdeleted(cover) else None
+
+
 class HistoryFirstPaintGate(QObject):
     """历史重建期的首屏揭示状态机。
 
@@ -337,33 +342,17 @@ class HistoryFirstPaintGate(QObject):
         return self._session_id
 
     def cover_visible(self) -> bool:
-        cover = self._cover
-        if cover is None:
-            return False
-        try:
-            # 用 isHidden 而非 isVisible：父窗口未 show（离屏/未激活标签页）时
-            # isVisible 恒 False，但遮罩确实已挂在视口上，会在首绘时生效。
-            return not cover.isHidden()
-        except RuntimeError:
-            return False
+        # 未激活的标签页也需要在首绘时上罩，只判断遮罩自身是否隐藏。
+        cover = _live_cover(self._cover)
+        return cover is not None and not cover.isHidden()
 
     def hint_text(self) -> str:
-        cover = self._cover
-        if cover is None:
-            return ""
-        try:
-            return cover.text()
-        except RuntimeError:
-            return ""
+        cover = _live_cover(self._cover)
+        return cover.text() if cover is not None else ""
 
     def cover_style(self) -> str:
-        cover = self._cover
-        if cover is None:
-            return ""
-        try:
-            return cover.styleSheet()
-        except RuntimeError:
-            return ""
+        cover = _live_cover(self._cover)
+        return cover.styleSheet() if cover is not None else ""
 
     # ── 生命周期 ─────────────────────────────────────────
     def begin(self, session_id: Optional[str], previous_frame: QPixmap | None = None) -> None:
@@ -423,7 +412,7 @@ class HistoryFirstPaintGate(QObject):
 
     def on_theme_changed(self) -> None:
         """主题切换：等待中的遮罩就地重刷配色。"""
-        cover = self._cover
+        cover = _live_cover(self._cover)
         if cover is not None:
             cover.apply_theme()
         if self._fading is not None:
@@ -478,21 +467,18 @@ class HistoryFirstPaintGate(QObject):
         except RuntimeError:
             pass
 
-    def _sync_cover_geometry(self) -> None:
-        cover = self._cover
-        if cover is not None and (parent := cover.parentWidget()) is not None:
-            cover.setGeometry(parent.rect())
-            self._last_visible_sig = None
-            self._settled_bottom_viewport = False
-
     def eventFilter(self, a0: QObject | None, a1: QEvent | None) -> bool:
         # 输入框换高、工作台开合会在两次采样之间改变视口，下一次绘制前必须盖满。
-        if a1 is not None and a1.type() == QEvent.Type.Resize:
-            if self._cover is not None and a0 is self._cover.parentWidget():
-                self._sync_cover_geometry()
-            elif self._fading is not None and a0 is self._fading.parentWidget():
-                # 正文已经就绪。旧尺寸的图既不能拉伸，也不能留在新布局上。
-                self._finish_fade(self._fading)
+        if a1 is None or a1.type() != QEvent.Type.Resize or not isinstance(a0, QWidget):
+            return False
+        cover, fading = _live_cover(self._cover), _live_cover(self._fading)
+        if cover is not None and a0 is cover.parentWidget():
+            cover.setGeometry(a0.rect())
+            self._last_visible_sig = None
+            self._settled_bottom_viewport = False
+        elif fading is not None and a0 is fading.parentWidget():
+            # 正文已经就绪。旧尺寸的图既不能拉伸，也不能留在新布局上。
+            self._finish_fade(fading)
         return False
 
     def _read_state(self) -> Optional[Dict[str, Any]]:
@@ -511,7 +497,14 @@ class HistoryFirstPaintGate(QObject):
             self._timer.stop()
             return
         elapsed = self._elapsed_ms()
+        token = self._token
         state = self._read_state()
+        # 采集几何时宿主可能重入并切换会话。旧采样不能取消或揭示新一轮等待。
+        if token != self._token:
+            return
+        if _live_cover(self._cover) is None:
+            self.cancel()
+            return
         if state is None:
             self._settled_bottom_viewport = False
             self._settled_reading_viewport = False

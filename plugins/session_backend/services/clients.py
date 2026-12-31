@@ -115,6 +115,74 @@ def set_session_model(backend, sid, config_id, model, provider):
     return backend.get_current_session() is session
 
 
+def _interrupted_reply(messages, turn_id):
+    """返回本轮助手消息的下标。必须在合并前核对快照，以免旧问题混入新会话。"""
+    from ..core.conversation.message_content import _is_hook_message, user_turn_id
+
+    replies = []
+    for index in range(len(messages) - 1, -1, -1):
+        msg = messages[index]
+        if msg.get("role") == "assistant":
+            replies.append(index)
+        elif msg.get("role") == "user" and not msg.get("_interject_pending"):
+            if turn_id and turn_id in (user_turn_id(msg), msg.get("_delivery_id")):
+                return replies
+            if not _is_hook_message(msg):
+                break
+    return None if turn_id else replies
+
+
+def _closing_stop(backend, closing):
+    """关窗后只能使用本轮的权威快照。新保存、截断和删除都会作废票据。"""
+    from copy import copy
+
+    from ..core.conversation.message_merge import merge_worker_messages
+
+    sid = closing.get("session_id")
+    history = backend.history_manager
+    if not sid or history is None or history.writes_message_log or not backend.owns_session(sid):
+        return None
+    current = backend.get_current_session()
+    if current is None or current.is_temp or current.session_id != sid or backend._ui_session_id not in ("", sid):
+        return None
+    # 只留本轮数据，不保留客户端、窗口或其 RPC 回调。
+    session = copy(current)
+    ticket = history.reserve_snapshot(sid)
+
+    def save(interrupted):
+        def write():
+            replies = _interrupted_reply(interrupted or session.messages, closing.get("turn_id"))
+            if replies is None:
+                return
+            # 先按原文匹配身份，再补元数据。并发插话只追加在 worker 的消息后面。
+            messages = merge_worker_messages(interrupted, session.messages) if interrupted else list(session.messages)
+            if (elapsed := closing.get("elapsed")) is not None:
+                for index in replies:
+                    msg = messages[index] = dict(messages[index])
+                    if index == replies[0] or "elapsed" not in msg:
+                        msg["elapsed"] = round(elapsed, 1)
+                    if not msg.get("config_id") and closing.get("config_id"):
+                        msg["config_id"] = closing["config_id"]
+            if interrupted:
+                session.set_messages(messages)
+                messages = session.messages
+            # 关窗已保存首份快照。仅更新原记录，保留目录、项目和标题，绝不重新创建。
+            history.update_session_by_id(
+                sid,
+                messages,
+                compaction_state=session.compaction_state,
+                compaction_cache=session.compaction_cache,
+                **session.api_usage_dict(),
+            )
+
+        # 首份快照已在关窗时异步派发。不能在历史锁内等待它完成。
+        history.flush()
+        if history.commit_snapshot(sid, ticket, write):
+            history.flush()
+
+    return save
+
+
 class Client:
     """只为绑定的会话保留订阅。无活动接收者时，模型由已保存的选择解析。"""
 
@@ -387,9 +455,25 @@ class Client:
             import threading
             from loguru import logger
 
-            callback = args[0]
+            closing = kwargs.get("closing")
+            if kwargs.get("claimed"):
+                # 用户先按停止、随即关窗。原线程仍在等同一轮 worker，只替换尚未领取的回调。
+                if pending := self.__dict__.pop("_pending_stop", None):
+                    lock, callbacks = pending
+                    with lock:
+                        if callbacks:
+                            callbacks[0] = _closing_stop(backend, closing)
+                return
+            self.__dict__.pop("_pending_stop", None)
             executor = backend.chat_engine.conversation_executor
             worker = executor.take_stopped_worker()
+            if closing is not None and worker is None:
+                return
+            legacy = worker is not None and getattr(backend.history_manager, "writes_message_log", None) is False
+            callbacks = [args[0] if closing is None else _closing_stop(backend, closing)]
+            lock = threading.Lock()
+            if legacy and closing is None:
+                self._pending_stop = (lock, callbacks)
 
             def finish():
                 try:
@@ -397,9 +481,15 @@ class Client:
                 except Exception:
                     logger.exception("停止会话时读取消息失败")
                     interrupted = []
-                callback(interrupted)
+                with lock:
+                    callback = callbacks.pop()
+                if callback is not None:
+                    try:
+                        callback(interrupted)
+                    except Exception:
+                        logger.exception("停止会话时提交中断消息失败")
 
-            threading.Thread(target=finish, daemon=True, name="session-finalize").start()
+            threading.Thread(target=finish, daemon=not legacy, name="session-finalize").start()
         else:
             raise ValueError("未知会话命令")
 
@@ -502,6 +592,9 @@ def _worker_state(backend, session_id="", *, details="round"):
     return {
         "started_at": getattr(worker, "_run_started_at", None),
         "messages": current_round(worker, backend.get_current_session(session_id or None)),
+        "message_turn_id": getattr(worker, "message_turn_id", ""),
+        "model_name": getattr(worker, "model_name", ""),
+        "config_id": getattr(worker, "model_config_id", ""),
     }
 
 

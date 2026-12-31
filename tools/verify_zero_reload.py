@@ -56,7 +56,13 @@ def verify(
         ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".git", "node_modules", ".pytest_cache")
         application = application_root or project
         shutil.copytree(application / "plugins", root / "plugins", ignore=ignore)
-        shutil.copytree(project / "drifox-zero/drifox_zero", root / "drifox_zero", ignore=ignore)
+        # 离屏子进程不能依赖当前环境碰巧安装的可编辑包。性能快照仅含入口和插件，
+        # 缺少的运行时源码从同一个项目补齐，保证两组使用相同的依赖。
+        for relative in ("drifox-zero/drifox_zero", "drifox_coding", "fox-runtime/src/fox_runtime"):
+            package = application / relative
+            if not package.is_dir():
+                package = project / relative
+            shutil.copytree(package, root / package.name, ignore=ignore)
         shutil.copy2(application / "main.py", root / "main.py")
         for file in ("tools/eol_guard.py", "tools/verify_zero_reload.py"):
             (root / file).parent.mkdir(exist_ok=True)

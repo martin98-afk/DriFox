@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any, Sequence
 
 KIND_TEXT = "text"
@@ -129,6 +130,11 @@ class RenderCtx:
     pygments_style: str = "dracula"
     icon_prefix: str = ""
     code_font_size: int = 13
+
+    @cached_property
+    def tool_signature(self) -> str:
+        """同样多的已完成工具可能是不同调用。按需计算，正文块不保留整个集合。"""
+        return fingerprint(*sorted(self.tool_fingerprints)) if self.tool_fingerprints else ""
 
 
 @dataclass(frozen=True)

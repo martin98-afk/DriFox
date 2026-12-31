@@ -17,36 +17,13 @@
 
 import ast
 import sys
-from pathlib import Path
-from unittest.mock import MagicMock
-
-from PyQt5.QtWidgets import QWidget
+from unittest.mock import MagicMock, patch
 
 import pytest
+from PyQt5 import sip
+from PyQt5.QtWidgets import QWidget
 
-
-# ─── AST helpers ────────────────────────────────────────────
-
-
-def _get_main_widget_src() -> str:
-    repo_root = Path(__file__).resolve().parent.parent.parent
-    return (repo_root / "plugins" / "qt_frontend" / "main_widget.py").read_text(encoding="utf-8")
-
-
-def _get_target_class() -> ast.ClassDef:
-    src = _get_main_widget_src()
-    tree = ast.parse(src, filename="main_widget.py")
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == "OpenAIChatToolWindow":
-            return node
-    raise AssertionError("未找到 OpenAIChatToolWindow 类")
-
-
-def _get_method(cls: ast.ClassDef, name: str) -> ast.FunctionDef | None:
-    for node in cls.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-            return node
-    return None
+from tests.main_window_source import method_node
 
 
 def _method_calls(method: ast.FunctionDef, attr_chain: str) -> bool:
@@ -77,26 +54,31 @@ class TestInvalidateWelcomeCardMethod:
     """_invalidate_welcome_card 方法存在 + 签名正确"""
 
     def test_method_exists(self):
-        cls = _get_target_class()
-        method = _get_method(cls, "_invalidate_welcome_card")
+        method = method_node("_invalidate_welcome_card")
         assert method is not None, "缺少 _invalidate_welcome_card 方法"
 
     def test_method_signature(self):
         """_invalidate_welcome_card(self) — 仅 self 参数"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_invalidate_welcome_card")
+        method = method_node("_invalidate_welcome_card")
         assert method is not None
         args = method.args.args
         assert len(args) == 1, f"_invalidate_welcome_card 参数错误: {[a.arg for a in args]}"
         assert args[0].arg == "self"
 
-    def test_method_uses_sip_isdeleted(self):
-        """方法内应检查 sip.isdeleted（防御性双保险）"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_invalidate_welcome_card")
-        assert method is not None
-        src = ast.unparse(method)
-        assert "isdeleted" in src, "失效方法应检查 sip.isdeleted"
+    def test_method_uses_sip_isdeleted(self, qapp):
+        """父对象析构后，即使缓存仍有 Python 引用，也不能触碰已释放的子卡片。"""
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+
+        parent = QWidget()
+        card = QWidget(parent)
+        window = MagicMock(_window_id="old", _welcome_card_cache={"old": card})
+        sip.delete(parent)
+        assert sip.isdeleted(card)
+        with patch.object(sip, "isdeleted", wraps=sip.isdeleted) as check:
+            OpenAIChatToolWindow._invalidate_welcome_card(window)
+        check.assert_any_call(card)
+        assert not window._welcome_card_cache
+        window.chat_layout.removeWidget.assert_not_called()
 
 
 class TestInvalidationCallSites:
@@ -104,8 +86,7 @@ class TestInvalidationCallSites:
 
     def test_create_new_session_invalidates(self):
         """_create_new_session 入口处失效（避免 sip.isdeleted 竞态）"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_create_new_session")
+        method = method_node("_create_new_session")
         assert method is not None
         assert _method_calls(method, "_invalidate_welcome_card"), (
             "_create_new_session 未调用 _invalidate_welcome_card()"
@@ -113,8 +94,7 @@ class TestInvalidationCallSites:
 
     def test_on_project_selected_invalidates(self):
         """_on_project_selected 切换项目后失效"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_on_project_selected")
+        method = method_node("_on_project_selected")
         assert method is not None
         assert _method_calls(method, "_invalidate_welcome_card"), (
             "_on_project_selected 未调用 _invalidate_welcome_card()"
@@ -122,16 +102,14 @@ class TestInvalidationCallSites:
 
     def test_on_agent_changed_invalidates(self):
         """_on_agent_changed 切换智能体后失效"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_on_agent_changed")
+        method = method_node("_on_agent_changed")
         assert method is not None
         assert _method_calls(method, "_invalidate_welcome_card"), "_on_agent_changed 未调用 _invalidate_welcome_card()"
 
     def test_on_archived_session_deleted_invalidates(self):
         """_on_archived_session_deleted 归档删除后失效（经统一入口
         _notify_history_data_changed，内部含 _invalidate_welcome_card）"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_on_archived_session_deleted")
+        method = method_node("_on_archived_session_deleted")
         assert method is not None
         assert _method_calls(method, "_notify_history_data_changed"), (
             "_on_archived_session_deleted 未调用 _notify_history_data_changed()"
@@ -140,8 +118,7 @@ class TestInvalidationCallSites:
     def test_on_archived_session_renamed_invalidates(self):
         """_on_archived_session_renamed 归档重命名后失效（经统一入口
         _notify_history_data_changed，内部含 _invalidate_welcome_card）"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_on_archived_session_renamed")
+        method = method_node("_on_archived_session_renamed")
         assert method is not None
         assert _method_calls(method, "_notify_history_data_changed"), (
             "_on_archived_session_renamed 未调用 _notify_history_data_changed()"
@@ -156,8 +133,7 @@ class TestInvalidationCallSites:
         recent_sessions 列表——即「刚对话的新会话在欢迎卡片里显示不出来」。
         在汇聚点失效即可覆盖全部调用方，无需在每处重复失效。
         """
-        cls = _get_target_class()
-        method = _get_method(cls, "_display_current_session")
+        method = method_node("_display_current_session")
         assert method is not None
         assert _method_calls(method, "_invalidate_welcome_card"), (
             "_display_current_session 显示欢迎卡片前未调用 _invalidate_welcome_card()"
@@ -178,8 +154,7 @@ class TestInvalidationCallSites:
         触发空会话分支的缓存失效（本文件 test_display_current_session_*
         已断言该分支失效），无需在该方法内重复失效。
         """
-        cls = _get_target_class()
-        method = _get_method(cls, "_switch_to_session_by_id")
+        method = method_node("_switch_to_session_by_id")
         assert method is not None
         assert _method_calls(method, "_display_current_session"), (
             "_switch_to_session_by_id 未调用 _display_current_session"
@@ -228,17 +203,20 @@ class TestInvalidationBehavior:
 
     def test_handles_sip_deleted_widget(self, qapp):
         """sip.isdeleted 返回 True 时不应再操作 widget"""
-        from PyQt5.QtCore import QObject
+        from PyQt5.QtCore import QEvent
+        from PyQt5.QtWidgets import QApplication
+
+        from plugins.qt_frontend.widgets.message_card import MessageCard
 
         widget = self._make_widget()
-        cached = QObject()
+        cached = MessageCard(role="assistant", animate_entry=False)
         widget._welcome_card_cache[widget._window_id] = cached
-        # 主动释放
         cached.deleteLater()
-        # 立即调用：sip.isdeleted 可能为 False（异步），也可能为 True
-        # 不管哪种情况，都不应抛异常
-        widget._invalidate_welcome_card()
-        # 缓存必然被 pop
+        QApplication.sendPostedEvents(cached, QEvent.Type.DeferredDelete)
+        assert sip.isdeleted(cached)
+        with patch.object(widget.chat_layout, "removeWidget") as remove:
+            widget._invalidate_welcome_card()
+        remove.assert_not_called()
         assert widget._window_id not in widget._welcome_card_cache
 
     def test_display_empty_session_pops_stale_cache(self, qapp):
@@ -313,13 +291,11 @@ class TestRerenderWelcomeCard:
 
     def test_method_exists(self):
         """_rerender_welcome_card 方法存在（AST）"""
-        cls = _get_target_class()
-        assert _get_method(cls, "_rerender_welcome_card") is not None
+        assert method_node("_rerender_welcome_card") is not None
 
     def test_sync_workdir_calls_rerender_when_changed(self):
         """_sync_working_directory 在 workdir 变化时应调用 _rerender_welcome_card（AST）"""
-        cls = _get_target_class()
-        method = _get_method(cls, "_sync_working_directory")
+        method = method_node("_sync_working_directory")
         assert method is not None
         assert _method_calls(method, "_rerender_welcome_card"), (
             "_sync_working_directory 未在 workdir 变化时调用 _rerender_welcome_card()"
@@ -380,7 +356,7 @@ class TestRerenderWelcomeCard:
 
             widget._rerender_welcome_card()
 
-            card.set_welcome_mode.assert_not_called(), f"{builtin_mode} 不应触发重渲染"
+            card.set_welcome_mode.assert_not_called()
 
 
 # ─── 3. 回归 bug 场景模拟 ─────────────────────────────────────
@@ -403,8 +379,7 @@ class TestRegressionScenarios:
                               -> QTimer.singleShot(0, _show_initial_welcome)
           → 缓存必 miss，下次 _get_or_create_welcome_card 重建
         """
-        cls = _get_target_class()
-        method = _get_method(cls, "_create_new_session")
+        method = method_node("_create_new_session")
         assert method is not None
         src = ast.unparse(method)
 

@@ -35,6 +35,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 import plugins.qt_frontend.main_widget as mw
+from tests.main_window_source import method_module
 
 
 # ============ 源码契约测试（无 Qt 依赖） ============
@@ -150,7 +151,7 @@ class _FakeLayout:
 
 def _make_widget(layout_widgets, monkeypatch):
     """构造最小 widget：__new__ 绕过 Qt 初始化，注入幽灵卡片清理所需依赖"""
-    monkeypatch.setattr(mw, "MessageCard", _FakeCard)
+    monkeypatch.setattr(method_module("_remove_interject_ghost_card"), "MessageCard", _FakeCard)
     w = mw.OpenAIChatToolWindow.__new__(mw.OpenAIChatToolWindow)
     w.chat_layout = _FakeLayout(layout_widgets)
     w._rebuild_batch_cards_from_layout = lambda: None
@@ -366,11 +367,11 @@ def test_no_pending_interject_skips_history_regroup(qapp, monkeypatch):
     layout.addWidget(card)
     win = mw.OpenAIChatToolWindow.__new__(mw.OpenAIChatToolWindow)
     win.chat_layout = layout
-    def unexpected(*args, **kwargs):
-        raise AssertionError("没有插话卡时不应重新分组历史")
-    monkeypatch.setattr(mw, "engine_messages", type("Probe", (), {"group_messages_for_display": staticmethod(unexpected)})())
+    messages = MagicMock()
+    monkeypatch.setattr(method_module("_reconcile_injected_interject_cards"), "engine_messages", messages)
     try:
         assert win._reconcile_injected_interject_cards([{"role": "user", "content": "历史"}]) is False
+        messages.group_messages_for_display.assert_not_called()
     finally:
         container.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)

@@ -2191,22 +2191,9 @@ class AssistantManager:
         lims = self.memory_max_chars(aid)
         g_chars = int(self.memory_usage_chars(aid)["global"])
         p_text = store.read_project_memory(workdir, aid).strip() if workdir else ""
-        stale_days = 0
-        last_distill = ""
-        if workdir:
-            pdir = store.project_dir(workdir, aid)
-            if pdir.exists():
-                undistilled = store.undistilled_before(workdir, aid)
-                if undistilled:
-                    d0 = datetime.strptime(undistilled[0], "%Y-%m-%d").date()
-                    stale_days = (datetime.now().date() - d0).days
-                newest = ""
-                for f in pdir.glob("*.md"):
-                    parsed = store.parse_daily_stem(f.stem)
-                    if parsed and parsed[1] and parsed[0] > newest:
-                        newest = parsed[0]
-                last_distill = newest
+        daily_days, stale_days, last_distill = store.daily_overview(workdir, aid)
         return {
+            "daily_days": daily_days,
             "stale_days": stale_days,
             "over_limit": {
                 "global": g_chars > lims["global"],

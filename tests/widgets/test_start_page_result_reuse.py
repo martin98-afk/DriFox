@@ -72,14 +72,26 @@ def test_same_result_keeps_feedback_and_page_keys_stay_inside(catalog):
     assert js("current().title==='工具 599' && showing()")
 
 
-def test_dark_search_icon_after_theme_switch_and_compact_hint(start_page, qtbot, monkeypatch):  # noqa: F811
+@pytest.fixture
+def bundled_themes(monkeypatch):
+    """插件热更新测试可能在共享索引里留下临时主题，开始页应从随包配置切换。"""
+    from plugins.qt_frontend.utils import theme_manager
+    from plugins.qt_frontend.utils.design_tokens import Colors
+    from tests.widgets._theme_preview import isolated_theme_manager
+
+    with monkeypatch.context() as patch:
+        yield isolated_theme_manager(patch, theme_manager)
+    Colors.refresh()
+
+
+def test_dark_search_icon_after_theme_switch_and_compact_hint(start_page, qtbot, monkeypatch, bundled_themes):  # noqa: F811
     from plugins.qt_frontend.utils import theme_mode
-    from plugins.qt_frontend.utils.theme_manager import theme_manager
 
     widget, _, js = start_page
     for light in (True, False):
         name = theme_mode.default_theme_for(light)
-        monkeypatch.setattr(theme_manager, "get_current_theme_id", lambda theme=name: theme)
+        assert bundled_themes.get_theme(name) is not None
+        monkeypatch.setattr(bundled_themes, "get_current_theme_id", lambda theme=name: theme)
         widget.refresh_theme()
         qtbot.waitUntil(lambda: not widget._push_pending)
         assert js("document.documentElement.dataset.theme") == ("light" if light else "dark")

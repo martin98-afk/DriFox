@@ -38,6 +38,33 @@ def _connection_type(base, interaction, signals, hooks, event):
     return BoundConnection
 
 
+class _PreviewText:
+    """按批合并小片段，读取时才拼出全文；重复预览直接复用上次的快照。"""
+
+    def __init__(self, lock: threading.RLock) -> None:
+        self._lock = lock
+        self._blocks: list[str] = []
+        self._tail: list[str] = []
+
+    def __bool__(self) -> bool:
+        return bool(self._blocks or self._tail)
+
+    def append(self, text: str) -> None:
+        if text:
+            with self._lock:
+                self._tail.append(text)
+                if len(self._tail) == 128:
+                    self._blocks.append("".join(self._tail))
+                    self._tail.clear()
+
+    def snapshot(self) -> str:
+        with self._lock:
+            if self._tail or len(self._blocks) > 1:
+                self._blocks[:] = ["".join((*self._blocks, *self._tail))]
+                self._tail.clear()
+            return self._blocks[0] if self._blocks else ""
+
+
 class RuntimeConnection(ExternalCalls, RuntimeRounds):
     """本轮信号与审批实现随新连接绑定，执行线程由运行时提供。"""
 
@@ -75,7 +102,14 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         self._messages = messages
         self._current_session_messages = list(session_messages)
         self._initial_message_count = len(self._current_session_messages)
-        self._preview_reasoning = []
+        # 绑定提问时的持久标识，切回会话时不能从工具消息的执行 ID 或后续插话反推。
+        self.message_turn_id = next(
+            (m.get("_turn_id") or "" for m in reversed(self._current_session_messages)
+             if m.get("role") == "user" and not m.get("_hook_injected")),
+            "",
+        )
+        self.model_name = str(llm_config.get("模型名称") or llm_config.get("model") or "")
+        self.model_config_id = str(llm_config.get("config_id") or "")
         self._current_tool_calls = {}
         self._llm_config = llm_config
         self._tools = self.tools = tools or []
@@ -102,7 +136,8 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         self._session = None
         self._closed = threading.Event()
         self._observation = None
-        self.request_prepared = None
+        self._request_prompt = 0
+        self._request_limit = 0
         self._lock = threading.RLock()
         self._calls = {}
         self._results = {}
@@ -110,7 +145,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         self._batch = {}
         self.tool_messages = {}
         self._started = set()
-        self._partial = ""
+        self._reset_preview()
         self._retry_pending = False
         self.retry_status.connect(self._mark_retry, mode="direct")
         self._answer = ""
@@ -177,11 +212,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 deferred=deferred,
                 session_id=self.session_id,
                 turn_id=self._session_events.turn_id,
-                message_turn_id=next(
-                    (m.get("_turn_id") or "" for m in reversed(self._current_session_messages)
-                     if m.get("role") == "user" and not m.get("_hook_injected")),
-                    "",
-                ),
+                message_turn_id=self.message_turn_id,
                 cwd=str(self._cwd or ""),
                 messages=copy.deepcopy(self._messages),
                 tools=copy.deepcopy(list(available.values())),
@@ -194,8 +225,6 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 state=self.options.get("runtime_state", {}),
             )
             self._observation = begin_observation(self.agent_runtime, config)
-            if self._observation:
-                self.request_prepared = self._observation.request
             services = agent_runtime_api.RuntimeServices(
                 self._emit,
                 self._invoke,
@@ -318,6 +347,22 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             self._blocked.add(cid)
         return {**routing, **response}
 
+    def request_prepared(self, estimated_input, limit):
+        self._request_prompt = 0
+        self._request_limit = limit
+        if self._observation:
+            self._observation.request(estimated_input, limit)
+
+    def request_usage(self, usage, elapsed_ms, ttft_ms):
+        if self._cancelled():
+            return
+        prompt = usage.get("prompt_tokens")
+        if prompt and prompt != self._request_prompt:
+            self._request_prompt = prompt
+            self.context_updated.emit(prompt, self._request_limit, True)
+        if self._observation:
+            self._observation.stream_usage(usage, elapsed_ms, ttft_ms)
+
     def _complete(self, messages, tools):
         if self._cancelled():
             raise InterruptedError("会话已结束")
@@ -352,14 +397,16 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         # 该片段属于展示历史，不作为本次任务的模型答案重放。
         with self._lock:
             fragment = None
-            if self._partial:
+            if partial := self._partial:
                 fragment = dict(
-                    role="assistant", content=self._partial, _turn_id=self._session_events.turn_id,
-                    _output_phase="process", _interrupted_by_user=True,
+                    role="assistant",
+                    content=partial,
+                    _turn_id=self._session_events.turn_id,
+                    _output_phase="process",
+                    _interrupted_by_user=True,
                 )
                 self._current_session_messages.append(fragment)
-            self._partial = ""
-            self._preview_reasoning.clear()
+            self._reset_preview()
             self._retry_pending = False
         # 被替换的推理没有完成一个工具轮，不占用下一轮的执行配额。
         self._loop_round_count -= 1
@@ -525,6 +572,17 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         except Exception as exc:
             return {"ok": False, "content": str(exc)}
 
+    def _reset_preview(self) -> None:
+        self._preview_text = _PreviewText(self._lock)
+        self._preview_reasoning = _PreviewText(self._lock)
+
+    @property
+    def _partial(self) -> str:
+        return self._preview_text.snapshot()
+
+    def _get_reasoning_content(self) -> str:
+        return self._preview_reasoning.snapshot()
+
     def _mark_retry(self, *_):
         # 等真正有替代输出再撤掉旧片段。只拿到响应头就再次断流时，仍能保存原文。
         self._retry_pending = True
@@ -537,27 +595,27 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         text = event.get("text", "")
         if kind == "partial":
             # 失败收尾补齐 sink 尚未发出的尾段；不要再次追加已显示的前缀。
-            if text.startswith(self._partial):
-                text = text[len(self._partial):]
+            partial = self._partial
+            if partial.startswith(text):
+                return  # 旧快照既不重复拼接，也不消耗等待中的重试标记。
+            if partial and text.startswith(partial):
+                text = text[len(partial) :]
                 self._retry_pending = False
-            if not text:
-                return
             kind = "delta"
-        if self._retry_pending and kind in ("delta", "reasoning", "assistant"):
+        if self._retry_pending and (kind == "assistant" or (text and kind in ("delta", "reasoning"))):
             self._retry_pending = False
             # 插话会确认原来的半截正文，不属于重试的新输出。
             if kind != "assistant" or event.get("calls") or text != self._partial:
-                self._partial = ""
-                self._preview_reasoning.clear()
+                with self._lock:
+                    self._reset_preview()
                 self.output_phase_finished.emit("retry")
         if kind == "thinking":
             self.thinking_started.emit()
         elif kind == "reasoning":
-            if text:
-                self._preview_reasoning.append(text)
+            self._preview_reasoning.append(text)
             self.reasoning_content_received.emit(text)
         elif kind == "delta":
-            self._partial += text
+            self._preview_text.append(text)
             self.content_received.emit(text)
         elif kind == "assistant":
             calls = []
@@ -603,26 +661,27 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 }
                 # 有些运行时用全零的 usage 表示未上报，不能把它当权威值清空圆环。
                 prompt = int(usage.get("prompt_tokens") or 0)
-                if prompt > 0:
+                if prompt > 0 and prompt != self._request_prompt:
                     self.context_updated.emit(prompt, int(event.get("limit") or 0), True)
+                self._request_prompt = 0
                 self._session_events.emit("usage", usage=usage)
             if limit := event.get("limit"):
                 msg.setdefault("token_usage", {})["limit"] = limit
             for key in ("estimated_input", "estimated_output"):
                 if estimate := event.get(key):
                     msg.setdefault("token_usage", {})[key] = estimate
-            if not self._partial and text:
+            if text and not self._preview_text:
                 self.content_received.emit(text)
             if self._client:
                 self._client.attach_response_metadata(msg)
             with self._lock:
                 self._current_session_messages.append(msg)
-                self._partial = ""
-                self._preview_reasoning.clear()
+                self._reset_preview()
             if audit := self._runtime_audit():
                 from .execution.runtime_audit import fingerprint, project
 
-                project(audit, "ui", [msg], [msg], policy=msg["_output_phase"])
+                displayed = [msg]
+                project(audit, "ui", displayed, displayed, policy=msg["_output_phase"])
                 if not calls and msg["content"]:
                     audit.answer(fingerprint(msg["content"]))
             self._answer = msg["content"]
@@ -669,9 +728,11 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             with self._lock:
                 self._calls.pop(cid)
                 self._batch[cid] = row
+                # 在锁内确定唯一的收尾者，避免并发结果在观测回调后重复提交整批。
+                batch_ready = not self._calls
             if self._observation:
                 self._observation.result(ok)
-            if not self._calls:
+            if batch_ready:
                 # 卡片按完成时间刷新，持久化、审计投影与下一轮推理按模型原始顺序配对。
                 batch = [self._batch[key] for key in self._current_tool_calls]
                 events = self._session_events
@@ -753,15 +814,15 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 end -= 1
             history = messages[:end] if end > self._initial_message_count else None
             partial = None
-            if self._partial or self._preview_reasoning:
-                partial = dict(role="assistant", content=self._partial, reasoning_content="".join(self._preview_reasoning))
+            if self._preview_text or self._preview_reasoning:
+                partial = dict(role="assistant", content=self._partial, reasoning_content=self._get_reasoning_content())
             return history, partial
 
     def get_interrupted_messages(self):
         with self._lock:
             messages = list(self._current_session_messages)
-            if self._partial:
-                messages.append(dict(role="assistant", content=self._partial))
+            if partial := self._partial:
+                messages.append(dict(role="assistant", content=partial))
             if self._calls or self._batch:
                 for cid in self._current_tool_calls:
                     if cid in self._batch:

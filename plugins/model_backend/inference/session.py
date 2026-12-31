@@ -78,9 +78,8 @@ class SessionModel(ModelExchange):
     def observe_results(self, rows):
         if any(row.get("image_data") or isinstance(row.get("raw_content"), dict) for row in rows):
             history = self._owner._current_session_messages
-            injected = list(history)
-            if self._try_inject_vision_content(rows, injected, history):
-                self._feedback.append(injected[-1])
+            if self._try_inject_vision_content(rows, history, rebuild_cache=False):
+                self._feedback.append(history[-1])
 
     def include_interjection(self, messages, pending):
         # 运行时仍持有原始 transcript。复用会话投影，跨工具轮按原位置补入且不重复落库。
@@ -91,12 +90,30 @@ class SessionModel(ModelExchange):
         if notify := getattr(self._owner, "request_prepared", None):
             notify(estimated_input, limit)
 
+    def record_stream_usage(self, usage):
+        """同一次请求的 usage 是累计值，分包送达时保留已确认的非零字段。"""
+        previous = self._last_usage or {}
+        current = {
+            key: value if type(value) is int and value > 0 else previous.get(key, 0)
+            for key, value in usage.items()
+        }
+        self._last_usage = {**previous, **current}
+        if self._last_usage == previous:
+            return
+        if notify := getattr(self._owner, "request_usage", None):
+            elapsed_ms = (time.monotonic() - self._llm_req_t0) * 1000
+            notify(self._last_usage, elapsed_ms, self._last_ttft_ms)
+
+    def _check_run_budget(self):
+        if reason := self._worker_lifetime_reason():
+            code = "timeout" if self._lifetime_expired() else "budget_exhausted"
+            raise TimeoutError(f"[{code}] {reason}")
+
     def prepare(self, messages, tools, *, review=False):
         self._session_events = self._owner._session_events
         if self.isInterruptionRequested():
             raise InterruptedError("会话已结束")
-        if self._worker_lifetime_reason():
-            raise TimeoutError("已达到会话运行预算")
+        self._check_run_budget()
         # 同一轮的后续模型请求使用最新窗口，连接和服务商仍固定为本轮选项。
         self.llm_config = self._window.refresh(self.llm_config)
         self._clear_pending_response_state()
@@ -158,6 +175,8 @@ class SessionModel(ModelExchange):
             self._hold_delivery = False
         if self.isInterruptionRequested():
             raise InterruptedError("模型调用中止")
+        # 请求到期可能返回空结果，也可能刚好拿到工具调用。两种情况都必须先结算预算。
+        self._check_run_budget()
         if found is None:
             if self._yield_to_interjection:
                 return dict(retry=True, interjected=True, partial="".join(self._response_chunks))

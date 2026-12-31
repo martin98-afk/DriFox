@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from threading import Event
 from typing import Any, Dict, List, Optional
 
 from drifox_zero.sdk import use
@@ -15,6 +16,7 @@ ui_window_services = use("service.qt_frontend:window_services")
 
 SERVICE_KEY = "subagent"
 _PLUGIN_NAME = "system-subagent"
+_RUNTIME = "service.system-subagent:runtime"
 _HEARTBEAT_MS = 1000
 
 
@@ -22,25 +24,55 @@ def _alive(widget: Any) -> bool:
     if widget is None:
         return False
     try:
-        import sip
+        from PyQt5 import sip
 
         return not sip.isdeleted(widget)
     except Exception:
         return True
 
 
+def sync_window_bindings(registry, bindings, refresh, drop) -> None:
+    """只按完整快照解绑已关闭的窗口。单个服务短暂断开时继续同步其他窗口。"""
+    try:
+        windows = {key: mw for key, mw in registry.chat_window_snapshot().items() if _alive(mw)}
+    except Exception as exc:
+        logger.warning(f"[system-subagent] 读取窗口列表失败: {exc}")
+        return
+    for key, widget in windows.items():
+        try:
+            refresh(key, widget)
+        except Exception as exc:
+            logger.warning(f"[system-subagent] 同步窗口 {key} 失败: {exc}")
+    for key in bindings.keys() - windows.keys():
+        try:
+            drop(bindings.pop(key))
+        except Exception as exc:
+            logger.warning(f"[system-subagent] 解绑窗口 {key} 失败: {exc}")
+
+
 class _WindowBinding:
     """单窗口绑定：管理器 + 能力池 + 信号连接表"""
 
-    __slots__ = ("window_id", "main_widget", "manager", "pool", "connections", "facade")
+    __slots__ = ("window_id", "main_widget", "manager", "pool", "connections", "facade", "lookup", "retired")
 
-    def __init__(self, window_id: str, main_widget: Any, manager: Any, pool: Any):
+    def __init__(self, window_id: str, main_widget: Any, manager: Any, pool: Any, lookup: Any):
         self.window_id = window_id
         self.main_widget = main_widget
         self.manager = manager
         self.pool = pool
         self.connections: List[tuple] = []
         self.facade = None
+        self.lookup = lookup
+        self.retired: Event | None = None
+
+    def current(self) -> bool:
+        # 从能力池读取入口不发 IPC。入口更换或撤销时旧订阅立即失效。
+        if _RUNTIME not in self.pool or self.pool[_RUNTIME] is not self.lookup:
+            return False
+        if self.retired is not None:
+            return not self.retired.is_set()
+        # 热更期间旧服务可能尚未升级，沿用逐次查询。
+        return self.lookup(self.window_id) is self.manager
 
 
 class _WindowFacade:
@@ -107,48 +139,51 @@ class SubAgentHost(QObject):
 
     # ── 窗口发现 ──
 
-    def _iter_windows(self):
-        windows = self._registry.chat_window_snapshot()
-        for window_id, mw in list(windows.items()):
-            if _alive(mw):
-                yield window_id, mw
-
     def _sync_windows(self) -> None:
-        seen = set()
-        try:
-            for window_id, mw in self._iter_windows():
-                seen.add(window_id)
-                binding = self._bindings.get(window_id)
-                if binding is not None and binding.main_widget is mw:
-                    if binding.manager is self._manager(binding.pool, window_id):
-                        continue
-                if binding is not None:
-                    self._teardown(binding)
-                    self._bindings.pop(window_id, None)
-                self._attach(window_id, mw)
-        except Exception as e:  # noqa: BLE001 - 心跳异常不能打断 UI
-            logger.warning(f"[system-subagent] 窗口同步失败: {e}")
+        sync_window_bindings(self._registry, self._bindings, self._sync_window, self._teardown)
 
-        for window_id in [wid for wid in self._bindings if wid not in seen]:
-            self._teardown(self._bindings.pop(window_id, None))
+    def _sync_window(self, window_id: str, mw: Any) -> None:
+        binding = self._bindings.get(window_id)
+        if binding is not None:
+            if binding.main_widget is mw and binding.current():
+                return
+            self._teardown(self._bindings.pop(window_id))
+        self._attach(window_id, mw)
 
     def _build_pool(self, mw: Any) -> Any:
         from drifox_zero.sdk import pool_for
 
         return pool_for(surface="ui", host=mw, plugin=_PLUGIN_NAME)
 
-    @staticmethod
-    def _manager(pool, window_id):
-        service = "service.system-subagent:runtime"
-        return pool[service](window_id) if pool is not None and service in pool else None
-
     def _attach(self, window_id: str, mw: Any) -> None:
         pool = self._build_pool(mw)
-        manager = self._manager(pool, window_id)
+        if pool is None or _RUNTIME not in pool:
+            return
+        lookup = pool[_RUNTIME]
+        manager = lookup(window_id)
         if manager is None:
             return
 
-        binding = _WindowBinding(window_id, mw, manager, pool)
+        binding = _WindowBinding(window_id, mw, manager, pool, lookup)
+        signal = getattr(manager, "retired", None)
+        if signal is not None:
+            retired = Event()
+            on_retired = retired.set
+            try:
+                signal.connect(on_retired)
+            except Exception:
+                logger.debug("[system-subagent] 当前服务不支持连接结束通知，保留定期检查")
+            else:
+                binding.connections.append((signal, on_retired))
+                binding.retired = retired
+                # 获取管理器与订阅之间可能已经关窗。仅在建立订阅时复核一次。
+                try:
+                    if binding.lookup(window_id) is not manager or not binding.current():
+                        self._teardown(binding)
+                        return
+                except Exception:
+                    self._teardown(binding)
+                    raise
         for signal, slot in (
             (
                 manager.batch_finished,

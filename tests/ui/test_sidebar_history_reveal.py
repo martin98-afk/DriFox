@@ -37,6 +37,9 @@ def test_history_reveal_keeps_page_width(ui_app, qtbot, monkeypatch):
     monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
     sid = _seed_history(chat, [{"role": "user", "content": "准备导航测试"}], "侧栏开合时会话列表应保持原来的行宽")
     try:
+        # 直接写入隔离存储绕过了窗口保存通知。已有的侧栏不会因重复装载插件而重建。
+        if loaded:
+            chat._notify_history_data_changed()
         assert registry.ensure_plugin_loaded(plugin, Path(__file__).resolve().parents[2] / "plugins" / plugin)
         tm._update_shared_launcher()
         tm.resize(1350, 800)
@@ -47,6 +50,7 @@ def test_history_reveal_keeps_page_width(ui_app, qtbot, monkeypatch):
         tm._splitter.setSizes(tm._splitter_sizes_with_left(340))
         page = panel._history_page
         qtbot.waitUntil(lambda: page._ready and page.isVisible() and page._frame_received, timeout=15000)
+        assert page._rows_cache is not None and sid in page._rows_cache[1]
         qtbot.waitUntil(lambda: _history_titles_visible(panel), timeout=5000)
         qtbot.wait(250)
         width = page.width()
@@ -90,7 +94,9 @@ def test_history_reveal_keeps_page_width(ui_app, qtbot, monkeypatch):
             button.click()
             qtbot.waitUntil(lambda: not panel._animating)
         chat.history_manager.delete_history_by_id(sid, missing_ok=True)
-        if not loaded:
+        if loaded:
+            chat._notify_history_data_changed()
+        else:
             registry.unload_plugin(plugin)
             tm._update_shared_launcher()
         tm.resize(starting_size)

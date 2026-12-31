@@ -147,6 +147,7 @@ def test_versioned_undo_conflict_retry_and_merge(ui_app, ui_session, qtbot, tmp_
     from types import SimpleNamespace
 
     from plugins.session_backend.services.clients import by_scope
+    from plugins.tool_backend.execution.file_changes import _read_snapshots
     from plugins.qt_frontend.widgets.ui_helpers import generate_multi_file_diff_html
 
     owner = ui_session
@@ -170,7 +171,10 @@ def test_versioned_undo_conflict_retry_and_merge(ui_app, ui_session, qtbot, tmp_
     report = generate_multi_file_diff_html(rows)
     assert str(target) in report.snapshots
     changes = import_module("plugins.system-file-changes.ui.snapshots")
-    assert changes._read_snapshots(rows) == ("old\nnote\n", "new\nnote\n")
+    assert _read_snapshots(rows) == ("old\nnote\n", "new\nnote\n")
+    # 卡片经公开服务审查快照，不得把此后手动编辑的内容算入本回合。
+    task = changes.compute_review_task(changes.compute_file_changes(rows))
+    assert "-old\n+new\n note\n" in task["task_description"]
     owner._undo_from_message(card)
     review = owner._pending_file_undo
     qtbot.waitUntil(review.isVisible)

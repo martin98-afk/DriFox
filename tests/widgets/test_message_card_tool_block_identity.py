@@ -40,15 +40,14 @@
 import inspect
 import re
 import textwrap
-from pathlib import Path
 
 from plugins.qt_frontend.widgets.message_card import (
     _inject_tool_blocks,
     _render_tool_streaming_block,
     render_tool_block,
 )
+from tests.widgets.card_skeleton_source import skeleton_source
 
-_VIEWER_SRC = (Path(__file__).resolve().parents[2] / "plugins/qt_frontend/widgets/card_viewers.py").read_text(encoding="utf-8")
 _RENDER_SRC = inspect.getsource(_render_tool_streaming_block)
 
 # 未闭合 <tool>（无 </tool>），无 tool_call_id 字段
@@ -130,7 +129,7 @@ class TestReorganizeCleanupCoversBlockKey:
     def _func_src(self, name: str) -> str:
         m = re.search(
             rf"^(?P<indent>[ \t]*)function {re.escape(name)}\(.*?\n(?P=indent)\}}\}}\n",
-            _VIEWER_SRC,
+            skeleton_source(),
             re.MULTILINE | re.DOTALL,
         )
         assert m, f"未找到 JS 函数 {name}"

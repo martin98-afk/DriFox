@@ -28,6 +28,7 @@ import pytest
 
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from plugins.qt_frontend.widgets import message_card as mc
+from tests.main_window_source import method_module
 
 
 # ─── helpers ────────────────────────────────────────────────
@@ -41,7 +42,7 @@ def _cleanup_registry():
     UIPluginRegistry.get_instance().reset()
 
 
-def _register_stub_tab(mode_key: str = "proj-stats", seen: list = None) -> None:
+def _register_stub_tab(mode_key: str = "proj-stats", seen: list | None = None) -> None:
     """注册一个记录调用上下文的 stub 插件 tab"""
     reg = UIPluginRegistry.get_instance()
 
@@ -160,22 +161,26 @@ class TestCreateWelcomeCardContextProvider:
         )
         assert card._welcome_ctx_provider is provider
         # set_welcome_content 渲染时应调用 provider 并写入 pending md
-        assert "项目X" in card._pending_welcome_md
+        assert card._pending_welcome_md is not None and "项目X" in card._pending_welcome_md
         provider.assert_called_once()
         card.deleteLater()
 
-    def test_main_widget_passes_build_ui_context(self):
-        """main_widget 调用点必须传 context_provider=self._build_ui_context（AST）"""
-        src = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
-        tree = ast.parse(src.read_text(encoding="utf-8"))
-        found = False
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "create_welcome_card":
-                for kw in node.keywords:
-                    if kw.arg == "context_provider":
-                        assert "build_ui_context" in ast.unparse(kw.value)
-                        found = True
-        assert found, "main_widget 调用 create_welcome_card 未传 context_provider"
+    def test_main_widget_passes_build_ui_context(self, monkeypatch):
+        """创建卡片时传递当前窗口的上下文回调，每次调用都读取最新项目。"""
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+
+        window = MagicMock(_window_id="window-A", _welcome_card_cache={})
+        window._build_ui_context.side_effect = [{"project_name": "A"}, {"project_name": "B"}]
+        create = MagicMock()
+        monkeypatch.setattr(method_module("_get_or_create_welcome_card"), "create_welcome_card", create)
+        card = OpenAIChatToolWindow._get_or_create_welcome_card(window)
+        create.assert_called_once()
+        assert card is window._welcome_card_cache["window-A"] is create.return_value
+        provider = create.call_args.kwargs["context_provider"]
+        assert provider is window._build_ui_context
+        window._build_ui_context.assert_not_called()
+        assert provider() == {"project_name": "A"}
+        assert provider() == {"project_name": "B"}
 
 
 # ─── 3. UIPluginRegistry 批量刷新合并（插件多 → 卡顿修复）──────

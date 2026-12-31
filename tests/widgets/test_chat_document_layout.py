@@ -1,5 +1,6 @@
 """限制重复排版和每拍恢复量，避免依赖测试机器的帧率。"""
 
+import inspect
 from unittest.mock import Mock
 
 import pytest
@@ -107,7 +108,9 @@ def test_resize_stops_after_expensive_card_and_resumes_once(qapp, monkeypatch):
     win = _make_window(cards)
     win._ensure_height_batch = lambda: None
     monkeypatch.setattr(main_widget.ResizeOrchestrator.get_instance(), "is_current", lambda _: True)
-    monkeypatch.setattr(main_widget, "MessageCard", _StubCard)
+    layout_module = inspect.getmodule(main_widget._chat_message_cards)
+    assert layout_module is not None
+    monkeypatch.setattr(layout_module, "MessageCard", _StubCard)
     monkeypatch.setattr(main_widget, "QElapsedTimer", lambda: _FakeTimer(12))
     queue = []
     monkeypatch.setattr(QTimer, "singleShot", staticmethod(lambda ms, fn: queue.append(fn)))

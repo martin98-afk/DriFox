@@ -3,15 +3,19 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
+from plugins.runtime_service.registries import agent_runtime_registry as runtimes
 from plugins.session_backend.core.conversation.chat_session import SessionManager
 from plugins.session_backend.core.engines.ui import engine
-from plugins.runtime_service.registries import agent_runtime_registry as runtimes
 
 
 def _engine():
     manager = SessionManager()
     manager.create_new_session()
-    return engine.UIEngine(manager, lambda: {"模型名称": "local"}, tool_resources=SimpleNamespace(get_workdir=lambda: ""))
+    return engine.UIEngine(
+        manager, lambda: {"模型名称": "local"}, tool_resources=SimpleNamespace(get_workdir=lambda: "")
+    )
 
 
 def test_new_engine_can_rebuild_with_previous_config(monkeypatch, qapp):
@@ -35,20 +39,35 @@ def test_only_provider_creates_session(monkeypatch, qapp):
         seen.append((config["session_id"], services))
         return session
 
-    driver = SimpleNamespace(id="probe", create_session=create)
-    monkeypatch.setattr(runtimes, "resolve_runtime", lambda session: driver)
-    run = _engine()._conversation_executor
-    assert run.execute([], {"模型名称": "local"}, [])
-    assert seen[-1] == "started"
-    assert run.get_current_worker()._session is session
-    seen[0][1].close("")
-    run.cleanup()
+    driver = SimpleNamespace(id="probe", label="Probe", native_tools=(), create_session=create)
+    registry = runtimes.AgentRuntimeRegistry()
+    registry.register(driver)
+    monkeypatch.setattr(runtimes, "_available", registry.drivers)
+    ui = _engine()
+    chat = ui.session_manager.get_current_session()
+    chat.metadata["agent_runtime"] = driver.id
+    run = ui._conversation_executor
+    try:
+        assert run.execute([], {"模型名称": "local"}, [])
+        assert len(seen) == 2 and seen[-1] == "started"
+        assert seen[0][0] == chat.session_id
+        assert run.get_current_worker()._session is session
+        seen[0][1].close("")
+    finally:
+        run.cleanup()
+    session.dispose.assert_called_once_with()
 
 
 def test_runtime_requires_session():
-    import pytest
     with pytest.raises(ValueError, match="create_session"):
         runtimes.AgentRuntimeRegistry().register(SimpleNamespace(id="old", label="old", run=Mock()))
+
+
+def test_runtime_requires_label_before_observation():
+    registry = runtimes.AgentRuntimeRegistry()
+    with pytest.raises(ValueError, match="label"):
+        registry.register(SimpleNamespace(id="probe", create_session=Mock()))
+    assert not registry.drivers()
 
 
 def test_previous_settings_and_component_loader_use_registered_fox(monkeypatch):
@@ -63,3 +82,23 @@ def test_previous_settings_and_component_loader_use_registered_fox(monkeypatch):
     session.metadata["agent_runtime"] = "fox-runtime"
     assert runtimes.resolve_runtime(session).id == "fox-runtime"
     assert session.metadata["agent_runtime"] == "fox-runtime"
+
+
+def test_runtime_default_tracks_settings_reload(monkeypatch):
+    drivers = {key: SimpleNamespace(id=key, label=key) for key in ("fox-runtime", "new")}
+    settings = SimpleNamespace(llm_agent_runtime=SimpleNamespace(value="builtin"))
+    read = Mock(return_value=settings)
+    monkeypatch.setattr(runtimes, "base_settings", read)
+    monkeypatch.setattr(runtimes, "_available", lambda: drivers)
+    session = SimpleNamespace(metadata={})
+    assert runtimes.resolve_runtime(session) is drivers["fox-runtime"]
+    read.assert_called_once_with()
+
+    settings.llm_agent_runtime = SimpleNamespace(value="", defaultValue="new")
+    assert runtimes.resolve_runtime(session) is drivers["new"]
+    assert runtimes.selection("builtin")["value"] == "new"
+    settings.llm_agent_runtime.value = "fox-runtime"
+    assert runtimes.resolve_runtime(session) is drivers["fox-runtime"]
+    session.metadata["agent_runtime"] = "removed"
+    assert runtimes.resolve_runtime(session) is drivers["new"]
+    assert session.metadata["agent_runtime"] == "removed"

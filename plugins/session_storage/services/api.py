@@ -1,13 +1,11 @@
 """存储引擎契约和选择器。"""
 
-from drifox_zero.application import exports
 
-
-def _storage():
-    from ..contracts import storage
-
-    return exports(
-        storage,
+def register(services):
+    publish_module = services.local_interfaces(register)
+    publish_module(
+        "storage",
+        "..contracts.storage",
         "SessionBranchSaveCapability",
         "SessionBulkGetCapability",
         "SessionChangeCapability",
@@ -18,14 +16,4 @@ def _storage():
         "SessionWindowCapability",
         "SessionUsageReadCapability",
     )
-
-
-def _storage_registry():
-    from ..registries import storage_registry
-
-    return exports(storage_registry, "StorageRegistry")
-
-
-def register(services):
-    services.interface("storage", _storage)
-    services.interface("storage_registry", _storage_registry)
+    publish_module("storage_registry", "..registries.storage_registry", "StorageRegistry")

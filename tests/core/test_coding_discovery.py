@@ -425,6 +425,7 @@ def test_forwarded_local_png_reaches_visual_context(coding, tmp_path, monkeypatc
     assert result["success"] and result["image_data"]["mime"] == "image/png"
     messages = [{"role": "user", "content": "查看本地图片"}, result]
     from plugins.model_backend.inference.session import SessionModel
+
     assert SessionModel(worker)._try_inject_vision_content([result], messages)
     assert messages[-1]["_hook_event"] == "vision_inject"
     assert messages[-1]["content"][-1]["type"] == "image_ref"
@@ -479,7 +480,7 @@ def test_small_ui_snapshot_reads_png_without_search(coding, tmp_path, monkeypatc
 
     monkeypatch.setattr(worker, "_make_api_call", model)
     monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
-    worker._owner.error_occurred.connect(errors.append,mode='direct')
+    worker._owner.error_occurred.connect(errors.append, mode="direct")
     drive(worker)
     assert not errors
     assert "read" in [s["function"]["name"] for s in worker.tools]
@@ -495,3 +496,93 @@ def test_missing_short_definition_requires_explicit_lookup(coding):
     assert schema == coding.reg.get("scan_repo").schema["function"]["parameters"]
     coding.denied.add("scan_repo")
     assert "## scan_repo" not in coding.call("tool_search", tool_names=["scan_repo"]).content
+
+
+def test_discovery_keeps_public_search_metadata_and_invalidates_on_reload(coding):
+    """插件可改名并复用意图，领域词只参与发现，不能成为执行别名。"""
+    coding.reg.unregister("bash")
+    name = "project_runner"
+    schema = {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
+
+    def register(term):
+        assert coding.reg.register(
+            name,
+            schema,
+            source="plugin:test",
+            danger="safe",
+            metadata={"discovery_intent": "command", "discovery_terms": [term], "private": "unlistedTag"},
+        )
+
+    register("zirconphase")
+    assert f"## {name}\n" in coding.call("tool_search", queries=["git branch"]).content
+    assert f"[工具] {name}" in coding.search("zirconphase")
+    assert f"## {name}\n" not in coding.call("tool_search", tool_names=["zirconphase"]).content
+    assert name not in coding.search("unlistedTag")
+    coding.denied.add(name)
+    assert name not in coding.search("zirconphase")
+    coding.denied.clear()
+    register("quartzmode")
+    assert name not in coding.search("zirconphase")
+    assert f"[工具] {name}" in coding.search("quartzmode")
+
+
+def test_discovery_reuses_index_and_skips_unrelated_schemas(coding, monkeypatch):
+    from plugins.tool_backend.capabilities import tool_read
+
+    copied = []
+    original = tool_read.deepcopy
+
+    def track(value):
+        copied.append(value["function"]["name"])
+        return original(value)
+
+    monkeypatch.setattr(tool_read, "deepcopy", track)
+    cache = sdk.CapabilityIndex.local
+    cache.cache_clear()
+    assert "[工具] scan_repo" in coding.search("快速熟悉这个仓库的结构", top_k=1)
+    assert "[工具] list" in coding.search("列出当前文件夹下有哪些子目录", top_k=1)
+    assert cache.cache_info().misses == 1
+    assert cache.cache_info().hits == 1
+    assert "## read" in coding.call("tool_search", tool_names=["view_image"]).content
+    assert coding.call("tool_search", mode="list").success
+    assert copied == ["scan_repo", "list", "read"]
+    for i in range(3):
+        coding.add(f"probe_{i}", "crystaltype")
+    copied.clear()
+    assert "[工具] probe_1" in coding.search("crystaltype", page=2, top_k=1)
+    assert copied == ["probe_1"]
+    assert cache.cache_info().misses == 2
+
+
+def test_discovery_reader_is_scoped_to_registry_and_only_projects_data(monkeypatch, request):
+    from plugins.tool_backend.capabilities.tool_read import tool_read
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
+
+    request.addfinalizer(sdk.CapabilityIndex.local.cache_clear)
+    get_api = tool_read(None)
+    for name in ("primary", "replacement"):
+        registry = ToolRegistry()
+        monkeypatch.setattr(ToolRegistry, "_instance", registry)
+        params = {"type": "object", "properties": {"payload": {"type": "string"}}}
+        schema = {"function": {"name": name, "description": "执行构建", "parameters": params}}
+        assert registry.register(
+            name,
+            schema,
+            impl=print,
+            source="plugin:test",
+            danger="safe",
+            metadata={"discovery_intent": "command", "discovery_terms": ["build", print], "resolve_call": print},
+        )
+        api = get_api()
+        reader = api["discovery"]
+        entry = reader(name)
+        assert not hasattr(entry, "impl")
+        assert entry.metadata == {"discovery_intent": "command", "discovery_terms": ("build",)}
+        assert entry.schema == {"function": {"description": "执行构建"}}
+        assert reader() == [entry]
+        entry.metadata.clear()
+        entry.schema.clear()
+        assert registry.get(name).metadata["discovery_intent"] == "command"
+        assert registry.get(name).schema == schema
+        # 两份独立注册表的版本号相同，不能命中上一份目录。
+        assert sdk.CapabilityIndex.local(reader, api["version"]()).routes["command"] == [("tool", name)]

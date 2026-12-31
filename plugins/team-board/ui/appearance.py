@@ -1,7 +1,10 @@
 """看板的浅深色表面、成员标识与状态色。"""
 
+from bisect import bisect_left
+from operator import itemgetter
+
 from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt
-from PyQt5.QtGui import QColor, QFontMetrics, QPainter, QPen, QPolygonF
+from PyQt5.QtGui import QColor, QFontMetrics, QHelpEvent, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
     QHeaderView,
     QScrollBar,
@@ -90,7 +93,7 @@ class BoardHeader(QHeaderView):
 
     def event(self, e):
         """成员名被列宽截断时，悬停显示完整名字。"""
-        if e.type() == QEvent.ToolTip and self.lanes:
+        if self.lanes and isinstance(e, QHelpEvent) and e.type() == QEvent.Type.ToolTip:
             col = self.logicalIndexAt(e.pos())
             model = self.model()
             label = (model.headerData(col, Qt.Orientation.Horizontal) or "") if model is not None and col >= 2 else ""
@@ -132,24 +135,29 @@ class ThinScrollBar(QScrollBar):
         self.board = board
         self._hovered = False
 
-    def enterEvent(self, event):
+    def enterEvent(self, a0):
         self._hovered = True
         self.update()
-        super().enterEvent(event)
+        super().enterEvent(a0)
 
-    def leaveEvent(self, event):
+    def leaveEvent(self, a0):
         self._hovered = False
         self.update()
-        super().leaveEvent(event)
+        super().leaveEvent(a0)
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
+        style = self.style()
+        if style is None:
+            return
         c = self.board.colors
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.fillRect(self.rect(), c.surface_wash)
         opt = QStyleOptionSlider()
         self.initStyleOption(opt)
-        slider = self.style().subControlRect(QStyle.CC_ScrollBar, opt, QStyle.SC_ScrollBarSlider, self)
+        slider = style.subControlRect(
+            QStyle.ComplexControl.CC_ScrollBar, opt, QStyle.SubControl.SC_ScrollBarSlider, self
+        )
         active = self._hovered or self.isSliderDown()
         thick = 8 if active else 4
         horizontal = self.orientation() == Qt.Orientation.Horizontal
@@ -174,8 +182,11 @@ class LaneView(QTableView):
         super().__init__(parent)
         self.board = board
 
-    def wheelEvent(self, event):
+    def wheelEvent(self, a0):
         """Shift+滚轮或横向滚轮平移泳道，不必去瞄横滚动条。"""
+        event = a0
+        if event is None:
+            return
         bar = self.horizontalScrollBar()
         delta = event.angleDelta()
         if bar is None:
@@ -183,7 +194,7 @@ class LaneView(QTableView):
             return
         if delta.x() and abs(delta.x()) >= abs(delta.y()):
             bar.setValue(bar.value() + delta.x())
-        elif delta.y() and event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+        elif delta.y() and (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) != Qt.KeyboardModifier.NoModifier:
             bar.setValue(bar.value() - delta.y())
         else:
             super().wheelEvent(event)
@@ -193,19 +204,17 @@ class LaneView(QTableView):
     def paintEvent(self, e):
         super().paintEvent(e)
         model = self.model()
-        spans = model.spans if isinstance(model, FlowModel) else ()
+        if not isinstance(model, FlowModel) or not model.bands:
+            return
         header, viewport = self.horizontalHeader(), self.viewport()
         assert header is not None and viewport is not None
-        if not spans:
-            return
-        bands = self._bands(model, spans, header, viewport)
+        bands = self._bands(model, header, viewport)
         if not bands:
             return
         p = QPainter(viewport)
         p.setRenderHint(QPainter.Antialiasing)
         for col, left, size, top, bottom, _rows, ended in bands:
-            name = model.name_at(col) if isinstance(model, FlowModel) else ""
-            color = member_color(name)
+            color = member_color(model.name_at(col))
             wash, edge = QColor(color), QColor(color)
             wash.setAlpha(9)
             edge.setAlpha(150 if ended else 120)
@@ -221,45 +230,34 @@ class LaneView(QTableView):
                 p.drawEllipse(QPointF(box.center().x(), y), 2.4, 2.4)
         p.end()
 
-    def _bands(self, model, spans, header, viewport):
-        """按泳道把处理时段合并成行区间，再折算屏幕坐标；完全滚出视口则跳过。"""
+    def _bands(self, model, header, viewport):
+        """只为可见泳道内与视口相交的时段计算屏幕坐标。"""
         height, width = viewport.height(), viewport.width()
-        last_row = model.rowCount() - 1
-        if last_row < 0:
+        first_row, last_row = self.rowAt(0), self.rowAt(height - 1)
+        if first_row < 0:
             return []
-        groups = {}
-        for span in spans:
-            col = model.columns.get(span.window)
-            if col is None or header.isSectionHidden(col):
+        # 表头变宽或横向滚动时，只遍历视口两端之间的列，兼容列重排及从右向左显示。
+        edges = (header.visualIndexAt(0), header.visualIndexAt(width - 1))
+        start, stop = sorted(edge if edge >= 0 else header.count() - 1 for edge in edges)
+        bands = []
+        for visual in range(start, stop + 1):
+            col = header.logicalIndex(visual)
+            items = model.bands.get(col)
+            if not items or header.isSectionHidden(col):
                 continue
             left, size = header.sectionViewportPosition(col), header.sectionSize(col)
             if left + size <= 0 or left >= width or size < 16:
                 continue
-            groups.setdefault(col, (left, size, []))[2].append(
-                (span.first, min(span.last, last_row), bool(span.ended))
-            )
-        bands = []
-        for col, (left, size, items) in groups.items():
-            for first, last, ended in self._merge(items):
-                top = self.rowViewportPosition(first)
-                bottom = self.rowViewportPosition(last) + self.rowHeight(last)
-                top, bottom = max(top, 0), min(bottom, height)
-                if bottom - top < 10:
-                    continue
-                bands.append((col, left, size, top, bottom, last - first + 1, ended))
+            for i in range(bisect_left(items, first_row, key=itemgetter(1)), len(items)):
+                first, last, ended = items[i]
+                if 0 <= last_row < first:
+                    break
+                top = max(self.rowViewportPosition(first), 0)
+                bottom = min(self.rowViewportPosition(last) + self.rowHeight(last), height)
+                if bottom - top >= 10:
+                    bands.append((col, left, size, top, bottom, last - first + 1, ended))
         return sorted(bands, key=lambda band: band[0])
 
-    @staticmethod
-    def _merge(items):
-        """行区间取并集：重叠或首尾相接的时段算同一段，全部结束才算已结束。"""
-        merged = []
-        for first, last, ended in sorted(items):
-            if merged and first <= merged[-1][1] + 1:
-                merged[-1][1] = max(merged[-1][1], last)
-                merged[-1][2] = merged[-1][2] and ended
-            else:
-                merged.append([first, last, ended])
-        return merged
 
 class BoardDelegate(QStyledItemDelegate):
     def __init__(self, board, view, lanes=False):
@@ -268,11 +266,11 @@ class BoardDelegate(QStyledItemDelegate):
         self.lanes = lanes
 
     def helpEvent(self, event, view, option, index):
-        if event is None or not index.isValid():
+        if event is None or view is None or not index.isValid():
             return False
         if self.lanes and index.column() >= 2:
             model = index.model()
-            span = model.span_at(index.row(), model.events[index.row()].target) if isinstance(model, FlowModel) else None
+            span = model.span_at(index.row(), model.window_at(index.column())) if isinstance(model, FlowModel) else None
             if span is not None:
                 ended = clock_text(span.ended) if span.ended else "进行中"
                 QToolTip.showText(

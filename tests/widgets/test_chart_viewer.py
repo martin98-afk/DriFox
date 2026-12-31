@@ -162,36 +162,21 @@ class TestRegistry:
 
 
 class TestCardSkeletonHooks:
-    def test_skeleton_contains_toolbar_js(self):
+    def test_skeleton_contains_toolbar_js(self, qtbot, monkeypatch):
         """消息卡源码包含图表工具栏 JS 与导出/放大通道"""
-        import inspect
+        from tests.widgets.card_skeleton_source import rendered_skeleton
 
-        from plugins.qt_frontend.widgets import card_viewers
-
-        src = inspect.getsource(card_viewers)
+        src = rendered_skeleton(qtbot, monkeypatch)
         assert "_attachChartToolbar" in src
         assert "pywebview_action:chart_expand:" in src
         assert "pywebview_action:save_chart_png:" in src
         assert "_chartInstance" in src
 
-    def test_capture_has_fallback_chain(self):
-        """整卡导出含稳健回退链：3x 健康检查 → 1x 完整路径 → 裸 grab"""
-        import inspect
-
-        from plugins.qt_frontend.widgets import card_viewers
-
-        src = inspect.getsource(card_viewers)
-        assert "_capture_looks_healthy" in src
-        assert "_wait_render_stable" in src
-        assert "_capture_full_content_1x" in src
-
-    def test_skeleton_css_position_relative(self):
+    def test_skeleton_css_position_relative(self, qtbot, monkeypatch):
         """容器 CSS 含 position: relative（工具栏绝对定位前提）"""
-        import inspect
+        from tests.widgets.card_skeleton_source import rendered_skeleton
 
-        from plugins.qt_frontend.widgets import card_viewers
-
-        src = inspect.getsource(card_viewers)
+        src = rendered_skeleton(qtbot, monkeypatch)
         assert ".chart-toolbar" in src
         assert "position: relative" in src
 
@@ -261,46 +246,74 @@ class TestSignalChain:
         assert expand_events == []
 
 
-class TestComposeWithDpr:
-    """_compose_with_solid_bg 的 dpr 物理像素行为（__new__ 骨架 + stub 背景色，不初始化真实 WebEngine）"""
+class TestSegmentCapture:
+    """运行当前导出生成器，模拟真实视口帧、DPR 和页面回复。"""
 
-    @staticmethod
-    def _make_viewer_with_stub_bg():
-        from plugins.qt_frontend.widgets.message_card import CodeWebViewer
+    @pytest.fixture
+    def viewer(self, qtbot):
+        from types import SimpleNamespace
 
-        viewer = CodeWebViewer.__new__(CodeWebViewer)
         from PyQt5.QtGui import QColor
+        from PyQt5.QtWidgets import QWidget
 
-        viewer._get_card_bg_color = lambda: QColor("#2B2B2B")  # stub：沿父链找卡色需完整控件树
-        return viewer
+        view = QWidget()
+        qtbot.addWidget(view)
+        view.resize(16, 12)
+        view.scripts = []
+        view.page = lambda: SimpleNamespace(runJavaScript=view.scripts.append)
+        view._get_card_bg_color = lambda: QColor("#2b2b2b")
+        return view
 
-    def test_compose_scales_physical_pixels(self, qapp):
-        """compose 带 dpr=3 → 输出物理像素 3x、逻辑尺寸还原"""
-        from PyQt5.QtGui import QPixmap
+    @pytest.mark.parametrize("scale", [1, 1.5, 3])
+    def test_physical_pixels_and_alpha_across_overlap(self, viewer, scale):
+        from PyQt5.QtGui import QColor, QImage
 
-        viewer = self._make_viewer_with_stub_bg()
-        src = QPixmap(30, 20)
-        out = viewer._compose_with_solid_bg(src, 100, 50, dpr=3.0)
-        assert out.width() == 300 and out.height() == 150
-        assert abs(out.devicePixelRatio() - 3.0) < 1e-6
-        assert out.width() / out.devicePixelRatio() == 100  # 逻辑宽还原
+        from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer, CaptureStep
 
-    def test_compose_default_dpr_unchanged(self, qapp):
-        """dpr 缺省 1.0 行为与旧版一致"""
-        from PyQt5.QtGui import QPixmap
+        viewer.devicePixelRatioF = lambda: scale
+        capture = CodeWebViewer._capture_full_content(viewer)
+        next(capture)
+        capture.send([20, 12, scale])
+        for offset, color in [(0, "red"), (8, "blue")]:
+            capture.send(None)
+            assert capture.send([offset, 12, 20]) is CaptureStep.FRAME
+            frame = QImage(round(16 * scale), round(12 * scale), QImage.Format_ARGB32_Premultiplied)
+            frame.fill(QColor(color))
+            frame.setPixelColor(0, 0, QColor("transparent"))
+            if offset == 0:
+                capture.send(frame)
+            else:
+                with pytest.raises(StopIteration) as done:
+                    capture.send(frame)
+        out = done.value.value
+        assert (out.width(), out.height()) == (16 * scale, 20 * scale)
+        assert out.pixelColor(0, 0).name() == "#2b2b2b"
+        assert out.pixelColor(1, round(12 * scale) - 1) == QColor("red")
+        assert out.pixelColor(1, round(12 * scale)) == QColor("blue")
+        assert out.pixelColor(1, out.height() - 1) == QColor("blue")
+        assert not viewer._exporting_image and "restore()" in viewer.scripts[-1]
 
-        viewer = self._make_viewer_with_stub_bg()
-        out = viewer._compose_with_solid_bg(QPixmap(), 80, 40)
-        assert out.width() == 80 and out.height() == 40
+    @pytest.mark.parametrize("stop", ["cancel", "invalid", "empty", "resize"])
+    def test_incomplete_capture_restores_page(self, viewer, stop):
+        from PyQt5.QtGui import QImage
 
-    def test_compose_dpr_below_one_clamped(self, qapp):
-        """dpr<1 被钳制为 1.0（防止导出反而降采样）"""
-        from PyQt5.QtGui import QPixmap
+        from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
 
-        viewer = self._make_viewer_with_stub_bg()
-        out = viewer._compose_with_solid_bg(QPixmap(), 60, 30, dpr=0.5)
-        assert out.width() == 60 and out.height() == 30
-        assert abs(out.devicePixelRatio() - 1.0) < 1e-6
+        capture = CodeWebViewer._capture_full_content(viewer)
+        next(capture)
+        if stop == "cancel":
+            capture.close()
+        elif stop == "invalid":
+            with pytest.raises(RuntimeError, match="无法测量"):
+                capture.send([0, 12, 1])
+        else:
+            capture.send([12, 12, 1])
+            capture.send(None)
+            capture.send([0, 12, 12])
+            frame = QImage() if stop == "empty" else QImage(1, 12, QImage.Format_RGB32)
+            with pytest.raises(RuntimeError, match="抓帧失败|布局发生变化"):
+                capture.send(frame)
+        assert not viewer._exporting_image and "restore()" in viewer.scripts[-1]
 
 
 class TestThemeIpcGate:

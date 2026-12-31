@@ -1,35 +1,25 @@
 """消息卡流式收尾与会话持久化回归。"""
 
 import inspect
-import sys
-import types
-from pathlib import Path
+import sqlite3
+from contextlib import closing
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
-from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QApplication
-
-QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-import os
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 from plugins.qt_frontend.widgets.message_card import MessageCard
-
-
-def _ensure_qapp():
-    return QApplication.instance() or QApplication(sys.argv)
+from plugins.session_backend.core.conversation.chat_session import ChatSession
+from plugins.session_backend.services.session_actions import persist
+from plugins.storage_backend.store import message_log
+from plugins.storage_backend.store.session_store import SessionStore
+from plugins.storage_backend.utils.db_manager import DatabaseManager
+from plugins.storage_backend.utils.history_manager import HistoryManager
 
 
 def test_finish_streaming_clears_stream_text_acc(qapp):
     """finish_streaming 落定后流式原文缓冲必须清空（parts + acc 均不残留）。"""
-    _ensure_qapp()
     card = MessageCard(role="assistant", animate_entry=False)
     try:
         card._stream_text_parts = ["x" * 1024]
@@ -44,7 +34,6 @@ def test_finish_streaming_clears_stream_text_acc(qapp):
 
 def test_finish_streaming_clears_acc_history_path(qapp):
     """history=True（历史加载收尾）路径同样清零。"""
-    _ensure_qapp()
     card = MessageCard(role="assistant", animate_entry=False)
     try:
         card._stream_text_parts = ["y" * 512]
@@ -86,181 +75,126 @@ def test_close_event_pending_skip_structure():
     assert "if self.session_manager" in src
 
 
-def test_auto_save_returns_flushed_id_for_async():
-    """async 模式返回值 == flush 前一刻的 pending（供关窗循环跳过）。"""
-    captured = {}
-
-    class _FakeHM:
-        def __init__(self):
-            self._pending_save_session_id = None
-            self.flushed = []
-
-        def update_session_by_id(self, sid, messages, **kwargs):
-            # 模拟 update_session → _schedule_save：保存路径内部登记新 pending
-            self._pending_save_session_id = "sess-XYZ"
-            return True
-
-        def flush_async(self):
-            # 模拟 flush_async 主线程段：读走并清空 pending
-            captured["consumed"] = self._pending_save_session_id
-            self.flushed.append(self._pending_save_session_id)
-            self._pending_save_session_id = None
-
-        def flush(self):
-            pass
-
-    class _FakeSM:
-        def __init__(self, session):
-            self._session = session
-
-        def get_current_session(self):
-            return self._session
-
-    class _FakeWin:
-        _session_has_history_to_save = OpenAIChatToolWindow._session_has_history_to_save
-        _persistable_session_metadata = staticmethod(OpenAIChatToolWindow._persistable_session_metadata)
-        _team_kwargs_for_session = OpenAIChatToolWindow._team_kwargs_for_session
-
-        """最小窗口桩：只覆盖 _auto_save_current_session 的执行路径。"""
-
-        def __init__(self, hm):
-            self._session_obj = types.SimpleNamespace(
-                session_id="sess-XYZ",
-                messages=[{"role": "user", "content": "hi"}],
-                is_temp=False,
-                system_prompt="",
-                compaction_state={},
-                compaction_cache={},
-            )
-            self.session_manager = _FakeSM(self._session_obj)
-            self.history_manager = hm
-            self._session_dirty = True
-            self._team_run_id = ""
-            self._current_session_id = "sess-XYZ"
-            self._current_project = "默认项目"
-            self._last_known_worktree = ""
-            self._current_provider_name = ""
-            self._valid_configs = {}
-
-    hm = _FakeHM()
-    win = _FakeWin(hm)
-    win._get_current_worktree_path = lambda: ""
-    win._api_usage_kwargs = lambda s: {}
-    win._get_team_members_snapshot_json = lambda: "[]"
-    win._resolve_session_project_fallback = lambda *a, **k: ""
-    win._notify_history_data_changed = lambda: None
-    hm.find_index_by_session_id = lambda sid: 0
-    hm.get_current_title = lambda idx: "t"
-
-    ret = OpenAIChatToolWindow._auto_save_current_session(win, flush_mode="async")
-    assert ret == "sess-XYZ", f"返回值必须是交给后台 flush 的 session_id: {ret!r}"
-    assert captured["consumed"] == "sess-XYZ", "flush_async 消费的 pending 必须与返回值一致"
+@pytest.fixture
+def history(monkeypatch, tmp_path):
+    monkeypatch.setattr(SessionStore, "_instance", None)
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
+    monkeypatch.setattr(SessionStore, "_start_background_maintenance", lambda *args: None)
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setenv("LLM_SESSION_SQLITE", "0")
+    store = SessionStore(str(tmp_path))
+    assert store.is_initialized
+    manager = HistoryManager()
+    manager._session_store = store
+    manager._use_sqlite = True
+    try:
+        yield manager
+    finally:
+        manager.flush_for_exit()
+        store.close()
 
 
-def test_auto_save_stale_read_gap_regression():
-    """缺口回归：方法内部新设 pending 后，「提前读字段」的旧写法拿不到值。
+@pytest.fixture
+def deferred_history(history):
+    """模拟没有 append_stream_part 的旧插件，保存仍写真实 SQLite。"""
+    store = history._session_store
 
-    锁死修订动机：常态关窗时 save timer 已消费旧 pending（调用前读=None），
-    而 _auto_save_current_session 内部 update_session 又登记了新 pending 并
-    交给 flush_async——旧写法跳过失效，返回值方案命中。
-    """
+    class LegacyStore:
+        save_session = Mock(wraps=store.save_session)
 
-    class _FakeHM:
-        def __init__(self):
-            self._pending_save_session_id = None
-            self.flushed = []
+        def __getattr__(self, name):
+            if name == "append_stream_part":
+                raise AttributeError(name)
+            return getattr(store, name)
 
-        def update_session_by_id(self, sid, messages, **kwargs):
-            self._pending_save_session_id = "sess-NEW"
-            return True
+    history._session_store = LegacyStore()
+    assert not history.writes_message_log
+    return history
 
-        def flush_async(self):
-            self.flushed.append(self._pending_save_session_id)
-            self._pending_save_session_id = None
 
-        def flush(self):
-            pass
+def _window(history, sid):
+    authoritative = ChatSession(messages=[{"role": "user", "content": "后端正文"}])
+    view = ChatSession(messages=[{"role": "user", "content": "窗口旧内容"}])
+    authoritative.session_id = view.session_id = sid
 
-    class _FakeSM:
-        def __init__(self, session):
-            self._session = session
+    class Backend:
+        history_manager = history
+        persist_session = persist
+
+        def _session_by_id(self, session_id):
+            return authoritative if session_id == sid else None
 
         def get_current_session(self):
-            return self._session
+            return authoritative
 
-    class _FakeWin:
-        _session_has_history_to_save = OpenAIChatToolWindow._session_has_history_to_save
-        _persistable_session_metadata = staticmethod(OpenAIChatToolWindow._persistable_session_metadata)
-        _team_kwargs_for_session = OpenAIChatToolWindow._team_kwargs_for_session
-
-        def __init__(self, hm):
-            self._session_obj = types.SimpleNamespace(
-                session_id="sess-NEW",
-                messages=[{"role": "user", "content": "hi"}],
-                is_temp=False,
-                system_prompt="",
-                compaction_state={},
-                compaction_cache={},
-            )
-            self.session_manager = _FakeSM(self._session_obj)
-            self.history_manager = hm
-            self._session_dirty = True
-            self._team_run_id = ""
-            self._current_session_id = "sess-NEW"
-            self._current_project = "默认项目"
-            self._last_known_worktree = ""
-            self._current_provider_name = ""
-            self._valid_configs = {}
-
-    hm = _FakeHM()
-    win = _FakeWin(hm)
-    win._get_current_worktree_path = lambda: ""
-    win._api_usage_kwargs = lambda s: {}
-    win._get_team_members_snapshot_json = lambda: "[]"
-    win._resolve_session_project_fallback = lambda *a, **k: ""
+    win = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    win.backend = Backend()
+    win.session_manager = SimpleNamespace(get_current_session=lambda: view)
+    win.history_manager = history
+    win._session_dirty = True
+    win._current_session_id = sid
+    win._current_project = "默认项目"
+    win._last_known_worktree = ""
     win._notify_history_data_changed = lambda: None
-    hm.find_index_by_session_id = lambda sid: 0
-    hm.get_current_title = lambda idx: "t"
-
-    # 旧写法时序：调用前读字段（save timer 已消费 → None）
-    stale_read = hm._pending_save_session_id
-    ret = OpenAIChatToolWindow._auto_save_current_session(win, flush_mode="async")
-    assert stale_read is None, "常态关窗调用前读必为 None（缺口前提）"
-    assert hm.flushed == ["sess-NEW"], "内部新设的 pending 被 flush_async 消费"
-    assert ret == "sess-NEW" and ret != stale_read, (
-        "返回值必须命中新 pending（旧写法拿不到 → 本用例防倒退）"
-    )
+    return win
 
 
-def test_pending_skip_semantics(qapp):
-    """行为语义：与 closeEvent 内联循环同构的释放序列，pending 命中的会话不被释放。
+def _assert_saved(win, sid):
+    history = win.history_manager
+    assert history._wait_inflight_saves(timeout=5.0)
+    assert history._pending_save_session_id is None
+    assert not win._session_dirty
+    # 独立读连接只能看到已提交的内容，不能从历史缓存或写连接的事务内取数。
+    with closing(sqlite3.connect(history._session_store._db_path)) as reader:
+        raw = reader.execute("SELECT messages FROM sessions WHERE session_id=?", (sid,)).fetchone()[0]
+        messages = message_log.read_messages(reader, sid, message_log.revision(raw), 0, full=True)
+    assert [m["content"] for m in messages] == ["后端正文"]
 
-    注：循环逻辑内联在 closeEvent 中无法单独调用，此处以同构循环 + fake 对象
-    验证语义；源码结构（先读后调 + 跳过分支）由 test_close_event_pending_skip_structure 保证。
-    """
-    released = []
 
-    class _FakeHM:
-        _pending_save_session_id = "sess-B"
+def test_auto_save_returns_flushed_id_for_async(deferred_history):
+    """首次保存返回后台实际写入的 session_id，供关窗循环跳过。"""
+    win = _window(deferred_history, "sess-XYZ")
+    ret = win._auto_save_current_session(flush_mode="async")
+    assert ret == "sess-XYZ"
+    _assert_saved(win, ret)
+    save = deferred_history._session_store.save_session
+    save.assert_called_once()
+    assert save.call_args.args[0]["session_id"] == ret
 
-        def remove_session(self, sid, release_messages_only=True):
-            released.append(sid)
 
-    class _S:
-        def __init__(self, sid):
-            self.session_id = sid
+def test_auto_save_stale_read_gap_regression(deferred_history):
+    """旧 pending 已被定时器消费，关窗更新时不能错过新登记的 pending。"""
+    history = deferred_history
+    sid = "sess-NEW"
+    assert history.save_session([{"role": "user", "content": "旧正文"}], session_id=sid)
+    history.flush()
+    save = history._session_store.save_session
+    save.reset_mock()
+    win = _window(history, sid)
+    stale_read = history._pending_save_session_id
+    assert stale_read is None
+    ret = win._auto_save_current_session(flush_mode="async")
+    assert ret == sid and ret != stale_read
+    _assert_saved(win, sid)
+    save.assert_called_once()
+    assert save.call_args.args[0]["session_id"] == ret
 
-    hm = _FakeHM()
-    sessions = [_S("sess-A"), _S("sess-B"), _S("sess-C")]
-    # 与 closeEvent 相同的读取时机：flush 前（此处以 flush 前读取模拟）
-    pending_flush = getattr(hm, "_pending_save_session_id", None)
-    # flush_async 主线程段行为：清空 pending（不改变已捕获值）
-    hm._pending_save_session_id = None
-    for _s in sessions:
-        _sid = getattr(_s, "session_id", None)
-        if not _sid or not hm:
-            continue
-        if pending_flush and _sid == pending_flush:
-            continue
-        hm.remove_session(_sid, release_messages_only=True)
-    assert released == ["sess-A", "sess-C"], "pending 会话必须被跳过"
+
+def test_auto_save_message_log_commits_without_pending(history):
+    """日志引擎已同步提交，关窗无需额外跳过会话。"""
+    assert history.writes_message_log
+    win = _window(history, "sess-log")
+    assert win._auto_save_current_session(flush_mode="async") is None
+    _assert_saved(win, "sess-log")
+
+
+def test_pending_skip_semantics(history):
+    """后台取走 pending 后，extra_skip 仍保护该会话，其他非活跃正文可释放。"""
+    for sid in ("sess-A", "sess-B", "sess-C", "active"):
+        assert history.save_session([{"role": "user", "content": sid}], session_id=sid)
+    assert history._pending_save_session_id is None
+    assert history.release_messages_except({"active"}, extra_skip={"sess-B"}) == 2
+    released = {s["session_id"] for s in history._history_sessions if s.get("_messages_released") and not s["messages"]}
+    assert released == {"sess-A", "sess-C"}
+    assert history._history_by_id["sess-B"]["messages"][0]["content"] == "sess-B"
+    assert history._history_by_id["active"]["messages"][0]["content"] == "active"

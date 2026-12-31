@@ -63,12 +63,19 @@ def _literal(node, constants):
 def _imports(tree):
     """同时检查直接导入、常量动态导入和绕过导入系统直接取模块的情况。"""
     names = {"import_module", "__import__"}
+    writers = set()
     constants = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module in {"importlib", "builtins"}:
             names.update(alias.asname for alias in node.names if alias.name in names and alias.asname)
         elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            if (value := _literal(node.value, constants)) is not None:
+            if (
+                isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Attribute)
+                and node.value.func.attr == "local_interfaces"
+            ):
+                writers.add(node.targets[0].id)
+            elif (value := _literal(node.value, constants)) is not None:
                 constants[node.targets[0].id] = value
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -76,6 +83,17 @@ def _imports(tree):
                 yield node, name.name
         elif isinstance(node, ast.ImportFrom):
             yield node, "." * node.level + (node.module or "")
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in writers:
+            source = node.args[1].value if len(node.args) > 1 and isinstance(node.args[1], ast.Constant) else None
+            if (
+                isinstance(source, str)
+                and source.startswith(".")
+                and not source.startswith("...")
+                and all(map(str.isidentifier, source.lstrip(".").split(".")))
+            ):
+                yield node, source
+            else:
+                yield node, None
         elif isinstance(node, ast.Call) and node.args:
             fn = node.func
             if (isinstance(fn, ast.Name) and fn.id in names) or (
@@ -145,6 +163,9 @@ def _inspect(report: Report, base: Path, path: Path, *, engine: bool) -> None:
             if cid not in grants:
                 report.add(owner, cid, f"{path}:{node.lineno} 未声明运行时依赖")
     for node, module in _imports(tree):
+        if module is None:
+            report.errors.append(f"{path}:{node.lineno} 模块接口需要插件内相对路径字面量")
+            continue
         if module.startswith("."):
             allowed = len(module) - len(module.lstrip(".")) <= depth
         elif engine:

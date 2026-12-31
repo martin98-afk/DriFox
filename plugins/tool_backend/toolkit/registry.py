@@ -193,7 +193,10 @@ class ToolRegistry:
         self._version = 0
         self._names_version = -1
         self._sorted_names: list[str] = []
-        self._listeners: List = []  # 变更监听（bound method 以 (weakref, func) 弱持有，见 _to_listener_ref）
+        self._metadata_version = -1
+        self._session_tools: tuple[str, ...] = ()
+        self._replaceable: tuple[str, ...] = ()
+        self._listeners: dict[object, Any] = {}  # 每次订阅持有独立标识，绑定方法仍弱引用接收者。
         self._notify_suspend = 0  # 批量通知挂起计数（嵌套安全）
         self._notify_pending = False  # 挂起期间是否发生变更（恢复计数归零时补发一次）
         # schema 过滤器（owner → fn）：对话前按 owner 裁剪发给 LLM 的工具 schema。
@@ -394,25 +397,27 @@ class ToolRegistry:
         """
         with self._lock:
             for table in turns.snapshots(self):
-                removed = [n for n, reg in table._tools.items() if reg.source == source]
-                if removed:
-                    for n in removed:
-                        del table._tools[n]
-                    table._version += 1
-                table._schema_filters.pop(source.removeprefix("plugin:"), None)
-            names = [n for n, reg in self._tools.items() if reg.source == source]
+                table._remove_source_locked(source)
+            count = self._remove_source_locked(source)
+        if count:
+            self._notify_change()
+        return count
+
+    def _remove_source_locked(self, source: str) -> int:
+        # 快照和当前表都要清理，只有过滤器的插件也不能残留回调。
+        self._schema_filters.pop(source.removeprefix("plugin:"), None)
+        names = [name for name, entry in self._tools.items() if entry.source == source]
+        if names:
             for name in names:
                 del self._tools[name]
-            if names:
-                self._version += 1
-        if names:
-            self._notify_change()
+            self._version += 1
         return len(names)
 
     def clear(self) -> None:
         """清空全部注册（测试用）"""
-        turns.invalidate(self)
         with self._lock:
+            turns.invalidate(self)
+            self._schema_filters.clear()
             if not self._tools:
                 return
             self._tools.clear()
@@ -504,11 +509,37 @@ class ToolRegistry:
         with self._lock:
             return list(self._tools.values())
 
+    def _index_metadata_locked(self) -> None:
+        """只保留工具名。各会话在自己的表中解析当前回调，不额外持有已卸载插件。"""
+        if self._metadata_version == self._version:
+            return
+        listeners = []
+        replaceable = []
+        for name, entry in self._tools.items():
+            if not (metadata := entry.metadata):
+                continue
+            if callable(metadata.get("session_event")) and entry.source.startswith("plugin:"):
+                listeners.append(name)
+            if "superseded_by" in metadata:
+                replaceable.append(name)
+        self._session_tools = tuple(listeners)
+        self._replaceable = tuple(replaceable)
+        self._metadata_version = self._version
+
+    @turns.reader
+    def session_listener_entries(self) -> list[ToolRegistration]:
+        """按注册顺序返回当前会话的事件处理工具，权限仍由派发方逐次核对。"""
+        with self._lock:
+            self._index_metadata_locked()
+            return [self._tools[name] for name in self._session_tools]
+
     @turns.reader
     def superseded_names(self, visible: set[str]) -> set[str]:
-        """在同一个注册版本内判断替代关系，只检查两个集合中较小的一方。"""
+        """局部投影无需为未使用的工具建索引，全量投影只查声明过替代关系的工具。"""
         with self._lock:
-            if len(visible) < len(self._tools):
+            if len(visible) >= len(self._tools):
+                self._index_metadata_locked()
+            if self._metadata_version != self._version or len(visible) < len(self._replaceable):
                 return {
                     name
                     for name in visible
@@ -516,8 +547,8 @@ class ToolRegistry:
                 }
             return {
                 name
-                for name, entry in self._tools.items()
-                if entry.metadata.get("superseded_by") in visible and name in visible
+                for name in self._replaceable
+                if name in visible and self._tools[name].metadata.get("superseded_by") in visible
             }
 
     @turns.reader
@@ -818,10 +849,12 @@ class ToolRegistry:
     @turns.reader
     def apply_schema_filters(self, schemas: List[Dict[str, Any]], ctx: Optional[Dict[str, Any]] = None) -> List[Dict]:
         """依次应用全部过滤器；单个过滤器异常时跳过（不拖垮工具下发）。"""
-        if not self._schema_filters:
-            return schemas
+        with self._lock:
+            if not self._schema_filters:
+                return schemas
+            filters = self._schema_filters.copy()
         current = schemas
-        for owner, fn in list(self._schema_filters.items()):
+        for owner, fn in filters.items():
             try:
                 result = fn(current, dict(ctx or {}))
                 if isinstance(result, list):
@@ -841,25 +874,21 @@ class ToolRegistry:
         self.subscribe(listener)
 
     def subscribe(self, listener: Callable[[int], None]) -> Callable[[], None]:
-        """订阅并返回幂等清理函数。只保留注册时的引用，绑定方法的接收者仍可被回收。"""
+        """清理函数只持有订阅标识，同一回调重复注册可独立撤销。"""
+        token = object()
+        owner = weakref.ref(self)
         entry = _to_listener_ref(listener)
         with self._lock:
-            self._listeners.append(entry)
+            self._listeners[token] = entry
         try:
             listener(self._version)
         except Exception as e:
             logger.warning(f"[ToolRegistry] 变更监听回调失败: {e}")
 
         def unsubscribe():
-            nonlocal entry
-            with self._lock:
-                if entry is None:
-                    return
-                for index, current in enumerate(self._listeners):
-                    if current is entry:
-                        self._listeners.pop(index)
-                        break
-                entry = None
+            if (registry := owner()) is not None:
+                with registry._lock:
+                    registry._listeners.pop(token, None)
 
         return unsubscribe
 
@@ -867,7 +896,9 @@ class ToolRegistry:
         """解除变更监听（不存在 / 已随对象销毁自动失效时静默忽略）。"""
         target = _to_listener_ref(listener)
         with self._lock:
-            self._listeners[:] = [r for r in self._listeners if not _same_listener(r, target)]
+            for token, ref in self._listeners.copy().items():
+                if _same_listener(ref, target):
+                    self._listeners.pop(token, None)
 
     @contextmanager
     def notify_batch(self):
@@ -908,7 +939,7 @@ class ToolRegistry:
                 return
             self._notify_pending = False
             version = self._version
-            refs = list(self._listeners)
+            refs = self._listeners.copy()
         self._dispatch_notify(version, refs)
 
     def _notify_change(self) -> None:
@@ -918,26 +949,25 @@ class ToolRegistry:
                 self._notify_pending = True
                 return
             version = self._version
-            refs = list(self._listeners)
+            refs = self._listeners.copy()
         self._dispatch_notify(version, refs)
 
-    def _dispatch_notify(self, version: int, refs: List) -> None:
+    def _dispatch_notify(self, version: int, refs: dict[object, Any]) -> None:
         """锁外执行变更通知（回调不应持 registry 锁，避免阻塞 register/unregister）。"""
-        dead_ids = set()
-        for ref in refs:
+        dead = []
+        for token, ref in refs.items():
             listener = _from_listener_ref(ref)
             if listener is None:
-                dead_ids.add(id(ref))  # 监听者对象已销毁 → 跳过（下方统一清理）
+                dead.append(token)
                 continue
             try:
                 listener(version)
             except Exception as e:
                 logger.warning(f"[ToolRegistry] 变更监听回调失败: {e}")
-        # 顺带清理已销毁对象的弱引用，防止 list 无限增长（仅删除快照中已销毁者，
-        # 保留期间新注册的监听者）
-        if dead_ids:
+        if dead:
             with self._lock:
-                self._listeners[:] = [r for r in self._listeners if id(r) not in dead_ids]
+                for token in dead:
+                    self._listeners.pop(token, None)
 
 
 def _classify_fallback(tool_name: str) -> str:

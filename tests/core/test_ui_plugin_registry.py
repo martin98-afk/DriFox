@@ -29,43 +29,53 @@ def test_initial_state_is_empty():
     reg.reset()  # 清理
 
 
-def test_reset_clears_all_plugin_slots_and_registry_event_subscriptions():
-    """reset 必须清理后续新增扩展点，且不能留下旧 registry 的事件回调"""
-    from plugins.foundation.infra.ui_event_bus import EV_PROJECT_CHANGED, EV_THEME_CHANGED, UIEventBus
+def test_reset_clears_all_plugin_slots_and_registry_event_subscriptions(monkeypatch):
+    """reset 必须撤销已发布的服务和命令，并退订旧 registry 的所有宿主回调。"""
+    from drifox_zero.capabilities.pool import CapabilityDenied
+    from drifox_zero.capabilities.registry import CapabilityRegistry
 
+    from plugins.foundation.infra.ui_event_bus import EV_PROJECT_CHANGED, EV_SESSION_BOUND, EV_THEME_CHANGED, UIEventBus
+    from plugins.session_backend.core.commands.command_manager import CommandManager
+
+    UIPluginRegistry.get_instance().reset()
+    bus = UIEventBus()
+    monkeypatch.setattr(UIEventBus, "_instance", bus)
     reg = UIPluginRegistry.get_instance()
-    reg.reset()
-    reg = UIPluginRegistry.get_instance()
-    reg.register_service("test-service", object(), plugin_name="plug-reset")
+    events = (EV_PROJECT_CHANGED, EV_THEME_CHANGED, EV_SESSION_BOUND)
+    assert all(bus.subscriptions().get(event) == 1 for event in events)
+
+    cap_id = "service.plug-reset:test_service"
+    caps = CapabilityRegistry()
+    owner = caps.build_pool(surface="ui", plugin="plug-reset", host=None, declared={cap_id})
+    viewer = caps.build_pool(surface="ui", plugin="viewer", host=None, declared={cap_id})
+    reg.publish_service(cap_id, owner, {"value": 7}, methods=("get",))
+    lookup = viewer[cap_id]
+    assert lookup("get", "value") == 7
+
     reg.register_sync_file("plug-reset", "test-file", object())
     reg.register_workbench_tab("plug-reset", "test-page", "测试", object)
     reg.register_titlebar_widget("plug-reset", "test-slot", lambda _host: object())
-    reg.register_file_opener("plug-reset", "test-opener", lambda _path: True, lambda _path: True)
+    assert reg.register_file_opener("plug-reset", "test-opener", lambda _path: True, lambda _path: True)
     reg.register_ui_module("test-module", lambda: object(), plugin_name="plug-reset")
-    from plugins.session_backend.core.commands.command_manager import CommandManager
-
+    assert "file:test-file" in reg.registered_sync_files()
+    assert reg.get_workbench_tabs() and reg.get_titlebar_widget("test-slot")
+    assert reg.get_ui_module("test-module") is not None
     command_manager = CommandManager.get_instance()
     assert command_manager.has_command("test-page")
 
-    old_reg = reg
     reg.reset()
-
-    assert old_reg._services == {}
-    assert old_reg._sync_files == {}
-    assert old_reg._workbench_tabs == {}
-    assert old_reg._titlebar_widgets == {}
-    assert old_reg._file_openers == {}
-    assert old_reg._ui_modules == {}
+    assert reg._services == {}
+    assert cap_id not in viewer
+    with pytest.raises(CapabilityDenied):
+        lookup("get", "value")
+    assert reg._sync_files == {}
+    assert not reg.get_workbench_tabs()
+    assert reg.get_titlebar_widget("test-slot") is None
+    assert not reg.get_file_openers()
+    assert not reg.list_ui_module_ids()
     assert not command_manager.has_command("test-page")
-
-    bus = UIEventBus.get_instance()
-    for event in (EV_PROJECT_CHANGED, EV_THEME_CHANGED):
-        for _plugin, callback_ref in bus._subs.get(event, []):
-            try:
-                callback = callback_ref()
-            except TypeError:
-                callback = callback_ref
-            assert getattr(callback, "__self__", None) is not old_reg
+    assert all(event not in bus.subscriptions() for event in events)
+    caps.clear()
 
 
 def test_dataclass_construction():

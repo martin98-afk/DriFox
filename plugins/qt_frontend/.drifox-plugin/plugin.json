@@ -965,6 +965,9 @@
   },
   "reload_independent_saves": ["docking", "isolated_views", "context_usage", "composer", "sidebar"],
   "reload_paths": {
+    "links.py": [
+      "services"
+    ],
     "capabilities": [
       "services"
     ],

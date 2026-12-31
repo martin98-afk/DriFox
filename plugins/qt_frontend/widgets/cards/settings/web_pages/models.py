@@ -933,7 +933,7 @@ function makeModels(row, onAvailability) {
     candidates.appendChild(candBody);
     box.appendChild(candidates);
 
-    const searchTerms = () => keyword.trim().toLowerCase().split(/\s+/);
+    const searchTerms = () => keyword.trim().toLowerCase().split(/\\s+/);
     const matchesQuery = (name, terms = searchTerms()) => {
         const lower = name.toLowerCase();
         return terms.every(term => lower.includes(term));

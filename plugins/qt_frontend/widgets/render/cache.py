@@ -137,9 +137,12 @@ class BlockCache:
         for key in [key for key, item in self._items.items() if item.kind == KIND_CUSTOM]:
             del self._items[key]
 
-    def clear(self) -> None:
+    def clear_prefix(self) -> None:
         self.prefix = None
         self._recent = None
+
+    def clear(self) -> None:
+        self.clear_prefix()
         self._written_bytes = 0
         self._large_positions = ()
         self._items.clear()

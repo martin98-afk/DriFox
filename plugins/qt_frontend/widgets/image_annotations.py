@@ -259,6 +259,11 @@ def _compose_image(image, marks, keep_pixel_ratio=False):
     # 不透明原图保留 RGB，避免在 PNG 编码时逐像素还原无用的透明通道。
     fmt = QImage.Format_ARGB32_Premultiplied if image.hasAlphaChannel() else QImage.Format_RGB32
     result = image.convertToFormat(fmt)
+    if not marks:
+        # 空草稿无需启动画笔，否则 Qt 会为写入分离整张原图。
+        if not keep_pixel_ratio:
+            result.setDevicePixelRatio(1)
+        return result
     # 画笔始终使用原始像素坐标，画完再恢复剪贴板显示比例。
     ratio = result.devicePixelRatio()
     result.setDevicePixelRatio(1)

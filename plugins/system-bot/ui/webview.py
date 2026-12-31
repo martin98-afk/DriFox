@@ -1,7 +1,6 @@
 """原版 PI Bot Web UI。两个页面使用同一个 Python 会话和任务控制器。"""
 
 import json
-from functools import lru_cache
 from html import escape
 from pathlib import Path
 
@@ -81,15 +80,6 @@ def bot_palette(theme_id, light):
         border=surface(colors.get("border"), card),
         danger=surface(colors.get("syntax_error"), "#dc5050"),
     )
-
-
-@lru_cache(maxsize=1)
-def document():
-    scripts = "\n".join(
-        (WEB / file).read_text(encoding="utf-8")
-        for file in ("channel.js", "transcript.js", "composer.js", "tasks.js", "host.js", "panel.js")
-    )
-    return scripts.replace("</script>", r"<\/script>")
 
 
 class Bridge(QObject):
@@ -242,7 +232,13 @@ class Pane(QWidget):
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             "<style>html,body,#app{height:100%;margin:0;overflow:hidden}</style></head>"
             '<body><div id="app"></div><script src="qrc:///qtwebchannel/qwebchannel.js"></script>'
-            "<script>Object.assign(window," + config + ");\n" + document() + "</script></body></html>"
+            f"<script>Object.assign(window,{config})</script>"
+            '<script src="channel.js"></script><script src="transcript.js"></script>'
+            '<script src="composer.js"></script><script src="tasks.js"></script>'
+            '<script src="host.js"></script>'
+            '<script src="panel-controls.js"></script><script src="panel-settings.js"></script>'
+            '<script src="panel-conversation.js"></script><script src="panel.js"></script>'
+            "</body></html>"
         )
         view.setHtml(html, QUrl.fromLocalFile(str(WEB) + "/"))
         self.sync_approval()

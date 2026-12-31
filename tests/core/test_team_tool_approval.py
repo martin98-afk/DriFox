@@ -16,13 +16,16 @@ from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 
 
 @pytest.fixture
-def team(fresh_tm, monkeypatch):
+def team(fresh_tm, isolated_tools, monkeypatch):
     for run in ("one", "two"):
         for role in ("leader", "build", "review"):
             fresh_tm.join_team(role + "-" + run, role, run_id=run)
         fresh_tm.set_leader_window_id("leader-" + run)
     api = import_module("plugins.system-team.tools.team_tools")
     monkeypatch.setattr(api, "_get_team_manage", lambda: fresh_tm)
+    isolated_tools.register(
+        "team_review_permission", {}, impl=api._review_permission, source="plugin:system-team", danger="safe", team_only=True
+    )
     return fresh_tm
 
 
@@ -200,6 +203,17 @@ def test_explicit_denial_cannot_be_overridden_by_leader(team, permission, verdic
     worker = worker_for("build-one", backend, permission, verdict)
     assert check(worker)[0]["success"] is False
     backend.deliver_internal_message.assert_not_called()
+
+
+def test_missing_review_tool_rejects_without_waking_leader(team, isolated_tools):
+    isolated_tools.unregister("team_review_permission")
+    backend = Mock()
+    worker = worker_for("build-one", backend)
+    result = check(worker)[0]
+    assert not result["success"] and "内置团队工具" in result["content"]
+    backend.deliver_internal_message.assert_not_called()
+    assert not team.permissions._pending
+    assert "人工拒绝" in check(worker_for("leader-one", backend))[0]["content"]
 
 
 def test_no_leader_or_offline_leader_fails_closed(team):

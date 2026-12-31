@@ -35,10 +35,8 @@
                     "list_active_tasks",
                     "list_model_profiles",
                     "list_profiles",
-                    "received",
                     "respond_permission",
                     "running_snapshot",
-                    "send_result",
                     "stop_task",
                     "subscribe_task",
                     "task_failed",
@@ -49,7 +47,8 @@
                     "permission_requested",
                     "task_started",
                     "task_finished",
-                    "delivery_status"
+                    "delivery_status",
+                    "retired"
                 ],
                 "children": {
                     "thread_store": [

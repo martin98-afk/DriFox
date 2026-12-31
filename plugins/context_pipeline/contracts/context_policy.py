@@ -133,13 +133,19 @@ def prefix_digests(messages: list[dict], offsets: set[int]) -> dict[int, str]:
     # 一次校验共用编码器，仍按消息逐条处理，保持旧检查点字节格式和内存上限。
     encode = json.JSONEncoder(ensure_ascii=False, sort_keys=True, default=str).encode
     digest = hashlib.sha256()
+    normalize = None
     if 0 in offsets:
         results[0] = digest.hexdigest()
     for i in range(max(offsets, default=0)):
         msg = messages[i]
         role = msg.get("role")
         raw_calls = msg.get("tool_calls")
-        calls = [engine_messages.normalize_tool_call(call) for call in raw_calls] if raw_calls else []
+        calls = []
+        if raw_calls:
+            # 一个检查点只使用同一代规范化规则，下次校验重新绑定。
+            if normalize is None:
+                normalize = engine_messages.normalize_tool_call
+            calls = list(map(normalize, raw_calls))
         fields = (
             role,
             msg.get("content") or "",

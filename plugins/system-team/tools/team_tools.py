@@ -19,7 +19,7 @@ create 不再把调用窗口入队：leader 与成员全部新开窗，调用窗
 """
 
 import json
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 from drifox_zero.sdk import ToolResult, use
 from loguru import logger
@@ -27,6 +27,7 @@ from loguru import logger
 action_queue = use("service.session_service:action_queue")
 
 GROUP_TEAM = "团队协作"
+_READ_UNAVAILABLE = "团队读取能力不可用（team.read）"
 
 
 def _member_label(agent_name, window_id) -> str:
@@ -79,23 +80,30 @@ def _get_team_manage():
     return manage() if manage is not None else None
 
 
-def _resolve_window_id(tool_ctx) -> str:
-    """解析调用窗口 ID（已入队窗口走 tool_ctx；降级链经 team.spawn.sync_caller_context）。"""
-    return str(tool_ctx.get("team_window_id", "") or "")
-
-
 def _spawn_facade() -> Optional[dict]:
-    """取 team.spawn 能力面（pool 值即 provider 返回的 dict，非 api 闭包，勿再调用）。"""
+    """team.spawn 的能力值本身就是操作字典。"""
     try:
         from drifox_zero.sdk import caps_for
 
-        sp = caps_for("team.spawn")
+        facade = caps_for("team.spawn")
     except Exception:
         return None
-    if sp is None:
-        return None
-    facade = sp
     return facade if isinstance(facade, dict) else None
+
+
+def _resolve_window_id(tool_ctx, *, sync=False) -> str:
+    """只有建团和派单允许通过 team.spawn 补充调用窗口身份。"""
+    window_id = str(tool_ctx.get("team_window_id", "") or "")
+    if sync and not window_id:
+        facade = _spawn_facade()
+        if facade and "sync_caller_context" in facade:
+            try:
+                context = facade["sync_caller_context"]()
+                if context.get("ok"):
+                    return str(context.get("window_id") or "")
+            except Exception:
+                pass
+    return window_id
 
 
 def _format_capability(cap: dict) -> str:
@@ -113,133 +121,72 @@ def _format_capability(cap: dict) -> str:
     return " / ".join(parts)
 
 
-def _team_list_members(tool_ctx) -> ToolResult:
-    """列出团队所有成员（🛡️ M1：按 run 分组，单团队/多团队自适应）。
+def _role_descriptions(tm, run_id: str) -> dict[str, str]:
+    """按成员所属团队读取角色描述，同名角色可以有不同分工。"""
+    try:
+        getter = getattr(tm, "get_template_for_run_id", None)
+        template = getter(run_id) if run_id and callable(getter) else tm.get_template()
+        if not isinstance(template, dict):
+            return {}
+        return {
+            item["agent_name"]: description
+            for item in template.get("agents") or ()
+            if isinstance(item, dict) and item.get("agent_name")
+            if (description := str(item.get("description") or "").strip())
+        }
+    except Exception:
+        return {}
 
-    - 单团队（无 run_id 成员 / 仅 1 个 run）：输出本团队明细，无其他团队段
-    - 多团队并存：本团队明细 + 「其他团队 (N 个):」概要 + 跨团队沟通提示
-    """
-    window_id = tool_ctx.get("team_window_id", "")
+
+def _team_list_members(tool_ctx, *, manage=False) -> ToolResult:
+    """按一次成员快照分组，成员优先看本团队，外部窗口并列查看各团队。"""
+    window_id = _resolve_window_id(tool_ctx)
     agent_name = tool_ctx.get("team_agent_name", "")
     if not window_id:
+        if manage:
+            return ToolResult(True, content='无法定位当前窗口；请直接使用 team_manage(action="create") 创建团队。')
         return ToolResult(False, error="当前不在团队上下文中，请先执行 /team --join=<agent> 加入团队")
 
     tm = _get_team_manager()
+    if tm is None:
+        return ToolResult(False, error=_READ_UNAVAILABLE)
     members = tm.get_members()
     if not members:
-        return ToolResult(
-            True,
-            content='当前没有团队成员。用 team_manage(action="create", team_name=..., team_role=...) 创建团队，或 /team --join=<agent> 加入。',
-        )
+        hint = '当前没有团队成员。用 team_manage(action="create", team_name=..., team_role=...) 创建团队'
+        return ToolResult(True, content=hint + ("。" if manage else "，或 /team --join=<agent> 加入。"))
 
-    # 🛡️ M1 防御性调用：旧测试用 _FakeTM mock 可能不实现新增方法，
-    # getattr fallback 让老测试零改动仍工作。
-    def _safe_team_label() -> str:
-        getter = getattr(tm, "get_team_label", None)
-        if callable(getter):
-            try:
-                return getter() or "default"
-            except Exception:
-                return "default"
-        return "default"
+    by_run: dict[str, list[dict]] = {}
+    labels = {}
+    my_run_id = None  # None 为外部窗口，空串为已入队但无运行标识的旧成员。
+    for member in members:
+        rid = member.get("run_id") or ""
+        by_run.setdefault(rid, []).append(member)
+        if rid and member.get("team_label"):
+            labels.setdefault(rid, member["team_label"])
+        if member["window_id"] == window_id:
+            my_run_id = rid
 
-    def _safe_team_label_by_run(rid: str) -> str:
-        getter = getattr(tm, "get_team_label_by_run", None)
-        if callable(getter) and rid:
-            try:
-                return getter(rid) or rid
-            except Exception:
-                return rid
-        return rid
+    def _label(rid: str) -> str:
+        if rid in labels:
+            return labels[rid]
+        try:
+            label = tm.get_team_label_by_run(rid) if rid else tm.get_team_label()
+        except Exception:
+            label = ""
+        return label or rid or "default"
 
-    role_descs = {}
-    try:
-        # 🛡️ M1'：按本窗口所属 run_id 读专属模板槽（templates_by_run_id），
-        # 防多团队并存时顶层 template 单槽互相覆盖；getattr 回退保证
-        # 老测试 mock 未实现新方法时零改动仍工作（与 _safe_team_label 同模式）。
-        run_id = ""
-        _run_getter = getattr(tm, "get_member_run_id", None)
-        if callable(_run_getter) and window_id:
-            run_id = _run_getter(window_id) or ""
-        _tpl_getter = getattr(tm, "get_template_for_run_id", None)
-        if callable(_tpl_getter) and run_id:
-            template = _tpl_getter(run_id)
-        else:
-            template = tm.get_template()
-        for item in (template or {}).get("agents") or []:
-            if isinstance(item, dict) and item.get("agent_name"):
-                desc = str(item.get("description") or "").strip()
-                if desc:
-                    role_descs[item["agent_name"]] = desc
-    except Exception:
-        role_descs = {}
-
-    # 🛡️ M1：按 run_id 分组——当前窗口所属 run 视为「本团队」，其他 run
-    # 折叠到「其他团队」概要；无 run_id 老成员并入「本团队」（向后兼容）。
-    from collections import OrderedDict
-
-    by_run: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
-    legacy_members: list = []
-    for m in members:
-        rid = m.get("run_id", "") or ""
-        if rid:
-            slot = by_run.get(rid)
-            if slot is None:
-                slot = {"label": (m.get("team_label") or ""), "members": []}
-                by_run[rid] = slot
-            elif not slot["label"] and m.get("team_label"):
-                slot["label"] = m["team_label"]
-            slot["members"].append(m)
-        else:
-            legacy_members.append(m)
-
-    # 当前窗口所属 run（决定「本团队」边界）
-    my_run_id = ""
-    _is_member_view = False
-    for m in members:
-        if m["window_id"] == window_id:
-            my_run_id = m.get("run_id", "") or ""
-            _is_member_view = True
-            break
-
-    # 🛡️ M1（S1 review 修复）：多团队判定——
-    #   - 系统存在任何 run_id 成员 → 多团队
-    #     ├─ 当前窗口有 run_id：本团队 = 该 run 成员 ∪ legacy；其他团队 = 其他 run
-    #     └─ 当前窗口无 run_id：本团队 = 所有无归属成员（含自己）；其他团队 = 所有 run
-    #   - 系统无任何 run_id（纯 legacy） → 单团队，全部视为本团队（向后兼容）
-    # 🆕 非成员只读视角（外部窗口查看团队）：不做团队边界切分，全部成员
-    # 按单团队展示（否则会全落进「其他团队」段，读起来像别人的团队）。
-    multi_team = bool(by_run) and _is_member_view
-
-    if multi_team:
-        if my_run_id:
-            # 当前窗口有 run：本团队 = 该 run 的成员 ∪ legacy 成员
-            my_slot = by_run.get(my_run_id, {"label": "", "members": []})
-            my_members = list(my_slot["members"]) + list(legacy_members)
-            my_label = my_slot.get("label") or _safe_team_label_by_run(my_run_id) or _safe_team_label()
-            other_teams = [(rid, info) for rid, info in by_run.items() if rid != my_run_id]
-        else:
-            # 🛡️ S1（review 建议修）：当前窗口无 run_id 但系统存在 run 团队 →
-            # 本团队折叠为「未归属」组（所有无 run_id 成员），有 run_id 的成员
-            # 按 label 折叠进「其他团队」概要——避免误判为单团队把所有人混在一起。
-            my_members = list(legacy_members)
-            my_label = "未归属"
-            other_teams = list(by_run.items())
+    # 旧成员并入查看者所属团队，外部窗口和无归属成员单列「未归属」。
+    legacy = by_run.pop("", [])
+    if my_run_id:
+        my_members = by_run.pop(my_run_id)
+        my_members.extend(legacy)
+        my_label = _label(my_run_id)
     else:
-        if not _is_member_view and by_run:
-            # 🆕 非成员只读视角（多团队常态）：按团队分段并列展示，
-            # 每段用各自 team_label 命名，不再混排成单个 default 组。
-            my_members = []
-            my_label = ""
-            other_teams = list(by_run.items())
-            if legacy_members:
-                my_members = list(legacy_members)
-                my_label = "未归属"
-        else:
-            # 单团队（含 legacy 兼容）：全部视为本团队
-            my_members = list(members)
-            my_label = _safe_team_label()
-            other_teams = []
+        my_members = legacy
+        my_label = "未归属" if by_run else _label("")
+
+    descriptions = {}
+    capabilities = {}
 
     def _render_member(m: dict) -> str:
         suffix = ""
@@ -256,35 +203,36 @@ def _team_list_members(tool_ctx) -> ToolResult:
         # 🛡️ M1：行格式「agent_name: agent_name@window_id」便于按角色扫读；
         # 同时保留 @window_id 以满足现有按 window_id 标识成员的调用方式。
         line = f"  - {m['agent_name']}: {_member_label(m['agent_name'], m['window_id'])}  {status_label}{suffix}"
-        desc = role_descs.get(m["agent_name"], "")
-        if desc:
+        role = m["agent_name"]
+        rid = m.get("run_id") or ""
+        if rid not in descriptions:
+            descriptions[rid] = _role_descriptions(tm, rid)
+        if desc := descriptions[rid].get(role):
             line += f"\n      角色: {desc}"
-        cap = None
-        try:
-            cap = tm.get_member_capability(m["agent_name"])
-        except Exception:
-            cap = None
-        if cap:
-            line += f"\n      权限: {_format_capability(cap)}"
+        # 能力摘要按角色查询，只在本次输出中复用，下一次查询重新读取。
+        if role not in capabilities:
+            try:
+                cap = tm.get_member_capability(role)
+            except Exception:
+                cap = None
+            capabilities[role] = _format_capability(cap) if cap else ""
+        if capabilities[role]:
+            line += f"\n      权限: {capabilities[role]}"
         return line
 
-    lines: list = []
+    lines = []
     if my_members:
         lines.append(f"团队「{my_label}」 ({len(my_members)} 人):")
-        for m in my_members:
-            lines.append(_render_member(m))
-
-    if other_teams:
+        lines.extend(_render_member(m) for m in my_members)
+    if by_run:
         if lines:
             lines.append("")
-        if _is_member_view:
-            lines.append(f"其他团队 ({len(other_teams)} 个):")
-        for rid, info in other_teams:
-            label = info.get("label") or _safe_team_label_by_run(rid) or rid
-            lines.append(f"团队「{label}」({len(info['members'])} 人): run:{rid}")
-            for m in info["members"]:
-                lines.append(_render_member(m))
-        if _is_member_view:
+        if my_run_id is not None:
+            lines.append(f"其他团队 ({len(by_run)} 个):")
+        for rid, group in by_run.items():
+            lines.append(f"团队「{_label(rid)}」({len(group)} 人): run:{rid}")
+            lines.extend(_render_member(m) for m in group)
+        if my_run_id is not None:
             lines.append("")
             lines.append("⚠ 团队间沟通：角色名和 * 仅投本团队；跨团队请指定 角色@窗口ID，建议经各自 leader 协调。")
 
@@ -319,22 +267,14 @@ def _team_send_message(tool_ctx, to_agent, message: str, task_id: str = "") -> T
     团队未登记 leader 时回退直投并提示（避免死路）。团队内部成员间交流不受限；
     成员无法直接回复到外部窗口，执行状态用 team_manage(action="list") 查看。
     """
-    window_id = str(tool_ctx.get("team_window_id", "") or "")
+    window_id = _resolve_window_id(tool_ctx, sync=True)
     from_agent = str(tool_ctx.get("team_agent_name", "") or "")
-    if not window_id:
-        # 兜底解析调用窗口身份（buildin_tools 未初始化时走 team.spawn 能力）
-        facade0 = _spawn_facade()
-        if facade0 is not None and "sync_caller_context" in facade0:
-            try:
-                _sr = facade0["sync_caller_context"]()
-                if _sr.get("ok"):
-                    window_id = str(_sr.get("window_id", "") or "")
-            except Exception:
-                pass
     if not window_id:
         return ToolResult(False, error="无法定位调用窗口（window_id 缺失）")
 
     tm = _get_team_manager()
+    if tm is None:
+        return ToolResult(False, error=_READ_UNAVAILABLE)
 
     # 调用方是否团队成员：非成员允许发送（外部发起），发送方标识记为 user
     is_member = False
@@ -589,25 +529,14 @@ def _team_create(tool_ctx, team_name: str, team_role: str, members) -> ToolResul
     if mg is None:
         return ToolResult(False, error="团队管理能力不可用（缺少 team.manage 能力声明）")
 
-    window_id = _resolve_window_id(tool_ctx)
-    if not window_id:
-        # 调用窗口身份解析降级走 team.spawn.sync_caller_context（仅解析，
-        # agent_name 空串不触碰上下文；护栏禁止插件直碰 builtin_tools）
-        facade0 = _spawn_facade()
-        if facade0 is not None and "sync_caller_context" in facade0:
-            try:
-                _sr = facade0["sync_caller_context"]()
-                if _sr.get("ok"):
-                    window_id = str(_sr.get("window_id", "") or "")
-            except Exception:
-                pass
+    window_id = _resolve_window_id(tool_ctx, sync=True)
 
     # P0④：已在团队中 → 引导增补而非重复建团。
     # 判定依据：TeamManager.is_team_member(window_id) 以成员表为权威。
     if window_id:
         try:
             _tm0 = _get_team_manager()
-            if _tm0.is_team_member(window_id):
+            if _tm0 is not None and _tm0.is_team_member(window_id):
                 _label = _tm0.get_team_label()
                 return ToolResult(
                     False,
@@ -720,8 +649,9 @@ def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
         return ToolResult(False, error="团队管理能力不可用（缺少 team.manage 能力声明）")
 
     target_team = str(team_name or "").strip()
+    my_rid = ""
     was_leader = False
-    if window_id:
+    if window_id and tm is not None:
         try:
             my_rid = tm.get_member_run_id(window_id)
             was_leader = tm.get_leader_window_id(run_id=my_rid) == window_id
@@ -732,6 +662,8 @@ def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
         if not window_id:
             return ToolResult(False, error="leave 退出的是调用者所在团队：当前窗口无团队上下文，无从退出")
         # 归属校验：调用者须确实属于指定团队
+        if tm is None:
+            return ToolResult(False, error=_READ_UNAVAILABLE)
         try:
             my_rid = tm.get_member_run_id(window_id)
             my_label = (tm.get_team_label_by_run(my_rid) if my_rid else "") or tm.get_team_label()
@@ -743,7 +675,7 @@ def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
         if not window_id:
             return ToolResult(False, error="当前不在团队上下文中，无需退出")
         try:
-            if not tm.is_team_member(window_id):
+            if tm is not None and not tm.is_team_member(window_id):
                 return ToolResult(False, error="调用者不在团队成员表中，无需退出")
         except Exception:
             pass  # 成员表不可用时保持旧行为（leave_team 幂等）
@@ -766,8 +698,6 @@ def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
     # 不走 _handle_team_leave 的 UI 部分）。
     ui_note = ""
     try:
-
-
         if action_queue.submit_immediate(window_id, "team_leave", {"window_id": window_id}):
             ui_note = "\nUI 已同步：胶囊/团队分组已移除，标签页将自动关闭。"
         else:
@@ -776,7 +706,7 @@ def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
         ui_note = f"\n⚠ UI 同步失败（{e}）：可用 /team --leave 完成 UI 退出。"
 
     lines = ["已退出团队。"]
-    if was_leader:
+    if was_leader and tm is not None:
         try:
             new_leader = str(tm.get_leader_window_id(run_id=my_rid) or "")
             if new_leader:
@@ -794,23 +724,22 @@ def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
     return ToolResult(True, content="\n".join(lines))
 
 
+def _spawn_error(reason: str, **fields) -> ToolResult:
+    payload = {"submitted": False, "error": reason, **fields}
+    return ToolResult(False, error=json.dumps(payload, ensure_ascii=False))
+
+
 def _validate_agent_exists(tm, agent_name: str) -> Optional[ToolResult]:
     """校验角色存在（P0①：防 ghost 成员）。失败返回结构化错误，None=存在或通道不可用。"""
     try:
         from drifox_zero.sdk import caps_for
 
-        agent_read = caps_for("agent.read")
-        if agent_read is None:
-            return None  # 能力未授权时放行，由开窗侧兜底
-        am = agent_read
+        am = caps_for("agent.read")
         if am is None:
-            return None
+            return None  # 能力未授权时放行，由开窗侧兜底
         names = [a.name for a in am.list_agents(include_hidden=False) if getattr(a, "mode", "") in ("subagent", "all")]
         if agent_name not in names:
-            return ToolResult(
-                False,
-                error=f'{{"submitted": false, "error": "角色 {agent_name} 不存在", "available": {json.dumps(names[:20], ensure_ascii=False)}}}',
-            )
+            return _spawn_error(f"角色 {agent_name} 不存在", available=names[:20])
     except Exception:
         return None  # 校验通道异常不阻塞（开窗侧有兜底）
     return None
@@ -857,6 +786,8 @@ def _team_add_member(tool_ctx, agent_name: str, role: str, team_name: str = "", 
         return ToolResult(False, error="agent_name 不能为空")
 
     tm = _get_team_manager()
+    if tm is None:
+        return ToolResult(False, error=_READ_UNAVAILABLE)
 
     # P0①：角色存在校验（失败直接拒绝，不入队）
     invalid = _validate_agent_exists(tm, agent_name)
@@ -891,33 +822,11 @@ def _team_add_member(tool_ctx, agent_name: str, role: str, team_name: str = "", 
         except Exception:
             pass
 
-    # team.spawn 能力（#10 注册；本轮未注册 → 结构化未就绪，不产生假成功）
-    try:
-        from drifox_zero.sdk import caps_for
-
-        spawn = caps_for("team.spawn")
-    except Exception:
-        spawn = None
-    if spawn is None:
-        return ToolResult(
-            False,
-            error='{"submitted": false, "error": "team.spawn 能力未授权或未注册，成员未加入"}',
-        )
-    try:
-        # pool[cap_id] 即 provider(host) 返回的 dict 本身（非 api 闭包），勿再调用
-        facade = spawn
-    except Exception as e:  # noqa: BLE001
-        logger.warning(f"[team_manage] team.spawn 取值异常: {e}")
-        return ToolResult(
-            False,
-            error='{"submitted": false, "error": "team.spawn 能力取值失败，成员未加入"}',
-        )
-    if not isinstance(facade, dict) or "spawn_members" not in facade:
-        logger.warning(f"[team_manage] team.spawn 返回形态异常: {type(facade).__name__}")
-        return ToolResult(
-            False,
-            error='{"submitted": false, "error": "team.spawn 返回形态异常（预期 dict.spawn_members），成员未加入"}',
-        )
+    facade = _spawn_facade()
+    if facade is None:
+        return _spawn_error("team.spawn 能力未授权或未注册，成员未加入")
+    if "spawn_members" not in facade:
+        return _spawn_error("team.spawn 返回形态异常（预期 dict.spawn_members），成员未加入")
 
     try:
         # keep_current_active=True：拉人入队同样不抢当前焦点 tab——成员窗口在
@@ -935,15 +844,13 @@ def _team_add_member(tool_ctx, agent_name: str, role: str, team_name: str = "", 
     except TypeError as e:
         # 只兜 provider 签名漂移；形态错误已在上方 isinstance 拦截并明示
         logger.warning(f"[team_manage] team.spawn.spawn_members 调用签名不匹配: {e}")
-        return ToolResult(
-            False,
-            error=f'{{"submitted": false, "error": "team.spawn 调用签名不匹配（{e}），成员未加入"}}',
-        )
-    except Exception as e:  # noqa: BLE001
-        return ToolResult(False, error=f'{{"submitted": false, "error": "开窗请求提交失败: {e}"}}')
-    if not isinstance(receipt, dict) or not receipt.get("submitted"):
-        err = (receipt or {}).get("error", "开窗请求被拒")
-        return ToolResult(False, error=f'{{"submitted": false, "error": "{err}"}}')
+        return _spawn_error(f"team.spawn 调用签名不匹配（{e}），成员未加入")
+    except Exception as e:
+        return _spawn_error(f"开窗请求提交失败: {e}")
+    if not isinstance(receipt, dict):
+        return _spawn_error("team.spawn 返回的开窗回执格式异常")
+    if not receipt.get("submitted"):
+        return _spawn_error(str(receipt.get("error") or "开窗请求被拒"))
 
     # P0②：状态回执（pending_window 由 provider 从 action_queue.peek 现算）
     receipt["note"] = receipt.get("note") or "开窗请求已提交。请用 team_manage(action=list) 确认成员已登记后派单。"
@@ -971,6 +878,8 @@ def _team_remove_member(tool_ctx, agent_name: str, team_name: str = "") -> ToolR
     if mg is None:
         return ToolResult(False, error="团队管理能力不可用（缺少 team.manage 能力声明）")
 
+    if tm is None:
+        return ToolResult(False, error=_READ_UNAVAILABLE)
     target_team = str(team_name or "").strip()
     if target_team:
         target = _resolve_target_run(tm, target_team)
@@ -998,8 +907,6 @@ def _team_remove_member(tool_ctx, agent_name: str, team_name: str = "") -> ToolR
     # 被移除窗口同步 UI 退出：清胶囊/团队分组并恢复权限与默认智能体
     # （否则成员窗口仍挂在左侧团队框里，看起来像没被踢掉）
     try:
-
-
         ui_synced = sum(
             1
             for r in removed
@@ -1105,38 +1012,11 @@ def _team_send_impl(tool_ctx, **kwargs):
         return ToolResult(False, error=str(exc))
 
 
-def _team_manage_list(tool_ctx):
-    """team_manage(action="list")：任何窗口可调（含非团队成员只读查看）。
-
-    非团队成员（例如 team_manage(create) 发起组队的原窗口）也能查看团队
-    全部成员与开窗回执——发送任务后靠它跟踪执行状态。
-    """
-    tm = _get_team_manager()
-    wid = _resolve_window_id(tool_ctx)
-    try:
-        if not wid:
-            return ToolResult(True, content='无法定位当前窗口；请直接使用 team_manage(action="create") 创建团队。')
-        if not tm.is_team_member(wid):
-            if not tm.get_members():
-                return ToolResult(
-                    True,
-                    content='当前没有团队成员。用 team_manage(action="create", team_name=..., team_role=...) 创建团队。',
-                )
-            # 非成员只读视角：复用成员列表渲染（_team_list_members 内部按
-            # 「不在成员表」走全量只读分组），窗口身份透传用于开窗回执查询。
-            _ctx = dict(tool_ctx)
-            _ctx["team_window_id"] = wid
-            return _team_list_members(_ctx)
-    except Exception:
-        pass
-    return _team_list_members(tool_ctx)
-
-
 def _team_manage_impl(tool_ctx, **kwargs):
     """team_manage 统一入口：按 action 分发到内部 impl（权限分层见各函数）。"""
     action = str(kwargs.get("action", "") or "").strip().lower()
     if action == "list":
-        return _team_manage_list(tool_ctx)
+        return _team_list_members(tool_ctx, manage=True)
     if action == "create":
         return _team_create(tool_ctx, kwargs.get("team_name", ""), kwargs.get("team_role", ""), kwargs.get("members"))
     if action == "add":
@@ -1276,7 +1156,10 @@ def _team_task_impl(
             page_size = _TASK_LIST_LIMIT if limit is None else limit
             if type(page_size) is not int or not 1 <= page_size <= 100:
                 raise ValueError("limit 必须是 1 到 100 之间的整数")
-            snapshot = _get_team_manager().get_team_tasks(
+            manager = _get_team_manager()
+            if manager is None:
+                return ToolResult(False, error=_READ_UNAVAILABLE)
+            snapshot = manager.get_team_tasks(
                 wid,
                 task_id=task_id,
                 status=status,
@@ -1302,6 +1185,8 @@ def _team_task_impl(
             return ToolResult(True, content=content)
         elif action == "read_mail":
             manager = _get_team_manager()
+            if manager is None:
+                return ToolResult(False, error=_READ_UNAVAILABLE)
             if isinstance(task_id, str) and task_id.startswith("T-"):
                 # 只允许负责人用任务号定位自己的现行指派。正文仍由邮箱按收件人校验。
                 items = manager.get_team_tasks(wid, task_id=task_id, include_history=False)["items"]
@@ -1316,7 +1201,10 @@ def _team_task_impl(
                 limit=4000 if limit is None else limit,
             )
         elif action in ("create", "update", "claim", "delete"):
-            data = _get_team_manage().save_team_task(
+            manager = _get_team_manage()
+            if manager is None:
+                return ToolResult(False, error="团队管理能力不可用（缺少 team.manage 能力声明）")
+            data = manager.save_team_task(
                 wid,
                 action=action,
                 task_id=task_id,

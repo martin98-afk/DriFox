@@ -117,7 +117,7 @@ def bind_python(
     - workdir: 当前工作目录
     - session_id / call_id: 会话上下文
     - env: 环境配置（app_data_dir / desktop_automation_enabled）
-    - services: 平台能力接口（todo/terminal/subagent/team/lsp/codegraph/
+    - services: 平台能力接口（todo/terminal/subagent/team/lsp/
       mcp/ask_user/skills/diagnostics）— 主程序基础设施按能力注入，
       不暴露 BuiltinTools 内部结构
     """
@@ -206,8 +206,9 @@ def bind_python(
             except Exception:
                 pass
 
+    bound = resources._bound_context(session_id)
     ctx = {
-        "workdir": resources._resolve_session_workdir(session_id),
+        "workdir": bound.get("workdir") or resources._resolve_session_workdir(session_id),
         "session_id": session_id,
         "call_id": call_id or resources._call_id,
         "sub_agent_manager": sub_agent,
@@ -238,12 +239,13 @@ def bind_python(
 
     # 仅按需查询工作区，按发起会话定位项目，不读取前台窗口的当前项目。
     if getattr(reg, "metadata", {}).get("project_workspaces") and session_id and resources._backend:
-        project = resources._backend.get_session_project(session_id)
+        project = bound["project"] if "project" in bound else resources._backend.get_session_project(session_id)
         ctx["project"] = project
         memory = resources._backend.memory_manager
         if project and memory and not getattr(resources._backend.get_current_session(session_id), "is_temp", False):
             ctx["additional_workspaces"] = memory.additional_workspaces(project, ctx["workdir"])
 
+    cancelled = (hook_context or {}).get("_cancelled")
     if (bridge := (hook_context or {}).get("_nested_dispatch")) and reg.metadata.get("nested_tools"):
         ctx["dispatch_readonly"] = bridge.dispatch
         ctx["is_cancelled"] = bridge.cancelled
@@ -253,17 +255,17 @@ def bind_python(
     elif (hook_context or {}).get("_expected_entry") is reg:
         ctx["structured_result"] = True
         ctx["deadline"] = (hook_context or {}).get("_nested_deadline")
-        ctx["is_cancelled"] = (hook_context or {}).get("_cancelled")
+        ctx["is_cancelled"] = cancelled
 
     events = (hook_context or {}).get("_session_events")
-    if events and events.sid == session_id and plugin_name in events.state:
-        ctx["turn_local"] = events.state[plugin_name][1]
+    if events and events.sid == session_id and (slot := events.state.get(plugin_name)):
+        ctx["turn_local"] = slot[1]
     if getattr(reg, "metadata", {}).get("cancellable"):
         from ..toolkit.registry import ToolRegistry
 
         # 另一会话可能仍持有旧入口，不能等整份旧能力池销毁才结束本次等待。
         # get 按当前回合读取，固定旧版本的会话和未改动的入口不受新版本影响。
-        cancel_request = ctx.get("is_cancelled") or (hook_context or {}).get("_cancelled")
+        cancel_request = ctx.get("is_cancelled") or cancelled
 
         def should_cancel():
             return (
@@ -287,6 +289,9 @@ def bind_python(
         ctx.update(hook_context["_provider_context"])
 
     def _run():
+        # 能力加载和等待文件锁期间也可能收到中止，调用插件前再确认一次。
+        if resources._closed or (cancelled and cancelled()):
+            return ToolResult(False, error="用户中止")
         if evidence and evidence.blocked(reg.source, reg.name, args, call_id):
             return ToolResult(False, error="该请求已执行但结果未确认，已跳过重复操作。请按已有结果答复。")
         if batch := (hook_context or {}).get("_explicit_read"):

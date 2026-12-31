@@ -7,30 +7,25 @@
 由 QImage 解出首帧做静态预览。
 """
 
-from plugins.qt_frontend.utils import theme_manager as tm
+from plugins.qt_frontend.widgets.cards.settings import theme_style_card
 from plugins.qt_frontend.widgets.cards.settings.theme_style_card import (
     _first_background,
+    _resolve_theme_image_source,
     collect_theme_entries,
 )
-
-_TID = "__preview_fallback__"
-
-
-def _entry(backgrounds, mode="dark"):
-    return {
-        "name": "预览回退测试",
-        "id": _TID,
-        "mode": mode,
-        "window": {"gradient_start": "#111111", "gradient_end": "#222222"},
-        "colors": {"accent": "#66c6ff"},
-        "backgrounds": backgrounds,
-    }
+from tests.widgets._theme_preview import collect_preview as _collect
+from tests.widgets._theme_preview import BUILTIN_THEMES, isolated_theme_manager
 
 
-def _collect(monkeypatch, backgrounds, mode="dark"):
-    monkeypatch.setitem(tm.theme_manager._themes, _TID, _entry(backgrounds, mode))
-    entries = collect_theme_entries(mode == "light")
-    return next((e for e in entries if e["id"] == _TID), None)
+def test_preview_loads_builtin_yaml_and_resolves_assets(monkeypatch):
+    """首次展开外观页时从随包配置加载，分别解析本地图片和 Qt 资源。"""
+    manager = isolated_theme_manager(monkeypatch, theme_style_card)
+    assert not manager._themes_loaded
+    dark = {entry["id"]: entry for entry in collect_theme_entries(False)}
+    light = {entry["id"]: entry for entry in collect_theme_entries(True)}
+    assert dark.keys().isdisjoint(light)
+    assert _resolve_theme_image_source(dark["fallout"]) == str(BUILTIN_THEMES / "fallout/img.png")
+    assert _resolve_theme_image_source(light["lumia"]) == ":/icons/fox_bg.png"
 
 
 class TestFirstBackgroundSelection:

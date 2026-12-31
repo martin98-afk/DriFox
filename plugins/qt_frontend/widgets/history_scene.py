@@ -34,7 +34,7 @@ class _Strip:
         # 相邻停放页可能共用完全相同的行带。只借用仍存活且未被改写的原图，
         # 返回时立即拷入目标图，不额外常驻一份解码数据。
         if self.source is not None:
-            owner, key, start, length = self.source
+            (owner, key, _), start, length = self.source
             image = owner()
             if size == length and image is not None and image.cacheKey() == key:
                 pixels = image.constBits()
@@ -178,7 +178,7 @@ class RasterScene:
         # 一张原图只申请一次压缩工作区。每个行带单独结束帧，仍可乱序解码。
         encoder = (workspace or RowEncoder()) if incremental and hasattr(codec, "ZstdCompressor") else None
         stride = width * 4
-        self.commands = []
+        commands = []
         self.length = 0
         # 行带不跨像素行。按缓存占用限制单次解码的峰值。
         # 窄边在一条指令内完成，正文保留按曝光带解码与旧帧复用的粒度。
@@ -195,8 +195,9 @@ class RasterScene:
             if resource is None:
                 resource = _Strip(data)
                 _strips[data] = resource
-            self.commands.append((y, end, resource))
+            commands.append((y, end, resource))
             self.length += len(data) + 128
+        self.commands = tuple(commands)
 
     def __len__(self):
         return self.length
@@ -205,22 +206,17 @@ class RasterScene:
         """只有每条指令都指向同一张未变化的原图时，才借出只读 Qt 副本。"""
         if not self.commands or not (source := self.commands[0][2].source):
             return None
-        owner, key, _, _ = source
-        image = owner()
+        # 同一资源可能出现在多行，最后一次登记的位置无法代表整幅图。
+        # 核对原图对应的完整指令序列，任意一行的位置或资源变化都不能整图借用。
+        (owner, key, origin), _, _ = source
+        image, scene = owner(), origin()
         if (
             image is None or image.cacheKey() != key or image.size() != size
+            or scene is None or scene.commands != self.commands
             or image.devicePixelRatioF() != ratio or image.format() != self.image_format
             or image.bytesPerLine() != size.width() * 4
         ):
             return None
-        stride = image.bytesPerLine()
-        for y, end, strip in self.commands:
-            entry = strip.source
-            if (
-                not entry or entry[0]() is not image or entry[1] != key
-                or entry[2] != y * stride or entry[3] != (end - y) * stride
-            ):
-                return None
         return QImage(image)
 
     def decode(self, size, *, share_rows=False, ratio=1, recycled=None, immutable=False):
@@ -254,9 +250,9 @@ class RasterScene:
             else:
                 bits[y * stride : end * stride] = resource.decompress((end - y) * stride)
         if share_rows:
-            owner, key = ref(image), image.cacheKey()
+            origin = ref(image), image.cacheKey(), ref(self)
             for y, end, resource in self.commands:
-                resource.source = owner, key, y * stride, (end - y) * stride
+                resource.source = origin, y * stride, (end - y) * stride
         return image
 
     def paint(self, painter, rect, width, ratio, cache=None):

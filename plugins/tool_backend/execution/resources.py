@@ -19,6 +19,7 @@ class ToolResources:
 
     # 文件写入分组（registry 驱动）：自动 LSP 诊断与备份跟踪的判定依据
     _WRITE_GROUP = "文件写入"
+    _closed = False
 
     @staticmethod
     def _is_write_group(tool_name: str) -> bool:
@@ -85,9 +86,7 @@ class ToolResources:
 
     def is_valid(self) -> bool:
         """检查 ToolResources 是否仍然有效（UI 未关闭）"""
-        if self._builtin_tools is None:
-            return False
-        return True
+        return not self._closed and self._builtin_tools is not None
 
     # ========== 通用窗口级状态（services["window_state"] 注入） ==========
 
@@ -99,7 +98,8 @@ class ToolResources:
     def window_state_set(self, key: str, value) -> None:
         """写入窗口级状态"""
         with self._window_state_lock:
-            self._window_state[key] = value
+            if not self._closed:
+                self._window_state[key] = value
 
     def window_state_delete(self, key: str):
         """删除窗口级状态"""
@@ -119,7 +119,11 @@ class ToolResources:
                 close()
             except Exception:
                 logger.exception("[ToolResources] 关闭子任务失败")
-        # 清理文件操作记录器
+        # 已分发的插件回调可能在窗口关闭后仍持有执行器。锁外释放快照，避免析构重入。
+        with self._window_state_lock:
+            self._closed = True
+            state, self._window_state = self._window_state, {}
+        state.clear()
         self._file_recorder = None
 
         # 清理会话上下文
@@ -223,9 +227,8 @@ class ToolResources:
             return executor()
         if str(path).startswith("file:"):
             path = Path.from_uri(str(path))
-        target = (
-            Path(self._resolve_session_workdir(sid) or ".") / Path(os.path.expandvars(path)).expanduser()
-        ).resolve()
+        workdir = self._bound_context(sid).get("workdir") or self._resolve_session_workdir(sid)
+        target = (Path(workdir or ".") / Path(os.path.expandvars(path)).expanduser()).resolve()
         with file_operation_recorder.file_lock(target):
             recorder = self._file_recorder
             backup = self._record_file_operation_before(reg.name, target, sid, cid)
@@ -436,6 +439,15 @@ class ToolResources:
             self._resolve_session_workdir(session_id),
             self._try_recover_mcp_prefix(tool_name) or tool_name,
         )
+
+    def _bound_context(self, session_id):
+        """仅在执行阶段复用已复核的工作目录和项目。绑定和复核仍独立查询。"""
+        from .execution_context import get_active_tool_context
+
+        context = get_active_tool_context()
+        if context.get("tool_resources") is self and context.get("session_id") == session_id:
+            return context
+        return {}
 
     def _resolve_session_workdir(self, session_id: str) -> str:
         """Resolve a tool call's workdir without consulting the currently bound session."""

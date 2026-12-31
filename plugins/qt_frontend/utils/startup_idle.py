@@ -2,9 +2,14 @@
 
 import gc
 from collections.abc import Callable
+from weakref import finalize
 
+from loguru import logger
 from PyQt5.QtCore import QElapsedTimer, QEvent, Qt, QTimer
 from PyQt5.QtWidgets import QApplication
+
+from ..dispatch import _OwnerCleanup
+from .ui_event_guard import observe_events
 
 _INPUT_EVENTS = frozenset(
     (
@@ -59,9 +64,9 @@ class StartupFreezeTimer(QTimer):
         self.setTimerType(Qt.TimerType.PreciseTimer)
         self.timeout.connect(self._check)
         self.start(self.START_MS)
-        self._restore_gc = _defer_automatic_full_gc()
-        # 主窗在计时结束前关闭时也要还原。闭包不能持有窗口或计时器。
-        self.destroyed.connect(self._restore_gc)
+        # 父窗口销毁时 Qt 对象和 Python 包装可按任一顺序释放，阈值只还原一次。
+        self._restore_gc = finalize(self, _defer_automatic_full_gc())
+        _OwnerCleanup(self, self._restore_gc)
 
     def eventFilter(self, a0, a1):
         obj, event = a0, a1
@@ -78,10 +83,35 @@ class StartupFreezeTimer(QTimer):
             return
         if not self._elapsed.isValid():
             self._elapsed.start()
-            app.installEventFilter(self)
+            self._unsubscribe = observe_events(app, _INPUT_EVENTS | {QEvent.Type.Resize}, self)
             self.start(self.QUIET_MS)
             return
 
+        try:
+            window = self._current_window()
+            wait = self._wait_ms(app, window)
+        except Exception:
+            # 热卸载期间运行时可能已失效。跳过可选冻结，不能一直提高进程 GC 阈值。
+            self._release()
+            logger.debug("[GC] 无法取得启动空闲状态，已取消冻结", exc_info=True)
+            return
+        if wait > 0:
+            self.start(wait)
+            return
+
+        self._release()
+        # 打开历史时冻结会让消息卡的循环引用无法随切页回收。
+        if getattr(window, "_loading_session_id", "") or getattr(window, "_message_batch", None):
+            return
+        self._callback()
+
+    def _release(self):
+        self.stop()
+        self._unsubscribe()
+        self._restore_gc()
+        self.deleteLater()
+
+    def _wait_ms(self, app, window):
         elapsed = self._elapsed.elapsed()
         if app.mouseButtons() != Qt.MouseButton.NoButton:
             self._last_input = elapsed
@@ -90,23 +120,10 @@ class StartupFreezeTimer(QTimer):
         wait = min(self.QUIET_MS - (elapsed - self._last_input), self.INPUT_MAX_WAIT_MS - elapsed)
         remaining = self.MAX_WAIT_MS - elapsed
         if remaining > 0:
-            if getattr(self._current_window(), "_is_streaming", False):
+            if getattr(window, "_is_streaming", False):
                 wait = max(wait, min(self.QUIET_MS, remaining))
             if self._reload_idle_ms is not None:
                 idle = self._reload_idle_ms()
                 if idle is not None:
                     wait = max(wait, min(self.QUIET_MS - idle, remaining))
-        if wait > 0:
-            self.start(wait)
-            return
-
-        # 在全代回收前摘掉过滤器，不给后续事件增加常驻开销。
-        app.removeEventFilter(self)
-        self._restore_gc()
-        self.deleteLater()
-        # 打开历史不会启动新回合。此时全量回收会打断首屏绘制，紧接着的 freeze
-        # 还会让消息卡的循环引用无法随切页回收。保留正常 GC，跳过这次可选冻结。
-        window = self._current_window()
-        if getattr(window, "_loading_session_id", "") or getattr(window, "_message_batch", None):
-            return
-        self._callback()
+        return wait

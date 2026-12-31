@@ -401,3 +401,85 @@ def test_summary_stream_and_expand(qtbot, compact_output_plugin, stream_card):
     assert js("document.querySelectorAll('.think-sections').length") == 1
     assert js(button + ".getAttribute('aria-expanded')") == "true"
     assert js(body + ".offsetHeight > 50") is True
+
+
+def test_live_node_switches_container_even_when_block_key_matches(stream_card):
+    """相同块键先后出现在正文和工具区时，不能把增量写进另一个容器。"""
+    _, js = stream_card
+    result = js("""(() => {
+        const a = document.getElementById('content-placeholder');
+        const b = document.getElementById('tool-content');
+        const row = '<div data-block-wrapper data-block-key="shared"></div>';
+        a.innerHTML = b.innerHTML = row;
+        const first = _v2LiveNode(a.id, 'shared');
+        _v2LiveAppendNow(b.id, 'shared', '工具', true);
+        _v2LiveAppendNow(a.id, 'shared', '正文', false);
+        b.removeChild(b.firstChild);
+        return [first === a.firstChild, a.textContent, _v2LiveNode(b.id, 'shared') === null];
+    })()""")
+    assert result == [True, "正文", True]
+
+
+def test_rich_reveal_reuses_content_measurement(stream_card):
+    """在格式化节点里逐字写入时沿用已有统计，结构变化后立即重算。"""
+    card, js = stream_card
+    if not card.viewer.__dict__.get("_retained_frontier"):
+        pytest.skip("当前宿主未启用正文增量计量")
+    result = js("""(() => {
+        const root = document.getElementById('content-placeholder');
+        const prior = window._streamingActive;
+        window._streamingActive = true;
+        root.innerHTML = '<div data-block-wrapper data-block-key="x"><strong>甲</strong><em>乙</em></div>';
+        const read = () => contentSummary(root, 'svg,table', 8, 400);
+        const first = read();
+        const add = text => {
+            const node = root.querySelector('strong').firstChild;
+            _v2tw.richTargets = [{node, remaining:text.length}];
+            _v2LiveAppendNow(root.id, 'x', text, false);
+        };
+        add('A🍊');
+        const second = read();
+        root.appendChild(document.createElement('table'));
+        add('丙');
+        const third = read();
+        window._streamingActive = prior;
+        return [first === second, second.length, third.length, root.textContent];
+    })()""")
+    assert result == [True, 5, 406, "甲A🍊丙乙"]
+
+
+def test_solid_count_rechecks_moved_and_reclassified_elements(stream_card):
+    """达到权重上限后，已计入的节点发生移除、换类、跨容器移动也必须立即反映。"""
+    _, js = stream_card
+    result = js("""(() => {
+        const root = document.getElementById('content-placeholder');
+        const prior = window._streamingActive;
+        window._streamingActive = true;
+        const read = (selector='.chart', cap=8) => contentSummary(root, selector, cap, 400);
+        root.innerHTML = '<i class="chart"></i>'.repeat(10);
+        let scans = 0;
+        const query = root.querySelectorAll;
+        root.querySelectorAll = function(s) { scans++; return query.call(this, s); };
+        try {
+            const lengths = [read().length];
+            for (let i=0; i<10; i++) {
+                root.appendChild(document.createTextNode('写'));
+                lengths.push(read().length);
+            }
+            const count = scans;
+            document.createElement('div').appendChild(root.firstChild);
+            root.firstChild.remove();
+            root.firstChild.className = 'former';
+            lengths.push(read().length, read('.former').length, read('.chart', 3).length);
+            root.replaceChildren();
+            lengths.push(read().length, read().solid);
+            return [lengths, count, typeof WeakRef === 'function'];
+        } finally {
+            delete root.querySelectorAll;
+            window._streamingActive = prior;
+        }
+    })()""")
+    lengths, scans, weak_refs = result
+    assert lengths == [*range(3200, 3211), 2810, 410, 1210, 0, False]
+    if weak_refs:
+        assert scans == 1

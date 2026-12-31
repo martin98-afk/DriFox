@@ -33,6 +33,36 @@ from ..dependencies import base_paths
 from ..utils.db_manager import DatabaseManager
 
 
+# 旧库按历史顺序追加列。三个 API 字段的 NULL 表示未知，不沿用新库计数列的 0。
+_SESSION_COLUMNS = (
+    ("project", "TEXT DEFAULT '默认项目'"),
+    ("user_edited_title", "INTEGER DEFAULT 0"),
+    ("worktree_path", "TEXT DEFAULT ''"),
+    ("preview", "TEXT DEFAULT ''"),
+    ("context_usage", "INTEGER DEFAULT 0"),
+    ("last_api_prompt_tokens", "INTEGER DEFAULT NULL"),
+    ("last_api_message_count", "INTEGER DEFAULT NULL"),
+    ("last_api_prompt_from_usage", "INTEGER DEFAULT NULL"),
+    ("token_calibration", "REAL DEFAULT 0"),
+    ("token_calibration_model", "TEXT DEFAULT ''"),
+    ("team_run_id", "TEXT DEFAULT ''"),
+    ("team_name", "TEXT DEFAULT ''"),
+    ("agent_name", "TEXT DEFAULT ''"),
+    ("team_members", "TEXT DEFAULT ''"),
+)
+_AFTER_USER_COLUMNS = (("pinned", "INTEGER DEFAULT 0"), ("metadata", "TEXT DEFAULT '{}'"))
+
+
+def _session_column_names(conn: sqlite3.Connection) -> set[str]:
+    return {row[1].lower() for row in conn.execute("PRAGMA table_info(sessions)")}
+
+
+def _add_session_columns(conn: sqlite3.Connection, existing: set[str], columns: tuple[tuple[str, str], ...]) -> None:
+    for name, declaration in columns:
+        if name not in existing:
+            conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} {declaration}")
+
+
 class _SearchBackfill:
     """每个库最多一个临时回填线程。队列仅保存会话 ID，退出后由库内的待办恢复。"""
 
@@ -679,23 +709,23 @@ class SessionStore:
                 # 旧库的 session_msg_extras 表删除以省空间
                 self._db.execute_sql("DROP TABLE IF EXISTS session_msg_extras")
 
-                # 迁移逻辑
-                self._migrate_add_project_column()
-                self._migrate_add_user_edited_title_column()
-                self._migrate_add_worktree_path_column()
-                self._migrate_add_preview_column()
-                self._migrate_add_context_usage_column()
-                self._migrate_add_api_context_columns()
-                self._migrate_add_token_calibration_columns()
-                self._migrate_add_team_columns()
-                self._migrate_add_team_members_column()
+                # 在写事务内探测并补列，任何错误都回滚这一批，交给启动页重试。
+                with self._db.atomic_write():
+                    existing = _session_column_names(conn)
+                    _add_session_columns(conn, existing, _SESSION_COLUMNS)
+                    data_version = None
+                    if any(name not in existing for name, _ in _AFTER_USER_COLUMNS):
+                        data_version = conn.execute("PRAGMA data_version").fetchone()[0]
                 self._migrate_user_columns(conn)
-                self._migrate_add_pinned_column()
-                self._migrate_add_metadata_column()
                 if not self._db.flush():
                     raise RuntimeError("无法提交会话结构升级")
                 with self._db.atomic_write():
-                    # 旧迁移函数兼容重复补列。开放仓储前确认实际结构，失败交给启动页重试。
+                    if data_version is not None:
+                        # 中间的独立事务会释放写锁。仅其他连接提交过才重新核对后置列。
+                        if conn.execute("PRAGMA data_version").fetchone()[0] != data_version:
+                            existing = _session_column_names(conn)
+                        _add_session_columns(conn, existing, _AFTER_USER_COLUMNS)
+                    # 开放仓储前确认实际结构，失败交给启动页重试。
                     conn.execute(
                         """SELECT session_id, title, messages, system_prompt, compaction_state, compaction_cache,
                             message_count, created_at, updated_at, project, user_edited_title, worktree_path,
@@ -756,167 +786,6 @@ class SessionStore:
                 logger.exception("[SessionStore] 初始化失败")
                 self.close()
 
-    def _migrate_add_project_column(self):
-        """迁移：添加 project 列（如果不存在）"""
-        if not self._db or not self._db.is_connected:
-            return
-        try:
-            columns = self._db.get_table_info(self.TABLE_NAME)
-            col_names = [c.get("name", "") for c in columns]
-            if "project" not in col_names:
-                logger.info("[SessionStore] 迁移：添加 project 列")
-                self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN project TEXT DEFAULT '默认项目'")
-                logger.info("[SessionStore] project 列迁移完成")
-        except Exception as e:
-            logger.warning(f"[SessionStore] project 列迁移失败(可能已存在): {e}")
-
-    def _migrate_add_user_edited_title_column(self):
-        """迁移：添加 user_edited_title 列（如果不存在）"""
-        if not self._db or not self._db.is_connected:
-            return
-        try:
-            columns = self._db.get_table_info(self.TABLE_NAME)
-            col_names = [c.get("name", "") for c in columns]
-            if "user_edited_title" not in col_names:
-                logger.info("[SessionStore] 迁移：添加 user_edited_title 列")
-                self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN user_edited_title INTEGER DEFAULT 0")
-                logger.info("[SessionStore] user_edited_title 列迁移完成")
-        except Exception as e:
-            logger.warning(f"[SessionStore] user_edited_title 列迁移失败(可能已存在): {e}")
-
-    def _migrate_add_worktree_path_column(self):
-        """迁移：添加 worktree_path 列（如果不存在）"""
-        if not self._db or not self._db.is_connected:
-            return
-        try:
-            columns = self._db.get_table_info(self.TABLE_NAME)
-            col_names = [c.get("name", "") for c in columns]
-            if "worktree_path" not in col_names:
-                logger.info("[SessionStore] 迁移：添加 worktree_path 列")
-                self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN worktree_path TEXT DEFAULT ''")
-                logger.info("[SessionStore] worktree_path 列迁移完成")
-        except Exception as e:
-            logger.warning(f"[SessionStore] worktree_path 列迁移失败(可能已存在): {e}")
-
-    def _migrate_add_preview_column(self):
-        """迁移：添加 preview 列（如果不存在）
-
-        preview 存储会话预览文本（最后一条用户消息的前 50 字符），
-        使历史列表加载时无需反序列化完整 messages JSON。
-        """
-        if not self._db or not self._db.is_connected:
-            return
-        try:
-            columns = self._db.get_table_info(self.TABLE_NAME)
-            col_names = [c.get("name", "") for c in columns]
-            if "preview" not in col_names:
-                logger.info("[SessionStore] 迁移：添加 preview 列")
-                self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN preview TEXT DEFAULT ''")
-                logger.info("[SessionStore] preview 列迁移完成")
-        except Exception as e:
-            logger.warning(f"[SessionStore] preview 列迁移失败(可能已存在): {e}")
-
-    def _migrate_add_context_usage_column(self):
-        """迁移：添加 context_usage 列（如果不存在）
-
-        context_usage 存储会话消息的估算 token 总数，
-        使图表插件可直接读取聚合值，无需反序列化 messages JSON 再估算。
-        """
-        if not self._db or not self._db.is_connected:
-            return
-        try:
-            columns = self._db.get_table_info(self.TABLE_NAME)
-            col_names = [c.get("name", "") for c in columns]
-            if "context_usage" not in col_names:
-                logger.info("[SessionStore] 迁移：添加 context_usage 列")
-                self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN context_usage INTEGER DEFAULT 0")
-                logger.info("[SessionStore] context_usage 列迁移完成")
-        except Exception as e:
-            logger.warning(f"[SessionStore] context_usage 列迁移失败(可能已存在): {e}")
-
-    def _migrate_add_api_context_columns(self):
-        """迁移：添加 last_api_prompt_tokens / last_api_message_count / last_api_prompt_from_usage 列
-
-        持久化 API 返回的精确上下文占用值，供历史会话加载时校准显示。
-
-        ⚠️ from_usage 列是后补的（此前只落 token 值与消息数，加载后无法判断
-        prompt_tokens 是否来自真实 usage，只能退回本地重新估算 —— 表现为
-        "历史会话明明有 API 精确值，加载后圆环却显示本地估算值"）。老行该列
-        为 NULL = 未知，按"可用"处理（详见 ChatSession.last_api_prompt_from_usage）。
-        """
-        if not self._db or not self._db.is_connected:
-            return
-        for col in ("last_api_prompt_tokens", "last_api_message_count", "last_api_prompt_from_usage"):
-            try:
-                columns = self._db.get_table_info(self.TABLE_NAME)
-                col_names = [c.get("name", "") for c in columns]
-                if col not in col_names:
-                    logger.info(f"[SessionStore] 迁移：添加 {col} 列")
-                    self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN {col} INTEGER DEFAULT NULL")
-            except Exception as e:
-                logger.warning(f"[SessionStore] {col} 列迁移失败(可能已存在): {e}")
-
-    def _migrate_add_token_calibration_columns(self):
-        """迁移：添加 token_calibration / token_calibration_model 列
-
-        持久化 API usage 自适应校准因子（本地估算 → 真实 token 的换算系数），
-        使历史会话加载后即使没有新的 API 返回值，本地估算也能贴近真实量级，
-        不再差出几倍（详见 token_estimator.blend_calibration）。
-        """
-        if not self._db or not self._db.is_connected:
-            return
-        for col, decl in (
-            ("token_calibration", "REAL DEFAULT 0"),
-            ("token_calibration_model", "TEXT DEFAULT ''"),
-        ):
-            try:
-                columns = self._db.get_table_info(self.TABLE_NAME)
-                col_names = [c.get("name", "") for c in columns]
-                if col not in col_names:
-                    logger.info(f"[SessionStore] 迁移：添加 {col} 列")
-                    self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN {col} {decl}")
-            except Exception as e:
-                logger.warning(f"[SessionStore] {col} 列迁移失败(可能已存在): {e}")
-
-    def _migrate_add_team_columns(self):
-        """迁移：添加团队元数据列 team_run_id / team_name / agent_name（如果不存在）
-
-        为团队会话一键恢复（方案 A）打基础：标识会话属于哪个团队运行、
-        哪个团队名、由哪个 agent 角色产出。三列均为 TEXT 默认空串，
-        老库 ALTER ADD COLUMN 非破坏性；非团队会话保持空串。
-        """
-        if not self._db or not self._db.is_connected:
-            return
-        for col in ("team_run_id", "team_name", "agent_name"):
-            try:
-                columns = self._db.get_table_info(self.TABLE_NAME)
-                col_names = [c.get("name", "") for c in columns]
-                if col not in col_names:
-                    logger.info(f"[SessionStore] 迁移：添加 {col} 列")
-                    self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN {col} TEXT DEFAULT ''")
-                    logger.info(f"[SessionStore] {col} 列迁移完成")
-            except Exception as e:
-                logger.warning(f"[SessionStore] {col} 列迁移失败(可能已存在): {e}")
-
-    def _migrate_add_team_members_column(self):
-        """迁移：添加团队成员快照列 team_members（如果不存在）
-
-        🛡️ F3（T2-P3 第 2 层）：恢复团队会话不依赖当前 team.json（历史 run 的
-        team.json 会被新 run 覆盖），成员快照随会话落库。JSON 字符串（成员
-        agent 列表），老库 ALTER ADD COLUMN 非破坏性；非团队会话保持空串。
-        """
-        if not self._db or not self._db.is_connected:
-            return
-        try:
-            columns = self._db.get_table_info(self.TABLE_NAME)
-            col_names = [c.get("name", "") for c in columns]
-            if "team_members" not in col_names:
-                logger.info("[SessionStore] 迁移：添加 team_members 列")
-                self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN team_members TEXT DEFAULT ''")
-                logger.info("[SessionStore] team_members 列迁移完成")
-        except Exception as e:
-            logger.warning(f"[SessionStore] team_members 列迁移失败(可能已存在): {e}")
-
     def _migrate_user_columns(self, conn: sqlite3.Connection) -> None:
         """补列与登记回填任务同时提交，进程中断后仍能从待办恢复。"""
         with conn:
@@ -926,44 +795,12 @@ class SessionStore:
                        session_id TEXT PRIMARY KEY, recompress INTEGER NOT NULL DEFAULT 0
                    ) WITHOUT ROWID"""
             )
-            existing = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+            existing = _session_column_names(conn)
             missing = [name for name in ("first_user_msg", "first_user_ts", "last_user_ts") if name not in existing]
             for name in missing:
                 conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} TEXT DEFAULT ''")
             if missing:
                 conn.execute("INSERT OR IGNORE INTO session_maintenance_pending SELECT session_id, 0 FROM sessions")
-
-    def _migrate_add_pinned_column(self):
-        """迁移：添加 pinned 列（INTEGER DEFAULT 0，会话置顶标记）
-
-        历史面板置顶分组：置顶会话聚合到列表顶部，不受日期分组影响。
-        老库 ALTER ADD COLUMN 非破坏性；默认 0（未置顶）。
-        """
-        if not self._db or not self._db.is_connected:
-            return
-        try:
-            columns = self._db.get_table_info(self.TABLE_NAME)
-            col_names = [c.get("name", "") for c in columns]
-            if "pinned" not in col_names:
-                logger.info("[SessionStore] 迁移：添加 pinned 列")
-                self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN pinned INTEGER DEFAULT 0")
-                logger.info("[SessionStore] pinned 列迁移完成")
-        except Exception as e:
-            logger.warning(f"[SessionStore] pinned 列迁移失败(可能已存在): {e}")
-
-    def _migrate_add_metadata_column(self):
-        """迁移：添加 metadata 列（会话级扩展元数据 JSON，如会话模型选择）"""
-        if not self._db or not self._db.is_connected:
-            return
-        try:
-            columns = self._db.get_table_info(self.TABLE_NAME)
-            col_names = [c.get("name", "") for c in columns]
-            if "metadata" not in col_names:
-                logger.info("[SessionStore] 迁移：添加 metadata 列")
-                self._db.execute_sql(f"ALTER TABLE {self.TABLE_NAME} ADD COLUMN metadata TEXT DEFAULT '{{}}'")
-                logger.info("[SessionStore] metadata 列迁移完成")
-        except Exception as e:
-            logger.warning(f"[SessionStore] metadata 列迁移失败(可能已存在): {e}")
 
     @property
     def is_initialized(self) -> bool:

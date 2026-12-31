@@ -33,9 +33,12 @@ assert db.delete_record(1)
 """
     with share_records.records_lock(share_records.get_records_path()):
         proc = subprocess.Popen(
-            [sys.executable, "-I", "-c", child], cwd=tmp_path,
+            [sys.executable, "-I", "-c", child],
+            cwd=tmp_path,
             env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
         try:
             assert proc.stdout is not None
@@ -131,25 +134,26 @@ def test_session_export_with_and_without_history(tmp_path, monkeypatch, fresh_re
 def test_project_export_reports_local_path(tmp_path, monkeypatch, share_file_provider):
     from unittest.mock import Mock
 
-    from plugins.qt_frontend import main_widget
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
+    from tests.main_window_source import method_module
 
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     window = Mock()
     archive = tmp_path / "Example.drifox_project"
     with ZipFile(archive, "w") as bundle:
         bundle.writestr("project.json", json.dumps({"session_count": 1}))
-    link = "https://example.org/Example.drifox_project"
+    export = method_module("_on_export_local")
     window._on_export_local = MethodType(OpenAIChatToolWindow._on_export_local, window)
-    monkeypatch.setattr(main_widget.subprocess, "Popen", Mock())
-    monkeypatch.setattr(main_widget.InfoBar, "warning", Mock())
-    monkeypatch.setattr(main_widget.InfoBar, "success", Mock())
-    monkeypatch.setattr(main_widget.TabManagerWindow, "get_instance", Mock(return_value=window))
-    link = ""
+    monkeypatch.setattr(export.subprocess, "Popen", Mock())
+    monkeypatch.setattr(export.InfoBar, "warning", Mock())
+    monkeypatch.setattr(export.InfoBar, "success", Mock())
+    monkeypatch.setattr(export.TabManagerWindow, "get_instance", Mock(return_value=window))
     OpenAIChatToolWindow._on_project_export_done(window, str(archive), "", "Example")
+    export.InfoBar.success.assert_called_once()
+    export.subprocess.Popen.assert_called_once()
     window.history_manager.get_history_list.assert_not_called()
     (row,) = share_file_provider.file_adapter.db.get_records()
-    assert (row["type"], row["file_path"], row["upload_url"]) == ("project", str(archive), link)
+    assert (row["type"], row["file_path"], row["upload_url"]) == ("project", str(archive), "")
     assert row["extra_info"]["session_count"] == 1
 
 

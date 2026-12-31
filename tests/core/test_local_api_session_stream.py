@@ -390,3 +390,49 @@ def test_stop_after_terminal_does_not_cancel_other_turn(monkeypatch):
         assert called == [("tok", "detach")]
     finally:
         loop.close()
+
+
+def test_http_config_uses_current_window_and_returns_only_public_settings(monkeypatch):
+    from fastapi.testclient import TestClient
+    from plugins.integrations.local_service.api_server import LLMAPIService
+
+    config = {"provider": "example", "模型名称": "first", "API_KEY": "dummy-key", "headers": {"X-Private": "private"}}
+    window = SimpleNamespace(_get_current_model_config=lambda: config)
+    handler = sh.APISessionHandler(lambda: window)
+    dispatched = []
+
+    def dispatch_read(fn):
+        dispatched.append(fn)
+        return fn()
+
+    monkeypatch.setattr(handler, "_on_main", dispatch_read)
+    monkeypatch.setattr(LLMAPIService, "_session_handler", None)
+    with TestClient(LLMAPIService(host="127.0.0.1").app) as client:
+        assert client.get("/config").status_code == 503
+        monkeypatch.setattr(LLMAPIService, "_session_handler", handler)
+        response = client.get("/config")
+        assert response.status_code == 200
+        assert response.json() == {"config": {"provider": "example", "模型名称": "first", "API_KEY": "***-key"}}
+        assert config["API_KEY"] == "dummy-key"
+        window = SimpleNamespace(_get_current_model_config=lambda: {"模型名称": "second", "API_KEY": "ab"})
+        assert client.get("/config").json() == {"config": {"模型名称": "second", "API_KEY": "***"}}
+        window._is_destroyed = True
+        assert client.get("/config").status_code == 503
+        assert len(dispatched) == 3
+
+
+def test_http_stream_exception_is_a_json_event(monkeypatch):
+    import orjson
+    from fastapi.testclient import TestClient
+    from plugins.integrations.local_service.api_server import LLMAPIService
+
+    async def stream(**kwargs):
+        yield sh._sse({"event": "start"})
+        raise RuntimeError("中断")
+
+    monkeypatch.setattr(LLMAPIService, "_session_handler", SimpleNamespace(chat_stream=stream))
+    with TestClient(LLMAPIService(host="127.0.0.1").app) as client:
+        response = client.post("/sessions/sid/chat/stream", json={"message": "hello"})
+    assert response.status_code == 200
+    events = [orjson.loads(line.removeprefix("data: ")) for line in response.text.splitlines() if line]
+    assert events == [{"event": "start"}, {"error": "中断"}]

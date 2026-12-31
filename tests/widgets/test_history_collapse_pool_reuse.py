@@ -78,12 +78,18 @@ def test_reset_for_reuse_clears_flag():
     assert "_history_collapse_applied = False" in body
 
 
-def test_skeleton_reload_clears_flag():
+def test_skeleton_reload_clears_flag(qtbot, monkeypatch):
     """骨架重建（崩溃自愈 / 池化补载）后 data-collapsed 回到初始值，标记必须失效。"""
-    src = (ROOT / "plugins/qt_frontend/widgets/card_viewers.py").read_text(encoding="utf-8")
-    body = src[src.index("def _load_skeleton"):]
-    body = body[: body.index("def ", 10)]
-    assert "_history_collapse_applied = False" in body
+    from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
+
+    shown = []
+    monkeypatch.setattr(CodeWebViewer, "_show_skeleton", lambda self, document: shown.append(document))
+    viewer = CodeWebViewer()
+    qtbot.addWidget(viewer)
+    viewer._history_collapse_applied = True
+    viewer._load_skeleton()
+    assert len(shown) == 2
+    assert viewer._history_collapse_applied is False
 
 
 def test_on_js_ready_uses_shared_method():

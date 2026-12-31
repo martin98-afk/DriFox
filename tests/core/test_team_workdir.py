@@ -20,57 +20,22 @@
 风格对齐 tests/core/test_team_project.py：
 - fresh_tm fixture（tmp_path + monkeypatch 隔离 TeamManager）
 - 窗口行为用例用 object.__new__ 轻量实例 + mock 窗口注册表，避免完整 UI 初始化
-- 注入点静态校验读 main_widget.py 源码文本
+- 防循环检查沿窗口继承链定位实际方法，成员加入和创建执行真实代码
 """
 
+import ast
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import pytest
+from tests.core._team_window import connect_member_service, team_window, window_calls
 
-
-_MAIN_WIDGET = Path(__file__).resolve().parent.parent.parent / "plugins" / "qt_frontend" / "main_widget.py"
 # 工作树插件化后 _switch_to_worktree / _restore_main_repo 的实现在 WorktreeService（门面转发）
-_WORKTREE_SERVICE = (
-    Path(__file__).resolve().parent.parent.parent / "plugins" / "worktree-manager" / "ui" / "service.py"
-)
-
+_WORKTREE_SERVICE = Path(__file__).resolve().parent.parent.parent / "plugins" / "worktree-manager" / "ui" / "service.py"
 
 
 def _team_file(tm, team_name: str) -> Path:
     return tm._team_file(team_name)
-
-
-def _method_body(text: str, method_name: str) -> str:
-    """提取 main_widget 中指定方法的源码文本（对齐 test_team_project.py 风格）。"""
-    start = text.find(f"    def {method_name}(")
-    assert start >= 0, f"main_widget 缺少方法 {method_name}"
-    body_end = len(text)
-    for probe in ("\n    def ", "\n    class "):
-        idx = text.find(probe, start + 10)
-        if idx >= 0:
-            body_end = min(body_end, idx)
-    return text[start:body_end]
-
-
-def _method_calls(method_name: str) -> set:
-    """AST 解析 main_widget 指定方法体内的函数调用名集合（忽略 docstring 文本）。"""
-    import ast
-
-    tree = ast.parse(_MAIN_WIDGET.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.FunctionDef) or node.name != method_name:
-            continue
-        calls = set()
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Call):
-                if isinstance(sub.func, ast.Name):
-                    calls.add(sub.func.id)
-                elif isinstance(sub.func, ast.Attribute):
-                    calls.add(sub.func.attr)
-        return calls
-    return set()
 
 
 class TestTeamWorkdirDataLayer:
@@ -165,7 +130,10 @@ class TestTeamWorkdirBroadcast:
         for w in (sender, member1, member2, other_team):
             fresh_tm.join_team(w._window_id, w._team_agent_name)
 
-        with patch("plugins.qt_frontend.window_registry.alive_window_instances", return_value=[sender, member1, member2, other_team, nonmember]):
+        with patch(
+            "plugins.qt_frontend.window_registry.alive_window_instances",
+            return_value=[sender, member1, member2, other_team, nonmember],
+        ):
             sender._broadcast_team_workdir(wd)
 
         # 同一团队内也按本轮运行隔离，其他轮次和旧版默认槽不应被修改。
@@ -198,6 +166,7 @@ class TestTeamWorkdirBroadcast:
     def test_broadcast_does_not_forward(self, fresh_tm, tmp_path):
         """B4: 广播仅发送方触发一次，接收方不转发（无递归调用）。"""
         from plugins.tool_backend.team.team_manager import TeamManager
+
         wd = str(tmp_path / "wd")
         sender = self._make_win(agent_name="build", run_id="run_1", window_id="win_01")
         member1 = self._make_win(agent_name="plan", run_id="run_1", window_id="win_02")
@@ -273,41 +242,43 @@ class TestTeamWorkdirApply:
 
 
 class TestTeamWorkdirInjectPoints:
-    """B4/B5/B7 注入点静态校验（读 main_widget.py 源码）"""
+    """B4/B5/B7 广播结构与真实会话归属"""
 
     def test_broadcast_has_no_forward_call(self):
         """B4: _broadcast_team_workdir 方法体内无递归/转发调用（AST 精确解析）。"""
-        calls = _method_calls("_broadcast_team_workdir")
+        calls = window_calls("_broadcast_team_workdir")
         assert "_broadcast_team_workdir" not in calls, "广播方法不应递归调用自身"
         assert "_apply_team_workdir" in calls, "广播应调用接收方 _apply_team_workdir"
 
     def test_apply_has_no_broadcast(self):
         """B5: _apply_team_workdir 不含广播转发（防循环）。"""
-        calls = _method_calls("_apply_team_workdir")
+        calls = window_calls("_apply_team_workdir")
         assert "_broadcast_team_workdir" not in calls, "接收方不应转发广播（防循环）"
 
     def test_workdir_change_triggers_broadcast(self):
-        """B7: 工作目录/工作树变更入口应广播团队 workdir。
-
-        工作树插件化后：_on_working_dir_changed 仍在 main_widget；
-        _switch_to_worktree / _restore_main_repo 是门面（实现体在 WorktreeService），
-        工作树通过 workdir.write 请求切换，能力提供者按作用域决定是否广播。
-        """
-        text = _MAIN_WIDGET.read_text(encoding="utf-8")
-        body = _method_body(text, "_on_working_dir_changed")
-        assert "_broadcast_team_workdir" in body, "_on_working_dir_changed 未广播团队 workdir"
-
-        svc_text = _WORKTREE_SERVICE.read_text(encoding="utf-8")
-        for method in ("switch_to_worktree", "restore_main_repo"):
-            svc_body = _method_body(svc_text, method)
-            assert '_cap("workdir.write", mw)' in svc_body, f"WorktreeService.{method} 未使用工作目录写能力"
-
+        """B7: 手动切目录和工作树切换都应广播，显式关闭广播时只更新会话。"""
+        from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
         from plugins.tool_backend.capabilities.ui_core import _workdir_write
 
         host = SimpleNamespace(
-            _current_project="P", _current_workdir={}, backend=SimpleNamespace(tool_resources=Mock()),
-            _broadcast_team_workdir=Mock(), _sync_working_directory=Mock(),
+            _current_project="P",
+            _current_workdir={},
+            backend=SimpleNamespace(tool_resources=Mock()),
+            _broadcast_team_workdir=Mock(),
+            _sync_working_directory=Mock(),
+            _update_branch=Mock(),
+            _publish_project_changed=Mock(),
         )
+        OpenAIChatToolWindow._on_working_dir_changed(host, "/selected")
+        host._broadcast_team_workdir.assert_called_once_with("/selected")
+        host.backend.tool_resources.set_workdir.assert_called_once_with("/selected")
+        host._broadcast_team_workdir.reset_mock()
+
+        service = ast.parse(_WORKTREE_SERVICE.read_bytes())
+        methods = {node.name: node for node in ast.walk(service) if isinstance(node, ast.FunctionDef)}
+        for name in ("switch_to_worktree", "restore_main_repo"):
+            assert "_cap('workdir.write', mw)" in ast.unparse(methods[name])
+
         switch = _workdir_write(host)
         switch("/team")
         switch("/session", broadcast=False)
@@ -315,18 +286,20 @@ class TestTeamWorkdirInjectPoints:
         assert host._current_workdir["P"] == "/session"
         host.backend.tool_resources.set_workdir.assert_called_with("/session")
 
-    def test_team_join_applies_team_workdir(self):
-        """B7: 团队成员加入/创建路径应读取并应用团队级 workdir（会话化）。
+    def test_team_join_applies_team_workdir(self, monkeypatch):
+        """B7: 创建时由会话服务读取目录，手动加入时窗口应用对应 run 的目录。"""
+        manager = Mock()
+        manager.resolve_run_id_for_project.return_value = "run-1"
+        manager.get_template_for_run_id.return_value = {"name": "demo"}
+        manager.get_team_workdir.return_value = "/team"
+        win = team_window(monkeypatch, manager)
+        (session,) = connect_member_service(win, "member")
+        assert win._create_team_member_session("build", run_id="run-1") is session
+        win.backend.create_team_member.assert_called_once()
+        assert "get_team_workdir" not in window_calls("_create_team_member_session")
+        manager.get_team_workdir.assert_called_once_with("run-1")
+        assert session.metadata["workdir"] == "/team"
 
-        - _create_team_member_session：成员会话 metadata 写入团队 workdir（按会话解析）
-        - _do_join_team：手动加入当前会话时读取并应用团队 workdir
-        """
-        text = _MAIN_WIDGET.read_text(encoding="utf-8")
-        create_body = _method_body(text, "_create_team_member_session")
-        assert "create_team_member(" in create_body
-        assert "get_team_workdir" not in create_body
-        backend = _MAIN_WIDGET.parents[1] / "session_backend/core/conversation/team_member.py"
-        assert "tm.get_team_workdir(run_id)" in backend.read_text(encoding="utf-8")
-        join_body = _method_body(text, "_do_join_team")
-        assert "get_team_workdir" in join_body, "_do_join_team 未读取团队 workdir"
-        assert "_apply_team_workdir" in join_body, "_do_join_team 未应用团队 workdir"
+        win._do_join_team("review")
+        manager.get_team_workdir.assert_called_with("run-1", team_name="demo")
+        win._apply_team_workdir.assert_called_once_with("/team")

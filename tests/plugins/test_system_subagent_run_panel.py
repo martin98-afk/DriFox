@@ -1151,3 +1151,135 @@ def test_inline_task_stays_readable_beside_workbench(qtbot, qapp):
     assert row.model_label.isVisible()
     assert row.desc_label.width() >= 8 * unit
     assert row.model_label.geometry().right() < row.status_label.x()
+
+
+def test_idle_bridge_does_not_read_remote_sessions(bridge_env, monkeypatch):
+    bridge, _, widget, _, _ = bridge_env
+    reads = []
+    monkeypatch.setattr(widget.subagent, "current_session_id", reads.append)
+    for _ in range(50):
+        bridge._sync_windows()
+    assert reads == []
+    bridge._tasks.update({str(i): {"window_id": "w1", "session_id": "background"} for i in range(25)})
+    bridge._flush_window_tasks()
+    assert reads == ["w1"]
+
+
+def test_window_binding_tracks_retirement_and_service_replacement(fresh_registry, monkeypatch, qapp):
+    from unittest.mock import Mock
+
+    services = importlib.import_module("plugins.system-subagent.services")
+    ui = importlib.import_module(f"{_PKG}.host")
+
+    class Manager(_FakeManager):
+        retired = pyqtSignal()
+
+    first, second, third = Manager(), Manager(), Manager()
+    widget = QObject()
+    fresh_registry._window_main_widgets["w1"] = widget
+    owner = ui.SubAgentHost(fresh_registry)
+    key = "service.system-subagent:runtime"
+    get = Mock(return_value=first)
+    pool = {key: get}
+    monkeypatch.setattr(owner, "_build_pool", lambda host: pool)
+    try:
+        owner._sync_windows()
+        assert owner.manager_for("w1") is first
+        get.reset_mock()
+        for _ in range(120):
+            owner._sync_windows()
+        get.assert_not_called()
+
+        # 父会话关闭后窗口对象仍在，下一拍须取得同一窗口的新连接。
+        lifetime = object.__new__(services.Managers)
+        lifetime._holds = {}
+        lifetime.delivery = Mock()
+        lifetime.active = {"w1": (first, Mock())}
+        first.cancel_all = Mock()
+        get.return_value = second
+        lifetime.drop("w1")
+        owner._sync_windows()
+        assert owner.manager_for("w1") is second
+        assert first.receivers(first.retired) == 0
+        assert first.receivers(first.batch_finished) == 0
+
+        # 已撤销的插件可能无法再发信号。能力换代时也必须解绑。
+        pool[key] = Mock(return_value=third)
+        owner._sync_windows()
+        assert owner.manager_for("w1") is third
+        assert second.receivers(second.retired) == 0
+        pool.clear()
+        owner._sync_windows()
+        assert owner.manager_for("w1") is None
+        assert third.receivers(third.retired) == 0
+    finally:
+        owner.stop()
+        owner.deleteLater()
+        fresh_registry._window_main_widgets.clear()
+        widget.deleteLater()
+
+
+def test_legacy_manager_without_retirement_still_rebinds(fresh_registry, monkeypatch, qapp):
+    ui = importlib.import_module(f"{_PKG}.host")
+    widget = QObject()
+    fresh_registry._window_main_widgets["w1"] = widget
+    owner = ui.SubAgentHost(fresh_registry)
+    manager = _FakeManager()
+    pool = {"service.system-subagent:runtime": lambda window_id: manager}
+    monkeypatch.setattr(owner, "_build_pool", lambda host: pool)
+    try:
+        owner._sync_windows()
+        assert owner.manager_for("w1") is manager
+        manager = _FakeManager()
+        owner._sync_windows()
+        assert owner.manager_for("w1") is manager
+    finally:
+        owner.stop()
+        owner.deleteLater()
+        fresh_registry._window_main_widgets.clear()
+        widget.deleteLater()
+
+
+@pytest.mark.parametrize("broken", ["registry", "window"])
+def test_failed_window_probe_preserves_other_bindings_and_pending_rows(fresh_registry, monkeypatch, qapp, broken):
+    ui = importlib.import_module(f"{_PKG}.host")
+    windows = fresh_registry._window_main_widgets
+    windows.update({"w1": QObject(), "w2": QObject()})
+    managers = {key: _FakeManager() for key in windows}
+    owner = ui.SubAgentHost(fresh_registry)
+    bridge = SubAgentRunBridge(fresh_registry, owner)
+    pool = {"service.system-subagent:runtime": managers.get}
+    monkeypatch.setattr(owner, "_build_pool", lambda host: pool)
+
+    def fail(*args):
+        raise RuntimeError("暂时不可用")
+
+    try:
+        owner._sync_windows()
+        bridge._sync_windows()
+        old = bridge._bindings["w2"]
+        bridge._tasks["pending"] = {"window_id": "w2", "session_id": "background"}
+        with monkeypatch.context() as patch:
+            if broken == "registry":
+                patch.setattr(fresh_registry, "chat_window_snapshot", fail)
+            else:
+                get = owner.manager_for
+                pool["service.system-subagent:runtime"] = lambda wid: fail() if wid == "w1" else managers[wid]
+                patch.setattr(owner, "manager_for", lambda wid: fail() if wid == "w1" else get(wid))
+            owner._sync_windows()
+            bridge._sync_windows()
+            assert owner.manager_for("w2") is managers["w2"]
+            assert bridge._bindings["w2"] is old
+            assert "pending" in bridge._tasks
+        windows.pop("w2").deleteLater()
+        owner._sync_windows()
+        bridge._sync_windows()
+        assert "w2" not in bridge._bindings and "pending" not in bridge._tasks
+    finally:
+        bridge.stop()
+        owner.stop()
+        bridge.deleteLater()
+        owner.deleteLater()
+        for widget in windows.values():
+            widget.deleteLater()
+        windows.clear()

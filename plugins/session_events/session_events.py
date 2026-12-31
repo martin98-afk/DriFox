@@ -1,28 +1,26 @@
 """工具插件的会话生命周期。仅传普通数据，窗口、线程与派发权保留在宿主。"""
 
 import logging
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from .dependencies import capability_delivery
-    from .dependencies import delivery_evidence
+from . import dependencies
+from .dependencies import dispatch
 
 log = logging.getLogger(__name__)
 
 
 def listeners():
-    from .dependencies import tools_registry
-    from .dependencies import extensions_capabilities
-
+    # 旧版工具服务只有 list。索引只缩小候选范围，每次事件仍按当前授权投递。
+    registry = dependencies.tools_registry()
+    entries = getattr(registry, "session_listener_entries", None) or registry.list
     seen = set()
-    for entry in tools_registry().list():
+    for entry in entries():
         callback = (entry.metadata or {}).get("session_event")
         if not callable(callback) or not entry.source.startswith("plugin:"):
             continue
         name = entry.source[7:]
         if name in seen:
             continue
-        declared = extensions_capabilities.session_listener_grants(name)
+        declared = dependencies.extensions_capabilities.session_listener_grants(name)
         if "session.read" in declared:
             seen.add(name)
             yield name, callback, declared
@@ -52,8 +50,6 @@ def context_messages(source, text, untrusted=None):
         )
     return messages
 
-
-from .dependencies import dispatch
 
 class TurnSignals:
     content_received = dispatch.Event()
@@ -86,8 +82,8 @@ class TurnEvents:
         self.turn_id = uuid4().hex
         self.state = {}
         self.had_tools = False
-        self.review: capability_delivery.DeliveryReview | None = None
-        self.evidence: delivery_evidence.TurnEvidence | None = None
+        # 实例由当前工具服务绑定，事件实现只负责回合结束时释放。
+        self.review = self.evidence = None
         self.sequence = 0
         self.closed = False
         self.allowed_tools = None
@@ -112,24 +108,31 @@ class TurnEvents:
     def emit(self, event, **data):
         if self.closed:
             return ""
-        if event in ("finish", "abort"):
+        state = self.state
+        closing = event in ("finish", "abort")
+        if closing:
             self.closed = True
             self.review = self.evidence = None
-        if not self.state:
+            # 终态回调仍能读取本轮数据，已关闭的连接不再持有插件或向新工具注入它。
+            if state:
+                self.state = {}
+        if not state:
             return ""
         if event == "usage":
             self.sequence += 1
             data.setdefault("sequence", self.sequence)
         stop = ""
         for name, cb, caps in listeners():
-            slot = self.state.get(name)
+            if self.closed and not closing:  # 上一个回调重入并结束了本轮。
+                break
+            slot = state.get(name)
             if not slot or slot[0] is not cb:
                 continue
             out = invoke(cb, event, session_id=self.sid, child=self.child, local=slot[1], turn_id=self.turn_id, **data)
             if "session.interrupt" in caps and out.get("stop"):
                 stop = str(out["stop"])
             # 授权只控制宿主侧的可用工具，不向模型追加临时用户消息。
-            if {"session.send", "session.interrupt"} <= caps and "allowed_tools" in out:
+            if "allowed_tools" in out and "session.send" in caps and "session.interrupt" in caps:
                 allowed = set(out["allowed_tools"])
                 self.allowed_tools = allowed if self.allowed_tools is None else self.allowed_tools & allowed
         return stop
@@ -141,27 +144,21 @@ class TurnEvents:
             worker.tools = [t for t in worker.tools if t.get("function", {}).get("name") in self.allowed_tools]
         if getattr(worker, "tools", None) and review:
             try:
-                from .dependencies import capability_delivery
-
-                capability_delivery.bind_review(self, worker)
+                dependencies.capability_delivery.bind_review(self, worker)
             except Exception as exc:
                 log.debug("跳过本轮回执核对 %s", type(exc).__name__)
         return ""
 
 
 def command_listener(command):
-    from .dependencies import command_manager_api
-    CommandManager = command_manager_api.CommandManager
-    CommandType = command_manager_api.CommandType
-    from .dependencies import tools_registry
-
-    definition = CommandManager.get_instance().get_command(command)
-    if not definition or definition.type != CommandType.FUNCTION or not definition.source.startswith("plugin:"):
+    api = dependencies.command_manager_api
+    definition = api.CommandManager.get_instance().get_command(command)
+    if not definition or definition.type != api.CommandType.FUNCTION or not definition.source.startswith("plugin:"):
         return None
     for name, cb, _ in listeners():
         if definition.source == "plugin:" + name and any(
             entry.source == definition.source and command in (entry.metadata or {}).get("session_commands", ())
-            for entry in tools_registry().list()
+            for entry in dependencies.tools_registry().list()
         ):
             return cb
     return None

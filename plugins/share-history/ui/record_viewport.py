@@ -1,7 +1,7 @@
 """按真实行高定位分享记录。每行仍使用原生按钮，滚动区保留完整行程。"""
 
 from array import array
-from bisect import bisect_right
+from collections import Counter
 
 from PyQt5.QtCore import QEvent, Qt
 from PyQt5.QtWidgets import QAbstractButton, QLabel, QWidget
@@ -12,23 +12,48 @@ class _RowOffsets:
 
     def __init__(self, count: int, step: int):
         self._step = step
-        self._changes = array("q", [0]) * (count + 1)
+        self._length = count + 1
+        # 首屏只有少量实测行。浏览足够多时切回连续数组，避免长期保留稠密字典。
+        self._changes = Counter() if count > 256 else array("q", [0]) * self._length
 
     def __len__(self):
-        return len(self._changes)
+        return self._length
 
     def add(self, row: int, delta: int) -> None:
         index = row + 1
-        if not 0 < index < len(self._changes):
+        if not 0 < index < self._length:
             raise IndexError(row)
-        while index < len(self._changes):
-            self._changes[index] += delta
+        if not delta:
+            return
+        changes = self._changes
+        while index < self._length:
+            changes[index] += delta
             index += index & -index
+        # 一个字典项（含键值）约占 12 个 64 位槽位。
+        if isinstance(changes, Counter) and len(changes) * 12 >= self._length:
+            self._changes = array("q", [0]) * self._length
+            for index, value in changes.items():
+                self._changes[index] = value
+
+    def bisect_right(self, pixel: int) -> int:
+        """直接按树状数组的区间高度定位，避免二分的每一步都重新求前缀和。"""
+        if pixel < 6:
+            return 0
+        index, offset = 0, 6
+        step = 1 << (self._length.bit_length() - 1)
+        while step:
+            candidate = index + step
+            if candidate < self._length:
+                bottom = offset + self._step * step + self._changes[candidate]
+                if bottom <= pixel:
+                    index, offset = candidate, bottom
+            step >>= 1
+        return index + 1
 
     def __getitem__(self, index: int) -> int:
         if index < 0:
-            index += len(self._changes)
-        if not 0 <= index < len(self._changes):
+            index += self._length
+        if not 0 <= index < self._length:
             raise IndexError(index)
         offset = 6 + self._step * index
         while index:
@@ -81,6 +106,8 @@ class RecordViewport(QWidget):
                 del self._rows[key]
                 row.hide()
                 row.deleteLater()
+        if not downloading:
+            return
         for index, record in enumerate(records):
             row = downloading.get(record.get("id"))
             if row is not None and row._record == record:
@@ -91,14 +118,15 @@ class RecordViewport(QWidget):
         bar = self._scroll.verticalScrollBar()
         if bar.maximum() > 0 and bar.value() == bar.maximum():
             return (-1, 0)
-        first = max(0, bisect_right(self._offsets, bar.value()) - 1)
+        first = max(0, self._offsets.bisect_right(bar.value()) - 1)
         return first, bar.value() - self._offsets[first]
 
     def set_records(self, records, empty_text="", *, position=None):
-        self._records = list(records)
+        if records is not self._records:
+            self._records = list(records)
+            self._index_rows()
         self._empty.setText(empty_text)
         self._empty.setVisible(not records)
-        self._index_rows()
         self._layout_rows(anchor=position or (0, -6))
 
     def refresh_style(self, theme):
@@ -145,11 +173,11 @@ class RecordViewport(QWidget):
         end = max(0, self._offsets[-1] + 4 - height)
         at_end = first == -1 or first >= len(self._records)
         top = end if at_end else max(0, min(self._offsets[first] + offset, end))
-        first = max(0, bisect_right(self._offsets, top) - 1)
+        first = max(0, self._offsets.bisect_right(top) - 1)
         # 保留首条可见记录在视口里的偏移，补测上一行时正文不会跟着移动。
         offset = top - self._offsets[first]
         start = max(0, first - 2)
-        stop = min(len(self._records), bisect_right(self._offsets, top + height) + 2)
+        stop = min(len(self._records), self._offsets.bisect_right(top + height) + 2)
         window = (start, stop, width, height)
         if anchor is None and self._window == window:
             return  # 同一组可见行内，QScrollArea 自行滚动即可。

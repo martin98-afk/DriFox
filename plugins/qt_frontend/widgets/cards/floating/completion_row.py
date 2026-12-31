@@ -16,6 +16,25 @@ class CompletionRow(QWidget):
         self._selection_level = 0.0
         self._selection_anim = None
 
+    @staticmethod
+    def _all_highlight_queries(text: str, query: str) -> list[str]:
+        """从多关键字 query 中提取所有能匹配到 text 的关键字"""
+        if not query or not text:
+            return []
+        text_lower = text.lower()
+        if query.lower() in text_lower:
+            return [query]
+        found = []
+        for or_term in query.split("|"):
+            or_term = or_term.strip()
+            if not or_term:
+                continue
+            for and_part in or_term.split("&"):
+                and_part = and_part.strip()
+                if and_part and and_part.lower() in text_lower and and_part not in found:
+                    found.append(and_part)
+        return found
+
     def set_selected(self, selected: bool, *, animate=True):
         if self._selected == selected:
             return

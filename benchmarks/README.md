@@ -12,6 +12,7 @@
 
 | 脚本 | 测量项 | 复跑命令 |
 |---|---|---|
+| [`bench_refactor.py`](refactor-20261231.md) | 任务与群聊查询、首窗就绪、进程树内存与交互 CPU | `.venv/bin/python benchmarks/bench_refactor.py` |
 | [`edit_reliability.py`](edit-reliability.md) | 编辑故障回放、分页快照、行号漂移和多模型用量对照。默认离线 | `.venv/bin/python benchmarks/edit_reliability.py --perf --rounds 7` |
 | [`bench_edit_tokens.py`](edit-retry.md) | 编辑冲突恢复、历史短串回放与多模型用量对照 | `.venv/bin/python -m benchmarks.bench_edit_tokens`（默认离线） |
 | `bench_common.py` | 公共工具（隔离/采样/斜率/判定），被其余脚本 import | — |

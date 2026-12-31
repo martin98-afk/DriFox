@@ -254,6 +254,21 @@ def test_set_item_enable_restores_from_file_cache(pm_stub, tmp_path):
     assert set(mgr._plugin_agents["demo"]) == {"alpha"}
 
 
+@pytest.mark.parametrize("disabled", ["demo:agents", "demo:agents:alpha"])
+def test_enable_checks_current_switch_before_reusing_cached_agent(pm_stub, tmp_path, disabled):
+    from plugins.session_backend.core.conversation import agent as agent_mod
+
+    agents_dir = tmp_path / "agents"
+    _write_agent_md(agents_dir / "alpha.md", "alpha", "a")
+    pm_stub[1]["plugin"] = SimpleNamespace(name="demo", path=tmp_path)
+    mgr = _bare_manager(agent_mod)
+    mgr._load_agents_from_dir(agents_dir, source_plugin="demo")
+    mgr.set_agent_item_enabled("demo", "alpha", False)
+    pm_stub[1]["disabled"].add(disabled)
+    assert not mgr.set_agent_item_enabled("demo", "alpha", True)
+    assert "alpha" not in mgr._agents
+
+
 def test_set_item_enable_component_off_rejected(pm_stub, tmp_path):
     """无 file_cache（新进程场景）+ 组件级停用 → 回退 reload 被拦截，返回 False"""
     import plugins.session_backend.core.conversation.agent as agent_mod

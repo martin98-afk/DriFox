@@ -11,8 +11,7 @@
 3. **帧内合并** —— 同一事件循环轮次内的多条事件合成**一次** `runJavaScript`。
    高频推送逐条下发会把帧队列打爆，合并后每轮最多一次。
 
-事件按名字去重、保留最后一份 payload。所以事件名用**固定词表**，不要拼
-`item:123` 这类动态名 —— 动态数据合并成一个列表 payload 批量给。
+全局事件按事件名合并。进度、详情和安装审查按插件分别合并，避免并发任务覆盖彼此。
 """
 
 from __future__ import annotations
@@ -31,7 +30,7 @@ class WebUIBridge(QObject):
     def __init__(self, page):
         super().__init__(page)
         self._page = page
-        self._queue: dict[str, Any] = {}
+        self._queue: dict[tuple[str, str], Any] = {}
         self._ready = False
         self._flush = QTimer(self)
         self._flush.setSingleShot(True)
@@ -63,8 +62,11 @@ class WebUIBridge(QObject):
     # ── Python → JS ───────────────────────────────────────
 
     def emit(self, event: str, payload: Any = None) -> None:
-        """推一条事件；同轮次内同名事件只保留最后一份"""
-        self._queue[event] = payload
+        """按最后一次更新顺序发送，防止旧快照覆盖最新进度。"""
+        scoped = event in ("progress", "detail", "install_review") and isinstance(payload, dict)
+        key = event, payload.get("name", "") if scoped else ""
+        self._queue.pop(key, None)
+        self._queue[key] = payload
         if self._ready:
             self._flush.start()
 
@@ -79,7 +81,7 @@ class WebUIBridge(QObject):
         if self._page.view is None:
             # 页面已挂起：留着，等 resume 后 ready 再发，丢了用户就看不到最新状态
             return
-        batch = [[name, self._queue[name]] for name in self._queue]
+        batch = [[event, value] for (event, _), value in self._queue.items()]
         self._queue.clear()
         payload = json.dumps(batch, ensure_ascii=False, default=str)
         self._page.run_js(f"window.__drifoxEvents && window.__drifoxEvents({payload})")

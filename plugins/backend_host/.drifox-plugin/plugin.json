@@ -32,6 +32,9 @@
     }
   },
   "reload_paths": {
+    "writer_lifetime.py": [
+      "services"
+    ],
     "serve.py": [
       "services"
     ],

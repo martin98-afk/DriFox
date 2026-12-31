@@ -22,7 +22,7 @@ def _measure(label, run):
 
 
 def test_plugin_snapshot(monkeypatch):
-    from plugins.session_backend import dependencies
+    from plugins.hook_dispatch import dependencies
     from plugins.hook_dispatch.core.hooks import hook_manager
 
     entries = []

@@ -117,7 +117,7 @@ def model_belongs(configs, model, cid):
     return not models or info.get("模型名称") == model or model in models
 
 
-def history_target(configs, model, hint="", config_id=""):
+def history_target(configs, model, hint="", config_id="", *, preferred=""):
     if not model or not configs:
         return None
     if config_id and model_belongs(configs, model, config_id):
@@ -126,10 +126,16 @@ def history_target(configs, model, hint="", config_id=""):
     if cid and model_belongs(configs, model, cid):
         return cid, model
     # 动态供应商无列表时可以接受精确配置 ID，但不能据此推断历史来源。
-    matches = [
-        cid for cid, config in configs.items() if config.get("模型名称") == model or model in _listed(config)
-    ]
-    return (matches[0], model) if len(matches) == 1 else None
+    if preferred and (config := configs.get(preferred)):
+        if config.get("模型名称") == model or model in _listed(config):
+            return preferred, model
+    matched = None
+    for cid, config in configs.items():
+        if config.get("模型名称") == model or model in _listed(config):
+            if matched is not None:
+                return None
+            matched = cid
+    return (matched, model) if matched is not None else None
 
 
 def query_target(configs, current, query, capability_type="chat", *, profile=False):

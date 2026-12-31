@@ -27,7 +27,8 @@ FAILURES = {"timeout": "timeout", "stall": "loop_stalled", "rounds": "budget_exh
 def environment(data):
     return {
         **os.environ,
-        "PYTHONPATH": str(ROOT),
+        # 对照工作区也必须加载同一份源码，避免 editable 安装把子进程指回另一个检出目录。
+        "PYTHONPATH": os.pathsep.join(map(str, (ROOT, ROOT / "drifox-zero", ROOT / "fox-runtime" / "src"))),
         "PYTHONUTF8": "1",
         "QT_QPA_PLATFORM": "offscreen",
         "DRIFOX_DATA_DIR": str(data),

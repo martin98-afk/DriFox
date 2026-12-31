@@ -109,6 +109,29 @@ def _read_snapshots(ops):
     )
 
 
+# _read_snapshots 已把 CRLF 和 CR 归一为 LF。其余分隔符与 str.splitlines 保持一致。
+_LINE_BREAKS = "\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def _line_count(text):
+    if not text:
+        return 0
+    return sum(text.count(c) for c in _LINE_BREAKS if c in text) + (text[-1] not in _LINE_BREAKS)
+
+
+def _change_counts(ops):
+    """单文件比较完成即释放逐行索引，避免下一份快照加载时仍保留上一份。"""
+    old, new = _read_snapshots(ops)
+    if old == new:
+        return 0, 0
+    if not old or not new:
+        return _line_count(new), _line_count(old)
+    before, after = old.splitlines(True), new.splitlines(True)
+    matcher = difflib.SequenceMatcher(None, before, after)
+    same = sum(block.size for block in matcher.get_matching_blocks())
+    return len(after) - same, len(before) - same
+
+
 def compute_file_changes(operations: list) -> list:
     """按文件比较首个前置快照与末个后置快照，保留更改栏所需的操作范围。"""
 
@@ -123,62 +146,73 @@ def compute_file_changes(operations: list) -> list:
         if all(isinstance(op.get("id"), int) for op in ops):
             ops.sort(key=lambda op: op["id"])
         try:
-            old, new = _read_snapshots(ops)
+            additions, deletions = _change_counts(ops)
         except OSError, ValueError:
             continue
-        if old == new:
+        if not additions and not deletions:
             continue
-        additions = deletions = 0
-        for tag, i, j, k, m in difflib.SequenceMatcher(None, old.splitlines(True), new.splitlines(True)).get_opcodes():
-            if tag != "equal":
-                deletions += j - i
-                additions += m - k
         rows.append({"path": path, "additions": additions, "deletions": deletions, "operations": ops})
 
     return rows
 
 
+def _review_diff(row, limit):
+    """仅保留审查可见的前缀，同时返回未截断字符数。"""
+    if patch := row.get("inline_diff"):
+        return patch[:limit], len(patch)
+    if not (ops := row.get("operations")):
+        return "", 0
+    path = row["path"]
+    old, new = _read_snapshots(ops)
+    if old == new:
+        return "", 0
+    if not old or not new:
+        # 整文件增删只有一个 hunk。无需给十万行建索引，只切分可能进入预览的行。
+        text = old or new
+        count = _line_count(text)
+        span = "1" if count == 1 else f"1,{count}"
+        sign, hunk = ("-", f"-{span} +0,0") if old else ("+", f"-0,0 +{span}")
+        header = f"--- a/{path}\n+++ b/{path}\n@@ {hunk} @@\n"
+        size = len(header) + count + len(text) + (not text.endswith("\n"))
+        if limit <= len(header):
+            return header[:limit], size
+        body = sign + sign.join(normalize_lines(text[:limit]))
+        return (header + body)[:limit], size
+
+    kept = []
+    size = 0
+    for line in difflib.unified_diff(normalize_lines(old), normalize_lines(new), f"a/{path}", f"b/{path}"):
+        if size < limit:
+            kept.append(line[: limit - size])
+        size += len(line)
+    return "".join(kept), size
+
+
 def compute_review_task(rows):
     """构建当前卡片的有界统一差异。"""
+    max_diff_chars = 60_000
     diff_text_parts: list[str] = []
     file_summaries: list[str] = []
-
+    original_len = 0
     for row in rows:
-        file_key, ops = row["path"], row["operations"]
-        if patch := row.get("inline_diff"):
-            diff_text_parts.append(patch)
-            file_summaries.append(file_key)
-            continue
         try:
-            old_content, new_content = _read_snapshots(ops)
+            prefix, size = _review_diff(row, max(0, max_diff_chars - original_len))
         except (OSError, ValueError) as exc:
-            logger.warning(f"无法读取 {file_key} 的审查快照: {exc}")
+            logger.warning(f"无法读取 {row['path']} 的审查快照: {exc}")
             continue
+        if size:
+            original_len += size + (2 if file_summaries else 0)
+            file_summaries.append(row["path"])
+            if prefix:
+                diff_text_parts.append(prefix)
 
-        old_lines = normalize_lines(old_content)
-        new_lines = normalize_lines(new_content)
-        diff_text = "".join(
-            difflib.unified_diff(
-                old_lines,
-                new_lines,
-                fromfile=f"a/{file_key}",
-                tofile=f"b/{file_key}",
-                lineterm="\n",
-            )
-        )
-        if diff_text:
-            diff_text_parts.append(diff_text)
-            file_summaries.append(file_key)
-
-    if not diff_text_parts:
+    if not file_summaries:
         return {"kind": "no_diff"}
 
     combined_diff = "\n\n".join(diff_text_parts)
-    max_diff_chars = 60_000
-    truncated = len(combined_diff) > max_diff_chars
+    truncated = original_len > max_diff_chars
     truncation_note = ""
     if truncated:
-        original_len = len(combined_diff)
         combined_diff = combined_diff[:max_diff_chars] + "\n\n... (diff 已截断，仅展示前 60KB)"
         truncation_note = f"\n\n> ⚠️ 差异已截断（原始 {original_len:,} 字符，仅展示前 {max_diff_chars:,} 字符）"
 

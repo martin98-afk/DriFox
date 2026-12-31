@@ -448,8 +448,14 @@ class CapabilityPool(Mapping):
         if dispose is None:
             raise RuntimeError("只能主动关闭 branch 创建的子作用域")
         dispose()
+        self._retire()
+
+    def _retire(self) -> None:
+        # 已关闭的池可能仍由插件持有，不能靠下一次惰性刷新释放旧实现和宿主。
         self._values.clear()
-        self._host = None
+        self._host = self._spec = None
+        self._declared = self._allowed_set = _NO_IDS
+        self._providers = self._legacy_providers = _NO_ALIASES
 
     def _derive(self, cap_ids, *, branch: bool):
         reg = self._registry
@@ -658,9 +664,8 @@ class CapabilityPool(Mapping):
         if reg is None:
             return self._allowed_set
         if scope is not None and scope.closed:
-            self._values.clear()
-            self._declared = frozenset()
-            return frozenset()
+            self._retire()
+            return _NO_IDS
         # 绝大部分注册变化只影响其它声明。未命中的池保持无锁读取。
         stale = (
             self._spec.stale
@@ -675,9 +680,7 @@ class CapabilityPool(Mapping):
         with reg._lock:
             declared = self._declared
             if scope is not None and scope.closed:
-                self._values.clear()
-                self._allowed_set = frozenset()
-                self._declared = frozenset()
+                self._retire()
                 return
             if self._grant is not None and self._grant.ceiling is not None:
                 self._ceiling = self._grant.ceiling

@@ -46,6 +46,7 @@ from collections.abc import Generator
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
+from threading import Lock
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
@@ -129,7 +130,7 @@ def _standalone_ui(path, name):
                     or ast.literal_eval(call.func.slice) != "ui.slots"
                     or len(call.args) != 1 or ast.literal_eval(call.args[0]) != "register"):
                 return None
-            args = {kw.arg: kw.value for kw in call.keywords}
+            args = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
             if not {"slot", "entry_id", "widget_class"} <= args.keys() or len(args) != len(call.keywords):
                 return None
             kind = {"window": "windows", "card:floating": "cards"}.get(ast.literal_eval(args.pop("slot")))
@@ -146,6 +147,62 @@ def _standalone_ui(path, name):
         return layout or None
     except (OSError, ValueError, SyntaxError, RecursionError, TypeError):
         return None
+
+
+def _mcp_records(content: dict) -> dict | list:
+    """兼容根级映射、mcpServers 映射及旧版 Servers 列表，返回原文档中的可写容器。"""
+    records = content.get("mcpServers", content) if isinstance(content, dict) else None
+    if not isinstance(records, dict):
+        raise ValueError("MCP 配置必须为对象")
+    legacy = records.get("Servers")
+    return legacy if isinstance(legacy, list) else records
+
+
+def _mcp_by_name(records: dict | list) -> dict:
+    if isinstance(records, dict):
+        return records
+    # 与读取顺序一致，旧列表中的同名记录以后者为准。
+    return {item["name"]: item for item in records if isinstance(item, dict) and isinstance(item.get("name"), str)}
+
+
+def _set_mcp_record(content: dict, name: str, data: dict, *, previous: str | None = None) -> None:
+    records = _mcp_records(content)
+    entries = _mcp_by_name(records)
+    if not isinstance(name, str) or not name.strip() or (records is content and name == "mcpServers"):
+        raise ValueError("MCP 服务器名称无效")
+    if name != previous and name in entries:
+        raise ValueError("同名 MCP 服务器已存在")
+    fields = {k: v for k, v in data.items() if k not in ("name", "_source", "_builtin")}
+    if previous is None:
+        if isinstance(records, list):
+            records.append({"name": name, **fields})
+        else:
+            records[name] = fields
+        return
+
+    entry = entries.get(previous)
+    if not isinstance(entry, dict):
+        raise ValueError("待编辑的 MCP 服务器已不存在")
+    entry.update(fields)
+    if name != previous:
+        if isinstance(records, list):
+            entry["name"] = name
+        else:
+            # 换名后保留原列表位置，不能把用户已保存的其它记录挤掉。
+            renamed = {name if key == previous else key: value for key, value in records.items()}
+            records.clear()
+            records.update(renamed)
+
+
+def _rewrite_mcp_vars(value: Any, data: tuple[str, str], root: tuple[str, str]) -> Any:
+    """每个配置只构造一次替换表。逆展开时必须先替换更长的 data 路径。"""
+    if isinstance(value, str):
+        return value.replace("\\", "/").replace(*data).replace(*root)
+    if isinstance(value, dict):
+        return {key: _rewrite_mcp_vars(item, data, root) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_rewrite_mcp_vars(item, data, root) for item in value]
+    return value
 
 
 def _resolve_system_plugin_dir() -> Path:
@@ -231,12 +288,12 @@ _COMPONENT_PROBES: Dict[str, Callable[[Path], bool]] = {
     "services": lambda d: (d / "services" / "__init__.py").is_file(),
     "ui": lambda d: (d / "ui").exists() and (d / "ui" / "__init__.py").exists(),
     "tools": lambda d: _has_tool_register(d / "tools"),
-    "providers": lambda d: (d / "providers").exists() and any((d / "providers").glob("*.py")),
     "team_templates": lambda d: (d / "team_templates").exists() and any((d / "team_templates").glob("*.yaml")),
     **{
         component: lambda d, key=component: any((d / key).glob("*.py"))
-        for component, (_, spec) in registrations().items()
-        if "registry" in spec
+        # 登记入口也可能由服务收集，无需常驻注册表。目录探测不授予注册能力。
+        for component in registrations()
+        if component != "tools"
     },
 }
 
@@ -533,9 +590,13 @@ def runtime_snapshots() -> dict[str, dict]:
     manager = PluginManager._instance
     if manager is None:
         return {}
+    plugins = manager.list_plugins()
+    # 启动回放期间插件表仍在变化，逐个核实实例。完成初始化后整表只读一次开关。
+    if getattr(manager, "_initialized", False):
+        return manager.runtime_snapshots(plugins)
     return {
         plugin.name: status
-        for plugin in manager.list_plugins()
+        for plugin in plugins
         if (status := manager.runtime_snapshot(plugin.name)) is not None
     }
 
@@ -1052,12 +1113,8 @@ class PluginManager:
         from time import perf_counter
 
         start = perf_counter()
-        roots = [self._SYSTEM_PLUGIN_DIR]
-        if self._app_data_dir:
-            roots.append(self._app_data_dir / self._USER_PLUGIN_DIR_NAME)
-        roots.extend((self._CLAUDE_USER_SKILLS_DIR, self._CLAUDE_PLUGIN_CACHE_DIR))
         sig, manifests = [], []
-        for root in roots:
+        for _, root in self._discovery_roots():
             try:
                 with os.scandir(root) as directory:
                     children = sorted(directory, key=lambda child: child.name)
@@ -1066,6 +1123,8 @@ class PluginManager:
                 continue
             entries = []
             for child in children:
+                if child.name.startswith((".", "_")):
+                    continue
                 try:
                     # Windows 枚举结果可能仍是新建子目录时的旧时间，导致重启时误判缓存失效。
                     mtime = os.stat(child.path).st_mtime_ns if include_mtime else 0
@@ -1080,6 +1139,8 @@ class PluginManager:
                         continue
                     if stamp is not None:
                         manifests.append((path, *stamp))
+                        # 与实际发现一致，主清单存在时不再探测备用格式。
+                        break
                 yield None
             try:
                 root_mtime = os.stat(root).st_mtime_ns if include_mtime else 0
@@ -1178,11 +1239,17 @@ class PluginManager:
         if not self._plugins:
             return
         try:
+            if key is None:
+                key = self._discovery_cache_key()
+                # 运行时的完整签名在扫描后获取。中途又保存过清单时，不把旧内容写到新签名下。
+                previous = getattr(self, "_last_scan_signature", None)
+                if previous is not None and previous != self._rescan_signature(key[3]):
+                    return
             groups: Dict[str, list] = {"system": [], "claude": [], "user": []}
             for group in self._discovery_candidates.values():
                 for plugin in group.values():
                     groups[plugin.plugin_type].append(self._serialize_plugin_info(plugin))
-            payload = {"key": key if key is not None else self._discovery_cache_key(), "groups": groups}
+            payload = {"key": key, "groups": groups}
             cache_file = self._discovery_cache_path()
             cache_file.parent.mkdir(parents=True, exist_ok=True)
             from tempfile import NamedTemporaryFile
@@ -2293,14 +2360,9 @@ class PluginManager:
         if not plugin_dir.is_dir():
             return None
 
-        # 支持两种清单格式
-        manifest_path = plugin_dir / ".drifox-plugin" / "plugin.json"
-        manifest_format = "drifox"
-        if not manifest_path.exists():
-            manifest_path = plugin_dir / ".claude-plugin" / "plugin.json"
-            manifest_format = "claude"
-            if not manifest_path.exists():
-                return None
+        manifest_path = self._manifest_file_for(plugin_dir)
+        if manifest_path is None:
+            return None
 
         try:
             parsed = _read_manifest_revision(manifest_path)
@@ -2323,7 +2385,7 @@ class PluginManager:
                 logger.warning(f"[PluginManager] 忽略试图覆盖随包服务的插件 {plugin_dir}")
                 return None
 
-            if manifest_format == "claude":
+            if manifest_path.parent.name == ".claude-plugin":
                 manifest.setdefault("type", plugin_type)
                 manifest.setdefault("version", manifest.get("version", "0.0.0"))
 
@@ -2428,10 +2490,8 @@ class PluginManager:
     @staticmethod
     def _manifest_file_for(plugin_dir: Path) -> Optional[Path]:
         """定位插件目录下的清单，优先使用 DriFox 格式。"""
-        for candidate in (
-            plugin_dir / ".drifox-plugin" / "plugin.json",
-            plugin_dir / ".claude-plugin" / "plugin.json",
-        ):
+        for folder in (".drifox-plugin", ".claude-plugin"):
+            candidate = plugin_dir / folder / "plugin.json"
             if candidate.exists():
                 return candidate
         return None
@@ -2675,6 +2735,15 @@ class PluginManager:
                 continue
             yield plugin
 
+    def _resource_dirs(self, item_type: str, include_user: bool = True):
+        for plugin in self._iter_enabled_plugins(item_type):
+            if not include_user and plugin.is_system is False:
+                continue
+            if plugin.has_component(item_type):
+                path = plugin.path / item_type
+                if path.exists():
+                    yield plugin, path
+
     def get_plugin_dirs(self, item_type: str, include_user: bool = True) -> List[Path]:
         """获取所有已启用插件中某一类型资源的目录列表
 
@@ -2682,18 +2751,7 @@ class PluginManager:
             item_type: "commands", "agents", "skills", "themes"
             include_user: 是否包含用户插件（默认 True）
         """
-        dirs = []
-
-        for plugin in self._iter_enabled_plugins(item_type):
-            if not include_user and plugin.is_system is False:
-                continue
-            if not plugin.has_component(item_type):
-                continue
-            p = plugin.path / item_type
-            if p.exists():
-                dirs.append(p)
-
-        return dirs
+        return [path for _, path in self._resource_dirs(item_type, include_user)]
 
     def get_plugin_dirs_named(self, item_type: str, include_user: bool = True) -> List[tuple]:
         """同 get_plugin_dirs，但保留插件名：[(plugin_name, dir), ...]
@@ -2701,16 +2759,7 @@ class PluginManager:
         细项级过滤需要知道目录归属哪个插件（否则无法拼 `plugin:component:item`
         这样的 key），而纯路径列表会丢失这个信息。
         """
-        result: List[tuple] = []
-        for plugin in self._iter_enabled_plugins(item_type):
-            if not include_user and plugin.is_system is False:
-                continue
-            if not plugin.has_component(item_type):
-                continue
-            p = plugin.path / item_type
-            if p.exists():
-                result.append((plugin.name, p))
-        return result
+        return [(plugin.name, path) for plugin, path in self._resource_dirs(item_type, include_user)]
 
     def get_command_files(self) -> List[Path]:
         """获取所有已启用插件的命令文件，同名去重（系统→用户，用户覆盖系统）
@@ -2756,7 +2805,6 @@ class PluginManager:
         """获取所有插件的智能体文件"""
         return self._get_md_files("agents")
 
-
     def get_skills_with_plugin(self) -> List[dict]:
         """获取所有已启用插件的技能信息，包含所属插件名称和类型
 
@@ -2765,26 +2813,14 @@ class PluginManager:
 
         用于 get_local_skills() 给用户插件技能添加命名空间前缀。
         """
-        result: List[dict] = []
-        for plugin in self._iter_enabled_plugins("skills"):
-            if not plugin.has_component("skills"):
-                continue
-            d = plugin.path / "skills"
-            if not d.exists():
-                continue
-            result.append(
-                {
-                    "path": d,
-                    "plugin_name": plugin.name,
-                    "is_system": plugin.is_system,
-                }
-            )
-        return result
+        return [
+            {"path": path, "plugin_name": plugin.name, "is_system": plugin.is_system}
+            for plugin, path in self._resource_dirs("skills")
+        ]
 
     def get_theme_paths(self) -> List[Path]:
         """获取所有插件的主题目录路径"""
         return self.get_plugin_dirs("themes")
-
 
     def get_global_hooks_file(self) -> Path:
         """获取全局 hooks 文件路径（user-custom 插件的 hooks/hooks.json）
@@ -2810,92 +2846,54 @@ class PluginManager:
     # 内部辅助
     # ============================================================
 
+    @staticmethod
+    def _read_lsp_config(name: str, folder: Path) -> Optional[dict]:
+        # source 供 LSP 启动时判断内置源。全量扫描与增量重载必须一致。
+        path = folder / ".lsp.json"
+        try:
+            return {"plugin": name, "source": str(path), "config": json.loads(path.read_bytes())}
+        except FileNotFoundError:
+            return None
+        except Exception as e:
+            logger.warning(f"[PluginManager] 解析 {path} 失败: {e}")
+            return None
+
     def get_lsp_configs(self) -> List[dict]:
-        """获取所有插件的 .lsp.json LSP 配置
+        """读取已启用的 LSP 组件，并兼容用户目录中无插件清单的独立配置。"""
+        configs = [
+            config
+            for plugin in self._iter_enabled_plugins("lsp")
+            if plugin.has_component("lsp") and (config := self._read_lsp_config(plugin.name, plugin.path))
+        ]
+        if not self._app_data_dir or self._safe_mode:
+            return configs
 
-        扫描已启用插件 + 额外扫描没有 manifest 但有 .lsp.json 的目录。
-
-        Returns:
-            [{"plugin": "pyright-lsp", "config": {"pyright": {...}}}, ...]
-        """
-        import json
-
-        configs = []
-        seen_plugins = set()
-
-        # 1. 扫描已启用插件（lsp 组件被禁用的插件跳过，但仍记入 seen_plugins 防兜底扫描捡回）
-        for plugin in self._iter_enabled_plugins():
-            seen_plugins.add(plugin.name)
-            if not self.is_component_enabled(plugin.name, "lsp"):
+        user_dir = self._app_data_dir / self._USER_PLUGIN_DIR_NAME
+        try:
+            names = os.listdir(user_dir)
+        except OSError:
+            return configs
+        # 目录名可能不同于插件名。已登记的插件一律走上面的门禁，不能再作为独立配置被捡回。
+        excluded = self._plugins.keys() | self._get_disabled_set()
+        excluded.update(p.path.name for p in self._plugins.values() if p.plugin_type == "user")
+        for name in names:
+            if name in excluded or not self.is_component_enabled(name, "lsp"):
                 continue
-            lsp_file = plugin.path / ".lsp.json"
-            if lsp_file.exists():
-                try:
-                    with open(lsp_file, "r", encoding="utf-8") as f:
-                        # source：启动安全门禁（mcp_lsp_safety）靠它判定内置源。
-                        # 不传会导致系统插件自带的 LSP 也被要求确认，而 LSP 侧无确认入口
-                        # → server 永远无法启动（EU-G22）
-                        configs.append(
-                            {"plugin": plugin.name, "source": str(lsp_file), "config": json.load(f)}
-                        )
-                except Exception as e:
-                    logger.warning(f"[PluginManager] 解析 {lsp_file} 失败: {e}")
-
-        # 2. 额外扫描：用户插件目录下没有 manifest 但有 .lsp.json 的目录
-        # 安全模式只加载系统插件，这里也一并跳过
-        if self._app_data_dir and not self._safe_mode:
-            disabled_components = self._get_disabled_components()
-            user_plugins_dir = self._app_data_dir / self._USER_PLUGIN_DIR_NAME
-            if user_plugins_dir.exists():
-                for item in user_plugins_dir.iterdir():
-                    if not item.is_dir():
-                        continue
-                    if item.name in seen_plugins:
-                        continue
-                    # 兜底目录同样受组件级禁用约束（D9）：该目录 lsp 组件被禁时跳过，
-                    # 防止「无 manifest 兜底」路径绕过第 1 段的组件过滤
-                    if f"{item.name}:lsp" in disabled_components:
-                        continue
-                    lsp_file = item / ".lsp.json"
-                    if not lsp_file.exists():
-                        continue
-                    try:
-                        with open(lsp_file, "r", encoding="utf-8") as f:
-                            configs.append(
-                                {"plugin": item.name, "source": str(lsp_file), "config": json.load(f)}
-                            )
-                        logger.debug(f"[PluginManager] 发现独立 LSP 配置: {item.name}")
-                    except Exception as e:
-                        logger.warning(f"[PluginManager] 解析 {lsp_file} 失败: {e}")
-
+            folder = user_dir / name
+            if not (folder / ".lsp.json").is_file() or self._manifest_file_for(folder) is not None:
+                continue
+            if config := self._read_lsp_config(name, folder):
+                configs.append(config)
         return configs
 
     def get_plugin_lsp_config(self, plugin_name: str) -> Optional[dict]:
-        """获取指定单个插件的 LSP 配置（增量重载用）
-
-        只读取该插件的 .lsp.json，不遍历其他插件目录。
-
-        Returns:
-            {"plugin": name, "config": {...}} 或 None（无 .lsp.json 或读取失败）
-        """
-        import json
-
+        """增量重载只读取目标插件已启用的 LSP 组件。"""
         plugin = self._plugins.get(plugin_name)
-        if not plugin:
+        if not plugin or plugin_inactive(plugin) or not plugin.has_component("lsp"):
             return None
-        # lsp 组件被禁用时返回 None（增量重载路径不会注册该插件 LSP，D9）
-        if not self.is_component_enabled(plugin_name, "lsp"):
+        if not self.is_enabled(plugin_name) or not self.is_component_enabled(plugin_name, "lsp"):
             return None
-        lsp_file = plugin.path / ".lsp.json"
-        if not lsp_file.exists():
-            return None
-        try:
-            with open(lsp_file, "r", encoding="utf-8") as f:
-                # 热重载路径同样需要 source（否则重载后 server 又启不来）
-                return {"plugin": plugin_name, "source": str(lsp_file), "config": json.load(f)}
-        except Exception as e:
-            logger.warning(f"[PluginManager] 解析 {lsp_file} 失败: {e}")
-            return None
+        return self._read_lsp_config(plugin_name, plugin.path)
 
     def _get_md_files(self, subdir: str) -> List[Path]:
         """从所有已启用插件获取某子目录下的 .md 文件
@@ -2943,112 +2941,73 @@ class PluginManager:
         import time as _time
 
         now = _time.monotonic()
-        if self._mcp_servers_cache is not None and now - self._mcp_servers_cache_time < self._MCP_CACHE_TTL:
-            return list(self._mcp_servers_cache)  # 浅拷贝，防调用方增删元素污染缓存
+        with self._mcp_cache_lock:
+            if self._mcp_servers_cache is not None and now - self._mcp_servers_cache_time < self._MCP_CACHE_TTL:
+                return list(self._mcp_servers_cache)
+            revision = self._mcp_cache_revision
 
-        servers: dict = {}  # name → entry dict（同名时后加载的覆盖先加载的）
-
+        servers = {}
         for mcp_file in self.get_mcp_configs():
             try:
-                content = json.loads(mcp_file.read_text(encoding="utf-8-sig"))
-
-                # 判断格式：有 mcpServers 键 → DriFoxx 格式；否则 → .claude-plugin 格式
-                if "mcpServers" in content:
-                    mcp_servers = content["mcpServers"]
-                else:
-                    # .claude-plugin 格式：服务器直接放在根级别
-                    mcp_servers = content
-
-                if not isinstance(mcp_servers, dict):
-                    continue
-
-                # 兼容旧格式：{"mcpServers": {"Servers": [...]}}
-                if "Servers" in mcp_servers and isinstance(mcp_servers["Servers"], list):
-                    for server_data in mcp_servers["Servers"]:
-                        name = server_data.get("name", "")
-                        if not name:
-                            continue
-                        servers[name] = self._build_mcp_entry(name, server_data, mcp_file)
-                    continue
-
-                # 标准格式：{"ServerName": {...}}
-                for name, server_cfg in mcp_servers.items():
-                    if not isinstance(server_cfg, dict):
-                        continue
-                    servers[name] = self._build_mcp_entry(name, server_cfg, mcp_file)
-
+                records = _mcp_records(json.loads(mcp_file.read_bytes()))
+                for name, cfg in _mcp_by_name(records).items():
+                    if isinstance(name, str) and name and isinstance(cfg, dict):
+                        servers[name] = self._build_mcp_entry(name, cfg, mcp_file)
             except Exception as e:
                 logger.error(f"[PluginManager] Failed to load MCP config from {mcp_file}: {e}")
 
+        # 文件读取不能持锁。更新、停用或其它刷新已抢先完成时，旧请求不能覆盖新缓存。
         result = list(servers.values())
-        self._mcp_servers_cache = result
-        self._mcp_servers_cache_time = now
+        with self._mcp_cache_lock:
+            if revision == self._mcp_cache_revision and now >= self._mcp_servers_cache_time:
+                self._mcp_servers_cache = tuple(result)
+                self._mcp_servers_cache_time = now
         return result
 
-    # MCP 服务器列表缓存（类属性声明默认值，实例首次访问即可用）
     _MCP_CACHE_TTL = 30.0
-    _mcp_servers_cache: Optional[list] = None
+    _mcp_cache_lock = Lock()
+    _mcp_cache_revision = 0
+    _mcp_servers_cache: tuple[dict, ...] | None = None
     _mcp_servers_cache_time: float = 0.0
 
     def invalidate_mcp_cache(self) -> None:
         """失效 MCP 服务器列表缓存（配置增删改/插件启停后调用）"""
-        self._mcp_servers_cache = None
-        self._mcp_servers_cache_time = 0.0
+        with self._mcp_cache_lock:
+            self._mcp_cache_revision += 1
+            self._mcp_servers_cache = None
+            self._mcp_servers_cache_time = 0.0
 
     @staticmethod
-    def _expand_mcp_vars(value: "Any", plugin_root: Path) -> "Any":
-        """递归展开 MCP 配置中的变量占位符。
-
-        ${CLAUDE_PLUGIN_ROOT} → plugin_root
-        ${CLAUDE_PLUGIN_DATA} → plugin_root / "data"
-        """
-        if isinstance(value, str):
-            root_str = plugin_root.as_posix()
-            data_str = (plugin_root / "data").as_posix()
-            # 归一化反斜杠，兼容 Windows 用户手动编辑的路径
-            normalized = value.replace("\\", "/")
-            # 先替换长的（DATA 包含 ROOT 路径前缀），避免 `${CLAUDE_PLUGIN_ROOT}/data` 被部分替换
-            return normalized.replace("${CLAUDE_PLUGIN_DATA}", data_str).replace("${CLAUDE_PLUGIN_ROOT}", root_str)
-        if isinstance(value, dict):
-            return {k: PluginManager._expand_mcp_vars(v, plugin_root) for k, v in value.items()}
-        if isinstance(value, list):
-            return [PluginManager._expand_mcp_vars(v, plugin_root) for v in value]
-        return value
+    def _expand_mcp_vars(value: Any, plugin_root: Path) -> Any:
+        return _rewrite_mcp_vars(
+            value,
+            ("${CLAUDE_PLUGIN_DATA}", (plugin_root / "data").as_posix()),
+            ("${CLAUDE_PLUGIN_ROOT}", plugin_root.as_posix()),
+        )
 
     @staticmethod
-    def _unexpand_mcp_vars(value: "Any", plugin_root: Path) -> "Any":
-        """递归逆展开：将运行时绝对路径还原为变量占位符。
-
-        plugin_root / "data" → ${CLAUDE_PLUGIN_DATA}
-        plugin_root → ${CLAUDE_PLUGIN_ROOT}
-        """
-        if isinstance(value, str):
-            root_str = plugin_root.as_posix()
-            data_str = (plugin_root / "data").as_posix()
-            # 归一化反斜杠，确保 Windows 用户手动编辑的路径也能匹配
-            normalized = value.replace("\\", "/")
-            # 先替换长的（data），再替换短的（root），避免部分匹配
-            result = normalized.replace(data_str, "${CLAUDE_PLUGIN_DATA}")
-            return result.replace(root_str, "${CLAUDE_PLUGIN_ROOT}")
-        if isinstance(value, dict):
-            return {k: PluginManager._unexpand_mcp_vars(v, plugin_root) for k, v in value.items()}
-        if isinstance(value, list):
-            return [PluginManager._unexpand_mcp_vars(v, plugin_root) for v in value]
-        return value
+    def _unexpand_mcp_vars(value: Any, plugin_root: Path) -> Any:
+        return _rewrite_mcp_vars(
+            value,
+            ((plugin_root / "data").as_posix(), "${CLAUDE_PLUGIN_DATA}"),
+            (plugin_root.as_posix(), "${CLAUDE_PLUGIN_ROOT}"),
+        )
 
     def _build_mcp_entry(self, name: str, cfg: dict, source_file: Path) -> dict:
         """构建统一格式的 MCP 服务器条目（展开 ${CLAUDE_PLUGIN_ROOT} / ${CLAUDE_PLUGIN_DATA} 变量）"""
-        plugin_root = source_file.parent
+        paths = {
+            "command": cfg.get("command", ""),
+            "args": cfg.get("args", []),
+            "env": cfg.get("env", {}),
+            "url": cfg.get("url", ""),
+            "headers": cfg.get("headers", {}),
+        }
         return {
             "name": name,
             "type": cfg.get("type", "stdio"),
             "enabled": cfg.get("enabled", True),
             "onDemand": cfg.get("onDemand") is True,
-            "command": PluginManager._expand_mcp_vars(cfg.get("command", ""), plugin_root),
-            "args": PluginManager._expand_mcp_vars(cfg.get("args", []), plugin_root),
-            "env": PluginManager._expand_mcp_vars(cfg.get("env", {}), plugin_root),
-            "url": PluginManager._expand_mcp_vars(cfg.get("url", ""), plugin_root),
-            "headers": PluginManager._expand_mcp_vars(cfg.get("headers", {}), plugin_root),
+            **self._expand_mcp_vars(paths, source_file.parent),
             # OAuth 等认证声明。缺省空 dict，非 OAuth 服务器行为不变。
             # 仅 http/sse 型有意义；stdio 型忽略此字段。
             "auth": cfg.get("auth", {}),
@@ -3074,76 +3033,27 @@ class PluginManager:
             logger.warning(f"[PluginManager] MCP server '{name}' has no _source, cannot update")
             return False
 
-        # 如果 _source 是名称而非路径，查表获取真实文件路径
-        source_path = Path(source) if len(source) > 50 or source.endswith(".json") else None
-        if source_path is None or not source_path.exists():
-            # 查找该服务器的真实来源文件
+        # 编辑表单传入旧名称，连接偏好传入文件路径。文件消失时不能改写另一份同名配置。
+        new_name = server_data.get("name", name)
+        source_path = Path(source) if source != name and isinstance(source, str) and source.endswith(".json") else None
+        if source_path is None or new_name != name:
             servers = self.get_mcp_servers()
-            match = next((s for s in servers if s.get("name") == name), None)
-            if match and match.get("_source"):
-                source_path = Path(match["_source"])
-            else:
-                logger.warning(f"[PluginManager] MCP server '{name}' has no _source, cannot update")
+            if new_name != name and any(s["name"] == new_name for s in servers):
                 return False
+            if source_path is None:
+                match = next((s for s in servers if s["name"] == name), None)
+                if not match or not match.get("_source"):
+                    return False
+                source_path = Path(match["_source"])
 
-        if not source_path.exists():
-            logger.warning(f"[PluginManager] MCP source file not found: {source_path}")
-            return False
-
-        # 逆展开：将运行时绝对路径还原为 ${CLAUDE_PLUGIN_ROOT} / ${CLAUDE_PLUGIN_DATA}
-        # 只处理持久化字段，避免污染 _source 等元数据
-        # auth 不含路径占位符，但需持久化，否则用户从 UI 保存会丢 OAuth 声明
-        # credential 同理：丢了就没法在设置界面填/读 API Key
-        _MCP_PERSIST_FIELDS = ("command", "args", "env", "url", "headers", "auth", "credential")
-        for key in _MCP_PERSIST_FIELDS:
-            if key in server_data:
-                server_data[key] = PluginManager._unexpand_mcp_vars(server_data[key], source_path.parent)
+        # 逆展开创建新对象，不能改写调用方持有的运行时配置。
+        fields = ("command", "args", "env", "url", "headers", "auth", "credential")
+        paths = {key: server_data[key] for key in fields if key in server_data}
+        server_data = {**server_data, **self._unexpand_mcp_vars(paths, source_path.parent)}
 
         try:
-            content = json.loads(source_path.read_text(encoding="utf-8"))
-
-            # 判断格式：有 mcpServers 键 → DriFoxx 格式；否则 → .claude-plugin 格式
-            if "mcpServers" in content:
-                mcp_servers = content["mcpServers"]
-            else:
-                mcp_servers = content
-
-            if not isinstance(mcp_servers, dict):
-                logger.warning(f"[PluginManager] Invalid MCP config format in {source_path}")
-                return False
-
-            # 兼容旧格式：如果顶级是 {"Servers": [...]} 结构
-            if "Servers" in mcp_servers and isinstance(mcp_servers["Servers"], list):
-                found = False
-                for entry in mcp_servers["Servers"]:
-                    if entry.get("name") == name:
-                        entry.update({k: v for k, v in server_data.items() if k not in ("name", "_source", "_builtin")})
-                        found = True
-                        break
-                if not found:
-                    mcp_servers["Servers"].append(
-                        {k: v for k, v in server_data.items() if k not in ("name", "_source", "_builtin")}
-                    )
-            elif "mcpServers" in content:
-                # DriFoxx 格式：{"mcpServers": {"ServerName": {...}}}
-                if name in mcp_servers:
-                    mcp_servers[name].update(
-                        {k: v for k, v in server_data.items() if k not in ("name", "_source", "_builtin")}
-                    )
-                else:
-                    mcp_servers[name] = {
-                        k: v for k, v in server_data.items() if k not in ("name", "_source", "_builtin")
-                    }
-                content["mcpServers"] = mcp_servers
-            else:
-                # .claude-plugin 格式：{"ServerName": {...}}
-                # 服务器直接在根级，content 本身就是 mcp_servers
-                if name in content:
-                    content[name].update(
-                        {k: v for k, v in server_data.items() if k not in ("name", "_source", "_builtin")}
-                    )
-                else:
-                    content[name] = {k: v for k, v in server_data.items() if k not in ("name", "_source", "_builtin")}
+            content = json.loads(source_path.read_bytes())
+            _set_mcp_record(content, new_name, server_data, previous=name)
             # P1-6：分发目录只读守卫（来源插件在 _internal 下时拒写）
             _assert_writable_plugin_target(source_path)
             source_path.write_text(json.dumps(content, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -3153,7 +3063,7 @@ class PluginManager:
             logger.error(f"[PluginManager] Failed to update MCP server '{name}': {e}")
             return False
         else:
-            self._trigger_plugin_changed_hook("mcp_updated", name, server_data)
+            self._trigger_plugin_changed_hook("mcp_updated", new_name, server_data)
             return True
 
     def add_mcp_server(self, name: str, server_data: dict):
@@ -3163,68 +3073,44 @@ class PluginManager:
         """
         from ..dependencies import base_paths
 
-        custom_dir = base_paths.get_app_data_dir() / "plugins" / "user-custom"
-        custom_dir.mkdir(parents=True, exist_ok=True)
-
-        # 确保 user-custom 插件有 plugin.json（仅首次创建时添加 hooks 组件声明）
-        manifest_dir = custom_dir / ".drifox-plugin"
-        manifest_dir.mkdir(exist_ok=True)
-        manifest_path = manifest_dir / "plugin.json"
-
-        manifest: dict[str, Any]
-        if manifest_path.exists():
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except Exception:
-                manifest = {"type": "user", "components": {}}
-        else:
-            manifest = {
-                "name": "user-custom",
-                "description": "用户自定义配置（MCP、Hooks 等）",
-                "version": "1.0.0",
-                "type": "user",
-            }
-
-        # 合并组件声明（不覆盖已有）
-        components = manifest.get("components", {})
-        components["mcp"] = True
-        components["hooks"] = True
-        components["team_templates"] = True
-        # 如果用户已在 user-custom 中创建了 commands 目录（如 ShortcutManager），
-        # 则同步标记 commands 组件，确保重扫插件时能被识别
+        data_dir = base_paths.get_app_data_dir()
+        custom_dir = data_dir / self._USER_PLUGIN_DIR_NAME / "user-custom"
+        manifest_path = custom_dir / ".drifox-plugin/plugin.json"
+        mcp_path = custom_dir / ".mcp.json"
+        # 两份文件都成功读出再修改。损坏或写入中的配置不能被当成空文件覆盖。
+        content = json.loads(mcp_path.read_bytes()) if mcp_path.exists() else {"mcpServers": {}}
+        _set_mcp_record(content, name, server_data)
+        previous = manifest_path.read_bytes() if manifest_path.exists() else b"{}"
+        manifest = json.loads(previous)
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("components", {}), dict):
+            raise ValueError("用户插件的清单或组件声明格式有误")
+        manifest.setdefault("name", "user-custom")
+        manifest.setdefault("description", "用户自定义配置（MCP、Hooks 等）")
+        manifest.setdefault("version", "1.0.0")
+        manifest.setdefault("type", "user")
+        components = manifest.setdefault("components", {})
+        components.update(mcp=True, hooks=True, team_templates=True)
         if (custom_dir / "commands").exists():
             components["commands"] = True
-        manifest["components"] = components
-        if "name" not in manifest:
-            manifest["name"] = "user-custom"
-        if "description" not in manifest:
-            manifest["description"] = "用户自定义配置（MCP、Hooks 等）"
-        if "version" not in manifest:
-            manifest["version"] = "1.0.0"
-        if "type" not in manifest:
-            manifest["type"] = "user"
 
-        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-
-        # 更新 .mcp.json
-        mcp_path = custom_dir / ".mcp.json"
-        content = {"mcpServers": {}}
-        if mcp_path.exists():
-            try:
-                content = json.loads(mcp_path.read_text(encoding="utf-8"))
-            except Exception:
-                content = {"mcpServers": {}}
-
-        # 写入服务器配置（去掉 UI 内部字段）
-        mcp_entry = {k: v for k, v in server_data.items() if k not in ("name", "_source", "_builtin")}
-        content["mcpServers"][name] = mcp_entry
-
+        encoded = json.dumps(manifest, indent=2, ensure_ascii=False).encode()
+        if encoded != previous:
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest_path.write_bytes(encoded)
         mcp_path.write_text(json.dumps(content, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        # 重新发现插件（新创建的 user-custom 需要注册并自动启用）
-        if not self.has_plugin("user-custom"):
-            self._discover_user_plugins(base_paths.get_app_data_dir())
-            self.enable_plugin("user-custom")
+        # 首次添加也可能已有快捷键等组件。只刷新目标插件，保留其余插件的在用实例。
+        previous_plugin = self.get_plugin("user-custom")
+        if not self._safe_mode and (
+            not previous_plugin or not previous_plugin.has_component("mcp") or encoded != previous
+        ):
+            if self._app_data_dir is None:
+                self._discover_user_plugins(data_dir)
+            else:
+                self.rescan_plugin("user-custom")
+            current = self.get_plugin("user-custom")
+            if previous_plugin is None and current is not None and not current.disabled_by_user:
+                self.enable_plugin("user-custom")
 
         self.invalidate_mcp_cache()
         logger.info(f"[PluginManager] Added MCP server '{name}' to user-custom plugin")
@@ -3283,37 +3169,25 @@ class PluginManager:
         _assert_writable_plugin_target(source)
 
         try:
-            content = json.loads(source.read_text(encoding="utf-8"))
-
-            # 判断格式：有 mcpServers 键 → DriFoxx 格式；否则 → .claude-plugin 格式
-            if "mcpServers" in content:
-                mcp_servers = content["mcpServers"]
-                is_claude_format = False
-            else:
-                mcp_servers = content
-                is_claude_format = True
-
-            if not isinstance(mcp_servers, dict):
+            content = json.loads(source.read_bytes())
+            records = _mcp_records(content)
+            custom = source.parent.name == "user-custom"
+            if isinstance(records, list):
+                matches = [item for item in records if isinstance(item, dict) and item.get("name") == name]
+                if not matches:
+                    return
+                if custom:
+                    records[:] = [item for item in records if not isinstance(item, dict) or item.get("name") != name]
+                else:
+                    for item in matches:
+                        item.update(enabled=False, onDemand=False)
+            elif name not in records:
                 return
-
-            if source.parent.name == "user-custom":
-                # 界面添加的：真删
-                if name in mcp_servers:
-                    del mcp_servers[name]
-                    if is_claude_format and not mcp_servers:
-                        # .claude-plugin 格式：删除后为空，写回空对象
-                        source.write_text("{}", encoding="utf-8")
-                    else:
-                        source.write_text(json.dumps(content, indent=2, ensure_ascii=False), encoding="utf-8")
-                    logger.info(f"[PluginManager] Removed user MCP server '{name}'")
+            elif custom:
+                del records[name]
             else:
-                # 插件自带（system / 市场插件 / Claude 插件）：只禁用，不删文件条目。
-                # 同插件多 server 共用一份 .mcp.json，删单个会误伤其他条目。
-                if name in mcp_servers:
-                    mcp_servers[name]["enabled"] = False
-                    source.write_text(json.dumps(content, indent=2, ensure_ascii=False), encoding="utf-8")
-                    logger.info(f"[PluginManager] Disabled plugin-owned MCP server '{name}'")
-
+                records[name].update(enabled=False, onDemand=False)
+            source.write_text(json.dumps(content, indent=2, ensure_ascii=False), encoding="utf-8")
             self.invalidate_mcp_cache()
         except Exception as e:
             logger.error(f"[PluginManager] Failed to remove MCP server '{name}': {e}")

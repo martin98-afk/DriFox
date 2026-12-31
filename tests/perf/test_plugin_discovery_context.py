@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from drifox_coding import files as native_files
 from plugins.session_backend.core.conversation.chat_session import ChatSession
 from plugins.session_backend.core.engines.ui.engine import UIEngine
 from plugins.foundation.infra.token_estimator import count_messages_tokens, count_tools_tokens
@@ -22,11 +23,12 @@ from plugins.tool_backend.toolkit import compact_tool_schemas
 from plugins.foundation.utils.config import Settings
 from tests.core.tool_discovery_fixtures import lab as lab
 from tests.core.test_codex_context import settings as context_settings  # noqa: F401
+from tests.runtime_probe import drive, model_probe
 from tools.eol_guard import write_text_keep_eol as write
 
 pytestmark = pytest.mark.perf
 _FILES = {"scan_repo", "list", "read", "glob", "grep"}
-_TODOS = {"todowrite", "todoread"}
+_ALLOWED = _FILES | {"todowrite", "todoread", "tool_search", "tool_execute"}
 
 
 @pytest.fixture
@@ -41,9 +43,9 @@ def project(lab, context_settings, tmp_path, monkeypatch, qapp):  # noqa: F811
     files = import_module("plugins.system-core.tools.file_tools")
     files.register(proxy)
     import_module("plugins.system-core.tools.task_tools").register(proxy)
-    for name in set(lab.reg.names()) - _FILES - _TODOS - {"tool_search", "tool_execute"}:
+    for name in set(lab.reg.names()) - _ALLOWED:
         lab.reg.unregister(name)
-    assert set(lab.reg.names()) == _FILES | _TODOS | {"tool_search", "tool_execute"}
+    assert set(lab.reg.names()) == _ALLOWED
     original = files._resolve
 
     def resolve(workdir, path):
@@ -52,20 +54,22 @@ def project(lab, context_settings, tmp_path, monkeypatch, qapp):  # noqa: F811
             raise PermissionError("测试工具只能访问临时样本目录")
         return target
 
+    # 桌面插件与 Fox 原生文件工具使用独立的模块实例，两边都限制在样本目录。
     monkeypatch.setattr(files, "_resolve", resolve)
-    for cls, module in [
-        (TransportRegistry, "system-transports.transports.anthropic_messages"),
-        (SerializerRegistry, "system-serializers.serializers.openai"),
-        (StreamSinkRegistry, "system-stream-sinks.stream_sinks.openai_chat"),
-        (ModelAdapterRegistry, "system-model-adapters.model_adapters.openai_family"),
+    monkeypatch.setattr(native_files, "_resolve", resolve)
+    for cls, module, capability in [
+        (TransportRegistry, "system-transports.transports.anthropic_messages", "model.transport.register"),
+        (SerializerRegistry, "system-serializers.serializers.openai", "model.serializer.register"),
+        (StreamSinkRegistry, "system-stream-sinks.stream_sinks.openai_chat", "model.stream.register"),
+        (ModelAdapterRegistry, "system-model-adapters.model_adapters.openai_family", "model.adapter.register"),
     ]:
         instance = cls()
-        import_module("plugins." + module).register({"model.serializer.register": instance.register, "model.adapter.register": instance.register})
+        import_module("plugins." + module).register({capability: instance.register})
         monkeypatch.setattr(cls, "get_instance", staticmethod(lambda reg=instance: reg))
     engine = UIEngine.__new__(UIEngine)
     engine._current_agent = "build"
     engine._tool_resources = None
-    engine._aggregate_tools = lambda sid: (lab.reg.schemas(), {})
+    engine._aggregate_tools = lambda session_id: (lab.reg.schemas(), {})
     session = ChatSession()
     lab.ex.set_session_context(session.session_id)
     context_settings.update(
@@ -93,7 +97,7 @@ def _system_catalog(project, monkeypatch):
         monkeypatch.setitem(entry.impl.__globals__, "_resolve", resolve)
     lab.denied.update({"mcp", "mcp_manage", "subagent", "skill", *lab.reg.team_only_tools()})
     schemas = compact_tool_schemas([s for s in lab.reg.schemas() if s["function"]["name"] not in lab.denied])
-    project.engine._aggregate_tools = lambda sid: (schemas, {})
+    project.engine._aggregate_tools = lambda session_id: (schemas, {})
     return len(schemas)
 
 
@@ -199,6 +203,17 @@ def _config():
     }
 
 
+def _limit_execution(lab, monkeypatch):
+    original_bind = lab.ex.bind
+
+    def bind(name, *, call_id=None, context=None):
+        if name not in _ALLOWED:
+            raise PermissionError("未开放此插件的真实执行")
+        return original_bind(name, call_id=call_id, context=context)
+
+    monkeypatch.setattr(lab.ex, "bind", bind)
+
+
 def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
     config = _config()
     assert config["API_URL"].startswith("https://")
@@ -208,15 +223,7 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
         _system_catalog(project, monkeypatch) if os.getenv("DRIFOX_SYSTEM_CATALOG") == "1" else len(lab.reg.names())
     )
     turns = _continuous(project) if continuous else _scenario(project, goal)
-    allow = _FILES | _TODOS | {"tool_execute", "tool_search"}
-    original_execute = lab.ex.execute
-
-    def execute(tool_name, *args, **kwargs):
-        if tool_name not in allow:
-            raise PermissionError("未开放此插件的真实执行")
-        return original_execute(tool_name, *args, **kwargs)
-
-    monkeypatch.setattr(lab.ex, "execute", execute)
+    _limit_execution(lab, monkeypatch)
     requests = []
     transport = TransportRegistry.get_instance().resolve("anthropic_messages")
     stream = transport.create_stream
@@ -225,6 +232,7 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
         assert len(requests) < 45
         tools = kwargs.get("tools")
         kind = "chat" if tools else "summary" if "交接记录" in str(messages[0]) else "selector"
+        visible = [m.get("name") for m in messages if m.get("role") == "tool"]
         row = dict(
             kind=kind,
             estimate=count_messages_tokens(messages) + count_tools_tokens(tools or []),
@@ -232,11 +240,11 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
             summary=any(m.get("_compaction_summary") for m in messages),
             corrected="capability-delivery" in str(messages),
             progress="压缩前最近成功调用" in str(messages),
-            visible=[m.get("name") for m in messages if m.get("role") == "tool"],
+            visible=visible,
         )
         requests.append(row)
         if os.getenv("DRIFOX_PLUGIN_DEBUG"):
-            print("PLUGINRUN STEP", len(requests), kind, row["estimate"], row["task"], row["visible"][-5:], flush=True)
+            print("PLUGINRUN STEP", len(requests), kind, row["estimate"], row["task"], visible[-5:], flush=True)
         events = stream(cfg, messages, **kwargs)
         try:
             for event in events:
@@ -267,7 +275,6 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
         direct = [t["function"]["name"] for t in tools]
         assert "scan_repo" not in direct and "tool_execute" in direct
         messages = session.get_context_messages()
-        from tests.runtime_probe import drive, model_probe
         worker = model_probe(
             messages=[system, *messages],
             session_messages=messages,
@@ -276,7 +283,7 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
             tool_resources=lab.ex,
             tools=tools,
             llm_config=config,
-            permission_check_callback=lambda name, args: "allow" if name in allow else "deny",
+            permission_check_callback=lambda name, args: "allow" if name in _ALLOWED else "deny",
         )
         errors = []
         worker._owner.context_checkpoint.connect(session.install_context_checkpoint, mode="direct")
@@ -344,6 +351,7 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
             and todo[0]["priority"] == "high"
             and todo[0]["status"] == "pending"
         )
+        turn_requests = requests[start:]
         row = dict(
             mode=mode,
             model=config["模型名称"],
@@ -370,7 +378,7 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
             transitions=list(
                 dict.fromkeys((c.get("cutoff_index"), c.get("state", {}).get("summary_method")) for c in checkpoints)
             ),
-            requests=requests[start:],
+            requests=turn_requests,
         )
         if i == 0 and not continuous and not goal and not row["exact"]:
             row["presentation"] = (
@@ -388,7 +396,7 @@ def _run(project, monkeypatch, mode, *, continuous=False, goal=False):
         rows.append(row)
         assert not errors
         assert "internal_context" not in str(session.messages)
-        chat = [request for request in row["requests"] if request["kind"] == "chat"]
+        chat = [request for request in turn_requests if request["kind"] == "chat"]
         budget = config["context_limit"] - config["最大输出"]
         assert chat and all(request["task"] for request in chat)
         assert all(0 < request.get("prompt", 0) <= budget for request in chat)
@@ -431,28 +439,45 @@ def test_goal_live(project, monkeypatch):
 @pytest.mark.parametrize("forwarded", [True, False])
 @pytest.mark.parametrize("mixed", [False, True])
 def test_read_back_never_writes_again(project, forwarded, mixed):
-
     session, lab = project.session, project.lab
     session.add_user_message("重新读取当前待办，按实际内容只回复其回执原值。")
-    from tests.runtime_probe import model_probe, drive
 
-    model = model_probe(session.messages, session.messages, {"模型名称":"gpt-4"}, tools=lab.reg.schemas(),
-        session_id=session.session_id, tool_resources=lab.ex)
+    model = model_probe(
+        session.messages,
+        session.messages,
+        {"模型名称": "gpt-4"},
+        tools=lab.reg.schemas(),
+        session_id=session.session_id,
+        tool_resources=lab.ex,
+    )
     name = "todowrite"
-    args = {"todos":[{"content":"unauthorized"}]}
+    args = {"todos": [{"content": "unauthorized"}]}
     if forwarded:
         name, args = "tool_execute", {"tool_name": "todowrite", "arguments": args}
-    def reply(messages, use_cache):
-        if any(m.get("role")=="tool" for m in messages):
+
+    def reply(messages, use_cache=True):
+        if any(m.get("role") == "tool" for m in messages):
             model._response_chunks.append("未执行")
             return False, False
         if mixed:
-            model._current_tool_calls["before"] = {"id":"before","type":"function","function":{"name":"todoread","arguments":"{}"}}
-        model._current_tool_calls["id"] = {"id":"again","type":"function","function":{"name":name,"arguments":json.dumps(args)}}
+            model._current_tool_calls["before"] = {
+                "id": "before",
+                "type": "function",
+                "function": {"name": "todoread", "arguments": "{}"},
+            }
+        model._current_tool_calls["id"] = {
+            "id": "again",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
         return True, False
+
     model._make_api_call = reply
+    errors = []
+    model._owner.error_occurred.connect(errors.append, mode="direct")
     drive(model)
-    result = [m for m in model._owner.get_interrupted_messages() if m.get("role")=="tool"]
+    assert not errors
+    result = [m for m in model._owner.get_interrupted_messages() if m.get("role") == "tool"]
     assert [r["tool_call_id"] for r in result] == (["before", "again"] if mixed else ["again"])
     assert all(r["success"] is False and "只读" in r["content"] for r in result)
     assert not lab.ex.window_state_get("todo:" + session.session_id, [])
@@ -481,12 +506,19 @@ def test_plugin_discovery_has_no_unrelated_service_dependency(project, monkeypat
 def test_system_catalog_real_tools_isolated(project, monkeypatch):
     size = _system_catalog(project, monkeypatch)
     assert size > 20
+    _limit_execution(project.lab, monkeypatch)
+    with pytest.raises(PermissionError, match="未开放"):
+        project.lab.ex.bind("write")
     lines, receipts, folder = _dataset(project)
+    write(project.root.parent / "outside", "目录外的测试文件")
     found = project.lab.call("tool_search", tool_names=["glob", "scan_repo", "todowrite"])
     assert found.success and "## glob" in found.content and "## scan_repo" in found.content
     assert project.lab.call("read", path=folder + "/index.txt").success
     assert not project.lab.call("read", path="../outside").success
     assert not project.lab.call("scan_repo", path="..").success
+    native_ctx = {"workdir": str(project.root)}
+    assert native_files._read_impl(native_ctx, path=folder + "/index.txt").success
+    assert not native_files._read_impl(native_ctx, path="../outside").success
     assert len(set(receipts)) == len(set(lines)) == 3
 
 
@@ -505,7 +537,7 @@ def test_followup_with_explicit_edits_replaces_readback(project):
     )
     events = TurnEvents(session.session_id)
     events.before_request(worker, [])
-    assert events.review.readback
+    assert events.review is not None and events.review.readback
     session.add_user_message("读取当前待办，然后创建一条新待办。")
     worker.session_messages = session.messages
     events.before_request(worker, [])

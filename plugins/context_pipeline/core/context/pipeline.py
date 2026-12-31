@@ -14,9 +14,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
 
-from .view import ContextView, TierStat
-from ...dependencies import model_capabilities_api
-resolve_context_limit = model_capabilities_api.resolve_context_limit
 from ...contracts.context_policy import (
     CACHE_INVALIDATE,
     STAGE_INGEST,
@@ -25,12 +22,17 @@ from ...contracts.context_policy import (
     TIER_FAILURE_LIMIT,
     ContextTier,
 )
+from ...dependencies import model_capabilities_api
+from .view import ContextView, TierStat
+
+resolve_context_limit = model_capabilities_api.resolve_context_limit
 
 
 def _resolve_registry():
     from ...registries.context_policy_registry import ContextPolicyRegistry
 
     return ContextPolicyRegistry.get_instance()
+
 
 # 「tier 链为空」在 P0-1 后是 send/ui 的常态（历史不裁剪），只有真·插件未加载才告警。
 # 模块级 once：真故障时也只告警一次，避免每次投影刷屏。
@@ -75,7 +77,8 @@ class ContextPipeline:
     def filter_request(self, messages, config, *, projected=False):
         """覆盖完整请求（包括系统提示及工具续轮），复用实际启用的步骤。"""
         chain = [
-            tier for tier in self._chain(STAGE_SEND)
+            tier
+            for tier in self._chain(STAGE_SEND)
             if getattr(tier, "required_filter", False) or (not projected and getattr(tier, "on_request", False))
         ]
         result = messages
@@ -84,9 +87,8 @@ class ContextPipeline:
             result = self.run(view, chain).messages
         if any(m.get("_tool_projection") for m in result):
             from ...dependencies import runtime_audit_api
-            active_turn = runtime_audit_api.active_turn
 
-            projector = getattr(active_turn.get(), "project_messages", None)
+            projector = getattr(runtime_audit_api.active_turn.get(), "project_messages", None)
             if projector:
                 result = projector(None, result)
         return messages if result == messages else result
@@ -105,7 +107,9 @@ class ContextPipeline:
     ) -> ContextView:
         """send stage：组装发给 LLM 的上下文（禁止副作用）。"""
         resolver, chain = self._policy(STAGE_SEND)
-        view = self._build_view(messages, llm_config, STAGE_SEND, system_content, resolver, tools_tokens, reported_tokens)
+        view = self._build_view(
+            messages, llm_config, STAGE_SEND, system_content, resolver, tools_tokens, reported_tokens
+        )
         view.summary_text = summary_text
         if state:
             view.compaction_state = state
@@ -141,7 +145,8 @@ class ContextPipeline:
         last_history = max((i for i, t in enumerate(chain) if getattr(t, "manages_history", False)), default=-1)
         for index, tier in enumerate(chain):
             view.history_pending = index < last_history
-            if target_reached and not getattr(tier, "per_message", False) and not getattr(tier, "manages_history", False):
+            manages_history = getattr(tier, "manages_history", False)
+            if target_reached and not getattr(tier, "per_message", False) and not manages_history:
                 continue
             if not self._allow(tier, view):
                 continue
@@ -154,9 +159,10 @@ class ContextPipeline:
                 logger.warning(f"[Context] tier '{tier.id}' trigger 抛错，跳过: {e}")
                 continue
 
-            before = view.used_tokens
-            # 允许用户把检查步骤移到压缩之后，但分段摘要与检查点只能读取已检查的副本。
-            if getattr(tier, "manages_history", False):
+            # 普通步骤只读输入，返回 skip 时无需为整段历史建计量数组。
+            # 历史步骤有可能先换成已检查的副本，统计仍以检查前的用量为准。
+            before = view.used_tokens if manages_history else None
+            if manages_history:
                 guards = [
                     t
                     for t in chain[index + 1 :]
@@ -173,6 +179,8 @@ class ContextPipeline:
                 if getattr(tier, "required_filter", False):
                     raise RuntimeError("发送前检查失败，已中止请求") from None
                 logger.exception(f"[Context] tier '{tier.id}' 执行抛错，跳过: {e}")
+                if before is None:
+                    before = view.used_tokens
                 view.record(
                     TierStat(
                         tier_id=tier.id,
@@ -189,7 +197,9 @@ class ContextPipeline:
             if not outcome.applied or outcome.messages is None:
                 continue
 
-            if getattr(tier, "manages_history", False) and outcome.checkpoint:
+            if before is None:
+                before = view.used_tokens
+            if manages_history and outcome.checkpoint:
                 view.history_before_compaction = view.messages
             view.replace_messages(outcome.messages)
             if outcome.checkpoint is not None:
@@ -199,16 +209,10 @@ class ContextPipeline:
                 view.summary_request = outcome.summary_request
             after = view.used_tokens
             from ...dependencies import runtime_audit_api
-            active_turn = runtime_audit_api.active_turn
 
-            if audit := getattr(active_turn.get(), "audit", None):
+            if audit := getattr(runtime_audit_api.active_turn.get(), "audit", None):
                 audit.tier(view.stage, tier.id, before, after)
-            # [#R6] saved 统一增量口径：before/after 均为 view 的 #I3 增量刷新值
-            # （O(changed)），差值即本层真实节省。原 outcome.saved_tokens 需 tier
-            # 全量 count_messages_tokens(result)（N=800 档整表遍历三处，已删）；
-            # 且 token_estimator ratio 表现行全 1.00 → 整表口径与逐条 Σper 口径
-            # 严格恒等，before-after 与原全量计算数学等价。TierStat 三数字
-            # （before/after/saved）自此同口径自洽，熔断判定语义不变。
+            # 始终使用同一份增量计量的前后差值，不再采信插件自行全量估算的节省量。
             saved = max(0, before - after)
             view.record(
                 TierStat(
@@ -225,7 +229,7 @@ class ContextPipeline:
             # 入库针对本批新结果执行各层自身阈值，整批 token 达标不能跳过落盘。
             if view.stage == STAGE_INGEST:
                 continue
-            if view.used_tokens <= view.target_tokens:
+            if after <= view.target_tokens:
                 # 旧会话的逐条投影必须与追加的历史长度无关，否则续轮会改写旧前缀。
                 target_reached = True
                 continue
@@ -312,12 +316,7 @@ class ContextPipeline:
             return None, []
         # 空链分两种：某 stage 无适用 tier（P0-1 后 send/ui 的常态）vs 真·插件未加载。
         # 只有后者告警，且模块级 once 防刷屏（每次投影都会走这里）。
-        if (
-            not chain
-            and self._registry is None
-            and not _EMPTY_CHAIN_WARNED
-            and not self._reg.tiers()
-        ):
+        if not chain and self._registry is None and not _EMPTY_CHAIN_WARNED and not self._reg.tiers():
             _EMPTY_CHAIN_WARNED = True
             logger.warning("[Context] 未加载 system-context 插件，上下文降级链为空（全量发送）")
         return resolver, chain

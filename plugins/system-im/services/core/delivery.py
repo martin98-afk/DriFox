@@ -1,6 +1,9 @@
 """平台事件循环消费单轮输出。命令和非流式正文由 MessageHandler 统一发送。"""
 
 import asyncio
+from collections import deque
+from io import StringIO
+from threading import Lock
 from time import monotonic
 
 from loguru import logger
@@ -12,6 +15,54 @@ from .message_handler import account_of, active_source
 # 非流式平台没有可原地更新的卡片。短请求只发一次思考提示，长任务按时间汇报。
 _FIRST_PROGRESS = 20
 _PROGRESS_INTERVAL = 60
+
+
+class DeliveryEvents:
+    """宿主线程写入，平台线程消费。合并相邻正文，保留工具和提问的先后顺序。"""
+
+    def __init__(self):
+        self._loop = asyncio.get_running_loop()
+        self._ready = asyncio.Event()
+        self._lock = Lock()
+        self._pending = deque()
+        self._closed = False
+
+    def post(self, event):
+        with self._lock:
+            if self._closed:
+                return
+            wake = not self._pending
+            if event["type"] == "stream_chunk":
+                if wake or not isinstance(self._pending[-1], StringIO):
+                    self._pending.append(StringIO())
+                self._pending[-1].write(event["text"])
+            else:
+                # 平台只展示工具名称。慢连接不能持有宿主的工具参数或结果。
+                self._pending.append({"type": event["type"], "name": event.get("name")})
+            if wake:
+                self._loop.call_soon_threadsafe(self._ready.set)
+
+    def finish(self, future):
+        with self._lock:
+            self._closed = True
+            if future.cancelled():
+                self._pending.clear()
+            if not self._pending:
+                self._loop.call_soon_threadsafe(self._ready.set)
+
+    async def get(self):
+        while True:
+            with self._lock:
+                if self._pending:
+                    event = self._pending.popleft()
+                    break
+                if self._closed:
+                    return None
+                self._ready.clear()
+            await self._ready.wait()
+        if isinstance(event, StringIO):
+            return {"type": "stream_chunk", "text": event.getvalue()}
+        return event
 
 
 async def deliver(service, platform, chat_id, queue, future, receipt=None):
@@ -83,6 +134,8 @@ async def deliver(service, platform, chat_id, queue, future, receipt=None):
                     notices = asyncio.create_task(report(initial=False))
                 continue
             if kind == "run_started":
+                if stream_key or started is not None:
+                    continue
                 try:
                     if adapter and live() and adapter.supports_streaming(chat_id) and live():
                         stream_attempted = True
@@ -97,25 +150,28 @@ async def deliver(service, platform, chat_id, queue, future, receipt=None):
                 continue
             if kind == "tool_finished":
                 completed += 1
-            if not stream_key and kind != "stream_chunk":
-                continue
             if kind == "stream_chunk":
                 chunks.append(event["text"])
-                if stream_key:
-                    visible.append(event["text"])
+            if not stream_key or not updating:
+                continue
+            if kind == "stream_chunk":
+                visible.append(event["text"])
+                if monotonic() - last_push < 0.3:
+                    continue
             elif kind == "tool_started":
                 visible.append(f"\n\n🔧 {event['name']}…")
             elif kind == "tool_finished":
                 visible.append(f"\n\n✅ {event['name']} 完成")
-            if not stream_key or not updating or (kind == "stream_chunk" and monotonic() - last_push < 0.3):
-                continue
             last_push = monotonic()
             if not live():
                 updating = False
+                visible.clear()
                 continue
             try:
                 async with asyncio.timeout(10):
                     updating = await adapter.update_stream(stream_key, "".join(visible))
+                if not updating:
+                    visible.clear()
             except Exception as exc:
                 logger.debug(f"[Gateway] 跳过流式更新: {exc}")
 

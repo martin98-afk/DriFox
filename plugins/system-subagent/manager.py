@@ -108,11 +108,7 @@ def _cap_text(text, limit, tag):
 
 
 class _BoundedTaskDict(dict):
-    """有界字典（H1）：超过容量上限时弹出最旧条目，防止 _finished_tasks 无限增长。
-
-    重写 __setitem__，使全部 12+ 处 `self._finished_tasks[task_id] = {...}` 写入点
-    自动受容量约束，无需逐个改写。读取（get/items/in/setdefault-on-value）行为不变。
-    """
+    """任务归档按插入顺序淘汰，后写入的回调不能被随机挤出。"""
 
     def __init__(self, maxlen: int = 200):
         super().__init__()
@@ -121,8 +117,17 @@ class _BoundedTaskDict(dict):
     def __setitem__(self, key, value):
         super().__setitem__(key, value)
         while len(self) > self._maxlen:
-            oldest = next(iter(self))  # dict 保序：首个即最旧
-            super().__delitem__(oldest)
+            self.pop(next(iter(self)), None)
+
+
+class _RecentTaskIds(_BoundedTaskDict):
+    """仅作近期回调的快速去重，历史任务是否已落库以数据库为准。"""
+
+    def __init__(self):
+        super().__init__(maxlen=512)
+
+    def add(self, task_id):
+        self[task_id] = None
 
 
 class SubAgentTaskStore:
@@ -264,6 +269,31 @@ class SubAgentTaskStore:
         rows = self._db.query(f"SELECT * FROM {self._table} WHERE task_id = ?", (task_id,))
         return self._row_to_task(rows[0]) if rows else None
 
+    def status_rows(self, task_ids, threads, with_result):
+        """按派发 ID 一次读取状态。跳过历史日志及流式片段，轮次状态优先于任务表。"""
+        if not self.ensure():
+            return {}
+        source = f"{self._table} t"
+        status = "t.status"
+        if threads is not None:
+            threads.ensure()
+            source += f" LEFT JOIN {threads.turns} a ON a.turn_id=t.task_id AND a.session_id=t.session_id"
+            status = "COALESCE(a.status,t.status)"
+        fields = ("summary", "result", "error") if with_result else ("summary",)
+        columns = "CAST(t.summary AS BLOB) AS summary" + (",t.result,t.error" if with_result else "")
+        slots = ",".join("?" for _ in task_ids)
+        small = ""
+        if len(task_ids) > 1:
+            # 旧摘要也可能内嵌完整结果。限制整批传入 Python 的字节，长记录按需单读。
+            size = "+".join(f"ifnull(length(CAST(t.{name} AS BLOB)),0)" for name in fields)
+            small = f" AND {size}<={_INJECTED_RESULT_MAX_CHARS}"
+        rows = self._db.query(
+            f"SELECT t.task_id,t.agent_name,{columns},{status} AS status FROM {source} "
+            f"WHERE t.task_id IN ({slots}){small}",
+            tuple(task_ids),
+        )
+        return {row["task_id"]: row for row in rows}
+
     def latest_for_session(self, session_id: str) -> Optional[Dict]:
         """该会话最近更新的任务（会话卡显示时恢复内容用）。"""
         if not self.ensure() or not session_id:
@@ -283,16 +313,17 @@ class SubAgentTaskStore:
         ok, count = self._db.execute(f"DELETE FROM {self._table} WHERE updated_at < ?", (cutoff,))
         return int(count) if ok and isinstance(count, int) else 0
 
-    def _row_to_task(self, row: Dict) -> Dict:
-        def _load(raw: Any, default: Any) -> Any:
-            if isinstance(raw, (str, bytes)):
-                try:
-                    return orjson.loads(raw)
-                except Exception:
-                    return default
-            return raw if isinstance(raw, type(default)) else default
+    @staticmethod
+    def _load(raw: Any, default: Any) -> Any:
+        if isinstance(raw, (str, bytes)):
+            try:
+                raw = orjson.loads(raw)
+            except orjson.JSONDecodeError:
+                return default
+        return raw if isinstance(raw, type(default)) else default
 
-        logs = _load(row.get("logs"), [])
+    def _row_to_task(self, row: Dict) -> Dict:
+        logs = self._load(row.get("logs"), [])
         if row.get("logs") is None:
             # 只读取执行器写入的运行日志，排除控制事件和追问输入。
             entries = self._db.query(
@@ -300,7 +331,7 @@ class SubAgentTaskStore:
                 "ORDER BY seq DESC LIMIT 200",
                 (row.get("task_id", ""),),
             )
-            logs = [_load(item["payload"], {}) for item in reversed(entries)]
+            logs = [self._load(item["payload"], {}) for item in reversed(entries)]
         return {
             "task_id": row.get("task_id", ""),
             "agent_name": row.get("agent_name", ""),
@@ -310,7 +341,7 @@ class SubAgentTaskStore:
             "result": row.get("result", ""),
             "error": row.get("error", ""),
             "logs": logs,
-            "summary": _load(row.get("summary"), {}),
+            "summary": self._load(row.get("summary"), {}),
             "created_at": row.get("created_at", ""),
             "updated_at": row.get("updated_at", ""),
         }
@@ -462,6 +493,7 @@ class SubAgentManager:
     delivery_status = ServiceEvent()  # task_id, status
     batch_finished = ServiceEvent()  # callback_content, failed（批次全部完成时触发）
     # ★ T24：子智能体 ask 权限请求转发（window_id, task_id, tool_name, arguments）→ 主线程弹窗
+    retired = ServiceEvent()  # 父会话连接关闭或插件换代，视图需重新绑定。
     permission_requested = ServiceEvent()
 
     # [B2-3] 运行中任务硬上限：防御 exec 线程卡死（isFinished 恒 False）
@@ -471,13 +503,8 @@ class SubAgentManager:
     # [T36] 200 → 64：与 _finished_tasks 的 maxlen=200 拉开距离。两者相等时，
     # 大量运行中任务拒绝记录会挤掉 _finished_tasks 里真实完成的结果。
     _MAX_RUNNING_TASKS = 64
-    # [B2] 进程级归档冻结集合：task_id 归档成功落库后加入；frozen 任务在
-    # 状态查询链（get_task_logs / get_finished_tasks）中跳过归档全扫——
-    # 8c 热点主消解点：UI 轮询每拍无条件 get_finished_tasks() 时，已归档
-    # 任务不再反复 get_logs() 全扫。类属性 → 多窗口共享单例时全局生效
-    # （set.add/member 原子，与 _settled_tasks 同级）；_BoundedTaskDict
-    # 弹出旧条目不影响本集合（集合管事实、dict 管驻留）。
-    _archived_frozen: set = set()
+    # 不同窗口可共享近期落库标记。较旧的任务已从运行集合移除，无需永久保留 ID。
+    _archived_frozen = _RecentTaskIds()
     # 失败类终态：引擎空闲时不主动开新轮（流式中仍静默注入上下文）。
     FAILED_TERMINALS = frozenset({"error", "cancelled", "stalled", "interrupted"})
 
@@ -501,7 +528,7 @@ class SubAgentManager:
         # 结算幂等标记：同一 task_id 只进一次完成链。executor 线程的两种出口
         # 信号（finished_with_result / error_occurred）与 stall 路径可能对同一
         # 任务先后到达，重复结算会让 _batch_completed 超发、下一批提前汇总。
-        self._settled_tasks: set = set()
+        self._settled_tasks = _RecentTaskIds()
         self._task_store: Optional[SubAgentTaskStore] = None
         self.thread_store = None
         self._model_config_for = None
@@ -513,11 +540,8 @@ class SubAgentManager:
         # 批次计数：本次启动的任务总数
         self._batch_total = 0
         self._batch_completed = 0
-        # 当前批次的任务ID集合，用于回调时只通知本批次完成的任务
+        # 批次中尚未交付的任务，包含已提前归档但仍在等完成信号的任务。
         self._batch_task_ids: set = set()
-        # 已查询过的任务ID集合（按 session 隔离），避免重复返回结果浪费上下文
-        # Dict[session_id, Set[task_id]]
-        self._queried_tasks: Dict[str, set] = {}
         # 获取主智能体历史消息的回调（由外部设置）
         self._get_history_messages: Optional[Callable[[], List[Dict]]] = None
         # session.send（由宿主机从能力池注入）
@@ -591,9 +615,9 @@ class SubAgentManager:
         try:
             if logs is None or summary is None:
                 executor = self._running_tasks.get(task_id)
-                if executor and hasattr(executor, "get_logs"):
+                if logs is None and executor and hasattr(executor, "get_logs"):
                     logs = executor.get_logs()
-                if executor and hasattr(executor, "get_summary"):
+                if summary is None and executor and hasattr(executor, "get_summary"):
                     summary = executor.get_summary()
             saved = self._task_store.save(
                 task_id,
@@ -1057,12 +1081,14 @@ class SubAgentManager:
         """
         # 结算幂等：同一 task_id 只进一次完成链（error 与 finished 信号可能
         # 先后到达；stall 路径与线程退出信号亦然）。超发会令批次提前汇总。
+        executor = self._running_tasks.get(task_id)
         if task_id in self._settled_tasks:
             return
+        # 老回调可能在近期去重标记及归档都被淘汰后才到达。不得把它计入下一批。
+        if executor is None and task_id not in self._batch_task_ids and task_id not in self._finished_tasks:
+            return
         self._settled_tasks.add(task_id)
-        while len(self._settled_tasks) > 512:  # uuid 全局唯一，有界防涨
-            self._settled_tasks.discard(next(iter(self._settled_tasks)))
-        executor = self._running_tasks.get(task_id)
+        self._batch_task_ids.discard(task_id)
         # 失败判定以 error 为唯一真值源：executor 还在就读它的 _execution_error，
         # 已从 running_tasks 移除（stall / 宿主提前归档）则回退 _finished_tasks
         # 归档的 error。此前只用 executor 判定，stall 路径先删 running_tasks
@@ -1806,86 +1832,57 @@ class SubAgentManager:
 
     def get_running_tasks(self) -> List[str]:
         """获取正在运行的任务ID列表"""
-        return list(self._running_tasks.keys())
+        return list(self._running_tasks)
 
-    def _prune_queried_tasks(self) -> None:
-        """惰性清理 _queried_tasks（原只增不删：session 键 + task_id 集合无界）。
-
-        对账规则：queried 集合仅对 finished 任务标记，task_id 不在
-        _finished_tasks（被 _BoundedTaskDict maxlen=200 挤出）即视为已消费
-        → 移除；集合空则删除 session 键。与 _finished_tasks 同生命周期，
-        无新线程/定时器。挂载点 get_finished_tasks 覆盖高频路径；判据与
-        get_all_active_tasks_with_details 遍历源同一字典，对两个入口都安全。
-        """
-        for sid in list(self._queried_tasks.keys()):
-            queried = self._queried_tasks.get(sid)
-            if not queried:
-                self._queried_tasks.pop(sid, None)
-                continue
-            # 对账：不在 _finished_tasks 的 task_id 已被挤出上限 → 移除
-            for tid in [t for t in queried if t not in self._finished_tasks]:
-                queried.discard(tid)
-            if not queried:
-                self._queried_tasks.pop(sid, None)
+    def list_active_tasks(self) -> List[Dict[str, str]]:
+        """按新到旧列出追问、重试对应的线程。引用跳转不读取结果或日志。"""
+        return [
+            {"task_id": key, "thread_id": self._task_thread_ids.get(key) or key}
+            for key in reversed(self.get_running_tasks())
+        ]
 
     def get_finished_tasks(self) -> List[str]:
-        """获取已完成的任务ID列表（清理已完成的从running列表）"""
-        self._prune_queried_tasks()
+        """在完成信号到达前轮询时，先把已退出的执行器归档。"""
         finished = []
-        for task_id in list(self._running_tasks.keys()):
-            executor = self._running_tasks[task_id]
-            # [B2] frozen（已成功归档落库）任务跳过：get_logs 全扫与重复落库都不再发生。
-            if executor.isFinished() and task_id not in self._archived_frozen:
-                # 通过公共属性获取结果
-                result = executor.last_result or ""
-                error = executor.execution_error or ""
-                agent_name = executor.agent_name
-                task_description = executor.task_description
-                logs = executor.get_logs()
-                tool_call_count = executor.tool_call_count
-                elapsed = int(time.time() - executor.start_time) if executor.start_time else 0
+        for task_id in tuple(self._running_tasks):
+            executor = self._running_tasks.get(task_id)
+            if executor is None or not executor.isFinished() or task_id in self._archived_frozen:
+                continue
+            result = executor.last_result or ""
+            error = executor.execution_error or ""
+            session_id = getattr(executor, "_task_session_id", "") or self._default_session_id()
+            logs = executor.get_logs()
+            if self._running_tasks.get(task_id) is not executor:
+                continue
+            entry = self._finished_tasks.get(task_id)
+            if entry is None:
+                entry = {
+                    "agent_name": executor.agent_name,
+                    "display_name": getattr(executor, "display_name", executor.agent_name),
+                    "task_description": executor.task_description,
+                }
+            entry.setdefault("session_id", session_id)
+            entry.setdefault("logs", logs)
+            entry.setdefault("tool_call_count", executor.tool_call_count)
+            entry.setdefault("elapsed_seconds", int(time.time() - executor.start_time) if executor.start_time else 0)
+            entry["result"] = _cap_text(result, _ARCHIVED_RESULT_MAX_CHARS, "归档结果")
+            entry["error"] = error
+            self._finished_tasks[task_id] = entry
 
-                task_session_id = getattr(executor, "_task_session_id", "") or self._default_session_id()
-                # 如果 _on_sub_agent_task_finished 已经写入过，避免覆盖已有字段
-                if task_id not in self._finished_tasks:
-                    self._finished_tasks[task_id] = {
-                        # [H5-2] 兕底归档路径（executor 完成信号未走 host 归档时
-                        # 在此落归档）与 mark_task_finished 同标准截 32KB；
-                        # _save_task_to_store 仍传全文（DB 全文优先，见下方调用）。
-                        "result": _cap_text(result, _ARCHIVED_RESULT_MAX_CHARS, "归档结果"),
-                        "error": error,
-                        "display_name": getattr(executor, "display_name", agent_name),
-                        "agent_name": agent_name,
-                        "task_description": task_description,
-                        "session_id": task_session_id,
-                        "logs": logs,
-                        "tool_call_count": tool_call_count,
-                        "elapsed_seconds": elapsed,
-                    }
-                else:
-                    # 更新关键字段，保留 session_id 等已有数据
-                    self._finished_tasks[task_id].setdefault("session_id", task_session_id)
-                    self._finished_tasks[task_id].setdefault("logs", logs)
-                    self._finished_tasks[task_id].setdefault("tool_call_count", tool_call_count)
-                    self._finished_tasks[task_id].setdefault("elapsed_seconds", elapsed)
-                    # 总是更新 result/error（_on_sub_agent_task_finished 可能拿到更准的数据）
-                    if result is not None:
-                        # [H5-2] 同上：兕底归档路径同标准截 32KB，DB 全文见下方
-                        self._finished_tasks[task_id]["result"] = _cap_text(
-                            result, _ARCHIVED_RESULT_MAX_CHARS, "归档结果"
-                        )
-                    if error is not None:
-                        self._finished_tasks[task_id]["error"] = error
-
-                # 更新数据库（传入锁定的 session_id）
-                # [B2] 落库成功才冻结（写失败不 add，下次重试——与既有「写失败
-                # UI 退化」语义一致）。
-                if self._save_task_to_store(
-                    task_id, agent_name, task_description, "finished", result, error, session_id=task_session_id
-                ):
-                    self._archived_frozen.add(task_id)
-                del self._running_tasks[task_id]
-                finished.append(task_id)
+            # 兜底路径也保留数据库全文，只在写入成功后记录已归档。
+            if self._save_task_to_store(
+                task_id,
+                executor.agent_name,
+                executor.task_description,
+                "finished",
+                result,
+                error,
+                logs,
+                session_id=session_id,
+            ):
+                self._archived_frozen.add(task_id)
+            self._running_tasks.pop(task_id, None)
+            finished.append(task_id)
         return finished
 
     def cancel_all(self, reason="Task cancelled: window closed", *, persist=True):
@@ -2047,81 +2044,65 @@ class SubAgentManager:
             "session_id": task_session_id,
         }
 
-    def get_task_logs(self, task_id: str) -> Dict:
-        """
-        获取指定任务的完整日志和摘要。
-
-        Returns:
-            Dict: {
-                "summary": {...},  # 任务摘要
-                "logs": [...],      # 日志列表
-                "found": bool       # 是否找到任务
-            }
-        """
-        # 先归档已完成的任务（会同步把 DB 状态推进到 finished），再查库。
-        # 顺序很关键：executor 运行期间实时日志回调持续写 DB running 状态，
-        # 若先查库命中即返回，get_finished_tasks 永不执行，DB 状态永挂 running，
-        # 会话卡片（SubAgentSessionCard）会永远显示「执行中」且工具数/时间冻结。
-        # [B2] dirty 守卫：仅当 _running_tasks 中存在「已完成但未冻结」的
-        # executor 时才走归档全扫；frozen（已成功落库）任务直接查 DB。
-        # 保留原顺序语义：未冻结的完成任务仍先归档推进 DB，再查库。
-        if any(ex.isFinished() and tid not in self._archived_frozen for tid, ex in self._running_tasks.items()):
+    def _sync_finished(self):
+        # 实时日志在任务结束前会写入 running。先处理已结束但未归档的任务，再查库。
+        if any(ex.isFinished() and tid not in self._archived_frozen for tid, ex in tuple(self._running_tasks.items())):
             self.get_finished_tasks()
 
-        # 从数据库获取
-        if self._task_store is not None:
-            db_task = self._task_store.get(task_id)
-            if db_task:
-                # [B2] 重启 lazy 补录：进程重启后内存 frozen 清零，首次查 DB
-                # status=finished 即事实冻结，后续轮询不再触发归档全扫。
-                if db_task.get("status") == "finished":
-                    self._archived_frozen.add(task_id)
-                summary = dict(db_task.get("summary") or {})
-                if not summary.get("display_name"):
-                    summary["display_name"] = self._preset_label(
-                        db_task.get("agent_name") or summary.get("agent_name", "")
-                    )
-                turn = (
-                    self.thread_store.find_turn(db_task.get("session_id", ""), task_id) if self.thread_store else None
-                )
-                status = turn["status"] if turn else db_task.get("status", "unknown")
-                logs = self._with_partial_reply_logs(task_id, db_task.get("logs", []), status)
-                summary["status"] = status
-                # 确保 task_description 在 summary 中
-                if not summary.get("task_description"):
-                    summary["task_description"] = db_task.get("task_description", "")
-                # 确保 task_id 在 summary 中
-                if not summary.get("task_id"):
-                    summary["task_id"] = task_id
-                return {
-                    "task_id": task_id,
-                    "summary": summary,
-                    "logs": logs,
-                    "found": True,
-                    "status": status,
-                    "agent_name": db_task.get("agent_name", ""),
-                    "task_description": db_task.get("task_description", ""),
-                    "session_id": db_task.get("session_id", ""),
-                    "result": db_task.get("result", ""),
-                    "error": db_task.get("error", ""),
-                }
+    def _stored_task(self, task_id, row, *, latest=False):
+        """工具按 ID 和卡片按会话读取同一存储，保留各自的结果字段位置。"""
+        session_id = row.get("session_id", "")
+        agent_name = row.get("agent_name", "")
+        summary = dict(row.get("summary") or {})
+        if not summary.get("display_name"):
+            summary["display_name"] = self._preset_label(agent_name or summary.get("agent_name", ""))
+        turn = self.thread_store.find_turn(session_id, task_id) if self.thread_store else None
+        status = turn["status"] if turn else row.get("status", "" if latest else "unknown")
+        summary["status"] = status
+        data = {
+            "task_id": task_id,
+            "summary": summary,
+            "logs": self._with_partial_reply_logs(task_id, row.get("logs", []), status),
+            "found": True,
+            "status": status,
+            "agent_name": agent_name,
+            "session_id": session_id,
+        }
+        if latest:
+            for field in ("task_id", "agent_name", "task_description", "result", "error"):
+                summary.setdefault(field, row.get(field, ""))
+        else:
+            summary["task_id"] = summary.get("task_id") or task_id
+            summary["task_description"] = summary.get("task_description") or row.get("task_description", "")
+            for field in ("task_description", "result", "error"):
+                data[field] = row.get(field, "")
+        return data
 
-        # 检查运行中的任务
-        if task_id in self._running_tasks:
-            executor = self._running_tasks[task_id]
+    def get_task_logs(self, task_id: str) -> Dict:
+        """获取指定任务的完整日志和摘要。"""
+        self._sync_finished()
+        if self._task_store is not None and (row := self._task_store.get(task_id)):
+            if row.get("status") == "finished":
+                self._archived_frozen.add(task_id)
+            return self._stored_task(task_id, row)
+        return self._memory_task(task_id, with_log=True)
+
+    def _memory_task(self, task_id, *, with_log):
+        executor = self._running_tasks.get(task_id)
+        if executor is not None:
             summary = dict(executor.get_summary())
             summary["status"] = "running"
             return {
                 "summary": summary,
-                "logs": executor.get_logs(),
+                "logs": executor.get_logs() if with_log else [],
                 "found": True,
                 "status": "running",
                 "session_id": getattr(executor, "_task_session_id", ""),
             }
 
         # 检查已完成的任务（内存）
-        if task_id in self._finished_tasks:
-            task_info = self._finished_tasks[task_id]
+        task_info = self._finished_tasks.get(task_id)
+        if task_info is not None:
             return {
                 "summary": {
                     "task_id": task_id,
@@ -2134,7 +2115,7 @@ class SubAgentManager:
                     "tool_call_count": task_info.get("tool_call_count", 0),
                     "elapsed_seconds": task_info.get("elapsed_seconds", 0),
                 },
-                "logs": task_info.get("logs", []),
+                "logs": task_info.get("logs", []) if with_log else [],
                 "found": True,
                 "status": "finished",
                 "session_id": task_info.get("session_id", ""),
@@ -2151,66 +2132,45 @@ class SubAgentManager:
         if session_id and self._task_store is not None:
             row = self._task_store.latest_for_session(session_id)
             if row and row.get("task_id"):
-                summary = dict(row.get("summary") or {})
-                if not summary.get("display_name"):
-                    summary["display_name"] = self._preset_label(row.get("agent_name") or summary.get("agent_name", ""))
-                turn = self.thread_store.find_turn(session_id, row["task_id"]) if self.thread_store else None
-                status = turn["status"] if turn else row.get("status", "")
-                logs = self._with_partial_reply_logs(row["task_id"], row.get("logs", []), status)
-                summary["status"] = status
-                summary.setdefault("task_id", row["task_id"])
-                summary.setdefault("agent_name", row.get("agent_name", ""))
-                summary.setdefault("task_description", row.get("task_description", ""))
-                summary.setdefault("result", row.get("result", ""))
-                summary.setdefault("error", row.get("error", ""))
-                return {
-                    "found": True,
-                    "task_id": row["task_id"],
-                    "agent_name": row.get("agent_name", ""),
-                    "logs": logs,
-                    "summary": summary,
-                    "status": status,
-                    "session_id": row.get("session_id", ""),
-                }
+                return self._stored_task(row["task_id"], row, latest=True)
 
-        for task_id, executor in reversed(list(self._running_tasks.items())):
-            if session_id and getattr(executor, "_task_session_id", "") not in (session_id, ""):
-                continue
-            summary = dict(executor.get_summary())
-            summary["status"] = "running"
-            return {
-                "found": True,
-                "task_id": task_id,
-                "agent_name": getattr(executor, "agent_name", ""),
-                "logs": executor.get_logs(),
-                "summary": summary,
-                "status": "running",
-                "session_id": getattr(executor, "_task_session_id", ""),
-            }
+        for task_id, executor in reversed(tuple(self._running_tasks.items())):
+            if not session_id or getattr(executor, "_task_session_id", "") in (session_id, ""):
+                task = self._memory_task(task_id, with_log=True)
+                if task["found"]:
+                    return dict(task, task_id=task_id, agent_name=getattr(executor, "agent_name", ""))
 
-        for task_id, info in reversed(list(self._finished_tasks.items())):
-            if session_id and info.get("session_id", "") != session_id:
-                continue
-            return {
-                "found": True,
-                "task_id": task_id,
-                "agent_name": info.get("agent_name", ""),
-                "logs": info.get("logs", []),
-                "summary": {
-                    "task_id": task_id,
-                    "agent_name": info.get("agent_name", ""),
-                    "display_name": info.get("display_name") or self._preset_label(info.get("agent_name", "")),
-                    "task_description": info.get("task_description", ""),
-                    "result": info.get("result", ""),
-                    "error": info.get("error", ""),
-                    "tool_call_count": info.get("tool_call_count", 0),
-                    "elapsed_seconds": info.get("elapsed_seconds", 0),
-                },
-                "status": "finished",
-                "session_id": info.get("session_id", ""),
-            }
-
+        for task_id, info in reversed(tuple(self._finished_tasks.items())):
+            if not session_id or info.get("session_id", "") == session_id:
+                task = self._memory_task(task_id, with_log=True)
+                if task["found"]:
+                    return dict(task, task_id=task_id, agent_name=info.get("agent_name", ""))
         return {"found": False}
+
+    def _status_details(self, task_ids, with_log, with_result):
+        store, threads = self._task_store, self.thread_store
+        # 旧任务存储只实现 get；日志模式仍需补齐每轮的流式片段。
+        shared_db = threads is None or getattr(threads, "db", None) is getattr(store, "_db", None)
+        if with_log or (store is not None and not (isinstance(store, SubAgentTaskStore) and shared_db)):
+            for tid in task_ids:
+                yield tid, self.get_task_logs(tid)
+            return
+        self._sync_finished()
+        # 批量读取的摘要和结果限制在 256 KiB，按请求顺序还原重复 ID。
+        size = 16
+        for offset in range(0, len(task_ids), size):
+            ids = task_ids[offset : offset + size]
+            rows = store.status_rows(ids, threads, with_result) if store is not None else {}
+            for tid in ids:
+                row = rows.get(tid)
+                if row is None and store is not None and len(ids) > 1:
+                    row = store.status_rows((tid,), threads, with_result).get(tid)
+                if row is None:
+                    yield tid, self._memory_task(tid, with_log=False)
+                else:
+                    row["summary"] = SubAgentTaskStore._load(row["summary"], {})
+                    row["found"] = True
+                    yield tid, row
 
     def get_tasks_status_with_details(
         self, task_ids: List[str], with_log: bool = False, with_result: bool = True, session_id: str = None
@@ -2224,8 +2184,7 @@ class SubAgentManager:
             session_id: 保留参数（不再用于会话隔离），兼容历史调用方
         """
         tasks_info = []
-        for tid in task_ids:
-            task_data = self.get_task_logs(tid)
+        for tid, task_data in self._status_details(task_ids, with_log, with_result):
             if not task_data.get("found"):
                 tasks_info.append(
                     {
@@ -2247,7 +2206,7 @@ class SubAgentManager:
             # _already_queried 仅在 get_all_active_tasks_with_details 无条件返回时生效
 
             # running / finishing：任务还没结束，注入 _hint 提醒调用方不要重复查询
-            if status in ("running"):
+            if status == "running":
                 summary = task_data.get("summary", {}) or {}
                 elapsed = summary.get("elapsed_seconds", 0) or 0
                 tool_calls = summary.get("tool_call_count", 0) or 0
@@ -2298,19 +2257,22 @@ class SubAgentManager:
                 - finished 任务：按"会话内只查一次"策略返回完整 result/error
                 - running/finishing 任务：附带 _hint 提醒调用方不要重复查询
         """
+        # 工具查询期间主线程可能归档其他执行器。先留住运行快照，再从归档中排除相同 ID。
+        running = self._running_tasks.copy()
+        finished = self._finished_tasks.copy()
         target_session = session_id or self._default_session_id()
         # 交接切会话后：新会话还没有自己的任务时，回退到最近派发任务的会话，
         # 让无参 subagent_status 能取回上一任的后台结果（同一段工作的延续）。
         # 当前会话一旦有任务即恢复严格隔离，不混入旧会话任务。
         if target_session and self._last_task_session_id != target_session:
-            has_own = any(
-                info.get("session_id", "") == target_session for info in self._finished_tasks.values()
-            ) or any(getattr(ex, "_task_session_id", "") == target_session for ex in self._running_tasks.values())
+            has_own = any(info.get("session_id", "") == target_session for info in finished.values()) or any(
+                getattr(ex, "_task_session_id", "") == target_session for ex in running.values()
+            )
             if not has_own and self._last_task_session_id:
                 target_session = self._last_task_session_id
         tasks_info = []
 
-        for task_id, task_info in self._finished_tasks.items():
+        for task_id, task_info in finished.items():
             # 会话隔离：只返回当前会话的任务
             task_session = task_info.get("session_id", "")
             # 注意: 当 task_session 为空（旧记录/边缘情况）时，也视为不属于当前会话
@@ -2318,7 +2280,7 @@ class SubAgentManager:
                 continue
 
             # 跳过当前正在运行的任务（它们应该由 _running_tasks 处理）
-            if task_id in self._running_tasks:
+            if task_id in running:
                 continue
 
             task_entry = {
@@ -2329,18 +2291,16 @@ class SubAgentManager:
                 "task_description": task_info.get("task_description", ""),
             }
 
-            # 完成或失败只能查一次（按 session 隔离）
-            session_queried = self._queried_tasks.get(target_session, set())
-            if task_id in session_queried:
+            # 状态查询不能消耗首次读取结果的机会。标记与归档同生共灭，空会话查询另计。
+            queried = "_queried" if target_session else "_queried_unscoped"
+            if task_info.get(queried):
                 task_entry["_already_queried"] = True
                 task_entry["_message"] = "已查询过结果，可通过 id 再次查询"
                 tasks_info.append(task_entry)
                 continue
 
-            session_queried.add(task_id)
-            self._queried_tasks[target_session] = session_queried
-
             if with_result:
+                task_info[queried] = True
                 result = task_info.get("result", "") or ""
                 error = task_info.get("error", "") or ""
                 if result:
@@ -2366,7 +2326,7 @@ class SubAgentManager:
             tasks_info.append(task_entry)
 
         # 补充：运行中的任务也一并返回，附带 _hint 提醒调用方不要重复轮询
-        for task_id, executor in self._running_tasks.items():
+        for task_id, executor in running.items():
             # 会话隔离
             if target_session:
                 task_session = getattr(executor, "_task_session_id", "")

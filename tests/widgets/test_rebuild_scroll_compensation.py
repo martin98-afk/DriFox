@@ -37,6 +37,7 @@ from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget  # noqa: E402
 
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow  # noqa: E402
 from plugins.qt_frontend.widgets.message_card import MessageCard  # noqa: E402
+from tests.main_window_source import method_module  # noqa: E402
 
 BATCH = 40
 VIEWER_H = 600
@@ -187,10 +188,6 @@ def host(qapp):
     win.chat_container = container
     win.chat_layout = layout
 
-    import plugins.qt_frontend.main_widget as _mw
-
-    _mw.render_batch_to_assistant_card = lambda *a, **kw: None
-
     def _new_card(parent):
         card = MessageCard(role="assistant", parent=parent)
         card._lazy_rendered = True
@@ -236,7 +233,9 @@ def host(qapp):
     container.adjustSize()
     for _ in range(3):
         qapp.processEvents()
-    yield win
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(method_module("_render_message_to_card"), "render_batch_to_assistant_card", lambda *a, **kw: None)
+        yield win
     scroll_area.hide()
     container.hide()
 

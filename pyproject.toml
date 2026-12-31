@@ -184,7 +184,7 @@ exclude = ["plugins.*.deps*", "plugins.*.node_modules*"]
 "*" = [
     ".drifox-plugin/*.json", ".claude-plugin/*.json", ".mcp.json", ".lsp.json",
     "VERSION", "*.css", "*.cjs", "*.html", "*.js", "*.json", "*.md", "*.png",
-    "*.sh", "*.svg", "*.ttf", "*.txt", "*.wav", "*.woff", "*.woff2", "*.yaml", "*.yml",
+    "*.rcc", "*.sh", "*.svg", "*.ttf", "*.txt", "*.wav", "*.woff", "*.woff2", "*.yaml", "*.yml",
 ]
 
 [tool.uv.sources]

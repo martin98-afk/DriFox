@@ -26,8 +26,6 @@ from .tool_prune import (  # noqa: F401  向后兼容 re-export（实现已迁�
     resolve_tool_result_max_len,
 )
 from .budget import resolve_context_budget
-from ...dependencies import message_content_api
-consolidate_messages = message_content_api.consolidate_messages
 from ...dependencies import base_tokens
 from ...dependencies import model_capabilities_api
 resolve_max_output_tokens = model_capabilities_api.resolve_max_output_tokens
@@ -139,19 +137,21 @@ class ContextBudgetAllocator:
         # 仅在 agent 切换或首次调用时重建
         cached_prompt = getattr(session, "system_prompt", None)
         workdir = str(extra_context.get("project_root") or "")
-        if cached_prompt and getattr(session, "_system_prompt_workdir", None) == workdir:
-            # 直接复用缓存的 system prompt
+        agent_key = current_agent or ""
+        if (
+            cached_prompt
+            and getattr(session, "_system_prompt_workdir", None) == workdir
+            and (getattr(session, "_system_prompt_agent", "") or "") == agent_key
+        ):
             full_system_content = cached_prompt
         else:
             # 首次调用或 agent 切换，重新构建 system prompt
-            full_system_prompt = self._agent_manager.get_agent_system_prompt(
+            full_system_content = self._agent_manager.get_agent_system_prompt(
                 current_agent, is_subagent_call=False, extra_context=extra_context
             )
-            full_system_content = full_system_prompt
-            # 缓存起来，后续 tool iteration 直接复用
-            session.system_prompt = full_system_content
             session._system_prompt_workdir = workdir
-            session._system_prompt_agent = current_agent
+            session._system_prompt_agent = agent_key
+            session.system_prompt = full_system_content
 
         messages.append(
             {
@@ -160,11 +160,9 @@ class ContextBudgetAllocator:
             }
         )
 
-        # 处理历史消息
-        normalized_session_messages = consolidate_messages(session.get_context_messages())
-        # 插话前已显示的残段只留在对话界面，不作为模型已完成的结论再次发送。
-        if any(m.get("_interrupted_by_user") for m in normalized_session_messages):
-            normalized_session_messages = [m for m in normalized_session_messages if not m.get("_interrupted_by_user")]
+        # get_context_messages 已增量规范化并排除待投递消息。再次规范化会在每次追加时
+        # 为新列表整批重建历史，并让无会话归属的副本滞留在线程缓存中。
+        normalized_session_messages = session.get_context_messages()
         # 声明整次请求投影的插件需要看到最新提问、工具定义和续轮。保留原文交给 worker，
         # 避免此处先压缩一次，真正发送时又按缩短后的消息索引生成检查点。
         from ...registries.context_policy_registry import ContextPolicyRegistry, tier_snapshot_key
@@ -176,20 +174,19 @@ class ContextBudgetAllocator:
             messages.extend(request_history(normalized_session_messages))
             return messages
 
-        # 剔除流式中途落盘的残缺回复，防止续写时接在半句话后面。
-        if any(m.get("_partial") for m in normalized_session_messages):
-            normalized_session_messages = [m for m in normalized_session_messages if not m.get("_partial")]
-
+        # 与整次请求一样，排除中途落盘和被插话打断的回复。独立列表可安全摘出末条提问。
+        history_messages = [
+            m for m in normalized_session_messages if not m.get("_partial") and not m.get("_interrupted_by_user")
+        ]
         latest_user_message = ""
         latest_user_timestamp = ""
         params = {}
-        history_messages = normalized_session_messages
 
         if history_messages and history_messages[-1].get("role") == "user":
-            latest_user_message = history_messages[-1].get("content", "")
-            latest_user_timestamp = history_messages[-1].get("timestamp", "")
-            params = history_messages[-1].get("params", {})
-            history_messages = history_messages[:-1]
+            latest = history_messages.pop()
+            latest_user_message = latest.get("content", "")
+            latest_user_timestamp = latest.get("timestamp", "")
+            params = latest.get("params", {})
 
         # 上下文压缩 + S1 工具截断 —— 统一交给 ContextPipeline 的 send stage，
         # cascade 按 order 升序执行、达标即停，逐层记录 stats。

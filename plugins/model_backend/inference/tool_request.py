@@ -226,6 +226,13 @@ class ToolStream:
     def __init__(self):
         self._signatures = {}
 
+    @classmethod
+    def for_session(cls):
+        # 独立会话会固定注册表版本，必须在进入回合前完成首次加载，避免整轮看到空表。
+        for component in ("model_adapters", "transports", "serializers"):
+            extensions_components.warmup_component(component, wait_done=True)
+        return cls()
+
     def complete(self, messages, open_stream, on_text, on_reasoning):
         if self._signatures:
             for message in messages:

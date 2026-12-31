@@ -10,15 +10,13 @@
 """
 
 import ast
-from pathlib import Path
 from types import MethodType, SimpleNamespace
 
 from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 from plugins.qt_frontend.widgets.bottom_input_area import SendableTextEdit
 from plugins.qt_frontend.widgets.conversation.attachment_input_mixin import AttachmentInputMixin
+from tests.main_window_source import method_module, method_node
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-_SRC_PATH = _REPO_ROOT / "plugins" / "qt_frontend" / "main_widget.py"
 
 def _make_host(initial_sid: str = "sid-a"):
     class _Host(SimpleNamespace):
@@ -151,21 +149,6 @@ def test_attachments_are_saved_and_restored_per_session():
     assert host._input_draft_attachments["sid-b"] == ["/tmp/b.png"]
 
 
-def _load_class() -> ast.ClassDef:
-    tree = ast.parse(_SRC_PATH.read_text(encoding="utf-8"), filename=str(_SRC_PATH))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == "OpenAIChatToolWindow":
-            return node
-    raise AssertionError("未找到 OpenAIChatToolWindow")
-
-
-def _get_method(cls: ast.ClassDef, name: str) -> ast.FunctionDef:
-    for node in cls.body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return node
-    raise AssertionError(f"未找到方法 {name}")
-
-
 def _calls_attr(method: ast.FunctionDef, attr: str) -> bool:
     for node in ast.walk(method):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == attr:
@@ -175,9 +158,7 @@ def _calls_attr(method: ast.FunctionDef, attr: str) -> bool:
 
 def test_draft_wiring_in_session_switch_paths():
     """输入框信号已接线，且会话切换/新建路径都会恢复草稿。"""
-    cls = _load_class()
-
-    setup = _get_method(cls, "setup_ui")
+    setup = method_node("setup_ui")
     connected = False
     for node in ast.walk(setup):
         if (
@@ -194,13 +175,13 @@ def test_draft_wiring_in_session_switch_paths():
             break
     assert connected, "setup_ui 必须把 input_area.draftTextChanged 接到 _on_input_draft_text_changed"
 
-    assert _calls_attr(_get_method(cls, "_on_team_archive_requested"), "_reset_after_chat_removal")
+    assert _calls_attr(method_node("_on_team_archive_requested"), "_reset_after_chat_removal")
     for name in (
         "_display_current_session",
         "_create_new_session",
         "_reset_after_chat_removal",
     ):
-        method = _get_method(cls, name)
+        method = method_node(name)
         assert _calls_attr(method, "_restore_input_draft_for_session"), (
             f"{name} 必须恢复目标会话的输入框草稿"
         )
@@ -250,11 +231,9 @@ def test_new_chat_draft_isolated_per_project():
 
 
 def test_input_after_first_send_belongs_to_streaming_session_before_user_is_saved(monkeypatch):
-    from plugins.qt_frontend import main_widget
-
     host = _make_host()
     host._is_streaming = True
-    monkeypatch.setattr(main_widget, "is_session_empty", lambda s: True)
+    monkeypatch.setattr(method_module("_input_draft_key"), "is_session_empty", lambda s: True)
     assert host._input_draft_key(session=SimpleNamespace(session_id="sid-a")) == "sid-a"
     assert host._input_draft_key(session=SimpleNamespace(session_id="sid-b")) == "__draft__:"
     host._is_streaming = False

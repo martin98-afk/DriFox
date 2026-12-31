@@ -99,7 +99,7 @@ def handle_open_session(content: str, ctx: Optional[Dict[str, Any]] = None) -> N
         return
 
     # 若 content 是带 JSON 结构的兼容入参，也能解出 ID 和备援 thread_id
-    thread_id = ""
+    thread_id = token  # 早期投递只有一个纯文本线程 ID。
     label = "子代理"
     if token.startswith("{"):
         try:
@@ -122,7 +122,7 @@ def handle_open_session(content: str, ctx: Optional[Dict[str, Any]] = None) -> N
     cap_fn = globals().get("_caps_for") or _defaults
     data = None
     if manager is not None and hasattr(manager, "get_task_logs"):
-        for cand in [token, thread_id]:
+        for cand in dict.fromkeys((token, thread_id)):
             if not cand:
                 continue
             got = manager.get_task_logs(cand)
@@ -140,6 +140,8 @@ def handle_open_session(content: str, ctx: Optional[Dict[str, Any]] = None) -> N
                 for t in tasks:
                     if str(t.get("thread_id") or "") == thread_id:
                         cand = str(t.get("task_id") or "")
+                        if not cand or cand in (token, thread_id):
+                            continue
                         got = manager.get_task_logs(cand)
                         if got and got.get("found"):
                             data, token = got, cand

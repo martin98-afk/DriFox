@@ -8,6 +8,9 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+REPLAY_REJECTION = "未执行重复调用，请换方案"
+
+
 def require(condition, detail):
     if not condition:
         raise AssertionError(detail)
@@ -15,6 +18,12 @@ def require(condition, detail):
 
 def marker(i):
     return f"payload-{i:06d}-ok"
+
+
+def verify_no_steering(messages):
+    # 当前策略只记录告警，不能把内部纠偏提示冒充用户消息发送给模型或写入历史。
+    history = str(messages)
+    require("loop-policy" not in history and "_turn_steering" not in history, "泄露内部纠偏提示")
 
 
 class Scenario:
@@ -59,7 +68,10 @@ class Scenario:
             else:
                 ids = [m.get("tool_call_id") for m in tools]
                 require(ids == [f"call_{i}" for i in range(n)], "恢复后调用顺序或数量错误")
-            if self.kind != "kill":
+            if self.kind == "kill":
+                for i, result in enumerate(tools):
+                    require(marker(i) in str(result.get("content")), f"恢复后工具内容错位 {i}")
+            else:
                 require("done-781" in history, "恢复后缺失首轮回答")
             self.recovered = True
             return {"content": "resumed-781"}
@@ -68,10 +80,11 @@ class Scenario:
             require(tools and tools[-1].get("tool_call_id") == f"call_{n - 1}", f"缺失工具结果 {n - 1}")
             expected = marker(0 if self.kind == "stall" else n - 1)
             if self.kind == "stall":
-                if n in (3, 5, 8):
-                    require("loop-policy" in str(msgs[-1]), f"缺失第 {n} 轮纠偏提示")
+                verify_no_steering(msgs)
+                require(msgs[-1]["role"] == "tool", f"第 {n} 轮工具结果后混入额外提示")
+                require([m["tool_call_id"] for m in tools] == [f"call_{i}" for i in range(n)], "重放调用错位")
                 if n > 8:
-                    expected = "重复调用未执行"
+                    expected = REPLAY_REJECTION
             require(expected in str(tools[-1]["content"]), f"工具结果内容错误 {n - 1}")
         if (
             self.kind == "fault"

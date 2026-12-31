@@ -208,6 +208,7 @@ def test_same_text_turn_survives_reload_and_previous_turn_removal():
 def test_undo_with_removed_turn_id_leaves_replacement_intact():
     session = SimpleNamespace(session_id="s", messages=[{"role": "user", "content": "继续", "_turn_id": "new"}])
     host = SimpleNamespace(session_manager=Mock(), _current_session_id="s", _truncate_session_from_user_round=Mock())
+    host._withdraw_pending_card = OpenAIChatToolWindow._withdraw_pending_card.__get__(host)
     host.session_manager.get_current_session.return_value = session
     card = SimpleNamespace(role="user", _turn_id="removed", _round_index=0)
     OpenAIChatToolWindow._undo_from_message(host, card)

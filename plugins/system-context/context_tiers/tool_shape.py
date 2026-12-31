@@ -161,7 +161,11 @@ def _render(node: Any, paths: List[str] | None) -> str:
 
     def marker(value: _TextOmit) -> str:
         path = paths[value.index] if paths and value.index < len(paths) else ""
-        return value.template.format(path=path) if path else value.plain
+        if not path:
+            return value.plain
+        # 只替换追加的末尾占位符，工具原文中的花括号必须逐字保留。
+        before, _, after = value.template.rpartition("{path}")
+        return before + path + after
 
     try:
         return json.dumps(node, ensure_ascii=False, separators=(",", ":"), default=marker)

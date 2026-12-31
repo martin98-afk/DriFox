@@ -38,6 +38,26 @@
 - 只有启动时指定的分发根下通过路径校验的插件能发布系统接口。第三方插件写入同名清单不会获得这项权限。已安装扩展的旧 SDK 映射由 `extension_host/loaders/legacy_sdk.py` 在该扩展的模块内提供，范围仅限支持的符号。全局解释器不安装旧包或旧路径别名。使用旧日志接口的已安装插件可读 `LOG_ROUTES` 的不可变副本。它由 `extension_host` 通过清单声明的 `service.foundation:log_routes` 获取，不授予初始化宿主日志的权限。
 - `drifox_zero` 中不登记任何应用的具体业务名称。服务、组件类型、入口、能力目录以及各入口的主线程要求都由清单提供。能力池限制接口的使用范围，无法隔离具有进程内执行权限的恶意代码。
 
+### 随包插件按需发布模块成员
+
+随包插件在 `services/api.py` 中逐项选出要公开的模块成员。下面节选了 `approval_backend` 通过权限管理插件提交的两个接口。实际登记时必须提交清单中声明的全部实现，重复或遗漏都会使本次登记失败。
+
+```python
+def register(services):
+    publish_module = services.local_interfaces(register)
+    publish_module("broker_api", "..interaction.broker", "ApprovalBroker")
+    publish_module(
+        "session_interaction_api",
+        "..interaction.session",
+        "SessionInteraction",
+        internal_build_deny_message="_build_deny_message",
+    )
+```
+
+模块路径必须写成字符串字面量。`.helpers` 指当前插件的 `services/helpers.py`，`..interaction.broker` 从当前插件根查找。引擎根据本次登记事务和已加载的入口核对插件身份，拒绝绝对模块名和超出插件的相对路径。登记函数只能在本次同步回调的线程使用。跨插件依赖仍要在清单中声明并经过能力池。
+
+首次读取时才导入实现。每次读取按白名单查询当前属性，关键字左侧是公开名，右侧是实现成员名。需要创建实例、按平台选择实现或动态读取 `__all__` 时，继续用 `services.interface(action, factory)`。修改接口后，热更新会重新登记当前插件。登记失败时保留原批次，停用插件后旧调用也会失效。
+
 ### 目录事务和异步挂载
 
 同批更新时，目录入口若声明了已经就绪的服务依赖，加载器会在候选表中先执行依赖回调。提交前会重新检查源码、清单、依赖实例和授权。入口抛错时继续提供旧服务，已登记的候选清理动作会执行。应使用 `ctx.effect` 推迟外部动作。尚未就绪的依赖和底层 `pool.inject` 仍按提交后的通知启动。

@@ -26,13 +26,14 @@ class Setting(NamedTuple):
 
 
 def _norm(text):
-    return "".join(text.casefold().split())
+    normalized = "".join(text.casefold().split())
+    return text if normalized == text else normalized
 
 
 def _items(info) -> Iterator[tuple[str, tuple[str, ...], list[str]]]:
     """自定义卡与独立页使用相同的声明。读取失败只影响该面板。"""
     try:
-        items = info.metadata.get("search_items", ())
+        items = (info.metadata or {}).get("search_items", ())
         if callable(items):
             items = items()
         if not isinstance(items, Iterable):
@@ -48,6 +49,8 @@ def _items(info) -> Iterator[tuple[str, tuple[str, ...], list[str]]]:
             keywords = item.get("keywords", ())
             if isinstance(keywords, str):
                 keywords = [keywords]
+            elif not isinstance(keywords, Iterable):
+                keywords = ()
             yield key, tuple(path), [k for k in keywords if isinstance(k, str)]
     except Exception as exc:
         logger.warning(f"[设置搜索] {info.plugin_name} 搜索声明无效: {exc}")
@@ -78,7 +81,7 @@ class SettingsIndex:
 
         custom = {}
         for card in cards:
-            if not card.metadata.get("auto_config_card"):
+            if not (card.metadata or {}).get("auto_config_card"):
                 custom.setdefault(card.plugin_name, []).append(card)
         by_name = {s.plugin_name: s for s in schemas}
         for info in owner._nav_plugins:
@@ -89,10 +92,9 @@ class SettingsIndex:
             aliases = info.manifest.get("keywords")
             tags = [s for s in aliases if isinstance(s, str)] if isinstance(aliases, list) else []
             base = ("插件设置", label)
-            if schema:
-                tags.append(schema.title)
             titles = [p.title for p in panels]
             if schema:
+                tags.append(schema.title)
                 titles.append(schema.title)
             start = len(self._entries)
             self._add(Setting("plugins", base, plugin=name), *tags)
@@ -127,7 +129,8 @@ class SettingsIndex:
                     label_text = field.label or field.key
                     title = _norm(label_text)
                     item = Setting("plugins", (*prefix, label_text), field.key, name, "", "config")
-                    self._entries.append((item, title, f"{title}\n{field.key.casefold()}\n{terms}"))
+                    key = field.key.casefold()
+                    self._entries.append((item, title, field.key if key == field.key else key, terms))
                 if pipeline and not getattr(info, "load_blocked", False):
                     self._add_thresholds(name, label, pipeline)
             if info.manifest.get("capabilities"):
@@ -136,9 +139,15 @@ class SettingsIndex:
             # 先按插件排除整个子树，避免每个按键遍历所有字段。
             rows = self._entries[start:]
             del self._entries[start:]
-            self._plugins.append(
-                (name, (_norm(name), _norm(label)), [_norm(t) for t in titles], "\n".join(row[2] for row in rows), rows)
-            )
+            # 路径和别名可远长于字段名，每个分组只拼一次，字段索引共用同一字符串。
+            parts, common = [], {}
+            for _, title, key, terms in rows:
+                parts.append(title)
+                parts.append(key)
+                common[terms] = None
+            parts.extend(common)
+            text = "\n".join(parts)
+            self._plugins.append((name, (_norm(name), _norm(label)), [_norm(t) for t in titles], text, rows))
         for tab, info in owner._plugin_tab_infos.items():
             path = ("插件与集成", info.title)
             self.nav_terms[tab] = _norm("".join(path) + tab)
@@ -164,13 +173,12 @@ class SettingsIndex:
             group_label = label if len(groups) == 1 else f"{label} · {group}"
             path = ("模型与对话", "上下文", "预算触发", group_label)
             item = Setting("context", (*path, field.label or field.key), f"{name}::{field.key}")
-            terms = "\n".join(_norm(t) for t in (*item.path, item.key))
-            self._thresholds.append((item, _norm(item.title), terms))
+            self._add(item, rows=self._thresholds)
 
-    def _add(self, item, *aliases):
-        title = _norm(item.title)
-        search = "\n".join(_norm(t) for t in (*item.path, item.key, item.plugin, *aliases) if t)
-        self._entries.append((item, title, search))
+    def _add(self, item, *aliases, rows=None):
+        target = self._entries if rows is None else rows
+        search = "\n".join(_norm(t) for t in (*item.path[:-1], item.key, item.plugin, *aliases) if t)
+        target.append((item, _norm(item.title), item.key.casefold(), search))
 
     def candidates(self, words):
         """第一页沿用现有导航优先级，详细结果保留所有候选，包括同名字段。"""
@@ -193,17 +201,26 @@ class SettingsIndex:
         for rows in (self._entries, *groups, self._thresholds):
             # 精确搜索插件时，自己的设置项排在仅说明文字提到它的快捷键之前。
             exact_plugin = bool(rows and rows[0][0].plugin and query in (rows[0][1], rows[0][0].plugin.casefold()))
-            for item, title, search in rows:
-                if title == query or (item.key and item.key.casefold() == query):
+            for item, title, key, terms in rows:
+                if title == query or (key and key == query):
                     rank = 0
                 elif len(words) == 1:
-                    if query not in search:
+                    if query in title:
+                        rank = 1
+                    elif query in key or query in terms:
+                        rank = 3
+                    else:
                         continue
-                    rank = 1 if query in title else 3
-                elif all(w in search for w in words):
-                    rank = 2 if any(w in title for w in words) else 3
                 else:
-                    continue
+                    rank = 3
+                    for word in words:
+                        if word in title:
+                            rank = 2
+                        elif word not in key and word not in terms:
+                            rank = -1
+                            break
+                    if rank < 0:
+                        continue
                 if not item.key and item.section == "auto" and (query == item.plugin.casefold() or query == title):
                     rank = 0
                 elif rank == 3 and not item.key and item.section in ("about", "perms"):

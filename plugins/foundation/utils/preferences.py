@@ -19,8 +19,16 @@ def _items(settings):
     }
 
 
-def _values(items):
-    return {key: deepcopy(item.serialize()) for key, item in items.items()}
+def _values(items, baseline=None):
+    """初始快照完整复制。后续只复制已同步且发生变更的项，避免每次切模型都复制整个目录。"""
+    values = {}
+    for key, item in items.items():
+        if baseline is not None and key not in baseline:
+            continue
+        value = item.serialize()
+        if baseline is None or value != baseline[key]:
+            values[key] = deepcopy(value)
+    return values
 
 
 class _Owner:
@@ -45,8 +53,7 @@ class _Owner:
 
     def publish(self, items=None):
         with self.lock:
-            values = _values(items or self.items)
-            delta = {key: value for key, value in values.items() if self.values[key] != value}
+            delta = _values(items or self.items, self.values)
             if not delta:
                 return
             self.values.update(delta)
@@ -55,8 +62,9 @@ class _Owner:
             try:
                 self.notify(self.version, delta)
             except ConnectionError, OSError, PermissionError, RuntimeError:
-                self.settings._owner = None
-                logger.debug("[Settings] 执行进程已断开，停止配置通知")
+                if self.settings._owner is self:
+                    self.settings._owner = None
+                    logger.debug("[Settings] 执行进程已断开，停止配置通知")
 
     def snapshot(self):
         with self.lock:
@@ -103,7 +111,10 @@ def open_owner(notify):
 
 
 class _Replica:
-    def __init__(self):
+    def __init__(self, settings):
+        self.settings = settings
+        self.items = _items(settings)
+        self.remote = {}
         self.revisions = {}
         self.base = {}
         self.lock = RLock()
@@ -127,11 +138,8 @@ class _Replica:
 
     def save(self):
         with self.lock:
-            patch = {
-                key: (self.revisions[key], value)
-                for key, value in _values(self.items).items()
-                if key in self.base and self.base[key] != value
-            }
+            changes = _values(self.items, self.base)
+            patch = {key: (self.revisions[key], value) for key, value in changes.items()}
         if patch:
             self.apply(*self.remote["commit"](patch), full=True)
 
@@ -140,12 +148,10 @@ def bind_worker(connect):
     from .app_paths import get_app_data_dir
     from .config import Settings, config_items
 
-    replica = _Replica()
     settings = Settings._instance or Settings()
     settings.file = get_app_data_dir() / "app.config"
+    replica = _Replica(settings)
     settings._replica = replica
-    replica.settings = settings
-    replica.items = _items(settings)
     replica.remote = connect(notification(replica.apply))
     app_state._submit = replica.remote["state"]
     replica.apply(*replica.remote["initial"], full=True)

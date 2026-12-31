@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.widgets.card_skeleton_source import skeleton_source
+
 _WIDGETS = Path(__file__).resolve().parents[2] / "plugins" / "qt_frontend" / "widgets"
 
 
@@ -76,7 +78,7 @@ def test_markdown_path_propagates_failure():
 
 
 def _header_js() -> str:
-    src = _src("card_viewers.py")
+    src = skeleton_source()
     start = src.index("function _updateToolSectionHeader()")
     end = src.index("自动展开：流式时有新工具且当前折叠", start)
     return src[start:end]

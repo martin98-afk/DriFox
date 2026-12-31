@@ -11,92 +11,27 @@ from .command_safety import _extract_cmd_name
 from .process_job import ProcessJob
 
 
-def _smart_decode(data: bytes, command: str = "") -> str:
-    """
-    智能解码：根据命令类型选择正确的编码
+_UTF8_TOOLS = frozenset(
+    "git npm yarn pnpm node deno bun python python3 pip uv cargo rustc go java javac mvn gradle docker "
+    "kubectl helm terraform curl wget gh aws gcloud az ruby gem php composer lua perl R julia ruff mypy "
+    "pytest eslint tsc flutter dart swift make cmake ninja meson npx pip3 pipx".split()
+)
 
-    Windows 平台编码规则:
-    - Git/npm/Node 等现代工具: 输出 UTF-8
-    - Windows 原生命令 (dir, type 等): 输出 GBK/CP936
-    - 带管道的命令: 可能是混合编码，用 errors='replace' 容错
-    """
+
+def _smart_decode(data: bytes, command: str = "") -> str:
+    """优先 UTF-8，Windows 原生命令的非文本输出按 GBK 容错。"""
     if not data:
         return ""
-
-    # 常见现代工具（输出 UTF-8）
-    UTF8_TOOLS = frozenset(
-        {
-            "git",
-            "npm",
-            "yarn",
-            "pnpm",
-            "node",
-            "deno",
-            "bun",
-            "python",
-            "python3",
-            "pip",
-            "uv",
-            "cargo",
-            "rustc",
-            "go",
-            "java",
-            "javac",
-            "mvn",
-            "gradle",
-            "docker",
-            "kubectl",
-            "helm",
-            "terraform",
-            "curl",
-            "wget",
-            "gh",
-            "aws",
-            "gcloud",
-            "az",
-            "ruby",
-            "gem",
-            "php",
-            "composer",
-            "lua",
-            "perl",
-            "R",
-            "julia",
-            "ruff",
-            "mypy",
-            "pytest",
-            "eslint",
-            "tsc",
-            "flutter",
-            "dart",
-            "swift",
-            "make",
-            "cmake",
-            "ninja",
-            "meson",
-            "npx",
-            "pip3",
-            "pipx",
-        }
-    )
-
-    cmd_name = _extract_cmd_name(command)
-    is_utf8_tool = cmd_name is not None and cmd_name in UTF8_TOOLS
-
-    if is_utf8_tool:
-        try:
-            return data.decode("utf-8")
-        except UnicodeDecodeError:
-            return data.decode("gbk", errors="replace")
-
     try:
         decoded = data.decode("utf-8")
-        printable_ratio = sum(c.isprintable() or c.isspace() for c in decoded) / max(len(decoded), 1)
-        if printable_ratio > 0.8:
-            return decoded
     except UnicodeDecodeError:
-        pass
+        return data.decode("gbk", errors="replace")
 
+    # ASCII 在两种编码中相同，无需解析命令或逐字符估算可打印比例。
+    if decoded.isascii() or _extract_cmd_name(command) in _UTF8_TOOLS or decoded.isprintable():
+        return decoded
+    if sum(c.isprintable() or c.isspace() for c in decoded) / len(decoded) > 0.8:
+        return decoded
     return data.decode("gbk", errors="replace")
 
 

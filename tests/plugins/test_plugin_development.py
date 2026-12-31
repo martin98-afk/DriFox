@@ -177,13 +177,19 @@ def test_contract_matches_provider_and_types_do_not_treat_declarations_as_regist
     assert info["contract"]["signature"].startswith("(*, port")
     declared = cli(tmp_path, "inspect", "session.command")
     protocol = session_state(None, None)(query="protocol")
+    assert isinstance(protocol, dict) and isinstance(protocol["commands"], list)
     assert declared["contract"]["version"] == protocol["version"]
     assert declared["contract"]["actions"] == protocol["commands"]
+    assert set(declared["contract"]["examples"]) == set(protocol["commands"])
+    state = cli(tmp_path, "inspect", "session.state")["contract"]
+    assert "excerpt" in state["queries"] and set(state["examples"]) == set(state["queries"])
     desktop = cli(tmp_path, "capabilities", "window.list", "--surface", "ui")
     assert desktop["items"][0]["modes"] == ["desktop", "ui-preview", "zero-desktop"]
     python = run(tmp_path, "cli.py", "plugin", "types").stdout
     compile(python, "generated.py", "exec")
     typescript = run(tmp_path, "cli.py", "plugin", "types", "--lang", "typescript").stdout
+    for item in [*protocol["commands"], *state["queries"]]:
+        assert json.dumps(item) in python and json.dumps(item) in typescript
     for value in (cid, "session.command", "SessionCommandAction", "SessionStateQuery", "pool_for"):
         assert value in python and value in typescript
 
@@ -315,11 +321,11 @@ def test_generated_tool_activates_service_only_on_first_call(plugin_reload_host,
     try:
         assert host._do_single_reload(service.name, "services")["services"]
         assert host._do_single_reload(client.name, "tools")["tools"]
-        worker = registry._service_scopes[service.name].worker
-        assert worker._settled.wait(5)
+        worker = getattr(registry._service_scopes[service.name], "worker", None)
+        assert worker is not None and worker._settled.wait(5)
         assert not worker.snapshot()["starts"]
         action = tool_registry.get(name)
-        assert action.danger == "dangerous"
+        assert action is not None and action.impl is not None and action.danger == "dangerous"
         with ThreadPoolExecutor(1) as executor:
             first = executor.submit(action.impl, {}).result(8)
             assert first.success and json.loads(first.content) == "pong", (

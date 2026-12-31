@@ -28,7 +28,7 @@ from copy import deepcopy
 from functools import lru_cache
 from hashlib import md5
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional
 
 import yaml
 from loguru import logger
@@ -87,7 +87,7 @@ class FunctionCommandHandlers:
 _CACHE_VERSION = 6
 _cache_disabled = False  # 调试用，设为 True 跳过缓存
 
-# 上一次成功重载时的源文件签名（(path, mtime) 列表的 md5）。
+# 按加载顺序记录上一次成功重载时的命令和智能体文件版本。
 # 仅供 reload_all_commands(only_if_changed=True) 的“没变就不重扫”短路用；
 # None 表示本进程还没成功扫过一次。
 _last_source_key: Optional[str] = None
@@ -106,31 +106,29 @@ def _get_cache_file() -> Path:
     return _get_cache_dir() / "commands_cache.json"
 
 
-def _collect_all_source_files(command_files: list[Path], agent_files: list[Path]) -> List[Tuple[str, float]]:
-    """签名与本轮加载复用同一批文件，避免两次遍历插件目录得到不同结果。"""
-    files: List[Tuple[str, float]] = []
-    seen: set[str] = set()
-    for src in (*command_files, *agent_files):
-        abspath = str(src.resolve())
-        if abspath in seen:
-            continue
-        seen.add(abspath)
-        try:
-            mtime = src.stat().st_mtime
-        except OSError:
-            mtime = 0
-        files.append((abspath, mtime))
+def _source_file_version(path: Path) -> tuple[int, ...]:
+    # 编辑器和插件安装器可保留原修改时间。同名替换还要比较文件身份。
+    stamp = path.stat()
+    return stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns
 
-    files.sort(key=lambda x: x[0])  # 稳定排序保证一致性
+
+def _collect_all_source_files(command_files: list[Path], agent_files: list[Path]):
+    """同名命令按加载次序覆盖。保留逻辑路径、类别和优先级，不能排序或按真实路径去重。"""
+    files = []
+    for kind, sources in (("command", command_files), ("agent", agent_files)):
+        for path in sources:
+            try:
+                version = _source_file_version(path)
+            except OSError:
+                version = ()
+            files.append((kind, str(path.absolute()), version))
     return files
 
 
-def _compute_cache_key(files: List[Tuple[str, float]]) -> str:
-    """根据文件路径和修改时间计算缓存 key"""
-    h = md5()
-    h.update(str(_CACHE_VERSION).encode())
-    for path, mtime in files:
-        h.update(f"{path}:{mtime}\n".encode())
+def _compute_cache_key(files: list[tuple[str, str, tuple[int, ...]]]) -> str:
+    h = md5(str(_CACHE_VERSION).encode())
+    for item in files:
+        h.update(repr(item).encode("utf-8"))
     return h.hexdigest()
 
 
@@ -143,9 +141,9 @@ def _try_load_cache(key: str) -> Optional[dict]:
         return None
     try:
         data = json.loads(cache_file.read_text(encoding="utf-8"))
-        if data.get("cache_key") == key:
+        if isinstance(data, dict) and data.get("cache_key") == key:
             return data
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):
         pass
     return None
 
@@ -170,60 +168,31 @@ def _save_cache(key: str, commands: list, agents: list):
 
 
 def _serialize_params(params: list) -> list:
-    """将 CommandParameter 列表序列化为可 JSON 序列化的 dict 列表"""
+    """命令参数与旧版字典参数统一写入缓存。"""
     result = []
-    for p in params:
-        if hasattr(p, "name"):
-            result.append(
-                {
-                    "name": p.name,
-                    "description": getattr(p, "description", ""),
-                    "param_type": getattr(p, "param_type", "flag"),
-                    "required": getattr(p, "required", False),
-                    "mutex_group": getattr(p, "mutex_group", ""),
-                    "value_options": list(getattr(p, "value_options", []) or []),
-                }
-            )
-        elif isinstance(p, dict):
-            result.append(
-                {
-                    "name": p.get("name", ""),
-                    "description": p.get("description", ""),
-                    "param_type": p.get("param_type", "flag"),
-                    "required": p.get("required", False),
-                    "mutex_group": p.get("mutex_group", ""),
-                    "value_options": list(p.get("value_options", []) or []),
-                }
-            )
+    for param in params:
+        if isinstance(param, CommandParameter):
+            data = vars(param)
+        elif isinstance(param, dict):
+            data = param
         else:
-            result.append(
-                {
-                    "name": str(p),
-                    "description": "",
-                    "param_type": "flag",
-                    "required": False,
-                    "mutex_group": "",
-                    "value_options": [],
-                }
-            )
+            data = {"name": str(param)}
+        result.append(
+            {
+                "name": data.get("name", ""),
+                "description": data.get("description", ""),
+                "param_type": data.get("param_type", "flag"),
+                "required": data.get("required", False),
+                "mutex_group": data.get("mutex_group", ""),
+                "value_options": list(data.get("value_options") or []),
+            }
+        )
     return result
 
 
 def _deserialize_params(params: list) -> list:
-    """从 JSON 反序列化 CommandParameter 列表"""
-    result = []
-    for p in params:
-        result.append(
-            CommandParameter(
-                name=p.get("name", ""),
-                description=p.get("description", ""),
-                param_type=p.get("param_type", "flag"),
-                required=p.get("required", False),
-                mutex_group=p.get("mutex_group", ""),
-                value_options=p.get("value_options", []),
-            )
-        )
-    return result
+    """缺失的可选字段使用 CommandParameter 默认值，异常记录交上层重建。"""
+    return [CommandParameter(**data) for data in params]
 
 
 def _register_from_cached_commands(cmd_mgr: CommandManager, cached_commands: list) -> int:
@@ -245,38 +214,39 @@ def _register_from_cached_commands(cmd_mgr: CommandManager, cached_commands: lis
     return count
 
 
+def _agent_command_enabled(source: str, name: str) -> bool:
+    """缓存回灌和增量注册都要复核当前启停状态。"""
+    if not source.startswith("plugin:"):
+        return True
+    try:
+        from ...dependencies import extensions_components
+
+        return extensions_components.is_item_enabled(source.removeprefix("plugin:"), "agents", name)
+    except Exception as e:
+        logger.warning(f"[BuiltinCommands] 细项启停检查失败，默认注册 /{name}: {e}")
+        return True
+
+
+def _enabled_agent_files(files: list[Path]) -> list[Path]:
+    # 文件签名必须随细项启停而变化，防止停用期间生成的缓存遗漏已恢复的命令。
+    return [path for path in files if _agent_command_enabled(_plugin_name_of_md(path), path.stem)]
+
+
 def _register_from_cached_agents(cmd_mgr: CommandManager, cached_agents: list) -> int:
     """从缓存数据注册智能体命令，返回注册数"""
-    # D10 细项过滤：缓存条目是「注册时刻」的快照，细项停用不 touch 文件、
-    # 不 bump 缓存版本 → 重启缓存命中会把已停用的 /agent 命令复活。
-    # 注册前按缓存自带的 source 复核禁用集（与实时解析路径对齐）。
-    from ...dependencies import extensions_components
-
-    agent_params = [
-        CommandParameter("--subagent", "启动子代理任务（触发 detail 模式）", required=False),
-        CommandParameter("--with-context", "传递当前会话历史给子代理", required=False),
-        CommandParameter(
-            "--model=", "覆盖模型/供应商，支持: 模型名 / 供应商名 / 供应商:模型名", param_type="value", required=False
-        ),
-        CommandParameter("<task-desc>", "子代理任务描述", param_type="positional", required=False),
-    ]
     count = 0
     for ag in cached_agents:
         source = ag.get("source", "")
-        if source.startswith("plugin:"):
-            try:
-                if not extensions_components.is_item_enabled(source[len("plugin:") :], "agents", ag["name"]):
-                    logger.debug(f"[BuiltinCommands] Skip disabled agent command from cache: /{ag['name']}")
-                    continue
-            except Exception as e:
-                logger.warning(f"[BuiltinCommands] 缓存注册细项检查失败，默认注册 /{ag['name']}: {e}")
+        if not _agent_command_enabled(source, ag["name"]):
+            continue
         cmd_mgr.register(
             name=ag["name"],
             command_type=CommandType.AGENT,
             description=ag.get("description", ""),
             prompt_text=ag.get("prompt_text", ""),
-            parameters=agent_params,
+            parameters=agent_params_shared(),
             source=source,
+            from_agent_file=True,
         )
         count += 1
     return count
@@ -413,37 +383,31 @@ def _load_frontmatter(source: str):
     return deepcopy(_parse_frontmatter(source))
 
 
+def _read_definition(path: Path):
+    """命令和智能体共用 Markdown 读取规则。只认独占一行的 frontmatter 边界。"""
+    content = path.read_text(encoding="utf-8")
+    if not content.startswith("---"):
+        return None
+    lines = content.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            meta = _load_frontmatter("\n".join(lines[1:i]))
+            if not meta:
+                return None
+            body = "\n".join(lines[i + 1 :]).strip()
+            return meta, _generate_tool_restriction_text(meta) + body
+    return None
+
+
 def _load_command_file(file_path: Path) -> Optional[Dict[str, Any]]:
     """加载单个命令文件"""
     try:
-        content = file_path.read_text(encoding="utf-8")
-
-        if not content.startswith("---"):
+        definition = _read_definition(file_path)
+        if definition is None:
             return None
-
-        # 按行分割 frontmatter，只认「行首的 ---」
-        # ⚠️ content.split("---", 2) 会误匹配 markdown 表格中的 |---|
-        lines = content.splitlines()
-        if len(lines) < 2 or lines[0].strip() != "---":
-            return None
-        close_idx = None
-        for i in range(1, len(lines)):
-            if lines[i].strip() == "---":
-                close_idx = i
-                break
-        if close_idx is None:
-            return None
-
-        frontmatter = "\n".join(lines[1:close_idx])
-        body = "\n".join(lines[close_idx + 1 :]).strip()
-
-        meta = _load_frontmatter(frontmatter)
-        if not meta:
-            return None
-
-        # 生成工具限制说明（有 tools/permission 限制时追加到提示词第一行）
-        restriction_text = _generate_tool_restriction_text(meta)
-        enhanced_body = restriction_text + body if restriction_text else body
+        meta, enhanced_body = definition
 
         # 统一解析参数：优先级 parameters > argument-hint（dict）
         raw_params = meta.get("parameters")
@@ -505,184 +469,91 @@ def commands_registered() -> bool:
     return _registered
 
 
-def register_all_commands():
-    """注册所有内置命令：动态加载 各插件的 commands/ 目录 + agents 目录智能体
+def _replace_commands(command_files, agent_files, cache_key: str, *, read_cache: bool):
+    """启动和完整重载共用注册、缓存及 UI 命令恢复路径。"""
+    global _registered, _last_source_key
 
-    支持缓存加速：首次启动时解析所有 .md 文件并缓存结果，
-    后续启动若文件未变更则直接加载缓存，避免重复 YAML 解析和文件 IO。
-    """
-    global _registered
-    if _registered:
-        return
+    manager = CommandManager.get_instance()
+    _registered = False
+    for name in manager.get_command_names():
+        manager.unregister(name)
 
-    cmd_mgr = CommandManager.get_instance()
-
-    # 首次注册前清空（确保干净状态）
-    for name in list(cmd_mgr.get_command_names()):
-        cmd_mgr.unregister(name)
-
-    # ---- 尝试从缓存加载 ----
-    command_files, agent_files = _get_command_sources(), _get_agent_files()
-    source_files = _collect_all_source_files(command_files, agent_files)
-    cache_key = _compute_cache_key(source_files)
-    cached = _try_load_cache(cache_key)
-
+    complete = True
+    cached = _try_load_cache(cache_key) if read_cache else None
     if cached is not None:
-        # 缓存命中：直接注册，跳过文件解析
-        cmd_count = _register_from_cached_commands(cmd_mgr, cached.get("commands", []))
-        agent_count = _register_from_cached_agents(cmd_mgr, cached.get("agents", []))
-        logger.info(f"[BuiltinCommands] 缓存命中，注册 {cmd_count} 命令 + {agent_count} 智能体")
-        # 🛡️ 防御：缓存返回 0 命令时忽略缓存（如 PluginManager 未初始化时写入的空缓存）
-        # 重新走完整解析路径以重建正确的缓存
-        if cmd_count == 0 and agent_count == 0:
-            logger.warning("[BuiltinCommands] 缓存包含 0 命令/0 智能体，忽略缓存，重新解析")
-            # 先清掉刚刚注册的 0 条命令
-            for name in list(cmd_mgr.get_command_names()):
-                cmd_mgr.unregister(name)
+        try:
+            if len(cached["commands"]) != len(command_files) or len(cached["agents"]) != len(agent_files):
+                raise ValueError("命令或智能体缓存与启用文件不一致")
+            count = _register_from_cached_commands(manager, cached["commands"])
+            agent_count = _register_from_cached_agents(manager, cached["agents"])
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            # 损坏的缓存可能已经注册部分旧命令，重新扫源文件前先清空。
+            logger.warning(f"[BuiltinCommands] 命令缓存无效，重新加载: {e}")
+            for name in manager.get_command_names():
+                manager.unregister(name)
+            cached = None
         else:
-            # 🛡️ 恢复 UI 插件命令（register_all_commands 清空了所有命令）
-            event_bus().publish("command.definitions.changed")
-            _registered = True
-            return
+            if count or agent_count:
+                logger.info(f"[BuiltinCommands] 缓存命中，注册 {count} 命令 + {agent_count} 智能体")
+            else:
+                # 插件管理器尚未就绪时可能生成空缓存。
+                cached = None
 
-    # ---- 缓存未命中：逐文件解析 ----
-    t0 = time.perf_counter()
-    commands = _load_commands_from_plugins(cmd_mgr, command_files)
-    agents = _register_builtin_agents_as_commands(cmd_mgr, agent_files)
-    elapsed = time.perf_counter() - t0
+    if cached is None:
+        start = time.perf_counter()
+        commands = _load_commands_from_plugins(manager, command_files)
+        agents = _register_builtin_agents_as_commands(manager, agent_files)
+        elapsed = (time.perf_counter() - start) * 1000
+        logger.info(f"[BuiltinCommands] 解析注册完成: {len(commands)} 命令 + {len(agents)} 智能体 ({elapsed:.0f}ms)")
+        # 暂时不可读的文件下次仍要重试，不能把缺项列表当作完整缓存。
+        complete = len(commands) == len(command_files) and len(agents) == len(agent_files)
+        if complete:
+            serialized = [{**cmd, "parameters": _serialize_params(cmd.get("parameters", []))} for cmd in commands]
+            _save_cache(cache_key, serialized, agents)
 
-    logger.info(f"[BuiltinCommands] 解析注册完成: {len(commands)} 命令 + {len(agents)} 智能体 ({elapsed * 1000:.0f}ms)")
-
-    # ---- 写回缓存 ----
-    serialized_commands = []
-    for cmd in commands:
-        serialized_commands.append(
-            {
-                "name": cmd["name"],
-                "type": cmd["type"],
-                "description": cmd.get("description", ""),
-                "argument_hint": cmd.get("argument_hint", ""),
-                "prompt_text": cmd.get("prompt_text", ""),
-                "parameters": _serialize_params(cmd.get("parameters", [])),
-                "shortcut": cmd.get("shortcut", ""),
-                "prompt_sections": cmd.get("prompt_sections", {}),
-                "source": cmd.get("source", ""),
-            }
-        )
-    serialized_agents = []
-    for ag in agents:
-        serialized_agents.append(
-            {
-                "name": ag["name"],
-                "description": ag.get("description", ""),
-                "prompt_text": ag.get("prompt_text", ""),
-                "source": ag.get("source", ""),
-            }
-        )
-    _save_cache(cache_key, serialized_commands, serialized_agents)
-
-    # 🛡️ 恢复 UI 插件命令
     event_bus().publish("command.definitions.changed")
-
+    _last_source_key = cache_key if complete else None
     _registered = True
 
 
-# 重载防抖：500ms 内重复调用跳过（避免前端手动触发 + 后端 watcher 重复加载）
+def register_all_commands():
+    """首次注册内置命令与智能体，优先使用与本次扫描匹配的缓存。"""
+    if _registered:
+        return
+    command_files, agent_files = _get_command_sources(), _enabled_agent_files(_get_agent_files())
+    cache_key = _compute_cache_key(_collect_all_source_files(command_files, agent_files))
+    _replace_commands(command_files, agent_files, cache_key, read_cache=True)
+
+
+# 防止前端手动重载和后端 watcher 重复注册同一批定义。
 _last_reload_time: float = 0.0
 _RELOAD_DEBOUNCE_MS: float = 500.0
 
 
 def reload_all_commands(only_if_changed: bool = False) -> bool:
-    """强制重新加载所有内置命令（重置 _registered 标志，用于运行时重载）
+    """重新解析内置命令。切换历史时可按文件签名跳过未变化的定义。"""
+    global _last_reload_time
 
-    内置 500ms 防抖：短时间内重复调用跳过，避免 shortcut-manager 手动触发
-    与 backend watcher 异步热更新叠加导致重复加载。
-
-    Args:
-        only_if_changed: True 时，若命令/智能体源文件签名（路径+mtime）与上次
-            成功重载时一致，直接返回 False 不重扫。用于「加载历史会话」这类
-            与命令定义无关的路径——那里每次切会话都全量重解析 60+ .md + 写缓存，
-            实测 30~150ms 白花在主线程。插件装载/热重载路径必须保持默认 False。
-
-    Returns:
-        True = 真的重载了；False = 防抖/签名未变/无源文件而跳过。
-    """
-    global _registered, _last_reload_time, _last_source_key
-
-    now = time.time() * 1000
-    if now - _last_reload_time < _RELOAD_DEBOUNCE_MS:
-        logger.debug(f"[BuiltinCommands] 防抖跳过 reload_all_commands（距上次 {(now - _last_reload_time):.0f}ms）")
+    now = time.monotonic() * 1000
+    if _last_reload_time and now - _last_reload_time < _RELOAD_DEBOUNCE_MS:
         return False
-    _last_reload_time = now
 
-    _registered = False
-
-    cmd_mgr = CommandManager.get_instance()
-
-    # 🛡️ 0 条防御（review C4）：源文件为空（如 PluginManager 未初始化、
-    # 插件目录暂不可用）时不清空现有命令，避免注册表被清成空。
-    # 对齐 register_all_commands 的 0 条防御语义。
     command_files, agent_files = _get_command_sources(), _get_agent_files()
-    source_files = _collect_all_source_files(command_files, agent_files)
-    if not source_files:
+    if not command_files and not agent_files:
+        # 只保护插件暂不可用的情况。用户停用最后一个智能体时仍需清空命令。
         logger.warning("[BuiltinCommands] reload_all_commands: 无命令/智能体源文件，跳过重载")
-        _registered = True
         return False
 
-    # 按需短路：源文件（路径+mtime）没变就不重扫（调用方要求“脏了才重载”时）
-    cache_key = _compute_cache_key(source_files)
-    if only_if_changed and _last_source_key == cache_key:
-        logger.debug("[BuiltinCommands] 源文件签名未变，跳过 reload_all_commands")
-        _registered = True
+    agent_files = _enabled_agent_files(agent_files)
+    cache_key = _compute_cache_key(_collect_all_source_files(command_files, agent_files))
+    if only_if_changed and _registered and _last_source_key == cache_key:
         return False
 
-    # 清空旧命令
-    for name in list(cmd_mgr.get_command_names()):
-        cmd_mgr.unregister(name)
-
-    # 重新注册（重新解析 + 更新缓存）
-    t0 = time.perf_counter()
-    commands = _load_commands_from_plugins(cmd_mgr, command_files)
-    agents = _register_builtin_agents_as_commands(cmd_mgr, agent_files)
-    elapsed = time.perf_counter() - t0
-
-    logger.info(f"[BuiltinCommands] Reloaded {len(commands)} commands + {len(agents)} agents ({elapsed * 1000:.0f}ms)")
-
-    serialized_commands = []
-    for cmd in commands:
-        serialized_commands.append(
-            {
-                "name": cmd["name"],
-                "type": cmd["type"],
-                "description": cmd.get("description", ""),
-                "argument_hint": cmd.get("argument_hint", ""),
-                "prompt_text": cmd.get("prompt_text", ""),
-                "parameters": _serialize_params(cmd.get("parameters", [])),
-                "shortcut": cmd.get("shortcut", ""),
-                "prompt_sections": cmd.get("prompt_sections", {}),
-                "source": cmd.get("source", ""),
-            }
-        )
-    serialized_agents = []
-    for ag in agents:
-        serialized_agents.append(
-            {
-                "name": ag["name"],
-                "description": ag.get("description", ""),
-                "prompt_text": ag.get("prompt_text", ""),
-                "source": ag.get("source", ""),
-            }
-        )
-    _save_cache(cache_key, serialized_commands, serialized_agents)
-
-    # 🛡️ 恢复 UI 插件命令（reload 会清空所有命令，UI 插件使用独立注册表）
-    event_bus().publish("command.definitions.changed")
-
-    _registered = True
-
-    # 记下本次成功的源文件签名，供 only_if_changed 下次短路判定
-    _last_source_key = cache_key
-
+    # 无变化的会话切换不能阻止随后真正的插件更新。
+    _last_reload_time = now
+    _replace_commands(command_files, agent_files, cache_key, read_cache=False)
+    if _last_source_key is None:
+        _last_reload_time = 0.0
     _rebind_command_shortcuts()
     return True
 
@@ -696,7 +567,7 @@ def reload_agent_commands() -> int:
 
     与 reload_all_commands 的区别：
     - 不清空 CommandManager 中已有的 function/prompt 等其他类型命令
-    - 只移除并重新注册 AGENT 类型命令（agent 源文件即 /agent_name 命令）
+    - 只移除并重新注册 agents/ 来源的命令，保留 commands/ 中声明 type: agent 的命令
 
     用于插件 agents 目录变更后的局部重载：保证新增 agent 的 /xxx 命令立即可用，
     同时不影响其他插件的命令。
@@ -704,22 +575,21 @@ def reload_agent_commands() -> int:
     Returns:
         已注册的 agent 命令数量
     """
+    global _last_source_key
     cmd_mgr = CommandManager.get_instance()
 
-    # 1. 只移除 AGENT 类型的命令（其余类型原样保留）
-    for name in list(cmd_mgr._commands.keys()):
-        entries = cmd_mgr._commands[name]
-        entries.pop(CommandType.AGENT, None)
-        if not entries:
-            del cmd_mgr._commands[name]
+    for name in cmd_mgr.get_command_names():
+        cmd_mgr.unregister_typed(name, CommandType.AGENT, agent_files_only=True)
 
-    # 2. 重新注册所有 agent 命令（覆盖/更新，含新增）
     t0 = time.perf_counter()
-    agents = _register_builtin_agents_as_commands(cmd_mgr)
+    agent_files = _enabled_agent_files(_get_agent_files())
+    agents = _register_builtin_agents_as_commands(cmd_mgr, agent_files)
+    if not agent_files or len(agents) != len(agent_files):
+        _last_source_key = None
     elapsed = time.perf_counter() - t0
     logger.info(f"[BuiltinCommands] Reloaded {len(agents)} agent commands ({elapsed * 1000:.0f}ms)")
 
-    # 3. 重建快捷键绑定（agent 命令删除后旧 QShortcut 需移除；无 agent 时无副作用）
+    # 重建快捷键绑定（agent 命令删除后旧 QShortcut 需移除；无 agent 时无副作用）
     _rebind_command_shortcuts()
 
     return len(agents)
@@ -740,25 +610,16 @@ def set_agent_command_enabled(agent_name: str, plugin_name: str, enabled: bool) 
         是否成功处理
     """
     cmd_mgr = CommandManager.get_instance()
+    source = f"plugin:{plugin_name}"
     if not enabled:
-        removed = cmd_mgr.unregister_typed(agent_name, CommandType.AGENT)
-        logger.debug(f"[BuiltinCommands] Unregistered agent command: /{agent_name}")
-        return removed
+        return cmd_mgr.unregister_typed(agent_name, CommandType.AGENT, source=source, agent_files_only=True)
 
-    # 启用方向：细项状态复核（组件级停用时明确拒绝，不靠调用方保证）
-    try:
-        from ...dependencies import extensions_components
-
-        if not extensions_components.is_item_enabled(plugin_name, "agents", agent_name):
-            logger.debug(f"[BuiltinCommands] /{agent_name} 细项仍处停用态，跳过注册")
-            return False
-    except Exception as e:
-        logger.warning(f"[BuiltinCommands] 细项启停检查失败，默认注册 /{agent_name}: {e}")
+    if not _agent_command_enabled(source, agent_name):
+        return False
 
     for md_file in _get_agent_files():
-        if md_file.stem != agent_name:
-            continue
-        return _register_one_agent_command(cmd_mgr, md_file) is not None
+        if md_file.stem == agent_name and _plugin_name_of_md(md_file) == source:
+            return _register_one_agent_command(cmd_mgr, md_file) is not None
     logger.warning(f"[BuiltinCommands] 启用 /{agent_name} 失败：未在插件 agents 目录找到对应文件")
     return False
 
@@ -776,37 +637,26 @@ def reload_plugin_commands(plugin_name: str) -> int:
     Returns:
         该插件重新注册的命令数。
     """
+    global _last_source_key
+    from ...dependencies import extensions_manager
+
     cmd_mgr = CommandManager.get_instance()
     source = f"plugin:{plugin_name}"
+    pm = extensions_manager()
+    ready = pm.is_initialized()
+    cmd_files = pm.get_command_files_for_plugin(plugin_name) if ready else []
 
-    # 1. 只摘该 source 的条目（同名其他来源保留）
-    removed = cmd_mgr.unregister_source(source)
+    # 命令目录单独变化时保留同插件 agents/ 目录的定义，插件卸载时则一并清理。
+    keep_agents = bool(cmd_files) or (ready and pm.has_plugin(plugin_name) and pm.is_enabled(plugin_name))
+    removed = cmd_mgr.unregister_source(source, keep_agent_files=keep_agents)
     if removed:
         logger.info(f"[BuiltinCommands] 精准卸载插件命令 {sorted(removed)} ({plugin_name})")
 
-    # 2. 只扫该插件的命令文件重注册
-    from ...dependencies import extensions_manager
+    count = len(_load_commands_from_plugins(cmd_mgr, cmd_files, source=source))
+    if count != len(cmd_files) or (removed and not cmd_files):
+        _last_source_key = None
 
-    pm = extensions_manager()
-    cmd_files = pm.get_command_files_for_plugin(plugin_name) if pm.is_initialized() else []
-    count = 0
-    for md_file in cmd_files:
-        cmd = _load_command_file(md_file)
-        if cmd:
-            cmd_mgr.register(
-                name=cmd["name"],
-                command_type=_parse_command_type(cmd["type"]),
-                description=cmd["description"],
-                argument_hint=cmd["argument_hint"],
-                prompt_text=cmd["prompt_text"],
-                parameters=cmd.get("parameters", []),
-                shortcut=cmd.get("shortcut", ""),
-                prompt_sections=cmd.get("prompt_sections", {}),
-                source=source,
-            )
-            count += 1
-
-    # 3. 局部重载也需同步快捷键（该插件命令的 shortcut 增删）
+    # 局部重载也需同步快捷键（该插件命令的 shortcut 增删）
     _rebind_command_shortcuts()
 
     logger.info(f"[BuiltinCommands] 精准重载插件命令: {plugin_name} → {count} 条")
@@ -836,6 +686,7 @@ def _plugin_name_of_md(md_path) -> str:
         return f"plugin:{parts[-3]}"
     return ""
 
+
 def _get_command_sources() -> list:
     """获取命令文件源列表"""
     from ...dependencies import extensions_manager
@@ -862,7 +713,9 @@ def _get_agent_files() -> list:
     return []
 
 
-def _load_commands_from_plugins(cmd_mgr: CommandManager, cmd_files: list[Path] | None = None) -> list:
+def _load_commands_from_plugins(
+    cmd_mgr: CommandManager, cmd_files: list[Path] | None = None, *, source: str | None = None
+) -> list:
     """加载所有命令文件到 CommandManager"""
     if cmd_files is None:
         cmd_files = _get_command_sources()
@@ -870,7 +723,7 @@ def _load_commands_from_plugins(cmd_mgr: CommandManager, cmd_files: list[Path] |
     for md_file in cmd_files:
         cmd = _load_command_file(md_file)
         if cmd:
-            source = _plugin_name_of_md(md_file)
+            cmd["source"] = source if source is not None else _plugin_name_of_md(md_file)
             cmd_mgr.register(
                 name=cmd["name"],
                 command_type=_parse_command_type(cmd["type"]),
@@ -880,10 +733,8 @@ def _load_commands_from_plugins(cmd_mgr: CommandManager, cmd_files: list[Path] |
                 parameters=cmd.get("parameters", []),
                 shortcut=cmd.get("shortcut", ""),
                 prompt_sections=cmd.get("prompt_sections", {}),
-                source=source,
+                source=cmd["source"],
             )
-            # source 注入元数据 dict：缓存序列化从 dict 取值，不注入则落盘恒空
-            cmd["source"] = source
             commands.append(cmd)
     return commands
 
@@ -970,60 +821,18 @@ def _register_one_agent_command(cmd_mgr: CommandManager, md_file) -> Optional[di
         注册元数据 dict（供缓存）；跳过/失败返回 None
     """
     try:
-        content = md_file.read_text(encoding="utf-8")
-        if not content.startswith("---"):
+        definition = _read_definition(md_file)
+        if definition is None:
             return None
-
-        # 按行分割 frontmatter，只认「行首的 ---」
-        lines = content.splitlines()
-        if len(lines) < 2 or lines[0].strip() != "---":
-            return None
-        close_idx = None
-        for i in range(1, len(lines)):
-            if lines[i].strip() == "---":
-                close_idx = i
-                break
-        if close_idx is None:
-            return None
-
-        frontmatter = "\n".join(lines[1:close_idx])
-        body = "\n".join(lines[close_idx + 1 :]).strip()
-
-        try:
-            meta = _load_frontmatter(frontmatter)
-        except Exception as e:
-            logger.warning(f"[BuiltinCommands] YAML parse failed for {md_file}: {e}")
-            return None
-        if not meta:
-            return None
-
-        description = meta.get("description", "")
-
-        # 有工具限制时，在提示词第一行追加限制说明
-        restriction_text = _generate_tool_restriction_text(meta)
-        enhanced_body = restriction_text + body if restriction_text else body
-
-        cmd_mgr.register(
-            name=md_file.stem,
-            command_type=CommandType.AGENT,
-            description=description,
-            prompt_text=enhanced_body,
-            parameters=agent_params_shared(),
-            source=_plugin_name_of_md(md_file),
-        )
-        logger.debug(
-            f"[BuiltinCommands] Registered agent command: /{md_file.stem}"
-            f"{' (with tool restrictions)' if restriction_text else ''}"
-        )
-        return {
+        meta, prompt = definition
+        agent = {
             "name": md_file.stem,
-            "description": description,
-            "prompt_text": enhanced_body,
-            # source 必须随行进缓存：否则重启走缓存路径后 agent 命令
-            # source 恒空，unregister_source("plugin:x") 清不到它们
+            "description": meta.get("description", ""),
+            "prompt_text": prompt,
             "source": _plugin_name_of_md(md_file),
         }
-
+        cmd_mgr.register(command_type=CommandType.AGENT, parameters=agent_params_shared(), from_agent_file=True, **agent)
+        return agent
     except Exception as e:
         logger.warning(f"[BuiltinCommands] Failed to register agent command from {md_file}: {e}")
         return None
@@ -1048,26 +857,13 @@ def _register_builtin_agents_as_commands(cmd_mgr: CommandManager, agent_files: l
         已注册的智能体元数据列表，供缓存使用
     """
     if agent_files is None:
-        agent_files = _get_agent_files()
+        agent_files = _enabled_agent_files(_get_agent_files())
     registered: List[dict] = []
     if not agent_files:
         logger.warning("[BuiltinCommands] No agent files found from any source")
         return registered
 
-    # 所有智能体命令共享的参数定义
-    # D10 细项过滤：被单独停用的智能体不注册命令（与 AgentManager 注册期
-    # 过滤对齐），否则 /agent-name 还能调起已停用的智能体
-    from ...dependencies import extensions_components
-
     for md_file in agent_files:
-        source = _plugin_name_of_md(md_file)
-        if source.startswith("plugin:"):
-            try:
-                if not extensions_components.is_item_enabled(source[len("plugin:") :], "agents", md_file.stem):
-                    logger.debug(f"[BuiltinCommands] Skip disabled agent command: /{md_file.stem}")
-                    continue
-            except Exception as e:
-                logger.warning(f"[BuiltinCommands] 细项启停检查失败，默认注册 /{md_file.stem}: {e}")
         meta = _register_one_agent_command(cmd_mgr, md_file)
         if meta:
             registered.append(meta)

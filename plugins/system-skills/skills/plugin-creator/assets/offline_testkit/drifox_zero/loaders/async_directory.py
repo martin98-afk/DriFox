@@ -50,6 +50,7 @@ class Directory:
             and not run.ctx._async_forks
         ):
             run.ctx._scope.execution = None
+            run.ctx = None
             return
 
         async def close():
@@ -180,7 +181,7 @@ class Directory:
         if action == "start":
             plugins = manager._scan(capture)
             return plugins, tuple(name for name, info in plugins.items() if manager._changed(info))
-        plugins = manager._plugins.copy()
+        plugins = manager._plugins
         changed = []
         unique = dict.fromkeys(names)
         entries = ((name, None) for name in unique) if action == "unload" else manager._read_batch(unique, capture)
@@ -188,10 +189,14 @@ class Directory:
             if not isinstance(name, str):
                 raise TypeError("插件名必须为字符串")
             if info is None:
-                if plugins.pop(name, None) is None:
+                if name not in plugins:
                     continue
             elif action == "changes" and not manager._changed(info):
                 continue
+            if not changed:
+                plugins = plugins.copy()
+            if info is None:
+                plugins.pop(name, None)
             else:
                 plugins[name] = info
             changed.append(name)
@@ -289,25 +294,30 @@ class Directory:
         manager = self.manager
         if manager.ctx.closed:
             raise RuntimeError("管理器已关闭")
-        # 只改已激活服务源码。清单、禁用状态和已提交的计划必须仍然匹配。
-        if action in ("reload", "changes") and len(changed) == 1:
-            name = changed[0]
-            current, previous = plugins.get(name), manager._plugins.get(name)
-            scope = manager.ctx.registry._service_scopes.get(name)
-            if (
-                current
-                and previous
-                and scope is not None
-                and not scope.closed
-                and current._manifest_digest
-                and current._manifest_digest == previous._manifest_digest
-                and not current.disabled_by_user
-                and not previous.disabled_by_user
-                and not previous.load_blocked
-                and name in manager._order
-                and _same_config(current.manifest, previous.manifest)
-            ):
-                return None, manager._order, [current], set()
+        # 重复通知和同批源码修改共用已提交的顺序。任一清单、启停状态或成员变化都必须重算。
+        if action in ("reload", "changes") and manager.is_initialized():
+            active = manager.ctx.registry._service_scopes
+            stage = []
+            for name in changed:
+                current, previous = plugins.get(name), manager._plugins.get(name)
+                scope = active.get(name)
+                if not (
+                    current
+                    and previous
+                    and scope is not None
+                    and not scope.closed
+                    and current._manifest_digest
+                    and current._manifest_digest == previous._manifest_digest
+                    and not current.disabled_by_user
+                    and not previous.disabled_by_user
+                    and not previous.load_blocked
+                    and name in manager._order
+                    and _same_config(current.manifest, previous.manifest)
+                ):
+                    break
+                stage.append(current)
+            else:
+                return None, manager._order, stage, set()
         return manager._plan(plugins, changed)
 
     def _affected(self, active, stage, removed):
