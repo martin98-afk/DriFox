@@ -407,7 +407,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
       directory.title = workspace;
       directory.className = "dri-directory";
       const scope = document.createElement("p");
-      scope.textContent = "在对话底部可为当前成员本轮允许常用只读操作，也可单独允许或停用终端。终端可联网、执行脚本和读写目录外的文件。";
+      scope.textContent = "在输入框旁点「工具授权」可为本次任务的所有成员选择自动只读或本轮自动。这里只选择该成员可用的工具。";
       dlg.querySelector("header").append(scope);
       const options = dlg.querySelector(".dri-options");
       function category(title) {

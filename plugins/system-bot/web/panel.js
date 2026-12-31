@@ -998,7 +998,11 @@
       updateComposerAction();
       $("content").focus({preventScroll:true});
     };
-    $("submit").before(chatOnlyButton);
+    const permissionButton = el("button", "工具授权", "dri-action");
+    permissionButton.type = "button";
+    permissionButton.id = "dri-approval";
+    permissionButton.onclick = () => call("drifox.approval", { id: current()?.id }).catch(e => notice(e.message));
+    $("submit").before(permissionButton, chatOnlyButton);
     function updateComposerAction() {
       window.driAsideMode?.();
       const item = current(), group = selected2?.kind === "room", working = conversationWorking(item), stopping = Boolean(working && (group ? item.stoppingWork || stoppingGroups.has(item.id) : stoppingBots.has(item.id))), submit = $("submit"), action = working ? "stop" : "send";
@@ -1012,6 +1016,13 @@
       const missingMaterial = window.driCheckMaterial?.();
       const materialReview = group && $("content").value.trimStart().startsWith(window.driReviewPrompt);
       chatOnlyButton.hidden = working || materialReview || /^\/(?:btw|side)(?:\s|$)/i.test($("content").value);
+      const mode = state?.selection?.id === item?.id ? state?.approvalMode || "ask" : "ask";
+      const permissionLabel = ({ ask: "工具授权", read: "自动只读", auto: "本轮自动" })[mode] || "工具授权";
+      permissionButton.hidden = mode === "off" || (!working && (chatOnly || chatOnlyButton.hidden));
+      permissionButton.dataset.mode = mode;
+      permissionButton.textContent = permissionLabel + " ⌄";
+      permissionButton.title = "工具授权 · " + (mode === "ask" ? "逐次确认" : permissionLabel) + "，点击更改";
+      permissionButton.setAttribute("aria-label", permissionButton.title);
       chatOnlyButton.setAttribute("aria-pressed", String(chatOnly));
       chatOnlyButton.setAttribute("aria-label", chatOnly ? "本次仅对话，不调用工具，点击取消" : "本次仅对话，不调用工具");
       submit.disabled = working ? stopping : missingMaterial || !item || attachmentComposer.busy || /^\/(?:btw|side)\s*$/i.test($("content").value) || !$("content").value.trim() && !attachmentsDraft.length;

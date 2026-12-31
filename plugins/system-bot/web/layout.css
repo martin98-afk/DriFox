@@ -439,6 +439,9 @@
 [data-dri=chat][data-small] #send .dri-material button span{display:inline}
 [data-dri=chat] .feature-card .dri-remaining{color:var(--bt-accent);font-weight:550}
 
+[data-dri=chat] #send #dri-approval{color:var(--bt-ink);padding:5px 7px;border-radius:8px}
+[data-dri=chat] #send #dri-approval[hidden]{display:none}
+[data-dri=chat] #send #dri-approval:not([data-mode=ask]){background:var(--dri-tint);color:var(--dri-text);font-weight:550}
 [data-dri=chat] #send #dri-chat-only{border:1px solid var(--bt-line-2);border-radius:8px;flex-shrink:0;padding:5px 8px}
 [data-dri=chat] #send #dri-chat-only[hidden]{display:none}
 [data-dri=chat] #send #dri-chat-only[aria-pressed=true]{color:var(--dri-text);background:var(--dri-tint);border-color:var(--bt-accent)}

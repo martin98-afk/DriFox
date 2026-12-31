@@ -2047,6 +2047,121 @@ def test_composer_drag_selection(bot, qtbot):
     qtbot.waitUntil(lambda: js("return t.value") == "一二三四五六七八x文字测试")
 
 
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_bot_native_one_turn_approval(bot, qtbot, monkeypatch, tmp_path):
+    from plugins.extension_host.managers.plugin_manager import PluginInfo, PluginManager
+
+    # 单插件测试不走桌面清单扫描。加载真实文件工具声明，让编辑事务使用宿主版本库。
+    core = ROOT.parent / "system-core"
+    manifest = json.loads((core / ".drifox-plugin/plugin.json").read_bytes())
+    plugin = PluginInfo("system-core", manifest, core, "system")
+    monkeypatch.setitem(PluginManager.get_instance()._plugins, plugin.name, plugin)
+    c = bot.controller()
+    b = c.current
+    work = tmp_path / "work"
+    work.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"untouched")
+    b.update(workDir=str(work), hostTools=["list", "bash", "write", "read"])
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(480, 610)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, "const mode=root.getElementById('dri-approval');" + code)
+
+    calls = [
+        ("list", dict(path=".")),
+        ("write", dict(path="new.txt", content="one", description="创建测试文件")),
+        ("bash", dict(command="echo hello", description="测试命令")),
+        ("write", dict(path="new.txt", content="two", description="覆盖")),
+        ("read", dict(path="../outside.txt")),
+        ("bash", dict(command="rm new.txt", description="删除")),
+        ("list", dict(path=".")),
+    ]
+    outputs = []
+
+    def stream(cfg, messages, *rest):
+        if messages[-1]["role"] == "tool":
+            outputs.append(messages[-1]["content"])
+        if len(outputs) == len(calls):
+            yield StreamEvent("content_delta", text="完成")
+            return
+        name, args = calls[len(outputs)]
+        yield StreamEvent("tool_call_done", tool_call_id=str(len(outputs)), name=name, arguments=json.dumps(args))
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert js("return mode.dataset.mode") == "ask"
+    js("mode.click();return true")
+    qtbot.waitUntil(lambda: chat.modes is not None)
+    assert c.approval_mode() == "ask"
+    chat.modes.buttons["auto"].click()
+    qtbot.waitUntil(lambda: js("return mode.dataset.mode") == "auto")
+    js("""const input=root.getElementById('content');input.value='测试';
+          input.dispatchEvent(new Event('input'));root.getElementById('submit').click();return true""")
+    qtbot.waitUntil(lambda: chat.approval is not None)
+    assert len(outputs) == 3 and "hello" in outputs[2] and (work / "new.txt").read_text().strip() == "one"
+    for text in ("覆盖", "outside.txt", "rm new.txt"):
+        qtbot.waitUntil(lambda: chat.approval is not None)
+        assert text in chat.approval.detail.toPlainText()
+        assert chat.approval.auto.isHidden()
+        if text == "rm new.txt":
+            js("mode.click();return true")
+            qtbot.waitUntil(lambda: chat.modes is not None)
+            chat.modes.buttons["ask"].click()
+            assert c.approval_mode() == "ask"
+        chat.approval.deny.click()
+    qtbot.waitUntil(lambda: chat.approval is not None)
+    assert chat.approval.request["name"] == "list"
+    chat.approval.once.click()
+    qtbot.waitUntil(lambda: not c.active)
+    assert outside.read_bytes() == b"untouched" and (work / "new.txt").read_text().strip() == "one"
+    assert "approvalMode" not in c.store.path.read_text()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_bot_auto_group_pending_and_reset(bot, qtbot, monkeypatch, tmp_path):
+    c = bot.controller()
+    room = review_room(bot)
+    room["workDir"] = str(tmp_path)
+    for member in c.members(room):
+        member.update(hostTools=["list", "bash"])
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(460, 570)
+    chat.show()
+    wait_web(qtbot, chat)
+    outputs = []
+
+    def stream(cfg, messages, *rest):
+        i = sum(m["role"] == "tool" for m in messages)
+        if i >= 2:
+            outputs.append(messages[-1]["content"])
+            yield StreamEvent("content_delta", text="完成")
+            return
+        name = "bash" if i else "list"
+        args = dict(command="echo team-ok", description="测试") if i else dict(path=".")
+        yield StreamEvent("tool_call_done", tool_call_id=str(i), name=name, arguments=json.dumps(args))
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(room, "@all 检查")
+    qtbot.waitUntil(lambda: len(c.pending["g"]) == 4)
+    turn = c.active["g"]
+    assert chat.approval.auto.isVisible() and "全员" in chat.approval.auto.text()
+    chat.approval.auto.click()
+    assert not c.pending["g"] and c.approval_mode() == "auto"
+    qtbot.waitUntil(lambda: not c.active)
+    assert len(outputs) == 4 and all("team-ok" in text for text in outputs)
+    assert c.approval_mode() == "ask"
+    assert c.start(room, "@文档 再查")
+    qtbot.waitUntil(lambda: chat.approval is not None)
+    c.choose_approval(room, turn, "auto")
+    assert c.approval_mode() == "ask" and chat.approval.request["name"] == "list"
+    chat.approval.stop()
+
+
 def test_terminal_grant_per_member_and_turn(bot, qtbot, monkeypatch, tmp_path):
     c = bot.controller()
     a, b = c.current, bot.store.new_bot("B")

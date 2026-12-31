@@ -2757,7 +2757,7 @@ const DriBotConversation = (() => {
         load(item);
       });
       const manage = button4("管理工具", "bt-more", () => window.driTools(item.id));
-      const note = el("div", "在对话底部可为当前成员本轮允许只读操作，也可单独允许或停用终端。终端可改写文件和联网。", "bt-note");
+      const note = el("div", "输入框旁的「工具授权」可设置本轮审批方式。工具列表只决定当前成员可以使用哪些工具。", "bt-note");
       body.append(section2("工具与权限", manage, note));
       if (item.instructions) body.append(section2("说明", aboutContent(item.instructions, { open: openAbout.has(item.id), onToggle: (value) => value ? openAbout.add(item.id) : openAbout.delete(item.id) })));
       else body.append(section2("说明", button4("在 Bot 设置里添加说明", "bt-more", () => openSettings(item))));
