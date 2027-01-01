@@ -57,7 +57,7 @@ def recent_materials(home, uploads):
                 content = documents.prefix(path)
                 if content:
                     blocks.append(dict(type="text", text=f"附件 {item['name']}\n{content}"))
-            except (OSError, ValueError, KeyError, TypeError):
+            except OSError, ValueError, KeyError, TypeError:
                 continue
         if terms := activity.material_terms(blocks):
             found[key] = terms
@@ -232,7 +232,8 @@ class Turn:
                             continue  # 已清理或迁移缺失的旧附件不应阻止本轮对话。
                         self.blocks.setdefault(previous["id"], []).extend(parts)
             if self.job.get("activityId") and (
-                (self.blocks and activity.material_question(current["text"])) or activity.conversation_only(current["text"])
+                (self.blocks and activity.material_question(current["text"]))
+                or activity.conversation_only(current["text"])
             ):
                 # 只在确实需要外部信息时才提供工具，避免查找同名文件或拿本机日志猜数字。
                 self.token.tools_off.set()
@@ -290,9 +291,16 @@ class Turn:
 
     def _can_take_over(self, bot, kind):
         if (
-            self.room or self.aside or self.resume or kind != "reply" or not self.job.get("activityId")
-            or not self.job.get("noTools") or self.job.get("directIds") or bot.get("temporary")
-            or bot["id"] == self.target["id"] or not bot.get("modelKey")
+            self.room
+            or self.aside
+            or self.resume
+            or kind != "reply"
+            or not self.job.get("activityId")
+            or not self.job.get("noTools")
+            or self.job.get("directIds")
+            or bot.get("temporary")
+            or bot["id"] == self.target["id"]
+            or not bot.get("modelKey")
             or bot["modelKey"] == self.target.get("modelKey")
         ):
             return False
@@ -436,11 +444,13 @@ class Turn:
                     # 一些模型把分工包在 Markdown 代码块中。仅延迟识别开头，
                     # 后续普通代码、正文仍然流式显示，最终对象由 metadata 校验。
                     if start.startswith("`"):
-                        fence = re.match(r"^`{3}(?:json)?[ \t]*\r?\n",start,re.I)
-                        if not fence and ("```json".startswith(start.lower()) or re.fullmatch(r"`{3}(?:json)?[ \t]*\r?", start, re.I)):
+                        fence = re.match(r"^`{3}(?:json)?[ \t]*\r?\n", start, re.I)
+                        if not fence and (
+                            "```json".startswith(start.lower()) or re.fullmatch(r"`{3}(?:json)?[ \t]*\r?", start, re.I)
+                        ):
                             return
                         if fence:
-                            start = start[fence.end():].lstrip()
+                            start = start[fence.end() :].lstrip()
                             if not start:
                                 return
                     natural = not start.startswith("{")
@@ -461,7 +471,9 @@ class Turn:
                         yield part
                 except Exception as exc:
                     if (
-                        not started_output and not takeover and request_no == 1
+                        not started_output
+                        and not takeover
+                        and request_no == 1
                         and getattr(exc, "status_code", None) in (400, 404, 422)
                         and self._can_take_over(bot, kind)
                     ):
@@ -469,10 +481,17 @@ class Turn:
                         raise _MemberUnavailable from exc
                     code = getattr(exc, "status_code", None)
                     if (
-                        not started_output and not takeover and request_no == 1
-                        and not self.room and not self.aside and bot["id"] == self.target["id"]
-                        and kind in ("reply", "plan") and self.job.get("activityId") and not self.job.get("scheduleId")
-                        and isinstance(code, int) and (code in MODEL_FAILURES or 500 <= code < 600)
+                        not started_output
+                        and not takeover
+                        and request_no == 1
+                        and not self.room
+                        and not self.aside
+                        and bot["id"] == self.target["id"]
+                        and kind in ("reply", "plan")
+                        and self.job.get("activityId")
+                        and not self.job.get("scheduleId")
+                        and isinstance(code, int)
+                        and (code in MODEL_FAILURES or 500 <= code < 600)
                     ):
                         self.send("modelIssue", code)
                     raise
@@ -617,8 +636,11 @@ class Turn:
             self.send("begin", plan)
             history.append(plan)
         elif (
-            workers and lead.get("agentMode", "planner") == "planner"
-            and not (self.job.get("autoTeam") and self.token.tools_off.is_set() and not activity.WANTS_TEAM.search(prompt))
+            workers
+            and lead.get("agentMode", "planner") == "planner"
+            and not (
+                self.job.get("autoTeam") and self.token.tools_off.is_set() and not activity.WANTS_TEAM.search(prompt)
+            )
         ):
             roster = [dict(id=b["id"], name=b["name"], role=b.get("roleLabel", "")) for b in workers]
             raw, plan_id = self.complete(lead, history, json.dumps(roster, ensure_ascii=False), "plan")

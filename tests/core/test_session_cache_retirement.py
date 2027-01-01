@@ -6,6 +6,7 @@ from plugins.session_backend.core.conversation import message_content as content
 from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
 from plugins.foundation.infra import token_estimator as tokens
 from plugins.storage_backend.utils.history_manager import HistoryManager
+from tests.utils.test_history_manager import _FakeSessionStore
 
 
 @pytest.mark.parametrize("action", ["delete", "replace", "duplicate", "evict"])
@@ -78,6 +79,8 @@ def test_batch_release_keeps_order_current_pinned_and_pending(monkeypatch):
     manager._last_access = {session.session_id: float(index) for index, session in enumerate(sessions)}
     manager.set_pin_predicate(lambda sid: sid == sessions[1].session_id)
     history = HistoryManager.__new__(HistoryManager)
+    history._use_sqlite = True
+    history._session_store = _FakeSessionStore([])
     monkeypatch.setattr(history, "_ensure_history_loaded", lambda: None)
     history._pending_save_session_id = sessions[3].session_id
     history._history_sessions = [

@@ -131,7 +131,7 @@ def _request_identity(name, args, folder, host):
         if isinstance(path, str):
             try:
                 target = os.path.normcase(os.path.abspath(Path(folder).expanduser() / Path(path).expanduser()))
-            except (OSError, RuntimeError, ValueError):
+            except OSError, RuntimeError, ValueError:
                 return args
             return dict({k: v for k, v in args.items() if k != "description"}, path=str(target))
     return args

@@ -123,7 +123,9 @@ class Controller(QObject):
         """主对话即时回执。不同活动独立执行，同一活动的补充在已有交付之后接续。"""
         if target is not self.primary or self.fault or self.closed or self.closing or not (text.strip() or files):
             raise ValueError(self.fault or "当前无法发送消息。")
-        job, user = activity.submission(target, self.data["jobs"], text, files, refs, client, no_tools, activity_id, self.materials)
+        job, user = activity.submission(
+            target, self.data["jobs"], text, files, refs, client, no_tools, activity_id, self.materials
+        )
         if spoken:
             job["spoken"] = True
         lines(target).append(user)

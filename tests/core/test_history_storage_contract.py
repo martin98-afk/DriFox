@@ -275,3 +275,43 @@ def test_import_must_check_existing_rows_outside_basic_store_index(open_history,
         assert source["session_id"] != "s"
         assert store.rows[source["session_id"]]["messages"][0]["content"] == "归档"
     assert store.rows["s"]["messages"][0]["content"] == "保留"
+
+
+@pytest.mark.parametrize("storage", ["disabled", "unavailable"])
+@pytest.mark.parametrize("origin", ["save", "update", "import"])
+@pytest.mark.parametrize("release", ["close", "sweep"])
+def test_memory_only_session_is_not_discarded(open_history, monkeypatch, tmp_path, storage, origin, release):
+    import json
+
+    if storage == "disabled":
+        monkeypatch.setenv("LLM_SESSION_SQLITE", "0")
+        history = open_history(BasicStore())
+    else:
+        history = open_history(BuiltInNoopStorageEngine())
+    assert not history._use_sqlite
+    sid = "memory"
+    messages = [{"role": "user", "content": "问题"}, {"role": "assistant", "content": "仅存的回答"}]
+    if origin == "import":
+        source = tmp_path / "chat.json"
+        source.write_text(json.dumps({"session_id": sid, "messages": messages}), encoding="utf-8")
+        imported = history.import_from_json(str(source))
+        assert imported and imported.get("_keep_source") and source.exists()
+        sid = imported["session_id"]
+    elif origin == "update":
+        assert history.save_session(messages[:1], session_id=sid)
+        assert history.update_session_by_id(sid, messages)
+    else:
+        assert history.save_session(messages, session_id=sid)
+    assert [row["content"] for row in history.get_session_messages(sid) or []] == ["问题", "仅存的回答"]
+    history.flush_for_exit()
+    if release == "close":
+        assert not history.remove_session(sid)
+    else:
+        assert history.release_messages_except(set()) == 0
+    assert [row["content"] for row in history.get_session_messages(sid) or []] == ["问题", "仅存的回答"]
+    assert history.release_messages_except(set()) == 0
+    if release == "close":
+        assert history.remove_session(sid, release_messages_only=False)
+    else:
+        assert history.delete_history_by_id(sid)
+    assert history.get_session_messages(sid) is None

@@ -54,8 +54,11 @@ def transcribe_local(wav):
             path = Path(directory) / "speech.wav"
             path.write_bytes(wav)
             result = subprocess.run(
-                [*command, str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, timeout=45,
+                [*command, str(path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=45,
             )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SpeechError("本机听写未能完成，请重试或切换语音服务。") from exc

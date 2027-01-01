@@ -54,7 +54,11 @@ class _WebTitleBarFilter(QObject):
             self._reset()
             if self._local_header and event.localPos().y() > 112 * view._page_zoom:
                 return False
-            if event.button() == Qt.MouseButton.LeftButton and hasattr(view.window(), "titleBar") and not view.window().isFullScreen():
+            if (
+                event.button() == Qt.MouseButton.LeftButton
+                and hasattr(view.window(), "titleBar")
+                and not view.window().isFullScreen()
+            ):
                 self._check_title(view, event, kind == QEvent.Type.MouseButtonDblClick)
         elif kind == QEvent.Type.MouseMove and self._press is not None:
             if not event.buttons() & Qt.MouseButton.LeftButton:
@@ -67,7 +71,12 @@ class _WebTitleBarFilter(QObject):
                 if self._hit:
                     self._start_move(view)
                     return True
-        elif kind in (QEvent.Type.MouseButtonRelease, QEvent.Type.Hide, QEvent.Type.UngrabMouse, QEvent.Type.WindowDeactivate):
+        elif kind in (
+            QEvent.Type.MouseButtonRelease,
+            QEvent.Type.Hide,
+            QEvent.Type.UngrabMouse,
+            QEvent.Type.WindowDeactivate,
+        ):
             dragging = self._origin is not None
             self._reset()
             return dragging and kind == QEvent.Type.MouseButtonRelease
@@ -98,7 +107,9 @@ class _WebTitleBarFilter(QObject):
                         self._start_move(view)
 
         # 系统移动会进入 Windows 模态循环，先退出 Servo 进程的消息读取栈。
-        view.runJavaScript(f"{_HIT_TEST}({point.x()}, {point.y()})", lambda hit: QTimer.singleShot(0, lambda: resolved(hit)))
+        view.runJavaScript(
+            f"{_HIT_TEST}({point.x()}, {point.y()})", lambda hit: QTimer.singleShot(0, lambda: resolved(hit))
+        )
 
     def _start_move(self, view):
         pos = self._move

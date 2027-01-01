@@ -87,6 +87,11 @@
   position:relative;display:flex;align-items:flex-start;padding:8px 12px;height:100px;min-height:100px;
   background:none;box-shadow:none;border:0;gap:0;pointer-events:auto;z-index:16;
 }
+/* 顶部淡出层不参与命中测试，标题拖动和查找输入仍由各自控件接收。 */
+.pi-bot-app[data-main-chat][data-dri=chat]>.conversation[data-dri-scrolled]>.conversation-header::before {
+  display:block;inset:100% 0 auto;height:22px;z-index:0;pointer-events:none;
+  background:linear-gradient(to bottom,var(--bt-main),transparent)
+}
 [data-main-chat] .conversation-header #sidebar-show,[data-main-chat] .conversation-header .pi-header-actions {
   pointer-events:auto;position:relative;top:auto;right:auto;transform:none;
 }

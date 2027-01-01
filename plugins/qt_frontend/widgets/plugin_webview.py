@@ -15,6 +15,7 @@ from .web_title_bar import install_web_title_bar
 
 class WebHistory(QObject):
     if TYPE_CHECKING:
+
         def parent(self) -> "WebView": ...
 
     def clear(self):
@@ -35,6 +36,7 @@ class WebHistory(QObject):
 
 class WebPage(QObject):
     if TYPE_CHECKING:
+
         def parent(self) -> "WebView": ...
 
     def __init__(self, view):

@@ -93,9 +93,9 @@ window.driTranscriptWindow = function (scroller, transcript, render) {
     start = Math.max(0, Math.min(index, source.length - size));
     end = Math.min(start + size, source.length);
   }
-  function project(selection, lines, enabled) {
+  function project(selection, lines, enabled, pinned) {
     const next = enabled && lines.length > size ? lines : [];
-    const tail = end === source.length;
+    const tail = end === source.length && pinned;
     const first = !tail && key === selection ? source[start]?.id : null;
     key = selection;
     source = next;

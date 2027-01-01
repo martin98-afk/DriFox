@@ -358,8 +358,19 @@ def install_macos_bot_speech(dist_path: str) -> None:
     for cpu in arches:
         output = target if len(arches) == 1 else target.with_suffix("." + cpu)
         subprocess.run(
-            [compiler, "--sdk", "macosx", "swiftc", "-O", "-target", f"{cpu}-apple-macosx26.0",
-             str(source), "-o", str(output)], check=True,
+            [
+                compiler,
+                "--sdk",
+                "macosx",
+                "swiftc",
+                "-O",
+                "-target",
+                f"{cpu}-apple-macosx26.0",
+                str(source),
+                "-o",
+                str(output),
+            ],
+            check=True,
         )
         outputs.append(output)
     if len(outputs) > 1:

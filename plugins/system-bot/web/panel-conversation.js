@@ -902,7 +902,22 @@ const DriBotConversation = (() => {
   }
 
   // markdown.mjs
-  function markdown(text, plain = (value) => document.createTextNode(value), openFile) {
+  // 简单算式保留为可选择的文本。复杂公式、代码和复制的原文保持不变。
+  function inlineMath(value) {
+    if (!value.includes("\\(")) return value;
+    const fractions = {"12":"½", "13":"⅓", "23":"⅔", "14":"¼", "34":"¾", "15":"⅕", "18":"⅛"};
+    return value.replace(/\\\(([^()\n]{1,160})\\\)/g, (original, body) => {
+      if (!/\d/.test(body)) return original;
+      const result = body.replace(/\\(?:d?frac)\s*(?:\{(\d+)\}|(\d))\s*(?:\{(\d+)\}|(\d))/g, (_, a, b, c, d) => {
+        const top = a || b, bottom = c || d;
+        return fractions[top + bottom] || top + "⁄" + bottom;
+      }).replace(/\\(?:times|cdot)(?![A-Za-z])/g, "×").replace(/\\div(?![A-Za-z])/g, "÷")
+        .replace(/\\%/g, "%").replace(/\\[,; ]/g, " ");
+      return /^[\d\s×÷=+\-−.%,⁄½⅓⅔¼¾⅕⅛]+$/.test(result) ? result : original;
+    });
+  }
+  function markdown(text, renderText = (value) => document.createTextNode(value), openFile) {
+    const plain = value => renderText(inlineMath(value));
     const root = el("div"), lines = String(text ?? "").split("\n");
     function inline(target, value) {
       const pattern = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\(([^\s)]+)\)|~~([^~\n]+)~~|\*([^*\n]+)\*/g;
@@ -1543,6 +1558,7 @@ const DriBotConversation = (() => {
     };
     function onScroll() {
       const top = scroller.scrollTop;
+      scroller.parentElement.toggleAttribute("data-dri-scrolled", top > 2);
       if (top < lastTop - 1 && (manual || !atBottom())) pinned = false;
       if (atBottom() && top >= lastTop) pinned = true;
       if (!pinned && top !== lastTop && pages.edge(top < lastTop)) {
@@ -1595,6 +1611,7 @@ const DriBotConversation = (() => {
     observer.observe(scroller);
     observer.observe(transcript);
     return {
+      get pinned() { return pinned; },
       beforeRender(key, lines) {
         const replies = lines.filter((l) => l.who !== "User" && l.navigationReply !== false && !l.activityOnly && String(l.text || "").trim()), keys = new Set(replies.map(identity));
         currentIds = new Map(replies.map((l) => [identity(l), String(l.id)]));

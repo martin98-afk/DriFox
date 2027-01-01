@@ -80,16 +80,12 @@ def _extract_real_error(exc: Exception) -> Exception:
     从嵌套的 ExceptionGroup/BaseExceptionGroup 中提取最底层的真实错误。
     如果无法提取，返回原异常。
     """
-    # Python 3.11+ ExceptionGroup
-    if hasattr(exc, "exceptions"):
-        group = exc
-        # 遍历所有层级，找到第一个非 ExceptionGroup 的异常
-        while hasattr(group, "exceptions") and group.exceptions:
-            for e in group.exceptions:
-                if not hasattr(e, "exceptions") or not e.exceptions:
-                    return e
-            # 所有子异常都是 ExceptionGroup → 继续深入第一支
-            group = group.exceptions[0]
+    group = exc
+    while isinstance(group, ExceptionGroup):
+        for error in group.exceptions:
+            if not isinstance(error, ExceptionGroup):
+                return error
+        group = group.exceptions[0]
     return exc
 
 
@@ -789,7 +785,9 @@ class MCPServerConnection:
         # 有 Task 亲和性。跨 Task 直接 await session.call_tool 会永久挂死
         # （实测同 Task 9.8s 成功、跨 Task 30s 超时无响应）。
         # 所有 session 操作必须经此队列丢回 lifespan Task 执行。
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._call_queue: Optional[asyncio.Queue] = None
+        self._active_call: asyncio.Future | None = None
 
     @property
     def tools(self) -> tuple:
@@ -811,17 +809,30 @@ class MCPServerConnection:
                 才调用它，避免在提交方 Task 里提前创建协程对象。
 
         Returns:
-            concurrent.futures.Future（run_coroutine_threadsafe 风格），
-            调用方用 .result(timeout) 同步拿结果。
+            当前 MCP 事件循环的 Future。调用方可等待结果或取消本次调用。
 
         Raises:
             RuntimeError: 连接未就绪 / 队列不存在（已断开）
         """
-        if self._call_queue is None or self._loop is None:
+        if (
+            self._call_queue is None
+            or self._loop is None
+            or (self._disconnect_event is not None and self._disconnect_event.is_set())
+        ):
             raise RuntimeError(f"服务器 '{self.name}' 未就绪，无法提交调用")
         future: asyncio.Future = self._loop.create_future()
         self._call_queue.put_nowait((coro_factory, future))
         return future
+
+    def _close_calls(self) -> None:
+        """在 MCP 循环上撤销尚未完成的调用，断开后的连接不再接收新任务。"""
+        queue, self._call_queue = self._call_queue, None
+        if self._active_call is not None:
+            self._active_call.cancel()
+        if queue is not None:
+            while not queue.empty():
+                _, future = queue.get_nowait()
+                future.cancel()
 
     def set_state(self, state: str, error: str = "") -> None:
         """更新连接状态（mcp 事件循环线程调用）
@@ -906,13 +917,11 @@ def _connection_feedback(name: str, error: str, *, on_demand: bool, config=None)
         try:
             from ..dependencies import dispatch, mcp_confirm_bar
 
-            if not mcp_confirm_bar or not dispatch.frontend_attached():
-                return
-
-            if recovery:
-                mcp_confirm_bar.notify_connection_failure(name, hint, recovery)
-            else:
-                mcp_confirm_bar.notify_connection_failure(name, hint)
+            if mcp_confirm_bar and dispatch.frontend_attached():
+                if recovery:
+                    mcp_confirm_bar.notify_connection_failure(name, hint, recovery)
+                else:
+                    mcp_confirm_bar.notify_connection_failure(name, hint)
         except Exception as exc:
             logger.debug(f"[MCP] 无法显示连接提示：{exc}")
     if recovery:
@@ -955,7 +964,7 @@ class _MCPEventLoop(asyncio.EventLoop):
         task = asyncio.current_task()
         conn = self._lifespans.get(task)
         transport, protocol = await super().subprocess_exec(protocol_factory, program, *args, **kwargs)
-        if conn is not None and conn.server_type == "stdio":
+        if task is not None and conn is not None and conn.server_type == "stdio":
             self._stdio[task] = transport, kwargs.get("start_new_session", False)
             task.add_done_callback(self._forget_stdio)
         return transport, protocol
@@ -1124,6 +1133,9 @@ class MCPClientManager:
         try:
             return future.result(timeout=timeout)
         except asyncio.TimeoutError:
+            if future.done():
+                # 上游自己抛出的超时与等待后台循环超时是同一异常类型。
+                raise
             # 必须真正 cancel，不能只放弃等待。否则协程仍挂在后台循环里
             # 继续跑（典型：MCP session.call_tool 等读流），变成孤儿协程，
             # 它持有的 stream 引用会把 lifespan TaskGroup 拖崩。
@@ -1150,6 +1162,9 @@ class MCPClientManager:
         保证 __aenter__/__aexit__ 在同一 Task 中执行。
         断开时通过 _disconnect_event 信号自然退出。
         """
+        ready, closing = conn._ready_event, conn._disconnect_event
+        if ready is None or closing is None:
+            raise RuntimeError("MCP 连接尚未初始化")
         server_type = conn.server_type
         # 调用循环：单独 Task，但在本 lifespan Task 的 scope 内创建，
         # 因此与 session 同属一个 anyio TaskGroup，满足 stream 的 Task 亲和性。
@@ -1167,41 +1182,46 @@ class MCPClientManager:
                     await self._lifespan_http(conn)
             else:
                 conn._connect_error = ValueError(f"不支持的 MCP 服务器类型: {server_type}")
-                conn._ready_event.set()
+                ready.set()
         except asyncio.CancelledError:
-            if not conn._ready_event.is_set():
+            if not ready.is_set():
                 conn._connect_error = RuntimeError("MCP 启动已取消")
-                conn._ready_event.set()
+                ready.set()
             logger.debug(f"[MCP] 服务器 '{conn.name}' 的生命周期 Task 被取消")
         except Exception as e:
-            if not conn._ready_event.is_set():
+            if not ready.is_set():
                 # 尝试从 ExceptionGroup 中提取真实错误信息
                 actual = _extract_real_error(e)
                 conn._connect_error = actual
-                conn._ready_event.set()
-            else:
+                ready.set()
+            elif not closing.is_set():
                 # 已就绪后才异常 → 运行中掉线，标记失败让指示灯转红
                 # anyio TaskGroup 会把真实异常包成 ExceptionGroup，str(e) 只有
                 # "unhandled errors in a TaskGroup (N sub-exception)"，
                 # 真实原因（stream closed / read timeout / auth 失败）全在子异常里。
                 # 必须先提取再记日志，否则掉线原因不可诊断。
                 actual = _extract_real_error(e)
-                logger.warning(
-                    f"[MCP] 服务器 '{conn.name}' 运行中断开: {type(actual).__name__}: {actual}"
-                )
+                logger.warning(f"[MCP] 服务器 '{conn.name}' 运行中断开: {type(actual).__name__}: {actual}")
                 conn.set_state(MCPState.FAILED, f"运行中断开: {actual}")
         finally:
             # 调用循环先停，避免 session 已置空后它还去碰
+            conn._close_calls()
             if not call_loop_task.done():
                 call_loop_task.cancel()
             was_connected = conn.state == MCPState.CONNECTED
             conn.session = None
             conn.tools = []
-            # 主动断开（_disconnect_event 已置位）属正常退出，保持调用方设定的状态；
-            # 否则说明子进程自己退出了 → 标记为失败，而不是静默变灰。
-            if was_connected and conn._disconnect_event and not conn._disconnect_event.is_set():
-                detail = _read_stderr_tail(conn._stderr_path)
-                conn.set_state(MCPState.FAILED, f"服务器进程意外退出{(': ' + detail) if detail else ''}")
+            if not ready.is_set():
+                conn._connect_error = RuntimeError("MCP 在初始化完成前已退出")
+                ready.set()
+            if not closing.is_set():
+                if was_connected:
+                    detail = _read_stderr_tail(conn._stderr_path)
+                    conn.set_state(MCPState.FAILED, f"服务器进程意外退出{(': ' + detail) if detail else ''}")
+                # 掉线时同步更新总状态，其他仍然健康的服务继续保持连接。
+                with self._lock:
+                    self._connected = any(c.state == MCPState.CONNECTED for c in self._connections.values())
+            await asyncio.gather(call_loop_task, return_exceptions=True)
             logger.info(f"[MCP] 已断开服务器 '{conn.name}'")
 
     async def _call_loop(self, conn: MCPServerConnection) -> None:
@@ -1222,21 +1242,21 @@ class MCPClientManager:
         queue = conn._call_queue
         if queue is None:
             return
-        while True:
+        while conn._call_queue is queue:
             coro_factory, future = await queue.get()
             if future.done():
-                # 调用方已放弃，别再白跑
                 continue
 
-            async def _run(factory=coro_factory):
+            async def _run(factory=coro_factory, request=future):
+                if request.cancelled() or conn._call_queue is not queue:
+                    raise asyncio.CancelledError
                 return await factory()
 
-            task = asyncio.ensure_future(_run(), loop=self._loop)
+            conn._active_call = future
+            task = asyncio.create_task(_run())
 
             def _propagate_cancel(f, t=task):
-                # 调用方主动取消（外层超时/强制停止）时，把取消传给执行 Task，
-                # 让 session.call_tool 内部立刻收 CancelledError。
-                if f.cancelled():
+                if f.cancelled() and not t.cancelling():
                     t.cancel()
 
             future.add_done_callback(_propagate_cancel)
@@ -1244,15 +1264,18 @@ class MCPClientManager:
             try:
                 result = await task
             except asyncio.CancelledError:
-                # 本 Task 被取消（调用方放弃或 lifespan 收尾）→ 同步取消 future
-                if not future.done():
-                    future.cancel()
+                future.cancel()
+                # 单次调用取消后继续接单，连接的消费任务被取消时必须退出。
+                if (consumer := asyncio.current_task()) is not None and consumer.cancelling():
+                    raise
             except Exception as e:
                 if not future.done():
                     future.set_exception(_extract_real_error(e))
             else:
                 if not future.done():
                     future.set_result(result)
+            finally:
+                conn._active_call = None
 
     async def _confirm_launch(self, conn: MCPServerConnection, command: str, args: list) -> None:
         """在执行本次启动命令前等待用户决定。连接超时或取消会一并撤销弹窗。"""
@@ -1305,6 +1328,26 @@ class MCPClientManager:
         finally:
             clear_pending_confirm(key)
 
+    @staticmethod
+    async def _serve_session(conn: MCPServerConnection, read_stream, write_stream) -> None:
+        """三种传输按同一顺序发布工具目录和就绪信号，已停用的连接不能重新就绪。"""
+        from mcp.client.session import ClientSession
+
+        ready, closing = conn._ready_event, conn._disconnect_event
+        if ready is None or closing is None:
+            raise RuntimeError("MCP 连接尚未初始化")
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            if closing.is_set():
+                return
+            result = await session.list_tools()
+            if closing.is_set():
+                return
+            conn.session = session
+            conn.tools = result.tools
+            ready.set()
+            await closing.wait()
+
     async def _lifespan_stdio(self, conn: MCPServerConnection) -> None:
         command = conn.config.get("command", "")
         args = list(conn.config.get("args") or [])
@@ -1314,7 +1357,6 @@ class MCPClientManager:
 
         await self._confirm_launch(conn, command, args)
 
-        from mcp.client.session import ClientSession
         from mcp.client.stdio import StdioServerParameters, stdio_client
 
         # 显式继承完整父进程环境（代理/证书/镜像源），否则 npx、uvx 常拉包失败
@@ -1334,13 +1376,7 @@ class MCPClientManager:
         try:
             client = stdio_client(params, errlog=errlog) if errlog else stdio_client(params)
             async with client as (read_stream, write_stream):
-                async with ClientSession(read_stream, write_stream) as session:
-                    await session.initialize()
-                    result = await session.list_tools()
-                    conn.session = session
-                    conn.tools = result.tools
-                    conn._ready_event.set()
-                    await conn._disconnect_event.wait()
+                await self._serve_session(conn, read_stream, write_stream)
         finally:
             if errlog:
                 try:
@@ -1349,20 +1385,13 @@ class MCPClientManager:
                     pass
 
     async def _lifespan_sse(self, conn: MCPServerConnection) -> None:
-        from mcp.client.session import ClientSession
         from mcp.client.sse import sse_client
 
         url = conn.config.get("url", "")
         headers = conn.config.get("headers")
 
         async with sse_client(url=url, headers=headers, **_http_client_kwargs(url)) as (read_stream, write_stream):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                result = await session.list_tools()
-                conn.session = session
-                conn.tools = result.tools
-                conn._ready_event.set()
-                await conn._disconnect_event.wait()
+            await self._serve_session(conn, read_stream, write_stream)
 
     async def _lifespan_http(self, conn: MCPServerConnection) -> None:
         auth = _get_oauth_provider(conn.config)
@@ -1370,16 +1399,9 @@ class MCPClientManager:
         await self._use_http(conn, conn.config.get("url", ""), headers=headers, auth=auth)
 
     async def _use_http(self, conn: MCPServerConnection, url: str, **options) -> None:
-        from mcp.client.session import ClientSession
 
         async with _streamable_http(url, **options) as (read_stream, write_stream, _):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                result = await session.list_tools()
-                conn.session = session
-                conn.tools = result.tools
-                conn._ready_event.set()
-                await conn._disconnect_event.wait()
+            await self._serve_session(conn, read_stream, write_stream)
 
     async def _lifespan_http_from_stdio(self, conn: MCPServerConnection) -> None:
         """
@@ -1733,6 +1755,14 @@ class MCPClientManager:
         # 等待就绪或出错
         try:
             await asyncio.wait_for(conn._ready_event.wait(), timeout=timeout)
+        except asyncio.CancelledError:
+            # 发起连接的一方已放弃。只回收它创建的连接，不碰同名的新连接。
+            conn._close_calls()
+            conn._disconnect_event.set()
+            conn.set_state(MCPState.DISABLED)
+            conn._task.cancel()
+            await asyncio.wait({conn._task}, timeout=5)
+            raise
         except asyncio.TimeoutError:
             # 超时必须彻底回收子进程，否则残留进程会占住资源使下次启动失败
             conn._task.cancel()
@@ -1748,6 +1778,11 @@ class MCPClientManager:
             logger.error(f"[MCP] {msg}")
             return False, msg
 
+        if conn._disconnect_event.is_set():
+            return False, "MCP 启动已取消"
+        if not conn._connect_error and (conn._task.done() or conn._call_queue is None):
+            # 就绪事件发出后，等候方真正恢复执行之前，服务也可能已经退出。
+            conn._connect_error = RuntimeError(conn.last_error or "MCP 服务启动后已退出")
         if conn._connect_error:
             err = conn._connect_error
             # 尝试提取更友好的错误信息
@@ -1845,8 +1880,11 @@ class MCPClientManager:
 
         # ── 以下均在锁外执行 ──
         # 通知生命周期 Task 退出（走 async with 正常清理路径）
+        conn._close_calls()
         if disconnect_event:
             disconnect_event.set()
+        if conn._ready_event is not None and not conn._ready_event.is_set():
+            conn._ready_event.set()
 
         # 取消 Task 作为备份（CancelledError 在 async with 内触发 __aexit__）
         if task and not task.done():
@@ -2054,6 +2092,8 @@ class MCPClientManager:
         # 中转一次，让真正的 session.call_tool 落到 lifespan Task 上执行。
         async def _do_call():
             session = conn.session
+            if session is None:
+                return ToolResult(False, error=f"MCP 服务器 '{server_name}' 已断开")
             if expected is not None:
                 current = self.nested_target(prefixed_name)
                 if not current or session is not expected[1] or current[1][1] is not session or current[1][2] is not expected[2]:
@@ -2387,8 +2427,8 @@ class MCPClientManager:
         if "${" in url:
             return "auth_expired", "未填写访问凭据"
 
-        auth = config.get("auth") if isinstance(config.get("auth"), dict) else {}
-        if auth.get("type") == "oauth":
+        auth = config.get("auth")
+        if isinstance(auth, dict) and auth.get("type") == "oauth":
             plugin = _plugin_name_from_source(config)
             if not plugin:
                 return "unreachable", "OAuth 服务器缺少插件来源"
@@ -2530,8 +2570,10 @@ class MCPClientManager:
             if task.done():
                 continue
             conn.set_state(MCPState.DISABLED)
-            conn._disconnect_event.set()
-            if not conn._ready_event.is_set() and not task.cancelling():
+            conn._close_calls()
+            if conn._disconnect_event is not None:
+                conn._disconnect_event.set()
+            if (conn._ready_event is None or not conn._ready_event.is_set()) and not task.cancelling():
                 task.cancel()
             if conn.server_type == "stdio" or conn.config.get("command"):
                 local.add(task)
@@ -2548,8 +2590,9 @@ class MCPClientManager:
             if not local:
                 break
             _, local = await asyncio.wait(local, timeout=timeout)
-            for task in local:
-                loop.signal_stdio(task, force=force)
+            if isinstance(loop, _MCPEventLoop):
+                for task in local:
+                    loop.signal_stdio(task, force=force)
         if local:
             await asyncio.wait(local, timeout=1.0)
 

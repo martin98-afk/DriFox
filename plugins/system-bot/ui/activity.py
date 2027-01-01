@@ -39,7 +39,8 @@ _NEW = re.compile(r"^(?:另一个|另一件|另起|新任务|换个(?:话题|任
 _ADDITIONAL = re.compile(r"^(?:另外|再帮我|顺便|同时|还有个|also\b|separately\b)", re.I)
 _REPLACE_FILE = re.compile(
     r"^(?:请|帮我)?(?:继续|接着|还是|补充|再加|再看|追加|改用|换成|用这.{0,6}(?:替换|更新|重做|重算)|"
-    r"对比|和上|跟上|刚才|上次|这是你要|按这.{0,6}(?:改|重)|continue\b|replace\b|compare\b)", re.I
+    r"对比|和上|跟上|刚才|上次|这是你要|按这.{0,6}(?:改|重)|continue\b|replace\b|compare\b)",
+    re.I,
 )
 _FOLLOW = re.compile(
     r"^(?:请|帮我|那|你)?(?:继续|接着|还是|再(?:看|试|查|做|跑|测|补|改|写|来|发)|刚才|刚刚|之前|上面|"
@@ -57,7 +58,8 @@ _FOLLOW = re.compile(
 )
 _REPLY = re.compile(
     r"^(?:好[的吧嘞]?|可以|行|确认|同意|是的?|对[的]?|没问题|不[用了要]?|要|谢谢你?|多谢|谢了|收到|"
-    r"明白了?|知道了|辛苦了|ok(?:ay)?|yes|no|thanks?|thank you|got it)[。.!！?？\s]*$", re.I
+    r"明白了?|知道了|辛苦了|ok(?:ay)?|yes|no|thanks?|thank you|got it)[。.!！?？\s]*$",
+    re.I,
 )
 _COMMON = set(
     "帮我 帮忙 看看 检查 分析 现在 需要 整理 一下 可以 怎么 生成 进行 给我 方案 一个 这个 请你 直接 "
@@ -73,7 +75,8 @@ _COMMON = set(
 _PREFIX = re.compile(r"^(?:(?:新任务|换个任务|换个话题|另一件事)[，,:：\s]+)?(?:请帮我|帮我|麻烦你|请你)?\s*")
 WANTS_TEAM = re.compile(
     r"(?:分派|分工|分给|分配给|[两二三多2-9]个?(?:位|名)?(?:助手|成员|人|智能体)|"
-    r"(?:并行|分别|独立)(?:计算|复核|查证|核实)|\b(?:delegate|in parallel|two assistants)\b)", re.I
+    r"(?:并行|分别|独立)(?:计算|复核|查证|核实)|\b(?:delegate|in parallel|two assistants)\b)",
+    re.I,
 )
 _STYLE = re.compile(
     r"^(?:请|帮我)?(?:只|仅)?用\s*[一二两三四五六七八九十0-9]+\s*(?:句话?|行字?|段话?|个?字)(?:来)?"
@@ -82,20 +85,23 @@ _STYLE = re.compile(
 _ONLY_CHAT = re.compile(
     r"(?:^|[，。！？；,;!?\s])(?:请)?(?:[只仅](?:要|需(?:要)?)?口头(?:答复|回答|回复)|"
     r"(?:(?:不(?:要|用|必|需要)|禁止|别)(?:再)?(?:使用|调用|用)|不用|无需)(?:任何|外部|所有)?工具|"
-    r"仅对话|no tools)(?=$|[，。！？；,;!?.\s])", re.I
+    r"仅对话|no tools)(?=$|[，。！？；,;!?.\s])",
+    re.I,
 )
 
 
 _MATERIAL_QUESTION = re.compile(
     r"什么|哪个|多少|几[个位箱台份名点时月天号桌页行次年]|哪里|哪[里天种位]|怎么|何时|几点|找出|概括|总结|提炼|"
     r"提取|解读|翻译|复述|解释|计算|核算|列出|列成|给出|汇总|归纳|摘[要录]|回答|请查看附件|[？?]|"
-    r"\b(?:summari[sz]e|extract|how many|what|where|when|who|translate|explain)\b", re.I
+    r"\b(?:summari[sz]e|extract|how many|what|where|when|who|translate|explain)\b",
+    re.I,
 )
 _EXTERNAL_ACTION = re.compile(
     r"工具|搜索|搜一下|查找|联网|上网|网页|网站|外部|最新|实时|工作[区目]|文件夹|目录|本地|磁盘|终端|路径|"
     r"创建|新建|生成|另存|保存|写[到入成]|导出|交付|下载|上传|发送|发给|修改|编辑|更新|替换|删除|执行|运行|"
     r"代码库|项目中|对照|调用|https?://|[/\\]|\.([A-Za-z0-9]{2,6})\b|"
-    r"\b(?:web|workspace|local|directory|tool|search|create|generate|write|export|save|send|run|update|edit)\b", re.I
+    r"\b(?:web|workspace|local|directory|tool|search|create|generate|write|export|save|send|run|update|edit)\b",
+    re.I,
 )
 
 
@@ -114,20 +120,28 @@ _SIMPLE_SUM = re.compile(
 _SHORT_TEXT = re.compile(
     r"^(?:(?:请|帮我|麻烦你|给我|请帮我)?写(?:一[条份段句封首个篇])?.{0,32}"
     r"(?:告示|邀请语?|邀请函|开场白|贺词|祝福语?|文案|短诗|短句|标语|宣传语|口号)(?:[，。！？,!\s]|$)|"
-    r"(?:你好|嗨|早上好|晚安|谢谢你?|多谢|谢了|辛苦了|hello|hi|thanks?|thank you)[！!。.，,\s]*$)", re.I
+    r"(?:你好|嗨|早上好|晚安|谢谢你?|多谢|谢了|辛苦了|hello|hi|thanks?|thank you)[！!。.，,\s]*$)",
+    re.I,
 )
 
 
 def arithmetic_question(text):
     """人数或库存的简单变化在对话内计算。缺少原始数量时直接澄清，不查找本机文件。"""
-    return len(text) <= 144 and bool(_HEADCOUNT.search(text) or _SIMPLE_SUM.match(text)) and not _EXTERNAL_ACTION.search(text)
+    return (
+        len(text) <= 144
+        and bool(_HEADCOUNT.search(text) or _SIMPLE_SUM.match(text))
+        and not _EXTERNAL_ACTION.search(text)
+    )
 
 
 def conversation_only(text):
     """可直接完成的短对话不附带工具清单和分工指令。带操作、查证或协作要求时照常提供能力。"""
     if len(text) > 144 or _EXTERNAL_ACTION.search(text) or WANTS_TEAM.search(text):
         return False
-    if re.search(r"查证|核实|验证|查阅|根据|引用|参考|读取|文档|附件|资料|调研|链接|明细|推送|邮件|发布|发帖|安排|提醒|日历|代码|脚本|按钮|实现|修复",text):
+    if re.search(
+        r"查证|核实|验证|查阅|根据|引用|参考|读取|文档|附件|资料|调研|链接|明细|推送|邮件|发布|发帖|安排|提醒|日历|代码|脚本|按钮|实现|修复",
+        text,
+    ):
         return False
     return arithmetic_question(text) or bool(_SHORT_TEXT.search(text.strip()))
 
@@ -222,8 +236,9 @@ def _from_replies(recent, rows, words, query):
 
 def material_terms(blocks):
     """仅在后台提取已交给该活动的文本附件词项，不读目录、不索引图片或工具输出。"""
-    parts = (b["text"][:4096].replace("以下仅为提取的文字，不含插图和版式。", "")
-             for b in blocks if b.get("type") == "text")
+    parts = (
+        b["text"][:4096].replace("以下仅为提取的文字，不含插图和版式。", "") for b in blocks if b.get("type") == "text"
+    )
     return _terms("\n".join(islice(parts, 4))) - _COMMON
 
 
@@ -258,7 +273,7 @@ def related(jobs, text, requested="", rows=(), materials=None):
         if not match:
             raise ValueError("原活动已不存在，请回到主对话后发送。")
         return match
-    query = _ONLY_CHAT.sub("",text.strip()).strip("，。；,; ")
+    query = _ONLY_CHAT.sub("", text.strip()).strip("，。；,; ")
     if not query or _NEW.search(query) or preference(query):
         return None
     recent = {}
@@ -299,7 +314,14 @@ def related(jobs, text, requested="", rows=(), materials=None):
         return prior
     if len(query) <= 48 and re.search(r"(?:[呢吗么？?]|多少|几点|哪里|哪个|哪天|多久|几位)$", query):
         # 简短的时间、数量、地点追问可能只与附件中的一个词重叠。只沿用最近一项材料。
-        upload = next((r for r in reversed(rows) if r.get("who") == "User" and r.get("activityId") == latest["activityId"] and r.get("attachments")), None)
+        upload = next(
+            (
+                r
+                for r in reversed(rows)
+                if r.get("who") == "User" and r.get("activityId") == latest["activityId"] and r.get("attachments")
+            ),
+            None,
+        )
         if upload and materials and words & materials.get(upload.get("id"), set()):
             return latest
     if _FOLLOW.search(query) or _REPLY.match(query):
@@ -333,8 +355,14 @@ def submission(target, jobs, text, files, refs, client, no_tools, requested, mat
     elif files and not excerpt and not _NEW.search(text.strip()):
         pending = next((j for j in reversed(own) if j.get("activityId") and not j.get("scheduleId")), None)
         if pending and pending.get("needsInput") and len(text.strip()) <= 24:
-            answer = next((r.get("text", "") for r in reversed(lines(target))
-                           if r.get("runId") == pending["id"] and r.get("who") != "User"), "")
+            answer = next(
+                (
+                    r.get("text", "")
+                    for r in reversed(lines(target))
+                    if r.get("runId") == pending["id"] and r.get("who") != "User"
+                ),
+                "",
+            )
             if re.search(r"(?:请|需要|等待).{0,16}(?:上传|附件|发来|文件|文档|图片|表格)", answer[-140:]):
                 prior = pending
     run = uid()
@@ -399,9 +427,13 @@ def aside_history(target, jobs, text, requested, materials):
     if not topic:
         return [] if any(j.get("activityId") for j in own) else lines(target)
     current = [
-        r for r in lines(target)
-        if r.get("runId") and r.get("activityId") == topic["activityId"]
-        and not r.get("temporary") and not r.get("delegated") and not r.get("aside")
+        r
+        for r in lines(target)
+        if r.get("runId")
+        and r.get("activityId") == topic["activityId"]
+        and not r.get("temporary")
+        and not r.get("delegated")
+        and not r.get("aside")
     ]
     return recall.relevant(current, text, _COMMON)
 
@@ -425,7 +457,10 @@ def note_outcome(job, replies):
     # 兼容直接用自然语言提问的模型，不把可选的客套追问标为阻塞。
     if row := next((r for r in reversed(replies) if r.get("botId") == job.get("botId") and r.get("text")), None):
         end = row["text"].rstrip()[-220:]
-        if re.search(r"(?:^|[。！？\n])\s*(?:请(?:先|你|再)?(?:补充|提供|确认|选择|告诉我)|还缺少|需要你|能否提供|请问)[^。\n]{1,80}[。？?！!：:]?$", end):
+        if re.search(
+            r"(?:^|[。！？\n])\s*(?:请(?:先|你|再)?(?:补充|提供|确认|选择|告诉我)|还缺少|需要你|能否提供|请问)[^。\n]{1,80}[。？?！!：:]?$",
+            end,
+        ):
             job["needsInput"] = True
 
 

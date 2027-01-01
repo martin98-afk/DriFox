@@ -131,8 +131,10 @@ def test_bot_main_entry_and_companion(ui_app, qtbot, monkeypatch, ui_capture):
             qtbot.waitUntil(lambda: read("return !$('#dri-activity').hidden"))
             click("[data-tab=活动]")
             drag_title(".dri-activity-top", 0.5, 0.5, True)
-            qtbot.waitUntil(lambda: read("""const row=$('.dri-activity-row[data-activity-id]'), r=row?.getBoundingClientRect();
-                return !!r && !!r.width && row.contains(root.elementFromPoint(r.left+r.width/2,r.top+r.height/2))"""))
+            qtbot.waitUntil(
+                lambda: read("""const row=$('.dri-activity-row[data-activity-id]'), r=row?.getBoundingClientRect();
+                return !!r && !!r.width && row.contains(root.elementFromPoint(r.left+r.width/2,r.top+r.height/2))""")
+            )
             click(".dri-activity-row[data-activity-id]")
             qtbot.waitUntil(lambda: read("return !!$('.dri-activity-heading').offsetWidth"))
             drag_title(".dri-activity-heading", 0.5, 0.5, True)

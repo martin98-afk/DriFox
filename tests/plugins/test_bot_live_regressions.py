@@ -19,9 +19,12 @@ def test_new_upload_isolated_and_short_followup_after_restart(bot, qtbot, tmp_pa
     first = bot.controller()
     source = tmp_path / "库存.xlsx"
     with ZipFile(source, "w") as archive:
-        archive.writestr("xl/worksheets/sheet1.xml", """<worksheet><sheetData>
+        archive.writestr(
+            "xl/worksheets/sheet1.xml",
+            """<worksheet><sheetData>
             <row><c r="A1" t="inlineStr"><is><t>水杯</t></is></c><c r="B1"><v>541</v></c></row>
-            </sheetData></worksheet>""")
+            </sheetData></worksheet>""",
+        )
     received = []
 
     def stream(cfg, messages, tools, *args):
@@ -271,9 +274,12 @@ def test_document_parts_are_text_only_and_malformed_material_is_explicit(bot, tm
     docs = import_module(bot.__name__ + ".documents")
     word = tmp_path / "agenda.docx"
     with ZipFile(word, "w") as archive:
-        archive.writestr("word/document.xml", """<w:document xmlns:w="urn:word"><w:body>
+        archive.writestr(
+            "word/document.xml",
+            """<w:document xmlns:w="urn:word"><w:body>
             <w:p><w:r><w:t>到场</w:t><w:t>时间</w:t></w:r></w:p><w:p><w:r><w:t>16:25</w:t></w:r></w:p>
-            </w:body></w:document>""")
+            </w:body></w:document>""",
+        )
         archive.writestr("word/other.xml", "unreferenced data")
     assert docs.text(word).endswith("到场时间\n16:25")
     slides = tmp_path / "slides.pptx"
@@ -284,13 +290,18 @@ def test_document_parts_are_text_only_and_malformed_material_is_explicit(bot, tm
     assert content.index("月桂厅") < content.index("浮光馆")
     assert "第 2 页，共 2 页" in content
     with ZipFile(slides, "a") as archive:
-        archive.writestr("ppt/presentation.xml",
-            '<list xmlns:r="r"><sldId r:id="later"/><sldId r:id="external"/><sldId r:id="earlier"/></list>')
-        archive.writestr("ppt/_rels/presentation.xml.rels", """<relationships>
+        archive.writestr(
+            "ppt/presentation.xml",
+            '<list xmlns:r="r"><sldId r:id="later"/><sldId r:id="external"/><sldId r:id="earlier"/></list>',
+        )
+        archive.writestr(
+            "ppt/_rels/presentation.xml.rels",
+            """<relationships>
              <rel Id="later" Target="slides/slide12.xml"/>
              <rel Id="earlier" Target="/ppt/slides/slide2.xml"/>
              <rel Id="external" TargetMode="External" Target="slides/slide7.xml"/>
-             </relationships>""")
+             </relationships>""",
+        )
         archive.writestr("ppt/slides/slide7.xml", "<s><p><t>未使用页面</t></p></s>")
     reordered = docs.text(slides)
     assert reordered.index("浮光馆") < reordered.index("月桂厅") and "未使用页面" not in reordered
@@ -299,13 +310,16 @@ def test_document_parts_are_text_only_and_malformed_material_is_explicit(bot, tm
         archive.writestr("xl/_rels/workbook.xml.rels", '<r><x Id="e" Target="worksheets/sheet5.xml"/></r>')
         archive.writestr("xl/workbook.xml", '<w xmlns:r="r"><sheet r:id="e" name="南仓"/></w>')
         archive.writestr("xl/sharedStrings.xml", "<sst><si><r><t>礼</t></r><r><t>袋</t></r></si></sst>")
-        archive.writestr("xl/worksheets/sheet5.xml", """<worksheet><sheetData>
+        archive.writestr(
+            "xl/worksheets/sheet5.xml",
+            """<worksheet><sheetData>
             <row><c r="A2" t="s"><v>0</v></c><c r="C2"><v>14</v></c><c r="D2"><f>10+14</f></c></row>
-            </sheetData></worksheet>""")
+            </sheetData></worksheet>""",
+        )
     text = docs.text(book)
     assert "工作表 南仓" in text and "A2=礼袋" in text and "C2=14" in text and "未计算公式 10+14" in text
     with ZipFile(word, "w") as archive:
-        archive.writestr("word/document.xml", '<!DOCTYPE document><document><p><t>text</t></p></document>')
+        archive.writestr("word/document.xml", "<!DOCTYPE document><document><p><t>text</t></p></document>")
     with pytest.raises(ValueError, match="文档类型"):
         docs.text(word)
     word.write_bytes(b"not an office file")

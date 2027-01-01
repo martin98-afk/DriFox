@@ -2333,9 +2333,8 @@ class HistoryManager:
 
         Args:
             session_id: 目标会话 ID
-            release_messages_only: True 仅置空 messages（保留记录元数据，
-                供历史列表展示；get_session_by_session_id 已有「messages 空
-                → SQLite 懒加载回填」机制，置空不影响恢复）；
+            release_messages_only: True 仅释放可从存储恢复的消息，保留历史元数据。
+                未启用存储时，正文只有这一份，跳过回收并返回 False。
                 False 完全移除该记录并标记缓存脏。
 
         Returns:
@@ -2345,6 +2344,8 @@ class HistoryManager:
             return False
         self._ensure_history_loaded()
         with self._history_lock:
+            if release_messages_only and (not self._use_sqlite or self._session_store is None):
+                return False
             index = self.find_index_by_session_id(session_id)
             if index is not None:
                 s = self._history_sessions[index]
@@ -2375,7 +2376,7 @@ class HistoryManager:
         [MEM] messages 所有权收敛（批 IV）：唯一权威释放入口。
 
         - 调用方只需提供「活跃 session_id 集合」（通常 = SessionManager 当前持有）
-        - _history_sessions 里其余全部置空 + 打 _messages_released 标记
+        - 仅回收可从存储恢复的非活跃正文，并打 _messages_released 标记
         - 关窗 / 多窗口 / 跨进程场景自动覆盖，无 UI 层重复实现
 
         守卫语义（与 remove_session(release_messages_only=True) 一致）：
@@ -2393,6 +2394,9 @@ class HistoryManager:
             本次释放的会话数
         """
         self._ensure_history_loaded()
+        # 未启用存储或初始化失败时，历史记录本身是唯一副本。
+        if not self._use_sqlite or self._session_store is None:
+            return 0
         # 回收是尽力而为。不要让界面等待写盘锁，也不要在后台正写正文时修改记录。
         lock = self._get_history_lock()
         if not lock.acquire(blocking=False):

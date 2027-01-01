@@ -52,7 +52,7 @@ def _ordered_parts(archive, parse, *, slides=False):
     for node in parse(manifest).iterfind(".//{*}" + item):
         rel = next((v for k, v in node.attrib.items() if k.endswith("}id")), None)
         if rel in index:
-            ordered.append((node.get("name") or str(len(ordered)+1), index[rel]))
+            ordered.append((node.get("name") or str(len(ordered) + 1), index[rel]))
     return ordered
 
 
@@ -115,8 +115,10 @@ def _pdf(path):
     except ImportError as exc:
         raise ValueError("本机 PDF 阅读组件不可用，请导出文字后再发。") from exc
     with objc.autorelease_pool():
-        doc = getattr(Quartz.PDFKit, "PDFDocument").alloc().initWithURL_(
-            getattr(Foundation, "NSURL").fileURLWithPath_(str(path))
+        doc = (
+            getattr(Quartz.PDFKit, "PDFDocument")
+            .alloc()
+            .initWithURL_(getattr(Foundation, "NSURL").fileURLWithPath_(str(path)))
         )
         if not doc or doc.isLocked():
             raise ValueError("无法打开 PDF，请上传可正常阅读且未加密的副本。")
@@ -149,7 +151,7 @@ def text(path):
 
     parts, size = [], 0
     try:
-        for part in (_pdf(path) if suffix == ".pdf" else _office(path)):
+        for part in _pdf(path) if suffix == ".pdf" else _office(path):
             size += len(part) + 1
             if size > _MAX_TEXT:
                 raise ValueError("文档正文超过 10 万字，请只发需要处理的部分。")

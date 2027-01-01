@@ -344,7 +344,9 @@ class Api(Services):
         if ch == "team.attention":
             return self.attention(p)
         if ch == "team.activity.resolve":
-            job = next((j for j in activity.latest_jobs(self.data["jobs"], c.primary["id"]) if j["id"] == p["jobId"]), None)
+            job = next(
+                (j for j in activity.latest_jobs(self.data["jobs"], c.primary["id"]) if j["id"] == p["jobId"]), None
+            )
             if not job or job.get("status") != "completed" or not job.get("needsInput"):
                 raise ValueError("活动已更新，请查看最新进度。")
             job.update(needsInput=False, resolved=True)
@@ -719,7 +721,9 @@ class Api(Services):
         prompt = job["task"]
         context = log[:origin]
         if job.get("activityId"):
-            context = activity.history(target, job, self.data["jobs"], before_user=root, refs=original.get("references"))
+            context = activity.history(
+                target, job, self.data["jobs"], before_user=root, refs=original.get("references")
+            )
         resume = None
         if action == "continue":
             resume = resume_plan(target, rows, members, job)
@@ -733,8 +737,12 @@ class Api(Services):
         previous = None
         if key := p.get("modelKey"):
             if (
-                action != "retry" or target is not self.c.primary or not job.get("modelIssue")
-                or job.get("toolCalls") or job.get("status") != "error" or job.get("scheduleId")
+                action != "retry"
+                or target is not self.c.primary
+                or not job.get("modelIssue")
+                or job.get("toolCalls")
+                or job.get("status") != "error"
+                or job.get("scheduleId")
                 or not any(j is job for j in activity.latest_jobs(self.data["jobs"], target["id"]))
             ):
                 raise ValueError("活动已更新，请检查进度后再试。")
@@ -746,7 +754,9 @@ class Api(Services):
             model.resolve(dict(target, modelKey=key, thinkingLevel=level))
             target.update(modelKey=key, thinkingLevel=level)
         try:
-            if not self.c.start(target, prompt, original.get("attachments"), original.get("references"), recovery=recovery):
+            if not self.c.start(
+                target, prompt, original.get("attachments"), original.get("references"), recovery=recovery
+            ):
                 raise ValueError("当前会话忙或不可用。")
         except Exception:
             if previous:

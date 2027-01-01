@@ -1516,7 +1516,7 @@
       outbox.reconcile(state);
       const history = [...chatLines(selected2?.kind, item), ...outbox.lines(selected2)].filter(activity.visible);
       history.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
-      const lines = pages.project(selectionKey(selected2), history, activity.enabled())
+      const lines = pages.project(selectionKey(selected2), history, activity.enabled(), transcriptNavigation.pinned)
         .map(line => ({ ...line, text: readable(line.text), reaction: reactions.value(selected2, line) }));
       const questions = chatQuestions(), views = chatViews(), asides = chatAsides();
       const emptyChat = !lines.length && !questions.length && !views.length && !asides.length;

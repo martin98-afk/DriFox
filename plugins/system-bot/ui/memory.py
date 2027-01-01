@@ -5,7 +5,10 @@ import re
 from .store import memory_key, now, uid
 
 LIMIT = 20_000
-_EXPLICIT = re.compile(r"^(?:(?:请|帮我)?记住(?:一下)?|更正(?:记忆)?|更新记忆|remember(?: that)?)\s*[：:,，]?\s*", re.I)
+_EXPLICIT = re.compile(
+    r"^(?:(?:请|帮我)?记住(?:一下)?|更正记忆|更正(?=\s*[：:]|[^，。！？\n]{1,28}改[为成])|更新记忆|remember(?: that)?)\s*[：:,，]?\s*",
+    re.I,
+)
 _PREFERENCE = re.compile(r"^(?:以后|今后|从现在起|我习惯|我偏好|我希望以后|每次都|I prefer\b|from now on\b)", re.I)
 _SENSITIVE = re.compile(
     r"密码|口令|验证码|密钥|私钥|令牌|身份证|银行卡|不要记|别记|无需记|不用记|不要保存|"

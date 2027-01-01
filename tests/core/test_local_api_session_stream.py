@@ -23,34 +23,6 @@ class _FakeCfg(dict):
     load_error = False
 
 
-class _FakeStream:
-    """只带映射所需字段的 _APIStream 替身。"""
-
-    def __init__(self, stream_id="s1", session_id="sid-1", loop=None):
-        self.stream_id = stream_id
-        self.session_id = session_id
-        self.loop = loop or asyncio.new_event_loop()
-        self.token = ""
-        self.queue: asyncio.Queue = asyncio.Queue()
-        self.pieces = []
-        self.pushed = []
-        self.finished = False
-
-    content = property(lambda self: "".join(self.pieces))
-    closed = property(lambda self: self.finished)
-
-    def append_content(self, piece):
-        self.pieces.append(piece)
-
-    def push(self, payload):
-        self.pushed.append(payload)
-
-    def finish(self):
-        self.finished = True
-
-    close = finish
-
-
 def _collect(loop, stream):
     async def drain():
         await asyncio.sleep(0)
@@ -123,12 +95,12 @@ def test_stream_event_error_finishes_with_error_frame():
         loop.close()
 
 
-def test_stream_event_permission_uses_gateway_auto_approve(monkeypatch):
+async def test_stream_event_permission_uses_gateway_auto_approve(monkeypatch):
     handler = sh.APISessionHandler(lambda: None)
     calls = []
     monkeypatch.setattr(sh, "session_command", lambda *a, **k: calls.append((a, k)) or True)
     monkeypatch.setattr(sh, "sandbox_config", lambda: _FakeCfg(gateway_auto_approve=True))
-    stream = _FakeStream()
+    stream = sh._APIStream("s1", "sid-1", asyncio.get_running_loop())
     stream.token = "tok"
     handler._on_stream_event(
         stream,
@@ -138,7 +110,7 @@ def test_stream_event_permission_uses_gateway_auto_approve(monkeypatch):
     assert calls[0][1]["session_id"] == "sid-1"
 
 
-def test_stream_event_permission_sandbox_confirm_denies(monkeypatch):
+async def test_stream_event_permission_sandbox_confirm_denies(monkeypatch):
     handler = sh.APISessionHandler(lambda: None)
     calls = []
     monkeypatch.setattr(sh, "session_command", lambda *a, **k: calls.append((a, k)) or True)
@@ -150,7 +122,7 @@ def test_stream_event_permission_sandbox_confirm_denies(monkeypatch):
             return "confirm"
 
     monkeypatch.setattr(sh, "sandbox", _Sandbox)
-    stream = _FakeStream()
+    stream = sh._APIStream("s1", "sid-1", asyncio.get_running_loop())
     stream.token = "tok"
     handler._on_stream_event(
         stream,
@@ -160,17 +132,6 @@ def test_stream_event_permission_sandbox_confirm_denies(monkeypatch):
 
 
 # ── 3. chat_stream 全链路（桩替换会话服务通道） ──
-
-
-class _FakeHistory:
-    def __init__(self, record):
-        self._record = record
-
-    def get_session_by_session_id(self, session_id):
-        return dict(self._record) if session_id == self._record["session_id"] else None
-
-    def _load_from_sqlite(self):
-        return None
 
 
 def test_chat_stream_drives_session_service(monkeypatch):
@@ -184,9 +145,7 @@ def test_chat_stream_drives_session_service(monkeypatch):
         "last_time": "2026-12-31 10:00:00",
     }
     handler = sh.APISessionHandler(lambda: None)
-    handler._api_history_manager = _FakeHistory(record)
-    handler._api_history_manager_widget_id = None
-    handler._session_record = lambda session_id: dict(record) if session_id == "sid-1" else None
+    monkeypatch.setattr(handler, "_session_record", lambda session_id: dict(record) if session_id == "sid-1" else None)
 
     def fake_command(token, name, *args, **kwargs):
         calls.append((name, args, kwargs))
@@ -245,9 +204,9 @@ def test_chat_stream_drives_session_service(monkeypatch):
     assert send[1] == ("sid-1", events[0]["stream_id"], "你好")
 
 
-def test_chat_stream_rejects_missing_session():
+def test_chat_stream_rejects_missing_session(monkeypatch):
     handler = sh.APISessionHandler(lambda: None)
-    handler._session_record = lambda session_id: None
+    monkeypatch.setattr(handler, "_session_record", lambda session_id: None)
 
     async def run():
         return [f async for f in handler.chat_stream("missing", "hi")]
@@ -275,7 +234,7 @@ def test_queued_main_timeout_never_executes_late(monkeypatch):
 @pytest.mark.parametrize("stop", ["disconnect", "stop", "close"])
 async def test_cancel_during_attach_does_not_send_or_orphan_client(monkeypatch, stop):
     handler = sh.APISessionHandler(lambda: None)
-    handler._session_record = lambda _: {"session_id": "sid-1", "messages": []}
+    monkeypatch.setattr(handler, "_session_record", lambda _: {"session_id": "sid-1", "messages": []})
     entered, leave = threading.Event(), threading.Event()
     calls = []
 
@@ -324,9 +283,9 @@ async def test_cancel_during_attach_does_not_send_or_orphan_client(monkeypatch, 
         await gen.aclose()
 
 
-async def test_rejected_stream_does_not_hold_lock_during_yield():
+async def test_rejected_stream_does_not_hold_lock_during_yield(monkeypatch):
     handler = sh.APISessionHandler(lambda: None)
-    handler._session_record = lambda _: {"session_id": "sid-1"}
+    monkeypatch.setattr(handler, "_session_record", lambda _: {"session_id": "sid-1"})
     handler.close()
     gen = handler.chat_stream("sid-1", "hello")
     try:
