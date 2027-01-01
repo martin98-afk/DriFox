@@ -434,6 +434,8 @@ class SessionViews:
                         sent, queued = result, None
                     elif name == "is_session_pinned":
                         sent, queued = bool(result), None
+                    elif name == "team_watch_snapshot":
+                        sent, queued = result, None
                     elif name == "commit_generated_title":
                         sent, queued = bool(result), False
                     else:
@@ -441,9 +443,9 @@ class SessionViews:
                             raise ValueError("无效的会话提交回执")
                         sent, queued = result
                 except Exception as error:
-                    settled(None if name in ("activate_history", "is_session_pinned") else False, error)
+                    settled(None if name in ("activate_history", "is_session_pinned", "team_watch_snapshot") else False, error)
                 else:
-                    if name in ("activate_history", "is_session_pinned"):
+                    if name in ("activate_history", "is_session_pinned", "team_watch_snapshot"):
                         settled(sent, None)
                     else:
                         settled(sent, None, queued)
@@ -571,6 +573,9 @@ class SessionViews:
         if name == "query_history_pinned":
             settled, sid = args
             return self._request("state", token, "is_session_pinned", (sid,), {}, settled=settled)
+        if name == "query_team_watch":
+            settled, watched = args
+            return self._request("state", token, "team_watch_snapshot", (watched,), {}, settled=settled)
         if name == "submit_history_activation":
             settled, *payload = args
             client = self.clients[token]

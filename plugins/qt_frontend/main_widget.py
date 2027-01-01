@@ -6294,6 +6294,8 @@ class OpenAIChatToolWindow(
             # 直接作为工具/子进程 cwd，相对路径依赖进程 cwd，换启动目录即失效
             temp_dir = os.path.abspath(str(base_paths.get_app_data_dir() / "tmp-sessions" / window_id))
             os.makedirs(temp_dir, exist_ok=True)
+            self._has_temp_workspace = True
+            self._projected_temp_workdir = temp_dir
             self._write_temp_owner(window_id)
             if self.backend and self.backend.tool_resources:
                 self.backend.tool_resources.set_workdir(temp_dir)
@@ -6771,7 +6773,7 @@ class OpenAIChatToolWindow(
             # ★ 必须在 cancel_streaming 之后：流式中关页时 worker 还持有 tmp 目录内
             # 文件句柄，先删会因 Windows 句柄锁基本失败（review m3）
             # 保留的临时会话（_temp_sessions）同样用这份目录，关窗一并清掉
-            if self.__dict__.get("_is_temp_scope", False) or self.__dict__.get("_temp_sessions"):
+            if self.__dict__.get("_is_temp_scope", False) or self.__dict__.get("_temp_sessions") or self.__dict__.get("_has_temp_workspace"):
                 try:
                     import shutil
 

@@ -382,10 +382,15 @@ class SessionClient(QObject):
     def query_history_pinned(self, sid, settled):
         return self._transport.command(self._key, "query_history_pinned", settled, sid)
 
-    def activate_history_async(self, sid, *, expected_session_id, navigation, ticket, settled, dirty=False, pinned=False, workdir_hint=None):
+    def query_team_watch(self, watched, settled):
+        return self._transport.command(self._key, "query_team_watch", settled, watched)
+
+    def activate_history_async(self, sid, *, expected_session_id, navigation, ticket, settled, dirty=False, pinned=False, workdir_hint=None, temporary_target=False):
         return self._transport.command(
             self._key, "submit_history_activation", settled, sid,
-            expected_session_id=expected_session_id, navigation=navigation, ticket=ticket, dirty=dirty, pinned=pinned, workdir_hint=workdir_hint,
+            expected_session_id=expected_session_id, navigation=navigation, ticket=ticket, dirty=dirty, pinned=pinned,
+            workdir_hint=workdir_hint, temporary_target=temporary_target,
+            permission_snapshot=self._controller.snapshot() if self._controller is not None else None,
         )
 
     resolve_session_for_runner = partialmethod(_read, "resolve_session_for_runner")

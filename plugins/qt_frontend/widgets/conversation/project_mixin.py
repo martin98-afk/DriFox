@@ -399,6 +399,8 @@ class ProjectMixin(ConversationHost):
         # 临时对话页：tmp 目录不入实例缓存/DB，三级链会在 DB 层错拿源项目目录，
         # 直接返回 tool_resources 当前工作目录（= tmp-sessions/{window_id}）
         if self.__dict__.get("_is_temp_scope", False):
+            if projected := self.__dict__.get("_projected_temp_workdir"):
+                return projected
             if self.backend and self.backend.tool_resources:
                 wd = self.backend.tool_resources.get_workdir()
                 if wd:

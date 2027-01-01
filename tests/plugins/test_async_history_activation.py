@@ -176,3 +176,49 @@ def test_kept_running_retirement_rechecks_when_activity_changes():
     host._retire_kept_running_if_idle("sid")
     callbacks[2](False, None)
     host._expire_kept_session.assert_called_once_with("sid")
+
+
+def test_default_project_resolution_never_reuses_temporary_directory(tmp_path, monkeypatch):
+    from plugins.session_backend import dependencies
+    from plugins.session_backend.services.clients import _activation_workspace
+
+    temp = tmp_path / "tmp-session"
+    temp.mkdir()
+    detector = SimpleNamespace(
+        resolve_workdir_or_main=lambda path: path,
+        detect_git=lambda path: None,
+    )
+    monkeypatch.setattr(dependencies, "git_worktree", SimpleNamespace(GitWorktreeDetector=detector))
+    monkeypatch.setattr(dependencies, "base_paths", SimpleNamespace(get_default_workspaces_dir=lambda _: str(tmp_path)))
+    monkeypatch.setattr(
+        dependencies, "base_settings", lambda: SimpleNamespace(default_workspaces_dir=SimpleNamespace(value=""))
+    )
+    backend = SimpleNamespace(memory_manager=None, current_project="P", tool_resources=SimpleNamespace(get_workdir=lambda: str(temp)))
+    assert _activation_workspace(backend, {"project": "P"}, None, previous_temp=True) == (
+        str(tmp_path / "P"), "", True
+    )
+
+
+def test_team_watcher_uses_async_capability_receipt(monkeypatch):
+    from concurrent.futures import Future
+    from plugins.session_service import connection
+
+    views = SessionViews()
+    remote = Mock(side_effect=AssertionError("sync transport must not be called"))
+    views.clients["t"] = {"exchange": remote}
+    views.views["t"] = {}
+    views.versions["t"] = 1
+    done = Mock()
+    rows = [("/mail/one", "one", ["m1"])]
+    monkeypatch.setattr(views, "_accept", Mock(return_value=rows))
+    calls = []
+    monkeypatch.setattr(connection, "submit", lambda op, callback, **kw: calls.append((op, callback, kw)))
+    views.command("t", "query_team_watch", done, ["/mail/old"])
+    op, cb, kw = calls.pop()
+    assert op is remote and kw["kind"] == "state" and kw["name"] == "team_watch_snapshot"
+    assert kw["args"] == [["/mail/old"]]
+    future = Future()
+    future.set_result((rows, None, None))
+    cb(future)
+    done.assert_called_once_with(rows, None)
+    remote.assert_not_called()

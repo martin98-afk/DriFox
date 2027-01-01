@@ -69,6 +69,9 @@ class Controller(QObject):
         self.reading = False
         self.fault = ""
         self.closed = False
+        self._checkpoint_tasks = None
+        self._checkpoint_pending = False
+        self._checkpoint_inflight = False
         self.pump = QTimer(self)
         self.pump.timeout.connect(self.drain)
         self.clock = QTimer(self)
@@ -86,6 +89,14 @@ class Controller(QObject):
         self.current = self.primary
         activity.associate_legacy(self.primary, self.data["jobs"])
         self.api = Api(self)
+        if base is None:
+            from drifox_zero.sdk import pool_for
+
+            try:
+                if pool := pool_for("system-bot", surface="ui"):
+                    self._checkpoint_tasks = pool.branch("task.background", owner=self)
+            except (KeyError, PermissionError, RuntimeError):
+                pass  # 旧宿主/独立测试仍保留同步持久化契约。
         self.clock.start(5000)
         self._restore_materials()
 
@@ -197,6 +208,45 @@ class Controller(QObject):
             self.fault = f"保存失败，已暂停发送。{exc}"
             self.error.emit(self.fault)
             return False
+
+    def checkpoint(self):
+        """高频快照交给 Zero 的受管任务；最多一个写者和一个合并的待写标记。"""
+        if self.fault or self.closed:
+            return False
+        if self._checkpoint_tasks is None or self.closing:
+            return self.save()
+        # 正在写盘时只标脏，不反复深拷贝整个对话历史。
+        self._checkpoint_pending = True
+        self._launch_checkpoint()
+        return not self.fault
+
+    def _launch_checkpoint(self):
+        if self._checkpoint_inflight or self.fault or self.closed or self.closing or not self._checkpoint_pending:
+            return
+        self._checkpoint_pending = False
+        self._checkpoint_inflight = True
+        store = self.store
+
+        def done(_):
+            self._checkpoint_inflight = False
+            if not self.closed:
+                self._launch_checkpoint()
+
+        def fail(error):
+            self._checkpoint_inflight = False
+            self._checkpoint_pending = False
+            if not self.closed:
+                self.fault = f"保存失败，已暂停发送。{error}"
+                self.error.emit(self.fault)
+                self.changed.emit()
+
+        try:
+            snapshot = store.capture()
+            self._checkpoint_tasks["task.background"](
+                lambda task: store.write_snapshot(snapshot), name="bot-checkpoint", on_done=done, on_error=fail
+            )
+        except (KeyError, PermissionError, RuntimeError, OSError, ValueError, TypeError) as exc:
+            fail(exc)
 
     def refresh(self):
         self.save()
@@ -648,7 +698,10 @@ class Controller(QObject):
             if self.active.get(key) is turn:
                 # 同一批事件只写一次原子快照。finish 已经写入最终状态。
                 if checkpoint:
-                    self.save()
+                    if new_requests:
+                        self.save()
+                    else:
+                        self.checkpoint()
                 if new_requests:
                     # 同一拍到达的审批共用一次快照和一次界面刷新，避免逐个重建审批栏。
                     self.changed.emit()
@@ -782,6 +835,12 @@ class Controller(QObject):
         for key in list(self.active):
             self.stop(key)
         self.tool_previews.clear()
+        if self._checkpoint_pending or self._checkpoint_inflight:
+            self.save()  # 退出/卸载是持久化屏障，不能丢掉未运行的最后一份快照。
+        self._checkpoint_pending = False
+        if self._checkpoint_tasks is not None:
+            self._checkpoint_tasks.close()
+            self._checkpoint_tasks = None
         self.closed = True
         if hasattr(self, "api"):
             self.api.close_uploads()

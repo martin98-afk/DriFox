@@ -1364,6 +1364,24 @@ class HistorySessionMixin(ConversationHost):
         except Exception:  # noqa: BLE001
             logger.exception("[TeamMarkers] 恢复默认智能体失败")
 
+    def _apply_team_activation_projection(self, projected):
+        """只应用执行端已确认的角色、许可和身份，不重复登记或切换引擎。"""
+        identity = projected["identity"]
+        had_team = bool(self.__dict__.get("_team_run_id"))
+        self._team_run_id = identity.get("run_id", "")
+        self._team_name = identity.get("name", "")
+        self._team_agent_name = identity.get("agent", "")
+        self._activation_team_title = (self._team_run_id, projected["title"])
+        controller = self.__dict__.get("_tool_permission_controller")
+        if controller is not None:
+            controller.restore_snapshot(projected["permissions"])
+        if self.__dict__.get("_current_agent") != projected["agent"]:
+            self._pending_agent_switch = None
+            self._current_agent = projected["agent"]
+            self._invalidate_welcome_card()
+        if self._team_run_id or had_team:
+            self._refresh_team_ui(self._team_agent_name, is_team=bool(self._team_run_id))
+
     def _sync_team_markers_from_record(self, session_record: Dict):
         """从会话记录同步当前会话的团队身份（F4 公共逻辑，两个加载路径共用）
 
@@ -1503,12 +1521,13 @@ class HistorySessionMixin(ConversationHost):
         message_id: str = "",
         after_bind=None,
         guard_archive=False,
+        on_missing=None,
     ) -> None:
         """后台读取完整快照，规范化后回主线程创建控件。"""
         from ...dependencies import session_queries
 
         # 每次请求独立持有切换动作。窗口只保留最新请求，连点和发送会使旧结果失效。
-        request = _HistoryLoadRequest(session_id, on_ready, message_id, after_bind)
+        request = _HistoryLoadRequest(session_id, on_ready, message_id, after_bind, on_missing)
         history = self.history_manager
 
         def read(current):
@@ -1529,7 +1548,7 @@ class HistorySessionMixin(ConversationHost):
                 if fallback is not None:
                     record = fallback
             if record is None:
-                return None
+                return False if on_missing is not None else None
             if not current():
                 return None
             metadata = {**session_record, **record}
@@ -1559,7 +1578,10 @@ class HistorySessionMixin(ConversationHost):
             return
         self._pending_history_load = None
         self._loading_session_id = ""
-        if result is None or result[1].session_id != request.session_id:
+        if result is False and request.on_missing is not None:
+            request.on_missing(request)
+            return
+        if result is None or result is False or result[1].session_id != request.session_id:
             self.__dict__.pop("_pending_history_message_id", None)
             InfoBar.warning("无法打开会话", "请刷新历史列表后重试。", parent=self.window())
             return
@@ -2023,8 +2045,13 @@ class HistorySessionMixin(ConversationHost):
 
         memory_index = -1
         try:
-            session_record = _read_for_display(self.history_manager, session_id) if prepared is None else prepared[0]
-            live_session = (self.__dict__.get("_temp_sessions") or {}).get(session_id)
+            temporary_activation = bool(activation and activation.get("temporary"))
+            session_record = None if temporary_activation else (
+                _read_for_display(self.history_manager, session_id) if prepared is None else prepared[0]
+            )
+            live_session = self.session_manager.get_current_session() if temporary_activation else (
+                self.__dict__.get("_temp_sessions") or {}
+            ).get(session_id)
             if not session_record and live_session is None:
                 # 不取全量会话列表，否则仅为定位下标就会重载所有已释放的历史。
                 ids = session_ids(self.session_manager)
@@ -2047,7 +2074,10 @@ class HistorySessionMixin(ConversationHost):
         # 这里只复位本窗口的流式展示状态（旧会话引擎保持运行）。
         current_session = activation["previous"] if activation else (self.session_manager.get_current_session() if self.session_manager else None)
         # 临时会话不落盘：切走前登记到窗口保留表，历史列表「最近」可显示并切回
-        self._remember_temp_session(current_session)
+        if activation:
+            self._remember_temp_session(current_session, running_hint=activation.get("previous_running"))
+        else:
+            self._remember_temp_session(current_session)
         current_sid = str(getattr(current_session, "session_id", "") or self._current_session_id or "")
         was_streaming = bool(activation.get("previous_running")) if activation else (
             self._is_streaming or (current_sid and self._session_is_running(current_sid))
@@ -2112,7 +2142,11 @@ class HistorySessionMixin(ConversationHost):
 
         if session_record:
             # 切到历史会话：退出临时态（保留的临时会话还在，不删临时目录）
-            self.set_temp_scope(False)
+            if activation and not activation.get("partial"):
+                if self._is_temp_scope:
+                    self._apply_temp_scope_projection(False)
+            else:
+                self.set_temp_scope(False)
             messages = session_record.get("messages") or []
             title = session_record.get("title") or session_record.get("name") or "历史对话"
             from ..ui_helpers import (
@@ -2199,8 +2233,11 @@ class HistorySessionMixin(ConversationHost):
             # F4 逻辑）。否则后续 _auto_save_current_session 的 team_kwargs 守卫
             # （仅 _team_run_id 非空才传团队字段）会把团队会话当成普通会话保存，
             # 团队元数据被清空 → 会话从团队分组消失 / 恢复时漏成员。
-            self._sync_team_markers_from_record(session_record)
-            self._ensure_team_session_start_hooks(restored)
+            if context_bound and activation.get("team_context") is not None:
+                self._apply_team_activation_projection(activation["team_context"])
+            else:
+                self._sync_team_markers_from_record(session_record)
+                self._ensure_team_session_start_hooks(restored)
             # 自动切换到该会话关联的 worktree（规则内聚在 WorktreeService.on_session_loaded）
             _wt_svc = self._worktree_service()
             if _wt_svc is not None and not (context_bound and "workdir" in activation):
@@ -2216,6 +2253,23 @@ class HistorySessionMixin(ConversationHost):
             self._notify_history_data_changed()
         else:
             # 临时会话和首问尚未落库的运行中会话都从内存恢复。
+            if temporary_activation and live_session is not None:
+                from ..ui_helpers import init_after_loading_session
+
+                init_after_loading_session(self, live_session, session_id, live_session.name, self.backend,
+                                           bound=True, context_bound=True)
+                self._apply_temp_scope_projection(True, activation["workdir"])
+                self._last_synced_wd_key = (self._current_project, activation["workdir"])
+                self._last_known_worktree = ""
+                self._update_branch(workspace_roots=activation.get("workspace_roots"))
+                if activation.get("team_context") is not None:
+                    self._apply_team_activation_projection(activation["team_context"])
+                else:
+                    self._sync_team_markers_from_record({"session_id": session_id})
+                self._display_current_session(history_first_paint=True, previous_frame=previous_frame, backend_bound=True)
+                self._resume_session_stream_ui(session_id)
+                self._notify_history_data_changed()
+                return
             if live_session is not None:
                 self.set_temp_scope(bool(live_session.is_temp))
                 self.backend.set_current_session(live_session)

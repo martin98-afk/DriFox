@@ -1237,10 +1237,54 @@ class TeamConversationMixin(ConversationHost):
         if timer is None:
             timer = QTimer(self)
             timer.setInterval(5000)
-            timer.timeout.connect(self._rearm_team_watcher)
+            timer.timeout.connect(self._schedule_team_watch_rearm)
             self._team_watch_guard_timer = timer
         if not timer.isActive():
             timer.start()
+
+    def _schedule_team_watch_rearm(self):
+        """周期性巡检经能力池取执行端快照，Qt 仅增删目录监听。"""
+        if self.__dict__.get("_is_destroyed") or self.__dict__.get("_team_watch_rearm_pending"):
+            return
+        query = getattr(self.__dict__.get("backend"), "query_team_watch", None)
+        if not callable(query):
+            self._rearm_team_watcher()  # 旧宿主/测试替身
+            return
+        from weakref import ref
+
+        token = object()
+        self._team_watch_rearm_pending = token
+        owner = ref(self)
+        watched = list(self._team_fs_watcher.directories())
+
+        def settled(rows, error):
+            host = owner()
+            if host is None or host.__dict__.get("_is_destroyed") or host.__dict__.get("_team_watch_rearm_pending") is not token:
+                return
+            host._team_watch_rearm_pending = None
+            if error is not None or rows is None:
+                return
+            wanted = {path for path, mid, ids in rows}
+            for p in list(host._team_watch_paths):
+                if p not in wanted:
+                    host._team_fs_watcher.removePath(p)
+                    host._team_watch_paths.discard(p)
+            for path, mid, ids in rows:
+                if path not in host._team_fs_watcher.directories() and host._team_fs_watcher.addPath(path):
+                    host._team_watch_paths.add(path)
+                    if ids is not None:
+                        known = _mw_team_known_ids(host, mid)
+                        current = set(ids)
+                        changed = bool(current - known)
+                        known.clear()
+                        known.update(current)
+                        if changed:
+                            host._check_and_process_pending(mid)
+
+        try:
+            query(watched, settled)
+        except Exception as error:  # noqa: BLE001
+            settled(None, error)
 
     def _rearm_team_watcher(self):
         """确保所有成员会话的 mailbox 目录存在且处于监听中（目录被删可自愈重建）。"""
@@ -1291,6 +1335,7 @@ class TeamConversationMixin(ConversationHost):
 
     def _stop_team_watcher(self):
         """停止邮箱文件监听（全部成员目录）。"""
+        self._team_watch_rearm_pending = None
         timer = getattr(self, "_team_watch_guard_timer", None)
         if timer is not None:
             try:
@@ -1833,6 +1878,9 @@ class TeamConversationMixin(ConversationHost):
         run_id = str(getattr(self, "_team_run_id", "") or "")
         if not run_id:
             return local_title
+        projected = self.__dict__.get("_activation_team_title")
+        if projected and projected[0] == run_id:
+            return projected[1] or local_title
         try:
             from ...dependencies import teams
 

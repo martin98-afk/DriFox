@@ -22,6 +22,7 @@
   "capabilities": [
     "ui.slots",
     "storage.data_dir",
+    "task.background",
     "model.config",
     "model.config_for",
     "provider.list",

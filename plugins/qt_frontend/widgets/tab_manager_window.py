@@ -6757,6 +6757,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         run_id = TabManagerWindow._resolve_tab_team_id(window)
         if not run_id:
             return team_name
+        projected = window.__dict__.get("_activation_team_title")
+        if projected and projected[0] == run_id:
+            return projected[1] or team_name
         try:
             from ..dependencies import chat_session
             is_default_title = chat_session.is_default_title
@@ -7103,8 +7106,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         if _defer_navigation_for_send(view, activate_after_send):
             return True
-        if already_selected or session_id in view.__dict__.get("_temp_sessions", {}):
+        if already_selected:
             return False
+        if session_id in view.__dict__.get("_temp_sessions", {}):
+            from .conversation.session_support import _HistoryLoadRequest
+
+            request = _HistoryLoadRequest(session_id, None, message_id, after_bind)
+            return self._submit_projected_history_activation(view, None, request, member=member, temporary=True)
         history = view.history_manager
         if not history:
             return False
@@ -7112,11 +7120,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 执行端 peek/header；后台准备会话时统一读权威快照。
         if callable(projected_revision := getattr(history, "navigation_revision", None)):
             initial = projected_revision(session_id)
-            # 新成员可能尚未落历史，活跃首轮也可能只有活动条占位。
-            # 保留原来的现场会话绑定入口，不能把这些记录当作已删除历史。
-            if member and (initial is None or initial[1] in (0, 1)):
-                return False
-            if initial is None:
+            # 团队合并行可能不含成员索引，即使成员正文已落库。
+            # 先让执行端后台准备；不能在点击成员时同步读取整段历史。
+            if initial is None and not member:
                 from ..dependencies import session_activity
 
                 if any(row.session_id == session_id for row in session_activity.list_active()):
@@ -7148,10 +7154,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 if request.after_bind is not None:
                     request.after_bind()
 
+            def open_member_without_history(request):
+                if _sip.isdeleted(self) or self._single_view() is not view:
+                    return
+                if self._bind_session(session_id) is not None:
+                    if request.message_id:
+                        view._jump_to_history_message(request.message_id)
+                    if request.after_bind is not None:
+                        request.after_bind()
+
             view._kick_load_history_messages(
                 {},
                 session_id,
                 on_ready=activate_projected,
+                on_missing=open_member_without_history if member and initial is None else None,
                 message_id=message_id,
                 after_bind=after_bind,
                 guard_archive=True,
@@ -7213,22 +7229,19 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if after_bind is not None:
                 after_bind()
 
-    def _submit_projected_history_activation(self, view, prepared, request, *, member=False):
+    def _submit_projected_history_activation(self, view, prepared, request, *, member=False, temporary=False):
         """普通历史（含跨项目、工作树与运行中会话）走有回执的能力池；同步插件入口仍走 _bind_session。"""
-        if prepared is None or member:
+        if prepared is None and not temporary:
             return False
-        record = prepared[0]
+        record = prepared[0] if prepared is not None else {}
         backend = view.backend
         supports = getattr(backend, "supports_history_activation", None)
         if not callable(supports) or not supports():
             return False
         old = view.session_manager.get_current_session()
         if (
-            old is None or old.is_temp or view.__dict__.get("_is_temp_scope")
-            or getattr(old, "_empty_history_cleanup_pending", False)
+            old is None or getattr(old, "_empty_history_cleanup_pending", False)
             or (view.__dict__.get("_is_streaming") and _waiting_for_submit(view))
-            or view.__dict__.get("_team_run_id")
-            or record.get("team_run_id")
         ):
             return False
 
@@ -7268,6 +7281,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     # 延后一拍释放展示快照，使同一事件循环内的侧栏/待办通知复用它。
                     def release_projection():
                         backend.clear_activation_projection(receipt)
+                        if team := receipt.get("team_context"):
+                            if live.__dict__.get("_activation_team_title") == (team["identity"].get("run_id", ""), team["title"]):
+                                live.__dict__.pop("_activation_team_title", None)
                         if live.__dict__.get("_activation_team_scope") == (
                             request.session_id, receipt["projection"]["team_scope"]
                         ):
@@ -7279,6 +7295,19 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                             live._jump_to_history_message(request.message_id)
                         if request.after_bind is not None:
                             request.after_bind()
+                elif error is None and isinstance(receipt, dict) and receipt.get("status") == "legacy_team":
+                    # 尚未登记的历史团队成员通过原入口完成生命周期；执行端未切换。
+                    if prepared is not None:
+                        prepared[0].pop("_open_ticket", None)
+                    def legacy_bind():
+                        if host._bind_session(request.session_id, prepared=prepared) is not None:
+                            if request.message_id:
+                                live._jump_to_history_message(request.message_id)
+                            if request.after_bind is not None:
+                                request.after_bind()
+
+                    if pending["next"] is None:
+                        pending["next"] = legacy_bind
                 elif current is not None and current.session_id == request.session_id:
                     # 连接已提交选择但后续绑定步骤失败：以现有权威会话恢复可见状态，不重放命令。
                     live._switch_to_session_by_id(
@@ -7310,6 +7339,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 dirty=bool(view.__dict__.get("_session_dirty")),
                 pinned=getattr(old, "pin_on_first_save", False) is True,
                 workdir_hint=view.__dict__.get("_current_workdir", {}).get(record.get("project") or "默认项目"),
+                temporary_target=temporary,
             )
         except Exception as exc:
             settled(None, exc)

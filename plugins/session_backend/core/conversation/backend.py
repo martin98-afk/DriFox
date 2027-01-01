@@ -1738,6 +1738,7 @@ class ChatBackend:
         """已确认移除后，撤销订阅、运行时、所有权和仅属该会话的内存数据。"""
         if not sid:
             return
+        self.__dict__.get("_retained_temp_sessions", {}).pop(sid, None)
         if self._ui_session_id == sid:
             self._bind_ui_subscription("")
             self._ui_session_id = ""
@@ -1860,7 +1861,25 @@ class ChatBackend:
         if runner is not None:
             self._owned_session_ids.add(str(session_id))
             return runner.session
-        return None
+        retained = self.__dict__.get("_retained_temp_sessions", {}).get(session_id)
+        return retained[0] if retained and retained[0].is_temp else None
+
+    def _retain_current_temp_session(self):
+        """临时会话正文由连接持有，仅在内存中保留，绝不进入历史存储。"""
+        session = self.get_current_session() if self._session_manager is not None else None
+        if session is None or not session.is_temp:
+            return
+        from .message_content import _is_hook_message
+
+        sid = session.session_id
+        if not (self._is_session_pinned(sid) or any(
+            m.get("role") in ("user", "assistant", "tool") and not _is_hook_message(m)
+            for m in session.messages
+        )):
+            return
+        path = self.tool_resources.get_workdir() if self.tool_resources else None
+        if path:
+            self.__dict__.setdefault("_retained_temp_sessions", {})[sid] = (session, str(path))
 
     def owns_session(self, session_id: str) -> bool:
         """判断会话是否由此 backend 接管，包含 runner 被回收后的会话。"""
@@ -1918,6 +1937,9 @@ class ChatBackend:
             if path:
                 return str(path)
 
+        retained = self.__dict__.get("_retained_temp_sessions", {}).get(sid)
+        if retained and retained[0].is_temp and os.path.isdir(retained[1]):
+            return retained[1]
         session = self._session_by_id(sid)
         metadata = getattr(session, "metadata", None)
         if isinstance(metadata, dict):
@@ -3317,6 +3339,7 @@ class ChatBackend:
         - 仅释放本窗口创建的实例和引用
         """
         self._initialized = False
+        self.__dict__.get("_retained_temp_sessions", {}).clear()
 
         for sid in tuple(getattr(self, "_session_approvals", {})):
             self._end_approval(sid)
@@ -4021,6 +4044,7 @@ class ChatBackend:
             source_meta = getattr(source, "metadata", None)
             if isinstance(source_meta, dict):
                 runtime = source_meta.get("agent_runtime")
+        self._retain_current_temp_session()
         session = self._session_manager.create_new_session()
         if isinstance(runtime, str) and runtime:
             session.metadata["agent_runtime"] = runtime
@@ -4230,6 +4254,7 @@ class ChatBackend:
 
     def switch_session(self, index: int, *, expected_session_id: str | None = None) -> bool:
         """切换成功后才变更窗口订阅并通知活动栏。"""
+        self._retain_current_temp_session()
         if not self._session_manager.switch_to_session(index, expected_session_id=expected_session_id):
             return False
         session = self.get_current_session()
@@ -4242,6 +4267,7 @@ class ChatBackend:
 
     def set_current_session(self, session: ChatSession):
         """设置当前会话"""
+        self._retain_current_temp_session()
         session = self.resolve_session_for_runner(session)
         self._session_manager.set_current_session(session)
         if session:

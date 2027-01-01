@@ -2969,7 +2969,7 @@ def test_ten_rounds_end_in_a_tool_free_delivery(bot, qtbot, monkeypatch, tmp_pat
     assert c.data["jobs"][-1]["status"] == "completed"
 
 
-def test_bot_progress_batch_cost(bot, monkeypatch):
+def test_bot_progress_batch_cost(bot, monkeypatch, qtbot):
     from queue import SimpleQueue
     from types import SimpleNamespace
 
@@ -2985,10 +2985,14 @@ def test_bot_progress_batch_cost(bot, monkeypatch):
     c.active[key] = turn
     c.pending[key] = []
     writes, payloads = [], []
-    save = c.store.save
+    save = c.store.write_snapshot
     pane = SimpleNamespace(c=c, isVisible=lambda: True, emit_web=lambda event, data: payloads.append(data))
     c.progress.connect(lambda *args: bot.webview.Pane.progress(pane, *args))
-    monkeypatch.setattr(c.store, "save", lambda: writes.append(save()))
+    def write(snapshot):
+        save(snapshot)
+        writes.append(snapshot[0])
+
+    monkeypatch.setattr(c.store, "write_snapshot", write)
     try:
         for _ in range(30):
             turn.events.put(("delta", row["id"], "测" * 24))
@@ -3002,7 +3006,8 @@ def test_bot_progress_batch_cost(bot, monkeypatch):
             turn.events.put(("tool", row["id"], "list"))
             turn.events.put(("tool_end", row["id"], dict(status="completed", detail="返回结果")))
         c.drain()
-        assert len(writes) == 1 and len(row["toolEvents"]) == 10
+        qtbot.waitUntil(lambda: len(writes) == 1)
+        assert len(row["toolEvents"]) == 10
         assert json.loads(c.store.path.read_bytes())["bots"][0]["chat"][-1]["toolEvents"] == row["toolEvents"]
         # 同名工具交错完成时，失败和预览均须归到原调用。
         for cid in ("one", "two"):
@@ -3492,3 +3497,75 @@ def test_switch_running_group_to_chat_only(bot, qtbot, monkeypatch, tmp_path):
     qtbot.waitUntil(lambda: bool(c.pending.get("g")))
     assert calls[-1] == ("文档", True)
     c.stop("g")
+
+
+def test_bot_checkpoints_use_zero_pool_and_coalesce_without_gui_wait(bot, qtbot, monkeypatch):
+    """真实插件能力池：慢盘不能阻塞 GUI，保存顺序不能倒退。"""
+    import time
+
+    from PyQt5.QtCore import QTimer
+
+    c = bot.controller()
+    assert c._checkpoint_tasks is not None
+    started, release = threading.Event(), threading.Event()
+    writes, ticks, captures = [], [], []
+    write_json = bot.store.write_json
+    capture = c.store.capture
+
+    def count_capture():
+        snapshot = capture()
+        captures.append(snapshot[0])
+        return snapshot
+
+    monkeypatch.setattr(c.store, "capture", count_capture)
+
+    def slow_write(path, data):
+        if path == c.store.path:
+            writes.append(data["bots"][0]["chat"][-1]["text"])
+            if len(writes) == 1:
+                started.set()
+                assert release.wait(4)
+        write_json(path, data)
+
+    monkeypatch.setattr(bot.store, "write_json", slow_write)
+    timer = QTimer()
+    timer.setInterval(20)
+    timer.timeout.connect(lambda: ticks.append(time.monotonic()))
+    timer.start()
+    try:
+        row = bot.store.line("User", "snapshot-0")
+        c.current["chat"].append(row)
+        assert c.checkpoint()
+        qtbot.waitUntil(started.is_set)
+        for i in range(1, 31):
+            row["text"] = f"snapshot-{i}"
+            assert c.checkpoint()
+        qtbot.wait(900)
+        assert len(ticks) >= 20 and writes == ["snapshot-0"] and len(captures) == 1
+        release.set()
+        qtbot.waitUntil(lambda: not c._checkpoint_inflight and not c._checkpoint_pending, timeout=5000)
+        assert writes == ["snapshot-0", "snapshot-30"] and len(captures) == 2
+        assert json.loads(c.store.path.read_bytes())["bots"][0]["chat"][-1]["text"] == "snapshot-30"
+    finally:
+        release.set()
+        timer.stop()
+
+
+def test_bot_late_checkpoint_cannot_overwrite_critical_save(bot):
+    c = bot.controller()
+    row = bot.store.line("User", "old")
+    c.current["chat"].append(row)
+    stale = c.store.capture()
+    row["text"] = "new"
+    assert c.save()
+    c.store.write_snapshot(stale)
+    assert json.loads(c.store.path.read_bytes())["bots"][0]["chat"][-1]["text"] == "new"
+
+
+def test_bot_checkpoint_detects_external_write(bot, qtbot):
+    c = bot.controller()
+    external = {"externally_modified": True}
+    c.store.path.write_text(json.dumps(external))
+    assert c.checkpoint()
+    qtbot.waitUntil(lambda: bool(c.fault))
+    assert json.loads(c.store.path.read_bytes()) == external
