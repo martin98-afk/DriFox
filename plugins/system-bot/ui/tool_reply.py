@@ -1,5 +1,6 @@
 """模型把工具协议发进正文时，只接受真实工具通道的调用。"""
 
+import json
 import re
 
 # 有的供应商使用一个全角竖线，有的使用两个。保留可能跨分片的起始标记，
@@ -37,6 +38,36 @@ _SELF_TALK = (
     "user says ",
     "user asks ",
 )
+
+
+PLAN_START = re.compile(r'\{\s*"reply"')
+_PLAN_FIELDS = {"reply", "title", "newActivity", "needsInput", "assignments"}
+
+
+def without_duplicate_plan(text):
+    """有的模型先交付正文，再把相同答复包进分工对象。混排对象不能获得分派或切换活动的权限。"""
+    if '"reply"' not in text or ('"newActivity"' not in text and '"assignments"' not in text):
+        return text
+    match = PLAN_START.search(text)
+    if not match:
+        return text
+    body, packet = text[: match.start()].rstrip(), text[match.start() :].rstrip()
+    if packet.endswith("```") and (fence := re.search(r"\x60{3}(?:json)?$", body, re.I)):
+        body, packet = body[: fence.start()].rstrip(), packet[:-3].rstrip()
+    if not body or body.lstrip().startswith(("{", "```")):
+        return text
+    try:
+        obj = json.loads(packet)
+    except (ValueError, RecursionError):
+        return text
+    if (
+        obj.keys() <= _PLAN_FIELDS
+        and (isinstance(obj.get("newActivity"), bool) or isinstance(obj.get("assignments"), list))
+        and isinstance(obj.get("reply"), str)
+        and obj["reply"].strip() == body.strip()
+    ):
+        return body
+    return text
 
 
 def is_notice(text):
@@ -183,7 +214,11 @@ class SavedReplies:
                         if len(shown) != len(row["updates"]):
                             self.updates[id(row)] = (row, shown.copy(), row["updates"])
                             row["updates"] = shown
-                    text = row["text"]
+                    original = row["text"]
+                    text = without_duplicate_plan(original) if row.get("kind") == "plan" else original
+                    if text != original:
+                        self.originals[id(row)] = (row, text, original)
+                        row["text"] = text
                     if is_notice(text) and not row.get("toolEvents") and not row.get("toolStop"):
                         # 旧模型曾把界面提示复述为成功答复。零次调用时不能暗示执行过命令。
                         visible = note = NO_ANSWER
@@ -195,7 +230,7 @@ class SavedReplies:
                         visible = (prefix.rstrip() + "\n\n" + note).strip()
                     else:
                         continue
-                    self.originals[id(row)] = (row, visible, text)
+                    self.originals[id(row)] = (row, visible, original)
                     row["text"] = visible
                     if row.get("runId"):
                         affected[row["runId"]] = note

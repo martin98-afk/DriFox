@@ -132,6 +132,22 @@ class _PlanReply:
     started = False
     closed = False
 
+    def prose(self, delta):
+        """正常正文保持流式，疑似追加的分工对象等完整答案核对，普通 JSON 仍由最终正文原样呈现。"""
+        if self.closed:
+            return ""
+        if not self.pending and "{" not in delta:
+            return delta
+        raw, self.pending = self.pending + delta, ""
+        if match := tool_reply.PLAN_START.search(raw):
+            self.closed = True
+            return raw[: match.start()]
+        pos = raw.rfind("{")
+        if pos >= 0 and '"reply"'.startswith(raw[pos + 1 :].lstrip()):
+            self.pending = raw[pos:]
+            return raw[:pos]
+        return raw
+
     def feed(self, delta):
         if self.closed:
             return ""
@@ -500,7 +516,9 @@ class Turn:
                                 return
                     natural = not start.startswith("{")
                     delta, prefix = prefix, ""
-                shown = opening.feed(visible.feed(delta if plan is None or natural else plan.feed(delta)))
+                if plan:
+                    delta = plan.prose(delta) if natural else plan.feed(delta)
+                shown = opening.feed(visible.feed(delta))
                 if preface and (natural or not plan):
                     shown = preface.feed(shown)
                 if shown:
@@ -553,6 +571,8 @@ class Turn:
                 self.token.check()
                 started = time.monotonic()
                 response = exchange.complete(messages, stream, on_text, on_thinking)
+                if automatic and kind == "plan":
+                    response["text"] = tool_reply.without_duplicate_plan(response["text"])
                 usage = response["usage"]
                 self.send(
                     "usage",

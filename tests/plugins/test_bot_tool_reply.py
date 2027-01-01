@@ -486,3 +486,66 @@ def test_echo_after_a_real_tool_never_reexecutes_it(bot, qtbot, monkeypatch, tmp
     assert calls == [True, True, False]
     assert c.data["jobs"][-1]["toolCalls"] == 1
     assert c.primary["chat"][-1]["text"] == "找到 main.py"
+
+
+@pytest.mark.parametrize("fenced", [False, True])
+def test_followup_with_duplicate_plan_shows_one_reply_and_no_extra_actions(bot, qtbot, monkeypatch, fenced):
+    c = bot.controller()
+    peer = bot.store.new_bot("test 副本")
+    c.data["bots"].append(peer)
+    answer = '刚才 **test 副本** 回你的一句是：\n\n> “简短”地回答。🦊'
+    packet = dict(
+        reply=answer,
+        newActivity=True,
+        title="内部标题",
+        needsInput=True,
+        assignments=[dict(botId=peer["id"], task="不要分派", dependsOn=[])],
+    )
+    tail = json.dumps(packet, ensure_ascii=fenced, indent=2 if fenced else None)
+    if fenced:
+        tail = f"```json\n{tail}\n```"
+    mixed = answer + "\n\n" + tail
+    held, release = Event(), Event()
+    requests = []
+
+    def stream(cfg, messages, *rest):
+        requests.append(messages)
+        assert cfg["模型名称"] == c.primary["name"]
+        if len(requests) == 1:
+            for ch in mixed:
+                yield StreamEvent("content_delta", text=ch)
+            held.set()
+            assert release.wait(5)
+        else:
+            yield StreamEvent("content_delta", text="好的。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    try:
+        send(c, "刚才它说了什么？")
+        qtbot.waitUntil(held.is_set)
+        c.drain()
+        partial = c.primary["chat"][-1]["text"]
+        assert answer in partial and '"reply"' not in partial and "内部标题" not in partial
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not c.active)
+    assert c.primary["chat"][-1]["text"] == answer
+    assert len(requests) == 1 and not c.data["jobs"][-1].get("needsInput")
+    assert "内部标题" not in c.store.path.read_text()
+    send(c, "好")
+    qtbot.waitUntil(lambda: not c.active)
+    assert [r["content"] for r in requests[1] if r["role"] == "assistant"] == [answer]
+
+
+def test_saved_mixed_reply_keeps_user_examples_and_backup(bot):
+    clean = "原来的回复。"
+    packet = json.dumps(dict(reply=clean, newActivity=False, title="", needsInput=False, assignments=[]))
+    mixed = clean + "\n" + packet
+    normal = ["请解释 " + packet, clean + '\n{"reply":"原来的回复。","code":200}', '答：{"reply":"a"} 是一个 JSON 对象。']
+    rows = [bot.store.line("Chief", t, botId="chief", kind="plan") for t in (mixed, *normal)]
+    rows.append(bot.store.line("User", mixed))
+    data = dict(bots=[dict(chat=rows)], jobs=[], rooms=[], archives=[])
+    saved = bot.tool_reply.SavedReplies(data)
+    assert [r["text"] for r in rows] == [clean, *normal, mixed]
+    assert saved.snapshot(data)["bots"][0]["chat"][0]["text"] == mixed
+    assert rows[0]["text"] == clean
