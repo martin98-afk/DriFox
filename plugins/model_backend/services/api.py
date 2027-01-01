@@ -169,6 +169,7 @@ def register(services):
         "RequestContext",
         "collect_summary",
         "completion_for",
+        "prepare_draft",
         "completion_target",
         "isolated_completion",
         "request_history",

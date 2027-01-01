@@ -39,6 +39,7 @@ def _bind_image_draft_key(host):
         return getattr(window, "_current_session_id", ""), key() if key else ""
 
     host.input_area._image_draft_key = draft_key
+    host.input_area._draft_model_owner = owner
 
 
 class InputCardModule(UIModule):

@@ -46,6 +46,7 @@
     "service.model_service:model_metadata",
     "service.model_service:model_refresh",
     "service.model_service:model_selection",
+    "service.model_service:prepare_draft",
     "service.model_service:protocol_dispatch",
     "service.model_service:provider_models",
     "service.model_service:provider_profiles",

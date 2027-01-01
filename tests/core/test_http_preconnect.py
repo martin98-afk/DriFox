@@ -172,3 +172,76 @@ def test_expired_request_stops_waiting_for_handshake(monkeypatch):
     client = Mock()
     pending.set_result(client)
     client.close.assert_called_once()
+
+
+def test_draft_tls_handoff_on_loaded_sdk_without_post(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from plugins.foundation.utils import http_client
+    from plugins.model_backend.inference import warm_channels as warm
+
+    http_client.preload_openai_resources()
+    monkeypatch.setattr(warm, "_drafts", warm.IdleChannels(limit=1, ttl=30))
+    monkeypatch.setattr(warm, "idle", warm.IdleChannels())
+    monkeypatch.setenv("NO_PROXY", "*")
+    sockets = []
+
+    def dial(self, host, port, **kwargs):
+        assert (host, port) == ("model.example", 443)
+        sockets.append(_Stream(False))
+        return sockets[-1]
+
+    monkeypatch.setattr(model_http._NetworkBackend, "connect_tcp", dial)
+    config = {"API_URL": "https://model.example/v1", "API_KEY": "test", "模型名称": "flash"}
+    settings = {"warm_connections": True, "draft_preconnect": True}
+    assert warm.prepare_chat(config, settings)
+    assert warm.prepare_chat(config, settings)
+    key = warm._draft_key(config, settings)
+    for field in ("API_URL", "API_KEY", "模型名称"):
+        assert key != warm._draft_key({**config, field: "other"}, settings)
+    assert key != warm._draft_key(config, {**settings, "draft_preconnect": False})
+    probe = SimpleNamespace(settings=settings, ws_url="")
+    channels = warm.WarmChannels("s", config, "openai_chat", {}, False, probe)
+    assert not warm._drafts.idle
+    control = Mock()
+    control.remaining.return_value = 10
+    client, ws = channels.take(channels.key, control)
+    try:
+        assert control.preparation["draft_client"]
+        assert "preconnect_ms" in control.preparation
+        assert len(sockets) == 1 and sockets[0].tls and not sockets[0].sent
+        assert client._client.post(config["API_URL"] + "/chat/completions", content=b"payload").text == "OK"
+        assert len(sockets) == 1
+        data = b"".join(chunk for _, chunk in sockets[0].sent)
+        assert data.count(b"POST ") == data.count(b"payload") == 1
+    finally:
+        client.close()
+        ws.close()
+    assert sockets[0].closed
+
+
+def test_replacing_draft_during_setup_closes_late_client(monkeypatch):
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    from plugins.model_backend.inference import warm_channels as warm
+
+    pending = []
+    monkeypatch.setattr(warm, "_drafts", warm.IdleChannels(limit=1, ttl=30))
+    monkeypatch.setattr(warm, "_start", lambda *a: pending.append(Future()) or pending[-1])
+    cfg = {"API_URL": "https://model.example/v1", "API_KEY": "test", "模型名称": "flash"}
+    assert not warm.prepare_chat({**cfg, "API_KEY": ""}, {})
+    assert not warm.prepare_chat({**cfg, "API_URL": "https://localhost"}, {})
+    assert not warm.prepare_chat({**cfg, "API_URL": "http://model.example"}, {})
+    for model in ("fast", "slow"):
+        assert warm.prepare_chat({**cfg, "模型名称": model}, {})
+    assert len(pending) == 2
+    first = Mock()
+    pending[0].set_result(first)
+    first.close.assert_called_once()
+    key = next(iter(warm._drafts.idle))
+    warm._drafts.take(key)[0].close()
+    second = Mock()
+    pending[1].set_result(second)
+    second.close.assert_called_once()

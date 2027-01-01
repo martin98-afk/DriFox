@@ -30,6 +30,23 @@ def _start_completion(config, prompt, options, deliver, preview):
     return notification(stopped.set)
 
 
+def _prepare_draft(config_id, model):
+    """连接的调度线程不读取配置或等待握手。"""
+    import threading
+
+    from ..bindings import operation
+
+    def prepare():
+        from loguru import logger
+
+        try:
+            operation("model.requests")("prepare_draft")(config_id, model)
+        except Exception as exc:
+            logger.debug(f"跳过输入期模型预热 {type(exc).__name__}")
+
+    threading.Thread(target=prepare, name="ModelDraft", daemon=True).start()
+
+
 def register_system(services):
     from drifox_zero.capabilities.contributions import publish_contracts
 
@@ -43,6 +60,7 @@ def register_system(services):
         services.provide("cache_usage", operation("model.cache_usage"))
         services.provide("completion", operation("model.completion"))
         services.provide("start_completion", _start_completion)
+        services.provide("prepare_draft", _prepare_draft)
         services.provide("error_handler_api", operation("model.error_handler_api"))
         services.provide("inference", operation("model.inference"))
         services.provide("message_serializer", operation("model.message_serializer"))

@@ -137,6 +137,21 @@ def collect_summary(
         return ""
 
 
+def prepare_draft(config_id, model):
+    from ..core.modelmeta.selection import ModelSelection
+    from ..dependencies import http_client
+    from .turn_transport import _settings
+    from .warm_channels import prepare_chat
+
+    if config_id and model:
+        settings = _settings()
+        if settings.get("warm_connections") and settings.get("draft_preconnect", True):
+            config = ModelSelection({"config_id": config_id, "model_name": model})._get_current_model_config()
+            if config and completion_target(config) in (None, "openai_chat") and prepare_chat(config, settings):
+                return
+    http_client.preload_openai_resources()
+
+
 def completion_target(config: dict):
     """隔离请求也按主对话的协议入口、适配器和服务商认证方式选路。"""
     from .protocol_dispatch import resolve_transport_target

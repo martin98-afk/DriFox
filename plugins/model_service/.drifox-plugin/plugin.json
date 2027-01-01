@@ -17,7 +17,7 @@
   "capabilities": [],
   "system_services": {
     "process_pool": {
-      "exports": {"worker": {"runtime": ["service.model_service:start_completion"]}}
+      "exports": {"worker": {"runtime": ["service.model_service:start_completion", "service.model_service:prepare_draft"]}}
     },
     "turn_bound": true,
     "uses": [

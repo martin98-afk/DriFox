@@ -131,7 +131,9 @@ def _preload_in_background():
         logger.debug("SDK 预加载失败，交给请求线程重试")
 
 
-def build_openai_client(api_key: str, base_url: str, timeout=None, extra_headers=None, *, preparation=None):
+def build_openai_client(
+    api_key: str, base_url: str, timeout=None, extra_headers=None, *, preparation=None, draft=False
+):
     """构造 OpenAI client。
 
     参数：
@@ -141,6 +143,7 @@ def build_openai_client(api_key: str, base_url: str, timeout=None, extra_headers
         extra_headers: client 级默认请求头（如 OpenCode 的 x-opencode-session、
             服务商伪装头）；由 resolve_extra_headers 解析后传入
         preparation: 会话首次 Chat 请求允许并行准备 HTTPS 时传入的耗时记录。
+        draft: 用户正在输入时，即使 SDK 已加载也允许提前握手。
 
     返回：
         openai.OpenAI 实例。api_key 为空时不发送 Authorization 头。
@@ -148,17 +151,17 @@ def build_openai_client(api_key: str, base_url: str, timeout=None, extra_headers
     from .model_http import LOCAL_MODEL_MOUNTS, instrument_client, preconnect_https
 
     api_key = (api_key or "").strip()
-    # 只在首次 SDK 导入有等待时并行握手，热路径使用 SDK 原生客户端。
+    # 普通发送只在 SDK 冷启动时并行握手，输入期还可利用用户编辑的时间。
     raw = None
     if (
         preparation is not None
-        and not _OPENAI_RESOURCES_LOADED
+        and (draft or not _OPENAI_RESOURCES_LOADED)
         and api_key
         and base_url
         and base_url.startswith("https://")
         and httpx.URL(base_url).host not in {"localhost", "127.0.0.1", "::1"}
     ):
-        if not _OPENAI_RESOURCES_LOCK.locked():
+        if not _OPENAI_RESOURCES_LOADED and not _OPENAI_RESOURCES_LOCK.locked():
             threading.Thread(target=_preload_in_background, name="ModelSdkColdStart", daemon=True).start()
         # 对齐 OpenAI 默认 HTTP/1.1 客户端的连接上限、重定向及请求超时。
         raw = instrument_client(
