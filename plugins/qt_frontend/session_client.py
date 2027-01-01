@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import partialmethod
+from copy import deepcopy
 from types import SimpleNamespace
 from weakref import WeakMethod, proxy, ref
 
@@ -199,13 +200,45 @@ class SessionClient(QObject):
             self._detach()
 
     def _send(self, action, *args, **kwargs):
+        self.__dict__.pop("_activation_projection", None)
         if action in ("send_message_to_engine", "send_to_session", "deliver_internal_message", "execute_skill"):
             if self._controller is not None:
                 self._transport.command(self._key, "permissions", self._controller.snapshot())
         return self._transport.command(self._key, action, *args, **kwargs)
 
+    def install_activation_projection(self, receipt):
+        self._activation_projection = receipt
+
+    def clear_activation_projection(self, receipt):
+        if self.__dict__.get("_activation_projection") is receipt:
+            self.__dict__.pop("_activation_projection", None)
+
+    def _valid_activation_projection(self):
+        receipt = self.__dict__.get("_activation_projection")
+        if not receipt or not self._key:
+            return None
+        if not self._transport.state(
+            self._key, "navigation_projection_current", receipt["session_id"], receipt["view_revision"]
+        ):
+            self.clear_activation_projection(receipt)
+            return None
+        return receipt
+
+    def activation_hint(self, name):
+        receipt = self._valid_activation_projection()
+        return receipt["projection"].get(name) if receipt else None
+
     def _read(self, name, *args, **kwargs):
         if self._key:
+            if receipt := self._valid_activation_projection():
+                projection = receipt["projection"]
+                if not args and not kwargs and name in projection["simple"]:
+                    return deepcopy(projection["simple"][name])
+                if not kwargs and args == (receipt["session_id"],):
+                    if name == "session_snapshot":
+                        return deepcopy(projection["snapshot"])
+                    if name == "runner":
+                        return deepcopy(projection["runner"])
             return self._transport.state(self._key, name, *args, **kwargs)
 
     def display_state(self, sid):
@@ -336,6 +369,15 @@ class SessionClient(QObject):
 
     def restore_history(self, sid, *, ticket=None):
         return self._send("restore_history", sid, ticket=ticket)
+
+    def supports_history_activation(self):
+        return self._read("supports_history_activation") is True
+
+    def activate_history_async(self, sid, *, expected_session_id, navigation, ticket, settled):
+        return self._transport.command(
+            self._key, "submit_history_activation", settled, sid,
+            expected_session_id=expected_session_id, navigation=navigation, ticket=ticket,
+        )
 
     resolve_session_for_runner = partialmethod(_read, "resolve_session_for_runner")
     session_by_id = partialmethod(_read, "session_by_id")

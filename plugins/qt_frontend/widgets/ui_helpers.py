@@ -1599,7 +1599,7 @@ def init_new_session_after_archive(
     self_widget.title_edit.setText("新对话")
 
 
-def init_after_loading_session(self_widget, session, session_id, title=None, backend=None, *, bound=False) -> None:
+def init_after_loading_session(self_widget, session, session_id, title=None, backend=None, *, bound=False, context_bound=False) -> None:
     """
     加载会话后初始化
 
@@ -1627,7 +1627,7 @@ def init_after_loading_session(self_widget, session, session_id, title=None, bac
     # DB updated_at 被刷新 → 历史列表「最后对话时间」被错误更新。
     self_widget._session_dirty = False
 
-    if backend:
+    if backend and not context_bound:
         backend.set_session_context(session_id)
 
 

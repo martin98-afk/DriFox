@@ -422,6 +422,7 @@ def open_client(scope, action, refresh):
         scoped_settlement=callable(getattr(client, "settlement", None)),
         context_usage_by_id=True,
         checked_session_switch=True,
+        async_history_activation=True,
         snapshot=snapshot,
         exchange=exchange,
         request=request,

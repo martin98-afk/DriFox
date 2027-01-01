@@ -20,6 +20,10 @@ _client = None
 _listeners = {}
 
 
+class _LocalActivityListener:
+    """每次订阅拥有独立身份；退订再注册不可继承旧投递。"""
+
+
 def connect():
     global _client
     if _client is None:
@@ -58,11 +62,20 @@ def activity(name):
         if name == "add_activity_listener":
             callback = args[0]
             if callback not in _listeners:
-                _listeners[callback] = _activity(name)(notification(lambda sid, row: callback(sid, _row(row))))
+                if _client is not None and _client.activity_watch is not None:
+                    # 连接已持有权威活动订阅。页面只登记本地监听，不另建远端回调。
+                    _listeners[callback] = _LocalActivityListener()
+                else:
+                    _listeners[callback] = _activity(name)(notification(lambda sid, row: callback(sid, _row(row))))
             return
         if name == "remove_activity_listener":
-            if close := _listeners.pop(args[0], None):
-                close()
+            if args[0] in _listeners:
+                close = _listeners.pop(args[0])
+                if isinstance(close, _LocalActivityListener):
+                    if _client is not None:
+                        _client._release_activity_watch()
+                elif callable(close):
+                    close()
             return
         if name == "list_active" and _client is not None and _client.clients:
             return sorted(_client.active.values(), key=lambda row: (row.updated_at, row.seq), reverse=True)
@@ -99,6 +112,7 @@ class SessionViews:
         self.versions = {}
         self.stats = {}
         self.watches = []
+        self.activity_watch = None
         self.active = {}
 
     def _activity_changed(self, sid, row):
@@ -106,9 +120,31 @@ class SessionViews:
             self.active.pop(sid, None)
         else:
             self.active[sid] = _row(row)
+        if self is _client:
+            # 允许监听在通知中退订/卸载；只投递给此次调用仍然存在的本地订阅。
+            for callback, close in tuple(_listeners.items()):
+                if not isinstance(close, _LocalActivityListener) or _listeners.get(callback) is not close:
+                    continue
+                try:
+                    callback(sid, _row(row))
+                except Exception:
+                    from loguru import logger
+
+                    logger.exception("活动投影监听失败")
+
+    def _release_activity_watch(self):
+        # 客户端暂时全部解绑时，仍打开的页面可能持有本地订阅。
+        if self.clients or (
+            self is _client and any(isinstance(close, _LocalActivityListener) for close in _listeners.values())
+        ):
+            return
+        stop, self.activity_watch = self.activity_watch, None
+        if stop is not None:
+            stop()
 
     def _watch(self):
-        self.watches.append(_activity("add_activity_listener")(notification(self._activity_changed)))
+        if self.activity_watch is None:
+            self.activity_watch = _activity("add_activity_listener")(notification(self._activity_changed))
         self.active = {row.session_id: row for row in map(_row, _activity("list_active")())}
         stop = observe_members(
             notification(lambda payload: event_bus().publish("team.membership_changed", **payload)),
@@ -392,16 +428,23 @@ class SessionViews:
                     return
                 try:
                     result = self._accept(token, name, args, None, reply.result())
-                    if name == "commit_generated_title":
+                    if name == "activate_history":
+                        if isinstance(result, dict) and result.get("status") == "activated":
+                            result = {**result, "view_revision": self.versions.get(token, 0)}
+                        sent, queued = result, None
+                    elif name == "commit_generated_title":
                         sent, queued = bool(result), False
                     else:
                         if not isinstance(result, tuple | list) or len(result) != 2:
                             raise ValueError("无效的会话提交回执")
                         sent, queued = result
                 except Exception as error:
-                    settled(False, error)
+                    settled(None if name == "activate_history" else False, error)
                 else:
-                    settled(sent, None, queued)
+                    if name == "activate_history":
+                        settled(sent, None)
+                    else:
+                        settled(sent, None, queued)
 
             submit(request, complete, *payload, **options)
             return
@@ -523,6 +566,16 @@ class SessionViews:
                 return False
             if sessions[index].session_id != expected:
                 return False
+        if name == "submit_history_activation":
+            settled, *payload = args
+            client = self.clients[token]
+            if not client.get("async_history_activation"):
+                settled(None, RuntimeError("执行端版本不支持异步历史绑定"))
+                return
+            generation = client.get("history_activation_generation", 0) + 1
+            client["history_activation_generation"] = generation
+            kwargs["generation"] = generation
+            return self._request("command", token, "activate_history", payload, kwargs, settled=settled)
         if name == "commit_generated_title":
             settled, *payload = args
             return self._request("command", token, name, payload, kwargs, settled=settled)
@@ -540,11 +593,18 @@ class SessionViews:
         return self._request("command", token, name, args, kwargs)
 
     def _unwatch(self):
-        while self.watches:
-            self.watches.pop()()
+        try:
+            while self.watches:
+                self.watches.pop()()
+        finally:
+            self._release_activity_watch()
 
     def state(self, token, name, *args, **kwargs):
         display = self.clients[token].get("display", {})
+        if name == "supports_history_activation":
+            return bool(self.clients[token].get("async_history_activation"))
+        if name == "navigation_projection_current":
+            return self.current.get(token) == args[0] and self.versions.get(token, 0) == args[1]
         if name == "display":
             if args and args[0] and args[0] == self.current.get(token) == display.get("selected"):
                 return deepcopy({**display, **(self.clients[token].get("settlement") or {})})
