@@ -56,6 +56,19 @@
 [data-dri=chat] .pi-header-actions{display:flex;align-items:center;gap:4px}
 [data-dri=chat] #dri-tools{height:30px;border-radius:16px;font-weight:500;line-height:1}
 [data-dri=chat] .pi-bot-to-bottom{cursor:pointer}
+/* Servo 在查找旧消息后从 hidden 恢复时偶尔漏绘 SVG，箭头用当前文字颜色绘制。 */
+[data-dri=chat] .pi-bot-to-bottom .bt-news-ico{position:relative;color:inherit}
+[data-dri=chat] .pi-bot-to-bottom .bt-news-ico::before,
+[data-dri=chat] .pi-bot-to-bottom .bt-news-ico::after{
+  content:"";position:absolute;box-sizing:border-box;pointer-events:none
+}
+[data-dri=chat] .pi-bot-to-bottom .bt-news-ico::before{
+  width:1.75px;height:14px;left:calc(50% - .875px);top:3px;background:currentColor;border-radius:1px
+}
+[data-dri=chat] .pi-bot-to-bottom .bt-news-ico::after{
+  width:10px;height:10px;left:calc(50% - 5px);top:6px;transform:rotate(45deg);
+  border:solid currentColor;border-width:0 1.75px 1.75px 0;border-radius:1px
+}
 
 .pi-bot-app[data-dri=list] .pi-sidebar-list-area{margin-inline:0;width:100%;min-width:0}
 .pi-bot-app[data-dri=list] #list{box-sizing:border-box;padding-inline:0;margin-inline:0;width:100%}

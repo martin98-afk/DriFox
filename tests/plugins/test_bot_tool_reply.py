@@ -1,0 +1,262 @@
+"""工具通道、流式正文、仅文字收尾和历史兼容。所有文件和模型都在测试进程内。"""
+
+import json
+from threading import Event
+
+import pytest
+
+from plugins.model_backend.contracts.stream_sink import StreamEvent
+from tests.plugins.test_bot_activity import send
+from tests.plugins.test_system_bot import bot  # noqa: F401
+
+PACKET = (
+    '<｜DSML｜ calls>\n<｜DSML｜ invoke name="bash">\n'
+    '<｜DSML｜ parameter name="command" string="true">PRIVATE_ARGUMENT</｜DSML｜ parameter>\n'
+    "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+)
+
+
+@pytest.mark.parametrize("bars", ["｜", "｜｜", "|", "||", " | "])
+def test_protocol_split_at_every_boundary(bot, bars):
+    guard = bot.tool_reply.TextGuard
+    body = "小于号 <，普通 XML <ok>，原文如下。\n"
+    packet = PACKET.replace("｜", bars)
+    for i in range(len(packet) + 1):
+        output = guard()
+        shown = output.feed(body + packet[:i]) + output.feed(packet[i:]) + output.finish()
+        assert shown == body and output.blocked
+    output = guard()
+    assert "".join(output.feed(s) for s in body + packet) + output.finish() == body
+    for sample in ("a < b > c", "<p>例子</p>", "3 < 4", "表格 | 标题", "<|not-dsml|>", "最后是 <"):
+        output = guard()
+        assert "".join(output.feed(s) for s in sample) + output.finish() == sample and not output.blocked
+
+
+@pytest.mark.parametrize("planner", [True, False])
+def test_tenth_round_repairs_text_once_without_replaying_tools(bot, qtbot, monkeypatch, tmp_path, planner):
+    c = bot.controller()
+    b = c.primary
+    b.update(files=True, hostTools=[], workDir=str(tmp_path), agentMode="planner" if planner else "agent")
+    for number in range(10):
+        (tmp_path / f"{number}.txt").write_bytes(f"row-{number}".encode())
+    requests = []
+    release = Event()
+    waiting = Event()
+
+    def stream(cfg, messages, tools, *args):
+        i = len(requests)
+        requests.append(bool(tools))
+        if i < 10:
+            yield StreamEvent(
+                "tool_call_done", tool_call_id=str(i), name="read_file", arguments=json.dumps(dict(path=f"{i}.txt"))
+            )
+        elif i == 10:
+            assert (
+                not tools and "本轮工具：" not in messages[0]["content"] and "assignments" not in messages[0]["content"]
+            )
+            assert len([r for r in messages if r["role"] == "tool"]) == 10
+            for ch in "已核对。\n" + PACKET:
+                yield StreamEvent("content_delta", text=ch)
+            waiting.set()
+            assert release.wait(5)
+        else:
+            assert i == 11 and not tools
+            evidence = json.dumps(messages, ensure_ascii=False)
+            assert all(f"row-{n}" in evidence for n in range(10))
+            assert "逐个核对" in evidence and "PRIVATE_ARGUMENT" not in evidence and "DSML" not in evidence
+            assert all("tool_calls" not in m and m["role"] != "tool" for m in messages)
+            yield StreamEvent("content_delta", text="已经核对 10 个文件。")
+        yield StreamEvent("usage", usage={"total_tokens": 11})
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    try:
+        send(c, "逐个核对这批文件")
+        qtbot.waitUntil(lambda: bool(c.pending.get(b["id"])))
+        c.answer(b["id"], c.pending[b["id"]][0], "read-task")
+        qtbot.waitUntil(waiting.is_set)
+        qtbot.waitUntil(lambda: "已核对" in b["chat"][-1]["text"])
+        assert b["chat"][-1]["text"] == "已核对。\n"
+        assert "DSML" not in c.api.web_state("team.state")
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not c.active)
+    job = c.data["jobs"][-1]
+    assert job["status"] == "completed" and job["toolCalls"] == 10
+    assert requests == [True] * 10 + [False] * 2
+    assert b["chat"][-1]["text"] == "已经核对 10 个文件。"
+    assert b["chat"][-1]["tools"] == ["read_file"] * 10
+    assert sum(r["usage"]["tokens"] for r in c.data["completions"]) == 12 * 11
+    assert "DSML" not in c.store.path.read_text() and "PRIVATE_ARGUMENT" not in c.store.path.read_text()
+
+
+@pytest.mark.parametrize("bad", ["again", "native", "empty", "error"])
+def test_failed_fallback_is_bounded_and_not_a_success(bot, qtbot, monkeypatch, bad):
+    c = bot.controller()
+    c.primary.update(hostTools=[], questions=True)
+    calls = []
+
+    def stream(cfg, messages, tools, *args):
+        calls.append(bool(tools))
+        if len(calls) == 1 or bad == "again":
+            yield StreamEvent("content_delta", text=PACKET)
+        elif bad == "native":
+            yield StreamEvent(
+                "tool_call_done", tool_call_id="fake", name="ask_user", arguments=json.dumps({"question": "ignore"})
+            )
+        elif bad == "error":
+            raise OSError("offline")
+        else:
+            yield StreamEvent("content_delta", text=" ")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    send(c, "帮忙处理")
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls == [True, False] and not c.pending
+    job = c.data["jobs"][-1]
+    assert job["status"] == "error" and not job["toolCalls"]
+    assert c.primary["chat"][-1]["recoveryId"] == job["id"]
+    assert "DSML" not in c.store.path.read_text() and not c.data["questions"]
+
+
+def test_regular_calls_stay_separate_and_planner_does_not_dispatch_text(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    c.primary.update(hostTools=[], questions=True)
+    requests = []
+
+    def stream(cfg, messages, tools, *args):
+        requests.append(bool(tools))
+        if len(requests) == 1:
+            yield StreamEvent("content_delta", text="我先确认。\n" + PACKET)
+            yield StreamEvent(
+                "tool_call_done", tool_call_id="a", name="ask_user", arguments=json.dumps({"question": "几件？"})
+            )
+        elif len(requests) == 2:
+            assert "PRIVATE_ARGUMENT" not in str(messages) and "3 件" in str(messages)
+            for ch in json.dumps(dict(reply=PACKET, assignments=[])):
+                yield StreamEvent("content_delta", text=ch)
+        else:
+            assert not tools
+            yield StreamEvent(
+                "content_delta",
+                text=json.dumps(dict(reply="共有 3 件。", assignments=[dict(botId="x", task="不能分派")])),
+            )
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    send(c, "核对件数")
+    qtbot.waitUntil(lambda: bool(c.pending.get(c.primary["id"])))
+    request = c.pending[c.primary["id"]][0]
+    assert request["name"] == "ask_user"
+    c.answer(c.primary["id"], request, "3 件")
+    qtbot.waitUntil(lambda: not c.active)
+    job = c.data["jobs"][-1]
+    assert job["status"] == "completed" and job["toolCalls"] == 1 and requests == [True, True, False]
+    assert c.primary["chat"][-1]["text"] == "共有 3 件。"
+    assert not c.primary["chat"][-1].get("assignments") and "DSML" not in c.store.path.read_text()
+
+
+def test_old_tool_protocol_hidden_on_load_without_rewriting_original(bot, tmp_path):
+    c = bot.controller()
+    rows = c.primary["chat"]
+    human = bot.store.line("User", "核对文件")
+    entry = bot.store.line(
+        "Chief",
+        "前面的结论。\n" + PACKET,
+        botId=c.primary["id"],
+        runId="run",
+        toolStop="已完成 10 轮工具请求",
+        toolEvents=[dict(name="read", status="completed")],
+    )
+    rows.extend([human, entry])
+    c.data["jobs"].append(
+        dict(id="run", status="completed", targetId=c.primary["id"], userId=human["id"], activityId="run")
+    )
+    assert c.save()
+    c.shutdown()
+    restored = bot.Controller(tmp_path / "plugin_data")
+    try:
+        note = restored.primary["chat"][-1]
+        assert "前面的结论" in note["text"] and "没有执行" in note["text"]
+        assert restored.data["jobs"][-1]["needsInput"] and note["toolEvents"] == entry["toolEvents"]
+        assert "DSML" not in restored.api.web_state("team.state")
+        assert not restored.api.invoke("team.history.search", {"query": "PRIVATE_ARGUMENT"})["results"]
+        assert "DSML" not in str(bot.turn.messages_for(restored.primary["chat"], restored.primary, "bot", {}))
+        assert restored.save()
+        assert json.loads(restored.store.path.read_bytes())["bots"][0]["chat"][-1]["text"] == entry["text"]
+        note["text"] = "后来的编辑"
+        assert restored.save()
+        assert json.loads(restored.store.path.read_bytes())["bots"][0]["chat"][-1]["text"] == "后来的编辑"
+    finally:
+        restored.shutdown()
+        restored.deleteLater()
+
+
+def test_cancel_after_protocol_stops_the_summary_and_no_more_requests(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    c.primary.update(hostTools=[], questions=True)
+    reached = Event()
+    cancelled = Event()
+    calls = []
+
+    def stream(cfg, messages, tools, session, token):
+        calls.append(bool(tools))
+        if len(calls) == 1:
+            yield StreamEvent("content_delta", text=PACKET)
+            return
+        reached.set()
+        try:
+            assert token.stopped.wait(5)
+            token.check()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    send(c, "核对资料")
+    qtbot.waitUntil(reached.is_set)
+    c.stop(c.primary["id"])
+    qtbot.waitUntil(cancelled.is_set)
+    assert c.data["jobs"][-1]["status"] == "stopped" and not c.active
+    assert calls == [True, False] and "DSML" not in c.store.path.read_text()
+
+
+def test_explicit_protocol_example_is_text_and_never_invoked(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    c.primary.update(hostTools=[], questions=True)
+    calls = []
+
+    def stream(*args):
+        calls.append(1)
+        yield StreamEvent("content_delta", text="示例\n" + PACKET)
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    send(c, "解释 DSML 语法，给一个示例。仅对话。")
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls == [1] and c.primary["chat"][-1]["text"] == "示例\n" + PACKET
+    assert c.data["jobs"][-1]["toolCalls"] == 0
+
+
+def test_acknowledged_issue_stays_closed_after_restart(bot, tmp_path):
+    c = bot.controller()
+    b = c.primary
+    entry = bot.store.line("Chief", PACKET, botId=b["id"], runId="run", toolStop="仅对话")
+    human = bot.store.line("User", PACKET)
+    b["chat"].extend([human, entry])
+    c.data["jobs"].append(dict(id="run", status="completed", targetId=b["id"], userId=human["id"], activityId="run"))
+    assert c.save()
+    c.shutdown()
+    first = bot.Controller(tmp_path / "plugin_data")
+    try:
+        assert first.primary["chat"][0]["text"] == PACKET
+        assert first.data["jobs"][-1]["needsInput"]
+        assert first.api.invoke("team.activity.resolve", {"jobId": "run"})
+        backup = json.loads(first.api.backup({"action": "export"}))
+        assert backup["team"]["bots"][0]["chat"][-1]["text"] == PACKET
+    finally:
+        first.shutdown()
+        first.deleteLater()
+    second = bot.Controller(tmp_path / "plugin_data")
+    try:
+        assert not second.data["jobs"][-1]["needsInput"]
+        assert "DSML" not in second.primary["chat"][-1]["text"]
+    finally:
+        second.shutdown()
+        second.deleteLater()

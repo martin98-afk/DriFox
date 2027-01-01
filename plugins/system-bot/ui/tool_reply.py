@@ -4,8 +4,8 @@ import re
 
 # 有的供应商使用一个全角竖线，有的使用两个。保留可能跨分片的起始标记，
 # 一旦确认是协议，余下内容都不能当成正文（命令参数本身也可能包含标签）。
-_MARK = re.compile(r"<\s*/?\s*[|｜]{1,2}\s*DSML\s*[|｜]", re.I)
-_PARTIAL = re.compile(r"<\s*/?\s*(?:[|｜]{1,2}\s*(?:D|DS|DSM|DSML\s*)?)?", re.I)
+_MARK = re.compile(r"<\s*(?:/\s*)?[|｜]{1,2}\s*DSML\s*[|｜]", re.I)
+_PARTIAL = re.compile(r"<\s*(?:/\s*)?(?:[|｜]{1,2}\s*(?:D|DS|DSM|DSML\s*)?)?", re.I)
 NOTICE = "上次未能生成总结，最后一条工具请求没有执行。"
 DELIVER = (
     "本轮只能用自然语言作答。工具和分工均已关闭，不再提出调用请求，不输出工具标记。"
@@ -45,9 +45,16 @@ class TextGuard:
         return tail
 
 
+def inspect_text(text, *, examples=False):
+    """完整消息也经由流式规则处理，避免分片和最终结果的判断不同。"""
+    output = TextGuard(examples=examples)
+    visible = output.feed(text) + output.finish()
+    return visible, output.blocked
+
+
 def summary_messages(current, identity, reason):
     """单独请求文字总结。剥离工具参数、调用协议和中间思考，不重新发起工具循环。"""
-    messages = [dict(role="system", content=f"{identity}\n{reason}。{DELIVER}")]
+    messages: list[dict] = [dict(role="system", content=f"{identity}\n{reason}。{DELIVER}")]
     evidence = []
     for row in current:
         role = row.get("role")
@@ -71,24 +78,29 @@ class SavedReplies:
     _groups = (("bots", "chat"), ("rooms", "log"), ("archives", "lines"))
 
     def __init__(self, data):
-        self.originals = {}
+        self.originals = {}  # 保留对象引用，历史被移除后 Python 不能重用其 id。
         affected = set()
         for group, field in self._groups:
             for target in data[group]:
                 for row in target.get(field, []):
-                    if not row.get("botId") or row.get("who") in ("User", "System") or not row.get("toolStop"):
+                    if not row.get("botId") or row.get("who") in ("User", "System"):
+                        continue
+                    if not row.get("toolStop") and not (row.get("toolEvents") and _MARK.match(row["text"].lstrip())):
                         continue
                     text = row["text"]
-                    if match := _MARK.search(text):
-                        visible = (text[: match.start()].rstrip() + "\n\n" + NOTICE).strip()
+                    prefix, blocked = inspect_text(text)
+                    if blocked:
+                        visible = (prefix.rstrip() + "\n\n" + NOTICE).strip()
                         self.originals[id(row)] = (row, visible, text)
                         row["text"] = visible
                         if row.get("runId"):
                             affected.add(row["runId"])
         if affected:
             for job in data["jobs"]:
-                if job.get("id") in affected and job.get("status") == "completed" and not (
-                    job.get("dismissed") or job.get("resolved") or job.get("attention")
+                if (
+                    job.get("id") in affected
+                    and job.get("status") == "completed"
+                    and not (job.get("dismissed") or job.get("resolved") or job.get("attention"))
                 ):
                     job.update(needsInput=True, attention=NOTICE)
 

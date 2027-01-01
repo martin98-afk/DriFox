@@ -1457,7 +1457,7 @@ const DriBotConversation = (() => {
     chip.dataset.direction = "down";
     jump.type = dismiss.type = "button";
     const glyph = el("span", "", "bt-news-ico");
-    glyph.append(icon("ArrowDownIcon"));
+    glyph.setAttribute("aria-hidden", "true");
     jump.append(glyph, label5);
     dismiss.append(icon("CloseIcon"));
     dismiss.setAttribute("aria-label", "忽略新消息提示");

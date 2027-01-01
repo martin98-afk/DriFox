@@ -966,7 +966,13 @@ const DriBotControls = (() => {
     const complete = line.toolEvents.every(e => done.has(e.status));
     const status = pending ? (last.status === "waiting" ? "待确认" : "进行中") : stopped ? "已停止" : failures ? failures + " 次失败" : complete ? "已完成" : "工具记录";
     tools2.dataset.outcome = pending ? "running" : failures ? "failed" : complete ? "completed" : "";
-    tools2.append(el("summary", (count > 1 ? count + " 次调用 · " : "") + title + " · " + (line.toolStop || status)));
+    const action = count === 1 ? title : line.toolEvents.every(e => e.name === last.name)
+      ? title + " " + count + " 次" : count + " 次工具调用";
+    // 调用次数和请求轮数可能不同。折叠时优先告知是否失败或停止，展开仍可逐项核对。
+    const limit = /^已完成 \d+ 轮工具请求$/.test(line.toolStop || "");
+    const heading = el("summary", action + " · " + (limit ? status : line.toolStop || status));
+    if (limit) heading.title = line.toolStop;
+    tools2.append(heading);
     const list = el("div", "", "pi-tool-list");
     for (const [index, event] of line.toolEvents.entries()) {
       const info = describeTool(event), entry = el("details", "", "pi-tool-step"), summary = el("summary"), body = el("div", "", "pi-tool-body");

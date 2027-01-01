@@ -16,6 +16,7 @@ import pytest
 
 from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
 from plugins.session_backend.core.conversation.input_preparation import InputPreparation
+from tests.core.test_history_storage_contract import BasicStore, open_history as open_history
 
 
 def _msgs(tag: str, n: int = 5):
@@ -250,25 +251,20 @@ def test_on_evict_exception_isolated(manager):
     assert manager.current_index >= 0, "索引一致性与主流程不受影响"
 
 
-def test_evict_cleans_history_dict(manager):
-    """端到端：evict 回调接 HistoryManager 权威释放，被淘汰 sid 的消息被置空。"""
-    from plugins.storage_backend.utils.history_manager import HistoryManager
-
-    hm = HistoryManager()
-    hm._history_loaded = True
-    hm._history_sessions = []
+@pytest.mark.parametrize("durable", [True, False])
+def test_evict_cleans_history_dict(manager, open_history, monkeypatch, durable):
+    """驱逐后正文仍可读。持久化时回收缓存，仅内存模式保留唯一副本。"""
+    monkeypatch.setenv("LLM_SESSION_SQLITE", "1" if durable else "0")
+    hm = open_history(BasicStore())
+    assert hm._use_sqlite is durable
     active = {s.session_id for s in manager.sessions}
     manager.set_on_evict(lambda sid: hm.release_messages_except(active))
 
     first = manager.create_new_session()
     first_sid = first.session_id
     first.set_messages(_msgs("first", 3))
-    # 预置 HistoryManager 记录（模拟历史面板已有的该会话记录）
-    hm._history_sessions.append({
-        "session_id": first_sid,
-        "title": "t",
-        "messages": [{"role": "user", "content": "cached"}],
-    })
+    assert hm.save_session(first.messages, session_id=first_sid)
+    assert hm.flush_for_exit()
 
     manager._last_access[first_sid] = 1.0
     for _ in range(manager.max_cached_sessions + 1):
@@ -276,5 +272,10 @@ def test_evict_cleans_history_dict(manager):
         s.set_messages(_msgs("x", 2))
 
     rec = next(r for r in hm._history_sessions if r["session_id"] == first_sid)
-    assert rec["messages"] == [], "evict 后 HistoryManager 记录的 messages 应被权威入口置空"
-    assert rec["_messages_released"] is True
+    assert first not in manager.sessions
+    if durable:
+        assert rec["messages"] == [], "有存储副本的正文应释放"
+        assert rec["_messages_released"] is True
+    else:
+        assert rec["messages"] and not rec.get("_messages_released")
+    assert [row["content"] for row in hm.get_session_messages(first_sid) or []] == ["first-0", "first-1", "first-2"]

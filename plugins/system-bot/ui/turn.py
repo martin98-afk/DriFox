@@ -425,7 +425,7 @@ class Turn:
             elif tools and request_no == MAX_TOOL_ROUNDS:
                 current[0] = dict(role="system", content=system + "\n本轮是最后一次工具机会。信息足够时直接交付。")
             repairing = False
-            visible = tool_reply.TextGuard(examples=examples and not closing)
+            visible = tool_reply.TextGuard(examples=examples and request_no == 1 and not closing)
             thoughts = tool_reply.TextGuard()
             plan = _PlanReply() if kind == "plan" else None
             first = True
@@ -530,11 +530,12 @@ class Turn:
                 self.send("thinking", rid, tail)
             raw = response["text"]
             # 正文中的协议没有调用权限。即便同一响应里有正规调用，也不可把伪调用交给下一轮。
-            packet = tool_reply.TextGuard(examples=visible.examples)
-            clean = packet.feed(raw) + packet.finish()
-            invalid = packet.blocked or visible.blocked
+            clean, blocked = tool_reply.inspect_text(raw, examples=visible.examples)
+            invalid = blocked or visible.blocked
+            if thoughts.blocked:
+                response["reasoning"] = ""
             if invalid:
-                raw = response["text"] = clean if packet.blocked and (natural or not plan) else ""
+                raw = response["text"] = clean if blocked and (natural or not plan) else ""
             if (invalid and not (response["calls"] and tools)) or (closing and (response["calls"] or not raw.strip())):
                 if self.aside:
                     raise ValueError("模型未给出有效的文字答复，侧问不会执行工具请求。")
@@ -542,19 +543,16 @@ class Turn:
                 repairing = True
                 tools = []
                 reason = closing or "模型返回的额外操作请求没有执行"
-                self.send("tool_stop", rid, "正在根据已有结果整理答复")
+                self.send("tool_stop", rid, closing or "已停止工具请求")
                 messages = tool_reply.summary_messages(current, identity, reason)
                 response = request(messages, lambda _: None, lambda _: None)
                 raw = response["text"].strip()
                 if meta := activity.metadata(raw):
                     raw = meta["reply"].strip()
-                check = tool_reply.TextGuard()
-                check.feed(raw)
-                check.finish()
-                if check.blocked or response["calls"] or not raw:
+                raw, blocked = tool_reply.inspect_text(raw)
+                if blocked or response["calls"] or not raw:
                     raise ValueError("未能生成总结，最后一条工具请求没有执行。请先核对已有记录，避免重复操作。")
                 self.send("replace", rid, raw)
-                self.send("tool_stop", rid, closing or "最后一条额外请求未执行")
                 answer = raw
                 response["text"] = raw
                 if kind == "plan":
