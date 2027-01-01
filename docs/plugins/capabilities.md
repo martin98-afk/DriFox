@@ -433,6 +433,8 @@ drifox_zero.capabilities.pool.CapabilityDenied:
 
 可选参数 `history` 接受由调用方提供的纯文本用户和助手消息，只保留 `role` 与 `content`，插入在系统提示和本次 `prompt` 之间。`cancelled` 接受线程安全的无参回调，返回真时中止请求。可选参数 `retry_transient=True` 允许在同一超时预算内对可重试的临时故障再尝试一次，默认仅尝试一次。插件补全沿用目标模型的协议选择。普通 Chat 使用兼容接口，Anthropic Messages、Responses 等使用对应的隔离传输和动态认证头。轻量补全不主动开启深度思考，不改变会话的思考设置。指定追问生成模型时，按该模型自己的服务商和协议发送。
 
+可选的 `on_progress(event)` 在调用线程上提供预览。传入时优先使用宿主已注册的协议传输，与最终回复共用一次请求。正文片段为 `{"delta": "…"}`，独立的思考事件只报告 `{"phase": "reasoning"}`。收到 `{"reset": true}` 表示重试，应清空当前预览。失败时可收到 `{"error": "billing"}` 等固定分类，不传递原始异常。回调异常不触发重新计费。调用方自行节流、跨线程投递并避免阻塞。只有最终返回的非空字符串可用作完整回答。取消、截断或失败时丢弃预览。旧宿主可先用 `inspect.signature` 检查是否支持此参数。
+
 ### 服务商
 
 | ID | level | 说明 |

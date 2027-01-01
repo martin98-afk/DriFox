@@ -604,6 +604,95 @@ def test_transport_reload_with_previous_sdk_exports(monkeypatch):
         assert registry.resolve(protocol).id == protocol
 
 
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_plugin_preview_uses_one_request_without_reasoning_content(protocols, monkeypatch, protocol):
+    from plugins.model_backend.inference.completion import completion_for
+
+    frames = {
+        "openai_chat": [
+            {"choices": [{"index": 0, "delta": {"reasoning_content": "内部过程"}}]},
+            {"choices": [{"index": 0, "delta": {"content": "正文"}}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        ],
+        "anthropic_messages": [
+            {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "内部过程"}},
+            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "正文"}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            {"type": "message_stop"},
+        ],
+        "openai_responses": [
+            {"type": "response.output_text.delta", "delta": "正文"},
+            {"type": "response.completed", "response": {"status": "completed"}},
+        ],
+    }[protocol]
+    calls, events = [], []
+    cfg = config(protocol)
+
+    def send(_transport, request):
+        calls.append(request)
+        sse = "".join("data: " + json.dumps(row) + "\n\n" for row in frames)
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    def receive(event):
+        events.append(event)
+        if "delta" in event:
+            raise RuntimeError("预览窗口已关闭")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    complete = completion_for(lambda *_: (cfg, "session"))
+    assert complete("核对", on_progress=receive, retry_transient=True) == "正文"
+    assert len(calls) == 1
+    assert "思考模式" not in cfg
+    # 轻量补全关闭思考，Messages 在传输层已忽略 thinking_delta。
+    expected = [{"phase": "reasoning"}] if protocol == "openai_chat" else []
+    assert events == expected + [{"delta": "正文"}]
+
+
+@pytest.mark.parametrize("failure", ["billing", "output_limit", "configuration"])
+def test_plugin_error_reports_only_a_category(protocols, monkeypatch, failure):
+    from plugins.model_backend.inference.completion import completion_for
+
+    events = []
+
+    def send(_transport, request):
+        if failure == "billing":
+            return httpx.Response(402, json={"error": {"message": "服务商原文"}})
+        sse = 'data: {"choices":[{"index":0,"delta":{"content":"截断"},"finish_reason":"length"}]}\n\n'
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    cfg = {} if failure == "configuration" else config("openai_chat")
+    complete = completion_for(lambda *_: (cfg, "session"))
+    assert complete("核对", on_progress=events.append) == ""
+    assert events[-1] == {"error": failure}
+
+
+def test_plugin_preview_resets_only_after_interrupted_stream(protocols, monkeypatch):
+    from plugins.model_backend.inference.completion import completion_for
+
+    calls, events = [], []
+
+    class Broken(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'data: {"choices":[{"index":0,"delta":{"content":"first"}}]}\n\n'
+            raise httpx.RemoteProtocolError("incomplete chunked read")
+
+    def send(_transport, request):
+        calls.append(request)
+        headers = {"content-type": "text/event-stream"}
+        if len(calls) == 1:
+            return httpx.Response(200, stream=Broken(), headers=headers)
+        sse = 'data: {"choices":[{"index":0,"delta":{"content":"next"},"finish_reason":"stop"}]}\n\n'
+        return httpx.Response(200, text=sse, headers=headers)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    complete = completion_for(lambda *_: (config("openai_chat"), "s"))
+    assert complete("核对", on_progress=events.append, retry_transient=True) == "next"
+    assert events == [{"delta": "first"}, {"reset": True}, {"delta": "next"}]
+    assert len(calls) == 2
+
+
 def test_follow_up_uses_native_messages_with_session_auth(protocols, monkeypatch):
     """主对话走 Messages 时，追问也必须使用同一协议、会话头和服务商动态鉴权。"""
     from types import SimpleNamespace

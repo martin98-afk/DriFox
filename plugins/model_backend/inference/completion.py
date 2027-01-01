@@ -31,6 +31,7 @@ def completion_for(resolve: Callable[[str, str], tuple[dict, str]]):
         history: list[dict] | None = None,
         cancelled: Callable[[], bool] | None = None,
         retry_transient: bool = False,
+        on_progress: Callable[[dict], None] | None = None,
     ) -> str:
         """prompt 两种形态：
 
@@ -39,6 +40,37 @@ def completion_for(resolve: Callable[[str, str], tuple[dict, str]]):
           图片由调用方自己转 data URL / 公网 URL，宿主不代转。
         """
         is_cancelled = cancelled or (lambda: False)
+
+        def notify(**event):
+            if on_progress is not None and not is_cancelled():
+                try:
+                    on_progress(event)
+                except Exception:
+                    # 预览失败不能令网络层重复发送请求。
+                    logger.debug("[Capability] model.complete 进度回调失败")
+
+        preview_started = False
+
+        def preview(stream):
+            nonlocal preview_started
+            # 和最终聚合器消费同一条流，正文之外的事件只交给聚合器。
+            try:
+                if preview_started:
+                    notify(reset=True)
+                preview_started = True
+                thinking = False
+                for event in stream:
+                    if event.type == "reasoning_delta" and not thinking:
+                        thinking = True
+                        notify(phase="reasoning")
+                    if event.type == "content_delta" and event.text:
+                        notify(delta=event.text)
+                    yield event
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    close()
+
         if is_cancelled():
             return ""
         if isinstance(prompt, str):
@@ -58,14 +90,17 @@ def completion_for(resolve: Callable[[str, str], tuple[dict, str]]):
         try:
             cfg, session_id = resolve(model_query, session_id)
             if not cfg:
+                notify(error="configuration")
                 return ""
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"[Capability] model.complete 取模型配置失败: {e}")
+            logger.warning(f"[Capability] model.complete 取模型配置失败: {type(e).__name__}")
+            notify(error="configuration")
             return ""
         model_name = str(cfg.get("模型名称") or cfg.get("model") or "")
         base_url = str(cfg.get("API_URL") or "")
         if not model_name or not base_url:
             logger.warning("[Capability] model.complete 模型配置不完整（缺模型名或 API_URL）")
+            notify(error="configuration")
             return ""
         messages = []
         if system:
@@ -87,9 +122,14 @@ def completion_for(resolve: Callable[[str, str], tuple[dict, str]]):
             from .request import completion_target, isolated_completion
 
             # 轻量补全不继承主对话的深度思考预算。保留普通 Chat 的 SDK 路径和多模态参数。
-            cfg.update({"模型名称": model_name, "温度": temperature, "思考模式": False})
+            cfg = {**cfg, "模型名称": model_name, "温度": temperature, "思考模式": False}
             target = completion_target(cfg)
             attempts = 2 if retry_transient else 1
+            if on_progress is not None and target in (None, "openai_chat"):
+                # 预览沿用已注册的 Chat 流和模型参数。精简宿主未启用传输插件时仍可返回完整正文。
+                from ..registries.transport_registry import TransportRegistry
+
+                target = TransportRegistry.get_instance().resolve("openai_chat")
             if target is not None and target != "openai_chat":
                 with isolated_completion(
                     cfg,
@@ -99,6 +139,7 @@ def completion_for(resolve: Callable[[str, str], tuple[dict, str]]):
                     attempts=attempts,
                     raise_on_failure=True,
                     target=target,
+                    stream_guard=preview if on_progress is not None else None,
                 ) as generate:
                     return generate(context_policy_api.SummaryRequest(messages, max_tokens))
 
@@ -135,7 +176,18 @@ def completion_for(resolve: Callable[[str, str], tuple[dict, str]]):
                     pass
         except Exception as e:  # noqa: BLE001 - 代答失败由调用方降级
             if not is_cancelled():
-                logger.warning(f"[Capability] model.complete 调用失败（{model_name}）: {e}")
+                from .error_handler.retry_helper import classify_error
+                from ..contracts.stream_sink import StreamInterruptedError
+                from .request import summary_failure_reason
+
+                failure = classify_error(e)
+                code = failure.reason.value if failure else "unknown"
+                if isinstance(e, StreamInterruptedError) and summary_failure_reason(e) == "output_limit":
+                    code = "output_limit"
+                elif getattr(e, "status_code", None) == 402:
+                    code = "billing"
+                logger.warning(f"[Capability] model.complete 调用失败（{model_name}）: {code} ({type(e).__name__})")
+                notify(error=code)
             return ""
 
     return complete
