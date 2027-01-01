@@ -13,7 +13,7 @@ from threading import Event
 
 from drifox_zero.sdk import use
 
-from . import activity, hosttools, model
+from . import activity, hosttools, model, tool_reply
 from .presets import fixed_steps
 from .store import line, now, uid
 from .teamwork import PLAN, SUMMARY, execute_steps, plan_from
@@ -341,6 +341,7 @@ class Turn:
             if not bot.get("skillFolders"):
                 host.pop("skill", None)
             tools.extend(schema for schema, _ in host.values())
+        identity = system
         system += tool_context(tools, host, workspace)
         if self.blocks:
             system += (
@@ -377,6 +378,7 @@ class Turn:
                 "明确提醒点击「记住」后才会在其他任务中生效。禁止说已记住、已保存或已更新。"
                 "若只有偏好请求，直接用一句话回应，无需分工、调用工具或向用户提问。"
             )
+        examples = bool(history and "dsml" in history[-1].get("text", "").casefold())
         history = messages_for(history, bot, system, self.blocks)
         row = line(bot["name"], "", botId=bot["id"], model=config["模型名称"], kind=kind, aside=self.aside)
         if takeover:
@@ -417,16 +419,14 @@ class Turn:
             if tools and self.token.tools_off.is_set():
                 closing = CHAT_ONLY_NOTICE
             if closing:
-                # 最后一轮只允许交付已有成果，保留完整且成对的工具请求与返回。
+                # 保留已配对的请求和返回，但移除曾要求模型继续调用工具或分派任务的提示。
                 tools = []
-                current[0] = dict(
-                    role="system",
-                    content=system
-                    + "\n"
-                    + closing
-                    + "。现在不能调用工具或分派。根据已有结果交付，说明缺口，不能声称未完成的操作已成功。",
-                )
-            started = time.monotonic()
+                current[0] = dict(role="system", content=f"{identity}\n{closing}。{tool_reply.DELIVER}")
+            elif tools and request_no == MAX_TOOL_ROUNDS:
+                current[0] = dict(role="system", content=system + "\n本轮是最后一次工具机会。信息足够时直接交付。")
+            repairing = False
+            visible = tool_reply.TextGuard(examples=examples and not closing)
+            thoughts = tool_reply.TextGuard()
             plan = _PlanReply() if kind == "plan" else None
             first = True
             natural = None if automatic and plan is not None else False
@@ -455,13 +455,14 @@ class Turn:
                                 return
                     natural = not start.startswith("{")
                     delta, prefix = prefix, ""
-                if plan is None or natural:
-                    self.send("delta", rid, delta)
+                shown = visible.feed(delta if plan is None or natural else plan.feed(delta))
+                if shown:
+                    self.send("replace" if first and plan and not natural else "delta", rid, shown)
                     first = False
-                elif shown := plan.feed(delta):
-                    # 工具回合后的新计划替换旧前缀，其余分片沿用聊天的增量合并。
-                    self.send("replace" if first else "delta", rid, shown)
-                    first = False
+
+            def thinking(delta):
+                if shown := thoughts.feed(delta):
+                    self.send("thinking", rid, shown)
 
             def stream(messages):
                 started_output = False
@@ -470,6 +471,8 @@ class Turn:
                         started_output = True
                         yield part
                 except Exception as exc:
+                    if repairing:
+                        raise
                     if (
                         not started_output
                         and not takeover
@@ -496,30 +499,67 @@ class Turn:
                         self.send("modelIssue", code)
                     raise
 
-            response = exchange.complete(
-                current,
-                stream,
-                text,
-                lambda delta: self.send("thinking", rid, delta),
-            )
-            raw, usage = response["text"], response["usage"]
-            self.send(
-                "usage",
-                dict(
-                    id=uid(),
-                    at=now(),
-                    botId=bot["id"],
-                    modelKey=bot.get("modelKey") or config["模型名称"],
-                    kind=kind,
-                    roomId=self.target["id"] if self.room else None,
-                    durationMs=int(1000 * (time.monotonic() - started)),
-                    usage={
-                        "tokens": usage.get("total_tokens"),
-                        "outputTokens": usage.get("completion_tokens", 0),
-                        **usage,
-                    },
-                ),
-            )
+            def request(messages, on_text, on_thinking):
+                self.token.check()
+                started = time.monotonic()
+                response = exchange.complete(messages, stream, on_text, on_thinking)
+                usage = response["usage"]
+                self.send(
+                    "usage",
+                    dict(
+                        id=uid(),
+                        at=now(),
+                        botId=bot["id"],
+                        modelKey=bot.get("modelKey") or config["模型名称"],
+                        kind=kind,
+                        roomId=self.target["id"] if self.room else None,
+                        durationMs=int(1000 * (time.monotonic() - started)),
+                        usage={
+                            "tokens": usage.get("total_tokens"),
+                            "outputTokens": usage.get("completion_tokens", 0),
+                            **usage,
+                        },
+                    ),
+                )
+                return response
+
+            response = request(current, text, thinking)
+            if tail := visible.finish():
+                self.send("replace" if first and plan and not natural else "delta", rid, tail)
+            if tail := thoughts.finish():
+                self.send("thinking", rid, tail)
+            raw = response["text"]
+            # 正文中的协议没有调用权限。即便同一响应里有正规调用，也不可把伪调用交给下一轮。
+            packet = tool_reply.TextGuard(examples=visible.examples)
+            clean = packet.feed(raw) + packet.finish()
+            invalid = packet.blocked or visible.blocked
+            if invalid:
+                raw = response["text"] = clean if packet.blocked and (natural or not plan) else ""
+            if (invalid and not (response["calls"] and tools)) or (closing and (response["calls"] or not raw.strip())):
+                if self.aside:
+                    raise ValueError("模型未给出有效的文字答复，侧问不会执行工具请求。")
+                # 最多补一次纯文字总结，不传伪指令，不重复工具或分派，不切换供应商。
+                repairing = True
+                tools = []
+                reason = closing or "模型返回的额外操作请求没有执行"
+                self.send("tool_stop", rid, "正在根据已有结果整理答复")
+                messages = tool_reply.summary_messages(current, identity, reason)
+                response = request(messages, lambda _: None, lambda _: None)
+                raw = response["text"].strip()
+                if meta := activity.metadata(raw):
+                    raw = meta["reply"].strip()
+                check = tool_reply.TextGuard()
+                check.feed(raw)
+                check.finish()
+                if check.blocked or response["calls"] or not raw:
+                    raise ValueError("未能生成总结，最后一条工具请求没有执行。请先核对已有记录，避免重复操作。")
+                self.send("replace", rid, raw)
+                self.send("tool_stop", rid, closing or "最后一条额外请求未执行")
+                answer = raw
+                response["text"] = raw
+                if kind == "plan":
+                    answer = json.dumps(dict(reply=raw, assignments=[]), ensure_ascii=False)
+                return response
             if automatic and response["calls"] and natural and raw.strip():
                 self.send("update", rid, raw.strip())
             answer = raw if kind == "plan" else answer + raw

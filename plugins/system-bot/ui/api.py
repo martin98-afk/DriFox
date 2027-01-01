@@ -877,7 +877,7 @@ class Api(Services):
         pending = root / "pending.json"
         if action in ("export", "create"):
             # 同步导出只会移除顶层字段与各 Bot 的授权，聊天和归档内容只读。
-            doc = self.data.copy()
+            doc = self.c.store.snapshot().copy()
             doc["bots"] = [t.copy() for t in doc["bots"]]
             # 不把密钥引用、连接器环境变量及本机工具授权带到其他设备。
             for field in ("secrets", "github", "mcpServers", "extensions"):

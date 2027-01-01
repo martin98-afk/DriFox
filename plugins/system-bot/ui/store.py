@@ -9,6 +9,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .tool_reply import SavedReplies
+
 
 def uid():
     return uuid.uuid4().hex
@@ -211,6 +213,7 @@ class Store:
         previous = base.resolve() / "pi-bot-lite"
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.stamp = self._stamp()
+        self._saved_replies = None
         pending = self.home / "backups" / "pending.json"
         if pending.exists() and self.path.exists():
             restored = normalize(json.loads(pending.read_bytes()))
@@ -241,6 +244,10 @@ class Store:
                         if src.is_file() and src.is_relative_to(previous / "attachments"):
                             file.update(self.attach(src, file.get("name")))
             self.save()
+        self._saved_replies = SavedReplies(self.data)
+
+    def snapshot(self):
+        return self._saved_replies.snapshot(self.data) if self._saved_replies else self.data
 
     def skip_approval(self):
         # 仅信任这台设备的独立选择，团队备份、通用偏好和导入数据均不能开启。
@@ -270,7 +277,7 @@ class Store:
     def save(self):
         if self._stamp() != self.stamp:
             raise OSError("团队文件已被外部修改，已暂停写入。请备份后重新打开 Bot。")
-        write_json(self.path, self.data)
+        write_json(self.path, self.snapshot())
         self.stamp = self._stamp()
 
     def attach(self, src, name=None):

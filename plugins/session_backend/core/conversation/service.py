@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -39,6 +40,42 @@ EventSink = Callable[[str, dict], None]  # (session_id, event)
 
 
 Delivery = tuple[tuple[SessionSubscription, ...], EventSink | None, dict, turns.Version | None]
+
+
+_TEXT_FIELDS = frozenset({"text", "session_id", "request_id", "type", "seq", "ts"})
+
+
+def _event_copy(data: dict) -> dict:
+    """事件的字典和列表交给每个观察者独立持有，插件对象仍由原插件管理。"""
+    if type(data) is not dict:
+        data = dict(data)
+    if "text" in data and data.keys() <= _TEXT_FIELDS and isinstance(data["text"], str):
+        return dict(data)
+    return _copy_fields(data, {})
+
+
+def _copy_fields(value: Any, memo: dict[int, Any]) -> Any:
+    # 快照可能在会话锁内生成。只复制数据容器，避免在锁内调用插件的复制钩子。
+    kind = type(value)
+    if kind is not dict and kind is not list and kind is not tuple:
+        return value
+    key = id(value)
+    if key in memo:
+        return memo[key]
+    if kind is dict:
+        fields = {}
+        memo[key] = fields
+        for name, item in value.items():
+            fields[name] = _copy_fields(item, memo)
+        return fields
+    if kind is list:
+        items = []
+        memo[key] = items
+        for item in value:
+            items.append(_copy_fields(item, memo))
+        return items
+    # 元组可经内部列表引用自身，递归过程中可能已生成对应副本。
+    return memo.setdefault(key, tuple(_copy_fields(item, memo) for item in value))
 
 
 @dataclass
@@ -220,7 +257,7 @@ class ConversationService:
                 "queued": len(self._queues.get(session_id) or ()),
                 "followup": bool(running and running.followup),
                 "pending_turn_ids": [r.request_id for r in self._queues.get(session_id, ()) if r.followup],
-                "pending": dict(pending) if pending is not None else None,
+                "pending": _event_copy(pending) if pending is not None else None,
             }
 
     def pending_preview_units(self, session_id, produced):
@@ -243,7 +280,7 @@ class ConversationService:
             snapshot = self.snapshot(session_id)
             runtime = self._runtimes.get(session_id)
             activity = getattr(self, "_context_activities", {}).get(session_id)
-            snapshot["context_activity"] = dict(activity) if activity else None
+            snapshot["context_activity"] = _event_copy(activity) if activity else None
             snapshot["stream"] = runtime.stream.invoke("snapshot") if runtime else {}
             return snapshot
 
@@ -398,10 +435,7 @@ class ConversationService:
                 request.content = content
                 request.extra = dict(extra, _turn_id=request_id)
                 return True
-            queue.remove(request)
-            self._remember_locked(request, None)
-            if not queue:
-                self._clear_queue_locked(sid)
+            self._remove_queued_locked(sid, request)
         self._notify_dropped([request])
         return True
 
@@ -417,6 +451,23 @@ class ConversationService:
             run.handoff = (window_id, dict(expected_session_id=sid, title=title, content=content, text=text), guard)
             return True
 
+    @staticmethod
+    def _release_exclusive(runner: Any, requests: Iterable[PendingRequest]) -> None:
+        exclusive = getattr(runner, "exclusive_request_id", "")
+        if exclusive and any(request.request_id == exclusive for request in requests):
+            runner.exclusive_request_id = ""
+
+    def _remove_queued_locked(self, session_id: str, request: PendingRequest) -> None:
+        """单条撤回与取消走同一路径。只释放该请求持有的独占状态。"""
+        queue = self._queues[session_id]
+        queue.remove(request)
+        self._remember_locked(request, None)
+        rt = self._runtimes.get(session_id)
+        if rt is not None:
+            self._release_exclusive(rt.runner, (request,))
+        if not queue:
+            self._clear_queue_locked(session_id)
+
     def _clear_queue_locked(self, session_id: str, *, forget: bool = False) -> list[PendingRequest]:
         dropped = self._queues.pop(session_id, ())
         if not forget:
@@ -424,9 +475,7 @@ class ConversationService:
                 self._remember_locked(request, None)
         rt = self._runtimes.get(session_id)
         if rt is not None:
-            exclusive = getattr(rt.runner, "exclusive_request_id", "")
-            if exclusive and any(request.request_id == exclusive for request in dropped):
-                rt.runner.exclusive_request_id = ""
+            self._release_exclusive(rt.runner, dropped)
             rt.queued = False
             rt.refresh_idle(self._clock())
         return list(dropped)
@@ -472,21 +521,16 @@ class ConversationService:
             current = self._running.get(session_id)
             rt = self._runtimes.get(session_id)
             runner = rt.runner if rt is not None else None
-            queued = current is None or current.request_id != request_id
-            if queued:
-                queue = self._queues.get(session_id)
-                request = next((r for r in queue or () if r.request_id == request_id), None)
+            request = None
+            if current is not None and current.request_id == request_id:
+                current.begin_stop(preserve_followups=True)
+            else:
+                queue = self._queues.get(session_id, ())
+                request = next((r for r in queue if r.request_id == request_id), None)
                 if request is None:
                     return False
-                queue.remove(request)
-                self._remember_locked(request, None)
-                if rt is not None and getattr(rt.runner, "exclusive_request_id", "") == request_id:
-                    rt.runner.exclusive_request_id = ""
-                if not queue:
-                    self._clear_queue_locked(session_id)
-            else:
-                current.begin_stop(preserve_followups=True)
-        if queued:
+                self._remove_queued_locked(session_id, request)
+        if request is not None:
             self._notify_dropped([request])
         else:
             turns.run_as(rt.version if rt else None, self._stop_run, session_id, request_id, runner)
@@ -575,7 +619,7 @@ class ConversationService:
 
         ``run_finished`` / ``run_stopped`` 会结束该会话的 run 槽并触发下一轮调度。
         """
-        payload = dict(payload or {})
+        payload = _event_copy(payload or {})
         handoff = None
         closing_gate = None
         dropped = []
@@ -677,7 +721,8 @@ class ConversationService:
             if not get_action_queue().enqueue(window_id, "handoff", body, _handoff_guard=guard):
                 logger.warning("[ConversationService] 目标窗口或会话已撤销，或已有冲突动作，交接未执行")
         self._dispatch_all(dispatches, continuation=True)
-        return event
+        # 重入投递时，订阅者可能尚未收到这一条。返回值不能与队列或快照共用。
+        return _event_copy(event)
 
     # ───────────── 资源管控 ─────────────
     def add_release_hook(self, hook: ReleaseHook) -> None:
@@ -897,7 +942,7 @@ class ConversationService:
                 rt.version = turns.begin_dispatch()
             turns.pin(self, (sid, req.request_id))
             self._running[sid] = req
-            payload = {"request_id": req.request_id, "title": req.title, "project": req.project}
+            payload: dict[str, Any] = {"request_id": req.request_id, "title": req.title, "project": req.project}
             if req.followup:
                 payload["followup"] = True
             if req.extra.get("_hook_injected") and req.extra.get("_delivery_id"):
@@ -916,8 +961,8 @@ class ConversationService:
             turns.release(self, (session_id, run.request_id))
         rt = self._runtimes.get(session_id)
         if rt is not None:
-            if run is not None and getattr(rt.runner, "exclusive_request_id", "") == run.request_id:
-                rt.runner.exclusive_request_id = ""
+            if run is not None:
+                self._release_exclusive(rt.runner, (run,))
             rt.run_active = False
             rt.current_request_id = ""
             rt.refresh_idle(self._clock())
@@ -934,7 +979,7 @@ class ConversationService:
             for session_id, event, data, version in notes:
                 for listener in listeners:
                     try:
-                        turns.run_as(version, listener, session_id, event, dict(data))
+                        turns.run_as(version, listener, session_id, event, _event_copy(data))
                     except Exception:  # noqa: BLE001 - 提问监听者异常不得打断服务主流程
                         logger.exception("[ConversationService] 提问监听者调用失败")
         for hook, session_id, version in hooks:
@@ -969,7 +1014,7 @@ class ConversationService:
     @staticmethod
     def _deliver_one(version, sink, sid, event):
         try:
-            turns.run_as(version, sink, sid, event)
+            turns.run_as(version, sink, sid, _event_copy(event))
         except Exception:  # noqa: BLE001 - 订阅者异常隔离
             logger.exception("[ConversationService] 订阅者回调失败")
 

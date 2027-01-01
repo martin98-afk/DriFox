@@ -709,8 +709,8 @@ class _DockSideWrapper(QWidget):
         if self._child_visible_intent(self._primary):
             target = getattr(self._primary, "_last_expand_target", 0)
             if target > 0:
-                return target
-        return self._expanded_width or self.DEFAULT_EXPANDED_WIDTH
+                return max(_LEFT_CARD_MIN_VISIBLE_WIDTH, target)
+        return max(_LEFT_CARD_MIN_VISIBLE_WIDTH, self._expanded_width or self.DEFAULT_EXPANDED_WIDTH)
 
     def _on_expand(self, sizes: List[int], idx: int) -> None:
         """卡片可见：展开自身；伙伴窗格（若指定）同步收窄让位
@@ -4515,9 +4515,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def _remember_left_card_width(self) -> None:
         """只采纳用户拖动内外把手的宽度，不把挤压或切会话时的中间帧写入记忆。"""
         wrapper = self._global_left_wrapper
-        if wrapper._host_animating:
+        if wrapper._host_animating or wrapper.width() < _LEFT_CARD_MIN_VISIBLE_WIDTH:
             return
-        if self._global_left_stack.isVisible() and wrapper.width() > 0:
+        if self._global_left_stack.isVisible():
             wrapper._expanded_width = wrapper.width()
         self._global_left_container._on_dock_splitter_moved()
 
@@ -4588,6 +4588,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             tab_w = self._sidebar_anim_target_width
             self._finish_splitter_idle()
 
+        self._set_left_card_minimum(False)
         if expanded:
             # 1) 记忆 TabPanel 当前宽度（关闭时恢复），并按收起态静默落位。
             #    ★ 同时记忆打开前的折叠态：卡片打开前侧边栏本就是折叠的（用户
@@ -4810,6 +4811,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 wrapper.hide()
         # 卡片区宽度变化会改 frame 上限，同步一次（拖拽增量全部给卡片）
         self._sync_tab_frame_cap()
+        self._set_left_card_minimum(panel._left_card_present)
         # 若本回调又同步启动了新动画（反向开合），交由其收尾解锁
         if self._left_card_anim is None or self._left_card_anim.state() != QVariantAnimation.Running:
             # 先解抑制，再把随后排入的异步 LayoutRequest 交给 settle 守卫：
@@ -4852,6 +4854,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             pass
         return target
 
+    def _set_left_card_minimum(self, active: bool) -> None:
+        """两层分隔条分别保护插件和整个左栏。开合动画期间允许槽位经过零宽。"""
+        card = _LEFT_CARD_MIN_VISIBLE_WIDTH if active else 0
+        rail = self._tab_panel._collapsed_min_width + _FRAME_PADDING_X
+        handle = self._sidebar_splitter.handleWidth() if active else 0
+        self._global_left_wrapper.setMinimumWidth(card)
+        self._tab_frame.setMinimumWidth(rail + handle + card)
+
     def _sync_tab_frame_cap(self) -> None:
         """同步 #tabFrame 的 maximumWidth：卡片打开时放宽，关闭时回到静态上限
 
@@ -4880,43 +4890,19 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """
         if not auto:
             self._sidebar_auto_collapsed_by_workbench = False
-        # ── 卡片占位期：按钮语义 = 先收卡片，面板落到按钮请求的态 ──
-        # 占位期 panel._collapsed 是编排状态（True=面板让位给卡片），与按钮
-        # 语义（用户对面板形态的意图）混用同一状态位：点击翻转后发出的请求
-        # 与用户意图相反，且照常走宽度路径只会把 frame 压小，卡片区因未
-        # 隐藏被挤成细条残留（实测：折叠后卡片仍显示）。
-        # 收卡片必须逐卡走 registry hide（卡片的 visible 状态在容器内部，
-        # 直接 hide 容器会被 _do_expand 的 has_visible 判定 show 回来）；
-        # 卡片全部隐藏后容器状态机自行折叠 → wrapper._sync 收卡片槽 →
-        # expandedChanged(False) → _on_left_card_area_toggled(False) 按
-        # _left_card_prev_collapsed 把面板直接落位到请求态。
-        if self._left_card_area_active():
-            # 占位期面板已是 46px 窄条（编排收窄），按钮图标不分形态，
-            # 用户此时点击的唯一合理意图 = 收起一切：卡片隐藏 + 面板折叠。
-            # ★ _toggle_sidebar 在 emit 前已把 _collapsed 翻转（编排 True→False）
-            #   并落盘 False，不矫正的话卡片关闭回调的 user_widened 会误判为
-            #   True（"用户拖开了面板"），把面板展开落位而非折叠。
-            panel = getattr(self, "_tab_panel", None)
-            if panel is not None:
-                panel._collapsed = True
-                panel._collapsed_by_squeeze = False
+        # 展开按钮和双击分隔条都按请求的目标落位。点插件自身的关闭按钮
+        # 仍恢复打开前的状态。只处理当前左侧停靠的卡片，保留弹出窗口。
+        if self._tab_panel._left_card_present or self._left_card_area_active():
+            from .cards.card_manager import ContainerType
 
-                base_settings().ui_sidebar_collapsed.value = True
-                self._remember_sidebar_collapsed(True)
-                panel._update_toggle_button(switch_ui=False)
-            self._left_card_prev_collapsed = True
-            try:
-                from ..ui_plugin_registry import UIPluginRegistry
-
-                reg = UIPluginRegistry.get_instance()
-                for cid, info in list(reg.get_floating_cards().items()):
-                    if getattr(info, "container", None) == "left":
-                        try:
-                            reg.hide_floating_card_globally(cid)
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+            self._left_card_prev_collapsed = collapsed
+            for cid in self._card_manager.get_visible_cards(self._window_id, ContainerType.LEFT):
+                self._card_manager.hide_card(cid, self._window_id)
+            return
+        if self._global_left_wrapper._pending_host_hide:
+            # 退场途中再点一次，重定向同一段动画，禁止把残留插件宽度存成列表宽度。
+            self._left_card_prev_collapsed = collapsed
+            self._on_left_card_area_toggled(False)
             return
         sizes = self._splitter.sizes()
         total_w = sum(sizes) if sizes else self.width()
@@ -5214,7 +5200,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         needed = max(_EXPANDED_MIN_FRAME_WIDTH, getattr(self, "_saved_panel_frame_width", _EXPANDED_MIN_FRAME_WIDTH))
         wb_w = sizes[2] if len(sizes) >= 3 else 0
         # 完整布局放不下才让工作台先收起；两种情况共用左栏宽度恢复。
-        wb_freed = 0
         frame = getattr(self, "_workbench_frame", None)
         if (
             total < needed + _MIN_CHAT_WIDTH + wb_w
@@ -5223,21 +5208,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             and not frame.isHidden()
         ):
             self._collapse_workbench_by_squeeze()
-            # ★ 工作台让位不一定把宽度让给中间区：不同实现下它极可能被
-            #   游离窗格（尚未渲染的 39px）或相邻窗格吃掉，而 Qt 会把空出的
-            #   宽度**补到最大窗格**（实测分配 [L=60, chat=304, WB=250]，
-            #   WB 隐藏后 → [60, 554, 0]，左栏纹丝不动）。因此这里必须
-            #   主动把"让位后可用总宽"重新喂给 QSplitter，否则紧随其后的
-            #   重判会基于旧几何，把本可容纳左栏的情形误判为"确实被挤压"。
-            if len(sizes) >= 3:
-                wb_freed = sizes[2]
-            elif getattr(self, "_saved_wb_frame_width", 0):
-                wb_freed = int(self._saved_wb_frame_width)
-        # 工作台让位后重判：放得下「左栏展开 + 聊天最小宽」→ 保持左栏展开
-        if total + wb_freed >= needed + _MIN_CHAT_WIDTH:
+            wb_w = 0
+        # total 已包含工作台。让位只释放它的占位，不能再给总宽加一次。
+        # 左栏尚能显示完整布局时只临时缩窄，不改用户记住的展开宽度。
+        available = total - wb_w - _MIN_CHAT_WIDTH
+        if available >= collapse_frame_w:
             tab_frame = getattr(self, "_tab_frame", None)
             cap = tab_frame.maximumWidth() if tab_frame is not None else needed
-            frame_w = max(0, min(needed, cap))
+            frame_w = min(needed, available, cap)
             if frame_w > 0 and frame_w != left:
                 self._splitter.setSizes(self._splitter_sizes_with_left(frame_w))
                 panel.sync_collapsed_ui()
@@ -5246,7 +5224,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         panel._collapsed = True
         panel._collapsed_by_squeeze = True
         panel._update_toggle_button()
-        QTimer.singleShot(0, lambda: self._on_sidebar_toggled(True))
+
+        # 下一拍执行前用户可能已经重新展开或切换了会话。
+        def settle_collapse():
+            if panel._collapsed and panel._collapsed_by_squeeze and not getattr(panel, "_dragging_splitter", False):
+                self._on_sidebar_toggled(True)
+
+        QTimer.singleShot(0, settle_collapse)
         return True
 
     def _collapse_workbench_by_squeeze(self) -> None:
@@ -5291,7 +5275,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
         # 切换后立刻点按钮时，迟到的恢复不得撤销该会话刚记录的新选择。
-        if seq and not panel._left_card_present and self._sidebar_collapsed_for_scope(self._wb_scope_key()) != prev_collapsed:
+        if (
+            seq
+            and not panel._left_card_present
+            and self._sidebar_collapsed_for_scope(self._wb_scope_key()) != prev_collapsed
+        ):
             return
         # ★ 启动期快照守卫：快照可能拍在启动恢复折叠之前（当时面板是默认
         #   展开态），迟到执行会把刚恢复的折叠态翻成展开（实测启动日志：
@@ -5403,8 +5391,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         1. 相对增长（growth_required=True）：当前窗口总宽 ≥ 折叠时总宽 + 80。
            防止"折叠刚完成绝对条件恰满足就弹回"。仅当窗口比折叠时更宽
            （有新增空间）才自动展开，语义即"再有剩余空间时自动展开"。
-        2. 绝对下限：窗口总宽 - 折叠宽 ≥ 展开目标宽 + 聊天区最小可用宽(400)，
-           展开后面板与聊天区都放得下。
+        2. 展开后的左栏、聊天区和工作台能同时放下。图标条在展开后不再单独占宽。
 
         规则 2 反向（先左后右）：左栏展开完成后检查协调折叠的工作台，
         空间再有富余则自动重开（_maybe_restore_workbench_after_squeeze）。
@@ -5455,7 +5442,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if base is not None and total < base + _AUTO_EXPAND_GROWTH:
                 return  # 窗口未比折叠时更宽，不自动展开
         # 条件2：绝对下限
-        if total - (self._tab_panel._collapsed_min_width + _FRAME_PADDING_X) < target_w + chat_min + _wb_w:
+        if total < target_w + chat_min + _wb_w:
             return  # 空间不足，保持折叠（含工作台占位）
         # 空间足够：自动展开（先清标记防重入）
         panel._collapsed_by_squeeze = False
@@ -6435,13 +6422,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 panel.sync_collapsed_ui()
                 # frame 目标宽：不小于「tab 保留宽 + 卡片下限」，且不挤压聊天区
                 frame_target = max(
-                    tab_keep + _FRAME_PADDING_X + 40,
+                    tab_keep + _FRAME_PADDING_X + _CARD_SLOT_CHROME_EXTRA + _LEFT_CARD_MIN_VISIBLE_WIDTH,
                     int(getattr(self, "_left_card_frame_target_w", 0)),
                 )
                 frame_target = self._left_card_frame_target(frame_target - tab_keep - _FRAME_PADDING_X) + (
                     tab_keep - _COLLAPSED_PANEL_WIDTH
                 )
-                card_w = max(0, frame_target - tab_keep - _FRAME_PADDING_X)
+                card_w = max(
+                    _LEFT_CARD_MIN_VISIBLE_WIDTH, frame_target - tab_keep - _FRAME_PADDING_X - _CARD_SLOT_CHROME_EXTRA
+                )
                 self._tab_frame.setMaximumWidth(max(_tab_frame_max_expanded(card_w), frame_target))
                 # ★ 显式锁死内部分配 [tab=保留宽, 卡片=card_w]：
                 #   外层 frame 宽变化会被 QSplitter 按内层窗格**比例**重排,

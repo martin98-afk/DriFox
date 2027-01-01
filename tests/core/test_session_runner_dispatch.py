@@ -29,6 +29,7 @@ class _FakeRunner:
     def __init__(self) -> None:
         self.started: list[tuple[str, str, str, dict]] = []
         self.stopped: list[str] = []
+        self.exclusive_request_id = ""
         self.start_result = True
         self.start_error: Exception | None = None
 
@@ -282,15 +283,32 @@ def test_api_runner_rejects_competing_sources_until_own_terminal():
     assert not ui.stopped and not other.stopped
 
 
-def test_api_runner_releases_exclusivity_on_queued_cancel():
+@pytest.mark.parametrize("operation", ["cancel", "withdraw", "drop", "stop"])
+def test_api_runner_releases_exclusivity_on_queued_cancel(operation):
     svc, _, _ = _make_service(policy=RuntimePolicy(max_parallel_runs=1))
     api, ui = _FakeRunner(), _FakeRunner()
     api.exclusive_request_id = "api"
     assert svc.attach_runner("first", ui)
     svc.send("first", "busy")
     assert svc.attach_runner("second", api)
-    svc.send("second", "queued", request_id="api", expected_runner=api)
+    svc.send("second", "queued", request_id="api", expected_runner=api, followup=operation == "withdraw")
     assert svc.pending_count("second") == 1 and not api.started
-    assert svc.cancel_request("second", "api")
+    if operation == "withdraw":
+        assert svc.edit_followup("second", "api", "修改内容")
+        assert api.exclusive_request_id == "api"
+        assert svc.edit_followup("second", "api")
+    elif operation == "drop":
+        assert svc.drop_pending("second") == 1
+    elif operation == "stop":
+        assert svc.stop("second")
+    else:
+        assert svc.cancel_request("second", "api")
     assert not api.exclusive_request_id
-    assert svc.attach_runner("second", _FakeRunner())
+    assert not svc.is_pending("second", "api")
+    next_runner = _FakeRunner()
+    assert svc.attach_runner("second", next_runner)
+    assert svc.send("second", "下一条", request_id="next", expected_runner=next_runner)
+    svc.publish("first", ev.RUN_FINISHED, {"ok": True})
+    assert not api.started
+    assert next_runner.started[0][1:3] == ("next", "下一条")
+    svc.publish("second", ev.RUN_FINISHED, {"ok": True, "request_id": "next"})

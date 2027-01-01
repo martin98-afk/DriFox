@@ -113,10 +113,10 @@ def register_ui(registry):
 ```python
 def register_ui(registry):
     # 浮动卡片（container 可选 top、bottom、left、right、full 或当前对话的 completion）
-    # ★ left 语义（2026-10-12 起）：挂 #tabFrame 内部的 sidebarSplitter，
-    #   嵌在侧边栏圆角框内、TabPanel 右侧（视觉上从侧边栏长出）。卡片打开时
-    #   TabPanel 自动收起让位（46px）、frame 加宽、对话区让位；关闭时全部恢复。
-    #   拖主 splitter 增量只加卡片宽度；拖内部分隔条 TabPanel ↔ 卡片区互借宽度。
+    # left 卡片在会话列表右侧打开。列表先让位为图标栏，关卡片时恢复打开前的状态。
+    # 拖外侧分隔条改变整栏宽度，拖内侧分隔条在列表和插件之间分配宽度。
+    # 插件展开后至少保留 240 个逻辑像素。开合动画中的临时尺寸不写入宽度偏好。
+    # 在图标栏主动展开会话列表会收起当前停靠的左卡，独立弹窗保持打开。
     registry["ui.slots"](
         "register",
         slot="card:floating",

@@ -885,7 +885,7 @@ class _PageGridMenu(GridMenu):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(self.PAD, self.PAD, self.PAD, self.PAD)
         entries = [
-            GridEntry(page.page_icon, page.toolTip(), page.tab_id, getattr(page, "_closable", False))
+            GridEntry(page.page_icon, page.accessibleName(), page.tab_id, getattr(page, "_closable", False))
             for page in pages
         ]
         limit = min(420, (max_height if max_height is not None else 640) - 2 * self.PAD)
@@ -1619,6 +1619,7 @@ class CustomTitleBar(TitleBarBase):
             return
         self._sidebar_toggle_collapsed = collapsed
         self._apply_sidebar_toggle_state()
+        self._sync_chat_page_hint()
 
     def set_sidebar_toggle_occluded(self, occluded: bool) -> None:
         """卡片遮住 macOS 侧栏开关时隐藏图标并禁用点击。"""
@@ -2047,6 +2048,7 @@ class CustomTitleBar(TitleBarBase):
             b.set_active(tid == tab_id)
         if self.sidebar_pages:
             self._fit_sidebar_pages()
+            self._sync_chat_page_hint()
         target = self._active_tab_geometry()
         if target is not None:
             self._indicator_ctl.move_to(target, animate=animate)
@@ -2624,6 +2626,27 @@ class CustomTitleBar(TitleBarBase):
 
     # ── 内部 ──
 
+    def _sync_chat_page_hint(self) -> None:
+        if not self.sidebar_pages:
+            return
+        from .tab_manager_window import CHAT_TAB_ID
+
+        button = self._tabs.get(CHAT_TAB_ID)
+        if button is None:
+            return
+        action = "展开会话列表" if self._sidebar_toggle_collapsed and self._active_id == CHAT_TAB_ID else ""
+        if action != button.accessibleDescription():
+            button.setAccessibleDescription(action)
+            name = button.accessibleName()
+            button.setToolTip(f"{name}（{action}）" if action else name)
+
     def _on_tab_clicked(self, tab_id: str) -> None:
+        # 折叠后再次点当前的「编码」图标，直接回到会话列表。切换页面和
+        # 程序同步选中态不展开，左卡遮住 macOS 的开关时仍有可点的入口。
+        if self.sidebar_pages and self._sidebar_toggle_collapsed and tab_id == self._active_id:
+            from .tab_manager_window import CHAT_TAB_ID
+
+            if tab_id == CHAT_TAB_ID:
+                self.sidebar_toggle_requested.emit()
         self.set_active_tab(tab_id)
         self.tab_clicked.emit(tab_id)

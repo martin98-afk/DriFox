@@ -3057,7 +3057,8 @@ class TabPanel(QWidget):
         # 跳过自动折叠/展开。几何收拢完成后由 TabManagerWindow 按最终宽度
         # 统一判定（_evaluate_squeeze_collapse），避免最大化/还原等几何瞬变
         # 被误判成"用户把面板拖窄"。
-        if self._auto_collapse_suppressed:
+        # 插件开合动画的中间宽度不代表用户拖动，不能据此改变按钮下一次的操作。
+        if self._auto_collapse_suppressed or self._animating:
             return
         # ★ left 卡片占位期（卡片打开，与卡片区共享 sidebarSplitter）+
         #   ★★ 拖拽期：只跟随 UI 形态，绝不 emit。
