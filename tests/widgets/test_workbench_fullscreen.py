@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import QPoint, Qt, pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
 from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
@@ -74,6 +74,59 @@ def test_fullscreen_toggle(tm_window, add_chat, qtbot):
     assert sizes[1] > 1, f"退出后对话区必须恢复宽度，实际 {sizes}"
     assert btn.text() == ""
     assert not tm_window.is_workbench_fullscreen()
+
+
+def test_narrow_fullscreen_keeps_selected_tab_and_close_visible(tm_window, add_chat, qtbot):
+    from plugins.qt_frontend.widgets.workbench_panel import TAB_MAX_WIDTH
+
+    tm = tm_window
+    chat = add_chat("A")
+    chat.setWindowTitle("排查 MCP 插件加载问题并更新说明")
+    panel = tm.workbench_panel
+    tm.set_workbench_visible(True, animate=False)
+    qtbot.waitUntil(lambda: panel.isVisible() and not tm._resize_blocking)
+    tm._on_sidebar_toggled(False, animate=False)
+    tm.set_workbench_fullscreen(True)
+    panel.open_card_tab("build", "build.py", QWidget(), activate=True)
+    tm.resize(735, 720)
+    qtbot.waitUntil(lambda: not tm._resize_blocking and panel._tab_bar_host.width() < 500)
+    exit_button = tm.titleBar._wb_full_btn
+    assert exit_button.isVisible() and not exit_button.text()
+    assert exit_button.accessibleName() == "退出全屏"
+    assert panel._more_tabs_button.isHidden()
+    build = panel._tab_buttons[panel.current_tab()]
+    assert build._label.width() >= build._label.sizeHint().width()
+
+    def check_selected():
+        button = panel._tab_buttons[panel.current_tab()]
+        viewport = panel._tab_scroll.viewport()
+        assert button._close_btn.isVisible()
+        assert viewport.rect().contains(button.rect().translated(button.mapTo(viewport, QPoint())))
+        assert button.rect().contains(button._close_btn.geometry())
+
+    check_selected()
+    for i in range(5):
+        panel.open_card_tab(f"file-{i}", f"工作台页签布局与测试记录-{i}.md", QWidget(), activate=True)
+    qtbot.waitUntil(panel._more_tabs_button.isVisible)
+    for key in ("file-4", "file-1", "build"):
+        panel.set_current_tab_by_id(key)
+        qtbot.waitUntil(lambda: not panel._tab_scroll_timer.isActive())
+        check_selected()
+    assert build._label.width() >= build._label.sizeHint().width()
+    qtbot.mouseClick(panel._chat_tab, Qt.LeftButton)
+    qtbot.waitUntil(chat.isVisible)
+    assert tm.is_workbench_fullscreen() and not exit_button.text()
+    tm.resize(1500, 800)
+    qtbot.waitUntil(lambda: exit_button.text() == "退出全屏" and not tm._resize_blocking)
+    assert panel._more_tabs_button.isHidden()
+    qtbot.mouseClick(build, Qt.LeftButton)
+    assert tm.is_workbench_fullscreen() and panel.isVisible()
+    tm.resize(735, 720)
+    qtbot.waitUntil(lambda: not tm._resize_blocking and not exit_button.text())
+    check_selected()
+    qtbot.mouseClick(exit_button, Qt.LeftButton)
+    assert not tm.is_workbench_fullscreen()
+    assert all(button.maximumWidth() == TAB_MAX_WIDTH for button in panel._tab_buttons)
 
 
 def test_fullscreen_chat_tab_tracks_view_and_returns_to_chat(tm_window, add_chat, qtbot):

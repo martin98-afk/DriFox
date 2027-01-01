@@ -2080,6 +2080,9 @@ class WorkbenchPanel(QWidget):
             tab.setToolTip(f"{title} · {status}\n在全屏中查看对话")
             tab.setAccessibleName(f"查看对话：{title}，{status}")
         if title_changed:
+            if title is None:
+                for button in self._tab_buttons:
+                    button.setMaximumWidth(TAB_MAX_WIDTH)
             tab.setVisible(title is not None)
             self._chat_exit_button.setVisible(title is not None)
             self._sync_tab_scroll()
@@ -2097,6 +2100,39 @@ class WorkbenchPanel(QWidget):
         bar.setContentsMargins(margins)
         self._sync_tab_scroll()
 
+    def _fit_fullscreen_tabs(self, available: int, more_width: int) -> int:
+        """分配对话和内容页签的净宽，返回滚动区可用宽度（尚未扣更多按钮）。"""
+        # 对话切换选中态时不挪动右箭头。
+        tab = self._chat_tab
+        label = tab._label
+        font = label.font()
+        font.setWeight(QFont.Bold)
+        padding = tab.sizeHint().width() - label.sizeHint().width()
+        natural = padding + QFontMetrics(font).horizontalAdvance(self._chat_title or "") + 2
+        chat_width = min(natural, TAB_MAX_WIDTH)
+
+        count = len(self._tab_buttons)
+        if count:
+            # 先尝试让短文件名和关闭钮同排放下。单个页签始终在内部省略，
+            # 不为它再占一格「更多」，也不让滚动视口从中间截掉两端。
+            gaps = self._tab_bar_layout.spacing() * (count - 1)
+            readable = 112
+            needed = gaps + sum(min(b.sizeHint().width(), readable) for b in self._tab_buttons)
+            overflow = count > 1 and needed + min(chat_width, 76) > available
+            budget = available - (more_width if overflow else 0)
+            target = readable if overflow else needed
+            chat_width = min(chat_width, max(padding, min(budget * 2 // 5, budget - target)))
+            if chat_width < padding + 32:
+                chat_width = padding  # 极窄时只显示对话状态图标
+            viewport = max(0, budget - chat_width)
+            limit = viewport if overflow or count == 1 else max(readable, (viewport - gaps) // count)
+            limit = min(TAB_MAX_WIDTH, limit)
+            for button in self._tab_buttons:
+                if button.maximumWidth() != limit:
+                    button.setMaximumWidth(limit)
+        tab.setFixedWidth(chat_width)
+        return available - chat_width
+
     def _sync_tab_scroll(self) -> None:
         """同步页签内容宽度、溢出按钮和当前页签可见性。
 
@@ -2110,46 +2146,39 @@ class WorkbenchPanel(QWidget):
             # 拖拽/落位动画期间布局由拖拽逻辑接管，不能重算页签区宽度
             return
         self._tab_scroll.stop_glide()
-        self._tab_bar_layout.activate()
-        hint = self._tab_bar_layout.sizeHint()
-        self._tab_host.resize(max(0, hint.width()), self._tab_host.height())
         has_tabs = bool(self._tab_ids)
-        self._tab_bar_host.setVisible(has_tabs or not self._chat_tab.isHidden())
+        fullscreen = not self._chat_tab.isHidden()
+        self._tab_bar_host.setVisible(has_tabs or fullscreen)
 
         bar = self._tab_bar_host.layout()
         margins = bar.contentsMargins()
         spacing = bar.spacing()
-        avail = max(0, self._tab_bar_host.width() - margins.left() - margins.right())
-        if not self._chat_tab.isHidden():
-            # 窄窗也给内容页签和右侧操作留空间，长标题由 CustomTabButton 省略。
-            avail -= self._chat_exit_button.width() + spacing
-            # 按选中字重预留宽度，切页时右箭头和后面的页签保持原位。
-            label = self._chat_tab._label
-            font = label.font()
-            font.setWeight(QFont.Bold)
-            padding = self._chat_tab.sizeHint().width() - label.sizeHint().width()
-            natural = padding + QFontMetrics(font).horizontalAdvance(self._chat_title or "") + 2
-            width = min(natural, TAB_MAX_WIDTH, max(40, avail // 2))
-            self._chat_tab.setFixedWidth(width)
-            avail -= width + spacing
-        plus_visible = not self._new_tab_button.isHidden()
-        after_w = self._new_tab_button.width() if plus_visible else 0
-        content_w = self._tab_host.width()
-        # 页签滚动区之后的固定占用：按钮宽 + 布局间距（含 stretch 前那格）
-        reserve = after_w + spacing * (1 + (1 if plus_visible else 0))
-        overflow = has_tabs and content_w > max(0, avail - reserve)
+        avail = self._tab_bar_host.width() - margins.left() - margins.right() - spacing
+        if not self._new_tab_button.isHidden():
+            avail -= self._new_tab_button.width() + spacing
+        more_width = self._more_tabs_button.width() + spacing
+        if fullscreen:
+            avail -= self._chat_exit_button.width() + 2 * spacing
+            avail = self._fit_fullscreen_tabs(avail, more_width)
+
+        self._tab_bar_layout.activate()
+        content_w = max(0, self._tab_bar_layout.sizeHint().width())
+        self._tab_host.resize(content_w, self._tab_host.height())
+        overflow = has_tabs and content_w > max(0, avail)
         self._more_tabs_button.setVisible(overflow)
         self._more_tabs_button.setToolTip(f"显示全部页签（{len(self._tab_ids)}）")
         if overflow:
-            reserve += self._more_tabs_button.width() + spacing
-        scroll_w = max(0, min(content_w, avail - reserve))
+            avail -= more_width
+        scroll_w = max(0, min(content_w, avail))
         self._tab_scroll.setFixedWidth(scroll_w)
         bar.activate()
         if not overflow:
             self._tab_scroll.horizontalScrollBar().setValue(0)
         index = self.current_tab()
         if not self._chat_active and 0 <= index < len(self._tab_buttons):
-            self._tab_scroll.ensureWidgetVisible(self._tab_buttons[index], 12, 0)
+            button = self._tab_buttons[index]
+            margin = min(12, max(0, (scroll_w - button.width()) // 2))
+            self._tab_scroll.ensureWidgetVisible(button, margin, 0)
             self._indicator_ctl.move_to(self._tab_buttons[index].geometry(), animate=False)
 
     def _on_tab_clicked(self, tab_id: str) -> None:

@@ -1699,8 +1699,18 @@ class CustomTitleBar(TitleBarBase):
             )
         button.setStyleSheet(style)
 
+    def sync_workbench_exit_label(self, pane_width: int) -> None:
+        """紧凑时只保留退出图标，提示与无障碍名称保持不变。"""
+        btn = self._wb_full_btn
+        text = "退出全屏" if self._wb_fullscreen and pane_width >= 600 else ""
+        if btn.text() == text:
+            return
+        btn.setText(text)
+        # 图标 17 + 间距 6 + 文字 + 左右留白 20
+        btn.setFixedWidth(43 + btn.fontMetrics().horizontalAdvance(text) if text else 30)
+
     def set_workbench_fullscreen(self, full: bool) -> None:
-        """切换撑满按钮形态：图标态（撑满）↔ 图标+文字态（退出全屏）"""
+        """切换工作台撑满与退出按钮。"""
         full = bool(full)
         if full == getattr(self, "_wb_fullscreen", False):
             return
@@ -1709,19 +1719,14 @@ class CustomTitleBar(TitleBarBase):
         if btn is None:
             return
         if full:
-            btn.setText("退出全屏")
             btn.setIcon(get_icon("退出撑满"))
             btn.setToolTip("退出全屏，恢复对话区")
             btn.setAccessibleName("退出全屏")
-            # 图标 17 + 间距 6 + 文字 + 左右留白 20：按钮宽度随文案自适应
-            text_w = btn.fontMetrics().horizontalAdvance("退出全屏")
-            btn.setFixedSize(17 + 6 + text_w + 20, 28)
         else:
-            btn.setText("")
             btn.setIcon(get_icon("撑满"))
             btn.setToolTip("撑满对话区")
             btn.setAccessibleName("撑满对话区")
-            btn.setFixedSize(30, 28)
+            self.sync_workbench_exit_label(0)
         # 按钮宽度变了：重算标题栏按钮位置与工作台 tab 栏右侧避让
         try:
             self.window()._sync_window_controls_geometry()

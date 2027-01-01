@@ -2024,6 +2024,8 @@ class ChatBackend:
         if not callable(set_cb):
             return
         names = self._service_bridge_events() | set(self._ui_callbacks_wrapped)
+        if getattr(self._history_manager, "writes_message_log", False) is True:
+            names |= {"tool_checkpoint"}
         for name in names:
             try:
                 set_cb(name, self._make_session_callback(name, session_id, engine))
@@ -2035,7 +2037,8 @@ class ChatBackend:
         runner = self._session_runners.get(session_id)
         gate = getattr(runner, "interjections", None)
         # 角色切换等会话级操作在回合结束后也必须可用。
-        request_id = gate.request_id if gate is not None and name in self._service_bridge_events() else ""
+        tracked = name == "tool_checkpoint" or name in self._service_bridge_events()
+        request_id = gate.request_id if gate is not None and tracked else ""
         bridge = self._make_service_bridge(name, session_id, request_id)
 
         def still_bound():
@@ -2053,6 +2056,8 @@ class ChatBackend:
                 return None
             if request_id and not self._service_instance().is_current_request(session_id, request_id):
                 return None
+            if name == "tool_checkpoint":
+                return self._checkpoint_runner_tools(session_id, *args)
             result = bridge(*args, **kwargs)
             # 同步订阅者可能已派发下一轮。正常结束的原轮已释放运行槽，仍需按绑定身份收尾。
             if not still_bound():
@@ -2166,6 +2171,27 @@ class ChatBackend:
             return str((self._service_instance().snapshot(str(session_id or "")) or {}).get("request_id") or "")
         except Exception:  # noqa: BLE001 - a missing id makes the terminal event unsafe to publish
             return ""
+
+    def _checkpoint_runner_tools(self, session_id: str, messages: list, still_pending=None) -> None:
+        """在下一段流式回复写入前提交已配对的工具批次，不触发界面收尾。"""
+        if session_id not in self.__dict__.get("_logged_turns", ()):
+            return
+        runner = self._session_runners.get(session_id)
+        session = getattr(runner, "session", None)
+        if session is None or session.is_temp or not messages:
+            return
+        from .message_merge import merge_worker_messages
+
+        merged = merge_worker_messages(messages, session.messages)
+        if still_pending is not None:
+            # 仅写恢复副本，不让部分结果进入当前模型上下文、工具进度或界面收尾。
+            snapshot = _runner_snapshot(session, session_id, merged, self.get_session_project(session_id))
+            if still_pending():
+                self._write_runner_session_snapshot(self._history_manager, snapshot)
+            return
+        session.set_messages(merged, preserve_compaction=False)
+        # 异步排队会把下一段正文追加到旧版上，随后本次快照提交会清掉这些新片段。
+        self._persist_runner_session(session)
 
     def _handle_runner_event(self, session_id: str, name: str, args: tuple, *, request_id: str = "") -> None:
         """会话 runner 引擎的无头收尾（后台会话不经过主窗口 UI 回调）。

@@ -8681,6 +8681,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         tb = getattr(self, "titleBar", None)
         if tb is None:
             return
+        if self.is_workbench_fullscreen():
+            # 左侧插件和分隔条可单独改变主页面宽度，不能按整个窗口判断。
+            frame = self._chat_frame if self.workbench_panel._chat_active else self._workbench_frame
+            tb.sync_workbench_exit_label(frame.width())
         # mac 主窗控制栏仅覆盖左侧栏上缘
         if _IS_MAC and getattr(tb, "sidebar_pages", False):
             self._sync_mac_sidebar_controls()

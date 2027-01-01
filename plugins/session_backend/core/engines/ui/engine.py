@@ -1180,6 +1180,7 @@ class UIEngine(BaseEngine):
                     "content_received",
                     "reasoning_content_received",
                     "messages_updated",
+                    "tool_checkpoint",
                 ):
                     if self.get_current_session() is not origin:
                         return
@@ -1197,6 +1198,8 @@ class UIEngine(BaseEngine):
 
         # 队列中可能残留上一次请求的回调，按本轮请求身份过滤。
         callbacks = {name: bind(name, callback) for name, callback in self._adapter.get_callbacks().items()}
+        if (checkpoint := self._callbacks.get("tool_checkpoint")) and not getattr(origin, "is_temp", False):
+            callbacks["tool_checkpoint"] = bind("tool_checkpoint", checkpoint)
         # ⚠️ stream_started 由 executor.execute() 统一发射（执行 callbacks 里的
         # adapter 回调 → 本类 _emit → 各消费者）。这里**不能再补发一次**：
         # 2026-05 重构后两处各发一次 → 双信号 → agent_trace 每轮多出 2 条
