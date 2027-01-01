@@ -547,7 +547,50 @@ def _entry_hints(entries, denied):
     return "\n当前会话入口（按需查询参数，执行仍按权限检查）\n" + "\n".join(f"- {hint}" for hint in hints)
 
 
-def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1, in_team=False, allow=None) -> str:
+def _namespaces(entries, schemas, namespace, page, queries):
+    """以注册来源分组。只读可见摘要，保持调用全名、授权和加载时机不变。"""
+    buckets = {}
+    terms = [term.casefold() for term in queries]
+
+    def collect(source, group, name, label, desc):
+        if namespace != "*" and source != namespace:
+            return
+        text = f"{source} {group} {name} {label} {desc}".casefold()
+        if terms and not any(term in text for term in terms):
+            return
+        buckets.setdefault(source, []).append((name, group, label, desc))
+
+    for entry in entries:
+        source = getattr(entry, "source", "") or ""
+        collect(source if source.startswith("plugin:") else "builtin", entry.group or "未分组",
+                entry.name, entry.cn_name, entry.description)
+    for schema in schemas:
+        name = _fname(schema)
+        collect("mcp:" + _mcp_server_of(name), "MCP", name, "", schema["function"].get("description", ""))
+    start = (page - 1) * _LIST_GROUP_THRESHOLD
+    end = start + _LIST_GROUP_THRESHOLD
+    if namespace == "*":
+        lines = [f"共 {len(buckets)} 个工具来源。用 mode=list、namespace=来源标识 查看成员。"]
+        for source in sorted(buckets)[start:end]:
+            members = buckets[source]
+            labels = sorted({group for _, group, _, _ in members})
+            summary = "、".join(labels[:4])
+            examples = [label or name.split("__", 2)[-1] for name, _, label, _ in sorted(members)[:3]]
+            lines.append(f"- {source}（{len(members)} 个）{summary[:60]} · {'、'.join(examples)[:76]}")
+        total = len(buckets)
+    else:
+        members = sorted(buckets.get(namespace, []))
+        total = len(members)
+        lines = [f"共 {total} 个工具。用 tool_names 查完整定义，调用时保留工具全名。"]
+        for name, group, label, desc in members[start:end]:
+            lines.append(f"- {name}（{group} · {label or name}）：{_brief_desc(desc)}")
+    if end < total:
+        lines.append(f"下一页 page={page + 1}")
+    return "\n".join(lines)
+
+
+def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1, in_team=False, allow=None,
+               *, namespace="", queries=()) -> str:
     """mode=list：列出全部可用工具名录（分组 + 名称 + 一句话描述，不含参数）。"""
     api = _tool_api("read")
     rows = _discovery_reader(api)() if api else ()
@@ -560,6 +603,8 @@ def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1
     if group:
         entries = [r for r in entries if (r.group or "未分组") == group]
         mcp_schemas = [s for s in mcp_schemas if f"MCP·{_mcp_server_of(_fname(s))}" == group]
+    if namespace:
+        return _namespaces(entries, mcp_schemas, namespace, page, queries)
     total = len(entries) + len(mcp_schemas)
     start = (page - 1) * _LIST_GROUP_THRESHOLD
     end = start + _LIST_GROUP_THRESHOLD
@@ -576,7 +621,7 @@ def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1
         for s in mcp_schemas:
             key = f"MCP·{_mcp_server_of(_fname(s))}"
             counts[key] = counts.get(key, 0) + 1
-        lines = [header, "分组概览。用 mode=list、group=分组名 查看成员。"]
+        lines = [header, "分组概览。用 mode=list、group=分组名 查看成员。按插件或 MCP 来源浏览用 namespace=*。"]
         lines += [f"- {g}（{n} 个）" for g, n in sorted(counts.items())[start:end]]
         if end < len(counts):
             lines.append(f"下一页 page={page + 1}")
@@ -693,11 +738,19 @@ def _search_impl(tool_ctx=None, **kw):
         path = ""
     if discover and (tool_names or path):
         return ToolResult(False, error="discover 用 queries 描述任务，精确查询请使用 search。")
+    namespace = str(kw.get("namespace") or "").strip()
+    if namespace and mode != "list":
+        return ToolResult(False, error="namespace 仅用于 mode=list，可搭配 queries 筛选成员。")
     if mode == "list":
         group = str(kw.get("group") or "")
+        if group.casefold() in ("all", "*", "全部"):
+            group = ""
+        filters = _as_str_list(kw.get("queries")) if namespace else []
+        if len(filters) > 8 or any(len(term) > 512 for term in filters) or len(namespace) > 200:
+            return ToolResult(False, error="请缩短来源标识或关键词，最多 8 条。")
         services = (tool_ctx or {}).get("services") or {}
-        listing = _list_impl(services, denied, group, page, in_team, allow)
-        hint = "" if group or page > 1 else _offline_hint(services, [], denied)
+        listing = _list_impl(services, denied, group, page, in_team, allow, namespace=namespace, queries=filters)
+        hint = "" if namespace or group or page > 1 else _offline_hint(services, [], denied)
         return ToolResult(True, content=listing + ("\n\n" + hint if hint else ""))
     queries = _as_str_list(kw.get("queries"))
     if len(queries) > 8 or any(len(q) > 512 for q in queries):
@@ -924,7 +977,8 @@ _SCHEMA = {
                     "items": {"type": "string"},
                     "description": "精确名、别名或 MCP 全名",
                 },
-                "group": {"type": "string", "description": "list 只看指定分组"},
+                "group": {"type": "string", "description": "list 按功能分组"},
+                "namespace": {"type": "string", "description": "list 按来源浏览，* 列组，plugin:插件名 或 mcp:服务名 列成员，可搭配 queries"},
                 "schema_path": {"type": "string", "description": "单查定义时按返回路径展开"},
                 "page": {"type": "integer", "minimum": 1, "description": "关键词、目录或参数页码"},
                 "top_k": {"type": "integer", "description": "每页候选数，默认 5，discover 至多 8"},

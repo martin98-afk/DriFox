@@ -68,10 +68,10 @@ def _configure(tool_ctx, **kwargs):
 
 
 def _register_settings(registry):
-    scalar = {"anyOf": [{"type": kind} for kind in ("boolean", "integer", "string")]}
+    scalar = {"anyOf": [{"type": "boolean"}, {"type": "integer"}, {"type": "string", "minLength": 0}]}
     description = (
         "按用户要求修改软件设置或插件配置。先用 drifox_settings 查准确 key，expected 传当前值，"
-        "value 传新值，恢复默认传返回的 default。每次只改一项，插件须传 plugin。冲突时停止核对，勿强行覆盖。"
+        "value 传新值，数值用整数，开关用布尔值，恢复默认传返回的 default。每次只改一项，插件须传 plugin。冲突时停止核对，勿强行覆盖。"
     )
     params = {
         "type": "object",

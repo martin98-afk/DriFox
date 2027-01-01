@@ -12,6 +12,8 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 
 > 快速、规范地把用户意图转化为可工作的 UI 插件代码。本文件是路由面，细节按需加载 `references/`。
 
+用户要改现有界面时，可先用 drifox_ui 核对当前控件位置、状态和装饰目标。已有偏好可用 drifox_settings 查询，用户要求调整且已授权时用 manage_settings 修改并回读。
+
 原窗口局部外观、玻璃气泡、字符波纹、动态壁纸和输入框描边用 `ui.surfaces`，先读 `references/surfaces.md`。用 `plugin_workspace` 的 `ui="surface"` 创建并试运行。
 
 新增界面条目的清单需要声明 `"ui.slots"`。在 `register_ui(registry)` 内获取 `slots = registry["ui.slots"]`。按 `slots("list")` 返回的参数使用 `slots("register", slot=..., entry_id=..., **options)`。插件身份由能力池提供，卸载自动回收。不要导入宿主注册表或调用其控件构造方法。

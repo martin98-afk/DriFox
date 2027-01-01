@@ -110,6 +110,17 @@ def test_plugin_invalid_stale_and_protected_values(env):
     bus.publish.assert_not_called()
 
 
+def test_numeric_strings_must_be_unambiguous_and_still_match_current_value(env):
+    params = {"plugin": "demo-p4", "key": "fps"}
+    assert service.inspect_settings(scope="plugins", query="极光 动效 帧率")["total"] >= 1
+    assert service.configure(**params, expected="12", value="24")["value"] == 24
+    for invalid in ("24.0", "24fps", "1e2", True, 25.0, "061"):
+        with pytest.raises(ValueError):
+            service.configure(**params, expected="24", value=invalid)
+    with pytest.raises(ValueError, match="已变化"):
+        service.configure(**params, expected="12", value="30")
+
+
 def test_no_ambient_desktop_authority():
     assert tool_core._desktop_configure(None, SimpleNamespace(plugin="other")) is None
     assert tool_core._desktop_inspect(None, SimpleNamespace(plugin="other")) is None

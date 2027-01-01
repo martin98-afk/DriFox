@@ -85,7 +85,8 @@ def _snapshot(tm, chat, query=""):
         label = surfaces._TARGETS.get(key) or _EXTRA[key]
         if focus is not None and (widget is focus or widget.isAncestorOf(focus)):
             data["focus"] = key
-        if query and query not in f"{key} {label} {_ALIASES.get(key, '')}".casefold():
+        text = f"{key} {label} {_ALIASES.get(key, '')}".casefold()
+        if query and not any(word in text for word in query.split()):
             continue
         if widget.window() is not window:
             continue

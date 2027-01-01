@@ -102,13 +102,3 @@ def test_window_costs(store):  # noqa: F811
                 assert row["_x_idx"] == i and row["message_id"] == f"{i}:{row['_x_ref']}"
 
         _measure(f"page-full={full}", read, check)
-
-
-def test_render_probe_costs(qapp):
-    from plugins.qt_frontend.widgets.card_render_core import _content_needs_webengine
-
-    def plain(value):
-        assert not value
-
-    for name, text in (("open-formula", "$$\n" + "x" * 4000), ("open-brackets", "\\[" * 2000)):
-        _measure(name, lambda: _content_needs_webengine(text), plain)

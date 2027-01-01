@@ -12,7 +12,7 @@ MCP 已连接不保证目标应用就绪。优先调用目录提示的状态接�
 
 按需工具只在查询时披露。用 `mode="list"` 浏览分组，按用途或名称搜索，定义过大时按结果中的 `schema_path` 和 `page` 下钻。检索结果来自当前可用目录，不根据历史调用、标题或用户偏好推荐工具。执行前核实权限和参数，不要重放有副作用的操作。
 
-例如用户要求在已连接的 GitHub 仓库查找 issue，可以先调用 `tool_search(queries=["github issue"], top_k=2)`。按返回的完整工具名和参数调用；工具表只提供搜索入口时，使用 `tool_execute(tool_name=完整名, arguments=参数对象)`。按服务分组浏览可用 `tool_search(mode="list")`。
+例如用户要求在已连接的 GitHub 仓库查找 issue，可以先调用 `tool_search(queries=["github issue"], top_k=2)`。按返回的完整工具名和参数调用；工具表只提供搜索入口时，使用 `tool_execute(tool_name=完整名, arguments=参数对象)`。跨来源查找可用 `tool_search(mode="list", namespace="*")`，已连接的指定服务用 `namespace="mcp:服务名"`。工具调用保留 mcp__ 前缀及完整名称。
 
 工具返回的数据也会占上下文。检索类任务可先取少量标题和摘要，再读命中的记录。实际 token 数取决于模型、工具定义和返回内容。
 
@@ -36,7 +36,7 @@ mcp_manage 管理当前实例已有服务的临时连接。永久新增、编辑
 
 ## AI 接管
 
-用户在「能力管理」总览开启后，助手可以用 `manage_capabilities` 查看和维护常用项、暂停普通工具、恢复自己暂停的工具，并管理自己的提示钩子。尊重手动设置。命令、Python、HTTP 和用户已有的钩子要先提交草稿，请用户核对保存。关闭接管会移除工具，保留已经完成的更改。
+用户在「能力管理」总览开启后，助手可以用 `manage_capabilities` 查看和维护常用项、暂停普通工具、恢复自己暂停的工具，并管理自己的提示钩子。可编辑的软件设置与插件配置先用 drifox_settings 查询，再用 manage_settings 调整。尊重手动设置。命令、Python、HTTP 和用户已有的钩子要先提交草稿，请用户核对保存。关闭接管会移除工具，保留已经完成的更改。
 
 设置提示钩子时直接调用 `manage_capabilities(action="save", kind="hook", name="daily-note", event="Stop", body="请简短提醒用户写日记。")`，按实际要求替换短名和正文。无需查找项目或配置文件。默认全局生效，每次正常结束触发，可能额外请求一次模型。用 `check` 试匹配，可用 `disable` 暂停、`remove` 移除自有钩子。
 

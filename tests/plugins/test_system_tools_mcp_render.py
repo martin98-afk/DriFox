@@ -103,7 +103,7 @@ def test_bundled_help_loads_index_and_selected_reference(monkeypatch):
         assert any(s["name"] == "drifox-help" for s in get_local_skills())
         index = m._skill_impl({}, name="drifox-help")
         assert index.success and "mcp.md" in index.content
-        for topic in ("mcp", "customization", "ui", "skills"):
+        for topic in ("mcp", "customization", "ui", "skills", "desktop"):
             page = m._skill_impl({}, name="drifox-help", reference=f"{topic}.md")
             path = _ROOT / f"plugins/system-skills/skills/drifox-help/references/{topic}.md"
             assert page.success and page.content == path.read_text(encoding="utf-8")

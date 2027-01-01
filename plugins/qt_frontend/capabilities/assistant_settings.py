@@ -74,7 +74,8 @@ def _allowed(field):
 
 
 def _match(query, *parts):
-    return not query or query in " ".join(str(part) for part in parts).casefold()
+    text = " ".join(str(part) for part in parts).casefold()
+    return not query or any(word in text for word in query.split())
 
 
 def _page(items, page):
@@ -168,12 +169,14 @@ def _save_plugin(plugin, key, expected, value):
     store = plugin_config_store.PluginConfigStore()
     raw = store.get(plugin, key)
     before = _plugin_field(store, plugin, f)["value"]
+    if f.type == "number":
+        expected, value = _integer(expected), _integer(value)
     _check(before, expected, value)
     frontend_panels._validate(f, value)
     if f.type == "text" and (len(value) > 240 or value != value.strip()):
         raise ValueError("文本须在 240 字内且首尾不留空格")
     if value == before:
-        return before
+        return before, expected, value
     if not store.set_values(plugin, {key: value}, expected={key: raw}):
         raise RuntimeError("未能保存插件配置，请检查插件数据目录")
     actual = _plugin_field(store, plugin, f)["value"]
@@ -181,11 +184,20 @@ def _save_plugin(plugin, key, expected, value):
 
     refresh_config_field(plugin, f, actual)
     event_bus().publish("plugin.config.changed", plugin_name=plugin, key=key, keys=(key,))
-    return actual
+    return actual, expected, value
+
+
+def _integer(value):
+    # 只接受无歧义的十进制整数，不能把 True、浮点数或带单位的文本当作数值。
+    if isinstance(value, str) and re.fullmatch(r"-?(?:0|[1-9][0-9]{0,9})", value):
+        return int(value)
+    return value
 
 
 def _check(before, expected, value):
-    if type(before) is not type(expected) or before != expected:
+    if type(before) is not type(expected):
+        raise ValueError(f"expected 类型不匹配，应为 {type(before).__name__}，请按查询返回的 value 类型传入")
+    if before != expected:
         raise ValueError("设置已变化，请重新查询并核对，不要覆盖用户的新选择")
     if type(value) not in (bool, str, int):
         raise ValueError("请按设置类型传入新值")
@@ -200,12 +212,14 @@ def configure(*, key, value, expected, plugin=""):
     if not isinstance(plugin, str) or not isinstance(key, str) or not key or len(key) > 160:
         raise ValueError("请指定准确的设置项")
     if plugin:
-        actual = _save_plugin(plugin, key, expected, value)
+        actual, expected, value = _save_plugin(plugin, key, expected, value)
         effect = "插件配置已回读，运行效果取决于插件是否监听配置变更"
     else:
         row = next((r for r in _app_fields(cfg) if r["key"] == key), None)
         if row is None:
             raise ValueError("未开放该软件设置，请通过系统设置调整")
+        if type(row["value"]) is int:
+            expected, value = _integer(expected), _integer(value)
         _check(row["value"], expected, value)
         actual = expected if type(value) is type(expected) and value == expected else _save_app(cfg, key, expected, value)
         effect = row["effect"]

@@ -231,6 +231,9 @@ def test_bundled_tools_discoverable_by_task(coding, monkeypatch):
         ("临时连接 MCP", "mcp_manage"),
         ("查看已安装技能", "manage_skill"),
         ("查询插件运行状态", "plugin_inspect"),
+        ("查看当前界面", "drifox_ui"),
+        ("查询软件设置", "drifox_settings"),
+        ("修改插件参数", "manage_settings"),
     ):
         result = coding.search(query, top_k=3)
         names = re.findall(r"\[工具\] ([\w-]+)", result)
@@ -616,6 +619,7 @@ def test_discovery_reader_is_scoped_to_registry_and_only_projects_data(monkeypat
         reader = api["discovery"]
         entry = reader(name)
         assert not hasattr(entry, "impl")
+        assert entry.source == "plugin:test"
         assert entry.metadata == {"discovery_intent": "command", "discovery_terms": ("build",)}
         assert entry.schema == {"function": {"description": "执行构建"}}
         assert reader() == [entry]

@@ -13,6 +13,7 @@ import sys
 from PyQt5.QtWidgets import QApplication
 
 from plugins.qt_frontend.widgets import card_render_core as crc
+from plugins.qt_frontend.widgets import message_card as mc
 from plugins.qt_frontend.widgets.message_card import CodeWebViewer, MessageCard
 
 

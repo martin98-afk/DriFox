@@ -495,15 +495,10 @@ def test_heavy_history_delivers_last_paragraph(ui_app, qtbot):
     assert not viewer.__dict__.get("_history_text_failed")
 
 
-def test_mixed_history_uses_native_text_and_renders_plugin_markup(ui_app, qtbot, monkeypatch):
-    from PyQt5.QtWidgets import QLabel
-
+def test_mixed_history_renders_plugin_markup(ui_app, qtbot, monkeypatch):
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
     from plugins.qt_frontend.widgets.card_viewers import CodeWebViewer
-    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
 
-    monkeypatch.setenv("DRIFOX_RENDER_CHANNEL_AUTO", "1")
-    monkeypatch.delenv("DRIFOX_QT_RENDERER", raising=False)
     monkeypatch.setenv("DRIFOX_FIRST_PAINT_BATCHES", "0")
     mw = ui_app["chat_window"]
     _reset_to_empty_session(mw)
@@ -522,25 +517,25 @@ def test_mixed_history_uses_native_text_and_renders_plugin_markup(ui_app, qtbot,
         assert len(cards) == 2
         qtbot.waitUntil(lambda: all(c.viewer is not None for c in cards))
         native, fence = (card.viewer for card in cards)
-        assert isinstance(native, MarkdownBlockViewer)
-        assert any("Native history text" in label.text() for label in native.findChildren(QLabel))
+        assert isinstance(native, CodeWebViewer)
         assert isinstance(fence, CodeWebViewer)
         mw._recount_rendered_cards()
-        # 整窗配额还包括后台保留的会话。当前会话只有插件回复占用一个网页。
-        assert mw._rendered_card_count - mw._kept_rendered_pages() == 1
+        # 整窗配额还包括后台保留的会话。当前会话两条回复各占一个网页。
+        assert mw._rendered_card_count - mw._kept_rendered_pages() == 2
 
-        def has_text(expected):
+        def has_text(viewer, expected):
             result = []
-            fence.page().runJavaScript("document.body.innerText", result.append)
+            viewer.page().runJavaScript("document.body.innerText", result.append)
             qtbot.waitUntil(lambda: bool(result))
             return expected in (result[0] or "")
 
-        qtbot.waitUntil(lambda: has_text("Fence rendered"), timeout=10000)
+        qtbot.waitUntil(lambda: has_text(native, "Native history text"), timeout=10000)
+        qtbot.waitUntil(lambda: has_text(fence, "Fence rendered"), timeout=10000)
         cards[-1].set_content([
             {"type": "text", "text": "Mixed history text"},
             {"type": "custom", "custom_type": "historytest", "data": {}},
         ])
-        qtbot.waitUntil(lambda: has_text("Custom rendered"), timeout=10000)
+        qtbot.waitUntil(lambda: has_text(fence, "Custom rendered"), timeout=10000)
     finally:
         _reset_to_empty_session(mw)
         registry.unload_plugin(owner)

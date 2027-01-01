@@ -35,6 +35,7 @@ class DiscoveryInfo:
     description: str
     schema: dict
     metadata: dict
+    source: str = "builtin"
 
 
 def _discovery_info(entry):
@@ -58,6 +59,7 @@ def _discovery_info(entry):
         entry.description,
         {"function": {"description": detail if isinstance(detail, str) else ""}},
         metadata,
+        entry.source if entry.source.startswith("plugin:") else "builtin",
     )
 
 
