@@ -80,7 +80,7 @@ def _collect_worktrees(workdir: str) -> tuple:
         path = str(getattr(wt, "path", "") or "")
         if not path or not os.path.isdir(path):
             continue
-        if getattr(wt, "is_bare", False):  # 复用 is_bare 表示 prunable
+        if getattr(wt, "is_bare", False) or getattr(wt, "is_prunable", False):
             continue
         p = _norm(path)
         branch = str(getattr(wt, "branch", "") or "")
@@ -199,15 +199,11 @@ def _prompt_new_worktree(
     worktree_dir = os.path.join(repo_root, ".worktrees", branch.replace("/", "-"))
 
     def _create_job():
-        result = section._create_worktree_job(repo_root, branch, worktree_dir, "HEAD")
-        try:
-            section.write_worktree_creator(worktree_dir, "human")
-        except Exception:  # noqa: BLE001 - 创建者标记失败不影响建树结果
-            pass
-        return result
+        return section._create_worktree_job(repo_root, branch, worktree_dir, "HEAD")
 
-    def _on_ok(_result):
+    def _on_ok(result):
         _drop_worker(worker)
+        _, created = result
         try:
             section._invalidate_repo_cache(repo_root)
         except Exception:  # noqa: BLE001 - 清缓存失败不拦切换
@@ -216,7 +212,8 @@ def _prompt_new_worktree(
             _invalidate_branch_cache()
         except Exception:  # noqa: BLE001
             pass
-        _notify_worktree_changed(f"created {worktree_dir}")
+        if created:
+            _notify_worktree_changed(f"created {worktree_dir}")
         switcher = getattr(host, "_switch_to_worktree", None)
         if callable(switcher) and os.path.isdir(worktree_dir):
             try:
@@ -229,7 +226,8 @@ def _prompt_new_worktree(
             except Exception:  # noqa: BLE001 - 切换失败只记日志
                 logger.exception("[WorktreeMenu] 切换到新建工作树失败")
         try:
-            section._show_infobar(host, f"已新建子工作树 {branch}", success=True)
+            verb = "已新建子工作树" if created else "工作树已存在"
+            section._show_infobar(host, f"{verb} {branch}", success=True)
         except Exception:  # noqa: BLE001
             pass
 
@@ -240,7 +238,7 @@ def _prompt_new_worktree(
                 host,
                 f"新建子工作树「{branch}」失败：{section._brief(str(msg))}",
                 success=False,
-                tip="如果分支已存在，可先删除旧工作树再创建",
+                tip="可以从列表打开已有工作树，或使用其他分支名",
             )
         except Exception:  # noqa: BLE001
             logger.warning(f"[WorktreeMenu] 新建子工作树失败: {msg}")

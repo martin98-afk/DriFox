@@ -197,6 +197,7 @@ class WorktreeInfo:
     is_bare: bool = False  # 是否是 bare 仓库
     behind_main: int = 0  # 落后主仓库的提交数
     ahead_main: int = 0  # 超前主仓库的提交数
+    is_prunable: bool = False  # Git 已将失效的工作树登记标记为可清理
 
 
 @dataclass
@@ -229,20 +230,38 @@ def _finish_worktree(
         # 没有 branch 行 = detached HEAD
         branch = "(detached)"
 
-    is_prunable = "prunable" in current
-    is_main = os.path.isdir(os.path.join(path, ".git"))
-    # git worktree list 第一行是主仓库
-    is_current = len(worktrees) == 0
+    # 第一块始终是主仓库，裸仓库和单独存放 gitdir 的主仓库也不例外。
+    is_main = not worktrees
 
     worktrees.append(
         WorktreeInfo(
             path=path,
             branch=branch,
             is_main=is_main,
-            is_current=is_current,
-            is_bare=is_prunable,  # 复用 is_bare 表示可清理状态
+            is_current=is_main,
+            is_bare="bare" in current,
+            is_prunable="prunable" in current,
         )
     )
+
+
+def _mark_current(worktrees: List[WorktreeInfo], git_root: str) -> None:
+    """按检测到的工作目录标记，不能把子工作树的分支再列为其他分支。"""
+    if len(worktrees) < 2:
+        return
+    root = os.path.normcase(os.path.abspath(git_root))
+    for wt in worktrees:
+        wt.is_current = os.path.normcase(os.path.abspath(wt.path)) == root
+    if any(wt.is_current for wt in worktrees):
+        return
+    # 经符号链接或大小写不同的路径打开时才做文件系统比较。
+    for wt in worktrees:
+        try:
+            if os.path.samefile(wt.path, git_root):
+                wt.is_current = True
+                return
+        except OSError:
+            continue
 
 
 class GitWorktreeDetector:
@@ -529,7 +548,7 @@ class GitWorktreeDetector:
         - 零子进程（原路径 worktree list + N×rev-list 在本机 FULL refresh 实测
           占 12.3~16.3s 的大部分）
         - counts 恒 0（调用方明确不需要时才用这个模式）
-        - `is_current` 语义不变（仍取第一条，见「明确不做」说明）
+        - `is_current` 标记当前仓库根目录所在的工作树
         """
         if not git_root or not os.path.exists(git_root):
             return []
@@ -581,7 +600,9 @@ class GitWorktreeDetector:
                     current["head"] = line[5:]
                 elif line.startswith("branch "):
                     current["branch"] = line[7:]  # refs/heads/<name>
-                elif line.startswith("prunable "):
+                elif line == "bare":
+                    current["bare"] = ""
+                elif line == "prunable" or line.startswith("prunable "):
                     current["prunable"] = line[9:]
                 # 其他行（如 detached）忽略
 
@@ -589,6 +610,7 @@ class GitWorktreeDetector:
             if current:
                 _finish_worktree(worktrees, current)
 
+            _mark_current(worktrees, git_root)
             # 计算每个 worktree 相对主仓库的落后/超前提交数。
             # [P3] 并行执行 rev-list（只读命令、无锁冲突）：大仓库 + N 个 worktree
             # 时总耗时从串行 N×T 降为 ≈T，避免 list_worktrees 拖慢调用方
@@ -599,7 +621,9 @@ class GitWorktreeDetector:
                     main_branch = wt.branch
                     break
             if main_branch and main_branch != "(detached)":
-                targets = [wt for wt in worktrees if not wt.is_main and wt.branch != "(detached)"]
+                targets = [
+                    wt for wt in worktrees if not wt.is_main and not wt.is_prunable and wt.branch != "(detached)"
+                ]
                 if targets:
                     import concurrent.futures
 
@@ -747,11 +771,8 @@ class GitWorktreeDetector:
         - 主工作树：普通仓库为 `git_root` 自身；linked worktree 视角从 common 反推主仓库根
         - 子工作树：`<common>/worktrees/<name>/gitdir` 文件指向该工作树根
         - 分支：读各 gitdir 的 `HEAD`
-        - prunable：`<name>/gitdir` 指向的目录不存在（对应 `--porcelain` 的 prunable）
-
-        `is_main` / `is_current` 口径与 `_finish_worktree` 完全一致：
-        - `is_main` = `<path>/.git` 是**目录**（主仓库形态）
-        - `is_current` = 列表第一条（保持现状语义，见模块说明「明确不做」）
+        - prunable：登记的 .git 已不存在且未锁定
+        - is_main 标记第一项，is_current 标记当前目录所在工作树
         counts 恒 0（纯文件读不出提交图）。
         """
         found = find_repo(git_root)
@@ -777,13 +798,13 @@ class GitWorktreeDetector:
                 main_root = candidate
 
         out: List[WorktreeInfo] = []
-        # 1) 主工作树（列表第一条 → is_current=True，与 _finish_worktree 同口径）
+        # 1) 主工作树排在第一项，收集完子工作树后再校正 is_current。
         main_branch = _read_head_branch(common) or "(detached)"
         out.append(
             WorktreeInfo(
                 path=main_root,
                 branch=main_branch,
-                is_main=os.path.isdir(os.path.join(main_root, ".git")),
+                is_main=True,
                 is_current=True,
                 is_bare=False,
             )
@@ -811,22 +832,25 @@ class GitWorktreeDetector:
                     wt_path = None
             if not wt_path:
                 continue
+            if not os.path.isabs(wt_path):
+                wt_path = os.path.abspath(os.path.join(entry_dir, wt_path))
             # gitdir 文件指向 `<工作树根>/.git`，其父目录才是工作树根
             if os.path.basename(wt_path) == ".git":
                 wt_root = os.path.dirname(wt_path)
             else:
                 wt_root = wt_path
             branch = _read_head_branch(entry_dir) or "(detached)"
-            prunable = not os.path.isdir(wt_root)
+            prunable = not os.path.exists(wt_path) and not os.path.exists(os.path.join(entry_dir, "locked"))
             out.append(
                 WorktreeInfo(
                     path=wt_root,
                     branch=branch,
                     is_main=False,
                     is_current=False,
-                    is_bare=prunable,  # 复用 is_bare 表示可清理（同 _finish_worktree）
+                    is_prunable=prunable,
                 )
             )
+        _mark_current(out, toplevel)
         return out
 
     @staticmethod

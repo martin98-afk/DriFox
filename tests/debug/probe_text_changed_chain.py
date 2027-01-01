@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""探针 v3：textChanged 槽链在长文本 setPlainText 时的触发次数与逐槽耗时（offscreen）
+r"""探针 v3：textChanged 槽链在长文本 setPlainText 时的触发次数与逐槽耗时（offscreen）
 
 v2 结论：SetPlainText 500k 字符 4579ms，blockSignals 后 19.78ms → 卡在槽链，
 与高亮器无关（摘掉仍 4509ms）。

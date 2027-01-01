@@ -352,8 +352,35 @@ def _delete_worktree_job(wt_path: str, branch: str) -> bool:
     return True
 
 
-def _create_worktree_job(repo_root: str, branch: str, worktree_dir: str, base: str) -> str:
-    """后台线程：git worktree add [-b branch] dir base"""
+def _matches_worktree(repo_root: str, branch: str, target: str) -> bool:
+    """只复用本仓库登记的同一工作树，拒绝同名目录、其他仓库和游离 HEAD。"""
+    if not os.path.isfile(os.path.join(target, ".git")):
+        return False
+    current = _git(["rev-parse", "--git-common-dir", "--symbolic-full-name", "HEAD"], target)
+    parts = current.stdout.splitlines()
+    if current.returncode or len(parts) != 2 or parts[1] != f"refs/heads/{branch}":
+        return False
+    main = _git(["rev-parse", "--git-common-dir"], repo_root)
+    if main.returncode or not os.path.samefile(
+        os.path.join(target, parts[0]), os.path.join(repo_root, main.stdout.strip())
+    ):
+        return False
+    for wt in GitWorktreeDetector.list_worktrees(repo_root, with_counts=False):
+        if not wt.is_main and wt.branch == branch and os.path.isdir(wt.path) and os.path.samefile(wt.path, target):
+            return True
+    return False
+
+
+def _create_worktree_job(
+    repo_root: str, branch: str, worktree_dir: str, base: str, description: str = ""
+) -> tuple[str, bool]:
+    """返回工作目录和是否新建。只给本次新建的工作树写元数据。"""
+    # feat/x 与 feat-x 会映射为同一目录。Git 可能在发现目录被占用之前已经创建了分支。
+    if os.path.lexists(worktree_dir):
+        if _matches_worktree(repo_root, branch, worktree_dir):
+            return worktree_dir, False
+        if not os.path.isdir(worktree_dir) or os.listdir(worktree_dir):
+            raise RuntimeError(f"目标路径已被占用，请选择其他分支名：{worktree_dir}")
     # 分支已存在 → 直接挂载；否则新建
     exists = _git(["rev-parse", "--verify", f"refs/heads/{branch}"], repo_root, timeout=8)
     if exists.returncode == 0:
@@ -362,7 +389,10 @@ def _create_worktree_job(repo_root: str, branch: str, worktree_dir: str, base: s
         r = _git(["worktree", "add", "-b", branch, worktree_dir, base or "HEAD"], repo_root, timeout=30)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or r.stdout or "git worktree add 失败").strip())
-    return worktree_dir
+    if description:
+        write_worktree_description(worktree_dir, description)
+    write_worktree_creator(worktree_dir, "human")
+    return worktree_dir, True
 
 
 def _switch_branch_job(repo_root: str, branch: str) -> tuple:
@@ -1052,7 +1082,7 @@ class WorktreeSectionWidget(QWidget):
             self._rows_layout.addWidget(self._main_card)
 
         for wt in self._repo_info.worktrees:
-            if wt.is_main or not os.path.isdir(wt.path):
+            if wt.is_main or getattr(wt, "is_prunable", False) or not os.path.isdir(wt.path):
                 continue
             is_current = os.path.normpath(wt.path) == normalized_wd
             row = _WorktreeRow(wt, is_current, parent=self)
@@ -1147,27 +1177,23 @@ class WorktreeSectionWidget(QWidget):
         repo_root = self._repo_info.root
         worktree_dir = os.path.join(repo_root, ".worktrees", branch_name.replace("/", "-"))
 
-        def _on_ok(_r):
-            self._on_create_finished(branch_name, worktree_dir, description)
+        def _on_ok(result):
+            self._on_create_finished(result[0])
 
         def _on_fail(msg: str):
             self._on_create_failed(branch_name, msg)
 
         worker = _WorktreeTaskWorker(
-            _create_worktree_job, repo_root, branch_name, worktree_dir, base_branch or "HEAD"
+            _create_worktree_job, repo_root, branch_name, worktree_dir, base_branch or "HEAD", description
         )
         worker.signals.finished.connect(_on_ok)
         worker.signals.failed.connect(_on_fail)
         self._create_worker = worker
         _WORKTREE_POOL.start(worker)
 
-    def _on_create_finished(self, branch_name: str, worktree_dir: str, description: str = ""):
+    def _on_create_finished(self, worktree_dir: str):
         self._create_busy = False
         self._create_worker = None
-        if description:
-            write_worktree_description(worktree_dir, description)
-        # 手动创建打 human 标：无此键的带说明工作树会按旧行为被标成 AI
-        write_worktree_creator(worktree_dir, "human")
         self._pending_switch_path = worktree_dir
         _invalidate_repo_cache(self._original_folder)
         self._repopulate()
@@ -1177,8 +1203,7 @@ class WorktreeSectionWidget(QWidget):
         self._create_worker = None
         self._show_error_dialog(
             "创建失败",
-            f"无法创建 worktree「{branch_name}」：\n\n{msg}\n\n"
-            "如果分支已存在，可先删除旧 worktree 再创建",
+            f"无法创建 worktree「{branch_name}」：\n\n{msg}\n\n可以从列表打开已有工作树，或使用其他分支名",
         )
 
     def _show_error_dialog(self, title: str, message: str):

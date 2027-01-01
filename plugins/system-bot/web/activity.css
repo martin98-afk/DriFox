@@ -26,7 +26,7 @@
 [data-main-chat] .dri-icon:hover,[data-main-chat] .dri-icon[aria-expanded=true],
 .dri-activity-top .dri-icon:last-child {background:var(--dri-soft)}
 [data-main-chat] .dri-icon svg {width:17px;height:17px}
-.dri-activity-top {position:absolute;inset:8px 11px auto;display:flex;align-items:center;z-index:1;pointer-events:none}
+.dri-activity-top {position:absolute;inset:8px 11px auto;display:flex;align-items:center;z-index:1;pointer-events:auto}
 .dri-activity-top .dri-icon:last-child {margin-left:auto}
 .dri-activity-scroll {height:100%;padding:48px 20px 36px;overflow:auto;overscroll-behavior:contain}
 .dri-profile {display:flex;flex-direction:column;align-items:center;gap:6px}
@@ -78,9 +78,14 @@
 .dri-earlier::before {content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;margin-left:3px}
 
 /* 头像随主对话居中。查看某一活动时留出标题与返回键。 */
+/* 搜索框从实际标题区下沿开始，避免可拖动的空白区遮挡输入和匹配按钮。 */
+.pi-bot-app[data-main-chat][data-dri=chat]>.conversation {--pi-chat-header-height:100px}
+.pi-bot-app[data-main-chat][data-dri=chat]:is([data-activity-focus],[data-activity-open])>.conversation {
+  --pi-chat-header-height:54px;
+}
 .pi-bot-app[data-main-chat]>.conversation>.conversation-header {
   position:relative;display:flex;align-items:flex-start;padding:8px 12px;height:100px;min-height:100px;
-  background:none;box-shadow:none;border:0;gap:0;pointer-events:none;z-index:16;
+  background:none;box-shadow:none;border:0;gap:0;pointer-events:auto;z-index:16;
 }
 [data-main-chat] .conversation-header #sidebar-show,[data-main-chat] .conversation-header .pi-header-actions {
   pointer-events:auto;position:relative;top:auto;right:auto;transform:none;
@@ -120,7 +125,9 @@
 [data-main-chat][data-activity-focus]>.conversation>.conversation-header,
 [data-main-chat][data-activity-open]>.conversation>.conversation-header {height:48px;min-height:48px}
 [data-main-chat]:is([data-activity-open],[data-activity-focus]) .conversation-header :is(.dri-portrait,.bt-head) {display:none!important}
-[data-main-chat][data-activity-focus] .conversation-header #dri-activity-exit {display:flex!important}
+/* 左上角还叠有宿主的原生侧栏开关，两个按钮必须有独立的点击范围。 */
+[data-main-chat][data-activity-focus] .conversation-header #dri-activity-exit {display:flex!important;margin-left:28px;pointer-events:auto}
+[data-main-chat] #transcript .bt-msg-line[hidden] {display:none!important}
 [data-main-chat][data-activity-focus] .conversation-header .dri-activity-heading {
   display:block!important;position:absolute;top:14px;left:22%;right:22%;overflow:hidden;white-space:nowrap;
   text-overflow:ellipsis;text-align:center;font-size:14px;line-height:21px;font-weight:550;
@@ -216,6 +223,21 @@
 [data-main-chat] #dri-main-call[aria-pressed=true],[data-main-chat] #dri-main-mic[aria-pressed=true] {
   background:#ee5964;color:white;
 }
+[data-main-chat] .dri-stop-list {
+  margin:0 auto 6px;padding:8px;max-width:560px;max-height:min(28vh,245px);overflow:auto;
+  border:1px solid var(--bt-line);border-radius:18px;background:var(--bt-main);color:var(--bt-ink);
+  box-shadow:0 6px 24px #0001;font-size:13px;
+}
+[data-main-chat] .dri-stop-list[hidden] {display:none!important}
+[data-main-chat] .dri-stop-heading,[data-main-chat] .dri-stop-job {
+  display:flex;align-items:center;justify-content:space-between;gap:10px;padding:2px 6px 2px 10px;
+}
+[data-main-chat] .dri-stop-job {
+  padding:10px;width:100%;border:0;border-radius:12px;background:none;color:inherit;text-align:left;cursor:pointer;
+}
+[data-main-chat] .dri-stop-job:hover,[data-main-chat] .dri-stop-job:focus-visible {background:var(--dri-soft)}
+[data-main-chat] .dri-stop-job>span:nth-child(2) {flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+[data-main-chat] .dri-stop-job>strong {color:var(--bt-ink);font-weight:550}
 [data-main-chat] .dri-audio-bar {
   display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:8px;
   background:var(--bt-main);border:1px solid var(--bt-line);border-radius:18px;
@@ -266,3 +288,36 @@
 }
 .dri-schedule-preview button:first-child {margin-right:auto;background:none}
 .dri-schedule-preview #dri-confirm-schedule {color:#fff;background:var(--dri-action-color)}
+
+/* 通知贴近输入区，标题和头像始终可以操作。 */
+.pi-bot-app[data-main-chat][data-dri=chat] .notice {
+  top:auto;bottom:88px;left:50%;right:auto;transform:translateX(-50%);width:max-content;
+  max-width:min(470px,calc(100% - 44px));border-radius:16px;box-shadow:0 6px 24px #0000000e;
+}
+.pi-bot-app[data-main-chat][data-activity-open]:not([data-activity-overlay]) .notice {
+  left:calc((100% - var(--dri-panel-width)) / 2);
+  max-width:min(470px,calc(100% - var(--dri-panel-width) - 36px));
+}
+[data-main-chat][data-activity-focus] #transcript [data-delegated] .bt-group-name {
+  height:auto;visibility:visible;overflow:visible;margin:10px 0 4px;line-height:20px;gap:6px;font-size:12px;
+}
+[data-dri=chat] .pi-settings[data-single][open] {
+  width:min(468px,calc(100% - 28px))!important;min-width:0;height:auto!important;
+  max-height:calc(100% - 52px)!important;min-height:0;inset:auto;top:50%;left:50%;
+  margin:0;transform:translate(-50%,-50%);border-radius:20px;
+}
+[data-dri=chat] .pi-settings[data-single] .bt-settings-nav {display:none!important}
+[data-dri=chat] .pi-settings[data-single] .bt-settings-main {min-width:0;height:auto;max-height:calc(100vh - 52px)}
+[data-dri=chat] .pi-settings[data-single] .bt-settings-scroll {height:auto;flex:0 1 auto}
+[data-dri=chat] .pi-settings[data-single] .dri-memory-edit {display:block}
+.dri-memory-edit[open]>* {margin:8px 0}
+.dri-memory-edit summary {cursor:pointer;font-weight:550;padding:8px 0}
+.dri-memory-edit textarea {width:100%;box-sizing:border-box}
+.dri-memory-edit button+button {margin-inline-start:6px}
+[data-dri=chat] .pi-settings[data-single] .bt-settings-scroll {max-height:calc(100vh - 140px)}
+[data-dri=chat] .pi-settings[data-single] .feature-card {border:0;box-shadow:none;padding:0 2px 6px}
+[data-dri=chat] .pi-settings[data-single] [data-recovery] {
+  padding:7px 14px;border:0;border-radius:20px;background:var(--dri-action-color);color:white;
+}
+
+[data-drifox-titlebar] {user-select:none}

@@ -151,8 +151,9 @@ def test_worktree_menu_new_button_opens_prompt(branch_mod, qapp, monkeypatch, tm
             menu.close()
 
 
-def test_prompt_new_worktree_creates_and_switches(branch_mod, qapp, monkeypatch, tmp_path):
-    """输入分支名 → 后台建树（.worktrees/<名>）→ 写 human 标 → 切到新工作树。"""
+@pytest.mark.parametrize("created", [True, False])
+def test_prompt_new_worktree_creates_and_switches(branch_mod, qapp, monkeypatch, tmp_path, created):
+    """输入分支名后复用或新建工作树，只在新建时发送创建通知。"""
     import os
     from types import SimpleNamespace
 
@@ -180,13 +181,12 @@ def test_prompt_new_worktree_creates_and_switches(branch_mod, qapp, monkeypatch,
     def _fake_job(root, branch, wt_dir, base):
         calls.append(("job", root, branch, wt_dir, base))
         os.makedirs(wt_dir, exist_ok=True)
-        return wt_dir
+        return wt_dir, created
 
     section = SimpleNamespace(
         _WorktreeTaskWorker=_Worker,
         _WORKTREE_POOL=_Pool(),
         _create_worktree_job=_fake_job,
-        write_worktree_creator=lambda wt_dir, who: calls.append(("creator", wt_dir, who)),
         _invalidate_repo_cache=lambda root: calls.append(("invalidate", root)),
         _show_infobar=lambda *a, **k: calls.append(("infobar", a, k)),
         _brief=lambda msg: msg,
@@ -219,10 +219,9 @@ def test_prompt_new_worktree_creates_and_switches(branch_mod, qapp, monkeypatch,
     worker.signals.finished.emit(worker.fn())
     target = os.path.join(str(repo), ".worktrees", "DriFox-new")
     assert ("job", str(repo), "DriFox/new", target, "HEAD") in calls
-    assert ("creator", target, "human") in calls
     assert switched == [target]
 
-    assert ("changed", f"created {target}") in calls
+    assert (("changed", f"created {target}") in calls) is created
     assert menu_mod._PENDING_CREATES == []
 
 

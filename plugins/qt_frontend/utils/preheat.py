@@ -251,7 +251,7 @@ def _advance(parent, steps, on_ready):
             cleanup = _OwnerCleanup(parent, steps.close)
 
             def resume():
-                if not sip.isdeleted(parent):
+                if not sip.isdeleted(parent) and cleanup.cancel():
                     parent.destroyed.disconnect(cleanup.run)
                     cleanup.deleteLater()
                     _advance(parent, steps, on_ready)

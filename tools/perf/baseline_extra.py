@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""
+r"""
 DriFox 性能基线扩展脚本（PyQt5 GUI）— 补充 baseline.py 未覆盖的维度
 
 覆盖 leader 子任务 #3 重点指标缺口：

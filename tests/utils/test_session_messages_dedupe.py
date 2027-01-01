@@ -339,6 +339,15 @@ def test_bulk_uses_one_id_query_without_second_pass_for_extras(monkeypatch, tmp_
     assert "arguments" not in engine.get_by_ids(["s1"])["s1"]["messages"][1]
 
 
+@pytest.fixture
+def _synchronous_maintenance(monkeypatch):
+    from plugins.storage_backend.store.session_store import SessionStore
+
+    # 后台维护可能恰好在两次 stat 之间扩展主文件。此用例在实库维护完成后核对精确字节数。
+    monkeypatch.setattr(SessionStore, "_start_background_maintenance", SessionStore._background_maintenance)
+
+
+@pytest.mark.usefixtures("_synchronous_maintenance")
 def test_storage_size_is_always_numeric_and_uses_the_active_store(monkeypatch, tmp_path, store, engine):
     hm = _make_hm(monkeypatch, tmp_path / "another", engine, [])
     size = Path(engine._db_path).stat().st_size

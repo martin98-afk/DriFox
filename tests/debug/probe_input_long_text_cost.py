@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""探针 v2：输入框 setPlainText / 粘贴路径超线性增长的成分拆解（offscreen）
+r"""探针 v2：输入框 setPlainText / 粘贴路径超线性增长的成分拆解（offscreen）
 
 v1 实测（sizes 1000/10000/100000/500000）：
   setPlainText  0.57 / 4.52 / 187.40 / 4333.20 ms   ← 超线性

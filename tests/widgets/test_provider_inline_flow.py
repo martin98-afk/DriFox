@@ -62,21 +62,10 @@ def _provider_card(monkeypatch, provider_info=None):
     monkeypatch.setattr(ProviderRegistry, "_instance", reg)
     monkeypatch.setattr(ProviderRegistry, "get_instance", classmethod(lambda cls: reg))
 
-    class _FakeSettings:
-        def __init__(self):
-            self.llm_model_overrides = SimpleNamespace(value={})
-            self.llm_font_family = SimpleNamespace(value="")
-            self.ui_font_family = SimpleNamespace(value="")
-            self.saved = 0
-
-        def set(self, item, value, save=False):
-            item.value = value
-            self.saved += 1
-
-    fake_settings = _FakeSettings()
     from plugins.foundation.utils.config import Settings
 
-    monkeypatch.setattr(Settings, "get_instance", classmethod(lambda cls: fake_settings))
+    # 同一 Qt 事件循环里还有主题轮询和其他页面，只替换表单读取的配置项。
+    monkeypatch.setattr(Settings.get_instance(), "llm_model_overrides", SimpleNamespace(value={}))
     monkeypatch.setattr(mod, "SettingsWebPage", _FakeSettingsWebPage)
 
     info = provider_info or {
@@ -93,7 +82,7 @@ def _provider_card(monkeypatch, provider_info=None):
     card = mod.ProviderEditWebCard(
         provider_name="DeepSeek", provider_info=info, is_new=False, parent=None
     )
-    return card, fake_settings
+    return card
 
 
 def _models_row(card):
@@ -107,7 +96,7 @@ def _models_row(card):
 def test_custom_provider_is_independent_of_first_template(qtbot, monkeypatch):
     from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
-    preset, _ = _provider_card(monkeypatch)
+    preset = _provider_card(monkeypatch)
     qtbot.addWidget(preset)
     card = mod.ProviderEditWebCard(provider_name="", provider_info={}, is_new=True)
     qtbot.addWidget(card)
@@ -141,7 +130,7 @@ def test_custom_provider_is_independent_of_first_template(qtbot, monkeypatch):
 def test_fetch_button_tracks_current_connection(qtbot, monkeypatch):
     from plugins.qt_frontend.widgets.cards.settings import provider_edit_card
 
-    card, _ = _provider_card(monkeypatch)
+    card = _provider_card(monkeypatch)
     qtbot.addWidget(card)
     calls = []
 
@@ -169,7 +158,7 @@ def test_fetch_button_tracks_current_connection(qtbot, monkeypatch):
 def test_queued_login_cannot_fill_another_provider(qapp, qtbot, monkeypatch):
     from threading import Thread
 
-    card, _ = _provider_card(monkeypatch)
+    card = _provider_card(monkeypatch)
     qtbot.addWidget(card)
     card._login_running = True
     generation = card._login_generation
@@ -187,7 +176,7 @@ def test_queued_login_cannot_fill_another_provider(qapp, qtbot, monkeypatch):
 
 
 def test_provider_model_unified_list_schema_and_actions(qapp, monkeypatch):
-    card, _fake = _provider_card(monkeypatch)
+    card = _provider_card(monkeypatch)
     row = _models_row(card)
     assert "available" not in row and "discovery" not in row
     assert row["add_action"] == "pe:model:add"
@@ -251,7 +240,7 @@ def test_settings_side_nav_background_transparent():
 def test_model_batch_actions_refresh_candidates_only_when_membership_changes(qtbot, monkeypatch):
     from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
-    card, _ = _provider_card(monkeypatch)
+    card = _provider_card(monkeypatch)
     qtbot.addWidget(card)
     card._models = ["old", "old", "keep"]
     card._fetched_models = ["old", "keep", "restore"]
@@ -284,13 +273,7 @@ def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
     monkeypatch.setattr(ProviderRegistry, "_instance", reg)
     monkeypatch.setattr(ProviderRegistry, "get_instance", classmethod(lambda cls: reg))
 
-    class _FakeSettings:
-        llm_model_overrides = SimpleNamespace(value={})
-
-        def set(self, *a, **k):
-            pass
-
-    monkeypatch.setattr(Settings, "get_instance", classmethod(lambda cls: _FakeSettings()))
+    monkeypatch.setattr(Settings.get_instance(), "llm_model_overrides", SimpleNamespace(value={}))
     monkeypatch.setattr(
         mod,
         "SettingsWebPage",
@@ -322,7 +305,7 @@ def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
 
 
 def test_fetch_prunes_legacy_models_across_both_lists(qapp, monkeypatch):
-    card, _fake = _provider_card(monkeypatch)
+    card = _provider_card(monkeypatch)
     card._models = ["gpt-4", "gpt-5", "team/gpt-4"]
     card._on_fetch_success(["gpt-4", "gpt-6", "gpt-6.1"])
     assert card._models == ["gpt-6.1", "gpt-6", "team/gpt-4"]
@@ -341,7 +324,7 @@ def test_fetch_success_merges_to_model_list(qapp, monkeypatch):
         error = info = warning = success
 
     monkeypatch.setattr(desktop_ui, "InfoBar", _Bar)
-    card, _fake = _provider_card(monkeypatch)
+    card = _provider_card(monkeypatch)
     before = list(card._models)
     card._section.events.clear()
     card._on_fetch_success(["fresh-1", "fresh-2", "deepseek-chat"])
@@ -865,10 +848,7 @@ def test_provider_list_move_only_within_same_group(monkeypatch, qapp):
         valueChanged = pyqtSignal(object)
         value = providers
 
-    class _FakeCfg:
-        llm_saved_providers = ProviderItem()
-
-    monkeypatch.setattr(Settings, "get_instance", classmethod(lambda cls: _FakeCfg()))
+    monkeypatch.setattr(Settings.get_instance(), "llm_saved_providers", ProviderItem())
     monkeypatch.setattr(
         _ProviderListBridge,
         "_provider_group_key",
@@ -1147,13 +1127,7 @@ def test_provider_url_field_offers_preset_endpoint_combo(qapp, monkeypatch):
     monkeypatch.setattr(ProviderRegistry, "_instance", reg)
     monkeypatch.setattr(ProviderRegistry, "get_instance", classmethod(lambda cls: reg))
 
-    class _FakeSettings:
-        llm_model_overrides = SimpleNamespace(value={})
-
-        def set(self, *a, **k):
-            pass
-
-    monkeypatch.setattr(Settings, "get_instance", classmethod(lambda cls: _FakeSettings()))
+    monkeypatch.setattr(Settings.get_instance(), "llm_model_overrides", SimpleNamespace(value={}))
     page = _FakeSettingsWebPage({"sections": []})
     page._view = object()
 
@@ -1197,7 +1171,7 @@ def test_login_status_and_save_wait_for_desktop_confirmation(qtbot, monkeypatch)
 
     for kind in ("warning", "success", "error", "info"):
         monkeypatch.setattr(InfoBar, kind, lambda *a, **kw: None)
-    card, _ = _provider_card(monkeypatch)
+    card = _provider_card(monkeypatch)
     qtbot.addWidget(card)
     saved = []
     card.saved.connect(lambda _, data: saved.append(data["API_KEY"]))
@@ -1219,7 +1193,7 @@ def test_reauth_only_commits_interactive_login_on_explicit_save(qtbot, monkeypat
     from plugins.qt_frontend.qt.info_bar import InfoBar
 
     monkeypatch.setattr(InfoBar, "success", lambda *a, **k: None)
-    card, _ = _provider_card(monkeypatch)
+    card = _provider_card(monkeypatch)
     qtbot.addWidget(card)
     calls = []
     provider = ProviderRegistry.get_instance().get("DeepSeek")

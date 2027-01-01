@@ -484,11 +484,11 @@ def _parse_branch_header(line: str) -> dict[str, Any]:
         out["branch"] = m0.group("branch")
         return out
 
-    if line.startswith("## HEAD (detached at "):
-        m = re.search(r"detached at ([0-9a-f]+)", line)
-        if m:
-            out["branch"] = f"(detached @ {m.group(1)})"
-            out["is_detached"] = True
+    # Git 的 porcelain v1 通常只给出 HEAD (no branch)，没有提交号。
+    if line == "## HEAD (no branch)" or line.startswith("## HEAD (detached "):
+        m = re.search(r"detached (?:at|from) ([^()]+)\)", line)
+        out["branch"] = f"(detached @ {m.group(1)})" if m else "(detached)"
+        out["is_detached"] = True
         return out
 
     # 分支名懒惰匹配：不吞 upstream（dev...origin/dev 中 branch=dev）；

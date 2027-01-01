@@ -113,6 +113,7 @@ class SessionStore:
 
     _instance: Optional["SessionStore"] = None
     _instance_lock = threading.RLock()
+    _shutdown_lock = threading.RLock()
 
     def __new__(cls, db_dir: str | None = None):
         with cls._instance_lock:
@@ -143,6 +144,7 @@ class SessionStore:
         self._db: Optional[DatabaseManager] = None
         self._local = threading.local()
         self._maintenance_stop = threading.Event()
+        self._pending_backups: dict[str, tuple[list, Path]] = {}
         self._subagent_cleanup: threading.Thread | None = None
         # 打开时就消费旧标记。极快退出时，维护线程可能还没开始，不能误删新标记。
         self._previous_clean_shutdown = False
@@ -170,17 +172,21 @@ class SessionStore:
         instance = cls._instance
         if instance is None or not instance.is_initialized:
             return flush_history_for_exit()
-        instance._maintenance_stop.set()
-        # 最后一次提交有自己的重试间隔，不能再为每条待写记录叠加 5s busy_timeout。
-        with instance._db._write_lock:
-            conn = instance._db._conn
-            timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-            conn.execute("PRAGMA busy_timeout=0")
-        try:
-            return instance._finish_session_writes(flush_history_for_exit, pending_history_for_exit, write_marker=write_marker)
-        finally:
+        # 界面和执行进程都可能请求最后一次提交。串行领取队列，避免交叉恢复 busy_timeout。
+        with cls._shutdown_lock:
+            instance._maintenance_stop.set()
+            # 最后一次提交有自己的重试间隔，不能再为每条待写记录叠加 5s busy_timeout。
             with instance._db._write_lock:
-                conn.execute(f"PRAGMA busy_timeout={timeout}")
+                conn = instance._db._conn
+                timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                conn.execute("PRAGMA busy_timeout=0")
+            try:
+                return instance._finish_session_writes(
+                    flush_history_for_exit, pending_history_for_exit, write_marker=write_marker
+                )
+            finally:
+                with instance._db._write_lock:
+                    conn.execute(f"PRAGMA busy_timeout={timeout}")
 
     def _finish_session_writes(self, flush_history, pending_history, *, write_marker=True) -> bool:
         import time
@@ -210,6 +216,15 @@ class SessionStore:
             logger.warning(f"[SessionStore] 写入正常退出标记失败: {exc}")
         return True
 
+    def pending_version(self, sid: str) -> list | None:
+        """领取待写片段时立即保存数据库基线。无法核对时仅保留冲突副本。"""
+        try:
+            return self._session_repo.exit_version(sid)
+        except Exception as exc:
+            # 单条版本读取失败不能打断整个队列的领取，也不能在稍后补上另一版的基线。
+            logger.warning(f"[SessionStore] 无法取得退出时的会话版本 {sid}: {exc}")
+            return None
+
     def _backup_pending(self, failed: dict) -> None:
         """数据库持续忙时，独立保存未提交内容。正常退出不创建额外文件。"""
         import tempfile
@@ -223,11 +238,8 @@ class SessionStore:
                 payload = {"session_id": sid, "record": record, "parts": parts}
                 if version:
                     payload["stream_version"] = version[0]
-                try:
-                    payload["version"] = self._session_repo.exit_version(sid)
-                except (sqlite3.Error, ValueError, TypeError):
-                    # 连读取都受阻时仍保留原始内容。无法核对版本的文件不能自动覆盖历史。
-                    payload["version"] = None
+                # 旧调用只携带片段版本。新调用已在历史锁内同时领取队列和数据库基线。
+                payload["version"] = version[1] if len(version) > 1 else self.pending_version(sid)
                 data = serialize(payload)
                 with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
                     file.write(data)
@@ -238,7 +250,16 @@ class SessionStore:
                     path.replace(path.with_suffix(".conflict"))
                     logger.error(f"[SessionStore] 读取会话版本失败，已暂存 {sid} 供核对")
                 else:
-                    path.replace(path.with_suffix(".pending"))
+                    target = path.with_suffix(".pending")
+                    path.replace(target)
+                    # 同一进程再次退出时，最新的队列包含前次未提交的部分。新副本持久化成功后
+                    # 才能退掉同一基线上的旧副本，防止按目录枚举顺序先恢复较短的回复。
+                    if not hasattr(self, "_pending_backups"):  # 热更新前打开的存储实例
+                        self._pending_backups = {}
+                    previous = self._pending_backups.get(sid)
+                    self._pending_backups[sid] = (payload["version"], target)
+                    if previous and previous[0] == payload["version"] and previous[1] != target:
+                        previous[1].unlink(missing_ok=True)
                     logger.warning(f"[SessionStore] 已暂存未提交会话 {sid}，下次启动自动补交")
             except Exception:
                 logger.exception(f"[SessionStore] 无法暂存会话 {sid}")
@@ -249,7 +270,16 @@ class SessionStore:
         directory = Path(self._db_dir) / "pending-sessions"
         if not directory.is_dir():
             return
-        for path in directory.glob("*.pending"):
+
+        def modified(path):
+            try:
+                return path.stat().st_mtime_ns
+            except OSError:
+                return 0
+
+        # 旧版本多次退出可能留下同一基线的几份文件。先试最近写出的完整队列，
+        # 每份仍须通过原有事务版本检查，较早或冲突的副本只保留供核对。
+        for path in sorted(directory.glob("*.pending"), key=modified, reverse=True):
             try:
                 if self._session_repo.restore_pending(deserialize(path.read_bytes())):
                     path.unlink()

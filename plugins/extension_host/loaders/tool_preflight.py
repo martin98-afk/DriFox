@@ -683,14 +683,17 @@ def prepare_ui_startup(directories) -> None:
                 continue
 
 
-def prepare_startup(directories, ready: threading.Event | None = None):
-    """仅在启动后台线程处理普通工具文件。不导入插件，不等待使用方。"""
+def prepare_startup(directories, ready: threading.Event | None = None, *, runtime=()):
+    """先处理工具，再按剩余预算准备执行端的运行时入口。不导入插件，不等待使用方。"""
     try:
         _compiler.startup = True
         with batch_window():
             remaining = _MAX_PENDING_BYTES
             count = 0
+            batch = getattr(_compiler, "batch", None)
             for directory in directories:
+                if batch is not None and batch.is_set():
+                    return
                 folder = directory / "tools"
                 if folder.is_symlink() or not folder.is_dir():
                     continue
@@ -736,6 +739,22 @@ def prepare_startup(directories, ready: threading.Event | None = None):
                             logger.debug("[PluginHost] 保留工具子模块原始编译路径 {}: {}", child, exc)
                 except OSError:
                     continue
+            if runtime:
+                from .runtime_component_loader import _entry_paths
+
+                for directory in runtime:
+                    try:
+                        for path in _entry_paths(directory):
+                            if count >= _MAX_BATCH_FILES or (batch is not None and batch.is_set()):
+                                return
+                            size = path.lstat().st_size
+                            if size < _MIN_ENTRY_BYTES or size > min(_MAX_BATCH_BYTES, remaining):
+                                continue
+                            count += 1
+                            remaining -= size
+                            _prepare(path)
+                    except Exception:
+                        logger.debug("跳过运行时入口预编译 {}", directory, exc_info=True)
     finally:
         _compiler.startup = False
         # 结果已经可用。编译进程退出和回收句柄仍由本线程负责，首窗无须等它退出。

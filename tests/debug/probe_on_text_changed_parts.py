@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""探针 v4：_on_text_changed 内部逐段拆解（offscreen）
+r"""探针 v4：_on_text_changed 内部逐段拆解（offscreen）
 
 v3 结论：setPlainText 只触发 1 次 textChanged，全部耗时在 _on_text_changed
 （10万 186.7ms / 50万 4535.8ms，超线性 ≈n^2）。

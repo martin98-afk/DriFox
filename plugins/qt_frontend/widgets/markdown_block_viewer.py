@@ -1718,7 +1718,9 @@ class CodeBlockWidget(QFrame):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        self._height_timer.start()
+        # 正文不自动折行。仅外层高度变化时，重复测量会在分片布局中反复排队。
+        if event.oldSize().width() != event.size().width():
+            self._height_timer.start()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -3654,7 +3656,16 @@ class MarkdownBlockViewer(QWidget):
         while cursor < len(items):
             slot, block = items[cursor]
             w = self._build_block_widget(block)
+            # 构造和挂载控件均可同步触发切换或回收。旧批次不能改写新文档的游标、定时器或布局。
+            if self._page_items is not items:
+                w.deleteLater()
+                return
             lay.insertWidget(len(widgets), w)
+            if self._page_items is not items:
+                lay.removeWidget(w)
+                w.hide()
+                w.deleteLater()
+                return
             widgets.append(w)
             keys.append((slot, _block_key(block)))
             cursor += 1

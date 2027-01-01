@@ -96,10 +96,12 @@
 - 批量恢复通过可选的 `SessionBulkFullReadCapability` 读取同一版本的正文和工具参数。普通引用继续使用轻量的 `get_by_ids`。旧引擎没有批量完整读取能力时逐条恢复，单条失败不影响其余会话。已释放的历史索引、损坏的旧版正文都不能作为空会话继续写入。
 - 批量读取与单条读取优先使用内存中的完整记录，包含待重试的最新保存。流式会话的进度从消息日志读取。返回的缓存副本可独立编辑。
 - 后台按开始读取快照的顺序登记同一会话的写入。复制消息和元数据时不持有历史锁。只有复制完成并进入待写队列的快照才能替换较早版本。显式更新、清空或删除会让尚未提交的旧快照失效。
+- 旧窗口的 `save_session` 与 `update_session_by_id` 会先重试同会话中尚未写入的消息，核对规范化后的完整正文。历史列表记录的是对话轮数，不能用来比较消息条数。正文不可读、后台正在复制或已排队时，旧请求会收到保存失败提示，调用方需保留脏标记并刷新会话。主动清空、撤销、删除仍走对应的会话命令。
+- 流式片段追加不会递增正文版本。SQLite 写事务内再次核对当前回复，避免旧窗口截掉已有的文字或思考内容、将预览另存成一条独立消息。旧窗口请求过期不影响同一轮后续增量。插话变更保留片段时，历史读取继续以日志为准，直到完整回复提交。恢复时过期的待写副本保留为 `.conflict` 供核对。
 - 每张写入票据只能领取一次。交接遇到 `OSError` 时用原票据再交一次。写入失败会记日志，写线程继续处理其他会话。扩展字段无法复制时保留之前的完整快照，等已排队的写入结束再通知后台收尾。收尾通知本身不保证最后一次保存成功。
 - 服务迭代派发同步结束或拒绝后腾出的执行槽，避免长队列递归耗尽调用栈。收尾回调可以启动下一轮，上一轮的计时在回调前清除。
 
-相关回归见 [历史恢复](../../tests/core/test_session_message_release.py)、[批量恢复](../../tests/utils/test_session_messages_dedupe.py)、[并发写入](../../tests/core/test_runner_message_snapshot.py)和[队列派发](../../tests/core/test_session_runner_dispatch.py)。
+相关回归见 [历史恢复](../../tests/core/test_session_message_release.py)、[批量恢复](../../tests/utils/test_session_messages_dedupe.py)、[并发写入](../../tests/core/test_runner_message_snapshot.py)、[旧窗口写入](../../tests/core/test_history_frontend_write.py)和[队列派发](../../tests/core/test_session_runner_dispatch.py)。
 
 ### 定时与事件任务
 

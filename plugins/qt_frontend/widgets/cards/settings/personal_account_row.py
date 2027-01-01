@@ -11,6 +11,7 @@ from PyQt5.QtCore import Qt, QSize, pyqtSignal, QPoint, QPointF, QRectF, QTimer
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
+    QBoxLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -399,7 +400,7 @@ class PersonalAccountRow(QFrame):
         warmup_avatar_text()
 
     def _setup_ui(self):
-        layout = QHBoxLayout(self)
+        layout = QBoxLayout(QBoxLayout.LeftToRight, self)
         # 下边距 0：分隔线→头像 6px、头像→面板底 6px（#tabFrame 底 padding），上下对称；
         # 此前 bottom=6 会与 frame padding 叠成 12px，头像行沉底、上下间隔不均。
         # 左右对称 6：与 #tabFrame padding 同拍，此前左 8 右 4 显得左 pad 偏大
@@ -430,7 +431,7 @@ class PersonalAccountRow(QFrame):
             btn.setFocusPolicy(Qt.NoFocus)
             return btn
 
-        # 更新下载按钮（仅发现新版本时出现在设置齿轮左侧）
+        # 有更新时显示：展开在设置齿轮左侧，折叠在头像上方。
         self._update_btn = _UpdateDownloadButton(self)
         self._update_btn.setIcon(_FIF.DOWNLOAD)
         self._update_btn.setFixedSize(scale_font_size(24), scale_font_size(24))
@@ -505,15 +506,25 @@ class PersonalAccountRow(QFrame):
         """)
 
     def set_show_only_avatar(self, avatar_only: bool):
-        """收起侧边栏时仅显示头像，隐藏文字和图标按钮"""
+        """收起侧边栏时保留头像与可用的下载入口，隐藏名称和设置。"""
+        if self._avatar_only == avatar_only:
+            return
         self._avatar_only = avatar_only
         self._settings_btn.setVisible(not avatar_only)
-        self._update_btn.setVisible((not avatar_only) and self._has_update)
         self._name_label.setVisible(not avatar_only)
+        layout = self.layout()
+        # 复用按钮，折叠/展开时保留正在下载的进度。
+        layout.removeWidget(self._update_btn)
         if avatar_only:
+            layout.setDirection(QBoxLayout.TopToBottom)
+            layout.insertWidget(0, self._update_btn, alignment=Qt.AlignHCenter)
+            layout.setAlignment(self._avatar, Qt.AlignHCenter)
             self._fit_avatar_only()
         else:
-            self.layout().setContentsMargins(6, 6, 6, 0)
+            layout.setDirection(QBoxLayout.LeftToRight)
+            layout.insertWidget(2, self._update_btn)
+            layout.setAlignment(self._avatar, Qt.Alignment())
+            layout.setContentsMargins(6, 6, 6, 0)
             self._avatar.set_size(self._desired_avatar_size())
 
     def resizeEvent(self, event):
@@ -618,7 +629,7 @@ class PersonalAccountRow(QFrame):
             text = f"下载更新 {self._update_version_text()}"
             self._update_btn.setToolTip(text)
             self._update_btn.setAccessibleName(text)
-        self._update_btn.setVisible(self._has_update and not self._avatar_only)
+        self._update_btn.setVisible(self._has_update)
 
     def _on_update_download_progress(self, value):
         self._update_btn.set_progress(value)

@@ -163,6 +163,14 @@ export QT_QPA_PLATFORM=offscreen
 .venv/bin/python -m tools.verify_marketplace_isolation "$COMMUNITY" --strict --artifacts "$(mktemp -d)" --cards game2048 breakout snake tetris memory-match minesweeper solitaire calendar sky-glide context-stats
 ```
 
+### 执行进程的启动预编译
+
+扫描插件期间，执行进程只预热编译器。扫描结束后，宿主先准备启用且允许加载的工具，再用剩余预算准备已启用的注册表组件。运行时入口文件为 4 KiB 到 1 MiB，整批共用 64 个文件和 2 MiB 源码的上限。目录枚举、线程创建或预编译失败时，加载器仍可按需编译。
+
+后台只准备代码。加载器仍按原顺序核对源码、执行入口和注册组件。启动结束或中途退出时，执行进程释放本批未使用的结果，随后完成的旧任务也不能把结果放回队列。桌面首窗的延迟回调会在窗口销毁时取消，同一回调最多恢复一次。
+
+回归见[工具和运行时预编译](../../tests/plugins/test_startup_tool_handoff.py)与[窗口启动和回收](../../tests/utils/test_startup_lifetime.py)。
+
 ## 在不兼容的类之间迁移
 
 在第一次创建对象时用 `from drifox_zero.sdk import LiveObject` 和 `handle = LiveObject(Counter())`，使用处读取 `handle.current`。保留句柄，避免缓存内部实例或绑定方法。以下两个版本分别放在同一受管共享模块的顶层。

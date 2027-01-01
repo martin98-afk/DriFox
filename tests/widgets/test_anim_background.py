@@ -66,6 +66,19 @@ def focused_app(monkeypatch):
     yield sentinel
     sentinel.deleteLater()
 
+
+@pytest.fixture()
+def frame_clock(monkeypatch):
+    """只控制调度器的时钟，后台真实解码仍使用系统时间。"""
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend.widgets import anim_background
+
+    clock = SimpleNamespace(ms=0)
+    monkeypatch.setattr(anim_background, "time", SimpleNamespace(monotonic=lambda: clock.ms / 1000))
+    return clock
+
+
 def _wait_for_frame(source):
     """只在真实生产者测试中等待帧就绪，避免把线程调度误判为丢帧。"""
     deadline = time.monotonic() + 2
@@ -260,7 +273,7 @@ class TestClockLifecycle:
         assert clock._timer.isActive()
         assert clock._timer.interval() == IDLE_TICK_MS
 
-    def test_resumes_after_becoming_visible(self, png, focused_app):
+    def test_resumes_after_becoming_visible(self, png, focused_app, frame_clock):
         """最小化→停跳降频→恢复可见→下一拍回全速并继续推帧（卡死回归）"""
         clock = BackgroundClock()
         src = AnimationRegistry.instance().acquire(png, 60)
@@ -271,15 +284,16 @@ class TestClockLifecycle:
         assert clock._timer.interval() == IDLE_TICK_MS
         assert src._prefetch_thread is None
         layer._visible = True
+        frame_clock.ms += IDLE_TICK_MS
         clock._tick()
         _wait_for_frame(src)
-        src.next_frame_ms = 0
+        frame_clock.ms += TICK_MS
         clock._tick()
         assert clock._timer.interval() == TICK_MS
         assert layer.frames, "恢复可见后应继续收到帧"
 
     def test_track_from_idle_restores_full_speed(self, png):
-        """时钟在 idle 轮询中挂入新源：立即回全速，不竛 500ms"""
+        """时钟在 idle 轮询中挂入新源：立即回全速，无需等 500ms"""
         clock = BackgroundClock()
         hidden = _FakeLayer(visible=False)
         src_a = AnimationSource(png, 12)
@@ -290,42 +304,43 @@ class TestClockLifecycle:
         clock.track(AnimationSource(png, 12))
         assert clock._timer.interval() == TICK_MS
 
-    def test_keeps_running_and_pushes_frames(self, png, focused_app):
+    @pytest.mark.parametrize("work_ms", [0, 4, TICK_MS + 5])
+    def test_keeps_running_and_pushes_frames(self, png, focused_app, frame_clock, work_ms):
+        class TimedLayer(_FakeLayer):
+            def on_animation_frame(self, image):
+                super().on_animation_frame(image)
+                frame_clock.ms += work_ms
+
         clock = BackgroundClock()
         src = AnimationRegistry.instance().acquire(png, 60)
-        layer = _FakeLayer(visible=True)
+        layer = TimedLayer(visible=True)
         src.subscribe(layer)
         clock.track(src)
         _wait_for_frame(src)
         clock._tick()
         assert clock._timer.isActive()
-        assert clock._timer.interval() == TICK_MS
+        # 处理帧的时间计入当前周期，超期后应尽快调度下一拍。
+        assert clock._timer.interval() == max(1, TICK_MS - work_ms)
         assert layer.frames, "可见订阅者应收到帧"
 
     @pytest.mark.parametrize("fps", [3, 12, 15])
-    def test_focused_clock_wakes_for_each_due_frame(self, png, focused_app, monkeypatch, fps):
-        from types import SimpleNamespace
-
-        from plugins.qt_frontend.widgets import anim_background
-
-        ms = 0
-        monkeypatch.setattr(anim_background, "time", SimpleNamespace(monotonic=lambda: ms / 1000))
+    def test_focused_clock_wakes_for_each_due_frame(self, png, focused_app, frame_clock, fps):
         clock = BackgroundClock()
         source = AnimationRegistry.instance().acquire(png, fps)
         layer = _FakeLayer()
         source.subscribe(layer)
         clock.track(source)
         ticks = 0
-        while ms < 4000:
+        while frame_clock.ms < 4000:
             _wait_for_frame(source)
             clock._tick()
             ticks += 1
-            ms += clock._timer.interval()
+            frame_clock.ms += clock._timer.interval()
         assert abs(len(layer.frames) - fps * 4) <= 1
         assert ticks <= len(layer.frames) + 1
         clock.stop()
 
-    def test_unfocused_throttles(self, png, monkeypatch):
+    def test_unfocused_throttles(self, png, monkeypatch, frame_clock):
         """可见但失焦：降帧 3 倍（12fps→4fps），timer 唤醒同步降；
         切回后最多一个降档间隔恢复全速"""
         from PyQt5.QtWidgets import QApplication, QWidget
@@ -343,6 +358,8 @@ class TestClockLifecycle:
         # 恢复焦点 → 下一拍回全速
         sentinel = QWidget()
         monkeypatch.setattr(QApplication, "activeWindow", classmethod(lambda cls: sentinel))
+        frame_clock.ms += UNFOCUSED_TICK_MS
+        _wait_for_frame(src)
         clock._tick()
         assert clock._timer.interval() == TICK_MS
         sentinel.deleteLater()

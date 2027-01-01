@@ -3,6 +3,7 @@
 from html import escape
 import re
 import time
+from typing import TYPE_CHECKING
 
 from PyQt5 import sip
 from PyQt5.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal
@@ -13,6 +14,9 @@ from .web_title_bar import install_web_title_bar
 
 
 class WebHistory(QObject):
+    if TYPE_CHECKING:
+        def parent(self) -> "WebView": ...
+
     def clear(self):
         self.parent()._servo_request("clear_history")
 
@@ -30,6 +34,9 @@ class WebHistory(QObject):
 
 
 class WebPage(QObject):
+    if TYPE_CHECKING:
+        def parent(self) -> "WebView": ...
+
     def __init__(self, view):
         super().__init__(view)
         self._channel = None
@@ -157,9 +164,9 @@ class WebView(QWidget):
     consoleMessage = pyqtSignal(str)
     consoleEvents = pyqtSignal(object)
 
-    def __init__(self, parent=None, *, storage_dir=None, isolated=False, owner_factory=None):
+    def __init__(self, parent=None, *, storage_dir=None, isolated=False, owner_factory=None, title_bar=False):
         super().__init__(parent)
-        self.setFocusPolicy(Qt.StrongFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._remote = False
@@ -171,6 +178,8 @@ class WebView(QWidget):
         self._storage_dir = storage_dir
         self._isolated = bool(isolated)
         self._owner_factory = owner_factory
+        # 本地页可声明自己的标题区；不要同时触发宿主覆盖整棵控件树的顶部拖动。
+        self._exclude_title_drag = self._local_title_bar = bool(title_bar)
         self._pool_idle_since = 0.0
         self._history = WebHistory(self)
         self._select_style_source = None
@@ -240,7 +249,7 @@ class WebView(QWidget):
         )
         if not remote:
             view._local_ui_wheel = True
-            install_web_title_bar(view)
+            install_web_title_bar(view, local_header=self._local_title_bar)
         view._select_style_source = self._select_style_source
         view.setPageZoom(self._zoom)
         view.setUserContent(*self._user_content[remote])
@@ -269,7 +278,7 @@ class WebView(QWidget):
         self.setFocusProxy(view)
         if self._input_method_persistent:
             view._hold_input_method = True
-            view.setAttribute(Qt.WA_InputMethodEnabled, True)
+            view.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
         return view
 
     def setInputMethodPersistent(self, enabled: bool = True) -> None:
@@ -285,10 +294,11 @@ class WebView(QWidget):
         if isinstance(view, ServoView):
             view._hold_input_method = self._input_method_persistent
             if self._input_method_persistent:
-                view.setAttribute(Qt.WA_InputMethodEnabled, True)
+                view.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
                 from PyQt5.QtGui import QGuiApplication
 
-                QGuiApplication.inputMethod().update(Qt.ImQueryAll)
+                if method := QGuiApplication.inputMethod():
+                    method.update(Qt.InputMethodQuery.ImQueryAll)
 
     def _on_zoom_gesture(self, factor, x, y):
         if self.receivers(self.controlWheel):

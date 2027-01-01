@@ -638,9 +638,9 @@ def test_restore_step_counts_new_cards(monkeypatch):
     """[MEM] 重建路径记账：原位重建的新卡必须累加计数。
 
     回归「重建渲染 6 张只记 3 张」（evidence-scout 实测）：缺口全部来自
-    「第 1.5 步原位重建」——\`_render_message_to_card\` 新建卡片写回
-    \`_batch_cards\`，但没有任何计数更新 → 计数低估 → 配额恒判「未超限」。
-    修复在重建成功后按实况对账（\`_recount_rendered_cards\`）。
+    「第 1.5 步原位重建」——`_render_message_to_card` 新建卡片写回
+    `_batch_cards`，但没有任何计数更新 → 计数低估 → 配额恒判「未超限」。
+    修复在重建成功后按实况对账（`_recount_rendered_cards`）。
     计数流验证：初始 3（上方 3 批）→ 重建 +1 = 4 → 上方批次卸载 -3 = 1。
     pre/post 自检：卸载后 recount，计数与实况一致。
     """
@@ -689,7 +689,7 @@ def test_restore_step_counts_new_cards(monkeypatch):
     win._batch_placeholders = {3: ph}
 
     def _fake_render(batch, batch_offset, anchor_layout_index):
-        # 模拟 \`_render_message_to_card\` 的产物：新卡片写回批次（已渲染态）
+        # 模拟 `_render_message_to_card` 的产物：新卡片写回批次（已渲染态）
         win._batch_cards[batch_offset] = [_FakeLazyCard(idx=batch_offset)]
 
     win.chat_layout.indexOf.return_value = 0

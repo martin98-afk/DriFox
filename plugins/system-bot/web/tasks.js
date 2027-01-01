@@ -226,8 +226,11 @@ function chooseBotReference(app, state, target, accept) {
   cancel.type = add.type = "button";
   cancel.className = add.className = "dri-action";
   cancel.onclick = () => dlg.close();
-  const conversations = [...state.bots, ...state.rooms].filter(t => t.id !== target);
-  for (const item of conversations) source.append(new Option(item.name, item.id));
+  const quotable = r => !r.aside && !r.progress && !r.activityOnly && !r.temporary && !r.delegated &&
+    r.who !== "System" && !r.who.startsWith("侧问 · ") && r.text?.trim();
+  const conversations = [...state.bots, ...state.rooms].filter(t => (t.chat || t.log || []).some(quotable))
+    .sort((a, b) => Number(b.id === target) - Number(a.id === target));
+  for (const item of conversations) source.append(new Option(item.id === target ? "当前对话 · " + item.name : item.name, item.id));
   const current = () => conversations.find(t => t.id === source.value);
   let entries = [];
   function pick() {
@@ -239,8 +242,7 @@ function chooseBotReference(app, state, target, accept) {
   }
   function load() {
     const item = current();
-    entries = (item?.chat || item?.log || []).filter(r => !r.aside && !r.progress && !r.activityOnly &&
-      r.who !== "System" && !r.who.startsWith("侧问 · ") && r.text?.trim()).reverse();
+    entries = (item?.chat || item?.log || []).filter(quotable).reverse();
     message.replaceChildren();
     for (const row of entries) message.append(new Option(row.who + " · " + row.text.slice(0, 64), row.id));
     message.disabled = !entries.length;
@@ -253,7 +255,7 @@ function chooseBotReference(app, state, target, accept) {
     const item = current(), row = entries[message.selectedIndex], text = preview.value.trim();
     if (!item || !row || !text) return;
     dlg.close();
-    accept({kind:item.members ? "room" : "bot", id:item.id, name:item.name, who:row.who, lineId:row.id, text});
+    accept({kind:item.members ? "room" : "bot", id:item.id, name:item.name, who:row.who, lineId:row.id, excerptOnly:true, text});
   };
   for (const [input, name] of [[source,"来源对话"], [message,"选择消息"], [preview,"引用文字，可编辑"]]) {
     input.setAttribute("aria-label", name);
@@ -261,7 +263,7 @@ function chooseBotReference(app, state, target, accept) {
   }
   if (!conversations.length) {
     source.disabled = true;
-    source.append(new Option("还没有其他对话", ""));
+    source.append(new Option("尚无可引用的消息", ""));
   }
   load();
   footer.append(cancel, add);

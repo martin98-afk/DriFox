@@ -267,10 +267,8 @@ class Pane(QWidget):
             self.refresh_style()
             self.sync()
             return
-        view = WebView(self if self.side else None)
-        if not self.side:
-            # 顶部头像可拖出到桌面，挂入布局前排除宿主的移动窗口手势。
-            view._exclude_title_drag = True
+        # 先标注手势边界，再挂入宿主，避免头像拖动和标题拖窗互相抢事件。
+        view = WebView(title_bar=True)
         self.view = view
         self.layout_box.addWidget(view, 1)
         view.setInputMethodPersistent(True)
@@ -626,7 +624,7 @@ class Sidebar(Pane):
             QTimer.singleShot(0, self.prefer_rail)
 
     def prefer_rail(self):
-        # 只有一个入口时给主对话让出空间。已配置团队，或用户主动展开过，就保持原布局。
+        # 主对话为默认入口。成员列表可随时展开，用户手动展开后保留原布局。
         if (
             self.c.fault
             or self.c.closed
@@ -636,7 +634,7 @@ class Sidebar(Pane):
             or self.panel is None
             or not self.isVisible()
             or self.panel.active_titlebar_list_id != "system-bot"
-            or len(self.c.store.targets) != 1
+            or self.c.current is not self.c.primary
         ):
             return
         window = self.panel.window()

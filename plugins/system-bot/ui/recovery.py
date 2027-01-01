@@ -16,6 +16,11 @@ LABELS = {
 }
 
 
+def blocked(job):
+    """普通澄清问题只需在原地答复。发生明确的文件读写失败才允许核对后重试。"""
+    return job.get("status") == "completed" and bool(job.get("needsInput") and job.get("attention"))
+
+
 def segment(target, job):
     log = lines(target)
     start = next((i for i, row in enumerate(log) if row["id"] == job.get("userId") and row["who"] == "User"), None)
@@ -63,7 +68,7 @@ def receipt(job, rows, user) -> dict:
         events.append(dict(at=job["endedAt"], status=status, label=LABELS.get(status, status)))
     events.sort(key=lambda e: e["at"])
     total = max(job.get("toolCalls") or 0, calls)
-    verified = LABELS.get(status) or str(status)
+    verified = job["attention"] if blocked(job) else LABELS.get(status) or str(status)
     note = verified
     if total:
         note += f"。已记录 {total} 次工具请求"
@@ -79,7 +84,7 @@ def receipt(job, rows, user) -> dict:
         files=f"原消息附件 {len(user.get('attachments') or [])} 个",
         evidenceLimited=total > calls,
         observedEvents=len(events),
-        canRetry=status in ISSUES and not job.get("dismissed"),
+        canRetry=(status in ISSUES or blocked(job)) and not job.get("dismissed"),
         result="\n".join(results)[-12000:],
     )
 

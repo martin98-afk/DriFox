@@ -179,3 +179,84 @@ def test_long_code_append_keeps_selection_and_rebuilds_after_replacement(qtbot):
     assert edit.toPlainText() == text + "tail"
     block.update_content({"code": "int x;\n", "lang": "cpp"})
     assert block._lang == "cpp" and edit.toPlainText().strip() == "int x;"
+
+
+def test_code_resize_only_remeasures_when_width_can_change_scrollbar(qapp, qtbot):
+    block = viewer.CodeBlockWidget("a = 1", "python")
+    qtbot.addWidget(block)
+    block.resize(540, 180)
+    block.show()
+    qtbot.waitUntil(lambda: not block._height_timer.isActive())
+    initial_height = block.text_edit.height()
+    block.resize(block.width(), block.height() + 40)
+    assert not block._height_timer.isActive()
+    block.resize(block.width() - 50, block.height())
+    assert block._height_timer.isActive()
+    qtbot.waitUntil(lambda: not block._height_timer.isActive())
+    block.update_content({"code": "x = 0\n" * 6 + "a" * 240, "lang": "python"})
+    qtbot.waitUntil(lambda: block.text_edit.height() > initial_height)
+    bar = block.text_edit.horizontalScrollBar()
+    assert bar is not None and bar.maximum() > 0
+    block.update_content({"code": "a = 1", "lang": "python"})
+    qtbot.waitUntil(lambda: block.text_edit.height() == initial_height)
+    assert bar.maximum() == 0
+
+
+@pytest.mark.parametrize("stage", ["build", "insert"])
+@pytest.mark.parametrize("action", ["cleanup", "replace", "restart"])
+def test_changing_document_during_a_paged_step_stops_old_blocks(qtbot, monkeypatch, stage, action):
+    from PyQt5.QtCore import QEvent, QObject
+
+    view = viewer.MarkdownBlockViewer()
+    qtbot.addWidget(view)
+    view._streaming = False
+    original = "旧内容\n```py\n1\n```\n"
+    updated = "新内容\n```py\n2\n```\n"
+    monkeypatch.setattr(view, "_PAGED_MIN_BLOCKS", 2)
+    monkeypatch.setattr(view, "_PAGED_MIN_CHARS", 1)
+    called = []
+
+    def switch():
+        if called:
+            return
+        called.append(True)
+        if action == "cleanup":
+            view.cleanup()
+        else:
+            view.set_markdown("新内容" if action == "replace" else updated)
+
+    class Watch(QObject):
+        def eventFilter(self, a0, a1):
+            if a1 is not None and a1.type() == QEvent.Type.ChildAdded:
+                switch()
+            return False
+
+    if stage == "build":
+        build = view._build_block_widget
+
+        def build_and_switch(block):
+            pending = build(block)
+            switch()
+            return pending
+
+        monkeypatch.setattr(view, "_build_block_widget", build_and_switch)
+    else:
+        watcher = Watch(view)
+        view._body_box.installEventFilter(watcher)
+
+    view.set_markdown(original)
+    assert view.paged_render_pending()
+    qtbot.waitUntil(lambda: bool(called) and not view.paged_render_pending())
+    expected = {"cleanup": 0, "replace": 1, "restart": 2}[action]
+    assert len(view._keys) == len(view._widgets) == expected
+    assert view._body_lay.count() == expected + 1
+    spacer = view._body_lay.itemAt(expected)
+    assert spacer is not None and spacer.spacerItem() is not None
+    for i, block in enumerate(view._widgets):
+        item = view._body_lay.itemAt(i)
+        assert item is not None and item.widget() is block
+    assert not view._page_timer.isActive()
+    if expected:
+        assert "新内容" in view._widgets[0].text()
+    if action == "restart":
+        assert view._widgets[1]._raw_code.strip() == "2"

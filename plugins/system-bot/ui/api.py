@@ -8,8 +8,8 @@ from itertools import chain
 
 from drifox_zero.sdk import use
 
-from . import activity, chat_schedule, delivery, hosttools, memory, model, presets, skills
-from .recovery import ISSUES, receipt, resume_plan, segment
+from . import activity, chat_schedule, delivery, hosttools, memory, model, presets, skills, speech
+from .recovery import ISSUES, blocked, receipt, resume_plan, segment
 from .services import Services, latest_matches
 from .store import line, lines, normalize, now, uid, write_json
 from .teamwork import direct_members
@@ -89,6 +89,7 @@ class Api(Services):
         state["selection"] = selection(self.c.current)
         state["skipApproval"] = self.c.skip_approval
         state["primaryId"] = self.c.primary["id"]
+        state["localSpeech"] = bool(speech.local_command())
         state["upcoming"] = [
             dict(id=t["id"], activityId=t.get("activityId") or t["id"], title=t.get("title"), nextAt=t.get("nextAt"))
             for t in self.data["schedules"]
@@ -342,6 +343,13 @@ class Api(Services):
             return dict(theme=p["theme"])
         if ch == "team.attention":
             return self.attention(p)
+        if ch == "team.activity.resolve":
+            job = next((j for j in activity.latest_jobs(self.data["jobs"], c.primary["id"]) if j["id"] == p["jobId"]), None)
+            if not job or job.get("status") != "completed" or not job.get("needsInput"):
+                raise ValueError("活动已更新，请查看最新进度。")
+            job.update(needsInput=False, resolved=True)
+            self._save_locked()
+            return True
         if ch == "team.recovery":
             return self.recovery(p)
         if ch == "team.fileWaits":
@@ -591,12 +599,13 @@ class Api(Services):
 
     def reports(self):
         targets = {t["id"]: t for t in self.c.store.targets}
+        pending = {j["id"] for j in activity.latest_jobs(self.data["jobs"], self.c.primary["id"]) if blocked(j)}
         for j in reversed(self.data["jobs"]):
             t = targets.get(j.get("targetId"))
             if not t or j.get("dismissed"):
                 continue
             status = j["status"]
-            if status in ISSUES:
+            if status in ISSUES or j["id"] in pending:
                 category = "issues"
             elif status == "running" and any(
                 turn.job is j and self.c.pending.get(slot) for slot, turn in self.c.running(t["id"]).items()
@@ -665,6 +674,8 @@ class Api(Services):
         if job.get("autoTeam"):
             members.extend(activity.helpers(target))
         report = receipt(job, rows, user)
+        if blocked(job) and not any(j is job for j in activity.latest_jobs(self.data["jobs"], self.c.primary["id"])):
+            report["canRetry"] = False
         needed = "members" in target and presets.missing_material(
             job.get("task") or user["text"], user.get("attachments"), user.get("references")
         )

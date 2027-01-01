@@ -14,6 +14,10 @@ _SENSITIVE = re.compile(
 )
 
 
+def preference(text):
+    return bool(_EXPLICIT.match(text) or _PREFERENCE.match(text))
+
+
 def suggestion(data, target, row):
     text = row["text"].strip()
     if (

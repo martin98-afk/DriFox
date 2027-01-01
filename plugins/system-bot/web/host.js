@@ -59,7 +59,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
     window.driRecolor?.();
   });
   on("error", notice);
-  on("saved", notice);
+  on("saved", message => notice(message, message.startsWith("已保存") ? 3400 : 8000));
   let revealFrame;
   function revealSelected() {
     // Switching between avatar and text rows changes the height of every preceding row.
@@ -209,12 +209,13 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
     if (!patches.length) return;
     for (const row of patches) {
       if (getSelection()?.activityId && row.activityId !== getSelection().activityId) continue;
-      if (!getSelection()?.activityId && row.temporary) continue;
+      if (!getSelection()?.activityId && (row.temporary || row.delegated)) continue;
       const wrap = byId("transcript").querySelector('[data-line-id="' + row.id.replace(/[^a-zA-Z0-9_-]/g, "") + '"]');
       const bubble = wrap?.querySelector(".bt-bubble");
       const body = bubble?.firstElementChild;
       if (!body) return render();
       const text = readable(row.text);
+      if (text && bubble.parentElement.hidden) bubble.parentElement.hidden = false;
       if (bubble._driText !== text) {
         const open = href => invoke("team.file.open", {kind:getSelection().kind, id, lineId:row.id, href}).catch(e => notice(e.message));
         window.driMarkdown(body, markdown(text, mentionMarkup, open));

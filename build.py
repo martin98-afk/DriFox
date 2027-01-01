@@ -155,6 +155,9 @@ _hidden_imports = [
     # 内置 Bot 的语音对话按需使用系统朗读和内存 WAV。
     "PyQt5.QtTextToSpeech",
     "wave",
+    # Bot 的办公文档和 macOS PDF 正文提取由动态加载的插件使用。
+    "xml.etree.ElementTree",
+    *(["Quartz.PDFKit"] if platform.system() == "Darwin" else []),
     *(["winpty", "winsound"] if platform.system() == "Windows" else ["pty", "termios"]),
     # 远程对话在独立设置页按需生成配对二维码。
     "segno",
@@ -336,6 +339,33 @@ def install_macos_servo(dist_path: str, prebuilt: Path) -> Path:
             libraries = [target / "lib" / dylib.name for dylib in libraries]
             _match_macos_servo_arch(host, libraries)
     return host
+
+
+def install_macos_bot_speech(dist_path: str) -> None:
+    """把离线听写随包交付。旧版构建机仍使用宿主语音服务。"""
+    compiler = "/usr/bin/xcrun"
+    sdk = subprocess.run([compiler, "--sdk", "macosx", "--show-sdk-version"], capture_output=True, text=True)
+    major = sdk.stdout.partition(".")[0].strip()
+    if sdk.returncode or not major.isdigit() or int(major) < 26:
+        print("[Build] 本机听写需 macOS 26 SDK，本次只提供已配置的语音服务。")
+        return
+    target = Path(dist_path + ".app") / "Contents" / "Helpers" / "drifox-bot-speech"
+    target.parent.mkdir(exist_ok=True)
+    source = Path(base_dir) / "native" / "bot-speech" / "main.swift"
+    arch = os.environ.get("PYINSTALLER_ARCH") or platform.machine()
+    arches = ["arm64", "x86_64"] if arch == "universal2" else [arch]
+    outputs = []
+    for cpu in arches:
+        output = target if len(arches) == 1 else target.with_suffix("." + cpu)
+        subprocess.run(
+            [compiler, "--sdk", "macosx", "swiftc", "-O", "-target", f"{cpu}-apple-macosx26.0",
+             str(source), "-o", str(output)], check=True,
+        )
+        outputs.append(output)
+    if len(outputs) > 1:
+        subprocess.run(["/usr/bin/lipo", "-create", *map(str, outputs), "-output", str(target)], check=True)
+        for output in outputs:
+            output.unlink()
 
 
 def _strip_macos_bundle(frameworks: Path) -> None:
@@ -596,6 +626,7 @@ if __name__ == "__main__":
         if sys.platform == "darwin":
             host = install_macos_servo(dist_final, Path(os.environ["DRIFOX_SERVO_HOST_PREBUILT"]).resolve())
             _strip_macos_bundle(Path(dist_final + ".app") / "Contents/Frameworks")
+            install_macos_bot_speech(dist_final)
             inject_macos_info_plist(dist_final)
             subprocess.run(
                 [sys.executable, str(Path(base_dir) / "tools/check_servo_render.py"), str(host)],

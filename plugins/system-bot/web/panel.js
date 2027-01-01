@@ -855,7 +855,7 @@
     };
     $("transcript").addEventListener("pointerup", touchTools);
     let noticeTimeout;
-    const notice = (value, duration = 0) => {
+    const notice = (value, duration = 5000) => {
       clearTimeout(noticeTimeout);
       if (value && duration) noticeTimeout = setTimeout(() => notice(""), duration);
       $("notice-text").textContent = value;
@@ -1060,8 +1060,7 @@
       if (stoppingBots.has(item.id)) return;
       const jobs = workingJobs(state, selected2);
       if (activity?.enabled() && jobs.length > 1) {
-        activity.show(true);
-        notice("请选择要停止的任务。", 2200);
+        activity.chooseStop(jobs);
         return;
       }
       if (!jobs.length) return;
@@ -1070,7 +1069,7 @@
       try {
         const results = await Promise.allSettled(jobs.map((job) => invoke("team.job.cancel", { jobId: job.id })));
         const errors = results.filter((result) => result.status === "rejected");
-        notice(errors.length ? "部分任务未确认停止，请重试：" + (errors[0].reason?.message || String(errors[0].reason)) : "已请求停止当前对话；已完成的文件修改不会撤销。");
+        notice(errors.length ? "部分任务未确认停止，请重试 " + (errors[0].reason?.message || String(errors[0].reason)) : "已请求停止，已完成的文件修改会保留。", 3600);
       } finally {
         try {
           await refresh();
@@ -1606,7 +1605,7 @@
           if (line.who === "User") {
             const wrap2 = el("div", "", "bt-urow"), bubble2 = el("div", "", "bt-ububble");
             wrap2.dataset.lineId = line.id;
-            wrap2.toggleAttribute("data-activity-message", Boolean(line.activityId));
+            wrap2.toggleAttribute("data-activity-message", Boolean(line.activityId || (activity.enabled() && line.delivery)));
             if (!freshConversation && !seenLines.has(line.jobId || line.id)) wrap2.dataset.btEnter = "new";
             if (line.noTools || line.switchedToChat) bubble2.append(el("small", line.switchedToChat ? "中途转为仅对话" : "仅对话", "dri-chat-stamp"));
             appendAttachments(bubble2, line);
@@ -1657,6 +1656,7 @@
           const wrap = el("div", "", "bt-group-msg"), author = bot(line.botId) || state.bots.find((b) => b.name === line.who);
           wrap.dataset.lineId = line.id;
           wrap.toggleAttribute("data-activity-message", Boolean(line.activityId));
+          wrap.toggleAttribute("data-delegated", Boolean(line.temporary || line.delegated));
           if (!freshConversation && !seenLines.has(line.jobId || line.id)) wrap.dataset.btEnter = "new";
           const nameLine = el("div", "", "bt-group-name");
           nameLine.style.color = inkTextOf(author);
@@ -1687,8 +1687,9 @@
           }
           if (line.toolEvents?.length) {
             wrap.insertBefore(toolRecord(line, expandedDetails), msg);
-            if (!line.text && !assigned) msg.hidden = true;
           }
+          // 保留流式写入的节点；首字出现前不绘制空气泡或操作栏。
+          if (!line.text && !assigned && (line.toolEvents?.length || line.activityId)) msg.hidden = true;
           if (line.reaction) bubble.append(reactionPill(line));
           if (line.status && !isWorkingStatus(line.status)) wrap.append(el("div", statuses[line.status] || line.status, "message-status" + (["error", "not_started", "needs_review"].includes(line.status) ? " message-error" : "")));
           activity.decorate(line, wrap);
@@ -3475,10 +3476,13 @@
     }), quote: () => textQuote.quote(), focus: () => $("content").focus(), send: () => $("send").requestSubmit(), move: delta => invoke("drifox.action", {button:"navigate",delta}),
     index: index => invoke("drifox.action", {button:"navigate",index}) } });
     window.connectDriFox({ app, shadow, icon, openRowMenu, sidebarSections, closeSettings, markdown, mentionMarkup, readable, transcriptNavigation, select: select2, refresh, render, invoke, contextAction, notice, getState: () => state, getSelection: () => selected2, ready: () => !booting && !closed, features, chatSearch, newChat, drawer });
+    app.querySelector(".bt-side-top")?.setAttribute("data-drifox-titlebar", "");
+    app.querySelector(".conversation-header")?.setAttribute("data-drifox-titlebar", "");
+    $("title").setAttribute("data-drifox-drag-title", "");
     if (!window.driSide) {
       activity = window.createBotActivity({
         app, $, el, icon, avatar, invoke, refresh, notice, getSelection: () => selected2, getState: () => state,
-        select: select2, edit: editBot, memory: b => features.memory(b), schedules: b => features.schedules(void 0, b.id),
+        select: select2, edit: editBot, memory: b => features.memory(b, {single:true}), schedules: b => features.schedules(void 0, b.id),
         modelPicker: pickers.chooseModel, settings: () => features.settings("general"), recover: id => features.recovery(id),
         find: () => chatSearch.find(), closeDetails, toggleDetailAvatar, closeDetailAvatar, avatarTrigger,
         savePreferences: patch => preferenceSaver.choose(patch)

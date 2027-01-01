@@ -3,10 +3,13 @@
 单实例守护 - 确保程序只运行一个实例
 重复启动时，通过 IPC 通知已有实例显示窗口
 """
+import hashlib
+import os
+import time
 from typing import Optional
 
 from loguru import logger
-from PyQt5.QtCore import QObject, QSharedMemory, pyqtSignal
+from PyQt5.QtCore import QDir, QLockFile, QObject, QSharedMemory, QTimer, pyqtSignal
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 
 
@@ -15,8 +18,8 @@ class SingleInstanceGuard(QObject):
     单实例守护，确保程序只运行一个实例。
 
     工作流程：
-    1. 首次启动：创建 QSharedMemory 标记 + 启动 QLocalServer 监听
-    2. 二次启动：QSharedMemory attach 成功 → 通过 QLocalSocket 发送 "show" 命令
+    1. 首次启动先持有进程锁，保留旧版共享内存标记，再启动 QLocalServer 监听
+    2. 二次启动通过 QLocalSocket 发送 "show" 命令
     3. 主实例收到命令 → 发出 show_requested 信号 → 窗口激活
 
     注意：必须在 QApplication 创建之后使用（依赖 QtNetwork）
@@ -27,6 +30,18 @@ class SingleInstanceGuard(QObject):
     def __init__(self, app_name: str = "Drifox"):
         super().__init__(parent=None)
         self._app_name = app_name
+        temp = QDir.tempPath()
+        short = "Drifox-" + hashlib.sha256(os.fsencode(app_name)).hexdigest()[:24]
+        self._lock_file = QLockFile(os.path.join(temp, short + ".lock"))
+        self._lock_file.setStaleLockTime(0)  # 桌面进程可以运行数天，存活期间不能按时长接管。
+        # 保留常规名称，兼容旧版。Unix 域套接字限制的是包含临时目录的总字节数。
+        self._server_name = f"{app_name}_SingleInstanceServer"
+        if os.name == "posix" and len(os.fsencode(os.path.join(temp, self._server_name))) > 100:
+            self._server_name = short
+            if len(os.fsencode(os.path.join(temp, short))) > 100:
+                self._server_name = f"/tmp/{short}-{os.getuid()}"
+        elif len(self._server_name) > 200:
+            self._server_name = short
         self._shared_memory: Optional[QSharedMemory] = None
         self._server: Optional[QLocalServer] = None
         self._is_first_instance = False
@@ -39,65 +54,52 @@ class SingleInstanceGuard(QObject):
             True: 当前实例是第一个实例，可以继续启动
             False: 已有实例在运行
         """
-        key = f"{self._app_name}_SingleInstance"
-        self._shared_memory = QSharedMemory(key)
-
-        if self._shared_memory.attach():
-            # 共享内存已存在 → 可能已有实例在运行
-            # 但需要验证该实例是否还活着（进程崩溃后共享内存不会自动清理）
-            if self._is_server_alive():
-                logger.info("检测到已有实例在运行")
-                self._is_first_instance = False
-                return False
-            else:
-                # 共享内存残留：前一个实例已崩溃或异常退出
-                logger.warning(
-                    "检测到残留的单实例锁（前一个实例可能已崩溃），"
-                    "将自动清理并重新获取"
-                )
-                self._shared_memory.detach()
-
-        # 创建共享内存（标记自己是第一个实例）
-        if self._shared_memory.create(1):
-            logger.info("单实例锁已获取，作为第一个实例启动")
-            self._is_first_instance = True
-            _register_current_guard(self)
-            self._start_local_server()
+        if self._is_first_instance:
             return True
 
-        # 创建失败：在 POSIX 系统（macOS/Linux）上，QSharedMemory::detach()
-        # 不会调用 shm_unlink()，命名共享内存段仍然存在。
-        # 此时尝试 attach 并"接管"这个残留锁。
-        if self._shared_memory.attach():
-            logger.info(
-                "单实例锁已接管（残留共享内存），作为第一个实例启动"
-            )
-            self._is_first_instance = True
-            _register_current_guard(self)
-            self._start_local_server()
-            return True
+        # 锁的归属不依赖通知服务是否已经监听，避免两个进程同时启动后台写入者。
+        locked = self._lock_file.tryLock(0)
+        if not locked and self._lock_file.error() == QLockFile.LockError.LockFailedError:
+            return False
+        if not locked:
+            logger.warning("临时目录无法加锁，使用共享内存检查单实例")
 
-        # 创建失败（极少情况：并发启动时的竞争）
-        logger.warning(f"单实例锁创建失败: {self._shared_memory.error()}")
-        return False
+        # 旧版没有文件锁，仍需检查它的共享内存和窗口通知服务。
+        marker = QSharedMemory(f"{self._app_name}_SingleInstance")
+        attached = marker.attach()
+        if not attached and not marker.create(1):
+            attached = marker.attach()
+        if attached and (not locked or self._is_server_alive()):
+            marker.detach()
+            if locked:
+                self._lock_file.unlock()
+            return False
+        if not locked and not marker.isAttached():
+            logger.warning(f"单实例锁创建失败: {marker.error()}")
+            return False
+
+        self._shared_memory = marker if marker.isAttached() else None
+        self._is_first_instance = True
+        _register_current_guard(self)
+        self._start_local_server()
+        return True
 
     def request_show_window(self) -> None:
         """向已有实例发送显示窗口请求，然后退出"""
-        server_name = f"{self._app_name}_SingleInstanceServer"
         socket = QLocalSocket()
-
-        socket.connectToServer(server_name)
-        if socket.waitForConnected(2000):
-            socket.write(b"show")
-            socket.waitForBytesWritten(1000)
-            socket.disconnectFromServer()
-            logger.info("已通知运行中的实例显示窗口")
-        else:
-            # 连接失败 → 服务器可能还没启动（罕见竞争），忽略
-            logger.warning(
-                f"无法连接到运行中的实例: {socket.errorString()}，"
-                f"将忽略本次启动"
-            )
+        # 重复启动的进程可能早于第一个进程的 listen 到达，仍在原两秒预算内重试。
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            socket.connectToServer(self._server_name)
+            if socket.waitForConnected(100):
+                socket.write(b"show")
+                socket.waitForBytesWritten(1000)
+                socket.disconnectFromServer()
+                logger.info("已通知运行中的实例显示窗口")
+                return
+            socket.abort()
+            time.sleep(0.025)
+        logger.warning(f"无法连接到运行中的实例: {socket.errorString()}")
 
     def _is_server_alive(self) -> bool:
         """
@@ -106,7 +108,7 @@ class SingleInstanceGuard(QObject):
         尝试连接 QLocalServer，如果连接成功说明进程确实在运行。
         如果连接失败（超时或拒绝），说明是残留锁。
         """
-        server_name = f"{self._app_name}_SingleInstanceServer"
+        server_name = self._server_name
         socket = QLocalSocket()
         socket.connectToServer(server_name)
         alive = socket.waitForConnected(1000)  # 1 秒超时
@@ -116,7 +118,7 @@ class SingleInstanceGuard(QObject):
 
     def _start_local_server(self) -> None:
         """启动本地服务器，监听其他实例的显示请求"""
-        server_name = f"{self._app_name}_SingleInstanceServer"
+        server_name = self._server_name
 
         # 移除可能残留的服务器（程序崩溃等场景）
         QLocalServer.removeServer(server_name)
@@ -131,34 +133,50 @@ class SingleInstanceGuard(QObject):
             )
 
     def _on_new_connection(self) -> None:
-        """处理新连接：读取命令并发出信号"""
-        socket = self._server.nextPendingConnection()
-        if not socket:
+        """只登记读取回调，主窗口不能等待另一个进程写入。"""
+        server = self._server
+        while server is not None and server is self._server and server.hasPendingConnections():
+            socket = server.nextPendingConnection()
+            if socket is None:
+                break
+            socket.disconnected.connect(socket.deleteLater)
+            socket.readyRead.connect(self._on_ready_read)
+            timeout = QTimer(socket)
+            timeout.setSingleShot(True)
+            timeout.timeout.connect(socket.abort)
+            timeout.start(1000)
+            self._read_request(socket)
+            if socket.state() == QLocalSocket.LocalSocketState.UnconnectedState:
+                socket.deleteLater()
+
+    def _on_ready_read(self) -> None:
+        socket = self.sender()
+        if isinstance(socket, QLocalSocket):
+            self._read_request(socket)
+
+    def _read_request(self, socket: QLocalSocket) -> None:
+        if self._server is None or socket.parent() is not self._server or socket.bytesAvailable() < 4:
             return
-
-        # 等待数据到达（最多 1 秒）
-        if socket.waitForReadyRead(1000):
-            data = socket.readAll().data().decode().strip()
-            if data == "show":
-                logger.info("收到其他实例的显示请求")
-                self.show_requested.emit()
-
+        command = socket.readAll().data().strip()
         socket.disconnectFromServer()
-        socket.deleteLater()
+        if command == b"show":
+            self.show_requested.emit()
 
     def cleanup(self) -> None:
-        """主动清理单实例资源"""
-        if self._server:
-            server_name = f"{self._app_name}_SingleInstanceServer"
+        """按监听、兼容标记、进程锁的顺序释放。重复清理不能影响新实例。"""
+        global _CURRENT_GUARD
+        if _CURRENT_GUARD is self:
+            _CURRENT_GUARD = None
+        if self._server is not None:
             self._server.close()
-            QLocalServer.removeServer(server_name)
+            self._server.deleteLater()
             self._server = None
-
-        if self._shared_memory and self._is_first_instance:
+        if self._shared_memory is not None:
             self._shared_memory.detach()
             self._shared_memory = None
-
-        logger.info("单实例资源已清理")
+        if self._lock_file.isLocked():
+            self._lock_file.unlock()
+        self._is_first_instance = False
 
 
 # 当前进程持有的守护实例（try_lock 成功时登记），供自重启前主动放锁

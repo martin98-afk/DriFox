@@ -2,11 +2,17 @@
 
 import io
 import json
+import os
+import platform
 import re
+import subprocess
+import sys
+import tempfile
 import time
 import uuid
 import wave
-from functools import partial
+from functools import cache, partial
+from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
 
@@ -17,6 +23,47 @@ from . import model
 
 ASR = "speech_recognition"
 VOICE_INPUT = "service.voice-input:transcribe"
+
+
+class SpeechError(ValueError):
+    """可直接展示给用户的固定提示，禁止透传服务端响应。"""
+
+
+@cache
+def local_command():
+    if sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0] or 0) < 26:
+        return ()
+    if getattr(sys, "frozen", False):
+        helper = Path(sys.executable).resolve().parents[1] / "Helpers" / "drifox-bot-speech"
+        if helper.is_file() and os.access(helper, os.X_OK):
+            return (str(helper),)
+        return ()
+    source = Path(__file__).resolve().parents[3] / "native" / "bot-speech" / "main.swift"
+    if source.is_file() and Path("/usr/bin/xcrun").is_file():
+        return ("/usr/bin/xcrun", "swift", str(source))
+    return ()
+
+
+def transcribe_local(wav):
+    """只在转写工作线程执行。失败时由用户决定是否换服务，绝不重发录音。"""
+    command = local_command()
+    if not command:
+        raise SpeechError("本机听写不可用，请在自定义里选择语音服务。")
+    try:
+        with tempfile.TemporaryDirectory(prefix="drifox-speech-") as directory:
+            path = Path(directory) / "speech.wav"
+            path.write_bytes(wav)
+            result = subprocess.run(
+                [*command, str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, timeout=45,
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SpeechError("本机听写未能完成，请重试或切换语音服务。") from exc
+    if result.returncode == 69:
+        raise SpeechError("本机没有当前语言的听写模型，请在系统设置中启用听写，或切换语音服务。")
+    if result.returncode:
+        raise SpeechError("本机听写不可用，请重试或切换语音服务。")
+    return {"text": result.stdout.decode("utf-8").strip()}
 
 
 def transcribe_http(request, cfg, wav):
@@ -36,12 +83,20 @@ def transcribe_http(request, cfg, wav):
     if cfg.get("API_KEY"):
         headers["Authorization"] = "Bearer " + cfg["API_KEY"]
     response = request(cfg["API_URL"], method="POST", headers=headers, data=body, timeout=60, max_bytes=1024**2)
-    if not response.get("ok") or not 200 <= response.get("status", 0) < 300 or response.get("truncated"):
-        raise ValueError("语音识别请求失败")
-    return json.loads(response["text"])
+    status = response.get("status", 0)
+    if status == 402:
+        raise SpeechError("语音服务拒绝了转写请求（HTTP 402），请检查服务额度或切换语音服务。")
+    if not response.get("ok") or not 200 <= status < 300 or response.get("truncated"):
+        raise SpeechError("语音识别请求失败，请检查服务配置和网络。")
+    result = json.loads(response["text"])
+    if isinstance(result, dict) and (result.get("base_resp") or {}).get("status_code") not in (0, None):
+        raise SpeechError("语音服务未完成转写，请检查服务配置或切换语音服务。")
+    return result
 
 
 def recognizer(parent):
+    if parent is not None and parent.c.data["prefs"].get("speechSource") != "service" and local_command():
+        return "Mac 本机听写 · 录音不上传", transcribe_local
     try:
         providers = [p for p in model.capability("provider.list")() or [] if p.get("capability_type") == ASR]
     except ValueError, RuntimeError:
@@ -149,6 +204,8 @@ def transcribe(recognize, data, results):
         result = recognize(data)
         text = str(result.get("text") or "").strip()
         results.put((text, "" if text else "未识别到文字，请再试一次。"))
+    except SpeechError as exc:
+        results.put(("", str(exc)))
     except Exception:
         results.put(("", "语音识别失败，请检查语音服务和网络。"))
 

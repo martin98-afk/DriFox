@@ -3,6 +3,7 @@
 import time
 from collections.abc import Iterator
 from copy import deepcopy
+from itertools import islice
 from queue import Empty
 from threading import Thread
 
@@ -43,6 +44,7 @@ class Controller(QObject):
     shutting_down = pyqtSignal()
     progress = pyqtSignal(str, object)
     aside_progress = pyqtSignal(dict)
+    materials_loaded = pyqtSignal(dict)
     error = pyqtSignal(str)
     action = pyqtSignal(dict)
     compact_changed = pyqtSignal(bool)
@@ -63,6 +65,7 @@ class Controller(QObject):
         self.reviews = {}
         self.pending = {}
         self.tool_previews = {}
+        self.materials = {}
         self.reading = False
         self.fault = ""
         self.closed = False
@@ -84,6 +87,30 @@ class Controller(QObject):
         activity.associate_legacy(self.primary, self.data["jobs"])
         self.api = Api(self)
         self.clock.start(5000)
+        self._restore_materials()
+
+    def _restore_materials(self):
+        from .turn import recent_materials
+
+        rows = islice(reversed(lines(self.primary)), 128)
+        recent = (r for r in rows if r.get("who") == "User" and r.get("activityId") and r.get("attachments"))
+        uploads = [(r["id"], deepcopy(r["attachments"][:4])) for r in islice(recent, 8)]
+        if not uploads:
+            return
+
+        def load():
+            restored = recent_materials(self.store.home, uploads)
+            try:
+                self.materials_loaded.emit(restored)
+            except RuntimeError:
+                pass  # 窗口可能在索引完成前关闭。
+
+        self.materials_loaded.connect(self._merge_materials)
+        Thread(target=load, daemon=True, name="bot-attachments").start()
+
+    def _merge_materials(self, restored):
+        if not self.closed:
+            self.materials = dict(list((restored | self.materials).items())[-8:])
 
     @property
     def primary(self):
@@ -96,7 +123,7 @@ class Controller(QObject):
         """主对话即时回执。不同活动独立执行，同一活动的补充在已有交付之后接续。"""
         if target is not self.primary or self.fault or self.closed or self.closing or not (text.strip() or files):
             raise ValueError(self.fault or "当前无法发送消息。")
-        job, user = activity.submission(target, self.data["jobs"], text, files, refs, client, no_tools, activity_id)
+        job, user = activity.submission(target, self.data["jobs"], text, files, refs, client, no_tools, activity_id, self.materials)
         lines(target).append(user)
         self.data["jobs"].append(job)
         # 可立即启动时由 start 在执行前持久化一次；排队的消息同样必须先落盘再确认。
@@ -347,7 +374,7 @@ class Controller(QObject):
         if (
             (submitted or (recovery and recovery["job"].get("autoTeam")))
             and not direct
-            and not no_tools
+            and (not no_tools or activity.WANTS_TEAM.search(text) or restore_helpers)
             and (len(participants) == 1 and (target.get("agentMode", "planner") == "planner" or restore_helpers))
         ):
             job["autoTeam"] = True
@@ -380,6 +407,8 @@ class Controller(QObject):
         turn = Turn(self.store.home, deepcopy(snapshot), history, participants, configs, job, aside)
         if recovery:
             turn.resume = deepcopy(recovery.get("plan"))
+        if submitted and suggestion(self.data, target, user):
+            turn.pending_memory = True
         # 只用于前台新发的对话。定时、恢复、重试均不继承。
         turn.interactive = bool(manual and not task and not recovery and not job.get("noTools"))
         slot = key if key not in self.active else job["id"]
@@ -505,6 +534,10 @@ class Controller(QObject):
                     changed_rows[args[0]["id"]] = None
                 elif event == "usage":
                     self.data["completions"].append(args[0])
+                elif event == "material":
+                    if len(self.materials) >= 8:
+                        self.materials.pop(next(iter(self.materials)))
+                    self.materials[turn.job["userId"]] = args[0]
                 elif event == "activity":
                     title, needs_input = args
                     if title and turn.job["id"] == turn.job["activityId"]:
@@ -632,6 +665,9 @@ class Controller(QObject):
                 break
             if not turn.job.get("activityId") or msg.get("runId") == turn.job["id"]:
                 close_pending(msg, status)
+        if status == "completed" and turn.job.get("activityId"):
+            replies = [r for r in lines(target) if r.get("runId") == turn.job["id"] and r.get("botId")]
+            activity.note_outcome(turn.job, replies)
         if status != "completed" and turn.job.get("activityId"):
             turn.job.pop("needsInput", None)
             for queued, user in list(self.queue):

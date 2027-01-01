@@ -1314,14 +1314,14 @@ const DriBotSettings = (() => {
       })));
     }
     async function recovery(jobId) {
-      const token = show2("任务恢复中心");
+      const token = show2(jobId ? "核对与恢复" : "任务恢复中心", {single:!!jobId, page:"about"});
       const view = await call("team.recovery", { action: "list", jobId });
       if (!isCurrent(token)) return;
-      info(view.note);
+      if (!jobId) info(view.note);
       if (!view.jobs.length) info("没有待核对或可恢复的任务。");
       for (const j of view.jobs) {
         const card2 = el("section", "", "feature-card"), status = el("p"), controls = el("div");
-        const outcome = {aborted:"已停止", interrupted:"已中断", error:"执行出错", failed:"失败"}[j.status] || j.status;
+        const outcome = j.needsInput ? "需要关注" : {aborted:"已停止", interrupted:"已中断", error:"执行出错", failed:"失败"}[j.status] || j.status;
         card2.append(el("strong", j.botName + " · " + outcome), el("p", j.task), el("small", j.error || ""), status, controls);
         body.append(card2);
         const refresh = safe(async () => {
@@ -1346,6 +1346,7 @@ const DriBotSettings = (() => {
             notice("已接回原任务，没有再次提交。");
           })));
           if (result.canRetry) for (const action of ["continue", "retry"]) {
+            if (action === "continue" && jobId && result.resumeCount == null) continue;
             if (action === "continue" && !result.canContinue) continue;
             const label = result.resumeMembers ? "仅请 " + result.resumeCount + " 位成员续答" :
               result.resumeCount === 0 ? "仅重新汇总" : result.resumeCount > 0 ?
@@ -1544,6 +1545,9 @@ const DriBotSettings = (() => {
       closeAnimation?.cancel();
       onLeave?.();
       selectRoute(page);
+      dialog.toggleAttribute("data-single", Boolean(options.single));
+      dialog.setAttribute("aria-label", options.single ? name : "DriFox Bot 设置");
+      close.setAttribute("aria-label", options.single ? "关闭" : "关闭设置");
       title.textContent = name;
       status.hidden = true;
       body.replaceChildren();
@@ -1571,7 +1575,11 @@ const DriBotSettings = (() => {
         dialog.close();
         return;
       }
-      closeAnimation = dialog.animate([{ opacity: 1, transform: "translateY(0) scale(1)", filter: "blur(0)" }, { opacity: 0, transform: "translateY(6px) scale(.975)", filter: "blur(3px)" }], { duration: 160, easing: "cubic-bezier(.4,0,1,1)", fill: "both" });
+      const center = dialog.hasAttribute("data-single") ? "translate(-50%, -50%) " : "";
+      closeAnimation = dialog.animate([
+        { opacity: 1, transform: center + "translateY(0) scale(1)", filter: "blur(0)" },
+        { opacity: 0, transform: center + "translateY(6px) scale(.975)", filter: "blur(3px)" }
+      ], { duration: 160, easing: "cubic-bezier(.4,0,1,1)", fill: "both" });
       closeAnimation.finished.then(() => {
         if (ticket !== revision) return;
         dialog.close();
@@ -2597,7 +2605,7 @@ const DriBotSettings = (() => {
       body.append(button3("导出统计 JSON", () => download("DriFox-Bot-usage.json", JSON.stringify(view, null, 2), "application/json")));
     }
     async function schedules(editing, botId, destination) {
-      const token = show2("定时任务", { page: "schedules" });
+      const token = show2("定时任务", { page: "schedules", single:!!botId });
       info("打开 Bot 后，请保持 DriFox 运行。定时任务只发送任务文本，工具调用仍需审批。");
       const editor = editing ? el("div", "", "dri-schedule-editor") : null;
       if (editor) body.append(editor);
@@ -2832,13 +2840,13 @@ const DriBotSettings = (() => {
       }
       anchor?.scrollIntoView({ block: "center", behavior: "instant" });
     }
-    async function memory(bot, { group = false } = {}) {
+    async function memory(bot, { group = false, single = false } = {}) {
       if (!bot?.id) {
         notice("请先保存机器人，再管理记忆。");
         return;
       }
       const target = group ? { roomId: bot.id } : { botId: bot.id };
-      const token = show2(bot.name + (group ? " · 群聊记忆" : " · 长期记忆"));
+      const token = show2(bot.name + (group ? " · 群聊记忆" : " · 长期记忆"), {single});
       const panel = el("section", "", "pi-memory-panel");
       body.append(panel);
       if (group) panel.append(el("p", "仅本群成员在此群聊中读取和更新这些记忆；不会自动写入其他群聊或私聊。历史上已保存到机器人或团队的条目不会被自动移动。", "feature-note"));
@@ -2857,7 +2865,12 @@ const DriBotSettings = (() => {
         entries.replaceChildren();
         for (const entry of view.entries) {
           const row3 = el("section", "", "feature-card");
-          row3.append(el("small", ({ team: "团队", group: "本群", own: "机器人" }[entry.scope] || "机器人") + (entry.topic ? " · " + entry.topic : "") + " · " + (entry.added || "")), el("p", entry.text));
+          const when = new Date(entry.added);
+          const date = Number.isFinite(when.getTime()) ? when.toLocaleString("zh-CN", {
+            year:"numeric", month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit"
+          }) : "";
+          const scopeName = { team: "团队", group: "本群", own: "当前助手" }[entry.scope] || "当前助手";
+          row3.append(el("small", [scopeName, entry.topic, date].filter(Boolean).join(" · ")), el("p", entry.text));
           if (entry.source) row3.append(el("small", "来源：" + entry.source));
           if (entry.evidence) {
             row3.append(el("p", "原话：" + entry.evidence, "feature-note"), button3("查看原话", async () => {
@@ -2887,8 +2900,16 @@ const DriBotSettings = (() => {
         if (view.summarizing) memoryTimer = setTimeout(() => draw().catch(() => {
         }), 1200);
       };
-      panel.append(summary, button3("重新生成摘要", () => draw(true)), entries, label("记忆范围", scope), label("主题", topic), text);
-      panel.append(button3("添加条目", async () => {
+      const advanced = single ? el("details", "", "dri-memory-edit") : panel;
+      const regenerate = button3("重新生成摘要", () => draw(true));
+      if (single) {
+        advanced.append(el("summary", "添加或调整记忆"));
+        panel.append(el("p", "在对话里说“记住”加上偏好，确认后就能在其他任务中使用。", "feature-note"), entries, advanced);
+      } else {
+        panel.append(summary, regenerate, entries);
+      }
+      advanced.append(label("记忆范围", scope), label("主题", topic), text);
+      advanced.append(button3("添加条目", async () => {
         await call("team.memory.add", { ...target, text: text.value, scope: scope.value, topic: topic.value || void 0 });
         text.value = "";
         await draw();
@@ -2898,6 +2919,7 @@ const DriBotSettings = (() => {
         text.value = "";
         await draw();
       }));
+      if (single) advanced.append(summary, regenerate);
       await draw();
     }
     async function backups() {

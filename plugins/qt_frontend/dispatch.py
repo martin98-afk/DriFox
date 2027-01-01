@@ -14,9 +14,17 @@ class _OwnerCleanup(QObject):
         self._callback = callback
         owner.destroyed.connect(self.run)
 
+    def cancel(self) -> bool:
+        """撤销未触发的清理。多次通知只能由第一个调用方接管。"""
+        return self.__dict__.pop("_callback", None) is not None
+
     @pyqtSlot()
     def run(self):
-        self._callback()
+        # 循环引用回收时，包装对象的字段可能先于 Qt 的 destroyed 信号清除。
+        # 调用前移除引用，回调里再次关窗也不会重复执行。
+        callback = self.__dict__.pop("_callback", None)
+        if callback is not None:
+            callback()
 
 
 class QtDispatcher(QObject):

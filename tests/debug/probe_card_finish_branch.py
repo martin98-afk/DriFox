@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""探针 v6：用户卡片 set_text / finish_streaming 的 4.2s 落在哪个分支（offscreen）
+r"""探针 v6：用户卡片 set_text / finish_streaming 的 4.2s 落在哪个分支（offscreen）
 
 v5 实测（probe_send_pipeline）：100k 字符 finish_streaming=176ms，500k=4175ms，
 而 update_content（含 viewer.set_text）只有 7.6ms。需要确认：

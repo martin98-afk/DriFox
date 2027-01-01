@@ -15,7 +15,7 @@ pytestmark = pytest.mark.perf
 def test_candidate_lookup(qtbot, monkeypatch):
     from plugins.qt_frontend.widgets.cards.settings import provider_edit_web_card as mod
 
-    card, _ = _provider_card(monkeypatch)
+    card = _provider_card(monkeypatch)
     qtbot.addWidget(card)
     names = [f"model-{i:04d}" for i in range(6000)]
     card._models = names[:2000]

@@ -1041,20 +1041,21 @@ const DriBotControls = (() => {
     let key = "";
     return { update(state, selection, { pending = false, liveProgress = () => "" } = {}) {
       const room = selection?.kind === "room" ? state.rooms.find((r) => r.id === selection.id) : null;
-      if (state.waiting?.includes(selection?.id)) {
+      if (state.waiting?.includes(selection?.id) && selection?.id !== state.primaryId) {
         node.remove();
         return;
       }
       const log = room?.log || state.bots.find(b => b.id === selection?.id)?.chat || [];
       const jobs = workingJobs(state, selection).flatMap(job => {
+        if (job.needsInput && job.activityId) return [];
         if (!job.persisted || !job.userId) return [job];
         const start = log.findLastIndex(row => row.id === job.userId);
         if (start < 0) return [job];
         const live = log.slice(start + 1).filter(row => (!job.activityId || row.runId === job.id) && row.progress && row.botId && !row.assignments);
         return live.length ? live.map(row => {
           const tool = row.toolEvents?.at(-1);
-          return {...job, botId:row.botId, progress:row.text || "…", currentTool:tool?.name,
-            currentToolStatus:tool?.status, activityPhase:row.kind === "plan" ? "planning" :
+          return {...job, botId:row.botId, progress:row.text, currentTool:tool?.name,
+            currentToolStatus:tool?.status, activityPhase:row.kind === "plan" && !job.activityId ? "planning" :
               row.kind === "summary" ? "summarizing" : ""};
         }) : [job];
       });
@@ -2278,6 +2279,7 @@ const DriBotControls = (() => {
     let tab = bot.avatar?.libraryId ? "library" : lookOf(bot).image ? "upload" : "bot", over = false, page = 0, libraryPage = 0, libraryData = null, libraryLoading = false, uploaded = null;
     let disposed = false, uploadEpoch = 0;
     const pageSize = 36;
+    page = Math.floor(Math.max(0, PICKER_SHAPES.indexOf(lookOf(bot).shape)) / pageSize);
     const shapeButtons = /* @__PURE__ */ new Map(), colorButtons = /* @__PURE__ */ new Map();
     function choose2(patch) {
       if (disposed) return;
@@ -2325,6 +2327,7 @@ const DriBotControls = (() => {
     reset.onclick = () => {
       choose2({ avatar: null, color: null });
       tab = "bot";
+      page = 0;
       draw();
     };
     top.append(tabs, reset);

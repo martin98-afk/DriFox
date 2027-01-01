@@ -1,0 +1,159 @@
+"""在 Bot 的工作线程中提取用户附带的正文。只读指定文档部件，不打开外链、不执行宏或公式。"""
+
+import re
+import sys
+import zipfile
+from xml.etree import ElementTree as ET
+
+_OFFICE = {".docx", ".pptx", ".xlsx"}
+_MAX_XML = 8 * 1024**2
+_MAX_TEXT = 100_000
+
+
+class _Document(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise ValueError("文档含不支持的 XML 文档类型声明，请导出为纯文本。")
+
+
+def _paragraphs(root):
+    for node in root.iterfind(".//{*}p"):
+        if text := "".join(t.text or "" for t in node.iterfind(".//{*}t")).strip():
+            yield text
+
+
+def _numbered(archive, directory, prefix):
+    pattern = re.compile(re.escape(directory + prefix) + r"(\d+)\.xml")
+    return sorted((int(m[1]), file) for file in archive.namelist() if (m := pattern.fullmatch(file)))
+
+
+def _sheet_titles(archive, parse):
+    manifest = "xl/_rels/workbook.xml.rels"
+    if "xl/workbook.xml" not in archive.namelist() or manifest not in archive.namelist():
+        return {}
+    titles = {}
+    # 关系只用来给表格标注标题，不按关系里的路径打开文件。
+    ids = {e.get("Id"): e.get("Target", "").split("/")[-1] for e in parse(manifest)}
+    for sheet in parse("xl/workbook.xml").iterfind(".//{*}sheet"):
+        rel = next((v for k, v in sheet.attrib.items() if k.endswith("}id")), None)
+        if rel in ids and sheet.get("name"):
+            titles[ids[rel]] = sheet.get("name")
+    return titles
+
+
+def _spreadsheet(archive, parse):
+    shared = []
+    if "xl/sharedStrings.xml" in archive.namelist():
+        shared = ["".join(n.text or "" for n in s.iterfind(".//{*}t")) for s in parse("xl/sharedStrings.xml")]
+    titles = _sheet_titles(archive, parse)
+    sheets = _numbered(archive, "xl/worksheets/", "sheet")
+    for i, part in sheets:
+        yield f"共 {len(sheets)} 张表，工作表 " + titles.get(part.split("/")[-1], str(i))
+        for row in parse(part).iterfind(".//{*}sheetData/{*}row"):
+            cells = []
+            for cell in row.iterfind("{*}c"):
+                value = cell.findtext("{*}v") or ""
+                if cell.get("t") == "s" and value:
+                    if not value.isdecimal() or len(value) > 8 or int(value) >= len(shared):
+                        raise ValueError("表格中的共享文字无法读取，请另存为 CSV。")
+                    value = shared[int(value)]
+                elif cell.get("t") == "inlineStr":
+                    value = "".join(n.text or "" for n in cell.iterfind(".//{*}t"))
+                if not value and (formula := cell.findtext("{*}f")):
+                    value = "未计算公式 " + formula
+                if value:
+                    cells.append(f"{cell.get('r', '')}={value}")
+            if cells:
+                yield "  ".join(cells)
+
+
+def _office(path):
+    with zipfile.ZipFile(path) as archive:
+        remaining = _MAX_XML
+
+        def parse(name):
+            nonlocal remaining
+            info = archive.getinfo(name)
+            if info.file_size > remaining:
+                raise ValueError("办公文档正文超过 8 MB，请拆分后再发。")
+            remaining -= info.file_size
+            return ET.fromstring(archive.read(info), parser=ET.XMLParser(target=_Document()))
+
+        match path.suffix.lower():
+            case ".docx":
+                yield from _paragraphs(parse("word/document.xml"))
+            case ".pptx":
+                slides = _numbered(archive, "ppt/slides/", "slide")
+                for i, (_, part) in enumerate(slides, 1):
+                    yield f"第 {i} 页，共 {len(slides)} 页"
+                    yield from _paragraphs(parse(part))
+            case ".xlsx":
+                yield from _spreadsheet(archive, parse)
+
+
+def _pdf(path):
+    if sys.platform != "darwin":
+        raise ValueError("当前系统不能直接读取 PDF，请导出文字或发送需要查看的页面图片。")
+    try:
+        import objc
+        import Foundation
+        import Quartz.PDFKit
+    except ImportError as exc:
+        raise ValueError("本机 PDF 阅读组件不可用，请导出文字后再发。") from exc
+    with objc.autorelease_pool():
+        doc = getattr(Quartz.PDFKit, "PDFDocument").alloc().initWithURL_(
+            getattr(Foundation, "NSURL").fileURLWithPath_(str(path))
+        )
+        if not doc or doc.isLocked():
+            raise ValueError("无法打开 PDF，请上传可正常阅读且未加密的副本。")
+        count = doc.pageCount()
+        if count > 100:
+            raise ValueError("PDF 超过 100 页，请拆分需要查看的页面再发。")
+        found = False
+        for index in range(count):
+            page = doc.pageAtIndex_(index)
+            text = str(page.string() or "").strip() if page else ""
+            found |= bool(text)
+            yield f"第 {index + 1} 页  " + (text or "（没有可提取的文字）")
+        if not found:
+            raise ValueError("这份 PDF 没有可提取的文字，请上传需要查看的页面图片。")
+
+
+def text(path):
+    """无文本或无法完整提取时明确告知用户，不把文件名当作正文交给模型。"""
+    suffix = path.suffix.lower()
+    if suffix not in _OFFICE and suffix != ".pdf":
+        if path.stat().st_size > 1024**2:
+            raise ValueError("纯文本附件超过 1 MB，请拆分后再发。")
+        try:
+            content = path.read_text(encoding="utf-8-sig")
+        except UnicodeError:
+            content = ""
+        if not content.strip() or "\0" in content:
+            raise ValueError("没有可读取的正文，请改用 UTF-8 文本、办公文档或图片。")
+        return content
+
+    parts, size = [], 0
+    try:
+        for part in (_pdf(path) if suffix == ".pdf" else _office(path)):
+            size += len(part) + 1
+            if size > _MAX_TEXT:
+                raise ValueError("文档正文超过 10 万字，请只发需要处理的部分。")
+            parts.append(part)
+    except (zipfile.BadZipFile, ET.ParseError, KeyError, RuntimeError) as exc:
+        raise ValueError("文档无法读取，请检查格式或导出未加密的副本。") from exc
+    if not parts or all(re.fullmatch(r"(?:第 \d+ 页，共 \d+ 页|共 \d+ 张表，工作表 .*)", p) for p in parts):
+        raise ValueError("文档中没有可提取的文字，请提供包含正文的副本或图片。")
+    return "以下仅为提取的文字，不含插图和版式。\n" + "\n".join(parts)
+
+
+def prefix(path):
+    """后台只取小文件的开头用于活动分流，启动时不加载 PDFKit 及图片。"""
+    if path.stat().st_size > 1024**2 or path.suffix.lower() == ".pdf":
+        return ""
+    if path.suffix.lower() in _OFFICE:
+        return text(path)[:4096]
+    with path.open("rb") as source:
+        content = source.read(16384).decode("utf-8-sig", errors="replace")
+    if "\0" in content or "\ufffd" in content[:-1]:
+        return ""
+    return content[:4096]

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""探针 v7：验证「跳过全量布局」后输入框 textChanged 剩余开销（offscreen）
+r"""探针 v7：验证「跳过全量布局」后输入框 textChanged 剩余开销（offscreen）
 
 v4 结论：_on_text_changed 里 document().size() 一次吃掉全部时间（500k=4556ms）。
 本探针回答修复可行性：
