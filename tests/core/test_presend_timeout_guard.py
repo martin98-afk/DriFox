@@ -35,7 +35,7 @@ def engine(monkeypatch):
 
 
 @pytest.mark.parametrize("action", ["cancel", "timeout"])
-def test_presend_interrupt_then_send_in_new_session(engine, monkeypatch, qapp, action):
+def test_presend_interrupt_then_send_in_new_session(engine, monkeypatch, qtbot, action):
     entered = _Signals()
     release = threading.Event()
     old_session = engine.get_current_session()
@@ -79,8 +79,8 @@ def test_presend_interrupt_then_send_in_new_session(engine, monkeypatch, qapp, a
         release.set()
         for worker in workers:
             assert worker._done.wait(5)
-        qapp.processEvents()
-    assert not engine._presend_workers
+        # _done 早于 finished 通知，必须等原引擎收到清理回调。
+        qtbot.waitUntil(lambda: not engine._presend_workers, timeout=5000)
     old_session.add_user_message.assert_not_called()
     assert not old_session.method_calls
 

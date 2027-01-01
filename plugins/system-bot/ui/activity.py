@@ -27,17 +27,40 @@ ASSISTANT = (
 )
 AUTO_PLAN = (
     "日常对话、简单任务和需要你亲自修改的工作直接用自然语言回复，无须输出计划或 JSON。"
+    "需要分工或等待用户输入时才输出下面的 JSON，不加代码围栏。"
+)
+FOLLOWUP_PLAN = (
+    "继续之前的工作、确认选项、修改、验证和日常聊天都直接自然回复，无需 JSON。"
+    "仅在有独立交付目标的新工作、需要分工或等待用户输入时才输出下面的 JSON。"
+    "独立的新工作设 newActivity 为 true，title 写简短具体的任务名，reply 中保留完整答复。"
+    "其他情况设为 false。不确定时继续原工作，不要问用户如何分组。"
+)
+TEAM_PLAN = (
     "复杂任务可交给助手独立取证和复核，避免重复执行操作。用户要求多人独立完成时，直接在 assignments 里分派。"
-    "系统会执行分派，不用调用工具查找助手。需要分工、等待用户输入或另起独立工作时才输出下面的 JSON，不加代码围栏。"
-    "主对话默认连续。用户发起独立的新工作时在对象中加入 newActivity 为 true 和简短标题。"
-    "同一件事的选择、澄清、修正和后续操作沿用原活动。不要把日常闲聊、简单问答登记为新工作。"
+    "系统会执行分派，不用调用工具查找助手。"
     "reply 面向用户，title 是简短活动标题，needsInput 仅在确实等待用户处理时为 true。"
     "助手只看到当前请求和分工，分派时补上必要的背景，避免带入无关对话。"
     "每位助手只分派一次，确需使用其他人结果时把上游成员 ID 加入 dependsOn，不得形成循环。"
-    '{"reply":"答复或分工说明","title":"活动标题","needsInput":false,'
-    '"assignments":[{"botId":"成员ID","task":"具体任务","dependsOn":[]}]}。'
+    '{"reply":"答复或分工说明","newActivity":false,"title":"活动标题","needsInput":false,"assignments":[]}。'
+    '分派时将 {"botId":"成员ID","task":"具体任务","dependsOn":[]} 放入 assignments 数组。'
     "等待用户时 assignments 为空。助手清单如下。"
 )
+
+
+def provisional(job):
+    """单次提交可调整活动归属，不允许模型重定向用户选中的工作。"""
+    return (
+        bool(job.get("activityId"))
+        and job.get("topicSource") == "automatic"
+        and job["activityId"] != job["id"]
+        and not job.get("dialogueScope")
+        and not job.get("recoveryOf")
+    )
+
+
+def plan_instructions(job):
+    return (FOLLOWUP_PLAN if provisional(job) else AUTO_PLAN) + TEAM_PLAN
+
 
 MAX_ACTIVE = 4
 ACTIVE = ("running", "queued")
@@ -375,6 +398,36 @@ def _return_to_answer(prior, target, text, materials):
 
 def submission(target, jobs, text, files, refs, client, no_tools, requested, materials=None):
     key = target["id"]
+    # 主对话的“回复”绑定同一助手的一条可见消息。只保存关系，预览由原消息生成。
+    # 选择器的可编辑摘录仍单独传递；二者不互相覆盖。
+    replies = [ref for ref in refs or () if ref.get("reply") is True]
+    source = None
+    if replies:
+        ref = replies[0]
+        if len(replies) != 1 or ref.get("id") != key or ref.get("excerptOnly"):
+            raise ValueError("回复目标已变化，请重新选择原消息。")
+        source = next((r for r in reversed(lines(target)) if r.get("id") == ref.get("lineId")), None)
+        if (
+            not source
+            or not source.get("activityId")
+            or source.get("aside")
+            or source.get("temporary")
+            or source.get("delegated")
+            or source.get("who") == "System"
+            or (source.get("who") != "User" and source.get("botId") != key)
+            or (requested and requested != source["activityId"])
+            or not any(
+                j.get("id") == source.get("runId")
+                and j.get("targetId") == key
+                and j.get("activityId") == source["activityId"]
+                and j.get("status") in ("completed", *ACTIVE)
+                and not j.get("scheduleCreated")
+                for j in jobs
+            )
+        ):
+            raise ValueError("找不到可以回复的原消息，请重新选择。")
+        requested = source["activityId"]
+        refs = [r for r in refs if r is not ref]
     if not requested and refs:
         # 引用的是同一位助手的消息时，用引用定位原活动；跨会话引用只发送选中的摘要。
         quoted = {r.get("lineId") for r in refs if r.get("id") == key and not r.get("excerptOnly")}
@@ -416,6 +469,8 @@ def submission(target, jobs, text, files, refs, client, no_tools, requested, mat
     )
     if client:
         user["id"] = client
+    if source:
+        user.update(replyTo=source["id"], replyRootMessageId=source.get("replyRootMessageId") or source["id"])
     job = dict(
         id=run,
         targetId=key,
@@ -485,28 +540,57 @@ def aside_history(target, jobs, text, requested, materials):
     return recall.relevant(current, text, COMMON_TERMS)
 
 
+def independent_result(job, history, reply):
+    """纯文本模型在交付后补归属。只看这一轮请求和答复共同引入、旧活动中未出现的主题。"""
+    if not provisional(job) or job.get("chatOnlyTurn") or not reply:
+        return False
+
+    def terms(text):
+        return {
+            word
+            for word in _terms(text) - COMMON_TERMS
+            if not word.isascii() or (len(word) >= 3 and not word.isdigit())
+        }
+
+    prompt = terms(job["task"][:512])
+    if len(prompt) < 5:
+        return False
+    result = terms(reply[:1500])
+    shared = prompt & result
+    if len(shared) < 3:
+        return False
+    # 只有同活动公开的问答参与判断，不使用其他聊天、思考或工具输出。
+    prior = terms(job.get("activityTitle", ""))
+    found = False
+    for row in history[:-1]:
+        if row.get("activityId") != job["activityId"]:
+            continue
+        if row.get("who") == "User" or row.get("botId") == job["targetId"]:
+            prior.update(terms(row["text"][:1500]))
+            found = True
+    # 新要求可以很长。只要成品仍在使用原方案的内容，就保留原活动。
+    return found and not (shared & prior) and len((prompt | result) & prior) < 2
+
+
 def label_work(job, target, data, title, needs_input, new_activity):
     """主模型只可为当前回合另起工作。用户点选的活动、审批及已经排队的依赖不能被改派。"""
     key = job["activityId"]
-    if (
-        title
-        and new_activity
-        and key != job["id"]
-        and job.get("topicSource") == "automatic"
-        and not job.get("dialogueScope")
-        and not job.get("recoveryOf")
-        and not job.get("toolCalls")
-        and not any(j.get("activityId") == key and j.get("status") == "queued" for j in data["jobs"])
-    ):
-        job["activityId"] = job["id"]
-        for row in lines(target):
-            if row.get("runId") == job["id"]:
-                row["activityId"] = job["id"]
+    if title and new_activity and provisional(job):
+        cards = [c for field in ("questions", "views") for c in data[field] if c.get("runId") == job["id"]]
+        queued = any(j.get("activityId") == key and j.get("status") == "queued" for j in data["jobs"])
+        if not queued and not any(c.get("status") == "pending" for c in cards):
+            job["activityId"] = job["id"]
+            for row in lines(target):
+                if row.get("runId") == job["id"]:
+                    row["activityId"] = job["id"]
+            for card in cards:
+                card["activityId"] = job["id"]
     if title and job["id"] == job["activityId"]:
         for entry in data["jobs"]:
             if entry.get("activityId") == job["id"] and entry.get("targetId") == target["id"]:
                 entry["activityTitle"] = title
-    job["needsInput"] = needs_input
+    if needs_input is not None:
+        job["needsInput"] = needs_input
     if title or needs_input:
         job.pop("chatOnlyTurn", None)
 

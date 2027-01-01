@@ -756,7 +756,9 @@ class Api(Services):
             if not resume:
                 context = [*context, original, *rows]
             prompt = "继续以下原任务。先核对已有结果，避免重复执行已完成的操作。\n" + prompt
-        recovery = dict(id=job["id"], root=root, job=job, task=job["task"], context=context, plan=resume)
+        recovery = dict(
+            id=job["id"], root=root, original=original, job=job, task=job["task"], context=context, plan=resume
+        )
         # 只有主助手在首个模型事件前失败，且用户明确选择了另一模型，才允许从错误行直接重试。
         previous = None
         if key := p.get("modelKey"):

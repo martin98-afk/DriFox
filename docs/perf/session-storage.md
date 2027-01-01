@@ -119,6 +119,17 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/core/test_history_
 - `project.json` 记录会话数、图片数、Git 文件数和跳过原因。按 Git 清单检查前 500 项，单文件必须小于 50 MiB。导出及导入界面均提示不完整的文件快照。每次解包使用独立暂存目录，重复导入不会清空上次未恢复的文件。
 - 导入结果分别报告已提交、另存副本、等待重试、失败和缺失的会话。已提交数量包含副本，等待重试项不计入成功数。
 
+### 切换到内存中的会话
+
+桌面从后端获取会话编号来定位目标，避免为取得下标而加载整份历史。后端核对下标和编号，按需重载目标正文，再确认该位置仍是同一个会话对象。目标不可读、被删除或换位时保持原会话，不迁移窗口订阅，也不广播切换成功。窗口会提示刷新重试，保留原来的消息、草稿和可恢复的流式展示。
+
+桌面与会话服务分别热更新时，旧执行进程只支持按下标切换。连接层会在调用旧接口之前重新核对列表。完整的重载后校验需要新版执行进程。
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/core/test_session_message_release.py tests/plugins/test_backend_process.py
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/ui/test_history_selection.py
+```
+
 ### 回归验证
 
 在仓库根目录运行以下命令。测试使用临时数据目录，覆盖独立 Python 进程交替写库、故障重试、归档中途更新、损坏文件、跨目录恢复图片和部分导入提示。

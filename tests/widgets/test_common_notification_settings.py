@@ -367,7 +367,7 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
 
     visual_checked = """return document.querySelector('[data-key="visual_preference"]').getAttribute('aria-checked')"""
     assert js(visual_checked) == "true"
-    assert js("return document.querySelectorAll('button.switch').length") == 9
+    assert js("return document.querySelectorAll('button.switch').length") == 10
     if sys.platform != "win32":
         assert js("return document.querySelectorAll('button.switch:disabled').length") == 2
     for key in (
@@ -375,6 +375,7 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
         "notify_enabled",
         "crash_notify",
         "single_instance",
+        "remember_desktop_state",
         "message_identity",
         "visual_preference",
         "qt_renderer",

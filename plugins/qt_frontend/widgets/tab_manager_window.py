@@ -2913,7 +2913,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """
         if getattr(self, "workbench_panel", None) is None:
             return
-        if persist:
+        if persist and (self._desktop_state is None or self._desktop_state.enabled):
             base_settings().ui_workbench_visible.value = visible
         scope = self._wb_scope_key()
         if scope:
@@ -6495,8 +6495,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 规则 4：拖拽把手属用户明确意图，松手落最终折叠态（值不变不写盘）
 
         _cfg = base_settings()
-        if panel is not None and _cfg.ui_sidebar_collapsed.value != panel._collapsed:
-            _cfg.ui_sidebar_collapsed.value = panel._collapsed
+        if panel is not None and (self._desktop_state is None or self._desktop_state.enabled):
+            if _cfg.ui_sidebar_collapsed.value != panel._collapsed:
+                _cfg.ui_sidebar_collapsed.value = panel._collapsed
         if panel is not None:
             self._remember_sidebar_collapsed(panel._collapsed)
         # ── #14 收尾：折叠/展开动画仍运行则跳过恢复，交 #4 动画 finally 统一恢复 ──
@@ -7151,9 +7152,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if not getattr(self, "_wb_startup_restored", False):
                 # 启动后首个会话：恢复上次持久化的展开/折叠偏好；之后新会话默认收起/展开
                 self._wb_startup_restored = True
-                cfg = base_settings()
-                self._wb_visible_by_scope.setdefault(sid, bool(cfg.ui_workbench_visible.value))
-                self._sidebar_collapsed_by_scope.setdefault(sid, bool(cfg.ui_sidebar_collapsed.value))
+                if self._desktop_state is None or self._desktop_state.enabled:
+                    cfg = base_settings()
+                    self._wb_visible_by_scope.setdefault(sid, bool(cfg.ui_workbench_visible.value))
+                    self._sidebar_collapsed_by_scope.setdefault(sid, bool(cfg.ui_sidebar_collapsed.value))
             prev_sid = self._current_view_session_id()
             if prev_sid == sid and getattr(view, "_pending_history_load", None):
                 _cancel_history_jump(view)
@@ -7929,11 +7931,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._tab_panel.set_active_index(-1)
             if not self._first_window_ready:
                 # 首屏先采用上次布局，历史正文在草稿初始化完成后加载。
+                scope = self._wb_scope_key()
+                collapsed = bool(base_settings().ui_sidebar_collapsed.value)
                 if self._desktop_state is not None:
-                    self._desktop_state.seed_layout(self._wb_scope_key())
-                self._sidebar_collapsed_by_scope.setdefault(
-                    self._wb_scope_key(), bool(base_settings().ui_sidebar_collapsed.value)
-                )
+                    self._desktop_state.seed_layout(scope)
+                    collapsed = self._desktop_state.sidebar_collapsed(collapsed)
+                self._sidebar_collapsed_by_scope.setdefault(scope, collapsed)
             with self._suppress_fade_activation():
                 self._apply_active_window_switch(window, -1)
             # 启动动画期间由 main 决定何时揭示主窗口。
@@ -8273,8 +8276,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def enable_desktop_state(self):
         from .desktop_state import DesktopState
 
-        if self._desktop_state is None:
-            self._desktop_state = DesktopState(self)
+        if getattr(self, "_desktop_state", None) is not None:
+            self._desktop_state.bind_settings()
+            return
+        self._desktop_state = DesktopState(self)
+        # 旧进程通过热更新首次得到状态记忆时，启动队列已经结束。
+        # 只接管当前现场，不重新布局、不创建草稿，也不跳转历史。
+        if self._first_window_ready and self._geometry_applied and self.get_current_window() is not None:
+            self._desktop_state.ready = True
+            self._desktop_state.save()
 
     def _do_save_geometry(self):
         if self._desktop_state is not None:

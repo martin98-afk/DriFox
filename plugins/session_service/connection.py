@@ -471,6 +471,19 @@ class SessionViews:
                 if not self.clients:
                     self._unwatch()
             return
+        if (
+            name == "switch_session"
+            and "expected_session_id" in kwargs
+            and not self.clients[token].get("checked_session_switch")
+        ):
+            # 旧执行进程只接受下标。沿用旧版的列表读取，在发命令前核对一次目标。
+            expected = kwargs.pop("expected_session_id")
+            index = args[0] if args else kwargs.get("index")
+            sessions = self.state(token, "sessions")
+            if not sessions or not isinstance(index, int) or not 0 <= index < len(sessions):
+                return False
+            if sessions[index].session_id != expected:
+                return False
         if name == "queue_message":
             settled, *payload = args
             return self._request("command", token, name, payload, kwargs, settled=settled)

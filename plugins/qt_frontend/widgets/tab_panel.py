@@ -3416,7 +3416,9 @@ class TabPanel(QWidget):
         self.sidebarToggled.emit(self._collapsed)
         # 规则 4：记忆用户手动终态（挤压自动折叠不落盘）
 
-        base_settings().ui_sidebar_collapsed.value = self._collapsed
+        cfg = base_settings()
+        if getattr(getattr(cfg, "remember_desktop_state", None), "value", True):
+            cfg.ui_sidebar_collapsed.value = self._collapsed
         # 会话级记忆：每个会话记住自己的侧栏折叠意图（对齐右侧工作台）
         try:
             from .tab_manager_window import TabManagerWindow

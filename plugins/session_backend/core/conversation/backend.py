@@ -4144,15 +4144,17 @@ class ChatBackend:
             return self._session_by_id(str(session_id))
         return self._session_manager.get_current_session()
 
-    def switch_session(self, index: int):
-        """切换会话"""
-        self._session_manager.switch_to_session(index)
+    def switch_session(self, index: int, *, expected_session_id: str | None = None) -> bool:
+        """切换成功后才变更窗口订阅并通知活动栏。"""
+        if not self._session_manager.switch_to_session(index, expected_session_id=expected_session_id):
+            return False
         session = self.get_current_session()
-        if session:
-            self._owned_session_ids.add(str(session.session_id or ""))
-            self._track_ui_session(session)
-            self.session_changed.emit(session.session_id)
-            self._publish_session_activity("changed", session)
+        if session is None:
+            return False
+        self._track_ui_session(session)
+        self.session_changed.emit(session.session_id)
+        self._publish_session_activity("changed", session)
+        return True
 
     def set_current_session(self, session: ChatSession):
         """设置当前会话"""

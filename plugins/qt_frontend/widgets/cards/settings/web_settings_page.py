@@ -246,6 +246,14 @@ class SettingsPageBridge(QObject):
         super().__init__(page)
         self._page = page
 
+    def _active(self) -> bool:
+        from PyQt5 import sip
+
+        # deleteLater 前旧文档仍可投递事件，桥接对象只服务于创建它的这一页。
+        return (
+            not sip.isdeleted(self) and not sip.isdeleted(self._page) and getattr(self._page, "_bridge", self) is self
+        )
+
     @pyqtSlot(result=str)
     def state(self) -> str:
         try:
@@ -256,11 +264,13 @@ class SettingsPageBridge(QObject):
 
     @pyqtSlot(str, str)
     def setValue(self, key: str, value: str) -> None:
-        self._page.apply_value(key, value)
+        if self._active():
+            self._page.apply_value(key, value)
 
     @pyqtSlot(str)
     def invoke(self, action: str) -> None:
-        self._page.run_action(action)
+        if self._active():
+            self._page.run_action(action)
 
     @pyqtSlot(str, result=str)
     def pluginIndex(self, key: str) -> str:
@@ -292,15 +302,14 @@ class SettingsPageBridge(QObject):
 
     @pyqtSlot(int)
     def reportHeight(self, height: int) -> None:
-        from PyQt5 import sip
-
-        if not sip.isdeleted(self._page):
+        if self._active():
             self._page.commit_height(height)
 
     @pyqtSlot(int)
     def setScrollTop(self, y: int) -> None:
         """内滚页面持续上报 scrollTop（切走重建后据此恢复）"""
-        self._page._inner_scroll_top = max(0, int(y))
+        if self._active():
+            self._page._inner_scroll_top = max(0, int(y))
 
     @pyqtSlot(bool)
     def setMenuOpen(self, opened: bool) -> None:
@@ -309,7 +318,8 @@ class SettingsPageBridge(QObject):
         转给外层会让 QScrollArea 滚动、ServoView 重绘，Servo 的弹出层随之
         被重置，表现为「滚一下下拉就没了」。菜单开着时页面不滚是可接受的。
         """
-        self._page.menu_open = bool(opened)
+        if self._active():
+            self._page.menu_open = bool(opened)
 
     @pyqtSlot(float, result=str)
     def menuSpace(self, inner_height: float) -> str:
@@ -330,6 +340,7 @@ class SettingsWebPage(QWidget):
     _CHANNEL_OBJECT = "settings"
     _CONNECT_FUNCTION = "connectSettings"
     _VIEW_RETENTION_MS = 8000
+    _FIRST_CONTENT_MS = 2000
     _viewport_scroll = False
 
     def __init__(
@@ -381,7 +392,9 @@ class SettingsWebPage(QWidget):
         self._placeholder_height = 0
         self._placeholder_timer = QTimer(self)
         self._placeholder_timer.setSingleShot(True)
-        self._placeholder_timer.timeout.connect(self._finish_placeholder)
+        self._placeholder_timer.timeout.connect(self._on_placeholder_timeout)
+        self._load_retried = False
+        self._load_stalled = False
         self._resume_until = 0.0
         self._watched_scroll_area: QAbstractScrollArea | None = None
         self._suspend_timer = QTimer(self)
@@ -433,8 +446,10 @@ class SettingsWebPage(QWidget):
         self._view.installEventFilter(self._wheel_forwarder)
         install_web_title_bar(self._view)
 
-        self._channel = QWebChannel(self)
+        # 通道、传输和桥与本次视图一起回收，外层设置页可能在整个进程内复用。
+        self._channel = QWebChannel(self._view)
         self._bridge = SettingsPageBridge(self)
+        self._bridge.setParent(self._channel)
         self._channel.registerObject(self._CHANNEL_OBJECT, self._bridge)
         self._transport = LocalDocumentTransport(self._view, self._channel, self._CONNECT_FUNCTION)
         self._view.loadFinished.connect(self._on_load_finished)
@@ -444,10 +459,32 @@ class SettingsWebPage(QWidget):
         if self._content_height and self.sender() is self._view:
             self._finish_placeholder()
 
+    def _on_placeholder_timeout(self) -> None:
+        if self._content_height:
+            # 网页已量高但没有新帧时，保留原来的 500ms 撤占位兜底。
+            self._finish_placeholder()
+            return
+        if not self._waiting_for_content or self._view is None or not self.isVisible():
+            return
+        if self._load_retried:
+            self._load_stalled = True
+            self.update()
+            return
+        if self._loading:
+            # 仅重建未完成载入的本地文档。已经可交互的页面不能重置输入和展开状态。
+            self._suspend_view()
+            self._load_retried = True
+            self._resume_view()
+        else:
+            self._load_retried = True
+            self._placeholder_timer.start(self._FIRST_CONTENT_MS)
+            self._request_height()
+
     def _finish_placeholder(self) -> None:
         if self._waiting_for_content and self._view is not None:
             self._placeholder_timer.stop()
             self._waiting_for_content = False
+            self._load_stalled = False
             self._view.framePresented.disconnect(self._on_initial_frame)
             self.update()
 
@@ -462,7 +499,8 @@ class SettingsWebPage(QWidget):
         # 骨架不表示空页，直接说明正在加载；文字仍走原来的首帧交接。
         ink.setAlpha(170)
         painter.setPen(ink)
-        painter.drawText(QRect(16, 0, self.width() - 32, 30), Qt.AlignLeft | Qt.AlignVCenter, "正在加载设置…")
+        status = "设置页暂未响应，切换页面后可重试" if self._load_stalled else "正在加载设置…"
+        painter.drawText(QRect(16, 0, self.width() - 32, 30), Qt.AlignLeft | Qt.AlignVCenter, status)
         painter.setPen(Qt.NoPen)
         for i, y in enumerate((34, 114, 194)):
             ink.setAlpha(13)
@@ -485,25 +523,35 @@ class SettingsWebPage(QWidget):
             return
         self._suspend_timer.stop()
         self._placeholder_timer.stop()
+        self._height_timer.stop()
+        self._menu_space_timer.stop()
+        self._waiting_for_content = False
+        self._load_retried = False
+        self._load_stalled = False
+        self.menu_open = False
         self._suspended = True
         self._loading = False
         self._pending_load = False
-        self._placeholder_height = self._committed_height
+        self._placeholder_height = self._committed_height or self._placeholder_height
         self._committed_height = 0
         self._content_height = 0
         self._deferred_height = None
-        # 记住滚动位置：外层滚动条现取；内滚 scrollTop 由 JS scroll 事件持续上报
+        # 上次滚动位置尚未交给新文档时，重试不能用占位页的零位置覆盖它。
         area = self._outer_area()
-        if area is not None:
+        if area is not None and self._scroll_restore is None:
             self._saved_scroll = area.verticalScrollBar().value()
-        self._saved_inner_scroll = self._inner_scroll_top
+        self._saved_inner_scroll = self._inner_scroll_top or self._saved_inner_scroll
         view = self._view
+        channel, transport = self._channel, self._transport
         self._view = None
         self._transport = None
         self._bridge = None
         self._channel = None
         self._wheel_forwarder = None
         try:
+            if channel is not None and transport is not None:
+                channel.disconnectFrom(transport)
+            view.shutdownRenderer()
             view.setParent(None)
             view.deleteLater()
         except RuntimeError:
@@ -560,6 +608,11 @@ class SettingsWebPage(QWidget):
             page_rect = QRect(self.mapTo(viewport, QPoint(0, 0)), self.size())
             visible = page_rect.intersects(viewport.rect())
         view.setFramesPaused(not visible)
+        if self._waiting_for_content and not self._content_height:
+            if not visible:
+                self._placeholder_timer.stop()
+            elif not self._load_stalled and not self._placeholder_timer.isActive():
+                self._placeholder_timer.start(self._FIRST_CONTENT_MS)
 
     def _run_js(self, script: str) -> None:
         """执行页面脚本（view 已销毁时静默跳过）"""
@@ -634,6 +687,8 @@ class SettingsWebPage(QWidget):
         return _document(self._schema)
 
     def _on_load_finished(self, ok: bool) -> None:
+        if self._view is None or self.sender() is not self._view:
+            return
         self._loading = False
         if self._saved_inner_scroll and self._view is not None:
             # 内滚页面：重建后恢复到切走时的 scrollTop
@@ -1099,7 +1154,9 @@ class SettingsWebPage(QWidget):
         super().hideEvent(event)
         self._search_target = ""
         self._sync_render_visibility()
-        if not self._suspended:
+        if self._load_stalled:
+            self._suspend_view()
+        elif not self._suspended:
             self._suspend_timer.start()
 
     def resizeEvent(self, event):  # noqa: N802 - Qt 回调

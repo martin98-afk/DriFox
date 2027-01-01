@@ -174,3 +174,84 @@ def test_deleted_session_falls_back_and_temp_session_never_persists(desktop, mon
     assert storage["desktop_window"]["workbench_visible"]
     assert not storage["desktop_window"]["sidebar_collapsed"]
     win._draft_window = None
+
+
+def test_live_upgrade_captures_visible_history_without_replaying_startup(desktop, qtbot, monkeypatch):
+    storage, _ = desktop
+    monkeypatch.setattr(TabManagerWindow, "_instance", None)
+    win = TabManagerWindow.create_instance()
+    qtbot.addWidget(win)
+    win.show()
+    win.setGeometry(32, 54, 684, 478)
+    win._first_window_ready = True
+    view = SimpleNamespace(
+        _current_session_id="opened",
+        _displayed_session_id="opened",
+        _is_new_chat_draft=True,
+        _is_temp_scope=False,
+    )
+    monkeypatch.setattr(win, "get_current_window", lambda: view)
+    storage["desktop_window"] = {"session_id": "old", "rect": [0, 0, 640, 480]}
+    win._sidebar_collapsed_by_scope["opened"] = True
+    win.enable_desktop_state()
+    state = win._desktop_state
+    win.enable_desktop_state()
+    assert state is win._desktop_state and state.ready
+    assert win.geometry() == QRect(32, 54, 684, 478)
+    assert storage["desktop_window"]["rect"] == [32, 54, 684, 478]
+    assert storage["desktop_window"]["session_id"] == "opened"
+    assert storage["desktop_window"]["sidebar_collapsed"]
+
+
+def test_disable_cancels_pending_saves_and_reenable_captures_current_view(desktop, monkeypatch):
+    storage, launch = desktop
+    item = desktop_state.base_settings().remember_desktop_state
+    monkeypatch.setattr(item, "value", True)
+    window = launch()
+    view = SimpleNamespace(_current_session_id="first", _is_new_chat_draft=False, _is_temp_scope=False)
+    monkeypatch.setattr(window, "get_current_window", lambda: view)
+    state = window._desktop_state
+    state.ready = True
+    state.save()
+    assert storage["desktop_window"]["session_id"] == "first"
+    window.resize(672, 469)
+    assert state.timer.isActive()
+    item.value = False
+    assert not state.timer.isActive()
+    assert storage["desktop_window"] == {}
+    view._current_session_id = "second"
+    window.setGeometry(25, 30, 641, 500)
+    window.activeTabChanged.emit(-1)
+    window._do_save_geometry()
+    assert not state.timer.isActive()
+    assert storage["desktop_window"] == {}
+    item.value = True
+    assert storage["desktop_window"]["session_id"] == "second"
+    assert storage["desktop_window"]["rect"] == [25, 30, 641, 500]
+
+
+def test_disabled_ignores_saved_session_geometry_and_old_sidebar_preferences(desktop, monkeypatch):
+    storage, launch = desktop
+    cfg = desktop_state.base_settings()
+    monkeypatch.setattr(cfg.remember_desktop_state, "value", False)
+    monkeypatch.setattr(cfg.ui_sidebar_collapsed, "value", True)
+    monkeypatch.setattr(cfg.ui_workbench_visible, "value", True)
+    storage["desktop_window"] = {
+        "rect": [31, 48, 664, 477],
+        "maximized": True,
+        "sidebar_collapsed": True,
+        "workbench_visible": True,
+        "session_id": "previous",
+    }
+    window = launch()
+    window.complete_construction()
+    assert window.geometry() != QRect(31, 48, 664, 477)
+    assert not window.isMaximized() and not window._tab_panel._collapsed
+    assert not window.is_workbench_visible()
+    view = SimpleNamespace(_create_new_session=Mock(), _is_temp_scope=False)
+    window._draft_window = view
+    window._desktop_state.open_initial_session(view)
+    view._create_new_session.assert_called_once_with(defer_session_start_hook=True)
+    window._draft_window = None
+    window.close()
+    assert storage["desktop_window"] == {}

@@ -401,6 +401,7 @@ def open_client(scope, action, refresh):
         delta_replay=True,
         scoped_events=True,
         context_usage_by_id=True,
+        checked_session_switch=True,
         snapshot=snapshot,
         exchange=exchange,
         request=request,

@@ -713,18 +713,22 @@ class SessionManager:
             if removed < to_remove and removed < len(candidates):
                 session_index = {s.session_id: i for i, s in enumerate(self.sessions)}
 
-
-    def switch_to_session(self, index: int):
-        if 0 <= index < len(self.sessions):
-            self.current_index = index
-            # 更新访问时间
-            session = self.sessions[index]
-            self._touch_session(session.session_id)
-            # 消息体可能已被释放，切换后立即重载（实测 22-56ms）
-            session.ensure_messages()
-            # 如果超过最大缓存数，淘汰最久未访问的非当前会话
-            self._evict_if_needed()
-            self._release_stale_messages()
+    def switch_to_session(self, index: int, *, expected_session_id: str | None = None) -> bool:
+        """目标仍在原位置、正文就绪后才交接当前会话。失败可原地重试。"""
+        if not 0 <= index < len(self.sessions):
+            return False
+        session = self.sessions[index]
+        if expected_session_id is not None and session.session_id != expected_session_id:
+            return False
+        session.ensure_messages()
+        # 重载期间可能发生删除、换位或同 ID 重建。不能把原索引上的另一个对象设为当前。
+        if session.messages_released or index >= len(self.sessions) or self.sessions[index] is not session:
+            return False
+        self.current_index = index
+        self._touch_session(session.session_id)
+        self._evict_if_needed()
+        self._release_stale_messages()
+        return True
 
     def get_session_names(self) -> List[str]:
         return [s.name for s in self.sessions]

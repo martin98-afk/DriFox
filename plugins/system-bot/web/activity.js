@@ -1,7 +1,7 @@
 // 主对话是所有活动的时间线。切换活动只改变视图和下一次发送的归属。
 window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh, notice, getSelection,
   select, getState, edit, memory, schedules, modelPicker, settings, recover, find, closeDetails,
-  toggleDetailAvatar, closeDetailAvatar, avatarTrigger, savePreferences}) {
+  toggleDetailAvatar, closeDetailAvatar, avatarTrigger, savePreferences, clearMessageReply}) {
   const panel = el("aside", "", "dri-activity");
   panel.id = "dri-activity";
   panel.setAttribute("aria-label", "助手详情");
@@ -126,7 +126,7 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
   const focused = () => enabled() && getSelection()?.activityId || "";
   const small = () => window.innerWidth < 676;
   let main = false, tab = "活动", signature = "", portrait = "", lastFocus = "", limit = 8;
-  const groups = new Map(), leading = new Set(), topics = new WeakMap(), replaced = new Set();
+  const groups = new Map(), messageIndex = new Map(), leading = new Set(), topics = new WeakMap(), replaced = new Set();
   let drag, pulse, recentFirst = false, hideScheduled = false, detailFiles = false;
   let replyId = "";
   const replyBar = el("div", "", "dri-reply-target");
@@ -137,6 +137,7 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
     replyBar.hidden = !group;
     replyBar.replaceChildren();
     if (group) {
+      clearMessageReply();
       const cancel = action("取消回复活动", "CloseIcon", () => replyTo(""));
       replyBar.append(icon("ReplyIcon"), el("span", "回复 " + group.title), cancel);
       if (small()) show(false);
@@ -360,11 +361,16 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
       summary += (summary ? " " : "") + line;
       if (summary.length >= 100) break;
     }
-    const value = (summary || (lines[0]?.startsWith("|") ? "表格 · " + lines[0].split("|").filter(Boolean).join("、") :
+    const value = (summary || (lines[0]?.startsWith("|") ? "表格 · " + lines[0].split("|").map(cell => cell.trim()).filter(Boolean).join("、") :
         /^(?:\x60{3}|~{3})/.test(raw) ? "查看代码" : raw))
       .replace(/!?\[([^\]]*)\]\([^)]+\)/g, "$1").replace(/^#{1,6}\s+/,"")
       .replace(/[\x60*]|__/g, "").replace(/\s+/g," ").trim();
-    return value.length > 86 ? value.slice(0, 85) + "…" : value;
+    const chars = Array.from(value);
+    return chars.length > 86 ? chars.slice(0, 85).join("") + "…" : value;
+  }
+  function messagePreview(original) {
+    if (!original) return "原消息已不可用";
+    return clean(original.text) || original.attachments?.[0]?.name || "查看原消息";
   }
   const labels = {open:"进行中", scheduled:"已计划", running:"处理中", queued:"等待前一项完成", stopped:"已停止", completed:"已完成",
     waiting:"需要关注", interrupted:"已中断", error:"执行出错", failed:"失败", cancelled:"已取消", blocked:"受阻"};
@@ -377,6 +383,7 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
   const delegated = row => row.temporary || row.delegated;
   function index(item) {
     groups.clear();
+    messageIndex.clear();
     leading.clear();
     replaced.clear();
     const byRun = new Map(), byUser = new Map();
@@ -398,6 +405,10 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
       const run = row.runId ? byRun.get(row.runId) : previous;
       if (!run) continue;
       topics.set(row, run.id);
+      if (row.id && !row.aside && !delegated(row) && (row.who === "User" || row.botId === item.id)
+          && !run.job.scheduleCreated && (run.job.status === "completed" || live(run.job))) {
+        messageIndex.set(row.id, row);
+      }
       if (!run.hasReply && row.who !== "User" && row.who !== "System" && !delegated(row)) {
         run.hasReply = true;
         if (lastTopic !== run.id && !run.job.chatOnlyTurn) leading.add(row.id);
@@ -862,7 +873,7 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
       }
     }
   }
-  return {enabled, focused, replyId:() => replyId, clearReply:() => replyTo(""), update, decorate, show, chooseStop, previewSchedule, toggle:() => show(panel.hidden),
+  return {enabled, focused, messagePreview, original:id => messageIndex.get(id), replyId:() => replyId, clearReply:() => replyTo(""), update, decorate, show, chooseStop, previewSchedule, toggle:() => show(panel.hidden),
     visible: row => !enabled() || (focused() ? (row.activityId || topics.get(row)) === focused() : !delegated(row) && !replaced.has(row.runId)),
     dispose() {
       clearTimeout(pulse);

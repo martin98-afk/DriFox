@@ -1618,6 +1618,21 @@
             wrap2.toggleAttribute("data-activity-message", Boolean(line.activityId || (activity.enabled() && line.delivery)));
             if (!freshConversation && !seenLines.has(line.jobId || line.id)) wrap2.dataset.btEnter = "new";
             if (line.noTools || line.switchedToChat) bubble2.append(el("small", line.switchedToChat ? "中途转为仅对话" : "仅对话", "dri-chat-stamp"));
+            if (line.replyTo && activity.enabled()) {
+              const original = activity.original(line.replyTo);
+              const label = activity.messagePreview(original);
+              const quote = el("button", label, "dri-message-reply");
+              quote.type = "button";
+              quote.disabled = !original;
+              quote.title = original ? "查看原消息" : label;
+              quote.dataset.replyTo = line.replyTo;
+              quote.onclick = () => {
+                const node = pages.locate(line.replyTo);
+                if (node) transcriptNavigation.reveal(node);
+                else notice("原消息已不可用。");
+              };
+              bubble2.append(quote);
+            }
             appendAttachments(bubble2, line);
             for (const [index, ref] of (line.references || []).entries()) {
               if (!ref.text) continue;
@@ -2980,7 +2995,21 @@
         }
         react.setAttribute("aria-expanded", "false");
       };
-      reply.onclick = () => insertQuote($("content"), text);
+      reply.onclick = () => {
+        const original = activity?.enabled() && activity.original(line?.id);
+        if (!original) return insertQuote($("content"), text);
+        if (activity.replyId()) activity.clearReply();
+        if (referencesDraft.length >= 5 && !referencesDraft.some(r => r.reply)) {
+          return notice("最多引用 5 条消息。");
+        }
+        clearMessageReply();
+        const excerpt = activity.messagePreview(original);
+        const preview = Array.from(excerpt).slice(0, 40).join("");
+        referencesDraft.push({id:selected2.id, lineId:original.id, who:original.who, reply:true,
+          name:"回复 · " + preview + (preview.length < excerpt.length ? "…" : "")});
+        renderDraft();
+        $("content").focus({preventScroll:true});
+      };
       return row4;
     }
     function closeDetails() {
@@ -3125,6 +3154,11 @@
       const task = fromDraft ? {prompt} : null;
       features.schedules(task, void 0, selected2).catch(error => notice(error.message));
     };
+    function clearMessageReply() {
+      if (!referencesDraft.some(r => r.reply)) return;
+      referencesDraft = referencesDraft.filter(r => !r.reply);
+      renderDraft();
+    }
     function renderDraft() {
       const box2 = $("attachments-draft");
       box2.replaceChildren();
@@ -3139,7 +3173,11 @@
         const chip = el("button", value.name, "draft-chip dri-reference-chip");
         chip.append(icon("CloseIcon"));
         chip.setAttribute("aria-label", "移除引用 " + value.name);
-        chip.title = value.who + " · " + value.text;
+        chip.title = value.reply ? value.name : value.who + " · " + value.text;
+        if (value.reply) {
+          chip.dataset.replyTo = value.lineId;
+          chip.setAttribute("aria-label", "取消" + value.name);
+        }
         chip.type = "button";
         chip.onclick = () => {
           referencesDraft.splice(index, 1);
@@ -3532,7 +3570,7 @@
     $("title").setAttribute("data-drifox-drag-title", "");
     if (!window.driSide) {
       activity = window.createBotActivity({
-        app, $, el, icon, avatar, invoke, refresh, notice, getSelection: () => selected2, getState: () => state,
+        app, $, el, icon, avatar, invoke, refresh, notice, clearMessageReply, getSelection: () => selected2, getState: () => state,
         select: select2, edit: editBot, memory: b => features.memory(b, {single:true}), schedules: b => features.schedules(void 0, b.id),
         modelPicker: pickers.chooseModel, settings: () => features.settings("general"), recover: id => features.recovery(id),
         find: () => chatSearch.find(), closeDetails, toggleDetailAvatar, closeDetailAvatar, avatarTrigger,

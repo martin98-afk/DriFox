@@ -61,6 +61,17 @@ from .window_host import ConversationHost
 ChatSession = chat_session.ChatSession
 
 
+def _restore_after_failed_switch(host, exc):
+    # 索引命中后记录仍可能被删除。旧卡已经摘下，按仍然绑定的会话恢复显示和流式回调。
+    logger.warning(f"[History] 切换会话失败，恢复当前视图: {exc}")
+    active = host.session_manager.get_current_session()
+    if active is not None:
+        host.set_temp_scope(bool(active.is_temp))
+        host._display_current_session()
+        host._resume_session_stream_ui(active.session_id)
+    InfoBar.warning("无法打开会话", "请刷新历史列表后重试。", parent=host.window())
+
+
 def _fill_missing_providers(host, session):
     """关窗时只扫增量，旧数据中同一模型只查一次，无法消歧则留空。"""
     from ...dependencies import model_selection
@@ -1973,15 +1984,25 @@ class HistorySessionMixin(ConversationHost):
         if not session_id or self.history_manager is None or self.session_manager is None:
             return
 
-        session_record = _read_for_display(self.history_manager, session_id) if prepared is None else prepared[0]
-        live_session = (self.__dict__.get("_temp_sessions") or {}).get(session_id)
-        if not session_record and live_session is None and session_id not in session_ids(self.session_manager):
-            # 首问写入前切页，当前槽已被新会话替换，原会话仍由运行中的引擎持有。
-            if self._session_is_running(session_id):
-                live_session = self.backend.session_by_id(session_id)
-            if live_session is None:
-                logger.warning(f"未找到 session_id: {session_id}")
-                return
+        memory_index = -1
+        try:
+            session_record = _read_for_display(self.history_manager, session_id) if prepared is None else prepared[0]
+            live_session = (self.__dict__.get("_temp_sessions") or {}).get(session_id)
+            if not session_record and live_session is None:
+                # 不取全量会话列表，否则仅为定位下标就会重载所有已释放的历史。
+                ids = session_ids(self.session_manager)
+                if session_id in ids:
+                    memory_index = ids.index(session_id)
+                else:
+                    # 首问写入前切页，当前槽已被新会话替换，原会话仍由运行中的引擎持有。
+                    if self._session_is_running(session_id):
+                        live_session = self.backend.session_by_id(session_id)
+                    if live_session is None:
+                        raise LookupError("找不到会话")
+        except (LookupError, OSError) as exc:
+            logger.warning(f"[History] 读取目标会话失败: {exc}")
+            InfoBar.warning("无法打开会话", "请刷新历史列表后重试。", parent=self.window())
+            return
 
         # [统一会话] 切走不停止旧会话的 run：UI 绑定切走后旧会话自动转无头继续流
         # （事件照常发布到统一服务与活动表 + 无头落盘），切回时由
@@ -2051,14 +2072,7 @@ class HistorySessionMixin(ConversationHost):
             try:
                 restored = _restore_for_display(self.backend, session_record, snapshot, prepared_history)
             except (LookupError, OSError) as exc:
-                # 索引命中后记录仍可能被删除。旧卡已经摘下，按仍然绑定的会话恢复显示和流式回调。
-                logger.warning(f"[History] 切换会话失败，恢复当前视图: {exc}")
-                active = self.session_manager.get_current_session()
-                if active is not None:
-                    self.set_temp_scope(bool(active.is_temp))
-                    self._display_current_session()
-                    self._resume_session_stream_ui(active.session_id)
-                InfoBar.warning("无法打开会话", "请刷新历史列表后重试。", parent=self.window())
+                _restore_after_failed_switch(self, exc)
                 return
             if (
                 prepared is None
@@ -2127,31 +2141,34 @@ class HistorySessionMixin(ConversationHost):
                 self._release_inactive_session_messages()
                 self._notify_history_data_changed()
                 return
-            for i, session in enumerate(self.session_manager.get_all_sessions()):
-                if session.session_id == session_id:
-                    self.set_temp_scope(bool(getattr(session, "is_temp", False)))
-                    self.backend.switch_session(i)
-                    # 同步团队上下文：未落库会话同样要走标记同步，否则从团队会话
-                    # 切过来会残留成员角色/权限（普通会话恢复用户权限与默认智能体）
-                    _fb_rec = {"session_id": session_id}
-                    try:
-                        from ...dependencies import tools_team_members
+            try:
+                switched = self.backend.switch_session(memory_index, expected_session_id=session_id)
+                session = self.session_manager.get_current_session()
+                if switched is False or session is None or session.session_id != session_id:
+                    raise LookupError("目标会话已变化或正文不可用")
+            except (LookupError, OSError) as exc:
+                _restore_after_failed_switch(self, exc)
+                return
+            self.set_temp_scope(bool(getattr(session, "is_temp", False)))
+            # 同步团队上下文：未落库会话同样要走标记同步，否则从团队会话
+            # 切过来会残留成员角色/权限（普通会话恢复用户权限与默认智能体）
+            _fb_rec = {"session_id": session_id}
+            try:
+                from ...dependencies import tools_team_members
 
-                        _fb_meta = tools_team_members.session_team_meta(session)
-                        if _fb_meta:
-                            _fb_rec.update(
-                                team_run_id=_fb_meta.get("run_id", ""),
-                                team_name=_fb_meta.get("name", ""),
-                                agent_name=_fb_meta.get("agent", ""),
-                            )
-                    except Exception:  # noqa: BLE001
-                        pass
-                    self._sync_team_markers_from_record(_fb_rec)
-                    self._display_current_session(history_first_paint=True, previous_frame=previous_frame)
-                    self._resume_session_stream_ui(session_id)
-                    self._release_inactive_session_messages()
-                    return
-            logger.warning(f"未找到 session_id: {session_id}")
+                _fb_meta = tools_team_members.session_team_meta(session)
+                if _fb_meta:
+                    _fb_rec.update(
+                        team_run_id=_fb_meta.get("run_id", ""),
+                        team_name=_fb_meta.get("name", ""),
+                        agent_name=_fb_meta.get("agent", ""),
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+            self._sync_team_markers_from_record(_fb_rec)
+            self._display_current_session(history_first_paint=True, previous_frame=previous_frame)
+            self._resume_session_stream_ui(session_id)
+            self._release_inactive_session_messages()
 
     def _resolve_session_project_fallback(
         self,

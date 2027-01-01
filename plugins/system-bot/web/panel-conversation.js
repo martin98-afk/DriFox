@@ -1646,7 +1646,13 @@ const DriBotConversation = (() => {
       reveal(node) {
         manual = false;
         pinned = false;
-        node.scrollIntoView({ block: "center", behavior: "instant" });
+        const row = node.getBoundingClientRect(), view = scroller.getBoundingClientRect();
+        const header = scroller.parentElement?.querySelector(".conversation-header")?.getBoundingClientRect();
+        const inset = Math.max(topInset(), (header?.bottom || 0) - view.top + 10);
+        if (row.height > view.height - inset - composer.offsetHeight) {
+          // 超过一屏的原消息要从开头读。居中会把标题和第一项藏到屏幕上方。
+          scroller.scrollTop += row.top - view.top - inset;
+        } else node.scrollIntoView({ block: "center", behavior: "instant" });
         lastTop = scroller.scrollTop;
         paint();
       },

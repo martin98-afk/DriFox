@@ -2609,6 +2609,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "lock_screen_remote": ("启动与运行", "锁屏远程", ""),
             "auto_start": ("启动与运行", "开机自启", "开机启动 开机自动启动"),
             "single_instance": ("启动与运行", "单实例限制", ""),
+            "remember_desktop_state": ("启动与运行", "状态记忆", "恢复窗口 位置 大小 侧边栏 工作台 最后会话 重启"),
             "message_identity": ("消息与输入", "消息身份行", ""),
             "visual_preference": ("消息与输入", "可视化倾向", "截图 录屏 图片 视频 预览 成果 文字汇报"),
             "qt_renderer": ("消息与输入", "纯 Qt 消息渲染（实验）", "纯 Qt 消息渲染"),
@@ -3354,6 +3355,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         "lock_screen_remote": "lock_screen_remote_enabled",
         "auto_start": "auto_start",
         "single_instance": "enable_single_instance",
+        "remember_desktop_state": "remember_desktop_state",
         "message_identity": "ui_message_identity",
         "visual_preference": "llm_visual_preference",
         "qt_renderer": "qt_message_renderer",
@@ -3389,6 +3391,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         windows = sys.platform == "win32"
         isolated = bool(os.environ.get("DRIFOX_DATA_DIR"))
+        # 旧进程可先热更新界面，新增的系统配置项要到下次进程启动才会注册。
+        memory_available = hasattr(self.cfg, "remember_desktop_state")
         self._agent_runtime_options = self._runtime_options()
         self.commonWebSection = self._add_web_page(
             "common",
@@ -3430,6 +3434,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                                 disabled=not windows,
                             ),
                             _switch_row("single_instance", "单实例限制", "开启后只允许一个 DriFox 实例，重启生效"),
+                            _switch_row(
+                                "remember_desktop_state",
+                                "状态记忆",
+                                "重启时恢复窗口位置和大小、上次会话及左右侧栏。关闭后从新对话开始"
+                                if memory_available else "重启 DriFox 后可设置状态记忆",
+                                disabled=not memory_available,
+                            ),
                         ],
                     },
                     {
@@ -3513,12 +3524,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         from ....dispatch import watch_setting
 
         for attr in (*self._COMMON_ITEMS.values(), "default_workspaces_dir"):
-            watch_setting(getattr(self.cfg, attr), self._refresh_common_values)
+            if (item := getattr(self.cfg, attr, None)) is not None:
+                watch_setting(item, self._refresh_common_values)
 
     def _refresh_common_values(self, item):
         # 只推送变更字段，避免旧快照覆盖 Web 页上快速连点的其他开关。
         for key, attr in self._COMMON_ITEMS.items():
-            if item is getattr(self.cfg, attr):
+            if item is getattr(self.cfg, attr, None):
                 unsupported = sys.platform != "win32" and key in ("auto_start", "lock_screen_remote")
                 self._sync_common_value(key, self._common_values()[key] if key == "agent_runtime" else (False if unsupported else item.value))
                 return
@@ -3534,7 +3546,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         from ....dependencies import base_paths
 
         override = str(self.cfg.default_workspaces_dir.value or "").strip()
-        values = {key: getattr(self.cfg, attr).value for key, attr in self._COMMON_ITEMS.items()}
+        values = {key: item.value for key, attr in self._COMMON_ITEMS.items() if (item := getattr(self.cfg, attr, None)) is not None}
+        values.setdefault("remember_desktop_state", True)
         from ....dependencies import agent_runtimes
         values["agent_runtime"] = agent_runtimes.normalize_id(values["agent_runtime"], global_choice=True)
         values["workspaces_dir"] = str(base_paths.get_default_workspaces_dir(override))

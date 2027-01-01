@@ -4,7 +4,8 @@ from loguru import logger
 from PyQt5.QtCore import QEvent, QObject, QRect, Qt, QTimer
 from PyQt5.QtWidgets import QApplication
 
-from ..dependencies import base_state
+from ..dependencies import base_settings, base_state
+from ..dispatch import watch_setting
 
 _KEY = "desktop_window"
 
@@ -44,6 +45,8 @@ def visible_rect(saved, areas: list[QRect], minimum) -> QRect:
 
 
 class DesktopState(QObject):
+    enabled = True
+
     def __init__(self, window):
         super().__init__(window)
         try:
@@ -60,16 +63,44 @@ class DesktopState(QObject):
         window.activeTabChanged.connect(self.schedule)
         window.tabCountChanged.connect(self.schedule)
         window.installEventFilter(self)
+        self.bind_settings()
+
+    def bind_settings(self):
+        # 热更新时旧窗口和配置服务可能分批更新，同一项仅订阅一次。
+        item = getattr(base_settings(), "remember_desktop_state", None)
+        if item is not None and item is not getattr(self, "_setting", None):
+            self._setting = item
+            watch_setting(item, self._setting_changed)
+            self._setting_changed(item)
+
+    def _setting_changed(self, item):
+        if item is not self._setting or self.enabled == bool(item.value):
+            return
+        self.enabled = bool(item.value)
+        if self.enabled:
+            # 重新开启时记录当前页面，不在运行中跳回旧会话。
+            self.save()
+        else:
+            self.timer.stop()
+            self.saved = {}
+            try:
+                base_state.set(_KEY, {})
+            except Exception:
+                logger.exception("[Desktop] 清除窗口状态失败")
 
     def eventFilter(self, obj, event):
         if event.type() in (QEvent.Move, QEvent.Resize, QEvent.WindowStateChange):
             self.schedule()
+        elif event.type() in (QEvent.WindowDeactivate, QEvent.Hide) and self.timer.isActive():
+            self.save()
         return False
 
     def schedule(self):
-        self.timer.start()
+        if self.enabled:
+            self.timer.start()
 
     def stop(self):
+        self._setting = None
         self.parent().removeEventFilter(self)
         self.timer.stop()
         self.parent().activeTabChanged.disconnect(self.schedule)
@@ -86,11 +117,13 @@ class DesktopState(QObject):
             window.setWindowState(Qt.WindowMaximized)
 
     def sidebar_collapsed(self, default):
+        if not self.enabled:
+            return False
         value = self.saved.get("sidebar_collapsed")
         return value if isinstance(value, bool) else default
 
     def seed_layout(self, scope):
-        if not scope:
+        if not scope or not self.enabled:
             return
         window = self.parent()
         for key, memory in (
@@ -108,6 +141,8 @@ class DesktopState(QObject):
             if view is not window._draft_window or getattr(view, "_pending_history_load", None):
                 return
             view._create_new_session(defer_session_start_hook=True)
+            if not self.enabled:
+                return
             sid = self.saved.get("session_id")
             if not isinstance(sid, str) or not sid or view._is_temp_scope:
                 return
@@ -126,12 +161,13 @@ class DesktopState(QObject):
     def save(self):
         self.timer.stop()
         window = self.parent()
-        if not window._geometry_applied:
+        if not self.enabled or not window._geometry_applied:
             return
         try:
             data = self.saved.copy()
             # normalGeometry 与 setGeometry 均使用客户区，避免重启后按标题栏高度漂移。
-            rect = window.normalGeometry()
+            special = window.isMinimized() or window.isMaximized() or window.isFullScreen()
+            rect = window.normalGeometry() if special else window.geometry()
             if rect.isValid():
                 data["rect"] = list(rect.getRect())
                 data["maximized"] = window.isMaximized()
@@ -143,7 +179,10 @@ class DesktopState(QObject):
                 if pending is None or pending.session_id != data.get("session_id"):
                     sid = view._current_session_id or ""
                     scope = sid or view._window_id
-                    data["session_id"] = "" if view._is_temp_scope or view._is_new_chat_draft else sid
+                    # 历史卡片可在启动草稿中直接绑定记录，未必经过 promote_draft。
+                    # 此时以已显示的会话为准，不能仅凭外壳的草稿标志丢掉会话。
+                    blank = view._is_new_chat_draft and getattr(view, "_displayed_session_id", None) != sid
+                    data["session_id"] = "" if view._is_temp_scope or blank else sid
                     data["sidebar_collapsed"] = window._sidebar_collapsed_by_scope.get(scope, False)
                     data["workbench_visible"] = window._wb_visible_by_scope.get(scope, False)
             if data != self.saved:

@@ -767,3 +767,132 @@ def test_latest_named_update_wins_even_if_old_question_is_an_exact_match(bot):
     assert "流萤厅共 51 个。" in answers and "7 把。" not in answers
     if "竹影厅，46 个。" in answers:
         assert answers.index("流萤厅共 51 个。") > answers.index("竹影厅，46 个。")
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_reply_button_binds_original_full_message_and_supports_return_to_source(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    topic = _exchange(c, "列出三套材料", _OFFER)["id"]
+    _exchange(c, "整理其他文件", "绝不能带入这条答复")
+    calls = []
+
+    def stream(cfg, messages, *args):
+        calls.append([m["content"] for m in messages[1:]])
+        yield StreamEvent("content_delta", text="第一档和第二档共 35 张。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    chat = bot.webview.Chat()
+    chat.resize(940, 720)
+    qtbot.addWidget(chat)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, "const $=s=>root.querySelector(s),f=$('#content');" + code)
+
+    qtbot.waitUntil(lambda: bool(js("return !!$('[data-line-id=reply-0] [aria-label=回复这条消息]')")))
+    assert js("""f.value='前两种';f.dispatchEvent(new Event('input'));
+        $('[data-line-id=reply-0] [aria-label=回复这条消息]').click();
+        return $('.dri-reference-chip[data-reply-to=reply-0]')?.textContent.startsWith('回复 · 第一档') && f.value==='前两种'""")
+    js("$('#submit').click();return true")
+    qtbot.waitUntil(lambda: len(calls) == 1 and not c.active)
+    msg = c.primary["chat"][-2]
+    assert msg["activityId"] == topic
+    assert msg["replyTo"] == msg["replyRootMessageId"] == "reply-0"
+    assert msg["text"] == "前两种" and not msg["references"]
+    assert c.primary["chat"][1]["text"] == _OFFER
+    assert calls[-1][-1] == "前两种" and str(calls).count("第三档") == 1
+    assert "绝不能带入" not in str(calls) and "特制笔单独确认" in str(calls)
+    qtbot.waitUntil(lambda: bool(js("return !!$('.dri-message-reply[data-reply-to=reply-0]')")))
+    assert js("const q=$('.dri-message-reply');q.click();return q.textContent.startsWith('第一档')")
+    qtbot.waitUntil(lambda: bool(js("return $('#chat').scrollTop<180")))
+    new_answer = c.primary["chat"][-1]
+    send(c, "那就第二种", references=[dict(id=c.primary["id"], lineId=new_answer["id"], reply=True)])
+    qtbot.waitUntil(lambda: len(calls) == 2 and not c.active)
+    assert c.primary["chat"][-2]["replyTo"] == new_answer["id"]
+    assert c.primary["chat"][-2]["replyRootMessageId"] == "reply-0"
+
+
+def test_reply_cannot_recover_private_deleted_or_other_bot_messages(bot):
+    c = bot.controller()
+    job = _exchange(c, "普通问题", "一项答复")
+    _exchange(c, "分工", "私下内容", delegated=True)
+    _exchange(c, "停止", "残留文字")["status"] = "stopped"
+    for idx, owner in ((0, "someone_else"), (1, c.primary["id"]), (2, c.primary["id"]), (10, c.primary["id"])):
+        with pytest.raises(ValueError, match="原消息"):
+            send(c, "继续", references=[dict(id=owner, lineId=f"reply-{idx}", reply=True)])
+    assert len(c.data["jobs"]) == 3 and not c.active
+    assert job["activityId"] == job["id"]
+
+
+@pytest.mark.parametrize("no_tools", [True, False])
+def test_plain_answer_can_start_its_own_work_without_a_classifier_request(bot, qtbot, monkeypatch, no_tools):
+    c = bot.controller()
+    old = _exchange(c, "策划花展", "周六开幕，门票领取分为两种。第一种提前登记，第二种现场领取。")
+    old["topicSource"] = "automatic"
+    calls = []
+    answers = iter(
+        [
+            "现场领取的登记台搬到入口，截止时间推迟至中午。花展门票仍可提前登记。",
+            "古籍修复工作坊的物料清单有棉手套和毛笔。请确认参加人数？",
+            "古籍修复工作坊预计十人。",
+        ]
+    )
+
+    def stream(cfg, messages, *rest):
+        calls.append([m["content"] for m in messages[1:]])
+        for part in next(answers):
+            yield StreamEvent("content_delta", text=part)
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    send(c, "第二种的登记台搬到入口，截止时间推迟至中午。", noTools=no_tools)
+    qtbot.waitUntil(lambda: not c.active)
+    assert c.data["jobs"][-1]["activityId"] == old["id"]
+    task = "整理古籍修复工作坊的物料清单，包括棉手套和毛笔。"
+    send(c, task, noTools=no_tools)
+    qtbot.waitUntil(lambda: not c.active)
+    new = c.data["jobs"][-1]
+    assert len(calls) == 2 and "现场领取" in calls[-1][-2]
+    assert new["id"] == new["activityId"] != old["id"]
+    assert new.get("needsInput") and all(r["activityId"] == new["id"] for r in c.primary["chat"][-2:])
+    assert old["activityTitle"] == "策划花展"
+    send(c, "十人", noTools=no_tools)
+    qtbot.waitUntil(lambda: not c.active)
+    assert c.data["jobs"][-1]["activityId"] == new["id"]
+    assert task in calls[-1] and len(calls) == 3
+    assert json.loads(c.store.path.read_bytes())["jobs"] == c.data["jobs"]
+
+
+def test_activity_reassignment_cannot_break_an_explicit_or_pending_reply(bot):
+    c = bot.controller()
+    act = bot.api.activity
+    old = _exchange(c, "写一个菜单", "早餐有鸡蛋和酸奶")
+    old["topicSource"] = "automatic"
+    prompt = "Design a bicycle route through coastal villages around Brighton"
+    reply = "Brighton bicycle route through coastal villages"
+    job, user = act.submission(c.primary, c.data["jobs"], prompt, [], [], "", False, "")
+    rows = [*c.primary["chat"], user]
+    job.update(status="running")
+    assert act.independent_result(job, rows, reply)
+    for pin in (
+        dict(topicSource="selected"),
+        dict(dialogueScope="activity"),
+        dict(recoveryOf="retry"),
+        dict(chatOnlyTurn=True),
+    ):
+        assert not act.independent_result(dict(job, **pin), rows, reply)
+    c.primary["chat"].append(user)
+    c.data["jobs"].append(job)
+    queued = dict(job, id="queued", status="queued")
+    c.data["jobs"].append(queued)
+    act.label_work(job, c.primary, c.data, "骑车", None, True)
+    assert job["activityId"] == user["activityId"] == queued["activityId"] == old["id"]
+    c.data["jobs"].pop()
+    card = dict(runId=job["id"], activityId=old["id"], status="pending")
+    c.data["questions"].append(card)
+    act.label_work(job, c.primary, c.data, "骑车", None, True)
+    assert job["activityId"] == user["activityId"] == card["activityId"] == old["id"]
+    card["status"] = "answered"
+    act.label_work(job, c.primary, c.data, "骑车", None, True)
+    assert job["activityId"] == user["activityId"] == card["activityId"] == job["id"]
+    assert "needsInput" not in job

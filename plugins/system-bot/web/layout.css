@@ -117,6 +117,13 @@
   width:15px;height:15px;vertical-align:middle;flex:none;pointer-events:none}
 .bt-token button>.dri-glyph{width:12px;height:12px}
 .dri-reference-chip{position:relative;padding-right:24px}
+.dri-reference-chip[data-reply-to]{max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.bt-ububble>.dri-message-reply{
+  display:block;max-width:min(100%,360px);margin:1px 0 7px;padding:2px 8px;cursor:pointer;
+  background:none;color:inherit;opacity:.84;font-size:12px;line-height:18px;text-align:left;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border:0;border-left:2px solid currentColor
+}
+.bt-ububble>.dri-message-reply:not(:disabled):hover{opacity:1;text-decoration:underline}
 .dri-reference-chip>.dri-glyph{position:absolute;right:5px;top:50%;margin-top:-7px}
 #dri-select-menu>button:disabled{opacity:.5;cursor:default}
 

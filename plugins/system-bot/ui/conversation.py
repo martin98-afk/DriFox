@@ -113,8 +113,19 @@ def history(target, job, jobs, user, questions):
     refs = user.get("references") or []
     if not scope and any(ref.get("excerptOnly") for ref in refs):
         return []
+    reply = user.get("replyTo")
+    if reply:
+        refs = [*refs, dict(id=target["id"], lineId=reply)]
     if scope == "activity" or refs or user.get("attachments"):
         rows = activity.history(target, job, jobs, before_user=before, refs=refs)
+        if reply:
+            # 对原条目做临时标注。长对话保留它所在的完整一轮，不在用户正文里重复拼接原文。
+            if not any(row.get("id") == reply for row in rows):
+                raise ValueError("原消息已无法读取，请重新选择。")
+            rows = [
+                dict(row, text="〔本次回复指向的原消息，仅供参考〕\n" + row["text"]) if row.get("id") == reply else row
+                for row in rows
+            ]
     else:
         recent = _recent(target, jobs, before, job)
         # 只从原活动恢复材料；对话的其他部分只用双方在主窗口看到的文字。

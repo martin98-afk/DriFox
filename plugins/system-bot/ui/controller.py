@@ -396,11 +396,17 @@ class Controller(QObject):
             job["directResults"] = {key: row["id"] for key, row in resume["outputs"].items()} if resume else {}
             job["directMode"] = target.get("executionMode", "parallel")
         if recovery:
+            if original := recovery.get("original"):
+                for field in ("replyTo", "replyRootMessageId"):
+                    if field in original:
+                        user[field] = original[field]
             user["recoveryRootId"] = recovery["root"]
             job.update(recoveryOf=recovery["id"], rootUserId=recovery["root"], task=recovery["task"])
             if scope := recovery["job"].get("dialogueScope"):
                 job["dialogueScope"] = scope
             recovery["job"]["dismissed"] = True
+        if user.get("replyRootMessageId"):
+            job["replyRootMessageId"] = user["replyRootMessageId"]
         if not submitted:
             self.data["jobs"].append(job)
         if task:
@@ -543,6 +549,8 @@ class Controller(QObject):
                 if event == "begin":
                     if turn.job.get("activityId"):
                         args[0].update(runId=turn.job["id"], activityId=turn.job["activityId"])
+                        if root := turn.job.get("replyRootMessageId"):
+                            args[0]["replyRootMessageId"] = root
                     log.append(args[0])
                     changed_rows[args[0]["id"]] = None
                 elif event == "usage":

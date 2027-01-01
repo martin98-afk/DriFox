@@ -186,6 +186,33 @@ def test_foreground_runner_updates_authority_before_callbacks():
     ChatBackend._handle_runner_event(backend, "a", "messages_updated", ([*session.messages, reply],))
     assert [m["content"] for m in session.messages] == ["来信", "收到"]
 
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_switch_session_checks_the_requested_id_and_preserves_legacy_commands(monkeypatch, legacy):
+    from unittest.mock import Mock
+
+    from plugins.session_service.connection import SessionViews
+
+    views = SessionViews()
+    views.clients["client"] = {} if legacy else {"checked_session_switch": True}
+    requests = Mock(return_value=True)
+    monkeypatch.setattr(views, "_request", requests)
+    selection = Mock(return_value=[SimpleNamespace(session_id="target")])
+    monkeypatch.setattr(views, "state", selection)
+    assert views.command("client", "switch_session", 0, expected_session_id="target")
+    expected = {} if legacy else {"expected_session_id": "target"}
+    requests.assert_called_once_with("command", "client", "switch_session", (0,), expected)
+    if legacy:
+        selection.assert_called_once_with("client", "sessions")
+        assert views.command("client", "switch_session", 0, expected_session_id="stale") is False
+        assert views.command("client", "switch_session", index=1, expected_session_id="target") is False
+        selection.return_value = None
+        assert views.command("client", "switch_session", 0, expected_session_id="target") is False
+        requests.assert_called_once()
+    else:
+        selection.assert_not_called()
+
+
 def test_session_ids_does_not_restore_released_history():
     from plugins.session_backend.core.conversation.chat_session import ChatSession
     from plugins.session_backend.services.clients import Client

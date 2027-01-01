@@ -88,7 +88,7 @@ def attachment_blocks(home, files, *, review=False):
 
 def _history_row(row):
     """后台只读模型需要的字段，保留附件与引用的独立副本，不复制工具记录、思考过程和分工状态。"""
-    item = {key: row[key] for key in ("id", "who", "botId", "text") if key in row}
+    item = {key: row[key] for key in ("id", "who", "botId", "text", "activityId") if key in row}
     for key in ("attachments", "references"):
         if values := row.get(key):
             item[key] = deepcopy(values)
@@ -364,7 +364,7 @@ class Turn:
                 "需要长篇内容时先说简短摘要，再提供正文。用户指定格式或篇幅时按其要求。"
             )
         if kind == "plan":
-            system += "\n" + (activity.AUTO_PLAN if automatic else PLAN) + task
+            system += "\n" + (activity.plan_instructions(self.job) if automatic else PLAN) + task
         elif kind == "summary":
             system += "\n" + SUMMARY
         elif not self.aside and tools:
@@ -654,6 +654,10 @@ class Turn:
         self.send("settled", rid, int((time.monotonic() - began) * 1000))
         return answer, rid
 
+    def label_result(self, reply):
+        if activity.independent_result(self.job, self.history, reply):
+            self.send("activity", activity.title(self.job["task"]), None, True)
+
     def dispatch(self):
         lead = next(
             (m for m in self.members if m["id"] == self.target.get("adminId", self.target["id"])), self.members[0]
@@ -695,6 +699,7 @@ class Turn:
             raw, plan_id = self.complete(lead, history, json.dumps(roster, ensure_ascii=False), "plan")
             metadata = activity.metadata(raw) if self.job.get("activityId") else None
             if self.job.get("activityId") and metadata is None:
+                self.label_result(raw)
                 self.send("replace", plan_id, raw)
                 return
             reply, steps = plan_from(raw, workers)
@@ -712,7 +717,8 @@ class Turn:
                 return
             history.append(line(lead["name"], reply, botId=lead["id"]))
         else:
-            self.complete(lead, history)
+            reply, _ = self.complete(lead, history)
+            self.label_result(reply)
             return
         # 主助手负责理解上下文。分工只交给成员本次请求、分派说明和依赖结果。
         delegated = history

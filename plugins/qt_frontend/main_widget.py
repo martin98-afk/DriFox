@@ -5946,7 +5946,10 @@ class OpenAIChatToolWindow(
             if result.get("ui") or result.get("_plugin_name") == "qt_frontend":
                 from .live_ui import schedule_input_check
 
-                schedule_input_check(TabManagerWindow.get_instance(), result.get("_plugin_name") or "ui")
+                window = TabManagerWindow.get_instance()
+                if window is not None and result.get("_plugin_name") == "qt_frontend":
+                    window.enable_desktop_state()
+                schedule_input_check(window, result.get("_plugin_name") or "ui")
 
         # 窗口级去重：plugin_changed 广播到全部 backend 实例（多窗口各一个 backend），
         # 同一事件每个窗口各执行一遍。类级指纹 + 10s 短窗抑制：只让首个窗口

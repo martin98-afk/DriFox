@@ -107,6 +107,69 @@ def test_switch_to_session_reloads(manager):
     assert len(s1.messages) == 4
 
 
+@pytest.mark.parametrize("broken", [None, [{"role": "user", "content": "开头"}, None]])
+def test_switch_waits_for_reload_before_detaching_the_active_session(manager, broken):
+    loader = Mock(return_value=broken)
+    manager.set_messages_loader(loader)
+    target = manager.create_new_session()
+    target.set_messages(_msgs("original"))
+    active = manager.create_new_session()
+    active.set_messages(_msgs("active", 1))
+    assert target.release_messages() == 5
+    accessed = manager._last_access.copy()
+
+    manager.switch_to_session(0)
+    assert manager.current_index == 1
+    assert target.messages_released and target.message_count == 5
+    assert manager._last_access == accessed
+    assert active.messages == [{"role": "user", "content": "active-0", "params": {}}]
+    loader.assert_called_once_with(target.session_id)
+
+    loader.return_value = _msgs("recovered", 3)
+    manager.switch_to_session(0)
+    assert manager.get_current_session() is target
+    assert [row["content"] for row in target.messages] == ["recovered-0", "recovered-1", "recovered-2"]
+
+
+@pytest.mark.parametrize("index", [-1, 0, 2])
+def test_failed_switch_does_not_publish_or_rebind_the_previous_session(manager, index):
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+
+    manager.set_messages_loader(lambda sid: None)
+    target = manager.create_new_session()
+    target.set_messages(_msgs("old"))
+    current = manager.create_new_session()
+    assert target.release_messages()
+    backend = Mock(_session_manager=manager, _owned_session_ids=set(), get_current_session=manager.get_current_session)
+
+    ChatBackend.switch_session(backend, index)
+    assert manager.get_current_session() is current
+    backend._track_ui_session.assert_not_called()
+    backend.session_changed.emit.assert_not_called()
+    backend._publish_session_activity.assert_not_called()
+    assert not backend._owned_session_ids
+
+
+def test_switch_rechecks_target_when_session_order_changes(manager):
+    target = manager.create_new_session()
+    target.set_messages(_msgs("target"))
+    other = manager.create_new_session()
+    current = manager.create_new_session()
+
+    def reorder(sid):
+        manager.sessions[0], manager.sessions[1] = other, target
+        return _msgs("loaded", 2)
+
+    manager.set_messages_loader(reorder)
+    assert target.release_messages()
+    assert manager.switch_to_session(0, expected_session_id=target.session_id) is False
+    assert manager.get_current_session() is current
+    assert manager.switch_to_session(0, expected_session_id=target.session_id) is False
+    assert manager.get_current_session() is current
+    assert manager.switch_to_session(1, expected_session_id=target.session_id) is True
+    assert manager.get_current_session() is target
+
+
 def test_loader_unavailable_keeps_released(manager):
     """loader 返回 None（如 HistoryManager 未就绪）时保持已释放，不静默变空。"""
     manager.set_messages_loader(lambda sid: None)

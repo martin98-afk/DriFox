@@ -44,6 +44,7 @@ _FIELDS = {
         "allow_beta_update": "接收测试版更新",
         "crash_notify_on_startup": "启动时提示上次崩溃",
         "enable_single_instance": "单实例运行",
+        "remember_desktop_state": "状态记忆",
         "llm_notify_enabled": "消息通知",
         "llm_notify_skip_focused": "窗口聚焦时跳过通知",
         "llm_notify_sound": "通知音效",

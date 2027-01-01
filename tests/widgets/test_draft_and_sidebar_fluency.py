@@ -159,7 +159,13 @@ def test_tab_retains_custom_icon_between_modes(qtbot):
     row.set_icon(None)
     assert not row._icon_widget.isVisible()
     row.set_compact(True)
+    # 占位标题用历史图标，命名后再切换到标题首字。
+    assert row._icon_widget._initials == "" and row._icon_widget._fallback_pixmap is not None
+    row.set_title("对话归档")
     assert row._icon_widget._initials == "对"
+    assert row._icon_widget._fallback_pixmap is None
+    row.set_title("对话 01-01 09:00")
+    assert row._icon_widget._initials == "" and row._icon_widget._fallback_pixmap is not None
 
 
 def test_rings_share_only_matching_frames(qtbot):

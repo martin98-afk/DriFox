@@ -1022,6 +1022,7 @@ class Settings(config_items.QConfig):
 
     # 单实例限制：开启后同时只允许运行一个 Drifox 实例（重启生效）
     enable_single_instance = config_items.ConfigItem("General", "EnableSingleInstance", False, config_items.BoolValidator())
+    remember_desktop_state = config_items.ConfigItem("General", "RememberDesktopState", True, config_items.BoolValidator())
 
     # 闲置会话自动归档：off 关闭 / 7 / 14 / 30 天无新消息自动归档为 jsonl+zstd
     # 归档文件并从历史列表移除（内容不删，可在归档页恢复）
