@@ -75,6 +75,13 @@
       "is_main_thread": "dispatch.is_owner_thread"
     },
     "provides": {
+      "speech.local": {
+        "level": "low",
+        "summary": "使用已安装的系统语言模型转写插件提供的录音，不打开麦克风、不联网",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "net.http": {
         "level": "high",
         "summary": "通用 HTTP(S) 请求（数据外发）：宿主统一超时/代理/证书/UA，仅 http(s) 协议，响应体限 10MB",

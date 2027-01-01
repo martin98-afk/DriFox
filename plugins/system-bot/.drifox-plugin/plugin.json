@@ -33,6 +33,7 @@
     "project.read",
     "plugin.read",
     "net.http",
+    "speech.local",
     "file.open",
     "service.context_service:pipeline",
     "service.foundation:resources",

@@ -364,7 +364,9 @@ class Turn:
                 "需要长篇内容时先说简短摘要，再提供正文。用户指定格式或篇幅时按其要求。"
             )
         if kind == "plan":
-            system += "\n" + (activity.plan_instructions(self.job) if automatic else PLAN) + task
+            system += (
+                "\n" + (activity.plan_instructions(self.job, can_delegate=bool(task)) if automatic else PLAN) + task
+            )
         elif kind == "summary":
             system += "\n" + SUMMARY
         elif not self.aside and tools:
@@ -670,6 +672,13 @@ class Turn:
         prompt = history[-1]["text"]
         plan_id = None
         preset = self.room and prompt.split(maxsplit=1)[:1] == ["/team"]
+        can_delegate = (
+            bool(workers)
+            and lead.get("agentMode", "planner") == "planner"
+            and not (
+                self.job.get("autoTeam") and self.token.tools_off.is_set() and not activity.WANTS_TEAM.search(prompt)
+            )
+        )
         if direct := self.job.get("directIds"):
             steps = [dict(botId=key, task="", dependsOn=[]) for key in direct]
         elif self.resume or preset:
@@ -688,21 +697,19 @@ class Turn:
             plan_id = plan["id"]
             self.send("begin", plan)
             history.append(plan)
-        elif (
-            workers
-            and lead.get("agentMode", "planner") == "planner"
-            and not (
-                self.job.get("autoTeam") and self.token.tools_off.is_set() and not activity.WANTS_TEAM.search(prompt)
+        elif can_delegate or (not self.room and activity.wants_label(self.job)):
+            # 纯对话也可在这一次回答中标注活动，绝不借此打开工具或把上下文交给其他成员。
+            eligible = workers if can_delegate else []
+            roster = [dict(id=b["id"], name=b["name"], role=b.get("roleLabel", "")) for b in eligible]
+            raw, plan_id = self.complete(
+                lead, history, json.dumps(roster, ensure_ascii=False) if roster else "", "plan"
             )
-        ):
-            roster = [dict(id=b["id"], name=b["name"], role=b.get("roleLabel", "")) for b in workers]
-            raw, plan_id = self.complete(lead, history, json.dumps(roster, ensure_ascii=False), "plan")
             metadata = activity.metadata(raw) if self.job.get("activityId") else None
             if self.job.get("activityId") and metadata is None:
                 self.label_result(raw)
                 self.send("replace", plan_id, raw)
                 return
-            reply, steps = plan_from(raw, workers)
+            reply, steps = (metadata["reply"], []) if metadata and not eligible else plan_from(raw, eligible)
             if metadata:
                 title = metadata.get("title")
                 self.send(

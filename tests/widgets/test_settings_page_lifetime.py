@@ -138,7 +138,14 @@ def test_stalled_local_settings_recovers_in_servo(qtbot, monkeypatch):
     widget.resize(660, 460)
     widget.show()
     qtbot.waitUntil(lambda: len(received) == 2, timeout=3000)
-    qtbot.waitUntil(lambda: not widget._waiting_for_renderer, timeout=10000)
+    # 新副本在系统负载较高时可能还在启动。到期必须显示提示，并保持同一视图等待宿主。
+    qtbot.waitUntil(
+        lambda: not widget._waiting_for_renderer or widget._load_stalled, timeout=widget._RENDERER_START_MS + 1000
+    )
+    if widget._waiting_for_renderer:
+        assert widget._load_stalled and widget._view is received[-1]
+        assert not widget._placeholder_timer.isActive()
+        qtbot.waitUntil(lambda: not widget._waiting_for_renderer, timeout=10000)
     qtbot.waitUntil(lambda: widget._content_height > 0 and not widget._waiting_for_content, timeout=5000)
     assert len(received) == 2 and received[-1] is widget._view
     assert widget.height() == widget._committed_height
@@ -177,6 +184,12 @@ def test_cold_renderer_gets_its_own_deadline_before_the_document(page, qtbot, mo
     page._placeholder_timer.stop()
     page._on_placeholder_timeout()
     assert page._view is first and page._load_stalled and not page._load_retried
+    # 短暂切换页面不能中止最后一个视图正在等待的宿主。
+    page.hide()
+    assert page._suspend_timer.isActive()
+    page.show()
+    assert page._view is first and page._waiting_for_renderer
+    assert not page._suspend_timer.isActive()
     first.loadStarted.emit()
     assert not page._waiting_for_renderer and not page._load_stalled
     assert page._placeholder_timer.isActive() and page._placeholder_timer.interval() == 60

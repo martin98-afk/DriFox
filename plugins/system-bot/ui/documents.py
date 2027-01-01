@@ -1,7 +1,7 @@
 """在 Bot 的工作线程中提取用户附带的正文。只读指定文档部件，不打开外链、不执行宏或公式。"""
 
 import re
-import sys
+import unicodedata
 import zipfile
 import zlib
 from xml.etree import ElementTree as ET
@@ -105,34 +105,36 @@ def _office(path):
                 yield from _spreadsheet(archive, parse)
 
 
+# 有的 PDF 字体让正文和偏旁共用字形，例如“白”被导出为“⽩”，导致复制和追问失配。
+# 只转换康熙部首及常见同形字，不能对公式、序号、单位等正文整体做 NFKC。
+# 对照 https://www.unicode.org/Public/17.0.0/ucd/EquivalentUnifiedIdeograph.txt
+_PDF_RADICALS = str.maketrans(
+    "⺁⺄⺈⺊⺍⺎⺒⺓⺗⺜⺝⺟⺠⺧⺩⺫⺬⺶⻁⻄⻅⻆⻉⻋⻑⻓⻔⻗⻘⻙⻚⻛⻜⻝⻢⻣⻤⻥⻦⻧⻨⻩⻪⻫⻬⻭⻮⻯⻰⻱⻲⻳",
+    "厂乙刀卜小兀巳幺心日月母民牛王目示羊虎西见角贝车長长门雨青韦页风飞食马骨鬼鱼鸟卤麦黄黾斉齐歯齿竜龙龜亀龟",
+)
+_PDF_RADICALS.update({i: unicodedata.normalize("NFKC", chr(i)) for i in range(0x2F00, 0x2FD6)})
+
+
 def _pdf(path):
-    if sys.platform != "darwin":
-        raise ValueError("当前系统不能直接读取 PDF，请导出文字或发送需要查看的页面图片。")
+    # 三端共用同一个纯 Python 阅读器。在工作线程按需导入，只读取每页的文字层。
+    from pypdf import PdfReader
+    from pypdf.errors import DependencyError, PyPdfError
+
+    found = False
     try:
-        import objc
-        import Foundation
-        import Quartz.PDFKit
-    except ImportError as exc:
-        raise ValueError("本机 PDF 阅读组件不可用，请导出文字后再发。") from exc
-    with objc.autorelease_pool():
-        doc = (
-            getattr(Quartz.PDFKit, "PDFDocument")
-            .alloc()
-            .initWithURL_(getattr(Foundation, "NSURL").fileURLWithPath_(str(path)))
-        )
-        if not doc or doc.isLocked():
-            raise ValueError("无法打开 PDF，请上传可正常阅读且未加密的副本。")
-        count = doc.pageCount()
-        if count > 100:
-            raise ValueError("PDF 超过 100 页，请拆分需要查看的页面再发。")
-        found = False
-        for index in range(count):
-            page = doc.pageAtIndex_(index)
-            text = str(page.string() or "").strip() if page else ""
-            found |= bool(text)
-            yield f"第 {index + 1} 页  " + (text or "（没有可提取的文字）")
-        if not found:
-            raise ValueError("这份 PDF 没有可提取的文字，请上传需要查看的页面图片。")
+        with path.open("rb") as source, PdfReader(source) as doc:
+            if doc.is_encrypted:
+                raise ValueError("无法打开 PDF，请上传可正常阅读且未加密的副本。")
+            if len(doc.pages) > 100:
+                raise ValueError("PDF 超过 100 页，请拆分需要查看的页面再发。")
+            for number, page in enumerate(doc.pages, 1):
+                text = page.extract_text().translate(_PDF_RADICALS).strip()
+                found |= bool(text)
+                yield f"第 {number} 页  " + (text or "（没有可提取的文字）")
+    except (DependencyError, PyPdfError, LookupError, TypeError, ArithmeticError, RecursionError) as exc:
+        raise ValueError("无法打开 PDF，请上传可正常阅读且未加密的副本。") from exc
+    if not found:
+        raise ValueError("这份 PDF 没有可提取的文字，请上传需要查看的页面图片。")
 
 
 def text(path):
@@ -164,7 +166,7 @@ def text(path):
 
 
 def prefix(path):
-    """后台只取小文件的开头用于活动分流，启动时不加载 PDFKit 及图片。"""
+    """后台只取小文件的开头用于活动分流，启动时不加载 PDF 阅读器及图片。"""
     if path.stat().st_size > 1024**2 or path.suffix.lower() == ".pdf":
         return ""
     if path.suffix.lower() in _OFFICE:

@@ -722,10 +722,10 @@ class _SidebarRow(QFrame):
             self._tint_alpha = alpha
             self.update()
 
-    def _refresh_tint(self):
+    def _refresh_tint(self, *, animate: bool = True):
         highlighted = self._hovered or self._keyboard_focus
         target = self._SELECTED_ALPHA if self._selected else self._HOVER_ALPHA if highlighted else 0.0
-        if not self.isVisible() or not Animations.motion_enabled():
+        if not animate or not self.isVisible() or not Animations.motion_enabled():
             if self._tint_anim is not None:
                 self._tint_anim.stop()
             self._set_tint_alpha(target)
@@ -1275,7 +1275,8 @@ class TabItem(_SidebarRow):
         if self._selected == selected:
             return
         self._selected = selected
-        self._refresh_tint()
+        # 窄栏的色条是当前会话标记，不能在内容切走后还指向上一行。
+        self._refresh_tint(animate=not self._compact)
         self._apply_title_style()
 
     def set_streaming(self, streaming: bool, error: bool = False):
@@ -2047,6 +2048,7 @@ class TabItem(_SidebarRow):
         self._compact = compact
         self._sync_action_space()
         if compact:
+            self._refresh_tint(animate=False)
             # 进入紧凑态：关闭确认态无意义（按钮被隐藏），直接取消恢复
             self._cancel_close_confirm()
             # 保存恢复现场（用 isHidden 逆：显式隐藏状态，与父链显示无关）
@@ -2538,7 +2540,7 @@ class UIPluginRow(_SidebarRow):
             return
         self._selected = visible
         self.setAccessibleDescription("已在左侧打开" if visible else "")
-        self._refresh_tint()
+        self._refresh_tint(animate=not self._compact)
 
     def set_title(self, text: str):
         """改行文案（接管槽位按插件注册标题换字；不重建控件）"""
@@ -2618,6 +2620,7 @@ class UIPluginRow(_SidebarRow):
             self.setMinimumHeight(34 if compact else 30)
             self.set_icon(self._icon_source)
         if compact:
+            self._refresh_tint(animate=False)
             self._compact_saved = {
                 "title_visible": not self._title_label.isHidden(),
                 "margins": self.layout().getContentsMargins(),

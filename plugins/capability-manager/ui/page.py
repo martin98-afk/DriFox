@@ -129,6 +129,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
 
     def _create_view(self):
         super()._create_view()
+        # 切回保留期内的能力页时，用已有画面等候 Servo 恢复后的首帧。
+        self._view._preserve_hidden_frame = True
         self._wheel_forwarder.enabled = False
         self.setMinimumHeight(0)
         self.setMaximumHeight(16777215)

@@ -74,6 +74,7 @@ def test_project_selector_card_close_event_disables_all_drops(qtbot, monkeypatch
     host = MagicMock(
         spec=TabManagerWindow,
         _tab_panel=panel,
+        _session_bound_sync_pending=True,
         _windows=[],
         _window_to_index={},
         _splitter_corners=None,
@@ -93,6 +94,7 @@ def test_project_selector_card_close_event_disables_all_drops(qtbot, monkeypatch
         state.save.assert_called_once_with()
         state.stop.assert_called_once_with()
     assert host._desktop_state is None
+    assert host._session_bound_sync_pending is False
     release.assert_called_once_with()
     assert closed == [(False, False, False)]
     assert not any(target.acceptDrops() for target in targets)

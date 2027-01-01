@@ -1,9 +1,11 @@
 """Mac 实机试用中暴露的 Bot 交互边界。在隔离目录回放，无外网、真实麦克风和系统输入。"""
 
 import json
+import io
 import subprocess
+import wave
 from importlib import import_module
-from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from zipfile import ZipFile
 
@@ -160,32 +162,104 @@ def test_approval_scope_key_preserves_action_and_displays_body(tmp_path):
     assert "mode" in detail and detail.endswith("one\ntwo")
 
 
+def _recording(rate=16000, channels=1, seconds=1):
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as wav:
+        wav.setparams((channels, 2, rate, 0, "NONE", ""))
+        wav.writeframes(b"\x10\x00" * rate * channels * seconds)
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize("rate,channels", [(16000, 1), (44100, 1), (44100, 2), (48000, 1), (48000, 2)])
+def test_shared_dictation_sends_pcm_not_paths_and_can_cancel(monkeypatch, rate, channels):
+    from plugins.foundation.capabilities import local_speech as local
+
+    monkeypatch.setattr(local, "_command", lambda: ("helper",))
+    events = []
+    cancelled = Event()
+
+    class Worker:
+        returncode = 0
+
+        def __init__(self, command, **kwargs):
+            assert kwargs["stdin"] == subprocess.PIPE
+            events.append(command)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            events.append("kill")
+
+        def wait(self):
+            events.append("wait")
+
+        def communicate(self, payload, timeout):
+            if events[-1][1] == "--check":
+                assert payload is None
+                return b"zh_CN\n", None
+            if payload is not None:
+                assert payload == b"\x10\x00" * rate * channels
+                if events[-1][2] == "zh_CN":
+                    self.returncode = None
+                    cancelled.set()
+                raise subprocess.TimeoutExpired(events[-1], timeout)
+            return "下午三点 ，去开会。\n".encode(), None
+
+    monkeypatch.setattr(local.subprocess, "Popen", Worker)
+    fn = local.local_speech
+    assert fn("available") and not events
+    assert fn("check", locale="zh_CN") == "zh_CN"
+    audio = _recording(rate, channels)
+    assert fn("transcribe", audio) == "下午三点，去开会。"
+    assert events[-1] == ["helper", "--pcm", "system", str(rate), str(channels)]
+    assert fn("transcribe", audio, locale="zh_CN", cancelled=cancelled) == ""
+    assert events[-2:] == ["kill", "wait"]
+    assert fn("transcribe", audio, cancelled=cancelled) == ""
+    assert events[-1] == "wait"
+
+
+def test_invalid_audio_and_foreign_paths_never_start_helper(monkeypatch):
+    from plugins.foundation.capabilities import local_speech as local
+
+    monkeypatch.setattr(local, "_command", lambda: ("helper",))
+    monkeypatch.setattr(local.subprocess, "Popen", lambda *a, **k: pytest.fail("不应启动"))
+    for data in (b"abc", _recording()[:-3], _recording(12000), _recording(seconds=66), "/not/an/audio/path"):
+        with pytest.raises(ValueError):
+            local.local_speech("transcribe", data)
+    with pytest.raises(ValueError):
+        local.local_speech("check", locale="../../file")
+
+
 def test_local_dictation_keeps_recording_private_and_cleans_up(bot, monkeypatch):
     speech = import_module(bot.__name__ + ".speech")
     parent = SimpleNamespace(c=bot.controller())
-    monkeypatch.setattr(speech, "local_command", lambda: ("offline",))
-    visited = []
+    calls = []
 
-    def offline(command, **kwargs):
-        path = Path(command[-1])
-        visited.append(path)
-        assert path.read_bytes() == b"wav" and command[0] == "offline"
-        assert kwargs["timeout"] <= 60
-        return SimpleNamespace(returncode=0, stdout="下午三点\n".encode())
+    def offline(action, audio=None, **options):
+        calls.append((action, audio))
+        if action == "available":
+            return True
+        if audio == b"timeout":
+            raise RuntimeError("本机听写超时")
+        return "下午三点"
 
-    monkeypatch.setattr(speech.subprocess, "run", offline)
+    def resolve(name):
+        assert name == "speech.local"
+        return offline
+
+    monkeypatch.setattr(speech.model, "capability", resolve)
     name, transcribe = speech.recognizer(parent)
     assert "本机" in name and transcribe(b"wav") == {"text": "下午三点"}
-    assert not visited[-1].exists()
-
-    def timeout(command, **kwargs):
-        visited.append(Path(command[-1]))
-        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-
-    monkeypatch.setattr(speech.subprocess, "run", timeout)
     with pytest.raises(speech.SpeechError, match="本机听写"):
-        transcribe(b"wav")
-    assert not visited[-1].exists()
+        transcribe(b"timeout")
+    assert calls == [("available", None), ("transcribe", b"wav"), ("transcribe", b"timeout")]
     with pytest.raises(speech.SpeechError, match="402") as caught:
         speech.transcribe_http(
             lambda *a, **k: dict(status=402, text="private details"), {"模型名称": "asr", "API_URL": "local"}, b"wav"
@@ -268,6 +342,47 @@ def test_no_fast_model_retry_after_output(bot, qtbot, monkeypatch):
     qtbot.waitUntil(lambda: not c.active)
     assert c.data["jobs"][-1]["status"] == "error" and not c.data["jobs"][-1].get("modelIssue")
     assert "429" in c.primary["chat"][-1]["text"] and "modelIssue" not in c.primary["chat"][-1]
+
+
+def test_pdf_text_and_unreadable_pages_use_the_same_reader_everywhere(bot, tmp_path):
+    from PyQt5.QtGui import QPainter, QPdfWriter
+    from pypdf import PdfWriter
+
+    docs = import_module(bot.__name__ + ".documents")
+    assert "⽩桦厅 ⻘篁茶会 ⼀共 ① 3² ㎏".translate(docs._PDF_RADICALS) == "白桦厅 青篁茶会 一共 ① 3² ㎏"
+    source = tmp_path / "交接.pdf"
+    writer = QPdfWriter(str(source))
+    painter = QPainter(writer)
+    try:
+        painter.drawText(100, 400, "River Pier 57")
+        assert writer.newPage()
+        assert writer.newPage()
+        painter.drawText(100, 400, "Held 3")
+    finally:
+        painter.end()
+    del writer
+
+    content = docs.text(source)
+    compact = "".join(content.split())
+    assert compact.index("第1页RiverPier57") < compact.index("第2页（没有可提取的文字）") < compact.index("第3页Held3")
+    assert not docs.prefix(source)
+    pdf = PdfWriter()
+    pdf.add_blank_page(width=240, height=300)
+    pdf.write(source)
+    with pytest.raises(ValueError, match="没有可提取的文字"):
+        docs.text(source)
+    for _ in range(100):
+        pdf.add_blank_page(width=240, height=300)
+    pdf.write(source)
+    with pytest.raises(ValueError, match="超过 100 页"):
+        docs.text(source)
+    pdf.encrypt(tmp_path.name)
+    pdf.write(source)
+    with pytest.raises(ValueError, match="未加密"):
+        docs.text(source)
+    source.write_bytes(b"not a document")
+    with pytest.raises(ValueError, match="无法打开 PDF"):
+        docs.text(source)
 
 
 def test_document_parts_are_text_only_and_malformed_material_is_explicit(bot, tmp_path):

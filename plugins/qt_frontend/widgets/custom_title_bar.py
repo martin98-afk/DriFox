@@ -1214,16 +1214,18 @@ class _TopRowDragFilter(QObject):
                 self.install_tree(child)
 
     def _in_workbench_tab_button(self, obj) -> bool:
-        """obj 是否位于右侧工作台页签标签内（仅页签按钮，不含 tab 行空白/其它按钮）。"""
+        """工作台页签、全屏对话及其退出箭头自行处理点击，空白处仍可拖动窗口。"""
         if not isinstance(obj, QWidget):
             return False
         win = self.bar.window()
         panel = getattr(win, "workbench_panel", None)
-        buttons = getattr(panel, "_tab_buttons", None)
-        if not buttons:
+        if panel is None:
             return False
+        buttons = getattr(panel, "_tab_buttons", ())
         widget = obj
         while widget is not None:
+            if widget is getattr(panel, "_chat_tab", None) or widget is getattr(panel, "_chat_exit_button", None):
+                return True
             if isinstance(widget, CustomTabButton) and widget in buttons:
                 return True
             widget = widget.parentWidget()

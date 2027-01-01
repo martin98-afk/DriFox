@@ -97,6 +97,67 @@ def test_left_card_toggle_keeps_chat_text(ui_app, qtbot, opening, request):
 
 
 @pytest.mark.ui
+@pytest.mark.parametrize("motion", [True, False])
+def test_session_switch_restores_left_dock_before_first_frame(ui_app, qtbot, monkeypatch, motion):
+    """折叠会话与带插件的折叠会话来回切换，首帧即落位，旧动画不能再移动正文。"""
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from tests.ui.test_history_first_paint import _make_messages, _seed_history
+
+    tm, chat = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    slot = tm._global_left_wrapper
+    qtbot.waitUntil(slot.isHidden)
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: motion)
+    reg = UIPluginRegistry.get_instance()
+    previous = tm._current_view_session_id()
+    dock, plain = [_seed_history(chat, _make_messages(1, False), f"dock-{motion}-{n}") for n in range(2)]
+    for sid in (dock, plain):
+        tm._sidebar_collapsed_by_scope[sid] = True
+        tm._wb_visible_by_scope[sid] = False
+
+    def geometry():
+        return tm._splitter.sizes(), tm._sidebar_splitter.sizes()
+
+    try:
+        assert tm._bind_session(dock) is chat
+        qtbot.wait(80)
+        collapsed = geometry()
+        _toggle_left_card(tm, "t-left-scope", True)
+        qtbot.waitUntil(lambda: slot.isVisible() and not slot._host_animating)
+        qtbot.wait(50)
+        expanded = geometry()
+        assert expanded[1][1] > 100
+        for sid in (plain, dock, plain, dock):
+            assert tm._bind_session(sid) is chat
+            expected = expanded if sid == dock else collapsed
+            assert tm._tab_panel._collapsed and slot.isVisible() == (sid == dock)
+            assert not slot._host_animating and not slot._pending_host_hide
+            assert geometry() == expected
+            qtbot.wait(30)
+            assert geometry() == expected
+        qtbot.wait(300)
+        assert geometry() == expanded
+
+        # 两边在同一轮一起切换时，工作台把手也不应在下一拍挤动聊天区。
+        tm._wb_visible_by_scope[plain] = True
+        assert tm._bind_session(plain) is chat
+        right = geometry()
+        assert right[0][2] > 0 and right[1] == collapsed[1]
+        qtbot.wait(50)
+        assert geometry() == right
+        assert tm._bind_session(dock) is chat
+        assert geometry() == expanded
+        qtbot.wait(50)
+        assert geometry() == expanded
+    finally:
+        reg.unload_plugin("t-left-toggle")
+        if previous:
+            tm._bind_session(previous)
+        qtbot.waitUntil(slot.isHidden)
+
+
+@pytest.mark.ui
 @pytest.mark.parametrize("collapsed", [False, True])
 def test_session_switch_during_left_card_exit_keeps_sidebar_width(ui_app, qtbot, monkeypatch, collapsed):
     """退场时切会话，250 ms 后不能把动画中的临时宽度写回侧栏。"""

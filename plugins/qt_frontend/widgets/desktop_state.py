@@ -5,7 +5,7 @@ from PyQt5.QtCore import QEvent, QObject, QRect, Qt, QTimer
 from PyQt5.QtWidgets import QApplication
 
 from ..dependencies import base_settings, base_state
-from ..dispatch import watch_setting
+from ..dispatch import unwatch_setting, watch_setting
 
 _KEY = "desktop_window"
 
@@ -47,6 +47,7 @@ def visible_rect(saved, areas: list[QRect], minimum) -> QRect:
 class DesktopState(QObject):
     enabled = True
     _stopped = False
+    _write_unconfirmed = False
 
     def __init__(self, window):
         super().__init__(window)
@@ -68,11 +69,21 @@ class DesktopState(QObject):
 
     def bind_settings(self):
         # 热更新时旧窗口和配置服务可能分批更新，同一项仅订阅一次。
+        if self._stopped:
+            return
         item = getattr(base_settings(), "remember_desktop_state", None)
-        if item is not None and item is not getattr(self, "_setting", None):
+        if item is getattr(self, "_setting", None):
+            return
+        self._unbind_setting()
+        if item is not None:
             self._setting = item
             watch_setting(item, self._setting_changed)
             self._setting_changed(item)
+
+    def _unbind_setting(self):
+        if (item := getattr(self, "_setting", None)) is not None:
+            self._setting = None
+            unwatch_setting(self, item)
 
     def _setting_changed(self, item):
         if item is not self._setting or self.enabled == bool(item.value):
@@ -84,10 +95,18 @@ class DesktopState(QObject):
         else:
             self.timer.stop()
             self.saved = {}
-            try:
-                base_state.set(_KEY, {})
-            except Exception:
-                logger.exception("[Desktop] 清除窗口状态失败")
+            self._write({})
+
+    def _write(self, data: dict):
+        # 状态服务会保留失败的提交。即使随后切回上次已保存的会话，也要用最新选择覆盖待写值。
+        try:
+            base_state.set(_KEY, data)
+        except Exception:
+            self._write_unconfirmed = True
+            logger.exception("[Desktop] 保存窗口状态失败" if data else "[Desktop] 清除窗口状态失败")
+        else:
+            self._write_unconfirmed = False
+            self.saved = data
 
     def eventFilter(self, obj, event):
         if event.type() in (QEvent.Move, QEvent.Resize, QEvent.WindowStateChange):
@@ -105,7 +124,7 @@ class DesktopState(QObject):
             return
         self._stopped = True
         self.enabled = False
-        self._setting = None
+        self._unbind_setting()
         self.timer.stop()
         window = self.parent()
         if window is not None:
@@ -173,8 +192,12 @@ class DesktopState(QObject):
         if self._stopped:
             return
         self.timer.stop()
+        if not self.enabled:
+            if self._write_unconfirmed:
+                self._write({})
+            return
         window = self.parent()
-        if not self.enabled or not window._geometry_applied:
+        if not window._geometry_applied:
             return
         try:
             data = self.saved.copy()
@@ -198,8 +221,7 @@ class DesktopState(QObject):
                     data["session_id"] = "" if view._is_temp_scope or blank else sid
                     data["sidebar_collapsed"] = window._sidebar_collapsed_by_scope.get(scope, False)
                     data["workbench_visible"] = window._wb_visible_by_scope.get(scope, False)
-            if data != self.saved:
-                base_state.set(_KEY, data)
-                self.saved = data
+            if self._write_unconfirmed or data != self.saved:
+                self._write(data)
         except Exception:
             logger.exception("[Desktop] 保存窗口状态失败")

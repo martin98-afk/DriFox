@@ -816,6 +816,12 @@ class CardContainer(QWidget):
         if not self._expand_timer.isActive():
             self._expand_timer.start(0)
 
+    def flush_pending_layout(self) -> None:
+        """会话切换时立即合并剩余显隐请求，避免空容器占到下一帧。"""
+        if self._expand_timer is not None and self._expand_timer.isActive():
+            self._expand_timer.stop()
+            self._flush_expand()
+
     def _flush_expand(self):
         # setSizes 会同步触发 Resize，排队时动画可能尚未 start。
         # 到期时复查方向，否则每次都在第 0 帧重启动画，拖窄后重开会一直停在宽度 0。

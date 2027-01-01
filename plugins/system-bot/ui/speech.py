@@ -2,19 +2,13 @@
 
 import io
 import json
-import os
-import platform
 import re
-import subprocess
-import sys
-import tempfile
 import time
 import uuid
 import wave
-from functools import cache, partial
-from pathlib import Path
+from functools import partial
 from queue import Empty, SimpleQueue
-from threading import Thread
+from threading import Event, Thread
 
 from PyQt5.QtCore import QObject, QTimer
 from PyQt5.QtWidgets import QInputDialog, QMessageBox
@@ -29,44 +23,19 @@ class SpeechError(ValueError):
     """可直接展示给用户的固定提示，禁止透传服务端响应。"""
 
 
-@cache
-def local_command():
-    if sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0] or 0) < 26:
-        return ()
-    if getattr(sys, "frozen", False):
-        helper = Path(sys.executable).resolve().parents[1] / "Helpers" / "drifox-bot-speech"
-        if helper.is_file() and os.access(helper, os.X_OK):
-            return (str(helper),)
-        return ()
-    source = Path(__file__).resolve().parents[3] / "native" / "bot-speech" / "main.swift"
-    if source.is_file() and Path("/usr/bin/xcrun").is_file():
-        return ("/usr/bin/xcrun", "swift", str(source))
-    return ()
-
-
-def transcribe_local(wav):
-    """只在转写工作线程执行。失败时由用户决定是否换服务，绝不重发录音。"""
-    command = local_command()
-    if not command:
-        raise SpeechError("本机听写不可用，请在自定义里选择语音服务。")
+def local_available():
     try:
-        with tempfile.TemporaryDirectory(prefix="drifox-speech-") as directory:
-            path = Path(directory) / "speech.wav"
-            path.write_bytes(wav)
-            result = subprocess.run(
-                [*command, str(path)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=45,
-            )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise SpeechError("本机听写未能完成，请重试或切换语音服务。") from exc
-    if result.returncode == 69:
-        raise SpeechError("本机没有当前语言的听写模型，请在系统设置中启用听写，或切换语音服务。")
-    if result.returncode:
-        raise SpeechError("本机听写不可用，请重试或切换语音服务。")
-    return {"text": result.stdout.decode("utf-8").strip()}
+        return bool(model.capability("speech.local")("available"))
+    except (ValueError, RuntimeError):
+        return False
+
+
+def transcribe_local(wav, *, cancelled=None):
+    """复用宿主的本机听写，失败时不把音频交给另一个服务重试。"""
+    try:
+        return {"text": model.capability("speech.local")("transcribe", wav, cancelled=cancelled)}
+    except (ValueError, RuntimeError) as exc:
+        raise SpeechError(str(exc)) from exc
 
 
 def transcribe_http(request, cfg, wav):
@@ -98,7 +67,7 @@ def transcribe_http(request, cfg, wav):
 
 
 def recognizer(parent):
-    if parent is not None and parent.c.data["prefs"].get("speechSource") != "service" and local_command():
+    if parent is not None and parent.c.data["prefs"].get("speechSource") != "service" and local_available():
         return "Mac 本机听写 · 录音不上传", transcribe_local
     try:
         providers = [p for p in model.capability("provider.list")() or [] if p.get("capability_type") == ASR]
@@ -223,6 +192,7 @@ class Speech(QObject):
         self.timer.timeout.connect(self.poll)
         self.recording = self.reader = self.recognize = self.results = None
         self.continuous = False
+        self.cancel_local = None
         self.job = self.scope = ""
         self.c.shutting_down.connect(self.stop)
         self.c.changed.connect(self.changed)
@@ -282,6 +252,9 @@ class Speech(QObject):
         ):
             return False
         self.scope = scope
+        if recognize is transcribe_local:
+            self.cancel_local = Event()
+            recognize = partial(recognize, cancelled=self.cancel_local)
         self.recognize = recognize
         self.continuous = continuous
         self.listen()
@@ -311,6 +284,9 @@ class Speech(QObject):
 
     def stop(self, message=""):
         self.stop_recording()
+        if self.cancel_local is not None:
+            self.cancel_local.set()
+            self.cancel_local = None
         self.recognize = self.results = None
         self.silence()
         self.continuous = False

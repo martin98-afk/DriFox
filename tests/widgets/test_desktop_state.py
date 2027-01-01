@@ -1,5 +1,6 @@
 """窗口现场属于本机 app_state。窗口位置保存和恢复统一用客户区坐标。"""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -84,6 +85,44 @@ def test_maximized_and_fullscreen_restore_normal_bounds(desktop, qtbot, fullscre
     assert again.isFullScreen() if fullscreen else again.isMaximized()
     again.showNormal()
     assert again.geometry() == rect
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_reverting_after_save_failure_does_not_restore_stale_session(desktop, monkeypatch, tmp_path, committed):
+    """保存没有得到确认后，用户又选回原会话。后续无关的保存不能带回中间会话。"""
+    from plugins.foundation.utils import app_state
+
+    monkeypatch.setattr(app_state, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(app_state, "_cache", None)
+    monkeypatch.setattr(app_state, "_pending", {})
+    monkeypatch.setattr(app_state, "_version", app_state._UNREAD)
+    monkeypatch.setattr(app_state, "_submit", None)
+    monkeypatch.setattr(desktop_state, "base_state", app_state)
+    _, launch = desktop
+    window = launch()
+    view = SimpleNamespace(_current_session_id="first", _is_temp_scope=False, _is_new_chat_draft=False)
+    monkeypatch.setattr(window, "get_current_window", lambda: view)
+    state = window._desktop_state
+    state.ready = True
+    state.save()
+    assert app_state.get("desktop_window")["session_id"] == "first"
+
+    def interrupted(changes):
+        if committed:
+            app_state._commit(changes)
+        raise OSError("写入中断或回执丢失")
+
+    monkeypatch.setattr(app_state, "_submit", interrupted)
+    view._current_session_id = "second"
+    state.save()
+    assert app_state.get("desktop_window")["session_id"] == "second"
+    monkeypatch.setattr(app_state, "_submit", None)
+    view._current_session_id = "first"
+    state.save()
+    app_state.set("unrelated", True)
+    stored = json.loads(app_state._state_file().read_bytes())
+    assert stored["unrelated"] is True
+    assert stored["desktop_window"]["session_id"] == "first"
 
 
 def test_minimized_reopens_visible(desktop):
@@ -203,6 +242,38 @@ def test_live_upgrade_captures_visible_history_without_replaying_startup(desktop
     assert storage["desktop_window"]["sidebar_collapsed"]
 
 
+def test_bound_refresh_survives_live_upgrade_and_cancels_at_shutdown(desktop, qapp, monkeypatch):
+    _, launch = desktop
+    window = launch()
+    qapp.processEvents()
+    state = window._desktop_state
+    refresh = Mock()
+    schedule = Mock()
+    monkeypatch.setattr(window, "_sync_plugin_titlebar_tabs", refresh)
+    monkeypatch.setattr(state, "schedule", schedule)
+    # 旧窗口尚未安装桌面记忆，随后热更新为当前版本。
+    del window._desktop_state
+    monkeypatch.setattr(window, "_wb_scope_key", lambda: "legacy")
+    window._remember_sidebar_collapsed(True)
+    assert window._sidebar_collapsed_by_scope["legacy"]
+    window._on_session_bound({})
+    qapp.processEvents()
+    refresh.assert_called_once_with()
+    schedule.assert_not_called()
+    window._desktop_state = state
+    for _ in range(3):
+        window._on_session_bound({})
+    qapp.processEvents()
+    assert refresh.call_count == 2
+    schedule.assert_called_once_with()
+
+    window._on_session_bound({})
+    window._session_bound_sync_pending = False
+    qapp.processEvents()
+    assert refresh.call_count == 2
+    schedule.assert_called_once_with()
+
+
 def test_disable_cancels_pending_saves_and_reenable_captures_current_view(desktop, monkeypatch):
     storage, launch = desktop
     item = desktop_state.base_settings().remember_desktop_state
@@ -228,6 +299,60 @@ def test_disable_cancels_pending_saves_and_reenable_captures_current_view(deskto
     item.value = True
     assert storage["desktop_window"]["session_id"] == "second"
     assert storage["desktop_window"]["rect"] == [25, 30, 641, 500]
+
+
+def test_live_settings_replacement_releases_previous_channels(desktop, monkeypatch):
+    from plugins.foundation.utils.config_items import ConfigItem
+
+    _, launch = desktop
+    items = [ConfigItem("General", "RememberDesktopState", True) for _ in range(25)]
+    cfg = SimpleNamespace(remember_desktop_state=items[0])
+    monkeypatch.setattr(desktop_state, "base_settings", lambda: cfg)
+    window = launch()
+    state = window._desktop_state
+    separate = []
+    items[0].valueChanged.connect(separate.append)
+    for item in items[1:]:
+        cfg.remember_desktop_state = item
+        window.enable_desktop_state()
+        window.enable_desktop_state()
+    assert items[-1].valueChanged.has_listeners()
+    assert sum(item.valueChanged.has_listeners() for item in items[1:-1]) == 0
+    items[0].value = False
+    assert separate == [False]
+    assert state.enabled
+    items[-1].value = False
+    assert not state.enabled
+    state.stop()
+    state.bind_settings()
+    assert not items[-1].valueChanged.has_listeners()
+    assert items[0].valueChanged.has_listeners()
+
+
+def test_disabled_retries_only_an_unconfirmed_clear_on_exit(desktop, monkeypatch):
+    from plugins.foundation.utils.config_items import ConfigItem
+
+    storage, launch = desktop
+    item = ConfigItem("General", "RememberDesktopState", True)
+    monkeypatch.setattr(desktop_state, "base_settings", lambda: SimpleNamespace(remember_desktop_state=item))
+    window = launch()
+    storage["desktop_window"] = {"session_id": "previous"}
+    attempts = []
+
+    def interrupted(key, data):
+        attempts.append(data.copy())
+        if len(attempts) == 1:
+            raise OSError("暂时无法写入")
+        storage[key] = data
+
+    monkeypatch.setattr(desktop_state.base_state, "set", interrupted)
+    item.value = False
+    assert storage["desktop_window"]["session_id"] == "previous"
+    assert not window._desktop_state.timer.isActive()
+    window._do_save_geometry()
+    window._do_save_geometry()
+    assert storage["desktop_window"] == {}
+    assert attempts == [{}, {}]
 
 
 def test_disabled_ignores_saved_session_geometry_and_old_sidebar_preferences(desktop, monkeypatch):

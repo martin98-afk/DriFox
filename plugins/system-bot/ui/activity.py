@@ -30,10 +30,14 @@ AUTO_PLAN = (
     "需要分工或等待用户输入时才输出下面的 JSON，不加代码围栏。"
 )
 FOLLOWUP_PLAN = (
-    "继续之前的工作、确认选项、修改、验证和日常聊天都直接自然回复，无需 JSON。"
-    "仅在有独立交付目标的新工作、需要分工或等待用户输入时才输出下面的 JSON。"
-    "独立的新工作设 newActivity 为 true，title 写简短具体的任务名，reply 中保留完整答复。"
-    "其他情况设为 false。不确定时继续原工作，不要问用户如何分组。"
+    "本轮沿用同一主对话。请在本次作答时一并判断用户是否开始了独立的新工作，无须询问或调用工具来分组。"
+    "选择、纠正、补充、修改、追问、核验、闲聊都保留原工作，即便措辞变化很大。"
+    "只有完成目标已独立变化才设 newActivity 为 true，title 写简短具体的任务名。"
+    "不确定时设为 false。输出下面的 JSON，先写 reply，完整保留用户要求的正文格式和语言，不加代码围栏。"
+)
+DIRECT_LABEL = (
+    "只需你本人回答，不分派任务。needsInput 仅在确实等待用户处理时为 true。"
+    '{"reply":"完整答复","newActivity":false,"title":"","needsInput":false,"assignments":[]}。'
 )
 TEAM_PLAN = (
     "复杂任务可交给助手独立取证和复核，避免重复执行操作。用户要求多人独立完成时，直接在 assignments 里分派。"
@@ -58,8 +62,12 @@ def provisional(job):
     )
 
 
-def plan_instructions(job):
-    return (FOLLOWUP_PLAN if provisional(job) else AUTO_PLAN) + TEAM_PLAN
+def wants_label(job):
+    return provisional(job) and not job.get("chatOnlyTurn")
+
+
+def plan_instructions(job, *, can_delegate=True):
+    return (FOLLOWUP_PLAN if wants_label(job) else AUTO_PLAN) + (TEAM_PLAN if can_delegate else DIRECT_LABEL)
 
 
 MAX_ACTIVE = 4
@@ -69,7 +77,7 @@ _NEW = re.compile(
 )
 _ADDITIONAL = re.compile(r"^(?:另外|再帮我|顺便|同时|还有个|also\b|separately\b)", re.I)
 _LAST_REPLY = re.compile(
-    r"刚才|刚刚|上一(?:轮|条)|上面(?:那|的)|\b(?:previous|last) (?:answer|reply|message|response)\b", re.I
+    r"刚才|刚刚|[你您我]说的|上一(?:轮|条)|上面(?:那|的)|\b(?:previous|last) (?:answer|reply|message|response)\b", re.I
 )
 _REPLACE_FILE = re.compile(
     r"^(?:请|帮我)?(?:继续|接着|还是|补充|再加|再看|追加|改用|换成|用这.{0,6}(?:替换|更新|重做|重算)|"
@@ -547,24 +555,40 @@ def aside_history(target, jobs, text, requested, materials):
     return recall.relevant(current, text, COMMON_TERMS)
 
 
+# 仅用于没有结构化归属的回复。指代或修改意味着需保留上下文，不能据此新分组。
+_CONTEXT = re.compile(
+    r"^(?:请|帮我|给我|麻烦你)?(?:再|先|只|仍|还|把|增加|加上|改|换|跟|按)|"
+    r"这(?!个?[周月年天])|那|同样|前面|其中|保留|分别|还是|换一|"
+    r"\b(?:it|its|this|that|them|these|those|instead|again|same|also|previous|former|latter)\b|"
+    r"^(?:please )?(?:change|replace|remove|keep|add)\b",
+    re.I,
+)
+
+
 def independent_result(job, history, reply):
-    """纯文本模型在交付后补归属。只看这一轮请求和答复共同引入、旧活动中未出现的主题。"""
-    if not provisional(job) or job.get("chatOnlyTurn") or not reply:
+    """模型只返回正文时再整理侧栏。已发给模型的历史与这一步判断无关。"""
+    if not wants_label(job) or not reply:
         return False
 
-    def terms(text):
+    text = job["task"][:512].strip()
+    if _STEER.search(text) or _LAST_REPLY.search(text) or recall.explicit_reference(text) or _CONTEXT.search(text):
+        return False
+
+    def terms(value):
         return {
             word
-            for word in _terms(text) - COMMON_TERMS
-            if not word.isascii() or (len(word) >= 3 and not word.isdigit())
+            for word in _terms(value) - COMMON_TERMS
+            if (not word.isascii() or (len(word) >= 3 and not word.isdigit()))
+            and not re.fullmatch(r"第[一二三四五六七八九十]", word)
         }
 
-    prompt = terms(job["task"][:512])
+    prompt = terms(text)
     if len(prompt) < 5:
         return False
     result = terms(reply[:1500])
+    # 简短的应答、回执没有足够信息。答复也可能很具体但不重复提问的用词。
     shared = prompt & result
-    if len(shared) < 3:
+    if len(shared) < 3 and len(result - prompt) < 3:
         return False
     # 只有同活动公开的问答参与判断，不使用其他聊天、思考或工具输出。
     prior = terms(job.get("activityTitle", ""))
@@ -575,7 +599,7 @@ def independent_result(job, history, reply):
         if row.get("who") == "User" or row.get("botId") == job["targetId"]:
             prior.update(terms(row["text"][:1500]))
             found = True
-    # 新要求可以很长。只要成品仍在使用原方案的内容，就保留原活动。
+    # 只要正文仍在沿用原方案的内容，就保留原活动。
     return found and not (shared & prior) and len((prompt | result) & prior) < 2
 
 

@@ -156,6 +156,18 @@ def watch_setting(item, callback):
     watch_channel(callback.__self__, channel, changed)
 
 
+def unwatch_setting(owner, item):
+    """设置源更换时只移除该对象对旧项的订阅，保留其他窗口和其他设置项。"""
+    subscriptions = getattr(owner, "_drifox_setting_subscriptions", None)
+    if subscriptions is None:
+        return
+    channel = item.valueChanged
+    for entry in tuple(subscriptions.tokens):
+        if entry[0] is channel:
+            subscriptions.tokens.remove(entry)
+            channel.disconnect(entry[1])
+
+
 def watch_channel(owner, channel, callback):
     """把事件订阅的有效期绑定到 Qt 对象。"""
     subscriptions = getattr(owner, "_drifox_setting_subscriptions", None)

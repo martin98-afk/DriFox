@@ -503,7 +503,9 @@ class SettingsWebPage(QWidget):
         # 骨架不表示空页，直接说明正在加载；文字仍走原来的首帧交接。
         ink.setAlpha(170)
         painter.setPen(ink)
-        status = "设置页暂未响应，切换页面后可重试" if self._load_stalled else "正在加载设置…"
+        status = "正在加载设置…"
+        if self._load_stalled:
+            status = "设置组件启动较慢，稍后会自动显示" if self._waiting_for_renderer else "设置页暂未响应，切换页面后可重试"
         painter.drawText(QRect(16, 0, self.width() - 32, 30), Qt.AlignLeft | Qt.AlignVCenter, status)
         painter.setPen(Qt.NoPen)
         for i, y in enumerate((34, 114, 194)):
@@ -1177,9 +1179,10 @@ class SettingsWebPage(QWidget):
         super().hideEvent(event)
         self._search_target = ""
         self._sync_render_visibility()
-        if self._load_stalled:
+        if self._load_stalled and not self._waiting_for_renderer:
             self._suspend_view()
         elif not self._suspended:
+            # 共享宿主首次启动较慢时也保留原来的短暂复用期，避免快速切回从头启动。
             self._suspend_timer.start()
 
     def resizeEvent(self, event):  # noqa: N802 - Qt 回调

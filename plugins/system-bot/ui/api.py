@@ -89,7 +89,7 @@ class Api(Services):
         state["selection"] = selection(self.c.current)
         state["skipApproval"] = self.c.skip_approval
         state["primaryId"] = self.c.primary["id"]
-        state["localSpeech"] = bool(speech.local_command())
+        state["localSpeech"] = speech.local_available()
         state["upcoming"] = [
             dict(id=t["id"], activityId=t.get("activityId") or t["id"], title=t.get("title"), nextAt=t.get("nextAt"))
             for t in self.data["schedules"]
