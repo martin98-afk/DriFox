@@ -14,7 +14,18 @@
   "components": {
     "services": true
   },
+  "service_contracts": {
+    "service.integrations:github_review": {
+      "summary": "复用 GitHub 账号或发起独立 OAuth 登录，读写 PR、审查评论、提交建议并执行合并",
+      "version": 1,
+      "surfaces": ["ui"],
+      "signature": "(path='', *, method='GET', params=None, body=None, identity=None, action='', cancel=None, progress=None)",
+      "returns": "空路径返回当前登录名和绑定代次或空值，请求返回状态与响应正文",
+      "example": "profile = pool['service.integrations:github_review']()"
+    }
+  },
   "capabilities": [
+    "service.integrations:github_review",
     "service.session_service:agents",
     "service.session_service:chat_engine",
     "service.session_service:chat_session",

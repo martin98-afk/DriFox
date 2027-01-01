@@ -191,6 +191,29 @@ UI 插件显式声明高风险能力 `session.background` 后，在主线程调�
 
 平台插件只需注入 `service.system-im:register_platform` 即可交付适配器。平台本身无需申请后台会话权限。跨插件服务见[平台接入示例](gateway-platforms.md)和[IM 服务列表](../../plugins/system-im/README.md)。
 
+### 复用 GitHub 登录和独立设备授权
+
+`service.integrations:github_review` 是外部集成插件提供的桌面 UI 服务。消费插件必须在清单中精确声明并获得授权。它可以使用当前 GitHub 账号查看私有代码、提交审查、应用修改建议和合并 PR。接入方应在写入前显示账号和目标并让用户明确操作。
+
+```python
+key = "service.integrations:github_review"
+review = pool[key] if key in pool else None
+identity = review() if review else None
+if identity:
+    # 在后台线程中执行网络请求。整个审查页复用同一份身份快照。
+    result = review("/repos/owner/project/pulls/42", identity=identity)
+```
+
+- 无参调用只返回 `login` 和 `generation`。没有绑定 GitHub 账号时返回空值。宿主负责个人账号的登录、凭据和请求认证。接口不接受域名、自定义请求头或访问令牌。
+- 通过 `method`、`params`、`body` 指定方法、查询参数和 JSON 请求体。支持当前用户、PR 搜索、差异与活动、检查、版本文件、审查评论、标签、审查人、合并及限定的 GraphQL 审查操作。具体路径见 [GitHub 审查接口](../../plugins/integrations/capabilities/github_review.py)。
+- 响应包括 `status`，成功时包含 `text`，正文超过 16 MiB 时仅标记 `truncated`。登录变化后旧身份失效，应刷新列表并切换到对应账号的草稿。不要通过其他账号重试写入。
+
+独立授权由审查页的用户操作触发。以下操作在后台线程运行。系统密钥库按数据目录和插件名分开保存授权，不绑定个人信息、创建同步仓库或返回访问令牌。
+
+- `review(action="login", cancel=event, progress=on_code)` 打开 GitHub 设备授权页，回调只收到一次性用户验证码。登录完成后返回含 `login` 和本机绑定标识的身份快照。使用 `threading.Event` 取消等待，关闭页面时调用 `event.set()`。
+- `review(action="saved")` 返回本插件的独立登录快照或空值。后续请求用 `identity` 传回快照，不能混用个人账号和独立授权。
+- `review(action="logout", identity=snapshot)` 删除本机该插件的独立登录。不会撤销 GitHub 上的应用授权或断开个人同步。
+
 ### 跨插件服务的发布、重绑与排障
 
 一个插件可以发布一个可调用操作，另一个插件用现有的能力池接入。服务可以晚于使用方加载。上游退出时，使用方只停止依赖它的功能。若整个插件都必须等待另一个插件安装且版本合适，仍应使用清单的 `dependencies.plugins`。
