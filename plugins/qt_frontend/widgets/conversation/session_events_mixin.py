@@ -614,6 +614,10 @@ class SessionEventsMixin(ConversationHost):
                     continue
                 if message.get("role") == "tool_running":
                     self._tool_card_map[cid] = card
+                    # 切回时补水可能走差量捷径或卡上原本就没画出运行框（离开期间才开始
+                    # 的工具 / 事件丢失）：补齐运行框本身，不能只记页脚计时。
+                    if isinstance(card, MessageCard) and card._find_tool_progress(cid) is None:
+                        card.update_tool_streaming(cid, message["name"], message["arguments"])
                     card.mark_tool_started(cid, message["name"], message["arguments"], started_at=message["started_at"])
             if sys.platform == "win32" and pending_kept and isinstance(card, MessageCard):
                 from ..card_viewers import CodeWebViewer
@@ -706,7 +710,12 @@ class SessionEventsMixin(ConversationHost):
                     kept["stream_snapshot"] = round_messages
                     return
             has_rich = any(
-                isinstance(m, dict) and (m.get("role") == "tool" or m.get("reasoning_content") or m.get("tool_calls"))
+                isinstance(m, dict)
+                and (
+                    m.get("role") in ("tool", "tool_running")
+                    or m.get("reasoning_content")
+                    or m.get("tool_calls")
+                )
                 for m in round_messages
             )
             if has_rich or has_quotes:
