@@ -19,7 +19,7 @@ from PyQt5.QtWidgets import QApplication
 
 from ...dependencies import base_paths, command_parser, engine_messages, event_bus, model_metadata
 from ...qt.info_bar import InfoBar
-from ...session_client import session_ids
+from ...session_client import display_state, session_ids
 from ...utils import memory_governor
 from ..message_card import MessageCard
 from ..tab_manager_window import TabManagerWindow, _waiting_for_submit
@@ -483,7 +483,12 @@ class ReplyMixin(ConversationHost):
                 self._current_session_id = session.session_id
 
         history = self.__dict__.get("history_manager")
-        if history and getattr(history, "is_archiving", lambda _: False)(self._current_session_id) is True:
+        display = display_state(_mw_attr(self, "backend"), self._current_session_id)
+        # 这里只负责提前提示，后端仍在 _reserve_session_send 中与归档互斥。
+        if history and (
+            display.get("archiving", True)
+            and getattr(history, "is_archiving", lambda _: False)(self._current_session_id) is True
+        ):
             InfoBar.warning("会话正在归档", "请在其他会话中发送。", parent=self.window())
             return
         # 用户已选择在当前会话发送，迟到的历史读取不得再切走。
@@ -783,13 +788,17 @@ class ReplyMixin(ConversationHost):
             user_card._existing_team_turn = True
         if not turn_id and not ephemeral:
             turn_id = uuid.uuid4().hex
+        location = {}
         user_card = user_card or self._append_user_message(
             user_text,
+            **({"submit_location": location} if display else {}),
             scroll=not ephemeral,
             image_attachments=_image_paths or None,
             input_meta=input_meta,
             source_message={"role": "user", "content": user_text, "_hook_event": hook_event} if hook_event else None,
         )
+        if location:
+            user_card._submit_location = location
         user_card._turn_id = turn_id
         user_card._restore_on_rejection = not (preserve_input or hook_event or ephemeral)
         if ephemeral:
@@ -1008,8 +1017,11 @@ class ReplyMixin(ConversationHost):
         # engine 缺失时回退 ``self._is_streaming``，而本方法就在 _on_send_clicked
         # 把该标志置 True 之后执行（延迟组件未建的首条消息必踩），回退值恒 True
         # → 每次正常发送都被误判成「撞忙」重投。
-        _engine = getattr(getattr(self, "backend", None), "engine_state", None)
-        _other_worker_busy = False
+        backend = getattr(self, "backend", None)
+        _session_sid = str(getattr(session, "session_id", "") or "")
+        display = display_state(backend, _session_sid)
+        _engine = getattr(backend, "engine_state", None) if "engine" not in display else None
+        _other_worker_busy = bool((display.get("engine") or {}).get("is_streaming"))
         if _engine is not None:
             try:
                 _other_worker_busy = bool(_engine.is_streaming)
@@ -1048,12 +1060,16 @@ class ReplyMixin(ConversationHost):
             )
             return
 
-        if session and self.backend.tool_resources:
+        if session and not display and self.backend.tool_resources:
             self.backend.set_session_context(session.session_id)
 
         # 图片附件路径透传给引擎：session 消息打 _image_attachments 标记，
         # 恢复会话时渲染缩略图预览条（此前漏传导致历史加载不显示图片预览）
         engine_kwargs = {}
+        if location := _mw_attr(user_card, "_submit_location"):
+            engine_kwargs["_location"] = location
+        if session and display:
+            engine_kwargs["_bind_tools"] = True
         if request_id := _mw_attr(assistant_card, "_submit_request_id"):
             engine_kwargs["_submit_request_id"] = request_id
         turn_id = getattr(user_card, "_turn_id", None)
@@ -1078,7 +1094,6 @@ class ReplyMixin(ConversationHost):
         if isinstance(refs, list) and refs:
             engine_kwargs["_session_refs"] = refs
         # 模型配置按会话解析：切窗口模型不影响本会话已发起的请求
-        _session_sid = str(getattr(session, "session_id", "") or "")
         _llm_config = self._get_session_model_config(_session_sid)
         if _llm_config:
             engine_kwargs["_llm_config"] = _llm_config
@@ -1864,9 +1879,12 @@ class ReplyMixin(ConversationHost):
 
     def _on_session_run_finished(self, sid: str, seq: int) -> None:
         """仅成功结束的请求可以续发。旧轮次、停止、确认错误和移除活动行均不续发。"""
-        if self._is_destroyed or not self.backend.owns_session(sid):
+        if self._is_destroyed:
             return
-        snapshot = self.backend.session_snapshot(sid)
+        display = display_state(self.backend, sid)
+        if not (display["owns"] if "owns" in display else self.backend.owns_session(sid)):
+            return
+        snapshot = display["run"] if "run" in display else self.backend.session_snapshot(sid)
         # 出队只表示占到执行槽。条目由本轮启动或终态事件确认，上一轮的成功通知不能删它。
         if snapshot.get("seq") != seq or snapshot.get("running") or snapshot.get("queued"):
             return
@@ -2435,9 +2453,15 @@ class ReplyMixin(ConversationHost):
         self._processed_tool_result_ids.add(tool_call_id)
         self._schedule_live_context_usage()
 
-        # 实时刷新缓存统计：工具结果到达时本轮 LLM usage 必已记录，
-        # 环形图无需等整轮对话结束才更新（不及时 Bug 修复）
-        self._refresh_cache_stats()
+        # 同一轮并行工具共用一次模型用量，不逐条同步查询执行进程。
+        if self.__dict__.get("context_usage_ring") is not None:
+            timer = self.__dict__.get("_tool_cache_stats_timer")
+            if timer is None:
+                timer = self._tool_cache_stats_timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.timeout.connect(self._refresh_cache_stats)
+            if not timer.isActive():
+                timer.start(40)
 
         if self._exclusive_ui_modes:
             # 独占模式（如 AutoLoop）：只记录日志，不操作 UI
@@ -2479,12 +2503,18 @@ class ReplyMixin(ConversationHost):
             self._sync_artifact_panel(artifacts)
         # 工作台浮层联动：文件写入类工具完成后刷新工作台各页
         try:
+            # 隐藏的工作台会在展开时自拉。撤销条和差异页独立于工作台，仍须实时同步。
+            tm = TabManagerWindow.get_instance()
+            panel = getattr(tm, "workbench_panel", None)
             if (
                 tool_name
-                and self.backend.file_recorder is not None
-                and self.backend.file_recorder.is_tracked_operation(tool_name)
+                and panel is not None
+                and tm.get_current_window() is self
+                and (self.__dict__.get("_pending_file_undo") or self.__dict__.get("_diff_review_tabs") or panel.isVisible())
             ):
-                self._push_workbench_updates()
+                recorder = self.backend.file_recorder
+                if recorder is not None and recorder.is_tracked_operation(tool_name):
+                    self._push_workbench_updates()
         except Exception:
             pass
         # 工具结果块由 append_tool_result 原地转换处理，无需额外动作
@@ -2639,7 +2669,9 @@ class ReplyMixin(ConversationHost):
         self._is_streaming = False
         self._toggle_send_stop(False)
         self._set_ai_state("idle")
-        self._restore_recovered_interjects()
+        display = display_state(_mw_attr(self, "backend"), _mw_team_current_session_id(self))
+        if display.get("recovered", True):
+            self._restore_recovered_interjects()
         # 缺陷 3：流结束仍有待输入浮动卡残留时一并收起（幂等）
         self._dismiss_pending_overlay_cards()
 
@@ -2723,13 +2755,18 @@ class ReplyMixin(ConversationHost):
         # 分支标签校准：本轮模型可能在会话里用 bash 自行 git switch/checkout，
         # 工作目录没变 → chip 的缓存键没变，不主动重检就会一直显示切走前的分支。
         # 延后到下一轮事件循环，不抢终渲染的主线程；缓存命中时零 git 开销。
-        QTimer.singleShot(0, self._update_branch)
+        QTimer.singleShot(0, lambda: self._update_branch(after_turn=True))
 
         # 先释放本轮任务邮件，再处理同轮注入的信。只有后者会拉起下一封，
         # 避免把刚启动的新邮件当成本轮未回复的旧信回滚。
         try:
             self._on_task_stream_finished()
-            self._finalize_injected_team_mails()
+            if (
+                display.get("team_mail", True)
+                or _mw_attr(self, "_injected_team_mails")
+                or (_mw_attr(self, "_team_injected_by_session") or {}).get(_mw_team_member_id(self))
+            ):
+                self._finalize_injected_team_mails()
         except (OSError, LookupError, RuntimeError) as exc:
             logger.warning(f"[TeamMail] 回复结束时未能同步团队邮件: {exc}")
 

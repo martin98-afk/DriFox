@@ -65,6 +65,7 @@ def test_catalog_wav_contents_and_legacy_settings(cfg):
 
 def test_player_switches_and_cancels_pending_audio(monkeypatch, qapp):
     monkeypatch.setattr(sounds, "_WINDOWS", False)
+    monkeypatch.setattr(sounds, "_MAC", False)
     media = pytest.importorskip("PyQt5.QtMultimedia")
     effect = Mock(Ready=2, Error=3)
     effect.status.return_value = 1
@@ -99,6 +100,54 @@ def test_player_switches_and_cancels_pending_audio(monkeypatch, qapp):
     assert create.call_count == 2
     assert effect.play.call_count == 2
     assert beep.call_count == 2
+
+
+def test_mac_sound_replacement_and_failure(monkeypatch, qapp):
+    from PyQt5 import QtCore
+
+    from PyQt5 import sip
+
+    def fake_player():
+        player = QtCore.QObject()
+        player.start = Mock()
+        player.kill = Mock()
+        player.finished = Mock()
+        player.errorOccurred = Mock()
+        player.deleteLater = Mock()
+        return player
+
+    first, second, third, closing = [fake_player() for _ in range(4)]
+    process = Mock(side_effect=[first, second, third, closing], FailedToStart=1)
+    monkeypatch.setattr(QtCore, "QProcess", process)
+    monkeypatch.setattr(sounds.Path, "is_file", lambda self: True)
+    monkeypatch.setattr(sounds, "_WINDOWS", False)
+    monkeypatch.setattr(sounds, "_MAC", True)
+    monkeypatch.setattr(sounds, "_mac_sound", None)
+    monkeypatch.setattr(sounds, "_effect", None)
+    monkeypatch.setattr(QApplication, "beep", Mock())
+    sounds.play_notification_sound("short")
+    first.start.assert_called_once_with("/usr/bin/afplay", [str(sounds._SOUND_DIR / "short.wav")])
+    sounds.play_notification_sound("wood")
+    first.kill.assert_called_once()
+    first.finished.connect.call_args.args[0](1)
+    assert sounds._mac_sound is second
+    sounds.play_notification_sound("none")
+    second.kill.assert_called_once()
+    second.finished.connect.call_args.args[0](1)
+    QApplication.beep.assert_not_called()
+    sounds.play_notification_sound("wood")
+    third.errorOccurred.connect.call_args.args[0](process.FailedToStart)
+    QApplication.beep.assert_called_once()
+    assert sounds._mac_sound is None
+    for player in (first, second, third):
+        player.deleteLater.assert_called_once()
+    sounds.play_notification_sound("short")
+    on_finished = closing.finished.connect.call_args.args[0]
+    sip.delete(closing)
+    on_finished(1)
+    assert sounds._mac_sound is None
+    closing.deleteLater.assert_not_called()
+    QApplication.beep.assert_called_once()
 
 
 @pytest.fixture

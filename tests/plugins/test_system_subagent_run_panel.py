@@ -323,6 +323,7 @@ class _FakeManager(QObject):
 
     def __init__(self):
         super().__init__()
+        self.panel_events = importlib.import_module("plugins.system-subagent.manager").PanelEvents(self)
         self._task_thread_ids = {}
         self._running_tasks = {}
         self._finished_tasks = {}

@@ -216,6 +216,10 @@ class Controller(QObject):
         return pool
 
     def _ui_session_of_window(self, wid: str) -> str:
+        # 每个流片段和工具事件都进这里。直接读窗口当前绑定，切换会话后不沿用旧值。
+        sid = getattr(self._owned_windows().get(wid), "_current_session_id", None)
+        if isinstance(sid, str) and sid:
+            return sid
         pool = self._pool(wid)
         if pool is not None and "session.read" in pool:
             try:
@@ -471,6 +475,13 @@ class Controller(QObject):
 
     def _read_session_messages(self, sid: str, wid: str):
         for pwid, pool in self._session_read_candidates(wid):
+            # 已授权当前窗口的会话读取，优先使用同一会话的本地投影。后台会话仍按 ID 读取。
+            win = self._owned_windows().get(pwid)
+            if sid and getattr(win, "_current_session_id", None) == sid:
+                current = getattr(getattr(win, "session_manager", None), "get_current_session", None)
+                session = current() if callable(current) else None
+                if getattr(session, "session_id", None) == sid and session.messages:
+                    return list(session.messages)
             reader = pool["session.read"]
             attempts = []
             if pwid:

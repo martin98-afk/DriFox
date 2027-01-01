@@ -43,31 +43,27 @@ _PHASE_LABELS = {
 class _Binding:
     """单个窗口的 manager 绑定：连接表 + 宿主引用"""
 
-    __slots__ = ("window_id", "main_widget", "manager", "connections", "releases")
+    __slots__ = ("window_id", "main_widget", "manager", "connections")
 
     def __init__(self, window_id: str, main_widget: Any, manager: Any):
         self.window_id = window_id
         self.main_widget = main_widget
         self.manager = manager
-        # 管理器与运行中的执行器可以比本次 UI 加载活得更久，按任务单独撤销订阅。
-        self.releases = {}
-        self.connections: Dict[str, List[Tuple[Any, str, Any]]] = {}
+        self.connections: List[Tuple[Any, str, Any]] = []
 
-    def connect(self, source, name: str, slot, task_id: str = "") -> None:
+    def connect(self, source, name: str, slot) -> None:
         signal = getattr(source, name, None)
         if signal is None:
             return
         try:
             signal.connect(slot)
-            # Qt 发送者可能先于完成通知释放，不能缓存悬空的 pyqtBoundSignal。
-            self.connections.setdefault(task_id, []).append((source, name, slot))
+            self.connections.append((source, name, slot))
         except RuntimeError, TypeError:
             logger.warning(f"[system-subagent] 信号连接失败 {signal}")
 
-    def disconnect(self, task_id: str) -> None:
-        if release := self.releases.pop(task_id, None):
-            release()
-        for source, name, slot in self.connections.pop(task_id, []):
+    def disconnect(self) -> None:
+        while self.connections:
+            source, name, slot = self.connections.pop()
             try:
                 if _alive(source):
                     getattr(source, name).disconnect(slot)
@@ -144,6 +140,9 @@ class SubAgentRunBridge(QObject):
         mw = binding.main_widget if binding is not None else None
         if not _alive(mw):
             return ""
+        sid = getattr(mw, "_current_session_id", None)
+        if isinstance(sid, str) and sid:
+            return sid
         return self._host.current_session_id(window_id)
 
     def _flush_window_tasks(self) -> None:
@@ -173,29 +172,36 @@ class SubAgentRunBridge(QObject):
     def _bind(self, window_id: str, main_widget: Any, manager: Any) -> None:
         binding = _Binding(window_id, main_widget, manager)
 
-        binding.connect(
-            manager,
-            "task_started",
-            lambda tid, name, desc: self._on_task_started(window_id, tid, name, desc),
-        )
-        binding.connect(manager, "task_finished", lambda tid, result: self._on_task_finished(window_id, tid, result))
+        self._bindings[window_id] = binding
+
+        def on_panel_event(kind, tid, value):
+            if self._bindings.get(window_id) is not binding:
+                return
+            if kind in ("start", "restore"):
+                self._on_task_started(window_id, tid, value, restore=kind == "restore")
+            elif kind == "finish":
+                self._on_task_finished(window_id, tid, value)
+            elif kind == "tool":
+                self._on_tool_call(window_id, tid)
+            elif kind == "tokens":
+                self._on_token_usage(window_id, tid, value)
+            elif kind == "retry":
+                self._on_retry_status(window_id, tid, value)
+            elif kind == "activity":
+                self._on_activity_updated(window_id, tid, *value)
+
+        binding.connect(manager, "panel_events", on_panel_event)
         binding.connect(
             manager,
             "delivery_status",
             lambda tid, status: self._on_delivery_status(window_id, tid, status),
         )
-        self._bindings[window_id] = binding
         logger.debug(f"[system-subagent] 运行面板已绑定窗口 {window_id}")
-
-        # 先订阅，再补当前任务。UI 热重载只会创建新桥，不会重发 task_started。
-        for task_id, task in manager.running_snapshot().items():
-            self._on_task_started(window_id, task_id, task["agent"], task["description"], restore=True)
 
     def _unbind(self, binding: Optional[_Binding]) -> None:
         if binding is None:
             return
-        for key in binding.connections.keys() | binding.releases.keys():
-            binding.disconnect(key)
+        binding.disconnect()
         for task_id, task in list(self._tasks.items()):
             if task["window_id"] == binding.window_id:
                 self._tasks.pop(task_id)
@@ -207,17 +213,9 @@ class SubAgentRunBridge(QObject):
         """task_id → 面板行 key（同子线程续聊沿用 thread_id，缺省 task_id 自身）。"""
         return self._task_rows.get(task_id, task_id)
 
-    def _on_task_started(
-        self, window_id: str, task_id: str, agent_name: str, task_description: str, *, restore: bool = False
-    ) -> None:
-        binding = self._bindings.get(window_id)
-        if binding is None or task_id in self._tasks:
+    def _on_task_started(self, window_id: str, task_id: str, task: dict, *, restore: bool = False) -> None:
+        if window_id not in self._bindings or task_id in self._tasks:
             return
-        manager = binding.manager
-        task = manager.task_snapshot(task_id, progress=restore)
-        if restore and task is None:
-            return
-        task = task or {}
         model_name = task.get("model", "")
         session_id = task.get("session") or self._window_session_id(window_id)
         row_key = task.get("thread") or task_id
@@ -230,8 +228,8 @@ class SubAgentRunBridge(QObject):
             "window_id": window_id,
             "session_id": session_id,
             "row_key": row_key,
-            "agent_name": task.get("agent") or agent_name,
-            "description": task_description,
+            "agent_name": task.get("agent") or "",
+            "description": task.get("description", ""),
             "model_name": model_name,
             "tool_count": 0,
             "context": "",
@@ -244,23 +242,12 @@ class SubAgentRunBridge(QObject):
             "started_at": float(task.get("started") or time.time()),
         }
 
-        if task:
-            release = manager.subscribe_task(
-                task_id,
-                tool_call_started=lambda tid, name, args: self._on_tool_call(window_id, tid),
-                token_usage_updated=lambda tid, pt, ct, tt: self._on_token_usage(window_id, tid, tt),
-                retry_status=lambda tid, msg: self._on_retry_status(window_id, tid, msg),
-                activity_updated=lambda tid, phase, detail: self._on_activity_updated(window_id, tid, phase, detail),
+        if restore:
+            phase, detail = task["phase"], task["detail"]
+            self._tasks[task_id].update(
+                phase=phase, phase_detail=detail, status=detail or _PHASE_LABELS.get(phase, phase),
+                tool_count=task["tools"], context=task["context"],
             )
-            if release:
-                binding.releases[task_id] = release
-            if restore:
-                phase, detail = task["phase"], task["detail"]
-                self._tasks[task_id].update(
-                    phase=phase, phase_detail=detail, status=detail or _PHASE_LABELS.get(phase, phase),
-                    tool_count=task["tools"], context=task["context"],
-                )
-
         self._project(window_id, task_id)
 
     def _on_tool_call(self, window_id: str, task_id: str) -> None:
@@ -324,15 +311,10 @@ class SubAgentRunBridge(QObject):
             except RuntimeError, AttributeError:
                 pass
 
-    def _on_task_finished(self, window_id: str, task_id: str, result: str) -> None:
+    def _on_task_finished(self, window_id: str, task_id: str, success: bool) -> None:
         rec = self._tasks.get(task_id)
         if rec is None:
             return
-        success = True
-        binding = self._bindings.get(window_id)
-        if binding is not None:
-            binding.disconnect(task_id)
-            success = not binding.manager.task_failed(task_id)
         rec["finished"] = True
         rec["success"] = success
         panel = self._panel_or_project(window_id, task_id)

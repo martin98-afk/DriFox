@@ -386,7 +386,7 @@ class WorktreeService:
         except Exception:
             pass
 
-    def update_branch(self, mw: Any) -> None:
+    def update_branch(self, mw: Any, *, after_turn=False) -> None:
         """刷新分支标签（原 main_widget._update_branch 迁入）。
 
         检测状态（request_id/signals）挂在 per-window 的 BranchChip 上，
@@ -401,9 +401,13 @@ class WorktreeService:
         workdir = mw._resolve_project_workdir()
         from drifox_zero.sdk import WorkspaceSelector
 
-        roots = WorkspaceSelector.roots(mw._current_project, workdir, getattr(mw, "backend", None), mw)
+        # 轮次结束只复核 Git 分支。目录绑定变更、切换项目等普通刷新仍重新读取工作区。
+        key = (mw._current_project, workdir, bool(getattr(mw, "_is_temp_scope", False)))
         was_multiple = getattr(bw, "_multiple_workspaces", False)
-        bw._multiple_workspaces = len(roots) > 1
+        if not after_turn or getattr(bw, "_workspace_key", None) != key:
+            roots = WorkspaceSelector.roots(mw._current_project, workdir, getattr(mw, "backend", None), mw)
+            bw._multiple_workspaces = len(roots) > 1
+            bw._workspace_key = key
 
         # Phase A（同步、即时）：tooltip 先显示项目名 + 工作目录
         tooltip = mw._current_project

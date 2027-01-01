@@ -151,6 +151,22 @@ class TestBranchCacheTtl:
     缓存永不失效，chip 会一直显示切走前的分支（与用户实际所在工作树不符）。
     """
 
+    def test_after_turn_reuses_only_same_workspace_identity(self, svc, tmp_path, monkeypatch):
+        from drifox_zero.sdk import WorkspaceSelector
+
+        wd = str(tmp_path)
+        mw = _mw(workdir=wd)
+        svc._branch_cache_set(wd, "main")
+        roots = Mock(return_value=[wd])
+        monkeypatch.setattr(WorkspaceSelector, "roots", roots)
+        svc.update_branch(mw)
+        svc.update_branch(mw, after_turn=True)
+        assert roots.call_count == 1
+        mw._is_temp_scope = True
+        svc.update_branch(mw, after_turn=True)
+        svc.update_branch(mw)
+        assert roots.call_count == 3
+
     def test_within_ttl_hit_skips_redetect(self, svc, tmp_path):
         """TTL 内仍走缓存（保留去重语义，不重复跑 git）。"""
         wd = str(tmp_path)

@@ -48,6 +48,7 @@
                     "task_started",
                     "task_finished",
                     "delivery_status",
+                    "panel_events",
                     "retired"
                 ],
                 "children": {

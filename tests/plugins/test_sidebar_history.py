@@ -51,6 +51,28 @@ def _register_history(registry):
     return service
 
 
+def test_embedded_history_shares_only_bundled_local_documents(fresh_registry, monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from plugins.qt_frontend.widgets import servo_view
+
+    monkeypatch.delenv("DRIFOX_SHARED_PLUGIN_SERVO", raising=False)
+    monkeypatch.delenv("DRIFOX_SHARED_SERVO", raising=False)
+    monkeypatch.setattr(servo_view, "chat_servo_owner", lambda parent: "chat")
+    monkeypatch.setattr(servo_view, "plugin_servo_owner", lambda remote: ("plugin", remote))
+    bundled = Path(__file__).resolve().parents[2] / "plugins" / "history-manager"
+    monkeypatch.setattr(fresh_registry, "get_plugin_path", lambda name: tmp_path / name)
+    assert TabPanel._embedded_history_context(fresh_registry) == {"embedded": True}
+    monkeypatch.setattr(fresh_registry, "get_plugin_path", lambda name: bundled)
+    owner = TabPanel._embedded_history_context(fresh_registry)["owner_factory"]
+    assert owner(False) == "chat"
+    assert owner(True) == ("plugin", True)
+    for switch in ("DRIFOX_SHARED_PLUGIN_SERVO", "DRIFOX_SHARED_SERVO"):
+        monkeypatch.setenv(switch, "0")
+        assert TabPanel._embedded_history_context(fresh_registry) == {"embedded": True}
+        monkeypatch.delenv(switch)
+
+
 def test_history_service_changes_without_sidebar_button_changes(panel, fresh_registry):
     signature = panel._ui_plugins_signature
     with patch.object(panel, "_rebuild_layout") as rebuild:

@@ -944,6 +944,33 @@ def test_restore_margins_budget_each_side_independently(heights, expected):
     assert win._restore_batch_margins(visible, visible) == expected
 
 
+@pytest.mark.parametrize("paused,streaming,shared,remote,start", [
+    (True, False, True, False, 2), (False, False, True, False, 0), (True, True, True, False, 0),
+    (False, False, False, False, 2), (False, False, False, True, 0), (False, True, False, False, 0),
+])
+def test_idle_tail_reclaims_only_distant_chat_documents(paused, streaming, shared, remote, start):
+    cards = [[_card(idx=i)] for i in range(5)]
+    cards[1][0].viewer._frames_paused = paused
+    cards[1][0].viewer._canvas_candidate = True
+    cards[1][0].viewer._shared_canvas = shared
+    cards[1][0].viewer._remote = remote
+    cards[2][0].viewer._frames_paused = True  # 邻近一屏仍预建
+    win = _make_window(
+        _batch_cards=cards,
+        _rendered_card_count=1,
+        _batch_height_estimate=lambda idx: 700,
+        _resolve_viewport_range=lambda: (3, 4),
+        _incremental_visible_batch_count=8,
+        _virtual_scroll_buffer=1,
+        _is_streaming=streaming,
+        _recycle_outside_buffer=MagicMock(return_value=0),
+    )
+    win._recycle_out_of_view_batches()
+    assert win._recycle_outside_buffer.call_args.args[0] == start
+    if start:
+        assert win._rendered_card_count == 5
+
+
 def test_idle_tail_prebuilds_nearby_reply_for_short_drag():
     win = _make_window(
         _batch_cards=[None, [_card(idx=1)]],

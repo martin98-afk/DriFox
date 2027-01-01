@@ -1125,6 +1125,25 @@ class MessageBatchMixin(ConversationHost):
                     f"cost={(time.perf_counter() - _restore_t0) * 1000:.1f}ms"
                 )
 
+            # 跟随到底时，远处的聊天页无需等到填满 8 批。非共享画布没有暂停帧的信号。
+            # 沿用预建边界，防止停滚后的下一拍又重建同一页。
+            if vp_end == len(self._batch_cards) - 1 and not self.__dict__.get("_is_streaming"):
+                above, _ = self._restore_batch_margins(vp_start, vp_end)
+                for idx in range(vp_start - above - 1, active_start - 1, -1):
+                    if any(
+                        getattr(viewer, "_frames_paused", False) is True
+                        or (
+                            getattr(viewer, "_canvas_candidate", False) is True
+                            and getattr(viewer, "_shared_canvas", None) is False
+                            and getattr(viewer, "_remote", None) is False
+                        )
+                        for card in self._batch_cards[idx] or ()
+                        if (viewer := getattr(card, "viewer", None)) is not None
+                    ):
+                        active_start = idx + 1
+                        # 流式新卡可能尚未计入配额，卸下旧页之前按实况校准。
+                        self._recount_rendered_cards()
+                        break
             recycled_count = self._recycle_outside_buffer(active_start, active_end, (vp_start, vp_end))
             if recycled_count or lazy_render_count:
                 logger.debug(
@@ -1550,7 +1569,7 @@ class MessageBatchMixin(ConversationHost):
         return max(*self._restore_batch_margins(*self._resolve_viewport_range()))
 
     def _restore_batch_margins(self, vp_start: int, vp_end: int) -> tuple[int, int]:
-        """分别覆盖视口上下各 1.5 屏，同时在回收缓冲区内留出淘汰余量。"""
+        """翻阅时上下各预建 1.5 屏，停在末尾时保留上方一屏。"""
         limit = max(1, self._virtual_buffer_batches())
         # ⚠️ 必须严格小于保留圈：窗口 == 保留圈会重启 T42 对拆自激
         # （第二步卸载圈外 → 第 1.5 步重建圈内 → 圈内圈外边界每 0.5s 互殴）。
@@ -1563,7 +1582,8 @@ class MessageBatchMixin(ConversationHost):
         if viewport_h <= 0:
             span_up = span_down = max(1, limit // 2)
         else:
-            need_px = int(viewport_h * 1.5)
+            at_tail = vp_end == len(self.__dict__.get("_batch_cards") or ()) - 1
+            need_px = viewport_h if at_tail else int(viewport_h * 1.5)
             # 上方：从 vp_start 向上累加
             span_up = 0
             acc = 0

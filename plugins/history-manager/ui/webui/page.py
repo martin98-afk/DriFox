@@ -168,7 +168,8 @@ class WebUIPage(QWidget):
 
     def _create_view(self) -> None:
         self._clear_recovery_placeholder()
-        self._view = WebView(self)
+        factory = self.__dict__.get("context", {}).get("owner_factory")
+        self._view = WebView(self, owner_factory=factory) if callable(factory) else WebView(self)
         servo_view = getattr(self._view, "_view", None)
         self._servo_view = servo_view
         if servo_view is not None:

@@ -359,6 +359,18 @@ class Client:
 
     def command(self, name, *args, **kwargs):
         backend = self.backend
+        if name == "commit_generated_title":
+            from .session_actions import rename
+
+            sid, title = args
+            session = backend._session_by_id(sid)
+            if not session or session.user_edited_title or not backend.owns_session(sid):
+                return False
+            if not isinstance(title, str) or not title.strip() or len(title) > 50:
+                return False
+            if not session.is_temp and not backend.history_manager.rename_session(sid, title, manual=False):
+                return False
+            return rename(session, title)
         if name == "submit_api_turn":
             return self._submit_api_turn(*args, **kwargs)
         if name == "cancel_api_turn":
@@ -497,6 +509,41 @@ class Client:
             threading.Thread(target=finish, daemon=not legacy, name="session-finalize").start()
         else:
             raise ValueError("未知会话命令")
+
+    def display_state(self, sid):
+        """仅给前台投影提供展示字段。审批、队列内容、工具结果不随每个事件复制。"""
+        backend = self.backend
+        selected = backend._ui_session_id
+        if not sid or sid != selected:
+            return {"selected": selected}
+        status = backend.session_snapshot(sid)
+        history = backend.history_manager
+        display = {
+            "selected": selected,
+            "engine": self.state("engine"),
+            "owns": backend.owns_session(sid),
+            "archiving": bool(history and history.is_archiving(sid)),
+            "run": {k: status[k] for k in ("seq", "running", "queued", "request_id") if k in status},
+        }
+        return display
+
+    def settlement(self, sid):
+        backend = self.backend
+        display = {}
+        # 只随本次结束事件提示空队列，领取、结算仍由原命令执行。
+        with backend._interject_lock:
+            display["recovered"] = any(
+                not item.get("_delivery_session_id") or item["_delivery_session_id"] == sid
+                for item in backend._recovered_interjects
+            )
+        from ..dependencies import teams
+
+        try:
+            manager = teams()
+            display["team_mail"] = bool(manager.get_running_tasks(sid) or manager.get_pending_tasks(sid))
+        except (OSError, LookupError, RuntimeError):
+            pass
+        return display
 
     def state(self, name, *args, **kwargs):
         backend = self.backend

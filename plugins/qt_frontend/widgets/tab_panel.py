@@ -4912,6 +4912,24 @@ class TabPanel(QWidget):
         except Exception:
             logger.exception("工作区模式提醒弹窗失败")
 
+    @staticmethod
+    def _embedded_history_context(registry):
+        """仅允许随包的侧栏历史页复用桌面文档宿主，覆盖版仍走插件宿主。"""
+        from pathlib import Path
+
+        context = {"embedded": True}
+        if os.environ.get("DRIFOX_SHARED_PLUGIN_SERVO") == "0" or os.environ.get("DRIFOX_SHARED_SERVO") == "0":
+            return context
+        path = registry.get_plugin_path("history-manager")
+        if path and Path(path).resolve() == Path(__file__).resolve().parents[2] / "history-manager":
+            from .servo_view import chat_servo_owner, plugin_servo_owner
+
+            def owner(remote):
+                return plugin_servo_owner(remote=True) if remote else chat_servo_owner(None)
+
+            context["owner_factory"] = owner
+        return context
+
     def _ensure_history_page(self, *, allow_create: bool):
         """确保侧栏历史会话 Web 页已创建（history-manager 插件提供）。
 
@@ -4922,7 +4940,8 @@ class TabPanel(QWidget):
         try:
             from ..ui_plugin_registry import UIPluginRegistry
 
-            svc = UIPluginRegistry.get_instance().get_service("service.history-manager:history")
+            registry = UIPluginRegistry.get_instance()
+            svc = registry.get_service("service.history-manager:history")
         except Exception:
             svc = None
         page = getattr(self, "_history_page", None)
@@ -4951,7 +4970,7 @@ class TabPanel(QWidget):
         if not callable(create_page):
             return None
         try:
-            page = create_page(self._history_host, {"embedded": True})
+            page = create_page(self._history_host, self._embedded_history_context(registry))
         except Exception:
             logger.exception("[TabPanel] 创建历史会话 Web 页失败")
             return None

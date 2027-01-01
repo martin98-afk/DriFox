@@ -8,6 +8,8 @@ import ast
 import time
 import uuid
 from concurrent.futures import Future
+from contextlib import ExitStack
+from weakref import proxy
 from functools import partial, wraps
 from typing import Any, Callable, Dict, List, Optional
 
@@ -484,6 +486,61 @@ def _inject_subagent_result(
     return bool(send(content, **send_kwargs))
 
 
+class PanelEvents:
+    """按窗口订阅一次。快照和执行器信号在服务端合并，只投递面板需要的字段。"""
+
+    def __init__(self, manager):
+        self.manager = proxy(manager)
+        self.subscriptions = {}
+
+    def connect(self, notify):
+        manager = self.manager
+        releases = {}
+
+        def started(tid, agent, description, *, restore=False):
+            if tid in releases:
+                return
+            task = manager.task_snapshot(tid, progress=restore)
+            if task is None:
+                if restore:
+                    return
+                task = {"agent": agent, "description": description}
+            else:
+                release = manager.subscribe_task(
+                    tid,
+                    tool_call_started=lambda key, name, args: notify("tool", key, None),
+                    token_usage_updated=lambda key, pt, ct, total: notify("tokens", key, total),
+                    retry_status=lambda key, msg: notify("retry", key, msg),
+                    activity_updated=lambda key, phase, detail: notify("activity", key, (phase, detail)),
+                )
+                if release:
+                    releases[tid] = release
+            notify("restore" if restore else "start", tid, task)
+
+        def finished(tid, result):
+            if release := releases.pop(tid, None):
+                release()
+            notify("finish", tid, not manager.task_failed(tid))
+
+        def stop():
+            while releases:
+                releases.popitem()[1]()
+
+        with ExitStack() as cleanup:
+            cleanup.callback(stop)
+            for signal, callback in ((manager.task_started, started), (manager.task_finished, finished)):
+                signal.connect(callback)
+                cleanup.callback(signal.disconnect, callback)
+            # 先接线，热重载补快照期间启动的任务按 ID 去重。
+            for tid in tuple(manager._running_tasks):
+                started(tid, "", "", restore=True)
+            self.subscriptions.setdefault(notify, []).append(cleanup.pop_all())
+
+    def disconnect(self, notify):
+        for cleanup in self.subscriptions.pop(notify, ()):
+            cleanup.close()
+
+
 class SubAgentManager:
     """子智能体管理器 - 管理子智能体任务分发"""
 
@@ -517,6 +574,7 @@ class SubAgentManager:
         self._get_llm_config = get_llm_config
         self._running_tasks: Dict[str, SubAgentExecutor] = {}
         self.task_finished.connect(self._archive_task)
+        self.panel_events = PanelEvents(self)
         # H1：有界字典，防止 _finished_tasks 无限增长（进程生命周期内巨漏）；上限 200，超出弹最旧
         self._finished_tasks = _BoundedTaskDict(
             maxlen=200

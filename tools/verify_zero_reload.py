@@ -43,6 +43,7 @@ def verify(
     scenario=None,
     scenario_timeout: int = 65,
     scenario_servo: bool = False,
+    scenario_canvas: str = "default",
     scenario_restart: bool = False,
     application_root: Path | None = None,
 ):
@@ -158,6 +159,10 @@ def verify(
             servo = project / "native/bin/drifox-servo-host.exe"
             if servo.is_file():
                 env["DRIFOX_SERVO_HOST"] = str(servo)
+        if scenario_canvas == "portable":
+            env.update(DRIFOX_SERVO_SHARED_CANVAS="1", DRIFOX_CANVAS_GL_READ="1")
+        elif scenario_canvas == "off":
+            env["DRIFOX_SERVO_SHARED_CANVAS"] = "0"
         command = [sys.executable, "main.py"]
         if zero_preview:
             command.append("--zero-preview")

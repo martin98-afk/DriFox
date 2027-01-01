@@ -72,6 +72,7 @@ class Projection:
         self.message_version = 0
         self.last = None
         self.stats = None
+        self.display = None
         self.lock = RLock()
         # 通知已发送但 UI 正在同步调用时尚未派发：缓存短小的增量回执，
         # 不为每个版本保留全量历史。编码预算 8 × 64 KiB，超限退回原快照。
@@ -122,6 +123,8 @@ class Projection:
                 if sid
                 else (None, None)
             )
+            read_display = getattr(self.client, "display_state", None)
+            display = read_display(sid) if callable(read_display) else None
             if full or previous is None or previous.get("session_id") != sid:
                 messages_changed = (
                     previous is None
@@ -132,7 +135,7 @@ class Projection:
                 self.last = deepcopy(data)
             else:
                 changes = {k: v for k, v in data.items() if k != "message_count" and previous.get(k) != v}
-                if not changes and self.stats == stats:
+                if not changes and self.stats == stats and self.display == display:
                     return None
                 delta = {"changes": changes}
                 messages_changed = "messages" in changes
@@ -143,6 +146,9 @@ class Projection:
                     delta["tail"] = (common, items[common:])
                     old[common:] = deepcopy(items[common:])
                 previous.update(deepcopy(changes))
+            if display is not None and (display != self.display or "record" in delta):
+                self.display = display
+                delta["display"] = display
             if full or self.stats != stats or "record" in delta:
                 self.stats = deepcopy(stats)
                 delta["cache"] = stats
@@ -200,7 +206,7 @@ def open_client(scope, action, refresh):
             return callback
         return lambda values, options, sessions: callback(values, options, sessions, selection)
 
-    def deliver(callback, name, *args, scoped=False, **kwargs):
+    def deliver(callback, name, *args, scoped=False, settlement=False, **kwargs):
         nonlocal deadline
         if (
             name == "ui_session_event"
@@ -252,7 +258,11 @@ def open_client(scope, action, refresh):
             if delta := projection.update():
                 refresh(delta)
         if scoped:
-            callback = scoped_callback(callback, (client.state("selected"), projection.version))
+            selected = client.state("selected")
+            selection = selected, projection.version
+            if settlement and selected and name == "stream_finished":
+                selection += (client.settlement(selected),)
+            callback = scoped_callback(callback, selection)
         if (
             name == "user_added"
             and len(args) == 1
@@ -275,7 +285,7 @@ def open_client(scope, action, refresh):
         check_live()
         return projection.update(full=True)
 
-    def subscribe(name, callback, *, scoped=False):
+    def subscribe(name, callback, *, scoped=False, settlement=False):
         check_live()
         if name in ("notices", "turn"):
             # 仅无会话参数的前台回调需要附带归属。后台事件、终态和活动列表仍照常送达。
@@ -294,7 +304,10 @@ def open_client(scope, action, refresh):
             return client.subscribe(
                 name,
                 {
-                    k: partial(deliver, cb, k, scoped=scoped and (name == "turn" or k in foreground))
+                    k: partial(
+                        deliver, cb, k, scoped=scoped and (name == "turn" or k in foreground),
+                        settlement=settlement and name == "turn",
+                    )
                     for k, cb in callback.items()
                 },
             )
@@ -348,6 +361,12 @@ def open_client(scope, action, refresh):
             permissions(policy)
         invoke = client.command if kind == "command" else client.state
         submitting = name == "send_message_to_engine" and kwargs.pop("_receipt", False)
+        if submitting:
+            sid = kwargs.get("_target_session_id")
+            if location := kwargs.pop("_location", None):
+                client.command("edit_session", sid, "location", **location)
+            if kwargs.pop("_bind_tools", False) and sid and sid == client.state("selected") and client.state("tools_ready"):
+                client.command("set_session_context", sid)
         result = invoke(name, *args, **kwargs)
         # 窗口投影只包含前台会话。后台交接必须在同一回执中带回启动钩子写入的消息，
         # 否则前端会把注入前的空消息列表持久化到历史。
@@ -400,6 +419,7 @@ def open_client(scope, action, refresh):
         token=token,
         delta_replay=True,
         scoped_events=True,
+        scoped_settlement=callable(getattr(client, "settlement", None)),
         context_usage_by_id=True,
         checked_session_switch=True,
         snapshot=snapshot,

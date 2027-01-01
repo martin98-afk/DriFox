@@ -189,6 +189,7 @@ def drive(app, root):
     stop = threading.Event()
 
     rusage = ctypes.CDLL("/usr/lib/libSystem.B.dylib").proc_pid_rusage if sys.platform == "darwin" else None
+    # Darwin rusage_info_v4 的 UUID 后为 8 个 uint64 字段，最后一个是 ri_phys_footprint。
     buf = ctypes.create_string_buffer(1024)
     stacks = []
     ticks = [time.monotonic()]
@@ -205,7 +206,7 @@ def drive(app, root):
                     if rusage and rusage(p.pid, 4, buf) == 0:
                         key = group + "_footprint"
                         row[key] = row.get(key, 0) + ctypes.c_uint64.from_buffer(buf, 72).value
-                except psutil.NoSuchProcess:
+                except psutil.NoSuchProcess, psutil.AccessDenied:
                     pass
             row["total"] = row["main"] + row["servo"] + row["other"]
             samples.append({k: round(v / 2**20, 2) if k not in ("t", "hosts") else v for k, v in row.items()})
@@ -223,9 +224,52 @@ def drive(app, root):
                 del frame
                 stacks.append([round(now - ticks[0], 3), round((now - ticks[-1]) * 1000), stack])
 
-    threading.Thread(target=sample, daemon=True).start()
-    if (root / "profile-main").exists():
+    sampler = threading.Thread(target=sample, daemon=True)
+    sampler.start()
+    profiling = (root / "profile-main").exists()
+    if profiling:
+        import gc
+
+        gc_times = []
+        generations = []
+        starts = {}
+
+        def track_gc(phase, info):
+            gen = info["generation"]
+            if phase == "start":
+                starts[gen] = time.monotonic()
+                if gen:
+                    generations.append((round(starts[gen] - ticks[0], 3), gen, gc.get_count(), gc.get_threshold()))
+            elif gen in starts:
+                cost = time.monotonic() - starts.pop(gen)
+                if cost > 0.005:
+                    gc_times.append([round(time.monotonic() - ticks[0], 3), gen, round(cost * 1000)])
+
+        gc.callbacks.append(track_gc)
         threading.Thread(target=profile, daemon=True).start()
+    from drifox_zero.duplex import DuplexChannel
+
+    original_call = DuplexChannel.call
+    ui_thread = threading.current_thread()
+    waits = []
+
+    def observe_call(channel, operation, **kwargs):
+        if threading.current_thread() is not ui_thread:
+            return original_call(channel, operation, **kwargs)
+        frame = sys._getframe(1)
+        path = [operation]
+        if profiling:
+            while frame and len(path) < 11:
+                code = frame.f_code
+                path.append(f"{Path(code.co_filename).name}:{frame.f_lineno}:{code.co_name}")
+                frame = frame.f_back
+        start = time.monotonic()
+        try:
+            return original_call(channel, operation, **kwargs)
+        finally:
+            waits.append([round(start - ticks[0], 4), round((time.monotonic() - start) * 1000, 3), path])
+
+    DuplexChannel.call = observe_call
     timer = QTimer()
     timer.timeout.connect(lambda: ticks.append(time.monotonic()))
     timer.start(20)
@@ -233,8 +277,14 @@ def drive(app, root):
     box.insertPlainText(START)
     QTest.mouseClick(box.send_btn, Qt.LeftButton)
     sid = chat.backend.selected_session_id
+    running_rows = None
     while True:
         yield 40
+        if running_rows is None and time.monotonic() - ticks[0] > 2.5:
+            running_rows = max(
+                (len(w.task_ids()) for w in app.allWidgets() if type(w).__name__ == "SubAgentRunPanel"),
+                default=0,
+            )
         messages = chat.backend.get_current_session().messages
         if not chat._is_streaming and any(DONE in str(m.get("content")) for m in messages):
             break
@@ -263,13 +313,18 @@ def drive(app, root):
         conn.close()
     while time.monotonic() - ticks[0] < elapsed + 10:
         yield 100
+    DuplexChannel.call = original_call
     timer.stop()
     stop.set()
+    sampler.join(timeout=1)
+    assert samples and samples[-1]["t"] >= elapsed + 9.5, "缺少恢复阶段采样"
     active = [r for r in samples if r["t"] <= elapsed]
     hosts = {}
     from plugins.qt_frontend.widgets.servo_view import _ServoProcess
 
     for host in tuple(_ServoProcess.instances):
+        if not hasattr(host, "_live_views"):
+            continue
         view = next(host._live_views(), None)
         if view is not None:
             view.requestDebugStats(lambda stats, pid=host.processId(): hosts.update({pid: stats}))
@@ -288,26 +343,81 @@ def drive(app, root):
         if b.get("custom_type") == "subagent_mail"
     ]
     result = dict(
+        ui_rpc_count=len(waits),
+        ui_rpc_ms=round(sum(row[1] for row in waits), 2),
+        ui_rpc_max_ms=max((row[1] for row in waits), default=0),
+        ui_rpc=waits if profiling else [],
         elapsed_s=round(elapsed, 3),
-        peak_rss_mib=max(r["total"] for r in active),
+        active_peak_rss_mib=max(r["total"] for r in active),
+        peak_rss_mib=max(r["total"] for r in samples),
         end_rss_mib=samples[-1]["total"],
+        servo_peak_rss_mib=max(r["servo"] for r in samples),
+        servo_end_rss_mib=samples[-1]["servo"],
+        recovery_over_50=sum((b - a) > 0.05 for a, b in zip(ticks, ticks[1:]) if b - ticks[0] > elapsed),
         memory=samples,
-        long_ticks=[[round(b - ticks[0], 3), round((b - a) * 1000)] for a, b in zip(ticks, ticks[1:]) if b-a > 0.04],
+        long_ticks=[[round(b - ticks[0], 3), round((b - a) * 1000)] for a, b in zip(ticks, ticks[1:]) if b - a > 0.04],
         stacks=stacks,
         servo_stats=hosts,
         parent_requests=int((root / "parents").read_text()),
         gap_p95_ms=round(gaps[int((len(gaps) - 1) * 0.95)], 2),
         gap_max_ms=round(max(gaps), 2),
+        running_rows=running_rows,
         saved=len(mail),
         quotes=len(quotes),
         cards=len(cards()),
         gaps_over_50=sum(g > 50 for g in gaps),
         wakes=sum(bool(m["_subagent_mail"].get("starts_reply")) for m in mail),
     )
+    if profiling:
+        gc.callbacks.remove(track_gc)
+        result["gc"] = gc_times
+        result["generations"] = generations
+        vp = chat._resolve_viewport_range()
+        result["layout"] = [
+            vp,
+            chat._restore_batch_margins(*vp),
+            chat.chat_scroll_area.viewport().height(),
+            [
+                [
+                    len(b or []),
+                    chat._batch_height_estimate(i),
+                    chat._batch_must_stay_loaded(i),
+                    chat._batch_fully_rendered(b) if b else False,
+                ]
+                for i, b in enumerate(chat._batch_cards)
+            ],
+            [len(b or []) for b in chat._message_batch],
+            chat._rendered_card_count,
+        ]
     # 已挂载的引用应与落库的先后顺序一致，长会话只挂载其子集。
     visible = [b["data"]["event_id"] for b in quotes]
     assert visible and visible == [m["_delivery_id"] for m in mail if m["_delivery_id"] in visible]
     windows["TabManagerWindow"].grab().save(str(root / "stage-burst.png"))
+    scrollbar = chat.chat_scroll_area.verticalScrollBar()
+    for bottom, event_id in ((False, mail[0]["_delivery_id"]), (True, mail[-1]["_delivery_id"])):
+        for _ in range(60):
+            scrollbar.setValue(scrollbar.maximum() if bottom else 0)
+            yield 80
+            if any(
+                b.get("custom_type") == "subagent_mail" and b["data"]["event_id"] == event_id
+                for c in cards()
+                for b in (c._content_data or c._pending_content or [])
+            ):
+                break
+        else:
+            raise AssertionError(("scroll", bottom, event_id))
+    assert running_rows == 10, running_rows
+    for _ in range(50):
+        seen = []
+        last = cards()[-1]
+        if getattr(last.viewer, "_is_js_ready", False):
+            last.viewer.page().runJavaScript("document.body.innerText", seen.append)
+        yield 60
+        if seen and DONE in str(seen[0]) and "RECHECK_07" in str(seen[0]):
+            break
+    else:
+        raise AssertionError("滚回底部后复核与总结未恢复")
+    result["live_scroll_verified"] = True
     write(root / "result.json", json.dumps(result))
 
 
@@ -316,17 +426,18 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", action="store_true", help="额外采样长心跳的主线程栈，仅用于定位")
+    parser.add_argument("--canvas", choices=("default", "portable", "off"), default="default")
     parser.add_argument("--application-root", type=Path)
     parser.add_argument("--artifacts", type=Path)
     args = parser.parse_args()
     PROFILE = args.profile
-    print(
-        verify(
-            args.artifacts,
-            scenario=scenario,
-            scenario_timeout=85,
-            scenario_servo=True,
-            scenario_restart=True,
-            application_root=args.application_root,
-        )
+    result = verify(
+        args.artifacts,
+        scenario=scenario,
+        scenario_timeout=85,
+        scenario_servo=True,
+        scenario_canvas=args.canvas,
+        scenario_restart=True,
+        application_root=args.application_root,
     )
+    print({k: v for k, v in result.items() if k not in ("memory", "stacks", "servo_stats", "ui_rpc", "generations")})

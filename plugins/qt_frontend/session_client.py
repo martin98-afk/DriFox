@@ -31,6 +31,13 @@ def _slot(fn):
     return invoke
 
 
+def display_state(backend, sid):
+    """后台会话或旧连接没有当前窗口的投影，调用方沿用权威查询。"""
+    if isinstance(backend, SessionClient):
+        return backend.display_state(sid)
+    return {}
+
+
 class SessionList:
     """本地可编辑会话状态。集合变更仍由命令执行。"""
 
@@ -201,6 +208,9 @@ class SessionClient(QObject):
         if self._key:
             return self._transport.state(self._key, name, *args, **kwargs)
 
+    def display_state(self, sid):
+        return self._read("display", sid) or {}
+
     selected_session_id = property(lambda self: self._read("selected"))
     owned_session_ids = property(lambda self: self._read("owned"))
     selected_agent = property(lambda self: self._read("agent"))
@@ -259,6 +269,9 @@ class SessionClient(QObject):
 
     def edit_session(self, session, operation, **values):
         return self._send("edit_session", session.session_id, operation, **values)
+
+    def commit_generated_title(self, sid, title, done):
+        self._transport.command(self._key, "commit_generated_title", done, sid, title)
 
     edit_queued = partialmethod(_send, "edit_queued")
 

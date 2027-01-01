@@ -13,6 +13,7 @@ from PyQt5.QtCore import QTimer
 
 from ...dependencies import base_tokens, engine_messages, event_bus
 from ...qt.info_bar import InfoBar, InfoBarPosition
+from ...session_client import SessionClient, display_state
 from ...utils import memory_governor
 from ..message_card import MessageCard
 from ..tab_manager_window import TabManagerWindow, _waiting_for_submit
@@ -856,7 +857,8 @@ class SessionEventsMixin(ConversationHost):
             return
         if etype == "run_started" and (event.get("followup") or event.get("delivery_id")):
             # 热切换回来时旧轮的开始通知也可能晚到，不能给新请求另建一张回复卡。
-            snapshot = self.backend.session_snapshot(session_id) or {}
+            display = display_state(self.backend, session_id)
+            snapshot = display["run"] if "run" in display else self.backend.session_snapshot(session_id) or {}
             active = snapshot.get("request_id")
             if (active and active != event.get("request_id")) or (not active and snapshot.get("queued")):
                 return
@@ -2189,6 +2191,21 @@ class SessionEventsMixin(ConversationHost):
             return
         window_id = str(getattr(self, "_window_id", "") or "")
         if attachment_only or len(title_source) <= 10:
+            backend = getattr(self, "backend", None)
+            if isinstance(backend, SessionClient) and display_state(backend, sid):
+                # 短标题在执行端一次校验、落盘和改名。迟到的回执不得覆盖手改标题或切换后的窗口。
+                def applied(ok, error=None, queued=False):
+                    if error:
+                        logger.warning(f"[Title] 自动标题提交失败: {error}")
+                    if not ok or getattr(self, "_is_destroyed", False):
+                        return
+                    if sid == self._current_session_id and not session.user_edited_title:
+                        self.title_edit.setText(self._get_session_display_title(session))
+                        self._sync_dialog_title()
+                    self._notify_history_data_changed()
+
+                backend.commit_generated_title(sid, title_source, applied)
+                return
             from ...dependencies import extensions_capabilities
 
             pool = extensions_capabilities.pool_for("qt_frontend", surface="ui", host=self)

@@ -1756,6 +1756,7 @@ class HistorySessionMixin(ConversationHost):
         identity=None,
         source_message: Optional[dict] = None,
         input_meta: Optional[dict] = None,
+        submit_location: Optional[dict] = None,
     ):
         live = user_round_index is None
         session = self.session_manager.get_current_session() if self.session_manager else None
@@ -1774,14 +1775,15 @@ class HistorySessionMixin(ConversationHost):
                 session.metadata["workdir"] = self._get_current_workdir() or ""
             except Exception:
                 pass
-            _edit_session(
-                self,
-                session,
-                "location",
+            location = dict(
                 project=session.metadata["project"],
                 workdir=session.metadata.get("workdir"),
                 worktree_path=session.metadata.get("worktree_path"),
             )
+            if submit_location is None:
+                _edit_session(self, session, "location", **location)
+            else:
+                submit_location.update(location)
 
         # 计算当前 user message 的 round_index
         if live:

@@ -110,7 +110,7 @@ class SessionViews:
                 if not active or token not in self.clients:
                     return
                 if selection is not None:
-                    sid, version = selection
+                    sid, version = selection[:2]
                     if sid != self.current.get(token) or version < self.clients[token].get("selected_since", 0):
                         return
                 for index in sessions:
@@ -132,7 +132,16 @@ class SessionViews:
                         values[index] = view[0]
                     else:
                         values[index] = self._mirror(token, values[index])
-                handler(*values, **options)
+                if selection and len(selection) == 3:
+                    # 空队列提示只在对应的收尾回调中有效，不写入可重放的长期状态。
+                    previous = client.get("settlement")
+                    client["settlement"] = selection[2]
+                    try:
+                        handler(*values, **options)
+                    finally:
+                        client["settlement"] = previous
+                else:
+                    handler(*values, **options)
 
             return deliver
 
@@ -142,6 +151,8 @@ class SessionViews:
             callback = wrap(callback)
         client = self.clients[token]
         options = {"scoped": True} if client.get("scoped_events") and name in ("turn", "notices") else {}
+        if name == "turn" and client.get("scoped_settlement"):
+            options["settlement"] = True
         release = client["subscribe"](name, callback, **options)
 
         def stop():
@@ -282,6 +293,7 @@ class SessionViews:
                 self.clients[token]["selected_since"] = version
                 self._retire_views(token, self.views[token].keys() - {sid})
             self.current[token] = sid
+            self.clients[token].pop("display", None)
             self.stats.pop(token, None)
         else:
             session, base = self.views[token][sid]
@@ -302,6 +314,8 @@ class SessionViews:
                         session.messages = prefix + deepcopy(base["messages"][offset:])
                     else:
                         session.messages = deepcopy(base["messages"])
+        if "display" in delta:
+            self.clients[token]["display"] = deepcopy(delta["display"])
         if "cache" in delta:
             self.stats[token] = deepcopy(delta["cache"])
         self.versions[token] = version
@@ -356,9 +370,12 @@ class SessionViews:
                     return
                 try:
                     result = self._accept(token, name, args, None, reply.result())
-                    if not isinstance(result, tuple | list) or len(result) != 2:
-                        raise ValueError("无效的会话提交回执")
-                    sent, queued = result
+                    if name == "commit_generated_title":
+                        sent, queued = bool(result), False
+                    else:
+                        if not isinstance(result, tuple | list) or len(result) != 2:
+                            raise ValueError("无效的会话提交回执")
+                        sent, queued = result
                 except Exception as error:
                     settled(False, error)
                 else:
@@ -484,6 +501,9 @@ class SessionViews:
                 return False
             if sessions[index].session_id != expected:
                 return False
+        if name == "commit_generated_title":
+            settled, *payload = args
+            return self._request("command", token, name, payload, kwargs, settled=settled)
         if name == "queue_message":
             settled, *payload = args
             return self._request("command", token, name, payload, kwargs, settled=settled)
@@ -502,6 +522,13 @@ class SessionViews:
             self.watches.pop()()
 
     def state(self, token, name, *args, **kwargs):
+        display = self.clients[token].get("display", {})
+        if name == "display":
+            if args and args[0] and args[0] == self.current.get(token) == display.get("selected"):
+                return deepcopy({**display, **(self.clients[token].get("settlement") or {})})
+            return {}
+        if name == "selected" and "selected" in display and token in self.current:
+            return display["selected"]
         if args and args[0] == self.current.get(token) and token in self.stats:
             if name == "worker" and kwargs.get("details") == "cache":
                 return self.stats[token][0]
