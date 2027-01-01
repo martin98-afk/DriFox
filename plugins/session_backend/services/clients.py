@@ -192,6 +192,7 @@ class Client:
         self.listeners = {}
         self.api_turn = None
         self.open_threads = {}  # 仅保留后台会话索引，正文随 runner 释放。
+        self.history_activation_generation = 0
         self.disconnect = []
 
     @property
@@ -399,9 +400,34 @@ class Client:
             from .session_actions import persist
 
             return persist(backend, *args, **kwargs)
-        if name == "restore_history":
+        if name in ("restore_history", "activate_history"):
             (sid,) = args
             history = backend.history_manager
+            activation = name == "activate_history"
+            expected = kwargs.get("expected_session_id")
+            navigation = kwargs.get("navigation")
+            if activation:
+                generation = kwargs.get("generation")
+                if type(generation) is not int or generation <= getattr(self, "history_activation_generation", 0):
+                    return {"status": "stale", "navigation": navigation}
+                # 以连接内单调序号拒绝旧提交，即使会话 ID 又回到相同值。
+                self.history_activation_generation = generation
+                current = backend.get_current_session()
+                if (
+                    not isinstance(navigation, str) or not navigation or len(navigation) > 64
+                    or current is None or current.session_id != expected
+                    or backend._ui_session_id not in (None, "", expected)
+                ):
+                    return {
+                        "status": "stale", "navigation": navigation,
+                        "current_matches": current is not None and current.session_id == expected,
+                        "selected_matches": backend._ui_session_id in (None, "", expected),
+                    }
+                if backend._is_session_pinned(expected) or backend._is_session_pinned(sid):
+                    return {"status": "busy", "navigation": navigation}
+                previous_session = current
+            if callable(is_archiving := getattr(history, "is_archiving", None)) and is_archiving(sid):
+                raise LookupError("会话正在归档")
             # 读盘期间最后一次写入可能刚好结束。记住读取开始时仍持有更新消息的执行器。
             live = backend.session_runner(sid) if backend.session_removal_busy(sid) else None
             ticket = kwargs.get("ticket")
@@ -413,6 +439,18 @@ class Client:
             restored = backend._session_from_history_record(sid, record)
             if restored is None or restored.session_id != sid:
                 raise LookupError("找不到历史会话")
+            if activation:
+                project = (record.get("project") or "默认项目")
+                meta = restored.metadata or {}
+                # 首期只接管普通同项目历史。成员、工作树、忙会话仍有原有同步契约。
+                if (
+                    project != (backend.current_project or "默认项目")
+                    or record.get("team_run_id") or meta.get("team")
+                    or record.get("worktree_path") or meta.get("worktree_path")
+                    or restored.is_temp
+                ):
+                    return {"status": "incompatible", "navigation": navigation}
+                history.flush_async()
             if live is not None and backend.session_runner(sid) is live:
                 selected = live.session
             else:
@@ -429,6 +467,57 @@ class Client:
             current = backend.set_current_session(selected)
             if (runner := self._background_runner(sid)) and backend._is_session_pinned(sid):
                 self._sync_background(runner)
+            if activation:
+                from loguru import logger
+
+                try:
+                    backend.set_session_context(sid)
+                    if self._background_runner(sid) is None:
+                        backend.bind_ui_session(sid, current)
+                except Exception:
+                    # 未完成提交不允许把半绑定状态冒充为已激活；尽力恢复原会话。
+                    logger.exception("交互会话绑定失败")
+                    try:
+                        backend.set_current_session(previous_session)
+                        backend.set_session_context(expected)
+                        backend.bind_ui_session(expected, previous_session)
+                        return {"status": "rolled_back", "navigation": navigation}
+                    except Exception:
+                        logger.exception("交互会话回滚失败")
+                        return {"status": "partial", "navigation": navigation}
+                ids = self.state("session_ids")
+                try:
+                    history.release_messages_except(set(ids))
+                except Exception:
+                    logger.exception("历史缓存释放失败")
+                from ..dependencies import teams
+
+                team_scope_known = False
+                team_scope = None
+                try:
+                    manager = teams()
+                    team_scope = manager.get_member_run_id(sid) if manager.is_team_member(sid) else None
+                    team_scope_known = True
+                except Exception:
+                    logger.debug("团队视图投影暂不可用")
+                # 单轮展示快照，仅对应本次权威会话版本；不向前端开放任意对象。
+                simple = {
+                    key: self.state(key)
+                    for key in ("tools_ready", "memory_ready", "recorder_ready", "hooks_ready", "agent", "engine", "project", "selected")
+                }
+                simple["session_ids"] = ids
+                projection = {
+                    "simple": simple,
+                    "snapshot": backend.session_snapshot(sid),
+                    "runner": self.state("runner", sid),
+                    "recovered": self.settlement(sid).get("recovered", False),
+                    "team_scope": team_scope, "team_scope_known": team_scope_known,
+                }
+                return {
+                    "status": "activated", "navigation": navigation, "session_id": sid,
+                    "previous_session_id": expected, "project": project,
+                    "session_ids": ids, "display": self.display_state(sid), "projection": projection,
+                }
             return current
         if name == "edit_session":
             from .session_actions import edit

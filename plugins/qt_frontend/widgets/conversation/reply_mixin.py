@@ -227,6 +227,8 @@ class ReplyMixin(ConversationHost):
         丢失；空白会话改按项目 key 存，切回项目时恢复各自草稿。
         """
         sid = str(session_id or "")
+        if not sid and session is None and (activation := self.__dict__.get("_history_activation_pending")):
+            session = activation["previous"]
         if session is None:
             try:
                 mgr = self.__dict__.get("session_manager")
@@ -475,6 +477,11 @@ class ReplyMixin(ConversationHost):
         """
         if getattr(self, "_is_destroyed", False):
             return
+
+        if self.__dict__.get("_history_activation_pending"):
+            # 允许继续编辑草稿，但在权威选择回执前不发送到不确定的会话。
+            InfoBar.warning("正在切换会话", "草稿已保留，切换完成后再发送。", parent=self.window())
+            return False
 
         # 撤销最后一问会移除历史记录，但重发仍使用原会话。模型选择和排队都需要它的 ID。
         if self._current_session_id is None:
@@ -4026,6 +4033,9 @@ class ReplyMixin(ConversationHost):
 
     def _restore_recovered_interjects(self) -> None:
         """停止完成或切回时，仅把当前会话未消费的插话和附件交还输入框。"""
+        hint = getattr(_mw_attr(self, "backend"), "activation_hint", None)
+        if callable(hint) and hint("recovered") is False:
+            return
         try:
             recovered = self.backend.take_recovered_interjects(self._current_session_id) if self.backend else []
         except Exception:

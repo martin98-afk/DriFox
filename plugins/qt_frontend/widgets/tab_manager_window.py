@@ -6180,6 +6180,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self.teamMembershipChanged.emit(payload["window_id"])
 
     def _on_team_membership_changed(self, member_id: str) -> None:
+        if (view := self._single_view()) is not None:
+            view.__dict__.pop("_activation_team_scope", None)
         # 会话化：payload 里的 window_id 字段承载成员身份（session_id）
         pages = getattr(self, "_workspace_page_host", None)
         if pages:
@@ -7066,6 +7068,17 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         view = self._single_view()
         if not view or not session_id:
             return False
+        # 提交已经进入执行端时不可撤销其权威选择；仅保留最后一次交互意图。
+        if activation := view.__dict__.get("_history_activation_pending"):
+            if activation["request"].session_id == session_id:
+                activation["request"].message_id = message_id
+                activation["request"].after_bind = after_bind
+                activation["next"] = None
+            else:
+                activation["next"] = lambda: self._request_history_activation(
+                    session_id, message_id, after_bind=after_bind, member=member
+                )
+            return True
         # 连点同一会话只替换定位目标，不重复解压；点击当前会话则撤销跳转。
         pending = view.__dict__.get("_pending_history_load")
         if pending is not None and pending.session_id == session_id and pending.on_ready is not None:
@@ -7095,6 +7108,55 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         history = view.history_manager
         if not history:
             return False
+        # 跨进程历史索引只读本地投影。即使索引缺项，也不能在鼠标事件内等待
+        # 执行端 peek/header；后台准备会话时统一读权威快照。
+        if callable(projected_revision := getattr(history, "navigation_revision", None)):
+            initial = projected_revision(session_id)
+            # 新成员可能尚未落历史，活跃首轮也可能只有活动条占位。
+            # 保留原来的现场会话绑定入口，不能把这些记录当作已删除历史。
+            if member and (initial is None or initial[1] in (0, 1)):
+                return False
+            if initial is None:
+                from ..dependencies import session_activity
+
+                if any(row.session_id == session_id for row in session_activity.list_active()):
+                    return False
+
+            def activate_projected(prepared, request):
+                if _sip.isdeleted(self) or self._single_view() is not view:
+                    return
+                latest = projected_revision(session_id)
+                if initial is not None and latest is None:
+                    # 已知目标被移出索引；保留当前视图，避免恢复已删除或归档的会话。
+                    return
+                if initial != latest:
+                    from ..dependencies import session_activity
+
+                    # 活跃会话在绑定时以执行器为准，避免持续写入造成重新读取自激。
+                    if not any(row.session_id == session_id for row in session_activity.list_active()):
+                        if self.defer_session_activation(
+                            session_id, request.message_id, after_bind=request.after_bind, member=member
+                        ):
+                            return
+                        prepared = None
+                if self._submit_projected_history_activation(view, prepared, request, member=member):
+                    return
+                if self._bind_session(session_id, prepared=prepared) is None:
+                    return
+                if request.message_id:
+                    view._jump_to_history_message(request.message_id)
+                if request.after_bind is not None:
+                    request.after_bind()
+
+            view._kick_load_history_messages(
+                {},
+                session_id,
+                on_ready=activate_projected,
+                message_id=message_id,
+                after_bind=after_bind,
+                guard_archive=True,
+            )
+            return True
         record = history.peek_session_record(session_id)
         # 旧会话可能已被挤出最近列表。只查导航信息，正文仍由后台读取。
         outside_index = record is None
@@ -7141,11 +7203,124 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         )
         return True
 
-    def _bind_session(self, session_id: str, *, activate: bool = True, prepared=None):
+    def _request_history_activation(self, sid, message_id="", *, after_bind=None, member=False):
+        if self.defer_session_activation(sid, message_id, after_bind=after_bind, member=member):
+            return
+        view = self._bind_session(sid)
+        if view is not None:
+            if message_id:
+                view._jump_to_history_message(message_id)
+            if after_bind is not None:
+                after_bind()
+
+    def _submit_projected_history_activation(self, view, prepared, request, *, member=False):
+        """普通同项目历史进入有回执的能力池提交；同步插件入口仍走 _bind_session。"""
+        if prepared is None or member:
+            return False
+        record = prepared[0]
+        backend = view.backend
+        supports = getattr(backend, "supports_history_activation", None)
+        if not callable(supports) or not supports():
+            return False
+        old = view.session_manager.get_current_session()
+        if (
+            old is None or old.is_temp or view.__dict__.get("_is_temp_scope")
+            or view.__dict__.get("_is_streaming") or view.__dict__.get("_session_dirty")
+            or view.__dict__.get("_team_run_id") or view.__dict__.get("_last_known_worktree")
+            or record.get("team_run_id") or record.get("worktree_path")
+            or (record.get("project") or "默认项目") != (view._current_project or "默认项目")
+            or view._load_tab_keep_secs() > 0
+        ):
+            return False
+
+        from uuid import uuid4
+        from weakref import ref
+
+        nonce = uuid4().hex
+        pending = {"request": request, "previous": old, "navigation": nonce, "next": None}
+        request.on_ready = None
+        view._history_activation_pending = pending
+        view._loading_session_id = request.session_id
+        owner, window = ref(self), ref(view)
+
+        def settled(receipt, error):
+            host, live = owner(), window()
+            if host is None or live is None or _sip.isdeleted(host) or live.__dict__.get("_is_destroyed"):
+                return
+            if live.__dict__.get("_history_activation_pending") is not pending:
+                return
+            try:
+                current = live.session_manager.get_current_session()
+                activated = (
+                    error is None and isinstance(receipt, dict)
+                    and receipt.get("status") == "activated" and receipt.get("navigation") == nonce
+                    and current is not None and current.session_id == request.session_id
+                )
+                if activated:
+                    backend.install_activation_projection(receipt)
+                    if receipt["projection"].get("team_scope_known"):
+                        live._activation_team_scope = (request.session_id, receipt["projection"]["team_scope"])
+                    live._switch_to_session_by_id(
+                        request.session_id, prepared=prepared,
+                        activation={**receipt, "previous": old},
+                    )
+                    # 当前选中已是执行端回执；更新宿主的选中 UI，不重复恢复历史。
+                    host._bind_session(request.session_id, activation_ticket=pending)
+                    # 延后一拍释放展示快照，使同一事件循环内的侧栏/待办通知复用它。
+                    def release_projection():
+                        backend.clear_activation_projection(receipt)
+                        if live.__dict__.get("_activation_team_scope") == (
+                            request.session_id, receipt["projection"]["team_scope"]
+                        ):
+                            live.__dict__.pop("_activation_team_scope", None)
+
+                    QTimer.singleShot(0, release_projection)
+                    if pending["next"] is None:
+                        if request.message_id:
+                            live._jump_to_history_message(request.message_id)
+                        if request.after_bind is not None:
+                            request.after_bind()
+                elif current is not None and current.session_id == request.session_id:
+                    # 连接已提交选择但后续绑定步骤失败：以现有权威会话恢复可见状态，不重放命令。
+                    live._switch_to_session_by_id(
+                        request.session_id, prepared=prepared,
+                        activation={"previous": old, "session_ids": None, "partial": True},
+                    )
+                else:
+                    from ..qt.info_bar import InfoBar
+
+                    logger.warning(
+                        "[History] 异步激活未完成: status={}, error={}, current_matches={}, selected_matches={}",
+                        (receipt or {}).get("status"), error,
+                        (receipt or {}).get("current_matches"), (receipt or {}).get("selected_matches"),
+                    )
+                    InfoBar.warning("无法打开会话", "切换未完成，请重试。", parent=live.window())
+            except Exception:
+                logger.exception("异步历史绑定投影失败")
+            finally:
+                if live.__dict__.get("_history_activation_pending") is pending:
+                    live._history_activation_pending = None
+                    live._loading_session_id = ""
+                if next_action := pending["next"]:
+                    QTimer.singleShot(0, next_action)
+
+        try:
+            backend.activate_history_async(
+                request.session_id, expected_session_id=old.session_id, navigation=nonce,
+                ticket=record.get("_open_ticket"), settled=settled,
+            )
+        except Exception as exc:
+            settled(None, exc)
+        return True
+
+    def _bind_session(self, session_id: str, *, activate: bool = True, prepared=None, activation_ticket=None):
         """在唯一对话视图上绑定 session_id（切会话 = 在该视图上载入目标会话）。"""
         sid = str(session_id or "")
         view = self._single_view()
         if view is None or not sid:
+            return None
+        if (pending := view.__dict__.get("_history_activation_pending")) and activation_ticket is not pending:
+            # 插件同步入口不接受未结算的目标；不能返回仍显示旧会话的窗口。
             return None
         try:
             self._ensure_view_registered(view)

@@ -6,7 +6,7 @@ from copy import deepcopy
 from functools import partial
 from threading import RLock
 
-from drifox_zero.application import notification, owns_service
+from drifox_zero.application import notification, owns_service, submit
 
 from .bindings import operation
 from .dependencies import gateway
@@ -255,6 +255,17 @@ class _HistoryView(_Port):
     def sidebar(self):
         return deepcopy(self._rows), list(self._projects)
 
+    def navigation_revision(self, session_id):
+        """只读侧栏投影；缺失不代表不存在，索引外历史仍由后台打开。"""
+        fields = ("last_time", "message_count", "title", "project")
+        for group in self._rows:
+            # 团队汇总行的标题/消息数不属于具体会话。
+            rows = (group.get("members") or ()) if group.get("team_merged") else (group,)
+            for row in rows:
+                if row.get("session_id") == session_id:
+                    return tuple(row.get(key) for key in fields)
+        return None
+
     def subscribe(self, callback):
         from weakref import WeakMethod
 
@@ -276,6 +287,20 @@ class _HistoryView(_Port):
                     from loguru import logger
 
                     logger.exception("历史变更通知失败")
+
+    def flush_async(self):
+        """后端捕获待写副本，不要求 Qt 等待接单。退出时仍使用同步 flush。"""
+
+        def settled(reply):
+            try:
+                reply.result()
+            except Exception:
+                from loguru import logger
+
+                logger.exception("后台历史提交失败")
+
+        # 异步与同步调用共享有序发送队列，后续存储请求不能越过本次提交。
+        submit(gateway, settled, "history", "flush_async", (), {})
 
     def prepare_branch_save(self, messages):
         # 编码器的线程本地预热上下文不能跨进程，实际保存仍由后端完整编码。

@@ -2972,7 +2972,7 @@ class MessageBatchMixin(ConversationHost):
         self.__dict__.pop("_history_prefetch_top", None)
         return widgets
 
-    def _cache_current_session_cards(self):
+    def _cache_current_session_cards(self, *, previous_session=None, known_ids=None):
         """
         切换会话时彻底清理当前会话的卡片，释放内存。
 
@@ -2987,7 +2987,7 @@ class MessageBatchMixin(ConversationHost):
         _clear_lazy_queue(self)
         self._prepared_history = None
 
-        current_session = self.session_manager.get_current_session()
+        current_session = previous_session if previous_session is not None else self.session_manager.get_current_session()
         if current_session:
             self._session_card_cache[current_session.session_id] = {
                 "batch_count": len(self._message_batch),
@@ -3000,7 +3000,7 @@ class MessageBatchMixin(ConversationHost):
         # 缓存淘汰：写入后立即按 MAX_SESSION_CARD_CACHE_SIZE 淘汰过期条目，
         # 防止 _session_card_cache 随会话切换无限增长（复活 _cleanup_session_card_cache）。
         try:
-            self._cleanup_session_card_cache()
+            self._cleanup_session_card_cache(known_ids=known_ids) if known_ids is not None else self._cleanup_session_card_cache()
         except Exception:
             pass
 
@@ -3033,9 +3033,9 @@ class MessageBatchMixin(ConversationHost):
         base_tokens.clear_session_token_caches(keep_text_estimates=True)
         QTimer.singleShot(0, self._flush_deleted_chat_widgets)
 
-    def _cleanup_session_card_cache(self):
+    def _cleanup_session_card_cache(self, *, known_ids=None):
 
-        all_session_ids = set(session_ids(self.session_manager))
+        all_session_ids = set(session_ids(self.session_manager)) if known_ids is None else set(known_ids)
         cleanup_stale_card_cache(self._session_card_cache, all_session_ids, constants.MAX_SESSION_CARD_CACHE_SIZE)
 
     def _is_widget_alive(self, widget: Optional[QWidget]) -> bool:
