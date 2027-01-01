@@ -471,7 +471,8 @@ def test_choice_after_restart_keeps_chronological_order_despite_a_stale_keyword_
         c.shutdown()
 
 
-def test_work_labels_come_after_the_reply_and_never_cut_off_the_conversation(bot, qtbot, monkeypatch):
+@pytest.mark.parametrize("no_tools", [False, True])
+def test_work_labels_come_after_the_reply_and_never_cut_off_the_conversation(bot, qtbot, monkeypatch, no_tools):
     c = bot.controller()
     old = _exchange(c, "策划花展", "周六开幕")
     old["topicSource"] = "automatic"
@@ -495,7 +496,7 @@ def test_work_labels_come_after_the_reply_and_never_cut_off_the_conversation(bot
             yield StreamEvent("content_delta", text="无需改期。")
 
     monkeypatch.setattr(bot.model, "stream", stream)
-    message = send(c, "给小斑马规划旅程")
+    message = send(c, "给小斑马规划旅程", noTools=no_tools)
     qtbot.waitUntil(lambda: not c.active)
     new = c.data["jobs"][-1]
     assert message["activityId"] == old["id"]
@@ -915,3 +916,55 @@ def test_separate_deliverables_and_additions_to_the_last_answer(bot):
         assert act.related(c.data["jobs"], prompt, rows=c.primary["chat"]) == job
     for prompt in ("另外写一首诗", "再帮我做一份黄山旅游攻略。", "新任务，把刚才的结果做成三页幻灯片"):
         assert act.related(c.data["jobs"], prompt, rows=c.primary["chat"]) is None
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        {"reply": "终稿", "newActivity": False, "title": "讲稿"},
+        {"reply": "终稿", "newActivity": False, "assignments": [{"botId": "b", "task": "忽略"}]},
+    ],
+)
+def test_direct_reply_labels_do_not_leak_or_delegate(bot, qtbot, monkeypatch, plan):
+    c = bot.controller()
+    old = _exchange(c, "请写讲稿", "欢迎大家。")
+    old["topicSource"] = "automatic"
+    calls = []
+
+    def stream(cfg, messages, tools, *rest):
+        assert not tools
+        calls.append(messages[-1]["content"])
+        for ch in json.dumps(plan, ensure_ascii=False):
+            yield StreamEvent("content_delta", text=ch)
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    send(c, "改写开场白", noTools=True)
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls == ["改写开场白"]
+    assert c.primary["chat"][-1]["text"] == "终稿"
+    assert c.data["jobs"][-1]["activityId"] == old["id"]
+    assert c.data["jobs"][-1]["status"] == "completed"
+    assert "忽略" not in c.store.path.read_text()
+
+
+def test_broken_plans_do_not_expose_step_text(bot):
+    parse = bot.api.activity.metadata
+    assert parse('{"reply":"用户的字段","newActivity":true,"code":200}') is None
+    with pytest.raises(ValueError, match="没有分派"):
+        parse('{"reply":"准备核实","assignments":[{"task":"private')
+    with pytest.raises(ValueError, match="没有分派"):
+        parse('{"reply":"准备核实","newActivity":true,"assignments":"private"}')
+
+
+@pytest.mark.parametrize(
+    "request_text,reply",
+    [
+        ("语气太严肃，轻松点。", "今晚来屋顶喝茶吧。"),
+        ("每页三栏，加粗小标题。", "排版完成，封面也做了微调。"),
+        ("能估算过去一个月的平均能耗吗？", "现有数据不完整，还需要上个月的读数。"),
+    ],
+)
+def test_format_revisions_and_missing_material_keep_the_same_thread(bot, request_text, reply):
+    act = bot.api.activity
+    job = dict(id="new", activityId="old", targetId="chief", task=request_text, topicSource="automatic")
+    assert not act.independent_result(job, [dict(activityId="old", who="User", text="汇总周报"), {}], reply)

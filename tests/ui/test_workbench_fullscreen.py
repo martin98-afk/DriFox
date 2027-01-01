@@ -159,6 +159,18 @@ def test_left_plugin_preserves_fullscreen(ui_app, qtbot, monkeypatch, ui_capture
                 qtbot.waitUntil(lambda: not plugin._waiting_for_content, timeout=15000)
                 assert plugin.isVisible() and abs(slot.width() - slot.preferred_width()) <= 4
                 ui_capture(tm, "left-plugin-chat" if on_chat else "left-plugin-workbench")
+                # 插件占据一部分窗口，退出按钮按剩下的主页面宽度切换图文。
+                frame = tm._chat_frame if on_chat else tm._workbench_frame
+                tm.resize(tm.width() - frame.width() + 464, tm.height())
+                qtbot.waitUntil(lambda: not tm._resize_blocking and not tm.titleBar._wb_full_btn.text())
+                check_page()
+                assert tm.width() > 600 and frame.width() < 600
+                tab = panel._tab_buttons[panel.current_tab()]
+                viewport = panel._tab_scroll.viewport()
+                assert viewport.rect().contains(tab.rect().translated(tab.mapTo(viewport, QPoint())))
+                tm.resize(1470, 830)
+                qtbot.waitUntil(lambda: not tm._resize_blocking and tm.titleBar._wb_full_btn.text() == "退出全屏")
+                check_page()
         qtbot.mouseClick(panel._chat_exit_button, Qt.LeftButton)
         assert not tm.is_workbench_fullscreen() and tm._workbench_frame.width() == width
     finally:

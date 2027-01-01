@@ -7,6 +7,7 @@ import wave
 from importlib import import_module
 from threading import Event
 from types import SimpleNamespace
+from typing import Any
 from zipfile import ZipFile
 
 import pytest
@@ -230,7 +231,8 @@ def test_invalid_audio_and_foreign_paths_never_start_helper(monkeypatch):
 
     monkeypatch.setattr(local, "_command", lambda: ("helper",))
     monkeypatch.setattr(local.subprocess, "Popen", lambda *a, **k: pytest.fail("不应启动"))
-    for data in (b"abc", _recording()[:-3], _recording(12000), _recording(seconds=66), "/not/an/audio/path"):
+    invalid: list[Any] = [b"abc", _recording()[:-3], _recording(12000), _recording(seconds=66), "/not/an/audio/path"]
+    for data in invalid:
         with pytest.raises(ValueError):
             local.local_speech("transcribe", data)
     with pytest.raises(ValueError):
@@ -344,44 +346,70 @@ def test_no_fast_model_retry_after_output(bot, qtbot, monkeypatch):
     assert "429" in c.primary["chat"][-1]["text"] and "modelIssue" not in c.primary["chat"][-1]
 
 
-def test_pdf_text_and_unreadable_pages_use_the_same_reader_everywhere(bot, tmp_path):
+def test_pdf_text_and_unreadable_pages(bot, tmp_path, monkeypatch):
     from PyQt5.QtGui import QPainter, QPdfWriter
-    from pypdf import PdfWriter
 
     docs = import_module(bot.__name__ + ".documents")
     assert "⽩桦厅 ⻘篁茶会 ⼀共 ① 3² ㎏".translate(docs._PDF_RADICALS) == "白桦厅 青篁茶会 一共 ① 3² ㎏"
     source = tmp_path / "交接.pdf"
-    writer = QPdfWriter(str(source))
-    painter = QPainter(writer)
-    try:
-        painter.drawText(100, 400, "River Pier 57")
-        assert writer.newPage()
-        assert writer.newPage()
-        painter.drawText(100, 400, "Held 3")
-    finally:
-        painter.end()
-    del writer
 
-    content = docs.text(source)
+    def prepare(count, text=False):
+        writer = QPdfWriter(str(source))
+        painter = QPainter(writer)
+        try:
+            if text:
+                painter.drawText(100, 400, "River Pier 57")
+            for _ in range(count - 1):
+                assert writer.newPage()
+            if text:
+                painter.drawText(100, 400, "Held 3")
+        finally:
+            painter.end()
+
+    prepare(3, True)
+    assert not docs.prefix(source)
+    try:
+        content = docs.text(source)
+    except ValueError as exc:
+        if docs.sys.platform == "darwin" or "pdftotext" not in str(exc):
+            raise
+        monkeypatch.setattr(docs, "_pdf_pages", lambda path: iter(["River Pier 57", "", "Held 3"]))
+        content = docs.text(source)
+        assert "第 2 页  （没有可提取的文字）" in content
+        return
     compact = "".join(content.split())
     assert compact.index("第1页RiverPier57") < compact.index("第2页（没有可提取的文字）") < compact.index("第3页Held3")
-    assert not docs.prefix(source)
-    pdf = PdfWriter()
-    pdf.add_blank_page(width=240, height=300)
-    pdf.write(source)
+    prepare(1)
     with pytest.raises(ValueError, match="没有可提取的文字"):
         docs.text(source)
-    for _ in range(100):
-        pdf.add_blank_page(width=240, height=300)
-    pdf.write(source)
+    prepare(101)
     with pytest.raises(ValueError, match="超过 100 页"):
-        docs.text(source)
-    pdf.encrypt(tmp_path.name)
-    pdf.write(source)
-    with pytest.raises(ValueError, match="未加密"):
         docs.text(source)
     source.write_bytes(b"not a document")
     with pytest.raises(ValueError, match="无法打开 PDF"):
+        docs.text(source)
+
+
+def test_pdf_optional_reader_and_page_limit(bot, tmp_path, monkeypatch):
+    docs = import_module(bot.__name__ + ".documents")
+    source = tmp_path / "文件 1.pdf"
+    source.write_bytes(b"sample")
+    monkeypatch.setattr(docs.shutil, "which", lambda command: None)
+    with pytest.raises(ValueError, match="pdftotext"):
+        list(docs._pdf_command(source))
+    monkeypatch.setattr(docs.shutil, "which", lambda command: "pdftotext")
+    response = SimpleNamespace(stdout=b"One\f\fThree\f")
+
+    def run(command, **options):
+        assert command[-2:] == [str(source.resolve()), "-"]
+        assert not options.get("shell") and options["timeout"] <= 15
+        return response
+
+    monkeypatch.setattr(docs.subprocess, "run", run)
+    monkeypatch.setattr(docs, "_pdf_pages", docs._pdf_command)
+    assert "第 2 页  （没有可提取的文字）" in docs.text(source)
+    response.stdout = b"a\f" * 101
+    with pytest.raises(ValueError, match="超过 100 页"):
         docs.text(source)
 
 

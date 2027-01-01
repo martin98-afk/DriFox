@@ -26,7 +26,7 @@ class SpeechError(ValueError):
 def local_available():
     try:
         return bool(model.capability("speech.local")("available"))
-    except (ValueError, RuntimeError):
+    except ValueError, RuntimeError:
         return False
 
 

@@ -1,6 +1,9 @@
 """在 Bot 的工作线程中提取用户附带的正文。只读指定文档部件，不打开外链、不执行宏或公式。"""
 
 import re
+import shutil
+import subprocess
+import sys
 import unicodedata
 import zipfile
 import zlib
@@ -112,27 +115,91 @@ _PDF_RADICALS = str.maketrans(
     "⺁⺄⺈⺊⺍⺎⺒⺓⺗⺜⺝⺟⺠⺧⺩⺫⺬⺶⻁⻄⻅⻆⻉⻋⻑⻓⻔⻗⻘⻙⻚⻛⻜⻝⻢⻣⻤⻥⻦⻧⻨⻩⻪⻫⻬⻭⻮⻯⻰⻱⻲⻳",
     "厂乙刀卜小兀巳幺心日月母民牛王目示羊虎西见角贝车長长门雨青韦页风飞食马骨鬼鱼鸟卤麦黄黾斉齐歯齿竜龙龜亀龟",
 )
-_PDF_RADICALS.update({i: unicodedata.normalize("NFKC", chr(i)) for i in range(0x2F00, 0x2FD6)})
+_PDF_RADICALS.update({i: ord(unicodedata.normalize("NFKC", chr(i))) for i in range(0x2F00, 0x2FD6)})
+
+
+_PDF_INVALID = "无法打开 PDF，请上传可正常阅读且未加密的副本。"
+_PDF_LONG = "PDF 超过 100 页，请拆分需要查看的页面再发。"
+
+
+def _pdf_mac(path):
+    try:
+        import objc
+        import Foundation
+        import Quartz.PDFKit
+    except ImportError as exc:
+        raise ValueError("本机 PDF 阅读组件不可用，请导出文字后再发。") from exc
+    with objc.autorelease_pool():
+        doc = (
+            getattr(Quartz.PDFKit, "PDFDocument")
+            .alloc()
+            .initWithURL_(getattr(Foundation, "NSURL").fileURLWithPath_(str(path)))
+        )
+        if not doc or doc.isLocked() or doc.isEncrypted():
+            raise ValueError(_PDF_INVALID)
+        count = doc.pageCount()
+        if count > 100:
+            raise ValueError(_PDF_LONG)
+        for index in range(count):
+            page = doc.pageAtIndex_(index)
+            yield str(page.string() or "") if page else ""
+
+
+def _pdf_command(path):
+    # 仅用本机已安装的命令。读取第 101 页来识别超限，不无声截断。
+    reader = shutil.which("pdftotext")
+    if not reader:
+        raise ValueError("本机没有 PDF 文字阅读器，请发送文字或页面图片，也可安装 pdftotext 后重试。")
+    try:
+        result = subprocess.run(
+            [reader, "-enc", "UTF-8", "-f", "1", "-l", "101", str(path.resolve()), "-"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(_PDF_INVALID) from exc
+    pages = result.stdout.decode("utf-8").removesuffix("\f").split("\f")
+    if len(pages) > 100:
+        raise ValueError(_PDF_LONG)
+    yield from pages
+
+
+def _pdf_pages(path):
+    # 随包复用 macOS 的阅读器。其余系统可使用环境中已有的组件，无需给每份安装包带上额外依赖。
+    if sys.platform == "darwin":
+        yield from _pdf_mac(path)
+        return
+    try:
+        from importlib import import_module
+
+        reader = import_module("pypdf").PdfReader
+        errors = import_module("pypdf.errors")
+    except ImportError:
+        yield from _pdf_command(path)
+        return
+    try:
+        with path.open("rb") as source:
+            doc = reader(source)
+            if doc.is_encrypted:
+                raise ValueError(_PDF_INVALID)
+            if len(doc.pages) > 100:
+                raise ValueError(_PDF_LONG)
+            for page in doc.pages:
+                yield page.extract_text()
+    except (errors.DependencyError, errors.PyPdfError, LookupError, TypeError, ArithmeticError, RecursionError) as exc:
+        raise ValueError(_PDF_INVALID) from exc
 
 
 def _pdf(path):
-    # 三端共用同一个纯 Python 阅读器。在工作线程按需导入，只读取每页的文字层。
-    from pypdf import PdfReader
-    from pypdf.errors import DependencyError, PyPdfError
-
     found = False
-    try:
-        with path.open("rb") as source, PdfReader(source) as doc:
-            if doc.is_encrypted:
-                raise ValueError("无法打开 PDF，请上传可正常阅读且未加密的副本。")
-            if len(doc.pages) > 100:
-                raise ValueError("PDF 超过 100 页，请拆分需要查看的页面再发。")
-            for number, page in enumerate(doc.pages, 1):
-                text = page.extract_text().translate(_PDF_RADICALS).strip()
-                found |= bool(text)
-                yield f"第 {number} 页  " + (text or "（没有可提取的文字）")
-    except (DependencyError, PyPdfError, LookupError, TypeError, ArithmeticError, RecursionError) as exc:
-        raise ValueError("无法打开 PDF，请上传可正常阅读且未加密的副本。") from exc
+    for number, page in enumerate(_pdf_pages(path), 1):
+        content = page.translate(_PDF_RADICALS).strip()
+        found |= bool(content)
+        yield f"第 {number} 页  " + (content or "（没有可提取的文字）")
     if not found:
         raise ValueError("这份 PDF 没有可提取的文字，请上传需要查看的页面图片。")
 

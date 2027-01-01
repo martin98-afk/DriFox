@@ -47,7 +47,9 @@ def _pcm(audio: bytes) -> tuple[bytes, int, int]:
         raise ValueError("无法读取录音，请重新录音。") from exc
 
 
-def local_speech(action: str, audio: bytes = b"", *, locale: str = "system", cancelled: Event | None = None) -> str | bool:
+def local_speech(
+    action: str, audio: bytes = b"", *, locale: str = "system", cancelled: Event | None = None
+) -> str | bool:
     """available 只检查程序。check 和 transcribe 在调用插件的工作线程执行。"""
     command = _command()
     if action == "available":

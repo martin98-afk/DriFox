@@ -98,7 +98,7 @@ COMMON_TERMS = set(
     "还有 还剩 剩多 再发 重新 几点 时候 张表 工作 其中 怎么 如何 应该 这样 告知 通过 "
     "用一 句话 话回 话告 请用 要求 即可 简短 回复 简洁 只需 短一 不要 内容 附件 直接 句回 一点 字内 "
     "口头 头回 头答 用工 工具 不用 需口 答不 使用 一行 文字 不必 只答 直接 只说 基于 只需 "
-    "the and for this that want need you your with into have please check help make write what how".split()
+    "the and for this that want need you your with into have please check help make write what how provide give send tell show".split()
 )
 
 
@@ -220,14 +220,25 @@ def metadata(raw):
     text = raw.strip()
     if fence := re.fullmatch(r"\x60{3}(?:json)?\s*\n(\{.*\})\s*\n\x60{3}", text, re.S | re.I):
         text = fence[1]
-    if not text.startswith("{") or '"assignments"' not in text:
+    if not text.startswith("{") or ('"assignments"' not in text and '"newActivity"' not in text):
         return None
     try:
         data = json.loads(text)
     except ValueError:
+        # 分派包截断时绝不执行其中的步骤，也不把内部指令当作回复展示。
+        if re.match(r'^\{\s*"reply"\s*:', text) and re.search(r',\s*"(?:assignments|newActivity)"\s*:', text):
+            raise ValueError("回复格式不完整，没有分派新任务。请重试。") from None
         return None
-    if isinstance(data, dict) and isinstance(data.get("reply"), str) and isinstance(data.get("assignments"), list):
+    if not isinstance(data, dict) or not isinstance(data.get("reply"), str):
+        return None
+    if isinstance(data.get("assignments"), list):
         return data
+    # 有的模型会在不分工的回合省略空数组。只接收约定字段，保留用户要求输出的普通 JSON。
+    if isinstance(data.get("newActivity"), bool) and data.keys() <= {"reply", "title", "newActivity", "needsInput"}:
+        data["assignments"] = []
+        return data
+    if "newActivity" in data and "assignments" in data:
+        raise ValueError("回复格式有误，没有分派新任务。请重试。")
     return None
 
 
@@ -559,6 +570,8 @@ def aside_history(target, jobs, text, requested, materials):
 _CONTEXT = re.compile(
     r"^(?:请|帮我|给我|麻烦你)?(?:再|先|只|仍|还|把|增加|加上|改|换|跟|按)|"
     r"这(?!个?[周月年天])|那|同样|前面|其中|保留|分别|还是|换一|"
+    r"^(?:请|帮我)?(?:(?:标题|语气|字号|字体|行距|颜色|段落|开头|结尾|长度)(?:太|有点|不够|再|更|[大小长短粗细]一)|"
+    r"每[页行段][一二两三四五六七八九十\d]+[列行字栏])|"
     r"\b(?:it|its|this|that|them|these|those|instead|again|same|also|previous|former|latter)\b|"
     r"^(?:please )?(?:change|replace|remove|keep|add)\b",
     re.I,
@@ -586,6 +599,9 @@ def independent_result(job, history, reply):
     if len(prompt) < 5:
         return False
     result = terms(reply[:1500])
+    # 缺少原始材料的回复通常只复述了要求，等待补充时不拆成新工作。
+    if re.search(r"(?:数据|信息|材料|资料|条件|上下文).{0,3}(?:不足|不全|缺失|不够|不完整)", reply[:160]):
+        return False
     # 简短的应答、回执没有足够信息。答复也可能很具体但不重复提问的用词。
     shared = prompt & result
     if len(shared) < 3 and len(result - prompt) < 3:

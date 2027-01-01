@@ -112,7 +112,22 @@ def test_narrow_fullscreen_keeps_selected_tab_and_close_visible(tm_window, add_c
         panel.set_current_tab_by_id(key)
         qtbot.waitUntil(lambda: not panel._tab_scroll_timer.isActive())
         check_selected()
+        assert panel._tab_buttons[panel.current_tab()].width() == panel._tab_scroll.viewport().width()
     assert build._label.width() >= build._label.sizeHint().width()
+    tm.resize(1080, 720)
+    qtbot.waitUntil(lambda: not tm._resize_blocking and panel._more_tabs_button.isVisible())
+    panel.set_current_tab_by_id("file-3")
+    qtbot.waitUntil(lambda: not panel._tab_scroll_timer.isActive())
+    check_selected()
+    selected = panel._tab_buttons[panel.current_tab()]
+    gap = panel._tab_bar_layout.spacing()
+    step = selected.width() + gap
+    assert (panel._tab_scroll.viewport().width() + gap) % step == 0
+    assert panel._tab_scroll.horizontalScrollBar().value() % step == 0
+    assert selected._label.text().endswith(".md") and selected._label.text() != selected.toolTip()
+    tm.resize(735, 720)
+    qtbot.waitUntil(lambda: not tm._resize_blocking and not exit_button.text())
+    check_selected()
     qtbot.mouseClick(panel._chat_tab, Qt.LeftButton)
     qtbot.waitUntil(chat.isVisible)
     assert tm.is_workbench_fullscreen() and not exit_button.text()
@@ -126,7 +141,7 @@ def test_narrow_fullscreen_keeps_selected_tab_and_close_visible(tm_window, add_c
     check_selected()
     qtbot.mouseClick(exit_button, Qt.LeftButton)
     assert not tm.is_workbench_fullscreen()
-    assert all(button.maximumWidth() == TAB_MAX_WIDTH for button in panel._tab_buttons)
+    assert all(button.minimumWidth() == 0 and button.maximumWidth() == TAB_MAX_WIDTH for button in panel._tab_buttons)
 
 
 def test_fullscreen_chat_tab_tracks_view_and_returns_to_chat(tm_window, add_chat, qtbot):

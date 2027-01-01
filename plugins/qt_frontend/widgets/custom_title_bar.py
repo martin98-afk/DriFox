@@ -188,6 +188,23 @@ class MaximizeButton(_WindowButton):
         self.setToolTip(label)
 
 
+class _PageTabLabel(_ElidedLabel):
+    """文件页签优先保留完整扩展名，避免 Qt 中间省略时只剩后两位。"""
+
+    def _plain_elide(self, width: int) -> str:
+        shown = super()._plain_elide(width)
+        if shown == self._single_line:
+            return shown
+        stem, dot, ext = self._single_line.rpartition(".")
+        if not stem or len(ext) > 8 or not ext.isalnum() or shown.endswith(dot + ext):
+            return shown
+        fm = self.fontMetrics()
+        available = width - fm.horizontalAdvance(dot + ext)
+        if available < fm.horizontalAdvance(stem[0] + "…"):
+            return shown
+        return fm.elidedText(stem, Qt.ElideRight, available) + dot + ext
+
+
 class CustomTabButton(QWidget):
     """顶栏 tab（分段控件风格）：自绘胶囊底 + 状态过渡动画
 
@@ -282,11 +299,11 @@ class CustomTabButton(QWidget):
             self._icon_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             layout.addWidget(self._icon_label)
         #: 页签最大宽度（None = 不限制，宽度由文本 sizeHint 决定）。设置后
-        #: 超长标题走 _ElidedLabel 右侧省略，完整文案挂到按钮 tooltip。
+        #: 超长标题走 _ElidedLabel 省略，完整文案挂到按钮 tooltip。
         self._max_width = int(max_width) if max_width else None
         if self._max_width is not None:
             self.setMaximumWidth(self._max_width)
-            self._label = _ElidedLabel(text, self, elide_mode=Qt.ElideRight)
+            self._label = _PageTabLabel(text, self) if closable else _ElidedLabel(text, self, elide_mode=Qt.ElideRight)
             # _ElidedLabel 构造时自动 setToolTip(全文)：label 鼠标事件穿透，
             # tooltip 收不到，还会被全局 monkey-patch 装成双 tooltip；清掉改挂按钮侧
             self._label.setToolTip("")
@@ -642,8 +659,10 @@ class CustomTabButton(QWidget):
             icon = None
         if icon is None or icon.isNull():
             self._icon_label.clear()
+            self._icon_label.hide()
             return
         self._icon_label.setPixmap(icon.pixmap(14, 14))
+        self._icon_label.show()
 
     #: 文字色插值量化步长：1/64 色阶肉眼无差，量化后进度不变就不重设 QSS。
     COLOR_STEPS = 64
@@ -674,7 +693,7 @@ class CustomTabButton(QWidget):
         q = int(t * self.COLOR_STEPS + 0.5)
         px = int(scale_font_size(self._font_size))
         family_css = get_font_family_css()
-        key = (q, weight, from_c.rgb(), to_c.rgb(), px, family_css)
+        key = (q, weight, from_c.rgba(), to_c.rgba(), px, family_css)
         if key == self._label_css_key:
             return
         self._label_css_key = key
@@ -684,9 +703,15 @@ class CustomTabButton(QWidget):
             int(round(from_c.green() + (to_c.green() - from_c.green()) * t)),
             int(round(from_c.blue() + (to_c.blue() - from_c.blue()) * t)),
         )
+        rgb = f"{color.red()}, {color.green()}, {color.blue()}"
+        # 工作台的未选中文字常与主色同 RGB，保留主题透明度才能区分层级。
+        ink = f"rgb({rgb})"
+        if self._max_width is not None:
+            alpha = round(from_c.alpha() + (to_c.alpha() - from_c.alpha()) * t)
+            ink = f"rgba({rgb}, {alpha})"
         self._label.setStyleSheet(
             f"background: transparent; {family_css} font-size: {px}px;"
-            f" color: rgb({color.red()}, {color.green()}, {color.blue()});"
+            f" color: {ink};"
             f" font-weight: {weight};"
         )
 
@@ -1699,6 +1724,20 @@ class CustomTitleBar(TitleBarBase):
             )
         button.setStyleSheet(style)
 
+    def _style_workbench_full_button(self) -> None:
+        full = self._wb_fullscreen
+        style = get_icon_button_style(radius=14 if full else 6)
+        style += f"QPushButton {{ color: {Colors.TEXT_PRIMARY}; font-size: 12px; }}"
+        if full:
+            style += (
+                f"QPushButton {{ background: {Colors.HOVER_BG}; }}"
+                f"QPushButton:hover {{ background: {Colors.HOVER_BG_STRONG}; }}"
+                f"QPushButton:pressed {{ background: {Colors.SELECTED_BG}; }}"
+            )
+        if self._is_mac:
+            style += f"QPushButton:focus {{ border: 1px solid {Colors.BORDER_ACCENT}; }}"
+        self._wb_full_btn.setStyleSheet(style)
+
     def sync_workbench_exit_label(self, pane_width: int) -> None:
         """紧凑时只保留退出图标，提示与无障碍名称保持不变。"""
         btn = self._wb_full_btn
@@ -1727,6 +1766,7 @@ class CustomTitleBar(TitleBarBase):
             btn.setToolTip("撑满对话区")
             btn.setAccessibleName("撑满对话区")
             self.sync_workbench_exit_label(0)
+        self._style_workbench_full_button()
         # 按钮宽度变了：重算标题栏按钮位置与工作台 tab 栏右侧避让
         try:
             self.window()._sync_window_controls_geometry()
@@ -2657,10 +2697,7 @@ class CustomTitleBar(TitleBarBase):
         self._workbench_btn.setIcon(_panel_toggle_icon(right=True, expanded=self._workbench_expanded))
         focus = f"QPushButton:focus {{ border: 1px solid {Colors.BORDER_ACCENT}; }}" if self._is_mac else ""
         self._workbench_btn.setStyleSheet(icon_button_style + focus)
-        self._wb_full_btn.setStyleSheet(
-            icon_button_style + focus
-            + f"QPushButton {{ color: {Colors.TEXT_PRIMARY}; font-size: 12px; }}"
-        )
+        self._style_workbench_full_button()
         self._apply_brand_style()
         if self.sidebar_pages:
             self._page_menu_btn.setStyleSheet(icon_button_style)
