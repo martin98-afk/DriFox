@@ -1134,7 +1134,7 @@ class MessageBatchMixin(ConversationHost):
                         getattr(viewer, "_frames_paused", False) is True
                         or (
                             getattr(viewer, "_canvas_candidate", False) is True
-                            and getattr(viewer, "_shared_canvas", None) is False
+                            and (above == 0 or getattr(viewer, "_shared_canvas", None) is False)
                             and getattr(viewer, "_remote", None) is False
                         )
                         for card in self._batch_cards[idx] or ()
@@ -1156,7 +1156,40 @@ class MessageBatchMixin(ConversationHost):
         if self._rendered_card_count > self._effective_max_rendered_cards():
             self._recycle_lru_batches()
 
-    def _recycle_outside_buffer(self, active_start: int, active_end: int, vp_range: tuple[int, int]) -> int:
+    def _reuse_before_internal_reply(self):
+        """连续来信建页前先腾出已滚离视口的旧页，避免先创建整批文档再被动淘汰。"""
+        batches = self.__dict__.get("_batch_cards")
+        if not batches or len(batches) < 3 or self.__dict__.get("_is_virtual_recycling"):
+            return
+        if (
+            self.__dict__.get("_is_destroyed")
+            or self.__dict__.get("_chat_page_hidden")
+            or self._is_loading_history_batches
+            or self._is_jump_in_flight()
+            or not self._should_follow_bottom()
+            or not self._is_view_at_bottom()
+        ):
+            return
+        from ..servo_view import chat_servo_owner
+        from ..webview_pool import WebViewPool
+
+        pool = WebViewPool.get_instance()
+        owner = chat_servo_owner(self.chat_container)
+        if owner is None or not pool.enabled or pool.can_reuse_chat(owner):
+            return
+        start, end = self._resolve_viewport_range()
+        if start <= 0 or end != len(batches) - 1:
+            return
+        self._is_virtual_recycling = True
+        try:
+            self._recount_rendered_cards()
+            self._recycle_outside_buffer(start, len(batches), (start, end), reuse=True)
+        finally:
+            self._is_virtual_recycling = False
+
+    def _recycle_outside_buffer(
+        self, active_start: int, active_end: int, vp_range: tuple[int, int], *, reuse: bool = False
+    ) -> int:
         """同一轮回收共用替换前的视口范围，避免按新旧控件共存时的临时高度计算距离。"""
         with _defer_placeholder_layout(self):
             recycled_count = 0
@@ -1174,7 +1207,7 @@ class MessageBatchMixin(ConversationHost):
                 if more or stale:
                     break
                 indices = (
-                    range(min(active_start, len(batches)))
+                    range(max(0, active_start - 6) if reuse else 0, min(active_start, len(batches)))
                     if above
                     else range(len(batches) - 1, max(0, active_end) - 1, -1)
                 )
@@ -1194,11 +1227,18 @@ class MessageBatchMixin(ConversationHost):
                     ):
                         more = True
                         break
+                    if reuse and not any(
+                        getattr(getattr(card, "viewer", None), "_canvas_candidate", False) is True for card in cards
+                    ):
+                        continue
                     alive, height, first, overhead = _measure_recycled_batch(self, cards)
                     if alive:
                         if self._install_batch_placeholder(batch_idx, height, first, overhead):
                             if self.chat_container.__dict__.get("_servo_history_frames"):
                                 self._retain_history_frame(batch_idx, alive)
+                        elif reuse:
+                            # 续轮同步借页必须高度守恒，不能摘下无法占位的卡片。
+                            continue
                         elif above:
                             above_removed_height += height
                         widgets.extend(alive)
@@ -1214,6 +1254,8 @@ class MessageBatchMixin(ConversationHost):
                         stale = True
                         break
                     batches[batch_idx] = None
+                    if reuse:
+                        break
 
             # ── 执行回收（从布局移除 + deleteLater）──
             if above_widgets:
@@ -1584,6 +1626,15 @@ class MessageBatchMixin(ConversationHost):
         else:
             at_tail = vp_end == len(self.__dict__.get("_batch_cards") or ()) - 1
             need_px = viewport_h if at_tail else int(viewport_h * 1.5)
+            # 密集来信整页高于视口时，留等高占位，避免同一离屏文档在空闲拍反复加载。
+            batches = self.__dict__.get("_message_batch") or ()
+            if (
+                at_tail
+                and 0 < vp_start <= len(batches)
+                and self._batch_height_estimate(vp_start - 1) >= viewport_h
+                and any(isinstance(msg, dict) and msg.get("_subagent_quote") for msg in batches[vp_start - 1] or ())
+            ):
+                need_px = 0
             # 上方：从 vp_start 向上累加
             span_up = 0
             acc = 0

@@ -268,3 +268,31 @@ def test_timeout_while_encoding_skips_unsent_command(endpoint, monkeypatch):
     finally:
         release.set()
     assert receive(peer)["op"] == "next"
+
+
+def test_owner_observer_does_not_change_results_or_watch_background_calls(endpoint):
+    channel, peer = endpoint
+    channel.start()
+    observed = []
+
+    def broken(operation, elapsed):
+        observed.append((operation, elapsed))
+        raise RuntimeError("observer failed")
+
+    def reply():
+        for i in range(2):
+            request = receive(peer)
+            peer.sendall(encode(dict(reply=request["request"], result=i)))
+
+    channel.owner_call_observer = broken
+    reader = threading.Thread(target=reply)
+    reader.start()
+    assert channel.call("desktop", timeout=2) == 0
+    results = queue.Queue()
+    thread = threading.Thread(target=lambda: results.put(channel.call("background", timeout=2)))
+    thread.start()
+    thread.join(3)
+    reader.join(3)
+    assert results.get_nowait() == 1
+    assert len(observed) == 1 and observed[0][0] == "desktop" and observed[0][1] > 0
+    assert channel.metrics()["observer_errors"] == 1 and not channel.pending

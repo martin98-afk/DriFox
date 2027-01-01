@@ -1017,3 +1017,44 @@ def test_small_session_protection_band_respects_card_quota():
     assert 3 not in unloaded, "视口批次不得卸载"
     assert sorted(unloaded) == [0, 1, 2], f"视口外批次必须按配额卸载，实际 {unloaded}"
     assert win._rendered_card_count == 7, "只剩视口批次的 7 张卡"
+
+
+def test_tall_subagent_mail_not_prebuilt_again_after_reclaim():
+    messages = [[{"_subagent_quote": True}], [{"role": "assistant", "content": "总结"}]]
+    win = _make_window(
+        _batch_cards=[None, [_card()]], _message_batch=messages,
+        _batch_height_estimate=lambda idx: 750, _incremental_visible_batch_count=8, _virtual_scroll_buffer=1,
+    )
+    assert win._restore_batch_margins(1, 1) == (0, 0)
+    win._batch_height_estimate = lambda idx: 200
+    assert win._restore_batch_margins(1, 1) == (1, 0)
+    win._batch_height_estimate = lambda idx: 750
+    messages[0] = [{"role": "assistant", "content": "普通回复"}]
+    assert win._restore_batch_margins(1, 1) == (1, 0)
+
+
+@pytest.mark.parametrize("reason", ["reading", "jump", "loading", "hidden", "pool", "active", "reuse"])
+def test_internal_reply_only_borrows_offscreen_page_when_needed(monkeypatch, reason):
+    from plugins.qt_frontend.widgets import servo_view, webview_pool
+
+    pool = MagicMock(enabled=True)
+    pool.can_reuse_chat.return_value = reason == "pool"
+    monkeypatch.setattr(webview_pool.WebViewPool, "get_instance", lambda: pool)
+    monkeypatch.setattr(servo_view, "chat_servo_owner", lambda host: object())
+    win = _make_window(
+        _batch_cards=[[_card(idx=i)] for i in range(3)],
+        _is_loading_history_batches=reason == "loading",
+        _is_jump_in_flight=lambda: reason == "jump",
+        _chat_page_hidden=reason == "hidden",
+        _is_view_at_bottom=lambda: reason != "reading",
+        _should_follow_bottom=lambda: True,
+        _resolve_viewport_range=lambda: (0 if reason == "active" else 1, 2),
+        _recycle_outside_buffer=MagicMock(), _recount_rendered_cards=MagicMock(),
+        chat_container=MagicMock(),
+    )
+    win._reuse_before_internal_reply()
+    assert not win._is_virtual_recycling
+    if reason == "reuse":
+        win._recycle_outside_buffer.assert_called_once_with(1, 3, (1, 2), reuse=True)
+    else:
+        win._recycle_outside_buffer.assert_not_called()

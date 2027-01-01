@@ -77,6 +77,7 @@
     },
     "capabilities": [
         "ui.slots",
+        "task.background",
         "service.system-subagent:subagent_session",
         "ui.icons",
         "config.read",

@@ -180,7 +180,7 @@ def _thread_id_for(manager: Any, task_id: str) -> str:
     return task_id
 
 
-def load_history_items(batch: Any, host: Any) -> List[Dict[str, Any]]:
+def load_history_items(batch: Any, host: Any, *, background=None):
     """卡片的 ``history_loader``：把该批次里派发的子智能体任务整理成面板行数据。
 
     Args:
@@ -192,21 +192,40 @@ def load_history_items(batch: Any, host: Any) -> List[Dict[str, Any]]:
     """
     if not batch or not isinstance(batch, (list, tuple)):
         return []
-    task_ids: List[str] = []
-    for msg in batch:
-        if not isinstance(msg, dict) or msg.get("role") != "tool":
-            continue
-        if not _is_subagent_tool(msg):
-            continue
-        task_ids.extend(_extract_task_ids(msg))
-    if not task_ids:
+    tools = [m for m in batch if isinstance(m, dict) and m.get("role") == "tool"]
+    if not tools:
         return []
     manager = _manager_for(host)
     if manager is None:
         return []
+    if background is None:
+        return _history_rows(tools, manager)
+
+    # 只有窗口服务解析需要 Qt。工具识别、日志与线程归属查询全部在受管后台任务执行。
+    def load(complete):
+        background(
+            lambda task: _history_rows(tools, manager, task),
+            name="subagent-history",
+            on_done=complete,
+            on_error=lambda exc: logger.debug(f"[system-subagent] 历史回填失败 {exc}"),
+        )
+
+    return load
+
+
+def _history_rows(tools, manager, task=None) -> List[Dict[str, Any]]:
+    task_ids: List[str] = []
+    for msg in tools:
+        if task is not None and task.cancelled():
+            return []
+        if not _is_subagent_tool(msg):
+            continue
+        task_ids.extend(_extract_task_ids(msg))
     items: List[Dict[str, Any]] = []
     by_key: Dict[str, int] = {}
     for task_id in dict.fromkeys(task_ids):
+        if task is not None and task.cancelled():
+            return []
         item = _task_item(manager, task_id)
         if item is None:
             continue

@@ -2045,7 +2045,7 @@ def test_switch_back_during_parallel_tools_restores_wait_and_results(runtime_sta
     qtbot.waitUntil(lambda: mw._current_session_id == other)
 
     port = runtime_port([], session.messages, {}, agent_runtime=SimpleNamespace(id="parallel"), session_id=sid)
-    port._session_events = SimpleNamespace(turn_id="turn", review=None, evidence=None)
+    port._session_events = SimpleNamespace(turn_id="turn", review=None, evidence=None, readback_only=False)
     port._runtime_audit = lambda: None
     engine.get_current_worker = lambda: port
     args = {"description": "运行核心测试"}

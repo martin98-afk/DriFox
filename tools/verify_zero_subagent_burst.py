@@ -15,6 +15,54 @@ from pathlib import Path
 from tools.eol_guard import write_text_keep_eol as write
 
 PROFILE = False
+CPU_LOAD = 0
+
+
+def load_worker():
+    """仅测试副本在首轮请求前启动有时间上限的本地压缩线程。"""
+    import os
+    import zlib
+
+    import psutil
+
+    root = Path.cwd()
+    if (root / "mailbox-first.json").exists():
+        return
+    count = int((root / "cpu-count").read_text())
+    running = threading.Event()
+    started = threading.Barrier(count + 1, timeout=5)
+
+    def spin():
+        data = bytes(range(256)) * 2048
+        started.wait()
+        until = time.monotonic() + 15
+        while running.is_set() and time.monotonic() < until:
+            zlib.compress(data)
+
+    def control():
+        deadline = time.monotonic() + 60
+        while not (root / "cpu-start").exists():
+            if time.monotonic() > deadline:
+                return
+            time.sleep(0.02)
+        running.set()
+        threads = [threading.Thread(target=spin, daemon=True) for _ in range(count)]
+        for thread in threads:
+            thread.start()
+        started.wait()
+        info = dict(threads=count, priority=psutil.Process().nice(), pid=os.getpid())
+        if hasattr(os, "sched_getaffinity"):
+            info["cpus"] = sorted(os.sched_getaffinity(0))
+        write(root / "cpu-state", json.dumps(info))
+        write(root / "cpu-ready", "1")
+        deadline = time.monotonic() + 15
+        while not (root / "cpu-stop").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        running.clear()
+
+    threading.Thread(target=control, daemon=True).start()
+
+
 START = "十路协作检查"
 DONE = "十路结果及第七路复核均已收齐"
 WORKERS = [f"{i:02}" for i in range(1, 11)]
@@ -106,6 +154,18 @@ def scenario(project, root):
     shutil.copy2(__file__, root / "tools/verify_zero_scenario.py")
     if PROFILE:
         write(root / "profile-main", "1")
+    if CPU_LOAD:
+        write(root / "cpu-count", str(CPU_LOAD))
+        entry = root / "main.py"
+        marker = '            return launch("backend", channel)'
+        assert marker in entry.read_text()
+        write(
+            entry,
+            entry.read_text().replace(
+                marker,
+                "            from tools.verify_zero_scenario import load_worker\n            load_worker()\n" + marker,
+            ),
+        )
     burst = Burst(root)
     with loopback(project, root, delegate=burst):
         yield
@@ -192,6 +252,16 @@ def drive(app, root):
     # Darwin rusage_info_v4 的 UUID 后为 8 个 uint64 字段，最后一个是 ri_phys_footprint。
     buf = ctypes.create_string_buffer(1024)
     stacks = []
+    cpu = {}
+    if (root / "cpu-count").exists():
+        write(root / "cpu-start", "1")
+        for _ in range(500):
+            if (root / "cpu-ready").exists():
+                break
+            yield 20
+        cpu = json.loads((root / "cpu-state").read_bytes())
+        worker = psutil.Process(cpu["pid"])
+        worker.cpu_percent()
     ticks = [time.monotonic()]
 
     def sample():
@@ -258,11 +328,10 @@ def drive(app, root):
             return original_call(channel, operation, **kwargs)
         frame = sys._getframe(1)
         path = [operation]
-        if profiling:
-            while frame and len(path) < 11:
-                code = frame.f_code
-                path.append(f"{Path(code.co_filename).name}:{frame.f_lineno}:{code.co_name}")
-                frame = frame.f_back
+        while frame and len(path) < 15:
+            code = frame.f_code
+            path.append(f"{Path(code.co_filename).name}:{frame.f_lineno}:{code.co_name}")
+            frame = frame.f_back
         start = time.monotonic()
         try:
             return original_call(channel, operation, **kwargs)
@@ -292,6 +361,9 @@ def drive(app, root):
             raise TimeoutError(str(messages[-3:])[-1400:])
     elapsed = time.monotonic() - ticks[0]
     active_ticks = ticks.copy()
+    if cpu:
+        cpu["percent"] = worker.cpu_percent()
+        write(root / "cpu-stop", "1")
     gaps = sorted((b - a) * 1000 for a, b in zip(active_ticks, active_ticks[1:]))
     db = next((root / "data").rglob("sessions.db"))
     conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)
@@ -343,10 +415,11 @@ def drive(app, root):
         if b.get("custom_type") == "subagent_mail"
     ]
     result = dict(
+        backend_load=cpu,
         ui_rpc_count=len(waits),
         ui_rpc_ms=round(sum(row[1] for row in waits), 2),
         ui_rpc_max_ms=max((row[1] for row in waits), default=0),
-        ui_rpc=waits if profiling else [],
+        ui_rpc=waits,
         elapsed_s=round(elapsed, 3),
         active_peak_rss_mib=max(r["total"] for r in active),
         peak_rss_mib=max(r["total"] for r in samples),
@@ -373,6 +446,9 @@ def drive(app, root):
         result["gc"] = gc_times
         result["generations"] = generations
         vp = chat._resolve_viewport_range()
+        from plugins.qt_frontend.widgets.webview_pool import WebViewPool
+
+        result["pool"] = WebViewPool.get_instance().stats
         result["layout"] = [
             vp,
             chat._restore_batch_margins(*vp),
@@ -394,6 +470,8 @@ def drive(app, root):
     assert visible and visible == [m["_delivery_id"] for m in mail if m["_delivery_id"] in visible]
     windows["TabManagerWindow"].grab().save(str(root / "stage-burst.png"))
     scrollbar = chat.chat_scroll_area.verticalScrollBar()
+    waits = []
+    DuplexChannel.call = observe_call
     for bottom, event_id in ((False, mail[0]["_delivery_id"]), (True, mail[-1]["_delivery_id"])):
         for _ in range(60):
             scrollbar.setValue(scrollbar.maximum() if bottom else 0)
@@ -406,6 +484,16 @@ def drive(app, root):
                 break
         else:
             raise AssertionError(("scroll", bottom, event_id))
+        if not bottom:
+            for _ in range(40):
+                rows = max(
+                    (len(w.task_ids()) for w in app.allWidgets() if type(w).__name__ == "SubAgentRunPanel"),
+                    default=0,
+                )
+                if rows >= 10:
+                    break
+                yield 50
+            result["history_rows"] = rows
     assert running_rows == 10, running_rows
     for _ in range(50):
         seen = []
@@ -417,6 +505,9 @@ def drive(app, root):
             break
     else:
         raise AssertionError("滚回底部后复核与总结未恢复")
+    DuplexChannel.call = original_call
+    result["scroll_rpc_count"] = len(waits)
+    result["scroll_rpc"] = waits
     result["live_scroll_verified"] = True
     write(root / "result.json", json.dumps(result))
 
@@ -427,10 +518,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", action="store_true", help="额外采样长心跳的主线程栈，仅用于定位")
     parser.add_argument("--canvas", choices=("default", "portable", "off"), default="default")
+    parser.add_argument("--cpu-load", type=int, default=0, help="附加后端压缩线程数，默认关闭")
+    parser.add_argument("--require-zero-rpc", action="store_true", help="在压测窗口发现主线程同步调用时失败")
     parser.add_argument("--application-root", type=Path)
     parser.add_argument("--artifacts", type=Path)
     args = parser.parse_args()
     PROFILE = args.profile
+    if not 0 <= args.cpu_load <= 32:
+        parser.error("--cpu-load 取值范围为 0 到 32")
+    CPU_LOAD = args.cpu_load
     result = verify(
         args.artifacts,
         scenario=scenario,
@@ -440,4 +536,16 @@ if __name__ == "__main__":
         scenario_restart=True,
         application_root=args.application_root,
     )
-    print({k: v for k, v in result.items() if k not in ("memory", "stacks", "servo_stats", "ui_rpc", "generations")})
+    if args.require_zero_rpc and (result["ui_rpc_count"] or result["scroll_rpc_count"]):
+        raise SystemExit(
+            f"Qt 主线程同步 RPC，执行与回收 {result['ui_rpc_count']} 次，滚动 {result['scroll_rpc_count']} 次"
+        )
+    if result["history_rows"] < 10:
+        raise SystemExit(f"历史面板仅恢复 {result['history_rows']} 行")
+    print(
+        {
+            k: v
+            for k, v in result.items()
+            if k not in ("memory", "stacks", "servo_stats", "ui_rpc", "scroll_rpc", "generations")
+        }
+    )

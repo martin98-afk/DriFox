@@ -31,6 +31,15 @@ _host = None
 _bridge = None
 
 
+def _load_in_background(*args, **kwargs):
+    from drifox_zero.sdk import pool_for
+
+    pool = pool_for(_PLUGIN_NAME, surface="ui")
+    if pool is None:
+        raise RuntimeError("后台能力池未就绪")
+    return pool["task.background"](*args, **kwargs)
+
+
 def register_ui(registry) -> None:
     """窗口宿主 + 内嵌运行面板 + 会话卡浮动卡 + 会话服务。"""
     global _host, _bridge
@@ -42,7 +51,7 @@ def register_ui(registry) -> None:
             widget_class=SubAgentRunPanel,
             order=110,
             metadata={"title": "子代理", "role": "assistant"},
-            history_loader=load_history_items,
+            history_loader=lambda batch, host: load_history_items(batch, host, background=_load_in_background),
         )
     except Exception as e:  # noqa: BLE001 - 注册失败不拖垮宿主
         logger.warning(f"[system-subagent] 运行面板注册失败: {e}")

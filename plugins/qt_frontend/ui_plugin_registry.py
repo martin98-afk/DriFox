@@ -1956,6 +1956,7 @@ class UIPluginRegistry:
     def hydrate_inline_panels(self, card, batch: Any, main_widget=None) -> None:
         """会话重载：按落库的 tool 消息把历史数据灌回卡片的对应内嵌面板。
 
+        loader 可直接返回行列表，或返回接收 complete(rows) 的函数，在主线程异步交付结果。
         与 ``attach_card_inline_panel``（运行态投影，恒迁到最新卡）互补：本方法
         **不迁卡**，只为「产生该数据的那张卡」重建面板——语义同成果栏
         （``push_inline_items`` 增量追加到所属卡片）。面板缺失时不创建无数据的空面板：
@@ -1968,30 +1969,48 @@ class UIPluginRegistry:
         """
         if not self._card_inline_panels or not _widget_alive(card):
             return
+        # 同卡新批次使所有旧回执失效，后台任务不持有卡片或整段会话。
+        ticket = card._panel_history_ticket = object()
         for info in self.get_card_inline_panels():
             loader = getattr(info, "history_loader", None)
             if not callable(loader):
                 continue
             try:
                 items = loader(batch, main_widget)
+                if callable(items):
+                    target = weakref.ref(card)
+
+                    def complete(rows, target=target, info=info):
+                        current = target()
+                        if (
+                            rows and _widget_alive(current)
+                            and getattr(current, "_panel_history_ticket", None) is ticket
+                            and self.get_card_inline_panel(info.panel_id) is info
+                        ):
+                            self._restore_panel_rows(current, info, rows)
+
+                    items(complete)
+                elif items:
+                    self._restore_panel_rows(card, info, items)
             except Exception as e:  # noqa: BLE001 - 插件 loader 异常不打断会话渲染
                 logger.debug(f"[UIPluginRegistry] 内嵌面板历史回填失败 {info.panel_id}: {e}")
                 continue
-            if not items:
-                continue
-            ensure = getattr(card, "ensure_inline_panel", None)
-            if not callable(ensure):
-                return
-            panel = ensure(info.panel_id, collapsed=True) if info.title else ensure(info.panel_id)
-            if panel is None:
-                continue
-            restore = getattr(panel, "restore_items", None)
-            if not callable(restore):
-                continue
-            try:
-                restore(items)
-            except (RuntimeError, AttributeError):
-                pass
+
+    @staticmethod
+    def _restore_panel_rows(card, info, items):
+        ensure = getattr(card, "ensure_inline_panel", None)
+        if not callable(ensure):
+            return
+        panel = ensure(info.panel_id, collapsed=True) if info.title else ensure(info.panel_id)
+        if panel is None:
+            return
+        restore = getattr(panel, "restore_items", None)
+        if not callable(restore):
+            return
+        try:
+            restore(items)
+        except (RuntimeError, AttributeError):
+            pass
 
     def detach_card_inline_panel(self, panel_id: str) -> None:
         """从所有窗口的当前卡片摘除该内嵌面板（不注销注册；插件卸载路径用）"""

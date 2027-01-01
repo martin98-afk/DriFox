@@ -52,6 +52,7 @@ class DuplexChannel:
         self._timer = None
         self._metrics = {}
         self.owner = threading.current_thread()
+        self.owner_call_observer = None
         self.reader = threading.Thread(target=self._read, name="zero-duplex-reader", daemon=True)
 
     def start(self):
@@ -248,6 +249,12 @@ class DuplexChannel:
                 self._record("owner_wait_seconds", elapsed)
             with self.lock:
                 self.pending.pop(request, None)
+            if owner and (observe := self.owner_call_observer) is not None:
+                try:
+                    observe(operation, elapsed)
+                except Exception:
+                    # 诊断失败也不能改变业务应答，或覆盖真正的调用异常。
+                    self._record("observer_errors", 1)
 
     def _read(self):
         try:

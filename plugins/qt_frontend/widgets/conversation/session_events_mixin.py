@@ -955,6 +955,8 @@ class SessionEventsMixin(ConversationHost):
             return
         # 已由本会话的新请求唤醒。切换哨兵只拦旧请求，不能再吞掉这次回复。
         self._session_switched = False
+        if message.get("_subagent_mail"):
+            self._reuse_before_internal_reply()
         card = self._append_assistant_message(model_name=model, config_id=config_id)
         card._turn_id = delivery_id
         meta = engine_messages.extract_subagent_quote_meta(message)
