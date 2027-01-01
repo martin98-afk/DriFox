@@ -6,7 +6,7 @@ TabPanel 的原生 tab 列表。
   - 条上只出现活动会话：running（流式输出中）/ waiting_answer（等待回答）/ error（报错）；
   - 当前会话完成 / 停止（活动表移除，``row=None``）即从条上消失；
   - 后台会话运行结束（run_finished / run_stopped）不自动消失：行留在条上转
-    「未读」，项目 icon 蓝色闪烁，切到该会话（已读）才消失；
+    「未读」，窄栏显示未读，切到该会话（已读）才消失；
   - 其它移出（error dismiss / 会话删除，forget_session → remove）直接消失，
     不转未读；
   - 样式沿用 TabPanel 现有 TabItem（折叠态窄条图标不变），本类只维护
@@ -33,7 +33,7 @@ class ActivityStrip:
         self._rows: dict[str, conversation_activity.ActivityRow] = {}
         self._positions: dict[str, int] = {}
         self._active_session = ""
-        self._unread: set[str] = set()  # 后台运行结束、未读滞留的会话（行保留，蓝闪至已读）
+        self._unread: set[str] = set()  # 后台运行结束、未读滞留的会话（保留至已读）
         self._muted = False  # 数据投影期间（增删行 → TabPanel 自动选中/发 tabSelected）不触发会话激活
 
     # ── 查询 ──
@@ -180,7 +180,7 @@ class ActivityStrip:
 
     def _sync_selection(self) -> None:
         idx = self.index_of(self._active_session)
-        if self._panel.active_index == idx:
+        if getattr(self._panel, "active_index", None) == idx:
             return
         prev_muted = self._muted
         self._muted = True
@@ -269,7 +269,7 @@ class ActivityStrip:
         panel.update_tab_unread(idx, False)
 
     def _render_unread(self, idx: int) -> None:
-        """后台运行结束滞留：清运行态、项目 icon 蓝色慢闪（已读才消失）。"""
+        """后台运行结束滞留：清运行态、显示未读（已读才消失）。"""
         panel = self._panel
         panel.update_tab_streaming(idx, False)
         panel.update_tab_question(idx, False)

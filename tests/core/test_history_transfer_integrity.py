@@ -450,6 +450,70 @@ def test_incomplete_project_reports_missing_image_and_session(env):
     assert engine.get_full_session("ok") and not engine.get_full_session("photo")
 
 
+@pytest.mark.parametrize("problem", ["released", "summary", "missing-row", "empty"])
+def test_restore_only_imports_complete_legacy_files(env, problem):
+    manager, engine, root = env
+    record = _session("older", [])
+    if problem == "released":
+        record["_messages_released"] = True
+    elif problem == "summary":
+        record["message_count"] = 1
+    elif problem == "missing-row":
+        record.update(messages=[_msg("user", "仅第一条")], archive_message_rows=2)
+    path = root / "older.json"
+    original = json.dumps(record).encode()
+    path.write_bytes(original)
+
+    if problem == "empty":
+        assert restore(manager, path)
+        assert not path.exists()
+        assert engine.get_full_session("older")["messages"] == []
+    else:
+        assert not restore(manager, path)
+        assert path.read_bytes() == original
+        assert engine.get_full_session("older") is None
+        assert manager.peek_session_record("older") is None
+
+
+def test_project_import_does_not_count_an_incomplete_record_as_restored(env):
+    manager, engine, root = env
+    path = root / "incomplete.drifox_project"
+    with ZipFile(path, "w") as archive:
+        archive.writestr("project.json", json.dumps({"version": 2, "session_count": 2}))
+        archive.writestr("sessions/good.json", json.dumps(_session("good", [_msg("user", "可还原")])))
+        archive.writestr("sessions/bad.json", json.dumps(dict(_session("bad", []), message_count=3)))
+
+    result = manager.import_project_archive(str(path))
+    assert result["total"] == 2 and result["session_count"] == 1
+    assert result["failed"] == ["sessions/bad.json"]
+    assert engine.get_full_session("good") and engine.get_full_session("bad") is None
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_restore_preserves_an_archive_changed_during_import(env, monkeypatch, replace):
+    manager, engine, root = env
+    path = root / "old.json"
+    path.write_bytes(json.dumps(_session("read", [_msg("user", "已读")])).encode())
+    newer = json.dumps(_session("next", [_msg("user", "另一份归档")])).encode()
+    original_import = manager.import_from_json
+
+    def change_file(filename):
+        result = original_import(filename)
+        if replace:
+            fresh = root / "fresh.json"
+            fresh.write_bytes(newer)
+            fresh.replace(path)
+        else:
+            path.write_bytes(newer)
+        return result
+
+    monkeypatch.setattr(manager, "import_from_json", change_file)
+    assert restore(manager, path)
+    assert engine.get_full_session("read")["messages"][0]["content"] == "已读"
+    assert engine.get_full_session("next") is None
+    assert path.read_bytes() == newer
+
+
 def test_failed_archive_restore_keeps_file(env, monkeypatch):
     manager, engine, _ = env
     assert manager._write_archive_file(_session("retained", [_msg("user", "内容")]))

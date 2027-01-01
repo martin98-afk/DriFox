@@ -2775,6 +2775,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """
         frame = self._workbench_frame
         self._wb_in_preview = True
+        self.titleBar.set_workbench_preview_hint(True)
         self._wb_visible_target = False  # 预览不改变常驻状态
         target = min(self._workbench_preferred_width(), self.width() - self._wb_overlay.EDGE_INSET)
         frame.set_preview_style(True)
@@ -2799,6 +2800,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """
         if self._wb_in_preview:
             self._wb_in_preview = False
+            self.titleBar.set_workbench_preview_hint(False)
             self._wb_overlay.slide_out(on_done=self._dock_workbench_preview)
 
     def _dock_workbench_preview(self) -> None:
@@ -2820,6 +2822,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     def _dismiss_workbench_preview(self) -> None:
         self._wb_preview_ctrl.reset()
+        if self._wb_in_preview:
+            self.titleBar.set_workbench_preview_hint(False)
         self._wb_in_preview = False
         self._dock_workbench_preview()
 
@@ -4115,7 +4119,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._sidebar_splitter.setChildrenCollapsible(False)
         if _IS_MAC:
             # 内部分隔条只改变卡片左缘，外层尺寸不变，标题栏收不到 resize。
-            self._sidebar_splitter.splitterMoved.connect(self._sync_mac_sidebar_toggle_visibility)
+            self._sidebar_splitter.splitterMoved.connect(self._sync_mac_sidebar_controls)
         tab_frame_layout.addWidget(self._sidebar_splitter)
         # 右侧内容区
         # perf: (#25) DeferredPaintStack：切页首绘推迟下一拍合并（paint 61.8ms 实测），
@@ -5882,10 +5886,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     # ── 替换类型(full 容器)卡片顶部居中切换栏 ──
 
     def _on_card_visibility_changed(self, payload: Dict[str, Any]) -> None:
-        """同步 replace 卡片（UI 插件 full 卡 + 内置全局卡）显隐到标题栏 tab 区
+        """同步左侧插件选中态与覆盖对话区的 replace 卡片页签。
 
-        仅处理覆盖对话区的 replace 卡片：container=="full" 浮动卡，或已知全局卡
-        （settings/diff_viewer/sub_agent_session 等）；其余卡片忽略。
+        左卡跟随实际显隐，其余只处理 full 浮动卡和已知全局卡。
         shown → 加入 open 集合并高亮（标题栏 tab 带 × 关闭钮）；hidden → 120ms 去抖区分
         「互斥切换」与「用户关闭」：窗口内仍有其他 replace 卡片可见则为切换（保留），否则移除。
         """
@@ -5907,6 +5910,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         info = UIPluginRegistry.get_instance().get_floating_cards().get(card_id)
         if info is not None:
+            if info.container == "left":
+                self._tab_panel.set_left_card_visible(card_id, visible)
+                return
             if info.container != "full":
                 return
             title = info.title
@@ -8529,7 +8535,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 try:
                     if not w.isVisible() or w.width() <= 0 or w.height() <= 0:
                         continue
-                    rects.append(QRect(w.mapToGlobal(QPoint(0, 0)), w.size()))
+                    rect = QRect(w.mapToGlobal(QPoint()), w.size())
+                    if cont is self._global_left_container:
+                        # 揭示动画保持卡片终态宽度，只有父容器内露出的部分会挡住按钮。
+                        wrapper = self._global_left_wrapper
+                        rect = rect.intersected(QRect(wrapper.mapToGlobal(QPoint()), wrapper.size()))
+                    if not rect.isEmpty():
+                        rects.append(rect)
                 except RuntimeError:
                     continue
         return rects
@@ -8537,8 +8549,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def _sync_mac_sidebar_toggle_visibility(self) -> None:
         """mac 全尺寸标题栏：卡片压到侧栏开关时让它让位
 
-        窄栏开关已移到页签上方。标题栏仍覆盖交通灯所在行，卡片及动画
-        途中的重叠区域必须让出命中，不能截住插件左上角的操作。
+        停靠卡出现时开关靠对话区左缘，透明标题栏不能拦住插件和分隔条的点击。
 
         ★ 用「清空图标 + 透明底 + 禁用」而非 setVisible：隐藏标题栏按钮会在
         mac 上改变焦点/激活链，Qt.Tool 浮层（会话刻度 rail）随后被判定不可见，
@@ -8559,6 +8570,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         origin = tb.mapToGlobal(QPoint())
         full = QRegion(tb.rect())
         visible = full
+        if tb.x() > 0:
+            visible = QRegion(tb.rect().adjusted(tb.MAC_TRAFFIC_LIGHT_PAD, 0, 0, 0))
         for rect in cards:
             visible = visible.subtracted(QRegion(rect.translated(-origin)))
         if visible == full:
@@ -8595,12 +8608,28 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def _sync_mac_sidebar_controls(self) -> None:
         tb = self.titleBar
         left_width = self._tab_panel.width() if hasattr(self, "_tab_panel") else _DEFAULT_PANEL_WIDTH
-        lights = tb.MAC_TRAFFIC_LIGHT_PAD + 8
-        compact = left_width < lights + tb._sidebar_btn.width()
-        if hasattr(self, "_tab_panel"):
-            tb.position_mac_sidebar_toggle(self._tab_panel, compact)
-        tb.setGeometry(0, 0, max(left_width, lights), tb.height())
+        toggle_right = tb.MAC_TRAFFIC_LIGHT_PAD + tb._sidebar_btn.width() + 8
+        # 窄栏旁停靠插件时，开关贴到插件外侧，与右上角按钮同排。
+        # 不给插件加顶部空行，也不把搜索或关闭控件盖在透明标题栏下。
+        wrapper = getattr(self, "_global_left_wrapper", None)
+        offset = 0
+        if left_width < toggle_right and wrapper is not None and not wrapper.isHidden():
+            offset = max(0, self._tab_frame.width() + 8 - tb.MAC_TRAFFIC_LIGHT_PAD)
+        tb.setGeometry(offset, 0, max(left_width, toggle_right), tb.height())
         self._sync_mac_sidebar_toggle_visibility()
+        # 折叠宽度小于交通灯组，分隔条只在它们下方绘制，避免竖线穿过绿色按钮。
+        for splitter in (getattr(self, "_splitter", None), getattr(self, "_sidebar_splitter", None)):
+            if not isinstance(splitter, QSplitter) or splitter.count() < 2:
+                continue
+            handle = splitter.handle(1)
+            if handle.isHidden():
+                continue
+            if handle.mapTo(self, QPoint()).x() < tb.MAC_TRAFFIC_LIGHT_PAD:
+                clip = QRegion(handle.rect().adjusted(0, 28, 0, 0))
+                if clip != handle.mask():
+                    handle.setMask(clip)
+            elif not handle.mask().isEmpty():
+                handle.clearMask()
         # 侧栏接近收起时对话区可能只平移，标题行不会收到 resizeEvent。
         # 等分隔条与开关都落位，再按本帧的真实坐标修正项目按钮留白。
         header = getattr(tb, "session_backdrop", None)
@@ -8617,12 +8646,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._sync_mac_sidebar_controls()
             button = tb._workbench_btn
             button.setParent(self)
-            button.move(self.width() - button.width() - 10, 5)
+            button.move(self.width() - button.width() - 10, (tb.height() - button.height()) // 2)
             button.raise_()
             full_btn = getattr(tb, "_wb_full_btn", None)
             if full_btn is not None:
                 full_btn.setParent(self)
-                full_btn.move(button.x() - full_btn.width() - 4, 5)
+                full_btn.move(button.x() - full_btn.width() - 4, (tb.height() - full_btn.height()) // 2)
                 full_btn.raise_()
             tb.raise_()
             self._sync_workbench_tab_inset()
@@ -8633,9 +8662,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._sync_workbench_tab_inset()
 
     def _sync_workbench_tab_inset(self) -> None:
-        """工作台 tab 栏与右上窗口按钮同处第一行：右侧留出按钮组宽度，防止被压住。"""
+        """工作台页签与两侧开关同排，按当前窗口坐标留出操作空间。"""
         panel = getattr(self, "workbench_panel", None)
-        setter = getattr(panel, "set_header_right_inset", None)
+        setter = getattr(panel, "set_header_insets", None)
         if not callable(setter):
             return
         tb = getattr(self, "titleBar", None)
@@ -8653,11 +8682,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             controls = getattr(tb, "window_controls", None)
             if controls is not None and controls.isVisible():
                 left = tb.x()
-        if left is None:
-            setter(8)
-            return
-        # 外框左右内缩 NORMAL_INSET；页签与按钮之间再留 8px
-        setter(max(8, self.width() - left + 8 - _WorkbenchFrame.NORMAL_INSET))
+        left_inset = 10
+        if _IS_MAC and self.is_workbench_fullscreen() and not tb._sidebar_btn.isHidden():
+            # 左栏折叠时，交通灯旁的开关会越过分隔条。只挪页签，不挪工作台内容。
+            edge = tb._sidebar_btn.mapToGlobal(QPoint(tb._sidebar_btn.width(), 0)).x()
+            left_inset = max(left_inset, edge + 8 - panel.mapToGlobal(QPoint()).x())
+        right_inset = max(8, self.width() - left + 8 - _WorkbenchFrame.NORMAL_INSET) if left is not None else 8
+        setter(left_inset, right_inset)
 
     def _ensure_native_window_styles(self) -> None:
         """补全无边框窗口丢失的原生能力（边缘 resize + Aero Snap）

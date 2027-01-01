@@ -14,6 +14,39 @@ DELIVER = (
 )
 
 
+# 一些模型把对用户意图的自述放在工具调用前的 content 里。短暂保留可能的开头，
+# 等收到结构化调用后才判定为中间笔记。没有调用时仍按正常回答交付原文。
+_SELF_TALK = (
+    "用户说", "用户刚", "用户想", "用户要", "用户问", "用户提", "用户希望", "用户的意", "用户的需",
+    "the user ", "user wants ", "user says ", "user asks ",
+)
+
+
+class ToolPreface:
+    def __init__(self):
+        self.pending = ""
+        self.held = False
+        self.visible = False
+
+    def feed(self, text):
+        if self.visible:
+            return text
+        if self.held:
+            return ""
+        self.pending += text
+        start = self.pending.lstrip(" \r\n\t*#").casefold()
+        if start.startswith(_SELF_TALK):
+            self.held = True
+        elif not any(mark.startswith(start) for mark in _SELF_TALK):
+            self.visible = True
+            return self.pending
+        return ""
+
+
+def _visible_update(item):
+    return not isinstance(item, dict) or not str(item.get("text", "")).lstrip(" \r\n\t*#").casefold().startswith(_SELF_TALK)
+
+
 class TextGuard:
     """在首个标签之前照常流式展示。保留普通尖括号和用户明确要求的协议示例。"""
 
@@ -78,6 +111,7 @@ class SavedReplies:
     _groups = (("bots", "chat"), ("rooms", "log"), ("archives", "lines"))
 
     def __init__(self, data):
+        self.updates = {}
         self.originals = {}  # 保留对象引用，历史被移除后 Python 不能重用其 id。
         affected = set()
         for group, field in self._groups:
@@ -85,6 +119,11 @@ class SavedReplies:
                 for row in target.get(field, []):
                     if not row.get("botId") or row.get("who") in ("User", "System"):
                         continue
+                    if row.get("toolEvents") and row.get("updates"):
+                        shown = [u for u in row["updates"] if _visible_update(u)]
+                        if len(shown) != len(row["updates"]):
+                            self.updates[id(row)] = (row, shown.copy(), row["updates"])
+                            row["updates"] = shown
                     if not row.get("toolStop") and not (row.get("toolEvents") and _MARK.match(row["text"].lstrip())):
                         continue
                     text = row["text"]
@@ -105,7 +144,7 @@ class SavedReplies:
                     job.update(needsInput=True, attention=NOTICE)
 
     def snapshot(self, data):
-        if not self.originals:
+        if not self.originals and not self.updates:
             return data
         out = data.copy()
         for group, field in self._groups:
@@ -113,9 +152,17 @@ class SavedReplies:
             for i, target in enumerate(data[group]):
                 rows = None
                 for j, row in enumerate(target.get(field, [])):
-                    if (entry := self.originals.get(id(row))) and row["text"] == entry[1]:
-                        if rows is None:
-                            rows = target[field].copy()
-                            out[group][i] = dict(target, **{field: rows})
-                        rows[j] = dict(row, text=entry[2])
+                    entry = self.originals.get(id(row))
+                    update = self.updates.get(id(row))
+                    if not entry and not update:
+                        continue
+                    if rows is None:
+                        rows = target[field].copy()
+                        out[group][i] = dict(target, **{field: rows})
+                    restored = row.copy()
+                    if entry and row["text"] == entry[1]:
+                        restored["text"] = entry[2]
+                    if update and row.get("updates") == update[1]:
+                        restored["updates"] = update[2]
+                    rows[j] = restored
         return out

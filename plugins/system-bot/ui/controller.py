@@ -10,7 +10,7 @@ from threading import Thread
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QApplication
 
-from . import activity, model
+from . import activity, conversation, model
 from . import skills as host_skills
 from .memory import memory_for, suggestion
 from .presets import REVIEW_PROMPT, fixed_steps, missing_material
@@ -318,7 +318,7 @@ class Controller(QObject):
         snapshot = {k: v for k, v in target.items() if k not in ("chat", "log", "sessions")}
         context = [] if review else recovery["context"] if recovery else log
         if submitted:
-            context = activity.history(target, job, self.data["jobs"], refs=user.get("references"))
+            context = conversation.history(target, job, self.data["jobs"], user, self.data["questions"])
         elif aside and target is self.primary:
             context = activity.aside_history(target, self.data["jobs"], text, activity_id, self.materials)
         elif aside and activity_id:
@@ -398,6 +398,8 @@ class Controller(QObject):
         if recovery:
             user["recoveryRootId"] = recovery["root"]
             job.update(recoveryOf=recovery["id"], rootUserId=recovery["root"], task=recovery["task"])
+            if scope := recovery["job"].get("dialogueScope"):
+                job["dialogueScope"] = scope
             recovery["job"]["dismissed"] = True
         if not submitted:
             self.data["jobs"].append(job)

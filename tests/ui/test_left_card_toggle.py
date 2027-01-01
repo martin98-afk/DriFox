@@ -326,11 +326,13 @@ def test_left_card_tracks_sidebar_button_each_frame(ui_app, qtbot):
         anim = tm._left_card_anim
         for pct in (25, 50, 75, 95, 100):
             anim.setCurrentTime(anim.duration() * pct // 100)
-            assert tb.width() == max(tm._tab_panel.width(), tb.MAC_TRAFFIC_LIGHT_PAD + 8)
+            assert tb.width() == max(tm._tab_panel.width(), tb.MAC_TRAFFIC_LIGHT_PAD + btn.width() + 8)
             button_rect = btn.rect().translated(btn.mapToGlobal(btn.rect().topLeft()))
             if any(r.intersects(button_rect) for r in tm._front_card_rects()):
                 assert btn.icon().isNull(), pct
-        assert btn.parentWidget() is tm._tab_panel and btn.isEnabled()
+        assert btn.parentWidget() is tb and btn.isEnabled()
+        right = tb._workbench_btn
+        assert btn.mapTo(tm, btn.rect().center()).y() == right.mapTo(tm, right.rect().center()).y()
         assert not btn.icon().isNull() and not tb._sidebar_toggle_occluded
         assert tm.childAt(btn.mapTo(tm, btn.rect().center())) is btn
         btn.click()
@@ -355,7 +357,7 @@ def test_history_rail_stays_visible_with_left_card(ui_app, qtbot):
         _toggle_left_card(tm, card_id, True)
         qtbot.waitUntil(lambda: tm._global_left_wrapper.width() > 100)
         if tm.titleBar._is_mac:
-            min_control_width = tm.titleBar.MAC_TRAFFIC_LIGHT_PAD + 8
+            min_control_width = tm.titleBar.MAC_TRAFFIC_LIGHT_PAD + tm.titleBar._sidebar_btn.width() + 8
             qtbot.waitUntil(
                 lambda: tm.titleBar.width() == max(tm._tab_panel.width(), min_control_width),
                 timeout=3000,

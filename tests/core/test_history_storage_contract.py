@@ -315,3 +315,149 @@ def test_memory_only_session_is_not_discarded(open_history, monkeypatch, tmp_pat
     else:
         assert history.delete_history_by_id(sid)
     assert history.get_session_messages(sid) is None
+
+
+def _original_session():
+    return {
+        "session_id": "s",
+        "project": "项目",
+        "title": "原标题",
+        "message_count": 1,
+        "messages": [{"role": "user", "content": "问题"}, {"role": "assistant", "content": "回答"}],
+    }
+
+
+def test_restore_while_session_service_is_still_on_previous_version(open_history, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.storage_backend.utils import history_storage
+
+    service = SimpleNamespace()
+    monkeypatch.setattr(history_storage, "engine_messages", service)
+    store = BasicStore()
+    store.save(_original_session())
+    history = open_history(store)
+    assert history.get_history_list()
+    restored = history.get_session_by_session_id("s", cache_messages=False)
+    assert restored["messages"] == _original_session()["messages"]
+    assert store.rows["s"] == _original_session()
+    assert history_storage.valid_messages([{"role": "system"}, {"role": "tool"}])
+    assert not history_storage.valid_messages([{"role": "unknown"}])
+    assert not history_storage.valid_messages([{}])
+
+    # 新服务发布后立刻采用其角色集合，不能沿用旧版规则。
+    service.VALID_MESSAGE_ROLES = frozenset({"user"})
+    assert not history_storage.valid_messages([{"role": "tool"}])
+
+
+def _incomplete_record(problem):
+    row = _original_session()
+    if problem == "summary":
+        row["messages"] = []
+    elif problem == "released":
+        row["_messages_released"] = True
+    elif problem == "missing":
+        row.pop("messages")
+    elif problem == "different":
+        row.update(session_id="other", messages=[{"role": "user", "content": "其他会话"}])
+    elif problem == "missing-role":
+        row["messages"][1].pop("role")
+    elif problem == "unknown-role":
+        row["messages"][1]["role"] = "alien"
+    elif problem == "truncated":
+        row["messages"][1] = None
+    else:
+        raise AssertionError(problem)
+    return row
+
+
+@pytest.mark.parametrize(
+    "problem", ["summary", "different", "released", "missing", "truncated", "missing-role", "unknown-role"]
+)
+@pytest.mark.parametrize("method", ["get", "get_full_session"])
+def test_failed_body_read_does_not_replace_cache_or_allow_append(open_history, monkeypatch, problem, method):
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+
+    store = BasicStore()
+    original = _original_session()
+    assert store.save(original)
+    history = open_history(store)
+    assert history.get_history_list()
+    session = ChatSession(messages=original["messages"])
+    session.session_id = "s"
+    session._messages_loader = history.get_session_messages
+    assert session.release_messages() == 2
+    with monkeypatch.context() as broken:
+        broken.setattr(store, method, lambda sid: _incomplete_record(problem), raising=False)
+        with pytest.raises(RuntimeError, match="会话历史"):
+            session.add_user_message("不要截断")
+        assert session.messages_released
+        assert history.peek_session_messages("s") is None
+        assert history.get_sessions_messages_bulk(["s"]) == {}
+    session.add_user_message("继续")
+    assert [row["content"] for row in session.messages] == ["问题", "回答", "继续"]
+    assert store.rows["s"] == _original_session()
+
+
+@pytest.mark.parametrize(
+    "problem", ["summary", "different", "released", "missing", "truncated", "missing-role", "unknown-role"]
+)
+def test_bad_archive_body_cannot_trigger_source_removal(open_history, monkeypatch, problem):
+    store = BasicStore()
+    store.save(_original_session())
+    history = open_history(store)
+    assert history.get_history_list()
+    deletions = []
+    monkeypatch.setattr(store, "read_for_archive", lambda sid: (_incomplete_record(problem), "v1"), raising=False)
+    monkeypatch.setattr(store, "delete_archived_session", lambda *args: deletions.append(args) or True, raising=False)
+
+    assert not history.archive_history(0)
+    assert not deletions and not list(history.archive_dir.iterdir())
+    assert history.get_history_list()[0]["session_id"] == "s"
+    assert store.rows["s"] == _original_session()
+
+
+@pytest.mark.parametrize(
+    "problem", ["summary", "released", "missing", "truncated", "missing-role", "unknown-role", "extras"]
+)
+def test_bad_full_read_cannot_replace_existing_export(open_history, monkeypatch, tmp_path, problem):
+    store = BasicStore()
+    store.save(_original_session())
+    history = open_history(store)
+    assert history.get_history_list()
+    target = tmp_path / "existing.zip"
+    target.write_bytes(b"previous")
+    if problem == "extras":
+
+        def unavailable(_sid):
+            raise OSError("暂时无法读取")
+
+        monkeypatch.setattr(store, "load_msg_extras", unavailable, raising=False)
+    else:
+        monkeypatch.setattr(store, "get", lambda sid: _incomplete_record(problem))
+    assert history.export_project_archive("项目", output_path=str(target)) is None
+    assert target.read_bytes() == b"previous"
+    assert store.rows["s"] == _original_session()
+
+
+def test_bulk_response_cannot_replace_pending_or_add_unrequested_records(open_history, monkeypatch):
+    store = BasicStore()
+    store.save(_original_session())
+    history = open_history(store)
+    assert history.save_session([{"role": "user", "content": "最新"}], session_id="s")
+
+    def read(ids):
+        assert ids == ["valid", "bad", "empty"]
+        return {
+            "s": [{"role": "user", "content": "旧记录"}],
+            "valid": [{"role": "user", "content": "可读"}],
+            "bad": [{"role": "user", "content": "部分"}, None],
+            "empty": [],
+            "other": [{"role": "user", "content": "未请求"}],
+        }
+
+    monkeypatch.setattr(store, "get_full_messages_by_ids", read, raising=False)
+    result = history.get_sessions_messages_bulk(["s", "valid", "bad", "valid", "empty"])
+    assert set(result) == {"s", "valid", "empty"}
+    assert result["s"][0]["content"] == "最新"
+    assert result["valid"][0]["content"] == "可读" and result["empty"] == []

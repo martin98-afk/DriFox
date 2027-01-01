@@ -32,6 +32,34 @@ def test_instantiates_with_system_buttons(qtbot, container):
     assert not hasattr(tb, "_brand_version")
 
 
+def test_windows_sidebar_stays_in_brand_row(qtbot, container, monkeypatch):
+    """模拟非 macOS 布局，系统窗口按钮仍在右侧，左栏没有交通灯占位。"""
+    from types import SimpleNamespace
+
+    from PyQt5.QtCore import QSize
+    from PyQt5.QtWidgets import QVBoxLayout
+
+    from plugins.qt_frontend.widgets import custom_title_bar as module
+
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(module, "_IS_MAC", False)
+    container.resize(1024, 640)
+    rail = QWidget(container)
+    rail.setFixedSize(52, 540)
+    QVBoxLayout(rail).setContentsMargins(0, 0, 0, 0)
+    bar = module.CustomTitleBar(container, sidebar_pages=True)
+    bar.mount_sidebar_pages(rail)
+    bar.add_tab(CHAT, "编码")
+    container.show()
+    qtbot.waitUntil(lambda: bar._tab_container.width() == rail.width())
+    assert bar._brand_row.height() == 42 and bar._brand_row.isAncestorOf(bar._sidebar_btn)
+    assert bar._sidebar_btn.size() == bar._workbench_btn.size() == QSize(30, 28)
+    assert bar._sidebar_btn.iconSize() == bar._workbench_btn.iconSize() == QSize(17, 17)
+    assert bar._tabs[CHAT].width() == 30
+    for button in (bar._workbench_btn, bar.minBtn, bar.maxBtn, bar.closeBtn):
+        assert bar.window_controls.isAncestorOf(button) and button.isVisible()
+
+
 def test_sidebar_button_transparent_style(qtbot, container):
     """侧栏折叠按钮：透明背景无边框，refresh_style 后样式非空"""
     tb = CustomTitleBar(container)
@@ -638,7 +666,7 @@ def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypa
 
     # mac 主窗：绑定内容区外框后，雾层从侧栏右缘起画，右侧底衬不变
     btn = mac_tb._sidebar_btn
-    btn.setGeometry(66, 4, 34, 30)
+    btn.move(CustomTitleBar.MAC_TRAFFIC_LIGHT_PAD, 5)
     frame = QWidget(container)
     frame.setGeometry(0, 0, 240, 600)
     container._tab_frame = frame
@@ -646,12 +674,12 @@ def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypa
     assert fills and fills[0][:4] == (240, 0, 800 - 240, CustomTitleBar.HEIGHT)
     assert fills[0][4] == len(CustomTitleBar.SCRIM_ALPHA_STOPS)
 
-    # 侧栏收起：内容区左缘(50)退到折叠钮(66~100)左侧，雾层须让过按钮，
+    # 侧栏收起：内容区左缘(50)退到折叠钮左侧，雾层须让过按钮，
     # 否则钮周围留一块暗底（1204 折叠态实拍）
     fills.clear()
     frame.setGeometry(0, 0, 50, 600)
     paint_scrim(mac_tb)
-    assert fills and fills[0][:2] == (108, 0)
+    assert fills and fills[0][:2] == (btn.x() + btn.width() + 8, 0)
 
     # win/linux 主窗：按钮窄条无文字，不画
     fills.clear()

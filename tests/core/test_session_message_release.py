@@ -125,6 +125,30 @@ def test_loader_unavailable_keeps_released(manager):
     assert s1.messages_released, "重载失败必须保持已释放状态，下次访问再试"
 
 
+@pytest.mark.parametrize(
+    "broken",
+    [None, "错误", {"messages": []}, [*_msgs("部分", 1), None], [*_msgs("部分", 1), {}], [{"role": "unknown"}]],
+)
+def test_save_cannot_export_a_placeholder_or_partial_reload(broken):
+    session = ChatSession(messages=_msgs("原消息", 2))
+    session._messages_loader = Mock(side_effect=[broken, _msgs("原消息", 2)])
+    assert session.release_messages() == 2
+
+    with pytest.raises(RuntimeError, match="会话历史"):
+        session.to_dict()
+    assert session.messages_released and session._messages == [] and session.message_count == 2
+    assert [row["content"] for row in session.to_dict()["messages"]] == ["原消息-0", "原消息-1"]
+    assert not session.messages_released
+
+
+def test_save_can_export_a_successfully_cleared_conversation():
+    session = ChatSession(messages=_msgs("原消息", 2))
+    session._messages_loader = Mock(return_value=[])
+    assert session.release_messages() == 2
+    assert session.to_dict()["messages"] == []
+    assert not session.messages_released and session.message_count == 0
+
+
 @pytest.mark.parametrize("role", ["user", "assistant"])
 def test_failed_reload_does_not_append_to_a_placeholder_or_lose_the_append_on_retry(role):
     session = ChatSession(messages=_msgs("原消息", 2))

@@ -187,7 +187,10 @@ class TestClickPromotesToEmbeddedOpen:
         tm_window._wb_overlay._slide.stop()  # 结束 slide_in
 
         # 预览态点标题栏按钮 → 转常驻嵌入展开
-        tm_window.toggle_workbench()
+        button = tm_window.titleBar._workbench_btn
+        assert "点击固定" in button.toolTip()
+        button.click()
+        assert "收起" in button.toolTip()
         qtbot.wait(_SLIDE_MS)  # 等嵌入展开动画完成
 
         assert tm_window._wb_in_preview is False

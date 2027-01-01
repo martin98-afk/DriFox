@@ -423,9 +423,6 @@ class SessionBar(QWidget):
         if not getattr(bar, "_is_mac", False):
             return 0
         button = getattr(bar, "_sidebar_btn", None)
-        if button is not None and button.parentWidget() is not bar:
-            # 开关已在窄栏内，第一行只为系统交通灯留位。
-            return bar.mapToGlobal(QPoint(bar.MAC_TRAFFIC_LIGHT_PAD + 8, 0)).x()
         if button is None or button.isHidden() or not button.isVisibleTo(bar):
             return 0
         return button.mapToGlobal(button.rect().topRight()).x() + 8

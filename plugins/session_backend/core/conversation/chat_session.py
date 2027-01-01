@@ -167,14 +167,15 @@ class ChatSession:
             return
         try:
             loaded = loader(self.session_id)
+            if loaded is None:
+                return
+            if not isinstance(loaded, list):
+                raise ValueError("重载器未返回消息列表")
+            # 整段解析成功后才替换。否则下一次追加或保存会永久丢掉坏行及其上下文。
+            self._messages = self._normalize_session_history(loaded, strict=True)
         except Exception as e:
             logger.warning(f"[ChatSession] 重载会话消息失败 {self.session_id[:8]}: {e}")
             return
-        if loaded is None:
-            # 重载器暂不可用（如 HistoryManager 尚未就绪）：保持已释放状态，
-            # 不写成空消息（空消息一旦被 save 覆盖 SQLite 就是丢历史）。
-            return
-        self._messages = self._normalize_session_history(loaded)
         self.message_count = len(self._messages)
         self._messages_released = False
         self.bump_messages_version()
@@ -212,7 +213,7 @@ class ChatSession:
         self._messages_released = True
         return released
 
-    def _normalize_session_history(self, messages: list[dict]) -> list[dict]:
+    def _normalize_session_history(self, messages: list[dict], *, strict: bool = False) -> list[dict]:
         """会话可追加消息，不能直接持有规范化缓存的列表。读入时修复旧版重复的输入段。"""
         owned = []
         previous_user = None
@@ -223,6 +224,8 @@ class ChatSession:
         for raw in messages:
             msg = normalize_message(raw)
             if not msg:
+                if strict:
+                    raise ValueError("重载的会话包含无法识别的消息")
                 continue
             if msg["role"] == "tool":
                 text = msg["content"]
@@ -456,6 +459,8 @@ class ChatSession:
             consolidated: 是否在导出时调用 consolidate_messages。
                           save 路径传 True，临时读取传 False 以节省性能。
         """
+        if consolidated:
+            self.ensure_messages(required=True)
         # [B1] owner=self：save 路径投影同样挂探针
         msgs = consolidate_messages(self.messages, owner=self) if consolidated else self.messages
         return {

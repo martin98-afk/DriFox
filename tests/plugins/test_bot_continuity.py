@@ -346,3 +346,117 @@ def test_retry_keeps_audit_in_activity_and_hides_empty_failed_attempt(bot, qtbot
     qtbot.waitUntil(lambda: bool(js("return !!$('#transcript .dri-system')")))
     assert js("return all('#transcript .bt-urow').length===2 && $('#dri-activity-exit').offsetWidth>0")
     assert len(c.primary["chat"]) == 4
+
+
+_OFFER = (
+    "## 第一档：入门套装\n每人 12 张纸。\n"
+    + "材料说明，无需操作。\n" * 60
+    + "## 第二档：进阶套装\n每人 23 张纸。特制笔要另外确认。\n"
+    + "## 第三档：专业套装\n每人 89 张纸。\n"
+    + "要哪些？可以按需搭配，特制笔单独确认。"
+)
+
+
+def test_main_dialogue_survives_unknown_or_wrong_activity(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    act = bot.api.activity
+    old = _exchange(c, "演出的分区", "紫区在二层。")
+    _exchange(c, "材料套餐", _OFFER)
+    calls = []
+
+    def stream(cfg, messages, tools, *args):
+        calls.append([m["content"] for m in messages[1:]])
+        yield StreamEvent("content_delta", text="选前两档，每人 35 张纸，特制笔未选。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    # 模拟归档器没有结果、归错地方。任何一种都不能让主助手看不到相邻问答。
+    monkeypatch.setattr(act, "related", lambda *a, **k: None)
+    send(c, "照单子挑两份就好。", noTools=True)
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls[-1][-3:] == ["材料套餐", _OFFER, "照单子挑两份就好。"]
+    monkeypatch.setattr(act, "related", lambda *a, **k: old)
+    send(c, "Could you price that pairing in silver acorns?", noTools=True)
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls[-1][-5:-1] == ["材料套餐", _OFFER, "照单子挑两份就好。", "选前两档，每人 35 张纸，特制笔未选。"]
+    assert calls[-1].count(_OFFER) == 1
+
+
+def test_main_window_only_replays_public_compact_text_and_respects_boundaries(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    _exchange(c, "不相关", "不相关的旧问答")
+    for n in range(10):
+        _exchange(c, f"提案{n}", f"结果{n}", thinking="内部推理", toolEvents=[dict(preview="工具原文")])
+    _exchange(c, "侧问", "不应出现的侧问", aside=True)
+    _exchange(c, "临时分工", "不应出现的分工", delegated=True)
+    _exchange(c, "定时", "不应出现的定时")["scheduleId"] = "clock"
+    _exchange(c, "中断了", "不应出现的中断")["status"] = "interrupted"
+    calls = []
+
+    def stream(cfg, messages, *rest):
+        calls.append([m["content"] for m in messages[1:]])
+        yield StreamEvent("content_delta", text="新答复")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    send(c, "把方才的结论转述给小朋友。", noTools=True)
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls[-1][-3:-1] == ["提案9", "结果9"]
+    assert len(calls[-1]) <= 17
+    assert all(x not in str(calls) for x in ("不相关", "不应出现", "内部推理", "工具原文", "临时分工"))
+    send(c, "新任务，写好便签。")
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls[-1] == ["新任务，写好便签。"]
+    send(c, "折成一只船呢")
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls[-1] == ["新任务，写好便签。", "新答复", "折成一只船呢"]
+
+
+def test_old_misrouted_choice_can_be_retried_without_rewriting_history(bot, tmp_path, qtbot, monkeypatch):
+    first = bot.controller()
+    prior = _exchange(first, "请列材料", _OFFER)
+    orphan = _exchange(first, "第一二挡", "", tools=["ask_user"],toolEvents=[dict(name="ask_user",status="cancelled")])
+    orphan.update(status="interrupted",toolCalls=1,at="2026-01-01T10:01:00Z")
+    assert prior["activityId"] != orphan["activityId"] and first.save()
+    first.shutdown()
+    calls = []
+
+    def stream(cfg, messages, *rest):
+        calls.append([m["content"] for m in messages[1:]])
+        yield StreamEvent("content_delta", text="共 35 张。特制笔未选。")
+
+    monkeypatch.setattr(bot.model,"stream",stream)
+    c = bot.Controller(tmp_path / "plugin_data")
+    try:
+        assert not calls and not c.active
+        c.api.invoke("team.recovery",dict(jobId=orphan["id"],action="retry",confirm=True))
+        qtbot.waitUntil(lambda: not c.active)
+        assert calls == [["请列材料",_OFFER,"第一二挡"]]
+        assert c.data["jobs"][1]["activityId"] == orphan["activityId"]
+    finally:
+        c.shutdown()
+        c.deleteLater()
+
+
+def test_choice_after_restart_keeps_chronological_order_despite_a_stale_keyword_hit(bot, tmp_path, qtbot, monkeypatch):
+    first = bot.controller()
+    _exchange(first, "第一二挡的变速箱异响", "无关内容")
+    offer = _exchange(first, "列出材料", _OFFER)
+    assert first.save()
+    first.shutdown()
+    calls = []
+
+    def stream(cfg, messages, tools, *args):
+        calls.append((messages[1:], tools))
+        yield StreamEvent("content_delta", text="选前两档，每人 35 张纸，特制笔未选。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    c = bot.Controller(tmp_path / "plugin_data")
+    try:
+        job = send(c, "第一二挡", noTools=True)
+        qtbot.waitUntil(lambda: not c.active)
+        assert job["activityId"] == offer["id"]
+        assert not calls[0][1]
+        assert [m["content"] for m in calls[0][0]] == ["第一二挡的变速箱异响", "无关内容", "列出材料", _OFFER, "第一二挡"]
+        assert c.primary["chat"][-2]["text"] == "第一二挡"
+        assert not c.data["questions"]
+    finally:
+        c.shutdown()

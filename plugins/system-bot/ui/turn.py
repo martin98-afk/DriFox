@@ -426,6 +426,7 @@ class Turn:
                 current[0] = dict(role="system", content=system + "\n本轮是最后一次工具机会。信息足够时直接交付。")
             repairing = False
             visible = tool_reply.TextGuard(examples=examples and request_no == 1 and not closing)
+            preface = tool_reply.ToolPreface() if automatic and tools else None
             thoughts = tool_reply.TextGuard()
             plan = _PlanReply() if kind == "plan" else None
             first = True
@@ -456,6 +457,8 @@ class Turn:
                     natural = not start.startswith("{")
                     delta, prefix = prefix, ""
                 shown = visible.feed(delta if plan is None or natural else plan.feed(delta))
+                if preface and (natural or not plan):
+                    shown = preface.feed(shown)
                 if shown:
                     self.send("replace" if first and plan and not natural else "delta", rid, shown)
                     first = False
@@ -524,7 +527,10 @@ class Turn:
                 return response
 
             response = request(current, text, thinking)
-            if tail := visible.finish():
+            tail = visible.finish()
+            if preface and (natural or not plan):
+                tail = preface.feed(tail)
+            if tail:
                 self.send("replace" if first and plan and not natural else "delta", rid, tail)
             if tail := thoughts.finish():
                 self.send("thinking", rid, tail)
@@ -558,6 +564,11 @@ class Turn:
                 if kind == "plan":
                     answer = json.dumps(dict(reply=raw, assignments=[]), ensure_ascii=False)
                 return response
+            if preface and not preface.visible and (natural or not plan):
+                if response["calls"] and preface.held:
+                    raw = response["text"] = ""
+                elif not response["calls"] and raw:
+                    self.send("delta", rid, raw)
             if automatic and response["calls"] and natural and raw.strip():
                 self.send("update", rid, raw.strip())
             answer = raw if kind == "plan" else answer + raw
@@ -702,7 +713,11 @@ class Turn:
         else:
             self.complete(lead, history)
             return
-        outputs, failures = execute_steps(self, history, steps, plan_id)
+        # 主助手负责理解上下文。分工只交给成员本次请求、分派说明和依赖结果。
+        delegated = history
+        if self.job.get("activityId") and not self.room:
+            delegated = history[len(self.history) - 1 :]
+        outputs, failures = execute_steps(self, delegated, steps, plan_id)
         if plan_id and outputs:
             history.extend(outputs)
             if failures:

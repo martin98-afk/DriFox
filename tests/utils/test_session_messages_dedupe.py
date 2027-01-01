@@ -276,7 +276,7 @@ def test_bulk_isolates_individual_read_failures(monkeypatch, tmp_path, store, en
     assert hm.get_sessions_messages_bulk(["s1", "s2"]) == {"s2": engine.get_full_messages("s2")}
 
 
-@pytest.mark.parametrize("raw", [b'[{"role":"user"', b"{}", b"null", b'[false,{"role":"user"}]'])
+@pytest.mark.parametrize("raw", [None, b'[{"role":"user"', b"{}", b"null", b'[false,{"role":"user"}]'])
 @pytest.mark.parametrize("direct", [True, False], ids=["store", "engine"])
 def test_unreadable_legacy_messages_are_never_returned_as_an_empty_chat(
     monkeypatch, tmp_path, store, engine, raw, direct
@@ -295,8 +295,10 @@ def test_unreadable_legacy_messages_are_never_returned_as_an_empty_chat(
     assert hm.get_sessions_messages_bulk(["s1", "s2"]) == {"s2": engine.get_full_messages("s2")}
     ok, _ = store._db.execute_sql("UPDATE sessions SET messages='[]' WHERE session_id='s1'")
     assert ok
+    assert engine.get_full_session("s1")["message_count"] == 0
     assert hm.get_session_by_index(0) == []
     assert hm.get_session_messages("s1") == []
+    assert record["message_count"] == 0 and not record.get("_messages_released")
 
 
 def test_legacy_read_does_not_overlay_extras_from_a_later_revision(monkeypatch, store, engine):

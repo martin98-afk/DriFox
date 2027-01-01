@@ -2023,16 +2023,16 @@ class WorkbenchPanel(QWidget):
             tab.setVisible(title is not None)
             self._sync_tab_scroll()
 
-    def set_header_right_inset(self, px: int) -> None:
-        """tab 栏右侧留白：与右上窗口按钮同排时避开悬浮在其上方的按钮组。"""
+    def set_header_insets(self, left: int, right: int) -> None:
+        """页签与窗口按钮同排，撑满时也要避开左侧浮在内容区上的开关。"""
         bar = self._tab_bar_host.layout()
         if bar is None:
             return
-        px = max(0, int(px))
         margins = bar.contentsMargins()
-        if margins.right() == px:
+        if margins.left() == left and margins.right() == right:
             return
-        margins.setRight(px)
+        margins.setLeft(left)
+        margins.setRight(right)
         bar.setContentsMargins(margins)
         self._sync_tab_scroll()
 

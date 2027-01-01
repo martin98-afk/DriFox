@@ -5,12 +5,12 @@ from collections import Counter
 
 from .memory import _terms, preference
 
-_REFERENCE = re.compile(
-    r"还记得|记不记得|聊过|提过|说过|提到|回到|之前|先前|最早|最初|当时|原来|前几天|前天|昨天|去年|"
-    r"上(?:回|次|周|个?月|个?星期)|后来|那个|那场|那件|那份|那次|哪儿|叫什么|是什么|是多少|"
-    r"\b(?:remember|previously|earlier|last (?:week|time|month|year)|we discussed)\b",
+_RECALL = re.compile(
+    r"还记得|记不记得|聊过|提过|说过|提到|回到|之前|先前|最早|最初|当时|前几天|前天|昨天|去年|"
+    r"上(?:回|次|周|个?月|个?星期)|\b(?:remember|previously|earlier|last (?:week|time|month|year)|we discussed)\b",
     re.I,
 )
+_REFERENCE = re.compile(_RECALL.pattern + r"|原来|后来|那个|那场|那件|那份|那次|哪儿|叫什么|是什么|是多少",re.I)
 _FIRST = re.compile(
     r"(?:(?:我们|咱们|我(?:跟你|和你|对你|给你)?)?(?:最开始|最早|最初|第一次)(?:问|说|聊)|"
     r"(?:我(?:发的|说的)?|对话的)第一(?:条消息|句话)|\bmy first (?:message|question)\b)",
@@ -28,6 +28,10 @@ _GENERIC = set(
     "tell from give just using reply would could does answer again about when name "
     "pdf docx xlsx pptx csv txt png jpg gif zip jpeg webp".split()
 )
+
+
+def explicit_reference(query):
+    return bool(_FIRST.search(query) or _RECALL.search(query))
 
 
 def _terms_for(query, ignored):

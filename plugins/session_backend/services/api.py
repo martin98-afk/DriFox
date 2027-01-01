@@ -99,6 +99,7 @@ def register(services):
     publish_module(
         "messages",
         "..core.conversation.message_content",
+        "VALID_MESSAGE_ROLES",
         "append_text_block",
         "consolidate_messages",
         "content_to_markdown",

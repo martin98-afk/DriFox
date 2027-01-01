@@ -982,6 +982,9 @@ class SessionRepository:
                 if not isinstance(decoded, list) or (full and not all(isinstance(item, dict) for item in decoded)):
                     raise ValueError("历史会话正文不是消息列表")
                 messages = decoded
+                if full and not messages:
+                    # 旧库允许单独清空正文而保留旧计数。只有实际解码出空数组时才能校正。
+                    d["message_count"] = 0
             except Exception as e:
                 if full:
                     raise
@@ -989,6 +992,9 @@ class SessionRepository:
                 logger.warning(f"Failed to deserialize session messages: {e}")
         elif isinstance(msg_raw, list):
             messages = msg_raw
+        elif full:
+            # 数据库 NULL 代表没有可解码的正文。显式清空的会话会写入空数组。
+            raise ValueError("历史会话正文缺失")
 
         try:
             state_raw = d.get("compaction_state")

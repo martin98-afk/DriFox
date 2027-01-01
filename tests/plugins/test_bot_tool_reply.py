@@ -260,3 +260,54 @@ def test_acknowledged_issue_stays_closed_after_restart(bot, tmp_path):
     finally:
         second.shutdown()
         second.deleteLater()
+
+
+def test_internal_tool_preamble_never_appears_even_before_question(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    c.primary.update(hostTools=[], questions=True)
+    ready = Event()
+    release = Event()
+    notes = "用户说「前两个」，我需要先决定问什么。"
+    calls = []
+
+    def stream(cfg, messages, tools, *args):
+        calls.append(True)
+        if len(calls) == 1:
+            for char in notes:
+                yield StreamEvent("content_delta", text=char)
+            ready.set()
+            assert release.wait(5)
+            yield StreamEvent(
+                "tool_call_done", tool_call_id="q", name="ask_user", arguments=json.dumps({"question":"特制笔要带吗？"})
+            )
+        else:
+            assert notes not in str(messages)
+            yield StreamEvent("content_delta", text="用户说的原句是「前两个」。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    try:
+        send(c, "请核对选材")
+        qtbot.waitUntil(ready.is_set)
+        c.drain()
+        assert c.primary["chat"][-1]["text"] == ""
+        assert "用户说" not in c.api.web_state("team.state")
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: bool(c.pending.get(c.primary["id"])))
+    assert not c.primary["chat"][-1].get("updates")
+    card = c.data["questions"][-1]
+    c.api.invoke("team.question.answer", dict(id=card["id"], text="不用带"))
+    qtbot.waitUntil(lambda: not c.active)
+    assert c.primary["chat"][-1]["text"] == "用户说的原句是「前两个」。"
+    assert card["answer"] == "不用带" and notes not in c.store.path.read_text()
+
+
+def test_old_preamble_is_filtered_from_the_view_but_kept_in_the_store(bot):
+    note = "用户说要第一二挡。我不能猜，先问一下。"
+    updates = [dict(text="我先核对一下。"), dict(text=note)]
+    row = dict(who="Chief",botId="test",text="",updates=updates.copy(),toolEvents=[dict(name="ask_user")])
+    data = dict(bots=[dict(chat=[row])],rooms=[],archives=[],jobs=[])
+    saved = bot.tool_reply.SavedReplies(data)
+    assert row["updates"] == updates[:1]
+    assert saved.snapshot(data)["bots"][0]["chat"][0]["updates"] == updates
+    assert row["updates"] == updates[:1]

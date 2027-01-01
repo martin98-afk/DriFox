@@ -23,7 +23,8 @@ def test_menu_open_close(qtbot, qapp, kind, count):
     icon = get_icon("工具")
     items = [(icon, f"工具 {i} · 预览", i) for i in range(count)]
     pages = [
-        SimpleNamespace(tab_id=i, toolTip=lambda t=title: t, page_icon=icon, _closable=True) for _, title, i in items
+        SimpleNamespace(tab_id=i, accessibleName=lambda t=title: t, page_icon=icon, _closable=True)
+        for _, title, i in items
     ]
     first, close = [], []
 
@@ -71,7 +72,7 @@ def test_menu_scroll(qtbot, qapp, kind):
         menu = _PluginGridMenu(anchor, items, ignore, ignore, max_height=620)
     else:
         pages = [
-            SimpleNamespace(tab_id=i, toolTip=lambda t=title: t, page_icon=icon, _closable=True)
+            SimpleNamespace(tab_id=i, accessibleName=lambda t=title: t, page_icon=icon, _closable=True)
             for _, title, i in items
         ]
         menu = _PageGridMenu(anchor, pages, 0, ignore, ignore, lambda: 0, host_width=350)

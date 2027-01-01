@@ -1,8 +1,9 @@
 """历史记录与基础存储接口的衔接。优先使用引擎已有的专用操作。"""
 
 import copy
+from typing import TypeGuard
 
-from ..dependencies import contracts
+from ..dependencies import contracts, engine_messages
 
 _MISSING = object()
 
@@ -31,6 +32,32 @@ def lightweight(store, limit: int, project: str | None = None) -> list[dict] | N
     ]
 
 
+def valid_messages(messages: object) -> TypeGuard[list[dict]]:
+    if not isinstance(messages, list):
+        return False
+    # 存储先热更新时，旧会话服务尚未发布角色表。此时只接受旧协议的四种角色。
+    roles = getattr(engine_messages, "VALID_MESSAGE_ROLES", ("system", "user", "assistant", "tool"))
+    for item in messages:
+        role = item.get("role") if isinstance(item, dict) else None
+        if not isinstance(role, str) or role.strip() not in roles:
+            return False
+    return True
+
+
+def has_complete_body(record: dict) -> bool:
+    """仅完整正文可恢复、回写或归档。对话轮数和归档消息行数各有含义。"""
+    messages = record.get("messages")
+    if record.get("_messages_released") or not valid_messages(messages):
+        return False
+    if not messages and record.get("message_count") not in (None, 0, "0"):
+        return False
+    return record.get("archive_message_rows", len(messages)) == len(messages)
+
+
+def complete(record, sid: str) -> bool:
+    return isinstance(record, dict) and record.get("session_id") == sid and has_complete_body(record)
+
+
 def read(store, sid: str) -> dict | None:
     load = getattr(store, "get_session", None)
     record = load(sid) if callable(load) else copy.deepcopy(store.get(sid))
@@ -54,10 +81,6 @@ def edit(store, sid: str, pending: dict | None, **changes) -> bool:
     if not isinstance(store, contracts.SessionStorageEngine):
         return False
     current = pending if pending is not None else store.get(sid)
-    if not isinstance(current, dict) or current.get("_messages_released"):
-        return False
-    if current.get("session_id") != sid or not isinstance(current.get("messages"), list):
-        return False
-    if current.get("message_count") and not current["messages"]:
+    if not complete(current, sid):
         return False
     return bool(store.save(copy.deepcopy({**current, **changes})))

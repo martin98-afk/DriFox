@@ -505,6 +505,7 @@ class _TabProjectIcon(QWidget):
         # 状态环（折叠窄条项目/团队方块用）："" 无环 / streaming / question / error
         self._ring_state = ""
         self._ring_phase = 0.0
+        self.compact_activity = False
         # 方块内缩量：紧凑态 3px（给外侧 2px 环 + 1px 间隙让位），展开态 0
         self._block_inset = 0
         self.setFixedSize(size, size)
@@ -617,6 +618,15 @@ class _TabProjectIcon(QWidget):
     def _paint_status_ring(self, painter, rect) -> None:
         """方块外侧状态环（折叠/展开同一套），绘制原语见模块级 _paint_status_ring_on"""
         if not self._ring_state:
+            return
+        if self._ring_state == "streaming" and self.compact_activity:
+            # 窄栏已有状态字，单色细弧表示仍在运行，避免与相邻项目色竞争。
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(qcolor_from_token(Colors.TEXT_ACCENT), 1.8, Qt.SolidLine, Qt.RoundCap))
+            points = _status_ring_points(1.0, 1.0, rect.width() - 2, rect.height() - 2, 6.0)
+            start = int(self._ring_phase * len(points) / 360) % len(points)
+            end = start + len(points) // 3
+            painter.drawPolyline(*(points[start:end] + points[:max(0, end - len(points))]))
             return
         if self._ring_state == "streaming":
             dpr = painter.device().devicePixelRatioF()
@@ -967,7 +977,7 @@ class TabItem(_SidebarRow):
         self._streaming = False
         self._stream_error = False
         self._question = False  # AI 提问等待用户回答（橙黄脉动）
-        self._unread = False  # 后台运行结束未读滞留（蓝闪，切到该会话即清）
+        self._unread = False  # 后台运行结束后保留到用户切回该会话
         self._team_mode = False  # 团队模式：隐藏项目 icon（项目 icon 移到团队标题处）
         self._compact = False
         self._status_caption = ""
@@ -1285,7 +1295,7 @@ class TabItem(_SidebarRow):
         self.update()
 
     def set_unread(self, unread: bool):
-        """设置未读态：项目 icon 外侧蓝色慢闪（折叠窄条只显示 icon + 环）"""
+        """标记后台任务未读，窄栏以文字标出。"""
         unread = bool(unread)
         if self._unread == unread:
             return
@@ -1369,7 +1379,8 @@ class TabItem(_SidebarRow):
             self._hover_timer.setSingleShot(True)
             self._hover_timer.timeout.connect(self._on_hover_timeout)
         self._hover_pending = show
-        self._hover_timer.start((350 if self._compact else 800) if show else 140)
+        show_delay = 350 if self._compact else 800
+        self._hover_timer.start(show_delay if show else 140)
 
     def _on_hover_timeout(self):
         if self._hover_pending:
@@ -1428,11 +1439,12 @@ class TabItem(_SidebarRow):
         """延迟到期：弹出信息卡（数据从宿主窗口现取，不缓存）"""
         if self._hover_suppressed or not self.isVisible() or self._panel is None:
             return
-        payload = self._hover_payload()
-        if not payload:
-            return
         try:
             from .tab_hover_card import TabHoverCard
+
+            payload = self._hover_payload()
+            if not payload:
+                return
 
             if self._hover_card is None:
                 # 卡片是 parent=None 的独立顶层窗口（同 SimpleHoverTooltip），
@@ -1969,7 +1981,7 @@ class TabItem(_SidebarRow):
     def _apply_compact_icon(self):
         """紧凑态图标：团队成员 = 角色单字母头像；非团队 = 项目 icon
 
-        紧凑态隐藏标题，缺项目数据时用标题首字保留会话入口和状态环。
+        紧凑态的活动会话优先用项目头像，缺失时显示历史会话图标。
         """
         if self._team_mode:
             self._apply_member_icon()
@@ -1995,6 +2007,7 @@ class TabItem(_SidebarRow):
         state, phase = self._ring_spec()
         compact = self._compact and not self._team_mode and not self._tree_row
         caption = _ACTIVITY_LABELS.get(state, "") if compact else ""
+        self._icon_widget.compact_activity = compact
         if self._status_caption != caption:
             changed_height = bool(self._status_caption) != bool(caption)
             self._status_caption = caption
@@ -2510,12 +2523,22 @@ class UIPluginRow(_SidebarRow):
         self._icon_label.setStyleSheet("background: transparent;")
 
     def set_icon(self, icon: Optional[QIcon]):
-        size = scale_icon_size(18)
+        self._icon_source = icon
+        size = 18 if _IS_MAC and self._compact else scale_icon_size(18)
         self._icon_label.setFixedSize(size, size)
-        if icon is not None:
-            self._icon_label.setPixmap(icon.pixmap(size, size))
-        else:
-            self._icon_label.clear()
+        pixmap = icon.pixmap(size, size) if icon is not None else QPixmap()
+        if pixmap.isNull():
+            # 插件发现或主题切换期间暂时取不到资源时，窄栏也必须有可见入口。
+            pixmap = get_icon("插件扩展").pixmap(size, size)
+        self._icon_label.setAlignment(Qt.AlignCenter)
+        self._icon_label.setPixmap(pixmap)
+
+    def set_docked(self, visible: bool):
+        if self._selected == visible:
+            return
+        self._selected = visible
+        self.setAccessibleDescription("已在左侧打开" if visible else "")
+        self._refresh_tint()
 
     def set_title(self, text: str):
         """改行文案（接管槽位按插件注册标题换字；不重建控件）"""
@@ -2591,6 +2614,9 @@ class UIPluginRow(_SidebarRow):
         if self._compact == compact:
             return
         self._compact = compact
+        if _IS_MAC:
+            self.setMinimumHeight(34 if compact else 30)
+            self.set_icon(self._icon_source)
         if compact:
             self._compact_saved = {
                 "title_visible": not self._title_label.isHidden(),
@@ -2638,6 +2664,8 @@ class UIPluginRow(_SidebarRow):
         _is_dark = isDarkTheme()
         if getattr(self, "_icon_theme_is_dark", None) != _is_dark:
             self._icon_theme_is_dark = _is_dark
+            if self._icon_source is None or self._icon_source.isNull():
+                self.set_icon(None)
             if self._plugin_name:
                 try:
                     from ..dependencies import plugin_catalog
@@ -3452,6 +3480,8 @@ class TabPanel(QWidget):
             return
 
         self._apply_platform_compact_style(self._collapsed)
+        if _IS_MAC:
+            self._update_new_chat_icon()
 
         if self._collapsed:
             # 收起时新建行只剩 icon（46px 窄条容不下文案与搜索按钮）
@@ -3542,7 +3572,10 @@ class TabPanel(QWidget):
                 (s for s in sidebar_items if s.item_id == replacement["key"] and s.on_click is not None),
                 None,
             )
+        previous = self._custom_entry_takeover
         self._custom_entry_takeover = info
+        if getattr(previous, "card_id", None) != getattr(info, "card_id", None):
+            self._custom_plugin_row.set_docked(False)
         if info is None:
             self._custom_plugin_row.set_title("插件扩展")
             self._custom_plugin_row.set_icon(get_icon("插件扩展"))
@@ -3719,6 +3752,13 @@ class TabPanel(QWidget):
             except RuntimeError:  # 行已被 deleteLater
                 continue
 
+    def set_left_card_visible(self, card_id: str, visible: bool) -> None:
+        if getattr(self._custom_entry_takeover, "card_id", None) == card_id:
+            self._custom_plugin_row.set_docked(visible)
+        for row in self._system_plugin_buttons:
+            if row._kind == "card" and row._card_id == card_id:
+                row.set_docked(visible)
+
     def _on_ui_plugin_clicked(self, card_id: str):
         """在当前活动 Tab 中打开 UI 插件卡片"""
         parent = self.parent()
@@ -3827,7 +3867,7 @@ class TabPanel(QWidget):
         """刷新「新建对话」行图标（主题感知，浅/深色主题图标不同，需重取 pixmap）"""
         if getattr(self, "_new_chat_icon", None) is None:
             return
-        size = scale_icon_size(16)
+        size = 18 if _IS_MAC and self._collapsed else scale_icon_size(16)
         self._new_chat_icon.setFixedSize(size, size)
         icon = get_icon("新建会话")
         if icon is not None and not icon.isNull():
@@ -5693,8 +5733,6 @@ class TabPanel(QWidget):
             self._ensure_anim_timer()
         elif not streaming and old_streaming:
             self._streaming_count = max(0, self._streaming_count - 1)
-            if self._collapsed and not self._streaming_count and not self._team_groups:
-                self._stop_anim_timer()
         if error and not old_error:
             # 报错同样驱动动画（红色快闪的相位源）
             self._error_count += 1
@@ -5812,6 +5850,9 @@ class TabPanel(QWidget):
         resize 期间动画定时器已完全暂停（见 set_resizing），
         此处不再需要 _is_resizing 判断。
         """
+        if not self._animated_icons:
+            self._stop_anim_timer()
+            return
         # 正常帧跟随真实间隔，长时间阻塞后不追赶整段位移。隐藏或拖动后从当前帧续播。
         elapsed = min(100, self._anim_clock.restart()) if self._anim_clock.isValid() else 66
         self._anim_phase = (self._anim_phase + elapsed * 0.24) % 360

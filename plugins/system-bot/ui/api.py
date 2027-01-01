@@ -8,7 +8,7 @@ from itertools import chain
 
 from drifox_zero.sdk import use
 
-from . import activity, chat_schedule, delivery, hosttools, memory, model, presets, skills, speech
+from . import activity, chat_schedule, conversation, delivery, hosttools, memory, model, presets, skills, speech
 from .recovery import ISSUES, blocked, receipt, resume_plan, segment
 from .services import Services, latest_matches
 from .store import line, lines, normalize, now, uid, write_json
@@ -720,7 +720,9 @@ class Api(Services):
         original = log[origin]
         prompt = job["task"]
         context = log[:origin]
-        if job.get("activityId"):
+        if job.get("activityId") and target is self.c.primary and not job.get("scheduleId"):
+            context = conversation.history(target, job, self.data["jobs"], original, self.data["questions"])
+        elif job.get("activityId"):
             context = activity.history(
                 target, job, self.data["jobs"], before_user=root, refs=original.get("references")
             )

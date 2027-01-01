@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import orjson as json
@@ -1178,16 +1179,23 @@ class HistorySessionMixin(ConversationHost):
         if not self.history_manager:
             return False
 
-        # 导入归档的会话
+        path = Path(file_path)
+
+        def file_version():
+            try:
+                info = path.stat()
+            except OSError:
+                return None
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+        # 读取或写入期间，其他窗口可能刚把同名归档改写或替换。不能把新版一并清掉。
+        before = file_version()
         imported_session = self.history_manager.import_from_json(file_path)
         if imported_session:
-            # 只在会话已持久化时移除原件。
-            kept = imported_session.get("_keep_source", False)
+            kept = imported_session.get("_keep_source", False) or before is None or file_version() != before
             if not kept:
                 try:
-                    import os
-
-                    os.remove(file_path)
+                    path.unlink()
                     logger.info(f"[恢复会话] 已删除归档文件: {file_path}")
                 except Exception as e:
                     kept = True

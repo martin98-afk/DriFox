@@ -1041,8 +1041,13 @@ def test_drag_left_card_to_full_keeps_selection_aligned_during_sidebar_restore(q
     tray = titlebar._tab_container
     layout = titlebar._tab_layout
     selection = titlebar._indicator_ctl
-    tm.set_workbench_visible(False)
+    # 整组测试复用外壳。上一张卡片可能还在退场，先建立展开的初始状态。
+    slot = tm._global_left_wrapper
+    qtbot.waitUntil(slot.isHidden)
+    tm.set_workbench_visible(False, animate=False)
     tm.resize(1080, 700)
+    tm._tab_panel.set_collapsed(False)
+    tm._on_sidebar_toggled(False, animate=False, auto=True)
     qtbot.waitUntil(lambda: layout.direction() == QHBoxLayout.LeftToRight)
     reg.toggle_floating_card("restore-tabs")
     card = reg.get_floating_card_widget("restore-tabs")
@@ -1064,7 +1069,10 @@ def test_drag_left_card_to_full_keeps_selection_aligned_during_sidebar_restore(q
     _drag_event(grip, QEvent.Type.MouseButtonRelease, destination)
     assert tm._content_stack.currentIndex() == 1
     assert titlebar._active_id == "restore-tabs"
-    qtbot.waitUntil(lambda: tm._global_left_wrapper._pending_host_hide)
+    # 同步提交停靠变化并暂停首帧，避免繁忙时第一次事件循环就跨过纵排区间。
+    tm._global_left_container._flush_expand()
+    slot._sync()
+    assert slot._pending_host_hide
     sidebar_animation.pause()
     selection._anim.setCurrentTime(selection._anim.duration() // 3)
 

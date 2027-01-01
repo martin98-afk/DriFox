@@ -2182,7 +2182,9 @@ class HistoryManager:
             session, version = result
             if not isinstance(version, str) or not version or not session:
                 return None
-            if session.get("session_id") != sid or (project_name is not None and (session.get("project") or "默认项目") != project_name):
+            if not history_storage.complete(session, sid):
+                return None
+            if project_name is not None and (session.get("project") or "默认项目") != project_name:
                 return None
         if session is None:
             if snap.get("message_count"):
@@ -2210,21 +2212,22 @@ class HistoryManager:
             return None
         try:
             if isinstance(store, SessionFullReadCapability):
-                return store.get_full_session(session_id)
+                full = store.get_full_session(session_id)
+                return full if history_storage.complete(full, session_id) else None
             full = history_storage.read(store, session_id)
         except Exception as e:
             logger.warning(f"[HistoryManager] 归档读取会话失败 {session_id}: {e}")
             return None
-        if not full:
+        if full is None or not history_storage.complete(full, session_id):
             return None
-        msgs = full.get("messages") or []
+        msgs = full["messages"]
         load_extras = getattr(store, "load_msg_extras", None)
         if callable(load_extras):
             try:
                 extras = load_extras(session_id)
             except Exception as e:
                 logger.warning(f"[HistoryManager] 归档读取会话 extras 失败 {session_id}: {e}")
-                extras = None
+                return None
             if extras:
                 try:
                     from ..store.session_repository import merge_extras_into
@@ -2232,7 +2235,7 @@ class HistoryManager:
                     merge_extras_into(msgs, extras)
                 except Exception as e:
                     logger.warning(f"[HistoryManager] 归档合并会话 extras 失败 {session_id}: {e}")
-        full["messages"] = msgs
+                    return None
         return full
 
     def _cleanup_archived_project(self, project_name, total, versions, cleanup_project=None):
@@ -2540,9 +2543,9 @@ class HistoryManager:
         fallback_ts = data.get("last_time") or data.get("saved_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         # 规范化消息
-        raw = data.get("messages")
-        if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
-            raise ValueError("导入文件缺少有效的消息列表")
+        if not history_storage.has_complete_body(data):
+            raise ValueError("导入文件缺少完整的消息列表")
+        raw = data["messages"]
         messages = merge_session_messages(raw)
         if len(messages) != len(raw):
             raise ValueError("部分消息无法还原，保留原文件")
@@ -2927,8 +2930,11 @@ class HistoryManager:
             return fallback
         complete = isinstance(store, SessionFullReadCapability)
         full = store.get_full_session(session_id) if complete else history_storage.read(store, session_id)
-        if not full:
+        if full is None:
             return fallback
+        if not history_storage.complete(full, session_id):
+            # 与记录不存在区分。导入和旧窗口写回不能据此认定该 ID 可直接新建。
+            raise OSError("存储返回的会话编号或正文不完整，请稍后重试")
         if record is None:
             if complete:
                 return full
@@ -2937,6 +2943,8 @@ class HistoryManager:
                 # 列表外的老会话沿用深读入口，保留旧版内嵌图片的落盘迁移。
                 messages = deep_read(session_id)
                 if messages:
+                    if not history_storage.valid_messages(messages):
+                        raise OSError("无法读取完整的会话消息")
                     full["messages"] = messages
                 return full
             if cache_messages:
@@ -3000,7 +3008,9 @@ class HistoryManager:
                 return messages
             read_full = getattr(self._session_store, "get_full_messages", None)
             full = read_full(session_id) if callable(read_full) else None
-            if isinstance(full, list) and full:
+            if full:
+                if not history_storage.valid_messages(full):
+                    raise OSError("无法读取完整的会话消息")
                 return full
         session = self.get_session_by_session_id(session_id)
         if session:
@@ -3207,7 +3217,11 @@ class HistoryManager:
         if isinstance(store, SessionBulkFullReadCapability):
             try:
                 if complete := store.get_full_messages_by_ids(ids):
-                    out.update(complete)
+                    # 引擎可能返回更多记录，不允许覆盖内存里尚未落盘的版本。
+                    for sid in ids:
+                        messages = complete.get(sid)
+                        if history_storage.valid_messages(messages):
+                            out[sid] = messages
                     return out
             except Exception as exc:
                 logger.warning(f"[HistoryManager] 批量取会话失败，回退逐会话读取: {exc}")

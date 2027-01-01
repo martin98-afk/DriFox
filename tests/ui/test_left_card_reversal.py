@@ -53,7 +53,7 @@ def test_reopen_left_card_before_next_event_loop(ui_app, qtbot, monkeypatch, rep
         assert anim.duration() < full_duration
         if tm.titleBar._is_mac:
             button = tm.titleBar._sidebar_btn
-            assert button.isEnabled() and button.parentWidget() is tm._tab_panel
+            assert button.isEnabled() and button.parentWidget() is tm.titleBar
             assert tm.childAt(button.mapTo(tm, button.rect().center())) is button
     finally:
         reg.unload_plugin("t-left-toggle")

@@ -143,6 +143,9 @@ def test_fullscreen_keeps_chat_closed_on_sidebar_toggle(tm_window, add_chat, qtb
         assert sizes[1] <= 1, sizes
         if collapsed:
             assert sizes[0] < left and sizes[2] > wb, sizes
+            button = tm_window.titleBar._sidebar_btn
+            tab = tm_window.workbench_panel._chat_tab
+            assert tab.mapToGlobal(tab.rect().topLeft()).x() > button.mapToGlobal(button.rect().topRight()).x()
         else:
             assert sizes[0] == left and sizes[2] == wb, sizes
 

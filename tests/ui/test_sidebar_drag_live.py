@@ -202,15 +202,18 @@ def test_mac_sidebar_button_reverses_in_place(ui_app, qtbot, monkeypatch):
             assert project_left >= sidebar_right, (fraction, project_left, sidebar_right)
         qtbot.waitUntil(lambda: not panel._animating)
         assert tm._splitter.sizes()[0] == compact_width and not bar._titlebar_brand.isVisible()
-        assert button.isVisible() and button.parentWidget() is panel
-        rail_center = button.mapTo(tm, button.rect().center())
-        assert abs(rail_center.x() - compact_width // 2) <= 1
-        assert bar.height() <= rail_center.y() < bar._tab_container.mapTo(tm, QPoint()).y()
-        assert tm.childAt(rail_center) is button
+        assert button.isVisible() and button.parentWidget() is bar
+        assert button.mapTo(bar, QPoint()).x() == bar.MAC_TRAFFIC_LIGHT_PAD
+        assert button.geometry().right() < bar.width()
+        left = button.mapTo(tm, button.rect().center())
+        right = bar._workbench_btn
+        assert left.y() == center.y() == right.mapTo(tm, right.rect().center()).y()
+        assert button.iconSize() == right.iconSize() and button.size() == right.size()
+        assert tm.childAt(left) is button
         assert tm._tab_panel._collapsed_min_width <= 56
         assert sum(page.isVisible() for page in bar._tabs.values()) == 3
         assert bar._page_menu_btn.isVisible()
-        toggle_right = bar.MAC_TRAFFIC_LIGHT_PAD + 8
+        toggle_right = bar.MAC_TRAFFIC_LIGHT_PAD + button.width() + 8
         assert bar.width() == max(tm._tab_panel.width(), toggle_right)
         project_left = mw._project_avatar.mapTo(tm, QPoint()).x()
         sidebar_button_right = button.mapTo(tm, QPoint(button.width(), 0)).x()

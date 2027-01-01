@@ -279,7 +279,7 @@ def _set_consolidate_cache(
 
 # ==========
 
-VALID_MESSAGE_ROLES = {"system", "user", "assistant", "tool"}
+VALID_MESSAGE_ROLES = frozenset({"system", "user", "assistant", "tool"})
 
 # 渲染敏感标记（按长度降序排列，避免部分匹配）
 # ⚠️ 表内**不得出现空串**：空分支会被 join 成正则 `|</think>|...` 的首个

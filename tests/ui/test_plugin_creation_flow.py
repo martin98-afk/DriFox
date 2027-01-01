@@ -10,7 +10,7 @@ pytestmark = pytest.mark.ui
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS 全尺寸标题栏")
-def test_left_plugin_receives_clicks_through_occluded_window_controls(ui_app, qtbot):
+def test_left_plugin_and_window_controls_have_separate_hit_areas(ui_app, qtbot):
     from PyQt5.QtCore import QPoint, Qt
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
     from plugins.qt_frontend.widgets.servo_view import servo_host_path
@@ -28,18 +28,16 @@ def test_left_plugin_receives_clicks_through_occluded_window_controls(ui_app, qt
         registry.toggle_floating_card("plugin-hub")
         page = registry.get_floating_card_widget("plugin-hub")
         assert page is not None
-        qtbot.waitUntil(lambda: page.isVisible() and page._ready and not tb.mask().isEmpty(), timeout=10000)
+        qtbot.waitUntil(lambda: page.isVisible() and page._ready and page.isVisibleTo(tm), timeout=10000)
         page.run_js("document.querySelector('.hub-create').click()")
         qtbot.waitUntil(lambda: bool(page._studio_draft))
         qtbot.waitUntil(lambda: tm._left_card_anim is None or not tm._left_card_anim.state())
-        # 窄栏开关和原先被开关挡住的插件左上角应分别命中各自的控件。
+        # 实际命中开关和插件，标题栏不能挡住 Web 页左上角的返回入口。
         button = tb._sidebar_btn
         assert tm.childAt(button.mapTo(tm, button.rect().center())) is button and button.isEnabled()
-        for pos in (
-            tb.mapTo(tm, QPoint(tb.MAC_TRAFFIC_LIGHT_PAD + button.width() // 2, 19)),
-            tb.mapTo(tm, QPoint(tb.width() - 3, 20)),
-        ):
-            assert page.isAncestorOf(tm.childAt(pos))
+        assert page.mapTo(tm, QPoint()).y() < tb.height()
+        assert page.mapTo(tm, page.rect().topRight()).x() < button.mapTo(tm, QPoint()).x()
+        assert not tb._sidebar_toggle_occluded
         pos = page.mapTo(tm, QPoint(25, 24))
         receiver = tm.childAt(pos)
         assert receiver is not None and page.isAncestorOf(receiver)
