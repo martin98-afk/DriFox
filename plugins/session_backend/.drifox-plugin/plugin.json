@@ -52,6 +52,7 @@
     "service.model_service:model_meta",
     "service.model_service:provider_profile_api",
     "service.model_service:requests",
+    "service.model_service:start_completion",
     "service.model_service:selection_api",
     "service.model_service:serializer_registry",
     "service.permission_service:approval_api",

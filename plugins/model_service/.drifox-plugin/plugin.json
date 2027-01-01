@@ -16,6 +16,9 @@
   },
   "capabilities": [],
   "system_services": {
+    "process_pool": {
+      "exports": {"worker": {"runtime": ["service.model_service:start_completion"]}}
+    },
     "turn_bound": true,
     "uses": [
       "model.cache_usage",

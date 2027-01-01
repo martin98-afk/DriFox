@@ -1,6 +1,35 @@
 """统一模型管理。入口只装配已声明的契约，不创建后台任务。"""
 
 
+def _start_completion(config, prompt, options, deliver, preview):
+    """连接的调度线程只负责启动。推理、重试和 SDK 首次加载均在执行端的请求线程。"""
+    import threading
+
+    from drifox_zero.application import notification
+    from loguru import logger
+
+    from ..bindings import operation
+
+    stopped = threading.Event()
+
+    def run():
+        result = ""
+        try:
+            complete = operation("model.requests")("completion_for")(lambda query, sid: (config, sid))
+            result = complete(prompt, **options, cancelled=stopped.is_set, on_progress=preview)
+        except Exception as exc:
+            logger.warning(f"执行端补全失败 {type(exc).__name__}")
+        finally:
+            if not stopped.is_set():
+                try:
+                    deliver(result)
+                except Exception as exc:
+                    logger.debug(f"补全接收端已失效 {type(exc).__name__}")
+
+    threading.Thread(target=run, daemon=True, name="model-completion").start()
+    return notification(stopped.set)
+
+
 def register_system(services):
     from drifox_zero.capabilities.contributions import publish_contracts
 
@@ -13,6 +42,7 @@ def register_system(services):
     if services.surface == "runtime":
         services.provide("cache_usage", operation("model.cache_usage"))
         services.provide("completion", operation("model.completion"))
+        services.provide("start_completion", _start_completion)
         services.provide("error_handler_api", operation("model.error_handler_api"))
         services.provide("inference", operation("model.inference"))
         services.provide("message_serializer", operation("model.message_serializer"))

@@ -6,7 +6,40 @@ from typing import Any
 from loguru import logger
 
 
-def completion_for(resolve: Callable[[str, str], tuple[dict, str]]):
+def _worker_completion(start, cfg, prompt, options, cancelled, notify, preview):
+    """同步接口只供插件后台线程使用。单向回执按顺序交回原调用线程，取消不做反向轮询。"""
+    import queue
+    import time
+
+    from drifox_zero.application import notification
+
+    events = queue.SimpleQueue()
+    # 连接断开或租约被撤销时也必须结束等待，给重试和 SDK 冷启动预留时间。
+    deadline = time.monotonic() + max(1.0, float(options["timeout"])) * (2 if options["retry_transient"] else 1) + 10
+    stop = start(
+        cfg,
+        prompt,
+        options,
+        notification(lambda text: events.put((True, text))),
+        notification(lambda event: events.put((False, event))) if preview else None,
+    )
+    finished = False
+    try:
+        while not cancelled() and time.monotonic() < deadline:
+            try:
+                finished, value = events.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if finished:
+                return "" if cancelled() else value
+            notify(**value)
+        return ""
+    finally:
+        if not finished:
+            stop()
+
+
+def completion_for(resolve: Callable[[str, str], tuple[dict, str]], *, worker=None):
     """model.complete：用当前/指定模型做一次性补全，返回完整文本。
 
     不带工具，不自动读取历史。调用方可显式传入纯文本 history，供插件做「要一段模型输出、不需要完整对话栈」的
@@ -73,6 +106,13 @@ def completion_for(resolve: Callable[[str, str], tuple[dict, str]]):
 
         if is_cancelled():
             return ""
+        if worker is not None:
+            import threading
+
+            # 同步补全需要桌面线程接收回执。错误的调用线程不能阻塞自身。
+            if threading.current_thread() is threading.main_thread():
+                logger.warning("请从插件后台线程调用 model.complete")
+                return ""
         if isinstance(prompt, str):
             text = prompt.strip()
             if not text:
@@ -115,6 +155,25 @@ def completion_for(resolve: Callable[[str, str], tuple[dict, str]]):
         messages.append({"role": "user", "content": user_content})
         if is_cancelled():
             return ""
+        if worker is not None:
+            options = dict(
+                system=system,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+                session_id=session_id,
+                history=messages[1 if system else 0 : -1],
+                retry_transient=retry_transient,
+            )
+            try:
+                return _worker_completion(
+                    worker, cfg, user_content, options, is_cancelled, notify, on_progress is not None
+                )
+            except Exception as exc:
+                # 不在桌面重新发起请求，避免重复计费和把模型 SDK 引入 Qt 的对象图。
+                logger.warning(f"模型执行端不可用 {type(exc).__name__}")
+                notify(error="unknown")
+                return ""
         try:
             from ..contracts.request_control import RequestControl
             from ..core.modelmeta.provider_profile import resolve_extra_headers

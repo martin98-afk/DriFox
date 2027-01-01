@@ -139,3 +139,72 @@ def test_complete_rejects_unsupported_prompt_type(calls):
     assert ui_core._model_complete(host)({"not": "content blocks"}) == ""
     assert ui_core._model_complete(host)([]) == ""
     assert "client" not in calls
+
+
+def test_desktop_completion_launches_on_provider_thread(calls, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from plugins.model_backend.inference.completion import completion_for
+    from plugins.model_service.services import _start_completion
+
+    threads = []
+    config = {"模型名称": "local", "API_URL": "http://localhost"}
+
+    def headers(cfg, session_id):
+        threads.append(threading.get_ident())
+        return {"x-opencode-session": session_id}
+
+    def resolve(query, session_id):
+        threads.append(threading.get_ident())
+        return config, "session-a"
+
+    monkeypatch.setattr("plugins.model_backend.core.modelmeta.provider_profile.resolve_extra_headers", headers)
+    complete = completion_for(resolve, worker=_start_completion)
+    history = [{"role": "assistant", "content": "question", "extra": object()}]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(complete, "answer", system="system", history=history).result(timeout=5)
+    assert result == '{"answers": []}'
+    assert len(set(threads)) == 2 and threading.get_ident() not in threads
+    assert calls["client"]["extra_headers"]["x-opencode-session"] == "session-a"
+    assert calls["text"]["messages"] == [
+        {"role": "system", "content": "system"},
+        {"role": "assistant", "content": "question"},
+        {"role": "user", "content": "answer"},
+    ]
+
+
+def test_desktop_completion_cancel_progress_and_disconnect(calls):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from plugins.model_backend.inference.completion import completion_for
+
+    cancelled = threading.Event()
+    stopped = threading.Event()
+    progress = []
+    submitted = []
+
+    def start(config, prompt, options, deliver, preview):
+        submitted.append(prompt)
+        if prompt == "disconnect":
+            raise ConnectionError
+        preview({"delta": "a"})
+        deliver("stale")
+        return stopped.set
+
+    def observe(event):
+        progress.append(event)
+        if event.get("delta"):
+            cancelled.set()
+
+    complete = completion_for(lambda query, sid: ({"model": "local", "API_URL": "http://localhost"}, sid), worker=start)
+    assert complete("main") == ""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(complete, "cancel", cancelled=cancelled.is_set, on_progress=observe)
+        assert future.result(timeout=3) == ""
+        assert stopped.is_set()
+        assert pool.submit(complete, "disconnect", on_progress=observe).result(timeout=3) == ""
+    assert submitted == ["cancel", "disconnect"]
+    assert progress == [{"delta": "a"}, {"error": "unknown"}]
+    assert not calls

@@ -945,7 +945,13 @@ def _model_complete(host: Any):
                 session_id = ""
         return cfg, session_id
 
-    return requests.completion_for(resolve)
+    from drifox_zero.application import owns_service
+
+    from ..dependencies import start_completion
+
+    if owns_service(start_completion):
+        return requests.completion_for(resolve)
+    return requests.completion_for(resolve, worker=start_completion)
 
 
 def publish(services):
