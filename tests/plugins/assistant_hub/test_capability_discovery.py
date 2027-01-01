@@ -398,3 +398,29 @@ def test_repeated_keys_use_best_score_within_each_concept(monkeypatch):
         order = local.rank("alpha beta", other, relevance=scores, use_dense=False)
         assert order == [("tool", "desk"), ("tool", "peer")]
         assert scores[order[0]] == scores[order[1]]
+
+
+def test_current_catalog_hints_follow_visibility(catalog):
+    for name in ("manage_skill", "skill", "manage_capabilities", "mcp_manage", "plugin_workspace"):
+        catalog.add(name, group="local")
+    for n in range(search._LIST_GROUP_THRESHOLD):
+        catalog.add(f"other_{n}", group="extra")
+    visible = search._search_impl({}, mode="list").content
+    assert "当前会话入口" in visible and "常用技能" in visible and "mcp_manage" in visible
+    ctx = {"denied_tools": ["mcp", "manage_capabilities"], "allow_deferred": lambda n: n != "plugin_workspace"}
+    limited = search._search_impl(ctx, mode="list").content
+    assert "manage_skill" in limited
+    assert all(key not in limited for key in ("manage_capabilities", "plugin_workspace", "mcp_manage"))
+    assert "当前会话入口" not in search._search_impl({}, mode="list", group="local").content
+
+
+def test_pending_mcp_never_recommends_duplicate_start(catalog):
+    catalog.add("mcp_manage")
+    mcp = Mock()
+    mcp.get_tool_schemas.return_value = []
+    ctx = {"services": {"mcp": mcp}}
+    for flags in (dict(state="connecting"), dict(busy=True, can_recover=True)):
+        mcp.get_discovery_status.return_value = [dict(name="notes", onDemand=True, **flags)]
+        assert 'mcp_manage(action="list")' in discover("notes", ctx)
+        assert "enable" not in search._search_impl(ctx, mode="list").content
+    mcp.connect.assert_not_called()

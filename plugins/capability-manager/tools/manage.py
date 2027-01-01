@@ -7,7 +7,7 @@ _SCHEMA = {
     "function": {
         "name": "manage_capabilities",
         "description": (
-            "DriFox AI 接管。用户要加提醒或钩子时直接调用本工具 save，自动创建全局配置并热加载。"
+            "DriFox AI 接管，管理常用技能、常驻工具和钩子。用户要加提醒或钩子时直接调用本工具 save，自动创建全局配置并热加载。"
             "无需查项目、目录、源码或手写文件。结束时提醒用 kind=hook,event=Stop,name=英文短名,body=提醒指令。"
             "修改时 list 查 ID，再 save、check 试匹配。可 enable/disable、remove 自有提示钩子。"
             "脚本、HTTP、用户规则只提交草稿。常用技能用 kind=skill，常驻工具用 kind=tool。"
@@ -61,7 +61,7 @@ def register(registry):
         icon="工具",
         cn_name="AI 接管",
         group="能力管理",
-        description="收藏或移出常用技能、固定常驻工具、管理自动化钩子和每轮结束提醒",
+        description="把技能设为常用、取消收藏、固定常驻工具、管理自动化钩子和每轮结束提醒",
         aliases=["ManageCapabilities"],
         metadata={"permission_arg": "action"},
     )

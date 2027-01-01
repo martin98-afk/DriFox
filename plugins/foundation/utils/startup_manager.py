@@ -91,13 +91,15 @@ def _login_entry() -> str:
     if sys.platform == "darwin":
         import plistlib
 
-        return plistlib.dumps({
-            "Label": _LAUNCH_LABEL,
-            "ProgramArguments": args,
-            "WorkingDirectory": str(cwd),
-            "RunAtLoad": True,
-            "LimitLoadToSessionType": "Aqua",
-        }).decode()
+        return plistlib.dumps(
+            {
+                "Label": _LAUNCH_LABEL,
+                "ProgramArguments": args,
+                "WorkingDirectory": str(cwd),
+                "RunAtLoad": True,
+                "LimitLoadToSessionType": "Aqua",
+            }
+        ).decode()
     if sys.platform == "linux":
         command = " ".join(map(_desktop_arg, args))
         return (

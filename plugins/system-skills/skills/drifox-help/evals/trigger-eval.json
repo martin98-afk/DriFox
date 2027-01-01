@@ -71,7 +71,7 @@
       "id": "H12",
       "type": "positive",
       "query": "内置插件的代码能看吗，我想学它是怎么写的",
-      "expected_route": "drifox-help:system-dirs.md 第五节（_internal/plugins/ 是明文）+ 转 plugin-creator"
+      "expected_route": "drifox-help:system-dirs.md 第五节（核对本机随包内容）+ plugin_workspace 指南与模板"
     },
     {
       "id": "H13",
@@ -113,7 +113,7 @@
       "id": "H19",
       "type": "near-miss",
       "query": "内置的主题插件是怎么实现视频背景的",
-      "expected_route": "偏 drifox-help（指出 _internal/plugins/ 可读）+ plugin-creator 的 themes.md（要改的话）"
+      "expected_route": "偏 drifox-help（先核对插件和主题接口）+ plugin-creator 的 themes.md（要改的话）"
     },
     {
       "id": "H20",
@@ -125,7 +125,7 @@
       "id": "H21",
       "type": "ambiguous",
       "query": "想清一下磁盘但怕删错东西",
-      "expected_route": "drifox-help:system-dirs.md 第一节（目录全图，可删/不可删）+ 硬停止条款"
+      "expected_route": "drifox-help:system-dirs.md 第一节（目录全图，可删/不可删）+ 清理前核对范围并保留用户数据"
     },
     {
       "id": "H22",

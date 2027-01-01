@@ -207,6 +207,45 @@ def coding(lab, monkeypatch, tmp_path):
     return lab
 
 
+def test_bundled_tools_discoverable_by_task(coding, monkeypatch):
+    from importlib import import_module
+
+    from plugins.foundation.utils.utils import _directory_skills
+    from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
+
+    root = Path(__file__).resolve().parents[2] / "plugins/system-skills/skills"
+    skills = list(_directory_skills(root, "system-skills", True))
+    assert any(s["name"] == "drifox-help" for s in skills)
+    monkeypatch.setattr(sdk, "get_local_skills", lambda project_dir: skills)
+    assert "manage_capabilities" not in coding.call("tool_search", mode="list").content
+    coding.setting.value = True
+    module = import_module("plugins.capability-manager.tools.manage")
+    monkeypatch.setattr(module, "caps_for", lambda *a, **k: lambda key, default: True)
+    module.register(_PluginRegistryProxy(coding.reg, "capability-manager"))
+    missed = []
+    for query, name in (
+        ("帮我改输入框", "plugin_workspace"),
+        ("主程序聊天窗口的布局我想改成三栏", "plugin_workspace"),
+        ("修改当前聊天气泡样式", "plugin_workspace"),
+        ("把这个技能设为常用", "manage_capabilities"),
+        ("临时连接 MCP", "mcp_manage"),
+        ("查看已安装技能", "manage_skill"),
+        ("查询插件运行状态", "plugin_inspect"),
+    ):
+        result = coding.search(query, top_k=3)
+        names = re.findall(r"\[工具\] ([\w-]+)", result)
+        if not names or names[0] != name:
+            missed.append((query, name, names))
+    assert not missed, missed
+    for query, skill in (
+        ("DriFox 当前能做什么", "drifox-help"),
+        ("把这套工作流程做成技能", "skill-creator"),
+        ("有没有现成技能", "find-skills"),
+    ):
+        result = coding.search(query, top_k=3)
+        assert f'skill(name="{skill}")' in result, (query, result)
+
+
 def test_coding_intent_coverage_and_exact_definition(coding):
     missed = []
     for tool, queries in TASKS.items():

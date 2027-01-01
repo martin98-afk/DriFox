@@ -504,3 +504,55 @@ def test_new_turn_owns_writes_even_when_an_old_snapshot_is_still_queued(live, mo
     live.engine._emit("user_added", live.session)
     live.backend._write_runner_session_snapshot(hm, queue.pop())
     assert [m["content"] for m in live.read()] == ["再次发送"]
+
+
+def test_active_mail_prewrite_keeps_later_tool_results_and_stream(live):
+    session = live.session
+    _ask(live.port, "a")
+    _done(live.port, "a")
+    session.add_user_message(
+        "处理中",
+        _hook_injected=True,
+        _hook_event="SubagentMail",
+        _delivery_id="evt",
+        _subagent_mail={"event_id": "evt", "pending": True},
+    )
+    assert live.backend._persist_internal_delivery(session)
+    assert live.read()[-1]["_delivery_id"] == "evt"
+    _ask(live.port, "b")
+    _done(live.port, "b")
+    live.port._emit({"type": "delta", "text": "处理进展"})
+    rows = live.read()
+    assert [r["tool_call_id"] for r in rows if r["role"] == "tool"] == ["a", "b"]
+    assert rows[-1]["content"] == "处理进展"
+
+
+def test_idle_mail_reusing_persisted_input_starts_its_own_turn(live):
+    backend = live.backend
+    session = live.session
+    sid = session.session_id
+    backend._handle_runner_event(sid, "stream_finished", ())
+    session.add_user_message(
+        "空闲汇报",
+        _hook_injected=True,
+        _hook_event="SubagentMail",
+        _delivery_id="idle",
+        _subagent_mail={"event_id": "idle", "pending": True, "starts_reply": True},
+    )
+    assert backend._persist_internal_delivery(session)
+    backend._set_mail_pending(session, "idle", False)
+    runner = backend.session_runner(sid)
+    runner.bind_callbacks(sid, live.engine)
+    # 来信早已入库，执行端不会再添加一次用户消息。
+    backend._handle_runner_event(sid, "messages_updated", (list(session.messages),), request_id="next")
+    backend._handle_runner_event(sid, "stream_started", (), request_id="next")
+    assert backend._persist_internal_delivery(session)
+    backend.bind_ui_session(live.other.session_id, live.other)
+    backend.bind_ui_session(sid, session)
+    backend._handle_runner_event(sid, "content_received", ("收到汇报",), request_id="next")
+    saved = live.read()
+    assert sum(m.get("_delivery_id") == "idle" for m in saved) == 1
+    assert saved[-1]["content"] == "收到汇报" and saved[-1]["_partial"]
+    assert backend._history_manager.save_cleared_session(sid)
+    backend._handle_runner_event(sid, "content_received", ("迟到片段",), request_id="next")
+    assert not live.read()

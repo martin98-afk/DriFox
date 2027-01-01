@@ -273,10 +273,11 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
                 if not name or row.get("connected") or not (row.get("onDemand") or row.get("enabled")):
                     continue
                 route = 'mcp_manage(action="list") 检查 {} 连接'
-                if row.get("can_recover") or (
-                    row.get("onDemand") and not row.get("busy") and row.get("state") not in ("failed", "auth_expired")
-                ):
-                    route = 'mcp_manage(action="enable", name={}) 后重新搜索，用完 disable'
+                if not row.get("busy") and row.get("state") != "connecting":
+                    if row.get("can_recover"):
+                        route = 'mcp_manage(action="enable", name={}) 请求恢复一次，等待授权或结果'
+                    elif row.get("onDemand") and row.get("state") not in ("failed", "auth_expired"):
+                        route = 'mcp_manage(action="enable", name={}) 后重新搜索，用完 disable'
                 metadata = tuple(
                     f"{tool} {desc[:120]}"
                     for tool, desc in row.get("search_terms", ())
@@ -442,11 +443,13 @@ def _offline_hint(services: dict, terms: list, denied: frozenset) -> str:
                 for tool, desc in row.get("search_terms", ())
             ):
                 continue
-        if row.get("can_recover"):
+        if row.get("busy") or row.get("state") == "connecting":
+            offline.append(name)
+        elif row.get("can_recover"):
             recovery.append(name)
         elif row.get("state") in ("failed", "auth_expired"):
             failed.append(name)
-        elif row.get("onDemand") and not row.get("busy"):
+        elif row.get("onDemand"):
             lazy.append(name)
         else:
             offline.append(name)

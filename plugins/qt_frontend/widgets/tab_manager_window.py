@@ -8413,7 +8413,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # macOS：close→show 循环后修复标题栏错位（见 _refresh_mac_fullsize_content）
         if _IS_MAC and QApplication.platformName() == "cocoa":
             self._refresh_mac_fullsize_content()
-            self._on_app_state_changed(QApplication.applicationState())
+            # 窗口隐藏期间可能关闭了置顶；再次显示时也要清除残留层级。
+            _sync_mac_window_level(self, base_settings().window_always_on_top.value, QApplication.applicationState())
         self._trace_mac_titlebar_state("main.show_event.after_refresh")
         # [T30] 窗口重新显示可见性恢复点：补刷隐藏期置脏的顶层容器
         self._refresh_theme_dirty_frames()

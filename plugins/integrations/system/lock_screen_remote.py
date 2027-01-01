@@ -17,6 +17,7 @@
 
 macOS 使用 IOKit 电源断言，Linux 通过 systemd-inhibit 申请休眠抑制。
 """
+
 from __future__ import annotations
 
 import os
@@ -229,10 +230,15 @@ class _LinuxPower:
             "--why=DriFox Lock Screen Remote",
             "--what=sleep:idle" if display else "--what=sleep",
             "--mode=block",
-            "/bin/sh", "-c", "echo ready && exec /bin/cat >/dev/null",
+            "/bin/sh",
+            "-c",
+            "echo ready && exec /bin/cat >/dev/null",
         ]
         self._process = proc = subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
         with proc.stdout as stream:
             if select.select([stream], [], [], 1)[0] and stream.readline() == b"ready\n" and self.active():

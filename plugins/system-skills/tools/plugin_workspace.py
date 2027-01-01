@@ -176,5 +176,6 @@ def register(registry):
         group="插件开发",
         description=description,
         aliases=["PluginWorkspace"],
+        metadata={"discovery_terms": ["聊天窗口布局", "原窗口换肤", "重排会话栏", "输入框描边", "消息气泡样式"]},
         preview=lambda args: f"插件草稿 {args.get('action', '')} {args.get('name', '')}",
     )

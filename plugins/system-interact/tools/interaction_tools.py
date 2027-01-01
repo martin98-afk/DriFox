@@ -148,7 +148,7 @@ _MANAGE_SKILL_SCHEMA = {
     "type": "function",
     "function": {
         "name": "manage_skill",
-        "description": "技能管理(只读指导)。list=清单(来源/位置/agent_created，可按 query/source 过滤，每页 16 条)；create/modify/delete 不改文件，只返回路径、SKILL.md 模板与步骤，由你用 write/edit/bash 执行。仅用户目录内 agent_created: true 的自建技能可改可删；删前须用户确认。",
+        "description": "查看已安装技能和自建技能指引。list=清单(来源/位置/agent_created，可按 query/source 过滤，每页 16 条)；create/modify/delete 不改文件，只返回路径、SKILL.md 模板与步骤，由你用 write/edit/bash 执行。仅用户目录内 agent_created: true 的自建技能可改可删；删前须用户确认。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -324,7 +324,7 @@ _MCP_MANAGE_SCHEMA = {
         "name": "mcp_manage",
         "description": (
             "MCP 默认 list 查全部状态。已连接用 tool_search。按需服务 enable 后用 tool_search 查定义，再用 tool_execute，"
-            "用完必须 disable，不自动超时。已关闭的服务不可启动。"
+            "仅本任务临时开启的用完 disable，不自动超时。启动中用 list 复查。已关闭的服务不可启动。"
         ),
         "parameters": {
             "type": "object",
@@ -382,17 +382,17 @@ def _mcp_render_list(status: list, page=1) -> str:
         line = f"- {name}（{tag}·{state}，{inventory}）"
         if item.get("busy") or item.get("state") == "connecting":
             line += " → 正在处理，稍后用 list 复查"
-        elif tag == "按需" and not item.get("connected") and item.get("state") not in ("failed", "auth_expired") and not item.get("can_recover"):
-            line += f" → 可临时开启：action=\"enable\", name=\"{name}\""
-        elif item.get("ephemeral"):
-            line += f" → 用完请关闭：action=\"disable\", name=\"{name}\""
         elif item.get("can_recover"):
             line += " → 需要时用 enable 请求恢复一次，等待授权或结果"
         elif item.get("state") == "auth_expired":
             line += " → 授权已失效，需在「能力管理 → MCP」重新授权"
+        elif item.get("state") == "failed":
+            line += " → 请在「能力管理 → MCP」中检查此服务，确认修复后再重试"
+        elif item.get("ephemeral"):
+            line += f' → 复用已有连接，仅本任务开启的用完才关闭：action="disable", name="{name}"'
+        elif pending:
+            line += f' → 可临时开启：action="enable", name="{name}"'
         lines.append(line)
-        if item.get("state") == "failed" and not item.get("can_recover"):
-            lines.append("    请用户在「能力管理 → MCP」中检查此服务，确认修复后再重试。")
     if start + 12 < len(status):
         lines.append(f"下一页 page={page + 1}")
     lines.append("")
@@ -510,7 +510,7 @@ def register(registry):
     registry.register(
         "mcp_manage", _MCP_MANAGE_SCHEMA, impl=_mcp_manage_impl,
         danger="safe", icon="工具", cn_name="管理MCP",
-        group=GROUP_INTERACTION, description="查看 MCP 服务器连接状态、临时启用按需服务、恢复可重试的连接并关闭临时连接",
+        group=GROUP_INTERACTION, description="查看 MCP 服务器状态、临时连接按需服务、恢复可重试的连接并关闭临时连接",
         aliases=["mcp_list_servers", "McpListServers", "McpManage", "mcp_list"],
         preview=_preview_mcp_manage,
         summarize=make_summarize_from_preview(_preview_mcp_manage),

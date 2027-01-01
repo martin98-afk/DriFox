@@ -98,6 +98,7 @@ def test_reassert_timer_stopped_after_disable(manager):
     mgr.disable()
     assert mgr._reassert_timer is None
 
+
 def test_rejected_lost_and_retried_power_request(manager):
     manager._power.acquire.side_effect = [FileNotFoundError(), False, True, True]
     assert not manager.enable(lock_now=True)["enabled"]
@@ -134,6 +135,21 @@ def test_linux_inhibitor_handshake_and_release(monkeypatch):
             power.release()
         assert proc.poll() == 0
         assert not power.active()
-    monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **kw: popen(["/bin/false"], **kw))
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **kw: popen(["/bin/sh", "-c", "exit 1"], **kw))
     assert not power.acquire(True)
     assert not power.active()
+
+
+async def test_remote_api_reports_request_failures(manager):
+    pytest.importorskip("fastapi")
+    from plugins.integrations.local_service.api_server import LLMAPIService
+
+    routes = LLMAPIService().app.routes
+    enable = next(route.endpoint for route in routes if route.path == "/system/lock-remote/enable")
+    manager._power.acquire.side_effect = [False, True]
+    assert not (await enable())["success"]
+    manager._power.lock_workstation.return_value = False
+    result = await enable({"lock_now": True})
+    assert not result["success"]
+    assert result["status"]["enabled"] and result["status"]["lock_requested"] is False
+    assert (await enable())["success"]

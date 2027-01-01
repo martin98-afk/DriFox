@@ -75,6 +75,26 @@ def test_skill_and_tool_pins_respect_user_choices(env):
     assert cfg.pinned_tools.value == []
 
 
+def test_list_favorites_by_installed_name_and_ownership(env, monkeypatch):
+    cfg, _, _ = env
+    installed = [{"name": "mine"}, {"name": "docs", "qualified_name": "office:docs"}]
+    monkeypatch.setattr("plugins.foundation.utils.utils.get_local_skills", lambda: installed)
+
+    def listed(name="", denied=()):
+        return json.loads(invoke(env, "list", "skill", name, denied).content)
+
+    assert invoke(env, "pin", "skill", "office:docs").success
+    assert listed() == {"常用技能": ["mine", "docs"], "本页可由 AI 移出的技能": ["docs"]}
+    assert listed("office:docs") == listed("docs") == {"常用技能": ["docs"], "本页可由 AI 移出的技能": ["docs"]}
+    assert listed("other:docs")["常用技能"] == []
+    for denied in ({"skill"}, {"docs"}, {"office:docs"}):
+        assert listed("docs", denied)["常用技能"] == []
+        assert not invoke(env, "unpin", "skill", "office:docs", denied).success
+    assert invoke(env, "unpin", "skill", "docs").success
+    assert listed()["本页可由 AI 移出的技能"] == []
+    assert cfg.llm_enabled_skills.value == ["mine"]
+
+
 def test_only_ai_paused_tools_can_be_restored(env, monkeypatch):
     cfg, registry, pm = env
     host = Mock()

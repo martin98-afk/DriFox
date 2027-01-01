@@ -668,8 +668,16 @@ class ChatBackend:
         """优先由 UI 保存当前会话，后台会话则按 ID 走存储兜底。"""
         if getattr(session, "is_temp", False) is True:
             return True  # 临时会话以内存为准，不能为回执额外写历史。
-        persistor = self._internal_delivery_persistor
         session_id = str(getattr(session, "session_id", "") or "")
+        if session_id in self.__dict__.get("_logged_turns", ()):
+            writer = self.__dict__.get("_turn_writers", {}).get(session_id)
+            if writer is not None:
+                # 当前轮内的来信占位和回执都是本轮写入，不能让后续工具与回复失去版本归属。
+                return writer(self._save_internal_delivery, session, session_id)
+        return self._save_internal_delivery(session, session_id)
+
+    def _save_internal_delivery(self, session: ChatSession, session_id: str) -> bool:
+        persistor = self._internal_delivery_persistor
         if callable(persistor):
             try:
                 if persistor(session):
@@ -1576,7 +1584,7 @@ class ChatBackend:
             svc = self._service_instance()
             runner = SessionRunner(sid, session, engine, svc)
             runner.queue_drop_sink = self._on_ui_session_event
-            runner.bind_callbacks = self._install_session_bridge
+            runner.bind_callbacks = self._install_request_bridge
             if getattr(self, "_api_session_id", "") == sid:
                 runner.exclusive_request_id = self._api_request_id
             self._session_runners[sid] = runner
@@ -2016,6 +2024,12 @@ class ChatBackend:
             pass
         return engine
 
+    def _install_request_bridge(self, session_id: str, engine) -> None:
+        # 只在 runner 开始新请求时换代。切换窗口也会重装回调，但仍然属于同一轮。
+        self.__dict__.get("_turn_writers", {}).pop(session_id, None)
+        self.__dict__.setdefault("_logged_turns", set()).discard(session_id)
+        self._install_session_bridge(session_id, engine)
+
     def _install_session_bridge(self, session_id: str, engine) -> None:
         """给会话引擎装会话回调：服务桥（总是）+ 当前 UI 绑定会话的 UI 回调。
 
@@ -2238,14 +2252,28 @@ class ChatBackend:
                             partial[field] = (partial.get(field) or "").removesuffix(suffix)
                     session.bump_messages_version()
             return
-        if name == "user_added":
-            if durable and not session.is_temp and session.messages:
-                # 引擎写入提问后立即建立日志基线。前端即使还没有收到通知，也能恢复本轮。
+        if (
+            durable
+            and name in ("user_added", "messages_updated", "stream_started")
+            and not session.is_temp
+            and session.messages
+        ):
+            writers = self.__dict__.setdefault("_turn_writers", {})
+            # 空闲时收到的来信已预写。执行端复用该输入，不会再发 user_added。
+            last = session.messages[-1]
+            prewritten = (
+                request_id
+                and session_id not in writers
+                and isinstance(last, dict)
+                and (last.get("_delivery_id") or last.get("_team_mail"))
+            )
+            if name == "user_added" or prewritten:
                 begin = getattr(type(history), "begin_turn_write", None)
-                writers = self.__dict__.setdefault("_turn_writers", {})
                 writers[session_id] = begin(history, session_id) if callable(begin) else None
-                self._persist_runner_session(session, from_turn=True)
+                if name == "user_added":
+                    self._persist_runner_session(session, from_turn=True)
                 self.__dict__.setdefault("_logged_turns", set()).add(session_id)
+        if name == "user_added":
             return
         if (
             name in ("content_received", "reasoning_content_received")

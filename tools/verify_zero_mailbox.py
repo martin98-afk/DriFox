@@ -316,6 +316,8 @@ def drive_mailbox(app, root, chat, tm, wait):
     assert READ in first.get_plain_text(), first.get_plain_text()[-160:]
     pairs = [(PROGRESS, READ)]
     assert_replies(*pairs)
+    # 冷启动时正文状态可能先于页面就绪。先等到真实视图能呈现数据，再检查工具与来信顺序。
+    yield from wait(lambda: getattr(first.viewer, "_is_js_ready", False), "mailbox viewer ready", 16)
     yield 450
     order = yield from dom(
         first,

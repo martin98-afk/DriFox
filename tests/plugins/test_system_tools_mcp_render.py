@@ -36,6 +36,28 @@ def test_enable_reports_service_state_only():
     assert 'mcp_manage(action="disable", name="browser")' in out
 
 
+def test_list_distinguishes_busy_connected_and_recoverable():
+    def status(**flags):
+        return m._mcp_render_list([dict(name="docs", onDemand=True, **flags)])
+
+    for flags in (dict(state="connecting"), dict(busy=True, can_recover=True, state="failed")):
+        result = status(**flags)
+        assert "复查" in result and "enable" not in result and "检查" not in result
+    assert "enable" not in status(connected=True, state="connected")
+    assert "恢复一次" in status(state="auth_expired", ephemeral=True, can_recover=True)
+    assert "本任务开启" in status(connected=True, state="connected", ephemeral=True)
+    assert 'action="enable"' in status(state="disabled")
+
+
+def test_create_skill_points_to_native_path_without_writing(monkeypatch, tmp_path):
+    from drifox_zero import sdk
+
+    monkeypatch.setattr(sdk, "get_app_data_dir", lambda: tmp_path)
+    path = tmp_path / "skills" / "weekly-report" / "SKILL.md"
+    assert str(path) in m._guide_create("weekly-report")
+    assert not path.exists()
+
+
 def test_status_never_advertises_tool_names():
     out = m._mcp_render_list([{"name": "demo", "state": "connected", "enabled": True, "tools": ["private"]}])
     assert "1 个工具" in out and "private" not in out
@@ -81,11 +103,20 @@ def test_bundled_help_loads_index_and_selected_reference(monkeypatch):
         assert any(s["name"] == "drifox-help" for s in get_local_skills())
         index = m._skill_impl({}, name="drifox-help")
         assert index.success and "mcp.md" in index.content
-        for topic in ("mcp", "customization"):
+        for topic in ("mcp", "customization", "ui", "skills"):
             page = m._skill_impl({}, name="drifox-help", reference=f"{topic}.md")
             path = _ROOT / f"plugins/system-skills/skills/drifox-help/references/{topic}.md"
             assert page.success and page.content == path.read_text(encoding="utf-8")
             assert page.content not in index.content
+        for skill, reference in (
+            ("find-skills", "external.md"),
+            ("skill-creator", "references/ANALYSIS-METHOD.md"),
+            ("skill-creator", "examples/GENERATION-GUIDE.md"),
+        ):
+            body = m._skill_impl({}, name=skill)
+            assert body.success and reference in body.content
+            page = m._skill_impl({}, name=skill, reference=reference)
+            assert page.success and page.content.strip()
         # 空串是模型对可选参数的常见占位，等同未传，返回主正文
         for blank in ("", "   "):
             assert m._skill_impl({}, name="drifox-help", reference=blank).success

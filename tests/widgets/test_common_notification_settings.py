@@ -296,6 +296,38 @@ def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch):
     assert cfg.auto_start.value and json.loads(cfg.file.read_bytes())["General"]["AutoStart"]
 
 
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_login_and_remote_round_trip_in_common_settings(cfg, tmp_path, monkeypatch, platform):
+    from pathlib import Path
+
+    from plugins.foundation.utils import startup_manager as startup
+    from plugins.integrations.system import lock_screen_remote
+
+    card = LLMSettingsCard.__new__(LLMSettingsCard)
+    card.cfg = cfg
+    card.commonWebSection = Mock()
+    card.window = lambda: None
+    runtime = SimpleNamespace(platform=platform, executable=sys.executable)
+    monkeypatch.setattr(llm_settings_card, "sys", runtime)
+    monkeypatch.setattr(startup, "sys", runtime)
+    monkeypatch.setattr(startup, "_is_windows", lambda: False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    mgr = Mock()
+    mgr.enable.return_value = {"enabled": True}
+    monkeypatch.setattr(lock_screen_remote, "get_lock_screen_remote_manager", lambda: mgr)
+    for enabled in (True, False):
+        for key in ("auto_start", "lock_screen_remote"):
+            card._write_common_value(key, str(enabled).lower())
+            assert card._common_values()[key] is enabled
+        assert startup._login_path().exists() is enabled
+        data = json.loads(cfg.file.read_bytes())
+        assert data["General"]["AutoStart"] is enabled
+        assert data["System"]["LockScreenRemote"] is enabled
+    mgr.enable.assert_called_once_with(lock_now=False, keep_display_on=True)
+    mgr.disable.assert_called_once_with()
+
+
 def test_visual_preference_persists_and_refreshes_open_sessions(cfg, monkeypatch):
     from plugins.session_backend.core.conversation.backend import ChatBackend
 
@@ -357,6 +389,10 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
     card._set_active_page("common")
     card.show()
     page = card.commonWebSection
+    index = card._settings_search_index()
+    for title, key in (("窗口置顶", "window_always_on_top"), ("锁屏远程", "lock_screen_remote"), ("开机自启", "auto_start")):
+        result = index.results([title], [])[0]
+        assert (result.tab, result.key) == ("common", key)
     qtbot.waitUntil(lambda: bool(page._view and page._committed_height), timeout=12000)
 
     def js(code):
