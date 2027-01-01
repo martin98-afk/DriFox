@@ -58,7 +58,7 @@ def without_duplicate_plan(text):
         return text
     try:
         obj = json.loads(packet)
-    except (ValueError, RecursionError):
+    except ValueError, RecursionError:
         return text
     if (
         obj.keys() <= _PLAN_FIELDS

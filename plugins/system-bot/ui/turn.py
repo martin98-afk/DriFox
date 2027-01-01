@@ -132,21 +132,28 @@ class _PlanReply:
     started = False
     closed = False
 
+    _prose_fence = re.compile(r"\x60{1,3}(?:j(?:s(?:o(?:n)?)?)?)?[ \t]*(?:\r?\n[ \t]*)?\Z", re.I)
+
     def prose(self, delta):
         """正常正文保持流式，疑似追加的分工对象等完整答案核对，普通 JSON 仍由最终正文原样呈现。"""
         if self.closed:
             return ""
-        if not self.pending and "{" not in delta:
+        if not self.pending and "{" not in delta and "`" not in delta:
             return delta
         raw, self.pending = self.pending + delta, ""
         if match := tool_reply.PLAN_START.search(raw):
             self.closed = True
-            return raw[: match.start()]
-        pos = raw.rfind("{")
-        if pos >= 0 and '"reply"'.startswith(raw[pos + 1 :].lstrip()):
+            pos = match.start()
+        else:
+            pos = raw.rfind("{")
+            if pos < 0 or not '"reply"'.startswith(raw[pos + 1 :].lstrip()):
+                pos = len(raw)
+        # 代码围栏和字段名都可能分片到达，保留极短的未决前缀。
+        if fence := self._prose_fence.search(raw, 0, pos):
+            pos = fence.start()
+        if not self.closed:
             self.pending = raw[pos:]
-            return raw[:pos]
-        return raw
+        return raw[:pos]
 
     def feed(self, delta):
         if self.closed:
@@ -625,7 +632,9 @@ class Turn:
                 # 选择器是规划的结构化输出。不给通用运行时派发虚拟命令，不让主模型模拟成员回复。
                 self.send("replace", rid, "")
                 return dict(response, text="", calls=[])
-            tail = opening.feed(visible.finish()) + opening.finish()
+            # 普通代码块末尾的围栏可能刚好是最后一个分片。
+            suffix = visible.feed(plan.pending) if plan and natural and plan.pending else ""
+            tail = opening.feed(suffix + visible.finish()) + opening.finish()
             if preface and (natural or not plan):
                 tail = preface.feed(tail)
             if tail:

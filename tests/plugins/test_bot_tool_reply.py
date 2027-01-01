@@ -493,7 +493,7 @@ def test_followup_with_duplicate_plan_shows_one_reply_and_no_extra_actions(bot, 
     c = bot.controller()
     peer = bot.store.new_bot("test 副本")
     c.data["bots"].append(peer)
-    answer = '刚才 **test 副本** 回你的一句是：\n\n> “简短”地回答。🦊'
+    answer = "刚才 **test 副本** 回你的一句是：\n\n> “简短”地回答。🦊"
     packet = dict(
         reply=answer,
         newActivity=True,
@@ -525,7 +525,7 @@ def test_followup_with_duplicate_plan_shows_one_reply_and_no_extra_actions(bot, 
         qtbot.waitUntil(held.is_set)
         c.drain()
         partial = c.primary["chat"][-1]["text"]
-        assert answer in partial and '"reply"' not in partial and "内部标题" not in partial
+        assert partial.rstrip() == answer
     finally:
         release.set()
     qtbot.waitUntil(lambda: not c.active)
@@ -541,7 +541,11 @@ def test_saved_mixed_reply_keeps_user_examples_and_backup(bot):
     clean = "原来的回复。"
     packet = json.dumps(dict(reply=clean, newActivity=False, title="", needsInput=False, assignments=[]))
     mixed = clean + "\n" + packet
-    normal = ["请解释 " + packet, clean + '\n{"reply":"原来的回复。","code":200}', '答：{"reply":"a"} 是一个 JSON 对象。']
+    normal = [
+        "请解释 " + packet,
+        clean + '\n{"reply":"原来的回复。","code":200}',
+        '答：{"reply":"a"} 是一个 JSON 对象。',
+    ]
     rows = [bot.store.line("Chief", t, botId="chief", kind="plan") for t in (mixed, *normal)]
     rows.append(bot.store.line("User", mixed))
     data = dict(bots=[dict(chat=rows)], jobs=[], rooms=[], archives=[])
@@ -549,3 +553,19 @@ def test_saved_mixed_reply_keeps_user_examples_and_backup(bot):
     assert [r["text"] for r in rows] == [clean, *normal, mixed]
     assert saved.snapshot(data)["bots"][0]["chat"][0]["text"] == mixed
     assert rows[0]["text"] == clean
+
+
+def test_followup_plan_header_split_at_every_boundary(bot):
+    bot.controller()
+    text = "刚才说的是“🦊”，路径是 `path/file`。"
+    packet = json.dumps(dict(reply=text, newActivity=False, assignments=[]), ensure_ascii=False)
+    for tail in (packet, f"```json\n{packet}\n```"):
+        raw = text + "\n\n" + tail
+        for split in range(len(raw) + 1):
+            stream = bot.turn._PlanReply()
+            visible = stream.prose(raw[:split]) + stream.prose(raw[split:])
+            assert visible.rstrip() == text
+        assert bot.tool_reply.without_duplicate_plan(raw) == text
+    example = '返回对象 {status: ok}，正文是 `reply` 字段。\n```json\n{"count": 1}\n```\n完毕。'
+    stream = bot.turn._PlanReply()
+    assert "".join(stream.prose(ch) for ch in example) == example
