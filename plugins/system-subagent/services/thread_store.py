@@ -427,32 +427,42 @@ class AgentThreadStore:
         )
         return list(dict.fromkeys(row["session_id"] for row in self._eligible(rows)))
 
+    def update_deliveries(self, rows, *, acknowledge=(), hold=(), retry=()):
+        """按收件快照逐条比对租约，一次同步提交。本轮只发送确实抢到的事件。"""
+        now = time.time()
+        statements = []
+        keys = []
+        for row in self._eligible(rows):
+            key = row["event_id"]
+            previous = row["lease_owner"]
+            until = row["lease_until"]
+            if key in acknowledge:
+                update, params = "acknowledged=1", ()
+            else:
+                # 已预写但未消费的来信由空闲父会话直接接管，不留先释放再领取的空窗。
+                if key not in retry and previous == self.owner and until > now + (5 if key in hold else 0):
+                    continue
+                update, params = "lease_owner=?,lease_until=?", (self.owner, now + 15)
+            keys.append(key)
+            statements.append((
+                f"UPDATE {self.inbox} SET {update} WHERE event_id=? AND acknowledged=0 "
+                "AND lease_owner=? AND lease_until=?",
+                (*params, key, previous, until),
+            ))
+        if not statements:
+            return set()
+        return {key for key, changed in zip(keys, self.execute_many(statements), strict=True) if changed == 1}
+
     def _update_delivery(self, event_id, *, acknowledge=False, hold=False):
-        # 轮询与写入之间另一个实例可能先接管了已退出进程的任务。
-        # 同时比对原租户和截止时间，确保只有一个接管者能改动同一版本。
         rows = self.execute(
-            f"SELECT n.lease_owner,n.lease_until,t.owner AS turn_owner "
+            f"SELECT n.event_id,n.lease_owner,n.lease_until,t.owner AS turn_owner "
             f"FROM {self.inbox} n JOIN {self.turns} t ON t.turn_id=n.turn_id "
             "WHERE n.event_id=? AND n.acknowledged=0",
             (event_id,),
         )
-        row = next(self._eligible(rows), None)
-        if row is None:
-            return False
-        now = time.time()
-        previous = row["lease_owner"]
-        until = row["lease_until"]
-        if acknowledge:
-            update, params = "acknowledged=1", ()
-        else:
-            if previous == self.owner and until > now + (5 if hold else 0):
-                return False
-            update, params = "lease_owner=?,lease_until=?", (self.owner, now + 15)
-        return self.execute(
-            f"UPDATE {self.inbox} SET {update} WHERE event_id=? AND acknowledged=0 "
-            "AND lease_owner=? AND lease_until=?",
-            (*params, event_id, previous, until),
-        ) == 1
+        return event_id in self.update_deliveries(
+            rows, acknowledge={event_id} if acknowledge else (), hold={event_id} if hold else (),
+        )
 
     def claim(self, event_id):
         return self._update_delivery(event_id)
@@ -460,20 +470,23 @@ class AgentThreadStore:
     def hold_live(self, event_id):
         self._update_delivery(event_id, hold=True)
 
-    def release(self, event_id):
-        """释放未能入队的投递租约，允许下次心跳立即重试。"""
+    def settle_delivery_leases(self, keys, *, accepted, seconds=90):
+        """已入队的等待保存，拒绝的允许立即重试。只改当前进程仍持有的租约。"""
+        if not keys:
+            return
+        owner, until = (self.owner, time.time() + max(15, int(seconds))) if accepted else ("", 0)
+        markers = ",".join("?" for _ in keys)
         self.execute(
-            f"UPDATE {self.inbox} SET lease_owner='',lease_until=0 WHERE event_id=? AND acknowledged=0 "
-            "AND lease_owner=?",
-            (event_id, self.owner),
+            f"UPDATE {self.inbox} SET lease_owner=?,lease_until=? WHERE event_id IN ({markers}) "
+            "AND acknowledged=0 AND lease_owner=?",
+            (owner, until, *keys, self.owner),
         )
 
+    def release(self, event_id):
+        self.settle_delivery_leases([event_id], accepted=False)
+
     def extend_lease(self, event_id, seconds=90):
-        """延长当前实例已入队投递的租约，等待 worker 将消息保存到会话。"""
-        self.execute(
-            f"UPDATE {self.inbox} SET lease_until=? WHERE event_id=? AND acknowledged=0 AND lease_owner=?",
-            (time.time() + max(15, int(seconds)), event_id, self.owner),
-        )
+        self.settle_delivery_leases([event_id], accepted=True, seconds=seconds)
 
     def acknowledge(self, event_id):
         self._update_delivery(event_id, acknowledge=True)

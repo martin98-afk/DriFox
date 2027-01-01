@@ -1191,13 +1191,15 @@ def test_window_binding_tracks_retirement_and_service_replacement(fresh_registry
         get.assert_not_called()
 
         # 父会话关闭后窗口对象仍在，下一拍须取得同一窗口的新连接。
-        lifetime = object.__new__(services.Managers)
-        lifetime._holds = {}
+        lifetime = services.Managers(pool, Mock())
         lifetime.delivery = Mock()
+        lifetime.burst = Mock()
         lifetime.active = {"w1": (first, Mock())}
         first.cancel_all = Mock()
         get.return_value = second
         lifetime.drop("w1")
+        lifetime.delivery.stop.assert_called_once()
+        lifetime.burst.stop.assert_called_once()
         owner._sync_windows()
         assert owner.manager_for("w1") is second
         assert first.receivers(first.retired) == 0

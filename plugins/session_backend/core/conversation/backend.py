@@ -710,7 +710,8 @@ class ChatBackend:
         session_id = str(expected_session_id or "").strip()
         if not session_id:
             return False
-        from .subagent_quote import QUOTE_HOOK_EVENTS, public_delivery, public_mail_content
+        from .message_content import invalidate_consolidate_cache
+        from .subagent_quote import QUOTE_HOOK_EVENTS, is_pending_mail, public_delivery, public_mail_content
 
         # 批内仍是独立的隐藏消息，不能把问题拼成一封信，否则无法单独回答、去重或恢复。
         first = dict(text=text, event_id=event_id, hook_event=hook_event, subagent_mail=subagent_mail)
@@ -754,9 +755,6 @@ class ChatBackend:
                 return False
 
             existing = session.messages
-            from .message_content import invalidate_consolidate_cache
-            from .subagent_quote import is_pending_mail
-
             busy = self._internal_delivery_is_busy(session_id)
             previous = {
                 m["_delivery_id"]: m for m in existing
@@ -774,7 +772,7 @@ class ChatBackend:
                 self._internal_delivery_pending.difference_update(read)
                 for key in read:
                     del items[key]
-            retry = items.keys() & (previous.keys() | self._internal_delivery_pending)
+            retry = {key for key in items if key in previous or key in self._internal_delivery_pending}
             if retry:
                 # 接管上次排空之后到达或启动失败的占位。用户主动停止的消息留待下次真实输入。
                 deferred = retry if busy or reply_options is None else self.deferred_mail(session_id)

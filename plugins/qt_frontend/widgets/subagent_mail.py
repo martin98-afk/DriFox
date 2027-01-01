@@ -25,7 +25,8 @@ def update_mail_custom_block(card: Any, delivery_id: str, meta: dict) -> bool:
         return False
     if block["data"] != meta:
         block["data"] = dict(meta)
-        _refresh_mail(card, getattr(card, "_content_data", None) or card._pending_content, True)
+        # 同一轮可能连续答复多封提问。立即更新引用数据，按现有流式节拍合并重绘。
+        _refresh_mail(card, getattr(card, "_content_data", None) or card._pending_content, False)
     return True
 
 

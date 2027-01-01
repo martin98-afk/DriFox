@@ -1,10 +1,12 @@
 """十路子代理真实工具、父会话和桌面压测。仅模型使用本地固定响应。"""
 
 import argparse
+import ctypes
 import json
 import re
 import shutil
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -12,13 +14,15 @@ from pathlib import Path
 
 from tools.eol_guard import write_text_keep_eol as write
 
+PROFILE = False
 START = "十路协作检查"
 DONE = "十路结果及第七路复核均已收齐"
 WORKERS = [f"{i:02}" for i in range(1, 11)]
 
 
 class Burst:
-    def __init__(self):
+    def __init__(self, root):
+        self.root = root
         self.parents = 0
         self.answers = set()
         self.follow = False
@@ -45,16 +49,22 @@ class Burst:
 
         if START in body:
             self.parents += 1
+            write(self.root / "parents", str(self.parents))
             if self.parents == 1:
                 return calls("subagent", [(f"launch_{w}", dict(agent="build", task=f"WORK_{w}")) for w in WORKERS])
             pending = []
             for thread, turn, key, w in re.findall(
-                r"thread_id=([\w-]+), turn_id=([\w-]+)\)。请用 subagent_thread\(action=send, question_id=([\w-]+)\) 回答。\\nQUESTION_(\d\d)", body
+                r"thread_id=([\w-]+), turn_id=([\w-]+)\)。请用 subagent_thread\(action=send, question_id=([\w-]+)\) 回答。\\nQUESTION_(\d\d)",
+                body,
             ):
                 if w not in self.answers:
                     self.answers.add(w)
-                    pending.append((f"answer_{w}", dict(action="send", thread_id=thread, turn_id=turn,
-                                                        question_id=key, message=f"ANSWER_{w}")))
+                    pending.append(
+                        (
+                            f"answer_{w}",
+                            dict(action="send", thread_id=thread, turn_id=turn, question_id=key, message=f"ANSWER_{w}"),
+                        )
+                    )
             finals = set(re.findall(r"FINAL_(\d\d)", body))
             print("parent", self.parents, "answers", len(self.answers), "finals", len(finals), flush=True)
             if pending:
@@ -63,7 +73,9 @@ class Burst:
                 self.follow = True
                 thread = re.search(r"thread_id=([\w-]+), turn_id=[\w-]+\) \[finished\]\\nFINAL_07", body)
                 assert thread
-                return calls("subagent_thread", [("follow", dict(action="send", thread_id=thread[1], message="FOLLOW_07"))])
+                return calls(
+                    "subagent_thread", [("follow", dict(action="send", thread_id=thread[1], message="FOLLOW_07"))]
+                )
             handler.reply = DONE if "RECHECK_07" in body else "已记录当前进展，等待其他任务。"
             return None
         match = re.search(r"WORK_(\d\d)", body)
@@ -92,10 +104,13 @@ def scenario(project, root):
     from tools.verify_zero_stream import loopback
 
     shutil.copy2(__file__, root / "tools/verify_zero_scenario.py")
-    burst = Burst()
+    if PROFILE:
+        write(root / "profile-main", "1")
+    burst = Burst(root)
     with loopback(project, root, delegate=burst):
         yield
-    print("父模型业务请求", burst.parents)
+    if (root / "result.json").exists():
+        assert burst.parents == json.loads((root / "result.json").read_bytes())["parent_requests"]
 
 
 def drive(app, root):
@@ -109,6 +124,7 @@ def drive(app, root):
         if chat and getattr(chat, "_current_model_name", "") == "fake-llm" and (root / "data/connected").exists():
             break
         yield 100
+
     def cards():
         widgets = [chat.chat_layout.itemAt(i).widget() for i in range(chat.chat_layout.count())]
         return [c for c in widgets if getattr(c, "role", "") == "assistant"]
@@ -139,6 +155,31 @@ def drive(app, root):
         assert "restore_dom_s" in result, result
         yield 500
         assert not chat._is_streaming
+        saved = chat.backend.session_store.get_full_messages(sid)
+        assert len({m["_delivery_id"] for m in saved if m.get("_subagent_mail")}) == 31
+        expected = [m["_delivery_id"] for m in saved if m.get("_subagent_mail")]
+        projected = [
+            m["_quote_delivery_id"] for batch in chat._message_batch for m in batch if m.get("_subagent_quote")
+        ]
+        assert projected == expected, (len(projected), len(expected))
+        # 长会话只挂载邻近视口的卡片，滚到顶部后再验证首批引用。
+        scrollbar = chat.chat_scroll_area.verticalScrollBar()
+        # 翻页会为新加入的历史卡片保留原滚动位置，需逐页回到顶部。
+        for _ in range(100):
+            scrollbar.setValue(0)
+            yield 80
+            mounted = [
+                b["data"]["event_id"]
+                for c in cards()
+                for b in (c._content_data or c._pending_content or [])
+                if b.get("custom_type") == "subagent_mail"
+            ]
+            if expected[0] in mounted:
+                break
+        assert expected[0] in mounted, len(mounted)
+        result["restored_quotes"] = len(projected)
+        scrollbar.setValue(scrollbar.maximum())
+        yield 500
         windows["TabManagerWindow"].grab().save(str(root / "stage-restored.png"))
         write(root / "result.json", json.dumps(result))
         return
@@ -147,19 +188,44 @@ def drive(app, root):
     samples = []
     stop = threading.Event()
 
+    rusage = ctypes.CDLL("/usr/lib/libSystem.B.dylib").proc_pid_rusage if sys.platform == "darwin" else None
+    buf = ctypes.create_string_buffer(1024)
+    stacks = []
+    ticks = [time.monotonic()]
+
     def sample():
         while not stop.is_set():
-            rss = 0
+            row = dict(t=round(time.monotonic() - ticks[0], 3), main=0, servo=0, other=0, hosts=0)
             for p in [process, *process.children(recursive=True)]:
                 try:
-                    rss += p.memory_info().rss
+                    group = "main" if p == process else "servo" if "servo" in p.name().lower() else "other"
+                    if group == "servo":
+                        row["hosts"] += 1
+                    row[group] += p.memory_info().rss
+                    if rusage and rusage(p.pid, 4, buf) == 0:
+                        key = group + "_footprint"
+                        row[key] = row.get(key, 0) + ctypes.c_uint64.from_buffer(buf, 72).value
                 except psutil.NoSuchProcess:
                     pass
-            samples.append(round(rss / 2**20))
+            row["total"] = row["main"] + row["servo"] + row["other"]
+            samples.append({k: round(v / 2**20, 2) if k not in ("t", "hosts") else v for k, v in row.items()})
             stop.wait(0.25)
 
+    def profile():
+        while not stop.wait(0.005):
+            now = time.monotonic()
+            if now - ticks[-1] > 0.025:
+                frame = sys._current_frames().get(threading.main_thread().ident)
+                stack = []
+                while frame and len(stack) < 14:
+                    stack.append(f"{Path(frame.f_code.co_filename).name}:{frame.f_lineno}/{frame.f_code.co_name}")
+                    frame = frame.f_back
+                del frame
+                stacks.append([round(now - ticks[0], 3), round((now - ticks[-1]) * 1000), stack])
+
     threading.Thread(target=sample, daemon=True).start()
-    ticks = [time.monotonic()]
+    if (root / "profile-main").exists():
+        threading.Thread(target=profile, daemon=True).start()
     timer = QTimer()
     timer.timeout.connect(lambda: ticks.append(time.monotonic()))
     timer.start(20)
@@ -175,16 +241,19 @@ def drive(app, root):
         if time.monotonic() - ticks[0] > 65:
             raise TimeoutError(str(messages[-3:])[-1400:])
     elapsed = time.monotonic() - ticks[0]
-    timer.stop()
-    gaps = sorted((b - a) * 1000 for a, b in zip(ticks, ticks[1:]))
+    active_ticks = ticks.copy()
+    gaps = sorted((b - a) * 1000 for a, b in zip(active_ticks, active_ticks[1:]))
     db = next((root / "data").rglob("sessions.db"))
     conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)
     try:
         for _ in range(50):
-            counts = dict(conn.execute(
-                "SELECT kind,count(*) FROM plugin_system_subagent_parent_inbox "
-                "WHERE session_id=? AND acknowledged=1 GROUP BY kind", (sid,)
-            ))
+            counts = dict(
+                conn.execute(
+                    "SELECT kind,count(*) FROM plugin_system_subagent_parent_inbox "
+                    "WHERE session_id=? AND acknowledged=1 GROUP BY kind",
+                    (sid,),
+                )
+            )
             if counts == {"report": 10, "question": 10, "final": 11}:
                 break
             yield 100
@@ -192,8 +261,19 @@ def drive(app, root):
             raise AssertionError(counts)
     finally:
         conn.close()
-    yield 1000
+    while time.monotonic() - ticks[0] < elapsed + 10:
+        yield 100
+    timer.stop()
     stop.set()
+    active = [r for r in samples if r["t"] <= elapsed]
+    hosts = {}
+    from plugins.qt_frontend.widgets.servo_view import _ServoProcess
+
+    for host in tuple(_ServoProcess.instances):
+        view = next(host._live_views(), None)
+        if view is not None:
+            view.requestDebugStats(lambda stats, pid=host.processId(): hosts.update({pid: stats}))
+    yield 150
     saved = chat.backend.session_store.get_full_messages(sid)
     mail = [m for m in saved if m.get("_subagent_mail")]
     assert len({m["_delivery_id"] for m in mail}) == len(mail) == 31
@@ -201,12 +281,32 @@ def drive(app, root):
     assert sum(bool(m["_subagent_mail"].get("answered")) for m in mail) == 10
     assert any(DONE in str(m.get("content")) for m in saved)
     write(root / "burst-sid", sid)
-    quotes = [b for c in cards() for b in (c._content_data or c._pending_content or [])
-              if b.get("custom_type") == "subagent_mail"]
-    result = dict(elapsed_s=round(elapsed, 3), peak_rss_mib=max(samples), end_rss_mib=samples[-1],
-                  gap_p95_ms=round(gaps[int((len(gaps)-1)*0.95)], 2), gap_max_ms=round(max(gaps), 2),
-                  saved=len(mail), quotes=len(quotes), cards=len(cards()), gaps_over_50=sum(g > 50 for g in gaps),
-                  wakes=sum(bool(m["_subagent_mail"].get("starts_reply")) for m in mail))
+    quotes = [
+        b
+        for c in cards()
+        for b in (c._content_data or c._pending_content or [])
+        if b.get("custom_type") == "subagent_mail"
+    ]
+    result = dict(
+        elapsed_s=round(elapsed, 3),
+        peak_rss_mib=max(r["total"] for r in active),
+        end_rss_mib=samples[-1]["total"],
+        memory=samples,
+        long_ticks=[[round(b - ticks[0], 3), round((b - a) * 1000)] for a, b in zip(ticks, ticks[1:]) if b-a > 0.04],
+        stacks=stacks,
+        servo_stats=hosts,
+        parent_requests=int((root / "parents").read_text()),
+        gap_p95_ms=round(gaps[int((len(gaps) - 1) * 0.95)], 2),
+        gap_max_ms=round(max(gaps), 2),
+        saved=len(mail),
+        quotes=len(quotes),
+        cards=len(cards()),
+        gaps_over_50=sum(g > 50 for g in gaps),
+        wakes=sum(bool(m["_subagent_mail"].get("starts_reply")) for m in mail),
+    )
+    # 已挂载的引用应与落库的先后顺序一致，长会话只挂载其子集。
+    visible = [b["data"]["event_id"] for b in quotes]
+    assert visible and visible == [m["_delivery_id"] for m in mail if m["_delivery_id"] in visible]
     windows["TabManagerWindow"].grab().save(str(root / "stage-burst.png"))
     write(root / "result.json", json.dumps(result))
 
@@ -215,8 +315,18 @@ if __name__ == "__main__":
     from tools.verify_zero_reload import verify
 
     parser = argparse.ArgumentParser()
+    parser.add_argument("--profile", action="store_true", help="额外采样长心跳的主线程栈，仅用于定位")
     parser.add_argument("--application-root", type=Path)
     parser.add_argument("--artifacts", type=Path)
     args = parser.parse_args()
-    print(verify(args.artifacts, scenario=scenario, scenario_timeout=85, scenario_servo=True, scenario_restart=True,
-                 application_root=args.application_root))
+    PROFILE = args.profile
+    print(
+        verify(
+            args.artifacts,
+            scenario=scenario,
+            scenario_timeout=85,
+            scenario_servo=True,
+            scenario_restart=True,
+            application_root=args.application_root,
+        )
+    )

@@ -1542,3 +1542,74 @@ def test_active_turn_lookup_is_newest_first_and_does_not_read_executors():
         {"task_id": "one", "thread_id": "thread"},
     ]
     assert manager.get_running_tasks() == ["one", "other", "two"]
+
+
+def test_burst_lease_snapshot_cannot_steal_another_process_claim(store):
+    start(store)
+    keys = [store.publish("first", "report", str(i)) for i in range(3)]
+    before = store.deliveries("session")
+    rival = AgentThreadStore(store.db, "rival")
+    assert rival.claim(keys[1])
+    assert store.update_deliveries(before) == {keys[0], keys[2]}
+    assert not store.update_deliveries(before, acknowledge=set(keys))
+    store.settle_delivery_leases(keys, accepted=False)
+    assert [r["lease_owner"] for r in store.deliveries("session")] == ["", "rival", ""]
+
+
+def test_burst_claim_and_acknowledgement_are_batched(store, manager):
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
+
+    start(store)
+    keys = [store.publish("first", "report", str(i)) for i in range(10)]
+    current = SimpleNamespace(session_id="session", messages=[])
+    disk = {"session": {"messages": []}}
+    manager._current_session = lambda: current
+    manager._session_storage = lambda: disk
+    sent = []
+    manager.set_session_send(lambda text, **kw: sent.append(kw) or len(sent) > 1)
+    manager.deliver_parent_events()
+    assert all(not row["lease_owner"] for row in store.deliveries("session"))
+    sql = []
+    conn = DatabaseManager()._conn
+    conn.set_trace_callback(sql.append)
+    try:
+        manager.deliver_parent_events()
+        assert len(sent) == 2
+        assert [sent[-1]["event_id"], *(item["event_id"] for item in sent[-1]["subagent_batch"])] == keys
+        assert store.deliveries("session")
+        disk["session"]["messages"] = [
+            {"role": "user", "_delivery_id": key, "_hook_injected": True} for key in keys
+        ]
+        manager.deliver_parent_events()
+        assert not store.deliveries("session")
+        assert sql.count("COMMIT") == 3  # 领取、延长租约、读回确认各一次
+    finally:
+        conn.set_trace_callback(None)
+
+
+def test_mail_batches_preserve_order_across_size_limits_and_mixed_kinds(store, manager):
+    start(store)
+    keys = [store.publish("first", "report", str(i)) for i in range(17)]
+    large = "长" * 65537
+    keys.append(store.publish("first", "report", large))
+    keys.append(store.publish("first", "question", "需要复核吗"))
+    assert store.finish("first", "finished", "结束")
+    keys.append("final-first")
+    batches = []
+    saved = []
+
+    def send(text, **kwargs):
+        items = [dict(text=text, event_id=kwargs["event_id"]), *kwargs.get("subagent_batch", ())]
+        batches.append(items)
+        saved.extend({"role": "user", "_delivery_id": item["event_id"], "_hook_injected": True} for item in items)
+        return True
+
+    manager._current_session = lambda: SimpleNamespace(session_id="session", messages=saved)
+    manager._session_storage = lambda: {"session": {"messages": saved}}
+    manager.set_session_send(send)
+    for _ in range(5):
+        manager.deliver_parent_events()
+    assert [len(batch) for batch in batches] == [16, 1, 1, 2]
+    assert batches[2][0]["text"].endswith(large)
+    assert [item["event_id"] for batch in batches for item in batch] == keys
+    assert not store.deliveries("session")

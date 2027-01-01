@@ -29,7 +29,10 @@ class Managers:
             self.burst.start()
 
     def _mail_ready(self):
-        post_to_main(self._schedule_mail)
+        try:
+            post_to_main(self._schedule_mail)
+        except Exception:  # 通知已落库，主循环退出时不能把成功汇报改判为失败。
+            logger.debug("[system-subagent] 通知已保存，等待常规轮询")
 
     def _started(self, scope_id, *_):
         if scope_id in self.active and scope_id not in self._holds:

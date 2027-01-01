@@ -882,18 +882,20 @@ class SubAgentManager:
             live_ts = self._last_activity_ts(current.messages)
             if live_ts is not None and (activity_ts is None or live_ts > activity_ts):
                 activity_ts = live_ts
+        acknowledge = set()
+        hold = set()
         batch = []
         size = 0
         for event in pending:
             key = event["event_id"]
             if key in saved:
-                store.acknowledge(key)
+                acknowledge.add(key)
                 continue
             if key in live:
                 if getattr(current, "is_temp", False) is True:
-                    store.acknowledge(key)
+                    acknowledge.add(key)
                 else:
-                    store.hold_live(key)
+                    hold.add(key)
                     # 繁忙时由工作线程保存。空闲时若仍只有内存记录，补存一次整个会话，
                     # 后续心跳以实际读回的投递号确认。查询工具读到的最终结果不重复发送。
                     if callable(persist) and not self._engine_busy(sid):
@@ -902,14 +904,13 @@ class SubAgentManager:
                 continue
             if key in deferred:
                 # 用户停止或策略限额留下的信仍有效，等下次真实请求读取，避免反复抢租约。
-                store.hold_live(key)
+                hold.add(key)
                 continue
             if key in waiting:
                 # 预写占位不是 worker 的阅读回执。忙时继续等，空闲时可立即重新调度。
                 if self._engine_busy(sid):
-                    store.hold_live(key)
+                    hold.add(key)
                     continue
-                store.release(key)
             elif self._suppress_delivery(event, activity_ts, sid):
                 # 历史/失败终态不作为新消息补发：开新轮会打断用户且浪费模型调用。
                 # 结果仍可在子代理面板与会话卡查看，收件箱只需标记已读。
@@ -917,17 +918,34 @@ class SubAgentManager:
                     f"[SubAgentManager] 跳过终态补投 {key} terminal={event.get('terminal')} "
                     f"created_ts={event.get('created_ts')} activity_ts={activity_ts}"
                 )
-                store.acknowledge(key)
+                acknowledge.add(key)
                 continue
             # 同一父会话的一批来信只唤醒一次。限制单次主循环工作量，超长单封仍完整投递。
             envelope, text, hook_event = build_subagent_inbox_delivery(event, label=self._preset_label(event["agent"]))
             if batch and size + len(text) > 65536:
                 break
-            if store.claim(key):
-                batch.append(dict(text=text, event_id=key, hook_event=hook_event, subagent_mail=envelope))
-                size += len(text)
-                if len(batch) >= 16:
-                    break
+            batch.append(dict(text=text, event_id=key, hook_event=hook_event, subagent_mail=envelope))
+            size += len(text)
+            if len(batch) >= 16:
+                break
+
+        keys = [item["event_id"] for item in batch]
+        if hasattr(store, "update_deliveries"):
+            selected = acknowledge | hold | set(keys)
+            changed = store.update_deliveries(
+                [row for row in pending if row["event_id"] in selected],
+                acknowledge=acknowledge, hold=hold, retry=waiting - hold,
+            )
+        else:
+            # 热重载期间旧服务仍可能持有单条投递接口。
+            for key in acknowledge:
+                store.acknowledge(key)
+            for key in hold:
+                store.hold_live(key)
+            for key in waiting.intersection(keys):
+                store.release(key)
+            changed = {key for key in keys if store.claim(key)}
+        batch = [item for item in batch if item["event_id"] in changed]
         if batch:
             send = self._get_session_send()
             accepted = False
@@ -941,11 +959,12 @@ class SubAgentManager:
                     ))
                 except Exception as exc:  # noqa: BLE001 - 通知留在收件箱重试
                     logger.warning(f"[SubAgentManager] 父会话通知入队失败，保留待重试 {sid}: {exc}")
-            for item in batch:
-                if accepted:
-                    store.extend_lease(item["event_id"])
-                else:
-                    store.release(item["event_id"])
+            if hasattr(store, "settle_delivery_leases"):
+                store.settle_delivery_leases([item["event_id"] for item in batch], accepted=accepted)
+            else:
+                settle = store.extend_lease if accepted else store.release
+                for item in batch:
+                    settle(item["event_id"])
         # 本轮刚确认的记录下一轮自然消失。只要还在投递或等保存，就保留当前服务实例。
         return any(event["event_id"] not in deferred for event in pending)
 
