@@ -168,6 +168,7 @@
       "exports": {
         "host": {
           "tool": [
+            "service.qt_frontend:timer_scheduler",
             "service.qt_frontend:desktop_inspect",
             "service.qt_frontend:desktop_configure",
             "service.qt_frontend:live_preview",

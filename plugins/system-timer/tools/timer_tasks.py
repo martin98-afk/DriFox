@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """system-timer 定时任务工具：create / list / cancel。
 
-调度器单例由 ui 组件（register_ui）在主线程创建；本模块只经
-sys.modules["ui_plugin_system_timer"] 解析单例引用（tools 与 ui 是两个
-独立加载的模块，唯一共享面）。impl 跑在 worker 线程，只允许加锁写任务表，
-严禁触碰任何 Qt 对象（QTimer 属 scheduler.start/stop，仅主线程调用）。
+调度器由桌面 UI 组件在主线程维护。后端工具通过宿主能力读写任务；
+同进程运行时兼容原来的本地调度器。工具本身不操作 Qt 对象。
 """
 
 import math
+from functools import partial
+from types import SimpleNamespace
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
@@ -15,6 +15,7 @@ from drifox_zero.sdk import ToolResult
 
 # ui 组件在宿主里的注册模块名（ui_plugin_registry.load_plugin 命名规则）
 _UI_MODULE = "ui_plugin_system_timer"
+_SCHEDULER_CAP = "service.qt_frontend:timer_scheduler"
 
 # 可订阅事件：与 ui/scheduler.py 的 EVENT_NAMES 保持一致（backend 真实转发集）
 _EVENT_NAMES = (
@@ -198,17 +199,31 @@ def _timer_impl(tool_ctx, **kwargs) -> ToolResult:
     if action not in ("create", "list", "cancel"):
         return ToolResult(False, error=f"未知 action：{action or '(空)'}，可用值 create/list/cancel")
 
-    scheduler = _resolve_scheduler()
-    if scheduler is None:
-        return ToolResult(False, error="定时调度器未就绪（ui 组件未加载或已停用）")
-
-    if not _session_id_of(tool_ctx):
+    session_id = _session_id_of(tool_ctx)
+    if not session_id:
         return ToolResult(False, error="拿不到当前会话 session_id，无法管理定时任务")
-    if action == "create":
-        return _create(scheduler, tool_ctx, kwargs)
-    if action == "list":
-        return _list(scheduler, tool_ctx)
-    return _cancel(scheduler, tool_ctx, kwargs)
+    try:
+        pool = tool_ctx.get("capabilities") or {}
+        remote = pool.get(_SCHEDULER_CAP)
+        if callable(remote):
+            scheduler = SimpleNamespace(
+                add_task=partial(remote, "add_task"),
+                add_event_task=partial(remote, "add_event_task"),
+                resolve_watch=lambda watch, sid: remote("resolve_watch", watch=watch, session_id=sid),
+                list_tasks=partial(remote, "list_tasks", session_id=session_id),
+                cancel=partial(remote, "cancel"),
+            )
+        else:
+            scheduler = _resolve_scheduler()
+        if scheduler is None:
+            return ToolResult(False, error="定时调度器不可用（当前宿主未运行系统定时任务）")
+        if action == "create":
+            return _create(scheduler, tool_ctx, kwargs)
+        if action == "list":
+            return _list(scheduler, tool_ctx)
+        return _cancel(scheduler, tool_ctx, kwargs)
+    except (RuntimeError, ValueError, OSError) as exc:
+        return ToolResult(False, error=f"定时调度器调用失败：{exc}")
 
 
 def _create(scheduler, tool_ctx, kwargs: dict) -> ToolResult:

@@ -21,6 +21,7 @@
         "ui": true
     },
     "capabilities": [
+        "service.qt_frontend:timer_scheduler",
         "session.send",
         "session.lifecycle",
         "team.read"
