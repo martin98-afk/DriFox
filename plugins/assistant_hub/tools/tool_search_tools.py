@@ -515,6 +515,28 @@ def _mcp_server_of(name: str) -> str:
     return name.split("__", 2)[1] if name.startswith("mcp__") else "mcp"
 
 
+def _entry_hints(entries, denied):
+    """只从本次已过滤的目录生成入口提示。不要读取技能正文、配置或发起连接。"""
+    names = {entry.name for entry in entries}
+    hints = []
+    if "plugin_workspace" in names:
+        hints.append("插件与 UI 用 plugin_workspace，原窗口换肤用 surface，卡片用 native，独立前端用 frontend")
+    if "plugin_inspect" in names:
+        hints.append("插件运行状态和依赖用 plugin_inspect")
+    if "manage_skill" in names:
+        hints.append("查技能和自建指引用 manage_skill")
+    if "skill" in names:
+        hints.append("加载技能用 skill")
+    if "manage_capabilities" in names:
+        kinds = "常用技能、" if "skill" in names else ""
+        hints.append(f"{kinds}常驻工具和钩子用 manage_capabilities")
+    if "mcp_manage" in names and "mcp" not in denied:
+        hints.append("MCP 状态及临时连接用 mcp_manage")
+    if not hints:
+        return ""
+    return "\n当前会话入口（按需查询参数，执行仍按权限检查）\n" + "\n".join(f"- {hint}" for hint in hints)
+
+
 def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1, in_team=False, allow=None) -> str:
     """mode=list：列出全部可用工具名录（分组 + 名称 + 一句话描述，不含参数）。"""
     api = _tool_api("read")
@@ -532,6 +554,9 @@ def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1
     start = (page - 1) * _LIST_GROUP_THRESHOLD
     end = start + _LIST_GROUP_THRESHOLD
     header = f"共 {total} 个可用工具（名录；完整定义用 tool_search 的 tool_names 获取）："
+
+    if not group and page == 1:
+        header += _entry_hints(entries, denied)
 
     # 超量降级：只列分组名 + 计数，成员靠按分组名搜索找回
     if total > _LIST_GROUP_THRESHOLD and not group:
@@ -869,7 +894,7 @@ _SCHEMA = {
         "name": _SELF_NAME,
         "description": (
             "缺定义时按用途查 queries 或批量查 tool_names。按需工具拿到参数后用 tool_execute。"
-            "DriFox 用法查 drifox-help。"
+            "问当前能做什么用 mode=list，具体任务用 discover。工具未预载先查再判断。DriFox 用法查 drifox-help。"
         ),
         "parameters": {
             "type": "object",
@@ -877,7 +902,7 @@ _SCHEMA = {
                 "mode": {
                     "type": "string",
                     "enum": ["search", "discover", "list"],
-                    "description": "默认 search，discover 按步骤检索，list 列目录",
+                    "description": "默认 search，discover 按任务找工具、技能、MCP 和子代理，list 看当前入口和分组",
                 },
                 "queries": {
                     "type": "array",

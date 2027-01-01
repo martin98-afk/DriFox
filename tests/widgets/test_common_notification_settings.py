@@ -272,7 +272,7 @@ def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch):
     card.commonWebSection = Mock()
     card.window = lambda: None
     monkeypatch.setattr(InfoBar, "error", Mock())
-    monkeypatch.setattr(llm_settings_card, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(llm_settings_card, "sys", SimpleNamespace(platform="unsupported"))
     for key in ("auto_start", "lock_screen_remote"):
         card._write_common_value(key, "true")
         card.commonWebSection.push_value.assert_called_with(key, False)
@@ -367,10 +367,11 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
 
     visual_checked = """return document.querySelector('[data-key="visual_preference"]').getAttribute('aria-checked')"""
     assert js(visual_checked) == "true"
-    assert js("return document.querySelectorAll('button.switch').length") == 10
-    if sys.platform != "win32":
-        assert js("return document.querySelectorAll('button.switch:disabled').length") == 2
+    assert js("return document.querySelectorAll('button.switch').length") == 11
+    expected_disabled = 0 if sys.platform in ("win32", "darwin", "linux") else 2
+    assert js("return document.querySelectorAll('button.switch:disabled').length") == expected_disabled
     for key in (
+        "window_always_on_top",
         "notify_skip_focused",
         "notify_enabled",
         "crash_notify",
@@ -407,6 +408,13 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
         item = getattr(cfg, attr)
         assert on_disk[item.group][item.name] == item.value
     assert js(visual_checked) == "false"
+    from plugins.qt_frontend.widgets.cards.settings.personal_account_row import _PersonalMorePopup
+
+    topmost = """return document.querySelector('[data-key="window_always_on_top"]').getAttribute('aria-checked')"""
+    assert js(topmost) == "true"
+    _PersonalMorePopup._on_topmost_toggled(SimpleNamespace(_cfg=cfg), False)
+    qtbot.waitUntil(lambda: js(topmost) == "false")
+    assert not json.loads(cfg.file.read_bytes())["UI"]["WindowAlwaysOnTop"]
     cfg.llm_visual_preference.value = True
     qtbot.waitUntil(lambda: js(visual_checked) == "true")
     cfg.llm_agent_runtime.value = "builtin"

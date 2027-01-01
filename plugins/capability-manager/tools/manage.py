@@ -10,7 +10,8 @@ _SCHEMA = {
             "DriFox AI 接管。用户要加提醒或钩子时直接调用本工具 save，自动创建全局配置并热加载。"
             "无需查项目、目录、源码或手写文件。结束时提醒用 kind=hook,event=Stop,name=英文短名,body=提醒指令。"
             "修改时 list 查 ID，再 save、check 试匹配。可 enable/disable、remove 自有提示钩子。"
-            "脚本、HTTP、用户规则只提交草稿。按用户要求用 pin/unpin 调整常用项。MCP 用 mcp_manage。告知用户变更和范围。"
+            "脚本、HTTP、用户规则只提交草稿。常用技能用 kind=skill，常驻工具用 kind=tool。"
+            "list 查常用技能可用 name 精确筛选。pin 加入，unpin 只移出 AI 添加的项，新对话生效。MCP 用 mcp_manage。"
         ),
         "parameters": {
             "type": "object",
@@ -60,7 +61,7 @@ def register(registry):
         icon="工具",
         cn_name="AI 接管",
         group="能力管理",
-        description="管理常用工具、技能及自动化钩子，可设置每轮结束时提醒",
+        description="收藏或移出常用技能、固定常驻工具、管理自动化钩子和每轮结束提醒",
         aliases=["ManageCapabilities"],
         metadata={"permission_arg": "action"},
     )

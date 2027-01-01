@@ -257,7 +257,8 @@ class LLMAPIService:
             result = get_lock_screen_remote_manager().enable(
                 lock_now=lock_now, keep_display_on=keep_display_on
             )
-            return {"success": True, "status": result}
+            success = result["enabled"] and (not lock_now or result["lock_requested"])
+            return {"success": bool(success), "status": result}
 
         @self.app.post("/system/lock-remote/disable")
         async def lock_remote_disable():

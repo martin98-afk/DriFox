@@ -499,7 +499,7 @@ def main(*, runtime, instance="Drifox"):
         _setup_early_forensics()
         _mark("early_forensics(fallback)")
 
-        # 同步开机自启注册表状态
+        # 同步本机登录启动项状态
         try:
             from .dependencies import startup_manager
 
@@ -508,7 +508,7 @@ def main(*, runtime, instance="Drifox"):
             logger.exception("[DeferredStartup] sync_auto_start_from_config 失败")
 
         # 电源请求属于整个进程。重启恢复偏好，关单个会话窗口不解除其他会话的请求。
-        if sys.platform == "win32":
+        if sys.platform in ("win32", "darwin", "linux"):
             try:
                 from .dependencies import lock_screen_remote
                 from .dependencies import base_settings

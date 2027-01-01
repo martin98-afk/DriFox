@@ -1187,25 +1187,8 @@ class _PersonalMorePopup(QWidget):
         theme_mode.set_mode(mode)
 
     def _on_topmost_toggled(self, checked: bool):
-        """窗口置顶开关切换
-
-        统一走 _apply_window_topmost：macOS 走软置顶（不加
-        WindowStaysOnTopHint，避免最小化按钮被系统丢弃），其他平台
-        加/摘 WS_EX_TOPMOST hint。
-
-        注意：self.window() 返回的是 popup 自身（Qt.Popup 自带 Window 标志），
-        必须通过 _account_row 的父链才能获取真正的应用顶层窗口（TabManagerWindow / OpenAIChatToolWindow）
-        """
-        self._cfg.window_always_on_top.value = checked
-        self._cfg.save()
-
-        window = self._account_row.window() if self._account_row else None
-        if not window:
-            return
-
-        from ...tab_manager_window import _apply_window_topmost
-
-        _apply_window_topmost(window)
+        """与系统设置共用配置，由主窗口监听并应用。"""
+        self._cfg.set(self._cfg.window_always_on_top, checked, save=True)
 
     # ── 自绘柔和阴影（画在卡片下层的透明边距内）──
 

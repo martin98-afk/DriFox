@@ -3,7 +3,7 @@ name: plugin-creator
 description: "新建、修改、调试或发布可安装的 DriFox 插件。覆盖工具与按需发现、会话事件和交接、命令、技能、钩子、模型、网关、MCP、主题、启动动画等。完整 UI 插件由本技能负责骨架、清单、能力和验证，界面部分交给 ui-plugin-creator。安装版内直接使用 plugin_workspace，无需源码或开发环境。"
 license: GPL-3.0-or-later
 metadata:
-  short-description: "开发、调试、发布 DriFox 插件，界面搭配 ui-plugin-creator。"
+  short-description: "用 plugin_workspace 开发和调试 DriFox 插件。安装版可直接建草稿、查接口、检查和试运行。"
   compatibility: "DriFox 内置插件制作工具和随包公开接口"
 allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, question
 ---

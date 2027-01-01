@@ -398,16 +398,25 @@ class EmptyStateWidget(QWidget):
         return QSize(0, 0)
 
 
+def _sync_mac_window_level(window, enabled: bool, state) -> None:
+    """失焦时浮在普通窗口之上，回到前台恢复正常层级，保留最小化和弹窗行为。"""
+    if QApplication.platformName() != "cocoa" or not window.isVisible():
+        return
+    try:
+        import Cocoa
+        from qframelesswindow.utils.mac_utils import getNSWindow
+
+        native = getNSWindow(int(window.winId()))
+        floating = enabled and state != Qt.ApplicationActive and not window.isMinimized() and not window.isFullScreen()
+        level = Cocoa.NSFloatingWindowLevel if floating else Cocoa.NSNormalWindowLevel
+        if native.level() != level:
+            native.setLevel_(level)
+    except Exception as exc:
+        logger.warning(f"[Topmost] macOS 窗口层级更新失败: {exc}")
+
+
 def _apply_window_topmost(window):
-    """应用窗口置顶配置（Settings.window_always_on_top）到指定窗口
-
-    - Windows/Linux：WindowStaysOnTopHint（WS_EX_TOPMOST，与最小化兼容）
-    - macOS：软置顶——不加 hint。Qt 会把 StaysOnTopHint 顶层窗口提到
-      NSStatusWindowLevel(8)，而 macOS WindowServer 对非 normal 层级窗口
-      丢弃标题栏最小化点击（黄按钮无反应，系统层限制无法绕过）。
-      改为仅抬升窗口；持续置顶由 TabManagerWindow 监听应用激活补抬升。
-    """
-
+    """macOS 避开会干扰最小化的 Qt 置顶标志，其他平台交由窗口管理器。"""
     enabled = base_settings().window_always_on_top.value
 
     # macOS 即使开启置顶也要摘除旧的原生 hint，恢复系统最小化按钮。
@@ -421,8 +430,8 @@ def _apply_window_topmost(window):
             window.show()
             window.raise_()
             window.activateWindow()
-    if _IS_MAC and enabled and not window.isMinimized():
-        window.raise_()
+    if _IS_MAC:
+        _sync_mac_window_level(window, enabled, QApplication.applicationState())
 
 
 def _overlay_card_ids(registry) -> frozenset[str]:
@@ -1855,8 +1864,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self.setObjectName("tabManagerWindow")
         self.setMinimumSize(600, 450)
         self.setAttribute(Qt.WA_DeleteOnClose, False)
-        # 注：macOS 置顶与最小化互斥（WindowStaysOnTopHint → NSStatusWindowLevel
-        # 会丢标题栏最小化点击），置顶统一走 _apply_window_topmost 的软置顶分支
         # 无边框窗口：显式 Qt.Window 顶级窗口标志（WS_OVERLAPPEDWINDOW 样式基础）——
         # 若缺省（Qt.Widget → WS_POPUP），系统级 Aero Snap（拖到屏幕边缘填充）与
         # NCHITTEST 边缘 resize 全部失效；随后 updateFrameless() 重新叠加
@@ -4512,7 +4519,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         _app_inst = QApplication.instance()
         if _app_inst is not None:
             _app_inst.applicationStateChanged.connect(self._on_application_focus_changed)
-        # macOS 软置顶：应用激活时补抬升（详见 _on_app_state_changed）
+        # 系统设置和个人菜单修改同一个配置项，所有主窗口同步应用。
+        from ..dispatch import watch_setting
+
+        watch_setting(base_settings().window_always_on_top, self._on_topmost_changed)
         if _IS_MAC and _app_inst is not None:
             _app_inst.applicationStateChanged.connect(self._on_app_state_changed)
 
@@ -8403,6 +8413,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # macOS：close→show 循环后修复标题栏错位（见 _refresh_mac_fullsize_content）
         if _IS_MAC and QApplication.platformName() == "cocoa":
             self._refresh_mac_fullsize_content()
+            self._on_app_state_changed(QApplication.applicationState())
         self._trace_mac_titlebar_state("main.show_event.after_refresh")
         # [T30] 窗口重新显示可见性恢复点：补刷隐藏期置脏的顶层容器
         self._refresh_theme_dirty_frames()
@@ -9094,19 +9105,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception as e:
             logger.debug(f"[TabManagerWindow] 同步主题音乐焦点状态失败: {e}")
 
+    def _on_topmost_changed(self, item):
+        _apply_window_topmost(self)
+
     def _on_app_state_changed(self, state):
-        """macOS 软置顶：应用激活时若开启置顶配置则抬升主窗口
-
-        替代 WindowStaysOnTopHint（mac 上该 hint 会把窗口提到
-        NSStatusWindowLevel，导致标题栏最小化点击被系统丢弃）。
-        """
-
-        if state != Qt.ApplicationActive:
-            return
-        if not base_settings().window_always_on_top.value:
-            return
-        if not self.isMinimized():
-            self.raise_()
+        if base_settings().window_always_on_top.value:
+            _sync_mac_window_level(self, True, state)
 
     def eventFilter(self, obj, event):
         """对话区 wrapper Resize → 动态调整左右 margins 实现限宽居中

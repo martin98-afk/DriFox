@@ -93,7 +93,13 @@ def _apply(cfg, req, denied):
                 ],
             )
         if kind in ("", "skill"):
-            section("常用技能", [] if "skill" in denied else cfg.llm_enabled_skills.value or [])
+            skills = [] if "skill" in denied else [
+                n for n in cfg.llm_enabled_skills.value or [] if n not in denied and (not name or n == name)
+            ]
+            section("常用技能", skills)
+            result["本页可由 AI 移出的技能"] = [
+                n for n in result["常用技能"] if state.get(f"skill:{n}") == "pinned"
+            ]
         if kind in ("", "hook"):
             section("自定义钩子", _hook_inventory(state, name))
             result["钩子操作"] = (

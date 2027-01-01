@@ -1417,6 +1417,10 @@ def _write_switch(cfg, item, raw: str) -> bool:
     return value
 
 
+def _supports_system_settings() -> bool:
+    return sys.platform in ("win32", "darwin", "linux")
+
+
 def _switch_row(key: str, title: str, desc: str, *, disabled: bool | None = None) -> dict:
     row: dict = {"type": "switch", "key": key, "title": title, "desc": desc}
     if disabled is not None:
@@ -2606,8 +2610,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         },
         "common": {
             "workspaces_dir": ("项目与工作区", "默认项目目录", "工作目录 工作区路径 项目路径 项目文件夹 默认文件夹"),
-            "lock_screen_remote": ("启动与运行", "锁屏远程", ""),
-            "auto_start": ("启动与运行", "开机自启", "开机启动 开机自动启动"),
+            "lock_screen_remote": ("启动与运行", "锁屏远程", "保持唤醒 防休眠 屏幕常亮"),
+            "auto_start": ("启动与运行", "开机自启", "开机启动 开机自动启动 登录启动"),
+            "window_always_on_top": ("启动与运行", "窗口置顶", "始终置顶 最前端 悬浮"),
             "single_instance": ("启动与运行", "单实例限制", ""),
             "remember_desktop_state": ("启动与运行", "状态记忆", "恢复窗口 位置 大小 侧边栏 工作台 最后会话 重启"),
             "message_identity": ("消息与输入", "消息身份行", ""),
@@ -3354,6 +3359,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     _COMMON_ITEMS = {
         "lock_screen_remote": "lock_screen_remote_enabled",
         "auto_start": "auto_start",
+        "window_always_on_top": "window_always_on_top",
         "single_instance": "enable_single_instance",
         "remember_desktop_state": "remember_desktop_state",
         "message_identity": "ui_message_identity",
@@ -3389,7 +3395,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         from ....utils.notification_sounds import NOTIFICATION_SOUNDS
 
-        windows = sys.platform == "win32"
+        supported = _supports_system_settings()
+        wake_hint = (
+            "运行时请求保持系统唤醒，屏幕常亮取决于桌面环境（需要 systemd-inhibit）"
+            if sys.platform == "linux" else "运行时请求保持系统唤醒和屏幕常亮，不会主动锁屏"
+        )
         isolated = bool(os.environ.get("DRIFOX_DATA_DIR"))
         # 旧进程可先热更新界面，新增的系统配置项要到下次进程启动才会注册。
         memory_available = hasattr(self.cfg, "remember_desktop_state")
@@ -3422,16 +3432,20 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                             _switch_row(
                                 "lock_screen_remote",
                                 "锁屏远程",
-                                "运行期间保持系统唤醒、屏幕常亮"
-                                if windows
-                                else "保持系统唤醒和屏幕常亮，仅支持 Windows",
-                                disabled=not windows,
+                                wake_hint if supported else "当前平台不支持保持唤醒",
+                                disabled=not supported,
                             ),
                             _switch_row(
                                 "auto_start",
                                 "开机自启",
-                                "系统启动时自动运行 DriFox" if windows else "当前仅支持 Windows",
-                                disabled=not windows,
+                                "登录桌面后自动运行 DriFox" if supported else "当前平台不支持登录自启",
+                                disabled=not supported,
+                            ),
+                            _switch_row(
+                                "window_always_on_top",
+                                "窗口置顶",
+                                "让主窗口保持在其他普通窗口上方，实际效果取决于窗口管理器"
+                                if sys.platform == "linux" else "让主窗口保持在其他普通窗口上方",
                             ),
                             _switch_row("single_instance", "单实例限制", "开启后只允许一个 DriFox 实例，重启生效"),
                             _switch_row(
@@ -3531,8 +3545,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         # 只推送变更字段，避免旧快照覆盖 Web 页上快速连点的其他开关。
         for key, attr in self._COMMON_ITEMS.items():
             if item is getattr(self.cfg, attr, None):
-                unsupported = sys.platform != "win32" and key in ("auto_start", "lock_screen_remote")
-                self._sync_common_value(key, self._common_values()[key] if key == "agent_runtime" else (False if unsupported else item.value))
+                value = self._common_values()[key] if key == "agent_runtime" else item.value
+                if not _supports_system_settings() and key in ("auto_start", "lock_screen_remote"):
+                    value = False
+                self._sync_common_value(key, value)
                 return
         self._sync_common_value("workspaces_dir", self._common_values()["workspaces_dir"])
 
@@ -3551,7 +3567,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         from ....dependencies import agent_runtimes
         values["agent_runtime"] = agent_runtimes.normalize_id(values["agent_runtime"], global_choice=True)
         values["workspaces_dir"] = str(base_paths.get_default_workspaces_dir(override))
-        if sys.platform != "win32":
+        if not _supports_system_settings():
             values.update(lock_screen_remote=False, auto_start=False)
         return values
 
@@ -3567,7 +3583,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 self._sync_common_value(key, self._common_values()[key])
                 return
         if not item.validator.validate(value) or (
-            sys.platform != "win32" and key in ("auto_start", "lock_screen_remote")
+            not _supports_system_settings() and key in ("auto_start", "lock_screen_remote")
         ):
             self._sync_common_value(key, self._common_values()[key])
             return
@@ -6579,6 +6595,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         mgr = lock_screen_remote.get_lock_screen_remote_manager()
         if enabled:
             if not mgr.enable(lock_now=False, keep_display_on=True)["enabled"]:
+                if sys.platform == "linux":
+                    raise RuntimeError("无法保持唤醒，请检查 systemd-inhibit 和登录会话权限。")
                 raise RuntimeError("系统未接受保持唤醒请求，请检查电源设置。")
         else:
             mgr.disable()
