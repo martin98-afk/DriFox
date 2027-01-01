@@ -68,7 +68,19 @@ def project_tools(
             direct |= _TEAM
     else:
         return list(schemas)
-    return [s for s in schemas if s["function"]["name"] in direct]
+    visible = [s for s in schemas if s["function"]["name"] in direct]
+    # 仅在本次授权的工具集中说明桌面配置入口，避免与项目文件搜索混淆。不改变注册表或其他会话。
+    if "drifox_settings" in names and "drifox_settings" not in direct:
+        for i, schema in enumerate(visible):
+            fn = schema["function"]
+            if fn["name"] == "tool_search":
+                hint = (
+                    "DriFox 桌面设置与插件配置先用 tool_names=['drifox_settings'] 获取定义。"
+                    "供应商和模型配置由它的 scope=models 统一列出。只有明确查项目文件时才用文件工具。"
+                )
+                visible[i] = dict(schema, function=dict(fn, description=hint + fn.get("description", "")))
+                break
+    return visible
 
 
 def fit_tool_budget(

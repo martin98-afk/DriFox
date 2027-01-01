@@ -958,7 +958,6 @@ _SCHEMA = {
         "description": (
             "缺定义时按用途查 queries 或批量查 tool_names。按需工具拿到参数后用 tool_execute。"
             "问当前能做什么用 mode=list，具体任务用 discover。工具未预载先查再判断。DriFox 用法查 drifox-help。"
-            "查软件、插件设置或供应商与模型配置时，优先检索桌面设置工具，无需搜索本地文件。"
         ),
         "parameters": {
             "type": "object",

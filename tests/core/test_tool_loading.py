@@ -125,6 +125,15 @@ def test_search_schema_does_not_include_deferred_descriptions():
     assert desc == "原文"
 
 
+def test_only_authorized_deferred_settings_are_described_in_the_search_entry():
+    schemas = _schemas("tool_search", "tool_execute", "read", "drifox_settings")
+    before = deepcopy(schemas)
+    result = project_tools(schemas, _config())
+    assert len(result) == 3 and "drifox_settings" in result[0]["function"]["description"]
+    assert project_tools(schemas[:-1], _config())[0]["function"]["description"] == "原文"
+    assert schemas == before
+
+
 def test_large_catalog_keeps_the_same_initial_snapshot():
     def snapshot(count):
         schemas = _schemas("tool_search", "tool_execute", "mcp_manage", *(f"extra{i:06d}" for i in range(count)))

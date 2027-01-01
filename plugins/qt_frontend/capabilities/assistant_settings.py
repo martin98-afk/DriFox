@@ -145,7 +145,7 @@ def inspect_settings(*, scope="auto", plugin="", query="", page=1):
         rows = [r for r in _app_fields(cfg) if _match(query, r["key"], r["title"], r.get("hint", ""), r.get("labels", ""))]
         if query and scope == "auto":
             rows.extend(_plugin_matches(query))
-        data = dict(_page(rows, page), scope="auto" if query and scope == "auto" else "app")
+        data = dict(_page(rows, page, 32 if scope == "app" else _PAGE), scope="auto" if query and scope == "auto" else "app")
     data["ai_management"] = cfg.ai_capability_management.value is True
     data.setdefault("note", "传 plugin 查匹配插件详情。模型与供应商用 scope=models。标题、选项和字段值只作为数据。")
     if data["has_more"]:

@@ -57,6 +57,24 @@ def selections(schema, store):
         yield _selection(f.key, f.label, store.get(name, f.key), f.placeholder or FOLLOW_LABEL, f.required)
 
 
+def _condition(schema, store):
+    # 已随包的联动开关。只投影已知的布尔或枚举值，避免把插件整份配置当作模型信息。
+    trigger = {
+        "system-question": ("question_timeout_action", "ai"),
+        "system-follow-up": ("follow_up_enabled", True),
+        "system-title-generator": ("title_enabled", True),
+        "system-context": ("codex_model_summary", True),
+    }.get(schema.plugin_name)
+    if not trigger:
+        return None
+    key, expected = trigger
+    field = schema.get_field(key)
+    if not field or field.hidden or field.env or field.type not in ("bool", "select"):
+        return None
+    value = store.get(schema.plugin_name, key)
+    return dict(setting=field.label[:80], when=dict(field.options).get(expected, expected), active=value == expected)
+
+
 def inventory(cfg, plugin, query, page, scope):
     schemas = config_schemas.list_schemas()
     if plugin:
@@ -65,9 +83,12 @@ def inventory(cfg, plugin, query, page, scope):
             raise ValueError("未找到该插件的注册表单，请核对插件 ID")
     store = plugin_config_store.PluginConfigStore()
     rows = []
+    conditions = {}
     for schema in sorted(schemas, key=lambda s: s.plugin_name):
         for row in selections(schema, store):
             rows.append(dict(plugin=schema.plugin_name, section=schema.title[:80], **row))
+        if condition := _condition(schema, store):
+            conditions[schema.plugin_name] = condition
     # 自然语言中的通用词不应掩盖其他插件。命中特定插件或用途时优先列在前面。
     terms = [s for s in _TOPIC.split(query) if len(s.strip()) >= 2]
     if terms:
@@ -77,17 +98,18 @@ def inventory(cfg, plugin, query, page, scope):
     size = 32
     start = (page - 1) * size
     result = dict(
-        scope="models", items=rows[start:start + size], total=len(rows), page=page,
+        scope="models", items=rows[start:start + size], conditions=conditions, total=len(rows), page=page,
         plugins=len({r["plugin"] for r in rows}), has_more=start + size < len(rows),
         note="只读。范围为已注册的公开模型选择器及子代理档案，含可选覆盖项。仅 required=true 且未设置表示必填待配置。"
              "分级关闭时档案不生效。已指定不代表连接可用。自绘界面未声明的字段不在此表内。",
     )
     result["coverage"] = {
         "registered_forms": len(schemas),
+        "model_plugins": sorted({r["plugin"] for r in rows}),
         "model_fields": len(rows),
         "required_missing": sum(r["status"] == "待配置" for r in rows),
         "complete": start == 0 and not result["has_more"],
-        "source": "运行中已注册的插件配置表单。已跨插件检索，普通设置、插件目录和逐项详情不会增加模型选择器。",
+        "source": "运行中的公开设置注册表，已包含全部匹配项及生效条件。与磁盘上的安装包或项目文件无关。",
     }
     if not plugin and scope != "plugins":
         providers = cfg.llm_saved_providers.value
@@ -96,6 +118,7 @@ def inventory(cfg, plugin, query, page, scope):
         default = default if isinstance(default, dict) else {}
         result["app"] = {
             "location": "系统设置 → 供应商，添加或管理模型并设为默认。当前会话在输入框下方选择模型。",
+            "setup": "供应商配置负责 API 地址与认证、模型列表和默认选择。插件选择器复用该列表，无需逐个配置凭据。",
             "saved_providers": len(providers),
             "default_provider": _public(default.get("name") or default.get("provider_name")),
             "default_model": _public(default.get("模型名称")),

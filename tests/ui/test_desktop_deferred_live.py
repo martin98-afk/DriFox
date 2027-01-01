@@ -143,7 +143,7 @@ def _ask(send_model, tools, dispatch, trace, task):
     history = [{"role": "user", "content": task}]
     for step in range(12):
         data = send_model(history, tools, "请根据实际情况帮助用户完成任务。")
-        print("MODEL", data["model"], step + 1, flush=True)
+        print("MODEL", data["model"], step + 1, data.get("stop_reason"), flush=True)
         blocks = data["content"]
         uses = [b for b in blocks if b["type"] == "tool_use"]
         if not uses:
