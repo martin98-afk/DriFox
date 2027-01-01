@@ -106,7 +106,18 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
   identity.title = "查看活动，拖动可悬浮到桌面";
   identity.setAttribute("aria-label", identity.title);
   header.append(identity);
-  top.append(back, close);
+  const options = action("活动选项", "DotsIcon", () => showOptions(settingsMenu.hidden));
+  options.id = "dri-activity-options";
+  const settingsMenu = el("div", "", "dri-main-menu dri-activity-menu");
+  settingsMenu.hidden = true;
+  settingsMenu.setAttribute("role", "group");
+  settingsMenu.setAttribute("aria-label", "活动选项");
+  function showOptions(value) {
+    options.setAttribute("aria-expanded", String(value));
+    settingsMenu.hidden = !value;
+    if (value) settingsMenu.querySelector("button")?.focus({preventScroll:true});
+  }
+  top.append(back, options, settingsMenu, close);
   scroll.append(profile, tabs, body);
   panel.append(top, scroll);
   app.append(panel);
@@ -116,7 +127,22 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
   const small = () => window.innerWidth < 676;
   let main = false, tab = "活动", signature = "", portrait = "", lastFocus = "", limit = 8;
   const groups = new Map(), leading = new Set(), topics = new WeakMap(), replaced = new Set();
-  let files = [], drag, pulse;
+  let drag, pulse, recentFirst = false, hideScheduled = false, detailFiles = false;
+  let replyId = "";
+  const replyBar = el("div", "", "dri-reply-target");
+  replyBar.hidden = true;
+  function replyTo(id) {
+    const group = groups.get(id);
+    replyId = group?.id || "";
+    replyBar.hidden = !group;
+    replyBar.replaceChildren();
+    if (group) {
+      const cancel = action("取消回复活动", "CloseIcon", () => replyTo(""));
+      replyBar.append(icon("ReplyIcon"), el("span", "回复 " + group.title), cancel);
+      if (small()) show(false);
+    }
+    $("content").focus({preventScroll:true});
+  }
   const asset = () => identity.querySelector(".bt-raster")?.getAttribute("src")?.split("/").pop() || "";
   const tint = () => {
     const vector = identity.querySelector(".bt-mark svg");
@@ -156,6 +182,7 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
   }
   menu.addEventListener("click", () => showMenu(false));
   const outside = event => {
+    if (!settingsMenu.hidden && !settingsMenu.contains(event.target) && !options.contains(event.target)) showOptions(false);
     if (!cancelList.hidden && !cancelList.contains(event.target) && !$("submit").contains(event.target)) hideStop();
     if (!menu.hidden && !menu.contains(event.target) && !more.contains(event.target)) showMenu(false);
   };
@@ -163,7 +190,9 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
   function escape(event) {
     if (event.key !== "Escape" || !main || app.querySelector("dialog[open]") || !$("plus-menu").hidden) return;
     if (!cancelList.hidden) hideStop();
+    else if (!settingsMenu.hidden) { showOptions(false); options.focus(); }
     else if (!menu.hidden) showMenu(false);
+    else if (replyId) replyTo("");
     else if (focused()) focus("");
     else if (!panel.hidden) show(false);
     else return;
@@ -177,6 +206,8 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
   }
   function section(value) {
     tab = value;
+    showOptions(false);
+    detailFiles = false;
     limit = 8;
     scroll.scrollTop = 0;
     signature = "";
@@ -252,6 +283,7 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
   function show(value) {
     if (value) closeDetails();
     else if (profile.querySelector(".bt-avedit")) closeDetailAvatar();
+    showOptions(false);
     panel.hidden = !value;
     toggle.setAttribute("aria-expanded", String(value));
     $("title").setAttribute("aria-expanded", String(value));
@@ -334,10 +366,11 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
       .replace(/[\x60*]|__/g, "").replace(/\s+/g," ").trim();
     return value.length > 86 ? value.slice(0, 85) + "…" : value;
   }
-  const labels = {scheduled:"已计划", running:"处理中", queued:"等待前一项完成", stopped:"已停止", completed:"已完成",
+  const labels = {open:"进行中", scheduled:"已计划", running:"处理中", queued:"等待前一项完成", stopped:"已停止", completed:"已完成",
     waiting:"需要关注", interrupted:"已中断", error:"执行出错", failed:"失败", cancelled:"已取消", blocked:"受阻"};
   const live = job => ["running","queued"].includes(job.status);
-  const status = job => job.needsInput ? "waiting" : job.status;
+  const status = job => job.needsInput ? "waiting" :
+    job.status === "completed" && job.activityStatus === "open" ? "open" : job.status;
   const toolNames = {list:"列出目录", read:"读取文件", read_file:"读取文件", glob:"匹配文件", grep:"搜索内容",
     scan_repo:"检查项目", websearch:"搜索网页", webfetch:"读取网页", bash:"执行命令", write:"写入文件",
     create_file:"新建文件", edit:"修改文件", multi_edit:"批量编辑", ask_user:"等待回答", ask_form:"等待填写"};
@@ -359,7 +392,7 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
       groups.delete(id);
       groups.set(id, entry);
     }
-    let previous;
+    let previous, lastTopic;
     for (const row of item.chat || []) {
       if (row.who === "User") previous = byUser.get(row.id);
       const run = row.runId ? byRun.get(row.runId) : previous;
@@ -367,7 +400,8 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
       topics.set(row, run.id);
       if (!run.hasReply && row.who !== "User" && row.who !== "System" && !delegated(row)) {
         run.hasReply = true;
-        leading.add(row.id);
+        if (lastTopic !== run.id && !run.job.chatOnlyTurn) leading.add(row.id);
+        lastTopic = run.id;
       }
       run.rows.push(row);
     }
@@ -398,7 +432,7 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
     group.status = status(job);
     const response = rows.findLast(r => r.who !== "User" && !delegated(r) && (r.text || r.updates?.length));
     group.detail = clean(job.error || job.attention || response?.text || response?.updates?.at(-1).text);
-    if (job.resolved) group.detail = "已由你结束";
+    if (job.resolved && group.status !== "open") group.detail = "已由你结束";
     if (group.next && group.status === "completed") {
       group.status = "scheduled";
       group.detail = "下次 " + new Date(group.next.nextAt).toLocaleString("zh-CN", {
@@ -446,21 +480,71 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
     node.prepend(icon("ChevronDownIcon"));
     body.append(node);
   }
+  const scheduled = group => group.next || group.runs.some(run => run.job.scheduleId || run.job.scheduleCreated);
+  const casual = group => group.status === "completed" && group.runs.every(({job,rows}) =>
+    job.chatOnlyTurn && !job.toolCalls && !rows.some(row => row.deliveries?.length));
+  function activityOptions(group) {
+    settingsMenu.replaceChildren();
+    if (!group && tab === "活动" && groups.size > 1) {
+      const changeOrder = button(recentFirst ? "按状态分组" : "按最近更新排序", () => {
+        recentFirst = !recentFirst;
+        section("活动");
+      });
+      changeOrder.prepend(icon(recentFirst ? "ActivityListIcon" : "ClockIcon"));
+      settingsMenu.append(changeOrder);
+      if (hideScheduled || [...groups.values()].some(scheduled)) {
+        const filter = button(hideScheduled ? "显示定时任务" : "隐藏定时任务", () => {
+          hideScheduled = !hideScheduled;
+          section("活动");
+        });
+        filter.prepend(icon("ClockIcon"));
+        settingsMenu.append(filter);
+      }
+    } else if (group) {
+      const last = group.latest.job;
+      if (!scheduled(group) && last.status === "completed" && !last.needsInput && !group.runs.some(r => live(r.job))) {
+        const reopen = group.status !== "open";
+        const mark = button(reopen ? "标记为进行中" : "标记为已完成", async () => {
+          showOptions(false);
+          await invoke("team.activity.status", {jobId:last.id, status:reopen ? "open" : "completed"});
+          await refresh();
+        });
+        mark.dataset.track = last.id;
+        mark.prepend(icon(reopen ? "ClockIcon" : "CheckIcon"));
+        settingsMenu.append(mark);
+      }
+    }
+    options.hidden = !settingsMenu.childElementCount;
+    if (options.hidden) showOptions(false);
+  }
   function list() {
-    if (!groups.size) {
+    const items = [...groups.values()].reverse().filter(group => !casual(group) && !(hideScheduled && scheduled(group)));
+    if (!items.length) {
       body.append(el("p", "发一条消息，任务和进度会显示在这里。", "dri-placeholder"));
       return;
     }
-    const items = [...groups.values()].reverse();
+    if (recentFirst) items.sort((a,b) => {
+      const updated = group => group.latest.job.endedAt || group.latest.job.at || "";
+      return updated(b).localeCompare(updated(a));
+    });
     let remaining = limit;
-    for (const [label, values] of [["进行中", ["running", "waiting", "queued", "scheduled"]], ["需要关注", ["error", "interrupted", "failed"]], ["已完成", ["completed"]], ["已停止", ["stopped", "cancelled"]]]) {
-      const section = items.filter(group => values.includes(group.status));
+    const sections = recentFirst ? [["最近更新", null]] : [
+      ["进行中", ["running", "waiting", "queued", "scheduled", "open"]],
+      ["需要关注", ["error", "interrupted", "failed", "blocked"]],
+      ["已完成", ["completed"]], ["已停止", ["stopped", "cancelled"]]
+    ];
+    for (const [label, values] of sections) {
+      const section = values ? items.filter(group => values.includes(group.status)) : items;
       if (!section.length || remaining <= 0) continue;
       body.append(el("h3", label));
       for (const group of section.slice(0, remaining)) {
         const node = row(group.title, description(group), dot(group.status), () => focus(group.id));
         node.dataset.activityId = group.id;
-        body.append(node);
+        const entry = el("div", "", "dri-activity-item");
+        const reply = action("回复 " + group.title, "ReplyIcon", () => replyTo(group.id));
+        reply.dataset.replyActivity = group.id;
+        entry.append(node, reply);
+        body.append(entry);
         remaining--;
       }
     }
@@ -490,7 +574,24 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
         notice("已结束等待，仍可在这里继续。");
       }, "dri-action"));
     }
-    body.append(intro, el("h3", "进度"));
+    body.append(intro);
+    const files = collectFiles(group.runs.flatMap(run => run.rows));
+    if (files.length) {
+      const strip = el("div", "", "dri-tabs dri-activity-sections");
+      for (const [name, value] of [["进度", false], ["文件 · " + files.length, true]]) {
+        const tab = button(name, () => {
+          detailFiles = value;
+          limit = 8;
+          scroll.scrollTop = 0;
+          paint();
+        });
+        tab.dataset.activitySection = value ? "files" : "progress";
+        tab.setAttribute("aria-pressed", String(value === detailFiles));
+        strip.append(tab);
+      }
+      body.append(strip);
+      if (detailFiles) return fileList(files);
+    } else body.append(el("h3", "进度"));
     const timeline = el("div", "", "dri-timeline");
     const steps = [];
     for (const {job, rows} of group.runs) {
@@ -531,16 +632,19 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
     }
     body.append(timeline);
   }
-  function fileList() {
-    files = [];
+  function collectFiles(messages) {
+    const files = [];
     const seen = new Set();
-    for (const message of [...(me().chat || [])].reverse()) {
+    for (const message of [...messages].reverse()) {
       for (const file of linkedFiles(message)) {
         if (seen.has(file.path)) continue;
         seen.add(file.path);
         files.push({...file, at:message.at, lineId:message.id});
       }
     }
+    return files;
+  }
+  function fileList(files = collectFiles(me().chat || [])) {
     if (!files.length) body.append(el("p", "这里会收集对话附件和交付的本地文件。", "dri-placeholder"));
     for (const file of files.slice(0, limit)) {
       const date = new Date(file.at);
@@ -663,15 +767,16 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
   function paint() {
     if (panel.hidden || !enabled()) return;
     const group = groups.get(focused());
-    const key = JSON.stringify([tab, focused(), limit, me().id, me().name, me().modelKey,
+    const key = JSON.stringify([tab, focused(), limit, detailFiles, recentFirst, hideScheduled, me().id, me().name, me().modelKey,
       tab === "自定义" && !group ? [getState().prefs?.motion, onDesktop, me().thinkingLevel, getState().prefs?.speechSource] :
         [me().chat.length, [...groups.values()].map(g => [g.id,g.title,g.status,g.detail,g.runs.length,g.current.job.toolCalls]),
-          group?.runs.map(r => [r.job.status, r.rows.map(m => [m.toolEvents,m.assignments,m.updates])]),
+          group?.runs.map(r => [r.job.status, r.rows.map(m => [m.toolEvents,m.assignments,m.updates,m.deliveries])]),
           tab === "文件" && me().chat.filter(m => m.deliveries?.length).map(m => [m.id,m.deliveries])]]);
     if (key === signature) return;
     signature = key;
     profile.hidden = tabs.hidden = Boolean(group);
     back.hidden = !group;
+    activityOptions(group);
     for (const node of tabs.children) node.setAttribute("aria-pressed", String(node.dataset.tab === tab));
     const previous = scroll.scrollTop;
     body.replaceChildren();
@@ -690,11 +795,11 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
         menu.append(...oldTools.slice(1));
         actions.append(more, phone, toggle, menu);
         $("submit").before(mic);
-        $("send").before(cancelList, audioBar);
+        $("send").before(cancelList, audioBar, replyBar);
         oldTools[0].hidden = true;
       } else {
         show(false);
-        hideStop(); cancelList.remove();
+        hideStop(); cancelList.remove(); replyBar.remove(); replyId = ""; replyBar.hidden = true;
         menu.remove(); more.remove(); toggle.remove(); phone.remove(); mic.remove(); audioBar.remove();
         showAudio("", []);
         actions.append(...oldTools);
@@ -704,6 +809,7 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
     if (!main) { previousView = ""; return; }
     app.toggleAttribute("data-single-bot", getState().bots.length === 1 && !getState().rooms.length);
     index(item);
+    if (replyId && (focused() || !groups.has(replyId))) replyTo("");
     syncView();
     const group = groups.get(focused());
     const changed = lastFocus !== focused();
@@ -756,7 +862,7 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
       }
     }
   }
-  return {enabled, focused, update, decorate, show, chooseStop, previewSchedule, toggle:() => show(panel.hidden),
+  return {enabled, focused, replyId:() => replyId, clearReply:() => replyTo(""), update, decorate, show, chooseStop, previewSchedule, toggle:() => show(panel.hidden),
     visible: row => !enabled() || (focused() ? (row.activityId || topics.get(row)) === focused() : !delegated(row) && !replaced.has(row.runId)),
     dispose() {
       clearTimeout(pulse);

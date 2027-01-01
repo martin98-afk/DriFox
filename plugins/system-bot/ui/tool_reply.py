@@ -17,8 +17,19 @@ DELIVER = (
 # 一些模型把对用户意图的自述放在工具调用前的 content 里。短暂保留可能的开头，
 # 等收到结构化调用后才判定为中间笔记。没有调用时仍按正常回答交付原文。
 _SELF_TALK = (
-    "用户说", "用户刚", "用户想", "用户要", "用户问", "用户提", "用户希望", "用户的意", "用户的需",
-    "the user ", "user wants ", "user says ", "user asks ",
+    "用户说",
+    "用户刚",
+    "用户想",
+    "用户要",
+    "用户问",
+    "用户提",
+    "用户希望",
+    "用户的意",
+    "用户的需",
+    "the user ",
+    "user wants ",
+    "user says ",
+    "user asks ",
 )
 
 
@@ -44,7 +55,9 @@ class ToolPreface:
 
 
 def _visible_update(item):
-    return not isinstance(item, dict) or not str(item.get("text", "")).lstrip(" \r\n\t*#").casefold().startswith(_SELF_TALK)
+    return not isinstance(item, dict) or not str(item.get("text", "")).lstrip(" \r\n\t*#").casefold().startswith(
+        _SELF_TALK
+    )
 
 
 class TextGuard:

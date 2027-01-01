@@ -1913,10 +1913,10 @@ class OpenAIChatToolWindow(
             # 信号兜底（批4 附言：与 N21 双通道，sync 幂等无害）
             self.backend.tool_resources_ready.connect(self._on_tool_resources_ready_for_sync)
 
-        # 独立分支与历史切换由标签管理器绑定。窗口启动只需创建初始会话。
+        # 工作目录同步完成后再恢复现场，避免迟到的新建任务覆盖已恢复的对话。
         q.register(
             "create_new_session",
-            lambda: self._safe_timer_call(lambda: self._create_new_session(defer_session_start_hook=True)),
+            lambda: self._safe_timer_call(self._open_initial_session),
             priority="critical",
             delay_ms=0,
         )
@@ -1984,6 +1984,14 @@ class OpenAIChatToolWindow(
         receiver=self，窗口销毁时 Qt 自动断开连接。
         """
         QTimer.singleShot(0, lambda: self._safe_timer_call(self._sync_working_directory))
+
+    def _open_initial_session(self):
+        window = TabManagerWindow.get_instance()
+        state = getattr(window, "_desktop_state", None)
+        if state is not None and window.get_current_window() is self:
+            state.open_initial_session(self)
+        else:
+            self._create_new_session(defer_session_start_hook=True)
 
     def _on_initialization_complete(self):
         """初始化完成后调用，解除保护标志"""

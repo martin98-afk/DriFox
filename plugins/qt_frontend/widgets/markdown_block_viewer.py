@@ -1477,6 +1477,8 @@ class TableBlockWidget(QFrame):
         style = f"QWidget {{ background:{bg}; border-right:1px solid {theme['border']};{bottom} }}"
         for c in range(cols):
             cell = QWidget(self)
+            # 透明末行也要由单元格自身绘制分隔线，不能依赖子标签的样式继承。
+            cell.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
             cell.setStyleSheet(style)
             lay = QVBoxLayout(cell)
             lay.setContentsMargins(0, 0, 0, 0)
@@ -1487,6 +1489,8 @@ class TableBlockWidget(QFrame):
         header = b.get("header") or []
         rows = b.get("rows") or []
         if header == self._header and rows == self._rows:
+            if self._style_key[1:] != (_qt_theme(), scale_font_size(14)):
+                self._build()
             return
         keep = 0
         same_header = header == self._header

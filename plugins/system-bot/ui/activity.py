@@ -28,7 +28,9 @@ ASSISTANT = (
 AUTO_PLAN = (
     "日常对话、简单任务和需要你亲自修改的工作直接用自然语言回复，无须输出计划或 JSON。"
     "复杂任务可交给助手独立取证和复核，避免重复执行操作。用户要求多人独立完成时，直接在 assignments 里分派。"
-    "系统会执行分派，不用调用工具查找助手。需要分工或等待用户输入时仅输出以下 JSON 对象，不加代码围栏。"
+    "系统会执行分派，不用调用工具查找助手。需要分工、等待用户输入或另起独立工作时才输出下面的 JSON，不加代码围栏。"
+    "主对话默认连续。用户发起独立的新工作时在对象中加入 newActivity 为 true 和简短标题。"
+    "同一件事的选择、澄清、修正和后续操作沿用原活动。不要把日常闲聊、简单问答登记为新工作。"
     "reply 面向用户，title 是简短活动标题，needsInput 仅在确实等待用户处理时为 true。"
     "助手只看到当前请求和分工，分派时补上必要的背景，避免带入无关对话。"
     "每位助手只分派一次，确需使用其他人结果时把上游成员 ID 加入 dependsOn，不得形成循环。"
@@ -39,33 +41,23 @@ AUTO_PLAN = (
 
 MAX_ACTIVE = 4
 ACTIVE = ("running", "queued")
-_NEW = re.compile(r"^(?:另一个|另一件|另起|新任务|换个(?:话题|任务)|还有一件|new (?:topic|task)\b)", re.I)
+_NEW = re.compile(
+    r"^(?:另一个(?:任务|话题|项目)|另一件事|另起|新任务|换个(?:话题|任务)|还有一件事|new (?:topic|task)\b)", re.I
+)
 _ADDITIONAL = re.compile(r"^(?:另外|再帮我|顺便|同时|还有个|also\b|separately\b)", re.I)
 _REPLACE_FILE = re.compile(
     r"^(?:请|帮我)?(?:继续|接着|还是|补充|再加|再看|追加|改用|换成|用这.{0,6}(?:替换|更新|重做|重算)|"
     r"对比|和上|跟上|刚才|上次|这是你要|按这.{0,6}(?:改|重)|continue\b|replace\b|compare\b)",
     re.I,
 )
-_FOLLOW = re.compile(
-    r"^(?:请|帮我|那|你)?(?:继续|接着|还是|再(?:看|试|查|做|跑|测|补|改|写|来|发)|刚才|刚刚|之前|上面|"
-    r"上次|前面|这个|那个|这[些份次里个]|它|把它|改[成为到下]|补充|更正|还有呢|然后呢|进度|怎么[样了]|"
-    r"好了[吗么]|实际测试|验证一下|先别|先不|等等|等一下|不对|不是|就按|就这样|按你|按上|用上|"
-    r"都[要行可能]|(?:[用按]第|选第?)[一二三四五六七八九十1-9]|[用按][一二三四五六七八九十1-9](?=[。！？!?\s]*$)|"
-    r"前者|后者|[换做]成|加上|去掉|先做|照着|"
-    r"你刚|你说|你的|你还|有没有|要像|不[是行太]|效果|所有.*都|现在的|原来的|我说的|先前的|为什么[？?呢呀]?$|详细说|"
-    r"有点|太.{1,8}了|还需|再加|帮我把它|别动|保留原|按照|按刚才|改为|还要|改一下|为什么这样|"
-    r"(?:别|不要|不用|先别)(?:用|加|写|改|提|说|放|带|这么|这样)|(?:压缩|精简|缩短|扩写|改写|调整|翻译|整理)成|"
-    r"(?:如果|假如|要是|又|再|还|后来|现在|总共|一共|多|少)(?:又|再|还)?(?:来|走|多|少|加|减|增|降|涨|换|提高|改|变|剩|差|扣|补|添|去|有|算|按|需要|买|卖|送)|"
-    r"假设(?:改|再|又)|改成|这么算|这样算|那如果|那要是|再短|再长|换一[个版种]|换个说法|语气|字数|时间改|地点改|只保留|删掉|开头|结尾|不够|顺序反|"
-    r"continue\b|go on\b|keep going\b|what (?:about|if)\b|and if\b|instead\b|try again\b|can you (?:make it|continue)\b)",
+# 只有在另一个请求尚未返回时，需要判断是否应排队。已交付的主对话不需要猜追问句式。
+_STEER = re.compile(
+    r"^(?:请|帮我|那|你)?(?:继续|接着|补充|更正|刚才|改成|追加|按|用第|选第|"
+    r"continue\b|also include\b|keep going\b|instead\b|try again\b)",
     re.I,
 )
-_REPLY = re.compile(
-    r"^(?:好[的吧嘞]?|可以|行|确认|同意|是的?|对[的]?|没问题|不[用了要]?|要|谢谢你?|多谢|谢了|收到|"
-    r"明白了?|知道了|辛苦了|ok(?:ay)?|yes|no|thanks?|thank you|got it)[。.!！?？\s]*$",
-    re.I,
-)
-_COMMON = set(
+_INDEPENDENT = re.compile(r"^(?:请|帮我|查|做|写|整理|分析|设计|创建|准备|翻译|生成|打开)")
+COMMON_TERMS = set(
     "帮我 帮忙 看看 检查 分析 现在 需要 整理 一下 可以 怎么 生成 进行 给我 方案 一个 这个 请你 直接 "
     "修改 一样 使用 另外 帮助 打开 创建 任务 所有 目前 文件 上的 效果 能够 可以 什么 我的 更新 今天 这个 "
     "分之 之一 这个 结果 结论 一句 一段 一份 告诉 诉我 回答 答复 两句 文字 多少 能否 是否 这里 只要 只用 "
@@ -230,7 +222,7 @@ def _from_replies(recent, rows, words, query):
             continue
         reply = row.get("text", "").strip()
         waiting = run is recent[run["activityId"]][0] and (run.get("needsInput") or reply.endswith(("？", "?")))
-        if waiting and len(query) <= 16 and (words & _terms(reply[-180:]) or _REPLY.match(query)):
+        if waiting and len(query) <= 32 and query in reply:
             return run
         score = _overlap(words, reply[:480] + " " + reply[-180:])
         if score > high:
@@ -243,7 +235,7 @@ def material_terms(blocks):
     parts = (
         b["text"][:4096].replace("以下仅为提取的文字，不含插图和版式。", "") for b in blocks if b.get("type") == "text"
     )
-    return _terms("\n".join(islice(parts, 4))) - _COMMON
+    return _terms("\n".join(islice(parts, 4))) - COMMON_TERMS
 
 
 def _match_material(recent, rows, words, materials, query):
@@ -283,7 +275,13 @@ def related(jobs, text, requested="", rows=(), materials=None):
     recent = {}
     for job in reversed(jobs):
         key = job.get("activityId")
-        if not key or job.get("scheduleId") or job.get("unstarted"):
+        if (
+            not key
+            or job.get("scheduleId")
+            or job.get("unstarted")
+            or job.get("dismissed")
+            or job.get("status") not in (*ACTIVE, "completed")
+        ):
             continue
         if key not in recent:
             if len(recent) >= 24:
@@ -298,7 +296,7 @@ def related(jobs, text, requested="", rows=(), materials=None):
     query = _STYLE.sub("", query)
     if not query:
         return latest
-    words = _terms(query[:512]) - _COMMON
+    words = _terms(query[:512]) - COMMON_TERMS
     best, high = None, 0
     additional = _ADDITIONAL.search(query)
     for runs in recent.values():
@@ -308,13 +306,22 @@ def related(jobs, text, requested="", rows=(), materials=None):
             best, high = runs[0], score
     if additional and not best:
         return None
-    # 面向用户的答复刚提出了选择时，优先把直接作答显示在该活动下。这里只负责归档。
-    if (rows and not additional and not recall.explicit_reference(query) and not latest.get("needsInput")
-            and latest.get("status") == "completed"):
-        last = next((r for r in reversed(rows) if r.get("runId") == latest["id"] and r.get("botId") == latest.get("targetId") and not r.get("aside")),None)
-        if last and re.search(r"[？?]", last.get("text","")[-220:]) and len(query) <= 24 and not _EXTERNAL_ACTION.search(query):
-            return latest
-    if rows and (earlier := recall.earlier(jobs, rows, query, _COMMON)):
+    # 最近一次交付仍在等待选择时，主对话直接承接。无需枚举序号、答案或同音字。
+    if rows and not additional and not recall.explicit_reference(query) and not _INDEPENDENT.match(query):
+        if latest.get("status") == "completed" and not latest.get("resolved"):
+            last = next(
+                (
+                    r
+                    for r in islice(reversed(rows), 96)
+                    if r.get("runId") == latest["id"]
+                    and r.get("botId") == latest.get("targetId")
+                    and not r.get("aside")
+                ),
+                None,
+            )
+            if last and (latest.get("needsInput") or re.search(r"[？?]", last.get("text", "")[-220:])):
+                return latest
+    if rows and (earlier := recall.earlier(jobs, rows, query, COMMON_TERMS)):
         return earlier
     if best:
         return best
@@ -334,12 +341,17 @@ def related(jobs, text, requested="", rows=(), materials=None):
         )
         if upload and materials and words & materials.get(upload.get("id"), set()):
             return latest
-    if _FOLLOW.search(query) or _REPLY.match(query):
-        return latest
-    if latest.get("needsInput") and not re.match(
-        r"^(?:请|帮我|查|做|写|整理|分析|设计|创建|准备|翻译|生成|打开)", query
-    ):
-        return latest
+    if recall.explicit_reference(query):
+        # 未定位到旧事时仍有主对话。不要把一个不相关的旧附件重新发给模型。
+        return None
+    if latest.get("status") in ACTIVE:
+        return latest if _STEER.search(query) else None
+    if latest.get("status") == "completed" and not (latest.get("needsInput") or latest.get("resolved")):
+        if latest.get("chatOnlyTurn") and not conversation_only(query):
+            return None
+        # 新版普通输入默认承接上次工作。只有明确的独立工作才需要拆出活动。
+        if latest.get("topicSource") or latest.get("toolCalls") or _STEER.search(query):
+            return latest
     if len(query) <= 48 and words & _terms(latest.get("task", "")[:400]) and len(words) < 14:
         return latest
     return None
@@ -350,13 +362,13 @@ def _return_to_answer(prior, target, text, materials):
     if not prior.get("needsInput") and not materials:
         return False
     value = text.strip().rstrip("。！.!")
-    words = _terms(value) - _COMMON
+    words = _terms(value) - COMMON_TERMS
     for row in islice(reversed(lines(target)), 128):
         if row.get("activityId") != prior["activityId"]:
             continue
         if row.get("who") == "User" and row.get("attachments") and materials:
             return bool(words & materials.get(row.get("id"), set()))
-        if prior.get("needsInput") and row.get("runId") == prior.get("id") and value and value in row.get("text",""):
+        if prior.get("needsInput") and row.get("runId") == prior.get("id") and value and value in row.get("text", ""):
             return True
     return False
 
@@ -417,14 +429,17 @@ def submission(target, jobs, text, files, refs, client, no_tools, requested, mat
         toolCalls=0,
         scheduleId="",
         activityId=activity,
+        topicSource="selected" if requested else "automatic",
         activityTitle=(prior.get("activityTitle") if prior else None) or title(text, files),
     )
     if requested or (files and prior):
         job["dialogueScope"] = "activity"
-    elif files or refs or _NEW.search(text.strip()) or _ADDITIONAL.search(text.strip()) or preference(text.strip()):
+    elif files or refs or _NEW.search(text.strip()) or preference(text.strip()):
         job["dialogueScope"] = "fresh"
     elif prior and (recall.explicit_reference(text) or _return_to_answer(prior, target, text, materials)):
         job["dialogueScope"] = "activity"
+    if not requested and not files and not refs and (conversation_only(text) or preference(text)):
+        job["chatOnlyTurn"] = True
     if no_tools or _ONLY_CHAT.search(text):
         user["noTools"] = job["noTools"] = True
     return job, user
@@ -447,7 +462,7 @@ def history(target, job, jobs, *, before_user="", refs=()):
     rows = [r for r in lines(target) if r.get("runId") in order and not r.get("temporary") and not r.get("delegated")]
     rows.sort(key=lambda r: order[r["runId"]])
     quoted = {r.get("lineId") for r in refs or () if r.get("id") == target["id"] and not r.get("excerptOnly")}
-    return recall.relevant(rows, job.get("task", ""), _COMMON, quoted)
+    return recall.relevant(rows, job.get("task", ""), COMMON_TERMS, quoted)
 
 
 def aside_history(target, jobs, text, requested, materials):
@@ -467,7 +482,33 @@ def aside_history(target, jobs, text, requested, materials):
         and not r.get("delegated")
         and not r.get("aside")
     ]
-    return recall.relevant(current, text, _COMMON)
+    return recall.relevant(current, text, COMMON_TERMS)
+
+
+def label_work(job, target, data, title, needs_input, new_activity):
+    """主模型只可为当前回合另起工作。用户点选的活动、审批及已经排队的依赖不能被改派。"""
+    key = job["activityId"]
+    if (
+        title
+        and new_activity
+        and key != job["id"]
+        and job.get("topicSource") == "automatic"
+        and not job.get("dialogueScope")
+        and not job.get("recoveryOf")
+        and not job.get("toolCalls")
+        and not any(j.get("activityId") == key and j.get("status") == "queued" for j in data["jobs"])
+    ):
+        job["activityId"] = job["id"]
+        for row in lines(target):
+            if row.get("runId") == job["id"]:
+                row["activityId"] = job["id"]
+    if title and job["id"] == job["activityId"]:
+        for entry in data["jobs"]:
+            if entry.get("activityId") == job["id"] and entry.get("targetId") == target["id"]:
+                entry["activityTitle"] = title
+    job["needsInput"] = needs_input
+    if title or needs_input:
+        job.pop("chatOnlyTurn", None)
 
 
 def note_outcome(job, replies):

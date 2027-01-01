@@ -1276,10 +1276,8 @@ class Settings(config_items.QConfig):
 
     # ========== Tab 管理器 ==========
     enable_tab_manager = config_items.ConfigItem("UI", "EnableTabManager", True, config_items.BoolValidator())
-    # 窗口几何/面板宽度不做记忆（打开时固定默认 1100x800 居中 + 侧边栏 304），
-    # 原 tab_panel_width / tab_panel_collapsed / tab_manager_geometry 配置项已移除
-    # 实际值来源：tab_manager_window.py:_restore_geometry（1100x800 居中）、
-    # ：_DEFAULT_PANEL_WIDTH = 304（content 宽）
+    # 原 tab_panel_width / tab_panel_collapsed / tab_manager_geometry 配置项已移除。
+    # 桌面窗口现场由 qt_frontend 写入本机 app_state，不参与配置同步。
     window_always_on_top = config_items.ConfigItem("UI", "WindowAlwaysOnTop", False, config_items.BoolValidator())
 
     # 自动档沿用 Qt WARP 和 Servo 硬件优先；显式软件档让两者都使用 WARP。

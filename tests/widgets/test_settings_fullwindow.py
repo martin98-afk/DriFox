@@ -548,6 +548,29 @@ def test_settings_workbench_edge_tracks_actual_frame_and_leaves_handle(tm_with_s
     assert tm.childAt(handle.mapTo(tm, QPoint(handle.width() // 2, 120))) is handle
 
 
+def test_settings_mask_tracks_a_second_layout_in_the_same_workbench_frame(tm_with_settings, qapp, monkeypatch):
+    from plugins.qt_frontend.utils.motion import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tm, manager, _, _ = tm_with_settings
+    tm.resize(1240, 800)
+    manager.show_card("settings", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    tm.set_workbench_visible(True, animate=True, persist=False, auto=False)
+    anim = tm._wb_anim
+    anim.setCurrentTime(anim.duration() // 2)
+    assert anim.state() == anim.Running
+    host = tm._settings_fullwindow_host
+    before = _workbench_left(tm)
+    left, chat, workbench = tm._splitter.sizes()
+    # 标题栏或相邻面板在同一帧再次重排，分隔条的真实位置不再等于动画刚写入的值。
+    tm._splitter.setSizes([left, chat + 18, workbench - 18])
+    current = _workbench_left(tm)
+    assert current > before + tm._splitter.handleWidth()
+    assert host.mask().boundingRect().right() + 1 == current - tm._splitter.handleWidth()
+    anim.setCurrentTime(anim.duration())
+
+
 def test_toggle_settings_while_returning_keeps_current_progress(tm_with_settings, qtbot, qapp, monkeypatch):
     from plugins.qt_frontend.utils.motion import Animations
     from plugins.qt_frontend.widgets.cards.global_card_controller import GlobalCardController

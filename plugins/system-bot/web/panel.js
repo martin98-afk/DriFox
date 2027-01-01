@@ -889,7 +889,12 @@
       ["pending", "answered", "dismissed"].includes(q.status) && inChat(q));
     function pendingQuestion(text) {
       const questions = chatQuestions().filter(q => q.status === "pending");
-      if (!activity?.enabled() || selected2?.activityId) return questions[0];
+      if (!activity?.enabled()) return questions[0];
+      const topic = selected2?.activityId || activity.replyId();
+      if (topic) {
+        const matches = questions.filter(q => q.activityId === topic);
+        return matches.length === 1 ? matches[0] : null;
+      }
       // 不把另一项工作误交给正在提问的活动。多任务时仍可直接用卡片答复。
       if (questions.length !== 1 || /^(?:另外|新任务|另起|顺便|another |new task)/i.test(text.trim())) return null;
       const active = workingJobs(state, selected2);
@@ -3396,10 +3401,14 @@
       const provider = el("button", "配置供应商", "dri-action");
       provider.type = "button";
       provider.onclick = async () => {
+        // 切换到设置前完成布局。被遮挡的 WebView 可能在下一次提交后才收到旧回执。
+        const origin = selectionKey(selected2);
+        setupHint.hidden = true;
         try {
           await call("drifox.openProviders");
-          setupHint.hidden = true;
-        } catch { /* call 已显示操作提示 */ }
+        } catch {
+          if (selectionKey(selected2) === origin && setupHint.contains(provider)) setupHint.hidden = false;
+        }
       };
       setupHint.replaceChildren(el("span", "未发送，" + message + "。"));
       if (choose) {
@@ -3432,12 +3441,15 @@
       if (!selected2 || !current() || composing || !$("content").value.trim() && !attachmentsDraft.length) return;
       const target2 = { ...selected2 }, content = $("content").value.trim() ? $("content").value : "请查看附件。", attachments = attachmentsDraft, references = referencesDraft;
       const aside = /^\/(?:btw|side)(?:\s|$)/i.test(content);
+      const replyId = activity?.replyId() || "";
       const question = aside ? null : pendingQuestion(content);
       if (question && !attachments.length && !references.length) {
         answerSending = true;
         try {
           await answerChatQuestion({ id: question.id, text: content });
-          if (selectionKey(selected2) === selectionKey(target2) && $("content").value === content) {
+          if (selectionKey(selected2) === selectionKey(target2) && $("content").value === content &&
+              (activity?.replyId() || "") === replyId) {
+            if (replyId) activity.clearReply();
             $("content").value = "";
             $("content").style.height = "28px";
           }
@@ -3457,10 +3469,11 @@
       answerSending = true;
       try {
         const suggestSchedule = activity?.enabled() && !aside && !noTools && !files.length && !refs.length;
-        const activityId = target2.activityId || "";
+        const activityId = replyId || target2.activityId || "";
         const missing = await call("drifox.modelSetup", { id: target2.id, aside, content, suggestSchedule, activityId });
         const unchanged = (now, before) => now.length === before.length && now.every((item, i) => item === before[i]);
         const stale = () => closed || selectionKey(selected2) !== selectionKey(target2) || $("content").value !== input ||
+          (activity?.replyId() || "") !== replyId ||
           chatOnly !== noTools || !unchanged(attachmentsDraft, files) || !unchanged(referencesDraft, refs) ||
           composing || attachmentComposer.busy || conversationWorking();
         if (stale()) return;
@@ -3470,6 +3483,7 @@
           if (action === "create") {
             await call("drifox.confirmSchedule", {token:missing.schedule.token, activityId});
             if (stale()) return;
+            if (replyId) activity.clearReply();
             $("content").value = "";
             $("content").style.height = "28px";
             composerEdited = false;
@@ -3501,6 +3515,10 @@
       hideMentions();
       renderDraft();
       notice("");
+      if (replyId) {
+        target2.activityId = replyId;
+        activity.clearReply();
+      }
       outbox.submit(target2, content, attachments, references, noTools);
       transcriptNavigation.latest();
       $("content").focus();

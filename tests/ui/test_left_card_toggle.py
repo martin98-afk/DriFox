@@ -571,6 +571,9 @@ def test_compact_sidebar_plugin_interactions(ui_app, qtbot, monkeypatch, operati
     slot, panel = tm._global_left_wrapper, tm._tab_panel
     key = "test-compact-rail"
     size, initial = tm.size(), panel._collapsed
+    # 拖到最左端会记住工作台的最大宽度，后续用例仍要能双向拖动。
+    remembered_width = tm._wb_width_memory
+    session_width = getattr(chat, "_workbench_width_memory", 0)
     monkeypatch.setattr(Animations, "motion_enabled", lambda: operation != "reopen")
     tm.set_workbench_visible(False, animate=False)
     tm.resize(1350, 780)
@@ -648,6 +651,8 @@ def test_compact_sidebar_plugin_interactions(ui_app, qtbot, monkeypatch, operati
         qtbot.waitUntil(slot.isHidden)
         reg.unload_plugin(key)
         tm.set_workbench_visible(False, animate=False)
+        tm._wb_width_memory = remembered_width
+        chat._workbench_width_memory = session_width
         tm.resize(size)
         if panel._collapsed != initial:
             panel._toggle_sidebar()

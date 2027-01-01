@@ -115,8 +115,9 @@ def stream(config, messages, tools, session, token):
     return requests.stream(config, messages, tools, session, token)
 
 
-def schema(name, description, *fields):
-    params = dict(type="object", properties={f: {"type": "string"} for f in fields}, required=list(fields))
+def schema(name: str, description: str, *fields: str, **optional: dict[str, Any]) -> dict[str, Any]:
+    properties = {f: {"type": "string"} for f in fields} | optional
+    params = dict(type="object", properties=properties, required=list(fields))
     return dict(type="function", function=dict(name=name, description=description, parameters=params))
 
 
@@ -128,7 +129,14 @@ def mcp_schemas():
 def allowed_tools(bot, folder):
     tools = []
     if bot.get("questions"):
-        tools.append(schema("ask_user", "需要用户补充信息时提出问题", "question"))
+        question = schema(
+            "ask_user",
+            "仅在确实缺少信息时提问。可提供 2 至 6 个简短选项，允许多选时设 multiSelect。",
+            "question",
+            options=dict(type="array", items=dict(type="string", maxLength=100), minItems=2, maxItems=6),
+            multiSelect=dict(type="boolean"),
+        )
+        tools.append(question)
         tools.append(schema("ask_form", "用表单向用户提问，labels 为换行分隔的字段名称，最多六个", "title", "labels"))
     if folder and bot.get("files"):
         tools.extend(

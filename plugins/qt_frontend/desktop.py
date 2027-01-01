@@ -765,6 +765,7 @@ def main(*, runtime, instance="Drifox"):
 
     def _construct_popup(TabManagerWindow, _apply_window_topmost):
         tm = TabManagerWindow.create_instance()
+        tm.enable_desktop_state()
         _smark("tab_manager_create")
         # [体验] 置顶 hint 必须在首次 show 之前应用：setWindowFlags 在窗口已可见时
         # 会销毁并重建 native 窗口，表现为「窗口出现后闪一下（消失又出现）」。
@@ -979,7 +980,7 @@ def main(*, runtime, instance="Drifox"):
         app.aboutToQuit.connect(_teardown_tab_windows)
         chat_window.enable_first_run_guide(_FRESH_INSTALL)
         _smark("first_chat_window", level="info")
-        # 启动首窗挂为唯一新建页草稿：左侧标签列表先空着，发送首条消息才生成标签页
+        # 先挂首窗草稿，延迟初始化时恢复历史会话或保留新建页。
         tm.adopt_draft_window(chat_window)
         tm.remove_boot_placeholder()
         tm._mark_first_window_ready()

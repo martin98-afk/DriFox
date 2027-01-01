@@ -507,7 +507,11 @@ class Controller(QObject):
                 status="pending",
             )
             if name == "ask_user":
-                card["text"] = request["detail"]
+                detail = request["detail"]
+                if isinstance(detail, dict):
+                    card.update(text=detail["text"], choices=detail["choices"], multiSelect=detail["multiSelect"])
+                else:
+                    card["text"] = detail
                 self.data["questions"].append(card)
             else:
                 card.update(request["detail"])
@@ -526,7 +530,8 @@ class Controller(QObject):
         for key, turn in list(self.active.items()):
             if self.active.get(key) is not turn:
                 continue
-            log = lines(self.store.get(turn.job.get("targetId", key)))
+            target = self.store.get(turn.job.get("targetId", key))
+            log = lines(target)
             changed_rows = {}
             checkpoint = False
             new_requests = False
@@ -549,12 +554,7 @@ class Controller(QObject):
                         self.materials.pop(next(iter(self.materials)))
                     self.materials[turn.job["userId"]] = args[0]
                 elif event == "activity":
-                    title, needs_input = args
-                    if title and turn.job["id"] == turn.job["activityId"]:
-                        for job in self.data["jobs"]:
-                            if job.get("activityId") == turn.job["id"]:
-                                job["activityTitle"] = title
-                    turn.job["needsInput"] = needs_input
+                    activity.label_work(turn.job, target, self.data, *args)
                     checkpoint = True
                     new_requests = True
                 elif event == "ask":

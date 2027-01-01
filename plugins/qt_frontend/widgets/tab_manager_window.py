@@ -1199,7 +1199,9 @@ class _SettingsFullWindowHost(QWidget):
             self._layout.setContentsMargins(0, 0, inset, 0)
         edge = rect.width() - inset
         if 0 < edge < self.width():
-            self.setMask(QRegion(0, 0, edge, self.height()))
+            bounds = QRect(0, 0, edge, self.height())
+            if old_mask.boundingRect() != bounds:
+                self.setMask(QRegion(bounds))
         elif not old_mask.isEmpty():
             self.clearMask()
         if edge > old_width and self.isVisible():
@@ -1769,7 +1771,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._suppress_drag_detection: bool = False
         # ── window → index O(1) 映射（替代 _windows.index() O(n) 查找） ──
         self._window_to_index: Dict[int, int] = {}
-        # 首次显示已应用默认几何（固定默认大小/位置，运行中不重置）
+        # 只有桌面入口接入本地状态。运行中从托盘重新显示时不重复恢复。
+        self._desktop_state = None
         self._geometry_applied: bool = False
         # ── 上次图标缩放值，主题切换时用于判断是否需要重绘图标 ──
         self._last_icon_scale: int = -1
@@ -2888,6 +2891,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         scope = self._wb_scope_key()
         if scope:
             self._sidebar_collapsed_by_scope[scope] = bool(collapsed)
+            if self._desktop_state is not None:
+                self._desktop_state.schedule()
 
     def _wb_tab_for_scope(self, scope: str) -> Optional[str]:
         mem = getattr(self, "_wb_tab_by_scope", None) or {}
@@ -2913,6 +2918,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         scope = self._wb_scope_key()
         if scope:
             self._wb_visible_by_scope[scope] = visible
+            if self._desktop_state is not None:
+                self._desktop_state.schedule()
             if visible:
                 self._wb_auto_expanded_by_scope[scope] = bool(auto)
             else:
@@ -5526,7 +5533,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def _restore_sidebar_collapsed(self):
         """启动时按配置恢复侧边栏折叠态 + 面板宽度（规则 4：记住用户选择）
 
-        窗口大小/位置仍固定默认（几何记忆已按需求移除，_do_save_geometry 维持空实现）。
         多轮补射（80/200/400/700ms）机制保留：对抗启动期多轮 relayout 弹跳，
         恢复目标从「固定展开」改为「存档折叠态」。工作台在会话激活时恢复。
         """
@@ -5563,6 +5569,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             saved_collapsed = bool(_sb_mem.get(self._wb_scope_key(), False))
         else:
             saved_collapsed = bool(base_settings().ui_sidebar_collapsed.value)
+            if (state := getattr(self, "_desktop_state", None)) is not None:
+                saved_collapsed = state.sidebar_collapsed(saved_collapsed)
         # 留档启动恢复目标态：切页保宽的快照可能拍在本方法生效之前（启动期
         # 面板还是默认展开态），迟到执行会把手动折叠态翻回展开。守卫见
         # _restore_tab_frame_after_tab_switch。
@@ -6197,6 +6205,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def _apply_session_bound_sync(self) -> None:
         if not _sip.isdeleted(self):
             self._session_bound_sync_pending = False
+            if self._desktop_state is not None:
+                self._desktop_state.schedule()
             self._sync_plugin_titlebar_tabs()
 
     def _on_active_tab_changed(self, index: int) -> None:
@@ -7918,7 +7928,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if getattr(self, "_construction_completed", False) and getattr(self, "_tab_panel", None) is not None:
             self._tab_panel.set_active_index(-1)
             if not self._first_window_ready:
-                # 首屏草稿没有会话记录，应继承启动折叠偏好。
+                # 首屏先采用上次布局，历史正文在草稿初始化完成后加载。
+                if self._desktop_state is not None:
+                    self._desktop_state.seed_layout(self._wb_scope_key())
                 self._sidebar_collapsed_by_scope.setdefault(
                     self._wb_scope_key(), bool(base_settings().ui_sidebar_collapsed.value)
                 )
@@ -8258,11 +8270,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     self.titleBar.set_tab_text(card_id, new_title)
                 self.titleBar.set_tab_badge(card_id, parse_sidebar_badge(getattr(info, "metadata", None)))
 
+    def enable_desktop_state(self):
+        from .desktop_state import DesktopState
+
+        if self._desktop_state is None:
+            self._desktop_state = DesktopState(self)
+
     def _do_save_geometry(self):
-        """保留壳期关闭接口。默认几何固定，移动和缩放期间无须调度写盘。"""
+        if self._desktop_state is not None:
+            self._desktop_state.save()
 
     def show(self):
-        # Qt 在 showEvent 前已给子树分发首次 Resize。提前确定默认几何，
+        # Qt 在 showEvent 前已给子树分发首次 Resize。提前确定窗口几何，
         # 避免所有页面先按构造尺寸排一次，随后立即重排到正式宽度。
         if not self._geometry_applied:
             self._restore_geometry()
@@ -8270,7 +8289,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         super().show()
 
     def _restore_geometry(self):
-        """固定默认窗口几何：1100x800，屏幕居中，确保不超出屏幕"""
+        """首显前恢复窗口，未启用桌面记忆的独立窗口沿用默认布局。"""
+        if self._desktop_state is not None:
+            self._suppress_drag_detection = True
+            try:
+                self._desktop_state.restore_geometry()
+            finally:
+                self._suppress_drag_detection = False
+            return
         screen = QApplication.primaryScreen()
         screen_rect = screen.availableGeometry() if screen else None
         if not screen_rect:
@@ -8323,10 +8349,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             logger.exception("[mac-titlebar-probe] state read failed at stage={}", stage)
 
     def showEvent(self, event):
-        """仅首次显示时固定默认几何（标准系统窗口自带阴影/边框/圆角）
-
-        运行中用户可自由拖动/缩放窗口，不再重置；重启后恢复默认居中。
-        """
+        """首次显示时恢复几何，运行中保留用户的移动和缩放。"""
         super().showEvent(event)
         self._trace_mac_titlebar_state("main.show_event.after_super")
         # 原生窗口能力补全（边缘 resize + Aero Snap）+ Win11 DWM 圆角 / 压掉
@@ -9087,9 +9110,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if obj is getattr(self, "_workbench_frame", None) and self.__dict__.get(
                 "_settings_fullwindow_active", False
             ):
-                # 动画帧在 setSizes 后同步裁剪。其余几何变化合并到同一拍。
-                if self._wb_anim is None or self._wb_anim.state() != QVariantAnimation.Running:
+                # 同一帧中 splitter 可能再次分配宽度。动画尚未结束时也要跟随实际左边缘。
+                if self._wb_anim is None or self._wb_anim.state() != QVariantAnimation.State.Running:
                     self._schedule_settings_fullwindow_sync()
+                elif event.type() == QEvent.Type.Move:
+                    self._sync_settings_host_geometry()
         # ── 右侧工作台浮层 hover 转发 ──
         # 浮层自身 WA_Hover 触发 HoverEnter/Leave，但不开信号；
         # 这里透传给控制器，让它在「光标停在浮层」时取消缓收计时。
@@ -9471,6 +9496,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             from ..live_ui import trace_window_input
 
             trace_window_input(self, "before_close")
+        self._do_save_geometry()
         self._trace_mac_titlebar_state("main.close_event")
         event.accept()
 
@@ -9478,6 +9504,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     def cleanup(self):
         """清理所有窗口和资源"""
+        if self._desktop_state is not None:
+            self._desktop_state.save()
+            self._desktop_state.stop()
+            self._desktop_state = None
         wrapper = getattr(self, "_chat_wrapper", None)
         if wrapper is not None:
             wrapper.setAcceptDrops(False)

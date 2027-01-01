@@ -10,7 +10,7 @@ _RECALL = re.compile(
     r"上(?:回|次|周|个?月|个?星期)|\b(?:remember|previously|earlier|last (?:week|time|month|year)|we discussed)\b",
     re.I,
 )
-_REFERENCE = re.compile(_RECALL.pattern + r"|原来|后来|那个|那场|那件|那份|那次|哪儿|叫什么|是什么|是多少",re.I)
+_REFERENCE = re.compile(_RECALL.pattern + r"|原来|后来|那个|那场|那件|那份|那次|哪儿|叫什么|是什么|是多少", re.I)
 _FIRST = re.compile(
     r"(?:(?:我们|咱们|我(?:跟你|和你|对你|给你)?)?(?:最开始|最早|最初|第一次)(?:问|说|聊)|"
     r"(?:我(?:发的|说的)?|对话的)第一(?:条消息|句话)|\bmy first (?:message|question)\b)",
@@ -95,8 +95,8 @@ def earlier(jobs, rows, query, ignored):
         topic = job.get("activityId")
         if not topic or job.get("scheduleId") or job.get("unstarted") or job.get("dismissed"):
             continue
-        topics[topic] = job
         if job.get("status") == "completed" and not job.get("scheduleCreated") and not preference(job.get("task", "")):
+            topics[topic] = job
             runs[job["id"]] = topic
     if first:
         return next(
@@ -112,6 +112,29 @@ def earlier(jobs, rows, query, ignored):
     if high >= (1 if reference else 2):
         return topics[topic]
     return None
+
+
+def named_pairs(ids, pairs, query, ignored):
+    """单个活动内找出最相关的旧问答和相邻订正。结果按时间倒序，优先使用较新的答复。"""
+    words = _terms_for(query, ignored)
+    if not words:
+        return []
+    matches = _matches((row for rid in reversed(ids) for row in pairs[rid]), {k: k for k in ids}, words)
+    hits = [rid for _, rid in _rank(matches) if len(matches[rid]) >= 2 or any(w.isascii() for w in matches[rid])]
+    if not hits:
+        return []
+    # 用户更正时可能只重复事项名，先保留最近一次有明确共同主题的答复，
+    # 不能因为早期问题与本次问法更相近，就用旧值覆盖后来的答复。
+    hitset = set(hits)
+    newest = next(rid for rid in reversed(ids) if rid in hitset)
+    start = next(i for i, rid in enumerate(ids) if rid in hitset)
+    preferred = [newest, hits[0]]
+    for i in range(len(ids) - 1, start, -1):
+        if _CORRECTION.search(pairs[ids[i]][0].get("text", "").strip()):
+            preferred.extend(ids[i : i + 2])
+            break
+    keep = list(dict.fromkeys([*preferred, *hits]))[:3]
+    return [rid for rid in reversed(ids) if rid in keep]
 
 
 def relevant(rows, query, ignored, quoted=()):

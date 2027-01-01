@@ -6,13 +6,13 @@ SQLite 数据库管理器 - 单例模式
 每个数据库文件只有一个 DatabaseManager 实例。
 
 性能设计：
-- 读/写锁分离：读操作（SELECT/PRAGMA）使用共享锁，写操作使用排他锁
+- 同一连接的读取、写入、切换和关闭共用可重入锁
 - WAL 模式：已通过 PRAGMA journal_mode=WAL 启用并发读
 - 写缓存去重：同一内容的重复写入自动跳过（由上层 SessionRepository 负责）
 """
 import sqlite3
-from contextlib import contextmanager
 import threading
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -36,7 +36,6 @@ class DatabaseManager:
             cls._instance = super().__new__(cls)
             cls._instance._conn = None
             cls._instance._db_path = None
-            # 读锁（共享）和写锁（排他）分离，提升并发读性能
             # 同一连接的读写必须共用锁，禁止其他线程读到日志事务的一半。
             cls._instance._write_lock = threading.RLock()
             cls._instance._read_lock = cls._instance._write_lock
@@ -52,8 +51,13 @@ class DatabaseManager:
         from ..dependencies import require_local
 
         require_local()
+        with self._write_lock:
+            if not self._close_locked():
+                raise RuntimeError("原数据库有未提交的写入，暂时无法切换")
+            return self._open_locked(db_path)
+
+    def _open_locked(self, db_path: str) -> bool:
         try:
-            self.close()
             abs_db_path = str(Path(db_path).resolve())
             self._conn = sqlite3.connect(abs_db_path, check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
@@ -116,29 +120,27 @@ class DatabaseManager:
         except Exception as e:
             logger.debug(f"[DatabaseManager] PRAGMA 配置异常（非致命）: {e}")
 
-    def close(self):
-        if self._conn:
-            try:
-                # 🛡️ P4：关闭前必须先同步提交挂起的写事务（flush），
-                # 否则攒批窗口内的写会因连接关闭而丢失（硬约束：退出路径不丢数据）
-                # 🛡️ P4-C1-R1（devil-advocate 复核）：flush 失败时不得静默关闭——
-                # SQLite 关闭连接会回滚未提交事务，退出路径全部挂起写一次性丢失
-                # 且无重试机会（比运行中失败更严重）。失败时保留连接（pending
-                # 保留），由下次 close/退出链重试；至少显式 error 日志暴露。
-                if not self.flush():
-                    logger.error(
-                        "[DatabaseManager] close 前 flush 失败：挂起写保留，连接未关闭（待重试）"
-                    )
-                    return
-                # 关闭前确保 WAL checkpoint
-                cursor = self._conn.cursor()
-                cursor.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except Exception as e:
-                logger.error(f"[DatabaseManager] close 异常: {e}")
-            self._conn.close()
-            self._conn = None
-            self._db_path = None
-            self._wal_mode_enabled = False
+    def close(self) -> bool:
+        """提交与关闭共用写锁。提交失败时保留同一连接，允许修复后重试。"""
+        with self._write_lock:
+            return self._close_locked()
+
+    def _close_locked(self) -> bool:
+        conn = self._conn
+        if conn is None:
+            return True
+        if getattr(self, "_in_atomic_write", False) or not self._commit_now():
+            logger.error("[DatabaseManager] 仍有未提交的写入，保留原连接")
+            return False
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").close()
+        except sqlite3.Error as exc:
+            logger.warning(f"[DatabaseManager] 关闭前检查点失败: {exc}")
+        conn.close()
+        self._conn = None
+        self._db_path = None
+        self._wal_mode_enabled = False
+        return True
 
     @property
     def is_connected(self) -> bool:
@@ -150,12 +152,13 @@ class DatabaseManager:
 
 
     def get_table_info(self, table_name: str) -> List[Dict[str, Any]]:
-        if not self._conn:
-            return []
-        cursor = self._conn.cursor()
-        cursor.execute(f"PRAGMA table_info({table_name})")
+        conn = self._conn
+        with self._read_lock:
+            if conn is None or conn is not self._conn:
+                return []
+            rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
         columns = []
-        for row in cursor.fetchall():
+        for row in rows:
             columns.append(
                 {
                     "cid": row[0],
@@ -173,9 +176,9 @@ class DatabaseManager:
     @contextmanager
     def atomic_write(self):
         """消息日志专用事务。成功返回代表 COMMIT 完成，失败只回滚本次写入。"""
+        conn = self._conn
         with self._write_lock:
-            conn = self._conn
-            if conn is None or self._in_atomic_write:
+            if conn is None or conn is not self._conn or self._in_atomic_write:
                 raise RuntimeError("无法启动消息事务")
             if self._pending_commit and not self._commit_now():
                 raise RuntimeError("前序事务提交失败")
@@ -197,7 +200,8 @@ class DatabaseManager:
 
     def execute_sql_batch_immediate(self, statements: list[tuple[str, tuple]]) -> Tuple[bool, Any]:
         """将一组 DML 在同一个 FULL 同步事务中立即提交。"""
-        if not self._conn:
+        conn = self._conn
+        if conn is None:
             return False, "未连接数据库"
         if not statements:
             return True, []
@@ -209,11 +213,10 @@ class DatabaseManager:
         with self._write_lock:
             try:
                 # 清空旧的延迟事务后设置连接级 FULL。锁持有期间不会插入其他写入。
-                if not self.flush():
+                if self._conn is not conn:
+                    return False, "数据库连接已切换"
+                if not self._commit_now():
                     return False, "前序事务提交失败"
-                conn = self._conn
-                if conn is None:
-                    return False, "未连接数据库"
                 previous = int(conn.execute("PRAGMA synchronous").fetchone()[0])
                 try:
                     if previous < 2:
@@ -236,8 +239,7 @@ class DatabaseManager:
         执行 SQL 并返回 (success, result)。
         可选 row_factory 只用于当前读游标，在连接锁内逐行转换，不能执行慢操作。
 
-        性能设计：读操作（SELECT/PRAGMA）使用共享读锁，
-        写操作使用排他写锁，实现读写并发。
+        同一连接内串行执行。等待锁期间连接被替换时，本次操作失败。
 
         🛡️ P4（T4-TOP6）：写路径批量事务——DML（INSERT/UPDATE/DELETE/REPLACE）
         执行后不再立即 commit，而是挂起（_pending_commit=True）并启动攒批
@@ -252,7 +254,8 @@ class DatabaseManager:
           - SELECT / PRAGMA: List[Dict] （fetchall）
           - INSERT / UPDATE / DELETE: int （cursor.rowcount）
         """
-        if not self._conn:
+        conn = self._conn
+        if conn is None:
             return False, "未连接数据库"
 
         stripped_sql = sql.strip().upper()
@@ -270,14 +273,17 @@ class DatabaseManager:
         # 🛡️ P4：VACUUM / incremental_vacuum 等语句不能在事务内执行
         # （攒批窗口可能有未提交写）。执行前先同步提交挂起事务。
         needs_clean_tx = "VACUUM" in stripped_sql or "INCREMENTAL_VACUUM" in stripped_sql
-        if needs_clean_tx:
-            self.flush()
         lock = self._read_lock if is_read else self._write_lock
-
         with lock:
+            if self._conn is not conn:
+                return False, "数据库连接已切换"
+            # 立即提交的语句失败时会 rollback，先隔离此前已受理的延迟写入。
+            if needs_clean_tx or (not is_read and not is_deferrable_write):
+                if getattr(self, "_in_atomic_write", False) or (self._pending_commit and not self._commit_now()):
+                    return False, "前序事务尚未提交"
             cursor = None
             try:
-                cursor = self._conn.cursor()
+                cursor = conn.cursor()
                 if not is_read:
                     if is_deferrable_write:
                         # SAVEPOINT：单条失败只回滚本条，不影响攒批内其他已成功写
@@ -294,11 +300,11 @@ class DatabaseManager:
                         cursor.execute("RELEASE sp_exec")
                         # 最外层 SAVEPOINT 的 RELEASE 已经提交。仅外层还有事务时才需定时提交，
                         # 否则频繁写入和 flush 会在 GUI 线程不断创建空跑的 Timer 线程。
-                        if self._conn.in_transaction:
+                        if conn.in_transaction:
                             self._schedule_commit()
                         return True, affected
                     # DDL / VACUUM 等：立即提交（部分语句不能留在事务中）
-                    self._conn.commit()
+                    conn.commit()
                     return True, int(cursor.rowcount)
                 if row_factory is not None:
                     # 仅当前查询使用专用行转换，保持连接和其他游标的 sqlite3.Row 语义。
@@ -314,9 +320,9 @@ class DatabaseManager:
                             cursor.execute("ROLLBACK TO sp_exec")
                             cursor.execute("RELEASE sp_exec")
                         except Exception:
-                            self._conn.rollback()
+                            conn.rollback()
                     else:
-                        self._conn.rollback()
+                        conn.rollback()
                 return False, str(e)
 
     # ── P4：延迟提交（批量事务）────────────────────────
@@ -345,6 +351,9 @@ class DatabaseManager:
         """timer 回调：持写锁批量提交挂起的写事务（幂等）"""
         try:
             with self._write_lock:
+                # 显式提交可能已撤销此计时器。旧回调即使早已唤醒，也不能接管新事务。
+                if self._commit_timer is not threading.current_thread():
+                    return
                 self._commit_now()
                 # 🛡️ 竞态保险：timer 提交完成瞬间又有新写挂起（schedule 因
                 # timer is_alive 被跳过）时，重新启动 timer 保证这批新写
@@ -365,15 +374,17 @@ class DatabaseManager:
         异步落盘失败。失败保留 pending + 升级 error 日志，由下一次
         flush()/timer 重试；若重试仍失败则持续 error 暴露，绝不静默丢数据。
         """
+        timer = self._commit_timer
+        self._commit_timer = None
+        if timer is not None and timer is not threading.current_thread():
+            timer.cancel()
         if self._pending_commit and self._conn is not None:
             try:
                 self._conn.commit()
             except Exception as e:
                 logger.error(f"[DatabaseManager] 批量提交失败，挂起写保留待重试: {e}")
-                self._commit_timer = None
                 return False
             self._pending_commit = False
-        self._commit_timer = None
         return True
 
     def flush(self) -> bool:
@@ -442,18 +453,19 @@ class DatabaseManager:
 
 
     def backup_to(self, target_path: str) -> Tuple[bool, str]:
-        if not self._conn:
-            return False, "未连接数据库"
-        try:
-            # 🛡️ P4：备份前先 flush——攒批窗口内的写若不提交，backup API
-            # 会漏掉（备份的是已提交数据），导致备份不完整。
-            # 🛡️ P4-C1-R2（devil-advocate 复核）：flush 失败时中止备份并返回
-            # 失败，绝不产出"缺攒批数据的假成功备份"（破坏备份信任）。
-            if not self.flush():
-                return False, "批量提交失败，备份中止（挂起写未落盘）"
-            backup_conn = sqlite3.connect(target_path)
-            self._conn.backup(backup_conn)
-            backup_conn.close()
-            return True, f"备份成功: {target_path}"
-        except Exception as e:
-            return False, str(e)
+        conn = self._conn
+        with self._write_lock:
+            if conn is None or self._conn is not conn:
+                return False, "数据库未连接或已切换"
+            try:
+                # 源连接仍在写事务中、或目标与源文件相同时，SQLite 备份可能一直等待。
+                target = Path(target_path)
+                if self._db_path and target.exists() and target.samefile(self._db_path):
+                    return False, "备份目标不能与当前数据库相同"
+                if not self._commit_now() or conn.in_transaction:
+                    return False, "尚有未提交的事务，备份已中止"
+                with closing(sqlite3.connect(target_path)) as backup_conn:
+                    conn.backup(backup_conn)
+                return True, f"备份成功: {target_path}"
+            except Exception as e:
+                return False, str(e)

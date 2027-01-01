@@ -27,7 +27,22 @@
 .dri-activity-top .dri-icon:last-child {background:var(--dri-soft)}
 [data-main-chat] .dri-icon svg {width:17px;height:17px}
 .dri-activity-top {position:absolute;inset:8px 11px auto;display:flex;align-items:center;z-index:1;pointer-events:auto}
-.dri-activity-top .dri-icon:last-child {margin-left:auto}
+.dri-activity-top #dri-activity-options {margin-left:auto;margin-right:3px}
+.dri-activity-top #dri-activity-options[hidden]~.dri-icon {margin-left:auto}
+.dri-activity-menu {right:34px!important}
+.dri-activity-item {position:relative;display:flex;align-items:center}
+.dri-activity-item>.dri-activity-row {flex:1;min-width:0;padding-right:28px}
+.dri-activity-item>.dri-icon {position:absolute;right:-6px;opacity:0}
+.dri-activity-item:hover>.dri-icon,.dri-activity-item:focus-within>.dri-icon {opacity:1}
+@media (hover:none) {.dri-activity-item>.dri-icon {opacity:1}}
+.dri-reply-target {
+  display:flex;gap:7px;align-items:center;max-width:100%;width:fit-content;padding:0 1px 0 12px;
+  border:1px solid var(--bt-line);border-radius:20px;margin:0 0 6px;font-size:13px;
+  color:var(--bt-ink-2);background:var(--bt-main);
+}
+.dri-reply-target[hidden] {display:none!important}
+.dri-reply-target>svg {width:15px;height:15px;flex-shrink:0}
+.dri-reply-target>span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .dri-activity-scroll {height:100%;padding:48px 20px 36px;overflow:auto;overscroll-behavior:contain}
 .dri-profile {display:flex;flex-direction:column;align-items:center;gap:6px}
 .dri-profile h2 {max-width:100%;overflow-wrap:anywhere;font-size:23px;margin:0;font-weight:625;line-height:1.4}
@@ -55,6 +70,7 @@
   color:var(--bt-main);margin:4px 1px 0;flex-shrink:0;
 }
 .dri-state[data-status=completed] {background:var(--bt-ink)}
+.dri-state[data-status=open] {background:none;border:2px solid var(--dri-action-color);color:transparent}
 .dri-activity-row .dri-state[data-status=completed] {opacity:.33}
 .dri-state:is([data-status=waiting],[data-status=interrupted],[data-status=blocked]) {background:#fabb18;color:white}
 .dri-state:is([data-status=failed],[data-status=error]) {background:#d95648;color:white}
@@ -68,6 +84,7 @@
 .dri-activity-intro h2 {font-size:15px;font-weight:600;line-height:1.5;margin:0}
 .dri-activity-intro p {font-size:14px;color:var(--bt-ink-2);margin:6px 0 2px}
 .dri-activity-intro button {margin:10px 6px 0 0;background:var(--dri-soft);color:var(--bt-ink)}
+.dri-activity-intro+.dri-activity-sections {justify-content:flex-start;padding:0 0 14px}
 .dri-activity-intro+h3 {color:var(--bt-ink);font-weight:600;margin-bottom:19px}
 .dri-timeline {padding-inline:3px}
 .dri-event {display:flex;gap:11px;align-items:flex-start;position:relative;padding:0 0 12px;line-height:1.5;overflow-wrap:anywhere}

@@ -340,7 +340,23 @@ def _execute_local(name, args, tools, folder, ask, token):
     if name not in {s["function"]["name"] for s in tools} or not isinstance(args, dict):
         return ToolFailure("工具未授权或参数错误")
     if name == "ask_user":
-        return ask(name, str(args["question"])) or ToolFailure("用户未回答")
+        text = str(args["question"]).strip()
+        if not text:
+            return ToolFailure("请提供问题")
+        options = args.get("options")
+        if options:
+            if (
+                not isinstance(options, list)
+                or not 2 <= len(options) <= 6
+                or not all(isinstance(x, str) and 0 < len(x.strip()) <= 100 for x in options)
+            ):
+                return ToolFailure("请提供 2 至 6 个简短的文字选项")
+            choices = [x.strip() for x in options]
+            if len(set(choices)) != len(choices):
+                return ToolFailure("选项不能重复")
+            card = dict(text=text, choices=choices, multiSelect=args.get("multiSelect") is True)
+            return ask(name, card) or ToolFailure("用户未回答")
+        return ask(name, text) or ToolFailure("用户未回答")
     if name == "ask_form":
         labels = list(dict.fromkeys(s.strip() for s in str(args["labels"]).splitlines() if s.strip()))
         if not 1 <= len(labels) <= 6:

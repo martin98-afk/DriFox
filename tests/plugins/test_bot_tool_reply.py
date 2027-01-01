@@ -278,7 +278,10 @@ def test_internal_tool_preamble_never_appears_even_before_question(bot, qtbot, m
             ready.set()
             assert release.wait(5)
             yield StreamEvent(
-                "tool_call_done", tool_call_id="q", name="ask_user", arguments=json.dumps({"question":"特制笔要带吗？"})
+                "tool_call_done",
+                tool_call_id="q",
+                name="ask_user",
+                arguments=json.dumps({"question": "特制笔要带吗？"}),
             )
         else:
             assert notes not in str(messages)
@@ -305,8 +308,8 @@ def test_internal_tool_preamble_never_appears_even_before_question(bot, qtbot, m
 def test_old_preamble_is_filtered_from_the_view_but_kept_in_the_store(bot):
     note = "用户说要第一二挡。我不能猜，先问一下。"
     updates = [dict(text="我先核对一下。"), dict(text=note)]
-    row = dict(who="Chief",botId="test",text="",updates=updates.copy(),toolEvents=[dict(name="ask_user")])
-    data = dict(bots=[dict(chat=[row])],rooms=[],archives=[],jobs=[])
+    row = dict(who="Chief", botId="test", text="", updates=updates.copy(), toolEvents=[dict(name="ask_user")])
+    data = dict(bots=[dict(chat=[row])], rooms=[], archives=[], jobs=[])
     saved = bot.tool_reply.SavedReplies(data)
     assert row["updates"] == updates[:1]
     assert saved.snapshot(data)["bots"][0]["chat"][0]["updates"] == updates

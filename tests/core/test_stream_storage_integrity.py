@@ -1,6 +1,7 @@
 """旧片段重试期间，另一个写入者改变同一会话。使用两条独立 SQLite 连接。"""
 
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -315,3 +316,55 @@ def test_legacy_exit_backups_restore_newest_first_even_if_files_are_listed_out_o
     assert store.get_full_messages("s")[-1]["content"] == "开头结尾"
     assert not list(directory.glob("*.pending"))
     assert paths[0].with_suffix(".conflict").exists()
+
+
+def test_store_retains_database_and_repositories_if_close_did_not_commit(store, monkeypatch):
+    db = store._db
+    repo = store.session_repo
+    monkeypatch.setattr(db, "_start_timer", lambda: None)
+    conn = db._conn
+    conn.execute("BEGIN")
+    assert db.execute_sql("INSERT INTO sessions (session_id, messages) VALUES ('closing', '[]')")[0]
+    with monkeypatch.context() as broken:
+        broken.setattr(db, "_commit_now", lambda: False)
+        store.close()
+        assert store.is_initialized and store.session_repo is repo and store._db is db
+        assert db._pending_commit and conn.in_transaction
+    store.close()
+    assert not store.is_initialized and not db.is_connected
+    with closing(sqlite3.connect(store._db_path)) as observer:
+        assert observer.execute("SELECT messages FROM sessions WHERE session_id='closing'").fetchone() == ("[]",)
+
+
+def test_close_waits_for_shutdown_flush_and_busy_timeout_restore(store, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from plugins.storage_backend.utils import history_manager
+
+    entered, finish, closing_started, closed = Event(), Event(), Event(), Event()
+
+    def flush():
+        entered.set()
+        assert finish.wait(5)
+        return True
+
+    def close_store():
+        closing_started.set()
+        store.close()
+        closed.set()
+
+    monkeypatch.setattr(history_manager, "flush_history_for_exit", flush)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        shutdown = pool.submit(SessionStore.mark_clean_shutdown)
+        try:
+            assert entered.wait(5)
+            cleanup = pool.submit(close_store)
+            assert closing_started.wait(5)
+            assert not closed.wait(0.1)
+        finally:
+            finish.set()
+        assert shutdown.result(timeout=5)
+        cleanup.result(timeout=5)
+    assert closed.is_set() and not store.is_initialized
+    assert (tmp_path / "clean_shutdown.flag").is_file()

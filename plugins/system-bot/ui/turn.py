@@ -704,6 +704,7 @@ class Turn:
                     "activity",
                     title.strip()[:60] if isinstance(title, str) else "",
                     not steps and metadata.get("needsInput") is True,
+                    metadata.get("newActivity") is True,
                 )
             reply = reply or ("已分派给 " + "、".join(s["name"] for s in steps) if steps else "请补充任务细节。")
             self.send("replace", plan_id, reply)

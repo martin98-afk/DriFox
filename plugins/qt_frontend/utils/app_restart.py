@@ -90,6 +90,14 @@ def restart_application(
         True：新进程已成功拉起（当前实例随后退出）；False：拉起失败，调用方应恢复 UI。
     """
     argv, cwd, env = build_restart_command(extra_args=extra_args, drop_args=drop_args)
+    # 子进程可能先于 aboutToQuit 读取窗口现场，先提交最后一次拖动和会话切换。
+    try:
+        from ..widgets.tab_manager_window import TabManagerWindow
+
+        if (window := TabManagerWindow.get_instance()) is not None:
+            window._do_save_geometry()
+    except Exception:
+        logger.exception("[restart] 保存窗口现场失败")
     # 必须先放锁：开启「单实例限制」时，新进程 try_lock 若撞上旧进程的
     # QSharedMemory，会走「通知已有实例 + 退出」分支 → 表现为「点了重启程序没了」
     _release_single_instance_lock()

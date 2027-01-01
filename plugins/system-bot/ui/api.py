@@ -343,13 +343,28 @@ class Api(Services):
             return dict(theme=p["theme"])
         if ch == "team.attention":
             return self.attention(p)
-        if ch == "team.activity.resolve":
+        if ch in ("team.activity.resolve", "team.activity.status"):
             job = next(
                 (j for j in activity.latest_jobs(self.data["jobs"], c.primary["id"]) if j["id"] == p["jobId"]), None
             )
-            if not job or job.get("status") != "completed" or not job.get("needsInput"):
+            if not job or job.get("status") != "completed":
                 raise ValueError("活动已更新，请查看最新进度。")
-            job.update(needsInput=False, resolved=True)
+            if ch == "team.activity.resolve":
+                if not job.get("needsInput"):
+                    raise ValueError("活动已更新，请查看最新进度。")
+                job.update(needsInput=False, resolved=True)
+            else:
+                # 仅改变活动列表里的跟进标记。不能更改执行结果、重启工作或绕过审批。
+                if (
+                    job.get("needsInput")
+                    or job.get("scheduleId")
+                    or job.get("scheduleCreated")
+                    or any(turn.job.get("activityId") == job.get("activityId") for turn in c.active.values())
+                ):
+                    raise ValueError("请先处理当前任务。")
+                if p.get("status") not in ("open", "completed"):
+                    raise ValueError("无效的活动状态。")
+                job["activityStatus"] = p["status"]
             self._save_locked()
             return True
         if ch == "team.recovery":
@@ -504,7 +519,14 @@ class Api(Services):
                 if p.get("dismissed"):
                     answer = None
                 elif name == "ask_user":
-                    selected = [str(x) for x in p.get("selected", [])]
+                    selected = p.get("selected", [])
+                    if (
+                        not isinstance(selected, list)
+                        or any(not isinstance(x, str) or x not in card.get("choices", ()) for x in selected)
+                        or len(selected) != len(set(selected))
+                        or (len(selected) > 1 and not card.get("multiSelect"))
+                    ):
+                        raise ValueError("请按本题给出的选项回答")
                     custom = str(p.get("text") or p.get("custom") or "").strip()
                     answer = "\n".join(filter(None, [*selected, custom]))
                     if not answer:

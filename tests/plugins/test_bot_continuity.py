@@ -255,7 +255,8 @@ def test_old_correction_and_attachment_name_without_opening_it(bot):
     context = act.history(c.primary, dict(activityId=topic, task="水杉读书会在哪？"), c.data["jobs"])
     assert revised["userId"] in {row["id"] for row in context}
     assert act.related(c.data["jobs"], "上次的金轮库存单有几张表？", rows=c.primary["chat"])["id"] == pending["id"]
-    assert act.related(c.data["jobs"], "上次的其他文件.xlsx", rows=c.primary["chat"])["id"] != pending["id"]
+    # 没有同名材料时不能把上一份材料或无关活动当成答案。
+    assert act.related(c.data["jobs"], "上次的其他文件.xlsx", rows=c.primary["chat"]) is None
 
 
 def test_voice_interrupt_cancels_only_its_request(bot, qtbot, monkeypatch):
@@ -413,8 +414,10 @@ def test_main_window_only_replays_public_compact_text_and_respects_boundaries(bo
 def test_old_misrouted_choice_can_be_retried_without_rewriting_history(bot, tmp_path, qtbot, monkeypatch):
     first = bot.controller()
     prior = _exchange(first, "请列材料", _OFFER)
-    orphan = _exchange(first, "第一二挡", "", tools=["ask_user"],toolEvents=[dict(name="ask_user",status="cancelled")])
-    orphan.update(status="interrupted",toolCalls=1,at="2026-01-01T10:01:00Z")
+    orphan = _exchange(
+        first, "第一二挡", "", tools=["ask_user"], toolEvents=[dict(name="ask_user", status="cancelled")]
+    )
+    orphan.update(status="interrupted", toolCalls=1, at="2026-01-01T10:01:00Z")
     assert prior["activityId"] != orphan["activityId"] and first.save()
     first.shutdown()
     calls = []
@@ -423,13 +426,13 @@ def test_old_misrouted_choice_can_be_retried_without_rewriting_history(bot, tmp_
         calls.append([m["content"] for m in messages[1:]])
         yield StreamEvent("content_delta", text="共 35 张。特制笔未选。")
 
-    monkeypatch.setattr(bot.model,"stream",stream)
+    monkeypatch.setattr(bot.model, "stream", stream)
     c = bot.Controller(tmp_path / "plugin_data")
     try:
         assert not calls and not c.active
-        c.api.invoke("team.recovery",dict(jobId=orphan["id"],action="retry",confirm=True))
+        c.api.invoke("team.recovery", dict(jobId=orphan["id"], action="retry", confirm=True))
         qtbot.waitUntil(lambda: not c.active)
-        assert calls == [["请列材料",_OFFER,"第一二挡"]]
+        assert calls == [["请列材料", _OFFER, "第一二挡"]]
         assert c.data["jobs"][1]["activityId"] == orphan["activityId"]
     finally:
         c.shutdown()
@@ -455,8 +458,312 @@ def test_choice_after_restart_keeps_chronological_order_despite_a_stale_keyword_
         qtbot.waitUntil(lambda: not c.active)
         assert job["activityId"] == offer["id"]
         assert not calls[0][1]
-        assert [m["content"] for m in calls[0][0]] == ["第一二挡的变速箱异响", "无关内容", "列出材料", _OFFER, "第一二挡"]
+        assert [m["content"] for m in calls[0][0]] == [
+            "第一二挡的变速箱异响",
+            "无关内容",
+            "列出材料",
+            _OFFER,
+            "第一二挡",
+        ]
         assert c.primary["chat"][-2]["text"] == "第一二挡"
         assert not c.data["questions"]
     finally:
         c.shutdown()
+
+
+def test_work_labels_come_after_the_reply_and_never_cut_off_the_conversation(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    old = _exchange(c, "策划花展", "周六开幕")
+    old["topicSource"] = "automatic"
+    calls = []
+
+    def stream(cfg, messages, *rest):
+        calls.append([m["content"] for m in messages[1:]])
+        if len(calls) in (1, 3):
+            yield StreamEvent(
+                "content_delta",
+                text=json.dumps(
+                    dict(
+                        reply="已拟好。" if len(calls) == 1 else "旧活动的答复",
+                        title="行程安排",
+                        newActivity=True,
+                        assignments=[],
+                    )
+                ),
+            )
+        else:
+            yield StreamEvent("content_delta", text="无需改期。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    message = send(c, "给小斑马规划旅程")
+    qtbot.waitUntil(lambda: not c.active)
+    new = c.data["jobs"][-1]
+    assert message["activityId"] == old["id"]
+    assert new["id"] == new["activityId"] and new["activityTitle"] == "行程安排"
+    assert all(r["activityId"] == new["id"] for r in c.primary["chat"][-2:])
+    assert old["activityTitle"] == "策划花展"
+    send(c, "这两件事会撞期吗？")
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls[-1] == ["策划花展", "周六开幕", "给小斑马规划旅程", "已拟好。", "这两件事会撞期吗？"]
+    send(c, "请另拟文案。", activityId=old["id"])
+    qtbot.waitUntil(lambda: not c.active)
+    assert c.data["jobs"][-1]["activityId"] == old["id"]
+    assert calls[-1] == ["策划花展", "周六开幕", "请另拟文案。"]
+    assert len(calls) == 3
+    assert json.loads(c.store.path.read_bytes())["jobs"] == c.data["jobs"]
+
+
+def test_manual_tracking_changes_no_execution_and_rejects_stale_jobs(bot):
+    c = bot.controller()
+    a = _exchange(c, "准备茶会", "名单齐了")
+
+    def mark(status):
+        return c.api.invoke("team.activity.status", dict(jobId=a["id"], status=status))
+
+    assert mark("open")
+    assert a["status"] == "completed" and a["activityStatus"] == "open" and not c.active
+    assert json.loads(c.store.path.read_bytes())["jobs"][-1]["activityStatus"] == "open"
+    assert mark("completed")
+    with pytest.raises(ValueError):
+        mark("running")
+    a["needsInput"] = True
+    with pytest.raises(ValueError):
+        mark("completed")
+    assert a["needsInput"]
+    a.pop("needsInput")
+    _exchange(c, "还有一个人", "已补上", a["id"])
+    with pytest.raises(ValueError):
+        mark("open")
+    assert not c.active
+
+
+def test_answered_choices_survive_restart_as_real_questions_without_forms_or_other_workers(
+    bot, tmp_path, qtbot, monkeypatch
+):
+    first = bot.controller()
+    first.primary.update(hostTools=[], questions=True)
+    calls = []
+
+    def stream(cfg, messages, tools, *rest):
+        calls.append([m["content"] for m in messages[1:]])
+        if len(calls) == 1:
+            schema = next(t["function"] for t in tools if t["function"]["name"] == "ask_user")
+            assert schema["parameters"]["properties"]["options"]["type"] == "array"
+            yield StreamEvent(
+                "tool_call_done",
+                tool_call_id="q",
+                name="ask_user",
+                arguments=json.dumps(
+                    dict(question="喜欢哪些颜色？", options=["朱红", "天青", "月白"], multiSelect=True)
+                ),
+            )
+        elif len(calls) == 2:
+            yield StreamEvent("content_delta", text="好的。")
+        else:
+            yield StreamEvent("content_delta", text="朱红和月白。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    send(first, "帮我做张贺卡。")
+    qtbot.waitUntil(lambda: bool(first.pending.get(first.primary["id"])))
+    card = first.data["questions"][-1]
+    assert card["multiSelect"] and card["choices"] == ["朱红", "天青", "月白"]
+    for bad in (["不存在"], ["天青", "天青"], "天青"):
+        with pytest.raises(ValueError):
+            first.api.invoke("team.question.answer", dict(id=card["id"], selected=bad))
+    assert card["status"] == "pending"
+    first.api.invoke("team.question.answer", dict(id=card["id"], selected=["朱红", "月白"], custom="加金边"))
+    qtbot.waitUntil(lambda: not first.active)
+    assert "朱红\n月白\n加金边" in calls[-1]
+    for fields in (dict(botId="other"), dict(roomId="private"), dict(status="dismissed")):
+        first.data["questions"].append({**card, **fields, "id": str(fields), "text": "不应再发", "answer": "私下答复"})
+    first.data["views"].append(dict(id="form", answer="不转发表单", targetId=first.primary["id"], status="answered"))
+    assert first.save()
+    first.shutdown()
+    c = bot.Controller(tmp_path / "plugin_data")
+    try:
+        send(c, "刚刚选了哪些颜色？", noTools=True)
+        qtbot.waitUntil(lambda: not c.active)
+        assert calls[-1] == [
+            "帮我做张贺卡。",
+            "喜欢哪些颜色？\nA. 朱红\nB. 天青\nC. 月白",
+            "朱红\n月白\n加金边",
+            "好的。",
+            "刚刚选了哪些颜色？",
+        ]
+    finally:
+        c.shutdown()
+        c.deleteLater()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_activity_one_message_reply_progress_files_and_manual_tracking(bot, qtbot, tmp_path, monkeypatch):
+    c = bot.controller()
+    report = tmp_path / "花市报告.md"
+    report.write_bytes(b"report")
+    first = _exchange(c, "花市行程", f"周六出发。[结果]({report})")
+    _exchange(c, "准备小船", "月色下出发。")
+    _exchange(c, "你好", "你好！")["chatOnlyTurn"] = True
+    calls = []
+
+    def stream(cfg, messages, *args):
+        calls.append([m["content"] for m in messages[1:]])
+        yield StreamEvent("content_delta", text="周六10点出发。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    chat = bot.webview.Chat()
+    chat.resize(1030, 720)
+    qtbot.addWidget(chat)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(
+            qtbot,
+            chat,
+            """const $=s=>root.querySelector(s),all=s=>[...root.querySelectorAll(s)],
+          type=v=>{$('#content').value=v;$('#content').dispatchEvent(new Event('input'))};"""
+            + code,
+        )
+
+    assert js("type('改成十点');$('#dri-activity-toggle').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return all('[data-activity-id]').length===2")))
+    assert js("""$('#dri-activity-options').click();$('.dri-activity-menu button').click();
+        return $('.dri-activity-body h3').innerText==='最近更新'""")
+    assert js("""$('[data-reply-activity="run-0"]').click();
+        return !$('.dri-reply-target').hidden && $('.dri-reply-target').innerText.includes('花市行程')""")
+    assert js("""$('.dri-reply-target button').click();
+        return $('.dri-reply-target').hidden && $('#content').value==='改成十点'""")
+    js("""$('[data-reply-activity="run-0"]').click();$('#submit').click();return true""")
+    qtbot.waitUntil(lambda: len(c.data["jobs"]) == 4 and not c.active)
+    assert c.data["jobs"][-1]["activityId"] == first["id"]
+    assert c.data["jobs"][-1]["topicSource"] == "selected"
+    assert len(calls) == 1 and "周六出发" in str(calls) and "月色" not in str(calls)
+    assert js("return $('.dri-reply-target').hidden && $('#transcript').textContent.includes('月色下出发')")
+    js("""$('[data-activity-id="run-0"]').click();return true""")
+    qtbot.waitUntil(lambda: bool(js("return !!$('[data-activity-section=files]')")))
+    assert js("""$('[data-activity-section=files]').click();
+      return !!$('.dri-file-item') && $('.dri-file-item').textContent.includes('花市报告') && !$('.dri-timeline')""")
+    assert js("""$('[data-activity-section=progress]').click();
+      $('#dri-activity-options').click();$('[data-track]').click();return !!$('.dri-timeline')""")
+    qtbot.waitUntil(lambda: c.data["jobs"][-1].get("activityStatus") == "open")
+    qtbot.waitUntil(lambda: bool(js("return $('[data-track]')?.textContent.includes('标记为已完成')")))
+    js("""$('#dri-activity-options').click();$('[data-track]').click();return true""")
+    qtbot.waitUntil(lambda: c.data["jobs"][-1].get("activityStatus") == "completed")
+    assert len(calls) == 1 and not c.active
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_model_choice_controls_accept_multiselect_and_regular_input(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    c.primary.update(hostTools=[], questions=True)
+    calls = []
+
+    def stream(cfg, messages, *rest):
+        calls.append([m["content"] for m in messages[1:]])
+        if len(calls) in (1, 3):
+            yield StreamEvent(
+                "tool_call_done",
+                tool_call_id=str(len(calls)),
+                name="ask_user",
+                arguments=json.dumps(dict(question="选哪些花？", options=["海棠", "蔷薇", "雏菊"], multiSelect=True)),
+            )
+        else:
+            yield StreamEvent("content_delta", text="好的。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    chat = bot.webview.Chat()
+    chat.resize(940, 720)
+    qtbot.addWidget(chat)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, "const $=s=>root.querySelector(s),all=s=>[...root.querySelectorAll(s)];" + code)
+
+    send(c, "帮我做张贺卡。")
+    qtbot.waitUntil(lambda: bool(js("return all('.bt-q button.bt-q-opt').length===3")))
+    assert js("""const bs=all('.bt-q button.bt-q-opt');bs[0].click();bs[2].click();
+      const f=$('.bt-q-input');f.value='加一条丝带';f.dispatchEvent(new Event('input'));
+      $('.bt-q-submit').click();return true""")
+    qtbot.waitUntil(lambda: not c.active)
+    assert c.data["questions"][-1]["answer"] == "海棠\n雏菊\n加一条丝带"
+    send(c, "做一束花。")
+    qtbot.waitUntil(lambda: len(c.data["questions"]) == 2 and bool(js("return !!$('.bt-q-input')")))
+    assert js("""const f=$('#content'); f.value='前两种';f.dispatchEvent(new Event('input'));
+      $('#submit').click();return true""")
+    qtbot.waitUntil(lambda: not c.active)
+    assert len(c.data["jobs"]) == 2 and len(calls) == 4
+    assert c.data["questions"][-1]["answer"] == "前两种"
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    ["第一二挡", "就你说的两个挡", "另外，把刚才那些选项放在表格里。", "再帮我把需要另外确认的列一下。", "另一个呢？"],
+)
+def test_new_message_after_a_cancelled_question_sees_the_last_real_offer(bot, qtbot, monkeypatch, prompt):
+    c = bot.controller()
+    offer = _exchange(c, "列出材料", _OFFER)
+    orphan = _exchange(c, "第一二挡", "", toolEvents=[dict(name="ask_user", status="cancelled")])
+    orphan.update(status="stopped", toolCalls=2)
+    calls = []
+
+    def stream(cfg, messages, *rest):
+        calls.append([m["content"] for m in messages[1:]])
+        yield StreamEvent("content_delta", text="已根据选项更新。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    result = send(c, prompt, noTools=True)
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls == [["列出材料", _OFFER, prompt]]
+    assert result["activityId"] != orphan["id"]
+    if prompt == "第一二挡":
+        assert result["activityId"] == offer["id"]
+
+
+def test_named_old_fact_without_magic_words_keeps_recent_text_and_corrections(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    topic = _exchange(c, "青篁茶会在竹影厅，共46个座位。", "已核对。")["id"]
+    for i in range(110):
+        if i == 12:
+            _exchange(c, "改到流萤厅。", "改好了。", topic)
+            _exchange(c, "增加5个。", "现在一共51个座位。", topic)
+        else:
+            _exchange(c, f"第{i}件工作", f"第{i}个答复", topic)
+    for i in range(37):
+        _exchange(c, f"第{i}种花", "绿色")
+    calls = []
+
+    def stream(cfg, messages, *args):
+        calls.append([m["content"] for m in messages[1:]])
+        yield StreamEvent("content_delta", text="流萤厅，51个。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    msg = send(c, "青篁茶会在哪个厅，有几个座位？", noTools=True)
+    qtbot.waitUntil(lambda: not c.active)
+    assert msg["activityId"] == topic
+    assert len(calls) == 1 and len(calls[0]) <= 17
+    assert calls[0][:6] == [
+        "青篁茶会在竹影厅，共46个座位。",
+        "已核对。",
+        "改到流萤厅。",
+        "改好了。",
+        "增加5个。",
+        "现在一共51个座位。",
+    ]
+    assert calls[0][-3:-1] == ["第36种花", "绿色"]
+
+
+def test_latest_named_update_wins_even_if_old_question_is_an_exact_match(bot):
+    c = bot.controller()
+    topic = _exchange(c, "青篁茶会在哪个厅，有几个座位？", "竹影厅，46 个。")["id"]
+    _exchange(c, "蓝鹊工坊保管了几把椅子？", "7 把。", topic)
+    _exchange(c, "青篁茶会改到流萤厅，新增 5 个座位。", "流萤厅共 51 个。", topic)
+    for i in range(30):
+        _exchange(c, f"任务{i}", "已完成")
+    act = bot.api.activity
+    job, user = act.submission(c.primary, c.data["jobs"], "青篁茶会在哪个厅，有几个座位？", [], [], "", False, "")
+    rows = bot.api.conversation.history(c.primary, job, c.data["jobs"], user, c.data["questions"])
+    answers = [r["text"] for r in rows if r.get("botId") == c.primary["id"]]
+    assert "流萤厅共 51 个。" in answers and "7 把。" not in answers
+    if "竹影厅，46 个。" in answers:
+        assert answers.index("流萤厅共 51 个。") > answers.index("竹影厅，46 个。")
