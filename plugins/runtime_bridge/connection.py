@@ -278,8 +278,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         if resolved is not call:
             params = json.loads(resolved["function"]["arguments"])
             self._calls[cid] = (target, copy.deepcopy(params))
-        review = self._session_events.review
-        if resolved is not call or (review and review.readback):
+        if resolved is not call or self._session_events.readback_only:
             blocked = self.tool_resources._denied_tools_for_call(None, self.session_id)
             if not tool_loading.can_discover(target, self.session_id, blocked):
                 raise PermissionError("当前角色或助手档位不允许调用该工具。")
@@ -747,8 +746,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                     }
                 )
             self._current_tool_calls = {call["id"]: call for call in calls}
-            review = self._session_events.review
-            if review and review.readback:
+            if self._session_events.readback_only:
                 registry = tools_registry()
                 for call in calls:
                     entry = registry.get(registry.resolve_forwarded_call(call)["function"]["name"])
@@ -858,9 +856,8 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 # 卡片按完成时间刷新，持久化、审计投影与下一轮推理按模型原始顺序配对。
                 batch = [self._batch[key] for key in self._current_tool_calls]
                 events = self._session_events
-                for observer in (events.evidence, events.review):
-                    if observer:
-                        observer.observe(batch)
+                if events.evidence:
+                    events.evidence.observe(batch)
                 from .dependencies import pipeline_api
 
                 ContextPipeline = pipeline_api.ContextPipeline

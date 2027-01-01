@@ -146,7 +146,7 @@ def test_precheck_absent_is_not_pending_or_a_successful_submission(service):
     result = service.call("inspect")
     assert result.data["delivery"]["state"] == "absent"
     evidence = service.events.evidence
-    assert not evidence.needs_check()
+    assert not evidence.outcome_states()
     assert not service.attempts and not evidence.open
     assert service.call().success
     assert service.call("inspect").success and not evidence.open
@@ -266,7 +266,7 @@ def test_verified_original_not_negated_by_refused_replay(service):
     assert service.events.evidence.open
     service.call("inspect")
     assert not service.events.evidence.open
-    assert not service.events.evidence.summary() and "private-ref" not in repr(vars(service.events.evidence))
+    assert not service.events.evidence.outcome_states() and "private-ref" not in repr(vars(service.events.evidence))
 
 
 def test_separate_interpreters_cannot_claim_same_operation(monkeypatch, tmp_path):

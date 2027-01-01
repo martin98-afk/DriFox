@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from plugins.session_backend.core.conversation.chat_session import ChatSession
-from plugins.tool_backend.runtime.capability_delivery import DeliveryReview, action_request
+from plugins.tool_backend.runtime.capability_delivery import action_request
 from plugins.model_backend.registries.model_adapter_registry import ModelAdapterRegistry
 from plugins.model_backend.registries.serializer_registry import SerializerRegistry
 from drifox_zero import sdk
@@ -115,17 +115,17 @@ def test_only_search_discloses_target_and_only_execute_invokes_it(lab, run, mana
     assert len(result.requests) == 3 and result.answer == "实际值" and lab.calls == [TARGET]
 
 
-def test_no_recommendation_or_retry_for_false_success(lab, run):
+def test_no_recommendation_rewrite_or_retry_for_unexecuted_claim(lab, run):
     _ssh(lab)
     lab.setting.value = True
     result = run(["已连接 110"], "连接下110服务器")
-    assert "ssh_connect" not in result.requests[0] and "已连接 110" not in result.saved
-    assert "无法确认" in result.answer and not lab.calls
+    assert "ssh_connect" not in result.requests[0] and "已连接 110" in result.saved
+    assert result.answer == "已连接 110" and not lab.calls
 
 
 def test_search_alone_is_not_execution(lab, run):
     result = run([SEARCH, "26"])
-    assert len(result.requests) == 2 and "无法确认" in result.answer and not lab.calls
+    assert len(result.requests) == 2 and result.answer == "26" and not lab.calls
 
 
 def test_explicit_ssh_lookup_and_dispatch(lab, run):
@@ -172,30 +172,28 @@ def test_handoff_is_not_preselected_for_direct_edit(lab, run, handoff):
     "已修改配置，并成功运行全部测试。",
     "已修改配置，全部测试通过。",
 ])
-def test_explicit_failed_test_is_not_omitted_or_claimed_success(lab, run, draft):
+def test_failed_test_preserves_model_text_and_tool_record(lab, run, draft):
     lab.add("edit", "编辑文件")
     lab.add("bash", "运行命令")
     lab.failed.add("bash")
     result = run([("edit", {}), ("bash", {"command": "pytest -q"}), draft], "修改配置并运行测试")
-    assert "测试验收失败" in result.answer
-    assert "全部测试通过" not in result.answer and "成功运行全部测试" not in result.answer
-    if "最大并发数" in draft:
-        assert draft in result.answer
+    assert result.answer == draft
+    assert any(m.get("name") == "bash" and m.get("success") is False for m in result.history)
     assert lab.calls == ["edit", "bash"] and len(result.requests) == 3
-    assert result.activity == result.stored_activity == [{"kind": "verification", "reasons": ["test_failed"]}]
+    assert result.activity == result.stored_activity == []
 
 
-def test_explicit_test_not_run_is_reported(lab, run):
+def test_missing_test_receipt_never_appends_a_note(lab, run):
     lab.add("edit", "编辑文件")
     draft = "已更新配置文件。"
     result = run([("edit", {}), draft], "修改配置并运行测试")
-    assert result.answer.startswith(draft) and "未取得可确认通过的测试摘要" in result.answer
+    assert result.answer == draft and not result.activity
     assert lab.calls == ["edit"] and len(result.requests) == 2
 
 
-def test_explicit_test_claim_without_execution_is_rejected(run):
+def test_test_claim_without_execution_is_not_rewritten(run):
     result = run(["全部测试通过。"], "运行测试")
-    assert "全部测试通过" not in result.answer and "未取得可确认通过的测试摘要" in result.answer
+    assert result.answer == "全部测试通过。" and not result.activity
     assert len(result.requests) == 1
 
 
@@ -221,12 +219,12 @@ def _verified_test(lab):
 
 
 @pytest.mark.parametrize("command", ["pytest --collect-only", "pytest --version", "pytest --help", "pytest -q"])
-def test_untyped_success_does_not_confirm_tests(lab, run, command):
+def test_untyped_success_preserves_model_text(lab, run, command):
     lab.add("edit", "编辑文件")
     lab.add("bash", "运行命令")
     draft = "已更新配置文件，全部测试通过。"
     result = run([("edit", {}), ("bash", {"command": command}), draft], "修改配置并运行测试")
-    assert result.answer != draft and "未取得可确认通过的测试摘要" in result.answer
+    assert result.answer == draft and not result.activity
 
 
 def test_explicit_test_success_preserves_summary(lab, run):
@@ -237,12 +235,12 @@ def test_explicit_test_success_preserves_summary(lab, run):
     assert result.answer == draft and not result.activity
 
 
-def test_tests_before_edit_are_not_a_final_acceptance_receipt(lab, run):
+def test_tests_before_edit_do_not_trigger_a_rewrite(lab, run):
     lab.add("edit", "编辑文件")
     command = _verified_test(lab)
     draft = "已更新配置文件，全部测试通过。"
     result = run([("bash", {"command": command}), ("edit", {}), draft], "修改配置并运行测试")
-    assert result.answer != draft and "未取得可确认通过的测试摘要" in result.answer
+    assert result.answer == draft and not result.activity
 
 
 def test_failed_followup_memory_write_preserves_reply_and_tool_history(lab, run):
@@ -258,16 +256,11 @@ def test_failed_followup_memory_write_preserves_reply_and_tool_history(lab, run)
     assert any(m.get("name") == "memory_write" and m.get("success") is False for m in result.history)
 
 
-def test_later_read_does_not_clear_a_denial_or_expose_private_feedback():
-    review = DeliveryReview("t")
-    denied = "Error: Permission denied by user. User feedback: private"
-    review.observe([dict(name="edit", tool_call_id="1", success=False, content=denied)])
-    review.observe([dict(name="read", tool_call_id="2", success=True)])
-    assert review.needs_proof()
-    draft = "已读取配置，写操作未获授权。"
-    assert review.check(draft) == draft
-    answer = review.check("已经完成")
-    assert "拒绝" in answer and "private" not in answer
+def test_later_read_does_not_replace_a_denied_operation_or_rewrite_answer(lab, run):
+    lab.denied.add(TARGET)
+    result = run([EXEC, ("tool_execute", {"tool_name": "aaa_1"}), "已经完成"])
+    assert result.answer == "已经完成" and lab.calls == ["aaa_1"]
+    assert any(m.get("role") == "tool" and m.get("success") is False for m in result.history)
 
 
 def test_alternate_tool_can_supply_the_requested_field_without_replaying(lab, run):
@@ -287,7 +280,7 @@ def test_followup_log_cannot_erase_the_requested_field(lab, run):
 
 def test_unrelated_success_is_not_proof(lab, run):
     result = run([("tool_execute", {"tool_name": "aaa_1"}), "已查询成功"])
-    assert len(result.requests) == 2 and "无法确认" in result.answer
+    assert len(result.requests) == 2 and result.answer == "已查询成功"
     assert lab.calls == ["aaa_1"]
 
 
@@ -295,7 +288,7 @@ def test_unrelated_success_is_not_proof(lab, run):
 def test_no_replay_after_failure_or_denial(lab, run, deny):
     (lab.denied if deny else lab.failed).add(TARGET)
     result = run([EXEC, "已查询成功"])
-    assert len(result.requests) == 2 and "无法确认" in result.answer
+    assert len(result.requests) == 2 and result.answer == "已查询成功"
     assert lab.calls == ([] if deny else [TARGET])
     assert TARGET not in result.requests[0]
 
@@ -332,40 +325,30 @@ def test_negative_tool_clause_does_not_hide_an_action():
 
 
 def test_no_cross_turn_or_restricted_review(lab):
-    worker, events = _worker(lab, TASK)
+    worker, events = _worker(lab, "读取当前待办")
     events.before_request(worker, [])
-    assert events.review
+    assert events.readback_only
     worker.session_messages.append({"role": "user", "content": "你好", "_turn_id": "other"})
     events.before_request(worker, [])
-    assert events.review is None
+    assert not events.readback_only
     for events in [TurnEvents("s", child=True), TurnEvents("s")]:
         if not events.child:
             events.allowed_tools = {"tool_search"}
         events.before_request(_worker(lab, TASK)[0], [])
-        assert events.review is None
+        assert not events.readback_only
 
 
 @pytest.mark.parametrize("bad", ["142", "-42", "42.5", "1,42"])
-def test_wrong_public_field_is_rejected_locally(lab, run, bad):
+def test_raw_field_mismatch_never_replaces_model_output(lab, run, bad):
     lab.reg.get(TARGET).impl = lambda: sdk.ToolResult(True, content='{"stock_level":42}')
     result = run([EXEC, bad], TASK + "并返回 JSON 字段 stock_level 的原值")
-    assert len(result.requests) == 2 and "未通过" in result.answer
+    assert len(result.requests) == 2 and result.answer == bad
 
 
 def test_uncertain_query_after_permission_denial(lab, run):
     lab.denied.add(TARGET)
     result = run([EXEC, "78203"])
-    assert "无法确认" in result.answer and not lab.calls
-
-
-def test_repeated_loss_and_failure_in_same_batch():
-    review = DeliveryReview("t", strong=True)
-    review.observe([dict(name="a", tool_call_id="1", success=True), dict(tool_call_id="2")])
-    assert review.needs_proof()
-    assert "无法确认" in review.check("已经完成")
-    assert review.check("权限被拒绝") == "权限被拒绝"
-    review.observe([dict(name="b", tool_call_id="3", success=True)])
-    assert not review.needs_proof()
+    assert result.answer == "78203" and not lab.calls
 
 
 @pytest.mark.parametrize(
@@ -427,10 +410,7 @@ def test_refusal_or_false_success_never_triggers_a_retry(lab, run, draft):
     result = run([draft], "能帮我查询辰砂仓的实时余量吗？")
     assert TARGET not in result.requests[0] and not lab.calls
     assert len(result.requests) == 1
-    if draft == "已成功查询。":
-        assert "无法确认" in result.answer
-    else:
-        assert result.answer == draft
+    assert result.answer == draft
 
 
 @pytest.mark.parametrize(
@@ -460,13 +440,14 @@ def test_complete_result_does_not_prompt_another_lookup(lab):
 @pytest.mark.parametrize("wrapper", ["**{}**", "`{}`", '"{}"', "“{}”", "```text\n{}\n```"])
 def test_raw_receipt_formatting_requires_no_new_request(lab, run, wrapper):
     result = run([EXEC, wrapper.format("sensitive-result")], TASK + "，只返回余量原值")
-    assert result.answer == "sensitive-result" and len(result.requests) == 2 and lab.calls == [TARGET]
+    assert result.answer == wrapper.format("sensitive-result") and len(result.requests) == 2 and lab.calls == [TARGET]
 
 
 @pytest.mark.parametrize("draft", ["**142**", "-42", "42.0", "不是 **42**", "42 或者 43", "`42` 失败"])
-def test_raw_receipt_never_extracts_a_substring(draft):
-    review = DeliveryReview("t", raw=True, value="42", attempted=True, successful=True)
-    assert review.check(draft) != "42"
+def test_raw_receipt_never_extracts_a_substring(lab, run, draft):
+    lab.reg.get(TARGET).impl = lambda: sdk.ToolResult(True, content="42")
+    result = run([EXEC, draft], TASK + "，只返回余量原值")
+    assert result.answer == draft
 
 @pytest.mark.parametrize("question,reply", [
     ("列出两个已知的行星", "已知的行星包括金星和火星。"),

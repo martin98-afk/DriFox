@@ -31,6 +31,7 @@ metadata:
 | 每轮结束提醒、设置钩子 | 已开放 AI 接管时直接用 `manage_capabilities` 的 save，正常结束用 Stop。按 [mcp.md](references/mcp.md) 验证 |
 | 软件崩溃卡顿、功能消失、日志、清理或重置 | [system-dirs.md](references/system-dirs.md) |
 | 软件各部分的关系、设置和插件的分工 | [architecture.md](references/architecture.md) |
+| 查哪些地方需要配置供应商和模型、插件在用什么模型 | 先用 `drifox_settings(scope="models")`，见 [models.md](references/models.md) |
 | 首次接入模型、API 地址、模型选择 | [models.md](references/models.md) |
 | 历史会话、分支、引用、交接 | [sessions.md](references/sessions.md) |
 | 团队模板、分工、任务板 | [teams.md](references/teams.md) |

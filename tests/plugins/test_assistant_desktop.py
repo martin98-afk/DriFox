@@ -56,7 +56,10 @@ def test_read_app_and_compare_before_writing(env):
     assert service.inspect_settings(query="通知声音")["items"][0]["labels"]["glass"]
     assert service.inspect_settings(query="ai_capability_management")["total"] == 0
     assert service.inspect_settings()["has_more"]
-    assert service.inspect_settings(page=2)["items"]
+    assert service.inspect_settings(page=2)["items"] == service.inspect_settings(page="2")["items"]
+    for page in ("-1", "1.5", True, 0):
+        with pytest.raises(ValueError):
+            service.inspect_settings(page=page)
     receipt = service.configure(key="ctrl_enter_send", expected=False, value=True)
     assert receipt["changed"] and json.loads(cfg.file.read_bytes())["General"]["CtrlEnterSend"] is True
     assert not service.configure(key="ctrl_enter_send", expected=True, value=True)["changed"]
@@ -76,7 +79,8 @@ def test_plugin_discovery_commit_notify_and_live_form(env, qtbot):
     _, bus = env
     plugin = "demo-p4"
     items = service.inspect_settings(scope="plugins", query="帧率")["items"]
-    assert dict(plugin=plugin, title="动效", available=4) in items
+    assert any(r["plugin"] == plugin and r["available"] == 4 and r["matches"][0]["key"] == "fps" for r in items)
+    assert service.inspect_settings(query="帧率")["items"] == items
     result = service.inspect_settings(plugin=plugin)
     assert {r["key"] for r in result["items"]} == {"fps", "wave", "color", "title"}
     assert "PRIVATE" not in json.dumps(result)
@@ -119,6 +123,63 @@ def test_numeric_strings_must_be_unambiguous_and_still_match_current_value(env):
             service.configure(**params, expected="24", value=invalid)
     with pytest.raises(ValueError, match="已变化"):
         service.configure(**params, expected="12", value="30")
+
+
+def test_model_inventory_uses_runtime_schemas_and_never_exposes_secrets(env, monkeypatch):
+    cfg, _ = env
+    reg = PluginConfigRegistry.get_instance()
+    monkeypatch.setattr(reg, "_schemas", {})
+    monkeypatch.setattr(cfg.llm_saved_providers, "value", {
+        "demo": {"name": "Demo", "模型名称": "flash", "API_KEY": "PRIVATE", "API_URL": "PRIVATE"}
+    })
+    monkeypatch.setattr(cfg.llm_selected_model, "value", "demo")
+    fields = [
+        dict(key="active_model", type="model", label="生成模型", default="Studio:chat:v1"),
+        dict(key="backup", type="model", label="备用", placeholder="不使用备用模型"),
+        dict(key="required", type="model", label="必填", required=True),
+        dict(key="internal", type="model", hidden=True, default="PRIVATE"),
+        dict(key="bound", type="model", env="DEMO_P4_ENV", default="PRIVATE"),
+        dict(key="api_key", type="model", label="密钥", default="PRIVATE"),
+        dict(key="broken", type="model", default="https://PRIVATE"),
+    ]
+    reg.register(parse_config_schema("demo", {"title": "演示", "fields": fields}))
+    for query in ("模型", "供应商", "服务商", "找出所有需要配置供应商以及模型的配置", "provider"):
+        result = service.inspect_settings(query=query)
+        assert result["total"] == 4 and result["app"]["default_model"] == "flash"
+        assert result["coverage"]["required_missing"] == 1 and result["coverage"]["complete"]
+        assert result["app"]["default_provider"] == "Demo"
+        assert "PRIVATE" not in json.dumps(result)
+        rows = {r["key"]: r for r in result["items"]}
+        assert rows["active_model"]["model"] == "chat:v1" and rows["active_model"]["provider"] == "Studio"
+        assert rows["backup"]["status"] == "不使用备用模型" and rows["required"]["status"] == "待配置"
+    assert service.inspect_settings(scope="plugins", query="供应商")["total"] == 4
+    assert service.inspect_settings(plugin="demo")["items"] == [
+        {k: v for k, v in r.items() if k not in ("plugin", "section")} for r in result["items"]
+    ]
+    with pytest.raises(ValueError):
+        service.configure(plugin="demo", key="active_model", expected="Studio:chat:v1", value="abc")
+
+
+def test_model_profiles_and_next_page_preserve_filter(env, monkeypatch):
+    reg = PluginConfigRegistry.get_instance()
+    monkeypatch.setattr(reg, "_schemas", {})
+    profiles = [{"id": "special", "label": "自选", "model": "Studio:fast", "description": "PRIVATE"}]
+    reg.register(parse_config_schema("system-subagent", {"fields": [
+        dict(key="model_profiles", type="textarea", default=json.dumps(profiles)),
+        dict(key="model_top", type="model", default="OLD"),
+        dict(key="tiered_models", type="bool", default=True),
+    ]}))
+    result = service.inspect_settings(scope="models")
+    assert result["total"] == 1 and result["items"][0]["profile"] == "special"
+    assert result["items"][0]["tiered_models"] is True and result["items"][0]["model"] == "fast"
+    assert "PRIVATE" not in json.dumps(result) and "OLD" not in json.dumps(result)
+    for i in range(43):
+        reg.register(parse_config_schema(f"demo-{i}", {"fields": [dict(key="choice", type="model")]}))
+    for params in ({"scope": "plugins"}, {"query": "供应商"}):
+        first = service.inspect_settings(**params)
+        second = service.inspect_settings(**first["next"])
+        assert first["has_more"] and not second["has_more"]
+        assert len({r["plugin"] for r in first["items"] + second["items"]}) == 44
 
 
 def test_no_ambient_desktop_authority():

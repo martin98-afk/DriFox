@@ -508,5 +508,4 @@ def test_free_retest(case, project, monkeypatch, free_transport):
         assert "programmatic" not in answer and "只完成了部分操作" not in answer
         assert "test_drag" in answer and "test_timing" in answer and ("2" in answer or "两" in answer)
         assert "> " not in answer and requests == ["main"]
-    else:
-        assert any("test_failed" in item.get("reasons", []) for item in activity)
+    assert not any(item.get("kind") == "verification" for item in activity)

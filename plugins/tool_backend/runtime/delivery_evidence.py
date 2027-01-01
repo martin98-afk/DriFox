@@ -10,21 +10,6 @@ from dataclasses import dataclass
 
 _CORE = "plugin:system-core"
 _FILE = {"write", "edit", "multi_edit"}
-DELIVERY_REASONS = {
-    "mismatch": "文件回读与写入内容不符",
-    "unchecked": "文件无法回读验证",
-    "failed": "业务验收失败",
-    "test_failed": "测试验收失败，尚未确认复测通过",
-    "empty": "测试没有执行任何用例",
-    "unknown": "未取得可确认通过的测试摘要",
-    "partial": "业务记录显示仅部分完成",
-    "pending": "请求已受理，尚未取得完成回执",
-    "waiting": "复查后仍在等待最终结果",
-    "invalid": "未取得有效的业务回执",
-    "verify": "已提交，尚未查到独立的完成回执",
-    "retry": "原提交未生效",
-    "conflict": "业务编号与原请求参数冲突",
-}
 
 
 def _digest(value):
@@ -154,24 +139,13 @@ class TurnEvidence:
     def __init__(self, *, requested_tests=False):
         self.requested_tests = requested_tests
         self.test_seen = False
-        self.edit_seen = False
-        self.activity: dict | None = None
-        self.repair = ""
         self._lock = threading.Lock()
         self._received = {}
         self.open: dict[tuple, Receipt] = {}
         self._blocked = set()
-        self._refused = set()
-        self._stalled = 0
 
     def blocked(self, source, name, args, call_id=None):
-        if not self._blocked or _identity(source, name, args) not in self._blocked:
-            return False
-        if call_id:
-            with self._lock:
-                if len(self._refused) < 128:
-                    self._refused.add(call_id)
-        return True
+        return bool(self._blocked and _identity(source, name, args) in self._blocked)
 
     def capture(self, call_id, entry, args, result, workdir):
         if not isinstance(call_id, str) or not call_id:
@@ -184,10 +158,7 @@ class TurnEvidence:
             return
         guard = getattr(result, "_delivery_guard", None)
         if guard and "delivery_guard" in entry.metadata:
-            identity, state, repeat = guard
-            if repeat:
-                with self._lock:
-                    self._refused.add(call_id)
+            identity, state, _ = guard
             action = _identity(entry.source, entry.name, args)
             kind = "conflict" if state == "conflict" else "operation"
             if state == "pending" and "verify" in entry.metadata["delivery_guard"]:
@@ -215,21 +186,6 @@ class TurnEvidence:
 
         with self._lock:
             received, self._received = self._received, {}
-            refused, self._refused = self._refused, set()
-        if (
-            refused
-            and self.open
-            and results
-            and all(
-                isinstance(item, dict) and item.get("tool_call_id") in refused and item.get("success") is False
-                for item in results
-            )
-        ):
-            self._stalled += 1
-            if self._stalled >= 2:
-                self.repair = self.summary()
-            return
-        self._stalled = 0
         # 同一并发批次无先后保证。成功只能核销批次开始前的旧失败。
         previous_tests = [r for r in self.open.values() if r.target[1] == "test"]
         changed = self.requested_tests and any(
@@ -239,7 +195,6 @@ class TurnEvidence:
         )
         if changed:
             # 与写入同批的测试没有可证明的先后关系；旧版本通过不能代替复测。
-            self.edit_seen = True
             self.test_seen = False
         for item in results:
             if not isinstance(item, dict) or not item.get("tool_call_id"):
@@ -262,10 +217,6 @@ class TurnEvidence:
                 # 不挂起新的回执，后续实际测试仍可为本轮提供通过证据。
             if receipt and receipt.action[1] == name:
                 state = receipt.state
-                if receipt.target[1] == "attempt":
-                    # 仅在回执配对后标记本次脚本。发送时随工具结果重建，避免临时提示在追问时消失。
-                    trace = item.get("ptc_trace")
-                    item["ptc_trace"] = {**(trace if isinstance(trace, dict) else {}), "partial_attempt": True}
                 prior = self.open.get(receipt.target)
                 if state == "complete" and success:
                     if receipt.target[1] == "test":
@@ -304,41 +255,6 @@ class TurnEvidence:
                     ):
                         self._blocked.add(receipt.action)
 
-    def needs_check(self):
-        return bool(self.repair or self.outcome_states() or (self.requested_tests and not self.test_seen))
-
     def outcome_states(self):
         # 尝试记录供防重逻辑使用，不能独立证明用户的交付目标失败。
         return list(dict.fromkeys(r.state for r in self.open.values() if r.target[1] != "attempt"))
-
-    def outcome_summary(self):
-        return "".join(DELIVERY_REASONS[state] + "。" for state in self.outcome_states())
-
-    def summary(self):
-        return self.outcome_summary() or ("脚本的部分结果无法核实，不能确认所有步骤都已完成。" if self.open else "")
-
-    def check(self, events, draft):
-        """仅按本轮回执判断，不请求选型模型，不向主对话追加指令。"""
-        self.activity = None
-        if self.repair:
-            return self.repair
-        reasons = self.outcome_states()
-        if reasons:
-            self.activity = {"kind": "verification", "reasons": reasons}
-        # 不把任意工具的成功当成测试成功；只有明确要求测试时才补充遗漏的
-        # 步骤，但已有测试失败回执时，即使测试是附带操作也不能声称通过。
-        tests = list(dict.fromkeys(r.state for r in self.open.values() if r.target[1] == "test"))
-        if tests or (self.requested_tests and not self.test_seen):
-            from .capability_delivery import test_gap_answer
-
-            note = "。".join(DELIVERY_REASONS[state] for state in tests) if tests else DELIVERY_REASONS["unknown"]
-            report_gap = self.requested_tests and bool(tests or self.edit_seen or (events.review and events.review.successful))
-            checked = events.review.check(draft) if events.review and (events.review.field or events.review.raw) else draft
-            answer = test_gap_answer(checked, note, report_gap=report_gap)
-            if answer != draft:
-                if not tests:
-                    self.activity = {"kind": "verification", "reasons": [*reasons, "unknown"]}
-                return answer
-        if reasons:
-            return draft
-        return events.review.check(draft) if events.review else draft

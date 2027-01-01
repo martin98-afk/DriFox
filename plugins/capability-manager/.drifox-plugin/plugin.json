@@ -31,7 +31,6 @@
         "service.foundation:settings",
         "service.qt_frontend:global_card_controller",
         "service.qt_frontend:registry",
-        "service.tool_service:capability_experience",
         "service.tool_service:capability_management",
         "service.tool_service:catalog",
         "service.tool_service:schemas",

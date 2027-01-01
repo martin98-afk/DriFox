@@ -132,7 +132,6 @@
     "service.session_storage:token_usage_stats",
     "service.system-subagent:profile_model",
     "service.system-subagent:subagent_session",
-    "service.tool_service:delivery_evidence",
     "service.tool_service:local_mcp_gateway",
     "service.tool_service:lsp_settings",
     "service.tool_service:mcp",

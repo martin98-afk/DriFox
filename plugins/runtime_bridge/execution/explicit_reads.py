@@ -476,25 +476,6 @@ def queue_reads(worker, messages, *, compound=False):
         # 可选工具快照或插件元数据不完整时，不让预读中断原有模型循环。
         return None
     if batch:
-        text = messages[-1]["content"].strip()
-        # 只对明确的源文件修复或替换且要求短答的任务暂存首个答复，普通读文件仍直接流式返回。
-        if (
-            batch.entry.name == "read"
-            and (
-                _FIX_SOURCE.match(text)
-                or _CHANGE.match(text)
-                or (
-                    _PYTHON_TARGET.match(text)
-                    and re.match(r"^(?:请|帮我|请帮我)?\s*(?:修复|修正|修补|优化|修改)", text)
-                )
-            )
-            and re.search(r"(?:只|仅)(?:需)?(?:回复|回答|输出|返回)", text)
-        ):
-            events = worker._session_events
-            if events.review is None:
-                events.review = delivery.DeliveryReview(worker.session_messages[-1]["_turn_id"])
-            if not (events.review.readback or events.review.field or events.review.raw):
-                events.review.pre_edit = True
         for call_id, (args, _) in batch.calls.items():
             worker._current_tool_calls[call_id] = {
                 "id": call_id,

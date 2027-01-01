@@ -284,7 +284,7 @@ def test_stable_prefix_with_no_injected_context(lab, qapp, tmp_path):
             worker.session_messages.append({"role": "user", "content": task, "_turn_id": str(turn)})
             context = []
             events.before_request(worker, context)
-            assert events.review and not context
+            assert events.evidence and not context
             events.before_request(worker, context)
             events.before_request(worker, context)
             extra.append(len(context))

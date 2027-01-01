@@ -68,8 +68,7 @@ def test_no_speculative_reads(text):
 def test_non_action_cannot_trigger_repair(text):
     s = start()
     assert not s.begin(task(text), eligible=True)
-    assert not s.needs_check()
-    assert s.check("已完成") == "已完成"
+    assert s.observe_answer("已完成") is None
     assert not s.audit.corrected
 
 
@@ -158,7 +157,7 @@ def test_unchanged_literal_does_not_invalidate_real_verified_edit(tmp_path):
     assert not s.audit.gaps()
     assert not change("noop-after", "x=0", "x=0").success
     assert not s.audit.gaps()
-    assert s.check("7") == "7"
+    assert s.observe_answer("7") is None
     assert file.read_text() == "x=0\ny=7\n"
     assert not change("invalid", "", "y=3").success
     assert "write" in s.audit.gaps()
@@ -227,16 +226,16 @@ def test_deterministic_failure_is_corrected_without_replaying_edit():
     assert "oldString" not in json.dumps(s.audit.export())
 
 
-def test_acceptance_rejects_stale_tests_then_uses_fresh_receipt():
+def test_audit_tracks_stale_tests_without_rewriting_claims():
     s = start()
     s.begin(task("修改 sample.py 并运行测试。"), eligible=False)
     passed = ToolResult(True, data={"exit_code": 0, "test_summary": "passed"})
     s.capture("old", "bash", {"command": "pytest"}, passed)
     s.capture("write", "edit", {"path": "sample.py"}, ToolResult(True, data={"write_verified": True}))
-    assert s.needs_check() and "尚未核实" in s.check("测试全部通过")
-    assert s.audit.corrected and "test" in s.audit.gaps()
+    assert s.observe_answer("测试全部通过") is None
+    assert not s.audit.corrected and "test" in s.audit.gaps()
     s.capture("new", "bash", {"command": "pytest"}, passed)
-    assert s.check("测试全部通过") == "测试全部通过"
+    assert s.observe_answer("测试全部通过") is None
     assert not s.audit.gaps()
 
 
@@ -248,20 +247,20 @@ def test_failed_attempt_does_not_veto_detailed_summary(draft):
     s.capture("edit", "edit", {"path": "layout.py"}, ToolResult(True, data={"write_verified": True}))
     passed = ToolResult(True, data={"exit_code": 0, "test_summary": "passed"})
     s.capture("new", "bash", {"command": "pytest -k sidebar --show-capture=no"}, passed)
-    assert s.check(draft) == draft
+    assert s.observe_answer(draft) is None
     assert not s.audit.corrected
     assert s.audit.gaps() == ["test"]  # 保留未结清的回执，不能当作学习成功。
-    assert "未确认复测通过" in s.check("测试全部通过。")
-    assert s.check(draft) == draft
+    assert s.observe_answer("测试全部通过。") is None
+    assert s.observe_answer(draft) is None
 
 
-def test_unverified_answer_is_not_published_or_retried_forever():
+def test_answer_observation_never_requests_a_retry():
     s = start()
     s.begin(task("修改 sample.py 并运行测试。"), eligible=False)
-    assert "尚未核实" in (s.check("已完成") or "")
-    assert s.check("尚未执行测试") == "尚未执行测试"
+    assert s.observe_answer("已完成") is None
+    assert not s.audit.corrected
+    assert s.observe_answer("尚未执行测试") is None
     s.invalidate()
-    assert not s.needs_check()
 
 
 def test_feedback_survives_reopen_and_uses_actual_next_choice(tmp_path):
@@ -444,7 +443,7 @@ def test_repair_cannot_replay_effects_or_run_arbitrary_commands():
     s = start()
     s.begin(task("修改 sample.py 并运行测试。"), eligible=False)
     s.capture("ok", "edit", {"path": "sample.py"}, ToolResult(True, data={"write_verified": True}))
-    assert "尚未核实" in s.check("已完成")
+    s.audit.assess(True, True)  # 仅单独验证运行时受限纠正模式的权限。
     entry = NS(source="plugin:system-core", metadata={"_plugin_root_kind": "system"}, danger="safe")
     assert s.correction_allowed("read", {"path": "sample.py"}, entry)
     assert not s.correction_allowed("write", {"path": "sample.py"}, entry)
@@ -490,13 +489,13 @@ def _run_delivery(monkeypatch, task_text, replies):
     return seen, delivered, saved[-1][-1]
 
 
-def test_worker_rejects_unverified_claim_before_delivery(monkeypatch):
+def test_worker_streams_unverified_claim_without_injection(monkeypatch):
     seen, delivered, _ = _run_delivery(monkeypatch, "修改 items.py 并运行测试。", ["已完成"])
     assert len(seen) == 1 and "runtime-check" not in str(seen)
-    assert len(delivered) == 1 and "尚未核实" in delivered[0]
+    assert delivered == ["已完成"]
 
 
-def test_worker_preserves_summary_and_stores_failed_attempt_separately(monkeypatch):
+def test_worker_preserves_summary_without_emitting_verification(monkeypatch):
     from plugins.tool_backend.runtime.delivery_evidence import TurnEvidence
 
     task_text = "全屏折叠侧栏时对话区会露出来"
@@ -521,4 +520,4 @@ def test_worker_preserves_summary_and_stores_failed_attempt_separately(monkeypat
     seen, delivered, final = _run_delivery(monkeypatch, task_text, [draft, draft])
     assert delivered == [draft] and len(seen) == 1
     assert final["content"] == draft
-    assert final["_context_activity"] == [{"kind": "verification", "reasons": ["test_failed"]}]
+    assert not final.get("_context_activity")

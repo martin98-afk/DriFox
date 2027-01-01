@@ -46,13 +46,14 @@ def register(registry):
     )
     add(
         "drifox_settings", "查询软件设置与插件配置",
-        "查看或修改 DriFox 软件设置、插件配置前先查当前值、可选值和范围。默认查软件，"
-        "scope=plugins 查插件目录，传 plugin 标识查该插件的公开字段。要修改时用 manage_settings，expected 填返回的 value。",
+        "查看或修改 DriFox 软件设置、插件配置前先查当前值、可选值和范围。关键词默认跨软件和插件搜索。"
+        "盘点供应商、服务商和模型配置用 scope=models，包含软件入口、全部已注册公开模型选择、跟随规则。coverage.complete 为真时无需再逐项查插件或读文件。"
+        "scope=plugins 查插件目录，传 plugin 查详情，翻页照用 next。仅可写项用 manage_settings，expected 填返回的 value。",
         {
             "query": query,
-            "scope": {"type": "string", "enum": ["app", "plugins"]},
+            "scope": {"type": "string", "enum": ["auto", "app", "plugins", "models"]},
             "plugin": {"type": "string", "description": "准确插件 ID，可省略 scope"},
             "page": {"type": "integer", "minimum": 1},
         },
-        _settings, ["系统设置", "修改软件设置", "更改插件配置", "通知声音", "深色模式", "回车换行", "界面字号"],
+        _settings, ["供应商和模型配置", "模型设置", "服务商", "系统设置", "修改软件设置", "更改插件配置", "通知声音", "深色模式", "回车换行", "界面字号"],
     )

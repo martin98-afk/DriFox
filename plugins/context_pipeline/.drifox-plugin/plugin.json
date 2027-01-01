@@ -24,8 +24,7 @@
     "service.runtime_service:runtime_audit_api",
     "service.session_service:message_content_api",
     "service.session_service:session_io",
-    "service.session_storage:storage",
-    "service.tool_service:delivery_evidence"
+    "service.session_storage:storage"
   ],
   "system_services": {
     "contract_only": true,

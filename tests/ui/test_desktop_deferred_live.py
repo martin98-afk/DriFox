@@ -50,6 +50,9 @@ def desktop_case(ui_app, qtbot, monkeypatch, tmp_path):
     # ui_app 不启动插件扫描器。按实际随包清单注入各插件的权限。
     capabilities = CapabilityRegistry.get_instance()
     root = Path(__file__).resolve().parents[2] / "plugins"
+    for name in ("system-subagent", "system-context", "system-title-generator", "system-follow-up", "system-question"):
+        manifest = json.loads((root / name / ".drifox-plugin/plugin.json").read_bytes())
+        schemas.register(parse_config_schema(name, manifest["config_schema"]))
     declared = {name: set(json.loads((root / name / ".drifox-plugin/plugin.json").read_bytes())["capabilities"])
                 for name in ("assistant_hub", "system-diagnostics", "capability-manager")}
     original = capabilities.resolve_declared
@@ -58,8 +61,9 @@ def desktop_case(ui_app, qtbot, monkeypatch, tmp_path):
                          ("system-diagnostics", "plugin_inspect"), ("capability-manager", "manage")):
         tools = import_module(f"plugins.{name}.tools.{module}")
         tools.register(_PluginRegistryProxy(reg, name))
+    import_module("plugins.system-core.tools.file_tools").register(_PluginRegistryProxy(reg, "system-core"))
     assert reg.has("manage_settings")
-    direct = {"tool_search", "tool_execute"}
+    direct = {"tool_search", "tool_execute", "read", "grep", "glob"}
     exposed = project_tools(reg.schemas(), cfg, direct_names=direct)
     assert {t["function"]["name"] for t in exposed} == direct
     model_tools = [dict(name=f["name"], description=f["description"], input_schema=f["parameters"])
@@ -76,6 +80,7 @@ def desktop_case(ui_app, qtbot, monkeypatch, tmp_path):
         trace.append(target)
         allowed = {"tool_search", "drifox_ui", "drifox_settings", "manage_settings"}
         if target not in allowed:
+            print("UNAVAILABLE", target, flush=True)
             return False, "测试环境未开放此操作"
         if target == "manage_settings" and (params.get("plugin", ""), params.get("key")) not in {
             ("", "ctrl_enter_send"), (plugin, "frame_rate")
@@ -108,15 +113,34 @@ def test_deferred_config_dispatch(desktop_case):
         ok, output = dispatch("tool_execute", {"tool_name": target, "arguments": params})
         assert ok, output
     check()
+    ok, output = dispatch("tool_execute", {"tool_name": "drifox_settings", "arguments": {"query": "供应商"}})
+    assert ok, output
+    result = json.loads(output)
+    assert result["plugins"] == 5 and result["total"] == 10 and not result["has_more"], result
 
 
 @pytest.mark.skipif(os.getenv("DRIFOX_DESKTOP_LIVE") != "1", reason="需显式开启真实模型测试")
 def test_model_discovers_settings_and_edits(desktop_case, send_model):
     tools, dispatch, trace, check = desktop_case
-    history = [{"role": "user", "content": (
-        "看看我当前的 DriFox 界面，帮我把发送消息改成 Ctrl+Enter，回车换行。"
-        "再把极光动效插件的帧率调到 24。请直接改好并核对结果。"
-    )}]
+    _ask(send_model, tools, dispatch, trace,
+         "看看我当前的 DriFox 界面，帮我把发送消息改成 Ctrl+Enter，回车换行。"
+         "再把极光动效插件的帧率调到 24。请直接改好并核对结果。")
+    assert trace[0] == "tool_search" and "drifox_ui" in trace
+    assert trace.index("drifox_settings") < trace.index("manage_settings")
+    check()
+
+
+@pytest.mark.skipif(os.getenv("DRIFOX_DESKTOP_LIVE") != "1", reason="需显式开启真实模型测试")
+def test_model_discovers_model_settings_without_files(desktop_case, send_model):
+    tools, dispatch, trace, _ = desktop_case
+    answer = _ask(send_model, tools, dispatch, trace, "找出所有需要配置供应商以及模型的配置")
+    print("INVENTORY", answer, flush=True)
+    assert "drifox_settings" in trace and set(trace) <= {"tool_search", "drifox_settings", "drifox_ui"}
+    assert all(term in answer for term in ("压缩", "子代理", "追问", "标题", "超时"))
+
+
+def _ask(send_model, tools, dispatch, trace, task):
+    history = [{"role": "user", "content": task}]
     for step in range(12):
         data = send_model(history, tools, "请根据实际情况帮助用户完成任务。")
         print("MODEL", data["model"], step + 1, flush=True)
@@ -124,7 +148,7 @@ def test_model_discovers_settings_and_edits(desktop_case, send_model):
         uses = [b for b in blocks if b["type"] == "tool_use"]
         if not uses:
             print("LIVE", data["model"], step + 1, trace, flush=True)
-            break
+            return "".join(b["text"] for b in blocks if b["type"] == "text")
         history.append({"role": "assistant", "content": blocks})
         results = []
         for use in uses:
@@ -132,7 +156,4 @@ def test_model_discovers_settings_and_edits(desktop_case, send_model):
             results.append(dict(type="tool_result", tool_use_id=use["id"], content=text, is_error=not ok))
         history.append({"role": "user", "content": results})
     else:
-        pytest.fail("超出请求预算")
-    assert trace[0] == "tool_search" and "drifox_ui" in trace
-    assert trace.index("drifox_settings") < trace.index("manage_settings")
-    check()
+        pytest.fail(f"超出请求预算 {trace}")

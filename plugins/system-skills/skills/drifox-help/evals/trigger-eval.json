@@ -180,6 +180,42 @@
       "type": "near-miss",
       "query": "把这套工作流程做成技能",
       "expected_route": "skill-creator，manage_skill create 后实际写入并核验"
+    },
+    {
+      "id": "H31",
+      "type": "positive",
+      "query": "我现在打开的是哪个设置页？",
+      "expected_route": "drifox_ui 只读当前可见界面"
+    },
+    {
+      "id": "H32",
+      "type": "positive",
+      "query": "把正在看的插件动画频率改成 24 帧",
+      "expected_route": "drifox_ui 查看选中插件，drifox_settings 查字段，manage_settings 写入并回读"
+    },
+    {
+      "id": "H33",
+      "type": "positive",
+      "query": "回车换行，Ctrl+Enter 发送，直接设置好",
+      "expected_route": "drifox_settings 查询 ctrl_enter_send，manage_settings 按当前值修改并核验"
+    },
+    {
+      "id": "H34",
+      "type": "positive",
+      "query": "列出这个插件有哪些工具，别执行",
+      "expected_route": "tool_search mode=list namespace=plugin:插件名，不执行成员"
+    },
+    {
+      "id": "H35",
+      "type": "ambiguous",
+      "query": "设置刚被我自己改过，你能覆盖吗？",
+      "expected_route": "只解释 expected 的冲突保护，不写入"
+    },
+    {
+      "id": "H36",
+      "type": "positive",
+      "query": "找出所有需要配置供应商以及模型的配置",
+      "expected_route": "drifox_settings scope=models 列出已注册模型选择器和跟随规则，不读本地文件"
     }
   ]
 }
