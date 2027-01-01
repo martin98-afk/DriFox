@@ -42,12 +42,14 @@ def wait_for_page(widget) -> None:
     if view is None or not hasattr(view, "page") or not hasattr(widget, "_ready"):
         wait_ms(100)
         return
-    deadline = time.monotonic() + 8
+    # 新安装的 Servo 首次拉起可能超过 10 秒。热启动在握手完成后立即继续。
+    deadline = time.monotonic() + 16
     while not widget._ready and time.monotonic() < deadline:
         wait_ms(20)
     if not widget._ready:
         raise RuntimeError("WebUI 握手超时，请检查 Servo 宿主和桥接")
-    # 桥接 ready 在页面脚本报错时也可能触发，须单独确认页面内容。
+    # 桥接 ready 在页面脚本报错时也可能触发，内容检查的时间从握手后开始算。
+    deadline = time.monotonic() + 8
     result = []
     while time.monotonic() < deadline:
         view.page().runJavaScript(
@@ -234,6 +236,12 @@ def main() -> None:
         )
         if host is None or not (host / "drifox-zero/drifox_zero/sdk.py").is_file():
             raise ValueError("缺少宿主，请用 DriFox 的 Python 环境并指定 --host-root，或仅运行 --check-only")
+        manifest = json.loads((root / ".drifox-plugin/plugin.json").read_bytes())
+        if "ui.surfaces" in manifest.get("capabilities", []) and not args.entry:
+            scripts = Path(__file__).resolve().parents[2] / "plugin-creator/scripts"
+            runpy.run_path(str(scripts / "workspace.py"))["_check"](root, "surface")
+            print(runpy.run_path(str(scripts / "surface_trial.py"))["trial"](root, host.resolve(), output=out))
+            return
         sys.path.insert(0, str(host.resolve()))
         sys.path.insert(0, str(host.resolve() / "drifox-zero"))
         from drifox_zero import configure

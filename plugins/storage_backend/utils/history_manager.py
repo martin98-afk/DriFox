@@ -23,6 +23,7 @@ from datetime import datetime
 from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from weakref import WeakValueDictionary
 
 import orjson as json
 from loguru import logger
@@ -464,6 +465,13 @@ def flush_history_for_exit() -> bool:
 def pending_history_for_exit(store) -> dict:
     history = HistoryManager._instance
     return {} if history is None else history.pending_for_exit(store)
+
+
+class _TurnVersion:
+    """一次提问对应的正文版本。只跟随本轮已提交的写入前进。"""
+
+    def __init__(self, value: str | None):
+        self.value = value
 
 
 class HistoryManager:
@@ -1272,6 +1280,9 @@ class HistoryManager:
         """
         if not self._use_sqlite:
             return False
+        # 已加载的保存路径可能正持有历史锁。列表刷新先取加载锁再取历史锁，不能反向等待。
+        if self._history_loaded:
+            return True
         loaded_now = False
         with self._history_load_lock:
             if self._history_loaded:
@@ -3465,7 +3476,7 @@ class HistoryManager:
         #    构造期间即使主线程把它替换掉，旧 dict 内容也不会被改写。
         with self._history_lock:
             existing = self._history_by_id.get(session_id)
-        if existing is None and self._use_sqlite:
+        if existing is None and self._use_sqlite and getattr(self._snapshot_state()[2], "turn", None) is None:
             # 另一进程可能刚写入首条消息。先核对数据库版本，再决定是否确实没有该会话。
             self._reload_if_db_changed()
             with self._history_lock:
@@ -3645,6 +3656,39 @@ class HistoryManager:
         return self._use_sqlite and isinstance(self._session_store, SessionStreamCapability)
 
     @cached_property
+    def _turn_versions(self) -> WeakValueDictionary[str, _TurnVersion]:
+        # 只有尚存的 runner 或排队中的快照持有强引用。
+        return WeakValueDictionary()
+
+    def begin_turn_write(self, sid: str):
+        """让本轮的工具、片段和异步收尾使用同一个正文版本，不能重新认领被替换的会话。"""
+        store = self._session_store
+        if store is None or not self.writes_message_log or getattr(store, "supports_stream_version", False) is not True:
+            return None
+        self._ensure_history_loaded()
+        with self._history_lock:
+            record = self._failed_records.get(sid) or self._history_by_id.get(sid)
+            if record is None:
+                # 不在轻量列表的旧会话也要以提问时的版本为准。新会话保持仅创建语义。
+                record = store.get_session_header(sid)
+            turn = _TurnVersion((record or {}).get("content_version"))
+            self._turn_versions[sid] = turn
+
+        def write(callback, *args, **kwargs):
+            with self._history_lock:
+                if self._turn_versions.get(sid) is not turn:
+                    return False
+                state = self._snapshot_state()[2]
+                previous = getattr(state, "turn", None)
+                state.turn = turn
+                try:
+                    return callback(*args, **kwargs)
+                finally:
+                    state.turn = previous
+
+        return write
+
+    @cached_property
     def _stream_versions(self) -> dict[str, str | None]:
         # 热更新前创建的历史管理器也可能有未交付的片段。只从原内存快照恢复归属，
         # 重试时不能绑定数据库中刚被其他写入方替换的新正文。
@@ -3657,6 +3701,7 @@ class HistoryManager:
 
     def _forget_writes(self, session_id: str):
         self._invalidate_snapshot(session_id)
+        self._turn_versions.pop(session_id, None)
         self._streaming_ids.discard(session_id)
         self._stream_versions.pop(session_id, None)
         self._failed_records.pop(session_id, None)
@@ -3698,6 +3743,8 @@ class HistoryManager:
                         cached.pop("_inherit_columns", None)
                     if cached is not record or before != tuple(record[key] for key in fields):
                         self._mark_cache_dirty()
+                if (turn := self._turn_versions.get(sid)) is not None:
+                    turn.value = record["content_version"]
                 if record.pop("_has_stream_parts", False):
                     # 插话变更随版本迁移了片段。即使是重启后第一次写入，内存正文也仍缺少回复。
                     self._streaming_ids.add(sid)
@@ -3767,7 +3814,10 @@ class HistoryManager:
             if getattr(self._session_store, "supports_stream_version", False) is True:
                 if sid in self._failed_records and self._failed_records[sid].get("messages") == []:
                     return False
-                if sid not in self._stream_versions:
+                turn = self._turn_versions.get(sid)
+                if turn is not None and getattr(self._snapshot_state()[2], "turn", None) is turn:
+                    self._stream_versions[sid] = turn.value
+                elif sid not in self._stream_versions:
                     record = self._failed_records.get(sid) or self._history_by_id.get(sid)
                     if record is None:
                         record = self._session_store.get_session_header(sid)
@@ -3798,6 +3848,18 @@ class HistoryManager:
             m for m in added if m.get("_interject_pending") is not True
         ]
 
+    def _released_stream_baseline(self, sid: str):
+        """列表只剩摘要时，按数据库中的正式消息判断是否仅变更了待处理插话。"""
+        load = getattr(self._session_store, "get_full_session", None)
+        saved = load(sid) if callable(load) else None
+        if not isinstance(saved, dict) or not isinstance(saved.get("messages"), list):
+            return None
+        old = saved["messages"]
+        # 当前流式预览来自片段表，不属于原版本的正式消息。
+        if sid in self._streaming_ids and old and old[-1].get("_partial"):
+            old = old[:-1]
+        return {"messages": old}
+
     def _schedule_save(self, session_id: str = None, *, previous=None):
         """按会话提交当前变更。只为旧存储插件保留延迟调度。"""
         if not session_id:
@@ -3808,9 +3870,14 @@ class HistoryManager:
                 record = self._history_by_id.get(session_id)
                 if record is None or record.get("_messages_released"):
                     return
+                turn = self._turn_versions.get(session_id)
+                owned = turn is not None and getattr(self._snapshot_state()[2], "turn", None) is turn
+                baseline = previous
+                if turn is not None and not owned and previous and not previous.get("messages") and record["messages"]:
+                    baseline = self._released_stream_baseline(session_id)
                 # 已完成的回复会替代旧片段；待消费插话和仅元数据保存并未产生完整回复。
                 # 已提交的片段由消息日志随版本迁移，未提交的片段也必须按原顺序补交。
-                if session_id in self._failed_parts and not self._preserves_stream_parts(previous, record):
+                if session_id in self._failed_parts and not self._preserves_stream_parts(baseline, record):
                     self._failed_parts.pop(session_id, None)
                 # None 表示仅创建。空字符串是升级前已存在的旧会话版本。
                 if previous is not None and "content_version" in previous:
@@ -3818,9 +3885,20 @@ class HistoryManager:
                 if not previous or "content_version" in record or "_expected_content_version" in previous:
                     # 首次创建尚在重试时，后续编辑也必须保持仅创建语义。
                     record["_expected_content_version"] = record.get("content_version")
+                if turn is not None:
+                    if owned:
+                        # 即使列表刚从别的进程刷新，也只允许替换本轮最后一次成功写入的版本。
+                        record["_expected_content_version"] = turn.value
+                    elif (
+                        not previous
+                        or not record["messages"]
+                        or previous.get("content_version") != turn.value
+                        or not self._preserves_stream_parts(baseline, record)
+                    ):
+                        self._turn_versions.pop(session_id, None)
                 self._failed_records[session_id] = record
                 if not self._commit_pending(session_id, report_conflict=True):
-                    if session_id in self._streaming_ids and not self._preserves_stream_parts(previous, record):
+                    if session_id in self._streaming_ids and not self._preserves_stream_parts(baseline, record):
                         # 完整回复已到达，重试期间不能把磁盘上的半截回复展示成最新版本。
                         self._streaming_ids.discard(session_id)
                     self._failed_records[session_id] = copy.deepcopy(record)

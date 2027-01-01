@@ -1771,6 +1771,10 @@ def register(registry) -> None:
     registry.register("plugin.preferences", preferences, surface="ui", owner="qt_frontend")
 
     # 旧进程在启动时冻结能力目录，新槽位随下次启动发布，不阻断其它服务的热更新。
+    if catalog.get("ui.surfaces") is not None:
+        from .surfaces import surfaces
+
+        registry.register("ui.surfaces", surfaces, surface="ui", owner="qt_frontend")
     if catalog.get("ui.slots") is not None:
         registry.register("ui.slots", slots, surface="ui", owner="qt_frontend")
     registry.register("ui.panels", panels, surface="ui", owner="qt_frontend")

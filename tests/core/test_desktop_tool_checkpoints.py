@@ -28,7 +28,7 @@ def _start(store, monkeypatch, tmp_path):
     runner = backend.bind_ui_session(session.session_id, session)
     assert runner is not None
     engine = runner.engine
-    session.messages.append({"role": "user", "content": "问题", "_turn_id": "turn"})
+    session.messages.append({"role": "user", "content": "问题", "_turn_id": "turn", "timestamp": "2026-01-02 03:04:05"})
     engine._emit("user_added", session)
     # 只替换启动入口。模型与工具均由本地事件模拟，连接和执行端的信号、排序、存储用真实实现。
     monkeypatch.setattr(RuntimeConnection, "start", lambda self: None)
@@ -284,3 +284,223 @@ def test_late_partial_parallel_result_cannot_revert_completed_batch(live, qapp):
     rows = live.read()
     assert [m["tool_call_id"] for m in rows[2:-1]] == ["a", "b"]
     assert rows[-1]["content"] == "后续正文" and rows[-1]["_partial"]
+
+
+@pytest.mark.parametrize("at", ["before_user", "during_reasoning", "before_first_result", "before_full", "after_full"])
+def test_busy_database_retries_the_snapshot_before_newer_pieces(live, store, monkeypatch, at):
+    hm = live.backend._history_manager
+    monkeypatch.setattr(hm, "_retry_later", lambda: None)
+    db = store._db._conn
+    db.execute("PRAGMA busy_timeout=1")
+    locker = sqlite3.connect(store._db_path)
+    try:
+        if at == "before_user":
+            locker.execute("BEGIN IMMEDIATE")
+            live.engine._emit("user_added", live.session)
+        if at == "during_reasoning":
+            locker.execute("BEGIN IMMEDIATE")
+        _ask(live.port, "a", "b", reasoning="已知")
+        if at == "before_first_result":
+            locker.execute("BEGIN IMMEDIATE")
+        _done(live.port, "b")
+        if at == "before_full":
+            locker.execute("BEGIN IMMEDIATE")
+        _done(live.port, "a")
+        if at == "after_full":
+            locker.execute("BEGIN IMMEDIATE")
+        live.port._emit({"type": "reasoning", "text": "第2段"})
+        live.port._emit({"type": "delta", "text": "正文2"})
+    finally:
+        locker.close()
+        db.execute("PRAGMA busy_timeout=5000")
+    live.port._emit({"type": "delta", "text": "结尾"})
+    assert hm.flush_for_exit()
+    rows = live.read()
+    assert [m["role"] for m in rows] == ["user", "assistant", "tool", "tool", "assistant"]
+    assert rows[-1]["content"] == "正文2结尾"
+    assert [m["reasoning_content"] for m in rows if m["role"] == "assistant"] == ["已知", "第2段"]
+    assert [m["tool_call_id"] for m in rows[2:-1]] == ["a", "b"]
+
+
+@pytest.mark.parametrize("what", ["clear", "newer", "remove", "editor", "reload_newer", "reload_remove"])
+@pytest.mark.parametrize("step", ["mid", "after"])
+def test_turn_cannot_revive_deleted_or_replaced_history(live, store, what, step):
+    hm = live.backend._history_manager
+    sid = live.session.session_id
+    _ask(live.port, "a", "b")
+    if step == "after":
+        _done(live.port, "b")
+    other = [{"role": "user", "content": "另一个问题"}]
+    reload = what.startswith("reload_")
+    what = what.removeprefix("reload_")
+    if what == "clear":
+        assert hm.save_cleared_session(sid)
+    elif what == "newer":
+        assert store.save_session({"session_id": sid, "messages": other})
+    elif what == "remove":
+        assert store.delete_session(sid)
+    elif what == "editor":
+        assert hm.update_session_by_id(sid, other)
+    if reload:
+        hm._db_signature_stored = None
+        hm._reload_if_db_changed()
+    if step == "mid":
+        _done(live.port, "b")
+    _done(live.port, "a")
+    live.port._emit({"type": "delta", "text": "迟到"})
+
+    def check():
+        got = store.get_full_messages(sid)
+        if what == "remove":
+            assert store.get_session_header(sid) is None
+        elif what == "clear":
+            assert got == []
+        else:
+            assert len(got) == 1 and got[0]["content"] == "另一个问题"
+
+    check()
+    live.port.finished_with_messages.emit(live.port.get_interrupted_messages())
+    condition = live.backend._runner_persist_condition
+    with condition:
+        assert condition.wait_for(lambda: not live.backend._runner_persist_worker_running, 5)
+    check()
+
+
+@pytest.mark.parametrize("when", ["early", "late"])
+def test_pending_interject_at_checkpoint(live, when):
+    item = {"role": "user", "content": "待处理", "_interject_pending": True, "_interject": True, "_turn_id": "more"}
+    _ask(live.port, "1", "2")
+    if when == "early":
+        live.session.messages.append(item)
+    _done(live.port, "2")
+    if when == "late":
+        live.session.messages.append(item)
+    _done(live.port, "1")
+    live.port._emit({"type": "reasoning", "text": "等待插话"})
+    rows = live.read()
+    assert [m.get("content") for m in rows if m.get("role") == "user"] == ["问题", "待处理"]
+    assert sum(bool(m.get("_interject_pending")) for m in rows) == 1
+    assert [m.get("tool_call_id") for m in rows if m.get("role") == "tool"] == ["1", "2"]
+    assert rows[-1]["reasoning_content"] == "等待插话"
+
+
+@pytest.mark.parametrize("release", ["none", "messages", "reload"])
+def test_pending_interject_and_title_do_not_stop_the_live_turn(live, store, release):
+    hm = live.backend._history_manager
+    sid = live.session.session_id
+    _ask(live.port, "a")
+    if release == "messages":
+        assert hm.remove_session(sid)
+    elif release == "reload":
+        hm._db_signature_stored = None
+        hm._reload_if_db_changed()
+    assert hm.rename_session(sid, "手动标题")
+    assert hm.set_session_pinned(sid, True)
+    pending = {"role": "user", "content": "插入", "_turn_id": "more", "_interject": True, "_interject_pending": True}
+    live.session.messages.append(pending)
+    assert hm.update_session_by_id(sid, list(live.session.messages))
+    _done(live.port, "a")
+    live.port._emit({"type": "delta", "text": "后续回答"})
+    saved = live.read()
+    assert [m.get("tool_call_id") for m in saved if m["role"] == "tool"] == ["a"]
+    assert sum(bool(m.get("_interject_pending")) for m in saved) == 1
+    assert saved[-1]["content"] == "后续回答"
+    header = store.get_session_header(sid)
+    assert header["title"] == "手动标题" and header["pinned"]
+
+
+def test_clear_then_new_question_can_save_again(live):
+    hm = live.backend._history_manager
+    sid = live.session.session_id
+    _ask(live.port, "old")
+    assert hm.save_cleared_session(sid)
+    _done(live.port, "old")
+    assert not live.read()
+    live.session.set_messages([{"role": "user", "content": "新提问", "_turn_id": "next"}])
+    live.engine._emit("user_added", live.session)
+    live.port._emit({"type": "delta", "text": "新回答"})
+    assert [r["content"] for r in live.read()] == ["新提问", "新回答"]
+
+
+def test_background_reply_cannot_rebind_after_refresh(live, store):
+    hm = live.backend._history_manager
+    sid = live.session.session_id
+    live.backend.bind_ui_session(live.other.session_id, live.other)
+    _ask(live.port, "a")
+    _done(live.port, "a")
+    assert store.save_session({"session_id": sid, "messages": [{"role": "user", "content": "另一个问题"}]})
+    hm._db_signature_stored = None
+    hm._reload_if_db_changed()
+    live.port._emit({"type": "delta", "text": "迟到的正文"})
+    assert [m["content"] for m in live.read()] == ["另一个问题"]
+    live.engine._emit("error", "中断")
+    condition = live.backend._runner_persist_condition
+    with condition:
+        assert condition.wait_for(lambda: not live.backend._runner_persist_worker_running, 5)
+    assert [m["content"] for m in live.read()] == ["另一个问题"]
+
+
+def test_history_refresh_waiting_for_write_cannot_deadlock_checkpoint(live):
+    # 刷新已经取得加载锁，下一步要进入历史锁。已加载的保存路径不能持历史锁反向等它。
+    import threading
+
+    hm = live.backend._history_manager
+    _ask(live.port, "a")
+    assert hm._history_loaded
+    started, release = threading.Event(), threading.Event()
+
+    def hold():
+        with hm._history_load_lock:
+            started.set()
+            release.wait(5)
+
+    worker = threading.Thread(target=hold)
+    worker.start()
+    assert started.wait(3)
+    blocked = threading.Event()
+
+    def unblock():
+        blocked.set()
+        release.set()
+
+    timer = threading.Timer(1, unblock)
+    timer.start()
+    try:
+        _done(live.port, "a")
+    finally:
+        release.set()
+        timer.cancel()
+        worker.join(3)
+    assert not blocked.is_set()
+    assert live.read()[-1]["tool_call_id"] == "a"
+
+
+def test_idle_plugin_save_does_not_inherit_the_cancelled_writer(live):
+    hm = live.backend._history_manager
+    sid = live.session.session_id
+    _ask(live.port, "old")
+    assert hm.save_cleared_session(sid)
+    _done(live.port, "old")
+    live.backend._handle_runner_event(sid, "stream_finished", ())
+    assert sid not in live.backend._logged_turns
+    messages = [{"role": "user", "content": "插件任务"}]
+    assert live.backend.save_messages_to_session(messages, session_id=sid)
+    assert [r["content"] for r in live.read()] == ["插件任务"]
+
+
+def test_new_turn_owns_writes_even_when_an_old_snapshot_is_still_queued(live, monkeypatch):
+    hm = live.backend._history_manager
+    sid = live.session.session_id
+    queue = []
+    monkeypatch.setattr(
+        live.backend, "_queue_runner_session_persist", lambda _, snapshot, *args: queue.append(snapshot)
+    )
+    _ask(live.port, "old")
+    _done(live.port, "old")
+    live.port.finished_with_messages.emit(live.port.get_interrupted_messages())
+    assert len(queue) == 1
+    assert hm.save_cleared_session(sid)
+    live.session.set_messages([{"role": "user", "content": "再次发送", "_turn_id": "new"}])
+    live.engine._emit("user_added", live.session)
+    live.backend._write_runner_session_snapshot(hm, queue.pop())
+    assert [m["content"] for m in live.read()] == ["再次发送"]

@@ -24,7 +24,9 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 
 独立对话前端、自建输入框和消息气泡、通过能力池替换聊天界面时，用 `plugin_workspace` 的 `{"action":"guide","ui":"frontend"}` 查询协议，再用 `ui="frontend"` 创建空白草稿。仅通过会话能力访问后端。新建整套 UI 默认按独立前端指南用 ui/designs.json 和 api.design 设计多案，compare 实测并看对照图，再 choose 选优。用 `describe` 查签名及示例。获得运行授权时在每次修改后用 `{"action":"trial","ui":"frontend","name":"插件短名"}` 验证。失败时读取返回的现场图、控件尺寸、原始异常和对应文件，自己修复后复测。通过后停止。试运行使用本机回环应答，报告中与真实模型对话分开说明。
 
-整窗换肤、替换整个 UI、全窗接管或保留原输入框重做桌面时，通过 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"desktop"}`。同样用 `ui="desktop"` 创建独立用户插件草稿，声明布局服务并自己实现原生 Qt 视图。
+保留当前窗口布局，给原控件换肤、绘制玻璃气泡、波纹、动态壁纸或输入框描边时，先用 `plugin_workspace` 的 `{"action":"guide","ui":"surface"}`。以 `ui="surface"` 创建草稿，按语义目标用 `ui.surfaces` 绘制。用同一模式 check，可信草稿用 trial 拿宽窄图和绘制统计。无需宿主源码或其他插件实例。
+
+重排现有控件、替换整个 UI、全窗接管或保留原输入框重做桌面时，通过 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"desktop"}`。同样用 `ui="desktop"` 创建独立用户插件草稿，声明布局服务并自己实现原生 Qt 视图。
 
 1. 用一句话确认用途，已有明确要求就直接做。只在答案会影响成品时用 question 问一个问题，技术选型和目录由你处理。
 2. 先调用 plugin_workspace。未出现在工具列表时，用 tool_search 按工具名查询，通过 tool_execute 调用。缺少工具时说明需要启用内置技能库的制作工具。不要让用户找仓库。

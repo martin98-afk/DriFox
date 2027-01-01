@@ -1523,6 +1523,8 @@ class ChatBackend:
                 pass
         self._end_approval(session_id)
         self.__dict__.get("_retry_tails", {}).pop(session_id, None)
+        self.__dict__.get("_turn_writers", {}).pop(session_id, None)
+        self.__dict__.setdefault("_logged_turns", set()).discard(session_id)
         runner = self._session_runners.pop(session_id, None)
         if runner is None:
             return
@@ -2186,6 +2188,7 @@ class ChatBackend:
         if still_pending is not None:
             # 仅写恢复副本，不让部分结果进入当前模型上下文、工具进度或界面收尾。
             snapshot = _runner_snapshot(session, session_id, merged, self.get_session_project(session_id))
+            snapshot["_turn_write"] = self.__dict__.get("_turn_writers", {}).get(session_id)
             if still_pending():
                 self._write_runner_session_snapshot(self._history_manager, snapshot)
             return
@@ -2238,12 +2241,16 @@ class ChatBackend:
         if name == "user_added":
             if durable and not session.is_temp and session.messages:
                 # 引擎写入提问后立即建立日志基线。前端即使还没有收到通知，也能恢复本轮。
-                self._persist_runner_session(session)
+                begin = getattr(type(history), "begin_turn_write", None)
+                writers = self.__dict__.setdefault("_turn_writers", {})
+                writers[session_id] = begin(history, session_id) if callable(begin) else None
+                self._persist_runner_session(session, from_turn=True)
                 self.__dict__.setdefault("_logged_turns", set()).add(session_id)
             return
         if (
             name in ("content_received", "reasoning_content_received")
             and durable
+            and history is not None
             and session_id in self.__dict__.get("_logged_turns", ())
         ):
             piece = str(args[0] or "") if args else ""
@@ -2252,9 +2259,12 @@ class ChatBackend:
                 model = session.metadata.get("model") or {}
                 pending = tails.pop(session_id, None)
                 options = {"replace_tail": pending[1]} if pending and pending[0] == request_id else {}
-                history.append_stream_part(
-                    session_id, field, piece, model.get("model_name", ""), model.get("config_id", ""), **options
-                )
+                part = (session_id, field, piece, model.get("model_name", ""), model.get("config_id", ""))
+                writer = self.__dict__.get("_turn_writers", {}).get(session_id)
+                if writer is None:
+                    history.append_stream_part(*part, **options)
+                else:
+                    writer(history.append_stream_part, *part, **options)
             return
         if name in ("stream_finished", "error"):
             self.__dict__.setdefault("_logged_turns", set()).discard(session_id)
@@ -2315,7 +2325,7 @@ class ChatBackend:
             session.set_messages(self._stamp_runner_elapsed(runner, merged), preserve_compaction=False)
             if foreground:
                 if durable:
-                    self._persist_runner_session(session, asynchronous=True)
+                    self._persist_runner_session(session, asynchronous=True, from_turn=True)
                 return
         else:
             # 只有最终正文时仍需记录本轮耗时。
@@ -2333,7 +2343,7 @@ class ChatBackend:
                 pass
         try:
             self._persist_runner_session(
-                session, asynchronous=True, terminal_event=terminal_event, request_id=request_id
+                session, asynchronous=True, terminal_event=terminal_event, request_id=request_id, from_turn=True
             )
         except Exception:
             # 扩展字段的复制或导出也可能失败。沿用写入失败时的收尾规则，等待已排队的进度写完。
@@ -2393,7 +2403,13 @@ class ChatBackend:
         self._session_terminal_with_request = include_request_id
 
     def _persist_runner_session(
-        self, session, *, asynchronous: bool = False, terminal_event: str = "", request_id: str = "",
+        self,
+        session,
+        *,
+        asynchronous: bool = False,
+        terminal_event: str = "",
+        request_id: str = "",
+        from_turn: bool = False,
     ) -> None:
         """保存 runner 会话快照，SQLite 历史由单一后台队列串行落盘。"""
         hm = self._history_manager
@@ -2408,6 +2424,10 @@ class ChatBackend:
         # 获取消息、用量和项目时都可能重入保存，必须在读取第一项之前确定快照顺序。
         queued = asynchronous and getattr(hm, "writes_message_log", False) is True
         staging = queued and callable(getattr(type(hm), "stage_snapshot", None))
+        # 收尾消息可能晚于 stream_finished。空闲时插件主动保存则已与上一轮无关。
+        writer = None
+        if from_turn or sid in self.__dict__.get("_logged_turns", ()):
+            writer = self.__dict__.get("_turn_writers", {}).get(sid)
         with hm.stage_snapshot(sid) if staging else nullcontext() as activate:
             messages = list(getattr(session, "messages", None) or [])
             if not messages:
@@ -2416,6 +2436,7 @@ class ChatBackend:
                 return
 
             snapshot = _runner_snapshot(session, sid, messages, self.get_session_project(sid))
+            snapshot["_turn_write"] = writer
             if queued:
                 # 不在流式回调中同步写 SQLite。复制成功后再替换之前的完整快照。
                 snapshot["messages"] = _copy_message_data(messages, {})
@@ -2537,6 +2558,14 @@ class ChatBackend:
                     hm.discard_snapshot(sid, ticket)
                     raise
             return
+        writer = snapshot.get("_turn_write")
+        if writer is None:
+            self._apply_runner_session_snapshot(hm, snapshot)
+        else:
+            writer(self._apply_runner_session_snapshot, hm, snapshot)
+
+    def _apply_runner_session_snapshot(self, hm, snapshot: dict) -> None:
+        sid = snapshot["session_id"]
         project = snapshot["project"]
         worktree_path = snapshot["worktree_path"]
         raw_meta = snapshot["metadata"]
@@ -3291,6 +3320,7 @@ class ChatBackend:
             except Exception as e:
                 logger.warning(f"[ChatBackend] cleanup session runner {str(sid)[:8]}: {e}")
         self._session_runners.clear()
+        self.__dict__.get("_turn_writers", {}).clear()
         self._background_session_pending.clear()
         self._owned_session_ids.clear()
         with self._runner_persist_condition:

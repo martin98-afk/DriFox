@@ -25,6 +25,25 @@ def deployed(tmp_path, monkeypatch):
     return package
 
 
+def test_surface_authoring_without_source(deployed, tmp_path):
+    script = deployed / "skills/plugin-creator/scripts/workspace.py"
+    source = """
+import importlib.util,runpy,sys,json
+from pathlib import Path
+assert importlib.util.find_spec("drifox_zero") is None
+run = runpy.run_path(sys.argv[1])["workspace"]
+base = Path(sys.argv[2])
+assert "ui.surfaces" in run(base,"guide",ui="surface")
+run(base,"create","glow",ui="surface")
+run(base,"check","glow",ui="surface")
+draft=base/"plugin-drafts/glow"
+assert json.loads((draft/".drifox-plugin/plugin.json").read_bytes())["capabilities"]==["ui.surfaces"]
+entry=(draft/"ui/__init__.py").read_text()
+assert "ui.surfaces" in entry and "findChild" not in entry and "import plugins" not in entry
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-c", source, str(script), str(tmp_path.resolve())], check=True)
+
+
 def test_standalone_bundle_covers_host_components(deployed, tmp_path):
     script = deployed / "skills/plugin-creator/scripts/workspace.py"
     paths = runpy.run_path(str(script))["_PATHS"]

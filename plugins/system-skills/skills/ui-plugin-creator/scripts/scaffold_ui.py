@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
-UI_MODES = ("native", "web", "web-list")
+UI_MODES = ("native", "web", "web-list", "surface")
 POSITIONS = ("left", "right", "bottom", "full", "completion", "window")
 
 
@@ -47,10 +47,14 @@ def scaffold(root: Path, title: str, position: str, ui: str) -> None:
     root.mkdir(parents=True, exist_ok=False)
     page = root / "ui"
     page.mkdir()
-    (page / "__init__.py").write_bytes(registration(name, title, position).encode())
+    if ui == "surface":
+        shutil.copyfile(ASSETS / "starter_surface.py", page / "__init__.py")
+    else:
+        (page / "__init__.py").write_bytes(registration(name, title, position).encode())
     template = ASSETS / "web_list" if ui == "web-list" else ASSETS
     starter = "page.py" if ui == "web-list" else f"starter_{ui}.py"
-    shutil.copyfile(template / starter, page / "page.py")
+    if ui != "surface":
+        shutil.copyfile(template / starter, page / "page.py")
     if ui in ("web", "web-list"):
         shutil.copytree(ASSETS / "webui", page / "webui", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         for asset in ("view.js", "view.css"):
@@ -63,7 +67,7 @@ def scaffold(root: Path, title: str, position: str, ui: str) -> None:
         "version": "0.1.0",
         "components": {"ui": True},
         "api_version": 2,
-        "capabilities": ["ui.slots"],
+        "capabilities": ["ui.surfaces" if ui == "surface" else "ui.slots"],
     }
     # 最后写清单，避免监视器加载一半的代码。
     path = root / ".drifox-plugin" / "plugin.json"
@@ -84,6 +88,9 @@ def main() -> None:
         parser.error("目标已存在，未覆盖。修改插件时请直接编辑原代码。")
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
+    if args.ui == "surface":
+        print(f"已生成 {args.directory} 的原位装饰。用 plugin_workspace 的 trial 和 ui=surface 试运行。")
+        return
     print(f"已生成 {args.directory} ({args.position}, {args.ui})，请替换示例功能并用 preview_ui.py 验证。")
 
 

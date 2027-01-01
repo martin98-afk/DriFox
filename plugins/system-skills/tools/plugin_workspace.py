@@ -90,7 +90,7 @@ def _workspace(
 
 def register(registry):
     name = "plugin_workspace"
-    description = "DriFox 插件制作。整窗 Web 聊天前端用 ui=web-frontend，自动接会话，只写 HTML/CSS/JS，支持多方案实测。自主设计会话列表、消息和输入框的独立整窗前端用 ui=frontend，复用原控件用 ui=desktop。用 describe(query=能力名或关键词) 查询真实签名和示例。先 guide 再 create。check 仅静态检查。独立前端用 trial 在独立临时桌面运行可信草稿、自动收发校验和截图，按反馈修改直至通过。多方案必须写 ui/designs.json 与 api.design，执行 compare 看真实截图，再 choose 选优。review 重看。多方案改坏自动回滚。用户要求恢复时用 restore 恢复前端草稿。不会正式安装。"
+    description = "DriFox 插件制作。整窗 Web 聊天前端用 ui=web-frontend，自动接会话，只写 HTML/CSS/JS，支持多方案实测。自主设计会话列表、消息和输入框的独立整窗前端用 ui=frontend，原窗口换肤、动画和局部控件绘制用 ui=surface，支持 trial 截图和绘制统计。重排原控件用 ui=desktop。用 describe(query=能力名或关键词) 查询真实签名和示例。先 guide 再 create。check 仅静态检查。独立前端用 trial 在独立临时桌面运行可信草稿、自动收发校验和截图，按反馈修改直至通过。多方案必须写 ui/designs.json 与 api.design，执行 compare 看真实截图，再 choose 选优。review 重看。多方案改坏自动回滚。用户要求恢复时用 restore 恢复前端草稿。不会正式安装。"
     schema = {
         "type": "function",
         "function": {
@@ -158,8 +158,8 @@ def register(registry):
                     "position": {"type": "string", "enum": ["left", "right", "full", "bottom", "completion", "window"]},
                     "ui": {
                         "type": "string",
-                        "enum": ["native", "desktop", "frontend", "web-frontend", "web", "web-list"],
-                        "description": "整窗 HTML 聊天用 web-frontend，原生独立对话前端用 frontend，复用原控件换装用 desktop，普通原生界面用 native，WebView 用 web，长列表或高频行更新用 web-list",
+                        "enum": ["native", "surface", "desktop", "frontend", "web-frontend", "web", "web-list"],
+                        "description": "整窗 HTML 聊天用 web-frontend，原生独立对话前端用 frontend，原位装饰背景、输入框和气泡用 surface，重排原控件用 desktop，普通原生界面用 native，WebView 用 web，长列表或高频行更新用 web-list",
                     },
                 },
                 "required": ["action"],

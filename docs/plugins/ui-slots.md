@@ -15,7 +15,7 @@ def register_ui(registry):
 
 ### 入口与控制权限
 
-`register_ui(registry)` 的参数是当前插件的前端门面。它按白名单提供已挂载视图的操作，只有 `registry["ui.slots"]` 用于注册界面。前端新增内部方法不会自动成为插件接口。`service.qt_frontend:registry` 只提供视图控制，不能取得加载入口的注册能力。隔离视图只接收对应视图桥支持的插槽。
+`register_ui(registry)` 的参数是当前插件的前端门面。它按白名单提供已挂载视图的操作，`registry["ui.slots"]` 用于注册界面条目。给现有控件换肤可声明 `ui.surfaces`，用 `registry["ui.surfaces"]` 定位、绘制和撤销。参见[原窗口装饰指南](../../plugins/system-skills/skills/ui-plugin-creator/references/surfaces.md)。前端新增内部方法不会自动成为插件接口。`service.qt_frontend:registry` 只提供视图控制，不能取得加载入口的注册能力。隔离视图只接收对应视图桥支持的插槽。
 
 - `registry.chat_window_snapshot()` 返回窗口映射的浅拷贝。修改返回的字典不影响宿主索引。
 - `registry.view_command_names(owner)` 只返回名称。调用时用 `registry.invoke_view_command(name, args, owner=owner)` 核对归属，不转交处理函数。

@@ -55,7 +55,17 @@ def add_commands(subparsers):
         child.add_argument("path", type=Path, help="插件源码目录")
         if action == "init":
             add_template_options(
-                child, extra=(*_VIEW_TEMPLATES, "tool", "service-card", "native", "web", "web-list", "mcp-typescript")
+                child,
+                extra=(
+                    *_VIEW_TEMPLATES,
+                    "tool",
+                    "service-card",
+                    "native",
+                    "web",
+                    "web-list",
+                    "surface",
+                    "mcp-typescript",
+                ),
             )
             child.add_argument("--title", help="UI 标题")
             child.add_argument("--with-card", action="store_true", help="同时在同级目录生成调用此服务的 Qt 卡片")
@@ -347,7 +357,7 @@ def _execute(args):
             result = _create(path, args.template, action=action)
             result["card"] = _create(card, "service-card", result["service"], data_card=data)["path"]
             return result
-        if args.template in ("native", "web", "web-list"):
+        if args.template in ("native", "web", "web-list", "surface"):
             _ui_command(
                 "scaffold_ui",
                 path,
@@ -358,6 +368,8 @@ def _execute(args):
                 "--title",
                 args.title or path.name,
             )
+            if args.template == "surface":
+                return {"ok": True, "path": str(path), "capabilities": ["ui.surfaces"]}
             return {"ok": True, "path": str(path), "card": path.name}
         return _create(path, args.template, args.service, action=action, title=getattr(args, "title", None))
     if args.action == "build-view":
